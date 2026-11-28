@@ -1,6 +1,14 @@
 //! What the engine writes to the record: every event goes to the engine's scope, and every event
-//! about a computer also to that computer's scope. Each line names its event by number, so after
-//! a stop the events a scope missed are written again from the ring, once.
+//! about a computer also to that computer's scope. Each line names its event by number and
+//! history, so after a stop the events a scope missed are written again from the ring, once.
+//!
+//! Each history has a directory of its own, `record/h<history>/`, holding `engine/` and
+//! `c<id>/`: a rebuilt engine starts a new history, and never mixes its computers, checkpoints
+//! or receipts with those of the history before, whose ids may be the same.
+//!
+//! Text the engine does not choose (names, hosts, labels, URLs) passes through the secret vault
+//! on its way into a line, one string value at a time: a secret's value is replaced by its
+//! placeholder, and the line's keys, numbers and hashes are never touched.
 
 const std = @import("std");
 const engine = @import("engine");
@@ -16,12 +24,23 @@ const json = io.json;
 
 const OpInfo = struct { computer: ?u64, kind: api.OperationKind };
 
+/// The most segment files of computers' scopes held open at once; the others are opened again
+/// when they are next written.
+pub const open_scopes_max = 16;
+
 pub const Recording = struct {
     gpa: std.mem.Allocator,
     dir: *const datadir.DataDir,
-    redactor: recorder.Redactor,
+    vault: *const secret_vault.Vault,
+    history: u128,
+    /// `record/h<history>`.
+    root: sys.PathBuf,
+    root_len: usize,
     engine_scope: recorder.Scope,
     computers: std.AutoArrayHashMapUnmanaged(u64, *recorder.Scope) = .empty,
+    /// When each computer's scope was last written, to close the least used.
+    used: std.AutoHashMapUnmanaged(u64, u64) = .empty,
+    tick: u64 = 0,
     links: std.AutoHashMapUnmanaged(u64, u64) = .empty,
     ports: std.AutoHashMapUnmanaged(u64, u64) = .empty,
     ops: std.AutoHashMapUnmanaged(u64, OpInfo) = .empty,
@@ -29,26 +48,50 @@ pub const Recording = struct {
 
     pub const OpenError = recorder.OpenError;
     pub const WriteError = error{ WriteFailed, OutOfMemory };
+    pub const CatchUpError = WriteError || OpenError || error{RecordAheadOfEngine};
 
-    pub fn open(gpa: std.mem.Allocator, dir: *const datadir.DataDir, vault: *const secret_vault.Vault) OpenError!Recording {
-        const redactor: recorder.Redactor = .{ .ctx = vault, .redact_fn = redactWithVault };
-        var buf: sys.PathBuf = undefined;
+    pub fn rootZ(self: *const Recording) [:0]const u8 {
+        return self.root[0..self.root_len :0];
+    }
+
+    pub fn open(gpa: std.mem.Allocator, dir: *const datadir.DataDir, vault: *const secret_vault.Vault, history: u128) OpenError!Recording {
         var self: Recording = .{
             .gpa = gpa,
             .dir = dir,
-            .redactor = redactor,
-            .engine_scope = try recorder.Scope.open(gpa, try dir.sub(&buf, "record/engine"), 0, redactor),
+            .vault = vault,
+            .history = history,
+            .root = undefined,
+            .root_len = 0,
+            .engine_scope = undefined,
         };
+        var rel_buf: [48]u8 = undefined;
+        const rel = std.fmt.bufPrint(&rel_buf, "record/h{x:0>32}", .{history}) catch return error.NameTooLong;
+        self.root_len = (try dir.sub(&self.root, rel)).len;
+        const existed = if (sys.stat(self.rootZ())) |_| true else |err| switch (err) {
+            error.NotFound => false,
+            error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
+            error.NameTooLong => return error.NameTooLong,
+        };
+        try sys.mkdirPrivate(self.rootZ());
+        if (!existed) {
+            var rbuf: sys.PathBuf = undefined;
+            try sys.flushDir(try dir.sub(&rbuf, "record"));
+        }
+        var buf: sys.PathBuf = undefined;
+        self.engine_scope = try recorder.Scope.open(gpa, try sys.pathZ(&buf, "{s}/engine", .{self.rootZ()}), 0);
         errdefer self.close();
-        const names = sys.listDir(gpa, try dir.sub(&buf, "record")) catch |err| switch (err) {
-            error.NotFound, error.AccessDenied, error.OpenFailed => return error.ReadFailed,
+        const names = sys.listDir(gpa, self.rootZ()) catch |err| switch (err) {
+            error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
             error.NameTooLong => return error.NameTooLong,
             error.OutOfMemory => return error.OutOfMemory,
         };
         defer sys.freeNames(gpa, names);
         for (names) |name| {
             const id = computerOfScope(name) orelse continue;
-            _ = try self.scopeFor(id);
+            const scope = try self.scopeFor(id);
+            // Scopes are opened to learn where they stop; their files are opened again when
+            // they are written.
+            scope.closeFd();
         }
         return self;
     }
@@ -60,38 +103,50 @@ pub const Recording = struct {
             self.gpa.destroy(s);
         }
         self.computers.deinit(self.gpa);
+        self.used.deinit(self.gpa);
         self.links.deinit(self.gpa);
         self.ports.deinit(self.gpa);
         self.ops.deinit(self.gpa);
         self.labels.deinit(self.gpa);
     }
 
-    fn redactWithVault(ctx: *const anyopaque, gpa: std.mem.Allocator, line: []const u8) error{OutOfMemory}![]u8 {
+    fn filterText(ctx: *const anyopaque, gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]u8 {
         const vault: *const secret_vault.Vault = @ptrCast(@alignCast(ctx));
-        return vault.redact(gpa, line);
+        if (!vault.appearsIn(text)) return null;
+        return try vault.redact(gpa, text);
+    }
+
+    /// The filter every string value of a line passes through.
+    pub fn filter(self: *const Recording) json.Filter {
+        return .{ .ctx = self.vault, .filter_fn = filterText, .gpa = self.gpa };
     }
 
     pub fn scopeFor(self: *Recording, computer: u64) OpenError!*recorder.Scope {
         if (self.computers.get(computer)) |s| return s;
-        var rel_buf: [32]u8 = undefined;
-        const rel = std.fmt.bufPrint(&rel_buf, "record/c{d}", .{computer}) catch return error.NameTooLong;
         var buf: sys.PathBuf = undefined;
+        const p = try sys.pathZ(&buf, "{s}/c{d}", .{ self.rootZ(), computer });
         const scope = try self.gpa.create(recorder.Scope);
         errdefer self.gpa.destroy(scope);
-        scope.* = try recorder.Scope.open(self.gpa, try self.dir.sub(&buf, rel), computer, self.redactor);
+        scope.* = try recorder.Scope.open(self.gpa, p, computer);
         errdefer scope.close();
         try self.computers.put(self.gpa, computer, scope);
         return scope;
     }
 
-    /// The scope of a computer whose record exists, without making one.
+    /// The scope of a computer whose record exists in this history, without making one.
     pub fn existingScope(self: *const Recording, computer: u64) ?*recorder.Scope {
         return self.computers.get(computer);
     }
 
     /// Learns the live links, ports, operations and checkpoint labels from the state, after a
-    /// start, then writes every event of the ring a scope has not written yet.
-    pub fn catchUp(self: *Recording, state: *const core.State) (WriteError || OpenError)!void {
+    /// start, then writes every event of the ring a scope has not written yet. A record that
+    /// holds an event the state does not, of this history, stops the engine: the engine lost
+    /// an input its record saw, and does not carry on as if it had not.
+    pub fn catchUp(self: *Recording, state: *const core.State, wall_ns: i64) CatchUpError!void {
+        if (self.engine_scope.last_engine_event > state.ring.last) return error.RecordAheadOfEngine;
+        for (self.computers.values()) |s| {
+            if (s.last_engine_event > state.ring.last) return error.RecordAheadOfEngine;
+        }
         for (state.links.constSlice()) |*l| try self.links.put(self.gpa, @backingInt(l.id), @backingInt(l.computer));
         for (state.ports.constSlice()) |*p| try self.ports.put(self.gpa, @backingInt(p.id), @backingInt(p.computer));
         for (state.operations.constSlice()) |*o| {
@@ -107,7 +162,7 @@ pub const Recording = struct {
                 const r = state.ring.get(end) orelse break;
                 if (r.ends_input) break;
             }
-            try self.recordInput(state, seq, end, true);
+            try self.recordInput(state, seq, end, true, wall_ns);
             seq = end + 1;
         }
     }
@@ -122,23 +177,19 @@ pub const Recording = struct {
         }
     }
 
-    /// Writes the events `first..last` of one input and makes them durable.
-    pub fn record(self: *Recording, state: *const core.State, first: u64, last: u64) (WriteError || OpenError)!void {
+    /// Writes the events `first..last` of one input, at the wall time its slot of the log holds,
+    /// and makes them durable.
+    pub fn record(self: *Recording, state: *const core.State, first: u64, last: u64, wall_ns: i64) (WriteError || OpenError)!void {
         if (first == 0) return;
-        try self.recordInput(state, first, last, false);
+        try self.recordInput(state, first, last, false, wall_ns);
     }
 
     /// The number of the last engine event `scope` holds, 0 when it holds none.
     pub fn lastEngineEvent(scope: *const recorder.Scope) u64 {
-        const line = scope.last_line orelse return 0;
-        const needle = "\"source\":{\"engine_event\":";
-        const at = std.mem.indexOf(u8, line, needle) orelse return 0;
-        const rest = line[at + needle.len ..];
-        const end = std.mem.indexOfScalar(u8, rest, '}') orelse return 0;
-        return parseU64(rest[0..end]) orelse 0;
+        return scope.last_engine_event;
     }
 
-    fn recordInput(self: *Recording, state: *const core.State, first: u64, last: u64, catching_up: bool) (WriteError || OpenError)!void {
+    fn recordInput(self: *Recording, state: *const core.State, first: u64, last: u64, catching_up: bool, wall_ns: i64) (WriteError || OpenError)!void {
         // The operation this input finished, if any: a checkpoint's line says which operation
         // made it.
         var finished: ?OpInfo = null;
@@ -150,23 +201,31 @@ pub const Recording = struct {
                 .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .operation_started => {},
             }
         }
-        const now = sys.wallNs();
+        self.tick += 1;
         var touched: std.ArrayList(*recorder.Scope) = .empty;
         defer touched.deinit(self.gpa);
+        var dropped: std.ArrayList(u64) = .empty;
+        defer dropped.deinit(self.gpa);
         seq = first;
         while (seq <= last) : (seq += 1) {
             const r = state.ring.get(seq) orelse continue;
             const computer = self.computerOf(&r.event);
             if (computer) |c| {
                 const scope = try self.scopeFor(c);
-                if (!catching_up or lastEngineEvent(scope) < seq) {
-                    try self.writeEvent(scope, now, seq, &r.event, finished);
+                try self.used.put(self.gpa, c, self.tick);
+                if (!catching_up or scope.last_engine_event < seq) {
+                    try self.writeEvent(scope, wall_ns, seq, &r.event, finished);
                     try addTouched(self.gpa, &touched, scope);
                 }
             }
-            if (!catching_up or lastEngineEvent(&self.engine_scope) < seq) {
-                try self.writeEvent(&self.engine_scope, now, seq, &r.event, finished);
+            if (!catching_up or self.engine_scope.last_engine_event < seq) {
+                try self.writeEvent(&self.engine_scope, wall_ns, seq, &r.event, finished);
                 try addTouched(self.gpa, &touched, &self.engine_scope);
+            }
+            switch (r.event) {
+                .computer_dropped => |e| try dropped.append(self.gpa, @backingInt(e.computer)),
+                .computer_checkpoint => |e| _ = self.labels.remove(@backingInt(e.checkpoint)),
+                .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .network_mode, .host_allowed, .host_revoked, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished => {},
             }
             try self.learn(&r.event);
         }
@@ -174,6 +233,31 @@ pub const Recording = struct {
             error.WriteFailed, error.LineTooLong => return error.WriteFailed,
             error.OutOfMemory => return error.OutOfMemory,
         };
+        // A dropped computer's record is only read from now on: its file is closed.
+        for (dropped.items) |c| {
+            if (self.computers.get(c)) |s| s.closeFd();
+            _ = self.used.remove(c);
+        }
+        self.boundOpenFiles();
+    }
+
+    /// Closes the files of the scopes written longest ago, past `open_scopes_max`.
+    fn boundOpenFiles(self: *Recording) void {
+        var open_files: usize = 0;
+        for (self.computers.values()) |s| open_files += @intFromBool(s.fd >= 0);
+        while (open_files > open_scopes_max) : (open_files -= 1) {
+            var oldest: ?*recorder.Scope = null;
+            var oldest_tick: u64 = std.math.maxInt(u64);
+            for (self.computers.keys(), self.computers.values()) |c, s| {
+                if (s.fd < 0) continue;
+                const t = self.used.get(c) orelse 0;
+                if (t < oldest_tick) {
+                    oldest_tick = t;
+                    oldest = s;
+                }
+            }
+            (oldest orelse return).closeFd();
+        }
     }
 
     fn addTouched(gpa: std.mem.Allocator, list: *std.ArrayList(*recorder.Scope), s: *recorder.Scope) error{OutOfMemory}!void {
@@ -181,30 +265,32 @@ pub const Recording = struct {
         try list.append(gpa, s);
     }
 
-    fn writeEvent(self: *Recording, scope: *recorder.Scope, now: i64, seq: u64, event: *const api.Event, finished: ?OpInfo) WriteError!void {
+    fn writeEvent(self: *Recording, scope: *recorder.Scope, wall_ns: i64, seq: u64, event: *const api.Event, finished: ?OpInfo) WriteError!void {
         const Fields = struct {
             event: *const api.Event,
             finished: ?OpInfo,
             labels: *const std.AutoHashMapUnmanaged(u64, api.Label),
+            filter: json.Filter,
 
             pub fn writeFields(f: @This(), jw: *json.Stringify) json.Error!void {
-                try writeEventFields(jw, f.event);
+                try writeEventFields(jw, f.event, f.filter);
                 switch (f.event.*) {
                     .computer_checkpoint => |e| {
                         const kind: ?api.OperationKind = if (f.finished) |o| o.kind else null;
                         try jw.objectField("taken");
                         try jw.write(if (kind) |k| takes(k) else false);
                         try jw.objectField("label");
-                        if (f.labels.get(@backingInt(e.checkpoint))) |*l| try jw.write(l.slice()) else try jw.write(null);
+                        if (f.labels.get(@backingInt(e.checkpoint))) |*l| try json.writeString(jw, l.slice(), f.filter) else try jw.write(null);
                     },
                     .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped, .network_mode, .host_allowed, .host_revoked, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished => {},
                 }
             }
         };
-        scope.append(now, .fact, @tagName(std.meta.activeTag(event.*)), .{ .engine_event = seq }, Fields{
+        scope.append(wall_ns, .fact, @tagName(std.meta.activeTag(event.*)), .{ .engine_event = .{ .seq = seq, .history = self.history } }, Fields{
             .event = event,
             .finished = finished,
             .labels = &self.labels,
+            .filter = self.filter(),
         }) catch |err| switch (err) {
             error.WriteFailed, error.LineTooLong => return error.WriteFailed,
             error.OutOfMemory => return error.OutOfMemory,
@@ -280,8 +366,9 @@ fn lineFieldName(comptime name: []const u8, comptime T: type) []const u8 {
     return name;
 }
 
-/// An event's own fields, after `kind`, named as `lineFieldName` says.
-pub fn writeEventFields(jw: *json.Stringify, event: *const api.Event) json.Error!void {
+/// An event's own fields, after `kind`, named as `lineFieldName` says, their string values
+/// through `filter`.
+pub fn writeEventFields(jw: *json.Stringify, event: *const api.Event, filter: ?json.Filter) json.Error!void {
     const u = @typeInfo(api.Event).@"union";
     const tag = std.meta.activeTag(event.*);
     inline for (u.field_names, u.field_types) |name, F| {
@@ -290,7 +377,7 @@ pub fn writeEventFields(jw: *json.Stringify, event: *const api.Event) json.Error
             const s = @typeInfo(F).@"struct";
             inline for (s.field_names, s.field_types) |fname, FT| {
                 try jw.objectField(comptime lineFieldName(fname, FT));
-                try json.write(jw, FT, &@field(payload.*, fname));
+                try json.writeFiltered(jw, FT, &@field(payload.*, fname), filter);
             }
         }
     }

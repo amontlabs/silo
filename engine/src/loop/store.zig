@@ -56,6 +56,9 @@ pub const Store = struct {
     slot_buf: *[slot_size]u8,
     /// What the start found, for the engine's status.
     replayed: usize = 0,
+    /// The wall time of the last input replayed, or of the start when none was: the time the
+    /// record gives events it writes again after a stop.
+    last_wall_ns: i64 = 0,
     dropped_torn_tail: bool = false,
 
     pub fn open(gpa: std.mem.Allocator, dir: *const datadir.DataDir, save_every: u32) OpenError!Store {
@@ -69,7 +72,7 @@ pub const Store = struct {
         var buf: sys.PathBuf = undefined;
         const log_path = try dir.sub(&buf, "engine/log");
         const log_fd = sys.open(log_path, .read_write_create) catch |err| switch (err) {
-            error.NotFound, error.AccessDenied, error.OpenFailed => return error.WriteFailed,
+            error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.WriteFailed,
             error.NameTooLong => return error.NameTooLong,
         };
         errdefer sys.close(log_fd);
@@ -110,12 +113,12 @@ pub const Store = struct {
         const bytes = sys.readFileAlloc(self.gpa, p, codec.state_size_max) catch |err| switch (err) {
             error.NotFound => return .missing,
             error.TooLarge => return .damaged,
-            error.AccessDenied, error.OpenFailed, error.ReadFailed => return error.ReadFailed,
+            error.AccessDenied, error.OpenFailed, error.AlreadyExists, error.ReadFailed => return error.ReadFailed,
             error.NameTooLong => return error.NameTooLong,
             error.OutOfMemory => return error.OutOfMemory,
         };
         const info = sys.stat(p) catch |err| switch (err) {
-            error.NotFound, error.AccessDenied, error.OpenFailed => {
+            error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => {
                 self.gpa.free(bytes);
                 return error.ReadFailed;
             },
@@ -204,6 +207,15 @@ pub const Store = struct {
         self.slots = result.applied;
         self.replayed = result.applied;
         self.dropped_torn_tail = result.dropped_torn_tail;
+        self.last_wall_ns = sys.wallNs();
+        if (result.applied > 0) {
+            if (codec.decodeSlotHeader(slices[result.applied - 1])) |slot| {
+                self.last_wall_ns = slot.wall_ns;
+            } else |err| switch (err) {
+                // Replay read this slot whole.
+                error.Torn, error.LogDamaged, error.VersionUnsupported => {},
+            }
+        }
     }
 
     fn fresh(self: *Store) OpenError!void {
@@ -217,12 +229,14 @@ pub const Store = struct {
     }
 
     /// Writes the input `body`, which `apply` just carried out, to its slot, and flushes it.
-    pub fn append(self: *Store, body: *const core.input.Body) error{WriteFailed}!void {
+    /// Returns the wall time the slot holds.
+    pub fn append(self: *Store, body: *const core.input.Body) error{WriteFailed}!i64 {
+        const wall_ns = sys.wallNs();
         const slot: codec.Slot = .{
             .input = self.state.last_input,
             .save = self.save,
             .history = self.state.history,
-            .wall_ns = sys.wallNs(),
+            .wall_ns = wall_ns,
             .awake_ns = sys.awakeNs(),
         };
         const written = codec.encodeSlot(slot, body, self.slot_buf) catch |err| switch (err) {
@@ -233,6 +247,7 @@ pub const Store = struct {
         try sys.pwriteAll(self.log_fd, self.slot_buf, self.slots * slot_size);
         try sys.flush(self.log_fd);
         self.slots += 1;
+        return wall_ns;
     }
 
     pub fn saveIfDue(self: *Store) error{WriteFailed}!void {

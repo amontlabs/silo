@@ -30,15 +30,17 @@ const json = io.json;
 pub const conns_max = 64;
 
 /// Decides whether a connection may call, from the kernel's word on its peer. It reads nothing
-/// from the connection.
+/// from the connection. By default the peer must be the user the engine runs as.
 pub const PeerAuth = struct {
-    ctx: ?*anyopaque = null,
-    allows_fn: ?*const fn (ctx: ?*anyopaque, fd: sys.Fd) bool = null,
+    /// The user a peer must be; the engine's own user when null.
+    expected_uid: ?sys.Uid = null,
+    /// For tests that change who may call while the engine runs: asked first, and the peer is
+    /// refused when it says no. The check of the user above runs after it all the same.
+    test_gate: ?*const std.atomic.Value(bool) = null,
 
     pub fn allows(self: PeerAuth, fd: sys.Fd) bool {
-        if (self.allows_fn) |f| return f(self.ctx, fd);
-        const uid = socket.peerUid(fd) orelse return false;
-        return uid == sys.geteuid();
+        if (self.test_gate) |gate| if (!gate.load(.acquire)) return false;
+        return socket.peerIs(fd, self.expected_uid orelse sys.geteuid());
     }
 };
 
@@ -46,18 +48,24 @@ pub const Options = struct {
     data: []const u8,
     driver: drivers.Driver,
     peer_auth: PeerAuth = .{},
-    /// Where calls on this engine's socket come from. Only the host's socket exists in MVP.
+    /// Where calls on this engine's socket come from. Only the host's socket exists in MVP: a
+    /// socket of computers refuses every connection with `not_allowed`.
     origin: api.CallerOrigin = .host,
     clock_interval_ms: u32 = 10_000,
     save_every: u32 = 512,
-    /// How long one frame may take to arrive or leave.
+    /// How long one frame may take to arrive, from its first byte.
     io_timeout_ms: u32 = 5_000,
+    /// How long a connection that neither calls nor follows is kept.
+    idle_timeout_ms: u32 = 10 * 60 * 1000,
+    /// The most bytes waiting to be sent to one connection. A peer that lets more pile up is
+    /// too slow: it is closed, and the others are never held up by it.
+    out_queue_max: usize = 8 << 20,
     /// For tests: stop as a crash would, right after this many inputs were flushed, before the
-    /// last one's answer leaves.
+    /// last one's answer leaves and before its record lines are written.
     crash_after_flushes: ?u64 = null,
 };
 
-pub const StartError = store_mod.OpenError || recorder.OpenError || error{ ListenFailed, OutOfMemory, OpenFailed };
+pub const StartError = store_mod.OpenError || recorder.OpenError || error{ ListenFailed, OutOfMemory, OpenFailed, RecordAheadOfEngine };
 pub const RunError = error{ WriteFailed, CountersExhausted, OutOfMemory, Crashed };
 
 pub const Stats = struct {
@@ -66,6 +74,8 @@ pub const Stats = struct {
     /// Bytes read from connections, all of them after their peer was checked.
     bytes_read: u64 = 0,
     closed_bad_frames: u64 = 0,
+    closed_slow: u64 = 0,
+    closed_idle: u64 = 0,
     inputs_flushed: u64 = 0,
 };
 
@@ -75,9 +85,23 @@ const Conn = struct {
     fd: sys.Fd = -1,
     ready: bool = false,
     follow: ?Follow = null,
+    /// The frame being read: its bytes so far, and how many it has in all once its header is in.
+    in: ?*socket.FrameBuf = null,
+    in_len: usize = 0,
+    need: usize = api.header_size,
+    /// When the frame being read began to arrive, or null between frames.
+    frame_started_ns: ?u64 = null,
+    last_active_ns: u64 = 0,
+    /// Bytes waiting to be sent, from `out_pos`.
+    out: std.ArrayList(u8) = .empty,
+    out_pos: usize = 0,
 
     fn live(c: *const Conn) bool {
         return c.fd >= 0;
+    }
+
+    fn pending(c: *const Conn) usize {
+        return c.out.items.len - c.out_pos;
     }
 };
 
@@ -99,12 +123,12 @@ pub const Engine = struct {
     awake_at_start: u64,
     next_clock_ns: u64,
     // Buffers, made once at start.
-    in_buf: *socket.FrameBuf,
     out_buf: *socket.FrameBuf,
     body_buf: *[api.body_size_max]u8,
     request: *api.Request,
     reply: *api.ReplyBody,
-    /// The key of `api.secretValueDigest`, made at start and held only in memory.
+    /// The key of `api.secretValueDigest`, kept in `engine/seal.key` so that a `secrets.add`
+    /// sent again after a restart is the same call.
     seal_key: [32]u8,
     outputs: *core.Outputs,
     batch: *core.events.Batch,
@@ -119,19 +143,22 @@ pub const Engine = struct {
         self.opts = opts;
         self.dir = try datadir.open(opts.data);
         errdefer self.dir.release();
+        self.seal_key = try datadir.loadSealKey(&self.dir);
+        errdefer std.crypto.secureZero(u8, &self.seal_key);
         self.store = try store_mod.Store.open(gpa, &self.dir, opts.save_every);
         errdefer self.store.deinit();
         self.vault = try secret_vault.Vault.init(gpa);
         errdefer self.vault.deinit();
-        self.recording = try recording.Recording.open(gpa, &self.dir, &self.vault);
+        self.recording = try recording.Recording.open(gpa, &self.dir, &self.vault, @backingInt(self.store.state.history));
         errdefer self.recording.close();
-        self.recording.catchUp(self.store.state) catch |err| switch (err) {
+        self.recording.catchUp(self.store.state, self.store.last_wall_ns) catch |err| switch (err) {
             error.WriteFailed => return error.WriteFailed,
             error.OutOfMemory => return error.OutOfMemory,
             error.Damaged => return error.Damaged,
             error.VersionUnsupported => return error.VersionUnsupported,
             error.ReadFailed => return error.ReadFailed,
             error.NameTooLong => return error.NameTooLong,
+            error.RecordAheadOfEngine => return error.RecordAheadOfEngine,
         };
         self.wake = try sys.Wake.init();
         errdefer self.wake.deinit();
@@ -146,8 +173,6 @@ pub const Engine = struct {
         self.awake_at_start = sys.awakeNs();
         self.next_clock_ns = 0;
 
-        self.in_buf = try gpa.create(socket.FrameBuf);
-        errdefer gpa.destroy(self.in_buf);
         self.out_buf = try gpa.create(socket.FrameBuf);
         errdefer gpa.destroy(self.out_buf);
         self.body_buf = try gpa.create([api.body_size_max]u8);
@@ -156,7 +181,6 @@ pub const Engine = struct {
         errdefer gpa.destroy(self.request);
         self.reply = try gpa.create(api.ReplyBody);
         errdefer gpa.destroy(self.reply);
-        sys.randomBytes(&self.seal_key);
         self.outputs = try gpa.create(core.Outputs);
         errdefer gpa.destroy(self.outputs);
         self.batch = try gpa.create(core.events.Batch);
@@ -174,6 +198,7 @@ pub const Engine = struct {
             error.SocketPathTooLong => return error.SocketPathTooLong,
             error.ListenFailed => return error.ListenFailed,
         };
+        sys.setNonBlocking(self.listen_fd);
         return self;
     }
 
@@ -198,9 +223,10 @@ pub const Engine = struct {
             },
             .crash => {},
         }
-        std.crypto.secureZero(u8, self.in_buf);
+        std.crypto.secureZero(u8, self.out_buf);
         std.crypto.secureZero(u8, self.body_buf);
         std.crypto.secureZero(u8, std.mem.asBytes(self.request));
+        std.crypto.secureZero(u8, std.mem.asBytes(self.reply));
         std.crypto.secureZero(u8, &self.seal_key);
         self.gpa.destroy(self.projection);
         self.gpa.destroy(self.chunk);
@@ -210,7 +236,6 @@ pub const Engine = struct {
         self.gpa.destroy(self.request);
         self.gpa.destroy(self.body_buf);
         self.gpa.destroy(self.out_buf);
-        self.gpa.destroy(self.in_buf);
         self.wake.deinit();
         self.recording.close();
         self.vault.deinit();
@@ -234,122 +259,259 @@ pub const Engine = struct {
         return self.awake_base +| (sys.awakeNs() -| self.awake_at_start);
     }
 
-    /// Runs until `requestStop`, or until a write fails.
+    fn ms(n: u32) u64 {
+        return @as(u64, n) * std.time.ns_per_ms;
+    }
+
+    /// Runs until `requestStop`, or until a write fails. Every socket is non-blocking: the loop
+    /// waits only in `poll`, so no peer can hold up the others, the clock or the drivers.
     pub fn run(self: *Engine) RunError!void {
         // Effects still under way when the engine stopped are handed out again.
         for (self.store.state.effects.constSlice()) |*row| self.issue(row);
-        self.next_clock_ns = sys.awakeNs() + @as(u64, self.opts.clock_interval_ms) * std.time.ns_per_ms;
+        self.next_clock_ns = sys.awakeNs() + ms(self.opts.clock_interval_ms);
         var fds: [conns_max + 2]std.c.pollfd = undefined;
         var owners: [conns_max + 2]?usize = undefined;
         while (!self.stop_requested.load(.acquire)) {
             while (self.sink.take()) |pending| try self.fromDriver(pending);
             try self.tickClock();
+            self.expireConns();
 
             fds[0] = .{ .fd = self.wake.read_fd, .events = std.c.POLL.IN, .revents = 0 };
             fds[1] = .{ .fd = self.listen_fd, .events = std.c.POLL.IN, .revents = 0 };
             owners[0] = null;
             owners[1] = null;
             var n: usize = 2;
+            var wait_ns = self.next_clock_ns -| sys.awakeNs();
             for (&self.conns, 0..) |*c, i| {
                 if (!c.live()) continue;
-                fds[n] = .{ .fd = c.fd, .events = std.c.POLL.IN, .revents = 0 };
+                const events: i16 = if (c.pending() > 0) std.c.POLL.IN | std.c.POLL.OUT else std.c.POLL.IN;
+                fds[n] = .{ .fd = c.fd, .events = events, .revents = 0 };
                 owners[n] = i;
                 n += 1;
+                wait_ns = @min(wait_ns, self.deadlineOf(c) -| sys.awakeNs());
             }
-            const now = sys.awakeNs();
-            const wait_ns = self.next_clock_ns -| now;
             const timeout: c_int = @intCast(@min(wait_ns / std.time.ns_per_ms + 1, 60_000));
             const rc = std.c.poll(&fds, @intCast(n), timeout);
             if (rc < 0) continue;
             if (fds[0].revents != 0) self.wake.drain();
-            if (fds[1].revents & std.c.POLL.IN != 0) self.acceptOne();
+            if (fds[1].revents & std.c.POLL.IN != 0) self.acceptAll();
             for (fds[2..n], owners[2..n]) |pfd, owner| {
                 if (pfd.revents == 0) continue;
                 const c = &self.conns[owner.?];
                 if (!c.live()) continue;
-                try self.serve(c);
+                if (pfd.revents & std.c.POLL.OUT != 0) self.flushOut(c);
+                if (!c.live()) continue;
+                if (pfd.revents & (std.c.POLL.IN | std.c.POLL.HUP | std.c.POLL.ERR) != 0) try self.onReadable(c);
             }
         }
     }
 
-    fn acceptOne(self: *Engine) void {
-        const fd = socket.accept(self.listen_fd) orelse return;
+    /// When `c` is due to be closed for taking too long: a frame begun and not finished, or a
+    /// connection that neither calls nor follows.
+    fn deadlineOf(self: *const Engine, c: *const Conn) u64 {
+        if (c.frame_started_ns) |t| return t + ms(self.opts.io_timeout_ms);
+        if (c.follow != null) return std.math.maxInt(u64);
+        return c.last_active_ns + ms(self.opts.idle_timeout_ms);
+    }
+
+    fn expireConns(self: *Engine) void {
+        const now = sys.awakeNs();
+        for (&self.conns) |*c| {
+            if (!c.live() or now < self.deadlineOf(c)) continue;
+            if (c.frame_started_ns != null) self.stats.closed_bad_frames += 1 else self.stats.closed_idle += 1;
+            self.closeConn(c);
+        }
+    }
+
+    fn acceptAll(self: *Engine) void {
+        while (socket.accept(self.listen_fd)) |fd| self.acceptOne(fd);
+    }
+
+    fn acceptOne(self: *Engine, fd: sys.Fd) void {
         // The peer is checked before anything is read from it.
         if (!self.opts.peer_auth.allows(fd)) {
             self.stats.refused_peers += 1;
             sys.close(fd);
             return;
         }
-        for (&self.conns) |*c| {
-            if (c.live()) continue;
-            socket.setTimeouts(fd, self.opts.io_timeout_ms);
-            c.* = .{ .fd = fd };
-            self.stats.accepted += 1;
-            return;
+        sys.setNonBlocking(fd);
+        switch (self.opts.origin) {
+            .host => {},
+            // In MVP nothing inside a computer may call: not a hello, a read, a follow, a
+            // register or a request. The connection is told so and closed, unread.
+            .computer => {
+                const body: api.ErrorMsg = .{ .code = .not_allowed };
+                const bytes = socket.encodeMessage(self.out_buf, .error_msg, 0, 0, &body);
+                _ = socket.sendSome(fd, bytes) catch |err| switch (err) {
+                    error.SendFailed => 0,
+                };
+                sys.close(fd);
+                return;
+            },
         }
-        sys.close(fd);
+        const slot = self.freeSlot() orelse {
+            sys.close(fd);
+            return;
+        };
+        const in = self.gpa.create(socket.FrameBuf) catch {
+            sys.close(fd);
+            return;
+        };
+        slot.* = .{ .fd = fd, .in = in, .last_active_ns = sys.awakeNs() };
+        self.stats.accepted += 1;
+    }
+
+    /// A free connection, or the one idle longest that neither follows nor is mid-frame, closed
+    /// to make room: idle connections never keep a caller out.
+    fn freeSlot(self: *Engine) ?*Conn {
+        var idlest: ?*Conn = null;
+        for (&self.conns) |*c| {
+            if (!c.live()) return c;
+            if (c.follow != null or c.frame_started_ns != null) continue;
+            if (idlest == null or c.last_active_ns < idlest.?.last_active_ns) idlest = c;
+        }
+        const c = idlest orelse return null;
+        self.stats.closed_idle += 1;
+        self.closeConn(c);
+        return c;
     }
 
     fn closeConn(self: *Engine, c: *Conn) void {
-        _ = self;
         if (c.fd >= 0) sys.close(c.fd);
+        if (c.in) |b| {
+            std.crypto.secureZero(u8, b);
+            self.gpa.destroy(b);
+        }
+        std.crypto.secureZero(u8, c.out.items);
+        c.out.deinit(self.gpa);
         c.* = .{};
     }
 
-    /// Tells the peer why it is being closed. A peer that is gone is closed all the same.
-    fn sendError(self: *Engine, c: *Conn, code: api.ErrorCode) void {
-        const body: api.ErrorMsg = .{ .code = code };
-        socket.sendMessage(c.fd, self.out_buf, .error_msg, 0, 0, &body) catch |err| switch (err) {
-            error.SendFailed => {},
+    /// Queues the bytes of one message for `c` and sends what the socket takes now. A peer that
+    /// lets too much pile up is closed.
+    fn queue(self: *Engine, c: *Conn, bytes: []const u8) void {
+        if (!c.live()) return;
+        if (c.pending() + bytes.len > self.opts.out_queue_max) {
+            self.stats.closed_slow += 1;
+            return self.closeConn(c);
+        }
+        c.out.appendSlice(self.gpa, bytes) catch {
+            self.stats.closed_slow += 1;
+            return self.closeConn(c);
         };
+        self.flushOut(c);
     }
 
-    /// Reads one message from `c` and acts on it.
-    fn serve(self: *Engine, c: *Conn) RunError!void {
-        const got = socket.readFrame(c.fd, self.in_buf, &self.stats.bytes_read);
-        switch (got) {
-            .closed => return self.closeConn(c),
-            .bad => {
-                self.stats.closed_bad_frames += 1;
+    fn flushOut(self: *Engine, c: *Conn) void {
+        while (c.pending() > 0) {
+            const sent = socket.sendSome(c.fd, c.out.items[c.out_pos..]) catch |err| switch (err) {
+                error.SendFailed => return self.closeConn(c),
+            };
+            if (sent == 0) break;
+            c.out_pos += sent;
+        }
+        if (c.pending() == 0) {
+            c.out.clearRetainingCapacity();
+            c.out_pos = 0;
+        }
+    }
+
+    fn send(self: *Engine, c: *Conn, comptime kind: api.Kind, session: u64, number: u64, value: *const api.Body(kind)) void {
+        self.queue(c, socket.encodeMessage(self.out_buf, kind, session, number, value));
+    }
+
+    /// Tells the peer why it is being closed, and closes it.
+    fn closeWith(self: *Engine, c: *Conn, code: api.ErrorCode) void {
+        const body: api.ErrorMsg = .{ .code = code };
+        self.send(c, .error_msg, 0, 0, &body);
+        if (c.live()) self.flushOut(c);
+        self.closeConn(c);
+    }
+
+    /// Reads what `c` sent, without waiting, and acts on each whole frame.
+    fn onReadable(self: *Engine, c: *Conn) RunError!void {
+        while (c.live()) {
+            const buf = c.in.?;
+            const got = socket.recvSome(c.fd, buf[c.in_len..c.need]) catch |err| switch (err) {
+                error.RecvFailed => {
+                    self.wipeFrame(c);
+                    return self.closeConn(c);
+                },
+            };
+            const n = got orelse return;
+            if (n == 0) {
+                // The peer closed: between frames that is a goodbye, mid-frame a frame cut short.
+                if (c.in_len > 0) self.stats.closed_bad_frames += 1;
+                self.wipeFrame(c);
                 return self.closeConn(c);
-            },
-            .refuse => |code| {
-                self.stats.closed_bad_frames += 1;
-                self.sendError(c, code);
-                return self.closeConn(c);
-            },
-            .message => |msg| {
-                defer std.crypto.secureZero(u8, msg.body);
-                if (!c.ready) return self.hello(c, &msg);
-                switch (msg.header.kind) {
-                    .register, .request => try self.call(c, &msg),
-                    .read => try self.read(c, &msg),
-                    .follow => self.startFollow(c, &msg),
-                    .hello, .welcome, .registered, .reply, .state, .events, .resync, .error_msg => {
-                        self.sendError(c, .invalid_input);
-                        self.closeConn(c);
-                    },
-                }
-            },
+            }
+            self.stats.bytes_read += n;
+            if (c.in_len == 0) c.frame_started_ns = sys.awakeNs();
+            c.in_len += n;
+            c.last_active_ns = sys.awakeNs();
+            if (c.in_len < c.need) continue;
+            if (c.need == api.header_size) {
+                const header = api.decodeHeader(buf[0..api.header_size]) catch |err| {
+                    self.stats.closed_bad_frames += 1;
+                    self.wipeFrame(c);
+                    return switch (api.headerVerdict(err)) {
+                        .close => self.closeConn(c),
+                        .refuse => |code| self.closeWith(c, code),
+                    };
+                };
+                c.need = api.header_size + header.body_size;
+                if (c.in_len < c.need) continue;
+            }
+            try self.onFrame(c);
+        }
+    }
+
+    fn wipeFrame(self: *Engine, c: *Conn) void {
+        _ = self;
+        if (c.in) |b| std.crypto.secureZero(u8, b[0..c.in_len]);
+        c.in_len = 0;
+        c.need = api.header_size;
+        c.frame_started_ns = null;
+    }
+
+    /// Acts on the whole frame in `c.in`, then wipes it: a frame can hold a secret's value.
+    fn onFrame(self: *Engine, c: *Conn) RunError!void {
+        defer if (c.live()) self.wipeFrame(c);
+        const buf = c.in.?;
+        const header = api.decodeHeader(buf[0..api.header_size]) catch |err| switch (api.headerVerdict(err)) {
+            .close => return self.closeConn(c),
+            .refuse => |code| return self.closeWith(c, code),
+        };
+        const msg: socket.Message = .{ .header = header, .body = buf[api.header_size..c.need] };
+        api.checkFrame(header, msg.body) catch |err| {
+            self.stats.closed_bad_frames += 1;
+            std.crypto.secureZero(u8, buf[0..c.in_len]);
+            return switch (api.frameVerdict(err)) {
+                .close => self.closeConn(c),
+                .refuse => |code| self.closeWith(c, code),
+            };
+        };
+        if (!c.ready) return self.hello(c, &msg);
+        switch (msg.header.kind) {
+            .register, .request => try self.call(c, &msg),
+            .read => try self.read(c, &msg),
+            .follow => self.startFollow(c, &msg),
+            .hello, .welcome, .registered, .reply, .state, .events, .resync, .error_msg => self.closeWith(c, .invalid_input),
         }
     }
 
     fn hello(self: *Engine, c: *Conn, msg: *const socket.Message) void {
         var h: api.Hello = undefined;
-        socket.decodeBody(.hello, msg, &h) catch |err| switch (err) {
-            error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => {
-                self.sendError(c, .invalid_input);
-                return self.closeConn(c);
-            },
-        };
-        if (std.mem.indexOfScalar(u16, h.versions.constSlice(), api.version) == null) {
-            self.sendError(c, .version_unsupported);
-            return self.closeConn(c);
+        switch (msg.header.kind) {
+            .hello => {},
+            .welcome, .register, .registered, .request, .reply, .read, .state, .follow, .events, .resync, .error_msg => return self.closeWith(c, .invalid_input),
         }
-        const w: api.Welcome = .{ .version = api.version, .history = self.store.state.history, .last_event = self.store.state.lastEvent() };
-        socket.sendMessage(c.fd, self.out_buf, .welcome, 0, 0, &w) catch |err| switch (err) {
-            error.SendFailed => return self.closeConn(c),
+        socket.decodeBody(.hello, msg, &h) catch |err| switch (err) {
+            error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return self.closeWith(c, .invalid_input),
         };
+        if (std.mem.indexOfScalar(u16, h.versions.constSlice(), api.version) == null) return self.closeWith(c, .version_unsupported);
+        const w: api.Welcome = .{ .version = api.version, .history = self.store.state.history, .last_event = self.store.state.lastEvent() };
+        self.send(c, .welcome, 0, 0, &w);
         c.ready = true;
     }
 
@@ -360,9 +522,8 @@ pub const Engine = struct {
     /// A register or a mutating request.
     fn call(self: *Engine, c: *Conn, msg: *const socket.Message) RunError!void {
         var frame: input.Frame = .{ .origin = self.opts.origin, .header = msg.header, .sealed = "" };
-        // A secret's value is taken out of `secrets.add` before the core sees the call, and kept
-        // in the vault once the core has accepted the secret. It points into the frame's body,
-        // which `serve` wipes after the message.
+        // A secret's value is taken out of `secrets.add` before the core sees the call. It
+        // points into the frame's body, which `onFrame` wipes after the message.
         var secret_value: ?[]const u8 = null;
         const is_request = switch (msg.header.kind) {
             .request => true,
@@ -370,6 +531,7 @@ pub const Engine = struct {
             .hello, .welcome, .registered, .reply, .read, .state, .follow, .events, .resync, .error_msg => false,
         };
         defer std.crypto.secureZero(u8, self.body_buf);
+        defer std.crypto.secureZero(u8, std.mem.asBytes(self.request));
         if (is_request) {
             const sealed = api.seal(&self.seal_key, msg.header, msg.body, self.body_buf, self.request) catch |err| switch (err) {
                 error.BodyTooLarge, error.BodySizeMismatch, error.CrcMismatch => return self.callRefused(c, msg, .invalid_input),
@@ -378,24 +540,30 @@ pub const Engine = struct {
             };
             frame.sealed = sealed.body;
             secret_value = sealed.secret_value;
+            if (try self.guardSecrets(sealed)) |code| return self.callRefused(c, msg, code);
+            frame.sealed = self.redactLabel(frame.sealed);
         }
         const raw: input.Raw = .{ .frame = frame };
         const in = input.validate(&raw) catch |err| return self.callRefused(c, msg, input.refusal(err));
-        try self.applyInput(&in);
+        try self.applyInput(&in, secret_value);
         const core_answer = self.outputs.answer orelse return;
         switch (core_answer) {
             .registered => |id| {
                 const body: api.Registered = .{ .session = id };
-                socket.sendMessage(c.fd, self.out_buf, .registered, @backingInt(id), 0, &body) catch |err| switch (err) {
-                    error.SendFailed => self.closeConn(c),
-                };
+                self.send(c, .registered, @backingInt(id), 0, &body);
             },
             .reply => |reply| {
-                if (secret_value) |value| switch (reply) {
-                    .accepted => |a| if (a.secret) |id| {
-                        self.vault.put(id, value) catch |err| switch (err) {
-                            error.Full, error.TooLong => return self.callRefused(c, msg, .table_full),
-                        };
+                // A repeat of a `secrets.add` answered with its first reply, after a restart
+                // emptied the vault: its digest, made with the same key, shows it carries the
+                // same value, which goes back in the vault while the secret still exists. A
+                // secret deleted since stays deleted.
+                if (secret_value) |v| switch (reply) {
+                    .accepted => |acc| if (acc.secret) |id| {
+                        if (indexOf(&self.store.state.secrets, id) != null and !self.vault.has(id)) {
+                            self.vault.put(id, v) catch |err| switch (err) {
+                                error.Full, error.TooLong => {},
+                            };
+                        }
                     },
                     .refused => {},
                 };
@@ -406,6 +574,66 @@ pub const Engine = struct {
         try self.publish();
     }
 
+    /// Refuses a `secrets.add` whose name or hosts hold its own value, before anything of it is
+    /// written: they enter the state and the log as they are. A client checks the same before it
+    /// sends, so a refusal here is for a client that did not.
+    fn guardSecrets(self: *Engine, sealed: api.Sealed) error{OutOfMemory}!?api.ErrorCode {
+        _ = self;
+        const value = sealed.secret_value orelse return null;
+        if (value.len == 0) return .invalid_input;
+        var req: api.SealedRequest = undefined;
+        api.decodeAll(api.SealedRequest, sealed.body, &req) catch |err| switch (err) {
+            error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return .invalid_input,
+        };
+        switch (req.call) {
+            .secrets => |s| switch (s) {
+                .add => |*a| {
+                    if (secret_vault.Vault.holdsValue(value, a.name.slice())) return .invalid_input;
+                    for (a.allowed_hosts.constSlice()) |*h| {
+                        if (secret_vault.Vault.holdsValue(value, h.slice())) return .invalid_input;
+                    }
+                },
+                .list, .attach, .detach, .delete => {},
+            },
+            .engine, .computers, .network, .checkpoints, .links, .ports, .record, .receipts => {},
+        }
+        return null;
+    }
+
+    /// A checkpoint's label is text a caller chose that enters the state, the log and the
+    /// events: a secret's value in it is replaced by the secret's placeholder before the core
+    /// sees it. The request is encoded again in `body_buf`, in place of `sealed`.
+    fn redactLabel(self: *Engine, sealed: []const u8) []const u8 {
+        var req: api.SealedRequest = undefined;
+        api.decodeAll(api.SealedRequest, sealed, &req) catch |err| switch (err) {
+            // Validation refuses it by name.
+            error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return sealed,
+        };
+        const label = switch (req.call) {
+            .checkpoints => |*cp| switch (cp.*) {
+                .create => |*cr| if (cr.label) |*l| l else return sealed,
+                .list, .restore, .fork, .diff => return sealed,
+            },
+            .engine, .computers, .network, .secrets, .links, .ports, .record, .receipts => return sealed,
+        };
+        const text = label.checkedSlice() orelse return sealed;
+        if (!self.vault.appearsIn(text)) return sealed;
+        const redacted = self.vault.redact(self.gpa, text) catch return sealed;
+        defer {
+            std.crypto.secureZero(u8, redacted);
+            self.gpa.free(redacted);
+        }
+        label.* = api.Label.init(redacted[0..@min(redacted.len, api.Label.capacity)]) catch |err| switch (err) {
+            error.TooLong => return sealed,
+        };
+        var out: [api.body_size_max]u8 = undefined;
+        const bytes = api.encodeToBuffer(api.SealedRequest, &req, &out) catch |err| switch (err) {
+            error.NoSpace => return sealed,
+        };
+        @memcpy(self.body_buf[0..bytes.len], bytes);
+        return self.body_buf[0..bytes.len];
+    }
+
     fn callRefused(self: *Engine, c: *Conn, msg: *const socket.Message, code: api.ErrorCode) void {
         self.reply.* = .{ .call = .{ .refused = code } };
         self.sendReply(c, msg);
@@ -413,7 +641,9 @@ pub const Engine = struct {
 
     /// Applies one validated input and, when it changed the state, makes it durable: its slot,
     /// then its record lines, both flushed. Nothing it produced has left the engine yet.
-    fn applyInput(self: *Engine, in: *const input.Input) RunError!void {
+    /// `secret_value` is the value of a `secrets.add`: it goes into the vault before the input's
+    /// record lines are written, so they are written with it known.
+    fn applyInput(self: *Engine, in: *const input.Input, secret_value: ?[]const u8) RunError!void {
         core.apply(self.store.state, in, self.outputs) catch |err| switch (err) {
             error.CountersExhausted => return error.CountersExhausted,
         };
@@ -423,28 +653,38 @@ pub const Engine = struct {
             if (local < self.next_clock_ns) self.next_clock_ns = local;
         }
         if (!self.outputs.changed) return;
-        try self.store.append(&in.body);
+        const wall_ns = try self.store.append(&in.body);
         self.stats.inputs_flushed += 1;
         if (self.opts.crash_after_flushes) |n| {
             if (self.stats.inputs_flushed >= n) return error.Crashed;
         }
-        self.recording.record(self.store.state, self.outputs.first_event, self.outputs.last_event) catch |err| switch (err) {
-            error.WriteFailed, error.Damaged, error.VersionUnsupported, error.ReadFailed, error.NameTooLong => return error.WriteFailed,
-            error.OutOfMemory => return error.OutOfMemory,
-        };
+        // The vault follows the secrets this input added and deleted. A value is kept only for
+        // a secret this input added: a repeated `secrets.add` whose secret was deleted since
+        // never brings its value back.
         if (self.outputs.first_event != 0) {
             var seq = self.outputs.first_event;
             while (seq <= self.outputs.last_event) : (seq += 1) {
                 const r = self.store.state.ring.get(seq) orelse continue;
                 switch (r.event) {
+                    .secret_added => |e| if (secret_value) |v| {
+                        // The vault holds as many values as the state holds secrets, and only
+                        // theirs, so there is always room.
+                        self.vault.put(e.secret, v) catch |err| switch (err) {
+                            error.Full, error.TooLong => {},
+                        };
+                    },
                     .secret_deleted => |e| self.vault.remove(e.secret),
                     .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state => {},
                     .computer_dropped, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked => {},
-                    .secret_added, .secret_host, .secret_attached, .secret_detached, .link_requested => {},
+                    .secret_host, .secret_attached, .secret_detached, .link_requested => {},
                     .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished => {},
                 }
             }
         }
+        self.recording.record(self.store.state, self.outputs.first_event, self.outputs.last_event, wall_ns) catch |err| switch (err) {
+            error.WriteFailed, error.Damaged, error.VersionUnsupported, error.ReadFailed, error.NameTooLong => return error.WriteFailed,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
     }
 
     /// Once an input is durable and its caller answered: the events to every follower, the
@@ -464,19 +704,50 @@ pub const Engine = struct {
     }
 
     fn issue(self: *Engine, row: *const core.EffectRow) void {
+        switch (row.effect) {
+            // A secret whose value the engine does not hold, as after a restart before it is
+            // added again, cannot be handed to a computer: attaching it fails by name.
+            .attach_secret => |e| if (!self.vault.has(e.secret)) {
+                self.sink.complete(row, .{ .failed = .failed }) catch |err| switch (err) {
+                    error.Full => {},
+                };
+                return;
+            },
+            .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer => {},
+            .update_network_mode, .allow_host, .revoke_host, .detach_secret, .delete_secret => {},
+            .create_checkpoint, .restore_checkpoint, .fork_computer, .open_link, .open_link_and_callback, .open_port, .close_port => {},
+        }
         self.opts.driver.issue(row, &self.sink);
     }
 
     fn fromDriver(self: *Engine, pending: drivers.Sink.Pending) RunError!void {
-        const raw: input.Raw = switch (pending) {
+        var raw: input.Raw = switch (pending) {
             .driver => |d| .{ .driver = d },
             .observation => |o| .{ .observation = o },
         };
+        // A URL a program inside asked to open is text it chose: a secret's value in it is
+        // replaced by the secret's placeholder before it enters the state, the log or an event.
+        switch (raw) {
+            .observation => |*o| switch (o.*) {
+                .link_requested => |*l| if (l.url.checkedSlice()) |text| if (self.vault.appearsIn(text)) {
+                    const redacted = try self.vault.redact(self.gpa, text);
+                    defer {
+                        std.crypto.secureZero(u8, redacted);
+                        self.gpa.free(redacted);
+                    }
+                    l.url = api.Url.init(redacted[0..@min(redacted.len, api.Url.capacity)]) catch |err| switch (err) {
+                        error.TooLong => return,
+                    };
+                },
+                .port_finished => {},
+            },
+            .frame, .driver, .clock => {},
+        }
         // A driver's word that fails validation is dropped: nothing it said reaches the core.
         const in = input.validate(&raw) catch |err| switch (err) {
             error.InvalidInput, error.InvalidHost, error.VersionUnsupported => return,
         };
-        try self.applyInput(&in);
+        try self.applyInput(&in, null);
         try self.publish();
     }
 
@@ -488,7 +759,7 @@ pub const Engine = struct {
         const in = input.validate(&raw) catch |err| switch (err) {
             error.InvalidInput, error.InvalidHost, error.VersionUnsupported => return,
         };
-        try self.applyInput(&in);
+        try self.applyInput(&in, null);
         try self.publish();
     }
 
@@ -499,10 +770,7 @@ pub const Engine = struct {
     fn startFollow(self: *Engine, c: *Conn, msg: *const socket.Message) void {
         var f: api.Follow = undefined;
         socket.decodeBody(.follow, msg, &f) catch |err| switch (err) {
-            error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => {
-                self.sendError(c, .invalid_input);
-                return self.closeConn(c);
-            },
+            error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return self.closeWith(c, .invalid_input),
         };
         c.follow = .{ .history = f.history, .after = @backingInt(f.after) };
         self.pushEvents(c);
@@ -517,7 +785,7 @@ pub const Engine = struct {
                     const body: api.Resync = .{ .history = st.history, .last_event = st.lastEvent() };
                     // The follower stops here: it reads the whole state, then follows again.
                     c.follow = null;
-                    socket.sendMessage(c.fd, self.out_buf, .resync, 0, 0, &body) catch self.closeConn(c);
+                    self.send(c, .resync, 0, 0, &body);
                     return;
                 },
                 .events => {
@@ -531,12 +799,8 @@ pub const Engine = struct {
                             // `n` is at most the message's capacity.
                             error.Full => break,
                         };
-                        socket.sendMessage(c.fd, self.out_buf, .events, 0, 0, &msg) catch |err| switch (err) {
-                            error.SendFailed => {
-                                self.closeConn(c);
-                                return;
-                            },
-                        };
+                        self.send(c, .events, 0, 0, &msg);
+                        if (!c.live()) return;
                         at += n;
                     }
                     f.after = @backingInt(records[records.len - 1].seq);
@@ -584,9 +848,7 @@ pub const Engine = struct {
     }
 
     fn sendReply(self: *Engine, c: *Conn, msg: *const socket.Message) void {
-        socket.sendMessage(c.fd, self.out_buf, .reply, msg.header.session, msg.header.number, self.reply) catch |err| switch (err) {
-            error.SendFailed => self.closeConn(c),
-        };
+        self.send(c, .reply, msg.header.session, msg.header.number, self.reply);
     }
 
     fn readRefused(self: *Engine, c: *Conn, msg: *const socket.Message, code: api.ErrorCode) void {
@@ -624,9 +886,8 @@ pub const Engine = struct {
                 // A part is at most one chunk.
                 error.TooLong => return self.closeConn(c),
             };
-            socket.sendMessage(c.fd, self.out_buf, .state, msg.header.session, msg.header.number, self.chunk) catch |err| switch (err) {
-                error.SendFailed => return self.closeConn(c),
-            };
+            self.send(c, .state, msg.header.session, msg.header.number, self.chunk);
+            if (!c.live()) return;
         }
     }
 
@@ -758,6 +1019,7 @@ pub const Engine = struct {
             },
             .ports => |p| switch (p) {
                 .list => |f| {
+                    if (f.computer) |id| if (indexOf(&st.computers, id) == null) return self.refuse(.unknown_computer);
                     self.reply.* = .{ .read = .{ .ports_list = .{ .rows = .{} } } };
                     for (st.ports.constSlice()) |row| {
                         if (f.computer) |id| if (row.computer != id) continue;
@@ -811,8 +1073,7 @@ pub const Engine = struct {
             return .{ .text = try self.gpa.alloc(u8, 0) };
         };
         var out: std.ArrayList(u8) = .empty;
-        errdefer out.deinit(self.gpa);
-        _ = recorder.query(self.gpa, scope.dirZ(), q, &out) catch |err| {
+        _ = recorder.query(self.gpa, scope.dirZ(), scope.computer, q, &out) catch |err| {
             out.deinit(self.gpa);
             return switch (err) {
                 error.OutOfMemory => error.OutOfMemory,
@@ -820,13 +1081,31 @@ pub const Engine = struct {
                 error.VersionUnsupported => .{ .refused = .version_unsupported },
             };
         };
+        errdefer out.deinit(self.gpa);
         return .{ .text = try out.toOwnedSlice(self.gpa) };
     }
 
-    /// Text that leaves the engine is checked once more for a secret's value: the record never
-    /// holds one, and if a bug ever put one there it is refused here rather than handed out.
-    fn leaksSecret(self: *const Engine, text: []const u8) bool {
-        return self.vault.appearsIn(text);
+    fn vaultHolds(vault: *const secret_vault.Vault, text: []const u8) bool {
+        return vault.appearsIn(text);
+    }
+
+    /// Lines that leave the engine are checked once more for a secret's value, in the text they
+    /// took from outside: the record never holds one, and if a bug ever put one there it is
+    /// refused here rather than handed out. The engine's own words in a line are not looked at,
+    /// so a short value such as `1` never refuses a clean record.
+    fn linesLeak(self: *const Engine, lines: []const receipts.Line) bool {
+        return receipts.anyString(lines, &self.vault, vaultHolds);
+    }
+
+    fn textLeaks(self: *const Engine, text: []const u8) error{OutOfMemory}!bool {
+        var arena: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena.deinit();
+        const lines = receipts.parseLines(arena.allocator(), text) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            // Lines that do not read are not handed out either.
+            error.Damaged => return true,
+        };
+        return self.linesLeak(lines);
     }
 
     fn recordQuery(self: *Engine, q: *const api.RecordQuery) error{OutOfMemory}!Answered {
@@ -837,7 +1116,7 @@ pub const Engine = struct {
         };
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(self.gpa);
-        const page = recorder.query(self.gpa, scope.dirZ(), .{
+        const page = recorder.query(self.gpa, scope.dirZ(), scope.computer, .{
             .since_ns = q.since_ns,
             .until_ns = q.until_ns,
             .kinds = q.kinds,
@@ -854,7 +1133,7 @@ pub const Engine = struct {
             error.Damaged, error.ReadFailed, error.NameTooLong => return self.refuse(.log_damaged),
             error.VersionUnsupported => return self.refuse(.version_unsupported),
         };
-        if (self.leaksSecret(out.items)) return self.refuse(.not_allowed);
+        if (try self.textLeaks(out.items)) return self.refuse(.not_allowed);
         if (page.lines == 0 and page.next_seq != null) return self.refuse(.source_full);
         self.reply.* = .{
             .read = .{
@@ -884,6 +1163,7 @@ pub const Engine = struct {
             .page => return .{ .refused = .log_damaged },
             .text => |t| t,
         };
+        errdefer self.gpa.free(text);
         const lines = receipts.parseLines(arena, text) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Damaged => {
@@ -964,19 +1244,21 @@ pub const Engine = struct {
 
     const Found = struct { parsed: Parsed, receipt: receipts.Receipt, computer: api.ComputerId };
 
-    fn findReceipt(self: *Engine, arena: std.mem.Allocator, id: api.ReceiptId) error{OutOfMemory}!?Found {
+    /// The receipt named `id`, searched for in every computer's record of this history. A record
+    /// that does not read is said so by name, never taken for one without the receipt.
+    fn findReceipt(self: *Engine, arena: std.mem.Allocator, id: api.ReceiptId) error{OutOfMemory}!union(enum) { ok: Found, refused: api.ErrorCode } {
         for (self.recording.computers.keys()) |computer| {
             const p = switch (try self.parsedRecord(arena, @fromBackingInt(computer))) {
-                .refused => continue,
+                .refused => |code| return .{ .refused = code },
                 .ok => |p| p,
             };
             if (receipts.receiptEndingAt(p.name, p.lines, p.marks, @backingInt(id))) |r| {
-                return .{ .parsed = p, .receipt = r, .computer = @fromBackingInt(computer) };
+                return .{ .ok = .{ .parsed = p, .receipt = r, .computer = @fromBackingInt(computer) } };
             } else |err| switch (err) {
                 error.UnknownReceipt, error.UnknownCheckpoint => self.gpa.free(p.text),
             }
         }
-        return null;
+        return .{ .refused = .unknown_receipt };
     }
 
     fn receiptGet(self: *Engine, g: *const api.ReceiptGet) error{OutOfMemory}!Answered {
@@ -985,7 +1267,10 @@ pub const Engine = struct {
         const arena = arena_state.allocator();
         switch (g.*) {
             .by_id => |id| {
-                const found = (try self.findReceipt(arena, id)) orelse return self.refuse(.unknown_receipt);
+                const found = switch (try self.findReceipt(arena, id)) {
+                    .refused => |code| return self.refuse(code),
+                    .ok => |f| f,
+                };
                 defer self.gpa.free(found.parsed.text);
                 return self.putReceipt(arena, &found.receipt, found.computer);
             },
@@ -1039,10 +1324,7 @@ pub const Engine = struct {
                 error.TooLong => null,
             };
         }
-        var check: std.Io.Writer.Allocating = .init(arena);
-        var jw: json.Stringify = .{ .writer = &check.writer };
-        json.write(&jw, api.Receipt, out) catch return error.OutOfMemory;
-        if (self.leaksSecret(check.written())) return self.refuse(.not_allowed);
+        if (self.linesLeak(r.lines)) return self.refuse(.not_allowed);
         return .reply;
     }
 
@@ -1050,14 +1332,19 @@ pub const Engine = struct {
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        const dest: ?[]const u8 = if (e.dest_path) |*d| d.slice() else null;
+        const dest: ?[]const u8 = if (e.dest_path) |*d| d.checkedSlice() orelse return self.refuse(.invalid_input) else null;
         switch (e.format) {
             .bundle => if (dest == null) return self.refuse(.invalid_input),
             .markdown, .jsonl => {},
         }
-        const found = (try self.findReceipt(arena, e.receipt)) orelse return self.refuse(.unknown_receipt);
+        if (dest) |d| if (self.unsafeDest(d, e.format)) |code| return self.refuse(code);
+        const found = switch (try self.findReceipt(arena, e.receipt)) {
+            .refused => |code| return self.refuse(code),
+            .ok => |f| f,
+        };
         defer self.gpa.free(found.parsed.text);
         const r = &found.receipt;
+        if (self.linesLeak(r.lines)) return self.refuse(.not_allowed);
         switch (e.format) {
             .markdown, .jsonl => {
                 const fmt: receipts.Format = switch (e.format) {
@@ -1065,41 +1352,112 @@ pub const Engine = struct {
                     .jsonl, .bundle => .jsonl,
                 };
                 const text = try receipts.render(arena, r, fmt, e.include_record, e.include_diffs);
-                if (self.leaksSecret(text)) return self.refuse(.not_allowed);
-                const path = dest orelse return .{ .text_chunks = try self.gpa.dupe(u8, text) };
-                const split = std.fs.path.dirname(path) orelse ".";
-                writeExportFile(split, std.fs.path.basename(path), text) catch |err| switch (err) {
+                const path = dest orelse {
+                    // Text handed back must fit what one connection may hold; a longer export
+                    // is written to a file.
+                    if (text.len > self.opts.out_queue_max / 2) return self.refuse(.source_full);
+                    return .{ .text_chunks = try self.gpa.dupe(u8, text) };
+                };
+                writeExportFile(std.fs.path.dirname(path).?, std.fs.path.basename(path), text) catch |err| switch (err) {
                     error.WriteFailed, error.NameTooLong => return self.refuse(.write_failed),
                 };
             },
             .bundle => {
-                const b = try receipts.bundle(arena, r);
-                for ([_][]const u8{ b.receipt_md, b.record_jsonl, b.diffs_json }) |t| {
-                    if (self.leaksSecret(t)) return self.refuse(.not_allowed);
-                }
-                const dir = dest.?;
-                var dir_buf: sys.PathBuf = undefined;
-                const dz = sys.pathZ(&dir_buf, "{s}", .{dir}) catch return self.refuse(.invalid_input);
-                sys.mkdirPrivate(dz) catch return self.refuse(.write_failed);
-                for ([_][2][]const u8{ .{ "receipt.md", b.receipt_md }, .{ "record.jsonl", b.record_jsonl }, .{ "diffs.json", b.diffs_json } }) |f| {
-                    writeExportFile(dir, f[0], f[1]) catch |err| switch (err) {
-                        error.WriteFailed, error.NameTooLong => return self.refuse(.write_failed),
-                    };
-                }
+                const b = try receipts.bundle(arena, r, e.include_record, e.include_diffs);
+                writeBundle(dest.?, &b) catch |err| switch (err) {
+                    error.WriteFailed, error.NameTooLong => return self.refuse(.write_failed),
+                };
             },
         }
         self.reply.* = .{ .read = .{ .receipts_export = .{ .written = e.dest_path.? } } };
         return .reply;
     }
+
+    /// Why an export may not be written at `path`, or null when it may. The path is absolute,
+    /// names no `.` or `..`, holds no zero byte, passes through no symbolic link, and is not in
+    /// the engine's data: an export never writes over the engine's own files.
+    fn unsafeDest(self: *const Engine, path: []const u8, format: api.ExportFormat) ?api.ErrorCode {
+        if (path.len < 2 or path[0] != '/' or path[path.len - 1] == '/') return .invalid_input;
+        if (std.mem.indexOfScalar(u8, path, 0) != null) return .invalid_input;
+        var parts = std.mem.splitScalar(u8, path[1..], '/');
+        while (parts.next()) |part| {
+            if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return .invalid_input;
+        }
+        // Every directory on the way, and the file itself if it is there, is checked without
+        // following a link.
+        var at: usize = 1;
+        while (at <= path.len) : (at += 1) {
+            if (at != path.len and path[at] != '/') continue;
+            var buf: sys.PathBuf = undefined;
+            const prefix = sys.pathZ(&buf, "{s}", .{path[0..at]}) catch return .invalid_input;
+            const info = sys.stat(prefix) catch |err| switch (err) {
+                error.NotFound => if (at == path.len) break else return .invalid_input,
+                error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return .not_allowed,
+            };
+            switch (info.kind) {
+                .symlink, .socket, .other => return .not_allowed,
+                .directory => if (at == path.len) switch (format) {
+                    .bundle => {},
+                    .markdown, .jsonl => return .invalid_input,
+                },
+                .file => if (at != path.len) return .invalid_input else switch (format) {
+                    .bundle => return .invalid_input,
+                    .markdown, .jsonl => {},
+                },
+            }
+        }
+        var data_buf: [sys.path_max]u8 = undefined;
+        const data = sys.realpath(self.dir.root[0..self.dir.root_len :0], &data_buf) catch return .not_allowed;
+        if (std.mem.eql(u8, path, data) or (std.mem.startsWith(u8, path, data) and path[data.len] == '/')) return .not_allowed;
+        return null;
+    }
 };
 
-const chunk_size = @FieldType(api.StateChunk, "bytes").capacity;
-
-/// Writes one exported file, as the user who runs the engine, only that user may read it.
+/// Writes one exported file, as the user who runs the engine; only that user may read it.
 fn writeExportFile(dir: []const u8, name: []const u8, text: []const u8) (sys.WriteError || error{NameTooLong})!void {
     var buf: sys.PathBuf = undefined;
     try sys.writeFileAtomic(try sys.pathZ(&buf, "{s}", .{dir}), name, text);
 }
+
+/// Writes a bundle's files into a new directory beside `dest`, flushed, then puts it at `dest`
+/// in one rename or swap: a reader sees the old bundle or the new, never a mix of the two.
+fn writeBundle(dest: []const u8, b: *const receipts.Bundle) (sys.WriteError || error{NameTooLong})!void {
+    const parent = std.fs.path.dirname(dest).?;
+    var name_buf: [96]u8 = undefined;
+    const staging_name = try sys.uniqueName(&name_buf, ".silo-export-");
+    var staging_buf: sys.PathBuf = undefined;
+    const staging = try sys.pathZ(&staging_buf, "{s}/{s}", .{ parent, staging_name });
+    try sys.mkdirExclusive(staging);
+    var placed = false;
+    defer if (!placed) removeStaging(staging);
+    try sys.writeFileAtomic(staging, "receipt.md", b.receipt_md);
+    if (b.record_jsonl) |t| try sys.writeFileAtomic(staging, "record.jsonl", t);
+    if (b.diffs_json) |t| try sys.writeFileAtomic(staging, "diffs.json", t);
+    try sys.flushDir(staging);
+    var dest_buf: sys.PathBuf = undefined;
+    const dz = try sys.pathZ(&dest_buf, "{s}", .{dest});
+    const how = try sys.renameOrSwap(staging, dz);
+    placed = true;
+    var parent_buf: sys.PathBuf = undefined;
+    try sys.flushDir(try sys.pathZ(&parent_buf, "{s}", .{parent}));
+    switch (how) {
+        .renamed => {},
+        // The old bundle is now where the new one was made.
+        .swapped => removeStaging(staging),
+    }
+}
+
+/// Removes a directory of exported files the engine made, and the files in it.
+fn removeStaging(dir: [:0]const u8) void {
+    for ([_][]const u8{ "receipt.md", "record.jsonl", "diffs.json" }) |name| {
+        var buf: sys.PathBuf = undefined;
+        const p = sys.pathZ(&buf, "{s}/{s}", .{ dir, name }) catch continue;
+        sys.unlink(p) catch {};
+    }
+    _ = std.c.rmdir(dir.ptr);
+}
+
+const chunk_size = @FieldType(api.StateChunk, "bytes").capacity;
 
 fn summaryOf(row: *const api.ComputerRow) api.ComputerSummary {
     return .{

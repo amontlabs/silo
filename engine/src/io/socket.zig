@@ -97,6 +97,14 @@ extern "c" fn getpeereid(fd: c_int, euid: *c.uid_t, egid: *c.gid_t) c_int;
 
 const Ucred = extern struct { pid: i32, uid: u32, gid: u32 };
 
+/// Whether the peer of `fd` is the user `expected`, as the kernel knows it. It reads nothing
+/// from the socket. Both the engine, of a caller, and the client, of the engine, check it before
+/// one byte of a message passes.
+pub fn peerIs(fd: Fd, expected: sys.Uid) bool {
+    const uid = peerUid(fd) orelse return false;
+    return uid == expected;
+}
+
 /// The user on the other end of a Unix socket, as the kernel knows it. It reads nothing from the
 /// socket.
 pub fn peerUid(fd: Fd) ?sys.Uid {
@@ -136,6 +144,12 @@ pub fn sendAll(fd: Fd, bytes: []const u8) SendError!void {
 
 /// Reads exactly `buf.len` bytes; returns fewer only at the end of the stream.
 pub fn recvFull(fd: Fd, buf: []u8) RecvError!usize {
+    var count: u64 = 0;
+    return recvCounted(fd, buf, &count);
+}
+
+/// As `recvFull`, adding every byte read to `count`, also the bytes of a read that then fails.
+pub fn recvCounted(fd: Fd, buf: []u8, count: *u64) RecvError!usize {
     var done: usize = 0;
     while (done < buf.len) {
         const rc = c.read(fd, buf[done..].ptr, buf.len - done);
@@ -145,8 +159,37 @@ pub fn recvFull(fd: Fd, buf: []u8) RecvError!usize {
         };
         if (rc == 0) break;
         done += @intCast(rc);
+        count.* += @intCast(rc);
     }
     return done;
+}
+
+/// Reads what is there, up to `buf.len` bytes, without waiting: the bytes read, `0` at the end
+/// of the stream, or null when nothing is there yet.
+pub fn recvSome(fd: Fd, buf: []u8) RecvError!?usize {
+    while (true) {
+        const rc = c.read(fd, buf.ptr, buf.len);
+        if (rc >= 0) return @intCast(rc);
+        switch (c.errno(rc)) {
+            .INTR => continue,
+            .AGAIN => return null,
+            else => return error.RecvFailed,
+        }
+    }
+}
+
+/// Sends what the socket takes now, without waiting; returns the bytes sent.
+pub fn sendSome(fd: Fd, bytes: []const u8) SendError!usize {
+    const flags: u32 = if (builtin.os.tag == .linux) std.os.linux.MSG.NOSIGNAL else 0;
+    while (true) {
+        const rc = c.send(fd, bytes.ptr, bytes.len, flags);
+        if (rc >= 0) return @intCast(rc);
+        switch (c.errno(rc)) {
+            .INTR => continue,
+            .AGAIN => return 0,
+            else => return error.SendFailed,
+        }
+    }
 }
 
 /// Whether `fd` has bytes to read within `timeout_ms` (-1 waits for ever).
@@ -189,10 +232,9 @@ pub const Received = union(enum) {
 /// Reads one frame into `buf`. `read_count` grows by every byte read.
 pub fn readFrame(fd: Fd, buf: *FrameBuf, read_count: *u64) Received {
     const head = buf[0..api.header_size];
-    const got = recvFull(fd, head) catch |err| switch (err) {
+    const got = recvCounted(fd, head, read_count) catch |err| switch (err) {
         error.RecvFailed => return .bad,
     };
-    read_count.* += got;
     if (got == 0) return .closed;
     if (got != api.header_size) return .bad;
     const header = api.decodeHeader(head) catch |err| switch (api.headerVerdict(err)) {
@@ -200,10 +242,9 @@ pub fn readFrame(fd: Fd, buf: *FrameBuf, read_count: *u64) Received {
         .refuse => |code| return .{ .refuse = code },
     };
     const body = buf[api.header_size..][0..header.body_size];
-    const n = recvFull(fd, body) catch |err| switch (err) {
+    const n = recvCounted(fd, body, read_count) catch |err| switch (err) {
         error.RecvFailed => return .bad,
     };
-    read_count.* += n;
     if (n != body.len) return .bad;
     api.checkFrame(header, body) catch |err| switch (api.frameVerdict(err)) {
         .close => return .bad,
@@ -226,6 +267,24 @@ pub fn sendMessage(
         error.NoSpace => return error.SendFailed,
     };
     try sendRaw(fd, buf, kind, session, number, body.len);
+}
+
+/// Encodes a whole message of `kind` into `buf` and returns its bytes.
+pub fn encodeMessage(buf: *FrameBuf, comptime kind: api.Kind, session: u64, number: u64, value: *const api.Body(kind)) []const u8 {
+    const body = api.encodeToBuffer(api.Body(kind), value, buf[api.header_size..]) catch |err| switch (err) {
+        // Every body fits in a frame: the protocol checks it when compiling.
+        error.NoSpace => unreachable,
+    };
+    const header: api.Header = .{
+        .version = api.version,
+        .kind = kind,
+        .body_size = @intCast(body.len),
+        .body_crc = api.crc32c(body),
+        .session = session,
+        .number = number,
+    };
+    api.encodeHeader(header, buf[0..api.header_size]);
+    return buf[0 .. api.header_size + body.len];
 }
 
 /// Sends the frame whose body is already in `buf` after the header.

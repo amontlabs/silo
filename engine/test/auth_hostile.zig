@@ -15,6 +15,7 @@ const loop = @import("loop");
 const drivers = @import("drivers");
 const client_mod = @import("client");
 const support = @import("support");
+const recorder = @import("recorder");
 
 const api = engine.api;
 const sys = io.sys;
@@ -84,12 +85,6 @@ const Raw = struct {
     }
 };
 
-fn refuseEveryone(_: ?*anyopaque, fd: sys.Fd) bool {
-    // The engine's user is someone else: the kernel's word on this peer cannot match.
-    const uid = socket.peerUid(fd) orelse return false;
-    return uid == sys.geteuid() +% 1;
-}
-
 fn refusedOne(e: *loop.Engine) bool {
     return @atomicLoad(u64, &e.stats.refused_peers, .acquire) == 1;
 }
@@ -98,7 +93,8 @@ test "a peer of another user is closed before one byte of it is read" {
     var tmp = try support.TmpDir.make("auth-uid");
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .peer_auth = .{ .allows_fn = refuseEveryone } });
+    // The engine's own check, with `getpeereid` or `SO_PEERCRED`, against a user this test is not.
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .peer_auth = .{ .expected_uid = sys.geteuid() +% 1 } });
     var stopped = false;
     defer if (!stopped) r.stop(gpa) catch {};
 
@@ -146,30 +142,57 @@ test "a frame that claims another origin is refused, and a socket of computers r
         try testing.expectEqual(@as(u64, 0), r.engine.state().last_input);
     }
     {
-        // The same engine, its socket taken as one inside a computer: MVP refuses every call.
+        // The same engine, its socket taken as one inside a computer: MVP refuses every way in,
+        // a hello, a register, a request, a read and a follow, before anything is read.
         const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .origin = .computer });
         defer r.stop(gpa) catch {};
-        var raw = try Raw.open(tmp.path());
-        defer raw.close();
-        try raw.hello();
-        try socket.sendRaw(raw.fd, raw.buf, .register, 0, 0, 0);
-        var n: u64 = 0;
-        const got = socket.readFrame(raw.fd, raw.buf, &n);
-        try testing.expectEqual(api.Kind.reply, got.message.header.kind);
-        try testing.expectEqual(api.Reply{ .refused = .not_allowed }, try callReply(&got.message));
-
-        // A request for a session the host opened is refused too, and changes nothing.
-        const start: api.Call = .{ .computers = .{ .setup = .{ .name = try api.Name.init("main"), .network_mode = .closed } } };
-        const req: api.Request = .{ .history = r.engine.state().history, .call = start };
-        const b = try api.encodeToBuffer(api.Request, &req, raw.buf[api.header_size..]);
-        try socket.sendRaw(raw.fd, raw.buf, .request, 1, 1, b.len);
-        const got2 = socket.readFrame(raw.fd, raw.buf, &n);
-        switch (try callReply(&got2.message)) {
-            .refused => {},
-            .accepted => return error.TestUnexpectedResult,
+        const history = r.engine.state().history;
+        const before = r.engine.state().ring.last;
+        for (std.enums.values(api.Kind)) |kind| {
+            switch (kind) {
+                .hello, .register, .request, .read, .follow => {},
+                .welcome, .registered, .reply, .state, .events, .resync, .error_msg => continue,
+            }
+            var raw = try Raw.open(tmp.path());
+            defer raw.close();
+            const len: usize = switch (kind) {
+                .hello => blk: {
+                    var h: api.Hello = .{ .versions = .{}, .role = .command };
+                    try h.versions.append(1);
+                    break :blk (try api.encodeToBuffer(api.Hello, &h, raw.buf[api.header_size..])).len;
+                },
+                .request, .read => blk: {
+                    const req: api.Request = .{ .history = history, .call = .{ .engine = .snapshot } };
+                    break :blk (try api.encodeToBuffer(api.Request, &req, raw.buf[api.header_size..])).len;
+                },
+                .follow => blk: {
+                    const f: api.Follow = .{ .history = history, .after = @fromBackingInt(0) };
+                    break :blk (try api.encodeToBuffer(api.Follow, &f, raw.buf[api.header_size..])).len;
+                },
+                else => 0,
+            };
+            socket.sendRaw(raw.fd, raw.buf, kind, if (kind == .request) 1 else 0, if (kind == .request) 1 else 0, len) catch |err| switch (err) {
+                error.SendFailed => {},
+            };
+            try testing.expectEqual(@as(?api.ErrorCode, .not_allowed), try raw.errorThenClose());
         }
+        try testing.expectEqual(before, r.engine.state().ring.last);
         try testing.expectEqual(@as(u16, 0), r.engine.state().computers.len);
+        try testing.expectEqual(@as(u64, 0), r.engine.stats.bytes_read);
     }
+}
+
+test "the client checks the engine's user before it sends a byte" {
+    var tmp = try support.TmpDir.make("auth-client");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
+    defer r.stop(gpa) catch {};
+    // A client told the engine runs as another user finds it does not, and sends it nothing.
+    try testing.expectError(error.Unauthenticated, client_mod.Client.open(gpa, tmp.path(), .{ .expected_uid = sys.geteuid() +% 1 }));
+    const cl = try client_mod.Client.open(gpa, tmp.path(), .{});
+    defer cl.close();
+    try testing.expectEqual(@as(u64, 1), try lastEvent(cl));
 }
 
 const Malformed = enum { bad_magic, bad_version, bad_crc, oversized, reserved_not_zero, unknown_kind, short_body };
@@ -287,11 +310,27 @@ test "a secret's value is in no file, snapshot, event, record line or export" {
     } } }))).secret.?;
     _ = try accepted(try cl.call(&.{ .secrets = .{ .attach = .{ .secret = secret, .computer = main, .env_var = try api.EnvVar.init("GITHUB_TOKEN") } } }));
     try support.waitIdle(tmp.path());
-    _ = try accepted(try cl.call(&.{ .checkpoints = .{ .create = .{ .computer = main, .label = try api.Label.init("one") } } }));
+    // Short values, such as a digit or a word of the record's own, are taken out of text from
+    // outside and never out of a line's keys, numbers, words or hashes.
+    for ([_][2][]const u8{ .{ "digit", "1" }, .{ "word", "fact" } }) |sv| {
+        var h2: api.SecretHosts = .{};
+        try h2.append(try api.Host.init("pypi.org"));
+        _ = try accepted(try cl.call(&.{ .secrets = .{ .add = .{ .name = try api.SecretName.init(sv[0]), .allowed_hosts = h2, .value = try api.SecretValue.init(sv[1]) } } }));
+    }
+    // A program inside asks to open a link holding the canary: the URL enters the state with
+    // the secret's placeholder in its place.
+    try mock.observe(.{ .link_requested = .{ .computer = main, .url = try api.Url.init("https://example.com/cb?token=" ++ canary), .callback_port = null } });
+    try support.waitIdle(tmp.path());
+    const pending_links = try cl.readReply(&.{ .links = .{ .list_pending = .{ .after = null } } });
+    defer gpa.destroy(pending_links);
+    try testing.expectEqual(@as(u16, 1), pending_links.links_list_pending.rows.len);
+    try testing.expect(std.mem.indexOf(u8, pending_links.links_list_pending.rows.items[0].url.slice(), "silo-secret-") != null);
+    // A label holding the canary: it reaches no file, no event and no line.
+    _ = try accepted(try cl.call(&.{ .checkpoints = .{ .create = .{ .computer = main, .label = try api.Label.init("one " ++ canary) } } }));
     try support.waitIdle(tmp.path());
     const second = (try accepted(try cl.call(&.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } }))).checkpoint.?;
     try support.waitIdle(tmp.path());
-    try testing.expectEqual(@as(usize, 1), r.engine.vault.count());
+    try testing.expectEqual(@as(usize, 3), r.engine.vault.count());
 
     // Events, as the follower saw them, and the snapshot.
     var events: std.ArrayList(u8) = .empty;
@@ -323,6 +362,18 @@ test "a secret's value is in no file, snapshot, event, record line or export" {
     };
     try testing.expect(std.mem.indexOf(u8, q, "secret_attached") != null);
     try expectNoCanary(q);
+    // Every line still reads as JSON, and the record checks out whole.
+    var lines = std.mem.splitScalar(u8, q, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, line, .{});
+        parsed.deinit();
+    }
+    const verified = try cl.readReply(&.{ .record = .{ .verify = .{ .computer = main } } });
+    defer gpa.destroy(verified);
+    try testing.expect(verified.record_verify.ok);
+    const eng_verify = try recorder.verify(gpa, r.engine.recording.engine_scope.dirZ(), 0);
+    try testing.expectEqual(recorder.Outcome.intact, eng_verify.outcome);
     for ([_]api.ExportFormat{ .markdown, .jsonl }) |format| {
         const got = try cl.read(&.{ .receipts = .{ .@"export" = .{ .receipt = @fromBackingInt(@backingInt(second)), .format = format, .include_record = true, .include_diffs = true, .dest_path = null } } });
         defer got.deinit(gpa);
@@ -334,8 +385,16 @@ test "a secret's value is in no file, snapshot, event, record line or export" {
         try expectNoCanary(out);
     }
     // A bundle the engine writes, here inside the data directory, which is searched below.
+    // An export into the engine's own data is refused; one beside it is written.
+    var inside_buf: sys.PathBuf = undefined;
+    const inside = try tmp.sub(&inside_buf, "export");
+    const refused_export = try cl.readReply(&.{ .receipts = .{ .@"export" = .{ .receipt = @fromBackingInt(@backingInt(second)), .format = .bundle, .include_record = true, .include_diffs = true, .dest_path = try api.Path.init(inside) } } });
+    defer gpa.destroy(refused_export);
+    try testing.expectEqual(api.ErrorCode.not_allowed, refused_export.refused);
+    var out_dir = try support.TmpDir.make("auth-canary-out");
+    defer out_dir.remove();
     var dest_buf: sys.PathBuf = undefined;
-    const dest = try tmp.sub(&dest_buf, "export");
+    const dest = try out_dir.sub(&dest_buf, "export");
     const written = try cl.readReply(&.{ .receipts = .{ .@"export" = .{ .receipt = @fromBackingInt(@backingInt(second)), .format = .bundle, .include_record = true, .include_diffs = true, .dest_path = try api.Path.init(dest) } } });
     defer gpa.destroy(written);
     switch (written.*) {
@@ -343,7 +402,9 @@ test "a secret's value is in no file, snapshot, event, record line or export" {
         else => return error.TestUnexpectedResult,
     }
 
-    // Every file of the data directory, while the engine runs and after a clean stop.
+    // Every file of the data directory and of the export, while the engine runs and after a
+    // clean stop.
+    try expectNoCanaryInData(out_dir.path());
     try expectNoCanaryInData(tmp.path());
     running = false;
     try r.stop(gpa);
@@ -354,13 +415,8 @@ test "a secret's value is in no file, snapshot, event, record line or export" {
 // Random peers against a model
 // ---------------------------------------------------------------------------------------------
 
-var refuse_peers: std.atomic.Value(bool) = .init(false);
-
-fn refuseWhenTold(_: ?*anyopaque, fd: sys.Fd) bool {
-    if (refuse_peers.load(.acquire)) return false;
-    const uid = socket.peerUid(fd) orelse return false;
-    return uid == sys.geteuid();
-}
+/// While false, the engine refuses every peer, before its own check of the user.
+var admit_peers: std.atomic.Value(bool) = .init(true);
 
 /// The engine's last event, as it answers.
 fn lastEvent(cl: *client_mod.Client) !u64 {
@@ -386,8 +442,8 @@ test "random peers and frames: only an authenticated, well-formed call changes t
     var tmp = try support.TmpDir.make("auth-model");
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
-    refuse_peers.store(false, .release);
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .peer_auth = .{ .allows_fn = refuseWhenTold }, .io_timeout_ms = 200, .clock_interval_ms = 3_600_000 });
+    admit_peers.store(true, .release);
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .peer_auth = .{ .test_gate = &admit_peers }, .io_timeout_ms = 200, .clock_interval_ms = 3_600_000 });
     defer r.stop(gpa) catch {};
     const cl = try client_mod.Client.open(gpa, tmp.path(), .{});
     defer cl.close();
@@ -411,8 +467,8 @@ test "random peers and frames: only an authenticated, well-formed call changes t
             },
             // A peer of another user sends the same.
             1 => {
-                refuse_peers.store(true, .release);
-                defer refuse_peers.store(false, .release);
+                admit_peers.store(false, .release);
+                defer admit_peers.store(true, .release);
                 var raw = try Raw.open(tmp.path());
                 defer raw.close();
                 var h: api.Hello = .{ .versions = .{}, .role = .command };

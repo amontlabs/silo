@@ -83,6 +83,11 @@ pub const Vault = struct {
         return e.bytes[0..e.len];
     }
 
+    /// Whether `text` holds the value of a secret, as it is.
+    pub fn holdsValue(secret: []const u8, text: []const u8) bool {
+        return secret.len > 0 and std.mem.indexOf(u8, text, secret) != null;
+    }
+
     pub fn count(self: *const Vault) usize {
         var n: usize = 0;
         for (self.entries) |*e| n += @intFromBool(e.used);
@@ -107,7 +112,11 @@ pub const Vault = struct {
     /// A copy of `text` with every form of every value replaced by the secret's placeholder.
     pub fn redact(self: *const Vault, gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]u8 {
         var out = try gpa.dupe(u8, text);
-        errdefer gpa.free(out);
+        // Every copy may hold a value: each is wiped before it is freed, on every way out.
+        errdefer {
+            std.crypto.secureZero(u8, out);
+            gpa.free(out);
+        }
         for (self.entries) |*e| {
             if (!e.used or e.len == 0) continue;
             var forms: Forms = undefined;

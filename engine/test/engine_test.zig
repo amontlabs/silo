@@ -127,17 +127,25 @@ test "the log and the saves rebuild the state, drop a torn write, and never forg
     try testing.expectEqual(last_input, r.engine.store.replayed);
     try r.kill(gpa);
 
-    // A torn last slot is dropped, and only it.
+    // A torn last slot is dropped, and only it. The engine stops right after it flushes the
+    // next input, a register, before its answer leaves and before its record lines are written:
+    // the slot was never acknowledged, so a write of it cut short loses nothing anyone saw.
+    var crash_opts = opts;
+    crash_opts.crash_after_flushes = 1;
+    r = try support.Running.start(gpa, crash_opts);
+    try testing.expectError(error.EngineUnreachable, client_mod.Client.open(gpa, tmp.path(), .{ .retries = 0, .io_timeout_ms = 300 }));
+    try r.waitCrash(gpa);
     const size = (try sys.stat(log_path)).size;
     {
         const fd = try sys.open(log_path, .read_write_create);
         defer sys.close(fd);
         // The write stopped 50 bytes into the last slot's content.
-        try sys.truncate(fd, size - core.limits.log_slot_size + 50);
+        try sys.truncate(fd, (last_input + 1) * core.limits.log_slot_size - core.limits.log_slot_size + 50);
     }
+    _ = size;
     r = try support.Running.start(gpa, opts);
     try testing.expect(r.engine.store.dropped_torn_tail);
-    try testing.expectEqual(last_input - 1, r.engine.state().last_input);
+    try testing.expectEqual(last_input, r.engine.state().last_input);
     try r.kill(gpa);
 
     // A damaged slot with a good one after it is not a torn write: the engine stops.
@@ -173,6 +181,30 @@ test "the log and the saves rebuild the state, drop a torn write, and never forg
     try startFails(error.StateDamaged, opts);
 }
 
+test "a record ahead of the engine's log stops the start" {
+    var mock: drivers.MockDriver = .{};
+    var tmp = try support.TmpDir.make("eng-ahead");
+    defer tmp.remove();
+    var buf: sys.PathBuf = undefined;
+    const log_path = try tmp.sub(&buf, "engine/log");
+    const opts: loop.Options = .{ .data = tmp.path(), .driver = mock.driver(), .save_every = 1000 };
+    var r = try support.Running.start(gpa, opts);
+    const cl = try client_mod.Client.open(gpa, tmp.path(), .{ .retries = 0 });
+    _ = try someCalls(cl, tmp.path(), &.{"pypi.org"});
+    const last_input = r.engine.state().last_input;
+    cl.close();
+    try r.kill(gpa);
+    // The last input's slot is lost, though its record lines were written: the record saw an
+    // input the engine no longer has. Starting would put out other events under the same
+    // numbers, so the engine stops instead.
+    {
+        const fd = try sys.open(log_path, .read_write_create);
+        defer sys.close(fd);
+        try sys.truncate(fd, (last_input - 1) * core.limits.log_slot_size + 50);
+    }
+    try startFails(error.RecordAheadOfEngine, opts);
+}
+
 test "a saved state of a later format is refused by name" {
     var mock: drivers.MockDriver = .{};
     var tmp = try support.TmpDir.make("eng-format");
@@ -190,6 +222,151 @@ test "a saved state of a later format is refused by name" {
     defer sys.close(fd);
     try sys.writeAll(fd, bytes);
     try startFails(error.VersionUnsupported, opts);
+}
+
+/// A connection that speaks the protocol by hand, for peers that misbehave.
+const RawPeer = struct {
+    fd: sys.Fd,
+    buf: *io.socket.FrameBuf,
+
+    fn open(data: []const u8) !RawPeer {
+        var pbuf: sys.PathBuf = undefined;
+        const fd = try io.socket.connect(try loop.datadir.socketPathOf(&pbuf, data));
+        io.socket.setTimeouts(fd, 5000);
+        const self: RawPeer = .{ .fd = fd, .buf = try gpa.create(io.socket.FrameBuf) };
+        var h: api.Hello = .{ .versions = .{}, .role = .command };
+        try h.versions.append(1);
+        try io.socket.sendMessage(fd, self.buf, .hello, 0, 0, &h);
+        var n: u64 = 0;
+        try testing.expectEqual(api.Kind.welcome, io.socket.readFrame(fd, self.buf, &n).message.header.kind);
+        return self;
+    }
+
+    fn close(self: *RawPeer) void {
+        sys.close(self.fd);
+        gpa.destroy(self.buf);
+    }
+};
+
+fn timeCall(cl: *client_mod.Client, call: *const api.Call) !u64 {
+    const t0 = sys.awakeNs();
+    _ = try cl.call(call);
+    return sys.awakeNs() - t0;
+}
+
+test "a stalled peer, a follower that does not read and idle peers never hold up a caller" {
+    var mock: drivers.MockDriver = .{};
+    var tmp = try support.TmpDir.make("eng-slow");
+    defer tmp.remove();
+    const r = try support.Running.start(gpa, .{
+        .data = tmp.path(),
+        .driver = mock.driver(),
+        .io_timeout_ms = 400,
+        .out_queue_max = 4096,
+        .clock_interval_ms = 3_600_000,
+    });
+    defer r.stop(gpa) catch {};
+    const cl = try client_mod.Client.open(gpa, tmp.path(), .{});
+    defer cl.close();
+    const main = try someCalls(cl, tmp.path(), &.{});
+
+    // A peer that sends half a header and stops.
+    var stalled = try RawPeer.open(tmp.path());
+    defer stalled.close();
+    var half: [api.header_size]u8 = undefined;
+    api.encodeHeader(.{ .version = 1, .kind = .register, .body_size = 0, .body_crc = 0, .session = 0, .number = 0 }, &half);
+    try io.socket.sendAll(stalled.fd, half[0..32]);
+
+    // A follower that asks for events and never reads them, with a small buffer.
+    var deaf = try RawPeer.open(tmp.path());
+    defer deaf.close();
+    const small: c_int = 1024;
+    _ = std.c.setsockopt(deaf.fd, std.c.SOL.SOCKET, std.c.SO.RCVBUF, &small, @sizeOf(c_int));
+    const f: api.Follow = .{ .history = r.engine.state().history, .after = r.engine.state().lastEvent() };
+    try io.socket.sendMessage(deaf.fd, deaf.buf, .follow, 0, 0, &f);
+
+    // The caller is answered at once, call after call, while both misbehave.
+    var worst: u64 = 0;
+    var i: usize = 0;
+    while (i < 80) : (i += 1) {
+        const host = if (i % 2 == 0) "pypi.org" else "crates.io";
+        const call: api.Call = if (i % 4 < 2)
+            .{ .network = .{ .allow_host = .{ .computer = main, .host = try api.Host.init(host) } } }
+        else
+            .{ .network = .{ .revoke_host = .{ .computer = main, .host = try api.Host.init(host) } } };
+        worst = @max(worst, try timeCall(cl, &call));
+    }
+    try testing.expect(worst < 300 * std.time.ns_per_ms);
+    // The follower that did not read was let go; the stalled peer too, once its time ran out.
+    try testing.expect(@atomicLoad(u64, &r.engine.stats.closed_slow, .acquire) >= 1);
+    sys.sleepMs(600);
+    try support.waitIdle(tmp.path());
+    try testing.expect(@atomicLoad(u64, &r.engine.stats.closed_bad_frames, .acquire) >= 1);
+
+    // Idle peers fill every connection; a new caller still gets in.
+    var idle: [loop.conns_max]RawPeer = undefined;
+    var opened: usize = 0;
+    defer for (idle[0..opened]) |*p| p.close();
+    while (opened < loop.conns_max) : (opened += 1) idle[opened] = try RawPeer.open(tmp.path());
+    const late = try client_mod.Client.open(gpa, tmp.path(), .{ .retries = 0 });
+    defer late.close();
+    _ = try accepted(try late.call(&.{ .network = .{ .allow_host = .{ .computer = main, .host = try api.Host.init("8.8.8.8") } } }));
+}
+
+const PendingAdd = struct {
+    cl: *client_mod.Client,
+    reply: client_mod.Error!api.Reply = error.OutcomeUnknown,
+
+    fn run(self: *PendingAdd) void {
+        var hosts: api.SecretHosts = .{};
+        hosts.append(api.Host.init("api.github.com") catch return) catch return;
+        self.reply = self.cl.call(&.{ .secrets = .{ .add = .{
+            .name = api.SecretName.init("github") catch return,
+            .allowed_hosts = hosts,
+            .value = api.SecretValue.init("ghp_retry_value") catch return,
+        } } });
+    }
+};
+
+test "a secrets.add sent again after the engine stopped mid-call is the same call" {
+    var mock: drivers.MockDriver = .{};
+    var tmp = try support.TmpDir.make("eng-secret-retry");
+    defer tmp.remove();
+    const opts: loop.Options = .{ .data = tmp.path(), .driver = mock.driver() };
+    var first = try support.Running.start(gpa, opts);
+    const cl = try client_mod.Client.open(gpa, tmp.path(), .{});
+    defer cl.close();
+    const main = try someCalls(cl, tmp.path(), &.{});
+    try first.stop(gpa);
+    // The engine stops right after it flushes the `secrets.add`, before its answer leaves.
+    var crash_opts = opts;
+    crash_opts.crash_after_flushes = 1;
+    var r = try support.Running.start(gpa, crash_opts);
+    var pending: PendingAdd = .{ .cl = cl };
+    const t = try std.Thread.spawn(.{}, PendingAdd.run, .{&pending});
+    try r.waitCrash(gpa);
+    r = try support.Running.start(gpa, opts);
+    defer r.stop(gpa) catch {};
+    t.join();
+    // The repeat carries the same digest of the same value: the engine answers with the first
+    // reply, not `content_differs`, and holds the value again.
+    const added = try accepted(try pending.reply);
+    try testing.expectEqual(@as(u16, 1), r.engine.state().secrets.len);
+    try testing.expect(r.engine.vault.has(added.secret.?));
+    _ = try accepted(try cl.call(&.{ .secrets = .{ .attach = .{ .secret = added.secret.?, .computer = main, .env_var = try api.EnvVar.init("GITHUB_TOKEN") } } }));
+    try support.waitIdle(tmp.path());
+    try testing.expectEqual(@as(u16, 1), r.engine.state().attachments.len);
+
+    // After a restart the engine holds no value until the secret is added again: attaching it
+    // fails by name, and nothing is attached.
+    _ = try accepted(try cl.call(&.{ .secrets = .{ .detach = .{ .secret = added.secret.?, .computer = main } } }));
+    try support.waitIdle(tmp.path());
+    try r.stop(gpa);
+    r = try support.Running.start(gpa, opts);
+    try testing.expect(!r.engine.vault.has(added.secret.?));
+    _ = try accepted(try cl.call(&.{ .secrets = .{ .attach = .{ .secret = added.secret.?, .computer = main, .env_var = try api.EnvVar.init("GITHUB_TOKEN") } } }));
+    try support.waitIdle(tmp.path());
+    try testing.expectEqual(@as(u16, 0), r.engine.state().attachments.len);
 }
 
 // ---------------------------------------------------------------------------------------------

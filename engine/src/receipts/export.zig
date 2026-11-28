@@ -420,22 +420,84 @@ pub fn writeJsonl(w: *std.Io.Writer, arena: std.mem.Allocator, r: *const Receipt
 
 pub const Bundle = struct {
     receipt_md: []u8,
-    record_jsonl: []u8,
-    diffs_json: []u8,
+    /// With `include_record`.
+    record_jsonl: ?[]u8,
+    /// With `include_diffs`.
+    diffs_json: ?[]u8,
 };
 
-/// The three files of a bundle: `receipt.md`, `record.jsonl` and `diffs.json`.
-pub fn bundle(arena: std.mem.Allocator, r: *const Receipt) error{OutOfMemory}!Bundle {
+/// The files of a bundle: `receipt.md`, then `record.jsonl` with `include_record` and
+/// `diffs.json` with `include_diffs`.
+pub fn bundle(arena: std.mem.Allocator, r: *const Receipt, include_record: bool, include_diffs: bool) error{OutOfMemory}!Bundle {
     var md: std.Io.Writer.Allocating = .init(arena);
     writeMarkdown(&md.writer, arena, r, false, false) catch |err| switch (err) {
         error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
     };
-    var rec: std.Io.Writer.Allocating = .init(arena);
-    for (r.lines) |*l| rec.writer.print("{s}\n", .{l.raw}) catch return error.OutOfMemory;
-    var diffs: std.Io.Writer.Allocating = .init(arena);
-    writeDiffsJson(&diffs.writer, r) catch return error.OutOfMemory;
-    diffs.writer.writeAll("\n") catch return error.OutOfMemory;
-    return .{ .receipt_md = md.written(), .record_jsonl = rec.written(), .diffs_json = diffs.written() };
+    var out: Bundle = .{ .receipt_md = md.written(), .record_jsonl = null, .diffs_json = null };
+    if (include_record) {
+        var rec: std.Io.Writer.Allocating = .init(arena);
+        for (r.lines) |*l| rec.writer.print("{s}\n", .{l.raw}) catch return error.OutOfMemory;
+        out.record_jsonl = rec.written();
+    }
+    if (include_diffs) {
+        var diffs: std.Io.Writer.Allocating = .init(arena);
+        writeDiffsObject(&diffs.writer, r) catch return error.OutOfMemory;
+        diffs.writer.writeAll("\n") catch return error.OutOfMemory;
+        out.diffs_json = diffs.written();
+    }
+    return out;
+}
+
+/// `{"v":1,"diffs":[...]}`: the file changes of a receipt, with the version of their form.
+fn writeDiffsObject(w: *std.Io.Writer, r: *const Receipt) std.Io.Writer.Error!void {
+    var jw: json.Stringify = .{ .writer = w };
+    try jw.beginObject();
+    try jw.objectField("v");
+    try jw.write(format_version);
+    try jw.objectField("diffs");
+    try writeSection(&jw, r, .file_diffs);
+    try jw.endObject();
+}
+
+/// Whether a string value of a line's own fields holds text `holds` finds. The fields every line
+/// carries (its version, number, hashes, time, scope, source and kind) are the engine's words,
+/// never text from outside, and are not looked at: only the text a receipt takes from outside
+/// can hold a secret's value.
+pub fn anyString(lines: []const Line, ctx: anytype, comptime holds: fn (@TypeOf(ctx), []const u8) bool) bool {
+    for (lines) |*l| {
+        var it = l.object.iterator();
+        while (it.next()) |e| {
+            if (isCommon(e.key_ptr.*)) continue;
+            if (valueHolds(e.value_ptr.*, ctx, holds, 0)) return true;
+        }
+    }
+    return false;
+}
+
+fn isCommon(key: []const u8) bool {
+    for ([_][]const u8{ "v", "seq", "prev", "time", "computer", "source", "is", "kind" }) |c| {
+        if (std.mem.eql(u8, key, c)) return true;
+    }
+    return false;
+}
+
+fn valueHolds(v: Value, ctx: anytype, comptime holds: fn (@TypeOf(ctx), []const u8) bool, depth: usize) bool {
+    // Lines the engine wrote are shallow; a deeper one is read no further than this.
+    if (depth > 32) return true;
+    return switch (v) {
+        .string, .number_string => |s| holds(ctx, s),
+        .array => |a| for (a.items) |item| {
+            if (valueHolds(item, ctx, holds, depth + 1)) break true;
+        } else false,
+        .object => |o| blk: {
+            var it = o.iterator();
+            while (it.next()) |e| {
+                if (valueHolds(e.value_ptr.*, ctx, holds, depth + 1)) break :blk true;
+            }
+            break :blk false;
+        },
+        .null, .bool, .integer, .float => false,
+    };
 }
 
 /// Renders a receipt as `format` into memory from `arena`. A bundle is rendered by `bundle`.

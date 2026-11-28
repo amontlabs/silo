@@ -3,7 +3,8 @@
 //!
 //! A flush on macOS is `fcntl(F_FULLFSYNC)`: plain `fsync` hands the data to the drive, which may
 //! keep it in its cache and write it out of order, so nothing would survive a power cut. A volume
-//! that refuses `F_FULLFSYNC` gets `fsync`. On Linux a flush is `fdatasync`.
+//! that refuses `F_FULLFSYNC` makes the flush fail: the engine never acknowledges a write that
+//! is not durable. On Linux a flush is `fdatasync`, and `fsync` for a directory.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -20,7 +21,7 @@ pub const PathBuf = [path_max:0]u8;
 
 pub const WriteError = error{WriteFailed};
 pub const ReadError = error{ReadFailed};
-pub const OpenError = error{ NotFound, AccessDenied, OpenFailed, NameTooLong };
+pub const OpenError = error{ NotFound, AccessDenied, OpenFailed, NameTooLong, AlreadyExists };
 
 /// Builds a zero-ended path from `fmt` in `buf`.
 pub fn pathZ(buf: *PathBuf, comptime fmt: []const u8, args: anytype) error{NameTooLong}![:0]const u8 {
@@ -37,7 +38,7 @@ pub fn close(fd: Fd) void {
     _ = c.close(fd);
 }
 
-pub const OpenMode = enum { read, write_create, write_existing, read_write_create, read_write_new, append_create };
+pub const OpenMode = enum { read, write_create, write_existing, read_write_create, read_write_new, create_exclusive, append_create };
 
 pub fn open(path: [:0]const u8, mode: OpenMode) OpenError!Fd {
     var flags: c.O = .{ .CLOEXEC = true, .NOFOLLOW = true };
@@ -58,6 +59,12 @@ pub fn open(path: [:0]const u8, mode: OpenMode) OpenError!Fd {
             flags.CREAT = true;
             flags.TRUNC = true;
         },
+        // A file that must not exist yet: never one an attacker or an older run put there.
+        .create_exclusive => {
+            flags.ACCMODE = .RDWR;
+            flags.CREAT = true;
+            flags.EXCL = true;
+        },
         .append_create => {
             flags.ACCMODE = .RDWR;
             flags.CREAT = true;
@@ -72,6 +79,7 @@ pub fn open(path: [:0]const u8, mode: OpenMode) OpenError!Fd {
             .NOENT => return error.NotFound,
             .ACCES, .PERM, .LOOP => return error.AccessDenied,
             .NAMETOOLONG => return error.NameTooLong,
+            .EXIST => return error.AlreadyExists,
             else => return error.OpenFailed,
         }
     }
@@ -157,16 +165,6 @@ pub fn flush(fd: Fd) WriteError!void {
             if (rc != -1) return;
             switch (errnoOf(rc)) {
                 .INTR => continue,
-                // A volume that refuses a full flush gets the one it has.
-                .OPNOTSUPP, .INVAL => break,
-                else => return error.WriteFailed,
-            }
-        }
-        while (true) {
-            const rc = c.fsync(fd);
-            if (rc != -1) return;
-            switch (errnoOf(rc)) {
-                .INTR => continue,
                 else => return error.WriteFailed,
             }
         }
@@ -185,16 +183,16 @@ pub fn flush(fd: Fd) WriteError!void {
 /// Makes the entries of a directory durable, after a file in it was made, renamed or removed.
 pub fn flushDir(path: [:0]const u8) WriteError!void {
     const fd = openDir(path) catch |err| switch (err) {
-        error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong => return error.WriteFailed,
+        error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists, error.NameTooLong => return error.WriteFailed,
     };
     defer close(fd);
-    if (is_darwin) {
-        // Directories take `fsync`; `F_FULLFSYNC` on one is refused by some volumes.
-        const rc = c.fcntl(fd, c.F.FULLFSYNC);
-        if (rc != -1) return;
-        if (c.fsync(fd) == -1) return error.WriteFailed;
-    } else {
-        if (c.fsync(fd) == -1) return error.WriteFailed;
+    if (is_darwin) return flush(fd);
+    while (true) {
+        if (c.fsync(fd) != -1) return;
+        switch (errnoOf(@as(c_int, -1))) {
+            .INTR => continue,
+            else => return error.WriteFailed,
+        }
     }
 }
 
@@ -276,6 +274,11 @@ pub fn mkdirPrivate(path: [:0]const u8) WriteError!void {
     }
 }
 
+/// Makes a directory only its owner can use; one already there is a failure.
+pub fn mkdirExclusive(path: [:0]const u8) WriteError!void {
+    if (c.mkdir(path.ptr, 0o700) != 0) return error.WriteFailed;
+}
+
 pub fn chmod(path: [:0]const u8, mode: c.mode_t) WriteError!void {
     if (c.fchmodat(c.AT.FDCWD, path.ptr, mode, 0) != 0) return error.WriteFailed;
 }
@@ -322,17 +325,28 @@ pub fn readFileAlloc(gpa: std.mem.Allocator, path: [:0]const u8, max: usize) (Op
     return buf;
 }
 
-/// Writes a whole file in place of any older one: a new file beside it, flushed, then renamed over
-/// it, then the directory flushed. A reader sees the old file or the new one, never a part.
+/// A name no other file has: `prefix`, then random hex.
+pub fn uniqueName(buf: []u8, prefix: []const u8) error{NameTooLong}![]const u8 {
+    var rnd: [8]u8 = undefined;
+    randomBytes(&rnd);
+    return std.fmt.bufPrint(buf, "{s}{x}", .{ prefix, std.mem.readInt(u64, &rnd, .little) }) catch error.NameTooLong;
+}
+
+/// Writes a whole file in place of any older one: a new file beside it, under a random name made
+/// with `O_EXCL` and `O_NOFOLLOW`, flushed, then renamed over it, then the directory flushed. A
+/// reader sees the old file or the new one, never a part.
 pub fn writeFileAtomic(dir: [:0]const u8, name: []const u8, bytes: []const u8) (WriteError || error{NameTooLong})!void {
+    var name_buf: [96]u8 = undefined;
     var tmp_buf: PathBuf = undefined;
     var dst_buf: PathBuf = undefined;
-    const tmp = try pathZ(&tmp_buf, "{s}/.{s}.new", .{ dir, name });
+    const tmp_name = try uniqueName(&name_buf, ".new-");
+    const tmp = try pathZ(&tmp_buf, "{s}/{s}", .{ dir, tmp_name });
     const dst = try pathZ(&dst_buf, "{s}/{s}", .{ dir, name });
-    const fd = open(tmp, .write_create) catch |err| switch (err) {
-        error.NotFound, error.AccessDenied, error.OpenFailed => return error.WriteFailed,
+    const fd = open(tmp, .create_exclusive) catch |err| switch (err) {
+        error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.WriteFailed,
         error.NameTooLong => return error.NameTooLong,
     };
+    errdefer unlink(tmp) catch {};
     {
         defer close(fd);
         try writeAll(fd, bytes);
@@ -340,6 +354,45 @@ pub fn writeFileAtomic(dir: [:0]const u8, name: []const u8, bytes: []const u8) (
     }
     try rename(tmp, dst);
     try flushDir(dir);
+}
+
+extern "c" fn renamex_np(from: [*:0]const u8, to: [*:0]const u8, flags: c_uint) c_int;
+const RENAME_SWAP: c_uint = 0x2;
+
+/// Puts `from` at `to` in one step: renamed when `to` is not there, else the two swapped, so that
+/// the old content is then at `from`. A reader of `to` sees the old or the new, never a mix.
+pub fn renameOrSwap(from: [:0]const u8, to: [:0]const u8) WriteError!enum { renamed, swapped } {
+    _ = stat(to) catch |err| switch (err) {
+        error.NotFound => {
+            try rename(from, to);
+            return .renamed;
+        },
+        error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return error.WriteFailed,
+    };
+    if (is_darwin) {
+        if (renamex_np(from.ptr, to.ptr, RENAME_SWAP) != 0) return error.WriteFailed;
+    } else {
+        const rc = std.os.linux.renameat2(c.AT.FDCWD, from.ptr, c.AT.FDCWD, to.ptr, .{ .EXCHANGE = true });
+        if (std.os.linux.errno(rc) != .SUCCESS) return error.WriteFailed;
+    }
+    return .swapped;
+}
+
+/// The path with every symbolic link and `.` and `..` resolved, of a file that exists.
+pub fn realpath(path: [:0]const u8, buf: *[path_max]u8) OpenError![]const u8 {
+    const p = c.realpath(path.ptr, buf) orelse return switch (c.errno(@as(c_int, -1))) {
+        .NOENT, .NOTDIR => error.NotFound,
+        .ACCES, .PERM, .LOOP => error.AccessDenied,
+        .NAMETOOLONG => error.NameTooLong,
+        else => error.OpenFailed,
+    };
+    return std.mem.sliceTo(p, 0);
+}
+
+/// Sets `fd` to return at once from reads and writes that would wait.
+pub fn setNonBlocking(fd: Fd) void {
+    const fl = c.fcntl(fd, c.F.GETFL);
+    _ = c.fcntl(fd, c.F.SETFL, fl | @as(c_int, @bitCast(c.O{ .NONBLOCK = true })));
 }
 
 /// The names in a directory, but `.` and `..`. The caller frees each name and the list.

@@ -2,7 +2,7 @@
 //! exports and the answers of the C interface (`engine-client`: encode, never concatenate). It
 //! walks the protocol's types: bounded text becomes a string, a bounded list an array, an id a
 //! number, a history id 32 hex digits, a hash 64 hex digits, a word of the state its name, a
-//! union an object whose `kind` names its case.
+//! union an object whose `kind` names its case and whose `data` holds its payload.
 
 const std = @import("std");
 const api = @import("engine").api;
@@ -35,13 +35,44 @@ pub fn writeHistory(jw: *Stringify, h: api.HistoryId) Error!void {
     try jw.write(hex);
 }
 
+/// Rewrites the text of string values before they are written, to take out what must never be
+/// written down. Only string values pass through it: keys, numbers and the words of the state
+/// are never touched, so the JSON stays whole.
+pub const Filter = struct {
+    ctx: *const anyopaque,
+    /// `text` with what must not be written taken out, in memory from `gpa` that the caller
+    /// wipes and frees, or null when nothing in it changes.
+    filter_fn: *const fn (ctx: *const anyopaque, gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]u8,
+    gpa: std.mem.Allocator,
+};
+
+/// Writes a string value, through `filter` when there is one.
+pub fn writeString(jw: *Stringify, text: []const u8, filter: ?Filter) Error!void {
+    if (filter) |f| {
+        const changed = f.filter_fn(f.ctx, f.gpa, text) catch return error.WriteFailed;
+        if (changed) |owned| {
+            defer {
+                std.crypto.secureZero(u8, owned);
+                f.gpa.free(owned);
+            }
+            return jw.write(owned);
+        }
+    }
+    try jw.write(text);
+}
+
 /// Writes `v` as one JSON value.
 pub fn write(jw: *Stringify, comptime T: type, v: *const T) Error!void {
+    return writeFiltered(jw, T, v, null);
+}
+
+/// Writes `v` as one JSON value, its string values through `filter`.
+pub fn writeFiltered(jw: *Stringify, comptime T: type, v: *const T, filter: ?Filter) Error!void {
     if (T == api.HistoryId) return writeHistory(jw, v.*);
-    if (comptime isText(T)) return jw.write(v.slice());
+    if (comptime isText(T)) return writeString(jw, v.slice(), filter);
     if (comptime isList(T)) {
         try jw.beginArray();
-        for (v.constSlice()) |*item| try write(jw, T.Item, item);
+        for (v.constSlice()) |*item| try writeFiltered(jw, T.Item, item, filter);
         return jw.endArray();
     }
     switch (@typeInfo(T)) {
@@ -51,22 +82,22 @@ pub fn write(jw: *Stringify, comptime T: type, v: *const T) Error!void {
             .nonexhaustive => try jw.write(@backingInt(v.*)),
             .exhaustive => try jw.write(@tagName(v.*)),
         },
-        .optional => |o| if (v.*) |*inner| try write(jw, o.child, inner) else try jw.write(null),
+        .optional => |o| if (v.*) |*inner| try writeFiltered(jw, o.child, inner, filter) else try jw.write(null),
         .array => |a| if (a.child == u8) {
             try writeHex(jw, v);
         } else {
             try jw.beginArray();
-            for (v) |*item| try write(jw, a.child, item);
+            for (v) |*item| try writeFiltered(jw, a.child, item, filter);
             try jw.endArray();
         },
         .@"struct" => {
             try jw.beginObject();
-            try writeFields(jw, T, v);
+            try writeFieldsFiltered(jw, T, v, filter);
             try jw.endObject();
         },
         .@"union" => {
             try jw.beginObject();
-            try writeUnionFields(jw, T, v);
+            try writeUnionFieldsFiltered(jw, T, v, filter);
             try jw.endObject();
         },
         else => @compileError("no JSON form for " ++ @typeName(T)),
@@ -75,16 +106,25 @@ pub fn write(jw: *Stringify, comptime T: type, v: *const T) Error!void {
 
 /// Writes the fields of a struct into an object already begun.
 pub fn writeFields(jw: *Stringify, comptime T: type, v: *const T) Error!void {
+    return writeFieldsFiltered(jw, T, v, null);
+}
+
+pub fn writeFieldsFiltered(jw: *Stringify, comptime T: type, v: *const T, filter: ?Filter) Error!void {
     const s = @typeInfo(T).@"struct";
     inline for (s.field_names, s.field_types) |name, F| {
         try jw.objectField(name);
-        try write(jw, F, &@field(v.*, name));
+        try writeFiltered(jw, F, &@field(v.*, name), filter);
     }
 }
 
-/// Writes `"kind"` and the payload's fields of a union into an object already begun. A payload
-/// that is not a struct goes in `"value"`.
+/// Writes `"kind"`, the name of a union's case, and `"data"`, its payload, into an object
+/// already begun. A case with no payload has no `"data"`. The payload has an object of its own,
+/// so a field of it named `kind` never repeats the case's.
 pub fn writeUnionFields(jw: *Stringify, comptime T: type, v: *const T) Error!void {
+    return writeUnionFieldsFiltered(jw, T, v, null);
+}
+
+pub fn writeUnionFieldsFiltered(jw: *Stringify, comptime T: type, v: *const T, filter: ?Filter) Error!void {
     const u = @typeInfo(T).@"union";
     const Tag = u.tag_type.?;
     const tag = std.meta.activeTag(v.*);
@@ -92,18 +132,11 @@ pub fn writeUnionFields(jw: *Stringify, comptime T: type, v: *const T) Error!voi
     try jw.write(@tagName(tag));
     inline for (u.field_names, u.field_types) |name, F| {
         if (tag == @field(Tag, name)) {
-            const payload = &@field(v.*, name);
             switch (@typeInfo(F)) {
                 .void => {},
-                .@"struct" => if (comptime isText(F) or isList(F)) {
-                    try jw.objectField("value");
-                    try write(jw, F, payload);
-                } else {
-                    try writeFields(jw, F, payload);
-                },
                 else => {
-                    try jw.objectField("value");
-                    try write(jw, F, payload);
+                    try jw.objectField("data");
+                    try writeFiltered(jw, F, &@field(v.*, name), filter);
                 },
             }
         }
@@ -172,7 +205,12 @@ test "a union, a history and a time" {
     const ev: api.Event = .{ .computer_state = .{ .computer = @fromBackingInt(3), .state = .running } };
     const s = try alloc(gpa, api.Event, &ev);
     defer gpa.free(s);
-    try std.testing.expectEqualStrings("{\"kind\":\"computer_state\",\"computer\":3,\"state\":\"running\"}", s);
+    try std.testing.expectEqualStrings("{\"kind\":\"computer_state\",\"data\":{\"computer\":3,\"state\":\"running\"}}", s);
+    // A payload's own `kind` never repeats the case's.
+    const op: api.Event = .{ .operation_started = .{ .op = @fromBackingInt(1), .computer = null, .kind = .setup, .holds_computer = true } };
+    const os = try alloc(gpa, api.Event, &op);
+    defer gpa.free(os);
+    try std.testing.expectEqualStrings("{\"kind\":\"operation_started\",\"data\":{\"op\":1,\"computer\":null,\"kind\":\"setup\",\"holds_computer\":true}}", os);
 
     const h: api.HistoryId = @fromBackingInt(0xabc);
     const hs = try alloc(gpa, api.HistoryId, &h);

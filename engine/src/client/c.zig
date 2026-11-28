@@ -25,10 +25,14 @@ pub const SiloAccepted = extern struct {
     link: u64,
     port: u64,
     host_port: u16,
+    /// For `secrets.add` and `secrets.attach`: what the engine holds of the secret, as
+    /// `{"v":1,...}`, owned by the caller; `{NULL, 0}` for the other calls.
+    details_json: SiloBuf,
 };
 pub const SiloClient = u64;
 pub const SiloOptI64 = extern struct { present: bool, value: i64 };
 pub const SiloOptU32 = extern struct { present: bool, value: u32 };
+pub const SiloOptU64 = extern struct { present: bool, value: u64 };
 pub const SiloFollow = extern struct {
     kind: i32,
     history_hi: u64,
@@ -61,18 +65,28 @@ const Entry = struct {
     refs: u32 = 0,
     closed: bool = false,
     call_mutex: sys.Mutex = .{},
+    /// Guards `follower` and its state; never held while waiting for the engine.
     follow_mutex: sys.Mutex = .{},
+    /// Lets one `silo_engine_follow` at a time wait on the follower's connection.
+    wait_mutex: sys.Mutex = .{},
     data: []u8,
     client: *Client,
     follower: ?*Follower = null,
+    /// Events were applied that the caller was not handed: the next follow says `RESYNC`.
+    owes_resync: bool = false,
 };
 
 const Global = struct {
     mutex: sys.Mutex = .{},
     initialized: bool = false,
+    /// `silo_client_deinit` is under way: no handle is opened or used.
+    shutting_down: bool = false,
     gpa: std.mem.Allocator = undefined,
+    /// Handles are never issued twice, across every `init` and `deinit`.
     next_handle: u64 = 1,
     handles: std.AutoHashMapUnmanaged(u64, *Entry) = .empty,
+    /// Entries closed whose last call has not returned yet.
+    draining: u32 = 0,
     buffers: std.AutoHashMapUnmanaged(usize, usize) = .empty,
 };
 
@@ -168,7 +182,7 @@ fn strOf(s: SiloStr) ?[]const u8 {
 fn acquire(h: u64, status: *SiloStatus) ?*Entry {
     g.mutex.lock();
     defer g.mutex.unlock();
-    if (!g.initialized) {
+    if (!g.initialized or g.shutting_down) {
         status.* = .{ .code = @backingInt(Code.not_initialized), .message = empty_buf };
         return null;
     }
@@ -185,7 +199,30 @@ fn release(e: *Entry) void {
     g.mutex.lock();
     defer g.mutex.unlock();
     e.refs -= 1;
-    if (e.closed and e.refs == 0) destroyEntry(e);
+    if (e.closed and e.refs == 0) {
+        destroyEntry(e);
+        g.draining -= 1;
+    }
+}
+
+/// Wakes every call waiting on the engine for `e`, from any thread. Called with `g.mutex` held.
+fn interrupt(e: *Entry) void {
+    e.client.cancel();
+    // Read without the follower's lock, which a call may hold while it reads: the follower is
+    // set once, and freed only with the entry.
+    if (@atomicLoad(?*Follower, &e.follower, .acquire)) |f| f.cancel();
+}
+
+/// Closes `e`, taken out of the table: freed now if no call holds it, else when the last one
+/// returns. Called with `g.mutex` held.
+fn closeEntry(e: *Entry) void {
+    @atomicStore(bool, &e.closed, true, .release);
+    if (e.refs == 0) {
+        destroyEntry(e);
+    } else {
+        g.draining += 1;
+        interrupt(e);
+    }
 }
 
 fn destroyEntry(e: *Entry) void {
@@ -205,20 +242,30 @@ pub export fn silo_client_init() SiloStatus {
     if (g.initialized) return .{ .code = @backingInt(Code.already_initialized), .message = empty_buf };
     g.gpa = allocator_override orelse std.heap.c_allocator;
     g.initialized = true;
-    g.next_handle = 1;
+    g.shutting_down = false;
     g.handles = .empty;
     g.buffers = .empty;
+    g.draining = 0;
     return ok();
 }
 
 pub export fn silo_client_deinit() SiloStatus {
     g.mutex.lock();
     defer g.mutex.unlock();
-    if (!g.initialized) return .{ .code = @backingInt(Code.not_initialized), .message = empty_buf };
+    if (!g.initialized or g.shutting_down) return .{ .code = @backingInt(Code.not_initialized), .message = empty_buf };
+    g.shutting_down = true;
     const left = g.handles.count() + g.buffers.count();
     var it = g.handles.valueIterator();
-    while (it.next()) |e| destroyEntry(e.*);
+    while (it.next()) |e| closeEntry(e.*);
     g.handles.deinit(g.gpa);
+    g.handles = .empty;
+    // A call still running on another thread holds its entry: it was woken above, and the
+    // library waits for it to return before it frees anything.
+    while (g.draining > 0) {
+        g.mutex.unlock();
+        sys.sleepMs(1);
+        g.mutex.lock();
+    }
     var bit = g.buffers.iterator();
     while (bit.next()) |b| {
         const p: [*]u8 = @ptrFromInt(b.key_ptr.*);
@@ -226,6 +273,7 @@ pub export fn silo_client_deinit() SiloStatus {
     }
     g.buffers.deinit(g.gpa);
     g.initialized = false;
+    g.shutting_down = false;
     // The library is stopped: a message could not be freed, so this status has none.
     if (left != 0) return .{ .code = @backingInt(Code.left_open), .message = empty_buf };
     return ok();
@@ -264,10 +312,10 @@ pub export fn silo_client_open(data_dir: SiloStr, out: ?*SiloClient) SiloStatus 
     const data = strOf(data_dir) orelse return invalidArg("data_dir");
     if (data.len == 0) return invalidArg("data_dir is empty");
     g.mutex.lock();
-    const initialized = g.initialized;
+    const usable = g.initialized and !g.shutting_down;
     const gpa = g.gpa;
     g.mutex.unlock();
-    if (!initialized) return .{ .code = @backingInt(Code.not_initialized), .message = empty_buf };
+    if (!usable) return .{ .code = @backingInt(Code.not_initialized), .message = empty_buf };
 
     const data_copy = gpa.dupe(u8, data) catch return failCode(.out_of_memory, "out_of_memory");
     const client = Client.open(gpa, data_copy, .{}) catch |err| {
@@ -282,6 +330,11 @@ pub export fn silo_client_open(data_dir: SiloStr, out: ?*SiloClient) SiloStatus 
     e.* = .{ .data = data_copy, .client = client };
     g.mutex.lock();
     defer g.mutex.unlock();
+    // A stop that began while the client connected gets no new handle.
+    if (!g.initialized or g.shutting_down) {
+        destroyEntry(e);
+        return .{ .code = @backingInt(Code.not_initialized), .message = empty_buf };
+    }
     const h = g.next_handle;
     g.handles.put(g.gpa, h, e) catch {
         destroyEntry(e);
@@ -295,14 +348,12 @@ pub export fn silo_client_open(data_dir: SiloStr, out: ?*SiloClient) SiloStatus 
 pub export fn silo_client_close(h: SiloClient) SiloStatus {
     g.mutex.lock();
     defer g.mutex.unlock();
-    if (!g.initialized) return .{ .code = @backingInt(Code.not_initialized), .message = empty_buf };
+    if (!g.initialized or g.shutting_down) return .{ .code = @backingInt(Code.not_initialized), .message = empty_buf };
     const kv = g.handles.fetchRemove(h) orelse {
         const code: Code = if (h != 0 and h < g.next_handle) .handle_closed else .invalid_handle;
         return .{ .code = @backingInt(code), .message = newBufLocked(@tagName(code)) catch empty_buf };
     };
-    const e = kv.value;
-    e.closed = true;
-    if (e.refs == 0) destroyEntry(e);
+    closeEntry(kv.value);
     return ok();
 }
 
@@ -337,7 +388,11 @@ fn mutate(h: SiloClient, out: ?*SiloAccepted, c: *const api.Call) SiloStatus {
                 .link = optId(a.link),
                 .port = optId(a.port),
                 .host_port = a.host_port orelse 0,
+                .details_json = empty_buf,
             };
+            if (a.secret_name != null or a.allowed_hosts != null or a.placeholder != null) {
+                o.details_json = jsonBuf(api.Accepted, &a) catch return failCode(.out_of_memory, "out_of_memory");
+            }
             return ok();
         },
         .refused => |code| return refused(code),
@@ -448,6 +503,17 @@ pub export fn silo_engine_status(h: SiloClient, out: ?*SiloBuf) SiloStatus {
     return readJson(h, out, &c);
 }
 
+/// The follower of `e`, made at once if it has none: it reads the whole state and follows from
+/// its number. Called with `e.follow_mutex` held.
+fn followerOf(e: *Entry) client_mod.Error!struct { f: *Follower, made: bool } {
+    if (e.follower) |f| return .{ .f = f, .made = false };
+    const f = try Follower.open(g.gpa, e.data, .{});
+    @atomicStore(?*Follower, &e.follower, f, .release);
+    return .{ .f = f, .made = true };
+}
+
+/// The whole state the client holds, at the history and number its follower is at: what
+/// `silo_engine_follow` then hands out is every event after it.
 pub export fn silo_engine_snapshot(h: SiloClient, out: ?*SiloBuf) SiloStatus {
     const o = out orelse return invalidArg("out is NULL");
     o.* = empty_buf;
@@ -455,23 +521,11 @@ pub export fn silo_engine_snapshot(h: SiloClient, out: ?*SiloBuf) SiloStatus {
     const e = acquire(h, &st) orelse return st;
     defer release(e);
     e.follow_mutex.lock();
-    const follower = e.follower;
-    if (follower) |f| {
-        defer e.follow_mutex.unlock();
-        const text = json.alloc(g.gpa, client_mod.Projection, f.projection) catch return failCode(.out_of_memory, "out_of_memory");
-        o.* = adoptBuf(text) catch return failCode(.out_of_memory, "out_of_memory");
-        return ok();
-    }
-    e.follow_mutex.unlock();
-    e.call_mutex.lock();
-    defer e.call_mutex.unlock();
-    const value = switch (e.client.snapshot() catch |err| return fromError(err)) {
-        .refused => |code| return refused(code),
-        .ok => |v| v,
-    };
-    defer g.gpa.destroy(value);
-    const text = json.alloc(g.gpa, client_mod.Projection, value) catch return failCode(.out_of_memory, "out_of_memory");
-    o.* = adoptBuf(text) catch return failCode(.out_of_memory, "out_of_memory");
+    defer e.follow_mutex.unlock();
+    const got = followerOf(e) catch |err| return fromError(err);
+    o.* = jsonBuf(client_mod.Projection, got.f.projection) catch return failCode(.out_of_memory, "out_of_memory");
+    // The caller now holds this state: nothing it was not handed is owed.
+    e.owes_resync = false;
     return ok();
 }
 
@@ -481,39 +535,77 @@ pub export fn silo_engine_follow(h: SiloClient, timeout_ms: i32, out: ?*SiloFoll
     var st: SiloStatus = undefined;
     const e = acquire(h, &st) orelse return st;
     defer release(e);
+    e.wait_mutex.lock();
+    defer e.wait_mutex.unlock();
+
+    // The wait for the engine runs without the follower's lock, so a snapshot, or a close on
+    // another thread, is never held up by it.
+    e.follow_mutex.lock();
+    const got = followerOf(e) catch |err| {
+        e.follow_mutex.unlock();
+        return fromError(err);
+    };
+    const fd = got.f.waitFd();
+    e.follow_mutex.unlock();
+    if (!got.made) {
+        if (fd) |wfd| _ = io.socket.waitReadable(wfd, timeout_ms);
+    }
+
+    // A close on another thread woke the wait: the call ends with it.
+    if (@atomicLoad(bool, &e.closed, .acquire)) return failCode(.handle_closed, "handle_closed");
     e.follow_mutex.lock();
     defer e.follow_mutex.unlock();
-    var started = false;
-    if (e.follower == null) {
-        e.follower = Follower.open(g.gpa, e.data, .{}) catch |err| return fromError(err);
-        started = true;
-    }
-    const f = e.follower.?;
-    const update = f.poll(timeout_ms) catch |err| return fromError(err);
+    const f = got.f;
+    const update = f.poll(0) catch |err| {
+        e.owes_resync = true;
+        return fromError(err);
+    };
     const history: u128 = @backingInt(f.projection.history);
     o.history_hi = @intCast(history >> 64);
     o.history_lo = @truncate(history);
     o.seq = @backingInt(f.projection.seq);
+    // A follower just made, or events the caller was not handed, mean the caller does not hold
+    // this state: it reads it again with `silo_engine_snapshot`.
+    if (got.made or e.owes_resync) {
+        o.kind = follow_resync;
+        e.owes_resync = true;
+        return ok();
+    }
     switch (update) {
-        .none => o.kind = if (started) follow_resync else follow_none,
-        .resynced => o.kind = follow_resync,
+        .none => o.kind = follow_none,
+        .resynced => {
+            o.kind = follow_resync;
+            e.owes_resync = true;
+        },
         .events => |n| {
-            o.kind = follow_events;
-            o.events = @intCast(n);
             var aw: std.Io.Writer.Allocating = .init(g.gpa);
             defer aw.deinit();
             var jw: json.Stringify = .{ .writer = &aw.writer };
-            writeRecords(&jw, f.applied.items) catch return failCode(.out_of_memory, "out_of_memory");
-            o.events_json = newBuf(aw.written()) catch return failCode(.out_of_memory, "out_of_memory");
+            const buf = if (writeRecords(&jw, f.applied.items)) |_| newBuf(aw.written()) else |werr| werr;
+            o.events_json = buf catch {
+                // The events were applied and cannot be handed out: the caller is told to read
+                // the whole state again, never left without them.
+                e.owes_resync = true;
+                o.kind = follow_resync;
+                return ok();
+            };
+            o.kind = follow_events;
+            o.events = @intCast(n);
         },
     }
     return ok();
 }
 
+/// `{"v":1,"events":[...]}`.
 fn writeRecords(jw: *json.Stringify, records: []const api.EventRecord) json.Error!void {
+    try jw.beginObject();
+    try jw.objectField("v");
+    try jw.write(@as(u16, 1));
+    try jw.objectField("events");
     try jw.beginArray();
     for (records) |*r| try json.write(jw, api.EventRecord, r);
     try jw.endArray();
+    try jw.endObject();
 }
 
 // computers ------------------------------------------------------------------------------------
@@ -742,9 +834,14 @@ fn optI64(v: SiloOptI64) ?i64 {
 }
 
 /// Every matching line, page after page, as JSON lines.
-pub export fn silo_record_query(h: SiloClient, computer: u64, since_ns: SiloOptI64, until_ns: SiloOptI64, limit: SiloOptU32, out: ?*SiloBuf) SiloStatus {
+pub export fn silo_record_query(h: SiloClient, computer: u64, since_ns: SiloOptI64, until_ns: SiloOptI64, kinds: SiloOptU64, is: i32, limit: SiloOptU32, out: ?*SiloBuf) SiloStatus {
     const o = out orelse return invalidArg("out is NULL");
     o.* = empty_buf;
+    const which = std.enums.fromInt(api.RecordIs, is) orelse return refused(.invalid_input);
+    if (limit.present and limit.value == 0) {
+        o.* = newBuf("") catch return failCode(.out_of_memory, "out_of_memory");
+        return ok();
+    }
     var st: SiloStatus = undefined;
     const e = acquire(h, &st) orelse return st;
     defer release(e);
@@ -756,8 +853,8 @@ pub export fn silo_record_query(h: SiloClient, computer: u64, since_ns: SiloOptI
         .computer = idOf(api.ComputerId, computer),
         .since_ns = optI64(since_ns),
         .until_ns = optI64(until_ns),
-        .kinds = null,
-        .is = .all,
+        .kinds = if (kinds.present) kinds.value else null,
+        .is = which,
         .limit = if (limit.present) limit.value else null,
         .after_seq = null,
     } } };

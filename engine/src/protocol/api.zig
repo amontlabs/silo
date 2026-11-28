@@ -1020,6 +1020,8 @@ pub fn decodeInto(comptime T: type, r: *Reader, out: *T) DecodeError!void {
             0 => out.* = null,
             1 => {
                 var inner: o.child = undefined;
+                // A decoded copy can hold a secret's value: it is wiped on every way out.
+                defer std.crypto.secureZero(u8, std.mem.asBytes(&inner));
                 try decodeInto(o.child, r, &inner);
                 out.* = inner;
             },
@@ -1042,6 +1044,8 @@ pub fn decodeInto(comptime T: type, r: *Reader, out: *T) DecodeError!void {
             inline for (u.field_names, u.field_types) |name, F| {
                 if (tag == @field(Tag, name)) {
                     var payload: F = undefined;
+                    // A decoded copy can hold a secret's value: it is wiped on every way out.
+                    defer std.crypto.secureZero(u8, std.mem.asBytes(&payload));
                     try decodeInto(F, r, &payload);
                     out.* = @unionInit(T, name, payload);
                 }

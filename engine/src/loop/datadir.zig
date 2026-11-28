@@ -6,8 +6,9 @@
 //! <data>/engine/state.a    the saved state, two copies written in turn
 //! <data>/engine/state.b
 //! <data>/engine/log        the inputs since the last save, one slot each
-//! <data>/record/engine/    the record of the engine
-//! <data>/record/c<id>/     the record of one computer
+//! <data>/engine/seal.key   the key of the digest a `secrets.add` carries in place of its value
+//! <data>/record/h<history>/engine/  the record of the engine, in one history
+//! <data>/record/h<history>/c<id>/   the record of one computer, in one history
 //! <data>/run/engine.sock   the socket the app and the command call
 //! ```
 //!
@@ -63,7 +64,7 @@ pub fn socketPathOf(buf: *sys.PathBuf, data: []const u8) error{NameTooLong}![:0]
 /// Fails unless `p` is a directory of this user that nobody else may use.
 fn checkPrivateDir(p: [:0]const u8) StartError!void {
     const info = sys.stat(p) catch |err| switch (err) {
-        error.NotFound, error.AccessDenied, error.OpenFailed => return error.ReadFailed,
+        error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
         error.NameTooLong => return error.NameTooLong,
     };
     switch (info.kind) {
@@ -93,13 +94,13 @@ pub fn open(root: []const u8) StartError!DataDir {
 
     try ensurePrivateDir(rz);
     var buf: sys.PathBuf = undefined;
-    for ([_][]const u8{ "engine", "record", "record/engine", "run" }) |rel| {
+    for ([_][]const u8{ "engine", "record", "run" }) |rel| {
         try ensurePrivateDir(try dir.sub(&buf, rel));
     }
 
     const lock = try dir.sub(&buf, "engine/lock");
     dir.lock_fd = sys.open(lock, .read_write_create) catch |err| switch (err) {
-        error.NotFound, error.AccessDenied, error.OpenFailed => return error.WriteFailed,
+        error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.WriteFailed,
         error.NameTooLong => return error.NameTooLong,
     };
     errdefer sys.close(dir.lock_fd);
@@ -131,7 +132,7 @@ fn checkLayout(dir: *const DataDir) StartError!void {
             };
             return;
         },
-        error.AccessDenied, error.OpenFailed => return error.ReadFailed,
+        error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
         error.NameTooLong => return error.NameTooLong,
     };
     defer sys.close(fd);
@@ -143,4 +144,45 @@ fn checkLayout(dir: *const DataDir) StartError!void {
     if (std.mem.eql(u8, text[0..n], layout_text)) return;
     if (std.mem.startsWith(u8, text[0..n], layout_prefix)) return error.VersionUnsupported;
     return error.StateDamaged;
+}
+
+pub const seal_key_size = 32;
+
+/// The key of `api.secretValueDigest`, made once and kept in `engine/seal.key`, so that a
+/// `secrets.add` sent again after a restart has the same digest and is the same call. It is
+/// made with `O_EXCL` and `O_NOFOLLOW`, only its owner may read it, and it is flushed before it
+/// is used.
+pub fn loadSealKey(dir: *const DataDir) StartError![seal_key_size]u8 {
+    var buf: sys.PathBuf = undefined;
+    const p = try dir.sub(&buf, "engine/seal.key");
+    var key: [seal_key_size]u8 = undefined;
+    if (sys.open(p, .read)) |fd| {
+        defer sys.close(fd);
+        try checkPrivateFile(fd);
+        const info = sys.fstat(fd) catch |err| switch (err) {
+            error.ReadFailed => return error.ReadFailed,
+        };
+        if (info.size != seal_key_size) return error.StateDamaged;
+        const n = sys.readFull(fd, &key) catch |err| switch (err) {
+            error.ReadFailed => return error.ReadFailed,
+        };
+        if (n != seal_key_size) return error.StateDamaged;
+        return key;
+    } else |err| switch (err) {
+        error.NotFound => {},
+        error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.InsecurePermissions,
+        error.NameTooLong => return error.NameTooLong,
+    }
+    sys.randomBytes(&key);
+    errdefer std.crypto.secureZero(u8, &key);
+    const fd = sys.open(p, .create_exclusive) catch |err| switch (err) {
+        error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.WriteFailed,
+        error.NameTooLong => return error.NameTooLong,
+    };
+    defer sys.close(fd);
+    try sys.writeAll(fd, &key);
+    try sys.flush(fd);
+    var dbuf: sys.PathBuf = undefined;
+    try sys.flushDir(try dir.sub(&dbuf, "engine"));
+    return key;
 }

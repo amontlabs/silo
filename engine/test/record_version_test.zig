@@ -43,19 +43,90 @@ fn readBack(dir: [:0]const u8) ![]u8 {
     return sys.readFileAlloc(gpa, try segmentPath(dir, &buf), 1 << 20);
 }
 
-// Writes the fixture, only when `SILO_WRITE_RECORD_FIXTURE` names a directory. The first
-// version ran it once; its output is the frozen fixture.
+/// The offset of each frame of the fixture, and the hash of its line.
+const FixtureFrame = struct { offset: usize, end: usize, hash: [32]u8 };
+
+fn fixtureFrames() [fixture_lines]FixtureFrame {
+    var out: [fixture_lines]FixtureFrame = undefined;
+    var frames: segment.Frames = .{ .bytes = fixture };
+    var i: usize = 0;
+    while (i < fixture_lines) : (i += 1) {
+        const l = frames.next().line;
+        out[i] = .{ .offset = l.offset, .end = l.offset + segment.frame_header_size + l.bytes.len, .hash = segment.lineHash(l.bytes) };
+    }
+    return out;
+}
+
+/// Writes a scope's `head` naming line `seq` of the fixture.
+fn writeHead(dir: [:0]const u8, seq: u64) !void {
+    const frames = fixtureFrames();
+    var buf: [160]u8 = undefined;
+    const hex = segment.hexOf(&frames[seq - 1].hash);
+    try sys.writeFileAtomic(dir, "head", try std.fmt.bufPrint(&buf, "{{\"v\":1,\"seq\":{d},\"hash\":\"{s}\",\"segment\":1}}\n", .{ seq, &hex }));
+}
+
+test "a line the head names is never cut, and damage before it stops the start" {
+    var tmp = try support.TmpDir.make("record-head");
+    defer tmp.remove();
+    const copy = try gpa.dupe(u8, fixture);
+    defer gpa.free(copy);
+    // The last line's checksum fails, as a write cut short would leave it; but the head says it
+    // was committed.
+    const frames = fixtureFrames();
+    copy[frames[fixture_lines - 1].offset + 4] ^= 0xff;
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try scopeWith(&tmp, copy, &dir_buf);
+    try writeHead(dir, fixture_lines);
+    try testing.expectError(error.Damaged, recorder.Scope.open(gpa, dir, fixture_computer));
+    const back = try readBack(dir);
+    defer gpa.free(back);
+    try testing.expectEqualSlices(u8, copy, back);
+
+    // With the head one line before it, the same bytes are a write cut short: the line is cut.
+    try writeHead(dir, fixture_lines - 1);
+    var scope = try recorder.Scope.open(gpa, dir, fixture_computer);
+    defer scope.close();
+    try testing.expectEqual(@as(u64, fixture_lines - 1), scope.head().?.seq);
+}
+
+test "lines cut from the end are found against the head" {
+    var tmp = try support.TmpDir.make("record-cut");
+    defer tmp.remove();
+    const frames = fixtureFrames();
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try scopeWith(&tmp, fixture[0..frames[fixture_lines - 2].end], &dir_buf);
+    try writeHead(dir, fixture_lines);
+    try testing.expectEqual(recorder.Outcome.damaged, (try recorder.verify(gpa, dir, fixture_computer)).outcome);
+    try testing.expectError(error.Damaged, recorder.Scope.open(gpa, dir, fixture_computer));
+}
+
+test "whole lines past the head are kept, flushed and named in the head on start" {
+    var tmp = try support.TmpDir.make("record-past");
+    defer tmp.remove();
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try scopeWith(&tmp, fixture, &dir_buf);
+    try writeHead(dir, 2);
+    var scope = try recorder.Scope.open(gpa, dir, fixture_computer);
+    scope.close();
+    const head = (try recorder.readHeadFile(gpa, dir)).?;
+    try testing.expectEqual(@as(u64, fixture_lines), head.seq);
+    try testing.expectEqual(recorder.Outcome.intact, (try recorder.verify(gpa, dir, fixture_computer)).outcome);
+}
+
+// Writes a fixture, only when `SILO_WRITE_RECORD_FIXTURE` names a directory. The first version
+// ran it once and its output is the frozen fixture; as it stands now it writes lines of today's
+// form, whose engine sources also name their history.
 test "write the fixture" {
     const dest = sys.getenv("SILO_WRITE_RECORD_FIXTURE") orelse return error.SkipZigTest;
     var buf: sys.PathBuf = undefined;
     const dir = try sys.pathZ(&buf, "{s}", .{dest});
-    var scope = try recorder.Scope.open(gpa, dir, fixture_computer, null);
+    var scope = try recorder.Scope.open(gpa, dir, fixture_computer);
     defer scope.close();
     const t0: i64 = 1_764_288_000_000_000_000;
-    try scope.append(t0, .fact, "computer_added", .{ .engine_event = 4 }, FixtureLine{ .fields = &.{ .{ "name", "main" }, .{ "role", "main" } } });
+    try scope.append(t0, .fact, "computer_added", .{ .engine_event = .{ .seq = 4, .history = 1 } }, FixtureLine{ .fields = &.{ .{ "name", "main" }, .{ "role", "main" } } });
     try scope.append(t0 + 1_000_000_000, .fact, "network", .{ .outside = "boundary" }, FixtureLine{ .fields = &.{.{ "host", "pypi.org" }} });
     try scope.append(t0 + 2_000_000_000, .report, "agent_summary", .{ .outside = "probe" }, FixtureLine{ .fields = &.{.{ "text", "Fixed the tests." }} });
-    try scope.append(t0 + 3_000_000_000, .fact, "computer_checkpoint", .{ .engine_event = 9 }, FixtureLine{ .fields = &.{.{ "label", "one" }} });
+    try scope.append(t0 + 3_000_000_000, .fact, "computer_checkpoint", .{ .engine_event = .{ .seq = 9, .history = 1 } }, FixtureLine{ .fields = &.{.{ "label", "one" }} });
     try scope.commit();
 }
 
@@ -83,20 +154,20 @@ test "a segment of format 1 is read without changing a byte" {
 
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
-    try testing.expectEqual(@as(u64, fixture_lines), (try recorder.query(gpa, dir, .{}, &out)).lines);
+    try testing.expectEqual(@as(u64, fixture_lines), (try recorder.query(gpa, dir, fixture_computer, .{}, &out)).lines);
     try testing.expect(std.mem.startsWith(u8, out.items, "{\"v\":1,\"seq\":1,"));
     out.clearRetainingCapacity();
-    const page = try recorder.query(gpa, dir, .{ .limit = 2 }, &out);
+    const page = try recorder.query(gpa, dir, fixture_computer, .{ .limit = 2 }, &out);
     try testing.expectEqual(@as(u64, 2), page.lines);
     try testing.expectEqual(@as(?u64, 2), page.next_seq);
     // The next page starts after it, and the kinds asked for are the kinds handed out.
     out.clearRetainingCapacity();
-    const reports = try recorder.query(gpa, dir, .{ .after_seq = 2, .is = .report }, &out);
+    const reports = try recorder.query(gpa, dir, fixture_computer, .{ .after_seq = 2, .is = .report }, &out);
     try testing.expectEqual(@as(u64, 1), reports.lines);
     try testing.expect(std.mem.indexOf(u8, out.items, "\"agent_summary\"") != null);
 
     // The writer opens it to append and finds where it stops, without writing.
-    var scope = try recorder.Scope.open(gpa, dir, fixture_computer, null);
+    var scope = try recorder.Scope.open(gpa, dir, fixture_computer);
     try testing.expectEqual(@as(u64, fixture_lines), scope.head().?.seq);
     scope.close();
 
@@ -153,8 +224,8 @@ test "a format this build does not read is refused by name" {
         try testing.expectEqual(recorder.Outcome.version_unsupported, (try recorder.verify(gpa, dir, fixture_computer)).outcome);
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(gpa);
-        try testing.expectError(error.VersionUnsupported, recorder.query(gpa, dir, .{}, &out));
-        try testing.expectError(error.VersionUnsupported, recorder.Scope.open(gpa, dir, fixture_computer, null));
+        try testing.expectError(error.VersionUnsupported, recorder.query(gpa, dir, fixture_computer, .{}, &out));
+        try testing.expectError(error.VersionUnsupported, recorder.Scope.open(gpa, dir, fixture_computer));
         // Refusing it changed nothing.
         const bytes = try readBack(dir);
         defer gpa.free(bytes);
@@ -177,7 +248,7 @@ test "a format this build does not read is refused by name" {
         const report = try recorder.verify(gpa, dir, fixture_computer);
         try testing.expectEqual(recorder.Outcome.version_unsupported, report.outcome);
         try testing.expectEqual(@as(u64, fixture_lines), report.lines);
-        try testing.expectError(error.VersionUnsupported, recorder.Scope.open(gpa, dir, fixture_computer, null));
+        try testing.expectError(error.VersionUnsupported, recorder.Scope.open(gpa, dir, fixture_computer));
         const back = try readBack(dir);
         defer gpa.free(back);
         try testing.expectEqualSlices(u8, bytes.items, back);
@@ -195,7 +266,7 @@ test "a frame cut short by a stop is dropped on start, and no committed line wit
     const dir = try scopeWith(&tmp, bytes.items, &dir_buf);
     try testing.expectEqual(recorder.Outcome.torn_tail, (try recorder.verify(gpa, dir, fixture_computer)).outcome);
 
-    var scope = try recorder.Scope.open(gpa, dir, fixture_computer, null);
+    var scope = try recorder.Scope.open(gpa, dir, fixture_computer);
     defer scope.close();
     try testing.expectEqual(@as(u64, fixture_lines), scope.head().?.seq);
     const back = try readBack(dir);

@@ -32,6 +32,9 @@ pub const Error = error{
     OutcomeUnknown,
     OutOfMemory,
     SocketPathTooLong,
+    /// The socket's other end is not the user this client runs as: it is not this user's engine,
+    /// and nothing is sent to it.
+    Unauthenticated,
 };
 
 /// A value, or the engine's named refusal.
@@ -48,6 +51,8 @@ pub const Options = struct {
     retries: u32 = 50,
     retry_delay_ms: u32 = 100,
     io_timeout_ms: u32 = 30_000,
+    /// The user the engine must run as; this client's own when null.
+    expected_uid: ?sys.Uid = null,
 };
 
 /// One connection to the engine, after its handshake.
@@ -56,19 +61,44 @@ const Conn = struct {
     buf: *socket.FrameBuf,
     history: api.HistoryId = @fromBackingInt(0),
     last_event: api.EventSeq = @fromBackingInt(0),
+    /// Guards `fd` against `cancel` from another thread, and `cancelled`.
+    fd_mutex: sys.Mutex = .{},
+    cancelled: bool = false,
 
     fn close(c: *Conn) void {
+        c.fd_mutex.lock();
+        defer c.fd_mutex.unlock();
         if (c.fd >= 0) sys.close(c.fd);
         c.fd = -1;
     }
 
-    fn open(c: *Conn, path: []const u8, timeout_ms: u32) Error!void {
+    /// Wakes whatever waits on the connection, from any thread, and keeps it from opening again.
+    fn cancel(c: *Conn) void {
+        c.fd_mutex.lock();
+        defer c.fd_mutex.unlock();
+        c.cancelled = true;
+        if (c.fd >= 0) _ = std.c.shutdown(c.fd, std.c.SHUT.RDWR);
+    }
+
+    fn open(c: *Conn, path: []const u8, opts: Options) Error!void {
         c.close();
-        c.fd = socket.connect(path) catch |err| switch (err) {
+        const fd = socket.connect(path) catch |err| switch (err) {
             error.SocketPathTooLong => return error.SocketPathTooLong,
             error.EngineUnreachable => return error.EngineUnreachable,
         };
+        {
+            c.fd_mutex.lock();
+            defer c.fd_mutex.unlock();
+            if (c.cancelled) {
+                sys.close(fd);
+                return error.EngineUnreachable;
+            }
+            c.fd = fd;
+        }
         errdefer c.close();
+        // The engine is checked, from the kernel, before one byte is sent to it.
+        if (!socket.peerIs(c.fd, opts.expected_uid orelse sys.geteuid())) return error.Unauthenticated;
+        const timeout_ms = opts.io_timeout_ms;
         socket.setTimeouts(c.fd, timeout_ms);
         var hello: api.Hello = .{ .versions = .{}, .role = .command };
         hello.versions.append(api.version) catch |err| switch (err) {
@@ -118,6 +148,10 @@ pub const Client = struct {
     /// The history the session belongs to.
     session_history: api.HistoryId,
     next_number: u64,
+    /// Whether the last call's outcome is unknown: its number is not used again.
+    unresolved: bool = false,
+    /// How many times the last call was sent.
+    last_sends: u32 = 0,
     scratch: *[api.body_size_max]u8,
 
     /// Connects to the engine whose data is at `data`, and opens a session.
@@ -132,7 +166,9 @@ pub const Client = struct {
         self.scratch = try gpa.create([api.body_size_max]u8);
         errdefer gpa.destroy(self.scratch);
         self.next_number = 1;
-        try self.conn.open(self.path(), opts.io_timeout_ms);
+        self.unresolved = false;
+        self.last_sends = 0;
+        try self.conn.open(self.path(), opts);
         errdefer self.conn.close();
         try self.register();
         return self;
@@ -145,6 +181,12 @@ pub const Client = struct {
         self.gpa.destroy(self.scratch);
         self.gpa.destroy(self.conn.buf);
         self.gpa.destroy(self);
+    }
+
+    /// Wakes a call waiting on the engine in another thread, and keeps the client from
+    /// connecting again: for closing it while a call runs.
+    pub fn cancel(self: *Client) void {
+        self.conn.cancel();
     }
 
     pub fn path(self: *const Client) []const u8 {
@@ -183,9 +225,9 @@ pub const Client = struct {
         const before = self.conn.history;
         var attempt: u32 = 0;
         while (true) : (attempt += 1) {
-            if (self.conn.open(self.path(), self.opts.io_timeout_ms)) |_| break else |err| switch (err) {
+            if (self.conn.open(self.path(), self.opts)) |_| break else |err| switch (err) {
                 error.EngineUnreachable => if (attempt >= self.opts.retries) return error.EngineUnreachable,
-                error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.OutOfMemory, error.SocketPathTooLong => return err,
+                error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.OutOfMemory, error.SocketPathTooLong, error.Unauthenticated => return err,
             }
             sys.sleepMs(self.opts.retry_delay_ms);
         }
@@ -206,27 +248,63 @@ pub const Client = struct {
     /// Carries out a mutating call. A call that validation refuses is refused here, before it is
     /// sent, so that it takes no number of the session.
     pub fn call(self: *Client, c: *const api.Call) Error!api.Reply {
-        const body = try self.encodeRequest(c);
-        defer std.crypto.secureZero(u8, body);
-        const number = self.next_number;
-        if (refusedLocally(body, @backingInt(self.session), number)) |code| return .{ .refused = code };
-        const reply = try self.send(body, number);
-        self.next_number = number + 1;
+        if (secretInMeta(c)) return .{ .refused = .invalid_input };
+        // A number whose outcome is unknown is never used for another call: the next call goes
+        // in a session of its own.
+        if (self.unresolved) try self.newSession();
+        var body = try self.encodeRequest(c);
+        defer std.crypto.secureZero(u8, self.scratch);
+        if (refusedLocally(body, @backingInt(self.session), self.next_number)) |code| return .{ .refused = code };
+        var reply = self.send(body, self.next_number) catch |err| {
+            if (err == error.OutcomeUnknown) self.unresolved = true;
+            return err;
+        };
+        // A session the engine evicted before it read this call: the call was not carried out,
+        // and is sent once in a new session. One that was sent before, and is sent again after
+        // a drop, may have been carried out before the eviction: it is not sent again.
+        if (self.last_sends == 1 and std.meta.eql(reply, api.Reply{ .refused = .session_evicted })) {
+            try self.newSession();
+            body = try self.encodeRequest(c);
+            reply = self.send(body, self.next_number) catch |err| {
+                if (err == error.OutcomeUnknown) self.unresolved = true;
+                return err;
+            };
+        }
+        self.next_number += 1;
         return reply;
+    }
+
+    /// Opens a new session, on a new connection if the last one dropped.
+    fn newSession(self: *Client) Error!void {
+        if (self.conn.fd < 0) self.reconnect() catch |err| switch (err) {
+            // A new history gets a new session from `reconnect` itself.
+            error.HistoryChanged => {
+                self.unresolved = false;
+                return;
+            },
+            error.EngineUnreachable, error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.OutOfMemory, error.SocketPathTooLong, error.Unauthenticated => |e| return e,
+        };
+        try self.register();
+        self.unresolved = false;
     }
 
     /// Sends the request `body` with `number`, and sends it again after every drop of the
     /// connection, until its reply comes.
     pub fn send(self: *Client, body: []const u8, number: u64) Error!api.Reply {
         var attempt: u32 = 0;
+        // The frame in the connection's buffer holds the call, maybe a secret's value: it is
+        // wiped however the sending ends.
+        defer std.crypto.secureZero(u8, self.conn.buf);
+        self.last_sends = 0;
         while (attempt <= self.opts.retries) : (attempt += 1) {
             if (self.conn.fd < 0) self.reconnect() catch |err| switch (err) {
                 // The call belongs to the history it was sent in: it is never carried out in
                 // another one, where its ids may name other rows.
                 error.EngineUnreachable, error.HistoryChanged => return error.OutcomeUnknown,
-                error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.OutOfMemory, error.SocketPathTooLong => |e| return e,
+                error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.OutOfMemory, error.SocketPathTooLong, error.Unauthenticated => |e| return e,
             };
             @memcpy(self.conn.buf[api.header_size..][0..body.len], body);
+            self.last_sends += 1;
             socket.sendRaw(self.conn.fd, self.conn.buf, .request, @backingInt(self.session), number, body.len) catch |err| switch (err) {
                 error.SendFailed => {
                     self.conn.close();
@@ -259,21 +337,30 @@ pub const Client = struct {
         return error.OutcomeUnknown;
     }
 
-    /// Carries out a read.
+    /// Carries out a read. A read is sent again after a drop, but for an export the engine
+    /// writes to a file: whether it was written is then unknown, and the caller decides.
     pub fn read(self: *Client, c: *const api.Call) Error!Answer {
+        const writes_files = switch (c.*) {
+            .receipts => |r| switch (r) {
+                .@"export" => |e| e.dest_path != null,
+                .list, .get => false,
+            },
+            .engine, .computers, .network, .secrets, .checkpoints, .links, .ports, .record => false,
+        };
         var attempt: u32 = 0;
         while (attempt <= self.opts.retries) : (attempt += 1) {
+            if (writes_files and attempt > 0) return error.OutcomeUnknown;
             if (self.conn.fd < 0) self.reconnect() catch |err| switch (err) {
                 // A read asks about the engine as it is now, whatever its history.
                 error.HistoryChanged => {},
-                error.EngineUnreachable, error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.OutOfMemory, error.SocketPathTooLong => |e| return e,
+                error.EngineUnreachable, error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.OutOfMemory, error.SocketPathTooLong, error.Unauthenticated => |e| return e,
             };
             if (readOn(self.gpa, &self.conn, c)) |r| return r else |err| switch (err) {
                 error.EngineUnreachable => {
                     self.conn.close();
                     continue;
                 },
-                error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.OutOfMemory, error.SocketPathTooLong => return err,
+                error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.OutOfMemory, error.SocketPathTooLong, error.Unauthenticated => return err,
             }
         }
         return error.EngineUnreachable;
@@ -323,6 +410,26 @@ fn snapshotOn(gpa: std.mem.Allocator, got: Answer) Error!Result(*Projection) {
             api.decodeAll(Projection, bytes, out) catch return error.ProtocolViolation;
             return .{ .ok = out };
         },
+    }
+}
+
+/// Whether a `secrets.add` names its own value in its name or its hosts, or has no value: the
+/// engine refuses it, before its name and hosts are written down.
+fn secretInMeta(c: *const api.Call) bool {
+    switch (c.*) {
+        .secrets => |*s| switch (s.*) {
+            .add => |*a| {
+                const value = a.value.slice();
+                if (value.len == 0) return true;
+                if (std.mem.indexOf(u8, a.name.slice(), value) != null) return true;
+                for (a.allowed_hosts.constSlice()) |*h| {
+                    if (std.mem.indexOf(u8, h.slice(), value) != null) return true;
+                }
+                return false;
+            },
+            .list, .attach, .detach, .delete => return false,
+        },
+        .engine, .computers, .network, .checkpoints, .links, .ports, .record, .receipts => return false,
     }
 }
 
@@ -456,7 +563,7 @@ pub const Follower = struct {
         self.path_len = (try dataSocketPath(&self.path_buf, data)).len;
         self.projection = try gpa.create(Projection);
         errdefer gpa.destroy(self.projection);
-        try self.conn.open(self.path(), opts.io_timeout_ms);
+        try self.conn.open(self.path(), opts);
         errdefer self.conn.close();
         try self.resync();
         return self;
@@ -469,6 +576,16 @@ pub const Follower = struct {
         self.gpa.destroy(self.projection);
         self.gpa.destroy(self.conn.buf);
         self.gpa.destroy(self);
+    }
+
+    /// Wakes a `poll` in another thread, and keeps the follower from connecting again.
+    pub fn cancel(self: *Follower) void {
+        self.conn.cancel();
+    }
+
+    /// The connection to wait on for the next events, or null when it dropped.
+    pub fn waitFd(self: *const Follower) ?sys.Fd {
+        return if (self.conn.fd >= 0) self.conn.fd else null;
     }
 
     fn path(self: *const Follower) []const u8 {
@@ -494,7 +611,7 @@ pub const Follower = struct {
     pub fn poll(self: *Follower, timeout_ms: i32) Error!Update {
         self.applied.clearRetainingCapacity();
         if (self.conn.fd < 0) {
-            try self.conn.open(self.path(), self.opts.io_timeout_ms);
+            try self.conn.open(self.path(), self.opts);
             try self.resync();
             return .resynced;
         }

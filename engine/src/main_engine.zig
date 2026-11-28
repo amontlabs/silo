@@ -101,7 +101,10 @@ fn failureName(err: anyerror) []const u8 {
         error.EngineAlreadyRunning => "engine_already_running",
         error.WriteFailed => "write_failed",
         error.StateDamaged => "state_damaged",
-        error.LogDamaged, error.Damaged => "log_damaged",
+        error.LogDamaged => "log_damaged",
+        // A record that does not read on start: damage the recorder found.
+        error.Damaged => "record_damaged",
+        error.RecordAheadOfEngine => "record_ahead_of_engine",
         error.VersionUnsupported => "version_unsupported",
         error.CountersExhausted => "counters_exhausted",
         error.OutOfMemory => "out_of_memory",

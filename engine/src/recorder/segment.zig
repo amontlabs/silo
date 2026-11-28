@@ -104,12 +104,21 @@ pub fn hexOf(hash: *const [32]u8) [64]u8 {
 }
 
 /// The fields every line carries, as a reader checks them.
+/// Where a line comes from, as it says: an event of the engine in one history, or something
+/// outside the engine.
+pub const LineSource = struct {
+    engine_event: ?u64 = null,
+    history: ?[]const u8 = null,
+    outside: ?[]const u8 = null,
+};
+
 pub const LineHead = struct {
     v: u16,
     seq: u64,
     prev: []const u8,
     time: []const u8,
     computer: []const u8,
+    source: LineSource = .{},
     is: []const u8,
     kind: []const u8,
 };

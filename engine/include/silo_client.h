@@ -18,7 +18,12 @@
  *   refused with SILO_INVALID_BUFFER.
  * - Ids are never 0: 0 in an id field of an output means "absent".
  * - One handle may be used from several threads. Calls on it are carried out one at a time,
- *   except silo_engine_follow, which runs beside the other calls on its own connection.
+ *   except silo_engine_follow, which runs beside the other calls on its own connection and
+ *   never holds up silo_engine_snapshot while it waits.
+ * - silo_client_close and silo_client_deinit may be called while another thread is in a call:
+ *   that call is woken and returns a failure, and the handle is freed when it has returned.
+ *   silo_client_deinit returns once every such call has. A handle is never issued twice, even
+ *   across silo_client_deinit and silo_client_init.
  * - Answers are UTF-8 JSON objects whose first field is "v", the version of their form. A list
  *   is {"v":1,"rows":[...]}, every page of it: the library pages through the engine's answer.
  *   silo_record_query answers with the stored record lines, one per line, each with its "v".
@@ -134,6 +139,10 @@ typedef struct SiloAccepted {
     uint64_t link;
     uint64_t port;
     uint16_t host_port;
+    /* For silo_secrets_add and silo_secrets_attach: what the engine holds of the secret (its
+     * name, its hosts, the placeholder a computer sees), as {"v":1,...}. Owned by the caller,
+     * who frees it with silo_buf_free. {NULL, 0} for every other call. */
+    SiloBuf details_json;
 } SiloAccepted;
 
 /* An optional number: present is false when there is none. */
@@ -146,6 +155,27 @@ typedef struct SiloOptU32 {
     bool present;
     uint32_t value;
 } SiloOptU32;
+
+typedef struct SiloOptU64 {
+    bool present;
+    uint64_t value;
+} SiloOptU64;
+
+/* Which record lines a query returns. */
+typedef enum SiloRecordIs {
+    SILO_RECORD_ALL = 1,
+    SILO_RECORD_FACT = 2,
+    SILO_RECORD_REPORT = 3
+} SiloRecordIs;
+
+/* Bits of the kinds of record lines, for silo_record_query's kinds. */
+#define SILO_RECORD_KIND_MODEL_CALL (1ull << 0)
+#define SILO_RECORD_KIND_TOOL_CALL (1ull << 1)
+#define SILO_RECORD_KIND_FILE_CHANGE (1ull << 2)
+#define SILO_RECORD_KIND_HOST_REACHED (1ull << 3)
+#define SILO_RECORD_KIND_CONTROL (1ull << 4)
+#define SILO_RECORD_KIND_GAP (1ull << 5)
+#define SILO_RECORD_KIND_REPORT (1ull << 6)
 
 typedef enum SiloFollowKind {
     /* Nothing new before the time ran out. */
@@ -178,9 +208,13 @@ SiloStatus silo_client_close(SiloClient client);
 
 /* engine */
 SiloStatus silo_engine_status(SiloClient client, SiloBuf *out_json);
-/* The whole state the client holds, at the history and number silo_engine_follow last gave. */
+/* The whole state the client holds, as {"v":1,"history":...,"seq":...,...}. silo_engine_follow
+ * then hands out every event after it, in order, or SILO_FOLLOW_RESYNC. */
 SiloStatus silo_engine_snapshot(SiloClient client, SiloBuf *out_json);
-/* Waits up to timeout_ms (-1: no limit) for the engine's next events, and applies them. */
+/* Waits up to timeout_ms (-1: no limit) for the engine's next events, and applies them.
+ * events_json is {"v":1,"events":[...]}. SILO_FOLLOW_RESYNC means the client's state is not the
+ * one last handed out (the first follow before any snapshot, a rebuilt engine, events that
+ * could not be handed out): read it again with silo_engine_snapshot. */
 SiloStatus silo_engine_follow(SiloClient client, int32_t timeout_ms, SiloFollow *out);
 
 /* computers */
@@ -227,14 +261,23 @@ SiloStatus silo_ports_open(SiloClient client, uint64_t computer, uint16_t guest_
 SiloStatus silo_ports_close(SiloClient client, uint64_t port, SiloAccepted *out);
 
 /* record */
-SiloStatus silo_record_query(SiloClient client, uint64_t computer, SiloOptI64 since_ns, SiloOptI64 until_ns, SiloOptU32 limit,
-                             SiloBuf *out_jsonl);
+/* Every matching line, page after page, as stored, one per line. kinds not present is every
+ * kind; is is a SiloRecordIs; a limit of 0 is no line. */
+SiloStatus silo_record_query(SiloClient client, uint64_t computer, SiloOptI64 since_ns, SiloOptI64 until_ns, SiloOptU64 kinds,
+                             int32_t is, SiloOptU32 limit, SiloBuf *out_jsonl);
 SiloStatus silo_record_head(SiloClient client, uint64_t computer, SiloBuf *out_json);
 SiloStatus silo_record_verify(SiloClient client, uint64_t computer, SiloBuf *out_json);
 
-/* receipts. A receipt is named by the checkpoint that ends it. For SILO_EXPORT_BUNDLE,
- * dest_path names a directory that receives receipt.md, record.jsonl and diffs.json, and out
- * lists them; for the other formats out holds the exported text and dest_path is not used. */
+/* receipts. A receipt is named by the checkpoint that ends it.
+ *
+ * silo_receipts_export: with an empty dest_path, out holds the exported Markdown or JSON lines.
+ * With dest_path, the engine writes the export there and out is {"v":1,"kind":"written",
+ * "data":"<dest_path>"}: a file for Markdown and JSON lines, a directory for a bundle, which
+ * needs dest_path and holds receipt.md, record.jsonl with include_record, and diffs.json
+ * ({"v":1,"diffs":[...]}) with include_diffs. A bundle is made beside dest_path and put in place
+ * in one step. dest_path is absolute, passes through no symbolic link, names no "." or "..",
+ * and is not inside the engine's data directory. An export written to a file is not sent again
+ * after the connection drops: the call fails with SILO_OUTCOME_UNKNOWN. */
 SiloStatus silo_receipts_list(SiloClient client, uint64_t computer, SiloOptI64 since_ns, SiloOptI64 until_ns, SiloBuf *out_json);
 SiloStatus silo_receipts_get(SiloClient client, uint64_t receipt, SiloBuf *out_json);
 SiloStatus silo_receipts_get_between(SiloClient client, uint64_t computer, uint64_t from, uint64_t to, SiloBuf *out_json);

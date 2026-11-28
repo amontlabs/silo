@@ -59,6 +59,13 @@ fn end() !void {
     silo.useAllocator(null);
 }
 
+/// Stops the library at the end of a test, failing loudly if a handle or a buffer was left open.
+fn endChecked() void {
+    const st = silo.silo_client_deinit();
+    silo.useAllocator(null);
+    if (st.code != 0) std.debug.panic("silo_client_deinit: {d}: a handle or a buffer was left open", .{st.code});
+}
+
 fn upper(comptime s: []const u8) []const u8 {
     comptime {
         @setEvalBranchQuota(100_000);
@@ -187,7 +194,7 @@ fn expectLockstep(a: silo.SiloClient, b: silo.SiloClient, e: *loop.Engine, data:
 
 test "two clients follow a live engine in lockstep, through a resync" {
     try begin();
-    defer end() catch {};
+    defer endChecked();
     var tmp = try support.TmpDir.make("c-lockstep");
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
@@ -272,7 +279,7 @@ const Pending = struct {
 
 test "a call sent again after the engine stopped mid-call is carried out once" {
     try begin();
-    defer end() catch {};
+    defer endChecked();
     var tmp = try support.TmpDir.make("c-retry");
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
@@ -304,7 +311,7 @@ test "a call sent again after the engine stopped mid-call is carried out once" {
 
 test "a receipt exports from the C interface as the engine renders it" {
     try begin();
-    defer end() catch {};
+    defer endChecked();
     var tmp = try support.TmpDir.make("c-receipt");
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
@@ -350,9 +357,27 @@ test "a receipt exports from the C interface as the engine renders it" {
     try testing.expect(std.mem.startsWith(u8, bufText(&out), "{\"v\":1,\"kind\":\"receipt\",\"receipt\":2,"));
     try expectOk(silo.silo_buf_free(&out));
 
+    // The engine writes exports outside its own data.
+    var out_dir = try support.TmpDir.make("c-receipt-out");
+    defer out_dir.remove();
+    var inside_buf: sys.PathBuf = undefined;
+    try expectCode(@backingInt(api.ErrorCode.not_allowed), silo.silo_receipts_export(a, second, h.SILO_EXPORT_BUNDLE, true, true, str(try tmp.sub(&inside_buf, "export")), &out));
+    try expectCode(@backingInt(api.ErrorCode.invalid_input), silo.silo_receipts_export(a, second, h.SILO_EXPORT_MARKDOWN, false, false, str("relative/receipt.md"), &out));
     var dest_buf: sys.PathBuf = undefined;
-    const dest = try tmp.sub(&dest_buf, "export");
+    const dest = try out_dir.sub(&dest_buf, "export");
     try expectCode(@backingInt(silo.Code.invalid_argument), silo.silo_receipts_export(a, second, h.SILO_EXPORT_BUNDLE, false, false, no_str, &out));
+    try expectOk(silo.silo_receipts_export(a, second, h.SILO_EXPORT_BUNDLE, true, true, str(dest), &out));
+    try testing.expect(std.mem.indexOf(u8, bufText(&out), "\"kind\":\"written\"") != null);
+    try expectOk(silo.silo_buf_free(&out));
+    // A second export of the bundle takes the place of the first in one step.
+    try expectOk(silo.silo_receipts_export(a, second, h.SILO_EXPORT_BUNDLE, false, true, str(dest), &out));
+    try expectOk(silo.silo_buf_free(&out));
+    var gone_buf: sys.PathBuf = undefined;
+    try testing.expectError(error.NotFound, sys.stat(try sys.pathZ(&gone_buf, "{s}/record.jsonl", .{dest})));
+    var diffs_buf: sys.PathBuf = undefined;
+    const diffs = try sys.readFileAlloc(gpa, try sys.pathZ(&diffs_buf, "{s}/diffs.json", .{dest}), 1 << 20);
+    defer gpa.free(diffs);
+    try testing.expect(std.mem.startsWith(u8, diffs, "{\"v\":1,\"diffs\":["));
     try expectOk(silo.silo_receipts_export(a, second, h.SILO_EXPORT_BUNDLE, true, true, str(dest), &out));
     try expectOk(silo.silo_buf_free(&out));
     var file_buf: sys.PathBuf = undefined;
@@ -367,7 +392,7 @@ test "a receipt exports from the C interface as the engine renders it" {
 
 test "silo_secrets_add wipes the caller's copy of the value" {
     try begin();
-    defer end() catch {};
+    defer endChecked();
     var tmp = try support.TmpDir.make("c-secret");
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
@@ -382,6 +407,8 @@ test "silo_secrets_add wipes the caller's copy of the value" {
     var acc: silo.SiloAccepted = undefined;
     try expectOk(silo.silo_secrets_add(a, str("github"), &hosts, hosts.len, &value, value.len, &acc));
     try testing.expect(acc.secret != 0);
+    try testing.expect(std.mem.indexOf(u8, bufText(&acc.details_json), "\"secret_name\":\"github\"") != null);
+    try expectOk(silo.silo_buf_free(&acc.details_json));
     for (value) |byte| try testing.expectEqual(@as(u8, 0), byte);
 
     // A refused add wipes it too.
@@ -394,4 +421,163 @@ test "silo_secrets_add wipes the caller's copy of the value" {
     defer _ = silo.silo_buf_free(&out);
     try testing.expect(std.mem.indexOf(u8, bufText(&out), "\"github\"") != null);
     try testing.expect(std.mem.indexOf(u8, bufText(&out), "ghp_") == null);
+}
+
+fn seqOf(snapshot: []const u8) !u64 {
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, snapshot, .{});
+    defer parsed.deinit();
+    try testing.expectEqual(@as(i64, 1), parsed.value.object.get("v").?.integer);
+    return @intCast(parsed.value.object.get("seq").?.integer);
+}
+
+test "a follow after a snapshot hands out the next event, never one past it" {
+    try begin();
+    defer endChecked();
+    var tmp = try support.TmpDir.make("c-baseline");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+    defer r.stop(gpa) catch {};
+    var a: silo.SiloClient = 0;
+    try expectOk(silo.silo_client_open(str(tmp.path()), &a));
+    defer _ = silo.silo_client_close(a);
+    var b: silo.SiloClient = 0;
+    try expectOk(silo.silo_client_open(str(tmp.path()), &b));
+    defer _ = silo.silo_client_close(b);
+
+    var round: usize = 0;
+    while (round < 5) : (round += 1) {
+        const snap = try snapshotOf(a);
+        defer gpa.free(snap);
+        const n = try seqOf(snap);
+        // Another client changes the state after the snapshot.
+        var acc: silo.SiloAccepted = undefined;
+        if (round == 0) {
+            try expectOk(silo.silo_computers_setup(b, str("main"), h.SILO_NETWORK_LIMITED, &acc));
+        } else {
+            // A host not yet allowed, so that the call changes the state.
+            const hosts = [_][]const u8{ "", "pypi.org", "crates.io", "8.8.8.8", "registry.npmjs.org" };
+            try expectOk(silo.silo_network_allow_host(b, 1, str(hosts[round]), &acc));
+        }
+        var f: silo.SiloFollow = undefined;
+        var tries: u32 = 0;
+        while (true) : (tries += 1) {
+            try expectOk(silo.silo_engine_follow(a, 100, &f));
+            defer _ = silo.silo_buf_free(&f.events_json);
+            if (f.kind == silo.follow_resync) break;
+            if (f.kind == silo.follow_events) {
+                // The first event handed out is the one right after the snapshot.
+                const parsed = try std.json.parseFromSlice(std.json.Value, gpa, bufText(&f.events_json), .{});
+                defer parsed.deinit();
+                try testing.expectEqual(@as(i64, 1), parsed.value.object.get("v").?.integer);
+                const first = parsed.value.object.get("events").?.array.items[0].object.get("seq").?.integer;
+                try testing.expectEqual(@as(i64, @intCast(n + 1)), first);
+                break;
+            }
+            if (tries > 100) {
+                std.debug.print("round {d}: kind {d} seq {d} after snapshot at {d}\n", .{ round, f.kind, f.seq, n });
+                return error.Timeout;
+            }
+        }
+    }
+}
+
+const BlockedFollow = struct {
+    handle: silo.SiloClient,
+    status: silo.SiloStatus = undefined,
+    done: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *BlockedFollow) void {
+        var f: silo.SiloFollow = undefined;
+        self.status = silo.silo_engine_follow(self.handle, -1, &f);
+        _ = silo.silo_buf_free(&f.events_json);
+        self.done.store(true, .release);
+    }
+};
+
+test "a close or a stop wakes a call waiting on another thread" {
+    try begin();
+    var tmp = try support.TmpDir.make("c-wake");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+    defer r.stop(gpa) catch {};
+    var a: silo.SiloClient = 0;
+    try expectOk(silo.silo_client_open(str(tmp.path()), &a));
+    const snap = try snapshotOf(a);
+    gpa.free(snap);
+
+    // A follow that would wait for ever, woken by a close.
+    var blocked: BlockedFollow = .{ .handle = a };
+    const t = try std.Thread.spawn(.{}, BlockedFollow.run, .{&blocked});
+    sys.sleepMs(100);
+    if (blocked.done.load(.acquire)) std.debug.print("follow returned at once: {d}\n", .{blocked.status.code});
+    try testing.expect(!blocked.done.load(.acquire));
+    try expectOk(silo.silo_client_close(a));
+    t.join();
+    try testing.expect(blocked.status.code != 0);
+    _ = silo.silo_buf_free(&blocked.status.message);
+    try expectCode(@backingInt(silo.Code.handle_closed), silo.silo_client_close(a));
+
+    // The same with the whole library stopped under it: the stop waits for the call.
+    var c: silo.SiloClient = 0;
+    try expectOk(silo.silo_client_open(str(tmp.path()), &c));
+    try testing.expect(c > a);
+    const snap2 = try snapshotOf(c);
+    gpa.free(snap2);
+    var blocked2: BlockedFollow = .{ .handle = c };
+    const t2 = try std.Thread.spawn(.{}, BlockedFollow.run, .{&blocked2});
+    sys.sleepMs(100);
+    try expectCode(@backingInt(silo.Code.left_open), silo.silo_client_deinit());
+    t2.join();
+    try testing.expect(blocked2.done.load(.acquire));
+    silo.useAllocator(null);
+
+    // A handle is never issued twice, across a stop and a start.
+    try begin();
+    var d: silo.SiloClient = 0;
+    try expectOk(silo.silo_client_open(str(tmp.path()), &d));
+    try testing.expect(d > c);
+    try expectCode(@backingInt(silo.Code.handle_closed), silo.silo_client_close(c));
+    try expectOk(silo.silo_client_close(d));
+    try end();
+}
+
+test "the record's kinds and limits, and the details of a secret" {
+    try begin();
+    defer endChecked();
+    var tmp = try support.TmpDir.make("c-record");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
+    defer r.stop(gpa) catch {};
+    var a: silo.SiloClient = 0;
+    try expectOk(silo.silo_client_open(str(tmp.path()), &a));
+    defer _ = silo.silo_client_close(a);
+    var acc: silo.SiloAccepted = undefined;
+    try expectOk(silo.silo_computers_setup(a, str("main"), h.SILO_NETWORK_LIMITED, &acc));
+    try support.waitIdle(tmp.path());
+
+    var value = "tok_details".*;
+    const hosts = [_]silo.SiloStr{str("api.github.com")};
+    try expectOk(silo.silo_secrets_add(a, str("gh"), &hosts, hosts.len, &value, value.len, &acc));
+    try expectOk(silo.silo_buf_free(&acc.details_json));
+    const secret = acc.secret;
+    try expectOk(silo.silo_secrets_attach(a, secret, 1, str("GH_TOKEN"), &acc));
+    try testing.expect(std.mem.indexOf(u8, bufText(&acc.details_json), "silo-secret-") != null);
+    try expectOk(silo.silo_buf_free(&acc.details_json));
+    try support.waitIdle(tmp.path());
+
+    const none: silo.SiloOptI64 = .{ .present = false, .value = 0 };
+    var out: silo.SiloBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(silo.silo_record_query(a, 1, none, none, .{ .present = false, .value = 0 }, h.SILO_RECORD_ALL, .{ .present = true, .value = 0 }, &out));
+    try testing.expectEqual(@as(usize, 0), out.len);
+    try expectOk(silo.silo_buf_free(&out));
+    try expectOk(silo.silo_record_query(a, 1, none, none, .{ .present = true, .value = h.SILO_RECORD_KIND_CONTROL }, h.SILO_RECORD_FACT, .{ .present = true, .value = 2 }, &out));
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, bufText(&out), "\n"));
+    try expectOk(silo.silo_buf_free(&out));
+    try expectOk(silo.silo_record_query(a, 1, none, none, .{ .present = true, .value = h.SILO_RECORD_KIND_REPORT }, h.SILO_RECORD_ALL, .{ .present = false, .value = 0 }, &out));
+    try testing.expectEqual(@as(usize, 0), out.len);
+    try expectOk(silo.silo_buf_free(&out));
+    try expectCode(@backingInt(api.ErrorCode.unknown_computer), silo.silo_ports_list(a, 99, &out));
 }

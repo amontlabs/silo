@@ -19,12 +19,17 @@ pub const TmpDir = struct {
     pub fn make(name: []const u8) !TmpDir {
         var rnd: [4]u8 = undefined;
         sys.randomBytes(&rnd);
-        const base = blk: {
+        const given = blk: {
             if (sys.getenv("ATELIER_TMP")) |t| {
                 if (t.len < 40) break :blk t;
             }
             break :blk "/tmp";
         };
+        // The base with its links resolved (`/tmp` is a link on a Mac): an export refuses a
+        // path through a link.
+        var given_buf: sys.PathBuf = undefined;
+        var real_buf: [sys.path_max]u8 = undefined;
+        const base = try sys.realpath(try sys.pathZ(&given_buf, "{s}", .{given}), &real_buf);
         var d: TmpDir = .{ .buf = undefined, .len = 0 };
         const p = try sys.pathZ(&d.buf, "{s}/silo-{s}-{x}", .{ std.mem.trimEnd(u8, base, "/"), name, std.mem.readInt(u32, &rnd, .little) });
         d.len = p.len;
