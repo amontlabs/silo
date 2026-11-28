@@ -62,10 +62,45 @@ pub fn build(b: *std.Build) void {
     const sim_step = b.step("sim", "Run the simulator over a range of seeds");
     sim_step.dependOn(&run_sim.step);
 
+    // The engine's program and the client.
+    const io = b.createModule(.{
+        .root_source_file = b.path("src/io/io.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    io.addImport("engine", engine);
+    const answers = libModule(b, "src/loop/answers.zig", target, optimize, &.{.{ .name = "engine", .module = engine }});
+    const drivers = libModule(b, "src/drivers/driver.zig", target, optimize, &.{
+        .{ .name = "engine", .module = engine },
+        .{ .name = "io", .module = io },
+    });
+    const recorder = libModule(b, "src/recorder/recorder.zig", target, optimize, &.{
+        .{ .name = "engine", .module = engine },
+        .{ .name = "io", .module = io },
+    });
+    const receipts = libModule(b, "src/receipts/export.zig", target, optimize, &.{.{ .name = "io", .module = io }});
+
     // Tests.
     const test_step = b.step("test", "Run every test: the engine, the source check and the simulator's fixed seeds");
-    for ([_]*std.Build.Module{ engine, check_mod, sim_mod }) |mod| {
+    for ([_]*std.Build.Module{ engine, check_mod, sim_mod, io, answers, drivers, recorder, receipts }) |mod| {
         const t = b.addTest(.{ .root_module = mod });
         test_step.dependOn(&b.addRunArtifact(t).step);
     }
+}
+
+fn libModule(
+    b: *std.Build,
+    root: []const u8,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    imports: []const std.Build.Module.Import,
+) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = b.path(root),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = imports,
+    });
 }
