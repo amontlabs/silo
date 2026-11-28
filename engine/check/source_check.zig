@@ -247,7 +247,11 @@ const Checker = struct {
             .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => try c.checkBuiltin(node),
             .field_access => {
                 const lhs, const field = tree.nodeData(node).node_and_token;
-                const name = c.slice(field);
+                const raw_name = c.slice(field);
+                const name = if (raw_name.len >= 3 and std.mem.startsWith(u8, raw_name, "@\"") and raw_name[raw_name.len - 1] == '"')
+                    raw_name[2 .. raw_name.len - 1]
+                else
+                    raw_name;
                 if (c.isStd(lhs)) {
                     if (std.mem.eql(u8, name, "log")) try c.report(.print_or_log, field);
                     for (io_parts) |part| {

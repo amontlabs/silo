@@ -672,6 +672,8 @@ pub const Sealed = struct {
 /// in `Sealed.secret_value`, pointing into `body_in`. This runs in the transport, outside the
 /// core, so a secret's value never enters the core's code.
 pub fn seal(key: *const [32]u8, header: Header, body_in: []const u8, out: []u8, scratch: *Request) SealError!Sealed {
+    // Always wipe the decoded copy of any secret value, including on decode or encode errors.
+    defer std.crypto.secureZero(u8, std.mem.asBytes(scratch));
     try checkFrame(header, body_in);
     try decodeAll(Request, body_in, scratch);
     var value: ?[]const u8 = null;
@@ -699,8 +701,6 @@ pub fn seal(key: *const [32]u8, header: Header, body_in: []const u8, out: []u8, 
         .receipts => |c| .{ .receipts = c },
     };
     const sealed: SealedRequest = .{ .history = scratch.history, .call = call };
-    // The decoded copy of the value is not kept.
-    std.crypto.secureZero(u8, std.mem.asBytes(scratch));
     return .{ .body = try encodeToBuffer(SealedRequest, &sealed, out), .secret_value = value };
 }
 

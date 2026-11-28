@@ -591,13 +591,13 @@ fn attachSecret(ctx: *Ctx, a: *const api.Attach) Error!api.Reply {
     const state = ctx.state;
     if (state_mod.indexOf(&state.secrets, a.secret) == null) return refuse(.unknown_secret);
     if (state_mod.indexOf(&state.computers, a.computer) == null) return refuse(.unknown_computer);
+    const pending = pendingSecret(state, a.secret, a.computer, &a.env_var);
+    if (pending.conflict or dropPending(state, a.computer)) return refuse(.operation_under_way);
     for (state.attachments.constSlice()) |*row| {
         if (row.computer == a.computer and (row.secret == a.secret or row.env_var.eql(&a.env_var))) {
             return refuse(.invalid_input);
         }
     }
-    const pending = pendingSecret(state, a.secret, a.computer, &a.env_var);
-    if (pending.conflict or dropPending(state, a.computer)) return refuse(.operation_under_way);
     // Attachments under way count against the table, so their completion always has room.
     if (state.attachments.len + pending.attaches >= limits.secret_attachments or !roomForOperation(ctx)) return refuse(.table_full);
     const op = try startOperation(ctx, a.computer, .attach_secret, .{ .attach_secret = a.* }, null, false);
@@ -778,6 +778,7 @@ fn approveLink(ctx: *Ctx, id: ids.LinkId) Error!api.Reply {
 
 fn denyLink(ctx: *Ctx, id: ids.LinkId) Error!api.Reply {
     const i = state_mod.indexOf(&ctx.state.links, id) orelse return refuse(.unknown_link);
+    if (dropPending(ctx.state, ctx.state.links.items[i].computer)) return refuse(.operation_under_way);
     ctx.state.links.orderedRemove(i);
     try emit(ctx, .{ .link_resolved = .{ .link = id, .outcome = .denied } });
     return accept(.{ .link = id });

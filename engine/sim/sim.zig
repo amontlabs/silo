@@ -135,7 +135,8 @@ pub const Catalog = struct {
             else => {},
         }
         if (random.uintLessThan(u8, 100) < 85) return .ok;
-        return .{ .failed = random.enumValue(core.effects.DriverFailure) };
+        const generic = [_]core.effects.DriverFailure{ .failed, .disk_too_small, .port_busy };
+        return .{ .failed = generic[random.uintLessThan(usize, generic.len)] };
     }
 };
 
