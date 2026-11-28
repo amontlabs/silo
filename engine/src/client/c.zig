@@ -199,7 +199,7 @@ fn destroyEntry(e: *Entry) void {
 // Start, stop, buffers and handles
 // ---------------------------------------------------------------------------------------------
 
-export fn silo_client_init() SiloStatus {
+pub export fn silo_client_init() SiloStatus {
     g.mutex.lock();
     defer g.mutex.unlock();
     if (g.initialized) return .{ .code = @backingInt(Code.already_initialized), .message = empty_buf };
@@ -211,7 +211,7 @@ export fn silo_client_init() SiloStatus {
     return ok();
 }
 
-export fn silo_client_deinit() SiloStatus {
+pub export fn silo_client_deinit() SiloStatus {
     g.mutex.lock();
     defer g.mutex.unlock();
     if (!g.initialized) return .{ .code = @backingInt(Code.not_initialized), .message = empty_buf };
@@ -231,7 +231,7 @@ export fn silo_client_deinit() SiloStatus {
     return ok();
 }
 
-export fn silo_buf_free(buf: ?*SiloBuf) SiloStatus {
+pub export fn silo_buf_free(buf: ?*SiloBuf) SiloStatus {
     const b = buf orelse return invalidArg("buf is NULL");
     const p = b.ptr orelse {
         if (b.len == 0) return ok();
@@ -258,7 +258,7 @@ export fn silo_buf_free(buf: ?*SiloBuf) SiloStatus {
     return ok();
 }
 
-export fn silo_client_open(data_dir: SiloStr, out: ?*SiloClient) SiloStatus {
+pub export fn silo_client_open(data_dir: SiloStr, out: ?*SiloClient) SiloStatus {
     const o = out orelse return invalidArg("out is NULL");
     o.* = 0;
     const data = strOf(data_dir) orelse return invalidArg("data_dir");
@@ -292,7 +292,7 @@ export fn silo_client_open(data_dir: SiloStr, out: ?*SiloClient) SiloStatus {
     return ok();
 }
 
-export fn silo_client_close(h: SiloClient) SiloStatus {
+pub export fn silo_client_close(h: SiloClient) SiloStatus {
     g.mutex.lock();
     defer g.mutex.unlock();
     if (!g.initialized) return .{ .code = @backingInt(Code.not_initialized), .message = empty_buf };
@@ -400,12 +400,12 @@ fn modeOf(raw: i32) ?api.NetworkMode {
 
 // engine ---------------------------------------------------------------------------------------
 
-export fn silo_engine_status(h: SiloClient, out: ?*SiloBuf) SiloStatus {
+pub export fn silo_engine_status(h: SiloClient, out: ?*SiloBuf) SiloStatus {
     const c: api.Call = .{ .engine = .status };
     return readJson(h, out, answers.Status, &c);
 }
 
-export fn silo_engine_snapshot(h: SiloClient, out: ?*SiloBuf) SiloStatus {
+pub export fn silo_engine_snapshot(h: SiloClient, out: ?*SiloBuf) SiloStatus {
     const o = out orelse return invalidArg("out is NULL");
     o.* = empty_buf;
     var st: SiloStatus = undefined;
@@ -433,7 +433,7 @@ export fn silo_engine_snapshot(h: SiloClient, out: ?*SiloBuf) SiloStatus {
     return ok();
 }
 
-export fn silo_engine_follow(h: SiloClient, timeout_ms: i32, out: ?*SiloFollow) SiloStatus {
+pub export fn silo_engine_follow(h: SiloClient, timeout_ms: i32, out: ?*SiloFollow) SiloStatus {
     const o = out orelse return invalidArg("out is NULL");
     o.* = .{ .kind = follow_none, .history_hi = 0, .history_lo = 0, .seq = 0, .events = 0, .events_json = empty_buf };
     var st: SiloStatus = undefined;
@@ -476,19 +476,19 @@ fn writeRecords(jw: *json.Stringify, records: []const api.EventRecord) json.Erro
 
 // computers ------------------------------------------------------------------------------------
 
-export fn silo_computers_setup(h: SiloClient, name: SiloStr, mode: i32, out: ?*SiloAccepted) SiloStatus {
+pub export fn silo_computers_setup(h: SiloClient, name: SiloStr, mode: i32, out: ?*SiloAccepted) SiloStatus {
     const n = nameOf(name) orelse return refused(.invalid_input);
     const m = modeOf(mode) orelse return refused(.invalid_input);
     const c: api.Call = .{ .computers = .{ .setup = .{ .name = n, .network_mode = m } } };
     return mutate(h, out, &c);
 }
 
-export fn silo_computers_list(h: SiloClient, out: ?*SiloBuf) SiloStatus {
+pub export fn silo_computers_list(h: SiloClient, out: ?*SiloBuf) SiloStatus {
     const c: api.Call = .{ .computers = .list };
     return readJson(h, out, answers.Computers, &c);
 }
 
-export fn silo_computers_get(h: SiloClient, computer: u64, out: ?*SiloBuf) SiloStatus {
+pub export fn silo_computers_get(h: SiloClient, computer: u64, out: ?*SiloBuf) SiloStatus {
     const c: api.Call = .{ .computers = .{ .get = .{ .computer = idOf(api.ComputerId, computer) } } };
     return readJson(h, out, answers.Computer, &c);
 }
@@ -498,30 +498,30 @@ fn computerCall(h: SiloClient, out: ?*SiloAccepted, comptime action: std.meta.Ta
     return mutate(h, out, &c);
 }
 
-export fn silo_computers_start(h: SiloClient, computer: u64, out: ?*SiloAccepted) SiloStatus {
+pub export fn silo_computers_start(h: SiloClient, computer: u64, out: ?*SiloAccepted) SiloStatus {
     return computerCall(h, out, .start, computer);
 }
-export fn silo_computers_stop(h: SiloClient, computer: u64, out: ?*SiloAccepted) SiloStatus {
+pub export fn silo_computers_stop(h: SiloClient, computer: u64, out: ?*SiloAccepted) SiloStatus {
     return computerCall(h, out, .stop, computer);
 }
-export fn silo_computers_pause(h: SiloClient, computer: u64, out: ?*SiloAccepted) SiloStatus {
+pub export fn silo_computers_pause(h: SiloClient, computer: u64, out: ?*SiloAccepted) SiloStatus {
     return computerCall(h, out, .pause, computer);
 }
-export fn silo_computers_resume(h: SiloClient, computer: u64, out: ?*SiloAccepted) SiloStatus {
+pub export fn silo_computers_resume(h: SiloClient, computer: u64, out: ?*SiloAccepted) SiloStatus {
     return computerCall(h, out, .@"resume", computer);
 }
-export fn silo_computers_drop(h: SiloClient, computer: u64, out: ?*SiloAccepted) SiloStatus {
+pub export fn silo_computers_drop(h: SiloClient, computer: u64, out: ?*SiloAccepted) SiloStatus {
     return computerCall(h, out, .drop, computer);
 }
 
-export fn silo_computers_ssh_info(h: SiloClient, computer: u64, out: ?*SiloBuf) SiloStatus {
+pub export fn silo_computers_ssh_info(h: SiloClient, computer: u64, out: ?*SiloBuf) SiloStatus {
     const c: api.Call = .{ .computers = .{ .ssh_info = .{ .computer = idOf(api.ComputerId, computer) } } };
     return readTextOut(h, out, &c);
 }
 
 // network --------------------------------------------------------------------------------------
 
-export fn silo_network_set_mode(h: SiloClient, computer: u64, mode: i32, out: ?*SiloAccepted) SiloStatus {
+pub export fn silo_network_set_mode(h: SiloClient, computer: u64, mode: i32, out: ?*SiloAccepted) SiloStatus {
     const m = modeOf(mode) orelse return refused(.invalid_input);
     const c: api.Call = .{ .network = .{ .set_mode = .{ .computer = idOf(api.ComputerId, computer), .mode = m } } };
     return mutate(h, out, &c);
@@ -533,26 +533,26 @@ fn hostOf(s: SiloStr) ?api.Host {
     };
 }
 
-export fn silo_network_allow_host(h: SiloClient, computer: u64, host: SiloStr, out: ?*SiloAccepted) SiloStatus {
+pub export fn silo_network_allow_host(h: SiloClient, computer: u64, host: SiloStr, out: ?*SiloAccepted) SiloStatus {
     const hv = hostOf(host) orelse return refused(.invalid_host);
     const c: api.Call = .{ .network = .{ .allow_host = .{ .computer = idOf(api.ComputerId, computer), .host = hv } } };
     return mutate(h, out, &c);
 }
 
-export fn silo_network_revoke_host(h: SiloClient, computer: u64, host: SiloStr, out: ?*SiloAccepted) SiloStatus {
+pub export fn silo_network_revoke_host(h: SiloClient, computer: u64, host: SiloStr, out: ?*SiloAccepted) SiloStatus {
     const hv = hostOf(host) orelse return refused(.invalid_host);
     const c: api.Call = .{ .network = .{ .revoke_host = .{ .computer = idOf(api.ComputerId, computer), .host = hv } } };
     return mutate(h, out, &c);
 }
 
-export fn silo_network_list_hosts(h: SiloClient, computer: u64, out: ?*SiloBuf) SiloStatus {
+pub export fn silo_network_list_hosts(h: SiloClient, computer: u64, out: ?*SiloBuf) SiloStatus {
     const c: api.Call = .{ .network = .{ .list_hosts = .{ .computer = idOf(api.ComputerId, computer) } } };
     return readJson(h, out, answers.Hosts, &c);
 }
 
 // secrets --------------------------------------------------------------------------------------
 
-export fn silo_secrets_add(
+pub export fn silo_secrets_add(
     h: SiloClient,
     name: SiloStr,
     allowed_hosts: ?[*]const SiloStr,
@@ -591,12 +591,12 @@ export fn silo_secrets_add(
     return mutate(h, out, &c);
 }
 
-export fn silo_secrets_list(h: SiloClient, out: ?*SiloBuf) SiloStatus {
+pub export fn silo_secrets_list(h: SiloClient, out: ?*SiloBuf) SiloStatus {
     const c: api.Call = .{ .secrets = .list };
     return readJson(h, out, answers.Secrets, &c);
 }
 
-export fn silo_secrets_attach(h: SiloClient, secret: u64, computer: u64, env_var: SiloStr, out: ?*SiloAccepted) SiloStatus {
+pub export fn silo_secrets_attach(h: SiloClient, secret: u64, computer: u64, env_var: SiloStr, out: ?*SiloAccepted) SiloStatus {
     const ev = api.EnvVar.init(strOf(env_var) orelse return invalidArg("env_var")) catch |err| switch (err) {
         error.TooLong => return refused(.invalid_input),
     };
@@ -604,19 +604,19 @@ export fn silo_secrets_attach(h: SiloClient, secret: u64, computer: u64, env_var
     return mutate(h, out, &c);
 }
 
-export fn silo_secrets_detach(h: SiloClient, secret: u64, computer: u64, out: ?*SiloAccepted) SiloStatus {
+pub export fn silo_secrets_detach(h: SiloClient, secret: u64, computer: u64, out: ?*SiloAccepted) SiloStatus {
     const c: api.Call = .{ .secrets = .{ .detach = .{ .secret = idOf(api.SecretId, secret), .computer = idOf(api.ComputerId, computer) } } };
     return mutate(h, out, &c);
 }
 
-export fn silo_secrets_delete(h: SiloClient, secret: u64, out: ?*SiloAccepted) SiloStatus {
+pub export fn silo_secrets_delete(h: SiloClient, secret: u64, out: ?*SiloAccepted) SiloStatus {
     const c: api.Call = .{ .secrets = .{ .delete = .{ .secret = idOf(api.SecretId, secret) } } };
     return mutate(h, out, &c);
 }
 
 // checkpoints ----------------------------------------------------------------------------------
 
-export fn silo_checkpoints_create(h: SiloClient, computer: u64, label: SiloStr, out: ?*SiloAccepted) SiloStatus {
+pub export fn silo_checkpoints_create(h: SiloClient, computer: u64, label: SiloStr, out: ?*SiloAccepted) SiloStatus {
     const l: ?api.Label = if (label.ptr == null and label.len == 0) null else api.Label.init(strOf(label) orelse return invalidArg("label")) catch |err| switch (err) {
         error.TooLong => return refused(.invalid_input),
     };
@@ -624,59 +624,59 @@ export fn silo_checkpoints_create(h: SiloClient, computer: u64, label: SiloStr, 
     return mutate(h, out, &c);
 }
 
-export fn silo_checkpoints_list(h: SiloClient, computer: u64, out: ?*SiloBuf) SiloStatus {
+pub export fn silo_checkpoints_list(h: SiloClient, computer: u64, out: ?*SiloBuf) SiloStatus {
     const c: api.Call = .{ .checkpoints = .{ .list = .{ .computer = idOf(api.ComputerId, computer) } } };
     return readJson(h, out, answers.Checkpoints, &c);
 }
 
-export fn silo_checkpoints_restore(h: SiloClient, computer: u64, checkpoint: u64, out: ?*SiloAccepted) SiloStatus {
+pub export fn silo_checkpoints_restore(h: SiloClient, computer: u64, checkpoint: u64, out: ?*SiloAccepted) SiloStatus {
     const c: api.Call = .{ .checkpoints = .{ .restore = .{ .computer = idOf(api.ComputerId, computer), .checkpoint = idOf(api.CheckpointId, checkpoint) } } };
     return mutate(h, out, &c);
 }
 
-export fn silo_checkpoints_fork(h: SiloClient, computer: u64, checkpoint: u64, name: SiloStr, out: ?*SiloAccepted) SiloStatus {
+pub export fn silo_checkpoints_fork(h: SiloClient, computer: u64, checkpoint: u64, name: SiloStr, out: ?*SiloAccepted) SiloStatus {
     const n = nameOf(name) orelse return refused(.invalid_input);
     const c: api.Call = .{ .checkpoints = .{ .fork = .{ .computer = idOf(api.ComputerId, computer), .checkpoint = idOf(api.CheckpointId, checkpoint), .name = n } } };
     return mutate(h, out, &c);
 }
 
-export fn silo_checkpoints_diff(h: SiloClient, computer: u64, from: u64, to: u64, out: ?*SiloBuf) SiloStatus {
+pub export fn silo_checkpoints_diff(h: SiloClient, computer: u64, from: u64, to: u64, out: ?*SiloBuf) SiloStatus {
     const c: api.Call = .{ .checkpoints = .{ .diff = .{ .computer = idOf(api.ComputerId, computer), .from = idOf(api.CheckpointId, from), .to = idOf(api.CheckpointId, to) } } };
     return readTextOut(h, out, &c);
 }
 
 // links ----------------------------------------------------------------------------------------
 
-export fn silo_links_list_pending(h: SiloClient, out: ?*SiloBuf) SiloStatus {
+pub export fn silo_links_list_pending(h: SiloClient, out: ?*SiloBuf) SiloStatus {
     const c: api.Call = .{ .links = .list_pending };
     return readJson(h, out, answers.Links, &c);
 }
 
-export fn silo_links_approve(h: SiloClient, link: u64, out: ?*SiloAccepted) SiloStatus {
+pub export fn silo_links_approve(h: SiloClient, link: u64, out: ?*SiloAccepted) SiloStatus {
     const c: api.Call = .{ .links = .{ .approve = .{ .link = idOf(api.LinkId, link) } } };
     return mutate(h, out, &c);
 }
 
-export fn silo_links_deny(h: SiloClient, link: u64, out: ?*SiloAccepted) SiloStatus {
+pub export fn silo_links_deny(h: SiloClient, link: u64, out: ?*SiloAccepted) SiloStatus {
     const c: api.Call = .{ .links = .{ .deny = .{ .link = idOf(api.LinkId, link) } } };
     return mutate(h, out, &c);
 }
 
 // ports ----------------------------------------------------------------------------------------
 
-export fn silo_ports_list(h: SiloClient, computer: u64, out: ?*SiloBuf) SiloStatus {
+pub export fn silo_ports_list(h: SiloClient, computer: u64, out: ?*SiloBuf) SiloStatus {
     const filter: ?api.ComputerId = if (computer == 0) null else idOf(api.ComputerId, computer);
     const c: api.Call = .{ .ports = .{ .list = .{ .computer = filter } } };
     return readJson(h, out, answers.Ports, &c);
 }
 
-export fn silo_ports_open(h: SiloClient, computer: u64, guest_port: u16, kind: i32, out: ?*SiloAccepted) SiloStatus {
+pub export fn silo_ports_open(h: SiloClient, computer: u64, guest_port: u16, kind: i32, out: ?*SiloAccepted) SiloStatus {
     const k = std.enums.fromInt(api.PortKind, kind) orelse return refused(.invalid_input);
     const c: api.Call = .{ .ports = .{ .open = .{ .computer = idOf(api.ComputerId, computer), .guest_port = guest_port, .kind = k } } };
     return mutate(h, out, &c);
 }
 
-export fn silo_ports_close(h: SiloClient, port: u64, out: ?*SiloAccepted) SiloStatus {
+pub export fn silo_ports_close(h: SiloClient, port: u64, out: ?*SiloAccepted) SiloStatus {
     const c: api.Call = .{ .ports = .{ .close = .{ .port = idOf(api.PortId, port) } } };
     return mutate(h, out, &c);
 }
@@ -687,7 +687,7 @@ fn optI64(v: SiloOptI64) ?i64 {
     return if (v.present) v.value else null;
 }
 
-export fn silo_record_query(h: SiloClient, computer: u64, since_ns: SiloOptI64, until_ns: SiloOptI64, limit: SiloOptU32, out: ?*SiloBuf) SiloStatus {
+pub export fn silo_record_query(h: SiloClient, computer: u64, since_ns: SiloOptI64, until_ns: SiloOptI64, limit: SiloOptU32, out: ?*SiloBuf) SiloStatus {
     const c: api.Call = .{ .record = .{ .query = .{
         .computer = idOf(api.ComputerId, computer),
         .since_ns = optI64(since_ns),
@@ -697,34 +697,34 @@ export fn silo_record_query(h: SiloClient, computer: u64, since_ns: SiloOptI64, 
     return readTextOut(h, out, &c);
 }
 
-export fn silo_record_head(h: SiloClient, computer: u64, out: ?*SiloBuf) SiloStatus {
+pub export fn silo_record_head(h: SiloClient, computer: u64, out: ?*SiloBuf) SiloStatus {
     const c: api.Call = .{ .record = .{ .head = .{ .computer = idOf(api.ComputerId, computer) } } };
     return readJson(h, out, answers.Head, &c);
 }
 
-export fn silo_record_verify(h: SiloClient, computer: u64, out: ?*SiloBuf) SiloStatus {
+pub export fn silo_record_verify(h: SiloClient, computer: u64, out: ?*SiloBuf) SiloStatus {
     const c: api.Call = .{ .record = .{ .verify = .{ .computer = idOf(api.ComputerId, computer) } } };
     return readJson(h, out, answers.Verify, &c);
 }
 
 // receipts -------------------------------------------------------------------------------------
 
-export fn silo_receipts_list(h: SiloClient, computer: u64, since_ns: SiloOptI64, until_ns: SiloOptI64, out: ?*SiloBuf) SiloStatus {
+pub export fn silo_receipts_list(h: SiloClient, computer: u64, since_ns: SiloOptI64, until_ns: SiloOptI64, out: ?*SiloBuf) SiloStatus {
     const c: api.Call = .{ .receipts = .{ .list = .{ .computer = idOf(api.ComputerId, computer), .since_ns = optI64(since_ns), .until_ns = optI64(until_ns) } } };
     return readTextOut(h, out, &c);
 }
 
-export fn silo_receipts_get(h: SiloClient, receipt: u64, out: ?*SiloBuf) SiloStatus {
+pub export fn silo_receipts_get(h: SiloClient, receipt: u64, out: ?*SiloBuf) SiloStatus {
     const c: api.Call = .{ .receipts = .{ .get = .{ .by_id = idOf(api.ReceiptId, receipt) } } };
     return readTextOut(h, out, &c);
 }
 
-export fn silo_receipts_get_between(h: SiloClient, computer: u64, from: u64, to: u64, out: ?*SiloBuf) SiloStatus {
+pub export fn silo_receipts_get_between(h: SiloClient, computer: u64, from: u64, to: u64, out: ?*SiloBuf) SiloStatus {
     const c: api.Call = .{ .receipts = .{ .get = .{ .between = .{ .computer = idOf(api.ComputerId, computer), .from = idOf(api.CheckpointId, from), .to = idOf(api.CheckpointId, to) } } } };
     return readTextOut(h, out, &c);
 }
 
-export fn silo_receipts_export(h: SiloClient, receipt: u64, format: i32, include_record: bool, include_diffs: bool, dest_path: SiloStr, out: ?*SiloBuf) SiloStatus {
+pub export fn silo_receipts_export(h: SiloClient, receipt: u64, format: i32, include_record: bool, include_diffs: bool, dest_path: SiloStr, out: ?*SiloBuf) SiloStatus {
     const o = out orelse return invalidArg("out is NULL");
     o.* = empty_buf;
     const f = std.enums.fromInt(api.ExportFormat, format) orelse return refused(.invalid_input);
