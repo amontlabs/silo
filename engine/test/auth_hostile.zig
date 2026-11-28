@@ -336,3 +336,106 @@ test "a secret's value is in no file, snapshot, event, record line or export" {
     try r.stop(gpa);
     try expectNoCanaryInData(tmp.path());
 }
+
+// ---------------------------------------------------------------------------------------------
+// Random peers against a model
+// ---------------------------------------------------------------------------------------------
+
+var refuse_peers: std.atomic.Value(bool) = .init(false);
+
+fn refuseWhenTold(_: ?*anyopaque, fd: sys.Fd) bool {
+    if (refuse_peers.load(.acquire)) return false;
+    const uid = socket.peerUid(fd) orelse return false;
+    return uid == sys.geteuid();
+}
+
+fn lastInput(cl: *client_mod.Client) !u64 {
+    const s = switch (try cl.readValue(answers.Status, &.{ .engine = .status })) {
+        .ok => |p| p,
+        .refused => return error.TestUnexpectedResult,
+    };
+    defer gpa.destroy(s);
+    return s.last_input;
+}
+
+/// Reads the engine's answer to a frame: a reply, after which the connection stays open, or an
+/// error and a close, or a close.
+fn drain(raw: *Raw) !void {
+    while (try raw.next()) |kind| switch (kind) {
+        .registered, .reply, .state => return,
+        .error_msg, .welcome => {},
+        .hello, .register, .request, .read, .follow, .events, .resync => return error.TestUnexpectedResult,
+    };
+}
+
+test "random peers and frames: only an authenticated, well-formed call changes the state" {
+    var tmp = try support.TmpDir.make("auth-model");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    refuse_peers.store(false, .release);
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .peer_auth = .{ .allows_fn = refuseWhenTold }, .io_timeout_ms = 200, .clock_interval_ms = 3_600_000 });
+    defer r.stop(gpa) catch {};
+    const cl = try client_mod.Client.open(gpa, tmp.path(), .{});
+    defer cl.close();
+
+    var prng: std.Random.DefaultPrng = .init(testing.random_seed);
+    const rng = prng.random();
+    // The model: how many inputs have changed the state. The client's own register is one.
+    var expected: u64 = 1;
+    var i: usize = 0;
+    while (i < 80) : (i += 1) {
+        switch (rng.uintLessThan(u8, 4)) {
+            // An honest peer opens a session.
+            0 => {
+                var raw = try Raw.open(tmp.path());
+                defer raw.close();
+                try raw.hello();
+                try socket.sendRaw(raw.fd, raw.buf, .register, 0, 0, 0);
+                try testing.expectEqual(api.Kind.registered, (try raw.next()).?);
+                expected += 1;
+            },
+            // A peer of another user sends the same.
+            1 => {
+                refuse_peers.store(true, .release);
+                defer refuse_peers.store(false, .release);
+                var raw = try Raw.open(tmp.path());
+                defer raw.close();
+                var h: api.Hello = .{ .versions = .{}, .role = .command };
+                try h.versions.append(1);
+                socket.sendMessage(raw.fd, raw.buf, .hello, 0, 0, &h) catch |err| switch (err) {
+                    error.SendFailed => {},
+                };
+                try testing.expectEqual(@as(?api.Kind, null), try raw.next());
+            },
+            // An honest peer's register with one byte of its header changed.
+            2 => {
+                var raw = try Raw.open(tmp.path());
+                defer raw.close();
+                try raw.hello();
+                var header: [api.header_size]u8 = undefined;
+                api.encodeHeader(.{ .version = 1, .kind = .register, .body_size = 0, .body_crc = api.crc32c(""), .session = 0, .number = 0 }, &header);
+                header[rng.uintLessThan(usize, header.len)] ^= @as(u8, 1) << rng.int(u3);
+                try socket.sendAll(raw.fd, &header);
+                try drain(&raw);
+            },
+            // Bytes that are no frame at all.
+            else => {
+                var raw = try Raw.open(tmp.path());
+                defer raw.close();
+                if (rng.boolean()) try raw.hello();
+                var junk: [200]u8 = undefined;
+                rng.bytes(&junk);
+                socket.sendAll(raw.fd, junk[0 .. 1 + rng.uintLessThan(usize, junk.len)]) catch |err| switch (err) {
+                    error.SendFailed => {},
+                };
+                _ = std.c.shutdown(raw.fd, std.c.SHUT.WR);
+                drain(&raw) catch |err| switch (err) {
+                    // Random bytes can read as a message only the engine sends; the engine
+                    // closes on it all the same.
+                    error.TestUnexpectedResult => {},
+                };
+            },
+        }
+        try testing.expectEqual(expected, try lastInput(cl));
+    }
+}
