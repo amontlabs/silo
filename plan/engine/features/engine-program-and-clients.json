@@ -20,5 +20,6 @@
   "suggest": {
     "verdict": "take",
     "why": "Every feature of Silo talks to the engine through this core and client."
-  }
+  },
+  "verdict": "take"
 }
