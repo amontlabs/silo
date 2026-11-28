@@ -113,8 +113,8 @@ pub const Vault = struct {
             var forms: Forms = undefined;
             forms.fill(e.bytes[0..e.len]);
             defer forms.wipe();
-            var ph_buf: [40]u8 = undefined;
-            const ph = api.placeholder(e.id, &ph_buf);
+            const placeholder = api.placeholder(e.id);
+            const ph = placeholder.slice();
             for (forms.slices()) |form| {
                 if (form.len == 0 or std.mem.indexOf(u8, out, form) == null) continue;
                 const size = std.mem.replacementSize(u8, out, form, ph);

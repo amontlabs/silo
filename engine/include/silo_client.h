@@ -19,8 +19,9 @@
  * - Ids are never 0: 0 in an id field of an output means "absent".
  * - One handle may be used from several threads. Calls on it are carried out one at a time,
  *   except silo_engine_follow, which runs beside the other calls on its own connection.
- * - Answers are UTF-8 JSON, each carrying "v" or a version of its own; record.query answers with
- *   one stored record line per line.
+ * - Answers are UTF-8 JSON objects whose first field is "v", the version of their form. A list
+ *   is {"v":1,"rows":[...]}, every page of it: the library pages through the engine's answer.
+ *   silo_record_query answers with the stored record lines, one per line, each with its "v".
  */
 
 #ifndef SILO_CLIENT_H
@@ -36,7 +37,7 @@ extern "C" {
 
 #define SILO_PROTOCOL_VERSION 1
 
-/* Named failures. 1 to 33 are the engine's own, with the numbers of protocol v1. */
+/* Named failures. 1 to 34 are the engine's own, with the numbers of protocol v1. */
 typedef enum SiloErrorCode {
     SILO_OK = 0,
     SILO_ENGINE_UNREACHABLE = 1,
@@ -72,6 +73,7 @@ typedef enum SiloErrorCode {
     SILO_WRITE_FAILED = 31,
     SILO_STATE_DAMAGED = 32,
     SILO_LOG_DAMAGED = 33,
+    SILO_DRIVER_FAILED = 34,
 
     /* The client's own. */
     SILO_INVALID_HANDLE = 1001,

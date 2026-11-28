@@ -83,10 +83,17 @@ test "a segment of format 1 is read without changing a byte" {
 
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
-    try testing.expectEqual(@as(u64, fixture_lines), try recorder.query(gpa, dir, .{}, &out));
+    try testing.expectEqual(@as(u64, fixture_lines), (try recorder.query(gpa, dir, .{}, &out)).lines);
     try testing.expect(std.mem.startsWith(u8, out.items, "{\"v\":1,\"seq\":1,"));
     out.clearRetainingCapacity();
-    try testing.expectEqual(@as(u64, 2), try recorder.query(gpa, dir, .{ .limit = 2 }, &out));
+    const page = try recorder.query(gpa, dir, .{ .limit = 2 }, &out);
+    try testing.expectEqual(@as(u64, 2), page.lines);
+    try testing.expectEqual(@as(?u64, 2), page.next_seq);
+    // The next page starts after it, and the kinds asked for are the kinds handed out.
+    out.clearRetainingCapacity();
+    const reports = try recorder.query(gpa, dir, .{ .after_seq = 2, .is = .report }, &out);
+    try testing.expectEqual(@as(u64, 1), reports.lines);
+    try testing.expect(std.mem.indexOf(u8, out.items, "\"agent_summary\"") != null);
 
     // The writer opens it to append and finds where it stops, without writing.
     var scope = try recorder.Scope.open(gpa, dir, fixture_computer, null);

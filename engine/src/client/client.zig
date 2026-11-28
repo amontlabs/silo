@@ -11,7 +11,6 @@
 const std = @import("std");
 const engine = @import("engine");
 const io = @import("io");
-const answers = @import("answers");
 
 const api = engine.api;
 const core = engine.core;
@@ -116,6 +115,8 @@ pub const Client = struct {
     path_len: usize,
     conn: Conn,
     session: api.SessionId,
+    /// The history the session belongs to.
+    session_history: api.HistoryId,
     next_number: u64,
     scratch: *[api.body_size_max]u8,
 
@@ -165,6 +166,7 @@ pub const Client = struct {
                 var r: api.Registered = undefined;
                 socket.decodeBody(.registered, &msg, &r) catch return error.ProtocolViolation;
                 self.session = r.session;
+                self.session_history = self.conn.history;
                 self.next_number = 1;
             },
             .closed, .bad => return error.EngineUnreachable,
@@ -193,33 +195,43 @@ pub const Client = struct {
         }
     }
 
+    /// Encodes `c` as the body of a request of this session: the call and the history the
+    /// session belongs to. The engine refuses a session of another history, so a call sent
+    /// again into a rebuilt engine is never carried out there.
+    pub fn encodeRequest(self: *Client, c: *const api.Call) Error![]u8 {
+        const req: api.Request = .{ .history = self.session_history, .call = c.* };
+        return api.encodeToBuffer(api.Request, &req, self.scratch) catch error.ProtocolViolation;
+    }
+
     /// Carries out a mutating call. A call that validation refuses is refused here, before it is
     /// sent, so that it takes no number of the session.
     pub fn call(self: *Client, c: *const api.Call) Error!api.Reply {
-        const body = api.encodeToBuffer(api.Call, c, self.scratch) catch return error.ProtocolViolation;
+        const body = try self.encodeRequest(c);
         defer std.crypto.secureZero(u8, body);
         const number = self.next_number;
-        if (refusedLocally(c, body, @backingInt(self.session), number)) |code| return .{ .refused = code };
+        if (refusedLocally(body, @backingInt(self.session), number)) |code| return .{ .refused = code };
         const reply = try self.send(body, number);
         self.next_number = number + 1;
         return reply;
     }
 
-    /// Sends the call `body` with `number`, and sends it again after every drop of the
+    /// Sends the request `body` with `number`, and sends it again after every drop of the
     /// connection, until its reply comes.
     pub fn send(self: *Client, body: []const u8, number: u64) Error!api.Reply {
         var attempt: u32 = 0;
         while (attempt <= self.opts.retries) : (attempt += 1) {
             if (self.conn.fd < 0) self.reconnect() catch |err| switch (err) {
-                // The call's ids belong to the history it was sent in: it is never sent into
-                // another one, where they may name other rows.
+                // The call belongs to the history it was sent in: it is never carried out in
+                // another one, where its ids may name other rows.
                 error.EngineUnreachable, error.HistoryChanged => return error.OutcomeUnknown,
                 error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.OutOfMemory, error.SocketPathTooLong => |e| return e,
             };
             @memcpy(self.conn.buf[api.header_size..][0..body.len], body);
-            socket.sendRaw(self.conn.fd, self.conn.buf, .request, @backingInt(self.session), number, body.len) catch {
-                self.conn.close();
-                continue;
+            socket.sendRaw(self.conn.fd, self.conn.buf, .request, @backingInt(self.session), number, body.len) catch |err| switch (err) {
+                error.SendFailed => {
+                    self.conn.close();
+                    continue;
+                },
             };
             std.crypto.secureZero(u8, self.conn.buf[api.header_size..][0..body.len]);
             var count: u64 = 0;
@@ -227,9 +239,13 @@ pub const Client = struct {
                 .message => |msg| switch (msg.header.kind) {
                     .reply => {
                         if (msg.header.number != number) return error.ProtocolViolation;
-                        var r: api.Reply = undefined;
-                        socket.decodeBody(.reply, &msg, &r) catch return error.ProtocolViolation;
-                        return r;
+                        const r = try self.gpa.create(api.ReplyBody);
+                        defer self.gpa.destroy(r);
+                        socket.decodeBody(.reply, &msg, r) catch return error.ProtocolViolation;
+                        return switch (r.*) {
+                            .call => |reply| reply,
+                            .read => error.ProtocolViolation,
+                        };
                     },
                     .hello, .welcome, .register, .registered, .request, .read, .state, .follow, .events, .resync, .error_msg => return error.ProtocolViolation,
                 },
@@ -243,12 +259,12 @@ pub const Client = struct {
         return error.OutcomeUnknown;
     }
 
-    /// Carries out a read; the answer's bytes are the caller's to free.
-    pub fn read(self: *Client, c: *const api.Call) Error!Result([]u8) {
+    /// Carries out a read.
+    pub fn read(self: *Client, c: *const api.Call) Error!Answer {
         var attempt: u32 = 0;
         while (attempt <= self.opts.retries) : (attempt += 1) {
             if (self.conn.fd < 0) self.reconnect() catch |err| switch (err) {
-                // A read is safe to send in any history.
+                // A read asks about the engine as it is now, whatever its history.
                 error.HistoryChanged => {},
                 error.EngineUnreachable, error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.OutOfMemory, error.SocketPathTooLong => |e| return e,
             };
@@ -263,59 +279,81 @@ pub const Client = struct {
         return error.EngineUnreachable;
     }
 
-    /// A read whose answer is an encoded `T`, decoded into memory the caller frees.
-    pub fn readValue(self: *Client, comptime T: type, c: *const api.Call) Error!Result(*T) {
+    /// A read answered with one reply, which the caller destroys.
+    pub fn readReply(self: *Client, c: *const api.Call) Error!*api.ReadReply {
         return switch (try self.read(c)) {
-            .refused => |code| .{ .refused = code },
-            .ok => |bytes| blk: {
-                defer self.gpa.free(bytes);
-                break :blk .{ .ok = try decodeOwned(T, self.gpa, bytes) };
+            .reply => |r| r,
+            .bytes => |b| {
+                self.gpa.free(b);
+                return error.ProtocolViolation;
             },
         };
     }
+
+    /// The whole state the clients see, as of the engine's last flushed input.
+    pub fn snapshot(self: *Client) Error!Result(*Projection) {
+        return snapshotOn(self.gpa, try self.read(&.{ .engine = .snapshot }));
+    }
 };
 
-fn decodeOwned(comptime T: type, gpa: std.mem.Allocator, bytes: []const u8) Error!*T {
-    const out = try gpa.create(T);
-    errdefer gpa.destroy(out);
-    api.decodeAll(T, bytes, out) catch return error.ProtocolViolation;
-    return out;
+/// What a read brings back: one reply, or the bytes of an answer sent in several messages (the
+/// whole state, or an export's text), put together.
+pub const Answer = union(enum) {
+    reply: *api.ReadReply,
+    bytes: []u8,
+
+    pub fn deinit(self: Answer, gpa: std.mem.Allocator) void {
+        switch (self) {
+            .reply => |r| gpa.destroy(r),
+            .bytes => |b| gpa.free(b),
+        }
+    }
+};
+
+fn snapshotOn(gpa: std.mem.Allocator, got: Answer) Error!Result(*Projection) {
+    defer got.deinit(gpa);
+    switch (got) {
+        .reply => |r| return switch (r.*) {
+            .refused => |code| .{ .refused = code },
+            else => error.ProtocolViolation,
+        },
+        .bytes => |bytes| {
+            const out = try gpa.create(Projection);
+            errdefer gpa.destroy(out);
+            api.decodeAll(Projection, bytes, out) catch return error.ProtocolViolation;
+            return .{ .ok = out };
+        },
+    }
 }
 
-/// The refusal the engine's validation gives `c`, found before sending it.
-fn refusedLocally(c: *const api.Call, body: []const u8, session: u64, number: u64) ?api.ErrorCode {
-    // The core's form of `secrets.add` leaves the value out; so does the check here.
-    var stripped_buf: [api.body_size_max]u8 = undefined;
-    var check_body = body;
-    switch (c.*) {
-        .secrets => |s| switch (s) {
-            .add => |a| {
-                var meta: api.Call = .{ .secrets = .{ .add = .{ .name = a.name, .allowed_hosts = a.allowed_hosts, .value = .{} } } };
-                check_body = api.encodeToBuffer(api.Call, &meta, &stripped_buf) catch return .invalid_input;
-            },
-            .list, .attach, .detach, .delete => {},
-        },
-        .engine, .computers, .network, .checkpoints, .links, .ports, .record, .receipts => {},
-    }
-    const raw: input.Raw = .{ .frame = .{
-        .origin = .host,
-        .header = .{
-            .version = api.version,
-            .kind = .request,
-            .body_size = @intCast(check_body.len),
-            .body_crc = api.crc32c(check_body),
-            .session = session,
-            .number = number,
-        },
-        .body = check_body,
-    } };
+/// The refusal the engine's validation gives the request `body`, found before sending it.
+fn refusedLocally(body: []const u8, session: u64, number: u64) ?api.ErrorCode {
+    const header: api.Header = .{
+        .version = api.version,
+        .kind = .request,
+        .body_size = @intCast(body.len),
+        .body_crc = api.crc32c(body),
+        .session = session,
+        .number = number,
+    };
+    // Validation reads the call as the engine seals it; the key only changes the digest.
+    const key: [32]u8 = @splat(0);
+    var sealed_buf: [api.body_size_max]u8 = undefined;
+    var scratch: api.Request = undefined;
+    defer std.crypto.secureZero(u8, &sealed_buf);
+    const sealed = api.seal(&key, header, body, &sealed_buf, &scratch) catch return .invalid_input;
+    const raw: input.Raw = .{ .frame = .{ .origin = .host, .header = header, .sealed = sealed.body } };
     _ = input.validate(&raw) catch |err| return input.refusal(err);
     return null;
 }
 
+/// The most bytes an answer in several messages may hold.
+const answer_size_max: usize = 64 << 20;
+
 /// Sends a read on `conn` and puts its answer together.
-fn readOn(gpa: std.mem.Allocator, conn: *Conn, c: *const api.Call) Error!Result([]u8) {
-    const body = api.encodeToBuffer(api.Call, c, conn.buf[api.header_size..]) catch return error.ProtocolViolation;
+fn readOn(gpa: std.mem.Allocator, conn: *Conn, c: *const api.Call) Error!Answer {
+    const req: api.Request = .{ .history = conn.history, .call = c.* };
+    const body = api.encodeToBuffer(api.Request, &req, conn.buf[api.header_size..]) catch return error.ProtocolViolation;
     socket.sendRaw(conn.fd, conn.buf, .read, 0, 0, body.len) catch return error.EngineUnreachable;
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
@@ -326,13 +364,36 @@ fn readOn(gpa: std.mem.Allocator, conn: *Conn, c: *const api.Call) Error!Result(
         switch (socket.readFrame(conn.fd, conn.buf, &count)) {
             .message => |msg| switch (msg.header.kind) {
                 .reply => {
-                    var r: api.Reply = undefined;
-                    socket.decodeBody(.reply, &msg, &r) catch return error.ProtocolViolation;
-                    out.deinit(gpa);
-                    return switch (r) {
-                        .refused => |code| .{ .refused = code },
-                        .accepted => error.ProtocolViolation,
+                    const r = try gpa.create(api.ReplyBody);
+                    defer gpa.destroy(r);
+                    socket.decodeBody(.reply, &msg, r) catch return error.ProtocolViolation;
+                    const rr = switch (r.*) {
+                        .read => |*rr| rr,
+                        .call => return error.ProtocolViolation,
                     };
+                    switch (rr.*) {
+                        // An export's text comes in parts, each a reply.
+                        .receipts_export => |*e| switch (e.*) {
+                            .text => |*chunk| {
+                                if (chunk.index != index) return error.ProtocolViolation;
+                                if (index == 0) expected = chunk.count;
+                                if (chunk.count != expected or expected == 0) return error.ProtocolViolation;
+                                if (out.items.len + chunk.bytes.len > answer_size_max) return error.ProtocolViolation;
+                                try out.appendSlice(gpa, chunk.bytes.slice());
+                                index += 1;
+                                if (index == expected) return .{ .bytes = try out.toOwnedSlice(gpa) };
+                                continue;
+                            },
+                            .written => {},
+                        },
+                        else => {},
+                    }
+                    if (index != 0) return error.ProtocolViolation;
+                    out.deinit(gpa);
+                    // The reply is handed out as the `ReadReply` it holds, at the start of it.
+                    const moved = try gpa.create(api.ReadReply);
+                    moved.* = rr.*;
+                    return .{ .reply = moved };
                 },
                 .state => {
                     const chunk = try gpa.create(api.StateChunk);
@@ -341,10 +402,10 @@ fn readOn(gpa: std.mem.Allocator, conn: *Conn, c: *const api.Call) Error!Result(
                     if (chunk.index != index) return error.ProtocolViolation;
                     if (index == 0) expected = chunk.count;
                     if (chunk.count != expected or expected == 0) return error.ProtocolViolation;
-                    if (out.items.len + chunk.bytes.len > answers.answer_size_max) return error.ProtocolViolation;
+                    if (out.items.len + chunk.bytes.len > answer_size_max) return error.ProtocolViolation;
                     try out.appendSlice(gpa, chunk.bytes.slice());
                     index += 1;
-                    if (index == expected) return .{ .ok = try out.toOwnedSlice(gpa) };
+                    if (index == expected) return .{ .bytes = try out.toOwnedSlice(gpa) };
                 },
                 .hello, .welcome, .register, .registered, .request, .read, .follow, .events, .resync, .error_msg => return error.ProtocolViolation,
             },
@@ -418,13 +479,12 @@ pub const Follower = struct {
     fn resync(self: *Follower) Error!void {
         self.following = false;
         self.pending.clearRetainingCapacity();
-        const snap: api.Call = .{ .engine = .snapshot };
-        const bytes = switch (try readOn(self.gpa, &self.conn, &snap)) {
-            .ok => |b| b,
+        const snap = switch (try snapshotOn(self.gpa, try readOn(self.gpa, &self.conn, &.{ .engine = .snapshot }))) {
+            .ok => |p| p,
             .refused => return error.ProtocolViolation,
         };
-        defer self.gpa.free(bytes);
-        api.decodeAll(Projection, bytes, self.projection) catch return error.ProtocolViolation;
+        defer self.gpa.destroy(snap);
+        self.projection.* = snap.*;
         const f: api.Follow = .{ .history = self.projection.history, .after = self.projection.seq };
         socket.sendMessage(self.conn.fd, self.conn.buf, .follow, 0, 0, &f) catch return error.EngineUnreachable;
         self.following = true;
@@ -456,6 +516,9 @@ pub const Follower = struct {
                         }
                     },
                     .resync => {
+                        var rs: api.Resync = undefined;
+                        socket.decodeBody(.resync, &msg, &rs) catch return error.ProtocolViolation;
+                        self.conn.history = rs.history;
                         try self.resync();
                         return .resynced;
                     },

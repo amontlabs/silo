@@ -128,7 +128,8 @@ pub const Recording = struct {
         try self.recordInput(state, first, last, false);
     }
 
-    fn lastEngineEvent(scope: *const recorder.Scope) u64 {
+    /// The number of the last engine event `scope` holds, 0 when it holds none.
+    pub fn lastEngineEvent(scope: *const recorder.Scope) u64 {
         const line = scope.last_line orelse return 0;
         const needle = "\"source\":{\"engine_event\":";
         const at = std.mem.indexOf(u8, line, needle) orelse return 0;

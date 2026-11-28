@@ -70,7 +70,6 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     io.addImport("engine", engine);
-    const answers = libModule(b, "src/loop/answers.zig", target, optimize, &.{.{ .name = "engine", .module = engine }});
     const drivers = libModule(b, "src/drivers/driver.zig", target, optimize, &.{
         .{ .name = "engine", .module = engine },
         .{ .name = "io", .module = io },
@@ -83,7 +82,6 @@ pub fn build(b: *std.Build) void {
     const loop = libModule(b, "src/loop/server.zig", target, optimize, &.{
         .{ .name = "engine", .module = engine },
         .{ .name = "io", .module = io },
-        .{ .name = "answers", .module = answers },
         .{ .name = "drivers", .module = drivers },
         .{ .name = "recorder", .module = recorder },
         .{ .name = "receipts", .module = receipts },
@@ -91,12 +89,10 @@ pub fn build(b: *std.Build) void {
     const client = libModule(b, "src/client/client.zig", target, optimize, &.{
         .{ .name = "engine", .module = engine },
         .{ .name = "io", .module = io },
-        .{ .name = "answers", .module = answers },
     });
     const client_c = libModule(b, "src/client/c.zig", target, optimize, &.{
         .{ .name = "engine", .module = engine },
         .{ .name = "io", .module = io },
-        .{ .name = "answers", .module = answers },
         .{ .name = "client", .module = client },
     });
 
@@ -124,7 +120,7 @@ pub fn build(b: *std.Build) void {
 
     // Tests.
     const test_step = b.step("test", "Run every test: the engine, the source check and the simulator's fixed seeds");
-    for ([_]*std.Build.Module{ engine, check_mod, sim_mod, io, answers, drivers, recorder, receipts, loop, client, client_c, main_mod }) |mod| {
+    for ([_]*std.Build.Module{ engine, check_mod, sim_mod, io, drivers, recorder, receipts, loop, client, client_c, main_mod }) |mod| {
         const t = b.addTest(.{ .root_module = mod });
         test_step.dependOn(&b.addRunArtifact(t).step);
     }
@@ -136,7 +132,6 @@ pub fn build(b: *std.Build) void {
         .{ .name = "loop", .module = loop },
         .{ .name = "drivers", .module = drivers },
         .{ .name = "client", .module = client },
-        .{ .name = "answers", .module = answers },
     });
     const suites = [_]struct { name: []const u8, path: []const u8, about: []const u8 }{
         .{ .name = "test-auth", .path = "test/auth_hostile.zig", .about = "Every call is authenticated: hostile peers, frames and secrets" },
@@ -148,7 +143,6 @@ pub fn build(b: *std.Build) void {
         const mod = libModule(b, suite.path, target, optimize, &.{
             .{ .name = "engine", .module = engine },
             .{ .name = "io", .module = io },
-            .{ .name = "answers", .module = answers },
             .{ .name = "drivers", .module = drivers },
             .{ .name = "recorder", .module = recorder },
             .{ .name = "receipts", .module = receipts },

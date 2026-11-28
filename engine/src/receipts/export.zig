@@ -151,8 +151,8 @@ const Section = enum { model_calls, tool_calls, file_diffs, hosts, gaps, engine 
 fn sectionOf(kind: []const u8) Section {
     if (std.mem.eql(u8, kind, "model_call")) return .model_calls;
     if (std.mem.eql(u8, kind, "tool_call")) return .tool_calls;
-    if (std.mem.eql(u8, kind, "file_diff")) return .file_diffs;
-    if (std.mem.eql(u8, kind, "network")) return .hosts;
+    if (std.mem.eql(u8, kind, "file_change")) return .file_diffs;
+    if (std.mem.eql(u8, kind, "host_reached")) return .hosts;
     if (std.mem.eql(u8, kind, "gap")) return .gaps;
     return .engine;
 }
@@ -178,7 +178,7 @@ fn hostTotals(arena: std.mem.Allocator, r: *const Receipt) error{OutOfMemory}![]
 }
 
 /// The agent's own summary: the last report of kind `agent_summary`, if any.
-fn agentSummary(r: *const Receipt) ?[]const u8 {
+pub fn agentSummary(r: *const Receipt) ?[]const u8 {
     var found: ?[]const u8 = null;
     for (r.lines) |*l| {
         if (l.is_fact or !std.mem.eql(u8, l.kind, "agent_summary")) continue;
@@ -287,6 +287,27 @@ pub fn writeList(jw: *json.Stringify, computer: []const u8, all: []const Mark, s
     }
     try jw.endArray();
     try jw.endObject();
+}
+
+/// A fact's own fields, without those every line carries, as one JSON object.
+pub fn factText(arena: std.mem.Allocator, l: *const Line) error{OutOfMemory}![]const u8 {
+    var aw: std.Io.Writer.Allocating = .init(arena);
+    const v: Value = .{ .object = try ownFields(arena, l) };
+    std.json.Stringify.value(v, .{}, &aw.writer) catch return error.OutOfMemory;
+    return aw.written();
+}
+
+fn ownFields(arena: std.mem.Allocator, l: *const Line) error{OutOfMemory}!std.json.ObjectMap {
+    var rest: std.json.ObjectMap = .empty;
+    var it = l.object.iterator();
+    while (it.next()) |e| {
+        const k = e.key_ptr.*;
+        const common = [_][]const u8{ "v", "seq", "prev", "time", "computer", "source", "is", "kind" };
+        for (common) |c| {
+            if (std.mem.eql(u8, k, c)) break;
+        } else try rest.put(arena, k, e.value_ptr.*);
+    }
+    return rest;
 }
 
 fn writeFactMd(w: *std.Io.Writer, arena: std.mem.Allocator, l: *const Line) (std.Io.Writer.Error || error{OutOfMemory})!void {
@@ -437,7 +458,7 @@ test "a receipt keeps facts apart from the agent's summary" {
     const arena = arena_state.allocator();
     const text =
         \\{"v":1,"seq":1,"prev":"00","time":"2026-11-28T10:00:00.000000000Z","computer":"c1","source":{"engine_event":3},"is":"fact","kind":"computer_checkpoint","computer_id":1,"checkpoint":1}
-        \\{"v":1,"seq":2,"prev":"00","time":"2026-11-28T10:01:00.000000000Z","computer":"c1","source":{"outside":"boundary"},"is":"fact","kind":"network","host":"pypi.org","bytes_out":10,"bytes_in":2000}
+        \\{"v":1,"seq":2,"prev":"00","time":"2026-11-28T10:01:00.000000000Z","computer":"c1","source":{"outside":"boundary"},"is":"fact","kind":"host_reached","host":"pypi.org","bytes_out":10,"bytes_in":2000}
         \\{"v":1,"seq":3,"prev":"00","time":"2026-11-28T10:02:00.000000000Z","computer":"c1","source":{"outside":"probe"},"is":"report","kind":"agent_summary","text":"I fixed the tests."}
         \\{"v":1,"seq":4,"prev":"00","time":"2026-11-28T10:03:00.000000000Z","computer":"c1","source":{"engine_event":9},"is":"fact","kind":"computer_checkpoint","computer_id":1,"checkpoint":2}
         \\

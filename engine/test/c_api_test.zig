@@ -331,7 +331,7 @@ test "a receipt exports from the C interface as the engine renders it" {
     try testing.expect(std.mem.indexOf(u8, bufText(&out), "\"label\":\"before\"") != null);
     try expectOk(silo.silo_buf_free(&out));
     try expectOk(silo.silo_receipts_list(a, main, .{ .present = false, .value = 0 }, .{ .present = false, .value = 0 }, &out));
-    try testing.expect(std.mem.indexOf(u8, bufText(&out), "\"to_checkpoint\":2") != null);
+    try testing.expect(std.mem.indexOf(u8, bufText(&out), "\"to\":2") != null);
     try expectOk(silo.silo_buf_free(&out));
 
     try expectOk(silo.silo_receipts_export(a, second, h.SILO_EXPORT_MARKDOWN, false, false, no_str, &out));

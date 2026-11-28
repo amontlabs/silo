@@ -14,7 +14,6 @@ const io = @import("io");
 const drivers = @import("drivers");
 const recorder = @import("recorder");
 const receipts = @import("receipts");
-const answers = @import("answers");
 
 pub const datadir = @import("datadir.zig");
 pub const store_mod = @import("store.zig");
@@ -103,7 +102,10 @@ pub const Engine = struct {
     in_buf: *socket.FrameBuf,
     out_buf: *socket.FrameBuf,
     body_buf: *[api.body_size_max]u8,
-    wire: *api.Call,
+    request: *api.Request,
+    reply: *api.ReplyBody,
+    /// The key of `api.secretValueDigest`, made at start and held only in memory.
+    seal_key: [32]u8,
     outputs: *core.Outputs,
     batch: *core.events.Batch,
     chunk: *api.StateChunk,
@@ -150,8 +152,11 @@ pub const Engine = struct {
         errdefer gpa.destroy(self.out_buf);
         self.body_buf = try gpa.create([api.body_size_max]u8);
         errdefer gpa.destroy(self.body_buf);
-        self.wire = try gpa.create(api.Call);
-        errdefer gpa.destroy(self.wire);
+        self.request = try gpa.create(api.Request);
+        errdefer gpa.destroy(self.request);
+        self.reply = try gpa.create(api.ReplyBody);
+        errdefer gpa.destroy(self.reply);
+        sys.randomBytes(&self.seal_key);
         self.outputs = try gpa.create(core.Outputs);
         errdefer gpa.destroy(self.outputs);
         self.batch = try gpa.create(core.events.Batch);
@@ -195,12 +200,14 @@ pub const Engine = struct {
         }
         std.crypto.secureZero(u8, self.in_buf);
         std.crypto.secureZero(u8, self.body_buf);
-        std.crypto.secureZero(u8, std.mem.asBytes(self.wire));
+        std.crypto.secureZero(u8, std.mem.asBytes(self.request));
+        std.crypto.secureZero(u8, &self.seal_key);
         self.gpa.destroy(self.projection);
         self.gpa.destroy(self.chunk);
         self.gpa.destroy(self.batch);
         self.gpa.destroy(self.outputs);
-        self.gpa.destroy(self.wire);
+        self.gpa.destroy(self.reply);
+        self.gpa.destroy(self.request);
         self.gpa.destroy(self.body_buf);
         self.gpa.destroy(self.out_buf);
         self.gpa.destroy(self.in_buf);
@@ -352,70 +359,56 @@ pub const Engine = struct {
 
     /// A register or a mutating request.
     fn call(self: *Engine, c: *Conn, msg: *const socket.Message) RunError!void {
-        var frame: input.Frame = .{ .origin = self.opts.origin, .header = msg.header, .body = msg.body };
+        var frame: input.Frame = .{ .origin = self.opts.origin, .header = msg.header, .sealed = "" };
         // A secret's value is taken out of `secrets.add` before the core sees the call, and kept
-        // here until the core has accepted the secret.
-        var secret: api.SecretValue = .{};
-        defer std.crypto.secureZero(u8, std.mem.asBytes(&secret));
-        var adds_secret = false;
+        // in the vault once the core has accepted the secret. It points into the frame's body,
+        // which `serve` wipes after the message.
+        var secret_value: ?[]const u8 = null;
         const is_request = switch (msg.header.kind) {
             .request => true,
             .register => false,
             .hello, .welcome, .registered, .reply, .read, .state, .follow, .events, .resync, .error_msg => false,
         };
-        if (is_request) {
-            defer std.crypto.secureZero(u8, std.mem.asBytes(self.wire));
-            if (api.decodeAll(api.Call, msg.body, self.wire)) |_| {
-                switch (self.wire.*) {
-                    .secrets => |*s| switch (s.*) {
-                        .add => |*a| {
-                            secret = a.value;
-                            a.value = .{};
-                            adds_secret = true;
-                            const stripped = api.encodeToBuffer(api.Call, self.wire, self.body_buf) catch |err| switch (err) {
-                                error.NoSpace => return self.replyRefused(c, msg, .invalid_input),
-                            };
-                            frame.body = stripped;
-                            frame.header.body_size = @intCast(stripped.len);
-                            frame.header.body_crc = api.crc32c(stripped);
-                        },
-                        .list, .attach, .detach, .delete => {},
-                    },
-                    .engine, .computers, .network, .checkpoints, .links, .ports, .record, .receipts => {},
-                }
-            } else |err| switch (err) {
-                // Validation names the failure below.
-                error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => {},
-            }
-        }
         defer std.crypto.secureZero(u8, self.body_buf);
+        if (is_request) {
+            const sealed = api.seal(&self.seal_key, msg.header, msg.body, self.body_buf, self.request) catch |err| switch (err) {
+                error.BodyTooLarge, error.BodySizeMismatch, error.CrcMismatch => return self.callRefused(c, msg, .invalid_input),
+                error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return self.callRefused(c, msg, .invalid_input),
+                error.NoSpace => return self.callRefused(c, msg, .invalid_input),
+            };
+            frame.sealed = sealed.body;
+            secret_value = sealed.secret_value;
+        }
         const raw: input.Raw = .{ .frame = frame };
-        const in = input.validate(&raw) catch |err| return self.replyRefused(c, msg, input.refusal(err));
+        const in = input.validate(&raw) catch |err| return self.callRefused(c, msg, input.refusal(err));
         try self.applyInput(&in);
         const core_answer = self.outputs.answer orelse return;
         switch (core_answer) {
             .registered => |id| {
                 const body: api.Registered = .{ .session = id };
-                socket.sendMessage(c.fd, self.out_buf, .registered, @backingInt(id), 0, &body) catch self.closeConn(c);
+                socket.sendMessage(c.fd, self.out_buf, .registered, @backingInt(id), 0, &body) catch |err| switch (err) {
+                    error.SendFailed => self.closeConn(c),
+                };
             },
             .reply => |reply| {
-                if (adds_secret) switch (reply) {
+                if (secret_value) |value| switch (reply) {
                     .accepted => |a| if (a.secret) |id| {
-                        self.vault.put(id, secret.slice()) catch |err| switch (err) {
-                            error.Full, error.TooLong => return self.replyRefused(c, msg, .table_full),
+                        self.vault.put(id, value) catch |err| switch (err) {
+                            error.Full, error.TooLong => return self.callRefused(c, msg, .table_full),
                         };
                     },
                     .refused => {},
                 };
-                socket.sendMessage(c.fd, self.out_buf, .reply, msg.header.session, msg.header.number, &reply) catch self.closeConn(c);
+                self.reply.* = .{ .call = reply };
+                self.sendReply(c, msg);
             },
         }
         try self.publish();
     }
 
-    fn replyRefused(self: *Engine, c: *Conn, msg: *const socket.Message, code: api.ErrorCode) void {
-        const reply: api.Reply = .{ .refused = code };
-        socket.sendMessage(c.fd, self.out_buf, .reply, msg.header.session, msg.header.number, &reply) catch self.closeConn(c);
+    fn callRefused(self: *Engine, c: *Conn, msg: *const socket.Message, code: api.ErrorCode) void {
+        self.reply.* = .{ .call = .{ .refused = code } };
+        self.sendReply(c, msg);
     }
 
     /// Applies one validated input and, when it changed the state, makes it durable: its slot,
@@ -424,6 +417,11 @@ pub const Engine = struct {
         core.apply(self.store.state, in, self.outputs) catch |err| switch (err) {
             error.CountersExhausted => return error.CountersExhausted,
         };
+        // The core asks for the clock when a pending link is due to expire.
+        if (self.outputs.deadline_awake_ns) |due| {
+            const local = self.awake_at_start +| (due -| self.awake_base);
+            if (local < self.next_clock_ns) self.next_clock_ns = local;
+        }
         if (!self.outputs.changed) return;
         try self.store.append(&in.body);
         self.stats.inputs_flushed += 1;
@@ -551,32 +549,70 @@ pub const Engine = struct {
     // Reads
     // -----------------------------------------------------------------------------------------
 
-    const Answer = union(enum) {
-        bytes: []u8,
-        refused: api.ErrorCode,
+    /// How a read is answered: one `reply` holding `self.reply`, the whole state in `state`
+    /// messages, or an export's text in several replies.
+    const Answered = union(enum) {
+        reply,
+        snapshot,
+        text_chunks: []u8,
     };
 
     fn read(self: *Engine, c: *Conn, msg: *const socket.Message) RunError!void {
-        var call_value: api.Call = undefined;
-        api.decodeAll(api.Call, msg.body, &call_value) catch |err| switch (err) {
-            error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return self.replyRefused(c, msg, .invalid_input),
+        defer std.crypto.secureZero(u8, std.mem.asBytes(self.request));
+        api.decodeAll(api.Request, msg.body, self.request) catch |err| switch (err) {
+            error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return self.readRefused(c, msg, .invalid_input),
         };
-        const got = self.answer(&call_value) catch |err| switch (err) {
+        // A read of another history would page through rows that are not this history's.
+        if (self.request.history != self.store.state.history) return self.readRefused(c, msg, .session_evicted);
+        const call_value = &self.request.call;
+        const how = self.answer(call_value) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
         };
-        switch (got) {
-            .refused => |code| self.replyRefused(c, msg, code),
-            .bytes => |bytes| {
+        switch (how) {
+            .reply => self.sendReply(c, msg),
+            .snapshot => {
+                self.projection.fill(self.store.state);
+                const bytes = try self.encodedAlloc(core.projection.Projection, self.projection);
                 defer self.gpa.free(bytes);
-                self.sendChunks(c, msg, bytes);
+                self.sendStateChunks(c, msg, bytes);
+            },
+            .text_chunks => |text| {
+                defer self.gpa.free(text);
+                self.sendExportChunks(c, msg, text);
             },
         }
     }
 
-    fn sendChunks(self: *Engine, c: *Conn, msg: *const socket.Message, bytes: []const u8) void {
-        const size = answers.chunk_size;
+    fn sendReply(self: *Engine, c: *Conn, msg: *const socket.Message) void {
+        socket.sendMessage(c.fd, self.out_buf, .reply, msg.header.session, msg.header.number, self.reply) catch |err| switch (err) {
+            error.SendFailed => self.closeConn(c),
+        };
+    }
+
+    fn readRefused(self: *Engine, c: *Conn, msg: *const socket.Message, code: api.ErrorCode) void {
+        self.reply.* = .{ .read = .{ .refused = code } };
+        self.sendReply(c, msg);
+    }
+
+    fn refuse(self: *Engine, code: api.ErrorCode) Answered {
+        self.reply.* = .{ .read = .{ .refused = code } };
+        return .reply;
+    }
+
+    fn encodedAlloc(self: *Engine, comptime T: type, value: *const T) error{OutOfMemory}![]u8 {
+        const buf = try self.gpa.alloc(u8, comptime api.maxEncodedSize(T));
+        defer self.gpa.free(buf);
+        const bytes = api.encodeToBuffer(T, value, buf) catch |err| switch (err) {
+            // The buffer holds the largest encoding of `T`.
+            error.NoSpace => return error.OutOfMemory,
+        };
+        return self.gpa.dupe(u8, bytes);
+    }
+
+    fn sendStateChunks(self: *Engine, c: *Conn, msg: *const socket.Message, bytes: []const u8) void {
+        const size = chunk_size;
         const count = @max(1, (bytes.len + size - 1) / size);
-        if (count > std.math.maxInt(u16)) return self.replyRefused(c, msg, .source_full);
+        if (count > std.math.maxInt(u16)) return self.readRefused(c, msg, .source_full);
         var i: usize = 0;
         while (i < count) : (i += 1) {
             const part = bytes[i * size .. @min(bytes.len, (i + 1) * size)];
@@ -594,141 +630,170 @@ pub const Engine = struct {
         }
     }
 
-    fn encoded(self: *Engine, comptime T: type, value: *const T) error{OutOfMemory}!Answer {
-        const buf = try self.gpa.alloc(u8, comptime api.maxEncodedSize(T));
-        const bytes = api.encodeToBuffer(T, value, buf) catch |err| switch (err) {
-            error.NoSpace => {
-                self.gpa.free(buf);
-                return .{ .refused = .invalid_state };
-            },
-        };
-        return .{ .bytes = try shrink(self.gpa, buf, bytes.len) };
+    fn sendExportChunks(self: *Engine, c: *Conn, msg: *const socket.Message, text: []const u8) void {
+        const size = chunk_size;
+        const count = @max(1, (text.len + size - 1) / size);
+        if (count > std.math.maxInt(u16)) return self.readRefused(c, msg, .source_full);
+        var i: usize = 0;
+        while (i < count) : (i += 1) {
+            const part = text[i * size .. @min(text.len, (i + 1) * size)];
+            self.reply.* = .{ .read = .{ .receipts_export = .{ .text = .{
+                .index = @intCast(i),
+                .count = @intCast(count),
+                .bytes = api.Text(size).init(part) catch |err| switch (err) {
+                    error.TooLong => return self.closeConn(c),
+                },
+            } } } };
+            self.sendReply(c, msg);
+            if (!c.live()) return;
+        }
     }
 
-    fn shrink(gpa: std.mem.Allocator, buf: []u8, len: usize) error{OutOfMemory}![]u8 {
-        const out = try gpa.dupe(u8, buf[0..len]);
-        gpa.free(buf);
-        return out;
-    }
-
-    fn answer(self: *Engine, call_value: *const api.Call) error{OutOfMemory}!Answer {
+    fn answer(self: *Engine, call_value: *const api.Call) error{OutOfMemory}!Answered {
         const st = self.store.state;
         switch (call_value.*) {
             .engine => |e| switch (e) {
                 .status => {
-                    const s: answers.Status = .{
+                    self.reply.* = .{ .read = .{ .engine_status = .{
                         .version = api.version,
                         .history = st.history,
-                        .last_event = st.lastEvent(),
-                        .last_input = st.last_input,
-                        .save = self.store.save,
-                        .replayed = self.store.replayed,
-                        .dropped_torn_tail = self.store.dropped_torn_tail,
-                        .sessions = st.sessions.len,
-                        .computers = st.computers.len,
-                        .secrets = st.secrets.len,
-                        .secret_values_held = @intCast(self.vault.count()),
-                        .operations = st.operations.len,
-                        .effects = st.effects.len,
-                        .links = st.links.len,
-                        .ports = st.ports.len,
-                        .driver_unavailable = if (self.opts.driver.unavailable) |u| u.* else 0,
-                    };
-                    return self.encoded(answers.Status, &s);
+                        .event_seq = st.lastEvent(),
+                        .recorder_acked_seq = @fromBackingInt(recording.Recording.lastEngineEvent(&self.recording.engine_scope)),
+                        .recorder_state = .running,
+                        .computers_count = st.computers.len,
+                    } } };
+                    return .reply;
                 },
-                .snapshot => {
-                    self.projection.fill(st);
-                    return self.encoded(answers.Snapshot, self.projection);
-                },
+                .snapshot => return .snapshot,
                 // A stream is asked for with a `follow` message.
-                .follow => return .{ .refused = .invalid_input },
+                .follow => return self.refuse(.invalid_input),
             },
             .computers => |cc| switch (cc) {
-                .list => return self.encoded(answers.Computers, &st.computers),
+                .list => {
+                    self.reply.* = .{ .read = .{ .computers_list = .{ .rows = .{} } } };
+                    const rows = &self.reply.read.computers_list.rows;
+                    for (st.computers.constSlice()) |*row| rows.append(summaryOf(row)) catch |err| switch (err) {
+                        // The table holds as many computers as the list.
+                        error.Full => break,
+                    };
+                    return .reply;
+                },
                 .get => |r| {
-                    const i = indexOf(&st.computers, r.computer) orelse return .{ .refused = .unknown_computer };
-                    return self.encoded(answers.Computer, &st.computers.items[i]);
+                    const i = indexOf(&st.computers, r.computer) orelse return self.refuse(.unknown_computer);
+                    self.reply.* = .{ .read = .{ .computers_get = summaryOf(&st.computers.items[i]) } };
+                    return .reply;
                 },
                 .ssh_info => |r| {
-                    if (indexOf(&st.computers, r.computer) == null) return .{ .refused = .unknown_computer };
+                    if (indexOf(&st.computers, r.computer) == null) return self.refuse(.unknown_computer);
                     // The helper that runs the computer and its SSH lands with a later feature.
-                    return .{ .refused = .not_supported_in_mvp };
+                    return self.refuse(.not_supported_in_mvp);
                 },
-                .setup, .start, .stop, .pause, .@"resume", .drop => return .{ .refused = .invalid_input },
+                .setup, .start, .stop, .pause, .@"resume", .drop => return self.refuse(.invalid_input),
             },
             .network => |n| switch (n) {
                 .list_hosts => |r| {
-                    const i = indexOf(&st.computers, r.computer) orelse return .{ .refused = .unknown_computer };
-                    return self.encoded(answers.Hosts, &st.computers.items[i].hosts);
+                    const i = indexOf(&st.computers, r.computer) orelse return self.refuse(.unknown_computer);
+                    // Hosts seen and denied are the network boundary's, which lands with a later
+                    // feature: until then a computer reaches no host, and none is seen or denied.
+                    self.reply.* = .{ .read = .{ .network_list_hosts = .{ .allowed = st.computers.items[i].hosts, .seen = .{}, .denied = .{} } } };
+                    return .reply;
                 },
-                .set_mode, .allow_host, .revoke_host => return .{ .refused = .invalid_input },
+                .set_mode, .allow_host, .revoke_host => return self.refuse(.invalid_input),
             },
             .secrets => |s| switch (s) {
-                .list => {
-                    const out: answers.Secrets = .{ .secrets = st.secrets, .attachments = st.attachments };
-                    return self.encoded(answers.Secrets, &out);
+                .list => |q| {
+                    self.reply.* = .{ .read = .{ .secrets_list = .{ .rows = .{}, .next = null } } };
+                    const out = &self.reply.read.secrets_list;
+                    for (st.secrets.constSlice()) |*row| {
+                        if (q.after) |a| if (@backingInt(row.id) <= @backingInt(a)) continue;
+                        if (out.rows.isFull()) {
+                            out.next = out.rows.items[out.rows.len - 1].id;
+                            break;
+                        }
+                        var attached: api.List(api.ComputerId, 32) = .{};
+                        for (st.attachments.constSlice()) |*at| {
+                            if (at.secret == row.id) attached.append(at.computer) catch |err| switch (err) {
+                                // A secret is attached to at most every computer.
+                                error.Full => break,
+                            };
+                        }
+                        out.rows.append(.{ .id = row.id, .name = row.name, .allowed_hosts = row.hosts, .attached_computers = attached }) catch |err| switch (err) {
+                            error.Full => break,
+                        };
+                    }
+                    return .reply;
                 },
-                .add, .attach, .detach, .delete => return .{ .refused = .invalid_input },
+                .add, .attach, .detach, .delete => return self.refuse(.invalid_input),
             },
             .checkpoints => |cp| switch (cp) {
-                .list => |r| return self.checkpointList(r.computer),
+                .list => |q| return self.checkpointList(&q),
                 .diff => |d| {
-                    if (indexOf(&st.computers, d.computer) == null) return .{ .refused = .unknown_computer };
+                    if (indexOf(&st.computers, d.computer) == null) return self.refuse(.unknown_computer);
                     const next = st.next.checkpoint;
                     for ([_]api.CheckpointId{ d.from, d.to }) |id| {
-                        if (@backingInt(id) == 0 or @backingInt(id) >= next) return .{ .refused = .unknown_checkpoint };
+                        if (@backingInt(id) == 0 or @backingInt(id) >= next) return self.refuse(.unknown_checkpoint);
                     }
                     // Diffs come from the checkpoint driver, which lands with a later feature.
-                    return .{ .refused = .not_supported_in_mvp };
+                    return self.refuse(.not_supported_in_mvp);
                 },
-                .create, .restore, .fork => return .{ .refused = .invalid_input },
+                .create, .restore, .fork => return self.refuse(.invalid_input),
             },
             .links => |l| switch (l) {
-                .list_pending => return self.encoded(answers.Links, &st.links),
-                .approve, .deny => return .{ .refused = .invalid_input },
+                .list_pending => |q| {
+                    self.reply.* = .{ .read = .{ .links_list_pending = .{ .rows = .{}, .next = null } } };
+                    const out = &self.reply.read.links_list_pending;
+                    for (st.links.constSlice()) |row| {
+                        if (q.after) |a| if (@backingInt(row.id) <= @backingInt(a)) continue;
+                        if (out.rows.isFull()) {
+                            out.next = out.rows.items[out.rows.len - 1].id;
+                            break;
+                        }
+                        out.rows.append(row) catch |err| switch (err) {
+                            error.Full => break,
+                        };
+                    }
+                    return .reply;
+                },
+                .approve, .deny => return self.refuse(.invalid_input),
             },
             .ports => |p| switch (p) {
                 .list => |f| {
-                    var out: answers.Ports = .{};
+                    self.reply.* = .{ .read = .{ .ports_list = .{ .rows = .{} } } };
                     for (st.ports.constSlice()) |row| {
                         if (f.computer) |id| if (row.computer != id) continue;
-                        out.append(row) catch break;
+                        self.reply.read.ports_list.rows.append(row) catch |err| switch (err) {
+                            // The list holds every port the table can.
+                            error.Full => break,
+                        };
                     }
-                    return self.encoded(answers.Ports, &out);
+                    return .reply;
                 },
-                .open, .close => return .{ .refused = .invalid_input },
+                .open, .close => return self.refuse(.invalid_input),
             },
             .record => |r| switch (r) {
                 .query => |q| return self.recordQuery(&q),
                 .head => |h| {
                     const scope = self.recording.existingScope(@backingInt(h.computer)) orelse {
-                        if (indexOf(&st.computers, h.computer) == null) return .{ .refused = .unknown_computer };
-                        const none: answers.Head = null;
-                        return self.encoded(answers.Head, &none);
+                        if (indexOf(&st.computers, h.computer) == null) return self.refuse(.unknown_computer);
+                        return self.refuse(.record_behind);
                     };
-                    const head: answers.Head = if (scope.head()) |hd| .{ .seq = hd.seq, .hash = hd.hash, .segment = hd.segment } else null;
-                    return self.encoded(answers.Head, &head);
+                    const head = scope.head() orelse return self.refuse(.record_behind);
+                    self.reply.* = .{ .read = .{ .record_head = .{ .seq = head.seq, .hash = head.hash, .time_ns = lineTime(scope.last_line) } } };
+                    return .reply;
                 },
                 .verify => |v| {
-                    const scope = self.recording.existingScope(@backingInt(v.computer)) orelse return .{ .refused = .unknown_computer };
+                    const scope = self.recording.existingScope(@backingInt(v.computer)) orelse return self.refuse(.unknown_computer);
                     const rep = recorder.verify(self.gpa, scope.dirZ(), scope.computer) catch |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
-                        error.ReadFailed, error.NameTooLong => return .{ .refused = .log_damaged },
+                        error.ReadFailed, error.NameTooLong => return self.refuse(.log_damaged),
                     };
-                    const out: answers.Verify = .{
-                        .outcome = switch (rep.outcome) {
-                            .intact => .intact,
-                            .damaged => .damaged,
-                            .version_unsupported => .version_unsupported,
-                            .torn_tail => .torn_tail,
-                        },
-                        .segments = rep.segments,
-                        .lines = rep.lines,
-                        .head = if (rep.head) |hd| .{ .seq = hd.seq, .hash = hd.hash, .segment = hd.segment } else null,
-                        .bad_segment = rep.bad_segment,
-                        .bad_offset = rep.bad_offset,
+                    const ok = switch (rep.outcome) {
+                        .intact => true,
+                        .damaged, .torn_tail => false,
+                        .version_unsupported => return self.refuse(.version_unsupported),
                     };
-                    return self.encoded(answers.Verify, &out);
+                    self.reply.* = .{ .read = .{ .record_verify = .{ .ok = ok, .checked_lines = rep.lines, .first_bad_seq = if (ok) null else rep.lines + 1 } } };
+                    return .reply;
                 },
             },
             .receipts => |rc| switch (rc) {
@@ -739,77 +804,70 @@ pub const Engine = struct {
         }
     }
 
-    /// Every stored line of a computer's record, as text. `null` for a computer the engine never had.
-    fn scopeLines(self: *Engine, computer: api.ComputerId, q: recorder.Query) error{OutOfMemory}!union(enum) { text: []u8, refused: api.ErrorCode } {
+    /// The stored lines of a computer's record that match `q`.
+    fn scopeLines(self: *Engine, computer: api.ComputerId, q: recorder.Query) error{OutOfMemory}!union(enum) { text: []u8, page: recorder.Page, refused: api.ErrorCode } {
         const scope = self.recording.existingScope(@backingInt(computer)) orelse {
             if (indexOf(&self.store.state.computers, computer) == null) return .{ .refused = .unknown_computer };
             return .{ .text = try self.gpa.alloc(u8, 0) };
         };
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(self.gpa);
-        _ = recorder.query(self.gpa, scope.dirZ(), q, &out) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.Damaged, error.ReadFailed, error.NameTooLong => {
-                out.deinit(self.gpa);
-                return .{ .refused = .log_damaged };
-            },
-            error.VersionUnsupported => {
-                out.deinit(self.gpa);
-                return .{ .refused = .version_unsupported };
-            },
-        };
-        if (out.items.len > answers.answer_size_max) {
+        _ = recorder.query(self.gpa, scope.dirZ(), q, &out) catch |err| {
             out.deinit(self.gpa);
-            return .{ .refused = .source_full };
-        }
+            return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.Damaged, error.ReadFailed, error.NameTooLong => .{ .refused = .log_damaged },
+                error.VersionUnsupported => .{ .refused = .version_unsupported },
+            };
+        };
         return .{ .text = try out.toOwnedSlice(self.gpa) };
     }
 
     /// Text that leaves the engine is checked once more for a secret's value: the record never
     /// holds one, and if a bug ever put one there it is refused here rather than handed out.
-    fn checkedText(self: *Engine, text: []u8) Answer {
-        if (self.vault.appearsIn(text)) {
-            std.crypto.secureZero(u8, text);
-            self.gpa.free(text);
-            return .{ .refused = .not_allowed };
-        }
-        return .{ .bytes = text };
+    fn leaksSecret(self: *const Engine, text: []const u8) bool {
+        return self.vault.appearsIn(text);
     }
 
-    fn recordQuery(self: *Engine, q: *const api.RecordQuery) error{OutOfMemory}!Answer {
-        return switch (try self.scopeLines(q.computer, .{ .since_ns = q.since_ns, .until_ns = q.until_ns, .limit = q.limit })) {
-            .refused => |code| .{ .refused = code },
-            .text => |t| self.checkedText(t),
+    fn recordQuery(self: *Engine, q: *const api.RecordQuery) error{OutOfMemory}!Answered {
+        const scope = self.recording.existingScope(@backingInt(q.computer)) orelse {
+            if (indexOf(&self.store.state.computers, q.computer) == null) return self.refuse(.unknown_computer);
+            self.reply.* = .{ .read = .{ .record_query = .{ .lines = .{}, .next_seq = null } } };
+            return .reply;
         };
-    }
-
-    fn checkpointList(self: *Engine, computer: api.ComputerId) error{OutOfMemory}!Answer {
-        const text = switch (try self.scopeLines(computer, .{})) {
-            .refused => |code| return .{ .refused = code },
-            .text => |t| t,
-        };
-        defer self.gpa.free(text);
-        var arena: std.heap.ArenaAllocator = .init(self.gpa);
-        defer arena.deinit();
-        const lines = receipts.parseLines(arena.allocator(), text) catch |err| switch (err) {
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(self.gpa);
+        const page = recorder.query(self.gpa, scope.dirZ(), .{
+            .since_ns = q.since_ns,
+            .until_ns = q.until_ns,
+            .kinds = q.kinds,
+            .is = switch (q.is) {
+                .all => null,
+                .fact => .fact,
+                .report => .report,
+            },
+            .limit = q.limit,
+            .after_seq = q.after_seq,
+            .byte_budget = chunk_size,
+        }, &out) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.Damaged => return .{ .refused = .log_damaged },
+            error.Damaged, error.ReadFailed, error.NameTooLong => return self.refuse(.log_damaged),
+            error.VersionUnsupported => return self.refuse(.version_unsupported),
         };
-        const out = try self.gpa.create(answers.Checkpoints);
-        defer self.gpa.destroy(out);
-        out.len = 0;
-        for (lines) |*l| {
-            if (!l.is_fact or !std.mem.eql(u8, l.kind, "computer_checkpoint")) continue;
-            if (!takenMark(l)) continue;
-            const cp = receipts.intField(l.object, "checkpoint") orelse continue;
-            const label: ?api.Label = if (receipts.strField(l.object, "label")) |s| api.Label.init(s) catch |err| switch (err) {
-                error.TooLong => null,
-            } else null;
-            out.append(.{ .checkpoint = @fromBackingInt(cp), .label = label, .time_ns = json.parseRfc3339(l.time) orelse 0 }) catch |err| switch (err) {
-                error.Full => break,
-            };
-        }
-        return self.encoded(answers.Checkpoints, out);
+        if (self.leaksSecret(out.items)) return self.refuse(.not_allowed);
+        if (page.lines == 0 and page.next_seq != null) return self.refuse(.source_full);
+        self.reply.* = .{
+            .read = .{
+                .record_query = .{
+                    .lines = api.Text(chunk_size).init(out.items) catch |err| switch (err) {
+                        // The query's budget is one text.
+                        error.TooLong => return self.refuse(.source_full),
+                    },
+                    .next_seq = page.next_seq,
+                },
+            },
+        };
+        return .reply;
     }
 
     /// The lines and the checkpoints taken of one computer's record.
@@ -823,6 +881,7 @@ pub const Engine = struct {
     fn parsedRecord(self: *Engine, arena: std.mem.Allocator, computer: api.ComputerId) error{OutOfMemory}!union(enum) { ok: Parsed, refused: api.ErrorCode } {
         const text = switch (try self.scopeLines(computer, .{})) {
             .refused => |code| return .{ .refused = code },
+            .page => return .{ .refused = .log_damaged },
             .text => |t| t,
         };
         const lines = receipts.parseLines(arena, text) catch |err| switch (err) {
@@ -845,93 +904,273 @@ pub const Engine = struct {
         } };
     }
 
-    fn jsonAnswer(self: *Engine, arena: std.mem.Allocator, comptime f: anytype, args: anytype) error{OutOfMemory}!Answer {
-        var aw: std.Io.Writer.Allocating = .init(arena);
-        var jw: json.Stringify = .{ .writer = &aw.writer };
-        @call(.auto, f, .{&jw} ++ args) catch |err| return switch (err) {
-            else => error.OutOfMemory,
-        };
-        return self.checkedText(try self.gpa.dupe(u8, aw.written()));
-    }
-
-    fn receiptsList(self: *Engine, l: *const api.ReceiptsList) error{OutOfMemory}!Answer {
+    fn checkpointList(self: *Engine, q: *const api.CheckpointsQuery) error{OutOfMemory}!Answered {
         var arena: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena.deinit();
-        const p = switch (try self.parsedRecord(arena.allocator(), l.computer)) {
-            .refused => |code| return .{ .refused = code },
+        const p = switch (try self.parsedRecord(arena.allocator(), q.computer)) {
+            .refused => |code| return self.refuse(code),
             .ok => |p| p,
         };
         defer self.gpa.free(p.text);
-        return self.jsonAnswer(arena.allocator(), receipts.writeList, .{ p.name, p.marks, l.since_ns, l.until_ns });
+        self.reply.* = .{ .read = .{ .checkpoints_list = .{ .rows = .{}, .next = null } } };
+        const out = &self.reply.read.checkpoints_list;
+        for (p.marks, 0..) |m, i| {
+            if (q.after) |a| if (m.checkpoint <= @backingInt(a)) continue;
+            if (out.rows.isFull()) {
+                out.next = out.rows.items[out.rows.len - 1].id;
+                break;
+            }
+            out.rows.append(.{
+                .id = @fromBackingInt(m.checkpoint),
+                .created_at_ns = json.parseRfc3339(m.time) orelse 0,
+                .trigger = .asked,
+                .label = labelOf(&p.lines[m.index]),
+                .parent = if (i == 0) null else @fromBackingInt(p.marks[i - 1].checkpoint),
+            }) catch |err| switch (err) {
+                error.Full => break,
+            };
+        }
+        return .reply;
     }
 
-    fn findReceipt(self: *Engine, arena: std.mem.Allocator, id: api.ReceiptId) error{OutOfMemory}!union(enum) { ok: struct { parsed: Parsed, receipt: receipts.Receipt }, refused: api.ErrorCode } {
+    fn receiptsList(self: *Engine, l: *const api.ReceiptsList) error{OutOfMemory}!Answered {
+        var arena: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena.deinit();
+        const p = switch (try self.parsedRecord(arena.allocator(), l.computer)) {
+            .refused => |code| return self.refuse(code),
+            .ok => |p| p,
+        };
+        defer self.gpa.free(p.text);
+        self.reply.* = .{ .read = .{ .receipts_list = .{ .rows = .{}, .next = null } } };
+        const out = &self.reply.read.receipts_list;
+        for (p.marks) |m| {
+            if (l.after) |a| if (m.checkpoint <= @backingInt(a)) continue;
+            const r = receipts.receiptEndingAt(p.name, p.lines, p.marks, m.checkpoint) catch |err| switch (err) {
+                error.UnknownReceipt, error.UnknownCheckpoint => continue,
+            };
+            const s = summaryOfReceipt(&r, l.computer);
+            if (l.since_ns) |since| if (s.ended_ns < since) continue;
+            if (l.until_ns) |until| if (s.ended_ns >= until) continue;
+            if (out.rows.isFull()) {
+                out.next = out.rows.items[out.rows.len - 1].id;
+                break;
+            }
+            out.rows.append(s) catch |err| switch (err) {
+                error.Full => break,
+            };
+        }
+        return .reply;
+    }
+
+    const Found = struct { parsed: Parsed, receipt: receipts.Receipt, computer: api.ComputerId };
+
+    fn findReceipt(self: *Engine, arena: std.mem.Allocator, id: api.ReceiptId) error{OutOfMemory}!?Found {
         for (self.recording.computers.keys()) |computer| {
             const p = switch (try self.parsedRecord(arena, @fromBackingInt(computer))) {
                 .refused => continue,
                 .ok => |p| p,
             };
             if (receipts.receiptEndingAt(p.name, p.lines, p.marks, @backingInt(id))) |r| {
-                return .{ .ok = .{ .parsed = p, .receipt = r } };
+                return .{ .parsed = p, .receipt = r, .computer = @fromBackingInt(computer) };
             } else |err| switch (err) {
                 error.UnknownReceipt, error.UnknownCheckpoint => self.gpa.free(p.text),
             }
         }
-        return .{ .refused = .unknown_receipt };
+        return null;
     }
 
-    fn writeReceipt(jw: *json.Stringify, arena: std.mem.Allocator, r: *const receipts.Receipt) (json.Error || error{OutOfMemory})!void {
-        try receipts.writeReceiptJson(arena, jw, r);
-    }
-
-    fn receiptGet(self: *Engine, g: *const api.ReceiptGet) error{OutOfMemory}!Answer {
+    fn receiptGet(self: *Engine, g: *const api.ReceiptGet) error{OutOfMemory}!Answered {
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         switch (g.*) {
             .by_id => |id| {
-                const found = switch (try self.findReceipt(arena, id)) {
-                    .refused => |code| return .{ .refused = code },
-                    .ok => |f| f,
-                };
+                const found = (try self.findReceipt(arena, id)) orelse return self.refuse(.unknown_receipt);
                 defer self.gpa.free(found.parsed.text);
-                return self.jsonAnswer(arena, writeReceipt, .{ arena, &found.receipt });
+                return self.putReceipt(arena, &found.receipt, found.computer);
             },
             .between => |b| {
                 const p = switch (try self.parsedRecord(arena, b.computer)) {
-                    .refused => |code| return .{ .refused = code },
+                    .refused => |code| return self.refuse(code),
                     .ok => |p| p,
                 };
                 defer self.gpa.free(p.text);
                 const r = receipts.receiptBetween(p.name, p.lines, p.marks, @backingInt(b.from), @backingInt(b.to)) catch |err| switch (err) {
-                    error.UnknownCheckpoint, error.UnknownReceipt => return .{ .refused = .unknown_checkpoint },
+                    error.UnknownCheckpoint, error.UnknownReceipt => return self.refuse(.unknown_checkpoint),
                 };
-                return self.jsonAnswer(arena, writeReceipt, .{ arena, &r });
+                return self.putReceipt(arena, &r, b.computer);
             },
         }
     }
 
-    fn receiptExport(self: *Engine, e: *const api.ReceiptExport) error{OutOfMemory}!Answer {
+    /// A receipt as the protocol carries it: its facts, each as one line of text, and the
+    /// agent's summary apart, unverified.
+    fn putReceipt(self: *Engine, arena: std.mem.Allocator, r: *const receipts.Receipt, computer: api.ComputerId) error{OutOfMemory}!Answered {
+        self.reply.* = .{ .read = .{ .receipts_get = .{ .summary = summaryOfReceipt(r, computer), .facts = .{}, .unverified_summary = null } } };
+        const out = &self.reply.read.receipts_get;
+        var more: usize = 0;
+        for (r.lines) |*l| {
+            const kind = factKind(l) orelse continue;
+            if (out.facts.len + 1 >= out.facts.items.len) {
+                more += 1;
+                continue;
+            }
+            const text = try receipts.factText(arena, l);
+            out.facts.append(.{ .kind = kind, .text = api.Text(512).init(text[0..@min(text.len, 512)]) catch |err| switch (err) {
+                error.TooLong => .{},
+            } }) catch |err| switch (err) {
+                error.Full => more += 1,
+            };
+        }
+        if (more > 0) {
+            // A receipt says when it holds only part of the facts; the export holds them all.
+            var buf: [96]u8 = undefined;
+            const note = std.fmt.bufPrint(&buf, "{d} more facts: export the receipt to read them all", .{more}) catch |err| switch (err) {
+                error.NoSpaceLeft => "more facts: export the receipt to read them all",
+            };
+            out.facts.append(.{ .kind = .gap, .text = api.Text(512).init(note) catch |err| switch (err) {
+                error.TooLong => .{},
+            } }) catch |err| switch (err) {
+                error.Full => {},
+            };
+        }
+        if (receipts.agentSummary(r)) |s| {
+            out.unverified_summary = api.Text(8192).init(s[0..@min(s.len, 8192)]) catch |err| switch (err) {
+                error.TooLong => null,
+            };
+        }
+        var check: std.Io.Writer.Allocating = .init(arena);
+        var jw: json.Stringify = .{ .writer = &check.writer };
+        json.write(&jw, api.Receipt, out) catch return error.OutOfMemory;
+        if (self.leaksSecret(check.written())) return self.refuse(.not_allowed);
+        return .reply;
+    }
+
+    fn receiptExport(self: *Engine, e: *const api.ReceiptExport) error{OutOfMemory}!Answered {
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        const found = switch (try self.findReceipt(arena, e.receipt)) {
-            .refused => |code| return .{ .refused = code },
-            .ok => |f| f,
-        };
+        const dest: ?[]const u8 = if (e.dest_path) |*d| d.slice() else null;
+        switch (e.format) {
+            .bundle => if (dest == null) return self.refuse(.invalid_input),
+            .markdown, .jsonl => {},
+        }
+        const found = (try self.findReceipt(arena, e.receipt)) orelse return self.refuse(.unknown_receipt);
         defer self.gpa.free(found.parsed.text);
-        const text: []u8 = switch (e.format) {
-            .markdown => try self.gpa.dupe(u8, try receipts.render(arena, &found.receipt, .markdown, e.include_record, e.include_diffs)),
-            .jsonl => try self.gpa.dupe(u8, try receipts.render(arena, &found.receipt, .jsonl, e.include_record, e.include_diffs)),
-            .bundle => blk: {
-                const b = try receipts.bundle(arena, &found.receipt);
-                const wire: answers.Bundle = .{ .receipt_md = b.receipt_md, .record_jsonl = b.record_jsonl, .diffs_json = b.diffs_json };
-                break :blk try wire.encode(self.gpa);
+        const r = &found.receipt;
+        switch (e.format) {
+            .markdown, .jsonl => {
+                const fmt: receipts.Format = switch (e.format) {
+                    .markdown => .markdown,
+                    .jsonl, .bundle => .jsonl,
+                };
+                const text = try receipts.render(arena, r, fmt, e.include_record, e.include_diffs);
+                if (self.leaksSecret(text)) return self.refuse(.not_allowed);
+                const path = dest orelse return .{ .text_chunks = try self.gpa.dupe(u8, text) };
+                const split = std.fs.path.dirname(path) orelse ".";
+                writeExportFile(split, std.fs.path.basename(path), text) catch |err| switch (err) {
+                    error.WriteFailed, error.NameTooLong => return self.refuse(.write_failed),
+                };
             },
-        };
-        return self.checkedText(text);
+            .bundle => {
+                const b = try receipts.bundle(arena, r);
+                for ([_][]const u8{ b.receipt_md, b.record_jsonl, b.diffs_json }) |t| {
+                    if (self.leaksSecret(t)) return self.refuse(.not_allowed);
+                }
+                const dir = dest.?;
+                var dir_buf: sys.PathBuf = undefined;
+                const dz = sys.pathZ(&dir_buf, "{s}", .{dir}) catch return self.refuse(.invalid_input);
+                sys.mkdirPrivate(dz) catch return self.refuse(.write_failed);
+                for ([_][2][]const u8{ .{ "receipt.md", b.receipt_md }, .{ "record.jsonl", b.record_jsonl }, .{ "diffs.json", b.diffs_json } }) |f| {
+                    writeExportFile(dir, f[0], f[1]) catch |err| switch (err) {
+                        error.WriteFailed, error.NameTooLong => return self.refuse(.write_failed),
+                    };
+                }
+            },
+        }
+        self.reply.* = .{ .read = .{ .receipts_export = .{ .written = e.dest_path.? } } };
+        return .reply;
     }
 };
+
+const chunk_size = @FieldType(api.StateChunk, "bytes").capacity;
+
+/// Writes one exported file, as the user who runs the engine, only that user may read it.
+fn writeExportFile(dir: []const u8, name: []const u8, text: []const u8) (sys.WriteError || error{NameTooLong})!void {
+    var buf: sys.PathBuf = undefined;
+    try sys.writeFileAtomic(try sys.pathZ(&buf, "{s}", .{dir}), name, text);
+}
+
+fn summaryOf(row: *const api.ComputerRow) api.ComputerSummary {
+    return .{
+        .id = row.id,
+        .name = row.name,
+        .role = row.role,
+        .state = row.state,
+        .network_mode = row.network_mode,
+        // SSH lands with the helper: until then a computer has no alias.
+        .ssh_alias = .{},
+        .last_checkpoint = row.last_checkpoint,
+        .parent_checkpoint = row.parent_checkpoint,
+        .op = row.op,
+    };
+}
+
+fn summaryOfReceipt(r: *const receipts.Receipt, computer: api.ComputerId) api.ReceiptSummary {
+    const ended = json.parseRfc3339(r.to_time) orelse 0;
+    const started = if (r.from_time) |t| json.parseRfc3339(t) orelse ended else if (r.lines.len > 0) json.parseRfc3339(r.lines[0].time) orelse ended else ended;
+    var title_buf: [128]u8 = undefined;
+    const label = if (r.lines.len > 0) labelOf(&r.lines[r.lines.len - 1]) else null;
+    const title = if (label) |*l|
+        std.fmt.bufPrint(&title_buf, "Until checkpoint {d}, {s}", .{ r.to_checkpoint, l.slice() }) catch |err| switch (err) {
+            error.NoSpaceLeft => title_buf[0..0],
+        }
+    else
+        std.fmt.bufPrint(&title_buf, "Until checkpoint {d}", .{r.to_checkpoint}) catch |err| switch (err) {
+            error.NoSpaceLeft => title_buf[0..0],
+        };
+    return .{
+        .id = @fromBackingInt(r.id),
+        .computer = computer,
+        .from = if (r.from_checkpoint) |f| @fromBackingInt(f) else null,
+        .to = @fromBackingInt(r.to_checkpoint),
+        .started_ns = started,
+        .ended_ns = ended,
+        .title = api.Text(128).init(title) catch |err| switch (err) {
+            error.TooLong => .{},
+        },
+    };
+}
+
+fn labelOf(l: *const receipts.Line) ?api.Label {
+    const s = receipts.strField(l.object, "label") orelse return null;
+    return api.Label.init(s) catch |err| switch (err) {
+        error.TooLong => null,
+    };
+}
+
+/// The protocol's kind of a fact line, or null for a line that is not one of a receipt's facts.
+fn factKind(l: *const receipts.Line) ?api.FactKind {
+    if (!l.is_fact) return null;
+    return switch (recorder.kindIndex(false, l.kind)) {
+        .model_call => .model_call,
+        .tool_call => .tool_call,
+        .file_change => .file_change,
+        .host_reached => .host_reached,
+        .gap => .gap,
+        .control, .report => null,
+    };
+}
+
+/// The time of a record line, from its `time` field.
+fn lineTime(line: ?[]const u8) i64 {
+    const l = line orelse return 0;
+    const needle = "\"time\":\"";
+    const at = std.mem.indexOf(u8, l, needle) orelse return 0;
+    const rest = l[at + needle.len ..];
+    if (rest.len < 30) return 0;
+    return json.parseRfc3339(rest[0..30]) orelse 0;
+}
 
 /// Whether a checkpoint's line says it was taken, not restored.
 fn takenMark(l: *const receipts.Line) bool {

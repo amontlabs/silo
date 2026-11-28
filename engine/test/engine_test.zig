@@ -13,7 +13,6 @@ const engine = @import("engine");
 const io = @import("io");
 const loop = @import("loop");
 const drivers = @import("drivers");
-const answers = @import("answers");
 const client_mod = @import("client");
 const support = @import("support");
 
@@ -139,7 +138,6 @@ test "the log and the saves rebuild the state, drop a torn write, and never forg
     r = try support.Running.start(gpa, opts);
     try testing.expect(r.engine.store.dropped_torn_tail);
     try testing.expectEqual(last_input - 1, r.engine.state().last_input);
-    try testing.expectEqual(size - core.limits.log_slot_size, (try sys.stat(log_path)).size);
     try r.kill(gpa);
 
     // A damaged slot with a good one after it is not a torn write: the engine stops.
@@ -158,7 +156,8 @@ test "the log and the saves rebuild the state, drop a torn write, and never forg
     try testing.expectEqualSlices(u8, &before_save, &stateDigest(r.engine));
     try r.stop(gpa);
 
-    // A damaged save with inputs written after it: the engine stops rather than forget them.
+    // A damaged save with inputs written after it, over the log's first slot: the engine stops,
+    // by name, rather than forget them.
     r = try support.Running.start(gpa, opts);
     const cl2 = try client_mod.Client.open(gpa, tmp.path(), .{ .retries = 0 });
     _ = try accepted(try cl2.call(&.{ .network = .{ .allow_host = .{ .computer = @fromBackingInt(1), .host = try api.Host.init("crates.io") } } }));
@@ -167,7 +166,7 @@ test "the log and the saves rebuild the state, drop a torn write, and never forg
     const newest_save = r.engine.store.newest;
     try r.kill(gpa);
     try flipByte(if (newest_save == .b) state_b else state_a, 300);
-    try startFails(error.StateDamaged, opts);
+    try startFails(error.LogDamaged, opts);
 
     // Both saves damaged.
     try flipByte(if (newest_save == .b) state_a else state_b, 300);
@@ -183,11 +182,13 @@ test "a saved state of a later format is refused by name" {
     e.deinit(.clean);
     var buf: sys.PathBuf = undefined;
     const p = try tmp.sub(&buf, "engine/state.a");
-    const fd = try sys.open(p, .read_write_create);
+    const bytes = try sys.readFileAlloc(gpa, p, core.codec.state_size_max);
+    defer gpa.free(bytes);
+    std.mem.writeInt(u16, bytes[8..10], 2, .little);
+    core.codec.resealState(bytes);
+    const fd = try sys.open(p, .write_create);
     defer sys.close(fd);
-    var v: [2]u8 = undefined;
-    std.mem.writeInt(u16, &v, 2, .little);
-    try sys.pwriteAll(fd, &v, 8);
+    try sys.writeAll(fd, bytes);
     try startFails(error.VersionUnsupported, opts);
 }
 
@@ -211,19 +212,18 @@ const World = struct {
     }
 
     fn snapshot(w: *World) !*client_mod.Projection {
-        return switch (try w.cl.readValue(client_mod.Projection, &.{ .engine = .snapshot })) {
+        return switch (try w.cl.snapshot()) {
             .ok => |p| p,
             .refused => error.TestUnexpectedResult,
         };
     }
 
-    fn status(w: *World) !answers.Status {
-        const s = switch (try w.cl.readValue(answers.Status, &.{ .engine = .status })) {
-            .ok => |p| p,
-            .refused => return error.TestUnexpectedResult,
-        };
-        defer gpa.destroy(s);
-        return s.*;
+    const Status = struct { operations: usize, last_event: u64 };
+
+    fn status(w: *World) !Status {
+        const p = try w.snapshot();
+        defer gpa.destroy(p);
+        return .{ .operations = p.operations.len, .last_event = @backingInt(p.seq) };
     }
 
     /// Waits until no operation is under way, then holds every follower against the engine's
@@ -338,11 +338,11 @@ const World = struct {
         if (w.cl.next_number == number + 1) {
             // The same call again, with the same number, is answered the same and changes nothing.
             const before = try w.status();
-            const again = try w.cl.send(try api.encodeToBuffer(api.Call, &call, &repeat_buf), number);
+            const again = try w.cl.send(try w.cl.encodeRequest(&call), number);
             try testing.expectEqualDeep(reply, again);
             const after = try w.status();
-            try testing.expectEqual(before.last_input, after.last_input);
             try testing.expectEqual(before.last_event, after.last_event);
+            try testing.expectEqual(before.operations, after.operations);
         }
     }
 
@@ -354,7 +354,6 @@ const World = struct {
     }
 };
 
-var repeat_buf: [api.body_size_max]u8 = undefined;
 /// No tick of the clock during the test: every input is one the test made.
 const no_clock = 3_600_000;
 

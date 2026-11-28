@@ -14,7 +14,6 @@ const io = @import("io");
 const loop = @import("loop");
 const drivers = @import("drivers");
 const client_mod = @import("client");
-const answers = @import("answers");
 const support = @import("support");
 
 const api = engine.api;
@@ -23,6 +22,16 @@ const socket = io.socket;
 const json = io.json;
 const testing = std.testing;
 const gpa = testing.allocator;
+
+/// The reply to a call, from a `reply` message.
+fn callReply(msg: *const socket.Message) !api.Reply {
+    var body: api.ReplyBody = undefined;
+    try socket.decodeBody(.reply, msg, &body);
+    return switch (body) {
+        .call => |r| r,
+        .read => error.TestUnexpectedResult,
+    };
+}
 
 const Raw = struct {
     fd: sys.Fd,
@@ -147,17 +156,18 @@ test "a frame that claims another origin is refused, and a socket of computers r
         var n: u64 = 0;
         const got = socket.readFrame(raw.fd, raw.buf, &n);
         try testing.expectEqual(api.Kind.reply, got.message.header.kind);
-        var reply: api.Reply = undefined;
-        try socket.decodeBody(.reply, &got.message, &reply);
-        try testing.expectEqual(api.Reply{ .refused = .not_allowed }, reply);
+        try testing.expectEqual(api.Reply{ .refused = .not_allowed }, try callReply(&got.message));
 
         // A request for a session the host opened is refused too, and changes nothing.
         const start: api.Call = .{ .computers = .{ .setup = .{ .name = try api.Name.init("main"), .network_mode = .closed } } };
-        const b = try api.encodeToBuffer(api.Call, &start, raw.buf[api.header_size..]);
+        const req: api.Request = .{ .history = r.engine.state().history, .call = start };
+        const b = try api.encodeToBuffer(api.Request, &req, raw.buf[api.header_size..]);
         try socket.sendRaw(raw.fd, raw.buf, .request, 1, 1, b.len);
         const got2 = socket.readFrame(raw.fd, raw.buf, &n);
-        try socket.decodeBody(.reply, &got2.message, &reply);
-        try testing.expect(reply == .refused);
+        switch (try callReply(&got2.message)) {
+            .refused => {},
+            .accepted => return error.TestUnexpectedResult,
+        }
         try testing.expectEqual(@as(u16, 0), r.engine.state().computers.len);
     }
 }
@@ -223,9 +233,7 @@ test "a malformed frame closes the connection and never reaches the core" {
     try socket.sendRaw(raw.fd, raw.buf, .request, 1, 1, 3);
     var n: u64 = 0;
     const got = socket.readFrame(raw.fd, raw.buf, &n);
-    var reply: api.Reply = undefined;
-    try socket.decodeBody(.reply, &got.message, &reply);
-    try testing.expectEqual(api.Reply{ .refused = .invalid_input }, reply);
+    try testing.expectEqual(api.Reply{ .refused = .invalid_input }, try callReply(&got.message));
     try testing.expectEqual(before, r.engine.state().last_input);
 }
 
@@ -307,27 +315,32 @@ test "a secret's value is in no file, snapshot, event, record line or export" {
     try expectNoCanary(snap);
 
     // The record and every export of its receipt.
-    const q = switch (try cl.read(&.{ .record = .{ .query = .{ .computer = main, .since_ns = null, .until_ns = null, .limit = null } } })) {
-        .ok => |b| b,
-        .refused => |code| {
-            std.debug.print("query refused: {s}\n", .{@tagName(code)});
-            return error.TestUnexpectedResult;
-        },
+    const page = try cl.readReply(&.{ .record = .{ .query = .{ .computer = main, .since_ns = null, .until_ns = null, .kinds = null, .is = .all, .limit = null, .after_seq = null } } });
+    defer gpa.destroy(page);
+    const q = switch (page.*) {
+        .record_query => |*p| p.lines.slice(),
+        else => return error.TestUnexpectedResult,
     };
-    defer gpa.free(q);
     try testing.expect(std.mem.indexOf(u8, q, "secret_attached") != null);
     try expectNoCanary(q);
-    for ([_]api.ExportFormat{ .markdown, .jsonl, .bundle }) |format| {
-        const out = switch (try cl.read(&.{ .receipts = .{ .@"export" = .{ .receipt = @fromBackingInt(@backingInt(second)), .format = format, .include_record = true, .include_diffs = true, .dest_path = null } } })) {
-            .ok => |b| b,
-            .refused => |code| {
-                std.debug.print("export refused: {s}\n", .{@tagName(code)});
-                return error.TestUnexpectedResult;
-            },
+    for ([_]api.ExportFormat{ .markdown, .jsonl }) |format| {
+        const got = try cl.read(&.{ .receipts = .{ .@"export" = .{ .receipt = @fromBackingInt(@backingInt(second)), .format = format, .include_record = true, .include_diffs = true, .dest_path = null } } });
+        defer got.deinit(gpa);
+        const out = switch (got) {
+            .bytes => |b| b,
+            .reply => return error.TestUnexpectedResult,
         };
-        defer gpa.free(out);
         try testing.expect(out.len > 0);
         try expectNoCanary(out);
+    }
+    // A bundle the engine writes, here inside the data directory, which is searched below.
+    var dest_buf: sys.PathBuf = undefined;
+    const dest = try tmp.sub(&dest_buf, "export");
+    const written = try cl.readReply(&.{ .receipts = .{ .@"export" = .{ .receipt = @fromBackingInt(@backingInt(second)), .format = .bundle, .include_record = true, .include_diffs = true, .dest_path = try api.Path.init(dest) } } });
+    defer gpa.destroy(written);
+    switch (written.*) {
+        .receipts_export => |e| try testing.expectEqualStrings(dest, e.written.slice()),
+        else => return error.TestUnexpectedResult,
     }
 
     // Every file of the data directory, while the engine runs and after a clean stop.
@@ -349,13 +362,14 @@ fn refuseWhenTold(_: ?*anyopaque, fd: sys.Fd) bool {
     return uid == sys.geteuid();
 }
 
-fn lastInput(cl: *client_mod.Client) !u64 {
-    const s = switch (try cl.readValue(answers.Status, &.{ .engine = .status })) {
-        .ok => |p| p,
-        .refused => return error.TestUnexpectedResult,
+/// The engine's last event, as it answers.
+fn lastEvent(cl: *client_mod.Client) !u64 {
+    const r = try cl.readReply(&.{ .engine = .status });
+    defer gpa.destroy(r);
+    return switch (r.*) {
+        .engine_status => |s| @backingInt(s.event_seq),
+        else => error.TestUnexpectedResult,
     };
-    defer gpa.destroy(s);
-    return s.last_input;
 }
 
 /// Reads the engine's answer to a frame: a reply, after which the connection stays open, or an
@@ -380,7 +394,8 @@ test "random peers and frames: only an authenticated, well-formed call changes t
 
     var prng: std.Random.DefaultPrng = .init(testing.random_seed);
     const rng = prng.random();
-    // The model: how many inputs have changed the state. The client's own register is one.
+    // The model: how many events the engine has put out. Each session opened puts out one, and
+    // the client's own register is the first.
     var expected: u64 = 1;
     var i: usize = 0;
     while (i < 80) : (i += 1) {
@@ -436,6 +451,6 @@ test "random peers and frames: only an authenticated, well-formed call changes t
                 };
             },
         }
-        try testing.expectEqual(expected, try lastInput(cl));
+        try testing.expectEqual(expected, try lastEvent(cl));
     }
 }

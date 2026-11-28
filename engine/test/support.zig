@@ -7,7 +7,6 @@ const io = @import("io");
 const loop = @import("loop");
 const drivers = @import("drivers");
 const client_mod = @import("client");
-const answers = @import("answers");
 
 const sys = io.sys;
 
@@ -155,12 +154,12 @@ pub fn waitIdle(data: []const u8) !void {
     defer cl.close();
     var tries: u32 = 0;
     while (true) : (tries += 1) {
-        const s = switch (try cl.readValue(answers.Status, &.{ .engine = .status })) {
+        const p = switch (try cl.snapshot()) {
             .ok => |p| p,
             .refused => return error.TestUnexpectedResult,
         };
-        const ops = s.operations;
-        std.testing.allocator.destroy(s);
+        const ops = p.operations.len;
+        std.testing.allocator.destroy(p);
         if (ops == 0) return;
         if (tries > 1000) return error.Timeout;
         sys.sleepMs(5);

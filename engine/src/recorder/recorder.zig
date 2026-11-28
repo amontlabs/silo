@@ -413,13 +413,39 @@ fn readSegment(gpa: std.mem.Allocator, dir: [:0]const u8, n: u32) ReadError![]u8
 pub const Query = struct {
     since_ns: ?i64 = null,
     until_ns: ?i64 = null,
+    /// Only lines whose `kindIndex` has its bit set; all when null.
+    kinds: ?u64 = null,
+    /// Only facts, or only reports; both when null.
+    is: ?Is = null,
     limit: ?u32 = null,
+    /// Only lines after this one.
+    after_seq: ?u64 = null,
+    /// The most bytes of lines, with their newlines, to hand out.
+    byte_budget: ?usize = null,
+};
+
+/// The kinds of line a query can ask for, by bit (`api.RecordKind`): what a computer did, seen
+/// from outside, what Silo did, and what a program inside reported.
+pub const KindIndex = enum(u6) { model_call = 0, tool_call = 1, file_change = 2, host_reached = 3, control = 4, gap = 5, report = 6 };
+
+pub fn kindIndex(is_report: bool, kind: []const u8) KindIndex {
+    if (is_report) return .report;
+    inline for (.{ .model_call, .tool_call, .file_change, .host_reached, .gap }) |k| {
+        if (std.mem.eql(u8, kind, @tagName(k))) return k;
+    }
+    return .control;
+}
+
+pub const Page = struct {
+    lines: u64,
+    /// The last line handed out, when more lines match after it.
+    next_seq: ?u64,
 };
 
 pub const QueryError = ReadError || error{ Damaged, VersionUnsupported };
 
 /// Appends the lines of a scope that match `q` to `out`, each as it is stored, then a newline.
-pub fn query(gpa: std.mem.Allocator, dir: [:0]const u8, q: Query, out: *std.ArrayList(u8)) QueryError!u64 {
+pub fn query(gpa: std.mem.Allocator, dir: [:0]const u8, q: Query, out: *std.ArrayList(u8)) QueryError!Page {
     const segments = listSegments(gpa, dir) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.ReadFailed => return error.ReadFailed,
@@ -427,7 +453,9 @@ pub fn query(gpa: std.mem.Allocator, dir: [:0]const u8, q: Query, out: *std.Arra
     defer gpa.free(segments);
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    var count: u64 = 0;
+    var page: Page = .{ .lines = 0, .next_seq = null };
+    var last_seq: u64 = 0;
+    var used: usize = 0;
     for (segments) |n| {
         const bytes = try readSegment(gpa, dir, n);
         defer gpa.free(bytes);
@@ -446,13 +474,30 @@ pub fn query(gpa: std.mem.Allocator, dir: [:0]const u8, q: Query, out: *std.Arra
                         error.VersionUnsupported => return error.VersionUnsupported,
                         error.OutOfMemory => return error.OutOfMemory,
                     };
+                    if (q.after_seq) |a| if (lh.seq <= a) continue;
                     const t = json.parseRfc3339(lh.time) orelse return error.Damaged;
-                    if (q.since_ns) |s| if (t < s) continue;
-                    if (q.until_ns) |u| if (t >= u) continue;
-                    if (q.limit) |lim| if (count >= lim) return count;
+                    if (q.since_ns) |since| if (t < since) continue;
+                    if (q.until_ns) |until| if (t >= until) continue;
+                    const is_report = std.mem.eql(u8, lh.is, "report");
+                    if (q.is) |want| switch (want) {
+                        .fact => if (is_report) continue,
+                        .report => if (!is_report) continue,
+                    };
+                    if (q.kinds) |mask| {
+                        const bit: u64 = @as(u64, 1) << @backingInt(kindIndex(is_report, lh.kind));
+                        if (mask & bit == 0) continue;
+                    }
+                    const full = if (q.limit) |lim| page.lines >= lim else false;
+                    const over = if (q.byte_budget) |budget| used + l.bytes.len + 1 > budget else false;
+                    if (full or over) {
+                        page.next_seq = last_seq;
+                        return page;
+                    }
                     try out.appendSlice(gpa, l.bytes);
                     try out.append(gpa, '\n');
-                    count += 1;
+                    used += l.bytes.len + 1;
+                    page.lines += 1;
+                    last_seq = lh.seq;
                 },
                 .end => break,
                 // The engine cuts a torn tail when it starts; one seen here is still being written.
@@ -461,7 +506,7 @@ pub fn query(gpa: std.mem.Allocator, dir: [:0]const u8, q: Query, out: *std.Arra
             }
         }
     }
-    return count;
+    return page;
 }
 
 /// Reads a scope's `head` file: the last line the recorder made durable.
