@@ -45,4 +45,15 @@ jobs:
           lychee=$(find "$RUNNER_TEMP/lychee" -type f -name lychee | head -n 1)
           test -x "$lychee"
           echo "LYCHEE=$lychee" >> "$GITHUB_ENV"
+      - name: Install Zig
+        env:
+          ZIG_VERSION: 0.17.1
+          ZIG_SHA256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/zig.tar.xz" "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-linux-$ZIG_VERSION.tar.xz"
+          echo "$ZIG_SHA256  $RUNNER_TEMP/zig.tar.xz" | sha256sum --check --strict -
+          mkdir -p "$RUNNER_TEMP/zig"
+          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig" --strip-components=1
+          test -x "$RUNNER_TEMP/zig/zig"
+          echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
       - run: tools/ci/check.sh
