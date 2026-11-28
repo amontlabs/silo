@@ -134,19 +134,7 @@ pub const Client = struct {
         self.next_number = 1;
         try self.conn.open(self.path(), opts.io_timeout_ms);
         errdefer self.conn.close();
-        socket.sendRaw(self.conn.fd, self.conn.buf, .register, 0, 0, 0) catch |err| switch (err) {
-            error.SendFailed => return error.EngineUnreachable,
-        };
-        var count: u64 = 0;
-        switch (socket.readFrame(self.conn.fd, self.conn.buf, &count)) {
-            .message => |msg| {
-                var r: api.Registered = undefined;
-                socket.decodeBody(.registered, &msg, &r) catch return error.ProtocolViolation;
-                self.session = r.session;
-            },
-            .closed, .bad => return error.EngineUnreachable,
-            .refuse => return error.ProtocolViolation,
-        }
+        try self.register();
         return self;
     }
 
@@ -167,15 +155,42 @@ pub const Client = struct {
         return self.conn.history;
     }
 
-    /// Opens the connection again after it dropped, keeping the session.
-    fn reconnect(self: *Client) Error!void {
+    /// Opens a session on the connection.
+    fn register(self: *Client) Error!void {
+        socket.sendRaw(self.conn.fd, self.conn.buf, .register, 0, 0, 0) catch |err| switch (err) {
+            error.SendFailed => return error.EngineUnreachable,
+        };
+        var count: u64 = 0;
+        switch (socket.readFrame(self.conn.fd, self.conn.buf, &count)) {
+            .message => |msg| {
+                var r: api.Registered = undefined;
+                socket.decodeBody(.registered, &msg, &r) catch return error.ProtocolViolation;
+                self.session = r.session;
+                self.next_number = 1;
+            },
+            .closed, .bad => return error.EngineUnreachable,
+            .refuse => return error.ProtocolViolation,
+        }
+    }
+
+    const ReconnectError = Error || error{HistoryChanged};
+
+    /// Opens the connection again after it dropped, keeping the session. An engine rebuilt
+    /// since, with a history of its own, has no such session: the client opens a new one and
+    /// says so with `HistoryChanged`.
+    fn reconnect(self: *Client) ReconnectError!void {
+        const before = self.conn.history;
         var attempt: u32 = 0;
         while (true) : (attempt += 1) {
-            if (self.conn.open(self.path(), self.opts.io_timeout_ms)) |_| return else |err| switch (err) {
+            if (self.conn.open(self.path(), self.opts.io_timeout_ms)) |_| break else |err| switch (err) {
                 error.EngineUnreachable => if (attempt >= self.opts.retries) return error.EngineUnreachable,
                 error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.OutOfMemory, error.SocketPathTooLong => return err,
             }
             sys.sleepMs(self.opts.retry_delay_ms);
+        }
+        if (self.conn.history != before) {
+            try self.register();
+            return error.HistoryChanged;
         }
     }
 
@@ -197,8 +212,10 @@ pub const Client = struct {
         var attempt: u32 = 0;
         while (attempt <= self.opts.retries) : (attempt += 1) {
             if (self.conn.fd < 0) self.reconnect() catch |err| switch (err) {
-                error.EngineUnreachable => return error.OutcomeUnknown,
-                error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.OutOfMemory, error.SocketPathTooLong => return err,
+                // The call's ids belong to the history it was sent in: it is never sent into
+                // another one, where they may name other rows.
+                error.EngineUnreachable, error.HistoryChanged => return error.OutcomeUnknown,
+                error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.OutOfMemory, error.SocketPathTooLong => |e| return e,
             };
             @memcpy(self.conn.buf[api.header_size..][0..body.len], body);
             socket.sendRaw(self.conn.fd, self.conn.buf, .request, @backingInt(self.session), number, body.len) catch {
@@ -231,7 +248,11 @@ pub const Client = struct {
     pub fn read(self: *Client, c: *const api.Call) Error!Result([]u8) {
         var attempt: u32 = 0;
         while (attempt <= self.opts.retries) : (attempt += 1) {
-            if (self.conn.fd < 0) try self.reconnect();
+            if (self.conn.fd < 0) self.reconnect() catch |err| switch (err) {
+                // A read is safe to send in any history.
+                error.HistoryChanged => {},
+                error.EngineUnreachable, error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.OutOfMemory, error.SocketPathTooLong => |e| return e,
+            };
             if (readOn(self.gpa, &self.conn, c)) |r| return r else |err| switch (err) {
                 error.EngineUnreachable => {
                     self.conn.close();

@@ -27,6 +27,7 @@ pub const SiloAccepted = extern struct {
     port: u64,
     host_port: u16,
 };
+pub const SiloClient = u64;
 pub const SiloOptI64 = extern struct { present: bool, value: i64 };
 pub const SiloOptU32 = extern struct { present: bool, value: u32 };
 pub const SiloFollow = extern struct {
