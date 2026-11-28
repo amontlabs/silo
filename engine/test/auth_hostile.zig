@@ -1,0 +1,514 @@
+//! `every-call-authenticated` (engine): every call to the engine is authenticated and carries
+//! where it comes from. Through a real Unix socket:
+//!
+//! - a peer of another user is closed before one byte of it is read;
+//! - where a call comes from is the socket's, never what the call says: a frame that claims
+//!   another origin is refused, and calls on a socket of computers are refused as `not_allowed`;
+//! - a malformed frame closes the connection and never reaches the core;
+//! - a secret's value is in no file of the data directory, no snapshot, no event, no record line
+//!   and no receipt export.
+
+const std = @import("std");
+const engine = @import("engine");
+const io = @import("io");
+const loop = @import("loop");
+const drivers = @import("drivers");
+const client_mod = @import("client");
+const support = @import("support");
+const recorder = @import("recorder");
+
+const api = engine.api;
+const sys = io.sys;
+const socket = io.socket;
+const json = io.json;
+const testing = std.testing;
+const gpa = testing.allocator;
+
+/// The reply to a call, from a `reply` message.
+fn callReply(msg: *const socket.Message) !api.Reply {
+    var body: api.ReplyBody = undefined;
+    try socket.decodeBody(.reply, msg, &body);
+    return switch (body) {
+        .call => |r| r,
+        .read => error.TestUnexpectedResult,
+    };
+}
+
+const Raw = struct {
+    fd: sys.Fd,
+    buf: *socket.FrameBuf,
+
+    fn open(data: []const u8) !Raw {
+        var pbuf: sys.PathBuf = undefined;
+        const p = try loop.datadir.socketPathOf(&pbuf, data);
+        const fd = try socket.connect(p);
+        socket.setTimeouts(fd, 5000);
+        return .{ .fd = fd, .buf = try gpa.create(socket.FrameBuf) };
+    }
+
+    fn close(self: *Raw) void {
+        sys.close(self.fd);
+        gpa.destroy(self.buf);
+    }
+
+    fn hello(self: *Raw) !void {
+        var h: api.Hello = .{ .versions = .{}, .role = .command };
+        try h.versions.append(1);
+        try socket.sendMessage(self.fd, self.buf, .hello, 0, 0, &h);
+        try testing.expectEqual(api.Kind.welcome, (try self.next()).?);
+    }
+
+    /// The kind of the next message, or null when the engine closed the connection.
+    fn next(self: *Raw) !?api.Kind {
+        var n: u64 = 0;
+        return switch (socket.readFrame(self.fd, self.buf, &n)) {
+            .message => |m| m.header.kind,
+            .closed, .bad => null,
+            .refuse => error.TestUnexpectedResult,
+        };
+    }
+
+    /// The error the engine sent before it closed, or null when it only closed.
+    fn errorThenClose(self: *Raw) !?api.ErrorCode {
+        var n: u64 = 0;
+        switch (socket.readFrame(self.fd, self.buf, &n)) {
+            .message => |m| {
+                try testing.expectEqual(api.Kind.error_msg, m.header.kind);
+                var e: api.ErrorMsg = undefined;
+                try socket.decodeBody(.error_msg, &m, &e);
+                try testing.expectEqual(@as(?api.Kind, null), try self.next());
+                return e.code;
+            },
+            .closed, .bad => return null,
+            .refuse => return error.TestUnexpectedResult,
+        }
+    }
+};
+
+fn refusedOne(e: *loop.Engine) bool {
+    return @atomicLoad(u64, &e.stats.refused_peers, .acquire) == 1;
+}
+
+test "a peer of another user is closed before one byte of it is read" {
+    var tmp = try support.TmpDir.make("auth-uid");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    // The engine's own check, with `getpeereid` or `SO_PEERCRED`, against a user this test is not.
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .peer_auth = .{ .expected_uid = sys.geteuid() +% 1 } });
+    var stopped = false;
+    defer if (!stopped) r.stop(gpa) catch {};
+
+    var raw = try Raw.open(tmp.path());
+    defer raw.close();
+    // The peer speaks first, a whole hello, before the engine looks at it. The engine may close
+    // the connection before the bytes are sent; that too is a refusal.
+    var h: api.Hello = .{ .versions = .{}, .role = .command };
+    try h.versions.append(1);
+    socket.sendMessage(raw.fd, raw.buf, .hello, 0, 0, &h) catch |err| switch (err) {
+        error.SendFailed => {},
+    };
+    try support.waitFor(5000, r.engine, refusedOne);
+    try testing.expectEqual(@as(?api.Kind, null), try raw.next());
+
+    stopped = true;
+    const e = r.engine;
+    const stats = e.stats;
+    const last_input = e.state().last_input;
+    try r.stop(gpa);
+    try testing.expectEqual(@as(u64, 1), stats.refused_peers);
+    try testing.expectEqual(@as(u64, 0), stats.accepted);
+    try testing.expectEqual(@as(u64, 0), stats.bytes_read);
+    try testing.expectEqual(@as(u64, 0), last_input);
+}
+
+test "a frame that claims another origin is refused, and a socket of computers refuses every call" {
+    var tmp = try support.TmpDir.make("auth-origin");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    {
+        const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
+        defer r.stop(gpa) catch {};
+        var raw = try Raw.open(tmp.path());
+        defer raw.close();
+        try raw.hello();
+        // Where a call comes from is not a field of the frame: bytes that would say so fall in
+        // the reserved part of the header, which must be zero.
+        const body = "";
+        var header: [api.header_size]u8 = undefined;
+        api.encodeHeader(.{ .version = 1, .kind = .register, .body_size = 0, .body_crc = api.crc32c(body), .session = 0, .number = 0 }, &header);
+        header[32] = @backingInt(api.CallerOrigin.computer);
+        try socket.sendAll(raw.fd, &header);
+        try testing.expectEqual(@as(?api.ErrorCode, .invalid_input), try raw.errorThenClose());
+        try testing.expectEqual(@as(u64, 0), r.engine.state().last_input);
+    }
+    {
+        // The same engine, its socket taken as one inside a computer: MVP refuses every way in,
+        // a hello, a register, a request, a read and a follow, before anything is read.
+        const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .origin = .computer });
+        defer r.stop(gpa) catch {};
+        const history = r.engine.state().history;
+        const before = r.engine.state().ring.last;
+        for (std.enums.values(api.Kind)) |kind| {
+            switch (kind) {
+                .hello, .register, .request, .read, .follow => {},
+                .welcome, .registered, .reply, .state, .events, .resync, .error_msg => continue,
+            }
+            var raw = try Raw.open(tmp.path());
+            defer raw.close();
+            const len: usize = switch (kind) {
+                .hello => blk: {
+                    var h: api.Hello = .{ .versions = .{}, .role = .command };
+                    try h.versions.append(1);
+                    break :blk (try api.encodeToBuffer(api.Hello, &h, raw.buf[api.header_size..])).len;
+                },
+                .request, .read => blk: {
+                    const req: api.Request = .{ .history = history, .call = .{ .engine = .snapshot } };
+                    break :blk (try api.encodeToBuffer(api.Request, &req, raw.buf[api.header_size..])).len;
+                },
+                .follow => blk: {
+                    const f: api.Follow = .{ .history = history, .after = @fromBackingInt(0) };
+                    break :blk (try api.encodeToBuffer(api.Follow, &f, raw.buf[api.header_size..])).len;
+                },
+                else => 0,
+            };
+            socket.sendRaw(raw.fd, raw.buf, kind, if (kind == .request) 1 else 0, if (kind == .request) 1 else 0, len) catch |err| switch (err) {
+                error.SendFailed => {},
+            };
+            try testing.expectEqual(@as(?api.ErrorCode, .not_allowed), try raw.errorThenClose());
+        }
+        try testing.expectEqual(before, r.engine.state().ring.last);
+        try testing.expectEqual(@as(u16, 0), r.engine.state().computers.len);
+        try testing.expectEqual(@as(u64, 0), r.engine.stats.bytes_read);
+    }
+}
+
+test "the client checks the engine's user before it sends a byte" {
+    var tmp = try support.TmpDir.make("auth-client");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
+    defer r.stop(gpa) catch {};
+    // A client told the engine runs as another user finds it does not, and sends it nothing.
+    try testing.expectError(error.Unauthenticated, client_mod.Client.open(gpa, tmp.path(), .{ .expected_uid = sys.geteuid() +% 1 }));
+    const cl = try client_mod.Client.open(gpa, tmp.path(), .{});
+    defer cl.close();
+    try testing.expectEqual(@as(u64, 1), try lastEvent(cl));
+}
+
+const Malformed = enum { bad_magic, bad_version, bad_crc, oversized, reserved_not_zero, unknown_kind, short_body };
+
+fn sendMalformed(raw: *Raw, which: Malformed) !void {
+    const body = "\x02\x01";
+    var header: [api.header_size]u8 = undefined;
+    api.encodeHeader(.{ .version = 1, .kind = .read, .body_size = body.len, .body_crc = api.crc32c(body), .session = 0, .number = 0 }, &header);
+    var send_body: []const u8 = body;
+    switch (which) {
+        .bad_magic => header[0] = 'X',
+        .bad_version => std.mem.writeInt(u16, header[4..6], 2, .little),
+        .bad_crc => header[12] ^= 0xff,
+        .oversized => std.mem.writeInt(u32, header[8..12], api.body_size_max + 1, .little),
+        .reserved_not_zero => header[63] = 1,
+        .unknown_kind => std.mem.writeInt(u16, header[6..8], 99, .little),
+        .short_body => send_body = body[0..1],
+    }
+    try socket.sendAll(raw.fd, &header);
+    socket.sendAll(raw.fd, send_body) catch {};
+    if (which == .short_body) _ = std.c.shutdown(raw.fd, std.c.SHUT.WR);
+}
+
+test "a malformed frame closes the connection and never reaches the core" {
+    var tmp = try support.TmpDir.make("auth-frames");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .io_timeout_ms = 500 });
+    defer r.stop(gpa) catch {};
+
+    var log_buf: sys.PathBuf = undefined;
+    const log_path = try tmp.sub(&log_buf, "engine/log");
+    for (std.enums.values(Malformed)) |which| {
+        for ([_]bool{ false, true }) |after_hello| {
+            var raw = try Raw.open(tmp.path());
+            defer raw.close();
+            if (after_hello) try raw.hello();
+            const before_input = r.engine.state().last_input;
+            const before_log = (try sys.stat(log_path)).size;
+            try sendMalformed(&raw, which);
+            const code = try raw.errorThenClose();
+            const expected: ?api.ErrorCode = switch (which) {
+                .bad_version => .version_unsupported,
+                .reserved_not_zero => .invalid_input,
+                .bad_magic, .bad_crc, .oversized, .unknown_kind, .short_body => null,
+            };
+            try testing.expectEqual(expected, code);
+            try testing.expectEqual(before_input, r.engine.state().last_input);
+            try testing.expectEqual(before_log, (try sys.stat(log_path)).size);
+        }
+    }
+
+    // A well-framed request whose body is not a call is refused by name and changes nothing.
+    var raw = try Raw.open(tmp.path());
+    defer raw.close();
+    try raw.hello();
+    try socket.sendRaw(raw.fd, raw.buf, .register, 0, 0, 0);
+    try testing.expectEqual(api.Kind.registered, (try raw.next()).?);
+    const before = r.engine.state().last_input;
+    @memcpy(raw.buf[api.header_size..][0..3], "\xff\xff\xff");
+    try socket.sendRaw(raw.fd, raw.buf, .request, 1, 1, 3);
+    var n: u64 = 0;
+    const got = socket.readFrame(raw.fd, raw.buf, &n);
+    try testing.expectEqual(api.Reply{ .refused = .invalid_input }, try callReply(&got.message));
+    try testing.expectEqual(before, r.engine.state().last_input);
+}
+
+const canary = "CANARY-7f3c9d2e41b8-silo-secret";
+
+fn expectNoCanary(text: []const u8) !void {
+    var b64: [std.base64.standard.Encoder.calcSize(canary.len)]u8 = undefined;
+    const enc = std.base64.standard.Encoder.encode(&b64, canary);
+    if (std.mem.indexOf(u8, text, canary) != null or std.mem.indexOf(u8, text, enc) != null) return error.CanaryFound;
+}
+
+fn expectNoCanaryInData(data: [:0]const u8) !void {
+    var found: sys.PathBuf = undefined;
+    if (try support.findInFiles(gpa, data, canary, &found)) |f| {
+        std.debug.print("the secret's value is in {s}\n", .{f});
+        return error.CanaryFound;
+    }
+}
+
+fn accepted(reply: api.Reply) !api.Accepted {
+    return switch (reply) {
+        .accepted => |a| a,
+        .refused => |code| {
+            std.debug.print("refused: {s}\n", .{@tagName(code)});
+            return error.TestUnexpectedResult;
+        },
+    };
+}
+
+test "a secret's value is in no file, snapshot, event, record line or export" {
+    var tmp = try support.TmpDir.make("auth-canary");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
+    var running = true;
+    defer if (running) r.stop(gpa) catch {};
+
+    const cl = try client_mod.Client.open(gpa, tmp.path(), .{});
+    defer cl.close();
+    const fl = try client_mod.Follower.open(gpa, tmp.path(), .{});
+    defer fl.close();
+
+    const main = (try accepted(try cl.call(&.{ .computers = .{ .setup = .{ .name = try api.Name.init("main"), .network_mode = .limited } } }))).computer.?;
+    try support.waitIdle(tmp.path());
+    var hosts: api.SecretHosts = .{};
+    try hosts.append(try api.Host.init("api.github.com"));
+    const secret = (try accepted(try cl.call(&.{ .secrets = .{ .add = .{
+        .name = try api.SecretName.init("github"),
+        .allowed_hosts = hosts,
+        .value = try api.SecretValue.init(canary),
+    } } }))).secret.?;
+    _ = try accepted(try cl.call(&.{ .secrets = .{ .attach = .{ .secret = secret, .computer = main, .env_var = try api.EnvVar.init("GITHUB_TOKEN") } } }));
+    try support.waitIdle(tmp.path());
+    // Short values, such as a digit or a word of the record's own, are taken out of text from
+    // outside and never out of a line's keys, numbers, words or hashes.
+    for ([_][2][]const u8{ .{ "digit", "1" }, .{ "word", "fact" } }) |sv| {
+        var h2: api.SecretHosts = .{};
+        try h2.append(try api.Host.init("pypi.org"));
+        _ = try accepted(try cl.call(&.{ .secrets = .{ .add = .{ .name = try api.SecretName.init(sv[0]), .allowed_hosts = h2, .value = try api.SecretValue.init(sv[1]) } } }));
+    }
+    // A program inside asks to open a link holding the canary: the URL enters the state with
+    // the secret's placeholder in its place.
+    try mock.observe(.{ .link_requested = .{ .computer = main, .url = try api.Url.init("https://example.com/cb?token=" ++ canary), .callback_port = null } });
+    try support.waitIdle(tmp.path());
+    const pending_links = try cl.readReply(&.{ .links = .{ .list_pending = .{ .after = null } } });
+    defer gpa.destroy(pending_links);
+    try testing.expectEqual(@as(u16, 1), pending_links.links_list_pending.rows.len);
+    try testing.expect(std.mem.indexOf(u8, pending_links.links_list_pending.rows.items[0].url.slice(), "silo-secret-") != null);
+    // A label holding the canary is refused before the core sees it, and takes no number of
+    // the session: the next call is carried out.
+    try testing.expectEqual(api.Reply{ .refused = .invalid_input }, try cl.call(&.{ .checkpoints = .{ .create = .{ .computer = main, .label = try api.Label.init("one " ++ canary) } } }));
+    _ = try accepted(try cl.call(&.{ .checkpoints = .{ .create = .{ .computer = main, .label = try api.Label.init("one") } } }));
+    try support.waitIdle(tmp.path());
+    const second = (try accepted(try cl.call(&.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } }))).checkpoint.?;
+    try support.waitIdle(tmp.path());
+    try testing.expectEqual(@as(usize, 3), r.engine.vault.count());
+
+    // Events, as the follower saw them, and the snapshot.
+    var events: std.ArrayList(u8) = .empty;
+    defer events.deinit(gpa);
+    var tries: u32 = 0;
+    while (@backingInt(fl.projection.seq) < r.engine.state().ring.last and tries < 200) : (tries += 1) {
+        switch (try fl.poll(50)) {
+            .events, .none, .resynced => {},
+        }
+        for (fl.applied.items) |*rec| {
+            const t = try json.alloc(gpa, api.EventRecord, rec);
+            defer gpa.free(t);
+            try events.appendSlice(gpa, t);
+        }
+    }
+    try testing.expectEqual(r.engine.state().ring.last, @backingInt(fl.projection.seq));
+    try expectNoCanary(events.items);
+    const snap = try json.alloc(gpa, client_mod.Projection, fl.projection);
+    defer gpa.free(snap);
+    try testing.expect(std.mem.indexOf(u8, snap, "\"github\"") != null);
+    try expectNoCanary(snap);
+
+    // The record and every export of its receipt.
+    const page = try cl.readReply(&.{ .record = .{ .query = .{ .computer = main, .since_ns = null, .until_ns = null, .kinds = null, .is = .all, .limit = null, .after_seq = null } } });
+    defer gpa.destroy(page);
+    const q = switch (page.*) {
+        .record_query => |*p| p.lines.slice(),
+        else => return error.TestUnexpectedResult,
+    };
+    try testing.expect(std.mem.indexOf(u8, q, "secret_attached") != null);
+    try expectNoCanary(q);
+    // Every line still reads as JSON, and the record checks out whole.
+    var lines = std.mem.splitScalar(u8, q, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, line, .{});
+        parsed.deinit();
+    }
+    const verified = try cl.readReply(&.{ .record = .{ .verify = .{ .computer = main } } });
+    defer gpa.destroy(verified);
+    try testing.expect(verified.record_verify.ok);
+    const eng_verify = try recorder.verify(gpa, r.engine.recording.engine_scope.dirZ(), 0);
+    try testing.expectEqual(recorder.Outcome.intact, eng_verify.outcome);
+    for ([_]api.ExportFormat{ .markdown, .jsonl }) |format| {
+        const got = try cl.read(&.{ .receipts = .{ .@"export" = .{ .receipt = @fromBackingInt(@backingInt(second)), .format = format, .include_record = true, .include_diffs = true, .dest_path = null } } });
+        defer got.deinit(gpa);
+        const out = switch (got) {
+            .bytes => |b| b,
+            .reply => return error.TestUnexpectedResult,
+        };
+        try testing.expect(out.len > 0);
+        try expectNoCanary(out);
+    }
+    // A bundle the engine writes, here inside the data directory, which is searched below.
+    // An export into the engine's own data is refused; one beside it is written.
+    var inside_buf: sys.PathBuf = undefined;
+    const inside = try tmp.sub(&inside_buf, "export");
+    const refused_export = try cl.readReply(&.{ .receipts = .{ .@"export" = .{ .receipt = @fromBackingInt(@backingInt(second)), .format = .bundle, .include_record = true, .include_diffs = true, .dest_path = try api.Path.init(inside) } } });
+    defer gpa.destroy(refused_export);
+    try testing.expectEqual(api.ErrorCode.not_allowed, refused_export.refused);
+    var out_dir = try support.TmpDir.make("auth-canary-out");
+    defer out_dir.remove();
+    var dest_buf: sys.PathBuf = undefined;
+    const dest = try out_dir.sub(&dest_buf, "export");
+    const written = try cl.readReply(&.{ .receipts = .{ .@"export" = .{ .receipt = @fromBackingInt(@backingInt(second)), .format = .bundle, .include_record = true, .include_diffs = true, .dest_path = try api.Path.init(dest) } } });
+    defer gpa.destroy(written);
+    switch (written.*) {
+        .receipts_export => |e| try testing.expectEqualStrings(dest, e.written.slice()),
+        else => return error.TestUnexpectedResult,
+    }
+
+    // Every file of the data directory and of the export, while the engine runs and after a
+    // clean stop.
+    try expectNoCanaryInData(out_dir.path());
+    try expectNoCanaryInData(tmp.path());
+    running = false;
+    try r.stop(gpa);
+    try expectNoCanaryInData(tmp.path());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Random peers against a model
+// ---------------------------------------------------------------------------------------------
+
+/// While false, the engine refuses every peer, before its own check of the user.
+var admit_peers: std.atomic.Value(bool) = .init(true);
+
+/// The engine's last event, as it answers.
+fn lastEvent(cl: *client_mod.Client) !u64 {
+    const r = try cl.readReply(&.{ .engine = .status });
+    defer gpa.destroy(r);
+    return switch (r.*) {
+        .engine_status => |s| @backingInt(s.event_seq),
+        else => error.TestUnexpectedResult,
+    };
+}
+
+/// Reads the engine's answer to a frame: a reply, after which the connection stays open, or an
+/// error and a close, or a close.
+fn drain(raw: *Raw) !void {
+    while (try raw.next()) |kind| switch (kind) {
+        .registered, .reply, .state => return,
+        .error_msg, .welcome => {},
+        .hello, .register, .request, .read, .follow, .events, .resync => return error.TestUnexpectedResult,
+    };
+}
+
+test "random peers and frames: only an authenticated, well-formed call changes the state" {
+    var tmp = try support.TmpDir.make("auth-model");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    admit_peers.store(true, .release);
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .peer_auth = .{ .test_gate = &admit_peers }, .io_timeout_ms = 200, .clock_interval_ms = 3_600_000 });
+    defer r.stop(gpa) catch {};
+    const cl = try client_mod.Client.open(gpa, tmp.path(), .{});
+    defer cl.close();
+
+    var prng: std.Random.DefaultPrng = .init(testing.random_seed);
+    const rng = prng.random();
+    // The model: how many events the engine has put out. Each session opened puts out one, and
+    // the client's own register is the first.
+    var expected: u64 = 1;
+    var i: usize = 0;
+    while (i < 80) : (i += 1) {
+        switch (rng.uintLessThan(u8, 4)) {
+            // An honest peer opens a session.
+            0 => {
+                var raw = try Raw.open(tmp.path());
+                defer raw.close();
+                try raw.hello();
+                try socket.sendRaw(raw.fd, raw.buf, .register, 0, 0, 0);
+                try testing.expectEqual(api.Kind.registered, (try raw.next()).?);
+                expected += 1;
+            },
+            // A peer of another user sends the same.
+            1 => {
+                admit_peers.store(false, .release);
+                defer admit_peers.store(true, .release);
+                var raw = try Raw.open(tmp.path());
+                defer raw.close();
+                var h: api.Hello = .{ .versions = .{}, .role = .command };
+                try h.versions.append(1);
+                socket.sendMessage(raw.fd, raw.buf, .hello, 0, 0, &h) catch |err| switch (err) {
+                    error.SendFailed => {},
+                };
+                try testing.expectEqual(@as(?api.Kind, null), try raw.next());
+            },
+            // An honest peer's register with one byte of its header changed.
+            2 => {
+                var raw = try Raw.open(tmp.path());
+                defer raw.close();
+                try raw.hello();
+                var header: [api.header_size]u8 = undefined;
+                api.encodeHeader(.{ .version = 1, .kind = .register, .body_size = 0, .body_crc = api.crc32c(""), .session = 0, .number = 0 }, &header);
+                header[rng.uintLessThan(usize, header.len)] ^= @as(u8, 1) << rng.int(u3);
+                try socket.sendAll(raw.fd, &header);
+                try drain(&raw);
+            },
+            // Bytes that are no frame at all.
+            else => {
+                var raw = try Raw.open(tmp.path());
+                defer raw.close();
+                if (rng.boolean()) try raw.hello();
+                var junk: [200]u8 = undefined;
+                rng.bytes(&junk);
+                socket.sendAll(raw.fd, junk[0 .. 1 + rng.uintLessThan(usize, junk.len)]) catch |err| switch (err) {
+                    error.SendFailed => {},
+                };
+                _ = std.c.shutdown(raw.fd, std.c.SHUT.WR);
+                drain(&raw) catch |err| switch (err) {
+                    // Random bytes can read as a message only the engine sends; the engine
+                    // closes on it all the same.
+                    error.TestUnexpectedResult => {},
+                };
+            },
+        }
+        try testing.expectEqual(expected, try lastEvent(cl));
+    }
+}

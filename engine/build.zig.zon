@@ -10,5 +10,7 @@
         "src",
         "check",
         "sim",
+        "include",
+        "test",
     },
 }

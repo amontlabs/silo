@@ -13,6 +13,9 @@
     "kind": "safety",
     "check": [
       "test"
+    ],
+    "at": [
+      "engine/test/record_version_test.zig"
     ]
   }
 ]

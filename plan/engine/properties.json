@@ -6,6 +6,9 @@
     "check": [
       "types",
       "test"
+    ],
+    "at": [
+      "engine/check/source_check.zig"
     ]
   },
   {
@@ -14,6 +17,9 @@
     "kind": "safety",
     "check": [
       "simulator"
+    ],
+    "at": [
+      "engine/sim/sim.zig"
     ]
   },
   {
@@ -22,6 +28,9 @@
     "kind": "safety",
     "check": [
       "simulator"
+    ],
+    "at": [
+      "engine/sim/sim.zig"
     ]
   },
   {
@@ -30,6 +39,9 @@
     "kind": "safety",
     "check": [
       "hostile test"
+    ],
+    "at": [
+      "engine/test/auth_hostile.zig"
     ]
   }
 ]

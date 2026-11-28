@@ -1,0 +1,545 @@
+//! Receipts (`mvp-api`): what happened in a computer between two of its checkpoints, built from
+//! its record and written as Markdown, as JSON lines, or as a bundle of three files. The app's
+//! copy and export buttons and `silo receipts export` all come through here, so they produce the
+//! same bytes for the same record.
+//!
+//! A receipt keeps the facts, which the engine saw from outside the computer, apart from the
+//! reports, which a program inside said about itself: an agent's summary is a report, marked
+//! unverified, and never merged into the facts. The root of the `receipts` module.
+
+const std = @import("std");
+const io = @import("io");
+
+const json = io.json;
+const Value = std.json.Value;
+
+pub const format_version: u16 = 1;
+
+pub const Format = enum { markdown, jsonl, bundle };
+
+/// One line of the record, read.
+pub const Line = struct {
+    raw: []const u8,
+    seq: u64,
+    time: []const u8,
+    is_fact: bool,
+    kind: []const u8,
+    object: std.json.ObjectMap,
+};
+
+pub const ParseError = error{ Damaged, OutOfMemory };
+
+/// Reads stored lines, one per line of `text`. Everything points into `text` or `arena`.
+pub fn parseLines(arena: std.mem.Allocator, text: []const u8) ParseError![]Line {
+    var out: std.ArrayList(Line) = .empty;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |raw| {
+        if (raw.len == 0) continue;
+        const v = std.json.parseFromSliceLeaky(Value, arena, raw, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.Damaged,
+        };
+        const obj = switch (v) {
+            .object => |o| o,
+            else => return error.Damaged,
+        };
+        const seq = intField(obj, "seq") orelse return error.Damaged;
+        try out.append(arena, .{
+            .raw = raw,
+            .seq = seq,
+            .time = strField(obj, "time") orelse return error.Damaged,
+            .is_fact = std.mem.eql(u8, strField(obj, "is") orelse return error.Damaged, "fact"),
+            .kind = strField(obj, "kind") orelse return error.Damaged,
+            .object = obj,
+        });
+    }
+    return out.toOwnedSlice(arena);
+}
+
+pub fn strField(obj: std.json.ObjectMap, name: []const u8) ?[]const u8 {
+    const v = obj.get(name) orelse return null;
+    return switch (v) {
+        .string => |s| s,
+        else => null,
+    };
+}
+
+pub fn intField(obj: std.json.ObjectMap, name: []const u8) ?u64 {
+    const v = obj.get(name) orelse return null;
+    return switch (v) {
+        .integer => |i| std.math.cast(u64, i),
+        else => null,
+    };
+}
+
+/// A checkpoint as the record saw it taken.
+pub const Mark = struct {
+    checkpoint: u64,
+    /// The position of its line among the lines read.
+    index: usize,
+    time: []const u8,
+};
+
+/// The checkpoints the record of one computer shows, oldest first.
+pub fn marks(arena: std.mem.Allocator, lines: []const Line) error{OutOfMemory}![]Mark {
+    var out: std.ArrayList(Mark) = .empty;
+    for (lines, 0..) |*l, i| {
+        if (!l.is_fact or !std.mem.eql(u8, l.kind, "computer_checkpoint")) continue;
+        const cp = intField(l.object, "checkpoint") orelse continue;
+        try out.append(arena, .{ .checkpoint = cp, .index = i, .time = l.time });
+    }
+    return out.toOwnedSlice(arena);
+}
+
+pub const Receipt = struct {
+    /// A receipt is named by the checkpoint that ends it.
+    id: u64,
+    computer: []const u8,
+    from_checkpoint: ?u64,
+    to_checkpoint: u64,
+    from_time: ?[]const u8,
+    to_time: []const u8,
+    /// The lines after `from_checkpoint`, up to and with `to_checkpoint`.
+    lines: []const Line,
+};
+
+pub const BoundsError = error{ UnknownCheckpoint, UnknownReceipt };
+
+/// The receipt that ends at `to`, starting at the checkpoint before it.
+pub fn receiptEndingAt(computer: []const u8, lines: []const Line, all: []const Mark, to: u64) BoundsError!Receipt {
+    for (all, 0..) |m, i| {
+        if (m.checkpoint != to) continue;
+        const from: ?Mark = if (i == 0) null else all[i - 1];
+        return .{
+            .id = to,
+            .computer = computer,
+            .from_checkpoint = if (from) |f| f.checkpoint else null,
+            .to_checkpoint = to,
+            .from_time = if (from) |f| f.time else null,
+            .to_time = m.time,
+            .lines = lines[if (from) |f| f.index + 1 else 0 .. m.index + 1],
+        };
+    }
+    return error.UnknownReceipt;
+}
+
+/// The receipt between two checkpoints of one computer.
+pub fn receiptBetween(computer: []const u8, lines: []const Line, all: []const Mark, from: u64, to: u64) BoundsError!Receipt {
+    var from_mark: ?Mark = null;
+    var to_mark: ?Mark = null;
+    for (all) |m| {
+        if (m.checkpoint == from) from_mark = m;
+        if (m.checkpoint == to) to_mark = m;
+    }
+    const f = from_mark orelse return error.UnknownCheckpoint;
+    const t = to_mark orelse return error.UnknownCheckpoint;
+    if (t.index < f.index) return error.UnknownCheckpoint;
+    return .{
+        .id = to,
+        .computer = computer,
+        .from_checkpoint = from,
+        .to_checkpoint = to,
+        .from_time = f.time,
+        .to_time = t.time,
+        .lines = lines[f.index + 1 .. t.index + 1],
+    };
+}
+
+/// Where a fact goes in a receipt.
+const Section = enum { model_calls, tool_calls, file_diffs, hosts, gaps, engine };
+
+fn sectionOf(kind: []const u8) Section {
+    if (std.mem.eql(u8, kind, "model_call")) return .model_calls;
+    if (std.mem.eql(u8, kind, "tool_call")) return .tool_calls;
+    if (std.mem.eql(u8, kind, "file_change")) return .file_diffs;
+    if (std.mem.eql(u8, kind, "host_reached")) return .hosts;
+    if (std.mem.eql(u8, kind, "gap")) return .gaps;
+    return .engine;
+}
+
+const HostTotal = struct { host: []const u8, bytes_out: u64, bytes_in: u64 };
+
+fn hostTotals(arena: std.mem.Allocator, r: *const Receipt) error{OutOfMemory}![]HostTotal {
+    var out: std.ArrayList(HostTotal) = .empty;
+    for (r.lines) |*l| {
+        if (!l.is_fact or sectionOf(l.kind) != .hosts) continue;
+        const host = strField(l.object, "host") orelse continue;
+        const bo = intField(l.object, "bytes_out") orelse 0;
+        const bi = intField(l.object, "bytes_in") orelse 0;
+        for (out.items) |*t| {
+            if (std.mem.eql(u8, t.host, host)) {
+                t.bytes_out +|= bo;
+                t.bytes_in +|= bi;
+                break;
+            }
+        } else try out.append(arena, .{ .host = host, .bytes_out = bo, .bytes_in = bi });
+    }
+    return out.toOwnedSlice(arena);
+}
+
+/// The agent's own summary: the last report of kind `agent_summary`, if any.
+pub fn agentSummary(r: *const Receipt) ?[]const u8 {
+    var found: ?[]const u8 = null;
+    for (r.lines) |*l| {
+        if (l.is_fact or !std.mem.eql(u8, l.kind, "agent_summary")) continue;
+        found = strField(l.object, "text") orelse found;
+    }
+    return found;
+}
+
+fn writeRawLine(jw: *json.Stringify, raw: []const u8) json.Error!void {
+    try jw.beginWriteRaw();
+    try jw.writer.writeAll(raw);
+    jw.endWriteRaw();
+}
+
+fn writeSection(jw: *json.Stringify, r: *const Receipt, section: Section) json.Error!void {
+    try jw.beginArray();
+    for (r.lines) |*l| {
+        if (l.is_fact and sectionOf(l.kind) == section) try writeRawLine(jw, l.raw);
+    }
+    try jw.endArray();
+}
+
+/// The receipt as one JSON object.
+pub fn writeReceiptJson(arena: std.mem.Allocator, jw: *json.Stringify, r: *const Receipt) (json.Error || error{OutOfMemory})!void {
+    try jw.beginObject();
+    try jw.objectField("v");
+    try jw.write(format_version);
+    try jw.objectField("kind");
+    try jw.write("receipt");
+    try jw.objectField("receipt");
+    try jw.write(r.id);
+    try jw.objectField("computer");
+    try jw.write(r.computer);
+    try jw.objectField("from_checkpoint");
+    try jw.write(r.from_checkpoint);
+    try jw.objectField("to_checkpoint");
+    try jw.write(r.to_checkpoint);
+    try jw.objectField("from_time");
+    try jw.write(r.from_time);
+    try jw.objectField("to_time");
+    try jw.write(r.to_time);
+    try jw.objectField("facts");
+    try jw.beginObject();
+    inline for (.{ .model_calls, .tool_calls, .file_diffs, .gaps, .engine }) |s| {
+        try jw.objectField(@tagName(s));
+        try writeSection(jw, r, s);
+    }
+    try jw.objectField("hosts");
+    try jw.beginArray();
+    for (try hostTotals(arena, r)) |t| {
+        try jw.beginObject();
+        try jw.objectField("host");
+        try jw.write(t.host);
+        try jw.objectField("bytes_out");
+        try jw.write(t.bytes_out);
+        try jw.objectField("bytes_in");
+        try jw.write(t.bytes_in);
+        try jw.endObject();
+    }
+    try jw.endArray();
+    try jw.endObject();
+    try jw.objectField("reports");
+    try jw.beginArray();
+    for (r.lines) |*l| {
+        if (!l.is_fact and !std.mem.eql(u8, l.kind, "agent_summary")) try writeRawLine(jw, l.raw);
+    }
+    try jw.endArray();
+    try jw.objectField("agent_summary");
+    if (agentSummary(r)) |text| {
+        try jw.beginObject();
+        try jw.objectField("unverified");
+        try jw.write(true);
+        try jw.objectField("text");
+        try jw.write(text);
+        try jw.endObject();
+    } else try jw.write(null);
+    try jw.endObject();
+}
+
+/// `receipts.list`: every receipt the record of one computer shows, oldest first, whose end
+/// falls in `[since, until)`.
+pub fn writeList(jw: *json.Stringify, computer: []const u8, all: []const Mark, since_ns: ?i64, until_ns: ?i64) json.Error!void {
+    try jw.beginObject();
+    try jw.objectField("v");
+    try jw.write(format_version);
+    try jw.objectField("receipts");
+    try jw.beginArray();
+    for (all, 0..) |m, i| {
+        const t = json.parseRfc3339(m.time) orelse continue;
+        if (since_ns) |s| if (t < s) continue;
+        if (until_ns) |u| if (t >= u) continue;
+        try jw.beginObject();
+        try jw.objectField("receipt");
+        try jw.write(m.checkpoint);
+        try jw.objectField("computer");
+        try jw.write(computer);
+        try jw.objectField("from_checkpoint");
+        try jw.write(if (i == 0) null else all[i - 1].checkpoint);
+        try jw.objectField("to_checkpoint");
+        try jw.write(m.checkpoint);
+        try jw.objectField("from_time");
+        try jw.write(if (i == 0) null else all[i - 1].time);
+        try jw.objectField("to_time");
+        try jw.write(m.time);
+        try jw.endObject();
+    }
+    try jw.endArray();
+    try jw.endObject();
+}
+
+/// A fact's own fields, without those every line carries, as one JSON object.
+pub fn factText(arena: std.mem.Allocator, l: *const Line) error{OutOfMemory}![]const u8 {
+    var aw: std.Io.Writer.Allocating = .init(arena);
+    const v: Value = .{ .object = try ownFields(arena, l) };
+    std.json.Stringify.value(v, .{}, &aw.writer) catch return error.OutOfMemory;
+    return aw.written();
+}
+
+fn ownFields(arena: std.mem.Allocator, l: *const Line) error{OutOfMemory}!std.json.ObjectMap {
+    var rest: std.json.ObjectMap = .empty;
+    var it = l.object.iterator();
+    while (it.next()) |e| {
+        const k = e.key_ptr.*;
+        const common = [_][]const u8{ "v", "seq", "prev", "time", "computer", "source", "is", "kind" };
+        for (common) |c| {
+            if (std.mem.eql(u8, k, c)) break;
+        } else try rest.put(arena, k, e.value_ptr.*);
+    }
+    return rest;
+}
+
+fn writeFactMd(w: *std.Io.Writer, arena: std.mem.Allocator, l: *const Line) (std.Io.Writer.Error || error{OutOfMemory})!void {
+    var rest: std.json.ObjectMap = .empty;
+    var it = l.object.iterator();
+    while (it.next()) |e| {
+        const k = e.key_ptr.*;
+        const common = [_][]const u8{ "v", "seq", "prev", "time", "computer", "source", "is", "kind" };
+        for (common) |c| {
+            if (std.mem.eql(u8, k, c)) break;
+        } else try rest.put(arena, k, e.value_ptr.*);
+    }
+    try w.print("- {s} `{s}` ", .{ l.time, l.kind });
+    const v: Value = .{ .object = rest };
+    try std.json.Stringify.value(v, .{}, w);
+    try w.writeAll("\n");
+}
+
+fn writeMdSection(w: *std.Io.Writer, arena: std.mem.Allocator, r: *const Receipt, title: []const u8, section: Section) (std.Io.Writer.Error || error{OutOfMemory})!void {
+    try w.print("\n### {s}\n\n", .{title});
+    var any = false;
+    for (r.lines) |*l| {
+        if (!l.is_fact or sectionOf(l.kind) != section) continue;
+        try writeFactMd(w, arena, l);
+        any = true;
+    }
+    if (!any) try w.writeAll("None.\n");
+}
+
+/// The receipt as Markdown.
+pub fn writeMarkdown(w: *std.Io.Writer, arena: std.mem.Allocator, r: *const Receipt, include_record: bool, include_diffs: bool) (std.Io.Writer.Error || error{OutOfMemory})!void {
+    try w.print("# Receipt {d}\n\n", .{r.id});
+    try w.print("- Format: v{d}\n", .{format_version});
+    try w.print("- Computer: {s}\n", .{r.computer});
+    if (r.from_checkpoint) |f| {
+        try w.print("- From checkpoint {d}, {s}\n", .{ f, r.from_time.? });
+    } else {
+        try w.writeAll("- From the start of the record\n");
+    }
+    try w.print("- To checkpoint {d}, {s}\n", .{ r.to_checkpoint, r.to_time });
+
+    try w.writeAll("\n## Facts\n\nSeen by Silo from outside the computer.\n");
+    try writeMdSection(w, arena, r, "Model calls", .model_calls);
+    try writeMdSection(w, arena, r, "Tool calls", .tool_calls);
+    try writeMdSection(w, arena, r, "File changes", .file_diffs);
+    try w.writeAll("\n### Hosts\n\n");
+    const totals = try hostTotals(arena, r);
+    if (totals.len == 0) {
+        try w.writeAll("None.\n");
+    } else {
+        try w.writeAll("| Host | Bytes out | Bytes in |\n| --- | --- | --- |\n");
+        for (totals) |t| try w.print("| {s} | {d} | {d} |\n", .{ t.host, t.bytes_out, t.bytes_in });
+    }
+    try writeMdSection(w, arena, r, "Gaps in the record", .gaps);
+    try writeMdSection(w, arena, r, "Changes made by Silo", .engine);
+
+    try w.writeAll("\n## Reports (unverified)\n\nWhat programs inside the computer said about themselves. Silo has not checked them.\n\n");
+    var any = false;
+    for (r.lines) |*l| {
+        if (l.is_fact or std.mem.eql(u8, l.kind, "agent_summary")) continue;
+        try writeFactMd(w, arena, l);
+        any = true;
+    }
+    if (!any) try w.writeAll("None.\n");
+    try w.writeAll("\n### Agent summary (unverified)\n\n");
+    if (agentSummary(r)) |text| {
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        while (lines.next()) |t| try w.print("> {s}\n", .{t});
+    } else try w.writeAll("None.\n");
+
+    if (include_diffs) {
+        try w.writeAll("\n## Diffs\n\n```json\n");
+        try writeDiffsJson(w, r);
+        try w.writeAll("\n```\n");
+    }
+    if (include_record) {
+        try w.writeAll("\n## Record\n\n```jsonl\n");
+        for (r.lines) |*l| try w.print("{s}\n", .{l.raw});
+        try w.writeAll("```\n");
+    }
+}
+
+fn writeDiffsJson(w: *std.Io.Writer, r: *const Receipt) std.Io.Writer.Error!void {
+    var jw: json.Stringify = .{ .writer = w };
+    try writeSection(&jw, r, .file_diffs);
+}
+
+/// The receipt as JSON lines: the receipt, then with `include_record` each line of its record,
+/// then with `include_diffs` its file changes.
+pub fn writeJsonl(w: *std.Io.Writer, arena: std.mem.Allocator, r: *const Receipt, include_record: bool, include_diffs: bool) (std.Io.Writer.Error || error{OutOfMemory})!void {
+    var jw: json.Stringify = .{ .writer = w };
+    try writeReceiptJson(arena, &jw, r);
+    try w.writeAll("\n");
+    if (include_record) {
+        for (r.lines) |*l| try w.print("{s}\n", .{l.raw});
+    }
+    if (include_diffs) {
+        var dj: json.Stringify = .{ .writer = w };
+        try dj.beginObject();
+        try dj.objectField("v");
+        try dj.write(format_version);
+        try dj.objectField("kind");
+        try dj.write("diffs");
+        try dj.objectField("diffs");
+        try writeSection(&dj, r, .file_diffs);
+        try dj.endObject();
+        try w.writeAll("\n");
+    }
+}
+
+pub const Bundle = struct {
+    receipt_md: []u8,
+    /// With `include_record`.
+    record_jsonl: ?[]u8,
+    /// With `include_diffs`.
+    diffs_json: ?[]u8,
+};
+
+/// The files of a bundle: `receipt.md`, then `record.jsonl` with `include_record` and
+/// `diffs.json` with `include_diffs`.
+pub fn bundle(arena: std.mem.Allocator, r: *const Receipt, include_record: bool, include_diffs: bool) error{OutOfMemory}!Bundle {
+    var md: std.Io.Writer.Allocating = .init(arena);
+    writeMarkdown(&md.writer, arena, r, false, false) catch |err| switch (err) {
+        error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
+    };
+    var out: Bundle = .{ .receipt_md = md.written(), .record_jsonl = null, .diffs_json = null };
+    if (include_record) {
+        var rec: std.Io.Writer.Allocating = .init(arena);
+        for (r.lines) |*l| rec.writer.print("{s}\n", .{l.raw}) catch return error.OutOfMemory;
+        out.record_jsonl = rec.written();
+    }
+    if (include_diffs) {
+        var diffs: std.Io.Writer.Allocating = .init(arena);
+        writeDiffsObject(&diffs.writer, r) catch return error.OutOfMemory;
+        diffs.writer.writeAll("\n") catch return error.OutOfMemory;
+        out.diffs_json = diffs.written();
+    }
+    return out;
+}
+
+/// `{"v":1,"diffs":[...]}`: the file changes of a receipt, with the version of their form.
+fn writeDiffsObject(w: *std.Io.Writer, r: *const Receipt) std.Io.Writer.Error!void {
+    var jw: json.Stringify = .{ .writer = w };
+    try jw.beginObject();
+    try jw.objectField("v");
+    try jw.write(format_version);
+    try jw.objectField("diffs");
+    try writeSection(&jw, r, .file_diffs);
+    try jw.endObject();
+}
+
+/// The fields whose text comes from outside the engine: a caller, a program inside a computer,
+/// or a host. Every other string value of a line is a word of the engine (a state, a role, a
+/// kind), never text that can hold a secret's value.
+const outside_text_fields = [_][]const u8{ "name", "label", "url", "host", "env_var", "text", "summary", "path", "title", "model", "tool", "command" };
+
+fn isOutsideText(key: []const u8) bool {
+    for (outside_text_fields) |f| {
+        if (std.mem.eql(u8, key, f)) return true;
+    }
+    return false;
+}
+
+/// Whether the text a line took from outside holds text `holds` finds: the string values of the
+/// fields in `outside_text_fields`, at any depth. The engine's own words, and the fields every
+/// line carries, are never looked at, so a short value such as `fact` or `1` never refuses a
+/// clean receipt.
+pub fn anyString(lines: []const Line, ctx: anytype, comptime holds: fn (@TypeOf(ctx), []const u8) bool) bool {
+    for (lines) |*l| {
+        if (objectHolds(l.object, ctx, holds, 0)) return true;
+    }
+    return false;
+}
+
+fn objectHolds(o: std.json.ObjectMap, ctx: anytype, comptime holds: fn (@TypeOf(ctx), []const u8) bool, depth: usize) bool {
+    // Lines the engine wrote are shallow; a deeper one is refused rather than read further.
+    if (depth > 32) return true;
+    var it = o.iterator();
+    while (it.next()) |e| {
+        if (valueHolds(e.value_ptr.*, isOutsideText(e.key_ptr.*), ctx, holds, depth + 1)) return true;
+    }
+    return false;
+}
+
+fn valueHolds(v: Value, outside: bool, ctx: anytype, comptime holds: fn (@TypeOf(ctx), []const u8) bool, depth: usize) bool {
+    if (depth > 32) return true;
+    return switch (v) {
+        .string, .number_string => |s| outside and holds(ctx, s),
+        .array => |a| for (a.items) |item| {
+            if (valueHolds(item, outside, ctx, holds, depth + 1)) break true;
+        } else false,
+        .object => |o| objectHolds(o, ctx, holds, depth + 1),
+        .null, .bool, .integer, .float => false,
+    };
+}
+
+/// Renders a receipt as `format` into memory from `arena`. A bundle is rendered by `bundle`.
+pub fn render(arena: std.mem.Allocator, r: *const Receipt, format: Format, include_record: bool, include_diffs: bool) error{OutOfMemory}![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(arena);
+    switch (format) {
+        .markdown => writeMarkdown(&aw.writer, arena, r, include_record, include_diffs) catch |err| switch (err) {
+            error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
+        },
+        .jsonl, .bundle => writeJsonl(&aw.writer, arena, r, include_record, include_diffs) catch |err| switch (err) {
+            error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
+        },
+    }
+    return aw.written();
+}
+
+test "a receipt keeps facts apart from the agent's summary" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const text =
+        \\{"v":1,"seq":1,"prev":"00","time":"2026-11-28T10:00:00.000000000Z","computer":"c1","source":{"engine_event":3},"is":"fact","kind":"computer_checkpoint","computer_id":1,"checkpoint":1}
+        \\{"v":1,"seq":2,"prev":"00","time":"2026-11-28T10:01:00.000000000Z","computer":"c1","source":{"outside":"boundary"},"is":"fact","kind":"host_reached","host":"pypi.org","bytes_out":10,"bytes_in":2000}
+        \\{"v":1,"seq":3,"prev":"00","time":"2026-11-28T10:02:00.000000000Z","computer":"c1","source":{"outside":"probe"},"is":"report","kind":"agent_summary","text":"I fixed the tests."}
+        \\{"v":1,"seq":4,"prev":"00","time":"2026-11-28T10:03:00.000000000Z","computer":"c1","source":{"engine_event":9},"is":"fact","kind":"computer_checkpoint","computer_id":1,"checkpoint":2}
+        \\
+    ;
+    const lines = try parseLines(arena, text);
+    const all = try marks(arena, lines);
+    try std.testing.expectEqual(@as(usize, 2), all.len);
+    const r = try receiptEndingAt("c1", lines, all, 2);
+    try std.testing.expectEqual(@as(?u64, 1), r.from_checkpoint);
+    const md = try render(arena, &r, .markdown, false, false);
+    try std.testing.expect(std.mem.indexOf(u8, md, "| pypi.org | 10 | 2000 |") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "### Agent summary (unverified)\n\n> I fixed the tests.") != null);
+    const jl = try render(arena, &r, .jsonl, true, true);
+    try std.testing.expect(std.mem.indexOf(u8, jl, "\"agent_summary\":{\"unverified\":true,\"text\":\"I fixed the tests.\"}") != null);
+    try std.testing.expect(std.mem.startsWith(u8, jl, "{\"v\":1,\"kind\":\"receipt\""));
+    // The same record gives the same bytes.
+    try std.testing.expectEqualStrings(md, try render(arena, &r, .markdown, false, false));
+}

@@ -22,5 +22,6 @@
     "why": "Every feature of Silo talks to the engine through this core and client."
   },
   "verdict": "take",
-  "started": "2026-11-28"
+  "started": "2026-11-28",
+  "built": "2026-11-28"
 }

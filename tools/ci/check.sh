@@ -37,7 +37,7 @@ zig_engine() {
     echo "zig $ZIG_VERSION is required, found: $version" >&2
     return 1
   fi
-  (cd "$ENGINE" && "$zig" build check-source && "$zig" build test && "$zig" build sim)
+  (cd "$ENGINE" && cc -std=c11 -Wall -Wextra -Werror -fsyntax-only include/silo_client.h && "$zig" build && "$zig" build check-source && "$zig" build test && "$zig" build sim)
 }
 
 engine() { step engine zig_engine; }
