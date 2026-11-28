@@ -6,5 +6,13 @@
     "check": [
       "live check"
     ]
+  },
+  {
+    "id": "old-records-stay-readable",
+    "says": "A newer Silo reads the record written by any older version, and never rewrites it.",
+    "kind": "safety",
+    "check": [
+      "test"
+    ]
   }
 ]
