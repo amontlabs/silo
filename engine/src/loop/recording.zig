@@ -192,7 +192,7 @@ pub const Recording = struct {
                     .computer_checkpoint => |e| {
                         const kind: ?api.OperationKind = if (f.finished) |o| o.kind else null;
                         try jw.objectField("taken");
-                        try jw.write(if (kind) |k| k == api.OperationKind.create_checkpoint else false);
+                        try jw.write(if (kind) |k| takes(k) else false);
                         try jw.objectField("label");
                         if (f.labels.get(@backingInt(e.checkpoint))) |*l| try jw.write(l.slice()) else try jw.write(null);
                     },
@@ -245,6 +245,15 @@ pub const Recording = struct {
         };
     }
 };
+
+/// Whether an operation of this kind takes a checkpoint, rather than going back to one.
+fn takes(kind: api.OperationKind) bool {
+    return switch (kind) {
+        .create_checkpoint => true,
+        .setup, .start, .stop, .pause, .@"resume", .drop, .set_mode, .allow_host, .revoke_host => false,
+        .attach_secret, .detach_secret, .delete_secret, .restore_checkpoint, .fork, .open_link, .open_port, .close_port => false,
+    };
+}
 
 /// The id of the computer whose scope directory is `name` (`c<id>`), or null.
 pub fn computerOfScope(name: []const u8) ?u64 {

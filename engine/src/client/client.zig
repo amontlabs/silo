@@ -91,12 +91,11 @@ const Conn = struct {
                 .error_msg => {
                     var e: api.ErrorMsg = undefined;
                     socket.decodeBody(.error_msg, &msg, &e) catch return error.ProtocolViolation;
-                    return switch (e.code) {
-                        .version_unsupported => error.VersionUnsupported,
-                        else => error.ProtocolViolation,
-                    };
+                    // Only a version the engine does not speak is refused before the welcome.
+                    if (std.meta.eql(e.code, api.ErrorCode.version_unsupported)) return error.VersionUnsupported;
+                    return error.ProtocolViolation;
                 },
-                else => return error.ProtocolViolation,
+                .hello, .register, .registered, .request, .reply, .read, .state, .follow, .events, .resync => return error.ProtocolViolation,
             },
             .closed, .bad => return error.EngineUnreachable,
             .refuse => return error.ProtocolViolation,
@@ -232,7 +231,7 @@ pub const Client = struct {
                         socket.decodeBody(.reply, &msg, &r) catch return error.ProtocolViolation;
                         return r;
                     },
-                    else => return error.ProtocolViolation,
+                    .hello, .welcome, .register, .registered, .request, .read, .state, .follow, .events, .resync, .error_msg => return error.ProtocolViolation,
                 },
                 .closed, .bad => {
                     self.conn.close();
@@ -347,7 +346,7 @@ fn readOn(gpa: std.mem.Allocator, conn: *Conn, c: *const api.Call) Error!Result(
                     index += 1;
                     if (index == expected) return .{ .ok = try out.toOwnedSlice(gpa) };
                 },
-                else => return error.ProtocolViolation,
+                .hello, .welcome, .register, .registered, .request, .read, .follow, .events, .resync, .error_msg => return error.ProtocolViolation,
             },
             .closed, .bad => return error.EngineUnreachable,
             .refuse => return error.ProtocolViolation,
@@ -460,7 +459,7 @@ pub const Follower = struct {
                         try self.resync();
                         return .resynced;
                     },
-                    else => return error.ProtocolViolation,
+                    .hello, .welcome, .register, .registered, .request, .reply, .read, .state, .follow, .error_msg => return error.ProtocolViolation,
                 },
                 .closed, .bad => {
                     // The engine went away: start again from its state when it is back.
