@@ -341,6 +341,66 @@ test "a frame cut short by a stop is dropped on start, and no committed line wit
     try testing.expectEqualSlices(u8, &report.head.?.hash, &head.hash);
 }
 
+test "uncommitted line in segment 1 followed by empty valid segment 2 header recovers with head.segment == 1" {
+    var tmp = try support.TmpDir.make("record-empty-seg2");
+    defer tmp.remove();
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try scopeWith(&tmp, fixture, &dir_buf);
+
+    // Append a valid header-only segment 2 (0 frames) while no head file exists yet, so recovery
+    // promotes segment 1's lines into `head` while segment 2 is already present on disk.
+    const seg1_report = try recorder.verify(gpa, dir, fixture_computer);
+    try testing.expectEqual(recorder.Outcome.intact, seg1_report.outcome);
+    var seg2_path: sys.PathBuf = undefined;
+    const p2 = try sys.pathZ(&seg2_path, "{s}/000002.silorec", .{dir});
+    var hdr2: [segment.header_size]u8 = undefined;
+    segment.encodeHeader(.{
+        .computer = fixture_computer,
+        .segment = 2,
+        .first_seq = fixture_lines + 1,
+        .prev = seg1_report.head.?.hash,
+    }, &hdr2);
+    const fd2 = try sys.open(p2, .create_exclusive);
+    defer sys.close(fd2);
+    try sys.pwriteAll(fd2, &hdr2, 0);
+    try sys.flush(fd2);
+
+    var scope = try recorder.Scope.open(gpa, dir, fixture_computer);
+    defer scope.close();
+    const head1 = (try recorder.readHeadFile(gpa, dir)).?;
+    try testing.expectEqual(@as(u32, 1), head1.segment);
+    try testing.expectEqual(@as(u64, fixture_lines), head1.seq);
+    try testing.expectEqual(recorder.Outcome.intact, (try recorder.verify(gpa, dir, fixture_computer)).outcome);
+
+    // Next append writes into segment 2 and advances head.segment to 2.
+    try scope.append(1_764_000_000_000_000_000, .fact, "gap", .{ .outside = "test" }, NoFields{});
+    try scope.commit();
+    const head2 = (try recorder.readHeadFile(gpa, dir)).?;
+    try testing.expectEqual(@as(u32, 2), head2.segment);
+    try testing.expectEqual(@as(u64, fixture_lines + 1), head2.seq);
+    try testing.expectEqual(recorder.Outcome.intact, (try recorder.verify(gpa, dir, fixture_computer)).outcome);
+}
+
+test "query with limit 0 still checks head and chain integrity" {
+    var tmp = try support.TmpDir.make("record-limit0-damaged");
+    defer tmp.remove();
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try scopeWith(&tmp, fixture, &dir_buf);
+    var scope = try recorder.Scope.open(gpa, dir, fixture_computer);
+    scope.close();
+    // Truncate segment 1 so it is missing committed lines behind `head`.
+    var seg1_path: sys.PathBuf = undefined;
+    const p1 = try sys.pathZ(&seg1_path, "{s}/000001.silorec", .{dir});
+    const fd = try sys.open(p1, .read_write_create);
+    defer sys.close(fd);
+    try sys.truncate(fd, segment.header_size);
+    try sys.flush(fd);
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try testing.expectError(error.Damaged, recorder.query(gpa, dir, fixture_computer, .{ .limit = 0 }, &out));
+}
+
 const NoFields = struct {
     pub fn writeFields(_: NoFields, _: *io.json.Stringify) io.json.Error!void {}
 };

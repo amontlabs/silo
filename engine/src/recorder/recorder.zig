@@ -92,6 +92,9 @@ pub const Scope = struct {
     /// The open segment, or -1 when none is open: before the first line, or after `closeFd`.
     fd: sys.Fd = -1,
     segment: u32 = 0,
+    /// The segment that holds the last written line (may precede `segment` if a new empty segment
+    /// header was written right before a crash).
+    head_segment: u32 = 0,
     size: u64 = 0,
     next_seq: u64 = 1,
     prev: [32]u8 = zero_hash,
@@ -177,6 +180,7 @@ pub const Scope = struct {
         // Where the segment read last ends: a segment begun after it and never finished is
         // removed, and the next line goes on at this end, never over its header.
         var prev_end: u64 = 0;
+        var last_line_segment: u32 = 0;
         for (segments, 0..) |n, i| {
             const is_last = i + 1 == segments.len;
             var pbuf: sys.PathBuf = undefined;
@@ -218,6 +222,7 @@ pub const Scope = struct {
                             error.OutOfMemory => return error.OutOfMemory,
                         };
                         good_end = l.offset + segment.frame_header_size + l.bytes.len;
+                        last_line_segment = n;
                         const copy = try self.gpa.dupe(u8, l.bytes);
                         if (last_line) |old| self.gpa.free(old);
                         last_line = copy;
@@ -257,12 +262,19 @@ pub const Scope = struct {
         }
         self.next_seq = chain.next_seq;
         self.prev = chain.prev;
+        self.head_segment = last_line_segment;
         self.last_engine_event = chain.last_engine_event;
         self.last_line = last_line;
         last_line = null;
         // Lines kept past the head were never acknowledged: they are flushed and named in the
         // head before anything is served from them.
         if (chain.lines > committed) {
+            if (self.head_segment > 0 and self.head_segment != self.segment) {
+                var hbuf: sys.PathBuf = undefined;
+                const hfd = sys.open(try self.segmentPath(&hbuf, self.head_segment), .read_write_create) catch return error.WriteFailed;
+                defer sys.close(hfd);
+                try sys.flush(hfd);
+            }
             self.dirty = true;
             try self.openSegment();
             self.commit() catch |err| switch (err) {
@@ -336,6 +348,7 @@ pub const Scope = struct {
         try sys.pwriteAll(self.fd, line, self.size + fh.len);
         self.size += frame_len;
         self.prev = segment.lineHash(line);
+        self.head_segment = self.segment;
         self.next_seq += 1;
         if (self.last_line) |l| self.gpa.free(l);
         self.last_line = copy;
@@ -358,7 +371,7 @@ pub const Scope = struct {
     /// The scope's last line, or null before its first.
     pub fn head(self: *const Scope) ?Head {
         if (self.next_seq == 1) return null;
-        return .{ .seq = self.next_seq - 1, .hash = self.prev, .segment = self.segment };
+        return .{ .seq = self.next_seq - 1, .hash = self.prev, .segment = self.head_segment };
     }
 };
 
@@ -601,7 +614,7 @@ pub fn query(gpa: std.mem.Allocator, dir: [:0]const u8, computer: u64, q: Query,
     } else null;
     var last: ?Head = null;
     // Lines past the page are still read, to check the chain and the head to its end.
-    var page_full = false;
+    var page_full = if (q.limit) |lim| lim == 0 else false;
     const segments = listSegments(gpa, dir) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.ReadFailed => return error.ReadFailed,
@@ -611,7 +624,6 @@ pub fn query(gpa: std.mem.Allocator, dir: [:0]const u8, computer: u64, q: Query,
     defer arena.deinit();
     var chain: Chain = .{ .computer = computer };
     var page: Page = .{ .lines = 0, .next_seq = null };
-    if (q.limit) |lim| if (lim == 0) return page;
     var last_seq: u64 = 0;
     var used: usize = 0;
     for (segments, 1..) |n, expected| {

@@ -516,7 +516,10 @@ pub export fn silo_engine_status(h: SiloClient, out: ?*SiloBuf) SiloStatus {
 fn followerOf(e: *Entry) (client_mod.Error || error{HandleClosed})!struct { f: *Follower, made: bool } {
     if (e.follower) |f| return .{ .f = f, .made = false };
     if (@atomicLoad(bool, &e.closed, .acquire)) return error.HandleClosed;
-    const f = try Follower.open(g.gpa, e.data, .{});
+    const f = Follower.open(g.gpa, e.data, .{}) catch |err| {
+        if (@atomicLoad(bool, &e.closed, .acquire)) return error.HandleClosed;
+        return err;
+    };
     // A close while the follower connected could not wake it: it is closed here instead.
     g.mutex.lock();
     defer g.mutex.unlock();

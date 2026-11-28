@@ -560,10 +560,14 @@ pub const Engine = struct {
             frame.sealed = sealed.body;
             secret_value = sealed.secret_value;
             if (try self.guardSecrets(sealed)) |code| return self.callRefused(c, msg, code);
-            if (self.labelHoldsSecret(frame.sealed)) return self.callRefused(c, msg, .invalid_input);
         }
         const raw: input.Raw = .{ .frame = frame };
         const in = input.validate(&raw) catch |err| return self.callRefused(c, msg, input.refusal(err));
+        // Only refuse fresh checkpoint labels against active vault secrets: a cached session
+        // replay returns its previously committed acceptance instead of breaking idempotency.
+        if (is_request and self.isFreshRequest(&in) and self.labelHoldsSecret(frame.sealed)) {
+            return self.callRefused(c, msg, .invalid_input);
+        }
         try self.applyInput(&in, secret_value);
         const core_answer = self.outputs.answer orelse return;
         switch (core_answer) {
@@ -623,6 +627,17 @@ pub const Engine = struct {
     /// caller chose that enters the state, the log and the events as it is, so such a call is
     /// refused before the core sees it, never changed: the same call is then refused the same
     /// way whatever the vault holds.
+    fn isFreshRequest(self: *const Engine, in: *const input.Input) bool {
+        const r = switch (in.body) {
+            .request => |*req| req,
+            .register, .driver, .clock, .observation => return false,
+        };
+        const idx = indexOf(&self.store.state.sessions, r.session) orelse return false;
+        const s = &self.store.state.sessions.items[idx];
+        const next = std.math.add(u64, s.last_number, 1) catch return false;
+        return r.number == next;
+    }
+
     fn labelHoldsSecret(self: *Engine, sealed: []const u8) bool {
         var req: api.SealedRequest = undefined;
         defer std.crypto.secureZero(u8, std.mem.asBytes(&req));
