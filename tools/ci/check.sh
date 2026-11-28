@@ -2,13 +2,16 @@
 # The whole check of this repository. CI and the merge gate both run it.
 #
 #   check.sh          every part, in order
-#   check.sh PART     one part: deps, typecheck, tests, build, plan or links
+#   check.sh PART     one part: deps, typecheck, tests, build, engine, plan or links
 #
 # The links part needs lychee 0.24.2: $LYCHEE when set, otherwise lychee on PATH.
+# The engine part needs zig 0.17.1: $ZIG when set, otherwise zig on PATH.
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
 LYCHEE_VERSION=0.24.2
+ZIG_VERSION=0.17.1
 WEBSITE=$ROOT/website
+ENGINE=$ROOT/engine
 
 deps() { step website-deps npm_deps "$WEBSITE"; }
 
@@ -22,6 +25,22 @@ tests() {
 }
 
 build() { step website-build npm --prefix "$WEBSITE" run build; }
+
+zig_engine() {
+  local zig=${ZIG:-zig} version
+  if ! command -v "$zig" >/dev/null 2>&1; then
+    echo "zig $ZIG_VERSION is not installed; put it on PATH or set ZIG" >&2
+    return 1
+  fi
+  version=$("$zig" version 2>&1)
+  if [ "$version" != "$ZIG_VERSION" ]; then
+    echo "zig $ZIG_VERSION is required, found: $version" >&2
+    return 1
+  fi
+  (cd "$ENGINE" && "$zig" build check-source && "$zig" build test && "$zig" build sim)
+}
+
+engine() { step engine zig_engine; }
 
 plan() { step plan-check "$ROOT/tools/plan/bin/plan" check; }
 
@@ -49,10 +68,10 @@ lychee_links() {
 links() { step links lychee_links; }
 
 part=${1:-all}
-[ $# -le 1 ] || die "usage: check.sh [deps|typecheck|tests|build|plan|links]"
+[ $# -le 1 ] || die "usage: check.sh [deps|typecheck|tests|build|engine|plan|links]"
 case "$part" in
-  all) deps; typecheck; tests; build; plan; links ;;
-  deps | typecheck | tests | build | plan | links) "$part" ;;
-  *) die "unknown part '$part' (deps, typecheck, tests, build, plan or links)" ;;
+  all) deps; typecheck; tests; build; engine; plan; links ;;
+  deps | typecheck | tests | build | engine | plan | links) "$part" ;;
+  *) die "unknown part '$part' (deps, typecheck, tests, build, engine, plan or links)" ;;
 esac
 finish

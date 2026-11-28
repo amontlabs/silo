@@ -12,6 +12,11 @@ name = "lychee"
 run = ["lychee", "--version"]
 expect = "lychee 0.24.2"
 
+[[prerequisites.tools]]
+name = "zig"
+run = ["zig", "version"]
+expect = "0.17.1"
+
 # Before the steps. It writes only git-ignored files.
 [[check.prepare]]
 name = "website-deps"
@@ -30,6 +35,10 @@ run = ["tools/ci/check.sh", "tests"]
 [[check.steps]]
 name = "website-build"
 run = ["tools/ci/check.sh", "build"]
+
+[[check.steps]]
+name = "engine"
+run = ["tools/ci/check.sh", "engine"]
 
 [[check.steps]]
 name = "plan-check"
