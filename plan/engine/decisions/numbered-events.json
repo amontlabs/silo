@@ -4,15 +4,8 @@
   "needs": [
     "engine-shape"
   ],
-  "sets": [
-    {
-      "in": "engine/properties",
-      "id": "app-shows-only-real-states",
-      "says": "The app never shows a state the engine never had.",
-      "kind": "safety",
-      "check": [
-        "simulator"
-      ]
-    }
-  ]
+  "adds": [
+    "app-shows-only-real-states"
+  ],
+  "verdict": "take"
 }
