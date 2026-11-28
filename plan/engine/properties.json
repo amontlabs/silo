@@ -15,5 +15,13 @@
     "check": [
       "simulator"
     ]
+  },
+  {
+    "id": "repeated-call-does-nothing-twice",
+    "says": "A repeated call does nothing twice.",
+    "kind": "safety",
+    "check": [
+      "simulator"
+    ]
   }
 ]
