@@ -1,20 +1,25 @@
 //! The source check of the core (`engine-states-and-failures`, `tigerstyle-by-place`). It reads
-//! every file of `src/core/` with Zig's own parser, so that comments and strings never count as
-//! code, and refuses the ways of writing that the compiler lets through:
+//! every file under `src/core/`, in every folder, with Zig's own parser, so that comments and
+//! strings never count as code, and refuses the ways of writing that the compiler lets through:
 //!
-//! - an `else` prong in a `switch`: a state or a failure is read by a `switch` that names every case;
-//! - comparing a value with an enum literal (`== .running`), which forgets the cases added later;
+//! - an `else` or `_` prong in a `switch`: a state or a failure is read by a `switch` that names
+//!   every case;
+//! - comparing a value with an enum tag (`== .running`, `== State.running`), which forgets the
+//!   cases added later;
 //! - `catch unreachable`, and any `catch` that does not name its failure and `switch` on it;
-//! - a bare `unreachable` and `@setRuntimeSafety`: every stop is a defined stop;
+//! - a function whose failures are inferred (`!T`) rather than a set it names;
+//! - a bare `unreachable`, `@panic` and `@setRuntimeSafety`: every stop is a defined stop;
 //! - `@truncate`, `@ptrCast`, `@bitCast`, `@intCast` and `+%`, `-%`, `*%` outside `checked.zig`;
 //! - a print or a log;
+//! - the parts of `std` that reach the disk, the network, the clock, threads, the process or
+//!   the heap;
 //! - `TODO` and `FIXME`;
 //! - an `@import` of anything but `std`, a file of the core, or the protocol;
-//! - building an `Input` anywhere but in `input.zig`.
+//! - building an `Input`, or holding one that can be changed, anywhere but in `input.zig`.
 //!
-//! Test blocks are not read: they are not part of what ships. `check/planted/` holds one file
-//! per refused form, and this check's own test fails unless it refuses every one of them
-//! (`check-must-catch-a-fault`).
+//! Test blocks are not read: they are not part of what ships. `check/planted/` holds files of
+//! refused forms, each named for its rule, and this check's own test fails unless it refuses
+//! every one of them, and unless every rule has one (`check-must-catch-a-fault`).
 
 const std = @import("std");
 const Ast = std.zig.Ast;
@@ -22,17 +27,22 @@ const Ast = std.zig.Ast;
 pub const Rule = enum {
     parse_error,
     else_prong,
+    underscore_prong,
     tag_comparison,
     catch_unreachable,
     catch_wildcard,
+    inferred_error_set,
     bare_unreachable,
+    panic,
     set_runtime_safety,
     unchecked_cast,
     wrapping_arithmetic,
     print_or_log,
+    io_import,
     todo_marker,
     foreign_import,
     input_built_outside,
+    input_mutable,
 };
 
 pub const Finding = struct {
@@ -41,17 +51,21 @@ pub const Finding = struct {
     column: usize,
 };
 
-/// The file that may narrow and wrap.
+/// The file that may narrow and wrap, by its path under `src/core/`.
 const checked_file = "checked.zig";
-/// The file that may build an `Input`.
+/// The file that may build an `Input`, by its path under `src/core/`.
 const input_file = "input.zig";
-/// The protocol, the one import of the core outside itself and `std`.
-const protocol_import = "../protocol/api.zig";
+/// The protocol, the one file outside the core it may import, relative to `src/core/`.
+const protocol_file = "../protocol/api.zig";
+/// The parts of `std` the core never reaches: disk, network, clock, threads, process, heap.
+const io_parts = [_][]const u8{ "Io", "fs", "net", "Thread", "os", "posix", "heap", "process", "time", "c", "Progress", "Random", "Build", "http", "child_process" };
 
 const Checker = struct {
     tree: *const Ast,
     gpa: std.mem.Allocator,
     findings: *std.ArrayList(Finding),
+    /// The file's path under `src/core/`.
+    path: []const u8,
     may_cast: bool,
     may_build_input: bool,
     tests: std.ArrayList([2]Ast.TokenIndex) = .empty,
@@ -72,19 +86,47 @@ const Checker = struct {
         return c.tree.tokenSlice(token);
     }
 
+    fn unwrap(c: *const Checker, node: Ast.Node.Index) Ast.Node.Index {
+        var n = node;
+        var depth: usize = 0;
+        while (c.tree.nodeTag(n) == .grouped_expression and depth < 64) : (depth += 1) {
+            n = c.tree.nodeData(n).node_and_token[0];
+        }
+        return n;
+    }
+
     fn isIdentifier(c: *const Checker, node: Ast.Node.Index, name: []const u8) bool {
         return c.tree.nodeTag(node) == .identifier and std.mem.eql(u8, c.slice(c.tree.nodeMainToken(node)), name);
     }
 
+    /// The last name of an identifier or a field access.
+    fn lastName(c: *const Checker, node: Ast.Node.Index) ?[]const u8 {
+        return switch (c.tree.nodeTag(node)) {
+            .identifier => c.slice(c.tree.nodeMainToken(node)),
+            .field_access => c.slice(c.tree.nodeData(node).node_and_token[1]),
+            else => null,
+        };
+    }
+
     /// Whether `node` names a type `Input` or `ValidatedInput`, bare or through a field access.
     fn namesInput(c: *const Checker, node: Ast.Node.Index) bool {
-        const name_token = switch (c.tree.nodeTag(node)) {
-            .identifier => c.tree.nodeMainToken(node),
-            .field_access => c.tree.nodeData(node).node_and_token[1],
-            else => return false,
-        };
-        const name = c.slice(name_token);
+        const name = c.lastName(node) orelse return false;
         return std.mem.eql(u8, name, "Input") or std.mem.eql(u8, name, "ValidatedInput");
+    }
+
+    /// Whether `node` is an enum tag: `.running`, or `Type.running` where the name before the
+    /// tag is a type's.
+    fn isTag(c: *const Checker, node: Ast.Node.Index) bool {
+        const n = c.unwrap(node);
+        switch (c.tree.nodeTag(n)) {
+            .enum_literal => return true,
+            .field_access => {
+                const lhs = c.unwrap(c.tree.nodeData(n).node_and_token[0]);
+                const owner = c.lastName(lhs) orelse return false;
+                return owner.len > 0 and std.ascii.isUpper(owner[0]);
+            },
+            else => return false,
+        }
     }
 
     fn checkNode(c: *Checker, node: Ast.Node.Index) !void {
@@ -94,26 +136,15 @@ const Checker = struct {
             .switch_case_one, .switch_case_inline_one, .switch_case, .switch_case_inline => {
                 const case = tree.fullSwitchCase(node).?;
                 if (case.ast.values.len == 0) try c.report(.else_prong, tree.firstToken(node));
+                for (case.ast.values) |value| {
+                    if (c.isIdentifier(value, "_")) try c.report(.underscore_prong, tree.nodeMainToken(value));
+                }
             },
             .equal_equal, .bang_equal => {
                 const lhs, const rhs = tree.nodeData(node).node_and_node;
-                if (tree.nodeTag(lhs) == .enum_literal or tree.nodeTag(rhs) == .enum_literal) {
-                    try c.report(.tag_comparison, main_token);
-                }
+                if (c.isTag(lhs) or c.isTag(rhs)) try c.report(.tag_comparison, main_token);
             },
-            .@"catch" => {
-                const rhs = tree.nodeData(node).node_and_node[1];
-                if (tree.nodeTag(rhs) == .unreachable_literal) {
-                    try c.report(.catch_unreachable, main_token);
-                } else {
-                    const named = tree.tokenTag(main_token + 1) == .pipe;
-                    const switches = switch (tree.nodeTag(rhs)) {
-                        .@"switch", .switch_comma => true,
-                        else => false,
-                    };
-                    if (!named or !switches) try c.report(.catch_wildcard, main_token);
-                }
-            },
+            .@"catch" => try c.checkCatch(node),
             .unreachable_literal => try c.report(.bare_unreachable, main_token),
             .add_wrap, .sub_wrap, .mul_wrap, .assign_add_wrap, .assign_sub_wrap, .assign_mul_wrap, .negation_wrap => {
                 if (!c.may_cast) try c.report(.wrapping_arithmetic, main_token);
@@ -122,11 +153,24 @@ const Checker = struct {
             .field_access => {
                 const lhs, const field = tree.nodeData(node).node_and_token;
                 const name = c.slice(field);
-                if (std.mem.eql(u8, name, "log") and c.isIdentifier(lhs, "std")) try c.report(.print_or_log, field);
+                if (c.isIdentifier(lhs, "std")) {
+                    if (std.mem.eql(u8, name, "log")) try c.report(.print_or_log, field);
+                    for (io_parts) |part| {
+                        if (std.mem.eql(u8, name, part)) try c.report(.io_import, field);
+                    }
+                }
                 if (std.mem.eql(u8, name, "print") and tree.nodeTag(lhs) == .field_access and
                     std.mem.eql(u8, c.slice(tree.nodeData(lhs).node_and_token[1]), "debug"))
                 {
                     try c.report(.print_or_log, field);
+                }
+            },
+            .fn_proto_simple, .fn_proto_multi, .fn_proto_one, .fn_proto => {
+                var buf: [1]Ast.Node.Index = undefined;
+                const proto = tree.fullFnProto(&buf, node).?;
+                if (proto.ast.return_type.unwrap()) |return_type| {
+                    const first = tree.firstToken(return_type);
+                    if (first > 0 and tree.tokenTag(first - 1) == .bang) try c.report(.inferred_error_set, first - 1);
                 }
             },
             .struct_init_one, .struct_init_one_comma, .struct_init, .struct_init_comma => {
@@ -136,24 +180,18 @@ const Checker = struct {
                     if (!c.may_build_input and c.namesInput(type_expr)) try c.report(.input_built_outside, main_token);
                 }
             },
-            .global_var_decl, .local_var_decl, .simple_var_decl, .aligned_var_decl => {
-                const decl = tree.fullVarDecl(node).?;
-                const type_node = decl.ast.type_node.unwrap() orelse return;
-                const init_node = decl.ast.init_node.unwrap() orelse return;
-                if (!c.may_build_input and c.namesInput(type_node) and c.isIdentifier(init_node, "undefined")) {
-                    try c.report(.input_built_outside, main_token);
-                }
+            .global_var_decl, .local_var_decl, .simple_var_decl, .aligned_var_decl => try c.checkVarDecl(node),
+            .ptr_type_aligned, .ptr_type_sentinel, .ptr_type, .ptr_type_bit_range => {
+                if (c.may_build_input) return;
+                const ptr = tree.fullPtrType(node).?;
+                if (ptr.const_token == null and c.namesInput(ptr.ast.child_type)) try c.report(.input_mutable, main_token);
             },
             .call_one, .call_one_comma, .call, .call_comma => {
                 var buf: [1]Ast.Node.Index = undefined;
                 const call = tree.fullCall(&buf, node).?;
                 if (c.may_build_input) return;
-                const callee_name = switch (tree.nodeTag(call.ast.fn_expr)) {
-                    .identifier => c.slice(tree.nodeMainToken(call.ast.fn_expr)),
-                    .field_access => c.slice(tree.nodeData(call.ast.fn_expr).node_and_token[1]),
-                    else => return,
-                };
-                if (!std.mem.eql(u8, callee_name, "zeroes")) return;
+                const callee = c.lastName(call.ast.fn_expr) orelse return;
+                if (!std.mem.eql(u8, callee, "zeroes")) return;
                 for (call.ast.params) |param| {
                     if (c.namesInput(param)) try c.report(.input_built_outside, main_token);
                 }
@@ -162,12 +200,60 @@ const Checker = struct {
         }
     }
 
+    /// A `catch` names its failure and is a `switch` on that name.
+    fn checkCatch(c: *Checker, node: Ast.Node.Index) !void {
+        const tree = c.tree;
+        const main_token = tree.nodeMainToken(node);
+        const rhs = tree.nodeData(node).node_and_node[1];
+        if (tree.nodeTag(rhs) == .unreachable_literal) return c.report(.catch_unreachable, main_token);
+        if (tree.tokenTag(main_token + 1) != .pipe) return c.report(.catch_wildcard, main_token);
+        const capture = c.slice(main_token + 2);
+        const sw = tree.fullSwitch(rhs) orelse return c.report(.catch_wildcard, main_token);
+        if (!c.isIdentifier(sw.ast.condition, capture)) return c.report(.catch_wildcard, main_token);
+    }
+
+    fn checkVarDecl(c: *Checker, node: Ast.Node.Index) !void {
+        const tree = c.tree;
+        const main_token = tree.nodeMainToken(node);
+        const decl = tree.fullVarDecl(node).?;
+        if (c.may_build_input) return;
+        const type_node = decl.ast.type_node.unwrap();
+        const init_node = decl.ast.init_node.unwrap();
+        if (type_node) |t| {
+            if (c.namesInput(t)) {
+                if (init_node) |i| {
+                    if (c.isIdentifier(i, "undefined")) return c.report(.input_built_outside, main_token);
+                }
+            }
+        }
+        if (tree.tokenTag(main_token) != .keyword_var) return;
+        // An `Input` is held in a constant, so nothing changes it after validation.
+        if (type_node) |t| {
+            if (c.namesInput(t)) return c.report(.input_mutable, main_token);
+        }
+        if (init_node) |i| {
+            if (c.makesInput(i)) return c.report(.input_mutable, main_token);
+        }
+    }
+
+    /// Whether `node` is a call of `validate` or `fromLog`, through `try` or not.
+    fn makesInput(c: *const Checker, node: Ast.Node.Index) bool {
+        const tree = c.tree;
+        var n = c.unwrap(node);
+        if (tree.nodeTag(n) == .@"try") n = c.unwrap(tree.nodeData(n).node);
+        var buf: [1]Ast.Node.Index = undefined;
+        const call = tree.fullCall(&buf, n) orelse return false;
+        const callee = c.lastName(call.ast.fn_expr) orelse return false;
+        return std.mem.eql(u8, callee, "validate") or std.mem.eql(u8, callee, "fromLog");
+    }
+
     fn checkBuiltin(c: *Checker, node: Ast.Node.Index) !void {
         const tree = c.tree;
         const main_token = tree.nodeMainToken(node);
         const name = c.slice(main_token);
         const casts = [_][]const u8{ "@truncate", "@ptrCast", "@bitCast", "@intCast" };
         if (std.mem.eql(u8, name, "@setRuntimeSafety")) return c.report(.set_runtime_safety, main_token);
+        if (std.mem.eql(u8, name, "@panic")) return c.report(.panic, main_token);
         for (casts) |cast| {
             if (std.mem.eql(u8, name, cast) and !c.may_cast) return c.report(.unchecked_cast, main_token);
         }
@@ -179,11 +265,9 @@ const Checker = struct {
         const params = tree.builtinCallParams(&buf, node).?;
         if (params.len != 1 or tree.nodeTag(params[0]) != .string_literal) return c.report(.foreign_import, main_token);
         const literal = c.slice(tree.nodeMainToken(params[0]));
-        const path = literal[1 .. literal.len - 1];
-        const sibling = std.mem.endsWith(u8, path, ".zig") and std.mem.indexOfScalar(u8, path, '/') == null;
-        if (!(std.mem.eql(u8, path, "std") or std.mem.eql(u8, path, protocol_import) or sibling)) {
-            try c.report(.foreign_import, main_token);
-        }
+        const target = literal[1 .. literal.len - 1];
+        if (std.mem.eql(u8, target, "std")) return;
+        if (!try allowedImport(c.gpa, c.path, target)) try c.report(.foreign_import, main_token);
     }
 
     /// `.seal = ...` and `x.seal = ...` build or change an `Input`.
@@ -215,6 +299,40 @@ const Checker = struct {
     }
 };
 
+/// Whether a file at `path` under `src/core/` may import `target`: a `.zig` file that stays
+/// under `src/core/`, or the protocol.
+fn allowedImport(gpa: std.mem.Allocator, path: []const u8, target: []const u8) !bool {
+    if (!std.mem.endsWith(u8, target, ".zig")) return false;
+    if (std.mem.startsWith(u8, target, "/")) return false;
+    var parts: std.ArrayList([]const u8) = .empty;
+    defer parts.deinit(gpa);
+    // The parts of the importing file's folder, under `src/core/`.
+    if (std.mem.lastIndexOfScalar(u8, path, '/')) |end| {
+        var it = std.mem.splitScalar(u8, path[0..end], '/');
+        while (it.next()) |part| try parts.append(gpa, part);
+    }
+    var up: usize = 0;
+    var it = std.mem.splitScalar(u8, target, '/');
+    while (it.next()) |part| {
+        if (part.len == 0 or std.mem.eql(u8, part, ".")) continue;
+        if (std.mem.eql(u8, part, "..")) {
+            if (parts.items.len > 0) {
+                _ = parts.pop();
+            } else {
+                up += 1;
+            }
+        } else if (up > 0 and parts.items.len == 0 and up == 1 and std.mem.eql(u8, part, "protocol")) {
+            try parts.append(gpa, "\x00protocol");
+        } else {
+            try parts.append(gpa, part);
+        }
+    }
+    if (up == 0) return true;
+    // Out of `src/core/`: only to the protocol itself.
+    return up == 1 and parts.items.len == 2 and std.mem.eql(u8, parts.items[0], "\x00protocol") and
+        std.mem.eql(u8, parts.items[1], "api.zig");
+}
+
 fn inString(tree: *const Ast, pos: usize) bool {
     for (tree.tokens.items(.tag), tree.tokens.items(.start), 0..) |tag, start, i| {
         switch (tag) {
@@ -228,11 +346,11 @@ fn inString(tree: *const Ast, pos: usize) bool {
     return false;
 }
 
-/// Checks one file of the core. `file_name` is its base name, which decides the files allowed
-/// to cast and to build an `Input`.
+/// Checks one file of the core. `path` is its path under `src/core/`, which decides the files
+/// allowed to cast and to build an `Input`, and where its imports lead.
 pub fn checkSource(
     gpa: std.mem.Allocator,
-    file_name: []const u8,
+    path: []const u8,
     source: [:0]const u8,
     findings: *std.ArrayList(Finding),
 ) !void {
@@ -247,8 +365,9 @@ pub fn checkSource(
         .tree = &tree,
         .gpa = gpa,
         .findings = findings,
-        .may_cast = std.mem.eql(u8, file_name, checked_file),
-        .may_build_input = std.mem.eql(u8, file_name, input_file),
+        .path = path,
+        .may_cast = std.mem.eql(u8, path, checked_file),
+        .may_build_input = std.mem.eql(u8, path, input_file),
     };
     defer c.tests.deinit(gpa);
     for (tree.rootDecls()) |decl| {
@@ -267,12 +386,14 @@ pub fn checkSource(
 }
 
 pub const Report = struct {
-    /// Files of the core and what each breaks.
+    /// Refused forms found in the core.
     core_findings: usize = 0,
     /// Planted files the check did not refuse for their rule.
     planted_missed: usize = 0,
     planted_count: usize = 0,
     core_files: usize = 0,
+    /// The rules some planted file is planted for.
+    planted_rules: std.EnumSet(Rule) = .empty,
 };
 
 /// The rule a planted file is planted for: its name up to the first `-` or `.`.
@@ -281,9 +402,9 @@ pub fn plantedRule(file_name: []const u8) ?Rule {
     return std.meta.stringToEnum(Rule, file_name[0..end]);
 }
 
-/// Checks every `.zig` file of `core_dir`, and that every file of `planted_dir` is refused for
-/// the rule its name gives.
-pub fn run(gpa: std.mem.Allocator, io: std.Io, core_path: []const u8, planted_path: []const u8, verbose: bool) !Report {
+/// Checks every `.zig` file under `core_path`, in every folder, and that every file of
+/// `planted_path` is refused for the rule its name gives.
+pub fn run(gpa: std.mem.Allocator, io: std.Io, core_path: []const u8, planted_path: []const u8) !Report {
     var report: Report = .{};
     var findings: std.ArrayList(Finding) = .empty;
     defer findings.deinit(gpa);
@@ -291,17 +412,18 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, core_path: []const u8, planted_pa
     const cwd = std.Io.Dir.cwd();
     var core_dir = try cwd.openDir(io, core_path, .{ .iterate = true });
     defer core_dir.close(io);
-    var it = core_dir.iterate();
-    while (try it.next(io)) |entry| {
-        if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".zig")) continue;
-        const source = try core_dir.readFileAllocOptions(io, entry.name, gpa, .limited(1 << 22), .of(u8), 0);
+    var walker = try core_dir.walk(gpa);
+    defer walker.deinit();
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.basename, ".zig")) continue;
+        const source = try core_dir.readFileAllocOptions(io, entry.path, gpa, .limited(1 << 22), .of(u8), 0);
         defer gpa.free(source);
         findings.clearRetainingCapacity();
-        try checkSource(gpa, entry.name, source, &findings);
+        try checkSource(gpa, entry.path, source, &findings);
         report.core_files += 1;
         for (findings.items) |f| {
             report.core_findings += 1;
-            std.debug.print("{s}/{s}:{d}:{d}: refused: {s}\n", .{ core_path, entry.name, f.line, f.column, @tagName(f.rule) });
+            std.debug.print("{s}/{s}:{d}:{d}: refused: {s}\n", .{ core_path, entry.path, f.line, f.column, @tagName(f.rule) });
         }
     }
 
@@ -316,10 +438,11 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, core_path: []const u8, planted_pa
             std.debug.print("{s}/{s}: the name names no rule\n", .{ planted_path, entry.name });
             continue;
         };
+        report.planted_rules.insert(rule);
         const source = try planted_dir.readFileAllocOptions(io, entry.name, gpa, .limited(1 << 20), .of(u8), 0);
         defer gpa.free(source);
         findings.clearRetainingCapacity();
-        // A planted file is checked as an ordinary file of the core.
+        // A planted file is checked as an ordinary file at the top of the core.
         try checkSource(gpa, "planted.zig", source, &findings);
         var caught = false;
         for (findings.items) |f| {
@@ -328,11 +451,24 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, core_path: []const u8, planted_pa
         if (!caught) {
             report.planted_missed += 1;
             std.debug.print("{s}/{s}: not refused for {s}\n", .{ planted_path, entry.name, @tagName(rule) });
-        } else if (verbose) {
-            std.debug.print("{s}/{s}: refused for {s}\n", .{ planted_path, entry.name, @tagName(rule) });
         }
     }
     return report;
+}
+
+/// The rules with no planted file, but `parse_error`.
+fn rulesWithoutPlant(report: *const Report) usize {
+    var missing: usize = 0;
+    for (std.enums.values(Rule)) |rule| {
+        switch (rule) {
+            .parse_error => {},
+            else => if (!report.planted_rules.contains(rule)) {
+                std.debug.print("no planted file for {s}\n", .{@tagName(rule)});
+                missing += 1;
+            },
+        }
+    }
+    return missing;
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -341,11 +477,12 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("usage: source-check <core dir> <planted dir>\n", .{});
         std.process.exit(2);
     }
-    const report = try run(init.gpa, init.io, args[1], args[2], false);
-    std.debug.print("source check: {d} files of the core, {d} refused forms; {d} planted files, {d} missed\n", .{
-        report.core_files, report.core_findings, report.planted_count, report.planted_missed,
+    const report = try run(init.gpa, init.io, args[1], args[2]);
+    const missing = rulesWithoutPlant(&report);
+    std.debug.print("source check: {d} files of the core, {d} refused forms; {d} planted files, {d} missed; {d} rules without a planted file\n", .{
+        report.core_files, report.core_findings, report.planted_count, report.planted_missed, missing,
     });
-    if (report.core_files == 0 or report.planted_count == 0 or report.core_findings != 0 or report.planted_missed != 0) {
+    if (report.core_files == 0 or report.core_findings != 0 or report.planted_missed != 0 or missing != 0) {
         std.process.exit(1);
     }
 }
@@ -357,41 +494,21 @@ pub fn main(init: std.process.Init) !void {
 const testing = std.testing;
 const paths = @import("paths");
 
-fn findingsOf(file_name: []const u8, source: [:0]const u8) !std.ArrayList(Finding) {
+fn findingsOf(path: []const u8, source: [:0]const u8) !std.ArrayList(Finding) {
     var findings: std.ArrayList(Finding) = .empty;
-    try checkSource(testing.allocator, file_name, source, &findings);
+    try checkSource(testing.allocator, path, source, &findings);
     return findings;
 }
 
 test "the core passes, and every planted file is refused for its rule" {
-    const report = try run(testing.allocator, testing.io, paths.core_dir, paths.planted_dir, false);
+    const report = try run(testing.allocator, testing.io, paths.core_dir, paths.planted_dir);
     try testing.expect(report.core_files > 0);
     try testing.expectEqual(@as(usize, 0), report.core_findings);
-    try testing.expect(report.planted_count >= std.enums.values(Rule).len - 1);
     try testing.expectEqual(@as(usize, 0), report.planted_missed);
+    try testing.expectEqual(@as(usize, 0), rulesWithoutPlant(&report));
 }
 
-test "every rule but parse_error has a planted file" {
-    const cwd = std.Io.Dir.cwd();
-    var dir = try cwd.openDir(testing.io, paths.planted_dir, .{ .iterate = true });
-    defer dir.close(testing.io);
-    var seen = std.EnumSet(Rule).empty;
-    var it = dir.iterate();
-    while (try it.next(testing.io)) |entry| {
-        if (plantedRule(entry.name)) |rule| seen.insert(rule);
-    }
-    for (std.enums.values(Rule)) |rule| {
-        switch (rule) {
-            .parse_error => {},
-            else => if (!seen.contains(rule)) {
-                std.debug.print("no planted file for {s}\n", .{@tagName(rule)});
-                return error.TestUnexpectedResult;
-            },
-        }
-    }
-}
-
-test "words in comments and strings are not code" {
+test "words in comments and strings are not code, and allowed forms pass" {
     var findings = try findingsOf("state.zig",
         \\//! A `switch` with `else`, `catch unreachable` and std.debug.print in a comment.
         \\const std = @import("std");
@@ -405,13 +522,18 @@ test "words in comments and strings are not code" {
         \\        .b => 2,
         \\    };
         \\}
-        \\fn g(x: error{A}!u8) u8 {
+        \\fn g(x: error{A}!u8) error{B}!u8 {
         \\    return x catch |err| switch (err) {
-        \\        error.A => 0,
+        \\        error.A => error.B,
         \\    };
         \\}
-        \\fn h(a: E, b: E) bool {
-        \\    return a == b;
+        \\fn h(a: E, b: E, r: *const Row) bool {
+        \\    return a == b and r.id == r.other;
+        \\}
+        \\fn k(in: *const Input) void {
+        \\    const copy = in.*;
+        \\    _ = copy;
+        \\    std.debug.assert(true);
         \\}
         \\test "tests are not read" {
         \\    _ = 1 +% 1;
@@ -421,10 +543,11 @@ test "words in comments and strings are not code" {
         \\
     );
     defer findings.deinit(testing.allocator);
+    for (findings.items) |f| std.debug.print("unexpected: {s} at {d}\n", .{ @tagName(f.rule), f.line });
     try testing.expectEqual(@as(usize, 0), findings.items.len);
 }
 
-test "the exempt files may do what they are exempt for, and only that" {
+test "the exempt files are exempt by their path under the core, and only for what they do" {
     const source =
         \\fn f(x: u16) u8 {
         \\    return @intCast(x +% 1);
@@ -434,9 +557,9 @@ test "the exempt files may do what they are exempt for, and only that" {
     var in_checked = try findingsOf("checked.zig", source);
     defer in_checked.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 0), in_checked.items.len);
-    var elsewhere = try findingsOf("core.zig", source);
-    defer elsewhere.deinit(testing.allocator);
-    try testing.expectEqual(@as(usize, 2), elsewhere.items.len);
+    var nested = try findingsOf("sub/checked.zig", source);
+    defer nested.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 2), nested.items.len);
 
     const builds =
         \\fn f() Input {
@@ -447,7 +570,21 @@ test "the exempt files may do what they are exempt for, and only that" {
     var in_input = try findingsOf("input.zig", builds);
     defer in_input.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 0), in_input.items.len);
-    var outside = try findingsOf("core.zig", builds);
+    var outside = try findingsOf("sub/input.zig", builds);
     defer outside.deinit(testing.allocator);
     try testing.expectEqual(Rule.input_built_outside, outside.items[0].rule);
+}
+
+test "imports stay in the core, but for the protocol" {
+    const gpa = testing.allocator;
+    try testing.expect(try allowedImport(gpa, "core.zig", "ids.zig"));
+    try testing.expect(try allowedImport(gpa, "core.zig", "../protocol/api.zig"));
+    try testing.expect(try allowedImport(gpa, "sub/x.zig", "../ids.zig"));
+    try testing.expect(try allowedImport(gpa, "sub/x.zig", "../../protocol/api.zig"));
+    try testing.expect(try allowedImport(gpa, "core.zig", "sub/x.zig"));
+    try testing.expect(!try allowedImport(gpa, "core.zig", "../loop/net.zig"));
+    try testing.expect(!try allowedImport(gpa, "core.zig", "../protocol/../loop/net.zig"));
+    try testing.expect(!try allowedImport(gpa, "sub/x.zig", "../../loop/net.zig"));
+    try testing.expect(!try allowedImport(gpa, "core.zig", "/etc/x.zig"));
+    try testing.expect(!try allowedImport(gpa, "core.zig", "../../engine.zig"));
 }

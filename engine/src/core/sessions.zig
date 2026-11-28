@@ -29,13 +29,15 @@ pub fn check(comptime planted: Planted, state: *const State, request: *const inp
     const index = state_mod.indexOf(&state.sessions, request.session) orelse
         return .{ .refuse = .session_evicted };
     const session = &state.sessions.items[index];
-    const next = checked.add(u64, session.last_number, 1) catch |err| switch (err) {
-        error.Overflow => return .{ .refuse = .invalid_input },
-    };
-    if (request.number == next) return .{ .fresh = index };
     if (request.number < session.last_number) return .{ .refuse = .number_too_low };
-    if (request.number > session.last_number) return .{ .refuse = .invalid_input };
-    // The last number again: a repeat.
+    if (request.number != session.last_number) {
+        const next = checked.add(u64, session.last_number, 1) catch |err| switch (err) {
+            error.Overflow => return .{ .refuse = .invalid_input },
+        };
+        if (request.number == next) return .{ .fresh = index };
+        return .{ .refuse = .invalid_input };
+    }
+    // The last number again, and not 0, which no request carries: a repeat.
     const same = std.mem.eql(u8, &session.content_hash, &request.content_hash);
     return switch (planted) {
         .repeat_runs_again => .{ .fresh = index },

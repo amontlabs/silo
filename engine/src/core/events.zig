@@ -78,6 +78,8 @@ pub const Ring = struct {
             try api.decodeInto(api.EventRecord, r, slot);
             if (ids.raw(slot.seq) != seq) return error.InvalidTag;
         }
+        // A saved state is taken between inputs: its last event ends an input.
+        if (out.last > 0 and !out.slots[checked.ringSlot(out.last, capacity)].ends_input) return error.InvalidTag;
     }
 };
 
@@ -107,6 +109,16 @@ pub fn read(
     };
     if (check_history and history != current) return .resync;
     if (ids.raw(after) > ring.last) return .resync;
+    // A client holds a state between two inputs: the event it holds must end an input, and be
+    // in the ring so that can be checked.
+    const check_held = switch (planted) {
+        .ring_skips_seq_check => false,
+        .none, .repeat_runs_again, .content_differs_ignored, .history_not_checked, .replay_drops_last_slot => true,
+    };
+    if (check_held and ids.raw(after) > 0) {
+        const held = ring.get(ids.raw(after)) orelse return .resync;
+        if (!held.ends_input) return .resync;
+    }
     if (ids.raw(after) == ring.last) return .events;
     var last_end: u16 = 0;
     var seq = ids.raw(after) + 1;

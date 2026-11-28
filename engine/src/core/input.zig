@@ -6,13 +6,15 @@ const std = @import("std");
 const api = @import("../protocol/api.zig");
 const ids = @import("ids.zig");
 const effects = @import("effects.zig");
-const checked = @import("checked.zig");
 
 /// What `secrets.add` brings into the core: everything but the secret's value, which stays with
 /// the transport and the secret store and is never part of an input, the state or an event.
 pub const SecretMeta = struct {
     name: api.SecretName,
     allowed_hosts: api.SecretHosts,
+    /// `api.secretValueDigest` of the value, made by the transport with a key the engine's
+    /// files never hold. It tells a repeat with another value apart, and reveals nothing.
+    value_digest: [32]u8,
 };
 
 /// A mutating call, by group and action.
@@ -43,6 +45,8 @@ pub const Register = struct { origin: api.CallerOrigin };
 
 pub const Request = struct {
     origin: api.CallerOrigin,
+    /// The history the caller's session belongs to.
+    history: ids.HistoryId,
     session: ids.SessionId,
     number: u64,
     /// SHA-256 of the call as the core holds it, so a repeat with other content is told apart.
@@ -88,6 +92,9 @@ pub const Frame = struct {
     origin: api.CallerOrigin,
     header: api.Header,
     body: []const u8,
+    /// For `secrets.add` only: the keyed digest of the secret's value, made by the transport
+    /// before the value goes to the secret store.
+    secret_digest: ?[32]u8 = null,
 };
 
 pub const Raw = union(enum) {
@@ -145,13 +152,14 @@ fn fromFrame(frame: *const Frame) ValidationError!Body {
         },
         .request => {
             if (frame.header.session == 0 or frame.header.number == 0) return error.InvalidInput;
-            var wire: api.Call = undefined;
-            api.decodeAll(api.Call, frame.body, &wire) catch |err| switch (err) {
+            var wire: api.Request = undefined;
+            api.decodeAll(api.Request, frame.body, &wire) catch |err| switch (err) {
                 error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return error.InvalidInput,
             };
-            const call = try mutation(&wire);
+            const call = try mutation(&wire.call, frame.secret_digest);
             return .{ .request = .{
                 .origin = frame.origin,
+                .history = wire.history,
                 .session = ids.make(ids.SessionId, frame.header.session),
                 .number = frame.header.number,
                 .content_hash = api.digest(Call, &call),
@@ -163,7 +171,16 @@ fn fromFrame(frame: *const Frame) ValidationError!Body {
 }
 
 /// The core's form of a mutating call. A read or a stream is not an input.
-fn mutation(wire: *const api.Call) ValidationError!Call {
+fn mutation(wire: *const api.Call, secret_digest: ?[32]u8) ValidationError!Call {
+    const adds_secret = switch (wire.*) {
+        .secrets => |c| switch (c) {
+            .add => true,
+            .list, .attach, .detach, .delete => false,
+        },
+        .engine, .computers, .network, .checkpoints, .links, .ports, .record, .receipts => false,
+    };
+    // The digest comes with `secrets.add` and with nothing else.
+    if (adds_secret != (secret_digest != null)) return error.InvalidInput;
     return switch (wire.*) {
         .engine => |c| switch (c) {
             .status, .snapshot, .follow => error.InvalidInput,
@@ -184,7 +201,11 @@ fn mutation(wire: *const api.Call) ValidationError!Call {
             .list_hosts => error.InvalidInput,
         },
         .secrets => |c| switch (c) {
-            .add => |*a| .{ .secrets_add = .{ .name = a.name, .allowed_hosts = a.allowed_hosts } },
+            .add => |*a| .{ .secrets_add = .{
+                .name = a.name,
+                .allowed_hosts = a.allowed_hosts,
+                .value_digest = secret_digest orelse return error.InvalidInput,
+            } },
             .attach => |a| .{ .secrets_attach = a },
             .detach => |a| .{ .secrets_detach = a },
             .delete => |a| .{ .secrets_delete = a },
@@ -227,7 +248,7 @@ fn check(body: *const Body) ValidationError!void {
         },
         .observation => |*o| switch (o.*) {
             .link_requested => |*l| {
-                if (!validUrl(l.url.slice())) return error.InvalidInput;
+                if (!validUrl(try text(&l.url))) return error.InvalidInput;
                 if (l.callback_port) |port| {
                     if (port == 0) return error.InvalidInput;
                 }
@@ -238,37 +259,42 @@ fn check(body: *const Body) ValidationError!void {
     }
 }
 
+/// The bytes of a text field, refusing a length past its bound before anything reads it.
+fn text(t: anytype) ValidationError![]const u8 {
+    return t.checkedSlice() orelse error.InvalidInput;
+}
+
 fn checkCall(call: *const Call) ValidationError!void {
     switch (call.*) {
-        .computers_setup => |*a| try checkName(a.name.slice()),
+        .computers_setup => |*a| try checkName(try text(&a.name)),
         .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop => {},
         .network_set_mode => {},
         .network_allow_host, .network_revoke_host => |*a| {
-            if (!validHost(a.host.slice())) return error.InvalidHost;
+            if (!validHost(try text(&a.host))) return error.InvalidHost;
         },
         .secrets_add => |*a| {
-            if (!validSecretName(a.name.slice())) return error.InvalidInput;
-            const hosts = a.allowed_hosts.constSlice();
+            if (!validSecretName(try text(&a.name))) return error.InvalidInput;
+            const hosts = a.allowed_hosts.checkedSlice() orelse return error.InvalidInput;
             for (hosts, 0..) |*host, i| {
-                if (!validHost(host.slice())) return error.InvalidHost;
+                if (!validHost(try text(host))) return error.InvalidHost;
                 for (hosts[0..i]) |*earlier| {
                     if (earlier.eql(host)) return error.InvalidInput;
                 }
             }
         },
         .secrets_attach => |*a| {
-            if (!validEnvVar(a.env_var.slice())) return error.InvalidInput;
+            if (!validEnvVar(try text(&a.env_var))) return error.InvalidInput;
         },
         .secrets_detach, .secrets_delete => {},
         .checkpoints_create => |*a| if (a.label) |*label| {
-            if (!validLabel(label.slice())) return error.InvalidInput;
+            if (!validLabel(try text(label))) return error.InvalidInput;
         },
         .checkpoints_restore => |a| {
             if (ids.raw(a.checkpoint) == 0) return error.InvalidInput;
         },
         .checkpoints_fork => |*a| {
             if (ids.raw(a.checkpoint) == 0) return error.InvalidInput;
-            try checkName(a.name.slice());
+            try checkName(try text(&a.name));
         },
         .links_approve, .links_deny => {},
         .ports_open => |a| {
@@ -385,92 +411,4 @@ fn publicIpv4(host: []const u8) bool {
     if (a == 192 and b == 168) return false;
     if (a == 100 and b >= 64 and b <= 127) return false;
     return true;
-}
-
-const testing = std.testing;
-
-test "hosts: public names and addresses pass, local ones are refused" {
-    for ([_][]const u8{ "api.example.com", "a.b", "x-1.example.org", "8.8.8.8", "1.1.1.1" }) |h| {
-        try testing.expect(validHost(h));
-    }
-    for ([_][]const u8{
-        "",            "localhost",   "printer.local", "a.localhost", "127.0.0.1",  "10.1.2.3",
-        "172.16.0.1",  "192.168.1.1", "169.254.1.1",   "0.0.0.0",     "100.64.0.1", "224.0.0.1",
-        "Example.com", "a..b",        "-a.com",        "a.com.",      "*.a.com",    "a.com:443",
-        "1.2.3",       "1.2.3.4.5",   "01.2.3.4",      "a.123",       "256.1.1.1",
-    }) |h| {
-        try testing.expect(!validHost(h));
-    }
-}
-
-test "names, variables, labels and urls" {
-    try testing.expect(validComputerName("main"));
-    try testing.expect(!validComputerName("Main"));
-    try testing.expect(!validComputerName("1main"));
-    try testing.expect(validEnvVar("GITHUB_TOKEN"));
-    try testing.expect(!validEnvVar("github_token"));
-    try testing.expect(validUrl("https://example.com/auth?x=1"));
-    try testing.expect(!validUrl("file:///etc/passwd"));
-    try testing.expect(!validUrl("https://"));
-}
-
-fn frameOf(kind: api.Kind, session: u64, number: u64, body: []const u8) checked.Overflow!Raw {
-    return .{ .frame = .{
-        .origin = .host,
-        .header = .{
-            .version = api.version,
-            .kind = kind,
-            .body_size = try checked.narrow(u32, body.len),
-            .body_crc = api.crc32c(body),
-            .session = session,
-            .number = number,
-        },
-        .body = body,
-    } };
-}
-
-test "a request becomes an input, and its secret value is left out" {
-    var buf: [8192]u8 = undefined;
-    var hosts: api.SecretHosts = .{};
-    try hosts.append(try api.Host.init("api.github.com"));
-    const call: api.Call = .{ .secrets = .{ .add = .{
-        .name = try api.SecretName.init("github"),
-        .allowed_hosts = hosts,
-        .value = try api.SecretValue.init("ghp_value"),
-    } } };
-    const bytes = try api.encodeToBuffer(api.Call, &call, &buf);
-    const in = try validate(&try frameOf(.request, 1, 1, bytes));
-    switch (in.body) {
-        .request => |r| switch (r.call) {
-            .secrets_add => |meta| try testing.expectEqualStrings("github", meta.name.slice()),
-            else => return error.TestUnexpectedResult,
-        },
-        else => return error.TestUnexpectedResult,
-    }
-    var body_buf: [8192]u8 = undefined;
-    const encoded = try api.encodeToBuffer(Body, &in.body, &body_buf);
-    try testing.expect(std.mem.indexOf(u8, encoded, "ghp_value") == null);
-}
-
-test "reads, bad hosts, bad numbers and versions are refused" {
-    var buf: [1024]u8 = undefined;
-    const read: api.Call = .{ .computers = .list };
-    try testing.expectError(error.InvalidInput, validate(&try frameOf(.request, 1, 1, try api.encodeToBuffer(api.Call, &read, &buf))));
-
-    const bad_host: api.Call = .{ .network = .{ .allow_host = .{ .computer = ids.make(ids.ComputerId, 1), .host = try api.Host.init("127.0.0.1") } } };
-    const bad_host_bytes = try api.encodeToBuffer(api.Call, &bad_host, &buf);
-    try testing.expectError(error.InvalidHost, validate(&try frameOf(.request, 1, 1, bad_host_bytes)));
-    try testing.expectEqual(api.ErrorCode.invalid_host, refusal(error.InvalidHost));
-
-    const start: api.Call = .{ .computers = .{ .start = .{ .computer = ids.make(ids.ComputerId, 1) } } };
-    const start_bytes = try api.encodeToBuffer(api.Call, &start, &buf);
-    try testing.expectError(error.InvalidInput, validate(&try frameOf(.request, 1, 0, start_bytes)));
-    try testing.expectError(error.InvalidInput, validate(&try frameOf(.request, 0, 1, start_bytes)));
-    var raw = try frameOf(.request, 1, 1, start_bytes);
-    raw.frame.header.version = 2;
-    try testing.expectError(error.VersionUnsupported, validate(&raw));
-    raw = try frameOf(.request, 1, 1, start_bytes);
-    raw.frame.header.body_crc +%= 1;
-    try testing.expectError(error.InvalidInput, validate(&raw));
-    try testing.expectError(error.InvalidInput, validate(&try frameOf(.register, 1, 0, "")));
 }

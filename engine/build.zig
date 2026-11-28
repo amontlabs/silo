@@ -3,7 +3,16 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     // The engine ships with runtime safety checks on (`tigerstyle-by-place`).
-    const optimize = b.option(std.builtin.Optimize, "optimize", "Optimization mode (default: safe)") orelse .safe;
+    const optimize = b.option(std.builtin.Optimize, "optimize", "Optimization mode: safe (default) or debug") orelse .safe;
+    switch (optimize) {
+        .debug, .safe => {},
+        // Every build of the engine keeps its runtime safety checks.
+        .fast, .small => std.process.fatal("the engine is built only with runtime safety checks on: -Doptimize=safe or debug, not {t}", .{optimize}),
+    }
+    switch (b.graph.release_mode) {
+        .off, .any, .safe => {},
+        .fast, .small => std.process.fatal("the engine is built only with runtime safety checks on: --release=safe, not {t}", .{b.graph.release_mode}),
+    }
 
     const engine = b.addModule("engine", .{
         .root_source_file = b.path("src/engine.zig"),

@@ -70,6 +70,8 @@ pub const Outputs = struct {
     last_event: u64 = 0,
     effects: api.List(EffectRow, limits.effects_per_input_max) = .{},
     answer: ?Answer = null,
+    /// The awake time at which the core wants the clock as an input, when it waits for one.
+    deadline_awake_ns: ?u64 = null,
 };
 
 pub fn apply(state: *State, in: *const Input, out: *Outputs) Error!void {
@@ -94,6 +96,18 @@ pub fn applyPlanted(comptime p: Planted, state: *State, in: *const Input, out: *
         state.last_input = ctx.input_seq;
         if (out.first_event != 0) state.ring.markEnd();
     }
+    out.deadline_awake_ns = deadline(state);
+}
+
+/// When the core next needs the clock: now, if links are already due, or when the next one is.
+fn deadline(state: *const State) ?u64 {
+    var next: ?u64 = null;
+    for (state.links.constSlice()) |*link| {
+        const due = link.requested_awake_ns +| limits.link_ttl_ns;
+        next = if (next) |n| @min(n, due) else due;
+    }
+    const n = next orelse return null;
+    return @max(n, state.awake_ns);
 }
 
 const Ctx = struct {
@@ -120,6 +134,8 @@ fn emit(ctx: *Ctx, event: api.Event) Error!void {
     };
     if (ctx.out.first_event == 0) ctx.out.first_event = seq;
     ctx.out.last_event = seq;
+    // One input's events fit in one message (`limits.events_per_input_max`).
+    std.debug.assert(seq - ctx.out.first_event < limits.events_per_input_max);
     ctx.out.changed = true;
 }
 
@@ -161,6 +177,20 @@ fn register(ctx: *Ctx, r: input.Register) Error!void {
 }
 
 fn request(comptime p: Planted, ctx: *Ctx, r: *const input.Request) Error!void {
+    // Where a call comes from is checked first: a call from inside a computer never reads or
+    // uses a session of your Mac.
+    switch (r.origin) {
+        .host => {},
+        .computer => {
+            ctx.out.answer = .{ .reply = refuse(.not_allowed) };
+            return;
+        },
+    }
+    // A session of another history is not this history's session of the same number.
+    if (r.history != ctx.state.history) {
+        ctx.out.answer = .{ .reply = refuse(.session_evicted) };
+        return;
+    }
     const index = switch (sessions.check(p, ctx.state, r)) {
         .fresh => |i| i,
         .repeat => |reply| {
@@ -172,10 +202,7 @@ fn request(comptime p: Planted, ctx: *Ctx, r: *const input.Request) Error!void {
             return;
         },
     };
-    const reply: api.Reply = switch (r.origin) {
-        .host => try execute(ctx, &r.call),
-        .computer => refuse(.not_allowed),
-    };
+    const reply = try execute(ctx, &r.call);
     switch (reply) {
         .accepted => {},
         .refused => |code| try emit(ctx, .{ .call_refused = .{ .session = r.session, .number = r.number, .code = code } }),
@@ -231,7 +258,7 @@ fn startOperation(
     const op = try nextId(ids.OperationId, &state.next.operation);
     const effect_id = try nextId(ids.EffectId, &state.next.effect);
     const row: EffectRow = .{ .id = effect_id, .op = op, .effect = effect };
-    state.operations.append(.{ .id = op, .computer = computer, .kind = kind, .effect = effect_id, .before = before }) catch |err| switch (err) {
+    state.operations.append(.{ .id = op, .computer = computer, .kind = kind, .effect = effect_id, .before = before, .port_finished = false }) catch |err| switch (err) {
         error.Full => return error.CountersExhausted,
     };
     state.effects.append(row) catch |err| switch (err) {
@@ -249,9 +276,130 @@ fn startOperation(
     return op;
 }
 
-fn issued(checkpoint: ids.CheckpointId, state: *const State) bool {
+/// Whether a checkpoint may exist: it was handed out, its creation is not under way, and it did
+/// not lately fail. The catalog on disk answers for the rest.
+fn knownCheckpoint(checkpoint: ids.CheckpointId, state: *const State) bool {
     const raw = ids.raw(checkpoint);
-    return raw != 0 and raw < state.next.checkpoint;
+    if (raw == 0 or raw >= state.next.checkpoint) return false;
+    for (state.failed_checkpoints.constSlice()) |failed| {
+        if (failed == checkpoint) return false;
+    }
+    for (state.effects.constSlice()) |*row| {
+        if (touches(&row.effect).checkpoint_created) |created| {
+            if (created == checkpoint) return false;
+        }
+    }
+    return true;
+}
+
+/// What an effect under way works on, to refuse a call that would race with it.
+const Touch = struct {
+    computer: ?ids.ComputerId = null,
+    secret: ?ids.SecretId = null,
+    host: ?*const api.Host = null,
+    env_var: ?*const api.EnvVar = null,
+    port: ?ids.PortId = null,
+    checkpoint_created: ?ids.CheckpointId = null,
+    kind: enum { computer, network_mode, host, attachment, secret, checkpoint, link, port },
+    /// For `host`: whether it allows; for `attachment`: whether it attaches.
+    adds: bool = false,
+};
+
+fn touches(effect: *const Effect) Touch {
+    return switch (effect.*) {
+        .setup_computer => |*e| .{ .computer = e.computer, .kind = .computer },
+        .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer => |e| .{ .computer = e.computer, .kind = .computer },
+        .update_network_mode => |e| .{ .computer = e.computer, .kind = .network_mode },
+        .allow_host => |*e| .{ .computer = e.computer, .host = &e.host, .kind = .host, .adds = true },
+        .revoke_host => |*e| .{ .computer = e.computer, .host = &e.host, .kind = .host },
+        .attach_secret => |*e| .{ .computer = e.computer, .secret = e.secret, .env_var = &e.env_var, .kind = .attachment, .adds = true },
+        .detach_secret => |e| .{ .computer = e.computer, .secret = e.secret, .kind = .attachment },
+        .delete_secret => |e| .{ .secret = e.secret, .kind = .secret },
+        .create_checkpoint => |*e| .{ .computer = e.computer, .checkpoint_created = e.checkpoint, .kind = .checkpoint },
+        .restore_checkpoint => |e| .{ .computer = e.computer, .kind = .checkpoint },
+        .fork_computer => |*e| .{ .computer = e.fork, .kind = .computer },
+        .open_link => |*e| .{ .computer = e.computer, .kind = .link },
+        .open_link_and_callback => |*e| .{ .computer = e.link.computer, .port = e.port.port, .kind = .port },
+        .open_port => |e| .{ .computer = e.computer, .port = e.port, .kind = .port },
+        .close_port => |e| .{ .port = e.port, .kind = .port },
+    };
+}
+
+fn sameComputer(a: ?ids.ComputerId, b: ids.ComputerId) bool {
+    return if (a) |id| id == b else false;
+}
+
+fn sameSecret(a: ?ids.SecretId, b: ids.SecretId) bool {
+    return if (a) |id| id == b else false;
+}
+
+/// Effects under way on host `host` of `computer`, and how many of them allow it.
+fn pendingHost(state: *const State, computer: ids.ComputerId, host: *const api.Host) struct { same: bool, allows: usize } {
+    var same = false;
+    var allows: usize = 0;
+    for (state.effects.constSlice()) |*row| {
+        const t = touches(&row.effect);
+        switch (t.kind) {
+            .host => {},
+            .computer, .network_mode, .attachment, .secret, .checkpoint, .link, .port => continue,
+        }
+        if (!sameComputer(t.computer, computer)) continue;
+        if (t.adds) allows += 1;
+        if (t.host.?.eql(host)) same = true;
+    }
+    return .{ .same = same, .allows = allows };
+}
+
+fn pendingMode(state: *const State, computer: ids.ComputerId) bool {
+    for (state.effects.constSlice()) |*row| {
+        const t = touches(&row.effect);
+        switch (t.kind) {
+            .network_mode => if (sameComputer(t.computer, computer)) return true,
+            .computer, .host, .attachment, .secret, .checkpoint, .link, .port => {},
+        }
+    }
+    return false;
+}
+
+/// Whether an effect under way changes secret `secret` (or, when `computer` is given, its
+/// attachment to that computer), or attaches a secret as `env_var` on `computer`; and how many
+/// attachments are under way.
+fn pendingSecret(state: *const State, secret: ids.SecretId, computer: ?ids.ComputerId, env_var: ?*const api.EnvVar) struct { conflict: bool, attaches: usize } {
+    var conflict = false;
+    var attaches: usize = 0;
+    for (state.effects.constSlice()) |*row| {
+        const t = touches(&row.effect);
+        switch (t.kind) {
+            .secret => if (sameSecret(t.secret, secret)) {
+                conflict = true;
+            },
+            .attachment => {
+                if (t.adds) attaches += 1;
+                if (sameSecret(t.secret, secret)) {
+                    if (computer) |c| {
+                        if (sameComputer(t.computer, c)) conflict = true;
+                    } else {
+                        conflict = true;
+                    }
+                }
+                if (env_var) |env| {
+                    if (t.env_var) |pending_env| {
+                        if (sameComputer(t.computer, computer.?) and pending_env.eql(env)) conflict = true;
+                    }
+                }
+            },
+            .computer, .network_mode, .host, .checkpoint, .link, .port => {},
+        }
+    }
+    return .{ .conflict = conflict, .attaches = attaches };
+}
+
+/// Whether any operation is under way on `computer`.
+fn pendingOnComputer(state: *const State, computer: ids.ComputerId) bool {
+    for (state.operations.constSlice()) |*op| {
+        if (sameComputer(op.computer, computer)) return true;
+    }
+    return false;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -358,6 +506,11 @@ fn control(ctx: *Ctx, id: ids.ComputerId, control_kind: Control) Error!api.Reply
         .start, .stop, .pause, .@"resume" => {},
     }
     if (c.op != null) return refuse(.operation_under_way);
+    switch (control_kind) {
+        // A computer is dropped only with nothing under way on it.
+        .drop => if (pendingOnComputer(state, id)) return refuse(.operation_under_way),
+        .start, .stop, .pause, .@"resume" => {},
+    }
     const target = switch (controlTarget(control_kind, c.role, c.state)) {
         .to => |s| s,
         .refused => |code| return refuse(code),
@@ -384,6 +537,7 @@ fn control(ctx: *Ctx, id: ids.ComputerId, control_kind: Control) Error!api.Reply
 
 fn setMode(ctx: *Ctx, a: api.SetMode) Error!api.Reply {
     if (state_mod.indexOf(&ctx.state.computers, a.computer) == null) return refuse(.unknown_computer);
+    if (pendingMode(ctx.state, a.computer)) return refuse(.operation_under_way);
     if (!roomForOperation(ctx)) return refuse(.table_full);
     const op = try startOperation(ctx, a.computer, .set_mode, .{ .update_network_mode = a }, null, false);
     return accept(.{ .op = op });
@@ -399,14 +553,18 @@ fn hostIndex(c: *const api.ComputerRow, host: *const api.Host) ?usize {
 fn allowHost(ctx: *Ctx, a: *const api.HostChange) Error!api.Reply {
     const i = state_mod.indexOf(&ctx.state.computers, a.computer) orelse return refuse(.unknown_computer);
     const c = &ctx.state.computers.items[i];
+    const pending = pendingHost(ctx.state, a.computer, &a.host);
+    if (pending.same) return refuse(.operation_under_way);
     if (hostIndex(c, &a.host) != null) return accept(.{});
-    if (c.hosts.isFull() or !roomForOperation(ctx)) return refuse(.table_full);
+    // Hosts being allowed count against the table, so their completion always has room.
+    if (c.hosts.len + pending.allows >= limits.allowed_hosts_per_computer or !roomForOperation(ctx)) return refuse(.table_full);
     const op = try startOperation(ctx, a.computer, .allow_host, .{ .allow_host = a.* }, null, false);
     return accept(.{ .op = op });
 }
 
 fn revokeHost(ctx: *Ctx, a: *const api.HostChange) Error!api.Reply {
     const i = state_mod.indexOf(&ctx.state.computers, a.computer) orelse return refuse(.unknown_computer);
+    if (pendingHost(ctx.state, a.computer, &a.host).same) return refuse(.operation_under_way);
     if (hostIndex(&ctx.state.computers.items[i], &a.host) == null) return accept(.{});
     if (!roomForOperation(ctx)) return refuse(.table_full);
     const op = try startOperation(ctx, a.computer, .revoke_host, .{ .revoke_host = a.* }, null, false);
@@ -432,7 +590,7 @@ fn addSecret(ctx: *Ctx, a: *const input.SecretMeta) Error!api.Reply {
     for (a.allowed_hosts.constSlice()) |*host| {
         try emit(ctx, .{ .secret_host = .{ .secret = id, .host = host.* } });
     }
-    return accept(.{ .secret = id });
+    return accept(.{ .secret = id, .secret_name = a.name, .allowed_hosts = a.allowed_hosts });
 }
 
 fn attachSecret(ctx: *Ctx, a: *const api.Attach) Error!api.Reply {
@@ -444,15 +602,19 @@ fn attachSecret(ctx: *Ctx, a: *const api.Attach) Error!api.Reply {
             return refuse(.invalid_input);
         }
     }
-    if (state.attachments.isFull() or !roomForOperation(ctx)) return refuse(.table_full);
+    const pending = pendingSecret(state, a.secret, a.computer, &a.env_var);
+    if (pending.conflict) return refuse(.operation_under_way);
+    // Attachments under way count against the table, so their completion always has room.
+    if (state.attachments.len + pending.attaches >= limits.secret_attachments or !roomForOperation(ctx)) return refuse(.table_full);
     const op = try startOperation(ctx, a.computer, .attach_secret, .{ .attach_secret = a.* }, null, false);
-    return accept(.{ .op = op, .secret = a.secret, .computer = a.computer });
+    return accept(.{ .op = op, .secret = a.secret, .computer = a.computer, .placeholder = api.placeholder(a.secret) });
 }
 
 fn detachSecret(ctx: *Ctx, a: api.Detach) Error!api.Reply {
     const state = ctx.state;
     if (state_mod.indexOf(&state.secrets, a.secret) == null) return refuse(.unknown_secret);
     if (state_mod.indexOf(&state.computers, a.computer) == null) return refuse(.unknown_computer);
+    if (pendingSecret(state, a.secret, a.computer, null).conflict) return refuse(.operation_under_way);
     if (state_mod.indexOfAttachment(state, a.secret, a.computer) == null) return refuse(.invalid_input);
     if (!roomForOperation(ctx)) return refuse(.table_full);
     const op = try startOperation(ctx, a.computer, .detach_secret, .{ .detach_secret = a }, null, false);
@@ -461,6 +623,7 @@ fn detachSecret(ctx: *Ctx, a: api.Detach) Error!api.Reply {
 
 fn deleteSecret(ctx: *Ctx, secret: ids.SecretId) Error!api.Reply {
     if (state_mod.indexOf(&ctx.state.secrets, secret) == null) return refuse(.unknown_secret);
+    if (pendingSecret(ctx.state, secret, null, null).conflict) return refuse(.operation_under_way);
     if (!roomForOperation(ctx)) return refuse(.table_full);
     const op = try startOperation(ctx, null, .delete_secret, .{ .delete_secret = .{ .secret = secret } }, null, false);
     return accept(.{ .op = op });
@@ -499,7 +662,7 @@ fn restoreCheckpoint(ctx: *Ctx, a: api.Restore) Error!api.Reply {
     const i = state_mod.indexOf(&state.computers, a.computer) orelse return refuse(.unknown_computer);
     const c = &state.computers.items[i];
     if (c.op != null) return refuse(.operation_under_way);
-    if (!issued(a.checkpoint, state)) return refuse(.unknown_checkpoint);
+    if (!knownCheckpoint(a.checkpoint, state)) return refuse(.unknown_checkpoint);
     if (!settled(c.state)) return refuse(.invalid_state);
     if (!roomForOperation(ctx)) return refuse(.table_full);
     const before = c.state;
@@ -512,7 +675,7 @@ fn restoreCheckpoint(ctx: *Ctx, a: api.Restore) Error!api.Reply {
 fn fork(ctx: *Ctx, a: *const api.Fork) Error!api.Reply {
     const state = ctx.state;
     const i = state_mod.indexOf(&state.computers, a.computer) orelse return refuse(.unknown_computer);
-    if (!issued(a.checkpoint, state)) return refuse(.unknown_checkpoint);
+    if (!knownCheckpoint(a.checkpoint, state)) return refuse(.unknown_checkpoint);
     for (state.computers.constSlice()) |*c| {
         if (c.name.eql(&a.name)) return refuse(.invalid_input);
     }
@@ -546,6 +709,14 @@ fn portBusy(state: *const State, computer: ids.ComputerId, guest_port: u16) bool
     return false;
 }
 
+/// Whether any port, of any computer, holds `host_port` on your Mac.
+fn hostPortTaken(state: *const State, host_port: u16) bool {
+    for (state.ports.constSlice()) |*p| {
+        if (p.host_port == host_port) return true;
+    }
+    return false;
+}
+
 /// The lowest host port no port holds. There is one while the table of ports is not full.
 fn freeHostPort(state: *const State) Error!u16 {
     var candidate: u16 = limits.host_port_first;
@@ -563,14 +734,14 @@ fn freeHostPort(state: *const State) Error!u16 {
     return error.CountersExhausted;
 }
 
-fn addPort(ctx: *Ctx, computer: ids.ComputerId, guest_port: u16, kind: api.PortKind) Error!effects.OpenPort {
+fn addPort(ctx: *Ctx, computer: ids.ComputerId, guest_port: u16, host_port: u16, kind: api.PortKind) Error!effects.OpenPort {
     const state = ctx.state;
     const id = try nextId(ids.PortId, &state.next.port);
     const row: api.PortRow = .{
         .id = id,
         .computer = computer,
         .guest_port = guest_port,
-        .host_port = try freeHostPort(state),
+        .host_port = host_port,
         .kind = kind,
         .state = .opening,
     };
@@ -586,16 +757,18 @@ fn approveLink(ctx: *Ctx, id: ids.LinkId) Error!api.Reply {
     const i = state_mod.indexOf(&state.links, id) orelse return refuse(.unknown_link);
     const link = state.links.items[i];
     if (expired(state, &link)) return refuse(.expired);
-    if (link.callback_port) |guest_port| {
-        if (portBusy(state, link.computer, guest_port)) return refuse(.port_busy);
+    // The browser on your Mac is sent back to `localhost` at the port of the `redirect_uri`, so
+    // the callback port is that same port on your Mac, held by one computer at a time.
+    if (link.callback_port) |port| {
+        if (portBusy(state, link.computer, port) or hostPortTaken(state, port)) return refuse(.port_busy);
         if (state.ports.isFull()) return refuse(.table_full);
     }
     if (!roomForOperation(ctx)) return refuse(.table_full);
     state.links.orderedRemove(i);
     try emit(ctx, .{ .link_resolved = .{ .link = id, .outcome = .approved } });
     const open: effects.OpenLink = .{ .link = id, .computer = link.computer, .url = link.url };
-    if (link.callback_port) |guest_port| {
-        const port = try addPort(ctx, link.computer, guest_port, .oneshot_callback);
+    if (link.callback_port) |callback| {
+        const port = try addPort(ctx, link.computer, callback, callback, .oneshot_callback);
         const op = try startOperation(ctx, link.computer, .open_link, .{ .open_link_and_callback = .{
             .link = open,
             .port = port,
@@ -623,7 +796,7 @@ fn openPort(ctx: *Ctx, a: api.PortOpen) Error!api.Reply {
     }
     if (portBusy(state, a.computer, a.guest_port)) return refuse(.port_busy);
     if (state.ports.isFull() or !roomForOperation(ctx)) return refuse(.table_full);
-    const port = try addPort(ctx, a.computer, a.guest_port, a.kind);
+    const port = try addPort(ctx, a.computer, a.guest_port, try freeHostPort(state), a.kind);
     const op = try startOperation(ctx, a.computer, .open_port, .{ .open_port = port }, null, false);
     return accept(.{ .op = op, .port = port.port, .host_port = port.host_port });
 }
@@ -665,11 +838,11 @@ fn driverResult(ctx: *Ctx, r: effects.DriverResult) Error!void {
             }
         }
     }
-    const done = switch (r.outcome) {
-        .ok => true,
-        .failed => false,
+    const failure: ?api.ErrorCode = switch (r.outcome) {
+        .ok => null,
+        .failed => |f| f.code(),
     };
-    const outcome = try finish(ctx, &row.effect, &op, done);
+    const outcome = try finish(ctx, &row.effect, &op, failure);
     try emit(ctx, .{ .operation_finished = .{ .op = op.id, .outcome = outcome } });
 }
 
@@ -718,10 +891,12 @@ fn restoreBefore(ctx: *Ctx, op: *const state_mod.Operation, id: ids.ComputerId) 
     if (op.before) |before| try setComputerState(ctx, id, before);
 }
 
-/// Carries out what a driver's answer means, and says how the operation ended.
-fn finish(ctx: *Ctx, effect: *const Effect, op: *const state_mod.Operation, done: bool) Error!api.OperationOutcome {
+/// Carries out what a driver's answer means, and says how the operation ended. `failure` is
+/// the driver's named failure, null when the effect was carried out.
+fn finish(ctx: *Ctx, effect: *const Effect, op: *const state_mod.Operation, failure: ?api.ErrorCode) Error!api.OperationOutcome {
     const state = ctx.state;
-    const outcome: api.OperationOutcome = if (done) .done else .failed;
+    const done = failure == null;
+    const outcome: api.OperationOutcome = if (failure) |code| .{ .failed = code } else .done;
     switch (effect.*) {
         .setup_computer => |e| if (done) try setComputerState(ctx, e.computer, .stopped) else try removeComputer(ctx, e.computer),
         .fork_computer => |e| if (done) try setComputerState(ctx, e.fork, .stopped) else try removeComputer(ctx, e.fork),
@@ -731,16 +906,17 @@ fn finish(ctx: *Ctx, effect: *const Effect, op: *const state_mod.Operation, done
         .resume_computer => |e| if (done) try setComputerState(ctx, e.computer, .running) else try restoreBefore(ctx, op, e.computer),
         .drop_computer => |e| if (done) try removeComputer(ctx, e.computer) else try restoreBefore(ctx, op, e.computer),
         .update_network_mode => |e| if (done) {
-            const i = state_mod.indexOf(&state.computers, e.computer) orelse return .failed;
+            const i = state_mod.indexOf(&state.computers, e.computer) orelse return .{ .failed = .unknown_computer };
             state.computers.items[i].network_mode = e.mode;
             try emit(ctx, .{ .network_mode = e });
         },
         .allow_host => |*e| if (done) {
-            const i = state_mod.indexOf(&state.computers, e.computer) orelse return .failed;
+            const i = state_mod.indexOf(&state.computers, e.computer) orelse return .{ .failed = .unknown_computer };
             const c = &state.computers.items[i];
             if (hostIndex(c, &e.host) == null) {
+                // Room was kept when the call was accepted.
                 c.hosts.append(e.host) catch |err| switch (err) {
-                    error.Full => return .failed,
+                    error.Full => return .{ .failed = .table_full },
                 };
                 try emit(ctx, .{ .host_allowed = e.* });
             }
@@ -754,13 +930,14 @@ fn finish(ctx: *Ctx, effect: *const Effect, op: *const state_mod.Operation, done
             }
         },
         .attach_secret => |*e| if (done) {
-            if (state_mod.indexOf(&state.secrets, e.secret) == null) return .failed;
-            if (state_mod.indexOf(&state.computers, e.computer) == null) return .failed;
+            if (state_mod.indexOf(&state.secrets, e.secret) == null) return .{ .failed = .unknown_secret };
+            if (state_mod.indexOf(&state.computers, e.computer) == null) return .{ .failed = .unknown_computer };
             for (state.attachments.constSlice()) |*row| {
-                if (row.computer == e.computer and (row.secret == e.secret or row.env_var.eql(&e.env_var))) return .failed;
+                if (row.computer == e.computer and (row.secret == e.secret or row.env_var.eql(&e.env_var))) return .{ .failed = .invalid_input };
             }
+            // Room was kept when the call was accepted.
             state.attachments.append(.{ .secret = e.secret, .computer = e.computer, .env_var = e.env_var }) catch |err| switch (err) {
-                error.Full => return .failed,
+                error.Full => return .{ .failed = .table_full },
             };
             try emit(ctx, .{ .secret_attached = e.* });
         },
@@ -784,24 +961,36 @@ fn finish(ctx: *Ctx, effect: *const Effect, op: *const state_mod.Operation, done
             try emit(ctx, .{ .secret_deleted = e });
         },
         .create_checkpoint => |e| if (done) {
-            const i = state_mod.indexOf(&state.computers, e.computer) orelse return .failed;
+            const i = state_mod.indexOf(&state.computers, e.computer) orelse return .{ .failed = .unknown_computer };
             state.computers.items[i].last_checkpoint = e.checkpoint;
             try emit(ctx, .{ .computer_checkpoint = .{ .computer = e.computer, .checkpoint = e.checkpoint } });
+        } else {
+            // A checkpoint that was never made is never restored or forked.
+            if (state.failed_checkpoints.isFull()) state.failed_checkpoints.orderedRemove(0);
+            state.failed_checkpoints.append(e.checkpoint) catch |err| switch (err) {
+                error.Full => return error.CountersExhausted,
+            };
         },
         .restore_checkpoint => |e| {
             try restoreBefore(ctx, op, e.computer);
             if (done) {
-                const i = state_mod.indexOf(&state.computers, e.computer) orelse return .failed;
+                const i = state_mod.indexOf(&state.computers, e.computer) orelse return .{ .failed = .unknown_computer };
                 state.computers.items[i].last_checkpoint = e.checkpoint;
                 try emit(ctx, .{ .computer_checkpoint = .{ .computer = e.computer, .checkpoint = e.checkpoint } });
             }
         },
         .open_link => {},
-        .open_link_and_callback => |*e| if (done) try setPortState(ctx, e.port.port, .open) else try removePort(ctx, e.port.port),
-        .open_port => |e| if (done) try setPortState(ctx, e.port, .open) else try removePort(ctx, e.port),
-        .close_port => |e| if (done) try removePort(ctx, e.port) else try setPortState(ctx, e.port, .open),
+        .open_link_and_callback => |*e| try portOpened(ctx, op, e.port.port, done),
+        .open_port => |e| try portOpened(ctx, op, e.port, done),
+        .close_port => |e| if (done or op.port_finished) try removePort(ctx, e.port) else try setPortState(ctx, e.port, .open),
     }
     return outcome;
+}
+
+/// A port's opening ended. A one-shot port that already forwarded its response closes.
+fn portOpened(ctx: *Ctx, op: *const state_mod.Operation, port: ids.PortId, done: bool) Error!void {
+    if (done and !op.port_finished) return setPortState(ctx, port, .open);
+    return removePort(ctx, port);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -840,295 +1029,51 @@ fn observation(ctx: *Ctx, o: *const input.Observation) Error!void {
             }
             switch (p.state) {
                 .open => try removePort(ctx, ref.port),
-                .opening, .closing => {},
+                // The driver's answer about the port is still to come: once it comes, the port
+                // closes.
+                .opening, .closing => {
+                    const oi = portOperation(state, ref.port) orelse return;
+                    if (state.operations.items[oi].port_finished) return;
+                    state.operations.items[oi].port_finished = true;
+                    ctx.out.changed = true;
+                },
             }
         },
     }
 }
 
+/// The operation that opens or closes `port`, if one is under way.
+fn portOperation(state: *const State, port: ids.PortId) ?usize {
+    for (state.effects.constSlice()) |*row| {
+        const t = touches(&row.effect);
+        switch (t.kind) {
+            .port => {},
+            .computer, .network_mode, .host, .attachment, .secret, .checkpoint, .link => continue,
+        }
+        if (t.port.? == port) return state_mod.indexOf(&state.operations, row.op);
+    }
+    return null;
+}
+
 fn clock(ctx: *Ctx, c: input.Clock) Error!void {
     const state = ctx.state;
-    if (c.awake_ns <= state.awake_ns) return;
-    state.awake_ns = c.awake_ns;
-    ctx.out.changed = true;
+    if (c.awake_ns < state.awake_ns) return;
+    if (c.awake_ns > state.awake_ns) {
+        state.awake_ns = c.awake_ns;
+        ctx.out.changed = true;
+    }
+    // At most `link_expiries_per_tick` links expire per tick; the deadline asks for the clock
+    // again at once when more are due.
+    var expired_now: usize = 0;
     var i: usize = 0;
-    while (i < state.links.len) {
+    while (i < state.links.len and expired_now < limits.link_expiries_per_tick) {
         if (expired(state, &state.links.items[i])) {
             const id = state.links.items[i].id;
             state.links.orderedRemove(i);
             try emit(ctx, .{ .link_resolved = .{ .link = id, .outcome = .expired } });
+            expired_now += 1;
         } else {
             i += 1;
         }
     }
-}
-
-// ---------------------------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------------------------
-
-const testing = std.testing;
-
-const Harness = struct {
-    state: *State,
-    view: *projection.Projection,
-    out: Outputs = .{},
-    buf: [8192]u8 = undefined,
-
-    fn init() !Harness {
-        const state = try testing.allocator.create(State);
-        state.init(ids.make(ids.HistoryId, 7));
-        const view = try testing.allocator.create(projection.Projection);
-        view.fill(state);
-        return .{ .state = state, .view = view };
-    }
-
-    fn deinit(h: *Harness) void {
-        testing.allocator.destroy(h.state);
-        testing.allocator.destroy(h.view);
-    }
-
-    fn run(h: *Harness, raw: input.Raw) !void {
-        const in = try input.validate(&raw);
-        try apply(h.state, &in, &h.out);
-    }
-
-    fn register(h: *Harness) !ids.SessionId {
-        try h.run(.{ .frame = .{ .origin = .host, .header = try header(.register, 0, 0, ""), .body = "" } });
-        return switch (h.out.answer.?) {
-            .registered => |id| id,
-            .reply => error.TestUnexpectedResult,
-        };
-    }
-
-    fn call(h: *Harness, session: ids.SessionId, number: u64, c: api.Call) !api.Reply {
-        const body = try api.encodeToBuffer(api.Call, &c, &h.buf);
-        try h.run(.{ .frame = .{ .origin = .host, .header = try header(.request, ids.raw(session), number, body), .body = body } });
-        return switch (h.out.answer.?) {
-            .reply => |r| r,
-            .registered => error.TestUnexpectedResult,
-        };
-    }
-
-    fn driverOk(h: *Harness) !void {
-        const row = h.out.effects.constSlice()[0];
-        try h.run(.{ .driver = .{ .effect = row.id, .op = row.op, .outcome = .ok } });
-    }
-
-    /// Brings the client view up to date and checks it equals the engine's state.
-    fn follow(h: *Harness) !void {
-        var batch: events.Batch = undefined;
-        switch (events.read(.none, &h.state.ring, h.state.history, h.view.history, h.view.seq, &batch)) {
-            .events => for (batch.constSlice()) |*record| try h.view.apply(record),
-            .resync => h.view.fill(h.state),
-        }
-        const fresh = try testing.allocator.create(projection.Projection);
-        defer testing.allocator.destroy(fresh);
-        fresh.fill(h.state);
-        try testing.expectEqualSlices(u8, &projection.digest(fresh), &projection.digest(h.view));
-    }
-};
-
-fn header(kind: api.Kind, session: u64, number: u64, body: []const u8) checked.Overflow!api.Header {
-    return .{
-        .version = api.version,
-        .kind = kind,
-        .body_size = try checked.narrow(u32, body.len),
-        .body_crc = api.crc32c(body),
-        .session = session,
-        .number = number,
-    };
-}
-
-fn acceptedOf(reply: api.Reply) !api.Accepted {
-    return switch (reply) {
-        .accepted => |a| a,
-        .refused => error.TestUnexpectedResult,
-    };
-}
-
-test "a call runs once, its repeat changes nothing, and a client follows every change" {
-    var h = try Harness.init();
-    defer h.deinit();
-    const s = try h.register();
-    try h.follow();
-
-    const setup_call: api.Call = .{ .computers = .{ .setup = .{ .name = try api.Name.init("main"), .network_mode = .limited } } };
-    const first = try acceptedOf(try h.call(s, 1, setup_call));
-    const main = first.computer.?;
-    try testing.expectEqual(@as(u16, 1), h.out.effects.len);
-    try h.follow();
-
-    // The reply is lost; the caller repeats the call while the operation is still under way.
-    const before_seq = h.state.ring.last;
-    const before = api.digest(State, h.state);
-    const again = try h.call(s, 1, setup_call);
-    try testing.expectEqualDeep(api.Reply{ .accepted = first }, again);
-    try testing.expect(!h.out.changed);
-    try testing.expectEqual(@as(u16, 0), h.out.effects.len);
-    try testing.expectEqual(before_seq, h.state.ring.last);
-    try testing.expectEqualSlices(u8, &before, &api.digest(State, h.state));
-
-    // The same number with other content, and an older number, are refused and change nothing.
-    const other: api.Call = .{ .computers = .{ .setup = .{ .name = try api.Name.init("other"), .network_mode = .open } } };
-    try testing.expectEqual(api.Reply{ .refused = .content_differs }, try h.call(s, 1, other));
-    try testing.expectEqual(api.Reply{ .refused = .invalid_input }, try h.call(s, 3, other));
-    try testing.expectEqualSlices(u8, &before, &api.digest(State, h.state));
-
-    // The driver finishes the setup; main starts.
-    _ = try h.call(s, 1, setup_call);
-    try h.run(.{ .driver = .{ .effect = ids.make(ids.EffectId, 1), .op = first.op.?, .outcome = .ok } });
-    try h.follow();
-    const start: api.Call = .{ .computers = .{ .start = .{ .computer = main } } };
-    _ = try acceptedOf(try h.call(s, 2, start));
-    try h.driverOk();
-    try h.follow();
-    try testing.expectEqual(api.Reply{ .refused = .number_too_low }, try h.call(s, 1, setup_call));
-    try testing.expectEqual(api.ComputerState.running, h.state.computers.items[0].state);
-
-    // A refused call is answered, numbered, and kept for its repeat.
-    try testing.expectEqual(api.Reply{ .refused = .invalid_state }, try h.call(s, 3, start));
-    try testing.expectEqual(api.Reply{ .refused = .invalid_state }, try h.call(s, 3, start));
-    try h.follow();
-
-    // A stale driver result changes nothing.
-    try h.run(.{ .driver = .{ .effect = ids.make(ids.EffectId, 1), .op = first.op.?, .outcome = .ok } });
-    try testing.expect(!h.out.changed);
-
-    // A call from inside a computer is refused in MVP.
-    const body = try api.encodeToBuffer(api.Call, &start, &h.buf);
-    try h.run(.{ .frame = .{ .origin = .computer, .header = try header(.request, ids.raw(s), 4, body), .body = body } });
-    try testing.expectEqual(api.Reply{ .refused = .not_allowed }, h.out.answer.?.reply);
-}
-
-test "links, callback ports, secrets and hosts follow their events" {
-    var h = try Harness.init();
-    defer h.deinit();
-    const s = try h.register();
-    const main = (try acceptedOf(try h.call(s, 1, .{ .computers = .{ .setup = .{ .name = try api.Name.init("main"), .network_mode = .limited } } }))).computer.?;
-    try h.driverOk();
-
-    var hosts: api.SecretHosts = .{};
-    try hosts.append(try api.Host.init("api.github.com"));
-    const added = try acceptedOf(try h.call(s, 2, .{ .secrets = .{ .add = .{
-        .name = try api.SecretName.init("github"),
-        .allowed_hosts = hosts,
-        .value = try api.SecretValue.init("ghp_secret_value"),
-    } } }));
-    _ = try acceptedOf(try h.call(s, 3, .{ .secrets = .{ .attach = .{
-        .secret = added.secret.?,
-        .computer = main,
-        .env_var = try api.EnvVar.init("GITHUB_TOKEN"),
-    } } }));
-    try h.driverOk();
-    _ = try acceptedOf(try h.call(s, 4, .{ .network = .{ .allow_host = .{ .computer = main, .host = try api.Host.init("pypi.org") } } }));
-    try h.driverOk();
-    try h.follow();
-    try testing.expectEqual(@as(u16, 1), h.state.attachments.len);
-    try testing.expectEqual(@as(u16, 1), h.state.computers.items[0].hosts.len);
-
-    try h.run(.{ .observation = .{ .link_requested = .{
-        .computer = main,
-        .url = try api.Url.init("https://accounts.example.com/auth?redirect_uri=http://127.0.0.1:8085/cb"),
-        .callback_port = 8085,
-    } } });
-    const link = h.state.links.items[0].id;
-    const approved = try acceptedOf(try h.call(s, 5, .{ .links = .{ .approve = .{ .link = link } } }));
-    try testing.expectEqual(limits.host_port_first, approved.host_port.?);
-    try h.driverOk();
-    try h.follow();
-    try h.run(.{ .observation = .{ .port_finished = .{ .port = approved.port.? } } });
-    try testing.expectEqual(@as(u16, 0), h.state.ports.len);
-    try testing.expectEqual(api.Reply{ .refused = .not_supported_in_mvp }, try h.call(s, 6, .{ .ports = .{ .open = .{ .computer = main, .guest_port = 3000, .kind = .forward } } }));
-
-    // A link left unanswered expires with the clock.
-    try h.run(.{ .observation = .{ .link_requested = .{ .computer = main, .url = try api.Url.init("https://example.com"), .callback_port = null } } });
-    try h.run(.{ .clock = .{ .awake_ns = limits.link_ttl_ns + 1 } });
-    try testing.expectEqual(@as(u16, 0), h.state.links.len);
-    try h.follow();
-
-    // The secret's value is in no saved byte of the core.
-    const saved = try testing.allocator.alloc(u8, codec.state_size_max);
-    defer testing.allocator.free(saved);
-    const bytes = try codec.encodeState(h.state, 1, saved);
-    try testing.expect(std.mem.indexOf(u8, bytes, "ghp_secret_value") == null);
-}
-
-test "a saved state and its log replay to the same state, and a torn tail is dropped" {
-    var h = try Harness.init();
-    defer h.deinit();
-    const saved = try testing.allocator.alloc(u8, codec.state_size_max);
-    defer testing.allocator.free(saved);
-    const saved_bytes = try codec.encodeState(h.state, 1, saved);
-
-    var slots: [4][limits.log_slot_size]u8 = undefined;
-    var written: [4][]const u8 = undefined;
-    const s = try h.register();
-    const calls = [_]api.Call{
-        .{ .computers = .{ .setup = .{ .name = try api.Name.init("main"), .network_mode = .closed } } },
-        .{ .computers = .{ .start = .{ .computer = ids.make(ids.ComputerId, 9) } } },
-    };
-    // Slot 0 holds the register; replay it from the raw input again.
-    {
-        const raw: input.Raw = .{ .frame = .{ .origin = .host, .header = try header(.register, 0, 0, ""), .body = "" } };
-        const in = try input.validate(&raw);
-        written[0] = try codec.encodeSlot(.{ .input = 1, .save = 1, .history = h.state.history, .wall_ns = 0, .awake_ns = 0 }, &in.body, &slots[0]);
-    }
-    for (calls, 0..) |c, i| {
-        const body = try api.encodeToBuffer(api.Call, &c, &h.buf);
-        const raw: input.Raw = .{ .frame = .{ .origin = .host, .header = try header(.request, ids.raw(s), i + 1, body), .body = body } };
-        const in = try input.validate(&raw);
-        try apply(h.state, &in, &h.out);
-        written[i + 1] = try codec.encodeSlot(.{ .input = h.state.last_input, .save = 1, .history = h.state.history, .wall_ns = 0, .awake_ns = 0 }, &in.body, &slots[i + 1]);
-    }
-    const expected = api.digest(State, h.state);
-
-    const back = try testing.allocator.create(State);
-    defer testing.allocator.destroy(back);
-    const replayed = try codec.replay(.none, back, saved_bytes, written[0..3]);
-    try testing.expectEqual(@as(usize, 3), replayed.applied);
-    try testing.expectEqualSlices(u8, &expected, &api.digest(State, back));
-
-    // A torn last write is dropped; a damaged slot before a good one is refused.
-    var torn = slots[3];
-    torn[100] ^= 0xff;
-    written[3] = torn[0..written[2].len];
-    const with_tail = try codec.replay(.none, back, saved_bytes, written[0..4]);
-    try testing.expect(with_tail.dropped_torn_tail);
-    try testing.expectEqualSlices(u8, &expected, &api.digest(State, back));
-    var damaged = slots[1];
-    damaged[60] ^= 0xff;
-    const middle = [_][]const u8{ written[0], damaged[0..written[1].len], written[2] };
-    try testing.expectError(error.LogDamaged, codec.replay(.none, back, saved_bytes, &middle));
-
-    // Unknown formats are refused by name.
-    var newer: [limits.log_slot_size]u8 = slots[1];
-    std.mem.writeInt(u16, newer[32..34], 2, .little);
-    var body: input.Body = undefined;
-    try testing.expectError(error.LogDamaged, codec.decodeSlot(newer[0..written[1].len], &body));
-    const newer_state = try testing.allocator.dupe(u8, saved_bytes);
-    defer testing.allocator.free(newer_state);
-    std.mem.writeInt(u16, newer_state[8..10], 2, .little);
-    try testing.expectError(error.VersionUnsupported, codec.decodeState(newer_state, back));
-    newer_state[8] = 1;
-    newer_state[200] ^= 1;
-    try testing.expectError(error.StateDamaged, codec.decodeState(newer_state, back));
-}
-
-test "a read of the ring never hands out a hole" {
-    var h = try Harness.init();
-    defer h.deinit();
-    // Fill the ring past its size with refused calls, one event each.
-    const s = try h.register();
-    var number: u64 = 1;
-    while (h.state.ring.last < limits.events + 10) : (number += 1) {
-        _ = try h.call(s, number, .{ .computers = .{ .start = .{ .computer = ids.make(ids.ComputerId, 99) } } });
-    }
-    var batch: events.Batch = undefined;
-    try testing.expectEqual(events.Read.resync, events.read(.none, &h.state.ring, h.state.history, h.state.history, ids.make(ids.EventSeq, 1), &batch));
-    try testing.expectEqual(events.Read.resync, events.read(.none, &h.state.ring, h.state.history, ids.make(ids.HistoryId, 8), h.state.lastEvent(), &batch));
-    try testing.expectEqual(events.Read.resync, events.read(.none, &h.state.ring, h.state.history, h.state.history, ids.make(ids.EventSeq, h.state.ring.last + 1), &batch));
-    const oldest = h.state.ring.oldest();
-    try testing.expectEqual(events.Read.events, events.read(.none, &h.state.ring, h.state.history, h.state.history, ids.make(ids.EventSeq, oldest - 1), &batch));
-    try testing.expectEqual(oldest, ids.raw(batch.items[0].seq));
 }

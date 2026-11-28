@@ -183,6 +183,7 @@ pub const ErrorCode = enum(u16) {
     write_failed = 31,
     state_damaged = 32,
     log_damaged = 33,
+    driver_failed = 34,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -208,6 +209,12 @@ pub fn Text(comptime max: u16) type {
         }
 
         pub fn slice(self: *const Self) []const u8 {
+            return self.bytes[0..self.len];
+        }
+
+        /// The text, or null when its length is past its bound. For values not yet validated.
+        pub fn checkedSlice(self: *const Self) ?[]const u8 {
+            if (self.len > max) return null;
             return self.bytes[0..self.len];
         }
 
@@ -246,6 +253,12 @@ pub fn List(comptime T: type, comptime max: u16) type {
         }
 
         pub fn constSlice(self: *const Self) []const T {
+            return self.items[0..self.len];
+        }
+
+        /// The items, or null when the length is past the bound. For values not yet validated.
+        pub fn checkedSlice(self: *const Self) ?[]const T {
+            if (self.len > max) return null;
             return self.items[0..self.len];
         }
 
@@ -317,7 +330,8 @@ pub const ComputerState = enum(u8) {
 pub const PortKind = enum(u8) { oneshot_callback = 1, forward = 2 };
 pub const PortState = enum(u8) { opening = 1, open = 2, closing = 3 };
 pub const LinkOutcome = enum(u8) { approved = 1, denied = 2, expired = 3 };
-pub const OperationOutcome = enum(u8) { done = 1, failed = 2 };
+/// How an operation ended. A failure carries its name.
+pub const OperationOutcome = union(enum(u8)) { done: void = 1, failed: ErrorCode = 2 };
 pub const OperationKind = enum(u8) {
     setup = 1,
     start = 2,
@@ -424,15 +438,34 @@ pub const Detach = struct { secret: SecretId, computer: ComputerId };
 pub const CheckpointCreate = struct { computer: ComputerId, label: ?Label };
 pub const Restore = struct { computer: ComputerId, checkpoint: CheckpointId };
 pub const Fork = struct { computer: ComputerId, checkpoint: CheckpointId, name: Name };
-pub const Diff = struct { computer: ComputerId, from: CheckpointId, to: CheckpointId };
+pub const Diff = struct { computer: ComputerId, from: CheckpointId, to: CheckpointId, after: ?u32 };
+pub const CheckpointsQuery = struct { computer: ComputerId, after: ?CheckpointId };
+pub const SecretsQuery = struct { after: ?SecretId };
+pub const LinksQuery = struct { after: ?LinkId };
 pub const PortOpen = struct { computer: ComputerId, guest_port: u16, kind: PortKind };
+/// Which kinds of record lines a query returns: one bit per kind, all when null.
+pub const RecordKind = enum(u6) {
+    model_call = 0,
+    tool_call = 1,
+    file_change = 2,
+    host_reached = 3,
+    control = 4,
+    gap = 5,
+    report = 6,
+};
+/// Whether a query returns facts Silo saw, reports from inside the computer, or both.
+pub const RecordIs = enum(u8) { all = 1, fact = 2, report = 3 };
 pub const RecordQuery = struct {
     computer: ComputerId,
     since_ns: ?i64,
     until_ns: ?i64,
+    kinds: ?u64,
+    is: RecordIs,
     limit: ?u32,
+    /// The line to continue after, from the previous page.
+    after_seq: ?u64,
 };
-pub const ReceiptsList = struct { computer: ComputerId, since_ns: ?i64, until_ns: ?i64 };
+pub const ReceiptsList = struct { computer: ComputerId, since_ns: ?i64, until_ns: ?i64, after: ?ReceiptId };
 pub const ReceiptBetween = struct { computer: ComputerId, from: CheckpointId, to: CheckpointId };
 pub const ReceiptGet = union(enum(u8)) { by_id: ReceiptId = 1, between: ReceiptBetween = 2 };
 pub const ReceiptExport = struct {
@@ -463,25 +496,33 @@ pub const NetworkCall = union(enum(u8)) {
 };
 pub const SecretsCall = union(enum(u8)) {
     add: SecretAdd = 1,
-    list: void = 2,
+    list: SecretsQuery = 2,
     attach: Attach = 3,
     detach: Detach = 4,
     delete: SecretRef = 5,
 };
 pub const CheckpointsCall = union(enum(u8)) {
     create: CheckpointCreate = 1,
-    list: ComputerRef = 2,
+    list: CheckpointsQuery = 2,
     restore: Restore = 3,
     fork: Fork = 4,
     diff: Diff = 5,
 };
-pub const LinksCall = union(enum(u8)) { list_pending: void = 1, approve: LinkRef = 2, deny: LinkRef = 3 };
+pub const LinksCall = union(enum(u8)) { list_pending: LinksQuery = 1, approve: LinkRef = 2, deny: LinkRef = 3 };
 pub const PortsCall = union(enum(u8)) { list: ComputerFilter = 1, open: PortOpen = 2, close: PortRef = 3 };
 pub const RecordCall = union(enum(u8)) { query: RecordQuery = 1, head: ComputerRef = 2, verify: ComputerRef = 3 };
 pub const ReceiptsCall = union(enum(u8)) {
     list: ReceiptsList = 1,
     get: ReceiptGet = 2,
     @"export": ReceiptExport = 3,
+};
+
+/// The body of a `request` or a `read`: the call, and the history its session belongs to. A
+/// session of another history is refused as `session_evicted`, so a session id of a rebuilt
+/// engine never stands for one of the history before.
+pub const Request = struct {
+    history: HistoryId,
+    call: Call,
 };
 
 pub const Call = union(Group) {
@@ -553,7 +594,14 @@ pub const Accepted = struct {
     link: ?LinkId = null,
     port: ?PortId = null,
     host_port: ?u16 = null,
+    /// `secrets.add`: the secret as the engine holds it.
+    secret_name: ?SecretName = null,
+    allowed_hosts: ?SecretHosts = null,
+    /// `secrets.attach`: what the computer sees in place of the secret.
+    placeholder: ?Placeholder = null,
 };
+
+pub const Placeholder = Text(40);
 
 pub const Reply = union(enum(u8)) {
     accepted: Accepted = 1,
@@ -562,10 +610,23 @@ pub const Reply = union(enum(u8)) {
 
 /// The placeholder a computer sees in place of an attached secret. It names the secret and is not
 /// secret itself.
-pub fn placeholder(secret: SecretId, out: *[40]u8) []const u8 {
-    return std.fmt.bufPrint(out, "silo-secret-{d}", .{@backingInt(secret)}) catch |err| switch (err) {
-        error.NoSpaceLeft => out[0..0],
+pub fn placeholder(secret: SecretId) Placeholder {
+    var out: Placeholder = .{};
+    const written = std.fmt.bufPrint(&out.bytes, "silo-secret-{d}", .{@backingInt(secret)}) catch |err| switch (err) {
+        // 40 bytes hold the prefix and any u64.
+        error.NoSpaceLeft => return out,
     };
+    out.len = @intCast(written.len);
+    return out;
+}
+
+/// The digest of a secret's value that a `secrets.add` request carries into the core in place
+/// of the value, so a repeat with another value is told apart. Keyed, so the digest on disk
+/// tells nothing about the value without the key, which stays outside the engine's files.
+pub fn secretValueDigest(key: *const [32]u8, value: []const u8) [32]u8 {
+    var out: [32]u8 = undefined;
+    std.crypto.auth.hmac.sha2.HmacSha256.create(&out, value, key);
+    return out;
 }
 
 pub const CallRefused = struct { session: SessionId, number: u64, code: ErrorCode };
@@ -630,6 +691,115 @@ pub const EventRecord = struct {
 
 pub const events_per_message_max = 48;
 
+// ---------------------------------------------------------------------------------------------
+// Replies to reads
+// ---------------------------------------------------------------------------------------------
+
+pub const RecorderState = enum(u8) { running = 1, behind = 2, stopped = 3 };
+pub const EngineStatus = struct {
+    version: u16,
+    history: HistoryId,
+    event_seq: EventSeq,
+    recorder_acked_seq: EventSeq,
+    recorder_state: RecorderState,
+    computers_count: u16,
+};
+
+/// A computer without its hosts, which `network.list_hosts` gives.
+pub const ComputerSummary = struct {
+    id: ComputerId,
+    name: Name,
+    role: Role,
+    state: ComputerState,
+    network_mode: NetworkMode,
+    ssh_alias: Text(64),
+    last_checkpoint: ?CheckpointId,
+    parent_checkpoint: ?CheckpointId,
+    op: ?OperationId,
+};
+pub const ComputerList = struct { rows: List(ComputerSummary, 32) };
+pub const SshInfo = struct {
+    ssh_alias: Text(64),
+    user: Text(32),
+    config_installed: bool,
+    ssh_command: Text(256),
+};
+pub const HostLists = struct {
+    allowed: List(Host, 64),
+    seen: List(Host, 64),
+    denied: List(Host, 64),
+};
+pub const SecretSummary = struct {
+    id: SecretId,
+    name: SecretName,
+    allowed_hosts: SecretHosts,
+    attached_computers: List(ComputerId, 32),
+};
+/// A page of rows; `next` is what to pass as `after` for the next page, when there is one.
+pub const SecretList = struct { rows: List(SecretSummary, 16), next: ?SecretId };
+pub const CheckpointTrigger = enum(u8) { asked = 1, scheduled = 2, before_restore = 3, before_drop = 4 };
+pub const CheckpointRow = struct {
+    id: CheckpointId,
+    created_at_ns: i64,
+    trigger: CheckpointTrigger,
+    label: ?Label,
+    parent: ?CheckpointId,
+};
+pub const CheckpointList = struct { rows: List(CheckpointRow, 256), next: ?CheckpointId };
+pub const DiffKind = enum(u8) { added = 1, removed = 2, changed = 3 };
+pub const DiffRow = struct { path: Path, kind: DiffKind, size_before: ?u64, size_after: ?u64 };
+pub const DiffList = struct { rows: List(DiffRow, 48), next: ?u32 };
+pub const LinkList = struct { rows: List(LinkRow, 32), next: ?LinkId };
+pub const PortList = struct { rows: List(PortRow, 128) };
+pub const RecordHead = struct { seq: u64, hash: [32]u8, time_ns: i64 };
+pub const RecordVerify = struct { ok: bool, checked_lines: u64, first_bad_seq: ?u64 };
+/// A page of record lines, as JSONL text with `"v":1` on each line.
+pub const RecordLines = struct { lines: Text(60000), next_seq: ?u64 };
+pub const ReceiptSummary = struct {
+    id: ReceiptId,
+    computer: ComputerId,
+    from: ?CheckpointId,
+    to: ?CheckpointId,
+    started_ns: i64,
+    ended_ns: i64,
+    title: Text(128),
+};
+pub const ReceiptList = struct { rows: List(ReceiptSummary, 128), next: ?ReceiptId };
+pub const FactKind = enum(u8) { model_call = 1, tool_call = 2, file_change = 3, host_reached = 4, gap = 5 };
+pub const Fact = struct { kind: FactKind, text: Text(512) };
+/// A receipt: the facts Silo saw, kept apart from the agent's own summary, which is unverified.
+pub const Receipt = struct {
+    summary: ReceiptSummary,
+    facts: List(Fact, 64),
+    unverified_summary: ?Text(8192),
+};
+pub const Chunk = struct { index: u16, count: u16, bytes: Text(60000) };
+pub const ExportResult = union(enum(u8)) { text: Chunk = 1, written: Path = 2 };
+
+/// The answer to each read, named by its group and action.
+pub const ReadReply = union(enum(u8)) {
+    engine_status: EngineStatus = 1,
+    computers_list: ComputerList = 2,
+    computers_get: ComputerSummary = 3,
+    computers_ssh_info: SshInfo = 4,
+    network_list_hosts: HostLists = 5,
+    secrets_list: SecretList = 6,
+    checkpoints_list: CheckpointList = 7,
+    checkpoints_diff: DiffList = 8,
+    links_list_pending: LinkList = 9,
+    ports_list: PortList = 10,
+    record_query: RecordLines = 11,
+    record_head: RecordHead = 12,
+    record_verify: RecordVerify = 13,
+    receipts_list: ReceiptList = 14,
+    receipts_get: Receipt = 15,
+    receipts_export: ExportResult = 16,
+    refused: ErrorCode = 17,
+};
+
+/// The body of a `reply`: the reply to a mutating call, or the answer to a read.
+pub const ReplyBody = union(enum(u8)) { call: Reply = 1, read: ReadReply = 2 };
+
 pub const Hello = struct { versions: List(u16, 8), role: ClientRole };
 pub const Welcome = struct { version: u16, history: HistoryId, last_event: EventSeq };
 pub const Registered = struct { session: SessionId };
@@ -651,8 +821,8 @@ pub fn Body(comptime kind: Kind) type {
         .welcome => Welcome,
         .register => void,
         .registered => Registered,
-        .request, .read => Call,
-        .reply => Reply,
+        .request, .read => Request,
+        .reply => ReplyBody,
         .state => StateChunk,
         .follow => Follow,
         .events => Events,

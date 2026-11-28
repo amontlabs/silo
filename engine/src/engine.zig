@@ -6,4 +6,5 @@ pub const core = @import("core/core.zig");
 test {
     _ = api;
     _ = core;
+    _ = @import("core_test.zig");
 }

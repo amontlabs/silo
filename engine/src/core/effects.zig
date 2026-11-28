@@ -59,11 +59,21 @@ pub const EffectRow = struct {
     effect: Effect,
 };
 
+/// The failures a driver may report. Each has its name in the protocol.
 pub const DriverFailure = enum(u8) {
     failed = 1,
     disk_too_small = 2,
     unknown_checkpoint = 3,
     port_busy = 4,
+
+    pub fn code(f: DriverFailure) api.ErrorCode {
+        return switch (f) {
+            .failed => .driver_failed,
+            .disk_too_small => .disk_too_small,
+            .unknown_checkpoint => .unknown_checkpoint,
+            .port_busy => .port_busy,
+        };
+    }
 };
 
 pub const DriverOutcome = union(enum(u8)) {

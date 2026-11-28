@@ -46,6 +46,8 @@ pub const Projection = struct {
         TableFull,
     };
 
+    /// Applies one event. A client goes through `Follower`, which applies an input's events
+    /// only once they have all arrived.
     pub fn apply(self: *Projection, record: *const api.EventRecord) ApplyError!void {
         if (ids.raw(record.seq) != ids.raw(self.seq) +| 1) return error.Gap;
         try self.applyEvent(&record.event);
@@ -146,6 +148,37 @@ pub const Projection = struct {
             if (row.secret == secret and row.computer == computer_id) return i;
         }
         return null;
+    }
+};
+
+/// A client following the engine: its view, and the events of an input it has started to
+/// receive. The events of one input are held apart until the last of them arrives, then applied
+/// together, so the view never holds part of an input.
+pub const Follower = struct {
+    view: Projection,
+    staged: api.List(api.EventRecord, limits.events_per_input_max),
+
+    pub const ReceiveError = Projection.ApplyError || error{
+        /// The event belongs to another history than the view.
+        HistoryMismatch,
+    };
+
+    /// Starts again from the whole state.
+    pub fn reset(self: *Follower, state: *const state_mod.State) void {
+        self.view.fill(state);
+        self.staged.len = 0;
+    }
+
+    /// Takes the next event of `history`. On a failure the view may no longer be a state the
+    /// engine had, and the client starts again from the whole state.
+    pub fn receive(self: *Follower, history: ids.HistoryId, record: *const api.EventRecord) ReceiveError!void {
+        if (history != self.view.history) return error.HistoryMismatch;
+        const expected = ids.raw(self.view.seq) +| (@as(u64, self.staged.len) + 1);
+        if (ids.raw(record.seq) != expected) return error.Gap;
+        try append(&self.staged, record.*);
+        if (!record.ends_input) return;
+        for (self.staged.constSlice()) |*staged| try self.view.apply(staged);
+        self.staged.len = 0;
     }
 };
 

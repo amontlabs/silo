@@ -26,6 +26,9 @@ pub const Operation = struct {
     effect: ids.EffectId,
     /// The state the computer goes back to when the operation fails, for one that changes it.
     before: ?api.ComputerState,
+    /// For an operation that opens or closes a one-shot port: the port already forwarded its
+    /// one response, so it closes whatever the driver answers.
+    port_finished: bool,
 };
 
 /// The next id of each kind. Counters only grow.
@@ -55,6 +58,9 @@ pub const State = struct {
     ports: api.List(api.PortRow, limits.ports),
     operations: api.List(Operation, limits.operations),
     effects: api.List(effects.EffectRow, limits.effects),
+    /// Checkpoints whose creation failed lately, so a restore or a fork of one is refused. The
+    /// catalog on disk is the authority for older ones.
+    failed_checkpoints: api.List(ids.CheckpointId, limits.failed_checkpoints),
     ring: events.Ring,
 
     /// Sets up the state of a new history, in place: the state is too large for the stack.
@@ -71,6 +77,7 @@ pub const State = struct {
         self.ports.len = 0;
         self.operations.len = 0;
         self.effects.len = 0;
+        self.failed_checkpoints.len = 0;
         self.ring.last = 0;
     }
 
