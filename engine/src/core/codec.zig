@@ -246,6 +246,10 @@ pub fn replay(comptime p: Planted, out: *State, saved_bytes: []const u8, slots: 
     };
     for (slots, 0..) |bytes, i| {
         const slot = decodeSlotHeader(bytes) catch |err| switch (err) {
+            // The checksum covers the format too, so a write cut short reads as torn, even when
+            // what was cut is the format: it is dropped as the last write, if nothing of this
+            // save follows. A slot whose checksum holds and whose format is unknown is refused
+            // by name.
             error.Torn => {
                 result.dropped_torn_tail = true;
                 stop = i;
@@ -258,6 +262,7 @@ pub fn replay(comptime p: Planted, out: *State, saved_bytes: []const u8, slots: 
             stop = i;
             break;
         }
+        // The first slots of the log follow this save, in order.
         const next = checked.add(u64, out.last_input, 1) catch |err| switch (err) {
             error.Overflow => return error.LogDamaged,
         };
@@ -279,17 +284,21 @@ pub fn replay(comptime p: Planted, out: *State, saved_bytes: []const u8, slots: 
         if (!outputs.changed or out.last_input != slot.input) return error.LogDamaged;
         result.applied += 1;
     }
-    if (stop < slots.len) {
-        for (slots[stop + 1 ..]) |later| {
-            const slot = decodeSlotHeader(later) catch |err| switch (err) {
-                error.Torn => continue,
-                error.LogDamaged => return error.LogDamaged,
-                error.VersionUnsupported => return error.VersionUnsupported,
-            };
-            if (slot.history == out.history and slot.save == saved.save) return error.LogDamaged;
-        }
-    }
+    for (slots[stop..]) |later| try checkLeftOver(later, out.history, saved.save);
     return result;
+}
+
+/// A slot past where replay stopped is either torn or of an older save, and reads whole: a slot
+/// of this save would be one after a hole, and a slot of a newer save means the saved state is
+/// older than its log.
+fn checkLeftOver(bytes: []const u8, history: ids.HistoryId, save: u64) ReplayError!void {
+    var body: input.Body = undefined;
+    const slot = decodeSlot(bytes, &body) catch |err| switch (err) {
+        error.Torn => return,
+        error.LogDamaged => return error.LogDamaged,
+        error.VersionUnsupported => return error.VersionUnsupported,
+    };
+    if (slot.history == history and slot.save >= save) return error.LogDamaged;
 }
 
 /// The fault `replay_drops_last_slot`: the position of the last slot of this save.

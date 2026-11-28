@@ -38,6 +38,34 @@ pub const Projection = struct {
         }
     }
 
+    /// Makes this projection equal `other`, copying only the rows in use.
+    pub fn copyFrom(self: *Projection, other: *const Projection) void {
+        self.history = other.history;
+        self.seq = other.seq;
+        self.computers.len = other.computers.len;
+        for (other.computers.constSlice(), self.computers.items[0..other.computers.len]) |*from, *to| {
+            to.id = from.id;
+            to.name = from.name;
+            to.role = from.role;
+            to.state = from.state;
+            to.network_mode = from.network_mode;
+            to.last_checkpoint = from.last_checkpoint;
+            to.parent_checkpoint = from.parent_checkpoint;
+            to.op = from.op;
+            copyList(&to.hosts, &from.hosts);
+        }
+        self.secrets.len = other.secrets.len;
+        for (other.secrets.constSlice(), self.secrets.items[0..other.secrets.len]) |*from, *to| {
+            to.id = from.id;
+            to.name = from.name;
+            copyList(&to.hosts, &from.hosts);
+        }
+        copyList(&self.attachments, &other.attachments);
+        copyList(&self.links, &other.links);
+        copyList(&self.ports, &other.ports);
+        copyList(&self.operations, &other.operations);
+    }
+
     pub const ApplyError = error{
         /// The event does not directly follow the last one applied.
         Gap,
@@ -153,9 +181,12 @@ pub const Projection = struct {
 
 /// A client following the engine: its view, and the events of an input it has started to
 /// receive. The events of one input are held apart until the last of them arrives, then applied
-/// together, so the view never holds part of an input.
+/// together to a second copy of the view, which becomes the view only if every one of them
+/// applies. The view never holds part of an input, even when an event fails.
 pub const Follower = struct {
-    view: Projection,
+    views: [2]Projection,
+    /// Which of `views` the client shows.
+    shown: u1,
     staged: api.List(api.EventRecord, limits.events_per_input_max),
 
     pub const ReceiveError = Projection.ApplyError || error{
@@ -163,24 +194,41 @@ pub const Follower = struct {
         HistoryMismatch,
     };
 
+    /// The state the client shows.
+    pub fn view(self: *const Follower) *const Projection {
+        return &self.views[self.shown];
+    }
+
     /// Starts again from the whole state.
     pub fn reset(self: *Follower, state: *const state_mod.State) void {
-        self.view.fill(state);
+        self.shown = 0;
+        self.views[0].fill(state);
         self.staged.len = 0;
     }
 
-    /// Takes the next event of `history`. On a failure the view may no longer be a state the
-    /// engine had, and the client starts again from the whole state.
+    /// Takes the next event of `history`. A failure leaves the view as it was; the client then
+    /// starts again from the whole state.
     pub fn receive(self: *Follower, history: ids.HistoryId, record: *const api.EventRecord) ReceiveError!void {
-        if (history != self.view.history) return error.HistoryMismatch;
-        const expected = ids.raw(self.view.seq) +| (@as(u64, self.staged.len) + 1);
+        const shown = self.view();
+        if (history != shown.history) return error.HistoryMismatch;
+        const expected = ids.raw(shown.seq) +| (@as(u64, self.staged.len) + 1);
         if (ids.raw(record.seq) != expected) return error.Gap;
         try append(&self.staged, record.*);
         if (!record.ends_input) return;
-        for (self.staged.constSlice()) |*staged| try self.view.apply(staged);
+        const hidden_index = 1 - self.shown;
+        const hidden = &self.views[hidden_index];
+        hidden.copyFrom(shown);
+        // The events stay staged until they all applied, so a failure keeps nothing.
+        for (self.staged.constSlice()) |*staged| try hidden.apply(staged);
         self.staged.len = 0;
+        self.shown = hidden_index;
     }
 };
+
+fn copyList(to: anytype, from: anytype) void {
+    to.len = from.len;
+    @memcpy(to.items[0..from.len], from.items[0..from.len]);
+}
 
 fn append(list: anytype, item: @TypeOf(list.*).Item) Projection.ApplyError!void {
     list.append(item) catch |err| switch (err) {

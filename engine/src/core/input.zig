@@ -88,13 +88,13 @@ pub const Input = struct {
 };
 
 /// A message as it arrived on the engine's socket.
+/// A message as it arrived on the engine's socket, once the transport checked its frame and
+/// sealed its body with `api.seal`: a secret's value never reaches the core, only its digest.
 pub const Frame = struct {
     origin: api.CallerOrigin,
     header: api.Header,
-    body: []const u8,
-    /// For `secrets.add` only: the keyed digest of the secret's value, made by the transport
-    /// before the value goes to the secret store.
-    secret_digest: ?[32]u8 = null,
+    /// The `api.SealedRequest` of a request; empty for a register.
+    sealed: []const u8,
 };
 
 pub const Raw = union(enum) {
@@ -141,22 +141,19 @@ fn fromFrame(frame: *const Frame) ValidationError!Body {
     if (std.mem.indexOfScalar(u16, &api.versions_read, frame.header.version) == null) {
         return error.VersionUnsupported;
     }
-    api.checkFrame(frame.header, frame.body) catch |err| switch (err) {
-        error.BodyTooLarge, error.BodySizeMismatch, error.CrcMismatch => return error.InvalidInput,
-    };
     switch (frame.header.kind) {
         .register => {
             if (frame.header.session != 0 or frame.header.number != 0) return error.InvalidInput;
-            if (frame.body.len != 0) return error.InvalidInput;
+            if (frame.header.body_size != 0 or frame.sealed.len != 0) return error.InvalidInput;
             return .{ .register = .{ .origin = frame.origin } };
         },
         .request => {
             if (frame.header.session == 0 or frame.header.number == 0) return error.InvalidInput;
-            var wire: api.Request = undefined;
-            api.decodeAll(api.Request, frame.body, &wire) catch |err| switch (err) {
+            var wire: api.SealedRequest = undefined;
+            api.decodeAll(api.SealedRequest, frame.sealed, &wire) catch |err| switch (err) {
                 error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return error.InvalidInput,
             };
-            const call = try mutation(&wire.call, frame.secret_digest);
+            const call = try mutation(&wire.call);
             return .{ .request = .{
                 .origin = frame.origin,
                 .history = wire.history,
@@ -171,16 +168,7 @@ fn fromFrame(frame: *const Frame) ValidationError!Body {
 }
 
 /// The core's form of a mutating call. A read or a stream is not an input.
-fn mutation(wire: *const api.Call, secret_digest: ?[32]u8) ValidationError!Call {
-    const adds_secret = switch (wire.*) {
-        .secrets => |c| switch (c) {
-            .add => true,
-            .list, .attach, .detach, .delete => false,
-        },
-        .engine, .computers, .network, .checkpoints, .links, .ports, .record, .receipts => false,
-    };
-    // The digest comes with `secrets.add` and with nothing else.
-    if (adds_secret != (secret_digest != null)) return error.InvalidInput;
+fn mutation(wire: *const api.SealedCall) ValidationError!Call {
     return switch (wire.*) {
         .engine => |c| switch (c) {
             .status, .snapshot, .follow => error.InvalidInput,
@@ -204,7 +192,7 @@ fn mutation(wire: *const api.Call, secret_digest: ?[32]u8) ValidationError!Call 
             .add => |*a| .{ .secrets_add = .{
                 .name = a.name,
                 .allowed_hosts = a.allowed_hosts,
-                .value_digest = secret_digest orelse return error.InvalidInput,
+                .value_digest = a.value_digest,
             } },
             .attach => |a| .{ .secrets_attach = a },
             .detach => |a| .{ .secrets_detach = a },

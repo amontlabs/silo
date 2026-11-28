@@ -629,6 +629,81 @@ pub fn secretValueDigest(key: *const [32]u8, value: []const u8) [32]u8 {
     return out;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Sealing: what the transport hands the core
+// ---------------------------------------------------------------------------------------------
+
+/// `secrets.add` as the core receives it: the value is replaced by its keyed digest.
+pub const SealedSecretAdd = struct { name: SecretName, allowed_hosts: SecretHosts, value_digest: [32]u8 };
+/// Its `add` has a tag of its own, so a body that was never sealed is refused, never read as
+/// one that was.
+pub const SealedSecretsCall = union(enum(u8)) {
+    add: SealedSecretAdd = 6,
+    list: SecretsQuery = 2,
+    attach: Attach = 3,
+    detach: Detach = 4,
+    delete: SecretRef = 5,
+};
+/// A call as the core receives it: the same as `Call`, but a secret's value never in it.
+pub const SealedCall = union(Group) {
+    engine: EngineCall,
+    computers: ComputersCall,
+    network: NetworkCall,
+    secrets: SealedSecretsCall,
+    checkpoints: CheckpointsCall,
+    links: LinksCall,
+    ports: PortsCall,
+    record: RecordCall,
+    receipts: ReceiptsCall,
+};
+pub const SealedRequest = struct { history: HistoryId, call: SealedCall };
+
+pub const SealError = FrameError || DecodeError || EncodeError;
+
+/// What the transport holds after sealing a request: the sealed body for the core, and the
+/// secret's value, when the call carries one, for the secret store and nothing else.
+pub const Sealed = struct {
+    body: []u8,
+    secret_value: ?[]const u8,
+};
+
+/// Turns a request as it arrived into the body the core reads. The frame is checked; for
+/// `secrets.add` the value is replaced by `secretValueDigest(key, value)`, and handed back apart
+/// in `Sealed.secret_value`, pointing into `body_in`. This runs in the transport, outside the
+/// core, so a secret's value never enters the core's code.
+pub fn seal(key: *const [32]u8, header: Header, body_in: []const u8, out: []u8, scratch: *Request) SealError!Sealed {
+    try checkFrame(header, body_in);
+    try decodeAll(Request, body_in, scratch);
+    var value: ?[]const u8 = null;
+    const call: SealedCall = switch (scratch.call) {
+        .engine => |c| .{ .engine = c },
+        .computers => |c| .{ .computers = c },
+        .network => |c| .{ .network = c },
+        .secrets => |*c| .{
+            .secrets = switch (c.*) {
+                .add => |*a| blk: {
+                    // The value is the last field of the request, so its bytes end the body.
+                    value = body_in[body_in.len - a.value.len ..];
+                    break :blk .{ .add = .{ .name = a.name, .allowed_hosts = a.allowed_hosts, .value_digest = secretValueDigest(key, a.value.slice()) } };
+                },
+                .list => |q| .{ .list = q },
+                .attach => |q| .{ .attach = q },
+                .detach => |q| .{ .detach = q },
+                .delete => |q| .{ .delete = q },
+            },
+        },
+        .checkpoints => |c| .{ .checkpoints = c },
+        .links => |c| .{ .links = c },
+        .ports => |c| .{ .ports = c },
+        .record => |c| .{ .record = c },
+        .receipts => |c| .{ .receipts = c },
+    };
+    const sealed: SealedRequest = .{ .history = scratch.history, .call = call };
+    // The decoded copy of the value is not kept.
+    std.crypto.secureZero(u8, std.mem.asBytes(scratch));
+    return .{ .body = try encodeToBuffer(SealedRequest, &sealed, out), .secret_value = value };
+}
+
 pub const CallRefused = struct { session: SessionId, number: u64, code: ErrorCode };
 /// A new computer starts with no allowed host.
 pub const ComputerAdded = struct {

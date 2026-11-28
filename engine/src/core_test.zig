@@ -21,6 +21,7 @@ const Harness = struct {
     follower: *projection.Follower,
     out: core.Outputs = .{},
     buf: [8192]u8 = undefined,
+    sealed_buf: [8192]u8 = undefined,
 
     fn init() !Harness {
         const state = try testing.allocator.create(State);
@@ -41,7 +42,7 @@ const Harness = struct {
     }
 
     fn register(h: *Harness) !ids.SessionId {
-        try h.run(.{ .frame = .{ .origin = .host, .header = header(.register, 0, 0, ""), .body = "" } });
+        try h.run(.{ .frame = .{ .origin = .host, .header = header(.register, 0, 0, ""), .sealed = "" } });
         return switch (h.out.answer.?) {
             .registered => |id| id,
             .reply => error.TestUnexpectedResult,
@@ -55,19 +56,12 @@ const Harness = struct {
     fn callAs(h: *Harness, origin: api.CallerOrigin, history: ids.HistoryId, session: ids.SessionId, number: u64, c: api.Call) !api.Reply {
         const request: api.Request = .{ .history = history, .call = c };
         const body = try api.encodeToBuffer(api.Request, &request, &h.buf);
-        const value_digest: ?[32]u8 = switch (c) {
-            .secrets => |s| switch (s) {
-                .add => |*a| api.secretValueDigest(&secret_key, a.value.slice()),
-                else => null,
-            },
-            else => null,
-        };
-        try h.run(.{ .frame = .{
-            .origin = origin,
-            .header = header(.request, ids.raw(session), number, body),
-            .body = body,
-            .secret_digest = value_digest,
-        } });
+        const head = header(.request, ids.raw(session), number, body);
+        // The transport seals the body; only the sealed body reaches the core.
+        const scratch = try testing.allocator.create(api.Request);
+        defer testing.allocator.destroy(scratch);
+        const sealed = try api.seal(&secret_key, head, body, &h.sealed_buf, scratch);
+        try h.run(.{ .frame = .{ .origin = origin, .header = head, .sealed = sealed.body } });
         return switch (h.out.answer.?) {
             .reply => |r| r,
             .registered => error.TestUnexpectedResult,
@@ -90,8 +84,8 @@ const Harness = struct {
     /// engine's state.
     fn follow(h: *Harness) !void {
         var batch: events.Batch = undefined;
-        while (h.follower.view.seq != h.state.lastEvent()) {
-            switch (events.read(.none, &h.state.ring, h.state.history, h.follower.view.history, h.follower.view.seq, &batch)) {
+        while (h.follower.view().seq != h.state.lastEvent()) {
+            switch (events.read(.none, &h.state.ring, h.state.history, h.follower.view().history, h.follower.view().seq, &batch)) {
                 .events => for (batch.constSlice()) |*record| try h.follower.receive(h.state.history, record),
                 .resync => h.follower.reset(h.state),
             }
@@ -99,7 +93,7 @@ const Harness = struct {
         const fresh = try testing.allocator.create(projection.Projection);
         defer testing.allocator.destroy(fresh);
         fresh.fill(h.state);
-        try testing.expectEqualSlices(u8, &projection.digest(fresh), &projection.digest(&h.follower.view));
+        try testing.expectEqualSlices(u8, &projection.digest(fresh), &projection.digest(h.follower.view()));
     }
 
     fn digest(h: *const Harness) [32]u8 {
@@ -227,7 +221,7 @@ test "a call from inside a computer never reads or uses a session of your Mac" {
     _ = try acceptedOf(try h.call(m.session, 2, start));
 
     // A computer cannot register either.
-    try h.run(.{ .frame = .{ .origin = .computer, .header = header(.register, 0, 0, ""), .body = "" } });
+    try h.run(.{ .frame = .{ .origin = .computer, .header = header(.register, 0, 0, ""), .sealed = "" } });
     try testing.expectEqual(refused(.not_allowed), h.out.answer.?.reply);
 }
 
@@ -258,18 +252,16 @@ test "a repeated secrets.add with another value is refused as content_differs" {
     try testing.expectEqualDeep(api.Reply{ .accepted = added }, try h.call(s, 1, try secretAdd("github", "api.github.com", "ghp_first")));
     try testing.expectEqual(refused(.content_differs), try h.call(s, 1, try secretAdd("github", "api.github.com", "ghp_other")));
 
-    // Without its digest, `secrets.add` is refused; with one, any other call is.
-    const request: api.Request = .{ .history = h.state.history, .call = try secretAdd("x", "pypi.org", "v") };
+    // Sealing hands the value to the transport, and the core only its digest.
+    const request: api.Request = .{ .history = h.state.history, .call = try secretAdd("x", "pypi.org", "the-value-bytes") };
     const body = try api.encodeToBuffer(api.Request, &request, &h.buf);
-    try testing.expectError(error.InvalidInput, h.run(.{ .frame = .{ .origin = .host, .header = header(.request, ids.raw(s), 2, body), .body = body } }));
-    const other: api.Request = .{ .history = h.state.history, .call = try setupCall("main") };
-    const other_body = try api.encodeToBuffer(api.Request, &other, &h.buf);
-    try testing.expectError(error.InvalidInput, h.run(.{ .frame = .{
-        .origin = .host,
-        .header = header(.request, ids.raw(s), 2, other_body),
-        .body = other_body,
-        .secret_digest = @splat(1),
-    } }));
+    const scratch = try testing.allocator.create(api.Request);
+    defer testing.allocator.destroy(scratch);
+    const sealed = try api.seal(&secret_key, header(.request, ids.raw(s), 2, body), body, &h.sealed_buf, scratch);
+    try testing.expectEqualStrings("the-value-bytes", sealed.secret_value.?);
+    try testing.expect(std.mem.indexOf(u8, sealed.body, "the-value-bytes") == null);
+    // A body that was never sealed is refused, never read as a sealed one.
+    try testing.expectError(error.InvalidInput, h.run(.{ .frame = .{ .origin = .host, .header = header(.request, ids.raw(s), 2, body), .sealed = body } }));
 
     // The value is in no saved byte of the core.
     const saved = try testing.allocator.alloc(u8, codec.state_size_max);
@@ -475,15 +467,15 @@ test "a client applies an input's events only once they have all arrived" {
     try testing.expectEqual(@as(u64, 3), h.out.last_event - h.out.first_event);
 
     var batch: events.Batch = undefined;
-    try testing.expectEqual(events.Read.events, events.read(.none, &h.state.ring, h.state.history, h.follower.view.history, h.follower.view.seq, &batch));
-    const before = projection.digest(&h.follower.view);
+    try testing.expectEqual(events.Read.events, events.read(.none, &h.state.ring, h.state.history, h.follower.view().history, h.follower.view().seq, &batch));
+    const before = projection.digest(h.follower.view());
     for (batch.constSlice()[0..3]) |*record| {
         try h.follower.receive(h.state.history, record);
         // Part of an input is never shown.
-        try testing.expectEqualSlices(u8, &before, &projection.digest(&h.follower.view));
+        try testing.expectEqualSlices(u8, &before, &projection.digest(h.follower.view()));
     }
     try h.follower.receive(h.state.history, &batch.constSlice()[3]);
-    try testing.expectEqual(@as(u16, 3), h.follower.view.secrets.items[0].hosts.len);
+    try testing.expectEqual(@as(u16, 3), h.follower.view().secrets.items[0].hosts.len);
 
     // A gap, or another history, is refused.
     try testing.expectError(error.Gap, h.follower.receive(h.state.history, &batch.constSlice()[3]));
@@ -561,7 +553,7 @@ test "a saved state and its log replay to the same state, over the slots of olde
     var log: Log = .{};
     const save1 = try testing.allocator.dupe(u8, try codec.encodeState(h.state, 1, saved_buf));
     defer testing.allocator.free(save1);
-    const register: input.Raw = .{ .frame = .{ .origin = .host, .header = header(.register, 0, 0, ""), .body = "" } };
+    const register: input.Raw = .{ .frame = .{ .origin = .host, .header = header(.register, 0, 0, ""), .sealed = "" } };
     for (0..3) |_| try log.write(&h, 1, register);
     const after_three = h.digest();
     const r1 = try codec.replay(.none, back, save1, log.view());
@@ -610,7 +602,7 @@ test "a slot or a state of another format is refused by name, and damage is neve
     const saved = try codec.encodeState(h.state, 1, saved_buf);
 
     var log: Log = .{};
-    try log.write(&h, 1, .{ .frame = .{ .origin = .host, .header = header(.register, 0, 0, ""), .body = "" } });
+    try log.write(&h, 1, .{ .frame = .{ .origin = .host, .header = header(.register, 0, 0, ""), .sealed = "" } });
     const slot = log.used[0];
 
     // Format 2, with its checksum made: refused by name, never dropped as a tail.
@@ -685,22 +677,26 @@ test "reads, bad hosts, bad numbers, bad lengths and versions are refused" {
     var buf: [1024]u8 = undefined;
     const read: api.Request = .{ .history = h.state.history, .call = .{ .computers = .list } };
     const read_bytes = try api.encodeToBuffer(api.Request, &read, &buf);
-    try testing.expectError(error.InvalidInput, input.validate(&.{ .frame = .{ .origin = .host, .header = header(.request, 1, 1, read_bytes), .body = read_bytes } }));
+    try testing.expectError(error.InvalidInput, input.validate(&.{ .frame = .{ .origin = .host, .header = header(.request, 1, 1, read_bytes), .sealed = read_bytes } }));
 
     try testing.expectError(error.InvalidHost, h.callAs(.host, h.state.history, ids.make(ids.SessionId, 1), 1, try hostCall(.allow, ids.make(ids.ComputerId, 1), "127.0.0.1")));
     try testing.expectEqual(api.ErrorCode.invalid_host, input.refusal(error.InvalidHost));
 
     const start: api.Request = .{ .history = h.state.history, .call = .{ .computers = .{ .start = .{ .computer = ids.make(ids.ComputerId, 1) } } } };
     const start_bytes = try api.encodeToBuffer(api.Request, &start, &buf);
-    try testing.expectError(error.InvalidInput, input.validate(&.{ .frame = .{ .origin = .host, .header = header(.request, 1, 0, start_bytes), .body = start_bytes } }));
-    try testing.expectError(error.InvalidInput, input.validate(&.{ .frame = .{ .origin = .host, .header = header(.request, 0, 1, start_bytes), .body = start_bytes } }));
-    var raw: input.Raw = .{ .frame = .{ .origin = .host, .header = header(.request, 1, 1, start_bytes), .body = start_bytes } };
+    try testing.expectError(error.InvalidInput, input.validate(&.{ .frame = .{ .origin = .host, .header = header(.request, 1, 0, start_bytes), .sealed = start_bytes } }));
+    try testing.expectError(error.InvalidInput, input.validate(&.{ .frame = .{ .origin = .host, .header = header(.request, 0, 1, start_bytes), .sealed = start_bytes } }));
+    var raw: input.Raw = .{ .frame = .{ .origin = .host, .header = header(.request, 1, 1, start_bytes), .sealed = start_bytes } };
     raw.frame.header.version = 2;
     try testing.expectError(error.VersionUnsupported, input.validate(&raw));
-    raw.frame.header.version = 1;
-    raw.frame.header.body_crc +%= 1;
-    try testing.expectError(error.InvalidInput, input.validate(&raw));
-    try testing.expectError(error.InvalidInput, input.validate(&.{ .frame = .{ .origin = .host, .header = header(.register, 1, 0, ""), .body = "" } }));
+    // A frame whose checksum fails never gets sealed.
+    var bad_crc = header(.request, 1, 1, start_bytes);
+    bad_crc.body_crc +%= 1;
+    const scratch = try testing.allocator.create(api.Request);
+    defer testing.allocator.destroy(scratch);
+    var sealed_buf: [1024]u8 = undefined;
+    try testing.expectError(error.CrcMismatch, api.seal(&secret_key, bad_crc, start_bytes, &sealed_buf, scratch));
+    try testing.expectError(error.InvalidInput, input.validate(&.{ .frame = .{ .origin = .host, .header = header(.register, 1, 0, ""), .sealed = "" } }));
 
     // A length past its bound is refused before anything reads the text.
     var url = try api.Url.init("https://example.com");
@@ -716,4 +712,122 @@ test "reads, bad hosts, bad numbers, bad lengths and versions are refused" {
     } };
     body.request.call.computers_setup.name.len = 999;
     try testing.expectError(error.InvalidInput, input.fromLog(&body));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Round 2: races with a drop, rollback of a client's view, the log
+// ---------------------------------------------------------------------------------------------
+
+/// Main with a checkpoint, and a stopped fork of it.
+fn withFork(h: *Harness) !struct { session: ids.SessionId, main: ids.ComputerId, fork: ids.ComputerId, next: u64 } {
+    const m = try withMain(h);
+    _ = try acceptedOf(try h.call(m.session, 2, .{ .checkpoints = .{ .create = .{ .computer = m.main, .label = null } } }));
+    try h.driverOk();
+    const fork = (try acceptedOf(try h.call(m.session, 3, .{ .checkpoints = .{ .fork = .{
+        .computer = m.main,
+        .checkpoint = ids.make(ids.CheckpointId, 1),
+        .name = try api.Name.init("fork"),
+    } } }))).computer.?;
+    try h.driverOk();
+    return .{ .session = m.session, .main = m.main, .fork = fork, .next = 4 };
+}
+
+test "a computer being forked from is not dropped" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const f = try withFork(&h);
+    // A second fork is made from the first one; while it is under way, its source stays.
+    _ = try acceptedOf(try h.call(f.session, f.next, .{ .checkpoints = .{ .fork = .{
+        .computer = f.fork,
+        .checkpoint = ids.make(ids.CheckpointId, 1),
+        .name = try api.Name.init("grandchild"),
+    } } }));
+    const making = h.lastEffect();
+    try testing.expectEqual(refused(.operation_under_way), try h.call(f.session, f.next + 1, .{ .computers = .{ .drop = .{ .computer = f.fork } } }));
+    try h.finish(making, .ok);
+    _ = try acceptedOf(try h.call(f.session, f.next + 2, .{ .computers = .{ .drop = .{ .computer = f.fork } } }));
+    try h.follow();
+}
+
+test "nothing new starts on a computer being dropped" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const f = try withFork(&h);
+    _ = try acceptedOf(try h.call(f.session, f.next, .{ .computers = .{ .drop = .{ .computer = f.fork } } }));
+    const dropping = h.lastEffect();
+    var n = f.next + 1;
+    const calls = [_]api.Call{
+        .{ .checkpoints = .{ .fork = .{ .computer = f.fork, .checkpoint = ids.make(ids.CheckpointId, 1), .name = try api.Name.init("late") } } },
+        try hostCall(.allow, f.fork, "pypi.org"),
+        try hostCall(.revoke, f.fork, "pypi.org"),
+        .{ .network = .{ .set_mode = .{ .computer = f.fork, .mode = .open } } },
+        .{ .checkpoints = .{ .create = .{ .computer = f.fork, .label = null } } },
+        .{ .checkpoints = .{ .restore = .{ .computer = f.fork, .checkpoint = ids.make(ids.CheckpointId, 1) } } },
+        .{ .ports = .{ .open = .{ .computer = f.fork, .guest_port = 3000, .kind = .oneshot_callback } } },
+    };
+    for (calls) |c| {
+        try testing.expectEqual(refused(.operation_under_way), try h.call(f.session, n, c));
+        n += 1;
+    }
+    try h.run(.{ .observation = .{ .link_requested = .{ .computer = f.fork, .url = try api.Url.init("https://example.com"), .callback_port = null } } });
+    try testing.expectEqual(refused(.operation_under_way), try h.call(f.session, n, .{ .links = .{ .approve = .{ .link = h.state.links.items[0].id } } }));
+    try h.finish(dropping, .ok);
+    try testing.expectEqual(@as(u16, 1), h.state.computers.len);
+    try h.follow();
+}
+
+test "an input whose last event fails leaves the client's view as it was" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const before = projection.digest(h.follower.view());
+    const seq = ids.raw(h.follower.view().seq);
+    const added: api.EventRecord = .{
+        .seq = ids.make(ids.EventSeq, seq + 1),
+        .ends_input = false,
+        .event = .{ .secret_added = .{ .secret = ids.make(ids.SecretId, 1), .name = try api.SecretName.init("s") } },
+    };
+    // The host is said to belong to a secret the client never saw.
+    const broken: api.EventRecord = .{
+        .seq = ids.make(ids.EventSeq, seq + 2),
+        .ends_input = true,
+        .event = .{ .secret_host = .{ .secret = ids.make(ids.SecretId, 9), .host = try api.Host.init("pypi.org") } },
+    };
+    try h.follower.receive(h.state.history, &added);
+    try testing.expectError(error.UnknownRow, h.follower.receive(h.state.history, &broken));
+    try testing.expectEqualSlices(u8, &before, &projection.digest(h.follower.view()));
+    try testing.expectEqual(@as(u16, 0), h.follower.view().secrets.len);
+}
+
+test "a log slot of a newer save, or one that does not read, is damage" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const back = try testing.allocator.create(State);
+    defer testing.allocator.destroy(back);
+    const saved_buf = try testing.allocator.alloc(u8, codec.state_size_max);
+    defer testing.allocator.free(saved_buf);
+    const save1 = try testing.allocator.dupe(u8, try codec.encodeState(h.state, 1, saved_buf));
+    defer testing.allocator.free(save1);
+
+    const register: input.Raw = .{ .frame = .{ .origin = .host, .header = header(.register, 0, 0, ""), .sealed = "" } };
+    var log: Log = .{};
+    try log.write(&h, 1, register);
+    // A slot of save 2 where the log of save 1 ends: the saved state is older than its log.
+    var newer: Log = .{};
+    try newer.write(&h, 2, register);
+    const with_newer = [_][]const u8{ log.used[0], newer.used[0] };
+    try testing.expectError(error.LogDamaged, codec.replay(.none, back, save1, &with_newer));
+    const only_newer = [_][]const u8{newer.used[0]};
+    try testing.expectError(error.LogDamaged, codec.replay(.none, back, save1, &only_newer));
+
+    // A slot of an older history past the end reads, or is damage.
+    var other: Log = .{};
+    h.state.init(ids.make(ids.HistoryId, 3));
+    try other.write(&h, 1, register);
+    const with_other = [_][]const u8{ log.used[0], other.used[0] };
+    _ = try codec.replay(.none, back, save1, &with_other);
+    var unreadable = other.slots[0];
+    unreadable[codec.slot_header_size] = 0xee;
+    codec.resealSlot(unreadable[0..other.used[0].len]);
+    const with_unreadable = [_][]const u8{ log.used[0], unreadable[0..other.used[0].len] };
+    try testing.expectError(error.LogDamaged, codec.replay(.none, back, save1, &with_unreadable));
 }

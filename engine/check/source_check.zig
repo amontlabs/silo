@@ -68,6 +68,11 @@ const Checker = struct {
     path: []const u8,
     may_cast: bool,
     may_build_input: bool,
+    /// The names of the enum, tagged union and error set types of the core and the protocol.
+    enums: *const Names,
+    /// Names bound to an `Input` in this file: constants made by `validate` or `fromLog`, and
+    /// parameters of type `Input`.
+    inputs: Names = .empty,
     tests: std.ArrayList([2]Ast.TokenIndex) = .empty,
 
     fn report(c: *Checker, rule: Rule, token: Ast.TokenIndex) !void {
@@ -114,18 +119,108 @@ const Checker = struct {
         return std.mem.eql(u8, name, "Input") or std.mem.eql(u8, name, "ValidatedInput");
     }
 
-    /// Whether `node` is an enum tag: `.running`, or `Type.running` where the name before the
-    /// tag is a type's.
+    /// Whether `node` reads a tag: `.running`, `State.running` where `State` is an enum, tagged
+    /// union or error set of the core or the protocol, `error.Name`, or the tag of a value
+    /// (`std.meta.activeTag`, `@intFromEnum`, `@tagName`). A constant such as `Limits.max` is
+    /// not a tag.
     fn isTag(c: *const Checker, node: Ast.Node.Index) bool {
+        const tree = c.tree;
         const n = c.unwrap(node);
-        switch (c.tree.nodeTag(n)) {
-            .enum_literal => return true,
+        switch (tree.nodeTag(n)) {
+            .enum_literal, .error_value => return true,
             .field_access => {
-                const lhs = c.unwrap(c.tree.nodeData(n).node_and_token[0]);
+                const lhs = c.unwrap(tree.nodeData(n).node_and_token[0]);
                 const owner = c.lastName(lhs) orelse return false;
-                return owner.len > 0 and std.ascii.isUpper(owner[0]);
+                return c.enums.contains(owner);
+            },
+            .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
+                const name = c.slice(tree.nodeMainToken(n));
+                for ([_][]const u8{ "@intFromEnum", "@backingInt", "@tagName", "@intFromError", "@errorName" }) |reads_tag| {
+                    if (std.mem.eql(u8, name, reads_tag)) return true;
+                }
+                return false;
+            },
+            .call_one, .call_one_comma, .call, .call_comma => {
+                var buf: [1]Ast.Node.Index = undefined;
+                const call = tree.fullCall(&buf, n).?;
+                const callee = c.lastName(call.ast.fn_expr) orelse return false;
+                return std.mem.eql(u8, callee, "activeTag");
             },
             else => return false,
+        }
+    }
+
+    /// Whether `node` is `std`, by its name or as `@import("std")`.
+    fn isStd(c: *const Checker, node: Ast.Node.Index) bool {
+        const tree = c.tree;
+        const n = c.unwrap(node);
+        if (c.isIdentifier(n, "std")) return true;
+        switch (tree.nodeTag(n)) {
+            .builtin_call_two, .builtin_call_two_comma => {},
+            else => return false,
+        }
+        if (!std.mem.eql(u8, c.slice(tree.nodeMainToken(n)), "@import")) return false;
+        var buf: [2]Ast.Node.Index = undefined;
+        const params = tree.builtinCallParams(&buf, n).?;
+        if (params.len != 1 or tree.nodeTag(params[0]) != .string_literal) return false;
+        const path = std.zig.string_literal.parseAlloc(c.gpa, c.slice(tree.nodeMainToken(params[0]))) catch return false;
+        defer c.gpa.free(path);
+        return std.mem.eql(u8, path, "std");
+    }
+
+    /// Whether `node` is a name bound to an `Input`, or such a name dereferenced.
+    fn namesBoundInput(c: *const Checker, node: Ast.Node.Index) bool {
+        const tree = c.tree;
+        var n = c.unwrap(node);
+        if (tree.nodeTag(n) == .deref) n = c.unwrap(tree.nodeData(n).node);
+        if (tree.nodeTag(n) != .identifier) return false;
+        return c.inputs.contains(c.slice(tree.nodeMainToken(n)));
+    }
+
+    /// The root name of an assignment's target: `in` for `in.body.x = ...`.
+    fn rootName(c: *const Checker, node: Ast.Node.Index) ?[]const u8 {
+        const tree = c.tree;
+        var n = c.unwrap(node);
+        var depth: usize = 0;
+        while (depth < 64) : (depth += 1) {
+            switch (tree.nodeTag(n)) {
+                .field_access => n = c.unwrap(tree.nodeData(n).node_and_token[0]),
+                .deref, .unwrap_optional => n = c.unwrap(tree.nodeData(n).node),
+                .array_access => n = c.unwrap(tree.nodeData(n).node_and_node[0]),
+                .identifier => return c.slice(tree.nodeMainToken(n)),
+                else => return null,
+            }
+        }
+        return null;
+    }
+
+    /// Collects the names bound to an `Input`, before the nodes are checked.
+    fn collectInputs(c: *Checker) !void {
+        const tree = c.tree;
+        if (c.may_build_input) return;
+        for (0..tree.nodes.len) |i| {
+            const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
+            switch (tree.nodeTag(node)) {
+                .global_var_decl, .local_var_decl, .simple_var_decl, .aligned_var_decl => {
+                    const decl = tree.fullVarDecl(node).?;
+                    const by_type = if (decl.ast.type_node.unwrap()) |t| c.namesInput(t) else false;
+                    const by_init = if (decl.ast.init_node.unwrap()) |init| c.makesInput(init) else false;
+                    if (by_type or by_init) try c.inputs.put(c.gpa, c.slice(decl.ast.mut_token + 1), {});
+                },
+                .fn_proto_simple, .fn_proto_multi, .fn_proto_one, .fn_proto => {
+                    var buf: [1]Ast.Node.Index = undefined;
+                    const proto = tree.fullFnProto(&buf, node).?;
+                    var it = proto.iterate(tree);
+                    while (it.next()) |param| {
+                        const type_expr = param.type_expr orelse continue;
+                        const name = param.name_token orelse continue;
+                        var t = type_expr;
+                        if (tree.fullPtrType(t)) |ptr| t = ptr.ast.child_type;
+                        if (c.namesInput(t)) try c.inputs.put(c.gpa, c.slice(name), {});
+                    }
+                },
+                else => {},
+            }
         }
     }
 
@@ -153,7 +248,7 @@ const Checker = struct {
             .field_access => {
                 const lhs, const field = tree.nodeData(node).node_and_token;
                 const name = c.slice(field);
-                if (c.isIdentifier(lhs, "std")) {
+                if (c.isStd(lhs)) {
                     if (std.mem.eql(u8, name, "log")) try c.report(.print_or_log, field);
                     for (io_parts) |part| {
                         if (std.mem.eql(u8, name, part)) try c.report(.io_import, field);
@@ -181,6 +276,13 @@ const Checker = struct {
                 }
             },
             .global_var_decl, .local_var_decl, .simple_var_decl, .aligned_var_decl => try c.checkVarDecl(node),
+            .assign, .assign_mul, .assign_div, .assign_mod, .assign_add, .assign_sub, .assign_shl, .assign_shr, .assign_bit_and, .assign_bit_xor, .assign_bit_or => {
+                if (c.may_build_input) return;
+                const target = tree.nodeData(node).node_and_node[0];
+                if (c.rootName(target)) |root| {
+                    if (c.inputs.contains(root)) try c.report(.input_mutable, main_token);
+                }
+            },
             .ptr_type_aligned, .ptr_type_sentinel, .ptr_type, .ptr_type_bit_range => {
                 if (c.may_build_input) return;
                 const ptr = tree.fullPtrType(node).?;
@@ -232,7 +334,7 @@ const Checker = struct {
             if (c.namesInput(t)) return c.report(.input_mutable, main_token);
         }
         if (init_node) |i| {
-            if (c.makesInput(i)) return c.report(.input_mutable, main_token);
+            if (c.makesInput(i) or c.namesBoundInput(i)) return c.report(.input_mutable, main_token);
         }
     }
 
@@ -264,8 +366,12 @@ const Checker = struct {
         var buf: [2]Ast.Node.Index = undefined;
         const params = tree.builtinCallParams(&buf, node).?;
         if (params.len != 1 or tree.nodeTag(params[0]) != .string_literal) return c.report(.foreign_import, main_token);
-        const literal = c.slice(tree.nodeMainToken(params[0]));
-        const target = literal[1 .. literal.len - 1];
+        // The path as the compiler reads it, escapes undone.
+        const target = std.zig.string_literal.parseAlloc(c.gpa, c.slice(tree.nodeMainToken(params[0]))) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidLiteral => return c.report(.foreign_import, main_token),
+        };
+        defer c.gpa.free(target);
         if (std.mem.eql(u8, target, "std")) return;
         if (!try allowedImport(c.gpa, c.path, target)) try c.report(.foreign_import, main_token);
     }
@@ -348,10 +454,59 @@ fn inString(tree: *const Ast, pos: usize) bool {
 
 /// Checks one file of the core. `path` is its path under `src/core/`, which decides the files
 /// allowed to cast and to build an `Input`, and where its imports lead.
+pub const Names = std.StringHashMapUnmanaged(void);
+
+/// Adds to `names` the enum, tagged union and error set types `source` declares.
+pub fn collectEnums(gpa: std.mem.Allocator, source: [:0]const u8, names: *Names) !void {
+    var tree = try Ast.parse(gpa, source, .{ .mode = .zig });
+    defer tree.deinit(gpa);
+    for (0..tree.nodes.len) |i| {
+        const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
+        switch (tree.nodeTag(node)) {
+            .global_var_decl, .local_var_decl, .simple_var_decl, .aligned_var_decl => {},
+            else => continue,
+        }
+        const decl = tree.fullVarDecl(node).?;
+        const init = decl.ast.init_node.unwrap() orelse continue;
+        const is_enum = switch (tree.nodeTag(init)) {
+            .error_set_decl, .merge_error_sets => true,
+            .tagged_union, .tagged_union_trailing, .tagged_union_two, .tagged_union_two_trailing => true,
+            .tagged_union_enum_tag, .tagged_union_enum_tag_trailing => true,
+            .container_decl, .container_decl_trailing, .container_decl_two, .container_decl_two_trailing, .container_decl_arg, .container_decl_arg_trailing => tree.tokenTag(tree.nodeMainToken(init)) == .keyword_enum,
+            else => false,
+        };
+        if (!is_enum) continue;
+        // The names are kept past the tree: copy them.
+        const name = try gpa.dupe(u8, tree.tokenSlice(decl.ast.mut_token + 1));
+        const entry = try names.getOrPut(gpa, name);
+        if (entry.found_existing) gpa.free(name);
+    }
+}
+
+pub fn freeNames(gpa: std.mem.Allocator, names: *Names) void {
+    var it = names.keyIterator();
+    while (it.next()) |key| gpa.free(key.*);
+    names.deinit(gpa);
+}
+
+/// Checks one file, knowing only the enum types it declares itself.
 pub fn checkSource(
     gpa: std.mem.Allocator,
     path: []const u8,
     source: [:0]const u8,
+    findings: *std.ArrayList(Finding),
+) !void {
+    var enums: Names = .empty;
+    defer freeNames(gpa, &enums);
+    try collectEnums(gpa, source, &enums);
+    try checkSourceWith(gpa, path, source, &enums, findings);
+}
+
+pub fn checkSourceWith(
+    gpa: std.mem.Allocator,
+    path: []const u8,
+    source: [:0]const u8,
+    enums: *const Names,
     findings: *std.ArrayList(Finding),
 ) !void {
     var tree = try Ast.parse(gpa, source, .{ .mode = .zig });
@@ -368,13 +523,16 @@ pub fn checkSource(
         .path = path,
         .may_cast = std.mem.eql(u8, path, checked_file),
         .may_build_input = std.mem.eql(u8, path, input_file),
+        .enums = enums,
     };
     defer c.tests.deinit(gpa);
+    defer c.inputs.deinit(gpa);
     for (tree.rootDecls()) |decl| {
         if (tree.nodeTag(decl) == .test_decl) {
             try c.tests.append(gpa, .{ tree.firstToken(decl), tree.lastToken(decl) });
         }
     }
+    try c.collectInputs();
     for (0..tree.nodes.len) |i| {
         const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
         if (node == .root) continue;
@@ -412,6 +570,25 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, core_path: []const u8, planted_pa
     const cwd = std.Io.Dir.cwd();
     var core_dir = try cwd.openDir(io, core_path, .{ .iterate = true });
     defer core_dir.close(io);
+
+    // The enum types of the core and of the protocol, so a comparison with one of their tags
+    // is known as one wherever it is written.
+    var enums: Names = .empty;
+    defer freeNames(gpa, &enums);
+    {
+        const protocol = try core_dir.readFileAllocOptions(io, protocol_file, gpa, .limited(1 << 22), .of(u8), 0);
+        defer gpa.free(protocol);
+        try collectEnums(gpa, protocol, &enums);
+        var walker = try core_dir.walk(gpa);
+        defer walker.deinit();
+        while (try walker.next(io)) |entry| {
+            if (entry.kind != .file or !std.mem.endsWith(u8, entry.basename, ".zig")) continue;
+            const source = try core_dir.readFileAllocOptions(io, entry.path, gpa, .limited(1 << 22), .of(u8), 0);
+            defer gpa.free(source);
+            try collectEnums(gpa, source, &enums);
+        }
+    }
+
     var walker = try core_dir.walk(gpa);
     defer walker.deinit();
     while (try walker.next(io)) |entry| {
@@ -419,7 +596,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, core_path: []const u8, planted_pa
         const source = try core_dir.readFileAllocOptions(io, entry.path, gpa, .limited(1 << 22), .of(u8), 0);
         defer gpa.free(source);
         findings.clearRetainingCapacity();
-        try checkSource(gpa, entry.path, source, &findings);
+        try checkSourceWith(gpa, entry.path, source, &enums, &findings);
         report.core_files += 1;
         for (findings.items) |f| {
             report.core_findings += 1;
@@ -540,6 +717,24 @@ test "words in comments and strings are not code, and allowed forms pass" {
         \\    const x: u8 = @intCast(@as(u16, 1));
         \\    _ = x;
         \\}
+        \\
+    );
+    defer findings.deinit(testing.allocator);
+    for (findings.items) |f| std.debug.print("unexpected: {s} at {d}\n", .{ @tagName(f.rule), f.line });
+    try testing.expectEqual(@as(usize, 0), findings.items.len);
+}
+
+test "a comparison with a constant is not a tag comparison" {
+    var findings = try findingsOf("core.zig",
+        \\const Limits = struct {
+        \\    pub const max = 64;
+        \\};
+        \\const State = enum { running, paused };
+        \\fn full(n: usize, limits: Limits) bool {
+        \\    _ = limits;
+        \\    return n == Limits.max and n != std.math.maxInt(u8);
+        \\}
+        \\const std = @import("std");
         \\
     );
     defer findings.deinit(testing.allocator);

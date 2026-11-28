@@ -62,6 +62,7 @@ pub const Stats = struct {
     secret_value_checked: u64 = 0,
     partial_inputs_checked: u64 = 0,
     stale_slots_replayed_over: u64 = 0,
+    unknown_checkpoints_answered: u64 = 0,
     events: u64 = 0,
 };
 
@@ -101,6 +102,43 @@ const Pending = struct {
     }
 };
 
+const ModelSession = struct { id: u64, used: u64 };
+
+/// The checkpoint driver's catalog, which stands for the one on disk: the checkpoints it made.
+/// A restore or a fork of any other checkpoint fails with `unknown_checkpoint`, however many
+/// failed checkpoints the core still remembers.
+pub const Catalog = struct {
+    made: std.AutoHashMapUnmanaged(u64, void) = .empty,
+
+    pub fn deinit(c: *Catalog, gpa: std.mem.Allocator) void {
+        c.made.deinit(gpa);
+    }
+
+    pub fn clear(c: *Catalog) void {
+        c.made.clearRetainingCapacity();
+    }
+
+    /// The driver's answer to `effect`. Asked again about the same checkpoint, it answers the
+    /// same, as a driver keyed by what it makes does.
+    pub fn answer(c: *Catalog, gpa: std.mem.Allocator, effect: *const core.Effect, random: std.Random) !core.effects.DriverOutcome {
+        switch (effect.*) {
+            .create_checkpoint => |e| {
+                if (c.made.contains(ids.raw(e.checkpoint))) return .ok;
+                if (random.uintLessThan(u8, 100) < 70) {
+                    try c.made.put(gpa, ids.raw(e.checkpoint), {});
+                    return .ok;
+                }
+                return .{ .failed = .disk_too_small };
+            },
+            .restore_checkpoint => |e| if (!c.made.contains(ids.raw(e.checkpoint))) return .{ .failed = .unknown_checkpoint },
+            .fork_computer => |e| if (!c.made.contains(ids.raw(e.checkpoint))) return .{ .failed = .unknown_checkpoint },
+            else => {},
+        }
+        if (random.uintLessThan(u8, 100) < 85) return .ok;
+        return .{ .failed = random.enumValue(core.effects.DriverFailure) };
+    }
+};
+
 const Client = struct {
     session: ?ids.SessionId = null,
     session_history: u128 = 0,
@@ -127,8 +165,8 @@ const Fed = union(enum) {
 };
 
 pub fn run(comptime planted: Planted, gpa: std.mem.Allocator, options: Options) !Result {
-    // The first client is the sleepy one; there must be one more to call the engine.
-    if (options.clients < 2 or options.steps == 0) return error.InvalidOptions;
+    // At least one client calls the engine; the first one also follows it rarely.
+    if (options.clients == 0 or options.steps == 0) return error.InvalidOptions;
     var w = try World(planted).init(gpa, options);
     defer w.deinit();
     while (w.stats.steps < options.steps and w.violation == null) {
@@ -171,6 +209,14 @@ fn World(comptime planted: Planted) type {
         next_history: u128 = 0x5b1e_0000_0000_0000,
         awake: u64 = 0,
         names: u64 = 0,
+        catalog: Catalog = .{},
+        /// The simulator's own model of the engine's session table, kept from what it sent
+        /// and what the engine answered, never read from the engine's state.
+        model_sessions: std.ArrayList(ModelSession) = .empty,
+        model_next_session: u64 = 1,
+        model_clock: u64 = 0,
+        seal_scratch: *api.Request,
+        seal_buf: []u8,
 
         fn init(gpa: std.mem.Allocator, options: Options) !Self {
             const state = try gpa.create(State);
@@ -193,6 +239,8 @@ fn World(comptime planted: Planted) type {
                 .slot_buf = try gpa.create([core.limits.log_slot_size]u8),
                 .log = try gpa.alloc([core.limits.log_slot_size]u8, log_slots),
                 .log_views = try gpa.alloc([]const u8, log_slots),
+                .seal_scratch = try gpa.create(api.Request),
+                .seal_buf = try gpa.alloc(u8, api.body_size_max),
                 .clients = clients,
             };
             for (w.log, w.log_views) |*slot, *view| {
@@ -208,6 +256,10 @@ fn World(comptime planted: Planted) type {
             const gpa = w.gpa;
             gpa.free(w.log);
             gpa.free(w.log_views);
+            gpa.destroy(w.seal_scratch);
+            gpa.free(w.seal_buf);
+            w.catalog.deinit(gpa);
+            w.model_sessions.deinit(gpa);
             w.saved.deinit(gpa);
             w.digests.deinit(gpa);
             w.replies.deinit(gpa);
@@ -250,6 +302,9 @@ fn World(comptime planted: Planted) type {
             try w.save();
             w.driver.clearRetainingCapacity();
             w.delivered.clearRetainingCapacity();
+            w.catalog.clear();
+            w.model_sessions.clearRetainingCapacity();
+            w.model_next_session = 1;
             try w.recordDigest();
         }
 
@@ -394,7 +449,7 @@ fn World(comptime planted: Planted) type {
             try w.newHistory();
         }
 
-        fn header(kind: api.Kind, session: u64, number: u64, body: []const u8) api.Header {
+        pub fn header(kind: api.Kind, session: u64, number: u64, body: []const u8) api.Header {
             return .{
                 .version = api.version,
                 .kind = kind,
@@ -405,13 +460,28 @@ fn World(comptime planted: Planted) type {
             };
         }
 
+        /// The transport: checks the frame and seals its body, so a secret's value goes to the
+        /// secret store and only its digest to the core; then the loop takes the input.
+        fn deliver(w: *Self, origin: api.CallerOrigin, h: api.Header, body: []const u8) !Fed {
+            const sealed: []const u8 = switch (h.kind) {
+                .register => blk: {
+                    api.checkFrame(h, body) catch return .{ .refused = .invalid_input };
+                    break :blk "";
+                },
+                else => (api.seal(&secret_key, h, body, w.seal_buf, w.seal_scratch) catch return .{ .refused = .invalid_input }).body,
+            };
+            const raw: input.Raw = .{ .frame = .{ .origin = origin, .header = h, .sealed = sealed } };
+            return w.feed(&raw);
+        }
+
         fn register(w: *Self, ci: ?usize) !void {
-            const raw: input.Raw = .{ .frame = .{ .origin = .host, .header = header(.register, 0, 0, ""), .body = "" } };
-            const fed = try w.feed(&raw);
+            const fed = try w.deliver(.host, header(.register, 0, 0, ""), "");
             switch (fed) {
                 .refused => w.fail(.refused_input_never_reaches_the_core, "a register was refused"),
                 .lost => {},
                 .applied => |a| {
+                    try w.modelRegister(&a.out);
+                    if (w.violation != null) return;
                     if (a.out.first_event != 0) {
                         var seq = a.out.first_event;
                         while (seq <= a.out.last_event) : (seq += 1) {
@@ -521,19 +591,6 @@ fn World(comptime planted: Planted) type {
             };
         }
 
-        /// The keyed digest the transport makes of a `secrets.add` value.
-        fn secretDigest(body: []const u8) !?[32]u8 {
-            var call: api.Call = undefined;
-            try api.decodeAll(api.Call, body, &call);
-            return switch (call) {
-                .secrets => |*c| switch (c.*) {
-                    .add => |*a| api.secretValueDigest(&secret_key, a.value.slice()),
-                    else => null,
-                },
-                else => null,
-            };
-        }
-
         fn callKey(w: *Self, ci: usize, number: u64) CallKey {
             return .{
                 .history = w.clients[ci].session_history,
@@ -550,7 +607,7 @@ fn World(comptime planted: Planted) type {
             // A session of a history before a rebuild, or one evicted from the table, is never
             // used again, even when a session of the same id now exists.
             const stale_history = cl.session_history != ids.raw(w.state.history);
-            const evicted = !stale_history and !w.sessionHeld(session);
+            const evicted = !stale_history and w.modelSession(session) == null;
             const held = !stale_history and !evicted;
             const known = if (held and number == cl.carried_out) w.replies.get(key) else null;
             const too_low = held and number < cl.carried_out;
@@ -560,13 +617,7 @@ fn World(comptime planted: Planted) type {
 
             var request_buf: [body_max + 32]u8 = undefined;
             const request_bytes = try wrap(ids.make(ids.HistoryId, cl.session_history), body, &request_buf);
-            const raw: input.Raw = .{ .frame = .{
-                .origin = .host,
-                .header = header(.request, ids.raw(session), number, request_bytes),
-                .body = request_bytes,
-                .secret_digest = try secretDigest(body),
-            } };
-            const fed = try w.feed(&raw);
+            const fed = try w.deliver(.host, header(.request, ids.raw(session), number, request_bytes), request_bytes);
             const a = switch (fed) {
                 .refused => {
                     w.fail(.refused_input_never_reaches_the_core, "a valid call was refused by validation");
@@ -608,6 +659,7 @@ fn World(comptime planted: Planted) type {
             } else if (a.out.changed) {
                 try w.replies.put(w.gpa, key, .{ .reply = reply, .body_hash = body_hash });
                 cl.carried_out = number;
+                w.modelUse(session);
             }
 
             if (a.reply_lost or w.chance(10)) {
@@ -647,11 +699,37 @@ fn World(comptime planted: Planted) type {
             return hash;
         }
 
-        fn sessionHeld(w: *Self, session: ids.SessionId) bool {
-            for (w.state.sessions.constSlice()) |*s| {
-                if (s.id == session) return true;
+        fn modelSession(w: *Self, session: ids.SessionId) ?usize {
+            for (w.model_sessions.items, 0..) |m, i| {
+                if (m.id == ids.raw(session)) return i;
             }
-            return false;
+            return null;
+        }
+
+        fn modelUse(w: *Self, session: ids.SessionId) void {
+            const i = w.modelSession(session) orelse return;
+            w.model_clock += 1;
+            w.model_sessions.items[i].used = w.model_clock;
+        }
+
+        /// A register reached the engine: the model evicts the session used longest ago when
+        /// the table is full, and gives the next id, which the engine must have given too.
+        fn modelRegister(w: *Self, out: *const core.Outputs) !void {
+            if (w.model_sessions.items.len == core.limits.sessions) {
+                var oldest: usize = 0;
+                for (w.model_sessions.items, 0..) |m, i| {
+                    if (m.used < w.model_sessions.items[oldest].used) oldest = i;
+                }
+                _ = w.model_sessions.orderedRemove(oldest);
+            }
+            const id = w.model_next_session;
+            w.model_next_session += 1;
+            w.model_clock += 1;
+            try w.model_sessions.append(w.gpa, .{ .id = id, .used = w.model_clock });
+            switch (out.answer orelse return w.fail(.repeated_call_does_nothing_twice, "a register got no answer")) {
+                .registered => |given| if (ids.raw(given) != id) w.fail(.repeated_call_does_nothing_twice, "the engine gave another session than the model"),
+                .reply => w.fail(.repeated_call_does_nothing_twice, "a register got a reply"),
+            }
         }
 
         fn expectUnchanged(w: *Self, out: *const core.Outputs, before_digest: [32]u8, before_event: u64) void {
@@ -768,8 +846,15 @@ fn World(comptime planted: Planted) type {
             const result: core.effects.DriverResult = .{
                 .effect = row.id,
                 .op = row.op,
-                .outcome = if (w.chance(85)) .ok else .{ .failed = w.random().enumValue(core.effects.DriverFailure) },
+                .outcome = try w.catalog.answer(w.gpa, &row.effect, w.random()),
             };
+            switch (result.outcome) {
+                .failed => |f| switch (f) {
+                    .unknown_checkpoint => w.stats.unknown_checkpoints_answered += 1,
+                    .failed, .disk_too_small, .port_busy => {},
+                },
+                .ok => {},
+            }
             const raw: input.Raw = .{ .driver = result };
             switch (try w.feed(&raw)) {
                 .refused => w.fail(.refused_input_never_reaches_the_core, "a driver result was refused"),
@@ -831,50 +916,53 @@ fn World(comptime planted: Planted) type {
             var buf: [body_max + 64]u8 = undefined;
             const good = try wrap(w.state.history, call_buf[0..call_len], &buf);
             const len = good.len;
-            var raw: input.Raw = undefined;
+            // A malformed message, through the transport, or a malformed input from a driver.
+            const Bad = union(enum) { message: struct { h: api.Header, body: []const u8 }, raw: input.Raw };
+            var bad: Bad = undefined;
             switch (w.random().uintLessThan(u8, 8)) {
                 0 => {
                     buf[len] = 0;
-                    raw = .{ .frame = .{ .origin = .host, .header = header(.request, 1, 1, buf[0 .. len + 1]), .body = buf[0 .. len + 1] } };
+                    bad = .{ .message = .{ .h = header(.request, 1, 1, buf[0 .. len + 1]), .body = buf[0 .. len + 1] } };
                 },
                 1 => {
                     buf[16] = 0xee;
-                    raw = .{ .frame = .{ .origin = .host, .header = header(.request, 1, 1, buf[0..len]), .body = buf[0..len] } };
+                    bad = .{ .message = .{ .h = header(.request, 1, 1, buf[0..len]), .body = buf[0..len] } };
                 },
                 2 => {
                     var h = header(.request, 1, 1, buf[0..len]);
                     h.body_crc +%= 1;
-                    raw = .{ .frame = .{ .origin = .host, .header = h, .body = buf[0..len] } };
+                    bad = .{ .message = .{ .h = h, .body = buf[0..len] } };
                 },
                 3 => {
-                    const bad: api.Request = .{ .history = w.state.history, .call = .{ .network = .{ .allow_host = .{ .computer = w.pickComputer(), .host = try api.Host.init("192.168.1.10") } } } };
-                    const bytes = try api.encodeToBuffer(api.Request, &bad, &buf);
-                    raw = .{ .frame = .{ .origin = .host, .header = header(.request, 1, 1, bytes), .body = bytes } };
+                    const host: api.Request = .{ .history = w.state.history, .call = .{ .network = .{ .allow_host = .{ .computer = w.pickComputer(), .host = try api.Host.init("192.168.1.10") } } } };
+                    const bytes = try api.encodeToBuffer(api.Request, &host, &buf);
+                    bad = .{ .message = .{ .h = header(.request, 1, 1, bytes), .body = bytes } };
                 },
-                4 => raw = .{ .driver = .{ .effect = ids.make(ids.EffectId, 0), .op = ids.make(ids.OperationId, 1), .outcome = .ok } },
+                4 => bad = .{ .raw = .{ .driver = .{ .effect = ids.make(ids.EffectId, 0), .op = ids.make(ids.OperationId, 1), .outcome = .ok } } },
                 5 => {
                     var url = try api.Url.init("https://example.com");
                     url.len = api.Url.capacity + 1;
-                    raw = .{ .observation = .{ .link_requested = .{ .computer = w.pickComputer(), .url = url, .callback_port = null } } };
+                    bad = .{ .raw = .{ .observation = .{ .link_requested = .{ .computer = w.pickComputer(), .url = url, .callback_port = null } } } };
                 },
                 6 => {
-                    // A request with a digest it has no use for, or a `secrets.add` without one.
-                    raw = .{ .frame = .{
-                        .origin = .host,
-                        .header = header(.request, 1, 1, buf[0..len]),
-                        .body = buf[0..len],
-                        .secret_digest = if (try secretDigest(call_buf[0..call_len])) |_| null else @as([32]u8, @splat(1)),
-                    } };
+                    // A read is answered from the state, never taken as an input.
+                    const read: api.Request = .{ .history = w.state.history, .call = .{ .computers = .list } };
+                    const bytes = try api.encodeToBuffer(api.Request, &read, &buf);
+                    bad = .{ .message = .{ .h = header(.request, 1, 1, bytes), .body = bytes } };
                 },
-                else => raw = .{ .observation = .{ .link_requested = .{
+                else => bad = .{ .raw = .{ .observation = .{ .link_requested = .{
                     .computer = w.pickComputer(),
                     .url = try api.Url.init("file:///etc/passwd"),
                     .callback_port = null,
-                } } },
+                } } } },
             }
             const before = w.stateDigest();
             const before_pos = w.log_pos;
-            switch (try w.feed(&raw)) {
+            const fed = switch (bad) {
+                .message => |m| try w.deliver(.host, m.h, m.body),
+                .raw => |*r| try w.feed(r),
+            };
+            switch (fed) {
                 .refused => {
                     w.stats.refused_inputs += 1;
                     if (!std.mem.eql(u8, &before, &w.stateDigest()) or w.log_pos != before_pos) {
@@ -894,7 +982,7 @@ fn World(comptime planted: Planted) type {
             if (!cl.connected and !woken) return;
             if (cl.sleepy and !woken) return;
             w.stats.follows += 1;
-            const view = &cl.follower.view;
+            const view = cl.follower.view();
             const behind = ids.raw(view.seq) + 1 < w.state.ring.oldest();
             const other_history = view.history != w.state.history;
             switch (core.events.read(planted, &w.state.ring, w.state.history, view.history, view.seq, w.batch)) {
@@ -929,7 +1017,7 @@ fn World(comptime planted: Planted) type {
         }
 
         fn checkClient(w: *Self, cl: *const Client) void {
-            const view = &cl.follower.view;
+            const view = cl.follower.view();
             const key: Key = .{ .history = ids.raw(view.history), .seq = ids.raw(view.seq) };
             const real = w.digests.get(key) orelse {
                 return w.fail(.app_shows_only_real_states, "a client holds a state at a number the engine never had");
@@ -1020,7 +1108,6 @@ test "fixed seeds: every property holds, and every case the checks look for happ
 }
 
 test "options without a caller or a step are refused" {
-    try testing.expectError(error.InvalidOptions, run(.none, testing.allocator, .{ .seed = 1, .steps = 10, .clients = 1 }));
     try testing.expectError(error.InvalidOptions, run(.none, testing.allocator, .{ .seed = 1, .steps = 0 }));
 }
 
@@ -1056,4 +1143,95 @@ test "planted: a read that ignores the history is caught" {
 
 test "planted: a replay that leaves out a slot is caught" {
     try catches(.replay_drops_last_slot, .restart_rebuilds_the_same_state);
+}
+
+/// A small loop for scripted tests: the core, the transport, and the driver's catalog.
+const Script = struct {
+    state: *State,
+    scratch: *api.Request,
+    out: core.Outputs = .{},
+    catalog: Catalog = .{},
+    prng: std.Random.DefaultPrng = .init(9),
+    session: ids.SessionId = undefined,
+    number: u64 = 1,
+    body: [body_max]u8 = undefined,
+    sealed: [body_max]u8 = undefined,
+
+    fn init() !Script {
+        const state = try testing.allocator.create(State);
+        state.init(ids.make(ids.HistoryId, 1));
+        var s: Script = .{ .state = state, .scratch = try testing.allocator.create(api.Request) };
+        const reg: input.Raw = .{ .frame = .{ .origin = .host, .header = World(.none).header(.register, 0, 0, ""), .sealed = "" } };
+        try s.run(&reg);
+        s.session = s.out.answer.?.registered;
+        return s;
+    }
+
+    fn deinit(s: *Script) void {
+        s.catalog.deinit(testing.allocator);
+        testing.allocator.destroy(s.state);
+        testing.allocator.destroy(s.scratch);
+    }
+
+    fn run(s: *Script, raw: *const input.Raw) !void {
+        const in = try input.validate(raw);
+        try core.apply(s.state, &in, &s.out);
+    }
+
+    fn call(s: *Script, c: api.Call) !api.Reply {
+        const request: api.Request = .{ .history = s.state.history, .call = c };
+        const bytes = try api.encodeToBuffer(api.Request, &request, &s.body);
+        const head = World(.none).header(.request, ids.raw(s.session), s.number, bytes);
+        s.number += 1;
+        const sealed = try api.seal(&secret_key, head, bytes, &s.sealed, s.scratch);
+        try s.run(&.{ .frame = .{ .origin = .host, .header = head, .sealed = sealed.body } });
+        return s.out.answer.?.reply;
+    }
+
+    /// The driver answers the effect the last input put out, from its catalog.
+    fn drive(s: *Script) !core.effects.DriverOutcome {
+        const row = s.out.effects.constSlice()[0];
+        const outcome = try s.catalog.answer(testing.allocator, &row.effect, s.prng.random());
+        try s.run(&.{ .driver = .{ .effect = row.id, .op = row.op, .outcome = outcome } });
+        return outcome;
+    }
+};
+
+test "a checkpoint that failed is never restored, however many failed after it" {
+    var s = try Script.init();
+    defer s.deinit();
+    const computer = (try s.call(.{ .computers = .{ .setup = .{ .name = try api.Name.init("main"), .network_mode = .closed } } })).accepted.computer.?;
+    // The setup is answered without the catalog's chance.
+    try s.run(&.{ .driver = .{ .effect = s.out.effects.items[0].id, .op = s.out.effects.items[0].op, .outcome = .ok } });
+
+    // Creations fail until 66 have failed; the core remembers only the last 64.
+    var failed_first: ?ids.CheckpointId = null;
+    var failures: usize = 0;
+    var tries: usize = 0;
+    while (failures < 66 and tries < 10_000) : (tries += 1) {
+        const cp = (try s.call(.{ .checkpoints = .{ .create = .{ .computer = computer, .label = null } } })).accepted.checkpoint.?;
+        switch (try s.drive()) {
+            .ok => {},
+            .failed => {
+                failures += 1;
+                if (failed_first == null) failed_first = cp;
+            },
+        }
+    }
+    try testing.expectEqual(@as(usize, 66), failures);
+    // The core no longer remembers the first failure, so it accepts the restore; the driver's
+    // catalog, which stands for the one on disk, refuses it.
+    const restore = try s.call(.{ .checkpoints = .{ .restore = .{ .computer = computer, .checkpoint = failed_first.? } } });
+    switch (restore) {
+        .accepted => try testing.expectEqualDeep(core.effects.DriverOutcome{ .failed = .unknown_checkpoint }, try s.drive()),
+        .refused => return error.TestUnexpectedResult,
+    }
+    const finished = s.state.ring.get(s.state.ring.last).?.event;
+    try testing.expectEqualDeep(api.OperationOutcome{ .failed = .unknown_checkpoint }, finished.operation_finished.outcome);
+}
+
+test "one client is enough" {
+    const result = try run(.none, testing.allocator, .{ .seed = 3, .steps = 2000, .clients = 1 });
+    try testing.expect(result.violation == null);
+    try testing.expectError(error.InvalidOptions, run(.none, testing.allocator, .{ .seed = 1, .steps = 10, .clients = 0 }));
 }

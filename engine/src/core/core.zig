@@ -28,35 +28,6 @@ pub const Effect = effects.Effect;
 /// be used after this; the engine stops and starts again from its log.
 pub const Error = error{CountersExhausted};
 
-/// Whether `T` holds a `Needle` anywhere in its fields.
-fn holds(comptime T: type, comptime Needle: type) bool {
-    @setEvalBranchQuota(1_000_000);
-    if (T == Needle) return true;
-    return switch (@typeInfo(T)) {
-        .@"struct" => |s| for (s.field_types) |F| {
-            if (holds(F, Needle)) break true;
-        } else false,
-        .@"union" => |u| for (u.field_types) |F| {
-            if (holds(F, Needle)) break true;
-        } else false,
-        .optional => |o| holds(o.child, Needle),
-        .array => |a| holds(a.child, Needle),
-        .void, .bool, .int, .@"enum" => false,
-        .type, .noreturn, .float, .pointer, .comptime_float, .comptime_int, .undefined, .null => true,
-        .error_union, .error_set, .@"fn", .@"opaque", .frame, .@"anyframe", .vector => true,
-        .enum_literal, .spirv => true,
-    };
-}
-
-comptime {
-    // A secret's value never enters the core: no input, state, event or effect can hold one
-    // (`mvp-api`). Pointers are refused too, so nothing can point at one.
-    for ([_]type{ Input, State, api.Event, Effect, api.Reply }) |T| {
-        if (holds(T, api.SecretValue)) @compileError("a secret's value could enter the core through " ++ @typeName(T));
-        if (holds(T, api.SecretAdd)) @compileError("a secret's value could enter the core through " ++ @typeName(T));
-    }
-}
-
 pub const Answer = union(enum) {
     registered: ids.SessionId,
     reply: api.Reply,
@@ -299,6 +270,8 @@ const Touch = struct {
     host: ?*const api.Host = null,
     env_var: ?*const api.EnvVar = null,
     port: ?ids.PortId = null,
+    /// For a fork: the computer it is made from, which the fork reads while it is under way.
+    source: ?ids.ComputerId = null,
     checkpoint_created: ?ids.CheckpointId = null,
     kind: enum { computer, network_mode, host, attachment, secret, checkpoint, link, port },
     /// For `host`: whether it allows; for `attachment`: whether it attaches.
@@ -317,7 +290,7 @@ fn touches(effect: *const Effect) Touch {
         .delete_secret => |e| .{ .secret = e.secret, .kind = .secret },
         .create_checkpoint => |*e| .{ .computer = e.computer, .checkpoint_created = e.checkpoint, .kind = .checkpoint },
         .restore_checkpoint => |e| .{ .computer = e.computer, .kind = .checkpoint },
-        .fork_computer => |*e| .{ .computer = e.fork, .kind = .computer },
+        .fork_computer => |*e| .{ .computer = e.fork, .source = e.source, .kind = .computer },
         .open_link => |*e| .{ .computer = e.computer, .kind = .link },
         .open_link_and_callback => |*e| .{ .computer = e.link.computer, .port = e.port.port, .kind = .port },
         .open_port => |e| .{ .computer = e.computer, .port = e.port, .kind = .port },
@@ -395,9 +368,30 @@ fn pendingSecret(state: *const State, secret: ids.SecretId, computer: ?ids.Compu
 }
 
 /// Whether any operation is under way on `computer`.
+/// Whether any effect under way works on `computer`: on it, on one of its ports, or reading it
+/// to make a fork.
 fn pendingOnComputer(state: *const State, computer: ids.ComputerId) bool {
-    for (state.operations.constSlice()) |*op| {
-        if (sameComputer(op.computer, computer)) return true;
+    for (state.effects.constSlice()) |*row| {
+        const t = touches(&row.effect);
+        if (sameComputer(t.computer, computer) or sameComputer(t.source, computer)) return true;
+        if (t.port) |port| {
+            if (state_mod.indexOf(&state.ports, port)) |i| {
+                if (state.ports.items[i].computer == computer) return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// Whether `computer` is being dropped. Nothing new starts on a computer being dropped.
+fn dropPending(state: *const State, computer: ids.ComputerId) bool {
+    for (state.effects.constSlice()) |*row| {
+        switch (row.effect) {
+            .drop_computer => |e| if (e.computer == computer) return true,
+            .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer => {},
+            .update_network_mode, .allow_host, .revoke_host, .attach_secret, .detach_secret, .delete_secret => {},
+            .create_checkpoint, .restore_checkpoint, .fork_computer, .open_link, .open_link_and_callback, .open_port, .close_port => {},
+        }
     }
     return false;
 }
@@ -537,7 +531,7 @@ fn control(ctx: *Ctx, id: ids.ComputerId, control_kind: Control) Error!api.Reply
 
 fn setMode(ctx: *Ctx, a: api.SetMode) Error!api.Reply {
     if (state_mod.indexOf(&ctx.state.computers, a.computer) == null) return refuse(.unknown_computer);
-    if (pendingMode(ctx.state, a.computer)) return refuse(.operation_under_way);
+    if (dropPending(ctx.state, a.computer) or pendingMode(ctx.state, a.computer)) return refuse(.operation_under_way);
     if (!roomForOperation(ctx)) return refuse(.table_full);
     const op = try startOperation(ctx, a.computer, .set_mode, .{ .update_network_mode = a }, null, false);
     return accept(.{ .op = op });
@@ -554,7 +548,7 @@ fn allowHost(ctx: *Ctx, a: *const api.HostChange) Error!api.Reply {
     const i = state_mod.indexOf(&ctx.state.computers, a.computer) orelse return refuse(.unknown_computer);
     const c = &ctx.state.computers.items[i];
     const pending = pendingHost(ctx.state, a.computer, &a.host);
-    if (pending.same) return refuse(.operation_under_way);
+    if (pending.same or dropPending(ctx.state, a.computer)) return refuse(.operation_under_way);
     if (hostIndex(c, &a.host) != null) return accept(.{});
     // Hosts being allowed count against the table, so their completion always has room.
     if (c.hosts.len + pending.allows >= limits.allowed_hosts_per_computer or !roomForOperation(ctx)) return refuse(.table_full);
@@ -564,7 +558,7 @@ fn allowHost(ctx: *Ctx, a: *const api.HostChange) Error!api.Reply {
 
 fn revokeHost(ctx: *Ctx, a: *const api.HostChange) Error!api.Reply {
     const i = state_mod.indexOf(&ctx.state.computers, a.computer) orelse return refuse(.unknown_computer);
-    if (pendingHost(ctx.state, a.computer, &a.host).same) return refuse(.operation_under_way);
+    if (pendingHost(ctx.state, a.computer, &a.host).same or dropPending(ctx.state, a.computer)) return refuse(.operation_under_way);
     if (hostIndex(&ctx.state.computers.items[i], &a.host) == null) return accept(.{});
     if (!roomForOperation(ctx)) return refuse(.table_full);
     const op = try startOperation(ctx, a.computer, .revoke_host, .{ .revoke_host = a.* }, null, false);
@@ -603,7 +597,7 @@ fn attachSecret(ctx: *Ctx, a: *const api.Attach) Error!api.Reply {
         }
     }
     const pending = pendingSecret(state, a.secret, a.computer, &a.env_var);
-    if (pending.conflict) return refuse(.operation_under_way);
+    if (pending.conflict or dropPending(state, a.computer)) return refuse(.operation_under_way);
     // Attachments under way count against the table, so their completion always has room.
     if (state.attachments.len + pending.attaches >= limits.secret_attachments or !roomForOperation(ctx)) return refuse(.table_full);
     const op = try startOperation(ctx, a.computer, .attach_secret, .{ .attach_secret = a.* }, null, false);
@@ -614,7 +608,7 @@ fn detachSecret(ctx: *Ctx, a: api.Detach) Error!api.Reply {
     const state = ctx.state;
     if (state_mod.indexOf(&state.secrets, a.secret) == null) return refuse(.unknown_secret);
     if (state_mod.indexOf(&state.computers, a.computer) == null) return refuse(.unknown_computer);
-    if (pendingSecret(state, a.secret, a.computer, null).conflict) return refuse(.operation_under_way);
+    if (pendingSecret(state, a.secret, a.computer, null).conflict or dropPending(state, a.computer)) return refuse(.operation_under_way);
     if (state_mod.indexOfAttachment(state, a.secret, a.computer) == null) return refuse(.invalid_input);
     if (!roomForOperation(ctx)) return refuse(.table_full);
     const op = try startOperation(ctx, a.computer, .detach_secret, .{ .detach_secret = a }, null, false);
@@ -645,7 +639,7 @@ fn createCheckpoint(ctx: *Ctx, a: *const api.CheckpointCreate) Error!api.Reply {
     const state = ctx.state;
     const i = state_mod.indexOf(&state.computers, a.computer) orelse return refuse(.unknown_computer);
     const c = &state.computers.items[i];
-    if (c.op != null) return refuse(.operation_under_way);
+    if (c.op != null or dropPending(state, a.computer)) return refuse(.operation_under_way);
     if (!settled(c.state)) return refuse(.invalid_state);
     if (!roomForOperation(ctx)) return refuse(.table_full);
     const checkpoint = try nextId(ids.CheckpointId, &state.next.checkpoint);
@@ -661,7 +655,7 @@ fn restoreCheckpoint(ctx: *Ctx, a: api.Restore) Error!api.Reply {
     const state = ctx.state;
     const i = state_mod.indexOf(&state.computers, a.computer) orelse return refuse(.unknown_computer);
     const c = &state.computers.items[i];
-    if (c.op != null) return refuse(.operation_under_way);
+    if (c.op != null or dropPending(state, a.computer)) return refuse(.operation_under_way);
     if (!knownCheckpoint(a.checkpoint, state)) return refuse(.unknown_checkpoint);
     if (!settled(c.state)) return refuse(.invalid_state);
     if (!roomForOperation(ctx)) return refuse(.table_full);
@@ -675,6 +669,8 @@ fn restoreCheckpoint(ctx: *Ctx, a: api.Restore) Error!api.Reply {
 fn fork(ctx: *Ctx, a: *const api.Fork) Error!api.Reply {
     const state = ctx.state;
     const i = state_mod.indexOf(&state.computers, a.computer) orelse return refuse(.unknown_computer);
+    // A fork reads its source: never one being dropped.
+    if (dropPending(state, a.computer)) return refuse(.operation_under_way);
     if (!knownCheckpoint(a.checkpoint, state)) return refuse(.unknown_checkpoint);
     for (state.computers.constSlice()) |*c| {
         if (c.name.eql(&a.name)) return refuse(.invalid_input);
@@ -756,6 +752,7 @@ fn approveLink(ctx: *Ctx, id: ids.LinkId) Error!api.Reply {
     const state = ctx.state;
     const i = state_mod.indexOf(&state.links, id) orelse return refuse(.unknown_link);
     const link = state.links.items[i];
+    if (dropPending(state, link.computer)) return refuse(.operation_under_way);
     if (expired(state, &link)) return refuse(.expired);
     // The browser on your Mac is sent back to `localhost` at the port of the `redirect_uri`, so
     // the callback port is that same port on your Mac, held by one computer at a time.
@@ -789,6 +786,7 @@ fn denyLink(ctx: *Ctx, id: ids.LinkId) Error!api.Reply {
 fn openPort(ctx: *Ctx, a: api.PortOpen) Error!api.Reply {
     const state = ctx.state;
     if (state_mod.indexOf(&state.computers, a.computer) == null) return refuse(.unknown_computer);
+    if (dropPending(state, a.computer)) return refuse(.operation_under_way);
     switch (a.kind) {
         .oneshot_callback => {},
         // Persistent ports wait for isolated browser previews, after MVP (`mvp-api`).
@@ -805,6 +803,7 @@ fn closePort(ctx: *Ctx, id: ids.PortId) Error!api.Reply {
     const state = ctx.state;
     const i = state_mod.indexOf(&state.ports, id) orelse return refuse(.unknown_port);
     const p = &state.ports.items[i];
+    if (dropPending(state, p.computer)) return refuse(.operation_under_way);
     switch (p.state) {
         .open => {},
         .opening, .closing => return refuse(.operation_under_way),
