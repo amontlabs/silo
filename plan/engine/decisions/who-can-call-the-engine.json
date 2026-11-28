@@ -6,15 +6,8 @@
     "engine-own-program",
     "what-an-agent-inside-may-do"
   ],
-  "sets": [
-    {
-      "in": "engine/properties",
-      "id": "every-call-authenticated",
-      "says": "Every call to the engine is authenticated and carries where it comes from.",
-      "kind": "safety",
-      "check": [
-        "hostile test"
-      ]
-    }
-  ]
+  "adds": [
+    "every-call-authenticated"
+  ],
+  "verdict": "take"
 }

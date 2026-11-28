@@ -23,5 +23,13 @@
     "check": [
       "simulator"
     ]
+  },
+  {
+    "id": "every-call-authenticated",
+    "says": "Every call to the engine is authenticated and carries where it comes from.",
+    "kind": "safety",
+    "check": [
+      "hostile test"
+    ]
   }
 ]
