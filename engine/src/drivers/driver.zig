@@ -66,6 +66,8 @@ pub const Driver = struct {
     issue_fn: *const fn (ctx: *anyopaque, row: *const EffectRow, sink: *Sink) void,
     /// The driver's name, for the engine's status.
     name: []const u8,
+    /// Effects this driver failed because the helper that carries them out does not exist yet.
+    unavailable: ?*const u64 = null,
 
     pub fn issue(self: Driver, row: *const EffectRow, sink: *Sink) void {
         self.issue_fn(self.ctx, row, sink);
@@ -99,7 +101,7 @@ pub const LocalDriver = struct {
     dropped: u64 = 0,
 
     pub fn driver(self: *LocalDriver) Driver {
-        return .{ .ctx = self, .issue_fn = issue, .name = "local" };
+        return .{ .ctx = self, .issue_fn = issue, .name = "local", .unavailable = &self.unavailable };
     }
 
     fn issue(ctx: *anyopaque, row: *const EffectRow, sink: *Sink) void {

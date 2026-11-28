@@ -184,9 +184,7 @@ pub const Store = struct {
             error.ReadFailed => return error.ReadFailed,
         };
         if (n != log.len) return error.ReadFailed;
-        const count = std.math.divCeil(usize, log.len, slot_size) catch |err| switch (err) {
-            error.DivisionByZero, error.Overflow => return error.LogDamaged,
-        };
+        const count = (log.len + slot_size - 1) / slot_size;
         const slices = try self.gpa.alloc([]const u8, count);
         defer self.gpa.free(slices);
         for (slices, 0..) |*s, i| s.* = log[i * slot_size .. @min(log.len, (i + 1) * slot_size)];

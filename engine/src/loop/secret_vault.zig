@@ -57,15 +57,15 @@ pub const Vault = struct {
 
     /// Keeps `value` for `id`. A value already kept for `id` stays: a repeated `secrets.add`
     /// does nothing twice.
-    pub fn put(self: *Vault, id: api.SecretId, value: []const u8) error{ Full, TooLong }!void {
-        if (value.len > api.SecretValue.capacity) return error.TooLong;
+    pub fn put(self: *Vault, id: api.SecretId, bytes: []const u8) error{ Full, TooLong }!void {
+        if (bytes.len > api.SecretValue.capacity) return error.TooLong;
         if (self.find(id) != null) return;
         for (self.entries) |*e| {
             if (!e.used) {
                 e.used = true;
                 e.id = id;
-                @memcpy(e.bytes[0..value.len], value);
-                e.len = @intCast(value.len);
+                @memcpy(e.bytes[0..bytes.len], bytes);
+                e.len = @intCast(bytes.len);
                 return;
             }
         }
