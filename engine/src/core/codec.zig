@@ -1,0 +1,233 @@
+//! The engine's saved formats, version 1 (`formats-carry-versions`): a saved state and a slot of
+//! the log. Both start with their format's version, carry a SHA-256 checksum, and encode every
+//! field explicitly through the protocol's codec, never as raw memory. A reader states the
+//! formats it reads and refuses any other with a named error.
+
+const std = @import("std");
+const api = @import("../protocol/api.zig");
+const ids = @import("ids.zig");
+const limits = @import("limits.zig");
+const state_mod = @import("state.zig");
+const input = @import("input.zig");
+const core = @import("core.zig");
+const checked = @import("checked.zig");
+const Planted = @import("planted.zig").Planted;
+
+const Sha256 = std.crypto.hash.sha2.Sha256;
+const State = state_mod.State;
+
+pub const format_version: u16 = 1;
+pub const formats_read = [_]u16{1};
+
+// ---------------------------------------------------------------------------------------------
+// The saved state
+// ---------------------------------------------------------------------------------------------
+
+pub const state_magic = "SILOSTAT".*;
+pub const state_header_size = 128;
+pub const state_size_max = state_header_size + api.maxEncodedSize(State);
+
+pub const Saved = struct {
+    history: ids.HistoryId,
+    /// The number of this save, one more than the save before.
+    save: u64,
+    last_input: u64,
+    last_event: u64,
+};
+
+pub const StateError = error{ StateDamaged, VersionUnsupported };
+
+// Offsets of the saved state's header.
+const s_format = 8;
+const s_checksum = 16;
+const s_history = 48;
+const s_save = 64;
+const s_last_input = 72;
+const s_last_event = 80;
+const s_body_size = 88;
+
+pub fn encodeState(state: *const State, save: u64, buf: []u8) api.EncodeError![]u8 {
+    if (buf.len < state_header_size) return error.NoSpace;
+    const body = try api.encodeToBuffer(State, state, buf[state_header_size..]);
+    const header = buf[0..state_header_size];
+    @memset(header, 0);
+    header[0..8].* = state_magic;
+    std.mem.writeInt(u16, header[s_format..][0..2], format_version, .little);
+    std.mem.writeInt(u128, header[s_history..][0..16], ids.raw(state.history), .little);
+    std.mem.writeInt(u64, header[s_save..][0..8], save, .little);
+    std.mem.writeInt(u64, header[s_last_input..][0..8], state.last_input, .little);
+    std.mem.writeInt(u64, header[s_last_event..][0..8], state.ring.last, .little);
+    std.mem.writeInt(u64, header[s_body_size..][0..8], body.len, .little);
+    const sum = stateChecksum(header, body);
+    header[s_checksum..][0..32].* = sum;
+    return buf[0 .. state_header_size + body.len];
+}
+
+fn stateChecksum(header: *const [state_header_size]u8, body: []const u8) [32]u8 {
+    var zeroed = header.*;
+    @memset(zeroed[s_checksum..][0..32], 0);
+    var h: Sha256 = .init(.{});
+    h.update(&zeroed);
+    h.update(body);
+    return h.finalResult();
+}
+
+/// Reads a saved state into `out`.
+pub fn decodeState(bytes: []const u8, out: *State) StateError!Saved {
+    if (bytes.len < state_header_size) return error.StateDamaged;
+    const header = bytes[0..state_header_size];
+    if (!std.mem.eql(u8, header[0..8], &state_magic)) return error.StateDamaged;
+    const format = std.mem.readInt(u16, header[s_format..][0..2], .little);
+    if (std.mem.indexOfScalar(u16, &formats_read, format) == null) return error.VersionUnsupported;
+    const body_size = std.mem.readInt(u64, header[s_body_size..][0..8], .little);
+    if (body_size != bytes.len - state_header_size) return error.StateDamaged;
+    const body = bytes[state_header_size..];
+    const sum = stateChecksum(header, body);
+    if (!std.mem.eql(u8, &sum, header[s_checksum..][0..32])) return error.StateDamaged;
+    api.decodeAll(State, body, out) catch |err| switch (err) {
+        error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return error.StateDamaged,
+    };
+    const saved: Saved = .{
+        .history = ids.make(ids.HistoryId, std.mem.readInt(u128, header[s_history..][0..16], .little)),
+        .save = std.mem.readInt(u64, header[s_save..][0..8], .little),
+        .last_input = std.mem.readInt(u64, header[s_last_input..][0..8], .little),
+        .last_event = std.mem.readInt(u64, header[s_last_event..][0..8], .little),
+    };
+    if (saved.history != out.history or saved.last_input != out.last_input or saved.last_event != out.ring.last) {
+        return error.StateDamaged;
+    }
+    return saved;
+}
+
+// ---------------------------------------------------------------------------------------------
+// A slot of the log
+// ---------------------------------------------------------------------------------------------
+
+pub const slot_header_size = 88;
+
+pub const Slot = struct {
+    /// The input's number, one more than the one before.
+    input: u64,
+    /// The save this input follows.
+    save: u64,
+    history: ids.HistoryId,
+    wall_ns: i64,
+    awake_ns: u64,
+};
+
+pub const SlotError = error{ LogDamaged, VersionUnsupported };
+
+// Offsets of a slot's header.
+const l_format = 32;
+const l_size = 36;
+const l_input = 40;
+const l_save = 48;
+const l_history = 56;
+const l_wall = 72;
+const l_awake = 80;
+
+comptime {
+    if (slot_header_size + api.maxEncodedSize(input.Body) > limits.log_slot_size) {
+        @compileError("an input can be larger than one slot of the log");
+    }
+}
+
+pub fn encodeSlot(slot: Slot, body: *const input.Body, out: *[limits.log_slot_size]u8) api.EncodeError![]u8 {
+    const encoded = try api.encodeToBuffer(input.Body, body, out[slot_header_size..]);
+    const size = slot_header_size + encoded.len;
+    @memset(out[0..slot_header_size], 0);
+    std.mem.writeInt(u16, out[l_format..][0..2], format_version, .little);
+    const size32 = checked.narrow(u32, size) catch |err| switch (err) {
+        error.Overflow => return error.NoSpace,
+    };
+    std.mem.writeInt(u32, out[l_size..][0..4], size32, .little);
+    std.mem.writeInt(u64, out[l_input..][0..8], slot.input, .little);
+    std.mem.writeInt(u64, out[l_save..][0..8], slot.save, .little);
+    std.mem.writeInt(u128, out[l_history..][0..16], ids.raw(slot.history), .little);
+    std.mem.writeInt(i64, out[l_wall..][0..8], slot.wall_ns, .little);
+    std.mem.writeInt(u64, out[l_awake..][0..8], slot.awake_ns, .little);
+    var h: Sha256 = .init(.{});
+    h.update(out[32..size]);
+    out[0..32].* = h.finalResult();
+    return out[0..size];
+}
+
+/// Reads a slot of the log; its input goes into `body`.
+pub fn decodeSlot(bytes: []const u8, body: *input.Body) SlotError!Slot {
+    if (bytes.len < slot_header_size) return error.LogDamaged;
+    const size = std.mem.readInt(u32, bytes[l_size..][0..4], .little);
+    if (size < slot_header_size or size > bytes.len) return error.LogDamaged;
+    var h: Sha256 = .init(.{});
+    h.update(bytes[32..size]);
+    if (!std.mem.eql(u8, &h.finalResult(), bytes[0..32])) return error.LogDamaged;
+    const format = std.mem.readInt(u16, bytes[l_format..][0..2], .little);
+    if (std.mem.indexOfScalar(u16, &formats_read, format) == null) return error.VersionUnsupported;
+    api.decodeAll(input.Body, bytes[slot_header_size..size], body) catch |err| switch (err) {
+        error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return error.LogDamaged,
+    };
+    return .{
+        .input = std.mem.readInt(u64, bytes[l_input..][0..8], .little),
+        .save = std.mem.readInt(u64, bytes[l_save..][0..8], .little),
+        .history = ids.make(ids.HistoryId, std.mem.readInt(u128, bytes[l_history..][0..16], .little)),
+        .wall_ns = std.mem.readInt(i64, bytes[l_wall..][0..8], .little),
+        .awake_ns = std.mem.readInt(u64, bytes[l_awake..][0..8], .little),
+    };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Replay
+// ---------------------------------------------------------------------------------------------
+
+pub const ReplayError = error{ StateDamaged, LogDamaged, VersionUnsupported, CountersExhausted };
+
+pub const Replayed = struct {
+    saved: Saved,
+    /// The slots applied after the saved state.
+    applied: usize,
+    /// Whether the last slot was torn and dropped.
+    dropped_torn_tail: bool,
+};
+
+/// Rebuilds the state from a saved state and the slots written after it, in order.
+///
+/// A slot that fails its checksum with no valid slot after it was the last write before a stop:
+/// it is dropped, since nothing it produced left the engine. A damaged slot with a valid one
+/// after it is `LogDamaged`. Replay stops at the first slot of another save, another history or
+/// out of order.
+pub fn replay(comptime p: Planted, out: *State, saved_bytes: []const u8, slots: []const []const u8) ReplayError!Replayed {
+    const saved = try decodeState(saved_bytes, out);
+    var result: Replayed = .{ .saved = saved, .applied = 0, .dropped_torn_tail = false };
+    const usable = switch (p) {
+        .replay_drops_last_slot => if (slots.len > 0) slots.len - 1 else 0,
+        .none, .repeat_runs_again, .content_differs_ignored, .ring_skips_seq_check, .history_not_checked => slots.len,
+    };
+    var body: input.Body = undefined;
+    for (slots[0..usable], 0..) |bytes, i| {
+        const slot = decodeSlot(bytes, &body) catch |err| switch (err) {
+            error.VersionUnsupported => return error.VersionUnsupported,
+            error.LogDamaged => {
+                for (slots[i + 1 ..]) |later| {
+                    var later_body: input.Body = undefined;
+                    if (decodeSlot(later, &later_body)) |_| {
+                        return error.LogDamaged;
+                    } else |later_err| switch (later_err) {
+                        error.LogDamaged, error.VersionUnsupported => {},
+                    }
+                }
+                result.dropped_torn_tail = true;
+                return result;
+            },
+        };
+        if (slot.save != saved.save or slot.history != out.history or slot.input != out.last_input + 1) return result;
+        const in = input.fromLog(&body) catch |err| switch (err) {
+            error.InvalidInput, error.InvalidHost, error.VersionUnsupported => return error.LogDamaged,
+        };
+        var outputs: core.Outputs = undefined;
+        try core.apply(out, &in, &outputs);
+        // A slot holds only an input that changed the state; one that changes nothing now is not
+        // the input that was written.
+        if (!outputs.changed or out.last_input != slot.input) return error.LogDamaged;
+        result.applied += 1;
+    }
+    return result;
+}
