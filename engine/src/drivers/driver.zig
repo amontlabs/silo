@@ -68,9 +68,16 @@ pub const Driver = struct {
     name: []const u8,
     /// Effects this driver failed because the helper that carries them out does not exist yet.
     unavailable: ?*const u64 = null,
+    /// Gives the driver the engine's sink when the engine starts, and takes it back, with null,
+    /// before the engine stops: a driver that answers later never holds a sink that is gone.
+    attach_fn: ?*const fn (ctx: *anyopaque, sink: ?*Sink) void = null,
 
     pub fn issue(self: Driver, row: *const EffectRow, sink: *Sink) void {
         self.issue_fn(self.ctx, row, sink);
+    }
+
+    pub fn attach(self: Driver, sink: ?*Sink) void {
+        if (self.attach_fn) |f| f(self.ctx, sink);
     }
 };
 
@@ -131,7 +138,16 @@ pub const MockDriver = struct {
     pub const Mode = enum { complete, hold };
 
     pub fn driver(self: *MockDriver) Driver {
-        return .{ .ctx = self, .issue_fn = issue, .name = "mock" };
+        return .{ .ctx = self, .issue_fn = issue, .name = "mock", .attach_fn = attach };
+    }
+
+    fn attach(ctx: *anyopaque, sink: ?*Sink) void {
+        const self: *MockDriver = @ptrCast(@alignCast(ctx));
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.sink = sink;
+        // Effects held for an engine that stopped are handed out again by the next one.
+        if (sink == null) self.held_len = 0;
     }
 
     fn issue(ctx: *anyopaque, row: *const EffectRow, sink: *Sink) void {
@@ -139,7 +155,6 @@ pub const MockDriver = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
         self.issued += 1;
-        self.sink = sink;
         switch (self.mode) {
             .complete => sink.complete(row, .ok) catch |err| switch (err) {
                 error.Full => @panic("mock driver: sink full"),

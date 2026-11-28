@@ -135,6 +135,8 @@ pub fn build(b: *std.Build) void {
         .{ .name = "io", .module = io },
         .{ .name = "loop", .module = loop },
         .{ .name = "drivers", .module = drivers },
+        .{ .name = "client", .module = client },
+        .{ .name = "answers", .module = answers },
     });
     const suites = [_]struct { name: []const u8, path: []const u8, about: []const u8 }{
         .{ .name = "test-auth", .path = "test/auth_hostile.zig", .about = "Every call is authenticated: hostile peers, frames and secrets" },

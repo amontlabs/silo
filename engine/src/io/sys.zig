@@ -37,7 +37,7 @@ pub fn close(fd: Fd) void {
     _ = c.close(fd);
 }
 
-pub const OpenMode = enum { read, write_create, write_existing, read_write_create, append_create };
+pub const OpenMode = enum { read, write_create, write_existing, read_write_create, read_write_new, append_create };
 
 pub fn open(path: [:0]const u8, mode: OpenMode) OpenError!Fd {
     var flags: c.O = .{ .CLOEXEC = true, .NOFOLLOW = true };
@@ -52,6 +52,11 @@ pub fn open(path: [:0]const u8, mode: OpenMode) OpenError!Fd {
         .read_write_create => {
             flags.ACCMODE = .RDWR;
             flags.CREAT = true;
+        },
+        .read_write_new => {
+            flags.ACCMODE = .RDWR;
+            flags.CREAT = true;
+            flags.TRUNC = true;
         },
         .append_create => {
             flags.ACCMODE = .RDWR;

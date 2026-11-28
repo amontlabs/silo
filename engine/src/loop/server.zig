@@ -135,6 +135,8 @@ pub const Engine = struct {
         errdefer self.wake.deinit();
         self.sink = .{};
         self.sink.wake = &self.wake;
+        opts.driver.attach(&self.sink);
+        errdefer opts.driver.attach(null);
         self.conns = @splat(.{});
         self.stop_requested = .init(false);
         self.stats = .{};
@@ -173,6 +175,7 @@ pub const Engine = struct {
     /// Stops the engine: a clean stop saves the state; a crash, for tests, leaves the log to
     /// replay. Either way every secret value is wiped.
     pub fn deinit(self: *Engine, how: enum { clean, crash }) void {
+        self.opts.driver.attach(null);
         for (&self.conns) |*c| self.closeConn(c);
         var sock_buf: sys.PathBuf = undefined;
         const sock = self.dir.socketPath(&sock_buf) catch |err| switch (err) {

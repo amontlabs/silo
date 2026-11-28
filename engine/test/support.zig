@@ -6,6 +6,8 @@ const engine = @import("engine");
 const io = @import("io");
 const loop = @import("loop");
 const drivers = @import("drivers");
+const client_mod = @import("client");
+const answers = @import("answers");
 
 const sys = io.sys;
 
@@ -115,6 +117,16 @@ pub const Running = struct {
         try result;
     }
 
+    /// Stops the engine as a crash would: no save, the log left to replay.
+    pub fn kill(self: *Running, gpa: std.mem.Allocator) !void {
+        self.engine.requestStop();
+        self.thread.join();
+        const result = self.result;
+        self.engine.deinit(.crash);
+        gpa.destroy(self);
+        try result;
+    }
+
     /// Waits for the engine to stop by itself, as `crash_after_flushes` makes it, and frees it
     /// without saving, as a crash would leave it.
     pub fn waitCrash(self: *Running, gpa: std.mem.Allocator) !void {
@@ -131,6 +143,26 @@ pub fn waitFor(ms: u32, ctx: anytype, comptime cond: fn (@TypeOf(ctx)) bool) !vo
     var waited: u32 = 0;
     while (!cond(ctx)) : (waited += 5) {
         if (waited >= ms) return error.Timeout;
+        sys.sleepMs(5);
+    }
+}
+
+/// Waits until the engine whose data is at `data` has no operation under way, as the engine
+/// itself answers: a status is answered between two inputs, never in the middle of one. After
+/// it, nothing changes the engine's state until the test calls it again.
+pub fn waitIdle(data: []const u8) !void {
+    const cl = try client_mod.Client.open(std.testing.allocator, data, .{});
+    defer cl.close();
+    var tries: u32 = 0;
+    while (true) : (tries += 1) {
+        const s = switch (try cl.readValue(answers.Status, &.{ .engine = .status })) {
+            .ok => |p| p,
+            .refused => return error.TestUnexpectedResult,
+        };
+        const ops = s.operations;
+        std.testing.allocator.destroy(s);
+        if (ops == 0) return;
+        if (tries > 1000) return error.Timeout;
         sys.sleepMs(5);
     }
 }

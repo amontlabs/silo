@@ -144,14 +144,19 @@ test "every handle is checked on every call, and every buffer is freed once" {
     silo.useAllocator(null);
 }
 
-/// Follows until the client's state is at the engine's last event.
-fn followTo(handle: silo.SiloClient, e: *loop.Engine) !silo.SiloFollow {
+/// Follows until the client's state is at event `seq` of `history`.
+fn followTo(handle: silo.SiloClient, history: u128, seq: u64) !silo.SiloFollow {
     var f: silo.SiloFollow = undefined;
     var tries: u32 = 0;
     while (true) : (tries += 1) {
         try expectOk(silo.silo_engine_follow(handle, 50, &f));
         try expectOk(silo.silo_buf_free(&f.events_json));
-        if (f.seq == @atomicLoad(u64, &e.store.state.ring.last, .acquire) and @atomicLoad(u16, &e.store.state.operations.len, .acquire) == 0) return f;
+        const same_history = f.history_hi == @as(u64, @intCast(history >> 64)) and f.history_lo == @as(u64, @truncate(history));
+        if (same_history and f.seq > seq) {
+            std.debug.print("a client is at {d}, past the engine's {d}\n", .{ f.seq, seq });
+            return error.TestUnexpectedResult;
+        }
+        if (same_history and f.seq == seq) return f;
         if (tries > 400) return error.Timeout;
     }
 }
@@ -163,9 +168,14 @@ fn snapshotOf(handle: silo.SiloClient) ![]u8 {
     return gpa.dupe(u8, bufText(&out));
 }
 
-fn expectLockstep(a: silo.SiloClient, b: silo.SiloClient, e: *loop.Engine) !void {
-    const fa = try followTo(a, e);
-    const fb = try followTo(b, e);
+/// Waits for the engine to be idle, then for both clients to reach its last event, and holds
+/// their states against each other.
+fn expectLockstep(a: silo.SiloClient, b: silo.SiloClient, e: *loop.Engine, data: []const u8) !void {
+    try support.waitIdle(data);
+    const last = e.state().ring.last;
+    const history: u128 = @backingInt(e.state().history);
+    const fa = try followTo(a, history, last);
+    const fb = try followTo(b, history, last);
     try testing.expectEqual(fa.seq, fb.seq);
     try testing.expectEqual(fa.history_lo, fb.history_lo);
     const sa = try snapshotOf(a);
@@ -200,12 +210,12 @@ test "two clients follow a live engine in lockstep, through a resync" {
     try expectOk(silo.silo_computers_setup(a, str("main"), h.SILO_NETWORK_LIMITED, &acc));
     const main = acc.computer;
     try testing.expect(main != 0);
-    try expectLockstep(a, b, r.engine);
+    try expectLockstep(a, b, r.engine, tmp.path());
     try expectOk(silo.silo_network_allow_host(b, main, str("pypi.org"), &acc));
     try expectOk(silo.silo_network_allow_host(a, main, str("api.github.com"), &acc));
     try expectCode(@backingInt(api.ErrorCode.invalid_host), silo.silo_network_allow_host(a, main, str("127.0.0.1"), &acc));
     try expectCode(@backingInt(api.ErrorCode.already_set_up), silo.silo_computers_setup(b, str("other"), h.SILO_NETWORK_OPEN, &acc));
-    try expectLockstep(a, b, r.engine);
+    try expectLockstep(a, b, r.engine, tmp.path());
 
     // B's events carry the change A made, numbered.
     try expectOk(silo.silo_network_set_mode(a, main, h.SILO_NETWORK_CLOSED, &acc));
@@ -216,8 +226,9 @@ test "two clients follow a live engine in lockstep, through a resync" {
         if (std.mem.indexOf(u8, bufText(&f.events_json), "\"kind\":\"network_mode\"") != null) saw_mode = true;
         try expectOk(silo.silo_buf_free(&f.events_json));
     }
+    if (!saw_mode) std.debug.print("no network_mode event\n", .{});
     try testing.expect(saw_mode);
-    try expectLockstep(a, b, r.engine);
+    try expectLockstep(a, b, r.engine, tmp.path());
     const snap = try snapshotOf(b);
     defer gpa.free(snap);
     try testing.expect(std.mem.indexOf(u8, snap, "\"network_mode\":\"closed\"") != null);
@@ -238,6 +249,7 @@ test "two clients follow a live engine in lockstep, through a resync" {
         if (f.kind == silo.follow_resync) resynced = true;
         try expectOk(silo.silo_buf_free(&f.events_json));
     }
+    if (!resynced) std.debug.print("no resync\n", .{});
     try testing.expect(resynced);
     const history: u128 = @backingInt(r.engine.state().history);
     try testing.expectEqual(@as(u64, @truncate(history)), f.history_lo);
@@ -245,7 +257,7 @@ test "two clients follow a live engine in lockstep, through a resync" {
     // sent into the new history, and says its outcome is unknown; the next one runs.
     try expectCode(@backingInt(api.ErrorCode.outcome_unknown), silo.silo_computers_setup(a, str("main"), h.SILO_NETWORK_OPEN, &acc));
     try expectOk(silo.silo_computers_setup(a, str("main"), h.SILO_NETWORK_OPEN, &acc));
-    try expectLockstep(a, b, r.engine);
+    try expectLockstep(a, b, r.engine, tmp.path());
 }
 
 const Pending = struct {
@@ -257,10 +269,6 @@ const Pending = struct {
         self.status = silo.silo_computers_setup(self.handle, str("main"), h.SILO_NETWORK_LIMITED, &self.accepted);
     }
 };
-
-fn idle(e: *loop.Engine) bool {
-    return @atomicLoad(u16, &e.store.state.operations.len, .acquire) == 0;
-}
 
 test "a call sent again after the engine stopped mid-call is carried out once" {
     try begin();
@@ -283,7 +291,7 @@ test "a call sent again after the engine stopped mid-call is carried out once" {
     t.join();
     try expectOk(pending.status);
     try testing.expectEqual(@as(u64, 1), pending.accepted.computer);
-    try support.waitFor(5000, r.engine, idle);
+    try support.waitIdle(tmp.path());
 
     // One computer, set up once.
     const st = r.engine.state();
@@ -309,14 +317,14 @@ test "a receipt exports from the C interface as the engine renders it" {
     var acc: silo.SiloAccepted = undefined;
     try expectOk(silo.silo_computers_setup(a, str("main"), h.SILO_NETWORK_LIMITED, &acc));
     const main = acc.computer;
-    try support.waitFor(5000, r.engine, idle);
+    try support.waitIdle(tmp.path());
     try expectOk(silo.silo_checkpoints_create(a, main, str("before"), &acc));
-    try support.waitFor(5000, r.engine, idle);
+    try support.waitIdle(tmp.path());
     try expectOk(silo.silo_network_allow_host(a, main, str("pypi.org"), &acc));
-    try support.waitFor(5000, r.engine, idle);
+    try support.waitIdle(tmp.path());
     try expectOk(silo.silo_checkpoints_create(a, main, no_str, &acc));
     const second = acc.checkpoint;
-    try support.waitFor(5000, r.engine, idle);
+    try support.waitIdle(tmp.path());
 
     var out: silo.SiloBuf = .{ .ptr = null, .len = 0 };
     try expectOk(silo.silo_checkpoints_list(a, main, &out));

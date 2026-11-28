@@ -255,10 +255,6 @@ fn accepted(reply: api.Reply) !api.Accepted {
     };
 }
 
-fn waitIdle(e: *loop.Engine) bool {
-    return @atomicLoad(u16, &e.store.state.operations.len, .acquire) == 0;
-}
-
 test "a secret's value is in no file, snapshot, event, record line or export" {
     var tmp = try support.TmpDir.make("auth-canary");
     defer tmp.remove();
@@ -273,7 +269,7 @@ test "a secret's value is in no file, snapshot, event, record line or export" {
     defer fl.close();
 
     const main = (try accepted(try cl.call(&.{ .computers = .{ .setup = .{ .name = try api.Name.init("main"), .network_mode = .limited } } }))).computer.?;
-    try support.waitFor(5000, r.engine, waitIdle);
+    try support.waitIdle(tmp.path());
     var hosts: api.SecretHosts = .{};
     try hosts.append(try api.Host.init("api.github.com"));
     const secret = (try accepted(try cl.call(&.{ .secrets = .{ .add = .{
@@ -282,11 +278,11 @@ test "a secret's value is in no file, snapshot, event, record line or export" {
         .value = try api.SecretValue.init(canary),
     } } }))).secret.?;
     _ = try accepted(try cl.call(&.{ .secrets = .{ .attach = .{ .secret = secret, .computer = main, .env_var = try api.EnvVar.init("GITHUB_TOKEN") } } }));
-    try support.waitFor(5000, r.engine, waitIdle);
+    try support.waitIdle(tmp.path());
     _ = try accepted(try cl.call(&.{ .checkpoints = .{ .create = .{ .computer = main, .label = try api.Label.init("one") } } }));
-    try support.waitFor(5000, r.engine, waitIdle);
+    try support.waitIdle(tmp.path());
     const second = (try accepted(try cl.call(&.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } }))).checkpoint.?;
-    try support.waitFor(5000, r.engine, waitIdle);
+    try support.waitIdle(tmp.path());
     try testing.expectEqual(@as(usize, 1), r.engine.vault.count());
 
     // Events, as the follower saw them, and the snapshot.
