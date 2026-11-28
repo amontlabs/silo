@@ -323,8 +323,16 @@ pub const Engine = struct {
         }
     }
 
+    /// The most connections taken, and frames read from one connection, in one turn of the
+    /// loop: no peer, however busy, keeps the others, the clock or the drivers waiting.
+    const per_tick_max = 16;
+
     fn acceptAll(self: *Engine) void {
-        while (socket.accept(self.listen_fd)) |fd| self.acceptOne(fd);
+        var n: usize = 0;
+        while (n < per_tick_max) : (n += 1) {
+            const fd = socket.accept(self.listen_fd) orelse return;
+            self.acceptOne(fd);
+        }
     }
 
     fn acceptOne(self: *Engine, fd: sys.Fd) void {
@@ -413,6 +421,14 @@ pub const Engine = struct {
         if (c.pending() == 0) {
             c.out.clearRetainingCapacity();
             c.out_pos = 0;
+        } else if (c.out_pos >= 4096 or c.out_pos * 2 >= c.out.items.len) {
+            // What was sent is dropped from the front, so a follower that always has bytes
+            // waiting holds only those, never everything it was ever sent.
+            const rest = c.out.items.len - c.out_pos;
+            std.mem.copyForwards(u8, c.out.items[0..rest], c.out.items[c.out_pos..]);
+            std.crypto.secureZero(u8, c.out.items[rest..]);
+            c.out.shrinkRetainingCapacity(rest);
+            c.out_pos = 0;
         }
     }
 
@@ -428,9 +444,11 @@ pub const Engine = struct {
         self.closeConn(c);
     }
 
-    /// Reads what `c` sent, without waiting, and acts on each whole frame.
+    /// Reads what `c` sent, without waiting, and acts on each whole frame, up to `per_tick_max`
+    /// frames; the rest waits for the next turn of the loop, still in the socket.
     fn onReadable(self: *Engine, c: *Conn) RunError!void {
-        while (c.live()) {
+        var frames: usize = 0;
+        while (c.live() and frames < per_tick_max) {
             const buf = c.in.?;
             const got = socket.recvSome(c.fd, buf[c.in_len..c.need]) catch |err| switch (err) {
                 error.RecvFailed => {
@@ -463,6 +481,7 @@ pub const Engine = struct {
                 if (c.in_len < c.need) continue;
             }
             try self.onFrame(c);
+            frames += 1;
         }
     }
 
@@ -541,7 +560,7 @@ pub const Engine = struct {
             frame.sealed = sealed.body;
             secret_value = sealed.secret_value;
             if (try self.guardSecrets(sealed)) |code| return self.callRefused(c, msg, code);
-            frame.sealed = self.redactLabel(frame.sealed);
+            if (self.labelHoldsSecret(frame.sealed)) return self.callRefused(c, msg, .invalid_input);
         }
         const raw: input.Raw = .{ .frame = frame };
         const in = input.validate(&raw) catch |err| return self.callRefused(c, msg, input.refusal(err));
@@ -600,43 +619,33 @@ pub const Engine = struct {
         return null;
     }
 
-    /// A checkpoint's label is text a caller chose that enters the state, the log and the
-    /// events: a secret's value in it is replaced by the secret's placeholder before the core
-    /// sees it. The request is encoded again in `body_buf`, in place of `sealed`.
-    fn redactLabel(self: *Engine, sealed: []const u8) []const u8 {
+    /// Whether a `checkpoints.create` names a secret's value in its label. A label is text a
+    /// caller chose that enters the state, the log and the events as it is, so such a call is
+    /// refused before the core sees it, never changed: the same call is then refused the same
+    /// way whatever the vault holds.
+    fn labelHoldsSecret(self: *Engine, sealed: []const u8) bool {
         var req: api.SealedRequest = undefined;
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&req));
         api.decodeAll(api.SealedRequest, sealed, &req) catch |err| switch (err) {
             // Validation refuses it by name.
-            error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return sealed,
+            error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return false,
         };
         const label = switch (req.call) {
             .checkpoints => |*cp| switch (cp.*) {
-                .create => |*cr| if (cr.label) |*l| l else return sealed,
-                .list, .restore, .fork, .diff => return sealed,
+                .create => |*cr| if (cr.label) |*l| l else return false,
+                .list, .restore, .fork, .diff => return false,
             },
-            .engine, .computers, .network, .secrets, .links, .ports, .record, .receipts => return sealed,
+            .engine, .computers, .network, .secrets, .links, .ports, .record, .receipts => return false,
         };
-        const text = label.checkedSlice() orelse return sealed;
-        if (!self.vault.appearsIn(text)) return sealed;
-        const redacted = self.vault.redact(self.gpa, text) catch return sealed;
-        defer {
-            std.crypto.secureZero(u8, redacted);
-            self.gpa.free(redacted);
-        }
-        label.* = api.Label.init(redacted[0..@min(redacted.len, api.Label.capacity)]) catch |err| switch (err) {
-            error.TooLong => return sealed,
-        };
-        var out: [api.body_size_max]u8 = undefined;
-        const bytes = api.encodeToBuffer(api.SealedRequest, &req, &out) catch |err| switch (err) {
-            error.NoSpace => return sealed,
-        };
-        @memcpy(self.body_buf[0..bytes.len], bytes);
-        return self.body_buf[0..bytes.len];
+        const text = label.checkedSlice() orelse return false;
+        return self.vault.appearsIn(text);
     }
 
+    /// Refuses a request before the core sees it. The reply carries the number 0, not the
+    /// request's: the core did not take the number, and the caller sends its next call with it.
     fn callRefused(self: *Engine, c: *Conn, msg: *const socket.Message, code: api.ErrorCode) void {
         self.reply.* = .{ .call = .{ .refused = code } };
-        self.sendReply(c, msg);
+        self.send(c, .reply, msg.header.session, 0, self.reply);
     }
 
     /// Applies one validated input and, when it changed the state, makes it durable: its slot,
@@ -730,7 +739,11 @@ pub const Engine = struct {
         switch (raw) {
             .observation => |*o| switch (o.*) {
                 .link_requested => |*l| if (l.url.checkedSlice()) |text| if (self.vault.appearsIn(text)) {
-                    const redacted = try self.vault.redact(self.gpa, text);
+                    // Without memory to take the value out, the observation is dropped: the URL
+                    // never enters as it is.
+                    const redacted = self.vault.redact(self.gpa, text) catch |err| switch (err) {
+                        error.OutOfMemory => return,
+                    };
                     defer {
                         std.crypto.secureZero(u8, redacted);
                         self.gpa.free(redacted);
@@ -1383,8 +1396,26 @@ pub const Engine = struct {
         while (parts.next()) |part| {
             if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return .invalid_input;
         }
+        // The data directory, and every directory above it, by device and inode: a path that
+        // differs only in case on a volume that ignores case still names the same one.
+        var data_buf: [sys.path_max]u8 = undefined;
+        const data = sys.realpath(self.dir.root[0..self.dir.root_len :0], &data_buf) catch return .not_allowed;
+        var data_ids: [64]sys.Info = undefined;
+        var data_depth: usize = 0;
+        {
+            var at: usize = 1;
+            while (at <= data.len) : (at += 1) {
+                if (at != data.len and data[at] != '/') continue;
+                if (data_depth == data_ids.len) return .not_allowed;
+                var buf: sys.PathBuf = undefined;
+                const prefix = sys.pathZ(&buf, "{s}", .{data[0..at]}) catch return .not_allowed;
+                data_ids[data_depth] = sys.stat(prefix) catch return .not_allowed;
+                data_depth += 1;
+            }
+        }
+        const data_id = data_ids[data_depth - 1];
         // Every directory on the way, and the file itself if it is there, is checked without
-        // following a link.
+        // following a link, and must not be the data directory: then the export would be in it.
         var at: usize = 1;
         while (at <= path.len) : (at += 1) {
             if (at != path.len and path[at] != '/') continue;
@@ -1394,11 +1425,18 @@ pub const Engine = struct {
                 error.NotFound => if (at == path.len) break else return .invalid_input,
                 error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return .not_allowed,
             };
+            if (info.sameFile(data_id)) return .not_allowed;
             switch (info.kind) {
                 .symlink, .socket, .other => return .not_allowed,
-                .directory => if (at == path.len) switch (format) {
-                    .bundle => {},
-                    .markdown, .jsonl => return .invalid_input,
+                .directory => if (at == path.len) {
+                    switch (format) {
+                        .bundle => {},
+                        .markdown, .jsonl => return .invalid_input,
+                    }
+                    // A bundle swapped in at a directory that holds the data would move it.
+                    for (data_ids[0..data_depth]) |d| {
+                        if (info.sameFile(d)) return .not_allowed;
+                    }
                 },
                 .file => if (at != path.len) return .invalid_input else switch (format) {
                     .bundle => return .invalid_input,
@@ -1406,9 +1444,6 @@ pub const Engine = struct {
                 },
             }
         }
-        var data_buf: [sys.path_max]u8 = undefined;
-        const data = sys.realpath(self.dir.root[0..self.dir.root_len :0], &data_buf) catch return .not_allowed;
-        if (std.mem.eql(u8, path, data) or (std.mem.startsWith(u8, path, data) and path[data.len] == '/')) return .not_allowed;
         return null;
     }
 };

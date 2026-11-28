@@ -363,6 +363,22 @@ test "a receipt exports from the C interface as the engine renders it" {
     var inside_buf: sys.PathBuf = undefined;
     try expectCode(@backingInt(api.ErrorCode.not_allowed), silo.silo_receipts_export(a, second, h.SILO_EXPORT_BUNDLE, true, true, str(try tmp.sub(&inside_buf, "export")), &out));
     try expectCode(@backingInt(api.ErrorCode.invalid_input), silo.silo_receipts_export(a, second, h.SILO_EXPORT_MARKDOWN, false, false, str("relative/receipt.md"), &out));
+    // A directory that holds the data is refused: a bundle put there would move the data.
+    const parent = std.fs.path.dirname(tmp.path()).?;
+    try expectCode(@backingInt(api.ErrorCode.not_allowed), silo.silo_receipts_export(a, second, h.SILO_EXPORT_BUNDLE, false, false, str(parent), &out));
+    // On a volume that ignores case, the data directory written in other case is still it.
+    const base = std.fs.path.basename(tmp.path());
+    var upper_name: [96]u8 = undefined;
+    const up = std.ascii.upperString(upper_name[0..base.len], base);
+    var upper_dir_buf: sys.PathBuf = undefined;
+    const upper_dir = try sys.pathZ(&upper_dir_buf, "{s}/{s}", .{ parent, up });
+    const ignores_case = if (sys.stat(upper_dir)) |_| true else |err| switch (err) {
+        error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => false,
+    };
+    if (ignores_case) {
+        var upper_buf: sys.PathBuf = undefined;
+        try expectCode(@backingInt(api.ErrorCode.not_allowed), silo.silo_receipts_export(a, second, h.SILO_EXPORT_BUNDLE, false, false, str(try sys.pathZ(&upper_buf, "{s}/export", .{upper_dir})), &out));
+    }
     var dest_buf: sys.PathBuf = undefined;
     const dest = try out_dir.sub(&dest_buf, "export");
     try expectCode(@backingInt(silo.Code.invalid_argument), silo.silo_receipts_export(a, second, h.SILO_EXPORT_BUNDLE, false, false, no_str, &out));
@@ -580,4 +596,6 @@ test "the record's kinds and limits, and the details of a secret" {
     try testing.expectEqual(@as(usize, 0), out.len);
     try expectOk(silo.silo_buf_free(&out));
     try expectCode(@backingInt(api.ErrorCode.unknown_computer), silo.silo_ports_list(a, 99, &out));
+    // The handle is checked before anything else, even for a query of no line.
+    try expectCode(@backingInt(silo.Code.invalid_handle), silo.silo_record_query(a + 100, 1, none, none, .{ .present = false, .value = 0 }, h.SILO_RECORD_ALL, .{ .present = true, .value = 0 }, &out));
 }

@@ -152,6 +152,8 @@ pub const Client = struct {
     unresolved: bool = false,
     /// How many times the last call was sent.
     last_sends: u32 = 0,
+    /// Whether the engine took the last call's number: false for a refusal made before the core.
+    number_taken: bool = true,
     scratch: *[api.body_size_max]u8,
 
     /// Connects to the engine whose data is at `data`, and opens a session.
@@ -241,7 +243,9 @@ pub const Client = struct {
     /// session belongs to. The engine refuses a session of another history, so a call sent
     /// again into a rebuilt engine is never carried out there.
     pub fn encodeRequest(self: *Client, c: *const api.Call) Error![]u8 {
-        const req: api.Request = .{ .history = self.session_history, .call = c.* };
+        var req: api.Request = .{ .history = self.session_history, .call = c.* };
+        // The copy of the call can hold a secret's value.
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&req));
         return api.encodeToBuffer(api.Request, &req, self.scratch) catch error.ProtocolViolation;
     }
 
@@ -270,7 +274,7 @@ pub const Client = struct {
                 return err;
             };
         }
-        self.next_number += 1;
+        if (self.number_taken) self.next_number += 1;
         return reply;
     }
 
@@ -316,14 +320,22 @@ pub const Client = struct {
             switch (socket.readFrame(self.conn.fd, self.conn.buf, &count)) {
                 .message => |msg| switch (msg.header.kind) {
                     .reply => {
-                        if (msg.header.number != number) return error.ProtocolViolation;
+                        // The number 0 is a refusal made before the core: the number is not
+                        // taken, and the next call uses it.
+                        if (msg.header.number != number and msg.header.number != 0) return error.ProtocolViolation;
                         const r = try self.gpa.create(api.ReplyBody);
                         defer self.gpa.destroy(r);
                         socket.decodeBody(.reply, &msg, r) catch return error.ProtocolViolation;
-                        return switch (r.*) {
+                        const reply = switch (r.*) {
                             .call => |reply| reply,
-                            .read => error.ProtocolViolation,
+                            .read => return error.ProtocolViolation,
                         };
+                        self.number_taken = msg.header.number != 0;
+                        switch (reply) {
+                            .accepted => if (!self.number_taken) return error.ProtocolViolation,
+                            .refused => {},
+                        }
+                        return reply;
                     },
                     .hello, .welcome, .register, .registered, .request, .read, .state, .follow, .events, .resync, .error_msg => return error.ProtocolViolation,
                 },

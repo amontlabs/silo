@@ -174,6 +174,9 @@ pub const Scope = struct {
         defer arena.deinit();
         var last_line: ?[]u8 = null;
         errdefer if (last_line) |l| self.gpa.free(l);
+        // Where the segment read last ends: a segment begun after it and never finished is
+        // removed, and the next line goes on at this end, never over its header.
+        var prev_end: u64 = 0;
         for (segments, 0..) |n, i| {
             const is_last = i + 1 == segments.len;
             var pbuf: sys.PathBuf = undefined;
@@ -184,12 +187,16 @@ pub const Scope = struct {
                 error.OutOfMemory => return error.OutOfMemory,
             };
             defer self.gpa.free(bytes);
-            if (bytes.len < segment.header_size) {
-                // A segment begun and not finished: its header never made it to disk, so no line
-                // of it was ever committed.
+            // A segment begun and not finished: its header never made it to disk whole, so no
+            // line of it was ever committed.
+            const header_torn = bytes.len < segment.header_size or (bytes.len == segment.header_size and headerDamaged(bytes));
+            if (header_torn) {
                 if (!is_last or chain.lines < committed) return error.Damaged;
                 try sys.unlink(p);
+                var dbuf: sys.PathBuf = undefined;
+                try sys.flushDir(try sys.pathZ(&dbuf, "{s}", .{self.dirZ()}));
                 self.segment = n - 1;
+                self.size = prev_end;
                 break;
             }
             chain.header(n, bytes) catch |err| switch (err) {
@@ -211,11 +218,9 @@ pub const Scope = struct {
                             error.OutOfMemory => return error.OutOfMemory,
                         };
                         good_end = l.offset + segment.frame_header_size + l.bytes.len;
-                        if (is_last) {
-                            const copy = try self.gpa.dupe(u8, l.bytes);
-                            if (last_line) |old| self.gpa.free(old);
-                            last_line = copy;
-                        }
+                        const copy = try self.gpa.dupe(u8, l.bytes);
+                        if (last_line) |old| self.gpa.free(old);
+                        last_line = copy;
                     },
                     .end => break :walk null,
                     .torn => |at| break :walk at,
@@ -237,10 +242,9 @@ pub const Scope = struct {
                 try sys.truncate(fd, good_end);
                 try sys.flush(fd);
             }
-            if (is_last) {
-                self.segment = n;
-                self.size = good_end;
-            }
+            prev_end = good_end;
+            self.segment = n;
+            self.size = good_end;
         }
         // The head names a line the segments must hold, with the same hash.
         if (chain.lines < committed) return error.Damaged;
@@ -358,11 +362,19 @@ pub const Scope = struct {
     }
 };
 
+fn headerDamaged(bytes: []const u8) bool {
+    _ = segment.decodeHeader(bytes[0..segment.header_size]) catch |err| switch (err) {
+        error.Damaged => return true,
+        error.VersionUnsupported => return false,
+    };
+    return false;
+}
+
 /// The hash of the line numbered `seq`, read back from the segments.
 fn lineHashAt(gpa: std.mem.Allocator, dir: [:0]const u8, computer: u64, seq: u64) OpenError![32]u8 {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
-    _ = query(gpa, dir, computer, .{ .after_seq = seq - 1, .limit = 1 }, &out) catch |err| switch (err) {
+    _ = query(gpa, dir, computer, .{ .after_seq = seq - 1, .limit = 1, .check_head = false }, &out) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Damaged => return error.Damaged,
         error.VersionUnsupported => return error.VersionUnsupported,
@@ -485,7 +497,6 @@ pub fn verify(gpa: std.mem.Allocator, dir: [:0]const u8, computer: u64) ReadErro
     var chain: Chain = .{ .computer = computer };
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    var head_hash: ?[32]u8 = null;
     const fail = struct {
         fn at(r: *Report, outcome: Outcome, seg: u32, offset: u64) Report {
             r.outcome = outcome;
@@ -517,9 +528,6 @@ pub fn verify(gpa: std.mem.Allocator, dir: [:0]const u8, computer: u64) ReadErro
                     };
                     report.lines += 1;
                     report.head = .{ .seq = lh.seq, .hash = chain.prev, .segment = n };
-                    if (head_file) |hf| if (hf.seq == lh.seq) {
-                        head_hash = chain.prev;
-                    };
                 },
                 .end => break,
                 .torn => |at| return fail(&report, if (n == segments.len) .torn_tail else .damaged, n, at),
@@ -527,10 +535,10 @@ pub fn verify(gpa: std.mem.Allocator, dir: [:0]const u8, computer: u64) ReadErro
             }
         }
     }
-    // Lines cut from the end, or another chain in their place, show against the head.
+    // The last line is the one the head names, in the segment it names: lines cut from the
+    // end, lines added past it, or another chain in their place all show against it.
     if (head_file) |hf| {
-        const hh = head_hash orelse return fail(&report, .damaged, @intCast(segments.len), 0);
-        if (!std.mem.eql(u8, &hh, &hf.hash)) return fail(&report, .damaged, @intCast(segments.len), 0);
+        if (!matchesHead(report.head, hf)) return fail(&report, .damaged, @intCast(segments.len), 0);
     }
     return report;
 }
@@ -558,6 +566,9 @@ pub const Query = struct {
     after_seq: ?u64 = null,
     /// The most bytes of lines, with their newlines, to hand out.
     byte_budget: ?usize = null,
+    /// Whether the last line must be the one the scope's head names. Only recovery, which finds
+    /// lines past the head on purpose, reads without it.
+    check_head: bool = true,
 };
 
 /// The kinds of line a query can ask for, by bit (`api.RecordKind`): what a computer did, seen
@@ -584,6 +595,13 @@ pub const QueryError = ReadError || error{ Damaged, VersionUnsupported };
 /// Every line read is checked against the chain, so a damaged record is refused, never handed
 /// out in part as if whole.
 pub fn query(gpa: std.mem.Allocator, dir: [:0]const u8, computer: u64, q: Query, out: *std.ArrayList(u8)) QueryError!Page {
+    const head_file = if (q.check_head) readHeadFile(gpa, dir) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ReadFailed, error.NameTooLong => return error.Damaged,
+    } else null;
+    var last: ?Head = null;
+    // Lines past the page are still read, to check the chain and the head to its end.
+    var page_full = false;
     const segments = listSegments(gpa, dir) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.ReadFailed => return error.ReadFailed,
@@ -617,6 +635,8 @@ pub fn query(gpa: std.mem.Allocator, dir: [:0]const u8, computer: u64, q: Query,
                         error.VersionUnsupported => return error.VersionUnsupported,
                         error.OutOfMemory => return error.OutOfMemory,
                     };
+                    last = .{ .seq = lh.seq, .hash = chain.prev, .segment = n };
+                    if (page_full) continue;
                     if (q.after_seq) |a| if (lh.seq <= a) continue;
                     const t = json.parseRfc3339(lh.time) orelse return error.Damaged;
                     if (q.since_ns) |since| if (t < since) continue;
@@ -634,7 +654,8 @@ pub fn query(gpa: std.mem.Allocator, dir: [:0]const u8, computer: u64, q: Query,
                     const over = if (q.byte_budget) |budget| used + l.bytes.len + 1 > budget else false;
                     if (full or over) {
                         page.next_seq = last_seq;
-                        return page;
+                        page_full = true;
+                        continue;
                     }
                     try out.appendSlice(gpa, l.bytes);
                     try out.append(gpa, '\n');
@@ -650,7 +671,14 @@ pub fn query(gpa: std.mem.Allocator, dir: [:0]const u8, computer: u64, q: Query,
             }
         }
     }
+    if (head_file) |hf| if (!matchesHead(last, hf)) return error.Damaged;
     return page;
+}
+
+/// Whether the last line read is the one the head names.
+fn matchesHead(last: ?Head, head: Head) bool {
+    const l = last orelse return false;
+    return l.seq == head.seq and l.segment == head.segment and std.mem.eql(u8, &l.hash, &head.hash);
 }
 
 /// Reads a scope's `head` file: the last line the recorder made durable.

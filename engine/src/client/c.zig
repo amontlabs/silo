@@ -84,6 +84,9 @@ const Global = struct {
     gpa: std.mem.Allocator = undefined,
     /// Handles are never issued twice, across every `init` and `deinit`.
     next_handle: u64 = 1,
+    /// Moves on at every `init` and `deinit`: an `open` that began before either never puts its
+    /// handle in the table after it.
+    epoch: u64 = 0,
     handles: std.AutoHashMapUnmanaged(u64, *Entry) = .empty,
     /// Entries closed whose last call has not returned yet.
     draining: u32 = 0,
@@ -161,6 +164,7 @@ fn fromError(err: anyerror) SiloStatus {
         error.OutOfMemory => failCode(.out_of_memory, "out_of_memory"),
         error.SocketPathTooLong => failCode(.socket_path_too_long, "socket_path_too_long"),
         error.WriteFailed => refused(.write_failed),
+        error.HandleClosed => failCode(.handle_closed, "handle_closed"),
         else => failCode(.protocol_violation, @errorName(err)),
     };
 }
@@ -241,6 +245,7 @@ pub export fn silo_client_init() SiloStatus {
     defer g.mutex.unlock();
     if (g.initialized) return .{ .code = @backingInt(Code.already_initialized), .message = empty_buf };
     g.gpa = allocator_override orelse std.heap.c_allocator;
+    g.epoch += 1;
     g.initialized = true;
     g.shutting_down = false;
     g.handles = .empty;
@@ -254,6 +259,7 @@ pub export fn silo_client_deinit() SiloStatus {
     defer g.mutex.unlock();
     if (!g.initialized or g.shutting_down) return .{ .code = @backingInt(Code.not_initialized), .message = empty_buf };
     g.shutting_down = true;
+    g.epoch += 1;
     const left = g.handles.count() + g.buffers.count();
     var it = g.handles.valueIterator();
     while (it.next()) |e| closeEntry(e.*);
@@ -314,6 +320,7 @@ pub export fn silo_client_open(data_dir: SiloStr, out: ?*SiloClient) SiloStatus 
     g.mutex.lock();
     const usable = g.initialized and !g.shutting_down;
     const gpa = g.gpa;
+    const epoch = g.epoch;
     g.mutex.unlock();
     if (!usable) return .{ .code = @backingInt(Code.not_initialized), .message = empty_buf };
 
@@ -330,8 +337,9 @@ pub export fn silo_client_open(data_dir: SiloStr, out: ?*SiloClient) SiloStatus 
     e.* = .{ .data = data_copy, .client = client };
     g.mutex.lock();
     defer g.mutex.unlock();
-    // A stop that began while the client connected gets no new handle.
-    if (!g.initialized or g.shutting_down) {
+    // A stop, or a stop and a start, that came while the client connected gets no handle from
+    // it: the handle would outlive the library it was opened in.
+    if (!g.initialized or g.shutting_down or g.epoch != epoch) {
         destroyEntry(e);
         return .{ .code = @backingInt(Code.not_initialized), .message = empty_buf };
     }
@@ -505,9 +513,17 @@ pub export fn silo_engine_status(h: SiloClient, out: ?*SiloBuf) SiloStatus {
 
 /// The follower of `e`, made at once if it has none: it reads the whole state and follows from
 /// its number. Called with `e.follow_mutex` held.
-fn followerOf(e: *Entry) client_mod.Error!struct { f: *Follower, made: bool } {
+fn followerOf(e: *Entry) (client_mod.Error || error{HandleClosed})!struct { f: *Follower, made: bool } {
     if (e.follower) |f| return .{ .f = f, .made = false };
+    if (@atomicLoad(bool, &e.closed, .acquire)) return error.HandleClosed;
     const f = try Follower.open(g.gpa, e.data, .{});
+    // A close while the follower connected could not wake it: it is closed here instead.
+    g.mutex.lock();
+    defer g.mutex.unlock();
+    if (@atomicLoad(bool, &e.closed, .acquire)) {
+        f.close();
+        return error.HandleClosed;
+    }
     @atomicStore(?*Follower, &e.follower, f, .release);
     return .{ .f = f, .made = true };
 }
@@ -837,14 +853,14 @@ fn optI64(v: SiloOptI64) ?i64 {
 pub export fn silo_record_query(h: SiloClient, computer: u64, since_ns: SiloOptI64, until_ns: SiloOptI64, kinds: SiloOptU64, is: i32, limit: SiloOptU32, out: ?*SiloBuf) SiloStatus {
     const o = out orelse return invalidArg("out is NULL");
     o.* = empty_buf;
+    var st: SiloStatus = undefined;
+    const e = acquire(h, &st) orelse return st;
+    defer release(e);
     const which = std.enums.fromInt(api.RecordIs, is) orelse return refused(.invalid_input);
     if (limit.present and limit.value == 0) {
         o.* = newBuf("") catch return failCode(.out_of_memory, "out_of_memory");
         return ok();
     }
-    var st: SiloStatus = undefined;
-    const e = acquire(h, &st) orelse return st;
-    defer release(e);
     e.call_mutex.lock();
     defer e.call_mutex.unlock();
     var text: std.ArrayList(u8) = .empty;

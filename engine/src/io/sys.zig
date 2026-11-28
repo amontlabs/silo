@@ -209,6 +209,9 @@ pub fn truncate(fd: Fd, len: u64) WriteError!void {
 }
 
 pub const Info = struct {
+    /// The device and the inode: together they name one file, whatever path reaches it.
+    dev: u64,
+    ino: u64,
     uid: Uid,
     mode: u32,
     size: u64,
@@ -220,6 +223,10 @@ pub const Info = struct {
     /// Whether anyone but the owner may read, write or enter it.
     pub fn sharedWithOthers(self: Info) bool {
         return self.mode & 0o077 != 0;
+    }
+
+    pub fn sameFile(a: Info, b: Info) bool {
+        return a.dev == b.dev and a.ino == b.ino;
     }
 };
 
@@ -234,6 +241,8 @@ fn infoOf(st: *const c.Stat) Info {
     };
     const m = st.mtime();
     return .{
+        .dev = @intCast(@as(i128, st.dev) & 0xffff_ffff_ffff_ffff),
+        .ino = @intCast(st.ino),
         .uid = st.uid,
         .mode = mode & 0o7777,
         .size = std.math.cast(u64, st.size) orelse 0,

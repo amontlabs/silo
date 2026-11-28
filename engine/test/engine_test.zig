@@ -313,6 +313,34 @@ test "a stalled peer, a follower that does not read and idle peers never hold up
     _ = try accepted(try late.call(&.{ .network = .{ .allow_host = .{ .computer = main, .host = try api.Host.init("8.8.8.8") } } }));
 }
 
+test "a checkpoint that fails leaves no label behind" {
+    var mock: drivers.MockDriver = .{};
+    var tmp = try support.TmpDir.make("eng-label");
+    defer tmp.remove();
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
+    defer r.stop(gpa) catch {};
+    const cl = try client_mod.Client.open(gpa, tmp.path(), .{});
+    defer cl.close();
+    const main = try someCalls(cl, tmp.path(), &.{});
+    mock.mutex.lock();
+    mock.mode = .hold;
+    mock.mutex.unlock();
+    _ = try accepted(try cl.call(&.{ .checkpoints = .{ .create = .{ .computer = main, .label = try api.Label.init("doomed") } } }));
+    var tries: u32 = 0;
+    while (true) : (tries += 1) {
+        mock.mutex.lock();
+        const held = mock.held_len;
+        mock.mutex.unlock();
+        if (held == 1) break;
+        if (tries > 1000) return error.Timeout;
+        sys.sleepMs(2);
+    }
+    _ = mock.release(.{ .failed = .failed });
+    try support.waitIdle(tmp.path());
+    try testing.expectEqual(@as(u32, 0), r.engine.recording.labels.count());
+    try testing.expectEqual(@as(u32, 0), r.engine.recording.checkpoint_ops.count());
+}
+
 const PendingAdd = struct {
     cl: *client_mod.Client,
     reply: client_mod.Error!api.Reply = error.OutcomeUnknown,

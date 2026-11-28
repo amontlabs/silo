@@ -150,8 +150,8 @@ pub const seal_key_size = 32;
 
 /// The key of `api.secretValueDigest`, made once and kept in `engine/seal.key`, so that a
 /// `secrets.add` sent again after a restart has the same digest and is the same call. It is
-/// made with `O_EXCL` and `O_NOFOLLOW`, only its owner may read it, and it is flushed before it
-/// is used.
+/// written to a new file made with `O_EXCL` and `O_NOFOLLOW` that only its owner may read,
+/// flushed, and renamed into place before it is used.
 pub fn loadSealKey(dir: *const DataDir) StartError![seal_key_size]u8 {
     var buf: sys.PathBuf = undefined;
     const p = try dir.sub(&buf, "engine/seal.key");
@@ -175,14 +175,12 @@ pub fn loadSealKey(dir: *const DataDir) StartError![seal_key_size]u8 {
     }
     sys.randomBytes(&key);
     errdefer std.crypto.secureZero(u8, &key);
-    const fd = sys.open(p, .create_exclusive) catch |err| switch (err) {
-        error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.WriteFailed,
+    // Written whole beside its place, flushed, then renamed there: a stop mid-write never
+    // leaves a key cut short.
+    var dbuf: sys.PathBuf = undefined;
+    sys.writeFileAtomic(try dir.sub(&dbuf, "engine"), "seal.key", &key) catch |err| switch (err) {
+        error.WriteFailed => return error.WriteFailed,
         error.NameTooLong => return error.NameTooLong,
     };
-    defer sys.close(fd);
-    try sys.writeAll(fd, &key);
-    try sys.flush(fd);
-    var dbuf: sys.PathBuf = undefined;
-    try sys.flushDir(try dir.sub(&dbuf, "engine"));
     return key;
 }

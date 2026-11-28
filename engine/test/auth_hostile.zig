@@ -325,8 +325,10 @@ test "a secret's value is in no file, snapshot, event, record line or export" {
     defer gpa.destroy(pending_links);
     try testing.expectEqual(@as(u16, 1), pending_links.links_list_pending.rows.len);
     try testing.expect(std.mem.indexOf(u8, pending_links.links_list_pending.rows.items[0].url.slice(), "silo-secret-") != null);
-    // A label holding the canary: it reaches no file, no event and no line.
-    _ = try accepted(try cl.call(&.{ .checkpoints = .{ .create = .{ .computer = main, .label = try api.Label.init("one " ++ canary) } } }));
+    // A label holding the canary is refused before the core sees it, and takes no number of
+    // the session: the next call is carried out.
+    try testing.expectEqual(api.Reply{ .refused = .invalid_input }, try cl.call(&.{ .checkpoints = .{ .create = .{ .computer = main, .label = try api.Label.init("one " ++ canary) } } }));
+    _ = try accepted(try cl.call(&.{ .checkpoints = .{ .create = .{ .computer = main, .label = try api.Label.init("one") } } }));
     try support.waitIdle(tmp.path());
     const second = (try accepted(try cl.call(&.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } }))).checkpoint.?;
     try support.waitIdle(tmp.path());

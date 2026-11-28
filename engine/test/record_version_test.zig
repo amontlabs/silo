@@ -97,7 +97,32 @@ test "lines cut from the end are found against the head" {
     const dir = try scopeWith(&tmp, fixture[0..frames[fixture_lines - 2].end], &dir_buf);
     try writeHead(dir, fixture_lines);
     try testing.expectEqual(recorder.Outcome.damaged, (try recorder.verify(gpa, dir, fixture_computer)).outcome);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    // A query reads to the end too, past the page it hands out.
+    try testing.expectError(error.Damaged, recorder.query(gpa, dir, fixture_computer, .{}, &out));
+    try testing.expectError(error.Damaged, recorder.query(gpa, dir, fixture_computer, .{ .limit = 1 }, &out));
     try testing.expectError(error.Damaged, recorder.Scope.open(gpa, dir, fixture_computer));
+}
+
+test "lines past the head, or a head of another segment, are found by readers" {
+    var tmp = try support.TmpDir.make("record-suffix");
+    defer tmp.remove();
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try scopeWith(&tmp, fixture, &dir_buf);
+    try writeHead(dir, 2);
+    try testing.expectEqual(recorder.Outcome.damaged, (try recorder.verify(gpa, dir, fixture_computer)).outcome);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try testing.expectError(error.Damaged, recorder.query(gpa, dir, fixture_computer, .{}, &out));
+    // The right line, named in a segment that is not its own.
+    const frames = fixtureFrames();
+    var buf: [160]u8 = undefined;
+    const hex = segment.hexOf(&frames[fixture_lines - 1].hash);
+    try sys.writeFileAtomic(dir, "head", try std.fmt.bufPrint(&buf, "{{\"v\":1,\"seq\":{d},\"hash\":\"{s}\",\"segment\":2}}\n", .{ fixture_lines, &hex }));
+    try testing.expectEqual(recorder.Outcome.damaged, (try recorder.verify(gpa, dir, fixture_computer)).outcome);
+    try writeHead(dir, fixture_lines);
+    try testing.expectEqual(recorder.Outcome.intact, (try recorder.verify(gpa, dir, fixture_computer)).outcome);
 }
 
 test "whole lines past the head are kept, flushed and named in the head on start" {
@@ -111,6 +136,38 @@ test "whole lines past the head are kept, flushed and named in the head on start
     const head = (try recorder.readHeadFile(gpa, dir)).?;
     try testing.expectEqual(@as(u64, fixture_lines), head.seq);
     try testing.expectEqual(recorder.Outcome.intact, (try recorder.verify(gpa, dir, fixture_computer)).outcome);
+}
+
+test "a segment begun and cut short is removed, and the next line follows the one before it" {
+    // Segment 2's header cut short, or whole in length but never written right.
+    for ([_]usize{ 50, segment.header_size }) |len| {
+        var tmp = try support.TmpDir.make("record-rotate");
+        defer tmp.remove();
+        var dir_buf: sys.PathBuf = undefined;
+        const dir = try scopeWith(&tmp, fixture, &dir_buf);
+        try writeHead(dir, fixture_lines);
+        var seg2_buf: sys.PathBuf = undefined;
+        const seg2 = try sys.pathZ(&seg2_buf, "{s}/000002.silorec", .{dir});
+        {
+            const fd = try sys.open(seg2, .write_create);
+            defer sys.close(fd);
+            var junk: [segment.header_size]u8 = @splat(0xab);
+            @memcpy(junk[0..8], &segment.magic);
+            try sys.writeAll(fd, junk[0..len]);
+        }
+        var scope = try recorder.Scope.open(gpa, dir, fixture_computer);
+        defer scope.close();
+        try testing.expectError(error.NotFound, sys.stat(seg2));
+        try scope.append(1_764_288_100_000_000_000, .fact, "gap", .{ .outside = "test" }, NoFields{});
+        try scope.commit();
+        const report = try recorder.verify(gpa, dir, fixture_computer);
+        try testing.expectEqual(recorder.Outcome.intact, report.outcome);
+        try testing.expectEqual(@as(u64, fixture_lines + 1), report.lines);
+        // Segment 1 keeps every byte it had, and the new line after them.
+        const back = try readBack(dir);
+        defer gpa.free(back);
+        try testing.expectEqualSlices(u8, fixture, back[0..fixture.len]);
+    }
 }
 
 // Writes a fixture, only when `SILO_WRITE_RECORD_FIXTURE` names a directory. The first version

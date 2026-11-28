@@ -45,6 +45,9 @@ pub const Recording = struct {
     ports: std.AutoHashMapUnmanaged(u64, u64) = .empty,
     ops: std.AutoHashMapUnmanaged(u64, OpInfo) = .empty,
     labels: std.AutoHashMapUnmanaged(u64, api.Label) = .empty,
+    /// The checkpoint each `create_checkpoint` operation under way makes, so its label goes when
+    /// the operation ends, whether it made it or failed.
+    checkpoint_ops: std.AutoHashMapUnmanaged(u64, u64) = .empty,
 
     pub const OpenError = recorder.OpenError;
     pub const WriteError = error{ WriteFailed, OutOfMemory };
@@ -108,6 +111,7 @@ pub const Recording = struct {
         self.ports.deinit(self.gpa);
         self.ops.deinit(self.gpa);
         self.labels.deinit(self.gpa);
+        self.checkpoint_ops.deinit(self.gpa);
     }
 
     fn filterText(ctx: *const anyopaque, gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]u8 {
@@ -170,7 +174,10 @@ pub const Recording = struct {
     /// Remembers the label of a checkpoint asked for, so its line can carry it.
     pub fn noteEffect(self: *Recording, row: *const core.EffectRow) WriteError!void {
         switch (row.effect) {
-            .create_checkpoint => |e| if (e.label) |l| try self.labels.put(self.gpa, @backingInt(e.checkpoint), l),
+            .create_checkpoint => |e| if (e.label) |l| {
+                try self.labels.put(self.gpa, @backingInt(e.checkpoint), l);
+                try self.checkpoint_ops.put(self.gpa, @backingInt(row.op), @backingInt(e.checkpoint));
+            },
             .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer => {},
             .update_network_mode, .allow_host, .revoke_host, .attach_secret, .detach_secret, .delete_secret => {},
             .restore_checkpoint, .fork_computer, .open_link, .open_link_and_callback, .open_port, .close_port => {},
@@ -304,7 +311,10 @@ pub const Recording = struct {
             .port_opening => |e| try self.ports.put(self.gpa, @backingInt(e.id), @backingInt(e.computer)),
             .port_closed => |e| _ = self.ports.remove(@backingInt(e.port)),
             .operation_started => |e| try self.ops.put(self.gpa, @backingInt(e.op), .{ .computer = if (e.computer) |c| @backingInt(c) else null, .kind = e.kind }),
-            .operation_finished => |e| _ = self.ops.remove(@backingInt(e.op)),
+            .operation_finished => |e| {
+                _ = self.ops.remove(@backingInt(e.op));
+                if (self.checkpoint_ops.fetchRemove(@backingInt(e.op))) |kv| _ = self.labels.remove(kv.value);
+            },
             .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .port_state => {},
         }
     }

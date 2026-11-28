@@ -459,43 +459,47 @@ fn writeDiffsObject(w: *std.Io.Writer, r: *const Receipt) std.Io.Writer.Error!vo
     try jw.endObject();
 }
 
-/// Whether a string value of a line's own fields holds text `holds` finds. The fields every line
-/// carries (its version, number, hashes, time, scope, source and kind) are the engine's words,
-/// never text from outside, and are not looked at: only the text a receipt takes from outside
-/// can hold a secret's value.
+/// The fields whose text comes from outside the engine: a caller, a program inside a computer,
+/// or a host. Every other string value of a line is a word of the engine (a state, a role, a
+/// kind), never text that can hold a secret's value.
+const outside_text_fields = [_][]const u8{ "name", "label", "url", "host", "env_var", "text", "summary", "path", "title", "model", "tool", "command" };
+
+fn isOutsideText(key: []const u8) bool {
+    for (outside_text_fields) |f| {
+        if (std.mem.eql(u8, key, f)) return true;
+    }
+    return false;
+}
+
+/// Whether the text a line took from outside holds text `holds` finds: the string values of the
+/// fields in `outside_text_fields`, at any depth. The engine's own words, and the fields every
+/// line carries, are never looked at, so a short value such as `fact` or `1` never refuses a
+/// clean receipt.
 pub fn anyString(lines: []const Line, ctx: anytype, comptime holds: fn (@TypeOf(ctx), []const u8) bool) bool {
     for (lines) |*l| {
-        var it = l.object.iterator();
-        while (it.next()) |e| {
-            if (isCommon(e.key_ptr.*)) continue;
-            if (valueHolds(e.value_ptr.*, ctx, holds, 0)) return true;
-        }
+        if (objectHolds(l.object, ctx, holds, 0)) return true;
     }
     return false;
 }
 
-fn isCommon(key: []const u8) bool {
-    for ([_][]const u8{ "v", "seq", "prev", "time", "computer", "source", "is", "kind" }) |c| {
-        if (std.mem.eql(u8, key, c)) return true;
+fn objectHolds(o: std.json.ObjectMap, ctx: anytype, comptime holds: fn (@TypeOf(ctx), []const u8) bool, depth: usize) bool {
+    // Lines the engine wrote are shallow; a deeper one is refused rather than read further.
+    if (depth > 32) return true;
+    var it = o.iterator();
+    while (it.next()) |e| {
+        if (valueHolds(e.value_ptr.*, isOutsideText(e.key_ptr.*), ctx, holds, depth + 1)) return true;
     }
     return false;
 }
 
-fn valueHolds(v: Value, ctx: anytype, comptime holds: fn (@TypeOf(ctx), []const u8) bool, depth: usize) bool {
-    // Lines the engine wrote are shallow; a deeper one is read no further than this.
+fn valueHolds(v: Value, outside: bool, ctx: anytype, comptime holds: fn (@TypeOf(ctx), []const u8) bool, depth: usize) bool {
     if (depth > 32) return true;
     return switch (v) {
-        .string, .number_string => |s| holds(ctx, s),
+        .string, .number_string => |s| outside and holds(ctx, s),
         .array => |a| for (a.items) |item| {
-            if (valueHolds(item, ctx, holds, depth + 1)) break true;
+            if (valueHolds(item, outside, ctx, holds, depth + 1)) break true;
         } else false,
-        .object => |o| blk: {
-            var it = o.iterator();
-            while (it.next()) |e| {
-                if (valueHolds(e.value_ptr.*, ctx, holds, depth + 1)) break :blk true;
-            }
-            break :blk false;
-        },
+        .object => |o| objectHolds(o, ctx, holds, depth + 1),
         .null, .bool, .integer, .float => false,
     };
 }
