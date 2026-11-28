@@ -11,6 +11,9 @@ const checked = @import("checked.zig");
 const Planted = @import("planted.zig").Planted;
 
 pub const capacity = limits.events;
+/// The highest event number. It stays far enough below the top of `u64` that a walk over the
+/// ring never overflows.
+pub const seq_max: u64 = std.math.maxInt(u64) - capacity;
 
 pub const Ring = struct {
     /// The number of the last event put out, 0 before the first.
@@ -27,6 +30,7 @@ pub const Ring = struct {
 
     pub fn append(self: *Ring, event: *const api.Event) checked.Overflow!u64 {
         const seq = try checked.add(u64, self.last, 1);
+        if (seq > seq_max) return error.Overflow;
         self.slots[checked.ringSlot(seq, capacity)] = .{
             .seq = ids.make(ids.EventSeq, seq),
             .ends_input = false,
@@ -64,6 +68,7 @@ pub const Ring = struct {
 
     pub fn decodeWire(out: *Ring, r: *api.Reader) api.DecodeError!void {
         out.last = try r.int(u64);
+        if (out.last > seq_max) return error.InvalidTag;
         const count = try r.int(u16);
         const expected: u64 = if (out.last == 0) 0 else out.last - out.oldest() + 1;
         if (count != expected) return error.InvalidTag;

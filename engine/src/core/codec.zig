@@ -218,7 +218,10 @@ pub fn replay(comptime p: Planted, out: *State, saved_bytes: []const u8, slots: 
                 return result;
             },
         };
-        if (slot.save != saved.save or slot.history != out.history or slot.input != out.last_input + 1) return result;
+        const next = checked.add(u64, out.last_input, 1) catch |err| switch (err) {
+            error.Overflow => return error.LogDamaged,
+        };
+        if (slot.save != saved.save or slot.history != out.history or slot.input != next) return result;
         const in = input.fromLog(&body) catch |err| switch (err) {
             error.InvalidInput, error.InvalidHost, error.VersionUnsupported => return error.LogDamaged,
         };

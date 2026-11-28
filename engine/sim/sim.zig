@@ -1,2 +1,929 @@
+//! The simulator: the core, its saved state and its log, driven by simulated clients and drivers
+//! over a seeded random history. It loses replies, repeats calls with the same and with other
+//! content, sends old numbers, evicts sessions, leaves clients behind until the ring has wrapped,
+//! stops the engine at any point (torn log writes included), starts it again from its saved state
+//! and log, and rebuilds the engine under a new history. After every step it checks:
+//!
+//! - `app-shows-only-real-states`: every client's state equals the state the engine had at that
+//!   client's history and event number, and a client never applies an event across a hole;
+//! - `repeated-call-does-nothing-twice`: a repeated call, or a repeated driver result, changes no
+//!   byte of the state, puts out no event and no effect, and gets its first reply;
+//! - that a restart from the saved state and the log rebuilds the same state, byte for byte;
+//! - that an input refused by validation never reaches the core.
+//!
+//! Each check has a fault planted for it (`core.Planted`), and a test shows the check catches it.
+
 const std = @import("std");
-pub fn main() void {}
+const engine = @import("engine");
+const api = engine.api;
+const core = engine.core;
+const ids = core.ids;
+const input = core.input;
+const codec = core.codec;
+const Projection = core.projection.Projection;
+const State = core.State;
+const Planted = core.Planted;
+
+pub const Property = enum {
+    app_shows_only_real_states,
+    repeated_call_does_nothing_twice,
+    restart_rebuilds_the_same_state,
+    refused_input_never_reaches_the_core,
+};
+
+pub const Violation = struct {
+    seed: u64,
+    step: u64,
+    property: Property,
+    detail: []const u8,
+};
+
+pub const Stats = struct {
+    steps: u64 = 0,
+    inputs_logged: u64 = 0,
+    repeats_checked: u64 = 0,
+    content_differs_checked: u64 = 0,
+    number_too_low_checked: u64 = 0,
+    driver_repeats_checked: u64 = 0,
+    replies_lost: u64 = 0,
+    follows: u64 = 0,
+    resyncs: u64 = 0,
+    ring_wrap_resyncs: u64 = 0,
+    history_resyncs: u64 = 0,
+    crashes: u64 = 0,
+    torn_tails: u64 = 0,
+    saves: u64 = 0,
+    rebuilds: u64 = 0,
+    evictions_seen: u64 = 0,
+    refused_inputs: u64 = 0,
+    events: u64 = 0,
+};
+
+pub const Result = struct {
+    violation: ?Violation,
+    stats: Stats,
+};
+
+pub const Options = struct {
+    seed: u64,
+    steps: u64,
+    clients: usize = 3,
+};
+
+const Key = struct { history: u128, seq: u64 };
+const CallKey = struct { history: u128, session: u64, number: u64 };
+const Recorded = struct { reply: api.Reply, body_hash: [32]u8 };
+
+const body_max = 8192;
+/// Steps between two follows of the sleepy client: more events than the ring holds.
+const sleepy_period = 4000;
+/// One step in this many rebuilds the engine under a new history.
+const rebuild_odds = 5000;
+
+const Pending = struct {
+    number: u64,
+    len: usize,
+    bytes: [body_max]u8,
+
+    fn body(p: *const Pending) []const u8 {
+        return p.bytes[0..p.len];
+    }
+};
+
+const Client = struct {
+    session: ?ids.SessionId = null,
+    session_history: u128 = 0,
+    next_number: u64 = 1,
+    /// The highest number of this session the engine carried out.
+    carried_out: u64 = 0,
+    pending: ?*Pending = null,
+    pending_store: *Pending,
+    view: *Projection,
+    has_view: bool = false,
+    connected: bool = true,
+    /// A client that follows rarely, so the ring leaves it behind.
+    sleepy: bool,
+};
+
+/// One stop of the engine, chosen before an input is applied.
+const Crash = enum { none, before_write, torn_write, after_flush };
+
+const Fed = union(enum) {
+    /// Validation refused the input; it never reached the core.
+    refused: api.ErrorCode,
+    /// The engine stopped before the input reached the disk.
+    lost,
+    applied: struct { out: core.Outputs, reply_lost: bool },
+};
+
+pub fn run(comptime planted: Planted, gpa: std.mem.Allocator, options: Options) !Result {
+    var w = try World(planted).init(gpa, options);
+    defer w.deinit();
+    while (w.stats.steps < options.steps and w.violation == null) {
+        try w.step();
+        w.stats.steps += 1;
+        if (w.violation == null) try w.checkClients();
+    }
+    return .{ .violation = w.violation, .stats = w.stats };
+}
+
+fn World(comptime planted: Planted) type {
+    return struct {
+        const Self = @This();
+
+        gpa: std.mem.Allocator,
+        options: Options,
+        prng: std.Random.DefaultPrng,
+        stats: Stats = .{},
+        violation: ?Violation = null,
+
+        state: *State,
+        scratch_view: *Projection,
+        batch: *core.events.Batch,
+        save_buf: []u8,
+        slot_buf: *[core.limits.log_slot_size]u8,
+        saved: std.ArrayList(u8) = .empty,
+        save_number: u64 = 0,
+        slots: std.ArrayList([]u8) = .empty,
+
+        digests: std.AutoHashMapUnmanaged(Key, [32]u8) = .empty,
+        replies: std.AutoHashMapUnmanaged(CallKey, Recorded) = .empty,
+        clients: []Client,
+        driver: std.ArrayList(core.EffectRow) = .empty,
+        delivered: std.ArrayList(core.effects.DriverResult) = .empty,
+        next_history: u128 = 0x5b1e_0000_0000_0000,
+        awake: u64 = 0,
+        names: u64 = 0,
+
+        fn init(gpa: std.mem.Allocator, options: Options) !Self {
+            const state = try gpa.create(State);
+            const clients = try gpa.alloc(Client, options.clients);
+            for (clients, 0..) |*c, i| {
+                c.* = .{
+                    .pending_store = try gpa.create(Pending),
+                    .view = try gpa.create(Projection),
+                    .sleepy = i == 0,
+                };
+            }
+            var w: Self = .{
+                .gpa = gpa,
+                .options = options,
+                .prng = .init(options.seed),
+                .state = state,
+                .scratch_view = try gpa.create(Projection),
+                .batch = try gpa.create(core.events.Batch),
+                .save_buf = try gpa.alloc(u8, codec.state_size_max),
+                .slot_buf = try gpa.create([core.limits.log_slot_size]u8),
+                .clients = clients,
+            };
+            try w.newHistory();
+            for (w.clients) |*c| {
+                c.view.fill(w.state);
+                c.has_view = true;
+            }
+            return w;
+        }
+
+        fn deinit(w: *Self) void {
+            const gpa = w.gpa;
+            for (w.slots.items) |s| gpa.free(s);
+            w.slots.deinit(gpa);
+            w.saved.deinit(gpa);
+            w.digests.deinit(gpa);
+            w.replies.deinit(gpa);
+            w.driver.deinit(gpa);
+            w.delivered.deinit(gpa);
+            for (w.clients) |*c| {
+                gpa.destroy(c.pending_store);
+                gpa.destroy(c.view);
+            }
+            gpa.free(w.clients);
+            gpa.destroy(w.scratch_view);
+            gpa.destroy(w.batch);
+            gpa.free(w.save_buf);
+            gpa.destroy(w.slot_buf);
+            gpa.destroy(w.state);
+        }
+
+        fn random(w: *Self) std.Random {
+            return w.prng.random();
+        }
+
+        fn chance(w: *Self, percent: u64) bool {
+            return w.random().uintLessThan(u64, 100) < percent;
+        }
+
+        fn fail(w: *Self, property: Property, detail: []const u8) void {
+            if (w.violation == null) {
+                w.violation = .{ .seed = w.options.seed, .step = w.stats.steps, .property = property, .detail = detail };
+            }
+        }
+
+        // -------------------------------------------------------------------------------------
+        // The engine's disk
+        // -------------------------------------------------------------------------------------
+
+        fn newHistory(w: *Self) !void {
+            w.next_history += 1;
+            w.state.init(ids.make(ids.HistoryId, w.next_history));
+            w.save_number = 0;
+            try w.save();
+            w.driver.clearRetainingCapacity();
+            w.delivered.clearRetainingCapacity();
+            try w.recordDigest();
+        }
+
+        fn save(w: *Self) !void {
+            w.save_number += 1;
+            const bytes = try codec.encodeState(w.state, w.save_number, w.save_buf);
+            w.saved.clearRetainingCapacity();
+            try w.saved.appendSlice(w.gpa, bytes);
+            for (w.slots.items) |s| w.gpa.free(s);
+            w.slots.clearRetainingCapacity();
+            w.stats.saves += 1;
+        }
+
+        fn stateDigest(w: *Self) [32]u8 {
+            return api.digest(State, w.state);
+        }
+
+        fn recordDigest(w: *Self) !void {
+            w.scratch_view.fill(w.state);
+            try w.digests.put(w.gpa, .{ .history = ids.raw(w.state.history), .seq = w.state.ring.last }, core.projection.digest(w.scratch_view));
+        }
+
+        /// The engine stops; it starts again from its saved state and log.
+        fn crashAndRestart(w: *Self, expected: [32]u8) !void {
+            w.stats.crashes += 1;
+            const replayed = codec.replay(planted, w.state, w.saved.items, w.slots.items) catch |err| {
+                w.fail(.restart_rebuilds_the_same_state, @errorName(err));
+                return;
+            };
+            if (replayed.dropped_torn_tail) w.stats.torn_tails += 1;
+            // The engine cuts its log after the last slot it replayed.
+            while (w.slots.items.len > replayed.applied) w.gpa.free(w.slots.pop().?);
+            if (!std.mem.eql(u8, &expected, &w.stateDigest())) {
+                w.fail(.restart_rebuilds_the_same_state, "the state after a restart differs from the state before the stop");
+                return;
+            }
+            // The drivers learn again what is under way.
+            w.driver.clearRetainingCapacity();
+            try w.driver.appendSlice(w.gpa, w.state.effects.constSlice());
+            for (w.clients) |*c| c.connected = w.chance(50);
+        }
+
+        fn pickCrash(w: *Self) Crash {
+            if (!w.chance(2)) return .none;
+            return switch (w.random().uintLessThan(u8, 3)) {
+                0 => .before_write,
+                1 => .torn_write,
+                else => .after_flush,
+            };
+        }
+
+        /// One turn of the loop around the core: validate, apply, write the log, flush, and only
+        /// then let the outputs leave.
+        fn feed(w: *Self, raw: *const input.Raw) !Fed {
+            const in = input.validate(raw) catch |err| return .{ .refused = input.refusal(err) };
+            const crash = w.pickCrash();
+            const before = switch (crash) {
+                .before_write, .torn_write => w.stateDigest(),
+                .none, .after_flush => undefined,
+            };
+            if (crash == .before_write) {
+                try w.crashAndRestart(before);
+                return .lost;
+            }
+            var out: core.Outputs = undefined;
+            try core.applyPlanted(planted, w.state, &in, &out);
+            if (!out.changed) return .{ .applied = .{ .out = out, .reply_lost = false } };
+
+            const slot = try codec.encodeSlot(.{
+                .input = w.state.last_input,
+                .save = w.save_number,
+                .history = w.state.history,
+                .wall_ns = @intCast(w.awake),
+                .awake_ns = w.awake,
+            }, &in.body, w.slot_buf);
+            if (crash == .torn_write) {
+                const torn = try w.gpa.dupe(u8, slot[0 .. slot.len / 2 + 1]);
+                torn[torn.len - 1] ^= 0x5a;
+                try w.slots.append(w.gpa, torn);
+                try w.crashAndRestart(before);
+                return .lost;
+            }
+            try w.slots.append(w.gpa, try w.gpa.dupe(u8, slot));
+            w.stats.inputs_logged += 1;
+            if (out.first_event != 0) {
+                w.stats.events += out.last_event - out.first_event + 1;
+                try w.recordDigest();
+            }
+            try w.driver.appendSlice(w.gpa, out.effects.constSlice());
+            if (w.slots.items.len >= 4000) try w.save();
+            if (crash == .after_flush) {
+                try w.crashAndRestart(w.stateDigest());
+                return .{ .applied = .{ .out = out, .reply_lost = true } };
+            }
+            return .{ .applied = .{ .out = out, .reply_lost = false } };
+        }
+
+        // -------------------------------------------------------------------------------------
+        // Steps
+        // -------------------------------------------------------------------------------------
+
+        fn step(w: *Self) !void {
+            // The sleepy client follows once in a while, after the ring has wrapped.
+            if (w.stats.steps % sleepy_period == sleepy_period - 1) return w.follow(0, true);
+            if (w.random().uintLessThan(u64, rebuild_odds) == 0) return w.rebuild();
+            const roll = w.random().uintLessThan(u64, 100);
+            const c = w.random().uintLessThan(usize, w.clients.len);
+            if (roll < 30) return w.newCall(c);
+            if (roll < 40) return w.retry(c);
+            if (roll < 44) return w.retryOther(c);
+            if (roll < 47) return w.staleNumber(c);
+            if (roll < 60) return w.follow(c, false);
+            if (roll < 62) {
+                w.clients[c].connected = !w.clients[c].connected;
+                return;
+            }
+            if (roll < 76) return w.driverResult();
+            if (roll < 79) return w.driverRepeat();
+            if (roll < 83) return w.observe();
+            if (roll < 87) return w.tick();
+            if (roll < 89) return w.crashNow();
+            if (roll < 91) return w.save();
+            if (roll < 93) return w.registerBurst();
+            if (roll < 97) return w.refusedInput();
+        }
+
+        fn crashNow(w: *Self) !void {
+            try w.crashAndRestart(w.stateDigest());
+        }
+
+        /// The engine's state is lost and set up again: a new history begins.
+        fn rebuild(w: *Self) !void {
+            w.stats.rebuilds += 1;
+            try w.newHistory();
+        }
+
+        fn header(kind: api.Kind, session: u64, number: u64, body: []const u8) api.Header {
+            return .{
+                .version = api.version,
+                .kind = kind,
+                .body_size = @intCast(body.len),
+                .body_crc = api.crc32c(body),
+                .session = session,
+                .number = number,
+            };
+        }
+
+        fn register(w: *Self, ci: ?usize) !void {
+            const raw: input.Raw = .{ .frame = .{ .origin = .host, .header = header(.register, 0, 0, ""), .body = "" } };
+            const fed = try w.feed(&raw);
+            switch (fed) {
+                .refused => w.fail(.refused_input_never_reaches_the_core, "a register was refused"),
+                .lost => {},
+                .applied => |a| {
+                    if (a.out.first_event != 0) {
+                        var seq = a.out.first_event;
+                        while (seq <= a.out.last_event) : (seq += 1) {
+                            const record = w.state.ring.get(seq) orelse continue;
+                            switch (record.event) {
+                                .session_evicted => w.stats.evictions_seen += 1,
+                                else => {},
+                            }
+                        }
+                    }
+                    if (a.reply_lost or w.chance(5)) {
+                        w.stats.replies_lost += 1;
+                        return;
+                    }
+                    const i = ci orelse return;
+                    const cl = &w.clients[i];
+                    switch (a.out.answer.?) {
+                        .registered => |id| {
+                            cl.session = id;
+                            cl.session_history = ids.raw(w.state.history);
+                            cl.next_number = 1;
+                            cl.carried_out = 0;
+                            cl.pending = null;
+                        },
+                        .reply => w.fail(.refused_input_never_reaches_the_core, "a register got a reply"),
+                    }
+                },
+            }
+        }
+
+        fn registerBurst(w: *Self) !void {
+            const n = w.random().uintLessThan(usize, core.limits.sessions);
+            for (0..n) |_| try w.register(null);
+        }
+
+        /// Whether the client holds a session of the current history.
+        fn ready(w: *Self, ci: usize) bool {
+            const cl = &w.clients[ci];
+            return cl.session != null and cl.session_history == ids.raw(w.state.history);
+        }
+
+        fn newCall(w: *Self, ci: usize) !void {
+            if (!w.ready(ci)) return w.register(ci);
+            const cl = &w.clients[ci];
+            if (cl.pending != null) return w.retry(ci);
+            const p = cl.pending_store;
+            p.number = cl.next_number;
+            p.len = try w.makeCall(&p.bytes);
+            cl.pending = p;
+            try w.send(ci, p.number, p.body());
+        }
+
+        fn retry(w: *Self, ci: usize) !void {
+            if (!w.ready(ci)) return;
+            const p = w.clients[ci].pending orelse return;
+            try w.send(ci, p.number, p.body());
+        }
+
+        fn retryOther(w: *Self, ci: usize) !void {
+            if (!w.ready(ci)) return;
+            const p = w.clients[ci].pending orelse return;
+            var other: [body_max]u8 = undefined;
+            const len = try w.makeCall(&other);
+            if (std.mem.eql(u8, &try contentOf(other[0..len]), &try contentOf(p.body()))) return;
+            if (p.number > w.clients[ci].carried_out) {
+                // Not carried out yet: the caller may still change its mind.
+                @memcpy(p.bytes[0..len], other[0..len]);
+                p.len = len;
+            }
+            try w.send(ci, p.number, other[0..len]);
+        }
+
+        fn staleNumber(w: *Self, ci: usize) !void {
+            if (!w.ready(ci)) return;
+            const cl = &w.clients[ci];
+            if (cl.next_number < 3) return;
+            const number = 1 + w.random().uintLessThan(u64, cl.next_number - 2);
+            var body: [body_max]u8 = undefined;
+            const len = try w.makeCall(&body);
+            try w.send(ci, number, body[0..len]);
+        }
+
+        fn callKey(w: *Self, ci: usize, number: u64) CallKey {
+            return .{
+                .history = ids.raw(w.state.history),
+                .session = ids.raw(w.clients[ci].session.?),
+                .number = number,
+            };
+        }
+
+        fn send(w: *Self, ci: usize, number: u64, body: []const u8) !void {
+            const cl = &w.clients[ci];
+            const session = cl.session.?;
+            const key = w.callKey(ci, number);
+            const body_hash = try contentOf(body);
+            const held = w.sessionHeld(session);
+            const known = if (held and number == cl.carried_out) w.replies.get(key) else null;
+            const too_low = held and number < cl.carried_out;
+            const watched = known != null or too_low;
+            const before_digest = if (watched) w.stateDigest() else undefined;
+            const before_event = w.state.ring.last;
+
+            const raw: input.Raw = .{ .frame = .{ .origin = .host, .header = header(.request, ids.raw(session), number, body), .body = body } };
+            const fed = try w.feed(&raw);
+            const a = switch (fed) {
+                .refused => {
+                    w.fail(.refused_input_never_reaches_the_core, "a valid call was refused by validation");
+                    return;
+                },
+                .lost => return,
+                .applied => |a| a,
+            };
+            const reply = a.out.answer.?.reply;
+
+            if (known) |first| {
+                const same = std.mem.eql(u8, &first.body_hash, &body_hash);
+                if (same) {
+                    w.stats.repeats_checked += 1;
+                    if (!std.meta.eql(reply, first.reply)) return w.fail(.repeated_call_does_nothing_twice, "a repeat got another reply");
+                } else {
+                    w.stats.content_differs_checked += 1;
+                    if (!std.meta.eql(reply, api.Reply{ .refused = .content_differs })) {
+                        return w.fail(.repeated_call_does_nothing_twice, "a repeat with other content was not refused");
+                    }
+                }
+                w.expectUnchanged(&a.out, before_digest, before_event);
+                if (w.violation != null) return;
+            } else if (too_low) {
+                w.stats.number_too_low_checked += 1;
+                if (!std.meta.eql(reply, api.Reply{ .refused = .number_too_low })) {
+                    return w.fail(.repeated_call_does_nothing_twice, "an old number was not refused");
+                }
+                w.expectUnchanged(&a.out, before_digest, before_event);
+                if (w.violation != null) return;
+            } else if (a.out.changed) {
+                try w.replies.put(w.gpa, key, .{ .reply = reply, .body_hash = body_hash });
+                cl.carried_out = number;
+            }
+
+            if (a.reply_lost or w.chance(10)) {
+                w.stats.replies_lost += 1;
+                return;
+            }
+            // The reply reaches the client.
+            const consumed = a.out.changed or (known != null and std.mem.eql(u8, &known.?.body_hash, &body_hash));
+            const is_pending = if (cl.pending) |p| p.number == number else false;
+            if (consumed and is_pending) {
+                cl.pending = null;
+                cl.next_number = number + 1;
+            }
+            switch (reply) {
+                .refused => |code| switch (code) {
+                    .session_evicted => {
+                        cl.session = null;
+                        cl.pending = null;
+                    },
+                    else => {},
+                },
+                .accepted => {},
+            }
+        }
+
+        /// What makes two calls the same: their bytes, but for a secret's value, which never
+        /// enters the core and so cannot tell two calls apart there.
+        fn contentOf(body: []const u8) ![32]u8 {
+            var call: api.Call = undefined;
+            try api.decodeAll(api.Call, body, &call);
+            switch (call) {
+                .secrets => |*c| switch (c.*) {
+                    .add => |*a| a.value = .{},
+                    else => {},
+                },
+                else => {},
+            }
+            var buf: [body_max]u8 = undefined;
+            var hash: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(try api.encodeToBuffer(api.Call, &call, &buf), &hash, .{});
+            return hash;
+        }
+
+        fn sessionHeld(w: *Self, session: ids.SessionId) bool {
+            for (w.state.sessions.constSlice()) |*s| {
+                if (s.id == session) return true;
+            }
+            return false;
+        }
+
+        fn expectUnchanged(w: *Self, out: *const core.Outputs, before_digest: [32]u8, before_event: u64) void {
+            if (out.changed or out.effects.len != 0 or w.state.ring.last != before_event) {
+                return w.fail(.repeated_call_does_nothing_twice, "a repeat put out events or effects");
+            }
+            if (!std.mem.eql(u8, &before_digest, &w.stateDigest())) {
+                return w.fail(.repeated_call_does_nothing_twice, "a repeat changed the state");
+            }
+        }
+
+        // -------------------------------------------------------------------------------------
+        // Calls
+        // -------------------------------------------------------------------------------------
+
+        const host_pool = [_][]const u8{ "api.github.com", "pypi.org", "registry.npmjs.org", "8.8.8.8", "api.anthropic.com", "crates.io" };
+        const env_pool = [_][]const u8{ "GITHUB_TOKEN", "NPM_TOKEN", "API_KEY" };
+        const port_pool = [_]u16{ 3000, 8080, 8085, 5173 };
+
+        fn pickComputer(w: *Self) ids.ComputerId {
+            const list = w.state.computers.constSlice();
+            if (list.len == 0 or w.chance(10)) return ids.make(ids.ComputerId, 1 + w.random().uintLessThan(u64, 40));
+            return list[w.random().uintLessThan(usize, list.len)].id;
+        }
+
+        fn pickSecret(w: *Self) ids.SecretId {
+            const list = w.state.secrets.constSlice();
+            if (list.len == 0 or w.chance(10)) return ids.make(ids.SecretId, 1 + w.random().uintLessThan(u64, 20));
+            return list[w.random().uintLessThan(usize, list.len)].id;
+        }
+
+        fn pickLink(w: *Self) ids.LinkId {
+            const list = w.state.links.constSlice();
+            if (list.len == 0 or w.chance(10)) return ids.make(ids.LinkId, 1 + w.random().uintLessThan(u64, 20));
+            return list[w.random().uintLessThan(usize, list.len)].id;
+        }
+
+        fn pickPort(w: *Self) ids.PortId {
+            const list = w.state.ports.constSlice();
+            if (list.len == 0 or w.chance(10)) return ids.make(ids.PortId, 1 + w.random().uintLessThan(u64, 20));
+            return list[w.random().uintLessThan(usize, list.len)].id;
+        }
+
+        fn pickHost(w: *Self) !api.Host {
+            return api.Host.init(host_pool[w.random().uintLessThan(usize, host_pool.len)]);
+        }
+
+        fn pickCheckpoint(w: *Self) ids.CheckpointId {
+            return ids.make(ids.CheckpointId, 1 + w.random().uintLessThan(u64, w.state.next.checkpoint + 1));
+        }
+
+        fn makeCall(w: *Self, buf: *[body_max]u8) !usize {
+            const call = try w.randomCall();
+            return (try api.encodeToBuffer(api.Call, &call, buf)).len;
+        }
+
+        fn randomCall(w: *Self) !api.Call {
+            const computer = w.pickComputer();
+            var name_buf: [16]u8 = undefined;
+            return switch (w.random().uintLessThan(u8, 20)) {
+                0 => .{ .computers = .{ .setup = .{ .name = try api.Name.init("main"), .network_mode = .limited } } },
+                1 => .{ .computers = .{ .start = .{ .computer = computer } } },
+                2 => .{ .computers = .{ .stop = .{ .computer = computer } } },
+                3 => .{ .computers = .{ .pause = .{ .computer = computer } } },
+                4 => .{ .computers = .{ .@"resume" = .{ .computer = computer } } },
+                5 => .{ .computers = .{ .drop = .{ .computer = computer } } },
+                6 => .{ .network = .{ .set_mode = .{ .computer = computer, .mode = w.random().enumValue(api.NetworkMode) } } },
+                7 => .{ .network = .{ .allow_host = .{ .computer = computer, .host = try w.pickHost() } } },
+                8 => .{ .network = .{ .revoke_host = .{ .computer = computer, .host = try w.pickHost() } } },
+                9 => blk: {
+                    var hosts: api.SecretHosts = .{};
+                    try hosts.append(try w.pickHost());
+                    var value_buf: [24]u8 = undefined;
+                    const value = try std.fmt.bufPrint(&value_buf, "value-{d}", .{w.random().int(u32)});
+                    var secret_name: [8]u8 = undefined;
+                    break :blk .{ .secrets = .{ .add = .{
+                        .name = try api.SecretName.init(try std.fmt.bufPrint(&secret_name, "s{d}", .{w.random().uintLessThan(u8, 6)})),
+                        .allowed_hosts = hosts,
+                        .value = try api.SecretValue.init(value),
+                    } } };
+                },
+                10 => .{ .secrets = .{ .attach = .{
+                    .secret = w.pickSecret(),
+                    .computer = computer,
+                    .env_var = try api.EnvVar.init(env_pool[w.random().uintLessThan(usize, env_pool.len)]),
+                } } },
+                11 => .{ .secrets = .{ .detach = .{ .secret = w.pickSecret(), .computer = computer } } },
+                12 => .{ .secrets = .{ .delete = .{ .secret = w.pickSecret() } } },
+                13 => .{ .checkpoints = .{ .create = .{ .computer = computer, .label = null } } },
+                14 => .{ .checkpoints = .{ .restore = .{ .computer = computer, .checkpoint = w.pickCheckpoint() } } },
+                15 => .{ .checkpoints = .{ .fork = .{
+                    .computer = computer,
+                    .checkpoint = w.pickCheckpoint(),
+                    .name = try api.Name.init(try std.fmt.bufPrint(&name_buf, "fork-{d}", .{w.random().uintLessThan(u8, 50)})),
+                } } },
+                16 => .{ .links = .{ .approve = .{ .link = w.pickLink() } } },
+                17 => .{ .links = .{ .deny = .{ .link = w.pickLink() } } },
+                18 => .{ .ports = .{ .open = .{
+                    .computer = computer,
+                    .guest_port = port_pool[w.random().uintLessThan(usize, port_pool.len)],
+                    .kind = if (w.chance(85)) .oneshot_callback else .forward,
+                } } },
+                else => .{ .ports = .{ .close = .{ .port = w.pickPort() } } },
+            };
+        }
+
+        // -------------------------------------------------------------------------------------
+        // Drivers, observations and the clock
+        // -------------------------------------------------------------------------------------
+
+        fn driverResult(w: *Self) !void {
+            if (w.driver.items.len == 0) return;
+            const row = w.driver.swapRemove(w.random().uintLessThan(usize, w.driver.items.len));
+            const result: core.effects.DriverResult = .{
+                .effect = row.id,
+                .op = row.op,
+                .outcome = if (w.chance(85)) .ok else .{ .failed = w.random().enumValue(core.effects.DriverFailure) },
+            };
+            const raw: input.Raw = .{ .driver = result };
+            switch (try w.feed(&raw)) {
+                .refused => w.fail(.refused_input_never_reaches_the_core, "a driver result was refused"),
+                .lost => {},
+                .applied => {
+                    if (w.delivered.items.len >= 64) _ = w.delivered.orderedRemove(0);
+                    try w.delivered.append(w.gpa, result);
+                },
+            }
+        }
+
+        /// A driver sends a result again. Unless its effect is still under way (its first send was
+        /// lost in a stop), it changes nothing.
+        fn driverRepeat(w: *Self) !void {
+            if (w.delivered.items.len == 0) return;
+            const result = w.delivered.items[w.random().uintLessThan(usize, w.delivered.items.len)];
+            for (w.state.effects.constSlice()) |*row| {
+                if (row.id == result.effect) return;
+            }
+            const before_digest = w.stateDigest();
+            const before_event = w.state.ring.last;
+            const raw: input.Raw = .{ .driver = result };
+            switch (try w.feed(&raw)) {
+                .refused => w.fail(.refused_input_never_reaches_the_core, "a driver result was refused"),
+                .lost => {},
+                .applied => |a| {
+                    w.stats.driver_repeats_checked += 1;
+                    w.expectUnchanged(&a.out, before_digest, before_event);
+                },
+            }
+        }
+
+        fn observe(w: *Self) !void {
+            const raw: input.Raw = if (w.chance(70)) .{ .observation = .{ .link_requested = .{
+                .computer = w.pickComputer(),
+                .url = try api.Url.init("https://accounts.example.com/o/oauth2/auth?redirect_uri=http://127.0.0.1:8085/"),
+                .callback_port = if (w.chance(60)) port_pool[w.random().uintLessThan(usize, port_pool.len)] else null,
+            } } } else .{ .observation = .{ .port_finished = .{ .port = w.pickPort() } } };
+            switch (try w.feed(&raw)) {
+                .refused => w.fail(.refused_input_never_reaches_the_core, "an observation was refused"),
+                .lost, .applied => {},
+            }
+        }
+
+        fn tick(w: *Self) !void {
+            w.awake += w.random().uintLessThan(u64, 240 * std.time.ns_per_s);
+            const raw: input.Raw = .{ .clock = .{ .awake_ns = w.awake } };
+            switch (try w.feed(&raw)) {
+                .refused => w.fail(.refused_input_never_reaches_the_core, "a clock input was refused"),
+                .lost, .applied => {},
+            }
+        }
+
+        /// A malformed input, which validation must refuse before the core sees it.
+        fn refusedInput(w: *Self) !void {
+            var buf: [body_max]u8 = undefined;
+            const len = try w.makeCall(&buf);
+            var raw: input.Raw = undefined;
+            switch (w.random().uintLessThan(u8, 6)) {
+                0 => {
+                    buf[len] = 0;
+                    raw = .{ .frame = .{ .origin = .host, .header = header(.request, 1, 1, buf[0 .. len + 1]), .body = buf[0 .. len + 1] } };
+                },
+                1 => {
+                    buf[0] = 0xee;
+                    raw = .{ .frame = .{ .origin = .host, .header = header(.request, 1, 1, buf[0..len]), .body = buf[0..len] } };
+                },
+                2 => {
+                    var h = header(.request, 1, 1, buf[0..len]);
+                    h.body_crc +%= 1;
+                    raw = .{ .frame = .{ .origin = .host, .header = h, .body = buf[0..len] } };
+                },
+                3 => {
+                    const bad: api.Call = .{ .network = .{ .allow_host = .{ .computer = w.pickComputer(), .host = try api.Host.init("192.168.1.10") } } };
+                    const bytes = try api.encodeToBuffer(api.Call, &bad, &buf);
+                    raw = .{ .frame = .{ .origin = .host, .header = header(.request, 1, 1, bytes), .body = bytes } };
+                },
+                4 => raw = .{ .driver = .{ .effect = ids.make(ids.EffectId, 0), .op = ids.make(ids.OperationId, 1), .outcome = .ok } },
+                else => raw = .{ .observation = .{ .link_requested = .{
+                    .computer = w.pickComputer(),
+                    .url = try api.Url.init("file:///etc/passwd"),
+                    .callback_port = null,
+                } } },
+            }
+            const before = w.stateDigest();
+            if (input.validate(&raw)) |_| {
+                w.fail(.refused_input_never_reaches_the_core, "validation let a malformed input through");
+            } else |_| {
+                w.stats.refused_inputs += 1;
+                if (!std.mem.eql(u8, &before, &w.stateDigest())) {
+                    w.fail(.refused_input_never_reaches_the_core, "a refused input changed the state");
+                }
+            }
+        }
+
+        // -------------------------------------------------------------------------------------
+        // Clients following the engine
+        // -------------------------------------------------------------------------------------
+
+        fn follow(w: *Self, ci: usize, woken: bool) !void {
+            const cl = &w.clients[ci];
+            if (!cl.connected and !woken) return;
+            if (cl.sleepy and !woken) return;
+            w.stats.follows += 1;
+            if (!cl.has_view) {
+                cl.view.fill(w.state);
+                cl.has_view = true;
+                return;
+            }
+            const behind = ids.raw(cl.view.seq) + 1 < w.state.ring.oldest();
+            const other_history = cl.view.history != w.state.history;
+            switch (core.events.read(planted, &w.state.ring, w.state.history, cl.view.history, cl.view.seq, w.batch)) {
+                .resync => {
+                    w.stats.resyncs += 1;
+                    if (other_history) {
+                        w.stats.history_resyncs += 1;
+                    } else if (behind) {
+                        w.stats.ring_wrap_resyncs += 1;
+                    }
+                    cl.view.fill(w.state);
+                },
+                .events => for (w.batch.constSlice()) |*record| {
+                    cl.view.apply(record) catch |err| {
+                        w.fail(.app_shows_only_real_states, @errorName(err));
+                        return;
+                    };
+                },
+            }
+        }
+
+        fn checkClients(w: *Self) !void {
+            for (w.clients) |*cl| {
+                if (!cl.has_view) continue;
+                const key: Key = .{ .history = ids.raw(cl.view.history), .seq = ids.raw(cl.view.seq) };
+                const real = w.digests.get(key) orelse {
+                    w.fail(.app_shows_only_real_states, "a client holds a state at a number the engine never had");
+                    return;
+                };
+                if (!std.mem.eql(u8, &real, &core.projection.digest(cl.view))) {
+                    w.fail(.app_shows_only_real_states, "a client's state differs from the engine's at the same number");
+                    return;
+                }
+            }
+        }
+    };
+}
+
+// ---------------------------------------------------------------------------------------------
+// The command
+// ---------------------------------------------------------------------------------------------
+
+pub fn main(init: std.process.Init) !void {
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len != 4) {
+        std.debug.print("usage: sim <first seed> <seeds> <steps>\n", .{});
+        std.process.exit(2);
+    }
+    const first = try std.fmt.parseInt(u64, args[1], 10);
+    const count = try std.fmt.parseInt(u64, args[2], 10);
+    const steps = try std.fmt.parseInt(u64, args[3], 10);
+    var total: Stats = .{};
+    var seed = first;
+    while (seed < first + count) : (seed += 1) {
+        const result = try run(.none, init.gpa, .{ .seed = seed, .steps = steps });
+        if (result.violation) |v| {
+            std.debug.print("seed {d}, step {d}: {s}: {s}\n", .{ v.seed, v.step, @tagName(v.property), v.detail });
+            std.process.exit(1);
+        }
+        add(&total, &result.stats);
+    }
+    std.debug.print("sim: seeds {d} to {d}, {d} steps each: every property held\n", .{ first, first + count - 1, steps });
+    inline for (@typeInfo(Stats).@"struct".field_names) |name| std.debug.print("  {s}: {d}\n", .{ name, @field(total, name) });
+}
+
+fn add(total: *Stats, more: *const Stats) void {
+    inline for (@typeInfo(Stats).@"struct".field_names) |name| @field(total, name) += @field(more, name);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------------------------
+
+const testing = std.testing;
+
+test "fixed seeds: every property holds, and every case the checks look for happens" {
+    var total: Stats = .{};
+    for (1..7) |seed| {
+        const result = try run(.none, testing.allocator, .{ .seed = seed, .steps = 6000 });
+        if (result.violation) |v| {
+            std.debug.print("seed {d}, step {d}: {s}: {s}\n", .{ v.seed, v.step, @tagName(v.property), v.detail });
+            return error.TestUnexpectedResult;
+        }
+        add(&total, &result.stats);
+    }
+    // A check that never meets its case checks nothing.
+    try testing.expect(total.repeats_checked > 0);
+    try testing.expect(total.content_differs_checked > 0);
+    try testing.expect(total.number_too_low_checked > 0);
+    try testing.expect(total.driver_repeats_checked > 0);
+    try testing.expect(total.ring_wrap_resyncs > 0);
+    try testing.expect(total.history_resyncs > 0);
+    try testing.expect(total.crashes > 0);
+    try testing.expect(total.torn_tails > 0);
+    try testing.expect(total.evictions_seen > 0);
+    try testing.expect(total.refused_inputs > 0);
+}
+
+/// Runs seeds until one shows a violation, which must be of `property`.
+fn catches(comptime planted: Planted, property: Property) !void {
+    for (1..41) |seed| {
+        const result = try run(planted, testing.allocator, .{ .seed = seed, .steps = 8000 });
+        if (result.violation) |v| {
+            if (v.property == property) return;
+            std.debug.print("planted {s}: caught as {s}: {s}\n", .{ @tagName(planted), @tagName(v.property), v.detail });
+            return error.TestUnexpectedResult;
+        }
+    }
+    std.debug.print("planted {s}: not caught\n", .{@tagName(planted)});
+    return error.TestUnexpectedResult;
+}
+
+test "planted: a repeat that runs again is caught" {
+    try catches(.repeat_runs_again, .repeated_call_does_nothing_twice);
+}
+
+test "planted: a repeat with other content that is not refused is caught" {
+    try catches(.content_differs_ignored, .repeated_call_does_nothing_twice);
+}
+
+test "planted: a ring that skips its number check is caught" {
+    try catches(.ring_skips_seq_check, .app_shows_only_real_states);
+}
+
+test "planted: a read that ignores the history is caught" {
+    try catches(.history_not_checked, .app_shows_only_real_states);
+}
+
+test "planted: a replay that leaves out a slot is caught" {
+    try catches(.replay_drops_last_slot, .restart_rebuilds_the_same_state);
+}

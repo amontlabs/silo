@@ -5,11 +5,11 @@
 
 const std = @import("std");
 const api = @import("../protocol/api.zig");
-const ids = @import("ids.zig");
 const checked = @import("checked.zig");
 const state_mod = @import("state.zig");
 const sessions = @import("sessions.zig");
 
+pub const ids = @import("ids.zig");
 pub const limits = @import("limits.zig");
 pub const input = @import("input.zig");
 pub const events = @import("events.zig");
@@ -27,6 +27,35 @@ pub const Effect = effects.Effect;
 /// The engine has to stop: a counter of ids or event numbers would overflow. The state is not to
 /// be used after this; the engine stops and starts again from its log.
 pub const Error = error{CountersExhausted};
+
+/// Whether `T` holds a `Needle` anywhere in its fields.
+fn holds(comptime T: type, comptime Needle: type) bool {
+    @setEvalBranchQuota(1_000_000);
+    if (T == Needle) return true;
+    return switch (@typeInfo(T)) {
+        .@"struct" => |s| for (s.field_types) |F| {
+            if (holds(F, Needle)) break true;
+        } else false,
+        .@"union" => |u| for (u.field_types) |F| {
+            if (holds(F, Needle)) break true;
+        } else false,
+        .optional => |o| holds(o.child, Needle),
+        .array => |a| holds(a.child, Needle),
+        .void, .bool, .int, .@"enum" => false,
+        .type, .noreturn, .float, .pointer, .comptime_float, .comptime_int, .undefined, .null => true,
+        .error_union, .error_set, .@"fn", .@"opaque", .frame, .@"anyframe", .vector => true,
+        .enum_literal, .spirv => true,
+    };
+}
+
+comptime {
+    // A secret's value never enters the core: no input, state, event or effect can hold one
+    // (`mvp-api`). Pointers are refused too, so nothing can point at one.
+    for ([_]type{ Input, State, api.Event, Effect, api.Reply }) |T| {
+        if (holds(T, api.SecretValue)) @compileError("a secret's value could enter the core through " ++ @typeName(T));
+        if (holds(T, api.SecretAdd)) @compileError("a secret's value could enter the core through " ++ @typeName(T));
+    }
+}
 
 pub const Answer = union(enum) {
     registered: ids.SessionId,
@@ -109,8 +138,11 @@ fn accept(accepted: api.Accepted) api.Reply {
 fn register(ctx: *Ctx, r: input.Register) Error!void {
     switch (r.origin) {
         .host => {},
-        // A computer has no session in MVP; nothing changes.
-        .computer => return,
+        // A computer has no session in MVP; it is refused and nothing changes.
+        .computer => {
+            ctx.out.answer = .{ .reply = refuse(.not_allowed) };
+            return;
+        },
     }
     const state = ctx.state;
     if (state.sessions.isFull()) {
