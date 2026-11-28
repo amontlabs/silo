@@ -2,47 +2,52 @@
 
 ## The choice
 
-An agent's part, 22 November 2026. Main and two forks are running. The part of Silo that runs one of
-the forks hits a bug and crashes.
+An agent's part, 28 November 2026 (revised from 22 November 2026). Main and two forks are running.
+The part of Silo that runs one of the forks hits a bug and crashes.
 
 The options:
 
-- Separate programs (recommended). The engine is one program, each computer has a small program of
-  its own that runs it and holds its boundary, and another program keeps the record. Only that fork
-  stops. Main, the other fork, the engine and the record carry on, and a computer's secrets sit only
-  in its own program. It costs memory and processor for one more program per computer, not measured
-  yet. It also costs more pieces that can fail one by one: when the program that keeps the record
-  stops, the record gets a gap and precautions stop until it is back. Rules still apply. If it
-  stays away long, a request that needs a new decision waits (`enforcing-and-recording`).
-- One program for everything. Less memory, and fewer pieces to start and to watch. It costs every
-  computer at once on any crash, and one place that holds every computer's secrets.
+- Engine (with the recorder module inside it) plus one helper per computer (recommended). The
+  engine is one program holding the core, client server and an isolated recorder module/writer with
+  the append-only segment and hash-chain format. Each computer has its own helper process holding
+  the virtual machine, its boundary and its secrets. Only that fork stops on a helper crash; main,
+  the other fork and the engine carry on, and a computer's secrets sit only in its own helper. If
+  the engine restarts, helpers keep running. It avoids a second daemon, second socket protocol and
+  cross-process acknowledgement handshake in MVP while keeping the recorder's module boundary clean
+  enough to split later (`recorder-process`) if classifiers and precautions need it.
+- Separate engine, separate recorder daemon, and one helper per computer. Adds crash isolation
+  between the engine and the recorder from day one. It costs a second `launchd` job, a second Unix
+  socket protocol (`recorder.sock`), cross-process startup checks and ring backpressure in MVP
+  before classifiers or precautions exist.
+- One program for everything. Less memory and fewer processes. It costs every computer at once on
+  any crash and puts every computer's secrets in one process.
 
-Recommended: separate programs. An agent is treated as hostile, so the program that faces it should
-hold one computer and nothing more. The entry also sets the words for two of these programs.
+Recommended: engine (with in-process recorder module) plus one helper per computer. An agent is
+treated as hostile, so the process facing a computer holds only that one computer and its secrets,
+while keeping MVP free of unnecessary daemon-to-daemon plumbing.
 
 ## Notes
 
 | Process | What it holds | If it stops |
 |---|---|---|
-| **Engine** (core and server) | State and decisions | Running computers keep running under the rules they had. Changes wait. A hold still ends at its limit, which the helper keeps. |
-| **Helper**, one per computer | The virtual machine and its boundary: the network stack with rules, secrets and reading; the disk; the screen | That computer stops. Nothing else does. |
-| **Recorder** | The record, the built-in classifiers, the precautions | Facts and reports wait, then gaps. Rules still apply until the room kept for their decisions is full, then a request that needs a new decision waits. Opinions and precautions stop, and so do their alerts. A request that waits for a synchronous precaution still ends its wait at the helper's limit. |
-| **App**, command | Views | Nothing stops. |
-| **Extension's computer** | Its own work | Its answers and alerts stop. |
-| **Probe**, inside each computer | Nothing Silo relies on | Reports stop, and the recorder writes that the probe fell silent. Facts and rules are not affected. |
+| **Engine** (core, server, and recorder module in MVP) | State, decisions and the append-only record writer | Running computers keep running in their helpers under their current network mode and secrets. Changes wait until `launchd` restarts the engine. |
+| **Helper**, one per computer | The virtual machine and its boundary: the network stack, plain secret placeholders, TLS termination, disk and one-shot callbacks | That computer stops. Nothing else does. |
+| **App**, command | Views and CLI over the shared client API | Nothing stops. |
+| **Extension's computer** (after MVP) | Its own work | Its answers and alerts stop. |
+| **Probe**, inside each computer (after MVP) | Nothing Silo relies on | Reports stop, and the recorder writes that the probe fell silent. Facts are not affected. |
 
-- When the record cannot be written for long, what happens to a request is not decided here. The
-  question is put to polarzero in `enforcing-and-recording`, under "The choice".
-- That the recorder is its own process is put forward in `recorder-process`, and that the boundary
-  lives in the helper in `which-process-holds-the-boundary`. Both need this decision and say what
-  the table assumes.
+- Whether the recorder is split into its own process later is left to `recorder-process` in
+  `after-mvp`, and that the boundary lives in the helper is in `which-process-holds-the-boundary`.
 
 ## The network stack as a process (25 November 2026)
 
-An agent's part, from `research/2026-11-25-network-link-restart/`. The table puts the network stack
-in the helper. With gvproxy as the stack, it is a process of its own, one per computer, started by
-the helper. Measured on Linux: when it stops, the helper starts it again and its computer keeps
-running with its network paused for about 0.1 s beyond the restart, as long as the helper, not the
-stack, holds the computer's end of the link. Connections open at that moment are lost. Suggested for
-the table: the stack is the helper's child; if it stops, the helper starts it again, the computer's
-open connections end, and nothing else stops.
+An agent's part, from `research/2026-11-25-network-link-restart/`. With gvproxy as the stack, it is
+a child process of the helper, one per computer. Measured on Linux: when it stops, the helper starts
+it again and its computer keeps running with its network paused for about 0.1 s beyond the restart,
+as long as the helper, not the stack, holds the computer's end of the link. Connections open at that
+moment are lost, and nothing else stops.
+
+## polarzero's words, 28 November 2026
+
+polarzero agreed to keep the recorder as an isolated module inside the engine for MVP instead of
+running a separate recorder daemon.

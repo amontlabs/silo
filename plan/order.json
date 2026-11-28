@@ -205,7 +205,6 @@
       "entries": [
         "mvp-scope",
         "mvp-api",
-        "one-sentence",
         "engine-shape",
         "tigerstyle-by-place",
         "processes",
@@ -697,7 +696,8 @@
         "terms-on-changing-a-reply",
         "what-to-say",
         "presenting-it",
-        "objections"
+        "objections",
+        "one-sentence"
       ]
     },
     {
