@@ -457,12 +457,12 @@ test "reads, bad hosts, bad numbers and versions are refused" {
     const read: api.Call = .{ .computers = .list };
     try testing.expectError(error.InvalidInput, validate(&try frameOf(.request, 1, 1, try api.encodeToBuffer(api.Call, &read, &buf))));
 
-    const bad_host: api.Call = .{ .network = .{ .allow_host = .{ .computer = @fromBackingInt(@intCast(1)), .host = try api.Host.init("127.0.0.1") } } };
+    const bad_host: api.Call = .{ .network = .{ .allow_host = .{ .computer = ids.make(ids.ComputerId, 1), .host = try api.Host.init("127.0.0.1") } } };
     const bad_host_bytes = try api.encodeToBuffer(api.Call, &bad_host, &buf);
     try testing.expectError(error.InvalidHost, validate(&try frameOf(.request, 1, 1, bad_host_bytes)));
     try testing.expectEqual(api.ErrorCode.invalid_host, refusal(error.InvalidHost));
 
-    const start: api.Call = .{ .computers = .{ .start = .{ .computer = @fromBackingInt(@intCast(1)) } } };
+    const start: api.Call = .{ .computers = .{ .start = .{ .computer = ids.make(ids.ComputerId, 1) } } };
     const start_bytes = try api.encodeToBuffer(api.Call, &start, &buf);
     try testing.expectError(error.InvalidInput, validate(&try frameOf(.request, 1, 0, start_bytes)));
     try testing.expectError(error.InvalidInput, validate(&try frameOf(.request, 0, 1, start_bytes)));

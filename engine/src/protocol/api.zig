@@ -913,7 +913,7 @@ test "CRC-32C is the Castagnoli checksum" {
 
 test "a call round-trips and unknown tags and trailing bytes are refused" {
     const call: Call = .{ .network = .{ .allow_host = .{
-        .computer = @fromBackingInt(@intCast(3)),
+        .computer = ids.make(ComputerId, 3),
         .host = try Host.init("api.example.com"),
     } } };
     var buf: [512]u8 = undefined;
@@ -946,8 +946,8 @@ test "text longer than its bound is refused when read" {
 test "every call has a kind" {
     const read: Call = .{ .computers = .list };
     try testing.expectEqual(CallKind.read, callKind(&read));
-    const stream: Call = .{ .engine = .{ .follow = .{ .history = @fromBackingInt(@intCast(1)), .after = @fromBackingInt(@intCast(0)) } } };
+    const stream: Call = .{ .engine = .{ .follow = .{ .history = ids.make(HistoryId, 1), .after = ids.make(EventSeq, 0) } } };
     try testing.expectEqual(CallKind.stream, callKind(&stream));
-    const mutating: Call = .{ .ports = .{ .close = .{ .port = @fromBackingInt(@intCast(1)) } } };
+    const mutating: Call = .{ .ports = .{ .close = .{ .port = ids.make(PortId, 1) } } };
     try testing.expectEqual(CallKind.mutating, callKind(&mutating));
 }

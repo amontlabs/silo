@@ -24,5 +24,5 @@ pub fn raw(id: anytype) @typeInfo(@TypeOf(id)).@"enum".tag_type {
 }
 
 pub fn make(comptime Id: type, value: @typeInfo(Id).@"enum".tag_type) Id {
-    return @fromBackingInt(@intCast(value));
+    return @fromBackingInt(value);
 }

@@ -862,7 +862,7 @@ const Harness = struct {
     }
 
     fn register(h: *Harness) !ids.SessionId {
-        try h.run(.{ .frame = .{ .origin = .host, .header = header(.register, 0, 0, ""), .body = "" } });
+        try h.run(.{ .frame = .{ .origin = .host, .header = try header(.register, 0, 0, ""), .body = "" } });
         return switch (h.out.answer.?) {
             .registered => |id| id,
             .reply => error.TestUnexpectedResult,
@@ -871,7 +871,7 @@ const Harness = struct {
 
     fn call(h: *Harness, session: ids.SessionId, number: u64, c: api.Call) !api.Reply {
         const body = try api.encodeToBuffer(api.Call, &c, &h.buf);
-        try h.run(.{ .frame = .{ .origin = .host, .header = header(.request, ids.raw(session), number, body), .body = body } });
+        try h.run(.{ .frame = .{ .origin = .host, .header = try header(.request, ids.raw(session), number, body), .body = body } });
         return switch (h.out.answer.?) {
             .reply => |r| r,
             .registered => error.TestUnexpectedResult,
@@ -897,11 +897,11 @@ const Harness = struct {
     }
 };
 
-fn header(kind: api.Kind, session: u64, number: u64, body: []const u8) api.Header {
+fn header(kind: api.Kind, session: u64, number: u64, body: []const u8) checked.Overflow!api.Header {
     return .{
         .version = api.version,
         .kind = kind,
-        .body_size = checked.narrow(u32, body.len) catch 0,
+        .body_size = try checked.narrow(u32, body.len),
         .body_crc = api.crc32c(body),
         .session = session,
         .number = number,
@@ -965,7 +965,7 @@ test "a call runs once, its repeat changes nothing, and a client follows every c
 
     // A call from inside a computer is refused in MVP.
     const body = try api.encodeToBuffer(api.Call, &start, &h.buf);
-    try h.run(.{ .frame = .{ .origin = .computer, .header = header(.request, ids.raw(s), 4, body), .body = body } });
+    try h.run(.{ .frame = .{ .origin = .computer, .header = try header(.request, ids.raw(s), 4, body), .body = body } });
     try testing.expectEqual(api.Reply{ .refused = .not_allowed }, h.out.answer.?.reply);
 }
 
@@ -1038,13 +1038,13 @@ test "a saved state and its log replay to the same state, and a torn tail is dro
     };
     // Slot 0 holds the register; replay it from the raw input again.
     {
-        const raw: input.Raw = .{ .frame = .{ .origin = .host, .header = header(.register, 0, 0, ""), .body = "" } };
+        const raw: input.Raw = .{ .frame = .{ .origin = .host, .header = try header(.register, 0, 0, ""), .body = "" } };
         const in = try input.validate(&raw);
         written[0] = try codec.encodeSlot(.{ .input = 1, .save = 1, .history = h.state.history, .wall_ns = 0, .awake_ns = 0 }, &in.body, &slots[0]);
     }
     for (calls, 0..) |c, i| {
         const body = try api.encodeToBuffer(api.Call, &c, &h.buf);
-        const raw: input.Raw = .{ .frame = .{ .origin = .host, .header = header(.request, ids.raw(s), i + 1, body), .body = body } };
+        const raw: input.Raw = .{ .frame = .{ .origin = .host, .header = try header(.request, ids.raw(s), i + 1, body), .body = body } };
         const in = try input.validate(&raw);
         try apply(h.state, &in, &h.out);
         written[i + 1] = try codec.encodeSlot(.{ .input = h.state.last_input, .save = 1, .history = h.state.history, .wall_ns = 0, .awake_ns = 0 }, &in.body, &slots[i + 1]);
