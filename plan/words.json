@@ -117,7 +117,7 @@
   },
   {
     "word": "engine",
-    "means": "The core piece of Silo. The app, the command line and every tool only talk to it."
+    "means": "The program at the centre of Silo. The app, the command line and every tool only talk to it."
   },
   {
     "word": "extension",
@@ -158,5 +158,25 @@
   {
     "word": "mismatch",
     "means": "An opinion about a report: the facts disagree with it."
+  },
+  {
+    "word": "core",
+    "means": "The part of the engine that decides and touches nothing."
+  },
+  {
+    "word": "driver",
+    "means": "A part of Silo that does what an effect asks."
+  },
+  {
+    "word": "call",
+    "means": "What the app, the command or an agent sends to ask for a change."
+  },
+  {
+    "word": "event",
+    "means": "What the core puts out to say what happened."
+  },
+  {
+    "word": "effect",
+    "means": "What the core puts out to ask a driver to act."
   }
 ]
