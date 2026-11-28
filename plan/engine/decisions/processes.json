@@ -1,16 +1,9 @@
 {
   "asks": "Which processes make up Silo?",
   "answer": "The engine (which runs the core, the client server and the recorder module), one helper per computer (holding the virtual machine, its boundary and its network stack), the app and the command, and after MVP the computer of each extension and the probe inside each computer. When one of them stops, the others keep running: helpers outlive an engine restart, and only a helper takes its own computer down with it. Splitting the recorder into its own daemon process waits for after MVP (`recorder-process`) if classifiers and precautions need separate crash isolation.",
-  "sets": [
-    {
-      "in": "words",
-      "word": "recorder",
-      "means": "The part of Silo, outside the computer, that keeps the record."
-    },
-    {
-      "in": "words",
-      "word": "helper",
-      "means": "The process, one per computer, that holds the virtual machine and its boundary."
-    }
-  ]
+  "adds": [
+    "recorder",
+    "helper"
+  ],
+  "verdict": "take"
 }

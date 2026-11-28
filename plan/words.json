@@ -178,5 +178,13 @@
   {
     "word": "effect",
     "means": "What the core puts out to ask a driver to act."
+  },
+  {
+    "word": "recorder",
+    "means": "The part of Silo, outside the computer, that keeps the record."
+  },
+  {
+    "word": "helper",
+    "means": "The process, one per computer, that holds the virtual machine and its boundary."
   }
 ]
