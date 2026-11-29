@@ -2,6 +2,53 @@
 
 ## The choice
 
+An agent's part, 29 November 2026 (updating the earlier 22 November choice after a four-judge review).
+An agent runs a build with 8 jobs in a computer, then unpacks 50,000 small files, and edits
+`~/.gitconfig` mid-turn. Two trials on 21 November ruled out serving work folders from the host, and
+the 29 November review showed that comparing disks only at retained checkpoints couples file-fact
+freshness to checkpoint cadence unnecessarily.
+
+The options:
+
+- Stream committed disk transactions / compare-only marks from the block write hook, reconciled at
+  checkpoints (recommended). Silo already hooks every `virtio-blk` write in `libkrun` and reads
+  checksum-verified ext4 `jbd2` journals. Copying write payloads for journal extents only (~2 to 5%
+  of disk writes) lets a host thread emit file facts within seconds of each commit (and immediately
+  on `fsync`), keyed by `(inode, generation)` so renames are exact, with checkpoints kept purely for
+  going back and checking the stream. It costs extending the write hook before upstreaming, handling
+  record volume on rebuildable trees (`node_modules`, `target`), and a paired Apple Silicon
+  benchmark comparing live `jbd2` tapping against compare-only temporary disk marks.
+- Compare only at retained checkpoints. Simpler, but file facts lag minutes or a whole turn,
+  forcing checkpoint cadence to serve two conflicting jobs and freezing checkpoint-pair boundaries
+  into `old-records-stay-readable`.
+- Watch every file operation live through a host-served folder (`virtio-fs`). Every create, unlink
+  and rename pays a synchronous VM exit and host APFS call, even with tuned caches; builds ran 1.6
+  to 2.1 times slower and 50,000 small files 12.6 to 192 times slower, Docker `overlay2` cannot use
+  APFS `virtio-fs` as an upper layer, and root can work outside the served folder.
+
+Recommended: stream committed disk transactions from the block write hook (benchmarking live `jbd2`
+tapping directly against compare-only marks on Apple Silicon right away), keeping the record schema
+keyed by disk marks or commit ids from the first record written.
+
+## Four-judge review and polarzero's direction (29 November 2026)
+
+An agent's part, 29 November 2026. Four independent architecture reviews (Fable, Opus, GPT 6.2 Astra
+and Neon XHigh) evaluated `virtio-fs`, locked-down guest kernels, hypervisor VMI, alternative guest
+filesystems, compare-only temporary disk marks and live `jbd2` journal tapping:
+
+- Unanimous: keep file facts on the virtual block disk, drop `virtio-fs` for work folders, keep
+  guest-kernel telemetry as a `report` (never a `fact`), and decouple file facts from retained
+  checkpoints before the first record freezes the format (`old-records-stay-readable`).
+- Exact renames hold at commit or mark grain via `(inode, generation)` rather than inode numbers
+  alone. Blocks written outside any file, metadata or journal are flagged so books balance at block
+  level too.
+- polarzero chose to benchmark the live `jbd2` commit tap right away alongside compare-only marks so
+  Silo can ship the stronger option directly if it passes the overhead bar, paired with the built-in
+  Linux kernel report ring (`processes-from-inside-linux`) to cover in-memory and short-lived files
+  as reports.
+
+## The earlier choice (22 November 2026)
+
 An agent's part, 22 November 2026. An agent runs a build with 8 jobs in a computer, then unpacks
 50,000 small files. Two trials on 21 November measured both ways of seeing those changes from
 outside.

@@ -13,8 +13,8 @@ is said in one place.
 | What a provider's servers do | A web search the provider runs never crosses the boundary | `tools-the-provider-runs`, `vendor-runs-the-model-calls` |
 | What an unread connection carries | Silo ends the encrypted connection only for the hosts it reads | `ending-the-encrypted-connection` |
 | Which files were read | A build reads everything, so reads are not recorded | `file-reads` |
-| A file made and deleted between two checkpoints | File changes compare the disk at one checkpoint with the one before | `file-changes-from-outside` |
-| Which process did it | The probe runs inside, where an agent with full access can reach it | `processes-from-inside-linux`, `processes-from-inside-macos` |
+| A file made and deleted before the disk saves it (or kept in `tmpfs`) | Outside file facts read what reaches the disk at commit or mark grain; live inside reports cover memory-only files as reports | `file-changes-from-outside` |
+| Which process did it | Reported from inside the computer (Silo's Linux kernel ring or macOS Endpoint Security), where a kernel exploit or macOS root can still interfere | `processes-from-inside-linux`, `processes-from-inside-macos` |
 
 The options:
 

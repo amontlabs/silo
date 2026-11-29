@@ -1,5 +1,37 @@
 # Processes from inside, on Linux
 
+## The choice
+
+An agent's part, 29 November 2026. An agent runs `npm ci` inside main (29,000 file events), edits a
+file via `mmap`, or accidentally or intentionally kills background processes as root.
+
+The options:
+
+- Built-in Silo LSM and tracepoints over a kernel-only lockless virtio ring (recommended). Silo
+  already compiles and ships its own Linux 6.12 kernel (`linux-vm-engine`). Moving process,
+  live file-mutation (`VFS` + `mmap` + `link`, including `tmpfs` and short-lived files) and socket
+  emission into the kernel over a shared-memory ring cuts guest CPU from 4.6% on `npm ci` down to
+  under 1–2%, removes `kill -9` and userspace vsock spoofing, catches `mmap` writes that `fanotify`
+  misses, and stamps `(inode, generation)` and ext4 `jbd2` transaction ids directly. It costs
+  maintaining a small, strictly non-blocking kernel LSM across LTS upgrades and gating it with
+  KASAN/KCSAN tests.
+- Userspace `fanotify` + eBPF probe over vsock, as the earlier answer proposed. It already measured
+  4.6% guest CPU on `npm ci` (nearly hitting the 5% `record-overhead-limit`), misses `mmap` writes,
+  and can be stopped or spoofed by root (even accidentally).
+
+Recommended: built-in Silo LSM + lockless virtio ring, staying strictly a **report**
+(`source: "kernel:<computer>"`, never a `fact`), because `root` with `CAP_SYS_ADMIN`, `bpf()` and
+`nf_tables` can still reach kernel bugs and macOS computers cannot run a Silo-compiled kernel.
+
+## polarzero's direction (29 November 2026)
+
+polarzero chose the built-in Linux kernel LSM + lockless virtio ring over the userspace `fanotify`
+probe (too much overhead and too easily killed, even accidentally) and asked to bring
+`processes-in-the-record` into MVP so live process and in-memory file reports ship beside the
+outside disk facts.
+
+## Earlier notes
+
 To find out, with how far a hostile agent can interfere with each means.
 
 - Linux has the means: the process tree, accounting per group of processes, file events that name

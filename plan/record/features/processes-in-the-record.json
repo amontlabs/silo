@@ -1,14 +1,13 @@
 {
-  "name": "Processes in the record",
-  "what": "The processes a computer ran are in the record as reports from inside: the command, its parent, the processor and memory it used while it ran, sampled, and how it ended.",
+  "name": "Processes and live inside reports in the record",
+  "what": "The processes a Linux computer ran, together with the live file mutations (including in-memory and short-lived files) and sockets they touched, are in the record as reports from Silo's kernel ring: command, parent, sampled processor and memory use, exit status, and inode, generation and transaction keys that join outside facts. On macOS computers (after MVP), equivalent reports come from Endpoint Security (`processes-from-inside-macos`) once available (`macos-ships-facts-first`).",
   "needs": [
     "record-of-a-computer",
     "processes-from-inside-linux",
-    "processes-from-inside-macos",
-    "macos-ships-facts-first"
+    "file-changes-from-outside"
   ],
   "suggest": {
     "verdict": "take",
-    "why": "Nine other features need to know which processes ran, among them stopping a run and the timeline."
+    "why": "Processes and live kernel reports fit Silo's MVP receipts and record directly, catch in-memory and short-lived files, and unlock attribution without a killable userspace daemon."
   }
 }

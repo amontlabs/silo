@@ -1,6 +1,6 @@
 {
   "name": "File changes in the record",
-  "what": "The files a computer created, changed or deleted from one checkpoint to the next are in the record as facts, seen from outside the computer. A rename shows as a delete and a create. A file created and deleted between two checkpoints is not in the record.",
+  "what": "The files a computer created, changed, renamed or deleted as they reach its disk are in the record as facts, seen from outside between two disk marks or commits without waiting for a checkpoint, keyed by inode and generation. Retained checkpoints reconcile and backstop the stream. A file created and deleted before the disk saves it is not in the facts, and appears only as an unverified report from inside.",
   "needs": [
     "record-of-a-computer",
     "checkpoints-taken-on-their-own",
