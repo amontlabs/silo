@@ -205,23 +205,29 @@ test "a record ahead of the engine's log stops the start" {
     try startFails(error.RecordAheadOfEngine, opts);
 }
 
-test "a saved state of a later format is refused by name" {
-    var mock: drivers.MockDriver = .{};
-    var tmp = try support.TmpDir.make("eng-format");
-    defer tmp.remove();
-    const opts: loop.Options = .{ .data = tmp.path(), .driver = mock.driver() };
-    const e = try loop.Engine.start(gpa, opts);
-    e.deinit(.clean);
-    var buf: sys.PathBuf = undefined;
-    const p = try tmp.sub(&buf, "engine/state.a");
-    const bytes = try sys.readFileAlloc(gpa, p, core.codec.state_size_max);
-    defer gpa.free(bytes);
-    std.mem.writeInt(u16, bytes[8..10], 2, .little);
-    core.codec.resealState(bytes);
-    const fd = try sys.open(p, .write_create);
-    defer sys.close(fd);
-    try sys.writeAll(fd, bytes);
-    try startFails(error.VersionUnsupported, opts);
+test "a saved state of a later or an earlier format is refused by name" {
+    // 1 is the layout of before the state's version 2; 3 is a later one.
+    for ([_]u16{ 1, 3 }) |format| {
+        var mock: drivers.MockDriver = .{};
+        var tmp = try support.TmpDir.make("eng-format");
+        defer tmp.remove();
+        const opts: loop.Options = .{ .data = tmp.path(), .driver = mock.driver() };
+        const e = try loop.Engine.start(gpa, opts);
+        e.deinit(.clean);
+        var buf: sys.PathBuf = undefined;
+        const p = try tmp.sub(&buf, "engine/state.a");
+        const bytes = try sys.readFileAlloc(gpa, p, core.codec.state_size_max);
+        defer gpa.free(bytes);
+        try std.testing.expectEqual(core.codec.state_format_version, std.mem.readInt(u16, bytes[8..10], .little));
+        std.mem.writeInt(u16, bytes[8..10], format, .little);
+        core.codec.resealState(bytes);
+        {
+            const fd = try sys.open(p, .write_create);
+            defer sys.close(fd);
+            try sys.writeAll(fd, bytes);
+        }
+        try startFails(error.VersionUnsupported, opts);
+    }
 }
 
 /// A connection that speaks the protocol by hand, for peers that misbehave.
@@ -249,68 +255,104 @@ const RawPeer = struct {
 };
 
 fn timeCall(cl: *client_mod.Client, call: *const api.MutationCall) !u64 {
-    const t0 = sys.awakeNs();
+    const t0 = try sys.tryAwakeNs();
     _ = try cl.call(call);
-    return sys.awakeNs() - t0;
+    return try sys.tryAwakeNs() - t0;
+}
+
+fn closedBadFrames(e: *const loop.Engine) bool {
+    return @atomicLoad(u64, &e.stats.closed_bad_frames, .acquire) >= 1;
 }
 
 test "a stalled peer, a follower that does not read and idle peers never hold up a caller" {
     var mock: drivers.MockDriver = .{};
     var tmp = try support.TmpDir.make("eng-slow");
     defer tmp.remove();
+
+    // A peer that stalls mid-frame is given far longer than any call takes, even on a disk other
+    // tests share: a caller it held up would wait that long, and the peer would be let go before
+    // the calls end. Neither depends on how fast the disk flushes.
+    const stall_ms = 60_000;
+    const main = main: {
+        const r = try support.Running.start(gpa, .{
+            .data = tmp.path(),
+            .driver = mock.driver(),
+            .io_timeout_ms = stall_ms,
+            .out_queue_max = 4096,
+            .clock_interval_ms = 3_600_000,
+        });
+        var stopped = false;
+        errdefer if (!stopped) r.stop(gpa) catch {};
+        // A call waits at most a third of the stall: one held up by the peer fails.
+        const cl = try client_mod.Client.open(gpa, tmp.path(), .{ .io_timeout_ms = stall_ms / 3, .retries = 0 });
+        defer cl.close();
+        const made = try someCalls(cl, tmp.path(), &.{});
+
+        // A peer that sends half a header and stops.
+        var stalled = try RawPeer.open(tmp.path());
+        defer stalled.close();
+        var half: [api.header_size]u8 = undefined;
+        api.encodeHeader(.{ .version = 1, .kind = .register, .body_size = 0, .body_crc = 0, .session = 0, .number = 0 }, &half);
+        try io.socket.sendAll(stalled.fd, half[0..32]);
+
+        // A follower that asks for events and never reads them, with a small buffer.
+        var deaf = try RawPeer.open(tmp.path());
+        defer deaf.close();
+        const small: c_int = 1024;
+        _ = std.c.setsockopt(deaf.fd, std.c.SOL.SOCKET, std.c.SO.RCVBUF, &small, @sizeOf(c_int));
+        const f: api.Follow = .{ .history = r.engine.state().history, .after = r.engine.state().lastEvent() };
+        try io.socket.sendMessage(deaf.fd, deaf.buf, .follow, 0, 0, &f);
+
+        // The caller is answered, call after call, while both misbehave.
+        var worst: u64 = 0;
+        var i: usize = 0;
+        while (i < 80) : (i += 1) {
+            const host = if (i % 2 == 0) "pypi.org" else "crates.io";
+            const call: api.MutationCall = if (i % 4 < 2)
+                .{ .network = .{ .allow_host = .{ .computer = made, .host = try api.Host.init(host) } } }
+            else
+                .{ .network = .{ .revoke_host = .{ .computer = made, .host = try api.Host.init(host) } } };
+            worst = @max(worst, try timeCall(cl, &call));
+        }
+        try testing.expect(worst < stall_ms / 3 * std.time.ns_per_ms);
+        // Every call was answered while the stalled peer was still mid-frame, never after it was
+        // let go; the follower that did not read was let go.
+        try testing.expectEqual(@as(u64, 0), @atomicLoad(u64, &r.engine.stats.closed_bad_frames, .acquire));
+        try testing.expect(@atomicLoad(u64, &r.engine.stats.closed_slow, .acquire) >= 1);
+        stopped = true;
+        try r.stop(gpa);
+        break :main made;
+    };
+
+    // A stalled peer is let go once its time runs out, and idle peers that fill every connection
+    // never keep a new caller out.
     const r = try support.Running.start(gpa, .{
         .data = tmp.path(),
         .driver = mock.driver(),
-        .io_timeout_ms = 400,
-        .out_queue_max = 4096,
+        .io_timeout_ms = 200,
         .clock_interval_ms = 3_600_000,
     });
-    defer r.stop(gpa) catch {};
-    const cl = try client_mod.Client.open(gpa, tmp.path(), .{});
-    defer cl.close();
-    const main = try someCalls(cl, tmp.path(), &.{});
-
-    // A peer that sends half a header and stops.
-    var stalled = try RawPeer.open(tmp.path());
-    defer stalled.close();
-    var half: [api.header_size]u8 = undefined;
-    api.encodeHeader(.{ .version = 1, .kind = .register, .body_size = 0, .body_crc = 0, .session = 0, .number = 0 }, &half);
-    try io.socket.sendAll(stalled.fd, half[0..32]);
-
-    // A follower that asks for events and never reads them, with a small buffer.
-    var deaf = try RawPeer.open(tmp.path());
-    defer deaf.close();
-    const small: c_int = 1024;
-    _ = std.c.setsockopt(deaf.fd, std.c.SOL.SOCKET, std.c.SO.RCVBUF, &small, @sizeOf(c_int));
-    const f: api.Follow = .{ .history = r.engine.state().history, .after = r.engine.state().lastEvent() };
-    try io.socket.sendMessage(deaf.fd, deaf.buf, .follow, 0, 0, &f);
-
-    // The caller is answered at once, call after call, while both misbehave.
-    var worst: u64 = 0;
-    var i: usize = 0;
-    while (i < 80) : (i += 1) {
-        const host = if (i % 2 == 0) "pypi.org" else "crates.io";
-        const call: api.MutationCall = if (i % 4 < 2)
-            .{ .network = .{ .allow_host = .{ .computer = main, .host = try api.Host.init(host) } } }
-        else
-            .{ .network = .{ .revoke_host = .{ .computer = main, .host = try api.Host.init(host) } } };
-        worst = @max(worst, try timeCall(cl, &call));
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
+    {
+        var stalled = try RawPeer.open(tmp.path());
+        defer stalled.close();
+        var half: [api.header_size]u8 = undefined;
+        api.encodeHeader(.{ .version = 1, .kind = .register, .body_size = 0, .body_crc = 0, .session = 0, .number = 0 }, &half);
+        try io.socket.sendAll(stalled.fd, half[0..32]);
+        try support.waitFor(10_000, r.engine, closedBadFrames);
     }
-    try testing.expect(worst < 300 * std.time.ns_per_ms);
-    // The follower that did not read was let go; the stalled peer too, once its time ran out.
-    try testing.expect(@atomicLoad(u64, &r.engine.stats.closed_slow, .acquire) >= 1);
-    sys.sleepMs(600);
-    try support.waitIdle(tmp.path());
-    try testing.expect(@atomicLoad(u64, &r.engine.stats.closed_bad_frames, .acquire) >= 1);
-
-    // Idle peers fill every connection; a new caller still gets in.
-    var idle: [loop.conns_max]RawPeer = undefined;
-    var opened: usize = 0;
-    defer for (idle[0..opened]) |*p| p.close();
-    while (opened < loop.conns_max) : (opened += 1) idle[opened] = try RawPeer.open(tmp.path());
-    const late = try client_mod.Client.open(gpa, tmp.path(), .{ .retries = 0 });
-    defer late.close();
-    _ = try accepted(try late.call(&.{ .network = .{ .allow_host = .{ .computer = main, .host = try api.Host.init("8.8.8.8") } } }));
+    {
+        var idle: [loop.conns_max]RawPeer = undefined;
+        var opened: usize = 0;
+        defer for (idle[0..opened]) |*p| p.close();
+        while (opened < loop.conns_max) : (opened += 1) idle[opened] = try RawPeer.open(tmp.path());
+        const late = try client_mod.Client.open(gpa, tmp.path(), .{ .retries = 0 });
+        defer late.close();
+        _ = try accepted(try late.call(&.{ .network = .{ .allow_host = .{ .computer = main, .host = try api.Host.init("8.8.8.8") } } }));
+    }
+    stopped = true;
+    try r.stop(gpa);
 }
 
 test "a checkpoint that fails leaves no label behind" {
@@ -318,7 +360,8 @@ test "a checkpoint that fails leaves no label behind" {
     var tmp = try support.TmpDir.make("eng-label");
     defer tmp.remove();
     const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
-    defer r.stop(gpa) catch {};
+    var engine_stopped = false;
+    errdefer if (!engine_stopped) r.stop(gpa) catch {};
     const cl = try client_mod.Client.open(gpa, tmp.path(), .{});
     defer cl.close();
     const main = try someCalls(cl, tmp.path(), &.{});
@@ -339,6 +382,8 @@ test "a checkpoint that fails leaves no label behind" {
     try support.waitIdle(tmp.path());
     try testing.expectEqual(@as(u32, 0), r.engine.recording.labels.count());
     try testing.expectEqual(@as(u32, 0), r.engine.recording.checkpoint_ops.count());
+    engine_stopped = true;
+    try r.stop(gpa);
 }
 
 const PendingAdd = struct {
@@ -374,7 +419,8 @@ test "a secrets.add sent again after the engine stopped mid-call is the same cal
     const t = try std.Thread.spawn(.{}, PendingAdd.run, .{&pending});
     try r.waitCrash(gpa);
     r = try support.Running.start(gpa, opts);
-    defer r.stop(gpa) catch {};
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
     t.join();
     // The repeat carries the same digest of the same value: the engine answers with the first
     // reply, not `content_differs`, and holds the value again.
@@ -395,6 +441,8 @@ test "a secrets.add sent again after the engine stopped mid-call is the same cal
     _ = try accepted(try cl.call(&.{ .secrets = .{ .attach = .{ .secret = added.secret.secret, .computer = main, .env_var = try api.EnvVar.init("GITHUB_TOKEN") } } }));
     try support.waitIdle(tmp.path());
     try testing.expectEqual(@as(u16, 0), r.engine.state().attachments.len);
+    stopped = true;
+    try r.stop(gpa);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -583,7 +631,8 @@ test "random calls, driver results that fail and restarts: followers hold only s
         .cl = undefined,
         .followers = undefined,
     };
-    defer w.running.stop(gpa) catch {};
+    var stopped = false;
+    errdefer if (!stopped) w.running.stop(gpa) catch {};
     w.cl = try client_mod.Client.open(gpa, tmp.path(), .{});
     defer w.cl.close();
     w.followers[0] = try client_mod.Follower.open(gpa, tmp.path(), .{});
@@ -595,10 +644,14 @@ test "random calls, driver results that fail and restarts: followers hold only s
     var i: usize = 0;
     while (i < 120) : (i += 1) try w.step();
     // A history where no effect failed, or none was done, checked neither.
-    mock.mutex.lock();
-    defer mock.mutex.unlock();
-    try testing.expect(mock.failed > 0);
-    try testing.expect(mock.issued > mock.failed);
+    {
+        mock.mutex.lock();
+        defer mock.mutex.unlock();
+        try testing.expect(mock.failed > 0);
+        try testing.expect(mock.issued > mock.failed);
+    }
+    stopped = true;
+    try w.running.stop(gpa);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -700,7 +753,8 @@ test "a checkpoint's parent is the checkpoint its computer was at, through a res
     var tmp = try support.TmpDir.make("eng-parent");
     defer tmp.remove();
     const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
-    defer r.stop(gpa) catch {};
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
     const cl = try client_mod.Client.open(gpa, tmp.path(), .{});
     defer cl.close();
     const main = try someCalls(cl, tmp.path(), &.{});
@@ -733,6 +787,8 @@ test "a checkpoint's parent is the checkpoint its computer was at, through a res
     try testing.expectEqual(@as(?api.CheckpointId, cp1), try parentOf(of_main, cp2));
     try testing.expectEqual(@as(?api.CheckpointId, cp1), p3);
     try testing.expectEqual(@as(?api.CheckpointId, cp1), p4);
+    stopped = true;
+    try r.stop(gpa);
 }
 
 test "a secret whose value the vault cannot keep stops the engine, never passes unredacted" {
@@ -741,7 +797,7 @@ test "a secret whose value the vault cannot keep stops the engine, never passes 
     defer tmp.remove();
     const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = no_clock });
     var stopped = false;
-    defer if (!stopped) r.stop(gpa) catch {};
+    errdefer if (!stopped) r.stop(gpa) catch {};
     const cl = try client_mod.Client.open(gpa, tmp.path(), .{ .retries = 0, .io_timeout_ms = 2000 });
     defer cl.close();
     // The vault is full of values of other secrets, as only a fault of the engine could leave it:
@@ -772,7 +828,7 @@ test "a wait that fails stops the loop with its name, never spins" {
     defer tmp.remove();
     const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = no_clock });
     var stopped = false;
-    defer if (!stopped) r.stop(gpa) catch {};
+    errdefer if (!stopped) r.stop(gpa) catch {};
     sys.sleepMs(50);
     // With fewer files allowed than the loop waits on, the wait fails every time: `EINVAL`.
     var limit: std.c.rlimit = undefined;
@@ -787,4 +843,32 @@ test "a wait that fails stops the loop with its name, never spins" {
     try testing.expect(returned);
     stopped = true;
     try testing.expectError(error.WaitFailed, r.kill(gpa));
+}
+
+test "a broken invariant is reported, even when the loop stopped with a failure the test expects" {
+    var mock: drivers.MockDriver = .{};
+    for ([_]bool{ false, true }) |by_itself| {
+        var tmp = try support.TmpDir.make("eng-held");
+        defer tmp.remove();
+        // The engine stops as a crash would right after its first input, the client's register.
+        const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = no_clock, .crash_after_flushes = 1 });
+        var stopped = false;
+        errdefer if (!stopped) r.kill(gpa) catch {};
+        if (client_mod.Client.open(gpa, tmp.path(), .{ .retries = 0, .io_timeout_ms = 500 })) |cl| {
+            cl.close();
+            return error.TestUnexpectedResult;
+        } else |_| {}
+        try testing.expect(r.returnedWithin(5000));
+        // A session with no id, as only a fault of the engine could leave it, after the loop
+        // returned: nothing else touches the state.
+        const st: *core.State = @constCast(r.engine.state());
+        try testing.expectEqual(@as(usize, 1), st.sessions.len);
+        st.sessions.items[0].id = @fromBackingInt(0);
+        stopped = true;
+        if (by_itself) {
+            try testing.expectError(error.IdZero, r.waitCrash(gpa));
+        } else {
+            try testing.expectError(error.IdZero, r.kill(gpa));
+        }
+    }
 }

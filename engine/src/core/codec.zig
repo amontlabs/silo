@@ -1,7 +1,12 @@
-//! The engine's saved formats, version 1 (`formats-carry-versions`): a saved state and a slot of
-//! the log. Both start with their format's version, carry a SHA-256 checksum, and encode every
-//! field explicitly through the protocol's codec, never as raw memory. A reader states the
-//! formats it reads and refuses any other with a named error.
+//! The engine's saved formats (`formats-carry-versions`): a saved state, of version 2, and a slot
+//! of the log, of version 1. Both start with their format's version, carry a SHA-256 checksum,
+//! and encode every field explicitly through the protocol's codec, never as raw memory. A reader
+//! states the formats it reads and refuses any other with a named error.
+//!
+//! The saved state is version 2: its layout changed when a session's last call and each
+//! operation under way took one case per state, so a state saved as version 1 is refused by name,
+//! never read as damage. The engine's working state may be rebuilt (`formats-carry-versions`);
+//! the record never is.
 
 const std = @import("std");
 const api = @import("../protocol/api.zig");
@@ -17,8 +22,12 @@ const Planted = @import("planted.zig").Planted;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const State = state_mod.State;
 
-pub const format_version: u16 = 1;
-pub const formats_read = [_]u16{1};
+/// The format of the saved state this build writes, and the ones it reads.
+pub const state_format_version: u16 = 2;
+pub const state_formats_read = [_]u16{2};
+/// The format of a slot of the log this build writes, and the ones it reads.
+pub const slot_format_version: u16 = 1;
+pub const slot_formats_read = [_]u16{1};
 
 // ---------------------------------------------------------------------------------------------
 // The saved state
@@ -53,7 +62,7 @@ pub fn encodeState(state: *const State, save: u64, buf: []u8) api.EncodeError![]
     const header = buf[0..state_header_size];
     @memset(header, 0);
     header[0..8].* = state_magic;
-    std.mem.writeInt(u16, header[s_format..][0..2], format_version, .little);
+    std.mem.writeInt(u16, header[s_format..][0..2], state_format_version, .little);
     std.mem.writeInt(u128, header[s_history..][0..16], ids.raw(state.history), .little);
     std.mem.writeInt(u64, header[s_save..][0..8], save, .little);
     std.mem.writeInt(u64, header[s_last_input..][0..8], state.last_input, .little);
@@ -93,7 +102,7 @@ pub fn decodeState(bytes: []const u8, out: *State) StateError!Saved {
     if (!std.mem.eql(u8, &sum, header[s_checksum..][0..32])) return error.StateDamaged;
     if (!std.mem.eql(u8, header[0..8], &state_magic)) return error.StateDamaged;
     const format = std.mem.readInt(u16, header[s_format..][0..2], .little);
-    if (std.mem.indexOfScalar(u16, &formats_read, format) == null) return error.VersionUnsupported;
+    if (std.mem.indexOfScalar(u16, &state_formats_read, format) == null) return error.VersionUnsupported;
     if (!allZero(header[s_format + 2 .. s_checksum]) or !allZero(header[s_body_size + 8 ..])) return error.StateDamaged;
     api.decodeAll(State, body, out) catch |err| switch (err) {
         error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return error.StateDamaged,
@@ -163,7 +172,7 @@ pub fn encodeSlot(slot: Slot, body: *const input.Body, out: *[limits.log_slot_si
     const encoded = try api.encodeToBuffer(input.Body, body, out[slot_header_size..]);
     const size = slot_header_size + encoded.len;
     @memset(out[0..slot_header_size], 0);
-    std.mem.writeInt(u16, out[l_format..][0..2], format_version, .little);
+    std.mem.writeInt(u16, out[l_format..][0..2], slot_format_version, .little);
     const size32 = checked.narrow(u32, size) catch |err| switch (err) {
         error.Overflow => return error.NoSpace,
     };
@@ -194,7 +203,7 @@ pub fn decodeSlotHeader(bytes: []const u8) SlotError!Slot {
     h.update(bytes[32..size]);
     if (!std.mem.eql(u8, &h.finalResult(), bytes[0..32])) return error.Torn;
     const format = std.mem.readInt(u16, bytes[l_format..][0..2], .little);
-    if (std.mem.indexOfScalar(u16, &formats_read, format) == null) return error.VersionUnsupported;
+    if (std.mem.indexOfScalar(u16, &slot_formats_read, format) == null) return error.VersionUnsupported;
     if (!allZero(bytes[l_format + 2 .. l_size])) return error.LogDamaged;
     return .{
         .input = std.mem.readInt(u64, bytes[l_input..][0..8], .little),

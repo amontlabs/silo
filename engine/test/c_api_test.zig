@@ -113,7 +113,8 @@ test "every handle is checked on every call, and every buffer is freed once" {
 
     var mock: drivers.MockDriver = .{};
     const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
-    defer r.stop(gpa) catch {};
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
 
     try expectOk(silo.silo_client_open(str(tmp.path()), &handle));
     var out: silo.SiloBuf = .{ .ptr = null, .len = 0 };
@@ -149,6 +150,8 @@ test "every handle is checked on every call, and every buffer is freed once" {
     try expectCode(@backingInt(silo.Code.left_open), silo.silo_client_deinit());
     try expectCode(not_init, silo.silo_client_close(handle));
     silo.useAllocator(null);
+    stopped = true;
+    try r.stop(gpa);
 }
 
 /// Follows until the client's state is at event `seq` of `history`.
@@ -200,7 +203,7 @@ test "two clients follow a live engine in lockstep, through a resync" {
     var mock: drivers.MockDriver = .{};
     var r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
     var running = true;
-    defer if (running) r.stop(gpa) catch {};
+    errdefer if (running) r.stop(gpa) catch {};
 
     var a: silo.SiloClient = 0;
     var b: silo.SiloClient = 0;
@@ -265,6 +268,8 @@ test "two clients follow a live engine in lockstep, through a resync" {
     try expectCode(@backingInt(api.ErrorCode.outcome_unknown), silo.silo_computers_setup(a, str("main"), h.SILO_NETWORK_OPEN, &acc));
     try expectOk(silo.silo_computers_setup(a, str("main"), h.SILO_NETWORK_OPEN, &acc));
     try expectLockstep(a, b, r.engine, tmp.path());
+    running = false;
+    try r.stop(gpa);
 }
 
 const Pending = struct {
@@ -294,7 +299,8 @@ test "a call sent again after the engine stopped mid-call is carried out once" {
     const t = try std.Thread.spawn(.{}, Pending.run, .{&pending});
     try r.waitCrash(gpa);
     r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
-    defer r.stop(gpa) catch {};
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
     t.join();
     try expectOk(pending.status);
     try testing.expectEqual(@as(u64, 1), pending.accepted.computer);
@@ -307,6 +313,8 @@ test "a call sent again after the engine stopped mid-call is carried out once" {
     try testing.expectEqual(@as(u64, 2), st.next.computer);
     var acc: silo.SiloAccepted = undefined;
     try expectCode(@backingInt(api.ErrorCode.already_set_up), silo.silo_computers_setup(a, str("main"), h.SILO_NETWORK_LIMITED, &acc));
+    stopped = true;
+    try r.stop(gpa);
 }
 
 test "a receipt exports from the C interface as the engine renders it" {
@@ -316,7 +324,8 @@ test "a receipt exports from the C interface as the engine renders it" {
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
     const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
-    defer r.stop(gpa) catch {};
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
     var a: silo.SiloClient = 0;
     try expectOk(silo.silo_client_open(str(tmp.path()), &a));
     defer _ = silo.silo_client_close(a);
@@ -404,6 +413,8 @@ test "a receipt exports from the C interface as the engine renders it" {
         _ = try sys.stat(try sys.pathZ(&file_buf, "{s}/{s}", .{ dest, name }));
     }
     try expectCode(@backingInt(api.ErrorCode.unknown_receipt), silo.silo_receipts_export(a, 99, h.SILO_EXPORT_MARKDOWN, false, false, no_str, &out));
+    stopped = true;
+    try r.stop(gpa);
 }
 
 test "silo_secrets_add wipes the caller's copy of the value" {
@@ -413,7 +424,8 @@ test "silo_secrets_add wipes the caller's copy of the value" {
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
     const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
-    defer r.stop(gpa) catch {};
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
     var a: silo.SiloClient = 0;
     try expectOk(silo.silo_client_open(str(tmp.path()), &a));
     defer _ = silo.silo_client_close(a);
@@ -437,6 +449,8 @@ test "silo_secrets_add wipes the caller's copy of the value" {
     defer _ = silo.silo_buf_free(&out);
     try testing.expect(std.mem.indexOf(u8, bufText(&out), "\"github\"") != null);
     try testing.expect(std.mem.indexOf(u8, bufText(&out), "ghp_") == null);
+    stopped = true;
+    try r.stop(gpa);
 }
 
 fn seqOf(snapshot: []const u8) !u64 {
@@ -453,7 +467,8 @@ test "a follow after a snapshot hands out the next event, never one past it" {
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
     const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
-    defer r.stop(gpa) catch {};
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
     var a: silo.SiloClient = 0;
     try expectOk(silo.silo_client_open(str(tmp.path()), &a));
     defer _ = silo.silo_client_close(a);
@@ -496,6 +511,8 @@ test "a follow after a snapshot hands out the next event, never one past it" {
             }
         }
     }
+    stopped = true;
+    try r.stop(gpa);
 }
 
 const BlockedFollow = struct {
@@ -517,7 +534,8 @@ test "a close or a stop wakes a call waiting on another thread" {
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
     const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
-    defer r.stop(gpa) catch {};
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
     var a: silo.SiloClient = 0;
     try expectOk(silo.silo_client_open(str(tmp.path()), &a));
     const snap = try snapshotOf(a);
@@ -557,6 +575,8 @@ test "a close or a stop wakes a call waiting on another thread" {
     try expectCode(@backingInt(silo.Code.handle_closed), silo.silo_client_close(c));
     try expectOk(silo.silo_client_close(d));
     try end();
+    stopped = true;
+    try r.stop(gpa);
 }
 
 test "the record's kinds and limits, and the details of a secret" {
@@ -566,7 +586,8 @@ test "the record's kinds and limits, and the details of a secret" {
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
     const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
-    defer r.stop(gpa) catch {};
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
     var a: silo.SiloClient = 0;
     try expectOk(silo.silo_client_open(str(tmp.path()), &a));
     defer _ = silo.silo_client_close(a);
@@ -598,6 +619,8 @@ test "the record's kinds and limits, and the details of a secret" {
     try expectCode(@backingInt(api.ErrorCode.unknown_computer), silo.silo_ports_list(a, 99, &out));
     // The handle is checked before anything else, even for a query of no line.
     try expectCode(@backingInt(silo.Code.invalid_handle), silo.silo_record_query(a + 100, 1, none, none, .{ .present = false, .value = 0 }, h.SILO_RECORD_ALL, .{ .present = true, .value = 0 }, &out));
+    stopped = true;
+    try r.stop(gpa);
 }
 
 test "a query of no line still names an unknown computer" {
@@ -607,7 +630,8 @@ test "a query of no line still names an unknown computer" {
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
     const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
-    defer r.stop(gpa) catch {};
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
     var a: silo.SiloClient = 0;
     try expectOk(silo.silo_client_open(str(tmp.path()), &a));
     defer _ = silo.silo_client_close(a);
@@ -615,6 +639,8 @@ test "a query of no line still names an unknown computer" {
     var out: silo.SiloBuf = .{ .ptr = null, .len = 0 };
     defer _ = silo.silo_buf_free(&out);
     try expectCode(@backingInt(api.ErrorCode.unknown_computer), silo.silo_record_query(a, 99, none, none, .{ .present = false, .value = 0 }, h.SILO_RECORD_ALL, .{ .present = true, .value = 0 }, &out));
+    stopped = true;
+    try r.stop(gpa);
 }
 
 test "a snapshot after an input that failed is the last whole state, and the next follow starts again" {
@@ -757,7 +783,8 @@ test "every exported function is called, and answers as the engine does" {
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
     const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
-    defer r.stop(gpa) catch {};
+    var engine_stopped = false;
+    errdefer if (!engine_stopped) r.stop(gpa) catch {};
     var a: silo.SiloClient = 0;
     try expectOk(lib("silo_client_open")(str(tmp.path()), &a));
     var open = true;
@@ -1082,4 +1109,6 @@ test "every exported function is called, and answers as the engine does" {
             return error.TestUnexpectedResult;
         }
     }
+    engine_stopped = true;
+    try r.stop(gpa);
 }

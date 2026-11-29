@@ -125,9 +125,10 @@ pub fn build(b: *std.Build) void {
     const header_mod = header_c.createModule();
 
     // Tests.
+    const test_filters = b.option([]const []const u8, "test-filter", "Run only the tests whose name holds this text") orelse &.{};
     const test_step = b.step("test", "Run every test: the engine, the source check and the simulator's fixed seeds");
     for ([_]*std.Build.Module{ engine, check_mod, sim_mod, io, drivers, recorder, receipts, loop, client, client_c, main_mod }) |mod| {
-        const t = b.addTest(.{ .root_module = mod });
+        const t = b.addTest(.{ .root_module = mod, .filters = test_filters });
         test_step.dependOn(&b.addRunArtifact(t).step);
     }
 
@@ -158,7 +159,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "silo_client_h", .module = header_mod },
             .{ .name = "support", .module = support },
         });
-        const t = b.addTest(.{ .root_module = mod });
+        const t = b.addTest(.{ .root_module = mod, .filters = test_filters });
         const run = b.addRunArtifact(t);
         test_step.dependOn(&run.step);
         b.step(suite.name, suite.about).dependOn(&run.step);

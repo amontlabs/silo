@@ -128,7 +128,8 @@ pub const Running = struct {
     }
 
     /// Stops the engine cleanly and frees it. The loop has returned, so its state is one
-    /// between two inputs: it is held to its invariants.
+    /// between two inputs: it is held to its invariants. A broken invariant is reported before
+    /// the loop's own failure, so a failure a test expects never hides one.
     pub fn stop(self: *Running, gpa: std.mem.Allocator) !void {
         self.engine.requestStop();
         self.thread.join();
@@ -136,11 +137,12 @@ pub const Running = struct {
         const held = self.engine.state().check();
         self.engine.deinit(.clean);
         gpa.destroy(self);
-        try result;
         try held;
+        try result;
     }
 
-    /// Stops the engine as a crash would: no save, the log left to replay.
+    /// Stops the engine as a crash would: no save, the log left to replay. As `stop`, a broken
+    /// invariant is reported first, even when the loop stopped with a failure the test expects.
     pub fn kill(self: *Running, gpa: std.mem.Allocator) !void {
         self.engine.requestStop();
         self.thread.join();
@@ -148,8 +150,8 @@ pub const Running = struct {
         const held = self.engine.state().check();
         self.engine.deinit(.crash);
         gpa.destroy(self);
-        try result;
         try held;
+        try result;
     }
 
     /// Waits for the engine to stop by itself, as `crash_after_flushes` makes it, and frees it
@@ -160,8 +162,8 @@ pub const Running = struct {
         const held = self.engine.state().check();
         self.engine.deinit(.crash);
         gpa.destroy(self);
-        try std.testing.expectError(error.Crashed, result);
         try held;
+        try std.testing.expectError(error.Crashed, result);
     }
 };
 

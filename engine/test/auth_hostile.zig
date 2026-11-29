@@ -96,7 +96,7 @@ test "a peer of another user is closed before one byte of it is read" {
     // The engine's own check, with `getpeereid` or `SO_PEERCRED`, against a user this test is not.
     const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .peer_auth = .{ .expected_uid = sys.geteuid() +% 1 } });
     var stopped = false;
-    defer if (!stopped) r.stop(gpa) catch {};
+    errdefer if (!stopped) r.stop(gpa) catch {};
 
     var raw = try Raw.open(tmp.path());
     defer raw.close();
@@ -127,7 +127,8 @@ test "a frame that claims another origin is refused, and a socket of computers r
     var mock: drivers.MockDriver = .{};
     {
         const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
-        defer r.stop(gpa) catch {};
+        var stopped = false;
+        errdefer if (!stopped) r.stop(gpa) catch {};
         var raw = try Raw.open(tmp.path());
         defer raw.close();
         try raw.hello();
@@ -140,12 +141,15 @@ test "a frame that claims another origin is refused, and a socket of computers r
         try socket.sendAll(raw.fd, &header);
         try testing.expectEqual(@as(?api.ErrorCode, .invalid_input), try raw.errorThenClose());
         try testing.expectEqual(@as(u64, 0), r.engine.state().last_input);
+        stopped = true;
+        try r.stop(gpa);
     }
     {
         // The same engine, its socket taken as one inside a computer: MVP refuses every way in,
         // a hello, a register, a request, a read and a follow, before anything is read.
         const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .origin = .computer });
-        defer r.stop(gpa) catch {};
+        var stopped = false;
+        errdefer if (!stopped) r.stop(gpa) catch {};
         const history = r.engine.state().history;
         const before = r.engine.state().ring.last;
         for (std.enums.values(api.Kind)) |kind| {
@@ -183,6 +187,8 @@ test "a frame that claims another origin is refused, and a socket of computers r
         try testing.expectEqual(before, r.engine.state().ring.last);
         try testing.expectEqual(@as(u16, 0), r.engine.state().computers.len);
         try testing.expectEqual(@as(u64, 0), r.engine.stats.bytes_read);
+        stopped = true;
+        try r.stop(gpa);
     }
 }
 
@@ -191,12 +197,15 @@ test "the client checks the engine's user before it sends a byte" {
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
     const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
-    defer r.stop(gpa) catch {};
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
     // A client told the engine runs as another user finds it does not, and sends it nothing.
     try testing.expectError(error.Unauthenticated, client_mod.Client.open(gpa, tmp.path(), .{ .expected_uid = sys.geteuid() +% 1 }));
     const cl = try client_mod.Client.open(gpa, tmp.path(), .{});
     defer cl.close();
     try testing.expectEqual(@as(u64, 1), try lastEvent(cl));
+    stopped = true;
+    try r.stop(gpa);
 }
 
 const Malformed = enum { bad_magic, bad_version, bad_crc, oversized, reserved_not_zero, unknown_kind, short_body };
@@ -225,7 +234,8 @@ test "a malformed frame closes the connection and never reaches the core" {
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
     const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .io_timeout_ms = 500 });
-    defer r.stop(gpa) catch {};
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
 
     var log_buf: sys.PathBuf = undefined;
     const log_path = try tmp.sub(&log_buf, "engine/log");
@@ -262,6 +272,8 @@ test "a malformed frame closes the connection and never reaches the core" {
     const got = socket.readFrame(raw.fd, raw.buf, &n);
     try testing.expectEqual(api.Reply{ .refused = .invalid_input }, try callReply(&got.message));
     try testing.expectEqual(before, r.engine.state().last_input);
+    stopped = true;
+    try r.stop(gpa);
 }
 
 const canary = "CANARY-7f3c9d2e41b8-silo-secret";
@@ -296,7 +308,7 @@ test "a secret's value is in no file, snapshot, event, record line or export" {
     var mock: drivers.MockDriver = .{};
     const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
     var running = true;
-    defer if (running) r.stop(gpa) catch {};
+    errdefer if (running) r.stop(gpa) catch {};
 
     const cl = try client_mod.Client.open(gpa, tmp.path(), .{});
     defer cl.close();
@@ -450,7 +462,8 @@ test "random peers and frames: only an authenticated, well-formed call changes t
     var mock: drivers.MockDriver = .{};
     admit_peers.store(true, .release);
     const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .peer_auth = .{ .test_gate = &admit_peers }, .io_timeout_ms = 200, .clock_interval_ms = 3_600_000 });
-    defer r.stop(gpa) catch {};
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
     const cl = try client_mod.Client.open(gpa, tmp.path(), .{});
     defer cl.close();
 
@@ -523,4 +536,6 @@ test "random peers and frames: only an authenticated, well-formed call changes t
         }
         try testing.expectEqual(expected, try lastEvent(cl));
     }
+    stopped = true;
+    try r.stop(gpa);
 }

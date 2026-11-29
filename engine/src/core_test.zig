@@ -641,11 +641,20 @@ test "a slot or a state of another format is refused by name, and damage is neve
 
     const state_copy = try testing.allocator.dupe(u8, saved);
     defer testing.allocator.free(state_copy);
-    std.mem.writeInt(u16, state_copy[8..10], 2, .little);
+    // A state is saved as format 2, and a slot as format 1: each has its own version.
+    try testing.expectEqual(@as(u16, 2), std.mem.readInt(u16, state_copy[8..10], .little));
+    try testing.expectEqual(@as(u16, 1), std.mem.readInt(u16, log.slots[0][32..34], .little));
+    // Format 3, without and then with its checksum made.
+    std.mem.writeInt(u16, state_copy[8..10], 3, .little);
     try testing.expectError(error.StateDamaged, codec.decodeState(state_copy, back));
     codec.resealState(state_copy);
     try testing.expectError(error.VersionUnsupported, codec.decodeState(state_copy, back));
+    // Format 1, the layout of before: refused by name, never read as damage.
     std.mem.writeInt(u16, state_copy[8..10], 1, .little);
+    codec.resealState(state_copy);
+    try testing.expectError(error.VersionUnsupported, codec.decodeState(state_copy, back));
+    try testing.expectError(error.VersionUnsupported, codec.replay(.none, back, state_copy, &.{}));
+    std.mem.writeInt(u16, state_copy[8..10], 2, .little);
     state_copy[12] = 1;
     codec.resealState(state_copy);
     try testing.expectError(error.StateDamaged, codec.decodeState(state_copy, back));
