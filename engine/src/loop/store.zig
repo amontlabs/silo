@@ -263,7 +263,7 @@ pub const Store = struct {
     fn fresh(self: *Store) OpenError!void {
         self.last_wall_ns = try self.ops.wallNs();
         var id: [16]u8 = undefined;
-        self.ops.randomBytes(&id);
+        try self.ops.randomBytes(&id);
         self.state.init(@fromBackingInt(std.mem.readInt(u128, &id, .little)));
         // The first save is written to `a`: `newest` names `b` so that the save goes to `a`.
         self.newest = .b;

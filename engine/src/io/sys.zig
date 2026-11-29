@@ -30,6 +30,8 @@ pub const ReadError = error{ReadFailed};
 pub const OpenError = error{ NotFound, AccessDenied, OpenFailed, NameTooLong, AlreadyExists };
 /// A clock that cannot be read: never a time of 0 in its place.
 pub const ClockError = error{ClockFailed};
+/// The system gave no random bytes: the engine makes no id or key of its own without them.
+pub const EntropyError = error{EntropyFailed};
 pub const ListError = OpenError || error{OutOfMemory};
 pub const ReadFileError = OpenError || ReadError || error{ OutOfMemory, TooLarge };
 
@@ -351,7 +353,7 @@ pub fn readFileAlloc(gpa: std.mem.Allocator, path: [:0]const u8, max: usize) Rea
 }
 
 /// A name no other file has: `prefix`, then random hex.
-pub fn uniqueName(buf: []u8, prefix: []const u8) error{NameTooLong}![]const u8 {
+pub fn uniqueName(buf: []u8, prefix: []const u8) (EntropyError || error{NameTooLong})![]const u8 {
     return real.uniqueName(buf, prefix);
 }
 
@@ -396,10 +398,12 @@ pub fn realpath(path: [:0]const u8, buf: *[path_max]u8) OpenError![]const u8 {
     return std.mem.sliceTo(p, 0);
 }
 
-/// Sets `fd` to return at once from reads and writes that would wait.
-pub fn setNonBlocking(fd: Fd) void {
+/// Sets `fd` to return at once from reads and writes that would wait. One that cannot be set
+/// would hold up whoever waits on it, so it is a failure.
+pub fn setNonBlocking(fd: Fd) error{NonBlockingFailed}!void {
     const fl = c.fcntl(fd, c.F.GETFL);
-    _ = c.fcntl(fd, c.F.SETFL, fl | @as(c_int, @bitCast(c.O{ .NONBLOCK = true })));
+    if (fl < 0) return error.NonBlockingFailed;
+    if (c.fcntl(fd, c.F.SETFL, fl | @as(c_int, @bitCast(c.O{ .NONBLOCK = true }))) < 0) return error.NonBlockingFailed;
 }
 
 /// The names in a directory, but `.` and `..`. The caller frees each name and the list. A
@@ -456,14 +460,16 @@ pub fn tryAwakeNs() ClockError!u64 {
     return std.math.cast(u64, @as(i128, ts.sec) * std.time.ns_per_s + ts.nsec) orelse error.ClockFailed;
 }
 
-pub fn randomBytes(buf: []u8) void {
+/// Fills `buf` with random bytes from the system. `getentropy` fails only on a kernel without it,
+/// which leaves the engine no way to make an id or a key: a failure, by name.
+pub fn randomBytes(buf: []u8) EntropyError!void {
     if (is_darwin) {
         c.arc4random_buf(buf.ptr, buf.len);
     } else {
         var done: usize = 0;
         while (done < buf.len) {
             const n = @min(buf.len - done, 256);
-            if (c.getentropy(buf[done..].ptr, n) != 0) @panic("no entropy");
+            if (c.getentropy(buf[done..].ptr, n) != 0) return error.EntropyFailed;
             done += n;
         }
     }
@@ -484,13 +490,17 @@ pub const Wake = struct {
     read_fd: Fd,
     write_fd: Fd,
 
+    /// A pipe that does not wait: a signal never blocks on a full pipe, nor a drain on an empty
+    /// one. One that cannot be set so is not made.
     pub fn init() error{OpenFailed}!Wake {
         var fds: [2]Fd = undefined;
         if (c.pipe(&fds) != 0) return error.OpenFailed;
+        errdefer for (fds) |fd| close(fd);
         for (fds) |fd| {
-            _ = c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
-            const fl = c.fcntl(fd, c.F.GETFL);
-            _ = c.fcntl(fd, c.F.SETFL, fl | @as(c_int, @bitCast(c.O{ .NONBLOCK = true })));
+            if (c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC)) < 0) return error.OpenFailed;
+            setNonBlocking(fd) catch |err| switch (err) {
+                error.NonBlockingFailed => return error.OpenFailed,
+            };
         }
         return .{ .read_fd = fds[0], .write_fd = fds[1] };
     }
@@ -566,7 +576,7 @@ pub const Sys = struct {
         geteuid: *const fn (ctx: *anyopaque) Uid,
         wallNs: *const fn (ctx: *anyopaque) ClockError!i64,
         awakeNs: *const fn (ctx: *anyopaque) ClockError!u64,
-        randomBytes: *const fn (ctx: *anyopaque, buf: []u8) void,
+        randomBytes: *const fn (ctx: *anyopaque, buf: []u8) EntropyError!void,
     };
 
     pub fn open(s: *const Sys, path: [:0]const u8, mode: OpenMode) OpenError!Fd {
@@ -665,8 +675,8 @@ pub const Sys = struct {
         return s.vtable.awakeNs(s.ctx);
     }
 
-    pub fn randomBytes(s: *const Sys, buf: []u8) void {
-        s.vtable.randomBytes(s.ctx, buf);
+    pub fn randomBytes(s: *const Sys, buf: []u8) EntropyError!void {
+        return s.vtable.randomBytes(s.ctx, buf);
     }
 
     /// Reads a whole file, of at most `max` bytes.
@@ -684,9 +694,9 @@ pub const Sys = struct {
     }
 
     /// A name no other file has: `prefix`, then random hex.
-    pub fn uniqueName(s: *const Sys, buf: []u8, prefix: []const u8) error{NameTooLong}![]const u8 {
+    pub fn uniqueName(s: *const Sys, buf: []u8, prefix: []const u8) (EntropyError || error{NameTooLong})![]const u8 {
         var rnd: [8]u8 = undefined;
-        s.randomBytes(&rnd);
+        try s.randomBytes(&rnd);
         return std.fmt.bufPrint(buf, "{s}{x}", .{ prefix, std.mem.readInt(u64, &rnd, .little) }) catch |err| switch (err) {
             error.NoSpaceLeft => error.NameTooLong,
         };
@@ -699,7 +709,11 @@ pub const Sys = struct {
         var name_buf: [96]u8 = undefined;
         var tmp_buf: PathBuf = undefined;
         var dst_buf: PathBuf = undefined;
-        const tmp_name = try s.uniqueName(&name_buf, ".new-");
+        // A file of no name of its own is not written.
+        const tmp_name = s.uniqueName(&name_buf, ".new-") catch |err| switch (err) {
+            error.EntropyFailed => return error.WriteFailed,
+            error.NameTooLong => return error.NameTooLong,
+        };
         const tmp = try pathZ(&tmp_buf, "{s}/{s}", .{ dir, tmp_name });
         const dst = try pathZ(&dst_buf, "{s}/{s}", .{ dir, name });
         const fd = s.open(tmp, .create_exclusive) catch |err| switch (err) {
@@ -828,15 +842,15 @@ const Real = struct {
     fn awakeNs(_: *anyopaque) ClockError!u64 {
         return tryAwakeNs();
     }
-    fn randomBytes(_: *anyopaque, buf: []u8) void {
-        file.randomBytes(buf);
+    fn randomBytes(_: *anyopaque, buf: []u8) EntropyError!void {
+        return file.randomBytes(buf);
     }
 };
 
 test "a flush, a lock and an atomic write" {
     var dir_buf: PathBuf = undefined;
     var bytes: [8]u8 = undefined;
-    randomBytes(&bytes);
+    try randomBytes(&bytes);
     const dir = try pathZ(&dir_buf, "/tmp/silo-sys-{x}", .{std.mem.readInt(u64, &bytes, .little)});
     try mkdirPrivate(dir);
     defer _ = c.rmdir(dir.ptr);
@@ -864,7 +878,7 @@ test "a flush, a lock and an atomic write" {
 test "a directory that cannot be read is neither missing nor empty" {
     var dir_buf: PathBuf = undefined;
     var bytes: [8]u8 = undefined;
-    randomBytes(&bytes);
+    try randomBytes(&bytes);
     const dir = try pathZ(&dir_buf, "/tmp/silo-list-{x}", .{std.mem.readInt(u64, &bytes, .little)});
     try mkdirPrivate(dir);
     defer _ = c.rmdir(dir.ptr);
@@ -889,4 +903,14 @@ test "a size below zero is refused, never read as an empty file" {
     try std.testing.expectError(error.BadSize, infoOf(&st));
     st.size = 7;
     try std.testing.expectEqual(@as(u64, 7), (try infoOf(&st)).size);
+}
+
+test "a descriptor that cannot be set not to wait is a failure, never left as it is" {
+    var fds: [2]Fd = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), c.pipe(&fds));
+    close(fds[1]);
+    try setNonBlocking(fds[0]);
+    close(fds[0]);
+    // Closed: neither read nor set.
+    try std.testing.expectError(error.NonBlockingFailed, setNonBlocking(fds[0]));
 }

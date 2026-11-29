@@ -21,7 +21,7 @@ pub const TmpDir = struct {
 
     pub fn make(name: []const u8) !TmpDir {
         var rnd: [4]u8 = undefined;
-        sys.randomBytes(&rnd);
+        try sys.randomBytes(&rnd);
         const given = blk: {
             if (sys.getenv("ATELIER_TMP")) |t| {
                 if (t.len < 40) break :blk t;

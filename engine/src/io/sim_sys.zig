@@ -1248,7 +1248,7 @@ pub const SimSys = struct {
         return self.awake_ns;
     }
 
-    fn randomBytes(ctx: *anyopaque, buf: []u8) void {
+    fn randomBytes(ctx: *anyopaque, buf: []u8) sys.EntropyError!void {
         of(ctx).prng.random().bytes(buf);
     }
 };
@@ -1477,10 +1477,10 @@ test "locks, modes, owners, clocks and entropy" {
 
     var x: [8]u8 = undefined;
     var y: [8]u8 = undefined;
-    s.randomBytes(&x);
+    try s.randomBytes(&x);
     var again: SimSys = .init(testing.allocator, .{ .seed = 7 });
     defer again.deinit();
-    again.ops().randomBytes(&y);
+    try again.ops().randomBytes(&y);
     try testing.expectEqualSlices(u8, &x, &y);
     try testing.expectError(error.NotFound, s.listDir(testing.allocator, "/nowhere"));
     try testing.expectError(error.AccessDenied, s.listDir(testing.allocator, "/d/lock"));

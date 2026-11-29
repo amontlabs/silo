@@ -270,8 +270,8 @@ pub fn pollMany(fds: []PollFd, timeout_ms: i32) PollError!usize {
 }
 
 /// Makes reads and writes of `fd` return at once rather than wait.
-pub fn setNonBlocking(fd: Fd) void {
-    sys.setNonBlocking(fd);
+pub fn setNonBlocking(fd: Fd) error{NonBlockingFailed}!void {
+    return sys.setNonBlocking(fd);
 }
 
 /// Closes a socket, a listening one or a connection.
@@ -423,11 +423,11 @@ const TestListener = struct {
     fn make() !TestListener {
         var l: TestListener = .{ .fd = -1, .path_buf = undefined, .path_len = 0 };
         var rnd: [8]u8 = undefined;
-        sys.randomBytes(&rnd);
+        try sys.randomBytes(&rnd);
         const p = try sys.pathZ(&l.path_buf, "/tmp/silo-sock-{x}", .{std.mem.readInt(u64, &rnd, .little)});
         l.path_len = p.len;
         l.fd = try listen(p);
-        sys.setNonBlocking(l.fd);
+        try sys.setNonBlocking(l.fd);
         return l;
     }
 

@@ -220,7 +220,11 @@ pub const Engine = struct {
             error.SocketPathTooLong => return error.SocketPathTooLong,
             error.ListenFailed => return error.ListenFailed,
         };
-        socket.setNonBlocking(self.listen_fd);
+        errdefer socket.close(self.listen_fd);
+        socket.setNonBlocking(self.listen_fd) catch |err| switch (err) {
+            // A listening socket that waits would hold up the loop on every caller.
+            error.NonBlockingFailed => return error.ListenFailed,
+        };
         return self;
     }
 
@@ -392,7 +396,14 @@ pub const Engine = struct {
             socket.close(fd);
             return;
         }
-        socket.setNonBlocking(fd);
+        socket.setNonBlocking(fd) catch |err| switch (err) {
+            // A connection that waits would hold up the loop: it is not taken.
+            error.NonBlockingFailed => {
+                self.stats.accepts_failed += 1;
+                socket.close(fd);
+                return;
+            },
+        };
         switch (self.opts.origin) {
             .host => {},
             // In MVP nothing inside a computer may call: not a hello, a read, a follow, a
@@ -1415,7 +1426,10 @@ fn writeExportFile(ops: *const sys.Sys, dir: []const u8, name: []const u8, text:
 fn writeBundle(ops: *const sys.Sys, dest: []const u8, b: *const receipts.Bundle) (sys.WriteError || error{NameTooLong})!void {
     const parent = std.fs.path.dirname(dest).?;
     var name_buf: [96]u8 = undefined;
-    const staging_name = try ops.uniqueName(&name_buf, ".silo-export-");
+    const staging_name = ops.uniqueName(&name_buf, ".silo-export-") catch |err| switch (err) {
+        error.EntropyFailed => return error.WriteFailed,
+        error.NameTooLong => return error.NameTooLong,
+    };
     var staging_buf: sys.PathBuf = undefined;
     const staging = try sys.pathZ(&staging_buf, "{s}/{s}", .{ parent, staging_name });
     try ops.mkdirExclusive(staging);

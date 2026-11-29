@@ -790,7 +790,7 @@ const HelloListener = struct {
 
     fn start(self: *HelloListener) !std.Thread {
         var rnd: [4]u8 = undefined;
-        sys.randomBytes(&rnd);
+        try sys.randomBytes(&rnd);
         const dir = try sys.pathZ(&self.dir, "/tmp/silo-client-{x}", .{std.mem.readInt(u32, &rnd, .little)});
         self.dir_len = dir.len;
         try sys.mkdirPrivate(dir);

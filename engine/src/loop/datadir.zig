@@ -36,6 +36,7 @@ pub const StartError = error{
     VersionUnsupported,
     StateDamaged,
     NameTooLong,
+    EntropyFailed,
 };
 
 pub const DataDir = struct {
@@ -227,7 +228,7 @@ pub fn loadSealKey(dir: *const DataDir) StartError![seal_key_size]u8 {
         error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
         error.NameTooLong => return error.NameTooLong,
     }
-    ops.randomBytes(&key);
+    try ops.randomBytes(&key);
     errdefer std.crypto.secureZero(u8, &key);
     // Written whole beside its place, flushed, then renamed there: a stop mid-write never
     // leaves a key cut short.

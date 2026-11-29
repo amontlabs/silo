@@ -161,6 +161,7 @@ fn failureName(err: Failure) []const u8 {
         error.CountersExhausted => "counters_exhausted",
         error.OutOfMemory => "out_of_memory",
         error.ClockFailed => "clock_failed",
+        error.EntropyFailed => "entropy_failed",
         error.ListenFailed => "listen_failed",
         error.OpenFailed => "open_failed",
         error.WaitFailed => "wait_failed",
