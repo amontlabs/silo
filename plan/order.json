@@ -216,7 +216,6 @@
         "engine-program-and-clients",
         "core-and-its-loop-simulated",
         "record-queried-with-ordinary-tools",
-        "silo-command",
         "mac-app-design",
         "mac-app",
         "main-on-macos-first",
@@ -249,6 +248,7 @@
         "secrets-held-outside",
         "what-a-receipt-is",
         "agent-summary-beside-receipt",
+        "silo-command",
         "receipts-of-work"
       ]
     },
