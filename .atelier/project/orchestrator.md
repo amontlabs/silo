@@ -26,6 +26,10 @@ Decisions (rule 2b):
 
 Building, only a feature the owner took:
 1. `plan show <id>`: every entry it needs is done.
-2. Write `started` with today's date in the feature's file, commit it straight to `main` and push, before the first worker starts: the Workshop then shows the feature as being built. `plan check` refuses it until the feature is taken and its needs are done.
-3. Build it by the rules above. Each property it adds gets a check, and the property's `at` names that check's file.
-4. Write `built` with today's date in the feature's file, in the last branch, when every part is merged and proven. `plan check` refuses it until the feature's needs are done and each property it adds has its `at`. Push.
+2. Protocol-model gate, before starting the first build worker: check the four binary triggers in `guides/engineering.md` ("Protocol models before code") and write a `## Protocol model` section in the entry's notes.
+   - If any trigger matches: run a throwaway `trial/<id>` TLA+ model through `tools/tla/tlc` meeting every requirement in `guides/engineering.md`, record its results and Zig check mapping in the entry's notes, delete the trial branch, and pass the state table and Zig mapping in `decisions=` to the build worker and in `risks=` to round-1 reviewers.
+   - If none matches: write one line under `## Protocol model` stating why none of the four triggers applies. Ask `judge` when unsure.
+   - A round-1 reviewer or `judge` rejects any triggered protocol change that lacks a passing `## Protocol model` trial note or left a mapped invariant, liveness property or crash transition unenforced in Zig.
+3. Write `started` with today's date in the feature's file, commit it straight to `main` and push, before the first worker starts: the Workshop then shows the feature as being built. `plan check` refuses it until the feature is taken and its needs are done.
+4. Build it by the rules above. Each property it adds gets a check, and the property's `at` names that check's file.
+5. Write `built` with today's date in the feature's file, in the last branch, when every part is merged and proven. `plan check` refuses it until the feature's needs are done and each property it adds has its `at`. Push.
