@@ -1,0 +1,220 @@
+{
+ "engine": "kokoro",
+ "speed": 1.0,
+ "before": 0.4,
+ "between": 0.35,
+ "after": 0.6,
+ "voices": [
+  {
+   "id": "af_heart",
+   "label": "Heart",
+   "scenes": [
+    {
+     "sentences": [
+      {
+       "text": "An ordinary unit test checks one action at a time.",
+       "file": "voice/1862e9c053c42a4e.mp3",
+       "start": 0.4,
+       "length": 3.096
+      },
+      {
+       "text": "The test for setting up a computer passes, and the test for opening a port passes.",
+       "file": "voice/04400751b6f3bd2f.mp3",
+       "start": 3.846,
+       "length": 4.545
+      },
+      {
+       "text": "Real bugs hide between them.",
+       "file": "voice/2226552a1399e21a.mp3",
+       "start": 8.741,
+       "length": 1.488
+      },
+      {
+       "text": "Start setting up computer one, then open a port on it before setup finishes.",
+       "file": "voice/74daa9824e5aacc6.mp3",
+       "start": 10.579,
+       "length": 4.298
+      },
+      {
+       "text": "Setup fails and computer one disappears, yet the port answer still comes back done for a computer that is gone.",
+       "file": "voice/f897ba68adf053ed.mp3",
+       "start": 15.227,
+       "length": 6.678
+      }
+     ],
+     "total": 22.505
+    },
+    {
+     "sentences": [
+      {
+       "text": "Before testing more, we shrink what the code can even write down.",
+       "file": "voice/dedc02d1d8fc2893.mp3",
+       "start": 0.4,
+       "length": 3.426
+      },
+      {
+       "text": "Each kind of text gets its own type, so a secret name, a host, and an environment variable cannot be mixed up.",
+       "file": "voice/b7dd6ab85077eb7f.mp3",
+       "start": 4.176,
+       "length": 6.772
+      },
+      {
+       "text": "Each operation and its driver request now live in one row, so one can never outlive the other.",
+       "file": "voice/2eb57e9bd8571068.mp3",
+       "start": 11.298,
+       "length": 5.577
+      },
+      {
+       "text": "After every step, one checker walks every table and checks every link between them.",
+       "file": "voice/fab8de497ed8ce47.mp3",
+       "start": 17.225,
+       "length": 4.687
+      },
+      {
+       "text": "Add a new field without teaching the checker, and the engine will not compile.",
+       "file": "voice/73bea8658bc2aa13.mp3",
+       "start": 22.262,
+       "length": 3.985
+      }
+     ],
+     "total": 26.847
+    },
+    {
+     "sentences": [
+      {
+       "text": "Because the core touches no disk and no network, a simulator feeds it hundreds of thousands of random calls, failed drivers, and clock jumps.",
+       "file": "voice/efc133a7c2ee8fb8.mp3",
+       "start": 0.4,
+       "length": 8.637
+      },
+      {
+       "text": "We also run it with tiny tables of only four rows, so every limit fills up constantly instead of sitting untested.",
+       "file": "voice/89827e339f627ad9.mp3",
+       "start": 9.387,
+       "length": 7.325
+      },
+      {
+       "text": "A coverage gate counts two hundred and ninety behaviors, and fails if even one hits zero.",
+       "file": "voice/93c14ad64c03c7d2.mp3",
+       "start": 17.062,
+       "length": 5.185
+      },
+      {
+       "text": "A search also walks over nine hundred thousand reachable moves from the start, checking twenty-eight rules on every single step.",
+       "file": "voice/ac844511e414cd9f.mp3",
+       "start": 22.597,
+       "length": 7.12
+      },
+      {
+       "text": "When a rule breaks, a shrinker strips out the noise until only the two or three steps that caused it remain.",
+       "file": "voice/aec2048bca28dea9.mp3",
+       "start": 30.067,
+       "length": 5.854
+      }
+     ],
+     "total": 36.521
+    },
+    {
+     "sentences": [
+      {
+       "text": "Around the core sits the runtime: it saves state to disk, writes the record, and holds secrets in memory.",
+       "file": "voice/d93cba59d2cc0937.mp3",
+       "start": 0.4,
+       "length": 6.149
+      },
+      {
+       "text": "Now the runtime and the recorder reach the disk and the clock through one narrow interface.",
+       "file": "voice/5cc9043c3017624f.mp3",
+       "start": 6.899,
+       "length": 4.883
+      },
+      {
+       "text": "In tests, we swap in a fake machine with a memory cache in front of a disk, so unflushed writes vanish in a power cut.",
+       "file": "voice/5b09fd92343d5a3a.mp3",
+       "start": 12.132,
+       "length": 7.018
+      },
+      {
+       "text": "We crash that fake machine on every single disk call, across thirteen thousand crashes, including torn writes, trailing zeros, and failed flushes.",
+       "file": "voice/07bb342210609eab.mp3",
+       "start": 19.5,
+       "length": 8.911
+      },
+      {
+       "text": "After every crash, the engine restarts and checks that nothing it acknowledged was lost.",
+       "file": "voice/494e2ba4fa7bef51.mp3",
+       "start": 28.761,
+       "length": 4.957
+      }
+     ],
+     "total": 34.318
+    },
+    {
+     "sentences": [
+      {
+       "text": "To check that a secret never leaks, we run the exact same history twice: once with secret Alpha, and once with secret Omega.",
+       "file": "voice/31482cb1e2be6b57.mp3",
+       "start": 0.4,
+       "length": 7.629
+      },
+      {
+       "text": "We use tricky characters, escaped quotes, and base sixty-four, and try putting the secret into names, hosts, and labels.",
+       "file": "voice/578d99ab67c1e062.mp3",
+       "start": 8.379,
+       "length": 6.955
+      },
+      {
+       "text": "The fake machine scans every byte as it is written, over one and a half gigabytes in all, checking that neither secret appears anywhere.",
+       "file": "voice/d6a7f16ff196e83c.mp3",
+       "start": 15.684,
+       "length": 7.467
+      },
+      {
+       "text": "Then it compares the two records byte for byte, and they match identically.",
+       "file": "voice/00a94cf282bb3d56.mp3",
+       "start": 23.501,
+       "length": 3.921
+      },
+      {
+       "text": "That exact check caught an unpadded base sixty-four leak before we merged.",
+       "file": "voice/c59e79851fd78cbe.mp3",
+       "start": 27.772,
+       "length": 4.046
+      }
+     ],
+     "total": 32.418
+    },
+    {
+     "sentences": [
+      {
+       "text": "Rules written only in a prompt get forgotten, so a source check reads every file of the engine before anything merges.",
+       "file": "voice/031712f4d5052cdf.mp3",
+       "start": 0.4,
+       "length": 6.684
+      },
+      {
+       "text": "It refuses swallowed errors, direct disk calls that bypass the fake machine, and any test file that nothing runs.",
+       "file": "voice/c06af0be0951d286.mp3",
+       "start": 7.434,
+       "length": 6.975
+      },
+      {
+       "text": "Every check also carries a planted fault: a bug put in on purpose that the check must catch, proving the check works.",
+       "file": "voice/290f2dc315bd23fe.mp3",
+       "start": 14.759,
+       "length": 6.675
+      },
+      {
+       "text": "One command now runs all of this on every future feature, so the engine cannot quietly drift.",
+       "file": "voice/94f7ff11ddb68605.mp3",
+       "start": 21.784,
+       "length": 5.754
+      }
+     ],
+     "total": 28.138
+    }
+   ],
+   "total": 180.747
+  }
+ ]
+}

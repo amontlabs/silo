@@ -26,6 +26,7 @@ films, for the owner. The site plays each film by itself (see [On the site](#on-
 | Film | Kind | Scenes |
 |---|---|---|
 | `engine-one-call` | teaches | 6 |
+| `engine-checking` | teaches | 6 |
 | `what-silo-knows` | decides | 7 |
 | `actions-and-kinds` | decides | 6 |
 | `rules-and-precautions` | decides | 8 |

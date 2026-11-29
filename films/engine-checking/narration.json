@@ -1,0 +1,52 @@
+{
+  "speed": 1.0,
+  "voices": [
+    {
+      "id": "af_heart",
+      "label": "Heart"
+    }
+  ],
+  "scenes": [
+    [
+      "An ordinary unit test checks one action at a time.",
+      "The test for setting up a computer passes, and the test for opening a port passes.",
+      "Real bugs hide between them.",
+      "Start setting up computer one, then open a port on it before setup finishes.",
+      "Setup fails and computer one disappears, yet the port answer still comes back done for a computer that is gone."
+    ],
+    [
+      "Before testing more, we shrink what the code can even write down.",
+      "Each kind of text gets its own type, so a secret name, a host, and an environment variable cannot be mixed up.",
+      "Each operation and its driver request now live in one row, so one can never outlive the other.",
+      "After every step, one checker walks every table and checks every link between them.",
+      "Add a new field without teaching the checker, and the engine will not compile."
+    ],
+    [
+      "Because the core touches no disk and no network, a simulator feeds it hundreds of thousands of random calls, failed drivers, and clock jumps.",
+      "We also run it with tiny tables of only four rows, so every limit fills up constantly instead of sitting untested.",
+      "A coverage gate counts two hundred and ninety behaviors, and fails if even one hits zero.",
+      "A search also walks over nine hundred thousand reachable moves from the start, checking twenty-eight rules on every single step.",
+      "When a rule breaks, a shrinker strips out the noise until only the two or three steps that caused it remain."
+    ],
+    [
+      "Around the core sits the runtime: it saves state to disk, writes the record, and holds secrets in memory.",
+      "Now the runtime and the recorder reach the disk and the clock through one narrow interface.",
+      "In tests, we swap in a fake machine with a memory cache in front of a disk, so unflushed writes vanish in a power cut.",
+      "We crash that fake machine on every single disk call, across thirteen thousand crashes, including torn writes, trailing zeros, and failed flushes.",
+      "After every crash, the engine restarts and checks that nothing it acknowledged was lost."
+    ],
+    [
+      "To check that a secret never leaks, we run the exact same history twice: once with secret Alpha, and once with secret Omega.",
+      "We use tricky characters, escaped quotes, and base sixty-four, and try putting the secret into names, hosts, and labels.",
+      "The fake machine scans every byte as it is written, over one and a half gigabytes in all, checking that neither secret appears anywhere.",
+      "Then it compares the two records byte for byte, and they match identically.",
+      "That exact check caught an unpadded base sixty-four leak before we merged."
+    ],
+    [
+      "Rules written only in a prompt get forgotten, so a source check reads every file of the engine before anything merges.",
+      "It refuses swallowed errors, direct disk calls that bypass the fake machine, and any test file that nothing runs.",
+      "Every check also carries a planted fault: a bug put in on purpose that the check must catch, proving the check works.",
+      "One command now runs all of this on every future feature, so the engine cannot quietly drift."
+    ]
+  ]
+}

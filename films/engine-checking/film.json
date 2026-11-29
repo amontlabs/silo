@@ -1,0 +1,45 @@
+{
+  "id": "engine-checking",
+  "kind": "teaches",
+  "title": "How Silo checks its engine",
+  "line": "Silo shrinks what bad states can exist, checks every rule on every step, and crashes a fake machine thousands of times.",
+  "shows": [
+    "engine-states-and-failures",
+    "tigerstyle-by-place",
+    "core-and-its-loop-simulated",
+    "simulator-faults",
+    "liveness-has-a-number",
+    "fuzz-untrusted-parsers",
+    "check-must-catch-a-fault",
+    "every-check-runs",
+    "absent-failed-empty"
+  ],
+  "words": [
+    {
+      "word": "invariant",
+      "means": "a rule about the engine's tables that must hold after every single step, such as every port pointing at a live computer."
+    },
+    {
+      "word": "coverage gate",
+      "means": "a list of behaviors the simulator must actually hit; if even one hits zero, the check fails."
+    },
+    {
+      "word": "shrinker",
+      "means": "the step that strips noise from a failing history until only the two or three steps that caused the bug remain."
+    },
+    {
+      "word": "fake machine",
+      "means": "an in-memory disk and clock with a cache and a durable layer, so tests can cut power on any write."
+    },
+    {
+      "word": "planted fault",
+      "means": "a bug put in on purpose that a check must catch, proving the check itself works."
+    }
+  ],
+  "clear": true,
+  "test": {
+    "question": "You add a new table to the engine's core state and forget to wire it into the checks. What stops you before the code can merge?",
+    "answer": "First, the core will not compile until `core/invariants.zig` classifies the new table and its IDs. Second, the simulator and source check require every new call, error, and test file to be wired, reached, and hit at least once."
+  },
+  "wrong": "Have you seen a test suite stay green while a real crash, leak, or untested edge case slipped through? Note it here so we turn it into a fault or a planted check."
+}
