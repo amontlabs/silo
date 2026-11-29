@@ -10,14 +10,14 @@
 //! - `coverage.zig`: what a run met, and the gate that fails a run that never met something.
 //! - `shrink.zig`: a failing history, shrunk by removing actions until none can be removed.
 //! - `explore.zig`: every state the core reaches within a bound, breadth first, and every law
-//!   on every transition between them.
-//! - `reads.zig`, `bench.zig`, `same.zig`: reads answered from the state, the core alone, and
-//!   values compared as the codec reads them.
+//!   on every transition between them. It says how many moves from its starts it is complete.
+//! - `reads.zig`, `bench.zig`, `same.zig`: the reads the core's tables answer, the core alone,
+//!   and values compared as the codec reads them.
 //!
 //! The command runs a range of seeds, then the exhaustive search. It fails on the first law a
-//! history breaks, and prints the smallest history it found that still breaks it; it fails when
-//! every law held and the run never met something the gate tracks; and it fails on the first
-//! law a transition of the search breaks, with the moves that lead to it.
+//! history breaks, and prints the smallest history it found that still breaks that law in the
+//! same way; it fails when every law held and the run never met something the gate tracks; and
+//! it fails on the first law a transition of the search breaks, with the moves that lead to it.
 
 const std = @import("std");
 const engine = @import("engine");
@@ -46,8 +46,11 @@ pub fn Sim(comptime core_fault: core.Planted) type {
         world: *world.World(core_fault),
         history: History = .{},
         action: *Action,
-        /// The law a shrunk history has to break to count as failing the same way.
+        /// What a shrunk history has to break to count as failing the same way: the law, and
+        /// what was wrong under it. One law can break in several ways, and a history that breaks
+        /// it in another way is another failure.
         law: laws.Law = .state_holds_its_invariants,
+        detail: []const u8 = "",
 
         pub fn init(gpa: std.mem.Allocator, options: world.Options) !Self {
             const w = try world.World(core_fault).init(gpa, options);
@@ -79,19 +82,24 @@ pub fn Sim(comptime core_fault: core.Planted) type {
                 try s.history.append(s.gpa, s.action);
                 try s.world.apply(s.action);
             }
-            if (s.world.violation) |v| s.law = v.law;
+            if (s.world.violation) |v| {
+                s.law = v.law;
+                s.detail = v.detail;
+            }
             return s.world.violation;
         }
 
-        /// Whether `candidate`, run from the start, breaks the law the last history broke.
+        /// Whether `candidate`, run from the start, breaks the law the last history broke, in
+        /// the way it broke it.
         pub fn fails(s: *Self, candidate: *const History) !bool {
             try s.world.reset();
             try s.world.run(candidate, s.action);
             const v = s.world.violation orelse return false;
-            return v.law == s.law;
+            return v.law == s.law and std.mem.eql(u8, v.detail, s.detail);
         }
 
-        /// The smallest history found that breaks the law the last history broke.
+        /// The smallest history found that breaks the law the last history broke, in the way it
+        /// broke it.
         pub fn shrunk(s: *Self, stats: *shrink.Stats) !History {
             return shrink.minimize(s.gpa, &s.history, s, stats);
         }
@@ -180,7 +188,7 @@ fn report(sim: *Sim(.none), violation: world.Violation, seed: u64, steps: u64) !
     }
     // A history is its seed and its length: run again, it fails the same way.
     const again = try sim.run(seed, steps);
-    const same_way = if (again) |v| v.step == violation.step and v.law == violation.law else false;
+    const same_way = if (again) |v| v.step == violation.step and v.law == violation.law and std.mem.eql(u8, v.detail, violation.detail) else false;
     std.debug.print("{s}: zig build sim -Dseed={d} -Dseeds=1 -Dsteps={d}\n", .{
         if (same_way) "reproduce with" else "did not fail again the same way (report it as flaky):",
         seed,
@@ -225,8 +233,38 @@ test "fixed seeds: every law holds, and every bucket the gate tracks is met" {
         total.printHoles();
         return error.TestUnexpectedResult;
     }
-    // Every law was checked, the laws read from one transition once for every input.
-    for (laws.transition_laws) |entry| try testing.expect(total.laws.get(entry.law) >= total.inputs);
+    // A law is counted when an input is one of its cases: the one that reads every state, for
+    // every input; one that reads only a register or only a refusal, for fewer. The gate above
+    // already failed if one was never counted.
+    try testing.expect(total.laws.get(.state_holds_its_invariants) >= total.inputs);
+    try testing.expect(total.laws.get(.every_input_gets_its_answer) >= total.inputs);
+    try testing.expect(total.laws.get(.sessions_evict_the_one_used_longest_ago) < total.inputs / 4);
+    // A call the core carried out is a case of the law of reasons, and of one of the two laws of
+    // accepted and of refused calls: the three counts add up. Each is at least the calls that
+    // stayed, since a call lost in a stop of the engine was read by the laws too.
+    var accepted_calls: u64 = 0;
+    var refused_calls: u64 = 0;
+    for (std.enums.values(coverage.CallKind)) |kind| {
+        accepted_calls += total.calls.get(kind).get(.accepted);
+        refused_calls += total.calls.get(kind).get(.refused);
+    }
+    const accepted_read = total.laws.get(.accepted_call_does_what_it_answers);
+    const refused_read = total.laws.get(.refused_call_changes_only_its_session);
+    try testing.expectEqual(total.laws.get(.call_is_refused_for_a_reason_that_holds), accepted_read + refused_read);
+    try testing.expect(accepted_read >= accepted_calls and accepted_read < accepted_calls + total.steps / 50);
+    try testing.expect(refused_read >= refused_calls and refused_read < refused_calls + total.steps / 50);
+    // And every operation that ended is a case of the law of what its end leaves.
+    var ended: u64 = 0;
+    for (std.enums.values(std.meta.Tag(core.Work))) |work| {
+        for (std.enums.values(core.moves.Outcome)) |outcome| ended += total.works.get(work).get(outcome);
+    }
+    const ended_read = total.laws.get(.operation_ends_as_its_work_says);
+    try testing.expect(ended_read >= ended and ended_read < ended + total.steps / 50);
+    // Only the reads the core's tables answer were made, and each of them was.
+    try testing.expectEqual(@as(usize, 7), total.reads.len);
+    var reads_made: u64 = 0;
+    for (total.reads) |made| reads_made += made;
+    try testing.expectEqual(reads_made, total.laws.get(.read_agrees_with_state));
 }
 
 test "the same seed gives the same run" {
@@ -281,7 +319,7 @@ test "planted in the loop around the core: every fault is caught by its law" {
         try catches(.none, fault);
         planted += 1;
     }
-    try testing.expectEqual(@as(usize, 9), planted);
+    try testing.expectEqual(@as(usize, 11), planted);
 }
 
 /// The faults planted in the core itself, and the fault of the list each one is.
@@ -359,6 +397,12 @@ test "a failing history of more than a hundred steps is shrunk to the three that
     try testing.expect(small.len() <= 3);
     try testing.expectEqual(full, stats.prefix);
     try testing.expect(try sim.fails(&small));
+    // It breaks the same law in the same way, not another failure under that law.
+    try testing.expectEqual(violation.law, sim.world.violation.?.law);
+    try testing.expectEqualStrings(violation.detail, sim.world.violation.?.detail);
+    sim.detail = "another way to break the same law";
+    try testing.expect(!try sim.fails(&small));
+    sim.detail = violation.detail;
     // Nothing more can be removed: without any one of its actions it does not fail.
     var less: History = .{};
     defer less.deinit(testing.allocator);

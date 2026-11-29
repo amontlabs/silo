@@ -9,8 +9,17 @@
 //! a few moves of a start.
 //!
 //! Two states are one when they differ only by what no later input can tell apart (`Canon`): the
-//! numbers of their ids, their sessions, their events, the clock but for how old each link is.
-//! Without that every path would lead to a state of its own, and no state would be met twice.
+//! numbers of their ids, their sessions but for whether their table is full, their events, the
+//! clock but for how old each link is. Without that every path would lead to a state of its own,
+//! and no state would be met twice.
+//!
+//! The search holds a bounded number of states, so it says how far it is complete
+//! (`Report.complete_depth`): every state within that many moves of a start is held, and every
+//! move from each of them was made. Deeper, it holds only the states it met before its bound.
+//!
+//! What a session remembers is left out of what tells two states apart, so the search holds the
+//! sessions' own laws by sending calls again (`sendAgain`): each call that leads to a new state,
+//! and one in `refused_again_stride` of the calls refused with each failure.
 
 const std = @import("std");
 const engine = @import("engine");
@@ -73,8 +82,9 @@ const readings: std.enums.EnumFieldStruct(std.meta.FieldEnum(State), Reading, nu
     .awake_ns = .left_out,
     // An id is told apart from another only by being the same or not.
     .next = .left_out,
-    // A session's last call changes nothing for its next one; the search repeats each call it
-    // makes to hold the session's own laws.
+    // A session's last call changes nothing for its next one; the search sends calls again to
+    // hold the session's own laws. Whether the table is full is read apart: a register then
+    // pushes a session out.
     .sessions = .left_out,
     .computers = .read,
     .secrets = .read,
@@ -127,6 +137,8 @@ const Canon = struct {
         // Whether a checkpoint was made that the state no longer names: a restore of it is
         // accepted.
         c.put(&.{@intFromBool(state.next.checkpoint - 1 > c.named)});
+        // Whether the table of sessions is full: a register then pushes one out.
+        c.put(&.{@intFromBool(state.sessions.len == limits.sessions)});
         return c.hasher.final();
     }
 
@@ -252,6 +264,9 @@ pub const Root = enum {
     /// one short of a full table, up to five. Two links wait for an answer, so that two more
     /// operations can be asked for at once.
     crowded,
+    /// Nothing is set up, and the table of sessions is full. One session was pushed out of it
+    /// already, and the search's own was used last: a register pushes another out.
+    sessions_full,
 };
 
 const BuildError = Bench.Error || error{RootNotBuilt};
@@ -343,6 +358,15 @@ fn build(root: Root, b: *Bench) BuildError!void {
             for (calls[0..@min(limits.operations - 1, calls.len)]) |call| _ = try accepted(try b.call(call));
             for (0..2) |_| try b.observe(.{ .link_requested = .{ .computer = main, .url = text(api.Url, url), .callback_port = null } });
         },
+        .sessions_full => {
+            // The search's session is the first of the table. Others fill it.
+            for (1..limits.sessions) |_| try b.apply(&.{ .register = .{ .origin = .host } });
+            // The search's session is used, so it is no longer the one used longest ago: one
+            // more register pushes out the session registered after it.
+            _ = try b.call(.{ .computers_start = .{ .computer = ids.make(ids.ComputerId, 1) } });
+            try b.apply(&.{ .register = .{ .origin = .host } });
+            if (b.state.sessions.len != limits.sessions or b.state.sessions.items[0].id != b.session) return error.RootNotBuilt;
+        },
     }
 }
 
@@ -385,6 +409,13 @@ pub const Race = enum {
     full_links_push_the_oldest_out,
     /// A call was refused because no operation had room.
     no_room_for_an_operation,
+    /// A drop of main was refused as a drop of main while its setup was under way, not as
+    /// something under way.
+    drop_of_main_being_set_up_refused,
+    /// A register pushed the session used longest ago out of a full table.
+    register_pushed_a_session_out,
+    /// A call of a session that was pushed out of the table was refused.
+    evicted_session_refused,
 };
 
 /// Whether a search of this build meets `race`. A table of the size `prod` gives it does not
@@ -399,7 +430,7 @@ pub fn raceIsMet(race: Race) bool {
         .drop_refused_while_forked_from, .port_finished_before_it_opened, .port_finished_while_its_closing_failed => true,
         .failed_checkpoint_refused, .checkpoint_being_made_refused, .fork_first_checkpoint_names_its_origin => true,
         .restore_names_the_checkpoint_left, .failed_restore_changes_nothing, .deleted_secret_takes_its_attachments => true,
-        .callback_port_busy => true,
+        .callback_port_busy, .drop_of_main_being_set_up_refused, .register_pushed_a_session_out, .evicted_session_refused => true,
     };
 }
 
@@ -465,6 +496,12 @@ fn noteRaces(t: *const laws.Transition, races: *Races) void {
             .checkpoints_restore => |a| a.checkpoint,
             .checkpoints_fork => |*a| a.checkpoint,
             .computers_drop => |a| blk: {
+                if (laws.rowOf(&before.computers, a.computer)) |was| {
+                    switch (was.role) {
+                        .main => if (was.state == .setting_up and laws.refusedWith(reply, &.{.cannot_drop_main})) met(races, .drop_of_main_being_set_up_refused),
+                        .fork => {},
+                    }
+                }
                 if (laws.refusedWith(reply, &.{.operation_under_way})) {
                     for (before.operations.constSlice()) |*op| {
                         switch (op.work) {
@@ -501,12 +538,26 @@ fn noteRaces(t: *const laws.Transition, races: *Races) void {
             }
         }
     }
+}
+
+/// The races told from an input that is no call the core carried out.
+fn noteSessionsAndLinks(t: *const laws.Transition, races: *Races) void {
+    const before = t.before;
     switch (t.input.*) {
         .observation => |o| switch (o) {
             .link_requested => if (t.out.changed and before.links.len == limits.links) met(races, .full_links_push_the_oldest_out),
             .port_finished => {},
         },
-        .register, .request, .driver, .clock => {},
+        .register => |r| switch (r.origin) {
+            .host => if (before.sessions.len == limits.sessions and t.after.sessions.len == limits.sessions) met(races, .register_pushed_a_session_out),
+            .computer => {},
+        },
+        // A session that was given and that the table no longer holds.
+        .request => |*r| if (!t.out.changed and r.history == before.history and laws.rowOf(&before.sessions, r.session) == null and ids.raw(r.session) < before.next.session) {
+            const reply = laws.replyOf(t) orelse return;
+            if (laws.refusedWith(reply, &.{.session_evicted})) met(races, .evicted_session_refused);
+        },
+        .driver, .clock => {},
     }
 }
 
@@ -516,9 +567,13 @@ fn noteRaces(t: *const laws.Transition, races: *Races) void {
 
 pub const Options = struct {
     /// The most states the search holds. It stops taking new ones there, and still makes every
-    /// move from each state it holds.
+    /// move from each state it holds. It holds every start at least.
     states_max: usize = 12_000,
 };
+
+/// Of the calls refused with one failure, one in this many is sent again, the first of them
+/// among those. A refused call leads to no new state, so nothing else sends it again.
+pub const refused_again_stride: u64 = 32;
 
 pub const Found = struct {
     law: laws.Law,
@@ -540,10 +595,21 @@ pub const Report = struct {
     met_again: u64 = 0,
     /// States it reached and could not hold: the bound was met.
     left_out: u64 = 0,
-    /// The most moves from a start to a state it held.
-    depth: usize = 0,
-    /// Steps made beyond the moves: each new state's calls sent again, and every state settled.
+    /// How far the search is complete: every state within this many moves of a start is held,
+    /// and every move from each of them was made. It is `max_depth` when the bound was never
+    /// met: the search then held every state there is.
+    complete_depth: usize = 0,
+    /// The most moves from a start to a state it held. Past `complete_depth`, it held only the
+    /// states it met before its bound.
+    max_depth: usize = 0,
+    /// Steps made beyond the moves: calls sent again, and every state settled.
     probes: u64 = 0,
+    /// Calls sent again: those that led to a new state, and some of those that were refused.
+    sent_again: u64 = 0,
+    /// Calls the core carried out and refused, by the failure it refused them with, and how
+    /// many of them were sent again.
+    refused: std.EnumArray(api.ErrorCode, u64) = .initFill(0),
+    refused_again: std.EnumArray(api.ErrorCode, u64) = .initFill(0),
     cov: coverage.Coverage = .{},
     races: Races = .initFill(0),
     found: ?Found = null,
@@ -592,8 +658,11 @@ pub fn Explorer(comptime core_fault: core.Planted) type {
         /// The state moves are being made from, and the move being made.
         at_node: usize = 0,
         at_move: ?usize = null,
+        /// How many moves from a start the first state left out was.
+        cut_depth: ?usize = null,
 
         pub fn init(gpa: std.mem.Allocator, options: Options) !*Self {
+            if (options.states_max < std.enums.values(Root).len) return error.InvalidOptions;
             var arena_state = std.heap.ArenaAllocator.init(gpa);
             errdefer arena_state.deinit();
             const arena = arena_state.allocator();
@@ -658,23 +727,26 @@ pub fn Explorer(comptime core_fault: core.Planted) type {
             if (e.nodes.items.len >= e.options.states_max) {
                 // The bound is met: the state is not held, and is counted each time it is met.
                 _ = e.seen.remove(entry.key_ptr.*);
+                // States are held in the order of their depth, so every state closer to a start
+                // than the first one left out is held.
+                if (e.cut_depth == null) e.cut_depth = depth;
                 e.report.left_out += 1;
                 return false;
             }
             const encoded = try api.encodeToBuffer(State, e.state, e.encoded);
             try e.nodes.append(e.gpa, .{ .start = e.bytes.items.len, .len = @intCast(encoded.len), .parent = parent, .move = @intCast(move), .depth = @intCast(depth) });
             try e.bytes.appendSlice(e.gpa, encoded);
-            e.report.depth = @max(e.report.depth, depth);
+            e.report.max_depth = @max(e.report.max_depth, depth);
             return true;
         }
 
         /// What only a new state is held to: it is saved and read back the same, and each read
         /// answered from what a client holds of it is the read answered from it.
         fn checkNew(e: *Self, depth: usize) !void {
-            e.report.cov.checked(.saved_state_round_trips);
             if (laws.tablesReadBack(e.state, e.back, e.saved_b, 0)) |detail| return e.fail(.saved_state_round_trips, detail, depth);
             const saved = try core.codec.encodeState(e.state, 1, e.saved_a);
             if (laws.readsBack(saved, 1, e.state, e.back, e.saved_b)) |detail| return e.fail(.saved_state_round_trips, detail, depth);
+            e.report.cov.checked(.saved_state_round_trips);
 
             const view = e.follower.view();
             const computer = if (e.state.computers.len > 0) e.state.computers.items[0].id else ids.make(ids.ComputerId, 1);
@@ -689,16 +761,19 @@ pub fn Explorer(comptime core_fault: core.Planted) type {
                 .{ .ports = .{ .list = .{ .computer = computer } } },
             };
             for (&asked) |*call| {
-                e.report.cov.checked(.read_agrees_with_state);
-                e.report.cov.reads[coverage.reads.indexOf(call)] += 1;
+                // Each is a read the core's tables answer.
+                const bucket = coverage.reads.indexOf(call) orelse return error.ReadNotOfTheCore;
                 if (reads.agrees(e.state, view, call, e.answer_a, e.answer_b)) |detail| return e.fail(.read_agrees_with_state, detail, depth);
+                e.report.cov.checked(.read_agrees_with_state);
+                e.report.cov.reads[bucket] += 1;
             }
         }
 
         /// A call the search just made, sent again: the same call, the same number with other
-        /// content, an older number, and a number that skips one. Each is held to the laws, and
-        /// none changes the state.
+        /// content, an older number, and a number that skips one. Each is held to the laws, the
+        /// law of repeats among them, and none changes the state.
         fn sendAgain(e: *Self, request: *const input.Request, depth: usize) !void {
+            e.report.sent_again += 1;
             const other: input.Call = .{ .computers_start = .{ .computer = ids.make(ids.ComputerId, std.math.maxInt(u32)) } };
             const sends = [_]struct { number: u64, other_content: bool }{
                 .{ .number = request.number, .other_content = false },
@@ -718,7 +793,6 @@ pub fn Explorer(comptime core_fault: core.Planted) type {
                 e.probe.* = .{ .request = again };
                 laws.snapshot(e.after, e.state);
                 e.report.probes += 1;
-                e.report.cov.checked(.repeated_call_does_nothing_twice);
                 const t = try e.step(e.probe, e.after, depth) orelse return;
                 if (t.out.changed) return e.fail(.repeated_call_does_nothing_twice, "a call sent again changed the state", depth);
             }
@@ -727,6 +801,9 @@ pub fn Explorer(comptime core_fault: core.Planted) type {
         /// The faults stop on `e.state`: every driver answers, then the clock ticks while the
         /// core asks. Each liveness law holds within its number.
         fn settle(e: *Self, depth: usize) !void {
+            // A liveness law is counted when it had something to bring to an end.
+            const under_way = e.state.operations.len != 0;
+            const pending = e.state.links.len != 0;
             var answers: usize = 0;
             while (e.state.operations.len > 0 and answers < laws.bounds.drain_answers) : (answers += 1) {
                 const op = &e.state.operations.items[0];
@@ -735,8 +812,8 @@ pub fn Explorer(comptime core_fault: core.Planted) type {
                 e.report.probes += 1;
                 _ = try e.step(e.probe, e.after, depth) orelse return;
             }
-            e.report.cov.checked(.operations_end_once_drivers_answer);
             if (laws.operationsEnded(e.state)) |detail| return e.fail(.operations_end_once_drivers_answer, detail, depth);
+            if (under_way) e.report.cov.checked(.operations_end_once_drivers_answer);
             const awake = e.state.awake_ns + limits.link_ttl_ns;
             var ticks: usize = 0;
             while (ticks < laws.bounds.expiry_ticks) : (ticks += 1) {
@@ -747,8 +824,19 @@ pub fn Explorer(comptime core_fault: core.Planted) type {
                 const due = e.out.deadline_awake_ns orelse break;
                 if (due > awake) break;
             }
-            e.report.cov.checked(.links_resolve_once_their_time_passed);
             if (laws.linksResolved(e.state)) |detail| return e.fail(.links_resolve_once_their_time_passed, detail, depth);
+            if (pending) e.report.cov.checked(.links_resolve_once_their_time_passed);
+        }
+
+        /// Counts a call the core carried out and refused with `code`, and gives whether it is
+        /// one the search sends again: one in `refused_again_stride` of those refused with that
+        /// failure, the first among them.
+        fn againDue(e: *Self, code: api.ErrorCode) bool {
+            e.report.refused.getPtr(code).* += 1;
+            const sent = e.report.refused_again.getPtr(code);
+            if (sent.* * refused_again_stride >= e.report.refused.get(code)) return false;
+            sent.* += 1;
+            return true;
         }
 
         /// Runs the search from every root.
@@ -785,25 +873,35 @@ pub fn Explorer(comptime core_fault: core.Planted) type {
                     const t = try e.step(body, e.before, depth) orelse break;
                     e.report.cov.record(&t);
                     noteRaces(&t, &e.report.races);
+                    noteSessionsAndLinks(&t, &e.report.races);
                     // A client that gets every event of the move shows the state it leaves.
                     e.follower.resetTo(e.base_view);
-                    e.report.cov.checked(.client_follows_every_event);
                     if (laws.follow(e.follower, &t)) |detail| e.fail(.client_follows_every_event, detail, depth);
                     e.follower.view().check() catch |err| e.fail(.state_holds_its_invariants, @errorName(err), depth);
                     if (e.report.found != null) break;
+                    if (t.out.events != null) e.report.cov.checked(.client_follows_every_event);
 
-                    if (try e.hold(@intCast(head), index, depth)) {
-                        try e.checkNew(depth);
-                        switch (body.*) {
-                            .request => |*r| if (t.out.changed) try e.sendAgain(r, depth),
-                            .register, .driver, .observation, .clock => {},
-                        }
+                    const new = try e.hold(@intCast(head), index, depth);
+                    if (new) try e.checkNew(depth);
+                    if (e.report.found != null) break;
+                    switch (body.*) {
+                        // A call the core carried out is sent again when it led to a new state,
+                        // or when it was refused and is one of those the search sends again.
+                        .request => |*r| if (t.out.changed) {
+                            const refused: ?api.ErrorCode = if (laws.replyOf(&t)) |reply| laws.refusalOf(reply) else null;
+                            const again = if (refused) |code| e.againDue(code) else false;
+                            if (new or again) try e.sendAgain(r, depth);
+                        },
+                        .register, .driver, .observation, .clock => {},
                     }
                     if (e.report.found != null) break;
                     same.rewindState(e.state, e.base);
                 }
             }
             e.report.states = e.nodes.items.len;
+            // Complete as far as the last depth before the first state left out; with none left
+            // out, as far as the search went.
+            e.report.complete_depth = if (e.cut_depth) |cut| cut - 1 else e.report.max_depth;
             return &e.report;
         }
 
@@ -821,14 +919,20 @@ pub fn Explorer(comptime core_fault: core.Planted) type {
         /// Prints how much the search covered.
         pub fn printSummary(e: *const Self) void {
             const report = &e.report;
-            std.debug.print("explore: {d} states, {d} transitions between them, {d} of which met a state again and {d} a state past the bound; {d} moves deep; {d} more steps of calls sent again and of settling\n", .{
+            std.debug.print("explore: {d} states, {d} transitions between them, {d} of which met a state again and {d} a state past the bound\n", .{
                 report.states,
                 report.transitions,
                 report.met_again,
                 report.left_out,
-                report.depth,
-                report.probes,
             });
+            if (report.left_out == 0) {
+                std.debug.print("explore: complete: every state there is from the starts is held, the deepest {d} moves from a start, and every move from each was made\n", .{report.max_depth});
+            } else {
+                std.debug.print("explore: complete to {d} moves from a start: every state that close is held, and every move from each was made; the deepest state held is {d} moves from a start\n", .{ report.complete_depth, report.max_depth });
+            }
+            var refused_again: u64 = 0;
+            for (std.enums.values(api.ErrorCode)) |code| refused_again += report.refused_again.get(code);
+            std.debug.print("explore: {d} more steps of calls sent again and of settling; {d} calls sent again, {d} of them refused calls\n", .{ report.probes, report.sent_again, refused_again });
             for (std.enums.values(Race)) |race| {
                 if (raceIsMet(race)) std.debug.print("  {s}: {d}\n", .{ @tagName(race), report.races.get(race) });
             }
@@ -879,16 +983,171 @@ const Moves = struct {
         try m.list.append(m.gpa, body);
     }
 
-    /// A call of the search's session, under its next number.
-    fn call(m: *Moves, origin: api.CallerOrigin, c: input.Call) !void {
+    fn callAs(m: *Moves, origin: api.CallerOrigin, history: ids.HistoryId, session: ids.SessionId, number: u64, c: input.Call) !void {
         try m.add(.{ .request = .{
             .origin = origin,
-            .history = m.state.history,
-            .session = m.state.sessions.items[0].id,
-            .number = m.number,
+            .history = history,
+            .session = session,
+            .number = number,
             .content_hash = api.digest(input.Call, &c),
             .call = c,
         } });
+    }
+
+    /// A call of the search's session, under its next number.
+    fn call(m: *Moves, origin: api.CallerOrigin, c: input.Call) !void {
+        try m.callAs(origin, m.state.history, m.state.sessions.items[0].id, m.number, c);
+    }
+
+    /// A computer the state does not hold.
+    fn nowhere(m: *const Moves) ids.ComputerId {
+        return ids.make(ids.ComputerId, m.state.next.computer);
+    }
+
+    /// A session the table does not hold: the first that was given and pushed out, or else the
+    /// next one, never given.
+    fn sessionNotHeld(m: *const Moves) ids.SessionId {
+        var raw: u64 = 1;
+        while (raw < m.state.next.session) : (raw += 1) {
+            if (laws.rowOf(&m.state.sessions, ids.make(ids.SessionId, raw)) == null) break;
+        }
+        return ids.make(ids.SessionId, raw);
+    }
+
+    /// The calls the core refuses before it reads them: one from inside a computer, one of a
+    /// session the table does not hold, and one of a session of another history.
+    fn callsOfNoSession(m: *Moves) !void {
+        const start: input.Call = .{ .computers_start = .{ .computer = m.nowhere() } };
+        try m.call(.computer, start);
+        try m.callAs(.host, m.state.history, m.sessionNotHeld(), 1, start);
+        try m.callAs(.host, ids.make(ids.HistoryId, ids.raw(m.state.history) + 1), m.state.sessions.items[0].id, m.number, start);
+    }
+
+    /// Every call of `kind` the search makes: on every row it can name, and for each table one
+    /// call on a row the state does not hold. A call added to the core does not compile until it
+    /// has its moves here.
+    fn calls(m: *Moves, comptime kind: coverage.CallKind) !void {
+        const state = m.state;
+        const the_host = text(api.Host, host);
+        var hosts: api.SecretHosts = .{};
+        hosts.appendAssumeCapacity(the_host);
+        switch (kind) {
+            .computers_setup => try m.call(.host, .{ .computers_setup = .{ .name = text(api.ComputerName, "main"), .network_mode = .limited } }),
+            .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop => {
+                if (kind == .computers_start) try m.call(.host, .{ .computers_start = .{ .computer = m.nowhere() } });
+                for (state.computers.constSlice()) |*c| try m.call(.host, @unionInit(input.Call, @tagName(kind), .{ .computer = c.id }));
+            },
+            .network_set_mode => for (state.computers.constSlice()) |*c| {
+                try m.call(.host, .{ .network_set_mode = .{ .computer = c.id, .mode = nextMode(c.network_mode) } });
+            },
+            .network_allow_host => for (state.computers.constSlice()) |*c| {
+                try m.call(.host, .{ .network_allow_host = .{ .computer = c.id, .host = the_host } });
+            },
+            .network_revoke_host => for (state.computers.constSlice()) |*c| {
+                try m.call(.host, .{ .network_revoke_host = .{ .computer = c.id, .host = the_host } });
+            },
+            .secrets_add => {
+                try m.call(.host, .{ .secrets_add = .{ .name = numbered(api.SecretName, "s", state.next.secret), .allowed_hosts = hosts, .value_digest = @splat(0) } });
+                // No host, and a name another secret has.
+                try m.call(.host, .{ .secrets_add = .{ .name = numbered(api.SecretName, "none", state.next.secret), .allowed_hosts = .{}, .value_digest = @splat(0) } });
+                if (state.secrets.len > 0) try m.call(.host, .{ .secrets_add = .{ .name = state.secrets.items[0].name, .allowed_hosts = hosts, .value_digest = @splat(0) } });
+            },
+            .secrets_attach => for (state.secrets.constSlice()) |*s| {
+                for (state.computers.constSlice()) |*c| {
+                    for (env_vars) |env_var| {
+                        try m.call(.host, .{ .secrets_attach = .{ .secret = s.id, .computer = c.id, .env_var = text(api.EnvVar, env_var) } });
+                    }
+                }
+            },
+            .secrets_detach => for (state.secrets.constSlice()) |*s| {
+                for (state.computers.constSlice()) |*c| try m.call(.host, .{ .secrets_detach = .{ .secret = s.id, .computer = c.id } });
+            },
+            .secrets_delete => {
+                try m.call(.host, .{ .secrets_delete = .{ .secret = ids.make(ids.SecretId, state.next.secret) } });
+                for (state.secrets.constSlice()) |*s| try m.call(.host, .{ .secrets_delete = .{ .secret = s.id } });
+            },
+            .checkpoints_create => for (state.computers.constSlice()) |*c| {
+                try m.call(.host, .{ .checkpoints_create = .{ .computer = c.id, .label = null } });
+            },
+            .checkpoints_restore => for (state.computers.constSlice()) |*c| {
+                const checkpoints = checkpointsFor(state, c);
+                for (checkpoints.constSlice()) |checkpoint| try m.call(.host, .{ .checkpoints_restore = .{ .computer = c.id, .checkpoint = checkpoint } });
+            },
+            .checkpoints_fork => {
+                for (state.computers.constSlice()) |*c| {
+                    const checkpoints = checkpointsFor(state, c);
+                    for (checkpoints.constSlice()) |checkpoint| {
+                        try m.call(.host, .{ .checkpoints_fork = .{ .computer = c.id, .checkpoint = checkpoint, .name = numbered(api.ComputerName, "f", state.next.computer) } });
+                    }
+                }
+                // A name another computer has.
+                if (state.computers.len > 0) {
+                    const first = &state.computers.items[0];
+                    try m.call(.host, .{ .checkpoints_fork = .{ .computer = first.id, .checkpoint = checkpointsFor(state, first).items[0], .name = first.name } });
+                }
+            },
+            .links_approve => for (state.links.constSlice()) |*link| {
+                try m.call(.host, .{ .links_approve = .{ .link = link.id } });
+            },
+            .links_deny => {
+                try m.call(.host, .{ .links_deny = .{ .link = ids.make(ids.LinkId, state.next.link) } });
+                for (state.links.constSlice()) |*link| try m.call(.host, .{ .links_deny = .{ .link = link.id } });
+            },
+            .ports_open => {
+                for (state.computers.constSlice()) |*c| {
+                    try m.call(.host, .{ .ports_open = .{ .computer = c.id, .guest_port = guest_port, .kind = .oneshot_callback } });
+                }
+                // A kind of port the engine does not open yet.
+                if (state.computers.len > 0) {
+                    try m.call(.host, .{ .ports_open = .{ .computer = state.computers.items[0].id, .guest_port = guest_port + 1, .kind = .forward } });
+                }
+            },
+            .ports_close => {
+                try m.call(.host, .{ .ports_close = .{ .port = ids.make(ids.PortId, state.next.port) } });
+                for (state.ports.constSlice()) |*port| try m.call(.host, .{ .ports_close = .{ .port = port.id } });
+            },
+        }
+    }
+
+    /// Every observation of `kind` the search makes: of every row, and of one the state does not
+    /// hold. An observation added to the core does not compile until it has its moves here.
+    fn observations(m: *Moves, comptime kind: std.meta.Tag(input.Observation)) !void {
+        const state = m.state;
+        switch (kind) {
+            .link_requested => {
+                const the_url = text(api.Url, url);
+                for (state.computers.constSlice()) |*c| {
+                    try m.add(.{ .observation = .{ .link_requested = .{ .computer = c.id, .url = the_url, .callback_port = null } } });
+                    try m.add(.{ .observation = .{ .link_requested = .{ .computer = c.id, .url = the_url, .callback_port = callback_port } } });
+                }
+                try m.add(.{ .observation = .{ .link_requested = .{ .computer = m.nowhere(), .url = the_url, .callback_port = null } } });
+            },
+            .port_finished => {
+                try m.add(.{ .observation = .{ .port_finished = .{ .port = ids.make(ids.PortId, state.next.port) } } });
+                for (state.ports.constSlice()) |*port| try m.add(.{ .observation = .{ .port_finished = .{ .port = port.id } } });
+            },
+        }
+    }
+
+    /// Every answer a driver may give to every operation under way, and answers that end
+    /// nothing. A way to answer added to the core does not compile until it has its moves here.
+    fn results(m: *Moves) !void {
+        const state = m.state;
+        for (state.operations.constSlice()) |*op| {
+            inline for (comptime std.enums.values(std.meta.Tag(core.effects.DriverOutcome))) |outcome| {
+                switch (outcome) {
+                    .ok => try m.add(.{ .driver = .{ .effect = op.effect, .op = op.id, .outcome = .ok } }),
+                    .failed => for (std.enums.values(core.effects.DriverFailure)) |failure| {
+                        try m.add(.{ .driver = .{ .effect = op.effect, .op = op.id, .outcome = .{ .failed = failure } } });
+                    },
+                }
+            }
+        }
+        try m.add(.{ .driver = .{ .effect = ids.make(ids.EffectId, state.next.effect), .op = ids.make(ids.OperationId, state.next.operation), .outcome = .ok } });
+        if (state.operations.len > 0) {
+            const op = &state.operations.items[0];
+            try m.add(.{ .driver = .{ .effect = op.effect, .op = ids.make(ids.OperationId, state.next.operation), .outcome = .ok } });
+        }
     }
 };
 
@@ -945,95 +1204,34 @@ fn checkpointsFor(state: *const State, computer: *const api.ComputerRow) api.Lis
     return out;
 }
 
-/// Every move the search makes from `state`: every call on every row it holds and on one it does
-/// not, every answer of a driver to every operation under way, every observation, and the clock.
+/// Every move the search makes from `state`: the inputs of every kind. Each list of kinds is
+/// walked whole, and each kind is handled by a switch with no other case: a kind of input, a
+/// call (`coverage.CallKind` holds the core's calls to those of `api.MutationCall`), an
+/// observation or a driver's answer added to the core does not compile until it has its moves.
 fn enumerate(gpa: std.mem.Allocator, state: *const State, list: *std.ArrayList(input.Body)) !void {
     list.clearRetainingCapacity();
     const session = &state.sessions.items[0];
     var m: Moves = .{ .gpa = gpa, .list = list, .state = state, .number = if (session.last) |last| last.number + 1 else 1 };
-    const nowhere = ids.make(ids.ComputerId, state.next.computer);
-    const the_host = text(api.Host, host);
-    const the_url = text(api.Url, url);
-    var hosts: api.SecretHosts = .{};
-    hosts.appendAssumeCapacity(the_host);
-
-    // Sessions, and where a call comes from.
-    try m.add(.{ .register = .{ .origin = .host } });
-    try m.add(.{ .register = .{ .origin = .computer } });
-    try m.call(.computer, .{ .computers_start = .{ .computer = nowhere } });
-
-    // Computers.
-    try m.call(.host, .{ .computers_setup = .{ .name = text(api.ComputerName, "main"), .network_mode = .limited } });
-    try m.call(.host, .{ .computers_start = .{ .computer = nowhere } });
-    for (state.computers.constSlice()) |*c| {
-        inline for (.{ "computers_start", "computers_stop", "computers_pause", "computers_resume", "computers_drop" }) |control| {
-            try m.call(.host, @unionInit(input.Call, control, .{ .computer = c.id }));
-        }
-        try m.call(.host, .{ .network_set_mode = .{ .computer = c.id, .mode = nextMode(c.network_mode) } });
-        try m.call(.host, .{ .network_allow_host = .{ .computer = c.id, .host = the_host } });
-        try m.call(.host, .{ .network_revoke_host = .{ .computer = c.id, .host = the_host } });
-        try m.call(.host, .{ .checkpoints_create = .{ .computer = c.id, .label = null } });
-        const checkpoints = checkpointsFor(state, c);
-        for (checkpoints.constSlice()) |checkpoint| {
-            try m.call(.host, .{ .checkpoints_restore = .{ .computer = c.id, .checkpoint = checkpoint } });
-            try m.call(.host, .{ .checkpoints_fork = .{ .computer = c.id, .checkpoint = checkpoint, .name = numbered(api.ComputerName, "f", state.next.computer) } });
-        }
-        try m.call(.host, .{ .ports_open = .{ .computer = c.id, .guest_port = guest_port, .kind = .oneshot_callback } });
-        try m.add(.{ .observation = .{ .link_requested = .{ .computer = c.id, .url = the_url, .callback_port = null } } });
-        try m.add(.{ .observation = .{ .link_requested = .{ .computer = c.id, .url = the_url, .callback_port = callback_port } } });
-    }
-    if (state.computers.len > 0) {
-        const first = &state.computers.items[0];
-        // A name another computer has, and a kind of port the engine does not open yet.
-        try m.call(.host, .{ .checkpoints_fork = .{ .computer = first.id, .checkpoint = checkpointsFor(state, first).items[0], .name = first.name } });
-        try m.call(.host, .{ .ports_open = .{ .computer = first.id, .guest_port = guest_port + 1, .kind = .forward } });
-    }
-    try m.add(.{ .observation = .{ .link_requested = .{ .computer = nowhere, .url = the_url, .callback_port = null } } });
-
-    // Secrets.
-    try m.call(.host, .{ .secrets_add = .{ .name = numbered(api.SecretName, "s", state.next.secret), .allowed_hosts = hosts, .value_digest = @splat(0) } });
-    try m.call(.host, .{ .secrets_add = .{ .name = numbered(api.SecretName, "none", state.next.secret), .allowed_hosts = .{}, .value_digest = @splat(0) } });
-    try m.call(.host, .{ .secrets_delete = .{ .secret = ids.make(ids.SecretId, state.next.secret) } });
-    for (state.secrets.constSlice(), 0..) |*s, i| {
-        if (i == 0) try m.call(.host, .{ .secrets_add = .{ .name = s.name, .allowed_hosts = hosts, .value_digest = @splat(0) } });
-        try m.call(.host, .{ .secrets_delete = .{ .secret = s.id } });
-        for (state.computers.constSlice()) |*c| {
-            for (env_vars) |env_var| {
-                try m.call(.host, .{ .secrets_attach = .{ .secret = s.id, .computer = c.id, .env_var = text(api.EnvVar, env_var) } });
-            }
-            try m.call(.host, .{ .secrets_detach = .{ .secret = s.id, .computer = c.id } });
+    inline for (comptime std.enums.values(std.meta.Tag(input.Body))) |kind| {
+        switch (kind) {
+            // Sessions, from your Mac and from inside a computer.
+            .register => {
+                try m.add(.{ .register = .{ .origin = .host } });
+                try m.add(.{ .register = .{ .origin = .computer } });
+            },
+            .request => {
+                try m.callsOfNoSession();
+                inline for (comptime std.enums.values(coverage.CallKind)) |call| try m.calls(call);
+            },
+            .driver => try m.results(),
+            .observation => inline for (comptime std.enums.values(std.meta.Tag(input.Observation))) |seen| try m.observations(seen),
+            // The clock: one move on, and a reading older than the last.
+            .clock => {
+                try m.add(.{ .clock = .{ .awake_ns = state.awake_ns + tick_ns } });
+                if (state.awake_ns > 0) try m.add(.{ .clock = .{ .awake_ns = state.awake_ns - 1 } });
+            },
         }
     }
-
-    // Links and ports.
-    try m.call(.host, .{ .links_deny = .{ .link = ids.make(ids.LinkId, state.next.link) } });
-    for (state.links.constSlice()) |*link| {
-        try m.call(.host, .{ .links_approve = .{ .link = link.id } });
-        try m.call(.host, .{ .links_deny = .{ .link = link.id } });
-    }
-    try m.call(.host, .{ .ports_close = .{ .port = ids.make(ids.PortId, state.next.port) } });
-    try m.add(.{ .observation = .{ .port_finished = .{ .port = ids.make(ids.PortId, state.next.port) } } });
-    for (state.ports.constSlice()) |*port| {
-        try m.call(.host, .{ .ports_close = .{ .port = port.id } });
-        try m.add(.{ .observation = .{ .port_finished = .{ .port = port.id } } });
-    }
-
-    // Drivers: every answer to every operation under way, and answers that end nothing.
-    for (state.operations.constSlice()) |*op| {
-        try m.add(.{ .driver = .{ .effect = op.effect, .op = op.id, .outcome = .ok } });
-        for (std.enums.values(core.effects.DriverFailure)) |failure| {
-            try m.add(.{ .driver = .{ .effect = op.effect, .op = op.id, .outcome = .{ .failed = failure } } });
-        }
-    }
-    try m.add(.{ .driver = .{ .effect = ids.make(ids.EffectId, state.next.effect), .op = ids.make(ids.OperationId, state.next.operation), .outcome = .ok } });
-    if (state.operations.len > 0) {
-        const op = &state.operations.items[0];
-        try m.add(.{ .driver = .{ .effect = op.effect, .op = ids.make(ids.OperationId, state.next.operation), .outcome = .ok } });
-    }
-
-    // The clock: one move on, and a reading older than the last.
-    try m.add(.{ .clock = .{ .awake_ns = state.awake_ns + tick_ns } });
-    if (state.awake_ns > 0) try m.add(.{ .clock = .{ .awake_ns = state.awake_ns - 1 } });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1054,7 +1252,10 @@ test "the search holds thousands of states, every law holds on every move, and e
     try testing.expectEqual(e.options.states_max, report.states);
     try testing.expect(report.transitions > 800_000);
     try testing.expect(report.met_again > 500_000 and report.left_out > 0);
-    try testing.expect(report.depth >= 3);
+    // Complete to two moves from a start, and it holds states one move deeper: the bound was
+    // met among those.
+    try testing.expectEqual(@as(usize, 2), report.complete_depth);
+    try testing.expectEqual(@as(usize, 3), report.max_depth);
     try testing.expect(report.probes > 50_000);
     for (std.enums.values(Race)) |race| {
         if (raceIsMet(race) and report.races.get(race) == 0) {
@@ -1062,14 +1263,46 @@ test "the search holds thousands of states, every law holds on every move, and e
             return error.TestUnexpectedResult;
         }
     }
-    // Every law read from one transition was checked on every move.
-    for (laws.transition_laws) |entry| try testing.expect(report.cov.laws.get(entry.law) >= report.transitions);
+    // Every law read from one transition met a move that is one of its cases, and the one that
+    // reads every state was counted on every move.
+    for (laws.transition_laws) |entry| {
+        if (report.cov.laws.get(entry.law) == 0) {
+            std.debug.print("explore: no move was a case of: {s}\n", .{@tagName(entry.law)});
+            return error.TestUnexpectedResult;
+        }
+    }
+    try testing.expect(report.cov.laws.get(.state_holds_its_invariants) >= report.transitions);
+    // A law of calls is counted once for each call it speaks of, and for no other move: the law
+    // of sessions for each register from your Mac, the laws of accepted and of refused calls for
+    // each call the core carried out, one or the other.
+    try testing.expectEqual(report.states, report.cov.laws.get(.sessions_evict_the_one_used_longest_ago));
+    var accepted_calls: u64 = 0;
+    var refused_calls: u64 = 0;
+    for (std.enums.values(coverage.CallKind)) |kind| {
+        accepted_calls += report.cov.calls.get(kind).get(.accepted);
+        refused_calls += report.cov.calls.get(kind).get(.refused);
+    }
+    try testing.expectEqual(accepted_calls, report.cov.laws.get(.accepted_call_does_what_it_answers));
+    try testing.expectEqual(refused_calls, report.cov.laws.get(.refused_call_changes_only_its_session));
+    try testing.expectEqual(accepted_calls + refused_calls, report.cov.laws.get(.call_is_refused_for_a_reason_that_holds));
+    try testing.expectEqual(refused_calls, sumOf(&report.refused));
 
-    // Every cell of the moves table, every event but an eviction, every effect, every way a
-    // call is accepted and every end of every operation: all that a history can meet of these
-    // lists, the search met.
+    // Every failure a call was refused with: a call refused with it was sent again.
+    for (std.enums.values(api.ErrorCode)) |code| {
+        if (report.refused.get(code) != 0 and report.refused_again.get(code) == 0) {
+            std.debug.print("explore: no call refused with {s} was sent again\n", .{@tagName(code)});
+            return error.TestUnexpectedResult;
+        }
+    }
+    try testing.expect(report.refused_again.get(.unknown_computer) > 100);
+    try testing.expect(report.refused.get(.unknown_computer) > refused_again_stride * (report.refused_again.get(.unknown_computer) - 1));
+    try testing.expect(report.sent_again > report.states);
+
+    // Every cell of the moves table, every event, the eviction of a session among them, every
+    // effect, every way a call is accepted and every end of every operation: all that a history
+    // can meet of these lists, the search met.
     var cov = report.cov;
-    cov.events.getPtr(.session_evicted).* += 1;
+    try testing.expect(cov.events.get(.session_evicted) > 0);
     var missing: usize = 0;
     inline for (.{ coverage.Family.cells, .events, .effects, .works, .failures, .accepted, .failed }) |family| {
         var i: usize = 0;
@@ -1092,6 +1325,62 @@ test "planted in the core: the search finds a repeat that runs again, and one wi
         try testing.expectEqual(laws.Law.repeated_call_does_nothing_twice, found.law);
         try testing.expectEqual(@as(usize, 1), found.depth);
     }
+}
+
+test "the search says how far it is complete, and a bound it never meets leaves it complete" {
+    // A bound met among the states one move from a start: complete to no move at all.
+    const small = try Explorer(.none).init(testing.allocator, .{ .states_max = 40 });
+    defer small.deinit();
+    const cut = try small.run();
+    try testing.expect(cut.found == null and cut.left_out > 0);
+    try testing.expectEqual(@as(usize, 40), cut.states);
+    try testing.expectEqual(@as(usize, 0), cut.complete_depth);
+    try testing.expectEqual(@as(usize, 1), cut.max_depth);
+    // Fewer states than there are starts hold not even those.
+    try testing.expectError(error.InvalidOptions, Explorer(.none).init(testing.allocator, .{ .states_max = std.enums.values(Root).len - 1 }));
+}
+
+test "the search pushes sessions out of a full table, uses one that was pushed out, and sends refused calls again" {
+    // Few states are enough: the start whose table of sessions is full is one of them, and each
+    // start refuses calls.
+    const e = try Explorer(.none).init(testing.allocator, .{ .states_max = 60 });
+    defer e.deinit();
+    const report = try e.run();
+    if (report.found != null) {
+        try e.printFound();
+        return error.TestUnexpectedResult;
+    }
+    // A register from the start with a full table pushed a session out, and the law of sessions
+    // read it; a call of the session pushed out before was refused.
+    try testing.expect(report.races.get(.register_pushed_a_session_out) > 0);
+    try testing.expect(report.races.get(.evicted_session_refused) > 0);
+    try testing.expect(report.cov.events.get(.session_evicted) > 0);
+    try testing.expect(report.cov.stress.get(.session_evicted) > 0);
+    try testing.expect(report.cov.refused.get(.session_evicted) > 0);
+    try testing.expect(report.cov.laws.get(.sessions_evict_the_one_used_longest_ago) > 0);
+    // Refused calls were sent again, and each time the law of repeats read the four sends.
+    var refused_again: u64 = 0;
+    for (std.enums.values(api.ErrorCode)) |code| refused_again += report.refused_again.get(code);
+    try testing.expect(refused_again > 0);
+    try testing.expect(report.refused_again.get(.unknown_computer) > 0);
+    try testing.expect(report.cov.laws.get(.repeated_call_does_nothing_twice) >= 3 * report.sent_again);
+}
+
+test "planted: a core that runs a repeat again is found by a refused call sent again" {
+    // From the start where nothing is set up, with no state to lead to, every call but a setup
+    // and a new secret is refused: the search finds the fault with a refused call.
+    const e = try Explorer(.repeat_runs_again).init(testing.allocator, .{ .states_max = std.enums.values(Root).len });
+    defer e.deinit();
+    const report = try e.run();
+    const found = report.found orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(laws.Law.repeated_call_does_nothing_twice, found.law);
+    try testing.expectEqual(@as(usize, 0), report.sent_again - sumOf(&report.refused_again));
+}
+
+fn sumOf(counts: *const std.EnumArray(api.ErrorCode, u64)) u64 {
+    var sum: u64 = 0;
+    for (std.enums.values(api.ErrorCode)) |code| sum += counts.get(code);
+    return sum;
 }
 
 test "two states that differ only by the numbers of their ids are one state" {

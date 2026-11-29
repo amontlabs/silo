@@ -9,7 +9,10 @@
 //!    around it, no lost reply, a plain call, a driver that answers `ok`.
 //!
 //! The history fails or not as its `oracle` says, which runs it. An action means the same with
-//! others removed around it (`actions.zig`), which is what makes removal sound.
+//! others removed around it (`actions.zig`), which is what makes removal sound. The oracle says
+//! "fails" only of the failure that is being shrunk: the same law, broken in the same way. So a
+//! history is never shrunk into one that fails for another reason, and the history given back is
+//! run once more, to show it still fails that way.
 
 const std = @import("std");
 const actions = @import("actions.zig");
@@ -28,6 +31,12 @@ pub const Stats = struct {
     simplified: usize = 0,
     /// Histories run to find out.
     runs: usize = 0,
+};
+
+pub const Error = error{
+    /// The history that was kept does not fail any more: the oracle said so of the same actions
+    /// before, so it does not always say the same of one history. It is reported, not run again.
+    ShrunkHistoryNoLongerFails,
 };
 
 /// The ways an action is made simpler, tried in this order.
@@ -190,6 +199,9 @@ pub fn minimize(gpa: std.mem.Allocator, full: *const History, oracle: anytype, s
     var out: History = .{};
     errdefer out.deinit(gpa);
     for (left) |*action| try out.append(gpa, action);
+    // The history given back, run once more: it fails the way the oracle tells.
+    stats.runs += 1;
+    if (!try oracle.fails(&out)) return error.ShrunkHistoryNoLongerFails;
     return out;
 }
 
@@ -289,4 +301,99 @@ test "a history of which nothing can be removed is left whole, and each action i
     try testing.expect(!action.register.reply_lost and action.register.around.crash == .none and action.register.origin == .host);
     try small.get(1, action);
     try testing.expectEqual(@as(u8, 0), action.follow.cut_after);
+}
+
+/// What a history breaks: a law, and what was wrong under it.
+const Broken = struct { law: u8, detail: []const u8 };
+
+/// A history breaks law 1 in one of two ways. With a save and then a restart, the restart loses
+/// what was saved. With a restart and no save before it, the restart finds nothing to start from.
+fn brokenBy(history: *const History, action: *Action) !?Broken {
+    var saved = false;
+    for (0..history.len()) |i| {
+        try history.get(i, action);
+        switch (action.*) {
+            .save => saved = true,
+            .restart => return .{ .law = 1, .detail = if (saved) "a restart lost what was saved" else "a restart found nothing to start from" },
+            .call, .register, .registers, .driver, .stale_result, .observe, .clock, .malformed, .follow, .connect, .rebuild, .read, .settle => {},
+        }
+    }
+    return null;
+}
+
+/// Says a history fails when it breaks `wanted.law`, and, when `in_the_same_way`, only when what
+/// was wrong is `wanted.detail` too.
+const SameFailure = struct {
+    action: *Action,
+    wanted: Broken,
+    in_the_same_way: bool,
+
+    pub fn fails(o: *SameFailure, history: *const History) !bool {
+        const broken = try brokenBy(history, o.action) orelse return false;
+        if (broken.law != o.wanted.law) return false;
+        return !o.in_the_same_way or std.mem.eql(u8, broken.detail, o.wanted.detail);
+    }
+};
+
+test "a history is shrunk into one that breaks the same law in the same way, never in another" {
+    const gpa = testing.allocator;
+    var full: History = .{};
+    defer full.deinit(gpa);
+    for (0..40) |i| {
+        const action: Action = switch (i) {
+            12 => .save,
+            31 => .{ .restart = .{ .reconnect = 3 } },
+            else => .{ .connect = .{ .client = @intCast(i % 3) } },
+        };
+        try full.append(gpa, &action);
+    }
+    const action = try gpa.create(Action);
+    defer gpa.destroy(action);
+    const wanted = (try brokenBy(&full, action)).?;
+    try testing.expectEqualStrings("a restart lost what was saved", wanted.detail);
+
+    // Held to the law and to what was wrong: the save stays, since without it the restart breaks
+    // the law in the other way.
+    var same_way: SameFailure = .{ .action = action, .wanted = wanted, .in_the_same_way = true };
+    var stats: Stats = undefined;
+    var small = try minimize(gpa, &full, &same_way, &stats);
+    defer small.deinit(gpa);
+    try testing.expectEqual(@as(usize, 2), small.len());
+    const kept = (try brokenBy(&small, action)).?;
+    try testing.expectEqual(wanted.law, kept.law);
+    try testing.expectEqualStrings(wanted.detail, kept.detail);
+
+    // Held to the law alone, the same history shrinks into the other failure: one restart, which
+    // breaks the same law and is not the failure that was found.
+    var same_law: SameFailure = .{ .action = action, .wanted = wanted, .in_the_same_way = false };
+    var other = try minimize(gpa, &full, &same_law, &stats);
+    defer other.deinit(gpa);
+    try testing.expectEqual(@as(usize, 1), other.len());
+    const drifted = (try brokenBy(&other, action)).?;
+    try testing.expectEqual(wanted.law, drifted.law);
+    try testing.expect(!std.mem.eql(u8, wanted.detail, drifted.detail));
+}
+
+/// Says the full history fails, and of any shorter one that it fails only until it has said so
+/// once: an oracle that does not say the same of one history twice.
+const Unsteady = struct {
+    full: usize,
+    said_fails: bool = false,
+
+    pub fn fails(o: *Unsteady, history: *const History) !bool {
+        if (history.len() == o.full) return false;
+        if (o.said_fails) return false;
+        o.said_fails = true;
+        return true;
+    }
+};
+
+test "a shrunk history that does not fail when it is run once more is reported, not given back" {
+    const gpa = testing.allocator;
+    var full: History = .{};
+    defer full.deinit(gpa);
+    for (0..8) |i| try full.append(gpa, &.{ .connect = .{ .client = @intCast(i % 3) } });
+    var oracle: Unsteady = .{ .full = full.len() };
+    var stats: Stats = undefined;
+    try testing.expectError(error.ShrunkHistoryNoLongerFails, minimize(gpa, &full, &oracle, &stats));
 }
