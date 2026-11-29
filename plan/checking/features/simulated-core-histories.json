@@ -1,8 +1,8 @@
 {
   "name": "The core under a simulator",
-  "what": "A simulator drives the core with millions of random sequences of inputs, crashes included, and checks every property after every step. Its fake drivers misbehave on purpose by a written fault model, and on a failure it removes inputs until the smallest failing sequence is left.",
+  "what": "A simulator drives the core, its loop and the recorder's storage with millions of random sequences of inputs, crashes included, checking every safety property after every step and every liveness property within its number once faults stop. Its fake drivers misbehave on purpose by a written fault model, and on a failure it removes inputs until the smallest failing sequence is left.",
   "needs": [
-    "core-simulator",
+    "core-and-its-loop-simulated",
     "simulator-faults",
     "four-ways-to-check",
     "model-of-access-first",
@@ -15,6 +15,6 @@
   ],
   "suggest": {
     "verdict": "take",
-    "why": "It checks every promise of Silo on millions of made-up histories with failures in them, and `core-simulator` and `simulator-faults`, taken, already ask for it."
+    "why": "It checks every promise of Silo on millions of made-up histories with failures in them, and `core-and-its-loop-simulated` and `simulator-faults`, taken, already ask for it."
   }
 }
