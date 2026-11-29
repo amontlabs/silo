@@ -22,6 +22,8 @@ pub const Line = struct {
     raw: []const u8,
     seq: u64,
     time: []const u8,
+    /// `time`, read.
+    time_ns: i64,
     is_fact: bool,
     kind: []const u8,
     object: std.json.ObjectMap,
@@ -29,7 +31,9 @@ pub const Line = struct {
 
 pub const ParseError = error{ Damaged, OutOfMemory };
 
-/// Reads stored lines, one per line of `text`. Everything points into `text` or `arena`.
+/// Reads stored lines, one per line of `text`. Everything points into `text` or `arena`. A line
+/// is damage unless it is an object with a number, a time `json.rfc3339` writes, a statement
+/// that is a fact or a report, and a kind; and a checkpoint's fact names its checkpoint.
 pub fn parseLines(arena: std.mem.Allocator, text: []const u8) ParseError![]Line {
     var out: std.ArrayList(Line) = .empty;
     var it = std.mem.splitScalar(u8, text, '\n');
@@ -44,12 +48,18 @@ pub fn parseLines(arena: std.mem.Allocator, text: []const u8) ParseError![]Line 
             else => return error.Damaged,
         };
         const seq = intField(obj, "seq") orelse return error.Damaged;
+        const time = strField(obj, "time") orelse return error.Damaged;
+        const is = strField(obj, "is") orelse return error.Damaged;
+        const is_fact = if (std.mem.eql(u8, is, "fact")) true else if (std.mem.eql(u8, is, "report")) false else return error.Damaged;
+        const kind = strField(obj, "kind") orelse return error.Damaged;
+        if (is_fact and std.mem.eql(u8, kind, "computer_checkpoint") and intField(obj, "checkpoint") == null) return error.Damaged;
         try out.append(arena, .{
             .raw = raw,
             .seq = seq,
-            .time = strField(obj, "time") orelse return error.Damaged,
-            .is_fact = std.mem.eql(u8, strField(obj, "is") orelse return error.Damaged, "fact"),
-            .kind = strField(obj, "kind") orelse return error.Damaged,
+            .time = time,
+            .time_ns = json.parseRfc3339(time) orelse return error.Damaged,
+            .is_fact = is_fact,
+            .kind = kind,
             .object = obj,
         });
     }
@@ -78,15 +88,17 @@ pub const Mark = struct {
     /// The position of its line among the lines read.
     index: usize,
     time: []const u8,
+    time_ns: i64,
 };
 
-/// The checkpoints the record of one computer shows, oldest first.
+/// The checkpoints the record of one computer shows, oldest first. Every checkpoint's fact that
+/// `parseLines` read names its checkpoint.
 pub fn marks(arena: std.mem.Allocator, lines: []const Line) error{OutOfMemory}![]Mark {
     var out: std.ArrayList(Mark) = .empty;
     for (lines, 0..) |*l, i| {
         if (!l.is_fact or !std.mem.eql(u8, l.kind, "computer_checkpoint")) continue;
         const cp = intField(l.object, "checkpoint") orelse continue;
-        try out.append(arena, .{ .checkpoint = cp, .index = i, .time = l.time });
+        try out.append(arena, .{ .checkpoint = cp, .index = i, .time = l.time, .time_ns = l.time_ns });
     }
     return out.toOwnedSlice(arena);
 }
@@ -267,9 +279,8 @@ pub fn writeList(jw: *json.Stringify, computer: []const u8, all: []const Mark, s
     try jw.objectField("receipts");
     try jw.beginArray();
     for (all, 0..) |m, i| {
-        const t = json.parseRfc3339(m.time) orelse continue;
-        if (since_ns) |s| if (t < s) continue;
-        if (until_ns) |u| if (t >= u) continue;
+        if (since_ns) |s| if (m.time_ns < s) continue;
+        if (until_ns) |u| if (m.time_ns >= u) continue;
         try jw.beginObject();
         try jw.objectField("receipt");
         try jw.write(m.checkpoint);
@@ -542,4 +553,162 @@ test "a receipt keeps facts apart from the agent's summary" {
     try std.testing.expect(std.mem.startsWith(u8, jl, "{\"v\":1,\"kind\":\"receipt\""));
     // The same record gives the same bytes.
     try std.testing.expectEqualStrings(md, try render(arena, &r, .markdown, false, false));
+}
+
+/// A line of the record as the recorder writes it, with `fields` after the common ones.
+fn testLine(arena: std.mem.Allocator, seq: u64, time: []const u8, is: []const u8, kind: []const u8, fields: []const u8) error{OutOfMemory}![]const u8 {
+    return std.fmt.allocPrint(arena, "{{\"v\":1,\"seq\":{d},\"prev\":\"00\",\"time\":\"{s}\",\"computer\":\"c1\",\"source\":{{\"outside\":\"test\"}},\"is\":\"{s}\",\"kind\":\"{s}\"{s}}}\n", .{ seq, time, is, kind, fields });
+}
+
+test "a line whose time, kind of statement or checkpoint does not read is damage" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const good_time = "2026-11-28T10:00:00.000000000Z";
+    const Case = struct { time: []const u8 = good_time, is: []const u8 = "fact", kind: []const u8 = "gap", fields: []const u8 = "" };
+    for ([_]Case{
+        .{ .time = "2026-02-31T00:00:00.000000000Z" },
+        .{ .time = "9999-99-99T99:99:99.000000000Z" },
+        .{ .time = "2555-01-01T00:00:00.000000000Z" },
+        .{ .is = "rumour" },
+        .{ .kind = "computer_checkpoint" },
+        .{ .kind = "computer_checkpoint", .fields = ",\"checkpoint\":\"two\"" },
+    }) |case| {
+        const text = try testLine(arena, 1, case.time, case.is, case.kind, case.fields);
+        if (parseLines(arena, text)) |_| {
+            std.debug.print("read as whole: {s}", .{text});
+            return error.TestUnexpectedResult;
+        } else |err| try std.testing.expectEqual(error.Damaged, err);
+    }
+}
+
+test "a line that is not a line of the record is damage" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{
+        "not json\n",
+        "[1,2]\n",
+        "{\"v\":1,\"time\":\"2026-11-28T10:00:00.000000000Z\",\"is\":\"fact\",\"kind\":\"gap\"}\n",
+        "{\"v\":1,\"seq\":-1,\"time\":\"2026-11-28T10:00:00.000000000Z\",\"is\":\"fact\",\"kind\":\"gap\"}\n",
+        "{\"v\":1,\"seq\":1.5,\"time\":\"2026-11-28T10:00:00.000000000Z\",\"is\":\"fact\",\"kind\":\"gap\"}\n",
+        "{\"v\":1,\"seq\":1,\"is\":\"fact\",\"kind\":\"gap\"}\n",
+        "{\"v\":1,\"seq\":1,\"time\":7,\"is\":\"fact\",\"kind\":\"gap\"}\n",
+        "{\"v\":1,\"seq\":1,\"time\":\"2026-11-28T10:00:00.000000000Z\",\"kind\":\"gap\"}\n",
+        "{\"v\":1,\"seq\":1,\"time\":\"2026-11-28T10:00:00.000000000Z\",\"is\":\"fact\"}\n",
+        // A whole line, then one cut short.
+        "{\"v\":1,\"seq\":1,\"time\":\"2026-11-28T10:00:00.000000000Z\",\"is\":\"fact\",\"kind\":\"gap\"}\n{\"v\":1,\"se\n",
+    }) |text| {
+        try std.testing.expectError(error.Damaged, parseLines(arena, text));
+    }
+    // No line at all is an empty record, not damage.
+    try std.testing.expectEqual(@as(usize, 0), (try parseLines(arena, "")).len);
+    try std.testing.expectEqual(@as(usize, 0), (try parseLines(arena, "\n\n")).len);
+}
+
+/// Three checkpoints, a host reached twice between the first two, and nothing between the last
+/// two.
+fn threeCheckpoints(arena: std.mem.Allocator) ![]Line {
+    var text: std.ArrayList(u8) = .empty;
+    const rows = [_]struct { time: []const u8, is: []const u8, kind: []const u8, fields: []const u8 }{
+        .{ .time = "2026-11-28T10:00:00.000000000Z", .is = "fact", .kind = "computer_checkpoint", .fields = ",\"checkpoint\":1" },
+        .{ .time = "2026-11-28T10:01:00.000000000Z", .is = "fact", .kind = "host_reached", .fields = ",\"host\":\"pypi.org\",\"bytes_out\":10,\"bytes_in\":20" },
+        .{ .time = "2026-11-28T10:02:00.000000000Z", .is = "fact", .kind = "host_reached", .fields = ",\"host\":\"pypi.org\",\"bytes_out\":1,\"bytes_in\":2" },
+        .{ .time = "2026-11-28T10:03:00.000000000Z", .is = "report", .kind = "progress", .fields = ",\"text\":\"half way\"" },
+        .{ .time = "2026-11-28T10:04:00.000000000Z", .is = "fact", .kind = "computer_checkpoint", .fields = ",\"checkpoint\":2" },
+        .{ .time = "2026-11-28T10:05:00.000000000Z", .is = "fact", .kind = "computer_checkpoint", .fields = ",\"checkpoint\":3" },
+    };
+    for (rows, 1..) |r, seq| try text.appendSlice(arena, try testLine(arena, seq, r.time, r.is, r.kind, r.fields));
+    return parseLines(arena, text.items);
+}
+
+test "a receipt with nothing in it, and checkpoints the record does not show" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const lines = try threeCheckpoints(arena);
+    const all = try marks(arena, lines);
+    try std.testing.expectEqual(@as(usize, 3), all.len);
+
+    // Between two checkpoints with nothing between them: the checkpoint's own line, and every
+    // section says so.
+    const r = try receiptEndingAt("c1", lines, all, 3);
+    try std.testing.expectEqual(@as(usize, 1), r.lines.len);
+    const md = try render(arena, &r, .markdown, false, false);
+    try std.testing.expect(std.mem.indexOf(u8, md, "### Hosts\n\nNone.\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "### Agent summary (unverified)\n\nNone.\n") != null);
+    // From a checkpoint to itself: no line.
+    const same = try receiptBetween("c1", lines, all, 2, 2);
+    try std.testing.expectEqual(@as(usize, 0), same.lines.len);
+    _ = try render(arena, &same, .jsonl, true, true);
+    // The first receipt starts with the record.
+    const first = try receiptEndingAt("c1", lines, all, 1);
+    try std.testing.expectEqual(@as(?u64, null), first.from_checkpoint);
+    try std.testing.expectEqual(@as(usize, 1), first.lines.len);
+
+    try std.testing.expectError(error.UnknownReceipt, receiptEndingAt("c1", lines, all, 4));
+    try std.testing.expectError(error.UnknownCheckpoint, receiptBetween("c1", lines, all, 1, 4));
+    try std.testing.expectError(error.UnknownCheckpoint, receiptBetween("c1", lines, all, 3, 1));
+    try std.testing.expectError(error.UnknownReceipt, receiptEndingAt("c1", &.{}, &.{}, 1));
+}
+
+test "the list holds the receipts that end in the range, the start in and the end out" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const lines = try threeCheckpoints(arena);
+    const all = try marks(arena, lines);
+    const at = struct {
+        fn ns(t: []const u8) i64 {
+            return json.parseRfc3339(t).?;
+        }
+    }.ns;
+    const Case = struct { since: ?i64, until: ?i64, want: []const u64 };
+    for ([_]Case{
+        .{ .since = null, .until = null, .want = &.{ 1, 2, 3 } },
+        .{ .since = at("2026-11-28T10:04:00.000000000Z"), .until = null, .want = &.{ 2, 3 } },
+        .{ .since = null, .until = at("2026-11-28T10:04:00.000000000Z"), .want = &.{1} },
+        .{ .since = at("2026-11-28T10:04:00.000000000Z"), .until = at("2026-11-28T10:04:00.000000000Z"), .want = &.{} },
+        .{ .since = at("2026-11-28T10:06:00.000000000Z"), .until = null, .want = &.{} },
+    }) |case| {
+        var aw: std.Io.Writer.Allocating = .init(arena);
+        var jw: json.Stringify = .{ .writer = &aw.writer };
+        try writeList(&jw, "c1", all, case.since, case.until);
+        const parsed = try std.json.parseFromSliceLeaky(struct { v: u16, receipts: []const struct { receipt: u64 } }, arena, aw.written(), .{ .ignore_unknown_fields = true });
+        try std.testing.expectEqual(case.want.len, parsed.receipts.len);
+        for (case.want, parsed.receipts) |w, got| try std.testing.expectEqual(w, got.receipt);
+    }
+}
+
+test "the same record gives the same bytes, in every form" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const lines = try threeCheckpoints(arena);
+    const all = try marks(arena, lines);
+    const r = try receiptEndingAt("c1", lines, all, 2);
+    const jl = try render(arena, &r, .jsonl, false, false);
+    try std.testing.expectEqualStrings(
+        "{\"v\":1,\"kind\":\"receipt\",\"receipt\":2,\"computer\":\"c1\",\"from_checkpoint\":1,\"to_checkpoint\":2," ++
+            "\"from_time\":\"2026-11-28T10:00:00.000000000Z\",\"to_time\":\"2026-11-28T10:04:00.000000000Z\"," ++
+            "\"facts\":{\"model_calls\":[],\"tool_calls\":[],\"file_diffs\":[],\"gaps\":[],\"engine\":[" ++
+            "{\"v\":1,\"seq\":5,\"prev\":\"00\",\"time\":\"2026-11-28T10:04:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"outside\":\"test\"},\"is\":\"fact\",\"kind\":\"computer_checkpoint\",\"checkpoint\":2}]," ++
+            "\"hosts\":[{\"host\":\"pypi.org\",\"bytes_out\":11,\"bytes_in\":22}]}," ++
+            "\"reports\":[{\"v\":1,\"seq\":4,\"prev\":\"00\",\"time\":\"2026-11-28T10:03:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"outside\":\"test\"},\"is\":\"report\",\"kind\":\"progress\",\"text\":\"half way\"}]," ++
+            "\"agent_summary\":null}\n",
+        jl,
+    );
+    // Every form, rendered twice from records read twice, is the same bytes.
+    const again = try threeCheckpoints(arena);
+    const r2 = try receiptEndingAt("c1", again, try marks(arena, again), 2);
+    for ([_]Format{ .markdown, .jsonl }) |f| {
+        for ([_]bool{ false, true }) |rec| for ([_]bool{ false, true }) |diffs| {
+            try std.testing.expectEqualStrings(try render(arena, &r, f, rec, diffs), try render(arena, &r2, f, rec, diffs));
+        };
+    }
+    const b1 = try bundle(arena, &r, true, true);
+    const b2 = try bundle(arena, &r2, true, true);
+    try std.testing.expectEqualStrings(b1.receipt_md, b2.receipt_md);
+    try std.testing.expectEqualStrings(b1.record_jsonl.?, b2.record_jsonl.?);
+    try std.testing.expectEqualStrings("{\"v\":1,\"diffs\":[]}\n", b1.diffs_json.?);
 }

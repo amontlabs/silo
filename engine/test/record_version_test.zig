@@ -59,10 +59,8 @@ fn fixtureFrames() [fixture_lines]FixtureFrame {
 
 /// Writes a scope's `head` naming line `seq` of the fixture.
 fn writeHead(dir: [:0]const u8, seq: u64) !void {
-    const frames = fixtureFrames();
     var buf: [160]u8 = undefined;
-    const hex = segment.hexOf(&frames[seq - 1].hash);
-    try sys.writeFileAtomic(dir, "head", try std.fmt.bufPrint(&buf, "{{\"v\":1,\"seq\":{d},\"hash\":\"{s}\",\"segment\":1}}\n", .{ seq, &hex }));
+    try sys.writeFileAtomic(dir, "head", try headText(&buf, seq));
 }
 
 test "a line the head names is never cut, and damage before it stops the start" {
@@ -399,6 +397,147 @@ test "query with limit 0 still checks head and chain integrity" {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
     try testing.expectError(error.Damaged, recorder.query(gpa, dir, fixture_computer, .{ .limit = 0 }, &out));
+}
+
+test "a record whose directory was deleted is never intact" {
+    var tmp = try support.TmpDir.make("record-gone");
+    defer tmp.remove();
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try scopeWith(&tmp, fixture, &dir_buf);
+    try writeHead(dir, fixture_lines);
+    try testing.expectEqual(recorder.Outcome.intact, (try recorder.verify(gpa, dir, fixture_computer)).outcome);
+    support.removeTree(gpa, dir);
+    const report = try recorder.verify(gpa, dir, fixture_computer);
+    try testing.expectEqual(recorder.Outcome.damaged, report.outcome);
+    try testing.expectEqual(@as(u64, 0), report.lines);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try testing.expectError(error.Damaged, recorder.query(gpa, dir, fixture_computer, .{}, &out));
+}
+
+/// The fixture with one more line after it, whose frame, number and link all hold, and whose
+/// time is `time`.
+fn fixtureWithLine(time: []const u8) ![]u8 {
+    var bytes: std.ArrayList(u8) = .empty;
+    errdefer bytes.deinit(gpa);
+    try bytes.appendSlice(gpa, fixture);
+    const frames = fixtureFrames();
+    const prev = segment.hexOf(&frames[fixture_lines - 1].hash);
+    var line_buf: [512]u8 = undefined;
+    const line = try std.fmt.bufPrint(&line_buf, "{{\"v\":1,\"seq\":{d},\"prev\":\"{s}\",\"time\":\"{s}\",\"computer\":\"c1\",\"source\":{{\"outside\":\"test\"}},\"is\":\"fact\",\"kind\":\"gap\"}}", .{ fixture_lines + 1, &prev, time });
+    var fh: [segment.frame_header_size]u8 = undefined;
+    segment.encodeFrameHeader(line, &fh);
+    try bytes.appendSlice(gpa, &fh);
+    try bytes.appendSlice(gpa, line);
+    return bytes.toOwnedSlice(gpa);
+}
+
+test "a line whose time no clock can hold is damage to every reader" {
+    for ([_][]const u8{ "9999-99-99T99:99:99.000000000Z", "2555-01-01T00:00:00.000000000Z", "2026-02-31T00:00:00.000000000Z", "yesterday" }) |time| {
+        var tmp = try support.TmpDir.make("record-time");
+        defer tmp.remove();
+        const bytes = try fixtureWithLine(time);
+        defer gpa.free(bytes);
+        var dir_buf: sys.PathBuf = undefined;
+        const dir = try scopeWith(&tmp, bytes, &dir_buf);
+        const report = try recorder.verify(gpa, dir, fixture_computer);
+        try testing.expectEqual(recorder.Outcome.damaged, report.outcome);
+        try testing.expectEqual(@as(u64, fixture_lines), report.lines);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        // Even a reader that asks for no line past the fixture's.
+        try testing.expectError(error.Damaged, recorder.query(gpa, dir, fixture_computer, .{ .limit = 1 }, &out));
+        try testing.expectError(error.Damaged, recorder.Scope.open(gpa, dir, fixture_computer));
+        const back = try readBack(dir);
+        defer gpa.free(back);
+        try testing.expectEqualSlices(u8, bytes, back);
+    }
+    // The same line with a real time is whole.
+    var tmp = try support.TmpDir.make("record-time-ok");
+    defer tmp.remove();
+    const bytes = try fixtureWithLine("2026-02-28T23:59:59.999999999Z");
+    defer gpa.free(bytes);
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try scopeWith(&tmp, bytes, &dir_buf);
+    try testing.expectEqual(recorder.Outcome.intact, (try recorder.verify(gpa, dir, fixture_computer)).outcome);
+}
+
+/// The head of a scope holding the fixture, naming its line `seq`.
+fn headText(buf: []u8, seq: u64) ![]const u8 {
+    const frames = fixtureFrames();
+    const hex = segment.hexOf(&frames[seq - 1].hash);
+    return std.fmt.bufPrint(buf, "{{\"v\":1,\"seq\":{d},\"hash\":\"{s}\",\"segment\":1}}\n", .{ seq, &hex });
+}
+
+test "a failure or a crash at any call while lines are added after an old record never changes a byte of it" {
+    const SimSys = io.sim_sys.SimSys;
+    const added = 5;
+    const Adder = struct {
+        committed: u64 = fixture_lines,
+
+        fn run(a: *@This(), ops: *const sys.Sys) !void {
+            var scope = try recorder.Scope.openWithSys(gpa, ops, "/rec/c1", fixture_computer);
+            defer scope.close();
+            // Small enough that the added lines begin new segments.
+            scope.segment_size_max = fixture.len + 300;
+            while (scope.next_seq <= fixture_lines + added) {
+                try scope.append(1_764_288_100_000_000_000, .fact, "gap", .{ .outside = "test" }, NoFields{});
+                try scope.commit();
+                a.committed = scope.next_seq - 1;
+            }
+        }
+    };
+    const Machine = struct {
+        fn make(seed: u64, head: []const u8) SimSys {
+            var sim: SimSys = .init(gpa, .{ .seed = seed });
+            sim.writeDurable("/rec/c1/000001.silorec", fixture);
+            sim.writeDurable("/rec/c1/head", head);
+            return sim;
+        }
+
+        /// The fixture still opens and reads intact, every byte of it as frozen, with every
+        /// committed line after it.
+        fn check(sim: *SimSys, committed: u64) !void {
+            const ops = sim.ops();
+            var scope = try recorder.Scope.openWithSys(gpa, &ops, "/rec/c1", fixture_computer);
+            defer scope.close();
+            const report = try scope.verify();
+            try testing.expectEqual(recorder.Outcome.intact, report.outcome);
+            try testing.expect(report.lines >= committed);
+            const seg1 = sim.contents("/rec/c1/000001.silorec") orelse return error.TestUnexpectedResult;
+            try testing.expectEqualSlices(u8, fixture, seg1[0..fixture.len]);
+        }
+    };
+    var head_buf: [160]u8 = undefined;
+    const head = try headText(&head_buf, fixture_lines);
+    var total: u64 = 0;
+    {
+        var sim = Machine.make(1, head);
+        defer sim.deinit();
+        const ops = sim.ops();
+        var a: Adder = .{};
+        try a.run(&ops);
+        total = sim.calls;
+        try Machine.check(&sim, fixture_lines + added);
+        try testing.expect(sim.exists("/rec/c1/000002.silorec"));
+    }
+    for (1..total + 1) |k| for (std.enums.values(io.sim_sys.Effect)) |effect| {
+        var sim = Machine.make(k, head);
+        defer sim.deinit();
+        sim.fault = .{ .at = k, .effect = effect };
+        const ops = sim.ops();
+        var a: Adder = .{};
+        if (a.run(&ops)) |_| {} else |err| switch (err) {
+            error.WriteFailed, error.ReadFailed => {},
+            else => return err,
+        }
+        try testing.expect(sim.struck);
+        sim.restart();
+        try Machine.check(&sim, a.committed);
+        try a.run(&ops);
+        try Machine.check(&sim, fixture_lines + added);
+        try sim.expectNoLeaks();
+    };
 }
 
 const NoFields = struct {

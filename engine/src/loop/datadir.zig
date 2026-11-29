@@ -14,6 +14,11 @@
 //!
 //! Directories are 0700 and files 0600. A directory owned by another user, or open to the group
 //! or to others, stops the engine with `insecure_permissions` before it reads a byte from it.
+//! A directory the engine makes, or finds, is flushed into its parent before anything is written
+//! in it, so a crash never takes a flushed file away with the directory that held it.
+//!
+//! Every call goes through the `sys.Sys` the directory was opened with, which the store and the
+//! seal key use too.
 
 const std = @import("std");
 const io = @import("io");
@@ -34,6 +39,7 @@ pub const StartError = error{
 };
 
 pub const DataDir = struct {
+    ops: *const sys.Sys,
     root: sys.PathBuf,
     root_len: usize,
     lock_fd: sys.Fd,
@@ -51,8 +57,12 @@ pub const DataDir = struct {
         return self.sub(buf, "run/engine.sock");
     }
 
+    pub fn rootZ(self: *const DataDir) [:0]const u8 {
+        return self.root[0..self.root_len :0];
+    }
+
     pub fn release(self: *DataDir) void {
-        sys.close(self.lock_fd);
+        self.ops.close(self.lock_fd);
     }
 };
 
@@ -62,28 +72,55 @@ pub fn socketPathOf(buf: *sys.PathBuf, data: []const u8) error{NameTooLong}![:0]
 }
 
 /// Fails unless `p` is a directory of this user that nobody else may use.
-fn checkPrivateDir(p: [:0]const u8) StartError!void {
-    const info = sys.stat(p) catch |err| switch (err) {
+fn checkPrivateDir(ops: *const sys.Sys, p: [:0]const u8) StartError!void {
+    const info = ops.stat(p) catch |err| switch (err) {
         error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
         error.NameTooLong => return error.NameTooLong,
     };
+    try checkPrivateDirInfo(ops, info);
+}
+
+fn checkPrivateDirInfo(ops: *const sys.Sys, info: sys.Info) StartError!void {
     switch (info.kind) {
         .directory => {},
         .file, .socket, .symlink, .other => return error.InsecurePermissions,
     }
-    if (info.uid != sys.geteuid() or info.sharedWithOthers()) return error.InsecurePermissions;
+    if (info.uid != ops.geteuid() or info.sharedWithOthers()) return error.InsecurePermissions;
 }
 
-fn ensurePrivateDir(p: [:0]const u8) StartError!void {
-    sys.mkdirPrivate(p) catch |err| switch (err) {
+/// Makes `p` when it is not there, checks it, and flushes its entry into its parent, whether it
+/// was made now or found: an entry that a start before this one made, and stopped before it
+/// flushed, reads from the system's cache as if it were durable, and a crash would take it with
+/// everything under it.
+fn ensurePrivateDir(ops: *const sys.Sys, p: [:0]const u8) StartError!void {
+    const found = if (ops.stat(p)) |info| blk: {
+        try checkPrivateDirInfo(ops, info);
+        break :blk true;
+    } else |err| switch (err) {
+        error.NotFound => false,
+        error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
+        error.NameTooLong => return error.NameTooLong,
+    };
+    if (!found) ops.mkdirPrivate(p) catch |err| switch (err) {
         error.WriteFailed => return error.WriteFailed,
     };
-    try checkPrivateDir(p);
+    // A relative path of one name is in the working directory.
+    var parent_buf: sys.PathBuf = undefined;
+    const parent = try sys.pathZ(&parent_buf, "{s}", .{std.fs.path.dirnamePosix(p) orelse "."});
+    ops.flushDir(parent) catch |err| switch (err) {
+        error.WriteFailed => return error.WriteFailed,
+    };
+    if (!found) try checkPrivateDir(ops, p);
 }
 
 /// Opens the data directory at `root`, making what is missing, and takes the engine's lock.
 pub fn open(root: []const u8) StartError!DataDir {
-    var dir: DataDir = .{ .root = undefined, .root_len = 0, .lock_fd = -1 };
+    return openWithSys(&sys.real, root);
+}
+
+/// `open`, on the machine `ops`. Everything done with the directory goes through `ops` after.
+pub fn openWithSys(ops: *const sys.Sys, root: []const u8) StartError!DataDir {
+    var dir: DataDir = .{ .ops = ops, .root = undefined, .root_len = 0, .lock_fd = -1 };
     const rz = try sys.pathZ(&dir.root, "{s}", .{std.mem.trimEnd(u8, root, "/")});
     dir.root_len = rz.len;
 
@@ -92,20 +129,20 @@ pub fn open(root: []const u8) StartError!DataDir {
     const sock = try dir.socketPath(&sock_buf);
     if (sock.len > io.socket.path_len_max) return error.SocketPathTooLong;
 
-    try ensurePrivateDir(rz);
+    try ensurePrivateDir(ops, rz);
     var buf: sys.PathBuf = undefined;
     for ([_][]const u8{ "engine", "record", "run" }) |rel| {
-        try ensurePrivateDir(try dir.sub(&buf, rel));
+        try ensurePrivateDir(ops, try dir.sub(&buf, rel));
     }
 
     const lock = try dir.sub(&buf, "engine/lock");
-    dir.lock_fd = sys.open(lock, .read_write_create) catch |err| switch (err) {
+    dir.lock_fd = ops.open(lock, .read_write_create) catch |err| switch (err) {
         error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.WriteFailed,
         error.NameTooLong => return error.NameTooLong,
     };
-    errdefer sys.close(dir.lock_fd);
-    try checkPrivateFile(dir.lock_fd);
-    sys.lockExclusive(dir.lock_fd) catch |err| switch (err) {
+    errdefer ops.close(dir.lock_fd);
+    try checkPrivateFileWithSys(ops, dir.lock_fd);
+    ops.lockExclusive(dir.lock_fd) catch |err| switch (err) {
         error.AlreadyLocked => return error.EngineAlreadyRunning,
         error.LockFailed => return error.WriteFailed,
     };
@@ -115,18 +152,23 @@ pub fn open(root: []const u8) StartError!DataDir {
 
 /// Fails unless the open file belongs to this user and nobody else may use it.
 pub fn checkPrivateFile(fd: sys.Fd) StartError!void {
-    const info = sys.fstat(fd) catch |err| switch (err) {
+    return checkPrivateFileWithSys(&sys.real, fd);
+}
+
+pub fn checkPrivateFileWithSys(ops: *const sys.Sys, fd: sys.Fd) StartError!void {
+    const info = ops.fstat(fd) catch |err| switch (err) {
         error.ReadFailed => return error.ReadFailed,
     };
-    if (info.uid != sys.geteuid() or info.sharedWithOthers()) return error.InsecurePermissions;
+    if (info.uid != ops.geteuid() or info.sharedWithOthers()) return error.InsecurePermissions;
 }
 
 fn checkLayout(dir: *const DataDir) StartError!void {
+    const ops = dir.ops;
     var buf: sys.PathBuf = undefined;
     const p = try dir.sub(&buf, "LAYOUT");
-    const fd = sys.open(p, .read) catch |err| switch (err) {
+    const fd = ops.open(p, .read) catch |err| switch (err) {
         error.NotFound => {
-            sys.writeFileAtomic(dir.root[0..dir.root_len :0], "LAYOUT", layout_text) catch |werr| switch (werr) {
+            ops.writeFileAtomic(dir.rootZ(), "LAYOUT", layout_text) catch |werr| switch (werr) {
                 error.WriteFailed => return error.WriteFailed,
                 error.NameTooLong => return error.NameTooLong,
             };
@@ -135,10 +177,10 @@ fn checkLayout(dir: *const DataDir) StartError!void {
         error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
         error.NameTooLong => return error.NameTooLong,
     };
-    defer sys.close(fd);
-    try checkPrivateFile(fd);
+    defer ops.close(fd);
+    try checkPrivateFileWithSys(ops, fd);
     var text: [64]u8 = undefined;
-    const n = sys.readFull(fd, &text) catch |err| switch (err) {
+    const n = ops.readFull(fd, &text) catch |err| switch (err) {
         error.ReadFailed => return error.ReadFailed,
     };
     if (std.mem.eql(u8, text[0..n], layout_text)) return;
@@ -153,34 +195,247 @@ pub const seal_key_size = 32;
 /// written to a new file made with `O_EXCL` and `O_NOFOLLOW` that only its owner may read,
 /// flushed, and renamed into place before it is used.
 pub fn loadSealKey(dir: *const DataDir) StartError![seal_key_size]u8 {
+    const ops = dir.ops;
     var buf: sys.PathBuf = undefined;
     const p = try dir.sub(&buf, "engine/seal.key");
     var key: [seal_key_size]u8 = undefined;
-    if (sys.open(p, .read)) |fd| {
-        defer sys.close(fd);
-        try checkPrivateFile(fd);
-        const info = sys.fstat(fd) catch |err| switch (err) {
+    var dir_buf: sys.PathBuf = undefined;
+    const engine_dir = try dir.sub(&dir_buf, "engine");
+    if (ops.open(p, .read)) |fd| {
+        defer ops.close(fd);
+        try checkPrivateFileWithSys(ops, fd);
+        const info = ops.fstat(fd) catch |err| switch (err) {
             error.ReadFailed => return error.ReadFailed,
         };
         if (info.size != seal_key_size) return error.StateDamaged;
-        const n = sys.readFull(fd, &key) catch |err| switch (err) {
+        // A key that a start before this one renamed into place, and stopped before it flushed
+        // `engine/`, reads from the system's cache as if it were durable: its entry is flushed
+        // before the key is handed out, or a crash could take it, and a `secrets.add` sent again
+        // would no longer be the same call.
+        ops.flushDir(engine_dir) catch |err| switch (err) {
+            error.WriteFailed => return error.WriteFailed,
+        };
+        const n = ops.readFull(fd, &key) catch |err| switch (err) {
             error.ReadFailed => return error.ReadFailed,
         };
         if (n != seal_key_size) return error.StateDamaged;
         return key;
     } else |err| switch (err) {
         error.NotFound => {},
-        error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.InsecurePermissions,
+        // A symbolic link in its place, or a file this user may not read.
+        error.AccessDenied => return error.InsecurePermissions,
+        error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
         error.NameTooLong => return error.NameTooLong,
     }
-    sys.randomBytes(&key);
+    ops.randomBytes(&key);
     errdefer std.crypto.secureZero(u8, &key);
     // Written whole beside its place, flushed, then renamed there: a stop mid-write never
     // leaves a key cut short.
-    var dbuf: sys.PathBuf = undefined;
-    sys.writeFileAtomic(try dir.sub(&dbuf, "engine"), "seal.key", &key) catch |err| switch (err) {
+    ops.writeFileAtomic(engine_dir, "seal.key", &key) catch |err| switch (err) {
         error.WriteFailed => return error.WriteFailed,
         error.NameTooLong => return error.NameTooLong,
     };
     return key;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------------------------
+
+const testing = std.testing;
+const SimSys = io.sim_sys.SimSys;
+
+test "a data directory is made private, locked, and opened again" {
+    var sim: SimSys = .init(testing.allocator, .{});
+    defer sim.deinit();
+    sim.mkdirDurable("/home");
+    const ops = sim.ops();
+    var dir = try openWithSys(&ops, "/home/silo/");
+    try testing.expectEqualStrings("/home/silo", dir.path());
+    try testing.expectEqualStrings(layout_text, sim.contents("/home/silo/LAYOUT").?);
+    // One engine at a time.
+    try testing.expectError(error.EngineAlreadyRunning, openWithSys(&ops, "/home/silo"));
+    const key = try loadSealKey(&dir);
+    try testing.expectEqualSlices(u8, &key, &try loadSealKey(&dir));
+    dir.release();
+    var again = try openWithSys(&ops, "/home/silo");
+    again.release();
+    try sim.expectNoLeaks();
+}
+
+test "a directory or file that another user owns or may use stops the start" {
+    const Case = struct { path: []const u8, mode: ?u32 = null, uid: ?u32 = null };
+    const cases = [_]Case{
+        .{ .path = "/home/silo", .mode = 0o755 },
+        .{ .path = "/home/silo", .uid = 0 },
+        .{ .path = "/home/silo/engine", .mode = 0o750 },
+        .{ .path = "/home/silo/record", .uid = 0 },
+        .{ .path = "/home/silo/engine/lock", .mode = 0o644 },
+        .{ .path = "/home/silo/LAYOUT", .mode = 0o640 },
+    };
+    for (cases) |case| {
+        var sim: SimSys = .init(testing.allocator, .{});
+        defer sim.deinit();
+        sim.mkdirDurable("/home");
+        const ops = sim.ops();
+        var dir = try openWithSys(&ops, "/home/silo");
+        dir.release();
+        if (case.mode) |m| sim.chmod(case.path, m);
+        if (case.uid) |u| sim.chown(case.path, u);
+        try testing.expectError(error.InsecurePermissions, openWithSys(&ops, "/home/silo"));
+        try sim.expectNoLeaks();
+    }
+    // A file where a directory goes.
+    var sim: SimSys = .init(testing.allocator, .{});
+    defer sim.deinit();
+    sim.writeDurable("/home/silo/engine", "");
+    const ops = sim.ops();
+    try testing.expectError(error.InsecurePermissions, openWithSys(&ops, "/home/silo"));
+    // A seal key another user may read.
+    sim.removeDurable("/home/silo/engine");
+    var dir = try openWithSys(&ops, "/home/silo");
+    defer dir.release();
+    _ = try loadSealKey(&dir);
+    sim.chmod("/home/silo/engine/seal.key", 0o644);
+    try testing.expectError(error.InsecurePermissions, loadSealKey(&dir));
+    sim.chmod("/home/silo/engine/seal.key", 0o600);
+    sim.writeDurable("/home/silo/engine/seal.key", "short");
+    try testing.expectError(error.StateDamaged, loadSealKey(&dir));
+}
+
+test "a layout of another version is refused by name, and one that does not read is damage" {
+    for ([_]struct { text: []const u8, err: StartError }{
+        .{ .text = "silo-data 2\n", .err = error.VersionUnsupported },
+        .{ .text = "something else\n", .err = error.StateDamaged },
+        .{ .text = "", .err = error.StateDamaged },
+    }) |case| {
+        var sim: SimSys = .init(testing.allocator, .{});
+        defer sim.deinit();
+        sim.mkdirDurable("/home/silo");
+        sim.writeDurable("/home/silo/LAYOUT", case.text);
+        const ops = sim.ops();
+        try testing.expectError(case.err, openWithSys(&ops, "/home/silo"));
+        try testing.expectEqualStrings(case.text, sim.contents("/home/silo/LAYOUT").?);
+        try sim.expectNoLeaks();
+    }
+}
+
+test "a seal key made and flushed survives a crash, with the directories that hold it" {
+    var sim: SimSys = .init(testing.allocator, .{});
+    defer sim.deinit();
+    sim.mkdirDurable("/home");
+    const ops = sim.ops();
+    var dir = try openWithSys(&ops, "/home/silo");
+    const key = try loadSealKey(&dir);
+    sim.crash();
+    dir.release();
+    sim.restart();
+    var again = try openWithSys(&ops, "/home/silo");
+    defer again.release();
+    const kept = sim.contents("/home/silo/engine/seal.key") orelse return error.TestUnexpectedResult;
+    try testing.expectEqualSlices(u8, &key, kept);
+}
+
+test "a failure or a crash at any call of the start never leaves a directory that does not open" {
+    const Run = struct {
+        fn run(ops: *const sys.Sys) StartError![seal_key_size]u8 {
+            var dir = try openWithSys(ops, "/home/silo");
+            defer dir.release();
+            return loadSealKey(&dir);
+        }
+    };
+    var total: u64 = 0;
+    {
+        var sim: SimSys = .init(testing.allocator, .{});
+        defer sim.deinit();
+        sim.mkdirDurable("/home");
+        const ops = sim.ops();
+        _ = try Run.run(&ops);
+        total = sim.calls;
+    }
+    var struck: u64 = 0;
+    for (1..total + 1) |k| {
+        for (std.enums.values(io.sim_sys.Effect)) |effect| {
+            var sim: SimSys = .init(testing.allocator, .{ .seed = k });
+            defer sim.deinit();
+            sim.mkdirDurable("/home");
+            sim.fault = .{ .at = k, .effect = effect };
+            const ops = sim.ops();
+            if (Run.run(&ops)) |_| {} else |err| switch (err) {
+                error.WriteFailed, error.ReadFailed => {},
+                else => return err,
+            }
+            struck += @intFromBool(sim.struck);
+            try testing.expectEqual(@as(usize, 0), sim.openFds());
+            sim.restart();
+            // The start runs again to its end, and a key once written stays the key.
+            const before = if (sim.contents("/home/silo/engine/seal.key")) |b| try testing.allocator.dupe(u8, b) else null;
+            defer if (before) |b| testing.allocator.free(b);
+            const key = try Run.run(&ops);
+            if (before) |b| if (b.len == seal_key_size) try testing.expectEqualSlices(u8, b, &key);
+            try testing.expectEqualStrings(layout_text, sim.contents("/home/silo/LAYOUT").?);
+            try testing.expectEqual(@as(usize, 0), sim.openFds());
+        }
+    }
+    try testing.expectEqual(total * std.enums.values(io.sim_sys.Effect).len, struck);
+}
+
+test "a start after a failed call makes what it finds durable before it hands out a key" {
+    // The start stopped on a failed call, and runs again on the same machine with its cache
+    // intact: what the failed one left there reads as if durable. The key it hands out is the
+    // key after a crash.
+    const Run = struct {
+        fn run(ops: *const sys.Sys) StartError![seal_key_size]u8 {
+            var dir = try openWithSys(ops, "/home/silo");
+            defer dir.release();
+            return loadSealKey(&dir);
+        }
+    };
+    var total: u64 = 0;
+    {
+        var sim: SimSys = .init(testing.allocator, .{});
+        defer sim.deinit();
+        sim.mkdirDurable("/home");
+        _ = try Run.run(&sim.ops());
+        total = sim.calls;
+    }
+    for (1..total + 1) |k| for ([_]io.sim_sys.Effect{ .fail, .fail_partial }) |effect| for (std.enums.values(io.sim_sys.Crash)) |how| {
+        var sim: SimSys = .init(testing.allocator, .{ .seed = k });
+        defer sim.deinit();
+        sim.mkdirDurable("/home");
+        sim.fault = .{ .at = k, .effect = effect };
+        const ops = sim.ops();
+        if (Run.run(&ops)) |_| {} else |err| switch (err) {
+            error.WriteFailed, error.ReadFailed => {},
+            else => return err,
+        }
+        try testing.expect(sim.struck and !sim.crashed);
+        const key = try Run.run(&ops);
+        sim.crashAs(how);
+        sim.restart();
+        const again = try Run.run(&ops);
+        if (!std.mem.eql(u8, &key, &again)) {
+            std.debug.print("call {d} {t}, then {t}: the key handed out was lost\n", .{ k, effect, how });
+            return error.TestUnexpectedResult;
+        }
+        try testing.expectEqual(@as(usize, 0), sim.openFds());
+    };
+}
+
+test "a data directory at a relative path is flushed into the working directory" {
+    var sim: SimSys = .init(testing.allocator, .{ .cwd = "/work" });
+    defer sim.deinit();
+    sim.mkdirDurable("/work");
+    const ops = sim.ops();
+    var dir = try openWithSys(&ops, "data");
+    const key = try loadSealKey(&dir);
+    dir.release();
+    sim.crash();
+    sim.restart();
+    try testing.expect(sim.exists("/work/data/engine/seal.key"));
+    var again = try openWithSys(&ops, "data");
+    const kept = try loadSealKey(&again);
+    again.release();
+    try testing.expectEqualSlices(u8, &key, &kept);
+    try sim.expectNoLeaks();
 }

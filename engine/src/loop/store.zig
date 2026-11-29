@@ -6,10 +6,15 @@
 //! the two files and flushed; writing then starts again at the log's first slot, over the slots
 //! of the saves before, as the codec's replay expects.
 //!
+//! A save is written whole to `engine/state.tmp`, flushed, renamed over the older file and the
+//! directory flushed: a stop at any point leaves the older file as it was, or the new one whole,
+//! so a stop during the first save of a new data directory leaves no save at all, never a
+//! damaged one.
+//!
 //! On start the newer valid save is read and the slots written after it are replayed; a torn last
 //! slot is dropped, since nothing it produced left the engine. A save found damaged while slots
-//! written after it remain stops the engine with a named failure, never a state that silently
-//! forgot inputs.
+//! written after it remain, or a save with no log beside it, stops the engine with a named
+//! failure, never a state that silently forgot inputs.
 
 const std = @import("std");
 const engine = @import("engine");
@@ -23,7 +28,7 @@ const sys = io.sys;
 
 const slot_size = limits.log_slot_size;
 
-pub const OpenError = datadir.StartError || error{ OutOfMemory, LogDamaged, CountersExhausted };
+pub const OpenError = datadir.StartError || error{ OutOfMemory, LogDamaged, CountersExhausted, ClockFailed };
 
 const Which = enum { a, b };
 
@@ -33,6 +38,9 @@ fn fileName(w: Which) []const u8 {
         .b => "engine/state.b",
     };
 }
+
+/// Where a save is written before it is renamed into place.
+const tmp_name = "engine/state.tmp";
 
 fn other(w: Which) Which {
     return switch (w) {
@@ -44,6 +52,8 @@ fn other(w: Which) Which {
 pub const Store = struct {
     gpa: std.mem.Allocator,
     dir: *const datadir.DataDir,
+    /// The machine the data directory was opened on: every call of the store goes through it.
+    ops: *const sys.Sys,
     /// The state as of the last flushed input. The engine applies inputs to it in place.
     state: *core.State,
     save: u64,
@@ -69,18 +79,50 @@ pub const Store = struct {
         const slot_buf = try gpa.create([slot_size]u8);
         errdefer gpa.destroy(slot_buf);
 
+        const ops = dir.ops;
         var buf: sys.PathBuf = undefined;
         const log_path = try dir.sub(&buf, "engine/log");
-        const log_fd = sys.open(log_path, .read_write_create) catch |err| switch (err) {
+        const log_found = if (ops.stat(log_path)) |_| true else |err| switch (err) {
+            error.NotFound => false,
+            error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
+            error.NameTooLong => return error.NameTooLong,
+        };
+        // The log's entry is flushed before the first save is written: a save with no log
+        // beside it is a log taken away, with the inputs in it, never a new data directory.
+        if (!log_found) for ([_]Which{ .a, .b }) |w| {
+            var save_buf: sys.PathBuf = undefined;
+            if (ops.stat(try dir.sub(&save_buf, fileName(w)))) |_| return error.LogDamaged else |err| switch (err) {
+                error.NotFound => {},
+                error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
+                error.NameTooLong => return error.NameTooLong,
+            }
+        };
+        const log_fd = ops.open(log_path, .read_write_create) catch |err| switch (err) {
             error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.WriteFailed,
             error.NameTooLong => return error.NameTooLong,
         };
-        errdefer sys.close(log_fd);
-        try datadir.checkPrivateFile(log_fd);
+        errdefer ops.close(log_fd);
+        try datadir.checkPrivateFileWithSys(ops, log_fd);
+        // A save cut short by a stop is never read: its file goes before anything is read.
+        var tmp_buf: sys.PathBuf = undefined;
+        try ops.unlink(try dir.sub(&tmp_buf, tmp_name));
+        // What a run before this one wrote and stopped before it flushed (a slot of the log, the
+        // log's entry, a save renamed into place) reads from the system's cache as if it were
+        // durable. It is flushed before anything is read: nothing served from it, or
+        // acknowledged after it, goes with it in a crash. So is the log's entry before a slot is
+        // written in it.
+        ops.flush(log_fd) catch |err| switch (err) {
+            error.WriteFailed => return error.WriteFailed,
+        };
+        var dir_buf: sys.PathBuf = undefined;
+        ops.flushDir(try dir.sub(&dir_buf, "engine")) catch |err| switch (err) {
+            error.WriteFailed => return error.WriteFailed,
+        };
 
         var store: Store = .{
             .gpa = gpa,
             .dir = dir,
+            .ops = ops,
             .state = state,
             .save = 0,
             .slots = 0,
@@ -95,7 +137,7 @@ pub const Store = struct {
     }
 
     pub fn deinit(self: *Store) void {
-        sys.close(self.log_fd);
+        self.ops.close(self.log_fd);
         self.gpa.destroy(self.slot_buf);
         self.gpa.free(self.state_buf);
         self.gpa.destroy(self.state);
@@ -110,14 +152,14 @@ pub const Store = struct {
     fn readSaved(self: *Store, w: Which, scratch: *core.State) OpenError!Found {
         var buf: sys.PathBuf = undefined;
         const p = try self.dir.sub(&buf, fileName(w));
-        const bytes = sys.readFileAlloc(self.gpa, p, codec.state_size_max) catch |err| switch (err) {
+        const bytes = self.ops.readFileAlloc(self.gpa, p, codec.state_size_max) catch |err| switch (err) {
             error.NotFound => return .missing,
             error.TooLarge => return .damaged,
             error.AccessDenied, error.OpenFailed, error.AlreadyExists, error.ReadFailed => return error.ReadFailed,
             error.NameTooLong => return error.NameTooLong,
             error.OutOfMemory => return error.OutOfMemory,
         };
-        const info = sys.stat(p) catch |err| switch (err) {
+        const info = self.ops.stat(p) catch |err| switch (err) {
             error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => {
                 self.gpa.free(bytes);
                 return error.ReadFailed;
@@ -127,7 +169,7 @@ pub const Store = struct {
                 return error.NameTooLong;
             },
         };
-        if (info.uid != sys.geteuid() or info.sharedWithOthers()) {
+        if (info.uid != self.ops.geteuid() or info.sharedWithOthers()) {
             self.gpa.free(bytes);
             return error.InsecurePermissions;
         }
@@ -158,7 +200,7 @@ pub const Store = struct {
             .missing, .damaged => {},
         };
 
-        const log_info = sys.fstat(self.log_fd) catch |err| switch (err) {
+        const log_info = self.ops.fstat(self.log_fd) catch |err| switch (err) {
             error.ReadFailed => return error.ReadFailed,
         };
 
@@ -187,7 +229,7 @@ pub const Store = struct {
 
         const log = try self.gpa.alloc(u8, @intCast(log_info.size));
         defer self.gpa.free(log);
-        const n = sys.preadFull(self.log_fd, log, 0) catch |err| switch (err) {
+        const n = self.ops.preadFull(self.log_fd, log, 0) catch |err| switch (err) {
             error.ReadFailed => return error.ReadFailed,
         };
         if (n != log.len) return error.ReadFailed;
@@ -207,7 +249,7 @@ pub const Store = struct {
         self.slots = result.applied;
         self.replayed = result.applied;
         self.dropped_torn_tail = result.dropped_torn_tail;
-        self.last_wall_ns = sys.wallNs();
+        self.last_wall_ns = try self.ops.wallNs();
         if (result.applied > 0) {
             if (codec.decodeSlotHeader(slices[result.applied - 1])) |slot| {
                 self.last_wall_ns = slot.wall_ns;
@@ -219,8 +261,9 @@ pub const Store = struct {
     }
 
     fn fresh(self: *Store) OpenError!void {
+        self.last_wall_ns = try self.ops.wallNs();
         var id: [16]u8 = undefined;
-        sys.randomBytes(&id);
+        self.ops.randomBytes(&id);
         self.state.init(@fromBackingInt(std.mem.readInt(u128, &id, .little)));
         // The first save is written to `a`: `newest` names `b` so that the save goes to `a`.
         self.newest = .b;
@@ -229,23 +272,29 @@ pub const Store = struct {
     }
 
     /// Writes the input `body`, which `apply` just carried out, to its slot, and flushes it.
-    /// Returns the wall time the slot holds.
+    /// Returns the wall time the slot holds. A clock that cannot be read fails the write: a slot
+    /// never holds a made-up time.
     pub fn append(self: *Store, body: *const core.input.Body) error{WriteFailed}!i64 {
-        const wall_ns = sys.wallNs();
+        const wall_ns = self.ops.wallNs() catch |err| switch (err) {
+            error.ClockFailed => return error.WriteFailed,
+        };
+        const awake_ns = self.ops.awakeNs() catch |err| switch (err) {
+            error.ClockFailed => return error.WriteFailed,
+        };
         const slot: codec.Slot = .{
             .input = self.state.last_input,
             .save = self.save,
             .history = self.state.history,
             .wall_ns = wall_ns,
-            .awake_ns = sys.awakeNs(),
+            .awake_ns = awake_ns,
         };
         const written = codec.encodeSlot(slot, body, self.slot_buf) catch |err| switch (err) {
             // A slot holds the largest input: the codec checks it when compiling.
             error.NoSpace => return error.WriteFailed,
         };
         @memset(self.slot_buf[written.len..], 0);
-        try sys.pwriteAll(self.log_fd, self.slot_buf, self.slots * slot_size);
-        try sys.flush(self.log_fd);
+        try self.ops.pwriteAll(self.log_fd, self.slot_buf, self.slots * slot_size);
+        try self.ops.flush(self.log_fd);
         self.slots += 1;
         return wall_ns;
     }
@@ -254,25 +303,316 @@ pub const Store = struct {
         if (self.slots >= self.save_every) try self.saveNow();
     }
 
-    /// Saves the whole state to the older file; the next slot is the log's first.
+    /// Saves the whole state in place of the older file; the next slot is the log's first.
     pub fn saveNow(self: *Store) error{WriteFailed}!void {
-        const next = std.math.add(u64, self.save, 1) catch return error.WriteFailed;
+        const ops = self.ops;
+        const next = std.math.add(u64, self.save, 1) catch |err| switch (err) {
+            error.Overflow => return error.WriteFailed,
+        };
         const bytes = codec.encodeState(self.state, next, self.state_buf) catch |err| switch (err) {
             error.NoSpace => return error.WriteFailed,
         };
         const target = other(self.newest);
-        var buf: sys.PathBuf = undefined;
-        const p = self.dir.sub(&buf, fileName(target)) catch return error.WriteFailed;
-        const fd = sys.open(p, .write_create) catch return error.WriteFailed;
-        {
-            defer sys.close(fd);
-            try sys.writeAll(fd, bytes);
-            try sys.flush(fd);
-        }
+        var tmp_buf: sys.PathBuf = undefined;
+        const tmp = self.dir.sub(&tmp_buf, tmp_name) catch |err| switch (err) {
+            error.NameTooLong => return error.WriteFailed,
+        };
+        var dst_buf: sys.PathBuf = undefined;
+        const dst = self.dir.sub(&dst_buf, fileName(target)) catch |err| switch (err) {
+            error.NameTooLong => return error.WriteFailed,
+        };
         var dir_buf: sys.PathBuf = undefined;
-        try sys.flushDir(self.dir.sub(&dir_buf, "engine") catch return error.WriteFailed);
+        const engine_dir = self.dir.sub(&dir_buf, "engine") catch |err| switch (err) {
+            error.NameTooLong => return error.WriteFailed,
+        };
+        // A file left by a save that failed is written over: the name is fixed and the
+        // directory is the engine's alone.
+        const fd = ops.open(tmp, .write_create) catch |err| switch (err) {
+            error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists, error.NameTooLong => return error.WriteFailed,
+        };
+        {
+            defer ops.close(fd);
+            try ops.writeAll(fd, bytes);
+            try ops.flush(fd);
+        }
+        try ops.rename(tmp, dst);
+        try ops.flushDir(engine_dir);
         self.save = next;
         self.newest = target;
         self.slots = 0;
     }
 };
+
+// ---------------------------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------------------------
+
+const testing = std.testing;
+const SimSys = io.sim_sys.SimSys;
+const Effect = io.sim_sys.Effect;
+
+test {
+    _ = datadir;
+}
+
+/// Applies to `state` an input that always changes it, and returns it for the log.
+fn register(state: *core.State) !core.input.Body {
+    const body: core.input.Body = .{ .register = .{ .origin = .host } };
+    const in = try core.input.fromLog(&body);
+    const out = try testing.allocator.create(core.Outputs);
+    defer testing.allocator.destroy(out);
+    try core.apply(state, &in, out);
+    try testing.expect(out.changed);
+    return body;
+}
+
+/// The state a history reaches after its first `inputs` registers.
+fn expectedDigest(history: engine.api.HistoryId, inputs: u64) ![32]u8 {
+    const state = try testing.allocator.create(core.State);
+    defer testing.allocator.destroy(state);
+    state.init(history);
+    while (state.last_input < inputs) _ = try register(state);
+    return engine.api.digest(core.State, state);
+}
+
+const History = struct {
+    const inputs_total = 7;
+    const save_every = 2;
+
+    /// Inputs whose slot was flushed: what the engine may have acknowledged.
+    committed: u64 = 0,
+    /// The inputs the store held when a run last opened it: what the engine may have served.
+    seen: u64 = 0,
+    /// The inputs a run commits before it returns, as an engine the machine stops just after it
+    /// acknowledged them, or just after it started for 0; every input when null.
+    stop_after: ?u64 = null,
+
+    /// Opens the data directory and its store, and writes inputs until `inputs_total` are in,
+    /// saving every `save_every`, so that saves go to `a` and `b` in turn; then saves.
+    fn run(h: *History, ops: *const sys.Sys) !void {
+        var dir = try datadir.openWithSys(ops, "/data");
+        defer dir.release();
+        var store = try Store.open(testing.allocator, &dir, save_every);
+        defer store.deinit();
+        h.seen = store.state.last_input;
+        if (h.stop_after == 0) return;
+        var made: u64 = 0;
+        while (store.state.last_input < inputs_total) {
+            const body = try register(store.state);
+            _ = try store.append(&body);
+            h.committed = store.state.last_input;
+            made += 1;
+            if (h.stop_after) |stop| if (made == stop) return;
+            try store.saveIfDue();
+        }
+        try store.saveNow();
+    }
+
+    const Found = struct { inputs: u64, dropped_torn_tail: bool };
+
+    /// Opens the store again and checks it holds every input committed or served, at most one
+    /// more, and exactly the state those inputs make.
+    fn check(h: *const History, ops: *const sys.Sys) !Found {
+        var dir = try datadir.openWithSys(ops, "/data");
+        defer dir.release();
+        var store = try Store.open(testing.allocator, &dir, save_every);
+        defer store.deinit();
+        const n = store.state.last_input;
+        if (n < h.committed or n < h.seen or n > h.committed + 1) {
+            std.debug.print("committed {d}, seen {d}, found {d}\n", .{ h.committed, h.seen, n });
+            return error.TestUnexpectedResult;
+        }
+        const want = try expectedDigest(store.state.history, n);
+        try testing.expectEqualSlices(u8, &want, &engine.api.digest(core.State, store.state));
+        return .{ .inputs = n, .dropped_torn_tail = store.dropped_torn_tail };
+    }
+};
+
+/// What a sweep of every call found.
+const Sweep = struct { runs: u64 = 0, struck: u64 = 0 };
+
+/// The calls of a history run with no fault, all of them and by kind.
+fn cleanRun() !struct { calls: u64, op_calls: std.EnumArray(io.sim_sys.Op, u64) } {
+    var sim: SimSys = .init(testing.allocator, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    var h: History = .{};
+    try h.run(&ops);
+    try testing.expectEqual(@as(u64, History.inputs_total), h.committed);
+    try sim.expectNoLeaks();
+    return .{ .calls = sim.calls, .op_calls = sim.op_calls };
+}
+
+/// Runs the history once for each call it makes and each effect, the fault on that call; then
+/// opens the store again on the same machine, after a restart when the fault crashed it.
+fn sweep(seeds: []const u64) !Sweep {
+    const total = (try cleanRun()).calls;
+    var found: Sweep = .{};
+    for (seeds) |seed| for (1..total + 1) |k| for (std.enums.values(Effect)) |effect| {
+        var sim: SimSys = .init(testing.allocator, .{ .seed = seed *% 7919 +% k });
+        defer sim.deinit();
+        sim.fault = .{ .at = k, .effect = effect };
+        const ops = sim.ops();
+        var h: History = .{};
+        if (h.run(&ops)) |_| {} else |err| switch (err) {
+            error.WriteFailed, error.ReadFailed, error.ClockFailed => {},
+            else => {
+                std.debug.print("call {d} {t}: the run failed with {t}\n", .{ k, effect, err });
+                return err;
+            },
+        }
+        found.runs += 1;
+        found.struck += @intFromBool(sim.struck);
+        try testing.expectEqual(@as(usize, 0), sim.openFds());
+        sim.restart();
+        _ = h.check(&ops) catch |err| {
+            std.debug.print("call {d} {t}: the store did not open again: {t}\n", .{ k, effect, err });
+            return err;
+        };
+        // The store goes on from there to the end, and keeps all of it.
+        try h.run(&ops);
+        try testing.expectEqual(History.Found{ .inputs = History.inputs_total, .dropped_torn_tail = false }, try h.check(&ops));
+        try sim.expectNoLeaks();
+    };
+    return found;
+}
+
+test "a failure or a crash at any call never bricks the store, nor loses a committed input" {
+    const found = try sweep(&.{ 1, 2, 3 });
+    try testing.expectEqual(found.runs, found.struck);
+}
+
+test "a slot cut short by a crash is dropped, and every slot before it kept" {
+    // Cuts inside the slot's checksum, before its input's number, at the end of its header, and
+    // in its body: a register's slot is a header and two bytes.
+    const cuts = [_]u64{ 1, 31, 40, codec.slot_header_size - 1, codec.slot_header_size + 1 };
+    for (1..History.inputs_total + 1) |i| for (cuts) |cut| {
+        var sim: SimSys = .init(testing.allocator, .{});
+        defer sim.deinit();
+        sim.fault = .{ .at = i, .op = .pwrite, .effect = .torn, .cut = cut };
+        const ops = sim.ops();
+        var h: History = .{};
+        try testing.expectError(error.WriteFailed, h.run(&ops));
+        try testing.expectEqual(@as(u64, i - 1), h.committed);
+        sim.restart();
+        // Dropped; or, when the bytes of an older slot left under the cut match the new ones,
+        // whole and replayed as the input it is. A cut before the input's number always tears.
+        const found = try h.check(&ops);
+        try testing.expect(found.dropped_torn_tail != (found.inputs == i));
+        if (cut <= 40) try testing.expect(found.dropped_torn_tail);
+        try h.run(&ops);
+        try testing.expect(!(try h.check(&ops)).dropped_torn_tail);
+        try sim.expectNoLeaks();
+    };
+}
+
+test "a save left half written by a stop is removed on start and never read" {
+    var sim: SimSys = .init(testing.allocator, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    var h: History = .{};
+    try h.run(&ops);
+    sim.writeDurable("/data/engine/state.tmp", "a save cut short");
+    try testing.expectEqual(@as(u64, History.inputs_total), (try h.check(&ops)).inputs);
+    try testing.expect(!sim.exists("/data/engine/state.tmp"));
+    try sim.expectNoLeaks();
+}
+
+test "a crash while the first save is written leaves a data directory that opens" {
+    for (std.enums.values(Effect)) |effect| {
+        var sim: SimSys = .init(testing.allocator, .{});
+        defer sim.deinit();
+        // The first write of a fresh data directory, after its layout, is its first save.
+        sim.fault = .{ .at = 2, .op = .write, .effect = effect };
+        const ops = sim.ops();
+        var h: History = .{};
+        try testing.expectError(error.WriteFailed, h.run(&ops));
+        try testing.expect(sim.struck);
+        sim.restart();
+        try testing.expectEqual(History.Found{ .inputs = 0, .dropped_torn_tail = false }, try h.check(&ops));
+        try sim.expectNoLeaks();
+    }
+}
+
+test "a start after a failed call makes what it finds durable before it commits more" {
+    // The engine stopped on a failed call, and starts again on the same machine with its cache
+    // intact: what the failed run left there reads as if durable. Then the machine stops, just
+    // after the start, after one more input committed, or after all of them.
+    const total = (try cleanRun()).calls;
+    var runs: u64 = 0;
+    for (1..total + 1) |k| for ([_]Effect{ .fail, .fail_partial }) |effect| for (std.enums.values(io.sim_sys.Crash)) |how| for ([_]?u64{ 0, 1, null }) |stop| {
+        var sim: SimSys = .init(testing.allocator, .{ .seed = k });
+        defer sim.deinit();
+        sim.fault = .{ .at = k, .effect = effect };
+        const ops = sim.ops();
+        var h: History = .{};
+        h.run(&ops) catch |err| switch (err) {
+            error.WriteFailed, error.ReadFailed, error.ClockFailed => {},
+            else => return err,
+        };
+        try testing.expect(sim.struck and !sim.crashed);
+        h.stop_after = stop;
+        h.run(&ops) catch |err| {
+            std.debug.print("call {d} {t}: the start after it failed with {t}\n", .{ k, effect, err });
+            return err;
+        };
+        sim.crashAs(how);
+        sim.restart();
+        h.stop_after = null;
+        _ = h.check(&ops) catch |err| {
+            std.debug.print("call {d} {t}, then {t} after {?d} inputs: {t}\n", .{ k, effect, how, stop, err });
+            return err;
+        };
+        try h.run(&ops);
+        try testing.expectEqual(History.Found{ .inputs = History.inputs_total, .dropped_torn_tail = false }, try h.check(&ops));
+        try sim.expectNoLeaks();
+        runs += 1;
+    };
+    try testing.expectEqual(total * 2 * std.enums.values(io.sim_sys.Crash).len * 3, runs);
+}
+
+test "a flush that fails stops the history, and a crash after it loses nothing committed" {
+    // A failed flush may have dropped what it covered: the store never takes it as done.
+    const clean = try cleanRun();
+    for ([_]io.sim_sys.Op{ .flush, .flush_dir }) |op| for (1..clean.op_calls.get(op) + 1) |k| {
+        var sim: SimSys = .init(testing.allocator, .{});
+        defer sim.deinit();
+        sim.fault = .{ .at = k, .op = op, .effect = .fail_dropping };
+        const ops = sim.ops();
+        var h: History = .{};
+        try testing.expectError(error.WriteFailed, h.run(&ops));
+        try testing.expect(sim.struck);
+        sim.crash();
+        sim.restart();
+        _ = try h.check(&ops);
+        try h.run(&ops);
+        try testing.expectEqual(History.Found{ .inputs = History.inputs_total, .dropped_torn_tail = false }, try h.check(&ops));
+        try sim.expectNoLeaks();
+    };
+}
+
+test "a log taken away beside a save is damage, never an empty log" {
+    var sim: SimSys = .init(testing.allocator, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    // Two saves, then one input in the log after the second.
+    var h: History = .{ .stop_after = 3 };
+    try h.run(&ops);
+    try testing.expectEqual(@as(u64, 3), h.committed);
+    sim.removeDurable("/data/engine/log");
+    try testing.expectError(error.LogDamaged, h.check(&ops));
+    try testing.expect(!sim.exists("/data/engine/log"));
+    try sim.expectNoLeaks();
+}
+
+test "a new store's last wall time is the time it started" {
+    var sim: SimSys = .init(testing.allocator, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    var dir = try datadir.openWithSys(&ops, "/data");
+    defer dir.release();
+    var store = try Store.open(testing.allocator, &dir, History.save_every);
+    defer store.deinit();
+    try testing.expectEqual(@as(usize, 0), store.replayed);
+    try testing.expectEqual(sim.wall_ns, store.last_wall_ns);
+}

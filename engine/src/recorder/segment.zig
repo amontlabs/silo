@@ -83,7 +83,9 @@ pub fn segmentNumber(name: []const u8) ?u32 {
     if (!std.mem.endsWith(u8, name, ".silorec")) return null;
     const digits = name[0 .. name.len - ".silorec".len];
     if (digits.len != 6) return null;
-    const n = std.fmt.parseInt(u32, digits, 10) catch return null;
+    const n = std.fmt.parseInt(u32, digits, 10) catch |err| switch (err) {
+        error.Overflow, error.InvalidCharacter => return null,
+    };
     if (n == 0) return null;
     return n;
 }
@@ -148,7 +150,9 @@ pub const Frames = struct {
     pub const Next = union(enum) {
         line: struct { offset: usize, bytes: []const u8 },
         end,
-        /// A frame that stops before its end: what a stop in the middle of a write leaves.
+        /// A frame that stops before its end, or one of length zero: what a stop in the middle
+        /// of a write leaves. No line is empty, so a length of zero is bytes never written: the
+        /// zeros a file holds when its length reached the disk and its bytes did not.
         torn: usize,
         /// A whole frame whose checksum does not match.
         damaged: usize,
@@ -160,6 +164,7 @@ pub const Frames = struct {
         if (self.bytes.len - at < frame_header_size) return .{ .torn = at };
         const len = std.mem.readInt(u32, self.bytes[at..][0..4], .little);
         const crc = std.mem.readInt(u32, self.bytes[at + 4 ..][0..4], .little);
+        if (len == 0) return .{ .torn = at };
         if (len > line_size_max) return .{ .damaged = at };
         if (self.bytes.len - at - frame_header_size < len) return .{ .torn = at };
         const line = self.bytes[at + frame_header_size ..][0..len];
@@ -183,4 +188,13 @@ test "a header round-trips and refuses a newer format" {
     try std.testing.expectError(error.Damaged, decodeHeader(&damaged));
     try std.testing.expectEqual(@as(?u32, 12), segmentNumber("000012.silorec"));
     try std.testing.expectEqual(@as(?u32, null), segmentNumber("head"));
+}
+
+test "a frame of length zero is torn, never an empty line" {
+    var bytes: [header_size + 16]u8 = @splat(0);
+    encodeHeader(.{ .computer = 1, .segment = 1, .first_seq = 1, .prev = @splat(0) }, bytes[0..header_size]);
+    // CRC-32C of no bytes is 0: eight zero bytes would otherwise be a whole frame.
+    try std.testing.expectEqual(@as(u32, 0), api.crc32c(""));
+    var frames: Frames = .{ .bytes = &bytes };
+    try std.testing.expectEqual(Frames.Next{ .torn = header_size }, frames.next());
 }

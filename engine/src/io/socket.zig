@@ -77,8 +77,16 @@ pub fn connect(path: []const u8) ConnectError!Fd {
     return fd;
 }
 
-/// Takes the next connection, or null when none is waiting.
-pub fn accept(listen_fd: Fd) ?Fd {
+pub const AcceptError = error{
+    /// The process or the system has no descriptor left. Linux keeps the connection waiting, so
+    /// the socket stays readable until a descriptor is freed; macOS drops it.
+    TooManyOpen,
+    AcceptFailed,
+};
+
+/// Takes the next connection, or null when none is waiting. A failure is never taken for an
+/// empty queue: a loop that waits for the socket to be readable would spin on it.
+pub fn acceptNext(listen_fd: Fd) AcceptError!?Fd {
     while (true) {
         const fd = c.accept(listen_fd, null, null);
         if (fd >= 0) {
@@ -88,9 +96,21 @@ pub fn accept(listen_fd: Fd) ?Fd {
         }
         switch (c.errno(fd)) {
             .INTR => continue,
-            else => return null,
+            // The peer went away before its connection was taken: the next one may be there.
+            .CONNABORTED, .PROTO => continue,
+            .AGAIN => return null,
+            .MFILE, .NFILE => return error.TooManyOpen,
+            else => return error.AcceptFailed,
         }
     }
+}
+
+/// `acceptNext`, for a caller that takes a failure as nothing waiting and comes back on its next
+/// turn.
+pub fn accept(listen_fd: Fd) ?Fd {
+    return acceptNext(listen_fd) catch |err| switch (err) {
+        error.TooManyOpen, error.AcceptFailed => null,
+    };
 }
 
 extern "c" fn getpeereid(fd: c_int, euid: *c.uid_t, egid: *c.gid_t) c_int;
@@ -192,18 +212,49 @@ pub fn sendSome(fd: Fd, bytes: []const u8) SendError!usize {
     }
 }
 
-/// Whether `fd` has bytes to read within `timeout_ms` (-1 waits for ever).
-pub fn waitReadable(fd: Fd, timeout_ms: i32) bool {
+pub const PollError = error{PollFailed};
+
+/// Whether a read of `fd` would not wait, within `timeout_ms` (-1 waits for ever): it has bytes,
+/// its peer closed, or its socket holds an error, which the read then returns. A descriptor that
+/// is not open, and a `poll` that fails, are `PollFailed`, never readable. An interrupted wait
+/// goes on for the time left.
+pub fn pollReadable(fd: Fd, timeout_ms: i32) PollError!bool {
+    std.debug.assert(timeout_ms >= -1);
+    const deadline: ?u64 = if (timeout_ms > 0)
+        (sys.tryAwakeNs() catch |err| switch (err) {
+            error.ClockFailed => return error.PollFailed,
+        }) + @as(u64, @intCast(timeout_ms)) * std.time.ns_per_ms
+    else
+        null;
+    var wait = timeout_ms;
     var fds = [1]c.pollfd{.{ .fd = fd, .events = c.POLL.IN, .revents = 0 }};
     while (true) {
-        const rc = c.poll(&fds, 1, timeout_ms);
-        if (rc > 0) return true;
+        const rc = c.poll(&fds, 1, wait);
+        if (rc > 0) {
+            if (fds[0].revents & c.POLL.NVAL != 0) return error.PollFailed;
+            return fds[0].revents & (c.POLL.IN | c.POLL.HUP | c.POLL.ERR) != 0;
+        }
         if (rc == 0) return false;
         switch (c.errno(rc)) {
-            .INTR => continue,
-            else => return true,
+            .INTR => if (deadline) |d| {
+                const now = sys.tryAwakeNs() catch |err| switch (err) {
+                    error.ClockFailed => return error.PollFailed,
+                };
+                if (now >= d) return false;
+                const left_ms = (d - now + std.time.ns_per_ms - 1) / std.time.ns_per_ms;
+                wait = @intCast(@min(left_ms, @as(u64, @intCast(timeout_ms))));
+            },
+            else => return error.PollFailed,
         }
     }
+}
+
+/// `pollReadable`, for a caller with no way to report a failure: a failed wait reads as
+/// readable, and the read that follows finds the failure.
+pub fn waitReadable(fd: Fd, timeout_ms: i32) bool {
+    return pollReadable(fd, timeout_ms) catch |err| switch (err) {
+        error.PollFailed => true,
+    };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -334,4 +385,173 @@ test "a frame goes through a socket pair, and a bad one is refused" {
     _ = try recvFull(fds[1], raw[api.header_size..][0..body_len]);
     try sendAll(fds[0], raw[0 .. api.header_size + body_len]);
     try std.testing.expectEqual(Received.bad, readFrame(fds[1], buf, &count));
+}
+
+/// A listening socket under a fresh path, not blocking, and its path.
+const TestListener = struct {
+    fd: Fd,
+    path_buf: sys.PathBuf,
+    path_len: usize,
+
+    fn make() !TestListener {
+        var l: TestListener = .{ .fd = -1, .path_buf = undefined, .path_len = 0 };
+        var rnd: [8]u8 = undefined;
+        sys.randomBytes(&rnd);
+        const p = try sys.pathZ(&l.path_buf, "/tmp/silo-sock-{x}", .{std.mem.readInt(u64, &rnd, .little)});
+        l.path_len = p.len;
+        l.fd = try listen(p);
+        sys.setNonBlocking(l.fd);
+        return l;
+    }
+
+    fn path(l: *const TestListener) [:0]const u8 {
+        return l.path_buf[0..l.path_len :0];
+    }
+
+    fn deinit(l: *TestListener) void {
+        sys.close(l.fd);
+        sys.unlink(l.path()) catch |err| switch (err) {
+            error.WriteFailed => @panic("the test socket cannot be removed"),
+        };
+    }
+};
+
+/// Lowers the limit on open descriptors to the lowest free one, so that the next call that
+/// makes a descriptor fails with `EMFILE`; `restore` puts it back.
+const FdLimit = struct {
+    saved: c.rlimit,
+
+    fn exhaust() !FdLimit {
+        var saved: c.rlimit = undefined;
+        if (c.getrlimit(.NOFILE, &saved) != 0) return error.TestUnexpectedResult;
+        const lowest = c.dup(0);
+        if (lowest < 0) return error.TestUnexpectedResult;
+        sys.close(lowest);
+        var low = saved;
+        low.cur = @intCast(lowest);
+        if (c.setrlimit(.NOFILE, &low) != 0) return error.TestUnexpectedResult;
+        return .{ .saved = saved };
+    }
+
+    fn restore(self: *const FdLimit) void {
+        if (c.setrlimit(.NOFILE, &self.saved) != 0) @panic("the limit on descriptors cannot be restored");
+    }
+};
+
+test "an accept that fails is not a socket with nothing waiting" {
+    var l = try TestListener.make();
+    defer l.deinit();
+    // Nothing waiting.
+    try std.testing.expectEqual(@as(?Fd, null), try acceptNext(l.fd));
+    const peer = try connect(l.path());
+    defer sys.close(peer);
+    try std.testing.expect(try pollReadable(l.fd, 1000));
+    {
+        // Out of descriptors. Taken for "nothing waiting", this failure makes a loop that waits
+        // for the socket to be readable spin, on Linux, where the connection stays waiting.
+        const limit = try FdLimit.exhaust();
+        defer limit.restore();
+        try std.testing.expectError(error.TooManyOpen, acceptNext(l.fd));
+    }
+    const again = try connect(l.path());
+    defer sys.close(again);
+    try std.testing.expect(try pollReadable(l.fd, 1000));
+    const fd = (try acceptNext(l.fd)).?;
+    defer sys.close(fd);
+    try std.testing.expectEqual(sys.geteuid(), peerUid(fd).?);
+    // Linux kept the first connection waiting.
+    if (try acceptNext(l.fd)) |first| sys.close(first);
+    try std.testing.expectEqual(@as(?Fd, null), try acceptNext(l.fd));
+    // A socket that does not listen cannot accept: a failure, not an empty queue.
+    try std.testing.expectError(error.AcceptFailed, acceptNext(peer));
+}
+
+test "a wait on a descriptor that is not open fails, and is never readable" {
+    var fds: [2]Fd = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &fds));
+    defer sys.close(fds[0]);
+    try std.testing.expect(!try pollReadable(fds[1], 0));
+    try sendAll(fds[0], "x");
+    try std.testing.expect(try pollReadable(fds[1], 1000));
+    sys.close(fds[1]);
+    try std.testing.expectError(error.PollFailed, pollReadable(fds[1], 0));
+    // The peer gone: readable, and the read says the stream ended.
+    var pair: [2]Fd = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &pair));
+    defer sys.close(pair[0]);
+    sys.close(pair[1]);
+    try std.testing.expect(try pollReadable(pair[0], 1000));
+    var buf: [4]u8 = undefined;
+    try std.testing.expectEqual(@as(?usize, 0), try recvSome(pair[0], &buf));
+}
+
+test "a frame is refused at every limit, and a peer that stops mid-frame is dropped" {
+    var fds: [2]Fd = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &fds));
+    defer sys.close(fds[1]);
+    const buf = try std.testing.allocator.create(FrameBuf);
+    defer std.testing.allocator.destroy(buf);
+    var count: u64 = 0;
+    const good: api.Header = .{ .version = api.version, .kind = .welcome, .body_size = 0, .body_crc = api.crc32c(""), .session = 0, .number = 0 };
+    var head: [api.header_size]u8 = undefined;
+
+    // A body announced past the largest closes; a version this build does not read is refused
+    // by name; a magic that is not the protocol's closes.
+    var big = good;
+    big.body_size = api.body_size_max + 1;
+    api.encodeHeader(big, &head);
+    try sendAll(fds[0], &head);
+    try std.testing.expectEqual(Received.bad, readFrame(fds[1], buf, &count));
+    var newer = good;
+    newer.version = api.version + 1;
+    api.encodeHeader(newer, &head);
+    try sendAll(fds[0], &head);
+    try std.testing.expectEqual(Received{ .refuse = .version_unsupported }, readFrame(fds[1], buf, &count));
+    api.encodeHeader(good, &head);
+    head[0] = 'X';
+    try sendAll(fds[0], &head);
+    try std.testing.expectEqual(Received.bad, readFrame(fds[1], buf, &count));
+    // The largest body passes.
+    var max_body = good;
+    max_body.body_size = api.body_size_max;
+    const body = buf[api.header_size..][0..api.body_size_max];
+    @memset(body, 0x5a);
+    max_body.body_crc = api.crc32c(body);
+    api.encodeHeader(max_body, &head);
+    const copy = try std.testing.allocator.dupe(u8, body);
+    defer std.testing.allocator.free(copy);
+    // The frame is larger than the socket's buffer: it is sent while it is read.
+    const sender = try std.Thread.spawn(.{}, struct {
+        fn send(fd: Fd, h: *const [api.header_size]u8, b: []const u8) void {
+            sendAll(fd, h) catch |err| switch (err) {
+                error.SendFailed => @panic("the test frame cannot be sent"),
+            };
+            sendAll(fd, b) catch |err| switch (err) {
+                error.SendFailed => @panic("the test frame cannot be sent"),
+            };
+        }
+    }.send, .{ fds[0], &head, copy });
+    const got = readFrame(fds[1], buf, &count);
+    sender.join();
+    try std.testing.expectEqual(@as(u32, api.body_size_max), got.message.header.body_size);
+
+    // A header cut short, then a body cut short, by a peer that stops.
+    api.encodeHeader(good, &head);
+    try sendAll(fds[0], head[0..10]);
+    sys.close(fds[0]);
+    try std.testing.expectEqual(Received.bad, readFrame(fds[1], buf, &count));
+    try std.testing.expectEqual(Received.closed, readFrame(fds[1], buf, &count));
+
+    var pair: [2]Fd = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &pair));
+    defer sys.close(pair[1]);
+    var short = good;
+    short.body_size = 10;
+    short.body_crc = api.crc32c("0123456789");
+    api.encodeHeader(short, &head);
+    try sendAll(pair[0], &head);
+    try sendAll(pair[0], "01234");
+    sys.close(pair[0]);
+    try std.testing.expectEqual(Received.bad, readFrame(pair[1], buf, &count));
+    try std.testing.expectEqual(@as(u64, api.header_size * 5 + api.body_size_max + 10 + 5), count);
 }
