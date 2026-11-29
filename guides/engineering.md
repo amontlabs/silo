@@ -142,8 +142,9 @@ Derive something new only when neither settles it.
   runs them in order, and each one reaches new code by itself:
   - a field or an id added to the state does not compile until `core/invariants.zig` classes it,
     and `State.check()` holds every state between two inputs to it;
-  - `zig build sim` and `zig build sim-tiny` run the core on random histories, the second with
-    limits so small that every table fills;
+  - `zig build sim` and `zig build sim-tiny` run the core on random histories and bounded state-space
+    search, checking exact transition, refusal, accepted-reply and liveness laws against a zero-hit
+    coverage gate; `sim-tiny` uses limits so small that every table fills;
   - `zig build loop-sim` runs the server's own runtime (`loop/runtime.zig`: the store, the
     record, the vault, and the order every input goes through) on a simulated disk. It fails,
     drops or crashes each call the runtime makes in a scripted history, runs random histories,
