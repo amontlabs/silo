@@ -82,7 +82,7 @@ pub fn applyPlanted(comptime p: Planted, state: *State, in: *const Input, out: *
 fn deadline(state: *const State) ?u64 {
     var next: ?u64 = null;
     for (state.links.constSlice()) |*link| {
-        const due = link.requested_awake_ns +| limits.link_ttl_ns;
+        const due = checked.addClamped(link.requested_awake_ns, limits.link_ttl_ns);
         next = if (next) |n| @min(n, due) else due;
     }
     const n = next orelse return null;
@@ -689,7 +689,7 @@ fn fork(ctx: *Ctx, a: *const api.Fork) Error!api.Reply {
 // ---------------------------------------------------------------------------------------------
 
 fn expired(state: *const State, link: *const api.LinkRow) bool {
-    return state.awake_ns -| link.requested_awake_ns >= limits.link_ttl_ns;
+    return checked.subClamped(state.awake_ns, link.requested_awake_ns) >= limits.link_ttl_ns;
 }
 
 fn portBusy(state: *const State, computer: ids.ComputerId, guest_port: u16) bool {

@@ -417,7 +417,10 @@ pub const Scope = struct {
     /// lines taken away whole, with the `head` file, still show against it.
     pub fn verify(self: *const Scope) ReadError!Report {
         var report = try verifyWithSys(self.gpa, self.ops, self.dirZ(), self.computer);
-        if (report.outcome != .intact) return report;
+        switch (report.outcome) {
+            .intact => {},
+            .damaged, .version_unsupported, .torn_tail => return report,
+        }
         const mine = self.head();
         const same = if (mine) |m| matchesHead(report.head, m) else report.head == null;
         if (!same) {

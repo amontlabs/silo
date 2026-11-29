@@ -1,25 +1,46 @@
-//! The source check of the core (`engine-states-and-failures`, `tigerstyle-by-place`). It reads
-//! every file under `src/core/`, in every folder, with Zig's own parser, so that comments and
-//! strings never count as code, and refuses the ways of writing that the compiler lets through:
+//! The source check (`engine-states-and-failures`, `tigerstyle-by-place`, `every-check-runs`).
+//! It reads every file under `src/`, with Zig's own parser so that comments and strings never
+//! count as code, and holds each to the list of its place:
 //!
-//! - an `else` or `_` prong in a `switch`: a state or a failure is read by a `switch` that names
-//!   every case;
-//! - comparing a value with an enum tag (`== .running`, `== State.running`), which forgets the
-//!   cases added later;
-//! - `catch unreachable`, and any `catch` that does not name its failure and `switch` on it;
-//! - a function whose failures are inferred (`!T`) rather than a set it names;
-//! - a bare `unreachable`, `@panic` and `@setRuntimeSafety`: every stop is a defined stop;
-//! - `@truncate`, `@ptrCast`, `@bitCast`, `@intCast` and `+%`, `-%`, `*%` outside `checked.zig`;
-//! - a print or a log;
-//! - the parts of `std` that reach the disk, the network, the clock, threads, the process or
-//!   the heap;
-//! - `TODO` and `FIXME`;
-//! - an `@import` of anything but `std`, a file of the core, or the protocol;
-//! - building an `Input`, or holding one that can be changed, anywhere but in `input.zig`.
+//! - the core (`src/core/`) refuses the ways of writing the compiler lets through:
+//!   - an `else` or `_` prong in a `switch`: a state or a failure is read by a `switch` that
+//!     names every case;
+//!   - comparing a value with an enum tag (`== .running`, `== State.running`), which forgets the
+//!     cases added later;
+//!   - `catch unreachable`, and any `catch` that does not name its failure and `switch` on it;
+//!   - a function whose failures are inferred (`!T`) rather than a set it names;
+//!   - a bare `unreachable`, `@panic` and `@setRuntimeSafety`: every stop is a defined stop;
+//!   - `@truncate`, `@ptrCast`, `@bitCast`, `@intCast`, `+%`, `-%`, `*%`, and the saturating
+//!     `+|`, `-|`, `*|`, `<<|`, outside `checked.zig`;
+//!   - `orelse return;`, which leaves a function as if a row it looked for were not needed;
+//!   - a print or a log;
+//!   - the parts of `std` that reach the disk, the network, the clock, threads, the process or
+//!     the heap;
+//!   - `TODO` and `FIXME`;
+//!   - an `@import` of anything but `std`, a file of the core, or the protocol;
+//!   - building an `Input`, or holding one that can be changed, anywhere but in `input.zig`;
+//! - the protocol (`src/protocol/`) holds the core's rules for states, failures and stops;
+//! - every other file never swallows a failure (`catch {}`, `catch unreachable`), never turns a
+//!   failed parse or read into 0, never turns its safety checks off, has no `TODO`, and never
+//!   builds an `Input`;
+//! - the loop, the recorder, the drivers and the client never compare tags;
+//! - the loop and the recorder reach the disk and the clock only through a `sys.Sys`
+//!   (`core-and-its-loop-simulated`): no free function of `sys` that calls the system, no
+//!   `std.c`, `std.posix` or `extern` function; the loop's sockets go through `io/socket`, and
+//!   only `server.zig` holds the pipe that wakes its wait;
+//! - the client changes what a client shows only through `core.projection.Follower`.
 //!
-//! Test blocks are not read: they are not part of what ships. `check/planted/` holds files of
-//! refused forms, each named for its rule, and this check's own test fails unless it refuses
-//! every one of them, and unless every rule has one (`check-must-catch-a-fault`).
+//! A commented-out test is refused everywhere. Test blocks are not read: they are not part of
+//! what ships.
+//!
+//! Every test the tree holds runs (`every-check-runs`): `build.zig` lists each module and
+//! whether `zig build test` runs its tests, and every file that holds a test must be one of
+//! those roots, or named by `_ = ...` in a test of a file that is. A test skipped on purpose is
+//! listed below with its reason.
+//!
+//! `check/planted/` holds files of refused forms, each named for its rule, and this check's own
+//! test fails unless it refuses every one of them in every place its rule holds, and unless every
+//! rule has one (`check-must-catch-a-fault`).
 
 const std = @import("std");
 const Ast = std.zig.Ast;
@@ -43,7 +64,92 @@ pub const Rule = enum {
     foreign_import,
     input_built_outside,
     input_mutable,
+    silent_orelse_return,
+    saturating_arithmetic,
+    catch_empty,
+    failure_as_zero,
+    direct_os_call,
+    projection_mutation,
+    commented_out_test,
 };
+
+/// Where a file is, which decides the rules it is held to.
+pub const Zone = enum {
+    core,
+    protocol,
+    loop,
+    recorder,
+    drivers,
+    client,
+    receipts,
+    io,
+    /// `main_engine.zig` and `engine.zig`, the roots of the program and of the engine's module.
+    program,
+    /// A file that holds only tests.
+    tests,
+};
+
+/// The zone of a file, by its path under `src/`.
+pub fn zoneOf(path: []const u8) Zone {
+    const dirs = [_]struct { []const u8, Zone }{
+        .{ "core/", .core },         .{ "protocol/", .protocol }, .{ "loop/", .loop },
+        .{ "recorder/", .recorder }, .{ "drivers/", .drivers },   .{ "client/", .client },
+        .{ "receipts/", .receipts }, .{ "io/", .io },
+    };
+    for (dirs) |d| {
+        if (std.mem.startsWith(u8, path, d[0])) return d[1];
+    }
+    if (std.mem.eql(u8, path, "core_test.zig")) return .tests;
+    return .program;
+}
+
+/// Whether `rule` holds in `zone`.
+pub fn applies(zone: Zone, rule: Rule) bool {
+    const everywhere = switch (rule) {
+        .parse_error, .commented_out_test => true,
+        else => false,
+    };
+    if (everywhere) return true;
+    // What no file that ships does: swallow a failure, turn a failed read into 0, turn its
+    // safety checks off, leave a marker, or build an `Input`.
+    const shipped = switch (rule) {
+        .catch_unreachable, .catch_empty, .set_runtime_safety, .todo_marker, .failure_as_zero, .input_built_outside => true,
+        else => false,
+    };
+    return switch (zone) {
+        .core => switch (rule) {
+            .direct_os_call, .projection_mutation => false,
+            else => true,
+        },
+        .protocol => shipped or switch (rule) {
+            .else_prong, .underscore_prong, .tag_comparison, .catch_wildcard, .bare_unreachable, .panic => true,
+            .print_or_log, .io_import, .inferred_error_set => true,
+            else => false,
+        },
+        .loop, .recorder => shipped or rule == .tag_comparison or rule == .direct_os_call,
+        .drivers => shipped or rule == .tag_comparison,
+        .client => shipped or rule == .tag_comparison or rule == .projection_mutation,
+        .receipts, .io, .program => shipped,
+        .tests => false,
+    };
+}
+
+/// The path a planted file is checked at in `zone`: under the zone's directory, so the exemptions
+/// of a path (`checked.zig`, `input.zig`, `server.zig`) never apply to it.
+fn plantedPath(zone: Zone) []const u8 {
+    return switch (zone) {
+        .core => "planted.zig",
+        .protocol => "protocol/planted.zig",
+        .loop => "loop/planted.zig",
+        .recorder => "recorder/planted.zig",
+        .drivers => "drivers/planted.zig",
+        .client => "client/planted.zig",
+        .receipts => "receipts/planted.zig",
+        .io => "io/planted.zig",
+        .program => "planted.zig",
+        .tests => "core_test.zig",
+    };
+}
 
 pub const Finding = struct {
     rule: Rule,
@@ -59,25 +165,52 @@ const input_file = "input.zig";
 const protocol_file = "../protocol/api.zig";
 /// The parts of `std` the core never reaches: disk, network, clock, threads, process, heap.
 const io_parts = [_][]const u8{ "Io", "fs", "net", "Thread", "os", "posix", "heap", "process", "time", "c", "Progress", "Random", "Build", "http", "child_process" };
+/// The parts of `std` that call the system, which the loop and the recorder reach only through a
+/// `sys.Sys`. `std.fs` is refused but for `std.fs.path`, and `std.Io` but for its writers and
+/// readers in memory.
+const os_parts = [_][]const u8{ "c", "posix", "os", "process", "Thread", "net", "http", "child_process", "Progress" };
+const io_in_memory = [_][]const u8{ "Writer", "Reader", "Limit" };
+/// What the loop and the recorder may name of `sys`: its types, the interface and the machine
+/// itself to hand to it, and the functions that only make a path or free a list.
+const sys_allowed = [_][]const u8{
+    "Sys",       "real",       "PathBuf",   "Fd",        "Uid",           "path_max",   "is_darwin",
+    "pathZ",     "freeNames",  "Info",      "OpenMode",  "Placed",        "WriteError", "ReadError",
+    "OpenError", "ClockError", "ListError", "LockError", "ReadFileError", "Mutex",
+};
+/// The file of the loop that holds the pipe that wakes its wait.
+const server_file = "loop/server.zig";
 
 const Checker = struct {
     tree: *const Ast,
     gpa: std.mem.Allocator,
     findings: *std.ArrayList(Finding),
-    /// The file's path under `src/core/`.
+    zone: Zone,
+    /// The file's path under `src/core/` in the core, under `src/` elsewhere.
     path: []const u8,
     may_cast: bool,
     may_build_input: bool,
     /// The names of the enum, tagged union and error set types of the core and the protocol.
     enums: *const Names,
+    /// The kinds of `api.Event`, which only `core.projection` applies.
+    event_kinds: *const Names,
     /// Names bound to an `Input` in this file: constants made by `validate` or `fromLog`, and
     /// parameters of type `Input`.
     inputs: Names = .empty,
     tests: std.ArrayList([2]Ast.TokenIndex) = .empty,
+    /// The top-level `comptime` blocks.
+    comptimes: std.ArrayList([2]Ast.TokenIndex) = .empty,
 
     fn report(c: *Checker, rule: Rule, token: Ast.TokenIndex) !void {
+        if (!applies(c.zone, rule)) return;
         const loc = c.tree.tokenLocation(0, token);
         try c.findings.append(c.gpa, .{ .rule = rule, .line = loc.line + 1, .column = loc.column + 1 });
+    }
+
+    fn inComptime(c: *const Checker, token: Ast.TokenIndex) bool {
+        for (c.comptimes.items) |range| {
+            if (token >= range[0] and token <= range[1]) return true;
+        }
+        return false;
     }
 
     fn inTest(c: *const Checker, token: Ast.TokenIndex) bool {
@@ -102,6 +235,50 @@ const Checker = struct {
 
     fn isIdentifier(c: *const Checker, node: Ast.Node.Index, name: []const u8) bool {
         return c.tree.nodeTag(node) == .identifier and std.mem.eql(u8, c.slice(c.tree.nodeMainToken(node)), name);
+    }
+
+    fn isEmptyBlock(c: *const Checker, node: Ast.Node.Index) bool {
+        var buf: [2]Ast.Node.Index = undefined;
+        const statements = c.tree.blockStatements(&buf, node) orelse return false;
+        return statements.len == 0;
+    }
+
+    fn isZero(c: *const Checker, node: Ast.Node.Index) bool {
+        const n = c.unwrap(node);
+        return c.tree.nodeTag(n) == .number_literal and std.mem.eql(u8, c.slice(c.tree.nodeMainToken(n)), "0");
+    }
+
+    /// Whether `node` calls a function that parses or reads, through `try` or not.
+    fn readsOrParses(c: *const Checker, node: Ast.Node.Index) bool {
+        const tree = c.tree;
+        var n = c.unwrap(node);
+        if (tree.nodeTag(n) == .@"try") n = c.unwrap(tree.nodeData(n).node);
+        var buf: [1]Ast.Node.Index = undefined;
+        const call = tree.fullCall(&buf, n) orelse return false;
+        const callee = c.lastName(call.ast.fn_expr) orelse return false;
+        return std.mem.startsWith(u8, callee, "parse") or std.mem.startsWith(u8, callee, "read");
+    }
+
+    /// Whether `node` is `sys`, the module of the system's calls, by its name or as `io.sys`.
+    fn namesSys(c: *const Checker, node: Ast.Node.Index) bool {
+        const n = c.unwrap(node);
+        return switch (c.tree.nodeTag(n)) {
+            .identifier => c.isIdentifier(n, "sys"),
+            .field_access => std.mem.eql(u8, c.slice(c.tree.nodeData(n).node_and_token[1]), "sys"),
+            else => false,
+        };
+    }
+
+    /// Whether the field after `field` in a chain such as `std.fs.path` is one of `names`.
+    fn nextFieldIsOneOf(c: *const Checker, field: Ast.TokenIndex, names: []const []const u8) bool {
+        const tree = c.tree;
+        if (field + 2 >= tree.tokens.len) return false;
+        if (tree.tokenTag(field + 1) != .period or tree.tokenTag(field + 2) != .identifier) return false;
+        const next = c.slice(field + 2);
+        for (names) |name| {
+            if (std.mem.eql(u8, next, name)) return true;
+        }
+        return false;
     }
 
     /// The last name of an identifier or a field access.
@@ -185,7 +362,8 @@ const Checker = struct {
         while (depth < 64) : (depth += 1) {
             switch (tree.nodeTag(n)) {
                 .field_access => n = c.unwrap(tree.nodeData(n).node_and_token[0]),
-                .deref, .unwrap_optional => n = c.unwrap(tree.nodeData(n).node),
+                .deref => n = c.unwrap(tree.nodeData(n).node),
+                .unwrap_optional => n = c.unwrap(tree.nodeData(n).node_and_token[0]),
                 .array_access => n = c.unwrap(tree.nodeData(n).node_and_node[0]),
                 .identifier => return c.slice(tree.nodeMainToken(n)),
                 else => return null,
@@ -233,9 +411,24 @@ const Checker = struct {
                 if (case.ast.values.len == 0) try c.report(.else_prong, tree.firstToken(node));
                 for (case.ast.values) |value| {
                     if (c.isIdentifier(value, "_")) try c.report(.underscore_prong, tree.nodeMainToken(value));
+                    // A prong for a kind of event: what a client shows is changed by hand.
+                    if (tree.nodeTag(value) == .enum_literal and c.event_kinds.contains(c.slice(tree.nodeMainToken(value)))) {
+                        try c.report(.projection_mutation, tree.nodeMainToken(value));
+                    }
                 }
             },
+            .@"orelse" => {
+                const lhs, const rhs = tree.nodeData(node).node_and_node;
+                if (tree.nodeTag(rhs) == .@"return" and tree.nodeData(rhs).opt_node == .none) try c.report(.silent_orelse_return, main_token);
+                if (c.isZero(rhs) and c.readsOrParses(lhs)) try c.report(.failure_as_zero, main_token);
+            },
+            .add_sat, .sub_sat, .mul_sat, .shl_sat, .assign_add_sat, .assign_sub_sat, .assign_mul_sat, .assign_shl_sat => {
+                if (!c.may_cast) try c.report(.saturating_arithmetic, main_token);
+            },
             .equal_equal, .bang_equal => {
+                // A `comptime` block asserts what holds of types, over every case at once: it
+                // reads no state, and forgets no case added later.
+                if (c.inComptime(main_token)) return;
                 const lhs, const rhs = tree.nodeData(node).node_and_node;
                 if (c.isTag(lhs) or c.isTag(rhs)) try c.report(.tag_comparison, main_token);
             },
@@ -257,6 +450,17 @@ const Checker = struct {
                     for (io_parts) |part| {
                         if (std.mem.eql(u8, name, part)) try c.report(.io_import, field);
                     }
+                    for (os_parts) |part| {
+                        if (std.mem.eql(u8, name, part)) try c.report(.direct_os_call, field);
+                    }
+                    if (std.mem.eql(u8, name, "fs") and !c.nextFieldIsOneOf(field, &.{"path"})) try c.report(.direct_os_call, field);
+                    if (std.mem.eql(u8, name, "Io") and !c.nextFieldIsOneOf(field, &io_in_memory)) try c.report(.direct_os_call, field);
+                }
+                if (c.namesSys(lhs)) {
+                    const allowed = for (sys_allowed) |a| {
+                        if (std.mem.eql(u8, name, a)) break true;
+                    } else std.mem.eql(u8, name, "Wake") and std.mem.eql(u8, c.path, server_file);
+                    if (!allowed) try c.report(.direct_os_call, field);
                 }
                 if (std.mem.eql(u8, name, "print") and tree.nodeTag(lhs) == .field_access and
                     std.mem.eql(u8, c.slice(tree.nodeData(lhs).node_and_token[1]), "debug"))
@@ -267,6 +471,9 @@ const Checker = struct {
             .fn_proto_simple, .fn_proto_multi, .fn_proto_one, .fn_proto => {
                 var buf: [1]Ast.Node.Index = undefined;
                 const proto = tree.fullFnProto(&buf, node).?;
+                if (proto.extern_export_inline_token) |t| {
+                    if (tree.tokenTag(t) == .keyword_extern) try c.report(.direct_os_call, t);
+                }
                 if (proto.ast.return_type.unwrap()) |return_type| {
                     const first = tree.firstToken(return_type);
                     if (first > 0 and tree.tokenTag(first - 1) == .bang) try c.report(.inferred_error_set, first - 1);
@@ -295,8 +502,12 @@ const Checker = struct {
             .call_one, .call_one_comma, .call, .call_comma => {
                 var buf: [1]Ast.Node.Index = undefined;
                 const call = tree.fullCall(&buf, node).?;
-                if (c.may_build_input) return;
                 const callee = c.lastName(call.ast.fn_expr) orelse return;
+                // What a client shows is changed by `core.projection.Follower`, never by hand.
+                for ([_][]const u8{ "apply", "fill", "copyFrom" }) |changes| {
+                    if (std.mem.eql(u8, callee, changes) and tree.nodeTag(call.ast.fn_expr) == .field_access) try c.report(.projection_mutation, main_token);
+                }
+                if (c.may_build_input) return;
                 if (!std.mem.eql(u8, callee, "zeroes")) return;
                 for (call.ast.params) |param| {
                     if (c.namesInput(param)) try c.report(.input_built_outside, main_token);
@@ -310,8 +521,10 @@ const Checker = struct {
     fn checkCatch(c: *Checker, node: Ast.Node.Index) !void {
         const tree = c.tree;
         const main_token = tree.nodeMainToken(node);
-        const rhs = tree.nodeData(node).node_and_node[1];
+        const lhs, const rhs = tree.nodeData(node).node_and_node;
         if (tree.nodeTag(rhs) == .unreachable_literal) return c.report(.catch_unreachable, main_token);
+        if (c.isEmptyBlock(rhs)) try c.report(.catch_empty, main_token);
+        if (c.isZero(rhs) and c.readsOrParses(lhs)) try c.report(.failure_as_zero, main_token);
         if (tree.tokenTag(main_token + 1) != .pipe) return c.report(.catch_wildcard, main_token);
         const capture = c.slice(main_token + 2);
         const sw = tree.fullSwitch(rhs) orelse return c.report(.catch_wildcard, main_token);
@@ -363,6 +576,7 @@ const Checker = struct {
         for (casts) |cast| {
             if (std.mem.eql(u8, name, cast) and !c.may_cast) return c.report(.unchecked_cast, main_token);
         }
+        if (std.mem.eql(u8, name, "@cImport")) try c.report(.direct_os_call, main_token);
         if (std.mem.eql(u8, name, "@embedFile") or std.mem.eql(u8, name, "@cImport")) {
             return c.report(.foreign_import, main_token);
         }
@@ -493,9 +707,40 @@ pub fn freeNames(gpa: std.mem.Allocator, names: *Names) void {
     names.deinit(gpa);
 }
 
-/// Checks one file, knowing only the enum types it declares itself.
+/// Adds to `names` the kinds of the tagged union `union_name` that `source` declares.
+pub fn collectUnionFields(gpa: std.mem.Allocator, source: [:0]const u8, union_name: []const u8, names: *Names) !void {
+    var tree = try Ast.parse(gpa, source, .{ .mode = .zig });
+    defer tree.deinit(gpa);
+    for (tree.rootDecls()) |decl| {
+        const var_decl = tree.fullVarDecl(decl) orelse continue;
+        if (!std.mem.eql(u8, tree.tokenSlice(var_decl.ast.mut_token + 1), union_name)) continue;
+        const init = var_decl.ast.init_node.unwrap() orelse continue;
+        var buf: [2]Ast.Node.Index = undefined;
+        const container = tree.fullContainerDecl(&buf, init) orelse continue;
+        for (container.ast.members) |member| {
+            const field = tree.fullContainerField(member) orelse continue;
+            const name = try gpa.dupe(u8, tree.tokenSlice(field.ast.main_token));
+            const entry = try names.getOrPut(gpa, name);
+            if (entry.found_existing) gpa.free(name);
+        }
+    }
+}
+
+/// Checks one file as a file of the core, knowing only the enum types it declares itself.
 pub fn checkSource(
     gpa: std.mem.Allocator,
+    path: []const u8,
+    source: [:0]const u8,
+    findings: *std.ArrayList(Finding),
+) !void {
+    return checkSourceIn(gpa, .core, path, source, findings);
+}
+
+/// Checks one file of `zone`, knowing only the enum types it declares itself, and no kind of
+/// event but those its own `Event` union declares.
+pub fn checkSourceIn(
+    gpa: std.mem.Allocator,
+    zone: Zone,
     path: []const u8,
     source: [:0]const u8,
     findings: *std.ArrayList(Finding),
@@ -503,14 +748,22 @@ pub fn checkSource(
     var enums: Names = .empty;
     defer freeNames(gpa, &enums);
     try collectEnums(gpa, source, &enums);
-    try checkSourceWith(gpa, path, source, &enums, findings);
+    var event_kinds: Names = .empty;
+    defer freeNames(gpa, &event_kinds);
+    try collectUnionFields(gpa, source, "Event", &event_kinds);
+    try checkSourceWith(gpa, zone, path, source, &enums, &event_kinds, findings);
 }
 
+/// Checks one file of `zone`. `path` is its path under `src/core/` in the core, which decides the
+/// files allowed to cast and to build an `Input` and where its imports lead, and under `src/`
+/// elsewhere.
 pub fn checkSourceWith(
     gpa: std.mem.Allocator,
+    zone: Zone,
     path: []const u8,
     source: [:0]const u8,
     enums: *const Names,
+    event_kinds: *const Names,
     findings: *std.ArrayList(Finding),
 ) !void {
     var tree = try Ast.parse(gpa, source, .{ .mode = .zig });
@@ -520,20 +773,26 @@ pub fn checkSourceWith(
         try findings.append(gpa, .{ .rule = .parse_error, .line = loc.line + 1, .column = loc.column + 1 });
         return;
     }
+    const in_core = zone == .core;
     var c: Checker = .{
         .tree = &tree,
         .gpa = gpa,
         .findings = findings,
+        .zone = zone,
         .path = path,
-        .may_cast = std.mem.eql(u8, path, checked_file),
-        .may_build_input = std.mem.eql(u8, path, input_file),
+        .may_cast = in_core and std.mem.eql(u8, path, checked_file),
+        .may_build_input = in_core and std.mem.eql(u8, path, input_file),
         .enums = enums,
+        .event_kinds = event_kinds,
     };
     defer c.tests.deinit(gpa);
+    defer c.comptimes.deinit(gpa);
     defer c.inputs.deinit(gpa);
     for (tree.rootDecls()) |decl| {
-        if (tree.nodeTag(decl) == .test_decl) {
-            try c.tests.append(gpa, .{ tree.firstToken(decl), tree.lastToken(decl) });
+        switch (tree.nodeTag(decl)) {
+            .test_decl => try c.tests.append(gpa, .{ tree.firstToken(decl), tree.lastToken(decl) }),
+            .@"comptime" => try c.comptimes.append(gpa, .{ tree.firstToken(decl), tree.lastToken(decl) }),
+            else => {},
         }
     }
     try c.collectInputs();
@@ -545,17 +804,38 @@ pub fn checkSourceWith(
     }
     try c.checkSeal();
     try c.checkMarkers(source);
+    try checkCommentedTests(gpa, zone, source, findings);
+}
+
+/// A test, or the line that makes a file's tests run, behind `//`: a check nobody runs.
+fn checkCommentedTests(gpa: std.mem.Allocator, zone: Zone, source: []const u8, findings: *std.ArrayList(Finding)) !void {
+    if (!applies(zone, .commented_out_test)) return;
+    var lines = std.mem.splitScalar(u8, source, '\n');
+    var line_no: usize = 0;
+    while (lines.next()) |line| {
+        line_no += 1;
+        const trimmed = std.mem.trimStart(u8, line, " \t");
+        if (!std.mem.startsWith(u8, trimmed, "//")) continue;
+        const text = std.mem.trimStart(u8, trimmed[2..], "/! \t");
+        const commented = std.mem.startsWith(u8, text, "test \"") or std.mem.startsWith(u8, text, "test {") or
+            std.mem.startsWith(u8, text, "_ = @import(");
+        if (commented) try findings.append(gpa, .{ .rule = .commented_out_test, .line = line_no, .column = line.len - trimmed.len + 1 });
+    }
 }
 
 pub const Report = struct {
-    /// Refused forms found in the core.
-    core_findings: usize = 0,
-    /// Planted files the check did not refuse for their rule.
+    /// Refused forms found in the files of `src/`.
+    src_findings: usize = 0,
+    src_files: usize = 0,
+    /// Files of `src/` by zone.
+    zone_files: std.EnumArray(Zone, usize) = .initFill(0),
+    /// Planted files the check did not refuse for their rule, in some zone their rule holds in.
     planted_missed: usize = 0,
     planted_count: usize = 0,
-    core_files: usize = 0,
     /// The rules some planted file is planted for.
     planted_rules: std.EnumSet(Rule) = .empty,
+    /// What the check of every test found.
+    tests: TreeReport = .{},
 };
 
 /// The rule a planted file is planted for: its name up to the first `-` or `.`.
@@ -564,47 +844,61 @@ pub fn plantedRule(file_name: []const u8) ?Rule {
     return std.meta.stringToEnum(Rule, file_name[0..end]);
 }
 
-/// Checks every `.zig` file under `core_path`, in every folder, and that every file of
-/// `planted_path` is refused for the rule its name gives.
-pub fn run(gpa: std.mem.Allocator, io: std.Io, core_path: []const u8, planted_path: []const u8) !Report {
+/// Reads a whole file under `dir`, with a zero byte after it.
+fn readZ(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, path: []const u8) ![:0]u8 {
+    return dir.readFileAllocOptions(io, path, gpa, .limited(1 << 22), .of(u8), 0);
+}
+
+/// Checks every `.zig` file under `src_path`, each in its zone; that every file of
+/// `planted_path` is refused for the rule its name gives, in every zone that rule holds in; and
+/// that every test under `engine_path` runs.
+pub fn run(gpa: std.mem.Allocator, io: std.Io, src_path: []const u8, engine_path: []const u8, planted_path: []const u8) !Report {
     var report: Report = .{};
     var findings: std.ArrayList(Finding) = .empty;
     defer findings.deinit(gpa);
 
     const cwd = std.Io.Dir.cwd();
-    var core_dir = try cwd.openDir(io, core_path, .{ .iterate = true });
-    defer core_dir.close(io);
+    var src_dir = try cwd.openDir(io, src_path, .{ .iterate = true });
+    defer src_dir.close(io);
 
     // The enum types of the core and of the protocol, so a comparison with one of their tags
-    // is known as one wherever it is written.
+    // is known as one wherever it is written; and the kinds of event.
     var enums: Names = .empty;
     defer freeNames(gpa, &enums);
+    var event_kinds: Names = .empty;
+    defer freeNames(gpa, &event_kinds);
     {
-        const protocol = try core_dir.readFileAllocOptions(io, protocol_file, gpa, .limited(1 << 22), .of(u8), 0);
+        const protocol = try readZ(gpa, io, src_dir, "protocol/api.zig");
         defer gpa.free(protocol);
         try collectEnums(gpa, protocol, &enums);
-        var walker = try core_dir.walk(gpa);
+        try collectUnionFields(gpa, protocol, "Event", &event_kinds);
+        var walker = try src_dir.walk(gpa);
         defer walker.deinit();
         while (try walker.next(io)) |entry| {
             if (entry.kind != .file or !std.mem.endsWith(u8, entry.basename, ".zig")) continue;
-            const source = try core_dir.readFileAllocOptions(io, entry.path, gpa, .limited(1 << 22), .of(u8), 0);
+            if (zoneOf(entry.path) != .core) continue;
+            const source = try readZ(gpa, io, src_dir, entry.path);
             defer gpa.free(source);
             try collectEnums(gpa, source, &enums);
         }
     }
 
-    var walker = try core_dir.walk(gpa);
+    var walker = try src_dir.walk(gpa);
     defer walker.deinit();
     while (try walker.next(io)) |entry| {
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.basename, ".zig")) continue;
-        const source = try core_dir.readFileAllocOptions(io, entry.path, gpa, .limited(1 << 22), .of(u8), 0);
+        const source = try readZ(gpa, io, src_dir, entry.path);
         defer gpa.free(source);
         findings.clearRetainingCapacity();
-        try checkSourceWith(gpa, entry.path, source, &enums, &findings);
-        report.core_files += 1;
+        const zone = zoneOf(entry.path);
+        // A file of the core is named by its path under the core.
+        const path = if (zone == .core) entry.path["core/".len..] else entry.path;
+        try checkSourceWith(gpa, zone, path, source, &enums, &event_kinds, &findings);
+        report.src_files += 1;
+        report.zone_files.getPtr(zone).* += 1;
         for (findings.items) |f| {
-            report.core_findings += 1;
-            std.debug.print("{s}/{s}:{d}:{d}: refused: {s}\n", .{ core_path, entry.path, f.line, f.column, @tagName(f.rule) });
+            report.src_findings += 1;
+            std.debug.print("{s}/{s}:{d}:{d}: refused: {s}\n", .{ src_path, entry.path, f.line, f.column, @tagName(f.rule) });
         }
     }
 
@@ -620,20 +914,30 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, core_path: []const u8, planted_pa
             continue;
         };
         report.planted_rules.insert(rule);
-        const source = try planted_dir.readFileAllocOptions(io, entry.name, gpa, .limited(1 << 20), .of(u8), 0);
+        const source = try readZ(gpa, io, planted_dir, entry.name);
         defer gpa.free(source);
-        findings.clearRetainingCapacity();
-        // A planted file is checked as an ordinary file at the top of the core.
-        try checkSource(gpa, "planted.zig", source, &findings);
-        var caught = false;
-        for (findings.items) |f| {
-            if (f.rule == rule) caught = true;
-        }
-        if (!caught) {
-            report.planted_missed += 1;
-            std.debug.print("{s}/{s}: not refused for {s}\n", .{ planted_path, entry.name, @tagName(rule) });
+        // A planted file is checked as an ordinary file of each zone its rule holds in.
+        for (std.enums.values(Zone)) |zone| {
+            if (!applies(zone, rule)) continue;
+            findings.clearRetainingCapacity();
+            try checkSourceIn(gpa, zone, plantedPath(zone), source, &findings);
+            var caught = false;
+            for (findings.items) |f| {
+                if (f.rule == rule) caught = true;
+            }
+            if (!caught) {
+                report.planted_missed += 1;
+                std.debug.print("{s}/{s}: not refused for {s} in {s}\n", .{ planted_path, entry.name, @tagName(rule), @tagName(zone) });
+            }
         }
     }
+
+    var engine_dir = try cwd.openDir(io, engine_path, .{ .iterate = true });
+    defer engine_dir.close(io);
+    var files: Files = .{};
+    defer files.deinit(gpa);
+    try files.readTree(gpa, io, engine_dir);
+    report.tests = try checkTree(gpa, &files, true);
     return report;
 }
 
@@ -652,18 +956,281 @@ fn rulesWithoutPlant(report: *const Report) usize {
     return missing;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Every test runs (`every-check-runs`)
+// ---------------------------------------------------------------------------------------------
+
+/// Tests skipped on purpose: each file that can skip one, and why.
+const skips_on_purpose = [_]struct { path: []const u8, reason: []const u8 }{
+    .{ .path = "test/record_version_test.zig", .reason = "writes the fixture of an old record only when SILO_WRITE_RECORD_FIXTURE names where" },
+};
+
+/// The directories of the engine that hold its code and its checks, under the engine's directory.
+const tree_dirs = [_][]const u8{ "src", "test", "sim", "check" };
+
+/// The `.zig` files of the engine and `build.zig`, by path under the engine's directory.
+pub const Files = struct {
+    paths: std.ArrayList([]const u8) = .empty,
+    sources: std.ArrayList([:0]const u8) = .empty,
+
+    pub fn deinit(self: *Files, gpa: std.mem.Allocator) void {
+        for (self.paths.items) |p| gpa.free(p);
+        for (self.sources.items) |src| gpa.free(src);
+        self.paths.deinit(gpa);
+        self.sources.deinit(gpa);
+    }
+
+    pub fn add(self: *Files, gpa: std.mem.Allocator, path: []const u8, source: []const u8) !void {
+        const p = try gpa.dupe(u8, path);
+        errdefer gpa.free(p);
+        const src = try gpa.dupeSentinel(u8, source, 0);
+        errdefer gpa.free(src);
+        try self.paths.append(gpa, p);
+        errdefer _ = self.paths.pop();
+        try self.sources.append(gpa, src);
+    }
+
+    pub fn get(self: *const Files, path: []const u8) ?[:0]const u8 {
+        for (self.paths.items, self.sources.items) |p, src| {
+            if (std.mem.eql(u8, p, path)) return src;
+        }
+        return null;
+    }
+
+    /// Reads `build.zig` and every `.zig` file under the engine's code and checks, but the planted
+    /// files, which hold refused forms on purpose and no test.
+    fn readTree(self: *Files, gpa: std.mem.Allocator, io: std.Io, engine_dir: std.Io.Dir) !void {
+        const build = try readZ(gpa, io, engine_dir, "build.zig");
+        defer gpa.free(build);
+        try self.add(gpa, "build.zig", build);
+        for (tree_dirs) |top| {
+            var dir = try engine_dir.openDir(io, top, .{ .iterate = true });
+            defer dir.close(io);
+            var walker = try dir.walk(gpa);
+            defer walker.deinit();
+            while (try walker.next(io)) |entry| {
+                if (entry.kind != .file or !std.mem.endsWith(u8, entry.basename, ".zig")) continue;
+                if (std.mem.startsWith(u8, entry.path, "planted/") and std.mem.eql(u8, top, "check")) continue;
+                const source = try readZ(gpa, io, dir, entry.path);
+                defer gpa.free(source);
+                const path = try std.fs.path.join(gpa, &.{ top, entry.path });
+                defer gpa.free(path);
+                try self.add(gpa, path, source);
+            }
+        }
+    }
+};
+
+pub const TreeReport = struct {
+    /// Modules `build.zig` lists, and those whose tests `zig build test` runs.
+    modules: usize = 0,
+    test_roots: usize = 0,
+    /// Files that hold a test, and those of them no test root reaches.
+    test_files: usize = 0,
+    orphans: usize = 0,
+    /// Files that skip a test and are not listed as doing so on purpose.
+    unlisted_skips: usize = 0,
+    /// Problems with `build.zig`'s list itself: none, a root that is not there.
+    build_problems: usize = 0,
+
+    pub fn failed(self: *const TreeReport) bool {
+        return self.test_roots == 0 or self.orphans != 0 or self.unlisted_skips != 0 or self.build_problems != 0;
+    }
+};
+
+const Module = struct { name: []const u8, root: []const u8, tested: bool };
+
+/// The modules `build.zig` lists in `const modules = [_]Mod{ ... }`: each one's name, root, and
+/// whether its tests run (`.tested = false` says they do not). Names and roots point into `tree`.
+fn modulesOf(gpa: std.mem.Allocator, tree: *const Ast, out: *std.ArrayList(Module)) !void {
+    for (tree.rootDecls()) |decl| {
+        const var_decl = tree.fullVarDecl(decl) orelse continue;
+        if (!std.mem.eql(u8, tree.tokenSlice(var_decl.ast.mut_token + 1), "modules")) continue;
+        const init = var_decl.ast.init_node.unwrap() orelse continue;
+        var buf: [2]Ast.Node.Index = undefined;
+        const array = tree.fullArrayInit(&buf, init) orelse continue;
+        for (array.ast.elements) |element| {
+            var sbuf: [2]Ast.Node.Index = undefined;
+            const s = tree.fullStructInit(&sbuf, element) orelse continue;
+            var m: Module = .{ .name = "", .root = "", .tested = true };
+            for (s.ast.fields) |field| {
+                const name = tree.tokenSlice(tree.firstToken(field) - 2);
+                const value = tree.tokenSlice(tree.nodeMainToken(field));
+                if (std.mem.eql(u8, name, "name")) m.name = std.mem.trim(u8, value, "\"");
+                if (std.mem.eql(u8, name, "root")) m.root = std.mem.trim(u8, value, "\"");
+                if (std.mem.eql(u8, name, "tested")) m.tested = !std.mem.eql(u8, value, "false");
+            }
+            try out.append(gpa, m);
+        }
+    }
+}
+
+/// The file `expr`, an expression of the file at `from`, names: an `@import`, a constant bound
+/// to one, or a declaration of such a file. Null for anything else, and for modules outside the
+/// engine (`std`, options, the header).
+fn fileNamed(gpa: std.mem.Allocator, files: *const Files, modules: []const Module, from: []const u8, tree: *const Ast, expr: Ast.Node.Index, depth: usize) anyerror!?[]const u8 {
+    if (depth > 16) return null;
+    var n = expr;
+    while (tree.nodeTag(n) == .grouped_expression) n = tree.nodeData(n).node_and_token[0];
+    switch (tree.nodeTag(n)) {
+        .builtin_call_two, .builtin_call_two_comma => {
+            if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(n)), "@import")) return null;
+            var buf: [2]Ast.Node.Index = undefined;
+            const params = tree.builtinCallParams(&buf, n).?;
+            if (params.len != 1 or tree.nodeTag(params[0]) != .string_literal) return null;
+            const target = std.mem.trim(u8, tree.tokenSlice(tree.nodeMainToken(params[0])), "\"");
+            if (std.mem.endsWith(u8, target, ".zig")) {
+                const dir = std.fs.path.dirname(from) orelse "";
+                const joined = try std.fs.path.resolveAllocPosix(gpa, &.{ dir, target });
+                defer gpa.free(joined);
+                for (files.paths.items) |p| {
+                    if (std.mem.eql(u8, p, joined)) return p;
+                }
+                return null;
+            }
+            for (modules) |m| {
+                if (std.mem.eql(u8, m.name, target)) return m.root;
+            }
+            return null;
+        },
+        .identifier => return declFile(gpa, files, modules, from, tree, tree.tokenSlice(tree.nodeMainToken(n)), depth + 1),
+        .field_access => {
+            const lhs, const field = tree.nodeData(n).node_and_token;
+            const owner = (try fileNamed(gpa, files, modules, from, tree, lhs, depth + 1)) orelse return null;
+            const source = files.get(owner) orelse return null;
+            var owner_tree = try Ast.parse(gpa, source, .{ .mode = .zig });
+            defer owner_tree.deinit(gpa);
+            return declFile(gpa, files, modules, owner, &owner_tree, tree.tokenSlice(field), depth + 1);
+        },
+        else => return null,
+    }
+}
+
+/// The file the top-level constant `name` of the file at `from` is bound to, if any.
+fn declFile(gpa: std.mem.Allocator, files: *const Files, modules: []const Module, from: []const u8, tree: *const Ast, name: []const u8, depth: usize) anyerror!?[]const u8 {
+    for (tree.rootDecls()) |decl| {
+        const var_decl = tree.fullVarDecl(decl) orelse continue;
+        if (!std.mem.eql(u8, tree.tokenSlice(var_decl.ast.mut_token + 1), name)) continue;
+        const init = var_decl.ast.init_node.unwrap() orelse return null;
+        return fileNamed(gpa, files, modules, from, tree, init, depth);
+    }
+    return null;
+}
+
+/// Whether the file holds a test of its own.
+fn holdsTest(tree: *const Ast) bool {
+    for (tree.rootDecls()) |decl| {
+        if (tree.nodeTag(decl) == .test_decl) return true;
+    }
+    return false;
+}
+
+/// Whether the file can skip a test: it names `error.SkipZigTest` in code.
+fn skipsTest(tree: *const Ast) bool {
+    for (0..tree.tokens.len) |i| {
+        const t: Ast.TokenIndex = @intCast(i);
+        if (tree.tokenTag(t) == .identifier and std.mem.eql(u8, tree.tokenSlice(t), "SkipZigTest")) return true;
+    }
+    return false;
+}
+
+/// Checks that every file that holds a test is a test root of `build.zig`, or is named by
+/// `_ = ...` in a test of a file reached so; and that a file that can skip a test is listed as
+/// doing so on purpose. With `say`, prints each problem.
+pub fn checkTree(gpa: std.mem.Allocator, files: *const Files, say: bool) !TreeReport {
+    var report: TreeReport = .{};
+    const build = files.get("build.zig") orelse {
+        if (say) std.debug.print("build.zig: not found\n", .{});
+        report.build_problems += 1;
+        return report;
+    };
+    var build_tree = try Ast.parse(gpa, build, .{ .mode = .zig });
+    defer build_tree.deinit(gpa);
+    var modules: std.ArrayList(Module) = .empty;
+    defer modules.deinit(gpa);
+    try modulesOf(gpa, &build_tree, &modules);
+    report.modules = modules.items.len;
+
+    var reached: std.StringHashMapUnmanaged(void) = .empty;
+    defer reached.deinit(gpa);
+    var queue: std.ArrayList([]const u8) = .empty;
+    defer queue.deinit(gpa);
+    for (modules.items) |m| {
+        if (files.get(m.root) == null) {
+            if (say) std.debug.print("build.zig: module {s} has no root {s}\n", .{ m.name, m.root });
+            report.build_problems += 1;
+            continue;
+        }
+        if (!m.tested) continue;
+        report.test_roots += 1;
+        if ((try reached.getOrPut(gpa, m.root)).found_existing) continue;
+        try queue.append(gpa, m.root);
+    }
+    // Each file reached: what its tests name with `_ = ...` is reached too.
+    while (queue.pop()) |path| {
+        var tree = try Ast.parse(gpa, files.get(path).?, .{ .mode = .zig });
+        defer tree.deinit(gpa);
+        for (tree.rootDecls()) |decl| {
+            if (tree.nodeTag(decl) != .test_decl) continue;
+            const first = tree.firstToken(decl);
+            const last = tree.lastToken(decl);
+            for (0..tree.nodes.len) |i| {
+                const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
+                if (node == .root or tree.nodeTag(node) != .assign) continue;
+                const at = tree.nodeMainToken(node);
+                if (at < first or at > last) continue;
+                const lhs, const rhs = tree.nodeData(node).node_and_node;
+                if (tree.nodeTag(lhs) != .identifier or !std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(lhs)), "_")) continue;
+                const target = (try fileNamed(gpa, files, modules.items, path, &tree, rhs, 0)) orelse continue;
+                if ((try reached.getOrPut(gpa, target)).found_existing) continue;
+                try queue.append(gpa, target);
+            }
+        }
+    }
+
+    for (files.paths.items, files.sources.items) |path, source| {
+        if (std.mem.eql(u8, path, "build.zig")) continue;
+        var tree = try Ast.parse(gpa, source, .{ .mode = .zig });
+        defer tree.deinit(gpa);
+        if (holdsTest(&tree)) {
+            report.test_files += 1;
+            if (!reached.contains(path)) {
+                report.orphans += 1;
+                if (say) std.debug.print("{s}: holds tests that no test root reaches: list it in build.zig's modules or name it with `_ = ...` in a test\n", .{path});
+            }
+        }
+        if (skipsTest(&tree)) {
+            const listed = for (skips_on_purpose) |skip| {
+                if (std.mem.eql(u8, skip.path, path)) break true;
+            } else false;
+            if (!listed) {
+                report.unlisted_skips += 1;
+                if (say) std.debug.print("{s}: skips a test, and is not listed with its reason\n", .{path});
+            }
+        }
+    }
+    return report;
+}
+
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    if (args.len != 3) {
-        std.debug.print("usage: source-check <core dir> <planted dir>\n", .{});
+    if (args.len != 4) {
+        std.debug.print("usage: source-check <src dir> <engine dir> <planted dir>\n", .{});
         std.process.exit(2);
     }
-    const report = try run(init.gpa, init.io, args[1], args[2]);
+    const report = try run(init.gpa, init.io, args[1], args[2], args[3]);
     const missing = rulesWithoutPlant(&report);
-    std.debug.print("source check: {d} files of the core, {d} refused forms; {d} planted files, {d} missed; {d} rules without a planted file\n", .{
-        report.core_files, report.core_findings, report.planted_count, report.planted_missed, missing,
+    const z = report.zone_files;
+    std.debug.print("source check: {d} files of src ({d} core, {d} protocol, {d} loop, {d} recorder, {d} drivers, {d} client, {d} receipts, {d} io, {d} program, {d} tests), {d} refused forms; {d} planted files, {d} missed; {d} rules without a planted file\n", .{
+        report.src_files, z.get(.core),        z.get(.protocol),     z.get(.loop),          z.get(.recorder),
+        z.get(.drivers),  z.get(.client),      z.get(.receipts),     z.get(.io),            z.get(.program),
+        z.get(.tests),    report.src_findings, report.planted_count, report.planted_missed, missing,
     });
-    if (report.core_files == 0 or report.core_findings != 0 or report.planted_missed != 0 or missing != 0) {
+    const t = report.tests;
+    std.debug.print("every check runs: {d} modules, {d} run their tests; {d} files hold tests, {d} that nothing runs; {d} skips not listed\n", .{
+        t.modules, t.test_roots, t.test_files, t.orphans, t.unlisted_skips,
+    });
+    if (report.src_files == 0 or report.src_findings != 0 or report.planted_missed != 0 or missing != 0 or t.failed()) {
         std.process.exit(1);
     }
 }
@@ -681,12 +1248,15 @@ fn findingsOf(path: []const u8, source: [:0]const u8) !std.ArrayList(Finding) {
     return findings;
 }
 
-test "the core passes, and every planted file is refused for its rule" {
-    const report = try run(testing.allocator, testing.io, paths.core_dir, paths.planted_dir);
-    try testing.expect(report.core_files > 0);
-    try testing.expectEqual(@as(usize, 0), report.core_findings);
+test "the tree passes, every planted file is refused for its rule in every zone, and every test runs" {
+    const report = try run(testing.allocator, testing.io, paths.src_dir, paths.engine_dir, paths.planted_dir);
+    try testing.expect(report.src_files > 0);
+    for (std.enums.values(Zone)) |zone| try testing.expect(report.zone_files.get(zone) > 0);
+    try testing.expectEqual(@as(usize, 0), report.src_findings);
     try testing.expectEqual(@as(usize, 0), report.planted_missed);
     try testing.expectEqual(@as(usize, 0), rulesWithoutPlant(&report));
+    try testing.expect(report.tests.test_roots > 0 and report.tests.test_files > 0);
+    try testing.expect(!report.tests.failed());
 }
 
 test "words in comments and strings are not code, and allowed forms pass" {
@@ -786,4 +1356,227 @@ test "imports stay in the core, but for the protocol" {
     try testing.expect(!try allowedImport(gpa, "sub/x.zig", "../../loop/net.zig"));
     try testing.expect(!try allowedImport(gpa, "core.zig", "/etc/x.zig"));
     try testing.expect(!try allowedImport(gpa, "core.zig", "../../engine.zig"));
+}
+
+fn findingsIn(zone: Zone, path: []const u8, source: [:0]const u8) !std.ArrayList(Finding) {
+    var findings: std.ArrayList(Finding) = .empty;
+    try checkSourceIn(testing.allocator, zone, path, source, &findings);
+    return findings;
+}
+
+fn rulesOf(findings: []const Finding) std.EnumSet(Rule) {
+    var set: std.EnumSet(Rule) = .empty;
+    for (findings) |f| set.insert(f.rule);
+    return set;
+}
+
+test "an assignment through an optional is read, never a stop of the check" {
+    var findings = try findingsOf("core.zig",
+        \\const Row = struct { y: u8 };
+        \\fn f(x: ?*Row, in: *const Input) void {
+        \\    x.?.y = 1;
+        \\    _ = in;
+        \\}
+        \\
+    );
+    defer findings.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), findings.items.len);
+}
+
+test "each place is held to its own list" {
+    const source =
+        \\const std = @import("std");
+        \\const sys = @import("io").sys;
+        \\const State = enum { a, b };
+        \\fn f(s: State, x: error{A}!u8) u8 {
+        \\    const n = x catch 0;
+        \\    if (s == .a) return n;
+        \\    _ = sys.awakeNs();
+        \\    return switch (s) {
+        \\        else => 1,
+        \\    };
+        \\}
+        \\fn g(text: []const u8) u64 {
+        \\    return parseU64(text) orelse 0;
+        \\}
+        \\fn parseU64(text: []const u8) ?u64 {
+        \\    _ = text;
+        \\    return null;
+        \\}
+        \\
+    ;
+    // The loop: no tag comparison, no system call but through `sys.Sys`, no failed parse as 0;
+    // an `else` prong and a `catch` of one value are the core's rules only.
+    var loop = try findingsIn(.loop, "loop/x.zig", source);
+    defer loop.deinit(testing.allocator);
+    const in_loop = rulesOf(loop.items);
+    try testing.expect(in_loop.contains(.tag_comparison));
+    try testing.expect(in_loop.contains(.direct_os_call));
+    try testing.expect(in_loop.contains(.failure_as_zero));
+    try testing.expect(!in_loop.contains(.else_prong));
+    try testing.expect(!in_loop.contains(.catch_wildcard));
+    // The receipts compare tags and reach the system freely; a failed parse as 0 is refused.
+    var receipts = try findingsIn(.receipts, "receipts/x.zig", source);
+    defer receipts.deinit(testing.allocator);
+    const in_receipts = rulesOf(receipts.items);
+    try testing.expect(!in_receipts.contains(.tag_comparison));
+    try testing.expect(!in_receipts.contains(.direct_os_call));
+    try testing.expect(in_receipts.contains(.failure_as_zero));
+    // The core refuses all but the system call, which its imports already refuse.
+    var core = try findingsIn(.core, "x.zig", source);
+    defer core.deinit(testing.allocator);
+    const in_core = rulesOf(core.items);
+    try testing.expect(in_core.contains(.else_prong) and in_core.contains(.tag_comparison) and in_core.contains(.catch_wildcard));
+    try testing.expect(!in_core.contains(.direct_os_call));
+    // A file of tests only is held to none of them.
+    var tests = try findingsIn(.tests, "core_test.zig", source);
+    defer tests.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), tests.items.len);
+}
+
+test "only the loop's server holds the pipe that wakes it, and the recorder never does" {
+    const source =
+        \\const sys = @import("io").sys;
+        \\var wake: sys.Wake = undefined;
+        \\var buf: sys.PathBuf = undefined;
+        \\
+    ;
+    var server = try findingsIn(.loop, "loop/server.zig", source);
+    defer server.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), server.items.len);
+    var other = try findingsIn(.loop, "loop/store.zig", source);
+    defer other.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), other.items.len);
+    try testing.expectEqual(Rule.direct_os_call, other.items[0].rule);
+}
+
+test "the parts of std that only make a path or write to memory are not system calls" {
+    var findings = try findingsIn(.recorder, "recorder/x.zig",
+        \\const std = @import("std");
+        \\fn f(p: []const u8, w: *std.Io.Writer) ?[]const u8 {
+        \\    _ = w;
+        \\    return std.fs.path.dirname(p);
+        \\}
+        \\
+    );
+    defer findings.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), findings.items.len);
+}
+
+/// The files of a small engine: a `build.zig` that lists two modules, one whose tests run.
+fn smallTree(files: *Files, extra: []const [2][]const u8) !void {
+    const gpa = testing.allocator;
+    try files.add(gpa, "build.zig",
+        \\const modules = [_]Mod{
+        \\    .{ .name = "engine", .root = "src/engine.zig", .imports = &.{} },
+        \\    .{ .name = "support", .root = "test/support.zig", .imports = &.{}, .tested = false },
+        \\    .{ .name = "suite", .root = "test/suite.zig", .imports = &.{ "engine", "support" } },
+        \\};
+        \\
+    );
+    try files.add(gpa, "src/engine.zig",
+        \\pub const core = @import("core/core.zig");
+        \\test {
+        \\    _ = core;
+        \\}
+        \\
+    );
+    try files.add(gpa, "src/core/core.zig",
+        \\pub const state = @import("state.zig");
+        \\test {
+        \\    _ = state;
+        \\}
+        \\
+    );
+    try files.add(gpa, "src/core/state.zig", "test \"a state\" {}\n");
+    try files.add(gpa, "test/support.zig", "pub fn help() void {}\n");
+    try files.add(gpa, "test/suite.zig",
+        \\const engine = @import("engine");
+        \\test "a suite" {
+        \\    _ = engine.core.state;
+        \\}
+        \\
+    );
+    for (extra) |e| try files.add(gpa, e[0], e[1]);
+}
+
+test "a file whose tests nothing runs is found, and is not once a test names it" {
+    const gpa = testing.allocator;
+    {
+        var files: Files = .{};
+        defer files.deinit(gpa);
+        try smallTree(&files, &.{});
+        const report = try checkTree(gpa, &files, false);
+        try testing.expectEqual(@as(usize, 2), report.test_roots);
+        try testing.expectEqual(@as(usize, 4), report.test_files);
+        try testing.expect(!report.failed());
+    }
+    {
+        // A file of the core with tests that core.zig imports and no test names: orphaned, as
+        // `invariants.zig` was.
+        var files: Files = .{};
+        defer files.deinit(gpa);
+        try smallTree(&files, &.{.{ "src/core/moves.zig", "test \"a move\" {}\n" }});
+        const report = try checkTree(gpa, &files, false);
+        try testing.expectEqual(@as(usize, 1), report.orphans);
+        try testing.expect(report.failed());
+    }
+    {
+        // A test of the support module runs nowhere: it is not a test root.
+        var files: Files = .{};
+        defer files.deinit(gpa);
+        try smallTree(&files, &.{});
+        files.sources.items[4] = blk: {
+            gpa.free(files.sources.items[4]);
+            break :blk try gpa.dupeSentinel(u8, "test \"helped\" {}\n", 0);
+        };
+        const report = try checkTree(gpa, &files, false);
+        try testing.expectEqual(@as(usize, 1), report.orphans);
+    }
+    {
+        // Named by a test, through a file reached: it runs.
+        var files: Files = .{};
+        defer files.deinit(gpa);
+        try smallTree(&files, &.{
+            .{ "src/core/moves.zig", "test \"a move\" {}\n" },
+            .{ "test/more.zig", "test {\n    _ = @import(\"../src/core/moves.zig\");\n}\n" },
+        });
+        // `more.zig` is reached by nothing, so neither is what it names.
+        try testing.expectEqual(@as(usize, 2), (try checkTree(gpa, &files, false)).orphans);
+        files.sources.items[5] = blk: {
+            gpa.free(files.sources.items[5]);
+            break :blk try gpa.dupeSentinel(u8, "const engine = @import(\"engine\");\ntest {\n    _ = engine.core.state;\n    _ = @import(\"more.zig\");\n}\n", 0);
+        };
+        try testing.expectEqual(@as(usize, 0), (try checkTree(gpa, &files, false)).orphans);
+    }
+}
+
+test "a skipped test is listed with its reason, or the check fails" {
+    const gpa = testing.allocator;
+    var files: Files = .{};
+    defer files.deinit(gpa);
+    try smallTree(&files, &.{});
+    files.sources.items[5] = blk: {
+        gpa.free(files.sources.items[5]);
+        break :blk try gpa.dupeSentinel(u8, "const engine = @import(\"engine\");\ntest \"a suite\" {\n    _ = engine.core.state;\n    return error.SkipZigTest;\n}\n", 0);
+    };
+    const report = try checkTree(gpa, &files, false);
+    try testing.expectEqual(@as(usize, 1), report.unlisted_skips);
+    try testing.expect(report.failed());
+}
+
+test "a test behind a comment is refused" {
+    var findings = try findingsIn(.io, "io/x.zig",
+        \\// test "it works" {
+        \\//     _ = 1;
+        \\// }
+        \\test {
+        \\    // _ = @import("other.zig");
+        \\}
+        \\// A test of this kind is a comment about tests, not one.
+        \\
+    );
+    defer findings.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 2), findings.items.len);
+    for (findings.items) |f| try testing.expectEqual(Rule.commented_out_test, f.rule);
 }

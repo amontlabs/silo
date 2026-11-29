@@ -334,7 +334,8 @@ test "a full vault refuses one more value, and a removed one makes room" {
     // One kept already is no new value.
     try v.put(@fromBackingInt(1), "other");
     try std.testing.expectEqualStrings("v", v.value(@fromBackingInt(1)).?);
-    v.remove(@fromBackingInt(5));
+    // The last value kept, which every profile of the limits has.
+    v.remove(@fromBackingInt(limits.secrets));
     try v.put(@fromBackingInt(limits.secrets + 1), "v");
     try std.testing.expectEqual(@as(usize, limits.secrets), v.count());
 }

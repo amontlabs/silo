@@ -1,5 +1,51 @@
 const std = @import("std");
 
+/// A module of the engine: the name it is imported by, its root, the modules it imports, and
+/// whether `zig build test` runs its tests (`every-check-runs`). The source check reads this
+/// table: every file that holds a test must be a root here whose tests run, or be named by
+/// `_ = ...` in a test of one.
+const Mod = struct {
+    name: []const u8,
+    root: []const u8,
+    imports: []const []const u8,
+    /// Whether it links libc, as everything that reaches the system does.
+    libc: bool = true,
+    /// Whether `zig build test` runs its tests. A module that is not is listed with its reason.
+    tested: bool = true,
+    /// Whether it imports the C header as C reads it, as `silo_client_h`.
+    header: bool = false,
+    /// A step of its own that runs its tests, and what the step says.
+    step: ?[]const u8 = null,
+    about: []const u8 = "",
+};
+
+const modules = [_]Mod{
+    // The core and the protocol: no libc, no system.
+    .{ .name = "engine", .root = "src/engine.zig", .imports = &.{}, .libc = false },
+    .{ .name = "io", .root = "src/io/io.zig", .imports = &.{"engine"} },
+    .{ .name = "drivers", .root = "src/drivers/driver.zig", .imports = &.{ "engine", "io" } },
+    .{ .name = "recorder", .root = "src/recorder/recorder.zig", .imports = &.{ "engine", "io" } },
+    .{ .name = "receipts", .root = "src/receipts/export.zig", .imports = &.{"io"} },
+    .{ .name = "loop", .root = "src/loop/server.zig", .imports = &.{ "engine", "io", "drivers", "recorder", "receipts" } },
+    .{ .name = "client", .root = "src/client/client.zig", .imports = &.{ "engine", "io" } },
+    .{ .name = "silo_client", .root = "src/client/c.zig", .imports = &.{ "engine", "io", "client" } },
+    .{ .name = "main_engine", .root = "src/main_engine.zig", .imports = &.{ "io", "loop", "drivers" } },
+    // The checks.
+    .{ .name = "source_check", .root = "check/source_check.zig", .imports = &.{}, .libc = false },
+    .{ .name = "sim", .root = "sim/sim.zig", .imports = &.{"engine"}, .libc = false },
+    // What the suites share; its own code is tested through them, and it holds no test.
+    .{ .name = "support", .root = "test/support.zig", .imports = &.{ "engine", "io", "loop", "drivers", "client" }, .tested = false },
+    .{ .name = "test_auth", .root = "test/auth_hostile.zig", .imports = &suite_imports, .header = true, .step = "test-auth", .about = "Every call is authenticated: hostile peers, frames and secrets" },
+    .{ .name = "test_record_version", .root = "test/record_version_test.zig", .imports = &suite_imports, .header = true, .step = "test-record-version", .about = "Old records stay readable" },
+    .{ .name = "test_c_api", .root = "test/c_api_test.zig", .imports = &suite_imports, .header = true, .step = "test-c-api", .about = "The C interface: handles, buffers, leaks and clients in lockstep" },
+    .{ .name = "test_engine", .root = "test/engine_test.zig", .imports = &suite_imports, .header = true, .step = "test-engine", .about = "The engine's loop: durability, replay, restart and the record" },
+};
+
+/// What the suites of `test/` import: every module of the engine.
+const suite_imports = [_][]const u8{ "engine", "io", "drivers", "recorder", "receipts", "loop", "client", "silo_client", "support" };
+
+const LimitsProfile = enum { prod, tiny };
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     // The engine ships with runtime safety checks on (`tigerstyle-by-place`).
@@ -13,173 +59,135 @@ pub fn build(b: *std.Build) void {
         .off, .any, .safe => {},
         .fast, .small => std.process.fatal("the engine is built only with runtime safety checks on: --release=safe, not {t}", .{b.graph.release_mode}),
     }
-
-    const engine = b.addModule("engine", .{
-        .root_source_file = b.path("src/engine.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
     // The limits the core's tables are built with: `prod`, or `tiny` so that a short run fills
     // every table, wraps the ring and evicts sessions.
     const limits_profile = b.option(LimitsProfile, "limits_profile", "Limits of the core's tables: prod (default) or tiny") orelse .prod;
-    const engine_options = b.addOptions();
-    engine_options.addOption(LimitsProfile, "limits_profile", limits_profile);
-    engine.addOptions("build_options", engine_options);
+    const test_filters = b.option([]const []const u8, "test-filter", "Run only the tests whose name holds this text") orelse &.{};
 
-    // The source check.
+    // The source check reads the tree where it is: its paths, for its own test.
     const paths = b.addOptions();
-    paths.addOptionPathDirectory("core_dir", b.path("src/core"));
+    paths.addOptionPathDirectory("src_dir", b.path("src"));
+    paths.addOptionPathUntracked("engine_dir", b.path("."));
     paths.addOptionPathDirectory("planted_dir", b.path("check/planted"));
-    const check_mod = b.createModule(.{
-        .root_source_file = b.path("check/source_check.zig"),
+    // The C header as C reads it, so a test can hold its numbers and layouts against the library's.
+    const header_mod = b.addTranslateC(.{
+        .root_source_file = b.path("include/silo_client.h"),
         .target = target,
         .optimize = optimize,
-    });
-    check_mod.addOptions("paths", paths);
-    const check_exe = b.addExecutable(.{ .name = "source-check", .root_module = check_mod });
+    }).createModule();
+
+    const made = makeModules(b, target, optimize, limits_profile, paths, header_mod);
+
+    // Tests: every module the table says runs its tests, each also a step of its own when it
+    // has one.
+    const test_step = b.step("test", "Run every test: the engine, its checks, the simulators' fixed seeds, OOM and fuzz corpora");
+    for (modules, made) |m, mod| {
+        if (!m.tested) continue;
+        const t = b.addTest(.{ .root_module = mod, .filters = test_filters });
+        const run = b.addRunArtifact(t);
+        test_step.dependOn(&run.step);
+        if (m.step) |name| b.step(name, m.about).dependOn(&run.step);
+    }
+
+    // The source check, over every file of `src/`, the planted files and the tree's tests.
+    const check_exe = b.addExecutable(.{ .name = "source-check", .root_module = moduleOf(made, "source_check") });
     const run_check = b.addRunArtifact(check_exe);
-    run_check.addDirectoryArg(b.path("src/core"));
+    run_check.addDirectoryArg(b.path("src"));
+    run_check.addDirectoryArg(b.path("."));
     run_check.addDirectoryArg(b.path("check/planted"));
+    // It reads files a directory argument does not hash, `build.zig` and `test/` among them:
+    // it runs every time.
+    run_check.has_side_effects = true;
     const fmt = b.addFmt(.{
         .paths = &.{ b.path("build.zig"), b.path("build.zig.zon"), b.path("src"), b.path("check"), b.path("sim"), b.path("test") },
         .check = true,
     });
-    const check_step = b.step("check-source", "Read the core's source for refused forms, and check formatting");
+    const check_step = b.step("check-source", "Read every file of src for refused forms, check every test runs, and check formatting");
     check_step.dependOn(&run_check.step);
     check_step.dependOn(&fmt.step);
 
-    // The simulator.
-    const sim_mod = b.createModule(.{
-        .root_source_file = b.path("sim/sim.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    sim_mod.addImport("engine", engine);
-    const sim_exe = b.addExecutable(.{ .name = "sim", .root_module = sim_mod });
-    const run_sim = b.addRunArtifact(sim_exe);
+    // The simulator of the core, over a range of seeds, with the limits of the build or `tiny`.
     const seed = b.option(u64, "seed", "First seed of the simulator (default 1)") orelse 1;
     const seeds = b.option(u64, "seeds", "Number of seeds the simulator runs (default 16)") orelse 16;
     const steps = b.option(u64, "steps", "Steps of each simulated history (default 20000)") orelse 20000;
-    run_sim.addArgs(&.{
-        b.fmt("{d}", .{seed}),
-        b.fmt("{d}", .{seeds}),
-        b.fmt("{d}", .{steps}),
-    });
-    const sim_step = b.step("sim", "Run the simulator over a range of seeds");
-    sim_step.dependOn(&run_sim.step);
-
-    // The engine's program and the client.
-    const io = b.createModule(.{
-        .root_source_file = b.path("src/io/io.zig"),
+    const sim_args = [_][]const u8{ b.fmt("{d}", .{seed}), b.fmt("{d}", .{seeds}), b.fmt("{d}", .{steps}) };
+    const sim_exe = b.addExecutable(.{ .name = "sim", .root_module = moduleOf(made, "sim") });
+    const run_sim = b.addRunArtifact(sim_exe);
+    run_sim.addArgs(&sim_args);
+    b.step("sim", "Run the simulator over a range of seeds").dependOn(&run_sim.step);
+    const engine_tiny = engineModule(b, target, optimize, .tiny);
+    const sim_tiny_mod = b.createModule(.{
+        .root_source_file = b.path("sim/sim.zig"),
         .target = target,
         .optimize = optimize,
-        .link_libc = true,
+        .imports = &.{.{ .name = "engine", .module = engine_tiny }},
     });
-    io.addImport("engine", engine);
-    const drivers = libModule(b, "src/drivers/driver.zig", target, optimize, &.{
-        .{ .name = "engine", .module = engine },
-        .{ .name = "io", .module = io },
-    });
-    const recorder = libModule(b, "src/recorder/recorder.zig", target, optimize, &.{
-        .{ .name = "engine", .module = engine },
-        .{ .name = "io", .module = io },
-    });
-    const receipts = libModule(b, "src/receipts/export.zig", target, optimize, &.{.{ .name = "io", .module = io }});
-    const loop = libModule(b, "src/loop/server.zig", target, optimize, &.{
-        .{ .name = "engine", .module = engine },
-        .{ .name = "io", .module = io },
-        .{ .name = "drivers", .module = drivers },
-        .{ .name = "recorder", .module = recorder },
-        .{ .name = "receipts", .module = receipts },
-    });
-    const client = libModule(b, "src/client/client.zig", target, optimize, &.{
-        .{ .name = "engine", .module = engine },
-        .{ .name = "io", .module = io },
-    });
-    const client_c = libModule(b, "src/client/c.zig", target, optimize, &.{
-        .{ .name = "engine", .module = engine },
-        .{ .name = "io", .module = io },
-        .{ .name = "client", .module = client },
-    });
+    const sim_tiny_exe = b.addExecutable(.{ .name = "sim-tiny", .root_module = sim_tiny_mod });
+    const run_sim_tiny = b.addRunArtifact(sim_tiny_exe);
+    run_sim_tiny.addArgs(&sim_args);
+    b.step("sim-tiny", "Run the simulator with the tiny limits, which fill every table").dependOn(&run_sim_tiny.step);
 
     // `silo-engine`, the engine's program.
-    const main_mod = libModule(b, "src/main_engine.zig", target, optimize, &.{
-        .{ .name = "io", .module = io },
-        .{ .name = "loop", .module = loop },
-        .{ .name = "drivers", .module = drivers },
-    });
-    const engine_exe = b.addExecutable(.{ .name = "silo-engine", .root_module = main_mod });
+    const engine_exe = b.addExecutable(.{ .name = "silo-engine", .root_module = moduleOf(made, "main_engine") });
     b.installArtifact(engine_exe);
 
     // `libsilo_client`, the client's C interface, and its header.
-    const lib = b.addLibrary(.{ .linkage = .static, .name = "silo_client", .root_module = client_c });
+    const lib = b.addLibrary(.{ .linkage = .static, .name = "silo_client", .root_module = moduleOf(made, "silo_client") });
     lib.installHeader(b.path("include/silo_client.h"), "silo_client.h");
     b.installArtifact(lib);
-
-    // The header as C reads it, so a test can hold its numbers and layouts against the library's.
-    const header_c = b.addTranslateC(.{
-        .root_source_file = b.path("include/silo_client.h"),
-        .target = target,
-        .optimize = optimize,
-    });
-    const header_mod = header_c.createModule();
-
-    // Tests.
-    const test_filters = b.option([]const []const u8, "test-filter", "Run only the tests whose name holds this text") orelse &.{};
-    const test_step = b.step("test", "Run every test: the engine, the source check and the simulator's fixed seeds");
-    for ([_]*std.Build.Module{ engine, check_mod, sim_mod, io, drivers, recorder, receipts, loop, client, client_c, main_mod }) |mod| {
-        const t = b.addTest(.{ .root_module = mod, .filters = test_filters });
-        test_step.dependOn(&b.addRunArtifact(t).step);
-    }
-
-    // The engine's tests through real sockets and files, each also a step of its own.
-    const support = libModule(b, "test/support.zig", target, optimize, &.{
-        .{ .name = "engine", .module = engine },
-        .{ .name = "io", .module = io },
-        .{ .name = "loop", .module = loop },
-        .{ .name = "drivers", .module = drivers },
-        .{ .name = "client", .module = client },
-    });
-    const suites = [_]struct { name: []const u8, path: []const u8, about: []const u8 }{
-        .{ .name = "test-auth", .path = "test/auth_hostile.zig", .about = "Every call is authenticated: hostile peers, frames and secrets" },
-        .{ .name = "test-record-version", .path = "test/record_version_test.zig", .about = "Old records stay readable" },
-        .{ .name = "test-c-api", .path = "test/c_api_test.zig", .about = "The C interface: handles, buffers, leaks and clients in lockstep" },
-        .{ .name = "test-engine", .path = "test/engine_test.zig", .about = "The engine's loop: durability, replay, restart and the record" },
-    };
-    for (suites) |suite| {
-        const mod = libModule(b, suite.path, target, optimize, &.{
-            .{ .name = "engine", .module = engine },
-            .{ .name = "io", .module = io },
-            .{ .name = "drivers", .module = drivers },
-            .{ .name = "recorder", .module = recorder },
-            .{ .name = "receipts", .module = receipts },
-            .{ .name = "loop", .module = loop },
-            .{ .name = "client", .module = client },
-            .{ .name = "silo_client", .module = client_c },
-            .{ .name = "silo_client_h", .module = header_mod },
-            .{ .name = "support", .module = support },
-        });
-        const t = b.addTest(.{ .root_module = mod, .filters = test_filters });
-        const run = b.addRunArtifact(t);
-        test_step.dependOn(&run.step);
-        b.step(suite.name, suite.about).dependOn(&run.step);
-    }
 }
 
-const LimitsProfile = enum { prod, tiny };
-
-fn libModule(
+/// The module of every row of `modules`, in its order.
+fn makeModules(
     b: *std.Build,
-    root: []const u8,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
-    imports: []const std.Build.Module.Import,
-) *std.Build.Module {
-    return b.createModule(.{
-        .root_source_file = b.path(root),
+    profile: LimitsProfile,
+    paths: *std.Build.Step.Options,
+    header: *std.Build.Module,
+) [modules.len]*std.Build.Module {
+    var made: [modules.len]*std.Build.Module = undefined;
+    for (modules, 0..) |m, i| {
+        if (std.mem.eql(u8, m.name, "engine")) {
+            made[i] = engineModule(b, target, optimize, profile);
+            continue;
+        }
+        const mod = b.createModule(.{
+            .root_source_file = b.path(m.root),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = m.libc,
+        });
+        for (m.imports) |name| {
+            // A module imports only modules listed before it.
+            const index = for (modules[0..i], 0..) |earlier, j| {
+                if (std.mem.eql(u8, earlier.name, name)) break j;
+            } else std.process.fatal("module {s} imports {s}, which the table does not list before it", .{ m.name, name });
+            mod.addImport(name, made[index]);
+        }
+        if (m.header) mod.addImport("silo_client_h", header);
+        if (std.mem.eql(u8, m.name, "source_check")) mod.addOptions("paths", paths);
+        made[i] = mod;
+    }
+    return made;
+}
+
+/// The engine's module, built with the limits of `profile`.
+fn engineModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, profile: LimitsProfile) *std.Build.Module {
+    const options = b.addOptions();
+    options.addOption(LimitsProfile, "limits_profile", profile);
+    const mod = b.createModule(.{
+        .root_source_file = b.path("src/engine.zig"),
         .target = target,
         .optimize = optimize,
-        .link_libc = true,
-        .imports = imports,
     });
+    mod.addOptions("build_options", options);
+    return mod;
+}
+
+fn moduleOf(made: [modules.len]*std.Build.Module, name: []const u8) *std.Build.Module {
+    for (modules, made) |m, mod| {
+        if (std.mem.eql(u8, m.name, name)) return mod;
+    }
+    std.process.fatal("no module {s} in the table", .{name});
 }

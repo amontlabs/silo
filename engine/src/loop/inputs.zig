@@ -1,0 +1,206 @@
+//! What the loop does with an input between where it came from and the disk, in the order the
+//! server and the loop's simulator share (`core-and-its-loop-simulated`): a call's secret value
+//! is taken out before the core sees it, a call that would write one where it stays is refused,
+//! a URL a program asked to open loses any value it holds, and once the core changed the state
+//! and the input's slot is flushed, the vault follows the secrets and the record is written.
+
+const std = @import("std");
+const engine = @import("engine");
+const secret_vault = @import("secret_vault.zig");
+const recording_mod = @import("recording.zig");
+
+const api = engine.api;
+const core = engine.core;
+const input = core.input;
+const Vault = secret_vault.Vault;
+
+/// A call as the core may see it: its frame, the body sealed, and the secret's value it carried,
+/// which points into the body it came in; or the refusal it gets before the core sees it.
+pub const Sealed = union(enum) {
+    ok: struct { frame: input.Frame, secret_value: ?[]const u8 },
+    refused: api.ErrorCode,
+};
+
+/// Seals a request's body with `seal_key`: a `secrets.add` carries its value's digest in place of
+/// its value. One whose name or hosts hold its own value is refused: they enter the state and the
+/// log as they are. `body_buf` holds the sealed body, and `scratch` is wiped.
+pub fn seal(
+    seal_key: *const [32]u8,
+    origin: api.CallerOrigin,
+    header: api.Header,
+    body: []const u8,
+    body_buf: []u8,
+    scratch: *api.Request,
+) Sealed {
+    const sealed = api.seal(seal_key, header, body, body_buf, scratch) catch |err| switch (err) {
+        error.BodyTooLarge, error.BodySizeMismatch, error.CrcMismatch => return .{ .refused = .invalid_input },
+        error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return .{ .refused = .invalid_input },
+        error.NoSpace => return .{ .refused = .invalid_input },
+    };
+    if (guardSecrets(sealed)) |code| return .{ .refused = code };
+    return .{ .ok = .{ .frame = .{ .origin = origin, .header = header, .sealed = sealed.body }, .secret_value = sealed.secret_value } };
+}
+
+/// The refusal of a `secrets.add` whose value is empty, or whose name or hosts hold its value. A
+/// client checks the same before it sends, so a refusal here is for a client that did not.
+fn guardSecrets(sealed: api.Sealed) ?api.ErrorCode {
+    const value = sealed.secret_value orelse return null;
+    if (value.len == 0) return .invalid_input;
+    var req: api.SealedRequest = undefined;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&req));
+    api.decodeAll(api.SealedRequest, sealed.body, &req) catch |err| switch (err) {
+        error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return .invalid_input,
+    };
+    switch (req.call) {
+        .secrets => |s| switch (s) {
+            .add => |*a| {
+                if (Vault.holdsValue(value, a.name.slice())) return .invalid_input;
+                for (a.allowed_hosts.constSlice()) |*h| {
+                    if (Vault.holdsValue(value, h.slice())) return .invalid_input;
+                }
+            },
+            .attach, .detach, .delete => {},
+        },
+        .computers, .network, .checkpoints, .links, .ports => {},
+    }
+    return null;
+}
+
+/// Whether a validated request must be refused because a `checkpoints.create` names a secret's
+/// value in its label. A label is text a caller chose that enters the state, the log and the
+/// events as it is, so such a call is refused before the core sees it, never changed. Only a call
+/// the core has not answered yet is held to it: a repeat gets its first reply, as every repeat.
+pub fn labelRefused(state: *const core.State, vault: *const Vault, in: *const input.Input, sealed_body: []const u8) bool {
+    return isFreshRequest(state, in) and labelHoldsSecret(vault, sealed_body);
+}
+
+fn isFreshRequest(state: *const core.State, in: *const input.Input) bool {
+    const r = switch (in.body) {
+        .request => |*req| req,
+        .register, .driver, .clock, .observation => return false,
+    };
+    const idx = for (state.sessions.constSlice(), 0..) |*s, i| {
+        if (s.id == r.session) break i;
+    } else return false;
+    const last = state.sessions.items[idx].last orelse return r.number == 1;
+    const next = std.math.add(u64, last.number, 1) catch |err| switch (err) {
+        error.Overflow => return false,
+    };
+    return r.number == next;
+}
+
+fn labelHoldsSecret(vault: *const Vault, sealed_body: []const u8) bool {
+    var req: api.SealedRequest = undefined;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&req));
+    api.decodeAll(api.SealedRequest, sealed_body, &req) catch |err| switch (err) {
+        // Validation refuses it by name.
+        error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return false,
+    };
+    const label = switch (req.call) {
+        .checkpoints => |*cp| switch (cp.*) {
+            .create => |*cr| if (cr.label) |*l| l else return false,
+            .restore, .fork => return false,
+        },
+        .computers, .network, .secrets, .links, .ports => return false,
+    };
+    const text = label.checkedSlice() orelse return false;
+    return vault.appearsIn(text);
+}
+
+/// What becomes of a driver's word before validation.
+pub const Taken = enum { keep, drop };
+
+/// Replaces a secret's value in a URL a program inside asked to open by the secret's placeholder,
+/// before it enters the state, the log or an event: the URL is text the program chose. Without
+/// memory to take the value out, the observation is dropped, so the URL never enters as it is.
+pub fn redactObservation(gpa: std.mem.Allocator, vault: *const Vault, raw: *input.Raw) Taken {
+    switch (raw.*) {
+        .observation => |*o| switch (o.*) {
+            .link_requested => |*l| if (l.url.checkedSlice()) |text| if (vault.appearsIn(text)) {
+                const redacted = vault.redact(gpa, text) catch |err| switch (err) {
+                    error.OutOfMemory => return .drop,
+                };
+                defer {
+                    std.crypto.secureZero(u8, redacted);
+                    gpa.free(redacted);
+                }
+                l.url = api.Url.init(redacted[0..@min(redacted.len, api.Url.capacity)]) catch |err| switch (err) {
+                    error.TooLong => return .drop,
+                };
+            },
+            .port_finished => {},
+        },
+        .frame, .driver, .clock => {},
+    }
+    return .keep;
+}
+
+pub const RecordError = error{ WriteFailed, OutOfMemory };
+
+/// After `core.apply` changed the state and the input's slot is flushed at `wall_ns`: the vault
+/// follows the secrets the input added and deleted, then the input's record lines are written and
+/// made durable. `secret_value` is the value of a `secrets.add`: it goes into the vault before the
+/// lines are written, so they are written with it known. A value is kept only for a secret this
+/// input added: a repeated `secrets.add` whose secret was deleted since never brings it back.
+pub fn followAndRecord(
+    state: *const core.State,
+    vault: *Vault,
+    recording: *recording_mod.Recording,
+    events: ?core.EventRange,
+    secret_value: ?[]const u8,
+    wall_ns: i64,
+) RecordError!void {
+    const range = events orelse return;
+    var seq = range.first;
+    while (seq <= range.last) : (seq += 1) {
+        const r = state.ring.get(seq) orelse continue;
+        switch (r.event) {
+            .secret_added => |e| if (secret_value) |v| {
+                // The vault holds as many values as the state holds secrets, and only theirs, so
+                // there is always room. Were there none, the value could not be taken out of what
+                // the engine writes: the engine stops rather than carry on without it.
+                vault.put(e.secret, v) catch |err| switch (err) {
+                    error.Full, error.TooLong => return error.WriteFailed,
+                };
+            },
+            .secret_deleted => |e| vault.remove(e.secret),
+            .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state => {},
+            .computer_dropped, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked => {},
+            .secret_host, .secret_attached, .secret_detached, .link_requested => {},
+            .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished => {},
+        }
+    }
+    recording.record(state, range, wall_ns) catch |err| switch (err) {
+        error.WriteFailed, error.Damaged, error.VersionUnsupported, error.ReadFailed, error.NameTooLong => return error.WriteFailed,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+}
+
+/// A repeat of a `secrets.add` answered with its first reply, after a restart emptied the vault:
+/// its digest, made with the same key, shows it carries the same value, which goes back in the
+/// vault while the secret still exists. A secret deleted since stays deleted. A value the vault
+/// cannot keep is one the engine could not take out of what it writes: it stops rather than
+/// carry on without it.
+pub fn keepRepeatedValue(state: *const core.State, vault: *Vault, reply: api.Reply, secret_value: ?[]const u8) error{WriteFailed}!void {
+    const v = secret_value orelse return;
+    switch (reply) {
+        .accepted => |acc| switch (acc) {
+            .secret => |added| {
+                const exists = for (state.secrets.constSlice()) |*s| {
+                    if (s.id == added.secret) break true;
+                } else false;
+                if (exists and !vault.has(added.secret)) vault.put(added.secret, v) catch |err| switch (err) {
+                    error.Full, error.TooLong => return error.WriteFailed,
+                };
+            },
+            .unchanged, .op, .computer, .attachment, .checkpoint, .link, .link_callback, .link_denied, .port => {},
+        },
+        .refused => {},
+    }
+}
+
+/// Learns the label of every checkpoint the input asked for, so its line can carry it, once the
+/// input is durable and before its effects leave.
+pub fn noteEffects(recording: *recording_mod.Recording, outputs: *const core.Outputs) RecordError!void {
+    for (outputs.effects.constSlice()) |*row| try recording.noteEffect(row);
+}

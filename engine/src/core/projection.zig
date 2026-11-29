@@ -10,6 +10,7 @@ const limits = @import("limits.zig");
 const state_mod = @import("state.zig");
 const meta = @import("meta.zig");
 const invariants = @import("invariants.zig");
+const checked = @import("checked.zig");
 
 pub const Projection = struct {
     history: ids.HistoryId,
@@ -73,7 +74,11 @@ pub const Projection = struct {
     /// Applies one event. A client goes through `Follower`, which applies an input's events
     /// only once they have all arrived.
     pub fn apply(self: *Projection, record: *const api.EventRecord) ApplyError!void {
-        if (ids.raw(record.seq) != ids.raw(self.seq) +| 1) return error.Gap;
+        // An event past the last number there can be follows nothing.
+        const next = checked.add(u64, ids.raw(self.seq), 1) catch |err| switch (err) {
+            error.Overflow => return error.Gap,
+        };
+        if (ids.raw(record.seq) != next) return error.Gap;
         try self.applyEvent(&record.event);
         self.seq = record.seq;
     }
@@ -214,7 +219,9 @@ pub const Follower = struct {
     pub fn receive(self: *Follower, history: ids.HistoryId, record: *const api.EventRecord) ReceiveError!void {
         const shown = self.view();
         if (history != shown.history) return error.HistoryMismatch;
-        const expected = ids.raw(shown.seq) +| (@as(u64, self.staged.len) + 1);
+        const expected = checked.add(u64, ids.raw(shown.seq), @as(u64, self.staged.len) + 1) catch |err| switch (err) {
+            error.Overflow => return error.Gap,
+        };
         if (ids.raw(record.seq) != expected) return error.Gap;
         try append(&self.staged, record.*);
         if (!record.ends_input) return;

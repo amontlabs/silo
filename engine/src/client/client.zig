@@ -274,7 +274,7 @@ pub const Client = struct {
         defer std.crypto.secureZero(u8, self.scratch);
         if (refusedLocally(body, @backingInt(self.session), self.next_number)) |code| return .{ .refused = code };
         var reply = self.send(body, self.next_number) catch |err| {
-            if (err == error.OutcomeUnknown) self.unresolved = true;
+            self.noteUnresolved(err);
             return err;
         };
         // A session the engine evicted before it read this call: the call was not carried out,
@@ -284,7 +284,7 @@ pub const Client = struct {
             try self.newSession();
             body = try self.encodeRequest(c);
             reply = self.send(body, self.next_number) catch |err| {
-                if (err == error.OutcomeUnknown) self.unresolved = true;
+                self.noteUnresolved(err);
                 return err;
             };
         }
@@ -404,6 +404,16 @@ pub const Client = struct {
     }
 
     /// The whole state the clients see, as of the engine's last flushed input.
+    /// A call whose outcome is unknown leaves its number unresolved: the next call goes in a
+    /// session of its own.
+    fn noteUnresolved(self: *Client, err: Error) void {
+        switch (err) {
+            error.OutcomeUnknown => self.unresolved = true,
+            // Any other failure leaves the number as it was.
+            error.EngineUnreachable, error.VersionUnsupported, error.ProtocolViolation, error.OutOfMemory, error.SocketPathTooLong, error.Unauthenticated => {},
+        }
+    }
+
     pub fn snapshot(self: *Client) Error!Result(*Projection) {
         return snapshotOn(self.gpa, try self.read(&.{ .engine = .snapshot }));
     }

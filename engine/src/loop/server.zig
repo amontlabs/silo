@@ -19,6 +19,7 @@ pub const datadir = @import("datadir.zig");
 pub const store_mod = @import("store.zig");
 pub const secret_vault = @import("secret_vault.zig");
 pub const recording = @import("recording.zig");
+pub const inputs = @import("inputs.zig");
 
 const api = engine.api;
 const core = engine.core;
@@ -609,21 +610,16 @@ pub const Engine = struct {
         };
         defer std.crypto.secureZero(u8, self.body_buf);
         defer std.crypto.secureZero(u8, std.mem.asBytes(self.request));
-        if (is_request) {
-            const sealed = api.seal(&self.seal_key, msg.header, msg.body, self.body_buf, self.request) catch |err| switch (err) {
-                error.BodyTooLarge, error.BodySizeMismatch, error.CrcMismatch => return self.callRefused(c, msg, .invalid_input),
-                error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return self.callRefused(c, msg, .invalid_input),
-                error.NoSpace => return self.callRefused(c, msg, .invalid_input),
-            };
-            frame.sealed = sealed.body;
-            secret_value = sealed.secret_value;
-            if (try self.guardSecrets(sealed)) |code| return self.callRefused(c, msg, code);
-        }
+        if (is_request) switch (inputs.seal(&self.seal_key, self.opts.origin, msg.header, msg.body, self.body_buf, self.request)) {
+            .refused => |code| return self.callRefused(c, msg, code),
+            .ok => |sealed| {
+                frame = sealed.frame;
+                secret_value = sealed.secret_value;
+            },
+        };
         const raw: input.Raw = .{ .frame = frame };
         const in = input.validate(&raw) catch |err| return self.callRefused(c, msg, input.refusal(err));
-        // Only refuse fresh checkpoint labels against active vault secrets: a cached session
-        // replay returns its previously committed acceptance instead of breaking idempotency.
-        if (is_request and self.isFreshRequest(&in) and self.labelHoldsSecret(frame.sealed)) {
+        if (is_request and inputs.labelRefused(self.store.state, &self.vault, &in, frame.sealed)) {
             return self.callRefused(c, msg, .invalid_input);
         }
         try self.applyInput(&in, secret_value);
@@ -634,89 +630,12 @@ pub const Engine = struct {
                 self.send(c, .registered, @backingInt(id), 0, &body);
             },
             .reply => |reply| {
-                // A repeat of a `secrets.add` answered with its first reply, after a restart
-                // emptied the vault: its digest, made with the same key, shows it carries the
-                // same value, which goes back in the vault while the secret still exists. A
-                // secret deleted since stays deleted.
-                if (secret_value) |v| switch (reply) {
-                    .accepted => |acc| switch (acc) {
-                        .secret => |added| if (indexOf(&self.store.state.secrets, added.secret) != null and !self.vault.has(added.secret)) {
-                            // A value the vault cannot keep is one the engine could not take
-                            // out of what it writes: it stops rather than carry on without it.
-                            self.vault.put(added.secret, v) catch |err| switch (err) {
-                                error.Full, error.TooLong => return error.WriteFailed,
-                            };
-                        },
-                        .unchanged, .op, .computer, .attachment, .checkpoint, .link, .link_callback, .link_denied, .port => {},
-                    },
-                    .refused => {},
-                };
+                try inputs.keepRepeatedValue(self.store.state, &self.vault, reply, secret_value);
                 self.reply.* = .{ .call = reply };
                 self.sendReply(c, msg);
             },
         }
         try self.publish();
-    }
-
-    /// Refuses a `secrets.add` whose name or hosts hold its own value, before anything of it is
-    /// written: they enter the state and the log as they are. A client checks the same before it
-    /// sends, so a refusal here is for a client that did not.
-    fn guardSecrets(self: *Engine, sealed: api.Sealed) error{OutOfMemory}!?api.ErrorCode {
-        _ = self;
-        const value = sealed.secret_value orelse return null;
-        if (value.len == 0) return .invalid_input;
-        var req: api.SealedRequest = undefined;
-        api.decodeAll(api.SealedRequest, sealed.body, &req) catch |err| switch (err) {
-            error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return .invalid_input,
-        };
-        switch (req.call) {
-            .secrets => |s| switch (s) {
-                .add => |*a| {
-                    if (secret_vault.Vault.holdsValue(value, a.name.slice())) return .invalid_input;
-                    for (a.allowed_hosts.constSlice()) |*h| {
-                        if (secret_vault.Vault.holdsValue(value, h.slice())) return .invalid_input;
-                    }
-                },
-                .attach, .detach, .delete => {},
-            },
-            .computers, .network, .checkpoints, .links, .ports => {},
-        }
-        return null;
-    }
-
-    /// Whether a `checkpoints.create` names a secret's value in its label. A label is text a
-    /// caller chose that enters the state, the log and the events as it is, so such a call is
-    /// refused before the core sees it, never changed: the same call is then refused the same
-    /// way whatever the vault holds.
-    fn isFreshRequest(self: *const Engine, in: *const input.Input) bool {
-        const r = switch (in.body) {
-            .request => |*req| req,
-            .register, .driver, .clock, .observation => return false,
-        };
-        const idx = indexOf(&self.store.state.sessions, r.session) orelse return false;
-        const last = self.store.state.sessions.items[idx].last orelse return r.number == 1;
-        const next = std.math.add(u64, last.number, 1) catch |err| switch (err) {
-            error.Overflow => return false,
-        };
-        return r.number == next;
-    }
-
-    fn labelHoldsSecret(self: *Engine, sealed: []const u8) bool {
-        var req: api.SealedRequest = undefined;
-        defer std.crypto.secureZero(u8, std.mem.asBytes(&req));
-        api.decodeAll(api.SealedRequest, sealed, &req) catch |err| switch (err) {
-            // Validation refuses it by name.
-            error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return false,
-        };
-        const label = switch (req.call) {
-            .checkpoints => |*cp| switch (cp.*) {
-                .create => |*cr| if (cr.label) |*l| l else return false,
-                .restore, .fork => return false,
-            },
-            .computers, .network, .secrets, .links, .ports => return false,
-        };
-        const text = label.checkedSlice() orelse return false;
-        return self.vault.appearsIn(text);
     }
 
     /// Refuses a request before the core sees it. The reply carries the number 0, not the
@@ -745,34 +664,7 @@ pub const Engine = struct {
         if (self.opts.crash_after_flushes) |n| {
             if (self.stats.inputs_flushed >= n) return error.Crashed;
         }
-        // The vault follows the secrets this input added and deleted. A value is kept only for
-        // a secret this input added: a repeated `secrets.add` whose secret was deleted since
-        // never brings its value back.
-        const range = self.outputs.events orelse return;
-        var seq = range.first;
-        while (seq <= range.last) : (seq += 1) {
-            const r = self.store.state.ring.get(seq) orelse continue;
-            switch (r.event) {
-                .secret_added => |e| if (secret_value) |v| {
-                    // The vault holds as many values as the state holds secrets, and only
-                    // theirs, so there is always room. Were there none, the value could not be
-                    // taken out of what the engine writes: the engine stops rather than carry
-                    // on without it.
-                    self.vault.put(e.secret, v) catch |err| switch (err) {
-                        error.Full, error.TooLong => return error.WriteFailed,
-                    };
-                },
-                .secret_deleted => |e| self.vault.remove(e.secret),
-                .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state => {},
-                .computer_dropped, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked => {},
-                .secret_host, .secret_attached, .secret_detached, .link_requested => {},
-                .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished => {},
-            }
-        }
-        self.recording.record(self.store.state, range, wall_ns) catch |err| switch (err) {
-            error.WriteFailed, error.Damaged, error.VersionUnsupported, error.ReadFailed, error.NameTooLong => return error.WriteFailed,
-            error.OutOfMemory => return error.OutOfMemory,
-        };
+        try inputs.followAndRecord(self.store.state, &self.vault, &self.recording, self.outputs.events, secret_value, wall_ns);
     }
 
     /// Once an input is durable and its caller answered: the events to every follower, the
@@ -781,13 +673,8 @@ pub const Engine = struct {
         for (&self.conns) |*c| {
             if (c.live() and c.follow != null) self.pushEvents(c);
         }
-        for (self.outputs.effects.constSlice()) |*row| {
-            self.recording.noteEffect(row) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.WriteFailed => return error.WriteFailed,
-            };
-            self.issue(row);
-        }
+        try inputs.noteEffects(&self.recording, self.outputs);
+        for (self.outputs.effects.constSlice()) |*row| self.issue(row);
         try self.store.saveIfDue();
     }
 
@@ -815,27 +702,9 @@ pub const Engine = struct {
             .driver => |d| .{ .driver = d },
             .observation => |o| .{ .observation = o },
         };
-        // A URL a program inside asked to open is text it chose: a secret's value in it is
-        // replaced by the secret's placeholder before it enters the state, the log or an event.
-        switch (raw) {
-            .observation => |*o| switch (o.*) {
-                .link_requested => |*l| if (l.url.checkedSlice()) |text| if (self.vault.appearsIn(text)) {
-                    // Without memory to take the value out, the observation is dropped: the URL
-                    // never enters as it is.
-                    const redacted = self.vault.redact(self.gpa, text) catch |err| switch (err) {
-                        error.OutOfMemory => return,
-                    };
-                    defer {
-                        std.crypto.secureZero(u8, redacted);
-                        self.gpa.free(redacted);
-                    }
-                    l.url = api.Url.init(redacted[0..@min(redacted.len, api.Url.capacity)]) catch |err| switch (err) {
-                        error.TooLong => return,
-                    };
-                },
-                .port_finished => {},
-            },
-            .frame, .driver, .clock => {},
+        switch (inputs.redactObservation(self.gpa, &self.vault, &raw)) {
+            .keep => {},
+            .drop => return,
         }
         // A driver's word that fails validation is dropped: nothing it said reaches the core.
         const in = input.validate(&raw) catch |err| switch (err) {
@@ -1082,7 +951,7 @@ pub const Engine = struct {
                     if (indexOf(&st.computers, d.computer) == null) return self.refuse(.unknown_computer);
                     const next = st.next.checkpoint;
                     for ([_]api.CheckpointId{ d.from, d.to }) |id| {
-                        if (@backingInt(id) == 0 or @backingInt(id) >= next) return self.refuse(.unknown_checkpoint);
+                        if (core.ids.raw(id) == 0 or core.ids.raw(id) >= next) return self.refuse(.unknown_checkpoint);
                     }
                     // Diffs come from the checkpoint driver, which lands with a later feature.
                     return self.refuse(.not_supported_in_mvp);
@@ -1694,6 +1563,7 @@ test {
     _ = store_mod;
     _ = secret_vault;
     _ = recording;
+    _ = inputs;
 }
 
 test "a checkpoint's line names its parent, and one that does not falls back" {
