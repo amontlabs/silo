@@ -13,3 +13,12 @@ check on it says nothing about the code.
 One example. The promise "a precaution never gives a secret" is not rewritten in a checking
 language. A test in Zig runs the engine's real code and looks at who holds which secret after
 every call.
+
+## Challenged, 29 November 2026
+
+An agent's part, agreed in direction with polarzero on 29 November 2026. The wording "Nothing
+describes what the engine does in a second language" rules out even throwaway upfront TLA+ trials
+for cross-process protocols, multi-step crash recovery, racing external actors and temporal
+liveness cycles. The replacement is `protocol-model-before-code`, which names this decision in
+`replaces`, keeping all permanent checks in Zig while requiring throwaway TLA+/TLC trials before
+building triggered protocols. polarzero took `protocol-model-before-code` on 29 November 2026.

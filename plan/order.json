@@ -215,6 +215,7 @@
         "formats-carry-versions",
         "engine-program-and-clients",
         "core-and-its-loop-simulated",
+        "protocol-model-before-code",
         "record-queried-with-ordinary-tools",
         "silo-command",
         "mac-app",
