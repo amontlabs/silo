@@ -1,10 +1,14 @@
 //! Every parser of bytes the engine did not write itself this run, fuzzed
-//! (`fuzz-untrusted-parsers`): the protocol's header and messages, the sealing of a call, the
-//! saved state and the slots of the log, the record's segments, lines and head, its times, the
-//! receipts' lines, and the names of the record's directories. Each target reads any bytes
+//! (`fuzz-untrusted-parsers`): the protocol's header and messages (a follow among them), the
+//! sealing of a call, validation of what reaches the core (a call's body, a URL a program asked
+//! to open, a clock), the saved state and the slots of the log, with their checksums made to
+//! hold again so the bytes behind them are read too, the record's segments, lines and head, a
+//! scope opened, verified and queried over them, its times, the receipts' lines, the names of
+//! the record's directories, and the vault's redaction of any text. Each target reads any bytes
 //! without a crash, a hang or a broken assertion, and what it reads whole it writes back the
 //! same. `zig build test` runs every target on its corpus; `zig build test-fuzz --fuzz` fuzzes
-//! them where the system supports it.
+//! them where the system supports it. Tests planted with a broken parser, check or redaction
+//! show the targets catch it (`check-must-catch-a-fault`).
 //!
 //! Each format is also tested here on both sides of its limits, and round-trips.
 
@@ -104,6 +108,8 @@ const Messages = struct {
     events_again: *api.Events,
     hello: *api.Hello,
     hello_again: *api.Hello,
+    follow: *api.Follow,
+    follow_again: *api.Follow,
     out: *[api.body_size_max]u8,
 
     fn make() !Messages {
@@ -129,6 +135,7 @@ fn fuzzMessages(m: *const Messages, smith: *Smith) anyerror!void {
     try roundTrip(api.ReplyBody, body, m.reply, m.reply_again, m.out);
     try roundTrip(api.Events, body, m.events, m.events_again, m.out);
     try roundTrip(api.Hello, body, m.hello, m.hello_again, m.out);
+    try roundTrip(api.Follow, body, m.follow, m.follow_again, m.out);
     // Sealing reads the body as a request: what it seals is a request the core reads, and the
     // value it takes out ends the body.
     const key: [32]u8 = @splat(0x5e);
@@ -159,6 +166,8 @@ test "fuzz: the messages of the protocol, and the sealing of a call" {
     var hello: api.Hello = .{ .versions = .{}, .role = .app };
     try hello.versions.append(1);
     try entry(&corpus, try api.encodeToBuffer(api.Hello, &hello, m.out));
+    const follow: api.Follow = .{ .history = @fromBackingInt(9), .after = @fromBackingInt(41) };
+    try entry(&corpus, try api.encodeToBuffer(api.Follow, &follow, m.out));
     try testing.fuzz(&m, fuzzMessages, .{ .corpus = corpus.items });
 }
 
@@ -175,6 +184,8 @@ const Saved = struct {
 
 fn fuzzState(s: *const Saved, smith: *Smith) anyerror!void {
     const bytes = bytesOf(smith, s.buf, 0x5301);
+    // Made to hold its checksum again, so the bytes behind it are read, not refused at the door.
+    if (smith.valueWithHash(bool, 0x5302) and bytes.len >= codec.state_header_size) codec.resealState(bytes);
     const saved = codec.decodeState(bytes, s.state) catch |err| switch (err) {
         error.StateDamaged, error.VersionUnsupported => return,
     };
@@ -191,7 +202,10 @@ fn fuzzLog(s: *const Saved, smith: *Smith) anyerror!void {
     var slots_buf: [3][core.limits.log_slot_size]u8 = undefined;
     var slots: [3][]const u8 = undefined;
     for (&slots, &slots_buf, 0..) |*slot, *b, i| {
-        slot.* = bytesOf(smith, b, 0x4c01 + @as(u32, @intCast(i)));
+        const bytes = bytesOf(smith, b, 0x4c01 + @as(u32, @intCast(i)));
+        // Made to hold its checksum again, so its header and body are read past it.
+        if (smith.valueWithHash(bool, 0x4c11 + @as(u32, @intCast(i))) and bytes.len >= 32) codec.resealSlot(bytes);
+        slot.* = bytes;
         if (codec.decodeSlotHeader(slot.*)) |_| {} else |_| {}
     }
     const replayed = codec.replay(.none, s.state, s.base, &slots) catch |err| switch (err) {
@@ -199,6 +213,15 @@ fn fuzzLog(s: *const Saved, smith: *Smith) anyerror!void {
     };
     try testing.expect(replayed.applied <= slots.len);
     try s.state.check();
+}
+
+/// A corpus entry as `bytesOf` reads it, then a flag that is set: its checksum is made to hold.
+fn resealedEntry(list: *std.ArrayList([]const u8), bytes: []const u8) !void {
+    const e = try gpa.alloc(u8, 4 + bytes.len + 8);
+    std.mem.writeInt(u32, e[0..4], @intCast(bytes.len), .little);
+    @memcpy(e[4..][0..bytes.len], bytes);
+    std.mem.writeInt(u64, e[4 + bytes.len ..][0..8], 1, .little);
+    try list.append(gpa, e);
 }
 
 /// A state of every kind of row, saved; and the log of three inputs after it.
@@ -236,12 +259,31 @@ test "fuzz: a saved state, and the slots of the log replayed over it" {
     var log: std.ArrayList([]const u8) = .empty;
     defer freeCorpus(&log);
     try savedFixture(&s, &corpus, &log);
+    // The saved state with bytes changed past its header and its checksum made to hold again:
+    // read past the checksum, and refused or read whole.
+    for ([_]usize{ 0, 7, 100, 1000 }) |at| {
+        const changed = try gpa.dupe(u8, s.base);
+        defer gpa.free(changed);
+        const i = @min(codec.state_header_size + at, changed.len - 1);
+        changed[i] ^= 0x5a;
+        try resealedEntry(&corpus, changed);
+    }
     try testing.fuzz(&s, fuzzState, .{ .corpus = corpus.items });
-    // The log's corpus: its three slots, one after the other, as `fuzzLog` reads them.
+    // The log's corpus: its three slots, each followed by its flag to make its checksum hold
+    // again, as `fuzzLog` reads them; then the same with the last byte of each slot changed and
+    // every flag set.
     var joined: std.ArrayList(u8) = .empty;
     defer joined.deinit(gpa);
-    for (log.items) |e| try joined.appendSlice(gpa, e);
-    try testing.fuzz(&s, fuzzLog, .{ .corpus = &.{joined.items} });
+    var resealed: std.ArrayList(u8) = .empty;
+    defer resealed.deinit(gpa);
+    for (log.items) |e| {
+        try joined.appendSlice(gpa, e);
+        try joined.appendSlice(gpa, &std.mem.toBytes(@as(u64, 0)));
+        try resealed.appendSlice(gpa, e);
+        resealed.items[resealed.items.len - 1] ^= 0x01;
+        try resealed.appendSlice(gpa, &std.mem.toBytes(@as(u64, 1)));
+    }
+    try testing.fuzz(&s, fuzzLog, .{ .corpus = &.{ joined.items, resealed.items } });
 }
 
 test "a saved state cut short or changed anywhere is damage, and one written reads back the same" {
@@ -526,4 +568,297 @@ test "a number and a computer's directory, on both sides of their limits" {
     for ([_][]const u8{ "c0", "c", "", "engine", "C1", "c18446744073709551616", "c-1", "h1", "c+1", "c01" }) |bad| {
         try testing.expectEqual(@as(?u64, null), recording.computerOfScope(bad));
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Validation: what reaches the core
+// ---------------------------------------------------------------------------------------------
+
+/// Fails unless every URL `valid` takes is one a browser of the Mac may be handed: `http` or
+/// `https`, something after it, and printable ASCII with no space.
+fn checkUrl(comptime valid: fn ([]const u8) bool, url: []const u8) !void {
+    if (!valid(url)) return;
+    const rest = if (std.mem.startsWith(u8, url, "https://")) url[8..] else if (std.mem.startsWith(u8, url, "http://")) url[7..] else return error.UrlWithoutScheme;
+    if (rest.len == 0) return error.UrlEmpty;
+    for (url) |c| if (c <= 0x20 or c > 0x7e) return error.UrlWithByteNotPrintable;
+}
+
+fn fuzzValidate(_: void, smith: *Smith) anyerror!void {
+    var buf: [api.body_size_max]u8 = undefined;
+    const body = bytesOf(smith, &buf, 0x5601);
+    // A call's sealed body, as the core reads it: validated the same twice, or refused twice.
+    const raw: core.input.Raw = .{ .frame = .{ .origin = .host, .header = header(.request, 1, 1, body), .sealed = body } };
+    const first = core.input.validate(&raw);
+    const second = core.input.validate(&raw);
+    if (first) |a| {
+        const b = try second;
+        try testing.expectEqualSlices(u8, std.mem.asBytes(&a.body), std.mem.asBytes(&b.body));
+    } else |err| try testing.expectError(err, second);
+    // A URL a program asked to open: taken only when it is one.
+    const url = body[0..@min(body.len, api.Url.capacity)];
+    try checkUrl(core.input.validUrl, url);
+    const link: core.input.Raw = .{ .observation = .{ .link_requested = .{ .computer = @fromBackingInt(1), .url = try api.Url.init(url), .callback_port = null } } };
+    if (core.input.validate(&link)) |_| try testing.expect(core.input.validUrl(url)) else |_| {}
+    // A clock, at any time.
+    var at: [8]u8 = @splat(0);
+    @memcpy(at[0..@min(8, body.len)], body[0..@min(8, body.len)]);
+    const clock: core.input.Raw = .{ .clock = .{ .awake_ns = std.mem.readInt(u64, &at, .little) } };
+    if (core.input.validate(&clock)) |_| {} else |_| {}
+}
+
+test "fuzz: validation of a call's body, a URL a program asked to open, and a clock" {
+    var corpus: std.ArrayList([]const u8) = .empty;
+    defer freeCorpus(&corpus);
+    var out: [api.body_size_max]u8 = undefined;
+    var sealed_req: api.SealedRequest = .{ .history = @fromBackingInt(9), .call = .{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } } };
+    try entry(&corpus, try api.encodeToBuffer(api.SealedRequest, &sealed_req, &out));
+    sealed_req.call = .{ .network = .{ .allow_host = .{ .computer = @fromBackingInt(1), .host = try api.Host.init("pypi.org") } } };
+    try entry(&corpus, try api.encodeToBuffer(api.SealedRequest, &sealed_req, &out));
+    for ([_][]const u8{ "https://login.example.com/cb?code=1", "http://a", "https://", "https://a b", "ftp://a", "https://a\x7f" }) |u| try entry(&corpus, u);
+    try testing.fuzz({}, fuzzValidate, .{ .corpus = corpus.items });
+}
+
+test "a URL on both sides of its limits" {
+    // The longest URL a link holds.
+    const longest = comptime blk: {
+        var url: [api.Url.capacity]u8 = @splat('a');
+        url[0..8].* = "https://".*;
+        break :blk url;
+    };
+    for ([_][]const u8{ "http://a", "https://a", "https://!~", &longest }) |good| {
+        try testing.expect(core.input.validUrl(good));
+    }
+    for ([_][]const u8{ "", "http://", "https://", "https//a", "HTTPS://a", "https://a b", "https://a\x20", "https://\x7f", "https://\x00", "https://a\xff", " https://a" }) |bad| {
+        if (core.input.validUrl(bad)) {
+            std.debug.print("taken: {s}\n", .{bad});
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The vault's redaction
+// ---------------------------------------------------------------------------------------------
+
+/// Fails unless `redact` leaves no form of a value the vault holds in `text`, outside the
+/// placeholders it writes.
+fn checkRedact(comptime redact: fn (*const loop.secret_vault.Vault, std.mem.Allocator, []const u8) error{OutOfMemory}![]u8, v: *const loop.secret_vault.Vault, values: []const []const u8, text: []const u8) !void {
+    const out = try redact(v, gpa, text);
+    defer gpa.free(out);
+    // Each placeholder is cut out, a byte no form holds in its place, so that what remains is
+    // what the text held outside every match.
+    var forms_of: [2]loop.secret_vault.Forms = undefined;
+    for (values, 0..) |value, i| forms_of[i].fill(value);
+    defer for (forms_of[0..values.len]) |*f| f.wipe();
+    const cut = for (0..256) |b| {
+        const byte: u8 = @intCast(b);
+        if (!inAnyForm(forms_of[0..values.len], byte)) break byte;
+    } else return;
+    const rest = try gpa.dupe(u8, out);
+    defer gpa.free(rest);
+    var at: usize = 0;
+    while (std.mem.indexOfPos(u8, rest, at, "silo-secret-")) |i| {
+        var end = i + "silo-secret-".len;
+        while (end < rest.len and std.ascii.isDigit(rest[end])) end += 1;
+        @memset(rest[i..end], cut);
+        at = end;
+    }
+    for (forms_of[0..values.len]) |*f| if (f.foundIn(rest)) return error.ValueLeftAfterRedaction;
+}
+
+fn inAnyForm(forms_of: []const loop.secret_vault.Forms, byte: u8) bool {
+    for (forms_of) |*f| {
+        for (f.slices()) |form| {
+            if (std.mem.indexOfScalar(u8, form, byte) != null) return true;
+        }
+    }
+    return false;
+}
+
+fn vaultRedact(v: *const loop.secret_vault.Vault, a: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]u8 {
+    return v.redact(a, text);
+}
+
+fn fuzzRedact(_: void, smith: *Smith) anyerror!void {
+    var first_buf: [24]u8 = undefined;
+    var second_buf: [24]u8 = undefined;
+    var text_buf: [512]u8 = undefined;
+    const first = bytesOf(smith, &first_buf, 0x5701);
+    const second = bytesOf(smith, &second_buf, 0x5702);
+    const text = bytesOf(smith, &text_buf, 0x5703);
+    var v = try loop.secret_vault.Vault.init(gpa);
+    defer v.deinit();
+    var values: [2][]const u8 = undefined;
+    var n: usize = 0;
+    for ([_][]const u8{ first, second }) |value| {
+        if (value.len == 0) continue;
+        try v.put(@fromBackingInt(n + 1), value);
+        values[n] = value;
+        n += 1;
+    }
+    try checkRedact(vaultRedact, &v, values[0..n], text);
+}
+
+fn redactCorpus(corpus: *std.ArrayList([]const u8)) !void {
+    const cases = [_][3][]const u8{
+        .{ "hunter2", "", "https://x/?a=hunter2&b=aHVudGVyMg&c=aHVudGVyMg==" },
+        .{ "a\"b\\c", "b\\c+/", "{\"v\":\"a\\\"b\\\\c\"} b\\c+/ YVwiYlxj" },
+        .{ "abcd", "cdef", "xxabcdefyy silo-secret-1 abcdabcd" },
+        .{ "~~~???", "?", "fn5+Pz8/ fn5-Pz8_ ~~~???" },
+    };
+    for (cases) |case| {
+        var e: std.ArrayList(u8) = .empty;
+        defer e.deinit(gpa);
+        for (case) |part| {
+            var len: [4]u8 = undefined;
+            std.mem.writeInt(u32, &len, @intCast(part.len), .little);
+            try e.appendSlice(gpa, &len);
+            try e.appendSlice(gpa, part);
+        }
+        try corpus.append(gpa, try e.toOwnedSlice(gpa));
+    }
+}
+
+test "fuzz: the vault's redaction of any text, with any two values" {
+    var corpus: std.ArrayList([]const u8) = .empty;
+    defer freeCorpus(&corpus);
+    try redactCorpus(&corpus);
+    try testing.fuzz({}, fuzzRedact, .{ .corpus = corpus.items });
+}
+
+// ---------------------------------------------------------------------------------------------
+// A scope of the record opened, verified and queried over any segment
+// ---------------------------------------------------------------------------------------------
+
+/// Fails unless a scope whose first segment and head are `seg` and `head` reads the same to every
+/// reader: a scope that verifies whole opens for writing, and its query hands out every line it
+/// verified. Nothing crashes on any bytes.
+fn checkScope(seg: []const u8, head: ?[]const u8) !void {
+    var sim: SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    sim.writeDurable("/r/c1/000001.silorec", seg);
+    if (head) |h| sim.writeDurable("/r/c1/head", h);
+    const ops = sim.ops();
+    const report = try recorder.verifyWithSys(gpa, &ops, "/r/c1", 1);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    const page = recorder.queryWithSys(gpa, &ops, "/r/c1", 1, .{}, &out);
+    switch (report.outcome) {
+        .intact => {
+            const p = try page;
+            try testing.expectEqual(report.lines, p.lines);
+        },
+        .damaged, .torn_tail, .version_unsupported => {},
+    }
+    var scope = recorder.Scope.openWithSys(gpa, &ops, "/r/c1", 1) catch |err| switch (err) {
+        error.Damaged, error.VersionUnsupported => {
+            switch (report.outcome) {
+                .intact => return error.IntactScopeDoesNotOpen,
+                .damaged, .torn_tail, .version_unsupported => return,
+            }
+        },
+        else => return err,
+    };
+    defer scope.close();
+    // What opened verifies whole against the head its writer holds.
+    try testing.expectEqual(recorder.Outcome.intact, (try scope.verify()).outcome);
+}
+
+fn fuzzScope(_: void, smith: *Smith) anyerror!void {
+    const buf = try gpa.alloc(u8, 4096);
+    defer gpa.free(buf);
+    var head_buf: [256]u8 = undefined;
+    const seg = bytesOf(smith, buf, 0x5801);
+    const head = bytesOf(smith, &head_buf, 0x5802);
+    try checkScope(seg, if (head.len == 0) null else head);
+}
+
+test "fuzz: a scope opened, verified and queried over any segment and head" {
+    var seg: std.ArrayList(u8) = .empty;
+    defer seg.deinit(gpa);
+    var head: std.ArrayList(u8) = .empty;
+    defer head.deinit(gpa);
+    try scopeFiles(&seg, &head);
+    var corpus: std.ArrayList([]const u8) = .empty;
+    defer freeCorpus(&corpus);
+    // Whole with its head, with no head, cut short, and changed in a line.
+    for ([_]struct { cut: usize, flip: ?usize, head: bool }{
+        .{ .cut = seg.items.len, .flip = null, .head = true },
+        .{ .cut = seg.items.len, .flip = null, .head = false },
+        .{ .cut = seg.items.len - 7, .flip = null, .head = true },
+        .{ .cut = seg.items.len - 7, .flip = null, .head = false },
+        .{ .cut = seg.items.len, .flip = segment.header_size + 20, .head = true },
+    }) |case| {
+        var e: std.ArrayList(u8) = .empty;
+        defer e.deinit(gpa);
+        const bytes = try gpa.dupe(u8, seg.items[0..case.cut]);
+        defer gpa.free(bytes);
+        if (case.flip) |at| bytes[at] ^= 0x01;
+        var len: [4]u8 = undefined;
+        std.mem.writeInt(u32, &len, @intCast(bytes.len), .little);
+        try e.appendSlice(gpa, &len);
+        try e.appendSlice(gpa, bytes);
+        const h: []const u8 = if (case.head) head.items else "";
+        std.mem.writeInt(u32, &len, @intCast(h.len), .little);
+        try e.appendSlice(gpa, &len);
+        try e.appendSlice(gpa, h);
+        try corpus.append(gpa, try e.toOwnedSlice(gpa));
+    }
+    try testing.fuzz({}, fuzzScope, .{ .corpus = corpus.items });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Planted: the targets catch a parser, a check or a redaction that is broken
+// ---------------------------------------------------------------------------------------------
+
+test "planted: a URL check that takes a space is caught" {
+    const takesSpace = struct {
+        fn valid(url: []const u8) bool {
+            return std.mem.startsWith(u8, url, "https://") and url.len > 8;
+        }
+    }.valid;
+    try testing.expectError(error.UrlWithByteNotPrintable, checkUrl(takesSpace, "https://a b"));
+    try checkUrl(core.input.validUrl, "https://a b");
+}
+
+test "planted: a redaction that leaves a value in base64 is caught" {
+    const rawOnly = struct {
+        fn redact(v: *const loop.secret_vault.Vault, a: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]u8 {
+            const out = try a.dupe(u8, text);
+            const value = v.value(@fromBackingInt(1)) orelse return out;
+            var at: usize = 0;
+            while (std.mem.indexOfPos(u8, out, at, value)) |i| {
+                @memset(out[i..][0..value.len], '*');
+                at = i + value.len;
+            }
+            return out;
+        }
+    }.redact;
+    var v = try loop.secret_vault.Vault.init(gpa);
+    defer v.deinit();
+    try v.put(@fromBackingInt(1), "hunter2");
+    const values = [_][]const u8{"hunter2"};
+    try testing.expectError(error.ValueLeftAfterRedaction, checkRedact(rawOnly, &v, &values, "a=hunter2&b=aHVudGVyMg"));
+    try checkRedact(vaultRedact, &v, &values, "a=hunter2&b=aHVudGVyMg");
+}
+
+test "a head that names a line its segment does not hold is damage to the writer and to every reader" {
+    var seg: std.ArrayList(u8) = .empty;
+    defer seg.deinit(gpa);
+    var head: std.ArrayList(u8) = .empty;
+    defer head.deinit(gpa);
+    try scopeFiles(&seg, &head);
+    try checkScope(seg.items, head.items);
+    const wrong = try gpa.dupe(u8, head.items);
+    defer gpa.free(wrong);
+    const at = std.mem.indexOf(u8, wrong, "\"seq\":").? + "\"seq\":".len;
+    wrong[at] = '9';
+    try checkScope(seg.items, wrong);
+    var sim: SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    sim.writeDurable("/r/c1/000001.silorec", seg.items);
+    sim.writeDurable("/r/c1/head", wrong);
+    const ops = sim.ops();
+    try testing.expect((try recorder.verifyWithSys(gpa, &ops, "/r/c1", 1)).outcome != .intact);
+    try testing.expectError(error.Damaged, recorder.Scope.openWithSys(gpa, &ops, "/r/c1", 1));
 }

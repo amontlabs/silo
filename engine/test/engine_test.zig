@@ -124,28 +124,34 @@ test "the log and the saves rebuild the state, drop a torn write, and never forg
     try r.kill(gpa);
     r = try support.Running.start(gpa, opts);
     try testing.expectEqualSlices(u8, &digest, &stateDigest(r.engine));
-    try testing.expectEqual(last_input, r.engine.store.replayed);
+    try testing.expectEqual(last_input, r.engine.rt.store.replayed);
     try r.kill(gpa);
 
-    // A torn last slot is dropped, and only it. The engine stops right after it flushes the
-    // next input, a register, before its answer leaves and before its record lines are written:
-    // the slot was never acknowledged, so a write of it cut short loses nothing anyone saw.
+    // A torn last slot is dropped, and only it. Every start saves the state it found, so the
+    // next input goes to the log's first slot. The engine stops right after it flushes that
+    // input, a register, before its answer leaves and before its record lines are written: the
+    // slot was never acknowledged, so a write of it cut short loses nothing anyone saw.
     var crash_opts = opts;
     crash_opts.crash_after_flushes = 1;
     r = try support.Running.start(gpa, crash_opts);
     try testing.expectError(error.EngineUnreachable, client_mod.Client.open(gpa, tmp.path(), .{ .retries = 0, .io_timeout_ms = 300 }));
     try r.waitCrash(gpa);
-    const size = (try sys.stat(log_path)).size;
     {
         const fd = try sys.open(log_path, .read_write_create);
         defer sys.close(fd);
-        // The write stopped 50 bytes into the last slot's content.
-        try sys.truncate(fd, (last_input + 1) * core.limits.log_slot_size - core.limits.log_slot_size + 50);
+        // The write stopped 50 bytes into the slot's content.
+        try sys.truncate(fd, 50);
     }
-    _ = size;
     r = try support.Running.start(gpa, opts);
-    try testing.expect(r.engine.store.dropped_torn_tail);
+    try testing.expect(r.engine.rt.store.dropped_torn_tail);
     try testing.expectEqual(last_input, r.engine.state().last_input);
+    // Inputs after the start's save: a register, then a call and the driver's results, from the
+    // log's first slot.
+    const cl1 = try client_mod.Client.open(gpa, tmp.path(), .{ .retries = 0 });
+    _ = try accepted(try cl1.call(&.{ .network = .{ .allow_host = .{ .computer = @fromBackingInt(1), .host = try api.Host.init("npmjs.org") } } }));
+    try support.waitIdle(tmp.path());
+    cl1.close();
+    try testing.expect(r.engine.state().last_input >= last_input + 3);
     try r.kill(gpa);
 
     // A damaged slot with a good one after it is not a torn write: the engine stops.
@@ -171,7 +177,7 @@ test "the log and the saves rebuild the state, drop a torn write, and never forg
     _ = try accepted(try cl2.call(&.{ .network = .{ .allow_host = .{ .computer = @fromBackingInt(1), .host = try api.Host.init("crates.io") } } }));
     try support.waitIdle(tmp.path());
     cl2.close();
-    const newest_save = r.engine.store.newest;
+    const newest_save = r.engine.rt.store.newest;
     try r.kill(gpa);
     try flipByte(if (newest_save == .b) state_b else state_a, 300);
     try startFails(error.LogDamaged, opts);
@@ -260,6 +266,15 @@ fn timeCall(cl: *client_mod.Client, call: *const api.MutationCall) !u64 {
     return try sys.tryAwakeNs() - t0;
 }
 
+/// A call that changes the state each time: a host allowed, then revoked.
+fn hostCall(computer: api.ComputerId, i: usize) !api.MutationCall {
+    const host = try api.Host.init(if (i % 2 == 0) "pypi.org" else "crates.io");
+    return if (i % 4 < 2)
+        .{ .network = .{ .allow_host = .{ .computer = computer, .host = host } } }
+    else
+        .{ .network = .{ .revoke_host = .{ .computer = computer, .host = host } } };
+}
+
 fn closedBadFrames(e: *const loop.Engine) bool {
     return @atomicLoad(u64, &e.stats.closed_bad_frames, .acquire) >= 1;
 }
@@ -269,10 +284,11 @@ test "a stalled peer, a follower that does not read and idle peers never hold up
     var tmp = try support.TmpDir.make("eng-slow");
     defer tmp.remove();
 
-    // A peer that stalls mid-frame is given far longer than any call takes, even on a disk other
-    // tests share: a caller it held up would wait that long, and the peer would be let go before
-    // the calls end. Neither depends on how fast the disk flushes.
-    const stall_ms = 60_000;
+    // A peer that stalls mid-frame is given a few seconds: longer than every call takes together,
+    // even on a disk other tests share, and far longer than one call. A caller it held up would
+    // wait the whole stall, past the third of it a call may take, and a loop it held up would
+    // see the peer let go before the calls end.
+    const stall_ms = 5_000;
     const main = main: {
         const r = try support.Running.start(gpa, .{
             .data = tmp.path(),
@@ -294,6 +310,7 @@ test "a stalled peer, a follower that does not read and idle peers never hold up
         var half: [api.header_size]u8 = undefined;
         api.encodeHeader(.{ .version = 1, .kind = .register, .body_size = 0, .body_crc = 0, .session = 0, .number = 0 }, &half);
         try io.socket.sendAll(stalled.fd, half[0..32]);
+        const stalled_at = try sys.tryAwakeNs();
 
         // A follower that asks for events and never reads them, with a small buffer.
         var deaf = try RawPeer.open(tmp.path());
@@ -303,22 +320,29 @@ test "a stalled peer, a follower that does not read and idle peers never hold up
         const f: api.Follow = .{ .history = r.engine.state().history, .after = r.engine.state().lastEvent() };
         try io.socket.sendMessage(deaf.fd, deaf.buf, .follow, 0, 0, &f);
 
-        // The caller is answered, call after call, while both misbehave.
+        // The caller is answered, call after call, while both misbehave: each call within a third
+        // of the stall, and all of them before the stalled peer's time runs out, so never after
+        // the engine let it go.
         var worst: u64 = 0;
         var i: usize = 0;
-        while (i < 80) : (i += 1) {
-            const host = if (i % 2 == 0) "pypi.org" else "crates.io";
-            const call: api.MutationCall = if (i % 4 < 2)
-                .{ .network = .{ .allow_host = .{ .computer = made, .host = try api.Host.init(host) } } }
-            else
-                .{ .network = .{ .revoke_host = .{ .computer = made, .host = try api.Host.init(host) } } };
+        while (i < 12) : (i += 1) {
+            const call = try hostCall(made, i);
             worst = @max(worst, try timeCall(cl, &call));
         }
-        try testing.expect(worst < stall_ms / 3 * std.time.ns_per_ms);
-        // Every call was answered while the stalled peer was still mid-frame, never after it was
-        // let go; the follower that did not read was let go.
+        const calls_took = try sys.tryAwakeNs() - stalled_at;
+        testing.expect(worst < stall_ms / 3 * std.time.ns_per_ms and calls_took < stall_ms * std.time.ns_per_ms) catch |err| {
+            std.debug.print("the slowest call took {d} ms, all of them {d} ms, of a stall of {d} ms\n", .{ worst / std.time.ns_per_ms, calls_took / std.time.ns_per_ms, stall_ms });
+            return err;
+        };
         try testing.expectEqual(@as(u64, 0), @atomicLoad(u64, &r.engine.stats.closed_bad_frames, .acquire));
+        // The follower that does not read is let go once its queue is full, and the caller is
+        // still answered as fast.
+        while (@atomicLoad(u64, &r.engine.stats.closed_slow, .acquire) == 0 and i < 400) : (i += 1) {
+            const call = try hostCall(made, i);
+            worst = @max(worst, try timeCall(cl, &call));
+        }
         try testing.expect(@atomicLoad(u64, &r.engine.stats.closed_slow, .acquire) >= 1);
+        try testing.expect(worst < stall_ms / 3 * std.time.ns_per_ms);
         stopped = true;
         try r.stop(gpa);
         break :main made;
@@ -380,8 +404,8 @@ test "a checkpoint that fails leaves no label behind" {
     }
     _ = mock.release(.{ .failed = .failed });
     try support.waitIdle(tmp.path());
-    try testing.expectEqual(@as(u32, 0), r.engine.recording.labels.count());
-    try testing.expectEqual(@as(u32, 0), r.engine.recording.checkpoint_ops.count());
+    try testing.expectEqual(@as(u32, 0), r.engine.rt.recording.labels.count());
+    try testing.expectEqual(@as(u32, 0), r.engine.rt.recording.checkpoint_ops.count());
     engine_stopped = true;
     try r.stop(gpa);
 }
@@ -426,7 +450,7 @@ test "a secrets.add sent again after the engine stopped mid-call is the same cal
     // reply, not `content_differs`, and holds the value again.
     const added = try accepted(try pending.reply);
     try testing.expectEqual(@as(u16, 1), r.engine.state().secrets.len);
-    try testing.expect(r.engine.vault.has(added.secret.secret));
+    try testing.expect(r.engine.rt.vault.has(added.secret.secret));
     _ = try accepted(try cl.call(&.{ .secrets = .{ .attach = .{ .secret = added.secret.secret, .computer = main, .env_var = try api.EnvVar.init("GITHUB_TOKEN") } } }));
     try support.waitIdle(tmp.path());
     try testing.expectEqual(@as(u16, 1), r.engine.state().attachments.len);
@@ -437,7 +461,7 @@ test "a secrets.add sent again after the engine stopped mid-call is the same cal
     try support.waitIdle(tmp.path());
     try r.stop(gpa);
     r = try support.Running.start(gpa, opts);
-    try testing.expect(!r.engine.vault.has(added.secret.secret));
+    try testing.expect(!r.engine.rt.vault.has(added.secret.secret));
     _ = try accepted(try cl.call(&.{ .secrets = .{ .attach = .{ .secret = added.secret.secret, .computer = main, .env_var = try api.EnvVar.init("GITHUB_TOKEN") } } }));
     try support.waitIdle(tmp.path());
     try testing.expectEqual(@as(u16, 0), r.engine.state().attachments.len);
@@ -803,13 +827,13 @@ test "a secret whose value the vault cannot keep stops the engine, never passes 
     // The vault is full of values of other secrets, as only a fault of the engine could leave it:
     // the loop is idle, so nothing else touches it.
     var id: u64 = 1000;
-    while (r.engine.vault.count() < core.limits.secrets) : (id += 1) try r.engine.vault.put(@fromBackingInt(id), "other");
+    while (r.engine.rt.vault.count() < core.limits.secrets) : (id += 1) try r.engine.rt.vault.put(@fromBackingInt(id), "other");
     var hosts: api.SecretHosts = .{};
     try hosts.append(try api.Host.init("api.github.com"));
     const reply = cl.call(&.{ .secrets = .{ .add = .{ .name = try api.SecretName.init("github"), .allowed_hosts = hosts, .value = try api.SecretValue.init("ghp_must_be_redacted") } } });
     if (reply) |got| switch (got) {
         .accepted => |a| {
-            std.debug.print("secrets.add was accepted, secret {d}, while the vault holds its value: {}\n", .{ @backingInt(a.secret.secret), r.engine.vault.has(a.secret.secret) });
+            std.debug.print("secrets.add was accepted, secret {d}, while the vault holds its value: {}\n", .{ @backingInt(a.secret.secret), r.engine.rt.vault.has(a.secret.secret) });
             return error.TestUnexpectedResult;
         },
         .refused => return error.TestUnexpectedResult,

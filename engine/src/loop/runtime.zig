@@ -1,0 +1,434 @@
+//! The engine without its sockets (`core-and-its-loop-simulated`): the data directory, the
+//! store, the secret vault and the record, and the one order every input goes through. The
+//! server runs it behind its socket and its driver; the loop's simulator runs the same code on a
+//! simulated machine. An input that changed the state is applied, its slot written and flushed,
+//! the vault follows its secrets, its record lines are written and flushed, and only then is its
+//! caller answered, its events and effects handed out, and a save made when one is due.
+//!
+//! What leaves the engine goes through a sink, a value whose type has three methods, called in
+//! this order for each input:
+//!
+//! - `applied(state)`: the core changed the state, and nothing of it is durable yet. The server
+//!   does nothing; the simulator takes note of the state each input makes;
+//! - `answer(answer)`: the caller's answer, once its input is durable, or its refusal before the
+//!   core saw it;
+//! - `publish(outputs)`: the input's events and effects, once its caller is answered.
+
+const std = @import("std");
+const engine = @import("engine");
+const io = @import("io");
+const recorder = @import("recorder");
+const datadir = @import("datadir.zig");
+const store_mod = @import("store.zig");
+const secret_vault = @import("secret_vault.zig");
+const recording_mod = @import("recording.zig");
+const inputs = @import("inputs.zig");
+
+const api = engine.api;
+const core = engine.core;
+const input = core.input;
+const sys = io.sys;
+
+pub const Options = struct {
+    data: []const u8,
+    save_every: u32 = 512,
+    /// The size past which a scope of the record begins a new segment.
+    segment_size_max: u64 = recorder.segment_size_max_default,
+    /// For tests: stop as a crash would, right after this many inputs were flushed, before the
+    /// last one's answer leaves and before its record lines are written.
+    crash_after_flushes: ?u64 = null,
+};
+
+pub const OpenError = store_mod.OpenError || recorder.OpenError || error{ OutOfMemory, RecordAheadOfEngine };
+pub const InputError = error{ WriteFailed, CountersExhausted, OutOfMemory, Crashed };
+
+/// What a caller is told.
+pub const Answer = union(enum) {
+    /// Refused before the core saw the call: the core did not take its number.
+    refused: api.ErrorCode,
+    registered: api.SessionId,
+    reply: api.Reply,
+};
+
+pub const Runtime = struct {
+    gpa: std.mem.Allocator,
+    ops: *const sys.Sys,
+    dir: datadir.DataDir,
+    store: store_mod.Store,
+    vault: secret_vault.Vault,
+    recording: recording_mod.Recording,
+    /// The key of `api.secretValueDigest`, kept in `engine/seal.key` so that a `secrets.add`
+    /// sent again after a restart is the same call.
+    seal_key: [32]u8,
+    outputs: *core.Outputs,
+    body_buf: *[api.body_size_max]u8,
+    request: *api.Request,
+    /// Awake time is counted from the state's last clock, across restarts and reboots.
+    awake_base: u64,
+    awake_at_start: u64,
+    /// The machine's awake time at which the core asked for the clock, when it asked since this
+    /// was last taken: a pending link due to expire.
+    clock_due: ?u64 = null,
+    crash_after_flushes: ?u64,
+    stats: Stats = .{},
+
+    pub const Stats = struct {
+        inputs_flushed: u64 = 0,
+        /// Calls refused before the core saw them.
+        calls_refused: u64 = 0,
+        /// Driver's words a secret's value was taken out of.
+        redacted: u64 = 0,
+        /// Driver's words dropped because the secret's value could not be taken out of them:
+        /// no memory to do it, or a URL too long once it was.
+        dropped: u64 = 0,
+        saves: u64 = 0,
+    };
+
+    /// Opens the data directory, loads and replays the state, and catches the record up. The
+    /// runtime is opened in place: the store and the record hold pointers into it.
+    pub fn open(rt: *Runtime, gpa: std.mem.Allocator, ops: *const sys.Sys, opts: Options) OpenError!void {
+        rt.gpa = gpa;
+        rt.ops = ops;
+        rt.clock_due = null;
+        rt.crash_after_flushes = opts.crash_after_flushes;
+        rt.stats = .{};
+        rt.dir = try datadir.openWithSys(ops, opts.data);
+        errdefer rt.dir.release();
+        rt.seal_key = try datadir.loadSealKey(&rt.dir);
+        errdefer std.crypto.secureZero(u8, &rt.seal_key);
+        rt.store = try store_mod.Store.open(gpa, &rt.dir, opts.save_every);
+        errdefer rt.store.deinit();
+        rt.vault = try secret_vault.Vault.init(gpa);
+        errdefer rt.vault.deinit();
+        rt.recording = try recording_mod.Recording.openWithOptions(gpa, &rt.dir, &rt.vault, @backingInt(rt.store.state.history), .{ .segment_size_max = opts.segment_size_max });
+        errdefer rt.recording.close();
+        try rt.recording.catchUp(rt.store.state, rt.store.last_wall_ns);
+        rt.awake_base = rt.store.state.awake_ns;
+        rt.awake_at_start = try ops.awakeNs();
+        rt.outputs = try gpa.create(core.Outputs);
+        errdefer gpa.destroy(rt.outputs);
+        rt.body_buf = try gpa.create([api.body_size_max]u8);
+        errdefer gpa.destroy(rt.body_buf);
+        rt.request = try gpa.create(api.Request);
+    }
+
+    /// Closes the runtime: a clean stop saves the state; a crash leaves the log to replay. A save
+    /// that fails loses nothing, for the log replays it. Every secret value is wiped.
+    pub fn close(rt: *Runtime, how: enum { clean, crash }) void {
+        switch (how) {
+            .clean => rt.store.saveNow() catch |err| switch (err) {
+                error.WriteFailed => {},
+            },
+            .crash => {},
+        }
+        std.crypto.secureZero(u8, rt.body_buf);
+        std.crypto.secureZero(u8, std.mem.asBytes(rt.request));
+        std.crypto.secureZero(u8, &rt.seal_key);
+        rt.gpa.destroy(rt.request);
+        rt.gpa.destroy(rt.body_buf);
+        rt.gpa.destroy(rt.outputs);
+        rt.recording.close();
+        rt.vault.deinit();
+        rt.store.deinit();
+        rt.dir.release();
+    }
+
+    pub fn state(rt: *const Runtime) *core.State {
+        return rt.store.state;
+    }
+
+    /// The awake time the core counts in, at the machine's awake time `now`: from the state's
+    /// last clock, across restarts and reboots.
+    pub fn awakeOf(rt: *const Runtime, now: u64) u64 {
+        return rt.awake_base +| (now -| rt.awake_at_start);
+    }
+
+    /// The machine's awake time at which the core asked for the clock, once.
+    pub fn takeClockDue(rt: *Runtime) ?u64 {
+        defer rt.clock_due = null;
+        return rt.clock_due;
+    }
+
+    /// A register or a request, as it came on a socket of `origin`: a request's secret value is
+    /// taken out, the call sealed, validated and guarded, then applied.
+    pub fn call(rt: *Runtime, origin: api.CallerOrigin, header: api.Header, body: []const u8, sink: anytype) InputError!void {
+        var frame: input.Frame = .{ .origin = origin, .header = header, .sealed = "" };
+        // A secret's value is taken out of `secrets.add` before the core sees the call. It
+        // points into `body`, which its owner wipes after the call.
+        var secret_value: ?[]const u8 = null;
+        const is_request = switch (header.kind) {
+            .request => true,
+            .register => false,
+            .hello, .welcome, .registered, .reply, .read, .state, .follow, .events, .resync, .error_msg => false,
+        };
+        defer std.crypto.secureZero(u8, rt.body_buf);
+        defer std.crypto.secureZero(u8, std.mem.asBytes(rt.request));
+        if (is_request) switch (inputs.seal(&rt.seal_key, origin, header, body, rt.body_buf, rt.request)) {
+            .refused => |code| return rt.refuse(code, sink),
+            .ok => |sealed| {
+                frame = sealed.frame;
+                secret_value = sealed.secret_value;
+            },
+        };
+        const raw: input.Raw = .{ .frame = frame };
+        const in = input.validate(&raw) catch |err| return rt.refuse(input.refusal(err), sink);
+        if (is_request and inputs.refused(rt.store.state, &rt.vault, &in, frame.sealed, secret_value)) {
+            return rt.refuse(.invalid_input, sink);
+        }
+        try rt.applyInput(&in, secret_value, sink);
+        const core_answer = rt.outputs.answer orelse return;
+        switch (core_answer) {
+            .registered => |id| sink.answer(.{ .registered = id }),
+            .reply => |reply| {
+                try inputs.keepRepeatedValue(rt.store.state, &rt.vault, reply, secret_value);
+                sink.answer(.{ .reply = reply });
+            },
+        }
+        try rt.publish(sink);
+    }
+
+    fn refuse(rt: *Runtime, code: api.ErrorCode, sink: anytype) void {
+        rt.stats.calls_refused += 1;
+        sink.answer(.{ .refused = code });
+    }
+
+    /// A driver's result or observation. A URL a program asked to open loses any secret's value
+    /// before validation; a word that fails validation is dropped: nothing it said reaches the
+    /// core.
+    pub fn fromDriver(rt: *Runtime, raw_in: input.Raw, sink: anytype) InputError!void {
+        var raw = raw_in;
+        switch (inputs.redactObservation(rt.gpa, &rt.vault, &raw)) {
+            .keep => {},
+            .redacted => rt.stats.redacted += 1,
+            .drop => {
+                rt.stats.dropped += 1;
+                return;
+            },
+        }
+        const in = input.validate(&raw) catch |err| switch (err) {
+            error.InvalidInput, error.InvalidHost, error.VersionUnsupported => return,
+        };
+        try rt.applyInput(&in, null, sink);
+        try rt.publish(sink);
+    }
+
+    /// A tick of the clock, at the machine's awake time `now`.
+    pub fn tick(rt: *Runtime, now: u64, sink: anytype) InputError!void {
+        const raw: input.Raw = .{ .clock = .{ .awake_ns = rt.awakeOf(now) } };
+        const in = input.validate(&raw) catch |err| switch (err) {
+            error.InvalidInput, error.InvalidHost, error.VersionUnsupported => return,
+        };
+        try rt.applyInput(&in, null, sink);
+        try rt.publish(sink);
+    }
+
+    /// Applies one validated input and, when it changed the state, makes it durable: its slot,
+    /// then its record lines, both flushed. Nothing it produced has left the engine yet.
+    /// `secret_value` is the value of a `secrets.add`: it goes into the vault before the input's
+    /// record lines are written, so they are written with it known.
+    fn applyInput(rt: *Runtime, in: *const input.Input, secret_value: ?[]const u8, sink: anytype) InputError!void {
+        const st = rt.store.state;
+        core.apply(st, in, rt.outputs) catch |err| switch (err) {
+            error.CountersExhausted => return error.CountersExhausted,
+        };
+        // The core asks for the clock when a pending link is due to expire.
+        if (rt.outputs.deadline_awake_ns) |due| {
+            const local = rt.awake_at_start +| (due -| rt.awake_base);
+            if (rt.clock_due == null or local < rt.clock_due.?) rt.clock_due = local;
+        }
+        if (!rt.outputs.changed) return;
+        sink.applied(st);
+        const wall_ns = try rt.store.append(&in.body);
+        rt.stats.inputs_flushed += 1;
+        if (rt.crash_after_flushes) |n| {
+            if (rt.stats.inputs_flushed >= n) return error.Crashed;
+        }
+        try inputs.followAndRecord(st, &rt.vault, &rt.recording, rt.outputs.events, secret_value, wall_ns);
+    }
+
+    /// Once an input is durable and its caller answered: the labels of the checkpoints it asked
+    /// for, its events and effects, and a save when one is due.
+    fn publish(rt: *Runtime, sink: anytype) InputError!void {
+        try inputs.noteEffects(&rt.recording, rt.outputs);
+        sink.publish(rt.outputs);
+        const saves = rt.store.save;
+        try rt.store.saveIfDue();
+        rt.stats.saves += rt.store.save - saves;
+    }
+};
+
+// ---------------------------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------------------------
+
+const testing = std.testing;
+const SimSys = io.sim_sys.SimSys;
+
+/// A caller of a runtime on a simulated machine, which keeps the last answer.
+const Caller = struct {
+    sim: SimSys,
+    ops: sys.Sys,
+    rt: Runtime,
+    session: u64 = 0,
+    number: u64 = 1,
+    answered: ?Answer = null,
+    body: [api.body_size_max]u8 = undefined,
+
+    fn open(c: *Caller) !void {
+        c.session = 0;
+        c.number = 1;
+        c.answered = null;
+        c.sim = .init(testing.allocator, .{});
+        c.ops = c.sim.ops();
+        try c.rt.open(testing.allocator, &c.ops, .{ .data = "/data" });
+        try c.rt.call(.host, header(.register, 0, 0, ""), "", c.sink());
+        c.session = @backingInt(c.answered.?.registered);
+    }
+
+    fn close(c: *Caller) void {
+        c.rt.close(.clean);
+        c.sim.deinit();
+    }
+
+    fn sink(c: *Caller) Sink {
+        return .{ .c = c };
+    }
+
+    const Sink = struct {
+        c: *Caller,
+        pub fn applied(_: Sink, _: *const core.State) void {}
+        pub fn answer(s: Sink, a: Answer) void {
+            s.c.answered = a;
+        }
+        pub fn publish(_: Sink, _: *const core.Outputs) void {}
+    };
+
+    fn header(kind: api.Kind, session: u64, number: u64, body: []const u8) api.Header {
+        return .{ .version = api.version, .kind = kind, .body_size = @intCast(body.len), .body_crc = api.crc32c(body), .session = session, .number = number };
+    }
+
+    /// Sends `call` and returns its answer; a call the core took moves the number on.
+    fn send(c: *Caller, call: api.MutationCall) !Answer {
+        const request: api.Request = .{ .history = c.rt.state().history, .call = call };
+        const body = try api.encodeToBuffer(api.Request, &request, &c.body);
+        c.answered = null;
+        try c.rt.call(.host, header(.request, c.session, c.number, body), body, c.sink());
+        const a = c.answered.?;
+        switch (a) {
+            .reply => c.number += 1,
+            .refused, .registered => {},
+        }
+        return a;
+    }
+
+    /// The driver answers every effect under way: done.
+    fn drive(c: *Caller) !void {
+        var rows: [core.limits.operations]core.EffectRow = undefined;
+        var n: usize = 0;
+        for (c.rt.state().operations.constSlice()) |*op| {
+            rows[n] = op.effectRow();
+            n += 1;
+        }
+        for (rows[0..n]) |*row| try c.rt.fromDriver(.{ .driver = .{ .effect = row.id, .op = row.op, .outcome = .ok } }, c.sink());
+    }
+
+    fn accepted(c: *Caller, call: api.MutationCall) !api.Accepted {
+        return switch (try c.send(call)) {
+            .reply => |r| switch (r) {
+                .accepted => |acc| acc,
+                .refused => |code| {
+                    std.debug.print("refused by the core: {t}\n", .{code});
+                    return error.TestUnexpectedResult;
+                },
+            },
+            .refused => |code| {
+                std.debug.print("refused before the core: {t}\n", .{code});
+                return error.TestUnexpectedResult;
+            },
+            .registered => error.TestUnexpectedResult,
+        };
+    }
+
+    /// Fails unless `call` is refused before the core sees it.
+    fn expectRefused(c: *Caller, call: api.MutationCall) !void {
+        switch (try c.send(call)) {
+            .refused => |code| try testing.expectEqual(api.ErrorCode.invalid_input, code),
+            .reply, .registered => return error.TestUnexpectedResult,
+        }
+    }
+};
+
+fn hostsOf(names: []const []const u8) !api.SecretHosts {
+    var hosts: api.SecretHosts = .{};
+    for (names) |n| try hosts.append(try api.Host.init(n));
+    return hosts;
+}
+
+fn addSecret(name: []const u8, hosts: []const []const u8, value: []const u8) !api.MutationCall {
+    return .{ .secrets = .{ .add = .{ .name = try api.SecretName.init(name), .allowed_hosts = try hostsOf(hosts), .value = try api.SecretValue.init(value) } } };
+}
+
+test "a call whose text holds a secret's value is refused before the core sees it, whatever the call" {
+    const c = try testing.allocator.create(Caller);
+    defer testing.allocator.destroy(c);
+    try c.open();
+    defer c.close();
+    const main = (try c.accepted(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } })).computer.computer;
+    try c.drive();
+    const tok = (try c.accepted(try addSecret("tok", &.{"api.example.com"}, "hunter2"))).secret.secret;
+    _ = try c.accepted(try addSecret("env", &.{"api.example.com"}, "HUNTER_ENV"));
+    const checkpoint: api.CheckpointId = @fromBackingInt(1);
+    for ([_]api.MutationCall{
+        .{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("hunter2"), .network_mode = .closed } } },
+        .{ .checkpoints = .{ .fork = .{ .computer = main, .checkpoint = checkpoint, .name = try api.ComputerName.init("x-hunter2") } } },
+        .{ .network = .{ .allow_host = .{ .computer = main, .host = try api.Host.init("hunter2.example.com") } } },
+        .{ .network = .{ .revoke_host = .{ .computer = main, .host = try api.Host.init("hunter2.example.com") } } },
+        .{ .secrets = .{ .attach = .{ .secret = tok, .computer = main, .env_var = try api.EnvVar.init("HUNTER_ENV") } } },
+        .{ .checkpoints = .{ .create = .{ .computer = main, .label = try api.Label.init("before hunter2") } } },
+        try addSecret("hunter2", &.{"api.example.com"}, "another"),
+        try addSecret("other", &.{"hunter2.example.com"}, "another"),
+    }) |call| try c.expectRefused(call);
+    // The same calls with no value in them reach the core.
+    _ = try c.accepted(.{ .network = .{ .allow_host = .{ .computer = main, .host = try api.Host.init("pypi.org") } } });
+}
+
+test "a secret whose value is already in text the state holds is refused" {
+    const c = try testing.allocator.create(Caller);
+    defer testing.allocator.destroy(c);
+    try c.open();
+    defer c.close();
+    const main = (try c.accepted(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("hunter2"), .network_mode = .limited } } })).computer.computer;
+    try c.drive();
+    _ = try c.accepted(.{ .network = .{ .allow_host = .{ .computer = main, .host = try api.Host.init("pypi-hunter3.org") } } });
+    try c.drive();
+    const s4 = (try c.accepted(try addSecret("name-hunter4", &.{"hunter5.example.com"}, "first-value"))).secret.secret;
+    _ = try c.accepted(.{ .secrets = .{ .attach = .{ .secret = s4, .computer = main, .env_var = try api.EnvVar.init("HUNTER_SIX") } } });
+    try c.drive();
+    try c.rt.fromDriver(.{ .observation = .{ .link_requested = .{ .computer = main, .url = try api.Url.init("https://login.example.com/?code=hunter7"), .callback_port = null } } }, c.sink());
+    try testing.expectEqual(@as(usize, 1), c.rt.state().links.len);
+    // A host allowed and revoked since: gone from the computer, still in the ring's events.
+    _ = try c.accepted(.{ .network = .{ .allow_host = .{ .computer = main, .host = try api.Host.init("hunter9.example.com") } } });
+    try c.drive();
+    _ = try c.accepted(.{ .network = .{ .revoke_host = .{ .computer = main, .host = try api.Host.init("hunter9.example.com") } } });
+    try c.drive();
+    for ([_][]const u8{ "hunter2", "hunter3", "hunter4", "hunter5", "HUNTER_SIX", "hunter7", "hunter9" }) |value| {
+        try c.expectRefused(try addSecret("s", &.{"api.example.com"}, value));
+    }
+    // A value in no text of the state is kept.
+    _ = try c.accepted(try addSecret("s", &.{"api.example.com"}, "hunter8"));
+    try testing.expectEqual(@as(usize, 2), c.rt.vault.count());
+}
+
+test "a short value only the engine's own words hold is kept" {
+    const c = try testing.allocator.create(Caller);
+    defer testing.allocator.destroy(c);
+    try c.open();
+    defer c.close();
+    const main = (try c.accepted(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } })).computer.computer;
+    try c.drive();
+    const tok = (try c.accepted(try addSecret("github", &.{"api.github.com"}, "a-long-secret-value"))).secret.secret;
+    _ = try c.accepted(.{ .secrets = .{ .attach = .{ .secret = tok, .computer = main, .env_var = try api.EnvVar.init("GITHUB_TOKEN") } } });
+    try c.drive();
+    for ([_][2][]const u8{ .{ "digit", "1" }, .{ "word", "fact" } }) |sv| _ = try c.accepted(try addSecret(sv[0], &.{"pypi.org"}, sv[1]));
+    try testing.expectEqual(@as(usize, 3), c.rt.vault.count());
+}

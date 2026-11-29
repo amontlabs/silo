@@ -1,8 +1,9 @@
-//! What the loop does with an input between where it came from and the disk, in the order the
-//! server and the loop's simulator share (`core-and-its-loop-simulated`): a call's secret value
-//! is taken out before the core sees it, a call that would write one where it stays is refused,
-//! a URL a program asked to open loses any value it holds, and once the core changed the state
-//! and the input's slot is flushed, the vault follows the secrets and the record is written.
+//! The steps an input goes through between where it came from and the disk, which `runtime.zig`
+//! runs in order for the server and the loop's simulator alike (`core-and-its-loop-simulated`):
+//! a call's secret value is taken out before the core sees it, a call that would write one where
+//! it stays is refused, a URL a program asked to open loses any value it holds, and once the core
+//! changed the state and the input's slot is flushed, the vault follows the secrets and the record
+//! is written.
 
 const std = @import("std");
 const engine = @import("engine");
@@ -66,12 +67,23 @@ fn guardSecrets(sealed: api.Sealed) ?api.ErrorCode {
     return null;
 }
 
-/// Whether a validated request must be refused because a `checkpoints.create` names a secret's
-/// value in its label. A label is text a caller chose that enters the state, the log and the
-/// events as it is, so such a call is refused before the core sees it, never changed. Only a call
-/// the core has not answered yet is held to it: a repeat gets its first reply, as every repeat.
-pub fn labelRefused(state: *const core.State, vault: *const Vault, in: *const input.Input, sealed_body: []const u8) bool {
-    return isFreshRequest(state, in) and labelHoldsSecret(vault, sealed_body);
+/// Whether a validated request must be refused before the core sees it: text it carries that
+/// enters the state, the log, the events and the record as it is (a name, a host, a label, a
+/// variable's name) holds the value of a secret the vault holds, or the value a `secrets.add`
+/// carries is already in text the state holds, which is already on disk. Such a call is refused,
+/// never changed. Only a call the core has not answered yet is held to it: a repeat gets its first
+/// reply, as every repeat.
+pub fn refused(state: *const core.State, vault: *const Vault, in: *const input.Input, sealed_body: []const u8, secret_value: ?[]const u8) bool {
+    if (!isFreshRequest(state, in)) return false;
+    var req: api.SealedRequest = undefined;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&req));
+    api.decodeAll(api.SealedRequest, sealed_body, &req) catch |err| switch (err) {
+        // Validation refuses it by name.
+        error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return false,
+    };
+    if (callHoldsSecret(vault, &req.call)) return true;
+    if (secret_value) |v| if (stateHoldsValue(state, v)) return true;
+    return false;
 }
 
 fn isFreshRequest(state: *const core.State, in: *const input.Input) bool {
@@ -89,26 +101,146 @@ fn isFreshRequest(state: *const core.State, in: *const input.Input) bool {
     return r.number == next;
 }
 
-fn labelHoldsSecret(vault: *const Vault, sealed_body: []const u8) bool {
-    var req: api.SealedRequest = undefined;
-    defer std.crypto.secureZero(u8, std.mem.asBytes(&req));
-    api.decodeAll(api.SealedRequest, sealed_body, &req) catch |err| switch (err) {
-        // Validation refuses it by name.
-        error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return false,
-    };
-    const label = switch (req.call) {
-        .checkpoints => |*cp| switch (cp.*) {
-            .create => |*cr| if (cr.label) |*l| l else return false,
-            .restore, .fork => return false,
+/// Whether any text of `call` that the engine keeps holds a value the vault holds. Every call is
+/// named, so a call added later does not compile until it says what text it carries.
+fn callHoldsSecret(vault: *const Vault, call: *const api.SealedCall) bool {
+    return switch (call.*) {
+        .computers => |*c| switch (c.*) {
+            .setup => |*s| textHolds(vault, &s.name),
+            .start, .stop, .pause, .@"resume", .drop => false,
         },
-        .computers, .network, .secrets, .links, .ports => return false,
+        .network => |*n| switch (n.*) {
+            .allow_host, .revoke_host => |*h| textHolds(vault, &h.host),
+            .set_mode => false,
+        },
+        .secrets => |*sc| switch (sc.*) {
+            .add => |*a| textHolds(vault, &a.name) or hostsHold(vault, &a.allowed_hosts),
+            .attach => |*a| textHolds(vault, &a.env_var),
+            .detach, .delete => false,
+        },
+        .checkpoints => |*cp| switch (cp.*) {
+            .create => |*cr| if (cr.label) |*l| textHolds(vault, l) else false,
+            .fork => |*f| textHolds(vault, &f.name),
+            .restore => false,
+        },
+        .links => |l| switch (l) {
+            .approve, .deny => false,
+        },
+        .ports => |pc| switch (pc) {
+            .open, .close => false,
+        },
     };
-    const text = label.checkedSlice() orelse return false;
-    return vault.appearsIn(text);
 }
 
-/// What becomes of a driver's word before validation.
-pub const Taken = enum { keep, drop };
+fn textHolds(vault: *const Vault, t: anytype) bool {
+    const bytes = t.checkedSlice() orelse return false;
+    return vault.appearsIn(bytes);
+}
+
+fn hostsHold(vault: *const Vault, hosts: *const api.SecretHosts) bool {
+    const list = hosts.checkedSlice() orelse return false;
+    for (list) |*h| {
+        if (textHolds(vault, h)) return true;
+    }
+    return false;
+}
+
+/// Whether `value`, in any form the vault looks for, is in any text from outside the state holds,
+/// all of which a save writes as it is: the names and hosts of computers and secrets, the
+/// variables secrets are attached as, labels and the URLs of links, in the rows, the replies kept
+/// for sessions, the operations under way, and every event of the ring, of things since gone
+/// too. The engine's own words, such as a placeholder, are not looked at, as the vault never
+/// looks at them: a short value such as `1` is no more refused than it is redacted from them.
+fn stateHoldsValue(state: *const core.State, value: []const u8) bool {
+    var forms: secret_vault.Forms = undefined;
+    forms.fill(value);
+    defer forms.wipe();
+    return textsHold(&forms, state);
+}
+
+/// Whether any `api.Text` from outside in `item`, through its structs, lists, tagged unions and
+/// optionals, holds one of `forms`. A ring is read as it holds its events: the live ones alone.
+fn textsHold(forms: *const secret_vault.Forms, item: anytype) bool {
+    const T = @TypeOf(item.*);
+    if (comptime !holdsText(T)) return false;
+    if (T == core.events.Ring) {
+        var seq = item.oldest();
+        while (seq <= item.last) : (seq += 1) {
+            const r = item.get(seq) orelse continue;
+            if (textsHold(forms, r)) return true;
+        }
+        return false;
+    }
+    switch (@typeInfo(T)) {
+        .@"struct" => |info| {
+            if (comptime @hasDecl(T, "text_kind")) {
+                if (comptime !fromOutside(T.text_kind)) return false;
+                return forms.foundIn(item.checkedSlice() orelse return false);
+            }
+            if (comptime @hasDecl(T, "Item")) {
+                for (item.checkedSlice() orelse return false) |*x| {
+                    if (textsHold(forms, x)) return true;
+                }
+                return false;
+            }
+            inline for (info.field_names) |name| {
+                if (textsHold(forms, &@field(item.*, name))) return true;
+            }
+            return false;
+        },
+        .@"union" => switch (item.*) {
+            inline else => |*payload| return textsHold(forms, payload),
+        },
+        .optional => return if (item.*) |*v| textsHold(forms, v) else false,
+        .array => {
+            for (item) |*x| {
+                if (textsHold(forms, x)) return true;
+            }
+            return false;
+        },
+        else => return false,
+    }
+}
+
+/// Whether text of `kind` is chosen outside the engine, by a caller or a program inside a
+/// computer, and enters the state as it came.
+fn fromOutside(comptime kind: api.TextKind) bool {
+    return switch (kind) {
+        .computer_name, .secret_name, .host, .env_var, .label, .url, .path => true,
+        // A value never enters the state; the others are the engine's own words, or never in the
+        // state.
+        .secret_value, .placeholder, .ssh_alias, .ssh_user, .ssh_command, .record_lines, .receipt_title, .fact, .agent_summary, .chunk => false,
+    };
+}
+
+/// Whether a value of `T` can hold an `api.Text` from outside.
+fn holdsText(comptime T: type) bool {
+    @setEvalBranchQuota(100_000);
+    return switch (@typeInfo(T)) {
+        .@"struct" => |info| blk: {
+            if (@hasDecl(T, "text_kind")) break :blk fromOutside(T.text_kind);
+            if (@hasDecl(T, "Item")) break :blk holdsText(T.Item);
+            for (info.field_types) |F| {
+                if (holdsText(F)) break :blk true;
+            }
+            break :blk false;
+        },
+        .@"union" => |info| blk: {
+            if (info.tag_type == null) break :blk false;
+            for (info.field_types) |F| {
+                if (holdsText(F)) break :blk true;
+            }
+            break :blk false;
+        },
+        .optional => |info| holdsText(info.child),
+        .array => |info| holdsText(info.child),
+        else => false,
+    };
+}
+
+/// What becomes of a driver's word before validation: kept as it came, kept with a secret's value
+/// taken out, or dropped.
+pub const Taken = enum { keep, redacted, drop };
 
 /// Replaces a secret's value in a URL a program inside asked to open by the secret's placeholder,
 /// before it enters the state, the log or an event: the URL is text the program chose. Without
@@ -127,6 +259,7 @@ pub fn redactObservation(gpa: std.mem.Allocator, vault: *const Vault, raw: *inpu
                 l.url = api.Url.init(redacted[0..@min(redacted.len, api.Url.capacity)]) catch |err| switch (err) {
                     error.TooLong => return .drop,
                 };
+                return .redacted;
             },
             .port_finished => {},
         },

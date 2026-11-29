@@ -205,7 +205,9 @@ fn runAt(present: []const Present, text: []const u8, at: usize) ?Run {
 }
 
 /// The forms of one value that are looked for.
-const Forms = struct {
+/// Every form of one value the vault looks for: as it is, as JSON writes it inside a string, and in
+/// base64. Wiped after use.
+pub const Forms = struct {
     raw: []const u8,
     json_buf: [api.SecretValue.capacity * 6]u8,
     json_len: usize,
@@ -216,7 +218,7 @@ const Forms = struct {
 
     const b64_codecs = .{ std.base64.standard, std.base64.standard_no_pad, std.base64.url_safe, std.base64.url_safe_no_pad };
 
-    fn fill(f: *Forms, v: []const u8) void {
+    pub fn fill(f: *Forms, v: []const u8) void {
         f.raw = v;
         var w: std.Io.Writer = .fixed(&f.json_buf);
         std.json.Stringify.encodeJsonStringChars(v, .{}, &w) catch |err| switch (err) {
@@ -227,7 +229,7 @@ const Forms = struct {
         inline for (b64_codecs, 0..) |codec, i| f.b64_lens[i] = codec.Encoder.encode(&f.b64_bufs[i], v).len;
     }
 
-    fn slices(f: *const Forms) [2 + b64_codecs.len][]const u8 {
+    pub fn slices(f: *const Forms) [2 + b64_codecs.len][]const u8 {
         var out: [2 + b64_codecs.len][]const u8 = undefined;
         out[0] = f.raw;
         out[1] = f.json_buf[0..f.json_len];
@@ -235,7 +237,15 @@ const Forms = struct {
         return out;
     }
 
-    fn wipe(f: *Forms) void {
+    /// Whether any form is in `text`. An empty value is in none.
+    pub fn foundIn(f: *const Forms, text: []const u8) bool {
+        for (f.slices()) |form| {
+            if (form.len > 0 and std.mem.indexOf(u8, text, form) != null) return true;
+        }
+        return false;
+    }
+
+    pub fn wipe(f: *Forms) void {
         std.crypto.secureZero(u8, &f.json_buf);
         for (&f.b64_bufs) |*buf| std.crypto.secureZero(u8, buf);
     }

@@ -11,10 +11,12 @@
 //! so a stop during the first save of a new data directory leaves no save at all, never a
 //! damaged one.
 //!
-//! On start the newer valid save is read and the slots written after it are replayed; a torn last
-//! slot is dropped, since nothing it produced left the engine. A save found damaged while slots
-//! written after it remain, or a save with no log beside it, stops the engine with a named
-//! failure, never a state that silently forgot inputs.
+//! On start the log is written again whole under a new entry, the newer valid save is read and
+//! the slots written after it are replayed; a torn last slot is dropped, since nothing it produced
+//! left the engine. Then the state is saved anew: a start cannot tell what it read from the disk
+//! from what it read from the system's cache, which a flush that failed may have kept there and
+//! never written. A save found damaged while slots written after it remain, or a save with no log
+//! beside it, stops the engine with a named failure, never a state that silently forgot inputs.
 
 const std = @import("std");
 const engine = @import("engine");
@@ -97,27 +99,29 @@ pub const Store = struct {
                 error.NameTooLong => return error.NameTooLong,
             }
         };
+        // A save cut short by a stop is never read: its file goes before anything is read.
+        var tmp_buf: sys.PathBuf = undefined;
+        try ops.unlink(try dir.sub(&tmp_buf, tmp_name));
+        // What a run before this one wrote and did not flush (a slot of the log, the log's entry,
+        // a save renamed into place) reads from the system's cache as if it were durable; what a
+        // flush that failed dropped (`fail_dropping`) reads so too, and no later flush makes it
+        // durable. So the start trusts none of it: the log is written again whole, under a new
+        // entry, and flushed with the engine's directory before anything is read from it; once
+        // the state is loaded it is saved anew. Nothing served from what was found, or
+        // acknowledged after it, goes in a crash.
+        const log_bytes = try readLog(gpa, ops, log_path, log_found);
+        defer gpa.free(log_bytes);
+        var engine_buf: sys.PathBuf = undefined;
+        ops.writeFileAtomic(try dir.sub(&engine_buf, "engine"), "log", log_bytes) catch |err| switch (err) {
+            error.WriteFailed => return error.WriteFailed,
+            error.NameTooLong => return error.NameTooLong,
+        };
         const log_fd = ops.open(log_path, .read_write_create) catch |err| switch (err) {
             error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.WriteFailed,
             error.NameTooLong => return error.NameTooLong,
         };
         errdefer ops.close(log_fd);
         try datadir.checkPrivateFileWithSys(ops, log_fd);
-        // A save cut short by a stop is never read: its file goes before anything is read.
-        var tmp_buf: sys.PathBuf = undefined;
-        try ops.unlink(try dir.sub(&tmp_buf, tmp_name));
-        // What a run before this one wrote and stopped before it flushed (a slot of the log, the
-        // log's entry, a save renamed into place) reads from the system's cache as if it were
-        // durable. It is flushed before anything is read: nothing served from it, or
-        // acknowledged after it, goes with it in a crash. So is the log's entry before a slot is
-        // written in it.
-        ops.flush(log_fd) catch |err| switch (err) {
-            error.WriteFailed => return error.WriteFailed,
-        };
-        var dir_buf: sys.PathBuf = undefined;
-        ops.flushDir(try dir.sub(&dir_buf, "engine")) catch |err| switch (err) {
-            error.WriteFailed => return error.WriteFailed,
-        };
 
         var store: Store = .{
             .gpa = gpa,
@@ -132,8 +136,35 @@ pub const Store = struct {
             .state_buf = state_buf,
             .slot_buf = slot_buf,
         };
-        try store.load();
+        switch (try store.load(log_bytes)) {
+            // A new state was saved already.
+            .fresh => {},
+            .loaded => store.saveNow() catch |err| switch (err) {
+                error.WriteFailed => return error.WriteFailed,
+            },
+        }
         return store;
+    }
+
+    /// The log's bytes as they read, empty when there is none. It must be this user's alone.
+    fn readLog(gpa: std.mem.Allocator, ops: *const sys.Sys, log_path: [:0]const u8, found: bool) OpenError![]u8 {
+        if (!found) return gpa.alloc(u8, 0);
+        const fd = ops.open(log_path, .read) catch |err| switch (err) {
+            error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
+            error.NameTooLong => return error.NameTooLong,
+        };
+        defer ops.close(fd);
+        try datadir.checkPrivateFileWithSys(ops, fd);
+        const info = ops.fstat(fd) catch |err| switch (err) {
+            error.ReadFailed => return error.ReadFailed,
+        };
+        const bytes = try gpa.alloc(u8, @intCast(info.size));
+        errdefer gpa.free(bytes);
+        const n = ops.preadFull(fd, bytes, 0) catch |err| switch (err) {
+            error.ReadFailed => return error.ReadFailed,
+        };
+        if (n != bytes.len) return error.ReadFailed;
+        return bytes;
     }
 
     pub fn deinit(self: *Store) void {
@@ -186,7 +217,9 @@ pub const Store = struct {
         return .{ .valid = .{ .save = saved.save, .bytes = bytes } };
     }
 
-    fn load(self: *Store) OpenError!void {
+    const Loaded = enum { fresh, loaded };
+
+    fn load(self: *Store, log: []const u8) OpenError!Loaded {
         const scratch = try self.gpa.create(core.State);
         defer self.gpa.destroy(scratch);
         const a = try self.readSaved(.a, scratch);
@@ -198,10 +231,6 @@ pub const Store = struct {
         defer switch (b) {
             .valid => |v| self.gpa.free(v.bytes),
             .missing, .damaged => {},
-        };
-
-        const log_info = self.ops.fstat(self.log_fd) catch |err| switch (err) {
-            error.ReadFailed => return error.ReadFailed,
         };
 
         const chosen: struct { which: Which, save: u64, bytes: []const u8 } = switch (a) {
@@ -216,8 +245,9 @@ pub const Store = struct {
                 .valid => |vb| .{ .which = .b, .save = vb.save, .bytes = vb.bytes },
                 .missing => {
                     // A log with no saved state is a state that was lost.
-                    if (log_info.size != 0) return error.StateDamaged;
-                    return self.fresh();
+                    if (log.len != 0) return error.StateDamaged;
+                    try self.fresh();
+                    return .fresh;
                 },
                 .damaged => return error.StateDamaged,
             },
@@ -227,12 +257,6 @@ pub const Store = struct {
             },
         };
 
-        const log = try self.gpa.alloc(u8, @intCast(log_info.size));
-        defer self.gpa.free(log);
-        const n = self.ops.preadFull(self.log_fd, log, 0) catch |err| switch (err) {
-            error.ReadFailed => return error.ReadFailed,
-        };
-        if (n != log.len) return error.ReadFailed;
         const count = (log.len + slot_size - 1) / slot_size;
         const slices = try self.gpa.alloc([]const u8, count);
         defer self.gpa.free(slices);
@@ -258,6 +282,7 @@ pub const Store = struct {
                 error.Torn, error.LogDamaged, error.VersionUnsupported => {},
             }
         }
+        return .loaded;
     }
 
     fn fresh(self: *Store) OpenError!void {
@@ -540,7 +565,7 @@ test "a start after a failed call makes what it finds durable before it commits 
     // after the start, after one more input committed, or after all of them.
     const total = (try cleanRun()).calls;
     var runs: u64 = 0;
-    for (1..total + 1) |k| for ([_]Effect{ .fail, .fail_partial }) |effect| for (std.enums.values(io.sim_sys.Crash)) |how| for ([_]?u64{ 0, 1, null }) |stop| {
+    for (1..total + 1) |k| for ([_]Effect{ .fail, .fail_partial, .fail_dropping }) |effect| for (std.enums.values(io.sim_sys.Crash)) |how| for ([_]?u64{ 0, 1, null }) |stop| {
         var sim: SimSys = .init(testing.allocator, .{ .seed = k });
         defer sim.deinit();
         sim.fault = .{ .at = k, .effect = effect };
@@ -568,7 +593,7 @@ test "a start after a failed call makes what it finds durable before it commits 
         try sim.expectNoLeaks();
         runs += 1;
     };
-    try testing.expectEqual(total * 2 * std.enums.values(io.sim_sys.Crash).len * 3, runs);
+    try testing.expectEqual(total * 3 * std.enums.values(io.sim_sys.Crash).len * 3, runs);
 }
 
 test "a flush that fails stops the history, and a crash after it loses nothing committed" {

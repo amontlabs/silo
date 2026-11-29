@@ -5,6 +5,17 @@
 //! assertion. One that carries on after an allocation failed, without saying so, is caught too
 //! (`SwallowedOutOfMemoryError`).
 //!
+//! The entry points run so: the vault's redaction; JSON of a whole state, plain and through a
+//! filter; receipts read, rendered and bundled; a scope of the record opened with lines past its
+//! head, written, committed, queried and verified; a store replayed with the record caught up;
+//! the runtime (`loop/runtime.zig`) opened, given a call of every kind that allocates on its way
+//! to the disk (a computer, whose record opens its scope, a secret, a labelled checkpoint, whose
+//! label the record learns from its effect, a host), driver results, a URL a secret's value is
+//! taken out of, a tick, then stopped and opened again; the client and its C interface opened
+//! with no engine. The server's answers to reads and exports are run so by a test of
+//! `loop/server.zig`, which reaches them without a socket. What the server does with a socket is
+//! not run here.
+//!
 //! The core, the protocol's codec and the saved formats allocate nothing: they read into and
 //! write from buffers given to them. They are reached here through the store and the record,
 //! which allocate those buffers.
@@ -262,6 +273,115 @@ fn startWork(gpa: std.mem.Allocator, ops: *const sys.Sys) !void {
 
 test "a store replayed and a record caught up and written, every allocation failed" {
     try testing.checkAllAllocationFailures(testing.allocator, startEngineData, .{});
+}
+
+// ---------------------------------------------------------------------------------------------
+// The runtime: every input the server takes, in the order it takes them
+// ---------------------------------------------------------------------------------------------
+
+const Runtime = loop.runtime.Runtime;
+
+/// What the runtime hands out: the answer to the last call.
+const Sink = struct {
+    answered: ?loop.runtime.Answer = null,
+
+    pub fn applied(_: *Sink, _: *const core.State) void {}
+    pub fn answer(s: *Sink, a: loop.runtime.Answer) void {
+        s.answered = a;
+    }
+    pub fn publish(_: *Sink, _: *const core.Outputs) void {}
+};
+
+/// A caller of a runtime, as a client on the socket.
+const Caller = struct {
+    rt: *Runtime,
+    sink: Sink = .{},
+    session: u64 = 0,
+    number: u64 = 1,
+    body: *[api.body_size_max]u8,
+
+    fn header(kind: api.Kind, session: u64, number: u64, body: []const u8) api.Header {
+        return .{ .version = api.version, .kind = kind, .body_size = @intCast(body.len), .body_crc = api.crc32c(body), .session = session, .number = number };
+    }
+
+    fn register(c: *Caller) !void {
+        try c.rt.call(.host, header(.register, 0, 0, ""), "", &c.sink);
+        c.session = @backingInt(c.sink.answered.?.registered);
+    }
+
+    fn call(c: *Caller, m: api.MutationCall) !void {
+        const request: api.Request = .{ .history = c.rt.state().history, .call = m };
+        const body = try api.encodeToBuffer(api.Request, &request, c.body);
+        try c.rt.call(.host, header(.request, c.session, c.number, body), body, &c.sink);
+        switch (c.sink.answered.?) {
+            .reply => c.number += 1,
+            .refused, .registered => return error.TestUnexpectedResult,
+        }
+    }
+
+    /// The driver answers every effect under way: done.
+    fn drive(c: *Caller) !void {
+        var rows: [core.limits.operations]core.EffectRow = undefined;
+        var n: usize = 0;
+        for (c.rt.state().operations.constSlice()) |*op| {
+            rows[n] = op.effectRow();
+            n += 1;
+        }
+        for (rows[0..n]) |*row| try c.rt.fromDriver(.{ .driver = .{ .effect = row.id, .op = row.op, .outcome = .ok } }, &c.sink);
+    }
+};
+
+fn runtimeLife(gpa: std.mem.Allocator) !void {
+    var sim = machine();
+    defer sim.deinit();
+    const ops = sim.ops();
+    runtimeWork(gpa, &ops) catch |err| {
+        try expectClosed(&sim);
+        return err;
+    };
+    try expectClosed(&sim);
+}
+
+/// A start, every kind of input that allocates on its way to the disk, a clean stop, and a start
+/// that learns again what the inputs left under way.
+fn runtimeWork(gpa: std.mem.Allocator, ops: *const sys.Sys) !void {
+    const body = try testing.allocator.create([api.body_size_max]u8);
+    defer testing.allocator.destroy(body);
+    const rt = try gpa.create(Runtime);
+    defer gpa.destroy(rt);
+    try rt.open(gpa, ops, .{ .data = "/data", .segment_size_max = 600 });
+    var open = true;
+    defer if (open) rt.close(.crash);
+    var c: Caller = .{ .rt = rt, .body = body };
+    try c.register();
+    // A computer: the record opens its scope.
+    try c.call(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+    try c.drive();
+    const main = rt.state().computers.items[0].id;
+    // A secret: the vault keeps its value.
+    var hosts: api.SecretHosts = .{};
+    try hosts.append(try api.Host.init("api.github.com"));
+    try c.call(.{ .secrets = .{ .add = .{ .name = try api.SecretName.init("github"), .allowed_hosts = hosts, .value = try api.SecretValue.init(value) } } });
+    // A checkpoint with a label: the record learns it from the effect, until its line is written.
+    try c.call(.{ .checkpoints = .{ .create = .{ .computer = main, .label = try api.Label.init("first") } } });
+    try c.call(.{ .network = .{ .allow_host = .{ .computer = main, .host = try api.Host.init("pypi.org") } } });
+    // A URL that holds the value: the vault takes it out. A word the runtime drops for want of
+    // memory to do it is its way of saying so.
+    try rt.fromDriver(.{ .observation = .{ .link_requested = .{ .computer = main, .url = try api.Url.init("https://login.example.com/?code=" ++ value), .callback_port = null } } }, &c.sink);
+    if (rt.stats.dropped != 0) return error.OutOfMemory;
+    try testing.expectEqual(@as(u64, 1), rt.stats.redacted);
+    try rt.tick(try ops.awakeNs(), &c.sink);
+    // The start after a clean stop learns the checkpoint under way and its label again.
+    open = false;
+    rt.close(.clean);
+    try rt.open(gpa, ops, .{ .data = "/data", .segment_size_max = 600 });
+    open = true;
+    try c.drive();
+    try testing.expectEqual(@as(u32, 0), rt.recording.labels.count());
+}
+
+test "the runtime: a start, every input that allocates, a stop and a start again, every allocation failed" {
+    try testing.checkAllAllocationFailures(testing.allocator, runtimeLife, .{});
 }
 
 // ---------------------------------------------------------------------------------------------

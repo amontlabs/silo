@@ -37,9 +37,11 @@ zig_engine() {
     echo "zig $ZIG_VERSION is required, found: $version" >&2
     return 1
   fi
-  # In order: the header as C reads it, the build, the source check (which also checks every test
-  # the tree holds runs), every test with the limits of a release and with the tiny ones, then
-  # the simulators of the core, at both limits, and of its loop.
+  # In order: the check of how test steps are counted, the header as C reads it, the build, the
+  # source check (which also checks every test the tree holds runs), every test with the limits
+  # of a release and with the tiny ones, then the simulators of the core, at both limits, and of
+  # its loop.
+  zig_tests_selfcheck || return 1
   (
     cd "$ENGINE" &&
       cc -std=c11 -Wall -Wextra -Werror -fsyntax-only include/silo_client.h &&
@@ -53,28 +55,77 @@ zig_engine() {
   )
 }
 
+# tested_roots: how many modules of engine/build.zig's table run their tests: each a test step.
+tested_roots() {
+  awk '/^const modules = \[_\]Mod\{/ { on = 1; next } on && /^\};/ { on = 0 } on' "$ENGINE/build.zig" |
+    grep '\.name = ' | grep -vc '\.tested = false'
+}
+
+# test_steps LOG: the lines of the build summary of LOG that are test steps, one per step. What
+# a test printed comes before the summary, under a line `run test stderr` that is no step.
+test_steps() {
+  sed -n '/^Build Summary:/,$p' "$1" | grep -E '^[ |+-]*run test( |$)'
+}
+
+# tests_verdict LOG EXPECTED: fails unless the summary of LOG holds EXPECTED test steps and each
+# ran tests (`every-check-runs`): a step that ran tests says how many passed, and a step whose
+# tests were all skipped or that holds none says 0, or no count at all.
+tests_verdict() {
+  local log=$1 expected=$2 steps count empty
+  steps=$(test_steps "$log")
+  count=$(printf '%s' "$steps" | grep -c 'run test')
+  empty=$(printf '%s\n' "$steps" | grep -vE 'run test [1-9][0-9]* pass')
+  if [ "$count" -eq 0 ]; then
+    echo "no test step ran" >&2
+    return 1
+  elif [ "$count" -ne "$expected" ]; then
+    echo "$count test steps ran, $expected modules run their tests" >&2
+    return 1
+  elif [ -n "$empty" ]; then
+    echo "a test step ran no test:" >&2
+    printf '%s\n' "$empty" >&2
+    return 1
+  fi
+  echo "$count test steps, each ran tests; $(grep -oE 'Build Summary: .*' "$log")"
+}
+
+# zig_tests_selfcheck: the verdict on test steps catches what it must (`check-must-catch-a-fault`):
+# it takes a summary whose steps all ran tests, one of which printed to stderr, and refuses one
+# with a step whose tests were all skipped, one with a step that holds none, and one that lacks a
+# step.
+zig_tests_selfcheck() {
+  local log status=0
+  log=$(mktemp "${TMPDIR:-/tmp}/silo-engine-selfcheck.XXXXXX") || return 1
+  summary() {
+    printf 'test\n+- run test stderr\nhello from a test\n\nBuild Summary: 5/5 steps succeeded; 3/3 tests passed\ntest success\n'
+    printf '%s\n' "$@"
+  }
+  summary '+- run test 1 pass (1 total) 455ms MaxRSS:2M' '+- run test 2 pass (2 total) 251ms MaxRSS:2M' >"$log"
+  tests_verdict "$log" 2 >/dev/null 2>&1 || { echo "check.sh: a summary whose every step ran tests was refused" >&2; status=1; }
+  summary '+- run test 1 pass (1 total) 455ms MaxRSS:2M' '+- run test 0 pass, 1 skip (1 total) 251ms MaxRSS:2M' >"$log"
+  tests_verdict "$log" 2 >/dev/null 2>&1 && { echo "check.sh: a step whose tests were all skipped was taken" >&2; status=1; }
+  summary '+- run test 1 pass (1 total) 455ms MaxRSS:2M' '+- run test success 251ms MaxRSS:2M' >"$log"
+  tests_verdict "$log" 2 >/dev/null 2>&1 && { echo "check.sh: a step that holds no test was taken" >&2; status=1; }
+  summary '+- run test 1 pass (1 total) 455ms MaxRSS:2M' >"$log"
+  tests_verdict "$log" 2 >/dev/null 2>&1 && { echo "check.sh: a summary that lacks a step was taken" >&2; status=1; }
+  rm -f "$log"
+  return "$status"
+}
+
 # zig_tests ZIG [OPTION...]: runs every test step of the engine, none from its cache, and fails
-# when one ran no test (`every-check-runs`): a step that ran tests says how many passed, and a
-# step whose tests were all skipped or that holds none says 0, or no count at all.
+# unless each module that runs its tests ran some (`tests_verdict`).
 zig_tests() {
-  local zig=$1 log status steps empty
+  local zig=$1 log status expected
   shift
+  expected=$(tested_roots) || return 1
   log=$(mktemp "${TMPDIR:-/tmp}/silo-engine-tests.XXXXXX") || return 1
   "$zig" build test --summary all -Drerun=true "$@" >"$log" 2>&1
   status=$?
-  steps=$(grep -E 'run test( |$)' "$log")
-  empty=$(printf '%s\n' "$steps" | grep -vE 'run test [1-9][0-9]* pass')
   if [ "$status" -ne 0 ]; then
     tail -n 60 "$log" >&2
-  elif [ -z "$steps" ]; then
-    echo "zig build test $*: no test step ran" >&2
+  elif ! tests_verdict "$log" "$expected" | sed "s/^/zig build test $*: /"; then
+    echo "zig build test $*: the test steps did not all run" >&2
     status=1
-  elif [ -n "$empty" ]; then
-    echo "zig build test $*: a test step ran no test:" >&2
-    printf '%s\n' "$empty" >&2
-    status=1
-  else
-    echo "zig build test $*: $(printf '%s\n' "$steps" | wc -l | tr -d ' ') test steps, each ran tests; $(grep -oE 'Build Summary: .*' "$log")"
   fi
   rm -f "$log"
   return "$status"

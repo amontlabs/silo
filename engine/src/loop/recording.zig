@@ -90,9 +90,14 @@ pub const Recording = struct {
         // `record` whether it was made now or found: an entry that a run before this one made,
         // and stopped before it flushed, reads from the system's cache as if it were durable,
         // and a crash would take it with every line in it.
-        try ops.mkdirPrivate(self.rootZ());
+        const found = if (ops.stat(self.rootZ())) |_| true else |err| switch (err) {
+            error.NotFound => false,
+            error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
+            error.NameTooLong => return error.NameTooLong,
+        };
+        if (!found) try ops.mkdirPrivate(self.rootZ());
         var rbuf: sys.PathBuf = undefined;
-        try ops.flushDir(try dir.sub(&rbuf, "record"));
+        try datadir.flushNewDir(ops, try dir.sub(&rbuf, "record"), self.rootZ(), !found);
         var buf: sys.PathBuf = undefined;
         self.engine_scope = try recorder.Scope.openWithSys(gpa, ops, try sys.pathZ(&buf, "{s}/engine", .{self.rootZ()}), 0);
         self.engine_scope.segment_size_max = self.segment_size_max;

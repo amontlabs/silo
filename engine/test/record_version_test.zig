@@ -221,7 +221,14 @@ test "a segment of format 1 is read without changing a byte" {
     try testing.expectEqual(@as(u64, 1), reports.lines);
     try testing.expect(std.mem.indexOf(u8, out.items, "\"agent_summary\"") != null);
 
-    // The writer opens it to append and finds where it stops, without writing.
+    // The readers wrote nothing.
+    const after = try sys.stat(try segmentPath(dir, &seg_buf));
+    try testing.expectEqual(before.mtime_ns, after.mtime_ns);
+    try testing.expectEqual(before.size, after.size);
+
+    // The writer opens it to append and finds where it stops. Format 1 has no head file, so
+    // every line is past the head: the segment is written again, byte for byte, and flushed
+    // before a head names its lines.
     var scope = try recorder.Scope.open(gpa, dir, fixture_computer);
     try testing.expectEqual(@as(u64, fixture_lines), scope.head().?.seq);
     scope.close();
@@ -229,9 +236,6 @@ test "a segment of format 1 is read without changing a byte" {
     const bytes = try readBack(dir);
     defer gpa.free(bytes);
     try testing.expectEqualSlices(u8, fixture, bytes);
-    const after = try sys.stat(try segmentPath(dir, &seg_buf));
-    try testing.expectEqual(before.mtime_ns, after.mtime_ns);
-    try testing.expectEqual(before.size, after.size);
 }
 
 test "a byte changed in a segment is found" {

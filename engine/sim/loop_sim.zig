@@ -1,23 +1,33 @@
 //! The loop's simulator (`core-and-its-loop-simulated`): what the engine keeps on disk, driven
 //! on a simulated machine (`io.sim_sys`) with no real disk and no real clock, the same by seed.
-//! It runs the real data directory, store, record, recorder, secret vault, core and codec, and
-//! the server's own input path (`loop/inputs.zig`), and stops the machine at every call it makes:
-//! crashes that keep nothing, part, zeros or any part in any order of what was not flushed, and
-//! calls that fail, in whole or in part. After every stop it starts again and checks:
+//! It runs the server's own runtime (`loop/runtime.zig`): the same data directory, store,
+//! record, recorder, secret vault, core and codec, and the same order every input goes through,
+//! only without the sockets. It stops the machine at every call the runtime makes: crashes that
+//! keep nothing, part, zeros or any part in any order of what was not flushed, and calls that
+//! fail, in whole, in part, or dropping what a flush would have made durable. After every stop it
+//! starts again, on the same machine or after a crash, and checks:
 //!
 //! - the data directory, the store and the record open, and the state holds its invariants;
+//! - an input fails only where a fault struck one of the machine's calls;
 //! - every input acknowledged is there, at most the one in flight more, and the state is the one
 //!   those inputs make, byte for byte;
 //! - the engine's record holds every event of the state's ring, and the record of the engine and
 //!   of every computer verifies whole, against the head its writer last wrote;
-//! - no descriptor the stopped process opened stays open.
+//! - no descriptor the stopped process opened stays open;
+//! - no write the process makes holds a secret's value the process was given, in any form a
+//!   vault looks for, even one a later write covers or a later cut takes away.
 //!
-//! The same history is run with two values of each secret: no byte of either, in any form a
-//! vault looks for, is anywhere on the machine, in a file or in a file removed, and the record is
-//! the same byte for byte (`secret-values`): the value changes nothing but its seal's digest.
+//! After a restart the vault is empty until a secret's value is given again (`secret-values`):
+//! text that enters then is kept as it came, even when it holds a value the engine was given
+//! before the restart. The check of writes holds the process to the values it was given since it
+//! started, and a test shows the boundary.
 //!
-//! Each check has a fault planted for it (`Planted`), and a test shows it is caught
-//! (`check-must-catch-a-fault`).
+//! The same history is run with two values of each secret: no byte of either is anywhere on the
+//! machine, and the record is the same byte for byte (`secret-values`): the value changes
+//! nothing but its seal's digest.
+//!
+//! Each check has a fault planted for it (`plants`), and a test shows each caught by its own
+//! check (`check-must-catch-a-fault`).
 //!
 //! ```
 //! loop-sim [first seed] [seeds] [random steps] [sweep stride]
@@ -35,11 +45,8 @@ const input = core.input;
 const sys = io.sys;
 const sim_sys = io.sim_sys;
 const SimSys = sim_sys.SimSys;
-const datadir = loop.datadir;
-const Store = loop.store_mod.Store;
-const Recording = loop.recording.Recording;
-const Vault = loop.secret_vault.Vault;
-const inputs = loop.inputs;
+const Runtime = loop.runtime.Runtime;
+const Answer = loop.runtime.Answer;
 const Allocator = std.mem.Allocator;
 
 pub const Property = enum {
@@ -71,14 +78,51 @@ pub const Violation = struct {
 /// engine.
 pub const Planted = enum {
     none,
+    /// After every stop the layout file says another version: the next start fails.
+    layout_damaged,
+    /// Every positioned write fails, though no fault struck it.
+    write_refused,
+    /// The state each start finds holds a computer and says none was ever made.
+    state_broken,
+    /// No flush of a file or a directory makes anything durable.
+    nothing_flushed,
+    /// After every start an input is applied that the record never hears of.
+    input_not_recorded,
+    /// After every start a byte of a line of the engine's first record segment is changed.
+    record_damaged,
+    /// Every start opens a file it never closes.
+    descriptor_leaked,
     /// The vault is never told a secret's value, so nothing takes it out of what is written.
     vault_not_told,
-    /// The machine's flush returns without making anything durable, as a store that skipped it.
-    flush_skipped,
+    /// A checkpoint's label is made from a digest of the secret's value.
+    label_from_value,
 };
+
+/// The fault planted for each property: every property has one, and each fault is planted for
+/// one property alone.
+pub const plants: std.EnumArray(Property, Planted) = .init(.{
+    .opens_after_every_stop = .layout_damaged,
+    .inputs_fail_only_by_fault = .write_refused,
+    .state_holds_its_invariants = .state_broken,
+    .acknowledged_inputs_survive = .nothing_flushed,
+    .record_catches_up = .input_not_recorded,
+    .record_verifies = .record_damaged,
+    .descriptors_closed = .descriptor_leaked,
+    .secret_never_written = .vault_not_told,
+    .record_independent_of_secret = .label_from_value,
+});
+
+comptime {
+    for (std.enums.values(Planted)) |p| {
+        var uses: usize = 0;
+        for (std.enums.values(Property)) |property| uses += @intFromBool(plants.get(property) == p);
+        if (uses != @intFromBool(p != .none)) @compileError("a planted fault must be planted for one property alone: " ++ @tagName(p));
+    }
+}
 
 pub const Stats = struct {
     runs: u64 = 0,
+    faults_struck: u64 = 0,
     actions: u64 = 0,
     inputs_acked: u64 = 0,
     starts: u64 = 0,
@@ -97,14 +141,21 @@ pub const Stats = struct {
 
 const data_path = "/data";
 
-/// The values a history's secrets hold: two, the second starting inside the first.
+/// The values a history's secrets hold. The first holds bytes JSON escapes, and bytes whose
+/// base64 differs between the standard and the URL-safe alphabet; the second is lowercase
+/// letters and digits, so a name or a host can hold it and reach the vault's check rather than
+/// validation. The second starts inside the first: its first `overlap` bytes end the first.
 pub const Values = struct {
     first: []const u8,
     second: []const u8,
+    overlap: usize,
 };
 
-pub const values_a: Values = .{ .first = "TOPSECRET_ALPHA_9999", .second = "ALPHA_9999_TAILPIECE" };
-pub const values_b: Values = .{ .first = "TOPSECRET_OMEGA_7777", .second = "OMEGA_7777_TAILPIECE" };
+pub const values_a: Values = .{ .first = "TOP\"SECRET\\a+/-_~~~???alpha9", .second = "alpha9tailpiece", .overlap = 6 };
+pub const values_b: Values = .{ .first = "OMEGA\"x\\y+/-_~?~?~?~?~omega77z", .second = "omega77ztailpiecelonger", .overlap = 8 };
+
+/// The name of the secret each value is given to.
+const value_names = [_][]const u8{ "github", "npm" };
 
 pub const Options = struct {
     seed: u64,
@@ -114,74 +165,6 @@ pub const Options = struct {
     save_every: u32 = 3,
     /// Segments small enough that every history rotates them.
     segment_size_max: u64 = 1024,
-};
-
-// ---------------------------------------------------------------------------------------------
-// The process: what the engine holds open between a start and a stop
-// ---------------------------------------------------------------------------------------------
-
-const Process = struct {
-    gpa: Allocator,
-    dir: datadir.DataDir,
-    seal_key: [32]u8,
-    store: Store,
-    vault: Vault,
-    recording: Recording,
-    outputs: *core.Outputs,
-    scratch: *api.Request,
-    body: *[api.body_size_max]u8,
-    sealed: *[api.body_size_max]u8,
-    awake_base: u64,
-    awake_at_start: u64,
-
-    /// Starts as `loop.Engine.start` does, without its sockets.
-    fn start(gpa: Allocator, ops: *const sys.Sys, opts: *const Options) !*Process {
-        const p = try gpa.create(Process);
-        errdefer gpa.destroy(p);
-        p.gpa = gpa;
-        p.dir = try datadir.openWithSys(ops, data_path);
-        errdefer p.dir.release();
-        p.seal_key = try datadir.loadSealKey(&p.dir);
-        p.store = try Store.open(gpa, &p.dir, opts.save_every);
-        errdefer p.store.deinit();
-        p.vault = try Vault.init(gpa);
-        errdefer p.vault.deinit();
-        p.recording = try Recording.openWithOptions(gpa, &p.dir, &p.vault, @backingInt(p.store.state.history), .{ .segment_size_max = opts.segment_size_max });
-        errdefer p.recording.close();
-        try p.recording.catchUp(p.store.state, p.store.last_wall_ns);
-        p.awake_base = p.store.state.awake_ns;
-        p.awake_at_start = try ops.awakeNs();
-        p.outputs = try gpa.create(core.Outputs);
-        errdefer gpa.destroy(p.outputs);
-        p.scratch = try gpa.create(api.Request);
-        errdefer gpa.destroy(p.scratch);
-        p.body = try gpa.create([api.body_size_max]u8);
-        errdefer gpa.destroy(p.body);
-        p.sealed = try gpa.create([api.body_size_max]u8);
-        return p;
-    }
-
-    /// Stops as `loop.Engine.deinit` does: a clean stop saves, and a failed save loses nothing,
-    /// for the log replays it.
-    fn stop(p: *Process, clean: bool) void {
-        if (clean) p.store.saveNow() catch |err| switch (err) {
-            error.WriteFailed => {},
-        };
-        const gpa = p.gpa;
-        gpa.destroy(p.sealed);
-        gpa.destroy(p.body);
-        gpa.destroy(p.scratch);
-        gpa.destroy(p.outputs);
-        p.recording.close();
-        p.vault.deinit();
-        p.store.deinit();
-        p.dir.release();
-        gpa.destroy(p);
-    }
-
-    fn state(p: *const Process) *core.State {
-        return p.store.state;
-    }
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -216,27 +199,45 @@ pub const World = struct {
     /// The machine as the process is given it: the simulated one, or a lying one for a plant.
     ops: sys.Sys,
     lying: sys.Sys.VTable,
-    proc: ?*Process = null,
+    proc: ?*Runtime = null,
     rng: std.Random.DefaultPrng,
     stats: Stats = .{},
     violation: ?Violation = null,
     step: u64 = 0,
+    /// Calls the harness made through the machine while it checked what the process left, not
+    /// the process's own.
+    harness_calls: u64 = 0,
+    /// A call's body, before the runtime seals it.
+    body: *[api.body_size_max]u8,
 
     /// The history the caller and the model follow, and the state's digest after each input of
     /// it: `digests.items[n]` after input `n`.
     history: ?api.HistoryId = null,
     digests: std.ArrayList([32]u8) = .empty,
-    /// The last input whose caller was answered.
+    /// The last input whose caller was answered, or whose events and effects left.
     acked: u64 = 0,
     /// The inputs the process applied in memory, acknowledged or not.
     applied: u64 = 0,
+    /// The answer to the call in flight.
+    answered: ?Answer = null,
+    /// The value the `secrets.add` in flight carries, an index into `value_names`, and whether
+    /// its secret existed before the call: a call that does not add it gives no value.
+    adding: ?usize = null,
+    existed: bool = false,
+    /// Which values the running process was given, by `value_names`: a write holding one while
+    /// its secret exists is a leak. A stop empties the vault, and this with it.
+    given: [value_names.len]bool = @splat(false),
+    /// Every form of each value the vault looks for.
+    forms: [value_names.len][]const []u8,
 
     session: ?u64 = null,
     next_number: u64 = 1,
     /// The checkpoints the driver made, by number: its catalog on disk, kept across restarts.
     made: std.AutoHashMapUnmanaged(u64, void) = .empty,
 
-    pub fn init(gpa: Allocator, machine: *SimSys, opts: Options) World {
+    /// A world on `machine`. It sees the machine's writes once `watch` is called on it, in the
+    /// place it stays.
+    pub fn init(gpa: Allocator, machine: *SimSys, opts: Options) !World {
         var w: World = .{
             .gpa = gpa,
             .machine = machine,
@@ -244,31 +245,47 @@ pub const World = struct {
             .ops = machine.ops(),
             .lying = undefined,
             .rng = .init(opts.seed ^ 0x5eed_10_0b),
+            .body = try gpa.create([api.body_size_max]u8),
+            .forms = undefined,
         };
+        errdefer gpa.destroy(w.body);
+        w.forms[0] = try forms(gpa, opts.values.first);
+        errdefer freeForms(gpa, w.forms[0]);
+        w.forms[1] = try forms(gpa, opts.values.second);
         w.lying = w.ops.vtable.*;
+        switch (opts.planted) {
+            .nothing_flushed => {
+                w.lying.flush = noFlush;
+                w.lying.flushDir = noFlushDir;
+            },
+            .write_refused => w.lying.pwriteAll = refusedWrite,
+            .none, .layout_damaged, .state_broken, .input_not_recorded, .record_damaged, .descriptor_leaked, .vault_not_told, .label_from_value => {},
+        }
         return w;
     }
 
-    pub fn deinit(w: *World) void {
-        if (w.proc) |p| p.stop(false);
-        w.proc = null;
-        w.digests.deinit(w.gpa);
-        w.made.deinit(w.gpa);
+    /// Gives the process the machine, lying as the plant says, and shows the world every write
+    /// the machine is asked for. The world must stay in place.
+    pub fn watch(w: *World) void {
+        w.ops = .{ .ctx = w.machine, .vtable = &w.lying };
+        w.machine.write_hook = .{ .ctx = w, .see = seeWrite };
     }
 
-    /// The machine the process is given.
-    fn machineOps(w: *World) *const sys.Sys {
-        switch (w.opts.planted) {
-            .flush_skipped => {
-                w.lying.flush = noFlush;
-                w.ops = .{ .ctx = w.machine, .vtable = &w.lying };
-            },
-            .none, .vault_not_told => {},
-        }
-        return &w.ops;
+    pub fn deinit(w: *World) void {
+        if (w.proc) |p| w.closeProcess(p, .crash);
+        w.proc = null;
+        w.machine.write_hook = null;
+        w.digests.deinit(w.gpa);
+        w.made.deinit(w.gpa);
+        for (w.forms) |f| freeForms(w.gpa, f);
+        w.gpa.destroy(w.body);
     }
 
     fn noFlush(_: *anyopaque, _: sys.Fd) sys.WriteError!void {}
+    fn noFlushDir(_: *anyopaque, _: [:0]const u8) sys.WriteError!void {}
+    fn refusedWrite(_: *anyopaque, _: sys.Fd, _: []const u8, _: u64) sys.WriteError!void {
+        return error.WriteFailed;
+    }
 
     fn fail(w: *World, property: Property, comptime fmt: []const u8, args: anytype) void {
         if (w.violation != null) return;
@@ -278,14 +295,49 @@ pub const World = struct {
         w.violation = v;
     }
 
+    /// Every write the process asks the machine for: none may hold a value it was given, while
+    /// the secret it was given for exists.
+    fn seeWrite(ctx: *anyopaque, bytes: []const u8) void {
+        const w: *World = @ptrCast(@alignCast(ctx));
+        const p = w.proc orelse return;
+        for (value_names, w.given, w.forms) |name, given, value_forms| {
+            if (!given or secretNamed(p.state(), name) == null) continue;
+            w.stats.bytes_scanned += bytes.len;
+            for (value_forms) |form| {
+                if (std.mem.indexOf(u8, bytes, form) != null) {
+                    w.fail(.secret_never_written, "a write holds a form of the value of {s}: {s}", .{ name, form });
+                }
+            }
+        }
+    }
+
     // -----------------------------------------------------------------------------------------
     // Starting and stopping
     // -----------------------------------------------------------------------------------------
 
+    fn openProcess(w: *World) !*Runtime {
+        const p = try w.gpa.create(Runtime);
+        errdefer w.gpa.destroy(p);
+        try p.open(w.gpa, &w.ops, .{ .data = data_path, .save_every = w.opts.save_every, .segment_size_max = w.opts.segment_size_max });
+        return p;
+    }
+
+    fn closeProcess(w: *World, p: *Runtime, how: enum { clean, crash }) void {
+        w.stats.saves += p.stats.saves;
+        w.stats.secrets_redacted += p.stats.redacted;
+        switch (how) {
+            .clean => p.close(.clean),
+            .crash => p.close(.crash),
+        }
+        w.gpa.destroy(p);
+        // The vault is wiped with the process.
+        w.given = @splat(false);
+    }
+
     /// Starts the process, after a stop or for the first time, and checks what it found. A
     /// start a fault stops is stopped as any other, and tried again; one that fails with no
     /// fault left is a violation.
-    fn ensureStarted(w: *World) Failed!*Process {
+    fn ensureStarted(w: *World) Failed!*Runtime {
         var tries: usize = 0;
         while (w.proc == null) : (tries += 1) {
             if (tries == 4) {
@@ -293,7 +345,7 @@ pub const World = struct {
                 return error.Stopped;
             }
             w.machine.struck = false;
-            const p = Process.start(w.gpa, w.machineOps(), &w.opts) catch |err| {
+            const p = w.openProcess() catch |err| {
                 if (!w.machine.struck) {
                     w.fail(.opens_after_every_stop, "the start failed with {t}, and no fault struck", .{err});
                     return error.Stopped;
@@ -304,6 +356,7 @@ pub const World = struct {
             };
             w.proc = p;
             w.stats.starts += 1;
+            w.plantAfterStart(p);
             w.checkStart(p);
         }
         return w.proc.?;
@@ -312,7 +365,7 @@ pub const World = struct {
     /// The process stopped by a fault: what it held is closed, the machine starts again if it
     /// crashed, and nothing the process opened stays open.
     fn afterStop(w: *World) void {
-        if (w.proc) |p| p.stop(false);
+        if (w.proc) |p| w.closeProcess(p, .crash);
         w.proc = null;
         if (w.machine.crashed) {
             w.stats.crashes += 1;
@@ -322,6 +375,7 @@ pub const World = struct {
         }
         if (w.machine.openFds() != 0) w.fail(.descriptors_closed, "{d} descriptors open after the process stopped", .{w.machine.openFds()});
         w.applied = w.acked;
+        w.plantAfterStop();
     }
 
     /// Stops the machine between two calls, as `how` says.
@@ -341,13 +395,14 @@ pub const World = struct {
     }
 
     fn releaseFault(w: *World, held: Held) void {
+        w.harness_calls += w.machine.calls - held.calls;
         var f = held.fault orelse return;
         f.at += if (f.op) |op| w.machine.op_calls.get(op) - held.op_calls.get(op) else w.machine.calls - held.calls;
         w.machine.fault = f;
     }
 
     /// What every start must find.
-    fn checkStart(w: *World, p: *Process) void {
+    fn checkStart(w: *World, p: *Runtime) void {
         const held = w.holdFault();
         defer w.releaseFault(held);
         const st = p.state();
@@ -389,7 +444,15 @@ pub const World = struct {
         w.next_number = 1;
     }
 
-    fn verifyRecord(w: *World, p: *Process) void {
+    /// The model learns the state an input made: input `st.last_input`.
+    fn learn(w: *World, st: *const core.State) void {
+        w.applied = st.last_input;
+        w.digests.shrinkRetainingCapacity(@min(w.digests.items.len, st.last_input));
+        while (w.digests.items.len < st.last_input) w.digests.append(w.gpa, @splat(0)) catch @panic("out of memory");
+        w.digests.append(w.gpa, api.digest(core.State, st)) catch @panic("out of memory");
+    }
+
+    fn verifyRecord(w: *World, p: *Runtime) void {
         const scopes = 1 + p.recording.computers.count();
         var i: usize = 0;
         while (i < scopes) : (i += 1) {
@@ -408,104 +471,147 @@ pub const World = struct {
     }
 
     // -----------------------------------------------------------------------------------------
+    // Plants
+    // -----------------------------------------------------------------------------------------
+
+    fn plantAfterStop(w: *World) void {
+        switch (w.opts.planted) {
+            .layout_damaged => w.machine.writeDurable(data_path ++ "/LAYOUT", "silo-data 9\n"),
+            .none, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .descriptor_leaked, .vault_not_told, .label_from_value => {},
+        }
+    }
+
+    fn plantAfterStart(w: *World, p: *Runtime) void {
+        const held = w.holdFault();
+        defer w.releaseFault(held);
+        const st = p.state();
+        switch (w.opts.planted) {
+            .state_broken => if (st.computers.len > 0) {
+                st.next.computer = 1;
+            },
+            .input_not_recorded => {
+                const raw: input.Raw = .{ .frame = .{ .origin = .host, .header = header(.register, 0, 0, ""), .sealed = "" } };
+                const in = input.validate(&raw) catch @panic("a register does not validate");
+                core.apply(st, &in, p.outputs) catch @panic("a register is not applied");
+                if (w.history) |h| if (h == st.history) w.learn(st);
+            },
+            .record_damaged => {
+                var buf: sys.PathBuf = undefined;
+                const path = sys.pathZ(&buf, "{s}/engine/000001.silorec", .{p.recording.rootZ()}) catch @panic("a path too long");
+                const bytes = w.machine.contents(path) orelse return;
+                // A byte of the first line, past its frame's header.
+                const at = recorder.segment.header_size + recorder.segment.frame_header_size + 8;
+                if (bytes.len <= at) return;
+                const changed = w.gpa.dupe(u8, bytes) catch @panic("out of memory");
+                defer w.gpa.free(changed);
+                changed[at] ^= 0x01;
+                w.machine.writeDurable(path, changed);
+            },
+            .descriptor_leaked => _ = w.ops.open(data_path ++ "/LAYOUT", .read) catch return,
+            .none, .layout_damaged, .write_refused, .nothing_flushed, .vault_not_told, .label_from_value => {},
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
     // Inputs
     // -----------------------------------------------------------------------------------------
 
-    /// Applies one input as `loop.Engine.applyInput` and `publish` do, and acknowledges it.
-    fn applyInput(w: *World, p: *Process, in: *const input.Input, secret_value: ?[]const u8) !void {
-        const st = p.state();
-        try core.apply(st, in, p.outputs);
-        if (!p.outputs.changed) return;
-        w.applied = st.last_input;
-        w.digests.shrinkRetainingCapacity(@min(w.digests.items.len, st.last_input));
-        while (w.digests.items.len < st.last_input) try w.digests.append(w.gpa, @splat(0));
-        try w.digests.append(w.gpa, api.digest(core.State, st));
-        const wall_ns = try p.store.append(&in.body);
-        try inputs.followAndRecord(st, &p.vault, &p.recording, p.outputs.events, secret_value, wall_ns);
-        switch (w.opts.planted) {
-            // The vault forgets every value the input gave it.
-            .vault_not_told => for (st.secrets.constSlice()) |*s| p.vault.remove(s.id),
-            .none, .flush_skipped => {},
+    /// What the runtime hands out, as the server's sockets and driver take it: the model learns
+    /// the state each input made, and what was acknowledged.
+    const Sink = struct {
+        w: *World,
+
+        pub fn applied(s: Sink, st: *const core.State) void {
+            const w = s.w;
+            w.learn(st);
+            // From the moment the core took a secret, its value is the process's to keep out
+            // of every write.
+            if (w.adding) |i| if (!w.existed and secretNamed(st, value_names[i]) != null) {
+                w.given[i] = true;
+            };
         }
-        w.acked = st.last_input;
-        w.stats.inputs_acked += 1;
-        try inputs.noteEffects(&p.recording, p.outputs);
-        const saves = p.store.save;
-        try p.store.saveIfDue();
-        w.stats.saves += p.store.save - saves;
+
+        pub fn answer(s: Sink, a: Answer) void {
+            const w = s.w;
+            w.answered = a;
+            switch (a) {
+                .refused => w.stats.calls_refused += 1,
+                .registered => {},
+                .reply => |reply| switch (reply) {
+                    .refused => w.stats.calls_refused += 1,
+                    // A repeat answered with its first reply gives the value again.
+                    .accepted => |acc| switch (acc) {
+                        .secret => if (w.adding) |i| {
+                            w.given[i] = true;
+                        },
+                        .unchanged, .op, .computer, .attachment, .checkpoint, .link, .link_callback, .link_denied, .port => {},
+                    },
+                },
+            }
+            w.acknowledge();
+        }
+
+        pub fn publish(s: Sink, _: *const core.Outputs) void {
+            s.w.acknowledge();
+        }
+    };
+
+    /// The input applied last left the engine.
+    fn acknowledge(w: *World) void {
+        const p = w.proc.?;
+        switch (w.opts.planted) {
+            // The vault forgets every value an input gave it.
+            .vault_not_told => for (p.state().secrets.constSlice()) |*s| p.vault.remove(s.id),
+            .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .descriptor_leaked, .label_from_value => {},
+        }
+        if (w.acked < p.state().last_input) w.stats.inputs_acked += 1;
+        w.acked = p.state().last_input;
     }
 
     fn header(kind: api.Kind, session: u64, number: u64, body: []const u8) api.Header {
         return .{ .version = api.version, .kind = kind, .body_size = @intCast(body.len), .body_crc = api.crc32c(body), .session = session, .number = number };
     }
 
-    fn register(w: *World, p: *Process) !void {
-        const raw: input.Raw = .{ .frame = .{ .origin = .host, .header = header(.register, 0, 0, ""), .sealed = "" } };
-        const in = try input.validate(&raw);
-        try w.applyInput(p, &in, null);
-        switch (p.outputs.answer.?) {
+    fn register(w: *World, p: *Runtime) !void {
+        w.answered = null;
+        try p.call(.host, header(.register, 0, 0, ""), "", Sink{ .w = w });
+        switch (w.answered orelse return error.NotAnswered) {
             .registered => |id| {
                 w.session = @backingInt(id);
                 w.next_number = 1;
             },
-            .reply => return error.NotRegistered,
+            .reply, .refused => return error.NotRegistered,
         }
     }
 
-    /// Sends a call as the server takes it from the socket: sealed, guarded, validated.
-    fn call(w: *World, p: *Process, c: api.MutationCall) !void {
+    /// Sends a call as a client sends it on the socket: encoded, then sealed, guarded, validated
+    /// and applied by the runtime.
+    fn call(w: *World, p: *Runtime, c: api.MutationCall) !void {
         if (w.session == null) try w.register(p);
         const session = w.session.?;
         const request: api.Request = .{ .history = p.state().history, .call = c };
-        const body = try api.encodeToBuffer(api.Request, &request, p.body);
-        const head = header(.request, session, w.next_number, body);
-        defer std.crypto.secureZero(u8, p.body);
-        defer std.crypto.secureZero(u8, p.sealed);
-        const sealed = switch (inputs.seal(&p.seal_key, .host, head, body, p.sealed, p.scratch)) {
-            .refused => {
-                w.stats.calls_refused += 1;
-                return;
+        defer std.crypto.secureZero(u8, w.body);
+        const body = try api.encodeToBuffer(api.Request, &request, w.body);
+        w.answered = null;
+        w.adding = switch (c) {
+            .secrets => |sc| switch (sc) {
+                .add => |*a| valueIndex(w.opts.values, a.value.slice()),
+                .attach, .detach, .delete => null,
             },
-            .ok => |s| s,
+            .computers, .network, .checkpoints, .links, .ports => null,
         };
-        const raw: input.Raw = .{ .frame = sealed.frame };
-        const in = input.validate(&raw) catch {
-            w.stats.calls_refused += 1;
-            return;
-        };
-        if (inputs.labelRefused(p.state(), &p.vault, &in, sealed.frame.sealed)) {
-            w.stats.calls_refused += 1;
-            return;
-        }
-        try w.applyInput(p, &in, sealed.secret_value);
-        switch (p.outputs.answer.?) {
-            .reply => |reply| {
-                try inputs.keepRepeatedValue(p.state(), &p.vault, reply, sealed.secret_value);
-                switch (reply) {
-                    .accepted => {},
-                    .refused => w.stats.calls_refused += 1,
-                }
-                // The core took the number: the next call has the next one.
-                w.next_number += 1;
-            },
+        defer w.adding = null;
+        w.existed = if (w.adding) |i| secretNamed(p.state(), value_names[i]) != null else false;
+        try p.call(.host, header(.request, session, w.next_number, body), body, Sink{ .w = w });
+        switch (w.answered orelse return error.NotAnswered) {
+            .refused => {},
+            // The core took the number: the next call has the next one.
+            .reply => w.next_number += 1,
             .registered => return error.NotAReply,
         }
     }
 
-    /// A driver's word, as `loop.Engine.fromDriver` takes it.
-    fn fromDriver(w: *World, p: *Process, raw_in: input.Raw) !void {
-        var raw = raw_in;
-        const before = raw;
-        switch (inputs.redactObservation(w.gpa, &p.vault, &raw)) {
-            .keep => {},
-            .drop => return,
-        }
-        if (!std.meta.eql(before, raw)) w.stats.secrets_redacted += 1;
-        const in = input.validate(&raw) catch return;
-        try w.applyInput(p, &in, null);
-    }
-
-    fn drive(w: *World, p: *Process, fail_percent: u8) !void {
+    fn drive(w: *World, p: *Runtime, fail_percent: u8) !void {
         // Every effect under way, as the engine hands them out after a start.
         var rows: std.ArrayList(core.EffectRow) = .empty;
         defer rows.deinit(w.gpa);
@@ -514,39 +620,31 @@ pub const World = struct {
         for (rows.items) |*row| {
             const outcome: core.effects.DriverOutcome = switch (row.effect) {
                 // A secret whose value the engine does not hold cannot be handed out.
-                .attach_secret => |e| if (!p.vault.has(e.secret)) .{ .failed = .failed } else w.chosen(r, fail_percent),
+                .attach_secret => |e| if (!p.vault.has(e.secret)) .{ .failed = .failed } else chosen(r, fail_percent),
                 .create_checkpoint => |e| blk: {
-                    const o = w.chosen(r, fail_percent);
+                    const o = chosen(r, fail_percent);
                     switch (o) {
                         .ok => try w.made.put(w.gpa, @backingInt(e.checkpoint), {}),
                         .failed => {},
                     }
                     break :blk o;
                 },
-                .restore_checkpoint => |e| if (w.made.contains(@backingInt(e.checkpoint))) w.chosen(r, fail_percent) else .{ .failed = .unknown_checkpoint },
-                .fork_computer => |e| if (w.made.contains(@backingInt(e.checkpoint))) w.chosen(r, fail_percent) else .{ .failed = .unknown_checkpoint },
-                .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer => w.chosen(r, fail_percent),
-                .update_network_mode, .allow_host, .revoke_host, .detach_secret, .delete_secret => w.chosen(r, fail_percent),
-                .open_link, .open_link_and_callback, .open_port, .close_port => w.chosen(r, fail_percent),
+                .restore_checkpoint => |e| if (w.made.contains(@backingInt(e.checkpoint))) chosen(r, fail_percent) else .{ .failed = .unknown_checkpoint },
+                .fork_computer => |e| if (w.made.contains(@backingInt(e.checkpoint))) chosen(r, fail_percent) else .{ .failed = .unknown_checkpoint },
+                .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer => chosen(r, fail_percent),
+                .update_network_mode, .allow_host, .revoke_host, .detach_secret, .delete_secret => chosen(r, fail_percent),
+                .open_link, .open_link_and_callback, .open_port, .close_port => chosen(r, fail_percent),
             };
-            try w.fromDriver(p, .{ .driver = .{ .effect = row.id, .op = row.op, .outcome = outcome } });
+            try p.fromDriver(.{ .driver = .{ .effect = row.id, .op = row.op, .outcome = outcome } }, Sink{ .w = w });
         }
     }
 
-    fn chosen(_: *World, r: std.Random, fail_percent: u8) core.effects.DriverOutcome {
+    fn chosen(r: std.Random, fail_percent: u8) core.effects.DriverOutcome {
         if (fail_percent == 0 or r.uintLessThan(u8, 100) >= fail_percent) return .ok;
         return .{ .failed = .failed };
     }
 
-    fn tick(w: *World, p: *Process, ns: u64) !void {
-        w.machine.advance(ns);
-        const now = try w.ops.awakeNs();
-        const raw: input.Raw = .{ .clock = .{ .awake_ns = p.awake_base +| (now -| p.awake_at_start) } };
-        const in = input.validate(&raw) catch return;
-        try w.applyInput(p, &in, null);
-    }
-
-    fn act(w: *World, p: *Process, action: Action) !void {
+    fn act(w: *World, p: *Runtime, action: Action) !void {
         switch (action) {
             .register => try w.register(p),
             .call => |f| if (f(w)) |c| try w.call(p, c),
@@ -554,14 +652,17 @@ pub const World = struct {
             .link_requested => {
                 const main_id = computerNamed(p.state(), "main") orelse return;
                 var url_buf: [1024]u8 = undefined;
-                const url = linkUrl(&url_buf, w.opts.values) catch return;
-                try w.fromDriver(p, .{ .observation = .{ .link_requested = .{ .computer = main_id, .url = try api.Url.init(url), .callback_port = null } } });
+                const url = linkUrl(w, &url_buf) catch return;
+                try p.fromDriver(.{ .observation = .{ .link_requested = .{ .computer = main_id, .url = try api.Url.init(url), .callback_port = null } } }, Sink{ .w = w });
             },
             .port_finished => for (p.state().ports.constSlice()) |*port| {
-                try w.fromDriver(p, .{ .observation = .{ .port_finished = .{ .port = port.id } } });
+                try p.fromDriver(.{ .observation = .{ .port_finished = .{ .port = port.id } } }, Sink{ .w = w });
                 break;
             },
-            .tick => |ns| try w.tick(p, ns),
+            .tick => |ns| {
+                w.machine.advance(ns);
+                try p.tick(try w.ops.awakeNs(), Sink{ .w = w });
+            },
             .wall => |ns| {
                 w.machine.setWall(ns);
                 w.stats.wall_jumps += 1;
@@ -593,6 +694,7 @@ pub const World = struct {
                 w.afterStop();
                 continue;
             };
+            if (w.violation != null) return error.Stopped;
             return;
         }
         w.fail(.opens_after_every_stop, "an action failed {d} times", .{tries});
@@ -616,12 +718,13 @@ pub const World = struct {
     /// starts again if it crashed.
     fn stopClean(w: *World) void {
         const p = w.proc orelse return;
-        p.stop(true);
+        w.closeProcess(p, .clean);
         w.proc = null;
         if (w.machine.crashed) {
             w.stats.crashes += 1;
             w.machine.restart();
         }
+        w.plantAfterStop();
     }
 };
 
@@ -639,11 +742,37 @@ fn secretNamed(st: *const core.State, name: []const u8) ?api.SecretId {
     return null;
 }
 
-/// A URL that holds both values: as they are, in base64, JSON-escaped, and overlapping.
-fn linkUrl(buf: []u8, values: Values) error{NoSpaceLeft}![]const u8 {
-    var b64: [64]u8 = undefined;
-    const encoded = std.base64.url_safe_no_pad.Encoder.encode(&b64, values.first);
-    return std.fmt.bufPrint(buf, "https://login.example.com/cb?code={s}&t={s}&both={s}{s}", .{ values.first, encoded, values.first[0..10], values.second });
+fn valueIndex(values: Values, value: []const u8) ?usize {
+    if (std.mem.eql(u8, value, values.first)) return 0;
+    if (std.mem.eql(u8, value, values.second)) return 1;
+    return null;
+}
+
+/// The value of secret `i` of `value_names` while it is a secret: while the state holds it. Text
+/// the caller or a program sends holds a value only then: before, or after it is deleted, a
+/// value is text like any other, and would make the record differ by the value.
+fn secretValue(w: *World, i: usize) ?[]const u8 {
+    _ = secretNamed(w.proc.?.state(), value_names[i]) orelse return null;
+    return if (i == 0) w.opts.values.first else w.opts.values.second;
+}
+
+/// A URL that holds the values of the secrets the state holds: as they are, in base64 of both
+/// alphabets, JSON-escaped, and the second starting inside the first.
+fn linkUrl(w: *World, buf: []u8) error{NoSpaceLeft}![]const u8 {
+    const values = w.opts.values;
+    var out: std.Io.Writer = .fixed(buf);
+    out.writeAll("https://login.example.com/cb?x=1") catch return error.NoSpaceLeft;
+    if (secretValue(w, 0)) |first| {
+        var std_buf: [64]u8 = undefined;
+        var url_buf: [64]u8 = undefined;
+        out.print("&code={s}&s={s}&t={s}&j=", .{ first, std.base64.standard.Encoder.encode(&std_buf, first), std.base64.url_safe_no_pad.Encoder.encode(&url_buf, first) }) catch return error.NoSpaceLeft;
+        std.json.Stringify.encodeJsonStringChars(first, .{}, &out) catch return error.NoSpaceLeft;
+    }
+    if (secretValue(w, 1)) |second| {
+        out.print("&n={s}", .{second}) catch return error.NoSpaceLeft;
+        if (secretValue(w, 0) != null) out.print("&both={s}{s}", .{ values.first, second[values.overlap..] }) catch return error.NoSpaceLeft;
+    }
+    return out.buffered();
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -661,16 +790,16 @@ const script = struct {
     fn addFirst(w: *World) ?api.MutationCall {
         var hosts: api.SecretHosts = .{};
         hosts.append(text(api.Host, "api.github.com")) catch return null;
-        return .{ .secrets = .{ .add = .{ .name = text(api.SecretName, "github"), .allowed_hosts = hosts, .value = text(api.SecretValue, w.opts.values.first) } } };
+        return .{ .secrets = .{ .add = .{ .name = text(api.SecretName, value_names[0]), .allowed_hosts = hosts, .value = text(api.SecretValue, w.opts.values.first) } } };
     }
     fn addSecond(w: *World) ?api.MutationCall {
         var hosts: api.SecretHosts = .{};
         hosts.append(text(api.Host, "registry.npmjs.org")) catch return null;
-        return .{ .secrets = .{ .add = .{ .name = text(api.SecretName, "npm"), .allowed_hosts = hosts, .value = text(api.SecretValue, w.opts.values.second) } } };
+        return .{ .secrets = .{ .add = .{ .name = text(api.SecretName, value_names[1]), .allowed_hosts = hosts, .value = text(api.SecretValue, w.opts.values.second) } } };
     }
     fn attachFirst(w: *World) ?api.MutationCall {
         const st = w.proc.?.state();
-        return .{ .secrets = .{ .attach = .{ .secret = secretNamed(st, "github") orelse return null, .computer = computerNamed(st, "main") orelse return null, .env_var = text(api.EnvVar, "GITHUB_TOKEN") } } };
+        return .{ .secrets = .{ .attach = .{ .secret = secretNamed(st, value_names[0]) orelse return null, .computer = computerNamed(st, "main") orelse return null, .env_var = text(api.EnvVar, "GITHUB_TOKEN") } } };
     }
     fn allowHost(w: *World) ?api.MutationCall {
         return .{ .network = .{ .allow_host = .{ .computer = computerNamed(w.proc.?.state(), "main") orelse return null, .host = text(api.Host, "pypi.org") } } };
@@ -679,6 +808,17 @@ const script = struct {
         return .{ .checkpoints = .{ .create = .{ .computer = computerNamed(w.proc.?.state(), "main") orelse return null, .label = if (label) |l| text(api.Label, l) else null } } };
     }
     fn checkpointFirst(w: *World) ?api.MutationCall {
+        switch (w.opts.planted) {
+            // A label made from a digest of the value: no form of the value, and yet not the
+            // same whatever the value is.
+            .label_from_value => {
+                var digest: [32]u8 = undefined;
+                std.crypto.hash.sha2.Sha256.hash(w.opts.values.first, &digest, .{});
+                const hex = std.fmt.bytesToHex(digest[0..8].*, .lower);
+                return checkpoint(w, &hex);
+            },
+            .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .descriptor_leaked, .vault_not_told => {},
+        }
         return checkpoint(w, "first");
     }
     fn checkpointSecond(w: *World) ?api.MutationCall {
@@ -690,7 +830,7 @@ const script = struct {
     /// A label that holds a secret's value: refused before the core sees it.
     fn checkpointSecretLabel(w: *World) ?api.MutationCall {
         var buf: [63]u8 = undefined;
-        const label = std.fmt.bufPrint(&buf, "before {s}", .{w.opts.values.first}) catch return null;
+        const label = std.fmt.bufPrint(&buf, "before {s}", .{secretValue(w, 0) orelse return null}) catch return null;
         return checkpoint(w, label);
     }
     /// The oldest checkpoint the driver made of main.
@@ -710,6 +850,10 @@ const script = struct {
     fn forkSecond(w: *World) ?api.MutationCall {
         return .{ .checkpoints = .{ .fork = .{ .computer = computerNamed(w.proc.?.state(), "main") orelse return null, .checkpoint = madeCheckpoint(w, 1) orelse return null, .name = text(api.ComputerName, "fork") } } };
     }
+    /// A fork named with a secret's value: a valid name, refused by the vault's check.
+    fn forkSecretName(w: *World) ?api.MutationCall {
+        return .{ .checkpoints = .{ .fork = .{ .computer = computerNamed(w.proc.?.state(), "main") orelse return null, .checkpoint = madeCheckpoint(w, 0) orelse return null, .name = api.ComputerName.init(secretValue(w, 1) orelse return null) catch return null } } };
+    }
     fn openPort(w: *World) ?api.MutationCall {
         return .{ .ports = .{ .open = .{ .computer = computerNamed(w.proc.?.state(), "main") orelse return null, .guest_port = 8080, .kind = .forward } } };
     }
@@ -723,30 +867,42 @@ const script = struct {
         for (st.links.constSlice()) |*link| return .{ .links = .{ .approve = .{ .link = link.id } } };
         return null;
     }
-    /// A computer named with a secret's value: validation refuses the name.
+    /// A computer named with a secret's value: a valid name, refused by the vault's check.
     fn setupSecretName(w: *World) ?api.MutationCall {
-        return .{ .computers = .{ .setup = .{ .name = api.ComputerName.init(w.opts.values.first) catch return null, .network_mode = .closed } } };
+        return .{ .computers = .{ .setup = .{ .name = api.ComputerName.init(secretValue(w, 1) orelse return null) catch return null, .network_mode = .closed } } };
     }
-    /// A host that holds a secret's value: validation refuses the host.
+    /// A host that holds a secret's value: a valid host, refused by the vault's check.
     fn allowSecretHost(w: *World) ?api.MutationCall {
         var buf: [253]u8 = undefined;
-        const host = std.fmt.bufPrint(&buf, "{s}.example.com", .{w.opts.values.second}) catch return null;
+        const host = std.fmt.bufPrint(&buf, "{s}.example.com", .{secretValue(w, 1) orelse return null}) catch return null;
         return .{ .network = .{ .allow_host = .{ .computer = computerNamed(w.proc.?.state(), "main") orelse return null, .host = api.Host.init(host) catch return null } } };
+    }
+    /// A host to revoke that holds a secret's value: refused by the vault's check.
+    fn revokeSecretHost(w: *World) ?api.MutationCall {
+        var buf: [253]u8 = undefined;
+        const host = std.fmt.bufPrint(&buf, "{s}.example.com", .{secretValue(w, 1) orelse return null}) catch return null;
+        return .{ .network = .{ .revoke_host = .{ .computer = computerNamed(w.proc.?.state(), "main") orelse return null, .host = api.Host.init(host) catch return null } } };
     }
     /// A secret whose hosts hold its own value: refused before the core sees it.
     fn addSecretInHost(w: *World) ?api.MutationCall {
         var hosts: api.SecretHosts = .{};
         var buf: [253]u8 = undefined;
-        const host = std.fmt.bufPrint(&buf, "{s}.example.com", .{w.opts.values.first}) catch return null;
+        const host = std.fmt.bufPrint(&buf, "{s}.example.com", .{w.opts.values.second}) catch return null;
         hosts.append(api.Host.init(host) catch return null) catch return null;
-        return .{ .secrets = .{ .add = .{ .name = text(api.SecretName, "leaky"), .allowed_hosts = hosts, .value = text(api.SecretValue, w.opts.values.first) } } };
+        return .{ .secrets = .{ .add = .{ .name = text(api.SecretName, "leaky"), .allowed_hosts = hosts, .value = text(api.SecretValue, w.opts.values.second) } } };
+    }
+    /// A secret whose name holds another secret's value: refused by the vault's check.
+    fn addNamedLikeSecond(w: *World) ?api.MutationCall {
+        var hosts: api.SecretHosts = .{};
+        hosts.append(text(api.Host, "example.com")) catch return null;
+        return .{ .secrets = .{ .add = .{ .name = api.SecretName.init(secretValue(w, 1) orelse return null) catch return null, .allowed_hosts = hosts, .value = text(api.SecretValue, "an-unrelated-value") } } };
     }
     fn detachFirst(w: *World) ?api.MutationCall {
         const st = w.proc.?.state();
-        return .{ .secrets = .{ .detach = .{ .secret = secretNamed(st, "github") orelse return null, .computer = computerNamed(st, "main") orelse return null } } };
+        return .{ .secrets = .{ .detach = .{ .secret = secretNamed(st, value_names[0]) orelse return null, .computer = computerNamed(st, "main") orelse return null } } };
     }
     fn deleteSecond(w: *World) ?api.MutationCall {
-        return .{ .secrets = .{ .delete = .{ .secret = secretNamed(w.proc.?.state(), "npm") orelse return null } } };
+        return .{ .secrets = .{ .delete = .{ .secret = secretNamed(w.proc.?.state(), value_names[1]) orelse return null } } };
     }
     fn dropFork(w: *World) ?api.MutationCall {
         return .{ .computers = .{ .drop = .{ .computer = computerNamed(w.proc.?.state(), "fork") orelse return null } } };
@@ -761,6 +917,7 @@ const scenario = [_]Action{
     .{ .call = script.addFirst },
     .{ .call = script.addSecond },
     .{ .call = script.addSecretInHost },
+    .{ .call = script.addNamedLikeSecond },
     .{ .call = script.attachFirst },
     .{ .drive = .{} },
     .{ .call = script.allowHost },
@@ -776,6 +933,7 @@ const scenario = [_]Action{
     .save,
     .{ .call = script.checkpointPlain },
     .{ .drive = .{} },
+    .{ .call = script.forkSecretName },
     .{ .call = script.forkSecond },
     .{ .drive = .{} },
     .{ .call = script.openPort },
@@ -788,6 +946,7 @@ const scenario = [_]Action{
     .{ .drive = .{} },
     .{ .call = script.setupSecretName },
     .{ .call = script.allowSecretHost },
+    .{ .call = script.revokeSecretHost },
     .{ .wall = 1_700_000_000_000_000_000 },
     .{ .tick = 61 * std.time.ns_per_s },
     .{ .call = script.detachFirst },
@@ -800,61 +959,67 @@ const scenario = [_]Action{
 };
 
 /// Runs the scripted history on a fresh machine, with a fault, then stops the machine as `end`
-/// says and checks what the next start finds.
+/// says and checks what the next start finds. A fault that struck no call of the history is
+/// `FaultNotStruck`: the run would show nothing about it.
 pub fn runScenario(gpa: Allocator, opts: Options, fault: ?sim_sys.Fault, end: ?sim_sys.Crash, stats: *Stats) !?Violation {
     var machine: SimSys = .init(gpa, .{ .seed = opts.seed });
     defer machine.deinit();
-    var w: World = .init(gpa, &machine, opts);
+    var w: World = try .init(gpa, &machine, opts);
     defer w.deinit();
+    w.watch();
     machine.fault = fault;
-    for (scenario) |action| w.run(action) catch break;
+    var struck = false;
+    for (scenario) |action| {
+        w.run(action) catch break;
+        struck = struck or machine.fault == null;
+    }
+    struck = struck or machine.fault == null;
     w.finish(end);
     if (w.violation == null) machine.expectNoLeaks() catch |err| w.fail(.descriptors_closed, "{t} at the end", .{err});
     add(stats, &w.stats);
     stats.runs += 1;
+    if (fault != null) {
+        if (!struck) return error.FaultNotStruck;
+        stats.faults_struck += 1;
+    }
     return w.violation;
 }
 
-/// The calls the scripted history makes with no fault, by kind and in all.
-pub fn cleanCalls(gpa: Allocator, opts: Options) !struct { calls: u64, op_calls: std.EnumArray(sim_sys.Op, u64) } {
+/// The calls the process makes in the scripted history with no fault: its own, none of those
+/// the harness makes to check what it left.
+pub fn cleanCalls(gpa: Allocator, opts: Options) !u64 {
     var machine: SimSys = .init(gpa, .{ .seed = opts.seed });
     defer machine.deinit();
-    var w: World = .init(gpa, &machine, opts);
+    var w: World = try .init(gpa, &machine, opts);
     defer w.deinit();
+    w.watch();
     for (scenario) |action| try w.run(action);
     if (w.violation) |v| {
         std.debug.print("the history with no fault breaks {t}: {s}\n", .{ v.property, v.text() });
         return error.TestUnexpectedResult;
     }
-    return .{ .calls = machine.calls, .op_calls = machine.op_calls };
+    return machine.calls - w.harness_calls;
 }
 
-pub const SweepEffects = [_]sim_sys.Effect{ .fail, .fail_partial, .fail_dropping, .crash, .crash_after, .torn, .crash_partial, .crash_zero_fill, .crash_out_of_order };
-/// The faults after which the history may end in a crash. After a flush that failed and dropped
-/// what it would have made durable, a start on the same machine trusts what the cache still
-/// holds, and makes nothing it finds durable again: a crash after it can lose that. Such a
-/// history ends in a clean stop, as the store's and the recorder's own sweeps end.
-fn crashMayFollow(effect: sim_sys.Effect) bool {
-    return switch (effect) {
-        .fail_dropping => false,
-        .fail, .fail_partial, .crash, .crash_after, .torn, .crash_partial, .crash_zero_fill, .crash_out_of_order => true,
-    };
-}
-
-/// Runs the scripted history once for every `stride`-th call it makes and every effect, the fault
-/// on that call; after the history, the machine stops again as each kind of crash.
+/// Runs the scripted history once for every `stride`-th call the process makes and every effect,
+/// the fault on that call; after the history, the machine stops again as each kind of crash, or
+/// cleanly. Every fault must strike its call.
 pub fn sweep(gpa: Allocator, opts: Options, stride: u64, stats: *Stats) !?Violation {
-    const total = (try cleanCalls(gpa, opts)).calls;
+    const total = try cleanCalls(gpa, opts);
     const ends = [_]?sim_sys.Crash{ null, .lose_all, .keep_first, .zero_fill, .out_of_order };
     var k: u64 = 1;
     var turn: usize = 0;
     while (k <= total) : (k += stride) {
-        for (SweepEffects) |effect| {
+        for (std.enums.values(sim_sys.Effect)) |effect| {
             var o = opts;
             o.seed = opts.seed *% 7919 +% k;
-            const end = if (crashMayFollow(effect)) ends[turn % ends.len] else null;
+            const end = ends[turn % ends.len];
             turn += 1;
-            if (try runScenario(gpa, o, .{ .at = k, .effect = effect }, end, stats)) |v| {
+            const found = runScenario(gpa, o, .{ .at = k, .effect = effect }, end, stats) catch |err| {
+                std.debug.print("call {d} of {d}, {t}: {t}\n", .{ k, total, effect, err });
+                return err;
+            };
+            if (found) |v| {
                 std.debug.print("call {d} of {d}, {t}, then {?t}: {t} at step {d}: {s}\n", .{ k, total, effect, end, v.property, v.step, v.text() });
                 return v;
             }
@@ -867,14 +1032,59 @@ pub fn sweep(gpa: Allocator, opts: Options, stride: u64, stats: *Stats) !?Violat
 // Random histories
 // ---------------------------------------------------------------------------------------------
 
-const random_calls = [_]CallFn{
-    script.setupMain,    script.addFirst,        script.addSecond,       script.attachFirst,
-    script.allowHost,    script.checkpointFirst, script.checkpointPlain, script.checkpointSecretLabel,
-    script.restoreFirst, script.forkSecond,      script.openPort,        script.closePort,
-    script.approveLink,  script.setupSecretName, script.allowSecretHost, script.detachFirst,
-    script.deleteSecond, script.dropFork,        random.startAny,        random.stopAny,
-    random.revokeHost,   random.setMode,         random.denyLink,        script.addSecretInHost,
-};
+/// A call of a kind the world's seed picks: every kind of mutating call the protocol has. A call
+/// added to the protocol does not compile until it is given one here.
+fn randomCall(w: *World) ?api.MutationCall {
+    const r = w.rng.random();
+    return switch (randomTag(api.MutationCall, r)) {
+        .computers => switch (randomTag(api.ComputersMutation, r)) {
+            .setup => if (r.boolean()) script.setupMain(w) else script.setupSecretName(w),
+            .start => random.ofAny(w, .start),
+            .stop => random.ofAny(w, .stop),
+            .pause => random.ofAny(w, .pause),
+            .@"resume" => random.ofAny(w, .@"resume"),
+            .drop => script.dropFork(w),
+        },
+        .network => switch (randomTag(api.NetworkMutation, r)) {
+            .set_mode => random.setMode(w),
+            .allow_host => if (r.boolean()) script.allowHost(w) else script.allowSecretHost(w),
+            .revoke_host => if (r.boolean()) random.revokeHost(w) else script.revokeSecretHost(w),
+        },
+        .secrets => switch (randomTag(api.SecretsMutation, r)) {
+            .add => switch (r.uintLessThan(u8, 4)) {
+                0 => script.addFirst(w),
+                1 => script.addSecond(w),
+                2 => script.addSecretInHost(w),
+                else => script.addNamedLikeSecond(w),
+            },
+            .attach => script.attachFirst(w),
+            .detach => script.detachFirst(w),
+            .delete => script.deleteSecond(w),
+        },
+        .checkpoints => switch (randomTag(api.CheckpointsMutation, r)) {
+            .create => switch (r.uintLessThan(u8, 3)) {
+                0 => script.checkpointFirst(w),
+                1 => script.checkpointPlain(w),
+                else => script.checkpointSecretLabel(w),
+            },
+            .restore => script.restoreFirst(w),
+            .fork => if (r.boolean()) script.forkSecond(w) else script.forkSecretName(w),
+        },
+        .links => switch (randomTag(api.LinksMutation, r)) {
+            .approve => script.approveLink(w),
+            .deny => random.denyLink(w),
+        },
+        .ports => switch (randomTag(api.PortsMutation, r)) {
+            .open => script.openPort(w),
+            .close => script.closePort(w),
+        },
+    };
+}
+
+fn randomTag(comptime U: type, r: std.Random) std.meta.Tag(U) {
+    const tags = comptime std.enums.values(std.meta.Tag(U));
+    return tags[r.uintLessThan(usize, tags.len)];
+}
 
 const random = struct {
     fn anyComputer(w: *World) ?api.ComputerId {
@@ -882,17 +1092,15 @@ const random = struct {
         if (st.computers.len == 0) return null;
         return st.computers.items[w.rng.random().uintLessThan(usize, st.computers.len)].id;
     }
-    fn startAny(w: *World) ?api.MutationCall {
-        return .{ .computers = .{ .start = .{ .computer = anyComputer(w) orelse return null } } };
-    }
-    fn stopAny(w: *World) ?api.MutationCall {
-        return .{ .computers = .{ .stop = .{ .computer = anyComputer(w) orelse return null } } };
+    fn ofAny(w: *World, comptime kind: std.meta.Tag(api.ComputersMutation)) ?api.MutationCall {
+        const ref: api.ComputerRef = .{ .computer = anyComputer(w) orelse return null };
+        return .{ .computers = @unionInit(api.ComputersMutation, @tagName(kind), ref) };
     }
     fn revokeHost(w: *World) ?api.MutationCall {
         return .{ .network = .{ .revoke_host = .{ .computer = anyComputer(w) orelse return null, .host = text(api.Host, "pypi.org") } } };
     }
     fn setMode(w: *World) ?api.MutationCall {
-        const modes = [_]api.NetworkMode{ .closed, .limited, .open };
+        const modes = comptime std.enums.values(api.NetworkMode);
         return .{ .network = .{ .set_mode = .{ .computer = anyComputer(w) orelse return null, .mode = modes[w.rng.random().uintLessThan(usize, modes.len)] } } };
     }
     fn denyLink(w: *World) ?api.MutationCall {
@@ -902,20 +1110,22 @@ const random = struct {
     }
 };
 
-/// A random history of `steps` actions: calls, driver results that fail, the clocks moving and
-/// the wall clock jumping, saves, crashes of every kind, and faults on calls a few ahead.
+/// A random history of `steps` actions: calls of every kind, driver results that fail, the
+/// clocks moving and the wall clock jumping, saves, crashes of every kind, and faults of every
+/// effect on calls a few ahead.
 pub fn runRandom(gpa: Allocator, opts: Options, steps: u64, stats: *Stats) !?Violation {
     var machine: SimSys = .init(gpa, .{ .seed = opts.seed });
     defer machine.deinit();
-    var w: World = .init(gpa, &machine, opts);
+    var w: World = try .init(gpa, &machine, opts);
     defer w.deinit();
+    w.watch();
     var prng: std.Random.DefaultPrng = .init(opts.seed);
     const r = prng.random();
     var i: u64 = 0;
     while (i < steps and w.violation == null) : (i += 1) {
         const roll = r.uintLessThan(u16, 1000);
         const action: Action = if (roll < 550)
-            .{ .call = random_calls[r.uintLessThan(usize, random_calls.len)] }
+            .{ .call = randomCall }
         else if (roll < 780)
             .{ .drive = .{ .fail_percent = 20 } }
         else if (roll < 820)
@@ -932,11 +1142,10 @@ pub fn runRandom(gpa: Allocator, opts: Options, steps: u64, stats: *Stats) !?Vio
         else blk: {
             if (roll < 970) {
                 // A fault on one of the next calls.
-                const effects = [_]sim_sys.Effect{ .fail, .fail_partial, .crash, .crash_after, .torn, .crash_partial, .crash_zero_fill, .crash_out_of_order };
-                comptime for (effects) |e| std.debug.assert(crashMayFollow(e));
+                const effects = comptime std.enums.values(sim_sys.Effect);
                 machine.fault = .{ .at = machine.calls + 1 + r.uintLessThan(u64, 40), .effect = effects[r.uintLessThan(usize, effects.len)] };
             } else if (w.proc != null) {
-                const crashes = [_]sim_sys.Crash{ .lose_all, .keep_first, .zero_fill, .out_of_order };
+                const crashes = comptime std.enums.values(sim_sys.Crash);
                 w.crash(crashes[r.uintLessThan(usize, crashes.len)]);
             }
             break :blk .{ .tick = std.time.ns_per_ms };
@@ -957,7 +1166,7 @@ pub fn runRandom(gpa: Allocator, opts: Options, steps: u64, stats: *Stats) !?Vio
 
 /// Every form of `value` the vault looks for: as it is, as JSON writes it in a string, and in
 /// base64, standard and URL-safe, with padding and without.
-fn forms(gpa: Allocator, value: []const u8) ![][]u8 {
+fn forms(gpa: Allocator, value: []const u8) ![]const []u8 {
     var out: std.ArrayList([]u8) = .empty;
     errdefer {
         for (out.items) |f| gpa.free(f);
@@ -976,6 +1185,11 @@ fn forms(gpa: Allocator, value: []const u8) ![][]u8 {
     return out.toOwnedSlice(gpa);
 }
 
+fn freeForms(gpa: Allocator, fs: []const []u8) void {
+    for (fs) |f| gpa.free(f);
+    gpa.free(fs);
+}
+
 const Scan = struct {
     needles: []const []const u8,
     found: ?[]const u8 = null,
@@ -989,17 +1203,23 @@ const Scan = struct {
     }
 };
 
-/// Fails unless no form of any of `values` is in any byte the machine keeps.
+/// Fails unless no form of any of `values` is in any byte the machine keeps, in a file or in a
+/// file removed.
 fn checkNoSecret(gpa: Allocator, machine: *const SimSys, values: []const Values, stats: *Stats) !?Violation {
-    var needles: std.ArrayList([]u8) = .empty;
+    var needles: std.ArrayList([]const u8) = .empty;
+    defer needles.deinit(gpa);
+    var made: std.ArrayList([]const []u8) = .empty;
     defer {
-        for (needles.items) |n| gpa.free(n);
-        needles.deinit(gpa);
+        for (made.items) |f| freeForms(gpa, f);
+        made.deinit(gpa);
     }
     for (values) |v| for ([_][]const u8{ v.first, v.second }) |value| {
         const fs = try forms(gpa, value);
-        defer gpa.free(fs);
-        try needles.appendSlice(gpa, fs);
+        made.append(gpa, fs) catch |err| {
+            freeForms(gpa, fs);
+            return err;
+        };
+        for (fs) |f| try needles.append(gpa, f);
     };
     var scan: Scan = .{ .needles = needles.items };
     machine.eachKeptBytes(&scan, Scan.visit);
@@ -1014,21 +1234,25 @@ fn checkNoSecret(gpa: Allocator, machine: *const SimSys, values: []const Values,
 }
 
 /// Runs one history twice, its secrets holding `values_a` then `values_b`, and checks neither is
-/// ever written and the record is the same byte for byte.
+/// ever written and the record is the same byte for byte. Every write of both runs is searched;
+/// what the machine keeps at the end is searched for every value after the scripted history,
+/// where no secret is deleted before its value is seen. A random history may delete a secret
+/// and then see its value, which is no secret then.
 pub fn differential(gpa: Allocator, seed: u64, steps: ?u64, planted: Planted, stats: *Stats) !?Violation {
     var machines: [2]SimSys = .{ .init(gpa, .{ .seed = seed }), .init(gpa, .{ .seed = seed }) };
     defer for (&machines) |*m| m.deinit();
     const runs = [2]Values{ values_a, values_b };
     for (&machines, runs) |*machine, values| {
-        var w: World = .init(gpa, machine, .{ .seed = seed, .values = values, .planted = planted });
+        var w: World = try .init(gpa, machine, .{ .seed = seed, .values = values, .planted = planted });
         defer w.deinit();
+        w.watch();
         if (steps) |n| {
             var prng: std.Random.DefaultPrng = .init(seed);
             const r = prng.random();
             var i: u64 = 0;
             while (i < n and w.violation == null) : (i += 1) {
                 const action: Action = switch (r.uintLessThan(u8, 10)) {
-                    0...5 => .{ .call = random_calls[r.uintLessThan(usize, random_calls.len)] },
+                    0...5 => .{ .call = randomCall },
                     6, 7 => .{ .drive = .{ .fail_percent = 20 } },
                     8 => .link_requested,
                     else => .{ .tick = r.uintLessThan(u64, 90 * std.time.ns_per_s) },
@@ -1041,8 +1265,10 @@ pub fn differential(gpa: Allocator, seed: u64, steps: ?u64, planted: Planted, st
         stats.runs += 1;
         if (w.violation) |v| return v;
     }
-    if (try checkNoSecret(gpa, &machines[0], &runs, stats)) |v| return v;
-    if (try checkNoSecret(gpa, &machines[1], &runs, stats)) |v| return v;
+    if (steps == null) {
+        if (try checkNoSecret(gpa, &machines[0], &runs, stats)) |v| return v;
+        if (try checkNoSecret(gpa, &machines[1], &runs, stats)) |v| return v;
+    }
     // The record: every file under `record/`, the same in both, byte for byte.
     const a = try machines[0].files(gpa);
     defer freeFiles(gpa, a);
@@ -1096,6 +1322,17 @@ fn add(total: *Stats, more: *const Stats) void {
     inline for (@typeInfo(Stats).@"struct".field_names) |name| @field(total, name) += @field(more, name);
 }
 
+/// Runs the history that shows the fault planted for `property` caught.
+pub fn runPlanted(gpa: Allocator, property: Property, stats: *Stats) !?Violation {
+    const planted = plants.get(property);
+    return switch (planted) {
+        .label_from_value => differential(gpa, 1, null, planted, stats),
+        // A descriptor left open shows when the process stops without a crash.
+        .descriptor_leaked => runScenario(gpa, .{ .seed = 1, .planted = planted }, null, null, stats),
+        .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .vault_not_told => runScenario(gpa, .{ .seed = 1, .planted = planted }, null, .lose_all, stats),
+    };
+}
+
 // ---------------------------------------------------------------------------------------------
 // The program
 // ---------------------------------------------------------------------------------------------
@@ -1134,10 +1371,11 @@ pub fn main(init: std.process.Init) !void {
             failed = true;
         }
     }
-    std.debug.print("loop-sim: {d} runs, {d} actions, {d} inputs acknowledged, {d} starts, {d} stops by a fault, {d} crashes, {d} warm restarts, {d} saves, {d} segments rotated, {d} scopes verified, {d} calls refused, {d} values redacted, {d} wall jumps, {d} record files compared, {d} bytes scanned for secrets\n", .{
-        stats.runs,          stats.actions,          stats.inputs_acked, stats.starts,           stats.stops_by_fault,
-        stats.crashes,       stats.warm_restarts,    stats.saves,        stats.segments_rotated, stats.scopes_verified,
-        stats.calls_refused, stats.secrets_redacted, stats.wall_jumps,   stats.files_compared,   stats.bytes_scanned,
+    std.debug.print("loop-sim: {d} runs, {d} faults struck, {d} actions, {d} inputs acknowledged, {d} starts, {d} stops by a fault, {d} crashes, {d} warm restarts, {d} saves, {d} segments rotated, {d} scopes verified, {d} calls refused, {d} values redacted, {d} wall jumps, {d} record files compared, {d} bytes scanned for secrets\n", .{
+        stats.runs,            stats.faults_struck, stats.actions,          stats.inputs_acked, stats.starts,
+        stats.stops_by_fault,  stats.crashes,       stats.warm_restarts,    stats.saves,        stats.segments_rotated,
+        stats.scopes_verified, stats.calls_refused, stats.secrets_redacted, stats.wall_jumps,   stats.files_compared,
+        stats.bytes_scanned,
     });
     if (failed) std.process.exit(1);
 }
@@ -1167,14 +1405,30 @@ test "the scripted history holds with no fault, and every feature that writes ha
     try testing.expect(stats.saves >= 2);
     try testing.expect(stats.segments_rotated > 0);
     try testing.expect(stats.secrets_redacted > 0);
-    try testing.expect(stats.calls_refused >= 4);
     try testing.expect(stats.wall_jumps > 0);
+    try testing.expect(stats.bytes_scanned > 0);
+    // Refused: a secret's value in its own host, in another secret's name, in a label, in a
+    // fork's and a computer's name, and in a host allowed and a host revoked.
+    try testing.expect(stats.calls_refused >= 7);
+}
+
+test "the secrets' values differ in length, need JSON's escapes, and differ in base64's two alphabets" {
+    for ([_]Values{ values_a, values_b }) |v| {
+        try testing.expect(input.validComputerName(v.second));
+        try testing.expect(std.mem.indexOfAny(u8, v.first, "\"\\") != null);
+        var a: [64]u8 = undefined;
+        var b: [64]u8 = undefined;
+        try testing.expect(!std.mem.eql(u8, std.base64.standard.Encoder.encode(&a, v.first), std.base64.url_safe.Encoder.encode(&b, v.first)));
+        try testing.expectEqualStrings(v.first[v.first.len - v.overlap ..], v.second[0..v.overlap]);
+    }
+    try testing.expect(values_a.first.len != values_b.first.len and values_a.second.len != values_b.second.len);
 }
 
 test "a failure or a crash at every seventh call loses no acknowledged input, and the record reads" {
     var stats: Stats = .{};
     try expectNone(try sweep(testing.allocator, .{ .seed = 3 }, 7, &stats));
     try testing.expect(stats.crashes > 0 and stats.warm_restarts > 0);
+    try testing.expectEqual(stats.runs, stats.faults_struck);
 }
 
 test "random histories with crashes, faults and clock jumps hold" {
@@ -1190,14 +1444,44 @@ test "no secret's value is ever written, and the record is the same whatever it 
     try testing.expect(stats.files_compared > 0 and stats.bytes_scanned > 0);
 }
 
-test "planted: a vault never told a value is caught writing it" {
-    var stats: Stats = .{};
-    const v = (try differential(testing.allocator, 1, null, .vault_not_told, &stats)) orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(Property.secret_never_written, v.property);
+test "every check catches the fault planted for it, and no other check does first" {
+    for (std.enums.values(Property)) |property| {
+        var stats: Stats = .{};
+        const v = (try runPlanted(testing.allocator, property, &stats)) orelse {
+            std.debug.print("{t}: the fault planted for it was not caught\n", .{property});
+            return error.TestUnexpectedResult;
+        };
+        if (v.property != property) {
+            std.debug.print("{t}: the fault planted for it was caught by {t}: {s}\n", .{ property, v.property, v.text() });
+            return error.TestUnexpectedResult;
+        }
+    }
 }
 
-test "planted: a flush skipped is caught losing an acknowledged input" {
-    var stats: Stats = .{};
-    const v = (try runScenario(testing.allocator, .{ .seed = 1, .planted = .flush_skipped }, null, .lose_all, &stats)) orelse return error.TestUnexpectedResult;
-    try testing.expect(v.property == .acknowledged_inputs_survive or v.property == .opens_after_every_stop or v.property == .record_verifies);
+test "after a restart the vault is empty: a URL with a value it was given before goes in as it came" {
+    // Before the restart, every form of both values is taken out of the URL. After it, the
+    // vault holds no value until one is given again: the same URL enters the state as it came,
+    // and is written so. This is the boundary `secret-values` draws, and the check of writes
+    // holds the process to the values it was given since it started, so it reports nothing.
+    var machine: SimSys = .init(testing.allocator, .{ .seed = 1 });
+    defer machine.deinit();
+    var w: World = try .init(testing.allocator, &machine, .{ .seed = 1 });
+    defer w.deinit();
+    w.watch();
+    for ([_]Action{ .register, .{ .call = script.setupMain }, .{ .drive = .{} }, .{ .call = script.addFirst }, .{ .call = script.addSecond }, .link_requested }) |a| try w.run(a);
+    try expectNone(w.violation);
+    {
+        const st = w.proc.?.state();
+        try testing.expectEqual(@as(usize, 1), st.links.len);
+        for (w.forms) |fs| for (fs) |f| try testing.expect(std.mem.indexOf(u8, st.links.items[0].url.slice(), f) == null);
+        try testing.expectEqual(@as(usize, 2), w.proc.?.vault.count());
+    }
+    w.crash(.lose_all);
+    try w.run(.link_requested);
+    try expectNone(w.violation);
+    const st = w.proc.?.state();
+    try testing.expectEqual(@as(usize, 0), w.proc.?.vault.count());
+    try testing.expectEqual(@as(usize, 2), st.links.len);
+    try testing.expect(std.mem.indexOf(u8, st.links.items[1].url.slice(), values_a.first) != null);
+    try testing.expect(std.mem.indexOf(u8, st.links.items[1].url.slice(), values_a.second) != null);
 }

@@ -138,13 +138,18 @@ pub const Scope = struct {
         };
         const dz = try sys.pathZ(&scope.dir, "{s}", .{dir});
         scope.dir_len = dz.len;
-        try ops.mkdirPrivate(dz);
+        const found = if (ops.stat(dz)) |_| true else |err| switch (err) {
+            error.NotFound => false,
+            error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
+            error.NameTooLong => return error.NameTooLong,
+        };
+        if (!found) try ops.mkdirPrivate(dz);
         // The directory's entry is flushed into its parent whether it was made now or found: an
         // entry that a run before this one made, and stopped before it flushed, reads from the
         // system's cache as if it were durable, and a crash would take it with every line in it.
         const parent = std.fs.path.dirname(dz) orelse ".";
         var pbuf: sys.PathBuf = undefined;
-        try ops.flushDir(try sys.pathZ(&pbuf, "{s}", .{parent}));
+        try flushNewDir(ops, try sys.pathZ(&pbuf, "{s}", .{parent}), dz, !found);
         errdefer scope.close();
         try scope.recover();
         return scope;
@@ -198,6 +203,8 @@ pub const Scope = struct {
         // removed, and the next line goes on at this end, never over its header.
         var prev_end: u64 = 0;
         var last_line_segment: u32 = 0;
+        // The segment that holds the line the head names, 0 when there is no head.
+        var committed_segment: u32 = 0;
         for (segments, 0..) |n, i| {
             const is_last = i + 1 == segments.len;
             var pbuf: sys.PathBuf = undefined;
@@ -241,6 +248,7 @@ pub const Scope = struct {
                         last_time_ns = read.time_ns;
                         good_end = l.offset + segment.frame_header_size + l.bytes.len;
                         last_line_segment = n;
+                        if (chain.lines == committed) committed_segment = n;
                         const copy = try self.gpa.dupe(u8, l.bytes);
                         if (last_line) |old| self.gpa.free(old);
                         last_line = copy;
@@ -284,6 +292,16 @@ pub const Scope = struct {
         self.last_line = last_line;
         self.last_time_ns = last_time_ns;
         last_line = null;
+        // Lines past the head, or a segment begun after the head's, were written by a run that
+        // stopped before its next head: a flush of theirs may have failed and dropped them, the
+        // segment's bytes or its entry (`fail_dropping`), while the system's cache still shows
+        // them, and no later flush would make them durable. The last segment is written again
+        // whole, under a new entry, and flushed with the scope's directory before a head names a
+        // line of it. Segments before it were flushed whole, with their entries, before the next
+        // one was begun.
+        if (self.segment > 0 and (chain.lines > committed or self.segment > committed_segment)) {
+            try self.rewriteSegment(self.segment);
+        }
         // Lines kept past the head were never acknowledged: they are flushed and named in the
         // head before anything is served from them.
         if (chain.lines > committed) {
@@ -302,6 +320,26 @@ pub const Scope = struct {
                 error.OutOfMemory => return error.OutOfMemory,
             };
         }
+    }
+
+    /// Writes segment `n` again, its bytes up to `size`, beside it, flushed, renamed over it, and
+    /// the scope's directory flushed.
+    fn rewriteSegment(self: *Scope, n: u32) OpenError!void {
+        const ops = self.ops;
+        var pbuf: sys.PathBuf = undefined;
+        const p = try self.segmentPath(&pbuf, n);
+        const bytes = ops.readFileAlloc(self.gpa, p, std.math.maxInt(u32)) catch |err| switch (err) {
+            error.NotFound, error.AccessDenied, error.OpenFailed, error.ReadFailed, error.TooLarge, error.AlreadyExists => return error.ReadFailed,
+            error.NameTooLong => return error.NameTooLong,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        defer self.gpa.free(bytes);
+        if (bytes.len < self.size) return error.ReadFailed;
+        var name_buf: [32]u8 = undefined;
+        ops.writeFileAtomic(self.dirZ(), segment.segmentName(&name_buf, n), bytes[0..@intCast(self.size)]) catch |err| switch (err) {
+            error.WriteFailed => return error.WriteFailed,
+            error.NameTooLong => return error.NameTooLong,
+        };
     }
 
     fn openSegment(self: *Scope) error{ WriteFailed, NameTooLong }!void {
@@ -431,6 +469,23 @@ pub const Scope = struct {
         return report;
     }
 };
+
+/// Flushes `parent`, into which the directory `p` was just made when `made`. A flush that fails
+/// may have dropped the entry while the system's cache still shows it (`fail_dropping`): a run
+/// after this one would find the directory, take it for durable, and nothing would ever flush its
+/// entry again. So the directory, still empty, is removed before the failure is returned, and the
+/// next run makes it anew.
+fn flushNewDir(ops: *const sys.Sys, parent: [:0]const u8, p: [:0]const u8, made: bool) error{WriteFailed}!void {
+    ops.flushDir(parent) catch |err| switch (err) {
+        error.WriteFailed => {
+            if (made) ops.rmdir(p) catch |rm_err| switch (rm_err) {
+                // The flush already failed and says so.
+                error.WriteFailed => {},
+            };
+            return error.WriteFailed;
+        },
+    };
+}
 
 fn headerDamaged(bytes: []const u8) bool {
     _ = segment.decodeHeader(bytes[0..segment.header_size]) catch |err| switch (err) {
@@ -1047,7 +1102,7 @@ test "a start after a failed call makes what it finds durable before it commits 
     // stops, just after the scope opened, after one more commit, or after all of them.
     const total = (try cleanRun()).calls;
     var runs: u64 = 0;
-    for (1..total + 1) |k| for ([_]io.sim_sys.Effect{ .fail, .fail_partial }) |effect| for (std.enums.values(io.sim_sys.Crash)) |how| for ([_]?u64{ 0, 1, null }) |stop| {
+    for (1..total + 1) |k| for ([_]io.sim_sys.Effect{ .fail, .fail_partial, .fail_dropping }) |effect| for (std.enums.values(io.sim_sys.Crash)) |how| for ([_]?u64{ 0, 1, null }) |stop| {
         var sim: SimSys = .init(testing.allocator, .{ .seed = k });
         defer sim.deinit();
         sim.mkdirDurable("/rec");
@@ -1076,7 +1131,7 @@ test "a start after a failed call makes what it finds durable before it commits 
         try sim.expectNoLeaks();
         runs += 1;
     };
-    try testing.expectEqual(total * 2 * std.enums.values(io.sim_sys.Crash).len * 3, runs);
+    try testing.expectEqual(total * 3 * std.enums.values(io.sim_sys.Crash).len * 3, runs);
 }
 
 test "a flush that fails stops the writer, and a crash after it loses no committed line" {

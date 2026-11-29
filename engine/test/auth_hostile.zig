@@ -348,7 +348,7 @@ test "a secret's value is in no file, snapshot, event, record line or export" {
     try support.waitIdle(tmp.path());
     const second = (try accepted(try cl.call(&.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } }))).checkpoint.checkpoint;
     try support.waitIdle(tmp.path());
-    try testing.expectEqual(@as(usize, 3), r.engine.vault.count());
+    try testing.expectEqual(@as(usize, 3), r.engine.rt.vault.count());
 
     // Events, as the follower saw them, and the snapshot.
     var events: std.ArrayList(u8) = .empty;
@@ -390,7 +390,7 @@ test "a secret's value is in no file, snapshot, event, record line or export" {
     const verified = try cl.readReply(&.{ .record = .{ .verify = .{ .computer = main } } });
     defer gpa.destroy(verified);
     try testing.expect(verified.record_verify.ok);
-    const eng_verify = try recorder.verify(gpa, r.engine.recording.engine_scope.dirZ(), 0);
+    const eng_verify = try recorder.verify(gpa, r.engine.rt.recording.engine_scope.dirZ(), 0);
     try testing.expectEqual(recorder.Outcome.intact, eng_verify.outcome);
     for ([_]api.ExportFormat{ .markdown, .jsonl }) |format| {
         const got = try cl.read(&.{ .receipts = .{ .@"export" = .{ .receipt = @fromBackingInt(@backingInt(second)), .format = format, .include_record = true, .include_diffs = true, .dest_path = null } } });

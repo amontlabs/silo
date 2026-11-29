@@ -108,10 +108,26 @@ fn ensurePrivateDir(ops: *const sys.Sys, p: [:0]const u8) StartError!void {
     // A relative path of one name is in the working directory.
     var parent_buf: sys.PathBuf = undefined;
     const parent = try sys.pathZ(&parent_buf, "{s}", .{std.fs.path.dirnamePosix(p) orelse "."});
-    ops.flushDir(parent) catch |err| switch (err) {
-        error.WriteFailed => return error.WriteFailed,
-    };
+    try flushNewDir(ops, parent, p, !found);
     if (!found) try checkPrivateDir(ops, p);
+}
+
+/// Flushes `parent`, into which the directory `p` was just made when `made`. A flush that fails
+/// may have dropped the entry while the system's cache still shows it (`fail_dropping`): a start
+/// after this one would find the directory, take it for durable, and nothing would ever flush
+/// its entry again. So the directory, still empty, is removed before the failure is returned,
+/// and the next start makes it anew.
+pub fn flushNewDir(ops: *const sys.Sys, parent: [:0]const u8, p: [:0]const u8, made: bool) error{WriteFailed}!void {
+    ops.flushDir(parent) catch |err| switch (err) {
+        error.WriteFailed => {
+            if (made) ops.rmdir(p) catch |rm_err| switch (rm_err) {
+                // The flush already failed and says so; a directory left is flushed by the next
+                // start that finds it, unless this flush dropped its entry too.
+                error.WriteFailed => {},
+            };
+            return error.WriteFailed;
+        },
+    };
 }
 
 /// Opens the data directory at `root`, making what is missing, and takes the engine's lock.
@@ -209,17 +225,20 @@ pub fn loadSealKey(dir: *const DataDir) StartError![seal_key_size]u8 {
             error.ReadFailed => return error.ReadFailed,
         };
         if (info.size != seal_key_size) return error.StateDamaged;
-        // A key that a start before this one renamed into place, and stopped before it flushed
-        // `engine/`, reads from the system's cache as if it were durable: its entry is flushed
-        // before the key is handed out, or a crash could take it, and a `secrets.add` sent again
-        // would no longer be the same call.
-        ops.flushDir(engine_dir) catch |err| switch (err) {
-            error.WriteFailed => return error.WriteFailed,
-        };
         const n = ops.readFull(fd, &key) catch |err| switch (err) {
             error.ReadFailed => return error.ReadFailed,
         };
         if (n != seal_key_size) return error.StateDamaged;
+        errdefer std.crypto.secureZero(u8, &key);
+        // A key that a start before this one renamed into place, and stopped before it flushed
+        // `engine/`, reads from the system's cache as if it were durable; one whose flush failed
+        // may never reach the disk, for that flush dropped it. It is written again, whole, and
+        // renamed into place before it is handed out, or a crash could take it, and a
+        // `secrets.add` sent again would no longer be the same call.
+        ops.writeFileAtomic(engine_dir, "seal.key", &key) catch |err| switch (err) {
+            error.WriteFailed => return error.WriteFailed,
+            error.NameTooLong => return error.NameTooLong,
+        };
         return key;
     } else |err| switch (err) {
         error.NotFound => {},
@@ -400,7 +419,7 @@ test "a start after a failed call makes what it finds durable before it hands ou
         _ = try Run.run(&sim.ops());
         total = sim.calls;
     }
-    for (1..total + 1) |k| for ([_]io.sim_sys.Effect{ .fail, .fail_partial }) |effect| for (std.enums.values(io.sim_sys.Crash)) |how| {
+    for (1..total + 1) |k| for ([_]io.sim_sys.Effect{ .fail, .fail_partial, .fail_dropping }) |effect| for (std.enums.values(io.sim_sys.Crash)) |how| {
         var sim: SimSys = .init(testing.allocator, .{ .seed = k });
         defer sim.deinit();
         sim.mkdirDurable("/home");

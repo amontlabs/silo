@@ -205,6 +205,15 @@ pub const SimSys = struct {
     prng: std.Random.DefaultPrng,
     /// Where a relative path starts.
     cwd: []const u8,
+    /// Shown the bytes of every `writeAll` and `pwriteAll`, before the call is counted or a fault
+    /// strikes it: what a process tried to write, whether it then reached the cache whole, cut
+    /// short or not at all. Not counted.
+    write_hook: ?WriteHook = null,
+
+    pub const WriteHook = struct {
+        ctx: *anyopaque,
+        see: *const fn (ctx: *anyopaque, bytes: []const u8) void,
+    };
 
     pub const Options = struct {
         seed: u64 = 1,
@@ -973,6 +982,7 @@ pub const SimSys = struct {
 
     fn writeAll(ctx: *anyopaque, fd: Fd, bytes: []const u8) sys.WriteError!void {
         const self = of(ctx);
+        if (self.write_hook) |h| h.see(h.ctx, bytes);
         const plan = self.enter(.write);
         switch (plan) {
             .refuse, .drop => return error.WriteFailed,
@@ -987,6 +997,7 @@ pub const SimSys = struct {
 
     fn pwriteAll(ctx: *anyopaque, fd: Fd, bytes: []const u8, offset: u64) sys.WriteError!void {
         const self = of(ctx);
+        if (self.write_hook) |h| h.see(h.ctx, bytes);
         const plan = self.enter(.pwrite);
         switch (plan) {
             .refuse, .drop => return error.WriteFailed,
@@ -1669,4 +1680,34 @@ test "a relative path starts at the working directory" {
     sim.restart();
     try testing.expect(sim.exists("/work/data"));
     try sim.expectNoLeaks();
+}
+
+test "the write hook sees every write, whether it is refused, cut short or made" {
+    const Seen = struct {
+        bytes: u64 = 0,
+        writes: u64 = 0,
+        fn see(ctx: *anyopaque, bytes: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.writes += 1;
+            self.bytes += bytes.len;
+        }
+    };
+    var seen: Seen = .{};
+    var sim: SimSys = .init(testing.allocator, .{});
+    defer sim.deinit();
+    sim.write_hook = .{ .ctx = &seen, .see = Seen.see };
+    const s = sim.ops();
+    sim.mkdirDurable("/d");
+    const fd = try s.open("/d/f", .read_write_create);
+    defer s.close(fd);
+    try s.writeAll(fd, "made");
+    sim.fault = .{ .at = sim.op_calls.get(.write) + 1, .op = .write, .effect = .fail };
+    try testing.expectError(error.WriteFailed, s.writeAll(fd, "refused"));
+    sim.fault = .{ .at = sim.op_calls.get(.pwrite) + 1, .op = .pwrite, .effect = .fail_partial, .cut = 2 };
+    try testing.expectError(error.WriteFailed, s.pwriteAll(fd, "cut short", 0));
+    try testing.expectEqual(@as(u64, 3), seen.writes);
+    try testing.expectEqual(@as(u64, "made".len + "refused".len + "cut short".len), seen.bytes);
+    // Nothing a test does to the machine itself is shown.
+    sim.writeDurable("/d/g", "durable");
+    try testing.expectEqual(@as(u64, 3), seen.writes);
 }

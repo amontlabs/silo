@@ -24,10 +24,14 @@
 //!   failed parse or read into 0, never turns its safety checks off, has no `TODO`, and never
 //!   builds an `Input`;
 //! - the loop, the recorder, the drivers and the client never compare tags;
-//! - the loop and the recorder reach the disk and the clock only through a `sys.Sys`
-//!   (`core-and-its-loop-simulated`): no free function of `sys` that calls the system, no
-//!   `std.c`, `std.posix` or `extern` function; the loop's sockets go through `io/socket`, and
-//!   only `server.zig` holds the pipe that wakes its wait;
+//! - the loop and the recorder reach the disk and the clock only through the `sys.Sys` they are
+//!   given (`core-and-its-loop-simulated`): no free function of `sys` that calls the system, no
+//!   `std.c`, `std.posix` or `extern` function, no call of a function of theirs that takes no
+//!   machine (`datadir.open`, `Scope.open`, `recorder.verify`, `recorder.query`,
+//!   `recorder.readHeadFile`, `datadir.checkPrivateFile`), which the suites alone call; the real
+//!   machine, `sys.real`, named only as the default of the server's options and by those
+//!   functions, each one `return` of its twin that takes a machine, never to call it; the loop's
+//!   sockets go through `io/socket`, and only `server.zig` holds the pipe that wakes its wait;
 //! - the client changes what a client shows only through `core.projection.Follower`.
 //!
 //! A commented-out test is refused everywhere. Test blocks are not read: they are not part of
@@ -170,12 +174,23 @@ const io_parts = [_][]const u8{ "Io", "fs", "net", "Thread", "os", "posix", "hea
 /// readers in memory.
 const os_parts = [_][]const u8{ "c", "posix", "os", "process", "Thread", "net", "http", "child_process", "Progress" };
 const io_in_memory = [_][]const u8{ "Writer", "Reader", "Limit" };
-/// What the loop and the recorder may name of `sys`: its types, the interface and the machine
-/// itself to hand to it, and the functions that only make a path or free a list.
+/// What the loop and the recorder may name of `sys`: its types, the interface, and the functions
+/// that only make a path or free a list. The machine itself, `sys.real`, only the server names,
+/// as the default of the machine its options give, and never to call it.
 const sys_allowed = [_][]const u8{
-    "Sys",       "real",       "PathBuf",   "Fd",        "Uid",           "path_max",   "is_darwin",
-    "pathZ",     "freeNames",  "Info",      "OpenMode",  "Placed",        "WriteError", "ReadError",
-    "OpenError", "ClockError", "ListError", "LockError", "ReadFileError", "Mutex",
+    "Sys",       "PathBuf",   "Fd",         "Uid",       "path_max",  "is_darwin",
+    "pathZ",     "freeNames", "Info",       "OpenMode",  "Placed",    "WriteError",
+    "ReadError", "OpenError", "ClockError", "ListError", "LockError", "ReadFileError",
+    "Mutex",
+};
+/// The functions of the loop and the recorder that reach the real machine with none given, by
+/// the name they are called through and their own name. The suites call them; the loop and the
+/// recorder never do, by either name or bare: they pass on the machine they were given. Each is
+/// one `return` of its twin that takes a machine (`openWithSys`, `verifyWithSys`, ...) given
+/// `&sys.real`, and that is the only other place the loop and the recorder name the machine.
+const real_machine_calls = [_][2][]const u8{
+    .{ "datadir", "open" },   .{ "Scope", "open" },            .{ "recorder", "verify" },
+    .{ "recorder", "query" }, .{ "recorder", "readHeadFile" }, .{ "datadir", "checkPrivateFile" },
 };
 /// The file of the loop that holds the pipe that wakes its wait.
 const server_file = "loop/server.zig";
@@ -267,6 +282,51 @@ const Checker = struct {
             .field_access => std.mem.eql(u8, c.slice(c.tree.nodeData(n).node_and_token[1]), "sys"),
             else => false,
         };
+    }
+
+    /// Whether `sys.real` at `field` is the default value of a field of the server's options:
+    /// the one place the loop names the real machine, and never to call it.
+    fn isDefaultMachine(c: *const Checker, field: Ast.TokenIndex) bool {
+        const tree = c.tree;
+        if (!std.mem.eql(u8, c.path, server_file)) return false;
+        if (field + 1 < tree.tokens.len and tree.tokenTag(field + 1) == .period) return false;
+        for (0..tree.nodes.len) |i| {
+            const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
+            if (node == .root) continue;
+            const f = tree.fullContainerField(node) orelse continue;
+            const value = f.ast.value_expr.unwrap() orelse continue;
+            if (field >= tree.firstToken(value) and field <= tree.lastToken(value)) return true;
+        }
+        return false;
+    }
+
+    /// Whether `sys.real` at `field` is what one of `real_machine_calls` hands its twin: inside a
+    /// function of that name whose body is one `return` of a call of its name and `WithSys`.
+    fn inRealMachineTwin(c: *const Checker, field: Ast.TokenIndex) bool {
+        const tree = c.tree;
+        if (field + 1 < tree.tokens.len and tree.tokenTag(field + 1) == .period) return false;
+        for (0..tree.nodes.len) |i| {
+            const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
+            if (node == .root or tree.nodeTag(node) != .fn_decl) continue;
+            const proto_node, const body = tree.nodeData(node).node_and_node;
+            if (field < tree.firstToken(body) or field > tree.lastToken(body)) continue;
+            var pbuf: [1]Ast.Node.Index = undefined;
+            const proto = tree.fullFnProto(&pbuf, proto_node) orelse return false;
+            const fn_name = c.slice(proto.name_token orelse return false);
+            const named = for (real_machine_calls) |rc| {
+                if (std.mem.eql(u8, fn_name, rc[1])) break true;
+            } else false;
+            if (!named) return false;
+            var sbuf: [2]Ast.Node.Index = undefined;
+            const statements = tree.blockStatements(&sbuf, body) orelse return false;
+            if (statements.len != 1 or tree.nodeTag(statements[0]) != .@"return") return false;
+            const value = tree.nodeData(statements[0]).opt_node.unwrap() orelse return false;
+            var cbuf: [1]Ast.Node.Index = undefined;
+            const call = tree.fullCall(&cbuf, c.unwrap(value)) orelse return false;
+            const callee = c.lastName(call.ast.fn_expr) orelse return false;
+            return std.mem.startsWith(u8, callee, fn_name) and std.mem.eql(u8, callee[fn_name.len..], "WithSys");
+        }
+        return false;
     }
 
     /// Whether the field after `field` in a chain such as `std.fs.path` is one of `names`.
@@ -459,8 +519,16 @@ const Checker = struct {
                 if (c.namesSys(lhs)) {
                     const allowed = for (sys_allowed) |a| {
                         if (std.mem.eql(u8, name, a)) break true;
-                    } else std.mem.eql(u8, name, "Wake") and std.mem.eql(u8, c.path, server_file);
+                    } else if (std.mem.eql(u8, name, "real"))
+                        c.isDefaultMachine(field) or c.inRealMachineTwin(field)
+                    else
+                        std.mem.eql(u8, name, "Wake") and std.mem.eql(u8, c.path, server_file);
                     if (!allowed) try c.report(.direct_os_call, field);
+                }
+                for (real_machine_calls) |call| {
+                    if (!std.mem.eql(u8, name, call[1])) continue;
+                    const owner = c.lastName(c.unwrap(lhs)) orelse continue;
+                    if (std.mem.eql(u8, owner, call[0])) try c.report(.direct_os_call, field);
                 }
                 if (std.mem.eql(u8, name, "print") and tree.nodeTag(lhs) == .field_access and
                     std.mem.eql(u8, c.slice(tree.nodeData(lhs).node_and_token[1]), "debug"))
@@ -503,6 +571,10 @@ const Checker = struct {
                 var buf: [1]Ast.Node.Index = undefined;
                 const call = tree.fullCall(&buf, node).?;
                 const callee = c.lastName(call.ast.fn_expr) orelse return;
+                // A function that takes no machine, called bare from beside it.
+                if (tree.nodeTag(call.ast.fn_expr) == .identifier) for (real_machine_calls) |rc| {
+                    if (std.mem.eql(u8, callee, rc[1])) try c.report(.direct_os_call, main_token);
+                };
                 // What a client shows is changed by `core.projection.Follower`, never by hand.
                 for ([_][]const u8{ "apply", "fill", "copyFrom" }) |changes| {
                     if (std.mem.eql(u8, callee, changes) and tree.nodeTag(call.ast.fn_expr) == .field_access) try c.report(.projection_mutation, main_token);
@@ -1067,9 +1139,10 @@ fn modulesOf(gpa: std.mem.Allocator, tree: *const Ast, out: *std.ArrayList(Modul
     }
 }
 
-/// The file `expr`, an expression of the file at `from`, names: an `@import`, a constant bound
-/// to one, or a declaration of such a file. Null for anything else, and for modules outside the
-/// engine (`std`, options, the header).
+/// The file `expr`, an expression of the file at `from`, names in the same module: an `@import` of
+/// a path, a constant bound to one, or a declaration of such a file. Null for anything else, and
+/// for an `@import` of a module by its name: `zig build test` runs the tests of a module's own
+/// files alone, so a test that names a file of another module runs none of its tests.
 fn fileNamed(gpa: std.mem.Allocator, files: *const Files, modules: []const Module, from: []const u8, tree: *const Ast, expr: Ast.Node.Index, depth: usize) anyerror!?[]const u8 {
     if (depth > 16) return null;
     var n = expr;
@@ -1089,9 +1162,6 @@ fn fileNamed(gpa: std.mem.Allocator, files: *const Files, modules: []const Modul
                     if (std.mem.eql(u8, p, joined)) return p;
                 }
                 return null;
-            }
-            for (modules) |m| {
-                if (std.mem.eql(u8, m.name, target)) return m.root;
             }
             return null;
         },
@@ -1613,4 +1683,89 @@ test "a test behind a comment is refused" {
     defer findings.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 2), findings.items.len);
     for (findings.items) |f| try testing.expectEqual(Rule.commented_out_test, f.rule);
+}
+
+test "a test of one module naming a file of another runs none of that file's tests" {
+    // `zig build test` runs the tests of a module's own files alone: a test of `suite` that
+    // names `dep.inner` through `@import("dep")` reaches across the module's boundary, and the
+    // tests of `inner.zig` run only with a module of their own whose tests run.
+    const gpa = testing.allocator;
+    var files: Files = .{};
+    defer files.deinit(gpa);
+    try files.add(gpa, "build.zig",
+        \\const modules = [_]Mod{
+        \\    .{ .name = "dep", .root = "src/dep.zig", .imports = &.{}, .tested = false },
+        \\    .{ .name = "suite", .root = "test/suite.zig", .imports = &.{"dep"} },
+        \\};
+        \\
+    );
+    try files.add(gpa, "src/dep.zig", "pub const inner = @import(\"inner.zig\");\n");
+    try files.add(gpa, "src/inner.zig", "test \"inner\" {}\n");
+    try files.add(gpa, "test/suite.zig",
+        \\const dep = @import("dep");
+        \\test "a suite" {
+        \\    _ = dep.inner;
+        \\}
+        \\
+    );
+    const report = try checkTree(gpa, &files, false);
+    try testing.expectEqual(@as(usize, 1), report.orphans);
+    try testing.expect(report.failed());
+}
+
+test "the loop and the recorder name the real machine only as the server's default and in the functions that take none" {
+    const gpa = testing.allocator;
+    const Case = struct { zone: Zone, path: []const u8, source: [:0]const u8, refused: usize };
+    const cases = [_]Case{
+        // Every function that takes no machine, called through its owner or bare.
+        .{ .zone = .loop, .path = "loop/x.zig", .refused = 7, .source =
+        \\const recorder = @import("recorder");
+        \\const datadir = @import("datadir.zig");
+        \\pub fn f() !void {
+        \\    _ = try datadir.open("/d");
+        \\    _ = try recorder.Scope.open(gpa, "/d", 0);
+        \\    _ = try recorder.verify(gpa, "/d", 0);
+        \\    _ = try recorder.query(gpa, "/d", 0, .{}, out);
+        \\    _ = try recorder.readHeadFile(gpa, "/d");
+        \\    _ = try datadir.checkPrivateFile(3);
+        \\    _ = try verify(gpa, "/d", 0);
+        \\}
+        \\
+        },
+        // The server's options give the real machine by default; nothing calls it.
+        .{ .zone = .loop, .path = "loop/server.zig", .refused = 2, .source =
+        \\const sys = @import("io").sys;
+        \\pub const Options = struct {
+        \\    ops: *const sys.Sys = &sys.real,
+        \\};
+        \\pub fn now() !u64 {
+        \\    _ = &sys.real;
+        \\    return sys.real.awakeNs();
+        \\}
+        \\
+        },
+        // A function that takes no machine is one `return` of its twin; nothing else.
+        .{ .zone = .recorder, .path = "recorder/recorder.zig", .refused = 1, .source =
+        \\const sys = @import("io").sys;
+        \\pub fn verify(gpa: Allocator, dir: [:0]const u8, computer: u64) ReadError!Report {
+        \\    return verifyWithSys(gpa, &sys.real, dir, computer);
+        \\}
+        \\pub fn query(gpa: Allocator, dir: [:0]const u8) QueryError!Page {
+        \\    const ops = &sys.real;
+        \\    return queryWithSys(gpa, ops, dir);
+        \\}
+        \\
+        },
+    };
+    for (cases) |case| {
+        var findings: std.ArrayList(Finding) = .empty;
+        defer findings.deinit(gpa);
+        try checkSourceIn(gpa, case.zone, case.path, case.source, &findings);
+        var refused: usize = 0;
+        for (findings.items) |f| refused += @intFromBool(f.rule == .direct_os_call);
+        testing.expectEqual(case.refused, refused) catch |err| {
+            std.debug.print("{s}: {d} refused\n", .{ case.path, refused });
+            return err;
+        };
+    }
 }

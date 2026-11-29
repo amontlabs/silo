@@ -144,17 +144,26 @@ Derive something new only when neither settles it.
     and `State.check()` holds every state between two inputs to it;
   - `zig build sim` and `zig build sim-tiny` run the core on random histories, the second with
     limits so small that every table fills;
-  - `zig build loop-sim` runs the store, the record and the vault on a simulated disk, fails or
-    crashes every call it makes, and checks that nothing acknowledged is lost and that no form of
-    a secret's value is ever written;
-  - `test/oom_test.zig` fails every allocation in turn, and `test/fuzz_test.zig` fuzzes every
-    parser of bytes the engine did not write;
+  - `zig build loop-sim` runs the server's own runtime (`loop/runtime.zig`: the store, the
+    record, the vault, and the order every input goes through) on a simulated disk. It fails,
+    drops or crashes each call the runtime makes in a scripted history, runs random histories,
+    and runs histories twice with two values of each secret. It checks nine properties, among
+    them that nothing acknowledged is lost, that no write holds a value the running process was
+    given, as it is, JSON-escaped or in base64 of either alphabet with or without padding, and
+    that the record is the same byte for byte whatever the values;
+  - `test/oom_test.zig` fails in turn every allocation of the entry points its first comment
+    names, and a test of `loop/server.zig` does the same for its answers to reads and exports;
+    `test/fuzz_test.zig` fuzzes the parsers and the redaction its first comment names, and runs
+    each on its corpus in every `zig build test`;
   - `zig build check-source` holds each file of `src/` to the rules of its directory, and fails
-    on a test that nothing runs.
+    on a test that nothing runs;
+  - `tools/ci/check.sh engine` fails when a module whose tests run ran none, or when the number
+    of test steps that ran is not the number of such modules in `build.zig`.
 - **A test runs only when something runs its file.** A file's tests run when `build.zig` lists the
-  file as a module whose tests run, or when a test of a file that runs names it with `_ = file;`.
-  For example, `core/core.zig` holds `test { _ = invariants; }`. The source check fails on a file
-  whose tests nothing reaches.
+  file as a module whose tests run, or when a test of a file that runs names it with `_ = file;`,
+  through an `@import` of its path, in the same module. For example, `core/core.zig` holds
+  `test { _ = invariants; }`. A file of another module named through `@import("module")` runs
+  none of its tests. The source check fails on a file whose tests nothing reaches.
 - **A check counts once it has caught a fault put in on purpose.** A new rule of the source check
   comes with its file in `check/planted/`, and a new property of a simulator with its planted
   fault.

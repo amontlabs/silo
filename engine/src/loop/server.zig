@@ -20,6 +20,7 @@ pub const store_mod = @import("store.zig");
 pub const secret_vault = @import("secret_vault.zig");
 pub const recording = @import("recording.zig");
 pub const inputs = @import("inputs.zig");
+pub const runtime = @import("runtime.zig");
 
 const api = engine.api;
 const core = engine.core;
@@ -69,7 +70,7 @@ pub const Options = struct {
     ops: *const sys.Sys = &sys.real,
 };
 
-pub const StartError = store_mod.OpenError || recorder.OpenError || error{ ListenFailed, OutOfMemory, OpenFailed, RecordAheadOfEngine };
+pub const StartError = runtime.OpenError || error{ ListenFailed, OutOfMemory, OpenFailed };
 pub const RunError = error{ WriteFailed, CountersExhausted, OutOfMemory, Crashed, WaitFailed, ClockFailed };
 
 pub const Stats = struct {
@@ -80,7 +81,6 @@ pub const Stats = struct {
     closed_bad_frames: u64 = 0,
     closed_slow: u64 = 0,
     closed_idle: u64 = 0,
-    inputs_flushed: u64 = 0,
     /// Results of effects the engine answers itself that the sink had no place for. It keeps
     /// one for every operation under way, so this stays 0.
     results_refused: u64 = 0,
@@ -122,33 +122,22 @@ pub const Engine = struct {
     opts: Options,
     /// The machine the engine's files and clocks are on: `opts.ops`.
     ops: *const sys.Sys,
-    dir: datadir.DataDir,
-    store: store_mod.Store,
-    vault: secret_vault.Vault,
-    recording: recording.Recording,
+    /// The data, the state, the vault and the record, and the order every input goes through.
+    rt: runtime.Runtime,
     sink: drivers.Sink = .{},
     wake: sys.Wake,
     listen_fd: sys.Fd,
     conns: [conns_max]Conn = @splat(.{}),
     stop_requested: std.atomic.Value(bool) = .init(false),
     stats: Stats = .{},
-    /// Awake time is counted from the state's last clock, across restarts and reboots.
-    awake_base: u64,
-    awake_at_start: u64,
     next_clock_ns: u64,
     /// While set, the listening socket is not waited on, until this awake time: a connection
     /// that could not be taken stays waiting, and would wake the loop again at once.
     accept_paused_until: ?u64 = null,
     // Buffers, made once at start.
     out_buf: *socket.FrameBuf,
-    body_buf: *[api.body_size_max]u8,
-    request: *api.Request,
     read_request: *api.Read,
     reply: *api.ReplyBody,
-    /// The key of `api.secretValueDigest`, kept in `engine/seal.key` so that a `secrets.add`
-    /// sent again after a restart is the same call.
-    seal_key: [32]u8,
-    outputs: *core.Outputs,
     batch: *core.events.Batch,
     chunk: *api.StateChunk,
     projection: *core.projection.Projection,
@@ -160,25 +149,8 @@ pub const Engine = struct {
         self.gpa = gpa;
         self.opts = opts;
         self.ops = opts.ops;
-        self.dir = try datadir.openWithSys(opts.ops, opts.data);
-        errdefer self.dir.release();
-        self.seal_key = try datadir.loadSealKey(&self.dir);
-        errdefer std.crypto.secureZero(u8, &self.seal_key);
-        self.store = try store_mod.Store.open(gpa, &self.dir, opts.save_every);
-        errdefer self.store.deinit();
-        self.vault = try secret_vault.Vault.init(gpa);
-        errdefer self.vault.deinit();
-        self.recording = try recording.Recording.open(gpa, &self.dir, &self.vault, @backingInt(self.store.state.history));
-        errdefer self.recording.close();
-        self.recording.catchUp(self.store.state, self.store.last_wall_ns) catch |err| switch (err) {
-            error.WriteFailed => return error.WriteFailed,
-            error.OutOfMemory => return error.OutOfMemory,
-            error.Damaged => return error.Damaged,
-            error.VersionUnsupported => return error.VersionUnsupported,
-            error.ReadFailed => return error.ReadFailed,
-            error.NameTooLong => return error.NameTooLong,
-            error.RecordAheadOfEngine => return error.RecordAheadOfEngine,
-        };
+        try self.rt.open(gpa, opts.ops, .{ .data = opts.data, .save_every = opts.save_every, .crash_after_flushes = opts.crash_after_flushes });
+        errdefer self.rt.close(.crash);
         self.wake = try sys.Wake.init();
         errdefer self.wake.deinit();
         self.sink = .{};
@@ -188,23 +160,15 @@ pub const Engine = struct {
         self.conns = @splat(.{});
         self.stop_requested = .init(false);
         self.stats = .{};
-        self.awake_base = self.store.state.awake_ns;
-        self.awake_at_start = try self.ops.awakeNs();
         self.next_clock_ns = 0;
         self.accept_paused_until = null;
 
         self.out_buf = try gpa.create(socket.FrameBuf);
         errdefer gpa.destroy(self.out_buf);
-        self.body_buf = try gpa.create([api.body_size_max]u8);
-        errdefer gpa.destroy(self.body_buf);
-        self.request = try gpa.create(api.Request);
-        errdefer gpa.destroy(self.request);
         self.read_request = try gpa.create(api.Read);
         errdefer gpa.destroy(self.read_request);
         self.reply = try gpa.create(api.ReplyBody);
         errdefer gpa.destroy(self.reply);
-        self.outputs = try gpa.create(core.Outputs);
-        errdefer gpa.destroy(self.outputs);
         self.batch = try gpa.create(core.events.Batch);
         errdefer gpa.destroy(self.batch);
         self.chunk = try gpa.create(api.StateChunk);
@@ -213,7 +177,7 @@ pub const Engine = struct {
         errdefer gpa.destroy(self.projection);
 
         var sock_buf: sys.PathBuf = undefined;
-        const sock = self.dir.socketPath(&sock_buf) catch |err| switch (err) {
+        const sock = self.rt.dir.socketPath(&sock_buf) catch |err| switch (err) {
             error.NameTooLong => return error.SocketPathTooLong,
         };
         self.listen_fd = socket.listen(sock) catch |err| switch (err) {
@@ -234,7 +198,7 @@ pub const Engine = struct {
         self.opts.driver.attach(null);
         for (&self.conns) |*c| self.closeConn(c);
         var sock_buf: sys.PathBuf = undefined;
-        const sock = self.dir.socketPath(&sock_buf) catch |err| switch (err) {
+        const sock = self.rt.dir.socketPath(&sock_buf) catch |err| switch (err) {
             error.NameTooLong => @as(?[:0]const u8, null),
         };
         // A socket file left behind is removed by the next start; failing here loses nothing.
@@ -242,33 +206,20 @@ pub const Engine = struct {
             error.WriteFailed => {},
         };
         socket.close(self.listen_fd);
-        switch (how) {
-            // The log replays what a failed save leaves out.
-            .clean => self.store.saveNow() catch |err| switch (err) {
-                error.WriteFailed => {},
-            },
-            .crash => {},
-        }
         std.crypto.secureZero(u8, self.out_buf);
-        std.crypto.secureZero(u8, self.body_buf);
-        std.crypto.secureZero(u8, std.mem.asBytes(self.request));
         std.crypto.secureZero(u8, std.mem.asBytes(self.read_request));
         std.crypto.secureZero(u8, std.mem.asBytes(self.reply));
-        std.crypto.secureZero(u8, &self.seal_key);
         self.gpa.destroy(self.projection);
         self.gpa.destroy(self.chunk);
         self.gpa.destroy(self.batch);
-        self.gpa.destroy(self.outputs);
         self.gpa.destroy(self.reply);
         self.gpa.destroy(self.read_request);
-        self.gpa.destroy(self.request);
-        self.gpa.destroy(self.body_buf);
         self.gpa.destroy(self.out_buf);
         self.wake.deinit();
-        self.recording.close();
-        self.vault.deinit();
-        self.store.deinit();
-        self.dir.release();
+        switch (how) {
+            .clean => self.rt.close(.clean),
+            .crash => self.rt.close(.crash),
+        }
         const gpa = self.gpa;
         gpa.destroy(self);
     }
@@ -280,13 +231,7 @@ pub const Engine = struct {
     }
 
     pub fn state(self: *const Engine) *const core.State {
-        return self.store.state;
-    }
-
-    /// The awake time the core counts in, at the machine's awake time `now`: from the state's
-    /// last clock, across restarts and reboots.
-    fn awakeOf(self: *const Engine, now: u64) u64 {
-        return self.awake_base +| (now -| self.awake_at_start);
+        return self.rt.store.state;
     }
 
     fn ms(n: u32) u64 {
@@ -298,7 +243,7 @@ pub const Engine = struct {
     /// or the drivers.
     pub fn run(self: *Engine) RunError!void {
         // Effects still under way when the engine stopped are handed out again.
-        for (self.store.state.operations.constSlice()) |*op| self.issue(&op.effectRow());
+        for (self.rt.store.state.operations.constSlice()) |*op| self.issue(&op.effectRow());
         self.next_clock_ns = (try self.ops.awakeNs()) + ms(self.opts.clock_interval_ms);
         var fds: [conns_max + 2]socket.PollFd = undefined;
         var owners: [conns_max + 2]?usize = undefined;
@@ -418,6 +363,8 @@ pub const Engine = struct {
                 return;
             },
         }
+        // A clock that cannot be read stops the loop: the connection it was taking goes with it.
+        errdefer socket.close(fd);
         const now = try self.ops.awakeNs();
         const slot = self.freeSlot() orelse {
             socket.close(fd);
@@ -599,7 +546,7 @@ pub const Engine = struct {
             error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return self.closeWith(c, .invalid_input),
         };
         if (std.mem.indexOfScalar(u16, h.versions.constSlice(), api.version) == null) return self.closeWith(c, .version_unsupported);
-        const w: api.Welcome = .{ .version = api.version, .history = self.store.state.history, .last_event = self.store.state.lastEvent() };
+        const w: api.Welcome = .{ .version = api.version, .history = self.rt.store.state.history, .last_event = self.rt.store.state.lastEvent() };
         self.send(c, .welcome, 0, 0, &w);
         c.ready = true;
     }
@@ -608,46 +555,50 @@ pub const Engine = struct {
     // Inputs
     // -----------------------------------------------------------------------------------------
 
-    /// A register or a mutating request.
+    /// A register or a mutating request: the runtime seals, validates, guards and applies it,
+    /// and answers the caller only once it is durable.
     fn call(self: *Engine, c: *Conn, msg: *const socket.Message) RunError!void {
-        var frame: input.Frame = .{ .origin = self.opts.origin, .header = msg.header, .sealed = "" };
-        // A secret's value is taken out of `secrets.add` before the core sees the call. It
-        // points into the frame's body, which `onFrame` wipes after the message.
-        var secret_value: ?[]const u8 = null;
-        const is_request = switch (msg.header.kind) {
-            .request => true,
-            .register => false,
-            .hello, .welcome, .registered, .reply, .read, .state, .follow, .events, .resync, .error_msg => false,
-        };
-        defer std.crypto.secureZero(u8, self.body_buf);
-        defer std.crypto.secureZero(u8, std.mem.asBytes(self.request));
-        if (is_request) switch (inputs.seal(&self.seal_key, self.opts.origin, msg.header, msg.body, self.body_buf, self.request)) {
-            .refused => |code| return self.callRefused(c, msg, code),
-            .ok => |sealed| {
-                frame = sealed.frame;
-                secret_value = sealed.secret_value;
-            },
-        };
-        const raw: input.Raw = .{ .frame = frame };
-        const in = input.validate(&raw) catch |err| return self.callRefused(c, msg, input.refusal(err));
-        if (is_request and inputs.labelRefused(self.store.state, &self.vault, &in, frame.sealed)) {
-            return self.callRefused(c, msg, .invalid_input);
-        }
-        try self.applyInput(&in, secret_value);
-        const core_answer = self.outputs.answer orelse return;
-        switch (core_answer) {
-            .registered => |id| {
-                const body: api.Registered = .{ .session = id };
-                self.send(c, .registered, @backingInt(id), 0, &body);
-            },
-            .reply => |reply| {
-                try inputs.keepRepeatedValue(self.store.state, &self.vault, reply, secret_value);
-                self.reply.* = .{ .call = reply };
-                self.sendReply(c, msg);
-            },
-        }
-        try self.publish();
+        try self.rt.call(self.opts.origin, msg.header, msg.body, CallSink{ .engine = self, .c = c, .msg = msg });
     }
+
+    /// What leaves the engine for a call: its answer to the connection it came on, then its
+    /// events and effects.
+    const CallSink = struct {
+        engine: *Engine,
+        c: *Conn,
+        msg: *const socket.Message,
+
+        pub fn applied(_: CallSink, _: *const core.State) void {}
+
+        pub fn answer(s: CallSink, a: runtime.Answer) void {
+            switch (a) {
+                .refused => |code| s.engine.callRefused(s.c, s.msg, code),
+                .registered => |id| {
+                    const body: api.Registered = .{ .session = id };
+                    s.engine.send(s.c, .registered, @backingInt(id), 0, &body);
+                },
+                .reply => |reply| {
+                    s.engine.reply.* = .{ .call = reply };
+                    s.engine.sendReply(s.c, s.msg);
+                },
+            }
+        }
+
+        pub fn publish(s: CallSink, outputs: *const core.Outputs) void {
+            s.engine.publish(outputs);
+        }
+    };
+
+    /// What leaves the engine for a driver's word or a tick: its events and effects.
+    const DriverSink = struct {
+        engine: *Engine,
+
+        pub fn applied(_: DriverSink, _: *const core.State) void {}
+
+        pub fn publish(s: DriverSink, outputs: *const core.Outputs) void {
+            s.engine.publish(outputs);
+        }
+    };
 
     /// Refuses a request before the core sees it. The reply carries the number 0, not the
     /// request's: the core did not take the number, and the caller sends its next call with it.
@@ -656,44 +607,20 @@ pub const Engine = struct {
         self.send(c, .reply, msg.header.session, 0, self.reply);
     }
 
-    /// Applies one validated input and, when it changed the state, makes it durable: its slot,
-    /// then its record lines, both flushed. Nothing it produced has left the engine yet.
-    /// `secret_value` is the value of a `secrets.add`: it goes into the vault before the input's
-    /// record lines are written, so they are written with it known.
-    fn applyInput(self: *Engine, in: *const input.Input, secret_value: ?[]const u8) RunError!void {
-        core.apply(self.store.state, in, self.outputs) catch |err| switch (err) {
-            error.CountersExhausted => return error.CountersExhausted,
-        };
-        // The core asks for the clock when a pending link is due to expire.
-        if (self.outputs.deadline_awake_ns) |due| {
-            const local = self.awake_at_start +| (due -| self.awake_base);
-            if (local < self.next_clock_ns) self.next_clock_ns = local;
-        }
-        if (!self.outputs.changed) return;
-        const wall_ns = try self.store.append(&in.body);
-        self.stats.inputs_flushed += 1;
-        if (self.opts.crash_after_flushes) |n| {
-            if (self.stats.inputs_flushed >= n) return error.Crashed;
-        }
-        try inputs.followAndRecord(self.store.state, &self.vault, &self.recording, self.outputs.events, secret_value, wall_ns);
-    }
-
-    /// Once an input is durable and its caller answered: the events to every follower, the
-    /// effects to the driver, and a save when one is due.
-    fn publish(self: *Engine) RunError!void {
+    /// Once an input is durable and its caller answered: the events to every follower and the
+    /// effects to the driver.
+    fn publish(self: *Engine, outputs: *const core.Outputs) void {
         for (&self.conns) |*c| {
             if (c.live() and c.follow != null) self.pushEvents(c);
         }
-        try inputs.noteEffects(&self.recording, self.outputs);
-        for (self.outputs.effects.constSlice()) |*row| self.issue(row);
-        try self.store.saveIfDue();
+        for (outputs.effects.constSlice()) |*row| self.issue(row);
     }
 
     fn issue(self: *Engine, row: *const core.EffectRow) void {
         switch (row.effect) {
             // A secret whose value the engine does not hold, as after a restart before it is
             // added again, cannot be handed to a computer: attaching it fails by name.
-            .attach_secret => |e| if (!self.vault.has(e.secret)) {
+            .attach_secret => |e| if (!self.rt.vault.has(e.secret)) {
                 self.sink.complete(row, .{ .failed = .failed }) catch |err| switch (err) {
                     // The sink keeps a place for the result of every operation under way, and
                     // this effect is answered here only: its place is free.
@@ -709,32 +636,22 @@ pub const Engine = struct {
     }
 
     fn fromDriver(self: *Engine, pending: drivers.Sink.Pending) RunError!void {
-        var raw: input.Raw = switch (pending) {
+        const raw: input.Raw = switch (pending) {
             .driver => |d| .{ .driver = d },
             .observation => |o| .{ .observation = o },
         };
-        switch (inputs.redactObservation(self.gpa, &self.vault, &raw)) {
-            .keep => {},
-            .drop => return,
-        }
-        // A driver's word that fails validation is dropped: nothing it said reaches the core.
-        const in = input.validate(&raw) catch |err| switch (err) {
-            error.InvalidInput, error.InvalidHost, error.VersionUnsupported => return,
-        };
-        try self.applyInput(&in, null);
-        try self.publish();
+        try self.rt.fromDriver(raw, DriverSink{ .engine = self });
     }
 
     fn tickClock(self: *Engine) RunError!void {
+        // The core asks for the clock when a pending link is due to expire.
+        if (self.rt.takeClockDue()) |due| {
+            if (due < self.next_clock_ns) self.next_clock_ns = due;
+        }
         const now = try self.ops.awakeNs();
         if (now < self.next_clock_ns) return;
         self.next_clock_ns = now + ms(self.opts.clock_interval_ms);
-        const raw: input.Raw = .{ .clock = .{ .awake_ns = self.awakeOf(now) } };
-        const in = input.validate(&raw) catch |err| switch (err) {
-            error.InvalidInput, error.InvalidHost, error.VersionUnsupported => return,
-        };
-        try self.applyInput(&in, null);
-        try self.publish();
+        try self.rt.tick(now, DriverSink{ .engine = self });
     }
 
     // -----------------------------------------------------------------------------------------
@@ -752,7 +669,7 @@ pub const Engine = struct {
 
     /// Sends a follower every flushed event after its number, or `resync`.
     fn pushEvents(self: *Engine, c: *Conn) void {
-        const st = self.store.state;
+        const st = self.rt.store.state;
         while (c.follow) |*f| {
             switch (core.events.read(.none, &st.ring, st.history, f.history, @fromBackingInt(f.after), self.batch)) {
                 .resync => {
@@ -802,7 +719,7 @@ pub const Engine = struct {
             error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return self.readRefused(c, msg, .invalid_input),
         };
         // A read of another history would page through rows that are not this history's.
-        if (self.read_request.history != self.store.state.history) return self.readRefused(c, msg, .session_evicted);
+        if (self.read_request.history != self.rt.store.state.history) return self.readRefused(c, msg, .session_evicted);
         const call_value = &self.read_request.call;
         const how = self.answer(call_value) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -810,7 +727,7 @@ pub const Engine = struct {
         switch (how) {
             .reply => self.sendReply(c, msg),
             .snapshot => {
-                self.projection.fill(self.store.state);
+                self.projection.fill(self.rt.store.state);
                 const bytes = try self.encodedAlloc(core.projection.Projection, self.projection);
                 defer self.gpa.free(bytes);
                 self.sendStateChunks(c, msg, bytes);
@@ -853,8 +770,8 @@ pub const Engine = struct {
         var i: usize = 0;
         while (i < count) : (i += 1) {
             const part = bytes[i * size .. @min(bytes.len, (i + 1) * size)];
-            self.chunk.history = self.store.state.history;
-            self.chunk.event_seq = self.store.state.lastEvent();
+            self.chunk.history = self.rt.store.state.history;
+            self.chunk.event_seq = self.rt.store.state.lastEvent();
             self.chunk.index = @intCast(i);
             self.chunk.count = @intCast(count);
             self.chunk.bytes = api.ChunkBytes.init(part) catch |err| switch (err) {
@@ -886,7 +803,7 @@ pub const Engine = struct {
     }
 
     fn answer(self: *Engine, call_value: *const api.ReadCall) error{OutOfMemory}!Answered {
-        const st = self.store.state;
+        const st = self.rt.store.state;
         switch (call_value.*) {
             .engine => |e| switch (e) {
                 .status => {
@@ -894,7 +811,7 @@ pub const Engine = struct {
                         .version = api.version,
                         .history = st.history,
                         .event_seq = st.lastEvent(),
-                        .recorder_acked_seq = @fromBackingInt(recording.Recording.lastEngineEvent(&self.recording.engine_scope)),
+                        .recorder_acked_seq = @fromBackingInt(recording.Recording.lastEngineEvent(&self.rt.recording.engine_scope)),
                         .recorder_state = .running,
                         .computers_count = st.computers.len,
                     } } };
@@ -1002,7 +919,7 @@ pub const Engine = struct {
             .record => |r| switch (r) {
                 .query => |q| return self.recordQuery(&q),
                 .head => |h| {
-                    const scope = self.recording.existingScope(@backingInt(h.computer)) orelse {
+                    const scope = self.rt.recording.existingScope(@backingInt(h.computer)) orelse {
                         if (indexOf(&st.computers, h.computer) == null) return self.refuse(.unknown_computer);
                         return self.refuse(.record_behind);
                     };
@@ -1014,7 +931,7 @@ pub const Engine = struct {
                     return .reply;
                 },
                 .verify => |v| {
-                    const scope = self.recording.existingScope(@backingInt(v.computer)) orelse return self.refuse(.unknown_computer);
+                    const scope = self.rt.recording.existingScope(@backingInt(v.computer)) orelse return self.refuse(.unknown_computer);
                     // Through the scope's writer: its files must end at the line it last wrote, so
                     // a segment or a head taken away while the directory stays shows too.
                     const rep = scope.verify() catch |err| switch (err) {
@@ -1040,8 +957,8 @@ pub const Engine = struct {
 
     /// The stored lines of a computer's record that match `q`.
     fn scopeLines(self: *Engine, computer: api.ComputerId, q: recorder.Query) error{OutOfMemory}!union(enum) { text: []u8, page: recorder.Page, refused: api.ErrorCode } {
-        const scope = self.recording.existingScope(@backingInt(computer)) orelse {
-            if (indexOf(&self.store.state.computers, computer) == null) return .{ .refused = .unknown_computer };
+        const scope = self.rt.recording.existingScope(@backingInt(computer)) orelse {
+            if (indexOf(&self.rt.store.state.computers, computer) == null) return .{ .refused = .unknown_computer };
             return .{ .text = try self.gpa.alloc(u8, 0) };
         };
         var out: std.ArrayList(u8) = .empty;
@@ -1066,7 +983,7 @@ pub const Engine = struct {
     /// refused here rather than handed out. The engine's own words in a line are not looked at,
     /// so a short value such as `1` never refuses a clean record.
     fn linesLeak(self: *const Engine, lines: []const receipts.Line) bool {
-        return receipts.anyString(lines, &self.vault, vaultHolds);
+        return receipts.anyString(lines, &self.rt.vault, vaultHolds);
     }
 
     fn textLeaks(self: *const Engine, text: []const u8) error{OutOfMemory}!bool {
@@ -1081,8 +998,8 @@ pub const Engine = struct {
     }
 
     fn recordQuery(self: *Engine, q: *const api.RecordQuery) error{OutOfMemory}!Answered {
-        const scope = self.recording.existingScope(@backingInt(q.computer)) orelse {
-            if (indexOf(&self.store.state.computers, q.computer) == null) return self.refuse(.unknown_computer);
+        const scope = self.rt.recording.existingScope(@backingInt(q.computer)) orelse {
+            if (indexOf(&self.rt.store.state.computers, q.computer) == null) return self.refuse(.unknown_computer);
             self.reply.* = .{ .read = .{ .record_query = .{ .lines = .{}, .next_seq = null } } };
             return .reply;
         };
@@ -1227,7 +1144,7 @@ pub const Engine = struct {
     /// The receipt named `id`, searched for in every computer's record of this history. A record
     /// that does not read is said so by name, never taken for one without the receipt.
     fn findReceipt(self: *Engine, arena: std.mem.Allocator, id: api.ReceiptId) error{OutOfMemory}!union(enum) { ok: Found, refused: api.ErrorCode } {
-        for (self.recording.computers.keys()) |computer| {
+        for (self.rt.recording.computers.keys()) |computer| {
             const p = switch (try self.parsedRecord(arena, @fromBackingInt(computer))) {
                 .refused => |code| return .{ .refused = code },
                 .ok => |p| p,
@@ -1366,7 +1283,7 @@ pub const Engine = struct {
         // The data directory, and every directory above it, by device and inode: a path that
         // differs only in case on a volume that ignores case still names the same one.
         var data_buf: [sys.path_max]u8 = undefined;
-        const data = self.ops.realpath(self.dir.root[0..self.dir.root_len :0], &data_buf) catch return .not_allowed;
+        const data = self.ops.realpath(self.rt.dir.rootZ(), &data_buf) catch return .not_allowed;
         var data_ids: [64]sys.Info = undefined;
         var data_depth: usize = 0;
         {
@@ -1578,6 +1495,7 @@ test {
     _ = secret_vault;
     _ = recording;
     _ = inputs;
+    _ = runtime;
 }
 
 test "a checkpoint's line names its parent, and one that does not falls back" {
@@ -1613,4 +1531,117 @@ test "a parent that is there and does not read is damage, never a line written b
             return err;
         };
     }
+}
+
+/// What the runtime hands out to a test that calls it without a socket: the answer to the last
+/// call.
+const TestSink = struct {
+    answered: ?runtime.Answer = null,
+
+    pub fn applied(_: *TestSink, _: *const core.State) void {}
+    pub fn answer(s: *TestSink, a: runtime.Answer) void {
+        s.answered = a;
+    }
+    pub fn publish(_: *TestSink, _: *const core.Outputs) void {}
+};
+
+/// An engine whose runtime is open on `ops`, with no socket, a computer and two labelled
+/// checkpoints taken of it: a receipt between them, and lines in its record. Only what reads
+/// need is made; `gpa` is what the reads allocate with.
+fn readyForReads(e: *Engine, gpa: std.mem.Allocator, ops: *const sys.Sys) !void {
+    const setup_gpa = std.testing.allocator;
+    e.gpa = gpa;
+    e.ops = ops;
+    e.opts = .{ .data = "/data", .driver = undefined, .ops = ops };
+    e.reply = try setup_gpa.create(api.ReplyBody);
+    errdefer setup_gpa.destroy(e.reply);
+    try e.rt.open(setup_gpa, ops, .{ .data = "/data", .segment_size_max = 700 });
+    errdefer e.rt.close(.crash);
+    var sink: TestSink = .{};
+    const hdr = struct {
+        fn of(kind: api.Kind, session: u64, number: u64, body: []const u8) api.Header {
+            return .{ .version = api.version, .kind = kind, .body_size = @intCast(body.len), .body_crc = api.crc32c(body), .session = session, .number = number };
+        }
+    }.of;
+    try e.rt.call(.host, hdr(.register, 0, 0, ""), "", &sink);
+    const session = @backingInt(sink.answered.?.registered);
+    var number: u64 = 1;
+    const body = try setup_gpa.create([api.body_size_max]u8);
+    defer setup_gpa.destroy(body);
+    var main: ?api.ComputerId = null;
+    for (0..4) |step| {
+        const call: api.MutationCall = switch (step) {
+            0 => .{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } },
+            1 => .{ .network = .{ .allow_host = .{ .computer = main.?, .host = try api.Host.init("pypi.org") } } },
+            else => .{ .checkpoints = .{ .create = .{ .computer = main.?, .label = try api.Label.init(if (step == 2) "one" else "two") } } },
+        };
+        const request: api.Request = .{ .history = e.rt.state().history, .call = call };
+        const bytes = try api.encodeToBuffer(api.Request, &request, body);
+        try e.rt.call(.host, hdr(.request, session, number, bytes), bytes, &sink);
+        number += 1;
+        main = e.rt.state().computers.items[0].id;
+        // The driver answers every effect under way: done.
+        while (e.rt.state().operations.len > 0) {
+            const row = e.rt.state().operations.items[0].effectRow();
+            try e.rt.fromDriver(.{ .driver = .{ .effect = row.id, .op = row.op, .outcome = .ok } }, &sink);
+        }
+    }
+}
+
+fn readsLife(gpa: std.mem.Allocator) !void {
+    var sim: io.sim_sys.SimSys = .init(std.testing.allocator, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try std.testing.allocator.create(Engine);
+    defer std.testing.allocator.destroy(e);
+    try readyForReads(e, gpa, &ops);
+    defer {
+        e.rt.close(.crash);
+        std.testing.allocator.destroy(e.reply);
+    }
+    const st = e.rt.state();
+    const main = st.computers.items[0].id;
+    const one: api.CheckpointId = @fromBackingInt(1);
+    const two: api.CheckpointId = @fromBackingInt(2);
+    // A receipt is named by the checkpoint it ends at.
+    const receipt: api.ReceiptId = @fromBackingInt(2);
+    const reads = [_]api.ReadCall{
+        .{ .engine = .status },
+        .{ .engine = .snapshot },
+        .{ .computers = .list },
+        .{ .computers = .{ .get = .{ .computer = main } } },
+        .{ .network = .{ .list_hosts = .{ .computer = main } } },
+        .{ .secrets = .{ .list = .{ .after = null } } },
+        .{ .checkpoints = .{ .list = .{ .computer = main, .after = null } } },
+        .{ .links = .{ .list_pending = .{ .after = null } } },
+        .{ .ports = .{ .list = .{ .computer = null } } },
+        .{ .record = .{ .query = .{ .computer = main, .since_ns = null, .until_ns = null, .kinds = null, .is = .all, .limit = null, .after_seq = null } } },
+        .{ .record = .{ .head = .{ .computer = main } } },
+        .{ .record = .{ .verify = .{ .computer = main } } },
+        .{ .receipts = .{ .list = .{ .computer = main, .since_ns = null, .until_ns = null, .after = null } } },
+        .{ .receipts = .{ .get = .{ .by_id = receipt } } },
+        .{ .receipts = .{ .get = .{ .between = .{ .computer = main, .from = one, .to = two } } } },
+        .{ .receipts = .{ .@"export" = .{ .receipt = receipt, .format = .markdown, .include_record = true, .include_diffs = false, .dest_path = null } } },
+        .{ .receipts = .{ .@"export" = .{ .receipt = receipt, .format = .jsonl, .include_record = true, .include_diffs = false, .dest_path = null } } },
+    };
+    for (&reads) |*read_call| {
+        switch (try e.answer(read_call)) {
+            .reply, .snapshot => {},
+            .text_chunks => |text| gpa.free(text),
+        }
+        switch (e.reply.*) {
+            .read => |r| switch (r) {
+                .refused => |code| {
+                    std.debug.print("{t} refused: {t}\n", .{ std.meta.activeTag(read_call.*), code });
+                    return error.TestUnexpectedResult;
+                },
+                else => {},
+            },
+            .call => return error.TestUnexpectedResult,
+        }
+    }
+}
+
+test "the answers to every read and to an export, every allocation failed" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, readsLife, .{});
 }
