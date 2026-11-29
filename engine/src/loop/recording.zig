@@ -409,10 +409,17 @@ pub fn writeEventFields(jw: *json.Stringify, event: *const api.Event, filter: ?j
     }
 }
 
-/// A decimal number, or null for anything else.
+/// A decimal number as the engine writes one: digits only, with no sign and no leading zero; null
+/// for anything else, so no two names read as one number.
 pub fn parseU64(text: []const u8) ?u64 {
+    if (text.len == 0 or (text.len > 1 and text[0] == '0')) return null;
+    for (text) |c| {
+        if (c < '0' or c > '9') return null;
+    }
     return std.fmt.parseInt(u64, text, 10) catch |err| switch (err) {
-        error.Overflow, error.InvalidCharacter => null,
+        error.Overflow => null,
+        // Every byte is a digit.
+        error.InvalidCharacter => null,
     };
 }
 

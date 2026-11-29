@@ -40,6 +40,8 @@ const modules = [_]Mod{
     .{ .name = "test_record_version", .root = "test/record_version_test.zig", .imports = &suite_imports, .header = true, .step = "test-record-version", .about = "Old records stay readable" },
     .{ .name = "test_c_api", .root = "test/c_api_test.zig", .imports = &suite_imports, .header = true, .step = "test-c-api", .about = "The C interface: handles, buffers, leaks and clients in lockstep" },
     .{ .name = "test_engine", .root = "test/engine_test.zig", .imports = &suite_imports, .header = true, .step = "test-engine", .about = "The engine's loop: durability, replay, restart and the record" },
+    .{ .name = "test_oom", .root = "test/oom_test.zig", .imports = &suite_imports, .step = "test-oom", .about = "Every allocation of every entry point that allocates, failed" },
+    .{ .name = "test_fuzz", .root = "test/fuzz_test.zig", .imports = &suite_imports, .step = "test-fuzz", .about = "Every parser on its corpus, its limits and its round trips; with --fuzz, fuzzed" },
 };
 
 /// What the suites of `test/` import: every module of the engine.

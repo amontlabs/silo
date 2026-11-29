@@ -1,0 +1,346 @@
+//! Every allocation that can fail, failed (`tigerstyle-by-place`: the loop, the recorder and the
+//! client allocate under a cap, and never swallow a failure). Each entry point that allocates
+//! is run once for every allocation it makes, that allocation failing: it must return
+//! `OutOfMemory`, free everything it took, close every descriptor it opened and stop on no
+//! assertion. One that carries on after an allocation failed, without saying so, is caught too
+//! (`SwallowedOutOfMemoryError`).
+//!
+//! The core, the protocol's codec and the saved formats allocate nothing: they read into and
+//! write from buffers given to them. They are reached here through the store and the record,
+//! which allocate those buffers.
+
+const std = @import("std");
+const engine = @import("engine");
+const io = @import("io");
+const recorder = @import("recorder");
+const receipts = @import("receipts");
+const loop = @import("loop");
+const client_mod = @import("client");
+const silo = @import("silo_client");
+
+const api = engine.api;
+const core = engine.core;
+const sys = io.sys;
+const json = io.json;
+const SimSys = io.sim_sys.SimSys;
+const Vault = loop.secret_vault.Vault;
+const testing = std.testing;
+
+/// The machine of one run: allocated by the test's own allocator, never the one that fails, so
+/// that only the code under test meets the failure.
+fn machine() SimSys {
+    return .init(testing.allocator, .{});
+}
+
+/// Fails unless every descriptor the code under test opened is closed.
+fn expectClosed(sim: *const SimSys) !void {
+    if (sim.openFds() != 0) return error.DescriptorLeaked;
+}
+
+const value = "TOPSECRET_ALPHA_9999";
+
+// ---------------------------------------------------------------------------------------------
+// The vault, JSON, receipts
+// ---------------------------------------------------------------------------------------------
+
+fn vaultRedact(gpa: std.mem.Allocator) !void {
+    var v = try Vault.init(gpa);
+    defer v.deinit();
+    try v.put(@fromBackingInt(1), value);
+    try v.put(@fromBackingInt(2), "ALPHA_9999_TAILPIECE");
+    const text = "u=" ++ value ++ "&b=VE9QU0VDUkVUX0FMUEhBXzk5OTk&o=TOPSECRET_ALPHA_9999_TAILPIECE";
+    const out = try v.redact(gpa, text);
+    defer gpa.free(out);
+    try testing.expect(std.mem.indexOf(u8, out, "ALPHA") == null);
+}
+
+test "the vault's redaction, every allocation failed" {
+    try testing.checkAllAllocationFailures(testing.allocator, vaultRedact, .{});
+}
+
+fn jsonOfState(gpa: std.mem.Allocator, state: *const core.State) !void {
+    const view = try gpa.create(core.projection.Projection);
+    defer gpa.destroy(view);
+    view.fill(state);
+    const bytes = try json.alloc(gpa, core.projection.Projection, view);
+    defer gpa.free(bytes);
+    try testing.expect(bytes.len > 0);
+}
+
+/// A filter that allocates for every string, as the record's does.
+const Upper = struct {
+    fn filter(_: *const anyopaque, gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]u8 {
+        const out = try gpa.dupe(u8, text);
+        for (out) |*c| c.* = std.ascii.toUpper(c.*);
+        return out;
+    }
+};
+
+fn jsonFiltered(gpa: std.mem.Allocator, state: *const core.State) !void {
+    const view = try gpa.create(core.projection.Projection);
+    defer gpa.destroy(view);
+    view.fill(state);
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    var jw: json.Stringify = .{ .writer = &aw.writer };
+    const marker: u8 = 0;
+    json.writeFiltered(&jw, core.projection.Projection, view, .{ .ctx = &marker, .filter_fn = Upper.filter, .gpa = gpa }) catch |err| switch (err) {
+        // The writer and the filter fail only for memory.
+        error.WriteFailed => return error.OutOfMemory,
+    };
+    try testing.expect(std.mem.indexOf(u8, aw.written(), "\"MAIN\"") != null);
+}
+
+test "JSON of a whole state, plain and through a filter that allocates, every allocation failed" {
+    const state = try testing.allocator.create(core.State);
+    defer testing.allocator.destroy(state);
+    core.invariants.fixture(state);
+    try testing.checkAllAllocationFailures(testing.allocator, jsonOfState, .{state});
+    try testing.checkAllAllocationFailures(testing.allocator, jsonFiltered, .{state});
+}
+
+const record_text =
+    \\{"v":1,"seq":1,"prev":"00","time":"2026-11-28T10:00:00.000000000Z","computer":"c1","source":{"engine_event":3},"is":"fact","kind":"computer_checkpoint","computer_id":1,"checkpoint":1,"label":"first"}
+    \\{"v":1,"seq":2,"prev":"00","time":"2026-11-28T10:01:00.000000000Z","computer":"c1","source":{"outside":"boundary"},"is":"fact","kind":"host_reached","host":"pypi.org","bytes_out":10,"bytes_in":2000}
+    \\{"v":1,"seq":3,"prev":"00","time":"2026-11-28T10:01:30.000000000Z","computer":"c1","source":{"outside":"probe"},"is":"fact","kind":"file_change","path":"/src/a.zig"}
+    \\{"v":1,"seq":4,"prev":"00","time":"2026-11-28T10:02:00.000000000Z","computer":"c1","source":{"outside":"probe"},"is":"report","kind":"agent_summary","text":"I fixed the tests."}
+    \\{"v":1,"seq":5,"prev":"00","time":"2026-11-28T10:03:00.000000000Z","computer":"c1","source":{"engine_event":9},"is":"fact","kind":"computer_checkpoint","computer_id":1,"checkpoint":2,"parent":1}
+    \\
+;
+
+fn receiptsEveryFormat(gpa: std.mem.Allocator) !void {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const lines = try receipts.parseLines(a, record_text);
+    const all = try receipts.marks(a, lines);
+    const r = try receipts.receiptEndingAt("c1", lines, all, 2);
+    for ([_]receipts.Format{ .markdown, .jsonl }) |format| {
+        const text = try receipts.render(a, &r, format, true, true);
+        try testing.expect(text.len > 0);
+    }
+    const b = try receipts.bundle(a, &r, true, true);
+    try testing.expect(b.receipt_md.len > 0);
+}
+
+test "receipts read, rendered and bundled, every allocation failed" {
+    try testing.checkAllAllocationFailures(testing.allocator, receiptsEveryFormat, .{});
+}
+
+// ---------------------------------------------------------------------------------------------
+// The recorder
+// ---------------------------------------------------------------------------------------------
+
+const Note = struct {
+    n: u64,
+
+    pub fn writeFields(f: @This(), jw: *json.Stringify) json.Error!void {
+        try jw.objectField("n");
+        try jw.write(f.n);
+    }
+};
+
+const t0: i64 = 1_764_288_000_000_000_000;
+
+/// A scope with committed lines over three segments, and two lines past its head, as a stop
+/// leaves them: its open recovers them.
+fn writtenScope(sim: *SimSys) !void {
+    sim.mkdirDurable("/r");
+    const ops = sim.ops();
+    var scope = try recorder.Scope.openWithSys(testing.allocator, &ops, "/r/c1", 1);
+    defer scope.close();
+    scope.segment_size_max = 400;
+    for (1..9) |n| try scope.append(t0 + @as(i64, @intCast(n)), .fact, "note", .{ .outside = "test" }, Note{ .n = n });
+    try scope.commit();
+    try scope.append(t0 + 10, .fact, "note", .{ .outside = "test" }, Note{ .n = 10 });
+    try scope.append(t0 + 11, .fact, "note", .{ .outside = "test" }, Note{ .n = 11 });
+    scope.closeFd();
+}
+
+fn scopeLife(gpa: std.mem.Allocator) !void {
+    var sim = machine();
+    defer sim.deinit();
+    try writtenScope(&sim);
+    const ops = sim.ops();
+    // What the scope opened is closed whether it ends well or not.
+    scopeWork(gpa, &ops) catch |err| {
+        try expectClosed(&sim);
+        return err;
+    };
+    try expectClosed(&sim);
+}
+
+fn scopeWork(gpa: std.mem.Allocator, ops: *const sys.Sys) !void {
+    {
+        var scope = try recorder.Scope.openWithSys(gpa, ops, "/r/c1", 1);
+        defer scope.close();
+        scope.segment_size_max = 400;
+        try scope.append(t0 + 12, .fact, "note", .{ .outside = "test" }, Note{ .n = 12 });
+        try scope.commit();
+        const report = try scope.verify();
+        try testing.expectEqual(recorder.Outcome.intact, report.outcome);
+    }
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    const page = try recorder.queryWithSys(gpa, ops, "/r/c1", 1, .{ .limit = 5 }, &out);
+    try testing.expectEqual(@as(u64, 5), page.lines);
+    const report = try recorder.verifyWithSys(gpa, ops, "/r/c1", 1);
+    try testing.expectEqual(@as(u64, 11), report.lines);
+    _ = (try recorder.readHeadFileWithSys(gpa, ops, "/r/c1")).?;
+}
+
+test "a scope opened with lines past its head, written, committed, queried and verified, every allocation failed" {
+    try testing.checkAllAllocationFailures(testing.allocator, scopeLife, .{});
+}
+
+// ---------------------------------------------------------------------------------------------
+// The store and the record of the engine
+// ---------------------------------------------------------------------------------------------
+
+fn registerBody() core.input.Body {
+    return .{ .register = .{ .origin = .host } };
+}
+
+/// A data directory whose store holds a save and inputs after it, and whose record holds their
+/// events but the last input's, as a stop between the log and the record leaves them.
+fn writtenData(sim: *SimSys) !void {
+    const gpa = testing.allocator;
+    const ops = sim.ops();
+    var dir = try loop.datadir.openWithSys(&ops, "/data");
+    defer dir.release();
+    var store = try loop.store_mod.Store.open(gpa, &dir, 2);
+    defer store.deinit();
+    var vault = try Vault.init(gpa);
+    defer vault.deinit();
+    var rec = try loop.recording.Recording.open(gpa, &dir, &vault, @backingInt(store.state.history));
+    defer rec.close();
+    const out = try gpa.create(core.Outputs);
+    defer gpa.destroy(out);
+    for (0..5) |i| {
+        const body = registerBody();
+        const in = try core.input.fromLog(&body);
+        try core.apply(store.state, &in, out);
+        const wall = try store.append(&in.body);
+        if (i < 4) try rec.record(store.state, out.events.?, wall);
+        try store.saveIfDue();
+    }
+}
+
+fn startEngineData(gpa: std.mem.Allocator) !void {
+    var sim = machine();
+    defer sim.deinit();
+    try writtenData(&sim);
+    const ops = sim.ops();
+    startWork(gpa, &ops) catch |err| {
+        try expectClosed(&sim);
+        return err;
+    };
+    try expectClosed(&sim);
+}
+
+fn startWork(gpa: std.mem.Allocator, ops: *const sys.Sys) !void {
+    var dir = try loop.datadir.openWithSys(ops, "/data");
+    defer dir.release();
+    var store = try loop.store_mod.Store.open(gpa, &dir, 2);
+    defer store.deinit();
+    var vault = try Vault.init(gpa);
+    defer vault.deinit();
+    var rec = try loop.recording.Recording.open(gpa, &dir, &vault, @backingInt(store.state.history));
+    defer rec.close();
+    // The record catches up with the input its lines did not reach.
+    try rec.catchUp(store.state, store.last_wall_ns);
+    try testing.expectEqual(store.state.ring.last, rec.engine_scope.last_engine_event);
+    const out = try gpa.create(core.Outputs);
+    defer gpa.destroy(out);
+    const body = registerBody();
+    const in = try core.input.fromLog(&body);
+    try core.apply(store.state, &in, out);
+    const wall = try store.append(&in.body);
+    try rec.record(store.state, out.events.?, wall);
+    try store.state.check();
+}
+
+test "a store replayed and a record caught up and written, every allocation failed" {
+    try testing.checkAllAllocationFailures(testing.allocator, startEngineData, .{});
+}
+
+// ---------------------------------------------------------------------------------------------
+// The client and its C interface
+// ---------------------------------------------------------------------------------------------
+
+fn clientWithNoEngine(gpa: std.mem.Allocator) !void {
+    var tmp_buf: sys.PathBuf = undefined;
+    const data = try sys.pathZ(&tmp_buf, "/tmp/silo-oom-none-{d}", .{std.c.getpid()});
+    const c = client_mod.Client.open(gpa, data, .{ .retries = 0, .io_timeout_ms = 100 }) catch |err| switch (err) {
+        error.EngineUnreachable => return,
+        error.OutOfMemory => return error.OutOfMemory,
+        error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.SocketPathTooLong, error.Unauthenticated => return err,
+    };
+    c.close();
+    return error.TestUnexpectedResult;
+}
+
+test "a client that finds no engine, every allocation failed" {
+    try testing.checkAllAllocationFailures(testing.allocator, clientWithNoEngine, .{});
+}
+
+/// The status of a call, as the allocation that failed in it shows: `out_of_memory`, or a failure
+/// with no message, whose message is the one allocation it could not make.
+fn statusOf(st: silo.SiloStatus) !void {
+    var s = st;
+    defer _ = silo.silo_buf_free(&s.message);
+    if (s.code == @backingInt(silo.Code.out_of_memory)) return error.OutOfMemory;
+    if (s.code != 0 and s.message.ptr == null) return error.OutOfMemory;
+}
+
+fn cInterfaceWithNoEngine(gpa: std.mem.Allocator) !void {
+    silo.useAllocator(gpa);
+    defer silo.useAllocator(null);
+    try statusOf(silo.silo_client_init());
+    defer {
+        const st = silo.silo_client_deinit();
+        if (st.code != 0) std.debug.panic("silo_client_deinit: {d}: a handle or a buffer was left open", .{st.code});
+    }
+    var tmp_buf: sys.PathBuf = undefined;
+    const data = try sys.pathZ(&tmp_buf, "/tmp/silo-oom-none-{d}", .{std.c.getpid()});
+    var handle: silo.SiloClient = 0;
+    // No engine: the open fails by name, its message a buffer the caller frees.
+    const st = silo.silo_client_open(.{ .ptr = data.ptr, .len = data.len }, &handle);
+    try statusOf(st);
+    try testing.expectEqual(@as(silo.SiloClient, 0), handle);
+}
+
+test "the C interface's open with no engine, every allocation failed" {
+    try testing.checkAllAllocationFailures(testing.allocator, cInterfaceWithNoEngine, .{});
+}
+
+// ---------------------------------------------------------------------------------------------
+// Planted: what the sweep catches
+// ---------------------------------------------------------------------------------------------
+
+fn swallows(gpa: std.mem.Allocator) !void {
+    const buf = gpa.alloc(u8, 16) catch return;
+    gpa.free(buf);
+}
+
+test "planted: an allocation failure carried on from without a word is caught" {
+    try testing.expectError(error.SwallowedOutOfMemoryError, testing.checkAllAllocationFailures(testing.allocator, swallows, .{}));
+}
+
+fn opensThenFails(gpa: std.mem.Allocator) !void {
+    var sim = machine();
+    defer sim.deinit();
+    sim.mkdirDurable("/r");
+    const ops = sim.ops();
+    const fd = try ops.open("/r/f", .write_create);
+    const buf = gpa.alloc(u8, 16) catch |err| {
+        try expectClosed(&sim);
+        return err;
+    };
+    defer gpa.free(buf);
+    ops.close(fd);
+}
+
+test "planted: a descriptor left open when an allocation fails is caught" {
+    try testing.expectError(error.DescriptorLeaked, testing.checkAllAllocationFailures(testing.allocator, opensThenFails, .{}));
+}

@@ -160,6 +160,8 @@ pub const Frames = struct {
 
     pub fn next(self: *Frames) Next {
         if (self.pos == self.bytes.len) return .end;
+        // A segment shorter than its header is cut short at its start: there is no frame to read.
+        if (self.pos > self.bytes.len) return .{ .torn = 0 };
         const at = self.pos;
         if (self.bytes.len - at < frame_header_size) return .{ .torn = at };
         const len = std.mem.readInt(u32, self.bytes[at..][0..4], .little);
@@ -197,4 +199,12 @@ test "a frame of length zero is torn, never an empty line" {
     try std.testing.expectEqual(@as(u32, 0), api.crc32c(""));
     var frames: Frames = .{ .bytes = &bytes };
     try std.testing.expectEqual(Frames.Next{ .torn = header_size }, frames.next());
+}
+
+test "a segment shorter than its header is torn at its start, never read past its end" {
+    const bytes: [header_size - 1]u8 = @splat(0);
+    for (0..bytes.len + 1) |len| {
+        var frames: Frames = .{ .bytes = bytes[0..len] };
+        try std.testing.expectEqual(Frames.Next{ .torn = 0 }, frames.next());
+    }
 }
