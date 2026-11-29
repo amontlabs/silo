@@ -10,5 +10,6 @@
   "suggest": {
     "verdict": "take",
     "why": "Receipts and disk inspection rest on file changes observed from outside that an agent cannot hide."
-  }
+  },
+  "verdict": "take"
 }
