@@ -1,0 +1,9 @@
+{
+  "asks": "What kind of Mac app is Silo, and how should it look and feel?",
+  "needs": [
+    "mac-app-language",
+    "first-screen",
+    "kinds-look-different",
+    "mvp-api"
+  ]
+}
