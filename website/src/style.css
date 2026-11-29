@@ -1,20 +1,23 @@
-/* The home page. Type sizes: 12 (mono labels), 14 (interface), 17 (reading), 20 (a card), 22 (section titles), 40 (headline), plus the wordmark. */
+/* Home page layout, trilogy video stage, schematics and feature grids.
+   Uses only the shared theme tokens from site.css so light and dark themes stay consistent. */
+
 .title {
-  font: italic 22px/1.3 var(--serif);
-  letter-spacing: -0.4px;
+  font: italic 24px/1.25 var(--serif);
+  letter-spacing: -0.016em;
+  color: var(--ink);
+}
+.eyebrow {
+  font: 12px/1.4 var(--mono);
+  color: var(--accent-ink);
+  margin-bottom: 6px;
 }
 
-/* On a window taller than the page, the hero takes what main has left over (site.css). */
-.hero {
-  flex: 1 0 auto;
-}
-
-/* The Workshop, first on the page: its name, what it is, and the way in. The whole row is the link. */
+/* Workshop strip */
 .strip {
   display: flex;
   align-items: center;
   gap: 6px 18px;
-  padding: 5px var(--gutter);
+  padding: 6px var(--gutter);
   background: var(--accent-wash);
 }
 .strip:hover {
@@ -24,7 +27,6 @@
 .strip:focus-visible .button {
   background: var(--accent-hover);
 }
-/* Inside the row: the header above would cover the top of a ring drawn outside it. */
 .strip:focus-visible {
   outline-offset: -3px;
 }
@@ -40,40 +42,572 @@
   text-wrap: pretty;
 }
 
-/* Hero: the headline and the pitch, centred, then the film right under them as their picture, with no title of its
-   own. Kept short, so the whole film, down to its controls, shows in a laptop's window. */
+/* Hero & trilogy video stage */
 .hero {
-  padding: 24px var(--gutter) 16px;
+  padding: 26px var(--gutter) 24px;
   display: flex;
   flex-direction: column;
   align-items: center;
-  justify-content: center;
+  gap: 18px;
+}
+.hero-copy {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  max-width: 100%;
 }
 .hero h1 {
-  font: italic 40px/1.14 var(--serif);
+  font: italic 38px/1.14 var(--serif);
   letter-spacing: -0.022em;
   color: var(--accent-ink);
-  max-width: 15em;
-  text-align: center;
   text-wrap: balance;
 }
 .pitch {
-  margin-top: 12px;
-  max-width: 48em;
-  font-size: 17px;
-  line-height: 1.55;
+  margin-top: 10px;
+  max-width: none;
+  font-size: 16px;
+  line-height: 1.5;
   color: var(--muted);
-  text-align: center;
-  text-wrap: balance;
 }
 .pitch span {
   display: block;
 }
-/* Until its script has drawn it, the film and its controls stay hidden, with their room kept. */
-.pictures-pending .film {
-  visibility: hidden;
+
+/* Video player module: sized so the entire 16:9 frame + 3-video switcher stays above the fold on desktop. */
+.stage {
+  width: 100%;
+  max-width: 960px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--surface);
+  overflow: hidden;
+  box-shadow: 0 2px 10px color-mix(in srgb, var(--ink) 6%, transparent);
 }
-/* The notice: where Silo stands, under the same three columns as the cards */
+@media (min-width: 900px) {
+  .stage {
+    max-width: min(960px, max(520px, calc((100dvh - 305px) * 16 / 9)));
+  }
+}
+.stage-frame {
+  margin: 0;
+}
+.stage-viewport {
+  position: relative;
+  aspect-ratio: 16 / 9;
+  width: 100%;
+  background: var(--media);
+  overflow: hidden;
+}
+.stage-video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: var(--media);
+}
+
+/* Poster cover & play button: shown only with JS before playback starts. Without JS, native controls show at once. */
+.stage-cover {
+  display: none;
+}
+.has-js .stage-cover {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: flex-end;
+  justify-content: flex-start;
+  padding: 20px;
+  background: var(--media);
+}
+.has-js .stage.is-playing .stage-cover,
+.has-js .stage.is-ended .stage-cover {
+  display: none;
+}
+.stage-poster {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.stage-scrim {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    to top,
+    color-mix(in srgb, var(--on-accent) 16%, transparent) 0%,
+    transparent 28%
+  );
+  pointer-events: none;
+}
+.stage-play {
+  position: relative;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 18px 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--line) 85%, var(--ink));
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--surface) 95%, transparent);
+  color: var(--ink);
+  box-shadow: 0 6px 20px color-mix(in srgb, var(--on-accent) 26%, transparent);
+  text-align: left;
+  transition: transform 0.16s, background 0.16s, border-color 0.16s;
+}
+.stage-play:hover {
+  background: var(--surface-hover);
+  border-color: var(--accent);
+  transform: translateY(-1px);
+}
+.stage-play-disc {
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  border-radius: 3px;
+  background: var(--accent);
+  color: var(--on-accent);
+  flex-shrink: 0;
+}
+.stage-play-icon {
+  width: 15px;
+  height: 15px;
+  margin-left: 1px;
+}
+.stage-play-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.stage-play-title {
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1.25;
+}
+.stage-play-meta {
+  font: 12px/1.25 var(--mono);
+  color: var(--muted);
+}
+
+/* End-card overlay */
+.stage-ended {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 10px;
+  padding: 24px;
+  background: color-mix(in srgb, var(--paper) 94%, transparent);
+  backdrop-filter: blur(8px);
+}
+.stage-ended-label {
+  font: 12px/1.4 var(--mono);
+  color: var(--accent-ink);
+}
+.stage-ended-heading {
+  font: italic 24px/1.25 var(--serif);
+  color: var(--ink);
+  max-width: 24em;
+  text-wrap: balance;
+}
+.stage-ended-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 10px;
+  margin-top: 6px;
+}
+.stage-replay-icon {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
+
+/* Three-video switcher bar */
+.reel-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 1px;
+  border-top: 1px solid var(--line);
+  background: var(--line);
+}
+.reel-tab {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 11px 16px 12px;
+  text-align: left;
+  background: var(--paper);
+  color: var(--muted);
+  transition: background 0.15s, color 0.15s;
+}
+.reel-tab:hover {
+  background: var(--surface-hover);
+  color: var(--ink);
+}
+.reel-tab:focus-visible {
+  outline-offset: -3px;
+  z-index: 2;
+}
+.reel-tab.is-active {
+  background: var(--surface);
+  color: var(--ink);
+}
+.reel-tab.is-active::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: -1px;
+  height: 2px;
+  background: var(--accent);
+}
+.reel-head {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+}
+.reel-num {
+  font: 12px/1.3 var(--mono);
+  color: var(--accent-ink);
+}
+.reel-name {
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1.3;
+  color: inherit;
+}
+.reel-time {
+  margin-left: auto;
+  font: 12px/1.3 var(--mono);
+  color: var(--muted);
+}
+.reel-desc {
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+.stage-noscript {
+  padding: 10px 16px;
+  border-top: 1px solid var(--line);
+  background: var(--paper);
+  font-size: 13px;
+  color: var(--muted);
+}
+.stage-noscript a {
+  color: var(--accent-ink);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+/* Shared section band header */
+.band-head {
+  padding: 28px var(--gutter) 22px;
+}
+.band-head-wide {
+  max-width: 780px;
+}
+.band-lead {
+  margin-top: 10px;
+  font-size: 15px;
+  line-height: 1.6;
+  color: var(--muted);
+  text-wrap: pretty;
+}
+
+/* Section 2: Auto-mode vs Silo comparison */
+.cmp-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1px;
+  border-top: 1px solid var(--line);
+  background: var(--line);
+}
+.cmp-card {
+  display: flex;
+  flex-direction: column;
+  padding: 20px var(--gutter) 24px;
+  background: var(--paper);
+}
+.cmp-silo {
+  background: var(--surface);
+}
+.cmp-label {
+  font: 12px/1.4 var(--mono);
+  color: var(--muted);
+  margin-bottom: 12px;
+}
+.cmp-accent {
+  color: var(--accent-ink);
+}
+.cmp-card h3 {
+  margin-top: 16px;
+  font: 20px/1.3 var(--serif);
+  letter-spacing: -0.012em;
+  color: var(--ink);
+  text-wrap: balance;
+}
+
+/* Section 3: 6-card architectural feature grid (2 x 3) */
+.feat-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--line);
+  background: var(--line);
+}
+.feat-card {
+  display: flex;
+  flex-direction: column;
+  background: var(--paper);
+  min-width: 0;
+}
+.feat-card .diagram {
+  padding: 16px var(--gutter) 12px;
+  border-bottom: 1px solid color-mix(in srgb, var(--line) 55%, var(--paper));
+  background: color-mix(in srgb, var(--surface) 65%, var(--paper));
+}
+.feat-copy {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  padding: 18px var(--gutter) 22px;
+}
+.card-tag {
+  font: 12px/1.4 var(--mono);
+  color: var(--accent-ink);
+}
+.feat-copy h3 {
+  margin-top: 7px;
+  font: 20px/1.3 var(--serif);
+  letter-spacing: -0.012em;
+  color: var(--ink);
+  text-wrap: balance;
+}
+.card-body {
+  margin-top: 8px;
+  font-size: 14px;
+  line-height: 1.62;
+  color: var(--muted);
+  text-wrap: pretty;
+}
+
+/* Section 4: Extensible core & 3 explicit example extensions */
+.ext-subhead {
+  padding: 10px var(--gutter);
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+  font: 12px/1.5 var(--mono);
+  color: var(--accent-ink);
+}
+.ext-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 1px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--line);
+  background: var(--line);
+}
+.ext-card {
+  display: flex;
+  flex-direction: column;
+  padding: 18px var(--gutter) 22px;
+  background: var(--paper);
+  min-width: 0;
+}
+.ext-badge {
+  margin-top: 14px;
+  font: 12px/1.4 var(--mono);
+  color: var(--accent-ink);
+}
+.ext-card h3 {
+  margin-top: 5px;
+  font: 19px/1.3 var(--serif);
+  letter-spacing: -0.01em;
+  color: var(--ink);
+}
+
+/* Section 5: Go deeper strip */
+.deeper-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 1px;
+  border-top: 1px solid var(--line);
+  background: var(--line);
+}
+.deeper-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  padding: 20px var(--gutter) 24px;
+  background: var(--paper);
+}
+.deeper-tag {
+  font: 12px/1.4 var(--mono);
+  color: var(--accent-ink);
+}
+.deeper-card h3 {
+  margin-top: 6px;
+  font: 19px/1.3 var(--serif);
+  color: var(--ink);
+}
+.deeper-card .card-body {
+  margin-bottom: 16px;
+}
+.deeper-card .button {
+  margin-top: auto;
+}
+
+/* Inline architectural schematics (pure theme CSS tokens) */
+.diagram {
+  width: 100%;
+}
+.diagram svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+.diagram-compact {
+  padding-bottom: 4px;
+  border-bottom: 1px solid color-mix(in srgb, var(--line) 55%, var(--paper));
+}
+.diagram text {
+  white-space: pre;
+}
+.d-title {
+  font: 500 13px var(--sans);
+  fill: var(--ink);
+}
+.d-mono {
+  font: 11.4px var(--mono);
+  fill: var(--ink);
+}
+.d-muted {
+  fill: var(--muted);
+}
+.d-hot {
+  fill: var(--accent-ink);
+}
+.d-on-accent {
+  fill: var(--on-accent);
+}
+.d-box {
+  fill: var(--surface);
+  stroke: var(--ink);
+  stroke-width: 1.35;
+}
+.d-back {
+  fill: var(--paper);
+  stroke: var(--wire);
+  stroke-width: 1.2;
+}
+.d-chip {
+  fill: var(--paper);
+  stroke: var(--wire);
+  stroke-width: 1.15;
+}
+.d-accent-box {
+  fill: var(--accent-wash);
+  stroke: var(--accent);
+  stroke-width: 1.35;
+}
+.d-pill-accent {
+  fill: var(--accent);
+}
+.d-dashed {
+  stroke-dasharray: 5 4;
+  stroke: var(--wire);
+}
+.d-boundary {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 2.4;
+  stroke-linecap: round;
+}
+.d-wire {
+  fill: none;
+  stroke: var(--wire);
+  stroke-width: 1.4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.d-wire-hot {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.d-hair {
+  fill: none;
+  stroke: var(--line);
+  stroke-width: 1;
+}
+.d-bar {
+  fill: color-mix(in srgb, var(--wire) 38%, var(--paper));
+}
+.d-dot {
+  fill: var(--ink);
+}
+.d-dot-muted {
+  fill: var(--wire);
+}
+.d-dot-hot {
+  fill: var(--accent);
+}
+.d-diamond-hot {
+  fill: var(--accent);
+}
+.d-diamond-open {
+  fill: var(--surface);
+  stroke: var(--ink);
+  stroke-width: 1.4;
+}
+.d-cursor {
+  fill: var(--accent);
+  stroke: var(--surface);
+  stroke-width: 1.1;
+  stroke-linejoin: round;
+}
+.d-sim {
+  fill: var(--ink);
+}
+.d-sim-text {
+  fill: var(--paper);
+}
+
+:root[data-theme="dark"] .d-bar {
+  fill: color-mix(in srgb, var(--wire) 72%, var(--paper));
+}
+:root[data-theme="dark"] .d-box {
+  stroke: var(--wire);
+}
+:root[data-theme="dark"] .d-accent-box {
+  stroke: var(--accent);
+}
+:root[data-theme="dark"] .d-sim {
+  fill: var(--paper);
+  stroke: var(--wire);
+  stroke-width: 1.1;
+}
+:root[data-theme="dark"] .d-sim-text {
+  fill: var(--ink);
+}
+
+/* Development notice */
 .notice {
   display: grid;
   grid-template-columns: 1fr 2fr;
@@ -99,41 +633,88 @@
   border: 1px solid var(--accent);
 }
 
-/* On a short screen the hero tightens, so the film's window and controls stay in view. */
+/* Responsive adjustments */
 @media (max-height: 820px) and (min-width: 900px) {
   .hero {
     padding-top: 14px;
-    padding-bottom: 10px;
+    padding-bottom: 14px;
+    gap: 10px;
   }
   .hero h1 {
-    max-width: none;
-    font-size: 33px;
+    font-size: 32px;
   }
   .pitch {
-    margin-top: 6px;
-    font-size: 15px;
-    line-height: 1.5;
+    margin-top: 5px;
+    font-size: 14.5px;
+    line-height: 1.45;
+  }
+  .stage {
+    max-width: min(940px, max(480px, calc((100dvh - 285px) * 16 / 9)));
+  }
+  .reel-tab {
+    padding: 8px 13px 9px;
   }
 }
+
 @media (max-width: 900px) {
+  .cmp-grid,
+  .feat-grid,
+  .ext-grid,
+  .deeper-grid,
   .notice {
     grid-template-columns: 1fr;
+  }
+  .notice {
     row-gap: 4px;
   }
+  .reel-tabs {
+    grid-template-columns: 1fr;
+  }
+  .reel-tab.is-active::before {
+    top: 0;
+    bottom: 0;
+    left: 0;
+    right: auto;
+    width: 3px;
+    height: auto;
+  }
 }
+
 @media (max-width: 640px) {
   .hero {
-    padding: 28px var(--gutter) 22px;
+    padding: 22px var(--gutter) 20px;
+    gap: 16px;
   }
   .hero h1 {
-    font-size: 36px;
+    font-size: 31px;
     letter-spacing: -0.018em;
   }
   .pitch {
-    margin-top: 20px;
+    margin-top: 12px;
+    font-size: 15px;
   }
   .pitch span {
     display: inline;
+  }
+  .has-js .stage-cover {
+    padding: 12px;
+  }
+  .stage-play {
+    padding: 8px 13px 8px 9px;
+    gap: 10px;
+  }
+  .stage-play-disc {
+    width: 32px;
+    height: 32px;
+  }
+  .stage-play-title {
+    font-size: 13px;
+  }
+  .stage-play-meta {
+    font-size: 11px;
+  }
+  .stage-ended-heading {
+    font-size: 19px;
   }
   .strip {
     flex-wrap: wrap;
@@ -146,10 +727,19 @@
   .strip .button {
     margin-left: auto;
   }
+  .band-head {
+    padding: 22px var(--gutter) 16px;
+  }
+  .title {
+    font-size: 22px;
+  }
 }
+
 @media (prefers-reduced-motion: reduce) {
   .button,
-  svg.go {
+  svg.go,
+  .stage-play,
+  .reel-tab {
     transition: none !important;
   }
 }

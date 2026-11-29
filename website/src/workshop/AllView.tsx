@@ -156,15 +156,17 @@ export function AllView(props: AllViewProps) {
   }, [opened]);
 
   let filterMenu: ReactNode = null;
+  const activeSubs = plan.films.length ? SUBS : SUBS.filter(([sub]) => sub !== 'film');
+  const activeShows: Show[] = plan.films.length ? ['feature', 'decision', 'film'] : ['feature', 'decision'];
   if (menu?.kind === 'filter') {
     const text = menu.text.trim().toLowerCase();
     const matches = text ? values.filter((value) => value.label.toLowerCase().includes(text)) : [];
-    const subIndex = SUBS.findIndex(([sub]) => sub === menu.sub);
+    const subIndex = activeSubs.findIndex(([sub]) => sub === menu.sub);
     filterMenu = (
       <>
         <div className="wa-menu wa-menu-filter" role="menu" aria-label="Filter" onKeyDown={(event) => menuKeys(event, undefined, (button) => button.click())}>
           <input type="text" placeholder="Filter" aria-label="Filter" value={menu.text} onChange={(event) => within({ sub: null, text: event.target.value })} />
-          {text ? matches.map((value) => <Check key={`${value.sub}-${value.value}`} value={value} query={query} onQuery={onQuery} />) : SUBS.map(([sub, label]) => (
+          {text ? matches.map((value) => <Check key={`${value.sub}-${value.value}`} value={value} query={query} onQuery={onQuery} />) : activeSubs.map(([sub, label]) => (
             <button
               type="button" role="menuitem" key={sub} aria-haspopup="menu" aria-expanded={menu.sub === sub}
               onClick={() => {
@@ -177,9 +179,9 @@ export function AllView(props: AllViewProps) {
             </button>
           ))}
         </div>
-        {menu.sub ? (
+        {menu.sub && subIndex >= 0 ? (
           <div
-            className="wa-menu wa-menu-sub" role="menu" aria-label={SUBS[subIndex][1]} style={{ top: `${36 + 33 + subIndex * 28}px` }}
+            className="wa-menu wa-menu-sub" role="menu" aria-label={activeSubs[subIndex][1]} style={{ top: `${36 + 33 + subIndex * 28}px` }}
             onKeyDown={(event) => menuKeys(event, () => {
               within({ sub: null, text: '' });
               requestAnimationFrame(() => bar.current?.querySelectorAll<HTMLElement>('.wa-menu-filter > button')[subIndex]?.focus());
@@ -229,10 +231,10 @@ export function AllView(props: AllViewProps) {
         {filterMenu}
         {menu?.kind === 'display' ? (
           <div className="wa-menu wa-menu-display" role="menu" aria-label="Display" onKeyDown={(event) => menuKeys(event)}>
-            {(['feature', 'decision', 'film'] as Show[]).map((show) => {
+            {activeShows.map((show) => {
               const on = query.show.includes(show);
               return (
-                <button type="button" role="menuitemcheckbox" aria-checked={on} key={show} onClick={() => onQuery({ ...query, show: (['feature', 'decision', 'film'] as Show[]).filter((one) => (one === show ? !on : query.show.includes(one))) })}>
+                <button type="button" role="menuitemcheckbox" aria-checked={on} key={show} onClick={() => onQuery({ ...query, show: activeShows.filter((one) => (one === show ? !on : query.show.includes(one))) })}>
                   <span>{SHOW_WORDS[show]}</span><i className="wa-check" aria-hidden="true" />
                 </button>
               );

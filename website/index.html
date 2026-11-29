@@ -3,10 +3,8 @@
   <head>
     <script src="/theme.js"></script>
     <script>
-      // The page shows once its fonts are in, so nothing is laid out in a fallback face and then
-      // changes width. Every face it waits for is preloaded below, so the wait ends with the
-      // stylesheets on a first visit and at once on a later one. After 1.2 s it shows regardless,
-      // and the fonts swap in when they arrive.
+      document.documentElement.classList.add('has-js');
+      // Show the page once its preloaded fonts arrive, or after 1.2 s regardless, so nothing shifts width on load.
       (() => {
         const root = document.documentElement;
         const show = () => root.classList.remove('fonts-pending');
@@ -18,31 +16,29 @@
         });
       })();
     </script>
-    <script>
-      // The film is drawn by its script once its fonts are in. The film stays hidden for that, with its room kept,
-      // for as long as the page waits for its own fonts at most: after 1.2 s the still the page holds without
-      // script shows, until the film is drawn. The cards need no wait: their markup is each picture's end.
-      document.documentElement.classList.add('pictures-pending');
-      window.siloPicturesFallback = setTimeout(() => document.documentElement.classList.remove('pictures-pending'), 1200);
-    </script>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="theme-color" content="#f7f7f4" />
-    <meta name="description" content="Silo records everything they do there, shows you what matters, and takes you back to any moment." />
+    <meta
+      name="description"
+      content="Run agents unmodified in isolated macOS and Linux computers on your Mac, with rules, secrets, records and rewind enforced from outside."
+    />
     <meta property="og:title" content="Silo" />
-    <meta property="og:description" content="Silo records everything they do there, shows you what matters, and takes you back to any moment." />
+    <meta
+      property="og:description"
+      content="Run agents unmodified in isolated macOS and Linux computers on your Mac, with rules, secrets, records and rewind enforced from outside."
+    />
     <meta property="og:type" content="website" />
     <meta property="og:url" content="https://silo.amontlabs.com/" />
     <meta property="og:site_name" content="Silo" />
     <meta property="og:image" content="https://silo.amontlabs.com/og.png" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
-    <meta property="og:image:alt" content="Silo: Your agents work in a computer of their own." />
+    <meta property="og:image:alt" content="Silo: Your agents work at full speed in computers of their own." />
     <meta name="twitter:card" content="summary_large_image" />
     <link rel="canonical" href="https://silo.amontlabs.com/" />
     <title>Silo</title>
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-    <!-- First-paint sizing also applies before external styles arrive. -->
     <style>
       html { background: #f7f7f4; }
       html[data-theme="dark"] { background: #171a1b; }
@@ -65,11 +61,10 @@
     <link rel="preload" href="/fonts/ibm-plex-serif-400-normal.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="preload" href="/fonts/ibm-plex-sans-400-normal.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="preload" href="/fonts/ibm-plex-mono-400-normal.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="preload" href="/videos/poster-teaser.jpg" as="image" />
     <link rel="stylesheet" href="/fonts/fonts.css" />
     <link rel="stylesheet" href="/src/site.css" />
     <link rel="stylesheet" href="/src/style.css" />
-    <link rel="stylesheet" href="/src/film/film.css" />
-    <link rel="stylesheet" href="/src/cards.css" />
     <script type="module" src="/src/home.ts"></script>
   </head>
   <body>
@@ -77,22 +72,17 @@
       <defs>
         <symbol id="silo" viewBox="21.5 21.5 85 85">
           <g fill="none" stroke-width="7" stroke-linecap="round">
-            <path
-              d="M60.386 102.832A39 39 0 1 1 98.435 82.309"
-              stroke="currentColor"
-            />
-            <path
-              d="M88.625 72.344A26 26 0 1 1 75.804 40.834"
-              stroke="currentColor"
-            />
-            <path
-              d="M72.591 54.243A13 13 0 1 1 52.316 58.301"
-              stroke="#ff9f0a"
-            />
+            <path d="M60.386 102.832A39 39 0 1 1 98.435 82.309" stroke="currentColor" />
+            <path d="M88.625 72.344A26 26 0 1 1 75.804 40.834" stroke="currentColor" />
+            <path d="M72.591 54.243A13 13 0 1 1 52.316 58.301" stroke="#ff9f0a" />
           </g>
         </symbol>
         <symbol id="out" viewBox="0 0 9 9"><path d="M2 7 7.5 1.5M3.2 1.5h4.3v4.3" /></symbol>
         <symbol id="go" viewBox="0 0 13 13"><path d="M2 6.5h9M7.5 3 11 6.5 7.5 10" /></symbol>
+        <symbol id="play-mark" viewBox="0 0 16 16"><path d="M4.5 2.75 13 8l-8.5 5.25Z" fill="currentColor" stroke="none" /></symbol>
+        <symbol id="replay-mark" viewBox="0 0 16 16">
+          <path d="M3.2 8a4.8 4.8 0 1 0 1.4-3.4L3 6.2M3 2.8v3.4h3.4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+        </symbol>
       </defs>
     </svg>
     <a class="skip-link" href="#main">Skip to content</a>
@@ -122,295 +112,596 @@
       <main id="main">
         <a class="strip joint" href="/workshop">
           <span class="strip-name">Workshop</span>
-          <span class="strip-line">Follow us building Silo live, get an overview of every feature, suggest your ideas and give feedback.</span>
+          <span class="strip-line">Read every decision and feature in the public plan, and suggest your own.</span>
           <span class="button primary small">Open<svg class="go" aria-hidden="true"><use href="#go" /></svg></span>
         </a>
+
         <section class="hero joint" aria-labelledby="hero-title">
-          <h1 id="hero-title">Your agents work in a computer of their own.</h1>
-          <p class="pitch">
-            <span>Silo records everything they do there, shows you what matters, and takes you back to any moment.</span>
-            <span>The computer is a virtual machine on your Mac. Nothing of yours is inside unless you put it there.</span>
-          </p>
-          <div class="film">
-            <figure aria-labelledby="hero-title" aria-describedby="film-caption">
-              <figcaption class="sr-only" id="film-caption">The film follows one session in Silo. On the first run you copy your agent programs and your repositories into main, a virtual machine on your Mac. Agents work there, and Now shows what each one runs and what it spent. You limit main's network to the hosts it used. A secret is only a placeholder inside main, and its real value is put in at the boundary. A package that is too young is denied, and so is a request to paste.rs, which no rule allows. That denial waits in Needs you, and it opens in the Timeline on the process and the turn that led to it. A rule denies a forced Git push, and the model gets an error. In Disk you purge what a rebuild would bring back. You go back to a checkpoint in a fork, bring one file back to main, and drop the fork into the bin. Your changes are tested on a macOS computer and a Linux computer. An extension you install denies a request that waits at the boundary. An agent reads the record as text with the silo command.</figcaption>
-              <!-- film still -->
+          <div class="hero-copy">
+            <h1 id="hero-title">Your agents work at full speed in computers of their own.</h1>
+            <p class="pitch">
+              <span>Run agents unmodified in isolated macOS and Linux computers on your Mac, with zero prompts inside.</span>
+              <span>Your rules, secrets, records and rewind are enforced from outside, where nothing inside can reach.</span>
+            </p>
+          </div>
+
+          <div class="stage" id="watch" data-video-stage data-active="teaser">
+            <figure class="stage-frame" aria-labelledby="hero-title" aria-describedby="stage-caption">
+              <figcaption class="sr-only" id="stage-caption">
+                Three narrated videos introduce Silo: First sight (0:59), Product overview (5:20), and Technical overview (4:13).
+              </figcaption>
+              <div class="stage-viewport">
+                <video
+                  class="stage-video"
+                  data-video-player
+                  src="/videos/silo-teaser.mp4"
+                  poster="/videos/poster-teaser.jpg"
+                  controls
+                  playsinline
+                  preload="metadata"
+                  width="1920"
+                  height="1080"
+                ></video>
+                <div class="stage-cover" data-video-cover>
+                  <img
+                    class="stage-poster"
+                    data-video-poster
+                    src="/videos/poster-teaser.jpg"
+                    alt=""
+                    width="1600"
+                    height="900"
+                    fetchpriority="high"
+                  />
+                  <div class="stage-scrim" aria-hidden="true"></div>
+                  <button
+                    class="stage-play"
+                    type="button"
+                    data-video-play
+                    aria-label="Play First sight, 59 seconds"
+                  >
+                    <span class="stage-play-disc" aria-hidden="true">
+                      <svg class="stage-play-icon" viewBox="0 0 16 16"><use href="#play-mark" /></svg>
+                    </span>
+                    <span class="stage-play-copy">
+                      <span class="stage-play-title" data-video-play-title>Watch first sight</span>
+                      <span class="stage-play-meta" data-video-play-meta>0:59 · narrated with subtitles</span>
+                    </span>
+                  </button>
+                </div>
+                <div class="stage-ended" data-video-ended hidden>
+                  <p class="stage-ended-label" data-video-ended-label>Finished First sight</p>
+                  <p class="stage-ended-heading" data-video-ended-heading>See the full product in action.</p>
+                  <div class="stage-ended-actions">
+                    <button class="button primary" type="button" data-video-next>
+                      <span data-video-next-label>Watch product overview (5:20)</span>
+                      <svg class="go" aria-hidden="true"><use href="#go" /></svg>
+                    </button>
+                    <a class="button primary" href="/workshop" data-video-workshop hidden>
+                      <span>Open Workshop</span>
+                      <svg class="go" aria-hidden="true"><use href="#go" /></svg>
+                    </a>
+                    <button class="button" type="button" data-video-replay>
+                      <svg class="stage-replay-icon" viewBox="0 0 16 16" aria-hidden="true"><use href="#replay-mark" /></svg>
+                      <span>Replay</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
             </figure>
-            <div class="film-under">
-              <div class="film-progress" role="group" aria-label="Shots of the film"></div>
-              <button class="film-pause" type="button">Pause</button>
+
+            <div class="reel-tabs" role="tablist" aria-label="Silo videos">
+              <button
+                class="reel-tab is-active"
+                type="button"
+                role="tab"
+                id="tab-teaser"
+                aria-selected="true"
+                tabindex="0"
+                data-video-tab="teaser"
+              >
+                <span class="reel-head">
+                  <span class="reel-num">01</span>
+                  <span class="reel-name">First sight</span>
+                  <span class="reel-time">0:59</span>
+                </span>
+                <span class="reel-desc">One-minute overview</span>
+              </button>
+              <button
+                class="reel-tab"
+                type="button"
+                role="tab"
+                id="tab-overview"
+                aria-selected="false"
+                tabindex="-1"
+                data-video-tab="overview"
+              >
+                <span class="reel-head">
+                  <span class="reel-num">02</span>
+                  <span class="reel-name">Product overview</span>
+                  <span class="reel-time">5:20</span>
+                </span>
+                <span class="reel-desc">Desktops, rules, rewind &amp; extensions</span>
+              </button>
+              <button
+                class="reel-tab"
+                type="button"
+                role="tab"
+                id="tab-architecture"
+                aria-selected="false"
+                tabindex="-1"
+                data-video-tab="architecture"
+              >
+                <span class="reel-head">
+                  <span class="reel-num">03</span>
+                  <span class="reel-name">Technical overview</span>
+                  <span class="reel-time">4:13</span>
+                </span>
+                <span class="reel-desc">Core, boundary, policy &amp; verification</span>
+              </button>
+            </div>
+            <noscript>
+              <p class="stage-noscript">
+                Direct video files:
+                <a href="/videos/silo-teaser.mp4">First sight (0:59)</a>,
+                <a href="/videos/silo-overview.mp4">Product overview (5:20)</a>,
+                <a href="/videos/silo-architecture.mp4">Technical overview (4:13)</a>.
+              </p>
+            </noscript>
+          </div>
+        </section>
+
+        <section class="band model joint" id="model" aria-labelledby="model-title">
+          <div class="band-head">
+            <p class="eyebrow">the shift</p>
+            <h2 class="title" id="model-title">Move every guarantee outside</h2>
+          </div>
+          <div class="cmp-grid">
+            <article class="cmp-card cmp-old">
+              <p class="cmp-label">auto-mode on your laptop</p>
+              <div class="diagram">
+                <svg viewBox="0 0 460 144" aria-hidden="true" focusable="false">
+                  <rect class="d-box d-dashed" x="10" y="12" width="440" height="120" rx="4" />
+                  <text class="d-title d-muted" x="24" y="36">your laptop</text>
+                  <rect class="d-chip" x="24" y="52" width="106" height="60" rx="3" />
+                  <text class="d-title" x="77" y="77" text-anchor="middle">agent</text>
+                  <text class="d-mono d-muted" x="77" y="96" text-anchor="middle">host shell</text>
+                  <rect class="d-chip d-dashed" x="154" y="52" width="138" height="60" rx="3" />
+                  <text class="d-title d-muted" x="223" y="77" text-anchor="middle">classifier</text>
+                  <text class="d-mono d-muted" x="223" y="96" text-anchor="middle">guessing live</text>
+                  <path class="d-wire d-dashed" d="M130 82h24M292 82h24" />
+                  <rect class="d-chip" x="316" y="52" width="120" height="26" rx="3" />
+                  <text class="d-mono" x="376" y="69" text-anchor="middle">host files</text>
+                  <rect class="d-chip" x="316" y="86" width="120" height="26" rx="3" />
+                  <text class="d-mono" x="376" y="103" text-anchor="middle">SSH &amp; API keys</text>
+                </svg>
+              </div>
+              <h3>An uncertain model polices itself inside your laptop</h3>
+              <p class="card-body">
+                It blocks normal work, burns tokens checking steps, and can still be tricked right beside your own files and keys.
+              </p>
+            </article>
+
+            <article class="cmp-card cmp-silo">
+              <p class="cmp-label cmp-accent">silo on your Mac</p>
+              <div class="diagram">
+                <svg viewBox="0 0 460 144" aria-hidden="true" focusable="false">
+                  <rect class="d-box" x="10" y="12" width="164" height="120" rx="4" />
+                  <text class="d-title" x="22" y="35">main</text>
+                  <text class="d-mono d-muted" x="22" y="53">macOS / Linux VM</text>
+                  <rect class="d-chip" x="22" y="66" width="140" height="23" rx="3" />
+                  <text class="d-mono" x="92" y="82" text-anchor="middle">full access</text>
+                  <rect class="d-chip" x="22" y="95" width="140" height="23" rx="3" />
+                  <text class="d-mono" x="92" y="111" text-anchor="middle">0 prompts</text>
+
+                  <path class="d-boundary" d="M198 10v124" />
+                  <rect class="d-pill-accent" x="176" y="62" width="44" height="20" rx="3" />
+                  <text class="d-mono d-on-accent" x="198" y="76" text-anchor="middle">edge</text>
+
+                  <rect class="d-box d-accent-box" x="222" y="12" width="146" height="120" rx="4" />
+                  <text class="d-title d-hot" x="236" y="35">Silo outside</text>
+                  <text class="d-mono" x="236" y="60">hard rules</text>
+                  <text class="d-mono" x="236" y="80">secret swap</text>
+                  <text class="d-mono" x="236" y="100">outside record</text>
+                  <text class="d-mono" x="236" y="120">rewind</text>
+
+                  <rect class="d-box d-dashed" x="378" y="12" width="72" height="120" rx="4" />
+                  <text class="d-title d-muted" x="414" y="64" text-anchor="middle">your</text>
+                  <text class="d-title d-muted" x="414" y="82" text-anchor="middle">Mac</text>
+                  <text class="d-mono d-muted" x="414" y="106" text-anchor="middle">clean</text>
+                </svg>
+              </div>
+              <h3>Full speed inside, rules enforced outside</h3>
+              <p class="card-body">
+                Agents run unmodified with zero prompts inside their own computer while Silo enforces limits strictly from outside.
+              </p>
+            </article>
+          </div>
+        </section>
+
+        <section class="band features joint" id="features" aria-labelledby="features-title">
+          <div class="band-head">
+            <p class="eyebrow">how it works</p>
+            <h2 class="title" id="features-title">Native on your Mac, enforced outside</h2>
+          </div>
+
+          <ul class="feat-grid" role="list">
+            <li class="feat-card">
+              <div class="diagram">
+                <svg viewBox="0 0 480 168" aria-hidden="true" focusable="false">
+                  <rect class="d-box d-dashed" x="10" y="16" width="152" height="136" rx="4" />
+                  <text class="d-title d-muted" x="22" y="39">your Mac</text>
+                  <rect class="d-chip" x="20" y="51" width="132" height="23" rx="3" />
+                  <text class="d-mono" x="86" y="67" text-anchor="middle">terminal &amp; editor</text>
+                  <rect class="d-chip" x="20" y="80" width="132" height="23" rx="3" />
+                  <text class="d-mono" x="86" y="96" text-anchor="middle">localhost · T3</text>
+                  <rect class="d-chip" x="20" y="109" width="132" height="23" rx="3" />
+                  <text class="d-mono" x="86" y="125" text-anchor="middle">browser sign-in</text>
+
+                  <path class="d-wire-hot" d="M162 84h34" />
+                  <circle class="d-dot-hot" cx="179" cy="84" r="3.5" />
+
+                  <rect class="d-box d-back" x="218" y="12" width="252" height="114" rx="4" />
+                  <text class="d-mono d-muted" x="232" y="31">Linux VM · Docker · CLI</text>
+
+                  <rect class="d-box" x="196" y="38" width="274" height="118" rx="4" />
+                  <circle class="d-dot-muted" cx="210" cy="52" r="2.5" />
+                  <circle class="d-dot-muted" cx="220" cy="52" r="2.5" />
+                  <circle class="d-dot-muted" cx="230" cy="52" r="2.5" />
+                  <text class="d-title" x="244" y="57">macOS desktop</text>
+                  <path class="d-hair" d="M197 66h272" />
+
+                  <rect class="d-chip" x="208" y="76" width="144" height="68" rx="3" />
+                  <rect class="d-bar" x="218" y="88" width="82" height="5" rx="2.5" />
+                  <rect class="d-bar" x="218" y="100" width="114" height="5" rx="2.5" />
+                  <rect class="d-chip d-accent-box" x="216" y="113" width="102" height="22" rx="3" />
+                  <text class="d-mono d-hot" x="267" y="128" text-anchor="middle">agent clicks</text>
+                  <path class="d-cursor" d="M326 116v16l4-3.8 2.8 6.4 2.8-1.2-2.7-6.2h5.5Z" />
+
+                  <rect class="d-sim" x="364" y="76" width="94" height="68" rx="6" />
+                  <text class="d-mono d-sim-text" x="411" y="106" text-anchor="middle">iOS</text>
+                  <text class="d-mono d-sim-text" x="411" y="123" text-anchor="middle">Simulator</text>
+                </svg>
+              </div>
+              <div class="feat-copy">
+                <p class="card-tag">native &amp; desktops</p>
+                <h3>Real desktops, native to your Mac</h3>
+                <p class="card-body">
+                  No sign-up. Your terminal, editor, localhost and T3 Code connect straight in while agents drive apps and the iOS Simulator on their own screen.
+                </p>
+              </div>
+            </li>
+
+            <li class="feat-card">
+              <div class="diagram">
+                <svg viewBox="0 0 480 168" aria-hidden="true" focusable="false">
+                  <rect class="d-box" x="10" y="18" width="122" height="132" rx="4" />
+                  <text class="d-title" x="22" y="41">main</text>
+                  <rect class="d-chip" x="20" y="56" width="102" height="26" rx="3" />
+                  <text class="d-mono" x="71" y="73" text-anchor="middle">wire calls</text>
+                  <rect class="d-chip" x="20" y="90" width="102" height="26" rx="3" />
+                  <text class="d-mono" x="71" y="107" text-anchor="middle">disk writes</text>
+                  <text class="d-mono d-muted" x="22" y="137">inside claim</text>
+
+                  <path class="d-boundary" d="M156 12v144" />
+                  <path class="d-wire-hot" d="M132 69h24M132 103h24" />
+                  <path class="d-wire d-dashed" d="M132 133h24" />
+
+                  <path class="d-wire" d="M156 41h24M156 89h24M156 135h24" />
+                  <path class="d-diamond-hot" d="M156 35 162 41 156 47 150 41Z" />
+                  <path class="d-diamond-open" d="M156 83 162 89 156 95 150 89Z" />
+                  <circle class="d-dot-muted" cx="156" cy="135" r="4.5" />
+
+                  <rect class="d-box d-accent-box" x="180" y="18" width="290" height="44" rx="4" />
+                  <text class="d-mono d-hot" x="194" y="37">fact</text>
+                  <text class="d-mono" x="242" y="37">seen outside</text>
+                  <text class="d-mono d-muted" x="194" y="54">model calls · HTTP · disk journal</text>
+
+                  <rect class="d-box d-dashed" x="180" y="68" width="290" height="44" rx="4" />
+                  <text class="d-mono" x="194" y="87">report</text>
+                  <text class="d-mono d-muted" x="256" y="87">from inside</text>
+                  <text class="d-mono d-muted" x="194" y="104">unverified claim</text>
+
+                  <rect class="d-box" x="180" y="118" width="290" height="34" rx="4" />
+                  <text class="d-mono" x="194" y="139">opinion</text>
+                  <text class="d-mono d-muted" x="262" y="139">classifier · kept apart</text>
+                </svg>
+              </div>
+              <div class="feat-copy">
+                <p class="card-tag">outside record</p>
+                <h3>Immutable record from outside</h3>
+                <p class="card-body">
+                  Silo records model calls on the wire and live file edits from virtual disk writes. Facts stay separate from inside reports and classifier opinions.
+                </p>
+              </div>
+            </li>
+
+            <li class="feat-card">
+              <div class="diagram">
+                <svg viewBox="0 0 480 168" aria-hidden="true" focusable="false">
+                  <rect class="d-box d-accent-box" x="10" y="18" width="134" height="56" rx="4" />
+                  <path class="d-diamond-hot" d="M24 39 29 44 24 49 19 44Z" />
+                  <text class="d-title d-hot" x="37" y="45">exact fact</text>
+                  <text class="d-mono d-muted" x="22" y="63">host · method</text>
+
+                  <path class="d-wire-hot" d="M144 46h22" />
+                  <rect class="d-box" x="166" y="21" width="114" height="50" rx="4" />
+                  <text class="d-title" x="223" y="44" text-anchor="middle">hard rule</text>
+                  <text class="d-mono d-muted" x="223" y="61" text-anchor="middle">deterministic</text>
+                  <path class="d-wire-hot" d="M280 46h20" />
+
+                  <rect class="d-chip" x="300" y="19" width="170" height="24" rx="3" />
+                  <text class="d-mono" x="385" y="35" text-anchor="middle">open / limit / closed</text>
+                  <rect class="d-chip d-accent-box" x="300" y="49" width="170" height="24" rx="3" />
+                  <text class="d-mono d-hot" x="385" y="65" text-anchor="middle">allow · hold · deny</text>
+
+                  <path class="d-hair" d="M10 88h460" />
+
+                  <rect class="d-box d-dashed" x="10" y="100" width="134" height="52" rx="4" />
+                  <text class="d-title d-muted" x="22" y="122">opinion / report</text>
+                  <text class="d-mono d-muted" x="22" y="140">can be wrong</text>
+
+                  <path class="d-wire d-dashed" d="M144 126h22" />
+                  <rect class="d-box d-dashed" x="166" y="101" width="114" height="50" rx="4" />
+                  <text class="d-title" x="223" y="124" text-anchor="middle">precaution</text>
+                  <text class="d-mono d-muted" x="223" y="141" text-anchor="middle">protective</text>
+                  <path class="d-wire" d="M280 126h20" />
+
+                  <rect class="d-chip" x="300" y="100" width="170" height="24" rx="3" />
+                  <text class="d-mono" x="385" y="116" text-anchor="middle">hold · pause · alert</text>
+                  <text class="d-mono d-hot" x="385" y="146" text-anchor="middle">never grants / destroys</text>
+                </svg>
+              </div>
+              <div class="feat-copy">
+                <p class="card-tag">rules &amp; precautions</p>
+                <h3>Hard rules on facts, precautions on guesses</h3>
+                <p class="card-body">
+                  Exact facts drive open, limited or closed reach and allow, hold or deny rules—with your Mac and local network unreachable. Guesses can only hold, checkpoint, pause or alert.
+                </p>
+              </div>
+            </li>
+
+            <li class="feat-card">
+              <div class="diagram">
+                <svg viewBox="0 0 480 168" aria-hidden="true" focusable="false">
+                  <rect class="d-box" x="10" y="20" width="148" height="128" rx="4" />
+                  <text class="d-title" x="22" y="44">main</text>
+                  <rect class="d-chip d-dashed" x="22" y="64" width="124" height="30" rx="3" />
+                  <text class="d-mono d-muted" x="84" y="83" text-anchor="middle">STRIPE_KEY</text>
+                  <text class="d-mono d-muted" x="22" y="126">placeholder only</text>
+
+                  <path class="d-boundary" d="M236 12v144" />
+                  <path class="d-wire" d="M146 79h46" />
+                  <path class="d-wire-hot" d="M280 79h52" />
+                  <path class="d-wire d-dashed" d="M236 42v17" />
+
+                  <rect class="d-chip" x="163" y="16" width="146" height="26" rx="3" />
+                  <text class="d-mono d-muted" x="236" y="33" text-anchor="middle">1Password · Vault</text>
+
+                  <rect class="d-box d-accent-box" x="192" y="59" width="88" height="40" rx="4" />
+                  <text class="d-title d-hot" x="236" y="77" text-anchor="middle">swap</text>
+                  <text class="d-mono d-muted" x="236" y="92" text-anchor="middle">wire only</text>
+
+                  <rect class="d-chip d-accent-box" x="332" y="64" width="138" height="30" rx="3" />
+                  <text class="d-mono d-hot" x="401" y="83" text-anchor="middle">sk_live_••••</text>
+                  <text class="d-mono" x="401" y="48" text-anchor="middle">api.stripe.com</text>
+                  <text class="d-mono d-muted" x="401" y="126" text-anchor="middle">replies scrubbed</text>
+                </svg>
+              </div>
+              <div class="feat-copy">
+                <p class="card-tag">secrets</p>
+                <h3>Secrets swap only on the wire</h3>
+                <p class="card-body">
+                  Keep secrets in Silo or pull from 1Password, Vault, Doppler or Infisical. Only placeholders enter the VM; real values swap mid-flight to allowed hosts and replies are scrubbed.
+                </p>
+              </div>
+            </li>
+
+            <li class="feat-card">
+              <div class="diagram">
+                <svg viewBox="0 0 480 168" aria-hidden="true" focusable="false">
+                  <text class="d-title" x="14" y="47">main</text>
+                  <path class="d-wire" d="M64 43h230" />
+                  <circle class="d-dot" cx="80" cy="43" r="5" />
+                  <text class="d-mono d-muted" x="80" y="28" text-anchor="middle">cp-11</text>
+                  <circle class="d-dot-hot" cx="166" cy="43" r="6" />
+                  <text class="d-mono d-hot" x="166" y="28" text-anchor="middle">cp-12</text>
+                  <circle class="d-dot-muted" cx="256" cy="43" r="5" />
+                  <text class="d-mono d-muted" x="256" y="28" text-anchor="middle">broken</text>
+
+                  <path class="d-wire-hot" d="M248 56c-22 14-50 14-72 2" />
+                  <path class="d-wire-hot" d="M176 66l-2-9 9 2" />
+                  <text class="d-mono d-hot" x="234" y="83" text-anchor="middle">1-click rewind</text>
+
+                  <path class="d-wire" d="M166 49c0 48 18 76 60 76h24" />
+                  <rect class="d-box" x="250" y="100" width="144" height="50" rx="4" />
+                  <text class="d-title" x="262" y="121">fork</text>
+                  <text class="d-mono d-muted" x="262" y="139">0 copied secrets</text>
+
+                  <path class="d-wire" d="M394 114h20V43H294" />
+                  <text class="d-mono" x="414" y="33" text-anchor="middle">promote</text>
+
+                  <path class="d-wire d-dashed" d="M394 136h26" />
+                  <rect class="d-chip d-dashed" x="420" y="123" width="48" height="26" rx="3" />
+                  <text class="d-mono d-muted" x="444" y="140" text-anchor="middle">bin</text>
+                </svg>
+              </div>
+              <div class="feat-copy">
+                <p class="card-tag">rewind &amp; forks</p>
+                <h3>One-click rewind and instant forks</h3>
+                <p class="card-body">
+                  Copy-on-write checkpoints cover packages, settings and local databases beyond Git. Rewind the whole computer in one click, or fork a clean clone with zero copied secrets.
+                </p>
+              </div>
+            </li>
+
+            <li class="feat-card">
+              <div class="diagram">
+                <svg viewBox="0 0 480 168" aria-hidden="true" focusable="false">
+                  <path class="d-box d-accent-box" d="M12 24h142l18 18v102H12Z" />
+                  <path class="d-wire-hot" d="M154 24v18h18" />
+                  <text class="d-title d-hot" x="26" y="53">recipe.silo</text>
+                  <text class="d-mono" x="26" y="78">base · pinned</text>
+                  <text class="d-mono" x="26" y="100">nix · postgres</text>
+                  <text class="d-mono" x="26" y="122">rules · skills</text>
+
+                  <path class="d-wire" d="M172 84c32 0 20-38 50-38M172 84c32 0 20 38 50 38" />
+
+                  <rect class="d-box" x="222" y="20" width="140" height="54" rx="4" />
+                  <text class="d-title" x="236" y="43">macOS</text>
+                  <text class="d-mono d-muted" x="236" y="61">tests ok</text>
+
+                  <rect class="d-box" x="222" y="94" width="140" height="54" rx="4" />
+                  <text class="d-title" x="236" y="117">Linux</text>
+                  <text class="d-mono d-muted" x="236" y="135">tests ok</text>
+
+                  <path class="d-wire" d="M362 47h20v37h14M362 121h20V84" />
+                  <rect class="d-chip d-accent-box" x="396" y="56" width="74" height="56" rx="4" />
+                  <text class="d-mono d-hot" x="433" y="80" text-anchor="middle">signed</text>
+                  <text class="d-mono d-hot" x="433" y="98" text-anchor="middle">receipt</text>
+                </svg>
+              </div>
+              <div class="feat-copy">
+                <p class="card-tag">recipes &amp; sharing</p>
+                <h3>Plain-text recipes and zero lock-in</h3>
+                <p class="card-body">
+                  Commit plain-text recipes to spin up matching macOS and Linux computers, attach signed receipts to pull requests, and leave anytime with standard disk images and JSON-lines logs.
+                </p>
+              </div>
+            </li>
+          </ul>
+        </section>
+
+        <section class="band extensions joint" id="extensions" aria-labelledby="ext-title">
+          <div class="band-head band-head-wide">
+            <p class="eyebrow">extensible core</p>
+            <h2 class="title" id="ext-title">Small core, isolated extensions</h2>
+            <p class="band-lead">
+              Silo's core stays unopinionated; domain checks like spend budgets and package-age rules ship out of the box as extensions. Every extension runs in its own isolated computer, replays your past first, and can never grant access or destroy data.
+            </p>
+          </div>
+
+          <p class="ext-subhead">Example extensions you can build on Silo</p>
+
+          <ul class="ext-grid" role="list" aria-label="Example extensions you can build on Silo">
+            <li class="ext-card">
+              <div class="diagram diagram-compact">
+                <svg viewBox="0 0 320 96" aria-hidden="true" focusable="false">
+                  <rect class="d-chip" x="6" y="14" width="98" height="24" rx="3" />
+                  <text class="d-mono" x="55" y="30" text-anchor="middle">your prompt</text>
+                  <rect class="d-chip d-dashed" x="6" y="54" width="98" height="24" rx="3" />
+                  <text class="d-mono d-muted" x="55" y="70" text-anchor="middle">web output</text>
+                  <path class="d-wire-hot" d="M116 58l14 16M130 58l-14 16" />
+
+                  <path class="d-wire" d="M104 26h42" />
+                  <rect class="d-box" x="146" y="12" width="104" height="72" rx="4" />
+                  <text class="d-title" x="198" y="37" text-anchor="middle">ext VM</text>
+                  <text class="d-mono d-muted" x="198" y="56" text-anchor="middle">blind to</text>
+                  <text class="d-mono d-muted" x="198" y="72" text-anchor="middle">web output</text>
+
+                  <path class="d-wire-hot" d="M250 48h14" />
+                  <rect class="d-chip d-accent-box" x="264" y="34" width="50" height="28" rx="3" />
+                  <text class="d-mono d-hot" x="289" y="52" text-anchor="middle">hold</text>
+                </svg>
+              </div>
+              <p class="ext-badge">example 01</p>
+              <h3>Auto-mode, inverted</h3>
+              <p class="card-body">
+                Checks a held tool call against your prompt alone, blind to poisoned output. Never grants access; hard rules still hold underneath.
+              </p>
+            </li>
+
+            <li class="ext-card">
+              <div class="diagram diagram-compact">
+                <svg viewBox="0 0 320 96" aria-hidden="true" focusable="false">
+                  <rect class="d-chip d-dashed" x="6" y="14" width="126" height="26" rx="3" />
+                  <text class="d-mono d-muted" x="69" y="31" text-anchor="middle">"tests pass"</text>
+                  <rect class="d-chip d-accent-box" x="6" y="54" width="126" height="26" rx="3" />
+                  <text class="d-mono d-hot" x="69" y="71" text-anchor="middle">record · exit 1</text>
+
+                  <path class="d-wire" d="M132 27h18v20M132 67h18V47h18" />
+                  <rect class="d-box d-accent-box" x="168" y="22" width="146" height="52" rx="4" />
+                  <text class="d-title d-hot" x="241" y="45" text-anchor="middle">mismatch</text>
+                  <text class="d-mono d-muted" x="241" y="63" text-anchor="middle">flag in queue</text>
+                </svg>
+              </div>
+              <p class="ext-badge">example 02</p>
+              <h3>Said vs. done</h3>
+              <p class="card-body">
+                Checks an agent's final summary against the outside record, flagging failing tests or hidden edits it left out.
+              </p>
+            </li>
+
+            <li class="ext-card">
+              <div class="diagram diagram-compact">
+                <svg viewBox="0 0 320 96" aria-hidden="true" focusable="false">
+                  <rect class="d-chip" x="6" y="34" width="98" height="28" rx="3" />
+                  <text class="d-mono" x="55" y="52" text-anchor="middle">deploy prod</text>
+                  <path class="d-boundary" d="M122 12v72" />
+                  <path class="d-wire-hot" d="M104 48h36" />
+
+                  <rect class="d-box" x="140" y="22" width="84" height="52" rx="4" />
+                  <text class="d-title" x="182" y="45" text-anchor="middle">dry run</text>
+                  <text class="d-mono d-muted" x="182" y="62" text-anchor="middle">outside</text>
+
+                  <path class="d-wire" d="M224 48h16" />
+                  <rect class="d-chip d-accent-box" x="240" y="28" width="74" height="40" rx="3" />
+                  <text class="d-mono d-hot" x="277" y="45" text-anchor="middle">approve</text>
+                  <text class="d-mono d-muted" x="277" y="60" text-anchor="middle">on Mac</text>
+                </svg>
+              </div>
+              <p class="ext-badge">example 03</p>
+              <h3>Deploy &amp; transaction guard</h3>
+              <p class="card-body">
+                Holds irreversible deploys or mutations at the boundary, simulates them outside, and waits for your sign-off.
+              </p>
+            </li>
+          </ul>
+        </section>
+
+        <section class="band deeper joint" id="deeper" aria-labelledby="deeper-title">
+          <div class="band-head">
+            <p class="eyebrow">go deeper</p>
+            <h2 class="title" id="deeper-title">Watch the walkthroughs or follow the plan</h2>
+          </div>
+          <div class="deeper-grid">
+            <div class="deeper-card">
+              <p class="deeper-tag">02 · 5:20</p>
+              <h3>Product overview</h3>
+              <p class="card-body">
+                Daily workflows from setup and real desktops to rules, rewind, recipes and extensions.
+              </p>
+              <button class="button small" type="button" data-jump-video="overview">
+                <span>Watch overview</span>
+                <svg class="go" aria-hidden="true"><use href="#go" /></svg>
+              </button>
+            </div>
+
+            <div class="deeper-card">
+              <p class="deeper-tag">03 · 4:13</p>
+              <h3>Technical overview</h3>
+              <p class="card-body">
+                The VM boundary, Zig core and helpers, unopinionated primitives, policy split and fault simulation.
+              </p>
+              <button class="button small" type="button" data-jump-video="architecture">
+                <span>Watch technical overview</span>
+                <svg class="go" aria-hidden="true"><use href="#go" /></svg>
+              </button>
+            </div>
+
+            <div class="deeper-card">
+              <p class="deeper-tag">public plan</p>
+              <h3>The Silo Workshop</h3>
+              <p class="card-body">
+                Read every decision and feature in the open, see what is built next, and suggest ideas.
+              </p>
+              <a class="button primary small" href="/workshop">
+                <span>Open Workshop</span>
+                <svg class="go" aria-hidden="true"><use href="#go" /></svg>
+              </a>
             </div>
           </div>
         </section>
-        <section class="for joint" id="cards" aria-labelledby="for-title">
-          <h2 class="title" id="for-title">What Silo does</h2>
-          <ul class="fc-grid" role="list">
-            <li class="fc-item" data-picture="rules">
-              <span class="fc-fill" aria-hidden="true"></span>
-              <div class="fc-pic">
-                <svg viewBox="0 0 376 188" aria-hidden="true" focusable="false">
-                  <rect class="fc-comp" x="10" y="14" width="94" height="160" rx="4"/>
-                  <text x="22" y="38" class="fc-title">main</text>
-                  <text x="22" y="100"><tspan class="fc-quiet">$ </tspan>sudo …</text>
-                  <rect class="fc-cover" data-part="typed" x="38" y="85" width="53" height="20" style="transform-origin:91px 95px"/>
-                  <path class="fc-edge" d="M171 10V180"/>
-                  <path class="fc-rest" d="M92 64H358M92 130H358"/>
-                  <path class="fc-trail" data-part="trail-a" d="M92 64H358" style="transform-origin:92px 64px"/>
-                  <path class="fc-trail fc-hot" data-part="trail-b" d="M92 130H121" style="transform-origin:92px 130px"/>
-                  <circle class="fc-source" cx="92" cy="64" r="3.5"/><circle class="fc-source" cx="92" cy="130" r="3.5"/>
-                  <circle class="fc-open" cx="358" cy="64" r="5"/><circle class="fc-open" cx="358" cy="130" r="5"/>
-                  <circle class="fc-solid" data-part="reached" cx="358" cy="64" r="5.5"/>
-                  <circle class="fc-solid fc-moving" data-part="request-a" cx="92" cy="64" r="5"/>
-                  <circle class="fc-orange" data-part="request-b" cx="117" cy="130" r="5"/>
-                  <g data-part="denied"><rect class="fc-ground" x="141" y="138" width="60" height="44"/><text x="171" y="167" class="fc-hot" text-anchor="middle">denied</text></g>
-                  <rect class="fc-rule" x="121" y="49" width="100" height="30" rx="3"/>
-                  <text x="171" y="69" text-anchor="middle">registries</text>
-                  <rect class="fc-rule fc-none" x="121" y="115" width="100" height="30" rx="3"/>
-                  <text x="171" y="135" class="fc-quiet" text-anchor="middle">no rule</text>
-                  <text x="365" y="42" text-anchor="end">registry.npmjs.org</text>
-                  <text x="365" y="108" text-anchor="end">paste.rs</text>
-                </svg>
-              </div>
-              <div class="fc-text">
-                <p class="fc-term">rules</p>
-                <h3>Agents have full access, and your rules decide at the boundary</h3>
-                <p class="fc-body">Nothing inside the computer asks for approval. At the boundary, your rules allow, hold or deny each request. The default is deny.</p>
-              </div>
-            </li>
-            <li class="fc-item" data-picture="secrets">
-              <span class="fc-fill" aria-hidden="true"></span>
-              <div class="fc-pic">
-                <svg viewBox="0 0 376 188" aria-hidden="true" focusable="false">
-                  <defs><clipPath id="fc-inside"><rect x="0" y="40" width="196" height="120"/></clipPath><clipPath id="fc-outside"><rect x="196" y="40" width="180" height="120"/></clipPath></defs>
-                  <rect class="fc-comp" x="10" y="14" width="134" height="160" rx="4"/>
-                  <text x="22" y="38" class="fc-title">main</text>
-                  <path class="fc-edge" d="M196 10V180"/>
-                  <path class="fc-rest" d="M80 80V124H305V81"/>
-                  <path class="fc-trail" data-part="from-held" d="M80 80V124"/>
-                  <path class="fc-trail" data-part="trail" d="M80 124H244" style="transform-origin:80px 124px"/>
-                  <path class="fc-trail" data-part="to-host" d="M305 110V81"/>
-                  <rect class="fc-chip fc-held" x="28" y="52" width="104" height="28" rx="3"/><text x="80" y="71" class="fc-quiet" text-anchor="middle">STRIPE_KEY</text>
-                  <g clip-path="url(#fc-inside)"><g class="fc-moving" data-part="as-held"><rect class="fc-chip fc-held" x="28" y="52" width="104" height="28" rx="3"/><text x="80" y="71" class="fc-quiet" text-anchor="middle">STRIPE_KEY</text></g></g>
-                  <g clip-path="url(#fc-outside)"><g data-part="as-real"><rect class="fc-chip fc-hot" x="244" y="110" width="122" height="28" rx="3"/><text x="305" y="129" text-anchor="middle">sk_live_••••</text></g></g>
-                  <rect class="fc-rule" x="158" y="107" width="76" height="34" rx="3"/>
-                  <text x="196" y="129" text-anchor="middle">stripe</text>
-                  <circle class="fc-open" cx="305" cy="75" r="5"/><circle class="fc-solid" data-part="reached" cx="305" cy="75" r="5.5"/>
-                  <text x="305" y="56" text-anchor="middle">api.stripe.com</text>
-                </svg>
-              </div>
-              <div class="fc-text">
-                <p class="fc-term">secrets</p>
-                <h3>Agents use your keys without being able to read them</h3>
-                <p class="fc-body">The computer holds a placeholder. Silo swaps in the real key on the way to a host you allowed. The key never enters the computer or the record.</p>
-              </div>
-            </li>
-            <li class="fc-item" data-picture="record">
-              <span class="fc-fill" aria-hidden="true"></span>
-              <div class="fc-pic">
-                <svg viewBox="0 0 376 188" aria-hidden="true" focusable="false">
-                  <rect class="fc-comp" x="10" y="14" width="124" height="160" rx="4"/>
-                  <text x="22" y="38" class="fc-title">main</text>
-                  <path class="fc-edge" d="M166 10V180"/>
-                  <path class="fc-open" d="M46 50H65L74 59V88H46Z"/>
-                  <path class="fc-edge" d="M65 50V59H74"/>
-                  <rect class="fc-bar" x="52" y="63" width="16" height="4" rx="2"/>
-                  <rect class="fc-solid" data-part="change" x="52" y="71" width="16" height="4" rx="2" style="transform-origin:52px 73px"/>
-                  <rect class="fc-bar" x="52" y="79" width="10" height="4" rx="2"/>
-                  <g clip-path="url(#fc-sight)"><path class="fc-sight" d="M78 73H158"/></g>
-                  <defs><clipPath id="fc-sight"><rect data-part="seen" x="76" y="63" width="84" height="20" style="transform-origin:160px 73px"/></clipPath></defs>
-                  <rect class="fc-chip" x="28" y="116" width="64" height="28" rx="3"/>
-                  <text x="38" y="135" class="fc-quiet">$</text>
-                  <rect class="fc-bar" x="54" y="128" width="28" height="4" rx="2"/>
-                  <path class="fc-trail" data-part="said" d="M92 130H159" style="transform-origin:92px 130px"/>
-                  <g data-part="fact"><path class="fc-orange" d="M166 66L173 73L166 80L159 73Z"/></g>
-                  <g data-part="report"><path class="fc-open" d="M166 123L173 130L166 137L159 130Z"/></g>
-                  <text x="184" y="78" data-part="fact-said"><tspan class="fc-hot">fact</tspan><tspan class="fc-quiet"> · </tspan>file changed</text>
-                  <text x="184" y="135" data-part="report-said"><tspan class="fc-quiet">report · </tspan>cargo build</text>
-                </svg>
-              </div>
-              <div class="fc-text">
-                <p class="fc-term">record</p>
-                <h3>What agents did, seen from outside their computer</h3>
-                <p class="fc-body">File changes, connections and model calls are facts Silo saw itself. What a program inside says is kept apart, since an agent can change it.</p>
-              </div>
-            </li>
-            <li class="fc-item" data-picture="screen">
-              <span class="fc-fill" aria-hidden="true"></span>
-              <div class="fc-pic">
-                <svg viewBox="0 0 376 188" aria-hidden="true" focusable="false">
-                  <rect class="fc-comp fc-away" x="8" y="12" width="172" height="144" rx="4"/>
-                  <text x="20" y="36" class="fc-title fc-quiet">your Mac</text>
-                  <rect class="fc-comp" x="196" y="12" width="172" height="144" rx="4"/>
-                  <text x="208" y="36" class="fc-title">main</text>
-                  <path class="fc-hair" d="M9 46H179M197 46H367"/>
-                  <path class="fc-rest" d="M94 156V170M72 170H116"/><path class="fc-edge" d="M282 156V170M260 170H304"/>
-                  <rect class="fc-open" x="24" y="60" width="140" height="78" rx="3"/>
-                  <path class="fc-hair" d="M25 74H163"/>
-                  <circle class="fc-source" cx="33" cy="67" r="2"/>
-                  <circle class="fc-source" cx="41" cy="67" r="2"/>
-                  <circle class="fc-source" cx="49" cy="67" r="2"/>
-                  <rect class="fc-bar" x="36" y="86" width="92" height="5" rx="2.5"/>
-                  <rect class="fc-bar" x="36" y="100" width="108" height="5" rx="2.5"/>
-                  <rect class="fc-bar" x="36" y="114" width="54" height="5" rx="2.5"/>
-                  <path class="fc-trail" d="M95 109V124"/>
-                  <rect class="fc-press" x="257" y="132" width="14" height="14" rx="3"/>
-                  <rect class="fc-press" x="275" y="132" width="14" height="14" rx="3"/>
-                  <rect class="fc-press" x="293" y="132" width="14" height="14" rx="3"/>
-                  <rect class="fc-source" data-part="launched" x="275" y="132" width="14" height="14" rx="3"/>
-                  <g data-part="opened" style="transform-origin:282px 132px"><rect class="fc-open" x="212" y="54" width="140" height="72" rx="3"/><path class="fc-hair" d="M213 68H351"/><circle class="fc-source" cx="221" cy="61" r="2"/><circle class="fc-source" cx="229" cy="61" r="2"/><circle class="fc-source" cx="237" cy="61" r="2"/><rect class="fc-bar" x="224" y="80" width="84" height="5" rx="2.5"/><rect class="fc-bar" x="224" y="94" width="40" height="5" rx="2.5"/><rect class="fc-press" x="284" y="96" width="56" height="22" rx="3"/><g data-part="pressed"><rect class="fc-pressed" x="284" y="96" width="56" height="22" rx="3"/><path class="fc-tick" d="M300 107L304 111L311 103"/></g></g>
-                  <path class="fc-agent" data-part="agent" d="M326 111V129L330.8 124.6L334 132L337.2 130.6L334.1 123.4H340.4Z"/>
-                </svg>
-              </div>
-              <div class="fc-text">
-                <p class="fc-term">screen</p>
-                <h3>Agents click through Mac apps on a screen that is not yours</h3>
-                <p class="fc-body">Main is a macOS virtual machine with its own screen. Windows an agent opens there never take your focus or your screen.</p>
-              </div>
-            </li>
-            <li class="fc-item" data-picture="recipes">
-              <span class="fc-fill" aria-hidden="true"></span>
-              <div class="fc-pic">
-                <svg viewBox="0 0 376 188" aria-hidden="true" focusable="false">
-                  <defs><clipPath id="fc-branches"><rect data-part="branches" x="174" y="20" width="62" height="148" style="transform-origin:174px 94px"/></clipPath></defs>
-                  <path class="fc-chip fc-hot" d="M8 34H156L174 52V154H8Z"/>
-                  <path class="fc-trail fc-hot fc-fold" d="M156 34V52H174"/>
-                  <text x="22" y="72"><tspan class="fc-quiet">base · </tspan>pinned</text>
-                  <text x="22" y="100"><tspan class="fc-quiet">nix · </tspan>postgresql</text>
-                  <text x="22" y="128"><tspan class="fc-quiet">pieces · </tspan>skills</text>
-                  <rect class="fc-cover" data-part="write-base" x="20" y="57" width="121" height="20" style="transform-origin:141px 67px"/>
-                  <rect class="fc-cover" data-part="write-nix" x="20" y="85" width="150" height="20" style="transform-origin:170px 95px"/>
-                  <rect class="fc-cover" data-part="write-pieces" x="20" y="113" width="141" height="20" style="transform-origin:161px 123px"/>
-                  <path class="fc-edge" clip-path="url(#fc-branches)" d="M174 94C212 94 198 49 236 49M174 94C212 94 198 139 236 139"/>
-                  <g data-part="mac">
-                  <rect class="fc-comp" x="236" y="14" width="132" height="70" rx="4"/><text x="248" y="38" class="fc-title">macOS</text>
-                  <rect class="fc-bar" x="248" y="60" width="76" height="5" rx="2.5"/>
-                  <rect class="fc-source" data-part="mac-tests" x="248" y="60" width="76" height="5" rx="2.5" style="transform-origin:248px 62px"/>
-                  </g>
-                  <g data-part="linux">
-                  <rect class="fc-comp" x="236" y="104" width="132" height="70" rx="4"/><text x="248" y="128" class="fc-title">Linux</text>
-                  <rect class="fc-bar" x="248" y="150" width="76" height="5" rx="2.5"/>
-                  <rect class="fc-source" data-part="linux-tests" x="248" y="150" width="76" height="5" rx="2.5" style="transform-origin:248px 152px"/>
-                  </g>
-                  <path class="fc-trail" data-part="mac-passed" d="M337 62L343 68L354 55"/>
-                  <path class="fc-trail" data-part="linux-passed" d="M337 152L343 158L354 145"/>
-                </svg>
-              </div>
-              <div class="fc-text">
-                <p class="fc-term">recipes</p>
-                <h3>Every computer comes from a recipe you can share</h3>
-                <p class="fc-body">A recipe is text: a pinned base and a layer built by Nix. Silo makes a macOS and a Linux computer from it and runs your tests on each.</p>
-              </div>
-            </li>
-            <li class="fc-item" data-picture="extensions">
-              <span class="fc-fill" aria-hidden="true"></span>
-              <div class="fc-pic">
-                <svg viewBox="0 0 376 188" aria-hidden="true" focusable="false">
-                  <defs><clipPath id="fc-read"><rect data-part="reads" x="170" y="30" width="74" height="115" style="transform-origin:170px 87px"/></clipPath></defs>
-                  <rect class="fc-comp" x="10" y="14" width="118" height="160" rx="4"/>
-                  <text x="22" y="38" class="fc-title">main</text>
-                  <rect class="fc-bar" x="22" y="60" width="72" height="5" rx="2.5"/>
-                  <rect class="fc-bar" x="22" y="74" width="48" height="5" rx="2.5"/>
-                  <path class="fc-edge" d="M164 10V154"/>
-                  <path class="fc-thin" clip-path="url(#fc-read)" d="M170 44C212 44 200 94 242 94M170 73C212 73 200 94 242 94M170 102C212 102 200 94 242 94M170 131C212 131 200 94 242 94"/>
-                  <g data-part="mark-a"><path class="fc-solid" d="M164 38L170 44L164 50L158 44Z"/></g>
-                  <g data-part="mark-b"><path class="fc-open" d="M164 67L170 73L164 79L158 73Z"/></g>
-                  <g data-part="mark-c"><path class="fc-solid" d="M164 96L170 102L164 108L158 102Z"/></g>
-                  <g data-part="mark-d"><path class="fc-solid" d="M164 125L170 131L164 137L158 131Z"/></g>
-                  <text x="164" y="173" class="fc-quiet" text-anchor="middle">record</text>
-                  <rect class="fc-comp" x="242" y="58" width="122" height="72" rx="4"/>
-                  <text x="254" y="82" class="fc-title">extension</text>
-                  <rect class="fc-bar" x="254" y="100" width="88" height="5" rx="2.5"/>
-                  <rect class="fc-bar" x="254" y="112" width="56" height="5" rx="2.5"/>
-                  <rect class="fc-source" data-part="read-a" x="254" y="100" width="88" height="5" rx="2.5" style="transform-origin:254px 102px"/>
-                  <rect class="fc-source" data-part="read-b" x="254" y="112" width="56" height="5" rx="2.5" style="transform-origin:254px 114px"/>
-                  <circle class="fc-solid fc-moving" data-part="read" cx="242" cy="94" r="4.5"/>
-                  <g data-part="alert"><circle class="fc-orange" cx="364" cy="58" r="10"/><path class="fc-bang" d="M364 52.5V59.5M364 63.2V63.4"/></g>
-                  <text x="348" y="40" class="fc-hot" data-part="alert-said" text-anchor="end">alert</text>
-                </svg>
-              </div>
-              <div class="fc-text">
-                <p class="fc-term">extensions</p>
-                <h3>Extensions read the record, alert you and deny requests</h3>
-                <p class="fc-body">One that runs code gets a computer of its own, with only the tools its manifest names. It can never allow what your rules deny.</p>
-              </div>
-            </li>
-          </ul>
-          <div class="fc-tree" aria-hidden="true"></div>
-          <ul class="fc-examples" role="list" aria-label="Examples of extensions">
-            <li class="fc-item" data-picture="disk">
-              <span class="fc-fill" aria-hidden="true"></span>
-              <div class="fc-pic">
-                <svg viewBox="0 0 240 94" aria-hidden="true" focusable="false">
-                  <rect class="fc-comp" x="4" y="8" width="86" height="80" rx="4"/>
-                  <text x="14" y="29" class="fc-title">main</text>
-                  <rect class="fc-chip" x="14" y="44" width="64" height="28" rx="3"/>
-                  <text x="46" y="63" text-anchor="middle">/work</text>
-                  <path class="fc-rest" d="M78 58H112"/>
-                  <path class="fc-trail" data-part="asked" d="M78 58H112" style="transform-origin:112px 58px"/>
-                  <rect class="fc-comp" x="112" y="34" width="46" height="48" rx="4"/>
-                  <circle class="fc-open" cx="135" cy="58" r="14"/>
-                  <path class="fc-edge" d="M135 58H142"/>
-                  <path class="fc-edge" data-part="tick" d="M135 58V48" style="transform-origin:135px 58px"/>
-                  <path class="fc-trail" data-part="shown" d="M158 58H176" style="transform-origin:158px 58px"/>
-                  <g data-part="panel">
-                  <rect class="fc-open" x="176" y="22" width="58" height="62" rx="3"/><path class="fc-hair" d="M177 36H233"/>
-                  <rect class="fc-bar" x="184" y="46" width="40" height="5" rx="2.5"/><rect class="fc-bar" x="184" y="57" width="26" height="5" rx="2.5"/><rect class="fc-source" x="184" y="68" width="34" height="5" rx="2.5"/>
-                  </g>
-                  <circle class="fc-orange" data-part="warned" cx="233" cy="23" r="6"/>
-                  <circle class="fc-solid fc-moving" data-part="read" cx="78" cy="58" r="4"/>
-                </svg>
-              </div>
-              <div class="fc-text">
-                <p class="fc-term">disk watch</p>
-                <p class="fc-body">Every minute it reads <span class="fc-keep">/work</span> on main, draws a panel and alerts you.</p>
-              </div>
-            </li>
-            <li class="fc-item" data-picture="call">
-              <span class="fc-fill" aria-hidden="true"></span>
-              <div class="fc-pic">
-                <svg viewBox="0 0 240 94" aria-hidden="true" focusable="false">
-                  <defs><clipPath id="fc-back"><rect data-part="back" x="42" y="0" width="194" height="32" style="transform-origin:42px 16px"/></clipPath></defs>
-                  <path class="fc-edge" d="M46 4V62"/>
-                  <path class="fc-rest" d="M196 36H220"/>
-                  <path class="fc-trail" data-part="asked" d="M116 50V77H88"/>
-                  <rect class="fc-comp" x="4" y="62" width="84" height="30" rx="4"/>
-                  <text x="46" y="82" class="fc-title" text-anchor="middle">check</text>
-                  <g data-part="call"><rect class="fc-chip" x="58" y="22" width="150" height="28" rx="3"/><text x="133" y="41" text-anchor="middle">git push --force</text></g>
-                  <circle class="fc-open" cx="226" cy="36" r="5"/>
-                  <text x="236" y="64" class="fc-quiet" text-anchor="end">model</text>
-                  <circle class="fc-solid fc-moving" data-part="ask" cx="116" cy="50" r="4"/>
-                  <g data-part="deny"><path class="fc-ground" d="M110 71H122V83H110Z"/><path class="fc-open fc-hot" d="M116 70L123 77L116 84L109 77Z"/><path class="fc-orange" d="M116 70V84L109 77Z"/><text x="129" y="82" class="fc-hot">deny</text></g>
-                  <path class="fc-trail" clip-path="url(#fc-back)" d="M46 22C46 3 226 1 226 27"/>
-                  <path class="fc-trail" data-part="head" d="M221 22L226 29L231 22"/>
-                </svg>
-              </div>
-              <div class="fc-text">
-                <p class="fc-term">tool call check</p>
-                <p class="fc-body">It is asked about each tool call before the agent runs it. A denied call goes back to the model with an error.</p>
-              </div>
-            </li>
-            <li class="fc-item" data-picture="registry">
-              <span class="fc-fill" aria-hidden="true"></span>
-              <div class="fc-pic">
-                <svg viewBox="0 0 240 94" aria-hidden="true" focusable="false">
-                  <rect class="fc-comp" x="4" y="8" width="70" height="80" rx="4"/>
-                  <text x="14" y="29" class="fc-title">main</text>
-                  <path class="fc-edge" d="M140 4V92"/>
-                  <path class="fc-rest" d="M62 34H226"/>
-                  <path class="fc-trail" data-part="opened-lane" d="M62 34H226" style="transform-origin:62px 34px"/>
-                  <circle class="fc-source" cx="62" cy="34" r="3.5"/>
-                  <circle class="fc-open" cx="226" cy="34" r="5"/><circle class="fc-solid" data-part="reached" cx="226" cy="34" r="5.5"/>
-                  <g data-part="host"><rect class="fc-rule" x="92" y="20" width="96" height="28" rx="3"/><text x="140" y="39" text-anchor="middle">crates.io</text></g>
-                  <g data-part="allow"><rect class="fc-rule fc-hot" x="92" y="56" width="96" height="28" rx="3"/><text x="140" y="75" class="fc-hot" text-anchor="middle">allow</text></g>
-                </svg>
-              </div>
-              <div class="fc-text">
-                <p class="fc-term">registry rules</p>
-                <p class="fc-body">It has no computer, only rules that allow crates.io. You see them before you install it.</p>
-              </div>
-            </li>
-          </ul>
-        </section>
+
         <div class="notice joint">
           <p class="notice-label"><i class="mark" aria-hidden="true"></i>in heavy development</p>
           <p>

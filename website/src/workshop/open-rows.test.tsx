@@ -35,11 +35,11 @@ const DATA = {
 
 afterEach(() => localStorage.clear());
 
-async function openPage(at: string) {
+async function openPage(at: string, data = DATA) {
   const time = clock();
   mockApi({ me: { ...owner, owner: true }, routes: { 'POST verdict': () => ({ status: 200, body: { ok: true, commit: 'e'.repeat(40) } }) } });
   history.replaceState(null, '', `/workshop${at}`);
-  await renderApp(DATA);
+  await renderApp(data);
   return time;
 }
 
@@ -160,7 +160,8 @@ describe('a change in Display', () => {
   });
 
   it('keeps in sight an open row that it lets move behind "N more", and the folds made by hand', async () => {
-    const time = await openPage('?view=all');
+    const withFilm = { ...DATA, films: [{ id: 'one', title: 'One', line: 'A film.', shows: ['top'], behind: [], playable: true }] };
+    const time = await openPage('?view=all', withFilm);
     fireEvent.click(within(itemAt('entry-top')).getByRole('button', { name: /^Its decisions/ }));
     fireEvent.click(within(itemAt('entry-next')).getByRole('button', { name: /^Its decisions/ }));
     const at = 'entry-q0@entry-top';

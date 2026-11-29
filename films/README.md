@@ -23,13 +23,10 @@ films, for the owner. The site plays each film by itself (see [On the site](#on-
 
 ## The films, in the order they are watched
 
+No explainer films are published here at the moment. New films go in this table in watch order:
+
 | Film | Kind | Scenes |
 |---|---|---|
-| `engine-one-call` | teaches | 6 |
-| `what-silo-knows` | decides | 7 |
-| `actions-and-kinds` | decides | 6 |
-| `rules-and-precautions` | decides | 8 |
-| `extensions` | decides | 7 |
 
 What the owner settled and a film does not carry yet is in that film's `pending.md`; the file goes
 once the film carries it.
@@ -132,8 +129,7 @@ All commands run from `films/`.
 
 1. **Make the folder.** Create `<id>/` and put the script there as `script.md`.
 
-2. **Write `film.json`** from the script. Copy `engine-one-call/film.json` (it has every part)
-   and change it. Copy all text exactly from the script. Where a script's paragraph breaks across
+2. **Write `film.json`** from the script. Copy all text exactly from the script. Where a script's paragraph breaks across
    lines, join the lines with single spaces.
    - `id`: the folder's name. Answers are kept under it.
    - `kind`: `"teaches"` or `"decides"`, from the script.

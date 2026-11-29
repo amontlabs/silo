@@ -14,11 +14,12 @@
 // and `npx playwright-core uninstall --all` removes them again.
 import { fileURLToPath } from 'node:url';
 import { chromium, firefox, webkit } from 'playwright-core';
+import { filmIds } from './films.mjs';
 
 /** How far a seam may stand out, in levels of 255. The edge of a smooth shape reads up to 2; an overlap or a gap, 5 and more. */
 export const LIMIT = 3;
 const ENGINES = { webkit, chromium, firefox };
-const FILMS = ['engine-one-call', 'what-silo-knows', 'actions-and-kinds', 'rules-and-precautions', 'extensions'];
+const FILMS = filmIds();
 const ALL = [1440, 390].flatMap((width) => ['light', 'dark'].flatMap((scheme) => [1, 2, 3].map((scale) => ({ width, scheme, scale }))));
 const QUICK = [{ width: 1440, scheme: 'light', scale: 2 }, { width: 390, scheme: 'dark', scale: 3 }];
 /** Shapes read per picture, spread over those on stage. */

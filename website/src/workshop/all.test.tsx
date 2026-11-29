@@ -620,6 +620,17 @@ describe('the films', () => {
     expect(screen.getByRole('heading', { level: 2, name: 'Across the parts' })).toBeInTheDocument();
     expect(document.querySelector('iframe, .wa-player')).toBeNull();
   });
+  it('shows no film toolbar, filter item or display item when the plan has no films', async () => {
+    mockApi();
+    await renderApp(withNeeds());
+    expect(screen.queryByRole('toolbar', { name: 'Films' })).toBeNull();
+    await userEvent.click(screen.getByRole('button', { name: 'All' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Filter' }));
+    expect(screen.queryByRole('menuitem', { name: 'Film' })).toBeNull();
+    fireEvent.keyDown(document.body, { key: 'Escape' });
+    await userEvent.click(screen.getByRole('button', { name: 'Display' }));
+    expect(screen.queryByRole('menuitemcheckbox', { name: 'Films' })).toBeNull();
+  });
 });
 
 describe('the keyboard\'s focus', () => {
@@ -652,7 +663,7 @@ describe('a chip\'s menu', () => {
   it('remembers the chip that opened it through typing and another submenu, and gives it the focus back', async () => {
     mockApi();
     history.replaceState(null, '', '/workshop?view=all&state=undecided&part=part-a');
-    await renderApp(withNeeds());
+    await renderApp(withNeeds(FILMS));
     const value = (text: string) => [...document.querySelectorAll<HTMLElement>('.wa-chip > button:first-child')].find((button) => button.textContent === text) as HTMLElement;
     await userEvent.click(value('Part A'));
     await userEvent.type(screen.getByRole('textbox', { name: 'Filter' }), 'part');

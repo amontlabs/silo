@@ -7,7 +7,7 @@ import { extname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { after, test } from 'node:test';
 import { chromium, firefox, webkit } from 'playwright-core';
-import { writeFilms } from './films.mjs';
+import { filmIds, writeFilms } from './films.mjs';
 import { LIMIT, seamStrengths } from './film-seams.mjs';
 
 const W = 60;
@@ -84,6 +84,11 @@ const apart = (v) => Math.abs(v - Math.round(v));
 // installed (skipped for one Playwright does not have). It reads no build of the site: it writes the pages itself.
 for (const [name, engine] of Object.entries({ chromium, webkit, firefox })) {
   test(`${name}: at rest, the lines the tiles of a soft shape meet along are on whole device pixels`, async (t) => {
+    const ids = filmIds();
+    if (!ids.length) {
+      t.skip('no films in films/');
+      return;
+    }
     let browser;
     try {
       browser = await engine.launch();
@@ -96,7 +101,7 @@ for (const [name, engine] of Object.entries({ chromium, webkit, firefox })) {
       for (const scale of [1, 2, 3]) {
         const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: scale });
         const page = await context.newPage();
-        await page.goto(`${base}/films/engine-one-call/`);
+        await page.goto(`${base}/films/${ids[0]}/`);
         await page.waitForSelector('body[data-ready="1"]');
         // The end of the second scene: the film is held there, with shadows on stage.
         await page.evaluate(() => { window.__player.pause(); window.__player.seek(window.__player.starts[2] - 0.05); });

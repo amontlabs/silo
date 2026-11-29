@@ -3,85 +3,33 @@
 The public site at [silo.amontlabs.com](https://silo.amontlabs.com), built with
 Vite. It has two pages:
 
-- **Home** (`index.html`, `src/style.css`, `src/film/film.css`,
-  `src/cards.css`): the way into the Workshop with one line on where Silo
-  stands, the headline and the pitch with the film under them, six cards on
-  what Silo does with three smaller examples of extensions under them, and the
-  "in heavy development" notice. Its texts are interim, until the owner settles
-  the new design, and nothing on it is read from the plan. The page has a
-  script, `src/home.ts`. It plays the pictures (`src/pictures.ts`), one thing at
-  a time: the film while at least 30% of it is in view, the cards in view taking
-  turns while nothing in it moves, and at once a card you point at or press,
-  which holds the film. When the film starts or jumps, the cards stop at once,
-  with no dissolve and no fading line. Play and a jump take the film back from
-  a card.
+- **Home** (`index.html`, `src/style.css`, `src/home.ts`): the strip into the
+  Workshop, the headline and pitch with the three-video hero stage under them
+  (`First sight` 0:59, `Product overview` 5:20, `Technical overview` 4:13 in
+  `public/videos/`, shareable via `?watch=overview` and `?watch=architecture`),
+  the auto-mode vs. Silo shift comparison, six feature cards (native & desktops,
+  outside record, rules & precautions, secrets, rewind & forks, recipes &
+  sharing), the extensible core band (highlighting built-in spend budget and
+  package-age extensions plus three explicit example extensions: auto-mode
+  inverted, said vs. done, deploy & transaction guard), a "go deeper"
+  strip linking to the product overview, technical overview and Workshop, and the
+  "in heavy development" notice. Nothing on the home page is read from the plan.
 
-  The cards are rules, secrets, record, screen, recipes and extensions. The
-  examples are disk watch, tool call check and registry rules.
-  - A card has a picture, a label, a title and a short text. An example
-    has no title.
-  - A card is not a control: the keyboard does not stop on it or play it. Its
-    picture is hidden from a screen reader, which reads its text.
-  - A picture is drawn at its end in `index.html`. `src/cards.ts` has, for each,
-    the moments of the parts it names by `data-part`, and plays them as
-    animations over that drawing. Stopping a picture is cancelling them, so the
-    last moment of a part is always the part as it is drawn.
-  - Across a row the pictures, labels, titles and texts start at the same
-    height, and take the same number of lines. Some sizes and measures in
-    `src/cards.css` are fitted to these exact sentences at some widths. After a
-    change to a sentence, measure the rows again in Firefox from 641 to 1440
-    wide. The film-check measures them at 1440, 1024 and 900 only.
-
-  The film (`src/film/`) is one session in Silo's window, in eleven shots and a
-  loop of 73.7 s. The window has a sidebar, a canvas and the record as a dock.
-  A row of the sidebar or a segment of the progress line jumps to its shot. A
-  jump plays the shot from its start, or holds its end when the film is paused.
-  Each frame is drawn from the moment alone, so `/?hold=31000` shows the film
-  at 31 s and `/?shot=4` the end of its fourth shot. Nothing changes layout
-  while it plays: only what is painted changes.
-  - `story.ts` has the shots as data: how long each lasts, the entries of the
-    plan it shows and where a phone's camera looks. A test fails when one of
-    those ids is not an entry of the plan.
-  - `shots.ts` and `network.ts` draw the shots, and `chrome.ts` what is around
-    the canvas.
-  - From 1065 px wide the window scales with the page. From 1000 to 1064 px its
-    smallest words are a unit larger, so they still show at 11 px. Under
-    1000 px there is no window: the film shows the name of the place, the
-    canvas through a camera that pans, and the record under it.
-  - The film's words are 11 px or more from 390 px wide up. Narrower they
-    shrink with the screen, to 9 px at 320.
-  - With reduced motion the film opens on the end of Network with Play, and
-    moves only once you press Play. A jump is instant, with no crossfade, and
-    the sidebar's mark never slides. Every card stays at its end.
-  - When reduced motion turns on, the film pauses on the end of the shot it is
-    in and the cards stop at once. When it turns off, nothing starts by itself:
-    the film waits for Play, and the cards take turns again once you point at
-    or press one.
-  - Without script the film shows that same still, at the size it keeps while
-    it plays and framed as it is then at each width, and each card shows as a
-    still at its end. The film's still is `src/film/still.html`, which the
-    build puts into the page. Its phone part brings the few styles that frame
-    it, written with it by the film-check and gone when the film is drawn.
-  - After a change to the film, with the dev server running, write its still
-    again with `npm --prefix website run film-check -- --write-still`, then
-    run `npm --prefix website run film-check`. It reads the film's frames in
-    Playwright's Firefox, Chromium and WebKit, each in a process of its own
-    (`--browsers` names fewer), for words that overlap, are cut or are under 11 px
-    from 390 wide up (it says the smallest size at 320 and does not fail on
-    it), for a layout that changes while the film plays, for a page that
-    scrolls sideways, for a still framed unlike the film and for rows of cards
-    that do not line up (`--shots <dir>` saves captures).
-    It takes the server's URL after `--`. `npm test` does not run it.
-
-  The page shows once its fonts are in, or after 1.2 s without them. The film
-  mounts once the faces it measures its words in are in, however long that
-  takes, and from 1.2 s it shows its still until then. Every face either waits
-  for is preloaded (IBM Plex Sans is one file for all its weights, so its 500
-  needs no file of its own), and the deployed site lets a browser keep the font
-  files, so a later visit does not wait.
-  A link to the site shows `public/og.png` when shared: a 1200 × 630 capture
-  of `scripts/share-image.html`, opened from the dev server at
-  `/scripts/share-image.html`.
+  - Every diagram is drawn as inline SVG using only the shared theme variables
+    from `src/site.css`, so light and dark themes switch without separate assets.
+  - Without script, the `<video controls>` player and its poster frame work
+    directly and `<noscript>` links to all three MP4 files.
+  - The page shows once its preloaded IBM Plex fonts are in, or after 1.2 s
+    without them.
+  - After changing the home page, with the dev server running, run
+    `npm --prefix website run home-check` (optionally `--shots <dir>`). It checks
+    the page in Playwright's Firefox, Chromium and WebKit for above-the-fold
+    framing, horizontal overflow from 320 to 1440 px, SVG text overlap or
+    clipping, poster/video loading, trilogy tab switching and no-JS fallback.
+    `npm test` does not run it.
+  - A link to the site shows `public/og.png` when shared: a 1200 × 630 capture
+    of `scripts/share-image.html`, opened from the dev server at
+    `/scripts/share-image.html`.
 - **Workshop** (`workshop/index.html`, `src/workshop/`), at
   [silo.amontlabs.com/workshop](https://silo.amontlabs.com/workshop): Silo's
   plan, the parts of the product on a map (as tiles under 1200 px), each with its

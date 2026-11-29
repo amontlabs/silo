@@ -249,7 +249,6 @@ test('a request path finds its file: a film\'s address gives its page, with or w
 test('every film of films/ makes a page', () => {
   const { ids, files: published } = filmFiles();
   assert.deepEqual(ids, filmIds());
-  assert.ok(ids.length > 0);
   for (const id of ids) {
     const page = published.get(`${id}/index.html`).text;
     assert.equal(page.match(/<!--/g).length, 1, `${id}: only the licences' comment is left`);
@@ -276,15 +275,20 @@ test('the hook the Vite configuration registers writes the films\' pages, and a 
   }
 });
 
-test('the fixed list of shared files is what a real film\'s page and the player\'s style ask for', () => {
-  const { ids, files: published } = filmFiles();
-  const shared = [...published.keys()].filter((path) => path.startsWith('player/')).map((path) => `/films/${path}`).sort();
-  const page = published.get(`${ids[0]}/index.html`).text;
-  const asked = new Set([...page.matchAll(/(?:src|href)="(\/films\/player\/[^"]+)"/g)].map((m) => m[1]));
-  // The licence texts, named in the comment at the end of the page.
-  for (const m of page.matchAll(/\/films\/player\/licences\/[a-z0-9.-]+\.txt/g)) asked.add(m[0]);
-  // The fonts, which the kit's player.css asks for beside it.
-  const css = readFileSync(published.get('player/player.css').from, 'utf8');
-  for (const m of css.matchAll(/url\("([^"]+)"\)/g)) asked.add(new URL(m[1], 'http://site/films/player/player.css').pathname);
-  assert.deepEqual([...asked].sort(), shared);
+test('the fixed list of shared files is what a film\'s page and the player\'s style ask for', () => {
+  const { root, films } = made();
+  try {
+    const { ids, files: published } = filmFiles(films);
+    const shared = [...published.keys()].filter((path) => path.startsWith('player/')).map((path) => `/films/${path}`).sort();
+    const page = published.get(`${ids[0]}/index.html`).text;
+    const asked = new Set([...page.matchAll(/(?:src|href)="(\/films\/player\/[^"]+)"/g)].map((m) => m[1]));
+    // The licence texts, named in the comment at the end of the page.
+    for (const m of page.matchAll(/\/films\/player\/licences\/[a-z0-9.-]+\.txt/g)) asked.add(m[0]);
+    // The fonts, which the real kit's player.css asks for beside it.
+    const css = readFileSync(join(defaultFilmsDir(), 'kit', 'kit', 'player.css'), 'utf8');
+    for (const m of css.matchAll(/url\("([^"]+)"\)/g)) asked.add(new URL(m[1], 'http://site/films/player/player.css').pathname);
+    assert.deepEqual([...asked].sort(), shared);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
