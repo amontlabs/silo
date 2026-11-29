@@ -599,3 +599,487 @@ test "the record's kinds and limits, and the details of a secret" {
     // The handle is checked before anything else, even for a query of no line.
     try expectCode(@backingInt(silo.Code.invalid_handle), silo.silo_record_query(a + 100, 1, none, none, .{ .present = false, .value = 0 }, h.SILO_RECORD_ALL, .{ .present = true, .value = 0 }, &out));
 }
+
+test "a query of no line still names an unknown computer" {
+    try begin();
+    defer endChecked();
+    var tmp = try support.TmpDir.make("c-limit0");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
+    defer r.stop(gpa) catch {};
+    var a: silo.SiloClient = 0;
+    try expectOk(silo.silo_client_open(str(tmp.path()), &a));
+    defer _ = silo.silo_client_close(a);
+    const none: silo.SiloOptI64 = .{ .present = false, .value = 0 };
+    var out: silo.SiloBuf = .{ .ptr = null, .len = 0 };
+    defer _ = silo.silo_buf_free(&out);
+    try expectCode(@backingInt(api.ErrorCode.unknown_computer), silo.silo_record_query(a, 99, none, none, .{ .present = false, .value = 0 }, h.SILO_RECORD_ALL, .{ .present = true, .value = 0 }, &out));
+}
+
+test "a snapshot after an input that failed is the last whole state, and the next follow starts again" {
+    try begin();
+    defer endChecked();
+    var tmp = try support.TmpDir.make("c-half");
+    defer tmp.remove();
+    const broken = [_]api.EventRecord{
+        .{ .seq = @fromBackingInt(1), .ends_input = false, .event = .{ .secret_added = .{ .secret = @fromBackingInt(1), .name = try api.SecretName.init("s") } } },
+        .{ .seq = @fromBackingInt(2), .ends_input = true, .event = .{ .secret_host = .{ .secret = @fromBackingInt(9), .host = try api.Host.init("pypi.org") } } },
+    };
+    const fake = try support.FakeEngine.start(gpa, tmp.path(), @fromBackingInt(0xfa4e), &.{ &broken, &.{} });
+    defer fake.stop();
+    var a: silo.SiloClient = 0;
+    try expectOk(silo.silo_client_open(str(tmp.path()), &a));
+    defer _ = silo.silo_client_close(a);
+
+    const whole = try snapshotOf(a);
+    defer gpa.free(whole);
+    try testing.expectEqual(@as(u64, 0), try seqOf(whole));
+    // The input that cannot be applied arrives: the follow fails, by name.
+    var f: silo.SiloFollow = undefined;
+    var st = silo.silo_engine_follow(a, 2000, &f);
+    _ = silo.silo_buf_free(&f.events_json);
+    try testing.expectEqual(@as(i32, @backingInt(silo.Code.protocol_violation)), st.code);
+    _ = silo.silo_buf_free(&st.message);
+
+    const after = try snapshotOf(a);
+    defer gpa.free(after);
+    if (!std.mem.eql(u8, whole, after)) std.debug.print("the snapshot after the input that failed is at event {d}: {s}\n", .{ try seqOf(after), after });
+    try testing.expectEqualStrings(whole, after);
+    // The caller holds a state the client can no longer follow from: the next follow says so.
+    try expectOk(silo.silo_engine_follow(a, 2000, &f));
+    _ = silo.silo_buf_free(&f.events_json);
+    try testing.expectEqual(silo.follow_resync, f.kind);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Every exported function
+// ---------------------------------------------------------------------------------------------
+
+/// Every function the library exports, as the header declares them.
+const exported = [_][]const u8{
+    "silo_client_init",         "silo_client_deinit",    "silo_buf_free",             "silo_client_open",
+    "silo_client_close",        "silo_engine_status",    "silo_engine_snapshot",      "silo_engine_follow",
+    "silo_computers_setup",     "silo_computers_list",   "silo_computers_get",        "silo_computers_start",
+    "silo_computers_stop",      "silo_computers_pause",  "silo_computers_resume",     "silo_computers_drop",
+    "silo_computers_ssh_info",  "silo_network_set_mode", "silo_network_allow_host",   "silo_network_revoke_host",
+    "silo_network_list_hosts",  "silo_secrets_add",      "silo_secrets_list",         "silo_secrets_attach",
+    "silo_secrets_detach",      "silo_secrets_delete",   "silo_checkpoints_create",   "silo_checkpoints_list",
+    "silo_checkpoints_restore", "silo_checkpoints_fork", "silo_checkpoints_diff",     "silo_links_list_pending",
+    "silo_links_approve",       "silo_links_deny",       "silo_ports_list",           "silo_ports_open",
+    "silo_ports_close",         "silo_record_query",     "silo_record_head",          "silo_record_verify",
+    "silo_receipts_list",       "silo_receipts_get",     "silo_receipts_get_between", "silo_receipts_export",
+};
+
+fn isExported(comptime name: []const u8) bool {
+    for (exported) |known| {
+        if (std.mem.eql(u8, known, name)) return true;
+    }
+    return false;
+}
+
+test "the library exports the functions the header declares, and no other" {
+    comptime {
+        @setEvalBranchQuota(100_000);
+        var count: usize = 0;
+        for (@typeInfo(silo).@"struct".decl_names) |name| {
+            if (!std.mem.startsWith(u8, name, "silo_")) continue;
+            count += 1;
+            if (!isExported(name)) @compileError("an exported function no test calls: " ++ name);
+            if (!@hasDecl(h, name)) @compileError("an exported function the header does not declare: " ++ name);
+        }
+        if (count != exported.len) @compileError("the tests name a function the library does not export");
+        for (@typeInfo(h).@"struct".decl_names) |name| {
+            if (std.mem.startsWith(u8, name, "silo_") and !isExported(name)) @compileError("the header declares a function the library does not export: " ++ name);
+        }
+    }
+    try testing.expectEqual(@as(usize, 44), exported.len);
+}
+
+/// Which exported functions the test below called.
+var called: [exported.len]bool = @splat(false);
+
+/// The exported function `name`, noted as called.
+fn lib(comptime name: []const u8) *const @TypeOf(@field(silo, name)) {
+    const index = comptime for (exported, 0..) |known, i| {
+        if (std.mem.eql(u8, known, name)) break i;
+    } else @compileError("not an exported function: " ++ name);
+    called[index] = true;
+    return &@field(silo, name);
+}
+
+/// Frees `out` through the library and fails unless the call that filled it was SILO_OK.
+fn takeText(st: silo.SiloStatus, out: *silo.SiloBuf) ![]u8 {
+    try expectOk(st);
+    defer _ = lib("silo_buf_free")(out);
+    return gpa.dupe(u8, bufText(out));
+}
+
+fn expectHolds(text: []const u8, needle: []const u8) !void {
+    if (std.mem.indexOf(u8, text, needle) == null) {
+        std.debug.print("`{s}` is not in: {s}\n", .{ needle, text });
+        return error.TestUnexpectedResult;
+    }
+}
+
+fn expectLacks(text: []const u8, needle: []const u8) !void {
+    if (std.mem.indexOf(u8, text, needle) != null) {
+        std.debug.print("`{s}` is in: {s}\n", .{ needle, text });
+        return error.TestUnexpectedResult;
+    }
+}
+
+/// Waits until the engine lists `count` pending links.
+fn pendingLinks(a: silo.SiloClient, count: usize) ![]u8 {
+    var tries: u32 = 0;
+    while (true) : (tries += 1) {
+        var out: silo.SiloBuf = .{ .ptr = null, .len = 0 };
+        const text = try takeText(lib("silo_links_list_pending")(a, &out), &out);
+        if (std.mem.count(u8, text, "\"requested_awake_ns\"") == count) return text;
+        gpa.free(text);
+        if (tries > 400) return error.Timeout;
+        sys.sleepMs(5);
+    }
+}
+
+fn idOf(text: []const u8, row: usize) !u64 {
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, text, .{});
+    defer parsed.deinit();
+    return @intCast(parsed.value.object.get("rows").?.array.items[row].object.get("id").?.integer);
+}
+
+test "every exported function is called, and answers as the engine does" {
+    silo.useAllocator(gpa);
+    try expectOk(lib("silo_client_init")());
+    var stopped = false;
+    defer if (!stopped) endChecked();
+    var tmp = try support.TmpDir.make("c-all");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+    defer r.stop(gpa) catch {};
+    var a: silo.SiloClient = 0;
+    try expectOk(lib("silo_client_open")(str(tmp.path()), &a));
+    var open = true;
+    defer if (open) {
+        _ = silo.silo_client_close(a);
+    };
+    const data = tmp.path();
+    const unknown_computer: i32 = @backingInt(api.ErrorCode.unknown_computer);
+    const none: silo.SiloOptI64 = .{ .present = false, .value = 0 };
+    var out: silo.SiloBuf = .{ .ptr = null, .len = 0 };
+    var acc: silo.SiloAccepted = undefined;
+
+    // engine
+    {
+        const status = try takeText(lib("silo_engine_status")(a, &out), &out);
+        defer gpa.free(status);
+        try expectHolds(status, "\"v\":1,\"version\":1,");
+        try expectHolds(status, "\"computers_count\":0");
+    }
+
+    // computers
+    try expectOk(lib("silo_computers_setup")(a, str("main"), h.SILO_NETWORK_LIMITED, &acc));
+    const main = acc.computer;
+    try testing.expect(main != 0 and acc.op != 0);
+    try testing.expectEqual(@as(u64, 0), acc.secret | acc.checkpoint | acc.link | acc.port);
+    try support.waitIdle(data);
+    {
+        const list = try takeText(lib("silo_computers_list")(a, &out), &out);
+        defer gpa.free(list);
+        try expectHolds(list, "\"name\":\"main\",\"role\":\"main\",\"state\":\"stopped\"");
+    }
+    try expectCode(@backingInt(api.ErrorCode.invalid_state), lib("silo_computers_pause")(a, main, &acc));
+    const steps = .{
+        .{ .name = "start", .state = "running" },
+        .{ .name = "pause", .state = "paused" },
+        .{ .name = "resume", .state = "running" },
+        .{ .name = "stop", .state = "stopped" },
+    };
+    inline for (steps) |step| {
+        try expectOk(lib("silo_computers_" ++ step.name)(a, main, &acc));
+        try testing.expect(acc.op != 0);
+        try support.waitIdle(data);
+        const got = try takeText(lib("silo_computers_get")(a, main, &out), &out);
+        defer gpa.free(got);
+        try expectHolds(got, "\"id\":1,\"name\":\"main\"");
+        try expectHolds(got, "\"state\":\"" ++ step.state ++ "\"");
+    }
+    try expectCode(unknown_computer, lib("silo_computers_get")(a, 99, &out));
+    try expectCode(@backingInt(api.ErrorCode.not_supported_in_mvp), lib("silo_computers_ssh_info")(a, main, &out));
+    try expectCode(unknown_computer, lib("silo_computers_ssh_info")(a, 99, &out));
+
+    // network
+    try expectOk(lib("silo_network_set_mode")(a, main, h.SILO_NETWORK_CLOSED, &acc));
+    try support.waitIdle(data);
+    try expectOk(lib("silo_network_allow_host")(a, main, str("pypi.org"), &acc));
+    try testing.expect(acc.op != 0);
+    try support.waitIdle(data);
+    // A host already allowed: accepted, and nothing is started.
+    try expectOk(lib("silo_network_allow_host")(a, main, str("pypi.org"), &acc));
+    try testing.expectEqual(@as(u64, 0), acc.op);
+    {
+        const hosts = try takeText(lib("silo_network_list_hosts")(a, main, &out), &out);
+        defer gpa.free(hosts);
+        try expectHolds(hosts, "\"allowed\":[\"pypi.org\"]");
+    }
+    try expectOk(lib("silo_network_revoke_host")(a, main, str("pypi.org"), &acc));
+    try support.waitIdle(data);
+    {
+        const hosts = try takeText(lib("silo_network_list_hosts")(a, main, &out), &out);
+        defer gpa.free(hosts);
+        try expectHolds(hosts, "\"allowed\":[]");
+        const got = try takeText(lib("silo_computers_get")(a, main, &out), &out);
+        defer gpa.free(got);
+        try expectHolds(got, "\"network_mode\":\"closed\"");
+    }
+    try expectCode(unknown_computer, lib("silo_network_list_hosts")(a, 99, &out));
+    try expectCode(@backingInt(api.ErrorCode.invalid_host), lib("silo_network_revoke_host")(a, main, str("localhost"), &acc));
+
+    // secrets
+    var value = "tok_0123456789".*;
+    const secret_hosts = [_]silo.SiloStr{str("api.github.com")};
+    try expectOk(lib("silo_secrets_add")(a, str("github"), &secret_hosts, secret_hosts.len, &value, value.len, &acc));
+    const secret = acc.secret;
+    try testing.expect(secret != 0 and acc.op == 0);
+    try expectHolds(bufText(&acc.details_json), "\"secret_name\":\"github\",\"allowed_hosts\":[\"api.github.com\"]");
+    try expectOk(lib("silo_buf_free")(&acc.details_json));
+    try expectOk(lib("silo_secrets_attach")(a, secret, main, str("GITHUB_TOKEN"), &acc));
+    try testing.expect(acc.op != 0 and acc.secret == secret and acc.computer == main);
+    try expectHolds(bufText(&acc.details_json), "\"placeholder\":\"silo-secret-1\"");
+    try expectOk(lib("silo_buf_free")(&acc.details_json));
+    try support.waitIdle(data);
+    {
+        const list = try takeText(lib("silo_secrets_list")(a, &out), &out);
+        defer gpa.free(list);
+        try expectHolds(list, "\"name\":\"github\"");
+        try expectHolds(list, "\"attached_computers\":[1]");
+        try expectLacks(list, "tok_");
+    }
+    try expectOk(lib("silo_secrets_detach")(a, secret, main, &acc));
+    try support.waitIdle(data);
+    {
+        const list = try takeText(lib("silo_secrets_list")(a, &out), &out);
+        defer gpa.free(list);
+        try expectHolds(list, "\"attached_computers\":[]");
+    }
+    // Nothing is attached any more: a second detach has nothing to take away.
+    try expectCode(@backingInt(api.ErrorCode.invalid_input), lib("silo_secrets_detach")(a, secret, main, &acc));
+    try expectOk(lib("silo_secrets_delete")(a, secret, &acc));
+    try support.waitIdle(data);
+    {
+        const list = try takeText(lib("silo_secrets_list")(a, &out), &out);
+        defer gpa.free(list);
+        try testing.expectEqualStrings("{\"v\":1,\"rows\":[]}", list);
+    }
+    try expectCode(@backingInt(api.ErrorCode.unknown_secret), lib("silo_secrets_delete")(a, secret, &acc));
+
+    // checkpoints
+    try expectOk(lib("silo_checkpoints_create")(a, main, str("first"), &acc));
+    const cp1 = acc.checkpoint;
+    try testing.expect(cp1 != 0 and acc.op != 0);
+    try support.waitIdle(data);
+    try expectOk(lib("silo_checkpoints_create")(a, main, no_str, &acc));
+    const cp2 = acc.checkpoint;
+    try support.waitIdle(data);
+    try expectOk(lib("silo_checkpoints_restore")(a, main, cp1, &acc));
+    try testing.expect(acc.op != 0);
+    try support.waitIdle(data);
+    try expectCode(@backingInt(api.ErrorCode.unknown_checkpoint), lib("silo_checkpoints_restore")(a, main, 99, &acc));
+    try expectOk(lib("silo_checkpoints_create")(a, main, no_str, &acc));
+    const cp3 = acc.checkpoint;
+    try support.waitIdle(data);
+    {
+        const list = try takeText(lib("silo_checkpoints_list")(a, main, &out), &out);
+        defer gpa.free(list);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, list, .{});
+        defer parsed.deinit();
+        const rows = parsed.value.object.get("rows").?.array.items;
+        try testing.expectEqual(@as(usize, 3), rows.len);
+        try testing.expectEqualStrings("first", rows[0].object.get("label").?.string);
+        try testing.expect(rows[0].object.get("parent").? == .null);
+        try testing.expectEqual(@as(i64, @intCast(cp1)), rows[1].object.get("parent").?.integer);
+        // Taken after going back to the first: it descends from the first, not the second.
+        try testing.expectEqual(@as(i64, @intCast(cp3)), rows[2].object.get("id").?.integer);
+        try testing.expectEqual(@as(i64, @intCast(cp1)), rows[2].object.get("parent").?.integer);
+    }
+    try expectOk(lib("silo_checkpoints_fork")(a, main, cp2, str("fork"), &acc));
+    const fork = acc.computer;
+    try testing.expect(fork != 0 and fork != main and acc.op != 0);
+    try support.waitIdle(data);
+    try expectCode(@backingInt(api.ErrorCode.invalid_input), lib("silo_checkpoints_fork")(a, main, cp2, str("fork"), &acc));
+    try expectCode(@backingInt(api.ErrorCode.not_supported_in_mvp), lib("silo_checkpoints_diff")(a, main, cp1, cp2, &out));
+    try expectCode(@backingInt(api.ErrorCode.unknown_checkpoint), lib("silo_checkpoints_diff")(a, main, cp1, 99, &out));
+    try expectCode(unknown_computer, lib("silo_checkpoints_diff")(a, 99, cp1, cp2, &out));
+    {
+        const got = try takeText(lib("silo_computers_get")(a, fork, &out), &out);
+        defer gpa.free(got);
+        try expectHolds(got, "\"role\":\"fork\",\"state\":\"stopped\",\"network_mode\":\"closed\"");
+        var needle_buf: [48]u8 = undefined;
+        try expectHolds(got, try std.fmt.bufPrint(&needle_buf, "\"parent_checkpoint\":{d}", .{cp2}));
+    }
+
+    // links
+    for ([_]?u16{ null, null, 50946 }) |callback| {
+        try mock.observe(.{ .link_requested = .{ .computer = @fromBackingInt(main), .url = try api.Url.init("https://example.com/auth"), .callback_port = callback } });
+    }
+    const links = try pendingLinks(a, 3);
+    defer gpa.free(links);
+    try expectHolds(links, "\"url\":\"https://example.com/auth\"");
+    const link1 = try idOf(links, 0);
+    const link2 = try idOf(links, 1);
+    const link3 = try idOf(links, 2);
+    try expectOk(lib("silo_links_approve")(a, link1, &acc));
+    try testing.expect(acc.link == link1 and acc.op != 0 and acc.port == 0);
+    try expectOk(lib("silo_links_deny")(a, link2, &acc));
+    try testing.expect(acc.link == link2 and acc.op == 0);
+    // A link with a callback: the port of its `redirect_uri`, on your Mac as in the computer.
+    try expectOk(lib("silo_links_approve")(a, link3, &acc));
+    try testing.expect(acc.link == link3 and acc.port != 0);
+    try testing.expectEqual(@as(u16, 50946), acc.host_port);
+    const callback_port = acc.port;
+    try support.waitIdle(data);
+    gpa.free(try pendingLinks(a, 0));
+    try expectCode(@backingInt(api.ErrorCode.unknown_link), lib("silo_links_approve")(a, link1, &acc));
+    try expectCode(@backingInt(api.ErrorCode.unknown_link), lib("silo_links_deny")(a, link2, &acc));
+
+    // ports
+    try expectOk(lib("silo_ports_open")(a, main, 8080, h.SILO_PORT_ONESHOT_CALLBACK, &acc));
+    const port = acc.port;
+    try testing.expect(port != 0 and acc.op != 0);
+    try testing.expectEqual(engine.core.limits.host_port_first, acc.host_port);
+    try support.waitIdle(data);
+    try expectCode(@backingInt(api.ErrorCode.port_busy), lib("silo_ports_open")(a, main, 8080, h.SILO_PORT_ONESHOT_CALLBACK, &acc));
+    try expectCode(@backingInt(api.ErrorCode.not_supported_in_mvp), lib("silo_ports_open")(a, main, 8081, h.SILO_PORT_FORWARD, &acc));
+    {
+        const of_main = try takeText(lib("silo_ports_list")(a, main, &out), &out);
+        defer gpa.free(of_main);
+        try expectHolds(of_main, "\"guest_port\":8080,\"host_port\":49152,\"kind\":\"oneshot_callback\",\"state\":\"open\"");
+        try expectHolds(of_main, "\"guest_port\":50946,\"host_port\":50946");
+        const of_fork = try takeText(lib("silo_ports_list")(a, fork, &out), &out);
+        defer gpa.free(of_fork);
+        try testing.expectEqualStrings("{\"v\":1,\"rows\":[]}", of_fork);
+        const of_all = try takeText(lib("silo_ports_list")(a, 0, &out), &out);
+        defer gpa.free(of_all);
+        try testing.expectEqualStrings(of_main, of_all);
+    }
+    try expectOk(lib("silo_ports_close")(a, port, &acc));
+    try testing.expect(acc.op != 0);
+    try expectOk(lib("silo_ports_close")(a, callback_port, &acc));
+    try support.waitIdle(data);
+    {
+        const of_all = try takeText(lib("silo_ports_list")(a, 0, &out), &out);
+        defer gpa.free(of_all);
+        try testing.expectEqualStrings("{\"v\":1,\"rows\":[]}", of_all);
+    }
+    try expectCode(@backingInt(api.ErrorCode.unknown_port), lib("silo_ports_close")(a, port, &acc));
+
+    // A fork is dropped once nothing is under way on it; main never is.
+    try expectCode(@backingInt(api.ErrorCode.cannot_drop_main), lib("silo_computers_drop")(a, main, &acc));
+    try expectOk(lib("silo_computers_drop")(a, fork, &acc));
+    try testing.expect(acc.op != 0);
+    try support.waitIdle(data);
+    {
+        const list = try takeText(lib("silo_computers_list")(a, &out), &out);
+        defer gpa.free(list);
+        try expectLacks(list, "\"name\":\"fork\"");
+        try expectHolds(list, "\"name\":\"main\"");
+    }
+    try expectCode(unknown_computer, lib("silo_computers_drop")(a, fork, &acc));
+
+    // record
+    {
+        const lines = try takeText(lib("silo_record_query")(a, main, none, none, .{ .present = false, .value = 0 }, h.SILO_RECORD_ALL, .{ .present = true, .value = 5 }, &out), &out);
+        defer gpa.free(lines);
+        try testing.expectEqual(@as(usize, 5), std.mem.count(u8, lines, "\n"));
+        try expectHolds(lines, "\"kind\":\"computer_added\"");
+        const checkpoints = try takeText(lib("silo_record_query")(a, main, none, none, .{ .present = true, .value = h.SILO_RECORD_KIND_CONTROL }, h.SILO_RECORD_FACT, .{ .present = false, .value = 0 }, &out), &out);
+        defer gpa.free(checkpoints);
+        // A checkpoint's line names the checkpoint its computer was at before.
+        try expectHolds(checkpoints, "\"kind\":\"computer_checkpoint\"");
+        try expectHolds(checkpoints, "\"checkpoint\":3,\"parent\":1,\"taken\":true");
+        // A query of no line, or of an unknown computer, is the engine's to answer.
+        const no_line = try takeText(lib("silo_record_query")(a, main, none, none, .{ .present = false, .value = 0 }, h.SILO_RECORD_ALL, .{ .present = true, .value = 0 }, &out), &out);
+        defer gpa.free(no_line);
+        try testing.expectEqualStrings("", no_line);
+        try expectCode(unknown_computer, lib("silo_record_query")(a, 99, none, none, .{ .present = false, .value = 0 }, h.SILO_RECORD_ALL, .{ .present = true, .value = 0 }, &out));
+        try expectCode(@backingInt(api.ErrorCode.invalid_input), lib("silo_record_query")(a, main, none, none, .{ .present = false, .value = 0 }, 99, .{ .present = false, .value = 0 }, &out));
+    }
+    {
+        const head = try takeText(lib("silo_record_head")(a, main, &out), &out);
+        defer gpa.free(head);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, head, .{});
+        defer parsed.deinit();
+        try testing.expect(parsed.value.object.get("seq").?.integer > 10);
+        try testing.expectEqual(@as(usize, 64), parsed.value.object.get("hash").?.string.len);
+        try testing.expect(parsed.value.object.get("time_ns").?.integer > 0);
+        const verified = try takeText(lib("silo_record_verify")(a, main, &out), &out);
+        defer gpa.free(verified);
+        try expectHolds(verified, "\"ok\":true,\"checked_lines\":");
+        try expectHolds(verified, "\"first_bad_seq\":null");
+    }
+    try expectCode(unknown_computer, lib("silo_record_head")(a, 99, &out));
+    try expectCode(unknown_computer, lib("silo_record_verify")(a, 99, &out));
+
+    // receipts: each is named by the checkpoint that ends it.
+    {
+        const list = try takeText(lib("silo_receipts_list")(a, main, none, none, &out), &out);
+        defer gpa.free(list);
+        try testing.expectEqual(@as(usize, 3), std.mem.count(u8, list, "\"title\""));
+        try expectHolds(list, "\"title\":\"Until checkpoint 1, first\"");
+        const got = try takeText(lib("silo_receipts_get")(a, cp2, &out), &out);
+        defer gpa.free(got);
+        try expectHolds(got, "\"summary\":{\"id\":2,\"computer\":1,\"from\":1,\"to\":2,");
+        try expectHolds(got, "\"unverified_summary\":null");
+        const between = try takeText(lib("silo_receipts_get_between")(a, main, cp1, cp3, &out), &out);
+        defer gpa.free(between);
+        try expectHolds(between, "\"from\":1,\"to\":3,");
+        const md = try takeText(lib("silo_receipts_export")(a, cp2, h.SILO_EXPORT_MARKDOWN, false, false, no_str, &out), &out);
+        defer gpa.free(md);
+        try testing.expect(std.mem.startsWith(u8, md, "# Receipt 2\n"));
+    }
+    try expectCode(@backingInt(api.ErrorCode.unknown_receipt), lib("silo_receipts_get")(a, 99, &out));
+    try expectCode(@backingInt(api.ErrorCode.unknown_checkpoint), lib("silo_receipts_get_between")(a, main, 98, 99, &out));
+    try expectCode(unknown_computer, lib("silo_receipts_get_between")(a, 99, cp1, cp2, &out));
+    try expectCode(unknown_computer, lib("silo_receipts_list")(a, 99, none, none, &out));
+    try expectCode(@backingInt(api.ErrorCode.unknown_receipt), lib("silo_receipts_export")(a, 99, h.SILO_EXPORT_JSONL, true, false, no_str, &out));
+
+    // The whole state, then the next change as events after it.
+    const snap = try takeText(lib("silo_engine_snapshot")(a, &out), &out);
+    defer gpa.free(snap);
+    const at = try seqOf(snap);
+    try testing.expectEqual(r.engine.state().ring.last, at);
+    try expectHolds(snap, "\"computers\":[{\"id\":1,\"name\":\"main\"");
+    try expectHolds(snap, "\"operations\":[]");
+    try expectOk(lib("silo_network_allow_host")(a, main, str("crates.io"), &acc));
+    try support.waitIdle(data);
+    var follow: silo.SiloFollow = undefined;
+    var events: std.ArrayList(u8) = .empty;
+    defer events.deinit(gpa);
+    var tries: u32 = 0;
+    while (std.mem.indexOf(u8, events.items, "\"kind\":\"host_allowed\"") == null) : (tries += 1) {
+        if (tries > 200) return error.Timeout;
+        try expectOk(lib("silo_engine_follow")(a, 50, &follow));
+        defer _ = lib("silo_buf_free")(&follow.events_json);
+        // The caller holds the snapshot: it is handed events, never told to start again.
+        try testing.expect(follow.kind != silo.follow_resync);
+        try events.appendSlice(gpa, bufText(&follow.events_json));
+    }
+    var first_buf: [32]u8 = undefined;
+    try expectHolds(events.items, try std.fmt.bufPrint(&first_buf, "{{\"seq\":{d},", .{at + 1}));
+    try expectHolds(events.items, "\"host\":\"crates.io\"");
+
+    try expectOk(lib("silo_client_close")(a));
+    open = false;
+    try expectCode(@backingInt(silo.Code.handle_closed), lib("silo_engine_status")(a, &out));
+    stopped = true;
+    try expectOk(lib("silo_client_deinit")());
+    silo.useAllocator(null);
+
+    for (exported, called) |name, was_called| {
+        if (!was_called) {
+            std.debug.print("never called: {s}\n", .{name});
+            return error.TestUnexpectedResult;
+        }
+    }
+}

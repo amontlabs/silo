@@ -66,7 +66,7 @@ pub const Options = struct {
 };
 
 pub const StartError = store_mod.OpenError || recorder.OpenError || error{ ListenFailed, OutOfMemory, OpenFailed, RecordAheadOfEngine };
-pub const RunError = error{ WriteFailed, CountersExhausted, OutOfMemory, Crashed };
+pub const RunError = error{ WriteFailed, CountersExhausted, OutOfMemory, Crashed, WaitFailed };
 
 pub const Stats = struct {
     accepted: u64 = 0,
@@ -77,6 +77,9 @@ pub const Stats = struct {
     closed_slow: u64 = 0,
     closed_idle: u64 = 0,
     inputs_flushed: u64 = 0,
+    /// Results of effects the engine answers itself that the sink had no place for. It keeps
+    /// one for every operation under way, so this stays 0.
+    results_refused: u64 = 0,
 };
 
 const Follow = struct { history: api.HistoryId, after: u64 };
@@ -126,6 +129,7 @@ pub const Engine = struct {
     out_buf: *socket.FrameBuf,
     body_buf: *[api.body_size_max]u8,
     request: *api.Request,
+    read_request: *api.Read,
     reply: *api.ReplyBody,
     /// The key of `api.secretValueDigest`, kept in `engine/seal.key` so that a `secrets.add`
     /// sent again after a restart is the same call.
@@ -179,6 +183,8 @@ pub const Engine = struct {
         errdefer gpa.destroy(self.body_buf);
         self.request = try gpa.create(api.Request);
         errdefer gpa.destroy(self.request);
+        self.read_request = try gpa.create(api.Read);
+        errdefer gpa.destroy(self.read_request);
         self.reply = try gpa.create(api.ReplyBody);
         errdefer gpa.destroy(self.reply);
         self.outputs = try gpa.create(core.Outputs);
@@ -226,6 +232,7 @@ pub const Engine = struct {
         std.crypto.secureZero(u8, self.out_buf);
         std.crypto.secureZero(u8, self.body_buf);
         std.crypto.secureZero(u8, std.mem.asBytes(self.request));
+        std.crypto.secureZero(u8, std.mem.asBytes(self.read_request));
         std.crypto.secureZero(u8, std.mem.asBytes(self.reply));
         std.crypto.secureZero(u8, &self.seal_key);
         self.gpa.destroy(self.projection);
@@ -233,6 +240,7 @@ pub const Engine = struct {
         self.gpa.destroy(self.batch);
         self.gpa.destroy(self.outputs);
         self.gpa.destroy(self.reply);
+        self.gpa.destroy(self.read_request);
         self.gpa.destroy(self.request);
         self.gpa.destroy(self.body_buf);
         self.gpa.destroy(self.out_buf);
@@ -263,11 +271,12 @@ pub const Engine = struct {
         return @as(u64, n) * std.time.ns_per_ms;
     }
 
-    /// Runs until `requestStop`, or until a write fails. Every socket is non-blocking: the loop
-    /// waits only in `poll`, so no peer can hold up the others, the clock or the drivers.
+    /// Runs until `requestStop`, or until a write or the wait fails. Every socket is
+    /// non-blocking: the loop waits only in `poll`, so no peer can hold up the others, the clock
+    /// or the drivers.
     pub fn run(self: *Engine) RunError!void {
         // Effects still under way when the engine stopped are handed out again.
-        for (self.store.state.effects.constSlice()) |*row| self.issue(row);
+        for (self.store.state.operations.constSlice()) |*op| self.issue(&op.effectRow());
         self.next_clock_ns = sys.awakeNs() + ms(self.opts.clock_interval_ms);
         var fds: [conns_max + 2]std.c.pollfd = undefined;
         var owners: [conns_max + 2]?usize = undefined;
@@ -292,7 +301,13 @@ pub const Engine = struct {
             }
             const timeout: c_int = @intCast(@min(wait_ns / std.time.ns_per_ms + 1, 60_000));
             const rc = std.c.poll(&fds, @intCast(n), timeout);
-            if (rc < 0) continue;
+            if (rc < 0) switch (std.c.errno(rc)) {
+                // A signal cut the wait short: wait again.
+                .INTR => continue,
+                // Any other failure would fail again at once, for ever: the loop stops with
+                // its name instead of turning without waiting.
+                else => return error.WaitFailed,
+            };
             if (fds[0].revents != 0) self.wake.drain();
             if (fds[1].revents & std.c.POLL.IN != 0) self.acceptAll();
             for (fds[2..n], owners[2..n]) |pfd, owner| {
@@ -581,12 +596,15 @@ pub const Engine = struct {
                 // same value, which goes back in the vault while the secret still exists. A
                 // secret deleted since stays deleted.
                 if (secret_value) |v| switch (reply) {
-                    .accepted => |acc| if (acc.secret) |id| {
-                        if (indexOf(&self.store.state.secrets, id) != null and !self.vault.has(id)) {
-                            self.vault.put(id, v) catch |err| switch (err) {
-                                error.Full, error.TooLong => {},
+                    .accepted => |acc| switch (acc) {
+                        .secret => |added| if (indexOf(&self.store.state.secrets, added.secret) != null and !self.vault.has(added.secret)) {
+                            // A value the vault cannot keep is one the engine could not take
+                            // out of what it writes: it stops rather than carry on without it.
+                            self.vault.put(added.secret, v) catch |err| switch (err) {
+                                error.Full, error.TooLong => return error.WriteFailed,
                             };
-                        }
+                        },
+                        .unchanged, .op, .computer, .attachment, .checkpoint, .link, .link_callback, .link_denied, .port => {},
                     },
                     .refused => {},
                 };
@@ -616,9 +634,9 @@ pub const Engine = struct {
                         if (secret_vault.Vault.holdsValue(value, h.slice())) return .invalid_input;
                     }
                 },
-                .list, .attach, .detach, .delete => {},
+                .attach, .detach, .delete => {},
             },
-            .engine, .computers, .network, .checkpoints, .links, .ports, .record, .receipts => {},
+            .computers, .network, .checkpoints, .links, .ports => {},
         }
         return null;
     }
@@ -633,8 +651,10 @@ pub const Engine = struct {
             .register, .driver, .clock, .observation => return false,
         };
         const idx = indexOf(&self.store.state.sessions, r.session) orelse return false;
-        const s = &self.store.state.sessions.items[idx];
-        const next = std.math.add(u64, s.last_number, 1) catch return false;
+        const last = self.store.state.sessions.items[idx].last orelse return r.number == 1;
+        const next = std.math.add(u64, last.number, 1) catch |err| switch (err) {
+            error.Overflow => return false,
+        };
         return r.number == next;
     }
 
@@ -648,9 +668,9 @@ pub const Engine = struct {
         const label = switch (req.call) {
             .checkpoints => |*cp| switch (cp.*) {
                 .create => |*cr| if (cr.label) |*l| l else return false,
-                .list, .restore, .fork, .diff => return false,
+                .restore, .fork => return false,
             },
-            .engine, .computers, .network, .secrets, .links, .ports, .record, .receipts => return false,
+            .computers, .network, .secrets, .links, .ports => return false,
         };
         const text = label.checkedSlice() orelse return false;
         return self.vault.appearsIn(text);
@@ -685,27 +705,28 @@ pub const Engine = struct {
         // The vault follows the secrets this input added and deleted. A value is kept only for
         // a secret this input added: a repeated `secrets.add` whose secret was deleted since
         // never brings its value back.
-        if (self.outputs.first_event != 0) {
-            var seq = self.outputs.first_event;
-            while (seq <= self.outputs.last_event) : (seq += 1) {
-                const r = self.store.state.ring.get(seq) orelse continue;
-                switch (r.event) {
-                    .secret_added => |e| if (secret_value) |v| {
-                        // The vault holds as many values as the state holds secrets, and only
-                        // theirs, so there is always room.
-                        self.vault.put(e.secret, v) catch |err| switch (err) {
-                            error.Full, error.TooLong => {},
-                        };
-                    },
-                    .secret_deleted => |e| self.vault.remove(e.secret),
-                    .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state => {},
-                    .computer_dropped, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked => {},
-                    .secret_host, .secret_attached, .secret_detached, .link_requested => {},
-                    .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished => {},
-                }
+        const range = self.outputs.events orelse return;
+        var seq = range.first;
+        while (seq <= range.last) : (seq += 1) {
+            const r = self.store.state.ring.get(seq) orelse continue;
+            switch (r.event) {
+                .secret_added => |e| if (secret_value) |v| {
+                    // The vault holds as many values as the state holds secrets, and only
+                    // theirs, so there is always room. Were there none, the value could not be
+                    // taken out of what the engine writes: the engine stops rather than carry
+                    // on without it.
+                    self.vault.put(e.secret, v) catch |err| switch (err) {
+                        error.Full, error.TooLong => return error.WriteFailed,
+                    };
+                },
+                .secret_deleted => |e| self.vault.remove(e.secret),
+                .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state => {},
+                .computer_dropped, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked => {},
+                .secret_host, .secret_attached, .secret_detached, .link_requested => {},
+                .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished => {},
             }
         }
-        self.recording.record(self.store.state, self.outputs.first_event, self.outputs.last_event, wall_ns) catch |err| switch (err) {
+        self.recording.record(self.store.state, range, wall_ns) catch |err| switch (err) {
             error.WriteFailed, error.Damaged, error.VersionUnsupported, error.ReadFailed, error.NameTooLong => return error.WriteFailed,
             error.OutOfMemory => return error.OutOfMemory,
         };
@@ -733,7 +754,9 @@ pub const Engine = struct {
             // added again, cannot be handed to a computer: attaching it fails by name.
             .attach_secret => |e| if (!self.vault.has(e.secret)) {
                 self.sink.complete(row, .{ .failed = .failed }) catch |err| switch (err) {
-                    error.Full => {},
+                    // The sink keeps a place for the result of every operation under way, and
+                    // this effect is answered here only: its place is free.
+                    error.Full => self.stats.results_refused += 1,
                 };
                 return;
             },
@@ -850,13 +873,14 @@ pub const Engine = struct {
     };
 
     fn read(self: *Engine, c: *Conn, msg: *const socket.Message) RunError!void {
-        defer std.crypto.secureZero(u8, std.mem.asBytes(self.request));
-        api.decodeAll(api.Request, msg.body, self.request) catch |err| switch (err) {
+        defer std.crypto.secureZero(u8, std.mem.asBytes(self.read_request));
+        // A mutating call sent as a read does not decode as one: it is refused, by name.
+        api.decodeAll(api.Read, msg.body, self.read_request) catch |err| switch (err) {
             error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return self.readRefused(c, msg, .invalid_input),
         };
         // A read of another history would page through rows that are not this history's.
-        if (self.request.history != self.store.state.history) return self.readRefused(c, msg, .session_evicted);
-        const call_value = &self.request.call;
+        if (self.read_request.history != self.store.state.history) return self.readRefused(c, msg, .session_evicted);
+        const call_value = &self.read_request.call;
         const how = self.answer(call_value) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
         };
@@ -910,7 +934,7 @@ pub const Engine = struct {
             self.chunk.event_seq = self.store.state.lastEvent();
             self.chunk.index = @intCast(i);
             self.chunk.count = @intCast(count);
-            self.chunk.bytes = api.Text(size).init(part) catch |err| switch (err) {
+            self.chunk.bytes = api.ChunkBytes.init(part) catch |err| switch (err) {
                 // A part is at most one chunk.
                 error.TooLong => return self.closeConn(c),
             };
@@ -929,7 +953,7 @@ pub const Engine = struct {
             self.reply.* = .{ .read = .{ .receipts_export = .{ .text = .{
                 .index = @intCast(i),
                 .count = @intCast(count),
-                .bytes = api.Text(size).init(part) catch |err| switch (err) {
+                .bytes = api.ChunkBytes.init(part) catch |err| switch (err) {
                     error.TooLong => return self.closeConn(c),
                 },
             } } } };
@@ -938,7 +962,7 @@ pub const Engine = struct {
         }
     }
 
-    fn answer(self: *Engine, call_value: *const api.Call) error{OutOfMemory}!Answered {
+    fn answer(self: *Engine, call_value: *const api.ReadCall) error{OutOfMemory}!Answered {
         const st = self.store.state;
         switch (call_value.*) {
             .engine => |e| switch (e) {
@@ -954,8 +978,6 @@ pub const Engine = struct {
                     return .reply;
                 },
                 .snapshot => return .snapshot,
-                // A stream is asked for with a `follow` message.
-                .follow => return self.refuse(.invalid_input),
             },
             .computers => |cc| switch (cc) {
                 .list => {
@@ -977,7 +999,6 @@ pub const Engine = struct {
                     // The helper that runs the computer and its SSH lands with a later feature.
                     return self.refuse(.not_supported_in_mvp);
                 },
-                .setup, .start, .stop, .pause, .@"resume", .drop => return self.refuse(.invalid_input),
             },
             .network => |n| switch (n) {
                 .list_hosts => |r| {
@@ -987,7 +1008,6 @@ pub const Engine = struct {
                     self.reply.* = .{ .read = .{ .network_list_hosts = .{ .allowed = st.computers.items[i].hosts, .seen = .{}, .denied = .{} } } };
                     return .reply;
                 },
-                .set_mode, .allow_host, .revoke_host => return self.refuse(.invalid_input),
             },
             .secrets => |s| switch (s) {
                 .list => |q| {
@@ -1012,7 +1032,6 @@ pub const Engine = struct {
                     }
                     return .reply;
                 },
-                .add, .attach, .detach, .delete => return self.refuse(.invalid_input),
             },
             .checkpoints => |cp| switch (cp) {
                 .list => |q| return self.checkpointList(&q),
@@ -1025,7 +1044,6 @@ pub const Engine = struct {
                     // Diffs come from the checkpoint driver, which lands with a later feature.
                     return self.refuse(.not_supported_in_mvp);
                 },
-                .create, .restore, .fork => return self.refuse(.invalid_input),
             },
             .links => |l| switch (l) {
                 .list_pending => |q| {
@@ -1043,7 +1061,6 @@ pub const Engine = struct {
                     }
                     return .reply;
                 },
-                .approve, .deny => return self.refuse(.invalid_input),
             },
             .ports => |p| switch (p) {
                 .list => |f| {
@@ -1058,7 +1075,6 @@ pub const Engine = struct {
                     }
                     return .reply;
                 },
-                .open, .close => return self.refuse(.invalid_input),
             },
             .record => |r| switch (r) {
                 .query => |q| return self.recordQuery(&q),
@@ -1155,7 +1171,7 @@ pub const Engine = struct {
             },
             .limit = q.limit,
             .after_seq = q.after_seq,
-            .byte_budget = chunk_size,
+            .byte_budget = api.RecordText.capacity,
         }, &out) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Damaged, error.ReadFailed, error.NameTooLong => return self.refuse(.log_damaged),
@@ -1166,7 +1182,7 @@ pub const Engine = struct {
         self.reply.* = .{
             .read = .{
                 .record_query = .{
-                    .lines = api.Text(chunk_size).init(out.items) catch |err| switch (err) {
+                    .lines = api.RecordText.init(out.items) catch |err| switch (err) {
                         // The query's budget is one text.
                         error.TooLong => return self.refuse(.source_full),
                     },
@@ -1233,7 +1249,13 @@ pub const Engine = struct {
                 .created_at_ns = json.parseRfc3339(m.time) orelse 0,
                 .trigger = .asked,
                 .label = labelOf(&p.lines[m.index]),
-                .parent = if (i == 0) null else @fromBackingInt(p.marks[i - 1].checkpoint),
+                .parent = switch (parentOf(&p.lines[m.index])) {
+                    .checkpoint => |parent| @fromBackingInt(parent),
+                    .none => null,
+                    // A line written before lines named their parent: the checkpoint taken
+                    // before it, which is its parent unless the computer went back since.
+                    .not_written => if (i == 0) null else @fromBackingInt(p.marks[i - 1].checkpoint),
+                },
             }) catch |err| switch (err) {
                 error.Full => break,
             };
@@ -1329,7 +1351,7 @@ pub const Engine = struct {
                 continue;
             }
             const text = try receipts.factText(arena, l);
-            out.facts.append(.{ .kind = kind, .text = api.Text(512).init(text[0..@min(text.len, 512)]) catch |err| switch (err) {
+            out.facts.append(.{ .kind = kind, .text = api.FactText.init(text[0..@min(text.len, api.FactText.capacity)]) catch |err| switch (err) {
                 error.TooLong => .{},
             } }) catch |err| switch (err) {
                 error.Full => more += 1,
@@ -1341,14 +1363,14 @@ pub const Engine = struct {
             const note = std.fmt.bufPrint(&buf, "{d} more facts: export the receipt to read them all", .{more}) catch |err| switch (err) {
                 error.NoSpaceLeft => "more facts: export the receipt to read them all",
             };
-            out.facts.append(.{ .kind = .gap, .text = api.Text(512).init(note) catch |err| switch (err) {
+            out.facts.append(.{ .kind = .gap, .text = api.FactText.init(note) catch |err| switch (err) {
                 error.TooLong => .{},
             } }) catch |err| switch (err) {
                 error.Full => {},
             };
         }
         if (receipts.agentSummary(r)) |s| {
-            out.unverified_summary = api.Text(8192).init(s[0..@min(s.len, 8192)]) catch |err| switch (err) {
+            out.unverified_summary = api.AgentSummary.init(s[0..@min(s.len, api.AgentSummary.capacity)]) catch |err| switch (err) {
                 error.TooLong => null,
             };
         }
@@ -1501,8 +1523,13 @@ fn writeBundle(dest: []const u8, b: *const receipts.Bundle) (sys.WriteError || e
 fn removeStaging(dir: [:0]const u8) void {
     for ([_][]const u8{ "receipt.md", "record.jsonl", "diffs.json" }) |name| {
         var buf: sys.PathBuf = undefined;
-        const p = sys.pathZ(&buf, "{s}/{s}", .{ dir, name }) catch continue;
-        sys.unlink(p) catch {};
+        const p = sys.pathZ(&buf, "{s}/{s}", .{ dir, name }) catch |err| switch (err) {
+            error.NameTooLong => continue,
+        };
+        // A file that is not there needs no removing; one that stays is left with its directory.
+        sys.unlink(p) catch |err| switch (err) {
+            error.WriteFailed => {},
+        };
     }
     _ = std.c.rmdir(dir.ptr);
 }
@@ -1544,7 +1571,7 @@ fn summaryOfReceipt(r: *const receipts.Receipt, computer: api.ComputerId) api.Re
         .to = @fromBackingInt(r.to_checkpoint),
         .started_ns = started,
         .ended_ns = ended,
-        .title = api.Text(128).init(title) catch |err| switch (err) {
+        .title = api.ReceiptTitle.init(title) catch |err| switch (err) {
             error.TooLong => .{},
         },
     };
@@ -1554,6 +1581,24 @@ fn labelOf(l: *const receipts.Line) ?api.Label {
     const s = receipts.strField(l.object, "label") orelse return null;
     return api.Label.init(s) catch |err| switch (err) {
         error.TooLong => null,
+    };
+}
+
+/// The parent a checkpoint's line names, when it names one.
+const LineParent = union(enum) {
+    /// The line was written before lines named their checkpoint's parent.
+    not_written,
+    /// The checkpoint has no parent: the first of a computer that is no fork.
+    none,
+    checkpoint: u64,
+};
+
+fn parentOf(l: *const receipts.Line) LineParent {
+    const v = l.object.get("parent") orelse return .not_written;
+    return switch (v) {
+        .null => .none,
+        .integer => |n| if (n > 0) .{ .checkpoint = @intCast(n) } else .not_written,
+        .bool, .float, .number_string, .string, .array, .object => .not_written,
     };
 }
 
@@ -1595,4 +1640,28 @@ fn indexOf(list: anytype, id: anytype) ?usize {
         if (row.id == id) return i;
     }
     return null;
+}
+
+test {
+    // The files of this module that are not its root: their tests run with it.
+    _ = datadir;
+    _ = store_mod;
+    _ = secret_vault;
+    _ = recording;
+}
+
+test "a checkpoint's line names its parent, and one that does not falls back" {
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const lines = try receipts.parseLines(arena.allocator(),
+        \\{"v":1,"seq":1,"prev":"","time":"2026-01-01T00:00:00.000000000Z","source":"engine","is":"fact","kind":"computer_checkpoint","computer":1,"checkpoint":1,"parent":null,"taken":true,"label":null}
+        \\{"v":1,"seq":2,"prev":"","time":"2026-01-01T00:00:01.000000000Z","source":"engine","is":"fact","kind":"computer_checkpoint","computer":1,"checkpoint":3,"parent":1,"taken":true,"label":null}
+        \\{"v":1,"seq":3,"prev":"","time":"2026-01-01T00:00:02.000000000Z","source":"engine","is":"fact","kind":"computer_checkpoint","computer":1,"checkpoint":4,"taken":true,"label":null}
+        \\
+    );
+    try std.testing.expectEqual(@as(usize, 3), lines.len);
+    try std.testing.expectEqual(LineParent.none, parentOf(&lines[0]));
+    try std.testing.expectEqual(LineParent{ .checkpoint = 1 }, parentOf(&lines[1]));
+    try std.testing.expectEqual(LineParent.not_written, parentOf(&lines[2]));
 }

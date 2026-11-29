@@ -28,22 +28,26 @@ pub const Check = union(enum) {
 pub fn check(comptime planted: Planted, state: *const State, request: *const input.Request) Check {
     const index = state_mod.indexOf(&state.sessions, request.session) orelse
         return .{ .refuse = .session_evicted };
-    const session = &state.sessions.items[index];
-    if (request.number < session.last_number) return .{ .refuse = .number_too_low };
-    if (request.number != session.last_number) {
-        const next = checked.add(u64, session.last_number, 1) catch |err| switch (err) {
+    // A session's first request carries the number 1.
+    const last = state.sessions.items[index].last orelse {
+        if (request.number == 1) return .{ .fresh = index };
+        return .{ .refuse = .invalid_input };
+    };
+    if (request.number < last.number) return .{ .refuse = .number_too_low };
+    if (request.number != last.number) {
+        const next = checked.add(u64, last.number, 1) catch |err| switch (err) {
             error.Overflow => return .{ .refuse = .invalid_input },
         };
         if (request.number == next) return .{ .fresh = index };
         return .{ .refuse = .invalid_input };
     }
-    // The last number again, and not 0, which no request carries: a repeat.
-    const same = std.mem.eql(u8, &session.content_hash, &request.content_hash);
+    // The last number again: a repeat.
+    const same = std.mem.eql(u8, &last.content_hash, &request.content_hash);
     return switch (planted) {
         .repeat_runs_again => .{ .fresh = index },
-        .content_differs_ignored => .{ .repeat = session.reply },
+        .content_differs_ignored => .{ .repeat = last.reply },
         .none, .ring_skips_seq_check, .history_not_checked, .replay_drops_last_slot => if (same)
-            .{ .repeat = session.reply }
+            .{ .repeat = last.reply }
         else
             .{ .refuse = .content_differs },
     };
@@ -52,9 +56,7 @@ pub fn check(comptime planted: Planted, state: *const State, request: *const inp
 /// Keeps the reply of a request that was carried out.
 pub fn record(state: *State, index: usize, request: *const input.Request, reply: api.Reply, input_seq: u64) void {
     const session = &state.sessions.items[index];
-    session.last_number = request.number;
-    session.content_hash = request.content_hash;
-    session.reply = reply;
+    session.last = .{ .number = request.number, .content_hash = request.content_hash, .reply = reply };
     session.last_input = input_seq;
 }
 
@@ -69,11 +71,5 @@ pub fn oldest(state: *const State) usize {
 }
 
 pub fn emptyRow(id: ids.SessionId, input_seq: u64) state_mod.Session {
-    return .{
-        .id = id,
-        .last_number = 0,
-        .content_hash = @splat(0),
-        .reply = .{ .refused = .invalid_input },
-        .last_input = input_seq,
-    };
+    return .{ .id = id, .last = null, .last_input = input_seq };
 }

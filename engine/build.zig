@@ -19,6 +19,12 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    // The limits the core's tables are built with: `prod`, or `tiny` so that a short run fills
+    // every table, wraps the ring and evicts sessions.
+    const limits_profile = b.option(LimitsProfile, "limits_profile", "Limits of the core's tables: prod (default) or tiny") orelse .prod;
+    const engine_options = b.addOptions();
+    engine_options.addOption(LimitsProfile, "limits_profile", limits_profile);
+    engine.addOptions("build_options", engine_options);
 
     // The source check.
     const paths = b.addOptions();
@@ -158,6 +164,8 @@ pub fn build(b: *std.Build) void {
         b.step(suite.name, suite.about).dependOn(&run.step);
     }
 }
+
+const LimitsProfile = enum { prod, tiny };
 
 fn libModule(
     b: *std.Build,

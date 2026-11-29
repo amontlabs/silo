@@ -16,48 +16,73 @@ pub const EffectRow = core.EffectRow;
 pub const DriverResult = core.effects.DriverResult;
 pub const Observation = core.input.Observation;
 
-/// What drivers hand back to the engine, from any thread.
+/// A queue of at most `capacity` items, first in first out.
+fn Queue(comptime T: type, comptime capacity: usize) type {
+    return struct {
+        const Self = @This();
+
+        items: [capacity]T = undefined,
+        head: usize = 0,
+        len: usize = 0,
+
+        fn push(self: *Self, item: T) error{Full}!void {
+            if (self.len == capacity) return error.Full;
+            self.items[(self.head + self.len) % capacity] = item;
+            self.len += 1;
+        }
+
+        fn pop(self: *Self) ?T {
+            if (self.len == 0) return null;
+            const item = self.items[self.head];
+            self.head = (self.head + 1) % capacity;
+            self.len -= 1;
+            return item;
+        }
+    };
+}
+
+/// What drivers hand back to the engine, from any thread. Results and observations each have a
+/// queue of their own: however many observations the programs inside the computers cause, the
+/// answer to an effect always has its place, and is taken first.
 pub const Sink = struct {
     mutex: sys.Mutex = .{},
-    items: [capacity]Pending = undefined,
-    head: usize = 0,
-    len: usize = 0,
+    results: Queue(DriverResult, results_capacity) = .{},
+    observations: Queue(Observation, observations_capacity) = .{},
     wake: ?*sys.Wake = null,
 
-    /// One result for every effect that can be under way, and room for observations.
-    pub const capacity = core.limits.effects + 64;
+    /// One result for every operation that can be under way: each has one effect, answered once.
+    pub const results_capacity = core.limits.operations;
+    /// Observations wait here for the loop's next turn. One that finds no room is refused, and
+    /// its driver decides: what a program inside asked for, it may ask again.
+    pub const observations_capacity = 64;
 
     pub const Pending = union(enum) {
         driver: DriverResult,
         observation: Observation,
     };
 
-    fn push(self: *Sink, item: Pending) error{Full}!void {
+    pub fn complete(self: *Sink, row: *const EffectRow, outcome: core.effects.DriverOutcome) error{Full}!void {
         self.mutex.lock();
         defer self.mutex.unlock();
-        if (self.len == capacity) return error.Full;
-        self.items[(self.head + self.len) % capacity] = item;
-        self.len += 1;
+        try self.results.push(.{ .effect = row.id, .op = row.op, .outcome = outcome });
         if (self.wake) |w| w.signal();
     }
 
-    pub fn complete(self: *Sink, row: *const EffectRow, outcome: core.effects.DriverOutcome) error{Full}!void {
-        try self.push(.{ .driver = .{ .effect = row.id, .op = row.op, .outcome = outcome } });
-    }
-
     pub fn observe(self: *Sink, observation: Observation) error{Full}!void {
-        try self.push(.{ .observation = observation });
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        try self.observations.push(observation);
+        if (self.wake) |w| w.signal();
     }
 
-    /// Takes the oldest item, if any.
+    /// Takes the oldest result, or the oldest observation when no result waits. A result is
+    /// the end of an operation a caller waits on, and each one taken frees a row.
     pub fn take(self: *Sink) ?Pending {
         self.mutex.lock();
         defer self.mutex.unlock();
-        if (self.len == 0) return null;
-        const item = self.items[self.head];
-        self.head = (self.head + 1) % capacity;
-        self.len -= 1;
-        return item;
+        if (self.results.pop()) |result| return .{ .driver = result };
+        if (self.observations.pop()) |observation| return .{ .observation = observation };
+        return null;
     }
 };
 
@@ -126,16 +151,35 @@ pub const LocalDriver = struct {
     }
 };
 
-/// A driver for tests: it completes every effect, at once or when the test says.
+/// A driver for tests: it completes every effect, at once or when the test says. With `faults`
+/// it answers as a real driver may: some effects fail, and a checkpoint it never made cannot be
+/// restored or forked.
 pub const MockDriver = struct {
     mutex: sys.Mutex = .{},
     mode: Mode = .complete,
-    held: [core.limits.effects]EffectRow = undefined,
+    held: [core.limits.operations]EffectRow = undefined,
     held_len: usize = 0,
     issued: u64 = 0,
     sink: ?*Sink = null,
+    faults: ?Faults = null,
+    /// The checkpoints it made, which stand for the catalog on disk.
+    made: [made_max]u64 = undefined,
+    made_len: usize = 0,
+    /// Effects it answered with a failure.
+    failed: u64 = 0,
 
     pub const Mode = enum { complete, hold };
+    pub const made_max = 4096;
+
+    /// How often an effect fails, out of 100, from a seed.
+    pub const Faults = struct {
+        prng: std.Random.DefaultPrng,
+        percent: u8,
+
+        pub fn init(seed: u64, percent: u8) Faults {
+            return .{ .prng = .init(seed), .percent = percent };
+        }
+    };
 
     pub fn driver(self: *MockDriver) Driver {
         return .{ .ctx = self, .issue_fn = issue, .name = "mock", .attach_fn = attach };
@@ -150,14 +194,49 @@ pub const MockDriver = struct {
         if (sink == null) self.held_len = 0;
     }
 
+    fn madeCheckpoint(self: *const MockDriver, checkpoint: core.ids.CheckpointId) bool {
+        return std.mem.indexOfScalar(u64, self.made[0..self.made_len], @backingInt(checkpoint)) != null;
+    }
+
+    /// What the driver answers to `effect`. Asked again about a checkpoint it made, it answers
+    /// the same: a driver treats an effect it has seen as the same request.
+    fn answer(self: *MockDriver, effect: *const core.Effect) core.effects.DriverOutcome {
+        const faults = if (self.faults) |*f| f else return .ok;
+        const random = faults.prng.random();
+        switch (effect.*) {
+            .create_checkpoint => |*e| {
+                if (self.madeCheckpoint(e.checkpoint)) return .ok;
+                if (self.made_len == made_max or random.uintLessThan(u8, 100) < faults.percent) return .{ .failed = .disk_too_small };
+                self.made[self.made_len] = @backingInt(e.checkpoint);
+                self.made_len += 1;
+                return .ok;
+            },
+            .restore_checkpoint => |e| if (!self.madeCheckpoint(e.checkpoint)) return .{ .failed = .unknown_checkpoint },
+            .fork_computer => |*e| if (!self.madeCheckpoint(e.checkpoint)) return .{ .failed = .unknown_checkpoint },
+            .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer => {},
+            .update_network_mode, .allow_host, .revoke_host, .attach_secret, .detach_secret, .delete_secret => {},
+            .open_link, .open_link_and_callback, .open_port, .close_port => {},
+        }
+        if (random.uintLessThan(u8, 100) >= faults.percent) return .ok;
+        const failures = [_]core.effects.DriverFailure{ .failed, .disk_too_small, .port_busy };
+        return .{ .failed = failures[random.uintLessThan(usize, failures.len)] };
+    }
+
     fn issue(ctx: *anyopaque, row: *const EffectRow, sink: *Sink) void {
         const self: *MockDriver = @ptrCast(@alignCast(ctx));
         self.mutex.lock();
         defer self.mutex.unlock();
         self.issued += 1;
         switch (self.mode) {
-            .complete => sink.complete(row, .ok) catch |err| switch (err) {
-                error.Full => @panic("mock driver: sink full"),
+            .complete => {
+                const outcome = self.answer(&row.effect);
+                switch (outcome) {
+                    .ok => {},
+                    .failed => self.failed += 1,
+                }
+                sink.complete(row, outcome) catch |err| switch (err) {
+                    error.Full => @panic("mock driver: sink full"),
+                };
             },
             .hold => {
                 for (self.held[0..self.held_len]) |*h| {
@@ -205,4 +284,90 @@ test "the local driver completes metadata and fails what needs a helper" {
     try std.testing.expectEqual(core.effects.DriverOutcome{ .failed = .failed }, sink.take().?.driver.outcome);
     try std.testing.expect(sink.take() == null);
     try std.testing.expectEqual(@as(u64, 1), local.unavailable);
+}
+
+test "observations never keep a driver's result out of the sink" {
+    const sink = try std.testing.allocator.create(Sink);
+    defer std.testing.allocator.destroy(sink);
+    sink.* = .{};
+    // The programs inside the computers ask for links without end: the sink takes what it has
+    // room for and refuses the rest.
+    const asked: Observation = .{ .port_finished = .{ .port = @fromBackingInt(1) } };
+    var taken: usize = 0;
+    while (taken < 100_000) : (taken += 1) {
+        sink.observe(asked) catch |err| switch (err) {
+            error.Full => break,
+        };
+    }
+    try std.testing.expectEqual(@as(usize, Sink.observations_capacity), taken);
+    // The answer to every operation under way still has its place.
+    var n: u64 = 1;
+    while (n <= core.limits.operations) : (n += 1) {
+        const row: EffectRow = .{ .id = @fromBackingInt(n), .op = @fromBackingInt(n), .effect = .{ .delete_secret = .{ .secret = @fromBackingInt(1) } } };
+        sink.complete(&row, .ok) catch |err| switch (err) {
+            error.Full => {
+                std.debug.print("the result of effect {d} was refused: the sink is full of {d} observations\n", .{ n, taken });
+                return error.TestUnexpectedResult;
+            },
+        };
+    }
+    // One answer more than there can be operations is refused: it is not one of theirs.
+    const extra: EffectRow = .{ .id = @fromBackingInt(n), .op = @fromBackingInt(n), .effect = .{ .delete_secret = .{ .secret = @fromBackingInt(1) } } };
+    try std.testing.expectError(error.Full, sink.complete(&extra, .ok));
+    // Results are handed out first, in the order they came, then the observations.
+    n = 1;
+    while (n <= core.limits.operations) : (n += 1) {
+        switch (sink.take().?) {
+            .driver => |d| try std.testing.expectEqual(n, @backingInt(d.effect)),
+            .observation => return error.TestUnexpectedResult,
+        }
+    }
+    var observed: usize = 0;
+    while (sink.take()) |pending| : (observed += 1) {
+        switch (pending) {
+            .observation => {},
+            .driver => return error.TestUnexpectedResult,
+        }
+    }
+    try std.testing.expectEqual(taken, observed);
+}
+
+test "a mock driver with faults fails some effects, and never restores a checkpoint it did not make" {
+    const sink = try std.testing.allocator.create(Sink);
+    defer std.testing.allocator.destroy(sink);
+    sink.* = .{};
+    const outcomeOf = struct {
+        fn of(s: *Sink) core.effects.DriverOutcome {
+            return s.take().?.driver.outcome;
+        }
+    }.of;
+    const create: EffectRow = .{ .id = @fromBackingInt(1), .op = @fromBackingInt(1), .effect = .{ .create_checkpoint = .{ .computer = @fromBackingInt(1), .checkpoint = @fromBackingInt(7), .label = null } } };
+    const restore: EffectRow = .{ .id = @fromBackingInt(2), .op = @fromBackingInt(2), .effect = .{ .restore_checkpoint = .{ .computer = @fromBackingInt(1), .checkpoint = @fromBackingInt(7) } } };
+    const start: EffectRow = .{ .id = @fromBackingInt(3), .op = @fromBackingInt(3), .effect = .{ .start_computer = .{ .computer = @fromBackingInt(1) } } };
+
+    // Without faults, everything is done.
+    var plain: MockDriver = .{};
+    plain.driver().issue(&restore, sink);
+    try std.testing.expectEqual(core.effects.DriverOutcome.ok, outcomeOf(sink));
+
+    // With faults that never strike, only what cannot be done fails: the checkpoint was not made.
+    var careful: MockDriver = .{ .faults = .init(1, 0) };
+    careful.driver().issue(&restore, sink);
+    try std.testing.expectEqual(core.effects.DriverOutcome{ .failed = .unknown_checkpoint }, outcomeOf(sink));
+    careful.driver().issue(&create, sink);
+    try std.testing.expectEqual(core.effects.DriverOutcome.ok, outcomeOf(sink));
+    careful.driver().issue(&restore, sink);
+    try std.testing.expectEqual(core.effects.DriverOutcome.ok, outcomeOf(sink));
+    try std.testing.expectEqual(@as(u64, 1), careful.failed);
+
+    // With faults that always strike, everything fails, by a name the protocol has.
+    var failing: MockDriver = .{ .faults = .init(1, 100) };
+    for ([_]*const EffectRow{ &create, &start }) |row| {
+        failing.driver().issue(row, sink);
+        switch (outcomeOf(sink)) {
+            .ok => return error.TestUnexpectedResult,
+            .failed => {},
+        }
+    }
+    try std.testing.expectEqual(@as(u64, 2), failing.failed);
 }

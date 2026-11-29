@@ -141,6 +141,18 @@ fn adoptBuf(owned: []u8) error{OutOfMemory}!SiloBuf {
     return newBuf(owned);
 }
 
+/// The status of a failure of the library itself, with no message: for a moment when a message
+/// cannot be made, the library's lock being held or the library stopped.
+fn bare(code: Code) SiloStatus {
+    return .{ .code = @backingInt(code), .message = empty_buf };
+}
+
+const out_of_memory = "out_of_memory";
+
+fn noMemory() SiloStatus {
+    return failCode(.out_of_memory, out_of_memory);
+}
+
 fn fail(code: i32, text: []const u8) SiloStatus {
     const message = newBuf(text) catch |err| switch (err) {
         error.OutOfMemory => empty_buf,
@@ -156,16 +168,20 @@ fn refused(code: api.ErrorCode) SiloStatus {
     return fail(@intCast(@backingInt(code)), @tagName(code));
 }
 
-fn fromError(err: anyerror) SiloStatus {
+/// Every way a call of the client fails before the engine answers it.
+const CallError = client_mod.Error || error{HandleClosed};
+
+/// The status of each failure. One the engine also names keeps the engine's number.
+fn fromError(err: CallError) SiloStatus {
     return switch (err) {
         error.EngineUnreachable => refused(.engine_unreachable),
         error.VersionUnsupported => refused(.version_unsupported),
+        error.Unauthenticated => refused(.unauthenticated),
         error.OutcomeUnknown => refused(.outcome_unknown),
-        error.OutOfMemory => failCode(.out_of_memory, "out_of_memory"),
+        error.ProtocolViolation => failCode(.protocol_violation, "protocol_violation"),
+        error.OutOfMemory => noMemory(),
         error.SocketPathTooLong => failCode(.socket_path_too_long, "socket_path_too_long"),
-        error.WriteFailed => refused(.write_failed),
         error.HandleClosed => failCode(.handle_closed, "handle_closed"),
-        else => failCode(.protocol_violation, @errorName(err)),
     };
 }
 
@@ -191,12 +207,21 @@ fn acquire(h: u64, status: *SiloStatus) ?*Entry {
         return null;
     }
     const e = g.handles.get(h) orelse {
-        const code: Code = if (h != 0 and h < g.next_handle) .handle_closed else .invalid_handle;
-        status.* = .{ .code = @backingInt(code), .message = newBufLocked(@tagName(code)) catch empty_buf };
+        status.* = unknownHandleLocked(h);
         return null;
     };
     e.refs += 1;
     return e;
+}
+
+/// The status for a handle the table does not hold: one the library closed, or one it never
+/// issued. Called with `g.mutex` held.
+fn unknownHandleLocked(h: u64) SiloStatus {
+    const code: Code = if (h != 0 and h < g.next_handle) .handle_closed else .invalid_handle;
+    const message = newBufLocked(@tagName(code)) catch |err| switch (err) {
+        error.OutOfMemory => empty_buf,
+    };
+    return .{ .code = @backingInt(code), .message = message };
 }
 
 fn release(e: *Entry) void {
@@ -296,17 +321,18 @@ pub export fn silo_buf_free(buf: ?*SiloBuf) SiloStatus {
         g.mutex.unlock();
         return .{ .code = @backingInt(Code.not_initialized), .message = empty_buf };
     }
-    const kv = g.buffers.fetchRemove(@intFromPtr(p)) orelse {
+    // The buffer leaves the table only once it is known to be the one handed out: a length that
+    // does not match keeps it there, whole, for the free that names it right.
+    const len = g.buffers.get(@intFromPtr(p)) orelse {
         g.mutex.unlock();
         return failCode(.invalid_buffer, "invalid_buffer");
     };
-    if (kv.value != @max(b.len, 1)) {
-        // The length does not match the buffer handed out: keep it, and say so.
-        g.buffers.put(g.gpa, kv.key, kv.value) catch {};
+    if (len != @max(b.len, 1)) {
         g.mutex.unlock();
         return failCode(.invalid_buffer, "invalid_buffer");
     }
-    g.gpa.free(p[0..kv.value]);
+    _ = g.buffers.remove(@intFromPtr(p));
+    g.gpa.free(p[0..len]);
     g.mutex.unlock();
     b.* = empty_buf;
     return ok();
@@ -324,15 +350,19 @@ pub export fn silo_client_open(data_dir: SiloStr, out: ?*SiloClient) SiloStatus 
     g.mutex.unlock();
     if (!usable) return .{ .code = @backingInt(Code.not_initialized), .message = empty_buf };
 
-    const data_copy = gpa.dupe(u8, data) catch return failCode(.out_of_memory, "out_of_memory");
+    const data_copy = gpa.dupe(u8, data) catch |err| switch (err) {
+        error.OutOfMemory => return noMemory(),
+    };
     const client = Client.open(gpa, data_copy, .{}) catch |err| {
         gpa.free(data_copy);
         return fromError(err);
     };
-    const e = gpa.create(Entry) catch {
-        client.close();
-        gpa.free(data_copy);
-        return failCode(.out_of_memory, "out_of_memory");
+    const e = gpa.create(Entry) catch |err| switch (err) {
+        error.OutOfMemory => {
+            client.close();
+            gpa.free(data_copy);
+            return noMemory();
+        },
     };
     e.* = .{ .data = data_copy, .client = client };
     g.mutex.lock();
@@ -344,9 +374,11 @@ pub export fn silo_client_open(data_dir: SiloStr, out: ?*SiloClient) SiloStatus 
         return .{ .code = @backingInt(Code.not_initialized), .message = empty_buf };
     }
     const h = g.next_handle;
-    g.handles.put(g.gpa, h, e) catch {
-        destroyEntry(e);
-        return .{ .code = @backingInt(Code.out_of_memory), .message = empty_buf };
+    g.handles.put(g.gpa, h, e) catch |err| switch (err) {
+        error.OutOfMemory => {
+            destroyEntry(e);
+            return bare(.out_of_memory);
+        },
     };
     g.next_handle += 1;
     o.* = h;
@@ -357,10 +389,7 @@ pub export fn silo_client_close(h: SiloClient) SiloStatus {
     g.mutex.lock();
     defer g.mutex.unlock();
     if (!g.initialized or g.shutting_down) return .{ .code = @backingInt(Code.not_initialized), .message = empty_buf };
-    const kv = g.handles.fetchRemove(h) orelse {
-        const code: Code = if (h != 0 and h < g.next_handle) .handle_closed else .invalid_handle;
-        return .{ .code = @backingInt(code), .message = newBufLocked(@tagName(code)) catch empty_buf };
-    };
+    const kv = g.handles.fetchRemove(h) orelse return unknownHandleLocked(h);
     closeEntry(kv.value);
     return ok();
 }
@@ -377,7 +406,58 @@ fn optId(raw: anytype) u64 {
     return if (raw) |id| @backingInt(id) else 0;
 }
 
-fn mutate(h: SiloClient, out: ?*SiloAccepted, c: *const api.Call) SiloStatus {
+/// What an accepted call returned, as the fields of `SiloAccepted`: each absent unless the call
+/// names it. `details_json` is this, written out, for the calls about a secret.
+const Details = struct {
+    op: ?api.OperationId = null,
+    computer: ?api.ComputerId = null,
+    secret: ?api.SecretId = null,
+    checkpoint: ?api.CheckpointId = null,
+    link: ?api.LinkId = null,
+    port: ?api.PortId = null,
+    host_port: ?u16 = null,
+    secret_name: ?api.SecretName = null,
+    allowed_hosts: ?api.SecretHosts = null,
+    placeholder: ?api.Placeholder = null,
+};
+
+fn detailsOf(a: *const api.Accepted) Details {
+    return switch (a.*) {
+        .unchanged => .{},
+        .op => |op| .{ .op = op },
+        .computer => |x| .{ .op = x.op, .computer = x.computer },
+        .secret => |*x| .{ .secret = x.secret, .secret_name = x.name, .allowed_hosts = x.allowed_hosts },
+        .attachment => |x| .{ .op = x.op, .secret = x.secret, .computer = x.computer, .placeholder = x.placeholder },
+        .checkpoint => |x| .{ .op = x.op, .checkpoint = x.checkpoint },
+        .link => |x| .{ .op = x.op, .link = x.link },
+        .link_callback => |x| .{ .op = x.op, .link = x.link, .port = x.port, .host_port = x.host_port },
+        .link_denied => |link| .{ .link = link },
+        .port => |x| .{ .op = x.op, .port = x.port, .host_port = x.host_port },
+    };
+}
+
+/// Whether an accepted call is about a secret, and so says what the engine holds of it.
+fn aboutSecret(a: *const api.Accepted) bool {
+    return switch (a.*) {
+        .secret, .attachment => true,
+        .unchanged, .op, .computer, .checkpoint, .link, .link_callback, .link_denied, .port => false,
+    };
+}
+
+fn acceptedOf(d: *const Details) SiloAccepted {
+    return .{
+        .op = optId(d.op),
+        .computer = optId(d.computer),
+        .secret = optId(d.secret),
+        .checkpoint = optId(d.checkpoint),
+        .link = optId(d.link),
+        .port = optId(d.port),
+        .host_port = d.host_port orelse 0,
+        .details_json = empty_buf,
+    };
+}
+
+fn mutate(h: SiloClient, out: ?*SiloAccepted, c: *const api.MutationCall) SiloStatus {
     const o = out orelse return invalidArg("out is NULL");
     o.* = std.mem.zeroes(SiloAccepted);
     var st: SiloStatus = undefined;
@@ -387,19 +467,13 @@ fn mutate(h: SiloClient, out: ?*SiloAccepted, c: *const api.Call) SiloStatus {
     defer e.call_mutex.unlock();
     const reply = e.client.call(c) catch |err| return fromError(err);
     switch (reply) {
-        .accepted => |a| {
-            o.* = .{
-                .op = optId(a.op),
-                .computer = optId(a.computer),
-                .secret = optId(a.secret),
-                .checkpoint = optId(a.checkpoint),
-                .link = optId(a.link),
-                .port = optId(a.port),
-                .host_port = a.host_port orelse 0,
-                .details_json = empty_buf,
-            };
-            if (a.secret_name != null or a.allowed_hosts != null or a.placeholder != null) {
-                o.details_json = jsonBuf(api.Accepted, &a) catch return failCode(.out_of_memory, "out_of_memory");
+        .accepted => |*a| {
+            const details = detailsOf(a);
+            o.* = acceptedOf(&details);
+            if (aboutSecret(a)) {
+                o.details_json = jsonBuf(Details, &details) catch |err| switch (err) {
+                    error.OutOfMemory => return noMemory(),
+                };
             }
             return ok();
         },
@@ -412,13 +486,14 @@ fn writeVersioned(jw: *json.Stringify, comptime T: type, v: *const T) json.Error
     try jw.beginObject();
     try jw.objectField("v");
     try jw.write(@as(u16, 1));
-    switch (@typeInfo(T)) {
-        .@"struct" => try json.writeFields(jw, T, v),
-        .@"union" => try json.writeUnionFields(jw, T, v),
-        else => {
-            try jw.objectField("value");
-            try json.write(jw, T, v);
-        },
+    const info = @typeInfo(T);
+    if (info == .@"struct") {
+        try json.writeFields(jw, T, v);
+    } else if (info == .@"union") {
+        try json.writeUnionFields(jw, T, v);
+    } else {
+        try jw.objectField("value");
+        try json.write(jw, T, v);
     }
     try jw.endObject();
 }
@@ -427,12 +502,31 @@ fn jsonBuf(comptime T: type, v: *const T) error{OutOfMemory}!SiloBuf {
     var aw: std.Io.Writer.Allocating = .init(g.gpa);
     defer aw.deinit();
     var jw: json.Stringify = .{ .writer = &aw.writer };
-    writeVersioned(&jw, T, v) catch return error.OutOfMemory;
+    writeVersioned(&jw, T, v) catch |err| switch (err) {
+        // The writer writes into memory: it fails only when there is none.
+        error.WriteFailed => return error.OutOfMemory,
+    };
     return newBuf(aw.written());
 }
 
+/// Hands `v` to the caller as JSON.
+fn handOut(o: *SiloBuf, comptime T: type, v: *const T) SiloStatus {
+    o.* = jsonBuf(T, v) catch |err| switch (err) {
+        error.OutOfMemory => return noMemory(),
+    };
+    return ok();
+}
+
+/// Hands `text` to the caller as it is.
+fn handOutText(o: *SiloBuf, text: []const u8) SiloStatus {
+    o.* = newBuf(text) catch |err| switch (err) {
+        error.OutOfMemory => return noMemory(),
+    };
+    return ok();
+}
+
 /// A read answered with one reply, handed out as the JSON of the reply's value.
-fn readJson(h: SiloClient, out: ?*SiloBuf, c: *const api.Call) SiloStatus {
+fn readJson(h: SiloClient, out: ?*SiloBuf, c: *const api.ReadCall) SiloStatus {
     const o = out orelse return invalidArg("out is NULL");
     o.* = empty_buf;
     var st: SiloStatus = undefined;
@@ -442,18 +536,75 @@ fn readJson(h: SiloClient, out: ?*SiloBuf, c: *const api.Call) SiloStatus {
     defer e.call_mutex.unlock();
     const r = e.client.readReply(c) catch |err| return fromError(err);
     defer g.gpa.destroy(r);
-    switch (r.*) {
-        .refused => |code| return refused(code),
-        inline else => |*payload| {
-            o.* = jsonBuf(@TypeOf(payload.*), payload) catch return failCode(.out_of_memory, "out_of_memory");
-            return ok();
-        },
+    return switch (r.*) {
+        .refused => |code| refused(code),
+        .engine_status => |*p| handOut(o, api.EngineStatus, p),
+        .computers_list => |*p| handOut(o, api.ComputerList, p),
+        .computers_get => |*p| handOut(o, api.ComputerSummary, p),
+        .computers_ssh_info => |*p| handOut(o, api.SshInfo, p),
+        .network_list_hosts => |*p| handOut(o, api.HostLists, p),
+        .secrets_list => |*p| handOut(o, api.SecretList, p),
+        .checkpoints_list => |*p| handOut(o, api.CheckpointList, p),
+        .checkpoints_diff => |*p| handOut(o, api.DiffList, p),
+        .links_list_pending => |*p| handOut(o, api.LinkList, p),
+        .ports_list => |*p| handOut(o, api.PortList, p),
+        .record_query => |*p| handOut(o, api.RecordLines, p),
+        .record_head => |*p| handOut(o, api.RecordHead, p),
+        .record_verify => |*p| handOut(o, api.RecordVerify, p),
+        .receipts_list => |*p| handOut(o, api.ReceiptList, p),
+        .receipts_get => |*p| handOut(o, api.Receipt, p),
+        .receipts_export => |*p| handOut(o, api.ExportResult, p),
+    };
+}
+
+/// The most pages one paged read takes. Each page is also held to be a step past the one
+/// before, so the pages end; this bounds an engine that would hand out pages for ever.
+const pages_max = 1 << 16;
+
+/// The number a page's `next` stands for, whichever kind of id or position it is.
+fn positionOf(next: anytype) u64 {
+    return if (@typeInfo(@TypeOf(next)) == .@"enum") @backingInt(next) else next;
+}
+
+/// Writes every page of a paged read as `{"v":1,"rows":[...]}`. Returns the status to hand
+/// back when the engine or the protocol stops the read, null once every page is written.
+fn writeAllRows(client: *Client, jw: *json.Stringify, first: api.ReadCall, comptime tag: std.meta.Tag(api.ReadReply), comptime setAfter: anytype) json.Error!?SiloStatus {
+    const Page = @FieldType(api.ReadReply, @tagName(tag));
+    const Row = @FieldType(Page, "rows").Item;
+    try jw.beginObject();
+    try jw.objectField("v");
+    try jw.write(@as(u16, 1));
+    try jw.objectField("rows");
+    try jw.beginArray();
+    var c = first;
+    var pages: usize = 0;
+    var last: ?u64 = null;
+    while (true) : (pages += 1) {
+        if (pages == pages_max) return failCode(.protocol_violation, "protocol_violation");
+        const r = client.readReply(&c) catch |err| return fromError(err);
+        defer g.gpa.destroy(r);
+        const got = std.meta.activeTag(r.*);
+        if (got == .refused) return refused(r.refused);
+        if (got != tag) return failCode(.protocol_violation, "protocol_violation");
+        const page = &@field(r.*, @tagName(tag));
+        for (page.rows.constSlice()) |*row| try json.write(jw, Row, row);
+        const next = page.next orelse break;
+        // A page that does not move past the one before would be asked for again for ever.
+        const position = positionOf(next);
+        if (last) |before| {
+            if (position <= before) return failCode(.protocol_violation, "protocol_violation");
+        }
+        last = position;
+        setAfter(&c, next);
     }
+    try jw.endArray();
+    try jw.endObject();
+    return null;
 }
 
 /// A paged read, every page of it, handed out as `{"v":1,"rows":[...]}`. `setAfter` puts the
 /// page's `next` into the call for the page after.
-fn readAllRows(h: SiloClient, out: ?*SiloBuf, first: api.Call, comptime tag: std.meta.Tag(api.ReadReply), comptime setAfter: anytype) SiloStatus {
+fn readAllRows(h: SiloClient, out: ?*SiloBuf, first: api.ReadCall, comptime tag: std.meta.Tag(api.ReadReply), comptime setAfter: anytype) SiloStatus {
     const o = out orelse return invalidArg("out is NULL");
     o.* = empty_buf;
     var st: SiloStatus = undefined;
@@ -464,38 +615,16 @@ fn readAllRows(h: SiloClient, out: ?*SiloBuf, first: api.Call, comptime tag: std
     var aw: std.Io.Writer.Allocating = .init(g.gpa);
     defer aw.deinit();
     var jw: json.Stringify = .{ .writer = &aw.writer };
-    const Page = @FieldType(api.ReadReply, @tagName(tag));
-    const Row = @FieldType(Page, "rows").Item;
-    jw.beginObject() catch return failCode(.out_of_memory, "out_of_memory");
-    jw.objectField("v") catch return failCode(.out_of_memory, "out_of_memory");
-    jw.write(@as(u16, 1)) catch return failCode(.out_of_memory, "out_of_memory");
-    jw.objectField("rows") catch return failCode(.out_of_memory, "out_of_memory");
-    jw.beginArray() catch return failCode(.out_of_memory, "out_of_memory");
-    var c = first;
-    var pages: usize = 0;
-    while (true) : (pages += 1) {
-        // Every page is a step forward, so the pages end: a bound guards against an engine that
-        // would page for ever.
-        if (pages > 1 << 16) return failCode(.protocol_violation, "protocol_violation");
-        const r = e.client.readReply(&c) catch |err| return fromError(err);
-        defer g.gpa.destroy(r);
-        const page = switch (r.*) {
-            .refused => |code| return refused(code),
-            tag => |*p| p,
-            else => return failCode(.protocol_violation, "protocol_violation"),
-        };
-        for (page.rows.constSlice()) |*row| json.write(&jw, Row, row) catch return failCode(.out_of_memory, "out_of_memory");
-        const next = page.next orelse break;
-        setAfter(&c, next);
-    }
-    jw.endArray() catch return failCode(.out_of_memory, "out_of_memory");
-    jw.endObject() catch return failCode(.out_of_memory, "out_of_memory");
-    o.* = newBuf(aw.written()) catch return failCode(.out_of_memory, "out_of_memory");
-    return ok();
+    const stopped = writeAllRows(e.client, &jw, first, tag, setAfter) catch |err| switch (err) {
+        // The writer writes into memory: it fails only when there is none.
+        error.WriteFailed => return noMemory(),
+    };
+    if (stopped) |status| return status;
+    return handOutText(o, aw.written());
 }
 
-fn nameOf(s: SiloStr) ?api.Name {
-    return api.Name.init(strOf(s) orelse return null) catch |err| switch (err) {
+fn nameOf(s: SiloStr) ?api.ComputerName {
+    return api.ComputerName.init(strOf(s) orelse return null) catch |err| switch (err) {
         error.TooLong => null,
     };
 }
@@ -507,7 +636,7 @@ fn modeOf(raw: i32) ?api.NetworkMode {
 // engine ---------------------------------------------------------------------------------------
 
 pub export fn silo_engine_status(h: SiloClient, out: ?*SiloBuf) SiloStatus {
-    const c: api.Call = .{ .engine = .status };
+    const c: api.ReadCall = .{ .engine = .status };
     return readJson(h, out, &c);
 }
 
@@ -532,7 +661,8 @@ fn followerOf(e: *Entry) (client_mod.Error || error{HandleClosed})!struct { f: *
 }
 
 /// The whole state the client holds, at the history and number its follower is at: what
-/// `silo_engine_follow` then hands out is every event after it.
+/// `silo_engine_follow` then hands out is every event after it. It is always a state the engine
+/// had: the follower never shows part of an input, even after one it could not apply.
 pub export fn silo_engine_snapshot(h: SiloClient, out: ?*SiloBuf) SiloStatus {
     const o = out orelse return invalidArg("out is NULL");
     o.* = empty_buf;
@@ -542,8 +672,11 @@ pub export fn silo_engine_snapshot(h: SiloClient, out: ?*SiloBuf) SiloStatus {
     e.follow_mutex.lock();
     defer e.follow_mutex.unlock();
     const got = followerOf(e) catch |err| return fromError(err);
-    o.* = jsonBuf(client_mod.Projection, got.f.projection) catch return failCode(.out_of_memory, "out_of_memory");
-    // The caller now holds this state: nothing it was not handed is owed.
+    o.* = jsonBuf(client_mod.Projection, got.f.view()) catch |err| switch (err) {
+        error.OutOfMemory => return noMemory(),
+    };
+    // The caller now holds this state: nothing it was not handed is owed. If the follower can
+    // no longer follow from it, its next poll starts again and the follow says `RESYNC`.
     e.owes_resync = false;
     return ok();
 }
@@ -579,10 +712,10 @@ pub export fn silo_engine_follow(h: SiloClient, timeout_ms: i32, out: ?*SiloFoll
         e.owes_resync = true;
         return fromError(err);
     };
-    const history: u128 = @backingInt(f.projection.history);
+    const history: u128 = @backingInt(f.view().history);
     o.history_hi = @intCast(history >> 64);
     o.history_lo = @truncate(history);
-    o.seq = @backingInt(f.projection.seq);
+    o.seq = @backingInt(f.view().seq);
     // A follower just made, or events the caller was not handed, mean the caller does not hold
     // this state: it reads it again with `silo_engine_snapshot`.
     if (got.made or e.owes_resync) {
@@ -601,12 +734,14 @@ pub export fn silo_engine_follow(h: SiloClient, timeout_ms: i32, out: ?*SiloFoll
             defer aw.deinit();
             var jw: json.Stringify = .{ .writer = &aw.writer };
             const buf = if (writeRecords(&jw, f.applied.items)) |_| newBuf(aw.written()) else |werr| werr;
-            o.events_json = buf catch {
+            o.events_json = buf catch |err| switch (err) {
                 // The events were applied and cannot be handed out: the caller is told to read
                 // the whole state again, never left without them.
-                e.owes_resync = true;
-                o.kind = follow_resync;
-                return ok();
+                error.WriteFailed, error.OutOfMemory => {
+                    e.owes_resync = true;
+                    o.kind = follow_resync;
+                    return ok();
+                },
             };
             o.kind = follow_events;
             o.events = @intCast(n);
@@ -632,22 +767,22 @@ fn writeRecords(jw: *json.Stringify, records: []const api.EventRecord) json.Erro
 pub export fn silo_computers_setup(h: SiloClient, name: SiloStr, mode: i32, out: ?*SiloAccepted) SiloStatus {
     const n = nameOf(name) orelse return refused(.invalid_input);
     const m = modeOf(mode) orelse return refused(.invalid_input);
-    const c: api.Call = .{ .computers = .{ .setup = .{ .name = n, .network_mode = m } } };
+    const c: api.MutationCall = .{ .computers = .{ .setup = .{ .name = n, .network_mode = m } } };
     return mutate(h, out, &c);
 }
 
 pub export fn silo_computers_list(h: SiloClient, out: ?*SiloBuf) SiloStatus {
-    const c: api.Call = .{ .computers = .list };
+    const c: api.ReadCall = .{ .computers = .list };
     return readJson(h, out, &c);
 }
 
 pub export fn silo_computers_get(h: SiloClient, computer: u64, out: ?*SiloBuf) SiloStatus {
-    const c: api.Call = .{ .computers = .{ .get = .{ .computer = idOf(api.ComputerId, computer) } } };
+    const c: api.ReadCall = .{ .computers = .{ .get = .{ .computer = idOf(api.ComputerId, computer) } } };
     return readJson(h, out, &c);
 }
 
-fn computerCall(h: SiloClient, out: ?*SiloAccepted, comptime action: std.meta.Tag(api.ComputersCall), computer: u64) SiloStatus {
-    const c: api.Call = .{ .computers = @unionInit(api.ComputersCall, @tagName(action), .{ .computer = idOf(api.ComputerId, computer) }) };
+fn computerCall(h: SiloClient, out: ?*SiloAccepted, comptime action: std.meta.Tag(api.ComputersMutation), computer: u64) SiloStatus {
+    const c: api.MutationCall = .{ .computers = @unionInit(api.ComputersMutation, @tagName(action), .{ .computer = idOf(api.ComputerId, computer) }) };
     return mutate(h, out, &c);
 }
 
@@ -668,7 +803,7 @@ pub export fn silo_computers_drop(h: SiloClient, computer: u64, out: ?*SiloAccep
 }
 
 pub export fn silo_computers_ssh_info(h: SiloClient, computer: u64, out: ?*SiloBuf) SiloStatus {
-    const c: api.Call = .{ .computers = .{ .ssh_info = .{ .computer = idOf(api.ComputerId, computer) } } };
+    const c: api.ReadCall = .{ .computers = .{ .ssh_info = .{ .computer = idOf(api.ComputerId, computer) } } };
     return readJson(h, out, &c);
 }
 
@@ -676,7 +811,7 @@ pub export fn silo_computers_ssh_info(h: SiloClient, computer: u64, out: ?*SiloB
 
 pub export fn silo_network_set_mode(h: SiloClient, computer: u64, mode: i32, out: ?*SiloAccepted) SiloStatus {
     const m = modeOf(mode) orelse return refused(.invalid_input);
-    const c: api.Call = .{ .network = .{ .set_mode = .{ .computer = idOf(api.ComputerId, computer), .mode = m } } };
+    const c: api.MutationCall = .{ .network = .{ .set_mode = .{ .computer = idOf(api.ComputerId, computer), .mode = m } } };
     return mutate(h, out, &c);
 }
 
@@ -688,18 +823,18 @@ fn hostOf(s: SiloStr) ?api.Host {
 
 pub export fn silo_network_allow_host(h: SiloClient, computer: u64, host: SiloStr, out: ?*SiloAccepted) SiloStatus {
     const hv = hostOf(host) orelse return refused(.invalid_host);
-    const c: api.Call = .{ .network = .{ .allow_host = .{ .computer = idOf(api.ComputerId, computer), .host = hv } } };
+    const c: api.MutationCall = .{ .network = .{ .allow_host = .{ .computer = idOf(api.ComputerId, computer), .host = hv } } };
     return mutate(h, out, &c);
 }
 
 pub export fn silo_network_revoke_host(h: SiloClient, computer: u64, host: SiloStr, out: ?*SiloAccepted) SiloStatus {
     const hv = hostOf(host) orelse return refused(.invalid_host);
-    const c: api.Call = .{ .network = .{ .revoke_host = .{ .computer = idOf(api.ComputerId, computer), .host = hv } } };
+    const c: api.MutationCall = .{ .network = .{ .revoke_host = .{ .computer = idOf(api.ComputerId, computer), .host = hv } } };
     return mutate(h, out, &c);
 }
 
 pub export fn silo_network_list_hosts(h: SiloClient, computer: u64, out: ?*SiloBuf) SiloStatus {
-    const c: api.Call = .{ .network = .{ .list_hosts = .{ .computer = idOf(api.ComputerId, computer) } } };
+    const c: api.ReadCall = .{ .network = .{ .list_hosts = .{ .computer = idOf(api.ComputerId, computer) } } };
     return readJson(h, out, &c);
 }
 
@@ -739,14 +874,14 @@ pub export fn silo_secrets_add(
             };
         }
     }
-    var c: api.Call = .{ .secrets = .{ .add = .{ .name = n, .allowed_hosts = hosts, .value = secret } } };
+    var c: api.MutationCall = .{ .secrets = .{ .add = .{ .name = n, .allowed_hosts = hosts, .value = secret } } };
     defer std.crypto.secureZero(u8, std.mem.asBytes(&c));
     return mutate(h, out, &c);
 }
 
 pub export fn silo_secrets_list(h: SiloClient, out: ?*SiloBuf) SiloStatus {
     return readAllRows(h, out, .{ .secrets = .{ .list = .{ .after = null } } }, .secrets_list, struct {
-        fn set(c: *api.Call, next: api.SecretId) void {
+        fn set(c: *api.ReadCall, next: api.SecretId) void {
             c.secrets.list.after = next;
         }
     }.set);
@@ -756,17 +891,17 @@ pub export fn silo_secrets_attach(h: SiloClient, secret: u64, computer: u64, env
     const ev = api.EnvVar.init(strOf(env_var) orelse return invalidArg("env_var")) catch |err| switch (err) {
         error.TooLong => return refused(.invalid_input),
     };
-    const c: api.Call = .{ .secrets = .{ .attach = .{ .secret = idOf(api.SecretId, secret), .computer = idOf(api.ComputerId, computer), .env_var = ev } } };
+    const c: api.MutationCall = .{ .secrets = .{ .attach = .{ .secret = idOf(api.SecretId, secret), .computer = idOf(api.ComputerId, computer), .env_var = ev } } };
     return mutate(h, out, &c);
 }
 
 pub export fn silo_secrets_detach(h: SiloClient, secret: u64, computer: u64, out: ?*SiloAccepted) SiloStatus {
-    const c: api.Call = .{ .secrets = .{ .detach = .{ .secret = idOf(api.SecretId, secret), .computer = idOf(api.ComputerId, computer) } } };
+    const c: api.MutationCall = .{ .secrets = .{ .detach = .{ .secret = idOf(api.SecretId, secret), .computer = idOf(api.ComputerId, computer) } } };
     return mutate(h, out, &c);
 }
 
 pub export fn silo_secrets_delete(h: SiloClient, secret: u64, out: ?*SiloAccepted) SiloStatus {
-    const c: api.Call = .{ .secrets = .{ .delete = .{ .secret = idOf(api.SecretId, secret) } } };
+    const c: api.MutationCall = .{ .secrets = .{ .delete = .{ .secret = idOf(api.SecretId, secret) } } };
     return mutate(h, out, &c);
 }
 
@@ -776,32 +911,32 @@ pub export fn silo_checkpoints_create(h: SiloClient, computer: u64, label: SiloS
     const l: ?api.Label = if (label.ptr == null and label.len == 0) null else api.Label.init(strOf(label) orelse return invalidArg("label")) catch |err| switch (err) {
         error.TooLong => return refused(.invalid_input),
     };
-    const c: api.Call = .{ .checkpoints = .{ .create = .{ .computer = idOf(api.ComputerId, computer), .label = l } } };
+    const c: api.MutationCall = .{ .checkpoints = .{ .create = .{ .computer = idOf(api.ComputerId, computer), .label = l } } };
     return mutate(h, out, &c);
 }
 
 pub export fn silo_checkpoints_list(h: SiloClient, computer: u64, out: ?*SiloBuf) SiloStatus {
     return readAllRows(h, out, .{ .checkpoints = .{ .list = .{ .computer = idOf(api.ComputerId, computer), .after = null } } }, .checkpoints_list, struct {
-        fn set(c: *api.Call, next: api.CheckpointId) void {
+        fn set(c: *api.ReadCall, next: api.CheckpointId) void {
             c.checkpoints.list.after = next;
         }
     }.set);
 }
 
 pub export fn silo_checkpoints_restore(h: SiloClient, computer: u64, checkpoint: u64, out: ?*SiloAccepted) SiloStatus {
-    const c: api.Call = .{ .checkpoints = .{ .restore = .{ .computer = idOf(api.ComputerId, computer), .checkpoint = idOf(api.CheckpointId, checkpoint) } } };
+    const c: api.MutationCall = .{ .checkpoints = .{ .restore = .{ .computer = idOf(api.ComputerId, computer), .checkpoint = idOf(api.CheckpointId, checkpoint) } } };
     return mutate(h, out, &c);
 }
 
 pub export fn silo_checkpoints_fork(h: SiloClient, computer: u64, checkpoint: u64, name: SiloStr, out: ?*SiloAccepted) SiloStatus {
     const n = nameOf(name) orelse return refused(.invalid_input);
-    const c: api.Call = .{ .checkpoints = .{ .fork = .{ .computer = idOf(api.ComputerId, computer), .checkpoint = idOf(api.CheckpointId, checkpoint), .name = n } } };
+    const c: api.MutationCall = .{ .checkpoints = .{ .fork = .{ .computer = idOf(api.ComputerId, computer), .checkpoint = idOf(api.CheckpointId, checkpoint), .name = n } } };
     return mutate(h, out, &c);
 }
 
 pub export fn silo_checkpoints_diff(h: SiloClient, computer: u64, from: u64, to: u64, out: ?*SiloBuf) SiloStatus {
     return readAllRows(h, out, .{ .checkpoints = .{ .diff = .{ .computer = idOf(api.ComputerId, computer), .from = idOf(api.CheckpointId, from), .to = idOf(api.CheckpointId, to), .after = null } } }, .checkpoints_diff, struct {
-        fn set(c: *api.Call, next: u32) void {
+        fn set(c: *api.ReadCall, next: u32) void {
             c.checkpoints.diff.after = next;
         }
     }.set);
@@ -811,19 +946,19 @@ pub export fn silo_checkpoints_diff(h: SiloClient, computer: u64, from: u64, to:
 
 pub export fn silo_links_list_pending(h: SiloClient, out: ?*SiloBuf) SiloStatus {
     return readAllRows(h, out, .{ .links = .{ .list_pending = .{ .after = null } } }, .links_list_pending, struct {
-        fn set(c: *api.Call, next: api.LinkId) void {
+        fn set(c: *api.ReadCall, next: api.LinkId) void {
             c.links.list_pending.after = next;
         }
     }.set);
 }
 
 pub export fn silo_links_approve(h: SiloClient, link: u64, out: ?*SiloAccepted) SiloStatus {
-    const c: api.Call = .{ .links = .{ .approve = .{ .link = idOf(api.LinkId, link) } } };
+    const c: api.MutationCall = .{ .links = .{ .approve = .{ .link = idOf(api.LinkId, link) } } };
     return mutate(h, out, &c);
 }
 
 pub export fn silo_links_deny(h: SiloClient, link: u64, out: ?*SiloAccepted) SiloStatus {
-    const c: api.Call = .{ .links = .{ .deny = .{ .link = idOf(api.LinkId, link) } } };
+    const c: api.MutationCall = .{ .links = .{ .deny = .{ .link = idOf(api.LinkId, link) } } };
     return mutate(h, out, &c);
 }
 
@@ -831,18 +966,18 @@ pub export fn silo_links_deny(h: SiloClient, link: u64, out: ?*SiloAccepted) Sil
 
 pub export fn silo_ports_list(h: SiloClient, computer: u64, out: ?*SiloBuf) SiloStatus {
     const filter: ?api.ComputerId = if (computer == 0) null else idOf(api.ComputerId, computer);
-    const c: api.Call = .{ .ports = .{ .list = .{ .computer = filter } } };
+    const c: api.ReadCall = .{ .ports = .{ .list = .{ .computer = filter } } };
     return readJson(h, out, &c);
 }
 
 pub export fn silo_ports_open(h: SiloClient, computer: u64, guest_port: u16, kind: i32, out: ?*SiloAccepted) SiloStatus {
     const k = std.enums.fromInt(api.PortKind, kind) orelse return refused(.invalid_input);
-    const c: api.Call = .{ .ports = .{ .open = .{ .computer = idOf(api.ComputerId, computer), .guest_port = guest_port, .kind = k } } };
+    const c: api.MutationCall = .{ .ports = .{ .open = .{ .computer = idOf(api.ComputerId, computer), .guest_port = guest_port, .kind = k } } };
     return mutate(h, out, &c);
 }
 
 pub export fn silo_ports_close(h: SiloClient, port: u64, out: ?*SiloAccepted) SiloStatus {
-    const c: api.Call = .{ .ports = .{ .close = .{ .port = idOf(api.PortId, port) } } };
+    const c: api.MutationCall = .{ .ports = .{ .close = .{ .port = idOf(api.PortId, port) } } };
     return mutate(h, out, &c);
 }
 
@@ -852,7 +987,9 @@ fn optI64(v: SiloOptI64) ?i64 {
     return if (v.present) v.value else null;
 }
 
-/// Every matching line, page after page, as JSON lines.
+/// Every matching line, page after page, as JSON lines. A limit of 0 is asked of the engine
+/// like any other: it answers with no line, and still names a computer it does not hold or a
+/// record that does not read.
 pub export fn silo_record_query(h: SiloClient, computer: u64, since_ns: SiloOptI64, until_ns: SiloOptI64, kinds: SiloOptU64, is: i32, limit: SiloOptU32, out: ?*SiloBuf) SiloStatus {
     const o = out orelse return invalidArg("out is NULL");
     o.* = empty_buf;
@@ -860,15 +997,11 @@ pub export fn silo_record_query(h: SiloClient, computer: u64, since_ns: SiloOptI
     const e = acquire(h, &st) orelse return st;
     defer release(e);
     const which = std.enums.fromInt(api.RecordIs, is) orelse return refused(.invalid_input);
-    if (limit.present and limit.value == 0) {
-        o.* = newBuf("") catch return failCode(.out_of_memory, "out_of_memory");
-        return ok();
-    }
     e.call_mutex.lock();
     defer e.call_mutex.unlock();
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(g.gpa);
-    var c: api.Call = .{ .record = .{ .query = .{
+    var c: api.ReadCall = .{ .record = .{ .query = .{
         .computer = idOf(api.ComputerId, computer),
         .since_ns = optI64(since_ns),
         .until_ns = optI64(until_ns),
@@ -878,32 +1011,38 @@ pub export fn silo_record_query(h: SiloClient, computer: u64, since_ns: SiloOptI
         .after_seq = null,
     } } };
     var lines: u64 = 0;
-    while (true) {
+    var pages: usize = 0;
+    while (true) : (pages += 1) {
+        if (pages == pages_max) return failCode(.protocol_violation, "protocol_violation");
         const r = e.client.readReply(&c) catch |err| return fromError(err);
         defer g.gpa.destroy(r);
-        const page = switch (r.*) {
-            .refused => |code| return refused(code),
-            .record_query => |*p| p,
-            else => return failCode(.protocol_violation, "protocol_violation"),
+        const got = std.meta.activeTag(r.*);
+        if (got == .refused) return refused(r.refused);
+        if (got != .record_query) return failCode(.protocol_violation, "protocol_violation");
+        const page = &r.record_query;
+        text.appendSlice(g.gpa, page.lines.slice()) catch |err| switch (err) {
+            error.OutOfMemory => return noMemory(),
         };
-        text.appendSlice(g.gpa, page.lines.slice()) catch return failCode(.out_of_memory, "out_of_memory");
         lines += std.mem.count(u8, page.lines.slice(), "\n");
         const next = page.next_seq orelse break;
         if (limit.present and lines >= limit.value) break;
+        // A page that does not move past the one before would be asked for again for ever.
+        if (c.record.query.after_seq) |before| {
+            if (next <= before) return failCode(.protocol_violation, "protocol_violation");
+        }
         c.record.query.after_seq = next;
         if (limit.present) c.record.query.limit = limit.value - @as(u32, @intCast(lines));
     }
-    o.* = newBuf(text.items) catch return failCode(.out_of_memory, "out_of_memory");
-    return ok();
+    return handOutText(o, text.items);
 }
 
 pub export fn silo_record_head(h: SiloClient, computer: u64, out: ?*SiloBuf) SiloStatus {
-    const c: api.Call = .{ .record = .{ .head = .{ .computer = idOf(api.ComputerId, computer) } } };
+    const c: api.ReadCall = .{ .record = .{ .head = .{ .computer = idOf(api.ComputerId, computer) } } };
     return readJson(h, out, &c);
 }
 
 pub export fn silo_record_verify(h: SiloClient, computer: u64, out: ?*SiloBuf) SiloStatus {
-    const c: api.Call = .{ .record = .{ .verify = .{ .computer = idOf(api.ComputerId, computer) } } };
+    const c: api.ReadCall = .{ .record = .{ .verify = .{ .computer = idOf(api.ComputerId, computer) } } };
     return readJson(h, out, &c);
 }
 
@@ -911,19 +1050,19 @@ pub export fn silo_record_verify(h: SiloClient, computer: u64, out: ?*SiloBuf) S
 
 pub export fn silo_receipts_list(h: SiloClient, computer: u64, since_ns: SiloOptI64, until_ns: SiloOptI64, out: ?*SiloBuf) SiloStatus {
     return readAllRows(h, out, .{ .receipts = .{ .list = .{ .computer = idOf(api.ComputerId, computer), .since_ns = optI64(since_ns), .until_ns = optI64(until_ns), .after = null } } }, .receipts_list, struct {
-        fn set(c: *api.Call, next: api.ReceiptId) void {
+        fn set(c: *api.ReadCall, next: api.ReceiptId) void {
             c.receipts.list.after = next;
         }
     }.set);
 }
 
 pub export fn silo_receipts_get(h: SiloClient, receipt: u64, out: ?*SiloBuf) SiloStatus {
-    const c: api.Call = .{ .receipts = .{ .get = .{ .by_id = idOf(api.ReceiptId, receipt) } } };
+    const c: api.ReadCall = .{ .receipts = .{ .get = .{ .by_id = idOf(api.ReceiptId, receipt) } } };
     return readJson(h, out, &c);
 }
 
 pub export fn silo_receipts_get_between(h: SiloClient, computer: u64, from: u64, to: u64, out: ?*SiloBuf) SiloStatus {
-    const c: api.Call = .{ .receipts = .{ .get = .{ .between = .{ .computer = idOf(api.ComputerId, computer), .from = idOf(api.CheckpointId, from), .to = idOf(api.CheckpointId, to) } } } };
+    const c: api.ReadCall = .{ .receipts = .{ .get = .{ .between = .{ .computer = idOf(api.ComputerId, computer), .from = idOf(api.CheckpointId, from), .to = idOf(api.CheckpointId, to) } } } };
     return readJson(h, out, &c);
 }
 
@@ -946,7 +1085,7 @@ pub export fn silo_receipts_export(h: SiloClient, receipt: u64, format: i32, inc
     defer release(e);
     e.call_mutex.lock();
     defer e.call_mutex.unlock();
-    const c: api.Call = .{ .receipts = .{ .@"export" = .{
+    const c: api.ReadCall = .{ .receipts = .{ .@"export" = .{
         .receipt = idOf(api.ReceiptId, receipt),
         .format = f,
         .include_record = include_record,
@@ -956,17 +1095,179 @@ pub export fn silo_receipts_export(h: SiloClient, receipt: u64, format: i32, inc
     const got = e.client.read(&c) catch |err| return fromError(err);
     defer got.deinit(g.gpa);
     switch (got) {
-        .bytes => |text| {
-            o.* = newBuf(text) catch return failCode(.out_of_memory, "out_of_memory");
-            return ok();
-        },
+        .bytes => |text| return handOutText(o, text),
         .reply => |r| switch (r.*) {
             .refused => |code| return refused(code),
-            .receipts_export => |*x| {
-                o.* = jsonBuf(api.ExportResult, x) catch return failCode(.out_of_memory, "out_of_memory");
-                return ok();
-            },
-            else => return failCode(.protocol_violation, "protocol_violation"),
+            .receipts_export => |*x| return handOut(o, api.ExportResult, x),
+            // No other reply answers an export.
+            .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts => return failCode(.protocol_violation, "protocol_violation"),
+            .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list => return failCode(.protocol_violation, "protocol_violation"),
+            .record_query, .record_head, .record_verify, .receipts_list, .receipts_get => return failCode(.protocol_violation, "protocol_violation"),
         },
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------------------------
+
+const testing = std.testing;
+
+/// The forms this file never uses to take a failure or a case without naming it.
+const unnamed_forms = [_][]const u8{ "catch " ++ "{}", "catch " ++ "unreachable", "else " ++ "=>" };
+
+test "every failure caught and every case read in this file is named" {
+    const source = @embedFile("c.zig");
+    for (unnamed_forms) |form| {
+        if (std.mem.indexOf(u8, source, form)) |at| {
+            std.debug.print("c.zig: `{s}` at line {d}\n", .{ form, std.mem.count(u8, source[0..at], "\n") + 1 });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+fn beginForTest() !void {
+    useAllocator(testing.allocator);
+    try testing.expectEqual(@as(i32, 0), silo_client_init().code);
+}
+
+fn endForTest() !void {
+    try testing.expectEqual(@as(i32, 0), silo_client_deinit().code);
+    useAllocator(null);
+}
+
+test "every failure of the client has its own code" {
+    try beginForTest();
+    const cases = [_]struct { err: CallError, code: i32 }{
+        .{ .err = error.EngineUnreachable, .code = @backingInt(api.ErrorCode.engine_unreachable) },
+        .{ .err = error.VersionUnsupported, .code = @backingInt(api.ErrorCode.version_unsupported) },
+        .{ .err = error.Unauthenticated, .code = @backingInt(api.ErrorCode.unauthenticated) },
+        .{ .err = error.OutcomeUnknown, .code = @backingInt(api.ErrorCode.outcome_unknown) },
+        .{ .err = error.ProtocolViolation, .code = @backingInt(Code.protocol_violation) },
+        .{ .err = error.OutOfMemory, .code = @backingInt(Code.out_of_memory) },
+        .{ .err = error.SocketPathTooLong, .code = @backingInt(Code.socket_path_too_long) },
+        .{ .err = error.HandleClosed, .code = @backingInt(Code.handle_closed) },
+    };
+    // Every failure a call can end with is one of the cases.
+    try testing.expectEqual(@typeInfo(CallError).error_set.error_names.?.len, cases.len);
+    for (cases) |case| {
+        var st = fromError(case.err);
+        defer _ = silo_buf_free(&st.message);
+        if (st.code != case.code) {
+            std.debug.print("{s} is reported as code {d}, not {d}\n", .{ @errorName(case.err), st.code, case.code });
+            return error.TestUnexpectedResult;
+        }
+        // Its message is its name, as the header's `SILO_` name spells it.
+        try testing.expect(st.message.len > 0);
+    }
+    try endForTest();
+}
+
+test "an accepted reply fills the fields its call names, and no other" {
+    const id = struct {
+        fn of(comptime Id: type, n: u64) Id {
+            return @fromBackingInt(n);
+        }
+    }.of;
+    var hosts: api.SecretHosts = .{};
+    try hosts.append(try api.Host.init("api.github.com"));
+    const Case = struct { accepted: api.Accepted, c: SiloAccepted, about_secret: bool };
+    const none: SiloAccepted = .{ .op = 0, .computer = 0, .secret = 0, .checkpoint = 0, .link = 0, .port = 0, .host_port = 0, .details_json = empty_buf };
+    var with: SiloAccepted = none;
+    const cases = [_]Case{
+        .{ .accepted = .unchanged, .c = none, .about_secret = false },
+        .{ .accepted = .{ .op = id(api.OperationId, 7) }, .c = blk: {
+            with = none;
+            with.op = 7;
+            break :blk with;
+        }, .about_secret = false },
+        .{ .accepted = .{ .computer = .{ .op = id(api.OperationId, 7), .computer = id(api.ComputerId, 2) } }, .c = blk: {
+            with = none;
+            with.op = 7;
+            with.computer = 2;
+            break :blk with;
+        }, .about_secret = false },
+        .{ .accepted = .{ .secret = .{ .secret = id(api.SecretId, 3), .name = try api.SecretName.init("github"), .allowed_hosts = hosts } }, .c = blk: {
+            with = none;
+            with.secret = 3;
+            break :blk with;
+        }, .about_secret = true },
+        .{ .accepted = .{ .attachment = .{ .op = id(api.OperationId, 7), .secret = id(api.SecretId, 3), .computer = id(api.ComputerId, 2), .placeholder = api.placeholder(id(api.SecretId, 3)) } }, .c = blk: {
+            with = none;
+            with.op = 7;
+            with.secret = 3;
+            with.computer = 2;
+            break :blk with;
+        }, .about_secret = true },
+        .{ .accepted = .{ .checkpoint = .{ .op = id(api.OperationId, 7), .checkpoint = id(api.CheckpointId, 4) } }, .c = blk: {
+            with = none;
+            with.op = 7;
+            with.checkpoint = 4;
+            break :blk with;
+        }, .about_secret = false },
+        .{ .accepted = .{ .link = .{ .op = id(api.OperationId, 7), .link = id(api.LinkId, 5) } }, .c = blk: {
+            with = none;
+            with.op = 7;
+            with.link = 5;
+            break :blk with;
+        }, .about_secret = false },
+        .{ .accepted = .{ .link_callback = .{ .op = id(api.OperationId, 7), .link = id(api.LinkId, 5), .port = id(api.PortId, 6), .host_port = 50946 } }, .c = blk: {
+            with = none;
+            with.op = 7;
+            with.link = 5;
+            with.port = 6;
+            with.host_port = 50946;
+            break :blk with;
+        }, .about_secret = false },
+        .{ .accepted = .{ .link_denied = id(api.LinkId, 5) }, .c = blk: {
+            with = none;
+            with.link = 5;
+            break :blk with;
+        }, .about_secret = false },
+        .{ .accepted = .{ .port = .{ .op = id(api.OperationId, 7), .port = id(api.PortId, 6), .host_port = 49152 } }, .c = blk: {
+            with = none;
+            with.op = 7;
+            with.port = 6;
+            with.host_port = 49152;
+            break :blk with;
+        }, .about_secret = false },
+    };
+    // One case for each shape of an accepted reply.
+    try testing.expectEqual(@typeInfo(api.Accepted).@"union".field_names.len, cases.len);
+    for (&cases, 0..) |*case, i| {
+        try testing.expectEqual(i, @as(usize, @backingInt(std.meta.activeTag(case.accepted))) - 1);
+        const details = detailsOf(&case.accepted);
+        try testing.expectEqualDeep(case.c, acceptedOf(&details));
+        try testing.expectEqual(case.about_secret, aboutSecret(&case.accepted));
+    }
+
+    // What `details_json` says of a secret, in the form its first callers read.
+    try beginForTest();
+    const details = detailsOf(&cases[3].accepted);
+    var buf = try jsonBuf(Details, &details);
+    try testing.expectEqualStrings(
+        "{\"v\":1,\"op\":null,\"computer\":null,\"secret\":3,\"checkpoint\":null,\"link\":null,\"port\":null,\"host_port\":null,\"secret_name\":\"github\",\"allowed_hosts\":[\"api.github.com\"],\"placeholder\":null}",
+        buf.ptr.?[0..buf.len],
+    );
+    try testing.expectEqual(@as(i32, 0), silo_buf_free(&buf).code);
+    try endForTest();
+}
+
+test "a buffer freed with another length stays whole, and is freed once named right" {
+    try beginForTest();
+    var buf = try newBuf("abc");
+    var wrong: SiloBuf = .{ .ptr = buf.ptr, .len = 2 };
+    var st = silo_buf_free(&wrong);
+    try testing.expectEqual(@as(i32, @backingInt(Code.invalid_buffer)), st.code);
+    try testing.expectEqual(@as(i32, 0), silo_buf_free(&st.message).code);
+    try testing.expectEqual(@as(usize, 1), liveBuffers());
+    try testing.expectEqualStrings("abc", buf.ptr.?[0..buf.len]);
+    try testing.expectEqual(@as(i32, 0), silo_buf_free(&buf).code);
+    try testing.expectEqual(@as(usize, 0), liveBuffers());
+    try endForTest();
+}
+
+test "a paged read's position is the number of its id, or itself" {
+    try testing.expectEqual(@as(u64, 9), positionOf(@as(api.CheckpointId, @fromBackingInt(9))));
+    try testing.expectEqual(@as(u64, 4), positionOf(@as(u32, 4)));
 }

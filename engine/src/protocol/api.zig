@@ -21,6 +21,11 @@ pub const ReceiptId = ids.ReceiptId;
 pub const EventSeq = ids.EventSeq;
 pub const HistoryId = ids.HistoryId;
 
+/// The limits this build's tables are made with (`core/limits.zig`), chosen when building. The
+/// whole state travels as its tables, so an engine and a client hold as many rows only when they
+/// are built with the same one.
+pub const limits_profile = @import("build_options").limits_profile;
+
 /// The protocol version this definition describes.
 pub const version: u16 = 1;
 /// The versions a reader of this build accepts. Any other is refused with `version_unsupported`.
@@ -190,11 +195,34 @@ pub const ErrorCode = enum(u16) {
 // Bounded values
 // ---------------------------------------------------------------------------------------------
 
-/// Text of at most `max` bytes, held in place. Bytes past `len` are always zero.
-pub fn Text(comptime max: u16) type {
+/// What a bounded text holds. Two texts of different kinds are different types, whatever their
+/// bounds, so a host is never passed where a secret's name is expected.
+pub const TextKind = enum {
+    computer_name,
+    secret_name,
+    host,
+    env_var,
+    label,
+    url,
+    path,
+    secret_value,
+    placeholder,
+    ssh_alias,
+    ssh_user,
+    ssh_command,
+    record_lines,
+    receipt_title,
+    fact,
+    agent_summary,
+    chunk,
+};
+
+/// Text of kind `kind`, of at most `max` bytes, held in place. Bytes past `len` are always zero.
+pub fn Text(comptime max: u16, comptime kind: TextKind) type {
     return struct {
         const Self = @This();
         pub const capacity = max;
+        pub const text_kind: TextKind = kind;
         pub const max_encoded_size = 2 + @as(usize, max);
 
         len: u16 = 0,
@@ -272,6 +300,13 @@ pub fn List(comptime T: type, comptime max: u16) type {
             self.len += 1;
         }
 
+        /// Adds an item to a list the caller knows has room.
+        pub fn appendAssumeCapacity(self: *Self, item: T) void {
+            std.debug.assert(self.len < max);
+            self.items[self.len] = item;
+            self.len += 1;
+        }
+
         /// Removes the item at `index`, keeping the order of the others.
         pub fn orderedRemove(self: *Self, index: usize) void {
             std.debug.assert(index < self.len);
@@ -297,15 +332,27 @@ pub fn List(comptime T: type, comptime max: u16) type {
     };
 }
 
-/// Text caps of the protocol. Validation refuses anything longer.
-pub const Name = Text(32);
-pub const SecretName = Text(63);
-pub const Host = Text(253);
-pub const EnvVar = Text(63);
-pub const Label = Text(63);
-pub const Url = Text(1024);
-pub const Path = Text(1024);
-pub const SecretValue = Text(4096);
+/// The texts of the protocol, each with its bound. Validation refuses anything longer.
+pub const ComputerName = Text(32, .computer_name);
+pub const SecretName = Text(63, .secret_name);
+pub const Host = Text(253, .host);
+pub const EnvVar = Text(63, .env_var);
+pub const Label = Text(63, .label);
+pub const Url = Text(1024, .url);
+pub const Path = Text(1024, .path);
+pub const SecretValue = Text(4096, .secret_value);
+/// What a computer sees in place of an attached secret.
+pub const Placeholder = Text(40, .placeholder);
+pub const SshAlias = Text(64, .ssh_alias);
+pub const SshUser = Text(32, .ssh_user);
+pub const SshCommand = Text(256, .ssh_command);
+/// A page of record lines.
+pub const RecordText = Text(60000, .record_lines);
+pub const ReceiptTitle = Text(128, .receipt_title);
+pub const FactText = Text(512, .fact);
+pub const AgentSummary = Text(8192, .agent_summary);
+/// One part of an answer sent in several messages: the whole state, or an export's text.
+pub const ChunkBytes = Text(60000, .chunk);
 pub const secret_hosts_max = 8;
 pub const SecretHosts = List(Host, secret_hosts_max);
 
@@ -358,7 +405,7 @@ pub const ExportFormat = enum(u8) { markdown = 1, jsonl = 2, bundle = 3 };
 /// The rows a client sees. The engine's tables hold these same rows.
 pub const ComputerRow = struct {
     id: ComputerId,
-    name: Name,
+    name: ComputerName,
     role: Role,
     state: ComputerState,
     network_mode: NetworkMode,
@@ -428,7 +475,7 @@ pub const PortRef = struct { port: PortId };
 pub const SessionRef = struct { session: SessionId };
 
 pub const Follow = struct { history: HistoryId, after: EventSeq };
-pub const Setup = struct { name: Name, network_mode: NetworkMode };
+pub const Setup = struct { name: ComputerName, network_mode: NetworkMode };
 pub const SetMode = struct { computer: ComputerId, mode: NetworkMode };
 pub const HostChange = struct { computer: ComputerId, host: Host };
 /// `value` travels only on the host socket and never enters the core (`mvp-api`).
@@ -437,7 +484,7 @@ pub const Attach = struct { secret: SecretId, computer: ComputerId, env_var: Env
 pub const Detach = struct { secret: SecretId, computer: ComputerId };
 pub const CheckpointCreate = struct { computer: ComputerId, label: ?Label };
 pub const Restore = struct { computer: ComputerId, checkpoint: CheckpointId };
-pub const Fork = struct { computer: ComputerId, checkpoint: CheckpointId, name: Name };
+pub const Fork = struct { computer: ComputerId, checkpoint: CheckpointId, name: ComputerName };
 pub const Diff = struct { computer: ComputerId, from: CheckpointId, to: CheckpointId, after: ?u32 };
 pub const CheckpointsQuery = struct { computer: ComputerId, after: ?CheckpointId };
 pub const SecretsQuery = struct { after: ?SecretId };
@@ -476,132 +523,146 @@ pub const ReceiptExport = struct {
     dest_path: ?Path,
 };
 
-pub const EngineCall = union(enum(u8)) { status: void = 1, snapshot: void = 2, follow: Follow = 3 };
-pub const ComputersCall = union(enum(u8)) {
+// A call is a mutating call or a read, and each has a type of its own: a `request` carries a
+// `MutationCall` and a `read` a `ReadCall`, so neither can hold the other once it is decoded.
+// Each keeps the number of its group and of its action, so the bytes of a call are the same
+// whichever of the two types wrote them, and bytes of the other kind are refused as an unknown
+// tag.
+
+pub const EngineRead = union(enum(u8)) { status: void = 1, snapshot: void = 2 };
+pub const ComputersMutation = union(enum(u8)) {
     setup: Setup = 1,
-    list: void = 2,
-    get: ComputerRef = 3,
     start: ComputerRef = 4,
     stop: ComputerRef = 5,
     pause: ComputerRef = 6,
     @"resume": ComputerRef = 7,
     drop: ComputerRef = 8,
-    ssh_info: ComputerRef = 9,
 };
-pub const NetworkCall = union(enum(u8)) {
-    set_mode: SetMode = 1,
-    allow_host: HostChange = 2,
-    revoke_host: HostChange = 3,
-    list_hosts: ComputerRef = 4,
-};
-pub const SecretsCall = union(enum(u8)) {
-    add: SecretAdd = 1,
-    list: SecretsQuery = 2,
-    attach: Attach = 3,
-    detach: Detach = 4,
-    delete: SecretRef = 5,
-};
-pub const CheckpointsCall = union(enum(u8)) {
-    create: CheckpointCreate = 1,
-    list: CheckpointsQuery = 2,
-    restore: Restore = 3,
-    fork: Fork = 4,
-    diff: Diff = 5,
-};
-pub const LinksCall = union(enum(u8)) { list_pending: LinksQuery = 1, approve: LinkRef = 2, deny: LinkRef = 3 };
-pub const PortsCall = union(enum(u8)) { list: ComputerFilter = 1, open: PortOpen = 2, close: PortRef = 3 };
-pub const RecordCall = union(enum(u8)) { query: RecordQuery = 1, head: ComputerRef = 2, verify: ComputerRef = 3 };
-pub const ReceiptsCall = union(enum(u8)) {
+pub const ComputersRead = union(enum(u8)) { list: void = 2, get: ComputerRef = 3, ssh_info: ComputerRef = 9 };
+pub const NetworkMutation = union(enum(u8)) { set_mode: SetMode = 1, allow_host: HostChange = 2, revoke_host: HostChange = 3 };
+pub const NetworkRead = union(enum(u8)) { list_hosts: ComputerRef = 4 };
+pub const SecretsMutation = union(enum(u8)) { add: SecretAdd = 1, attach: Attach = 3, detach: Detach = 4, delete: SecretRef = 5 };
+pub const SecretsRead = union(enum(u8)) { list: SecretsQuery = 2 };
+pub const CheckpointsMutation = union(enum(u8)) { create: CheckpointCreate = 1, restore: Restore = 3, fork: Fork = 4 };
+pub const CheckpointsRead = union(enum(u8)) { list: CheckpointsQuery = 2, diff: Diff = 5 };
+pub const LinksMutation = union(enum(u8)) { approve: LinkRef = 2, deny: LinkRef = 3 };
+pub const LinksRead = union(enum(u8)) { list_pending: LinksQuery = 1 };
+pub const PortsMutation = union(enum(u8)) { open: PortOpen = 2, close: PortRef = 3 };
+pub const PortsRead = union(enum(u8)) { list: ComputerFilter = 1 };
+pub const RecordRead = union(enum(u8)) { query: RecordQuery = 1, head: ComputerRef = 2, verify: ComputerRef = 3 };
+pub const ReceiptsRead = union(enum(u8)) {
     list: ReceiptsList = 1,
     get: ReceiptGet = 2,
     @"export": ReceiptExport = 3,
 };
 
-/// The body of a `request` or a `read`: the call, and the history its session belongs to. A
-/// session of another history is refused as `session_evicted`, so a session id of a rebuilt
-/// engine never stands for one of the history before.
+/// A call that changes the state: the only kind that is an input of the core.
+pub const MutationCall = union(enum(u8)) {
+    computers: ComputersMutation = 2,
+    network: NetworkMutation = 3,
+    secrets: SecretsMutation = 4,
+    checkpoints: CheckpointsMutation = 5,
+    links: LinksMutation = 6,
+    ports: PortsMutation = 7,
+};
+
+/// A call answered from the state as of the last flushed input, which it never changes.
+pub const ReadCall = union(enum(u8)) {
+    engine: EngineRead = 1,
+    computers: ComputersRead = 2,
+    network: NetworkRead = 3,
+    secrets: SecretsRead = 4,
+    checkpoints: CheckpointsRead = 5,
+    links: LinksRead = 6,
+    ports: PortsRead = 7,
+    record: RecordRead = 8,
+    receipts: ReceiptsRead = 9,
+};
+
+/// The body of a `request`: the mutating call, and the history its session belongs to. A session
+/// of another history is refused as `session_evicted`, so a session id of a rebuilt engine never
+/// stands for one of the history before.
 pub const Request = struct {
     history: HistoryId,
-    call: Call,
+    call: MutationCall,
 };
 
-pub const Call = union(Group) {
-    engine: EngineCall,
-    computers: ComputersCall,
-    network: NetworkCall,
-    secrets: SecretsCall,
-    checkpoints: CheckpointsCall,
-    links: LinksCall,
-    ports: PortsCall,
-    record: RecordCall,
-    receipts: ReceiptsCall,
+/// The body of a `read`: the read, and the history the caller believes the engine is in.
+pub const Read = struct {
+    history: HistoryId,
+    call: ReadCall,
 };
 
-/// How a call is carried: a read is answered from the state as of the last flushed input, a
-/// stream follows events, and only a mutating call is an input of the core.
-pub const CallKind = enum(u8) { read = 1, stream = 2, mutating = 3 };
+comptime {
+    // Both halves of a group carry the group's number, and no action's number or name is in
+    // both: bytes written as one half never read as the other.
+    for (.{ MutationCall, ReadCall }) |Half| {
+        const half = @typeInfo(Half).@"union";
+        for (half.field_names) |group| {
+            if (@backingInt(@field(half.tag_type.?, group)) != @backingInt(@field(Group, group))) {
+                @compileError("a group's number differs from `Group`: " ++ group);
+            }
+        }
+    }
+    const reads = @typeInfo(ReadCall).@"union";
+    const mutations = @typeInfo(MutationCall).@"union";
+    for (mutations.field_names, mutations.field_types) |group, Mutations| {
+        const Reads = reads.field_types[std.mem.indexOfScalar(u8, &groupNumbers(ReadCall), @backingInt(@field(Group, group))).?];
+        const m = @typeInfo(Mutations).@"union";
+        const r = @typeInfo(Reads).@"union";
+        for (m.field_names) |action| {
+            for (r.field_names) |read| {
+                if (std.mem.eql(u8, action, read) or @backingInt(@field(m.tag_type.?, action)) == @backingInt(@field(r.tag_type.?, read))) {
+                    @compileError("an action is both a mutating call and a read: " ++ group ++ "." ++ action);
+                }
+            }
+        }
+    }
+}
 
-pub fn callKind(call: *const Call) CallKind {
-    return switch (call.*) {
-        .engine => |c| switch (c) {
-            .status, .snapshot => .read,
-            .follow => .stream,
-        },
-        .computers => |c| switch (c) {
-            .list, .get, .ssh_info => .read,
-            .setup, .start, .stop, .pause, .@"resume", .drop => .mutating,
-        },
-        .network => |c| switch (c) {
-            .list_hosts => .read,
-            .set_mode, .allow_host, .revoke_host => .mutating,
-        },
-        .secrets => |c| switch (c) {
-            .list => .read,
-            .add, .attach, .detach, .delete => .mutating,
-        },
-        .checkpoints => |c| switch (c) {
-            .list, .diff => .read,
-            .create, .restore, .fork => .mutating,
-        },
-        .links => |c| switch (c) {
-            .list_pending => .read,
-            .approve, .deny => .mutating,
-        },
-        .ports => |c| switch (c) {
-            .list => .read,
-            .open, .close => .mutating,
-        },
-        .record => |c| switch (c) {
-            .query => .stream,
-            .head, .verify => .read,
-        },
-        .receipts => |c| switch (c) {
-            .list, .get, .@"export" => .read,
-        },
-    };
+/// The group numbers of a half of the calls, in the order of its fields.
+fn groupNumbers(comptime Half: type) [@typeInfo(Half).@"union".field_names.len]u8 {
+    const u = @typeInfo(Half).@"union";
+    var out: [u.field_names.len]u8 = undefined;
+    for (u.field_names, 0..) |name, i| out[i] = @backingInt(@field(u.tag_type.?, name));
+    return out;
 }
 
 // ---------------------------------------------------------------------------------------------
 // Replies, events and other message bodies
 // ---------------------------------------------------------------------------------------------
 
-/// What an accepted mutating call returns. Each call fills the fields it names in `mvp-api`.
-pub const Accepted = struct {
-    op: ?OperationId = null,
-    computer: ?ComputerId = null,
-    secret: ?SecretId = null,
-    checkpoint: ?CheckpointId = null,
-    link: ?LinkId = null,
-    port: ?PortId = null,
-    host_port: ?u16 = null,
-    /// `secrets.add`: the secret as the engine holds it.
-    secret_name: ?SecretName = null,
-    allowed_hosts: ?SecretHosts = null,
-    /// `secrets.attach`: what the computer sees in place of the secret.
-    placeholder: ?Placeholder = null,
-};
+pub const ComputerAccepted = struct { op: OperationId, computer: ComputerId };
+pub const SecretAccepted = struct { secret: SecretId, name: SecretName, allowed_hosts: SecretHosts };
+pub const AttachmentAccepted = struct { op: OperationId, secret: SecretId, computer: ComputerId, placeholder: Placeholder };
+pub const CheckpointAccepted = struct { op: OperationId, checkpoint: CheckpointId };
+pub const LinkAccepted = struct { op: OperationId, link: LinkId };
+pub const LinkCallbackAccepted = struct { op: OperationId, link: LinkId, port: PortId, host_port: u16 };
+pub const PortAccepted = struct { op: OperationId, port: PortId, host_port: u16 };
 
-pub const Placeholder = Text(40);
+/// What an accepted mutating call returns: what its call names in `mvp-api`, and nothing else.
+pub const Accepted = union(enum(u8)) {
+    /// The state already is what the call asks for: nothing was started.
+    unchanged: void = 1,
+    /// An operation was started, and nothing else is new.
+    op: OperationId = 2,
+    /// `computers.setup` and `checkpoints.fork`: the new computer.
+    computer: ComputerAccepted = 3,
+    /// `secrets.add`: the secret as the engine holds it.
+    secret: SecretAccepted = 4,
+    /// `secrets.attach`: what the computer sees in place of the secret.
+    attachment: AttachmentAccepted = 5,
+    /// `checkpoints.create`: the checkpoint being made.
+    checkpoint: CheckpointAccepted = 6,
+    /// `links.approve` of a link with no callback.
+    link: LinkAccepted = 7,
+    /// `links.approve` of a link with a callback: the port on your Mac that takes it.
+    link_callback: LinkCallbackAccepted = 8,
+    /// `links.deny`.
+    link_denied: LinkId = 9,
+    /// `ports.open`.
+    port: PortAccepted = 10,
+};
 
 pub const Reply = union(enum(u8)) {
     accepted: Accepted = 1,
@@ -637,24 +698,21 @@ pub fn secretValueDigest(key: *const [32]u8, value: []const u8) [32]u8 {
 pub const SealedSecretAdd = struct { name: SecretName, allowed_hosts: SecretHosts, value_digest: [32]u8 };
 /// Its `add` has a tag of its own, so a body that was never sealed is refused, never read as
 /// one that was.
-pub const SealedSecretsCall = union(enum(u8)) {
+pub const SealedSecretsMutation = union(enum(u8)) {
     add: SealedSecretAdd = 6,
-    list: SecretsQuery = 2,
     attach: Attach = 3,
     detach: Detach = 4,
     delete: SecretRef = 5,
 };
-/// A call as the core receives it: the same as `Call`, but a secret's value never in it.
-pub const SealedCall = union(Group) {
-    engine: EngineCall,
-    computers: ComputersCall,
-    network: NetworkCall,
-    secrets: SealedSecretsCall,
-    checkpoints: CheckpointsCall,
-    links: LinksCall,
-    ports: PortsCall,
-    record: RecordCall,
-    receipts: ReceiptsCall,
+/// A mutating call as the core receives it: the same as `MutationCall`, but a secret's value
+/// never in it.
+pub const SealedCall = union(enum(u8)) {
+    computers: ComputersMutation = 2,
+    network: NetworkMutation = 3,
+    secrets: SealedSecretsMutation = 4,
+    checkpoints: CheckpointsMutation = 5,
+    links: LinksMutation = 6,
+    ports: PortsMutation = 7,
 };
 pub const SealedRequest = struct { history: HistoryId, call: SealedCall };
 
@@ -678,7 +736,6 @@ pub fn seal(key: *const [32]u8, header: Header, body_in: []const u8, out: []u8, 
     try decodeAll(Request, body_in, scratch);
     var value: ?[]const u8 = null;
     const call: SealedCall = switch (scratch.call) {
-        .engine => |c| .{ .engine = c },
         .computers => |c| .{ .computers = c },
         .network => |c| .{ .network = c },
         .secrets => |*c| .{
@@ -688,7 +745,6 @@ pub fn seal(key: *const [32]u8, header: Header, body_in: []const u8, out: []u8, 
                     value = body_in[body_in.len - a.value.len ..];
                     break :blk .{ .add = .{ .name = a.name, .allowed_hosts = a.allowed_hosts, .value_digest = secretValueDigest(key, a.value.slice()) } };
                 },
-                .list => |q| .{ .list = q },
                 .attach => |q| .{ .attach = q },
                 .detach => |q| .{ .detach = q },
                 .delete => |q| .{ .delete = q },
@@ -697,8 +753,6 @@ pub fn seal(key: *const [32]u8, header: Header, body_in: []const u8, out: []u8, 
         .checkpoints => |c| .{ .checkpoints = c },
         .links => |c| .{ .links = c },
         .ports => |c| .{ .ports = c },
-        .record => |c| .{ .record = c },
-        .receipts => |c| .{ .receipts = c },
     };
     const sealed: SealedRequest = .{ .history = scratch.history, .call = call };
     return .{ .body = try encodeToBuffer(SealedRequest, &sealed, out), .secret_value = value };
@@ -708,7 +762,7 @@ pub const CallRefused = struct { session: SessionId, number: u64, code: ErrorCod
 /// A new computer starts with no allowed host.
 pub const ComputerAdded = struct {
     computer: ComputerId,
-    name: Name,
+    name: ComputerName,
     role: Role,
     state: ComputerState,
     network_mode: NetworkMode,
@@ -716,7 +770,10 @@ pub const ComputerAdded = struct {
     op: ?OperationId,
 };
 pub const ComputerStateChanged = struct { computer: ComputerId, state: ComputerState };
-pub const ComputerCheckpoint = struct { computer: ComputerId, checkpoint: CheckpointId };
+/// A computer is now at `checkpoint`: one just taken of it, or one it went back to. `parent` is
+/// the checkpoint it was at before, null when it was at none: of a checkpoint just taken, the
+/// checkpoint it descends from.
+pub const ComputerCheckpoint = struct { computer: ComputerId, checkpoint: CheckpointId, parent: ?CheckpointId };
 pub const SecretAdded = struct { secret: SecretId, name: SecretName };
 pub const SecretHost = struct { secret: SecretId, host: Host };
 pub const LinkResolved = struct { link: LinkId, outcome: LinkOutcome };
@@ -783,21 +840,21 @@ pub const EngineStatus = struct {
 /// A computer without its hosts, which `network.list_hosts` gives.
 pub const ComputerSummary = struct {
     id: ComputerId,
-    name: Name,
+    name: ComputerName,
     role: Role,
     state: ComputerState,
     network_mode: NetworkMode,
-    ssh_alias: Text(64),
+    ssh_alias: SshAlias,
     last_checkpoint: ?CheckpointId,
     parent_checkpoint: ?CheckpointId,
     op: ?OperationId,
 };
 pub const ComputerList = struct { rows: List(ComputerSummary, 32) };
 pub const SshInfo = struct {
-    ssh_alias: Text(64),
-    user: Text(32),
+    ssh_alias: SshAlias,
+    user: SshUser,
     config_installed: bool,
-    ssh_command: Text(256),
+    ssh_command: SshCommand,
 };
 pub const HostLists = struct {
     allowed: List(Host, 64),
@@ -829,7 +886,7 @@ pub const PortList = struct { rows: List(PortRow, 128) };
 pub const RecordHead = struct { seq: u64, hash: [32]u8, time_ns: i64 };
 pub const RecordVerify = struct { ok: bool, checked_lines: u64, first_bad_seq: ?u64 };
 /// A page of record lines, as JSONL text with `"v":1` on each line.
-pub const RecordLines = struct { lines: Text(60000), next_seq: ?u64 };
+pub const RecordLines = struct { lines: RecordText, next_seq: ?u64 };
 pub const ReceiptSummary = struct {
     id: ReceiptId,
     computer: ComputerId,
@@ -837,18 +894,18 @@ pub const ReceiptSummary = struct {
     to: ?CheckpointId,
     started_ns: i64,
     ended_ns: i64,
-    title: Text(128),
+    title: ReceiptTitle,
 };
 pub const ReceiptList = struct { rows: List(ReceiptSummary, 128), next: ?ReceiptId };
 pub const FactKind = enum(u8) { model_call = 1, tool_call = 2, file_change = 3, host_reached = 4, gap = 5 };
-pub const Fact = struct { kind: FactKind, text: Text(512) };
+pub const Fact = struct { kind: FactKind, text: FactText };
 /// A receipt: the facts Silo saw, kept apart from the agent's own summary, which is unverified.
 pub const Receipt = struct {
     summary: ReceiptSummary,
     facts: List(Fact, 64),
-    unverified_summary: ?Text(8192),
+    unverified_summary: ?AgentSummary,
 };
-pub const Chunk = struct { index: u16, count: u16, bytes: Text(60000) };
+pub const Chunk = struct { index: u16, count: u16, bytes: ChunkBytes };
 pub const ExportResult = union(enum(u8)) { text: Chunk = 1, written: Path = 2 };
 
 /// The answer to each read, named by its group and action.
@@ -885,7 +942,7 @@ pub const StateChunk = struct {
     event_seq: EventSeq,
     index: u16,
     count: u16,
-    bytes: Text(60000),
+    bytes: ChunkBytes,
 };
 pub const ErrorMsg = struct { code: ErrorCode };
 
@@ -896,7 +953,8 @@ pub fn Body(comptime kind: Kind) type {
         .welcome => Welcome,
         .register => void,
         .registered => Registered,
-        .request, .read => Request,
+        .request => Request,
+        .read => Read,
         .reply => ReplyBody,
         .state => StateChunk,
         .follow => Follow,
@@ -1161,42 +1219,81 @@ test "CRC-32C is the Castagnoli checksum" {
 }
 
 test "a call round-trips and unknown tags and trailing bytes are refused" {
-    const call: Call = .{ .network = .{ .allow_host = .{
+    const call: MutationCall = .{ .network = .{ .allow_host = .{
         .computer = ids.make(ComputerId, 3),
         .host = try Host.init("api.example.com"),
     } } };
     var buf: [512]u8 = undefined;
-    const bytes = try encodeToBuffer(Call, &call, &buf);
-    var back: Call = undefined;
-    try decodeAll(Call, bytes, &back);
-    try testing.expectEqualSlices(u8, bytes, try encodeToBuffer(Call, &back, buf[256..]));
+    const bytes = try encodeToBuffer(MutationCall, &call, &buf);
+    var back: MutationCall = undefined;
+    try decodeAll(MutationCall, bytes, &back);
+    try testing.expectEqualSlices(u8, bytes, try encodeToBuffer(MutationCall, &back, buf[256..]));
 
     var longer: [513]u8 = undefined;
     @memcpy(longer[0..bytes.len], bytes);
     longer[bytes.len] = 0;
-    try testing.expectError(error.TrailingBytes, decodeAll(Call, longer[0 .. bytes.len + 1], &back));
+    try testing.expectError(error.TrailingBytes, decodeAll(MutationCall, longer[0 .. bytes.len + 1], &back));
 
     var bad_group = buf;
     bad_group[0] = 42;
-    try testing.expectError(error.InvalidTag, decodeAll(Call, bad_group[0..bytes.len], &back));
+    try testing.expectError(error.InvalidTag, decodeAll(MutationCall, bad_group[0..bytes.len], &back));
 
-    try testing.expectError(error.Truncated, decodeAll(Call, bytes[0 .. bytes.len - 1], &back));
+    try testing.expectError(error.Truncated, decodeAll(MutationCall, bytes[0 .. bytes.len - 1], &back));
 }
 
 test "text longer than its bound is refused when read" {
     var buf: [8]u8 = undefined;
     std.mem.writeInt(u16, buf[0..2], 3, .little);
     @memcpy(buf[2..5], "abc");
-    var t: Text(2) = undefined;
-    try testing.expectError(error.TooLong, decodeAll(Text(2), buf[0..5], &t));
-    try testing.expectError(error.TooLong, Text(2).init("abc"));
+    var t: Text(2, .label) = undefined;
+    try testing.expectError(error.TooLong, decodeAll(Text(2, .label), buf[0..5], &t));
+    try testing.expectError(error.TooLong, Text(2, .label).init("abc"));
 }
 
-test "every call has a kind" {
-    const read: Call = .{ .computers = .list };
-    try testing.expectEqual(CallKind.read, callKind(&read));
-    const stream: Call = .{ .engine = .{ .follow = .{ .history = ids.make(HistoryId, 1), .after = ids.make(EventSeq, 0) } } };
-    try testing.expectEqual(CallKind.stream, callKind(&stream));
-    const mutating: Call = .{ .ports = .{ .close = .{ .port = ids.make(PortId, 1) } } };
-    try testing.expectEqual(CallKind.mutating, callKind(&mutating));
+test "texts of the same bound and different kinds are different types" {
+    comptime {
+        for ([_]type{ SecretName, EnvVar, Label }) |A| {
+            for ([_]type{ SecretName, EnvVar, Label }) |B| {
+                if ((A == B) != (A.text_kind == B.text_kind)) @compileError("two kinds of text share a type");
+            }
+        }
+        if (Url == Path or RecordText == ChunkBytes) @compileError("two kinds of text share a type");
+    }
+    // The bytes on the wire do not carry the kind: only the type does.
+    const name = try SecretName.init("TOKEN");
+    const env_var = try EnvVar.init("TOKEN");
+    var a: [16]u8 = undefined;
+    var b: [16]u8 = undefined;
+    try testing.expectEqualSlices(u8, try encodeToBuffer(SecretName, &name, &a), try encodeToBuffer(EnvVar, &env_var, &b));
+}
+
+test "a read never decodes as a mutating call, nor a mutating call as a read" {
+    var buf: [512]u8 = undefined;
+    // A read keeps the bytes protocol v1 gives it: its group, then its action.
+    const list: ReadCall = .{ .computers = .list };
+    const list_bytes = try encodeToBuffer(ReadCall, &list, &buf);
+    try testing.expectEqualSlices(u8, &.{ @backingInt(Group.computers), 2 }, list_bytes);
+    var mutation: MutationCall = undefined;
+    try testing.expectError(error.InvalidTag, decodeAll(MutationCall, list_bytes, &mutation));
+
+    const close: MutationCall = .{ .ports = .{ .close = .{ .port = ids.make(PortId, 1) } } };
+    const close_bytes = try encodeToBuffer(MutationCall, &close, &buf);
+    try testing.expectEqualSlices(u8, &.{ @backingInt(Group.ports), 3 }, close_bytes[0..2]);
+    var read: ReadCall = undefined;
+    try testing.expectError(error.InvalidTag, decodeAll(ReadCall, close_bytes, &read));
+
+    // A group with no mutating call, and the stream that has a message of its own, are no call.
+    try testing.expectError(error.InvalidTag, decodeAll(MutationCall, &.{ @backingInt(Group.record), 2 }, &mutation));
+    try testing.expectError(error.InvalidTag, decodeAll(ReadCall, &.{ @backingInt(Group.engine), 3 }, &read));
+}
+
+test "an accepted reply holds what its call names and nothing else" {
+    var buf: [512]u8 = undefined;
+    const started: Reply = .{ .accepted = .{ .op = ids.make(OperationId, 7) } };
+    const bytes = try encodeToBuffer(Reply, &started, &buf);
+    // The reply's case, the shape of what was accepted, then the operation.
+    try testing.expectEqual(@as(usize, 1 + 1 + 8), bytes.len);
+    var back: Reply = undefined;
+    try decodeAll(Reply, bytes, &back);
+    try testing.expectEqual(ids.make(OperationId, 7), back.accepted.op);
 }

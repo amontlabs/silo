@@ -87,7 +87,6 @@ pub const Input = struct {
     body: Body,
 };
 
-/// A message as it arrived on the engine's socket.
 /// A message as it arrived on the engine's socket, once the transport checked its frame and
 /// sealed its body with `api.seal`: a secret's value never reaches the core, only its digest.
 pub const Frame = struct {
@@ -153,7 +152,7 @@ fn fromFrame(frame: *const Frame) ValidationError!Body {
             api.decodeAll(api.SealedRequest, frame.sealed, &wire) catch |err| switch (err) {
                 error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return error.InvalidInput,
             };
-            const call = try mutation(&wire.call);
+            const call = mutation(&wire.call);
             return .{ .request = .{
                 .origin = frame.origin,
                 .history = wire.history,
@@ -167,12 +166,10 @@ fn fromFrame(frame: *const Frame) ValidationError!Body {
     }
 }
 
-/// The core's form of a mutating call. A read or a stream is not an input.
-fn mutation(wire: *const api.SealedCall) ValidationError!Call {
+/// The core's form of a mutating call. A request holds nothing else: a read does not decode as
+/// one (`api.MutationCall`).
+fn mutation(wire: *const api.SealedCall) Call {
     return switch (wire.*) {
-        .engine => |c| switch (c) {
-            .status, .snapshot, .follow => error.InvalidInput,
-        },
         .computers => |c| switch (c) {
             .setup => |a| .{ .computers_setup = a },
             .start => |a| .{ .computers_start = a },
@@ -180,13 +177,11 @@ fn mutation(wire: *const api.SealedCall) ValidationError!Call {
             .pause => |a| .{ .computers_pause = a },
             .@"resume" => |a| .{ .computers_resume = a },
             .drop => |a| .{ .computers_drop = a },
-            .list, .get, .ssh_info => error.InvalidInput,
         },
         .network => |c| switch (c) {
             .set_mode => |a| .{ .network_set_mode = a },
             .allow_host => |a| .{ .network_allow_host = a },
             .revoke_host => |a| .{ .network_revoke_host = a },
-            .list_hosts => error.InvalidInput,
         },
         .secrets => |c| switch (c) {
             .add => |*a| .{ .secrets_add = .{
@@ -197,29 +192,19 @@ fn mutation(wire: *const api.SealedCall) ValidationError!Call {
             .attach => |a| .{ .secrets_attach = a },
             .detach => |a| .{ .secrets_detach = a },
             .delete => |a| .{ .secrets_delete = a },
-            .list => error.InvalidInput,
         },
         .checkpoints => |c| switch (c) {
             .create => |a| .{ .checkpoints_create = a },
             .restore => |a| .{ .checkpoints_restore = a },
             .fork => |a| .{ .checkpoints_fork = a },
-            .list, .diff => error.InvalidInput,
         },
         .links => |c| switch (c) {
             .approve => |a| .{ .links_approve = a },
             .deny => |a| .{ .links_deny = a },
-            .list_pending => error.InvalidInput,
         },
         .ports => |c| switch (c) {
             .open => |a| .{ .ports_open = a },
             .close => |a| .{ .ports_close = a },
-            .list => error.InvalidInput,
-        },
-        .record => |c| switch (c) {
-            .query, .head, .verify => error.InvalidInput,
-        },
-        .receipts => |c| switch (c) {
-            .list, .get, .@"export" => error.InvalidInput,
         },
     };
 }
@@ -298,7 +283,7 @@ fn checkName(name: []const u8) ValidationError!void {
 
 /// A computer's name: 1 to 32 bytes of lowercase letters, digits and `-`, starting with a letter.
 pub fn validComputerName(name: []const u8) bool {
-    if (name.len == 0 or name.len > api.Name.capacity) return false;
+    if (name.len == 0 or name.len > api.ComputerName.capacity) return false;
     if (!std.ascii.isLower(name[0])) return false;
     for (name) |c| {
         if (!(std.ascii.isLower(c) or std.ascii.isDigit(c) or c == '-')) return false;

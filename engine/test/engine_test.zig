@@ -84,7 +84,7 @@ fn stateDigest(e: *const loop.Engine) [32]u8 {
 
 /// A few calls that each change the state, waited on until their effects are done.
 fn someCalls(cl: *client_mod.Client, data: []const u8, hosts: []const []const u8) !api.ComputerId {
-    const main = (try accepted(try cl.call(&.{ .computers = .{ .setup = .{ .name = try api.Name.init("main"), .network_mode = .limited } } }))).computer.?;
+    const main = (try accepted(try cl.call(&.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } }))).computer.computer;
     try support.waitIdle(data);
     for (hosts) |host| {
         _ = try accepted(try cl.call(&.{ .network = .{ .allow_host = .{ .computer = main, .host = try api.Host.init(host) } } }));
@@ -248,7 +248,7 @@ const RawPeer = struct {
     }
 };
 
-fn timeCall(cl: *client_mod.Client, call: *const api.Call) !u64 {
+fn timeCall(cl: *client_mod.Client, call: *const api.MutationCall) !u64 {
     const t0 = sys.awakeNs();
     _ = try cl.call(call);
     return sys.awakeNs() - t0;
@@ -290,7 +290,7 @@ test "a stalled peer, a follower that does not read and idle peers never hold up
     var i: usize = 0;
     while (i < 80) : (i += 1) {
         const host = if (i % 2 == 0) "pypi.org" else "crates.io";
-        const call: api.Call = if (i % 4 < 2)
+        const call: api.MutationCall = if (i % 4 < 2)
             .{ .network = .{ .allow_host = .{ .computer = main, .host = try api.Host.init(host) } } }
         else
             .{ .network = .{ .revoke_host = .{ .computer = main, .host = try api.Host.init(host) } } };
@@ -380,19 +380,19 @@ test "a secrets.add sent again after the engine stopped mid-call is the same cal
     // reply, not `content_differs`, and holds the value again.
     const added = try accepted(try pending.reply);
     try testing.expectEqual(@as(u16, 1), r.engine.state().secrets.len);
-    try testing.expect(r.engine.vault.has(added.secret.?));
-    _ = try accepted(try cl.call(&.{ .secrets = .{ .attach = .{ .secret = added.secret.?, .computer = main, .env_var = try api.EnvVar.init("GITHUB_TOKEN") } } }));
+    try testing.expect(r.engine.vault.has(added.secret.secret));
+    _ = try accepted(try cl.call(&.{ .secrets = .{ .attach = .{ .secret = added.secret.secret, .computer = main, .env_var = try api.EnvVar.init("GITHUB_TOKEN") } } }));
     try support.waitIdle(tmp.path());
     try testing.expectEqual(@as(u16, 1), r.engine.state().attachments.len);
 
     // After a restart the engine holds no value until the secret is added again: attaching it
     // fails by name, and nothing is attached.
-    _ = try accepted(try cl.call(&.{ .secrets = .{ .detach = .{ .secret = added.secret.?, .computer = main } } }));
+    _ = try accepted(try cl.call(&.{ .secrets = .{ .detach = .{ .secret = added.secret.secret, .computer = main } } }));
     try support.waitIdle(tmp.path());
     try r.stop(gpa);
     r = try support.Running.start(gpa, opts);
-    try testing.expect(!r.engine.vault.has(added.secret.?));
-    _ = try accepted(try cl.call(&.{ .secrets = .{ .attach = .{ .secret = added.secret.?, .computer = main, .env_var = try api.EnvVar.init("GITHUB_TOKEN") } } }));
+    try testing.expect(!r.engine.vault.has(added.secret.secret));
+    _ = try accepted(try cl.call(&.{ .secrets = .{ .attach = .{ .secret = added.secret.secret, .computer = main, .env_var = try api.EnvVar.init("GITHUB_TOKEN") } } }));
     try support.waitIdle(tmp.path());
     try testing.expectEqual(@as(u16, 0), r.engine.state().attachments.len);
 }
@@ -443,21 +443,24 @@ const World = struct {
         }
         const snap = try w.snapshot();
         defer gpa.destroy(snap);
+        try snap.check();
         const want = core.projection.digest(snap);
         for (w.followers) |f| {
             tries = 0;
-            while (@backingInt(f.projection.seq) != @backingInt(snap.seq) or f.projection.history != snap.history) : (tries += 1) {
+            while (@backingInt(f.view().seq) != @backingInt(snap.seq) or f.view().history != snap.history) : (tries += 1) {
                 if (tries > 400) return error.Timeout;
                 switch (try f.poll(20)) {
                     .none, .events, .resynced => {},
                 }
                 // A follower never runs ahead of the engine.
-                try testing.expect(@backingInt(f.projection.seq) <= @backingInt(snap.seq) or f.projection.history != snap.history);
+                try testing.expect(@backingInt(f.view().seq) <= @backingInt(snap.seq) or f.view().history != snap.history);
+                // Whatever it shows holds together.
+                try f.view().check();
             }
-            if (!std.mem.eql(u8, &want, &core.projection.digest(f.projection))) {
+            if (!std.mem.eql(u8, &want, &core.projection.digest(f.view()))) {
                 const sj = try io.json.alloc(gpa, client_mod.Projection, snap);
                 defer gpa.free(sj);
-                const fj = try io.json.alloc(gpa, client_mod.Projection, f.projection);
+                const fj = try io.json.alloc(gpa, client_mod.Projection, f.view());
                 defer gpa.free(fj);
                 if (sys.getenv("SILO_DUMP")) |d| {
                     var b1: sys.PathBuf = undefined;
@@ -479,9 +482,9 @@ const World = struct {
         const snap = try w.snapshot();
         defer gpa.destroy(snap);
         const computer = w.anyComputer(snap);
-        var call: api.Call = undefined;
-        switch (w.pick(u8, 14)) {
-            0 => call = .{ .computers = .{ .setup = .{ .name = try api.Name.init("main"), .network_mode = .limited } } },
+        var call: api.MutationCall = undefined;
+        switch (w.pick(u8, 16)) {
+            0 => call = .{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } },
             1 => call = .{ .network = .{ .allow_host = .{ .computer = computer, .host = try api.Host.init(hosts_pool[w.pick(usize, hosts_pool.len)]) } } },
             2 => call = .{ .network = .{ .revoke_host = .{ .computer = computer, .host = try api.Host.init(hosts_pool[w.pick(usize, hosts_pool.len)]) } } },
             3 => call = .{ .network = .{ .set_mode = .{ .computer = computer, .mode = std.enums.values(api.NetworkMode)[w.pick(usize, 3)] } } },
@@ -510,15 +513,17 @@ const World = struct {
                 call = .{ .checkpoints = .{ .fork = .{
                     .computer = computer,
                     .checkpoint = @fromBackingInt(1 + w.pick(u64, 3)),
-                    .name = try api.Name.init(try std.fmt.bufPrint(&name_buf, "fork-{d}", .{w.pick(u8, 4)})),
+                    .name = try api.ComputerName.init(try std.fmt.bufPrint(&name_buf, "fork-{d}", .{w.pick(u8, 4)})),
                 } } };
             },
-            9 => call = switch (w.pick(u8, 4)) {
+            9, 13 => call = switch (w.pick(u8, 5)) {
                 0 => .{ .computers = .{ .start = .{ .computer = computer } } },
                 1 => .{ .computers = .{ .stop = .{ .computer = computer } } },
                 2 => .{ .computers = .{ .pause = .{ .computer = computer } } },
+                3 => .{ .computers = .{ .@"resume" = .{ .computer = computer } } },
                 else => .{ .computers = .{ .drop = .{ .computer = computer } } },
             },
+            14 => call = .{ .checkpoints = .{ .restore = .{ .computer = computer, .checkpoint = @fromBackingInt(1 + w.pick(u64, 3)) } } },
             10 => call = .{ .ports = .{ .open = .{ .computer = computer, .guest_port = 3000 + w.pick(u16, 3), .kind = .oneshot_callback } } },
             11 => {
                 const port: api.PortId = if (snap.ports.len == 0) @fromBackingInt(1) else snap.ports.items[0].id;
@@ -562,11 +567,13 @@ const World = struct {
 /// No tick of the clock during the test: every input is one the test made.
 const no_clock = 3_600_000;
 
-test "random calls, driver results and restarts: followers hold only states the engine had" {
+test "random calls, driver results that fail and restarts: followers hold only states the engine had" {
     var tmp = try support.TmpDir.make("eng-random");
     defer tmp.remove();
-    var mock: drivers.MockDriver = .{};
     const seed = testing.random_seed;
+    // One effect in four fails, as a driver's may, and a checkpoint the driver never made is
+    // never restored or forked.
+    var mock: drivers.MockDriver = .{ .faults = .init(seed, 25) };
     var prng: std.Random.DefaultPrng = .init(seed);
     var w: World = .{
         .rng = prng.random(),
@@ -586,5 +593,198 @@ test "random calls, driver results and restarts: followers hold only states the 
     errdefer std.debug.print("seed {d}\n", .{seed});
 
     var i: usize = 0;
-    while (i < 60) : (i += 1) try w.step();
+    while (i < 120) : (i += 1) try w.step();
+    // A history where no effect failed, or none was done, checked neither.
+    mock.mutex.lock();
+    defer mock.mutex.unlock();
+    try testing.expect(mock.failed > 0);
+    try testing.expect(mock.issued > mock.failed);
+}
+
+// ---------------------------------------------------------------------------------------------
+// A follower against an engine that sends what the real one never does
+// ---------------------------------------------------------------------------------------------
+
+const fake_history: api.HistoryId = @fromBackingInt(0xfa4e);
+
+fn secretAddedAt(seq: u64, ends: bool) !api.EventRecord {
+    return .{
+        .seq = @fromBackingInt(seq),
+        .ends_input = ends,
+        .event = .{ .secret_added = .{ .secret = @fromBackingInt(seq), .name = try api.SecretName.init("s") } },
+    };
+}
+
+test "a follower that is sent an input it cannot apply keeps its last whole state, then starts again" {
+    var tmp = try support.TmpDir.make("eng-wedge");
+    defer tmp.remove();
+    // An input of two events whose second names a secret the follower never saw.
+    const broken = [_]api.EventRecord{
+        try secretAddedAt(1, false),
+        .{ .seq = @fromBackingInt(2), .ends_input = true, .event = .{ .secret_host = .{ .secret = @fromBackingInt(9), .host = try api.Host.init("pypi.org") } } },
+    };
+    const fake = try support.FakeEngine.start(gpa, tmp.path(), fake_history, &.{ &broken, &.{} });
+    defer fake.stop();
+    const f = try client_mod.Follower.open(gpa, tmp.path(), .{ .retries = 0 });
+    defer f.close();
+    const before = core.projection.digest(f.view());
+
+    try testing.expectError(error.ProtocolViolation, f.poll(2000));
+    const half = !std.mem.eql(u8, &before, &core.projection.digest(f.view()));
+    if (half) std.debug.print("after the input that failed, the follower shows event {d} and {d} secrets: a state the engine never had\n", .{ @backingInt(f.view().seq), f.view().secrets.len });
+    // Its next poll takes the whole state again.
+    const next = f.poll(2000) catch |err| {
+        std.debug.print("the follower never starts again: {s}\n", .{@errorName(err)});
+        return error.TestUnexpectedResult;
+    };
+    switch (next) {
+        .resynced => {},
+        .none, .events => {
+            std.debug.print("the follower does not start again from the whole state: its next poll says {s}\n", .{@tagName(next)});
+            return error.TestUnexpectedResult;
+        },
+    }
+    try testing.expect(!half);
+    try testing.expectEqualSlices(u8, &before, &core.projection.digest(f.view()));
+    // It asked to follow again, from the whole state it took.
+    try support.waitFor(2000, fake, support.FakeEngine.followedTwice);
+}
+
+test "a follower holds at most one input's events before it applies them" {
+    var tmp = try support.TmpDir.make("eng-flood");
+    defer tmp.remove();
+    // More events than any input puts out, and none ends the input.
+    var flood: [core.limits.events_per_input_max + 1]api.EventRecord = undefined;
+    for (&flood, 1..) |*r, seq| r.* = try secretAddedAt(seq, false);
+    const fake = try support.FakeEngine.start(gpa, tmp.path(), fake_history, &.{ &flood, &.{} });
+    defer fake.stop();
+    const f = try client_mod.Follower.open(gpa, tmp.path(), .{ .retries = 0 });
+    defer f.close();
+    const got = f.poll(2000) catch |err| switch (err) {
+        error.ProtocolViolation => {
+            // It kept nothing of the input, and starts again from the whole state.
+            try testing.expectEqual(@as(u64, 0), @backingInt(f.view().seq));
+            try testing.expectEqual(client_mod.Update.resynced, try f.poll(2000));
+            return;
+        },
+        else => return err,
+    };
+    std.debug.print("the follower took {d} events of one input that never ends, and said {s}\n", .{ flood.len, @tagName(got) });
+    return error.TestUnexpectedResult;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Checkpoints, the vault and the loop's wait
+// ---------------------------------------------------------------------------------------------
+
+fn checkpointRows(cl: *client_mod.Client, computer: api.ComputerId) !*api.ReadReply {
+    const r = try cl.readReply(&.{ .checkpoints = .{ .list = .{ .computer = computer, .after = null } } });
+    switch (r.*) {
+        .checkpoints_list => return r,
+        else => {
+            gpa.destroy(r);
+            return error.TestUnexpectedResult;
+        },
+    }
+}
+
+fn parentOf(rows: *const api.ReadReply, checkpoint: api.CheckpointId) !?api.CheckpointId {
+    for (rows.checkpoints_list.rows.constSlice()) |*row| {
+        if (row.id == checkpoint) return row.parent;
+    }
+    return error.TestUnexpectedResult;
+}
+
+test "a checkpoint's parent is the checkpoint its computer was at, through a restore and a fork" {
+    var mock: drivers.MockDriver = .{};
+    var tmp = try support.TmpDir.make("eng-parent");
+    defer tmp.remove();
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
+    defer r.stop(gpa) catch {};
+    const cl = try client_mod.Client.open(gpa, tmp.path(), .{});
+    defer cl.close();
+    const main = try someCalls(cl, tmp.path(), &.{});
+    const cp1 = (try accepted(try cl.call(&.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } }))).checkpoint.checkpoint;
+    try support.waitIdle(tmp.path());
+    const cp2 = (try accepted(try cl.call(&.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } }))).checkpoint.checkpoint;
+    try support.waitIdle(tmp.path());
+    _ = try accepted(try cl.call(&.{ .checkpoints = .{ .restore = .{ .computer = main, .checkpoint = cp1 } } }));
+    try support.waitIdle(tmp.path());
+    const cp3 = (try accepted(try cl.call(&.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } }))).checkpoint.checkpoint;
+    try support.waitIdle(tmp.path());
+    const fork = (try accepted(try cl.call(&.{ .checkpoints = .{ .fork = .{ .computer = main, .checkpoint = cp1, .name = try api.ComputerName.init("fork") } } }))).computer.computer;
+    try support.waitIdle(tmp.path());
+    const cp4 = (try accepted(try cl.call(&.{ .checkpoints = .{ .create = .{ .computer = fork, .label = null } } }))).checkpoint.checkpoint;
+    try support.waitIdle(tmp.path());
+
+    const of_main = try checkpointRows(cl, main);
+    defer gpa.destroy(of_main);
+    const of_fork = try checkpointRows(cl, fork);
+    defer gpa.destroy(of_fork);
+    const p3 = try parentOf(of_main, cp3);
+    const p4 = try parentOf(of_fork, cp4);
+    if (p3 != cp1 or p4 != cp1) {
+        std.debug.print("checkpoint {d}, taken after going back to {d}, has parent {?d}; checkpoint {d}, the first of a fork of {d}, has parent {?d}\n", .{
+            @backingInt(cp3), @backingInt(cp1), if (p3) |p| @backingInt(p) else null,
+            @backingInt(cp4), @backingInt(cp1), if (p4) |p| @backingInt(p) else null,
+        });
+    }
+    try testing.expectEqual(@as(?api.CheckpointId, null), try parentOf(of_main, cp1));
+    try testing.expectEqual(@as(?api.CheckpointId, cp1), try parentOf(of_main, cp2));
+    try testing.expectEqual(@as(?api.CheckpointId, cp1), p3);
+    try testing.expectEqual(@as(?api.CheckpointId, cp1), p4);
+}
+
+test "a secret whose value the vault cannot keep stops the engine, never passes unredacted" {
+    var mock: drivers.MockDriver = .{};
+    var tmp = try support.TmpDir.make("eng-vault");
+    defer tmp.remove();
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = no_clock });
+    var stopped = false;
+    defer if (!stopped) r.stop(gpa) catch {};
+    const cl = try client_mod.Client.open(gpa, tmp.path(), .{ .retries = 0, .io_timeout_ms = 2000 });
+    defer cl.close();
+    // The vault is full of values of other secrets, as only a fault of the engine could leave it:
+    // the loop is idle, so nothing else touches it.
+    var id: u64 = 1000;
+    while (r.engine.vault.count() < core.limits.secrets) : (id += 1) try r.engine.vault.put(@fromBackingInt(id), "other");
+    var hosts: api.SecretHosts = .{};
+    try hosts.append(try api.Host.init("api.github.com"));
+    const reply = cl.call(&.{ .secrets = .{ .add = .{ .name = try api.SecretName.init("github"), .allowed_hosts = hosts, .value = try api.SecretValue.init("ghp_must_be_redacted") } } });
+    if (reply) |got| switch (got) {
+        .accepted => |a| {
+            std.debug.print("secrets.add was accepted, secret {d}, while the vault holds its value: {}\n", .{ @backingInt(a.secret.secret), r.engine.vault.has(a.secret.secret) });
+            return error.TestUnexpectedResult;
+        },
+        .refused => return error.TestUnexpectedResult,
+    } else |err| switch (err) {
+        error.OutcomeUnknown, error.EngineUnreachable => {},
+        else => return err,
+    }
+    try testing.expect(r.returnedWithin(2000));
+    stopped = true;
+    try testing.expectError(error.WriteFailed, r.kill(gpa));
+}
+
+test "a wait that fails stops the loop with its name, never spins" {
+    var mock: drivers.MockDriver = .{};
+    var tmp = try support.TmpDir.make("eng-poll");
+    defer tmp.remove();
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = no_clock });
+    var stopped = false;
+    defer if (!stopped) r.stop(gpa) catch {};
+    sys.sleepMs(50);
+    // With fewer files allowed than the loop waits on, the wait fails every time: `EINVAL`.
+    var limit: std.c.rlimit = undefined;
+    try testing.expectEqual(@as(c_int, 0), std.c.getrlimit(.NOFILE, &limit));
+    const low: std.c.rlimit = .{ .cur = 1, .max = limit.max };
+    try testing.expectEqual(@as(c_int, 0), std.c.setrlimit(.NOFILE, &low));
+    // Wake the loop, so it comes back to its wait.
+    r.engine.wake.signal();
+    const returned = r.returnedWithin(1500);
+    try testing.expectEqual(@as(c_int, 0), std.c.setrlimit(.NOFILE, &limit));
+    if (!returned) std.debug.print("the loop is still running 1500 ms after its wait began to fail\n", .{});
+    try testing.expect(returned);
+    stopped = true;
+    try testing.expectError(error.WaitFailed, r.kill(gpa));
 }

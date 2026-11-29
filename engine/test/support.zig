@@ -8,7 +8,10 @@ const loop = @import("loop");
 const drivers = @import("drivers");
 const client_mod = @import("client");
 
+const api = engine.api;
+const core = engine.core;
 const sys = io.sys;
+const socket = io.socket;
 
 /// A directory for one test, removed with everything in it at the end. It is made under
 /// `$ATELIER_TMP` when that is short enough for a socket path, else under `/tmp`.
@@ -97,6 +100,8 @@ pub const Running = struct {
     engine: *loop.Engine,
     thread: std.Thread,
     result: loop.RunError!void = {},
+    /// Whether the loop has returned, by itself or asked to.
+    returned: std.atomic.Value(bool) = .init(false),
 
     pub fn start(gpa: std.mem.Allocator, opts: loop.Options) !*Running {
         const self = try gpa.create(Running);
@@ -109,16 +114,30 @@ pub const Running = struct {
 
     fn runLoop(self: *Running) void {
         self.result = self.engine.run();
+        self.returned.store(true, .release);
     }
 
-    /// Stops the engine cleanly and frees it.
+    /// Whether the loop returned by itself within `ms`.
+    pub fn returnedWithin(self: *Running, ms: u32) bool {
+        var waited: u32 = 0;
+        while (!self.returned.load(.acquire)) : (waited += 5) {
+            if (waited >= ms) return false;
+            sys.sleepMs(5);
+        }
+        return true;
+    }
+
+    /// Stops the engine cleanly and frees it. The loop has returned, so its state is one
+    /// between two inputs: it is held to its invariants.
     pub fn stop(self: *Running, gpa: std.mem.Allocator) !void {
         self.engine.requestStop();
         self.thread.join();
         const result = self.result;
+        const held = self.engine.state().check();
         self.engine.deinit(.clean);
         gpa.destroy(self);
         try result;
+        try held;
     }
 
     /// Stops the engine as a crash would: no save, the log left to replay.
@@ -126,9 +145,11 @@ pub const Running = struct {
         self.engine.requestStop();
         self.thread.join();
         const result = self.result;
+        const held = self.engine.state().check();
         self.engine.deinit(.crash);
         gpa.destroy(self);
         try result;
+        try held;
     }
 
     /// Waits for the engine to stop by itself, as `crash_after_flushes` makes it, and frees it
@@ -136,9 +157,11 @@ pub const Running = struct {
     pub fn waitCrash(self: *Running, gpa: std.mem.Allocator) !void {
         self.thread.join();
         const result = self.result;
+        const held = self.engine.state().check();
         self.engine.deinit(.crash);
         gpa.destroy(self);
         try std.testing.expectError(error.Crashed, result);
+        try held;
     }
 };
 
@@ -170,3 +193,196 @@ pub fn waitIdle(data: []const u8) !void {
         sys.sleepMs(5);
     }
 }
+
+/// An engine a test scripts: it speaks protocol v1 on the socket of a data directory and sends
+/// what the test tells it to, right or wrong. For clients that must cope with an engine that
+/// misbehaves, which the real one never does.
+pub const FakeEngine = struct {
+    gpa: std.mem.Allocator,
+    listen_fd: sys.Fd,
+    thread: std.Thread,
+    stop_requested: std.atomic.Value(bool) = .init(false),
+    mutex: sys.Mutex = .{},
+    /// The whole state it answers a snapshot with. Changed only with `mutex` held.
+    projection: *core.projection.Projection,
+    /// What it sends after each `follow` it gets: the n-th follow gets the n-th batch.
+    follows: []const []const api.EventRecord,
+    follows_seen: usize = 0,
+    /// The role each `hello` gave, in order.
+    roles: [16]api.ClientRole = undefined,
+    roles_len: usize = 0,
+    conns: [8]sys.Fd = @splat(-1),
+    buf: *socket.FrameBuf,
+
+    pub fn start(gpa: std.mem.Allocator, data: [:0]const u8, history: api.HistoryId, follows: []const []const api.EventRecord) !*FakeEngine {
+        var run_buf: sys.PathBuf = undefined;
+        try sys.mkdirPrivate(try sys.pathZ(&run_buf, "{s}/run", .{data}));
+        var sock_buf: sys.PathBuf = undefined;
+        const self = try gpa.create(FakeEngine);
+        errdefer gpa.destroy(self);
+        const projection = try gpa.create(core.projection.Projection);
+        errdefer gpa.destroy(projection);
+        const state = try gpa.create(core.State);
+        defer gpa.destroy(state);
+        state.init(history);
+        projection.fill(state);
+        self.* = .{
+            .gpa = gpa,
+            .listen_fd = try socket.listen(try loop.datadir.socketPathOf(&sock_buf, data)),
+            .thread = undefined,
+            .projection = projection,
+            .follows = follows,
+            .buf = try gpa.create(socket.FrameBuf),
+        };
+        self.thread = try std.Thread.spawn(.{}, serve, .{self});
+        return self;
+    }
+
+    pub fn stop(self: *FakeEngine) void {
+        self.stop_requested.store(true, .release);
+        self.thread.join();
+        for (self.conns) |fd| if (fd >= 0) sys.close(fd);
+        sys.close(self.listen_fd);
+        self.gpa.destroy(self.buf);
+        self.gpa.destroy(self.projection);
+        self.gpa.destroy(self);
+    }
+
+    /// The roles the clients gave so far.
+    pub fn rolesSeen(self: *FakeEngine, out: *[16]api.ClientRole) []const api.ClientRole {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        out.* = self.roles;
+        return out[0..self.roles_len];
+    }
+
+    /// How many `follow` messages it got so far.
+    pub fn followsSeen(self: *FakeEngine) usize {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.follows_seen;
+    }
+
+    /// Whether it got two `follow` messages: a follower followed, then started again.
+    pub fn followedTwice(self: *FakeEngine) bool {
+        return self.followsSeen() >= 2;
+    }
+
+    /// Moves the whole state it answers with to event `seq`.
+    pub fn setSeq(self: *FakeEngine, seq: u64) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.projection.seq = @fromBackingInt(seq);
+    }
+
+    fn serve(self: *FakeEngine) void {
+        while (!self.stop_requested.load(.acquire)) {
+            var fds: [9]std.c.pollfd = undefined;
+            fds[0] = .{ .fd = self.listen_fd, .events = std.c.POLL.IN, .revents = 0 };
+            var n: usize = 1;
+            for (self.conns) |fd| {
+                if (fd < 0) continue;
+                fds[n] = .{ .fd = fd, .events = std.c.POLL.IN, .revents = 0 };
+                n += 1;
+            }
+            if (std.c.poll(&fds, @intCast(n), 20) <= 0) continue;
+            if (fds[0].revents != 0) {
+                if (socket.accept(self.listen_fd)) |fd| {
+                    socket.setTimeouts(fd, 2000);
+                    for (&self.conns) |*slot| {
+                        if (slot.* < 0) {
+                            slot.* = fd;
+                            break;
+                        }
+                    } else sys.close(fd);
+                }
+            }
+            for (fds[1..n]) |pfd| {
+                if (pfd.revents == 0) continue;
+                self.onFrame(pfd.fd) catch self.drop(pfd.fd);
+            }
+        }
+    }
+
+    fn drop(self: *FakeEngine, fd: sys.Fd) void {
+        for (&self.conns) |*slot| {
+            if (slot.* == fd) {
+                sys.close(fd);
+                slot.* = -1;
+            }
+        }
+    }
+
+    fn onFrame(self: *FakeEngine, fd: sys.Fd) !void {
+        var count: u64 = 0;
+        const msg = switch (socket.readFrame(fd, self.buf, &count)) {
+            .message => |m| m,
+            .closed, .bad, .refuse => return error.Closed,
+        };
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        switch (msg.header.kind) {
+            .hello => {
+                var hello: api.Hello = undefined;
+                try socket.decodeBody(.hello, &msg, &hello);
+                if (self.roles_len < self.roles.len) {
+                    self.roles[self.roles_len] = hello.role;
+                    self.roles_len += 1;
+                }
+                const welcome: api.Welcome = .{ .version = api.version, .history = self.projection.history, .last_event = self.projection.seq };
+                try socket.sendMessage(fd, self.buf, .welcome, 0, 0, &welcome);
+            },
+            .register => {
+                const registered: api.Registered = .{ .session = @fromBackingInt(1) };
+                try socket.sendMessage(fd, self.buf, .registered, 1, 0, &registered);
+            },
+            .read => try self.sendState(fd),
+            .follow => {
+                const nth = self.follows_seen;
+                self.follows_seen += 1;
+                if (nth >= self.follows.len) return;
+                var at: usize = 0;
+                const records = self.follows[nth];
+                while (at < records.len) {
+                    const take = @min(records.len - at, api.events_per_message_max);
+                    const events = try self.gpa.create(api.Events);
+                    defer self.gpa.destroy(events);
+                    events.* = .{ .history = self.projection.history, .records = .{} };
+                    for (records[at..][0..take]) |r| try events.records.append(r);
+                    try socket.sendMessage(fd, self.buf, .events, 0, 0, events);
+                    at += take;
+                }
+            },
+            .request => {
+                const reply = try self.gpa.create(api.ReplyBody);
+                defer self.gpa.destroy(reply);
+                reply.* = .{ .call = .{ .refused = .not_supported_in_mvp } };
+                try socket.sendMessage(fd, self.buf, .reply, msg.header.session, msg.header.number, reply);
+            },
+            .welcome, .registered, .reply, .state, .events, .resync, .error_msg => return error.Closed,
+        }
+    }
+
+    /// The whole state, as the engine sends it: in `state` messages.
+    fn sendState(self: *FakeEngine, fd: sys.Fd) !void {
+        const Projection = core.projection.Projection;
+        const bytes_buf = try self.gpa.alloc(u8, comptime api.maxEncodedSize(Projection));
+        defer self.gpa.free(bytes_buf);
+        const bytes = try api.encodeToBuffer(Projection, self.projection, bytes_buf);
+        const size = @FieldType(api.StateChunk, "bytes").capacity;
+        const count = @max(1, (bytes.len + size - 1) / size);
+        const chunk = try self.gpa.create(api.StateChunk);
+        defer self.gpa.destroy(chunk);
+        var i: usize = 0;
+        while (i < count) : (i += 1) {
+            chunk.* = .{
+                .history = self.projection.history,
+                .event_seq = self.projection.seq,
+                .index = @intCast(i),
+                .count = @intCast(count),
+                .bytes = try @FieldType(api.StateChunk, "bytes").init(bytes[i * size .. @min(bytes.len, (i + 1) * size)]),
+            };
+            try socket.sendMessage(fd, self.buf, .state, 0, 0, chunk);
+        }
+    }
+};

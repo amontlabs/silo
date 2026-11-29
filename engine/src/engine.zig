@@ -2,6 +2,8 @@
 
 pub const api = @import("protocol/api.zig");
 pub const core = @import("core/core.zig");
+/// What holds of every state between two inputs, and of every state a client shows.
+pub const invariants = core.invariants;
 
 /// Whether `T` holds a `Needle` anywhere in its fields.
 fn holds(comptime T: type, comptime Needle: type) bool {
@@ -27,7 +29,7 @@ comptime {
     // A secret's value never enters the core: no input, state, event or effect can hold one
     // (`mvp-api`). Pointers are refused too, so nothing can point at one. The source check
     // refuses the core's code naming the types that carry one.
-    for ([_]type{ core.Input, core.input.Body, core.State, api.Event, core.Effect, api.Reply, api.SealedRequest, core.projection.Projection }) |T| {
+    for ([_]type{ core.Input, core.input.Body, core.State, api.Event, core.Effect, api.Reply, api.SealedRequest, api.Read, core.projection.Projection }) |T| {
         if (holds(T, api.SecretValue)) @compileError("a secret's value could enter the core through " ++ @typeName(T));
         if (holds(T, api.SecretAdd)) @compileError("a secret's value could enter the core through " ++ @typeName(T));
     }

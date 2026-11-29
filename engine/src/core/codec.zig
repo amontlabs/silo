@@ -11,6 +11,7 @@ const state_mod = @import("state.zig");
 const input = @import("input.zig");
 const core = @import("core.zig");
 const checked = @import("checked.zig");
+const invariants = @import("invariants.zig");
 const Planted = @import("planted.zig").Planted;
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -106,6 +107,8 @@ pub fn decodeState(bytes: []const u8, out: *State) StateError!Saved {
     if (saved.history != out.history or saved.last_input != out.last_input or saved.last_event != out.ring.last) {
         return error.StateDamaged;
     }
+    // Bytes that read as a state, and are not one the engine could have been in, are damage.
+    if (!invariants.stateHolds(out)) return error.StateDamaged;
     return saved;
 }
 
@@ -285,6 +288,7 @@ pub fn replay(comptime p: Planted, out: *State, saved_bytes: []const u8, slots: 
         result.applied += 1;
     }
     for (slots[stop..]) |later| try checkLeftOver(later, out.history, saved.save);
+    if (!invariants.stateHolds(out)) return error.StateDamaged;
     return result;
 }
 

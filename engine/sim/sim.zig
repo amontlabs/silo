@@ -9,7 +9,9 @@
 //! - `repeated-call-does-nothing-twice`: a repeated call, or a repeated driver result, changes no
 //!   byte of the state, puts out no event and no effect, and gets its first reply;
 //! - that a restart from the saved state and the log rebuilds the same state, byte for byte;
-//! - that an input refused by validation never reaches the core.
+//! - that an input refused by validation never reaches the core;
+//! - that every state the engine is in between two inputs, and every state a client shows,
+//!   holds its invariants (`core.invariants`), and that nothing that only grows went back.
 //!
 //! Each check has a fault planted for it (`core.Planted`), and a test shows the check catches it.
 
@@ -30,6 +32,7 @@ pub const Property = enum {
     repeated_call_does_nothing_twice,
     restart_rebuilds_the_same_state,
     refused_input_never_reaches_the_core,
+    state_holds_its_invariants,
 };
 
 pub const Violation = struct {
@@ -64,6 +67,8 @@ pub const Stats = struct {
     stale_slots_replayed_over: u64 = 0,
     unknown_checkpoints_answered: u64 = 0,
     events: u64 = 0,
+    states_checked: u64 = 0,
+    table_full_answered: u64 = 0,
 };
 
 pub const Result = struct {
@@ -174,6 +179,7 @@ pub fn run(comptime planted: Planted, gpa: std.mem.Allocator, options: Options) 
         try w.step();
         w.stats.steps += 1;
         if (w.violation == null) try w.checkClients();
+        if (w.violation == null) w.checkInvariants();
     }
     return .{ .violation = w.violation, .stats = w.stats };
 }
@@ -210,6 +216,8 @@ fn World(comptime planted: Planted) type {
         next_history: u128 = 0x5b1e_0000_0000_0000,
         awake: u64 = 0,
         names: u64 = 0,
+        /// Where the state stood after the last step, to hold the next to it.
+        marks: core.invariants.Marks = undefined,
         catalog: Catalog = .{},
         /// The simulator's own model of the engine's session table, kept from what it sent
         /// and what the engine answered, never read from the engine's state.
@@ -249,6 +257,7 @@ fn World(comptime planted: Planted) type {
                 view.* = slot;
             }
             try w.newHistory();
+            w.marks = core.invariants.marksOf(w.state);
             for (w.clients) |*c| c.follower.reset(w.state);
             return w;
         }
@@ -345,7 +354,7 @@ fn World(comptime planted: Planted) type {
             }
             // The drivers learn again what is under way.
             w.driver.clearRetainingCapacity();
-            try w.driver.appendSlice(w.gpa, w.state.effects.constSlice());
+            for (w.state.operations.constSlice()) |*op| try w.driver.append(w.gpa, op.effectRow());
             for (w.clients) |*c| c.connected = w.chance(50);
         }
 
@@ -396,8 +405,8 @@ fn World(comptime planted: Planted) type {
             w.log_pos += 1;
             w.log_high = @max(w.log_high, w.log_pos);
             w.stats.inputs_logged += 1;
-            if (out.first_event != 0) {
-                const count = out.last_event - out.first_event + 1;
+            if (out.events) |range| {
+                const count = range.last - range.first + 1;
                 if (count > api.events_per_message_max) w.fail(.app_shows_only_real_states, "one input put out more events than one message holds");
                 w.stats.events += count;
                 try w.recordDigest();
@@ -483,9 +492,9 @@ fn World(comptime planted: Planted) type {
                 .applied => |a| {
                     try w.modelRegister(&a.out);
                     if (w.violation != null) return;
-                    if (a.out.first_event != 0) {
-                        var seq = a.out.first_event;
-                        while (seq <= a.out.last_event) : (seq += 1) {
+                    if (a.out.events) |range| {
+                        var seq = range.first;
+                        while (seq <= range.last) : (seq += 1) {
                             const record = w.state.ring.get(seq) orelse continue;
                             switch (record.event) {
                                 .session_evicted => w.stats.evictions_seen += 1,
@@ -566,13 +575,13 @@ fn World(comptime planted: Planted) type {
 
         /// The same `secrets.add`, with another value, when `body` is one.
         fn otherSecretValue(body: []const u8, out: *[body_max]u8) !?usize {
-            var call: api.Call = undefined;
-            try api.decodeAll(api.Call, body, &call);
+            var call: api.MutationCall = undefined;
+            try api.decodeAll(api.MutationCall, body, &call);
             switch (call) {
                 .secrets => |*c| switch (c.*) {
                     .add => |*a| {
                         a.value = try api.SecretValue.init(if (std.mem.eql(u8, a.value.slice(), "other")) "another" else "other");
-                        return (try api.encodeToBuffer(api.Call, &call, out)).len;
+                        return (try api.encodeToBuffer(api.MutationCall, &call, out)).len;
                     },
                     else => return null,
                 },
@@ -581,8 +590,8 @@ fn World(comptime planted: Planted) type {
         }
 
         fn isSecretAdd(body: []const u8) !?[]const u8 {
-            var call: api.Call = undefined;
-            try api.decodeAll(api.Call, body, &call);
+            var call: api.MutationCall = undefined;
+            try api.decodeAll(api.MutationCall, body, &call);
             return switch (call) {
                 .secrets => |c| switch (c) {
                     .add => body,
@@ -628,6 +637,13 @@ fn World(comptime planted: Planted) type {
                 .applied => |a| a,
             };
             const reply = a.out.answer.?.reply;
+            switch (reply) {
+                .refused => |code| switch (code) {
+                    .table_full => w.stats.table_full_answered += 1,
+                    else => {},
+                },
+                .accepted => {},
+            }
 
             if (!held) {
                 if (stale_history) w.stats.stale_history_checked += 1 else w.stats.evicted_session_checked += 1;
@@ -689,7 +705,7 @@ fn World(comptime planted: Planted) type {
         /// The body of a request: `call`, encoded, under `history`.
         fn wrap(history: ids.HistoryId, call: []const u8, out: []u8) ![]u8 {
             var envelope: api.Request = .{ .history = history, .call = undefined };
-            try api.decodeAll(api.Call, call, &envelope.call);
+            try api.decodeAll(api.MutationCall, call, &envelope.call);
             return api.encodeToBuffer(api.Request, &envelope, out);
         }
 
@@ -784,14 +800,14 @@ fn World(comptime planted: Planted) type {
 
         fn makeCall(w: *Self, buf: *[body_max]u8) !usize {
             const call = try w.randomCall();
-            return (try api.encodeToBuffer(api.Call, &call, buf)).len;
+            return (try api.encodeToBuffer(api.MutationCall, &call, buf)).len;
         }
 
-        fn randomCall(w: *Self) !api.Call {
+        fn randomCall(w: *Self) !api.MutationCall {
             const computer = w.pickComputer();
             var name_buf: [16]u8 = undefined;
             return switch (w.random().uintLessThan(u8, 20)) {
-                0 => .{ .computers = .{ .setup = .{ .name = try api.Name.init("main"), .network_mode = .limited } } },
+                0 => .{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } },
                 1 => .{ .computers = .{ .start = .{ .computer = computer } } },
                 2 => .{ .computers = .{ .stop = .{ .computer = computer } } },
                 3 => .{ .computers = .{ .pause = .{ .computer = computer } } },
@@ -824,7 +840,7 @@ fn World(comptime planted: Planted) type {
                 15 => .{ .checkpoints = .{ .fork = .{
                     .computer = computer,
                     .checkpoint = w.pickCheckpoint(),
-                    .name = try api.Name.init(try std.fmt.bufPrint(&name_buf, "fork-{d}", .{w.random().uintLessThan(u8, 50)})),
+                    .name = try api.ComputerName.init(try std.fmt.bufPrint(&name_buf, "fork-{d}", .{w.random().uintLessThan(u8, 50)})),
                 } } },
                 16 => .{ .links = .{ .approve = .{ .link = w.pickLink() } } },
                 17 => .{ .links = .{ .deny = .{ .link = w.pickLink() } } },
@@ -872,8 +888,8 @@ fn World(comptime planted: Planted) type {
         fn driverRepeat(w: *Self) !void {
             if (w.delivered.items.len == 0) return;
             const result = w.delivered.items[w.random().uintLessThan(usize, w.delivered.items.len)];
-            for (w.state.effects.constSlice()) |*row| {
-                if (row.id == result.effect) return;
+            for (w.state.operations.constSlice()) |*op| {
+                if (op.effect == result.effect) return;
             }
             const before_digest = w.stateDigest();
             const before_event = w.state.ring.last;
@@ -946,9 +962,10 @@ fn World(comptime planted: Planted) type {
                     bad = .{ .raw = .{ .observation = .{ .link_requested = .{ .computer = w.pickComputer(), .url = url, .callback_port = null } } } };
                 },
                 6 => {
-                    // A read is answered from the state, never taken as an input.
-                    const read: api.Request = .{ .history = w.state.history, .call = .{ .computers = .list } };
-                    const bytes = try api.encodeToBuffer(api.Request, &read, &buf);
+                    // A read is answered from the state, never taken as an input: sent as a
+                    // request, it does not read as a call.
+                    const read: api.Read = .{ .history = w.state.history, .call = .{ .computers = .list } };
+                    const bytes = try api.encodeToBuffer(api.Read, &read, &buf);
                     bad = .{ .message = .{ .h = header(.request, 1, 1, bytes), .body = bytes } };
                 },
                 else => bad = .{ .raw = .{ .observation = .{ .link_requested = .{
@@ -1014,6 +1031,20 @@ fn World(comptime planted: Planted) type {
             for (w.clients) |*cl| {
                 w.checkClient(cl);
                 if (w.violation != null) return;
+            }
+        }
+
+        /// Holds the engine's state, what a client would be sent of it, and what every client
+        /// shows, to their invariants; and the state to the one the step before left.
+        fn checkInvariants(w: *Self) void {
+            w.stats.states_checked += 1;
+            w.state.check() catch |err| return w.fail(.state_holds_its_invariants, @errorName(err));
+            core.invariants.checkFollows(&w.marks, w.state) catch |err| return w.fail(.state_holds_its_invariants, @errorName(err));
+            w.marks = core.invariants.marksOf(w.state);
+            w.scratch_view.fill(w.state);
+            w.scratch_view.check() catch |err| return w.fail(.state_holds_its_invariants, @errorName(err));
+            for (w.clients) |*cl| {
+                cl.follower.view().check() catch |err| return w.fail(.state_holds_its_invariants, @errorName(err));
             }
         }
 
@@ -1106,6 +1137,7 @@ test "fixed seeds: every property holds, and every case the checks look for happ
     try testing.expect(total.secret_value_checked > 0);
     try testing.expect(total.partial_inputs_checked > 0);
     try testing.expect(total.stale_slots_replayed_over > 0);
+    try testing.expectEqual(total.steps, total.states_checked);
 }
 
 test "options without a caller or a step are refused" {
@@ -1179,7 +1211,7 @@ const Script = struct {
         try core.apply(s.state, &in, &s.out);
     }
 
-    fn call(s: *Script, c: api.Call) !api.Reply {
+    fn call(s: *Script, c: api.MutationCall) !api.Reply {
         const request: api.Request = .{ .history = s.state.history, .call = c };
         const bytes = try api.encodeToBuffer(api.Request, &request, &s.body);
         const head = World(.none).header(.request, ids.raw(s.session), s.number, bytes);
@@ -1201,16 +1233,17 @@ const Script = struct {
 test "a checkpoint that failed is never restored, however many failed after it" {
     var s = try Script.init();
     defer s.deinit();
-    const computer = (try s.call(.{ .computers = .{ .setup = .{ .name = try api.Name.init("main"), .network_mode = .closed } } })).accepted.computer.?;
+    const computer = (try s.call(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .closed } } })).accepted.computer.computer;
     // The setup is answered without the catalog's chance.
     try s.run(&.{ .driver = .{ .effect = s.out.effects.items[0].id, .op = s.out.effects.items[0].op, .outcome = .ok } });
 
-    // Creations fail until 66 have failed; the core remembers only the last 64.
+    // Creations fail until two more have failed than the core remembers.
+    const forgotten = core.limits.failed_checkpoints + 2;
     var failed_first: ?ids.CheckpointId = null;
     var failures: usize = 0;
     var tries: usize = 0;
-    while (failures < 66 and tries < 10_000) : (tries += 1) {
-        const cp = (try s.call(.{ .checkpoints = .{ .create = .{ .computer = computer, .label = null } } })).accepted.checkpoint.?;
+    while (failures < forgotten and tries < 10_000) : (tries += 1) {
+        const cp = (try s.call(.{ .checkpoints = .{ .create = .{ .computer = computer, .label = null } } })).accepted.checkpoint.checkpoint;
         switch (try s.drive()) {
             .ok => {},
             .failed => {
@@ -1219,7 +1252,7 @@ test "a checkpoint that failed is never restored, however many failed after it" 
             },
         }
     }
-    try testing.expectEqual(@as(usize, 66), failures);
+    try testing.expectEqual(@as(usize, forgotten), failures);
     // The core no longer remembers the first failure, so it accepts the restore; the driver's
     // catalog, which stands for the one on disk, refuses it.
     const restore = try s.call(.{ .checkpoints = .{ .restore = .{ .computer = computer, .checkpoint = failed_first.? } } });
@@ -1229,6 +1262,26 @@ test "a checkpoint that failed is never restored, however many failed after it" 
     }
     const finished = s.state.ring.get(s.state.ring.last).?.event;
     try testing.expectEqualDeep(api.OperationOutcome{ .failed = .unknown_checkpoint }, finished.operation_finished.outcome);
+}
+
+test "planted: a state that breaks an invariant is caught at the step that leaves it" {
+    var w = try World(.none).init(testing.allocator, .{ .seed = 7, .steps = 300 });
+    defer w.deinit();
+    while (w.stats.steps < 300) : (w.stats.steps += 1) {
+        try w.step();
+        w.checkInvariants();
+        try testing.expect(w.violation == null);
+    }
+    // What a port opened during a setup that then failed used to leave: an operation under way
+    // on a port the state no longer holds.
+    core.invariants.fixture(w.state);
+    w.marks = core.invariants.marksOf(w.state);
+    w.checkInvariants();
+    try testing.expect(w.violation == null);
+    core.invariants.plant(w.state, .operation_on_no_port);
+    w.checkInvariants();
+    try testing.expectEqual(Property.state_holds_its_invariants, w.violation.?.property);
+    try testing.expectEqualStrings("RowMissing", w.violation.?.detail);
 }
 
 test "one client is enough" {

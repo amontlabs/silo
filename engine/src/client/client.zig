@@ -6,7 +6,8 @@
 //! which keeps sessions in its saved state, answers with the first reply and does nothing twice
 //! (`call-ids`), even across a restart. A follower holds the state the engine had at one event
 //! number and applies the events after it, a whole input at a time, so it never holds a state the
-//! engine never had (`numbered-events`). The root of the `client` module.
+//! engine never had (`numbered-events`): it is the core's own follower, the one the simulator
+//! holds to that, fed from the socket. The root of the `client` module.
 
 const std = @import("std");
 const engine = @import("engine");
@@ -19,6 +20,14 @@ const sys = io.sys;
 const socket = io.socket;
 
 pub const Projection = core.projection.Projection;
+
+/// Reads a message's body, as `kind` expects. A body that does not read is one protocol v1
+/// does not allow.
+fn decode(comptime kind: api.Kind, msg: *const socket.Message, out: *api.Body(kind)) error{ProtocolViolation}!void {
+    socket.decodeBody(kind, msg, out) catch |err| switch (err) {
+        error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return error.ProtocolViolation,
+    };
+}
 
 pub const Error = error{
     /// No engine answers on the socket.
@@ -100,7 +109,7 @@ const Conn = struct {
         if (!socket.peerIs(c.fd, opts.expected_uid orelse sys.geteuid())) return error.Unauthenticated;
         const timeout_ms = opts.io_timeout_ms;
         socket.setTimeouts(c.fd, timeout_ms);
-        var hello: api.Hello = .{ .versions = .{}, .role = .command };
+        var hello: api.Hello = .{ .versions = .{}, .role = opts.role };
         hello.versions.append(api.version) catch |err| switch (err) {
             error.Full => return error.ProtocolViolation,
         };
@@ -112,14 +121,14 @@ const Conn = struct {
             .message => |msg| switch (msg.header.kind) {
                 .welcome => {
                     var w: api.Welcome = undefined;
-                    socket.decodeBody(.welcome, &msg, &w) catch return error.ProtocolViolation;
+                    try decode(.welcome, &msg, &w);
                     if (w.version != api.version) return error.VersionUnsupported;
                     c.history = w.history;
                     c.last_event = w.last_event;
                 },
                 .error_msg => {
                     var e: api.ErrorMsg = undefined;
-                    socket.decodeBody(.error_msg, &msg, &e) catch return error.ProtocolViolation;
+                    try decode(.error_msg, &msg, &e);
                     // Only a version the engine does not speak is refused before the welcome.
                     if (std.meta.eql(e.code, api.ErrorCode.version_unsupported)) return error.VersionUnsupported;
                     return error.ProtocolViolation;
@@ -133,7 +142,9 @@ const Conn = struct {
 };
 
 fn dataSocketPath(buf: *sys.PathBuf, data: []const u8) Error![]const u8 {
-    const p = sys.pathZ(buf, "{s}/run/engine.sock", .{std.mem.trimEnd(u8, data, "/")}) catch return error.SocketPathTooLong;
+    const p = sys.pathZ(buf, "{s}/run/engine.sock", .{std.mem.trimEnd(u8, data, "/")}) catch |err| switch (err) {
+        error.NameTooLong => return error.SocketPathTooLong,
+    };
     if (p.len > socket.path_len_max) return error.SocketPathTooLong;
     return p;
 }
@@ -208,7 +219,7 @@ pub const Client = struct {
         switch (socket.readFrame(self.conn.fd, self.conn.buf, &count)) {
             .message => |msg| {
                 var r: api.Registered = undefined;
-                socket.decodeBody(.registered, &msg, &r) catch return error.ProtocolViolation;
+                try decode(.registered, &msg, &r);
                 self.session = r.session;
                 self.session_history = self.conn.history;
                 self.next_number = 1;
@@ -242,16 +253,19 @@ pub const Client = struct {
     /// Encodes `c` as the body of a request of this session: the call and the history the
     /// session belongs to. The engine refuses a session of another history, so a call sent
     /// again into a rebuilt engine is never carried out there.
-    pub fn encodeRequest(self: *Client, c: *const api.Call) Error![]u8 {
+    pub fn encodeRequest(self: *Client, c: *const api.MutationCall) Error![]u8 {
         var req: api.Request = .{ .history = self.session_history, .call = c.* };
         // The copy of the call can hold a secret's value.
         defer std.crypto.secureZero(u8, std.mem.asBytes(&req));
-        return api.encodeToBuffer(api.Request, &req, self.scratch) catch error.ProtocolViolation;
+        return api.encodeToBuffer(api.Request, &req, self.scratch) catch |err| switch (err) {
+            // A request fits in a frame: the protocol checks it when compiling.
+            error.NoSpace => return error.ProtocolViolation,
+        };
     }
 
     /// Carries out a mutating call. A call that validation refuses is refused here, before it is
     /// sent, so that it takes no number of the session.
-    pub fn call(self: *Client, c: *const api.Call) Error!api.Reply {
+    pub fn call(self: *Client, c: *const api.MutationCall) Error!api.Reply {
         if (secretInMeta(c)) return .{ .refused = .invalid_input };
         // A number whose outcome is unknown is never used for another call: the next call goes
         // in a session of its own.
@@ -325,7 +339,7 @@ pub const Client = struct {
                         if (msg.header.number != number and msg.header.number != 0) return error.ProtocolViolation;
                         const r = try self.gpa.create(api.ReplyBody);
                         defer self.gpa.destroy(r);
-                        socket.decodeBody(.reply, &msg, r) catch return error.ProtocolViolation;
+                        try decode(.reply, &msg, r);
                         const reply = switch (r.*) {
                             .call => |reply| reply,
                             .read => return error.ProtocolViolation,
@@ -351,7 +365,7 @@ pub const Client = struct {
 
     /// Carries out a read. A read is sent again after a drop, but for an export the engine
     /// writes to a file: whether it was written is then unknown, and the caller decides.
-    pub fn read(self: *Client, c: *const api.Call) Error!Answer {
+    pub fn read(self: *Client, c: *const api.ReadCall) Error!Answer {
         const writes_files = switch (c.*) {
             .receipts => |r| switch (r) {
                 .@"export" => |e| e.dest_path != null,
@@ -379,7 +393,7 @@ pub const Client = struct {
     }
 
     /// A read answered with one reply, which the caller destroys.
-    pub fn readReply(self: *Client, c: *const api.Call) Error!*api.ReadReply {
+    pub fn readReply(self: *Client, c: *const api.ReadCall) Error!*api.ReadReply {
         return switch (try self.read(c)) {
             .reply => |r| r,
             .bytes => |b| {
@@ -414,12 +428,19 @@ fn snapshotOn(gpa: std.mem.Allocator, got: Answer) Error!Result(*Projection) {
     switch (got) {
         .reply => |r| return switch (r.*) {
             .refused => |code| .{ .refused = code },
-            else => error.ProtocolViolation,
+            // The whole state comes in `state` messages, never as the answer to another read.
+            .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts => error.ProtocolViolation,
+            .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list => error.ProtocolViolation,
+            .record_query, .record_head, .record_verify, .receipts_list, .receipts_get, .receipts_export => error.ProtocolViolation,
         },
         .bytes => |bytes| {
             const out = try gpa.create(Projection);
             errdefer gpa.destroy(out);
-            api.decodeAll(Projection, bytes, out) catch return error.ProtocolViolation;
+            api.decodeAll(Projection, bytes, out) catch |err| switch (err) {
+                error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return error.ProtocolViolation,
+            };
+            // A state that does not hold together is not one the engine was ever in.
+            if (!core.invariants.projectionHolds(out)) return error.ProtocolViolation;
             return .{ .ok = out };
         },
     }
@@ -427,7 +448,7 @@ fn snapshotOn(gpa: std.mem.Allocator, got: Answer) Error!Result(*Projection) {
 
 /// Whether a `secrets.add` names its own value in its name or its hosts, or has no value: the
 /// engine refuses it, before its name and hosts are written down.
-fn secretInMeta(c: *const api.Call) bool {
+fn secretInMeta(c: *const api.MutationCall) bool {
     switch (c.*) {
         .secrets => |*s| switch (s.*) {
             .add => |*a| {
@@ -439,9 +460,9 @@ fn secretInMeta(c: *const api.Call) bool {
                 }
                 return false;
             },
-            .list, .attach, .detach, .delete => return false,
+            .attach, .detach, .delete => return false,
         },
-        .engine, .computers, .network, .checkpoints, .links, .ports, .record, .receipts => return false,
+        .computers, .network, .checkpoints, .links, .ports => return false,
     }
 }
 
@@ -460,20 +481,44 @@ fn refusedLocally(body: []const u8, session: u64, number: u64) ?api.ErrorCode {
     var sealed_buf: [api.body_size_max]u8 = undefined;
     var scratch: api.Request = undefined;
     defer std.crypto.secureZero(u8, &sealed_buf);
-    const sealed = api.seal(&key, header, body, &sealed_buf, &scratch) catch return .invalid_input;
+    const sealed = api.seal(&key, header, body, &sealed_buf, &scratch) catch |err| switch (err) {
+        error.BodyTooLarge, error.BodySizeMismatch, error.CrcMismatch => return .invalid_input,
+        error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return .invalid_input,
+        error.NoSpace => return .invalid_input,
+    };
     const raw: input.Raw = .{ .frame = .{ .origin = .host, .header = header, .sealed = sealed.body } };
-    _ = input.validate(&raw) catch |err| return input.refusal(err);
+    _ = input.validate(&raw) catch |err| switch (err) {
+        error.InvalidInput, error.InvalidHost, error.VersionUnsupported => return input.refusal(err),
+    };
     return null;
 }
 
 /// The most bytes an answer in several messages may hold.
 const answer_size_max: usize = 64 << 20;
 
+/// The part of an export's text a reply carries, when it carries one.
+fn exportPart(reply: *const api.ReadReply) ?*const api.Chunk {
+    return switch (reply.*) {
+        .receipts_export => |*e| switch (e.*) {
+            .text => |*chunk| chunk,
+            .written => null,
+        },
+        .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts => null,
+        .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list => null,
+        .record_query, .record_head, .record_verify, .receipts_list, .receipts_get, .refused => null,
+    };
+}
+
 /// Sends a read on `conn` and puts its answer together.
-fn readOn(gpa: std.mem.Allocator, conn: *Conn, c: *const api.Call) Error!Answer {
-    const req: api.Request = .{ .history = conn.history, .call = c.* };
-    const body = api.encodeToBuffer(api.Request, &req, conn.buf[api.header_size..]) catch return error.ProtocolViolation;
-    socket.sendRaw(conn.fd, conn.buf, .read, 0, 0, body.len) catch return error.EngineUnreachable;
+fn readOn(gpa: std.mem.Allocator, conn: *Conn, c: *const api.ReadCall) Error!Answer {
+    const req: api.Read = .{ .history = conn.history, .call = c.* };
+    const body = api.encodeToBuffer(api.Read, &req, conn.buf[api.header_size..]) catch |err| switch (err) {
+        // A read fits in a frame: the protocol checks it when compiling.
+        error.NoSpace => return error.ProtocolViolation,
+    };
+    socket.sendRaw(conn.fd, conn.buf, .read, 0, 0, body.len) catch |err| switch (err) {
+        error.SendFailed => return error.EngineUnreachable,
+    };
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
     var expected: u16 = 0;
@@ -485,27 +530,21 @@ fn readOn(gpa: std.mem.Allocator, conn: *Conn, c: *const api.Call) Error!Answer 
                 .reply => {
                     const r = try gpa.create(api.ReplyBody);
                     defer gpa.destroy(r);
-                    socket.decodeBody(.reply, &msg, r) catch return error.ProtocolViolation;
+                    try decode(.reply, &msg, r);
                     const rr = switch (r.*) {
                         .read => |*rr| rr,
                         .call => return error.ProtocolViolation,
                     };
-                    switch (rr.*) {
-                        // An export's text comes in parts, each a reply.
-                        .receipts_export => |*e| switch (e.*) {
-                            .text => |*chunk| {
-                                if (chunk.index != index) return error.ProtocolViolation;
-                                if (index == 0) expected = chunk.count;
-                                if (chunk.count != expected or expected == 0) return error.ProtocolViolation;
-                                if (out.items.len + chunk.bytes.len > answer_size_max) return error.ProtocolViolation;
-                                try out.appendSlice(gpa, chunk.bytes.slice());
-                                index += 1;
-                                if (index == expected) return .{ .bytes = try out.toOwnedSlice(gpa) };
-                                continue;
-                            },
-                            .written => {},
-                        },
-                        else => {},
+                    // An export's text comes in parts, each a reply.
+                    if (exportPart(rr)) |chunk| {
+                        if (chunk.index != index) return error.ProtocolViolation;
+                        if (index == 0) expected = chunk.count;
+                        if (chunk.count != expected or expected == 0) return error.ProtocolViolation;
+                        if (out.items.len + chunk.bytes.len > answer_size_max) return error.ProtocolViolation;
+                        try out.appendSlice(gpa, chunk.bytes.slice());
+                        index += 1;
+                        if (index == expected) return .{ .bytes = try out.toOwnedSlice(gpa) };
+                        continue;
                     }
                     if (index != 0) return error.ProtocolViolation;
                     out.deinit(gpa);
@@ -517,7 +556,7 @@ fn readOn(gpa: std.mem.Allocator, conn: *Conn, c: *const api.Call) Error!Answer 
                 .state => {
                     const chunk = try gpa.create(api.StateChunk);
                     defer gpa.destroy(chunk);
-                    socket.decodeBody(.state, &msg, chunk) catch return error.ProtocolViolation;
+                    try decode(.state, &msg, chunk);
                     if (chunk.index != index) return error.ProtocolViolation;
                     if (index == 0) expected = chunk.count;
                     if (chunk.count != expected or expected == 0) return error.ProtocolViolation;
@@ -547,18 +586,27 @@ pub const Update = union(enum) {
     resynced,
 };
 
+/// A client that follows the engine. What it shows is the core's follower: the state the
+/// engine had at one event number, never part of an input.
 pub const Follower = struct {
     gpa: std.mem.Allocator,
     opts: Options,
     path_buf: sys.PathBuf,
     path_len: usize,
     conn: Conn,
-    projection: *Projection,
-    /// Events of an input not yet whole.
-    pending: std.ArrayList(api.EventRecord) = .empty,
-    /// The events the last `poll` applied.
+    /// The state shown, and the events of an input not yet whole. It holds at most the events
+    /// of one input: one that never ends is refused.
+    following: *core.projection.Follower,
+    /// The events the last `poll` applied: whole inputs, in order.
     applied: std.ArrayList(api.EventRecord) = .empty,
-    following: bool = false,
+    /// One `events` message, decoded.
+    events: *api.Events,
+
+    /// The most records one message adds to `applied`: its own, and those staged of the input
+    /// its first records end.
+    const per_message_max = api.events_per_message_max + core.limits.events_per_input_max;
+    /// The most events one `poll` applies. What came after waits in the socket for the next.
+    pub const applied_max = 4 * per_message_max;
 
     pub fn open(gpa: std.mem.Allocator, data: []const u8, opts: Options) Error!*Follower {
         const self = try gpa.create(Follower);
@@ -569,12 +617,17 @@ pub const Follower = struct {
             .path_buf = undefined,
             .path_len = 0,
             .conn = .{ .buf = try gpa.create(socket.FrameBuf) },
-            .projection = undefined,
+            .following = undefined,
+            .events = undefined,
         };
         errdefer gpa.destroy(self.conn.buf);
         self.path_len = (try dataSocketPath(&self.path_buf, data)).len;
-        self.projection = try gpa.create(Projection);
-        errdefer gpa.destroy(self.projection);
+        self.following = try gpa.create(core.projection.Follower);
+        errdefer gpa.destroy(self.following);
+        self.events = try gpa.create(api.Events);
+        errdefer gpa.destroy(self.events);
+        try self.applied.ensureTotalCapacityPrecise(gpa, applied_max);
+        errdefer self.applied.deinit(gpa);
         try self.conn.open(self.path(), opts);
         errdefer self.conn.close();
         try self.resync();
@@ -583,9 +636,9 @@ pub const Follower = struct {
 
     pub fn close(self: *Follower) void {
         self.conn.close();
-        self.pending.deinit(self.gpa);
         self.applied.deinit(self.gpa);
-        self.gpa.destroy(self.projection);
+        self.gpa.destroy(self.events);
+        self.gpa.destroy(self.following);
         self.gpa.destroy(self.conn.buf);
         self.gpa.destroy(self);
     }
@@ -600,23 +653,36 @@ pub const Follower = struct {
         return if (self.conn.fd >= 0) self.conn.fd else null;
     }
 
+    /// The state the follower shows: the engine's, at one event number.
+    pub fn view(self: *const Follower) *const Projection {
+        return self.following.view();
+    }
+
     fn path(self: *const Follower) []const u8 {
         return self.path_buf[0..self.path_len];
     }
 
-    /// Takes the whole state again, then follows from its number.
+    /// Takes the whole state again, then follows from its number. A failure drops the
+    /// connection, so the next `poll` starts again; what the follower shows stays as it was.
     fn resync(self: *Follower) Error!void {
-        self.following = false;
-        self.pending.clearRetainingCapacity();
+        errdefer self.conn.close();
         const snap = switch (try snapshotOn(self.gpa, try readOn(self.gpa, &self.conn, &.{ .engine = .snapshot }))) {
             .ok => |p| p,
             .refused => return error.ProtocolViolation,
         };
         defer self.gpa.destroy(snap);
-        self.projection.* = snap.*;
-        const f: api.Follow = .{ .history = self.projection.history, .after = self.projection.seq };
-        socket.sendMessage(self.conn.fd, self.conn.buf, .follow, 0, 0, &f) catch return error.EngineUnreachable;
-        self.following = true;
+        self.following.resetTo(snap);
+        const f: api.Follow = .{ .history = snap.history, .after = snap.seq };
+        socket.sendMessage(self.conn.fd, self.conn.buf, .follow, 0, 0, &f) catch |err| switch (err) {
+            error.SendFailed => return error.EngineUnreachable,
+        };
+    }
+
+    /// The engine sent what this follower cannot follow. It keeps the last whole state it
+    /// showed and drops the connection: its next `poll` starts again from the whole state.
+    fn lost(self: *Follower) Error {
+        self.conn.close();
+        return error.ProtocolViolation;
     }
 
     /// Waits up to `timeout_ms` for events, and applies every whole input that came.
@@ -628,53 +694,207 @@ pub const Follower = struct {
             return .resynced;
         }
         var wait = timeout_ms;
-        while (socket.waitReadable(self.conn.fd, wait)) {
+        while (self.applied.capacity - self.applied.items.len >= per_message_max and socket.waitReadable(self.conn.fd, wait)) {
             // After the first message, take only what is already there.
             wait = 0;
             var count: u64 = 0;
             switch (socket.readFrame(self.conn.fd, self.conn.buf, &count)) {
                 .message => |msg| switch (msg.header.kind) {
-                    .events => {
-                        const ev = try self.gpa.create(api.Events);
-                        defer self.gpa.destroy(ev);
-                        socket.decodeBody(.events, &msg, ev) catch return error.ProtocolViolation;
-                        if (ev.history != self.projection.history) return error.ProtocolViolation;
-                        for (ev.records.constSlice()) |r| {
-                            try self.pending.append(self.gpa, r);
-                            if (r.ends_input) try self.applyPending();
-                        }
-                    },
+                    .events => try self.receive(&msg),
                     .resync => {
                         var rs: api.Resync = undefined;
-                        socket.decodeBody(.resync, &msg, &rs) catch return error.ProtocolViolation;
+                        decode(.resync, &msg, &rs) catch |err| switch (err) {
+                            error.ProtocolViolation => return self.lost(),
+                        };
                         self.conn.history = rs.history;
                         try self.resync();
                         return .resynced;
                     },
-                    .hello, .welcome, .register, .registered, .request, .reply, .read, .state, .follow, .error_msg => return error.ProtocolViolation,
+                    .hello, .welcome, .register, .registered, .request, .reply, .read, .state, .follow, .error_msg => return self.lost(),
                 },
                 .closed, .bad => {
                     // The engine went away: start again from its state when it is back.
                     self.conn.close();
                     break;
                 },
-                .refuse => return error.ProtocolViolation,
+                .refuse => return self.lost(),
             }
         }
         if (self.applied.items.len == 0) return .none;
         return .{ .events = self.applied.items.len };
     }
 
-    fn applyPending(self: *Follower) Error!void {
-        for (self.pending.items) |*r| {
-            self.projection.apply(r) catch return error.ProtocolViolation;
+    /// Takes the events of one message. Each goes to the core's follower, which applies an
+    /// input only once it is whole and leaves the state as it was when any of it fails.
+    fn receive(self: *Follower, msg: *const socket.Message) Error!void {
+        decode(.events, msg, self.events) catch |err| switch (err) {
+            error.ProtocolViolation => return self.lost(),
+        };
+        for (self.events.records.constSlice()) |*record| {
+            const staged = self.following.staged.len;
+            self.following.receive(self.events.history, record) catch |err| switch (err) {
+                // An event of another history, one that does not follow the last, one about a
+                // row the follower does not hold, or more events than an input has.
+                error.HistoryMismatch, error.Gap, error.UnknownRow, error.TableFull => return self.lost(),
+            };
+            // The input's events are still where they were staged, this one after them.
+            if (record.ends_input) self.applied.appendSliceAssumeCapacity(self.following.staged.items[0 .. staged + 1]);
         }
-        try self.applied.appendSlice(self.gpa, self.pending.items);
-        self.pending.clearRetainingCapacity();
     }
 };
 
-test {
-    _ = Client;
-    _ = Follower;
+// ---------------------------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------------------------
+
+const testing = std.testing;
+
+/// The forms this file never uses to take a failure or a case without naming it.
+const unnamed_forms = [_][]const u8{ "catch " ++ "{}", "catch " ++ "unreachable", "else " ++ "=>" };
+
+test "every failure caught and every case read in this file is named" {
+    const source = @embedFile("client.zig");
+    for (unnamed_forms) |form| {
+        if (std.mem.indexOf(u8, source, form)) |at| {
+            std.debug.print("client.zig: `{s}` at line {d}\n", .{ form, std.mem.count(u8, source[0..at], "\n") + 1 });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+/// A socket that takes one connection and keeps the role its `hello` gives.
+const HelloListener = struct {
+    dir: sys.PathBuf = undefined,
+    dir_len: usize = 0,
+    listen_fd: sys.Fd = -1,
+    role: ?api.ClientRole = null,
+
+    fn start(self: *HelloListener) !std.Thread {
+        var rnd: [4]u8 = undefined;
+        sys.randomBytes(&rnd);
+        const dir = try sys.pathZ(&self.dir, "/tmp/silo-client-{x}", .{std.mem.readInt(u32, &rnd, .little)});
+        self.dir_len = dir.len;
+        try sys.mkdirPrivate(dir);
+        var buf: sys.PathBuf = undefined;
+        try sys.mkdirPrivate(try sys.pathZ(&buf, "{s}/run", .{dir}));
+        self.listen_fd = try socket.listen(try dataSocketPath(&buf, dir));
+        return std.Thread.spawn(.{}, serve, .{self});
+    }
+
+    fn serve(self: *HelloListener) void {
+        if (!socket.waitReadable(self.listen_fd, 5000)) return;
+        const fd = socket.accept(self.listen_fd) orelse return;
+        defer sys.close(fd);
+        socket.setTimeouts(fd, 2000);
+        const buf = testing.allocator.create(socket.FrameBuf) catch return;
+        defer testing.allocator.destroy(buf);
+        var count: u64 = 0;
+        switch (socket.readFrame(fd, buf, &count)) {
+            .message => |msg| {
+                var hello: api.Hello = undefined;
+                socket.decodeBody(.hello, &msg, &hello) catch return;
+                self.role = hello.role;
+            },
+            .closed, .bad, .refuse => {},
+        }
+    }
+
+    fn stop(self: *HelloListener) void {
+        sys.close(self.listen_fd);
+        const dir = self.dir[0..self.dir_len :0];
+        var buf: sys.PathBuf = undefined;
+        for ([_][]const u8{ "run/engine.sock", "run" }) |rel| {
+            const p = sys.pathZ(&buf, "{s}/{s}", .{ dir, rel }) catch |err| switch (err) {
+                error.NameTooLong => continue,
+            };
+            // Whichever of the two removes it: one is a socket, the other a directory.
+            _ = std.c.unlink(p.ptr);
+            _ = std.c.rmdir(p.ptr);
+        }
+        _ = std.c.rmdir(dir.ptr);
+    }
+};
+
+test "a client says the role it was opened with" {
+    for ([_]api.ClientRole{ .app, .recorder, .command }) |role| {
+        var listener: HelloListener = .{};
+        const thread = try listener.start();
+        defer listener.stop();
+        // The listener closes after the hello, so the client never gets its welcome.
+        try testing.expectError(error.EngineUnreachable, Client.open(testing.allocator, listener.dir[0..listener.dir_len], .{ .role = role, .retries = 0, .io_timeout_ms = 2000 }));
+        thread.join();
+        if (listener.role == null or listener.role.? != role) {
+            std.debug.print("opened as {s}, said hello as {?s}\n", .{ @tagName(role), if (listener.role) |r| @tagName(r) else null });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+fn addCall(name: []const u8, host: []const u8, value: []const u8) !api.MutationCall {
+    var hosts: api.SecretHosts = .{};
+    try hosts.append(try api.Host.init(host));
+    return .{ .secrets = .{ .add = .{ .name = try api.SecretName.init(name), .allowed_hosts = hosts, .value = try api.SecretValue.init(value) } } };
+}
+
+test "a secret whose name or host holds its value, or that has none, is refused before it is sent" {
+    try testing.expect(!secretInMeta(&try addCall("github", "api.github.com", "ghp_value")));
+    try testing.expect(secretInMeta(&try addCall("ghp_value", "api.github.com", "ghp_value")));
+    try testing.expect(secretInMeta(&try addCall("github", "api.github.com", "github")));
+    try testing.expect(secretInMeta(&try addCall("github", "api.github.com", "")));
+    const start: api.MutationCall = .{ .computers = .{ .start = .{ .computer = @fromBackingInt(1) } } };
+    try testing.expect(!secretInMeta(&start));
+}
+
+test "a call the engine's validation refuses is refused here, and takes no number" {
+    var buf: [1024]u8 = undefined;
+    const history: api.HistoryId = @fromBackingInt(7);
+    const local: api.Request = .{ .history = history, .call = .{ .network = .{ .allow_host = .{ .computer = @fromBackingInt(1), .host = try api.Host.init("127.0.0.1") } } } };
+    try testing.expectEqual(@as(?api.ErrorCode, .invalid_host), refusedLocally(try api.encodeToBuffer(api.Request, &local, &buf), 1, 1));
+    const public: api.Request = .{ .history = history, .call = .{ .network = .{ .allow_host = .{ .computer = @fromBackingInt(1), .host = try api.Host.init("pypi.org") } } } };
+    const body = try api.encodeToBuffer(api.Request, &public, &buf);
+    try testing.expectEqual(@as(?api.ErrorCode, null), refusedLocally(body, 1, 1));
+    // A request with no session or no number, and bytes that are no call.
+    try testing.expectEqual(@as(?api.ErrorCode, .invalid_input), refusedLocally(body, 0, 1));
+    try testing.expectEqual(@as(?api.ErrorCode, .invalid_input), refusedLocally(body, 1, 0));
+    try testing.expectEqual(@as(?api.ErrorCode, .invalid_input), refusedLocally("\xff\xff\xff", 1, 1));
+    // A read sent as a request is no call either.
+    const read: api.Read = .{ .history = history, .call = .{ .computers = .list } };
+    try testing.expectEqual(@as(?api.ErrorCode, .invalid_input), refusedLocally(try api.encodeToBuffer(api.Read, &read, &buf), 1, 1));
+}
+
+test "a whole state that does not read, or does not hold together, is not taken" {
+    const gpa = testing.allocator;
+    const state = try gpa.create(core.State);
+    defer gpa.destroy(state);
+    core.invariants.fixture(state);
+    const whole = try gpa.create(Projection);
+    defer gpa.destroy(whole);
+    whole.fill(state);
+    const buf = try gpa.alloc(u8, comptime api.maxEncodedSize(Projection));
+    defer gpa.free(buf);
+
+    const good = try snapshotOn(gpa, .{ .bytes = try gpa.dupe(u8, try api.encodeToBuffer(Projection, whole, buf)) });
+    try testing.expectEqualSlices(u8, &core.projection.digest(whole), &core.projection.digest(good.ok));
+    gpa.destroy(good.ok);
+
+    // Cut short.
+    try testing.expectError(error.ProtocolViolation, snapshotOn(gpa, .{ .bytes = try gpa.dupe(u8, buf[0..40]) }));
+    // Two computers under one id: it reads, and is no state the engine was in.
+    whole.computers.items[2].id = whole.computers.items[1].id;
+    try testing.expectError(error.ProtocolViolation, snapshotOn(gpa, .{ .bytes = try gpa.dupe(u8, try api.encodeToBuffer(Projection, whole, buf)) }));
+
+    // The engine's refusal comes back as it is; any other reply is no answer to a snapshot.
+    const refused = try gpa.create(api.ReadReply);
+    refused.* = .{ .refused = .session_evicted };
+    try testing.expectEqual(Result(*Projection){ .refused = .session_evicted }, try snapshotOn(gpa, .{ .reply = refused }));
+    const other = try gpa.create(api.ReadReply);
+    other.* = .{ .record_verify = .{ .ok = true, .checked_lines = 0, .first_bad_seq = null } };
+    try testing.expectError(error.ProtocolViolation, snapshotOn(gpa, .{ .reply = other }));
+}
+
+test "a data directory whose socket path is too long is refused by name" {
+    var buf: sys.PathBuf = undefined;
+    const long: [200]u8 = @splat('d');
+    try testing.expectError(error.SocketPathTooLong, dataSocketPath(&buf, &long));
+    try testing.expectEqualStrings("/data/run/engine.sock", try dataSocketPath(&buf, "/data/"));
 }

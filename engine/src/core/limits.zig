@@ -1,36 +1,89 @@
 //! Every limit of the core, in one place. The core's tables are built from these numbers, and
 //! the checks below refuse limits that cannot work together.
+//!
+//! A build chooses one of two profiles (`zig build -Dlimits_profile=...`). `prod` is what ships.
+//! `tiny` keeps every rule and shrinks every table, so that a short run fills them: a table
+//! answers `table_full`, the ring of events wraps, sessions are evicted and links expire within
+//! a few inputs.
 
 const std = @import("std");
 const api = @import("../protocol/api.zig");
 
-pub const sessions = 64;
-pub const computers = 32;
+/// The numbers a profile chooses. Every other limit is the same in both, or made from these.
+const Sizes = struct {
+    sessions: comptime_int,
+    computers: comptime_int,
+    secrets: comptime_int,
+    secret_attachments: comptime_int,
+    links: comptime_int,
+    ports: comptime_int,
+    operations: comptime_int,
+    events: comptime_int,
+    link_expiries_per_tick: comptime_int,
+    failed_checkpoints: comptime_int,
+    read_events_max: comptime_int,
+    link_ttl_ns: comptime_int,
+};
+
+const sizes: Sizes = switch (api.limits_profile) {
+    .prod => .{
+        .sessions = 64,
+        .computers = 32,
+        .secrets = 128,
+        .secret_attachments = 256,
+        .links = 64,
+        .ports = 128,
+        .operations = 128,
+        .events = 4096,
+        .link_expiries_per_tick = 32,
+        .failed_checkpoints = 64,
+        .read_events_max = 128,
+        .link_ttl_ns = 10 * 60 * 1_000_000_000,
+    },
+    .tiny => .{
+        .sessions = 4,
+        .computers = 3,
+        .secrets = 4,
+        .secret_attachments = 6,
+        .links = 4,
+        .ports = 4,
+        .operations = 6,
+        .events = 32,
+        .link_expiries_per_tick = 2,
+        .failed_checkpoints = 3,
+        .read_events_max = 16,
+        .link_ttl_ns = 60 * 1_000_000_000,
+    },
+};
+
+pub const sessions: comptime_int = sizes.sessions;
+pub const computers: comptime_int = sizes.computers;
+/// The protocol's own bound: a computer's row travels with its hosts.
 pub const allowed_hosts_per_computer = 64;
-pub const secrets = 128;
-pub const secret_attachments = 256;
-pub const links = 64;
-pub const ports = 128;
-pub const operations = 128;
-pub const effects = 256;
+pub const secrets: comptime_int = sizes.secrets;
+pub const secret_attachments: comptime_int = sizes.secret_attachments;
+pub const links: comptime_int = sizes.links;
+pub const ports: comptime_int = sizes.ports;
+/// Operations under way. Each holds the one effect it issued, so there are as many effects.
+pub const operations: comptime_int = sizes.operations;
 /// The ring of recent events.
-pub const events = 4096;
+pub const events: comptime_int = sizes.events;
 
 /// The most links one tick of the clock expires. When more are due, the core asks for the
 /// clock again at once.
-pub const link_expiries_per_tick = 32;
+pub const link_expiries_per_tick: comptime_int = sizes.link_expiries_per_tick;
 /// The most events one input can put out: a tick of the clock and its expiries, or a
 /// `secrets.add` and its hosts. One input's events always fit in one `events` message.
 pub const events_per_input_max = link_expiries_per_tick + 8;
 /// Checkpoints whose creation failed, kept so a restore or a fork of one is refused.
-pub const failed_checkpoints = 64;
+pub const failed_checkpoints: comptime_int = sizes.failed_checkpoints;
 /// The most effects one input can put out.
 pub const effects_per_input_max = 1;
 /// The most events one read of the ring hands out.
-pub const read_events_max = 128;
+pub const read_events_max: comptime_int = sizes.read_events_max;
 
 /// How long a link waits for your answer, in awake time.
-pub const link_ttl_ns: u64 = 10 * 60 * 1_000_000_000;
+pub const link_ttl_ns: u64 = sizes.link_ttl_ns;
 /// The first host port given to a port; ports take the lowest free one from here.
 pub const host_port_first: u16 = 49152;
 
@@ -46,7 +99,13 @@ comptime {
     if (events_per_input_max < 2 + api.secret_hosts_max) @compileError("a secret and its hosts must fit in one input");
     if (read_events_max < events_per_input_max) @compileError("a read must hold one whole input");
     if (read_events_max > events) @compileError("a read cannot hold more than the ring");
-    if (effects < operations) @compileError("every operation needs room for its effect");
     if (@as(u32, host_port_first) + ports > std.math.maxInt(u16)) @compileError("host ports overflow");
     if (secret_attachments < secrets) @compileError("every secret needs room for one attachment");
+    // A read answers with every row of these tables in one message.
+    if (computers > @FieldType(api.ComputerList, "rows").capacity) @compileError("`computers.list` cannot hold every computer");
+    if (computers > @FieldType(api.SecretSummary, "attached_computers").capacity) @compileError("a secret's row cannot hold every computer");
+    if (ports > @FieldType(api.PortList, "rows").capacity) @compileError("`ports.list` cannot hold every port");
+    if (sessions == 0 or computers == 0 or secrets == 0 or links == 0 or ports == 0 or operations == 0) {
+        @compileError("a table with no row can hold nothing");
+    }
 }

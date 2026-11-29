@@ -161,9 +161,13 @@ test "a frame that claims another origin is refused, and a socket of computers r
                     try h.versions.append(1);
                     break :blk (try api.encodeToBuffer(api.Hello, &h, raw.buf[api.header_size..])).len;
                 },
-                .request, .read => blk: {
-                    const req: api.Request = .{ .history = history, .call = .{ .engine = .snapshot } };
+                .request => blk: {
+                    const req: api.Request = .{ .history = history, .call = .{ .computers = .{ .start = .{ .computer = @fromBackingInt(1) } } } };
                     break :blk (try api.encodeToBuffer(api.Request, &req, raw.buf[api.header_size..])).len;
+                },
+                .read => blk: {
+                    const req: api.Read = .{ .history = history, .call = .{ .engine = .snapshot } };
+                    break :blk (try api.encodeToBuffer(api.Read, &req, raw.buf[api.header_size..])).len;
                 },
                 .follow => blk: {
                     const f: api.Follow = .{ .history = history, .after = @fromBackingInt(0) };
@@ -299,7 +303,7 @@ test "a secret's value is in no file, snapshot, event, record line or export" {
     const fl = try client_mod.Follower.open(gpa, tmp.path(), .{});
     defer fl.close();
 
-    const main = (try accepted(try cl.call(&.{ .computers = .{ .setup = .{ .name = try api.Name.init("main"), .network_mode = .limited } } }))).computer.?;
+    const main = (try accepted(try cl.call(&.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } }))).computer.computer;
     try support.waitIdle(tmp.path());
     var hosts: api.SecretHosts = .{};
     try hosts.append(try api.Host.init("api.github.com"));
@@ -307,7 +311,7 @@ test "a secret's value is in no file, snapshot, event, record line or export" {
         .name = try api.SecretName.init("github"),
         .allowed_hosts = hosts,
         .value = try api.SecretValue.init(canary),
-    } } }))).secret.?;
+    } } }))).secret.secret;
     _ = try accepted(try cl.call(&.{ .secrets = .{ .attach = .{ .secret = secret, .computer = main, .env_var = try api.EnvVar.init("GITHUB_TOKEN") } } }));
     try support.waitIdle(tmp.path());
     // Short values, such as a digit or a word of the record's own, are taken out of text from
@@ -330,7 +334,7 @@ test "a secret's value is in no file, snapshot, event, record line or export" {
     try testing.expectEqual(api.Reply{ .refused = .invalid_input }, try cl.call(&.{ .checkpoints = .{ .create = .{ .computer = main, .label = try api.Label.init("one " ++ canary) } } }));
     _ = try accepted(try cl.call(&.{ .checkpoints = .{ .create = .{ .computer = main, .label = try api.Label.init("one") } } }));
     try support.waitIdle(tmp.path());
-    const second = (try accepted(try cl.call(&.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } }))).checkpoint.?;
+    const second = (try accepted(try cl.call(&.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } }))).checkpoint.checkpoint;
     try support.waitIdle(tmp.path());
     try testing.expectEqual(@as(usize, 3), r.engine.vault.count());
 
@@ -338,7 +342,7 @@ test "a secret's value is in no file, snapshot, event, record line or export" {
     var events: std.ArrayList(u8) = .empty;
     defer events.deinit(gpa);
     var tries: u32 = 0;
-    while (@backingInt(fl.projection.seq) < r.engine.state().ring.last and tries < 200) : (tries += 1) {
+    while (@backingInt(fl.view().seq) < r.engine.state().ring.last and tries < 200) : (tries += 1) {
         switch (try fl.poll(50)) {
             .events, .none, .resynced => {},
         }
@@ -348,9 +352,9 @@ test "a secret's value is in no file, snapshot, event, record line or export" {
             try events.appendSlice(gpa, t);
         }
     }
-    try testing.expectEqual(r.engine.state().ring.last, @backingInt(fl.projection.seq));
+    try testing.expectEqual(r.engine.state().ring.last, @backingInt(fl.view().seq));
     try expectNoCanary(events.items);
-    const snap = try json.alloc(gpa, client_mod.Projection, fl.projection);
+    const snap = try json.alloc(gpa, client_mod.Projection, fl.view());
     defer gpa.free(snap);
     try testing.expect(std.mem.indexOf(u8, snap, "\"github\"") != null);
     try expectNoCanary(snap);
@@ -455,6 +459,9 @@ test "random peers and frames: only an authenticated, well-formed call changes t
     // The model: how many events the engine has put out. Each session opened puts out one, and
     // the client's own register is the first.
     var expected: u64 = 1;
+    // Sessions open, the client's own included: when the table is full, a new one puts out a
+    // second event, for the session it evicts.
+    var sessions: usize = 1;
     var i: usize = 0;
     while (i < 80) : (i += 1) {
         switch (rng.uintLessThan(u8, 4)) {
@@ -465,7 +472,12 @@ test "random peers and frames: only an authenticated, well-formed call changes t
                 try raw.hello();
                 try socket.sendRaw(raw.fd, raw.buf, .register, 0, 0, 0);
                 try testing.expectEqual(api.Kind.registered, (try raw.next()).?);
-                expected += 1;
+                if (sessions == engine.core.limits.sessions) {
+                    expected += 2;
+                } else {
+                    expected += 1;
+                    sessions += 1;
+                }
             },
             // A peer of another user sends the same.
             1 => {

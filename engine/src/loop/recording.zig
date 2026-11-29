@@ -154,9 +154,9 @@ pub const Recording = struct {
         for (state.links.constSlice()) |*l| try self.links.put(self.gpa, @backingInt(l.id), @backingInt(l.computer));
         for (state.ports.constSlice()) |*p| try self.ports.put(self.gpa, @backingInt(p.id), @backingInt(p.computer));
         for (state.operations.constSlice()) |*o| {
-            try self.ops.put(self.gpa, @backingInt(o.id), .{ .computer = if (o.computer) |c| @backingInt(c) else null, .kind = o.kind });
+            try self.ops.put(self.gpa, @backingInt(o.id), .{ .computer = if (o.computer()) |c| @backingInt(c) else null, .kind = o.kind() });
+            try self.noteEffect(&o.effectRow());
         }
-        for (state.effects.constSlice()) |*e| try self.noteEffect(e);
         if (state.ring.last == 0) return;
         var seq = state.ring.oldest();
         // An input's events are written together: start at the first event of an input.
@@ -166,7 +166,7 @@ pub const Recording = struct {
                 const r = state.ring.get(end) orelse break;
                 if (r.ends_input) break;
             }
-            try self.recordInput(state, seq, end, true, wall_ns);
+            try self.recordInput(state, .{ .first = seq, .last = end }, true, wall_ns);
             seq = end + 1;
         }
     }
@@ -184,11 +184,10 @@ pub const Recording = struct {
         }
     }
 
-    /// Writes the events `first..last` of one input, at the wall time its slot of the log holds,
-    /// and makes them durable.
-    pub fn record(self: *Recording, state: *const core.State, first: u64, last: u64, wall_ns: i64) (WriteError || OpenError)!void {
-        if (first == 0) return;
-        try self.recordInput(state, first, last, false, wall_ns);
+    /// Writes the events one input put out, at the wall time its slot of the log holds, and
+    /// makes them durable.
+    pub fn record(self: *Recording, state: *const core.State, range: core.EventRange, wall_ns: i64) (WriteError || OpenError)!void {
+        try self.recordInput(state, range, false, wall_ns);
     }
 
     /// The number of the last engine event `scope` holds, 0 when it holds none.
@@ -196,7 +195,9 @@ pub const Recording = struct {
         return scope.last_engine_event;
     }
 
-    fn recordInput(self: *Recording, state: *const core.State, first: u64, last: u64, catching_up: bool, wall_ns: i64) (WriteError || OpenError)!void {
+    fn recordInput(self: *Recording, state: *const core.State, range: core.EventRange, catching_up: bool, wall_ns: i64) (WriteError || OpenError)!void {
+        const first = range.first;
+        const last = range.last;
         // The operation this input finished, if any: a checkpoint's line says which operation
         // made it.
         var finished: ?OpInfo = null;

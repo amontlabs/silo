@@ -6,7 +6,7 @@ const ids = @import("ids.zig");
 
 pub const SetupComputer = struct {
     computer: ids.ComputerId,
-    name: api.Name,
+    name: api.ComputerName,
     network_mode: api.NetworkMode,
 };
 pub const CreateCheckpoint = struct {
@@ -18,7 +18,7 @@ pub const ForkComputer = struct {
     source: ids.ComputerId,
     checkpoint: ids.CheckpointId,
     fork: ids.ComputerId,
-    name: api.Name,
+    name: api.ComputerName,
 };
 pub const OpenLink = struct { link: ids.LinkId, computer: ids.ComputerId, url: api.Url };
 pub const OpenPort = struct {

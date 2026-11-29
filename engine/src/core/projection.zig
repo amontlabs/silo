@@ -8,6 +8,8 @@ const api = @import("../protocol/api.zig");
 const ids = @import("ids.zig");
 const limits = @import("limits.zig");
 const state_mod = @import("state.zig");
+const meta = @import("meta.zig");
+const invariants = @import("invariants.zig");
 
 pub const Projection = struct {
     history: ids.HistoryId,
@@ -30,11 +32,9 @@ pub const Projection = struct {
         self.links = state.links;
         self.ports = state.ports;
         self.operations.len = 0;
+        // Both tables have `limits.operations` rows.
         for (state.operations.constSlice()) |*op| {
-            self.operations.append(.{ .id = op.id, .computer = op.computer, .kind = op.kind }) catch |err| switch (err) {
-                // Both tables have `limits.operations` rows.
-                error.Full => return,
-            };
+            self.operations.appendAssumeCapacity(.{ .id = op.id, .computer = op.computer(), .kind = op.kind() });
         }
     }
 
@@ -44,26 +44,22 @@ pub const Projection = struct {
         self.seq = other.seq;
         self.computers.len = other.computers.len;
         for (other.computers.constSlice(), self.computers.items[0..other.computers.len]) |*from, *to| {
-            to.id = from.id;
-            to.name = from.name;
-            to.role = from.role;
-            to.state = from.state;
-            to.network_mode = from.network_mode;
-            to.last_checkpoint = from.last_checkpoint;
-            to.parent_checkpoint = from.parent_checkpoint;
-            to.op = from.op;
-            copyList(&to.hosts, &from.hosts);
+            meta.copyRow(api.ComputerRow, to, from);
         }
         self.secrets.len = other.secrets.len;
         for (other.secrets.constSlice(), self.secrets.items[0..other.secrets.len]) |*from, *to| {
-            to.id = from.id;
-            to.name = from.name;
-            copyList(&to.hosts, &from.hosts);
+            meta.copyRow(api.SecretRow, to, from);
         }
-        copyList(&self.attachments, &other.attachments);
-        copyList(&self.links, &other.links);
-        copyList(&self.ports, &other.ports);
-        copyList(&self.operations, &other.operations);
+        meta.copyList(&self.attachments, &other.attachments);
+        meta.copyList(&self.links, &other.links);
+        meta.copyList(&self.ports, &other.ports);
+        meta.copyList(&self.operations, &other.operations);
+    }
+
+    /// Fails unless everything that holds of a state a client shows holds of this one
+    /// (`invariants.zig`).
+    pub fn check(self: *const Projection) invariants.InvariantError!void {
+        return invariants.checkProjection(self);
     }
 
     pub const ApplyError = error{
@@ -206,6 +202,13 @@ pub const Follower = struct {
         self.staged.len = 0;
     }
 
+    /// Starts again from the whole state as the engine sent it.
+    pub fn resetTo(self: *Follower, whole: *const Projection) void {
+        self.shown = 0;
+        self.views[0].copyFrom(whole);
+        self.staged.len = 0;
+    }
+
     /// Takes the next event of `history`. A failure leaves the view as it was; the client then
     /// starts again from the whole state.
     pub fn receive(self: *Follower, history: ids.HistoryId, record: *const api.EventRecord) ReceiveError!void {
@@ -224,11 +227,6 @@ pub const Follower = struct {
         self.shown = hidden_index;
     }
 };
-
-fn copyList(to: anytype, from: anytype) void {
-    to.len = from.len;
-    @memcpy(to.items[0..from.len], from.items[0..from.len]);
-}
 
 fn append(list: anytype, item: @TypeOf(list.*).Item) Projection.ApplyError!void {
     list.append(item) catch |err| switch (err) {

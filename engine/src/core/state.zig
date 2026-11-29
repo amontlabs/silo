@@ -7,29 +7,227 @@ const ids = @import("ids.zig");
 const limits = @import("limits.zig");
 const events = @import("events.zig");
 const effects = @import("effects.zig");
+const moves = @import("moves.zig");
+const invariants = @import("invariants.zig");
 
-/// A caller's session (`call-ids`): the number and the reply of its last request.
-pub const Session = struct {
-    id: ids.SessionId,
-    /// 0 before the session's first request.
-    last_number: u64,
+/// A session's last request and its reply, kept to answer a repeat of it.
+pub const LastCall = struct {
+    number: u64,
     content_hash: [32]u8,
     reply: api.Reply,
+};
+
+/// A caller's session (`call-ids`).
+pub const Session = struct {
+    id: ids.SessionId,
+    /// Null before the session's first request.
+    last: ?LastCall,
     /// The input that last used this session; the session used longest ago is evicted first.
     last_input: u64,
 };
 
-pub const Operation = struct {
-    id: ids.OperationId,
-    computer: ?ids.ComputerId,
-    kind: api.OperationKind,
-    effect: ids.EffectId,
-    /// The state the computer goes back to when the operation fails, for one that changes it.
-    before: ?api.ComputerState,
-    /// For an operation that opens or closes a one-shot port: the port already forwarded its
-    /// one response, so it closes whatever the driver answers.
+/// A control under way: the state its computer goes back to if the driver fails.
+pub const Controlling = struct {
+    control: moves.Control,
+    computer: ids.ComputerId,
+    before: api.ComputerState,
+};
+
+/// A restore under way: the state its computer is in again once the driver has answered.
+pub const Restoring = struct {
+    computer: ids.ComputerId,
+    checkpoint: ids.CheckpointId,
+    before: api.ComputerState,
+};
+
+/// An approved link with a callback, being opened. `port_finished`: the one-shot port already
+/// forwarded its one response, so it closes whatever the driver answers.
+pub const OpeningLinkPort = struct {
+    link: effects.OpenLink,
+    port: effects.OpenPort,
     port_finished: bool,
 };
+
+pub const OpeningPort = struct {
+    port: effects.OpenPort,
+    port_finished: bool,
+};
+
+pub const ClosingPort = struct {
+    port: ids.PortId,
+    computer: ids.ComputerId,
+    port_finished: bool,
+};
+
+/// What an operation under way does, with what it needs to end. Its effect, its kind and its
+/// computer are all read from this one value, so they cannot disagree.
+pub const Work = union(enum(u8)) {
+    setup: effects.SetupComputer = 1,
+    fork: effects.ForkComputer = 2,
+    control: Controlling = 3,
+    restore: Restoring = 4,
+    set_mode: api.SetMode = 5,
+    allow_host: api.HostChange = 6,
+    revoke_host: api.HostChange = 7,
+    attach_secret: api.Attach = 8,
+    detach_secret: api.Detach = 9,
+    delete_secret: api.SecretRef = 10,
+    create_checkpoint: effects.CreateCheckpoint = 11,
+    open_link: effects.OpenLink = 12,
+    open_link_and_callback: OpeningLinkPort = 13,
+    open_port: OpeningPort = 14,
+    close_port: ClosingPort = 15,
+};
+
+/// An operation under way, and the one effect it issued. One row holds both, so there is never
+/// an operation without its effect, nor an effect without its operation.
+pub const Operation = struct {
+    id: ids.OperationId,
+    effect: ids.EffectId,
+    work: Work,
+
+    pub fn kind(self: *const Operation) api.OperationKind {
+        return switch (self.work) {
+            .setup => .setup,
+            .fork => .fork,
+            .control => |w| switch (w.control) {
+                .start => .start,
+                .stop => .stop,
+                .pause => .pause,
+                .@"resume" => .@"resume",
+                .drop => .drop,
+            },
+            .restore => .restore_checkpoint,
+            .set_mode => .set_mode,
+            .allow_host => .allow_host,
+            .revoke_host => .revoke_host,
+            .attach_secret => .attach_secret,
+            .detach_secret => .detach_secret,
+            .delete_secret => .delete_secret,
+            .create_checkpoint => .create_checkpoint,
+            .open_link, .open_link_and_callback => .open_link,
+            .open_port => .open_port,
+            .close_port => .close_port,
+        };
+    }
+
+    /// The computer the operation is about, if it is about one.
+    pub fn computer(self: *const Operation) ?ids.ComputerId {
+        return switch (self.work) {
+            .setup => |*w| w.computer,
+            .fork => |*w| w.fork,
+            .control => |w| w.computer,
+            .restore => |w| w.computer,
+            .set_mode => |w| w.computer,
+            .allow_host, .revoke_host => |*w| w.computer,
+            .attach_secret => |*w| w.computer,
+            .detach_secret => |w| w.computer,
+            .delete_secret => null,
+            .create_checkpoint => |*w| w.computer,
+            .open_link => |*w| w.computer,
+            .open_link_and_callback => |*w| w.link.computer,
+            .open_port => |*w| w.port.computer,
+            .close_port => |w| w.computer,
+        };
+    }
+
+    /// The computer the operation holds until it ends, if it holds one: no other operation that
+    /// holds a computer starts on it meanwhile.
+    pub fn holds(self: *const Operation) ?ids.ComputerId {
+        return switch (self.work) {
+            .setup => |*w| w.computer,
+            .fork => |*w| w.fork,
+            .control => |w| w.computer,
+            .restore => |w| w.computer,
+            .create_checkpoint => |*w| w.computer,
+            .set_mode, .allow_host, .revoke_host, .attach_secret, .detach_secret, .delete_secret => null,
+            .open_link, .open_link_and_callback, .open_port, .close_port => null,
+        };
+    }
+
+    /// What a driver is asked to do for this operation.
+    pub fn effectRow(self: *const Operation) effects.EffectRow {
+        return .{ .id = self.effect, .op = self.id, .effect = effectOf(&self.work) };
+    }
+};
+
+fn effectOf(work: *const Work) effects.Effect {
+    return switch (work.*) {
+        .setup => |w| .{ .setup_computer = w },
+        .fork => |w| .{ .fork_computer = w },
+        .control => |w| controlEffect(w.control, .{ .computer = w.computer }),
+        .restore => |w| .{ .restore_checkpoint = .{ .computer = w.computer, .checkpoint = w.checkpoint } },
+        .set_mode => |w| .{ .update_network_mode = w },
+        .allow_host => |w| .{ .allow_host = w },
+        .revoke_host => |w| .{ .revoke_host = w },
+        .attach_secret => |w| .{ .attach_secret = w },
+        .detach_secret => |w| .{ .detach_secret = w },
+        .delete_secret => |w| .{ .delete_secret = w },
+        .create_checkpoint => |w| .{ .create_checkpoint = w },
+        .open_link => |w| .{ .open_link = w },
+        .open_link_and_callback => |w| .{ .open_link_and_callback = .{ .link = w.link, .port = w.port } },
+        .open_port => |w| .{ .open_port = w.port },
+        .close_port => |w| .{ .close_port = .{ .port = w.port } },
+    };
+}
+
+fn controlEffect(control: moves.Control, ref: api.ComputerRef) effects.Effect {
+    return switch (control) {
+        .start => .{ .start_computer = ref },
+        .stop => .{ .stop_computer = ref },
+        .pause => .{ .pause_computer = ref },
+        .@"resume" => .{ .resume_computer = ref },
+        .drop => .{ .drop_computer = ref },
+    };
+}
+
+/// Whether an operation of `kind` holds its computer until it ends. A client is told the kind
+/// of an operation, and learns from it what the operation holds.
+pub fn holdsComputer(kind: api.OperationKind) bool {
+    return switch (kind) {
+        .setup, .start, .stop, .pause, .@"resume", .drop, .create_checkpoint, .restore_checkpoint, .fork => true,
+        .set_mode, .allow_host, .revoke_host, .attach_secret, .detach_secret, .delete_secret => false,
+        .open_link, .open_port, .close_port => false,
+    };
+}
+
+/// What an operation under way works on, to refuse a call that would race with it.
+pub const Touch = union(enum) {
+    /// A computer's own state: its setup, a control of it.
+    computer: ids.ComputerId,
+    /// A fork being made, and the computer it is made from, which it reads.
+    fork: struct { fork: ids.ComputerId, source: ids.ComputerId },
+    network_mode: ids.ComputerId,
+    host: struct { computer: ids.ComputerId, host: *const api.Host, allows: bool },
+    attach: struct { computer: ids.ComputerId, secret: ids.SecretId, env_var: *const api.EnvVar },
+    detach: struct { computer: ids.ComputerId, secret: ids.SecretId },
+    /// A secret being deleted.
+    secret: ids.SecretId,
+    checkpoint_being_made: struct { computer: ids.ComputerId, checkpoint: ids.CheckpointId },
+    restore: ids.ComputerId,
+    link: ids.ComputerId,
+    port: struct { computer: ids.ComputerId, port: ids.PortId },
+};
+
+pub fn touches(work: *const Work) Touch {
+    return switch (work.*) {
+        .setup => |*w| .{ .computer = w.computer },
+        .fork => |*w| .{ .fork = .{ .fork = w.fork, .source = w.source } },
+        .control => |w| .{ .computer = w.computer },
+        .restore => |w| .{ .restore = w.computer },
+        .set_mode => |w| .{ .network_mode = w.computer },
+        .allow_host => |*w| .{ .host = .{ .computer = w.computer, .host = &w.host, .allows = true } },
+        .revoke_host => |*w| .{ .host = .{ .computer = w.computer, .host = &w.host, .allows = false } },
+        .attach_secret => |*w| .{ .attach = .{ .computer = w.computer, .secret = w.secret, .env_var = &w.env_var } },
+        .detach_secret => |w| .{ .detach = .{ .computer = w.computer, .secret = w.secret } },
+        .delete_secret => |w| .{ .secret = w.secret },
+        .create_checkpoint => |*w| .{ .checkpoint_being_made = .{ .computer = w.computer, .checkpoint = w.checkpoint } },
+        .open_link => |*w| .{ .link = w.computer },
+        .open_link_and_callback => |*w| .{ .port = .{ .computer = w.port.computer, .port = w.port.port } },
+        .open_port => |*w| .{ .port = .{ .computer = w.port.computer, .port = w.port.port } },
+        .close_port => |w| .{ .port = .{ .computer = w.computer, .port = w.port } },
+    };
+}
 
 /// The next id of each kind. Counters only grow.
 pub const Counters = struct {
@@ -56,8 +254,8 @@ pub const State = struct {
     attachments: api.List(api.AttachmentRow, limits.secret_attachments),
     links: api.List(api.LinkRow, limits.links),
     ports: api.List(api.PortRow, limits.ports),
+    /// The operations under way, each with its effect.
     operations: api.List(Operation, limits.operations),
-    effects: api.List(effects.EffectRow, limits.effects),
     /// Checkpoints whose creation failed lately, so a restore or a fork of one is refused. The
     /// catalog on disk is the authority for older ones.
     failed_checkpoints: api.List(ids.CheckpointId, limits.failed_checkpoints),
@@ -76,13 +274,18 @@ pub const State = struct {
         self.links.len = 0;
         self.ports.len = 0;
         self.operations.len = 0;
-        self.effects.len = 0;
         self.failed_checkpoints.len = 0;
         self.ring.last = 0;
     }
 
     pub fn lastEvent(self: *const State) ids.EventSeq {
         return ids.make(ids.EventSeq, self.ring.last);
+    }
+
+    /// Fails unless everything that holds of a state between two inputs holds of this one
+    /// (`invariants.zig`).
+    pub fn check(self: *const State) invariants.InvariantError!void {
+        return invariants.checkState(self);
     }
 };
 
