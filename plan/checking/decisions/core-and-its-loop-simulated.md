@@ -19,3 +19,11 @@ The options:
 
 Recommended: the core and its loop. `liveness-has-a-number` already requires each liveness property
 to have its number, and this is where that number is checked.
+
+## Recorder storage scope and judge check (29 November 2026)
+
+An agent's part, 29 November 2026.
+
+A second agent, as `judge`, reviewed this entry under `owners-part-on-engine` and agreed it qualifies for `--by agents` and belongs in `mvp` right after `engine-program-and-clients`: `core-simulator` was agent-taken, this entry sets no word, principle or property and changes nothing user-visible, and a check can show it holds (planted faults in the loop and recorder must be caught, and the source check refuses direct OS calls in `src/loop/` and `src/recorder/`).
+
+The judge noted that "the loop that feeds it" left ambiguous whether the recorder's storage sits inside the simulated disk and clock interface, even though recovery, flush, torn-rotation and deleted-scope bugs happened across both `loop/` and `recorder/`. The answer includes the recorder's storage so that the whole persistence and recovery boundary is simulated deterministically from the start of MVP.
