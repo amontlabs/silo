@@ -31,6 +31,11 @@ fn Queue(comptime T: type, comptime capacity: usize) type {
             self.len += 1;
         }
 
+        fn peek(self: *const Self) ?*const T {
+            if (self.len == 0) return null;
+            return &self.items[self.head];
+        }
+
         fn pop(self: *Self) ?T {
             if (self.len == 0) return null;
             const item = self.items[self.head];
@@ -41,13 +46,23 @@ fn Queue(comptime T: type, comptime capacity: usize) type {
     };
 }
 
+/// An item of a queue, with the number of its place among everything the sink took.
+fn Numbered(comptime T: type) type {
+    return struct { seq: u64, item: T };
+}
+
 /// What drivers hand back to the engine, from any thread. Results and observations each have a
-/// queue of their own: however many observations the programs inside the computers cause, the
-/// answer to an effect always has its place, and is taken first.
+/// queue of their own, so however many observations the programs inside the computers cause, the
+/// answer to an effect always has its place. Both leave in the order they came: each is numbered
+/// as it is taken in, under the lock, and `take` hands out whichever of the two oldest has the
+/// lower number. A port that finished is never seen after the drop of its computer that came
+/// later.
 pub const Sink = struct {
     mutex: sys.Mutex = .{},
-    results: Queue(DriverResult, results_capacity) = .{},
-    observations: Queue(Observation, observations_capacity) = .{},
+    results: Queue(Numbered(DriverResult), results_capacity) = .{},
+    observations: Queue(Numbered(Observation), observations_capacity) = .{},
+    /// The number the next result or observation takes.
+    next_seq: u64 = 0,
     wake: ?*sys.Wake = null,
 
     /// One result for every operation that can be under way: each has one effect, answered once.
@@ -64,25 +79,28 @@ pub const Sink = struct {
     pub fn complete(self: *Sink, row: *const EffectRow, outcome: core.effects.DriverOutcome) error{Full}!void {
         self.mutex.lock();
         defer self.mutex.unlock();
-        try self.results.push(.{ .effect = row.id, .op = row.op, .outcome = outcome });
+        try self.results.push(.{ .seq = self.next_seq, .item = .{ .effect = row.id, .op = row.op, .outcome = outcome } });
+        self.next_seq += 1;
         if (self.wake) |w| w.signal();
     }
 
     pub fn observe(self: *Sink, observation: Observation) error{Full}!void {
         self.mutex.lock();
         defer self.mutex.unlock();
-        try self.observations.push(observation);
+        try self.observations.push(.{ .seq = self.next_seq, .item = observation });
+        self.next_seq += 1;
         if (self.wake) |w| w.signal();
     }
 
-    /// Takes the oldest result, or the oldest observation when no result waits. A result is
-    /// the end of an operation a caller waits on, and each one taken frees a row.
+    /// Takes the oldest result or observation, whichever came first.
     pub fn take(self: *Sink) ?Pending {
         self.mutex.lock();
         defer self.mutex.unlock();
-        if (self.results.pop()) |result| return .{ .driver = result };
-        if (self.observations.pop()) |observation| return .{ .observation = observation };
-        return null;
+        const result_first = if (self.results.peek()) |r|
+            if (self.observations.peek()) |o| r.seq < o.seq else true
+        else if (self.observations.peek() != null) false else return null;
+        if (result_first) return .{ .driver = self.results.pop().?.item };
+        return .{ .observation = self.observations.pop().?.item };
     }
 };
 
@@ -286,7 +304,7 @@ test "the local driver completes metadata and fails what needs a helper" {
     try std.testing.expectEqual(@as(u64, 1), local.unavailable);
 }
 
-test "observations never keep a driver's result out of the sink" {
+test "observations never keep a driver's result out of the sink, nor results an observation" {
     const sink = try std.testing.allocator.create(Sink);
     defer std.testing.allocator.destroy(sink);
     sink.* = .{};
@@ -314,7 +332,14 @@ test "observations never keep a driver's result out of the sink" {
     // One answer more than there can be operations is refused: it is not one of theirs.
     const extra: EffectRow = .{ .id = @fromBackingInt(n), .op = @fromBackingInt(n), .effect = .{ .delete_secret = .{ .secret = @fromBackingInt(1) } } };
     try std.testing.expectError(error.Full, sink.complete(&extra, .ok));
-    // Results are handed out first, in the order they came, then the observations.
+    // Everything leaves in the order it came: the observations, then the results.
+    var observed: usize = 0;
+    while (observed < taken) : (observed += 1) {
+        switch (sink.take().?) {
+            .observation => {},
+            .driver => return error.TestUnexpectedResult,
+        }
+    }
     n = 1;
     while (n <= core.limits.operations) : (n += 1) {
         switch (sink.take().?) {
@@ -322,14 +347,7 @@ test "observations never keep a driver's result out of the sink" {
             .observation => return error.TestUnexpectedResult,
         }
     }
-    var observed: usize = 0;
-    while (sink.take()) |pending| : (observed += 1) {
-        switch (pending) {
-            .observation => {},
-            .driver => return error.TestUnexpectedResult,
-        }
-    }
-    try std.testing.expectEqual(taken, observed);
+    try std.testing.expect(sink.take() == null);
 }
 
 test "a mock driver with faults fails some effects, and never restores a checkpoint it did not make" {
@@ -370,4 +388,35 @@ test "a mock driver with faults fails some effects, and never restores a checkpo
         }
     }
     try std.testing.expectEqual(@as(u64, 2), failing.failed);
+}
+
+test "results and observations leave the sink in the order they came" {
+    const sink = try std.testing.allocator.create(Sink);
+    defer std.testing.allocator.destroy(sink);
+    sink.* = .{};
+    // A port that finished, then the drop of its computer done, then another port: the loop
+    // sees them in that order, never the drop before the port it ended.
+    const row: EffectRow = .{ .id = @fromBackingInt(1), .op = @fromBackingInt(1), .effect = .{ .drop_computer = .{ .computer = @fromBackingInt(1) } } };
+    try sink.observe(.{ .port_finished = .{ .port = @fromBackingInt(1) } });
+    try sink.complete(&row, .ok);
+    try sink.observe(.{ .port_finished = .{ .port = @fromBackingInt(2) } });
+    try std.testing.expectEqual(@as(u64, 1), @backingInt(sink.take().?.observation.port_finished.port));
+    try std.testing.expectEqual(@as(u64, 1), @backingInt(sink.take().?.driver.effect));
+    try std.testing.expectEqual(@as(u64, 2), @backingInt(sink.take().?.observation.port_finished.port));
+    try std.testing.expect(sink.take() == null);
+
+    // Results that fill their queue leave every observation its place, and both keep their order.
+    var n: u64 = 1;
+    while (n <= core.limits.operations) : (n += 1) {
+        const r: EffectRow = .{ .id = @fromBackingInt(n), .op = @fromBackingInt(n), .effect = .{ .delete_secret = .{ .secret = @fromBackingInt(1) } } };
+        try sink.complete(&r, .ok);
+    }
+    try std.testing.expectError(error.Full, sink.complete(&row, .ok));
+    var k: u64 = 1;
+    while (k <= Sink.observations_capacity) : (k += 1) try sink.observe(.{ .port_finished = .{ .port = @fromBackingInt(k) } });
+    n = 1;
+    while (n <= core.limits.operations) : (n += 1) try std.testing.expectEqual(n, @backingInt(sink.take().?.driver.effect));
+    k = 1;
+    while (k <= Sink.observations_capacity) : (k += 1) try std.testing.expectEqual(k, @backingInt(sink.take().?.observation.port_finished.port));
+    try std.testing.expect(sink.take() == null);
 }

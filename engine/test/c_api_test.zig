@@ -83,7 +83,7 @@ test "the header's numbers and layouts are the library's" {
     inline for (@typeInfo(silo.Code).@"enum".field_names) |name| {
         try testing.expectEqual(@as(i64, @backingInt(@field(silo.Code, name))), @as(i64, @field(h, "SILO_" ++ upper(name))));
     }
-    inline for (.{ .{ silo.SiloStr, h.SiloStr }, .{ silo.SiloBuf, h.SiloBuf }, .{ silo.SiloStatus, h.SiloStatus }, .{ silo.SiloAccepted, h.SiloAccepted }, .{ silo.SiloOptI64, h.SiloOptI64 }, .{ silo.SiloOptU32, h.SiloOptU32 }, .{ silo.SiloFollow, h.SiloFollow } }) |pair| {
+    inline for (.{ .{ silo.SiloStr, h.SiloStr }, .{ silo.SiloBuf, h.SiloBuf }, .{ silo.SiloStatus, h.SiloStatus }, .{ silo.SiloAccepted, h.SiloAccepted }, .{ silo.SiloOptI64, h.SiloOptI64 }, .{ silo.SiloOptU32, h.SiloOptU32 }, .{ silo.SiloOptU64, h.SiloOptU64 }, .{ silo.SiloFollow, h.SiloFollow } }) |pair| {
         try testing.expectEqual(@sizeOf(pair[1]), @sizeOf(pair[0]));
         inline for (@typeInfo(pair[0]).@"struct".field_names) |f| {
             try testing.expectEqual(@offsetOf(pair[1], f), @offsetOf(pair[0], f));
@@ -678,6 +678,26 @@ test "a snapshot after an input that failed is the last whole state, and the nex
     try testing.expectEqual(silo.follow_resync, f.kind);
 }
 
+test "the C interface is the app's: its calls and its follows say so" {
+    try begin();
+    defer endChecked();
+    var tmp = try support.TmpDir.make("c-role");
+    defer tmp.remove();
+    const fake = try support.FakeEngine.start(gpa, tmp.path(), @fromBackingInt(0xfa4e), &.{&.{}});
+    defer fake.stop();
+    var a: silo.SiloClient = 0;
+    try expectOk(silo.silo_client_open(str(tmp.path()), &a));
+    defer _ = silo.silo_client_close(a);
+    var f: silo.SiloFollow = undefined;
+    try expectOk(silo.silo_engine_follow(a, 2000, &f));
+    _ = silo.silo_buf_free(&f.events_json);
+    var roles_buf: [16]api.ClientRole = undefined;
+    const roles = fake.rolesSeen(&roles_buf);
+    // One hello for the calls, one for the follower.
+    try testing.expect(roles.len >= 2);
+    for (roles) |role| try testing.expectEqual(api.ClientRole.app, role);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Every exported function
 // ---------------------------------------------------------------------------------------------
@@ -720,6 +740,65 @@ test "the library exports the functions the header declares, and no other" {
         }
     }
     try testing.expectEqual(@as(usize, 44), exported.len);
+}
+
+/// Whether the library's type `Z` and the header's type `C` are the same to C: integers of one
+/// size and sign, pointers to the same type with the same `const`, and structs of the same
+/// fields at the same offsets.
+fn sameToC(comptime Z: type, comptime C: type) bool {
+    @setEvalBranchQuota(100_000);
+    return switch (@typeInfo(Z)) {
+        .int => |zi| switch (@typeInfo(C)) {
+            .int => |ci| zi.bits == ci.bits and zi.signedness == ci.signedness,
+            else => false,
+        },
+        .bool => C == bool,
+        .void => C == void,
+        .optional => |o| switch (@typeInfo(o.child)) {
+            .pointer => sameToC(o.child, C),
+            else => false,
+        },
+        .pointer => |zp| switch (@typeInfo(C)) {
+            .pointer => |cp| zp.attrs.@"const" == cp.attrs.@"const" and (zp.child == anyopaque and cp.child == anyopaque or sameToC(zp.child, cp.child)),
+            .optional => |co| sameToC(Z, co.child),
+            else => false,
+        },
+        .@"struct" => |zs| switch (@typeInfo(C)) {
+            .@"struct" => |cs| blk: {
+                if (zs.layout != .@"extern" or cs.layout != .@"extern" or @sizeOf(Z) != @sizeOf(C)) break :blk false;
+                if (zs.field_names.len != cs.field_names.len) break :blk false;
+                for (zs.field_names, zs.field_types, cs.field_names, cs.field_types) |zn, zt, cn, ct| {
+                    if (!std.mem.eql(u8, zn, cn) or @offsetOf(Z, zn) != @offsetOf(C, cn) or !sameToC(zt, ct)) break :blk false;
+                }
+                break :blk true;
+            },
+            else => false,
+        },
+        else => false,
+    };
+}
+
+test "every function the library exports has the type the header declares" {
+    comptime {
+        @setEvalBranchQuota(1_000_000);
+        for (exported) |name| {
+            const z = @typeInfo(@TypeOf(@field(silo, name))).@"fn";
+            const c = @typeInfo(@TypeOf(@field(h, name))).@"fn";
+            if (z.param_types.len != c.param_types.len) @compileError(name ++ " takes another number of arguments than the header says");
+            if (z.attrs.varargs or c.attrs.varargs) @compileError(name ++ " takes a variable number of arguments");
+            if (!std.meta.eql(z.attrs.@"callconv", c.attrs.@"callconv")) @compileError(name ++ " is not called as the header says");
+            for (z.param_types, c.param_types, 0..) |zt, ct, i| {
+                if (!sameToC(zt.?, ct.?)) @compileError(std.fmt.comptimePrint("{s}: argument {d} is {s} in the library and {s} in the header", .{ name, i, @typeName(zt.?), @typeName(ct.?) }));
+            }
+            if (!sameToC(z.return_type.?, c.return_type.?)) @compileError(name ++ " returns another type than the header says");
+        }
+    }
+    // The comparison itself tells types apart.
+    try testing.expect(comptime sameToC(silo.SiloStatus, h.SiloStatus));
+    try testing.expect(comptime !sameToC(silo.SiloOptU32, h.SiloOptU64));
+    try testing.expect(comptime !sameToC(i32, u32));
+    try testing.expect(comptime !sameToC(*silo.SiloBuf, [*c]const h.SiloBuf));
+    try testing.expect(comptime !sameToC(silo.SiloOptI64, h.SiloOptU64));
 }
 
 /// Which exported functions the test below called.

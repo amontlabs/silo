@@ -1249,7 +1249,9 @@ pub const Engine = struct {
                 .created_at_ns = json.parseRfc3339(m.time) orelse 0,
                 .trigger = .asked,
                 .label = labelOf(&p.lines[m.index]),
-                .parent = switch (parentOf(&p.lines[m.index])) {
+                .parent = switch (parentOf(&p.lines[m.index]) catch |err| switch (err) {
+                    error.Damaged => return self.refuse(.log_damaged),
+                }) {
                     .checkpoint => |parent| @fromBackingInt(parent),
                     .none => null,
                     // A line written before lines named their parent: the checkpoint taken
@@ -1593,12 +1595,14 @@ const LineParent = union(enum) {
     checkpoint: u64,
 };
 
-fn parentOf(l: *const receipts.Line) LineParent {
+/// The parent a checkpoint's line names. A line with no `parent` was written before lines named
+/// one; a `parent` that is there and is neither null nor a checkpoint's number is damage.
+fn parentOf(l: *const receipts.Line) error{Damaged}!LineParent {
     const v = l.object.get("parent") orelse return .not_written;
     return switch (v) {
         .null => .none,
-        .integer => |n| if (n > 0) .{ .checkpoint = @intCast(n) } else .not_written,
-        .bool, .float, .number_string, .string, .array, .object => .not_written,
+        .integer => |n| if (n > 0) .{ .checkpoint = @intCast(n) } else error.Damaged,
+        .bool, .float, .number_string, .string, .array, .object => error.Damaged,
     };
 }
 
@@ -1661,7 +1665,26 @@ test "a checkpoint's line names its parent, and one that does not falls back" {
         \\
     );
     try std.testing.expectEqual(@as(usize, 3), lines.len);
-    try std.testing.expectEqual(LineParent.none, parentOf(&lines[0]));
-    try std.testing.expectEqual(LineParent{ .checkpoint = 1 }, parentOf(&lines[1]));
-    try std.testing.expectEqual(LineParent.not_written, parentOf(&lines[2]));
+    try std.testing.expectEqual(LineParent.none, try parentOf(&lines[0]));
+    try std.testing.expectEqual(LineParent{ .checkpoint = 1 }, try parentOf(&lines[1]));
+    try std.testing.expectEqual(LineParent.not_written, try parentOf(&lines[2]));
+}
+
+test "a parent that is there and does not read is damage, never a line written before parents" {
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const bad = [_][]const u8{ "0", "-1", "\"x\"", "\"1\"", "true", "false", "1.5", "{}", "[1]" };
+    for (bad) |value| {
+        const text = try std.fmt.allocPrint(arena.allocator(),
+            \\{{"v":1,"seq":1,"prev":"","time":"2026-01-01T00:00:00.000000000Z","source":"engine","is":"fact","kind":"computer_checkpoint","computer":1,"checkpoint":2,"parent":{s},"taken":true,"label":null}}
+            \\
+        , .{value});
+        const lines = try receipts.parseLines(arena.allocator(), text);
+        try std.testing.expectEqual(@as(usize, 1), lines.len);
+        std.testing.expectError(error.Damaged, parentOf(&lines[0])) catch |err| {
+            std.debug.print("parent {s}\n", .{value});
+            return err;
+        };
+    }
 }

@@ -416,8 +416,10 @@ fn control(ctx: *Ctx, id: ids.ComputerId, control_kind: moves.Control) Error!api
     const state = ctx.state;
     const i = state_mod.indexOf(&state.computers, id) orelse return refuse(.unknown_computer);
     const c = &state.computers.items[i];
-    if (moves.beingMadeOrDropped(c.state)) return refuse(.operation_under_way);
+    // A refusal that holds in every state comes first: main is never dropped, even while it is
+    // being made.
     if (moves.refusedInEveryState(control_kind, c.role)) |code| return refuse(code);
+    if (moves.beingMadeOrDropped(c.state)) return refuse(.operation_under_way);
     if (c.op != null) return refuse(.operation_under_way);
     switch (control_kind) {
         // A computer is dropped only with nothing under way on it.
@@ -1090,4 +1092,22 @@ fn clock(ctx: *Ctx, c: input.Clock) Error!void {
             i += 1;
         }
     }
+}
+
+test {
+    // The files of the core: their tests run with it.
+    _ = checked;
+    _ = state_mod;
+    _ = sessions;
+    _ = ids;
+    _ = limits;
+    _ = input;
+    _ = events;
+    _ = effects;
+    _ = moves;
+    _ = projection;
+    _ = invariants;
+    _ = codec;
+    _ = planted;
+    _ = meta;
 }

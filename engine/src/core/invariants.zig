@@ -73,6 +73,12 @@ pub const InvariantError = error{
     FromTheFuture,
     /// A counter, the clock or the number of the last input or event is lower than it was.
     WentBackwards,
+    /// A fork does not name the checkpoint it was made from, or main names one: main is made
+    /// from nothing, and a fork from a checkpoint.
+    ParentCheckpointWrong,
+    /// An operation under way restores or forks a checkpoint that failed, or that another
+    /// operation is still making.
+    CheckpointUnusable,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -428,9 +434,13 @@ fn hostsUnique(hosts: []const api.Host) InvariantError!void {
 fn checkComputers(computers: []const api.ComputerRow) InvariantError!void {
     var mains: usize = 0;
     for (computers, 0..) |*c, i| {
+        // Main is made from nothing, and a fork from the checkpoint it names.
         switch (c.role) {
-            .main => mains += 1,
-            .fork => {},
+            .main => {
+                mains += 1;
+                if (c.parent_checkpoint != null) return error.ParentCheckpointWrong;
+            },
+            .fork => if (c.parent_checkpoint == null) return error.ParentCheckpointWrong,
         }
         for (computers[0..i]) |*earlier| {
             if (earlier.name.eql(&c.name)) return error.NameNotUnique;
@@ -611,6 +621,20 @@ fn hostListed(c: *const api.ComputerRow, host: *const api.Host) bool {
     return false;
 }
 
+/// Fails when `checkpoint` failed, or another operation under way is still making it: such a
+/// checkpoint is never restored or forked.
+fn checkpointUsable(state: *const State, checkpoint: ids.CheckpointId) InvariantError!void {
+    for (state.failed_checkpoints.constSlice()) |failed| {
+        if (failed == checkpoint) return error.CheckpointUnusable;
+    }
+    for (state.operations.constSlice()) |*op| {
+        switch (state_mod.touches(&op.work)) {
+            .checkpoint_being_made => |made| if (made.checkpoint == checkpoint) return error.CheckpointUnusable,
+            .computer, .fork, .network_mode, .host, .attach, .detach, .secret, .restore, .link, .port => {},
+        }
+    }
+}
+
 /// No operation works on a computer being made or dropped but the one that makes or drops it,
 /// no two work on the same thing, and each can still do what it was started to do.
 fn checkOperations(state: *const State) InvariantError!void {
@@ -654,7 +678,9 @@ fn checkOperations(state: *const State) InvariantError!void {
                 }
             },
             .detach_secret => |w| if (state_mod.indexOfAttachment(state, w.secret, w.computer) == null) return error.OperationCannotFinish,
-            .setup, .fork, .control, .restore, .set_mode, .delete_secret, .create_checkpoint => {},
+            .restore => |w| try checkpointUsable(state, w.checkpoint),
+            .fork => |*w| try checkpointUsable(state, w.checkpoint),
+            .setup, .control, .set_mode, .delete_secret, .create_checkpoint => {},
             .open_link, .open_link_and_callback, .open_port, .close_port => {},
         }
     }
@@ -758,6 +784,7 @@ fn passed(result: InvariantError!void) bool {
         error.HostPortNotUnique, error.HostPortOutOfRange, error.GuestPortNotUnique => return false,
         error.ComputerHeldWrongly, error.OperationRacesSetupOrDrop, error.OperationsRace, error.OperationCannotFinish => return false,
         error.PortStateMismatch, error.RingDamaged, error.FromTheFuture, error.WentBackwards => return false,
+        error.ParentCheckpointWrong, error.CheckpointUnusable => return false,
     };
     return true;
 }
@@ -883,6 +910,10 @@ pub const Planted = enum {
     ring_ends_inside_an_input,
     link_from_the_future,
     counter_went_back,
+    fork_with_no_parent,
+    main_with_a_parent,
+    restore_of_a_failed_checkpoint,
+    restore_of_a_checkpoint_being_made,
 };
 
 /// The failure each planted violation is caught as.
@@ -909,6 +940,8 @@ pub fn caughtAs(fault: Planted) InvariantError {
         .ring_ends_inside_an_input => error.RingDamaged,
         .link_from_the_future => error.FromTheFuture,
         .counter_went_back => error.WentBackwards,
+        .fork_with_no_parent, .main_with_a_parent => error.ParentCheckpointWrong,
+        .restore_of_a_failed_checkpoint, .restore_of_a_checkpoint_being_made => error.CheckpointUnusable,
     };
 }
 
@@ -1087,7 +1120,11 @@ pub fn plant(state: *State, fault: Planted) void {
             .computer = computers[0].id,
             .env_var = state.attachments.items[0].env_var,
         }),
-        .two_mains => computers[2].role = .main,
+        .two_mains => {
+            // A second main, made from nothing as a main is.
+            computers[2].role = .main;
+            computers[2].parent_checkpoint = null;
+        },
         .two_ports_on_one_host_port => ports[1].host_port = ports[0].host_port,
         .host_port_not_given => ports[0].host_port = 80,
         .two_ports_on_one_guest_port => ports[1].guest_port = ports[0].guest_port,
@@ -1114,6 +1151,27 @@ pub fn plant(state: *State, fault: Planted) void {
         .ring_ends_inside_an_input => state.ring.slots[checked.ringSlot(state.ring.last, events.capacity)].ends_input = false,
         .link_from_the_future => state.links.items[0].requested_awake_ns = state.awake_ns + 1,
         .counter_went_back => state.next.checkpoint -= 1,
+        .fork_with_no_parent => computers[2].parent_checkpoint = null,
+        .main_with_a_parent => computers[0].parent_checkpoint = computers[1].parent_checkpoint,
+        .restore_of_a_failed_checkpoint => {
+            // The fork being started is being restored instead, to the checkpoint that failed.
+            computers[1].state = .restoring;
+            operations[0].work = .{ .restore = .{ .computer = computers[1].id, .checkpoint = state.failed_checkpoints.items[0], .before = .stopped } };
+        },
+        .restore_of_a_checkpoint_being_made => {
+            // Main is taking checkpoint 4, and the fork being started is being restored to it.
+            const making = ids.make(ids.CheckpointId, 4);
+            state.operations.appendAssumeCapacity(.{
+                .id = ids.make(ids.OperationId, 5),
+                .effect = ids.make(ids.EffectId, 5),
+                .work = .{ .create_checkpoint = .{ .computer = computers[0].id, .checkpoint = making, .label = null } },
+            });
+            state.next.operation = 6;
+            state.next.effect = 6;
+            computers[0].op = ids.make(ids.OperationId, 5);
+            computers[1].state = .restoring;
+            operations[0].work = .{ .restore = .{ .computer = computers[1].id, .checkpoint = making, .before = .stopped } };
+        },
     }
 }
 
@@ -1185,7 +1243,7 @@ test "what a client sees is held to the same: every violation planted in it is c
     base.fill(state);
     const view = try testing.allocator.create(Projection);
     defer testing.allocator.destroy(view);
-    const Fault = enum { id_zero, two_rows_with_one_id, attachment_of_no_computer, computer_names_no_operation, two_mains, two_ports_on_one_host_port, held_computer_names_no_operation, held_computer_in_another_state, operation_on_a_computer_being_dropped };
+    const Fault = enum { id_zero, two_rows_with_one_id, attachment_of_no_computer, computer_names_no_operation, two_mains, fork_with_no_parent, two_ports_on_one_host_port, held_computer_names_no_operation, held_computer_in_another_state, operation_on_a_computer_being_dropped };
     for (std.enums.values(Fault)) |fault| {
         view.copyFrom(base);
         const expected: InvariantError = switch (fault) {
@@ -1207,7 +1265,12 @@ test "what a client sees is held to the same: every violation planted in it is c
             },
             .two_mains => blk: {
                 view.computers.items[2].role = .main;
+                view.computers.items[2].parent_checkpoint = null;
                 break :blk error.MainNotUnique;
+            },
+            .fork_with_no_parent => blk: {
+                view.computers.items[2].parent_checkpoint = null;
+                break :blk error.ParentCheckpointWrong;
             },
             .two_ports_on_one_host_port => blk: {
                 view.ports.items[1].host_port = view.ports.items[0].host_port;

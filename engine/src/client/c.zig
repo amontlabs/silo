@@ -353,7 +353,8 @@ pub export fn silo_client_open(data_dir: SiloStr, out: ?*SiloClient) SiloStatus 
     const data_copy = gpa.dupe(u8, data) catch |err| switch (err) {
         error.OutOfMemory => return noMemory(),
     };
-    const client = Client.open(gpa, data_copy, .{}) catch |err| {
+    // The C interface is how the app links the client: its calls carry the app's role.
+    const client = Client.open(gpa, data_copy, .{ .role = .app }) catch |err| {
         gpa.free(data_copy);
         return fromError(err);
     };
@@ -486,14 +487,15 @@ fn writeVersioned(jw: *json.Stringify, comptime T: type, v: *const T) json.Error
     try jw.beginObject();
     try jw.objectField("v");
     try jw.write(@as(u16, 1));
-    const info = @typeInfo(T);
-    if (info == .@"struct") {
-        try json.writeFields(jw, T, v);
-    } else if (info == .@"union") {
-        try json.writeUnionFields(jw, T, v);
-    } else {
-        try jw.objectField("value");
-        try json.write(jw, T, v);
+    switch (@typeInfo(T)) {
+        .@"struct" => try json.writeFields(jw, T, v),
+        .@"union" => try json.writeUnionFields(jw, T, v),
+        .void, .bool, .int, .@"enum", .optional, .array, .pointer, .float => {
+            try jw.objectField("value");
+            try json.write(jw, T, v);
+        },
+        .type, .noreturn, .comptime_float, .comptime_int, .undefined, .null, .error_union, .error_set => @compileError("no reply holds a " ++ @typeName(T)),
+        .@"fn", .@"opaque", .frame, .@"anyframe", .vector, .enum_literal, .spirv => @compileError("no reply holds a " ++ @typeName(T)),
     }
     try jw.endObject();
 }
@@ -563,7 +565,36 @@ const pages_max = 1 << 16;
 
 /// The number a page's `next` stands for, whichever kind of id or position it is.
 fn positionOf(next: anytype) u64 {
-    return if (@typeInfo(@TypeOf(next)) == .@"enum") @backingInt(next) else next;
+    return switch (@typeInfo(@TypeOf(next))) {
+        .@"enum" => @backingInt(next),
+        .int => next,
+        .type, .void, .bool, .noreturn, .float, .pointer, .array, .@"struct", .comptime_float, .comptime_int => @compileError("a page's next is an id or a position"),
+        .undefined, .null, .optional, .error_union, .error_set, .@"union", .@"fn", .@"opaque", .frame => @compileError("a page's next is an id or a position"),
+        .@"anyframe", .vector, .enum_literal, .spirv => @compileError("a page's next is an id or a position"),
+    };
+}
+
+/// What a paged read's reply holds: the page of the reply `tag` names, or the status that stops
+/// the read.
+fn Paged(comptime tag: std.meta.Tag(api.ReadReply)) type {
+    return union(enum) { page: *@FieldType(api.ReadReply, @tagName(tag)), stop: SiloStatus };
+}
+
+/// The page a paged read's reply holds, when the reply is the one `tag` names. The engine's
+/// refusal stops the read with its code, and any other reply with `protocol_violation`.
+fn pageOf(comptime tag: std.meta.Tag(api.ReadReply), r: *api.ReadReply) Paged(tag) {
+    return switch (r.*) {
+        .refused => |code| .{ .stop = refused(code) },
+        inline .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .secrets_list => |*p, got| if (comptime got == tag) .{ .page = p } else violation(tag),
+        inline .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .record_query, .record_head => |*p, got| if (comptime got == tag) .{ .page = p } else violation(tag),
+        inline .record_verify, .receipts_list, .receipts_get, .receipts_export => |*p, got| if (comptime got == tag) .{ .page = p } else violation(tag),
+    };
+}
+
+/// A reply that is not the one a read asked for. Its message is made only here: a page that is
+/// the one asked for makes none.
+fn violation(comptime tag: std.meta.Tag(api.ReadReply)) Paged(tag) {
+    return .{ .stop = failCode(.protocol_violation, "protocol_violation") };
 }
 
 /// Writes every page of a paged read as `{"v":1,"rows":[...]}`. Returns the status to hand
@@ -583,10 +614,10 @@ fn writeAllRows(client: *Client, jw: *json.Stringify, first: api.ReadCall, compt
         if (pages == pages_max) return failCode(.protocol_violation, "protocol_violation");
         const r = client.readReply(&c) catch |err| return fromError(err);
         defer g.gpa.destroy(r);
-        const got = std.meta.activeTag(r.*);
-        if (got == .refused) return refused(r.refused);
-        if (got != tag) return failCode(.protocol_violation, "protocol_violation");
-        const page = &@field(r.*, @tagName(tag));
+        const page = switch (pageOf(tag, r)) {
+            .page => |p| p,
+            .stop => |status| return status,
+        };
         for (page.rows.constSlice()) |*row| try json.write(jw, Row, row);
         const next = page.next orelse break;
         // A page that does not move past the one before would be asked for again for ever.
@@ -645,7 +676,7 @@ pub export fn silo_engine_status(h: SiloClient, out: ?*SiloBuf) SiloStatus {
 fn followerOf(e: *Entry) (client_mod.Error || error{HandleClosed})!struct { f: *Follower, made: bool } {
     if (e.follower) |f| return .{ .f = f, .made = false };
     if (@atomicLoad(bool, &e.closed, .acquire)) return error.HandleClosed;
-    const f = Follower.open(g.gpa, e.data, .{}) catch |err| {
+    const f = Follower.open(g.gpa, e.data, .{ .role = .app }) catch |err| {
         if (@atomicLoad(bool, &e.closed, .acquire)) return error.HandleClosed;
         return err;
     };
@@ -1016,10 +1047,10 @@ pub export fn silo_record_query(h: SiloClient, computer: u64, since_ns: SiloOptI
         if (pages == pages_max) return failCode(.protocol_violation, "protocol_violation");
         const r = e.client.readReply(&c) catch |err| return fromError(err);
         defer g.gpa.destroy(r);
-        const got = std.meta.activeTag(r.*);
-        if (got == .refused) return refused(r.refused);
-        if (got != .record_query) return failCode(.protocol_violation, "protocol_violation");
-        const page = &r.record_query;
+        const page = switch (pageOf(.record_query, r)) {
+            .page => |p| p,
+            .stop => |status| return status,
+        };
         text.appendSlice(g.gpa, page.lines.slice()) catch |err| switch (err) {
             error.OutOfMemory => return noMemory(),
         };

@@ -879,7 +879,6 @@ test "nothing starts on a computer that is still being set up" {
         .{ .checkpoints = .{ .restore = .{ .computer = main, .checkpoint = ids.make(ids.CheckpointId, 1) } } },
         .{ .checkpoints = .{ .fork = .{ .computer = main, .checkpoint = ids.make(ids.CheckpointId, 1), .name = try api.ComputerName.init("early") } } },
         .{ .computers = .{ .start = .{ .computer = main } } },
-        .{ .computers = .{ .drop = .{ .computer = main } } },
     };
     var n: u64 = 3;
     for (calls) |c| {
@@ -890,6 +889,9 @@ test "nothing starts on a computer that is still being set up" {
             return error.TestUnexpectedResult;
         }
     }
+    // Main is never dropped, whatever it is doing: it is told so even while it is being made.
+    try testing.expectEqual(refused(.cannot_drop_main), try h.call(s, n, .{ .computers = .{ .drop = .{ .computer = main } } }));
+    n += 1;
     // A link it asks to open waits, and is not answered either.
     try h.run(.{ .observation = .{ .link_requested = .{ .computer = main, .url = try api.Url.init("https://example.com"), .callback_port = 8085 } } });
     try testing.expectEqual(refused(.operation_under_way), try h.call(s, n, .{ .links = .{ .approve = .{ .link = h.state.links.items[0].id } } }));
@@ -1056,13 +1058,13 @@ test "every control, for every role, in every state, with every outcome" {
                             moved += 1;
                             continue;
                         },
-                        // A computer being made or dropped answers nothing but that. Main is
-                        // told it is never dropped whatever else it is doing; any other
-                        // computer held by an operation is told that first.
-                        .refused => |code| if (state == .setting_up or state == .dropping)
-                            .operation_under_way
-                        else if (code == .cannot_drop_main)
+                        // Main is told it is never dropped whatever it is doing, even while
+                        // it is being made. Any other computer being made or dropped answers
+                        // nothing but that, and one held by an operation is told that first.
+                        .refused => |code| if (code == .cannot_drop_main)
                             code
+                        else if (state == .setting_up or state == .dropping)
+                            .operation_under_way
                         else if (b.held) .operation_under_way else code,
                     };
                     try testing.expectEqual(refused(told), reply);
