@@ -110,6 +110,8 @@ pub const Scope = struct {
     prev: [32]u8 = zero_hash,
     /// The last line written, for whoever needs to know where the record stopped.
     last_line: ?[]u8 = null,
+    /// The time of `last_line`, as it was written and as every reader checks it.
+    last_time_ns: ?i64 = null,
     /// The number of the last engine event a line of this scope holds, 0 for none. A report
     /// written after it does not move it.
     last_engine_event: u64 = 0,
@@ -190,6 +192,7 @@ pub const Scope = struct {
         var arena: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena.deinit();
         var last_line: ?[]u8 = null;
+        var last_time_ns: ?i64 = null;
         errdefer if (last_line) |l| self.gpa.free(l);
         // Where the segment read last ends: a segment begun after it and never finished is
         // removed, and the next line goes on at this end, never over its header.
@@ -228,13 +231,14 @@ pub const Scope = struct {
                 _ = arena.reset(.retain_capacity);
                 switch (frames.next()) {
                     .line => |l| {
-                        _ = chain.line(arena.allocator(), l.bytes) catch |err| switch (err) {
+                        const read = chain.line(arena.allocator(), l.bytes) catch |err| switch (err) {
                             // A whole frame whose checksum holds was written whole: a wrong
                             // number or link in it is damage, never a write cut short.
                             error.Damaged => return error.Damaged,
                             error.VersionUnsupported => return error.VersionUnsupported,
                             error.OutOfMemory => return error.OutOfMemory,
                         };
+                        last_time_ns = read.time_ns;
                         good_end = l.offset + segment.frame_header_size + l.bytes.len;
                         last_line_segment = n;
                         const copy = try self.gpa.dupe(u8, l.bytes);
@@ -278,6 +282,7 @@ pub const Scope = struct {
         self.head_segment = last_line_segment;
         self.last_engine_event = chain.last_engine_event;
         self.last_line = last_line;
+        self.last_time_ns = last_time_ns;
         last_line = null;
         // Lines kept past the head were never acknowledged: they are flushed and named in the
         // head before anything is served from them.
@@ -350,6 +355,8 @@ pub const Scope = struct {
             error.WriteFailed => return error.OutOfMemory,
         };
         try self.appendLine(aw.written());
+        // The time as the line holds it: `json.rfc3339` writes one before 1970 as 1970.
+        self.last_time_ns = @max(time_ns, 0);
         switch (source) {
             .engine_event => |e| self.last_engine_event = e.seq,
             .outside => {},

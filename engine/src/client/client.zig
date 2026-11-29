@@ -694,7 +694,16 @@ pub const Follower = struct {
             return .resynced;
         }
         var wait = timeout_ms;
-        while (self.applied.capacity - self.applied.items.len >= per_message_max and socket.waitReadable(self.conn.fd, wait)) {
+        while (self.applied.capacity - self.applied.items.len >= per_message_max) {
+            // A wait on a connection that cannot be waited on finds it broken, as a read would:
+            // the next `poll` starts again from the engine's whole state.
+            const readable = socket.pollReadable(self.conn.fd, wait) catch |err| switch (err) {
+                error.PollFailed => {
+                    self.conn.close();
+                    break;
+                },
+            };
+            if (!readable) break;
             // After the first message, take only what is already there.
             wait = 0;
             var count: u64 = 0;
@@ -782,8 +791,9 @@ const HelloListener = struct {
     }
 
     fn serve(self: *HelloListener) void {
-        if (!socket.waitReadable(self.listen_fd, 5000)) return;
-        const fd = socket.accept(self.listen_fd) orelse return;
+        const ready = socket.pollReadable(self.listen_fd, 5000) catch return;
+        if (!ready) return;
+        const fd = (socket.acceptNext(self.listen_fd) catch return) orelse return;
         defer sys.close(fd);
         socket.setTimeouts(fd, 2000);
         const buf = testing.allocator.create(socket.FrameBuf) catch return;

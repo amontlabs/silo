@@ -320,6 +320,16 @@ pub fn unlink(path: [:0]const u8) WriteError!void {
     }
 }
 
+/// Removes an empty directory; one that is not there is not a failure, and one that holds
+/// anything is.
+pub fn rmdir(path: [:0]const u8) WriteError!void {
+    if (c.rmdir(path.ptr) == 0) return;
+    switch (errnoOf(@as(c_int, -1))) {
+        .NOENT => return,
+        else => return error.WriteFailed,
+    }
+}
+
 pub const LockError = error{ AlreadyLocked, LockFailed };
 
 /// Takes the one exclusive lock on `fd`, without waiting.
@@ -446,23 +456,6 @@ pub fn tryAwakeNs() ClockError!u64 {
     return std.math.cast(u64, @as(i128, ts.sec) * std.time.ns_per_s + ts.nsec) orelse error.ClockFailed;
 }
 
-/// `tryWallNs`, for callers with no way to report a failure. `clock_gettime` fails only for a
-/// clock the system does not have, or past the year 2262: the engine stops rather than write a
-/// made-up time.
-pub fn wallNs() i64 {
-    return tryWallNs() catch |err| switch (err) {
-        error.ClockFailed => @panic("the wall clock cannot be read"),
-    };
-}
-
-/// `tryAwakeNs`, for callers with no way to report a failure; as `wallNs`, it stops the engine
-/// rather than return a made-up time.
-pub fn awakeNs() u64 {
-    return tryAwakeNs() catch |err| switch (err) {
-        error.ClockFailed => @panic("the awake clock cannot be read"),
-    };
-}
-
 pub fn randomBytes(buf: []u8) void {
     if (is_darwin) {
         c.arc4random_buf(buf.ptr, buf.len);
@@ -560,6 +553,7 @@ pub const Sys = struct {
         flushDir: *const fn (ctx: *anyopaque, path: [:0]const u8) WriteError!void,
         truncate: *const fn (ctx: *anyopaque, fd: Fd, len: u64) WriteError!void,
         unlink: *const fn (ctx: *anyopaque, path: [:0]const u8) WriteError!void,
+        rmdir: *const fn (ctx: *anyopaque, path: [:0]const u8) WriteError!void,
         rename: *const fn (ctx: *anyopaque, from: [:0]const u8, to: [:0]const u8) WriteError!void,
         renameOrSwap: *const fn (ctx: *anyopaque, from: [:0]const u8, to: [:0]const u8) WriteError!Placed,
         mkdirPrivate: *const fn (ctx: *anyopaque, path: [:0]const u8) WriteError!void,
@@ -617,6 +611,10 @@ pub const Sys = struct {
 
     pub fn unlink(s: *const Sys, path: [:0]const u8) WriteError!void {
         return s.vtable.unlink(s.ctx, path);
+    }
+
+    pub fn rmdir(s: *const Sys, path: [:0]const u8) WriteError!void {
+        return s.vtable.rmdir(s.ctx, path);
     }
 
     pub fn rename(s: *const Sys, from: [:0]const u8, to: [:0]const u8) WriteError!void {
@@ -740,6 +738,7 @@ const real_vtable: Sys.VTable = .{
     .flushDir = Real.flushDir,
     .truncate = Real.truncate,
     .unlink = Real.unlink,
+    .rmdir = Real.rmdir,
     .rename = Real.rename,
     .renameOrSwap = Real.renameOrSwap,
     .mkdirPrivate = Real.mkdirPrivate,
@@ -789,6 +788,9 @@ const Real = struct {
     }
     fn unlink(_: *anyopaque, path: [:0]const u8) WriteError!void {
         return file.unlink(path);
+    }
+    fn rmdir(_: *anyopaque, path: [:0]const u8) WriteError!void {
+        return file.rmdir(path);
     }
     fn rename(_: *anyopaque, from: [:0]const u8, to: [:0]const u8) WriteError!void {
         return file.rename(from, to);

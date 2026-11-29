@@ -44,6 +44,7 @@ pub const Op = enum {
     flush_dir,
     truncate,
     unlink,
+    rmdir,
     rename,
     rename_or_swap,
     mkdir,
@@ -856,6 +857,7 @@ pub const SimSys = struct {
         .flushDir = flushDir,
         .truncate = truncate,
         .unlink = unlink,
+        .rmdir = rmdir,
         .rename = rename,
         .renameOrSwap = renameOrSwap,
         .mkdirPrivate = mkdirPrivate,
@@ -1020,6 +1022,28 @@ pub const SimSys = struct {
             };
             const n = self.nodes.items[parent.dir].entries.get(parent.name) orelse break :blk {};
             if (self.nodes.items[n].kind == .directory) break :blk error.WriteFailed;
+            self.changeEntries(.{ .dir = parent.dir, .name = parent.name, .node = null }, null);
+        };
+        if (self.after(plan)) return error.WriteFailed;
+        return result;
+    }
+
+    fn rmdir(ctx: *anyopaque, path: [:0]const u8) sys.WriteError!void {
+        const self = of(ctx);
+        const plan = self.enter(.rmdir);
+        if (plan == .refuse) return error.WriteFailed;
+        if (plan == .torn) {
+            _ = self.after(plan);
+            return error.WriteFailed;
+        }
+        const result: sys.WriteError!void = blk: {
+            const parent = self.parentOf(path) catch |err| switch (err) {
+                error.NotFound => break :blk {},
+                error.NotDir => break :blk error.WriteFailed,
+            };
+            const n = self.nodes.items[parent.dir].entries.get(parent.name) orelse break :blk {};
+            const node = &self.nodes.items[n];
+            if (node.kind != .directory or node.entries.count() != 0) break :blk error.WriteFailed;
             self.changeEntries(.{ .dir = parent.dir, .name = parent.name, .node = null }, null);
         };
         if (self.after(plan)) return error.WriteFailed;

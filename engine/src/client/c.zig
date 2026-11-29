@@ -731,7 +731,13 @@ pub export fn silo_engine_follow(h: SiloClient, timeout_ms: i32, out: ?*SiloFoll
     const fd = got.f.waitFd();
     e.follow_mutex.unlock();
     if (!got.made) {
-        if (fd) |wfd| _ = io.socket.waitReadable(wfd, timeout_ms);
+        if (fd) |wfd| {
+            // What the wait found is read below by the follower's own poll, which finds a
+            // connection that cannot be waited on broken and starts again from the whole state.
+            _ = io.socket.pollReadable(wfd, timeout_ms) catch |err| switch (err) {
+                error.PollFailed => false,
+            };
+        }
     }
 
     // A close on another thread woke the wait: the call ends with it.

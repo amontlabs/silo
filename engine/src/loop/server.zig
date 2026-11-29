@@ -38,9 +38,9 @@ pub const PeerAuth = struct {
     /// refused when it says no. The check of the user above runs after it all the same.
     test_gate: ?*const std.atomic.Value(bool) = null,
 
-    pub fn allows(self: PeerAuth, fd: sys.Fd) bool {
+    pub fn allows(self: PeerAuth, ops: *const sys.Sys, fd: sys.Fd) bool {
         if (self.test_gate) |gate| if (!gate.load(.acquire)) return false;
-        return socket.peerIs(fd, self.expected_uid orelse sys.geteuid());
+        return socket.peerIs(fd, self.expected_uid orelse ops.geteuid());
     }
 };
 
@@ -63,10 +63,13 @@ pub const Options = struct {
     /// For tests: stop as a crash would, right after this many inputs were flushed, before the
     /// last one's answer leaves and before its record lines are written.
     crash_after_flushes: ?u64 = null,
+    /// The machine the engine's files and clocks are on (`core-and-its-loop-simulated`): the
+    /// real one, or a simulated one for a test. Sockets are always the real machine's.
+    ops: *const sys.Sys = &sys.real,
 };
 
 pub const StartError = store_mod.OpenError || recorder.OpenError || error{ ListenFailed, OutOfMemory, OpenFailed, RecordAheadOfEngine };
-pub const RunError = error{ WriteFailed, CountersExhausted, OutOfMemory, Crashed, WaitFailed };
+pub const RunError = error{ WriteFailed, CountersExhausted, OutOfMemory, Crashed, WaitFailed, ClockFailed };
 
 pub const Stats = struct {
     accepted: u64 = 0,
@@ -80,6 +83,11 @@ pub const Stats = struct {
     /// Results of effects the engine answers itself that the sink had no place for. It keeps
     /// one for every operation under way, so this stays 0.
     results_refused: u64 = 0,
+    /// Connections that could not be taken: the process had no descriptor left, or `accept`
+    /// failed. Each pauses taking connections for `accept_pause_ms`.
+    accepts_failed: u64 = 0,
+    /// Turns of the loop, each one wait: a loop that does not wait turns without end.
+    turns: u64 = 0,
 };
 
 const Follow = struct { history: api.HistoryId, after: u64 };
@@ -111,6 +119,8 @@ const Conn = struct {
 pub const Engine = struct {
     gpa: std.mem.Allocator,
     opts: Options,
+    /// The machine the engine's files and clocks are on: `opts.ops`.
+    ops: *const sys.Sys,
     dir: datadir.DataDir,
     store: store_mod.Store,
     vault: secret_vault.Vault,
@@ -125,6 +135,9 @@ pub const Engine = struct {
     awake_base: u64,
     awake_at_start: u64,
     next_clock_ns: u64,
+    /// While set, the listening socket is not waited on, until this awake time: a connection
+    /// that could not be taken stays waiting, and would wake the loop again at once.
+    accept_paused_until: ?u64 = null,
     // Buffers, made once at start.
     out_buf: *socket.FrameBuf,
     body_buf: *[api.body_size_max]u8,
@@ -145,7 +158,8 @@ pub const Engine = struct {
         errdefer gpa.destroy(self);
         self.gpa = gpa;
         self.opts = opts;
-        self.dir = try datadir.open(opts.data);
+        self.ops = opts.ops;
+        self.dir = try datadir.openWithSys(opts.ops, opts.data);
         errdefer self.dir.release();
         self.seal_key = try datadir.loadSealKey(&self.dir);
         errdefer std.crypto.secureZero(u8, &self.seal_key);
@@ -174,8 +188,9 @@ pub const Engine = struct {
         self.stop_requested = .init(false);
         self.stats = .{};
         self.awake_base = self.store.state.awake_ns;
-        self.awake_at_start = sys.awakeNs();
+        self.awake_at_start = try self.ops.awakeNs();
         self.next_clock_ns = 0;
+        self.accept_paused_until = null;
 
         self.out_buf = try gpa.create(socket.FrameBuf);
         errdefer gpa.destroy(self.out_buf);
@@ -204,7 +219,7 @@ pub const Engine = struct {
             error.SocketPathTooLong => return error.SocketPathTooLong,
             error.ListenFailed => return error.ListenFailed,
         };
-        sys.setNonBlocking(self.listen_fd);
+        socket.setNonBlocking(self.listen_fd);
         return self;
     }
 
@@ -218,10 +233,10 @@ pub const Engine = struct {
             error.NameTooLong => @as(?[:0]const u8, null),
         };
         // A socket file left behind is removed by the next start; failing here loses nothing.
-        if (sock) |p| sys.unlink(p) catch |err| switch (err) {
+        if (sock) |p| socket.removeSocketFile(p) catch |err| switch (err) {
             error.WriteFailed => {},
         };
-        sys.close(self.listen_fd);
+        socket.close(self.listen_fd);
         switch (how) {
             // The log replays what a failed save leaves out.
             .clean => self.store.saveNow() catch |err| switch (err) {
@@ -263,8 +278,10 @@ pub const Engine = struct {
         return self.store.state;
     }
 
-    fn awakeNow(self: *const Engine) u64 {
-        return self.awake_base +| (sys.awakeNs() -| self.awake_at_start);
+    /// The awake time the core counts in, at the machine's awake time `now`: from the state's
+    /// last clock, across restarts and reboots.
+    fn awakeOf(self: *const Engine, now: u64) u64 {
+        return self.awake_base +| (now -| self.awake_at_start);
     }
 
     fn ms(n: u32) u64 {
@@ -277,46 +294,51 @@ pub const Engine = struct {
     pub fn run(self: *Engine) RunError!void {
         // Effects still under way when the engine stopped are handed out again.
         for (self.store.state.operations.constSlice()) |*op| self.issue(&op.effectRow());
-        self.next_clock_ns = sys.awakeNs() + ms(self.opts.clock_interval_ms);
-        var fds: [conns_max + 2]std.c.pollfd = undefined;
+        self.next_clock_ns = (try self.ops.awakeNs()) + ms(self.opts.clock_interval_ms);
+        var fds: [conns_max + 2]socket.PollFd = undefined;
         var owners: [conns_max + 2]?usize = undefined;
         while (!self.stop_requested.load(.acquire)) {
+            self.stats.turns += 1;
             while (self.sink.take()) |pending| try self.fromDriver(pending);
             try self.tickClock();
-            self.expireConns();
+            const now = try self.ops.awakeNs();
+            self.expireConns(now);
+            if (self.accept_paused_until) |until| {
+                if (now >= until) self.accept_paused_until = null;
+            }
 
-            fds[0] = .{ .fd = self.wake.read_fd, .events = std.c.POLL.IN, .revents = 0 };
-            fds[1] = .{ .fd = self.listen_fd, .events = std.c.POLL.IN, .revents = 0 };
+            fds[0] = .{ .fd = self.wake.read_fd, .events = socket.poll_in, .revents = 0 };
+            // While taking connections is paused, the listening socket is waited on for
+            // nothing: its slot stays, so the connections keep theirs.
+            fds[1] = .{ .fd = self.listen_fd, .events = if (self.accept_paused_until == null) socket.poll_in else 0, .revents = 0 };
             owners[0] = null;
             owners[1] = null;
             var n: usize = 2;
-            var wait_ns = self.next_clock_ns -| sys.awakeNs();
+            var wait_ns = self.next_clock_ns -| now;
+            if (self.accept_paused_until) |until| wait_ns = @min(wait_ns, until -| now);
             for (&self.conns, 0..) |*c, i| {
                 if (!c.live()) continue;
-                const events: i16 = if (c.pending() > 0) std.c.POLL.IN | std.c.POLL.OUT else std.c.POLL.IN;
+                const events: i16 = if (c.pending() > 0) socket.poll_in | socket.poll_out else socket.poll_in;
                 fds[n] = .{ .fd = c.fd, .events = events, .revents = 0 };
                 owners[n] = i;
                 n += 1;
-                wait_ns = @min(wait_ns, self.deadlineOf(c) -| sys.awakeNs());
+                wait_ns = @min(wait_ns, self.deadlineOf(c) -| now);
             }
-            const timeout: c_int = @intCast(@min(wait_ns / std.time.ns_per_ms + 1, 60_000));
-            const rc = std.c.poll(&fds, @intCast(n), timeout);
-            if (rc < 0) switch (std.c.errno(rc)) {
-                // A signal cut the wait short: wait again.
-                .INTR => continue,
-                // Any other failure would fail again at once, for ever: the loop stops with
-                // its name instead of turning without waiting.
-                else => return error.WaitFailed,
+            const timeout: i32 = @intCast(@min(wait_ns / std.time.ns_per_ms + 1, 60_000));
+            // A wait that fails would fail again at once, for ever: the loop stops with its name
+            // instead of turning without waiting. One a signal cut short finds nothing ready.
+            _ = socket.pollMany(fds[0..n], timeout) catch |err| switch (err) {
+                error.PollFailed => return error.WaitFailed,
             };
             if (fds[0].revents != 0) self.wake.drain();
-            if (fds[1].revents & std.c.POLL.IN != 0) self.acceptAll();
+            if (fds[1].revents & socket.poll_in != 0) try self.acceptAll();
             for (fds[2..n], owners[2..n]) |pfd, owner| {
                 if (pfd.revents == 0) continue;
                 const c = &self.conns[owner.?];
                 if (!c.live()) continue;
-                if (pfd.revents & std.c.POLL.OUT != 0) self.flushOut(c);
+                if (pfd.revents & socket.poll_out != 0) self.flushOut(c);
                 if (!c.live()) continue;
-                if (pfd.revents & (std.c.POLL.IN | std.c.POLL.HUP | std.c.POLL.ERR) != 0) try self.onReadable(c);
+                if (pfd.revents & socket.poll_readable != 0) try self.onReadable(c);
             }
         }
     }
@@ -329,8 +351,7 @@ pub const Engine = struct {
         return c.last_active_ns + ms(self.opts.idle_timeout_ms);
     }
 
-    fn expireConns(self: *Engine) void {
-        const now = sys.awakeNs();
+    fn expireConns(self: *Engine, now: u64) void {
         for (&self.conns) |*c| {
             if (!c.live() or now < self.deadlineOf(c)) continue;
             if (c.frame_started_ns != null) self.stats.closed_bad_frames += 1 else self.stats.closed_idle += 1;
@@ -342,22 +363,35 @@ pub const Engine = struct {
     /// loop: no peer, however busy, keeps the others, the clock or the drivers waiting.
     const per_tick_max = 16;
 
-    fn acceptAll(self: *Engine) void {
+    /// How long taking connections waits after one could not be taken.
+    const accept_pause_ms = 100;
+
+    fn acceptAll(self: *Engine) RunError!void {
         var n: usize = 0;
         while (n < per_tick_max) : (n += 1) {
-            const fd = socket.accept(self.listen_fd) orelse return;
-            self.acceptOne(fd);
+            const taken = socket.acceptNext(self.listen_fd) catch |err| switch (err) {
+                // The connection stays waiting, and the socket readable: taking connections
+                // pauses, so the loop waits rather than turn without end. A connection closed
+                // meanwhile frees a descriptor and ends the pause.
+                error.TooManyOpen, error.AcceptFailed => {
+                    self.stats.accepts_failed += 1;
+                    self.accept_paused_until = (try self.ops.awakeNs()) + ms(accept_pause_ms);
+                    return;
+                },
+            };
+            const fd = taken orelse return;
+            try self.acceptOne(fd);
         }
     }
 
-    fn acceptOne(self: *Engine, fd: sys.Fd) void {
+    fn acceptOne(self: *Engine, fd: sys.Fd) RunError!void {
         // The peer is checked before anything is read from it.
-        if (!self.opts.peer_auth.allows(fd)) {
+        if (!self.opts.peer_auth.allows(self.ops, fd)) {
             self.stats.refused_peers += 1;
-            sys.close(fd);
+            socket.close(fd);
             return;
         }
-        sys.setNonBlocking(fd);
+        socket.setNonBlocking(fd);
         switch (self.opts.origin) {
             .host => {},
             // In MVP nothing inside a computer may call: not a hello, a read, a follow, a
@@ -368,19 +402,23 @@ pub const Engine = struct {
                 _ = socket.sendSome(fd, bytes) catch |err| switch (err) {
                     error.SendFailed => 0,
                 };
-                sys.close(fd);
+                socket.close(fd);
                 return;
             },
         }
+        const now = try self.ops.awakeNs();
         const slot = self.freeSlot() orelse {
-            sys.close(fd);
+            socket.close(fd);
             return;
         };
-        const in = self.gpa.create(socket.FrameBuf) catch {
-            sys.close(fd);
-            return;
+        const in = self.gpa.create(socket.FrameBuf) catch |err| switch (err) {
+            // No memory for its frames: the connection is closed, and its caller tries again.
+            error.OutOfMemory => {
+                socket.close(fd);
+                return;
+            },
         };
-        slot.* = .{ .fd = fd, .in = in, .last_active_ns = sys.awakeNs() };
+        slot.* = .{ .fd = fd, .in = in, .last_active_ns = now };
         self.stats.accepted += 1;
     }
 
@@ -400,7 +438,11 @@ pub const Engine = struct {
     }
 
     fn closeConn(self: *Engine, c: *Conn) void {
-        if (c.fd >= 0) sys.close(c.fd);
+        if (c.fd >= 0) {
+            socket.close(c.fd);
+            // A descriptor is free again: a connection waiting to be taken may be.
+            self.accept_paused_until = null;
+        }
         if (c.in) |b| {
             std.crypto.secureZero(u8, b);
             self.gpa.destroy(b);
@@ -479,9 +521,10 @@ pub const Engine = struct {
                 return self.closeConn(c);
             }
             self.stats.bytes_read += n;
-            if (c.in_len == 0) c.frame_started_ns = sys.awakeNs();
+            const now = try self.ops.awakeNs();
+            if (c.in_len == 0) c.frame_started_ns = now;
             c.in_len += n;
-            c.last_active_ns = sys.awakeNs();
+            c.last_active_ns = now;
             if (c.in_len < c.need) continue;
             if (c.need == api.header_size) {
                 const header = api.decodeHeader(buf[0..api.header_size]) catch |err| {
@@ -803,10 +846,10 @@ pub const Engine = struct {
     }
 
     fn tickClock(self: *Engine) RunError!void {
-        const now = sys.awakeNs();
+        const now = try self.ops.awakeNs();
         if (now < self.next_clock_ns) return;
-        self.next_clock_ns = now + @as(u64, self.opts.clock_interval_ms) * std.time.ns_per_ms;
-        const raw: input.Raw = .{ .clock = .{ .awake_ns = self.awakeNow() } };
+        self.next_clock_ns = now + ms(self.opts.clock_interval_ms);
+        const raw: input.Raw = .{ .clock = .{ .awake_ns = self.awakeOf(now) } };
         const in = input.validate(&raw) catch |err| switch (err) {
             error.InvalidInput, error.InvalidHost, error.VersionUnsupported => return,
         };
@@ -1084,12 +1127,17 @@ pub const Engine = struct {
                         return self.refuse(.record_behind);
                     };
                     const head = scope.head() orelse return self.refuse(.record_behind);
-                    self.reply.* = .{ .read = .{ .record_head = .{ .seq = head.seq, .hash = head.hash, .time_ns = lineTime(scope.last_line) } } };
+                    // A scope with a head holds its last line, and the time that line was read
+                    // or written with.
+                    const time_ns = scope.last_time_ns orelse return self.refuse(.log_damaged);
+                    self.reply.* = .{ .read = .{ .record_head = .{ .seq = head.seq, .hash = head.hash, .time_ns = time_ns } } };
                     return .reply;
                 },
                 .verify => |v| {
                     const scope = self.recording.existingScope(@backingInt(v.computer)) orelse return self.refuse(.unknown_computer);
-                    const rep = recorder.verify(self.gpa, scope.dirZ(), scope.computer) catch |err| switch (err) {
+                    // Through the scope's writer: its files must end at the line it last wrote, so
+                    // a segment or a head taken away while the directory stays shows too.
+                    const rep = scope.verify() catch |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
                         error.ReadFailed, error.NameTooLong => return self.refuse(.log_damaged),
                     };
@@ -1117,7 +1165,7 @@ pub const Engine = struct {
             return .{ .text = try self.gpa.alloc(u8, 0) };
         };
         var out: std.ArrayList(u8) = .empty;
-        _ = recorder.query(self.gpa, scope.dirZ(), scope.computer, q, &out) catch |err| {
+        _ = recorder.queryWithSys(self.gpa, self.ops, scope.dirZ(), scope.computer, q, &out) catch |err| {
             out.deinit(self.gpa);
             return switch (err) {
                 error.OutOfMemory => error.OutOfMemory,
@@ -1160,7 +1208,7 @@ pub const Engine = struct {
         };
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(self.gpa);
-        const page = recorder.query(self.gpa, scope.dirZ(), scope.computer, .{
+        const page = recorder.queryWithSys(self.gpa, self.ops, scope.dirZ(), scope.computer, .{
             .since_ns = q.since_ns,
             .until_ns = q.until_ns,
             .kinds = q.kinds,
@@ -1246,7 +1294,7 @@ pub const Engine = struct {
             }
             out.rows.append(.{
                 .id = @fromBackingInt(m.checkpoint),
-                .created_at_ns = json.parseRfc3339(m.time) orelse 0,
+                .created_at_ns = m.time_ns,
                 .trigger = .asked,
                 .label = labelOf(&p.lines[m.index]),
                 .parent = switch (parentOf(&p.lines[m.index]) catch |err| switch (err) {
@@ -1410,13 +1458,13 @@ pub const Engine = struct {
                     if (text.len > self.opts.out_queue_max / 2) return self.refuse(.source_full);
                     return .{ .text_chunks = try self.gpa.dupe(u8, text) };
                 };
-                writeExportFile(std.fs.path.dirname(path).?, std.fs.path.basename(path), text) catch |err| switch (err) {
+                writeExportFile(self.ops, std.fs.path.dirname(path).?, std.fs.path.basename(path), text) catch |err| switch (err) {
                     error.WriteFailed, error.NameTooLong => return self.refuse(.write_failed),
                 };
             },
             .bundle => {
                 const b = try receipts.bundle(arena, r, e.include_record, e.include_diffs);
-                writeBundle(dest.?, &b) catch |err| switch (err) {
+                writeBundle(self.ops, dest.?, &b) catch |err| switch (err) {
                     error.WriteFailed, error.NameTooLong => return self.refuse(.write_failed),
                 };
             },
@@ -1438,7 +1486,7 @@ pub const Engine = struct {
         // The data directory, and every directory above it, by device and inode: a path that
         // differs only in case on a volume that ignores case still names the same one.
         var data_buf: [sys.path_max]u8 = undefined;
-        const data = sys.realpath(self.dir.root[0..self.dir.root_len :0], &data_buf) catch return .not_allowed;
+        const data = self.ops.realpath(self.dir.root[0..self.dir.root_len :0], &data_buf) catch return .not_allowed;
         var data_ids: [64]sys.Info = undefined;
         var data_depth: usize = 0;
         {
@@ -1448,7 +1496,7 @@ pub const Engine = struct {
                 if (data_depth == data_ids.len) return .not_allowed;
                 var buf: sys.PathBuf = undefined;
                 const prefix = sys.pathZ(&buf, "{s}", .{data[0..at]}) catch return .not_allowed;
-                data_ids[data_depth] = sys.stat(prefix) catch return .not_allowed;
+                data_ids[data_depth] = self.ops.stat(prefix) catch return .not_allowed;
                 data_depth += 1;
             }
         }
@@ -1460,7 +1508,7 @@ pub const Engine = struct {
             if (at != path.len and path[at] != '/') continue;
             var buf: sys.PathBuf = undefined;
             const prefix = sys.pathZ(&buf, "{s}", .{path[0..at]}) catch return .invalid_input;
-            const info = sys.stat(prefix) catch |err| switch (err) {
+            const info = self.ops.stat(prefix) catch |err| switch (err) {
                 error.NotFound => if (at == path.len) break else return .invalid_input,
                 error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return .not_allowed,
             };
@@ -1488,52 +1536,55 @@ pub const Engine = struct {
 };
 
 /// Writes one exported file, as the user who runs the engine; only that user may read it.
-fn writeExportFile(dir: []const u8, name: []const u8, text: []const u8) (sys.WriteError || error{NameTooLong})!void {
+fn writeExportFile(ops: *const sys.Sys, dir: []const u8, name: []const u8, text: []const u8) (sys.WriteError || error{NameTooLong})!void {
     var buf: sys.PathBuf = undefined;
-    try sys.writeFileAtomic(try sys.pathZ(&buf, "{s}", .{dir}), name, text);
+    try ops.writeFileAtomic(try sys.pathZ(&buf, "{s}", .{dir}), name, text);
 }
 
 /// Writes a bundle's files into a new directory beside `dest`, flushed, then puts it at `dest`
 /// in one rename or swap: a reader sees the old bundle or the new, never a mix of the two.
-fn writeBundle(dest: []const u8, b: *const receipts.Bundle) (sys.WriteError || error{NameTooLong})!void {
+fn writeBundle(ops: *const sys.Sys, dest: []const u8, b: *const receipts.Bundle) (sys.WriteError || error{NameTooLong})!void {
     const parent = std.fs.path.dirname(dest).?;
     var name_buf: [96]u8 = undefined;
-    const staging_name = try sys.uniqueName(&name_buf, ".silo-export-");
+    const staging_name = try ops.uniqueName(&name_buf, ".silo-export-");
     var staging_buf: sys.PathBuf = undefined;
     const staging = try sys.pathZ(&staging_buf, "{s}/{s}", .{ parent, staging_name });
-    try sys.mkdirExclusive(staging);
+    try ops.mkdirExclusive(staging);
     var placed = false;
-    defer if (!placed) removeStaging(staging);
-    try sys.writeFileAtomic(staging, "receipt.md", b.receipt_md);
-    if (b.record_jsonl) |t| try sys.writeFileAtomic(staging, "record.jsonl", t);
-    if (b.diffs_json) |t| try sys.writeFileAtomic(staging, "diffs.json", t);
-    try sys.flushDir(staging);
+    defer if (!placed) removeStaging(ops, staging);
+    try ops.writeFileAtomic(staging, "receipt.md", b.receipt_md);
+    if (b.record_jsonl) |t| try ops.writeFileAtomic(staging, "record.jsonl", t);
+    if (b.diffs_json) |t| try ops.writeFileAtomic(staging, "diffs.json", t);
+    try ops.flushDir(staging);
     var dest_buf: sys.PathBuf = undefined;
     const dz = try sys.pathZ(&dest_buf, "{s}", .{dest});
-    const how = try sys.renameOrSwap(staging, dz);
+    const how = try ops.renameOrSwap(staging, dz);
     placed = true;
     var parent_buf: sys.PathBuf = undefined;
-    try sys.flushDir(try sys.pathZ(&parent_buf, "{s}", .{parent}));
+    try ops.flushDir(try sys.pathZ(&parent_buf, "{s}", .{parent}));
     switch (how) {
         .renamed => {},
         // The old bundle is now where the new one was made.
-        .swapped => removeStaging(staging),
+        .swapped => removeStaging(ops, staging),
     }
 }
 
 /// Removes a directory of exported files the engine made, and the files in it.
-fn removeStaging(dir: [:0]const u8) void {
+fn removeStaging(ops: *const sys.Sys, dir: [:0]const u8) void {
     for ([_][]const u8{ "receipt.md", "record.jsonl", "diffs.json" }) |name| {
         var buf: sys.PathBuf = undefined;
         const p = sys.pathZ(&buf, "{s}/{s}", .{ dir, name }) catch |err| switch (err) {
             error.NameTooLong => continue,
         };
         // A file that is not there needs no removing; one that stays is left with its directory.
-        sys.unlink(p) catch |err| switch (err) {
+        ops.unlink(p) catch |err| switch (err) {
             error.WriteFailed => {},
         };
     }
-    _ = std.c.rmdir(dir.ptr);
+    // A directory a file stayed in stays too: it holds an export nobody reads, never data.
+    ops.rmdir(dir) catch |err| switch (err) {
+        error.WriteFailed => {},
+    };
 }
 
 const chunk_size = @FieldType(api.StateChunk, "bytes").capacity;
@@ -1554,8 +1605,9 @@ fn summaryOf(row: *const api.ComputerRow) api.ComputerSummary {
 }
 
 fn summaryOfReceipt(r: *const receipts.Receipt, computer: api.ComputerId) api.ReceiptSummary {
-    const ended = json.parseRfc3339(r.to_time) orelse 0;
-    const started = if (r.from_time) |t| json.parseRfc3339(t) orelse ended else if (r.lines.len > 0) json.parseRfc3339(r.lines[0].time) orelse ended else ended;
+    const ended = r.to_time_ns;
+    // A receipt with no checkpoint before it starts at its first line.
+    const started = if (r.from_time_ns) |t| t else if (r.lines.len > 0) r.lines[0].time_ns else ended;
     var title_buf: [128]u8 = undefined;
     const label = if (r.lines.len > 0) labelOf(&r.lines[r.lines.len - 1]) else null;
     const title = if (label) |*l|
@@ -1617,16 +1669,6 @@ fn factKind(l: *const receipts.Line) ?api.FactKind {
         .gap => .gap,
         .control, .report => null,
     };
-}
-
-/// The time of a record line, from its `time` field.
-fn lineTime(line: ?[]const u8) i64 {
-    const l = line orelse return 0;
-    const needle = "\"time\":\"";
-    const at = std.mem.indexOf(u8, l, needle) orelse return 0;
-    const rest = l[at + needle.len ..];
-    if (rest.len < 30) return 0;
-    return json.parseRfc3339(rest[0..30]) orelse 0;
 }
 
 /// Whether a checkpoint's line says it was taken, not restored.

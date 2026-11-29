@@ -289,7 +289,7 @@ pub const FakeEngine = struct {
             }
             if (std.c.poll(&fds, @intCast(n), 20) <= 0) continue;
             if (fds[0].revents != 0) {
-                if (socket.accept(self.listen_fd)) |fd| {
+                if (socket.acceptNext(self.listen_fd) catch null) |fd| {
                     socket.setTimeouts(fd, 2000);
                     for (&self.conns) |*slot| {
                         if (slot.* < 0) {

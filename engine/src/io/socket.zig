@@ -105,14 +105,6 @@ pub fn acceptNext(listen_fd: Fd) AcceptError!?Fd {
     }
 }
 
-/// `acceptNext`, for a caller that takes a failure as nothing waiting and comes back on its next
-/// turn.
-pub fn accept(listen_fd: Fd) ?Fd {
-    return acceptNext(listen_fd) catch |err| switch (err) {
-        error.TooManyOpen, error.AcceptFailed => null,
-    };
-}
-
 extern "c" fn getpeereid(fd: c_int, euid: *c.uid_t, egid: *c.gid_t) c_int;
 
 const Ucred = extern struct { pid: i32, uid: u32, gid: u32 };
@@ -249,12 +241,47 @@ pub fn pollReadable(fd: Fd, timeout_ms: i32) PollError!bool {
     }
 }
 
-/// `pollReadable`, for a caller with no way to report a failure: a failed wait reads as
-/// readable, and the read that follows finds the failure.
-pub fn waitReadable(fd: Fd, timeout_ms: i32) bool {
-    return pollReadable(fd, timeout_ms) catch |err| switch (err) {
-        error.PollFailed => true,
-    };
+/// A descriptor `pollMany` waits on: what it waits for, and what it found.
+pub const PollFd = c.pollfd;
+/// Bytes can be read.
+pub const poll_in: i16 = c.POLL.IN;
+/// Bytes can be sent.
+pub const poll_out: i16 = c.POLL.OUT;
+/// A read would not wait, as `pollReadable` says: bytes, a peer that closed, or an error the
+/// read returns.
+pub const poll_readable: i16 = c.POLL.IN | c.POLL.HUP | c.POLL.ERR;
+
+/// Waits until one of `fds` is ready, or for `timeout_ms`, and returns how many are. A wait a
+/// signal cut short has none ready: every `revents` is 0, and the caller waits again on its next
+/// turn. A `poll` that fails for any other reason, which would fail again at once, is
+/// `PollFailed`.
+pub fn pollMany(fds: []PollFd, timeout_ms: i32) PollError!usize {
+    std.debug.assert(timeout_ms >= -1);
+    for (fds) |*f| f.revents = 0;
+    const rc = c.poll(fds.ptr, @intCast(fds.len), timeout_ms);
+    if (rc >= 0) return @intCast(rc);
+    switch (c.errno(rc)) {
+        .INTR => {
+            for (fds) |*f| f.revents = 0;
+            return 0;
+        },
+        else => return error.PollFailed,
+    }
+}
+
+/// Makes reads and writes of `fd` return at once rather than wait.
+pub fn setNonBlocking(fd: Fd) void {
+    sys.setNonBlocking(fd);
+}
+
+/// Closes a socket, a listening one or a connection.
+pub fn close(fd: Fd) void {
+    sys.close(fd);
+}
+
+/// Removes the socket file a listener left at `path`; one that is not there needs no removing.
+pub fn removeSocketFile(path: [:0]const u8) error{WriteFailed}!void {
+    return sys.unlink(path);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -554,4 +581,32 @@ test "a frame is refused at every limit, and a peer that stops mid-frame is drop
     sys.close(pair[0]);
     try std.testing.expectEqual(Received.bad, readFrame(pair[1], buf, &count));
     try std.testing.expectEqual(@as(u64, api.header_size * 5 + api.body_size_max + 10 + 5), count);
+}
+
+test "a wait on many descriptors finds the ready ones, and one that is not open is never ready" {
+    var pair: [2]Fd = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &pair));
+    defer sys.close(pair[0]);
+    defer sys.close(pair[1]);
+    var other: [2]Fd = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &other));
+    defer sys.close(other[0]);
+    defer sys.close(other[1]);
+    var fds = [_]PollFd{
+        .{ .fd = pair[1], .events = poll_in, .revents = 0 },
+        .{ .fd = other[1], .events = poll_in, .revents = 0 },
+    };
+    try std.testing.expectEqual(@as(usize, 0), try pollMany(&fds, 0));
+    try sendAll(pair[0], "x");
+    try std.testing.expectEqual(@as(usize, 1), try pollMany(&fds, 1000));
+    try std.testing.expect(fds[0].revents & poll_readable != 0);
+    try std.testing.expectEqual(@as(i16, 0), fds[1].revents);
+    // More descriptors than the process may have open: the wait fails, by name, every time.
+    var limit: c.rlimit = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), c.getrlimit(.NOFILE, &limit));
+    const low: c.rlimit = .{ .cur = 1, .max = limit.max };
+    try std.testing.expectEqual(@as(c_int, 0), c.setrlimit(.NOFILE, &low));
+    const failed = pollMany(&fds, 0);
+    try std.testing.expectEqual(@as(c_int, 0), c.setrlimit(.NOFILE, &limit));
+    try std.testing.expectError(error.PollFailed, failed);
 }

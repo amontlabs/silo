@@ -111,6 +111,9 @@ pub const Receipt = struct {
     to_checkpoint: u64,
     from_time: ?[]const u8,
     to_time: []const u8,
+    /// `from_time` and `to_time`, read.
+    from_time_ns: ?i64,
+    to_time_ns: i64,
     /// The lines after `from_checkpoint`, up to and with `to_checkpoint`.
     lines: []const Line,
 };
@@ -129,6 +132,8 @@ pub fn receiptEndingAt(computer: []const u8, lines: []const Line, all: []const M
             .to_checkpoint = to,
             .from_time = if (from) |f| f.time else null,
             .to_time = m.time,
+            .from_time_ns = if (from) |f| f.time_ns else null,
+            .to_time_ns = m.time_ns,
             .lines = lines[if (from) |f| f.index + 1 else 0 .. m.index + 1],
         };
     }
@@ -153,6 +158,8 @@ pub fn receiptBetween(computer: []const u8, lines: []const Line, all: []const Ma
         .to_checkpoint = to,
         .from_time = f.time,
         .to_time = t.time,
+        .from_time_ns = f.time_ns,
+        .to_time_ns = t.time_ns,
         .lines = lines[f.index + 1 .. t.index + 1],
     };
 }

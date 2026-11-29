@@ -67,23 +67,23 @@ pub const Recording = struct {
             .root_len = 0,
             .engine_scope = undefined,
         };
+        const ops = dir.ops;
         var rel_buf: [48]u8 = undefined;
-        const rel = std.fmt.bufPrint(&rel_buf, "record/h{x:0>32}", .{history}) catch return error.NameTooLong;
-        self.root_len = (try dir.sub(&self.root, rel)).len;
-        const existed = if (sys.stat(self.rootZ())) |_| true else |err| switch (err) {
-            error.NotFound => false,
-            error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
-            error.NameTooLong => return error.NameTooLong,
+        const rel = std.fmt.bufPrint(&rel_buf, "record/h{x:0>32}", .{history}) catch |err| switch (err) {
+            error.NoSpaceLeft => return error.NameTooLong,
         };
-        try sys.mkdirPrivate(self.rootZ());
-        if (!existed) {
-            var rbuf: sys.PathBuf = undefined;
-            try sys.flushDir(try dir.sub(&rbuf, "record"));
-        }
+        self.root_len = (try dir.sub(&self.root, rel)).len;
+        // The history's directory is made when it is not there, and its entry flushed into
+        // `record` whether it was made now or found: an entry that a run before this one made,
+        // and stopped before it flushed, reads from the system's cache as if it were durable,
+        // and a crash would take it with every line in it.
+        try ops.mkdirPrivate(self.rootZ());
+        var rbuf: sys.PathBuf = undefined;
+        try ops.flushDir(try dir.sub(&rbuf, "record"));
         var buf: sys.PathBuf = undefined;
-        self.engine_scope = try recorder.Scope.open(gpa, try sys.pathZ(&buf, "{s}/engine", .{self.rootZ()}), 0);
+        self.engine_scope = try recorder.Scope.openWithSys(gpa, ops, try sys.pathZ(&buf, "{s}/engine", .{self.rootZ()}), 0);
         errdefer self.close();
-        const names = sys.listDir(gpa, self.rootZ()) catch |err| switch (err) {
+        const names = ops.listDir(gpa, self.rootZ()) catch |err| switch (err) {
             error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
             error.NameTooLong => return error.NameTooLong,
             error.OutOfMemory => return error.OutOfMemory,
@@ -131,7 +131,7 @@ pub const Recording = struct {
         const p = try sys.pathZ(&buf, "{s}/c{d}", .{ self.rootZ(), computer });
         const scope = try self.gpa.create(recorder.Scope);
         errdefer self.gpa.destroy(scope);
-        scope.* = try recorder.Scope.open(self.gpa, p, computer);
+        scope.* = try recorder.Scope.openWithSys(self.gpa, self.dir.ops, p, computer);
         errdefer scope.close();
         try self.computers.put(self.gpa, computer, scope);
         return scope;
@@ -399,4 +399,61 @@ pub fn parseU64(text: []const u8) ?u64 {
     return std.fmt.parseInt(u64, text, 10) catch |err| switch (err) {
         error.Overflow, error.InvalidCharacter => null,
     };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------------------------
+
+const testing = std.testing;
+const SimSys = io.sim_sys.SimSys;
+
+/// A line's own field, for lines a test writes.
+const Note = struct {
+    n: u64,
+
+    pub fn writeFields(f: @This(), jw: *json.Stringify) json.Error!void {
+        try jw.objectField("n");
+        try jw.write(f.n);
+    }
+};
+
+const test_history: u128 = 0x5eed;
+
+test "a history's directory found after a stop is made durable before a line is written in it" {
+    var sim: SimSys = .init(testing.allocator, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    var vault = try secret_vault.Vault.init(testing.allocator);
+    defer vault.deinit();
+    {
+        // A run makes the history's directory, and stops before its entry is flushed.
+        var dir = try datadir.openWithSys(&ops, "/data");
+        defer dir.release();
+        sim.op_calls = .initFill(0);
+        sim.fault = .{ .at = 1, .op = .flush_dir, .effect = .fail };
+        try testing.expectError(error.WriteFailed, Recording.open(testing.allocator, &dir, &vault, test_history));
+        sim.fault = null;
+    }
+    {
+        // The next run, on the same machine, finds the directory, writes a line and commits it.
+        var dir = try datadir.openWithSys(&ops, "/data");
+        defer dir.release();
+        var rec = try Recording.open(testing.allocator, &dir, &vault, test_history);
+        defer rec.close();
+        try rec.engine_scope.append(1_764_288_000_000_000_000, .fact, "note", .{ .outside = "test" }, Note{ .n = 1 });
+        try rec.engine_scope.commit();
+    }
+    // The machine stops: what was committed is there after it.
+    sim.crash();
+    sim.restart();
+    {
+        var dir = try datadir.openWithSys(&ops, "/data");
+        defer dir.release();
+        var rec = try Recording.open(testing.allocator, &dir, &vault, test_history);
+        defer rec.close();
+        try testing.expectEqual(@as(?u64, 1), if (rec.engine_scope.head()) |h| h.seq else null);
+        try testing.expectEqual(recorder.Outcome.intact, (try rec.engine_scope.verify()).outcome);
+    }
+    try sim.expectNoLeaks();
 }

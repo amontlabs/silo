@@ -872,3 +872,47 @@ test "a broken invariant is reported, even when the loop stopped with a failure 
         }
     }
 }
+
+test "a connection that cannot be taken pauses taking them, and the loop waits rather than spins" {
+    var mock: drivers.MockDriver = .{};
+    var tmp = try support.TmpDir.make("eng-accept");
+    defer tmp.remove();
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = no_clock });
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
+    // The peer's socket is made before descriptors run out: its connect takes none.
+    var pbuf: sys.PathBuf = undefined;
+    const path = try loop.datadir.socketPathOf(&pbuf, tmp.path());
+    var addr: std.c.sockaddr.un = .{ .path = @splat(0) };
+    @memcpy(addr.path[0..path.len], path);
+    const peer = std.c.socket(std.c.AF.UNIX, std.c.SOCK.STREAM, 0);
+    try testing.expect(peer >= 0);
+    defer sys.close(peer);
+    // No descriptor is left: the lowest free one is the limit.
+    var saved: std.c.rlimit = undefined;
+    try testing.expectEqual(@as(c_int, 0), std.c.getrlimit(.NOFILE, &saved));
+    const lowest = std.c.dup(0);
+    try testing.expect(lowest >= 0);
+    sys.close(lowest);
+    var low = saved;
+    low.cur = @intCast(lowest);
+    try testing.expectEqual(@as(c_int, 0), std.c.setrlimit(.NOFILE, &low));
+    const connected = std.c.connect(peer, @ptrCast(&addr), @sizeOf(std.c.sockaddr.un));
+    const turns_before = @atomicLoad(u64, &r.engine.stats.turns, .acquire);
+    sys.sleepMs(300);
+    const turns = @atomicLoad(u64, &r.engine.stats.turns, .acquire) - turns_before;
+    const failed = @atomicLoad(u64, &r.engine.stats.accepts_failed, .acquire);
+    try testing.expectEqual(@as(c_int, 0), std.c.setrlimit(.NOFILE, &saved));
+    try testing.expectEqual(@as(c_int, 0), connected);
+    try testing.expect(failed >= 1);
+    // A pause of 100 ms between tries: a few turns. A loop that took the failure for nothing
+    // waiting would turn without end where the connection stays waiting, as on Linux.
+    if (turns >= 50) std.debug.print("the loop turned {d} times in 300 ms\n", .{turns});
+    try testing.expect(turns < 50);
+    // Descriptors back, a new caller is taken.
+    const cl = try client_mod.Client.open(gpa, tmp.path(), .{});
+    defer cl.close();
+    _ = try accepted(try cl.call(&.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } }));
+    stopped = true;
+    try r.stop(gpa);
+}
