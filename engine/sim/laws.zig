@@ -778,12 +778,12 @@ fn computersMoveByTheTable(t: *const Transition) ?[]const u8 {
                 if (!refusedWith(reply, &.{.unknown_computer})) return "a control of a computer the state does not hold was not refused";
                 return null;
             };
-            if (moves.beingMadeOrDropped(was.state)) {
-                if (!refusedWith(reply, &.{.operation_under_way})) return "a control of a computer being made or dropped was not refused";
-                return null;
-            }
             if (moves.refusedInEveryState(c.control, was.role)) |code| {
                 if (!refusedWith(reply, &.{code})) return "a control the table refuses in every state was not refused with its failure";
+                return null;
+            }
+            if (moves.beingMadeOrDropped(was.state)) {
+                if (!refusedWith(reply, &.{.operation_under_way})) return "a control of a computer being made or dropped was not refused";
                 return null;
             }
             switch (moves.step(c.control, was.role, was.state)) {
@@ -901,8 +901,7 @@ fn mainIsOneAndNeverDropped(t: *const Transition) ?[]const u8 {
                     switch (was.role) {
                         .main => {
                             const reply = replyOf(t) orelse return null;
-                            const expected: api.ErrorCode = if (moves.beingMadeOrDropped(was.state)) .operation_under_way else .cannot_drop_main;
-                            if (!refusedWith(reply, &.{expected})) return "a drop of main was not refused with its failure";
+                            if (!refusedWith(reply, &.{.cannot_drop_main})) return "a drop of main was not refused with its failure";
                         },
                         .fork => {},
                     }
