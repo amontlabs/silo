@@ -48,6 +48,14 @@ pub const Recording = struct {
     /// The checkpoint each `create_checkpoint` operation under way makes, so its label goes when
     /// the operation ends, whether it made it or failed.
     checkpoint_ops: std.AutoHashMapUnmanaged(u64, u64) = .empty,
+    /// The size past which each scope begins a new segment.
+    segment_size_max: u64 = recorder.segment_size_max_default,
+
+    pub const Options = struct {
+        /// A segment is closed and the next one begun past this size: small, for a test that
+        /// rotates segments often.
+        segment_size_max: u64 = recorder.segment_size_max_default,
+    };
 
     pub const OpenError = recorder.OpenError;
     pub const WriteError = error{ WriteFailed, OutOfMemory };
@@ -58,6 +66,10 @@ pub const Recording = struct {
     }
 
     pub fn open(gpa: std.mem.Allocator, dir: *const datadir.DataDir, vault: *const secret_vault.Vault, history: u128) OpenError!Recording {
+        return openWithOptions(gpa, dir, vault, history, .{});
+    }
+
+    pub fn openWithOptions(gpa: std.mem.Allocator, dir: *const datadir.DataDir, vault: *const secret_vault.Vault, history: u128, opts: Options) OpenError!Recording {
         var self: Recording = .{
             .gpa = gpa,
             .dir = dir,
@@ -66,6 +78,7 @@ pub const Recording = struct {
             .root = undefined,
             .root_len = 0,
             .engine_scope = undefined,
+            .segment_size_max = opts.segment_size_max,
         };
         const ops = dir.ops;
         var rel_buf: [48]u8 = undefined;
@@ -82,6 +95,7 @@ pub const Recording = struct {
         try ops.flushDir(try dir.sub(&rbuf, "record"));
         var buf: sys.PathBuf = undefined;
         self.engine_scope = try recorder.Scope.openWithSys(gpa, ops, try sys.pathZ(&buf, "{s}/engine", .{self.rootZ()}), 0);
+        self.engine_scope.segment_size_max = self.segment_size_max;
         errdefer self.close();
         const names = ops.listDir(gpa, self.rootZ()) catch |err| switch (err) {
             error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
@@ -132,6 +146,7 @@ pub const Recording = struct {
         const scope = try self.gpa.create(recorder.Scope);
         errdefer self.gpa.destroy(scope);
         scope.* = try recorder.Scope.openWithSys(self.gpa, self.dir.ops, p, computer);
+        scope.segment_size_max = self.segment_size_max;
         errdefer scope.close();
         try self.computers.put(self.gpa, computer, scope);
         return scope;

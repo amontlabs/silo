@@ -33,6 +33,7 @@ const modules = [_]Mod{
     // The checks.
     .{ .name = "source_check", .root = "check/source_check.zig", .imports = &.{}, .libc = false },
     .{ .name = "sim", .root = "sim/sim.zig", .imports = &.{"engine"}, .libc = false },
+    .{ .name = "loop_sim", .root = "sim/loop_sim.zig", .imports = &.{ "engine", "io", "recorder", "loop" }, .step = "test-loop-sim", .about = "The loop's simulator's fixed seeds and planted faults" },
     // What the suites share; its own code is tested through them, and it holds no test.
     .{ .name = "support", .root = "test/support.zig", .imports = &.{ "engine", "io", "loop", "drivers", "client" }, .tested = false },
     .{ .name = "test_auth", .root = "test/auth_hostile.zig", .imports = &suite_imports, .header = true, .step = "test-auth", .about = "Every call is authenticated: hostile peers, frames and secrets" },
@@ -126,6 +127,15 @@ pub fn build(b: *std.Build) void {
     const run_sim_tiny = b.addRunArtifact(sim_tiny_exe);
     run_sim_tiny.addArgs(&sim_args);
     b.step("sim-tiny", "Run the simulator with the tiny limits, which fill every table").dependOn(&run_sim_tiny.step);
+
+    // The loop's simulator: every call of the scripted history, then random histories and the
+    // secret's two values, over a range of seeds.
+    const loop_sim_exe = b.addExecutable(.{ .name = "loop-sim", .root_module = moduleOf(made, "loop_sim") });
+    const run_loop_sim = b.addRunArtifact(loop_sim_exe);
+    const loop_steps = b.option(u64, "loop_steps", "Steps of each random history of the loop's simulator (default 2000)") orelse 2000;
+    const stride = b.option(u64, "stride", "The loop's simulator strikes every stride-th call of its scripted history (default 1)") orelse 1;
+    run_loop_sim.addArgs(&.{ b.fmt("{d}", .{seed}), b.fmt("{d}", .{@min(seeds, 4)}), b.fmt("{d}", .{loop_steps}), b.fmt("{d}", .{stride}) });
+    b.step("loop-sim", "Run the loop's simulator: every call of its history struck, random histories, the secret's two values").dependOn(&run_loop_sim.step);
 
     // `silo-engine`, the engine's program.
     const engine_exe = b.addExecutable(.{ .name = "silo-engine", .root_module = moduleOf(made, "main_engine") });

@@ -401,6 +401,66 @@ pub const SimSys = struct {
         return self.nodes.items[n].data.items;
     }
 
+    /// A file reachable by a path, as a read sees it.
+    pub const File = struct { path: []u8, bytes: []const u8 };
+
+    /// Every file reachable from the root, as reads see them, by path. The caller frees each
+    /// path and the list; the bytes are the machine's, valid until its next call. Not counted.
+    pub fn files(self: *const SimSys, gpa: Allocator) error{OutOfMemory}![]File {
+        var out: std.ArrayList(File) = .empty;
+        errdefer {
+            for (out.items) |f| gpa.free(f.path);
+            out.deinit(gpa);
+        }
+        const Dir = struct { node: u32, path: []u8 };
+        var stack: std.ArrayList(Dir) = .empty;
+        defer {
+            for (stack.items) |d| gpa.free(d.path);
+            stack.deinit(gpa);
+        }
+        try stack.append(gpa, .{ .node = root_node, .path = try gpa.dupe(u8, "") });
+        while (stack.pop()) |dir| {
+            defer gpa.free(dir.path);
+            const node = &self.nodes.items[dir.node];
+            for (node.entries.keys(), node.entries.values()) |name, child| {
+                const path = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ dir.path, name });
+                switch (self.nodes.items[child].kind) {
+                    .directory => stack.append(gpa, .{ .node = child, .path = path }) catch |err| {
+                        gpa.free(path);
+                        return err;
+                    },
+                    .file => out.append(gpa, .{ .path = path, .bytes = self.nodes.items[child].data.items }) catch |err| {
+                        gpa.free(path);
+                        return err;
+                    },
+                }
+            }
+        }
+        std.mem.sort(File, out.items, {}, struct {
+            fn less(_: void, a: File, b: File) bool {
+                return std.mem.lessThan(u8, a.path, b.path);
+            }
+        }.less);
+        return out.toOwnedSlice(gpa);
+    }
+
+    /// Every byte any file ever held still keeps, in the cache and on the disk, whether a path
+    /// reaches it or not: a file removed keeps its bytes on a real disk until they are written
+    /// over. Calls `visit` on each run of bytes. Not counted.
+    pub fn eachKeptBytes(self: *const SimSys, ctx: anytype, comptime visit: fn (@TypeOf(ctx), []const u8) void) void {
+        for (self.nodes.items) |*n| switch (n.kind) {
+            .file => {
+                visit(ctx, n.data.items);
+                visit(ctx, n.disk.items);
+            },
+            .directory => {},
+        };
+        for (self.pending.items) |*p| switch (p.*) {
+            .write => |w| visit(ctx, w.bytes),
+            .truncate, .entries => {},
+        };
+    }
+
     pub fn exists(self: *const SimSys, path: []const u8) bool {
         return self.resolve(path) != null;
     }

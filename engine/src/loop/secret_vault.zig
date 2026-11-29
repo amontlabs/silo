@@ -95,7 +95,7 @@ pub const Vault = struct {
     }
 
     /// Whether any value kept here appears in `text`: as it is, as JSON writes it inside a
-    /// string, or in base64.
+    /// string, or in base64, standard or URL-safe, padded or not.
     pub fn appearsIn(self: *const Vault, text: []const u8) bool {
         for (self.entries) |*e| {
             if (!e.used or e.len == 0) continue;
@@ -209,8 +209,12 @@ const Forms = struct {
     raw: []const u8,
     json_buf: [api.SecretValue.capacity * 6]u8,
     json_len: usize,
-    b64_buf: [std.base64.standard.Encoder.calcSize(api.SecretValue.capacity)]u8,
-    b64_len: usize,
+    /// In base64, standard and URL-safe, padded and not: a URL or a token carries a value in
+    /// any of them.
+    b64_bufs: [b64_codecs.len][std.base64.standard.Encoder.calcSize(api.SecretValue.capacity)]u8,
+    b64_lens: [b64_codecs.len]usize,
+
+    const b64_codecs = .{ std.base64.standard, std.base64.standard_no_pad, std.base64.url_safe, std.base64.url_safe_no_pad };
 
     fn fill(f: *Forms, v: []const u8) void {
         f.raw = v;
@@ -220,18 +224,42 @@ const Forms = struct {
             error.WriteFailed => @panic("a value's JSON form is longer than six bytes for each of its own"),
         };
         f.json_len = w.end;
-        f.b64_len = std.base64.standard.Encoder.encode(&f.b64_buf, v).len;
+        inline for (b64_codecs, 0..) |codec, i| f.b64_lens[i] = codec.Encoder.encode(&f.b64_bufs[i], v).len;
     }
 
-    fn slices(f: *const Forms) [3][]const u8 {
-        return .{ f.raw, f.json_buf[0..f.json_len], f.b64_buf[0..f.b64_len] };
+    fn slices(f: *const Forms) [2 + b64_codecs.len][]const u8 {
+        var out: [2 + b64_codecs.len][]const u8 = undefined;
+        out[0] = f.raw;
+        out[1] = f.json_buf[0..f.json_len];
+        for (&f.b64_bufs, f.b64_lens, out[2..]) |*buf, len, *o| o.* = buf[0..len];
+        return out;
     }
 
     fn wipe(f: *Forms) void {
         std.crypto.secureZero(u8, &f.json_buf);
-        std.crypto.secureZero(u8, &f.b64_buf);
+        for (&f.b64_bufs) |*buf| std.crypto.secureZero(u8, buf);
     }
 };
+
+test "a value in base64 of every alphabet, padded or not, is found and redacted" {
+    var v = try Vault.init(std.testing.allocator);
+    defer v.deinit();
+    const id: api.SecretId = @fromBackingInt(2);
+    // 20 bytes: base64 pads them, and the URL-safe alphabet differs from the standard one.
+    const value = "TOPSECRET_ALPHA_99?>";
+    try v.put(id, value);
+    inline for (.{ std.base64.standard, std.base64.standard_no_pad, std.base64.url_safe, std.base64.url_safe_no_pad }) |codec| {
+        var buf: [64]u8 = undefined;
+        const encoded = codec.Encoder.encode(&buf, value);
+        var text_buf: [128]u8 = undefined;
+        const text = try std.fmt.bufPrint(&text_buf, "https://x.test/cb?t={s}&n=1", .{encoded});
+        try std.testing.expect(v.appearsIn(text));
+        const r = try v.redact(std.testing.allocator, text);
+        defer std.testing.allocator.free(r);
+        try std.testing.expect(std.mem.indexOf(u8, r, encoded) == null);
+        try std.testing.expect(std.mem.indexOf(u8, r, "silo-secret-2") != null);
+    }
+}
 
 test "a value is kept once, found in its forms, redacted and wiped" {
     var v = try Vault.init(std.testing.allocator);
@@ -346,10 +374,11 @@ test "two values in one text, one in the other's forms, are both redacted" {
     defer v.deinit();
     try v.put(@fromBackingInt(1), "token");
     try v.put(@fromBackingInt(2), "dG9rZW4");
-    // The base64 of the first starts with the second.
+    // The second is the base64 of the first, unpadded: where it stands alone, both match it
+    // whole, and the first secret's placeholder takes it, as on every tie.
     const r = try v.redact(gpa, "a token b dG9rZW4= c dG9rZW4 d");
     defer gpa.free(r);
-    try std.testing.expectEqualStrings("a silo-secret-1 b silo-secret-1 c silo-secret-2 d", r);
+    try std.testing.expectEqualStrings("a silo-secret-1 b silo-secret-1 c silo-secret-1 d", r);
 }
 
 test "a value that starts inside another's match is redacted whole, with no byte of either left" {
