@@ -1,0 +1,259 @@
+#!/usr/bin/env bash
+# Runs TLA+'s TLC model checker for throwaway upfront protocol trials (`protocol-model-before-code`).
+#
+#   tools/tla/tlc [tlc-options...] SPEC.tla
+#   tools/tla/tlc --allow-dead-actions [tlc-options...] SPEC.tla
+#   tools/tla/tlc --selfcheck
+#
+# Defaults: deadlock checking on, -cleanup, -difftrace, -coverage 1, -workers auto,
+# sandbox-safe temp dir ($ATELIER_TMP or /tmp), and a zero-dead-actions gate on passing runs.
+
+set -uo pipefail
+
+TLA_VERSION=1.7.4
+TLA_URL="https://github.com/tlaplus/tlaplus/releases/download/v${TLA_VERSION}/tla2tools.jar"
+TLA_SHA256="936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
+WORKDIR=""
+
+cleanup() {
+  if [ -n "${WORKDIR:-}" ]; then
+    rm -rf "$WORKDIR"
+  fi
+}
+trap cleanup EXIT
+
+die() {
+  echo "tlc: $*" >&2
+  exit 2
+}
+
+find_java() {
+  if [ -n "${JAVA:-}" ]; then
+    if "$JAVA" -version >/dev/null 2>&1; then
+      printf '%s\n' "$JAVA"
+      return 0
+    fi
+    die "JAVA=$JAVA cannot run"
+  fi
+  local candidate
+  for candidate in \
+    /opt/homebrew/opt/openjdk/bin/java \
+    /Library/Java/JavaVirtualMachines/*/Contents/Home/bin/java \
+    "$(command -v java 2>/dev/null || true)"; do
+    if [ -n "$candidate" ] && [ -x "$candidate" ] && "$candidate" -version >/dev/null 2>&1; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  die "no working Java runtime found; install OpenJDK or set JAVA"
+}
+
+sha256_of() {
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  elif command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    die "neither shasum nor sha256sum is available"
+  fi
+}
+
+find_jar() {
+  if [ -n "${TLC_JAR:-}" ]; then
+    [ -r "$TLC_JAR" ] || die "TLC_JAR=$TLC_JAR is not readable"
+    printf '%s\n' "$TLC_JAR"
+    return 0
+  fi
+  local candidate actual
+  for candidate in \
+    /opt/homebrew/share/tla/tla2tools.jar \
+    /usr/local/share/tla/tla2tools.jar \
+    "${HOME:-}/.local/share/tla/tla2tools.jar"; do
+    if [ -r "$candidate" ]; then
+      actual=$(sha256_of "$candidate")
+      if [ "$actual" != "$TLA_SHA256" ]; then
+        die "$candidate has sha256 $actual, expected $TLA_SHA256 (tla2tools.jar v${TLA_VERSION}); reinstall or override with TLC_JAR"
+      fi
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  cat >&2 <<EOF
+tlc: tla2tools.jar v${TLA_VERSION} not found.
+Install it once to a sandbox-readable path:
+  curl --create-dirs -fSL -o /opt/homebrew/share/tla/tla2tools.jar ${TLA_URL}
+Expected sha256: ${TLA_SHA256}
+EOF
+  exit 1
+}
+
+dead_actions_in() {
+  # Reads the last coverage block TLC printed and returns any action with 0 total transitions.
+  # TLC 2.19 format: `<ActionName line X, col Y to ...>: <distinct>:<total>`
+  awk '
+    /^The coverage statistics / { block = ""; in_block = 1; next }
+    /^End of statistics\./ { in_block = 0; next }
+    in_block { block = block $0 "\n" }
+    END { printf "%s", block }
+  ' "$1" | grep -E '^<[^>]+>: [0-9]+:0$' || true
+}
+
+run_tlc() {
+  local allow_dead=0
+  local has_coverage=0 has_metadir=0 has_workers=0 has_cleanup=0 has_difftrace=0 has_help=0
+  local args=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --allow-dead-actions) allow_dead=1; shift ;;
+      -coverage) has_coverage=1; args+=("$1"); shift ;;
+      -metadir) has_metadir=1; args+=("$1"); shift ;;
+      -workers) has_workers=1; args+=("$1"); shift ;;
+      -cleanup) has_cleanup=1; args+=("$1"); shift ;;
+      -difftrace) has_difftrace=1; args+=("$1"); shift ;;
+      -h) has_help=1; args+=("$1"); shift ;;
+      *) args+=("$1"); shift ;;
+    esac
+  done
+
+  if [ "${#args[@]}" -eq 0 ]; then
+    die "usage: tools/tla/tlc [--allow-dead-actions] [tlc-options...] SPEC.tla"
+  fi
+
+  local java_bin jar_path tmp_base
+  java_bin=$(find_java) || exit $?
+  jar_path=$(find_jar) || exit $?
+  tmp_base=${ATELIER_TMP:-/tmp}
+  WORKDIR=$(mktemp -d "${tmp_base}/silo-tlc.XXXXXX") || die "cannot create temp dir under $tmp_base"
+
+  local tlc_args=()
+  if [ "$has_help" -eq 0 ]; then
+    [ "$has_cleanup" -eq 1 ] || tlc_args+=(-cleanup)
+    [ "$has_difftrace" -eq 1 ] || tlc_args+=(-difftrace)
+    [ "$has_coverage" -eq 1 ] || tlc_args+=(-coverage 1)
+    [ "$has_metadir" -eq 1 ] || tlc_args+=(-metadir "$WORKDIR/states")
+    [ "$has_workers" -eq 1 ] || tlc_args+=(-workers auto)
+  fi
+
+  local log="$WORKDIR/out.log"
+  "$java_bin" -XX:+UseParallelGC "-Djava.io.tmpdir=$WORKDIR" -cp "$jar_path" \
+    tlc2.TLC "${tlc_args[@]}" "${args[@]}" 2>&1 | tee "$log"
+  local status=${PIPESTATUS[0]}
+
+  if [ "$status" -ne 0 ]; then
+    return "$status"
+  fi
+
+  if [ "$allow_dead" -eq 0 ] && [ "$has_help" -eq 0 ] && grep -q '^The coverage statistics ' "$log"; then
+    local dead
+    dead=$(dead_actions_in "$log")
+    if [ -n "$dead" ]; then
+      echo "tlc: dead actions found (0 transitions fired); a vacuous check does not count:" >&2
+      printf '%s\n' "$dead" >&2
+      return 1
+    fi
+  fi
+  return 0
+}
+
+selfcheck() {
+  local tmp_base
+  tmp_base=${ATELIER_TMP:-/tmp}
+  WORKDIR=$(mktemp -d "${tmp_base}/silo-tlc-selfcheck.XXXXXX") || die "cannot create temp dir"
+  local workdir="$WORKDIR"
+
+  # 1. Clean spec: all actions live, safety + temporal liveness pass.
+  cat >"$workdir/Clean.tla" <<'EOF'
+---- MODULE Clean ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Inc == x < 2 /\ x' = x + 1
+Reset == x = 2 /\ x' = 0
+Next == Inc \/ Reset
+Spec == Init /\ [][Next]_x /\ WF_x(Next)
+TypeOK == x \in 0..2
+Liveness == []<>(x = 0)
+====
+EOF
+  cat >"$workdir/Clean.cfg" <<'EOF'
+SPECIFICATION Spec
+INVARIANT TypeOK
+PROPERTY Liveness
+EOF
+  "$0" "$workdir/Clean.tla" >/dev/null 2>&1 || die "selfcheck: clean spec failed"
+
+  # 2. Dead action: must be refused by the zero-dead-actions gate.
+  cat >"$workdir/Dead.tla" <<'EOF'
+---- MODULE Dead ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Inc == x < 2 /\ x' = x + 1
+Reset == x = 2 /\ x' = 0
+Never == x = 99 /\ x' = 0
+Next == Inc \/ Reset \/ Never
+Spec == Init /\ [][Next]_x /\ WF_x(Next)
+TypeOK == x \in 0..2
+====
+EOF
+  cat >"$workdir/Dead.cfg" <<'EOF'
+SPECIFICATION Spec
+INVARIANT TypeOK
+EOF
+  if "$0" "$workdir/Dead.tla" >/dev/null 2>&1; then
+    die "selfcheck: dead action was not refused"
+  fi
+
+  # 3. Planted safety violation: must fail.
+  cat >"$workdir/BadSafety.tla" <<'EOF'
+---- MODULE BadSafety ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Inc == x < 3 /\ x' = x + 1
+Reset == x = 3 /\ x' = 0
+Next == Inc \/ Reset
+Spec == Init /\ [][Next]_x
+TypeOK == x \in 0..2
+====
+EOF
+  cat >"$workdir/BadSafety.cfg" <<'EOF'
+SPECIFICATION Spec
+INVARIANT TypeOK
+EOF
+  if "$0" "$workdir/BadSafety.tla" >/dev/null 2>&1; then
+    die "selfcheck: planted safety violation was not caught"
+  fi
+
+  # 4. Planted liveness cycle (livelock): must fail.
+  cat >"$workdir/Livelock.tla" <<'EOF'
+---- MODULE Livelock ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Step1 == x = 0 /\ x' = 1
+FlapA == x = 1 /\ x' = 2
+FlapB == x = 2 /\ x' = 1
+Done == x = 2 /\ x' = 3
+Stay == x = 3 /\ x' = 3
+Next == Step1 \/ FlapA \/ FlapB \/ Done \/ Stay
+Spec == Init /\ [][Next]_x /\ WF_x(Step1) /\ WF_x(FlapA) /\ WF_x(FlapB)
+EventuallyDone == <>(x = 3)
+====
+EOF
+  cat >"$workdir/Livelock.cfg" <<'EOF'
+SPECIFICATION Spec
+PROPERTY EventuallyDone
+EOF
+  if "$0" "$workdir/Livelock.tla" >/dev/null 2>&1; then
+    die "selfcheck: planted livelock cycle was not caught"
+  fi
+
+  echo "tlc selfcheck: ok (clean passed; dead action, safety violation and livelock caught)"
+}
+
+if [ "${1:-}" = "--selfcheck" ]; then
+  selfcheck
+else
+  run_tlc "$@"
+fi
