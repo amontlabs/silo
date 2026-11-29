@@ -4,9 +4,10 @@
 //! the same.
 //!
 //! The loop's own `answer` is not what is read here: the simulator is built with the protocol
-//! and the core only. `answer` below says, for every read of the protocol, what the tables give;
-//! a read added to the protocol does not compile until it is classed here, as answered from the
-//! tables or as answered outside the core.
+//! and the core only. `answeredBy` classes every read of the protocol, as answered from the
+//! core's tables or by the loop alone, and `answer` says what the tables give; a read added to
+//! the protocol does not compile until it is classed in both. Only a read the tables answer is
+//! a read the core's simulator makes, checks and counts.
 
 const std = @import("std");
 const engine = @import("engine");
@@ -17,6 +18,51 @@ const core = engine.core;
 const ids = core.ids;
 const State = core.State;
 const Projection = core.projection.Projection;
+
+/// Who answers a read.
+pub const Answerer = enum {
+    /// The core's tables: the same answer from the engine's state and from what a client holds.
+    core,
+    /// The loop alone, from what the core's state does not hold: the record, the receipts, the
+    /// catalog of checkpoints, the helper that runs a computer, or the whole state as the loop
+    /// sends it. Nothing of such a read is checked here.
+    server_only,
+};
+
+/// Who answers `call`. A read added to the protocol does not compile until it is classed here.
+pub fn answeredBy(call: *const api.ReadCall) Answerer {
+    return switch (call.*) {
+        .engine => |*e| switch (e.*) {
+            .status => .core,
+            .snapshot => .server_only,
+        },
+        .computers => |*c| switch (c.*) {
+            .list, .get => .core,
+            .ssh_info => .server_only,
+        },
+        .network => |*n| switch (n.*) {
+            .list_hosts => .core,
+        },
+        .secrets => |*s| switch (s.*) {
+            .list => .core,
+        },
+        .checkpoints => |*c| switch (c.*) {
+            .list, .diff => .server_only,
+        },
+        .links => |*l| switch (l.*) {
+            .list_pending => .core,
+        },
+        .ports => |*p| switch (p.*) {
+            .list => .core,
+        },
+        .record => |*r| switch (r.*) {
+            .query, .head, .verify => .server_only,
+        },
+        .receipts => |*r| switch (r.*) {
+            .list, .get, .@"export" => .server_only,
+        },
+    };
+}
 
 pub const Status = struct {
     history: ids.HistoryId,
@@ -185,7 +231,7 @@ pub fn agrees(state: *const State, view: *const Projection, call: *const api.Rea
     return null;
 }
 
-/// Whether the tables answer `call`.
+/// Whether `answer` gives something the tables hold for `call`.
 pub fn answeredFromTheState(call: *const api.ReadCall, scratch: *Answer, state: *const State) bool {
     answer(State, state, call, scratch);
     return switch (scratch.*) {
@@ -227,8 +273,10 @@ test "a read from a client's view is the read from the state, and a view that di
     for (&reads) |*call| {
         try testing.expectEqual(@as(?[]const u8, null), agrees(state, view, call, a, b));
         try testing.expect(answeredFromTheState(call, a, state));
+        try testing.expectEqual(Answerer.core, answeredBy(call));
     }
     try testing.expect(!answeredFromTheState(&.{ .engine = .snapshot }, a, state));
+    try testing.expectEqual(Answerer.server_only, answeredBy(&.{ .engine = .snapshot }));
 
     // Planted: the client's view names another state of main, holds one port less, and is one
     // event behind. Each read that shows it is caught.
@@ -264,4 +312,47 @@ test "paging through secrets and links gives every row once" {
     try testing.expectEqual(@as(u16, 0), a.secrets.rows.items[1].attached_computers.len);
     answer(State, state, &.{ .links = .{ .list_pending = .{ .after = state.links.items[0].id } } }, a);
     try testing.expectEqual(@as(u16, 0), a.links.rows.len);
+}
+
+test "every read is answered from the tables exactly when it is classed as the core's" {
+    const gen = @import("gen.zig");
+    const state = try testing.allocator.create(State);
+    defer testing.allocator.destroy(state);
+    core.invariants.fixture(state);
+    const view = try testing.allocator.create(Projection);
+    defer testing.allocator.destroy(view);
+    view.fill(state);
+    const a = try testing.allocator.create(Answer);
+    defer testing.allocator.destroy(a);
+    const b = try testing.allocator.create(Answer);
+    defer testing.allocator.destroy(b);
+    var prng: std.Random.DefaultPrng = .init(7);
+    const r = prng.random();
+    var of_the_core: usize = 0;
+    var of_the_loop: usize = 0;
+    // One read of every action of every group, whatever it asks for.
+    const groups = @typeInfo(api.ReadCall).@"union";
+    inline for (groups.field_names, groups.field_types) |group, Group| {
+        const actions = @typeInfo(Group).@"union";
+        inline for (actions.field_names, actions.field_types) |action, Payload| {
+            const call: api.ReadCall = @unionInit(api.ReadCall, group, @unionInit(Group, action, gen.arbitrary(Payload, r)));
+            switch (answeredBy(&call)) {
+                .core => {
+                    of_the_core += 1;
+                    try testing.expect(answeredFromTheState(&call, a, state));
+                },
+                // The tables give nothing for it, so the state and a view that differs agree on
+                // it: holding such a read to `agrees` would check nothing.
+                .server_only => {
+                    of_the_loop += 1;
+                    try testing.expect(!answeredFromTheState(&call, a, state));
+                    view.computers.len = 0;
+                    try testing.expect(agrees(state, view, &call, a, b) == null);
+                    view.fill(state);
+                },
+            }
+        }
+    }
+    try testing.expectEqual(@as(usize, 7), of_the_core);
+    try testing.expectEqual(@as(usize, 10), of_the_loop);
 }

@@ -1,19 +1,24 @@
 //! The generator: a history's actions, one after the other, from a seed.
 //!
 //! It reads nothing of the world. Calls, reads and observations are made from the types of the
-//! protocol and of the core (`@typeInfo`): a call, a read, an observation, a driver's failure or
-//! a field added to one of them is generated with no line changed here, and a type the generator
-//! cannot fill does not compile. Ids are picks, which the world turns into the ids of rows it
-//! holds when the action is applied (`actions.Pick`).
+//! protocol and of the core (`@typeInfo`): a call, a read the core's tables answer, an
+//! observation, a driver's answer or failure, a kind of port or a field added to one of them is
+//! generated with no line changed here, and a type the generator cannot fill does not compile.
+//! Where one case of a type comes more often than the others, it is its first, whatever its
+//! name (`mostlyFirst`). Ids are picks, which the world turns into the ids of rows it holds when
+//! the action is applied (`actions.Pick`).
 //!
 //! Chance alone does not fill a table of the size `prod` gives it, so the generator also makes
 //! pressure on purpose (`Pressure`): link requests until the table of links is full and pushes
 //! its oldest out, a jump of the clock that leaves links past their time, and approvals with no
-//! driver answering until no operation has room.
+//! driver answering until no operation has room. Nor does chance ask for a drop of a computer in
+//! the few steps it is between two states: every history opens with a drop of main while its
+//! setup is under way, and half the controls and restores are chased by a drop of their computer.
 
 const std = @import("std");
 const engine = @import("engine");
 const actions = @import("actions.zig");
+const reads = @import("reads.zig");
 
 const api = engine.api;
 const core = engine.core;
@@ -71,6 +76,10 @@ const Pressure = struct {
 
     const Stage = enum {
         idle,
+        /// The opening of a history: the first caller sets main up, and no driver answers.
+        open,
+        /// A drop of main while its setup is under way.
+        drop_being_set_up,
         /// The first caller sets main up, in case nothing is.
         set_up,
         /// The driver asked last answers: main is set up.
@@ -101,10 +110,15 @@ const Pressure = struct {
         p.* = .{ .stage = .set_up, .left = slack };
     }
 
+    /// The first actions of a history: the first caller's first call opens its session, and its
+    /// second sets main up.
+    const opening: Pressure = .{ .stage = .open, .left = 2 };
+
     fn next(p: *Pressure, out: *Action) bool {
         switch (p.stage) {
             .idle => return false,
-            .set_up => out.* = call(.{ .computers = .{ .setup = .{ .name = text(api.ComputerName, "main"), .network_mode = .limited } } }),
+            .drop_being_set_up => out.* = call(.{ .computers = .{ .drop = .{ .computer = (Pick{ .held = true, .index = 0 }).as(ids.ComputerId) } } }),
+            .open, .set_up => out.* = call(.{ .computers = .{ .setup = .{ .name = text(api.ComputerName, "main"), .network_mode = .limited } } }),
             .answer => out.* = .{ .driver = .{ .pick = actions.asked_last, .outcome = .ok, .around = actions.calm } },
             .fill_links, .request, .overflow_request => out.* = linkRequest(),
             .jump => out.* = .{ .clock = .{ .advance_ns = limits.link_ttl_ns, .backwards = false, .around = actions.calm } },
@@ -121,6 +135,8 @@ const Pressure = struct {
         const per_tick: u32 = limits.link_expiries_per_tick;
         switch (p.stage) {
             .idle => {},
+            .open => p.* = .{ .stage = .drop_being_set_up, .left = 1 },
+            .drop_being_set_up => p.* = .{},
             .set_up => p.* = .{ .stage = .answer, .left = 1 },
             .answer => p.* = .{ .stage = .fill_links, .left = limits.links + 2 },
             .fill_links => p.* = .{ .stage = .jump, .left = 1 },
@@ -168,9 +184,12 @@ pub const Gen = struct {
     clients: u8,
     step: u64 = 0,
     pressure: Pressure = .{},
+    /// The computer the last control or restore named, when a drop of it comes next: the drop
+    /// then meets its computer while that call's operation is under way.
+    chase: ?ids.ComputerId = null,
 
     pub fn init(seed: u64, clients: usize) Gen {
-        return .{ .prng = .init(seed), .clients = @intCast(@min(clients, std.math.maxInt(u8))) };
+        return .{ .prng = .init(seed), .clients = @intCast(@min(clients, std.math.maxInt(u8))), .pressure = Pressure.opening };
     }
 
     /// The next action of the history.
@@ -185,17 +204,43 @@ pub const Gen = struct {
         }
         if (step % pressure_period == pressure_first) g.pressure.start();
         if (g.pressure.next(out)) return;
+        if (g.chase) |computer| {
+            g.chase = null;
+            out.* = Pressure.call(.{ .computers = .{ .drop = .{ .computer = computer } } });
+            return;
+        }
 
         var roll = r.uintLessThan(u32, weights_sum);
         inline for (@typeInfo(actions.Kind).@"enum".field_names) |name| {
             const weight = @field(weights, name);
             if (roll < weight) {
                 out.* = @unionInit(Action, name, g.make(@FieldType(Action, name), r));
+                g.chase = if (r.boolean()) moved(out) else null;
                 return;
             }
             roll -= weight;
         }
         out.* = .{ .settle = .{ .clients = true } };
+    }
+
+    /// The computer `action` moves between two states, when it is a control or a restore: the
+    /// same pick names the same computer in the action that follows.
+    fn moved(action: *const Action) ?ids.ComputerId {
+        const made = switch (action.*) {
+            .call => |*c| &c.call,
+            .register, .registers, .driver, .stale_result, .observe, .clock, .malformed, .follow, .connect, .restart, .save, .rebuild, .read, .settle => return null,
+        };
+        return switch (made.*) {
+            .computers => |c| switch (c) {
+                .start, .stop, .pause, .@"resume" => |a| a.computer,
+                .setup, .drop => null,
+            },
+            .checkpoints => |c| switch (c) {
+                .restore => |a| a.computer,
+                .create, .fork => null,
+            },
+            .network, .secrets, .links, .ports => null,
+        };
     }
 
     /// The payload of one kind of action.
@@ -224,8 +269,9 @@ pub const Gen = struct {
             // A few sessions nobody keeps; once in a while as many as the table holds, which
             // pushes out every session a caller still uses.
             actions.Registers => .{ .count = if (r.uintLessThan(u8, 10) == 0) limits.sessions + 1 else 1 + r.uintLessThan(u16, @min(limits.sessions, 8)) },
-            actions.Driver => .{ .pick = r.int(u16), .outcome = arbitrary(core.effects.DriverOutcome, r), .around = around(r) },
-            actions.StaleResult => .{ .how = r.enumValue(actions.Stale), .pick = r.int(u16), .outcome = arbitrary(core.effects.DriverOutcome, r) },
+            // Most drivers do what they are asked.
+            actions.Driver => .{ .pick = r.int(u16), .outcome = mostlyFirst(core.effects.DriverOutcome, r, 50), .around = around(r) },
+            actions.StaleResult => .{ .how = r.enumValue(actions.Stale), .pick = r.int(u16), .outcome = mostlyFirst(core.effects.DriverOutcome, r, 50) },
             actions.Observe => .{ .observation = arbitrary(input.Observation, r), .around = around(r) },
             actions.Clock => blk: {
                 const roll = r.uintLessThan(u8, 100);
@@ -246,7 +292,7 @@ pub const Gen = struct {
             },
             actions.Connect => .{ .client = r.uintLessThan(u8, g.clients) },
             actions.Restart => .{ .reconnect = r.int(u8) },
-            actions.Read => .{ .call = leaf(api.ReadCall, r) },
+            actions.Read => .{ .call = readOfTheCore(r) },
             // Mostly the engine alone settles, so the client that follows rarely stays behind.
             actions.Settle => .{ .clients = r.uintLessThan(u8, 10) == 0 },
             else => @compileError("the generator makes no " ++ @typeName(T)),
@@ -302,6 +348,35 @@ pub fn leaf(comptime Half: type, r: std.Random) Half {
     return @unionInit(Half, groups.field_names[0], @unionInit(Group, first.field_names[0], arbitrary(first.field_types[0], r)));
 }
 
+/// A read the core's tables answer, each as often as any other. A read the loop alone answers
+/// reads nothing of the core, so the core's simulator makes none (`reads.answeredBy`).
+fn readOfTheCore(r: std.Random) api.ReadCall {
+    // More than half of the reads are the loop's: a hundred draws in a row never are.
+    for (0..100) |_| {
+        const call = leaf(api.ReadCall, r);
+        switch (reads.answeredBy(&call)) {
+            .core => return call,
+            .server_only => {},
+        }
+    }
+    return .{ .engine = .status };
+}
+
+/// A value of `T`, a union or an enum whose first case is the one that goes well: that case
+/// `first_percent` times in a hundred, and otherwise any case, each as often as any other. Every
+/// case is made from `@typeInfo`, so a case added to `T` is made with no line changed here.
+fn mostlyFirst(comptime T: type, r: std.Random, comptime first_percent: u8) T {
+    if (r.uintLessThan(u8, 100) >= first_percent) return arbitrary(T, r);
+    switch (@typeInfo(T)) {
+        .@"union" => |u| return @unionInit(T, u.field_names[0], arbitrary(u.field_types[0], r)),
+        .@"enum" => return std.enums.values(T)[0],
+        .void, .bool, .int, .optional, .@"struct", .array => cannotMake(T),
+        .type, .noreturn, .float, .pointer, .comptime_float, .comptime_int, .undefined, .null => cannotMake(T),
+        .error_union, .error_set, .@"fn", .@"opaque", .frame, .@"anyframe", .vector => cannotMake(T),
+        .enum_literal, .spirv => cannotMake(T),
+    }
+}
+
 /// The text `s`, which fits `T`.
 fn text(comptime T: type, s: []const u8) T {
     return T.init(s) catch |err| switch (err) {
@@ -344,12 +419,6 @@ pub fn arbitrary(comptime T: type, r: std.Random) T {
         return pick.as(T);
     }
     switch (T) {
-        // Most drivers do what they are asked.
-        core.effects.DriverOutcome => {
-            if (r.uintLessThan(u8, 4) != 0) return .ok;
-            return .{ .failed = r.enumValue(core.effects.DriverFailure) };
-        },
-        api.PortKind => return if (r.uintLessThan(u8, 100) < 85) .oneshot_callback else .forward,
         // Hosts are listed once each; once in a while a secret names none.
         api.SecretHosts => {
             var out: api.SecretHosts = .{};
@@ -396,6 +465,8 @@ pub fn arbitrary(comptime T: type, r: std.Random) T {
 fn field(comptime Parent: type, comptime name: []const u8, comptime F: type, r: std.Random) F {
     // A port a program listens on, never 0.
     if (F == u16 and comptime std.mem.eql(u8, name, "guest_port")) return port_pool[r.uintLessThan(usize, port_pool.len)];
+    // Mostly the kind of port the engine opens.
+    if (F == api.PortKind) return mostlyFirst(F, r, 70);
     if (F == ?u16 and comptime std.mem.eql(u8, name, "callback_port")) {
         return if (r.uintLessThan(u8, 10) < 6) port_pool[r.uintLessThan(usize, port_pool.len)] else null;
     }
@@ -412,18 +483,24 @@ fn field(comptime Parent: type, comptime name: []const u8, comptime F: type, r: 
 
 const testing = std.testing;
 
-test "the generator makes every kind of action, every call, every read and every observation" {
+test "the generator makes every kind of action, every call, every read the core answers and every observation" {
     var g = Gen.init(11, 3);
     const action = try testing.allocator.create(Action);
     defer testing.allocator.destroy(action);
     var kinds: std.EnumArray(actions.Kind, u32) = .initFill(0);
     var calls: std.EnumArray(std.meta.Tag(input.Call), u32) = .initFill(0);
     var observations: std.EnumArray(std.meta.Tag(input.Observation), u32) = .initFill(0);
-    var outcomes: std.EnumArray(core.effects.DriverFailure, u32) = .initFill(0);
-    var groups: std.EnumArray(std.meta.Tag(api.ReadCall), u32) = .initFill(0);
+    var outcomes: std.EnumArray(std.meta.Tag(core.effects.DriverOutcome), u32) = .initFill(0);
+    var stale_outcomes: std.EnumArray(std.meta.Tag(core.effects.DriverOutcome), u32) = .initFill(0);
+    var failures: std.EnumArray(core.effects.DriverFailure, u32) = .initFill(0);
+    var port_kinds: std.EnumArray(api.PortKind, u32) = .initFill(0);
+    var reads_made: [@import("coverage.zig").reads.count]u32 = @splat(0);
+    var reads_of_the_loop: u32 = 0;
     var malformed: std.EnumArray(actions.Malformed, u32) = .initFill(0);
     var modes: std.EnumArray(actions.CallMode, u32) = .initFill(0);
     var crashes: std.EnumArray(actions.Crash, u32) = .initFill(0);
+    // Restores and forks let off because their pick is the number 0.
+    var checkpoints_zero: u32 = 0;
     for (0..40_000) |_| {
         g.next(action);
         kinds.getPtr(std.meta.activeTag(action.*)).* += 1;
@@ -449,28 +526,55 @@ test "the generator makes every kind of action, every call, every read and every
                 const request: api.SealedRequest = .{ .history = ids.make(ids.HistoryId, 1), .call = sealed };
                 const bytes = try api.encodeToBuffer(api.SealedRequest, &request, &buf);
                 const head: api.Header = .{ .version = api.version, .kind = .request, .body_size = @intCast(bytes.len), .body_crc = api.crc32c(bytes), .session = 1, .number = 1 };
-                // A pick is not an id yet: the world makes it one. Checkpoint 0 is the one id
-                // validation refuses, and a pick is never read as an id here.
+                // A pick is not an id yet: the world makes it one. A pick of the first row is the
+                // number 0, and checkpoint 0 is the one id validation refuses: only a restore or
+                // a fork that names it is let off here, and every other refusal fails the test.
                 const in = input.validate(&.{ .frame = .{ .origin = .host, .header = head, .sealed = bytes } }) catch |err| switch (err) {
-                    error.InvalidInput => switch (c.call) {
-                        .checkpoints => continue,
-                        .computers, .network, .secrets, .links, .ports => return err,
+                    error.InvalidInput => {
+                        const named: u64 = switch (c.call) {
+                            .checkpoints => |x| switch (x) {
+                                .restore => |a| ids.raw(a.checkpoint),
+                                .fork => |*a| ids.raw(a.checkpoint),
+                                .create => return err,
+                            },
+                            .computers, .network, .secrets, .links, .ports => return err,
+                        };
+                        if (named != 0) return err;
+                        checkpoints_zero += 1;
+                        continue;
                     },
                     error.InvalidHost, error.VersionUnsupported => return err,
                 };
                 calls.getPtr(std.meta.activeTag(in.body.request.call)).* += 1;
+                switch (in.body.request.call) {
+                    .ports_open => |a| port_kinds.getPtr(a.kind).* += 1,
+                    .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop => {},
+                    .network_set_mode, .network_allow_host, .network_revoke_host, .secrets_add, .secrets_attach, .secrets_detach => {},
+                    .secrets_delete, .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .links_approve, .links_deny => {},
+                    .ports_close => {},
+                }
             },
             .observe => |*o| observations.getPtr(std.meta.activeTag(o.observation)).* += 1,
-            .driver => |d| switch (d.outcome) {
-                .ok => {},
-                .failed => |f| outcomes.getPtr(f).* += 1,
+            .driver => |d| {
+                outcomes.getPtr(std.meta.activeTag(d.outcome)).* += 1;
+                switch (d.outcome) {
+                    .ok => {},
+                    .failed => |f| failures.getPtr(f).* += 1,
+                }
             },
-            .read => |*read| groups.getPtr(std.meta.activeTag(read.call)).* += 1,
+            .stale_result => |stale| stale_outcomes.getPtr(std.meta.activeTag(stale.outcome)).* += 1,
+            .read => |*read| if (@import("coverage.zig").reads.indexOf(&read.call)) |made| {
+                reads_made[made] += 1;
+            } else {
+                reads_of_the_loop += 1;
+            },
             .malformed => |bad| malformed.getPtr(bad.kind).* += 1,
-            .register, .registers, .stale_result, .clock, .follow, .connect, .restart, .save, .rebuild, .settle => {},
+            .register, .registers, .clock, .follow, .connect, .restart, .save, .rebuild, .settle => {},
         }
     }
-    inline for (.{ &kinds, &calls, &observations, &outcomes, &groups, &malformed, &modes, &crashes }) |seen| {
+    // Every case of every list, a driver's answers and a port's kinds among them: a case added to
+    // one of them is one the generator has to make.
+    inline for (.{ &kinds, &calls, &observations, &outcomes, &stale_outcomes, &failures, &port_kinds, &malformed, &modes, &crashes }) |seen| {
         for (std.enums.values(@TypeOf(seen.*).Key)) |key| {
             if (seen.get(key) == 0) {
                 std.debug.print("never made: {s}\n", .{@tagName(key)});
@@ -478,6 +582,13 @@ test "the generator makes every kind of action, every call, every read and every
             }
         }
     }
+    // Every read the core's tables answer, and none the loop alone answers.
+    for (reads_made) |made| try testing.expect(made > 0);
+    try testing.expectEqual(@as(u32, 0), reads_of_the_loop);
+    // Most drivers do what they are asked, and most ports are of the kind the engine opens.
+    try testing.expect(outcomes.get(.ok) > 2 * outcomes.get(.failed));
+    try testing.expect(port_kinds.get(.oneshot_callback) > 3 * port_kinds.get(.forward));
+    try testing.expect(checkpoints_zero > 0);
 }
 
 test "the same seed gives the same history, and another seed another" {
@@ -521,4 +632,46 @@ test "pressure fills the links, leaves some past their time and asks for one ope
     try testing.expect(requests > limits.links + limits.operations);
     try testing.expect(approvals > limits.operations);
     try testing.expect(ticks >= 2);
+}
+
+test "a history opens with a setup of main and a drop of it while it is being set up" {
+    var g = Gen.init(3, 3);
+    const action = try testing.allocator.create(Action);
+    defer testing.allocator.destroy(action);
+    // The first caller's first call opens its session, and its second sets main up.
+    for (0..2) |_| {
+        g.next(action);
+        try testing.expect(action.call.call.computers == .setup);
+        try testing.expectEqual(actions.Crash.none, action.call.around.crash);
+    }
+    g.next(action);
+    const dropped = Pick.of(action.call.call.computers.drop.computer);
+    try testing.expect(dropped.held and dropped.index == 0);
+    // From there on the history is the seed's.
+    try testing.expectEqual(Pressure.Stage.idle, g.pressure.stage);
+}
+
+test "half the controls and restores are followed by a drop of the same computer" {
+    var g = Gen.init(9, 3);
+    const action = try testing.allocator.create(Action);
+    defer testing.allocator.destroy(action);
+    var moves: u32 = 0;
+    var chased: u32 = 0;
+    var before: ?ids.ComputerId = null;
+    for (0..20_000) |_| {
+        g.next(action);
+        if (before) |computer| {
+            // Only a drop of that computer, made on purpose, follows: nothing else comes between.
+            switch (action.call.call.computers) {
+                .drop => |a| if (a.computer == computer) {
+                    chased += 1;
+                },
+                .setup, .start, .stop, .pause, .@"resume" => return error.TestUnexpectedResult,
+            }
+        }
+        before = g.chase;
+        if (Gen.moved(action) != null) moves += 1;
+    }
+    try testing.expect(moves > 500);
+    try testing.expect(chased > moves / 3 and chased < 2 * moves / 3);
 }

@@ -365,9 +365,9 @@ pub fn World(comptime core_fault: core.Planted) type {
                 bytes[bytes.len - 1] ^= 1;
                 codec.resealState(bytes);
             }
-            w.cov.checked(.saved_state_round_trips);
             // What the disk now holds, applied, is this state.
-            if (laws.readsBack(bytes, w.save_number, w.state, w.shadow, w.save_b)) |detail| w.fail(.saved_state_round_trips, detail);
+            if (laws.readsBack(bytes, w.save_number, w.state, w.shadow, w.save_b)) |detail| return w.fail(.saved_state_round_trips, detail);
+            w.cov.checked(.saved_state_round_trips);
         }
 
         fn remember(w: *Self) !void {
@@ -377,13 +377,13 @@ pub fn World(comptime core_fault: core.Planted) type {
 
         /// The engine stops; it starts again from its saved state and its log.
         fn stopAndStart(w: *Self, reconnect: u8) !void {
-            w.cov.checked(.restart_rebuilds_the_same_state);
             var slots = w.log_views[0..w.log_high];
             if (w.plants(.replay_dropped_a_slot) and w.log_pos > 0) slots = w.log_views[0 .. w.log_pos - 1];
             const replayed = codec.replay(core_fault, w.state, w.save_a[0..w.saved_len], slots) catch |err| return w.fail(.restart_rebuilds_the_same_state, @errorName(err));
             // The engine writes its next slot after the last one it replayed.
             w.log_pos = replayed.applied;
             if (!same.eqlStateSince(w.state, w.shadow, 0)) return w.fail(.restart_rebuilds_the_same_state, "the state after a restart is not the state before the stop");
+            w.cov.checked(.restart_rebuilds_the_same_state);
             // The drivers learn again what is under way.
             w.asked_again.clearRetainingCapacity();
             for (w.state.operations.constSlice()) |*op| {
@@ -404,7 +404,6 @@ pub fn World(comptime core_fault: core.Planted) type {
         /// from the disk and applied to what the disk held before, puts out what the engine put
         /// out and leaves the engine's state.
         fn appliedAgain(w: *Self, slot_bytes: []const u8, out: *const core.Outputs) ?[]const u8 {
-            w.cov.checked(.restart_rebuilds_the_same_state);
             var body: input.Body = undefined;
             const slot = codec.decodeSlot(slot_bytes, &body) catch |err| return @errorName(err);
             if (slot.input != w.state.last_input or slot.history != w.state.history or slot.save != w.save_number) return "a slot of the log names another input than the one written";
@@ -414,12 +413,12 @@ pub fn World(comptime core_fault: core.Planted) type {
             core.apply(w.shadow, &in, &again) catch |err| return @errorName(err);
             if (!same.eql(core.Outputs, &again, out)) return "an input of the log, applied again, puts out something else";
             if (!same.eqlStateSince(w.shadow, w.state, since)) return "the saved state and the log rebuild another state than the engine's";
+            w.cov.checked(.restart_rebuilds_the_same_state);
             return null;
         }
 
         /// `client_follows_every_event`: the client that gets every event shows the state after.
         fn followed(w: *Self, t: *const laws.Transition) void {
-            w.cov.checked(.client_follows_every_event);
             var cut = t.out.*;
             if (w.plants(.event_not_delivered)) {
                 if (cut.events) |range| cut.events = if (range.first == range.last) null else .{ .first = range.first, .last = range.last - 1 };
@@ -427,6 +426,8 @@ pub fn World(comptime core_fault: core.Planted) type {
             const delivered: laws.Transition = .{ .before = t.before, .after = t.after, .input = t.input, .out = &cut };
             if (laws.follow(w.lockstep, &delivered)) |detail| return w.fail(.client_follows_every_event, detail);
             w.lockstep.view().check() catch |err| return w.fail(.state_holds_its_invariants, @errorName(err));
+            // The law's case is an input that put out events for the client to apply.
+            if (t.out.events != null) w.cov.checked(.client_follows_every_event);
         }
 
         /// One turn of the loop around the core: validate, apply, write the log, flush, and only
@@ -484,11 +485,11 @@ pub fn World(comptime core_fault: core.Planted) type {
             w.cov.record(&t);
             w.followed(&t);
             if (w.violation != null) return .lost;
-            w.cov.checked(.saved_state_round_trips);
             if (laws.tablesReadBack(w.state, w.back, w.save_b, w.before.last_event)) |detail| {
                 w.fail(.saved_state_round_trips, detail);
                 return .lost;
             }
+            w.cov.checked(.saved_state_round_trips);
             if (out.events != null) try w.remember();
             for (out.effects.constSlice()) |row| try w.asked.append(w.gpa, .{ .row = row, .step = w.cov.steps, .restarted = false });
             if (w.log_pos >= log_slots - 1) try w.save();
@@ -567,7 +568,8 @@ pub fn World(comptime core_fault: core.Planted) type {
         }
 
         /// The id a pick names: of a row the state holds, by position, or any id up to the next
-        /// one never given.
+        /// one never given. Every kind of id is classed here: by the table whose rows it names
+        /// and the counter it comes from, or as one no call, read or observation names.
         fn idOf(w: *const Self, comptime Id: type, pick: Pick) Id {
             const state = w.state;
             const table: ?[]const u8, const counter: ?[]const u8 = switch (Id) {
@@ -575,8 +577,13 @@ pub fn World(comptime core_fault: core.Planted) type {
                 ids.SecretId => .{ "secrets", "secret" },
                 ids.LinkId => .{ "links", "link" },
                 ids.PortId => .{ "ports", "port" },
+                // The catalog of checkpoints is on disk: the state holds only their counter.
                 ids.CheckpointId => .{ null, "checkpoint" },
-                else => .{ null, null },
+                // A receipt is the loop's: the core holds no table and no counter of them, and
+                // only reads the loop alone answers name one.
+                ids.ReceiptId => .{ null, null },
+                ids.SessionId, ids.OperationId, ids.EffectId, ids.EventSeq, ids.HistoryId => @compileError("no call, read or observation names a " ++ @typeName(Id) ++ " by a pick"),
+                else => @compileError("the world has no way to pick a " ++ @typeName(Id) ++ ": class it in `idOf`"),
             };
             if (table) |name| {
                 const rows = @field(state, name).constSlice();
@@ -710,7 +717,6 @@ pub fn World(comptime core_fault: core.Planted) type {
                 w.cov.fault(if (stale_history) .session_of_an_older_history_used else .evicted_session_used);
             } else if (known) {
                 // The caller's own memory of the reply it was given first, against the engine's.
-                w.cov.checked(.repeated_call_does_nothing_twice);
                 if (same.eql(api.MutationCall, call, &cl.first.call)) {
                     repeat_of_first = true;
                     if (applied.out.changed or !same.eql(api.Reply, &reply, &cl.first.reply)) {
@@ -719,6 +725,7 @@ pub fn World(comptime core_fault: core.Planted) type {
                 } else if (!same.eql(api.Reply, &reply, &.{ .refused = .content_differs })) {
                     return w.fail(.repeated_call_does_nothing_twice, "a repeated number with other content was not refused");
                 }
+                w.cov.checked(.repeated_call_does_nothing_twice);
             } else if (too_low) {
                 w.cov.fault(.old_number_sent);
             } else if (applied.out.changed) {
@@ -863,7 +870,7 @@ pub fn World(comptime core_fault: core.Planted) type {
             const secret = ids.make(ids.SecretId, 1 + a.pick % 4);
             const good: api.MutationCall = .{ .network = .{ .set_mode = .{ .computer = computer, .mode = .open } } };
             const log_before = w.log_pos;
-            const input_before = state.last_input;
+            const log_high_before = w.log_high;
             const event_before = state.ring.last;
 
             const bad_call: ?api.MutationCall = switch (a.kind) {
@@ -884,7 +891,7 @@ pub fn World(comptime core_fault: core.Planted) type {
                 .request_number_zero, .callback_port_zero, .another_kind_of_message => null,
             };
 
-            const fed: Fed = if (w.plants(.malformed_input_let_through))
+            var fed: Fed = if (w.plants(.malformed_input_let_through))
                 // Planted: the input is taken as a well-formed one.
                 try w.deliver(.host, header(.register, 0, 0, ""), "", actions.calm)
             else if (bad_call) |*call|
@@ -939,13 +946,35 @@ pub fn World(comptime core_fault: core.Planted) type {
                 .secret_host_twice, .label_not_printable => .lost,
             };
 
-            w.cov.checked(.refused_input_never_reaches_the_core);
+            switch (fed) {
+                .refused => |*code| {
+                    // Planted: the input is refused, with a failure that is not its own.
+                    if (w.plants(.malformed_input_refused_as_another)) code.* = switch (code.*) {
+                        .invalid_input => .invalid_host,
+                        .engine_unreachable, .version_unsupported, .unauthenticated, .session_evicted, .number_too_low, .content_differs => .invalid_input,
+                        .source_full, .table_full, .record_behind, .outcome_unknown, .not_allowed, .already_set_up, .disk_too_small => .invalid_input,
+                        .unknown_computer, .invalid_state, .operation_under_way, .cannot_drop_main, .computer_running, .invalid_host => .invalid_input,
+                        .duplicate_secret_name, .empty_hosts, .unknown_secret, .unknown_checkpoint, .unknown_link, .port_busy => .invalid_input,
+                        .expired, .unknown_port, .not_supported_in_mvp, .unknown_receipt, .write_failed, .state_damaged => .invalid_input,
+                        .log_damaged, .driver_failed => .invalid_input,
+                    };
+                    // Planted: the input is refused, and one byte of the state changes all the
+                    // same, with no number, no event and no slot of the log to tell.
+                    if (w.plants(.refused_input_changed_the_state)) state.awake_ns += 1;
+                },
+                .lost, .applied => {},
+            }
+
             switch (fed) {
                 .refused => |code| {
                     if (code != a.kind.refusedWith()) return w.fail(.refused_input_never_reaches_the_core, "a malformed input was refused with another failure than its own");
-                    if (w.log_pos != log_before or state.last_input != input_before or state.ring.last != event_before) {
+                    // The log is where it was, and the state is still what the disk holds: no
+                    // byte of it changed, and it took no event.
+                    if (w.log_pos != log_before or w.log_high != log_high_before) return w.fail(.refused_input_never_reaches_the_core, "a refused input changed the state or the log");
+                    if (state.ring.last != event_before or !same.eqlStateSince(state, w.shadow, event_before)) {
                         return w.fail(.refused_input_never_reaches_the_core, "a refused input changed the state or the log");
                     }
+                    w.cov.checked(.refused_input_never_reaches_the_core);
                     w.cov.invalid.getPtr(code).* += 1;
                     w.cov.malformed.getPtr(a.kind).* += 1;
                 },
@@ -1013,18 +1042,21 @@ pub fn World(comptime core_fault: core.Planted) type {
         /// `app_shows_only_real_states`: what the client shows is what the engine would have
         /// sent a client at that event of that history.
         fn checkClient(w: *Self, cl: *const Client) void {
-            w.cov.checked(.app_shows_only_real_states);
             const view = cl.follower.view();
             const real = w.digests.get(.{ .history = ids.raw(view.history), .seq = ids.raw(view.seq) }) orelse {
                 return w.fail(.app_shows_only_real_states, "a client holds a state at a number the engine never had");
             };
             if (real != same.fingerprint(Projection, view)) return w.fail(.app_shows_only_real_states, "a client's state differs from the engine's at the same number");
             view.check() catch |err| return w.fail(.state_holds_its_invariants, @errorName(err));
+            w.cov.checked(.app_shows_only_real_states);
         }
 
         fn doRead(w: *Self, a: *const actions.Read) void {
             w.read.* = a.call;
             w.resolve(api.ReadCall, w.read);
+            // A read the loop alone answers reads nothing of the core: there is nothing to hold
+            // it to here, so nothing is checked and nothing is counted.
+            const bucket = coverage.reads.indexOf(w.read) orelse return;
             var view: *const Projection = w.lockstep.view();
             if (w.plants(.view_differs_from_the_state)) {
                 // Planted: the read is answered from a view one event ahead and one computer short.
@@ -1033,9 +1065,9 @@ pub fn World(comptime core_fault: core.Planted) type {
                 if (w.scratch_view.computers.len > 0) w.scratch_view.computers.len -= 1;
                 view = w.scratch_view;
             }
+            if (reads.agrees(w.state, view, w.read, w.answer_a, w.answer_b)) |detail| return w.fail(.read_agrees_with_state, detail);
             w.cov.checked(.read_agrees_with_state);
-            w.cov.reads[coverage.reads.indexOf(w.read)] += 1;
-            if (reads.agrees(w.state, view, w.read, w.answer_a, w.answer_b)) |detail| w.fail(.read_agrees_with_state, detail);
+            w.cov.reads[bucket] += 1;
         }
 
         // -------------------------------------------------------------------------------------
@@ -1045,17 +1077,21 @@ pub fn World(comptime core_fault: core.Planted) type {
         /// The faults stop: every driver answers, the clock ticks when the core asks and, when
         /// `clients` says so, every client reads. Each liveness law holds within its number.
         fn settle(w: *Self, clients: bool) !void {
-            // Every driver answers, the one asked first before the others.
+            // Every driver answers, the one asked first before the others. Each liveness law is
+            // counted when it had something to bring to an end: an operation under way, a link
+            // pending, a client behind.
+            const under_way = w.state.operations.len != 0;
             var answers: usize = 0;
             const stuck: usize = if (w.plants(.driver_never_answers)) 1 else 0;
             while (w.asked.items.len > stuck and answers < laws.bounds.drain_answers) : (answers += 1) {
                 try w.answer(stuck, .ok, actions.calm);
                 if (w.violation != null) return;
             }
-            w.cov.checked(.operations_end_once_drivers_answer);
             if (laws.operationsEnded(w.state)) |detail| return w.fail(.operations_end_once_drivers_answer, detail);
+            if (under_way) w.cov.checked(.operations_end_once_drivers_answer);
 
             // The clock passes every link's time, then ticks again while the core asks for it.
+            const pending = w.state.links.len != 0;
             if (!w.plants(.clock_stands_still)) w.awake += limits.link_ttl_ns;
             var ticks: usize = 0;
             while (ticks < laws.bounds.expiry_ticks) : (ticks += 1) {
@@ -1064,11 +1100,15 @@ pub fn World(comptime core_fault: core.Planted) type {
                 const due = deadline orelse break;
                 if (due > w.awake) break;
             }
-            w.cov.checked(.links_resolve_once_their_time_passed);
             if (laws.linksResolved(w.state)) |detail| return w.fail(.links_resolve_once_their_time_passed, detail);
+            if (pending) w.cov.checked(.links_resolve_once_their_time_passed);
 
             // Every client connects again and reads.
             if (!clients) return;
+            var behind = false;
+            for (w.clients) |*cl| {
+                if (!laws.shows(cl.follower.view(), w.state)) behind = true;
+            }
             for (w.clients, 0..) |*cl, i| {
                 if (w.plants(.client_stops_reading) and i == w.clients.len - 1) continue;
                 cl.connected = true;
@@ -1081,10 +1121,10 @@ pub fn World(comptime core_fault: core.Planted) type {
                     if (w.violation != null) return;
                 }
             }
-            w.cov.checked(.clients_catch_up);
             for (w.clients) |*cl| {
                 if (laws.caughtUp(cl.follower.view(), w.state)) |detail| return w.fail(.clients_catch_up, detail);
             }
+            if (behind) w.cov.checked(.clients_catch_up);
         }
     };
 }

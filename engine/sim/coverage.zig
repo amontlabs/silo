@@ -10,6 +10,7 @@ const std = @import("std");
 const engine = @import("engine");
 const laws = @import("laws.zig");
 const actions = @import("actions.zig");
+const reads_of_the_core = @import("reads.zig");
 
 const api = engine.api;
 const core = engine.core;
@@ -36,11 +37,28 @@ comptime {
     if (actions_of_the_protocol != @typeInfo(input.Call).@"union".field_names.len) @compileError("the core has a call the protocol does not");
 }
 
-/// The reads of the protocol, one for each action of each group of `api.ReadCall`.
+/// The reads the core's tables answer, one for each such action of each group of `api.ReadCall`
+/// (`reads.answeredBy`). A read the loop alone answers has no bucket: the core's simulator
+/// checks nothing of it, so it counts nothing for it.
 pub const reads = struct {
+    /// Whether the core's tables answer the action `action` of the group `Group`.
+    fn ofTheCore(comptime group: []const u8, comptime Group: type, comptime action: []const u8) bool {
+        // Only the kind of the read is read: what it asks for is left undefined.
+        const call: api.ReadCall = @unionInit(api.ReadCall, group, @unionInit(Group, action, undefined));
+        return switch (reads_of_the_core.answeredBy(&call)) {
+            .core => true,
+            .server_only => false,
+        };
+    }
+
     pub const count = blk: {
         var n: usize = 0;
-        for (@typeInfo(api.ReadCall).@"union".field_types) |Group| n += @typeInfo(Group).@"union".field_names.len;
+        const groups = @typeInfo(api.ReadCall).@"union";
+        for (groups.field_names, groups.field_types) |group, Group| {
+            for (@typeInfo(Group).@"union".field_names) |action| {
+                if (ofTheCore(group, Group, action)) n += 1;
+            }
+        }
         break :blk n;
     };
 
@@ -50,6 +68,7 @@ pub const reads = struct {
         const groups = @typeInfo(api.ReadCall).@"union";
         for (groups.field_names, groups.field_types) |group, Group| {
             for (@typeInfo(Group).@"union".field_names) |action| {
+                if (!ofTheCore(group, Group, action)) continue;
                 out[n] = group ++ "." ++ action;
                 n += 1;
             }
@@ -57,22 +76,23 @@ pub const reads = struct {
         break :blk out;
     };
 
-    /// The position of `call` in `names`.
-    pub fn indexOf(call: *const api.ReadCall) usize {
+    /// The position of `call` in `names`, or null when the loop alone answers it.
+    pub fn indexOf(call: *const api.ReadCall) ?usize {
         const groups = @typeInfo(api.ReadCall).@"union";
         comptime var base: usize = 0;
         inline for (groups.field_names, groups.field_types) |group, Group| {
             const u = @typeInfo(Group).@"union";
-            if (std.meta.activeTag(call.*) == @field(groups.tag_type.?, group)) {
-                const inner = std.meta.activeTag(@field(call.*, group));
-                inline for (u.field_names, 0..) |action, i| {
-                    if (inner == @field(u.tag_type.?, action)) return base + i;
+            const in_group = std.meta.activeTag(call.*) == @field(groups.tag_type.?, group);
+            inline for (u.field_names) |action| {
+                const of_the_core = comptime ofTheCore(group, Group, action);
+                if (in_group and std.meta.activeTag(@field(call.*, group)) == @field(u.tag_type.?, action)) {
+                    return if (of_the_core) base else null;
                 }
+                if (of_the_core) base += 1;
             }
-            base += u.field_names.len;
         }
         // A tag is always one of the union's fields.
-        return 0;
+        return null;
     }
 };
 
@@ -561,9 +581,13 @@ test "a bucket no history can meet is not tracked" {
     cov.cells.getPtr(.start).getPtr(.fork).getPtr(.setting_up).getPtr(.refused).* = 0;
     cov.cells.getPtr(.start).getPtr(.fork).getPtr(.stopped).getPtr(.refused).* = 0;
     try testing.expectEqual(@as(usize, 0), cov.holes().count);
-    // 46 cells of the table can be met: every control of a settled computer, both ways when it
-    // moves, and the drop of main in every state it can be in.
-    try testing.expectEqual(@as(usize, 46), cov.trackedIn(.cells));
+    // 47 cells of the table can be met: every control of a settled computer, both ways when it
+    // moves, and the drop of main in every state it can be in, being set up among them. Main is
+    // never being dropped.
+    try testing.expectEqual(@as(usize, 47), cov.trackedIn(.cells));
+    try testing.expect(laws.cellCanBeMet(.{ .control = .drop, .role = .main, .state = .setting_up, .met = .refused }));
+    try testing.expect(!laws.cellCanBeMet(.{ .control = .drop, .role = .main, .state = .dropping, .met = .refused }));
+    try testing.expect(!laws.cellCanBeMet(.{ .control = .drop, .role = .fork, .state = .setting_up, .met = .refused }));
 }
 
 test "two runs add up" {
@@ -578,8 +602,25 @@ test "two runs add up" {
     try testing.expectEqual(@as(u64, 5), a.steps);
 }
 
-test "every read of the protocol has its bucket" {
-    try testing.expectEqual(@as(usize, 0), reads.indexOf(&.{ .engine = .status }));
-    try testing.expectEqualStrings("computers.get", reads.names[reads.indexOf(&.{ .computers = .{ .get = .{ .computer = ids.make(ids.ComputerId, 1) } } })]);
-    try testing.expectEqual(reads.count - 1, reads.indexOf(&.{ .receipts = .{ .@"export" = .{ .receipt = ids.make(ids.ReceiptId, 1), .format = .jsonl, .include_record = false, .include_diffs = false, .dest_path = null } } }));
+test "every read the core's tables answer has its bucket, and no read the loop alone answers has one" {
+    try testing.expectEqual(@as(usize, 7), reads.count);
+    try testing.expectEqual(@as(?usize, 0), reads.indexOf(&.{ .engine = .status }));
+    try testing.expectEqualStrings("computers.get", reads.names[reads.indexOf(&.{ .computers = .{ .get = .{ .computer = ids.make(ids.ComputerId, 1) } } }).?]);
+    try testing.expectEqualStrings("ports.list", reads.names[reads.count - 1]);
+    try testing.expectEqual(@as(?usize, reads.count - 1), reads.indexOf(&.{ .ports = .{ .list = .{ .computer = null } } }));
+    // What the loop alone answers: the whole state, a computer's helper, the catalog, the record
+    // and the receipts.
+    const of_the_loop = [_]api.ReadCall{
+        .{ .engine = .snapshot },
+        .{ .computers = .{ .ssh_info = .{ .computer = ids.make(ids.ComputerId, 1) } } },
+        .{ .checkpoints = .{ .list = .{ .computer = ids.make(ids.ComputerId, 1), .after = null } } },
+        .{ .record = .{ .head = .{ .computer = ids.make(ids.ComputerId, 1) } } },
+        .{ .receipts = .{ .@"export" = .{ .receipt = ids.make(ids.ReceiptId, 1), .format = .jsonl, .include_record = false, .include_diffs = false, .dest_path = null } } },
+    };
+    for (&of_the_loop) |*call| try testing.expectEqual(@as(?usize, null), reads.indexOf(call));
+    var cov: Coverage = .{};
+    try testing.expectEqual(@as(usize, 7), cov.trackedIn(.reads));
+    for (reads.names) |name| {
+        try testing.expect(!std.mem.startsWith(u8, name, "record.") and !std.mem.startsWith(u8, name, "receipts.") and !std.mem.startsWith(u8, name, "checkpoints."));
+    }
 }
