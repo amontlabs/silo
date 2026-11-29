@@ -25,6 +25,64 @@ Two steps come first, in this order.
 
 Derive something new only when neither settles it.
 
+## Protocol models before code
+
+Permanent checks of the engine are written in Zig and run the real code. Nothing in a second
+language is maintained beside the code (`protocol-model-before-code`). Before writing code for a
+concurrent or multi-actor protocol, however, an agent writes a small throwaway TLA+ model and
+checks it with `tools/tla/tlc` on a trial branch (`trial/<id>`), then deletes the branch once its
+findings are in the entry's notes.
+
+### When it is mandatory (four binary triggers)
+
+Run a throwaway TLA+ trial before starting the first build worker if **any** of these four holds:
+
+1. **Cross-process or cross-machine protocol.** Two or more processes or machines exchange
+   messages and can crash, restart or lag on their own (for example, engine and helper, helper
+   and network stack, engine and boundary, or two devices).
+2. **Multi-step crash recovery or reconciliation.** An operation spans several durable steps that
+   finish or roll back after a crash, or a loop reconciles wanted state with seen state across
+   retries and restarts.
+3. **Racing external actors on shared state.** Independent transition sources can race on the
+   same entity (for example, your approval racing a hold limit, a rule edit or removal, or a
+   client disconnect and retry).
+4. **Non-trivial temporal liveness.** A new property of the form "eventually X holds under
+   fairness" that is not a one-pass drain of a flat queue.
+
+Do **not** write a TLA+ model when none of the four holds: single-process, single-atomic-step
+changes inside `engine/src/core/` stay in Zig (`moves.zig`, `invariants.zig`, `explore.zig`), and
+UI views, CLI formatting and parsers do not use TLA+.
+
+### What the trial must pass
+
+Run `tools/tla/tlc SPEC.tla` (never pass `-deadlock` or `--allow-dead-actions` on the final run).
+A trial counts only when every item below holds:
+
+1. **Implicit state is explicit.** In-flight messages, pending timers, unflushed writes and stale
+   peer views are explicit state variables. No cross-process jump is modeled as one atomic step.
+2. **Crashes and faults are actions.** Process crash and restart, timeout, and any possible
+   message drop, repeat or reorder are explicit transitions.
+3. **Safety, temporal liveness and deadlocks pass.** At least one safety invariant and one
+   temporal liveness property (under fairness) pass TLC with deadlock checking on.
+4. **Zero dead actions.** `tools/tla/tlc` checks TLC's `-coverage 1` report and fails when any
+   action fired zero times.
+5. **One planted fault is caught.** Break a guard or invariant on purpose once and confirm TLC
+   prints a counterexample trace (`check-must-catch-a-fault`).
+
+### Handoff before deleting the trial branch
+
+Write a `## Protocol model` section in the entry's notes before deleting the trial branch:
+
+- date, machine, distinct states explored, graph depth, zero dead actions confirmed and the
+  planted fault TLC caught;
+- every counterexample TLC found during design and how the protocol changed to fix it;
+- a mapping table with one row per TLA+ safety invariant, temporal liveness property and
+  crash/fault transition naming the Zig check (`moves.zig`, `invariants.zig`, `laws.zig`,
+  `explore.zig` or `loop_sim.zig`) that will enforce it in code.
+
+Then delete the trial branch and worktree. Never commit `.tla` or `.cfg` files to `engine/` or to
+any merged branch.
+
 ## Concepts
 
 1. **If a statement about a concept needs a qualifier, there are two concepts.** A qualifier is
