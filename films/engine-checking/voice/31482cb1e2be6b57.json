@@ -1,1 +1,0 @@
-{"engine": "kokoro", "voice": "af_heart", "speed": 1.0, "text": "To check that a secret never leaks, we run the exact same history twice: once with secret Alpha, and once with secret Omega.", "length": 7.629}

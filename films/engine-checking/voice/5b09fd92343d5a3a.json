@@ -1,1 +1,0 @@
-{"engine": "kokoro", "voice": "af_heart", "speed": 1.0, "text": "In tests, we swap in a fake machine with a memory cache in front of a disk, so unflushed writes vanish in a power cut.", "length": 7.018}

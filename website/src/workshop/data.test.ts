@@ -775,7 +775,7 @@ describe('the films', () => {
     expect(filmOrder('# Films\n\n## The films, in the order they are watched\n\n| Film | Kind |\n|---|---|\n| `b` | x |\n| `a` | y |\n\n## Next\n| `c` | z |\n')).toEqual(['b', 'a']);
     const films = readFilms(REPOSITORY, false);
     expect(films.map((film) => film.id)).toEqual(filmOrder(readFileSync(join(REPOSITORY, 'films', 'README.md'), 'utf8')));
-    expect(films).toHaveLength(6);
+    expect(films).toHaveLength(5);
     for (const film of films) {
       expect(film.title).not.toBe('');
       expect(film.shows.length).toBeGreaterThan(0);
