@@ -66,6 +66,9 @@ pub fn build(b: *std.Build) void {
     // every table, wraps the ring and evicts sessions.
     const limits_profile = b.option(LimitsProfile, "limits_profile", "Limits of the core's tables: prod (default) or tiny") orelse .prod;
     const test_filters = b.option([]const []const u8, "test-filter", "Run only the tests whose name holds this text") orelse &.{};
+    // A step whose result is cached says no count: the check runs every step again, so that each
+    // says how many tests it ran (`every-check-runs`).
+    const rerun = b.option(bool, "rerun", "Run every test step again, even when its result is cached") orelse false;
 
     // The source check reads the tree where it is: its paths, for its own test.
     const paths = b.addOptions();
@@ -88,6 +91,7 @@ pub fn build(b: *std.Build) void {
         if (!m.tested) continue;
         const t = b.addTest(.{ .root_module = mod, .filters = test_filters });
         const run = b.addRunArtifact(t);
+        run.has_side_effects = rerun;
         test_step.dependOn(&run.step);
         if (m.step) |name| b.step(name, m.about).dependOn(&run.step);
     }

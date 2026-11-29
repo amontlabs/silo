@@ -1030,11 +1030,13 @@ pub const TreeReport = struct {
     orphans: usize = 0,
     /// Files that skip a test and are not listed as doing so on purpose.
     unlisted_skips: usize = 0,
+    /// Modules whose tests run and that reach no test: a step that runs none.
+    empty_roots: usize = 0,
     /// Problems with `build.zig`'s list itself: none, a root that is not there.
     build_problems: usize = 0,
 
     pub fn failed(self: *const TreeReport) bool {
-        return self.test_roots == 0 or self.orphans != 0 or self.unlisted_skips != 0 or self.build_problems != 0;
+        return self.test_roots == 0 or self.orphans != 0 or self.unlisted_skips != 0 or self.empty_roots != 0 or self.build_problems != 0;
     }
 };
 
@@ -1134,6 +1136,34 @@ fn skipsTest(tree: *const Ast) bool {
     return false;
 }
 
+/// Adds to `reached` the file at `root` and every file its tests name with `_ = ...`, and theirs.
+fn reach(gpa: std.mem.Allocator, files: *const Files, modules: []const Module, root: []const u8, reached: *std.StringHashMapUnmanaged(void)) !void {
+    var queue: std.ArrayList([]const u8) = .empty;
+    defer queue.deinit(gpa);
+    try reached.put(gpa, root, {});
+    try queue.append(gpa, root);
+    while (queue.pop()) |path| {
+        var tree = try Ast.parse(gpa, files.get(path).?, .{ .mode = .zig });
+        defer tree.deinit(gpa);
+        for (tree.rootDecls()) |decl| {
+            if (tree.nodeTag(decl) != .test_decl) continue;
+            const first = tree.firstToken(decl);
+            const last = tree.lastToken(decl);
+            for (0..tree.nodes.len) |i| {
+                const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
+                if (node == .root or tree.nodeTag(node) != .assign) continue;
+                const at = tree.nodeMainToken(node);
+                if (at < first or at > last) continue;
+                const lhs, const rhs = tree.nodeData(node).node_and_node;
+                if (tree.nodeTag(lhs) != .identifier or !std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(lhs)), "_")) continue;
+                const target = (try fileNamed(gpa, files, modules, path, &tree, rhs, 0)) orelse continue;
+                if ((try reached.getOrPut(gpa, target)).found_existing) continue;
+                try queue.append(gpa, target);
+            }
+        }
+    }
+}
+
 /// Checks that every file that holds a test is a test root of `build.zig`, or is named by
 /// `_ = ...` in a test of a file reached so; and that a file that can skip a test is listed as
 /// doing so on purpose. With `say`, prints each problem.
@@ -1153,8 +1183,6 @@ pub fn checkTree(gpa: std.mem.Allocator, files: *const Files, say: bool) !TreeRe
 
     var reached: std.StringHashMapUnmanaged(void) = .empty;
     defer reached.deinit(gpa);
-    var queue: std.ArrayList([]const u8) = .empty;
-    defer queue.deinit(gpa);
     for (modules.items) |m| {
         if (files.get(m.root) == null) {
             if (say) std.debug.print("build.zig: module {s} has no root {s}\n", .{ m.name, m.root });
@@ -1163,28 +1191,21 @@ pub fn checkTree(gpa: std.mem.Allocator, files: *const Files, say: bool) !TreeRe
         }
         if (!m.tested) continue;
         report.test_roots += 1;
-        if ((try reached.getOrPut(gpa, m.root)).found_existing) continue;
-        try queue.append(gpa, m.root);
-    }
-    // Each file reached: what its tests name with `_ = ...` is reached too.
-    while (queue.pop()) |path| {
-        var tree = try Ast.parse(gpa, files.get(path).?, .{ .mode = .zig });
-        defer tree.deinit(gpa);
-        for (tree.rootDecls()) |decl| {
-            if (tree.nodeTag(decl) != .test_decl) continue;
-            const first = tree.firstToken(decl);
-            const last = tree.lastToken(decl);
-            for (0..tree.nodes.len) |i| {
-                const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
-                if (node == .root or tree.nodeTag(node) != .assign) continue;
-                const at = tree.nodeMainToken(node);
-                if (at < first or at > last) continue;
-                const lhs, const rhs = tree.nodeData(node).node_and_node;
-                if (tree.nodeTag(lhs) != .identifier or !std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(lhs)), "_")) continue;
-                const target = (try fileNamed(gpa, files, modules.items, path, &tree, rhs, 0)) orelse continue;
-                if ((try reached.getOrPut(gpa, target)).found_existing) continue;
-                try queue.append(gpa, target);
-            }
+        // What this root's tests reach, and whether any of it holds a test.
+        var from_root: std.StringHashMapUnmanaged(void) = .empty;
+        defer from_root.deinit(gpa);
+        try reach(gpa, files, modules.items, m.root, &from_root);
+        var holds = false;
+        var it = from_root.keyIterator();
+        while (it.next()) |path| {
+            try reached.put(gpa, path.*, {});
+            var tree = try Ast.parse(gpa, files.get(path.*).?, .{ .mode = .zig });
+            defer tree.deinit(gpa);
+            if (holdsTest(&tree)) holds = true;
+        }
+        if (!holds) {
+            report.empty_roots += 1;
+            if (say) std.debug.print("build.zig: module {s} runs its tests, and reaches none\n", .{m.name});
         }
     }
 
@@ -1227,8 +1248,8 @@ pub fn main(init: std.process.Init) !void {
         z.get(.tests),    report.src_findings, report.planted_count, report.planted_missed, missing,
     });
     const t = report.tests;
-    std.debug.print("every check runs: {d} modules, {d} run their tests; {d} files hold tests, {d} that nothing runs; {d} skips not listed\n", .{
-        t.modules, t.test_roots, t.test_files, t.orphans, t.unlisted_skips,
+    std.debug.print("every check runs: {d} modules, {d} run their tests, {d} of them reaching none; {d} files hold tests, {d} that nothing runs; {d} skips not listed\n", .{
+        t.modules, t.test_roots, t.empty_roots, t.test_files, t.orphans, t.unlisted_skips,
     });
     if (report.src_files == 0 or report.src_findings != 0 or report.planted_missed != 0 or missing != 0 or t.failed()) {
         std.process.exit(1);
@@ -1549,6 +1570,19 @@ test "a file whose tests nothing runs is found, and is not once a test names it"
         };
         try testing.expectEqual(@as(usize, 0), (try checkTree(gpa, &files, false)).orphans);
     }
+}
+
+test "a module whose tests run and that reaches no test fails the check" {
+    const gpa = testing.allocator;
+    var files: Files = .{};
+    defer files.deinit(gpa);
+    try smallTree(&files, &.{});
+    // The suite's own test goes, and nothing it names holds one.
+    gpa.free(files.sources.items[5]);
+    files.sources.items[5] = try gpa.dupeSentinel(u8, "const engine = @import(\"engine\");\n", 0);
+    const report = try checkTree(gpa, &files, false);
+    try testing.expectEqual(@as(usize, 1), report.empty_roots);
+    try testing.expect(report.failed());
 }
 
 test "a skipped test is listed with its reason, or the check fails" {

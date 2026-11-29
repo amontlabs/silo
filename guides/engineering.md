@@ -138,3 +138,23 @@ Derive something new only when neither settles it.
 - **Many review rounds make a design drift.** Each reviewer adds a reading, and poor decisions
   compound. Prefer targeted changes that you check yourself. A finding that would add or change
   something the owner did not say is a question for the owner, not a fix.
+- **What is added to the engine meets every check it already has.** `tools/ci/check.sh engine`
+  runs them in order, and each one reaches new code by itself:
+  - a field or an id added to the state does not compile until `core/invariants.zig` classes it,
+    and `State.check()` holds every state between two inputs to it;
+  - `zig build sim` and `zig build sim-tiny` run the core on random histories, the second with
+    limits so small that every table fills;
+  - `zig build loop-sim` runs the store, the record and the vault on a simulated disk, fails or
+    crashes every call it makes, and checks that nothing acknowledged is lost and that no form of
+    a secret's value is ever written;
+  - `test/oom_test.zig` fails every allocation in turn, and `test/fuzz_test.zig` fuzzes every
+    parser of bytes the engine did not write;
+  - `zig build check-source` holds each file of `src/` to the rules of its directory, and fails
+    on a test that nothing runs.
+- **A test runs only when something runs its file.** A file's tests run when `build.zig` lists the
+  file as a module whose tests run, or when a test of a file that runs names it with `_ = file;`.
+  For example, `core/core.zig` holds `test { _ = invariants; }`. The source check fails on a file
+  whose tests nothing reaches.
+- **A check counts once it has caught a fault put in on purpose.** A new rule of the source check
+  comes with its file in `check/planted/`, and a new property of a simulator with its planted
+  fault.
