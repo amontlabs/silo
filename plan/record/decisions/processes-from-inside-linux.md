@@ -30,6 +30,24 @@ probe (too much overhead and too easily killed, even accidentally) and asked to 
 `processes-in-the-record` into MVP so live process and in-memory file reports ship beside the
 outside disk facts.
 
+## Kernel implementation details for builders
+
+- **Kernel build:** Silo's Linux 6.12 LTS kernel built with `CONFIG_MODULES=n`, `kexec` off,
+  `/dev/mem` off, `lockdown=integrity`, and Docker/systemd dependencies built in
+  (`CONFIG_CGROUP_BPF`, overlayfs, namespaces, bridge, veth, nftables, binfmt_misc, fuse, loop).
+- **Hooks:** Built-in Silo LSM + tracepoints covering fork/exec/exit, VFS mutations (create,
+  unlink, rename, link, write, `O_TMPFILE`+`linkat`), `mmap` dirtying (`file_modified` /
+  `page_mkwrite`), and socket connects; stamped with monotonic ring sequence number,
+  `(inode, generation)` and ext4 `jbd2` transaction id (`current->journal_info`).
+- **Transport:** Kernel-only lockless shared-memory virtio ring drained by `silo-helper` (never
+  blocking inside VFS/LSM locks; drops on full increment an atomic drop counter and emit a `gap`).
+  Never use synchronous hypercalls per file event.
+- **Raw block writes:** Do not rely on `CONFIG_BLK_DEV_WRITE_MOUNTED=n` (whole-disk `/dev/vda`
+  writes still bypass it and ext4 maintainers advise against it in production); the outside
+  `virtio-blk` write hook catches raw disk writes.
+- **Hostile test list:** `kill -9`, `mmap`+`close`+mutate, `io_uring`, `O_TMPFILE`+`linkat`, raw
+  `/dev/vda` writes, and multi-threaded `tmpfs` ring floods.
+
 ## Earlier notes
 
 To find out, with how far a hostile agent can interfere with each means.

@@ -1,6 +1,6 @@
 {
   "name": "Processes and live inside reports in the record",
-  "what": "The processes a Linux computer ran, together with the live file mutations (including in-memory and short-lived files) and sockets they touched, are in the record as reports from Silo's kernel ring: command, parent, sampled processor and memory use, exit status, and inode, generation and transaction keys that join outside facts. On macOS computers (after MVP), equivalent reports come from Endpoint Security (`processes-from-inside-macos`) once available (`macos-ships-facts-first`).",
+  "what": "The processes a Linux computer ran, together with the live file mutations (including in-memory and short-lived files) and sockets they touched, are in the record as reports from Silo's kernel ring: command, parent, sampled processor and memory use, exit status, and exact keys (`inode`, `generation` and journal transaction id) so Silo can match them with outside facts (`matched`) to tie unverified context to each fact while keeping the report unverified. On macOS computers (after MVP), equivalent reports come from Endpoint Security (`processes-from-inside-macos`) once available (`macos-ships-facts-first`).",
   "needs": [
     "record-of-a-computer",
     "processes-from-inside-linux",
@@ -8,6 +8,6 @@
   ],
   "suggest": {
     "verdict": "take",
-    "why": "Processes and live kernel reports fit Silo's MVP receipts and record directly, catch in-memory and short-lived files, and unlock attribution without a killable userspace daemon."
+    "why": "Processes and live kernel reports fit Silo's MVP receipts and record directly, catch in-memory and short-lived files, and supply unverified context matched to facts without a killable userspace daemon."
   }
 }
