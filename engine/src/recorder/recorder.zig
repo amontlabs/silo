@@ -3,8 +3,11 @@
 //! appending. A scope's `head` file names its last durable line; on start the recorder cuts only
 //! what a stop left half-written after that line, and stops with `Damaged` on any damage at or
 //! before it, or in a closed segment. `query`, `head` and `verify` only read: they never change a
-//! byte of a segment, and they check the chain of every segment they read. The root of the
-//! `recorder` module.
+//! byte of a segment, and they check the chain of every segment they read, and the time of every
+//! line. A scope whose directory is not there is damage to a reader, never an empty record.
+//!
+//! Every call goes through a `sys.Sys`: the functions that take none use the machine itself.
+//! The root of the `recorder` module.
 
 const std = @import("std");
 const engine = @import("engine");
@@ -63,7 +66,11 @@ const Chain = struct {
         if (h.segment != n or h.computer != c.computer or h.first_seq != c.next_seq or !std.mem.eql(u8, &h.prev, &c.prev)) return error.Damaged;
     }
 
-    fn line(c: *Chain, arena: std.mem.Allocator, bytes: []const u8) ChainError!segment.LineHead {
+    const Line = struct { head: segment.LineHead, time_ns: i64 };
+
+    /// A line whose time is not one `json.rfc3339` writes, a real instant between 1970 and the
+    /// year 2262, is damage like a wrong link: every reader refuses it the same way.
+    fn line(c: *Chain, arena: std.mem.Allocator, bytes: []const u8) ChainError!Line {
         const lh = segment.parseLineHead(arena, bytes) catch |err| switch (err) {
             error.Damaged => return error.Damaged,
             error.VersionUnsupported => return error.VersionUnsupported,
@@ -74,17 +81,20 @@ const Chain = struct {
         if (lh.seq != c.next_seq or !std.mem.eql(u8, lh.prev, &prev_hex) or !std.mem.eql(u8, lh.computer, scopeName(&cbuf, c.computer))) {
             return error.Damaged;
         }
+        const time_ns = json.parseRfc3339(lh.time) orelse return error.Damaged;
         c.prev = segment.lineHash(bytes);
         c.next_seq += 1;
         c.lines += 1;
         if (lh.source.engine_event) |e| c.last_engine_event = e;
-        return lh;
+        return .{ .head = lh, .time_ns = time_ns };
     }
 };
 
 /// The writer of one scope.
 pub const Scope = struct {
     gpa: std.mem.Allocator,
+    /// The machine the scope's files are on.
+    ops: *const sys.Sys,
     dir: sys.PathBuf,
     dir_len: usize,
     computer: u64,
@@ -111,8 +121,14 @@ pub const Scope = struct {
 
     /// Opens the scope at `dir`, making it if it is not there, and finds where its record stops.
     pub fn open(gpa: std.mem.Allocator, dir: []const u8, computer: u64) OpenError!Scope {
+        return openWithSys(gpa, &sys.real, dir, computer);
+    }
+
+    /// `open`, on the machine `ops`.
+    pub fn openWithSys(gpa: std.mem.Allocator, ops: *const sys.Sys, dir: []const u8, computer: u64) OpenError!Scope {
         var scope: Scope = .{
             .gpa = gpa,
+            .ops = ops,
             .dir = undefined,
             .dir_len = 0,
             .computer = computer,
@@ -120,17 +136,17 @@ pub const Scope = struct {
         };
         const dz = try sys.pathZ(&scope.dir, "{s}", .{dir});
         scope.dir_len = dz.len;
-        const existed = if (sys.stat(dz)) |_| true else |err| switch (err) {
+        const existed = if (ops.stat(dz)) |_| true else |err| switch (err) {
             error.NotFound => false,
             error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
             error.NameTooLong => return error.NameTooLong,
         };
-        try sys.mkdirPrivate(dz);
+        try ops.mkdirPrivate(dz);
         if (!existed) {
             // The new directory's entry is made durable in its parent.
             const parent = std.fs.path.dirname(dz) orelse ".";
             var pbuf: sys.PathBuf = undefined;
-            try sys.flushDir(try sys.pathZ(&pbuf, "{s}", .{parent}));
+            try ops.flushDir(try sys.pathZ(&pbuf, "{s}", .{parent}));
         }
         errdefer scope.close();
         try scope.recover();
@@ -145,7 +161,7 @@ pub const Scope = struct {
 
     /// Closes the open segment; the next append opens it again.
     pub fn closeFd(self: *Scope) void {
-        if (self.fd >= 0) sys.close(self.fd);
+        if (self.fd >= 0) self.ops.close(self.fd);
         self.fd = -1;
     }
 
@@ -155,13 +171,16 @@ pub const Scope = struct {
     }
 
     fn recover(self: *Scope) OpenError!void {
-        const head_file = readHeadFile(self.gpa, self.dirZ()) catch |err| switch (err) {
+        const ops = self.ops;
+        const head_file = readHeadFileWithSys(self.gpa, ops, self.dirZ()) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.ReadFailed, error.NameTooLong => return error.Damaged,
-        };
-        const segments = listSegments(self.gpa, self.dirZ()) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
+            error.Damaged, error.NameTooLong => return error.Damaged,
             error.ReadFailed => return error.ReadFailed,
+        };
+        const segments = listSegments(self.gpa, ops, self.dirZ()) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            // The directory was made before: gone now, it cannot be read.
+            error.NotFound, error.ReadFailed => return error.ReadFailed,
         };
         defer self.gpa.free(segments);
         if (segments.len == 0) {
@@ -185,7 +204,7 @@ pub const Scope = struct {
             const is_last = i + 1 == segments.len;
             var pbuf: sys.PathBuf = undefined;
             const p = try self.segmentPath(&pbuf, n);
-            const bytes = sys.readFileAlloc(self.gpa, p, std.math.maxInt(u32)) catch |err| switch (err) {
+            const bytes = ops.readFileAlloc(self.gpa, p, std.math.maxInt(u32)) catch |err| switch (err) {
                 error.NotFound, error.AccessDenied, error.OpenFailed, error.ReadFailed, error.TooLarge, error.AlreadyExists => return error.ReadFailed,
                 error.NameTooLong => return error.NameTooLong,
                 error.OutOfMemory => return error.OutOfMemory,
@@ -196,9 +215,9 @@ pub const Scope = struct {
             const header_torn = bytes.len < segment.header_size or (bytes.len == segment.header_size and headerDamaged(bytes));
             if (header_torn) {
                 if (!is_last or chain.lines < committed) return error.Damaged;
-                try sys.unlink(p);
+                try ops.unlink(p);
                 var dbuf: sys.PathBuf = undefined;
-                try sys.flushDir(try sys.pathZ(&dbuf, "{s}", .{self.dirZ()}));
+                try ops.flushDir(try sys.pathZ(&dbuf, "{s}", .{self.dirZ()}));
                 self.segment = n - 1;
                 self.size = prev_end;
                 break;
@@ -241,11 +260,11 @@ pub const Scope = struct {
             if (cut_at) |at| {
                 // Only the last segment can end in a write cut short, and only after the head.
                 if (!is_last or chain.lines < committed) return error.Damaged;
-                const fd = sys.open(p, .read_write_create) catch return error.WriteFailed;
-                defer sys.close(fd);
+                const fd = ops.open(p, .read_write_create) catch return error.WriteFailed;
+                defer ops.close(fd);
                 std.debug.assert(at >= good_end);
-                try sys.truncate(fd, good_end);
-                try sys.flush(fd);
+                try ops.truncate(fd, good_end);
+                try ops.flush(fd);
             }
             prev_end = good_end;
             self.segment = n;
@@ -256,7 +275,7 @@ pub const Scope = struct {
         if (head_file) |h| {
             if (chain.lines == committed and !std.mem.eql(u8, &h.hash, &chain.prev)) return error.Damaged;
             if (chain.lines > committed) {
-                const at = try lineHashAt(self.gpa, self.dirZ(), self.computer, h.seq);
+                const at = try lineHashAt(self.gpa, ops, self.dirZ(), self.computer, h.seq);
                 if (!std.mem.eql(u8, &at, &h.hash)) return error.Damaged;
             }
         }
@@ -271,9 +290,9 @@ pub const Scope = struct {
         if (chain.lines > committed) {
             if (self.head_segment > 0 and self.head_segment != self.segment) {
                 var hbuf: sys.PathBuf = undefined;
-                const hfd = sys.open(try self.segmentPath(&hbuf, self.head_segment), .read_write_create) catch return error.WriteFailed;
-                defer sys.close(hfd);
-                try sys.flush(hfd);
+                const hfd = ops.open(try self.segmentPath(&hbuf, self.head_segment), .read_write_create) catch return error.WriteFailed;
+                defer ops.close(hfd);
+                try ops.flush(hfd);
             }
             self.dirty = true;
             try self.openSegment();
@@ -287,24 +306,25 @@ pub const Scope = struct {
     fn openSegment(self: *Scope) error{ WriteFailed, NameTooLong }!void {
         if (self.fd >= 0 or self.segment == 0) return;
         var pbuf: sys.PathBuf = undefined;
-        self.fd = sys.open(try self.segmentPath(&pbuf, self.segment), .read_write_create) catch return error.WriteFailed;
+        self.fd = self.ops.open(try self.segmentPath(&pbuf, self.segment), .read_write_create) catch return error.WriteFailed;
     }
 
     fn beginSegment(self: *Scope) AppendError!void {
+        const ops = self.ops;
         if (self.fd >= 0) {
-            try sys.flush(self.fd);
+            try ops.flush(self.fd);
             self.closeFd();
         }
         const n = std.math.add(u32, self.segment, 1) catch return error.WriteFailed;
         var pbuf: sys.PathBuf = undefined;
         const p = self.segmentPath(&pbuf, n) catch return error.WriteFailed;
-        const fd = sys.open(p, .create_exclusive) catch return error.WriteFailed;
-        errdefer sys.close(fd);
+        const fd = ops.open(p, .create_exclusive) catch return error.WriteFailed;
+        errdefer ops.close(fd);
         var header: [segment.header_size]u8 = undefined;
         segment.encodeHeader(.{ .computer = self.computer, .segment = n, .first_seq = self.next_seq, .prev = self.prev }, &header);
-        try sys.pwriteAll(fd, &header, 0);
-        try sys.flush(fd);
-        try sys.flushDir(self.dirZ());
+        try ops.pwriteAll(fd, &header, 0);
+        try ops.flush(fd);
+        try ops.flushDir(self.dirZ());
         self.fd = fd;
         self.segment = n;
         self.size = segment.header_size;
@@ -344,8 +364,8 @@ pub const Scope = struct {
         }
         var fh: [segment.frame_header_size]u8 = undefined;
         segment.encodeFrameHeader(line, &fh);
-        try sys.pwriteAll(self.fd, &fh, self.size);
-        try sys.pwriteAll(self.fd, line, self.size + fh.len);
+        try self.ops.pwriteAll(self.fd, &fh, self.size);
+        try self.ops.pwriteAll(self.fd, line, self.size + fh.len);
         self.size += frame_len;
         self.prev = segment.lineHash(line);
         self.head_segment = self.segment;
@@ -359,12 +379,12 @@ pub const Scope = struct {
     pub fn commit(self: *Scope) AppendError!void {
         if (!self.dirty) return;
         self.openSegment() catch return error.WriteFailed;
-        try sys.flush(self.fd);
+        try self.ops.flush(self.fd);
         const h = self.head().?;
         var buf: [160]u8 = undefined;
         const hex = segment.hexOf(&h.hash);
         const text = std.fmt.bufPrint(&buf, "{{\"v\":1,\"seq\":{d},\"hash\":\"{s}\",\"segment\":{d}}}\n", .{ h.seq, &hex, h.segment }) catch return error.WriteFailed;
-        sys.writeFileAtomic(self.dirZ(), "head", text) catch return error.WriteFailed;
+        self.ops.writeFileAtomic(self.dirZ(), "head", text) catch return error.WriteFailed;
         self.dirty = false;
     }
 
@@ -372,6 +392,21 @@ pub const Scope = struct {
     pub fn head(self: *const Scope) ?Head {
         if (self.next_seq == 1) return null;
         return .{ .seq = self.next_seq - 1, .hash = self.prev, .segment = self.head_segment };
+    }
+
+    /// `verify` of the scope's files, which must also end at the line this writer last wrote:
+    /// lines taken away whole, with the `head` file, still show against it.
+    pub fn verify(self: *const Scope) ReadError!Report {
+        var report = try verifyWithSys(self.gpa, self.ops, self.dirZ(), self.computer);
+        if (report.outcome != .intact) return report;
+        const mine = self.head();
+        const same = if (mine) |m| matchesHead(report.head, m) else report.head == null;
+        if (!same) {
+            report.outcome = .damaged;
+            report.bad_segment = report.segments;
+            report.bad_offset = 0;
+        }
+        return report;
     }
 };
 
@@ -384,10 +419,10 @@ fn headerDamaged(bytes: []const u8) bool {
 }
 
 /// The hash of the line numbered `seq`, read back from the segments.
-fn lineHashAt(gpa: std.mem.Allocator, dir: [:0]const u8, computer: u64, seq: u64) OpenError![32]u8 {
+fn lineHashAt(gpa: std.mem.Allocator, ops: *const sys.Sys, dir: [:0]const u8, computer: u64, seq: u64) OpenError![32]u8 {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
-    _ = query(gpa, dir, computer, .{ .after_seq = seq - 1, .limit = 1, .check_head = false }, &out) catch |err| switch (err) {
+    _ = queryWithSys(gpa, ops, dir, computer, .{ .after_seq = seq - 1, .limit = 1, .check_head = false }, &out) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Damaged => return error.Damaged,
         error.VersionUnsupported => return error.VersionUnsupported,
@@ -444,10 +479,11 @@ pub fn scopeName(buf: *[24]u8, computer: u64) []const u8 {
     };
 }
 
-/// The segment numbers in `dir`, sorted. A missing directory has none.
-pub fn listSegments(gpa: std.mem.Allocator, dir: [:0]const u8) error{ OutOfMemory, ReadFailed }![]u32 {
-    const names = sys.listDir(gpa, dir) catch |err| switch (err) {
-        error.NotFound => return gpa.alloc(u32, 0),
+/// The segment numbers in `dir`, sorted. A directory that is not there is `NotFound`, one that
+/// cannot be read `ReadFailed`, and only a directory with no segment in it has none.
+pub fn listSegments(gpa: std.mem.Allocator, ops: *const sys.Sys, dir: [:0]const u8) error{ OutOfMemory, ReadFailed, NotFound }![]u32 {
+    const names = ops.listDir(gpa, dir) catch |err| switch (err) {
+        error.NotFound => return error.NotFound,
         error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return error.ReadFailed,
         error.OutOfMemory => return error.OutOfMemory,
     };
@@ -490,19 +526,30 @@ pub const Report = struct {
 
 pub const ReadError = error{ OutOfMemory, ReadFailed, NameTooLong };
 
-/// Checks every segment header, frame checksum, line number and link of the chain of a scope,
-/// and that the scope's `head` names a line it holds.
+/// Checks every segment header, frame checksum, line number, link and time of the chain of a
+/// scope, and that the scope's `head` names a line it holds. A scope whose directory is not
+/// there is damaged: a record that was written and then taken away is never read as empty.
 pub fn verify(gpa: std.mem.Allocator, dir: [:0]const u8, computer: u64) ReadError!Report {
+    return verifyWithSys(gpa, &sys.real, dir, computer);
+}
+
+/// `verify`, on the machine `ops`.
+pub fn verifyWithSys(gpa: std.mem.Allocator, ops: *const sys.Sys, dir: [:0]const u8, computer: u64) ReadError!Report {
     var report: Report = .{ .outcome = .intact, .segments = 0, .lines = 0, .head = null, .bad_segment = null, .bad_offset = null };
-    const segments = listSegments(gpa, dir) catch |err| switch (err) {
+    const segments = listSegments(gpa, ops, dir) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.ReadFailed => return error.ReadFailed,
+        error.NotFound => {
+            report.outcome = .damaged;
+            return report;
+        },
     };
     defer gpa.free(segments);
-    const head_file = readHeadFile(gpa, dir) catch |err| switch (err) {
+    const head_file = readHeadFileWithSys(gpa, ops, dir) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.ReadFailed => return error.ReadFailed,
         // A head that does not read is damage like any other.
-        error.ReadFailed, error.NameTooLong => {
+        error.Damaged, error.NameTooLong => {
             report.outcome = .damaged;
             return report;
         },
@@ -521,7 +568,7 @@ pub fn verify(gpa: std.mem.Allocator, dir: [:0]const u8, computer: u64) ReadErro
     for (segments, 1..) |n, expected| {
         report.segments += 1;
         if (n != expected) return fail(&report, .damaged, n, 0);
-        const bytes = try readSegment(gpa, dir, n);
+        const bytes = try readSegment(gpa, ops, dir, n);
         defer gpa.free(bytes);
         if (bytes.len < segment.header_size) return fail(&report, if (n == segments.len) .torn_tail else .damaged, n, 0);
         chain.header(n, bytes) catch |err| switch (err) {
@@ -534,13 +581,13 @@ pub fn verify(gpa: std.mem.Allocator, dir: [:0]const u8, computer: u64) ReadErro
             _ = arena.reset(.retain_capacity);
             switch (frames.next()) {
                 .line => |l| {
-                    const lh = chain.line(arena.allocator(), l.bytes) catch |err| switch (err) {
+                    const read = chain.line(arena.allocator(), l.bytes) catch |err| switch (err) {
                         error.Damaged => return fail(&report, .damaged, n, l.offset),
                         error.VersionUnsupported => return fail(&report, .version_unsupported, n, l.offset),
                         error.OutOfMemory => return error.OutOfMemory,
                     };
                     report.lines += 1;
-                    report.head = .{ .seq = lh.seq, .hash = chain.prev, .segment = n };
+                    report.head = .{ .seq = read.head.seq, .hash = chain.prev, .segment = n };
                 },
                 .end => break,
                 .torn => |at| return fail(&report, if (n == segments.len) .torn_tail else .damaged, n, at),
@@ -556,11 +603,11 @@ pub fn verify(gpa: std.mem.Allocator, dir: [:0]const u8, computer: u64) ReadErro
     return report;
 }
 
-fn readSegment(gpa: std.mem.Allocator, dir: [:0]const u8, n: u32) ReadError![]u8 {
+fn readSegment(gpa: std.mem.Allocator, ops: *const sys.Sys, dir: [:0]const u8, n: u32) ReadError![]u8 {
     var name_buf: [32]u8 = undefined;
     var path_buf: sys.PathBuf = undefined;
     const p = try sys.pathZ(&path_buf, "{s}/{s}", .{ dir, segment.segmentName(&name_buf, n) });
-    return sys.readFileAlloc(gpa, p, std.math.maxInt(u32)) catch |err| switch (err) {
+    return ops.readFileAlloc(gpa, p, std.math.maxInt(u32)) catch |err| switch (err) {
         error.NotFound, error.AccessDenied, error.OpenFailed, error.ReadFailed, error.TooLarge, error.AlreadyExists => return error.ReadFailed,
         error.NameTooLong => return error.NameTooLong,
         error.OutOfMemory => return error.OutOfMemory,
@@ -606,18 +653,25 @@ pub const QueryError = ReadError || error{ Damaged, VersionUnsupported };
 
 /// Appends the lines of a scope that match `q` to `out`, each as it is stored, then a newline.
 /// Every line read is checked against the chain, so a damaged record is refused, never handed
-/// out in part as if whole.
+/// out in part as if whole. A scope whose directory is not there is `Damaged`.
 pub fn query(gpa: std.mem.Allocator, dir: [:0]const u8, computer: u64, q: Query, out: *std.ArrayList(u8)) QueryError!Page {
-    const head_file = if (q.check_head) readHeadFile(gpa, dir) catch |err| switch (err) {
+    return queryWithSys(gpa, &sys.real, dir, computer, q, out);
+}
+
+/// `query`, on the machine `ops`.
+pub fn queryWithSys(gpa: std.mem.Allocator, ops: *const sys.Sys, dir: [:0]const u8, computer: u64, q: Query, out: *std.ArrayList(u8)) QueryError!Page {
+    const head_file = if (q.check_head) readHeadFileWithSys(gpa, ops, dir) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.ReadFailed, error.NameTooLong => return error.Damaged,
+        error.ReadFailed => return error.ReadFailed,
+        error.Damaged, error.NameTooLong => return error.Damaged,
     } else null;
     var last: ?Head = null;
     // Lines past the page are still read, to check the chain and the head to its end.
     var page_full = if (q.limit) |lim| lim == 0 else false;
-    const segments = listSegments(gpa, dir) catch |err| switch (err) {
+    const segments = listSegments(gpa, ops, dir) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.ReadFailed => return error.ReadFailed,
+        error.NotFound => return error.Damaged,
     };
     defer gpa.free(segments);
     var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -628,7 +682,7 @@ pub fn query(gpa: std.mem.Allocator, dir: [:0]const u8, computer: u64, q: Query,
     var used: usize = 0;
     for (segments, 1..) |n, expected| {
         if (n != expected) return error.Damaged;
-        const bytes = try readSegment(gpa, dir, n);
+        const bytes = try readSegment(gpa, ops, dir, n);
         defer gpa.free(bytes);
         // A segment being begun has no header yet, and no line.
         if (bytes.len < segment.header_size and n == segments.len) break;
@@ -642,15 +696,16 @@ pub fn query(gpa: std.mem.Allocator, dir: [:0]const u8, computer: u64, q: Query,
             _ = arena.reset(.retain_capacity);
             switch (frames.next()) {
                 .line => |l| {
-                    const lh = chain.line(arena.allocator(), l.bytes) catch |err| switch (err) {
+                    const read = chain.line(arena.allocator(), l.bytes) catch |err| switch (err) {
                         error.Damaged => return error.Damaged,
                         error.VersionUnsupported => return error.VersionUnsupported,
                         error.OutOfMemory => return error.OutOfMemory,
                     };
+                    const lh = read.head;
                     last = .{ .seq = lh.seq, .hash = chain.prev, .segment = n };
                     if (page_full) continue;
                     if (q.after_seq) |a| if (lh.seq <= a) continue;
-                    const t = json.parseRfc3339(lh.time) orelse return error.Damaged;
+                    const t = read.time_ns;
                     if (q.since_ns) |since| if (t < since) continue;
                     if (q.until_ns) |until| if (t >= until) continue;
                     const is_report = std.mem.eql(u8, lh.is, "report");
@@ -693,13 +748,22 @@ fn matchesHead(last: ?Head, head: Head) bool {
     return l.seq == head.seq and l.segment == head.segment and std.mem.eql(u8, &l.hash, &head.hash);
 }
 
-/// Reads a scope's `head` file: the last line the recorder made durable.
-pub fn readHeadFile(gpa: std.mem.Allocator, dir: [:0]const u8) ReadError!?Head {
+pub const HeadFileError = ReadError || error{Damaged};
+
+/// Reads a scope's `head` file: the last line the recorder made durable, or null when there is
+/// none. A head that cannot be read is `ReadFailed`; one that reads and does not hold a head is
+/// `Damaged`.
+pub fn readHeadFile(gpa: std.mem.Allocator, dir: [:0]const u8) HeadFileError!?Head {
+    return readHeadFileWithSys(gpa, &sys.real, dir);
+}
+
+pub fn readHeadFileWithSys(gpa: std.mem.Allocator, ops: *const sys.Sys, dir: [:0]const u8) HeadFileError!?Head {
     var path_buf: sys.PathBuf = undefined;
     const p = try sys.pathZ(&path_buf, "{s}/head", .{dir});
-    const bytes = sys.readFileAlloc(gpa, p, 4096) catch |err| switch (err) {
+    const bytes = ops.readFileAlloc(gpa, p, 4096) catch |err| switch (err) {
         error.NotFound => return null,
-        error.AccessDenied, error.OpenFailed, error.ReadFailed, error.TooLarge, error.AlreadyExists => return error.ReadFailed,
+        error.TooLarge => return error.Damaged,
+        error.AccessDenied, error.OpenFailed, error.ReadFailed, error.AlreadyExists => return error.ReadFailed,
         error.NameTooLong => return error.NameTooLong,
         error.OutOfMemory => return error.OutOfMemory,
     };
@@ -709,16 +773,228 @@ pub fn readHeadFile(gpa: std.mem.Allocator, dir: [:0]const u8) ReadError!?Head {
     defer arena.deinit();
     const h = std.json.parseFromSliceLeaky(H, arena.allocator(), bytes, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return error.ReadFailed,
+        else => return error.Damaged,
     };
-    if (h.v != 1 or h.hash.len != 64 or h.seq == 0) return error.ReadFailed;
+    if (h.v != 1 or h.hash.len != 64 or h.seq == 0) return error.Damaged;
     var hash: [32]u8 = undefined;
     _ = std.fmt.hexToBytes(&hash, h.hash) catch |err| switch (err) {
-        error.InvalidCharacter, error.InvalidLength, error.NoSpaceLeft => return error.ReadFailed,
+        error.InvalidCharacter, error.InvalidLength, error.NoSpaceLeft => return error.Damaged,
     };
     return .{ .seq = h.seq, .hash = hash, .segment = h.segment };
 }
 
+// ---------------------------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------------------------
+
+const testing = std.testing;
+const SimSys = io.sim_sys.SimSys;
+
 test {
     _ = segment;
+}
+
+const t0: i64 = 1_764_288_000_000_000_000;
+
+/// A line's own field: its number, so a reader can tell each line apart.
+const Numbered = struct {
+    n: u64,
+
+    pub fn writeFields(self: Numbered, jw: *json.Stringify) json.Error!void {
+        try jw.objectField("n");
+        try jw.write(self.n);
+    }
+};
+
+/// Every line of a scope, as a reader is handed them, each checked against the line written.
+fn expectLines(ops: *const sys.Sys, dir: [:0]const u8, count: u64) !void {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    const page = try queryWithSys(testing.allocator, ops, dir, 1, .{}, &out);
+    try testing.expectEqual(count, page.lines);
+    var it = std.mem.splitScalar(u8, out.items, '\n');
+    var seq: u64 = 1;
+    while (it.next()) |l| : (seq += 1) {
+        if (l.len == 0) break;
+        var want_buf: [64]u8 = undefined;
+        const want = try std.fmt.bufPrint(&want_buf, ",\"n\":{d}}}", .{seq});
+        try testing.expect(std.mem.endsWith(u8, l, want));
+    }
+    try testing.expectEqual(count + 1, seq);
+}
+
+const Writer = struct {
+    const lines_total = 9;
+    /// Small enough that the lines fill three segments.
+    const segment_size = 900;
+
+    /// Lines whose commit returned: what the engine may have let out.
+    committed: u64 = 0,
+
+    fn run(w: *Writer, ops: *const sys.Sys) !void {
+        var scope = try Scope.openWithSys(testing.allocator, ops, "/rec/c1", 1);
+        defer scope.close();
+        scope.segment_size_max = segment_size;
+        while (scope.next_seq <= lines_total) {
+            const n = scope.next_seq;
+            try scope.append(t0 + @as(i64, @intCast(n)), .fact, "gap", .{ .outside = "test" }, Numbered{ .n = n });
+            if (n % 2 == 0) {
+                try scope.commit();
+                w.committed = n;
+            }
+        }
+        try scope.commit();
+        w.committed = lines_total;
+    }
+
+    /// Opens the scope again: it holds every committed line, perhaps lines written after them
+    /// whole, each as it was written, and reads intact.
+    fn check(w: *const Writer, ops: *const sys.Sys) !u64 {
+        var scope = try Scope.openWithSys(testing.allocator, ops, "/rec/c1", 1);
+        defer scope.close();
+        const n = if (scope.head()) |h| h.seq else 0;
+        if (n < w.committed or n > lines_total) return error.TestUnexpectedResult;
+        const report = try scope.verify();
+        try testing.expectEqual(Outcome.intact, report.outcome);
+        try testing.expectEqual(n, report.lines);
+        try expectLines(ops, "/rec/c1", n);
+        return n;
+    }
+};
+
+test "a failure or a crash at any call of the recorder never loses a committed line" {
+    var total: u64 = 0;
+    {
+        var sim: SimSys = .init(testing.allocator, .{});
+        defer sim.deinit();
+        sim.mkdirDurable("/rec");
+        const ops = sim.ops();
+        var w: Writer = .{};
+        try w.run(&ops);
+        total = sim.calls;
+        try testing.expectEqual(@as(u64, Writer.lines_total), try w.check(&ops));
+        const segs = try listSegments(testing.allocator, &ops, "/rec/c1");
+        defer testing.allocator.free(segs);
+        try testing.expect(segs.len >= 3);
+        try sim.expectNoLeaks();
+    }
+    var runs: u64 = 0;
+    for ([_]u64{ 1, 2 }) |seed| for (1..total + 1) |k| for (std.enums.values(io.sim_sys.Effect)) |effect| {
+        var sim: SimSys = .init(testing.allocator, .{ .seed = seed *% 104_729 +% k });
+        defer sim.deinit();
+        sim.mkdirDurable("/rec");
+        sim.fault = .{ .at = k, .effect = effect };
+        const ops = sim.ops();
+        var w: Writer = .{};
+        if (w.run(&ops)) |_| {} else |err| switch (err) {
+            error.WriteFailed, error.ReadFailed => {},
+            else => {
+                std.debug.print("call {d} {t}: the run failed with {t}\n", .{ k, effect, err });
+                return err;
+            },
+        }
+        try testing.expect(sim.struck);
+        try testing.expectEqual(@as(usize, 0), sim.openFds());
+        sim.restart();
+        _ = w.check(&ops) catch |err| {
+            std.debug.print("call {d} {t}: committed {d}, the scope does not read: {t}\n", .{ k, effect, w.committed, err });
+            return err;
+        };
+        // The writer goes on from there, and every line reads.
+        try w.run(&ops);
+        try testing.expectEqual(@as(u64, Writer.lines_total), try w.check(&ops));
+        try sim.expectNoLeaks();
+        runs += 1;
+    };
+    try testing.expectEqual(total * 2 * std.enums.values(io.sim_sys.Effect).len, runs);
+}
+
+test "a frame cut short by a crash is cut on start, and the next line follows the last whole one" {
+    // Cuts in the frame's header, and in its line.
+    for ([_]u64{ 3, segment.frame_header_size + 10 }) |cut| for (1..6) |i| {
+        var sim: SimSys = .init(testing.allocator, .{});
+        defer sim.deinit();
+        sim.mkdirDurable("/rec");
+        // Each line is two writes, its frame's header then its line; segment headers are more.
+        sim.fault = .{ .at = i, .op = .pwrite, .effect = .torn, .cut = cut };
+        const ops = sim.ops();
+        var w: Writer = .{};
+        try testing.expectError(error.WriteFailed, w.run(&ops));
+        sim.restart();
+        const before = try verifyWithSys(testing.allocator, &ops, "/rec/c1", 1);
+        try testing.expect(before.outcome == .torn_tail or before.outcome == .intact);
+        _ = try w.check(&ops);
+        try w.run(&ops);
+        try testing.expectEqual(@as(u64, Writer.lines_total), try w.check(&ops));
+        try sim.expectNoLeaks();
+    };
+}
+
+test "a scope taken away, whole or file by file, is damaged to every reader" {
+    var sim: SimSys = .init(testing.allocator, .{});
+    defer sim.deinit();
+    sim.mkdirDurable("/rec");
+    const ops = sim.ops();
+    var w: Writer = .{};
+    try w.run(&ops);
+    var scope = try Scope.openWithSys(testing.allocator, &ops, "/rec/c1", 1);
+    defer scope.close();
+    try testing.expectEqual(Outcome.intact, (try scope.verify()).outcome);
+
+    // Every file gone, the directory kept: the files alone say nothing was written, the writer
+    // knows better.
+    const names = try ops.listDir(testing.allocator, "/rec/c1");
+    defer sys.freeNames(testing.allocator, names);
+    for (names) |n| {
+        var buf: sys.PathBuf = undefined;
+        sim.removeDurable(try sys.pathZ(&buf, "/rec/c1/{s}", .{n}));
+    }
+    const files_only = try verifyWithSys(testing.allocator, &ops, "/rec/c1", 1);
+    try testing.expectEqual(Outcome.intact, files_only.outcome);
+    try testing.expectEqual(@as(u64, 0), files_only.lines);
+    try testing.expectEqual(Outcome.damaged, (try scope.verify()).outcome);
+
+    // The directory gone.
+    sim.removeDurable("/rec/c1");
+    const gone = try verifyWithSys(testing.allocator, &ops, "/rec/c1", 1);
+    try testing.expectEqual(Outcome.damaged, gone.outcome);
+    try testing.expectEqual(@as(u64, 0), gone.lines);
+    try testing.expectEqual(Outcome.damaged, (try scope.verify()).outcome);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    try testing.expectError(error.Damaged, queryWithSys(testing.allocator, &ops, "/rec/c1", 1, .{}, &out));
+    try testing.expectError(error.NotFound, listSegments(testing.allocator, &ops, "/rec/c1"));
+}
+
+test "a directory that cannot be read, or a head that cannot, is a failure and not damage" {
+    var sim: SimSys = .init(testing.allocator, .{});
+    defer sim.deinit();
+    sim.mkdirDurable("/rec");
+    const ops = sim.ops();
+    var w: Writer = .{};
+    try w.run(&ops);
+    // An empty scope has no segment and reads intact.
+    sim.mkdirDurable("/rec/c2");
+    const empty = try listSegments(testing.allocator, &ops, "/rec/c2");
+    defer testing.allocator.free(empty);
+    try testing.expectEqual(@as(usize, 0), empty.len);
+    try testing.expectEqual(Outcome.intact, (try verifyWithSys(testing.allocator, &ops, "/rec/c2", 2)).outcome);
+
+    sim.chmod("/rec/c1", 0);
+    try testing.expectError(error.ReadFailed, listSegments(testing.allocator, &ops, "/rec/c1"));
+    try testing.expectError(error.ReadFailed, verifyWithSys(testing.allocator, &ops, "/rec/c1", 1));
+    sim.chmod("/rec/c1", 0o700);
+
+    // The head's file fails to open: the read failed, and nothing says the record is damaged.
+    sim.fault = .{ .at = sim.op_calls.get(.open) + 1, .op = .open, .effect = .fail };
+    try testing.expectError(error.ReadFailed, verifyWithSys(testing.allocator, &ops, "/rec/c1", 1));
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    sim.fault = .{ .at = sim.op_calls.get(.open) + 1, .op = .open, .effect = .fail };
+    try testing.expectError(error.ReadFailed, queryWithSys(testing.allocator, &ops, "/rec/c1", 1, .{}, &out));
+    // A head that reads and holds no head is damage.
+    sim.writeDurable("/rec/c1/head", "{\"v\":1,\"seq\":0}");
+    try testing.expectEqual(Outcome.damaged, (try verifyWithSys(testing.allocator, &ops, "/rec/c1", 1)).outcome);
+    try testing.expectError(error.Damaged, Scope.openWithSys(testing.allocator, &ops, "/rec/c1", 1));
+    try sim.expectNoLeaks();
 }

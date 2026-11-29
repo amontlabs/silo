@@ -5,10 +5,16 @@
 //! keep it in its cache and write it out of order, so nothing would survive a power cut. A volume
 //! that refuses `F_FULLFSYNC` makes the flush fail: the engine never acknowledges a write that
 //! is not durable. On Linux a flush is `fdatasync`, and `fsync` for a directory.
+//!
+//! `Sys` puts every call the engine's files, clocks, user and entropy need behind one interface,
+//! so that a test can run the same code on a simulated machine (`sim_sys.zig`). `real` is libc,
+//! through the functions of this file.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const c = std.c;
+/// This file, so that the functions of `real` can call the free functions they share names with.
+const file = @This();
 
 pub const Fd = c.fd_t;
 pub const Uid = c.uid_t;
@@ -22,6 +28,10 @@ pub const PathBuf = [path_max:0]u8;
 pub const WriteError = error{WriteFailed};
 pub const ReadError = error{ReadFailed};
 pub const OpenError = error{ NotFound, AccessDenied, OpenFailed, NameTooLong, AlreadyExists };
+/// A clock that cannot be read: never a time of 0 in its place.
+pub const ClockError = error{ClockFailed};
+pub const ListError = OpenError || error{OutOfMemory};
+pub const ReadFileError = OpenError || ReadError || error{ OutOfMemory, TooLarge };
 
 /// Builds a zero-ended path from `fmt` in `buf`.
 pub fn pathZ(buf: *PathBuf, comptime fmt: []const u8, args: anytype) error{NameTooLong}![:0]const u8 {
@@ -230,7 +240,8 @@ pub const Info = struct {
     }
 };
 
-fn infoOf(st: *const c.Stat) Info {
+/// The size of a file is never negative: a stat that says so is refused, never read as empty.
+fn infoOf(st: *const c.Stat) error{BadSize}!Info {
     const mode: u32 = @intCast(st.mode);
     const kind: Info.Kind = switch (mode & c.S.IFMT) {
         c.S.IFREG => .file,
@@ -245,7 +256,7 @@ fn infoOf(st: *const c.Stat) Info {
         .ino = @intCast(st.ino),
         .uid = st.uid,
         .mode = mode & 0o7777,
-        .size = std.math.cast(u64, st.size) orelse 0,
+        .size = std.math.cast(u64, st.size) orelse return error.BadSize,
         .kind = kind,
         .mtime_ns = @as(i128, m.sec) * std.time.ns_per_s + m.nsec,
     };
@@ -260,13 +271,17 @@ pub fn stat(path: [:0]const u8) OpenError!Info {
         .NAMETOOLONG => return error.NameTooLong,
         else => return error.OpenFailed,
     };
-    return infoOf(&st);
+    return infoOf(&st) catch |err| switch (err) {
+        error.BadSize => error.OpenFailed,
+    };
 }
 
 pub fn fstat(fd: Fd) ReadError!Info {
     var st: c.Stat = undefined;
     if (c.fstat(fd, &st) != 0) return error.ReadFailed;
-    return infoOf(&st);
+    return infoOf(&st) catch |err| switch (err) {
+        error.BadSize => error.ReadFailed,
+    };
 }
 
 pub fn geteuid() Uid {
@@ -321,56 +336,29 @@ pub fn lockExclusive(fd: Fd) LockError!void {
 }
 
 /// Reads a whole file, of at most `max` bytes.
-pub fn readFileAlloc(gpa: std.mem.Allocator, path: [:0]const u8, max: usize) (OpenError || ReadError || error{ OutOfMemory, TooLarge })![]u8 {
-    const fd = try open(path, .read);
-    defer close(fd);
-    const info = try fstat(fd);
-    if (info.size > max) return error.TooLarge;
-    const size: usize = @intCast(info.size);
-    const buf = try gpa.alloc(u8, size);
-    errdefer gpa.free(buf);
-    const n = try readFull(fd, buf);
-    if (n != size) return error.ReadFailed;
-    return buf;
+pub fn readFileAlloc(gpa: std.mem.Allocator, path: [:0]const u8, max: usize) ReadFileError![]u8 {
+    return real.readFileAlloc(gpa, path, max);
 }
 
 /// A name no other file has: `prefix`, then random hex.
 pub fn uniqueName(buf: []u8, prefix: []const u8) error{NameTooLong}![]const u8 {
-    var rnd: [8]u8 = undefined;
-    randomBytes(&rnd);
-    return std.fmt.bufPrint(buf, "{s}{x}", .{ prefix, std.mem.readInt(u64, &rnd, .little) }) catch error.NameTooLong;
+    return real.uniqueName(buf, prefix);
 }
 
-/// Writes a whole file in place of any older one: a new file beside it, under a random name made
-/// with `O_EXCL` and `O_NOFOLLOW`, flushed, then renamed over it, then the directory flushed. A
-/// reader sees the old file or the new one, never a part.
+/// Writes a whole file in place of any older one, as `Sys.writeFileAtomic` does.
 pub fn writeFileAtomic(dir: [:0]const u8, name: []const u8, bytes: []const u8) (WriteError || error{NameTooLong})!void {
-    var name_buf: [96]u8 = undefined;
-    var tmp_buf: PathBuf = undefined;
-    var dst_buf: PathBuf = undefined;
-    const tmp_name = try uniqueName(&name_buf, ".new-");
-    const tmp = try pathZ(&tmp_buf, "{s}/{s}", .{ dir, tmp_name });
-    const dst = try pathZ(&dst_buf, "{s}/{s}", .{ dir, name });
-    const fd = open(tmp, .create_exclusive) catch |err| switch (err) {
-        error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.WriteFailed,
-        error.NameTooLong => return error.NameTooLong,
-    };
-    errdefer unlink(tmp) catch {};
-    {
-        defer close(fd);
-        try writeAll(fd, bytes);
-        try flush(fd);
-    }
-    try rename(tmp, dst);
-    try flushDir(dir);
+    return real.writeFileAtomic(dir, name, bytes);
 }
+
+/// How `renameOrSwap` put a file in place.
+pub const Placed = enum { renamed, swapped };
 
 extern "c" fn renamex_np(from: [*:0]const u8, to: [*:0]const u8, flags: c_uint) c_int;
 const RENAME_SWAP: c_uint = 0x2;
 
 /// Puts `from` at `to` in one step: renamed when `to` is not there, else the two swapped, so that
 /// the old content is then at `from`. A reader of `to` sees the old or the new, never a mix.
-pub fn renameOrSwap(from: [:0]const u8, to: [:0]const u8) WriteError!enum { renamed, swapped } {
+pub fn renameOrSwap(from: [:0]const u8, to: [:0]const u8) WriteError!Placed {
     _ = stat(to) catch |err| switch (err) {
         error.NotFound => {
             try rename(from, to);
@@ -404,16 +392,29 @@ pub fn setNonBlocking(fd: Fd) void {
     _ = c.fcntl(fd, c.F.SETFL, fl | @as(c_int, @bitCast(c.O{ .NONBLOCK = true })));
 }
 
-/// The names in a directory, but `.` and `..`. The caller frees each name and the list.
-pub fn listDir(gpa: std.mem.Allocator, path: [:0]const u8) (OpenError || error{OutOfMemory})![][]u8 {
-    const dir = c.opendir(path.ptr) orelse return error.NotFound;
+/// The names in a directory, but `.` and `..`. The caller frees each name and the list. A
+/// directory that is not there is `NotFound`; one that cannot be opened or read is never taken
+/// for an empty or a missing one.
+pub fn listDir(gpa: std.mem.Allocator, path: [:0]const u8) ListError![][]u8 {
+    const dir = c.opendir(path.ptr) orelse return switch (c.errno(@as(c_int, -1))) {
+        .NOENT => error.NotFound,
+        .ACCES, .PERM, .LOOP, .NOTDIR => error.AccessDenied,
+        .NAMETOOLONG => error.NameTooLong,
+        else => error.OpenFailed,
+    };
     defer _ = c.closedir(dir);
     var names: std.ArrayList([]u8) = .empty;
     errdefer {
         for (names.items) |n| gpa.free(n);
         names.deinit(gpa);
     }
-    while (c.readdir(dir)) |entry| {
+    while (true) {
+        // `readdir` returns null both at the end and on a failure; only errno tells them apart.
+        c._errno().* = 0;
+        const entry = c.readdir(dir) orelse {
+            if (c._errno().* != 0) return error.OpenFailed;
+            break;
+        };
         const name = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&entry.name)), 0);
         if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
         const copy = try gpa.dupe(u8, name);
@@ -431,18 +432,35 @@ pub fn freeNames(gpa: std.mem.Allocator, names: [][]u8) void {
 }
 
 /// Wall-clock time, in nanoseconds since 1970.
-pub fn wallNs() i64 {
+pub fn tryWallNs() ClockError!i64 {
     var ts: c.timespec = undefined;
-    if (c.clock_gettime(c.CLOCK.REALTIME, &ts) != 0) return 0;
-    return std.math.cast(i64, @as(i128, ts.sec) * std.time.ns_per_s + ts.nsec) orelse 0;
+    if (c.clock_gettime(c.CLOCK.REALTIME, &ts) != 0) return error.ClockFailed;
+    return std.math.cast(i64, @as(i128, ts.sec) * std.time.ns_per_s + ts.nsec) orelse error.ClockFailed;
 }
 
 /// Time the machine has been awake, in nanoseconds: it stops while the Mac sleeps.
-pub fn awakeNs() u64 {
+pub fn tryAwakeNs() ClockError!u64 {
     var ts: c.timespec = undefined;
     const clock = if (is_darwin) c.CLOCK.UPTIME_RAW else c.CLOCK.MONOTONIC;
-    if (c.clock_gettime(clock, &ts) != 0) return 0;
-    return std.math.cast(u64, @as(i128, ts.sec) * std.time.ns_per_s + ts.nsec) orelse 0;
+    if (c.clock_gettime(clock, &ts) != 0) return error.ClockFailed;
+    return std.math.cast(u64, @as(i128, ts.sec) * std.time.ns_per_s + ts.nsec) orelse error.ClockFailed;
+}
+
+/// `tryWallNs`, for callers with no way to report a failure. `clock_gettime` fails only for a
+/// clock the system does not have, or past the year 2262: the engine stops rather than write a
+/// made-up time.
+pub fn wallNs() i64 {
+    return tryWallNs() catch |err| switch (err) {
+        error.ClockFailed => @panic("the wall clock cannot be read"),
+    };
+}
+
+/// `tryAwakeNs`, for callers with no way to report a failure; as `wallNs`, it stops the engine
+/// rather than return a made-up time.
+pub fn awakeNs() u64 {
+    return tryAwakeNs() catch |err| switch (err) {
+        error.ClockFailed => @panic("the awake clock cannot be read"),
+    };
 }
 
 pub fn randomBytes(buf: []u8) void {
@@ -519,6 +537,298 @@ pub const Mutex = struct {
     }
 };
 
+// ---------------------------------------------------------------------------------------------
+// The interface
+// ---------------------------------------------------------------------------------------------
+
+/// The engine's calls to the machine, by a table of functions: `real` for libc, or a simulated
+/// machine for a test. Each call means what the free function of the same name does; the
+/// composite calls below are made only of these, so a simulation sees every step of them.
+pub const Sys = struct {
+    ctx: *anyopaque,
+    vtable: *const VTable,
+
+    pub const VTable = struct {
+        open: *const fn (ctx: *anyopaque, path: [:0]const u8, mode: OpenMode) OpenError!Fd,
+        openDir: *const fn (ctx: *anyopaque, path: [:0]const u8) OpenError!Fd,
+        close: *const fn (ctx: *anyopaque, fd: Fd) void,
+        writeAll: *const fn (ctx: *anyopaque, fd: Fd, bytes: []const u8) WriteError!void,
+        pwriteAll: *const fn (ctx: *anyopaque, fd: Fd, bytes: []const u8, offset: u64) WriteError!void,
+        readFull: *const fn (ctx: *anyopaque, fd: Fd, buf: []u8) ReadError!usize,
+        preadFull: *const fn (ctx: *anyopaque, fd: Fd, buf: []u8, offset: u64) ReadError!usize,
+        flush: *const fn (ctx: *anyopaque, fd: Fd) WriteError!void,
+        flushDir: *const fn (ctx: *anyopaque, path: [:0]const u8) WriteError!void,
+        truncate: *const fn (ctx: *anyopaque, fd: Fd, len: u64) WriteError!void,
+        unlink: *const fn (ctx: *anyopaque, path: [:0]const u8) WriteError!void,
+        rename: *const fn (ctx: *anyopaque, from: [:0]const u8, to: [:0]const u8) WriteError!void,
+        renameOrSwap: *const fn (ctx: *anyopaque, from: [:0]const u8, to: [:0]const u8) WriteError!Placed,
+        mkdirPrivate: *const fn (ctx: *anyopaque, path: [:0]const u8) WriteError!void,
+        mkdirExclusive: *const fn (ctx: *anyopaque, path: [:0]const u8) WriteError!void,
+        stat: *const fn (ctx: *anyopaque, path: [:0]const u8) OpenError!Info,
+        fstat: *const fn (ctx: *anyopaque, fd: Fd) ReadError!Info,
+        listDir: *const fn (ctx: *anyopaque, gpa: std.mem.Allocator, path: [:0]const u8) ListError![][]u8,
+        lockExclusive: *const fn (ctx: *anyopaque, fd: Fd) LockError!void,
+        realpath: *const fn (ctx: *anyopaque, path: [:0]const u8, buf: *[path_max]u8) OpenError![]const u8,
+        geteuid: *const fn (ctx: *anyopaque) Uid,
+        wallNs: *const fn (ctx: *anyopaque) ClockError!i64,
+        awakeNs: *const fn (ctx: *anyopaque) ClockError!u64,
+        randomBytes: *const fn (ctx: *anyopaque, buf: []u8) void,
+    };
+
+    pub fn open(s: *const Sys, path: [:0]const u8, mode: OpenMode) OpenError!Fd {
+        return s.vtable.open(s.ctx, path, mode);
+    }
+
+    pub fn openDir(s: *const Sys, path: [:0]const u8) OpenError!Fd {
+        return s.vtable.openDir(s.ctx, path);
+    }
+
+    pub fn close(s: *const Sys, fd: Fd) void {
+        s.vtable.close(s.ctx, fd);
+    }
+
+    pub fn writeAll(s: *const Sys, fd: Fd, bytes: []const u8) WriteError!void {
+        return s.vtable.writeAll(s.ctx, fd, bytes);
+    }
+
+    pub fn pwriteAll(s: *const Sys, fd: Fd, bytes: []const u8, offset: u64) WriteError!void {
+        return s.vtable.pwriteAll(s.ctx, fd, bytes, offset);
+    }
+
+    pub fn readFull(s: *const Sys, fd: Fd, buf: []u8) ReadError!usize {
+        return s.vtable.readFull(s.ctx, fd, buf);
+    }
+
+    pub fn preadFull(s: *const Sys, fd: Fd, buf: []u8, offset: u64) ReadError!usize {
+        return s.vtable.preadFull(s.ctx, fd, buf, offset);
+    }
+
+    pub fn flush(s: *const Sys, fd: Fd) WriteError!void {
+        return s.vtable.flush(s.ctx, fd);
+    }
+
+    pub fn flushDir(s: *const Sys, path: [:0]const u8) WriteError!void {
+        return s.vtable.flushDir(s.ctx, path);
+    }
+
+    pub fn truncate(s: *const Sys, fd: Fd, len: u64) WriteError!void {
+        return s.vtable.truncate(s.ctx, fd, len);
+    }
+
+    pub fn unlink(s: *const Sys, path: [:0]const u8) WriteError!void {
+        return s.vtable.unlink(s.ctx, path);
+    }
+
+    pub fn rename(s: *const Sys, from: [:0]const u8, to: [:0]const u8) WriteError!void {
+        return s.vtable.rename(s.ctx, from, to);
+    }
+
+    pub fn renameOrSwap(s: *const Sys, from: [:0]const u8, to: [:0]const u8) WriteError!Placed {
+        return s.vtable.renameOrSwap(s.ctx, from, to);
+    }
+
+    pub fn mkdirPrivate(s: *const Sys, path: [:0]const u8) WriteError!void {
+        return s.vtable.mkdirPrivate(s.ctx, path);
+    }
+
+    pub fn mkdirExclusive(s: *const Sys, path: [:0]const u8) WriteError!void {
+        return s.vtable.mkdirExclusive(s.ctx, path);
+    }
+
+    pub fn stat(s: *const Sys, path: [:0]const u8) OpenError!Info {
+        return s.vtable.stat(s.ctx, path);
+    }
+
+    pub fn fstat(s: *const Sys, fd: Fd) ReadError!Info {
+        return s.vtable.fstat(s.ctx, fd);
+    }
+
+    pub fn listDir(s: *const Sys, gpa: std.mem.Allocator, path: [:0]const u8) ListError![][]u8 {
+        return s.vtable.listDir(s.ctx, gpa, path);
+    }
+
+    pub fn lockExclusive(s: *const Sys, fd: Fd) LockError!void {
+        return s.vtable.lockExclusive(s.ctx, fd);
+    }
+
+    pub fn realpath(s: *const Sys, path: [:0]const u8, buf: *[path_max]u8) OpenError![]const u8 {
+        return s.vtable.realpath(s.ctx, path, buf);
+    }
+
+    pub fn geteuid(s: *const Sys) Uid {
+        return s.vtable.geteuid(s.ctx);
+    }
+
+    pub fn wallNs(s: *const Sys) ClockError!i64 {
+        return s.vtable.wallNs(s.ctx);
+    }
+
+    pub fn awakeNs(s: *const Sys) ClockError!u64 {
+        return s.vtable.awakeNs(s.ctx);
+    }
+
+    pub fn randomBytes(s: *const Sys, buf: []u8) void {
+        s.vtable.randomBytes(s.ctx, buf);
+    }
+
+    /// Reads a whole file, of at most `max` bytes.
+    pub fn readFileAlloc(s: *const Sys, gpa: std.mem.Allocator, path: [:0]const u8, max: usize) ReadFileError![]u8 {
+        const fd = try s.open(path, .read);
+        defer s.close(fd);
+        const info = try s.fstat(fd);
+        if (info.size > max) return error.TooLarge;
+        const size: usize = @intCast(info.size);
+        const buf = try gpa.alloc(u8, size);
+        errdefer gpa.free(buf);
+        const n = try s.readFull(fd, buf);
+        if (n != size) return error.ReadFailed;
+        return buf;
+    }
+
+    /// A name no other file has: `prefix`, then random hex.
+    pub fn uniqueName(s: *const Sys, buf: []u8, prefix: []const u8) error{NameTooLong}![]const u8 {
+        var rnd: [8]u8 = undefined;
+        s.randomBytes(&rnd);
+        return std.fmt.bufPrint(buf, "{s}{x}", .{ prefix, std.mem.readInt(u64, &rnd, .little) }) catch error.NameTooLong;
+    }
+
+    /// Writes a whole file in place of any older one: a new file beside it, under a random name
+    /// made with `O_EXCL` and `O_NOFOLLOW`, flushed, then renamed over it, then the directory
+    /// flushed. A reader sees the old file or the new one, never a part.
+    pub fn writeFileAtomic(s: *const Sys, dir: [:0]const u8, name: []const u8, bytes: []const u8) (WriteError || error{NameTooLong})!void {
+        var name_buf: [96]u8 = undefined;
+        var tmp_buf: PathBuf = undefined;
+        var dst_buf: PathBuf = undefined;
+        const tmp_name = try s.uniqueName(&name_buf, ".new-");
+        const tmp = try pathZ(&tmp_buf, "{s}/{s}", .{ dir, tmp_name });
+        const dst = try pathZ(&dst_buf, "{s}/{s}", .{ dir, name });
+        const fd = s.open(tmp, .create_exclusive) catch |err| switch (err) {
+            error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.WriteFailed,
+            error.NameTooLong => return error.NameTooLong,
+        };
+        errdefer s.unlink(tmp) catch |err| switch (err) {
+            // The write already failed and says so. A new file left beside the old one is never
+            // read: readers open only `name`.
+            error.WriteFailed => {},
+        };
+        {
+            defer s.close(fd);
+            try s.writeAll(fd, bytes);
+            try s.flush(fd);
+        }
+        try s.rename(tmp, dst);
+        try s.flushDir(dir);
+    }
+};
+
+/// The machine itself, through libc.
+pub const real: Sys = .{ .ctx = &real_ctx, .vtable = &real_vtable };
+
+var real_ctx: u8 = 0;
+
+const real_vtable: Sys.VTable = .{
+    .open = Real.open,
+    .openDir = Real.openDir,
+    .close = Real.close,
+    .writeAll = Real.writeAll,
+    .pwriteAll = Real.pwriteAll,
+    .readFull = Real.readFull,
+    .preadFull = Real.preadFull,
+    .flush = Real.flush,
+    .flushDir = Real.flushDir,
+    .truncate = Real.truncate,
+    .unlink = Real.unlink,
+    .rename = Real.rename,
+    .renameOrSwap = Real.renameOrSwap,
+    .mkdirPrivate = Real.mkdirPrivate,
+    .mkdirExclusive = Real.mkdirExclusive,
+    .stat = Real.stat,
+    .fstat = Real.fstat,
+    .listDir = Real.listDir,
+    .lockExclusive = Real.lockExclusive,
+    .realpath = Real.realpath,
+    .geteuid = Real.geteuid,
+    .wallNs = Real.wallNs,
+    .awakeNs = Real.awakeNs,
+    .randomBytes = Real.randomBytes,
+};
+
+/// The free functions of this file, as the table takes them.
+const Real = struct {
+    fn open(_: *anyopaque, path: [:0]const u8, mode: OpenMode) OpenError!Fd {
+        return file.open(path, mode);
+    }
+    fn openDir(_: *anyopaque, path: [:0]const u8) OpenError!Fd {
+        return file.openDir(path);
+    }
+    fn close(_: *anyopaque, fd: Fd) void {
+        file.close(fd);
+    }
+    fn writeAll(_: *anyopaque, fd: Fd, bytes: []const u8) WriteError!void {
+        return file.writeAll(fd, bytes);
+    }
+    fn pwriteAll(_: *anyopaque, fd: Fd, bytes: []const u8, offset: u64) WriteError!void {
+        return file.pwriteAll(fd, bytes, offset);
+    }
+    fn readFull(_: *anyopaque, fd: Fd, buf: []u8) ReadError!usize {
+        return file.readFull(fd, buf);
+    }
+    fn preadFull(_: *anyopaque, fd: Fd, buf: []u8, offset: u64) ReadError!usize {
+        return file.preadFull(fd, buf, offset);
+    }
+    fn flush(_: *anyopaque, fd: Fd) WriteError!void {
+        return file.flush(fd);
+    }
+    fn flushDir(_: *anyopaque, path: [:0]const u8) WriteError!void {
+        return file.flushDir(path);
+    }
+    fn truncate(_: *anyopaque, fd: Fd, len: u64) WriteError!void {
+        return file.truncate(fd, len);
+    }
+    fn unlink(_: *anyopaque, path: [:0]const u8) WriteError!void {
+        return file.unlink(path);
+    }
+    fn rename(_: *anyopaque, from: [:0]const u8, to: [:0]const u8) WriteError!void {
+        return file.rename(from, to);
+    }
+    fn renameOrSwap(_: *anyopaque, from: [:0]const u8, to: [:0]const u8) WriteError!Placed {
+        return file.renameOrSwap(from, to);
+    }
+    fn mkdirPrivate(_: *anyopaque, path: [:0]const u8) WriteError!void {
+        return file.mkdirPrivate(path);
+    }
+    fn mkdirExclusive(_: *anyopaque, path: [:0]const u8) WriteError!void {
+        return file.mkdirExclusive(path);
+    }
+    fn stat(_: *anyopaque, path: [:0]const u8) OpenError!Info {
+        return file.stat(path);
+    }
+    fn fstat(_: *anyopaque, fd: Fd) ReadError!Info {
+        return file.fstat(fd);
+    }
+    fn listDir(_: *anyopaque, gpa: std.mem.Allocator, path: [:0]const u8) ListError![][]u8 {
+        return file.listDir(gpa, path);
+    }
+    fn lockExclusive(_: *anyopaque, fd: Fd) LockError!void {
+        return file.lockExclusive(fd);
+    }
+    fn realpath(_: *anyopaque, path: [:0]const u8, buf: *[path_max]u8) OpenError![]const u8 {
+        return file.realpath(path, buf);
+    }
+    fn geteuid(_: *anyopaque) Uid {
+        return file.geteuid();
+    }
+    fn wallNs(_: *anyopaque) ClockError!i64 {
+        return tryWallNs();
+    }
+    fn awakeNs(_: *anyopaque) ClockError!u64 {
+        return tryAwakeNs();
+    }
+    fn randomBytes(_: *anyopaque, buf: []u8) void {
+        file.randomBytes(buf);
+    }
+};
+
 test "a flush, a lock and an atomic write" {
     var dir_buf: PathBuf = undefined;
     var bytes: [8]u8 = undefined;
@@ -529,7 +839,9 @@ test "a flush, a lock and an atomic write" {
     try writeFileAtomic(dir, "f", "hello");
     var f_buf: PathBuf = undefined;
     const f = try pathZ(&f_buf, "{s}/f", .{dir});
-    defer unlink(f) catch {};
+    defer unlink(f) catch |err| switch (err) {
+        error.WriteFailed => @panic("the test file cannot be removed"),
+    };
     const back = try readFileAlloc(std.testing.allocator, f, 100);
     defer std.testing.allocator.free(back);
     try std.testing.expectEqualStrings("hello", back);
@@ -543,4 +855,34 @@ test "a flush, a lock and an atomic write" {
     try lockExclusive(a);
     try std.testing.expectError(error.AlreadyLocked, lockExclusive(b));
     try flush(a);
+}
+
+test "a directory that cannot be read is neither missing nor empty" {
+    var dir_buf: PathBuf = undefined;
+    var bytes: [8]u8 = undefined;
+    randomBytes(&bytes);
+    const dir = try pathZ(&dir_buf, "/tmp/silo-list-{x}", .{std.mem.readInt(u64, &bytes, .little)});
+    try mkdirPrivate(dir);
+    defer _ = c.rmdir(dir.ptr);
+    const empty = try listDir(std.testing.allocator, dir);
+    defer freeNames(std.testing.allocator, empty);
+    try std.testing.expectEqual(@as(usize, 0), empty.len);
+    var gone_buf: PathBuf = undefined;
+    try std.testing.expectError(error.NotFound, listDir(std.testing.allocator, try pathZ(&gone_buf, "{s}/none", .{dir})));
+    // Root reads every directory, whatever its mode.
+    if (geteuid() == 0) return;
+    try chmod(dir, 0);
+    defer chmod(dir, 0o700) catch |err| switch (err) {
+        error.WriteFailed => @panic("the test directory cannot be given back its mode"),
+    };
+    try std.testing.expectError(error.AccessDenied, listDir(std.testing.allocator, dir));
+}
+
+test "a size below zero is refused, never read as an empty file" {
+    var st = std.mem.zeroes(c.Stat);
+    st.mode = c.S.IFREG | 0o600;
+    st.size = -1;
+    try std.testing.expectError(error.BadSize, infoOf(&st));
+    st.size = 7;
+    try std.testing.expectEqual(@as(u64, 7), (try infoOf(&st)).size);
 }

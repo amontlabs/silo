@@ -177,27 +177,41 @@ pub fn rfc3339(buf: *[30]u8, wall_ns: i64) []const u8 {
     };
 }
 
-/// Reads back a time written by `rfc3339`.
+/// Reads back a time written by `rfc3339`: exactly its form, digits only, a real date and time
+/// of the UTC calendar between 1970 and the last nanosecond an `i64` holds. Anything else is
+/// null, never a panic and never another instant.
 pub fn parseRfc3339(s: []const u8) ?i64 {
     if (s.len != 30 or s[4] != '-' or s[7] != '-' or s[10] != 'T' or s[13] != ':' or s[16] != ':' or s[19] != '.' or s[29] != 'Z') return null;
-    const year = std.fmt.parseInt(u16, s[0..4], 10) catch return null;
-    const month = std.fmt.parseInt(u8, s[5..7], 10) catch return null;
-    const mday = std.fmt.parseInt(u8, s[8..10], 10) catch return null;
-    const hour = std.fmt.parseInt(u64, s[11..13], 10) catch return null;
-    const minute = std.fmt.parseInt(u64, s[14..16], 10) catch return null;
-    const second = std.fmt.parseInt(u64, s[17..19], 10) catch return null;
-    const frac = std.fmt.parseInt(u64, s[20..29], 10) catch return null;
-    if (year < 1970 or month < 1 or month > 12 or mday < 1 or mday > 31) return null;
-    var days: u64 = 0;
-    var y: u16 = 1970;
-    while (y < year) : (y += 1) days += std.time.epoch.getDaysInYear(y);
-    var m: u4 = 1;
-    while (m < month) : (m += 1) {
-        days += std.time.epoch.getDaysInMonth(year, @fromBackingInt(m));
-    }
+    const year = digits(s[0..4]) orelse return null;
+    const month = digits(s[5..7]) orelse return null;
+    const mday = digits(s[8..10]) orelse return null;
+    const hour = digits(s[11..13]) orelse return null;
+    const minute = digits(s[14..16]) orelse return null;
+    const second = digits(s[17..19]) orelse return null;
+    const frac = digits(s[20..29]) orelse return null;
+    if (year < 1970 or month < 1 or month > 12) return null;
+    const y: std.time.epoch.Year = @intCast(year);
+    const m: std.time.epoch.Month = @fromBackingInt(@as(u4, @intCast(month)));
+    if (mday < 1 or mday > std.time.epoch.getDaysInMonth(y, m)) return null;
+    if (hour > 23 or minute > 59 or second > 59 or frac >= std.time.ns_per_s) return null;
+    var days: u128 = 0;
+    var at: std.time.epoch.Year = 1970;
+    while (at < y) : (at += 1) days += std.time.epoch.getDaysInYear(at);
+    var mi: u4 = 1;
+    while (mi < month) : (mi += 1) days += std.time.epoch.getDaysInMonth(y, @fromBackingInt(mi));
     days += mday - 1;
-    const total = ((days * 24 + hour) * 60 + minute) * 60 + second;
-    return std.math.cast(i64, total * std.time.ns_per_s + frac);
+    const secs: u128 = ((days * 24 + hour) * 60 + minute) * 60 + second;
+    return std.math.cast(i64, secs * std.time.ns_per_s + frac);
+}
+
+/// The number written in `s`, of ASCII digits only.
+fn digits(s: []const u8) ?u64 {
+    var n: u64 = 0;
+    for (s) |ch| {
+        if (ch < '0' or ch > '9') return null;
+        n = n * 10 + (ch - '0');
+    }
+    return n;
 }
 
 test "a union, a history and a time" {
@@ -221,4 +235,40 @@ test "a union, a history and a time" {
     const t = rfc3339(&buf, 1_764_357_641_123_456_789);
     try std.testing.expectEqualStrings("2025-11-28T19:20:41.123456789Z", t);
     try std.testing.expectEqual(@as(?i64, 1_764_357_641_123_456_789), parseRfc3339(t));
+}
+
+test "a time that is not a real instant of the clock is refused, never a panic" {
+    // Past the year 2262, nanoseconds since 1970 overflow 64 bits.
+    try std.testing.expectEqual(@as(?i64, null), parseRfc3339("2555-01-01T00:00:00.000000000Z"));
+    try std.testing.expectEqual(@as(?i64, null), parseRfc3339("9999-12-31T23:59:59.999999999Z"));
+    // Days, hours, minutes and seconds that no calendar has.
+    try std.testing.expectEqual(@as(?i64, null), parseRfc3339("2026-02-31T00:00:00.000000000Z"));
+    try std.testing.expectEqual(@as(?i64, null), parseRfc3339("2025-02-29T00:00:00.000000000Z"));
+    try std.testing.expectEqual(@as(?i64, null), parseRfc3339("2026-01-01T99:00:00.000000000Z"));
+    try std.testing.expectEqual(@as(?i64, null), parseRfc3339("2026-01-01T24:00:00.000000000Z"));
+    try std.testing.expectEqual(@as(?i64, null), parseRfc3339("2026-01-01T00:60:00.000000000Z"));
+    try std.testing.expectEqual(@as(?i64, null), parseRfc3339("2026-01-01T00:00:60.000000000Z"));
+    try std.testing.expectEqual(@as(?i64, null), parseRfc3339("2026-13-01T00:00:00.000000000Z"));
+    try std.testing.expectEqual(@as(?i64, null), parseRfc3339("2026-00-01T00:00:00.000000000Z"));
+    try std.testing.expectEqual(@as(?i64, null), parseRfc3339("2026-01-00T00:00:00.000000000Z"));
+    try std.testing.expectEqual(@as(?i64, null), parseRfc3339("1969-12-31T23:59:59.999999999Z"));
+    // Only digits: no sign, no separator.
+    try std.testing.expectEqual(@as(?i64, null), parseRfc3339("+202-01-01T00:00:00.000000000Z"));
+    try std.testing.expectEqual(@as(?i64, null), parseRfc3339("2026-01-01T00:00:00.000_00000Z"));
+    try std.testing.expectEqual(@as(?i64, null), parseRfc3339("2026-01-01T00:00:00.-00000000Z"));
+    try std.testing.expectEqual(@as(?i64, null), parseRfc3339("2026-01-01T0 :00:00.000000000Z"));
+    try std.testing.expectEqual(@as(?i64, null), parseRfc3339("9999-99-99T99:99:99.000000000Z"));
+    try std.testing.expectEqual(@as(?i64, null), parseRfc3339(""));
+
+    // Every edge that is real reads back to the time written.
+    try std.testing.expectEqual(@as(?i64, 0), parseRfc3339("1970-01-01T00:00:00.000000000Z"));
+    try std.testing.expectEqual(@as(?i64, 951_782_400_000_000_000), parseRfc3339("2000-02-29T00:00:00.000000000Z"));
+    try std.testing.expectEqual(@as(?i64, std.math.maxInt(i64)), parseRfc3339("2262-04-11T23:47:16.854775807Z"));
+    try std.testing.expectEqual(@as(?i64, null), parseRfc3339("2262-04-11T23:47:16.854775808Z"));
+    var buf: [30]u8 = undefined;
+    var prng: std.Random.DefaultPrng = .init(3);
+    for (0..2000) |_| {
+        const t = prng.random().intRangeAtMost(i64, 0, std.math.maxInt(i64));
+        try std.testing.expectEqual(@as(?i64, t), parseRfc3339(rfc3339(&buf, t)));
+    }
 }

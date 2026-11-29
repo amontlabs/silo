@@ -109,34 +109,82 @@ pub const Vault = struct {
         return false;
     }
 
-    /// A copy of `text` with every form of every value replaced by the secret's placeholder.
+    /// A copy of `text` with every form of every value replaced by the secret's placeholder, in
+    /// one pass over `text`: at each place the longest form that starts there is replaced. So a
+    /// value inside a longer one never leaves the rest of the longer one behind, and a
+    /// placeholder already written is never searched again.
     pub fn redact(self: *const Vault, gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]u8 {
-        var out = try gpa.dupe(u8, text);
-        // Every copy may hold a value: each is wiped before it is freed, on every way out.
-        errdefer {
-            std.crypto.secureZero(u8, out);
-            gpa.free(out);
+        // Only the forms found in `text` are kept, each a copy wiped before it is freed.
+        var present: std.ArrayList(Present) = .empty;
+        defer {
+            for (present.items) |p| {
+                std.crypto.secureZero(u8, p.form);
+                gpa.free(p.form);
+            }
+            present.deinit(gpa);
         }
         for (self.entries) |*e| {
             if (!e.used or e.len == 0) continue;
             var forms: Forms = undefined;
             forms.fill(e.bytes[0..e.len]);
             defer forms.wipe();
-            const placeholder = api.placeholder(e.id);
-            const ph = placeholder.slice();
             for (forms.slices()) |form| {
-                if (form.len == 0 or std.mem.indexOf(u8, out, form) == null) continue;
-                const size = std.mem.replacementSize(u8, out, form, ph);
-                const next = try gpa.alloc(u8, size);
-                _ = std.mem.replace(u8, out, form, ph, next);
-                std.crypto.secureZero(u8, out);
-                gpa.free(out);
-                out = next;
+                if (form.len == 0 or std.mem.indexOf(u8, text, form) == null) continue;
+                const copy = try gpa.dupe(u8, form);
+                present.append(gpa, .{ .form = copy, .id = e.id }) catch |err| {
+                    std.crypto.secureZero(u8, copy);
+                    gpa.free(copy);
+                    return err;
+                };
             }
         }
+        // The size of the copy first, then the copy: a buffer that may hold a value is never
+        // grown, which would leave the old one freed and not wiped.
+        var size: usize = 0;
+        var i: usize = 0;
+        while (i < text.len) {
+            if (longestAt(present.items, text, i)) |p| {
+                size += api.placeholder(p.id).slice().len;
+                i += p.form.len;
+            } else {
+                size += 1;
+                i += 1;
+            }
+        }
+        const out = try gpa.alloc(u8, size);
+        var o: usize = 0;
+        i = 0;
+        while (i < text.len) {
+            if (longestAt(present.items, text, i)) |p| {
+                const ph = api.placeholder(p.id);
+                const bytes = ph.slice();
+                @memcpy(out[o..][0..bytes.len], bytes);
+                o += bytes.len;
+                i += p.form.len;
+            } else {
+                out[o] = text[i];
+                o += 1;
+                i += 1;
+            }
+        }
+        std.debug.assert(o == size);
         return out;
     }
 };
+
+/// A form of a value found in a text, and the secret whose value it is.
+const Present = struct { form: []u8, id: api.SecretId };
+
+/// The longest form that starts at `at`, if any.
+fn longestAt(present: []const Present, text: []const u8, at: usize) ?Present {
+    var best: ?Present = null;
+    for (present) |p| {
+        if (!std.mem.startsWith(u8, text[at..], p.form)) continue;
+        if (best) |b| if (b.form.len >= p.form.len) continue;
+        best = p;
+    }
+    return best;
+}
 
 /// The forms of one value that are looked for.
 const Forms = struct {
@@ -150,7 +198,8 @@ const Forms = struct {
         f.raw = v;
         var w: std.Io.Writer = .fixed(&f.json_buf);
         std.json.Stringify.encodeJsonStringChars(v, .{}, &w) catch |err| switch (err) {
-            error.WriteFailed => {},
+            // Never: a byte is at most six in JSON, `\u00XX`, and the buffer holds six for each.
+            error.WriteFailed => @panic("a value's JSON form is longer than six bytes for each of its own"),
         };
         f.json_len = w.end;
         f.b64_len = std.base64.standard.Encoder.encode(&f.b64_buf, v).len;
@@ -182,4 +231,100 @@ test "a value is kept once, found in its forms, redacted and wiped" {
     v.remove(id);
     try std.testing.expect(v.value(id) == null);
     try std.testing.expectEqual(@as(usize, 0), v.count());
+}
+
+test "a value inside a longer one is never left in part" {
+    var v = try Vault.init(std.testing.allocator);
+    defer v.deinit();
+    // The shorter value is kept first, so it is found first.
+    try v.put(@fromBackingInt(1), "abc");
+    try v.put(@fromBackingInt(2), "abcdef");
+    const r = try v.redact(std.testing.allocator, "x abcdef y abc z");
+    defer std.testing.allocator.free(r);
+    try std.testing.expectEqualStrings("x silo-secret-2 y silo-secret-1 z", r);
+}
+
+test "every form looked for is found and redacted whole, and a value is wiped when removed" {
+    const gpa = std.testing.allocator;
+    var v = try Vault.init(gpa);
+    defer v.deinit();
+    const id: api.SecretId = @fromBackingInt(7);
+    try v.put(id, "pa\nss\"wd");
+    // As it is; as JSON writes it, inside a request body; in base64, as in `Authorization: Basic`.
+    for ([_][]const u8{
+        "raw pa\nss\"wd end",
+        "{\"body\":\"pa\\nss\\\"wd\"}",
+        "Authorization: Basic cGEKc3Mid2Q=",
+    }) |text| {
+        try std.testing.expect(v.appearsIn(text));
+        const r = try v.redact(gpa, text);
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.indexOf(u8, r, "silo-secret-7") != null);
+        try std.testing.expect(!v.appearsIn(r));
+    }
+    // The base64 of a value cased otherwise is another text.
+    try std.testing.expect(!v.appearsIn("cGEKc3MiD2Q="));
+
+    // Removed: every byte it was kept in is zero, and it is found nowhere.
+    const e = v.find(id).?;
+    v.remove(id);
+    try std.testing.expect(std.mem.allEqual(u8, &e.bytes, 0));
+    try std.testing.expectEqual(@as(u16, 0), e.len);
+    try std.testing.expect(!v.appearsIn("raw pa\nss\"wd end"));
+    // Kept again after its removal: the new value.
+    try v.put(id, "second");
+    try std.testing.expectEqualStrings("second", v.value(id).?);
+}
+
+test "an empty value is never looked for, and the longest value is found in every form" {
+    const gpa = std.testing.allocator;
+    var v = try Vault.init(gpa);
+    defer v.deinit();
+    try v.put(@fromBackingInt(1), "");
+    try std.testing.expectEqualStrings("", v.value(@fromBackingInt(1)).?);
+    try std.testing.expect(!v.appearsIn("anything at all"));
+    const same = try v.redact(gpa, "anything at all");
+    defer gpa.free(same);
+    try std.testing.expectEqualStrings("anything at all", same);
+
+    // The longest value, of bytes JSON writes six for each: its JSON form fills its buffer.
+    const long: [api.SecretValue.capacity]u8 = @splat(0x01);
+    try v.put(@fromBackingInt(2), &long);
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    try std.json.Stringify.encodeJsonStringChars(&long, .{}, &aw.writer);
+    try std.testing.expectEqual(long.len * 6, aw.written().len);
+    try std.testing.expect(v.appearsIn(aw.written()));
+    const r = try v.redact(gpa, aw.written());
+    defer gpa.free(r);
+    try std.testing.expectEqualStrings("silo-secret-2", r);
+
+    const too_long: [api.SecretValue.capacity + 1]u8 = @splat('a');
+    try std.testing.expectError(error.TooLong, v.put(@fromBackingInt(3), &too_long));
+    try std.testing.expect(!v.has(@fromBackingInt(3)));
+}
+
+test "a full vault refuses one more value, and a removed one makes room" {
+    var v = try Vault.init(std.testing.allocator);
+    defer v.deinit();
+    for (0..limits.secrets) |i| try v.put(@fromBackingInt(i + 1), "v");
+    try std.testing.expectError(error.Full, v.put(@fromBackingInt(limits.secrets + 1), "v"));
+    // One kept already is no new value.
+    try v.put(@fromBackingInt(1), "other");
+    try std.testing.expectEqualStrings("v", v.value(@fromBackingInt(1)).?);
+    v.remove(@fromBackingInt(5));
+    try v.put(@fromBackingInt(limits.secrets + 1), "v");
+    try std.testing.expectEqual(@as(usize, limits.secrets), v.count());
+}
+
+test "two values in one text, one in the other's forms, are both redacted" {
+    const gpa = std.testing.allocator;
+    var v = try Vault.init(gpa);
+    defer v.deinit();
+    try v.put(@fromBackingInt(1), "token");
+    try v.put(@fromBackingInt(2), "dG9rZW4");
+    // The base64 of the first starts with the second.
+    const r = try v.redact(gpa, "a token b dG9rZW4= c dG9rZW4 d");
+    defer gpa.free(r);
+    try std.testing.expectEqualStrings("a silo-secret-1 b silo-secret-1 c silo-secret-2 d", r);
 }
