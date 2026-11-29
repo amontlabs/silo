@@ -1,0 +1,17 @@
+arm marks: per workload run, median over 9 runs (segments by label; a mark's facts can fall in the next run)
+  all segments: 3068778 lines, 564.2 MB raw
+workload       lines   raw MB  zstd-3 KB zstd-19 KB | folded:   lines   raw KB zstd-3 KB zstd-19 KB   ops
+build         159879    24.72       3021       1871 |          159879    24718    3020.6     1871.4   change=50080 create=55173 delete=59701 rename=55 write=4
+npmci         100532    17.88       2211       1580 |            5831      953     119.0       91.0   change=701 create=32029 delete=67803 unowned=1 write=2
+docker        138950    30.12       3197       2243 |           14939     3516     365.4      255.6   change=65543 create=74037 delete=32 rename=18 write=5
+smallfiles    176883    35.59       3818       2571 |          171778    28309    3304.0     2032.7   change=65183 create=99081 delete=56104 gap=1 rename=56
+
+arm tap: per workload run, median over 9 runs (segments by label; a mark's facts can fall in the next run)
+  all segments: 3427599 lines, 598.7 MB raw
+workload       lines   raw MB  zstd-3 KB zstd-19 KB | folded:   lines   raw KB zstd-3 KB zstd-19 KB   ops
+build           3298     0.50         60         46 |            3298      505      60.4       46.1   change=698 create=1299 delete=1299 write=2
+checkout        3848     0.58         78         61 |            3848      579      77.8       61.4   change=1 create=1923 delete=1923 write=1
+npmci         194306    37.36       4314       3028 |              13        2       0.4        0.4   change=62540 create=65882 delete=65881 write=3
+docker         27636     5.77        610        379 |           27636     5766     609.7      379.0   change=2645 create=12408 delete=12408 rename=56 unowned=1 write=74
+smallfiles    150376    22.00       2791       1693 |          150376    21997    2791.0     1692.5   change=49955 create=50209 delete=50209 write=2
+

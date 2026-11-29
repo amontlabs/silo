@@ -1,0 +1,22 @@
+== tap, boot 7 s
+clock: guest - host = -155.1 ms, ssh round trip 6.9 ms
+create               n=10 first fact: median 5.761 s  min 5.293  max 6.157
+unlink               n=10 first fact: median 5.759 s  min 2.478  max 6.352
+rename               n=10 first fact: median 5.925 s  min 5.349  max 6.446
+create+fsync         n=10 first fact: median 0.012 s  min 0.011  max 0.015
+git commit           n=10 first fact: median 5.384 s  min 1.091  max 6.374
+overwrite, no sync   n=3 first fact: median 5.498 s  min 5.116  max 5.552 | write fact: median 35.181 s  max 35.591
+overwrite + sync     n=3 first fact: median 0.010 s  min 0.010  max 0.030
+mmap, no msync       n=1 first fact: median 6.192 s  min 6.192  max 6.192 | write fact: median 31.249 s  max 31.249
+mmap + msync         n=1 first fact: median 3.531 s  min 3.531  max 3.531 | write fact: median 3.531 s  max 3.531
+== marks, boot 6 s
+clock: guest - host = 162.8 ms, ssh round trip 6.1 ms
+create               n=10 first fact: median 8.892 s  min 6.456  max 10.637
+unlink               n=10 first fact: median 8.979 s  min 7.758  max 11.023
+rename               n=10 first fact: median 8.234 s  min 6.058  max 10.987
+create+fsync         n=10 first fact: median 3.055 s  min 0.279  max 5.000
+git commit           n=10 first fact: median 8.070 s  min 5.436  max 9.899
+overwrite, no sync   n=3 first fact: median 6.132 s  min 3.782  max 9.149 | write fact: median 33.780 s  max 34.150
+overwrite + sync     n=3 first fact: median 2.073 s  min 1.573  max 3.465
+mmap, no msync       n=1 first fact: median 7.950 s  min 7.950  max 7.950 | write fact: median 32.952 s  max 32.952
+mmap + msync         n=1 first fact: median 2.380 s  min 2.380  max 2.380 | write fact: median 2.380 s  max 2.380

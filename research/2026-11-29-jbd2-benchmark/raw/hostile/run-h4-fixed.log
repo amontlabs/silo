@@ -1,0 +1,6 @@
+== h4 junk in the journal area
+boot 6 s
+  b: reference   232693 paths, shadow   232693, differing lines 0
+facts 86 in 5 commits {"change": 10, "create": 62, "delete": 3, "link": 1, "rename": 6, "write": 4}
+folded 232693 paths, reference 232693: 0 missing, 0 extra, 0 fold problems
+  gaps: 0

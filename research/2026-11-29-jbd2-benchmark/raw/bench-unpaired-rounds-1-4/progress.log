@@ -1,0 +1,742 @@
+r1 marks build       7.625 s load 3.9 cpu 51.9 s
+r1 marks checkout    0.975 s load 4.8 cpu 1.0 s
+r1 marks npmci       5.763 s load 4.8 cpu 14.3 s
+r1 marks docker      3.669 s load 4.8 cpu 5.7 s
+r1 marks smallfiles  0.617 s load 4.6 cpu 1.6 s
+r1 marks build       7.549 s load 4.6 cpu 52.6 s
+r1 marks checkout    0.830 s load 5.2 cpu 0.9 s
+r1 marks npmci       5.711 s load 5.2 cpu 14.4 s
+r1 marks docker      3.560 s load 5.5 cpu 5.4 s
+r1 marks smallfiles  0.622 s load 5.4 cpu 1.3 s
+r1 marks build       7.589 s load 5.4 cpu 53.4 s
+r1 marks checkout    0.852 s load 5.5 cpu 0.9 s
+r1 marks npmci       5.696 s load 5.5 cpu 13.8 s
+r1 marks docker      3.588 s load 5.4 cpu 5.8 s
+r1 marks smallfiles  0.641 s load 5.2 cpu 1.3 s
+r1 tap   build       8.335 s load 4.6 cpu 56.6 s
+r1 tap   checkout    0.972 s load 5.2 cpu 1.0 s
+r1 tap   npmci       5.869 s load 5.1 cpu 14.3 s
+r1 tap   docker      3.797 s load 5.1 cpu 6.0 s
+r1 tap   smallfiles  0.621 s load 4.9 cpu 1.5 s
+r1 tap   build       7.495 s load 4.9 cpu 51.5 s
+r1 tap   checkout    0.877 s load 5.2 cpu 0.9 s
+r1 tap   npmci       5.549 s load 5.1 cpu 13.7 s
+r1 tap   docker      3.588 s load 5.2 cpu 5.5 s
+r1 tap   smallfiles  0.618 s load 5.2 cpu 1.5 s
+r1 tap   build       7.511 s load 5.2 cpu 51.6 s
+r1 tap   checkout    0.868 s load 5.4 cpu 0.9 s
+r1 tap   npmci       5.830 s load 5.4 cpu 14.5 s
+r1 tap   docker      3.598 s load 5.4 cpu 5.5 s
+r1 tap   smallfiles  0.646 s load 5.2 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+    s0, s1 = json.loads(sys.argv[9] or "{}"), json.loads(sys.argv[10] or "{}")
+             ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/__init__.py", line 346, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 363, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 77 (char 76)
+r1 tap   smallfiles  0.646 s load 5.2 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+    s0, s1 = json.loads(sys.argv[9] or "{}"), json.loads(sys.argv[10] or "{}")
+             ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/__init__.py", line 346, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 363, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 79 (char 78)
+r1 tap   smallfiles  0.646 s load 5.2 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+    s0, s1 = json.loads(sys.argv[9] or "{}"), json.loads(sys.argv[10] or "{}")
+             ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/__init__.py", line 346, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 363, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 79 (char 78)
+r1 tap   smallfiles  0.646 s load 5.2 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+    s0, s1 = json.loads(sys.argv[9] or "{}"), json.loads(sys.argv[10] or "{}")
+             ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/__init__.py", line 346, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 363, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 79 (char 78)
+r1 tap   smallfiles  0.646 s load 5.2 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+    s0, s1 = json.loads(sys.argv[9] or "{}"), json.loads(sys.argv[10] or "{}")
+             ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/__init__.py", line 346, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 363, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 79 (char 78)
+r1 tap   smallfiles  0.646 s load 5.2 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+    s0, s1 = json.loads(sys.argv[9] or "{}"), json.loads(sys.argv[10] or "{}")
+             ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/__init__.py", line 346, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 363, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 79 (char 78)
+r1 tap   smallfiles  0.646 s load 5.2 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+    s0, s1 = json.loads(sys.argv[9] or "{}"), json.loads(sys.argv[10] or "{}")
+             ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/__init__.py", line 346, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 363, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 80 (char 79)
+r1 tap   smallfiles  0.646 s load 5.2 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+    s0, s1 = json.loads(sys.argv[9] or "{}"), json.loads(sys.argv[10] or "{}")
+             ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/__init__.py", line 346, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 363, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 80 (char 79)
+r1 tap   smallfiles  0.646 s load 5.2 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+    s0, s1 = json.loads(sys.argv[9] or "{}"), json.loads(sys.argv[10] or "{}")
+             ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/__init__.py", line 346, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 363, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 80 (char 79)
+r1 tap   smallfiles  0.646 s load 5.2 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+    s0, s1 = json.loads(sys.argv[9] or "{}"), json.loads(sys.argv[10] or "{}")
+             ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/__init__.py", line 346, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 363, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 80 (char 79)
+r1 tap   smallfiles  0.646 s load 5.2 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+    s0, s1 = json.loads(sys.argv[9] or "{}"), json.loads(sys.argv[10] or "{}")
+             ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/__init__.py", line 346, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 363, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 80 (char 79)
+r1 tap   smallfiles  0.646 s load 5.2 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+    s0, s1 = json.loads(sys.argv[9] or "{}"), json.loads(sys.argv[10] or "{}")
+             ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/__init__.py", line 346, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 363, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 80 (char 79)
+r1 tap   smallfiles  0.646 s load 5.2 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+    s0, s1 = json.loads(sys.argv[9] or "{}"), json.loads(sys.argv[10] or "{}")
+             ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/__init__.py", line 346, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 363, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 80 (char 79)
+r1 tap   smallfiles  0.646 s load 5.2 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+    s0, s1 = json.loads(sys.argv[9] or "{}"), json.loads(sys.argv[10] or "{}")
+             ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/__init__.py", line 346, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 363, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 81 (char 80)
+r1 tap   smallfiles  0.646 s load 5.2 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+    s0, s1 = json.loads(sys.argv[9] or "{}"), json.loads(sys.argv[10] or "{}")
+             ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/__init__.py", line 346, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 363, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 81 (char 80)
+r1 tap   smallfiles  0.646 s load 5.2 cpu 1.5 s
+r2 tap   build       7.666 s load 5.7 cpu 52.1 s
+r2 tap   checkout    0.939 s load 5.9 cpu 1.0 s
+r2 tap   npmci       5.873 s load 5.5 cpu 14.5 s
+r2 tap   docker      3.761 s load 5.6 cpu 5.9 s
+r2 tap   smallfiles  0.638 s load 5.5 cpu 1.5 s
+r2 tap   build       7.618 s load 5.5 cpu 52.3 s
+r2 tap   checkout    0.855 s load 6.3 cpu 0.9 s
+r2 tap   npmci       5.679 s load 5.9 cpu 14.0 s
+r2 tap   docker      3.613 s load 5.9 cpu 5.5 s
+r2 tap   smallfiles  0.661 s load 5.9 cpu 1.6 s
+r2 tap   build       7.599 s load 6.2 cpu 52.4 s
+r2 tap   checkout    0.766 s load 6.4 cpu 0.8 s
+r2 tap   npmci       5.768 s load 6.4 cpu 14.2 s
+r2 tap   docker      3.624 s load 6.3 cpu 5.5 s
+r2 tap   smallfiles  0.633 s load 6.3 cpu 1.6 s
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+    s0, s1 = json.loads(sys.argv[9] or "{}"), json.loads(sys.argv[10] or "{}")
+             ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/__init__.py", line 346, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 363, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 77 (char 76)
+r2 tap   smallfiles  0.633 s load 6.3 cpu 1.6 s
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+    s0, s1 = json.loads(sys.argv[9] or "{}"), json.loads(sys.argv[10] or "{}")
+             ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/__init__.py", line 346, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 363, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 79 (char 78)
+r2 tap   smallfiles  0.633 s load 6.3 cpu 1.6 s
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+    s0, s1 = json.loads(sys.argv[9] or "{}"), json.loads(sys.argv[10] or "{}")
+             ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/__init__.py", line 346, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 363, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 79 (char 78)
+r2 tap   smallfiles  0.633 s load 6.3 cpu 1.6 s
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+    s0, s1 = json.loads(sys.argv[9] or "{}"), json.loads(sys.argv[10] or "{}")
+             ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/__init__.py", line 346, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 363, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 79 (char 78)
+r2 tap   smallfiles  0.633 s load 6.3 cpu 1.6 s
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+    s0, s1 = json.loads(sys.argv[9] or "{}"), json.loads(sys.argv[10] or "{}")
+             ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/__init__.py", line 346, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 363, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 79 (char 78)
+r2 tap   smallfiles  0.633 s load 6.3 cpu 1.6 s
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+    s0, s1 = json.loads(sys.argv[9] or "{}"), json.loads(sys.argv[10] or "{}")
+             ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/__init__.py", line 346, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 363, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 79 (char 78)
+r2 tap   smallfiles  0.633 s load 6.3 cpu 1.6 s
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+    s0, s1 = json.loads(sys.argv[9] or "{}"), json.loads(sys.argv[10] or "{}")
+             ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/__init__.py", line 346, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 363, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 80 (char 79)
+r2 tap   smallfiles  0.633 s load 6.3 cpu 1.6 s
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+    s0, s1 = json.loads(sys.argv[9] or "{}"), json.loads(sys.argv[10] or "{}")
+             ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/__init__.py", line 346, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 363, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 80 (char 79)
+r2 tap   smallfiles  0.633 s load 6.3 cpu 1.6 s
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+    s0, s1 = json.loads(sys.argv[9] or "{}"), json.loads(sys.argv[10] or "{}")
+             ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/__init__.py", line 346, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 363, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 80 (char 79)
+r2 tap   smallfiles  0.633 s load 6.3 cpu 1.6 s
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+    s0, s1 = json.loads(sys.argv[9] or "{}"), json.loads(sys.argv[10] or "{}")
+             ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/__init__.py", line 346, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 363, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 80 (char 79)
+r2 tap   smallfiles  0.633 s load 6.3 cpu 1.6 s
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+    s0, s1 = json.loads(sys.argv[9] or "{}"), json.loads(sys.argv[10] or "{}")
+             ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/__init__.py", line 346, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 363, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 80 (char 79)
+r2 tap   smallfiles  0.633 s load 6.3 cpu 1.6 s
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+    s0, s1 = json.loads(sys.argv[9] or "{}"), json.loads(sys.argv[10] or "{}")
+             ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/__init__.py", line 346, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 363, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 80 (char 79)
+r2 tap   smallfiles  0.633 s load 6.3 cpu 1.6 s
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+    s0, s1 = json.loads(sys.argv[9] or "{}"), json.loads(sys.argv[10] or "{}")
+             ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/__init__.py", line 346, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 363, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 80 (char 79)
+r2 tap   smallfiles  0.633 s load 6.3 cpu 1.6 s
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+    s0, s1 = json.loads(sys.argv[9] or "{}"), json.loads(sys.argv[10] or "{}")
+             ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/__init__.py", line 346, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 363, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 81 (char 80)
+r2 tap   smallfiles  0.633 s load 6.3 cpu 1.6 s
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+    s0, s1 = json.loads(sys.argv[9] or "{}"), json.loads(sys.argv[10] or "{}")
+             ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/__init__.py", line 346, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 363, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 81 (char 80)
+r2 tap   smallfiles  0.633 s load 6.3 cpu 1.6 s
+r2 marks build       7.541 s load 4.6 cpu 51.1 s
+r2 marks checkout    0.976 s load 4.9 cpu 1.0 s
+r2 marks npmci       5.645 s load 4.9 cpu 13.9 s
+r2 marks docker      3.708 s load 4.8 cpu 5.7 s
+r2 marks smallfiles  0.620 s load 4.8 cpu 1.3 s
+r2 marks build       7.479 s load 4.8 cpu 51.7 s
+r2 marks checkout    0.808 s load 4.8 cpu 0.9 s
+r2 marks npmci       5.517 s load 4.8 cpu 13.5 s
+r2 marks docker      3.490 s load 4.7 cpu 5.6 s
+r2 marks smallfiles  0.635 s load 4.7 cpu 1.2 s
+r2 marks build       7.503 s load 4.7 cpu 52.5 s
+r2 marks checkout    0.843 s load 5.4 cpu 0.9 s
+r2 marks npmci       5.637 s load 5.4 cpu 13.6 s
+r2 marks docker      3.494 s load 5.3 cpu 5.6 s
+r2 marks smallfiles  0.646 s load 5.3 cpu 1.3 s
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+    s0, s1 = json.loads(sys.argv[9] or "{}"), json.loads(sys.argv[10] or "{}")
+             ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/__init__.py", line 346, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 363, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 77 (char 76)
+r2 marks smallfiles  0.646 s load 5.3 cpu 1.3 s
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+    s0, s1 = json.loads(sys.argv[9] or "{}"), json.loads(sys.argv[10] or "{}")
+             ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/__init__.py", line 346, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 363, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 79 (char 78)
+r2 marks smallfiles  0.646 s load 5.3 cpu 1.3 s
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+    s0, s1 = json.loads(sys.argv[9] or "{}"), json.loads(sys.argv[10] or "{}")
+             ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/__init__.py", line 346, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 363, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 79 (char 78)
+r2 marks smallfiles  0.646 s load 5.3 cpu 1.3 s
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+    s0, s1 = json.loads(sys.argv[9] or "{}"), json.loads(sys.argv[10] or "{}")
+             ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/__init__.py", line 346, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 363, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 79 (char 78)
+r2 marks smallfiles  0.646 s load 5.3 cpu 1.3 s
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+    s0, s1 = json.loads(sys.argv[9] or "{}"), json.loads(sys.argv[10] or "{}")
+             ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/__init__.py", line 346, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 363, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 79 (char 78)
+r2 marks smallfiles  0.646 s load 5.3 cpu 1.3 s
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+    s0, s1 = json.loads(sys.argv[9] or "{}"), json.loads(sys.argv[10] or "{}")
+             ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/__init__.py", line 346, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 363, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 79 (char 78)
+r2 marks smallfiles  0.646 s load 5.3 cpu 1.3 s
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+    s0, s1 = json.loads(sys.argv[9] or "{}"), json.loads(sys.argv[10] or "{}")
+             ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/__init__.py", line 346, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 363, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 80 (char 79)
+r2 marks smallfiles  0.646 s load 5.3 cpu 1.3 s
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+    s0, s1 = json.loads(sys.argv[9] or "{}"), json.loads(sys.argv[10] or "{}")
+             ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/__init__.py", line 346, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 363, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 80 (char 79)
+r2 marks smallfiles  0.646 s load 5.3 cpu 1.3 s
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+    s0, s1 = json.loads(sys.argv[9] or "{}"), json.loads(sys.argv[10] or "{}")
+             ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/__init__.py", line 346, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 363, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 80 (char 79)
+r2 marks smallfiles  0.646 s load 5.3 cpu 1.3 s
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+    s0, s1 = json.loads(sys.argv[9] or "{}"), json.loads(sys.argv[10] or "{}")
+             ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/__init__.py", line 346, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 363, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 80 (char 79)
+r2 marks smallfiles  0.646 s load 5.3 cpu 1.3 s
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+    s0, s1 = json.loads(sys.argv[9] or "{}"), json.loads(sys.argv[10] or "{}")
+             ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/__init__.py", line 346, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 363, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 80 (char 79)
+r2 marks smallfiles  0.646 s load 5.3 cpu 1.3 s
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+    s0, s1 = json.loads(sys.argv[9] or "{}"), json.loads(sys.argv[10] or "{}")
+             ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/__init__.py", line 346, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 363, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 80 (char 79)
+r2 marks smallfiles  0.646 s load 5.3 cpu 1.3 s
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+    s0, s1 = json.loads(sys.argv[9] or "{}"), json.loads(sys.argv[10] or "{}")
+             ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/__init__.py", line 346, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 363, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 80 (char 79)
+r2 marks smallfiles  0.646 s load 5.3 cpu 1.3 s
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+    s0, s1 = json.loads(sys.argv[9] or "{}"), json.loads(sys.argv[10] or "{}")
+             ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/__init__.py", line 346, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 363, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 81 (char 80)
+r2 marks smallfiles  0.646 s load 5.3 cpu 1.3 s
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+    s0, s1 = json.loads(sys.argv[9] or "{}"), json.loads(sys.argv[10] or "{}")
+             ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/__init__.py", line 346, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 363, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 81 (char 80)
+r2 marks smallfiles  0.646 s load 5.3 cpu 1.3 s
+r3 marks build       7.612 s load 4.3 cpu 51.7 s
+r3 marks checkout    1.012 s load 4.6 cpu 1.0 s
+r3 marks npmci       5.730 s load 4.6 cpu 14.1 s
+r3 marks docker      3.732 s load 4.6 cpu 5.8 s
+r3 marks smallfiles  0.612 s load 4.6 cpu 1.6 s
+r3 marks build       7.502 s load 4.7 cpu 52.4 s
+r3 marks checkout    0.826 s load 5.2 cpu 0.9 s
+r3 marks npmci       5.649 s load 5.2 cpu 14.7 s
+r3 marks docker      3.601 s load 5.0 cpu 5.4 s
+r3 marks smallfiles  0.632 s load 4.7 cpu 1.3 s
+r3 marks build       7.590 s load 4.7 cpu 53.1 s
+r3 marks checkout    0.863 s load 6.2 cpu 0.9 s
+r3 marks npmci       5.538 s load 6.2 cpu 13.5 s
+r3 marks docker      3.550 s load 6.3 cpu 5.7 s
+r3 marks smallfiles  0.641 s load 6.0 cpu 1.3 s
+r3 tap   build       7.623 s load 5.0 cpu 51.9 s
+r3 tap   checkout    0.911 s load 5.9 cpu 1.0 s
+r3 tap   npmci       5.851 s load 5.7 cpu 14.3 s
+r3 tap   docker      3.845 s load 5.5 cpu 5.9 s
+r3 tap   smallfiles  0.631 s load 5.2 cpu 1.5 s
+r3 tap   build       7.624 s load 5.2 cpu 52.0 s
+r3 tap   checkout    0.859 s load 5.6 cpu 0.9 s
+r3 tap   npmci       5.558 s load 5.3 cpu 13.8 s
+r3 tap   docker      3.551 s load 5.4 cpu 5.5 s
+r3 tap   smallfiles  0.661 s load 5.3 cpu 1.5 s
+r3 tap   build       7.508 s load 5.3 cpu 51.7 s
+r3 tap   checkout    0.843 s load 5.6 cpu 0.9 s
+r3 tap   npmci       5.553 s load 5.4 cpu 13.8 s
+r3 tap   docker      3.564 s load 5.4 cpu 5.4 s
+r3 tap   smallfiles  0.657 s load 5.4 cpu 1.6 s
+r4 marks build       7.595 s load 5.3 cpu 51.4 s
+r4 marks checkout    0.963 s load 6.8 cpu 1.0 s
+r4 marks npmci       5.600 s load 6.8 cpu 13.8 s
+r4 marks docker      3.667 s load 7.0 cpu 5.6 s
+r4 marks smallfiles  0.653 s load 6.8 cpu 1.3 s
+r4 marks build       7.367 s load 6.8 cpu 51.3 s
+r4 marks checkout    0.797 s load 7.3 cpu 0.8 s
+r4 marks npmci       5.446 s load 7.3 cpu 13.3 s
+r4 marks docker      3.523 s load 6.8 cpu 5.6 s
+r4 marks smallfiles  0.619 s load 6.7 cpu 1.2 s
+r4 marks build       7.416 s load 6.7 cpu 52.1 s
+r4 marks checkout    0.839 s load 7.2 cpu 0.9 s
+r4 marks npmci       5.373 s load 6.9 cpu 13.3 s
+r4 marks docker      3.563 s load 6.8 cpu 5.6 s
+r4 marks smallfiles  0.643 s load 6.6 cpu 1.3 s
+r4 tap   build       7.513 s load 5.7 cpu 51.1 s
+r4 tap   checkout    0.968 s load 6.2 cpu 1.0 s
+r4 tap   npmci       5.574 s load 6.2 cpu 13.8 s
+r4 tap   docker      3.648 s load 6.1 cpu 5.7 s
+r4 tap   smallfiles  0.628 s load 5.9 cpu 1.5 s
+r4 tap   build       7.501 s load 5.9 cpu 51.2 s
+r4 tap   checkout    0.822 s load 6.0 cpu 0.9 s

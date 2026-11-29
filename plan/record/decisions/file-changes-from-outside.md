@@ -47,6 +47,52 @@ filesystems, compare-only temporary disk marks and live `jbd2` journal tapping:
   Linux kernel report ring (`processes-from-inside-linux`) to cover in-memory and short-lived files
   as reports.
 
+## Apple Silicon benchmark: live jbd2 tap vs. compare-only marks (29 November 2026)
+
+An agent's part, 29 November 2026, from
+[`research/2026-11-29-jbd2-benchmark/`](../../../research/2026-11-29-jbd2-benchmark/README.md).
+Measured on polarzero's M4 Max (macOS 26.5, load average 5.5 to 11.3) in a real Ubuntu 26.04 arm64
+VM (8 vCPUs, 8 GiB, ext4 with 64 MiB `jbd2` journal, mounted `discard,commit=5`) booted through
+patched `libkrun` on Apple's Hypervisor framework, 8 interleaved rounds × 3 reps (24 runs per cell)
+across Git build (`-j8`), Git checkout, `npm ci` (62k files), Docker build, and 50,000 small files.
+
+- **Verdict: ship the live `jbd2` commit tap directly in MVP.**
+  - **Wall-time overhead (paired by round):** tap −0.0% combined (95% CI [−1.6%, +0.7%]); highest
+    upper bound on any workload +4.6% (the 0.67 s 50k-file burst), within the 5% target.
+  - **Host cost and reliability:** tap observer used 2.53 s CPU per ~4 min boot (~1% of one core),
+    copied 378 MiB of journal writes with 0 MiB read back from disk, and had **0 gaps and 0 ring
+    drops** over 8 boots (peaking at 5,384 / 16,384 slots). Compare-only marks used 4.13 s CPU,
+    read back 341 MiB, and hit 5 gaps in 4 boots.
+  - **Hook cost per 4 KiB write:** 46 ns for data writes; 218 ns (152 ns + 66 ns copy) for journal
+    writes.
+  - **Delay (operation → fact):** 5.8 s median (range 2.5–6.4 s) for create/delete/rename at
+    `commit=5`; 10–30 ms after `fsync`/`sync`; 31–35 s for buffered or `mmap` in-place overwrites
+    (Linux's 30 s dirty writeback default).
+  - **Exactness and hostile cases:** 0 differences at all 4 checkpoints vs. independent
+    `ckptread.py` walk; all 17 edge cases passed (including exact renames by `(inode, generation)`
+    and raw `dd` to a free block). `remount,commit=3600` raised a clean `commits-stalled` gap and
+    recovered on `sync`; a forced 64-slot ring overflow rebuilt exact state in 617 ms.
+- **Final `libkrun` hook API (to upstream with 0002):** `before_write(user, kind, off, len)`
+  returning `0` (proceed), `1` (proceed and hand bytes to `written`) or error, plus
+  `written(user, off, data, len)` on the same thread before replying to the guest. Passing `kind`
+  (`write`, `write-zeroes`, `discard`) is required because Ubuntu with `discard` issued ~425 GB of
+  free-space discards in one session.
+- **Three operational findings for implementation:**
+  1. **Mount with `commit=5` explicitly:** Ubuntu 26.04 defaults to `commit=30`, which stretches
+     delays sixfold. Note that `git commit` does not `fsync` refs by default, so it rides the 5 s
+     commit timer.
+  2. **Refine the unowned-block check:** Only flag a block when no nearby transaction logged that
+     block group's allocation bitmap; without that filter, normal temp files (`dockerd`,
+     `containerd`, `npm`) caused 276–828 false flags per boot, and with it false flags dropped to 0
+     while root's raw `dd` was still caught.
+  3. **Fold container layers alongside rebuildable trees:** `npm ci` dropped from 194k lines (37 MB
+     raw, 3.0 MB zstd) to 13 lines when folding `node_modules`; Docker builds emitted 27.6k lines
+     under `/var/lib/containerd` that should be folded the same way.
+- **Bugs caught during the trial:** forged commit blocks must not advance `expected_seq` unless
+  every checksum in the transaction verifies; a forged valid transaction using the journal seed is
+  caught at retained checkpoints; inode-number reuse under the same name requires generation
+  comparison; Linux 7.0 clean mounts restart at `s_head` with `s_sequence + 1`.
+
 ## The earlier choice (22 November 2026)
 
 An agent's part, 22 November 2026. An agent runs a build with 8 jobs in a computer, then unpacks

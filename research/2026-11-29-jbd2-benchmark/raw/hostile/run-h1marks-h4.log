@@ -1,0 +1,60 @@
+== h1 commit=3600, marks
+boot 6 s
+rw,relatime,discard,errors=remount-ro,commit=3600
+  at 10s: creates seen 200, stall gaps 0
+  at 20s: creates seen 200, stall gaps 0
+  at 30s: creates seen 200, stall gaps 0
+  at 45s: creates seen 200, stall gaps 1
+  at 60s: creates seen 200, stall gaps 1
+  at 75s: creates seen 200, stall gaps 1
+  after sync: creates seen 200 in 0.04 s
+  b: reference   232834 paths, shadow   232834, differing lines 0
+facts 432 in 16 commits {"change": 214, "create": 201, "gap": 1, "write": 16}
+folded 232834 paths, reference 232834: 0 missing, 0 extra, 0 fold problems
+== h2 tap with a 64-block ring
+boot 6 s
+elapsed 0.736 elapsed 5.843 
+  gaps: 20, stale: True
+  resync: rebuilt in 617 ms, 131761 reconcile facts
+  b: reference   232634 paths, shadow   232634, differing lines 0
+facts 168958 in 11 commits {"change": 4, "create": 65881, "delete": 65880, "gap": 20, "unowned": 1, "write": 37172}
+folded 232634 paths, reference 232634: 0 missing, 0 extra, 0 fold problems
+  then the cases of guest-ops.sh, with the ring kept small but no burst:
+  c: reference   232694 paths, shadow   232694, differing lines 0
+facts 75 in 2 commits {"change": 2, "create": 62, "delete": 3, "link": 1, "rename": 6, "write": 1}
+folded 232694 paths, reference 232694: 0 missing, 0 extra, 0 fold problems
+  expectations passed: 17
+== h3 marks under the burst: journal wrap, rebuild
+boot 6 s
+elapsed 0.656 elapsed 5.735 elapsed 0.658 elapsed 5.447 elapsed 0.585 elapsed 5.752 
+  gaps: 2, rebuilds: ['rebuilt in 464 ms, 1 reconcile facts', 'rebuilt in 520 ms, 29567 reconcile facts']
+  b: reference   232636 paths, shadow   232636, differing lines 0
+facts 347726 in 18 commits {"change": 112496, "create": 119134, "delete": 116090, "gap": 2, "write": 4}
+folded 235677 paths, reference 232636: 0 missing, 3041 extra, 0 fold problems
+  extra   ('<orphan 593105>/_lib', 593113, 2131258157, 'dir', -1, '775')
+  extra   ('<orphan 593113>/formatDistance.cjs', 593136, 3523916915, 'file', 0, '664')
+  extra   ('<orphan 593113>/formatDistance.d.cts', 602644, 77868272, 'file', 0, '664')
+  extra   ('<orphan 593113>/formatLong.cjs', 595118, 2140027145, 'file', 0, '664')
+  extra   ('<orphan 593113>/formatLong.d.cts', 603214, 2435661525, 'file', 0, '664')
+  extra   ('<orphan 593113>/formatRelative.cjs', 595991, 2550103574, 'file', 0, '664')
+  extra   ('<orphan 593113>/formatRelative.d.cts', 603686, 1837667229, 'file', 0, '664')
+  extra   ('<orphan 593113>/localize.cjs', 598517, 1543787608, 'file', 0, '664')
+  extra   ('<orphan 593113>/localize.d.cts', 605385, 808902992, 'file', 0, '664')
+  extra   ('<orphan 593113>/match.cjs', 599144, 1539151867, 'file', 0, '664')
+== h4 junk in the journal area
+boot 7 s
+  b: reference   232693 paths, shadow   232633, differing lines 62
+facts 14 in 6 commits {"change": 7, "gap": 2, "unowned": 1, "write": 4}
+folded 232633 paths, reference 232693: 61 missing, 1 extra, 0 fold problems
+  missing ('/home/silo/eq', 787881, 3973962547, 'dir', -1, '775')
+  missing ('/home/silo/eq/a', 787882, 3014554501, 'dir', -1, '775')
+  missing ('/home/silo/eq/a/f1-renamed', 787893, 3956415685, 'file', 7, '664')
+  missing ('/home/silo/eq/a/f10', 787902, 2752469485, 'file', 0, '664')
+  missing ('/home/silo/eq/a/f12', 787903, 1834877097, 'file', 7, '664')
+  missing ('/home/silo/eq/a/f13', 787905, 3487543191, 'file', 8, '664')
+  missing ('/home/silo/eq/a/f14', 787906, 2756157033, 'file', 8, '664')
+  missing ('/home/silo/eq/a/f15', 787907, 1912841272, 'file', 8, '664')
+  missing ('/home/silo/eq/a/f16', 787908, 2555083305, 'file', 8, '664')
+  missing ('/home/silo/eq/a/f17', 787909, 2122971721, 'file', 8, '664')
+  extra   ('/var/log/auth.log', 108007, 428933678, 'file', 30520, '640')
+  gaps: 2

@@ -1,0 +1,77 @@
+360 runs, rounds [1, 2, 3, 4, 5, 6, 7, 8]
+host load average (1 min) at the start of each run: median 7.83, min 5.48, max 11.28
+
+Wall time in seconds (all runs; nearest-rank percentiles)
+workload   arm      n   median      p95      p99      max   overhead  95% interval
+build      off     24    7.801    8.815    9.180    9.180             
+build      marks   24    7.700    8.712   10.935   10.935      -1.3%  [-8.0%, +8.0%]
+build      tap     24    7.731    8.584    8.676    8.676      -0.9%  [-7.3%, +5.0%]
+checkout   off     24    0.921    1.087    1.104    1.104             
+checkout   marks   24    0.911    1.089    1.101    1.101      -1.1%  [-9.1%, +6.0%]
+checkout   tap     24    0.909    1.059    1.081    1.081      -1.3%  [-8.9%, +8.4%]
+npmci      off     24    5.944    6.546    6.742    6.742             
+npmci      marks   24    5.925    6.511    6.514    6.514      -0.3%  [-4.5%, +6.8%]
+npmci      tap     24    5.883    6.494    6.503    6.503      -1.0%  [-5.8%, +6.0%]
+docker     off     24    3.743    4.086    4.165    4.165             
+docker     marks   24    3.754    4.087    4.113    4.113      +0.3%  [-3.3%, +3.6%]
+docker     tap     24    3.748    4.045    4.162    4.162      +0.1%  [-4.1%, +3.7%]
+smallfiles off     24    0.665    0.731    0.752    0.752             
+smallfiles marks   24    0.675    0.741    0.751    0.751      +1.4%  [-7.1%, +8.0%]
+smallfiles tap     24    0.670    0.722    0.756    0.756      +0.7%  [-7.2%, +6.2%]
+
+Paired by round: in each round the three boots ran back to back, so the load of the Mac is
+closest within a round. Per round, the median of an arm's runs over the median of off's; then
+the median of those ratios over the rounds, with a 95% interval from resampling the rounds.
+workload   arm    rounds  overhead  95% interval
+build      marks       8     -1.0%  [-1.6%, +0.1%]
+build      tap         8     -0.5%  [-1.6%, +0.2%]
+checkout   marks       8     -1.1%  [-3.6%, +3.1%]
+checkout   tap         8     -0.7%  [-1.9%, +1.6%]
+npmci      marks       8     +1.0%  [-0.7%, +1.4%]
+npmci      tap         8     +0.1%  [-0.6%, +1.4%]
+docker     marks       8     -0.4%  [-1.0%, +1.6%]
+docker     tap         8     -0.5%  [-1.6%, +1.3%]
+smallfiles marks       8     +0.2%  [-2.0%, +4.4%]
+smallfiles tap         8     -0.1%  [-1.5%, +4.6%]
+all five   marks       8     -0.6%  [-1.7%, +0.6%]
+all five   tap         8     -0.0%  [-1.6%, +0.7%]
+
+Host CPU of the computer's process during each run (user + system, seconds; median)
+workload          off     marks       tap  marks-off   tap-off
+build           53.57     53.22     52.70      -0.35     -0.87
+checkout         0.95      0.95      0.97      -0.00     +0.02
+npmci           14.18     14.62     14.49      +0.44     +0.31
+docker           5.75      5.81      5.78      +0.06     +0.03
+smallfiles       1.32      1.38      1.58      +0.07     +0.26
+
+The observer's own work during each run (medians): its thread's CPU, the hook's time on the
+block thread (before_write + written), journal blocks copied, bytes read back from the disk
+workload   arm    proc CPU ms  hook ms written ms hook calls  ns/call payload blk read MiB CoW blk  txns gaps
+build      marks        697.6     0.53       0.00       6625       80           0      7.1       0     2    0
+build      tap           12.0     0.62       0.06       5683      119         461      0.0       0     3    0
+checkout   marks          0.3     0.02       0.00        253       90           0      0.0       0     0    0
+checkout   tap            7.8     0.02       0.05        258      273         426      0.0       0     2    0
+npmci      marks        232.7     0.87       0.00      10018       87           0     40.2       0     6    0
+npmci      tap          453.0     1.06       1.80      10048      287       17700      0.0       0     5    0
+docker     marks          1.3     0.25       0.00       3460       72           0      0.0       0     0    0
+docker     tap           68.5     0.29       0.55       3471      239        3781      0.0       0    85    0
+smallfiles marks          0.3     0.13       0.00       1554       86           0      0.0       0     0    5
+smallfiles tap          305.1     0.25       0.96       2497      486        9708      0.0       0     4    0
+
+Per boot, at the end (all workloads, REPS times): observer thread CPU, hook time, gaps, rebuilds
+round 1 marks  proc CPU   4.56 s  hook  0.011 s  txns   238  gaps 2  rebuilds 2  facts   913779  unowned 1  transient 48752  ring high 0  drops 0
+round 1 tap    proc CPU   2.45 s  hook  0.022 s  txns   341  gaps 0  rebuilds 0  facts  1142978  unowned 1  transient 828  ring high 5371  drops 0
+round 2 tap    proc CPU   2.52 s  hook  0.018 s  txns   332  gaps 0  rebuilds 0  facts  1141388  unowned 0  transient 829  ring high 5374  drops 0
+round 2 marks  proc CPU   3.97 s  hook  0.005 s  txns   250  gaps 0  rebuilds 0  facts   963839  unowned 0  transient 61  ring high 0  drops 0
+round 3 marks  proc CPU   2.62 s  hook  0.009 s  txns   250  gaps 0  rebuilds 0  facts   964332  unowned 0  transient 133  ring high 0  drops 0
+round 3 tap    proc CPU   2.45 s  hook  0.018 s  txns   332  gaps 0  rebuilds 0  facts  1141477  unowned 1  transient 828  ring high 5371  drops 0
+round 4 marks  proc CPU   2.82 s  hook  0.006 s  txns   153  gaps 1  rebuilds 1  facts   739309  unowned 0  transient 3454  ring high 0  drops 0
+round 4 tap    proc CPU   2.55 s  hook  0.018 s  txns   335  gaps 0  rebuilds 0  facts  1141710  unowned 1  transient 833  ring high 5367  drops 0
+round 5 tap    proc CPU   2.46 s  hook  0.018 s  txns   335  gaps 0  rebuilds 0  facts  1141424  unowned 1  transient 828  ring high 5384  drops 0
+round 5 marks  proc CPU   5.65 s  hook  0.010 s  txns   331  gaps 1  rebuilds 1  facts  1116457  unowned 0  transient 49311  ring high 0  drops 0
+round 6 marks  proc CPU   4.26 s  hook  0.008 s  txns   334  gaps 1  rebuilds 0  facts  1040816  unowned 0  transient 314  ring high 0  drops 0
+round 6 tap    proc CPU   2.60 s  hook  0.020 s  txns   334  gaps 0  rebuilds 0  facts  1141680  unowned 1  transient 828  ring high 5359  drops 0
+round 7 marks  proc CPU   3.88 s  hook  0.006 s  txns   245  gaps 0  rebuilds 0  facts   963856  unowned 0  transient 92  ring high 0  drops 0
+round 7 tap    proc CPU   2.53 s  hook  0.021 s  txns   335  gaps 0  rebuilds 0  facts  1141321  unowned 2  transient 828  ring high 5371  drops 0
+round 8 tap    proc CPU   2.61 s  hook  0.020 s  txns   332  gaps 0  rebuilds 0  facts  1143494  unowned 1  transient 828  ring high 5369  drops 0
+round 8 marks  proc CPU   4.13 s  hook  0.008 s  txns   327  gaps 0  rebuilds 0  facts   984107  unowned 0  transient 292  ring high 0  drops 0

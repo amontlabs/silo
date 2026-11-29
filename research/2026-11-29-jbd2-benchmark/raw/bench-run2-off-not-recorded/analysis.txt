@@ -1,0 +1,18 @@
+240 runs, rounds [1, 2, 3, 4, 5, 6, 7, 8]
+host load average (1 min) at the start of each run: median 5.57, min 3.08, max 18.10
+
+Wall time in seconds (all runs; nearest-rank percentiles)
+workload   arm      n   median      p95      p99      max   overhead  95% interval
+build      marks   24    7.452    7.755    7.813    7.813             
+build      tap     24    7.550    9.645   10.206   10.206             
+checkout   marks   24    0.843    1.021    1.147    1.147             
+checkout   tap     24    0.871    1.056    1.079    1.079             
+npmci      marks   24    5.564    6.057    8.044    8.044             
+npmci      tap     24    5.683    6.564    7.090    7.090             
+docker     marks   24    3.567    3.852    3.859    3.859             
+docker     tap     24    3.604    3.926    4.284    4.284             
+smallfiles marks   24    0.623    0.665    0.676    0.676             
+smallfiles tap     24    0.629    0.752    0.792    0.792             
+
+Host CPU of the computer's process during each run (user + system, seconds; median)
+workload          off     marks       tap  marks-off   tap-off

@@ -1,0 +1,27 @@
+== h1 commit=3600, tap
+boot 6 s
+rw,relatime,discard,errors=remount-ro,commit=3600
+  at 10s: creates seen 200, stall gaps 0
+  at 20s: creates seen 200, stall gaps 0
+  at 30s: creates seen 200, stall gaps 0
+  at 45s: creates seen 200, stall gaps 1
+  at 60s: creates seen 200, stall gaps 1
+  at 75s: creates seen 200, stall gaps 1
+  after sync: creates seen 400 in 0.04 s
+  b: reference   232834 paths, shadow   232834, differing lines 0
+Traceback (most recent call last):
+  File "/Users/polarzero/.t3/worktrees/microsandbox-workspaces/t3-87681cd1-d2b571fbfe61a12e/research/2026-11-29-jbd2-benchmark/scripts/foldcheck.py", line 171, in <module>
+    main()
+    ~~~~^^
+  File "/Users/polarzero/.t3/worktrees/microsandbox-workspaces/t3-87681cd1-d2b571fbfe61a12e/research/2026-11-29-jbd2-benchmark/scripts/foldcheck.py", line 146, in main
+    S = State(load(before))
+              ~~~~^^^^^^^^
+  File "/Users/polarzero/.t3/worktrees/microsandbox-workspaces/t3-87681cd1-d2b571fbfe61a12e/research/2026-11-29-jbd2-benchmark/scripts/foldcheck.py", line 20, in load
+    for line in open(path, encoding="utf-8", errors="surrogateescape"):
+                ~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+FileNotFoundError: [Errno 2] No such file or directory: '/tmp/sjb/ck-h1-tap/a/reference.txt'
+== h1 commit=3600, marks
+boot 6 s
+rw,relatime,discard,errors=remount-ro,commit=3600
+  at 10s: creates seen 200, stall gaps 0
+  at 20s: creates seen 200, stall gaps 0

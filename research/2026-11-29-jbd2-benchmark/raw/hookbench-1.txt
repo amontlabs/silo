@@ -1,0 +1,10 @@
+one 4 KiB write, 200000 calls a case
+nothing (the loop alone)           median      0.8 ns   p99       42 ns   max     12125 ns   (200000 calls)
+libkrun: copy of the bytes (4 KiB) median     58.8 ns   p99       84 ns   max     12500 ns   (200000 calls)
+tap: data write (bitmap + queue)   median    220.5 ns   p99     5375 ns   max     46250 ns   (200000 calls)
+tap: journal write (+ payload copy) median    443.4 ns   p99     5083 ns   max     20375 ns   (200000 calls)
+  tap ring: 400192 blocks copied, 0 dropped
+marks: write, no view (bitmap)     median     44.3 ns   p99       84 ns   max      7208 ns   (200000 calls)
+marks: journal write in a view (CoW) median    616.9 ns   p99     1167 ns   max  16362584 ns   (200000 calls)
+copy-before-write (first write)    median    752.4 ns   p99     1250 ns   max   2576042 ns   (200000 calls)
+  copy-before-write: 800384 blocks copied
