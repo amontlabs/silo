@@ -16,6 +16,7 @@
     "word-revoke",
     "opinions-beside-the-record",
     "checkpoints-taken-on-their-own",
+    "checkpoint-trigger-rules",
     "computers-stopped-and-paused"
   ],
   "keeps": [

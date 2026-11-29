@@ -509,6 +509,7 @@
         "meanings-for-what-silo-does",
         "rule-that-only-alerts",
         "no-detour",
+        "checkpoint-trigger-rules",
         "alert-only-on-a-change",
         "low-memory",
         "low-disk",

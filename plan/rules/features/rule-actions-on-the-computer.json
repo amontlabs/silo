@@ -1,6 +1,6 @@
 {
   "name": "Rules that act on the computer",
-  "what": "A rule can also act on the computer itself and alert you. For example, if a fake secret that no honest task uses ever leaves, the rule denies it, stops the computer and alerts you. An alert alone decides nothing at the boundary: the other rules still allow, hold or deny the request.",
+  "what": "A rule can also act on the computer itself: take a checkpoint, pause or stop the computer, and alert you. For example, a rule can take a checkpoint whenever a request reaches a named host or a secret is used, or deny a fake secret that no honest task uses, stop the computer and alert you. An alert or a checkpoint alone decides nothing at the boundary: the other rules still allow, hold or deny the request.",
   "needs": [
     "allow-hold-or-deny",
     "rule-acts-on-the-computer",
@@ -11,6 +11,8 @@
     "kinds-of-action",
     "alert-only-on-a-change",
     "computers-stopped-and-paused",
+    "checkpoints-taken-on-their-own",
+    "checkpoint-trigger-rules",
     "no-detour"
   ],
   "keeps": [
@@ -20,6 +22,6 @@
   ],
   "suggest": {
     "verdict": "take",
-    "why": "A fact that should never happen, such as a fake secret leaving, deserves more than one denied request, and it may happen while you are away."
+    "why": "A fact such as a fake secret leaving or a request hitting a named host deserves more than one boundary decision, including taking a checkpoint or stopping the computer while you are away."
   }
 }

@@ -1,0 +1,16 @@
+{
+  "asks": "Can you set rules and precautions for when Silo takes checkpoints?",
+  "answer": "Yes, once rules and precautions ship after MVP. Taking a checkpoint is a protective action (`kinds-of-action`), so a rule on a fact or a precaution on a report or an opinion may trigger one. Silo's own automatic triggers (intervals, asks, and each turn when model traffic is read) ship as rules you can inspect and change. You can add rules and precautions of your own as data (`rules-are-data`), and each checkpoint records which rule or precaution triggered it and who authored it. When a rule triggers on a waiting request or turn reply, Silo waits only for the checkpoint moment up to its time limit, then lets the request or reply continue and records any missed checkpoint. A checkpoint action alone decides nothing at the boundary: the other rules still allow, hold or deny the request. A checkpoint triggered by a report, an opinion or an already-recorded fact runs asynchronously. At most one checkpoint runs at a time per computer. A trigger that fires while a checkpoint is under way or inside a minimum spacing is coalesced, and the record notes it, so a hostile agent cannot stall disk I/O by spamming reports or requests. Checkpoints taken by rules or precautions are thinned as automatic checkpoints (`thinning-checkpoints`), not kept forever like checkpoints taken by hand, so report or request spam cannot fill the disk. Under `no-detour`, a rule never triggers on a checkpoint a precaution took.",
+  "needs": [
+    "automatic-checkpoints",
+    "kinds-of-action",
+    "what-a-precaution-may-do",
+    "actions-a-rule-offers",
+    "synchronous-or-asynchronous",
+    "thinning-checkpoints",
+    "rules-are-data",
+    "checkpoint-at-each-turn",
+    "rule-that-only-alerts",
+    "no-detour"
+  ]
+}
