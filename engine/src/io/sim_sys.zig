@@ -3,15 +3,27 @@
 //! fault the test places on any call.
 //!
 //! What survives a crash is modelled as a disk behind a cache, in two tiers:
-//! - a file's bytes and size reach the disk when that file is flushed;
+//! - the changes made to a file, its bytes and its length, reach the disk when that file is
+//!   flushed;
 //! - a directory's entries (a file or directory made, renamed or removed in it) reach the disk
 //!   when that directory is flushed. A flushed file whose entry was never flushed is lost with
 //!   its entry.
 //!
-//! `crash` keeps only what reached the disk. `crashKeeping` also keeps the first changes that
-//! were never flushed, in the order they were made, the last of them cut short: a disk that
-//! writes in order and stops. After a crash every call fails, as calls of a process that died,
-//! until `restart`. Paths are absolute; there are no symbolic links.
+//! A flush makes durable the changes made since the flush before, never the cache as a whole: a
+//! change that a failed flush dropped (`fail_dropping`) stays in the cache only, as on Linux
+//! after an `fsync` that failed.
+//!
+//! A crash keeps what reached the disk, and of the changes that did not:
+//! - `crash`: none;
+//! - `crashKeeping` and `crashTorn`: the first ones, in the order they were made, the last of
+//!   them cut short: a disk that writes in order and stops;
+//! - `crashZeroFill`: every change to entries and lengths, and no byte written: a file a write
+//!   made longer keeps its new length, with zeros in place of the bytes past its old end;
+//! - `crashOutOfOrder`: any of them, each kept or lost on its own, a write kept perhaps cut short
+//!   or as zeros: a disk that writes in no order between two flushes.
+//!
+//! After a crash every call fails, as calls of a process that died, until `restart`. A path is
+//! absolute, or relative to the working directory the test gives; there are no symbolic links.
 
 const std = @import("std");
 const sys = @import("sys.zig");
@@ -48,6 +60,12 @@ pub const Op = enum {
 pub const Effect = enum {
     /// The call fails and changes nothing; the calls after it go on.
     fail,
+    /// A write fails after a first part of its bytes reached the cache, as a write that ran out
+    /// of space; the calls after it go on. Any other call fails as in `fail`.
+    fail_partial,
+    /// A flush fails and drops what it would have made durable: reads still see it, and no later
+    /// flush makes it durable; the calls after it go on. Any other call fails as in `fail`.
+    fail_dropping,
     /// The machine stops before the call: what was not flushed is lost.
     crash,
     /// The call is made, then the machine stops: what was not flushed is lost.
@@ -59,6 +77,10 @@ pub const Effect = enum {
     /// The machine stops before the call, keeping of what was not flushed a first part the seed
     /// picks, as `crashTorn`.
     crash_partial,
+    /// The machine stops before the call, as `crashZeroFill`.
+    crash_zero_fill,
+    /// The machine stops before the call, as `crashOutOfOrder` with the seed.
+    crash_out_of_order,
 };
 
 pub const Fault = struct {
@@ -67,8 +89,32 @@ pub const Fault = struct {
     at: u64,
     op: ?Op = null,
     effect: Effect,
-    /// For `torn`, the bytes of the write that reach the cache; picked by the seed when null.
+    /// For `torn` and `fail_partial`, the bytes of the write that reach the cache; picked by the
+    /// seed when null.
     cut: ?u64 = null,
+};
+
+/// How a test stops the machine between two calls.
+pub const Crash = enum {
+    /// As `crash`.
+    lose_all,
+    /// As `crashTorn`.
+    keep_first,
+    /// As `crashZeroFill`.
+    zero_fill,
+    /// As `crashOutOfOrder`, with the seed.
+    out_of_order,
+};
+
+/// What a crash keeps of one change that was not flushed.
+const Keep = union(enum) {
+    lost,
+    whole,
+    /// The first bytes of a write; the whole of any other change.
+    cut: u64,
+    /// The length a write gave its file and none of its bytes: zeros past the file's end on
+    /// disk. The whole of any other change.
+    zeros,
 };
 
 const root_node: u32 = 0;
@@ -147,7 +193,7 @@ pub const SimSys = struct {
     fault: ?Fault = null,
     /// Whether the fault was reached.
     struck: bool = false,
-    /// The cut of the torn write the fault struck.
+    /// The cut of the torn or partial write the fault struck.
     torn_cut: ?u64 = null,
     crashed: bool = false,
     /// Closes of a descriptor that was never open, or was closed already.
@@ -156,15 +202,20 @@ pub const SimSys = struct {
     awake_ns: u64 = 1_000_000_000,
     uid: sys.Uid = 501,
     prng: std.Random.DefaultPrng,
+    /// Where a relative path starts.
+    cwd: []const u8,
 
     pub const Options = struct {
         seed: u64 = 1,
         wall_ns: i64 = 1_764_288_000_000_000_000,
+        /// The working directory: an absolute path the test makes, that outlives the machine.
+        cwd: []const u8 = "/",
     };
 
     /// A machine with only its root directory, already on disk.
     pub fn init(gpa: Allocator, opts: Options) SimSys {
-        var s: SimSys = .{ .gpa = gpa, .wall_ns = opts.wall_ns, .prng = .init(opts.seed) };
+        std.debug.assert(opts.cwd.len > 0 and opts.cwd[0] == '/');
+        var s: SimSys = .{ .gpa = gpa, .wall_ns = opts.wall_ns, .prng = .init(opts.seed), .cwd = opts.cwd };
         s.nodes.append(gpa, .{ .kind = .directory, .mode = 0o755, .uid = s.uid, .mtime_ns = s.wall_ns }) catch oom();
         return s;
     }
@@ -196,18 +247,9 @@ pub const SimSys = struct {
     /// of the one after them when it is a write.
     pub fn crashKeeping(self: *SimSys, changes: usize, bytes: u64) void {
         const keep = @min(changes, self.pending.items.len);
-        for (self.pending.items[0..keep]) |*p| self.toDisk(p, null);
-        if (keep < self.pending.items.len and bytes > 0) self.toDisk(&self.pending.items[keep], bytes);
-        for (self.pending.items) |*p| p.deinit(self.gpa);
-        self.pending.clearRetainingCapacity();
-        for (self.nodes.items) |*n| {
-            n.data.clearRetainingCapacity();
-            n.data.appendSlice(self.gpa, n.disk.items) catch oom();
-            copyEntries(self.gpa, &n.entries, &n.disk_entries);
-            n.locked_by = null;
-        }
-        for (self.fds.values()) |*f| f.dead = true;
-        self.crashed = true;
+        for (self.pending.items[0..keep]) |*p| self.toDisk(p, .whole);
+        if (keep < self.pending.items.len and bytes > 0) self.toDisk(&self.pending.items[keep], .{ .cut = bytes });
+        self.halt();
     }
 
     /// The machine stops with a part of what was not flushed kept, the part picked by the seed.
@@ -219,6 +261,58 @@ pub const SimSys = struct {
             .truncate, .entries => 0,
         } else 0;
         self.crashKeeping(kept, bytes);
+    }
+
+    /// The machine stops after every change to entries and lengths not flushed reached the
+    /// disk, and no byte written: a file that a write made longer keeps its new length, with
+    /// zeros past its old end, as a file system that writes a file's size before its bytes.
+    pub fn crashZeroFill(self: *SimSys) void {
+        for (self.pending.items) |*p| self.toDisk(p, .zeros);
+        self.halt();
+    }
+
+    /// The machine stops after any part of what was not flushed reached the disk, in no order:
+    /// `r` picks for each change whether it is kept, and for a write kept whether whole, cut
+    /// short or as zeros. What was flushed is always kept: a flush is the only order a disk
+    /// keeps.
+    pub fn crashOutOfOrder(self: *SimSys, r: std.Random) void {
+        for (self.pending.items) |*p| {
+            const keep: Keep = switch (p.*) {
+                .write => |w| switch (r.uintLessThan(u8, 4)) {
+                    0 => .lost,
+                    1 => .whole,
+                    2 => .{ .cut = r.uintLessThan(u64, w.bytes.len + 1) },
+                    else => .zeros,
+                },
+                .truncate, .entries => if (r.boolean()) .whole else .lost,
+            };
+            self.toDisk(p, keep);
+        }
+        self.halt();
+    }
+
+    pub fn crashAs(self: *SimSys, how: Crash) void {
+        switch (how) {
+            .lose_all => self.crash(),
+            .keep_first => self.crashTorn(),
+            .zero_fill => self.crashZeroFill(),
+            .out_of_order => self.crashOutOfOrder(self.prng.random()),
+        }
+    }
+
+    /// The machine stops: reads see what is on disk, the changes not flushed are gone, every
+    /// descriptor is dead and every lock released.
+    fn halt(self: *SimSys) void {
+        for (self.pending.items) |*p| p.deinit(self.gpa);
+        self.pending.clearRetainingCapacity();
+        for (self.nodes.items) |*n| {
+            n.data.clearRetainingCapacity();
+            n.data.appendSlice(self.gpa, n.disk.items) catch oom();
+            copyEntries(self.gpa, &n.entries, &n.disk_entries);
+            n.locked_by = null;
+        }
+        for (self.fds.values()) |*f| f.dead = true;
+        self.crashed = true;
     }
 
     /// The machine starts again after a crash. Descriptors of before stay dead.
@@ -259,9 +353,10 @@ pub const SimSys = struct {
         self.wall_ns = ns;
     }
 
-    /// Makes the directories of `path`, already on disk, as a machine where they were made long
-    /// ago. Not counted, and never struck by a fault.
+    /// Makes the directories of `path`, an absolute path, already on disk, as a machine where
+    /// they were made long ago. Not counted, and never struck by a fault.
     pub fn mkdirDurable(self: *SimSys, path: []const u8) void {
+        std.debug.assert(path.len > 0 and path[0] == '/');
         var at = root_node;
         var it = std.mem.tokenizeScalar(u8, path, '/');
         while (it.next()) |name| {
@@ -270,13 +365,15 @@ pub const SimSys = struct {
                 continue;
             }
             const n = self.newNode(.directory, 0o700);
+            self.settleEntries(at, name, .lost);
             self.setEntry(&self.nodes.items[at].entries, name, n);
             self.setEntry(&self.nodes.items[at].disk_entries, name, n);
             at = n;
         }
     }
 
-    /// A file with `bytes`, already on disk. Not counted.
+    /// A file at the absolute `path` with `bytes`, already on disk, over any change to it not
+    /// flushed. Not counted.
     pub fn writeDurable(self: *SimSys, path: []const u8, bytes: []const u8) void {
         const parent = std.fs.path.dirnamePosix(path) orelse "/";
         self.mkdirDurable(parent);
@@ -284,10 +381,12 @@ pub const SimSys = struct {
         const name = std.fs.path.basenamePosix(path);
         const n = self.nodes.items[dir].entries.get(name) orelse blk: {
             const new = self.newNode(.file, 0o600);
+            self.settleEntries(dir, name, .lost);
             self.setEntry(&self.nodes.items[dir].entries, name, new);
             self.setEntry(&self.nodes.items[dir].disk_entries, name, new);
             break :blk new;
         };
+        self.settleFile(n, .lost);
         const node = &self.nodes.items[n];
         node.data.clearRetainingCapacity();
         node.data.appendSlice(self.gpa, bytes) catch oom();
@@ -317,12 +416,14 @@ pub const SimSys = struct {
         self.nodes.items[n].uid = uid;
     }
 
-    /// Removes a file or a directory and everything under it, on disk too, as a user who
-    /// deleted it would. Not counted.
+    /// Removes a file or a directory at the absolute `path` and everything under it, on disk
+    /// too and over any change to its entry not flushed, as a user who deleted it would. Not
+    /// counted.
     pub fn removeDurable(self: *SimSys, path: []const u8) void {
         const parent = std.fs.path.dirnamePosix(path) orelse "/";
         const dir = self.resolve(parent).?;
         const name = std.fs.path.basenamePosix(path);
+        self.settleEntries(dir, name, .lost);
         removeEntry(self.gpa, &self.nodes.items[dir].entries, name);
         removeEntry(self.gpa, &self.nodes.items[dir].disk_entries, name);
     }
@@ -331,7 +432,7 @@ pub const SimSys = struct {
     // Inside the machine
     // -----------------------------------------------------------------------------------------
 
-    const Plan = enum { go, refuse, crash_after, torn };
+    const Plan = enum { go, refuse, crash_after, torn, partial, drop };
 
     /// Counts a call and applies the fault that strikes it.
     fn enter(self: *SimSys, op: Op) Plan {
@@ -346,6 +447,14 @@ pub const SimSys = struct {
         self.torn_cut = f.cut;
         return switch (f.effect) {
             .fail => .refuse,
+            .fail_partial => switch (op) {
+                .write, .pwrite => .partial,
+                else => .refuse,
+            },
+            .fail_dropping => switch (op) {
+                .flush, .flush_dir => .drop,
+                else => .refuse,
+            },
             .crash => {
                 self.crash();
                 return .refuse;
@@ -356,13 +465,21 @@ pub const SimSys = struct {
                 self.crashTorn();
                 return .refuse;
             },
+            .crash_zero_fill => {
+                self.crashZeroFill();
+                return .refuse;
+            },
+            .crash_out_of_order => {
+                self.crashOutOfOrder(self.prng.random());
+                return .refuse;
+            },
         };
     }
 
     /// The end of a call struck after it was made, or before it for a call that writes nothing.
     fn after(self: *SimSys, plan: Plan) bool {
         switch (plan) {
-            .go, .refuse => return false,
+            .go, .refuse, .partial, .drop => return false,
             .crash_after => self.crash(),
             .torn => self.crashKeeping(self.pending.items.len, 0),
         }
@@ -399,29 +516,100 @@ pub const SimSys = struct {
         } }) catch oom();
     }
 
-    /// Applies one change kept from the cache to the disk: whole, or `cut` bytes of a write.
-    fn toDisk(self: *SimSys, p: *const Pending, cut: ?u64) void {
+    /// Applies what a crash or a flush keeps of one change not flushed to the disk.
+    fn toDisk(self: *SimSys, p: *const Pending, keep: Keep) void {
+        switch (keep) {
+            .lost => return,
+            .whole, .cut, .zeros => {},
+        }
         switch (p.*) {
             .write => |w| {
-                const len = if (cut) |c| @min(c, w.bytes.len) else w.bytes.len;
-                writeAt(self.gpa, &self.nodes.items[w.node].disk, w.offset, w.bytes[0..@intCast(len)]);
+                const disk = &self.nodes.items[w.node].disk;
+                switch (keep) {
+                    .lost => {},
+                    .whole => writeAt(self.gpa, disk, w.offset, w.bytes),
+                    .cut => |c| writeAt(self.gpa, disk, w.offset, w.bytes[0..@intCast(@min(c, w.bytes.len))]),
+                    .zeros => if (disk.items.len < w.offset + w.bytes.len) resize(self.gpa, disk, w.offset + w.bytes.len),
+                }
             },
             .truncate => |t| resize(self.gpa, &self.nodes.items[t.node].disk, t.len),
             .entries => |e| for ([_]?EntryChange{ e.first, e.second }) |maybe| {
-                const ch = maybe orelse continue;
-                const map = &self.nodes.items[ch.dir].disk_entries;
-                if (ch.node) |n| self.setEntry(map, ch.name, n) else removeEntry(self.gpa, map, ch.name);
+                if (maybe) |ch| self.entryToDisk(ch);
             },
         }
     }
 
+    fn entryToDisk(self: *SimSys, ch: EntryChange) void {
+        const map = &self.nodes.items[ch.dir].disk_entries;
+        if (ch.node) |n| self.setEntry(map, ch.name, n) else removeEntry(self.gpa, map, ch.name);
+    }
+
+    /// Takes the changes to the bytes and length of `node` not flushed out of the list, in the
+    /// order they were made: onto the disk with `.whole`, dropped with `.lost`.
+    fn settleFile(self: *SimSys, node: u32, keep: Keep) void {
+        var i: usize = 0;
+        while (i < self.pending.items.len) {
+            const mine = switch (self.pending.items[i]) {
+                .write => |w| w.node == node,
+                .truncate => |t| t.node == node,
+                .entries => false,
+            };
+            if (!mine) {
+                i += 1;
+                continue;
+            }
+            var p = self.pending.orderedRemove(i);
+            self.toDisk(&p, keep);
+            p.deinit(self.gpa);
+        }
+    }
+
+    /// Takes the changes to the entries of `dir` not flushed out of the list, in the order they
+    /// were made, those of the entry `only` alone when it is given: onto the disk with `.whole`,
+    /// dropped with `.lost`. The other half of a rename stays.
+    fn settleEntries(self: *SimSys, dir: u32, only: ?[]const u8, keep: Keep) void {
+        var i: usize = 0;
+        while (i < self.pending.items.len) {
+            switch (self.pending.items[i]) {
+                .write, .truncate => {},
+                .entries => |*e| {
+                    inline for (.{ "first", "second" }) |side| {
+                        if (@field(e, side)) |ch| if (ch.dir == dir and (only == null or std.mem.eql(u8, ch.name, only.?))) {
+                            switch (keep) {
+                                .lost => {},
+                                .whole, .cut, .zeros => self.entryToDisk(ch),
+                            }
+                            self.gpa.free(ch.name);
+                            @field(e, side) = null;
+                        };
+                    }
+                    if (e.first == null and e.second == null) {
+                        _ = self.pending.orderedRemove(i);
+                        continue;
+                    }
+                },
+            }
+            i += 1;
+        }
+    }
+
+    /// `path` as an absolute path: itself, or under the working directory. Null when too long.
+    fn absolute(self: *const SimSys, buf: *[sys.path_max]u8, path: []const u8) ?[]const u8 {
+        if (path.len > 0 and path[0] == '/') return path;
+        return std.fmt.bufPrint(buf, "{s}/{s}", .{ self.cwd, path }) catch |err| switch (err) {
+            error.NoSpaceLeft => null,
+        };
+    }
+
     /// The node at `path` as reads see it, or null.
     fn resolve(self: *const SimSys, path: []const u8) ?u32 {
-        std.debug.assert(path.len > 0 and path[0] == '/');
+        std.debug.assert(path.len > 0);
+        var abs_buf: [sys.path_max]u8 = undefined;
+        const abs = self.absolute(&abs_buf, path) orelse return null;
         var stack: [64]u32 = undefined;
         var depth: usize = 1;
         stack[0] = root_node;
-        var it = std.mem.tokenizeScalar(u8, path, '/');
+        var it = std.mem.tokenizeScalar(u8, abs, '/');
         while (it.next()) |name| {
             if (std.mem.eql(u8, name, ".")) continue;
             if (std.mem.eql(u8, name, "..")) {
@@ -444,7 +632,9 @@ pub const SimSys = struct {
     fn parentOf(self: *const SimSys, path: []const u8) error{ NotFound, NotDir }!Parent {
         const name = std.fs.path.basenamePosix(path);
         if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return error.NotDir;
-        const dir = self.resolve(std.fs.path.dirnamePosix(path) orelse "/") orelse return error.NotFound;
+        var abs_buf: [sys.path_max]u8 = undefined;
+        const abs = self.absolute(&abs_buf, path) orelse return error.NotFound;
+        const dir = self.resolve(std.fs.path.dirnamePosix(abs) orelse "/") orelse return error.NotFound;
         if (self.nodes.items[dir].kind != .directory) return error.NotDir;
         return .{ .dir = dir, .name = name };
     }
@@ -486,7 +676,9 @@ pub const SimSys = struct {
             if (node.kind == .directory and access.write) return error.OpenFailed;
             if (access.read and !self.allows(n, false)) return error.AccessDenied;
             if (access.write and !self.allows(n, true)) return error.AccessDenied;
-            if (access.trunc and node.data.items.len > 0) {
+            // A file empty in the cache may still hold bytes on disk, after a flush that dropped
+            // its changes: the truncation is a change of its own all the same.
+            if (access.trunc and (node.data.items.len > 0 or node.disk.items.len > 0)) {
                 node.data.clearRetainingCapacity();
                 node.mtime_ns = self.wall_ns;
                 self.pending.append(self.gpa, .{ .truncate = .{ .node = n, .len = 0 } }) catch oom();
@@ -530,6 +722,17 @@ pub const SimSys = struct {
         return error.WriteFailed;
     }
 
+    /// A write struck by `fail_partial`: a first part of it reaches the cache, then it fails.
+    fn partialWrite(self: *SimSys, fd: Fd, bytes: []const u8, at: ?u64) sys.WriteError {
+        if (bytes.len == 0) return error.WriteFailed;
+        const cut: usize = if (self.torn_cut) |c| @intCast(@min(c, bytes.len - 1)) else self.prng.random().uintLessThan(usize, bytes.len);
+        if (cut > 0) self.doWrite(fd, bytes[0..cut], at) catch |err| switch (err) {
+            // A write the descriptor refuses changes nothing.
+            error.WriteFailed => {},
+        };
+        return error.WriteFailed;
+    }
+
     fn doRead(self: *SimSys, fd: Fd, buf: []u8, at: ?u64) sys.ReadError!usize {
         const f = self.file(fd) orelse return error.ReadFailed;
         if (!f.read) return error.ReadFailed;
@@ -561,7 +764,9 @@ pub const SimSys = struct {
     }
 
     fn doMkdir(self: *SimSys, path: []const u8, exclusive: bool) sys.WriteError!void {
-        const parent = self.parentOf(path) catch return error.WriteFailed;
+        const parent = self.parentOf(path) catch |err| switch (err) {
+            error.NotFound, error.NotDir => return error.WriteFailed,
+        };
         if (self.nodes.items[parent.dir].entries.get(parent.name) != null) {
             if (exclusive) return error.WriteFailed;
             return;
@@ -572,8 +777,12 @@ pub const SimSys = struct {
     }
 
     fn doRename(self: *SimSys, from: []const u8, to: []const u8, swap: bool) sys.WriteError!sys.Placed {
-        const src = self.parentOf(from) catch return error.WriteFailed;
-        const dst = self.parentOf(to) catch return error.WriteFailed;
+        const src = self.parentOf(from) catch |err| switch (err) {
+            error.NotFound, error.NotDir => return error.WriteFailed,
+        };
+        const dst = self.parentOf(to) catch |err| switch (err) {
+            error.NotFound, error.NotDir => return error.WriteFailed,
+        };
         const moved = self.nodes.items[src.dir].entries.get(src.name) orelse return error.WriteFailed;
         const over = self.nodes.items[dst.dir].entries.get(dst.name);
         if (over) |o| {
@@ -602,9 +811,11 @@ pub const SimSys = struct {
 
     fn doRealpath(self: *const SimSys, path: []const u8, buf: *[sys.path_max]u8) sys.OpenError![]const u8 {
         _ = self.resolve(path) orelse return error.NotFound;
+        var abs_buf: [sys.path_max]u8 = undefined;
+        const abs = self.absolute(&abs_buf, path) orelse return error.NameTooLong;
         var parts: [64][]const u8 = undefined;
         var depth: usize = 0;
-        var it = std.mem.tokenizeScalar(u8, path, '/');
+        var it = std.mem.tokenizeScalar(u8, abs, '/');
         while (it.next()) |name| {
             if (std.mem.eql(u8, name, ".")) continue;
             if (std.mem.eql(u8, name, "..")) {
@@ -616,8 +827,12 @@ pub const SimSys = struct {
             depth += 1;
         }
         var w: std.Io.Writer = .fixed(buf);
-        if (depth == 0) w.writeAll("/") catch return error.NameTooLong;
-        for (parts[0..depth]) |p| w.print("/{s}", .{p}) catch return error.NameTooLong;
+        if (depth == 0) w.writeAll("/") catch |err| switch (err) {
+            error.WriteFailed => return error.NameTooLong,
+        };
+        for (parts[0..depth]) |p| w.print("/{s}", .{p}) catch |err| switch (err) {
+            error.WriteFailed => return error.NameTooLong,
+        };
         return w.buffered();
     }
 
@@ -698,8 +913,9 @@ pub const SimSys = struct {
         const self = of(ctx);
         const plan = self.enter(.write);
         switch (plan) {
-            .refuse => return error.WriteFailed,
+            .refuse, .drop => return error.WriteFailed,
             .torn => return self.tornWrite(fd, bytes, null),
+            .partial => return self.partialWrite(fd, bytes, null),
             .go, .crash_after => {},
         }
         const result = self.doWrite(fd, bytes, null);
@@ -711,8 +927,9 @@ pub const SimSys = struct {
         const self = of(ctx);
         const plan = self.enter(.pwrite);
         switch (plan) {
-            .refuse => return error.WriteFailed,
+            .refuse, .drop => return error.WriteFailed,
             .torn => return self.tornWrite(fd, bytes, offset),
+            .partial => return self.partialWrite(fd, bytes, offset),
             .go, .crash_after => {},
         }
         const result = self.doWrite(fd, bytes, offset);
@@ -741,61 +958,35 @@ pub const SimSys = struct {
     fn flush(ctx: *anyopaque, fd: Fd) sys.WriteError!void {
         const self = of(ctx);
         const plan = self.enter(.flush);
-        if (plan == .refuse) return error.WriteFailed;
+        if (plan == .refuse or plan == .partial) return error.WriteFailed;
         if (plan == .torn) {
             _ = self.after(plan);
             return error.WriteFailed;
         }
         const f = self.file(fd) orelse return error.WriteFailed;
-        const node = &self.nodes.items[f.node];
-        node.disk.clearRetainingCapacity();
-        node.disk.appendSlice(self.gpa, node.data.items) catch oom();
-        var i: usize = 0;
-        while (i < self.pending.items.len) {
-            const mine = switch (self.pending.items[i]) {
-                .write => |w| w.node == f.node,
-                .truncate => |t| t.node == f.node,
-                .entries => false,
-            };
-            if (mine) {
-                var p = self.pending.orderedRemove(i);
-                p.deinit(self.gpa);
-            } else i += 1;
+        if (plan == .drop) {
+            self.settleFile(f.node, .lost);
+            return error.WriteFailed;
         }
+        self.settleFile(f.node, .whole);
         if (self.after(plan)) return error.WriteFailed;
     }
 
     fn flushDir(ctx: *anyopaque, path: [:0]const u8) sys.WriteError!void {
         const self = of(ctx);
         const plan = self.enter(.flush_dir);
-        if (plan == .refuse) return error.WriteFailed;
+        if (plan == .refuse or plan == .partial) return error.WriteFailed;
         if (plan == .torn) {
             _ = self.after(plan);
             return error.WriteFailed;
         }
         const dir = self.resolve(path) orelse return error.WriteFailed;
-        const node = &self.nodes.items[dir];
-        if (node.kind != .directory) return error.WriteFailed;
-        copyEntries(self.gpa, &node.disk_entries, &node.entries);
-        var i: usize = 0;
-        while (i < self.pending.items.len) {
-            switch (self.pending.items[i]) {
-                .write, .truncate => {},
-                .entries => |*e| {
-                    inline for (.{ "first", "second" }) |side| {
-                        if (@field(e, side)) |ch| if (ch.dir == dir) {
-                            self.gpa.free(ch.name);
-                            @field(e, side) = null;
-                        };
-                    }
-                    if (e.first == null and e.second == null) {
-                        _ = self.pending.orderedRemove(i);
-                        continue;
-                    }
-                },
-            }
-            i += 1;
+        if (self.nodes.items[dir].kind != .directory) return error.WriteFailed;
+        if (plan == .drop) {
+            self.settleEntries(dir, null, .lost);
+            return error.WriteFailed;
         }
+        self.settleEntries(dir, null, .whole);
         if (self.after(plan)) return error.WriteFailed;
     }
 
@@ -983,7 +1174,10 @@ fn oom() noreturn {
     @panic("the simulated machine is out of memory");
 }
 
+/// Writes `bytes` at `offset`, growing the file with zeros up to it; a write of no bytes changes
+/// nothing, as `pwrite` of none.
 fn writeAt(gpa: Allocator, list: *std.ArrayList(u8), offset: u64, bytes: []const u8) void {
+    if (bytes.len == 0) return;
     const at: usize = @intCast(offset);
     if (list.items.len < at + bytes.len) resize(gpa, list, at + bytes.len);
     @memcpy(list.items[at..][0..bytes.len], bytes);
@@ -1229,4 +1423,166 @@ test "a rename across directories, a swap and a real path" {
     var buf: [sys.path_max]u8 = undefined;
     try testing.expectEqualStrings("/a/x", try s.realpath("/b/../a/./x", &buf));
     try testing.expectError(error.NotFound, s.realpath("/a/none", &buf));
+}
+
+test "a write that made a file longer leaves zeros where only its length reached the disk" {
+    var sim: SimSys = .init(testing.allocator, .{});
+    defer sim.deinit();
+    const s = sim.ops();
+    sim.writeDurable("/d/f", "abc");
+    const fd = try s.open("/d/f", .read_write_create);
+    // Within the old length: the bytes on disk stay. Past it: the new length, as zeros.
+    try s.pwriteAll(fd, "XY", 0);
+    try s.pwriteAll(fd, "defgh", 3);
+    s.close(fd);
+    // A file made and written: its entry and its length, never its bytes.
+    try writeFile(&s, "/d/new", "hello", false);
+    sim.crashZeroFill();
+    sim.restart();
+    try testing.expectEqualStrings("abc\x00\x00\x00\x00\x00", sim.contents("/d/f").?);
+    try testing.expectEqualStrings("\x00\x00\x00\x00\x00", sim.contents("/d/new").?);
+
+    // The same, as a fault before a call.
+    sim.fault = .{ .at = sim.op_calls.get(.flush) + 1, .op = .flush, .effect = .crash_zero_fill };
+    try testing.expectError(error.WriteFailed, writeFile(&s, "/d/g", "bytes", true));
+    sim.restart();
+    try testing.expectEqualStrings("\x00\x00\x00\x00\x00", sim.contents("/d/g").?);
+    try sim.expectNoLeaks();
+}
+
+test "a write that fails part way leaves its first part in the cache, and the machine goes on" {
+    var sim: SimSys = .init(testing.allocator, .{});
+    defer sim.deinit();
+    const s = sim.ops();
+    sim.writeDurable("/d/f", "");
+    {
+        const fd = try s.open("/d/f", .read_write_create);
+        defer s.close(fd);
+        sim.fault = .{ .at = sim.op_calls.get(.pwrite) + 1, .op = .pwrite, .effect = .fail_partial, .cut = 4 };
+        try testing.expectError(error.WriteFailed, s.pwriteAll(fd, "0123456789", 0));
+        try testing.expect(sim.struck and !sim.crashed);
+        try testing.expectEqualStrings("0123", sim.contents("/d/f").?);
+        // A part written is a change like any other: durable once flushed.
+        try s.flush(fd);
+    }
+    sim.crash();
+    sim.restart();
+    try testing.expectEqualStrings("0123", sim.contents("/d/f").?);
+
+    // A write at the descriptor's offset moves it by the part written.
+    const fd = try s.open("/d/f", .read_write_create);
+    defer s.close(fd);
+    sim.fault = .{ .at = sim.op_calls.get(.write) + 1, .op = .write, .effect = .fail_partial, .cut = 1 };
+    try testing.expectError(error.WriteFailed, s.writeAll(fd, "ab"));
+    try s.writeAll(fd, "Z");
+    try testing.expectEqualStrings("aZ23", sim.contents("/d/f").?);
+}
+
+/// Whether `got` is what a crash may leave of `want` written into an empty file: nothing, a
+/// first part of it, or as many zeros.
+fn isPartOf(want: []const u8, got: []const u8) bool {
+    if (std.mem.startsWith(u8, want, got)) return true;
+    return got.len == want.len and std.mem.allEqual(u8, got, 0);
+}
+
+test "a crash in no order keeps any part of what was not flushed, and all that was" {
+    var later_kept_alone = false;
+    var later_entry_kept_alone = false;
+    var cut = false;
+    var zeros = false;
+    for (1..200) |seed| {
+        var sim: SimSys = .init(testing.allocator, .{ .seed = seed });
+        defer sim.deinit();
+        const s = sim.ops();
+        sim.writeDurable("/d/a", "");
+        sim.writeDurable("/d/b", "");
+        sim.mkdirDurable("/e");
+        try writeFile(&s, "/d/kept", "durable", true);
+        try s.flushDir("/d");
+        try writeFile(&s, "/d/a", "first", false);
+        try writeFile(&s, "/d/b", "second", false);
+        try writeFile(&s, "/e/one", "", false);
+        try writeFile(&s, "/e/two", "", false);
+        sim.crashOutOfOrder(sim.prng.random());
+        sim.restart();
+        try testing.expectEqualStrings("durable", sim.contents("/d/kept").?);
+        const a = sim.contents("/d/a").?;
+        const b = sim.contents("/d/b").?;
+        try testing.expect(isPartOf("first", a));
+        try testing.expect(isPartOf("second", b));
+        later_kept_alone = later_kept_alone or (a.len == 0 and std.mem.eql(u8, b, "second"));
+        later_entry_kept_alone = later_entry_kept_alone or (!sim.exists("/e/one") and sim.exists("/e/two"));
+        cut = cut or (a.len > 0 and a.len < 5);
+        zeros = zeros or (b.len == 6 and b[0] == 0);
+    }
+    try testing.expect(later_kept_alone and later_entry_kept_alone and cut and zeros);
+}
+
+test "a flush that fails may drop what it would have made durable, and no later flush makes it" {
+    var sim: SimSys = .init(testing.allocator, .{});
+    defer sim.deinit();
+    const s = sim.ops();
+    sim.writeDurable("/d/f", "old");
+    // `fail` leaves the change waiting: the next flush makes it durable.
+    {
+        const fd = try s.open("/d/f", .write_existing);
+        defer s.close(fd);
+        try s.pwriteAll(fd, "one", 0);
+        sim.fault = .{ .at = sim.op_calls.get(.flush) + 1, .op = .flush, .effect = .fail };
+        try testing.expectError(error.WriteFailed, s.flush(fd));
+        try s.flush(fd);
+    }
+    sim.crash();
+    sim.restart();
+    try testing.expectEqualStrings("one", sim.contents("/d/f").?);
+
+    // `fail_dropping` drops it: reads still see it, the next flush succeeds, a crash takes it.
+    {
+        const fd = try s.open("/d/f", .write_existing);
+        defer s.close(fd);
+        try s.pwriteAll(fd, "two", 0);
+        sim.fault = .{ .at = sim.op_calls.get(.flush) + 1, .op = .flush, .effect = .fail_dropping };
+        try testing.expectError(error.WriteFailed, s.flush(fd));
+        try testing.expect(!sim.crashed);
+        try testing.expectEqualStrings("two", sim.contents("/d/f").?);
+        try s.flush(fd);
+    }
+    sim.crash();
+    sim.restart();
+    try testing.expectEqualStrings("one", sim.contents("/d/f").?);
+
+    // The same for a directory's entries.
+    try writeFile(&s, "/d/g", "g", true);
+    sim.fault = .{ .at = sim.op_calls.get(.flush_dir) + 1, .op = .flush_dir, .effect = .fail_dropping };
+    try testing.expectError(error.WriteFailed, s.flushDir("/d"));
+    try testing.expect(sim.exists("/d/g"));
+    try s.flushDir("/d");
+    sim.crash();
+    sim.restart();
+    try testing.expect(!sim.exists("/d/g"));
+    try sim.expectNoLeaks();
+}
+
+test "a relative path starts at the working directory" {
+    var sim: SimSys = .init(testing.allocator, .{ .cwd = "/work" });
+    defer sim.deinit();
+    const s = sim.ops();
+    sim.mkdirDurable("/work");
+    try s.mkdirPrivate("data");
+    try writeFile(&s, "data/f", "bytes", true);
+    try s.flushDir("data");
+    try testing.expectEqualStrings("bytes", sim.contents("/work/data/f").?);
+    var buf: [sys.path_max]u8 = undefined;
+    try testing.expectEqualStrings("/work/data/f", try s.realpath("data/./f", &buf));
+    // `.` is the working directory, and `/` the root: only flushing `.` keeps `data`.
+    try s.flushDir("/");
+    sim.crash();
+    sim.restart();
+    try testing.expect(!sim.exists("/work/data"));
+    try s.mkdirPrivate("data");
+    try s.flushDir(".");
+    sim.crash();
+    sim.restart();
+    try testing.expect(sim.exists("/work/data"));
+    try sim.expectNoLeaks();
 }

@@ -221,7 +221,9 @@ pub const PollError = error{PollFailed};
 pub fn pollReadable(fd: Fd, timeout_ms: i32) PollError!bool {
     std.debug.assert(timeout_ms >= -1);
     const deadline: ?u64 = if (timeout_ms > 0)
-        (sys.tryAwakeNs() catch return error.PollFailed) + @as(u64, @intCast(timeout_ms)) * std.time.ns_per_ms
+        (sys.tryAwakeNs() catch |err| switch (err) {
+            error.ClockFailed => return error.PollFailed,
+        }) + @as(u64, @intCast(timeout_ms)) * std.time.ns_per_ms
     else
         null;
     var wait = timeout_ms;
@@ -235,7 +237,9 @@ pub fn pollReadable(fd: Fd, timeout_ms: i32) PollError!bool {
         if (rc == 0) return false;
         switch (c.errno(rc)) {
             .INTR => if (deadline) |d| {
-                const now = sys.tryAwakeNs() catch return error.PollFailed;
+                const now = sys.tryAwakeNs() catch |err| switch (err) {
+                    error.ClockFailed => return error.PollFailed,
+                };
                 if (now >= d) return false;
                 const left_ms = (d - now + std.time.ns_per_ms - 1) / std.time.ns_per_ms;
                 wait = @intCast(@min(left_ms, @as(u64, @intCast(timeout_ms))));

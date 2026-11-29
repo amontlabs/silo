@@ -1,8 +1,8 @@
 //! The recorder (`processes`): a module of the engine with a boundary of its own, that keeps each
 //! scope's record as append-only segments of JSON lines chained by SHA-256. It writes only by
 //! appending. A scope's `head` file names its last durable line; on start the recorder cuts only
-//! what a stop left half-written after that line, and stops with `Damaged` on any damage at or
-//! before it, or in a closed segment. `query`, `head` and `verify` only read: they never change a
+//! what a stop left after that line, from the first frame that does not read, and stops with
+//! `Damaged` on any damage at or before it, or in a closed segment. `query`, `head` and `verify` only read: they never change a
 //! byte of a segment, and they check the chain of every segment they read, and the time of every
 //! line. A scope whose directory is not there is damage to a reader, never an empty record.
 //!
@@ -136,18 +136,13 @@ pub const Scope = struct {
         };
         const dz = try sys.pathZ(&scope.dir, "{s}", .{dir});
         scope.dir_len = dz.len;
-        const existed = if (ops.stat(dz)) |_| true else |err| switch (err) {
-            error.NotFound => false,
-            error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
-            error.NameTooLong => return error.NameTooLong,
-        };
         try ops.mkdirPrivate(dz);
-        if (!existed) {
-            // The new directory's entry is made durable in its parent.
-            const parent = std.fs.path.dirname(dz) orelse ".";
-            var pbuf: sys.PathBuf = undefined;
-            try ops.flushDir(try sys.pathZ(&pbuf, "{s}", .{parent}));
-        }
+        // The directory's entry is flushed into its parent whether it was made now or found: an
+        // entry that a run before this one made, and stopped before it flushed, reads from the
+        // system's cache as if it were durable, and a crash would take it with every line in it.
+        const parent = std.fs.path.dirname(dz) orelse ".";
+        var pbuf: sys.PathBuf = undefined;
+        try ops.flushDir(try sys.pathZ(&pbuf, "{s}", .{parent}));
         errdefer scope.close();
         try scope.recover();
         return scope;
@@ -247,20 +242,19 @@ pub const Scope = struct {
                         last_line = copy;
                     },
                     .end => break :walk null,
-                    .torn => |at| break :walk at,
-                    .damaged => |at| {
-                        // A whole frame that fails its checksum is cut only as the last thing
-                        // written: with bytes after it, it is damage in the middle.
-                        const len = std.mem.readInt(u32, bytes[at..][0..4], .little);
-                        if (at + segment.frame_header_size + len < bytes.len) return error.Damaged;
-                        break :walk at;
-                    },
+                    // A frame that does not read is where the cut goes, whatever bytes follow it:
+                    // nothing was flushed between the lines written after the head, so a stop
+                    // can leave any part of them, in any order. At or before the head it is
+                    // damage, below.
+                    .torn, .damaged => |at| break :walk at,
                 }
             };
             if (cut_at) |at| {
                 // Only the last segment can end in a write cut short, and only after the head.
                 if (!is_last or chain.lines < committed) return error.Damaged;
-                const fd = ops.open(p, .read_write_create) catch return error.WriteFailed;
+                const fd = ops.open(p, .read_write_create) catch |err| switch (err) {
+                    error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists, error.NameTooLong => return error.WriteFailed,
+                };
                 defer ops.close(fd);
                 std.debug.assert(at >= good_end);
                 try ops.truncate(fd, good_end);
@@ -290,7 +284,9 @@ pub const Scope = struct {
         if (chain.lines > committed) {
             if (self.head_segment > 0 and self.head_segment != self.segment) {
                 var hbuf: sys.PathBuf = undefined;
-                const hfd = ops.open(try self.segmentPath(&hbuf, self.head_segment), .read_write_create) catch return error.WriteFailed;
+                const hfd = ops.open(try self.segmentPath(&hbuf, self.head_segment), .read_write_create) catch |err| switch (err) {
+                    error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists, error.NameTooLong => return error.WriteFailed,
+                };
                 defer ops.close(hfd);
                 try ops.flush(hfd);
             }
@@ -306,7 +302,9 @@ pub const Scope = struct {
     fn openSegment(self: *Scope) error{ WriteFailed, NameTooLong }!void {
         if (self.fd >= 0 or self.segment == 0) return;
         var pbuf: sys.PathBuf = undefined;
-        self.fd = self.ops.open(try self.segmentPath(&pbuf, self.segment), .read_write_create) catch return error.WriteFailed;
+        self.fd = self.ops.open(try self.segmentPath(&pbuf, self.segment), .read_write_create) catch |err| switch (err) {
+            error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists, error.NameTooLong => return error.WriteFailed,
+        };
     }
 
     fn beginSegment(self: *Scope) AppendError!void {
@@ -315,10 +313,16 @@ pub const Scope = struct {
             try ops.flush(self.fd);
             self.closeFd();
         }
-        const n = std.math.add(u32, self.segment, 1) catch return error.WriteFailed;
+        const n = std.math.add(u32, self.segment, 1) catch |err| switch (err) {
+            error.Overflow => return error.WriteFailed,
+        };
         var pbuf: sys.PathBuf = undefined;
-        const p = self.segmentPath(&pbuf, n) catch return error.WriteFailed;
-        const fd = ops.open(p, .create_exclusive) catch return error.WriteFailed;
+        const p = self.segmentPath(&pbuf, n) catch |err| switch (err) {
+            error.NameTooLong => return error.WriteFailed,
+        };
+        const fd = ops.open(p, .create_exclusive) catch |err| switch (err) {
+            error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists, error.NameTooLong => return error.WriteFailed,
+        };
         errdefer ops.close(fd);
         var header: [segment.header_size]u8 = undefined;
         segment.encodeHeader(.{ .computer = self.computer, .segment = n, .first_seq = self.next_seq, .prev = self.prev }, &header);
@@ -360,7 +364,9 @@ pub const Scope = struct {
         if (self.segment == 0 or (self.size > segment.header_size and self.size + frame_len > self.segment_size_max)) {
             try self.beginSegment();
         } else {
-            self.openSegment() catch return error.WriteFailed;
+            self.openSegment() catch |err| switch (err) {
+                error.WriteFailed, error.NameTooLong => return error.WriteFailed,
+            };
         }
         var fh: [segment.frame_header_size]u8 = undefined;
         segment.encodeFrameHeader(line, &fh);
@@ -378,13 +384,19 @@ pub const Scope = struct {
     /// Flushes the lines appended since the last commit, then writes the scope's `head`.
     pub fn commit(self: *Scope) AppendError!void {
         if (!self.dirty) return;
-        self.openSegment() catch return error.WriteFailed;
+        self.openSegment() catch |err| switch (err) {
+            error.WriteFailed, error.NameTooLong => return error.WriteFailed,
+        };
         try self.ops.flush(self.fd);
         const h = self.head().?;
         var buf: [160]u8 = undefined;
         const hex = segment.hexOf(&h.hash);
-        const text = std.fmt.bufPrint(&buf, "{{\"v\":1,\"seq\":{d},\"hash\":\"{s}\",\"segment\":{d}}}\n", .{ h.seq, &hex, h.segment }) catch return error.WriteFailed;
-        self.ops.writeFileAtomic(self.dirZ(), "head", text) catch return error.WriteFailed;
+        const text = std.fmt.bufPrint(&buf, "{{\"v\":1,\"seq\":{d},\"hash\":\"{s}\",\"segment\":{d}}}\n", .{ h.seq, &hex, h.segment }) catch |err| switch (err) {
+            error.NoSpaceLeft => return error.WriteFailed,
+        };
+        self.ops.writeFileAtomic(self.dirZ(), "head", text) catch |err| switch (err) {
+            error.WriteFailed, error.NameTooLong => return error.WriteFailed,
+        };
         self.dirty = false;
     }
 
@@ -509,7 +521,8 @@ pub const Outcome = enum {
     damaged,
     /// A segment or a line of a format this build does not read.
     version_unsupported,
-    /// The last frame stops before its end: what a stop mid-write leaves, before the engine cuts it.
+    /// The last frame, after the line the head names, stops before its end or holds no line: what
+    /// a stop mid-write leaves, before the engine cuts it.
     torn_tail,
 };
 
@@ -590,7 +603,12 @@ pub fn verifyWithSys(gpa: std.mem.Allocator, ops: *const sys.Sys, dir: [:0]const
                     report.head = .{ .seq = read.head.seq, .hash = chain.prev, .segment = n };
                 },
                 .end => break,
-                .torn => |at| return fail(&report, if (n == segments.len) .torn_tail else .damaged, n, at),
+                .torn => |at| {
+                    // A tail cut short is only after the line the head names, in the last
+                    // segment: one before it took lines that were committed.
+                    const before_head = if (head_file) |hf| report.lines < hf.seq else false;
+                    return fail(&report, if (n == segments.len and !before_head) .torn_tail else .damaged, n, at);
+                },
                 .damaged => |at| return fail(&report, .damaged, n, at),
             }
         }
@@ -830,30 +848,40 @@ const Writer = struct {
 
     /// Lines whose commit returned: what the engine may have let out.
     committed: u64 = 0,
+    /// The last line of the scope when a run last opened it: what a reader may have been handed.
+    seen: u64 = 0,
+    /// The commits a run makes before it returns, as a writer the machine stops just after it
+    /// let them out, or just after it opened the scope for 0; every commit when null.
+    stop_after: ?u64 = null,
 
     fn run(w: *Writer, ops: *const sys.Sys) !void {
         var scope = try Scope.openWithSys(testing.allocator, ops, "/rec/c1", 1);
         defer scope.close();
         scope.segment_size_max = segment_size;
+        w.seen = if (scope.head()) |h| h.seq else 0;
+        if (w.stop_after == 0) return;
+        var made: u64 = 0;
         while (scope.next_seq <= lines_total) {
             const n = scope.next_seq;
             try scope.append(t0 + @as(i64, @intCast(n)), .fact, "gap", .{ .outside = "test" }, Numbered{ .n = n });
             if (n % 2 == 0) {
                 try scope.commit();
                 w.committed = n;
+                made += 1;
+                if (w.stop_after) |stop| if (made == stop) return;
             }
         }
         try scope.commit();
         w.committed = lines_total;
     }
 
-    /// Opens the scope again: it holds every committed line, perhaps lines written after them
-    /// whole, each as it was written, and reads intact.
+    /// Opens the scope again: it holds every line committed or seen, perhaps lines written after
+    /// them whole, each as it was written, and reads intact.
     fn check(w: *const Writer, ops: *const sys.Sys) !u64 {
         var scope = try Scope.openWithSys(testing.allocator, ops, "/rec/c1", 1);
         defer scope.close();
         const n = if (scope.head()) |h| h.seq else 0;
-        if (n < w.committed or n > lines_total) return error.TestUnexpectedResult;
+        if (n < w.committed or n < w.seen or n > lines_total) return error.TestUnexpectedResult;
         const report = try scope.verify();
         try testing.expectEqual(Outcome.intact, report.outcome);
         try testing.expectEqual(n, report.lines);
@@ -862,22 +890,26 @@ const Writer = struct {
     }
 };
 
+/// The calls of a writer's run with no fault, all of them and by kind.
+fn cleanRun() !struct { calls: u64, op_calls: std.EnumArray(io.sim_sys.Op, u64) } {
+    var sim: SimSys = .init(testing.allocator, .{});
+    defer sim.deinit();
+    sim.mkdirDurable("/rec");
+    const ops = sim.ops();
+    var w: Writer = .{};
+    try w.run(&ops);
+    const calls = sim.calls;
+    const op_calls = sim.op_calls;
+    try testing.expectEqual(@as(u64, Writer.lines_total), try w.check(&ops));
+    const segs = try listSegments(testing.allocator, &ops, "/rec/c1");
+    defer testing.allocator.free(segs);
+    try testing.expect(segs.len >= 3);
+    try sim.expectNoLeaks();
+    return .{ .calls = calls, .op_calls = op_calls };
+}
+
 test "a failure or a crash at any call of the recorder never loses a committed line" {
-    var total: u64 = 0;
-    {
-        var sim: SimSys = .init(testing.allocator, .{});
-        defer sim.deinit();
-        sim.mkdirDurable("/rec");
-        const ops = sim.ops();
-        var w: Writer = .{};
-        try w.run(&ops);
-        total = sim.calls;
-        try testing.expectEqual(@as(u64, Writer.lines_total), try w.check(&ops));
-        const segs = try listSegments(testing.allocator, &ops, "/rec/c1");
-        defer testing.allocator.free(segs);
-        try testing.expect(segs.len >= 3);
-        try sim.expectNoLeaks();
-    }
+    const total = (try cleanRun()).calls;
     var runs: u64 = 0;
     for ([_]u64{ 1, 2 }) |seed| for (1..total + 1) |k| for (std.enums.values(io.sim_sys.Effect)) |effect| {
         var sim: SimSys = .init(testing.allocator, .{ .seed = seed *% 104_729 +% k });
@@ -996,5 +1028,130 @@ test "a directory that cannot be read, or a head that cannot, is a failure and n
     sim.writeDurable("/rec/c1/head", "{\"v\":1,\"seq\":0}");
     try testing.expectEqual(Outcome.damaged, (try verifyWithSys(testing.allocator, &ops, "/rec/c1", 1)).outcome);
     try testing.expectError(error.Damaged, Scope.openWithSys(testing.allocator, &ops, "/rec/c1", 1));
+    try sim.expectNoLeaks();
+}
+
+test "a start after a failed call makes what it finds durable before it commits more" {
+    // The writer stopped on a failed call, and opens the scope again on the same machine with
+    // its cache intact: what the failed run left there reads as if durable. Then the machine
+    // stops, just after the scope opened, after one more commit, or after all of them.
+    const total = (try cleanRun()).calls;
+    var runs: u64 = 0;
+    for (1..total + 1) |k| for ([_]io.sim_sys.Effect{ .fail, .fail_partial }) |effect| for (std.enums.values(io.sim_sys.Crash)) |how| for ([_]?u64{ 0, 1, null }) |stop| {
+        var sim: SimSys = .init(testing.allocator, .{ .seed = k });
+        defer sim.deinit();
+        sim.mkdirDurable("/rec");
+        sim.fault = .{ .at = k, .effect = effect };
+        const ops = sim.ops();
+        var w: Writer = .{};
+        w.run(&ops) catch |err| switch (err) {
+            error.WriteFailed, error.ReadFailed => {},
+            else => return err,
+        };
+        try testing.expect(sim.struck and !sim.crashed);
+        w.stop_after = stop;
+        w.run(&ops) catch |err| {
+            std.debug.print("call {d} {t}: the start after it failed with {t}\n", .{ k, effect, err });
+            return err;
+        };
+        sim.crashAs(how);
+        sim.restart();
+        w.stop_after = null;
+        _ = w.check(&ops) catch |err| {
+            std.debug.print("call {d} {t}, then {t} after {?d} commits: committed {d}, the scope does not read: {t}\n", .{ k, effect, how, stop, w.committed, err });
+            return err;
+        };
+        try w.run(&ops);
+        try testing.expectEqual(@as(u64, Writer.lines_total), try w.check(&ops));
+        try sim.expectNoLeaks();
+        runs += 1;
+    };
+    try testing.expectEqual(total * 2 * std.enums.values(io.sim_sys.Crash).len * 3, runs);
+}
+
+test "a flush that fails stops the writer, and a crash after it loses no committed line" {
+    // A failed flush may have dropped what it covered: the writer never takes it as done.
+    const clean = try cleanRun();
+    for ([_]io.sim_sys.Op{ .flush, .flush_dir }) |op| for (1..clean.op_calls.get(op) + 1) |k| {
+        var sim: SimSys = .init(testing.allocator, .{});
+        defer sim.deinit();
+        sim.mkdirDurable("/rec");
+        sim.fault = .{ .at = k, .op = op, .effect = .fail_dropping };
+        const ops = sim.ops();
+        var w: Writer = .{};
+        try testing.expectError(error.WriteFailed, w.run(&ops));
+        try testing.expect(sim.struck);
+        sim.crash();
+        sim.restart();
+        _ = try w.check(&ops);
+        try w.run(&ops);
+        try testing.expectEqual(@as(u64, Writer.lines_total), try w.check(&ops));
+        try sim.expectNoLeaks();
+    };
+}
+
+test "zeros past the head are a tail cut short, and zeros at or before it are damage" {
+    const gpa = testing.allocator;
+    var sim: SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    sim.mkdirDurable("/rec");
+    const ops = sim.ops();
+    const seg = "/rec/c1/000001.silorec";
+    {
+        var scope = try Scope.openWithSys(gpa, &ops, "/rec/c1", 1);
+        defer scope.close();
+        for (1..5) |n| try scope.append(t0 + @as(i64, @intCast(n)), .fact, "gap", .{ .outside = "test" }, Numbered{ .n = n });
+        try scope.commit();
+    }
+    const committed = try gpa.dupe(u8, sim.contents(seg).?);
+    defer gpa.free(committed);
+    var ends: [4]usize = undefined;
+    {
+        var frames: segment.Frames = .{ .bytes = committed };
+        for (&ends) |*e| {
+            const l = frames.next().line;
+            e.* = l.offset + segment.frame_header_size + l.bytes.len;
+        }
+    }
+
+    // The file grew past the last committed line before the bytes written there reached the
+    // disk: its tail reads as zeros, a length of zero in the place of a frame.
+    const grown = try gpa.alloc(u8, committed.len + 64);
+    defer gpa.free(grown);
+    @memcpy(grown[0..committed.len], committed);
+    @memset(grown[committed.len..], 0);
+    sim.writeDurable(seg, grown);
+    try testing.expectEqual(Outcome.torn_tail, (try verifyWithSys(gpa, &ops, "/rec/c1", 1)).outcome);
+    {
+        var scope = try Scope.openWithSys(gpa, &ops, "/rec/c1", 1);
+        defer scope.close();
+        try testing.expectEqual(@as(u64, 4), scope.head().?.seq);
+        try testing.expectEqualSlices(u8, committed, sim.contents(seg).?);
+        try scope.append(t0 + 5, .fact, "gap", .{ .outside = "test" }, Numbered{ .n = 5 });
+        try scope.commit();
+    }
+    try expectLines(&ops, "/rec/c1", 5);
+
+    // Zeros in the place of a committed line, the file's length kept; or the file cut after
+    // the second line and grown with zeros: the head names lines the segment does not hold.
+    const zeroed = try gpa.dupe(u8, committed);
+    defer gpa.free(zeroed);
+    @memset(zeroed[ends[1]..ends[2]], 0);
+    const cut = try gpa.alloc(u8, ends[1] + 64);
+    defer gpa.free(cut);
+    @memcpy(cut[0..ends[1]], committed[0..ends[1]]);
+    @memset(cut[ends[1]..], 0);
+    for ([_][]const u8{ zeroed, cut }) |bytes| {
+        sim.writeDurable(seg, bytes);
+        var buf: [160]u8 = undefined;
+        const hex = segment.hexOf(&segment.lineHash(committed[ends[2] + segment.frame_header_size .. ends[3]]));
+        sim.writeDurable("/rec/c1/head", try std.fmt.bufPrint(&buf, "{{\"v\":1,\"seq\":4,\"hash\":\"{s}\",\"segment\":1}}\n", .{&hex}));
+        try testing.expectEqual(Outcome.damaged, (try verifyWithSys(gpa, &ops, "/rec/c1", 1)).outcome);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        try testing.expectError(error.Damaged, queryWithSys(gpa, &ops, "/rec/c1", 1, .{}, &out));
+        try testing.expectError(error.Damaged, Scope.openWithSys(gpa, &ops, "/rec/c1", 1));
+        try testing.expectEqualSlices(u8, bytes, sim.contents(seg).?);
+    }
     try sim.expectNoLeaks();
 }

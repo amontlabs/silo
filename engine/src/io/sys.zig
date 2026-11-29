@@ -689,7 +689,9 @@ pub const Sys = struct {
     pub fn uniqueName(s: *const Sys, buf: []u8, prefix: []const u8) error{NameTooLong}![]const u8 {
         var rnd: [8]u8 = undefined;
         s.randomBytes(&rnd);
-        return std.fmt.bufPrint(buf, "{s}{x}", .{ prefix, std.mem.readInt(u64, &rnd, .little) }) catch error.NameTooLong;
+        return std.fmt.bufPrint(buf, "{s}{x}", .{ prefix, std.mem.readInt(u64, &rnd, .little) }) catch |err| switch (err) {
+            error.NoSpaceLeft => error.NameTooLong,
+        };
     }
 
     /// Writes a whole file in place of any older one: a new file beside it, under a random name

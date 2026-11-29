@@ -49,7 +49,9 @@ pub const Filter = struct {
 /// Writes a string value, through `filter` when there is one.
 pub fn writeString(jw: *Stringify, text: []const u8, filter: ?Filter) Error!void {
     if (filter) |f| {
-        const changed = f.filter_fn(f.ctx, f.gpa, text) catch return error.WriteFailed;
+        const changed = f.filter_fn(f.ctx, f.gpa, text) catch |err| switch (err) {
+            error.OutOfMemory => return error.WriteFailed,
+        };
         if (changed) |owned| {
             defer {
                 std.crypto.secureZero(u8, owned);
