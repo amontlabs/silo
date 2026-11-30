@@ -9,5 +9,6 @@
   "suggest": {
     "verdict": "take",
     "why": "Processes and live kernel reports fit Silo's MVP receipts and record directly, catch in-memory and short-lived files, and supply unverified context matched to facts without a killable userspace daemon."
-  }
+  },
+  "verdict": "take"
 }
