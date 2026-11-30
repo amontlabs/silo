@@ -3,5 +3,6 @@
   "answer": "The Workshop is a public page of silo.amontlabs.com with three views of the full product: a spatial architecture map, a feature overview grouped by capability and release, and a technical view of architecture, guarantees, and decisions. Decisions are taken through the plan tool, not in the browser, so the Workshop GitHub App needs no repository contents write permission. Anyone signed in with GitHub can vote, comment, and propose features (workshop:suggestion) or technical ideas (workshop:technical).",
   "replaces": [
     "workshop-is-public"
-  ]
+  ],
+  "verdict": "take"
 }
