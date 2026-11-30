@@ -1,11 +1,11 @@
 {
   "asks": "What does \"gap\" mean?",
-  "answer": "Facts or reports that were lost, recorded as lost.",
+  "answer": "Facts or reports that were lost, or that a source could not see, recorded as missing.",
   "sets": [
     {
       "in": "words",
       "word": "gap",
-      "means": "Facts or reports that were lost, recorded as lost."
+      "means": "Facts or reports that were lost, or that a source could not see, recorded as missing."
     }
   ]
 }

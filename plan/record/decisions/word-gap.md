@@ -20,3 +20,8 @@ have been there.
 ## Notes
 
 The meaning is worded by whoever wrote the plan, from lines in force. The design record uses the word in lines in force and gives it no row in its section 2.
+
+An agent's part, 30 November 2026. Widened from "lost, recorded as lost" to also cover stretches a
+source could not see (such as an unreadable or encrypted disk, a wrapped journal or stalled commits,
+as taken `file-changes-from-outside` already writes as gaps). What Silo never records by design,
+such as file reads, is still not a gap. polarzero agreed to this wording on 30 November 2026.
