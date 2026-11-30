@@ -3,13 +3,19 @@ import Testing
 
 @testable import SiloClient
 
-/// The engine program `Scripts/build-engine-lib.sh` builds, found from this file's place.
-let engineProgram = URL(fileURLWithPath: #filePath)
-    .deletingLastPathComponent()  // SiloClientTests
-    .deletingLastPathComponent()  // Tests
-    .deletingLastPathComponent()  // app
-    .deletingLastPathComponent()  // the repository
-    .appendingPathComponent("engine/zig-out/bin/silo-engine").path
+/// The engine program `Scripts/build-engine-lib.sh` builds, found from this file's place: the
+/// one built beside the app's library, else the one of the engine's own build.
+let engineProgram: String = {
+    let repository = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()  // SiloClientTests
+        .deletingLastPathComponent()  // Tests
+        .deletingLastPathComponent()  // app
+        .deletingLastPathComponent()
+    let candidates = ["app/.zig-out/bin/silo-engine", "engine/zig-out/bin/silo-engine"].map {
+        repository.appendingPathComponent($0).path
+    }
+    return candidates.first { FileManager.default.isExecutableFile(atPath: $0) } ?? candidates[0]
+}()
 
 /// A `silo-engine` of its own, on a data directory of its own, stopped and removed at the end.
 final class EngineUnderTest {
@@ -18,17 +24,29 @@ final class EngineUnderTest {
     private let process = Process()
 
     init() throws {
-        // `$ATELIER_TMP` when the run has one; the socket's path must stay under 104 bytes.
-        let base = ProcessInfo.processInfo.environment["ATELIER_TMP"].map(URL.init(fileURLWithPath:))
-            ?? FileManager.default.temporaryDirectory
-        folder = base.appendingPathComponent("silo-\(UUID().uuidString.prefix(8))")
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        folder = try Self.shortFolder()
         dataDirectory = folder.appendingPathComponent("d").path
         process.executableURL = URL(fileURLWithPath: engineProgram)
         process.arguments = ["--data", dataDirectory]
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
         try process.run()
+    }
+
+    /// A new private folder whose path is short enough for the engine's socket under it, which
+    /// must stay under 104 bytes: in `$ATELIER_TMP` when the run has a short one, else in
+    /// `/tmp`, never in a long `$TMPDIR`.
+    static func shortFolder() throws -> URL {
+        var base = "/tmp"
+        if let tmp = ProcessInfo.processInfo.environment["ATELIER_TMP"], !tmp.isEmpty, tmp.utf8.count <= 40 {
+            base = tmp
+        }
+        var template = Array("\(base)/silo-e2e-XXXXXX".utf8CString)
+        let made = template.withUnsafeMutableBufferPointer { mkdtemp($0.baseAddress) }
+        guard made != nil else { throw SiloError.failed(.writeFailed, message: "mkdtemp") }
+        let path = String(decoding: template.dropLast().map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        guard path.utf8.count < 70 else { throw SiloError.failed(.socketPathTooLong, message: path) }
+        return URL(fileURLWithPath: path)
     }
 
     /// Connects once the engine listens, for at most ten seconds.
@@ -115,6 +133,7 @@ extension FFI {
             for line in lines {
                 #expect(line.computer == .computer(computer))
                 if case .engineEvent(_, let history) = line.source { #expect(history == snapshot.history) }
+                #expect(line.is == .fact)
                 #expect(try line.engineEvent() != nil)
             }
             #expect(try client.recordQuery(RecordQuery(computer: computer, limit: 1)).count == 1)
@@ -149,6 +168,20 @@ extension FFI {
             #expect(FFI.code { _ = try client.computersGet(computer: 999) } == .unknownComputer)
             #expect(FFI.code { _ = try client.networkAllowHost(computer: 999, host: "pypi.org") } == .unknownComputer)
             #expect(FFI.code { _ = try client.checkpointsCreate(computer: 999, label: "x") } == .unknownComputer)
+            #expect(FFI.code { _ = try client.checkpointsCreate(computer: 999, label: "") } == .unknownComputer)
+            #expect(FFI.code { _ = try client.checkpointsCreate(computer: 999, label: nil) } == .unknownComputer)
+
+            // From Swift's concurrency, without holding up its thread.
+            let fromTask = Found<EngineStatus>()
+            let taskDone = DispatchSemaphore(value: 0)
+            Task {
+                if let s = try? await LargeStack.runAsync({ () throws(SiloError) -> EngineStatus in try client.engineStatus() }) {
+                    fromTask.set(s)
+                }
+                taskDone.signal()
+            }
+            taskDone.wait()
+            #expect(fromTask.get()?.history == snapshot.history)
 
             let deleted = try client.secretsDelete(secret: secret)
             let deleteOp = try #require(deleted.op)

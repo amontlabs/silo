@@ -89,9 +89,42 @@ enum SiloJSON {
         let v: Int
     }
 
+    /// The deepest nesting of arrays and objects any answer or record line is read with. The
+    /// engine's forms nest a few levels; anything deeper is refused before it is parsed, since
+    /// parsing is recursive and a deep enough text would overflow a thread's stack.
+    static let maxDepth = 64
+
+    /// Refuses JSON nested deeper than `maxDepth`, in one pass that keeps no stack of its own.
+    static func checkDepth(_ data: Data) throws(SiloError) {
+        var depth = 0
+        var inString = false
+        var escaped = false
+        for byte in data {
+            if inString {
+                if escaped {
+                    escaped = false
+                } else if byte == UInt8(ascii: "\\") {
+                    escaped = true
+                } else if byte == UInt8(ascii: "\"") {
+                    inString = false
+                }
+                continue
+            }
+            switch byte {
+            case UInt8(ascii: "\""): inString = true
+            case UInt8(ascii: "{"), UInt8(ascii: "["):
+                depth += 1
+                if depth > maxDepth { throw .decodingFailed("JSON nesting too deep") }
+            case UInt8(ascii: "}"), UInt8(ascii: "]"): depth -= 1
+            default: break
+            }
+        }
+    }
+
     /// Decodes an answer after checking its `"v"`. Any failure is `decodingFailed` or
     /// `unsupportedVersion`, never a crash.
     static func decode<T: Decodable>(_ type: T.Type, from data: Data) throws(SiloError) -> T {
+        try checkDepth(data)
         let d = decoder()
         let probe: Probe
         do {
@@ -116,17 +149,24 @@ enum SiloJSON {
         let rows: [Row]
     }
 
-    /// Where a decoding failed, without the values it read.
+    /// Where a decoding failed, without the values it read: the path of keys, each key that is
+    /// not a plain name of this build's forms shown as `?`, so no text the engine or a program
+    /// inside a computer wrote is repeated.
     static func describe(_ error: any Error) -> String {
         guard let e = error as? DecodingError else { return "not JSON" }
         func path(_ c: DecodingError.Context) -> String {
-            c.codingPath.map { $0.intValue.map(String.init) ?? $0.stringValue }.joined(separator: ".")
+            c.codingPath.map { key in
+                if let i = key.intValue { return String(i) }
+                let k = key.stringValue
+                let plain = k.count <= 32 && k.utf8.allSatisfy { ($0 >= 0x61 && $0 <= 0x7a) || ($0 >= 0x41 && $0 <= 0x5a) || ($0 >= 0x30 && $0 <= 0x39) || $0 == 0x5f }
+                return plain ? k : "?"
+            }.joined(separator: ".")
         }
         switch e {
         case .typeMismatch(_, let c): return "type mismatch at \(path(c))"
         case .valueNotFound(_, let c): return "missing value at \(path(c))"
         case .keyNotFound(let k, let c): return "missing key \(k.stringValue) at \(path(c))"
-        case .dataCorrupted(let c): return "invalid at \(path(c)): \(c.debugDescription)"
+        case .dataCorrupted(let c): return "invalid at \(path(c))"
         @unknown default: return "invalid"
         }
     }

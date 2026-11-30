@@ -126,7 +126,7 @@ import Testing
                 #expect(client.handle.isClosed)
                 client.close()
                 for (name, call) in FFI.everyCall {
-                    #expect(FFI.code { try call(client) } == .invalidHandle, "\(name) on closed \(raw)")
+                    #expect(FFI.code { try call(client) } == .handleClosed, "\(name) on closed \(raw)")
                 }
             }
             #expect(FFI.everyCall.count == 40)
@@ -173,9 +173,13 @@ import Testing
                 #expect(SecretBytesTests.allZero(value))
             }
             FFI.stopClean()
-            // On a stopped library too.
+            // The stop closed the handle; a handle on the stopped library is refused too.
             let value = SecretBytes(copying: Array("ghp_secret".utf8))
-            #expect(FFI.code { _ = try client.secretsAdd(name: "github", allowedHosts: ["api.github.com"], value: value) } == .notInitialized)
+            #expect(FFI.code { _ = try client.secretsAdd(name: "github", allowedHosts: ["api.github.com"], value: value) } == .handleClosed)
+            #expect(SecretBytesTests.allZero(value))
+            let stopped = LiveSiloClient(handle: .wrapping(raw: .max))
+            value.withMutableBytes { $0.copyBytes(from: Array("ghp_secret".utf8)) }
+            #expect(FFI.code { _ = try stopped.secretsAdd(name: "github", allowedHosts: ["api.github.com"], value: value) } == .notInitialized)
             #expect(SecretBytesTests.allZero(value))
         }
 
@@ -209,7 +213,7 @@ import Testing
                     expected = started ? .engineUnreachable : .notInitialized
                     actual = FFI.code { _ = try SiloClientHandle.open(dataDirectory: missing) }
                 case 4:
-                    expected = .invalidArgument
+                    expected = started ? .invalidArgument : .notInitialized
                     actual = FFI.code { _ = try SiloClientHandle.open(dataDirectory: "") }
                 case 5:
                     let value = SecretBytes(copying: (0..<Int(rng.next() % 64)).map { _ in UInt8(truncatingIfNeeded: rng.next()) })

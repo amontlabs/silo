@@ -332,15 +332,15 @@ func json(_ text: String) -> Data { Data(text.utf8) }
     }
 
     @Test func renamedFieldsOfPortsAndCheckpointsReadBack() throws {
-        let port = try RecordLine.decode(line: #"{"v":1,"seq":5,"prev":"00","time":"2026-11-28T10:00:00.000000000Z","computer":"c2","source":{"engine_event":9,"history":"0000000000000000000000000000abcd"},"is":"fact","kind":"port_opening","id":7,"computer_id":2,"guest_port":3000,"host_port":49152,"port_kind":"forward","state":"opening"}"#)
+        let port = try RecordLine.decode(line: #"{"v":1,"seq":5,"prev":"0000000000000000000000000000000000000000000000000000000000000000","time":"2026-11-28T10:00:00.000000000Z","computer":"c2","source":{"engine_event":9,"history":"0000000000000000000000000000abcd"},"is":"fact","kind":"port_opening","id":7,"computer_id":2,"guest_port":3000,"host_port":49152,"port_kind":"forward","state":"opening"}"#)
         #expect(port.portKind == .forward && port.computerId == 2)
         #expect(try port.engineEvent() == .portOpening(PortRow(id: 7, computer: 2, guestPort: 3000, hostPort: 49152, kind: .forward, state: .opening)))
 
-        let checkpoint = try RecordLine.decode(line: #"{"v":1,"seq":6,"prev":"00","time":"2026-11-28T10:00:00.000000000Z","computer":"c2","source":{"engine_event":10,"history":"0000000000000000000000000000abcd"},"is":"fact","kind":"computer_checkpoint","computer_id":2,"checkpoint":4,"parent":3,"taken":true,"label":"before tests"}"#)
+        let checkpoint = try RecordLine.decode(line: #"{"v":1,"seq":6,"prev":"0000000000000000000000000000000000000000000000000000000000000000","time":"2026-11-28T10:00:00.000000000Z","computer":"c2","source":{"engine_event":10,"history":"0000000000000000000000000000abcd"},"is":"fact","kind":"computer_checkpoint","computer_id":2,"checkpoint":4,"parent":3,"taken":true,"label":"before tests"}"#)
         #expect(checkpoint.taken == true && checkpoint.label == "before tests")
         #expect(try checkpoint.engineEvent() == .computerCheckpoint(.init(computer: 2, checkpoint: 4, parent: 3)))
 
-        let engine = try RecordLine.decode(line: #"{"v":1,"seq":1,"prev":"00","time":"2026-11-28T10:00:00.000000000Z","computer":"engine","source":{"engine_event":1,"history":"0000000000000000000000000000abcd"},"is":"fact","kind":"session_registered","session":1}"#)
+        let engine = try RecordLine.decode(line: #"{"v":1,"seq":1,"prev":"0000000000000000000000000000000000000000000000000000000000000000","time":"2026-11-28T10:00:00.000000000Z","computer":"engine","source":{"engine_event":1,"history":"0000000000000000000000000000abcd"},"is":"fact","kind":"session_registered","session":1}"#)
         #expect(engine.computer == .engine)
         #expect(try engine.engineEvent() == .sessionRegistered(session: 1))
     }
@@ -348,16 +348,16 @@ func json(_ text: String) -> Data { Data(text.utf8) }
     @Test func factsReportsAndGapsFromOutsideTheEngineKeepEveryField() throws {
         // As engine/src/receipts/export.zig's tests write them.
         let text = """
-        {"v":1,"seq":2,"prev":"00","time":"2026-11-28T10:01:00.000000000Z","computer":"c1","source":{"outside":"boundary"},"is":"fact","kind":"host_reached","host":"pypi.org","bytes_out":10,"bytes_in":2000}
+        {"v":1,"seq":2,"prev":"0000000000000000000000000000000000000000000000000000000000000000","time":"2026-11-28T10:01:00.000000000Z","computer":"c1","source":{"outside":"boundary"},"is":"fact","kind":"host_reached","host":"pypi.org","bytes_out":10,"bytes_in":2000}
 
-        {"v":1,"seq":3,"prev":"00","time":"2026-11-28T10:02:00.000000000Z","computer":"c1","source":{"outside":"probe"},"is":"report","kind":"agent_summary","text":"I fixed the tests."}
-        {"v":1,"seq":4,"prev":"00","time":"2026-11-28T10:03:00.000000000Z","computer":"c1","source":{"outside":"probe"},"is":"report","kind":"progress","text":"half way","nested":{"a":[1,-2,1.5,true,null]}}
-        {"v":1,"seq":5,"prev":"00","time":"2026-11-28T10:04:00.000000000Z","computer":"c1","source":{"outside":"recorder"},"is":"fact","kind":"gap","from_ns":1,"to_ns":18446744073709551615}
-        {"v":1,"seq":6,"prev":"00","time":"2026-11-28T10:05:00.000000000Z","computer":"c1","source":{"outside":"proxy"},"is":"fact","kind":"model_call","model":"claude","tokens_in":10}
-        {"v":1,"seq":7,"prev":"00","time":"2026-11-28T10:06:00.000000000Z","computer":"c1","source":{"outside":"probe"},"is":"report","kind":"tool_call","tool":"pytest"}
-        {"v":1,"seq":8,"prev":"00","time":"2026-11-28T10:07:00.000000000Z","computer":"c1","source":{"outside":"boundary"},"is":"fact","kind":"file_change","path":"/a"}
-        {"v":1,"seq":9,"prev":"00","time":"2026-11-28T10:08:00.000000000Z","computer":"c1","source":{"outside":"app"},"is":"fact","kind":"control","action":"pause"}
-        {"v":1,"seq":10,"prev":"00","time":"2026-11-28T10:09:00.000000000Z","computer":"c1","source":{"outside":"probe"},"is":"report","kind":"report","text":"x"}
+        {"v":1,"seq":3,"prev":"0000000000000000000000000000000000000000000000000000000000000000","time":"2026-11-28T10:02:00.000000000Z","computer":"c1","source":{"outside":"probe"},"is":"report","kind":"agent_summary","text":"I fixed the tests."}
+        {"v":1,"seq":4,"prev":"0000000000000000000000000000000000000000000000000000000000000000","time":"2026-11-28T10:03:00.000000000Z","computer":"c1","source":{"outside":"probe"},"is":"report","kind":"progress","text":"half way","nested":{"a":[1,-2,1.5,true,null]}}
+        {"v":1,"seq":5,"prev":"0000000000000000000000000000000000000000000000000000000000000000","time":"2026-11-28T10:04:00.000000000Z","computer":"c1","source":{"outside":"recorder"},"is":"fact","kind":"gap","from_ns":1,"to_ns":18446744073709551615}
+        {"v":1,"seq":6,"prev":"0000000000000000000000000000000000000000000000000000000000000000","time":"2026-11-28T10:05:00.000000000Z","computer":"c1","source":{"outside":"proxy"},"is":"fact","kind":"model_call","model":"claude","tokens_in":10}
+        {"v":1,"seq":7,"prev":"0000000000000000000000000000000000000000000000000000000000000000","time":"2026-11-28T10:06:00.000000000Z","computer":"c1","source":{"outside":"probe"},"is":"report","kind":"tool_call","tool":"pytest"}
+        {"v":1,"seq":8,"prev":"0000000000000000000000000000000000000000000000000000000000000000","time":"2026-11-28T10:07:00.000000000Z","computer":"c1","source":{"outside":"boundary"},"is":"fact","kind":"file_change","path":"/a"}
+        {"v":1,"seq":9,"prev":"0000000000000000000000000000000000000000000000000000000000000000","time":"2026-11-28T10:08:00.000000000Z","computer":"c1","source":{"outside":"app"},"is":"fact","kind":"control","action":"pause"}
+        {"v":1,"seq":10,"prev":"0000000000000000000000000000000000000000000000000000000000000000","time":"2026-11-28T10:09:00.000000000Z","computer":"c1","source":{"outside":"probe"},"is":"report","kind":"report","text":"x"}
         """
         let lines = try RecordLine.decodeLines(json(text))
         #expect(lines.count == 9)
@@ -384,7 +384,7 @@ func json(_ text: String) -> Data { Data(text.utf8) }
     }
 
     @Test func malformedLinesAreRefusedWithoutACrash() throws {
-        let good = #"{"v":1,"seq":1,"prev":"00","time":"2026-11-28T10:00:00.000000000Z","computer":"c1","source":{"outside":"x"},"is":"fact","kind":"gap"}"#
+        let good = #"{"v":1,"seq":1,"prev":"0000000000000000000000000000000000000000000000000000000000000000","time":"2026-11-28T10:00:00.000000000Z","computer":"c1","source":{"outside":"x"},"is":"fact","kind":"gap"}"#
         #expect((try? RecordLine.decode(line: good)) != nil)
         let bad: [String] = [
             "", "{", "[]", "not json",
@@ -396,9 +396,9 @@ func json(_ text: String) -> Data { Data(text.utf8) }
             good.replacingOccurrences(of: #""c1""#, with: #""c01""#),
             good.replacingOccurrences(of: #""c1""#, with: #""computer""#),
             good.replacingOccurrences(of: #""fact""#, with: #""opinion""#),
-            good.replacingOccurrences(of: #"{"outside":"x"}"#, with: #"{"engine_event":1}"#),
             good.replacingOccurrences(of: #"{"outside":"x"}"#, with: #"{"engine_event":1,"history":"xyz"}"#),
             good.replacingOccurrences(of: #","kind":"gap""#, with: ""),
+            good.replacingOccurrences(of: String(repeating: "0", count: 64), with: "00"),
         ]
         for line in bad {
             #expect(throws: SiloError.self, "\(line)") { try RecordLine.decode(line: line) }

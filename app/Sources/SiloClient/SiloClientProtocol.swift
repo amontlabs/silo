@@ -40,7 +40,7 @@ public protocol SiloClientProtocol: Sendable {
     func secretsDelete(secret: UInt64) throws(SiloError) -> SiloAcceptedResult
 
     // checkpoints
-    /// A nil or empty `label` is no label.
+    /// A nil `label` is no label; an empty one is passed on as it is.
     func checkpointsCreate(computer: UInt64, label: String?) throws(SiloError) -> SiloAcceptedResult
     func checkpointsList(computer: UInt64) throws(SiloError) -> [CheckpointRow]
     func checkpointsRestore(computer: UInt64, checkpoint: UInt64) throws(SiloError) -> SiloAcceptedResult
@@ -78,8 +78,9 @@ public protocol SiloClientProtocol: Sendable {
 
 /// Where the engine keeps its data, as `silo-engine` finds it without `--data`.
 public enum SiloPaths {
-    /// `$SILO_DATA` when it is set and not empty, else `Library/Application Support/Silo` under
-    /// `$HOME` (the user's home folder when `$HOME` is not set).
+    /// `$SILO_DATA` when it is set and not empty. Otherwise `Library/Application Support/Silo`
+    /// under `$HOME`, as `silo-engine` finds it; an app opened from the Finder may have no
+    /// `$HOME`, and then the user's home folder (`NSHomeDirectory()`) stands in for it.
     public static func defaultDataDirectory(
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> String {

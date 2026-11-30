@@ -45,3 +45,22 @@ import Testing
         #expect(secret.isWiped)
     }
 }
+
+@Suite struct SecretBytesLockTests {
+    @Test func readingTheWipedMarkInsideAReadDoesNotDeadlock() {
+        let secret = SecretBytes(copying: [1, 2, 3])
+        let wiped = secret.withUnsafeBytes { _ in secret.isWiped }
+        #expect(!wiped)
+        secret.withMutableBytes { _ in _ = secret.count }
+    }
+
+    @Test func consumeAndWipeWipesEvenWhenTheCallFails() {
+        let secret = SecretBytes(copying: Array("abc".utf8))
+        #expect(throws: SiloError.failed(.portBusy, message: "x")) {
+            try secret.consumeAndWipe { (_) throws(SiloError) -> Void in throw .failed(.portBusy, message: "x") }
+        }
+        #expect(secret.isWiped && SecretBytesTests.allZero(secret))
+        let seen = try? secret.consumeAndWipe { (_) throws(SiloError) -> Int in 1 }
+        #expect(seen == nil)
+    }
+}

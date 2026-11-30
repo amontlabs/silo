@@ -26,24 +26,39 @@ public final class LiveSiloClient: SiloClientProtocol {
     // -----------------------------------------------------------------------------------------
     // The three shapes of a call
     // -----------------------------------------------------------------------------------------
+    //
+    // Each first checks the handle is open, so every call after `close()` is `handleClosed`
+    // whatever its arguments. Then, as one active call of `SiloLibrary`: the call, on a large
+    // stack, and the copying and freeing of every buffer it returned.
 
     /// A read: its JSON, its buffer freed whatever the status.
     private func read(_ call: (UInt64, UnsafeMutablePointer<SiloBuf>) -> SiloStatus) throws(SiloError) -> Data {
-        var out = emptyBuf
-        let raw = handle.raw
-        let status = LargeStack.run { call(raw, &out) }
-        let data = consumeBuffer(&out)
-        try checkStatus(status)
-        return data
+        let raw = try handle.openRaw()
+        return try SiloLibrary.withActiveCall { () throws(SiloError) -> Data in
+            var out = emptyBuf
+            let status = try LargeStack.run { call(raw, &out) }
+            SiloLibrary.afterCall()
+            let data = consumeBuffer(&out)
+            try checkStatus(status)
+            return data
+        }
     }
 
     /// A mutating call: its fields, `details_json` freed whatever the status.
     private func mutate(_ call: (UInt64, UnsafeMutablePointer<SiloAccepted>) -> SiloStatus) throws(SiloError) -> SiloAcceptedResult {
-        var out = SiloAccepted()
-        let raw = handle.raw
-        let status = LargeStack.run { call(raw, &out) }
-        let details = consumeBuffer(&out.details_json)
-        try checkStatus(status)
+        let raw = try handle.openRaw()
+        return try mutate(raw: raw, call)
+    }
+
+    private func mutate(raw: UInt64, _ call: (UInt64, UnsafeMutablePointer<SiloAccepted>) -> SiloStatus) throws(SiloError) -> SiloAcceptedResult {
+        let (out, details) = try SiloLibrary.withActiveCall { () throws(SiloError) -> (SiloAccepted, Data) in
+            var out = SiloAccepted()
+            let status = try LargeStack.run { call(raw, &out) }
+            SiloLibrary.afterCall()
+            let details = consumeBuffer(&out.details_json)
+            try checkStatus(status)
+            return (out, details)
+        }
         func id(_ raw: UInt64) -> UInt64? { raw == 0 ? nil : raw }
         let secretDetails: SecretAcceptedDetails? = details.isEmpty
             ? nil : try SiloJSON.decode(SecretAcceptedDetails.self, from: details)
@@ -65,26 +80,59 @@ public final class LiveSiloClient: SiloClientProtocol {
         try SiloJSON.decode(EngineStatus.self, from: read { silo_engine_status($0, $1) })
     }
 
+    /// The whole state. A success clears a `resync` this client owes.
     public func snapshot() throws(SiloError) -> SiloProjection {
-        try SiloJSON.decode(SiloProjection.self, from: read { silo_engine_snapshot($0, $1) })
+        let projection = try SiloJSON.decode(SiloProjection.self, from: read { silo_engine_snapshot($0, $1) })
+        handle.setOwesResync(false)
+        return projection
     }
 
     public func follow(timeoutMs: Int32) throws(SiloError) -> FollowResult {
-        var out = SiloFollow()
-        let raw = handle.raw
-        let status = LargeStack.run { silo_engine_follow(raw, timeoutMs, &out) }
-        let events = consumeBuffer(&out.events_json)
-        try checkStatus(status)
-        let history = HistoryId(hi: out.history_hi, lo: out.history_lo)
-        switch out.kind {
+        let raw = try handle.openRaw()
+        // The library asserts it: anything below -1 would stop the process.
+        guard timeoutMs >= -1 else { throw .failed(.invalidArgument, message: "timeoutMs must be >= -1") }
+        // A batch the library applied and this client could not hand out whole: the caller
+        // reads the whole state again before anything else.
+        if let owed = handle.pendingResync {
+            return FollowResult(kind: .resync, history: owed.history, seq: owed.seq)
+        }
+        let (out, events) = try SiloLibrary.withActiveCall { () throws(SiloError) -> (SiloFollow, Data) in
+            var out = SiloFollow()
+            let status = try LargeStack.run { silo_engine_follow(raw, timeoutMs, &out) }
+            SiloLibrary.afterCall()
+            let events = consumeBuffer(&out.events_json)
+            try checkStatus(status)
+            return (out, events)
+        }
+        return try interpretFollow(
+            kind: out.kind, history: HistoryId(hi: out.history_hi, lo: out.history_lo), seq: out.seq,
+            announced: out.events, eventsJSON: events)
+    }
+
+    /// What one follow of the library says. When the library handed out events this client
+    /// cannot read whole, or a kind it does not know, the library has already moved its state
+    /// past them: the next `follow` says `resync`, until a `snapshot` succeeds.
+    func interpretFollow(kind: Int32, history: HistoryId, seq: UInt64, announced: UInt32, eventsJSON: Data) throws(SiloError) -> FollowResult {
+        handle.noteFollow(history: history, seq: seq)
+        switch kind {
         case Int32(SILO_FOLLOW_NONE.rawValue):
-            return FollowResult(kind: .none, history: history, seq: out.seq)
+            return FollowResult(kind: .none, history: history, seq: seq)
         case Int32(SILO_FOLLOW_RESYNC.rawValue):
-            return FollowResult(kind: .resync, history: history, seq: out.seq)
+            return FollowResult(kind: .resync, history: history, seq: seq)
         case Int32(SILO_FOLLOW_EVENTS.rawValue):
-            return FollowResult(kind: .events, history: history, seq: out.seq, events: try FollowResult.decodeEvents(events))
+            do throws(SiloError) {
+                let events = try FollowResult.decodeEvents(eventsJSON)
+                guard events.count == Int(announced) else {
+                    throw .decodingFailed("SiloFollow: \(events.count) events where \(announced) were announced")
+                }
+                return FollowResult(kind: .events, history: history, seq: seq, events: events)
+            } catch {
+                handle.setOwesResync(true)
+                throw error
+            }
         default:
-            throw .decodingFailed("SiloFollow: kind \(out.kind)")
+            handle.setOwesResync(true)
+            throw .decodingFailed("SiloFollow: kind \(kind)")
         }
     }
 
@@ -156,10 +204,11 @@ public final class LiveSiloClient: SiloClientProtocol {
         // The library wipes the bytes it was handed; this wipes them again on every way out,
         // including the ones that never reach the library.
         defer { value.wipe() }
-        return try mutate { h, out in
-            withSiloStr(name) { nameStr in
-                withSiloStrs(allowedHosts) { hosts in
-                    value.withMutableBytes { bytes in
+        let raw = try handle.openRaw()
+        return try value.consumeAndWipe { (bytes) throws(SiloError) -> SiloAcceptedResult in
+            try mutate(raw: raw) { h, out in
+                withSiloStr(name) { nameStr in
+                    withSiloStrs(allowedHosts) { hosts in
                         silo_secrets_add(
                             h, nameStr, hosts.baseAddress, hosts.count,
                             bytes.baseAddress?.assumingMemoryBound(to: UInt8.self), bytes.count, out)
@@ -190,8 +239,8 @@ public final class LiveSiloClient: SiloClientProtocol {
     // -----------------------------------------------------------------------------------------
 
     public func checkpointsCreate(computer: UInt64, label: String?) throws(SiloError) -> SiloAcceptedResult {
-        guard let label, !label.isEmpty else {
-            // `{NULL, 0}` is no label.
+        guard let label else {
+            // `{NULL, 0}` is no label; an empty text is a label of no bytes.
             return try mutate { silo_checkpoints_create($0, computer, SiloStr(ptr: nil, len: 0), $1) }
         }
         return try mutate { h, out in withSiloStr(label) { silo_checkpoints_create(h, computer, $0, out) } }

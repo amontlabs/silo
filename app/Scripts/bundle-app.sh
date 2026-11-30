@@ -20,8 +20,14 @@ app="$(cd "$here/.." && pwd)"
 "$here/build-engine-lib.sh" safe
 
 cd "$app"
-swift build -c "$config" --product SiloApp
 bin_dir="$(swift build -c "$config" --show-bin-path)"
+# SwiftPM does not count the archive among the link's inputs: a program older than the archive
+# is removed, so swift build links it again with the archive as it is now.
+archive="$app/.zig-out/lib/libsilo_client.a"
+if [[ -f "$bin_dir/SiloApp" && "$archive" -nt "$bin_dir/SiloApp" ]]; then
+  rm -f "$bin_dir/SiloApp"
+fi
+swift build -c "$config" --product SiloApp
 
 bundle="$app/.build/Silo.app"
 rm -rf "$bundle"

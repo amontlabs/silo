@@ -6,47 +6,165 @@ import Synchronization
 /// `silo_client_deinit` at the end.
 ///
 /// The app starts it once with `ensureInitialized()`, which does nothing when it is started
-/// already. Tests start and stop it with `initialize()` and `shutdown()`, and `shutdown()` fails
-/// when the library found a handle or a buffer still open.
+/// already. Tests start and stop it with `initialize()` and `shutdown()`.
+///
+/// Every call into the library runs inside `withActiveCall`, from before the call until every
+/// buffer it returned is copied and freed. `shutdown()` closes every handle still open, which
+/// wakes the calls waiting on them, waits until no call is active, and only then stops the
+/// library: no buffer is freed by the library while this module still reads it, and no buffer
+/// of a library started again is freed by a call of the one before.
 public enum SiloLibrary {
-    private static let started = Mutex<Bool>(false)
+    enum State {
+        case uninitialized
+        case initialized
+        case shuttingDown
+    }
+
+    /// The library's state, the calls under way and the handles open. `cond` guards the rest.
+    final class Gate: @unchecked Sendable {
+        let cond = NSCondition()
+        var state = State.uninitialized
+        var activeCalls = 0
+        var handles: [ObjectIdentifier: (raw: UInt64, handle: WeakHandle)] = [:]
+    }
+
+    struct WeakHandle {
+        weak var handle: SiloClientHandle?
+    }
+
+    static let gate = Gate()
 
     /// Frees of a buffer the library refused. Each is a bug of this module: tests check it
     /// stays 0.
     static let refusedFrees = Atomic<Int>(0)
 
+    /// Called in every call after the library returned and before its buffers are read, for a
+    /// test that holds a call there.
+    static let afterCallHook = Mutex<(@Sendable () -> Void)?>(nil)
+
+    static func afterCall() {
+        let hook = afterCallHook.withLock { $0 }
+        hook?()
+    }
+
     /// Starts the library if it is not started.
     public static func ensureInitialized() throws(SiloError) {
-        try started.withLock { (isStarted: inout Bool) throws(SiloError) in
-            guard !isStarted else { return }
-            try checkStatus(silo_client_init())
-            isStarted = true
-        }
+        try start(failIfStarted: false)
     }
 
     /// Starts the library. Starting it twice is `alreadyInitialized`.
     public static func initialize() throws(SiloError) {
-        try started.withLock { (isStarted: inout Bool) throws(SiloError) in
-            try checkStatus(silo_client_init())
-            isStarted = true
-        }
+        try start(failIfStarted: true)
     }
 
-    /// Stops the library: every handle still open is closed and every buffer freed. Fails with
-    /// `leftOpen` when there were some, and with `notInitialized` when it was not started.
-    public static func shutdown() throws(SiloError) {
-        try started.withLock { (isStarted: inout Bool) throws(SiloError) in
-            let status = silo_client_deinit()
-            // Stopped, whatever the status says: a stopped library is started again by init.
-            if status.code == Int32(SILO_OK.rawValue) || status.code == Int32(SILO_LEFT_OPEN.rawValue) {
-                isStarted = false
-            }
-            try checkStatus(status)
+    private static func start(failIfStarted: Bool) throws(SiloError) {
+        let g = gate
+        g.cond.lock()
+        defer { g.cond.unlock() }
+        while g.state == .shuttingDown { g.cond.wait() }
+        if g.state == .initialized {
+            guard failIfStarted else { return }
+            throw .failed(.alreadyInitialized, message: "already_initialized")
         }
+        try checkStatus(silo_client_init())
+        g.state = .initialized
+        g.cond.broadcast()
+    }
+
+    /// Stops the library. Every handle still open is closed first, which wakes the calls that
+    /// wait on it; the library is stopped once every call has returned and freed its buffers.
+    /// Fails with `notInitialized` when it was not started, and with `leftOpen` when the library
+    /// still found a handle or a buffer, which is a bug of this module.
+    public static func shutdown() throws(SiloError) {
+        let g = gate
+        g.cond.lock()
+        defer { g.cond.unlock() }
+        while g.state == .shuttingDown { g.cond.wait() }
+        guard g.state == .initialized else { throw .failed(.notInitialized, message: "not_initialized") }
+        g.state = .shuttingDown
+        while true {
+            if !g.handles.isEmpty {
+                let open = Array(g.handles.values)
+                g.handles.removeAll()
+                g.cond.unlock()
+                for entry in open {
+                    entry.handle.handle?.markClosedByLibrary()
+                    closeInLibrary(entry.raw)
+                }
+                g.cond.lock()
+                continue
+            }
+            if g.activeCalls > 0 {
+                g.cond.wait()
+                continue
+            }
+            break
+        }
+        // No call is active and none can start: the library frees nothing anyone still reads.
+        let status = silo_client_deinit()
+        g.state = .uninitialized
+        g.cond.broadcast()
+        try checkStatus(status)
     }
 
     public static var isInitialized: Bool {
-        started.withLock { $0 }
+        gate.cond.lock()
+        defer { gate.cond.unlock() }
+        return gate.state == .initialized
+    }
+
+    /// Runs `body`, a call into the library and the reading and freeing of what it returned,
+    /// as an active call: `shutdown()` waits for it. Refused with `notInitialized` when the
+    /// library is not started or is stopping.
+    static func withActiveCall<R>(_ body: () throws(SiloError) -> R) throws(SiloError) -> R {
+        let g = gate
+        g.cond.lock()
+        guard g.state == .initialized else {
+            g.cond.unlock()
+            throw .failed(.notInitialized, message: "not_initialized")
+        }
+        g.activeCalls += 1
+        g.cond.unlock()
+        defer {
+            g.cond.lock()
+            g.activeCalls -= 1
+            g.cond.broadcast()
+            g.cond.unlock()
+        }
+        return try body()
+    }
+
+    /// Records an open handle, so that `shutdown()` closes it. Called inside the active call
+    /// that opened it.
+    static func register(_ handle: SiloClientHandle, raw: UInt64) {
+        gate.cond.lock()
+        defer { gate.cond.unlock() }
+        gate.handles[ObjectIdentifier(handle)] = (raw, WeakHandle(handle: handle))
+    }
+
+    /// Closes the handle `id` in the library, unless `shutdown()` already did or the library is
+    /// stopped, which closed it. A close counts as an active call even while the library stops,
+    /// so the library is never stopped under it.
+    static func close(_ id: ObjectIdentifier) {
+        let g = gate
+        g.cond.lock()
+        guard let entry = g.handles.removeValue(forKey: id), g.state != .uninitialized else {
+            g.cond.unlock()
+            return
+        }
+        g.activeCalls += 1
+        g.cond.unlock()
+        closeInLibrary(entry.raw)
+        g.cond.lock()
+        g.activeCalls -= 1
+        g.cond.broadcast()
+        g.cond.unlock()
+    }
+
+    private static func closeInLibrary(_ raw: UInt64) {
+        let status = silo_client_close(raw)
+        var message = status.message
+        freeBuffer(&message)
     }
 }
 

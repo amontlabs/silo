@@ -1,82 +1,137 @@
 internal import CSiloClient
 import Foundation
-import Synchronization
 
-/// One `SiloClient` handle of `libsilo_client`, closed at most once: by `close()` or when the
-/// object goes away.
+/// One `SiloClient` handle of `libsilo_client`, closed at most once: by `close()`, by
+/// `SiloLibrary.shutdown()`, or when the object goes away.
 ///
-/// The lock guards only whether the handle is open. No call to the library runs under it, so
+/// The lock guards only the handle's own state. No call to the library runs under it, so
 /// `close()` returns at once even while another thread waits in `silo_engine_follow`: the library
-/// wakes that call, which then fails with `handleClosed`.
-public final class SiloClientHandle: Sendable {
+/// wakes that call, which then fails with `handleClosed`. A second `close()` waits for the first
+/// to finish, so once any `close()` has returned the library refuses every call on the handle.
+public final class SiloClientHandle: @unchecked Sendable {
     private enum State {
         case open(UInt64)
-        case closed(UInt64)
+        case closing
+        case closed
     }
 
-    private let state: Mutex<State>
+    // `cond` guards every stored property below it.
+    private let cond = NSCondition()
+    private var state: State
+    /// Events were applied by the library and not handed to the caller whole: the next
+    /// `follow` says `resync`, until a `snapshot` succeeds.
+    private var owesResync = false
+    /// Where the last `follow` found the state, for a `resync` that does not reach the library.
+    private var lastHistory = HistoryId(hi: 0, lo: 0)
+    private var lastSeq: UInt64 = 0
 
     private init(raw: UInt64) {
-        state = Mutex(.open(raw))
+        state = .open(raw)
     }
 
     /// A handle with a raw id the library may never have issued, for tests of its refusals.
     static func wrapping(raw: UInt64) -> SiloClientHandle {
-        SiloClientHandle(raw: raw)
+        let handle = SiloClientHandle(raw: raw)
+        SiloLibrary.register(handle, raw: raw)
+        return handle
     }
 
     /// Connects to the engine whose data directory is `dataDirectory` and opens a session. The
     /// library must be started (`SiloLibrary`).
     public static func open(dataDirectory: String) throws(SiloError) -> SiloClientHandle {
-        var raw: UInt64 = 0
-        let status = LargeStack.run { withSiloStr(dataDirectory) { silo_client_open($0, &raw) } }
-        try checkStatus(status)
-        return SiloClientHandle(raw: raw)
+        try SiloLibrary.withActiveCall { () throws(SiloError) -> SiloClientHandle in
+            var raw: UInt64 = 0
+            let status = try LargeStack.run { withSiloStr(dataDirectory) { silo_client_open($0, &raw) } }
+            SiloLibrary.afterCall()
+            try checkStatus(status)
+            let handle = SiloClientHandle(raw: raw)
+            SiloLibrary.register(handle, raw: raw)
+            return handle
+        }
     }
 
     deinit {
         close()
     }
 
-    /// The raw id to pass to the library. A closed handle still passes its id: the library
-    /// answers `handleClosed` for it, as it does for a close on another thread mid-call.
-    var raw: UInt64 {
-        state.withLock { s in
-            switch s {
-            case .open(let raw), .closed(let raw): raw
-            }
-        }
+    /// The raw id to pass to the library, or `handleClosed` once the handle is closing.
+    func openRaw() throws(SiloError) -> UInt64 {
+        cond.lock()
+        defer { cond.unlock() }
+        guard case .open(let raw) = state else { throw .failed(.handleClosed, message: "handle_closed") }
+        return raw
     }
 
     public var isClosed: Bool {
-        state.withLock { s in
-            if case .closed = s { return true }
-            return false
+        cond.lock()
+        defer { cond.unlock() }
+        if case .open = state { return false }
+        return true
+    }
+
+    /// Closes the handle, once. A call while another close runs waits for it.
+    public func close() {
+        cond.lock()
+        switch state {
+        case .closed:
+            cond.unlock()
+            return
+        case .closing:
+            while case .closing = state { cond.wait() }
+            cond.unlock()
+            return
+        case .open:
+            state = .closing
+            cond.unlock()
+        }
+        SiloLibrary.close(ObjectIdentifier(self))
+        cond.lock()
+        state = .closed
+        cond.broadcast()
+        cond.unlock()
+    }
+
+    /// The library closed the handle as it stopped.
+    func markClosedByLibrary() {
+        cond.lock()
+        defer { cond.unlock() }
+        if case .open = state {
+            state = .closed
+            cond.broadcast()
         }
     }
 
-    /// Closes the handle, once. Later calls do nothing.
-    public func close() {
-        let toClose: UInt64? = state.withLock { s in
-            guard case .open(let raw) = s else { return nil }
-            s = .closed(raw)
-            return raw
-        }
-        guard let raw = toClose else { return }
-        // A library already stopped closed the handle itself; its status is freed and dropped.
-        let status = silo_client_close(raw)
-        var message = status.message
-        freeBuffer(&message)
+    // -----------------------------------------------------------------------------------------
+    // What `follow` owes the caller
+    // -----------------------------------------------------------------------------------------
+
+    /// Whether the next `follow` must say `resync`, and where the state last was.
+    var pendingResync: (history: HistoryId, seq: UInt64)? {
+        cond.lock()
+        defer { cond.unlock() }
+        return owesResync ? (lastHistory, lastSeq) : nil
+    }
+
+    func noteFollow(history: HistoryId, seq: UInt64) {
+        cond.lock()
+        defer { cond.unlock() }
+        lastHistory = history
+        lastSeq = seq
+    }
+
+    func setOwesResync(_ owes: Bool) {
+        cond.lock()
+        defer { cond.unlock() }
+        owesResync = owes
     }
 }
 
-/// Calls `body` with `text` as a borrowed `SiloStr`, valid during the call only.
+/// Calls `body` with `text` as a borrowed `SiloStr`, valid during the call only. Its pointer is
+/// never NULL, even for empty text: `{NULL, 0}` means "none" to some calls.
 func withSiloStr<R>(_ text: String, _ body: (SiloStr) throws -> R) rethrows -> R {
-    var copy = text
-    return try copy.withUTF8 { bytes in
-        try bytes.withMemoryRebound(to: CChar.self) { chars in
-            try body(SiloStr(ptr: chars.baseAddress, len: chars.count))
-        }
+    try text.utf8CString.withUnsafeBufferPointer { chars in
+        // The last byte is the 0 the C string ends with, which the text does not count.
+        try body(SiloStr(ptr: chars.baseAddress, len: chars.count - 1))
     }
 }
 
@@ -89,9 +144,11 @@ func withSiloStrs<R>(_ texts: [String], _ body: (UnsafeBufferPointer<SiloStr>) t
         bytes.append(contentsOf: t.utf8.map { CChar(bitPattern: $0) })
         ranges.append(start..<bytes.count)
     }
+    // One byte more, so the pointer of every text, even an empty one, points into the buffer.
+    bytes.append(0)
     return try bytes.withUnsafeBufferPointer { all in
         let strs = ranges.map { r in
-            SiloStr(ptr: r.isEmpty ? all.baseAddress : all.baseAddress.map { $0 + r.lowerBound }, len: r.count)
+            SiloStr(ptr: all.baseAddress.map { $0 + r.lowerBound }, len: r.count)
         }
         return try strs.withUnsafeBufferPointer { try body($0) }
     }

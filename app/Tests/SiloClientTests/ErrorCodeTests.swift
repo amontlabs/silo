@@ -44,6 +44,21 @@ import Testing
         "inside fact", "outside fact", "block-for-deny",
     ]
 
+    /// Whether `text` holds `word`, or its plural, as a word of its own, not inside a longer one.
+    static func says(_ text: String, _ word: String) -> Bool {
+        text.range(of: "\\b\(NSRegularExpression.escapedPattern(for: word))(?:s|es)?\\b", options: .regularExpression) != nil
+    }
+
+    @Test func theBannedWordCheckFindsWordsNotParts() {
+        #expect(Self.says("a safe place", "safe"))
+        #expect(Self.says("open the door.", "door"))
+        #expect(Self.says("two doors", "door"))
+        #expect(Self.says("block-for-deny here", "block-for-deny"))
+        #expect(!Self.says("unsafely", "safe"))
+        #expect(!Self.says("watchful hooks", "watch"))
+        #expect(!Self.says("labeled", "label"))
+    }
+
     @Test func everyMessageIsPlainAndUsesNoBannedWord() {
         var messages = SiloErrorCode.allCases.map(\.userMessage)
         messages.append(SiloError.decodingFailed("x").userMessage)
@@ -54,7 +69,7 @@ import Testing
             #expect(!message.contains("_"), "an engine name leaked into \(message)")
             let lower = message.lowercased()
             for word in Self.bannedWords {
-                #expect(!lower.contains(word), "\(message) says \(word)")
+                #expect(!Self.says(lower, word), "\(message) says \(word)")
             }
         }
         // Each code says something of its own.

@@ -8,8 +8,9 @@ import Foundation
 /// and its mirror show no byte of it. The bytes live in one allocation that never moves, so no
 /// copy of them is left behind unwiped, as a growing `Array` or `Data` would leave.
 public final class SecretBytes: @unchecked Sendable {
-    // `lock` guards `storage`'s bytes and `wiped`. `storage` itself never changes.
-    private let lock = NSLock()
+    // `lock` guards `storage`'s bytes and `wiped`. `storage` itself never changes. The lock is
+    // recursive, so `isWiped` and `count` can be read inside `withUnsafeBytes`.
+    private let lock = NSRecursiveLock()
     private let storage: UnsafeMutableRawBufferPointer
     private var wiped = false
 
@@ -50,6 +51,20 @@ public final class SecretBytes: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         wiped = false
+        return try body(storage)
+    }
+
+    /// Hands the bytes to `body`, then wipes them, all under the lock, so no other thread writes
+    /// them between the call and the wipe. Bytes already wiped are refused with
+    /// `invalidArgument` and `body` never runs: zeros are never handed on as a secret.
+    func consumeAndWipe<R>(_ body: (UnsafeMutableRawBufferPointer) throws(SiloError) -> R) throws(SiloError) -> R {
+        lock.lock()
+        defer {
+            Self.zero(storage)
+            wiped = true
+            lock.unlock()
+        }
+        guard !wiped else { throw .failed(.invalidArgument, message: "secret was already wiped") }
         return try body(storage)
     }
 

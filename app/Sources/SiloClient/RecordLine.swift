@@ -87,9 +87,12 @@ public enum RecordLineKind: Hashable, Sendable {
     case agentSummary
     case other(String)
 
-    public init(rawValue: String) {
+    /// The kind a line names. Only a line whose source is an engine event names an engine
+    /// event: the same name on a line from outside the engine is kept as `other`, so nothing
+    /// written from outside is ever read as the engine's.
+    public init(rawValue: String, fromEngine: Bool = true) {
         if let e = SiloEventKind(rawValue: rawValue) {
-            self = .event(e)
+            self = fromEngine ? .event(e) : .other(rawValue)
             return
         }
         switch rawValue {
@@ -138,8 +141,9 @@ public enum RecordScope: Hashable, Sendable {
 
 /// Where a line comes from.
 public enum RecordSource: Hashable, Sendable {
-    /// An event of the engine, by its number in its history.
-    case engineEvent(seq: UInt64, history: String)
+    /// An event of the engine, by its number in its history. Records of the first version name
+    /// no history (`old-records-stay-readable`).
+    case engineEvent(seq: UInt64, history: String?)
     /// Something outside the engine, by name: a driver, a probe.
     case outside(String)
 }
@@ -176,18 +180,20 @@ public struct RecordLine: Hashable, Sendable {
     /// For `computer_checkpoint`: the text the checkpoint was asked for with, if any.
     public var label: String? { fields["label"]?.stringValue }
 
-    /// The engine event a line of source `engine_event` records, read back from its fields.
-    /// nil for a line from outside the engine.
+    /// The engine event a fact of source `engine_event` records, read back from its fields.
+    /// nil for any other line. Fails for a line that does not carry every field of its event,
+    /// as the lines of the first version do not.
     public func engineEvent() throws(SiloError) -> SiloEvent? {
-        guard case .engineEvent = source, case .event(let kind) = kind else { return nil }
+        guard self.is == .fact, case .engineEvent = source, case .event(let kind) = kind else { return nil }
         var data: [String: JSONValue] = [:]
         for (key, value) in fields {
-            switch key {
-            case "computer_id": data["computer"] = value
-            case "operation_kind", "port_kind": data["kind"] = value
-            case "taken", "label":
-                // Added to a checkpoint's line by the recorder; the event itself has neither.
-                if kind != .computerCheckpoint { data[key] = value }
+            switch (key, kind) {
+            // The recorder renames the event's own `computer` and `kind`, which name the line.
+            case ("computer_id", _): data["computer"] = value
+            case ("operation_kind", .operationStarted): data["kind"] = value
+            case ("port_kind", .portOpening): data["kind"] = value
+            // Added to a checkpoint's line by the recorder; the event itself has neither.
+            case ("taken", .computerCheckpoint), ("label", .computerCheckpoint): continue
             default: data[key] = value
             }
         }
@@ -202,9 +208,11 @@ public struct RecordLine: Hashable, Sendable {
 
     /// Reads one line. Fails on anything that is not a whole line of version 1.
     public static func decode(line: String) throws(SiloError) -> RecordLine {
+        let bytes = Data(line.utf8)
+        try SiloJSON.checkDepth(bytes)
         let object: [String: JSONValue]
         do {
-            object = try JSONDecoder().decode([String: JSONValue].self, from: Data(line.utf8))
+            object = try JSONDecoder().decode([String: JSONValue].self, from: bytes)
         } catch {
             throw .decodingFailed("RecordLine: \(SiloJSON.describe(error))")
         }
@@ -212,7 +220,7 @@ public struct RecordLine: Hashable, Sendable {
         guard let vNumber = object["v"]?.int64Value else { throw fail("no v") }
         guard vNumber == Int64(SiloJSON.version) else { throw .unsupportedVersion(Int(clamping: vNumber)) }
         guard let seq = object["seq"]?.uint64Value else { throw fail("no seq") }
-        guard let prev = object["prev"]?.stringValue else { throw fail("no prev") }
+        guard let prev = object["prev"]?.stringValue, isLowerHex(prev, count: 64) else { throw fail("no prev") }
         guard let timeString = object["time"]?.stringValue, let timeNs = parseRFC3339(timeString) else {
             throw fail("no time")
         }
@@ -224,8 +232,12 @@ public struct RecordLine: Hashable, Sendable {
         if let name = sourceObject["outside"]?.stringValue, sourceObject.count == 1 {
             source = .outside(name)
         } else if let eventSeq = sourceObject["engine_event"]?.uint64Value,
-                  let history = sourceObject["history"]?.stringValue, HistoryId(hex: history) != nil,
-                  sourceObject.count == 2 {
+                  sourceObject.keys.allSatisfy({ $0 == "engine_event" || $0 == "history" }) {
+            var history: String?
+            if let value = sourceObject["history"] {
+                guard let text = value.stringValue, HistoryId(hex: text) != nil else { throw fail("unknown source") }
+                history = text
+            }
             source = .engineEvent(seq: eventSeq, history: history)
         } else {
             throw fail("unknown source")
@@ -238,7 +250,7 @@ public struct RecordLine: Hashable, Sendable {
             v: Int(vNumber), seq: seq, prev: prev,
             time: Date(timeIntervalSince1970: TimeInterval(timeNs) / 1_000_000_000),
             timeString: timeString, timeNs: timeNs, computer: scope, source: source, is: isValue,
-            kind: RecordLineKind(rawValue: kindText),
+            kind: RecordLineKind(rawValue: kindText, fromEngine: { if case .engineEvent = source { true } else { false } }()),
             fields: object.filter { !commonKeys.contains($0.key) },
             raw: line)
     }
@@ -298,6 +310,10 @@ public func parseRFC3339(_ text: String) -> Int64? {
     let (total, overflow2) = ns.addingReportingOverflow(frac)
     guard !overflow2, total <= UInt64(Int64.max) else { return nil }
     return Int64(total)
+}
+
+private func isLowerHex(_ text: String, count: Int) -> Bool {
+    text.utf8.count == count && text.utf8.allSatisfy { ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x61 && $0 <= 0x66) }
 }
 
 private func parseDecimalDigits(_ bytes: ArraySlice<UInt8>) -> UInt64? {

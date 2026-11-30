@@ -323,7 +323,7 @@ public enum ExportOutput: Hashable, Sendable {
             return .inlineText(text)
         }
         let w = try SiloJSON.decode(Written.self, from: data)
-        guard w.kind == "written" else { throw .decodingFailed("ExportOutput: kind \(w.kind)") }
+        guard w.kind == "written" else { throw .decodingFailed("ExportOutput: not a written export") }
         return .written(path: w.data)
     }
 
