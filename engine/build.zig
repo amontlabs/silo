@@ -42,7 +42,7 @@ const modules = [_]Mod{
     .{ .name = "test_engine", .root = "test/engine_test.zig", .imports = &suite_imports, .header = true, .step = "test-engine", .about = "The engine's loop: durability, replay, restart and the record" },
     .{ .name = "test_oom", .root = "test/oom_test.zig", .imports = &suite_imports, .step = "test-oom", .about = "Every allocation of every entry point that allocates, failed" },
     .{ .name = "test_fuzz", .root = "test/fuzz_test.zig", .imports = &suite_imports, .step = "test-fuzz", .about = "Every parser on its corpus, its limits and its round trips; with --fuzz, fuzzed" },
-    .{ .name = "e2e_engine", .root = "test/e2e_engine.zig", .imports = &.{ "engine", "io", "drivers", "recorder", "receipts", "loop", "client", "support" }, .step = "test-e2e-engine", .about = "The test-only E2E engine harness: its command line, its commands and its lifecycle" },
+    .{ .name = "e2e_engine", .root = "test/e2e_engine.zig", .imports = &.{ "engine", "io", "drivers", "recorder", "loop", "client", "support" }, .step = "test-e2e-engine", .about = "The test-only E2E engine harness: its command line, its commands and its lifecycle" },
 };
 
 /// What the suites of `test/` import: every module of the engine.
@@ -157,6 +157,8 @@ pub fn build(b: *std.Build) void {
     // its own step installs it: it is not a product, and `zig build` never installs it.
     const e2e_exe = b.addExecutable(.{ .name = "silo-e2e-engine", .root_module = moduleOf(made, "e2e_engine") });
     const install_e2e = b.addInstallArtifact(e2e_exe, .{});
+    // `zig build test` compiles it, its `main` among it, and installs nothing.
+    test_step.dependOn(&e2e_exe.step);
     b.step("e2e-engine", "Build the test-only E2E engine harness, the engine with a mock driver").dependOn(&install_e2e.step);
 }
 
