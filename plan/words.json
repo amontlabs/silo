@@ -194,5 +194,9 @@
   {
     "word": "gap",
     "means": "Facts or reports that were lost, or that a source could not see, recorded as missing."
+  },
+  {
+    "word": "receipt",
+    "means": "The unopinionated account of what happened between two checkpoints of a computer, or from an ancestor checkpoint to a fork, made from the record and checkpoint diffs."
   }
 ]
