@@ -33,6 +33,23 @@ public struct EngineConnection: Sendable {
     public let id: UInt64
     let session: any SiloClientProtocol
     let reader: any SiloClientProtocol
+    /// Set once an action on `session` failed in a way that may have moved it to another
+    /// history, or once the connection is closed: no later action is sent on it. Actions run one
+    /// at a time, and the one that fails sets this before the next may start.
+    let poison = PoisonFlag()
+
+    public var isPoisoned: Bool { poison.isSet }
+}
+
+/// A flag that is set once and read from any thread.
+final class PoisonFlag: Sendable {
+    private let flag = Atomic<Bool>(false)
+
+    var isSet: Bool { flag.load(ordering: .sequentiallyConsistent) }
+
+    func set() {
+        flag.store(true, ordering: .sequentiallyConsistent)
+    }
 }
 
 /// What the session tells the store. Every call comes on the main actor, in order.
@@ -75,6 +92,8 @@ public final class EngineSessionController: Sendable {
         /// and calls nothing.
         var runId: UInt64 = 0
         var loop: Task<Void, Never>?
+        /// Loops stopped and not yet ended, by run; `stop` waits for each.
+        var retiring: [UInt64: Task<Void, Never>] = [:]
         var active: EngineConnection?
         var nextConnectionId: UInt64 = 0
         /// The connection the store asked to replace.
@@ -117,6 +136,11 @@ public final class EngineSessionController: Sendable {
         state.withLock { $0.active?.id }
     }
 
+    /// The id of the last connection opened, live or not; 0 before the first.
+    public var highestConnectionId: UInt64 {
+        state.withLock { $0.nextConnectionId }
+    }
+
     /// Starts the loop. Calling it while it runs does nothing.
     @MainActor
     func start(delegate: EngineSessionDelegate) {
@@ -125,34 +149,40 @@ public final class EngineSessionController: Sendable {
             s.runId += 1
             let run = s.runId
             let box = DelegateBox(delegate)
-            s.loop = Task.detached { [self] in await self.run(run, box) }
+            s.loop = Task.detached { [self] in
+                await self.run(run, box)
+                self.state.withLock { _ = $0.retiring.removeValue(forKey: run) }
+            }
         }
     }
 
-    /// Ends the loop and closes the connection. Returns once the loop has ended.
+    /// Ends the loop and closes the connection. Returns once every loop stopped so far, by this
+    /// call or an earlier one, has ended.
     public func stop() async {
-        let loop = shutDown()
-        await loop?.value
+        for loop in shutDown() { await loop.value }
     }
 
-    /// Ends the loop and closes the connection without waiting: for a store that is freed.
+    /// Ends the loop and closes the connection at once, without waiting, and returns every loop
+    /// still ending. A `start` after it starts a new loop, which the old one never touches.
     @discardableResult
-    func shutDown() -> Task<Void, Never>? {
-        let (loop, active, waiter, timer) = state.withLock { s in
+    func shutDown() -> [Task<Void, Never>] {
+        let (retiring, active, waiter, timer) = state.withLock { s in
+            if let loop = s.loop { s.retiring[s.runId] = loop }
             s.runId += 1
-            let taken = (s.loop, s.active, s.waiter?.continuation, s.timer)
+            let taken = (Array(s.retiring.values), s.active, s.waiter?.continuation, s.timer)
             s.loop = nil
             s.active = nil
             s.waiter = nil
             s.timer = nil
             return taken
         }
-        loop?.cancel()
+        for loop in retiring { loop.cancel() }
         timer?.cancel()
+        active?.poison.set()
         active?.session.close()
         active?.reader.close()
         waiter?.resume()
-        return loop
+        return retiring
     }
 
     /// Connects again now, without waiting out the rest of a backoff.
@@ -178,6 +208,7 @@ public final class EngineSessionController: Sendable {
             s.wakeRequested = true
             return a
         }
+        active?.poison.set()
         active?.session.close()
         active?.reader.close()
         return active != nil
@@ -215,9 +246,15 @@ public final class EngineSessionController: Sendable {
     private func run(_ run: UInt64, _ box: DelegateBox) async {
         var delay = reconnectBackoff.initial
         var reason: ResyncReason?
+        // A connection that worked and is replaced at once shows as being replaced now; any
+        // other shows as connecting only once the engine answered, so an engine that cannot be
+        // reached stays shown as disconnected while the loop tries again.
+        var replacing = false
         while isCurrent(run) {
             let why = reason
-            await deliver(run, box) { $0.sessionConnecting(reason: why) }
+            if replacing {
+                await deliver(run, box) { $0.sessionConnecting(reason: why) }
+            }
             let factory = clientFactory
             let opened = await offMain { () throws(SiloError) -> EngineConnectionPair in
                 let session = try factory()
@@ -234,7 +271,8 @@ public final class EngineSessionController: Sendable {
                 if case .failure(let error) = opened {
                     await deliver(run, box) { $0.sessionDisconnected(error) }
                 }
-                await wait(delay)
+                replacing = false
+                await wait(run, delay)
                 delay = reconnectBackoff.next(after: delay)
                 continue
             }
@@ -250,6 +288,9 @@ public final class EngineSessionController: Sendable {
                 pair.reader.close()
                 break
             }
+            if !replacing {
+                await deliver(run, box) { $0.sessionConnecting(reason: why) }
+            }
 
             let ending = await serve(connection, run, box, onLive: {
                 delay = reconnectBackoff.initial
@@ -259,6 +300,7 @@ public final class EngineSessionController: Sendable {
                 if s.active?.id == connection.id { s.active = nil }
                 if s.restartRequested == connection.id { s.restartRequested = nil }
             }
+            connection.poison.set()
             connection.session.close()
             connection.reader.close()
             guard isCurrent(run) else { break }
@@ -267,14 +309,17 @@ public final class EngineSessionController: Sendable {
                 return
             case .historyChanged:
                 reason = .historyMismatch
+                replacing = true
             case .restartRequested:
                 reason = .outcomeUnknown
+                replacing = true
             case .failed(let error):
                 reason = error.code == .sessionEvicted ? .sessionEvicted : .reconnected
+                replacing = false
                 await deliver(run, box) { $0.sessionDisconnected(error) }
                 // An evicted session connects again at once: the engine is there.
                 if error.code != .sessionEvicted {
-                    await wait(delay)
+                    await wait(run, delay)
                     delay = reconnectBackoff.next(after: delay)
                 }
             }
@@ -352,16 +397,16 @@ public final class EngineSessionController: Sendable {
     }
 
     /// Waits `delay`, or less if `reconnectNow`, `restartConnection` or `stop` is called.
-    private func wait(_ delay: Duration) async {
+    private func wait(_ run: UInt64, _ delay: Duration) async {
         let skip = state.withLock { s in
-            let skip = s.wakeRequested || delay <= .zero
+            let skip = s.wakeRequested || delay <= .zero || s.runId != run
             s.wakeRequested = false
             return skip
         }
         if skip || Task.isCancelled { return }
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             let id: UInt64? = state.withLock { s in
-                if s.wakeRequested || s.loop == nil {
+                if s.wakeRequested || s.runId != run {
                     s.wakeRequested = false
                     return nil
                 }

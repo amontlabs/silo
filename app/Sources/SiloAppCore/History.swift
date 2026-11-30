@@ -113,7 +113,9 @@ public enum HistoryBuilder {
 
         var key: String {
             if let history { return "\(history):\(eventSeq)" }
-            if case .record(let line) = source { return "line:\(line)" }
+            // A line of the first version names no history; its number counts within its
+            // computer's record only.
+            if case .record(let line) = source { return "line:\(scope.map { "c\($0)" } ?? "engine"):\(line)" }
             return "event:\(eventSeq)"
         }
     }
@@ -137,8 +139,11 @@ public enum HistoryBuilder {
     /// `names` holds the name of every computer seen in this history, dropped ones too.
     /// Entries come newest first: the shown history's in the engine's order, and before them,
     /// oldest at the end, what the record holds of earlier histories, by time.
+    /// `completeComputers` are those whose record was read whole: every event naming them is in
+    /// `recordItems`.
     public static func build(
-        recordItems: [Item], liveEvents: [EventRecord], projection: SiloProjection?, names: [UInt64: String]
+        recordItems: [Item], liveEvents: [EventRecord], projection: SiloProjection?, names: [UInt64: String],
+        completeComputers: Set<UInt64> = []
     ) -> [HistoryEntry] {
         let current = projection?.history
         var seen = Set<String>()
@@ -175,7 +180,12 @@ public enum HistoryBuilder {
             }
         }
         var walk = Walk(projection: projection, names: names)
+        var previous: UInt64?
         for item in mine {
+            // Events are missing before this one: what was known of a computer whose record is
+            // not read whole may have changed unseen.
+            if let previous, item.eventSeq > previous + 1 { walk.forget(except: completeComputers) }
+            previous = item.eventSeq
             if let e = walk.entry(for: item) { entries.append(e) }
         }
         return entries.reversed()
@@ -193,12 +203,25 @@ public enum HistoryBuilder {
         var operationComputer: [UInt64: UInt64] = [:]
         /// The highest checkpoint number seen: a checkpoint just taken has a higher one.
         var maxCheckpoint: UInt64 = 0
+        /// Every checkpoint number seen.
+        var knownCheckpoints = Set<UInt64>()
+        /// The computers whose holding operation already moved them to a checkpoint.
+        var movedInOperation = Set<UInt64>()
         var portComputers: [UInt64: (computer: UInt64, guestPort: UInt16)] = [:]
 
         init(projection: SiloProjection?, names: [UInt64: String]) {
             self.projection = projection
             self.names = names
             for s in projection?.secrets ?? [] { secretNames[s.id] = s.name }
+        }
+
+        /// Forgets what was known of each computer but those in `keep`.
+        mutating func forget(except keep: Set<UInt64>) {
+            states = states.filter { keep.contains($0.key) }
+            modes = modes.filter { keep.contains($0.key) }
+            holding = holding.filter { keep.contains($0.key) }
+            operationComputer = operationComputer.filter { keep.contains($0.value) }
+            movedInOperation = movedInOperation.filter { keep.contains($0) }
         }
 
         func name(_ c: UInt64) -> String { names[c] ?? "computer \(c)" }
@@ -230,6 +253,7 @@ public enum HistoryBuilder {
                 states[e.computer] = e.state
                 if let cp = e.parentCheckpoint {
                     maxCheckpoint = max(maxCheckpoint, cp)
+                    knownCheckpoints.insert(cp)
                     return make(.fork, e.computer, "Forked \(e.name) from checkpoint #\(cp)")
                 }
                 return make(.lifecycle, e.computer, "Set up \(e.name)")
@@ -253,11 +277,17 @@ public enum HistoryBuilder {
             case .operationStarted(let e):
                 if let c = e.computer {
                     operationComputer[e.op] = c
-                    if e.holdsComputer { holding[c] = e.kind }
+                    if e.holdsComputer {
+                        holding[c] = e.kind
+                        movedInOperation.remove(c)
+                    }
                 }
                 return nil
             case .operationFinished(let op, _):
-                if let c = operationComputer.removeValue(forKey: op) { holding[c] = nil }
+                if let c = operationComputer.removeValue(forKey: op) {
+                    holding[c] = nil
+                    movedInOperation.remove(c)
+                }
                 return nil
             case .computerCheckpoint(let e):
                 let taken: Bool
@@ -265,12 +295,21 @@ public enum HistoryBuilder {
                     taken = flag
                 } else if holding[e.computer] == .createCheckpoint {
                     taken = true
+                } else if holding[e.computer] == .restoreCheckpoint {
+                    // A restore may first save the state it leaves, a checkpoint never seen,
+                    // then go back to one that exists: a checkpoint seen before, or the second
+                    // one of the operation, is the one gone back to.
+                    taken = !knownCheckpoints.contains(e.checkpoint) && !movedInOperation.contains(e.computer)
+                        && e.checkpoint > maxCheckpoint
                 } else {
-                    // A checkpoint just taken has a number higher than any before it; one gone
-                    // back to has been seen, or is older than the one the computer was at.
+                    // No operation says: a checkpoint just taken has a number higher than any
+                    // before it; one gone back to has been seen, or is older.
                     taken = e.checkpoint > maxCheckpoint && e.checkpoint > (e.parent ?? 0)
                 }
+                if holding[e.computer] != nil { movedInOperation.insert(e.computer) }
                 maxCheckpoint = max(maxCheckpoint, e.checkpoint, e.parent ?? 0)
+                knownCheckpoints.insert(e.checkpoint)
+                if let parent = e.parent { knownCheckpoints.insert(parent) }
                 let row = settled(e.computer)
                 if taken {
                     let named = item.label.flatMap { $0.isEmpty ? nil : " (\($0))" } ?? ""

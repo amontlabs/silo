@@ -359,7 +359,12 @@ final class FakeEngine: @unchecked Sendable {
             try check(client)
             // The session stays on its history: a call made for another history is never
             // carried out on this one.
-            if client.sessionHistory != state.history { throw .failed(.outcomeUnknown, message: "outcome_unknown") }
+            // The library then registers the handle again, on the new history (`client.zig`):
+            // the next call on it is carried out there.
+            if client.sessionHistory != state.history {
+                client.sessionHistory = state.history
+                throw .failed(.outcomeUnknown, message: "outcome_unknown")
+            }
         } else if !up {
             throw .failed(.engineUnreachable, message: "")
         }
@@ -744,10 +749,16 @@ final class FakeEngine: @unchecked Sendable {
     private func slowRead(_ client: FakeClient) {
         let ticket = readsReleased
         let deadline = Date().addingTimeInterval(5)
+        readsWaiting += 1
+        cond.broadcast()
         while holdReads && readsReleased == ticket && !client.closed {
             if !cond.wait(until: deadline) { break }
         }
+        readsWaiting -= 1
     }
+
+    /// How many reads are held.
+    private(set) var readsWaiting = 0
 
     func read<T>(_ client: FakeClient, slow: Bool = false, _ body: (FakeEngine) throws(SiloError) -> T) throws(SiloError) -> T {
         cond.lock()
@@ -957,7 +968,7 @@ final class FakeClient: SiloClientProtocol, @unchecked Sendable {
     func receiptsExport(
         receipt: UInt64, format: ExportFormat, includeRecord: Bool, includeDiffs: Bool, destPath: String?
     ) throws(SiloError) -> ExportOutput {
-        try engine.read(self) { _ in destPath.map { ExportOutput.written(path: $0) } ?? .inlineText("# Receipt \(receipt)\n") }
+        try engine.read(self, slow: true) { _ in destPath.map { ExportOutput.written(path: $0) } ?? .inlineText("# Receipt \(receipt)\n") }
     }
 
     func close() {

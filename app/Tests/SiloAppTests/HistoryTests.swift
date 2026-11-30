@@ -127,6 +127,46 @@ import Testing
         #expect(entries.allSatisfy { if case .record = $0.source { $0.time != nil } else { false } })
     }
 
+    /// Lines of the first version, which name no history, are told apart by their computer:
+    /// two computers' records number their lines alike.
+    @Test func firstVersionLinesOfTwoComputersAreBothKept() {
+        func line(_ computer: UInt64) -> RecordLine {
+            var object: [String: Any] = [
+                "v": 1, "seq": 1, "prev": String(repeating: "0", count: 64), "time": Wire.rfc3339(1_764_000_000_000_000_000),
+                "computer": "c\(computer)", "source": ["engine_event": 3], "is": "fact", "kind": "host_allowed",
+            ]
+            object["computer_id"] = computer
+            object["host"] = "a.example"
+            do {
+                let data = try JSONSerialization.data(withJSONObject: object)
+                return try RecordLine.decode(line: String(decoding: data, as: UTF8.self))
+            } catch {
+                preconditionFailure("\(error)")
+            }
+        }
+        let entries = HistoryBuilder.build(
+            recordItems: HistoryBuilder.recordItems([line(1), line(2)]), liveEvents: [],
+            projection: Wire.projection(FakeState(history: Self.h, seq: 9)), names: [:])
+        #expect(entries.count == 2)
+    }
+
+    /// After events went missing, what was known of a computer is not trusted: its drop is a
+    /// drop, not a failed setup.
+    @Test func whatWasKnownIsForgottenAcrossMissingEvents() {
+        let records = [
+            Wire.record(1, ends: true, .computerAdded, Self.added(1, "dev-box").1),
+            Wire.record(5, ends: true, .computerDropped, ["computer": 1]),
+        ]
+        let entries = HistoryBuilder.build(
+            recordItems: [], liveEvents: records, projection: Wire.projection(FakeState(history: Self.h, seq: 5)), names: [:])
+        #expect(entries.map(\.title) == ["Dropped dev-box", "Set up dev-box"])
+        // A computer whose record was read whole keeps what was known.
+        let kept = HistoryBuilder.build(
+            recordItems: [], liveEvents: records, projection: Wire.projection(FakeState(history: Self.h, seq: 5)), names: [:],
+            completeComputers: [1])
+        #expect(kept.first?.title == "Setup failed for dev-box")
+    }
+
     /// A revert is offered only for a computer that exists, is settled, and would change.
     @Test func revertsAreOfferedOnlyWhenTheyApply() {
         let list = [

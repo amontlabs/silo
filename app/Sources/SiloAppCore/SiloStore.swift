@@ -83,6 +83,13 @@ public final class SiloStore {
     @ObservationIgnored private var liveConnectionId: UInt64 = 0
     /// The events `follow` delivered in this history, for History until the record holds them.
     @ObservationIgnored private var liveEvents: [EventRecord] = []
+    /// Events of this history went by that `liveEvents` does not hold: more came than it keeps,
+    /// or a state read again skipped some.
+    @ObservationIgnored private var liveEventsSkipped = false
+    /// History's events miss something the shown state holds: a secret whose adding is in no
+    /// event read, or a dropped computer whose record was never read and whose setup is in no
+    /// event read.
+    private var historyLacksEvents = false
     static let liveEventsCapacity = 2_000
     /// History's items read from each computer's record, decoded off the main actor.
     @ObservationIgnored private var recordItemsByComputer: [UInt64: [HistoryBuilder.Item]] = [:]
@@ -133,9 +140,12 @@ public final class SiloStore {
     public func stop() async {
         lifecycle += 1
         let mine = lifecycle
-        await session.stop()
-        guard lifecycle == mine else { return }
+        // Everything that stops the run happens here, on the main actor, before any wait: a
+        // `start` that comes while this waits starts a new run that nothing below touches.
+        let retiring = session.shutDown()
         markDisconnected(nil)
+        for loop in retiring { await loop.value }
+        guard lifecycle == mine else { return }
         while let (id, task) = tasks.first {
             await task.value
             tasks[id] = nil
@@ -203,7 +213,12 @@ public final class SiloStore {
 
     /// A state that replaces the one shown: a connection's first, or one read again.
     private func commitWhole(_ snapshot: SiloProjection, whole: Bool, ticket: UInt64) {
-        if projection?.history != snapshot.history { wipeHistory(for: snapshot.history) }
+        if projection?.history != snapshot.history {
+            wipeHistory(for: snapshot.history)
+        } else if let p = projection, snapshot.seq > p.seq {
+            // The events between the two states were not delivered one by one.
+            liveEventsSkipped = true
+        }
         highestObservedOpId = max(highestObservedOpId, snapshot.operations.map(\.id).max() ?? 0)
         show(snapshot)
         setConnection(.live)
@@ -294,6 +309,8 @@ public final class SiloStore {
         historyEntries = []
         pendingActions = []
         liveEvents = []
+        liveEventsSkipped = false
+        historyLacksEvents = false
         recordItemsByComputer = [:]
         recordReadsKept = [:]
         engineStatus = .idle
@@ -332,8 +349,10 @@ public final class SiloStore {
     /// the action is pending until the engine's state shows its end.
     @discardableResult
     public func perform(_ action: UserAction) async -> UInt64? {
+        // A secret's value is wiped whatever happens: sent, refused, or never sent because no
+        // thread could be made or the connection was closed.
+        defer { action.discard() }
         guard isLive, let c = connection, let p = projection else {
-            action.discard()
             toasts.push(.warning, UserText.notConnectedForAction)
             return nil
         }
@@ -344,9 +363,16 @@ public final class SiloStore {
         let client = c.session
         let controller = session
         let limiter = actionLimiter
+        let poison = c.poison
         let answer = await tracked {
             await limiter.run { () throws(SiloError) -> CallAnswer in
+                // Actions run one at a time. One that failed in a way that may have moved the
+                // session to another history set the flag before this one could start.
+                guard !poison.isSet else {
+                    return CallAnswer(result: .failure(.failed(.handleClosed, message: "connection_poisoned")), ticket: 0)
+                }
                 let result = Result { () throws(SiloError) -> SiloAcceptedResult in try action.call(on: client) }
+                if case .failure(let e) = result, Self.outcomeIsUnknown(e) { poison.set() }
                 return CallAnswer(result: result, ticket: controller.currentTicket)
             }
         }
@@ -406,11 +432,13 @@ public final class SiloStore {
                 pendingActions[index].phase = .waitingOp(op, acceptTicket: ticket)
             }
         case .failure(let error) where Self.outcomeIsUnknown(error):
-            pendingActions[index].phase = .unknownOutcome(connection: connection)
+            // Only the state of a connection opened after this answer can say what happened: one
+            // already open, even a replacement, may have read its state before the call landed.
+            let lostAfter = max(connection, session.highestConnectionId)
+            pendingActions[index].phase = .unknownOutcome(connection: lostAfter)
             toasts.push(.warning, UserText.outcomeUnknown(error))
-            // Only a new connection's state can say what happened. A connection already
-            // replaced is left alone, and its replacement settles it.
-            if session.restartConnection(ifCurrent: connection) {
+            if let active = session.activeConnectionId, active <= lostAfter,
+               session.restartConnection(ifCurrent: active), active == self.connection?.id {
                 // The connection shown is being replaced: nothing more is taken from it.
                 epoch += 1
                 self.connection = nil
@@ -437,7 +465,7 @@ public final class SiloStore {
     }
 
     /// The call may or may not have reached the engine.
-    static func outcomeIsUnknown(_ error: SiloError) -> Bool {
+    nonisolated static func outcomeIsUnknown(_ error: SiloError) -> Bool {
         switch error {
         case .decodingFailed, .unsupportedVersion: true
         case .failed(let code, _):
@@ -673,6 +701,7 @@ public final class SiloStore {
             return .failure(.notConnected)
         }
         let reader = c.reader
+        let requestEpoch = epoch
         let answer = await readLimiter.run { () throws(SiloError) -> ExportAnswer in
             var path: String?
             if let destPath {
@@ -683,11 +712,18 @@ public final class SiloStore {
             }
             // The receipt's number is of the history shown; the engine must still have it.
             guard try reader.engineStatus().history == history else { return .refused(.otherHistory) }
-            return .done(try reader.receiptsExport(
-                receipt: receipt, format: format, includeRecord: includeRecord, includeDiffs: includeDiffs, destPath: path))
+            let out = try reader.receiptsExport(
+                receipt: receipt, format: format, includeRecord: includeRecord, includeDiffs: includeDiffs, destPath: path)
+            // A text handed back is of the history the engine had when it answered: if that
+            // changed meanwhile, the text may be of the new one.
+            if path == nil, try reader.engineStatus().history != history { return .refused(.otherHistory) }
+            return .done(out)
         }
         let result: Result<ExportOutput, ExportFailure>
         switch answer {
+        case .success(.done(.inlineText)) where !(epoch == requestEpoch && projection?.history == history && isLive && connection?.id == c.id):
+            // The state shown changed while the text was made: it may not be of the receipt shown.
+            result = .failure(.otherHistory)
         case .success(.done(let out)): result = .success(out)
         case .success(.refused(let f)): result = .failure(f)
         case .failure(let e): result = .failure(.engine(e))
@@ -763,7 +799,29 @@ public final class SiloStore {
     private func rebuildHistory() {
         let items = recordItemsByComputer.keys.sorted().flatMap { recordItemsByComputer[$0] ?? [] }
         historyEntries = HistoryBuilder.build(
-            recordItems: items, liveEvents: liveEvents, projection: projection, names: observedComputerNames)
+            recordItems: items, liveEvents: liveEvents, projection: projection, names: observedComputerNames,
+            completeComputers: Set(recordItemsByComputer.keys))
+        historyLacksEvents = lacksEvents(items)
+    }
+
+    /// Protocol v1 reads no record of the engine's own scope, so a secret's events are only in
+    /// what `follow` delivered; a dropped computer's are in its record or in those events.
+    private func lacksEvents(_ items: [HistoryBuilder.Item]) -> Bool {
+        guard let p = projection else { return false }
+        var secretsAdded = Set<UInt64>()
+        var computersAdded = Set<UInt64>()
+        for event in items.map(\.event) + liveEvents.map(\.event) {
+            switch event {
+            case .secretAdded(let s, _): secretsAdded.insert(s)
+            case .computerAdded(let e): computersAdded.insert(e.computer)
+            default: break
+            }
+        }
+        if p.secrets.contains(where: { !secretsAdded.contains($0.id) }) { return true }
+        let present = Set(p.computers.map(\.id))
+        return observedComputerNames.keys.contains {
+            !present.contains($0) && recordItemsByComputer[$0] == nil && !computersAdded.contains($0)
+        }
     }
 
     /// History as shown: every entry, or one computer's when `historyFilter` is set.
@@ -773,11 +831,11 @@ public final class SiloStore {
     }
 
     /// Whether History may lack entries: a computer's record is not read, is being read, could
-    /// not be read or was cut to its limit. Events `follow` delivered stand in for a record not
-    /// read only in part (the last `liveEventsCapacity`, and none skipped by a state read
-    /// again), so a record not read always makes History partial.
+    /// not be read or was cut to its limit; events went by that the store does not hold; or the
+    /// shown state holds what no event read explains.
     public var historyIsPartial: Bool {
         guard let p = projection else { return true }
+        if liveEventsSkipped || historyLacksEvents { return true }
         return p.computers.contains { c in
             guard let state = recordsByComputer[c.id], let log = state.value else { return true }
             return state.isLoading || state.error != nil || state.unsupportedReason != nil || log.isTruncated
@@ -915,6 +973,7 @@ extension SiloStore: EngineSessionDelegate {
         liveEvents.append(contentsOf: fresh)
         if liveEvents.count > Self.liveEventsCapacity {
             liveEvents.removeFirst(liveEvents.count - Self.liveEventsCapacity)
+            liveEventsSkipped = true
         }
         show(snapshot)
         resolvePending(whole: false, ticket: 0)

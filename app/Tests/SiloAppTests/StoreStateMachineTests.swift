@@ -303,8 +303,8 @@ final class Harness {
         await h.stop()
     }
 
-    /// An outcome that becomes unknown on a connection already replaced settles on its
-    /// replacement, which it never closes; one that becomes unknown while the engine is down
+    /// An outcome that becomes unknown after a replacement connection was already open settles
+    /// only on a connection opened after it; one that becomes unknown while the engine is down
     /// waits for the next connection.
     @Test func anOutcomeUnknownDuringReconnectionResolvesOnTheNewConnection() async throws {
         let h = Harness()
@@ -321,9 +321,11 @@ final class Harness {
         h.engine.locked { h.engine.armOutcomeUnknown = true }
         h.engine.releaseActions()
         _ = await first.value
+        // The replacement may have read its state before the call landed: it settles nothing.
+        #expect(h.store.pendingActions.first?.isUnknown == true)
+        try await h.eventually("a connection after the answer") { h.store.isLiveOn(newerThan: replacement) }
         #expect(h.store.pendingActions.isEmpty)
-        #expect(h.store.session.activeConnectionId == replacement, "a late failure closed the replacement")
-        #expect(h.store.connectionState == .live)
+        try await h.converge("after the late answer")
 
         // The engine goes down while the call waits.
         h.engine.finishAll()
@@ -373,8 +375,9 @@ final class Harness {
         await h.stop()
     }
 
-    /// EngineCrash: the connection drops, the store connects again once the engine is back and
-    /// converges, and a waiting action resolves.
+    /// EngineCrash: the connection drops and stays shown as dropped while the engine cannot be
+    /// reached; the store connects again once the engine is back and converges, and a waiting
+    /// action resolves.
     @Test func aCrashedEngineIsFollowedAgainOnceItIsBack() async throws {
         let h = Harness()
         try await h.start()
@@ -383,6 +386,11 @@ final class Harness {
         #expect(h.store.pendingActions.first?.waitingOp != nil)
         h.engine.crash()
         try await h.eventually("disconnected") { h.disconnected }
+        let shownBefore = h.shownStates.count
+        try await Task.sleep(for: .milliseconds(60))
+        #expect(h.shownStates.dropFirst(shownBefore).allSatisfy {
+            if case .disconnected = $0 { true } else { false }
+        }, "shown as connecting while the engine cannot be reached")
         let value = SecretBytes(copying: Array("v".utf8))
         #expect(await h.store.perform(.addSecret(name: "x", allowedHosts: ["a.example"], value: value)) == nil)
         #expect(value.isWiped)
@@ -568,16 +576,52 @@ final class Harness {
         await h.stop()
     }
 
+    /// A `start` that comes while a `stop` waits for its loop to end leaves a running store,
+    /// 200 times over.
     @Test func aStopRacingAStartLeavesTheNewRunAlone() async throws {
         let h = Harness()
         try await h.start()
         let store = h.store
-        let stopping = Task { @MainActor in await store.stop() }
-        await Task.yield()
-        h.store.start()
-        await stopping.value
-        try await h.converge("running again")
-        #expect(h.store.session.isRunning)
+        for round in 0..<200 {
+            let stopping = Task { @MainActor in await store.stop() }
+            // The stop has done all it does at once and now waits.
+            try await h.eventually("round \(round): stopping") { h.disconnected }
+            h.store.start()
+            await stopping.value
+            try await h.converge("round \(round): running again")
+            #expect(h.store.session.isRunning)
+        }
+        await h.stop()
+    }
+
+    /// Actions queued behind one that fails because the engine was rebuilt never reach the new
+    /// history, though the library moved the handle there (`client.zig`); a secret's value
+    /// queued behind them is still wiped.
+    @Test func actionsQueuedBehindALostOneNeverReachTheNewHistory() async throws {
+        let h = Harness()
+        try await h.start()
+        let a = try await computer(h, "a")
+        let b = try await computer(h, "b")
+        h.engine.locked { h.engine.holdFollow = true }
+        h.engine.rebuild()
+        h.engine.autoFinish = true
+        let value = SecretBytes(copying: Array("queued-value".utf8))
+        let store = h.store
+        let calls = [
+            Task { @MainActor in _ = await store.perform(.drop(computer: a)) },
+            Task { @MainActor in _ = await store.perform(.drop(computer: b)) },
+            Task { @MainActor in _ = await store.perform(.addSecret(name: "late", allowedHosts: ["a.example"], value: value)) },
+        ]
+        for call in calls { await call.value }
+        let engine = h.engine.currentState
+        #expect(engine.computers.contains { $0.id == a } && engine.computers.contains { $0.id == b },
+                "a call of the old history dropped a computer of the new one")
+        #expect(engine.secrets.isEmpty)
+        #expect(value.isWiped)
+        h.engine.autoFinish = false
+        h.engine.releaseFollow()
+        try await h.converge("new history")
+        #expect(h.store.pendingActions.isEmpty)
         await h.stop()
     }
 
@@ -649,6 +693,17 @@ final class Harness {
         h.engine.rebuild()
         #expect(await h.store.exportReceipt(1, format: .markdown) == .failure(.otherHistory))
         h.engine.releaseFollow()
+        try await h.converge("new history")
+
+        // The engine is rebuilt while a text export is made: the text is not kept.
+        h.engine.locked { h.engine.holdReads = true }
+        let store = h.store
+        let inline = Task { @MainActor in await store.exportReceipt(2, format: .markdown) }
+        try await h.eventually("export held") { h.engine.locked { h.engine.readsWaiting } == 1 }
+        h.engine.rebuild()
+        h.engine.locked { h.engine.holdReads = false }
+        h.engine.releaseReads()
+        #expect(await inline.value == .failure(.otherHistory))
         await h.stop()
         #expect(await h.store.exportReceipt(1, format: .markdown) == .failure(.notConnected))
     }
@@ -767,6 +822,28 @@ final class Harness {
         await h.stop()
     }
 
+    /// A secret added before the app connected is in no record the app can read: History says
+    /// it may lack entries. One added while the app follows is explained.
+    @Test func historyIsPartialWhenTheStateHoldsWhatNoEventExplains() async throws {
+        let early = Harness()
+        early.engine.locked {
+            let s = early.engine.id()
+            early.engine.state.secrets.append(.init(id: s, name: "early", hosts: []))
+            early.engine.input([(.secretAdded, ["secret": s, "name": "early"])])
+        }
+        try await early.start()
+        #expect(early.store.historyIsPartial)
+        await early.stop()
+
+        let followed = Harness()
+        try await followed.start()
+        #expect(!followed.store.historyIsPartial)
+        await followed.store.perform(.addSecret(name: "late", allowedHosts: ["a.example"], value: SecretBytes(copying: [1])))
+        try await followed.converge("secret added")
+        #expect(!followed.store.historyIsPartial)
+        await followed.stop()
+    }
+
     @Test func boundedCaches() {
         var log = RecordLog()
         let h = Wire.historyHex(1)
@@ -791,6 +868,15 @@ final class Harness {
         var ops = CompletedOps()
         for op in 1...UInt64(CompletedOps.capacity + 10) { ops.record(op, .done) }
         #expect(ops.count == CompletedOps.capacity && ops[1] == nil && ops[UInt64(CompletedOps.capacity + 10)] == .done)
+
+        // A copy changes on its own.
+        var first = LRUCache<Int, LoadState<Int>>(capacity: 2)
+        first.set(1, LoadState(value: 1))
+        first.set(2, LoadState(value: 2))
+        var second = first
+        second.set(3, LoadState(value: 3))
+        #expect(first.keys == [1, 2] && first[1]?.value == 1)
+        #expect(second.keys == [2, 3] && second[1] == nil)
 
         var toasts = ToastQueue()
         for i in 0..<9 { toasts.push(.info, "notice \(i)") }

@@ -87,9 +87,9 @@ public struct PresentedFact: Hashable, Sendable {
 
 /// A receipt as the app shows it: what Silo saw, each item a fact or a gap where it saw nothing.
 ///
-/// No summary by the agent is shown beside it (the owner dropped
-/// `agent-summary-beside-receipt`): a receipt spans any two checkpoints, and the engine's
-/// `unverified_summary` field, when an older engine sends one, is left out.
+/// No summary by the agent is shown beside it: the owner dropped
+/// `agent-summary-beside-receipt`, since a receipt spans any two checkpoints. The engine's reply
+/// may still carry `unverified_summary`; it is left out here.
 public struct ReceiptPresentation: Hashable, Sendable {
     public let summary: ReceiptSummary
     /// Facts Silo saw, and gaps where it saw nothing. Never a report.

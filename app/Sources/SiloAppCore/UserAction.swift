@@ -114,8 +114,8 @@ public struct PendingAction: Hashable, Sendable, Identifiable {
         /// op finished, when a later state shows it is no longer running, or when the engine
         /// read its whole state again after `acceptTicket` without it.
         case waitingOp(UInt64, acceptTicket: UInt64)
-        /// The call failed in a way that leaves its outcome unknown, on connection
-        /// `connection`. It resolves once a connection opened after that one is live.
+        /// The call failed in a way that leaves its outcome unknown. `connection` is the last
+        /// connection opened when it did; it resolves once a later connection is live.
         case unknownOutcome(connection: UInt64)
     }
 

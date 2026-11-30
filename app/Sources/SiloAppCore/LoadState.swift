@@ -53,10 +53,14 @@ public struct LoadState<Value: Sendable & Equatable>: Equatable, Sendable {
 /// A cache that keeps the `capacity` most recently used entries. Reading an entry counts as a
 /// use. The order of use is kept apart from the values, so a read from a view marks it used
 /// without changing anything a view observes.
+///
+/// It is a value: a change to one copy is copied first (copy on write), so it never reaches
+/// another copy. A read of a copy that shares the order with another before either changed
+/// marks the entry used in both; only the order of use is shared, never a value.
 public struct LRUCache<Key: Hashable & Sendable, Value: Sendable & Equatable>: Equatable, Sendable {
     public let capacity: Int
     private var values: [Key: Value] = [:]
-    private let recency = Recency()
+    private var recency = Recency()
 
     /// The keys, least recently used first.
     private final class Recency: Sendable {
@@ -68,6 +72,18 @@ public struct LRUCache<Key: Hashable & Sendable, Value: Sendable & Equatable>: E
                 o.append(key)
             }
         }
+
+        func copy() -> Recency {
+            let c = Recency()
+            let order = self.order.withLock { $0 }
+            c.order.withLock { $0 = order }
+            return c
+        }
+    }
+
+    /// Gives this copy an order of its own before it changes.
+    private mutating func ownRecency() {
+        if !isKnownUniquelyReferenced(&recency) { recency = recency.copy() }
     }
 
     public init(capacity: Int) {
@@ -89,6 +105,7 @@ public struct LRUCache<Key: Hashable & Sendable, Value: Sendable & Equatable>: E
     }
 
     public mutating func set(_ key: Key, _ value: Value) {
+        ownRecency()
         values[key] = value
         recency.touch(key)
         let evicted: [Key] = recency.order.withLock { o in
@@ -108,6 +125,7 @@ public struct LRUCache<Key: Hashable & Sendable, Value: Sendable & Equatable>: E
     }
 
     public mutating func removeAll(where shouldRemove: (Key) -> Bool = { _ in true }) {
+        ownRecency()
         let gone = values.keys.filter(shouldRemove)
         for key in gone { values.removeValue(forKey: key) }
         let goneSet = Set(gone)
