@@ -1,0 +1,381 @@
+import Foundation
+
+// The words of the state and the rows a client sees, as `engine/src/protocol/api.zig` names them
+// and `engine/src/io/json.zig` writes them: ids as numbers (absent as null), words as their
+// snake_case names, texts as strings.
+
+public enum NetworkMode: String, Codable, Sendable, CaseIterable {
+    case open
+    case limited
+    case closed
+
+    /// Its number in `silo_client.h`.
+    var rawCode: Int32 {
+        switch self {
+        case .open: 1
+        case .limited: 2
+        case .closed: 3
+        }
+    }
+}
+
+public enum ComputerRole: String, Codable, Sendable, CaseIterable {
+    case main
+    case fork
+}
+
+public enum ComputerState: String, Codable, Sendable, CaseIterable {
+    case settingUp = "setting_up"
+    case stopped
+    case starting
+    case running
+    case stopping
+    case pausing
+    case paused
+    case resuming
+    case dropping
+    case restoring
+}
+
+public enum PortKind: String, Codable, Sendable, CaseIterable {
+    case oneshotCallback = "oneshot_callback"
+    case forward
+
+    var rawCode: Int32 {
+        switch self {
+        case .oneshotCallback: 1
+        case .forward: 2
+        }
+    }
+}
+
+public enum PortState: String, Codable, Sendable, CaseIterable {
+    case opening
+    case open
+    case closing
+}
+
+public enum LinkOutcome: String, Codable, Sendable, CaseIterable {
+    case approved
+    case denied
+    case expired
+}
+
+public enum OperationKind: String, Codable, Sendable, CaseIterable {
+    case setup
+    case start
+    case stop
+    case pause
+    case resume
+    case drop
+    case setMode = "set_mode"
+    case allowHost = "allow_host"
+    case revokeHost = "revoke_host"
+    case attachSecret = "attach_secret"
+    case detachSecret = "detach_secret"
+    case deleteSecret = "delete_secret"
+    case createCheckpoint = "create_checkpoint"
+    case restoreCheckpoint = "restore_checkpoint"
+    case fork
+    case openLink = "open_link"
+    case openPort = "open_port"
+    case closePort = "close_port"
+}
+
+/// How an operation ended: `{"kind":"done"}`, or `{"kind":"failed","data":"<code>"}`.
+public enum OperationOutcome: Hashable, Sendable, Decodable {
+    case done
+    case failed(SiloErrorCode)
+
+    private enum Keys: String, CodingKey { case kind, data }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: Keys.self)
+        switch try c.decode(String.self, forKey: .kind) {
+        case "done":
+            self = .done
+        case "failed":
+            let name = try c.decode(String.self, forKey: .data)
+            guard let code = SiloErrorCode(engineName: name), code.isEngineCode else {
+                throw DecodingError.dataCorruptedError(forKey: .data, in: c, debugDescription: "unknown failure")
+            }
+            self = .failed(code)
+        default:
+            throw DecodingError.dataCorruptedError(forKey: .kind, in: c, debugDescription: "unknown outcome")
+        }
+    }
+}
+
+public struct ComputerRow: Hashable, Sendable, Decodable {
+    public let id: UInt64
+    public let name: String
+    public let role: ComputerRole
+    public let state: ComputerState
+    public let networkMode: NetworkMode
+    public let lastCheckpoint: UInt64?
+    public let parentCheckpoint: UInt64?
+    /// The operation that holds this computer, if any.
+    public let op: UInt64?
+    public let hosts: [String]
+}
+
+public struct SecretRow: Hashable, Sendable, Decodable {
+    public let id: UInt64
+    public let name: String
+    public let hosts: [String]
+}
+
+public struct AttachmentRow: Hashable, Sendable, Decodable {
+    public let secret: UInt64
+    public let computer: UInt64
+    public let envVar: String
+}
+
+public struct LinkRow: Hashable, Sendable, Decodable {
+    public let id: UInt64
+    public let computer: UInt64
+    public let url: String
+    public let callbackPort: UInt16?
+    public let requestedAwakeNs: UInt64
+}
+
+public struct PortRow: Hashable, Sendable, Decodable {
+    public let id: UInt64
+    public let computer: UInt64
+    public let guestPort: UInt16
+    public let hostPort: UInt16
+    public let kind: PortKind
+    public let state: PortState
+}
+
+public struct OperationRow: Hashable, Sendable, Decodable {
+    public let id: UInt64
+    public let computer: UInt64?
+    public let kind: OperationKind
+}
+
+/// The whole state the client holds, at one event of one history: what
+/// `silo_engine_snapshot` hands out.
+public struct SiloProjection: Hashable, Sendable, Decodable {
+    /// 32 lowercase hex digits.
+    public let history: String
+    public let seq: UInt64
+    public let computers: [ComputerRow]
+    public let secrets: [SecretRow]
+    public let attachments: [AttachmentRow]
+    public let links: [LinkRow]
+    public let ports: [PortRow]
+    public let operations: [OperationRow]
+
+    public var historyId: HistoryId? { HistoryId(hex: history) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Replies to reads
+// ---------------------------------------------------------------------------------------------
+
+public enum RecorderState: String, Codable, Sendable, CaseIterable {
+    case running
+    case behind
+    case stopped
+}
+
+public struct EngineStatus: Hashable, Sendable, Decodable {
+    public let version: UInt16
+    public let history: String
+    public let eventSeq: UInt64
+    public let recorderAckedSeq: UInt64
+    public let recorderState: RecorderState
+    public let computersCount: UInt16
+}
+
+/// A computer without its hosts.
+public struct ComputerSummary: Hashable, Sendable, Decodable {
+    public let id: UInt64
+    public let name: String
+    public let role: ComputerRole
+    public let state: ComputerState
+    public let networkMode: NetworkMode
+    public let sshAlias: String
+    public let lastCheckpoint: UInt64?
+    public let parentCheckpoint: UInt64?
+    public let op: UInt64?
+}
+
+public struct SshInfo: Hashable, Sendable, Decodable {
+    public let sshAlias: String
+    public let user: String
+    public let configInstalled: Bool
+    public let sshCommand: String
+}
+
+public struct HostLists: Hashable, Sendable, Decodable {
+    public let allowed: [String]
+    public let seen: [String]
+    public let denied: [String]
+}
+
+public struct SecretSummary: Hashable, Sendable, Decodable {
+    public let id: UInt64
+    public let name: String
+    public let allowedHosts: [String]
+    public let attachedComputers: [UInt64]
+}
+
+public enum CheckpointTrigger: String, Codable, Sendable, CaseIterable {
+    case asked
+    case scheduled
+    case beforeRestore = "before_restore"
+    case beforeDrop = "before_drop"
+}
+
+public struct CheckpointRow: Hashable, Sendable, Decodable {
+    public let id: UInt64
+    public let createdAtNs: Int64
+    public let trigger: CheckpointTrigger
+    public let label: String?
+    public let parent: UInt64?
+}
+
+public enum DiffKind: String, Codable, Sendable, CaseIterable {
+    case added
+    case removed
+    case changed
+}
+
+public struct DiffRow: Hashable, Sendable, Decodable {
+    public let path: String
+    public let kind: DiffKind
+    public let sizeBefore: UInt64?
+    public let sizeAfter: UInt64?
+}
+
+public struct RecordHead: Hashable, Sendable, Decodable {
+    public let seq: UInt64
+    /// 64 lowercase hex digits.
+    public let hash: String
+    public let timeNs: Int64
+}
+
+public struct RecordVerify: Hashable, Sendable, Decodable {
+    public let ok: Bool
+    public let checkedLines: UInt64
+    public let firstBadSeq: UInt64?
+}
+
+public struct ReceiptSummary: Hashable, Sendable, Decodable {
+    public let id: UInt64
+    public let computer: UInt64
+    public let from: UInt64?
+    public let to: UInt64?
+    public let startedNs: Int64
+    public let endedNs: Int64
+    public let title: String
+}
+
+public enum ReceiptFactKind: String, Codable, Sendable, CaseIterable {
+    case modelCall = "model_call"
+    case toolCall = "tool_call"
+    case fileChange = "file_change"
+    case hostReached = "host_reached"
+    case gap
+}
+
+public struct ReceiptFact: Hashable, Sendable, Decodable {
+    public let kind: ReceiptFactKind
+    public let text: String
+}
+
+/// A receipt: the facts Silo saw, kept apart from the agent's own summary, which is a report and
+/// unverified (`never-shown-as-a-fact`).
+public struct ReceiptDetail: Hashable, Sendable, Decodable {
+    public let summary: ReceiptSummary
+    public let facts: [ReceiptFact]
+    public let unverifiedSummary: String?
+}
+
+public enum ExportFormat: String, Sendable, CaseIterable {
+    case markdown
+    case jsonl
+    case bundle
+
+    var rawCode: Int32 {
+        switch self {
+        case .markdown: 1
+        case .jsonl: 2
+        case .bundle: 3
+        }
+    }
+}
+
+/// What `silo_receipts_export` hands back: the export's text, or where the engine wrote it.
+public enum ExportOutput: Hashable, Sendable {
+    case inlineText(String)
+    case written(path: String)
+
+    /// Reads the answer of an export. Without a destination the answer is the export's own
+    /// text; with one it is `{"v":1,"kind":"written","data":"<path>"}`.
+    static func decode(_ data: Data, wroteToPath: Bool) throws(SiloError) -> ExportOutput {
+        if !wroteToPath {
+            guard let text = String(data: data, encoding: .utf8) else {
+                throw .decodingFailed("ExportOutput: text is not UTF-8")
+            }
+            return .inlineText(text)
+        }
+        let w = try SiloJSON.decode(Written.self, from: data)
+        guard w.kind == "written" else { throw .decodingFailed("ExportOutput: not a written export") }
+        return .written(path: w.data)
+    }
+
+    private struct Written: Decodable {
+        let kind: String
+        let data: String
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Accepted calls
+// ---------------------------------------------------------------------------------------------
+
+/// What the engine holds of a secret after `secrets.add` or `secrets.attach`: its name, its
+/// hosts, and the placeholder a computer sees. Never its value.
+public struct SecretAcceptedDetails: Hashable, Sendable, Decodable {
+    public let op: UInt64?
+    public let computer: UInt64?
+    public let secret: UInt64?
+    public let secretName: String?
+    public let allowedHosts: [String]?
+    public let placeholder: String?
+}
+
+/// What an accepted mutating call returns. A field the call does not fill is nil.
+public struct SiloAcceptedResult: Hashable, Sendable {
+    public let op: UInt64?
+    public let computer: UInt64?
+    public let secret: UInt64?
+    public let checkpoint: UInt64?
+    public let link: UInt64?
+    public let port: UInt64?
+    public let hostPort: UInt16?
+    public let secretDetails: SecretAcceptedDetails?
+
+    public init(
+        op: UInt64? = nil, computer: UInt64? = nil, secret: UInt64? = nil, checkpoint: UInt64? = nil,
+        link: UInt64? = nil, port: UInt64? = nil, hostPort: UInt16? = nil,
+        secretDetails: SecretAcceptedDetails? = nil
+    ) {
+        self.op = op
+        self.computer = computer
+        self.secret = secret
+        self.checkpoint = checkpoint
+        self.link = link
+        self.port = port
+        self.hostPort = hostPort
+        self.secretDetails = secretDetails
+    }
+
+    /// The state already was what the call asked for: nothing was started.
+    public var isUnchanged: Bool {
+        op == nil && computer == nil && secret == nil && checkpoint == nil && link == nil && port == nil
+    }
+}
