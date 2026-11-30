@@ -1,5 +1,6 @@
 {
   "asks": "How many repositories does main hold?",
   "answer": "Main holds several repositories, not one.",
-  "verdict": "take"
+  "verdict": "take",
+  "replaced_by": "computers-are-peers"
 }

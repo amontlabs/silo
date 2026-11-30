@@ -1,9 +1,5 @@
 [
   {
-    "word": "main",
-    "means": "One long-lived computer where your agents work."
-  },
-  {
     "word": "bin",
     "means": "Where a dropped computer waits."
   },

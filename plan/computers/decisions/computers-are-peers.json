@@ -6,7 +6,5 @@
     "several-agents-in-main",
     "main-repositories"
   ],
-  "removes": [
-    "main"
-  ]
+  "verdict": "take"
 }
