@@ -1,0 +1,56 @@
+== gram-1500-down-gvproxy.txt.gz: 7601 busy samples (1 ms each, all threads)
+   system calls                               5951   78.3%
+   Go runtime                                 1004   13.2%
+   gVisor                                      382    5.0%
+   other                                       187    2.5%
+   copies                                       77    1.0%
+   top: read 3607; __sendto 2102; runtime.stealWork 201; mach_absolute_time 168; runtime.scanblock 110; __psynch_cvsignal 74
+== gram-1500-up-gvproxy.txt.gz: 9482 busy samples (1 ms each, all threads)
+   system calls                               7284   76.8%
+   copies                                      914    9.6%
+   Go runtime                                  827    8.7%
+   gVisor                                      388    4.1%
+   other                                        69    0.7%
+   top: read 4393; write 1571; __sendto 942; runtime.memmove 739; runtime.stealWork 218; mach_absolute_time 203
+== gram-65520-down-gvproxy.txt.gz: 9468 busy samples (1 ms each, all threads)
+   system calls                               5346   56.5%
+   Go runtime                                 2924   30.9%
+   other                                       490    5.2%
+   gVisor                                      377    4.0%
+   copies                                      331    3.5%
+   top: read 3795; __sendto 1189; runtime.scanblock 768; runtime.tryDeferToSpanScan 412; runtime.findObject 348; _sigtramp 293
+== gram-65520-up-gvproxy.txt.gz: 9624 busy samples (1 ms each, all threads)
+   system calls                               7328   76.1%
+   copies                                      999   10.4%
+   Go runtime                                  912    9.5%
+   gVisor                                      327    3.4%
+   other                                        58    0.6%
+   top: read 4429; write 1531; __sendto 948; runtime.memmove 793; runtime.stealWork 275; mach_absolute_time 234
+== gram-1500-down-vmm.txt.gz: 5581 busy samples (1 ms each, all threads)
+   the computer (vCPU in guest, hv_trap)      4105   73.6%
+   system calls                               1138   20.4%
+   libkrun                                     162    2.9%
+   other                                       145    2.6%
+   copies                                       31    0.6%
+   top: hv_trap 3908; __recvfrom 886; __psynch_cvsignal 106; __sendto 46; HvCore::Hypervisor::VcpuStateManager::sync_from_gic_state() 43; __ulock_wake 40
+== gram-1500-up-vmm.txt.gz: 4311 busy samples (1 ms each, all threads)
+   the computer (vCPU in guest, hv_trap)      2817   65.3%
+   system calls                               1136   26.4%
+   copies                                      251    5.8%
+   libkrun                                      66    1.5%
+   other                                        41    1.0%
+   top: hv_trap 2726; __sendto 639; __recvfrom 272; _platform_memmove 251; __psynch_cvsignal 82; write 79
+== gram-65520-down-vmm.txt.gz: 5095 busy samples (1 ms each, all threads)
+   the computer (vCPU in guest, hv_trap)      3629   71.2%
+   system calls                               1024   20.1%
+   copies                                      211    4.1%
+   other                                       126    2.5%
+   libkrun                                     105    2.1%
+   top: hv_trap 3461; __recvfrom 701; _platform_memmove 211; __psynch_cvsignal 129; __sendto 62; __ulock_wake 52
+== gram-65520-up-vmm.txt.gz: 4540 busy samples (1 ms each, all threads)
+   the computer (vCPU in guest, hv_trap)      2945   64.9%
+   system calls                               1186   26.1%
+   copies                                      277    6.1%
+   other                                        67    1.5%
+   libkrun                                      65    1.4%
+   top: hv_trap 2866; __sendto 686; _platform_memmove 277; __recvfrom 268; __psynch_cvsignal 91; write 79

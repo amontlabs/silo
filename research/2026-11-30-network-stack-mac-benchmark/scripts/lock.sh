@@ -13,11 +13,11 @@ lock_acquire() {
     if [ -z "$owner" ] && [ -n "$(find "$LOCK" -maxdepth 0 -mmin +2 2> /dev/null)" ]; then
       echo "lock: clearing ownerless lock" >&2; rm -rf "$LOCK"; continue
     fi
-    [ $((waited % 120)) -eq 0 ] && echo "lock: waiting for ${owner:-?} ($((waited / 2))s)" >&2
-    sleep 0.5; waited=$((waited + 1))
+    [ $((waited % 600)) -eq 0 ] && echo "lock: waiting for ${owner:-?} ($((waited / 10))s)" >&2
+    sleep 0.1; waited=$((waited + 1))
   done
   echo "$$ sb2" > "$LOCK/owner"
-  LOCK_WAITED=$((waited / 2))
+  LOCK_WAITED=$((waited / 10))
 }
 lock_release() {
   [ "$(cut -d' ' -f1 "$LOCK/owner" 2> /dev/null)" = "$$" ] && rm -rf "$LOCK"

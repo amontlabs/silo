@@ -1,0 +1,232 @@
+== gram-1500-down-gvproxy.txt
+Sort by top of stack, same collapsed (when >= 5):
+        __psynch_cvwait  (in libsystem_kernel.dylib)        57720
+        read  (in libsystem_kernel.dylib)        3607
+        __semwait_signal  (in libsystem_kernel.dylib)        3555
+        kevent  (in libsystem_kernel.dylib)        3092
+        __sendto  (in libsystem_kernel.dylib)        2102
+        runtime.stealWork  (in gvproxy-series)        201
+        mach_absolute_time  (in libsystem_kernel.dylib)        168
+        runtime.scanblock  (in gvproxy-series)        110
+        __psynch_cvsignal  (in libsystem_kernel.dylib)        74
+        runtime.findObject  (in gvproxy-series)        59
+        runtime.tryDeferToSpanScan  (in gvproxy-series)        54
+        gvisor.dev/gvisor/pkg/tcpip/checksum.calculateChecksum  (in gvproxy-series)        46
+        runtime.memmove  (in gvproxy-series)        43
+        sync.(*poolChain).popTail  (in gvproxy-series)        42
+        gvisor.dev/gvisor/pkg/tcpip/transport/tcp.sendTCP  (in gvproxy-series)        39
+        gvisor.dev/gvisor/pkg/tcpip/stack.(*PacketBuffer).headerView  (in gvproxy-series)        38
+        _sigtramp  (in libsystem_platform.dylib)        37
+        runtime.memclrNoHeapPointers  (in gvproxy-series)        34
+        runtime.mapaccess2_fast64  (in gvproxy-series)        31
+        sync.(*Pool).getSlow  (in gvproxy-series)        28
+        sync.runtime_procUnpin  (in gvproxy-series)        25
+        syscall.syscall6  (in gvproxy-series)        25
+        runtime.checkTimersNoP  (in gvproxy-series)        24
+        runtime.(*timers).check  (in gvproxy-series)        23
+        gvisor.dev/gvisor/pkg/buffer.(*Buffer).PullUp  (in gvproxy-series)        22
+        gvisor.dev/gvisor/pkg/tcpip/stack.(*PacketBuffer).Clone  (in gvproxy-series)        21
+        runtime.asmcgocall.abi0  (in gvproxy-series)        21
+== gram-1500-up-gvproxy.txt
+Sort by top of stack, same collapsed (when >= 5):
+        __psynch_cvwait  (in libsystem_kernel.dylib)        50933
+        read  (in libsystem_kernel.dylib)        4393
+        __semwait_signal  (in libsystem_kernel.dylib)        4153
+        kevent  (in libsystem_kernel.dylib)        3407
+        write  (in libsystem_kernel.dylib)        1571
+        __sendto  (in libsystem_kernel.dylib)        942
+        runtime.memmove  (in gvproxy-series)        739
+        runtime.stealWork  (in gvproxy-series)        218
+        mach_absolute_time  (in libsystem_kernel.dylib)        203
+        __psynch_cvsignal  (in libsystem_kernel.dylib)        175
+        runtime.memclrNoHeapPointers  (in gvproxy-series)        175
+        runtime.checkRunqsNoP  (in gvproxy-series)        46
+        internal/runtime/maps.(*Iter).Next  (in gvproxy-series)        42
+        gvisor.dev/gvisor/pkg/buffer.(*Buffer).PullUp  (in gvproxy-series)        38
+        runtime.(*timers).check  (in gvproxy-series)        38
+        sync.(*poolChain).popTail  (in gvproxy-series)        35
+        sync.(*poolDequeue).popTail  (in gvproxy-series)        35
+        gvisor.dev/gvisor/pkg/tcpip/transport/tcp.(*dispatcher).queuePacket  (in gvproxy-series)        27
+        gvisor.dev/gvisor/pkg/tcpip/transport/tcp.sendTCP  (in gvproxy-series)        27
+        runtime.getcallerfp  (in gvproxy-series)        27
+        runtime.findRunnable  (in gvproxy-series)        26
+        runtime.runqgrab  (in gvproxy-series)        26
+        runtime.libcCall  (in gvproxy-series)        24
+        sync.(*Pool).pin  (in gvproxy-series)        24
+        runtime.asmcgocall.abi0  (in gvproxy-series)        23
+        sync.runtime_procUnpin  (in gvproxy-series)        23
+        runtime.procyieldAsm.abi0  (in gvproxy-series)        22
+== gram-65520-down-gvproxy.txt
+Sort by top of stack, same collapsed (when >= 5):
+        __psynch_cvwait  (in libsystem_kernel.dylib)        53731
+        kevent  (in libsystem_kernel.dylib)        4343
+        __semwait_signal  (in libsystem_kernel.dylib)        3902
+        read  (in libsystem_kernel.dylib)        3795
+        __sendto  (in libsystem_kernel.dylib)        1189
+        runtime.scanblock  (in gvproxy-series)        768
+        runtime.tryDeferToSpanScan  (in gvproxy-series)        412
+        runtime.findObject  (in gvproxy-series)        348
+        _sigtramp  (in libsystem_platform.dylib)        293
+        gvisor.dev/gvisor/pkg/tcpip/checksum.calculateChecksum  (in gvproxy-series)        265
+        runtime.stealWork  (in gvproxy-series)        224
+        mach_absolute_time  (in libsystem_kernel.dylib)        195
+        runtime.memmove  (in gvproxy-series)        171
+        __psynch_cvsignal  (in libsystem_kernel.dylib)        167
+        runtime.memclrNoHeapPointers  (in gvproxy-series)        160
+        __pthread_kill  (in libsystem_kernel.dylib)        109
+        runtime.scanObject  (in gvproxy-series)        101
+        runtime.scanObjectsSmall  (in gvproxy-series)        69
+        runtime.pcvalue  (in gvproxy-series)        61
+        madvise  (in libsystem_kernel.dylib)        56
+        runtime.(*timers).check  (in gvproxy-series)        45
+        runtime.step  (in gvproxy-series)        43
+        runtime.asmcgocall.abi0  (in gvproxy-series)        37
+        runtime.(*sweepLocked).sweep  (in gvproxy-series)        35
+        runtime.checkRunqsNoP  (in gvproxy-series)        34
+        sync.(*poolChain).popTail  (in gvproxy-series)        34
+        runtime.(*spanInlineMarkBits).tryAcquire  (in gvproxy-series)        33
+== gram-65520-up-gvproxy.txt
+Sort by top of stack, same collapsed (when >= 5):
+        __psynch_cvwait  (in libsystem_kernel.dylib)        54365
+        read  (in libsystem_kernel.dylib)        4429
+        __semwait_signal  (in libsystem_kernel.dylib)        4129
+        kevent  (in libsystem_kernel.dylib)        3373
+        write  (in libsystem_kernel.dylib)        1531
+        __sendto  (in libsystem_kernel.dylib)        948
+        runtime.memmove  (in gvproxy-series)        793
+        runtime.stealWork  (in gvproxy-series)        275
+        mach_absolute_time  (in libsystem_kernel.dylib)        234
+        runtime.memclrNoHeapPointers  (in gvproxy-series)        206
+        __psynch_cvsignal  (in libsystem_kernel.dylib)        186
+        runtime.(*timers).check  (in gvproxy-series)        51
+        runtime.checkRunqsNoP  (in gvproxy-series)        47
+        sync.(*poolDequeue).popTail  (in gvproxy-series)        40
+        sync.(*poolChain).popTail  (in gvproxy-series)        35
+        runtime.asmcgocall.abi0  (in gvproxy-series)        34
+        runtime.procyieldAsm.abi0  (in gvproxy-series)        31
+        runtime.runqgrab  (in gvproxy-series)        29
+        gvisor.dev/gvisor/pkg/buffer.(*Buffer).PullUp  (in gvproxy-series)        26
+        runtime.findRunnable  (in gvproxy-series)        25
+        sync.runtime_procUnpin  (in gvproxy-series)        24
+        runtime.libcCall  (in gvproxy-series)        22
+        sync.(*poolDequeue).popHead  (in gvproxy-series)        22
+        runtime.netpoll  (in gvproxy-series)        20
+        sync.(*Pool).pin  (in gvproxy-series)        20
+        gvisor.dev/gvisor/pkg/sync.(*Mutex).Unlock  (in gvproxy-series)        18
+        gvisor.dev/gvisor/pkg/tcpip/stack.(*PacketBuffer).headerView  (in gvproxy-series)        18
+== gram-1500-down-vmm.txt
+Sort by top of stack, same collapsed (when >= 5):
+        __psynch_cvwait  (in libsystem_kernel.dylib)        12244
+        kevent  (in libsystem_kernel.dylib)        12042
+        semaphore_wait_trap  (in libsystem_kernel.dylib)        10140
+        hv_trap  (in Hypervisor)        3908
+        __semwait_signal  (in libsystem_kernel.dylib)        3380
+        __recvfrom  (in libsystem_kernel.dylib)        886
+        __ulock_wait2  (in libsystem_kernel.dylib)        297
+        __psynch_cvsignal  (in libsystem_kernel.dylib)        106
+        __psynch_mutexwait  (in libsystem_kernel.dylib)        100
+        __sendto  (in libsystem_kernel.dylib)        46
+        HvCore::Hypervisor::VcpuStateManager::sync_from_gic_state()  (in Hypervisor)        43
+        __ulock_wake  (in libsystem_kernel.dylib)        40
+        write  (in libsystem_kernel.dylib)        33
+        _platform_memmove  (in libsystem_platform.dylib)        31
+        _RNvXs7_NtCsdNg4yrMVWMw_9vm_memory12guest_memoryINtNtB7_6region21GuestRegionCollectionNtNtB7_4mmap15GuestRegionMmapEINtNtB7_5bytes5BytesNtB5_12GuestAddressE10read_sliceCs4oqi9zuJAKE_12krun_devices  (in sbnet)        26
+        HvCore::Hypervisor::EmulatedVgic::get_interrupt()  (in Hypervisor)        25
+        HvCore::Hypervisor::Gic::compute_list_registers(unsigned int, std::span<Arm::IchLrnEl2, 18446744073709551615ul>)  (in Hypervisor)        22
+        _RNvMNtNtNtNtCs4oqi9zuJAKE_12krun_devices6virtio3net6worker4unixNtB2_9NetWorker20write_frame_to_guest  (in sbnet)        21
+        read  (in libsystem_kernel.dylib)        21
+        __psynch_mutexdrop  (in libsystem_kernel.dylib)        20
+        _RNvMs5_NtNtCs4oqi9zuJAKE_12krun_devices6virtio5queueNtB5_15DescriptorChain11checked_new  (in sbnet)        18
+        _RINvNtCsjIpoRzUjyHQ_4core3ptr9drop_glueNtNtNtCs4oqi9zuJAKE_12krun_devices6virtio5queue5ErrorEBH_  (in sbnet)        17
+        HvCore::Hypervisor::VcpuStateManager::sync_to_gic_state()  (in Hypervisor)        15
+        HvCore::Hypervisor::VcpuStateManager::update_physical_timer_ppis()  (in Hypervisor)        12
+        _RNvMNtNtNtNtCs4oqi9zuJAKE_12krun_devices6virtio3net6worker4unixNtB2_9NetWorker4work  (in sbnet)        12
+        os_unfair_lock_lock  (in libsystem_platform.dylib)        12
+        pthread_mutex_lock  (in libsystem_pthread.dylib)        12
+== gram-1500-up-vmm.txt
+Sort by top of stack, same collapsed (when >= 5):
+        __psynch_cvwait  (in libsystem_kernel.dylib)        13741
+        kevent  (in libsystem_kernel.dylib)        12126
+        semaphore_wait_trap  (in libsystem_kernel.dylib)        10170
+        __semwait_signal  (in libsystem_kernel.dylib)        3390
+        hv_trap  (in Hypervisor)        2726
+        __sendto  (in libsystem_kernel.dylib)        639
+        __recvfrom  (in libsystem_kernel.dylib)        272
+        _platform_memmove  (in libsystem_platform.dylib)        251
+        __ulock_wait2  (in libsystem_kernel.dylib)        128
+        __psynch_cvsignal  (in libsystem_kernel.dylib)        82
+        write  (in libsystem_kernel.dylib)        79
+        read  (in libsystem_kernel.dylib)        31
+        __psynch_mutexwait  (in libsystem_kernel.dylib)        28
+        __ulock_wake  (in libsystem_kernel.dylib)        27
+        HvCore::Hypervisor::VcpuStateManager::sync_from_gic_state()  (in Hypervisor)        21
+        _RNvMNtNtNtNtCs4oqi9zuJAKE_12krun_devices6virtio3net6worker4unixNtB2_9NetWorker4work  (in sbnet)        18
+        HvCore::Hypervisor::Gic::compute_list_registers(unsigned int, std::span<Arm::IchLrnEl2, 18446744073709551615ul>)  (in Hypervisor)        17
+        _RNvXs7_NtCsdNg4yrMVWMw_9vm_memory12guest_memoryINtNtB7_6region21GuestRegionCollectionNtNtB7_4mmap15GuestRegionMmapEINtNtB7_5bytes5BytesNtB5_12GuestAddressE10read_sliceCs4oqi9zuJAKE_12krun_devices  (in sbnet)        14
+        _RNvMs0_NtNtNtCsc0Y4F8TIEP1_4krun3vmm5macos6vstateNtB5_4Vcpu3run  (in sbnet)        11
+        HvCore::Hypervisor::EmulatedVgic::get_interrupt()  (in Hypervisor)        10
+        HvCore::Hypervisor::EmulatedVgic::can_signal_interrupt(Arm::IchLrnEl2)  (in Hypervisor)        9
+        _RNvMs0_Cs607Rioklpbt_8krun_hvfNtB5_7HvfVcpu3run  (in sbnet)        9
+        _RNvYINtNtCsdNg4yrMVWMw_9vm_memory6region21GuestRegionCollectionNtNtB7_4mmap15GuestRegionMmapENtNtB7_12guest_memory18GuestMemoryBackend14to_region_addrCs4oqi9zuJAKE_12krun_devices  (in sbnet)        8
+        Hv::Vcpu::run()  (in Hypervisor)        7
+        HvCore::Hypervisor::Gic::set_spi(unsigned int, bool)  (in Hypervisor)        7
+        HvCore::Hypervisor::PhysicalVgic::read_ich_lrn_el2(unsigned int) const  (in Hypervisor)        7
+        HvCore::Hypervisor::VcpuStateManager::sync_to_gic_state()  (in Hypervisor)        7
+== gram-65520-down-vmm.txt
+Sort by top of stack, same collapsed (when >= 5):
+        __psynch_cvwait  (in libsystem_kernel.dylib)        12511
+        kevent  (in libsystem_kernel.dylib)        12110
+        semaphore_wait_trap  (in libsystem_kernel.dylib)        10086
+        hv_trap  (in Hypervisor)        3461
+        __semwait_signal  (in libsystem_kernel.dylib)        3362
+        __recvfrom  (in libsystem_kernel.dylib)        701
+        __ulock_wait2  (in libsystem_kernel.dylib)        295
+        _platform_memmove  (in libsystem_platform.dylib)        211
+        __psynch_cvsignal  (in libsystem_kernel.dylib)        129
+        __psynch_mutexwait  (in libsystem_kernel.dylib)        89
+        __sendto  (in libsystem_kernel.dylib)        62
+        __ulock_wake  (in libsystem_kernel.dylib)        52
+        write  (in libsystem_kernel.dylib)        52
+        HvCore::Hypervisor::VcpuStateManager::sync_from_gic_state()  (in Hypervisor)        33
+        __psynch_mutexdrop  (in libsystem_kernel.dylib)        20
+        HvCore::Hypervisor::Gic::compute_list_registers(unsigned int, std::span<Arm::IchLrnEl2, 18446744073709551615ul>)  (in Hypervisor)        19
+        HvCore::Hypervisor::EmulatedVgic::get_interrupt()  (in Hypervisor)        17
+        _RNvXs7_NtCsdNg4yrMVWMw_9vm_memory12guest_memoryINtNtB7_6region21GuestRegionCollectionNtNtB7_4mmap15GuestRegionMmapEINtNtB7_5bytes5BytesNtB5_12GuestAddressE10read_sliceCs4oqi9zuJAKE_12krun_devices  (in sbnet)        17
+        _RNvYINtNtCsdNg4yrMVWMw_9vm_memory6region21GuestRegionCollectionNtNtB7_4mmap15GuestRegionMmapENtNtB7_12guest_memory18GuestMemoryBackend14to_region_addrCs4oqi9zuJAKE_12krun_devices  (in sbnet)        17
+        read  (in libsystem_kernel.dylib)        17
+        _RNvMs5_NtNtCs4oqi9zuJAKE_12krun_devices6virtio5queueNtB5_15DescriptorChain11checked_new  (in sbnet)        14
+        _RNvNtNtCsdNg4yrMVWMw_9vm_memory15volatile_memory15copy_slice_impl10copy_slice  (in sbnet)        14
+        HvCore::Hypervisor::VcpuStateManager::wait_for_interrupt()  (in Hypervisor)        13
+        _RNvMNtNtNtNtCs4oqi9zuJAKE_12krun_devices6virtio3net6worker4unixNtB2_9NetWorker20write_frame_to_guest  (in sbnet)        13
+        os_unfair_lock_lock  (in libsystem_platform.dylib)        13
+        HvCore::Hypervisor::EmulatedVgic::can_signal_interrupt(Arm::IchLrnEl2)  (in Hypervisor)        12
+        HvCore::Hypervisor::VcpuStateManager::update_host_hcr_el2()  (in Hypervisor)        11
+== gram-65520-up-vmm.txt
+Sort by top of stack, same collapsed (when >= 5):
+        __psynch_cvwait  (in libsystem_kernel.dylib)        13576
+        kevent  (in libsystem_kernel.dylib)        12049
+        semaphore_wait_trap  (in libsystem_kernel.dylib)        10158
+        __semwait_signal  (in libsystem_kernel.dylib)        3386
+        hv_trap  (in Hypervisor)        2866
+        __sendto  (in libsystem_kernel.dylib)        686
+        _platform_memmove  (in libsystem_platform.dylib)        277
+        __recvfrom  (in libsystem_kernel.dylib)        268
+        __ulock_wait2  (in libsystem_kernel.dylib)        144
+        __psynch_cvsignal  (in libsystem_kernel.dylib)        91
+        write  (in libsystem_kernel.dylib)        79
+        read  (in libsystem_kernel.dylib)        39
+        __psynch_mutexwait  (in libsystem_kernel.dylib)        21
+        HvCore::Hypervisor::VcpuStateManager::sync_from_gic_state()  (in Hypervisor)        19
+        __ulock_wake  (in libsystem_kernel.dylib)        18
+        _RNvMNtNtNtNtCs4oqi9zuJAKE_12krun_devices6virtio3net6worker4unixNtB2_9NetWorker4work  (in sbnet)        16
+        HvCore::Hypervisor::EmulatedVgic::can_signal_interrupt(Arm::IchLrnEl2)  (in Hypervisor)        13
+        HvCore::Hypervisor::EmulatedVgic::get_interrupt()  (in Hypervisor)        10
+        Hv::Vcpu::run()  (in Hypervisor)        9
+        HvCore::Hypervisor::VcpuStateManager::sync_to_gic_state()  (in Hypervisor)        9
+        _RNvXs7_NtCsdNg4yrMVWMw_9vm_memory12guest_memoryINtNtB7_6region21GuestRegionCollectionNtNtB7_4mmap15GuestRegionMmapEINtNtB7_5bytes5BytesNtB5_12GuestAddressE10read_sliceCs4oqi9zuJAKE_12krun_devices  (in sbnet)        9
+        _RNvYINtNtCsdNg4yrMVWMw_9vm_memory6region21GuestRegionCollectionNtNtB7_4mmap15GuestRegionMmapENtNtB7_12guest_memory18GuestMemoryBackend14to_region_addrCs4oqi9zuJAKE_12krun_devices  (in sbnet)        9
+        HvCore::Hypervisor::Gic::compute_list_registers(unsigned int, std::span<Arm::IchLrnEl2, 18446744073709551615ul>)  (in Hypervisor)        8
+        HvCore::Hypervisor::Gic::set_spi(unsigned int, bool)  (in Hypervisor)        8
+        _RNvMs0_NtNtNtCsc0Y4F8TIEP1_4krun3vmm5macos6vstateNtB5_4Vcpu3run  (in sbnet)        8
+        DYLD-STUB$$_get_redistributor_reg_offset_and_access_size(hv_gic_redistributor_reg_t, unsigned long long&, unsigned long long&)  (in Hypervisor)        7
+        HvCore::Hypervisor::VcpuStateManager::wait_for_interrupt()  (in Hypervisor)        7

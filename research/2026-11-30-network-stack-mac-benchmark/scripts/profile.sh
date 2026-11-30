@@ -12,7 +12,7 @@ pgrep -f "nb serve -bulk 127.0.0.1:7001" > /dev/null || { "$SB/bin/nb" serve -bu
   -rr 127.0.0.1:7002 -conn 127.0.0.1:7003 -http 127.0.0.1:7004 > /dev/null 2>&1 & }
 trap 'lock_release; vm_stop pf > /dev/null 2>&1; rm -rf "$SB/vm/pf"' EXIT
 lock_acquire; echo "lock after ${LOCK_WAITED}s ($(date +%T))"
-for tr in gram stream; do
+for tr in ${TRANSPORTS:-gram stream}; do
 for mtu in 1500 65520; do
   vm_fresh pf; gv_start pf gvproxy-series "$tr" "$mtu" "${DENY[@]}"; vm_boot pf "$tr"
   vm_wait pf 90 > /dev/null; vm_net_ready pf 30; vm_ssh pf "sudo ip link set eth0 mtu $mtu" < /dev/null
@@ -22,8 +22,11 @@ for mtu in 1500 65520; do
     vm_ssh pf "/tmp/nb bulk -addr 192.168.127.254:7001 -dir $dir -t 8" < /dev/null > "$OUT/$tr-$mtu-$dir.bulk.json" &
     b=$!; sleep 2
     sample "$gp" 4 -mayDie -file "$OUT/$tr-$mtu-$dir-gvproxy.txt" > /dev/null 2>&1 &
+    s1=$!
     sample "$kp" 4 -mayDie -file "$OUT/$tr-$mtu-$dir-vmm.txt" > /dev/null 2>&1 &
-    wait "$b"; wait
+    s2=$!
+    # Only these three: a bare wait would also wait for the bench server started above.
+    wait "$b" "$s1" "$s2"
     echo "$tr mtu $mtu $dir: $(cut -c1-90 "$OUT/$tr-$mtu-$dir.bulk.json")"
   done
   vm_stop pf > /dev/null; rm -rf "$SB/vm/pf"

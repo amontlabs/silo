@@ -16,8 +16,8 @@ How it ran and how to run it again: [`METHOD.md`](METHOD.md). Raw results: [`raw
   Gbit/s at MTU 1,500 and 15 at 65,520 (the Mac alone: 123): a 100 MB download took 0.49 s against
   0.07 s. A request on a kept-alive connection took 0.11 ms (the Mac alone: 0.04). #430's patches
   cost nothing measurable. Three small changes to gvproxy, each measured, remove the losses found:
-  its vfkit socket connected once (twice as fast into the computer at MTU 1,500, a third faster at
-  65,520), sized buffers on its stream and hand-off sockets (the hand-off went from 6.7 to 29.1
+  its vfkit socket connected once (twice as fast into the computer at MTU 1,500, a quarter to a
+  third faster at 65,520), sized buffers on its stream and hand-off sockets (the hand-off went from 6.7 to 29.1
   Gbit/s up), and a 1 s TIME_WAIT (no connection lost, against one in five of a burst).
 - **#430's patches hold on the Mac.** From inside, as root, `-sealed` reached nothing of the Mac
   or its networks in any of 37 cases, over TCP, UDP and ping: the Mac's loopback services, its
@@ -297,14 +297,35 @@ more than on the Mac alone on every path; the download is where MTU 1,500 shows,
 | gvproxy's vfkit socket connected once (`V`; separate rounds, A measured beside it) | 1500 | 33.0 | 3.69 | A: 26.2 / 2.05 |
 | the same | 65520 | 33.9 | 16.5 | A: 27.5 / 12.0; F: 33.6 / 15.3 |
 
-PERF_PROFILE
+`scripts/profile.sh`: macOS's `sample` on gvproxy and on the VMM process (libkrun and the
+computer's vCPUs) for 4 s in the middle of an 8 s stream, path A, datagram transport
+([`raw/profile/`](raw/profile/), grouped by `scripts/profile-summary.py` in
+[`summary.txt`](raw/profile/summary.txt)). Share of each process's busy samples, idle waits taken
+out:
+
+| Stream | gvproxy: system calls / Go copies / Go runtime / gVisor | VMM: the computer running / system calls / libkrun |
+|---|---|---|
+| up, MTU 1500 | 77% / 10% / 9% / 4% | 65% / 26% / 2% |
+| down, MTU 1500 | 78% / 1% / 13% / 5% | 74% / 20% / 3% |
+| up, MTU 65520 | 76% / 10% / 10% / 3% | 65% / 26% / 1% |
+| down, MTU 65520 | 57% / 4% / 31% / 4% | 71% / 20% / 2% |
+
+- gvproxy spends three quarters of its time in the kernel: one `read` from the vfkit socket or the
+  Mac's TCP socket, and one `sendto` with libkrun's path for each frame it sends the computer.
+  Into the computer at MTU 1,500, `sendto` alone is 28% of gvproxy's busy time.
+- gVisor's TCP code is 3 to 5%. Replacing it would save little.
+- At MTU 65,520 into the computer, Go's runtime takes 31% of gvproxy, most of it the garbage
+  collector (`scanblock`, `findObject`); which allocation feeds it was not traced. `GOGC=400` did
+  not change the speed measurably (`G` above).
+- In the VMM, most of the time is the computer's own kernel taking the frames, and a fifth is
+  libkrun's one `recvfrom` or `sendto` per frame.
 
 - **passt** has no macOS build (its site lists Darwin as planned; Homebrew's formula is Linux
   only), so it was not run.
 - **A stack of Silo's own** would face the same per-frame cost: one datagram per frame through the
-  kernel on each side, and the computer's kernel taking each one. The two changes that move the
-  numbers are on gvproxy's sockets (connect the vfkit socket, size the stream and hand-off
-  sockets) and the MTU, all small patches to gvproxy and Silo's helper.
+  kernel on each side, and the computer's kernel taking each one. The changes that moved the
+  numbers here are the MTU and gvproxy's sockets (connect the vfkit socket, size the stream and
+  hand-off sockets): small patches to gvproxy and settings of Silo's helper.
 
 ## What this changes, by entry
 

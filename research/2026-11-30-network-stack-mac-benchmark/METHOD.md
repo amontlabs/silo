@@ -68,7 +68,7 @@ scripts/timewait.sh tune-timewait-1s gvproxy-tune SB_TIMEWAIT_MS=1000
 scripts/restart.sh direct-gram direct-stream pair repoint pair-nobufs
 scripts/bench.sh 5         # the head-to-head and the diagnostic cells, one lock hold per round
 MEASURE=bulk BENCH_OUT=diag scripts/bench.sh 3 A-1500 V-1500 A-65520 V-65520 F-65520
-scripts/profile.sh
+TRANSPORTS=gram scripts/profile.sh   # the stream transport was not profiled
 python3 scripts/analyze.py raw/bench > raw/bench/analysis.md
 python3 scripts/hostile-summary.py raw/hostile > raw/hostile/summary.md
 python3 scripts/restart-analyze.py raw/restart/*.jsonl > raw/restart/summary.md
