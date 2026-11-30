@@ -50,18 +50,19 @@ extension SiloE2ETests {
         }
 
         /// A secret added, attached, detached and deleted: the computer is handed its placeholder,
-        /// and its value is never on disk.
+        /// and its value is never on disk nor in what the engine prints, before and after a crash.
         @MainActor @Test func secretsPlaceholderAndRedaction() async throws {
             try await E2EEnvironment.run(.mock) { env in
                 let store = env.store
                 let main = try await env.setUp("e2e-main")
                 let secretValue = "e2e-secret-value-xyz-7741"
+                let secretName = "e2e-api-key"
                 let bytes = SecretBytes(copying: Array(secretValue.utf8))
-                try await env.act(.addSecret(name: "e2e-api-key", allowedHosts: ["api.example.com"], value: bytes), "add a secret") {
-                    store.projection?.secrets.contains { $0.name == "e2e-api-key" } == true
+                try await env.act(.addSecret(name: secretName, allowedHosts: ["api.example.com"], value: bytes), "add a secret") {
+                    store.projection?.secrets.contains { $0.name == secretName } == true
                 }
                 #expect(bytes.isWiped)
-                let secret = try #require(try env.projection.secrets.first { $0.name == "e2e-api-key" })
+                let secret = try #require(try env.projection.secrets.first { $0.name == secretName })
                 #expect(secret.hosts == ["api.example.com"])
 
                 let before = Set(store.toasts.items.map(\.id))
@@ -77,10 +78,15 @@ extension SiloE2ETests {
                     #expect(!toast.message.contains(secretValue))
                     #expect(toast.detail?.text.contains(secretValue) != true)
                 }
+                try env.expectSecretNowhere(value: secretValue, name: secretName, "once attached")
 
-                let scan = try E2EFolder.filesHolding(secretValue, under: env.data)
-                #expect(scan.read > 0, "the engine wrote no file to scan")
-                #expect(scan.holding.isEmpty, "the secret's value is on disk in \(scan.holding)")
+                // A crash writes nothing more of it.
+                env.killEngine()
+                try env.expectSecretNowhere(value: secretValue, name: secretName, "after SIGKILL")
+                try await env.waitUntil("the store to lose the engine") { !store.connectionState.isLive }
+                try env.startEngine()
+                try await env.waitLive()
+                #expect(try env.projection.attachments.contains { $0.secret == secret.id && $0.computer == main })
 
                 try await env.act(.detachSecret(secret: secret.id, computer: main), "detach the secret") {
                     store.projection?.attachments.isEmpty == true
@@ -88,8 +94,7 @@ extension SiloE2ETests {
                 try await env.act(.deleteSecret(secret: secret.id), "delete the secret") {
                     store.projection?.secrets.isEmpty == true
                 }
-                let after = try E2EFolder.filesHolding(secretValue, under: env.data)
-                #expect(after.holding.isEmpty, "the secret's value is on disk in \(after.holding)")
+                try env.expectSecretNowhere(value: secretValue, name: secretName, "at the end")
             }
         }
 
@@ -191,9 +196,11 @@ extension SiloE2ETests {
             }
         }
 
-        /// Lines from outside the engine in a computer's record: facts, a gap and a program's
-        /// report, each shown as what it is; the record verifies; receipts hold the facts, and
-        /// every export written to a file is the text handed back, byte for byte.
+        /// Lines from outside the engine in a computer's record: facts, a gap, and a program's
+        /// reports, among them a report named as a model call and an agent's summary. Each is
+        /// shown as what it is and no report is ever shown as a fact (`never-shown-as-a-fact`);
+        /// the record verifies whole; receipts hold the facts alone; and every export written to
+        /// a file is the text handed back, byte for byte, with the receipt's own record lines.
         @MainActor @Test func recordReceiptsAndExports() async throws {
             try await E2EEnvironment.run(.mock) { env in
                 let store = env.store
@@ -208,99 +215,139 @@ extension SiloE2ETests {
                     ("fact", "host_reached", #"{"host":"api.example.com","bytes_out":10,"bytes_in":20}"#),
                     ("fact", "gap", #"{"text":"e2e-gap-lost-lines"}"#),
                     ("report", "agent_note", #"{"text":"e2e-report-all-done"}"#),
+                    // Reports that claim the names of facts: still reports.
+                    ("report", "model_call", #"{"model":"e2e-report-fake-model","tokens_in":1}"#),
+                    ("report", "agent_summary", #"{"text":"e2e-report-summary-claims"}"#),
                 ]
                 for line in outside {
-                    #expect(try env.command("record \(main) \(line.is) \(line.kind) \(line.payload)") == "ok", "\(line.kind)")
+                    #expect(try env.command("record \(main) \(line.is) \(line.kind) \(line.payload)") == "ok", "\(line.is) \(line.kind)")
                 }
                 let cp2 = try await env.checkpoint(main, label: "after-work")
 
-                // The record, each line shown as what Silo knows of it.
-                #expect(await store.loadRecords(computer: main, full: true))
-                let lines = try #require(store.recordsByComputer[main]?.value?.lines)
-                func shown(_ kind: RecordLineKind) throws -> PresentedRecordLine {
-                    let line = try #require(lines.first { $0.kind == kind && $0.source == .outside("e2e") }, "\(kind)")
-                    return PresentedRecordLine(line)
-                }
-                for kind in [RecordLineKind.modelCall, .toolCall, .fileChange, .hostReached] {
-                    let line = try shown(kind)
-                    #expect(line.kind == .fact, "\(kind)")
-                    #expect(line.visual.isVerifiedFact)
-                }
-                let gap = try shown(.gap)
-                #expect(gap.kind == .gap)
-                #expect(!gap.visual.isVerifiedFact)
-                let report = try shown(.other("agent_note"))
-                #expect(report.line.is == .report)
-                #expect(report.kind == .report)
-                #expect(!report.visual.isVerifiedFact)
-                #expect(report.visual.usesItalicText)
-                #expect(report.visual.badgeText == "UNVERIFIED REPORT")
+                // The whole record, verified line for line, once the recorder has written it all.
+                var lines: [RecordLine] = []
+                var verified: RecordVerify?
+                var head: RecordHead?
+                let deadline = ContinuousClock.now + .seconds(10)
+                repeat {
+                    #expect(await store.loadRecords(computer: main, full: true))
+                    #expect(await store.verifyRecord(computer: main))
+                    #expect(await store.loadRecordHead(computer: main))
+                    lines = store.recordsByComputer[main]?.value?.lines ?? []
+                    verified = store.recordVerifyByComputer[main]?.value
+                    head = store.recordHeadByComputer[main]?.value
+                    if verified?.checkedLines == UInt64(lines.count), head?.seq == lines.last?.seq { break }
+                    try await Task.sleep(for: .milliseconds(50))
+                } while ContinuousClock.now < deadline
+                let verify = try #require(verified)
+                #expect(verify.ok)
+                #expect(verify.firstBadSeq == nil)
+                #expect(verify.checkedLines == UInt64(lines.count))
+                #expect(head?.seq == lines.last?.seq)
+                #expect(head?.hash.count == 64)
+                #expect(lines.map(\.seq) == Array(1...UInt64(lines.count)))
 
-                #expect(await store.verifyRecord(computer: main))
-                let verified = try #require(store.recordVerifyByComputer[main]?.value)
-                #expect(verified.ok)
-                #expect(verified.checkedLines > 0)
-                #expect(verified.firstBadSeq == nil)
-                #expect(await store.loadRecordHead(computer: main))
-                let head = try #require(store.recordHeadByComputer[main]?.value)
-                #expect(head.seq >= (lines.last?.seq ?? 0))
-                #expect(head.hash.count == 64)
+                // Each line shown as what Silo knows of it.
+                let fromOutside = lines.filter { $0.source == .outside("e2e") }
+                #expect(fromOutside.count == outside.count)
+                for line in fromOutside {
+                    let shown = PresentedRecordLine(line)
+                    switch (line.is, line.kind) {
+                    case (.report, _):
+                        #expect(shown.kind == .report, "\(line.kind)")
+                        #expect(!shown.visual.isVerifiedFact)
+                        #expect(shown.visual.usesItalicText)
+                        #expect(shown.visual.badgeText == "UNVERIFIED REPORT")
+                    case (.fact, .gap):
+                        #expect(shown.kind == .gap)
+                        #expect(!shown.visual.isVerifiedFact)
+                    case (.fact, let kind):
+                        #expect([RecordLineKind.modelCall, .toolCall, .fileChange, .hostReached].contains(kind))
+                        #expect(shown.kind == .fact, "\(kind)")
+                        #expect(shown.visual.isVerifiedFact)
+                    }
+                }
+                #expect(fromOutside.contains { $0.is == .report && $0.kind == .modelCall })
+                #expect(fromOutside.contains { $0.is == .report && $0.kind == .agentSummary })
 
-                // Receipts: what Silo saw between the checkpoints, never the report.
+                // Receipts: what Silo saw between the checkpoints, never a report.
                 let query = ReceiptQueryKey(computer: main)
                 #expect(await store.loadReceipts(query))
                 let receipts = try #require(store.receiptsByQuery[query]?.value)
                 let summary = try #require(receipts.first { $0.to == cp2 })
                 #expect(summary.from == cp1)
+                var facts: [PresentedFact] = []
                 for key in [ReceiptKey.receipt(summary.id), .between(computer: main, from: cp1, to: cp2)] {
                     #expect(await store.loadReceipt(key), "\(key)")
                     let shownReceipt = try #require(store.receiptPresentation(key), "\(key)")
-                    let kinds = Set(shownReceipt.verifiedFacts.map(\.factKind))
-                    #expect(kinds.isSuperset(of: [.modelCall, .toolCall, .fileChange, .hostReached, .gap]), "\(key): \(kinds)")
+                    let kinds = shownReceipt.verifiedFacts.map(\.factKind)
+                    #expect(kinds.sorted { $0.rawValue < $1.rawValue } == [.fileChange, .gap, .hostReached, .modelCall, .toolCall], "\(key): \(kinds)")
                     for fact in shownReceipt.verifiedFacts {
                         #expect(fact.kind == (fact.factKind == .gap ? .gap : .fact))
-                        #expect(!fact.text.contains("e2e-report-all-done"), "a report is shown in a receipt")
+                        #expect(!fact.text.contains("e2e-report-"), "\(key): a report is shown as a fact: \(fact.text)")
                     }
                     #expect(shownReceipt.verifiedFacts.contains { $0.factKind == .gap && $0.text.contains("e2e-gap-lost-lines") })
                     #expect(shownReceipt.verifiedFacts.contains { $0.factKind == .modelCall && $0.text.contains("e2e-model") })
+                    facts = shownReceipt.verifiedFacts
                 }
 
-                // Exports: a file written is the text handed back, byte for byte.
+                // Markdown: every fact under Facts, the gap under its own heading, and the reports
+                // only under Reports.
                 let receipt = summary.id
                 let markdown = try inline(await store.exportReceipt(receipt, format: .markdown))
-                #expect(markdown.contains("e2e-model"))
+                let factsSection = try section(of: markdown, from: "\n## Facts\n", to: "\n## Reports (unverified)\n")
+                let reportsSection = try section(of: markdown, from: "\n## Reports (unverified)\n", to: "\n### Agent summary (unverified)\n")
+                for fact in facts {
+                    if fact.factKind == .hostReached {
+                        #expect(factsSection.contains("| api.example.com | 10 | 20 |"), "the host is not under Facts")
+                    } else {
+                        #expect(factsSection.contains(fact.text), "\(fact.factKind) is not under Facts: \(fact.text)")
+                    }
+                }
+                let gaps = try section(of: String(factsSection), from: "\n### Gaps in the record\n", to: "\n### ")
+                #expect(gaps.contains("e2e-gap-lost-lines"))
+                #expect(!factsSection.contains("e2e-report-"), "a report is under Facts")
+                for text in ["e2e-report-all-done", "e2e-report-fake-model"] {
+                    #expect(reportsSection.contains(text), "\(text) is not under Reports")
+                }
+
+                // Every file written is the text handed back.
                 let mdPath = env.folder.exports + "/receipt.md"
                 try written(await store.exportReceipt(receipt, format: .markdown, destPath: mdPath), at: mdPath)
                 #expect(try Data(contentsOf: URL(fileURLWithPath: mdPath)) == Data(markdown.utf8))
-
                 let jsonl = try inline(await store.exportReceipt(receipt, format: .jsonl))
                 let jsonlPath = env.folder.exports + "/receipt.jsonl"
                 try written(await store.exportReceipt(receipt, format: .jsonl, destPath: jsonlPath), at: jsonlPath)
                 #expect(try Data(contentsOf: URL(fileURLWithPath: jsonlPath)) == Data(jsonl.utf8))
 
-                // A bundle: its Markdown is the receipt's alone, and its record is the record's
-                // own lines.
+                // A bundle: its Markdown is the receipt's alone, and its record is a run of the
+                // record's own lines, the same as the JSONL export's and the Markdown's.
                 let bundlePath = env.folder.exports + "/bundle"
                 try written(await store.exportReceipt(receipt, format: .bundle, destPath: bundlePath), at: bundlePath)
                 let bareMarkdown = try inline(await store.exportReceipt(receipt, format: .markdown, includeRecord: false, includeDiffs: false))
                 #expect(try Data(contentsOf: URL(fileURLWithPath: bundlePath + "/receipt.md")) == Data(bareMarkdown.utf8))
                 let bundleRecord = try String(contentsOfFile: bundlePath + "/record.jsonl", encoding: .utf8)
-                let bundleLines = bundleRecord.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
-                #expect(!bundleLines.isEmpty)
-                let rawBySeq = Dictionary(lines.map { ($0.seq, $0.raw) }, uniquingKeysWith: { a, _ in a })
-                for raw in bundleLines {
-                    let line = try RecordLine.decode(line: raw)
-                    #expect(rawBySeq[line.seq] == raw, "line \(line.seq) of the bundle is not the record's")
-                    #expect(jsonl.contains(raw), "line \(line.seq) of the bundle is not in the JSONL export")
-                }
-                #expect(bundleLines.contains { $0.contains("e2e-report-all-done") })
+                #expect(bundleRecord.hasSuffix("\n"))
+                let bundleLines = bundleRecord.split(separator: "\n", omittingEmptySubsequences: false).dropLast().map(String.init)
+                #expect(bundleLines.count >= outside.count)
+                let raws = lines.map(\.raw)
+                let start = try #require(raws.firstIndex(of: bundleLines.first ?? ""), "the bundle's first line is not in the record")
+                #expect(Array(raws[start..<min(start + bundleLines.count, raws.count)]) == bundleLines)
+                #expect(bundleLines.filter { $0.contains(#""outside":"e2e""#) }.count == outside.count)
+                let jsonlLines = jsonl.split(separator: "\n", omittingEmptySubsequences: false).dropLast().map(String.init)
+                #expect(jsonl.hasSuffix("\n"))
+                #expect(jsonlLines.count == bundleLines.count + 2)
+                #expect(Array(jsonlLines.dropFirst().prefix(bundleLines.count)) == bundleLines)
+                #expect(jsonlLines.last?.contains(#""kind":"diffs""#) == true)
+                #expect(markdown.contains("\n## Record\n\n```jsonl\n" + bundleRecord + "```\n"))
                 #expect(env.errorToasts.isEmpty)
             }
         }
 
-        /// The engine killed and started again on its data: the store comes back live on the same
-        /// history, with what it showed. Then a new engine on wiped data: a new history, and
-        /// nothing of the old one is kept (`EventuallyConverges`, `EngineRebuildNewHistory`).
+        /// The engine killed and started again on its data: the store comes back live with the
+        /// engine's whole state, as another client reads it (`EventuallyConverges`). Then a new
+        /// engine on wiped data, whose first computer reuses main's number: the store follows the
+        /// new history and keeps nothing of the old one (`EngineRebuildNewHistory`).
         @MainActor @Test func crashRecoveryAndRebuildNewHistory() async throws {
             try await E2EEnvironment.run(.mock) { env in
                 let store = env.store
@@ -318,6 +365,11 @@ extension SiloE2ETests {
                 #expect(env.computer(main)?.name == "e2e-main")
                 #expect(env.computer(main)?.lastCheckpoint == cp1)
                 #expect(store.activeView == .computer(main))
+                let shown = ShownStates(store)
+                let engineState = try env.withOwnClient { try $0.snapshot() }
+                try await env.waitUntil("the store to show the engine's whole state") {
+                    store.projection == engineState || shown.projections.contains(engineState)
+                }
                 try await env.waitUntil("the checkpoints to be read again") {
                     store.checkpointsByComputer[main]?.value?.contains { $0.id == cp1 } == true
                 }
@@ -333,29 +385,62 @@ extension SiloE2ETests {
                 #expect(store.receiptDetailCache.count > 0)
                 #expect(store.recordsByComputer[main]?.value?.lines.isEmpty == false)
 
+                // A new engine on wiped data, given a computer by another client before the store
+                // connects: it gets main's number again.
                 env.stopEngine()
                 try await env.waitUntil("the store to lose the engine") { !store.connectionState.isLive }
+                await store.stop()
+                #expect(store.activeView == .computer(main))
                 try env.folder.wipeData()
                 try env.startEngine()
-                try await env.waitUntil("the store to follow the new history") {
-                    store.connectionState == .live && store.projection != nil && store.projection?.history != history
+                let (newHistory, rebuilt) = try env.withOwnClient { client -> (String, UInt64) in
+                    let accepted = try client.computersSetup(name: "e2e-rebuilt", networkMode: .limited)
+                    let id = try #require(accepted.computer)
+                    let until = Date().addingTimeInterval(10)
+                    while try client.computersGet(computer: id).state != .stopped {
+                        guard Date() < until else { throw E2EFailure("e2e-rebuilt was not set up") }
+                        usleep(20_000)
+                    }
+                    return (try client.snapshot().history, id)
                 }
-                #expect(try env.projection.computers.isEmpty)
+                #expect(newHistory != history)
+                #expect(rebuilt == main, "the new history's first computer has another number")
+
+                store.start()
+                try await env.waitUntil("the store to follow the new history") {
+                    store.connectionState == .live && store.projection?.history == newHistory
+                        && env.computer(rebuilt)?.name == "e2e-rebuilt"
+                }
                 #expect(store.activeView == .overview)
-                #expect(store.checkpointsByComputer.isEmpty)
-                #expect(store.recordsByComputer.isEmpty)
+                #expect(store.observedComputerNames == [rebuilt: "e2e-rebuilt"])
                 #expect(store.receiptsByQuery.isEmpty)
                 #expect(store.receiptDetailCache.count == 0)
-                #expect(store.observedComputerNames.isEmpty)
                 #expect(store.pendingActions.isEmpty)
-                #expect(!store.historyEntries.contains { $0.computer == main })
+                #expect(store.historyEntries.allSatisfy { $0.id.hasPrefix(newHistory) }, "History holds entries of the old history")
+                try await env.waitUntil("the new computer's checkpoints and record to be read") {
+                    store.checkpointsByComputer[rebuilt]?.value != nil && store.recordsByComputer[rebuilt]?.value != nil
+                }
+                #expect(store.checkpointsByComputer[rebuilt]?.value == [], "checkpoints of the old main are shown")
+                let newLines = store.recordsByComputer[rebuilt]?.value?.lines ?? []
+                #expect(!newLines.isEmpty)
+                for line in newLines {
+                    #expect(!line.raw.contains("crash"), "a line of the old main is shown: \(line.raw)")
+                    if case .engineEvent(_, let h) = line.source { #expect(h == newHistory) }
+                }
 
                 // The new history takes actions as the first did.
-                let fresh = try await env.setUp("e2e-main")
-                #expect(env.computer(fresh)?.role == .main)
+                try await env.act(.start(computer: rebuilt), "start e2e-rebuilt") { env.computer(rebuilt)?.state == .running }
             }
         }
     }
+}
+
+/// The text of `text` after `from` and up to the next `to`.
+private func section(of text: String, from: String, to: String) throws -> Substring {
+    guard let begin = text.range(of: from) else { throw E2EFailure("no \(from.debugDescription) in the export") }
+    let rest = text[begin.upperBound...]
+    guard let end = rest.range(of: to) else { return rest }
+    return rest[..<end.lowerBound]
 }
 
 /// The text of an export handed back.

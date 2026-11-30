@@ -1,44 +1,28 @@
 import Foundation
-import SiloAppCore
 import SiloClient
+import SiloTestSupport
 import Testing
 
+@testable import SiloAppCore
+
 /// The app's store, its client and `libsilo_client` against real engine programs over real Unix
-/// sockets. Each test runs its own engine on a data directory of its own under `/private/tmp`,
-/// and names its computers `e2e-…`. Nothing here reads `$SILO_DATA` or the owner's data.
+/// sockets. Each test runs its own engine on a data directory of its own in a short temporary
+/// folder, and names its computers `e2e-…`. Nothing here reads `$SILO_DATA` or the owner's data.
 ///
-/// The suites run one test at a time: `libsilo_client` is started and stopped once per process,
-/// and each test starts and stops it. For the same reason they run only when no other test can
-/// run beside them: SwiftPM runs every test target in one process, where `SiloClientTests`
-/// stop and start the library on their own, and a store reconnecting meanwhile starts it again
-/// under them. A run of every test skips this suite and says how to run it.
-@Suite(
-    .serialized, .timeLimit(.minutes(2)),
-    .enabled(
-        if: E2ERun.runsAlone,
-        "the end-to-end tests share libsilo_client with SiloClientTests: run them with `swift test --filter SiloE2ETests`, or every test with `swift test --no-parallel`"
-    )
-)
+/// `libsilo_client` is started and stopped once per process, and each test starts and stops it:
+/// the tests run one at a time, and never beside another suite that does the same
+/// (`libraryGate`).
+@Suite(.serialized, .libraryGate, .timeLimit(.minutes(2)))
 struct SiloE2ETests {}
 
-/// How the test process was started.
-enum E2ERun {
-    /// Whether no test of another target can run while these do: tests run one at a time, or
-    /// every filter of the run names this target.
-    static let runsAlone: Bool = {
-        let arguments = ProcessInfo.processInfo.arguments
-        if arguments.contains("--no-parallel") { return true }
-        var filters: [String] = []
-        var rest = arguments[...]
-        while let argument = rest.popFirst() {
-            if argument == "--filter", let value = rest.popFirst() {
-                filters.append(value)
-            } else if argument.hasPrefix("--filter=") {
-                filters.append(String(argument.dropFirst("--filter=".count)))
-            }
-        }
-        return !filters.isEmpty && filters.allSatisfy { $0.contains("SiloE2ETests") }
-    }()
+/// Every state the store showed, in order, as it showed them.
+@MainActor
+final class ShownStates {
+    private(set) var projections: [SiloProjection] = []
+
+    init(_ store: SiloStore) {
+        store.projectionObserver = { [weak self] p in self?.projections.append(p) }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -48,7 +32,7 @@ enum E2ERun {
 extension SiloE2ETests {
     @Suite struct RealEngine {
         /// A store follows `silo-engine` live; a secret's value reaches the engine and never its
-        /// disk; a computer the driver cannot set up is shown as it really ended.
+        /// disk; a computer the driver cannot set up is shown only as it really was.
         @MainActor @Test func liveConnectionSecretsAndHonestFailure() async throws {
             try await E2EEnvironment.run(.local) { env in
                 let store = env.store
@@ -63,31 +47,38 @@ extension SiloE2ETests {
                 // A secret: its value is wiped once handed over, and the engine keeps it only in
                 // memory.
                 let secretValue = "silo-e2e-top-secret-9911"
+                let secretName = "e2e-local-secret"
                 let bytes = SecretBytes(copying: Array(secretValue.utf8))
                 try await env.act(
-                    .addSecret(name: "e2e-local-secret", allowedHosts: ["api.example.com"], value: bytes), "add a secret"
+                    .addSecret(name: secretName, allowedHosts: ["api.example.com"], value: bytes), "add a secret"
                 ) {
-                    store.projection?.secrets.contains { $0.name == "e2e-local-secret" } == true
+                    store.projection?.secrets.contains { $0.name == secretName } == true
                 }
                 #expect(bytes.isWiped)
-                let secret = try #require(try env.projection.secrets.first { $0.name == "e2e-local-secret" })
+                let secret = try #require(try env.projection.secrets.first { $0.name == secretName })
                 #expect(secret.hosts == ["api.example.com"])
-                let scan = try E2EFolder.filesHolding(secretValue, under: env.data)
-                #expect(scan.read > 0, "the engine wrote no file to scan")
-                #expect(scan.holding.isEmpty, "the secret's value is on disk in \(scan.holding)")
+                try env.expectSecretNowhere(value: secretValue, name: secretName, "once added")
 
                 try await env.act(.deleteSecret(secret: secret.id), "delete the secret") {
                     store.projection?.secrets.isEmpty == true
                 }
 
-                // This Mac has no helper: the driver fails the setup, and the app says so and
-                // shows no computer that is not there.
+                // This Mac has no helper: the driver fails the setup. The app says so, and shows
+                // the computer only in the state the engine had it in, setting up, until it is
+                // gone.
+                let shown = ShownStates(store)
                 try await env.actFails(.setUpComputer(name: "e2e-local", networkMode: .limited), with: .driverFailed, "set up e2e-local")
                 try await env.waitUntil("e2e-local to be gone") { env.computer(named: "e2e-local") == nil }
                 #expect(store.pendingActions.isEmpty)
+                let states = shown.projections.compactMap { p in p.computers.first { $0.name == "e2e-local" }?.state }
+                #expect(states.allSatisfy { $0 == .settingUp }, "e2e-local was shown as \(states)")
+                #expect(shown.projections.last?.computers.contains { $0.name == "e2e-local" } == false)
+                for (earlier, later) in zip(shown.projections, shown.projections.dropFirst()) {
+                    #expect(later.history == earlier.history && later.seq >= earlier.seq, "a state went back")
+                }
+                #expect(try env.withOwnClient { try $0.computersList() }.isEmpty)
 
-                let afterAll = try E2EFolder.filesHolding(secretValue, under: env.data)
-                #expect(afterAll.holding.isEmpty, "the secret's value is on disk in \(afterAll.holding)")
+                try env.expectSecretNowhere(value: secretValue, name: secretName, "at the end")
             }
         }
 
@@ -114,8 +105,7 @@ extension SiloE2ETests {
                 #expect(try env.projection.history == history)
                 #expect(try env.projection.secrets.map(\.name) == ["e2e-kept"])
                 #expect(store.pendingActions.isEmpty)
-                let scan = try E2EFolder.filesHolding("e2e-kept-value", under: env.data)
-                #expect(scan.holding.isEmpty, "the secret's value is on disk in \(scan.holding)")
+                try env.expectSecretNowhere(value: "e2e-kept-value", name: "e2e-kept", "after the restart")
             }
         }
     }

@@ -1,8 +1,8 @@
 import Darwin
 import Foundation
-import SiloAppCore
 import Testing
 
+@testable import SiloAppCore
 @testable import SiloClient
 
 /// A failure of the end-to-end harness itself, with what to do about it.
@@ -70,33 +70,59 @@ enum EngineKind: Sendable, CustomStringConvertible {
 // The folder of one test
 // ---------------------------------------------------------------------------------------------
 
-/// A new private folder under `/private/tmp`, its links resolved, removed at the end. Its path is
-/// short, so the engine's socket under it stays well within the 104 bytes macOS allows, and the
-/// engine is never handed the link `/tmp`. It holds the engine's data in `d` and the exports in
-/// `out`, apart from the data, as the engine requires.
+/// A new private folder, its links resolved, removed at the end: in `$ATELIER_TMP` when the run
+/// has one whose real path is short, else in `/private/tmp`. Its path is short, so the engine's
+/// socket under it stays within the 104 bytes macOS allows, and the engine is never handed a link
+/// such as `/tmp`. It holds the engine's data in `d` and the exports in `out`, apart from the
+/// data, as the engine requires.
 final class E2EFolder: Sendable {
+    /// Where the engine listens, under its data directory (`engine/src/client/client.zig`).
+    static let socketName = "/run/engine.sock"
+    /// The longest socket path macOS takes, without its ending zero.
+    static let socketPathMax = 103
+
     let root: String
     let data: String
     let exports: String
 
     init() throws {
-        var template = Array("/private/tmp/silo-e2e-XXXXXX".utf8CString)
+        let base = Self.base()
+        var template = Array("\(base)/silo-e2e-XXXXXX".utf8CString)
         let made = template.withUnsafeMutableBufferPointer { mkdtemp($0.baseAddress) }
-        guard made != nil else { throw E2EFailure("mkdtemp failed: errno \(errno)") }
+        guard made != nil else { throw E2EFailure("mkdtemp failed under \(base): errno \(errno)") }
         let madePath = String(decoding: template.dropLast().map { UInt8(bitPattern: $0) }, as: UTF8.self)
         guard let resolved = realpath(madePath, nil) else {
-            try? FileManager.default.removeItem(atPath: madePath)
-            throw E2EFailure("realpath failed for \(madePath): errno \(errno)")
+            let failure = E2EFailure("realpath failed for \(madePath): errno \(errno)")
+            try FileManager.default.removeItem(atPath: madePath)
+            throw failure
         }
         root = String(cString: resolved)
         free(resolved)
         data = root + "/d"
         exports = root + "/out"
-        guard root.utf8.count < 70, root.hasPrefix("/private/tmp/silo-e2e-") else {
-            try? FileManager.default.removeItem(atPath: root)
-            throw E2EFailure("the test folder \(root) is not a short path under /private/tmp")
+        do {
+            let socket = data + Self.socketName
+            guard socket.utf8.count <= Self.socketPathMax else {
+                throw E2EFailure("the engine's socket \(socket) would be longer than \(Self.socketPathMax) bytes")
+            }
+            guard root.hasPrefix(base + "/silo-e2e-") else {
+                throw E2EFailure("the test folder \(root) is not under \(base)")
+            }
+            try FileManager.default.createDirectory(atPath: exports, withIntermediateDirectories: false)
+        } catch {
+            try FileManager.default.removeItem(atPath: root)
+            throw error
         }
-        try FileManager.default.createDirectory(atPath: exports, withIntermediateDirectories: false)
+    }
+
+    /// `$ATELIER_TMP`'s real path when it is set and shorter than 64 bytes, else `/private/tmp`.
+    private static func base() -> String {
+        guard let tmp = ProcessInfo.processInfo.environment["ATELIER_TMP"], !tmp.isEmpty,
+              let resolved = realpath(tmp, nil)
+        else { return "/private/tmp" }
+        defer { free(resolved) }
+        let path = String(cString: resolved)
+        return path.utf8.count < 64 ? path : "/private/tmp"
     }
 
     /// Removes the engine's data, for an engine that starts a new history in the same place.
@@ -104,27 +130,54 @@ final class E2EFolder: Sendable {
         if FileManager.default.fileExists(atPath: data) { try FileManager.default.removeItem(atPath: data) }
     }
 
-    func remove() {
-        try? FileManager.default.removeItem(atPath: root)
+    func remove() throws {
+        try FileManager.default.removeItem(atPath: root)
+        guard !FileManager.default.fileExists(atPath: root) else { throw E2EFailure("\(root) is still there") }
     }
 
-    /// Every regular file under `folder` whose bytes hold `text`, and how many files were read.
-    static func filesHolding(_ text: String, under folder: String) throws -> (holding: [String], read: Int) {
-        let needle = Data(text.utf8)
-        var holding: [String] = []
+    // -----------------------------------------------------------------------------------------
+    // Looking for a secret's value
+    // -----------------------------------------------------------------------------------------
+
+    /// The forms a value can be written in: as it is, as hex in either case, in base64 and in
+    /// UTF-16.
+    static func encodings(of text: String) -> [(name: String, bytes: Data)] {
+        let utf8 = Data(text.utf8)
+        let hex = utf8.map { String(format: "%02x", $0) }.joined()
+        var utf16 = Data()
+        for unit in text.utf16 { utf16.append(contentsOf: [UInt8(unit & 0xff), UInt8(unit >> 8)]) }
+        return [
+            ("UTF-8", utf8),
+            ("hex", Data(hex.utf8)),
+            ("HEX", Data(hex.uppercased().utf8)),
+            ("base64", Data(utf8.base64EncodedString().utf8)),
+            ("UTF-16LE", utf16),
+        ]
+    }
+
+    /// Where `text`, in any of its `encodings`, is in a regular file under the test's folder or
+    /// in `extra`, and how many files were read. A file that cannot be read fails the scan.
+    func scan(for text: String, extra: [(name: String, bytes: Data)] = []) throws -> (found: [String], filesRead: Int) {
+        let needles = Self.encodings(of: text)
+        var found: [String] = []
         var read = 0
-        guard let walk = FileManager.default.enumerator(atPath: folder) else {
-            throw E2EFailure("cannot walk \(folder)")
+        func look(_ bytes: Data, _ name: String) {
+            for needle in needles where bytes.range(of: needle.bytes) != nil {
+                found.append("\(name) (\(needle.name))")
+            }
         }
+        guard let walk = FileManager.default.enumerator(atPath: root) else { throw E2EFailure("cannot walk \(root)") }
         while let relative = walk.nextObject() as? String {
-            let path = folder + "/" + relative
+            let path = root + "/" + relative
             var info = stat()
-            guard lstat(path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { continue }
-            let bytes = try Data(contentsOf: URL(fileURLWithPath: path))
+            guard lstat(path, &info) == 0 else { throw E2EFailure("lstat \(path) failed: errno \(errno)") }
+            // Folders are walked; the engine's socket holds no bytes.
+            guard (info.st_mode & S_IFMT) == S_IFREG else { continue }
+            look(try Data(contentsOf: URL(fileURLWithPath: path)), relative)
             read += 1
-            if bytes.range(of: needle) != nil { holding.append(relative) }
         }
-        return (holding, read)
+        for blob in extra { look(blob.bytes, blob.name) }
+        return (found, read)
     }
 }
 
@@ -132,12 +185,14 @@ final class E2EFolder: Sendable {
 // One engine process
 // ---------------------------------------------------------------------------------------------
 
-/// The lines a pipe delivered, for a reader that waits for the next one.
+/// The lines a pipe delivered, for a reader that waits for the next one, and every byte it
+/// delivered.
 final class LineCollector: @unchecked Sendable {
     private let cond = NSCondition()
     private var buffer = Data()
     private var lines: [String] = []
     private var closed = false
+    private var everything = Data()
 
     /// Starts reading `handle` until its end.
     func read(_ handle: FileHandle) {
@@ -154,6 +209,7 @@ final class LineCollector: @unchecked Sendable {
                 self.closed = true
                 return
             }
+            self.everything.append(chunk)
             self.buffer.append(chunk)
             while let newline = self.buffer.firstIndex(of: UInt8(ascii: "\n")) {
                 let line = self.buffer[self.buffer.startIndex..<newline]
@@ -173,16 +229,24 @@ final class LineCollector: @unchecked Sendable {
         return lines.removeFirst()
     }
 
-    /// Every line delivered so far and not taken, for a failure's message.
-    var pending: [String] {
+    /// Waits until the pipe ended, for at most `seconds`.
+    func waitClosed(seconds: Double) {
+        let deadline = Date().addingTimeInterval(seconds)
         cond.lock()
         defer { cond.unlock() }
-        return lines
+        while !closed, cond.wait(until: deadline) {}
+    }
+
+    /// Every byte delivered so far.
+    var bytes: Data {
+        cond.lock()
+        defer { cond.unlock() }
+        return everything
     }
 }
 
 /// One engine program run on a data directory of a test's own. It is always stopped and waited
-/// for: `terminate()` sends SIGTERM and SIGKILL after 5 seconds, `kill()` sends SIGKILL. The test
+/// for: `terminate()` sends SIGTERM and expects a clean exit, `kill()` sends SIGKILL. The test
 /// engine also runs with `--exit-on-eof`, so it stops on its own if the test runner dies.
 final class EngineProcess: @unchecked Sendable {
     let kind: EngineKind
@@ -194,14 +258,17 @@ final class EngineProcess: @unchecked Sendable {
 
     /// Starts the program and returns once its socket listens.
     init(_ kind: EngineKind, dataDirectory: String) throws {
-        // A write to the standard input of an engine that has exited fails instead of killing
-        // the test runner.
-        signal(SIGPIPE, SIG_IGN)
         self.kind = kind
         self.dataDirectory = dataDirectory
+        // A write to the standard input of an engine that has exited fails with EPIPE on this
+        // pipe alone, instead of raising SIGPIPE in the test runner. The process keeps SIGPIPE,
+        // so a socket of `libsilo_client` that would raise it still shows.
+        guard fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else {
+            throw E2EFailure("F_SETNOSIGPIPE failed: errno \(errno)")
+        }
         process.executableURL = URL(fileURLWithPath: try kind.path())
         process.arguments = ["--data", dataDirectory] + (kind == .mock ? ["--exit-on-eof"] : [])
-        // Only what the engine needs: never `$SILO_DATA`, so nothing can lead it to other data.
+        // Never `$SILO_DATA`, so nothing can lead the engine to other data.
         var environment = ProcessInfo.processInfo.environment
         environment["SILO_DATA"] = nil
         process.environment = environment
@@ -220,12 +287,15 @@ final class EngineProcess: @unchecked Sendable {
             said.append(line)
             if line.hasPrefix(kind.readyMarker) { return }
         }
-        terminate()
+        if process.isRunning { Darwin.kill(process.processIdentifier, SIGKILL) }
+        reap()
         throw E2EFailure("\(kind) on \(dataDirectory) did not get ready within 10 s; it said: \(said)")
     }
 
-    var pid: pid_t { process.processIdentifier }
     var isRunning: Bool { process.isRunning }
+
+    /// Everything the engine wrote on its standard output and error.
+    var output: Data { answers.bytes + errors.bytes }
 
     /// Sends one command to the test engine and returns its answer, `ok` or `err <reason>`.
     func command(_ line: String) throws -> String {
@@ -237,19 +307,38 @@ final class EngineProcess: @unchecked Sendable {
         return answer
     }
 
-    /// Stops the engine cleanly with SIGTERM, as the app does, and waits for it to exit. One
-    /// that has not exited after 5 seconds is killed.
-    func terminate() {
-        guard process.isRunning else { return reap() }
+    /// Stops the engine with SIGTERM, as the app does, waits for it to exit, and expects it to
+    /// exit cleanly with 0 within 5 seconds. One that does not is killed, and that fails the test.
+    func terminate(sourceLocation: SourceLocation = #_sourceLocation) {
+        guard process.isRunning else {
+            reap()
+            Issue.record("\(kind) had exited before it was stopped: \(exitText)", sourceLocation: sourceLocation)
+            return
+        }
         process.terminate()
-        if !waitForExit(seconds: 5) { Darwin.kill(process.processIdentifier, SIGKILL) }
+        if !waitForExit(seconds: 5) {
+            Issue.record("\(kind) did not exit within 5 s of SIGTERM: killed", sourceLocation: sourceLocation)
+            Darwin.kill(process.processIdentifier, SIGKILL)
+        }
         reap()
+        #expect(
+            process.terminationReason == .exit && process.terminationStatus == 0,
+            "\(kind) did not exit cleanly on SIGTERM: \(exitText)", sourceLocation: sourceLocation)
     }
 
-    /// Kills the engine with SIGKILL, as a crash would, and waits for it to exit.
-    func kill() {
-        if process.isRunning { Darwin.kill(process.processIdentifier, SIGKILL) }
+    /// Kills the engine with SIGKILL, as a crash would, and waits until it is gone.
+    func kill(sourceLocation: SourceLocation = #_sourceLocation) {
+        let wasRunning = process.isRunning
+        if wasRunning { Darwin.kill(process.processIdentifier, SIGKILL) }
         reap()
+        #expect(wasRunning, "\(kind) had exited before it was killed: \(exitText)", sourceLocation: sourceLocation)
+        #expect(
+            process.terminationReason == .uncaughtSignal && process.terminationStatus == SIGKILL,
+            "\(kind) did not end by SIGKILL: \(exitText)", sourceLocation: sourceLocation)
+    }
+
+    private var exitText: String {
+        "\(process.terminationReason == .exit ? "exit" : "signal") \(process.terminationStatus)"
     }
 
     private func waitForExit(seconds: Double) -> Bool {
@@ -261,10 +350,13 @@ final class EngineProcess: @unchecked Sendable {
         return true
     }
 
-    /// Waits until the process has exited and been reaped, and closes its standard input.
+    /// Waits until the process has exited and been reaped, closes its standard input, and lets
+    /// its output pipes drain.
     private func reap() {
         process.waitUntilExit()
         try? input.fileHandleForWriting.close()
+        answers.waitClosed(seconds: 2)
+        errors.waitClosed(seconds: 2)
     }
 
     deinit {
@@ -287,6 +379,8 @@ final class E2EEnvironment {
     let folder: E2EFolder
     private(set) var engine: EngineProcess?
     let store: SiloStore
+    /// What every engine of this test that has stopped wrote on its standard output and error.
+    private var pastOutput = Data()
 
     private init(kind: EngineKind, folder: E2EFolder) {
         self.kind = kind
@@ -303,9 +397,10 @@ final class E2EEnvironment {
 
     /// Runs `body` against a fresh engine of `kind` with a store following it live. Whatever
     /// `body` does, the store is stopped, the engine stopped and waited for, the library stopped
-    /// with nothing left open, and the folder removed.
+    /// with nothing left open and no free refused meanwhile, and the folder removed.
     static func run(_ kind: EngineKind, _ body: (E2EEnvironment) async throws -> Void) async throws {
         if SiloLibrary.isInitialized { try SiloLibrary.shutdown() }
+        let refusedBefore = SiloLibrary.refusedFrees.load(ordering: .relaxed)
         let folder = try E2EFolder()
         let env = E2EEnvironment(kind: kind, folder: folder)
         var failure: (any Error)?
@@ -323,8 +418,8 @@ final class E2EEnvironment {
         if SiloLibrary.isInitialized {
             #expect(throws: Never.self, "the library found a handle or a buffer left open") { try SiloLibrary.shutdown() }
         }
-        #expect(SiloLibrary.refusedFrees.load(ordering: .relaxed) == 0)
-        folder.remove()
+        #expect(SiloLibrary.refusedFrees.load(ordering: .relaxed) == refusedBefore, "the library refused a free")
+        #expect(throws: Never.self, "the test folder was not removed") { try folder.remove() }
         if let failure { throw failure }
     }
 
@@ -336,20 +431,41 @@ final class E2EEnvironment {
     }
 
     /// Stops the engine cleanly and waits for it to exit.
-    func stopEngine() {
-        engine?.terminate()
+    func stopEngine(sourceLocation: SourceLocation = #_sourceLocation) {
+        engine?.terminate(sourceLocation: sourceLocation)
+        if let engine { pastOutput.append(engine.output) }
         engine = nil
     }
 
     /// Kills the engine with SIGKILL and waits for it to exit.
-    func killEngine() {
-        engine?.kill()
+    func killEngine(sourceLocation: SourceLocation = #_sourceLocation) {
+        engine?.kill(sourceLocation: sourceLocation)
+        if let engine { pastOutput.append(engine.output) }
         engine = nil
     }
 
     func command(_ line: String) throws -> String {
         guard let engine else { throw E2EFailure("no engine runs") }
         return try engine.command(line)
+    }
+
+    /// Everything every engine of this test wrote on its standard output and error.
+    var engineOutput: Data { pastOutput + (engine?.output ?? Data()) }
+
+    /// Checks a secret's value is nowhere: in no file of the test's folder (the engine's data and
+    /// the exports) and not in what the engines wrote, in any encoding. Its name, which the
+    /// engine keeps, must be found, so the scan is known to read the engine's files.
+    func expectSecretNowhere(
+        value: String, name: String, _ when: String, sourceLocation: SourceLocation = #_sourceLocation
+    ) throws {
+        let output = [("engine output", engineOutput)]
+        let scan = try folder.scan(for: value, extra: output)
+        #expect(scan.filesRead > 0, "\(when): the scan read no file", sourceLocation: sourceLocation)
+        #expect(scan.found.isEmpty, "\(when): the secret's value is in \(scan.found)", sourceLocation: sourceLocation)
+        let control = try folder.scan(for: name)
+        #expect(
+            control.found.contains { $0.hasPrefix("d/") }, "\(when): the scan did not find the secret's name in the engine's data",
+            sourceLocation: sourceLocation)
     }
 
     // -----------------------------------------------------------------------------------------
@@ -394,6 +510,14 @@ final class E2EEnvironment {
 
     func computer(_ id: UInt64) -> ComputerRow? {
         store.projection?.computer(id)
+    }
+
+    /// A client of its own on the engine, apart from the store's, for what a test checks the
+    /// store against. It is closed before this returns.
+    func withOwnClient<T>(_ body: (LiveSiloClient) throws -> T) throws -> T {
+        let client = try LiveSiloClient.open(dataDirectory: folder.data)
+        defer { client.close() }
+        return try body(client)
     }
 
     // -----------------------------------------------------------------------------------------
