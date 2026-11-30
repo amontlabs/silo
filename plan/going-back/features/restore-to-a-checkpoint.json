@@ -1,6 +1,6 @@
 {
   "name": "Restore",
-  "what": "You put a computer back to one of its checkpoints, and Silo first saves where you were. The disk and the agents' conversations go back to the same moment, so an agent program can take its conversation up again there. Main can be restored too, and everyone in it goes back.",
+  "what": "You put a computer back to one of its checkpoints, and Silo first saves where you were. The disk and the agents' conversations go back to the same moment, so an agent program can take its conversation up again there. Any computer can be restored, and everything running in it goes back.",
   "needs": [
     "checkpoints-taken-on-their-own",
     "restore-main",
