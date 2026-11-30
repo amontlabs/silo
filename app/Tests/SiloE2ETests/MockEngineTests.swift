@@ -78,11 +78,20 @@ extension SiloE2ETests {
                     #expect(!toast.message.contains(secretValue))
                     #expect(toast.detail?.text.contains(secretValue) != true)
                 }
-                try env.expectSecretNowhere(value: secretValue, name: secretName, "once attached")
+                // A receipt over the attaching, exported in every format next to the data.
+                let cp = try await env.checkpoint(main, label: "with-secret")
+                let receiptQuery = ReceiptQueryKey(computer: main)
+                #expect(await store.loadReceipts(receiptQuery))
+                let receipt = try #require(store.receiptsByQuery[receiptQuery]?.value?.first { $0.to == cp }).id
+                for (format, file) in [(ExportFormat.markdown, "secret.md"), (.jsonl, "secret.jsonl"), (.bundle, "secret-bundle")] {
+                    let path = env.folder.exports + "/" + file
+                    try written(await store.exportReceipt(receipt, format: format, destPath: path), at: path)
+                }
+                try env.expectSecretNowhere(value: secretValue, name: secretName, "once attached and exported", exports: true)
 
                 // A crash writes nothing more of it.
                 env.killEngine()
-                try env.expectSecretNowhere(value: secretValue, name: secretName, "after SIGKILL")
+                try env.expectSecretNowhere(value: secretValue, name: secretName, "after SIGKILL", exports: true)
                 try await env.waitUntil("the store to lose the engine") { !store.connectionState.isLive }
                 try env.startEngine()
                 try await env.waitLive()
@@ -94,7 +103,7 @@ extension SiloE2ETests {
                 try await env.act(.deleteSecret(secret: secret.id), "delete the secret") {
                     store.projection?.secrets.isEmpty == true
                 }
-                try env.expectSecretNowhere(value: secretValue, name: secretName, "at the end")
+                try env.expectSecretNowhere(value: secretValue, name: secretName, "at the end", exports: true)
             }
         }
 
@@ -245,7 +254,8 @@ extension SiloE2ETests {
                 #expect(verify.checkedLines == UInt64(lines.count))
                 #expect(head?.seq == lines.last?.seq)
                 #expect(head?.hash.count == 64)
-                #expect(lines.map(\.seq) == Array(1...UInt64(lines.count)))
+                try #require(!lines.isEmpty, "the record was not read")
+                #expect(lines.map(\.seq) == lines.indices.map { UInt64($0 + 1) })
 
                 // Each line shown as what Silo knows of it.
                 let fromOutside = lines.filter { $0.source == .outside("e2e") }
@@ -289,10 +299,12 @@ extension SiloE2ETests {
                     #expect(shownReceipt.verifiedFacts.contains { $0.factKind == .gap && $0.text.contains("e2e-gap-lost-lines") })
                     #expect(shownReceipt.verifiedFacts.contains { $0.factKind == .modelCall && $0.text.contains("e2e-model") })
                     facts = shownReceipt.verifiedFacts
+                    // The engine hands the agent's summary apart, and the app leaves it out.
+                    #expect(store.receiptDetailCache[key]?.value?.unverifiedSummary == "e2e-report-summary-claims", "\(key)")
                 }
 
-                // Markdown: every fact under Facts, the gap under its own heading, and the reports
-                // only under Reports.
+                // Markdown: every fact under Facts, the gap under its own heading, the reports only
+                // under Reports, and the agent's summary only under its own unverified heading.
                 let receipt = summary.id
                 let markdown = try inline(await store.exportReceipt(receipt, format: .markdown))
                 let factsSection = try section(of: markdown, from: "\n## Facts\n", to: "\n## Reports (unverified)\n")
@@ -310,6 +322,10 @@ extension SiloE2ETests {
                 for text in ["e2e-report-all-done", "e2e-report-fake-model"] {
                     #expect(reportsSection.contains(text), "\(text) is not under Reports")
                 }
+                #expect(!reportsSection.contains("e2e-report-summary-claims"), "the agent's summary is listed among the reports")
+                let agentSummary = try section(of: markdown, from: "\n### Agent summary (unverified)\n", to: "\n## ")
+                #expect(agentSummary == "\n> e2e-report-summary-claims\n", "the agent's summary reads \(agentSummary.debugDescription)")
+                #expect(markdown.components(separatedBy: "e2e-report-summary-claims").count == 3, "the summary is shown once and kept once in the record")
 
                 // Every file written is the text handed back.
                 let mdPath = env.folder.exports + "/receipt.md"
@@ -385,29 +401,35 @@ extension SiloE2ETests {
                 #expect(store.receiptDetailCache.count > 0)
                 #expect(store.recordsByComputer[main]?.value?.lines.isEmpty == false)
 
-                // A new engine on wiped data, given a computer by another client before the store
-                // connects: it gets main's number again.
+                // A new history whose first computer reuses main's number and is already there
+                // when the store, still running, reconnects on its own: it is set up on an engine
+                // in a folder of its own, which then takes the wiped data's place.
                 env.stopEngine()
                 try await env.waitUntil("the store to lose the engine") { !store.connectionState.isLive }
-                await store.stop()
-                #expect(store.activeView == .computer(main))
                 try env.folder.wipeData()
-                try env.startEngine()
-                let (newHistory, rebuilt) = try env.withOwnClient { client -> (String, UInt64) in
-                    let accepted = try client.computersSetup(name: "e2e-rebuilt", networkMode: .limited)
-                    let id = try #require(accepted.computer)
-                    let until = Date().addingTimeInterval(10)
-                    while try client.computersGet(computer: id).state != .stopped {
-                        guard Date() < until else { throw E2EFailure("e2e-rebuilt was not set up") }
-                        usleep(20_000)
+                let staging = try EngineProcess(.mock, dataDirectory: env.folder.staging)
+                let made = Result { () throws -> (String, UInt64) in
+                    try env.withOwnClient(dataDirectory: env.folder.staging) { client -> (String, UInt64) in
+                        let accepted = try client.computersSetup(name: "e2e-rebuilt", networkMode: .limited)
+                        let id = try #require(accepted.computer)
+                        let until = Date().addingTimeInterval(10)
+                        while try client.computersGet(computer: id).state != .stopped {
+                            guard Date() < until else { throw E2EFailure("e2e-rebuilt was not set up") }
+                            usleep(20_000)
+                        }
+                        return (try client.snapshot().history, id)
                     }
-                    return (try client.snapshot().history, id)
                 }
+                staging.terminate()
+                let (newHistory, rebuilt) = try made.get()
                 #expect(newHistory != history)
                 #expect(rebuilt == main, "the new history's first computer has another number")
+                #expect(store.activeView == .computer(main))
+                #expect(!store.connectionState.isLive)
+                try FileManager.default.moveItem(atPath: env.folder.staging, toPath: env.data)
+                try env.startEngine()
 
-                store.start()
-                try await env.waitUntil("the store to follow the new history") {
+                try await env.waitUntil("the store to follow the new history on its own") {
                     store.connectionState == .live && store.projection?.history == newHistory
                         && env.computer(rebuilt)?.name == "e2e-rebuilt"
                 }
@@ -416,7 +438,6 @@ extension SiloE2ETests {
                 #expect(store.receiptsByQuery.isEmpty)
                 #expect(store.receiptDetailCache.count == 0)
                 #expect(store.pendingActions.isEmpty)
-                #expect(store.historyEntries.allSatisfy { $0.id.hasPrefix(newHistory) }, "History holds entries of the old history")
                 try await env.waitUntil("the new computer's checkpoints and record to be read") {
                     store.checkpointsByComputer[rebuilt]?.value != nil && store.recordsByComputer[rebuilt]?.value != nil
                 }
@@ -427,6 +448,12 @@ extension SiloE2ETests {
                     #expect(!line.raw.contains("crash"), "a line of the old main is shown: \(line.raw)")
                     if case .engineEvent(_, let h) = line.source { #expect(h == newHistory) }
                 }
+                // History, built from the new record, holds the new computer and nothing older.
+                try await env.waitUntil("History to list e2e-rebuilt") {
+                    store.historyEntries.contains { $0.computer == rebuilt && $0.category == .lifecycle }
+                }
+                #expect(store.historyEntries.allSatisfy { $0.id.hasPrefix(newHistory + ":") }, "History holds entries of the old history")
+                #expect(!store.historyEntries.contains { $0.title.contains("e2e-main") }, "History names the old main")
 
                 // The new history takes actions as the first did.
                 try await env.act(.start(computer: rebuilt), "start e2e-rebuilt") { env.computer(rebuilt)?.state == .running }

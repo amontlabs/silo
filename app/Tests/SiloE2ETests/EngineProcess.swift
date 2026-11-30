@@ -84,6 +84,8 @@ final class E2EFolder: Sendable {
     let root: String
     let data: String
     let exports: String
+    /// Data an engine makes apart, to take `data`'s place.
+    let staging: String
 
     init() throws {
         let base = Self.base()
@@ -100,6 +102,7 @@ final class E2EFolder: Sendable {
         free(resolved)
         data = root + "/d"
         exports = root + "/out"
+        staging = root + "/s"
         do {
             let socket = data + Self.socketName
             guard socket.utf8.count <= Self.socketPathMax else {
@@ -139,28 +142,49 @@ final class E2EFolder: Sendable {
     // Looking for a secret's value
     // -----------------------------------------------------------------------------------------
 
-    /// The forms a value can be written in: as it is, as hex in either case, in base64 and in
-    /// UTF-16.
+    /// The forms a value can be written in: as it is, as hex in either case, in UTF-16, and in
+    /// base64 and base64url, alone or inside a longer encoded text.
     static func encodings(of text: String) -> [(name: String, bytes: Data)] {
         let utf8 = Data(text.utf8)
         let hex = utf8.map { String(format: "%02x", $0) }.joined()
         var utf16 = Data()
         for unit in text.utf16 { utf16.append(contentsOf: [UInt8(unit & 0xff), UInt8(unit >> 8)]) }
-        return [
+        var forms: [(name: String, bytes: Data)] = [
             ("UTF-8", utf8),
             ("hex", Data(hex.utf8)),
             ("HEX", Data(hex.uppercased().utf8)),
-            ("base64", Data(utf8.base64EncodedString().utf8)),
             ("UTF-16LE", utf16),
         ]
+        for (offset, run) in base64Runs(of: utf8).enumerated() {
+            forms.append(("base64 at byte \(offset)", Data(run.utf8)))
+            let url = run.replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
+            if url != run { forms.append(("base64url at byte \(offset)", Data(url.utf8))) }
+        }
+        return forms
+    }
+
+    /// What base64 always writes for `bytes`, wherever they start in a longer text: for each of
+    /// the three places they can start in a group of three bytes, the characters of the groups
+    /// that hold only bytes of `bytes`. Bytes before or after change only the groups at the ends,
+    /// and so does padding.
+    static func base64Runs(of bytes: Data) -> [String] {
+        (0..<3).map { offset in
+            let encoded = (Data(repeating: 0, count: offset) + bytes).base64EncodedString()
+            let firstWhole = offset == 0 ? 0 : 1
+            let wholeGroups = (offset + bytes.count) / 3
+            let chars = Array(encoded)
+            guard wholeGroups > firstWhole else { return "" }
+            return String(chars[(4 * firstWhole)..<(4 * wholeGroups)])
+        }.filter { !$0.isEmpty }
     }
 
     /// Where `text`, in any of its `encodings`, is in a regular file under the test's folder or
-    /// in `extra`, and how many files were read. A file that cannot be read fails the scan.
-    func scan(for text: String, extra: [(name: String, bytes: Data)] = []) throws -> (found: [String], filesRead: Int) {
+    /// in `extra`, and which files were read, with something in them. A file that cannot be read
+    /// fails the scan.
+    func scan(for text: String, extra: [(name: String, bytes: Data)] = []) throws -> (found: [String], filesRead: [String]) {
         let needles = Self.encodings(of: text)
         var found: [String] = []
-        var read = 0
+        var read: [String] = []
         func look(_ bytes: Data, _ name: String) {
             for needle in needles where bytes.range(of: needle.bytes) != nil {
                 found.append("\(name) (\(needle.name))")
@@ -173,8 +197,9 @@ final class E2EFolder: Sendable {
             guard lstat(path, &info) == 0 else { throw E2EFailure("lstat \(path) failed: errno \(errno)") }
             // Folders are walked; the engine's socket holds no bytes.
             guard (info.st_mode & S_IFMT) == S_IFREG else { continue }
-            look(try Data(contentsOf: URL(fileURLWithPath: path)), relative)
-            read += 1
+            let bytes = try Data(contentsOf: URL(fileURLWithPath: path))
+            look(bytes, relative)
+            if !bytes.isEmpty { read.append(relative) }
         }
         for blob in extra { look(blob.bytes, blob.name) }
         return (found, read)
@@ -455,12 +480,17 @@ final class E2EEnvironment {
     /// Checks a secret's value is nowhere: in no file of the test's folder (the engine's data and
     /// the exports) and not in what the engines wrote, in any encoding. Its name, which the
     /// engine keeps, must be found, so the scan is known to read the engine's files.
+    /// With `exports`, the test wrote exports, and the scan must have read them.
     func expectSecretNowhere(
-        value: String, name: String, _ when: String, sourceLocation: SourceLocation = #_sourceLocation
+        value: String, name: String, _ when: String, exports: Bool = false, sourceLocation: SourceLocation = #_sourceLocation
     ) throws {
-        let output = [("engine output", engineOutput)]
-        let scan = try folder.scan(for: value, extra: output)
-        #expect(scan.filesRead > 0, "\(when): the scan read no file", sourceLocation: sourceLocation)
+        let output = engineOutput
+        #expect(!output.isEmpty, "\(when): nothing the engines printed was captured", sourceLocation: sourceLocation)
+        let scan = try folder.scan(for: value, extra: [("engine output", output)])
+        #expect(scan.filesRead.contains { $0.hasPrefix("d/") }, "\(when): the scan read no file of the engine", sourceLocation: sourceLocation)
+        if exports {
+            #expect(scan.filesRead.contains { $0.hasPrefix("out/") }, "\(when): the scan read no export", sourceLocation: sourceLocation)
+        }
         #expect(scan.found.isEmpty, "\(when): the secret's value is in \(scan.found)", sourceLocation: sourceLocation)
         let control = try folder.scan(for: name)
         #expect(
@@ -513,9 +543,9 @@ final class E2EEnvironment {
     }
 
     /// A client of its own on the engine, apart from the store's, for what a test checks the
-    /// store against. It is closed before this returns.
-    func withOwnClient<T>(_ body: (LiveSiloClient) throws -> T) throws -> T {
-        let client = try LiveSiloClient.open(dataDirectory: folder.data)
+    /// store against: on the test's data, or on `dataDirectory`. It is closed before this returns.
+    func withOwnClient<T>(dataDirectory: String? = nil, _ body: (LiveSiloClient) throws -> T) throws -> T {
+        let client = try LiveSiloClient.open(dataDirectory: dataDirectory ?? folder.data)
         defer { client.close() }
         return try body(client)
     }
