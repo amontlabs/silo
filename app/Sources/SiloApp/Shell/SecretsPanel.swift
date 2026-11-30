@@ -184,16 +184,19 @@ struct SecretsPanel: View {
             }
             .disabled(addBusy)
             HStack(spacing: 8) {
-                if !store.connectionState.isLive {
+                // An add whose outcome is unknown says so first: the add was sent, so asking to
+                // try again once connected would be wrong beside its spinning button.
+                if addBusy, store.pendingActions.first(where: { $0.id == addActionId })?.isUnknown ?? false {
+                    Text("Outcome unknown until the engine's state shows it.")
+                        .font(.silo(.small))
+                        .foregroundStyle(palette.ink2)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if !store.connectionState.isLive {
                     // Checked before anything is taken from the field, so the value typed stays.
                     Text(UserText.notConnectedForAction)
                         .font(.silo(.small))
                         .foregroundStyle(palette.ink2)
                         .fixedSize(horizontal: false, vertical: true)
-                } else if addBusy, store.pendingActions.first(where: { $0.id == addActionId })?.isUnknown ?? false {
-                    Text("Outcome unknown until the engine's state shows it.")
-                        .font(.silo(.small))
-                        .foregroundStyle(palette.ink2)
                 }
                 Spacer(minLength: 0)
                 ActionButton(title: "Cancel", size: .compact) { cancelAdd() }

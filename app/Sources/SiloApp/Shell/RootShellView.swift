@@ -603,7 +603,7 @@ private struct ShellBanners: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if store.projection != nil, !store.connectionState.isLive {
+            if store.projection != nil, !store.connectionState.isLive, !unknownSaysIt {
                 ConnectionBanner(store: store)
                     .transition(.opacity)
             }
@@ -626,6 +626,12 @@ private struct ShellBanners: View {
     private var isDisconnected: Bool {
         if case .disconnected = store.connectionState { return true }
         return false
+    }
+
+    /// A resync for an unknown outcome is already said by the band that names the action, so
+    /// the connection band stays hidden while that band shows.
+    private var unknownSaysIt: Bool {
+        store.connectionState == .resyncing(reason: .outcomeUnknown) && !unknown.isEmpty
     }
 
     /// `Outcome unknown: Start on dev-box.`, naming the oldest such action and how many more.

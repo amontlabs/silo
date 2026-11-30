@@ -846,7 +846,9 @@ private struct TimelineBody: View {
                 } else if compare != nil {
                     compare = nil
                 } else if selection != nil {
+                    // The card goes, and with it any of its buttons that held the keys.
                     selection = nil
+                    focused = true
                 } else {
                     return .ignored
                 }
@@ -1191,7 +1193,10 @@ private struct TimelineGraph: View {
             // A card scrolled out of view gives up its name field or confirmation, so the keys
             // come back to the timeline.
             .onChange(of: cardShows) { _, shows in
-                if !shows, cardStep != .actions { cardStep = .actions }
+                if !shows, cardStep != .actions {
+                    cardStep = .actions
+                    focused.wrappedValue = true
+                }
             }
             .frame(width: scene.width, height: contentHeight, alignment: .topLeading)
         }

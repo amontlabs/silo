@@ -1238,8 +1238,11 @@ enum WorkspaceScoping {
         let receipt = store.receiptDetailCache[key]
         if let error = receipt?.error { return receiptErrorText(error, span: span, computer: computer) }
         if let reason = receipt?.unsupportedReason { return reason }
-        // Not asked yet counts as being read only when the strip is there to ask for it.
-        let reading = (receipt == nil && receiptShown) || receipt?.isLoading == true || record?.isLoading == true
+        // Not asked yet counts as being read only when the strip is there to ask for it. A record
+        // read again while its last answer shows is not a first read: the live poll reads it
+        // every two seconds, and counting that would make the alert come and go.
+        let reading = (receipt == nil && receiptShown) || receipt?.isLoading == true
+            || (record?.isLoading == true && record?.value == nil)
             || computers.contains { store.checkpointsByComputer[$0]?.isLoading == true }
         if reading { return nil }
         return "The bounds of this receipt are not known: Silo has not read the checkpoints it names."
