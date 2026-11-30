@@ -4,8 +4,8 @@ import SwiftUI
 
 // MARK: - Overview
 
-/// The first screen (`first-screen-branching-timeline`): the links that wait for the owner, only
-/// while one waits, above the bar that switches between the timeline of every computer and
+/// The first screen (`first-screen-branching-timeline`): the sign-ins that wait for the owner,
+/// only while one waits, above the bar that switches between the timeline of every computer and
 /// History.
 struct OverviewContainerView: View {
     let store: SiloStore
@@ -15,14 +15,13 @@ struct OverviewContainerView: View {
     @State private var flaggedOnly = false
     /// History shows only entries of this kind when set.
     @State private var historyCategory: HistoryCategory?
+    @State private var gaps = OverviewGapIndex()
 
     @Environment(\.palette) private var palette
 
     var body: some View {
         let links = store.projection?.links ?? []
-        let flags = store.overviewMode == .timeline ? OverviewFlags(store: store) : OverviewFlags()
-        // The narrowing ends with the last flagged computer, like the pill that asked for it.
-        let narrowed = flaggedOnly && !flags.isEmpty
+        let flags = OverviewFlags(store: store, gaps: gaps)
 
         VStack(spacing: 0) {
             if !links.isEmpty {
@@ -40,7 +39,8 @@ struct OverviewContainerView: View {
                     switch store.overviewMode {
                     case .timeline:
                         OverviewTimelineView(
-                            store: store, flags: flags, onlyFlagged: narrowed, onOpenNewComputer: onOpenNewComputer)
+                            store: store, flags: flags, gaps: gaps, onlyFlagged: flaggedOnly && !flags.isEmpty,
+                            onOpenNewComputer: onOpenNewComputer)
                     case .history:
                         OverviewHistoryView(store: store, category: historyCategory)
                     }
@@ -50,6 +50,11 @@ struct OverviewContainerView: View {
         }
         .background(palette.canvas)
         .siloAnimation(Motion.select, value: links.isEmpty)
+        // The narrowing ends with the last flagged computer, like the pill that asked for it, and
+        // never comes back on its own with the next one.
+        .onChange(of: flags.isEmpty) { _, empty in
+            if empty { flaggedOnly = false }
+        }
     }
 }
 
@@ -64,32 +69,53 @@ enum OverviewLayout {
     static let visibleAsks = 3
 }
 
+// MARK: - Gaps
+
+/// When each computer's record says something is missing, read once per record read: a record
+/// holds up to ten thousand lines, and Overview asks on every change of state.
+@MainActor
+final class OverviewGapIndex {
+    private struct Key: Equatable {
+        let count: Int
+        let first: UInt64?
+        let last: UInt64?
+    }
+
+    private var cache: [UInt64: (key: Key, times: [Int64])] = [:]
+
+    /// The times of the gaps in the record of `computer`, oldest first.
+    func gaps(_ computer: UInt64, in store: SiloStore) -> [Int64] {
+        guard let lines = store.recordsByComputer[computer]?.value?.lines else { return [] }
+        let key = Key(count: lines.count, first: lines.first?.seq, last: lines.last?.seq)
+        if let hit = cache[computer], hit.key == key { return hit.times }
+        let times = lines.filter { $0.kind == .gap }.map(\.timeNs)
+        cache[computer] = (key, times)
+        return times
+    }
+}
+
 // MARK: - Flags
 
 /// The computers the timeline flags, each with the first reason, in plain words. Every reason is
-/// read from the engine: a link that waits, a gap in the record, a record that did not check, an
-/// action whose outcome is unknown, or a change of state under way.
+/// an alert read from the engine: a sign-in that waits, a record that did not check, a gap in the
+/// record, or an action whose outcome is unknown.
 struct OverviewFlags: Equatable {
     private(set) var reasons: [UInt64: String] = [:]
 
-    init() {}
-
     @MainActor
-    init(store: SiloStore) {
+    init(store: SiloStore, gaps: OverviewGapIndex) {
         guard let p = store.projection else { return }
         let waiting = Set(p.links.map(\.computer))
         let unknown = Set(store.pendingActions.filter(\.isUnknown).compactMap(\.summary.computer))
         for c in p.computers {
             if waiting.contains(c.id) {
-                reasons[c.id] = "A sign-in link waits"
+                reasons[c.id] = "A sign-in waits"
             } else if store.recordVerifyByComputer[c.id]?.value?.ok == false {
                 reasons[c.id] = "The record did not check"
-            } else if store.recordsByComputer[c.id]?.value?.lines.contains(where: { $0.kind == .gap }) ?? false {
+            } else if !gaps.gaps(c.id, in: store).isEmpty {
                 reasons[c.id] = "Gap in the record"
             } else if unknown.contains(c.id) {
                 reasons[c.id] = "An action's outcome is unknown"
-            } else if c.state.isTransitional {
-                reasons[c.id] = c.state.title
             }
         }
     }
@@ -149,9 +175,17 @@ private struct OverviewAsksStrip: View {
     let store: SiloStore
     let links: [LinkRow]
 
+    /// The answer given to each link, and the action it became once sent.
+    @State private var answers: [UInt64: Answer] = [:]
     @State private var collapsed = false
 
     @Environment(\.palette) private var palette
+
+    struct Answer: Equatable {
+        let choice: OverviewAskRow.Choice
+        /// nil while the call is on its way.
+        var action: UInt64?
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -181,7 +215,7 @@ private struct OverviewAsksStrip: View {
                     .fill(palette.amber)
                     .frame(width: 2, height: 14)
                     .accessibilityHidden(true)
-                Text(verbatim: links.count == 1 ? "1 link waiting" : "\(links.count) links waiting")
+                Text(verbatim: links.count == 1 ? "1 sign-in waiting" : "\(links.count) sign-ins waiting")
                     .font(.silo(.small, weight: .semibold))
                     .foregroundStyle(palette.amberText)
                 Spacer(minLength: 8)
@@ -193,61 +227,105 @@ private struct OverviewAsksStrip: View {
             }
             .padding(.horizontal, OverviewLayout.gutter)
             .frame(height: 28)
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OverviewRowButtonStyle())
         .focusEffectDisabled()
-        .help(collapsed ? "Show waiting links" : "Hide waiting links")
+        .help(collapsed ? "Show waiting sign-ins" : "Hide waiting sign-ins")
         .accessibilityValue(collapsed ? "Hidden" : "Shown")
     }
 
     private var rows: some View {
         VStack(spacing: 0) {
             ForEach(links, id: \.id) { link in
-                OverviewAskRow(store: store, link: link)
+                OverviewAskRow(store: store, link: link, busy: busy(link.id)) { choice in
+                    answer(link.id, choice)
+                }
             }
+        }
+    }
+
+    /// The answer still under way for a link: on its way, or sent and not yet ended. It ends
+    /// only when the engine's state says so, never when the call merely returns.
+    private func busy(_ link: UInt64) -> OverviewAskRow.Choice? {
+        guard let answer = answers[link] else { return nil }
+        guard let action = answer.action else { return answer.choice }
+        return store.pendingActions.contains { $0.id == action } ? answer.choice : nil
+    }
+
+    private func answer(_ link: UInt64, _ choice: OverviewAskRow.Choice) {
+        guard busy(link) == nil else { return }
+        answers[link] = Answer(choice: choice, action: nil)
+        Task {
+            let id = switch choice {
+            case .open: await store.perform(.approveLink(link: link))
+            case .deny: await store.perform(.denyLink(link: link))
+            }
+            if let id {
+                answers[link]?.action = id
+            } else {
+                answers[link] = nil
+            }
+            // Answers to links that are gone are not kept.
+            let present = Set((store.projection?.links ?? []).map(\.id))
+            answers = answers.filter { present.contains($0.key) || $0.value.action == nil }
         }
     }
 }
 
-/// One link: which computer asked, the host and the whole link, the callback port it opens when
-/// one is asked, and the answer.
-private struct OverviewAskRow: View {
+/// One link: which computer asked, where the link leads, the callback port it opens when one is
+/// asked, and the answer.
+struct OverviewAskRow: View {
+    enum Choice: Equatable { case open, deny }
+
     let store: SiloStore
     let link: LinkRow
+    let busy: Choice?
+    let answer: (Choice) -> Void
 
-    @State private var busy: UserChoice?
     @State private var hovering = false
 
     @Environment(\.palette) private var palette
-
-    private enum UserChoice { case approve, deny }
 
     private var computerName: String {
         store.projection?.computer(link.computer)?.name ?? "Computer #\(link.computer)"
     }
 
-    private var host: String {
-        URL(string: link.url)?.host() ?? link.url
+    /// The host the link leads to, only when the link names it plainly: http or https, with no
+    /// user part and no character a browser might read another way. Otherwise only the link
+    /// itself is shown, as the engine holds it.
+    private var plainHost: String? {
+        let url = link.url
+        guard !url.contains("\\"), !url.contains("@"), let parts = URLComponents(string: url),
+              parts.user == nil, parts.password == nil,
+              let scheme = parts.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let host = parts.host, !host.isEmpty
+        else { return nil }
+        return host
     }
 
     var body: some View {
+        let live = store.connectionState.isLive
+        let host = plainHost
+
         HStack(spacing: 10) {
             Rectangle()
                 .fill(palette.amber)
                 .frame(width: 2, height: 24)
                 .help("Waits for your answer")
                 .accessibilityHidden(true)
-            StatusBadge(text: computerName)
+            OverviewNameTag(name: computerName)
                 .frame(maxWidth: 140, alignment: .leading)
-            Text(verbatim: host)
-                .font(.silo(.body, weight: .medium))
-                .foregroundStyle(palette.ink)
-                .lineLimit(1)
-                .layoutPriority(1)
+            if let host {
+                Text(verbatim: host)
+                    .font(.silo(.body, weight: .medium))
+                    .foregroundStyle(palette.ink)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .layoutPriority(1)
+            }
             Text(verbatim: link.url)
                 .font(.siloMono(.small))
-                .foregroundStyle(palette.ink2)
+                .foregroundStyle(host == nil ? palette.ink : palette.ink2)
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .textSelection(.enabled)
@@ -259,17 +337,17 @@ private struct OverviewAskRow: View {
             }
             Text(verbatim: "#\(link.id)")
                 .font(.siloMono(.small))
-                .foregroundStyle(palette.ink3)
+                .foregroundStyle(palette.ink2)
                 .lineLimit(1)
                 .fixedSize()
             ActionButton(title: "Deny", role: .secondary, size: .compact, isBusy: busy == .deny) {
                 answer(.deny)
             }
-            .disabled(busy == .approve)
-            ActionButton(title: "Approve", role: .amber, size: .compact, isBusy: busy == .approve) {
-                answer(.approve)
+            .disabled(!live || busy == .open)
+            ActionButton(title: "Open in browser", role: .amber, size: .compact, isBusy: busy == .open) {
+                answer(.open)
             }
-            .disabled(busy == .deny)
+            .disabled(!live || busy == .deny)
         }
         .padding(.horizontal, OverviewLayout.gutter)
         .frame(height: OverviewLayout.askRowHeight)
@@ -277,20 +355,29 @@ private struct OverviewAskRow: View {
         .onHover { hovering = $0 }
         .siloAnimation(Motion.hover, value: hovering)
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("\(computerName) asks to open \(host)")
+        .accessibilityLabel("\(computerName) asks to open \(link.url)")
     }
+}
 
-    private func answer(_ choice: UserChoice) {
-        guard busy == nil else { return }
-        busy = choice
-        let id = link.id
-        Task {
-            switch choice {
-            case .approve: await store.perform(.approveLink(link: id))
-            case .deny: await store.perform(.denyLink(link: id))
-            }
-            busy = nil
-        }
+/// A computer's name in a small tag that shortens a long name instead of overflowing.
+struct OverviewNameTag: View {
+    let name: String
+
+    @Environment(\.displayScale) private var displayScale
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: Metrics.Radius.badge, style: .continuous)
+        Text(verbatim: name)
+            .font(.siloMono(.small, weight: .medium))
+            .foregroundStyle(palette.ink2)
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .padding(.horizontal, 5)
+            .frame(minHeight: 16)
+            .background(shape.fill(palette.hover))
+            .overlay(shape.strokeBorder(palette.line, lineWidth: 1 / max(displayScale, 1)))
+            .help(name)
     }
 }
 
@@ -337,7 +424,7 @@ private struct OverviewModeBar: View {
         if count > 0 {
             Text(verbatim: count == 1 ? "1 computer" : "\(count) computers")
                 .font(.silo(.small))
-                .foregroundStyle(palette.ink3)
+                .foregroundStyle(palette.ink2)
                 .lineLimit(1)
                 .fixedSize()
             ActionButton(title: "New computer", symbol: "plus", role: .ghost, size: .compact) {
@@ -356,6 +443,11 @@ private struct OverviewModeBar: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        // Said in the bar, where it never moves the list under the pointer.
+        if store.historyIsPartial {
+            StatusBadge(text: "May be incomplete", mono: false)
+                .help("History may be missing some entries")
+        }
         HistoryComputerPicker(store: store)
     }
 
@@ -402,18 +494,18 @@ private struct HistoryComputerPicker: View {
     }
 
     private var choices: [Choice] {
-        let present = store.projection.map { Set($0.computers.map(\.id)) } ?? []
+        let byId = Dictionary((store.projection?.computers ?? []).map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         var list = store.peerTabOrder.compactMap { id in
-            store.projection?.computer(id).map { Choice(id: id, name: $0.name, dropped: false) }
+            byId[id].map { Choice(id: id, name: $0.name, dropped: false) }
         }
-        let gone = store.observedComputerNames.keys.filter { !present.contains($0) }.sorted()
+        let gone = store.observedComputerNames.keys.filter { byId[$0] == nil }.sorted()
         list += gone.map { Choice(id: $0, name: store.observedComputerNames[$0] ?? "Computer #\($0)", dropped: true) }
         return list
     }
 
     var body: some View {
         let current = store.historyFilter.map { id in
-            choices.first { $0.id == id }?.name ?? store.observedComputerNames[id] ?? "Computer #\(id)"
+            store.projection?.computer(id)?.name ?? store.observedComputerNames[id] ?? "Computer #\(id)"
         }
         Button {
             showsChoices.toggle()
@@ -437,10 +529,11 @@ private struct HistoryComputerPicker: View {
             ScrollView(.vertical) {
                 VStack(spacing: 0) {
                     row(id: nil, name: "All computers", dropped: false)
-                    if !choices.isEmpty {
+                    let list = choices
+                    if !list.isEmpty {
                         Hairline().padding(.vertical, 4)
                     }
-                    ForEach(choices) { choice in
+                    ForEach(list) { choice in
                         row(id: choice.id, name: choice.name, dropped: choice.dropped)
                     }
                 }
@@ -468,7 +561,7 @@ private struct HistoryComputerPicker: View {
                 if dropped {
                     Text("Dropped")
                         .font(.silo(.caption))
-                        .foregroundStyle(palette.ink3)
+                        .foregroundStyle(palette.ink2)
                 }
                 Spacer(minLength: 12)
                 Image(systemName: "checkmark")
@@ -479,35 +572,53 @@ private struct HistoryComputerPicker: View {
             }
             .padding(.horizontal, 8)
             .frame(height: Metrics.regularHeight)
-            .contentShape(Rectangle())
         }
-        .buttonStyle(OverviewMenuRowStyle(selected: selected))
+        .buttonStyle(OverviewRowButtonStyle(selected: selected, radius: Metrics.Radius.control))
         .focusEffectDisabled()
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 
-/// A row of a choice list: lit under the pointer and when picked.
-struct OverviewMenuRowStyle: ButtonStyle {
+// MARK: - Row button
+
+/// A row that is a button: lit under the pointer, when pressed and when picked, with the
+/// family's focus ring drawn inside it so a list or a scroll view never cuts it off.
+struct OverviewRowButtonStyle: ButtonStyle {
     var selected = false
+    var radius: CGFloat = 0
 
     func makeBody(configuration: Configuration) -> some View {
-        OverviewMenuRowBody(configuration: configuration, selected: selected)
+        OverviewRowButtonBody(configuration: configuration, selected: selected, radius: radius)
     }
 }
 
-private struct OverviewMenuRowBody: View {
+private struct OverviewRowButtonBody: View {
     let configuration: ButtonStyleConfiguration
     let selected: Bool
+    let radius: CGFloat
 
     @State private var hovering = false
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.isFocused) private var isFocused
     @Environment(\.palette) private var palette
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
         configuration.label
-            .background(shape.fill(configuration.isPressed || selected ? palette.activeFill : hovering ? palette.hover : .clear))
+            .background(shape.fill(fill))
+            .overlay {
+                shape
+                    .strokeBorder(palette.focusRing, lineWidth: Metrics.focusRingWidth)
+                    .opacity(isEnabled && isFocused ? 1 : 0)
+                    .allowsHitTesting(false)
+            }
+            .contentShape(shape)
             .onHover { hovering = $0 }
             .siloAnimation(Motion.hover, value: hovering)
+    }
+
+    private var fill: Color {
+        if configuration.isPressed || selected { return palette.activeFill }
+        return isEnabled && hovering ? palette.hover : .clear
     }
 }

@@ -14,31 +14,12 @@ struct OverviewHistoryView: View {
     @Environment(\.palette) private var palette
 
     var body: some View {
-        let entries = category.map { c in store.visibleHistory.filter { $0.category == c } } ?? store.visibleHistory
+        let all = store.visibleHistory
+        let entries = category.map { c in all.filter { $0.category == c } } ?? all
 
-        VStack(spacing: 0) {
-            if store.historyIsPartial {
-                HStack(spacing: 8) {
-                    Rectangle()
-                        .fill(palette.amber)
-                        .frame(width: 2, height: 12)
-                        .accessibilityHidden(true)
-                    Text("History may be missing some entries.")
-                        .font(.silo(.small))
-                        .foregroundStyle(palette.ink2)
-                        .lineLimit(1)
-                    Spacer(minLength: 0)
-                }
-                .padding(.horizontal, OverviewLayout.gutter)
-                .frame(height: 26)
-                .background(palette.plane)
-                Hairline()
-            }
+        Group {
             if entries.isEmpty {
-                Text("No matching history entries yet.")
-                    .font(.silo(.body))
-                    .foregroundStyle(palette.ink2)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                empty(filtered: category != nil || store.historyFilter != nil)
             } else {
                 ScrollView(.vertical) {
                     LazyVStack(spacing: 0) {
@@ -52,6 +33,30 @@ struct OverviewHistoryView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(palette.canvas)
+    }
+
+    /// Nothing to list: the records are still being read, the filters leave nothing, or there
+    /// is nothing yet.
+    @ViewBuilder private func empty(filtered: Bool) -> some View {
+        let reading = store.connectionState.isLive && (store.projection?.computers ?? []).contains { c in
+            let state = store.recordsByComputer[c.id]
+            return state?.value == nil && state?.error == nil && state?.unsupportedReason == nil
+        }
+        Group {
+            if reading {
+                HStack(spacing: 8) {
+                    BusySpinner(size: 12, color: palette.ink2)
+                    Text("Reading history…")
+                }
+            } else if filtered {
+                Text("No entries match these filters.")
+            } else {
+                Text("No history entries yet.")
+            }
+        }
+        .font(.silo(.body))
+        .foregroundStyle(palette.ink2)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
@@ -89,7 +94,7 @@ private struct HistoryRow: View {
             Text(verbatim: timeText)
                 .font(.siloMono(.small))
                 .monospacedDigit()
-                .foregroundStyle(entry.source == .liveEvent ? palette.emeraldText : palette.ink2)
+                .foregroundStyle(palette.ink2)
                 .lineLimit(1)
                 .frame(width: HistoryLayout.timeWidth, alignment: .leading)
                 .help(entry.time.map { $0.formatted(date: .abbreviated, time: .standard) } ?? "Not yet in the record")
@@ -97,7 +102,7 @@ private struct HistoryRow: View {
             StatusBadge(text: entry.category.title, mono: false)
                 .frame(width: HistoryLayout.categoryWidth, alignment: .leading)
 
-            computerBadge
+            computerName
                 .frame(width: HistoryLayout.computerWidth, alignment: .leading)
 
             HStack(spacing: 6) {
@@ -115,7 +120,7 @@ private struct HistoryRow: View {
             .frame(maxWidth: .infinity, alignment: .leading)
 
             if let revert = entry.revert {
-                RevertButton(store: store, entry: entry, revert: revert)
+                RevertButton(store: store, revert: revert)
             }
         }
         .padding(.leading, OverviewLayout.gutter - HistoryLayout.railWidth / 2)
@@ -139,15 +144,16 @@ private struct HistoryRow: View {
         }
     }
 
+    /// An event `follow` delivered that no record line holds yet has no time of its own.
     private var timeText: String {
-        guard entry.source != .liveEvent, let time = entry.time else { return "Live" }
+        guard entry.source != .liveEvent, let time = entry.time else { return "Recent" }
         if Calendar.current.isDateInToday(time) {
             return time.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits).second(.twoDigits))
         }
         return time.formatted(.dateTime.month(.abbreviated).day())
     }
 
-    @ViewBuilder private var computerBadge: some View {
+    @ViewBuilder private var computerName: some View {
         if let id = entry.computer {
             let present = store.projection?.computer(id)
             let name = present?.name ?? store.observedComputerNames[id] ?? "Computer #\(id)"
@@ -156,21 +162,25 @@ private struct HistoryRow: View {
                     store.openComputer(id)
                 } label: {
                     Text(verbatim: name)
+                        .font(.silo(.small, weight: .medium))
+                        .foregroundStyle(palette.ink)
                         .lineLimit(1)
                         .truncationMode(.middle)
+                        .padding(.horizontal, 6)
+                        .frame(height: Metrics.compactHeight)
                 }
-                .buttonStyle(ActionButtonStyle(role: .ghost, compact: true))
+                .buttonStyle(OverviewRowButtonStyle(radius: Metrics.Radius.control))
                 .focusEffectDisabled()
                 .help("Open \(name)")
             } else {
                 Text(verbatim: name)
                     .font(.silo(.small))
-                    .foregroundStyle(palette.ink3)
-                    .strikethrough(true, color: palette.ink3)
+                    .foregroundStyle(palette.ink2)
+                    .strikethrough(true, color: palette.ink2)
                     .lineLimit(1)
                     .truncationMode(.middle)
-                    .padding(.horizontal, 8)
-                    .help("Dropped")
+                    .padding(.horizontal, 6)
+                    .help("\(name), dropped")
             }
         } else {
             Color.clear.frame(height: 1)
@@ -221,21 +231,29 @@ private struct HistoryRail: View {
 // MARK: - Revert
 
 /// The way back for one entry. It says exactly what it will ask the engine before it asks, and
-/// stays busy until the engine answered; what changed shows only once the engine's state does.
+/// stays busy while the store holds the action pending; what changed shows only once the
+/// engine's state does.
 private struct RevertButton: View {
     let store: SiloStore
-    let entry: HistoryEntry
     let revert: HistoryRevertAction
 
     @State private var confirming = false
-    @State private var busy = false
+    /// The call is on its way and not yet among the store's pending actions.
+    @State private var sending = false
 
     @Environment(\.palette) private var palette
 
+    private var busy: Bool {
+        let summary = revert.action.summary
+        return sending || store.pendingActions.contains { $0.summary == summary }
+    }
+
     var body: some View {
+        let busy = busy
         ActionButton(title: revert.title, role: .secondary, size: .compact, isBusy: busy) {
             confirming = true
         }
+        .disabled(!store.connectionState.isLive && !busy)
         .popover(isPresented: $confirming, arrowEdge: .bottom) {
             VStack(alignment: .leading, spacing: 10) {
                 Text(verbatim: question)
@@ -251,7 +269,6 @@ private struct RevertButton: View {
                     ActionButton(title: revert.title, role: .primary, size: .compact, isBusy: busy) {
                         run()
                     }
-                    .keyboardShortcut(.defaultAction)
                 }
             }
             .padding(12)
@@ -280,10 +297,10 @@ private struct RevertButton: View {
 
     private func run() {
         guard !busy else { return }
-        busy = true
+        sending = true
         Task {
             await store.performRevert(revert)
-            busy = false
+            sending = false
             confirming = false
         }
     }
