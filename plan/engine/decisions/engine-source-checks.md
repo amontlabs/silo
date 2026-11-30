@@ -37,3 +37,22 @@ Silo is built, so agents may take it once the entries it needs are taken (`owner
 - The compiler only. Zig refuses none of these.
 - Check: one planted violation per rule, which the check must refuse (`check-must-catch-a-fault`).
 - Found by the judge: "wrapping arithmetic on a value that came from an input" cannot be checked by reading the source. A rule that can be: any wrapping operator in the core outside one named file.
+
+## From Uphill
+
+Agent, 30 November 2026. Lessons from Uphill (wevm/uphill) that apply to this entry, for whoever
+builds it.
+
+- **Refuse direct recursion in `src/core/`.** `tigerstyle-by-place` commits the core to no
+  recursion, and `engine/check/source_check.zig` does not yet check for it. Track the enclosing
+  function's name while walking its body (clearing it when shadowed by a local binding) and refuse
+  direct self-calls, with a planted violation in `engine/check/planted/`.
+  ([source](https://github.com/wevm/uphill/blob/57c8cd9d0ad89cb33647abd8ae2ab9c3f1c7355b/packs/tigerstyle/metrics/syntax.ts#L363))
+- **Refuse compound assertions.** Refuse `assert(a and b)` in production engine code so each
+  condition is its own `assert`: when a simulator or a crash stops on one, the line tells you which
+  condition broke.
+  ([source](https://github.com/wevm/uphill/blob/57c8cd9d0ad89cb33647abd8ae2ab9c3f1c7355b/packs/tigerstyle/metrics/syntax.ts#L367))
+- **Refuse `usize` and `isize` in persisted and wire types.** Require explicit-width integers
+  (`u32`, `u64`) in `src/protocol/` and on-disk `src/recorder/` structs so stored and wire layouts
+  never depend on machine word size (`formats-carry-versions`).
+  ([source](https://github.com/wevm/uphill/blob/57c8cd9d0ad89cb33647abd8ae2ab9c3f1c7355b/packs/tigerstyle/metrics/syntax.ts#L389))

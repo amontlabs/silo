@@ -18,3 +18,14 @@ The options:
 
 Recommended: readable files. Silo's own extensions are then held to the standard of anyone else's,
 and Silo does not rely on a check that works only while nobody can read it.
+
+## From Uphill
+
+Agent, 30 November 2026. Lessons from Uphill (wevm/uphill) that apply to this entry, for whoever
+builds it.
+
+- **Flag files a person cannot actually read.** Check every file of an extension on import for
+  binary content (ELF, Mach-O, PE or WebAssembly headers, native binary extensions, or NUL bytes),
+  minified lines longer than 500 characters, high-entropy strings and bidirectional or zero-width
+  Unicode characters. Treat any match as a high-severity finding in the review before install.
+  ([source](https://github.com/wevm/uphill/blob/57c8cd9d0ad89cb33647abd8ae2ab9c3f1c7355b/crates/engine/src/scan.rs#L162))

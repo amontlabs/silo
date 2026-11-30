@@ -29,3 +29,18 @@ The later idea `installing-an-extension` is "Taking an extension back".
 No extension works without being installed, so this feature holds importing and installing as
 `import-then-install` says them, and leaves taking something back to that later idea. How an
 extension is registered and started is still open: `extension-registration`.
+
+## From Uphill
+
+Agent, 30 November 2026. Lessons from Uphill (wevm/uphill) that apply to this entry, for whoever
+builds it.
+
+- **Show capability diffs on updates.** When updating an extension or a recipe, render `+` and `-`
+  changes for added or removed files, hosts, tools, executables and dependencies instead of asking
+  you to re-read the whole manifest from scratch.
+  ([source](https://github.com/wevm/uphill/blob/57c8cd9d0ad89cb33647abd8ae2ab9c3f1c7355b/crates/engine/src/scan.rs#L527))
+- **Strip control and invisible characters before showing untrusted text.** Remove terminal control
+  characters, bidirectional overrides (`U+202A`–`U+202E`, `U+2066`–`U+2069`) and zero-width
+  characters (`U+200B`–`U+200F`, `U+2060`–`U+2064`, `U+FEFF`) from paths, names and descriptions
+  before printing them in the command line or the app.
+  ([source](https://github.com/wevm/uphill/blob/57c8cd9d0ad89cb33647abd8ae2ab9c3f1c7355b/crates/engine/src/pack.rs#L860))

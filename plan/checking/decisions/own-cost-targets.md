@@ -55,3 +55,21 @@ whoever builds it.
 - **Bounded caches that report their hit rate.** A cache of external fetches has a fixed size, and
   exposes hit and miss counts so its size can be tuned.
   ([source](https://github.com/evmts/guillotine-mini/blob/edafd394bc0aa48a9691b037da36b6f36525121a/src/storage_injector.zig#L9))
+
+## From Uphill
+
+Agent, 30 November 2026. Lessons from Uphill (wevm/uphill) that apply to this entry, for whoever
+builds it.
+
+- **Derive each target from hardware physics first.** Estimate the floor from the four resources
+  (network, storage, memory and compute, each in bandwidth and latency) before setting a target
+  number, so targets reflect what the machine can do rather than a guess.
+  ([source](https://github.com/wevm/uphill/blob/57c8cd9d0ad89cb33647abd8ae2ab9c3f1c7355b/SKILL.md#L20))
+- **Never benchmark time alone, and never collapse surfaces into one total.** Measure latency,
+  memory, disk writes and size in the same run so a speedup cannot hide a memory or disk regression,
+  and report each operation or surface as its own item rather than one sum.
+  ([source](https://github.com/wevm/uphill/blob/57c8cd9d0ad89cb33647abd8ae2ab9c3f1c7355b/SKILL.md#L128))
+- **Plant a fault in every benchmark once.** Apply `check-must-catch-a-fault` to benchmarks too:
+  inject a deliberate sleep or extra allocation once and confirm the benchmark fails its target
+  before trusting it.
+  ([source](https://github.com/wevm/uphill/blob/57c8cd9d0ad89cb33647abd8ae2ab9c3f1c7355b/SKILL.md#L24))
