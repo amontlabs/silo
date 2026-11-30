@@ -1,0 +1,1770 @@
+import AppKit
+import SiloAppCore
+import SiloClient
+import SwiftUI
+import UniformTypeIdentifiers
+
+// MARK: - Measures
+
+enum WorkspaceMetrics {
+    static let barHeight: CGFloat = 36
+    /// The strip that names the receipt the computer is open on.
+    static let stripHeight: CGFloat = 28
+    static let gutter: CGFloat = 16
+    /// The bar under the workspace bar that holds a lens's own controls.
+    static let subBarHeight: CGFloat = 36
+    static let inspectorHeight: CGFloat = 220
+    static let popoverWidth: CGFloat = 280
+    /// How often the live record is read again while a running computer is shown. Lines written
+    /// from outside the engine (model calls, files, hosts) come with no event, so only a read
+    /// finds them.
+    static let recordRefresh: Duration = .seconds(2)
+}
+
+// MARK: - Workspace
+
+/// One computer: a 36pt bar with the lenses, the checkpoints and the computer's controls, then
+/// the lens on show. Every lens shows the stretch of time the computer is open on: live, or a
+/// receipt, which a strip under the bar names.
+struct ComputerWorkspaceView: View {
+    let store: SiloStore
+    let computerId: UInt64
+    let onOpenSecrets: () -> Void
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        Group {
+            if let computer = store.projection?.computer(computerId) {
+                let scope = store.scope(of: computerId)
+                VStack(spacing: 0) {
+                    WorkspaceBar(store: store, computer: computer, scope: scope, onOpenSecrets: onOpenSecrets)
+                    Hairline(color: palette.lineStrong)
+                    if case .receipt(let span) = scope {
+                        ReceiptStrip(store: store, computer: computer, span: span)
+                    }
+                    WorkspaceLenses(store: store, computerId: computerId, scope: scope, lens: store.lens(of: computerId))
+                }
+                // Each computer gets its own filters, selection and pickers.
+                .id(computerId)
+                .task(id: RecordFollow(
+                    computer: computerId, isLive: scope.isLive, connected: store.connectionState.isLive,
+                    epoch: store.epoch, stopped: computer.state == .stopped
+                )) {
+                    await followRecord(live: scope.isLive && computer.state != .stopped)
+                }
+            } else {
+                VStack(spacing: 6) {
+                    Image(systemName: "desktopcomputer")
+                        .font(.system(size: 20, weight: .light))
+                        .foregroundStyle(palette.ink3)
+                        .accessibilityHidden(true)
+                    Text(store.projection == nil ? "Reading Silo's state." : "This computer no longer exists.")
+                        .font(.silo(.body))
+                        .foregroundStyle(palette.ink2)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .background(palette.canvas)
+        .task(id: WorkspaceReload(id: computerId, store: store)) {
+            guard store.connectionState.isLive else { return }
+            // Hosts are read by the Network lens, which shows them.
+            await store.loadCheckpoints(computer: computerId)
+            // A fork's base checkpoint bounds its first receipt. Which computer holds it is
+            // known only from the checkpoints read, so the others are read until one does.
+            guard let row = store.projection?.computer(computerId), row.parentCheckpoint != nil,
+                  store.parentComputerId(for: row) == nil
+            else { return }
+            for other in store.projection?.computers ?? [] where other.id != computerId && store.checkpointsByComputer[other.id]?.value == nil {
+                await store.loadCheckpoints(computer: other.id)
+                if store.parentComputerId(for: row) != nil { break }
+            }
+        }
+    }
+
+    private struct RecordFollow: Hashable {
+        let computer: UInt64
+        let isLive: Bool
+        let connected: Bool
+        let epoch: UInt64
+        let stopped: Bool
+    }
+
+    /// Reads the lines written since the last read: once for a receipt or a stopped computer,
+    /// and every few seconds while a running computer is shown live. Nothing is read while the
+    /// engine is not connected; a new connection starts it again.
+    private func followRecord(live: Bool) async {
+        guard store.connectionState.isLive else { return }
+        repeat {
+            await store.loadRecords(computer: computerId)
+            guard live else { return }
+            try? await Task.sleep(for: WorkspaceMetrics.recordRefresh)
+        } while !Task.isCancelled && store.connectionState.isLive
+    }
+}
+
+/// What a one-shot read is keyed on: the thing read, and the connection it is read on. A read
+/// the store dropped when the state was read again is asked again on the next connection.
+struct WorkspaceReload<ID: Hashable>: Hashable {
+    let id: ID
+    let epoch: UInt64
+    let isLive: Bool
+
+    @MainActor
+    init(id: ID, store: SiloStore) {
+        self.id = id
+        epoch = store.epoch
+        isLive = store.connectionState.isLive
+    }
+}
+
+/// The lens on show. The record stays in the window under the other lenses, so that coming back
+/// to it finds the table where it was left.
+private struct WorkspaceLenses: View {
+    let store: SiloStore
+    let computerId: UInt64
+    let scope: ComputerScope
+    let lens: ComputerLens
+
+    var body: some View {
+        ZStack {
+            FlightRecorderView(store: store, computerId: computerId, scope: scope, isActive: lens == .record)
+                .opacity(lens == .record ? 1 : 0)
+                .allowsHitTesting(lens == .record)
+                .disabled(lens != .record)
+                .accessibilityHidden(lens != .record)
+            switch lens {
+            case .record:
+                EmptyView()
+            case .diff:
+                DiffPaneView(store: store, computerId: computerId, scope: scope)
+            case .network:
+                NetworkLensView(store: store, computerId: computerId, scope: scope)
+            case .traffic:
+                TrafficLensView(store: store, computerId: computerId, scope: scope)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+// MARK: - Bar
+
+private struct LensOption: Hashable, Identifiable {
+    let lens: ComputerLens
+    var id: String { lens.rawValue }
+}
+
+private struct WorkspaceBar: View {
+    let store: SiloStore
+    let computer: ComputerRow
+    let scope: ComputerScope
+    let onOpenSecrets: () -> Void
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        HStack(spacing: 12) {
+            SlidingControl(
+                options: ComputerLens.allCases.map(LensOption.init(lens:)),
+                selection: Binding(
+                    get: { LensOption(lens: store.lens(of: computer.id)) },
+                    set: { store.selectLens($0.lens, computer: computer.id) }),
+                title: { $0.lens.title },
+                compact: true
+            )
+            .layoutPriority(2)
+            .accessibilityLabel("Lens")
+
+            // The spine gives way first when the bar is narrow, and draws only inside its frame.
+            CheckpointSpineView(store: store, computer: computer, scope: scope)
+                .frame(minWidth: 0, maxWidth: .infinity)
+                .clipped()
+
+            HStack(spacing: 4) {
+                WorkspaceBusyPill(store: store, computer: computer)
+                NetworkModeMenu(store: store, computer: computer)
+                SshButton(store: store, computer: computer)
+                ComputerActionsButton(store: store, computer: computer, onOpenSecrets: onOpenSecrets)
+            }
+            .fixedSize()
+            .layoutPriority(2)
+        }
+        .padding(.horizontal, WorkspaceMetrics.gutter)
+        .frame(height: WorkspaceMetrics.barHeight)
+        .background(palette.plane)
+    }
+}
+
+/// Says that an operation or an action of this computer is under way. It goes when the engine's
+/// state shows the end, never before.
+private struct WorkspaceBusyPill: View {
+    let store: SiloStore
+    let computer: ComputerRow
+
+    @Environment(\.palette) private var palette
+    @Environment(\.displayScale) private var displayScale
+
+    var body: some View {
+        if let title {
+            let shape = RoundedRectangle(cornerRadius: Metrics.Radius.badge, style: .continuous)
+            HStack(spacing: 5) {
+                BusySpinner(size: 9, color: palette.ink2)
+                Text(title)
+                    .font(.silo(.caption, weight: .medium))
+                    .foregroundStyle(palette.ink2)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 6)
+            .frame(height: 18)
+            .background(shape.fill(palette.hover))
+            .overlay(shape.strokeBorder(palette.line, lineWidth: 1 / max(displayScale, 1)))
+            .fixedSize()
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(title)
+        }
+    }
+
+    private var title: String? {
+        if let op = computer.op {
+            return store.projection?.operation(op)?.kind.workspaceBusyTitle ?? "Working"
+        }
+        if let pending = store.pendingActions.last(where: { $0.summary.computer == computer.id }) {
+            return pending.isUnknown ? "Checking" : pending.summary.kind.workspaceBusyTitle
+        }
+        return nil
+    }
+}
+
+// MARK: Network mode
+
+/// The computer's network mode, and a menu to change it. The badge shows the engine's mode; a
+/// change shows only once the engine made it.
+private struct NetworkModeMenu: View {
+    let store: SiloStore
+    let computer: ComputerRow
+
+    @State private var isOpen = false
+    @State private var sending = WorkspaceSending()
+    @Environment(\.palette) private var palette
+
+    private var isBusy: Bool {
+        sending.isBusy(store) || WorkspaceActions.isPending(store, .setMode, computer: computer.id)
+    }
+
+    var body: some View {
+        Button {
+            isOpen.toggle()
+        } label: {
+            HStack(spacing: 4) {
+                NetworkModeBadge(mode: computer.networkMode, compact: true)
+                if isBusy {
+                    BusySpinner(size: 9, color: palette.ink2)
+                } else {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8, weight: .bold))
+                        .foregroundStyle(palette.ink2)
+                        .accessibilityHidden(true)
+                }
+            }
+        }
+        .buttonStyle(ActionButtonStyle(role: .ghost, compact: true))
+        .focusEffectDisabled()
+        .help(computer.networkMode.summary)
+        .accessibilityLabel("Network mode")
+        .accessibilityValue(computer.networkMode.title)
+        .popover(isPresented: $isOpen, arrowEdge: .bottom) {
+            WorkspacePopover(width: 248) {
+                SectionHeader("Network")
+                ForEach(NetworkMode.allCases, id: \.self) { mode in
+                    Button {
+                        isOpen = false
+                        guard mode != computer.networkMode else { return }
+                        WorkspaceSending.run(.setNetworkMode(computer: computer.id, mode: mode), store: store, state: $sending)
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: mode.symbol)
+                                .frame(width: 14)
+                                .accessibilityHidden(true)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(mode.title)
+                                Text(mode.summary)
+                                    .font(.silo(.caption))
+                                    .foregroundStyle(palette.ink2)
+                            }
+                            Spacer(minLength: 8)
+                            if mode == computer.networkMode {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .accessibilityHidden(true)
+                            }
+                        }
+                    }
+                    .workspaceMenuRow(height: 38)
+                    .accessibilityAddTraits(mode == computer.networkMode ? .isSelected : [])
+                    .disabled(isBusy)
+                }
+            }
+        }
+    }
+}
+
+// MARK: SSH
+
+private struct SshButton: View {
+    let store: SiloStore
+    let computer: ComputerRow
+
+    @State private var isOpen = false
+
+    var body: some View {
+        IconButton(symbol: "terminal", title: "SSH", compact: true, isOn: isOpen) {
+            isOpen.toggle()
+        }
+        .popover(isPresented: $isOpen, arrowEdge: .bottom) {
+            SshPopover(store: store, computer: computer)
+        }
+    }
+}
+
+private struct SshPopover: View {
+    let store: SiloStore
+    let computer: ComputerRow
+
+    @State private var copied = false
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        let state = store.sshInfoByComputer[computer.id]
+        WorkspacePopover(width: 320) {
+            SectionHeader("SSH into \(computer.name)")
+            if let info = state?.value {
+                HStack(spacing: 6) {
+                    Text(info.sshCommand)
+                        .font(.siloMono(.body))
+                        .foregroundStyle(palette.ink)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                    Spacer(minLength: 4)
+                    ActionButton(title: copied ? "Copied" : "Copy", symbol: copied ? "checkmark" : "doc.on.doc", role: .secondary, size: .compact) {
+                        WorkspacePasteboard.copy(info.sshCommand)
+                        copied = true
+                    }
+                }
+                .padding(.horizontal, 6)
+                WorkspaceFactGrid(rows: [
+                    ("Alias", info.sshAlias),
+                    ("User", info.user),
+                    ("SSH config", info.configInstalled ? "Installed" : "Not installed"),
+                ])
+                .padding(.horizontal, 6)
+            } else if let reason = state?.unsupportedReason {
+                WorkspaceNotice(symbol: "info.circle", text: reason)
+            } else if let error = state?.error {
+                WorkspaceNotice(symbol: "exclamationmark.triangle", text: error.userMessage, tone: .alert)
+                ActionButton(title: "Try again", role: .secondary, size: .compact) {
+                    Task { await store.loadSshInfo(computer: computer.id) }
+                }
+                .padding(.horizontal, 6)
+            } else if !store.connectionState.isLive {
+                WorkspaceNotice(symbol: "bolt.horizontal", text: store.connectionState.userMessage)
+            } else {
+                WorkspaceLoadingLine(text: "Reading SSH details")
+            }
+        }
+        .task(id: WorkspaceReload(id: computer.id, store: store)) {
+            guard store.connectionState.isLive else { return }
+            await store.loadSshInfo(computer: computer.id)
+        }
+    }
+}
+
+// MARK: Computer actions
+
+private struct ComputerActionsButton: View {
+    let store: SiloStore
+    let computer: ComputerRow
+    let onOpenSecrets: () -> Void
+
+    @State private var isOpen = false
+    @State private var showsFork = false
+    @State private var showsDrop = false
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        Button {
+            isOpen.toggle()
+        } label: {
+            HStack(spacing: 6) {
+                ComputerStatusMark(state: computer.state)
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 11, weight: .semibold))
+                    .accessibilityHidden(true)
+            }
+        }
+        .buttonStyle(ActionButtonStyle(role: .ghost, compact: true, isOn: isOpen))
+        .focusEffectDisabled()
+        .help("\(computer.state.title). Computer actions")
+        .accessibilityLabel("Computer actions")
+        .accessibilityValue(computer.state.title)
+        .popover(isPresented: $isOpen, arrowEdge: .bottom) {
+            WorkspacePopover(width: 232) {
+                SectionHeader(computer.name)
+                lifecycleRow("Start", symbol: "play.fill", enabled: computer.state == .stopped, action: .start(computer: computer.id))
+                lifecycleRow("Stop", symbol: "stop.fill", enabled: [.running, .paused].contains(computer.state), action: .stop(computer: computer.id))
+                lifecycleRow("Pause", symbol: "pause.fill", enabled: computer.state == .running, action: .pause(computer: computer.id))
+                lifecycleRow("Resume", symbol: "playpause.fill", enabled: computer.state == .paused, action: .resume(computer: computer.id))
+                WorkspaceMenuDivider()
+                menuRow("Fork from checkpoint…", symbol: "arrow.triangle.branch") {
+                    isOpen = false
+                    showsFork = true
+                }
+                menuRow("Secrets…", symbol: "key") {
+                    isOpen = false
+                    onOpenSecrets()
+                }
+                WorkspaceMenuDivider()
+                menuRow("Drop computer…", symbol: "trash", destructive: true) {
+                    isOpen = false
+                    showsDrop = true
+                }
+            }
+        }
+        .sheet(isPresented: $showsFork) {
+            ForkSheet(store: store, computer: computer, initialCheckpoint: computer.lastCheckpoint) { showsFork = false }
+        }
+        .sheet(isPresented: $showsDrop) {
+            DropSheet(store: store, computer: computer) { showsDrop = false }
+        }
+    }
+
+    private func lifecycleRow(_ title: String, symbol: String, enabled: Bool, action: UserAction) -> some View {
+        let busy = WorkspaceActions.isPending(store, action.summary.kind, computer: computer.id)
+        return Button {
+            isOpen = false
+            Task { await store.perform(action) }
+        } label: {
+            WorkspaceMenuRowLabel(title: title, symbol: symbol, busy: busy)
+        }
+        .workspaceMenuRow()
+        .disabled(!enabled || busy || computer.op != nil)
+    }
+
+    private func menuRow(_ title: String, symbol: String, destructive: Bool = false, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            WorkspaceMenuRowLabel(title: title, symbol: symbol, busy: false)
+                .foregroundStyle(destructive ? palette.crimsonText : palette.ink)
+        }
+        .workspaceMenuRow()
+    }
+}
+
+/// Asks which checkpoint a new computer starts from, and its name. It stays open, busy, until
+/// the engine's state shows the fork's end; a refusal shows as the store's notice.
+private struct ForkSheet: View {
+    let store: SiloStore
+    let computer: ComputerRow
+    let initialCheckpoint: UInt64?
+    let dismiss: () -> Void
+
+    @State private var checkpoint: UInt64?
+    @State private var name = ""
+    @State private var sending = WorkspaceSending()
+    @State private var refusal: String?
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        let state = store.checkpointsByComputer[computer.id]
+        let checkpoints = Array(WorkspaceScoping.sortedCheckpoints(store: store, computer: computer.id).reversed())
+        let valid = checkpoint.map { id in checkpoints.contains { $0.id == id } } ?? false
+        VStack(alignment: .leading, spacing: 12) {
+            Text(verbatim: "Fork \(computer.name)")
+                .font(.silo(.title, weight: .semibold))
+                .foregroundStyle(palette.ink)
+            SectionHeader("From checkpoint")
+            if state?.value == nil {
+                if let reason = state?.unsupportedReason {
+                    WorkspaceNotice(symbol: "info.circle", text: reason)
+                } else if let error = state?.error {
+                    WorkspaceNotice(symbol: "exclamationmark.triangle", text: error.userMessage, tone: .alert)
+                    ActionButton(title: "Try again", role: .secondary, size: .compact) {
+                        Task { await store.loadCheckpoints(computer: computer.id) }
+                    }
+                } else {
+                    WorkspaceLoadingLine(text: "Reading the checkpoints")
+                }
+            } else if checkpoints.isEmpty {
+                WorkspaceNotice(symbol: "info.circle", text: "\(computer.name) has no checkpoint to fork from.")
+            } else {
+                ScrollView {
+                    VStack(spacing: 0) {
+                        ForEach(checkpoints, id: \.id) { row in
+                            Button {
+                                checkpoint = row.id
+                            } label: {
+                                WorkspaceCheckpointLine(row: row, selected: checkpoint == row.id)
+                            }
+                            .workspaceMenuRow()
+                            .accessibilityAddTraits(checkpoint == row.id ? .isSelected : [])
+                        }
+                    }
+                }
+                .frame(maxHeight: 200)
+            }
+            SectionHeader("New computer")
+            SiloTextField(placeholder: "Name", text: $name, focusOnAppear: true, onSubmit: fork)
+            if let refusal {
+                WorkspaceNotice(symbol: "exclamationmark.triangle", text: refusal, tone: .alert)
+            }
+            HStack(spacing: 8) {
+                Spacer()
+                ActionButton(title: "Cancel", role: .ghost) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                ActionButton(title: "Fork", role: .primary, isBusy: sending.isBusy(store), action: fork)
+                    .disabled(!valid || trimmedName.isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 380)
+        .background(palette.elevated)
+        .onAppear { checkpoint = initialCheckpoint ?? checkpoints.first?.id }
+        .onWorkspaceSendEnd($sending, store: store, reached: { WorkspaceScoping.forkShown(store: store, name: trimmedName, checkpoint: checkpoint) }) { result in
+            if result.succeeded { dismiss() } else { refusal = result.refusal }
+        }
+    }
+
+    private var trimmedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private func fork() {
+        guard let checkpoint, !trimmedName.isEmpty, !sending.isBusy(store),
+              WorkspaceScoping.sortedCheckpoints(store: store, computer: computer.id).contains(where: { $0.id == checkpoint })
+        else { return }
+        refusal = nil
+        WorkspaceSending.run(.fork(computer: computer.id, checkpoint: checkpoint, name: trimmedName), store: store, state: $sending) {
+            WorkspaceScoping.forkShown(store: store, name: trimmedName, checkpoint: checkpoint)
+        }
+    }
+}
+
+/// Asks before a computer is dropped. It stays open, busy, until the engine's state shows the
+/// drop's end, and says so when the computer is still there after it.
+private struct DropSheet: View {
+    let store: SiloStore
+    let computer: ComputerRow
+    let dismiss: () -> Void
+
+    @State private var sending = WorkspaceSending()
+    @State private var notDropped = false
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(verbatim: "Drop \(computer.name)? This cannot be undone.")
+                .font(.silo(.title, weight: .semibold))
+                .foregroundStyle(palette.ink)
+                .fixedSize(horizontal: false, vertical: true)
+            if notDropped {
+                WorkspaceNotice(symbol: "exclamationmark.triangle", text: "\(computer.name) was not dropped.", tone: .alert)
+            }
+            HStack(spacing: 8) {
+                Spacer()
+                ActionButton(title: "Cancel", role: .ghost) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                ActionButton(title: "Drop", role: .destructive, isBusy: sending.isBusy(store)) {
+                    notDropped = false
+                    WorkspaceSending.run(.drop(computer: computer.id), store: store, state: $sending)
+                }
+            }
+        }
+        .padding(20)
+        .frame(width: 360)
+        .background(palette.elevated)
+        .onWorkspaceSendEnd($sending, store: store) { _ in
+            if store.projection?.computer(computer.id) == nil { dismiss() } else { notDropped = true }
+        }
+    }
+}
+
+// MARK: - Receipt strip
+
+/// Shown while the computer is open on a receipt: which receipt the lenses hold, what Silo saw in
+/// it, what can be done with the checkpoint it ends at, and the way back to live.
+///
+/// No summary by the agent is shown here: the owner dropped `agent-summary-beside-receipt`.
+private struct ReceiptStrip: View {
+    let store: SiloStore
+    let computer: ComputerRow
+    let span: ReceiptSpan
+
+    @State private var showsFacts = false
+    @State private var showsFork = false
+    @State private var showsRestore = false
+    @State private var showsExport = false
+    @State private var copying = false
+    @State private var copied = false
+    /// Goes up when the span changes, so a copy that ends after it leaves the new span alone.
+    @State private var copyRound = 0
+    @Environment(\.palette) private var palette
+
+    private var key: ReceiptKey { WorkspaceScoping.receiptKey(computer: computer.id, span: span) }
+
+    /// The export holds only the receipt ending at `span.to`: true when that is not the span shown.
+    private var exportsLess: Bool {
+        guard let from = span.from else { return false }
+        return from != WorkspaceScoping.previousCheckpoint(before: span.to, store: store, computer: computer.id)
+    }
+
+    var body: some View {
+        let state = store.receiptDetailCache[key]
+        let facts = state?.value.map { WorkspaceReceiptFacts(ReceiptPresentation(detail: $0)) }
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                StatusBadge(text: "RECEIPT", tone: .attention)
+                Text(span.spanText)
+                    .font(.siloMono(.small, weight: .semibold))
+                    .foregroundStyle(palette.ink)
+                    .fixedSize()
+                    .accessibilityLabel("Receipt \(span.spanText)")
+                status(state: state, facts: facts)
+                    .layoutPriority(-1)
+                Spacer(minLength: 8)
+                actions
+                    .fixedSize()
+            }
+            .padding(.horizontal, WorkspaceMetrics.gutter)
+            .frame(height: WorkspaceMetrics.stripHeight)
+            .background(palette.plane.overlay(palette.amberWash))
+            .overlay(alignment: .leading) {
+                Rectangle().fill(palette.amber).frame(width: 2)
+            }
+            .overlay(alignment: .bottom) { Hairline() }
+
+            if showsFacts, let facts {
+                ReceiptFactsPanel(facts: facts)
+                Hairline()
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Receipt")
+        .task(id: WorkspaceReload(id: key, store: store)) {
+            guard store.connectionState.isLive else { return }
+            await store.loadReceipt(key)
+        }
+        .onChange(of: span) {
+            showsRestore = false
+            showsFork = false
+            copying = false
+            copied = false
+            copyRound += 1
+        }
+    }
+
+    @ViewBuilder
+    private func status(state: LoadState<ReceiptDetail>?, facts: WorkspaceReceiptFacts?) -> some View {
+        if let facts {
+            HStack(spacing: 8) {
+                Text(facts.presentation.summary.title)
+                    .font(.silo(.small))
+                    .foregroundStyle(palette.ink2)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Button {
+                    showsFacts.toggle()
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(facts.countText)
+                            .monospacedDigit()
+                        Image(systemName: showsFacts ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 8, weight: .bold))
+                            .accessibilityHidden(true)
+                    }
+                }
+                .buttonStyle(ActionButtonStyle(role: .ghost, compact: true, isOn: showsFacts))
+                .focusEffectDisabled()
+                .help("What Silo saw in this receipt")
+                .fixedSize()
+            }
+        } else if let reason = state?.unsupportedReason {
+            statusText(reason, color: palette.ink2)
+        } else if let error = state?.error {
+            statusText(errorText(error), color: palette.crimsonText)
+        } else if !store.connectionState.isLive {
+            statusText(store.connectionState.userMessage, color: palette.ink2)
+        } else {
+            HStack(spacing: 5) {
+                BusySpinner(size: 9, color: palette.ink2)
+                Text("Reading receipt")
+                    .font(.silo(.small))
+                    .foregroundStyle(palette.ink2)
+            }
+        }
+    }
+
+    private func statusText(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(.silo(.small))
+            .foregroundStyle(color)
+            .lineLimit(1)
+            .help(text)
+    }
+
+    private func errorText(_ error: SiloError) -> String {
+        WorkspaceScoping.receiptErrorText(error, span: span, computer: computer)
+    }
+
+    /// Fork and Restore act on the checkpoint the receipt ends at, so each names it.
+    private var actions: some View {
+        HStack(spacing: 2) {
+            ActionButton(title: "Fork #\(span.to)", role: .ghost, size: .compact) { showsFork.toggle() }
+                .help("New computer from checkpoint #\(span.to)")
+                .popover(isPresented: $showsFork, arrowEdge: .bottom) {
+                    ReceiptForkPopover(store: store, computer: computer, checkpoint: span.to) { showsFork = false }
+                }
+            ActionButton(
+                title: "Restore #\(span.to)", role: .ghost, size: .compact,
+                isBusy: WorkspaceActions.isPending(store, .restoreCheckpoint, computer: computer.id)
+            ) { showsRestore.toggle() }
+                .help("Restore \(computer.name) to checkpoint #\(span.to)")
+                .popover(isPresented: $showsRestore, arrowEdge: .bottom) {
+                    RestorePopover(store: store, computer: computer, checkpoint: span.to) { showsRestore = false }
+                }
+            ActionButton(
+                title: copied ? "Copied" : (exportsLess ? "Copy #\(span.to)" : "Copy"), symbol: copied ? "checkmark" : nil,
+                role: .ghost, size: .compact, isBusy: copying
+            ) {
+                copy(.markdown)
+            }
+            .help(exportsLess ? "Copies the single receipt ending at #\(span.to) as Markdown" : "Copy as Markdown")
+            Button {
+                showsExport.toggle()
+            } label: {
+                HStack(spacing: 4) {
+                    Text("Export")
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8, weight: .bold))
+                        .accessibilityHidden(true)
+                }
+            }
+            .buttonStyle(ActionButtonStyle(role: .ghost, compact: true, isOn: showsExport))
+            .focusEffectDisabled()
+            .help(exportNote ?? "Copy or save this receipt")
+            .popover(isPresented: $showsExport, arrowEdge: .bottom) {
+                exportMenu
+            }
+            ActionButton(title: "Return to Live", role: .primary, size: .compact) {
+                store.returnToLive(computer: computer.id)
+            }
+            .padding(.leading, 4)
+        }
+    }
+
+    private var exportNote: String? {
+        guard exportsLess, let from = span.from else { return nil }
+        return "Exports only the single receipt ending at #\(span.to), not the full #\(from) → #\(span.to) span"
+    }
+
+    private var exportMenu: some View {
+        WorkspacePopover(width: 260) {
+            SectionHeader("Receipt ending at #\(span.to)", color: exportsLess ? palette.amberText : nil)
+            if let exportNote {
+                Text(exportNote)
+                    .font(.silo(.small))
+                    .foregroundStyle(palette.amberText)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 6)
+                    .padding(.bottom, 4)
+            }
+            Button("Copy Markdown") { showsExport = false; copy(.markdown) }
+                .workspaceMenuRow()
+            Button("Copy JSONL") { showsExport = false; copy(.jsonl) }
+                .workspaceMenuRow()
+            WorkspaceMenuDivider()
+            Button("Markdown file…") { showsExport = false; save(.markdown) }
+                .workspaceMenuRow()
+            Button("JSONL file…") { showsExport = false; save(.jsonl) }
+                .workspaceMenuRow()
+            Button("Receipt bundle folder…") { showsExport = false; save(.bundle) }
+                .workspaceMenuRow()
+        }
+    }
+
+    /// The engine's own text, so the app's copy and `silo receipts export` give the same bytes.
+    private func copy(_ format: ExportFormat) {
+        guard !copying else { return }
+        copying = true
+        let round = copyRound
+        let receipt = span.to
+        Task {
+            let result = await store.exportReceipt(receipt, format: format, destPath: nil)
+            if case .success(.inlineText(let text)) = result {
+                WorkspacePasteboard.copy(text)
+            }
+            guard round == copyRound else { return }
+            copying = false
+            if case .success(.inlineText) = result {
+                copied = true
+                try? await Task.sleep(for: .seconds(1.6))
+                if round == copyRound { copied = false }
+            }
+        }
+    }
+
+    private func save(_ format: ExportFormat) {
+        let panel = NSSavePanel()
+        panel.canCreateDirectories = true
+        panel.isExtensionHidden = false
+        switch format {
+        case .markdown:
+            panel.nameFieldStringValue = "receipt-\(span.to).md"
+            panel.allowedContentTypes = [UTType(filenameExtension: "md") ?? .plainText]
+        case .jsonl:
+            panel.nameFieldStringValue = "receipt-\(span.to).jsonl"
+            panel.allowedContentTypes = [UTType(filenameExtension: "jsonl") ?? .json]
+        case .bundle:
+            panel.nameFieldStringValue = "receipt-\(span.to)"
+        }
+        let receipt = span.to
+        let store = store
+        let write: @MainActor (URL) -> Void = { url in
+            Task {
+                _ = await store.exportReceipt(receipt, format: format, includeRecord: true, includeDiffs: true, destPath: url.path)
+            }
+        }
+        // A sheet on the window, which leaves the app's other windows usable.
+        if let window = NSApp.keyWindow {
+            panel.beginSheetModal(for: window) { response in
+                MainActor.assumeIsolated {
+                    if response == .OK, let url = panel.url { write(url) }
+                }
+            }
+        } else if panel.runModal() == .OK, let url = panel.url {
+            write(url)
+        }
+    }
+}
+
+/// A receipt's items as the strip counts them. The engine sends at most 63 items and then one
+/// `gap` item that says how many more there are: that note is no gap in the record, so it is
+/// counted apart.
+struct WorkspaceReceiptFacts {
+    static let overflowSuffix = "more facts: export the receipt to read them all"
+
+    let presentation: ReceiptPresentation
+    /// Facts and gaps, without the engine's note of facts left out.
+    let items: [PresentedFact]
+    /// How many facts the engine left out, when it left any out; 0 when it did not say how many.
+    let leftOut: Int?
+
+    init(_ presentation: ReceiptPresentation) {
+        self.presentation = presentation
+        var items = presentation.verifiedFacts
+        if let last = items.last, last.factKind == .gap, last.text.hasSuffix(Self.overflowSuffix) {
+            items.removeLast()
+            leftOut = Int(last.text.split(separator: " ").first ?? "") ?? 0
+        } else {
+            leftOut = nil
+        }
+        self.items = items
+    }
+
+    var gapCount: Int { items.filter { $0.kind == .gap }.count }
+
+    var countText: String {
+        let facts = items.count - gapCount
+        var text = facts == 1 ? "1 fact" : "\(facts) facts"
+        if leftOut != nil { text = "\(facts)+ facts" }
+        if gapCount > 0 { text += gapCount == 1 ? " · 1 gap" : " · \(gapCount) gaps" }
+        return text
+    }
+}
+
+/// What Silo saw in a receipt: each item a fact, or a gap where it saw nothing.
+private struct ReceiptFactsPanel: View {
+    let facts: WorkspaceReceiptFacts
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if facts.items.isEmpty {
+                Text("Silo saw nothing in this receipt.")
+                    .font(.silo(.small))
+                    .foregroundStyle(palette.ink2)
+                    .frame(maxWidth: .infinity, minHeight: Metrics.rowHeight, alignment: .leading)
+                    .padding(.horizontal, WorkspaceMetrics.gutter)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(Array(facts.items.enumerated()), id: \.offset) { _, fact in
+                            ReceiptFactRow(fact: fact)
+                        }
+                    }
+                }
+                .frame(maxHeight: min(CGFloat(facts.items.count) * Metrics.rowHeight, 180))
+            }
+            if let leftOut = facts.leftOut {
+                HStack(spacing: 6) {
+                    Image(systemName: "square.and.arrow.up")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(palette.ink3)
+                        .accessibilityHidden(true)
+                    Text(leftOut > 0 ? "\(leftOut) more facts. Export to read all." : "More facts. Export to read all.")
+                        .font(.silo(.small))
+                        .foregroundStyle(palette.ink2)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, WorkspaceMetrics.gutter)
+                .frame(height: Metrics.rowHeight)
+            }
+        }
+        .background(palette.plane)
+    }
+}
+
+private struct ReceiptFactRow: View {
+    let fact: PresentedFact
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        let spec = fact.visual
+        HStack(spacing: 8) {
+            WorkspaceRailMark(kind: fact.kind, alert: false)
+                .frame(width: WorkspaceRail.width)
+            Text(fact.factKind.workspaceTitle)
+                .font(.silo(.caption, weight: .medium))
+                .foregroundStyle(palette.ink2)
+                .frame(width: 44, alignment: .leading)
+            Text(fact.text)
+                .font(spec.usesItalicText ? .siloMono(.body).italic() : .siloMono(.body))
+                .foregroundStyle(palette.ink)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .help(fact.text)
+            Spacer(minLength: 8)
+            WorkspaceKindBadge(spec: spec)
+        }
+        .padding(.horizontal, WorkspaceMetrics.gutter)
+        .frame(height: Metrics.rowHeight)
+        .background(fact.kind == .gap ? palette.amberWash : .clear)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(spec.accessibilityText(fact.text))
+    }
+}
+
+private struct ReceiptForkPopover: View {
+    let store: SiloStore
+    let computer: ComputerRow
+    let checkpoint: UInt64
+    let dismiss: () -> Void
+
+    @State private var name = ""
+    @State private var sending = WorkspaceSending()
+    @State private var refusal: String?
+
+    var body: some View {
+        WorkspacePopover(width: WorkspaceMetrics.popoverWidth) {
+            SectionHeader("Fork from #\(checkpoint)")
+            SiloTextField(placeholder: "New computer name", text: $name, compact: true, focusOnAppear: true, onSubmit: fork)
+                .padding(.horizontal, 6)
+            if let refusal {
+                WorkspaceNotice(symbol: "exclamationmark.triangle", text: refusal, tone: .alert)
+            }
+            HStack(spacing: 6) {
+                Spacer()
+                ActionButton(title: "Cancel", role: .ghost, size: .compact) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                ActionButton(title: "Fork", role: .primary, size: .compact, isBusy: sending.isBusy(store), action: fork)
+                    .disabled(trimmed.isEmpty)
+            }
+            .padding(6)
+        }
+        .onWorkspaceSendEnd($sending, store: store, reached: { WorkspaceScoping.forkShown(store: store, name: trimmed, checkpoint: checkpoint) }) { result in
+            if result.succeeded { dismiss() } else { refusal = result.refusal }
+        }
+    }
+
+    private var trimmed: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private func fork() {
+        guard !trimmed.isEmpty, !sending.isBusy(store) else { return }
+        refusal = nil
+        WorkspaceSending.run(.fork(computer: computer.id, checkpoint: checkpoint, name: trimmed), store: store, state: $sending) {
+            WorkspaceScoping.forkShown(store: store, name: trimmed, checkpoint: checkpoint)
+        }
+    }
+}
+
+private struct RestorePopover: View {
+    let store: SiloStore
+    let computer: ComputerRow
+    let checkpoint: UInt64
+    let dismiss: () -> Void
+
+    @State private var sending = WorkspaceSending()
+    @State private var refusal: String?
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        let row = WorkspaceScoping.checkpoint(checkpoint, store: store)
+        WorkspacePopover(width: WorkspaceMetrics.popoverWidth) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(verbatim: "Restore \(computer.name) to #\(checkpoint)?")
+                    .font(.silo(.body, weight: .medium))
+                    .foregroundStyle(palette.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let row {
+                    Text(WorkspaceFormat.checkpointLine(row))
+                        .font(.silo(.small))
+                        .foregroundStyle(palette.ink2)
+                        .lineLimit(1)
+                }
+            }
+            .padding(6)
+            if let refusal {
+                WorkspaceNotice(symbol: "exclamationmark.triangle", text: refusal, tone: .alert)
+            }
+            HStack(spacing: 6) {
+                Spacer()
+                ActionButton(title: "Cancel", role: .ghost, size: .compact) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                ActionButton(title: "Restore", role: .primary, size: .compact, isBusy: sending.isBusy(store)) {
+                    refusal = nil
+                    WorkspaceSending.run(.restoreCheckpoint(computer: computer.id, checkpoint: checkpoint), store: store, state: $sending) {
+                        store.projection?.computer(computer.id)?.lastCheckpoint == checkpoint
+                    }
+                }
+            }
+            .padding(6)
+        }
+        .onWorkspaceSendEnd($sending, store: store, reached: { store.projection?.computer(computer.id)?.lastCheckpoint == checkpoint }) { result in
+            if result.succeeded { dismiss() } else { refusal = result.refusal }
+        }
+    }
+}
+
+// MARK: - The span a lens shows
+
+/// The lines a lens shows: all of them live, or those of a receipt. A receipt holds the lines
+/// after the line of its first checkpoint, up to and with the line of its last, as
+/// `engine/src/receipts/export.zig` cuts them.
+struct WorkspaceWindow: Hashable, Sendable {
+    /// Exact bounds by line number, when the lines of both checkpoints are held.
+    let afterSeq: UInt64?
+    let throughSeq: UInt64?
+    let bySeq: Bool
+    /// Bounds by time otherwise: after `fromNs`, up to and with `toNs`.
+    let fromNs: Int64?
+    let toNs: Int64?
+    /// False while the bounds of the receipt are not read yet: nothing is shown as in the
+    /// receipt until they are.
+    let isResolved: Bool
+
+    static let live = WorkspaceWindow(afterSeq: nil, throughSeq: nil, bySeq: false, fromNs: nil, toNs: nil, isResolved: true)
+    static let unresolved = WorkspaceWindow(afterSeq: nil, throughSeq: nil, bySeq: false, fromNs: nil, toNs: nil, isResolved: false)
+
+    static func seq(after: UInt64?, through: UInt64) -> WorkspaceWindow {
+        WorkspaceWindow(afterSeq: after, throughSeq: through, bySeq: true, fromNs: nil, toNs: nil, isResolved: true)
+    }
+
+    static func time(from: Int64?, to: Int64) -> WorkspaceWindow {
+        WorkspaceWindow(afterSeq: nil, throughSeq: nil, bySeq: false, fromNs: from, toNs: to, isResolved: true)
+    }
+
+    var isLive: Bool { self == .live }
+
+    func contains(_ line: RecordLine) -> Bool {
+        guard isResolved else { return false }
+        if bySeq {
+            if let afterSeq, line.seq <= afterSeq { return false }
+            if let throughSeq, line.seq > throughSeq { return false }
+            return true
+        }
+        if let fromNs, line.timeNs <= fromNs { return false }
+        if let toNs, line.timeNs > toNs { return false }
+        return true
+    }
+
+    /// Whether lines of the window may lie before the oldest line held.
+    func startsBefore(_ first: RecordLine) -> Bool {
+        if isLive { return true }
+        if bySeq { return (afterSeq ?? 0) + 1 < first.seq }
+        guard let fromNs else { return true }
+        return fromNs < first.timeNs
+    }
+}
+
+/// Everything a lens needs to say what it shows of a span: the lines in it, whether the record
+/// is read, and whether Silo knows it misses something there.
+struct WorkspaceSpan {
+    let window: WorkspaceWindow
+    /// The record lines in the window, oldest first.
+    let lines: [RecordLine]
+    let state: LoadState<RecordLog>?
+    /// Lines of the span lie before the 10,000 the app holds.
+    let isCut: Bool
+    /// Gap lines in the window, and gaps of the receipt read.
+    let gapCount: Int
+    let isConnected: Bool
+    /// The receipt shown, when the lens shows one.
+    let receiptKey: ReceiptKey?
+    /// The computers whose checkpoints bound the receipt: this one, and the base computer of a fork.
+    let boundsComputers: [UInt64]
+    /// While the bounds are not known: why, once nothing that could find them is being read.
+    let boundsProblem: String?
+
+    var isRead: Bool { state?.value != nil }
+    var error: SiloError? { isRead ? nil : state?.error }
+    var unsupportedReason: String? { isRead ? nil : state?.unsupportedReason }
+}
+
+/// Reads what a scope covers from what the store holds. Nothing here is made up: a time not read
+/// yet leaves the window unresolved.
+@MainActor
+enum WorkspaceScoping {
+    static func receiptKey(computer: UInt64, span: ReceiptSpan) -> ReceiptKey {
+        if let from = span.from { return .between(computer: computer, from: from, to: span.to) }
+        return .receipt(span.to)
+    }
+
+    /// A computer's checkpoints, oldest first.
+    static func sortedCheckpoints(store: SiloStore, computer: UInt64) -> [CheckpointRow] {
+        (store.checkpointsByComputer[computer]?.value ?? []).sorted { ($0.createdAtNs, $0.id) < ($1.createdAtNs, $1.id) }
+    }
+
+    /// Whether the state shown holds a fork named `name` made from `checkpoint`.
+    static func forkShown(store: SiloStore, name: String, checkpoint: UInt64?) -> Bool {
+        store.projection?.computers.contains { $0.name == name && $0.parentCheckpoint == checkpoint } ?? false
+    }
+
+    /// A checkpoint of any computer read, such as the base checkpoint of a fork.
+    static func checkpoint(_ id: UInt64, store: SiloStore) -> CheckpointRow? {
+        for state in store.checkpointsByComputer.values {
+            if let row = state.value?.first(where: { $0.id == id }) { return row }
+        }
+        return nil
+    }
+
+    /// The checkpoint before `id` on this computer, or the checkpoint a fork was made from when
+    /// `id` is its first.
+    static func previousCheckpoint(before id: UInt64, store: SiloStore, computer: UInt64) -> UInt64? {
+        let list = sortedCheckpoints(store: store, computer: computer)
+        if let index = list.firstIndex(where: { $0.id == id }), index > 0 { return list[index - 1].id }
+        return store.projection?.computer(computer)?.parentCheckpoint
+    }
+
+    /// The bounds of a receipt: from the lines of its checkpoints when they are held, as the
+    /// engine cuts it; else from the engine's own times for it; else from its checkpoints' times.
+    static func window(store: SiloStore, computer: UInt64, scope: ComputerScope) -> WorkspaceWindow {
+        guard case .receipt(let span) = scope else { return .live }
+        let log = store.recordsByComputer[computer]?.value
+        if let log, let window = seqWindow(log: log, span: span) { return window }
+        if let summary = store.receiptDetailCache[receiptKey(computer: computer, span: span)]?.value?.summary {
+            return .time(from: summary.from == nil ? nil : summary.startedNs, to: summary.endedNs)
+        }
+        guard let to = checkpoint(span.to, store: store) else { return .unresolved }
+        guard let fromId = span.from ?? previousCheckpoint(before: span.to, store: store, computer: computer) else {
+            return .time(from: nil, to: to.createdAtNs)
+        }
+        guard let from = checkpoint(fromId, store: store) else { return .unresolved }
+        return .time(from: from.createdAtNs, to: to.createdAtNs)
+    }
+
+    /// The engine marks a receipt's ends by the `computer_checkpoint` facts of the record: the
+    /// receipt ending at `to` starts at the mark before the first mark of `to`; a receipt
+    /// between two checkpoints runs from the last mark of one to the last mark of the other.
+    private static func seqWindow(log: RecordLog, span: ReceiptSpan) -> WorkspaceWindow? {
+        var marks: [(checkpoint: UInt64, seq: UInt64)] = []
+        for line in log.lines where line.is == .fact && line.kind == .event(.computerCheckpoint) {
+            if let cp = line.fields["checkpoint"]?.uint64Value { marks.append((cp, line.seq)) }
+        }
+        if let from = span.from {
+            guard let f = marks.last(where: { $0.checkpoint == from }), let t = marks.last(where: { $0.checkpoint == span.to }),
+                  t.seq >= f.seq
+            else { return nil }
+            return .seq(after: f.seq, through: t.seq)
+        }
+        guard let index = marks.firstIndex(where: { $0.checkpoint == span.to }) else { return nil }
+        // With older lines cut, a first mark held may not be the record's first.
+        if index == 0 && log.isTruncated { return nil }
+        return .seq(after: index > 0 ? marks[index - 1].seq : nil, through: marks[index].seq)
+    }
+
+    /// `receiptShown`: the receipt strip is on screen and reads the receipt of `scope`. The Diff
+    /// lens in Live bounds its two checkpoints the same way without one.
+    static func span(store: SiloStore, computer: UInt64, scope: ComputerScope, receiptShown: Bool = true) -> WorkspaceSpan {
+        let state = store.recordsByComputer[computer]
+        let window = window(store: store, computer: computer, scope: scope)
+        let all = state?.value?.lines ?? []
+        let lines = window.isLive ? all : all.filter(window.contains)
+        var gaps = lines.reduce(0) { $0 + (EpistemicClassifier.classify(recordLine: $1) == .gap ? 1 : 0) }
+        if case .receipt(let span) = scope,
+           let presentation = store.receiptPresentation(receiptKey(computer: computer, span: span)) {
+            // The receipt's gaps cover lines the app may not hold; the larger count stands.
+            gaps = max(gaps, WorkspaceReceiptFacts(presentation).gapCount)
+        }
+        var cut = false
+        if let log = state?.value, log.isTruncated, let first = log.lines.first {
+            cut = window.isResolved && window.startsBefore(first)
+        }
+        var key: ReceiptKey?
+        var boundsComputers = [computer]
+        var problem: String?
+        if case .receipt(let receiptSpan) = scope {
+            let receiptKey = receiptKey(computer: computer, span: receiptSpan)
+            key = receiptKey
+            let row = store.projection?.computer(computer)
+            if let row, let parent = store.parentComputerId(for: row) { boundsComputers.append(parent) }
+            if !window.isResolved {
+                problem = boundsProblem(
+                    store: store, key: receiptKey, span: receiptSpan, computer: row, computers: boundsComputers, record: state,
+                    receiptShown: receiptShown)
+            }
+        }
+        return WorkspaceSpan(
+            window: window, lines: lines, state: state, isCut: cut, gapCount: gaps, isConnected: store.connectionState.isLive,
+            receiptKey: key, boundsComputers: boundsComputers, boundsProblem: problem)
+    }
+
+    /// Why a receipt's bounds are not known, or nil while something that could give them is
+    /// still being read: the receipt, the record, or the checkpoints of its computers.
+    private static func boundsProblem(
+        store: SiloStore, key: ReceiptKey, span: ReceiptSpan, computer: ComputerRow?, computers: [UInt64],
+        record: LoadState<RecordLog>?, receiptShown: Bool
+    ) -> String? {
+        guard store.connectionState.isLive else { return store.connectionState.userMessage }
+        let receipt = store.receiptDetailCache[key]
+        if let error = receipt?.error { return receiptErrorText(error, span: span, computer: computer) }
+        if let reason = receipt?.unsupportedReason { return reason }
+        // Not asked yet counts as being read only when the strip is there to ask for it.
+        let reading = (receipt == nil && receiptShown) || receipt?.isLoading == true || record?.isLoading == true
+            || computers.contains { store.checkpointsByComputer[$0]?.isLoading == true }
+        if reading { return nil }
+        return "The bounds of this receipt are not known: Silo has not read the checkpoints it names."
+    }
+
+    /// What the engine's refusal of a receipt means. The engine builds a receipt from one
+    /// computer's record: a span that starts on the base computer of a fork names a checkpoint
+    /// that record does not hold.
+    static func receiptErrorText(_ error: SiloError, span: ReceiptSpan, computer: ComputerRow?) -> String {
+        if error.code == .unknownCheckpoint, let from = span.from, from == computer?.parentCheckpoint {
+            return "Silo cannot make a receipt that starts on the base computer's #\(from) yet."
+        }
+        return error.userMessage
+    }
+
+    /// The record lines the window holds, oldest first.
+    static func lines(store: SiloStore, computer: UInt64, window: WorkspaceWindow) -> [RecordLine] {
+        let all = store.recordsByComputer[computer]?.value?.lines ?? []
+        if window.isLive { return all }
+        return all.filter(window.contains)
+    }
+}
+
+/// Says what may be missing from a span: a gap Silo recorded, or lines older than those held.
+struct WorkspaceSpanNotices: View {
+    let span: WorkspaceSpan
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        if span.gapCount > 0 || span.isCut {
+            VStack(spacing: 0) {
+                if span.gapCount > 0 {
+                    HStack(spacing: 8) {
+                        WorkspaceRailMark(kind: .gap, alert: false)
+                            .frame(height: 18)
+                        StatusBadge(text: "RECORD GAP", tone: .attention, mono: false)
+                        Text("Silo missed part of this span, so this list may be incomplete.")
+                            .font(.silo(.small))
+                            .foregroundStyle(palette.ink)
+                            .lineLimit(2)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, WorkspaceMetrics.gutter)
+                    .frame(minHeight: Metrics.rowHeight + 4)
+                    .background(palette.amberWash)
+                    .accessibilityElement(children: .combine)
+                }
+                if span.isCut {
+                    HStack(spacing: 8) {
+                        Image(systemName: "scissors")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(palette.ink3)
+                            .frame(width: WorkspaceRail.width)
+                            .accessibilityHidden(true)
+                        Text("Older lines are past the \(RecordLog.capacity.formatted())-line window held in memory.")
+                            .font(.silo(.small))
+                            .foregroundStyle(palette.ink2)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, WorkspaceMetrics.gutter)
+                    .frame(minHeight: Metrics.rowHeight + 4)
+                    .background(palette.plane)
+                    .accessibilityElement(children: .combine)
+                }
+            }
+        }
+    }
+}
+
+/// The record's own state, when it is not read: reading, not connected, unsupported, or failed
+/// with a way to read it again. Nil when the record is read.
+struct WorkspaceRecordState: View {
+    let store: SiloStore
+    let computerId: UInt64
+    let span: WorkspaceSpan
+
+    var body: some View {
+        if let reason = span.unsupportedReason {
+            WorkspaceNotice(symbol: "info.circle", text: reason)
+        } else if let error = span.error {
+            VStack(spacing: 8) {
+                WorkspaceNotice(symbol: "exclamationmark.triangle", text: error.userMessage, tone: .alert)
+                ActionButton(title: "Try again", role: .secondary, size: .compact) {
+                    Task { await store.loadRecords(computer: computerId, full: true) }
+                }
+            }
+        } else if !span.isRead && !span.isConnected {
+            WorkspaceNotice(symbol: "bolt.horizontal", text: store.connectionState.userMessage)
+        } else if !span.isRead {
+            WorkspaceLoadingLine(text: "Reading the record")
+        } else if !span.window.isResolved {
+            if let problem = span.boundsProblem {
+                VStack(spacing: 8) {
+                    WorkspaceNotice(symbol: "exclamationmark.triangle", text: problem, tone: .alert)
+                    if span.isConnected {
+                        ActionButton(title: "Try again", role: .secondary, size: .compact) {
+                            Task {
+                                if let key = span.receiptKey { await store.loadReceipt(key) }
+                                for computer in span.boundsComputers { await store.loadCheckpoints(computer: computer) }
+                            }
+                        }
+                    }
+                }
+            } else {
+                WorkspaceLoadingLine(text: "Reading the bounds of this receipt")
+            }
+        }
+    }
+
+    /// Whether this view shows anything: the record is not read or the receipt not bounded.
+    static func blocks(_ span: WorkspaceSpan) -> Bool {
+        !span.isRead || !span.window.isResolved
+    }
+}
+
+// MARK: - Actions
+
+/// An action sent from a view. It is busy from the click until the engine's state shows the
+/// action's end: while the call is on its way, while its operation runs, and while its outcome
+/// is unknown. A refusal is the store's notice to show.
+struct WorkspaceSending: Equatable {
+    var isSending = false
+    /// The pending action the store made for it.
+    var id: UInt64?
+    /// The newest notice of the store when the action was sent: a notice after it may be the
+    /// engine's refusal of this action.
+    var noticesBefore: UInt64 = 0
+    /// The state the action is for was already shown when it was sent: showing it after says
+    /// nothing of the action.
+    var wasReached = false
+    /// Why the action was not sent at all.
+    var unsent: String?
+
+    @MainActor
+    func isBusy(_ store: SiloStore) -> Bool {
+        if isSending { return true }
+        guard let id else { return false }
+        return store.pendingActions.contains { $0.id == id }
+    }
+
+    /// The text of the newest warning or error the store showed since the action was sent.
+    @MainActor
+    func notice(_ store: SiloStore) -> String? {
+        store.toasts.items.last { $0.id > noticesBefore && ($0.kind == .error || $0.kind == .warning) }?.message
+    }
+
+    /// Sends `action`. `reached` is the same check the form's `onWorkspaceSendEnd` makes.
+    @MainActor
+    static func run(
+        _ action: UserAction, store: SiloStore, state: Binding<WorkspaceSending>, reached: @MainActor () -> Bool = { false }
+    ) {
+        let before = store.toasts.items.map(\.id).max() ?? 0
+        let wasReached = reached()
+        state.wrappedValue = WorkspaceSending(isSending: true, id: nil, noticesBefore: before, wasReached: wasReached)
+        Task { @MainActor in
+            let id = await store.perform(action)
+            state.wrappedValue = WorkspaceSending(
+                isSending: false, id: id, noticesBefore: before, wasReached: wasReached,
+                unsent: id == nil ? UserText.notConnectedForAction : nil)
+        }
+    }
+}
+
+/// How an action sent from a form ended, as far as the view can tell.
+struct WorkspaceSendResult {
+    /// The state the action was for is shown, or no notice of a refusal came: the form may
+    /// close and its fields may be cleared.
+    let succeeded: Bool
+    /// The store's notice, shown in the form that stays open.
+    let refusal: String?
+}
+
+extension View {
+    /// Runs `ended` once the action sent through `state` is no longer pending. `reached` says
+    /// whether the engine's state now shows what the action was for; when it does not and a
+    /// warning or error came meanwhile, the action did not succeed.
+    func onWorkspaceSendEnd(
+        _ state: Binding<WorkspaceSending>, store: SiloStore, reached: @escaping @MainActor () -> Bool = { false },
+        ended: @escaping @MainActor (WorkspaceSendResult) -> Void
+    ) -> some View {
+        onChange(of: state.wrappedValue.isBusy(store)) { _, busy in
+            guard !busy else { return }
+            if let unsent = state.wrappedValue.unsent {
+                state.wrappedValue.unsent = nil
+                ended(WorkspaceSendResult(succeeded: false, refusal: unsent))
+                return
+            }
+            guard state.wrappedValue.id != nil else { return }
+            let notice = state.wrappedValue.notice(store)
+            let wasReached = state.wrappedValue.wasReached
+            state.wrappedValue.id = nil
+            let succeeded = (!wasReached && reached()) || notice == nil
+            ended(WorkspaceSendResult(succeeded: succeeded, refusal: succeeded ? nil : notice))
+        }
+    }
+}
+
+@MainActor
+enum WorkspaceActions {
+    /// Whether an action of this kind for this computer waits for the engine.
+    static func isPending(_ store: SiloStore, _ kind: ActionSummary.Kind, computer: UInt64, subject: String? = nil) -> Bool {
+        store.pendingActions.contains {
+            $0.summary.kind == kind && $0.summary.computer == computer && (subject == nil || $0.summary.subject == subject)
+        }
+    }
+}
+
+@MainActor
+enum WorkspacePasteboard {
+    static func copy(_ text: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+}
+
+@MainActor
+enum WorkspaceFormat {
+    private static let clockFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss.SSS"
+        return f
+    }()
+
+    private static let dayFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.setLocalizedDateFormatFromTemplate("d MMM HH:mm")
+        return f
+    }()
+
+    /// `14:02:11.204`, in the Mac's time zone.
+    static func clock(_ date: Date) -> String { clockFormatter.string(from: date) }
+
+    static func date(ns: Int64) -> Date { Date(timeIntervalSince1970: Double(ns) / 1_000_000_000) }
+
+    static func day(ns: Int64) -> String { dayFormatter.string(from: date(ns: ns)) }
+
+    static func bytes(_ n: UInt64) -> String {
+        ByteCountFormatter.string(fromByteCount: Int64(clamping: n), countStyle: .file)
+    }
+
+    /// `#12 · before restore · 4 Dec 14:02`, with the checkpoint's name when it has one.
+    static func checkpointLine(_ row: CheckpointRow) -> String {
+        var parts = ["#\(row.id)"]
+        if let name = row.label, !name.isEmpty { parts.append(name) }
+        parts.append(row.trigger.workspaceTitle.lowercased())
+        parts.append(day(ns: row.createdAtNs))
+        return parts.joined(separator: " · ")
+    }
+}
+
+// MARK: - Controls of the workspace
+
+/// A popover of the workspace: a column of rows on the app's elevated surface.
+struct WorkspacePopover<Content: View>: View {
+    var width: CGFloat = WorkspaceMetrics.popoverWidth
+    @ViewBuilder var content: Content
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            content
+        }
+        .padding(6)
+        .frame(width: width, alignment: .leading)
+        .presentationBackground(palette.elevated)
+    }
+}
+
+extension View {
+    /// A row of a workspace popover, with the family's hover, press and focus ring.
+    func workspaceMenuRow(height: CGFloat = 26) -> some View {
+        buttonStyle(WorkspaceMenuRowStyle(height: height)).focusEffectDisabled()
+    }
+}
+
+/// A row of a workspace popover: full width, hover fill, one line.
+struct WorkspaceMenuRowStyle: ButtonStyle {
+    var height: CGFloat = 26
+
+    func makeBody(configuration: Configuration) -> some View {
+        WorkspaceMenuRowBody(configuration: configuration, height: height)
+    }
+}
+
+private struct WorkspaceMenuRowBody: View {
+    let configuration: ButtonStyleConfiguration
+    let height: CGFloat
+
+    @State private var hovering = false
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.isFocused) private var isFocused
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous)
+        configuration.label
+            .font(.silo(.body))
+            .foregroundStyle(palette.ink)
+            .lineLimit(1)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 6)
+            .frame(minHeight: height)
+            .background(shape.fill(configuration.isPressed ? palette.activeFill : (hovering && isEnabled ? palette.hover : .clear)))
+            .overlay { FocusRing(visible: isEnabled && isFocused, radius: Metrics.Radius.control) }
+            .contentShape(shape)
+            .opacity(isEnabled ? 1 : Metrics.disabledOpacity)
+            .onHover { hovering = $0 }
+            .siloAnimation(Motion.hover, value: hovering)
+    }
+}
+
+struct WorkspaceMenuRowLabel: View {
+    let title: String
+    let symbol: String
+    let busy: Bool
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: symbol)
+                .font(.system(size: 11, weight: .medium))
+                .frame(width: 14)
+                .accessibilityHidden(true)
+            Text(title)
+            Spacer(minLength: 8)
+            if busy { BusySpinner(size: 10) }
+        }
+    }
+}
+
+struct WorkspaceMenuDivider: View {
+    var body: some View {
+        Hairline().padding(.vertical, 3).padding(.horizontal, 6)
+    }
+}
+
+/// One checkpoint on one line: number, name, how it was taken and when.
+struct WorkspaceCheckpointLine: View {
+    let row: CheckpointRow
+    var selected: Bool = false
+    var mark: String?
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: selected ? "largecircle.fill.circle" : "circle")
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(selected ? palette.ink : palette.ink3)
+                .accessibilityHidden(true)
+            Text(verbatim: "#\(row.id)")
+                .font(.siloMono(.body, weight: .medium))
+                .foregroundStyle(palette.ink)
+            if let name = row.label, !name.isEmpty {
+                Text(name)
+                    .foregroundStyle(palette.ink)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            Text(row.trigger.workspaceTitle)
+                .font(.silo(.small))
+                .foregroundStyle(palette.ink2)
+            Spacer(minLength: 8)
+            if let mark {
+                StatusBadge(text: mark, tone: .attention, mono: false)
+            }
+            Text(WorkspaceFormat.day(ns: row.createdAtNs))
+                .font(.silo(.small))
+                .monospacedDigit()
+                .foregroundStyle(palette.ink2)
+        }
+    }
+}
+
+/// A short notice in a lens or a popover: a symbol and one or two lines of text.
+struct WorkspaceNotice: View {
+    enum Tone { case neutral, alert, attention }
+
+    let symbol: String
+    let text: String
+    var tone: Tone = .neutral
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: symbol)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(color)
+                .accessibilityHidden(true)
+            Text(text)
+                .font(.silo(.small))
+                .foregroundStyle(tone == .neutral ? palette.ink2 : color)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var color: Color {
+        switch tone {
+        case .neutral: palette.ink3
+        case .alert: palette.crimsonText
+        case .attention: palette.amberText
+        }
+    }
+}
+
+/// A spinner and what is being read, in the place the answer will take.
+struct WorkspaceLoadingLine: View {
+    let text: String
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        HStack(spacing: 6) {
+            BusySpinner(size: 10, color: palette.ink2)
+            Text(text)
+                .font(.silo(.small))
+                .foregroundStyle(palette.ink2)
+        }
+        .padding(6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// Names and values in two aligned columns.
+struct WorkspaceFactGrid: View {
+    let rows: [(String, String)]
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 12, verticalSpacing: 4) {
+            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                GridRow {
+                    Text(row.0)
+                        .font(.silo(.small))
+                        .foregroundStyle(palette.ink2)
+                    Text(row.1)
+                        .font(.siloMono(.body))
+                        .foregroundStyle(palette.ink)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Words
+
+extension CheckpointTrigger {
+    var workspaceTitle: String {
+        switch self {
+        case .asked: "Asked"
+        case .scheduled: "Scheduled"
+        case .beforeRestore: "Before restore"
+        case .beforeDrop: "Before drop"
+        }
+    }
+}
+
+extension ReceiptFactKind {
+    var workspaceTitle: String {
+        switch self {
+        case .modelCall: "Model"
+        case .toolCall: "Tool"
+        case .fileChange: "File"
+        case .hostReached: "Host"
+        case .gap: "Gap"
+        }
+    }
+}
+
+extension OperationKind {
+    var workspaceBusyTitle: String {
+        switch self {
+        case .setup: "Setting up"
+        case .start: "Starting"
+        case .stop: "Stopping"
+        case .pause: "Pausing"
+        case .resume: "Resuming"
+        case .drop: "Dropping"
+        case .setMode: "Changing network"
+        case .allowHost: "Allowing host"
+        case .revokeHost: "Revoking host"
+        case .attachSecret: "Giving secret"
+        case .detachSecret: "Taking secret back"
+        case .deleteSecret: "Deleting secret"
+        case .createCheckpoint: "Saving checkpoint"
+        case .restoreCheckpoint: "Restoring"
+        case .fork: "Forking"
+        case .openLink: "Opening link"
+        case .openPort: "Opening port"
+        case .closePort: "Closing port"
+        }
+    }
+}
+
+extension ActionSummary.Kind {
+    var workspaceBusyTitle: String {
+        switch self {
+        case .setup: "Setting up"
+        case .start: "Starting"
+        case .stop: "Stopping"
+        case .pause: "Pausing"
+        case .resume: "Resuming"
+        case .drop: "Dropping"
+        case .setMode: "Changing network"
+        case .allowHost: "Allowing host"
+        case .revokeHost: "Revoking host"
+        case .addSecret: "Adding secret"
+        case .attachSecret: "Giving secret"
+        case .detachSecret: "Taking secret back"
+        case .deleteSecret: "Deleting secret"
+        case .createCheckpoint: "Saving checkpoint"
+        case .restoreCheckpoint: "Restoring"
+        case .fork: "Forking"
+        case .approveLink: "Approving link"
+        case .denyLink: "Denying link"
+        case .openPort: "Opening port"
+        case .closePort: "Closing port"
+        }
+    }
+}
