@@ -186,5 +186,9 @@
   {
     "word": "helper",
     "means": "The process, one per computer, that holds the virtual machine and its boundary."
+  },
+  {
+    "word": "line",
+    "means": "One fact or one report, as it is written in the record."
   }
 ]
