@@ -133,18 +133,35 @@ import Testing
         #expect(Set(Self.sampleHistory().map(\.category)) == Set(HistoryCategory.allCases))
     }
 
+    /// The Swift files under `folder` of the repository, in every folder below it.
+    static func swiftFiles(under folder: String) throws -> [URL] {
+        let root = repository.appendingPathComponent(folder)
+        guard let walk = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isRegularFileKey]) else {
+            throw CocoaError(.fileReadNoSuchFile, userInfo: [NSFilePathErrorKey: root.path])
+        }
+        var files: [URL] = []
+        for case let url as URL in walk where url.pathExtension == "swift" {
+            if try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true { files.append(url) }
+        }
+        return files
+    }
+
     /// Every string written in the source of the store and of the app, whether or not a test
     /// above reaches it.
     @Test func noSourceTextOfTheAppUsesABannedWord() throws {
         let banned = try Self.banned()
         var files: [URL] = []
         for folder in ["app/Sources/SiloAppCore", "app/Sources/SiloApp"] {
-            files += try FileManager.default.contentsOfDirectory(
-                at: Self.repository.appendingPathComponent(folder), includingPropertiesForKeys: nil
-            ).filter { $0.pathExtension == "swift" }
+            files += try Self.swiftFiles(under: folder)
         }
         #expect(files.contains { $0.lastPathComponent == "SiloStore.swift" })
         #expect(files.contains { $0.lastPathComponent == "SiloAppMain.swift" })
+        // Files in folders below `SiloApp`, such as `DesignSystem`, are read too.
+        let app = Self.repository.appendingPathComponent("app/Sources/SiloApp").standardizedFileURL.path
+        #expect(files.contains {
+            let folder = $0.deletingLastPathComponent().standardizedFileURL.path
+            return folder.hasPrefix(app + "/")
+        })
         let literal = try NSRegularExpression(pattern: #""(?:[^"\\\n]|\\.)*""#)
         for file in files {
             let source = try String(contentsOf: file, encoding: .utf8)
