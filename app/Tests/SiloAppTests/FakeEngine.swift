@@ -745,8 +745,10 @@ final class FakeEngine: @unchecked Sendable {
     // Reads
     // -----------------------------------------------------------------------------------------
 
-    /// Waits while reads are held. Called with `cond` held.
-    private func slowRead(_ client: FakeClient) {
+    /// Waits while reads are held. Called with `cond` held. A read whose client is closed while
+    /// it waits fails with `handleClosed` and answers nothing, as a call of the library that
+    /// `close()` wakes does.
+    private func slowRead(_ client: FakeClient) throws(SiloError) {
         let ticket = readsReleased
         let deadline = Date().addingTimeInterval(5)
         readsWaiting += 1
@@ -755,6 +757,7 @@ final class FakeEngine: @unchecked Sendable {
             if !cond.wait(until: deadline) { break }
         }
         readsWaiting -= 1
+        if client.closed { throw .failed(.handleClosed, message: "handle_closed") }
     }
 
     /// How many reads are held.
@@ -769,7 +772,7 @@ final class FakeEngine: @unchecked Sendable {
         let answer = try body(self)
         // A slow read answers late with what it read when it was asked.
         // Only a reader's reads are held: the session's own check when it connects is not.
-        if slow && !client.tookSnapshot { slowRead(client) }
+        if slow && !client.tookSnapshot { try slowRead(client) }
         return answer
     }
 

@@ -440,7 +440,11 @@ final class Harness {
         _ = try await computer(h, "a")
         let b = try await computer(h, "b")
         let oldHistory = h.store.projection?.history
-        try await h.eventually("checkpoints read") { h.store.checkpointsByComputer[b] != nil }
+        // The read the store made on its own when `b` appeared has answered, so none is still on
+        // its way to change what is compared below.
+        try await h.eventually("checkpoints read") {
+            h.store.checkpointsByComputer[b]?.value != nil && h.store.checkpointsByComputer[b]?.isLoading == false
+        }
         let readBefore = h.store.checkpointsByComputer[b]
         h.engine.locked { h.engine.holdFollow = true }
         h.engine.rebuild()
@@ -700,8 +704,13 @@ final class Harness {
         h.engine.releaseFollow()
         try await h.converge("new history")
 
-        // The engine is rebuilt while a text export is made: the text is not kept.
-        h.engine.locked { h.engine.holdReads = true }
+        // The engine is rebuilt while a text export is made: the text is not kept. The follower
+        // is held, so the export's connection stays open and the export itself finds the new
+        // history; a follower that saw it first would close the connection under the export.
+        h.engine.locked {
+            h.engine.holdReads = true
+            h.engine.holdFollow = true
+        }
         let store = h.store
         let inline = Task { @MainActor in await store.exportReceipt(2, format: .markdown) }
         try await h.eventually("export held") { h.engine.locked { h.engine.readsWaiting } == 1 }
@@ -709,6 +718,8 @@ final class Harness {
         h.engine.locked { h.engine.holdReads = false }
         h.engine.releaseReads()
         #expect(await inline.value == .failure(.otherHistory))
+        h.engine.releaseFollow()
+        try await h.converge("new history after the export")
         await h.stop()
         #expect(await h.store.exportReceipt(1, format: .markdown) == .failure(.notConnected))
     }
