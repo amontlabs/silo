@@ -30,7 +30,7 @@ struct Palette: Equatable, Sendable {
 
     enum Token: CaseIterable, Sendable {
         case canvas, plane, elevated
-        case hover, activeFill, inactiveActiveFill, thumb
+        case hover, activeFill, inactiveActiveFill, thumb, thumbEdge
         case line, lineStrong, focusRing
         case ink, ink2, ink3
         case amber, amberText, amberWash, onAmber
@@ -54,17 +54,20 @@ struct Palette: Equatable, Sendable {
         // Selection in a window that is not key.
         case .inactiveActiveFill: isDark ? .white.opacity(0.07) : .black.opacity(0.06)
         // The moving part of a sliding control.
-        case .thumb: isDark ? .white.opacity(0.10) : Swatch(hex: 0xFFFFFF)
+        case .thumb: isDark ? .white.opacity(0.14) : Swatch(hex: 0xFFFFFF)
+
+        // The edge of that part, stronger than `lineStrong` so the choice shows on its track.
+        case .thumbEdge: isDark ? .white.opacity(0.30) : .black.opacity(0.30)
 
         // Lines
         case .line: isDark ? .white.opacity(0.10) : .black.opacity(0.10)
         case .lineStrong: isDark ? .white.opacity(0.16) : .black.opacity(0.16)
-        case .focusRing: pick(0xF3F5F8, 0x111318).opacity(0.45)
+        case .focusRing: isDark ? Swatch(hex: 0xF3F5F8, alpha: 0.45) : Swatch(hex: 0x111318, alpha: 0.55)
 
-        // Ink. `ink3` holds 4.5:1 on canvas and elevated only; on a fill or a wash use `ink2`.
+        // Ink. `ink3` holds 4.5:1 on canvas, plane and elevated; on a fill or a wash use `ink2`.
         case .ink: pick(0xF3F5F8, 0x111318)
         case .ink2: pick(0x9AA2B1, 0x525A69)
-        case .ink3: pick(0x7D8595, 0x6B7385)
+        case .ink3: pick(0x7D8595, 0x656D7F)
 
         // Amber: a decision that waits for the owner, a gap, a host seen for the first time.
         case .amber: pick(0xFF9F0A, 0xB45309)
@@ -86,16 +89,17 @@ struct Palette: Equatable, Sendable {
         case .emeraldStrongWash: isDark ? Swatch(hex: 0x10B981, alpha: 0.26) : Swatch(hex: 0x16A34A, alpha: 0.18)
 
         // Indigo: an opinion from an extension, and nothing else. `opinionText` holds 7:1 on
-        // canvas, on plane and on the wash over either. `opinionRail` is a solid edge beside an
-        // opinion and holds 3.5:1. `onOpinion` is for text on a solid `opinion` fill.
+        // canvas, on plane and on the wash over either. `opinionRail` is the indigo diamond rail
+        // beside an opinion and holds 3.5:1. `onOpinion` is for text on a solid `opinion` fill.
         case .opinion: pick(0x8B7CF6, 0x6D28D9)
         case .opinionText: pick(0xB4A9FA, 0x5B21B6)
         case .opinionWash: isDark ? Swatch(hex: 0x8B7CF6, alpha: 0.14) : Swatch(hex: 0x6D28D9, alpha: 0.08)
         case .opinionRail: isDark ? Swatch(hex: 0x8B7CF6, alpha: 0.80) : Swatch(hex: 0x6D28D9, alpha: 0.72)
         case .onOpinion: pick(0x0E1014, 0xFFFFFF)
 
-        // Syntax. Each holds 4.5:1 on canvas and on both diff washes.
-        case .synKw: pick(0xC4B5FD, 0x6D28D9)
+        // Syntax. Each holds 4.5:1 on canvas and on both diff washes. None is indigo: indigo is for
+        // an opinion and nothing else.
+        case .synKw: pick(0xF9A8D4, 0x9D174D)
         case .synStr: pick(0x86EFAC, 0x15603A)
         case .synCmt: pick(0x8B95A7, 0x596273)
         case .synType: pick(0x67E8F9, 0x155E75)
@@ -123,6 +127,7 @@ struct Palette: Equatable, Sendable {
     var activeFill: Color { color(.activeFill) }
     var inactiveActiveFill: Color { color(.inactiveActiveFill) }
     var thumb: Color { color(.thumb) }
+    var thumbEdge: Color { color(.thumbEdge) }
     var line: Color { color(.line) }
     var lineStrong: Color { color(.lineStrong) }
     var focusRing: Color { color(.focusRing) }
@@ -164,6 +169,7 @@ struct Palette: Equatable, Sendable {
     var nsActiveFill: NSColor { nsColor(.activeFill) }
     var nsInactiveActiveFill: NSColor { nsColor(.inactiveActiveFill) }
     var nsThumb: NSColor { nsColor(.thumb) }
+    var nsThumbEdge: NSColor { nsColor(.thumbEdge) }
     var nsLine: NSColor { nsColor(.line) }
     var nsLineStrong: NSColor { nsColor(.lineStrong) }
     var nsFocusRing: NSColor { nsColor(.focusRing) }

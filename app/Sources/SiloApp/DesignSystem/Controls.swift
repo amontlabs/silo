@@ -127,11 +127,11 @@ struct BusySpinner: View {
 /// - `amber`: only for a decision that waits for the owner, like Allow.
 /// - `primary`: an ordinary confirm, like Save, Fork or Export.
 /// - `secondary`: the default, a bordered button on a surface.
-/// - `destructive`: an action that ends or erases something.
+/// - `destructive`: only for an action that cannot be undone: it ends or erases something.
 /// - `ghost`: no fill until hovered. Toolbars and rows.
 ///
-/// While `isBusy` the button shows a spinner and ignores clicks, so an action in flight is seen
-/// at once. The spinner means "sent", never "done": the caller turns `isBusy` off when the
+/// While `isBusy` the button shows a spinner over its own title, which keeps its width, and is
+/// disabled for VoiceOver and the keyboard, so an action in flight is seen at once. The spinner means "sent", never "done": the caller turns `isBusy` off when the
 /// engine's answer arrives, and only then shows the result.
 struct ActionButton: View {
     enum Role: Sendable { case primary, secondary, destructive, ghost, amber }
@@ -149,19 +149,24 @@ struct ActionButton: View {
             guard !isBusy else { return }
             action()
         } label: {
-            HStack(spacing: 6) {
+            ZStack {
+                HStack(spacing: 6) {
+                    if let symbol {
+                        Image(systemName: symbol)
+                            .font(.system(size: size == .compact ? 10 : 11, weight: .medium))
+                            .accessibilityHidden(true)
+                    }
+                    Text(title)
+                }
+                .opacity(isBusy ? 0 : 1)
                 if isBusy {
                     BusySpinner(size: size == .compact ? 10 : 12)
-                } else if let symbol {
-                    Image(systemName: symbol)
-                        .font(.system(size: size == .compact ? 10 : 11, weight: .medium))
-                        .accessibilityHidden(true)
                 }
-                Text(title)
             }
         }
         .buttonStyle(ActionButtonStyle(role: role, compact: size == .compact, iconOnly: false, isBusy: isBusy))
         .focusEffectDisabled()
+        .disabled(isBusy)
         .accessibilityValue(isBusy ? "In progress" : "")
     }
 }
@@ -224,8 +229,8 @@ private struct ActionButtonBody: View {
     @Environment(\.displayScale) private var displayScale
     @Environment(\.palette) private var palette
 
-    private var hovered: Bool { isEnabled && !isBusy && hovering }
-    private var pressed: Bool { isEnabled && !isBusy && configuration.isPressed }
+    private var hovered: Bool { isEnabled && hovering }
+    private var pressed: Bool { isEnabled && configuration.isPressed }
 
     var body: some View {
         let height = Metrics.controlHeight(compact: compact)
@@ -248,7 +253,8 @@ private struct ActionButtonBody: View {
                 FocusRing(visible: isEnabled && isFocused, radius: Metrics.Radius.control)
             }
             .contentShape(shape)
-            .opacity(isEnabled ? 1 : Metrics.disabledOpacity)
+            // A busy button is disabled but not dimmed: it is working, not unavailable.
+            .opacity(isEnabled || isBusy ? 1 : Metrics.disabledOpacity)
             .onHover { hovering = $0 }
             .siloAnimation(Motion.hover, value: hovered)
     }
@@ -315,6 +321,7 @@ struct SlidingControl<Option: Hashable & Identifiable>: View {
     @Namespace private var thumbSpace
     @FocusState private var focused: Bool
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.layoutDirection) private var layoutDirection
     @Environment(\.palette) private var palette
 
     var body: some View {
@@ -341,14 +348,20 @@ struct SlidingControl<Option: Hashable & Identifiable>: View {
         .focusable()
         .focusEffectDisabled()
         .focused($focused)
-        .onKeyPress(.leftArrow) { move(by: -1) }
-        .onKeyPress(.rightArrow) { move(by: 1) }
+        // The arrows follow the screen: in a right-to-left layout the left arrow goes forward.
+        .onKeyPress(.leftArrow) { move(by: layoutDirection == .rightToLeft ? 1 : -1) }
+        .onKeyPress(.rightArrow) { move(by: layoutDirection == .rightToLeft ? -1 : 1) }
         .siloAnimation(Motion.select, value: selection)
         .accessibilityElement(children: .contain)
     }
 
     private func move(by step: Int) -> KeyPress.Result {
-        guard let index = options.firstIndex(of: selection) else { return .ignored }
+        guard !options.isEmpty else { return .ignored }
+        // A selection that is not among the options goes to the end the arrow points at.
+        guard let index = options.firstIndex(of: selection) else {
+            selection = step > 0 ? options[options.startIndex] : options[options.index(before: options.endIndex)]
+            return .handled
+        }
         let next = index + step
         guard options.indices.contains(next) else { return .handled }
         selection = options[next]
@@ -402,7 +415,8 @@ private struct SlidingSegmentBody: View {
                     if active {
                         thumb
                             .fill(palette.thumb)
-                            .overlay(thumb.strokeBorder(palette.lineStrong, lineWidth: 1 / max(displayScale, 1)))
+                            .overlay(thumb.strokeBorder(palette.thumbEdge, lineWidth: 1 / max(displayScale, 1)))
+                            .shadow(color: .black.opacity(palette.isDark ? 0.30 : 0.10), radius: 1, y: 0.5)
                             .matchedGeometryEffect(id: "thumb", in: thumbSpace)
                     } else if hovered || pressed {
                         thumb.fill(pressed ? palette.activeFill : palette.hover)
@@ -447,12 +461,10 @@ struct FieldShell<Content: View>: View {
         .padding(.horizontal, compact ? 7 : 9)
         .frame(height: Metrics.controlHeight(compact: compact))
         .background(shape.fill(palette.elevated))
-        .overlay(
-            shape.strokeBorder(
-                isFocused ? palette.focusRing : palette.lineStrong,
-                lineWidth: isFocused ? Metrics.focusRingWidth : 1 / max(displayScale, 1)
-            )
-        )
+        .overlay(shape.strokeBorder(palette.lineStrong, lineWidth: 1 / max(displayScale, 1)))
+        .overlay {
+            FocusRing(visible: isEnabled && isFocused, radius: Metrics.Radius.control)
+        }
         .contentShape(shape)
         .opacity(isEnabled ? 1 : Metrics.disabledOpacity)
         .siloAnimation(Motion.hover, value: isFocused)
@@ -626,14 +638,9 @@ struct FilterPill: View {
     var isSelected: Bool
     let action: @MainActor () -> Void
 
-    @State private var hovering = false
-    @Environment(\.isEnabled) private var isEnabled
-    @Environment(\.displayScale) private var displayScale
     @Environment(\.palette) private var palette
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous)
-
         Button(action: action) {
             HStack(spacing: 5) {
                 Text(title)
@@ -644,20 +651,57 @@ struct FilterPill: View {
                         .foregroundStyle(palette.ink2)
                 }
             }
+        }
+        .buttonStyle(FilterPillStyle(isSelected: isSelected))
+        .focusEffectDisabled()
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+}
+
+private struct FilterPillStyle: ButtonStyle {
+    let isSelected: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        FilterPillBody(configuration: configuration, isSelected: isSelected)
+    }
+}
+
+private struct FilterPillBody: View {
+    let configuration: ButtonStyleConfiguration
+    let isSelected: Bool
+
+    @State private var hovering = false
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.isFocused) private var isFocused
+    @Environment(\.displayScale) private var displayScale
+    @Environment(\.palette) private var palette
+
+    private var hovered: Bool { isEnabled && hovering }
+    private var pressed: Bool { isEnabled && configuration.isPressed }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous)
+
+        configuration.label
             .font(.silo(.small, weight: .medium))
-            .foregroundStyle(isSelected || hovering ? palette.ink : palette.ink2)
+            .foregroundStyle(isSelected || hovered ? palette.ink : palette.ink2)
             .lineLimit(1)
             .fixedSize()
             .padding(.horizontal, 8)
             .frame(height: Metrics.compactHeight)
-            .background(shape.fill(isSelected ? palette.activeFill : (hovering ? palette.hover : .clear)))
+            .background(shape.fill(fill))
             .overlay(shape.strokeBorder(isSelected ? palette.lineStrong : palette.line, lineWidth: 1 / max(displayScale, 1)))
+            .overlay {
+                FocusRing(visible: isEnabled && isFocused, radius: Metrics.Radius.control)
+            }
             .contentShape(shape)
-        }
-        .buttonStyle(.plain)
-        .opacity(isEnabled ? 1 : Metrics.disabledOpacity)
-        .onHover { hovering = $0 }
-        .siloAnimation(Motion.hover, value: hovering)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
+            .opacity(isEnabled ? 1 : Metrics.disabledOpacity)
+            .onHover { hovering = $0 }
+            .siloAnimation(Motion.hover, value: hovered)
+    }
+
+    private var fill: Color {
+        if pressed || isSelected { return palette.activeFill }
+        return hovered ? palette.hover : .clear
     }
 }

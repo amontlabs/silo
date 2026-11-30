@@ -17,53 +17,80 @@ import SwiftUI
 final class SecretInputHandle {
     /// True while nothing is typed.
     private(set) var isEmpty = true
-    /// The number of characters typed.
+    /// The number of characters typed, counted in UTF-16 units as AppKit counts them.
     private(set) var characterCount = 0
-    /// Called when the person presses Return in the field.
+    /// Called when the person presses Return in the field. While it is `nil`, Return is left to
+    /// the window, so a panel's default button can take it.
     @ObservationIgnored var onSubmit: (@MainActor () -> Void)?
 
     @ObservationIgnored private weak var field: SecretTextField?
 
-    /// Ties the handle to the field it reads. A field it was tied to before is emptied.
+    /// Ties the handle to the field it reads. A different field it was tied to before is
+    /// emptied and let go.
     func attach(_ newField: SecretTextField) {
-        if let old = field, old !== newField {
+        guard field !== newField else { return }
+        if let old = field {
             wipe(old)
-            reset()
         }
         field = newField
+        reset()
     }
 
-    /// Empties `leaving` and lets go of it, if it is the field the handle reads.
+    /// Empties `leaving`, whatever handle it was tied to. The handle's counts reset only if
+    /// `leaving` is the field it reads: a field that is on its way out must never reset what a
+    /// field that replaced it has typed.
     func detach(_ leaving: SecretTextField) {
         wipe(leaving)
         if field === leaving {
             field = nil
+            reset()
         }
-        reset()
+    }
+
+    /// Puts the cursor in the field.
+    func focus() {
+        guard let field, field.isEnabled else { return }
+        field.window?.makeFirstResponder(field)
     }
 
     /// Reads the typed text into new `SecretBytes` as UTF-8, empties the field at once, and
-    /// returns the bytes. `nil` when nothing is typed.
+    /// returns the bytes. `nil` when nothing is typed, or when the text could not be copied
+    /// whole: bytes that were not filled in are wiped and never handed on.
     func takeSecretBytesAndClear() -> SecretBytes? {
         guard let field else { return nil }
-        var typed = field.stringValue
-        let count = typed.utf8.count
-        guard count > 0 else {
-            clear()
+        defer { clear() }
+
+        // While the field is being edited its text is in the field editor, and `stringValue`
+        // would copy it into a Swift `String`; the editor's own storage is read in place.
+        let editor = field.currentEditor() as? NSTextView
+        let text: NSString = editor?.textStorage?.mutableString ?? (field.stringValue as NSString)
+        let length = text.length
+        let count = text.lengthOfBytes(using: String.Encoding.utf8.rawValue)
+        guard length > 0, count > 0 else { return nil }
+
+        let bytes = SecretBytes(count: count)
+        let copied = bytes.withMutableBytes { destination -> Bool in
+            guard destination.count == count, let base = destination.baseAddress else { return false }
+            var used = 0
+            let done = text.getBytes(
+                base,
+                maxLength: count,
+                usedLength: &used,
+                encoding: String.Encoding.utf8.rawValue,
+                options: [],
+                range: NSRange(location: 0, length: length),
+                remaining: nil
+            )
+            return done && used == count
+        }
+        guard copied else {
+            bytes.wipe()
             return nil
         }
-        let bytes = SecretBytes(count: count)
-        bytes.withMutableBytes { destination in
-            typed.withUTF8 { source in
-                guard source.count <= destination.count else { return }
-                destination.copyMemory(from: UnsafeRawBufferPointer(source))
-            }
-        }
-        clear()
         return bytes
     }
 
-    /// Empties the field, its field editor and the undo stack.
+    /// Empties the field, its field editor and its undo actions.
     func clear() {
         if let field {
             wipe(field)
@@ -77,7 +104,8 @@ final class SecretInputHandle {
             reset()
             return
         }
-        let count = field.stringValue.count
+        let count = (field.currentEditor() as? NSTextView)?.textStorage?.length
+            ?? (field.stringValue as NSString).length
         characterCount = count
         isEmpty = count == 0
     }
@@ -91,13 +119,19 @@ final class SecretInputHandle {
         characterCount = 0
     }
 
+    /// The field editor goes first: setting `stringValue` ends the editing, and the editor is
+    /// gone by then. Only the actions that touch the editor's own text are dropped from the undo
+    /// stack, since the window's stack holds work that has nothing to do with a secret.
     private func wipe(_ target: SecretTextField) {
-        target.stringValue = ""
-        if let editor = target.currentEditor() {
+        if let editor = target.currentEditor() as? NSTextView {
+            if let storage = editor.textStorage {
+                editor.undoManager?.removeAllActions(withTarget: storage)
+                storage.setAttributedString(NSAttributedString())
+            }
+            editor.undoManager?.removeAllActions(withTarget: editor)
             editor.string = ""
         }
-        target.undoManager?.removeAllActions()
-        target.window?.undoManager?.removeAllActions()
+        target.stringValue = ""
     }
 }
 
@@ -144,7 +178,6 @@ final class SecretTextField: NSSecureTextField {
         editor.isContinuousSpellCheckingEnabled = false
         editor.isGrammarCheckingEnabled = false
         editor.insertionPointColor = insertionPointColor
-        undoManager?.removeAllActions()
     }
 }
 
@@ -181,7 +214,12 @@ private struct SecretFieldRepresentable: NSViewRepresentable {
     }
 
     func updateNSView(_ field: SecretTextField, context: Context) {
-        context.coordinator.handle = handle
+        // A new handle takes the field over only after the old one has emptied it, so what was
+        // typed for the old handle can never be read through the new one.
+        if context.coordinator.handle !== handle {
+            context.coordinator.handle.detach(field)
+            context.coordinator.handle = handle
+        }
         handle.attach(field)
         style(field, context: context)
     }
@@ -198,6 +236,8 @@ private struct SecretFieldRepresentable: NSViewRepresentable {
         field.font = font
         field.textColor = palette.nsInk
         field.insertionPointColor = palette.nsInk
+        // The field editor outlives a change of color scheme, so its caret is set here too.
+        (field.currentEditor() as? NSTextView)?.insertionPointColor = palette.nsInk
         field.placeholderAttributedString = NSAttributedString(
             string: placeholder,
             attributes: [.foregroundColor: palette.nsInk3, .font: font]
@@ -228,7 +268,9 @@ private struct SecretFieldRepresentable: NSViewRepresentable {
         }
 
         func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
-            guard commandSelector == #selector(NSResponder.insertNewline(_:)) else { return false }
+            guard commandSelector == #selector(NSResponder.insertNewline(_:)), handle.onSubmit != nil else {
+                return false
+            }
             handle.submit()
             return true
         }
@@ -245,6 +287,7 @@ struct SecureSecretField: View {
     var focusOnAppear: Bool = false
 
     @State private var focused = false
+    @Environment(\.isEnabled) private var isEnabled
     @Environment(\.palette) private var palette
 
     var body: some View {
@@ -259,6 +302,10 @@ struct SecureSecretField: View {
             )
             .frame(maxWidth: .infinity)
         }
-        .onDisappear { handle.clear() }
+        .onTapGesture { handle.focus() }
+        // AppKit drops the first responder of a field that is disabled without saying so.
+        .onChange(of: isEnabled) { _, enabled in
+            if !enabled { focused = false }
+        }
     }
 }

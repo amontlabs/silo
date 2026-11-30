@@ -110,23 +110,25 @@ extension NetworkMode {
     var symbol: String {
         switch self {
         case .open: "globe"
-        case .limited: "shield.lefthalf.filled"
-        case .closed: "lock.fill"
+        case .limited: "shield"
+        case .closed: "wifi.slash"
         }
     }
 
-    /// What the mode lets the computer reach, for the tooltip and for VoiceOver.
+    /// What the mode lets the computer reach, in six words or fewer: the tooltip. Even an open
+    /// computer never reaches the local network or the Mac.
     var summary: String {
         switch self {
-        case .open: "Network open: the computer can reach any host"
-        case .limited: "Network limited: the computer can reach only the hosts you allowed"
-        case .closed: "Network closed: the computer can reach nothing outside"
+        case .open: "Public internet; no LAN or Mac"
+        case .limited: "Only listed hosts; no LAN"
+        case .closed: "No network access"
         }
     }
 }
 
-/// The network mode of a computer: an icon and its name, in a small bordered badge. The mode is
-/// told by symbol and word, never by color alone. Open is amber, since it grants the most.
+/// The network mode of a computer: a symbol and its name in a small bordered badge. The mode is
+/// told by symbol and word, never by color. The badge is neutral on purpose: amber is for what
+/// waits for the owner, for a gap and for a host seen for the first time.
 struct NetworkModeBadge: View {
     let mode: NetworkMode
     var compact: Bool = false
@@ -145,32 +147,17 @@ struct NetworkModeBadge: View {
             Text(mode.title)
                 .font(.silo(compact ? .caption : .small, weight: .medium))
         }
-        .foregroundStyle(foreground)
+        .foregroundStyle(palette.ink)
         .lineLimit(1)
         .fixedSize()
         .padding(.horizontal, 5)
         .frame(minHeight: compact ? 16 : 18)
-        .background(shape.fill(fill))
-        .overlay(shape.strokeBorder(stroke, lineWidth: 1 / max(displayScale, 1)))
+        .background(shape.fill(palette.hover))
+        .overlay(shape.strokeBorder(palette.line, lineWidth: 1 / max(displayScale, 1)))
         .help(mode.summary)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(mode.summary)
-    }
-
-    private var foreground: Color {
-        switch mode {
-        case .open: palette.amberText
-        case .limited: palette.ink
-        case .closed: palette.ink2
-        }
-    }
-
-    private var fill: Color {
-        mode == .open ? palette.amberWash : palette.hover
-    }
-
-    private var stroke: Color {
-        mode == .open ? .clear : palette.line
+        .accessibilityLabel("Network \(mode.title.lowercased())")
+        .accessibilityValue(mode.summary)
     }
 }
 
@@ -189,15 +176,16 @@ enum EngineConnection: Sendable, CaseIterable {
     }
 }
 
-/// A 6pt dot for the engine's connection: filled emerald when connected, a pulsing ring while
-/// connecting, a hollow crimson ring when the connection is lost.
+/// A small mark for the engine's connection, told by shape as well as color: a filled dot is
+/// connected, a dashed ring is connecting (it turns, and stands still under Reduce Motion), and a
+/// ring with a slash is disconnected. Every phase keeps the same colors, so contrast never dips.
 struct ConnectionDot: View {
     let connection: EngineConnection
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.palette) private var palette
 
-    private let side: CGFloat = 6
+    private let side: CGFloat = 8
 
     var body: some View {
         Group {
@@ -206,13 +194,20 @@ struct ConnectionDot: View {
                 Circle().fill(palette.emerald)
             case .connecting:
                 TimelineView(.animation(paused: reduceMotion)) { timeline in
-                    let phase = timeline.date.timeIntervalSinceReferenceDate / 1.4 * 2 * .pi
+                    let turn = reduceMotion ? 0 : timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 2) / 2
                     Circle()
-                        .strokeBorder(palette.ink2, lineWidth: 1.5)
-                        .opacity(reduceMotion ? 1 : 0.5 + 0.5 * (0.5 + 0.5 * sin(phase)))
+                        .strokeBorder(palette.ink2, style: StrokeStyle(lineWidth: 1.5, dash: [2, 1.6]))
+                        .rotationEffect(.degrees(turn * 360))
                 }
             case .disconnected:
-                Circle().strokeBorder(palette.crimson, lineWidth: 1.5)
+                ZStack {
+                    Circle().strokeBorder(palette.crimson, lineWidth: 1.5)
+                    Capsule()
+                        .fill(palette.crimson)
+                        .frame(width: 1.5, height: side + 2)
+                        .rotationEffect(.degrees(45))
+                }
+                .clipShape(Circle().inset(by: -1))
             }
         }
         .frame(width: side, height: side)

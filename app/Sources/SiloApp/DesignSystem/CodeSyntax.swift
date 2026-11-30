@@ -12,6 +12,11 @@ enum CodeLanguage: Sendable {
 
     static func infer(fromPath path: String) -> CodeLanguage {
         let name = (path as NSString).lastPathComponent.lowercased()
+        // `.env` has no extension to the system, and `.env.local` and `prod.env` end in a word
+        // that is not a type.
+        if name == ".env" || name.hasPrefix(".env.") {
+            return .config
+        }
         switch (name as NSString).pathExtension {
         case "ts", "tsx", "js", "jsx", "mjs", "cjs": return .typescript
         case "zig": return .zig
@@ -110,13 +115,19 @@ enum CodeSyntax {
 
     /// The line cut into runs of one kind, and again at the edges of the changed part.
     static func segments(_ code: String, language: CodeLanguage, emphasis: Range<Int>? = nil) -> [Segment] {
+        let all = tokens(code, language: language)
+        // With no changed part there is nothing to cut: a huge line, which is one token, is
+        // returned as it is, without being walked.
+        guard let emphasis, !emphasis.isEmpty else {
+            return all.map { Segment(text: $0.text, kind: $0.kind, emphasized: false) }
+        }
         var out: [Segment] = []
         var offset = 0
-        for token in tokens(code, language: language) {
+        for token in all {
             let characters = Array(token.text)
             let span = offset..<(offset + characters.count)
             offset = span.upperBound
-            guard let emphasis, emphasis.overlaps(span) else {
+            guard emphasis.overlaps(span) else {
                 out.append(Segment(text: token.text, kind: token.kind, emphasized: false))
                 continue
             }
@@ -175,8 +186,10 @@ enum CodeSyntax {
 
             if quotes.contains(char) {
                 var end = index + 1
+                // Inside single quotes a command takes every character as it is, a backslash too.
+                let literal = language == .command && char == "'"
                 while end < chars.count, chars[end] != char {
-                    end += chars[end] == "\\" ? 2 : 1
+                    end += chars[end] == "\\" && !literal ? 2 : 1
                 }
                 end = min(end + 1, chars.count)
                 emit(index..<end, language == .json && isFollowedByColon(chars, from: end) ? .function : .string)
