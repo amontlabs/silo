@@ -3,5 +3,6 @@
   "answer": "The plan tool keeps its internal states (open, answered, taken, ready, building, built, replaced, dropped). On the public Workshop, features show as Built, Building, their release target (such as v0.1), or Planned; guarantees show as Validated (linked to their check file) or Not yet; and decisions show as Decided or Open.",
   "replaces": [
     "one-set-of-state-words"
-  ]
+  ],
+  "verdict": "take"
 }
