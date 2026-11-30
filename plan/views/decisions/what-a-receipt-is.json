@@ -1,6 +1,6 @@
 {
   "asks": "What is a receipt?",
-  "answer": "A receipt is the core, unopinionated account of what happened between any two checkpoints of a computer, or between an ancestor checkpoint on a base computer and a checkpoint on a fork derived from it. Silo builds it from the append-only record and checkpoint diffs, never from the agent, keeping facts apart from unverified reports and model traffic. In the app, a receipt is not a separate destination: selecting a span between checkpoints scopes Record, Diff, Network and Traffic to that receipt, with copy and export. An extension adds audits on top of a receipt, including comparing what an agent claimed against what Silo saw. What the record lacks for that span shows as missing and is never filled in.",
+  "answer": "A receipt is the core, unopinionated account of what happened between any two checkpoints of a computer, or between an ancestor checkpoint on a base computer and a checkpoint on a fork derived from it. Silo builds it from the append-only record and checkpoint diffs, never from the agent, keeping facts apart from unverified reports and model traffic. In the app, a receipt is not a separate destination: selecting a span between checkpoints scopes Record, Diff, Network and Traffic to that receipt, with copy and export. Extensions can build on a receipt — for example, attaching audits that compare what an agent claimed against what Silo saw. What the record lacks for that span shows as missing and is never filled in.",
   "sets": [
     {
       "in": "words",

@@ -55,3 +55,11 @@ lines caught or flagged 13. A model reading the summary beside the receipt caugh
 49, and said mismatch on none of 16 true claims. How the summary is checked is now its own entry,
 `agent-summary-checked`. Showing the summary beside the receipt is what makes that check worth
 doing: without the words there is nothing to check.
+
+## polarzero's words, 30 November 2026
+
+polarzero dropped this decision: a receipt spans arbitrary checkpoints `#A → #B` and may cover zero,
+one or several agents, conversations or mid-turn states, so core has no honest way to select a
+single "agent summary" to place beside a receipt. All actual assistant messages stay recorded in
+model traffic (`Traffic`), and extensions (such as an Audit extension) can read those conversations
+to extract and check claims.

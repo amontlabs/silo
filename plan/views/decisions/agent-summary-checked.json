@@ -2,7 +2,7 @@
   "asks": "How are receipts audited, including holding an agent's claims against the record?",
   "answer": "A shipped Audit extension extends any receipt (or live window) with an Audit lens and runs promptable, multi-aspect audits in a computer of its own, using only read and opinion tools over Silo's differentiated log of facts, unverified reports, diffs, network data and model transcript. Shipped audit aspects cover comparing what an agent claimed against the record (using two readings — inline and summary-blind claim list — plus checker-speech detection, keeping the more severe verdict), checking intent and subagent prompt drift against user wire turns without reading untrusted tool results, flagging silent unmentioned edits alongside sealed-reasoning spikes, and reviewing boundary/persistence risks; the user can also prompt a custom audit directly on any span. Every finding is shown strictly as an extension opinion citing verified lines of the core record, and core receipts remain complete and unopinionated when the extension is off.",
   "needs": [
-    "agent-summary-beside-receipt",
+    "what-a-receipt-is",
     "extension-gives-an-opinion"
   ]
 }

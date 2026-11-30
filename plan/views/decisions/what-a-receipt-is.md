@@ -8,14 +8,14 @@ until `try-bun` #46. You want to inspect what actually happened between `main` #
 
 The options:
 
-- Core checkpoint-span account made from the record and diffs, extended by audit extensions
-  (recommended). Silo's core computes the receipt deterministically for any `(from, to)` checkpoint
-  pair on a computer, or from an ancestor checkpoint on a base computer to a checkpoint on a fork in
-  its lineage. It holds facts (diffs, model traffic, hosts, dropped packets, gaps) kept strictly
-  apart from unverified inside reports and the agent's reply, and in the app it scopes `Record`,
-  `Diff`, `Network` and `Traffic` to that span with copy and export. Opinionated audits (such as
-  checking agent claims against the record or auditing subagent prompt drift) live in an extension
-  that adds an `Audit` lens on top of the receipt.
+- Core checkpoint-span account made from the record and diffs, open to extensions (recommended).
+  Silo's core computes the receipt deterministically for any `(from, to)` checkpoint pair on a
+  computer, or from an ancestor checkpoint on a base computer to a checkpoint on a fork in its
+  lineage. It holds facts (diffs, model traffic, hosts, dropped packets, gaps) kept strictly apart
+  from unverified inside reports, and in the app it scopes `Record`, `Diff`,
+  `Network` and `Traffic` to that span with copy and export. Extensions can build on a receipt —
+  for example, an Audit extension adding an `Audit` lens that checks agent claims against the record
+  or inspects subagent prompt drift.
 - A separate run-centric summary written or judged inside core. Forces core to guess where a single
   "initial request" started across multi-turn or forked histories and mixes extension opinions into
   core facts.
