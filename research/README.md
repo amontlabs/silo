@@ -9,7 +9,7 @@ Read a report only when a note of the plan cites it. Three things to know before
 
 - **Every number up to 26 November is a Linux prototype result.** No report of those days ran on
   a Mac, and none ran on a real model's API key unless it says so. The Mac kit (`mac-test-kit/`)
-  is how a Mac checks them. `2026-11-29-jbd2-benchmark` ran on polarzero's Mac.
+  is how a Mac checks them. The 29–30 November studies ran on polarzero's Mac.
 - **Reports written the same day sometimes disagree.** The plan says which reading holds: each
   entry's answer, and its notes under "Settled in the consolidation". A report is never the
   authority over the plan.
@@ -105,5 +105,9 @@ Read a report only when a note of the plan cites it. Three things to know before
 | [`2026-11-25-write-log/`](2026-11-25-write-log/) | #391 (integrated) | The write log: libkrun's hook, Silo's side of it, and the checkpoint reader |
 | [`2026-11-26-headline-numbers/`](2026-11-26-headline-numbers/) | #439 | The recap's headline numbers, re-run (26 November 2026) |
 | [`2026-11-29-jbd2-benchmark/`](2026-11-29-jbd2-benchmark/) | | The live jbd2 tap against compare-only marks, measured on polarzero's Mac (29 November 2026) |
+| [`2026-11-30-apfs-checkpoints-durability/`](2026-11-30-apfs-checkpoints-durability/) | | APFS checkpoints (`clonefile` vs write-hook `delta`), guest TRIM/discard, M4 Max WAL `F_FULLFSYNC` durability, and helper survival across engine kills (30 November 2026) |
 | [`2026-11-30-kido-reference/`](2026-11-30-kido-reference/) | | Reference notes from kido: KidoDarwin limits, VZ Linux live forks and ARM64 KVM post-fork checks (30 November 2026) |
+| [`2026-11-30-libkrun-mac-benchmark/`](2026-11-30-libkrun-mac-benchmark/) | | libkrun 2.0 on M4 Max: Zig C-FFI helper, idle memory return vs Apple Virtualization.framework, disk vs APFS, dirty cold forks (30 November 2026) |
+| [`2026-11-30-network-stack-mac-benchmark/`](2026-11-30-network-stack-mac-benchmark/) | | Network stack showdown and hostile seal on M4 Max: patched gvproxy (unixgram/unixstream/handoff/MTU), dead-end vsock proxy, TIME_WAIT, restart recovery (30 November 2026) |
+| [`2026-11-30-silo-kernel-benchmark/`](2026-11-30-silo-kernel-benchmark/) | | Silo's locked-down Linux 6.12.119 arm64 kernel (no initrd) and built-in shared-memory report ring on M4 Max (30 November 2026) |
 | [`mac-test-kit/`](mac-test-kit/) | #359 | Silo's Mac test kit |
