@@ -71,6 +71,15 @@ struct ComputerWorkspaceView: View {
             guard store.connectionState.isLive else { return }
             // Hosts are read by the Network lens, which shows them.
             await store.loadCheckpoints(computer: computerId)
+            // A fork's base checkpoint bounds its first receipt. Which computer holds it is
+            // known only from the checkpoints read, so the others are read until one does.
+            guard let row = store.projection?.computer(computerId), row.parentCheckpoint != nil,
+                  store.parentComputerId(for: row) == nil
+            else { return }
+            for other in store.projection?.computers ?? [] where other.id != computerId && store.checkpointsByComputer[other.id]?.value == nil {
+                await store.loadCheckpoints(computer: other.id)
+                if store.parentComputerId(for: row) != nil { break }
+            }
         }
     }
 
@@ -171,6 +180,7 @@ private struct WorkspaceBar: View {
             // The spine gives way first when the bar is narrow, and draws only inside its frame.
             CheckpointSpineView(store: store, computer: computer, scope: scope)
                 .frame(minWidth: 0, maxWidth: .infinity)
+                .clipped()
 
             HStack(spacing: 4) {
                 WorkspaceBusyPill(store: store, computer: computer)
@@ -532,7 +542,9 @@ private struct ForkSheet: View {
               WorkspaceScoping.sortedCheckpoints(store: store, computer: computer.id).contains(where: { $0.id == checkpoint })
         else { return }
         refusal = nil
-        WorkspaceSending.run(.fork(computer: computer.id, checkpoint: checkpoint, name: trimmedName), store: store, state: $sending)
+        WorkspaceSending.run(.fork(computer: computer.id, checkpoint: checkpoint, name: trimmedName), store: store, state: $sending) {
+            WorkspaceScoping.forkShown(store: store, name: trimmedName, checkpoint: checkpoint)
+        }
     }
 }
 
@@ -979,7 +991,9 @@ private struct ReceiptForkPopover: View {
     private func fork() {
         guard !trimmed.isEmpty, !sending.isBusy(store) else { return }
         refusal = nil
-        WorkspaceSending.run(.fork(computer: computer.id, checkpoint: checkpoint, name: trimmed), store: store, state: $sending)
+        WorkspaceSending.run(.fork(computer: computer.id, checkpoint: checkpoint, name: trimmed), store: store, state: $sending) {
+            WorkspaceScoping.forkShown(store: store, name: trimmed, checkpoint: checkpoint)
+        }
     }
 }
 
@@ -1018,7 +1032,9 @@ private struct RestorePopover: View {
                     .keyboardShortcut(.cancelAction)
                 ActionButton(title: "Restore", role: .primary, size: .compact, isBusy: sending.isBusy(store)) {
                     refusal = nil
-                    WorkspaceSending.run(.restoreCheckpoint(computer: computer.id, checkpoint: checkpoint), store: store, state: $sending)
+                    WorkspaceSending.run(.restoreCheckpoint(computer: computer.id, checkpoint: checkpoint), store: store, state: $sending) {
+                        store.projection?.computer(computer.id)?.lastCheckpoint == checkpoint
+                    }
                 }
             }
             .padding(6)
@@ -1176,7 +1192,9 @@ enum WorkspaceScoping {
         return .seq(after: index > 0 ? marks[index - 1].seq : nil, through: marks[index].seq)
     }
 
-    static func span(store: SiloStore, computer: UInt64, scope: ComputerScope) -> WorkspaceSpan {
+    /// `receiptShown`: the receipt strip is on screen and reads the receipt of `scope`. The Diff
+    /// lens in Live bounds its two checkpoints the same way without one.
+    static func span(store: SiloStore, computer: UInt64, scope: ComputerScope, receiptShown: Bool = true) -> WorkspaceSpan {
         let state = store.recordsByComputer[computer]
         let window = window(store: store, computer: computer, scope: scope)
         let all = state?.value?.lines ?? []
@@ -1201,7 +1219,8 @@ enum WorkspaceScoping {
             if let row, let parent = store.parentComputerId(for: row) { boundsComputers.append(parent) }
             if !window.isResolved {
                 problem = boundsProblem(
-                    store: store, key: receiptKey, span: receiptSpan, computer: row, computers: boundsComputers, record: state)
+                    store: store, key: receiptKey, span: receiptSpan, computer: row, computers: boundsComputers, record: state,
+                    receiptShown: receiptShown)
             }
         }
         return WorkspaceSpan(
@@ -1213,14 +1232,14 @@ enum WorkspaceScoping {
     /// still being read: the receipt, the record, or the checkpoints of its computers.
     private static func boundsProblem(
         store: SiloStore, key: ReceiptKey, span: ReceiptSpan, computer: ComputerRow?, computers: [UInt64],
-        record: LoadState<RecordLog>?
+        record: LoadState<RecordLog>?, receiptShown: Bool
     ) -> String? {
         guard store.connectionState.isLive else { return store.connectionState.userMessage }
         let receipt = store.receiptDetailCache[key]
         if let error = receipt?.error { return receiptErrorText(error, span: span, computer: computer) }
         if let reason = receipt?.unsupportedReason { return reason }
-        // Not asked yet counts as being read: the strip asks for it as soon as it shows.
-        let reading = receipt == nil || receipt?.isLoading == true || record?.isLoading == true
+        // Not asked yet counts as being read only when the strip is there to ask for it.
+        let reading = (receipt == nil && receiptShown) || receipt?.isLoading == true || record?.isLoading == true
             || computers.contains { store.checkpointsByComputer[$0]?.isLoading == true }
         if reading { return nil }
         return "The bounds of this receipt are not known: Silo has not read the checkpoints it names."
@@ -1349,6 +1368,11 @@ struct WorkspaceSending: Equatable {
     /// The newest notice of the store when the action was sent: a notice after it may be the
     /// engine's refusal of this action.
     var noticesBefore: UInt64 = 0
+    /// The state the action is for was already shown when it was sent: showing it after says
+    /// nothing of the action.
+    var wasReached = false
+    /// Why the action was not sent at all.
+    var unsent: String?
 
     @MainActor
     func isBusy(_ store: SiloStore) -> Bool {
@@ -1363,13 +1387,19 @@ struct WorkspaceSending: Equatable {
         store.toasts.items.last { $0.id > noticesBefore && ($0.kind == .error || $0.kind == .warning) }?.message
     }
 
+    /// Sends `action`. `reached` is the same check the form's `onWorkspaceSendEnd` makes.
     @MainActor
-    static func run(_ action: UserAction, store: SiloStore, state: Binding<WorkspaceSending>) {
+    static func run(
+        _ action: UserAction, store: SiloStore, state: Binding<WorkspaceSending>, reached: @MainActor () -> Bool = { false }
+    ) {
         let before = store.toasts.items.map(\.id).max() ?? 0
-        state.wrappedValue = WorkspaceSending(isSending: true, id: nil, noticesBefore: before)
+        let wasReached = reached()
+        state.wrappedValue = WorkspaceSending(isSending: true, id: nil, noticesBefore: before, wasReached: wasReached)
         Task { @MainActor in
             let id = await store.perform(action)
-            state.wrappedValue = WorkspaceSending(isSending: false, id: id, noticesBefore: before)
+            state.wrappedValue = WorkspaceSending(
+                isSending: false, id: id, noticesBefore: before, wasReached: wasReached,
+                unsent: id == nil ? UserText.notConnectedForAction : nil)
         }
     }
 }
@@ -1392,10 +1422,17 @@ extension View {
         ended: @escaping @MainActor (WorkspaceSendResult) -> Void
     ) -> some View {
         onChange(of: state.wrappedValue.isBusy(store)) { _, busy in
-            guard !busy, state.wrappedValue.id != nil else { return }
+            guard !busy else { return }
+            if let unsent = state.wrappedValue.unsent {
+                state.wrappedValue.unsent = nil
+                ended(WorkspaceSendResult(succeeded: false, refusal: unsent))
+                return
+            }
+            guard state.wrappedValue.id != nil else { return }
             let notice = state.wrappedValue.notice(store)
+            let wasReached = state.wrappedValue.wasReached
             state.wrappedValue.id = nil
-            let succeeded = reached() || notice == nil
+            let succeeded = (!wasReached && reached()) || notice == nil
             ended(WorkspaceSendResult(succeeded: succeeded, refusal: succeeded ? nil : notice))
         }
     }

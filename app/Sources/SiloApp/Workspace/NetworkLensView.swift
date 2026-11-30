@@ -228,7 +228,11 @@ private struct AllowedHostsSection: View {
         guard !trimmed.isEmpty, !sending.isBusy(store) else { return }
         refusal = nil
         sentHost = trimmed
-        WorkspaceSending.run(.allowHost(computer: computer.id, host: trimmed), store: store, state: $sending)
+        let host = trimmed
+        WorkspaceSending.run(.allowHost(computer: computer.id, host: host), store: store, state: $sending) {
+            (store.hostsByComputer[computer.id]?.value?.allowed ?? []).contains(host)
+                || (store.projection?.computer(computer.id)?.hosts ?? []).contains(host)
+        }
     }
 }
 
@@ -462,7 +466,9 @@ private struct PortsSection: View {
         guard let port, !sending.isBusy(store) else { return }
         refusal = nil
         sentPort = port
-        WorkspaceSending.run(.openPort(computer: computer.id, guestPort: port, kind: kind.kind), store: store, state: $sending)
+        WorkspaceSending.run(.openPort(computer: computer.id, guestPort: port, kind: kind.kind), store: store, state: $sending) {
+            (store.projection?.ports ?? []).contains { $0.computer == computer.id && $0.guestPort == port }
+        }
     }
 }
 

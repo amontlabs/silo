@@ -85,7 +85,7 @@ struct DiffPaneView: View {
             guard let pair else { return facts }
             factScope = .receipt(ReceiptSpan(from: pair.from, to: pair.to))
         }
-        let span = WorkspaceScoping.span(store: store, computer: computerId, scope: factScope)
+        let span = WorkspaceScoping.span(store: store, computer: computerId, scope: factScope, receiptShown: !scope.isLive)
         facts.span = span
         facts.lines = span.lines.filter { $0.kind == .fileChange }.map(PresentedRecordLine.init)
         return facts
@@ -209,7 +209,9 @@ struct DiffPaneView: View {
                 WorkspaceNotice(
                     symbol: "square.and.arrow.up",
                     text: leftOut > 0
-                        ? "The receipt holds \(leftOut) more facts than shown here. Export it to read all."
+                        ? (leftOut == 1
+                            ? "The receipt holds 1 more fact than shown here. Export it to read all."
+                            : "The receipt holds \(leftOut) more facts than shown here. Export it to read all.")
                         : "The receipt holds more facts than shown. Export it to read all.")
                     .padding(.horizontal, WorkspaceMetrics.gutter)
             }

@@ -34,7 +34,9 @@ struct CheckpointSpineView: View {
                 track(checkpoints, minWidth: 96)
                 pickerButton(checkpoints)
                 SpineReadout(hovered: hovered, scope: scope, liveSince: checkpoints.last?.id, computer: computer, store: store)
-                    .frame(minWidth: 140, maxWidth: 220, alignment: .leading)
+                    // Its ideal width is fixed, so what it says on hover never changes which
+                    // arrangement fits.
+                    .frame(minWidth: 140, idealWidth: 140, maxWidth: 220, alignment: .leading)
                 Spacer(minLength: 0)
                 createButton
                 liveButton
@@ -53,6 +55,10 @@ struct CheckpointSpineView: View {
             }
         }
         .clipped()
+        // On the container, so `+N` opens the picker in every arrangement.
+        .popover(isPresented: $showsPicker, arrowEdge: .bottom) {
+            SpinePicker(store: store, computer: computer, checkpoints: checkpoints) { showsPicker = false }
+        }
         .onChange(of: scope) {
             if anchor?.scope != scope { anchor = nil }
         }
@@ -89,9 +95,6 @@ struct CheckpointSpineView: View {
     private func pickerButton(_ checkpoints: [CheckpointRow]) -> some View {
         IconButton(symbol: "arrow.left.and.right", title: "Pick a receipt", compact: true, isOn: showsPicker) {
             showsPicker.toggle()
-        }
-        .popover(isPresented: $showsPicker, arrowEdge: .bottom) {
-            SpinePicker(store: store, computer: computer, checkpoints: checkpoints) { showsPicker = false }
         }
     }
 
