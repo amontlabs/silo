@@ -1,0 +1,5 @@
+net.local.dgram.maxdgram: 2048; net.local.dgram.recvspace: 4096; kern.ipc.maxsockbuf: 8388608
+defaults: SO_SNDBUF=2048 SO_RCVBUF=4096 largest datagram=2048 frames queued before ENOBUFS: 1514 B x2, 65534 B x0
+libkrun's own socket (65550 / 7 MiB): SO_SNDBUF=65550 SO_RCVBUF=7340032 largest datagram=65550 frames queued before ENOBUFS: 1514 B x4797, 65534 B x111
+gvproxy's vfkit socket (1 MiB / 4 MiB): SO_SNDBUF=1048576 SO_RCVBUF=4194304 largest datagram=1048576 frames queued before ENOBUFS: 1514 B x2741, 65534 B x63
+8 MiB / 8 MiB: SO_SNDBUF=8388608 SO_RCVBUF=8388608 largest datagram=4194304 frames queued before ENOBUFS: 1514 B x5482, 65534 B x127

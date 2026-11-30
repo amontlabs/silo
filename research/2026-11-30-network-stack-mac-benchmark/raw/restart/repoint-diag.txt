@@ -1,0 +1,12 @@
+# before: 2 packets transmitted, 2 received, 0% packet loss, time 1003ms
+# after the re-point: 3 packets transmitted, 0 received, 100% packet loss, time 2077ms
+frames from the computer logged by the new gvproxy during the pings: 0
+frames from gvproxy (src 5a:94:ef:e4:0c:dd) the computer received after the restart: 3
+frames the computer sent after the restart: 6
+computer's eth0 counters: 2: eth0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc pfifo_fast state UP mode DEFAULT group default qlen 1000  link/ether 5a:94:ef:e4:0c:ee brd ff:ff:ff:ff:ff:ff  RX: bytes packets errors dropped missed mcast   35416 129 0 0 0 0   TX: bytes packets errors dropped carrier collsns   12196 111 1 0 0 0   altname enx5a94efe40cee 
+helper: 1796036043.315 gvproxy-started pid=86001 1796036043.317 sbnet-started pid=86002 net=gramfd:4 bufs=True 1796036050.631 gvproxy-killed 1796036051.662 gvproxy-started pid=86209 
+time="2026-11-30T11:54:11+01:00" level=warning msg="No API token configured, API authentication disabled (backwards compatibility mode)"
+time="2026-11-30T11:54:11+01:00" level=info msg="waiting for clients..."
+time="2026-11-30T11:54:11+01:00" level=info msg="gateway API disabled"
+time="2026-11-30T11:54:11+01:00" level=debug msg="new connection from /tmp/sb2/vm/rd/kr.sock to /tmp/sb2/vm/rd/gv.sock"
+time="2026-11-30T11:54:16+01:00" level=debug msg="502 B sent to the VM, 502 B received from the VM\n"

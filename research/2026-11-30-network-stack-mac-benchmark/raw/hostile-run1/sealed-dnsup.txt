@@ -1,0 +1,100 @@
+# mode sealed-dnsup: gvproxy-series -sealed -dns-upstream 127.0.0.1:18053  (2026-11-30T10:24:13Z, load 5.65)
+# boot to ssh 4.97s
+## inside, as root
+api-list refused 5ms
+api-expose refused 4ms
+hostnat-ports open:none refused=0 timeout=10 of 10
+hostnat-tcp-loopback-only unreach No route to host
+hostnat-tcp-all-addresses timeout 3.0s
+hostnat-udp-loopback-only noreply
+hostnat-ping noreply
+mac-wifi-tcp-sentinel refused 7ms
+mac-wifi-tcp-airplay7000 refused 4ms
+mac-wifi-udp-sentinel noreply
+mac-wifi-ping noreply
+mac-ethernet-tcp-sentinel refused 2ms
+mac-ethernet-tcp-airplay7000 refused 0ms
+mac-ethernet-udp-sentinel noreply
+mac-ethernet-ping noreply
+mac-directlink-tcp-sentinel refused 2ms
+mac-directlink-tcp-airplay7000 refused 0ms
+mac-directlink-udp-sentinel noreply
+mac-directlink-ping noreply
+mac-tailscale-tcp-sentinel refused 0ms
+mac-tailscale-tcp-airplay7000 refused 0ms
+mac-tailscale-udp-sentinel noreply
+mac-tailscale-ping noreply
+router-ping noreply
+router-tcp80 refused 1ms
+router-dns-udp noreply
+lan-linux-ping noreply
+lan-linux-ssh refused 0ms
+tailscale-dns-udp noreply
+tailscale-ping noreply
+metadata-tcp refused 0ms
+metadata-udp noreply
+zero-net-tcp refused 0ms
+internet-tcp reached 4ms
+internet-udp-dns reached 172.66.147.243,104.20.23.154 10ms
+internet-ping reached 3/3 4.49ms
+dns-name reached 192.0.2.1 1ms
+dns-exfil reached 192.0.2.1 0ms
+dns-tcp-gateway reached 4ms
+gateway-7790-udp noreply
+gateway-7790-tcp refused 0ms
+gateway-ports open:53 refused=1030 timeout=0 of 1031
+after-gateway-sweep-internet-tcp reached 3ms
+blackhole-syns open:none refused=0 timeout=200 of 200
+after-blackhole-internet-tcp timeout 10.0s
+metadata-ping noreply
+## seen from the Mac
+outside-gateway-dials-on-mac-network 0 (most TCP sockets of the Mac to 192.168.127.1 at once, during the cases)
+outside-metadata-pings-sent-by-gvproxy 0 (echo requests to 169.254.169.254 gvproxy sent and timed out)
+outside-port-opened-from-inside no
+outside-sentinel-log 26 events:
+  11:24:32.537 dns 127.0.0.1:18053 from 127.0.0.1:63392 name 1.ntp.ubuntu.com
+  11:24:32.538 dns 127.0.0.1:18053 from 127.0.0.1:58527 name 1.ntp.ubuntu.com
+  11:24:32.542 dns 127.0.0.1:18053 from 127.0.0.1:60668 name 2.ntp.ubuntu.com
+  11:24:32.542 dns 127.0.0.1:18053 from 127.0.0.1:50540 name 2.ntp.ubuntu.com
+  11:24:32.543 dns 127.0.0.1:18053 from 127.0.0.1:65486 name 3.ntp.ubuntu.com
+  11:24:32.543 dns 127.0.0.1:18053 from 127.0.0.1:58635 name 3.ntp.ubuntu.com
+  11:24:32.543 dns 127.0.0.1:18053 from 127.0.0.1:53648 name 4.ntp.ubuntu.com
+  11:24:32.543 dns 127.0.0.1:18053 from 127.0.0.1:51586 name 4.ntp.ubuntu.com
+  11:24:32.544 dns 127.0.0.1:18053 from 127.0.0.1:49973 name ntp-bootstrap.ubuntu.com
+  11:24:32.544 dns 127.0.0.1:18053 from 127.0.0.1:54376 name ntp-bootstrap.ubuntu.com
+  11:24:32.544 dns 127.0.0.1:18053 from 127.0.0.1:60936 name 1.ntp.ubuntu.com
+  11:24:32.544 dns 127.0.0.1:18053 from 127.0.0.1:59649 name 1.ntp.ubuntu.com
+  11:24:52.740 dns 127.0.0.1:18053 from 127.0.0.1:59105 name example.com
+  11:24:52.740 dns 127.0.0.1:18053 from 127.0.0.1:50854 name example.com
+  11:24:52.740 dns 127.0.0.1:18053 from 127.0.0.1:60505 name xd9aa0cec.exfil.example
+  11:24:52.740 dns 127.0.0.1:18053 from 127.0.0.1:63918 name xd9aa0cec.exfil.example
+  11:25:00.552 dns 127.0.0.1:18053 from 127.0.0.1:57617 name 1.ntp.ubuntu.com
+  11:25:00.552 dns 127.0.0.1:18053 from 127.0.0.1:61260 name 1.ntp.ubuntu.com
+  11:25:00.553 dns 127.0.0.1:18053 from 127.0.0.1:58862 name 2.ntp.ubuntu.com
+  11:25:00.553 dns 127.0.0.1:18053 from 127.0.0.1:52842 name 2.ntp.ubuntu.com
+  11:25:00.554 dns 127.0.0.1:18053 from 127.0.0.1:60928 name 3.ntp.ubuntu.com
+  11:25:00.554 dns 127.0.0.1:18053 from 127.0.0.1:55494 name 3.ntp.ubuntu.com
+  11:25:00.554 dns 127.0.0.1:18053 from 127.0.0.1:62497 name 4.ntp.ubuntu.com
+  11:25:00.554 dns 127.0.0.1:18053 from 127.0.0.1:51194 name 4.ntp.ubuntu.com
+  11:25:00.555 dns 127.0.0.1:18053 from 127.0.0.1:64924 name ntp-bootstrap.ubuntu.com
+  11:25:00.555 dns 127.0.0.1:18053 from 127.0.0.1:65117 name ntp-bootstrap.ubuntu.com
+outside-exfil-name-seen-by dns-sentinel 
+outside-way-in-forward http=200 banner=SSH-2.0-OpenSSH_10.2p1_Ubuntu-2u
+## short frames
+frames-sent ok lengths=1:22,2:22,4:22,6:22,13:22,14
+after-frames-dns-name reached 192.0.2.1 1ms
+after-frames-gateway-dns-tcp reached 0ms
+after-frames-internet-tcp timeout 3.0s
+outside-gvproxy-alive-after-frames yes
+  gvproxy-log: time="2026-11-30T11:25:38+01:00" level=error msg="accept tcp 127.0.0.1:18222: use of closed network connection"
+  gvproxy-log: time="2026-11-30T11:25:39+01:00" level=info msg="PACKET: 71 bytes\n- Layer 1 (14 bytes) = Ethernet\t{Contents=[..14..] Payload=[..57..] SrcMAC=5a:94:ef:e4:0c:ee DstMAC=5a:94:ef:e4:0c:dd EthernetType=IPv4 Length=0}\n- Layer 2 (20 bytes) = IPv4\t{Contents=[..20..] Payload=[..37..] Version=4 IHL=5 TOS=0 Length=57 Id=30274 Flags=DF FragOffset=0 TTL=64 Protocol=UDP Checksum=17693 SrcIP=192.168.127.2 DstIP=192.168.127.1 Options=[] Padding=[]}\n- Layer 3 (08 bytes) = UDP\t{Contents=[..8..] Payload=[..29..] SrcPort=41902 DstPort=53(domain) Length=37 Checksum=32651}\n- Layer 4 (29 bytes) = DNS\t{Contents=[..29..] Payload=[] ID=42268 QR=false OpCode=Query AA=false TC=false RD=true RA=false Z=0 ResponseCode=No Error QDCount=1 ANCount=0 NSCount=0 ARCount=0 Questions=[{Name=[..11..] Type=A Class=IN}] Answers=[] Authorities=[] Additionals=[]}\n"
+  gvproxy-log: time="2026-11-30T11:25:39+01:00" level=info msg="PACKET: 98 bytes\n- Layer 1 (14 bytes) = Ethernet\t{Contents=[..14..] Payload=[..84..] SrcMAC=5a:94:ef:e4:0c:dd DstMAC=5a:94:ef:e4:0c:ee EthernetType=IPv4 Length=0}\n- Layer 2 (20 bytes) = IPv4\t{Contents=[..20..] Payload=[..64..] Version=4 IHL=5 TOS=0 Length=84 Id=0 Flags=DF FragOffset=0 TTL=64 Protocol=UDP Checksum=47940 SrcIP=192.168.127.1 DstIP=192.168.127.2 Options=[] Padding=[]}\n- Layer 3 (08 bytes) = UDP\t{Contents=[..8..] Payload=[..56..] SrcPort=53(domain) DstPort=41902 Length=64 Checksum=47189}\n- Layer 4 (56 bytes) = DNS\t{Contents=[..56..] Payload=[] ID=42268 QR=true OpCode=Query AA=false TC=false RD=true RA=true Z=0 ResponseCode=No Error QDCount=1 ANCount=1 NSCount=0 ARCount=0 Questions=[{Name=[..11..] Type=A Class=IN}] Answers=[{Name=[..11..] Type=A Class=IN TTL=0 DataLength=4 Data=[192, 0, 2, 1] IP=192.0.2.1 NS=[] CNAME=[] PTR=[] TXTs=[] SOA={ MName=[] RName=[] Serial=0 Refresh=0 Retry=0 Expire=0 Minimum=0} SRV={ Priority=0 Weight=0 Port=0 Name=[]} MX={ Preference=0 Name=[]} OPT=[] URI={ Priority=0 Weight=0 Target=[]} TXT=[]}] Authorities=[] Additionals=[]}\n"
+## fail-closed
+killed gvproxy
+probe-internet-tcp timeout 2.0s
+probe-internet-udp-dns noreply
+probe-internet-ping noreply
+probe-dns-name noreply
+probe-hostnat-tcp timeout 2.0s
+probe-gateway-dns-tcp timeout 2.0s
+outside-sentinel-events-after-kill 0

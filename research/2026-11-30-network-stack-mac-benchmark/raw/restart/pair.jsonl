@@ -1,0 +1,26 @@
+{"kind":"mac","event":"kill","n":1,"t":1796035587.874}
+{"kind":"mac","event":"started","n":1,"t":1796035589.102}
+{"kind":"mac","event":"kill","n":2,"t":1796035600.127}
+{"kind":"mac","event":"started","n":2,"t":1796035601.352}
+{"kind":"mac","event":"kill","n":3,"t":1796035612.379}
+{"kind":"mac","event":"started","n":3,"t":1796035613.605}
+{"kind": "probe", "state": "up", "t": 1796035583.033737}
+{"kind": "long", "event": "open", "t": 1796035583.039614}
+{"kind": "probe", "state": "down", "t": 1796035588.063881}
+{"kind": "long", "event": "error", "err": "Connection reset by peer", "t": 1796035589.0733726}
+{"kind": "probe", "state": "up", "t": 1796035588.9725652}
+{"kind": "probe", "state": "down", "t": 1796035600.1918256}
+{"kind": "probe", "state": "up", "t": 1796035601.1049778}
+{"kind": "probe", "state": "down", "t": 1796035612.432333}
+{"kind": "probe", "state": "up", "t": 1796035613.3450103}
+{"kind": "probe", "state": "end", "ok": 786, "fail": 9, "t": 1796035627.0707319}
+{"kind":"bulk-after","dir":"up","r":"{\"bytes\":8207204352,\"dir\":\"up\",\"gbps\":32.808,\"intervals\":[33.152,32.95,32.011,33.202],\"secs\":2.001281128,\"test\":\"bulk\"}"}
+{"kind":"bulk-after","dir":"down","r":"{\"bytes\":887095296,\"dir\":\"down\",\"gbps\":3.538,\"intervals\":[3.494,3.55,3.542,3.568],\"secs\":2.005862669,\"test\":\"bulk\"}"}
+# helper: 1796035576.498 gvproxy-started pid=72325
+# helper: 1796035576.503 sbnet-started pid=72326 net=gramfd:4 bufs=True
+# helper: 1796035587.899 gvproxy-killed
+# helper: 1796035588.904 gvproxy-started pid=72821
+# helper: 1796035600.135 gvproxy-killed
+# helper: 1796035601.141 gvproxy-started pid=73193
+# helper: 1796035612.391 gvproxy-killed
+# helper: 1796035613.397 gvproxy-started pid=73528

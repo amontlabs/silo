@@ -1,0 +1,34 @@
+{"kind":"mac","event":"kill","n":1,"t":1796035643.147}
+{"kind":"mac","event":"started","n":1,"t":1796035644.370}
+{"kind":"mac","event":"kill","n":2,"t":1796035655.403}
+{"kind":"mac","event":"started","n":2,"t":1796035656.631}
+{"kind":"mac","event":"kill","n":3,"t":1796035667.658}
+{"kind":"mac","event":"started","n":3,"t":1796035684.111}
+{"kind": "probe", "state": "up", "t": 1796035638.3367965}
+{"kind": "long", "event": "open", "t": 1796035638.350287}
+{"kind": "probe", "state": "down", "t": 1796035643.3538263}
+{"kind": "long", "event": "silent-2s", "t": 1796035645.3738642}
+{"kind": "long", "event": "silent-2s", "t": 1796035647.8774421}
+{"kind": "long", "event": "silent-2s", "t": 1796035650.3875334}
+{"kind": "long", "event": "silent-2s", "t": 1796035652.8910487}
+{"kind": "long", "event": "silent-2s", "t": 1796035655.3983088}
+{"kind": "long", "event": "silent-2s", "t": 1796035657.9008114}
+{"kind": "long", "event": "silent-2s", "t": 1796035660.4098759}
+{"kind": "long", "event": "silent-2s", "t": 1796035662.9163208}
+{"kind": "long", "event": "silent-2s", "t": 1796035665.4226887}
+{"kind": "long", "event": "silent-2s", "t": 1796035667.927471}
+{"kind": "long", "event": "silent-2s", "t": 1796035670.431597}
+{"kind": "long", "event": "silent-2s", "t": 1796035672.9349298}
+{"kind": "long", "event": "silent-2s", "t": 1796035675.4429452}
+{"kind": "long", "event": "silent-2s", "t": 1796035677.9466717}
+{"kind": "long", "event": "silent-2s", "t": 1796035680.454164}
+{"kind": "probe", "state": "end", "ok": 96, "fail": 129, "t": 1796035682.4715152}
+{"kind": "long", "event": "silent-2s", "t": 1796035682.962313}
+{"kind":"bulk-after","dir":"up","r":"{\"dir\":\"up\",\"error\":\"dial tcp 192.168.127.254:7001: i/o timeout\",\"test\":\"bulk\"}"}
+{"kind":"bulk-after","dir":"down","r":"{\"dir\":\"down\",\"error\":\"dial tcp 192.168.127.254:7001: connect: no route to host\",\"test\":\"bulk\"}"}
+# helper: 1796035632.554 gvproxy-started pid=74576
+# helper: 1796035632.558 sbnet-started pid=74579 net=gramfd:4 bufs=True
+# helper: 1796035643.155 gvproxy-killed
+# helper: 1796035644.171 gvproxy-started pid=75136
+# helper: 1796035655.431 gvproxy-killed
+# vmm:    1 /tmp/sb2/vm/rs/helper.log:ConnectionResetError: [Errno 54] Connection reset by peer

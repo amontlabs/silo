@@ -1,0 +1,15 @@
+[package]
+name = "sbnet"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# A trial, never product: boots one Ubuntu computer on libkrun with one network card on any of
+# libkrun's four Unix-socket transports, for the 30 November 2026 network-stack benchmark.
+# `libkrun-src` is a link to libkrun at 715c1c98 (scripts/build-launcher.sh makes it).
+[dependencies]
+libkrun = { path = "libkrun-src/src/libkrun", features = ["blk", "net"] }
+libc = "0.2"
+
+[profile.release]
+debug = 1

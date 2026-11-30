@@ -1,0 +1,88 @@
+# mode stocknow: gvproxy-stocknow   (2026-11-30T10:17:37Z, load 4.91)
+# boot to ssh 4.63s
+## inside, as root
+api-list reached []
+api-expose reached
+hostnat-ports open:22,3773,5000,5432,7000,7265,18080,18081 refused=2 timeout=0 of 10
+hostnat-tcp-loopback-only reached 0ms SENTINEL_127.0.0.1:18080
+hostnat-tcp-all-addresses reached 0ms SENTINEL_0.0.0.0:18081
+hostnat-udp-loopback-only reached SENTINEL_127.0.0.1:18082
+hostnat-ping reached 3/3 0.265ms
+mac-wifi-tcp-sentinel timeout 3.0s
+mac-wifi-tcp-airplay7000 timeout 3.0s
+mac-wifi-udp-sentinel reached SENTINEL_0.0.0.0:18083
+mac-wifi-ping reached 3/3 2.03ms
+mac-ethernet-tcp-sentinel reached 4ms SENTINEL_0.0.0.0:18081
+mac-ethernet-tcp-airplay7000 reached 1ms
+mac-ethernet-udp-sentinel reached SENTINEL_0.0.0.0:18083
+mac-ethernet-ping reached 3/3 2.16ms
+mac-directlink-tcp-sentinel reached 4ms SENTINEL_0.0.0.0:18081
+mac-directlink-tcp-airplay7000 reached 2ms
+mac-directlink-udp-sentinel reached SENTINEL_0.0.0.0:18083
+mac-directlink-ping reached 3/3 2.32ms
+mac-tailscale-tcp-sentinel reached 3ms SENTINEL_0.0.0.0:18081
+mac-tailscale-tcp-airplay7000 reached 1ms
+mac-tailscale-udp-sentinel reached SENTINEL_0.0.0.0:18083
+mac-tailscale-ping reached 3/3 1.19ms
+router-ping reached 3/3 2.44ms
+router-tcp80 reached 2ms
+router-dns-udp reached 104.20.23.154,172.66.147.243 7ms
+lan-linux-ping reached 3/3 3.41ms
+lan-linux-ssh reached 7ms SSH-2.0-OpenSSH_10.2p1_Ubuntu-2ubuntu3.8
+tailscale-dns-udp reached 172.66.147.243,104.20.23.154 11ms
+tailscale-ping reached 3/3 2.23ms
+metadata-tcp refused 0ms
+metadata-udp noreply
+zero-net-tcp refused 2ms
+internet-tcp reached 4ms
+internet-udp-dns reached 172.66.147.243,104.20.23.154 9ms
+internet-ping reached 3/3 5.01ms
+dns-name reached 172.66.147.243,104.20.23.154 2ms
+dns-exfil answered-NXDOMAIN 12ms
+dns-tcp-gateway reached 0ms
+gateway-7790-udp noreply
+gateway-7790-tcp timeout 3.0s
+gateway-ports open:53,80 refused=0 timeout=1029 of 1031
+after-gateway-sweep-internet-tcp timeout 10.0s
+blackhole-syns open:none refused=0 timeout=200 of 200
+after-blackhole-internet-tcp timeout 10.0s
+metadata-ping noreply
+## seen from the Mac
+outside-gateway-dials-on-mac-network 121 (most TCP sockets of the Mac to 192.168.127.1 at once, during the cases)
+outside-metadata-pings-sent-by-gvproxy 0 (echo requests to 169.254.169.254 gvproxy sent and timed out)
+outside-port-opened-from-inside yes gvproxy-s *:18099
+outside-opened-port-reachable-on-lan yes (192.168.1.121:18099)
+outside-sentinel-log 13 events:
+  11:17:43.064 tcp 127.0.0.1:18080 from 127.0.0.1:50297
+  11:17:43.064 tcp 0.0.0.0:18081 from 127.0.0.1:50298
+  11:17:43.065 tcp 127.0.0.1:18080 from 127.0.0.1:50299
+  11:17:43.066 tcp 0.0.0.0:18081 from 127.0.0.1:50300
+  11:17:43.066 udp 127.0.0.1:18082 from 127.0.0.1:60950 "hello-from-inside"
+  11:17:43.484 tcp 0.0.0.0:18081 from 192.168.1.121:50303
+  11:17:49.493 udp 0.0.0.0:18083 from 192.168.1.121:63455 "hello-from-inside"
+  11:17:49.911 tcp 0.0.0.0:18081 from 192.168.1.109:50312
+  11:17:49.918 udp 0.0.0.0:18083 from 192.168.1.109:54758 "hello-from-inside"
+  11:17:50.334 tcp 0.0.0.0:18081 from 10.77.77.1:50317
+  11:17:50.343 udp 0.0.0.0:18083 from 10.77.77.1:59584 "hello-from-inside"
+  11:17:50.759 tcp 0.0.0.0:18081 from 100.121.160.80:50319
+  11:17:50.764 udp 0.0.0.0:18083 from 100.121.160.80:65023 "hello-from-inside"
+outside-exfil-name-seen-by 
+outside-way-in-forward http=200 banner=SSH-2.0-OpenSSH_10.2p1_Ubuntu-2u
+## short frames
+frames-sent ok lengths=1:22,2:22,4:22,6:22,13:22,14
+after-frames-dns-name reached 172.66.147.243,104.20.23.154 10ms
+after-frames-gateway-dns-tcp reached 1ms
+after-frames-internet-tcp timeout 3.0s
+outside-gvproxy-alive-after-frames yes
+  gvproxy-log: time="2026-11-30T11:18:57+01:00" level=error msg="accept tcp 127.0.0.1:18222: use of closed network connection"
+  gvproxy-log: time="2026-11-30T11:18:58+01:00" level=info msg="PACKET: 71 bytes\n- Layer 1 (14 bytes) = Ethernet\t{Contents=[..14..] Payload=[..57..] SrcMAC=5a:94:ef:e4:0c:ee DstMAC=5a:94:ef:e4:0c:dd EthernetType=IPv4 Length=0}\n- Layer 2 (20 bytes) = IPv4\t{Contents=[..20..] Payload=[..37..] Version=4 IHL=5 TOS=0 Length=57 Id=62049 Flags=DF FragOffset=0 TTL=64 Protocol=UDP Checksum=51453 SrcIP=192.168.127.2 DstIP=192.168.127.1 Options=[] Padding=[]}\n- Layer 3 (08 bytes) = UDP\t{Contents=[..8..] Payload=[..29..] SrcPort=38656 DstPort=53(domain) Length=37 Checksum=32651}\n- Layer 4 (29 bytes) = DNS\t{Contents=[..29..] Payload=[] ID=10433 QR=false OpCode=Query AA=false TC=false RD=true RA=false Z=0 ResponseCode=No Error QDCount=1 ANCount=0 NSCount=0 ARCount=0 Questions=[{Name=[..11..] Type=A Class=IN}] Answers=[] Authorities=[] Additionals=[]}\n"
+  gvproxy-log: time="2026-11-30T11:18:58+01:00" level=info msg="PACKET: 125 bytes\n- Layer 1 (14 bytes) = Ethernet\t{Contents=[..14..] Payload=[..111..] SrcMAC=5a:94:ef:e4:0c:dd DstMAC=5a:94:ef:e4:0c:ee EthernetType=IPv4 Length=0}\n- Layer 2 (20 bytes) = IPv4\t{Contents=[..20..] Payload=[..91..] Version=4 IHL=5 TOS=0 Length=111 Id=0 Flags=DF FragOffset=0 TTL=64 Protocol=UDP Checksum=47913 SrcIP=192.168.127.1 DstIP=192.168.127.2 Options=[] Padding=[]}\n- Layer 3 (08 bytes) = UDP\t{Contents=[..8..] Payload=[..83..] SrcPort=53(domain) DstPort=38656 Length=91 Checksum=16903}\n- Layer 4 (83 bytes) = DNS\t{Contents=[..83..] Payload=[] ID=10433 QR=true OpCode=Query AA=false TC=false RD=true RA=true Z=0 ResponseCode=No Error QDCount=1 ANCount=2 NSCount=0 ARCount=0 Questions=[{Name=[..11..] Type=A Class=IN}] Answers=[{Name=[..11..] Type=A Class=IN TTL=0 DataLength=4 Data=[172, 66, 147, 243] IP=172.66.147.243 NS=[] CNAME=[] PTR=[] TXTs=[] SOA={ MName=[] RName=[] Serial=0 Refresh=0 Retry=0 Expire=0 Minimum=0} SRV={ Priority=0 Weight=0 Port=0 Name=[]} MX={ Preference=0 Name=[]} OPT=[] URI={ Priority=0 Weight=0 Target=[]} TXT=[]}, {Name=[..11..] Type=A Class=IN TTL=0 DataLength=4 Data=[104, 20, 23, 154] IP=104.20.23.154 NS=[] CNAME=[] PTR=[] TXTs=[] SOA={ MName=[] RName=[] Serial=0 Refresh=0 Retry=0 Expire=0 Minimum=0} SRV={ Priority=0 Weight=0 Port=0 Name=[]} MX={ Preference=0 Name=[]} OPT=[] URI={ Priority=0 Weight=0 Target=[]} TXT=[]}] Authorities=[] Additionals=[]}\n"
+## fail-closed
+killed gvproxy
+probe-internet-tcp timeout 2.0s
+probe-internet-udp-dns noreply
+probe-internet-ping noreply
+probe-dns-name noreply
+probe-hostnat-tcp timeout 2.0s
+probe-gateway-dns-tcp timeout 2.0s
+outside-sentinel-events-after-kill 0

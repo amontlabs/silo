@@ -1,0 +1,148 @@
+diff --git a/cmd/gvproxy/main.go b/cmd/gvproxy/main.go
+index 78a059ae..5de7b375 100644
+--- a/cmd/gvproxy/main.go
++++ b/cmd/gvproxy/main.go
+@@ -249,6 +249,16 @@ func run(ctx context.Context, g *errgroup.Group, config *GvproxyConfig) error {
+ 				notificationSender.Send(types.NotificationMessage{NotificationType: types.HypervisorError})
+ 				return fmt.Errorf("qemu accept error: %w", err)
+ 			}
++			// The 30 November 2026 Mac study only: SB_STREAM_BUF_MB sets both buffers of the
++			// stream to the computer. On macOS a unix stream socket's send buffer is 8 KB
++			// (net.local.stream.sendspace), and it bounds what is in flight toward the computer.
++			if v := os.Getenv("SB_STREAM_BUF_MB"); v != "" {
++				if uc, ok := conn.(*net.UnixConn); ok {
++					mb, _ := strconv.Atoi(v)
++					_ = uc.SetWriteBuffer(mb << 20)
++					_ = uc.SetReadBuffer(mb << 20)
++				}
++			}
+ 			return vn.AcceptQemu(ctx, conn)
+ 		})
+ 	}
+diff --git a/pkg/outbound/handoff.go b/pkg/outbound/handoff.go
+index c12d54d3..edef0994 100644
+--- a/pkg/outbound/handoff.go
++++ b/pkg/outbound/handoff.go
+@@ -7,6 +7,8 @@ import (
+ 	"fmt"
+ 	"net"
+ 	"net/netip"
++	"os"
++	"strconv"
+ 	"time"
+ 
+ 	"github.com/containers/gvisor-tap-vsock/pkg/types"
+@@ -48,6 +50,15 @@ func Handoff(path string) func(context.Context, netip.AddrPort, types.DialReques
+ 		if err != nil {
+ 			return nil, err
+ 		}
++		// The 30 November 2026 Mac study only: SB_HANDOFF_BUF_MB sets both buffers of the
++		// hand-off socket (8 KB send buffer by default on macOS).
++		if v := os.Getenv("SB_HANDOFF_BUF_MB"); v != "" {
++			if uc, ok := conn.(*net.UnixConn); ok {
++				mb, _ := strconv.Atoi(v)
++				_ = uc.SetWriteBuffer(mb << 20)
++				_ = uc.SetReadBuffer(mb << 20)
++			}
++		}
+ 		if deadline, ok := ctx.Deadline(); ok {
+ 			_ = conn.SetWriteDeadline(deadline)
+ 		}
+diff --git a/pkg/transport/unixgram_unix.go b/pkg/transport/unixgram_unix.go
+index dd437911..819ee1c5 100644
+--- a/pkg/transport/unixgram_unix.go
++++ b/pkg/transport/unixgram_unix.go
+@@ -15,6 +15,7 @@ import (
+ type connectedUnixgramConn struct {
+ 	*net.UnixConn
+ 	remoteAddr *net.UnixAddr
++	connected  bool
+ }
+ 
+ func connectListeningUnixgramConn(conn *net.UnixConn, remoteAddr *net.UnixAddr) (*connectedUnixgramConn, error) {
+@@ -34,9 +35,21 @@ func connectListeningUnixgramConn(conn *net.UnixConn, remoteAddr *net.UnixAddr)
+ 		return nil, err
+ 	}
+ 
++	// The 30 November 2026 Mac study only: SB_VFKIT_CONNECT=1 connects the socket to the
++	// computer's once, so each frame is a send(2) rather than a sendto(2) with a path, which
++	// XNU resolves for every datagram.
++	connected := false
++	if os.Getenv("SB_VFKIT_CONNECT") == "1" {
++		var cerr error
++		_ = rawConn.Control(func(fd uintptr) {
++			cerr = syscall.Connect(int(fd), &syscall.SockaddrUnix{Name: remoteAddr.Name}) // #nosec G115
++		})
++		connected = cerr == nil
++	}
+ 	return &connectedUnixgramConn{
+ 		UnixConn:   conn,
+ 		remoteAddr: remoteAddr,
++		connected:  connected,
+ 	}, nil
+ }
+ 
+@@ -45,6 +58,9 @@ func (conn *connectedUnixgramConn) RemoteAddr() net.Addr {
+ }
+ 
+ func (conn *connectedUnixgramConn) Write(b []byte) (int, error) {
++	if conn.connected {
++		return conn.UnixConn.Write(b)
++	}
+ 	return conn.WriteTo(b, conn.remoteAddr)
+ }
+ 
+diff --git a/pkg/virtualnetwork/virtualnetwork.go b/pkg/virtualnetwork/virtualnetwork.go
+index d2fceb5d..307a5e01 100644
+--- a/pkg/virtualnetwork/virtualnetwork.go
++++ b/pkg/virtualnetwork/virtualnetwork.go
+@@ -7,7 +7,9 @@ import (
+ 	"net"
+ 	"net/http"
+ 	"os"
++	"strconv"
+ 	"strings"
++	"time"
+ 
+ 	"github.com/containers/gvisor-tap-vsock/pkg/notification"
+ 	"github.com/containers/gvisor-tap-vsock/pkg/services/forwarder"
+@@ -138,6 +140,8 @@ func createStack(configuration *types.Configuration, endpoint stack.LinkEndpoint
+ 		Clock: newClock(),
+ 	})
+ 
++	tuneTCP(s)
++
+ 	if err := s.CreateNIC(1, endpoint); err != nil {
+ 		return nil, errors.New(err.String())
+ 	}
+@@ -187,3 +191,30 @@ func createPortsForwarder(configuration *types.Configuration, s *stack.Stack) (*
+ 	}
+ 	return fw, nil
+ }
++
++// tuneTCP sets gVisor TCP options from the environment, for the 30 November 2026 Mac study only:
++// SB_TIMEWAIT_MS (gVisor's TIME_WAIT, 60 s by default), SB_SACK=1, SB_BUF_MB (the largest send and
++// receive buffer; gVisor's default range is 4 KB, 1 MB, 4 MB) and
++// SB_MODERATE=1 (receive buffer auto-tuning). gvproxy sets none of them today.
++func tuneTCP(s *stack.Stack) {
++	if v := os.Getenv("SB_TIMEWAIT_MS"); v != "" {
++		ms, _ := strconv.Atoi(v)
++		opt := tcpip.TCPTimeWaitTimeoutOption(time.Duration(ms) * time.Millisecond)
++		_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &opt)
++	}
++	if os.Getenv("SB_SACK") == "1" {
++		opt := tcpip.TCPSACKEnabled(true)
++		_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &opt)
++	}
++	if v := os.Getenv("SB_BUF_MB"); v != "" {
++		mb, _ := strconv.Atoi(v)
++		r := tcpip.TCPReceiveBufferSizeRangeOption{Min: 4096, Default: 1 << 20, Max: mb << 20}
++		_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &r)
++		w := tcpip.TCPSendBufferSizeRangeOption{Min: 4096, Default: 1 << 20, Max: mb << 20}
++		_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &w)
++	}
++	if os.Getenv("SB_MODERATE") == "1" {
++		opt := tcpip.TCPModerateReceiveBufferOption(true)
++		_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &opt)
++	}
++}

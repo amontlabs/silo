@@ -1,0 +1,765 @@
+round 1: lock after 342s (12:12:47)
+== round 1 cell native (12:12:47, load 3.73)
+{"big_gbps": 61.947, "big_secs": 0.014, "fresh_errors": 0, "fresh_max_ms": 2.498, "fresh_p50_ms": 0.939, "fresh_p99_ms": 2.181, "fresh_secs": 0.032, "keepalive_
+{"bytes": 29500637184, "dir": "up", "gbps": 47.197, "intervals": [50.768, 50.348, 45.785, 47.278, 53.62, 50.013, 44.46, 44.275, 44.862, 40.584], "secs": 5.00041
+{"bytes": 68165828608, "dir": "down", "gbps": 109.066, "intervals": [90.797, 98.97, 124.156, 106.951, 101.143, 107.146, 122.793, 128.92, 118.468], "secs": 4.999
+{"max_ms": 2.007, "mean_ms": 0.017, "min_ms": 0.008, "n": 179009, "p50_ms": 0.016, "p95_ms": 0.024, "p99_ms": 0.033, "test": "rr", "cell": "native", "round": 1,
+{"errors": 0, "max_ms": 0.949, "mean_ms": 0.054, "min_ms": 0.021, "n": 55663, "p50_ms": 0.04, "p95_ms": 0.112, "p99_ms": 0.143, "test": "httprr", "cell": "nativ
+{"errors": 0, "first_error": "", "max_ms": 37.17, "mean_ms": 0.056, "min_ms": 0.031, "n": 50994, "p50_ms": 0.051, "p95_ms": 0.079, "p99_ms": 0.099, "per_s": 169
+{"error_kinds": {}, "errors": 0, "max_ms": 35.959, "mean_ms": 5.275, "min_ms": 0.963, "n": 2000, "over_1s": 0, "over_5s": 0, "p50_ms": 4.334, "p95_ms": 5.455, "
+== round 1 cell A-stock-1500 (12:13:07, load 4.43)
+{"big_gbps": 1.435, "big_secs": 0.585, "fresh_errors": 0, "fresh_max_ms": 6.588, "fresh_p50_ms": 2.957, "fresh_p99_ms": 5.345, "fresh_secs": 0.103, "keepalive_e
+{"bytes": 16507731968, "dir": "up", "gbps": 26.404, "intervals": [25.921, 25.803, 25.535, 26.474, 26.827, 26.76, 26.86, 27.414, 25.82, 26.709], "secs": 5.001602
+{"bytes": 988807168, "dir": "down", "gbps": 1.627, "intervals": [1.493, 1.705, 1.545, 1.701, 1.761, 1.519, 1.632, 1.606, 1.716], "secs": 4.861929082, "test": "b
+{"max_ms": 4.571, "mean_ms": 0.08, "min_ms": 0.048, "n": 37423, "p50_ms": 0.075, "p95_ms": 0.115, "p99_ms": 0.134, "test": "rr", "cell": "A-stock-1500", "round"
+{"errors": 0, "max_ms": 2.235, "mean_ms": 0.125, "min_ms": 0.068, "n": 23962, "p50_ms": 0.112, "p95_ms": 0.215, "p99_ms": 0.284, "test": "httprr", "cell": "A-st
+{"errors": 1, "first_error": "dial tcp 192.168.127.254:7003: i/o timeout", "max_ms": 4.217, "mean_ms": 0.232, "min_ms": 0.161, "n": 3025, "p50_ms": 0.224, "p95_
+{"error_kinds": {"i/o timeout": 395}, "errors": 395, "max_ms": 29.116, "mean_ms": 3.956, "min_ms": 0.203, "n": 1605, "over_1s": 0, "over_5s": 0, "p50_ms": 2.191
+== round 1 cell A-stock-65520 (12:13:47, load 6.12)
+{"big_gbps": 12.587, "big_secs": 0.067, "fresh_errors": 0, "fresh_max_ms": 5.775, "fresh_p50_ms": 1.772, "fresh_p99_ms": 4.088, "fresh_secs": 0.061, "keepalive_
+{"bytes": 16357785600, "dir": "up", "gbps": 26.163, "intervals": [27.095, 27.347, 27.095, 27.28, 23.622, 25.753, 25.015, 26.156, 25.501, 26.86], "secs": 5.00172
+{"bytes": 9494855680, "dir": "down", "gbps": 15.617, "intervals": [13.928, 14.872, 15.716, 15.935, 17.471, 16.844, 16.431, 15.263, 14.575], "secs": 4.863976274,
+{"max_ms": 2.314, "mean_ms": 0.09, "min_ms": 0.052, "n": 33420, "p50_ms": 0.086, "p95_ms": 0.122, "p99_ms": 0.138, "test": "rr", "cell": "A-stock-65520", "round
+{"error": "Get \"http://192.168.127.254:7004/rr\": dial tcp 192.168.127.254:7004: i/o timeout", "test": "httprr", "cell": "A-stock-65520", "round": 1, "name": "
+{"errors": 1, "first_error": "dial tcp 192.168.127.254:7003: i/o timeout", "max_ms": 1.179, "mean_ms": 0.24, "min_ms": 0.163, "n": 3126, "p50_ms": 0.235, "p95_m
+{"error_kinds": {"i/o timeout": 385}, "errors": 385, "max_ms": 18.514, "mean_ms": 3.338, "min_ms": 0.185, "n": 1615, "over_1s": 0, "over_5s": 0, "p50_ms": 1.885
+== round 1 cell A-1500 (12:14:33, load 6.02)
+{"big_gbps": 1.552, "big_secs": 0.54, "fresh_errors": 0, "fresh_max_ms": 6.5, "fresh_p50_ms": 2.848, "fresh_p99_ms": 5.167, "fresh_secs": 0.096, "keepalive_erro
+{"bytes": 16626221056, "dir": "up", "gbps": 26.595, "intervals": [26.961, 26.525, 26.458, 26.374, 25.887, 26.424, 26.827, 27.162, 27.045, 26.357], "secs": 5.001
+{"bytes": 982515712, "dir": "down", "gbps": 1.496, "intervals": [1.619, 1.504, 1.414, 1.389, 1.438, 1.423, 1.375, 1.441, 1.586, 1.669], "secs": 5.252939116, "te
+{"max_ms": 1.623, "mean_ms": 0.084, "min_ms": 0.058, "n": 35710, "p50_ms": 0.075, "p95_ms": 0.123, "p99_ms": 0.151, "test": "rr", "cell": "A-1500", "round": 1, 
+{"errors": 0, "max_ms": 7.017, "mean_ms": 0.148, "min_ms": 0.071, "n": 20237, "p50_ms": 0.132, "p95_ms": 0.25, "p99_ms": 0.337, "test": "httprr", "cell": "A-150
+{"errors": 1, "first_error": "dial tcp 192.168.127.254:7003: i/o timeout", "max_ms": 33.462, "mean_ms": 0.427, "min_ms": 0.168, "n": 920, "p50_ms": 0.256, "p95_
+{"error_kinds": {"i/o timeout": 129}, "errors": 129, "max_ms": 16.488, "mean_ms": 5.14, "min_ms": 0.397, "n": 1871, "over_1s": 0, "over_5s": 0, "p50_ms": 4.403,
+== round 1 cell A-4096 (12:15:08, load 6.19)
+{"big_gbps": 3.567, "big_secs": 0.235, "fresh_errors": 0, "fresh_max_ms": 4.887, "fresh_p50_ms": 2.042, "fresh_p99_ms": 4.146, "fresh_secs": 0.072, "keepalive_e
+{"bytes": 16755195904, "dir": "up", "gbps": 26.801, "intervals": [26.642, 26.776, 26.894, 26.323, 26.776, 27.464, 26.944, 27.263, 27.28, 25.719], "secs": 5.0012
+{"bytes": 2410676224, "dir": "down", "gbps": 4.086, "intervals": [3.769, 3.773, 4.05, 4.11, 4.262, 3.892, 4.267, 4.441, 4.37], "secs": 4.719852612, "test": "bul
+{"max_ms": 19.623, "mean_ms": 0.08, "min_ms": 0.05, "n": 37425, "p50_ms": 0.075, "p95_ms": 0.111, "p99_ms": 0.127, "test": "rr", "cell": "A-4096", "round": 1, "
+{"errors": 0, "max_ms": 21.752, "mean_ms": 0.127, "min_ms": 0.067, "n": 23579, "p50_ms": 0.112, "p95_ms": 0.223, "p99_ms": 0.298, "test": "httprr", "cell": "A-4
+{"errors": 1, "first_error": "dial tcp 192.168.127.254:7003: i/o timeout", "max_ms": 19.748, "mean_ms": 0.281, "min_ms": 0.16, "n": 2133, "p50_ms": 0.265, "p95_
+{"error_kinds": {"i/o timeout": 534}, "errors": 534, "max_ms": 14.863, "mean_ms": 2.832, "min_ms": 0.181, "n": 1466, "over_1s": 0, "over_5s": 0, "p50_ms": 1.064
+== round 1 cell A-9000 (12:15:53, load 5.65)
+{"big_gbps": 6.916, "big_secs": 0.121, "fresh_errors": 0, "fresh_max_ms": 4.505, "fresh_p50_ms": 1.884, "fresh_p99_ms": 3.817, "fresh_secs": 0.064, "keepalive_e
+{"bytes": 16856907776, "dir": "up", "gbps": 26.963, "intervals": [27.229, 27.364, 26.223, 26.743, 26.76, 27.045, 27.968, 27.716, 25.451, 27.213], "secs": 5.0015
+{"bytes": 4631560192, "dir": "down", "gbps": 7.91, "intervals": [7.969, 7.697, 7.975, 7.883, 7.365, 8.105, 7.849, 8.043, 8.242], "secs": 4.68446179, "test": "bu
+{"max_ms": 20.366, "mean_ms": 0.076, "min_ms": 0.054, "n": 39650, "p50_ms": 0.071, "p95_ms": 0.107, "p99_ms": 0.125, "test": "rr", "cell": "A-9000", "round": 1,
+{"errors": 0, "max_ms": 18.95, "mean_ms": 0.122, "min_ms": 0.067, "n": 24493, "p50_ms": 0.108, "p95_ms": 0.209, "p99_ms": 0.274, "test": "httprr", "cell": "A-90
+{"errors": 1, "first_error": "dial tcp 192.168.127.254:7003: i/o timeout", "max_ms": 22.113, "mean_ms": 0.237, "min_ms": 0.158, "n": 3109, "p50_ms": 0.224, "p95
+{"error_kinds": {"i/o timeout": 439}, "errors": 439, "max_ms": 21.767, "mean_ms": 3.39, "min_ms": 0.173, "n": 1561, "over_1s": 0, "over_5s": 0, "p50_ms": 1.676,
+== round 1 cell A-16384 (12:16:38, load 5.28)
+{"big_gbps": 8.493, "big_secs": 0.099, "fresh_errors": 0, "fresh_max_ms": 26.1, "fresh_p50_ms": 1.864, "fresh_p99_ms": 25.223, "fresh_secs": 0.086, "keepalive_e
+{"bytes": 15956180992, "dir": "up", "gbps": 25.523, "intervals": [25.199, 25.753, 25.417, 25.401, 25.451, 25.099, 24.579, 26.021, 26.021, 26.357], "secs": 5.001
+{"bytes": 5918162944, "dir": "down", "gbps": 8.916, "intervals": [9.65, 9.523, 8.507, 8.611, 8.568, 8.656, 8.663, 9.495, 8.488, 9.087], "secs": 5.309919205, "te
+{"max_ms": 23.17, "mean_ms": 0.079, "min_ms": 0.05, "n": 37737, "p50_ms": 0.075, "p95_ms": 0.111, "p99_ms": 0.13, "test": "rr", "cell": "A-16384", "round": 1, "
+{"errors": 0, "max_ms": 26.497, "mean_ms": 0.128, "min_ms": 0.069, "n": 23455, "p50_ms": 0.114, "p95_ms": 0.221, "p99_ms": 0.294, "test": "httprr", "cell": "A-1
+{"errors": 1, "first_error": "dial tcp 192.168.127.254:7003: i/o timeout", "max_ms": 0.711, "mean_ms": 0.224, "min_ms": 0.16, "n": 3121, "p50_ms": 0.218, "p95_m
+{"error_kinds": {"i/o timeout": 462}, "errors": 462, "max_ms": 15.434, "mean_ms": 3.189, "min_ms": 0.175, "n": 1538, "over_1s": 0, "over_5s": 0, "p50_ms": 1.805
+== round 1 cell A-65520 (12:17:22, load 7.37)
+{"big_gbps": 9.165, "big_secs": 0.092, "fresh_errors": 0, "fresh_max_ms": 6.676, "fresh_p50_ms": 1.938, "fresh_p99_ms": 4.641, "fresh_secs": 0.068, "keepalive_e
+{"bytes": 17144217600, "dir": "up", "gbps": 27.424, "intervals": [27.078, 27.867, 27.011, 27.733, 27.565, 26.072, 28.001, 27.682, 27.481, 27.817], "secs": 5.001
+{"bytes": 9090105344, "dir": "down", "gbps": 15.481, "intervals": [13.851, 13.016, 14.983, 15.7, 15.671, 15.169, 17.578, 15.438, 17.451], "secs": 4.697475773, "
+{"max_ms": 22.85, "mean_ms": 0.075, "min_ms": 0.049, "n": 40062, "p50_ms": 0.07, "p95_ms": 0.105, "p99_ms": 0.125, "test": "rr", "cell": "A-65520", "round": 1, 
+{"errors": 0, "max_ms": 22.818, "mean_ms": 0.122, "min_ms": 0.067, "n": 24601, "p50_ms": 0.107, "p95_ms": 0.209, "p99_ms": 0.286, "test": "httprr", "cell": "A-6
+{"errors": 1, "first_error": "dial tcp 192.168.127.254:7003: i/o timeout", "max_ms": 0.793, "mean_ms": 0.222, "min_ms": 0.158, "n": 3177, "p50_ms": 0.216, "p95_
+{"error_kinds": {"i/o timeout": 424}, "errors": 424, "max_ms": 21.917, "mean_ms": 3.37, "min_ms": 0.203, "n": 1576, "over_1s": 0, "over_5s": 0, "p50_ms": 1.429,
+== round 1 cell B-1500 (12:18:07, load 7.08)
+{"big_gbps": 3.263, "big_secs": 0.257, "fresh_errors": 0, "fresh_max_ms": 4.651, "fresh_p50_ms": 1.961, "fresh_p99_ms": 4.082, "fresh_secs": 0.069, "keepalive_e
+{"bytes": 19062063104, "dir": "up", "gbps": 30.492, "intervals": [31.709, 30.367, 30.501, 29.612, 31.122, 30.92, 30.753, 30.719, 29.981, 29.293], "secs": 5.0012
+{"bytes": 1912602624, "dir": "down", "gbps": 2.872, "intervals": [3.044, 3.444, 2.941, 2.837, 2.8, 2.682, 2.734, 2.83, 2.781, 2.721], "secs": 5.327874208, "test
+{"max_ms": 18.268, "mean_ms": 0.079, "min_ms": 0.054, "n": 37980, "p50_ms": 0.074, "p95_ms": 0.108, "p99_ms": 0.125, "test": "rr", "cell": "B-1500", "round": 1,
+{"errors": 0, "max_ms": 22.141, "mean_ms": 0.12, "min_ms": 0.065, "n": 25049, "p50_ms": 0.106, "p95_ms": 0.206, "p99_ms": 0.276, "test": "httprr", "cell": "B-15
+{"errors": 1, "first_error": "dial tcp 192.168.127.254:7003: i/o timeout", "max_ms": 0.826, "mean_ms": 0.232, "min_ms": 0.153, "n": 2362, "p50_ms": 0.226, "p95_
+{"error_kinds": {"i/o timeout": 517}, "errors": 517, "max_ms": 15.664, "mean_ms": 2.029, "min_ms": 0.208, "n": 1483, "over_1s": 0, "over_5s": 0, "p50_ms": 0.889
+== round 1 cell B-65520 (12:18:51, load 6.92)
+{"big_gbps": 5.506, "big_secs": 0.152, "fresh_errors": 0, "fresh_max_ms": 4.092, "fresh_p50_ms": 1.74, "fresh_p99_ms": 3.6, "fresh_secs": 0.059, "keepalive_erro
+{"bytes": 18480103424, "dir": "up", "gbps": 29.56, "intervals": [30.467, 29.78, 28.404, 29.511, 30.149, 27.716, 29.259, 29.88, 30.3, 30.216], "secs": 5.00139187
+{"bytes": 3509583872, "dir": "down", "gbps": 6.095, "intervals": [6.311, 5.463, 5.963, 6.239, 6.21, 6.306, 6.404, 5.922, 6.133], "secs": 4.606602497, "test": "b
+{"max_ms": 22.522, "mean_ms": 0.078, "min_ms": 0.047, "n": 38334, "p50_ms": 0.074, "p95_ms": 0.105, "p99_ms": 0.131, "test": "rr", "cell": "B-65520", "round": 1
+{"errors": 0, "max_ms": 23.848, "mean_ms": 0.122, "min_ms": 0.066, "n": 24548, "p50_ms": 0.108, "p95_ms": 0.222, "p99_ms": 0.265, "test": "httprr", "cell": "B-6
+{"errors": 1, "first_error": "dial tcp 192.168.127.254:7003: i/o timeout", "max_ms": 0.599, "mean_ms": 0.202, "min_ms": 0.143, "n": 3153, "p50_ms": 0.197, "p95_
+{"error_kinds": {"i/o timeout": 441}, "errors": 441, "max_ms": 15.73, "mean_ms": 2.027, "min_ms": 0.161, "n": 1559, "over_1s": 0, "over_5s": 0, "p50_ms": 1.097,
+== round 1 cell C-1500 (12:19:37, load 6.44)
+{"big_gbps": 1.535, "big_secs": 0.547, "fresh_errors": 0, "fresh_max_ms": 6.543, "fresh_p50_ms": 2.955, "fresh_p99_ms": 5.32, "fresh_secs": 0.101, "keepalive_er
+{"bytes": 3871342592, "dir": "up", "gbps": 6.187, "intervals": [6.14, 6.073, 6.476, 6.073, 5.687, 6.392, 6.14, 6.291, 6.744, 5.906], "secs": 5.005703336, "test"
+{"bytes": 987758592, "dir": "down", "gbps": 1.577, "intervals": [1.508, 1.599, 1.63, 1.717, 1.609, 1.42, 1.101, 1.693, 1.752, 1.735], "secs": 5.011512003, "test
+{"max_ms": 25.156, "mean_ms": 0.095, "min_ms": 0.068, "n": 31679, "p50_ms": 0.086, "p95_ms": 0.135, "p99_ms": 0.157, "test": "rr", "cell": "C-1500", "round": 1,
+{"errors": 0, "max_ms": 19.356, "mean_ms": 0.14, "min_ms": 0.077, "n": 21386, "p50_ms": 0.125, "p95_ms": 0.229, "p99_ms": 0.304, "test": "httprr", "cell": "C-15
+{"errors": 1, "first_error": "dial tcp 198.18.0.10:7003: i/o timeout", "max_ms": 0.742, "mean_ms": 0.257, "min_ms": 0.174, "n": 1989, "p50_ms": 0.25, "p95_ms": 
+{"error_kinds": {"i/o timeout": 186}, "errors": 186, "max_ms": 14.919, "mean_ms": 5.224, "min_ms": 0.722, "n": 1814, "over_1s": 0, "over_5s": 0, "p50_ms": 4.877
+== round 1 cell C-65520 (12:20:12, load 6.56)
+{"big_gbps": 4.25, "big_secs": 0.197, "fresh_errors": 0, "fresh_max_ms": 6.173, "fresh_p50_ms": 2.195, "fresh_p99_ms": 4.416, "fresh_secs": 0.075, "keepalive_er
+{"bytes": 4180672512, "dir": "up", "gbps": 6.68, "intervals": [6.845, 6.627, 6.677, 7.114, 6.828, 6.275, 6.275, 6.392, 6.761, 7.08], "secs": 5.006419086, "test"
+{"bytes": 3363831808, "dir": "down", "gbps": 5.379, "intervals": [5.253, 4.907, 5.484, 5.392, 5.42, 5.662, 5.56, 5.152, 5.618, 5.345], "secs": 5.002515585, "tes
+{"max_ms": 23.413, "mean_ms": 0.095, "min_ms": 0.067, "n": 31529, "p50_ms": 0.087, "p95_ms": 0.133, "p99_ms": 0.153, "test": "rr", "cell": "C-65520", "round": 1
+{"errors": 0, "max_ms": 22.018, "mean_ms": 0.143, "min_ms": 0.076, "n": 20973, "p50_ms": 0.129, "p95_ms": 0.234, "p99_ms": 0.304, "test": "httprr", "cell": "C-6
+{"errors": 1, "first_error": "dial tcp 198.18.0.10:7003: i/o timeout", "max_ms": 2.148, "mean_ms": 0.261, "min_ms": 0.17, "n": 3118, "p50_ms": 0.257, "p95_ms": 
+{"error_kinds": {"i/o timeout": 449}, "errors": 449, "max_ms": 17.394, "mean_ms": 3.092, "min_ms": 0.19, "n": 1551, "over_1s": 0, "over_5s": 0, "p50_ms": 1.816,
+== round 1 cell D (12:20:58, load 5.34)
+{"big_gbps": 6.952, "big_secs": 0.121, "fresh_errors": 1, "fresh_max_ms": 6.608, "fresh_p50_ms": 2.825, "fresh_p99_ms": 5.856, "fresh_secs": 0.093, "keepalive_e
+{"bytes": 5454692352, "dir": "up", "gbps": 8.717, "intervals": [8.993, 9.009, 9.328, 9.227, 8.053, 8.623, 8.959, 8.355, 8.02, 8.691], "secs": 5.005858544, "test
+{"bytes": 4007657472, "dir": "down", "gbps": 6.408, "intervals": [5.921, 6.323, 6.37, 6.687, 5.956, 6.934, 6.127, 6.43, 6.832, 6.5], "secs": 5.003464878, "test"
+{"max_ms": 21.447, "mean_ms": 0.092, "min_ms": 0.056, "n": 32616, "p50_ms": 0.084, "p95_ms": 0.139, "p99_ms": 0.172, "test": "rr", "cell": "D", "round": 1, "nam
+{"errors": 0, "max_ms": 26.519, "mean_ms": 0.151, "min_ms": 0.079, "n": 19796, "p50_ms": 0.14, "p95_ms": 0.242, "p99_ms": 0.319, "test": "httprr", "cell": "D", 
+{"errors": 0, "first_error": "", "max_ms": 22.399, "mean_ms": 0.417, "min_ms": 0.275, "n": 7034, "p50_ms": 0.395, "p95_ms": 0.581, "p99_ms": 0.678, "per_s": 234
+{"error_kinds": {"EOF": 1, "connection reset by peer": 41}, "errors": 42, "max_ms": 84.528, "mean_ms": 29.581, "min_ms": 0.92, "n": 1958, "over_1s": 0, "over_5s
+== round 1 cell F-65520 (12:21:26, load 5.68)
+{"big_gbps": 10.732, "big_secs": 0.078, "fresh_errors": 0, "fresh_max_ms": 3.572, "fresh_p50_ms": 1.671, "fresh_p99_ms": 3.375, "fresh_secs": 0.057, "keepalive_
+{"bytes": 21558722560, "dir": "up", "gbps": 34.484, "intervals": [33.37, 34.108, 34.075, 34.83, 33.269, 35.584, 34.98, 35.35, 34.913, 34.46], "secs": 5.00141512
+{"bytes": 12084838400, "dir": "down", "gbps": 20.837, "intervals": [18.992, 21.204, 21.136, 20.954, 19.868, 21.88, 20.84, 21.684, 21.123], "secs": 4.639865776, 
+{"max_ms": 22.808, "mean_ms": 0.075, "min_ms": 0.042, "n": 39847, "p50_ms": 0.071, "p95_ms": 0.103, "p99_ms": 0.122, "test": "rr", "cell": "F-65520", "round": 1
+{"errors": 0, "max_ms": 24.181, "mean_ms": 0.124, "min_ms": 0.066, "n": 24174, "p50_ms": 0.109, "p95_ms": 0.216, "p99_ms": 0.292, "test": "httprr", "cell": "F-6
+{"errors": 1, "first_error": "dial tcp 192.168.127.254:7003: i/o timeout", "max_ms": 0.743, "mean_ms": 0.229, "min_ms": 0.148, "n": 2043, "p50_ms": 0.221, "p95_
+{"error_kinds": {"i/o timeout": 472}, "errors": 472, "max_ms": 11.176, "mean_ms": 2.418, "min_ms": 0.185, "n": 1528, "over_1s": 0, "over_5s": 0, "p50_ms": 2.024
+== round 1 cell T-65520 (12:22:10, load 5.35)
+{"big_gbps": 12.798, "big_secs": 0.066, "fresh_errors": 0, "fresh_max_ms": 4.748, "fresh_p50_ms": 1.805, "fresh_p99_ms": 4.048, "fresh_secs": 0.062, "keepalive_
+{"bytes": 17007902720, "dir": "up", "gbps": 27.204, "intervals": [27.8, 27.146, 26.927, 26.542, 26.542, 27.867, 27.666, 27.615, 27.347, 26.676], "secs": 5.00151
+{"bytes": 8747220992, "dir": "down", "gbps": 13.187, "intervals": [13.91, 13.562, 13.609, 13.619, 13.708, 12.379, 12.444, 12.813, 12.505, 13.249], "secs": 5.306
+{"max_ms": 22.806, "mean_ms": 0.091, "min_ms": 0.058, "n": 32737, "p50_ms": 0.087, "p95_ms": 0.13, "p99_ms": 0.155, "test": "rr", "cell": "T-65520", "round": 1,
+{"errors": 0, "max_ms": 23.58, "mean_ms": 0.133, "min_ms": 0.066, "n": 22467, "p50_ms": 0.119, "p95_ms": 0.226, "p99_ms": 0.307, "test": "httprr", "cell": "T-65
+{"errors": 0, "first_error": "", "max_ms": 1042.697, "mean_ms": 0.574, "min_ms": 0.16, "n": 6276, "p50_ms": 0.24, "p95_ms": 0.317, "p99_ms": 0.374, "per_s": 171
+{"error_kinds": {}, "errors": 0, "max_ms": 1052.651, "mean_ms": 23.04, "min_ms": 0.861, "n": 2000, "over_1s": 26, "over_5s": 0, "p50_ms": 8.395, "p95_ms": 20.55
+== round 1 cell N-1500 (12:22:39, load 5.93)
+{"bytes": 1826619392, "dir": "up", "gbps": 2.917, "intervals": [3.037, 2.902, 3.003, 2.97, 2.936, 2.768, 2.919, 2.902, 2.852, 2.936], "secs": 5.008822711, "test
+{"bytes": 1181745152, "dir": "down", "gbps": 1.783, "intervals": [1.919, 1.781, 1.816, 1.732, 1.786, 1.771, 1.804, 1.712, 1.74, 1.778], "secs": 5.302522652, "te
+{"max_ms": 25.979, "mean_ms": 0.088, "min_ms": 0.054, "n": 34086, "p50_ms": 0.083, "p95_ms": 0.118, "p99_ms": 0.146, "test": "rr", "cell": "N-1500", "round": 1,
+== round 1 cell S-1500 (12:22:58, load 5.92)
+{"bytes": 16928210944, "dir": "up", "gbps": 27.08, "intervals": [27.515, 27.766, 26.827, 26.323, 27.297, 27.431, 26.978, 27.38, 26.86, 26.474], "secs": 5.001024
+{"bytes": 1105199104, "dir": "down", "gbps": 1.681, "intervals": [1.723, 1.764, 1.782, 1.67, 1.621, 1.513, 1.601, 1.685, 1.654, 1.674], "secs": 5.259811297, "te
+{"max_ms": 20.374, "mean_ms": 0.074, "min_ms": 0.048, "n": 40551, "p50_ms": 0.069, "p95_ms": 0.105, "p99_ms": 0.123, "test": "rr", "cell": "S-1500", "round": 1,
+== round 1 cell S-65520 (12:23:19, load 6.06)
+{"bytes": 16805527552, "dir": "up", "gbps": 26.88, "intervals": [25.266, 26.693, 27.666, 27.028, 27.364, 27.414, 26.743, 27.213, 26.206, 27.297], "secs": 5.0017
+{"bytes": 8680112128, "dir": "down", "gbps": 13.147, "intervals": [14.86, 13.667, 13.268, 12.955, 12.976, 12.807, 12.767, 12.934, 13.15, 12.337], "secs": 5.2819
+{"max_ms": 23.851, "mean_ms": 0.082, "min_ms": 0.049, "n": 36534, "p50_ms": 0.075, "p95_ms": 0.116, "p99_ms": 0.14, "test": "rr", "cell": "S-65520", "round": 1,
+== round 1 cell G-65520 (12:23:38, load 6.18)
+{"bytes": 17088643072, "dir": "up", "gbps": 27.335, "intervals": [26.927, 27.33, 27.313, 27.498, 26.29, 27.431, 27.414, 27.615, 27.699, 27.901], "secs": 5.00128
+{"bytes": 9948889088, "dir": "down", "gbps": 15.223, "intervals": [16.509, 16.573, 15.605, 14.054, 14.326, 13.864, 14.892, 14.002, 15.572, 16.602], "secs": 5.22
+{"max_ms": 13.346, "mean_ms": 0.079, "min_ms": 0.051, "n": 37894, "p50_ms": 0.072, "p95_ms": 0.112, "p99_ms": 0.144, "test": "rr", "cell": "G-65520", "round": 1
+== round 1 cell Q-1500 (12:23:59, load 6.95)
+{"bytes": 17427333120, "dir": "up", "gbps": 27.877, "intervals": [28.119, 26.374, 27.716, 27.833, 27.901, 28.588, 28.572, 26.709, 28.454, 28.572], "secs": 5.001
+{"bytes": 2096103424, "dir": "down", "gbps": 3.53, "intervals": [3.628, 3.616, 3.569, 3.667, 3.747, 3.422, 3.376, 3.396, 3.534], "secs": 4.750612742, "test": "b
+{"max_ms": 22.62, "mean_ms": 0.078, "min_ms": 0.048, "n": 38550, "p50_ms": 0.073, "p95_ms": 0.108, "p99_ms": 0.13, "test": "rr", "cell": "Q-1500", "round": 1, "
+== round 1 cell Q-65520 (12:24:19, load 8.12)
+{"bytes": 15795748864, "dir": "up", "gbps": 25.266, "intervals": [27.162, 22.7, 18.187, 25.25, 27.716, 26.642, 27.263, 27.196, 24.361, 26.256], "secs": 5.001411
+{"bytes": 9235857408, "dir": "down", "gbps": 15.631, "intervals": [13.349, 14.375, 15.279, 15.904, 16.551, 17.113, 16.619, 17.012, 15.403], "secs": 4.726861715,
+{"max_ms": 21.224, "mean_ms": 0.082, "min_ms": 0.054, "n": 36730, "p50_ms": 0.075, "p95_ms": 0.117, "p99_ms": 0.145, "test": "rr", "cell": "Q-65520", "round": 1
+== round 1 cell H-1500 (12:24:40, load 7.37)
+{"bytes": 17921212416, "dir": "up", "gbps": 28.653, "intervals": [28.236, 28.437, 28.706, 28.32, 26.458, 27.884, 29.025, 29.343, 31.172, 29.159], "secs": 5.0037
+{"bytes": 1143996416, "dir": "down", "gbps": 1.813, "intervals": [1.851, 1.88, 1.688, 1.801, 1.704, 1.901, 1.895, 1.854, 1.72, 1.844], "secs": 5.04685342, "test
+{"max_ms": 25.465, "mean_ms": 0.098, "min_ms": 0.061, "n": 30427, "p50_ms": 0.089, "p95_ms": 0.142, "p99_ms": 0.173, "test": "rr", "cell": "H-1500", "round": 1,
+== round 1 cell H-65520 (12:25:01, load 8.30)
+{"bytes": 17527996416, "dir": "up", "gbps": 28.016, "intervals": [28.941, 27.783, 27.615, 28.538, 27.716, 28.203, 27.498, 29.092, 27.397, 27.666], "secs": 5.005
+{"bytes": 7247757312, "dir": "down", "gbps": 11.582, "intervals": [11.958, 11.335, 11.629, 11.575, 10.172, 11.41, 11.751, 12.005, 11.985, 11.988], "secs": 5.006
+{"max_ms": 11.342, "mean_ms": 0.096, "min_ms": 0.06, "n": 31162, "p50_ms": 0.086, "p95_ms": 0.139, "p99_ms": 0.176, "test": "rr", "cell": "H-65520", "round": 1,
+round 2: lock after 0s (12:25:22)
+== round 2 cell A-stock-1500 (12:25:22, load 9.00)
+{"big_gbps": 1.555, "big_secs": 0.539, "fresh_errors": 0, "fresh_max_ms": 7.068, "fresh_p50_ms": 3.218, "fresh_p99_ms": 6.046, "fresh_secs": 0.111, "keepalive_e
+{"bytes": 16791896064, "dir": "up", "gbps": 26.859, "intervals": [25.736, 26.407, 26.072, 27.481, 27.129, 27.28, 27.112, 27.531, 26.407, 27.515], "secs": 5.0015
+{"bytes": 1058013184, "dir": "down", "gbps": 1.816, "intervals": [1.694, 1.78, 1.8, 1.878, 1.768, 1.821, 1.801, 1.893, 1.914], "secs": 4.661278095, "test": "bul
+{"max_ms": 21.267, "mean_ms": 0.084, "min_ms": 0.057, "n": 35745, "p50_ms": 0.078, "p95_ms": 0.118, "p99_ms": 0.143, "test": "rr", "cell": "A-stock-1500", "roun
+{"errors": 0, "max_ms": 18.417, "mean_ms": 0.124, "min_ms": 0.066, "n": 24172, "p50_ms": 0.11, "p95_ms": 0.212, "p99_ms": 0.282, "test": "httprr", "cell": "A-st
+{"errors": 1, "first_error": "dial tcp 192.168.127.254:7003: i/o timeout", "max_ms": 0.715, "mean_ms": 0.225, "min_ms": 0.16, "n": 1200, "p50_ms": 0.22, "p95_ms
+{"error_kinds": {"i/o timeout": 184}, "errors": 184, "max_ms": 21.178, "mean_ms": 2.885, "min_ms": 0.354, "n": 1816, "over_1s": 0, "over_5s": 0, "p50_ms": 1.165
+== round 2 cell A-stock-65520 (12:25:57, load 7.68)
+{"big_gbps": 12.487, "big_secs": 0.067, "fresh_errors": 0, "fresh_max_ms": 4.868, "fresh_p50_ms": 1.901, "fresh_p99_ms": 3.822, "fresh_secs": 0.065, "keepalive_
+{"bytes": 17025728512, "dir": "up", "gbps": 27.231, "intervals": [27.666, 27.934, 27.565, 26.038, 27.531, 27.464, 28.655, 26.474, 27.33, 25.753], "secs": 5.0019
+{"bytes": 9851371520, "dir": "down", "gbps": 16.799, "intervals": [14.416, 15.393, 15.695, 17.076, 17.542, 15.519, 18.157, 18.52, 18.381], "secs": 4.691284574, 
+{"max_ms": 20.083, "mean_ms": 0.078, "min_ms": 0.049, "n": 38402, "p50_ms": 0.073, "p95_ms": 0.111, "p99_ms": 0.132, "test": "rr", "cell": "A-stock-65520", "rou
+{"errors": 0, "max_ms": 22.01, "mean_ms": 0.126, "min_ms": 0.068, "n": 23831, "p50_ms": 0.111, "p95_ms": 0.218, "p99_ms": 0.302, "test": "httprr", "cell": "A-st
+{"errors": 1, "first_error": "dial tcp 192.168.127.254:7003: i/o timeout", "max_ms": 2.714, "mean_ms": 0.235, "min_ms": 0.163, "n": 3109, "p50_ms": 0.228, "p95_
+{"error_kinds": {"i/o timeout": 443}, "errors": 443, "max_ms": 18.541, "mean_ms": 3.017, "min_ms": 0.208, "n": 1557, "over_1s": 0, "over_5s": 0, "p50_ms": 1.31,
+== round 2 cell A-1500 (12:26:41, load 7.47)
+{"big_gbps": 1.745, "big_secs": 0.481, "fresh_errors": 0, "fresh_max_ms": 6.83, "fresh_p50_ms": 2.672, "fresh_p99_ms": 4.896, "fresh_secs": 0.092, "keepalive_er
+{"bytes": 17057185792, "dir": "up", "gbps": 27.285, "intervals": [26.172, 26.709, 27.397, 27.934, 28.203, 27.699, 26.34, 27.766, 27.38, 27.313], "secs": 5.00115
+{"bytes": 1195376640, "dir": "down", "gbps": 1.793, "intervals": [2.007, 1.925, 1.806, 1.689, 1.83, 1.812, 1.684, 1.704, 1.826, 1.604], "secs": 5.334853389, "te
+{"max_ms": 23.961, "mean_ms": 0.08, "min_ms": 0.057, "n": 37317, "p50_ms": 0.072, "p95_ms": 0.119, "p99_ms": 0.144, "test": "rr", "cell": "A-1500", "round": 2, 
+{"errors": 0, "max_ms": 14.514, "mean_ms": 0.125, "min_ms": 0.068, "n": 23987, "p50_ms": 0.109, "p95_ms": 0.213, "p99_ms": 0.293, "test": "httprr", "cell": "A-1
+{"errors": 1, "first_error": "dial tcp 192.168.127.254:7003: i/o timeout", "max_ms": 2.077, "mean_ms": 0.21, "min_ms": 0.157, "n": 2367, "p50_ms": 0.203, "p95_m
+{"error_kinds": {"i/o timeout": 321}, "errors": 321, "max_ms": 17.517, "mean_ms": 3.689, "min_ms": 0.172, "n": 1679, "over_1s": 0, "over_5s": 0, "p50_ms": 2.428
+== round 2 cell A-4096 (12:27:21, load 5.41)
+{"big_gbps": 3.342, "big_secs": 0.251, "fresh_errors": 0, "fresh_max_ms": 5.314, "fresh_p50_ms": 2.181, "fresh_p99_ms": 4.414, "fresh_secs": 0.075, "keepalive_e
+{"bytes": 16095641600, "dir": "up", "gbps": 25.745, "intervals": [26.424, 26.491, 26.927, 25.602, 26.709, 25.77, 25.988, 26.642, 26.021, 20.955], "secs": 5.0014
+{"bytes": 2268069888, "dir": "down", "gbps": 3.639, "intervals": [3.734, 3.96, 3.7, 3.524, 3.739, 3.193, 3.565, 3.573, 3.69], "secs": 4.986798581, "test": "bulk
+{"max_ms": 21.447, "mean_ms": 0.084, "min_ms": 0.056, "n": 35849, "p50_ms": 0.078, "p95_ms": 0.117, "p99_ms": 0.131, "test": "rr", "cell": "A-4096", "round": 2,
+{"error": "Get \"http://192.168.127.254:7004/rr\": dial tcp 192.168.127.254:7004: i/o timeout", "test": "httprr", "cell": "A-4096", "round": 2, "name": "httprr"
+{"errors": 1, "first_error": "dial tcp 192.168.127.254:7003: i/o timeout", "max_ms": 24.584, "mean_ms": 0.591, "min_ms": 0.235, "n": 3078, "p50_ms": 0.552, "p95
+{"error_kinds": {"i/o timeout": 398}, "errors": 398, "max_ms": 21.461, "mean_ms": 6.69, "min_ms": 0.284, "n": 1602, "over_1s": 0, "over_5s": 0, "p50_ms": 6.107,
+== round 2 cell A-9000 (12:28:09, load 11.00)
+{"big_gbps": 4.407, "big_secs": 0.19, "fresh_errors": 0, "fresh_max_ms": 13.112, "fresh_p50_ms": 3.465, "fresh_p99_ms": 9.304, "fresh_secs": 0.132, "keepalive_e
+{"bytes": 10530848768, "dir": "up", "gbps": 16.835, "intervals": [15.72, 18.69, 15.435, 15.989, 15.854, 17.197, 17.113, 17.18, 16.911, 18.388], "secs": 5.004136
+{"bytes": 3178233856, "dir": "down", "gbps": 5.226, "intervals": [5.198, 5.38, 5.379, 5.258, 5.27, 5.503, 4.97, 4.972, 5.315], "secs": 4.865441204, "test": "bul
+{"max_ms": 13.947, "mean_ms": 0.261, "min_ms": 0.067, "n": 11488, "p50_ms": 0.209, "p95_ms": 0.502, "p99_ms": 1.198, "test": "rr", "cell": "A-9000", "round": 2,
+{"errors": 0, "max_ms": 22.912, "mean_ms": 0.42, "min_ms": 0.098, "n": 7140, "p50_ms": 0.33, "p95_ms": 0.922, "p99_ms": 1.956, "test": "httprr", "cell": "A-9000
+{"errors": 1, "first_error": "dial tcp 192.168.127.254:7003: i/o timeout", "max_ms": 13.092, "mean_ms": 0.905, "min_ms": 0.265, "n": 3155, "p50_ms": 0.737, "p95
+{"error_kinds": {"i/o timeout": 505}, "errors": 505, "max_ms": 23.823, "mean_ms": 5.325, "min_ms": 0.356, "n": 1495, "over_1s": 0, "over_5s": 0, "p50_ms": 4.074
+== round 2 cell A-16384 (12:28:58, load 13.78)
+{"big_gbps": 5.945, "big_secs": 0.141, "fresh_errors": 0, "fresh_max_ms": 8.526, "fresh_p50_ms": 2.442, "fresh_p99_ms": 5.812, "fresh_secs": 0.086, "keepalive_e
+{"bytes": 12634292224, "dir": "up", "gbps": 20.209, "intervals": [19.847, 19.613, 21.492, 19.478, 16.861, 20.317, 20.217, 18.958, 21.81, 23.555], "secs": 5.0014
+{"bytes": 4395630592, "dir": "down", "gbps": 6.767, "intervals": [8.129, 7.749, 6.336, 6.26, 7.076, 6.118, 6.294, 6.696, 6.495, 6.61], "secs": 5.196217234, "tes
+{"max_ms": 18.132, "mean_ms": 0.184, "min_ms": 0.058, "n": 16262, "p50_ms": 0.173, "p95_ms": 0.29, "p99_ms": 0.382, "test": "rr", "cell": "A-16384", "round": 2,
+{"errors": 0, "max_ms": 14.744, "mean_ms": 0.276, "min_ms": 0.078, "n": 10879, "p50_ms": 0.251, "p95_ms": 0.47, "p99_ms": 0.628, "test": "httprr", "cell": "A-16
+{"errors": 1, "first_error": "dial tcp 192.168.127.254:7003: i/o timeout", "max_ms": 18.966, "mean_ms": 0.527, "min_ms": 0.189, "n": 3162, "p50_ms": 0.51, "p95_
+{"error_kinds": {"i/o timeout": 554}, "errors": 554, "max_ms": 17.832, "mean_ms": 3.921, "min_ms": 0.286, "n": 1446, "over_1s": 0, "over_5s": 0, "p50_ms": 2.806
+== round 2 cell A-65520 (12:29:44, load 15.49)
+{"big_gbps": 8.382, "big_secs": 0.1, "fresh_errors": 0, "fresh_max_ms": 5.382, "fresh_p50_ms": 2.21, "fresh_p99_ms": 4.7, "fresh_secs": 0.076, "keepalive_errors
+{"bytes": 13532921856, "dir": "up", "gbps": 21.647, "intervals": [20.602, 20.938, 21.257, 20.753, 21.223, 23.32, 24.948, 22.834, 20.787, 19.864], "secs": 5.0013
+{"bytes": 6470762496, "dir": "down", "gbps": 9.674, "intervals": [10.503, 11.045, 9.501, 8.71, 10.032, 9.748, 9.414, 9.556, 9.001, 9.231], "secs": 5.351080069, 
+{"max_ms": 18.439, "mean_ms": 0.173, "min_ms": 0.059, "n": 17303, "p50_ms": 0.163, "p95_ms": 0.276, "p99_ms": 0.383, "test": "rr", "cell": "A-65520", "round": 2
+{"errors": 0, "max_ms": 19.343, "mean_ms": 0.297, "min_ms": 0.091, "n": 10087, "p50_ms": 0.265, "p95_ms": 0.508, "p99_ms": 0.71, "test": "httprr", "cell": "A-65
+{"errors": 1, "first_error": "dial tcp 192.168.127.254:7003: i/o timeout", "max_ms": 13.891, "mean_ms": 0.539, "min_ms": 0.175, "n": 3185, "p50_ms": 0.522, "p95
+{"error_kinds": {"i/o timeout": 425}, "errors": 425, "max_ms": 15.489, "mean_ms": 4.132, "min_ms": 0.323, "n": 1575, "over_1s": 0, "over_5s": 0, "p50_ms": 3.093
+== round 2 cell B-1500 (12:30:31, load 14.87)
+{"big_gbps": 1.366, "big_secs": 0.614, "fresh_errors": 0, "fresh_max_ms": 7.675, "fresh_p50_ms": 3.07, "fresh_p99_ms": 6.282, "fresh_secs": 0.107, "keepalive_er
+{"bytes": 11529093120, "dir": "up", "gbps": 18.438, "intervals": [17.197, 16.995, 20.636, 15.72, 15.234, 24.478, 18.472, 19.831, 18.153, 17.75], "secs": 5.00226
+{"bytes": 852492288, "dir": "down", "gbps": 1.347, "intervals": [1.297, 1.488, 1.288, 1.325, 1.945, 1.275, 1.056, 1.282, 1.23, 1.278], "secs": 5.062868818, "tes
+{"max_ms": 12.131, "mean_ms": 0.177, "min_ms": 0.06, "n": 16930, "p50_ms": 0.161, "p95_ms": 0.292, "p99_ms": 0.479, "test": "rr", "cell": "B-1500", "round": 2, 
+{"errors": 0, "max_ms": 11.331, "mean_ms": 0.129, "min_ms": 0.069, "n": 23183, "p50_ms": 0.115, "p95_ms": 0.223, "p99_ms": 0.303, "test": "httprr", "cell": "B-1
+{"errors": 1, "first_error": "dial tcp 192.168.127.254:7003: i/o timeout", "max_ms": 0.837, "mean_ms": 0.241, "min_ms": 0.15, "n": 3094, "p50_ms": 0.233, "p95_m
+{"error_kinds": {"i/o timeout": 405}, "errors": 405, "max_ms": 13.422, "mean_ms": 2.239, "min_ms": 0.193, "n": 1595, "over_1s": 0, "over_5s": 0, "p50_ms": 1.243
+== round 2 cell B-65520 (12:31:17, load 12.04)
+{"big_gbps": 5.135, "big_secs": 0.163, "fresh_errors": 0, "fresh_max_ms": 5.029, "fresh_p50_ms": 1.761, "fresh_p99_ms": 3.703, "fresh_secs": 0.061, "keepalive_e
+{"bytes": 18761121792, "dir": "up", "gbps": 30.008, "intervals": [29.763, 28.773, 28.823, 29.377, 29.947, 30.417, 30.283, 29.595, 31.625, 31.575], "secs": 5.001
+{"bytes": 3137339392, "dir": "down", "gbps": 4.912, "intervals": [5.581, 5.158, 5.388, 4.872, 5.257, 5.236, 4.618, 5.145, 4.806, 3.734], "secs": 5.109996326, "t
+{"max_ms": 18.279, "mean_ms": 0.198, "min_ms": 0.067, "n": 15134, "p50_ms": 0.179, "p95_ms": 0.322, "p99_ms": 0.546, "test": "rr", "cell": "B-65520", "round": 2
+{"errors": 0, "max_ms": 19.093, "mean_ms": 0.299, "min_ms": 0.084, "n": 10036, "p50_ms": 0.264, "p95_ms": 0.55, "p99_ms": 0.83, "test": "httprr", "cell": "B-655
+{"errors": 1, "first_error": "dial tcp 192.168.127.254:7003: i/o timeout", "max_ms": 3.315, "mean_ms": 0.637, "min_ms": 0.203, "n": 1334, "p50_ms": 0.598, "p95_
+{"error_kinds": {"i/o timeout": 200}, "errors": 200, "max_ms": 1066.278, "mean_ms": 17.354, "min_ms": 0.331, "n": 1800, "over_1s": 12, "over_5s": 0, "p50_ms": 9
+== round 2 cell C-1500 (12:31:54, load 12.20)
+{"big_gbps": 1.015, "big_secs": 0.827, "fresh_errors": 0, "fresh_max_ms": 25.456, "fresh_p50_ms": 3.938, "fresh_p99_ms": 23.39, "fresh_secs": 0.151, "keepalive_
+{"bytes": 2086666240, "dir": "up", "gbps": 3.332, "intervals": [3.641, 3.104, 3.473, 3.506, 2.919, 2.902, 3.725, 3.607, 3.104, 3.389], "secs": 5.009616836, "tes
+{"bytes": 682622976, "dir": "down", "gbps": 1.087, "intervals": [1.22, 0.831, 1.211, 1.005, 1.029, 1.109, 1.028, 1.364, 1.072, 1.011], "secs": 5.025427336, "tes
+{"max_ms": 24.099, "mean_ms": 0.246, "min_ms": 0.081, "n": 12184, "p50_ms": 0.216, "p95_ms": 0.397, "p99_ms": 0.722, "test": "rr", "cell": "C-1500", "round": 2,
+{"errors": 0, "max_ms": 17.374, "mean_ms": 0.34, "min_ms": 0.098, "n": 8812, "p50_ms": 0.314, "p95_ms": 0.591, "p99_ms": 0.84, "test": "httprr", "cell": "C-1500
+{"errors": 1, "first_error": "dial tcp 198.18.0.10:7003: i/o timeout", "max_ms": 3.169, "mean_ms": 0.589, "min_ms": 0.216, "n": 3076, "p50_ms": 0.561, "p95_ms":
+{"error_kinds": {"i/o timeout": 550}, "errors": 550, "max_ms": 29.065, "mean_ms": 5.201, "min_ms": 0.281, "n": 1450, "over_1s": 0, "over_5s": 0, "p50_ms": 2.376
+== round 2 cell C-65520 (12:32:42, load 13.81)
+{"big_gbps": 2.434, "big_secs": 0.345, "fresh_errors": 0, "fresh_max_ms": 15.116, "fresh_p50_ms": 4.747, "fresh_p99_ms": 12.678, "fresh_secs": 0.17, "keepalive_
+{"bytes": 1848639488, "dir": "up", "gbps": 2.948, "intervals": [2.919, 3.372, 2.835, 3.305, 3.322, 3.07, 2.986, 3.104, 2.399, 2.248], "secs": 5.017318794, "test
+{"bytes": 1496317952, "dir": "down", "gbps": 2.392, "intervals": [1.827, 2.249, 2.209, 2.628, 2.43, 2.649, 2.618, 2.455, 2.634, 2.209], "secs": 5.004501086, "te
+{"max_ms": 19.49, "mean_ms": 0.272, "min_ms": 0.075, "n": 11009, "p50_ms": 0.241, "p95_ms": 0.454, "p99_ms": 0.816, "test": "rr", "cell": "C-65520", "round": 2,
+{"errors": 0, "max_ms": 19.744, "mean_ms": 0.466, "min_ms": 0.095, "n": 6438, "p50_ms": 0.353, "p95_ms": 0.939, "p99_ms": 2.572, "test": "httprr", "cell": "C-65
+{"errors": 1, "first_error": "dial tcp 198.18.0.10:7003: i/o timeout", "max_ms": 23.066, "mean_ms": 0.595, "min_ms": 0.235, "n": 3092, "p50_ms": 0.548, "p95_ms"
+{"error_kinds": {"i/o timeout": 411}, "errors": 411, "max_ms": 22.423, "mean_ms": 6.052, "min_ms": 0.313, "n": 1589, "over_1s": 0, "over_5s": 0, "p50_ms": 5.108
+== round 2 cell D (12:33:29, load 14.63)
+{"big_gbps": 2.909, "big_secs": 0.288, "fresh_errors": 0, "fresh_max_ms": 10.549, "fresh_p50_ms": 4.887, "fresh_p99_ms": 9.505, "fresh_secs": 0.161, "keepalive_
+{"bytes": 1858076672, "dir": "up", "gbps": 2.959, "intervals": [3.053, 3.07, 2.819, 2.919, 2.634, 2.902, 3.188, 2.936, 3.339, 2.852], "secs": 5.023762752, "test
+{"bytes": 1794113536, "dir": "down", "gbps": 2.866, "intervals": [2.907, 2.84, 2.807, 2.967, 2.9, 2.898, 2.608, 2.734, 3.077, 2.926], "secs": 5.008558461, "test
+{"max_ms": 18.443, "mean_ms": 0.226, "min_ms": 0.075, "n": 13268, "p50_ms": 0.218, "p95_ms": 0.329, "p99_ms": 0.43, "test": "rr", "cell": "D", "round": 2, "name
+{"errors": 0, "max_ms": 17.201, "mean_ms": 0.361, "min_ms": 0.118, "n": 8295, "p50_ms": 0.329, "p95_ms": 0.593, "p99_ms": 0.801, "test": "httprr", "cell": "D", 
+{"errors": 0, "first_error": "", "max_ms": 19.802, "mean_ms": 1.164, "min_ms": 0.449, "n": 2512, "p50_ms": 1.028, "p95_ms": 1.936, "p99_ms": 3.789, "per_s": 837
+{"error_kinds": {"connection reset by peer": 26}, "errors": 26, "max_ms": 178.888, "mean_ms": 52.558, "min_ms": 1.511, "n": 1974, "over_1s": 0, "over_5s": 0, "p
+== round 2 cell F-65520 (12:33:58, load 14.84)
+{"big_gbps": 9.478, "big_secs": 0.089, "fresh_errors": 0, "fresh_max_ms": 8.174, "fresh_p50_ms": 2.138, "fresh_p99_ms": 4.935, "fresh_secs": 0.074, "keepalive_e
+{"bytes": 11105468416, "dir": "up", "gbps": 17.761, "intervals": [21.072, 20.904, 20.854, 18.287, 18.841, 17.348, 11.023, 15.049, 15.838, 18.472], "secs": 5.002
+{"bytes": 8337227776, "dir": "down", "gbps": 14.3, "intervals": [12.192, 14.522, 14.64, 16.079, 14.581, 14.774, 14.19, 14.596, 13.477], "secs": 4.664322758, "te
+{"max_ms": 19.88, "mean_ms": 0.19, "min_ms": 0.053, "n": 15794, "p50_ms": 0.157, "p95_ms": 0.359, "p99_ms": 0.797, "test": "rr", "cell": "F-65520", "round": 2, 
+{"errors": 0, "max_ms": 19.112, "mean_ms": 0.331, "min_ms": 0.076, "n": 9067, "p50_ms": 0.273, "p95_ms": 0.663, "p99_ms": 1.253, "test": "httprr", "cell": "F-65
+{"errors": 1, "first_error": "dial tcp 192.168.127.254:7003: i/o timeout", "max_ms": 6.213, "mean_ms": 0.669, "min_ms": 0.272, "n": 1187, "p50_ms": 0.587, "p95_
+{"error_kinds": {"i/o timeout": 39}, "errors": 39, "max_ms": 1041.128, "mean_ms": 13.396, "min_ms": 2.989, "n": 1961, "over_1s": 11, "over_5s": 0, "p50_ms": 7.1
+== round 2 cell T-65520 (12:34:33, load 17.03)
+{"big_gbps": 12.297, "big_secs": 0.068, "fresh_errors": 0, "fresh_max_ms": 3.989, "fresh_p50_ms": 1.74, "fresh_p99_ms": 3.356, "fresh_secs": 0.06, "keepalive_er
+{"bytes": 17054040064, "dir": "up", "gbps": 27.278, "intervals": [27.196, 27.917, 27.817, 27.917, 26.29, 27.632, 27.8, 26.055, 26.86, 27.38], "secs": 5.00163533
+{"bytes": 8272216064, "dir": "down", "gbps": 12.483, "intervals": [12.6, 12.743, 13.021, 12.067, 12.457, 12.788, 12.29, 11.41, 13.319, 12.689], "secs": 5.301398
+{"max_ms": 14.404, "mean_ms": 0.079, "min_ms": 0.049, "n": 37716, "p50_ms": 0.074, "p95_ms": 0.113, "p99_ms": 0.133, "test": "rr", "cell": "T-65520", "round": 2
+{"errors": 0, "max_ms": 22.497, "mean_ms": 0.132, "min_ms": 0.067, "n": 22647, "p50_ms": 0.119, "p95_ms": 0.23, "p99_ms": 0.306, "test": "httprr", "cell": "T-65
+{"errors": 0, "first_error": "", "max_ms": 1065.641, "mean_ms": 0.625, "min_ms": 0.158, "n": 6049, "p50_ms": 0.268, "p95_ms": 0.41, "p99_ms": 0.645, "per_s": 15
+{"error_kinds": {}, "errors": 0, "max_ms": 1048.765, "mean_ms": 26.047, "min_ms": 0.69, "n": 2000, "over_1s": 31, "over_5s": 0, "p50_ms": 9.616, "p95_ms": 19.32
+== round 2 cell N-1500 (12:35:02, load 15.42)
+{"bytes": 1838153728, "dir": "up", "gbps": 2.935, "intervals": [3.221, 2.919, 2.886, 2.852, 2.835, 2.953, 3.037, 3.037, 2.953, 2.718], "secs": 5.010137669, "tes
+{"bytes": 1102053376, "dir": "down", "gbps": 1.73, "intervals": [1.665, 1.618, 1.713, 1.669, 1.593, 1.854, 1.787, 1.818, 1.86, 1.738], "secs": 5.095401163, "tes
+{"max_ms": 25.534, "mean_ms": 0.075, "min_ms": 0.056, "n": 39996, "p50_ms": 0.069, "p95_ms": 0.108, "p99_ms": 0.133, "test": "rr", "cell": "N-1500", "round": 2,
+== round 2 cell S-1500 (12:35:22, load 12.98)
+{"bytes": 16977494016, "dir": "up", "gbps": 27.157, "intervals": [27.733, 26.424, 27.464, 27.263, 27.347, 27.783, 27.062, 25.921, 27.196, 27.448], "secs": 5.001
+{"bytes": 1155530752, "dir": "down", "gbps": 1.743, "intervals": [1.758, 1.888, 1.919, 1.652, 1.722, 1.739, 1.889, 1.634, 1.656, 1.717], "secs": 5.30410675, "te
+{"max_ms": 21.533, "mean_ms": 0.079, "min_ms": 0.056, "n": 37909, "p50_ms": 0.074, "p95_ms": 0.109, "p99_ms": 0.128, "test": "rr", "cell": "S-1500", "round": 2,
+== round 2 cell S-65520 (12:35:42, load 10.90)
+{"bytes": 17438867456, "dir": "up", "gbps": 27.893, "intervals": [27.28, 27.817, 28.974, 29.243, 28.018, 26.877, 27.313, 27.582, 27.968, 27.951], "secs": 5.0016
+{"bytes": 8919187456, "dir": "down", "gbps": 14.514, "intervals": [15.613, 14.526, 13.659, 15.733, 14.435, 15.845, 14.899, 13.325, 13.578], "secs": 4.9160630130
+{"max_ms": 10.668, "mean_ms": 0.08, "min_ms": 0.057, "n": 37378, "p50_ms": 0.073, "p95_ms": 0.115, "p99_ms": 0.136, "test": "rr", "cell": "S-65520", "round": 2,
+== round 2 cell G-65520 (12:36:02, load 9.75)
+{"bytes": 17367564288, "dir": "up", "gbps": 27.78, "intervals": [27.75, 27.766, 27.565, 26.323, 28.538, 28.907, 28.806, 26.676, 27.766, 27.783], "secs": 5.00141
+{"bytes": 10100932608, "dir": "down", "gbps": 17.125, "intervals": [15.458, 15.986, 16.552, 17.404, 17.522, 17.54, 17.143, 17.211, 18.934], "secs": 4.718556089,
+{"max_ms": 25.083, "mean_ms": 0.073, "min_ms": 0.049, "n": 40964, "p50_ms": 0.069, "p95_ms": 0.099, "p99_ms": 0.124, "test": "rr", "cell": "G-65520", "round": 2
+== round 2 cell Q-1500 (12:36:21, load 9.45)
+{"bytes": 16482566144, "dir": "up", "gbps": 26.365, "intervals": [26.542, 25.535, 26.944, 27.129, 26.827, 26.76, 27.062, 26.961, 24.444, 25.518], "secs": 5.0013
+{"bytes": 2064646144, "dir": "down", "gbps": 3.123, "intervals": [3.179, 3.212, 3.396, 3.117, 2.909, 2.869, 3.056, 3.155, 3.266, 2.978], "secs": 5.289057142, "t
+{"max_ms": 28.9, "mean_ms": 0.074, "min_ms": 0.047, "n": 40358, "p50_ms": 0.066, "p95_ms": 0.109, "p99_ms": 0.143, "test": "rr", "cell": "Q-1500", "round": 2, "
+== round 2 cell Q-65520 (12:36:41, load 8.90)
+{"bytes": 17538482176, "dir": "up", "gbps": 28.052, "intervals": [27.783, 28.488, 28.001, 28.639, 28.135, 26.659, 28.353, 27.934, 28.27, 28.353], "secs": 5.0016
+{"bytes": 9100591104, "dir": "down", "gbps": 13.749, "intervals": [14.285, 14.317, 15.193, 13.238, 13.946, 14.365, 13.68, 13.371, 12.21, 12.896], "secs": 5.2951
+{"max_ms": 24.584, "mean_ms": 0.08, "min_ms": 0.047, "n": 37385, "p50_ms": 0.074, "p95_ms": 0.115, "p99_ms": 0.136, "test": "rr", "cell": "Q-65520", "round": 2,
+== round 2 cell H-1500 (12:37:01, load 8.61)
+{"bytes": 17681088512, "dir": "up", "gbps": 28.274, "intervals": [28.907, 28.404, 27.347, 28.337, 28.203, 28.018, 28.27, 28.655, 28.119, 28.639], "secs": 5.0027
+{"bytes": 1040187392, "dir": "down", "gbps": 1.65, "intervals": [1.758, 1.714, 1.617, 1.65, 1.498, 1.436, 1.574, 1.559, 1.815, 1.851], "secs": 5.043478961, "tes
+{"max_ms": 27.671, "mean_ms": 0.089, "min_ms": 0.062, "n": 33774, "p50_ms": 0.081, "p95_ms": 0.123, "p99_ms": 0.151, "test": "rr", "cell": "H-1500", "round": 2,
+== round 2 cell H-65520 (12:37:21, load 8.72)
+{"bytes": 18223202304, "dir": "up", "gbps": 29.134, "intervals": [29.578, 29.125, 29.578, 29.276, 28.186, 28.857, 28.068, 30.014, 29.595, 29.293], "secs": 5.003
+{"bytes": 7556038656, "dir": "down", "gbps": 12.075, "intervals": [11.492, 11.999, 11.561, 12.089, 12.153, 12.622, 12.171, 12.419, 12.323, 11.902], "secs": 5.00
+{"max_ms": 23.969, "mean_ms": 0.096, "min_ms": 0.059, "n": 31253, "p50_ms": 0.083, "p95_ms": 0.143, "p99_ms": 0.227, "test": "rr", "cell": "H-65520", "round": 2
+== round 2 cell native (12:37:42, load 9.00)
+{"big_gbps": 50.557, "big_secs": 0.017, "fresh_errors": 0, "fresh_max_ms": 3.416, "fresh_p50_ms": 1.014, "fresh_p99_ms": 2.319, "fresh_secs": 0.035, "keepalive_
+{"bytes": 28646047744, "dir": "up", "gbps": 45.827, "intervals": [49.744, 40.316, 44.896, 41.524, 49.795, 57.21, 50.684, 42.077, 40.785, 41.306], "secs": 5.0007
+{"bytes": 74512859136, "dir": "down", "gbps": 119.22, "intervals": [106.502, 93.516, 126.081, 117.793, 117.692, 115.844, 132.028, 134.205, 124.131], "secs": 5.0
+{"max_ms": 21.283, "mean_ms": 0.017, "min_ms": 0.008, "n": 178841, "p50_ms": 0.016, "p95_ms": 0.022, "p99_ms": 0.031, "test": "rr", "cell": "native", "round": 2
+{"errors": 0, "max_ms": 11.921, "mean_ms": 0.05, "min_ms": 0.022, "n": 59848, "p50_ms": 0.036, "p95_ms": 0.102, "p99_ms": 0.13, "test": "httprr", "cell": "nativ
+{"errors": 0, "first_error": "", "max_ms": 29.199, "mean_ms": 0.053, "min_ms": 0.032, "n": 53643, "p50_ms": 0.048, "p95_ms": 0.075, "p99_ms": 0.119, "per_s": 17
+{"error_kinds": {}, "errors": 0, "max_ms": 61.816, "mean_ms": 5.514, "min_ms": 2.4, "n": 2000, "over_1s": 0, "over_5s": 0, "p50_ms": 4.407, "p95_ms": 5.256, "p9
+round 3: lock after 0s (12:38:01)
+== round 3 cell A-stock-65520 (12:38:01, load 7.84)
+{"big_gbps": 12.476, "big_secs": 0.067, "fresh_errors": 0, "fresh_max_ms": 4.541, "fresh_p50_ms": 1.789, "fresh_p99_ms": 3.599, "fresh_secs": 0.062, "keepalive_
+{"bytes": 17181966336, "dir": "up", "gbps": 27.484, "intervals": [27.213, 26.374, 27.481, 27.313, 27.582, 27.682, 27.649, 27.783, 27.313, 28.521], "secs": 5.001
+{"bytes": 9578741760, "dir": "down", "gbps": 14.424, "intervals": [14.481, 14.469, 14.657, 13.541, 13.504, 14.404, 13.976, 13.924, 15.073, 15.456], "secs": 5.31
+{"max_ms": 25.65, "mean_ms": 0.077, "min_ms": 0.05, "n": 38873, "p50_ms": 0.072, "p95_ms": 0.107, "p99_ms": 0.133, "test": "rr", "cell": "A-stock-65520", "round
+{"error": "Get \"http://192.168.127.254:7004/rr\": dial tcp 192.168.127.254:7004: i/o timeout", "test": "httprr", "cell": "A-stock-65520", "round": 3, "name": "
+{"errors": 1, "first_error": "dial tcp 192.168.127.254:7003: i/o timeout", "max_ms": 16.546, "mean_ms": 0.227, "min_ms": 0.161, "n": 3130, "p50_ms": 0.216, "p95
+{"error_kinds": {"i/o timeout": 449}, "errors": 449, "max_ms": 17.208, "mean_ms": 3.135, "min_ms": 0.174, "n": 1551, "over_1s": 0, "over_5s": 0, "p50_ms": 1.327
+== round 3 cell A-1500 (12:38:53, load 7.09)
+{"big_gbps": 1.707, "big_secs": 0.491, "fresh_errors": 0, "fresh_max_ms": 5.993, "fresh_p50_ms": 2.697, "fresh_p99_ms": 5.3, "fresh_secs": 0.093, "keepalive_err
+{"bytes": 17561550848, "dir": "up", "gbps": 28.09, "intervals": [28.102, 28.706, 28.622, 28.622, 27.062, 28.303, 27.649, 28.286, 27.347, 28.286], "secs": 5.0014
+{"bytes": 1173356544, "dir": "down", "gbps": 1.924, "intervals": [1.705, 1.991, 1.952, 2.057, 2.02, 2.072, 1.779, 1.852, 1.905], "secs": 4.879731926, "test": "b
+{"max_ms": 24.27, "mean_ms": 0.075, "min_ms": 0.049, "n": 39910, "p50_ms": 0.07, "p95_ms": 0.107, "p99_ms": 0.131, "test": "rr", "cell": "A-1500", "round": 3, "
+{"errors": 0, "max_ms": 27.077, "mean_ms": 0.115, "min_ms": 0.065, "n": 26086, "p50_ms": 0.098, "p95_ms": 0.199, "p99_ms": 0.272, "test": "httprr", "cell": "A-1
+{"errors": 1, "first_error": "dial tcp 192.168.127.254:7003: i/o timeout", "max_ms": 2.896, "mean_ms": 0.225, "min_ms": 0.153, "n": 3122, "p50_ms": 0.218, "p95_
+{"error_kinds": {"i/o timeout": 495}, "errors": 495, "max_ms": 17.497, "mean_ms": 3.16, "min_ms": 0.176, "n": 1505, "over_1s": 0, "over_5s": 0, "p50_ms": 2.01, 
+== round 3 cell A-4096 (12:39:38, load 5.51)
+{"big_gbps": 4.22, "big_secs": 0.199, "fresh_errors": 0, "fresh_max_ms": 4.682, "fresh_p50_ms": 2.065, "fresh_p99_ms": 3.897, "fresh_secs": 0.071, "keepalive_er
+{"bytes": 17108566016, "dir": "up", "gbps": 27.364, "intervals": [28.387, 27.632, 25.703, 28.622, 28.622, 27.146, 27.615, 27.565, 25.971, 26.474], "secs": 5.001
+{"bytes": 2491416576, "dir": "down", "gbps": 4.11, "intervals": [3.92, 3.954, 4.226, 3.99, 3.745, 4.457, 4.221, 4.134, 4.201], "secs": 4.849987518, "test": "bul
+{"max_ms": 22.189, "mean_ms": 0.08, "min_ms": 0.049, "n": 37435, "p50_ms": 0.075, "p95_ms": 0.113, "p99_ms": 0.137, "test": "rr", "cell": "A-4096", "round": 3, 
+{"errors": 0, "max_ms": 22.829, "mean_ms": 0.12, "min_ms": 0.067, "n": 25060, "p50_ms": 0.104, "p95_ms": 0.206, "p99_ms": 0.283, "test": "httprr", "cell": "A-40
+{"errors": 1, "first_error": "dial tcp 192.168.127.254:7003: i/o timeout", "max_ms": 24.634, "mean_ms": 0.223, "min_ms": 0.156, "n": 3217, "p50_ms": 0.209, "p95
+{"error_kinds": {"i/o timeout": 434}, "errors": 434, "max_ms": 17.345, "mean_ms": 2.974, "min_ms": 0.187, "n": 1566, "over_1s": 0, "over_5s": 0, "p50_ms": 1.701
+== round 3 cell A-9000 (12:40:23, load 6.15)
+{"big_gbps": 5.514, "big_secs": 0.152, "fresh_errors": 0, "fresh_max_ms": 5.263, "fresh_p50_ms": 2.018, "fresh_p99_ms": 4.184, "fresh_secs": 0.068, "keepalive_e
+{"bytes": 16585326592, "dir": "up", "gbps": 26.529, "intervals": [24.612, 24.981, 26.156, 26.81, 27.783, 27.498, 25.988, 26.793, 27.347, 27.397], "secs": 5.0014
+{"bytes": 4333764608, "dir": "down", "gbps": 7.395, "intervals": [7.038, 6.877, 7.302, 7.341, 7.796, 7.689, 7.488, 7.693, 7.239], "secs": 4.688122856, "test": "
+{"max_ms": 22.524, "mean_ms": 0.074, "min_ms": 0.047, "n": 40291, "p50_ms": 0.07, "p95_ms": 0.103, "p99_ms": 0.123, "test": "rr", "cell": "A-9000", "round": 3, 
+{"error": "Get \"http://192.168.127.254:7004/rr\": dial tcp 192.168.127.254:7004: i/o timeout", "test": "httprr", "cell": "A-9000", "round": 3, "name": "httprr"
+{"errors": 1, "first_error": "dial tcp 192.168.127.254:7003: i/o timeout", "max_ms": 1.513, "mean_ms": 0.242, "min_ms": 0.155, "n": 3126, "p50_ms": 0.236, "p95_
+{"error_kinds": {"i/o timeout": 430}, "errors": 430, "max_ms": 17.067, "mean_ms": 3.261, "min_ms": 0.17, "n": 1570, "over_1s": 0, "over_5s": 0, "p50_ms": 2.172,
+== round 3 cell A-16384 (12:41:15, load 5.48)
+{"big_gbps": 8.348, "big_secs": 0.1, "fresh_errors": 0, "fresh_max_ms": 5.526, "fresh_p50_ms": 1.937, "fresh_p99_ms": 3.856, "fresh_secs": 0.066, "keepalive_err
+{"bytes": 15597568000, "dir": "up", "gbps": 24.947, "intervals": [24.78, 25.401, 24.646, 23.706, 25.132, 25.686, 24.78, 25.669, 25.384, 24.377], "secs": 5.00179
+{"bytes": 5752487936, "dir": "down", "gbps": 8.661, "intervals": [9.642, 8.824, 8.871, 8.684, 8.471, 8.384, 8.421, 8.844, 8.314, 8.344], "secs": 5.31335734, "te
+{"max_ms": 26.27, "mean_ms": 0.079, "min_ms": 0.057, "n": 37863, "p50_ms": 0.074, "p95_ms": 0.109, "p99_ms": 0.131, "test": "rr", "cell": "A-16384", "round": 3,
+{"errors": 0, "max_ms": 24.256, "mean_ms": 0.118, "min_ms": 0.066, "n": 25357, "p50_ms": 0.101, "p95_ms": 0.205, "p99_ms": 0.276, "test": "httprr", "cell": "A-1
+{"errors": 1, "first_error": "dial tcp 192.168.127.254:7003: i/o timeout", "max_ms": 0.661, "mean_ms": 0.219, "min_ms": 0.154, "n": 3003, "p50_ms": 0.21, "p95_m
+{"error_kinds": {"i/o timeout": 417}, "errors": 417, "max_ms": 17.885, "mean_ms": 2.904, "min_ms": 0.166, "n": 1583, "over_1s": 0, "over_5s": 0, "p50_ms": 1.637
+== round 3 cell A-65520 (12:41:59, load 5.83)
+{"big_gbps": 13.891, "big_secs": 0.06, "fresh_errors": 0, "fresh_max_ms": 4.39, "fresh_p50_ms": 1.636, "fresh_p99_ms": 3.827, "fresh_secs": 0.057, "keepalive_er
+{"bytes": 17736663040, "dir": "up", "gbps": 28.371, "intervals": [29.276, 29.461, 28.001, 28.286, 28.991, 27.901, 28.337, 28.337, 27.817, 27.38], "secs": 5.0013
+{"bytes": 10093592576, "dir": "down", "gbps": 17.167, "intervals": [16.707, 16.04, 16.181, 17.392, 17.385, 17.892, 16.749, 16.539, 18.9], "secs": 4.703634137, "
+{"max_ms": 15.489, "mean_ms": 0.066, "min_ms": 0.045, "n": 45411, "p50_ms": 0.062, "p95_ms": 0.09, "p99_ms": 0.117, "test": "rr", "cell": "A-65520", "round": 3,
+{"errors": 0, "max_ms": 24.159, "mean_ms": 0.119, "min_ms": 0.065, "n": 25220, "p50_ms": 0.103, "p95_ms": 0.205, "p99_ms": 0.282, "test": "httprr", "cell": "A-6
+{"errors": 1, "first_error": "dial tcp 192.168.127.254:7003: i/o timeout", "max_ms": 22.91, "mean_ms": 0.228, "min_ms": 0.158, "n": 3141, "p50_ms": 0.215, "p95_
+{"error_kinds": {"i/o timeout": 441}, "errors": 441, "max_ms": 18.186, "mean_ms": 3.064, "min_ms": 0.161, "n": 1559, "over_1s": 0, "over_5s": 0, "p50_ms": 1.517
+== round 3 cell B-1500 (12:42:43, load 5.54)
+{"big_gbps": 3.72, "big_secs": 0.225, "fresh_errors": 0, "fresh_max_ms": 5.238, "fresh_p50_ms": 1.868, "fresh_p99_ms": 4.273, "fresh_secs": 0.067, "keepalive_er
+{"bytes": 19783483392, "dir": "up", "gbps": 31.645, "intervals": [30.031, 30.988, 31.86, 31.826, 31.726, 32.145, 32.095, 31.139, 32.699, 32.028], "secs": 5.0013
+{"bytes": 2169503744, "dir": "down", "gbps": 3.366, "intervals": [3.365, 3.456, 3.387, 2.867, 3.497, 2.932, 3.335, 3.736, 3.712, 3.252], "secs": 5.155599452, "t
+{"max_ms": 23.691, "mean_ms": 0.067, "min_ms": 0.044, "n": 44921, "p50_ms": 0.064, "p95_ms": 0.088, "p99_ms": 0.111, "test": "rr", "cell": "B-1500", "round": 3,
+{"errors": 0, "max_ms": 12.885, "mean_ms": 0.116, "min_ms": 0.066, "n": 25915, "p50_ms": 0.1, "p95_ms": 0.201, "p99_ms": 0.274, "test": "httprr", "cell": "B-150
+{"errors": 1, "first_error": "dial tcp 192.168.127.254:7003: i/o timeout", "max_ms": 0.57, "mean_ms": 0.201, "min_ms": 0.148, "n": 3143, "p50_ms": 0.197, "p95_m
+{"error_kinds": {"i/o timeout": 477}, "errors": 477, "max_ms": 12.295, "mean_ms": 2.271, "min_ms": 0.162, "n": 1523, "over_1s": 0, "over_5s": 0, "p50_ms": 1.511
+== round 3 cell B-65520 (12:43:27, load 4.94)
+{"big_gbps": 5.347, "big_secs": 0.157, "fresh_errors": 0, "fresh_max_ms": 3.853, "fresh_p50_ms": 1.723, "fresh_p99_ms": 3.438, "fresh_secs": 0.057, "keepalive_e
+{"bytes": 19587399680, "dir": "up", "gbps": 31.334, "intervals": [29.595, 31.273, 30.92, 31.524, 31.558, 31.927, 30.065, 32.044, 32.38, 32.112], "secs": 5.00100
+{"bytes": 3825205248, "dir": "down", "gbps": 5.771, "intervals": [6.288, 5.653, 5.691, 5.601, 5.795, 5.8, 5.433, 5.919, 5.949, 5.468], "secs": 5.302200107, "tes
+{"max_ms": 22.721, "mean_ms": 0.069, "min_ms": 0.045, "n": 43329, "p50_ms": 0.066, "p95_ms": 0.091, "p99_ms": 0.112, "test": "rr", "cell": "B-65520", "round": 3
+{"errors": 0, "max_ms": 22.715, "mean_ms": 0.112, "min_ms": 0.065, "n": 26748, "p50_ms": 0.096, "p95_ms": 0.197, "p99_ms": 0.264, "test": "httprr", "cell": "B-6
+{"errors": 1, "first_error": "dial tcp 192.168.127.254:7003: i/o timeout", "max_ms": 0.564, "mean_ms": 0.202, "min_ms": 0.148, "n": 3145, "p50_ms": 0.196, "p95_
+{"error_kinds": {"i/o timeout": 461}, "errors": 461, "max_ms": 13.467, "mean_ms": 2.384, "min_ms": 0.16, "n": 1539, "over_1s": 0, "over_5s": 0, "p50_ms": 1.676,
+== round 3 cell C-1500 (12:44:12, load 4.65)
+{"big_gbps": 1.567, "big_secs": 0.535, "fresh_errors": 0, "fresh_max_ms": 7.356, "fresh_p50_ms": 3.094, "fresh_p99_ms": 6.383, "fresh_secs": 0.107, "keepalive_e
+{"bytes": 4137680896, "dir": "up", "gbps": 6.617, "intervals": [6.325, 6.493, 6.879, 7.013, 6.04, 6.812, 6.996, 6.912, 6.661, 6.073], "secs": 5.00222071, "test"
+{"bytes": 951058432, "dir": "down", "gbps": 1.518, "intervals": [1.398, 1.481, 1.499, 1.501, 1.65, 1.579, 1.349, 1.586, 1.563, 1.572], "secs": 5.012695586, "tes
+{"max_ms": 24.531, "mean_ms": 0.081, "min_ms": 0.059, "n": 36964, "p50_ms": 0.075, "p95_ms": 0.112, "p99_ms": 0.137, "test": "rr", "cell": "C-1500", "round": 3,
+{"errors": 0, "max_ms": 23.36, "mean_ms": 0.13, "min_ms": 0.079, "n": 23053, "p50_ms": 0.113, "p95_ms": 0.214, "p99_ms": 0.281, "test": "httprr", "cell": "C-150
+{"errors": 1, "first_error": "dial tcp 198.18.0.10:7003: i/o timeout", "max_ms": 0.655, "mean_ms": 0.23, "min_ms": 0.162, "n": 1982, "p50_ms": 0.225, "p95_ms": 
+{"error_kinds": {"i/o timeout": 189}, "errors": 189, "max_ms": 17.14, "mean_ms": 2.53, "min_ms": 0.337, "n": 1811, "over_1s": 0, "over_5s": 0, "p50_ms": 0.933, 
+== round 3 cell C-65520 (12:44:46, load 5.15)
+{"big_gbps": 5.292, "big_secs": 0.159, "fresh_errors": 0, "fresh_max_ms": 4.763, "fresh_p50_ms": 1.967, "fresh_p99_ms": 3.693, "fresh_secs": 0.068, "keepalive_e
+{"bytes": 4490002432, "dir": "up", "gbps": 7.175, "intervals": [7.416, 7.416, 7.533, 7.265, 6.51, 7.097, 7.063, 7.181, 7.013, 7.332], "secs": 5.006314627, "test
+{"bytes": 3638558720, "dir": "down", "gbps": 5.818, "intervals": [5.198, 5.961, 5.76, 6.318, 6.407, 6.005, 6.335, 5.264, 5.532, 5.407], "secs": 5.002777419, "te
+{"max_ms": 21.463, "mean_ms": 0.086, "min_ms": 0.066, "n": 34884, "p50_ms": 0.08, "p95_ms": 0.116, "p99_ms": 0.141, "test": "rr", "cell": "C-65520", "round": 3,
+{"errors": 0, "max_ms": 23.28, "mean_ms": 0.131, "min_ms": 0.072, "n": 22810, "p50_ms": 0.114, "p95_ms": 0.217, "p99_ms": 0.292, "test": "httprr", "cell": "C-65
+{"errors": 1, "first_error": "dial tcp 198.18.0.10:7003: i/o timeout", "max_ms": 0.997, "mean_ms": 0.238, "min_ms": 0.173, "n": 3110, "p50_ms": 0.232, "p95_ms":
+{"error_kinds": {"i/o timeout": 449}, "errors": 449, "max_ms": 18.762, "mean_ms": 3.107, "min_ms": 0.194, "n": 1551, "over_1s": 0, "over_5s": 0, "p50_ms": 1.634
+== round 3 cell D (12:45:31, load 5.12)
+{"big_gbps": 7.69, "big_secs": 0.109, "fresh_errors": 0, "fresh_max_ms": 6.026, "fresh_p50_ms": 2.784, "fresh_p99_ms": 5.341, "fresh_secs": 0.093, "keepalive_er
+{"bytes": 6312427520, "dir": "up", "gbps": 10.049, "intervals": [9.815, 8.959, 10.167, 9.597, 10.368, 10.033, 10.167, 10.503, 10.67, 10.704], "secs": 5.02530175
+{"bytes": 4720689152, "dir": "down", "gbps": 7.55, "intervals": [7.847, 7.8, 7.595, 7.048, 7.487, 7.634, 7.216, 7.558, 7.554, 7.763], "secs": 5.001800128, "test
+{"max_ms": 13.759, "mean_ms": 0.086, "min_ms": 0.056, "n": 34683, "p50_ms": 0.081, "p95_ms": 0.122, "p99_ms": 0.149, "test": "rr", "cell": "D", "round": 3, "nam
+{"errors": 0, "max_ms": 21.457, "mean_ms": 0.136, "min_ms": 0.077, "n": 22079, "p50_ms": 0.12, "p95_ms": 0.214, "p99_ms": 0.293, "test": "httprr", "cell": "D", 
+{"errors": 0, "first_error": "", "max_ms": 23.646, "mean_ms": 0.401, "min_ms": 0.253, "n": 7299, "p50_ms": 0.381, "p95_ms": 0.552, "p99_ms": 0.672, "per_s": 243
+{"error_kinds": {"EOF": 1, "connection reset by peer": 12}, "errors": 13, "max_ms": 80.743, "mean_ms": 29.879, "min_ms": 1.069, "n": 1987, "over_1s": 0, "over_5
+== round 3 cell F-65520 (12:45:57, load 5.51)
+{"big_gbps": 16.839, "big_secs": 0.05, "fresh_errors": 0, "fresh_max_ms": 4.403, "fresh_p50_ms": 1.571, "fresh_p99_ms": 3.474, "fresh_secs": 0.056, "keepalive_e
+{"bytes": 21593325568, "dir": "up", "gbps": 34.542, "intervals": [32.598, 34.393, 34.561, 34.628, 35.316, 35.417, 35.366, 33.303, 34.93, 34.98], "secs": 5.00100
+{"bytes": 12487491584, "dir": "down", "gbps": 20.171, "intervals": [20.227, 20.712, 21.422, 19.968, 21.145, 19.501, 19.836, 19.872, 19.965], "secs": 4.952756434
+{"max_ms": 12.962, "mean_ms": 0.069, "min_ms": 0.045, "n": 43072, "p50_ms": 0.066, "p95_ms": 0.094, "p99_ms": 0.113, "test": "rr", "cell": "F-65520", "round": 3
+{"errors": 0, "max_ms": 21.937, "mean_ms": 0.111, "min_ms": 0.063, "n": 27117, "p50_ms": 0.095, "p95_ms": 0.195, "p99_ms": 0.257, "test": "httprr", "cell": "F-6
+{"errors": 1, "first_error": "dial tcp 192.168.127.254:7003: i/o timeout", "max_ms": 4.125, "mean_ms": 0.2, "min_ms": 0.146, "n": 3137, "p50_ms": 0.194, "p95_ms
+{"error_kinds": {"i/o timeout": 444}, "errors": 444, "max_ms": 15.491, "mean_ms": 2.265, "min_ms": 0.167, "n": 1556, "over_1s": 0, "over_5s": 0, "p50_ms": 1.089
+== round 3 cell T-65520 (12:46:40, load 5.17)
+{"big_gbps": 13.033, "big_secs": 0.064, "fresh_errors": 0, "fresh_max_ms": 4.004, "fresh_p50_ms": 1.703, "fresh_p99_ms": 3.515, "fresh_secs": 0.058, "keepalive_
+{"bytes": 18051235840, "dir": "up", "gbps": 28.874, "intervals": [28.723, 27.38, 29.595, 29.511, 29.612, 29.629, 29.897, 29.259, 26.676, 28.538], "secs": 5.0013
+{"bytes": 8963227648, "dir": "down", "gbps": 13.636, "intervals": [14.29, 14.313, 14.259, 13.433, 12.593, 13.603, 14.417, 12.724, 12.971, 13.477], "secs": 5.258
+{"max_ms": 24.073, "mean_ms": 0.076, "min_ms": 0.05, "n": 39537, "p50_ms": 0.07, "p95_ms": 0.102, "p99_ms": 0.124, "test": "rr", "cell": "T-65520", "round": 3, 
+{"errors": 0, "max_ms": 26.109, "mean_ms": 0.114, "min_ms": 0.065, "n": 26262, "p50_ms": 0.098, "p95_ms": 0.198, "p99_ms": 0.267, "test": "httprr", "cell": "T-6
+{"errors": 0, "first_error": "", "max_ms": 1047.137, "mean_ms": 0.56, "min_ms": 0.156, "n": 6295, "p50_ms": 0.221, "p95_ms": 0.284, "p99_ms": 0.325, "per_s": 17
+{"error_kinds": {}, "errors": 0, "max_ms": 1061.835, "mean_ms": 40.885, "min_ms": 0.898, "n": 2000, "over_1s": 60, "over_5s": 0, "p50_ms": 8.872, "p95_ms": 19.6
+== round 3 cell N-1500 (12:47:08, load 5.48)
+{"bytes": 1936719872, "dir": "up", "gbps": 3.094, "intervals": [3.272, 3.171, 3.188, 3.003, 3.087, 3.037, 3.053, 3.02, 3.171, 2.97], "secs": 5.007209169, "test"
+{"bytes": 1171259392, "dir": "down", "gbps": 1.834, "intervals": [1.932, 1.962, 1.855, 1.884, 1.613, 1.575, 1.826, 1.898, 1.883, 1.876], "secs": 5.110405472, "t
+{"max_ms": 24.381, "mean_ms": 0.071, "min_ms": 0.049, "n": 42096, "p50_ms": 0.068, "p95_ms": 0.095, "p99_ms": 0.119, "test": "rr", "cell": "N-1500", "round": 3,
+== round 3 cell S-1500 (12:47:28, load 5.46)
+{"bytes": 17555259392, "dir": "up", "gbps": 28.083, "intervals": [26.609, 28.203, 28.135, 28.052, 28.119, 29.025, 27.162, 28.655, 28.739, 28.186], "secs": 5.001
+{"bytes": 1160773632, "dir": "down", "gbps": 1.807, "intervals": [1.927, 1.722, 1.721, 1.702, 1.683, 1.742, 1.803, 1.864, 1.987, 1.899], "secs": 5.137996873, "t
+{"max_ms": 22.139, "mean_ms": 0.07, "min_ms": 0.047, "n": 42980, "p50_ms": 0.066, "p95_ms": 0.097, "p99_ms": 0.126, "test": "rr", "cell": "S-1500", "round": 3, 
+== round 3 cell S-65520 (12:47:48, load 5.79)
+{"bytes": 18158190592, "dir": "up", "gbps": 29.043, "intervals": [28.588, 28.588, 29.075, 29.729, 28.068, 29.629, 29.243, 29.377, 29.561, 28.672], "secs": 5.001
+{"bytes": 9261023232, "dir": "down", "gbps": 15.649, "intervals": [13.788, 14.328, 14.601, 15.627, 16.288, 16.784, 15.822, 16.52, 16.635], "secs": 4.734404022, 
+{"max_ms": 24.702, "mean_ms": 0.077, "min_ms": 0.057, "n": 38958, "p50_ms": 0.071, "p95_ms": 0.103, "p99_ms": 0.128, "test": "rr", "cell": "S-65520", "round": 3
+== round 3 cell G-65520 (12:48:08, load 6.05)
+{"bytes": 18131976192, "dir": "up", "gbps": 29.003, "intervals": [29.83, 29.83, 28.119, 29.763, 29.293, 29.629, 28.857, 28.723, 27.229, 28.84], "secs": 5.001324
+{"bytes": 10286530560, "dir": "down", "gbps": 17.232, "intervals": [17.4, 18.535, 17.265, 18.374, 16.8, 17.665, 17.206, 17.428, 15.245], "secs": 4.775454843, "t
+{"max_ms": 25.858, "mean_ms": 0.076, "min_ms": 0.057, "n": 39631, "p50_ms": 0.071, "p95_ms": 0.101, "p99_ms": 0.125, "test": "rr", "cell": "G-65520", "round": 3
+== round 3 cell Q-1500 (12:48:28, load 6.18)
+{"bytes": 18074304512, "dir": "up", "gbps": 28.913, "intervals": [29.377, 29.494, 29.243, 28.018, 29.041, 29.075, 27.632, 29.108, 29.259, 28.941], "secs": 5.001
+{"bytes": 2291138560, "dir": "down", "gbps": 3.82, "intervals": [3.572, 3.668, 3.565, 3.992, 4.179, 3.912, 4.035, 3.825, 3.655], "secs": 4.79772063, "test": "bu
+{"max_ms": 25.086, "mean_ms": 0.07, "min_ms": 0.049, "n": 42774, "p50_ms": 0.067, "p95_ms": 0.089, "p99_ms": 0.11, "test": "rr", "cell": "Q-1500", "round": 3, "
+== round 3 cell Q-65520 (12:48:48, load 6.14)
+{"bytes": 18165530624, "dir": "up", "gbps": 29.055, "intervals": [28.169, 29.075, 28.924, 27.582, 29.125, 29.276, 29.88, 30.048, 29.947, 28.622], "secs": 5.0016
+{"bytes": 9793699840, "dir": "down", "gbps": 15.821, "intervals": [15.413, 15.822, 14.682, 15.341, 16.36, 15.934, 16.275, 15.7, 16.045], "secs": 4.952190537, "t
+{"max_ms": 19.786, "mean_ms": 0.072, "min_ms": 0.046, "n": 41500, "p50_ms": 0.067, "p95_ms": 0.095, "p99_ms": 0.115, "test": "rr", "cell": "Q-65520", "round": 3
+== round 3 cell H-1500 (12:49:08, load 7.02)
+{"bytes": 18416140288, "dir": "up", "gbps": 29.45, "intervals": [30.098, 28.773, 29.847, 29.813, 29.645, 29.629, 29.259, 28.957, 29.712, 28.924], "secs": 5.0026
+{"bytes": 1136656384, "dir": "down", "gbps": 1.803, "intervals": [1.783, 1.785, 1.771, 1.701, 1.831, 1.878, 1.809, 1.859, 1.842, 1.766], "secs": 5.043626502, "t
+{"max_ms": 26.942, "mean_ms": 0.088, "min_ms": 0.063, "n": 34213, "p50_ms": 0.081, "p95_ms": 0.118, "p99_ms": 0.145, "test": "rr", "cell": "H-1500", "round": 3,
+== round 3 cell H-65520 (12:49:28, load 6.78)
+{"bytes": 18384683008, "dir": "up", "gbps": 29.392, "intervals": [29.78, 29.528, 29.528, 29.595, 29.243, 28.387, 29.276, 29.377, 29.763, 29.679], "secs": 5.0039
+{"bytes": 8210350080, "dir": "down", "gbps": 13.12, "intervals": [12.823, 12.07, 14.173, 14.043, 13.005, 13.037, 13.046, 13.166, 13.465, 12.374], "secs": 5.0063
+{"max_ms": 25.891, "mean_ms": 0.086, "min_ms": 0.058, "n": 34840, "p50_ms": 0.081, "p95_ms": 0.115, "p99_ms": 0.142, "test": "rr", "cell": "H-65520", "round": 3
+== round 3 cell native (12:49:48, load 7.15)
+{"big_gbps": 62.98, "big_secs": 0.013, "fresh_errors": 0, "fresh_max_ms": 2.685, "fresh_p50_ms": 0.961, "fresh_p99_ms": 2.165, "fresh_secs": 0.033, "keepalive_e
+{"bytes": 35628515328, "dir": "up", "gbps": 57.002, "intervals": [62.042, 60.784, 58.871, 57.361, 48.084, 50.734, 57.848, 56.254, 59.005, 59.056], "secs": 5.000
+{"bytes": 84501594112, "dir": "down", "gbps": 135.196, "intervals": [144.737, 160.634, 134.224, 131.188, 137.522, 138.139, 126.653, 122.693, 141.058], "secs": 5
+{"max_ms": 24.346, "mean_ms": 0.016, "min_ms": 0.009, "n": 185096, "p50_ms": 0.015, "p95_ms": 0.02, "p99_ms": 0.027, "test": "rr", "cell": "native", "round": 3,
+{"errors": 0, "max_ms": 21.17, "mean_ms": 0.048, "min_ms": 0.022, "n": 62643, "p50_ms": 0.035, "p95_ms": 0.096, "p99_ms": 0.12, "test": "httprr", "cell": "nativ
+{"errors": 0, "first_error": "", "max_ms": 42.625, "mean_ms": 0.051, "min_ms": 0.032, "n": 56498, "p50_ms": 0.047, "p95_ms": 0.063, "p99_ms": 0.089, "per_s": 18
+{"error_kinds": {}, "errors": 0, "max_ms": 68.992, "mean_ms": 5.393, "min_ms": 1.695, "n": 2000, "over_1s": 0, "over_5s": 0, "p50_ms": 3.5, "p95_ms": 4.303, "p9
+== round 3 cell A-stock-1500 (12:50:07, load 6.79)
+{"big_gbps": 1.912, "big_secs": 0.439, "fresh_errors": 0, "fresh_max_ms": 6.129, "fresh_p50_ms": 2.631, "fresh_p99_ms": 5.472, "fresh_secs": 0.091, "keepalive_e
+{"bytes": 17256415232, "dir": "up", "gbps": 27.603, "intervals": [26.927, 27.397, 27.901, 27.582, 27.75, 27.783, 26.189, 28.035, 28.337, 28.186], "secs": 5.0013
+{"bytes": 1185939456, "dir": "down", "gbps": 1.877, "intervals": [1.852, 1.93, 1.744, 1.969, 1.774, 1.857, 2.014, 1.9, 1.815, 1.904], "secs": 5.055659476, "test
+{"max_ms": 24.912, "mean_ms": 0.071, "min_ms": 0.049, "n": 41931, "p50_ms": 0.068, "p95_ms": 0.095, "p99_ms": 0.122, "test": "rr", "cell": "A-stock-1500", "roun
+{"errors": 0, "max_ms": 24.553, "mean_ms": 0.119, "min_ms": 0.067, "n": 25158, "p50_ms": 0.102, "p95_ms": 0.216, "p99_ms": 0.289, "test": "httprr", "cell": "A-s
+{"errors": 1, "first_error": "dial tcp 192.168.127.254:7003: i/o timeout", "max_ms": 7.177, "mean_ms": 0.216, "min_ms": 0.159, "n": 3114, "p50_ms": 0.207, "p95_
+{"error_kinds": {"i/o timeout": 482}, "errors": 482, "max_ms": 23.028, "mean_ms": 3.692, "min_ms": 0.184, "n": 1518, "over_1s": 0, "over_5s": 0, "p50_ms": 2.286
+round 4: lock after 0s (12:50:52)
+== round 4 cell A-1500 (12:50:52, load 6.20)
+{"big_gbps": 2.007, "big_secs": 0.418, "fresh_errors": 0, "fresh_max_ms": 6.25, "fresh_p50_ms": 2.696, "fresh_p99_ms": 5.241, "fresh_secs": 0.093, "keepalive_er
+{"bytes": 17749245952, "dir": "up", "gbps": 28.392, "intervals": [27.968, 28.135, 28.404, 28.286, 26.793, 28.303, 28.823, 29.108, 29.058, 29.108], "secs": 5.001
+{"bytes": 1151336448, "dir": "down", "gbps": 1.969, "intervals": [1.794, 1.934, 2.07, 1.977, 2.029, 1.994, 1.927, 2.068, 1.966], "secs": 4.677039993, "test": "b
+{"max_ms": 20.948, "mean_ms": 0.075, "min_ms": 0.056, "n": 40101, "p50_ms": 0.069, "p95_ms": 0.1, "p99_ms": 0.131, "test": "rr", "cell": "A-1500", "round": 4, "
+{"errors": 0, "max_ms": 19.602, "mean_ms": 0.117, "min_ms": 0.066, "n": 25628, "p50_ms": 0.099, "p95_ms": 0.213, "p99_ms": 0.272, "test": "httprr", "cell": "A-1
+{"errors": 1, "first_error": "dial tcp 192.168.127.254:7003: i/o timeout", "max_ms": 0.677, "mean_ms": 0.212, "min_ms": 0.156, "n": 3148, "p50_ms": 0.206, "p95_
+{"error_kinds": {"i/o timeout": 479}, "errors": 479, "max_ms": 12.994, "mean_ms": 2.998, "min_ms": 0.168, "n": 1521, "over_1s": 0, "over_5s": 0, "p50_ms": 1.871
+== round 4 cell A-4096 (12:51:36, load 5.25)
+{"big_gbps": 4.236, "big_secs": 0.198, "fresh_errors": 0, "fresh_max_ms": 4.295, "fresh_p50_ms": 1.919, "fresh_p99_ms": 3.594, "fresh_secs": 0.065, "keepalive_e
+{"bytes": 17782800384, "dir": "up", "gbps": 28.444, "intervals": [28.219, 28.152, 28.27, 27.146, 29.041, 28.639, 28.924, 29.36, 29.209, 27.565], "secs": 5.00140
+{"bytes": 2871001088, "dir": "down", "gbps": 4.411, "intervals": [4.42, 4.6, 4.516, 4.173, 4.287, 4.227, 4.025, 4.319, 4.755, 4.665], "secs": 5.207107218, "test
+{"max_ms": 26.835, "mean_ms": 0.069, "min_ms": 0.048, "n": 43478, "p50_ms": 0.066, "p95_ms": 0.092, "p99_ms": 0.117, "test": "rr", "cell": "A-4096", "round": 4,
+{"errors": 0, "max_ms": 22.384, "mean_ms": 0.117, "min_ms": 0.067, "n": 25658, "p50_ms": 0.098, "p95_ms": 0.213, "p99_ms": 0.29, "test": "httprr", "cell": "A-40
+{"errors": 1, "first_error": "dial tcp 192.168.127.254:7003: i/o timeout", "max_ms": 1.079, "mean_ms": 0.207, "min_ms": 0.156, "n": 3212, "p50_ms": 0.202, "p95_
+{"error_kinds": {"i/o timeout": 462}, "errors": 462, "max_ms": 13, "mean_ms": 3.54, "min_ms": 0.186, "n": 1538, "over_1s": 0, "over_5s": 0, "p50_ms": 2.795, "p9
+== round 4 cell A-9000 (12:52:21, load 5.35)
+{"big_gbps": 7.647, "big_secs": 0.11, "fresh_errors": 0, "fresh_max_ms": 5.337, "fresh_p50_ms": 1.755, "fresh_p99_ms": 3.893, "fresh_secs": 0.06, "keepalive_err
+{"bytes": 17329815552, "dir": "up", "gbps": 27.721, "intervals": [28.286, 26.894, 28.404, 27.297, 28.974, 27.397, 28.454, 27.85, 26.307, 27.414], "secs": 5.0012
+{"bytes": 4863295488, "dir": "down", "gbps": 8.102, "intervals": [7.883, 8.102, 7.86, 8.862, 8.145, 7.989, 8.468, 8.307, 7.46], "secs": 4.802146626, "test": "bu
+{"max_ms": 23.125, "mean_ms": 0.079, "min_ms": 0.056, "n": 38130, "p50_ms": 0.072, "p95_ms": 0.108, "p99_ms": 0.131, "test": "rr", "cell": "A-9000", "round": 4,
+{"errors": 0, "max_ms": 26.415, "mean_ms": 0.123, "min_ms": 0.068, "n": 24392, "p50_ms": 0.105, "p95_ms": 0.22, "p99_ms": 0.293, "test": "httprr", "cell": "A-90
+{"errors": 1, "first_error": "dial tcp 192.168.127.254:7003: i/o timeout", "max_ms": 25.913, "mean_ms": 0.236, "min_ms": 0.155, "n": 3098, "p50_ms": 0.22, "p95_
+{"error_kinds": {"i/o timeout": 400}, "errors": 400, "max_ms": 18.298, "mean_ms": 3.719, "min_ms": 0.163, "n": 1600, "over_1s": 0, "over_5s": 0, "p50_ms": 2.647
+== round 4 cell A-16384 (12:53:00, load 5.67)
+{"big_gbps": 7.795, "big_secs": 0.108, "fresh_errors": 0, "fresh_max_ms": 4.827, "fresh_p50_ms": 1.889, "fresh_p99_ms": 3.851, "fresh_secs": 0.065, "keepalive_e
+{"bytes": 16065232896, "dir": "up", "gbps": 25.698, "intervals": [25.753, 25.501, 26.055, 26.357, 24.897, 26.374, 25.468, 25.602, 25.535, 25.501], "secs": 5.001
+{"bytes": 5863636992, "dir": "down", "gbps": 9.018, "intervals": [8.862, 9.489, 9.425, 8.881, 8.827, 8.801, 8.775, 8.595, 9.557, 8.988], "secs": 5.201499612, "t
+{"max_ms": 23.877, "mean_ms": 0.075, "min_ms": 0.056, "n": 40098, "p50_ms": 0.069, "p95_ms": 0.102, "p99_ms": 0.121, "test": "rr", "cell": "A-16384", "round": 4
+{"errors": 0, "max_ms": 26.086, "mean_ms": 0.118, "min_ms": 0.066, "n": 25407, "p50_ms": 0.1, "p95_ms": 0.214, "p99_ms": 0.289, "test": "httprr", "cell": "A-163
+{"errors": 1, "first_error": "dial tcp 192.168.127.254:7003: i/o timeout", "max_ms": 1.012, "mean_ms": 0.23, "min_ms": 0.159, "n": 3135, "p50_ms": 0.223, "p95_m
+{"error_kinds": {"i/o timeout": 413}, "errors": 413, "max_ms": 13.19, "mean_ms": 3.743, "min_ms": 0.208, "n": 1587, "over_1s": 0, "over_5s": 0, "p50_ms": 3.046,
+== round 4 cell A-65520 (12:53:45, load 4.95)
+{"big_gbps": 11.354, "big_secs": 0.074, "fresh_errors": 0, "fresh_max_ms": 4.881, "fresh_p50_ms": 2.062, "fresh_p99_ms": 4.676, "fresh_secs": 0.073, "keepalive_
+{"bytes": 16727932928, "dir": "up", "gbps": 26.757, "intervals": [25.703, 26.273, 25.434, 27.28, 26.625, 27.179, 27.766, 27.095, 27.766, 26.525], "secs": 5.0015
+{"bytes": 9010413568, "dir": "down", "gbps": 15.339, "intervals": [14.859, 14.074, 14.177, 14.602, 15.636, 15.943, 16.123, 16.02, 16.463], "secs": 4.699494255, 
+{"max_ms": 19.591, "mean_ms": 0.079, "min_ms": 0.052, "n": 37703, "p50_ms": 0.073, "p95_ms": 0.114, "p99_ms": 0.138, "test": "rr", "cell": "A-65520", "round": 4
+{"errors": 0, "max_ms": 23.603, "mean_ms": 0.13, "min_ms": 0.069, "n": 23103, "p50_ms": 0.113, "p95_ms": 0.232, "p99_ms": 0.312, "test": "httprr", "cell": "A-65
+{"errors": 1, "first_error": "dial tcp 192.168.127.254:7003: i/o timeout", "max_ms": 21.058, "mean_ms": 0.236, "min_ms": 0.156, "n": 3165, "p50_ms": 0.22, "p95_
+{"error_kinds": {"i/o timeout": 466}, "errors": 466, "max_ms": 15.395, "mean_ms": 3.351, "min_ms": 0.234, "n": 1534, "over_1s": 0, "over_5s": 0, "p50_ms": 2.376
+== round 4 cell B-1500 (12:54:29, load 10.00)
+{"big_gbps": 3.475, "big_secs": 0.241, "fresh_errors": 0, "fresh_max_ms": 5.745, "fresh_p50_ms": 2.297, "fresh_p99_ms": 4.815, "fresh_secs": 0.08, "keepalive_er
+{"bytes": 18916311040, "dir": "up", "gbps": 30.258, "intervals": [30.35, 28.387, 30.35, 30.803, 30.249, 30.484, 29.83, 29.461, 31.591, 31.139], "secs": 5.001415
+{"bytes": 2004877312, "dir": "down", "gbps": 3.027, "intervals": [3.173, 3.23, 3.282, 2.765, 2.773, 2.815, 3.113, 3.036, 2.964, 3.034], "secs": 5.299137051, "te
+{"max_ms": 0.303, "mean_ms": 0.071, "min_ms": 0.046, "n": 42385, "p50_ms": 0.068, "p95_ms": 0.096, "p99_ms": 0.11, "test": "rr", "cell": "B-1500", "round": 4, "
+{"errors": 0, "max_ms": 0.512, "mean_ms": 0.121, "min_ms": 0.067, "n": 24719, "p50_ms": 0.106, "p95_ms": 0.221, "p99_ms": 0.29, "test": "httprr", "cell": "B-150
+{"errors": 1, "first_error": "dial tcp 192.168.127.254:7003: i/o timeout", "max_ms": 0.697, "mean_ms": 0.209, "min_ms": 0.152, "n": 2707, "p50_ms": 0.202, "p95_
+{"error_kinds": {"i/o timeout": 491}, "errors": 491, "max_ms": 9.487, "mean_ms": 2.287, "min_ms": 0.191, "n": 1509, "over_1s": 0, "over_5s": 0, "p50_ms": 1.49, 
+== round 4 cell B-65520 (12:55:14, load 8.34)
+{"big_gbps": 5.296, "big_secs": 0.158, "fresh_errors": 0, "fresh_max_ms": 4.682, "fresh_p50_ms": 1.721, "fresh_p99_ms": 3.296, "fresh_secs": 0.06, "keepalive_er
+{"bytes": 19288555520, "dir": "up", "gbps": 30.856, "intervals": [28.303, 31.34, 30.853, 30.669, 31.105, 31.373, 29.511, 31.81, 31.81, 31.843], "secs": 5.000999
+{"bytes": 3597664256, "dir": "down", "gbps": 6.124, "intervals": [6.25, 6.139, 5.885, 5.495, 6.294, 6.156, 6.295, 6.44, 5.982], "secs": 4.699930606, "test": "bu
+{"max_ms": 23.979, "mean_ms": 0.071, "min_ms": 0.048, "n": 42417, "p50_ms": 0.066, "p95_ms": 0.096, "p99_ms": 0.113, "test": "rr", "cell": "B-65520", "round": 4
+{"errors": 0, "max_ms": 23.869, "mean_ms": 0.118, "min_ms": 0.064, "n": 25379, "p50_ms": 0.102, "p95_ms": 0.216, "p99_ms": 0.27, "test": "httprr", "cell": "B-65
+{"errors": 1, "first_error": "dial tcp 192.168.127.254:7003: i/o timeout", "max_ms": 2.565, "mean_ms": 0.213, "min_ms": 0.148, "n": 3171, "p50_ms": 0.207, "p95_
+{"error_kinds": {"i/o timeout": 483}, "errors": 483, "max_ms": 16.922, "mean_ms": 2.349, "min_ms": 0.167, "n": 1517, "over_1s": 0, "over_5s": 0, "p50_ms": 1.134
+== round 4 cell C-1500 (12:55:58, load 7.66)
+{"big_gbps": 1.581, "big_secs": 0.53, "fresh_errors": 0, "fresh_max_ms": 7.958, "fresh_p50_ms": 3.01, "fresh_p99_ms": 6.241, "fresh_secs": 0.104, "keepalive_err
+{"bytes": 4134535168, "dir": "up", "gbps": 6.611, "intervals": [6.51, 6.426, 6.627, 6.174, 6.526, 6.795, 6.845, 6.711, 6.812, 6.728], "secs": 5.003466294, "test
+{"bytes": 929038336, "dir": "down", "gbps": 1.482, "intervals": [1.634, 0.723, 1.101, 1.499, 1.55, 1.563, 1.48, 1.643, 1.725, 1.897], "secs": 5.014407877, "test
+{"max_ms": 23.976, "mean_ms": 0.09, "min_ms": 0.059, "n": 33365, "p50_ms": 0.08, "p95_ms": 0.128, "p99_ms": 0.147, "test": "rr", "cell": "C-1500", "round": 4, "
+{"errors": 0, "max_ms": 22.8, "mean_ms": 0.145, "min_ms": 0.078, "n": 20687, "p50_ms": 0.132, "p95_ms": 0.244, "p99_ms": 0.317, "test": "httprr", "cell": "C-150
+{"errors": 1, "first_error": "dial tcp 198.18.0.10:7003: i/o timeout", "max_ms": 1.845, "mean_ms": 0.291, "min_ms": 0.179, "n": 2169, "p50_ms": 0.277, "p95_ms":
+{"error_kinds": {"i/o timeout": 246}, "errors": 246, "max_ms": 15.264, "mean_ms": 3.196, "min_ms": 0.214, "n": 1754, "over_1s": 0, "over_5s": 0, "p50_ms": 2.187
+== round 4 cell C-65520 (12:56:38, load 6.52)
+{"big_gbps": 4.984, "big_secs": 0.168, "fresh_errors": 0, "fresh_max_ms": 5.036, "fresh_p50_ms": 2.029, "fresh_p99_ms": 3.948, "fresh_secs": 0.07, "keepalive_er
+{"bytes": 4098883584, "dir": "up", "gbps": 6.551, "intervals": [6.661, 6.04, 6.61, 6.308, 5.989, 6.694, 6.409, 6.593, 7.013, 7.248], "secs": 5.005867085, "test"
+{"bytes": 3238002688, "dir": "down", "gbps": 5.177, "intervals": [5.248, 5.249, 5.21, 5.398, 4.953, 5.248, 5.084, 5.102, 4.928, 5.354], "secs": 5.003783502, "te
+{"max_ms": 23.459, "mean_ms": 0.09, "min_ms": 0.057, "n": 33245, "p50_ms": 0.083, "p95_ms": 0.129, "p99_ms": 0.151, "test": "rr", "cell": "C-65520", "round": 4,
+{"errors": 0, "max_ms": 24.793, "mean_ms": 0.149, "min_ms": 0.079, "n": 20112, "p50_ms": 0.132, "p95_ms": 0.259, "p99_ms": 0.313, "test": "httprr", "cell": "C-6
+{"errors": 1, "first_error": "dial tcp 198.18.0.10:7003: i/o timeout", "max_ms": 0.606, "mean_ms": 0.263, "min_ms": 0.183, "n": 3107, "p50_ms": 0.258, "p95_ms":
+{"error_kinds": {"i/o timeout": 482}, "errors": 482, "max_ms": 15.65, "mean_ms": 3.571, "min_ms": 0.203, "n": 1518, "over_1s": 0, "over_5s": 0, "p50_ms": 2.31, 
+== round 4 cell D (12:57:23, load 5.80)
+{"big_gbps": 7.087, "big_secs": 0.118, "fresh_errors": 0, "fresh_max_ms": 6.047, "fresh_p50_ms": 2.822, "fresh_p99_ms": 5.378, "fresh_secs": 0.093, "keepalive_e
+{"bytes": 5075107840, "dir": "up", "gbps": 8.114, "intervals": [8.54, 8.087, 7.835, 8.087, 8.103, 7.684, 8.238, 8.187, 8.221, 8.221], "secs": 5.003968544, "test
+{"bytes": 4331667456, "dir": "down", "gbps": 6.926, "intervals": [6.885, 6.608, 7.029, 7.046, 7.032, 6.906, 7.041, 7.008, 6.64, 7.066], "secs": 5.003044086, "te
+{"max_ms": 21.371, "mean_ms": 0.115, "min_ms": 0.06, "n": 26077, "p50_ms": 0.112, "p95_ms": 0.137, "p99_ms": 0.171, "test": "rr", "cell": "D", "round": 4, "name
+{"errors": 0, "max_ms": 21.65, "mean_ms": 0.164, "min_ms": 0.079, "n": 18317, "p50_ms": 0.15, "p95_ms": 0.26, "p99_ms": 0.316, "test": "httprr", "cell": "D", "r
+{"errors": 0, "first_error": "", "max_ms": 25.104, "mean_ms": 0.447, "min_ms": 0.272, "n": 6570, "p50_ms": 0.423, "p95_ms": 0.594, "p99_ms": 0.69, "per_s": 2190
+{"error_kinds": {"connection reset by peer": 28}, "errors": 28, "max_ms": 86.955, "mean_ms": 29.608, "min_ms": 0.827, "n": 1972, "over_1s": 0, "over_5s": 0, "p5
+== round 4 cell F-65520 (12:57:49, load 5.19)
+{"big_gbps": 14.903, "big_secs": 0.056, "fresh_errors": 0, "fresh_max_ms": 3.889, "fresh_p50_ms": 1.668, "fresh_p99_ms": 3.399, "fresh_secs": 0.057, "keepalive_
+{"bytes": 21782069248, "dir": "up", "gbps": 34.715, "intervals": [34.83, 35.014, 34.997, 33.42, 34.729, 34.93, 34.377, 35.517, 35.484, 35.215], "secs": 5.019654
+{"bytes": 11539578880, "dir": "down", "gbps": 19.168, "intervals": [20.667, 20.3, 18.606, 19.848, 20.023, 18.729, 19.362, 17.924, 17.897], "secs": 4.816183239, 
+{"max_ms": 23.501, "mean_ms": 0.087, "min_ms": 0.049, "n": 34545, "p50_ms": 0.085, "p95_ms": 0.106, "p99_ms": 0.133, "test": "rr", "cell": "F-65520", "round": 4
+{"errors": 0, "max_ms": 27.431, "mean_ms": 0.131, "min_ms": 0.069, "n": 22960, "p50_ms": 0.113, "p95_ms": 0.243, "p99_ms": 0.279, "test": "httprr", "cell": "F-6
+{"errors": 1, "first_error": "dial tcp 192.168.127.254:7003: i/o timeout", "max_ms": 0.742, "mean_ms": 0.236, "min_ms": 0.155, "n": 3111, "p50_ms": 0.233, "p95_
+{"error_kinds": {"i/o timeout": 443}, "errors": 443, "max_ms": 18.064, "mean_ms": 3.011, "min_ms": 0.245, "n": 1557, "over_1s": 0, "over_5s": 0, "p50_ms": 1.074
+== round 4 cell T-65520 (12:58:32, load 5.37)
+{"big_gbps": 12.837, "big_secs": 0.065, "fresh_errors": 0, "fresh_max_ms": 6.152, "fresh_p50_ms": 1.786, "fresh_p99_ms": 3.652, "fresh_secs": 0.061, "keepalive_
+{"bytes": 18966642688, "dir": "up", "gbps": 30.339, "intervals": [30.652, 30.568, 30.501, 30.585, 28.89, 30.283, 30.367, 30.702, 30.803, 30.115], "secs": 5.0013
+{"bytes": 8688500736, "dir": "down", "gbps": 14.625, "intervals": [14.167, 13.111, 14.561, 15.273, 15.227, 15.237, 14.481, 14.938, 14.881], "secs": 4.752589091,
+{"max_ms": 26.965, "mean_ms": 0.092, "min_ms": 0.057, "n": 32544, "p50_ms": 0.089, "p95_ms": 0.111, "p99_ms": 0.144, "test": "rr", "cell": "T-65520", "round": 4
+{"errors": 0, "max_ms": 27.017, "mean_ms": 0.133, "min_ms": 0.067, "n": 22537, "p50_ms": 0.116, "p95_ms": 0.246, "p99_ms": 0.277, "test": "httprr", "cell": "T-6
+{"errors": 0, "first_error": "", "max_ms": 1049.882, "mean_ms": 0.578, "min_ms": 0.154, "n": 6275, "p50_ms": 0.238, "p95_ms": 0.3, "p99_ms": 0.355, "per_s": 170
+{"error_kinds": {}, "errors": 0, "max_ms": 1052.67, "mean_ms": 26.207, "min_ms": 0.577, "n": 2000, "over_1s": 32, "over_5s": 0, "p50_ms": 9.863, "p95_ms": 17.77
+== round 4 cell N-1500 (12:59:00, load 8.97)
+{"bytes": 2405433344, "dir": "up", "gbps": 3.844, "intervals": [3.959, 3.943, 3.909, 3.892, 3.876, 3.657, 3.859, 3.808, 3.741, 3.842], "secs": 5.006234628, "tes
+{"bytes": 1267728384, "dir": "down", "gbps": 2.144, "intervals": [2.052, 2.013, 1.961, 2.201, 2.232, 2.22, 2.236, 2.111, 2.233], "secs": 4.731025784, "test": "b
+{"max_ms": 24.749, "mean_ms": 0.081, "min_ms": 0.047, "n": 36987, "p50_ms": 0.079, "p95_ms": 0.099, "p99_ms": 0.133, "test": "rr", "cell": "N-1500", "round": 4,
+== round 4 cell S-1500 (12:59:19, load 8.05)
+{"bytes": 18623758336, "dir": "up", "gbps": 29.79, "intervals": [30.115, 30.551, 30.165, 29.998, 28.085, 29.092, 30.014, 30.082, 30.098, 29.78], "secs": 5.00129
+{"bytes": 1105199104, "dir": "down", "gbps": 1.671, "intervals": [1.645, 1.733, 1.764, 1.654, 1.672, 1.692, 1.529, 1.672, 1.662, 1.671], "secs": 5.291028256, "t
+{"max_ms": 27.427, "mean_ms": 0.083, "min_ms": 0.051, "n": 35892, "p50_ms": 0.08, "p95_ms": 0.106, "p99_ms": 0.128, "test": "rr", "cell": "S-1500", "round": 4, 
+== round 4 cell S-65520 (12:59:39, load 7.69)
+{"bytes": 18806210560, "dir": "up", "gbps": 30.079, "intervals": [29.679, 30.249, 28.823, 30.4, 30.568, 30.266, 30.635, 30.736, 28.957, 30.585], "secs": 5.00179
+{"bytes": 8744075264, "dir": "down", "gbps": 14.697, "intervals": [14.505, 14.162, 14.164, 15.063, 14.525, 15.27, 15.121, 14.801, 14.779], "secs": 4.7596959, "t
+{"max_ms": 26.046, "mean_ms": 0.091, "min_ms": 0.057, "n": 32976, "p50_ms": 0.088, "p95_ms": 0.109, "p99_ms": 0.141, "test": "rr", "cell": "S-65520", "round": 4
+== round 4 cell G-65520 (12:59:58, load 8.39)
+{"bytes": 18857590784, "dir": "up", "gbps": 30.165, "intervals": [30.501, 28.874, 30.736, 30.702, 30.467, 30.266, 30.283, 28.924, 30.736, 30.233], "secs": 5.001
+{"bytes": 9727639552, "dir": "down", "gbps": 14.884, "intervals": [16.06, 15.903, 15.915, 14.011, 14.543, 14.38, 14.488, 14.241, 14.477, 15.453], "secs": 5.2286
+{"max_ms": 26.894, "mean_ms": 0.088, "min_ms": 0.05, "n": 33849, "p50_ms": 0.086, "p95_ms": 0.107, "p99_ms": 0.145, "test": "rr", "cell": "G-65520", "round": 4,
+== round 4 cell Q-1500 (13:00:18, load 8.04)
+{"bytes": 17344495616, "dir": "up", "gbps": 27.746, "intervals": [27.632, 27.884, 27.85, 27.783, 27.716, 26.659, 27.901, 27.716, 28.169, 28.203], "secs": 5.0009
+{"bytes": 2340421632, "dir": "down", "gbps": 3.586, "intervals": [3.82, 3.452, 3.782, 3.677, 3.487, 3.534, 3.527, 3.294, 3.502, 3.679], "secs": 5.22176153300000
+{"max_ms": 22.307, "mean_ms": 0.088, "min_ms": 0.054, "n": 33891, "p50_ms": 0.086, "p95_ms": 0.11, "p99_ms": 0.129, "test": "rr", "cell": "Q-1500", "round": 4, 
+== round 4 cell Q-65520 (13:00:38, load 7.21)
+{"bytes": 18127781888, "dir": "up", "gbps": 28.995, "intervals": [27.884, 29.578, 27.615, 29.528, 29.511, 29.712, 29.494, 29.545, 28.857, 28.303], "secs": 5.001
+{"bytes": 8995733504, "dir": "down", "gbps": 14.244, "intervals": [14.59, 14.232, 14.464, 14.103, 13.652, 13.077, 14.511, 14.675, 14.554, 14.537], "secs": 5.052
+{"max_ms": 25.584, "mean_ms": 0.087, "min_ms": 0.055, "n": 34509, "p50_ms": 0.084, "p95_ms": 0.106, "p99_ms": 0.135, "test": "rr", "cell": "Q-65520", "round": 4
+== round 4 cell H-1500 (13:00:58, load 7.74)
+{"bytes": 18464374784, "dir": "up", "gbps": 29.533, "intervals": [28.27, 29.88, 29.629, 29.897, 29.31, 29.41, 29.863, 29.092, 30.283, 29.796], "secs": 5.0016645
+{"bytes": 1231028224, "dir": "down", "gbps": 1.953, "intervals": [1.995, 1.986, 1.936, 1.797, 1.999, 1.982, 1.992, 2.001, 1.974, 1.865], "secs": 5.043029294, "t
+{"max_ms": 15.897, "mean_ms": 0.103, "min_ms": 0.058, "n": 29157, "p50_ms": 0.1, "p95_ms": 0.123, "p99_ms": 0.16, "test": "rr", "cell": "H-1500", "round": 4, "n
+== round 4 cell H-65520 (13:01:18, load 6.81)
+{"bytes": 18395168768, "dir": "up", "gbps": 29.41, "intervals": [29.88, 30.367, 28.941, 29.058, 28.421, 30.065, 29.125, 29.041, 29.578, 29.847], "secs": 5.00375
+{"bytes": 7956594688, "dir": "down", "gbps": 12.715, "intervals": [12.188, 12.916, 13.248, 12.92, 12.709, 12.689, 11.86, 12.91, 12.83, 12.879], "secs": 5.006103
+{"max_ms": 20.449, "mean_ms": 0.105, "min_ms": 0.065, "n": 28472, "p50_ms": 0.103, "p95_ms": 0.127, "p99_ms": 0.16, "test": "rr", "cell": "H-65520", "round": 4,
+== round 4 cell native (13:01:38, load 6.86)
+{"big_gbps": 35.868, "big_secs": 0.023, "fresh_errors": 0, "fresh_max_ms": 3.325, "fresh_p50_ms": 0.976, "fresh_p99_ms": 2.431, "fresh_secs": 0.034, "keepalive_
+{"bytes": 44881149952, "dir": "up", "gbps": 71.801, "intervals": [71.89, 73.954, 73.065, 73.971, 73.501, 75.565, 68.468, 68.736, 70.112, 68.837], "secs": 5.0006
+{"bytes": 93995401216, "dir": "down", "gbps": 150.397, "intervals": [158.442, 169.111, 136.946, 147.147, 146.025, 149.962, 155.052, 150.807, 141.85], "secs": 4.
+{"max_ms": 20.342, "mean_ms": 0.019, "min_ms": 0.008, "n": 158560, "p50_ms": 0.018, "p95_ms": 0.024, "p99_ms": 0.03, "test": "rr", "cell": "native", "round": 4,
+{"errors": 0, "max_ms": 19.779, "mean_ms": 0.052, "min_ms": 0.022, "n": 57924, "p50_ms": 0.039, "p95_ms": 0.1, "p99_ms": 0.124, "test": "httprr", "cell": "nativ
+{"errors": 0, "first_error": "", "max_ms": 30.837, "mean_ms": 0.064, "min_ms": 0.035, "n": 45176, "p50_ms": 0.062, "p95_ms": 0.075, "p99_ms": 0.102, "per_s": 15
+{"error_kinds": {}, "errors": 0, "max_ms": 51.133, "mean_ms": 5.141, "min_ms": 0.66, "n": 2000, "over_1s": 0, "over_5s": 0, "p50_ms": 4.016, "p95_ms": 4.885, "p
+== round 4 cell A-stock-1500 (13:01:57, load 6.21)
+{"big_gbps": 1.64, "big_secs": 0.511, "fresh_errors": 0, "fresh_max_ms": 5.578, "fresh_p50_ms": 2.618, "fresh_p99_ms": 5.029, "fresh_secs": 0.093, "keepalive_er
+{"bytes": 18350080000, "dir": "up", "gbps": 29.354, "intervals": [29.545, 29.88, 29.712, 29.528, 29.511, 27.632, 29.511, 29.41, 29.427, 29.444], "secs": 5.00102
+{"bytes": 1139802112, "dir": "down", "gbps": 1.778, "intervals": [1.844, 1.679, 1.717, 1.653, 1.787, 1.826, 1.836, 1.843, 1.73, 1.854], "secs": 5.128243728, "te
+{"max_ms": 26.695, "mean_ms": 0.09, "min_ms": 0.057, "n": 33230, "p50_ms": 0.087, "p95_ms": 0.11, "p99_ms": 0.14, "test": "rr", "cell": "A-stock-1500", "round":
+{"errors": 0, "max_ms": 23.098, "mean_ms": 0.133, "min_ms": 0.069, "n": 22514, "p50_ms": 0.116, "p95_ms": 0.247, "p99_ms": 0.283, "test": "httprr", "cell": "A-s
+{"errors": 1, "first_error": "dial tcp 192.168.127.254:7003: i/o timeout", "max_ms": 0.647, "mean_ms": 0.248, "min_ms": 0.162, "n": 2595, "p50_ms": 0.244, "p95_
+{"error_kinds": {"i/o timeout": 365}, "errors": 365, "max_ms": 17.711, "mean_ms": 6.302, "min_ms": 0.241, "n": 1635, "over_1s": 0, "over_5s": 0, "p50_ms": 6.194
+== round 4 cell A-stock-65520 (13:02:37, load 5.50)
+{"big_gbps": 12.72, "big_secs": 0.066, "fresh_errors": 0, "fresh_max_ms": 4.103, "fresh_p50_ms": 1.714, "fresh_p99_ms": 3.587, "fresh_secs": 0.059, "keepalive_e
+{"bytes": 18730713088, "dir": "up", "gbps": 29.963, "intervals": [30.199, 30.467, 28.588, 30.082, 30.065, 30.216, 30.165, 30.568, 30.702, 28.639], "secs": 5.001
+{"bytes": 9351200768, "dir": "down", "gbps": 14.098, "intervals": [15.526, 14.955, 14.68, 13.696, 13.914, 13.113, 13.982, 13.557, 13.878, 13.82], "secs": 5.3065
+{"max_ms": 24.5, "mean_ms": 0.092, "min_ms": 0.055, "n": 32494, "p50_ms": 0.09, "p95_ms": 0.112, "p99_ms": 0.143, "test": "rr", "cell": "A-stock-65520", "round"
+{"errors": 0, "max_ms": 22.127, "mean_ms": 0.134, "min_ms": 0.071, "n": 22387, "p50_ms": 0.117, "p95_ms": 0.246, "p99_ms": 0.281, "test": "httprr", "cell": "A-s
+{"errors": 1, "first_error": "dial tcp 192.168.127.254:7003: i/o timeout", "max_ms": 1.105, "mean_ms": 0.244, "min_ms": 0.16, "n": 3092, "p50_ms": 0.242, "p95_m
+{"error_kinds": {"i/o timeout": 438}, "errors": 438, "max_ms": 18.382, "mean_ms": 3.613, "min_ms": 0.198, "n": 1562, "over_1s": 0, "over_5s": 0, "p50_ms": 2.363
+round 5: lock after 0s (13:03:21)
+== round 5 cell A-4096 (13:03:21, load 4.32)
+{"big_gbps": 4.061, "big_secs": 0.207, "fresh_errors": 0, "fresh_max_ms": 4.896, "fresh_p50_ms": 2.085, "fresh_p99_ms": 4.254, "fresh_secs": 0.073, "keepalive_e
+{"bytes": 18357420032, "dir": "up", "gbps": 29.363, "intervals": [29.41, 28.203, 29.746, 30.182, 29.813, 29.511, 29.645, 29.897, 27.498, 29.813], "secs": 5.0014
+{"bytes": 2731540480, "dir": "down", "gbps": 4.644, "intervals": [4.435, 4.39, 4.48, 4.828, 4.484, 4.675, 4.844, 4.771, 4.775], "secs": 4.705400447, "test": "bu
+{"max_ms": 22.632, "mean_ms": 0.088, "min_ms": 0.047, "n": 34177, "p50_ms": 0.086, "p95_ms": 0.108, "p99_ms": 0.136, "test": "rr", "cell": "A-4096", "round": 5,
+{"errors": 0, "max_ms": 11.214, "mean_ms": 0.134, "min_ms": 0.071, "n": 22306, "p50_ms": 0.117, "p95_ms": 0.247, "p99_ms": 0.286, "test": "httprr", "cell": "A-4
+{"errors": 1, "first_error": "dial tcp 192.168.127.254:7003: i/o timeout", "max_ms": 27.232, "mean_ms": 0.254, "min_ms": 0.164, "n": 3159, "p50_ms": 0.239, "p95
+{"error_kinds": {"i/o timeout": 471}, "errors": 471, "max_ms": 18.505, "mean_ms": 3.504, "min_ms": 0.208, "n": 1529, "over_1s": 0, "over_5s": 0, "p50_ms": 2.314
+== round 5 cell A-9000 (13:04:05, load 4.22)
+{"big_gbps": 6.843, "big_secs": 0.123, "fresh_errors": 0, "fresh_max_ms": 6.302, "fresh_p50_ms": 2.041, "fresh_p99_ms": 3.974, "fresh_secs": 0.068, "keepalive_e
+{"bytes": 18482200576, "dir": "up", "gbps": 29.565, "intervals": [29.83, 28.303, 30.149, 30.249, 29.964, 30.266, 29.276, 28.035, 29.847, 29.796], "secs": 5.0010
+{"bytes": 4774166528, "dir": "down", "gbps": 8.043, "intervals": [7.745, 7.681, 8.389, 8.066, 8.351, 8.428, 8.417, 8.355, 7.623], "secs": 4.748496408, "test": "
+{"max_ms": 23.106, "mean_ms": 0.086, "min_ms": 0.048, "n": 34621, "p50_ms": 0.085, "p95_ms": 0.106, "p99_ms": 0.143, "test": "rr", "cell": "A-9000", "round": 5,
+{"errors": 0, "max_ms": 22.16, "mean_ms": 0.133, "min_ms": 0.071, "n": 22480, "p50_ms": 0.116, "p95_ms": 0.244, "p99_ms": 0.284, "test": "httprr", "cell": "A-90
+{"errors": 1, "first_error": "dial tcp 192.168.127.254:7003: i/o timeout", "max_ms": 0.695, "mean_ms": 0.244, "min_ms": 0.179, "n": 3119, "p50_ms": 0.239, "p95_
+{"error_kinds": {"i/o timeout": 431}, "errors": 431, "max_ms": 17.291, "mean_ms": 3.869, "min_ms": 0.206, "n": 1569, "over_1s": 0, "over_5s": 0, "p50_ms": 3.147
+== round 5 cell A-16384 (13:04:49, load 5.23)
+{"big_gbps": 8.179, "big_secs": 0.103, "fresh_errors": 0, "fresh_max_ms": 28.995, "fresh_p50_ms": 1.802, "fresh_p99_ms": 28.486, "fresh_secs": 0.088, "keepalive
+{"bytes": 16816013312, "dir": "up", "gbps": 26.898, "intervals": [26.625, 26.877, 26.844, 27.229, 27.229, 25.417, 27.246, 27.347, 27.229, 27.011], "secs": 5.001
+{"bytes": 5735710720, "dir": "down", "gbps": 8.827, "intervals": [9.397, 9.313, 8.38, 8.482, 8.688, 8.502, 8.659, 8.901, 8.38, 9.253], "secs": 5.198409578, "tes
+{"max_ms": 27.031, "mean_ms": 0.091, "min_ms": 0.056, "n": 32802, "p50_ms": 0.088, "p95_ms": 0.11, "p99_ms": 0.143, "test": "rr", "cell": "A-16384", "round": 5,
+{"errors": 0, "max_ms": 25.64, "mean_ms": 0.135, "min_ms": 0.073, "n": 22264, "p50_ms": 0.117, "p95_ms": 0.246, "p99_ms": 0.284, "test": "httprr", "cell": "A-16
+{"errors": 1, "first_error": "dial tcp 192.168.127.254:7003: i/o timeout", "max_ms": 2.119, "mean_ms": 0.246, "min_ms": 0.173, "n": 3141, "p50_ms": 0.24, "p95_m
+{"error_kinds": {"i/o timeout": 452}, "errors": 452, "max_ms": 17.145, "mean_ms": 4.31, "min_ms": 0.227, "n": 1548, "over_1s": 0, "over_5s": 0, "p50_ms": 3.778,
+== round 5 cell A-65520 (13:05:33, load 5.18)
+{"big_gbps": 12.445, "big_secs": 0.067, "fresh_errors": 0, "fresh_max_ms": 4.057, "fresh_p50_ms": 1.776, "fresh_p99_ms": 3.725, "fresh_secs": 0.061, "keepalive_
+{"bytes": 18983419904, "dir": "up", "gbps": 30.365, "intervals": [30.551, 30.786, 30.098, 30.568, 30.467, 28.874, 30.417, 30.568, 30.551, 30.853], "secs": 5.001
+{"bytes": 9287237632, "dir": "down", "gbps": 14.398, "intervals": [15.508, 13.996, 14.191, 13.87, 13.978, 14.16, 14.191, 15.042, 14.051, 14.819], "secs": 5.1604
+{"max_ms": 16.317, "mean_ms": 0.092, "min_ms": 0.058, "n": 32375, "p50_ms": 0.09, "p95_ms": 0.109, "p99_ms": 0.143, "test": "rr", "cell": "A-65520", "round": 5,
+{"errors": 0, "max_ms": 19.064, "mean_ms": 0.133, "min_ms": 0.069, "n": 22462, "p50_ms": 0.116, "p95_ms": 0.246, "p99_ms": 0.277, "test": "httprr", "cell": "A-6
+{"errors": 1, "first_error": "dial tcp 192.168.127.254:7003: i/o timeout", "max_ms": 2.8, "mean_ms": 0.243, "min_ms": 0.164, "n": 3134, "p50_ms": 0.236, "p95_ms
+{"error_kinds": {"i/o timeout": 448}, "errors": 448, "max_ms": 17.439, "mean_ms": 3.699, "min_ms": 0.248, "n": 1552, "over_1s": 0, "over_5s": 0, "p50_ms": 2.825
+== round 5 cell B-1500 (13:06:17, load 3.88)
+{"big_gbps": 3.525, "big_secs": 0.238, "fresh_errors": 0, "fresh_max_ms": 4.513, "fresh_p50_ms": 1.999, "fresh_p99_ms": 3.972, "fresh_secs": 0.07, "keepalive_er
+{"bytes": 19670237184, "dir": "up", "gbps": 31.465, "intervals": [31.625, 31.927, 31.977, 31.994, 31.961, 30.031, 31.591, 31.139, 31.357, 31.122], "secs": 5.001
+{"bytes": 2056257536, "dir": "down", "gbps": 3.237, "intervals": [3.276, 3.129, 3.208, 3.098, 3.203, 3.305, 3.272, 3.139, 3.359, 3.373], "secs": 5.081696602, "t
+{"max_ms": 26.09, "mean_ms": 0.088, "min_ms": 0.054, "n": 34154, "p50_ms": 0.086, "p95_ms": 0.107, "p99_ms": 0.135, "test": "rr", "cell": "B-1500", "round": 5, 
+{"errors": 0, "max_ms": 24.254, "mean_ms": 0.13, "min_ms": 0.069, "n": 23138, "p50_ms": 0.112, "p95_ms": 0.242, "p99_ms": 0.275, "test": "httprr", "cell": "B-15
+{"errors": 1, "first_error": "dial tcp 192.168.127.254:7003: i/o timeout", "max_ms": 2.831, "mean_ms": 0.232, "min_ms": 0.145, "n": 3167, "p50_ms": 0.227, "p95_
+{"error_kinds": {"i/o timeout": 441}, "errors": 441, "max_ms": 17.228, "mean_ms": 2.979, "min_ms": 0.181, "n": 1559, "over_1s": 0, "over_5s": 0, "p50_ms": 1.813
+== round 5 cell B-65520 (13:07:02, load 3.82)
+{"big_gbps": 5.112, "big_secs": 0.164, "fresh_errors": 0, "fresh_max_ms": 4.653, "fresh_p50_ms": 1.752, "fresh_p99_ms": 3.844, "fresh_secs": 0.06, "keepalive_er
+{"bytes": 19762511872, "dir": "up", "gbps": 31.61, "intervals": [31.625, 31.776, 31.776, 31.726, 30.165, 32.263, 32.212, 30.82, 31.709, 32.128], "secs": 5.00154
+{"bytes": 3303014400, "dir": "down", "gbps": 4.98, "intervals": [5.14, 5.234, 5.176, 4.927, 4.994, 4.968, 4.642, 4.973, 4.856, 4.894], "secs": 5.306101579, "tes
+{"max_ms": 28.82, "mean_ms": 0.093, "min_ms": 0.056, "n": 32082, "p50_ms": 0.091, "p95_ms": 0.114, "p99_ms": 0.146, "test": "rr", "cell": "B-65520", "round": 5,
+{"errors": 0, "max_ms": 27.806, "mean_ms": 0.13, "min_ms": 0.071, "n": 22987, "p50_ms": 0.113, "p95_ms": 0.242, "p99_ms": 0.278, "test": "httprr", "cell": "B-65
+{"errors": 1, "first_error": "dial tcp 192.168.127.254:7003: i/o timeout", "max_ms": 0.7, "mean_ms": 0.232, "min_ms": 0.152, "n": 3101, "p50_ms": 0.228, "p95_ms
+{"error_kinds": {"i/o timeout": 428}, "errors": 428, "max_ms": 14.115, "mean_ms": 3.115, "min_ms": 0.213, "n": 1572, "over_1s": 0, "over_5s": 0, "p50_ms": 1.544
+== round 5 cell C-1500 (13:07:46, load 3.88)
+{"big_gbps": 1.543, "big_secs": 0.544, "fresh_errors": 0, "fresh_max_ms": 7.485, "fresh_p50_ms": 2.967, "fresh_p99_ms": 5.398, "fresh_secs": 0.099, "keepalive_e
+{"bytes": 4225761280, "dir": "up", "gbps": 6.756, "intervals": [6.744, 6.862, 6.493, 6.895, 6.862, 6.845, 6.946, 6.862, 6.191, 6.895], "secs": 5.003762086, "tes
+{"bytes": 998244352, "dir": "down", "gbps": 1.594, "intervals": [1.637, 1.594, 1.651, 1.59, 1.48, 1.603, 1.605, 1.596, 1.595, 1.59], "secs": 5.009345877, "test"
+{"max_ms": 26.737, "mean_ms": 0.104, "min_ms": 0.067, "n": 28708, "p50_ms": 0.101, "p95_ms": 0.124, "p99_ms": 0.162, "test": "rr", "cell": "C-1500", "round": 5,
+{"errors": 0, "max_ms": 25.382, "mean_ms": 0.148, "min_ms": 0.083, "n": 20218, "p50_ms": 0.131, "p95_ms": 0.258, "p99_ms": 0.3, "test": "httprr", "cell": "C-150
+{"errors": 1, "first_error": "dial tcp 198.18.0.10:7003: i/o timeout", "max_ms": 22.019, "mean_ms": 0.26, "min_ms": 0.162, "n": 2647, "p50_ms": 0.247, "p95_ms":
+{"error_kinds": {"i/o timeout": 472}, "errors": 472, "max_ms": 21.297, "mean_ms": 4.409, "min_ms": 0.21, "n": 1528, "over_1s": 0, "over_5s": 0, "p50_ms": 4.059,
+== round 5 cell C-65520 (13:08:31, load 4.33)
+{"big_gbps": 5.495, "big_secs": 0.153, "fresh_errors": 0, "fresh_max_ms": 5.685, "fresh_p50_ms": 2.053, "fresh_p99_ms": 4.407, "fresh_secs": 0.07, "keepalive_er
+{"bytes": 4482662400, "dir": "up", "gbps": 7.165, "intervals": [6.795, 7.231, 7.315, 7.315, 7.265, 7.281, 6.795, 7.248, 7.214, 7.248], "secs": 5.005091169, "tes
+{"bytes": 3554672640, "dir": "down", "gbps": 5.682, "intervals": [5.774, 5.786, 5.384, 5.818, 6.098, 5.792, 5.686, 5.674, 5.336, 5.468], "secs": 5.005175336, "t
+{"max_ms": 26.374, "mean_ms": 0.103, "min_ms": 0.058, "n": 29027, "p50_ms": 0.101, "p95_ms": 0.123, "p99_ms": 0.158, "test": "rr", "cell": "C-65520", "round": 5
+{"errors": 0, "max_ms": 25.538, "mean_ms": 0.149, "min_ms": 0.085, "n": 20151, "p50_ms": 0.132, "p95_ms": 0.258, "p99_ms": 0.294, "test": "httprr", "cell": "C-6
+{"errors": 1, "first_error": "dial tcp 198.18.0.10:7003: i/o timeout", "max_ms": 1.171, "mean_ms": 0.248, "min_ms": 0.16, "n": 3117, "p50_ms": 0.245, "p95_ms": 
+{"error_kinds": {"i/o timeout": 473}, "errors": 473, "max_ms": 21.087, "mean_ms": 4.469, "min_ms": 0.207, "n": 1527, "over_1s": 0, "over_5s": 0, "p50_ms": 3.524
+== round 5 cell D (13:09:15, load 7.37)
+{"big_gbps": 5.566, "big_secs": 0.151, "fresh_errors": 1, "fresh_max_ms": 6.102, "fresh_p50_ms": 2.799, "fresh_p99_ms": 5.487, "fresh_secs": 0.092, "keepalive_e
+{"bytes": 5138022400, "dir": "up", "gbps": 8.213, "intervals": [8.271, 8.12, 8.204, 8.171, 8.321, 7.902, 8.389, 8.238, 8.238, 8.338], "secs": 5.004677419, "test
+{"bytes": 4314890240, "dir": "down", "gbps": 6.9, "intervals": [6.805, 6.489, 7.033, 6.985, 6.942, 7.031, 6.981, 6.668, 6.989, 7.074], "secs": 5.00286546, "test
+{"max_ms": 29.347, "mean_ms": 0.115, "min_ms": 0.059, "n": 26016, "p50_ms": 0.113, "p95_ms": 0.138, "p99_ms": 0.175, "test": "rr", "cell": "D", "round": 5, "nam
+{"errors": 0, "max_ms": 26.74, "mean_ms": 0.166, "min_ms": 0.082, "n": 18044, "p50_ms": 0.152, "p95_ms": 0.267, "p99_ms": 0.318, "test": "httprr", "cell": "D", 
+{"errors": 0, "first_error": "", "max_ms": 24.185, "mean_ms": 0.461, "min_ms": 0.275, "n": 6370, "p50_ms": 0.438, "p95_ms": 0.609, "p99_ms": 0.702, "per_s": 212
+{"error_kinds": {"EOF": 1, "connection reset by peer": 46}, "errors": 47, "max_ms": 89.144, "mean_ms": 30.059, "min_ms": 1.751, "n": 1953, "over_1s": 0, "over_5
+== round 5 cell F-65520 (13:09:42, load 6.59)
+{"big_gbps": 15.314, "big_secs": 0.055, "fresh_errors": 0, "fresh_max_ms": 3.738, "fresh_p50_ms": 1.639, "fresh_p99_ms": 3.324, "fresh_secs": 0.057, "keepalive_
+{"bytes": 21832400896, "dir": "up", "gbps": 34.925, "intervals": [35.014, 35.517, 33.219, 35.165, 34.796, 35.501, 35.215, 35.735, 33.924, 35.232], "secs": 5.001
+{"bytes": 11735662592, "dir": "down", "gbps": 19.853, "intervals": [21.293, 20.142, 18.554, 20.252, 19.595, 19.715, 19.939, 19.729, 19.967], "secs": 4.728951586
+{"max_ms": 14.817, "mean_ms": 0.081, "min_ms": 0.048, "n": 37046, "p50_ms": 0.078, "p95_ms": 0.1, "p99_ms": 0.128, "test": "rr", "cell": "F-65520", "round": 5, 
+{"errors": 0, "max_ms": 24.248, "mean_ms": 0.13, "min_ms": 0.063, "n": 22998, "p50_ms": 0.113, "p95_ms": 0.244, "p99_ms": 0.283, "test": "httprr", "cell": "F-65
+{"errors": 1, "first_error": "dial tcp 192.168.127.254:7003: i/o timeout", "max_ms": 24.177, "mean_ms": 0.244, "min_ms": 0.149, "n": 3154, "p50_ms": 0.231, "p95
+{"error_kinds": {"i/o timeout": 477}, "errors": 477, "max_ms": 16.049, "mean_ms": 3.659, "min_ms": 0.212, "n": 1523, "over_1s": 0, "over_5s": 0, "p50_ms": 2.985
+== round 5 cell T-65520 (13:10:25, load 5.20)
+{"big_gbps": 12.17, "big_secs": 0.069, "fresh_errors": 0, "fresh_max_ms": 4.211, "fresh_p50_ms": 1.795, "fresh_p99_ms": 3.842, "fresh_secs": 0.062, "keepalive_e
+{"bytes": 17898143744, "dir": "up", "gbps": 28.628, "intervals": [29.746, 27.062, 27.548, 28.622, 28.035, 29.494, 29.276, 28.823, 28.84, 28.924], "secs": 5.0016
+{"bytes": 8308916224, "dir": "down", "gbps": 14.148, "intervals": [12.861, 13.529, 13.705, 14.802, 14.842, 14.792, 14.027, 14.561, 14.23], "secs": 4.698353033, 
+{"max_ms": 25.031, "mean_ms": 0.09, "min_ms": 0.057, "n": 33165, "p50_ms": 0.088, "p95_ms": 0.114, "p99_ms": 0.139, "test": "rr", "cell": "T-65520", "round": 5,
+{"errors": 0, "max_ms": 25.114, "mean_ms": 0.135, "min_ms": 0.07, "n": 22238, "p50_ms": 0.119, "p95_ms": 0.237, "p99_ms": 0.275, "test": "httprr", "cell": "T-65
+{"errors": 0, "first_error": "", "max_ms": 1033.499, "mean_ms": 0.574, "min_ms": 0.161, "n": 6289, "p50_ms": 0.245, "p95_ms": 0.295, "p99_ms": 0.371, "per_s": 1
+{"error_kinds": {}, "errors": 0, "max_ms": 1052.018, "mean_ms": 17.571, "min_ms": 1.117, "n": 2000, "over_1s": 14, "over_5s": 0, "p50_ms": 9.906, "p95_ms": 19.0
+== round 5 cell N-1500 (13:10:53, load 6.12)
+{"bytes": 2329935872, "dir": "up", "gbps": 3.721, "intervals": [3.842, 3.808, 3.825, 3.842, 3.674, 3.54, 3.741, 3.691, 3.725, 3.574], "secs": 5.0098879610000004
+{"bytes": 1088421888, "dir": "down", "gbps": 1.842, "intervals": [1.696, 1.676, 1.811, 1.878, 1.962, 1.931, 1.909, 1.767, 1.895], "secs": 4.726376835, "test": "
+{"max_ms": 22.78, "mean_ms": 0.087, "min_ms": 0.055, "n": 34344, "p50_ms": 0.084, "p95_ms": 0.108, "p99_ms": 0.132, "test": "rr", "cell": "N-1500", "round": 5, 
+== round 5 cell S-1500 (13:11:12, load 6.25)
+{"bytes": 18042847232, "dir": "up", "gbps": 28.858, "intervals": [29.041, 28.79, 29.192, 27.464, 29.058, 29.461, 29.343, 29.36, 29.243, 27.733], "secs": 5.00181
+{"bytes": 1117782016, "dir": "down", "gbps": 1.718, "intervals": [1.803, 1.787, 1.797, 1.688, 1.674, 1.567, 1.662, 1.644, 1.758, 1.777], "secs": 5.205441725, "t
+{"max_ms": 22.944, "mean_ms": 0.092, "min_ms": 0.051, "n": 32465, "p50_ms": 0.09, "p95_ms": 0.117, "p99_ms": 0.144, "test": "rr", "cell": "S-1500", "round": 5, 
+== round 5 cell S-65520 (13:11:32, load 6.21)
+{"bytes": 18232639488, "dir": "up", "gbps": 29.163, "intervals": [29.327, 28.27, 29.813, 30.098, 29.528, 29.343, 28.991, 27.347, 29.478, 29.528], "secs": 5.0016
+{"bytes": 8426356736, "dir": "down", "gbps": 13.241, "intervals": [13.814, 13.28, 13.764, 12.113, 12.52, 13.183, 13.685, 13.654, 13.539, 12.815], "secs": 5.0909
+{"max_ms": 16.213, "mean_ms": 0.093, "min_ms": 0.059, "n": 32206, "p50_ms": 0.09, "p95_ms": 0.117, "p99_ms": 0.144, "test": "rr", "cell": "S-65520", "round": 5,
+== round 5 cell G-65520 (13:11:52, load 6.23)
+{"bytes": 17800626176, "dir": "up", "gbps": 28.474, "intervals": [29.796, 29.545, 29.662, 27.783, 27.934, 27.38, 27.632, 27.951, 28.555, 28.572], "secs": 5.0012
+{"bytes": 9330229248, "dir": "down", "gbps": 15.804, "intervals": [16.429, 14.822, 15.084, 15.772, 16.065, 16.228, 16.217, 15.468, 15.945], "secs": 4.7228915019
+{"max_ms": 20.403, "mean_ms": 0.09, "min_ms": 0.054, "n": 33149, "p50_ms": 0.087, "p95_ms": 0.117, "p99_ms": 0.139, "test": "rr", "cell": "G-65520", "round": 5,
+== round 5 cell Q-1500 (13:12:12, load 6.58)
+{"bytes": 16647192576, "dir": "up", "gbps": 26.628, "intervals": [26.81, 26.558, 26.726, 24.881, 26.86, 27.028, 26.844, 26.827, 26.776, 27.045], "secs": 5.00147
+{"bytes": 2126512128, "dir": "down", "gbps": 3.22, "intervals": [3.511, 3.403, 3.322, 3.273, 3.388, 3.173, 2.907, 2.99, 3.018, 3.19], "secs": 5.283796638, "test
+{"max_ms": 26.389, "mean_ms": 0.094, "min_ms": 0.054, "n": 31679, "p50_ms": 0.089, "p95_ms": 0.131, "p99_ms": 0.158, "test": "rr", "cell": "Q-1500", "round": 5,
+== round 5 cell Q-65520 (13:12:31, load 7.12)
+{"bytes": 17648582656, "dir": "up", "gbps": 28.23, "intervals": [27.884, 28.806, 27.515, 28.353, 28.437, 28.588, 28.303, 28.572, 27.062, 28.857], "secs": 5.0013
+{"bytes": 8836349952, "dir": "down", "gbps": 14.478, "intervals": [14.822, 13.964, 13.902, 15.261, 14.703, 14.749, 14.636, 14.298, 14.1], "secs": 4.88250213, "t
+{"max_ms": 25.219, "mean_ms": 0.082, "min_ms": 0.048, "n": 36329, "p50_ms": 0.08, "p95_ms": 0.108, "p99_ms": 0.132, "test": "rr", "cell": "Q-65520", "round": 5,
+== round 5 cell H-1500 (13:12:51, load 6.90)
+{"bytes": 17336107008, "dir": "up", "gbps": 27.713, "intervals": [27.649, 27.481, 27.179, 27.615, 28.236, 28.035, 27.649, 28.421, 27.582, 27.531], "secs": 5.004
+{"bytes": 1211105280, "dir": "down", "gbps": 1.919, "intervals": [1.896, 1.925, 1.781, 1.883, 1.938, 1.988, 2.01, 1.958, 1.893, 1.933], "secs": 5.04859621, "tes
+{"max_ms": 25.41, "mean_ms": 0.11, "min_ms": 0.068, "n": 27250, "p50_ms": 0.107, "p95_ms": 0.137, "p99_ms": 0.162, "test": "rr", "cell": "H-1500", "round": 5, "
+== round 5 cell H-65520 (13:13:10, load 7.72)
+{"bytes": 17134780416, "dir": "up", "gbps": 27.39, "intervals": [27.515, 27.733, 27.565, 27.431, 26.391, 27.045, 27.498, 27.515, 27.783, 27.682], "secs": 5.0046
+{"bytes": 7583301632, "dir": "down", "gbps": 12.118, "intervals": [11.743, 12.168, 12.13, 11.578, 12.273, 12.125, 11.61, 12.349, 12.272, 12.924], "secs": 5.0063
+{"max_ms": 22.603, "mean_ms": 0.098, "min_ms": 0.061, "n": 30524, "p50_ms": 0.094, "p95_ms": 0.128, "p99_ms": 0.152, "test": "rr", "cell": "H-65520", "round": 5
+== round 5 cell native (13:13:31, load 7.46)
+{"big_gbps": 34.359, "big_secs": 0.024, "fresh_errors": 0, "fresh_max_ms": 2.913, "fresh_p50_ms": 1.021, "fresh_p99_ms": 2.214, "fresh_secs": 0.034, "keepalive_
+{"bytes": 33773584384, "dir": "up", "gbps": 54.032, "intervals": [61.002, 55.767, 55.096, 54.224, 50.533, 57.714, 51.657, 52.026, 54.056, 48.285], "secs": 5.000
+{"bytes": 76640419840, "dir": "down", "gbps": 122.627, "intervals": [116.09, 108.919, 117.416, 133.256, 136.855, 114.46, 130.67, 130.93, 114.889], "secs": 4.999
+{"max_ms": 10.113, "mean_ms": 0.019, "min_ms": 0.007, "n": 153645, "p50_ms": 0.019, "p95_ms": 0.026, "p99_ms": 0.034, "test": "rr", "cell": "native", "round": 5
+{"errors": 0, "max_ms": 10.013, "mean_ms": 0.055, "min_ms": 0.022, "n": 54892, "p50_ms": 0.042, "p95_ms": 0.107, "p99_ms": 0.135, "test": "httprr", "cell": "nat
+{"errors": 0, "first_error": "", "max_ms": 57.039, "mean_ms": 0.068, "min_ms": 0.036, "n": 42128, "p50_ms": 0.065, "p95_ms": 0.084, "p99_ms": 0.104, "per_s": 14
+{"error_kinds": {}, "errors": 0, "max_ms": 36.921, "mean_ms": 5.31, "min_ms": 1.558, "n": 2000, "over_1s": 0, "over_5s": 0, "p50_ms": 4.337, "p95_ms": 6.064, "p
+== round 5 cell A-stock-1500 (13:13:50, load 6.58)
+{"big_gbps": 1.829, "big_secs": 0.459, "fresh_errors": 0, "fresh_max_ms": 6.97, "fresh_p50_ms": 2.809, "fresh_p99_ms": 5.567, "fresh_secs": 0.096, "keepalive_er
+{"bytes": 15897460736, "dir": "up", "gbps": 25.431, "intervals": [26.995, 25.636, 26.592, 27.347, 26.24, 27.146, 22.565, 25.25, 20.267, 26.323], "secs": 5.00103
+{"bytes": 1156579328, "dir": "down", "gbps": 1.84, "intervals": [1.853, 1.944, 1.937, 1.876, 1.899, 1.793, 1.719, 1.679, 1.826, 1.876], "secs": 5.028883961, "te
+{"max_ms": 22.55, "mean_ms": 0.085, "min_ms": 0.05, "n": 35033, "p50_ms": 0.083, "p95_ms": 0.114, "p99_ms": 0.131, "test": "rr", "cell": "A-stock-1500", "round"
+{"errors": 0, "max_ms": 25.298, "mean_ms": 0.163, "min_ms": 0.078, "n": 18424, "p50_ms": 0.136, "p95_ms": 0.296, "p99_ms": 0.442, "test": "httprr", "cell": "A-s
+{"errors": 1, "first_error": "dial tcp 192.168.127.254:7003: i/o timeout", "max_ms": 5.221, "mean_ms": 0.299, "min_ms": 0.175, "n": 2421, "p50_ms": 0.289, "p95_
+{"error_kinds": {"i/o timeout": 349}, "errors": 349, "max_ms": 20.792, "mean_ms": 8.372, "min_ms": 0.504, "n": 1651, "over_1s": 0, "over_5s": 0, "p50_ms": 7.706
+== round 5 cell A-stock-65520 (13:14:30, load 8.82)
+{"big_gbps": 10.477, "big_secs": 0.08, "fresh_errors": 0, "fresh_max_ms": 6.738, "fresh_p50_ms": 2.565, "fresh_p99_ms": 5.042, "fresh_secs": 0.087, "keepalive_e
+{"bytes": 14244904960, "dir": "up", "gbps": 22.787, "intervals": [23.79, 23.438, 20.804, 23.908, 22.918, 22.565, 21.508, 20.451, 22.196, 26.34], "secs": 5.00116
+{"bytes": 6537871360, "dir": "down", "gbps": 10.081, "intervals": [11.177, 11.032, 8.966, 8.836, 9.583, 9.357, 10.222, 10.722, 10.403, 10.252], "secs": 5.188235
+{"max_ms": 18.377, "mean_ms": 0.157, "min_ms": 0.063, "n": 19076, "p50_ms": 0.141, "p95_ms": 0.27, "p99_ms": 0.373, "test": "rr", "cell": "A-stock-65520", "roun
+{"errors": 0, "max_ms": 19.945, "mean_ms": 0.251, "min_ms": 0.101, "n": 11921, "p50_ms": 0.222, "p95_ms": 0.45, "p99_ms": 0.612, "test": "httprr", "cell": "A-st
+{"errors": 1, "first_error": "dial tcp 192.168.127.254:7003: i/o timeout", "max_ms": 2.596, "mean_ms": 0.599, "min_ms": 0.305, "n": 704, "p50_ms": 0.558, "p95_m
+{"error_kinds": {"i/o timeout": 150}, "errors": 150, "max_ms": 33.005, "mean_ms": 5.139, "min_ms": 0.631, "n": 1850, "over_1s": 0, "over_5s": 0, "p50_ms": 3.386
+== round 5 cell A-1500 (13:15:05, load 12.44)
+{"big_gbps": 1.123, "big_secs": 0.747, "fresh_errors": 0, "fresh_max_ms": 6.068, "fresh_p50_ms": 2.642, "fresh_p99_ms": 4.908, "fresh_secs": 0.089, "keepalive_e
+{"bytes": 13159628800, "dir": "up", "gbps": 21.051, "intervals": [23.488, 20.284, 18.925, 19.092, 19.545, 23.79, 23.991, 21.525, 19.126, 20.787], "secs": 5.0011
+{"bytes": 767557632, "dir": "down", "gbps": 1.215, "intervals": [1.19, 1.17, 1.129, 1.237, 1.168, 1.202, 1.232, 1.332, 1.288, 1.203], "secs": 5.053772465, "test
+{"max_ms": 17.601, "mean_ms": 0.21, "min_ms": 0.07, "n": 14268, "p50_ms": 0.185, "p95_ms": 0.357, "p99_ms": 0.629, "test": "rr", "cell": "A-1500", "round": 5, "
+{"errors": 0, "max_ms": 18.348, "mean_ms": 0.318, "min_ms": 0.09, "n": 9445, "p50_ms": 0.268, "p95_ms": 0.611, "p99_ms": 1.159, "test": "httprr", "cell": "A-150
+{"errors": 1, "first_error": "dial tcp 192.168.127.254:7003: i/o timeout", "max_ms": 19.903, "mean_ms": 0.584, "min_ms": 0.214, "n": 3145, "p50_ms": 0.552, "p95
+{"error_kinds": {"i/o timeout": 425}, "errors": 425, "max_ms": 30.829, "mean_ms": 5.663, "min_ms": 0.25, "n": 1575, "over_1s": 0, "over_5s": 0, "p50_ms": 2.834,

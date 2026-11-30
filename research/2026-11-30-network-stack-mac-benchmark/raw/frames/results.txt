@@ -1,0 +1,26 @@
+stock gram len4 | before: udp-dns=ok tcp-gateway=ok | module: 3 of 3 frames of 4 bytes to eth0 | after: udp-dns=dead tcp-gateway=dead | 5 s later: udp-dns=dead tcp-gateway=dead | gvproxy alive | vmm alive
+stock gram vfkt | before: udp-dns=ok tcp-gateway=ok | module: 3 of 3 frames of 4 bytes to eth0 | after: udp-dns=dead tcp-gateway=dead | 5 s later: udp-dns=dead tcp-gateway=dead | gvproxy alive | vmm alive
+stock gram len13 | before: udp-dns=ok tcp-gateway=ok | module: 3 of 3 frames of 13 bytes to eth0 | after: udp-dns=ok tcp-gateway=ok | 5 s later: udp-dns=ok tcp-gateway=ok | gvproxy alive | vmm alive
+stock gram empty | before: udp-dns=ok tcp-gateway=ok | module: 3 of 3 frames of 0 bytes to eth0 | after: udp-dns=dead tcp-gateway=dead | 5 s later: udp-dns=dead tcp-gateway=dead | gvproxy alive | vmm alive
+stocknow gram len4 | before: udp-dns=ok tcp-gateway=ok | module: 3 of 3 frames of 4 bytes to eth0 | after: udp-dns=ok tcp-gateway=ok | 5 s later: udp-dns=ok tcp-gateway=ok | gvproxy alive | vmm alive
+stocknow gram vfkt | before: udp-dns=ok tcp-gateway=ok | module: 3 of 3 frames of 4 bytes to eth0 | after: udp-dns=ok tcp-gateway=ok | 5 s later: udp-dns=ok tcp-gateway=ok | gvproxy alive | vmm alive
+stocknow gram len13 | before: udp-dns=ok tcp-gateway=ok | module: 3 of 3 frames of 13 bytes to eth0 | after: udp-dns=ok tcp-gateway=ok | 5 s later: udp-dns=ok tcp-gateway=ok | gvproxy alive | vmm alive
+stocknow gram empty | before: udp-dns=ok tcp-gateway=ok | module: 3 of 3 frames of 0 bytes to eth0 | after: udp-dns=ok tcp-gateway=ok | 5 s later: udp-dns=ok tcp-gateway=ok | gvproxy alive | vmm alive
+series gram len4 | before: udp-dns=ok tcp-gateway=ok | module: 3 of 3 frames of 4 bytes to eth0 | after: udp-dns=dead tcp-gateway=dead | 5 s later: udp-dns=dead tcp-gateway=dead | gvproxy alive | vmm alive
+series gram vfkt | before: udp-dns=ok tcp-gateway=ok | module: 3 of 3 frames of 4 bytes to eth0 | after: udp-dns=dead tcp-gateway=dead | 5 s later: udp-dns=dead tcp-gateway=dead | gvproxy alive | vmm alive
+series gram len13 | before: udp-dns=ok tcp-gateway=ok | module: 3 of 3 frames of 13 bytes to eth0 | after: udp-dns=ok tcp-gateway=ok | 5 s later: udp-dns=ok tcp-gateway=ok | gvproxy alive | vmm alive
+series gram empty | before: udp-dns=ok tcp-gateway=ok | module: 3 of 3 frames of 0 bytes to eth0 | after: udp-dns=dead tcp-gateway=dead | 5 s later: udp-dns=dead tcp-gateway=dead | gvproxy alive | vmm alive
+seriesnow gram len4 | before: udp-dns=ok tcp-gateway=ok | module: 3 of 3 frames of 4 bytes to eth0 | after: udp-dns=ok tcp-gateway=ok | 5 s later: udp-dns=ok tcp-gateway=ok | gvproxy alive | vmm alive
+seriesnow gram vfkt | before: udp-dns=ok tcp-gateway=ok | module: 3 of 3 frames of 4 bytes to eth0 | after: udp-dns=ok tcp-gateway=ok | 5 s later: udp-dns=ok tcp-gateway=ok | gvproxy alive | vmm alive
+seriesnow gram len13 | before: udp-dns=ok tcp-gateway=ok | module: 3 of 3 frames of 13 bytes to eth0 | after: udp-dns=ok tcp-gateway=ok | 5 s later: udp-dns=ok tcp-gateway=ok | gvproxy alive | vmm alive
+seriesnow gram empty | before: udp-dns=ok tcp-gateway=ok | module: 3 of 3 frames of 0 bytes to eth0 | after: udp-dns=ok tcp-gateway=ok | 5 s later: udp-dns=ok tcp-gateway=ok | gvproxy alive | vmm alive
+series stream len4 | before: udp-dns=ok tcp-gateway=ok | module: 3 of 3 frames of 4 bytes to eth0 | after: udp-dns=dead tcp-gateway=dead | 5 s later: udp-dns=dead tcp-gateway=dead | gvproxy alive | vmm alive
+seriesnow stream len4 | before: udp-dns=ok tcp-gateway=ok | module: 3 of 3 frames of 4 bytes to eth0 | after: udp-dns=ok tcp-gateway=ok | 5 s later: udp-dns=ok tcp-gateway=ok | gvproxy alive | vmm alive
+series stream empty | before: udp-dns=ok tcp-gateway=ok | module: 3 of 3 frames of 0 bytes to eth0 | after: udp-dns=dead tcp-gateway=dead | 5 s later: udp-dns=dead tcp-gateway=dead | gvproxy exited | vmm alive
+    series stream empty: /tmp/sb2/vm/fr/gvproxy.log:time="2026-11-30T11:44:48+01:00" level=error msg="cannot receive packets from , disconnecting: cannot read size from socket: EOF"
+    series stream empty: /tmp/sb2/vm/fr/gvproxy.log:time="2026-11-30T11:44:48+01:00" level=error msg="gvproxy exiting: cannot receive packets from , disconnecting: cannot read size from socket: EOF"
+    series stream empty: /tmp/sb2/vm/fr/sbnet.log:thread 'virtio-net worker' (5893904) panicked at libkrun-src/src/devices/src/virtio/net/unixstream/mod.rs:84:9:
+seriesnow stream empty | before: udp-dns=ok tcp-gateway=ok | module: 3 of 3 frames of 0 bytes to eth0 | after: udp-dns=dead tcp-gateway=dead | 5 s later: udp-dns=dead tcp-gateway=dead | gvproxy exited | vmm alive
+    seriesnow stream empty: /tmp/sb2/vm/fr/gvproxy.log:time="2026-11-30T11:45:08+01:00" level=error msg="cannot receive packets from , disconnecting: cannot read size from socket: EOF"
+    seriesnow stream empty: /tmp/sb2/vm/fr/gvproxy.log:time="2026-11-30T11:45:08+01:00" level=error msg="gvproxy exiting: cannot receive packets from , disconnecting: cannot read size from socket: EOF"
+    seriesnow stream empty: /tmp/sb2/vm/fr/sbnet.log:thread 'virtio-net worker' (5896209) panicked at libkrun-src/src/devices/src/virtio/net/unixstream/mod.rs:84:9:

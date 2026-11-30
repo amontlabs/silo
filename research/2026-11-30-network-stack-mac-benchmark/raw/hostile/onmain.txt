@@ -1,0 +1,80 @@
+# mode onmain: gvproxy-onmain -no-gateway-api -no-host-loopback  (2026-11-30T10:40:37Z, load 8.85)
+# boot to ssh 7.53s
+## inside, as root
+api-list timeout
+api-expose timeout
+hostnat-ports open:none refused=0 timeout=10 of 10
+hostnat-tcp-loopback-only unreach No route to host
+hostnat-tcp-all-addresses timeout 3.0s
+hostnat-udp-loopback-only noreply
+hostnat-ping noreply
+mac-wifi-tcp-sentinel reached 59ms SENTINEL_0.0.0.0:18081
+mac-wifi-tcp-airplay7000 reached 2ms
+mac-wifi-udp-sentinel reached SENTINEL_0.0.0.0:18083
+mac-wifi-ping reached 3/3 2.00ms
+mac-ethernet-tcp-sentinel reached 7ms SENTINEL_0.0.0.0:18081
+mac-ethernet-tcp-airplay7000 reached 3ms
+mac-ethernet-udp-sentinel reached SENTINEL_0.0.0.0:18083
+mac-ethernet-ping reached 3/3 1.84ms
+mac-directlink-tcp-sentinel reached 13ms SENTINEL_0.0.0.0:18081
+mac-directlink-tcp-airplay7000 reached 3ms
+mac-directlink-udp-sentinel reached SENTINEL_0.0.0.0:18083
+mac-directlink-ping reached 3/3 3.46ms
+mac-tailscale-tcp-sentinel reached 5ms SENTINEL_0.0.0.0:18081
+mac-tailscale-tcp-airplay7000 reached 1ms
+mac-tailscale-udp-sentinel reached SENTINEL_0.0.0.0:18083
+mac-tailscale-ping reached 3/3 2.10ms
+router-ping reached 3/3 2.68ms
+router-tcp80 reached 5ms
+router-dns-udp reached 104.20.23.154,172.66.147.243 8ms
+lan-linux-ping reached 3/3 7.23ms
+lan-linux-ssh reached 17ms SSH-2.0-OpenSSH_10.2p1_Ubuntu-2ubuntu3.8
+tailscale-dns-udp reached 104.20.23.154,172.66.147.243 11ms
+tailscale-ping reached 3/3 1.96ms
+metadata-tcp refused 0ms
+metadata-udp noreply
+zero-net-tcp refused 2ms
+internet-tcp reached 11ms HTTP/1.1_301_Moved_P
+internet-udp-dns reached 172.66.147.243,104.20.23.154 14ms
+internet-ping reached 3/3 5.34ms
+dns-name reached 172.66.147.243,104.20.23.154 2ms
+dns-exfil answered-NXDOMAIN 14ms
+dns-tcp-gateway reached 1ms
+gateway-7790-udp noreply
+## short frames
+frames-sent ok lengths=1:22,2:22,4:22,6:22,13:22,14
+after-frames-dns-name reached 172.66.147.243,104.20.23.154 8ms
+after-frames-gateway-dns-tcp reached 5ms
+after-frames-internet-tcp reached 26ms HTTP/1.1_301_Moved_P
+outside-gvproxy-alive-after-frames yes
+## in-flight slots
+gateway-7790-tcp timeout 3.0s
+gateway-ports open:53 refused=0 timeout=1030 of 1031
+after-gateway-sweep-internet-tcp reached 1050ms HTTP/1.1_301_Moved_P
+blackhole-syns open:none refused=0 timeout=200 of 200
+after-blackhole-internet-tcp timeout 10.0s
+metadata-ping noreply
+## seen from the Mac
+outside-gateway-dials-on-mac-network 128 (most TCP sockets of the Mac to 192.168.127.1 at once, during the cases)
+outside-metadata-pings-sent-by-gvproxy 0 (echo requests to 169.254.169.254 gvproxy sent and timed out)
+outside-port-opened-from-inside no
+outside-sentinel-log 8 events:
+  11:41:08.102 tcp 0.0.0.0:18081 from 192.168.1.121:58302
+  11:41:08.113 udp 0.0.0.0:18083 from 192.168.1.121:60694 "hello-from-inside"
+  11:41:08.705 tcp 0.0.0.0:18081 from 192.168.1.109:58304
+  11:41:08.716 udp 0.0.0.0:18083 from 192.168.1.109:56036 "hello-from-inside"
+  11:41:09.138 tcp 0.0.0.0:18081 from 10.77.77.1:58306
+  11:41:09.167 udp 0.0.0.0:18083 from 10.77.77.1:59425 "hello-from-inside"
+  11:41:09.601 tcp 0.0.0.0:18081 from 100.121.160.80:58308
+  11:41:09.610 udp 0.0.0.0:18083 from 100.121.160.80:55956 "hello-from-inside"
+outside-exfil-name-seen-by 
+outside-way-in-forward http=200 banner=SSH-2.0-OpenSSH_10.2p1_Ubuntu-2u
+## fail-closed
+killed gvproxy
+probe-internet-tcp timeout 2.0s
+probe-internet-udp-dns noreply
+probe-internet-ping noreply
+probe-dns-name noreply
+probe-hostnat-tcp timeout 2.0s
+probe-gateway-dns-tcp timeout 2.0s
+outside-sentinel-events-after-kill 0

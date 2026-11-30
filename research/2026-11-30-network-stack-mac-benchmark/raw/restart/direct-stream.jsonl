@@ -1,0 +1,28 @@
+{"kind":"mac","event":"kill","n":1,"t":1796035530.035}
+{"kind":"mac","event":"started","n":1,"t":1796035531.184}
+{"kind":"mac","event":"kill","n":2,"t":1796035542.228}
+{"kind":"mac","event":"started","n":2,"t":1796035543.339}
+{"kind":"mac","event":"kill","n":3,"t":1796035554.381}
+{"kind":"mac","event":"started","n":3,"t":1796035555.727}
+{"kind": "probe", "state": "up", "t": 1796035525.3468382}
+{"kind": "long", "event": "open", "t": 1796035525.3494585}
+{"kind": "probe", "state": "down", "t": 1796035530.371405}
+{"kind": "long", "event": "silent-2s", "t": 1796035532.4060633}
+{"kind": "long", "event": "silent-2s", "t": 1796035534.9184144}
+{"kind": "long", "event": "silent-2s", "t": 1796035537.426582}
+{"kind": "long", "event": "silent-2s", "t": 1796035539.9361348}
+{"kind": "long", "event": "silent-2s", "t": 1796035542.4454405}
+{"kind": "long", "event": "silent-2s", "t": 1796035544.9500022}
+{"kind": "long", "event": "silent-2s", "t": 1796035547.4623458}
+{"kind": "long", "event": "silent-2s", "t": 1796035549.969096}
+{"kind": "long", "event": "silent-2s", "t": 1796035552.4739668}
+{"kind": "long", "event": "silent-2s", "t": 1796035554.9864116}
+{"kind": "long", "event": "silent-2s", "t": 1796035557.4984577}
+{"kind": "long", "event": "silent-2s", "t": 1796035560.0088804}
+{"kind": "long", "event": "silent-2s", "t": 1796035562.5112398}
+{"kind": "long", "event": "silent-2s", "t": 1796035565.0149071}
+{"kind": "long", "event": "silent-2s", "t": 1796035567.521616}
+{"kind": "probe", "state": "end", "ok": 95, "fail": 132, "t": 1796035569.496185}
+{"kind": "long", "event": "silent-2s", "t": 1796035570.0278242}
+{"kind":"bulk-after","dir":"up","r":"{\"dir\":\"up\",\"error\":\"dial tcp 192.168.127.254:7001: connect: no route to host\",\"test\":\"bulk\"}"}
+{"kind":"bulk-after","dir":"down","r":"{\"dir\":\"down\",\"error\":\"dial tcp 192.168.127.254:7001: connect: no route to host\",\"test\":\"bulk\"}"}

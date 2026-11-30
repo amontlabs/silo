@@ -1,0 +1,26 @@
+{"kind":"mac","event":"kill","n":1,"t":1796035720.342}
+{"kind":"mac","event":"started","n":1,"t":1796035721.643}
+{"kind":"mac","event":"kill","n":2,"t":1796035732.671}
+{"kind":"mac","event":"started","n":2,"t":1796035733.892}
+{"kind":"mac","event":"kill","n":3,"t":1796035744.918}
+{"kind":"mac","event":"started","n":3,"t":1796035746.143}
+{"kind": "probe", "state": "up", "t": 1796035714.9537103}
+{"kind": "long", "event": "open", "t": 1796035714.9552035}
+{"kind": "probe", "state": "down", "t": 1796035720.078064}
+{"kind": "long", "event": "error", "err": "Connection reset by peer", "t": 1796035721.0888214}
+{"kind": "probe", "state": "up", "t": 1796035720.989191}
+{"kind": "probe", "state": "down", "t": 1796035732.7046933}
+{"kind": "probe", "state": "up", "t": 1796035733.6139226}
+{"kind": "probe", "state": "down", "t": 1796035744.9849875}
+{"kind": "probe", "state": "up", "t": 1796035745.8935142}
+{"kind": "probe", "state": "end", "ok": 780, "fail": 9, "t": 1796035758.9744205}
+{"kind":"bulk-after","dir":"up","r":""}
+{"kind":"bulk-after","dir":"down","r":"{\"dir\":\"down\",\"error\":\"dial tcp 192.168.127.254:7001: i/o timeout\",\"test\":\"bulk\"}"}
+# helper: 1796035710.070 gvproxy-started pid=77336
+# helper: 1796035710.071 sbnet-started pid=77337 net=gramfd:4 bufs=False
+# helper: 1796035720.452 gvproxy-killed
+# helper: 1796035721.458 gvproxy-started pid=77750
+# helper: 1796035732.679 gvproxy-killed
+# helper: 1796035733.685 gvproxy-started pid=78093
+# helper: 1796035744.942 gvproxy-killed
+# helper: 1796035745.945 gvproxy-started pid=78463

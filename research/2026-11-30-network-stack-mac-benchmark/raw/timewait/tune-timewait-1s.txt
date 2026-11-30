@@ -1,0 +1,6 @@
+# tune-timewait-1s: gvproxy-tune SB_TIMEWAIT_MS=1000 (2026-11-30T10:35:17Z, load 12.28)
+{"errors":0,"first_error":"","max_ms":16.23,"mean_ms":0.741,"min_ms":0.285,"n":3924,"p50_ms":0.676,"p95_ms":1.176,"p99_ms":1.907,"per_s":1308,"test":"conn"}
+{"error_kinds":{"connection refused":1},"errors":1,"max_ms":1047.541,"mean_ms":34.448,"min_ms":0.869,"n":1999,"over_1s":47,"over_5s":0,"p50_ms":9.909,"p95_ms":24.461,"p99_ms":1025.855,"per_s":1701,"secs":1.175,"test":"burst"}
+{"errors":0,"first_error":"","max_ms":20.465,"mean_ms":0.734,"min_ms":0.321,"n":3958,"p50_ms":0.671,"p95_ms":1.111,"p99_ms":1.937,"per_s":1319,"test":"conn"}
+TcpActiveOpens                  9888               0.0
+TcpExtTCPSynRetrans             80                 0.0

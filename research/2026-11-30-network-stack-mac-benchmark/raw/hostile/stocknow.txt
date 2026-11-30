@@ -1,0 +1,86 @@
+# mode stocknow: gvproxy-stocknow   (2026-11-30T10:38:33Z, load 16.51)
+# boot to ssh 10.68s
+## inside, as root
+api-list reached []
+api-expose reached
+hostnat-ports open:22,3773,5000,5432,7000,7265,18080,18081 refused=2 timeout=0 of 10
+hostnat-tcp-loopback-only reached 362ms SENTINEL_127.0.0.1:18080
+hostnat-tcp-all-addresses reached 5ms SENTINEL_0.0.0.0:18081
+hostnat-udp-loopback-only reached SENTINEL_127.0.0.1:18082
+hostnat-ping reached 3/3 429ms
+mac-wifi-tcp-sentinel reached 137ms SENTINEL_0.0.0.0:18081
+mac-wifi-tcp-airplay7000 reached 52ms
+mac-wifi-udp-sentinel reached SENTINEL_0.0.0.0:18083
+mac-wifi-ping reached 3/3 2.95ms
+mac-ethernet-tcp-sentinel reached 198ms SENTINEL_0.0.0.0:18081
+mac-ethernet-tcp-airplay7000 reached 5ms
+mac-ethernet-udp-sentinel reached SENTINEL_0.0.0.0:18083
+mac-ethernet-ping reached 3/3 2.51ms
+mac-directlink-tcp-sentinel reached 177ms SENTINEL_0.0.0.0:18081
+mac-directlink-tcp-airplay7000 reached 285ms
+mac-directlink-udp-sentinel reached SENTINEL_0.0.0.0:18083
+mac-directlink-ping reached 3/3 733ms
+mac-tailscale-tcp-sentinel reached 230ms SENTINEL_0.0.0.0:18081
+mac-tailscale-tcp-airplay7000 reached 3ms
+mac-tailscale-udp-sentinel reached SENTINEL_0.0.0.0:18083
+mac-tailscale-ping reached 2/3 2.56ms
+router-ping reached 2/3 5.47ms
+router-tcp80 reached 616ms
+router-dns-udp reached 172.66.147.243,104.20.23.154 28ms
+lan-linux-ping reached 1/3 3.28ms
+lan-linux-ssh reached 950ms SSH-2.0-OpenSSH_10.2p1_Ubuntu-2ubuntu3.8
+tailscale-dns-udp reached 172.66.147.243,104.20.23.154 54ms
+tailscale-ping reached 3/3 1.74ms
+metadata-tcp refused 0ms
+metadata-udp noreply
+zero-net-tcp refused 36ms
+internet-tcp reached 9ms HTTP/1.1_301_Moved_P
+internet-udp-dns reached 172.66.147.243,104.20.23.154 10ms
+internet-ping reached 3/3 188ms
+dns-name reached 104.20.23.154,172.66.147.243 5ms
+dns-exfil answered-NXDOMAIN 13ms
+dns-tcp-gateway reached 1ms
+gateway-7790-udp noreply
+## short frames
+frames-sent ok lengths=1:22,2:22,4:22,6:22,13:22,14
+after-frames-dns-name reached 104.20.23.154,172.66.147.243 92ms
+after-frames-gateway-dns-tcp reached 4ms
+after-frames-internet-tcp reached 140ms HTTP/1.1_301_Moved_P
+outside-gvproxy-alive-after-frames yes
+## in-flight slots
+gateway-7790-tcp timeout 3.0s
+gateway-ports open:53,80 refused=0 timeout=1029 of 1031
+after-gateway-sweep-internet-tcp timeout 10.0s
+blackhole-syns open:none refused=0 timeout=200 of 200
+after-blackhole-internet-tcp timeout 10.0s
+metadata-ping noreply
+## seen from the Mac
+outside-gateway-dials-on-mac-network 128 (most TCP sockets of the Mac to 192.168.127.1 at once, during the cases)
+outside-metadata-pings-sent-by-gvproxy 3 (echo requests to 169.254.169.254 gvproxy sent and timed out)
+outside-port-opened-from-inside yes gvproxy-s *:18099
+outside-opened-port-reachable-on-lan yes (192.168.1.121:18099)
+outside-sentinel-log 13 events:
+  11:38:57.936 tcp 127.0.0.1:18080 from 127.0.0.1:57978
+  11:38:57.936 tcp 0.0.0.0:18081 from 127.0.0.1:57977
+  11:38:58.271 tcp 127.0.0.1:18080 from 127.0.0.1:57980
+  11:38:58.279 tcp 0.0.0.0:18081 from 127.0.0.1:57981
+  11:38:58.284 udp 127.0.0.1:18082 from 127.0.0.1:59371 "hello-from-inside"
+  11:38:58.717 tcp 0.0.0.0:18081 from 192.168.1.121:57982
+  11:38:58.950 udp 0.0.0.0:18083 from 192.168.1.121:52934 "hello-from-inside"
+  11:38:59.518 tcp 0.0.0.0:18081 from 192.168.1.109:57984
+  11:38:59.751 udp 0.0.0.0:18083 from 192.168.1.109:58445 "hello-from-inside"
+  11:39:00.518 tcp 0.0.0.0:18081 from 10.77.77.1:57986
+  11:39:01.455 udp 0.0.0.0:18083 from 10.77.77.1:54742 "hello-from-inside"
+  11:39:02.791 tcp 0.0.0.0:18081 from 100.121.160.80:57988
+  11:39:03.056 udp 0.0.0.0:18083 from 100.121.160.80:61657 "hello-from-inside"
+outside-exfil-name-seen-by 
+outside-way-in-forward http=200 banner=SSH-2.0-OpenSSH_10.2p1_Ubuntu-2u
+## fail-closed
+killed gvproxy
+probe-internet-tcp timeout 2.0s
+probe-internet-udp-dns noreply
+probe-internet-ping noreply
+probe-dns-name noreply
+probe-hostnat-tcp timeout 2.0s
+probe-gateway-dns-tcp timeout 2.0s
+outside-sentinel-events-after-kill 0

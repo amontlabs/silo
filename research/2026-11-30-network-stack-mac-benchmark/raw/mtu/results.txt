@@ -1,0 +1,8 @@
+gram 16384: mtu 16384 mtu 16384 2 packets transmitted, 2 received, 0% packet loss, time 1023ms {"bytes":3859808256,"dir":"up","gbps":15.424,"intervals":[14 {"bytes":1586495488,"dir":"down","gbps":6.323,"intervals":[6 
+gram 65520: mtu 65520 mtu 65520 2 packets transmitted, 2 received, 0% packet loss, time 1056ms {"bytes":4532994048,"dir":"up","gbps":18.107,"intervals":[17 {"bytes":2502950912,"dir":"down","gbps":10.003,"intervals":[ 
+gram 65535: mtu 65535 mtu 65535 2 packets transmitted, 2 received, 0% packet loss, time 1032ms {"bytes":2720006144,"dir":"up","gbps":10.829,"intervals":[12 {"bytes":2397044736,"dir":"down","gbps":9.568,"intervals":[1 
+gram 65536: mtu 1500 Error: mtu greater than device maximum. {"bytes":3463446528,"dir":"up","gbps":13.818,"intervals":[14 {"bytes":379584512,"dir":"down","gbps":1.508,"intervals":[1. 
+stream 16384: mtu 16384 mtu 16384 2 packets transmitted, 2 received, 0% packet loss, time 1033ms {"bytes":3028287488,"dir":"up","gbps":12.099,"intervals":[15 {"bytes":514850816,"dir":"down","gbps":2.05,"intervals":[2.1 
+stream 65520: mtu 65520 mtu 65520 2 packets transmitted, 2 received, 0% packet loss, time 1056ms {"bytes":3692036096,"dir":"up","gbps":14.761,"intervals":[16 {"bytes":607125504,"dir":"down","gbps":2.423,"intervals":[2. 
+stream 65535: mtu 65535 mtu 65535 2 packets transmitted, 2 received, 0% packet loss, time 1005ms {"bytes":2569011200,"dir":"up","gbps":10.262,"intervals":[11 {"bytes":421527552,"dir":"down","gbps":1.657,"intervals":[2. 
+stream 65536: mtu 1500 Error: mtu greater than device maximum. {"bytes":3716153344,"dir":"up","gbps":14.842,"intervals":[14 {"bytes":305135616,"dir":"down","gbps":1.216,"intervals":[1. 
