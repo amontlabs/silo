@@ -70,8 +70,9 @@ struct KeyFocusSink: View {
     }
 }
 
-/// A dimmed backdrop with one panel on it. The panel hangs a fifth of the way down the window,
-/// so its top edge stays put while its height changes. A click on the backdrop closes it.
+/// A dimmed backdrop with one panel on it. The panel hangs near the top of the window, so its
+/// top edge stays put while its height changes, and is never taller than three quarters of the
+/// window: a scroll view inside it gives up height first. A click on the backdrop closes it.
 struct FloatingPanelLayer<Panel: View>: View {
     let width: CGFloat
     let onDismiss: @MainActor () -> Void
@@ -87,11 +88,11 @@ struct FloatingPanelLayer<Panel: View>: View {
                     .onTapGesture { onDismiss() }
                     .accessibilityHidden(true)
 
-                panel
-                    .frame(width: min(width, max(proxy.size.width - 32, 0)))
-                    .frame(maxHeight: max(proxy.size.height * 0.75, 0), alignment: .top)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .siloFloatingPanel()
+                HeightCap(cap: max((proxy.size.height * 0.75).rounded(), 0)) {
+                    panel
+                }
+                .frame(width: min(width, max(proxy.size.width - 32, 0)))
+                .siloFloatingPanel()
                     .padding(.top, (proxy.size.height * 0.16).rounded())
                     .accessibilityAddTraits(.isModal)
             }
@@ -103,6 +104,8 @@ struct FloatingPanelLayer<Panel: View>: View {
 /// The title row of a floating panel, with its close button.
 struct PanelHeader<Trailing: View>: View {
     let title: String
+    /// Escape presses the close button, even while an AppKit field holds the keyboard.
+    var closesOnEscape: Bool = true
     let onClose: @MainActor () -> Void
     @ViewBuilder var trailing: Trailing
 
@@ -117,6 +120,7 @@ struct PanelHeader<Trailing: View>: View {
             Spacer(minLength: 8)
             trailing
             IconButton(symbol: "xmark", title: "Close (esc)") { onClose() }
+                .keyboardShortcut(closesOnEscape ? .cancelAction : nil)
         }
         .padding(.leading, 16)
         .padding(.trailing, 8)
@@ -125,7 +129,57 @@ struct PanelHeader<Trailing: View>: View {
 }
 
 extension PanelHeader where Trailing == EmptyView {
-    init(title: String, onClose: @escaping @MainActor () -> Void) {
-        self.init(title: title, onClose: onClose) { EmptyView() }
+    init(title: String, closesOnEscape: Bool = true, onClose: @escaping @MainActor () -> Void) {
+        self.init(title: title, closesOnEscape: closesOnEscape, onClose: onClose) { EmptyView() }
+    }
+}
+
+// MARK: - Size caps
+
+/// Proposes at most `cap` of height to its one view and is as tall as that view answers, so a
+/// panel is as tall as its content up to the cap.
+struct HeightCap: Layout {
+    let cap: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let view = subviews.first else { return .zero }
+        let height = min(proposal.height ?? cap, cap)
+        let size = view.sizeThatFits(ProposedViewSize(width: proposal.width, height: height))
+        return CGSize(width: size.width, height: min(size.height, height))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(
+            at: bounds.origin, anchor: .topLeading,
+            proposal: ProposedViewSize(width: bounds.width, height: bounds.height))
+    }
+}
+
+/// As wide as its one view wants, between `min` and `max`, and never wider than it is offered:
+/// a text in it is truncated at that width instead of running past it, even inside a view that
+/// asks for its ideal size.
+struct WidthCap: Layout {
+    var min: CGFloat = 0
+    let max: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let view = subviews.first else { return .zero }
+        let width = self.width(for: proposal, view: view)
+        let size = view.sizeThatFits(ProposedViewSize(width: width, height: proposal.height))
+        return CGSize(width: width, height: size.height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard let view = subviews.first else { return }
+        let size = view.sizeThatFits(ProposedViewSize(width: bounds.width, height: bounds.height))
+        view.place(
+            at: CGPoint(x: bounds.minX, y: bounds.midY - size.height / 2), anchor: .topLeading,
+            proposal: ProposedViewSize(width: bounds.width, height: size.height))
+    }
+
+    private func width(for proposal: ProposedViewSize, view: LayoutSubview) -> CGFloat {
+        let ideal = view.sizeThatFits(.unspecified).width
+        let offered = proposal.width ?? .infinity
+        return Swift.max(Swift.min(ideal, max, offered), Swift.min(min, offered))
     }
 }

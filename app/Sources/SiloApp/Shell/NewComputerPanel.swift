@@ -12,17 +12,19 @@ private struct NetworkChoice: Hashable, Identifiable {
 
 /// The panel that sets up a computer: its name and the network it starts on.
 ///
-/// Nothing is shown before the engine has it: the panel waits while the call is on its way, then
-/// closes and opens the computer once the engine's state holds it, or shows why the engine
-/// turned it down (`app-shows-only-real-states`).
+/// Nothing is shown before the engine has it (`app-shows-only-real-states`): the panel waits
+/// for as long as its action is pending, its outcome unknown included, then closes and opens
+/// the computer once the engine's state holds it. A refusal is the engine's notice; the form
+/// is then free again.
 struct NewComputerPanel: View {
     let store: SiloStore
     let onClose: @MainActor () -> Void
 
     @State private var name = ""
     @State private var choice = NetworkChoice(mode: .limited)
-    @State private var problem: String?
+    /// True while the call is on its way and the store has not handed back its action's id.
     @State private var sending = false
+    @State private var actionId: UInt64?
     /// What was asked for and the computers there were then: the new computer is the one with
     /// that name that was not among them.
     @State private var asked: Asked?
@@ -32,8 +34,7 @@ struct NewComputerPanel: View {
     private struct Asked: Equatable {
         let name: String
         let existing: Set<UInt64>
-        /// The newest notice when the call was sent.
-        let lastToast: UInt64
+        let history: String?
     }
 
     private static let width: CGFloat = 440
@@ -43,7 +44,7 @@ struct NewComputerPanel: View {
     }
 
     private var busy: Bool {
-        sending || asked != nil && store.isPending(.setup)
+        sending || store.isPendingAction(actionId)
     }
 
     var body: some View {
@@ -64,8 +65,12 @@ struct NewComputerPanel: View {
         .onChange(of: store.projection?.computers.map(\.id)) { _, _ in
             openIfSetUp()
         }
-        .onChange(of: store.isPending(.setup)) { _, pending in
-            if !pending { settleWithoutComputer() }
+        .onChange(of: store.projection?.history) { _, history in
+            // Another history holds nothing of what was asked in this one.
+            if let asked, asked.history != history {
+                self.asked = nil
+                actionId = nil
+            }
         }
     }
 
@@ -93,56 +98,52 @@ struct NewComputerPanel: View {
                 }
                 .foregroundStyle(palette.ink2)
             }
-            if let problem {
-                Text(problem)
+            if !store.connectionState.isLive && !busy {
+                Text(UserText.notConnectedForAction)
                     .font(.silo(.small))
-                    .foregroundStyle(palette.crimsonText)
+                    .foregroundStyle(palette.ink2)
                     .fixedSize(horizontal: false, vertical: true)
-                    .transition(.opacity)
             }
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .siloAnimation(Motion.select, value: problem)
     }
 
     private var footer: some View {
         HStack(spacing: 8) {
             if busy {
-                Text("Setting up…")
+                Text(statusText)
                     .font(.silo(.small))
                     .foregroundStyle(palette.ink2)
+                    .lineLimit(1)
             }
             Spacer(minLength: 0)
             ActionButton(title: "Cancel") { onClose() }
             ActionButton(title: "Create computer", role: .primary, isBusy: busy) { create() }
-                .disabled(trimmedName.isEmpty && !busy)
+                .disabled(!busy && (trimmedName.isEmpty || !store.connectionState.isLive))
         }
         .padding(.horizontal, 16)
         .frame(height: 52)
     }
 
+    /// What the pending setup is waiting for.
+    private var statusText: String {
+        let unknown = store.pendingActions.first { $0.id == actionId }?.isUnknown ?? false
+        return unknown ? "Outcome unknown until the engine's state shows it." : "Setting up…"
+    }
+
     private func create() {
         let name = trimmedName
-        guard !name.isEmpty, !busy else { return }
-        problem = nil
-        let ask = Asked(
+        guard !name.isEmpty, !busy, store.connectionState.isLive else { return }
+        asked = Asked(
             name: name, existing: Set(store.projection?.computers.map(\.id) ?? []),
-            lastToast: store.toasts.items.last?.id ?? 0)
-        asked = ask
+            history: store.projection?.history)
         sending = true
         let mode = choice.mode
         Task {
-            let refused = await store.performShowingProblem(.setUpComputer(name: name, networkMode: mode))
+            actionId = await store.perform(.setUpComputer(name: name, networkMode: mode))
             sending = false
-            if let refused {
-                asked = nil
-                problem = refused
-            } else if !store.isPending(.setup) {
-                settleWithoutComputer()
-            } else {
-                openIfSetUp()
-            }
+            openIfSetUp()
         }
     }
 
@@ -152,18 +153,8 @@ struct NewComputerPanel: View {
               let made = p.computers.first(where: { !asked.existing.contains($0.id) && $0.name == asked.name })
         else { return }
         self.asked = nil
+        actionId = nil
         onClose()
         store.openComputer(made.id)
-    }
-
-    /// The setup ended and no computer came of it: the engine's notice says why.
-    private func settleWithoutComputer() {
-        guard let asked, !sending else { return }
-        openIfSetUp()
-        guard self.asked != nil else { return }
-        let notices = store.toasts.items.filter { $0.id > asked.lastToast && $0.kind == .error }
-        for notice in notices { store.dismissToast(notice.id) }
-        self.asked = nil
-        problem = notices.last?.message ?? "Silo's engine did not set up the computer."
     }
 }

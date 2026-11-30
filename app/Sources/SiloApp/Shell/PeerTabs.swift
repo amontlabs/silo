@@ -12,10 +12,19 @@ struct PeerTabStrip: View {
     let shell: ShellState
 
     @State private var tabFrames: [UInt64: CGRect] = [:]
-    @State private var draggedId: UInt64?
-    @State private var dragStartMinX: CGFloat = 0
-    @State private var dragStartWidth: CGFloat = 0
+    /// The tab being dragged. A gesture state, so a drag that ends or is cancelled in any way
+    /// lets go of it.
+    @GestureState private var draggedId: UInt64?
+    /// Where the drag under way started, and the tab's frame then.
+    @State private var dragOrigin: DragOrigin?
     @State private var dragTranslation: CGFloat = 0
+
+    private struct DragOrigin: Equatable {
+        let id: UInt64
+        let startLocation: CGPoint
+        let minX: CGFloat
+        let width: CGFloat
+    }
 
     nonisolated private static let space = "silo.tabs"
 
@@ -23,17 +32,26 @@ struct PeerTabStrip: View {
         let peers = store.peerComputers
         let active = store.activeComputerId
 
-        if let front = peers.first(where: { $0.id == active }) ?? peers.first {
-            ViewThatFits(in: .horizontal) {
-                everyTab(peers, active: active)
-                HStack(spacing: 2) {
-                    tab(front, active: active, draggable: false)
-                    if peers.count > 1 {
-                        othersPill(peers.count - 1, waiting: peers.contains { $0.id != front.id && !store.pendingLinks(computer: $0.id).isEmpty })
+        Group {
+            if let front = peers.first(where: { $0.id == active }) ?? peers.first {
+                ViewThatFits(in: .horizontal) {
+                    everyTab(peers, active: active)
+                    HStack(spacing: 2) {
+                        tab(front, active: active, draggable: false)
+                        if peers.count > 1 {
+                            othersPill(
+                                peers.count - 1,
+                                waiting: peers.contains { $0.id != front.id && !store.pendingLinks(computer: $0.id).isEmpty })
+                        }
                     }
+                    switcherPill(front, active: active)
                 }
-                switcherPill(front, active: active)
             }
+        }
+        .onChange(of: store.peerTabOrder) { _, order in
+            let present = Set(order)
+            tabFrames = tabFrames.filter { present.contains($0.key) }
+            if let origin = dragOrigin, !present.contains(origin.id) { dragOrigin = nil }
         }
     }
 
@@ -70,14 +88,15 @@ struct PeerTabStrip: View {
         .zIndex(isDragging ? 10 : 0)
         .highPriorityGesture(
             DragGesture(minimumDistance: 5, coordinateSpace: .named(Self.space))
+                .updating($draggedId) { _, state, _ in
+                    state = id
+                }
                 .onChanged { value in
-                    guard draggable else { return }
-                    dragChanged(id, translation: value.translation.width)
+                    dragChanged(id, value: value)
                 }
                 .onEnded { _ in
-                    guard draggable else { return }
                     withAnimation(Motion.select) {
-                        draggedId = nil
+                        dragOrigin = nil
                         dragTranslation = 0
                     }
                 },
@@ -91,26 +110,27 @@ struct PeerTabStrip: View {
 
     /// The offset that keeps the dragged tab under the pointer, held within the strip.
     private func dragOffset(for id: UInt64) -> CGFloat {
-        let current = tabFrames[id]?.minX ?? dragStartMinX
-        let wanted = dragStartMinX + dragTranslation
+        guard let origin = dragOrigin, origin.id == id else { return 0 }
+        let current = tabFrames[id]?.minX ?? origin.minX
+        let wanted = origin.minX + dragTranslation
         let lowest = (tabFrames.values.map(\.minX).min() ?? 0) - 6
-        let highest = (tabFrames.values.map(\.maxX).max() ?? wanted + dragStartWidth) - dragStartWidth + 6
+        let highest = (tabFrames.values.map(\.maxX).max() ?? wanted + origin.width) - origin.width + 6
         return max(lowest, min(wanted, highest)) - current
     }
 
     /// Moves the dragged tab past a neighbor once its middle crosses the neighbor's.
-    private func dragChanged(_ id: UInt64, translation: CGFloat) {
-        if draggedId != id {
-            draggedId = id
+    private func dragChanged(_ id: UInt64, value: DragGesture.Value) {
+        // A new drag starts somewhere else: what an earlier one left behind is not reused.
+        if dragOrigin?.id != id || dragOrigin?.startLocation != value.startLocation {
             let frame = tabFrames[id] ?? .zero
-            dragStartMinX = frame.minX
-            dragStartWidth = frame.width
+            dragOrigin = DragOrigin(id: id, startLocation: value.startLocation, minX: frame.minX, width: frame.width)
         }
-        dragTranslation = translation
+        guard let origin = dragOrigin else { return }
+        dragTranslation = value.translation.width
 
         let order = store.peerTabOrder
         guard let index = order.firstIndex(of: id) else { return }
-        let middle = dragStartMinX + dragTranslation + dragStartWidth / 2
+        let middle = origin.minX + dragTranslation + origin.width / 2
 
         if index > 0, let left = tabFrames[order[index - 1]], middle < left.midX - 2 {
             withAnimation(Motion.select) {
@@ -180,26 +200,23 @@ private struct SwitcherAnchor: ViewModifier {
 }
 
 /// A computer in a tab: its state mark, its name, and an amber dot while a link waits for the
-/// owner on it.
+/// owner on it. A long name is cut in its middle at the widest a tab's name may be.
 private struct PeerTabLabel: View {
     let computer: ComputerRow
     let waiting: Bool
     var minNameWidth: CGFloat = 48
     var maxNameWidth: CGFloat = 160
 
-    /// The mark and the gap after it, which the tab carries on top of the name's width.
-    private static let markRoom: CGFloat = 14
-
     var body: some View {
         HStack(spacing: 6) {
             ComputerStatusMark(state: computer.state)
-            Text(computer.name)
-                .lineLimit(1)
-                .truncationMode(.middle)
+            WidthCap(min: minNameWidth, max: maxNameWidth) {
+                Text(computer.name)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
             if waiting { WaitingDot() }
         }
-        .frame(minWidth: minNameWidth + Self.markRoom, maxWidth: maxNameWidth + Self.markRoom)
-        .fixedSize(horizontal: true, vertical: false)
     }
 }
 
@@ -220,7 +237,8 @@ struct WaitingDot: View {
 // MARK: - List of every computer
 
 /// Every computer, hung under the pill that opened it, with the way to make one more at its
-/// end. A click outside or Escape closes it; the arrow keys and Return pick a row.
+/// end. A click outside or Escape closes it; the arrow keys and Return pick a row, and the list
+/// scrolls to keep the picked row in view.
 struct PeerSwitcherLayer: View {
     let store: SiloStore
     let shell: ShellState
@@ -287,35 +305,26 @@ struct PeerSwitcherLayer: View {
 
         return VStack(spacing: 0) {
             if !peers.isEmpty {
-                ScrollView {
-                    VStack(spacing: 0) {
-                        ForEach(Array(peers.enumerated()), id: \.element.id) { index, computer in
-                            ShellRow(highlighted: index == cursor) {
-                                open(computer.id)
-                            } label: {
-                                HStack(spacing: 8) {
-                                    ComputerStatusMark(state: computer.state)
-                                    Text(computer.name)
-                                        .font(.silo(.body, weight: .medium))
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
-                                    if !store.pendingLinks(computer: computer.id).isEmpty { WaitingDot() }
-                                    Spacer(minLength: 8)
-                                    NetworkModeBadge(mode: computer.networkMode, compact: true)
-                                    Image(systemName: "checkmark")
-                                        .font(.system(size: 10, weight: .semibold))
-                                        .opacity(computer.id == store.activeComputerId ? 1 : 0)
-                                        .accessibilityHidden(true)
-                                }
-                                .frame(height: Self.rowHeight)
+                ScrollViewReader { scroller in
+                    ScrollView {
+                        VStack(spacing: 0) {
+                            ForEach(Array(peers.enumerated()), id: \.element.id) { index, computer in
+                                row(computer, highlighted: index == cursor)
+                                    .id(computer.id)
                             }
-                            .accessibilityAddTraits(computer.id == store.activeComputerId ? .isSelected : [])
                         }
+                        .padding(6)
                     }
-                    .padding(6)
+                    .scrollIndicators(.never)
+                    .frame(height: min(content, CGFloat(Self.visibleRows) * Self.rowHeight + 12))
+                    .onChange(of: cursor) { _, index in
+                        guard let index, peers.indices.contains(index) else { return }
+                        scroller.scrollTo(peers[index].id)
+                    }
+                    .onAppear {
+                        if let cursor, peers.indices.contains(cursor) { scroller.scrollTo(peers[cursor].id) }
+                    }
                 }
-                .scrollIndicators(.never)
-                .frame(height: min(content, CGFloat(Self.visibleRows) * Self.rowHeight + 12))
                 Hairline()
             }
             ShellRow(highlighted: cursor == peers.count) {
@@ -336,6 +345,29 @@ struct PeerSwitcherLayer: View {
             }
             .padding(6)
         }
+    }
+
+    private func row(_ computer: ComputerRow, highlighted: Bool) -> some View {
+        ShellRow(highlighted: highlighted) {
+            open(computer.id)
+        } label: {
+            HStack(spacing: 8) {
+                ComputerStatusMark(state: computer.state)
+                Text(computer.name)
+                    .font(.silo(.body, weight: .medium))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                if !store.pendingLinks(computer: computer.id).isEmpty { WaitingDot() }
+                Spacer(minLength: 8)
+                NetworkModeBadge(mode: computer.networkMode, compact: true)
+                Image(systemName: "checkmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .opacity(computer.id == store.activeComputerId ? 1 : 0)
+                    .accessibilityHidden(true)
+            }
+            .frame(height: Self.rowHeight)
+        }
+        .accessibilityAddTraits(computer.id == store.activeComputerId ? .isSelected : [])
     }
 
     private func move(_ step: Int, count: Int) {

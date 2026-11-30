@@ -5,6 +5,10 @@ import SwiftUI
 // A secret's value is typed only into `SecureSecretField` and leaves it only as `SecretBytes`,
 // straight into the action that sends it. No view of this file holds it in a `String`, in
 // `@State` or in a notice; what a computer is shown is its placeholder, `silo-secret-<id>`.
+//
+// Each button that sends an action stays busy for as long as that action is pending, its outcome
+// unknown included; the list changes only when the engine's state does
+// (`app-shows-only-real-states`). A refusal is the engine's notice, at the corner of the window.
 
 /// Secrets, as a panel over the window: each secret with the hosts it may be sent to and the
 /// computers it is attached to, a way to attach, detach and delete it, and a form to add one.
@@ -17,66 +21,64 @@ struct SecretsPanel: View {
     @State private var newName = ""
     @State private var hostDraft = ""
     @State private var hosts: [String] = []
-    @State private var addProblem: String?
     @State private var sendingAdd = false
-    /// The name of the secret sent, until the engine's state holds it.
-    @State private var awaitingName: String?
+    @State private var addActionId: UInt64?
+    /// The secret sent, until the engine's state holds it: its name, the secrets there were
+    /// then and the history it was sent in.
+    @State private var awaiting: Awaiting?
+    /// The secret whose delete waits for a confirmation. One at a time.
+    @State private var confirmingDelete: UInt64?
+    @State private var listHeight: CGFloat = 0
     @FocusState private var panelFocused: Bool
 
     @Environment(\.palette) private var palette
 
+    private struct Awaiting: Equatable {
+        let name: String
+        let existing: Set<UInt64>
+        let history: String?
+    }
+
     private static let width: CGFloat = 640
-    private static let listHeight: CGFloat = 420
 
     private var trimmedName: String {
         newName.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private var addBusy: Bool {
+        sendingAdd || store.isPendingAction(addActionId)
+    }
+
     private var canAdd: Bool {
-        !trimmedName.isEmpty && !(hosts.isEmpty && Self.splitHosts(hostDraft).isEmpty) && !secretHandle.isEmpty
-            && !sendingAdd
+        store.connectionState.isLive && !addBusy && !trimmedName.isEmpty
+            && !(hosts.isEmpty && Self.splitHosts(hostDraft).isEmpty) && !secretHandle.isEmpty
     }
 
     var body: some View {
-        let secrets = store.projection?.secrets ?? []
-
         FloatingPanelLayer(width: Self.width, onDismiss: close) {
             VStack(alignment: .leading, spacing: 0) {
-                PanelHeader(title: "Secrets", onClose: close) {
+                PanelHeader(title: "Secrets", closesOnEscape: confirmingDelete == nil && !adding, onClose: close) {
                     IconButton(symbol: "plus", title: "Add secret", isOn: adding) {
                         if adding { cancelAdd() } else { startAdd() }
                     }
+                    .disabled(store.projection == nil)
                 }
                 Hairline()
                 if adding {
                     addForm
                     Hairline()
                 }
-                if secrets.isEmpty {
-                    if !adding { emptyState }
-                } else {
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 0) {
-                            ForEach(Array(secrets.enumerated()), id: \.element.id) { index, secret in
-                                if index > 0 { Hairline().padding(.horizontal, 16) }
-                                SecretRowView(store: store, secret: secret)
-                            }
-                        }
-                    }
-                    .scrollIndicators(.automatic)
-                    .frame(maxHeight: Self.listHeight)
-                    .fixedSize(horizontal: false, vertical: true)
-                }
+                content
             }
             .background(alignment: .topLeading) {
                 KeyFocusSink(focus: $panelFocused)
             }
             .onKeyPress(.escape) {
-                close()
+                handleEscape()
                 return .handled
             }
         }
-        .onExitCommand { close() }
+        .onExitCommand { handleEscape() }
         .onAppear {
             panelFocused = true
             secretHandle.onSubmit = { addSecret() }
@@ -87,11 +89,58 @@ struct SecretsPanel: View {
         }
         .onChange(of: store.projection?.secrets) { _, _ in
             finishAddIfShown()
+            if let id = confirmingDelete, !(store.projection?.secrets.contains { $0.id == id } ?? false) {
+                confirmingDelete = nil
+            }
+        }
+        .onChange(of: store.projection?.history) { _, history in
+            if let awaiting, awaiting.history != history {
+                self.awaiting = nil
+                addActionId = nil
+            }
+            confirmingDelete = nil
         }
         .siloAnimation(Motion.select, value: adding)
     }
 
     // MARK: Parts
+
+    @ViewBuilder
+    private var content: some View {
+        let secrets = store.projection?.secrets ?? []
+
+        if store.projection == nil {
+            // Before the engine's first state nothing is known, not even that there is none.
+            HStack(spacing: 8) {
+                BusySpinner(size: 11, color: palette.ink2)
+                Text(store.connectionState.userMessage)
+                    .font(.silo(.body))
+                    .foregroundStyle(palette.ink2)
+                    .lineLimit(2)
+            }
+            .padding(.horizontal, 16)
+            .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+        } else if secrets.isEmpty {
+            if !adding { emptyState }
+        } else {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(secrets.enumerated()), id: \.element.id) { index, secret in
+                        if index > 0 { Hairline().padding(.horizontal, 16) }
+                        SecretRowView(store: store, secret: secret, confirmingDelete: $confirmingDelete)
+                    }
+                }
+                .onGeometryChange(for: CGFloat.self) { proxy in
+                    proxy.size.height
+                } action: { height in
+                    listHeight = height
+                }
+            }
+            .scrollIndicators(.automatic)
+            // As tall as the list, and shorter when the panel has no more room.
+            .frame(maxHeight: listHeight)
+        }
+    }
 
     private var emptyState: some View {
         HStack(spacing: 12) {
@@ -115,6 +164,7 @@ struct SecretsPanel: View {
                     SecureSecretField(handle: secretHandle, placeholder: "Paste or type the value")
                 }
             }
+            .disabled(addBusy)
             field("Allowed hosts") {
                 VStack(alignment: .leading, spacing: 6) {
                     SiloTextField(
@@ -132,19 +182,26 @@ struct SecretsPanel: View {
                     }
                 }
             }
-            if let addProblem {
-                Text(addProblem)
-                    .font(.silo(.small))
-                    .foregroundStyle(palette.crimsonText)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+            .disabled(addBusy)
             HStack(spacing: 8) {
+                if !store.connectionState.isLive {
+                    // Checked before anything is taken from the field, so the value typed stays.
+                    Text(UserText.notConnectedForAction)
+                        .font(.silo(.small))
+                        .foregroundStyle(palette.ink2)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if addBusy, store.pendingActions.first(where: { $0.id == addActionId })?.isUnknown ?? false {
+                    Text("Outcome unknown until the engine's state shows it.")
+                        .font(.silo(.small))
+                        .foregroundStyle(palette.ink2)
+                }
                 Spacer(minLength: 0)
                 ActionButton(title: "Cancel", size: .compact) { cancelAdd() }
-                ActionButton(title: "Add secret", role: .primary, size: .compact, isBusy: sendingAdd || awaitingName != nil) {
+                    .keyboardShortcut(confirmingDelete == nil ? .cancelAction : nil)
+                ActionButton(title: "Add secret", role: .primary, size: .compact, isBusy: addBusy) {
                     addSecret()
                 }
-                .disabled(!canAdd && !(sendingAdd || awaitingName != nil))
+                .disabled(!canAdd && !addBusy)
             }
         }
         .padding(16)
@@ -161,19 +218,32 @@ struct SecretsPanel: View {
 
     // MARK: Actions
 
+    /// Escape closes what is on top: a delete waiting for its confirmation, then the add form,
+    /// then the panel.
+    private func handleEscape() {
+        if confirmingDelete != nil {
+            confirmingDelete = nil
+        } else if adding {
+            cancelAdd()
+        } else {
+            close()
+        }
+    }
+
     private func startAdd() {
-        addProblem = nil
         adding = true
     }
 
+    /// Empties the form. A secret already sent stays pending in the store; the form no longer
+    /// follows it.
     private func cancelAdd() {
         secretHandle.clear()
         adding = false
         newName = ""
         hostDraft = ""
         hosts = []
-        addProblem = nil
-        awaitingName = nil
+        awaiting = nil
+        addActionId = nil
         panelFocused = true
     }
 
@@ -199,29 +269,29 @@ struct SecretsPanel: View {
     private func addSecret() {
         commitHostDraft()
         let name = trimmedName
-        guard !name.isEmpty, !hosts.isEmpty, !sendingAdd, awaitingName == nil else { return }
+        // Every check that can fail is made before the value leaves the field: a value is taken
+        // only to be sent.
+        guard store.connectionState.isLive, !addBusy, !name.isEmpty, !hosts.isEmpty, !secretHandle.isEmpty else {
+            return
+        }
         guard let secretBytes = secretHandle.takeSecretBytesAndClear() else { return }
-        addProblem = nil
+        awaiting = Awaiting(
+            name: name, existing: Set(store.projection?.secrets.map(\.id) ?? []),
+            history: store.projection?.history)
         sendingAdd = true
-        awaitingName = name
         let allowedHosts = hosts
         Task {
-            let refused = await store.performShowingProblem(
-                .addSecret(name: name, allowedHosts: allowedHosts, value: secretBytes))
+            addActionId = await store.perform(.addSecret(name: name, allowedHosts: allowedHosts, value: secretBytes))
             sendingAdd = false
-            if let refused {
-                awaitingName = nil
-                addProblem = refused
-            } else {
-                finishAddIfShown()
-            }
+            finishAddIfShown()
         }
     }
 
     /// Closes the form once the engine's state holds the secret that was sent.
     private func finishAddIfShown() {
-        guard let awaitingName, !sendingAdd,
-              store.projection?.secrets.contains(where: { $0.name == awaitingName }) ?? false
+        guard let awaiting, !sendingAdd,
+              store.projection?.secrets.contains(where: { $0.name == awaiting.name && !awaiting.existing.contains($0.id) })
+                ?? false
         else { return }
         cancelAdd()
     }
@@ -232,21 +302,31 @@ struct SecretsPanel: View {
 private struct SecretRowView: View {
     let store: SiloStore
     let secret: SecretRow
+    @Binding var confirmingDelete: UInt64?
 
     @State private var attachTo: UInt64?
     @State private var envVar = ""
-    @State private var problem: String?
-    @State private var confirmingDelete = false
-    @State private var deleting = false
-    /// The engine accepted the delete; the secret goes once its state drops it.
-    @State private var deleteAccepted = false
     @State private var attaching = false
+    @State private var attachActionId: UInt64?
+    /// Per computer: a detach on its way, and the pending action of one sent.
     @State private var detaching: Set<UInt64> = []
+    @State private var detachActionIds: [UInt64: UInt64] = [:]
+    @State private var deleting = false
+    @State private var deleteActionId: UInt64?
 
     @Environment(\.palette) private var palette
 
     private var attachments: [AttachmentRow] {
         store.projection?.attachments.filter { $0.secret == secret.id } ?? []
+    }
+
+    private var live: Bool { store.connectionState.isLive }
+    private var attachBusy: Bool { attaching || store.isPendingAction(attachActionId) }
+    private var deleteBusy: Bool { deleting || store.isPendingAction(deleteActionId) }
+    private var isConfirmingDelete: Bool { confirmingDelete == secret.id }
+
+    private func detachBusy(_ computer: UInt64) -> Bool {
+        detaching.contains(computer) || store.isPendingAction(detachActionIds[computer])
     }
 
     var body: some View {
@@ -266,10 +346,10 @@ private struct SecretRowView: View {
                     .truncationMode(.middle)
                 Spacer(minLength: 8)
                 PlaceholderButton(placeholder: "silo-secret-\(secret.id)")
-                IconButton(symbol: "trash", title: "Delete secret", compact: true, isOn: confirmingDelete) {
-                    confirmingDelete.toggle()
+                IconButton(symbol: "trash", title: "Delete secret", compact: true, isOn: isConfirmingDelete) {
+                    confirmingDelete = isConfirmingDelete ? nil : secret.id
                 }
-                .disabled(deleteBusy)
+                .disabled(deleteBusy || !live)
             }
 
             HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -296,31 +376,25 @@ private struct SecretRowView: View {
                 attachRow(free)
             }
 
-            if confirmingDelete {
+            if isConfirmingDelete {
                 deleteConfirmation
                     .transition(.opacity)
-            }
-
-            if let problem {
-                Text(problem)
-                    .font(.silo(.small))
-                    .foregroundStyle(palette.crimsonText)
-                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
-        .siloAnimation(Motion.select, value: confirmingDelete)
+        .siloAnimation(Motion.select, value: isConfirmingDelete)
         .onChange(of: free.map(\.id)) { _, ids in
-            if let attachTo, !ids.contains(attachTo) { self.attachTo = nil }
+            // The picked computer is no longer free: the engine's state now shows it attached.
+            if let attachTo, !ids.contains(attachTo) {
+                self.attachTo = nil
+                envVar = ""
+            }
         }
     }
 
     private func attachmentRow(_ attachment: AttachmentRow) -> some View {
         let computer = store.projection?.computer(attachment.computer)
-        // A detach the engine accepted is still under way until its state drops the attachment.
-        let busy = detaching.contains(attachment.computer)
-            || store.isPending(.detachSecret, computer: attachment.computer)
 
         return HStack(spacing: 8) {
             if let computer {
@@ -341,9 +415,10 @@ private struct SecretRowView: View {
                 .lineLimit(1)
                 .textSelection(.enabled)
             Spacer(minLength: 8)
-            ActionButton(title: "Detach", size: .compact, isBusy: busy) {
+            ActionButton(title: "Detach", size: .compact, isBusy: detachBusy(attachment.computer)) {
                 detach(computer: attachment.computer)
             }
+            .disabled(!live && !detachBusy(attachment.computer))
         }
         .frame(height: Metrics.rowHeight + 4)
         .accessibilityElement(children: .contain)
@@ -368,12 +443,14 @@ private struct SecretRowView: View {
             }
             .scrollIndicators(.never)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .disabled(attachBusy)
             SiloTextField(placeholder: "GITHUB_TOKEN", text: $envVar, compact: true, monospaced: true) {
                 attach()
             }
             .frame(width: 150)
-            ActionButton(title: "Attach", size: .compact, isBusy: attaching) { attach() }
-                .disabled((attachTo == nil || env.isEmpty) && !attaching)
+            .disabled(attachBusy)
+            ActionButton(title: "Attach", size: .compact, isBusy: attachBusy) { attach() }
+                .disabled(!attachBusy && (attachTo == nil || env.isEmpty || !live))
         }
     }
 
@@ -386,65 +463,51 @@ private struct SecretRowView: View {
                 .foregroundStyle(palette.crimsonText)
                 .lineLimit(2)
             Spacer(minLength: 8)
-            ActionButton(title: "Cancel", size: .compact) { confirmingDelete = false }
+            ActionButton(title: "Cancel", size: .compact) { confirmingDelete = nil }
+                .keyboardShortcut(isConfirmingDelete ? .cancelAction : nil)
                 .disabled(deleteBusy)
             ActionButton(title: "Delete", role: .destructive, size: .compact, isBusy: deleteBusy) { delete() }
+                .disabled(!deleteBusy && !live)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
         .background(shape.fill(palette.crimsonWash))
     }
 
-    private var deleteBusy: Bool {
-        deleting || deleteAccepted && store.isPending(.deleteSecret)
-    }
-
     // MARK: Actions
 
     private func attach() {
         let env = envVar.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let computer = attachTo, !env.isEmpty, !attaching else { return }
-        problem = nil
+        guard live, let computer = attachTo, !env.isEmpty, !attachBusy else { return }
         attaching = true
         let secretId = secret.id
         Task {
-            let refused = await store.performShowingProblem(.attachSecret(secret: secretId, computer: computer, envVar: env))
+            attachActionId = await store.perform(.attachSecret(secret: secretId, computer: computer, envVar: env))
             attaching = false
-            if let refused {
-                problem = refused
-            } else {
+            // The form keeps what was typed until the engine's state shows the attachment.
+            if store.projection?.attachments.contains(where: { $0.secret == secretId && $0.computer == computer }) ?? false {
                 envVar = ""
-                attachTo = nil
             }
         }
     }
 
     private func detach(computer: UInt64) {
-        guard !detaching.contains(computer) else { return }
-        problem = nil
+        guard live, !detachBusy(computer) else { return }
         detaching.insert(computer)
         let secretId = secret.id
         Task {
-            let refused = await store.performShowingProblem(.detachSecret(secret: secretId, computer: computer))
+            detachActionIds[computer] = await store.perform(.detachSecret(secret: secretId, computer: computer))
             detaching.remove(computer)
-            if let refused { problem = refused }
         }
     }
 
     private func delete() {
-        guard !deleteBusy else { return }
-        problem = nil
+        guard live, !deleteBusy else { return }
         deleting = true
-        deleteAccepted = false
         let secretId = secret.id
         Task {
-            let refused = await store.performShowingProblem(.deleteSecret(secret: secretId))
+            deleteActionId = await store.perform(.deleteSecret(secret: secretId))
             deleting = false
-            if let refused {
-                problem = refused
-            } else {
-                deleteAccepted = true
-            }
         }
     }
 }
@@ -462,10 +525,6 @@ private struct PlaceholderButton: View {
         Button {
             Clipboard.copy(placeholder)
             copied = true
-            Task {
-                try? await Task.sleep(for: .seconds(1.2))
-                copied = false
-            }
         } label: {
             HStack(spacing: 5) {
                 Image(systemName: copied ? "checkmark" : "doc.on.doc")
@@ -481,6 +540,11 @@ private struct PlaceholderButton: View {
         .help("Copy placeholder")
         .accessibilityLabel("Copy placeholder \(placeholder)")
         .accessibilityValue(copied ? "Copied" : "")
+        .task(id: copied) {
+            guard copied else { return }
+            try? await Task.sleep(for: .seconds(1.5))
+            copied = false
+        }
     }
 }
 

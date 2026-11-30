@@ -72,7 +72,7 @@ struct MenuBarDeck: View {
                     .foregroundStyle(palette.ink)
                 Spacer(minLength: 8)
                 if disconnected {
-                    ActionButton(title: "Reconnect", symbol: "arrow.clockwise", size: .compact) {
+                    ActionButton(title: "Reconnect now", symbol: "arrow.clockwise", size: .compact) {
                         store.reconnectNow()
                     }
                 } else if !store.connectionState.isLive {
@@ -112,19 +112,17 @@ struct MenuBarDeck: View {
             VStack(alignment: .leading, spacing: 0) {
                 ForEach(peers.prefix(Self.computerLimit), id: \.id) { computer in
                     DeckComputerRow(store: store, computer: computer) {
+                        shell.close()
                         store.openComputer(computer.id)
                         SiloMainWindow.bringForward(openWindow)
                     }
                 }
                 if peers.count > Self.computerLimit {
-                    Button("\(peers.count - Self.computerLimit) more in Silo") {
-                        SiloMainWindow.bringForward(openWindow)
-                        shell.showsSwitcher = true
-                    }
-                    .buttonStyle(.plain)
-                    .font(.silo(.small))
-                    .foregroundStyle(palette.ink2)
-                    .frame(height: Metrics.regularHeight)
+                    Button("\(peers.count - Self.computerLimit) more in Overview") { openOverview() }
+                        .buttonStyle(.plain)
+                        .font(.silo(.small))
+                        .foregroundStyle(palette.ink2)
+                        .frame(height: Metrics.regularHeight)
                 }
             }
             .padding(.leading, 12)
@@ -140,19 +138,24 @@ struct MenuBarDeck: View {
     }
 }
 
-/// A browser link a program inside a computer asks to open, with its two answers. The row
-/// stays until the engine's state drops the link.
+/// A browser link a program inside a computer asks to open, with its two answers. The row is
+/// busy while its answer is pending, and stays until the engine's state drops the link.
 private struct DeckLinkRow: View {
     let store: SiloStore
     let link: LinkRow
 
-    @State private var sending: Bool = false
-    @State private var problem: String?
+    @State private var sending = false
+    @State private var actionId: UInt64?
     @Environment(\.palette) private var palette
+
+    private var busy: Bool {
+        sending || store.isPendingAction(actionId)
+    }
 
     var body: some View {
         let computer = store.projection?.computer(link.computer)
         let host = URL(string: link.url)?.host() ?? link.url
+        let live = store.connectionState.isLive
 
         HStack(alignment: .top, spacing: 10) {
             Rectangle()
@@ -174,19 +177,14 @@ private struct DeckLinkRow: View {
                     .lineLimit(2)
                     .truncationMode(.middle)
                     .help(link.url)
-                if let problem {
-                    Text(problem)
-                        .font(.silo(.small))
-                        .foregroundStyle(palette.crimsonText)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
                 HStack(spacing: 6) {
                     Spacer(minLength: 0)
                     ActionButton(title: "Deny", size: .compact) { answer(.denyLink(link: link.id)) }
-                        .disabled(sending)
-                    ActionButton(title: "Approve", role: .amber, size: .compact, isBusy: sending) {
+                        .disabled(busy || !live)
+                    ActionButton(title: "Open in browser", role: .amber, size: .compact, isBusy: busy) {
                         answer(.approveLink(link: link.id))
                     }
+                    .disabled(!busy && !live)
                 }
                 .padding(.top, 2)
             }
@@ -196,18 +194,17 @@ private struct DeckLinkRow: View {
     }
 
     private func answer(_ action: UserAction) {
-        guard !sending else { return }
-        problem = nil
+        guard !busy, store.connectionState.isLive else { return }
         sending = true
         Task {
-            problem = await store.performShowingProblem(action)
+            actionId = await store.perform(action)
             sending = false
         }
     }
 }
 
 /// One computer in the menu bar panel: its state, its name, its network mode, the actions its
-/// state allows, and a button that shows it in the window.
+/// state allows while the engine is connected, and a button that shows it in the window.
 private struct DeckComputerRow: View {
     let store: SiloStore
     let computer: ComputerRow
@@ -217,8 +214,7 @@ private struct DeckComputerRow: View {
 
     var body: some View {
         let id = computer.id
-        let busy = computer.state.isTransitional
-            || store.pendingActions.contains { $0.summary.computer == id && Self.lifecycle.contains($0.summary.kind) }
+        let busy = computer.state.isTransitional || store.lifecycleIsPending(computer: id)
 
         HStack(spacing: 2) {
             HStack(spacing: 8) {
@@ -237,7 +233,7 @@ private struct DeckComputerRow: View {
                 BusySpinner(size: 10, color: palette.ink2)
                     .frame(width: Metrics.compactHeight, height: Metrics.compactHeight)
                     .help(computer.state.title)
-            } else {
+            } else if store.connectionState.isLive {
                 switch computer.state {
                 case .stopped:
                     action("play", "Start") { .start(computer: id) }
@@ -255,9 +251,6 @@ private struct DeckComputerRow: View {
         }
         .frame(height: Metrics.regularHeight)
     }
-
-    /// The kinds of action that move a computer from one state to another.
-    private static let lifecycle: Set<ActionSummary.Kind> = [.start, .stop, .pause, .resume, .drop, .restoreCheckpoint]
 
     private func action(_ symbol: String, _ title: String, _ make: @escaping @MainActor () -> UserAction) -> some View {
         IconButton(symbol: symbol, title: "\(title) \(computer.name)", compact: true) {

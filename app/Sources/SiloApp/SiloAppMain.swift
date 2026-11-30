@@ -38,6 +38,10 @@ final class SiloAppDelegate: NSObject, NSApplicationDelegate {
         defaults: .standard)
     let shell = ShellState()
     private var stopping = false
+    private var replied = false
+
+    /// The longest a quit waits for the store to close its connection.
+    private static let stopLimit: Duration = .seconds(2)
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         // Silo has one window: no tab bar, and no tab commands in the menus.
@@ -61,16 +65,27 @@ final class SiloAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// The app quits once the store has closed its connection and every call it started has
-    /// returned, so no engine loop outlives it.
+    /// returned, so no engine loop outlives it; or after two seconds, so a call stuck on a
+    /// connection never holds the quit. A second Quit while it waits quits at once.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard !stopping else { return .terminateLater }
+        guard !stopping else { return .terminateNow }
         stopping = true
         let store = store
-        Task { @MainActor in
+        Task { @MainActor [weak self] in
             await store.stop()
-            NSApp.reply(toApplicationShouldTerminate: true)
+            self?.replyOnce()
+        }
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: Self.stopLimit)
+            self?.replyOnce()
         }
         return .terminateLater
+    }
+
+    private func replyOnce() {
+        guard !replied else { return }
+        replied = true
+        NSApp.reply(toApplicationShouldTerminate: true)
     }
 }
 
@@ -93,15 +108,20 @@ struct SiloApp: App {
                 WorkspaceSlot(store: store, computerId: computerId, onOpenSecrets: onOpenSecrets)
             }
             .frame(minWidth: 960, minHeight: 620)
-            .onChange(of: appearance, initial: true) { _, choice in
-                NSApp.appearance = choice.appearance
-            }
         }
         .windowStyle(.hiddenTitleBar)
         .windowToolbarStyle(.unifiedCompact(showsTitle: false))
         .defaultSize(width: 1260, height: 760)
         .commands {
-            SiloCommands(store: store, shell: shell, appearance: $appearance)
+            SiloCommands(
+                store: store, shell: shell,
+                appearance: Binding(
+                    get: { appearance },
+                    set: { choice in
+                        appearance = choice
+                        // Set at once, so the menu bar panel follows even with the window closed.
+                        NSApp.appearance = choice.appearance
+                    }))
         }
 
         MenuBarExtra {
@@ -132,16 +152,19 @@ private struct MenuBarLabel: View {
 }
 
 /// The menu commands: a new computer, where to go, the panels, the connection and the
-/// appearance.
+/// appearance. Each one that shows something brings the window forward, opening it when it was
+/// closed.
 private struct SiloCommands: Commands {
     let store: SiloStore
     let shell: ShellState
     @Binding var appearance: AppearanceChoice
 
+    @Environment(\.openWindow) private var openWindow
+
     var body: some Commands {
         // Silo has one window: what is new here is a computer.
         CommandGroup(replacing: .newItem) {
-            Button("New Computer…") { shell.open(.newComputer) }
+            Button("New Computer…") { show(.newComputer) }
                 .keyboardShortcut("n", modifiers: .command)
         }
 
@@ -154,40 +177,56 @@ private struct SiloCommands: Commands {
         }
 
         CommandMenu("Go") {
-            Button("Overview") {
-                shell.close()
-                store.showOverview()
-            }
-            .keyboardShortcut("0", modifiers: .command)
+            Button("Overview") { go { store.showOverview() } }
+                .keyboardShortcut("1", modifiers: .command)
+            Button("Timeline") { go { store.showOverview(.timeline) } }
+            Button("History") { go { store.showOverview(.history) } }
 
-            Button("Timeline") {
-                shell.close()
-                store.showOverview(.timeline)
-            }
-            Button("History") {
-                shell.close()
-                store.showOverview(.history)
+            Divider()
+
+            // The computers in the order of the top bar's tabs: ⌘2 to ⌘4 for the first three,
+            // ⌘6 to ⌘9 for the next four, since ⌘5 is Secrets (`mac-app-design`).
+            ForEach(Array(store.peerComputers.enumerated()), id: \.element.id) { index, computer in
+                Button(computer.name) { go { store.openComputer(computer.id) } }
+                    .keyboardShortcut(Self.computerShortcut(index))
             }
 
             Divider()
 
-            // ⌘1 to ⌘9 reach the first nine computers, in the order of the top bar's tabs.
-            ForEach(Array(store.peerComputers.prefix(9).enumerated()), id: \.element.id) { index, computer in
-                Button(computer.name) {
-                    shell.close()
-                    store.openComputer(computer.id)
-                }
-                .keyboardShortcut(KeyEquivalent(Character("\(index + 1)")), modifiers: .command)
-            }
-
-            Divider()
-
-            Button("Jump To…") { shell.toggle(.jumpTo) }
+            Button("Jump To…") { show(.jumpTo) }
                 .keyboardShortcut("k", modifiers: .command)
-            Button("Secrets") { shell.toggle(.secrets) }
-                .keyboardShortcut("s", modifiers: [.command, .shift])
+            Button("Secrets") { show(.secrets) }
+                .keyboardShortcut("5", modifiers: .command)
             Button("Reconnect Now") { store.reconnectNow() }
                 .keyboardShortcut("r", modifiers: .command)
+                .disabled(store.connectionState.isLive)
+        }
+    }
+
+    /// The shortcut of the computer at `index` in the tabs, if it has one.
+    private static func computerShortcut(_ index: Int) -> KeyboardShortcut? {
+        let digit: Int
+        switch index {
+        case 0...2: digit = index + 2
+        case 3...6: digit = index + 3
+        default: return nil
+        }
+        return KeyboardShortcut(KeyEquivalent(Character("\(digit)")), modifiers: .command)
+    }
+
+    private func go(_ navigate: @MainActor () -> Void) {
+        shell.close()
+        navigate()
+        SiloMainWindow.bringForward(openWindow)
+    }
+
+    /// Shows `panel` over the window. Asked again while it shows in a visible window, it closes.
+    private func show(_ panel: ShellPanel) {
+        if shell.panel == panel, SiloMainWindow.current?.isVisible == true {
+            shell.close()
+        } else {
+            shell.open(panel)
+            SiloMainWindow.bringForward(openWindow)
         }
     }
 }

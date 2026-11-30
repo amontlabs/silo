@@ -46,9 +46,24 @@ enum EpistemicRailGeometry {
     static let stemWidth: CGFloat = 1.5
     static let stemGap: CGFloat = 2.5
 
-    /// The solid rail of a fact or a gap, full height so that rows join.
+    /// The clear break in the middle of a gap's rail.
+    static let gapBreak: CGFloat = 8
+
+    /// The solid rail of a fact, full height so that rows join.
     static func lineRect(height: CGFloat) -> CGRect {
         CGRect(x: (width - lineWidth) / 2, y: 0, width: lineWidth, height: height)
+    }
+
+    /// The rail of a gap: a line broken in its middle, as the record is. Its two pieces run to
+    /// both ends, so it never reads as the solid line of a fact, whatever the colors.
+    static func gapRects(height: CGFloat) -> [CGRect] {
+        let piece = (height - gapBreak) / 2
+        guard piece > 0 else { return [] }
+        let x = (width - lineWidth) / 2
+        return [
+            CGRect(x: x, y: 0, width: lineWidth, height: piece),
+            CGRect(x: x, y: height - piece, width: lineWidth, height: piece),
+        ]
     }
 
     /// The square dots of a report, on whole points.
@@ -97,7 +112,8 @@ enum EpistemicRailGeometry {
 
 /// The 12pt rail at the start of an item, drawn from the kind's `RailStyle`: a solid line for a
 /// fact, a dotted line for a report, an indigo diamond on its stem for an opinion, and an amber
-/// line for a gap. It fills the height it is given.
+/// line broken in its middle for a gap. Each differs by shape as well as by color. It fills the
+/// height it is given.
 struct EpistemicRail: View {
     let kind: EpistemicKind
     var alert: Bool = false
@@ -111,8 +127,12 @@ struct EpistemicRail: View {
 
         Canvas { context, size in
             switch spec.railStyle {
-            case .solid, .amberGap:
+            case .solid:
                 context.fill(Path(EpistemicRailGeometry.lineRect(height: size.height)), with: .color(color))
+            case .amberGap:
+                for rect in EpistemicRailGeometry.gapRects(height: size.height) {
+                    context.fill(Path(rect), with: .color(color))
+                }
             case .dotted:
                 for rect in EpistemicRailGeometry.dotRects(height: size.height) {
                     context.fill(Path(rect), with: .color(color))

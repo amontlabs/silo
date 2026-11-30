@@ -33,12 +33,13 @@ struct ToastOverlay: View {
 
 /// One notice: its mark, its text, a text to copy or a button when it has one, and a close
 /// button. A notice that only informs goes on its own after a while; one with something to
-/// copy, a button or a failure stays until it is closed.
+/// copy, a button or a failure stays until it is closed, and none goes while the pointer is on it.
 private struct ToastCard: View {
     let store: SiloStore
     let item: ToastItem
 
     @State private var copied = false
+    @State private var hovering = false
     @Environment(\.palette) private var palette
 
     private static let width: CGFloat = 360
@@ -82,11 +83,19 @@ private struct ToastCard: View {
         .frame(width: Self.width)
         .siloFloatingPanel()
         .accessibilityElement(children: .contain)
-        .task(id: item.id) {
-            guard goesOnItsOwn else { return }
+        .onHover { hovering = $0 }
+        // The wait starts again each time the pointer leaves.
+        .task(id: hovering) {
+            guard goesOnItsOwn, !hovering else { return }
             try? await Task.sleep(for: Self.lifetime)
             guard !Task.isCancelled else { return }
             store.dismissToast(item.id)
+        }
+        .task(id: copied) {
+            guard copied else { return }
+            try? await Task.sleep(for: .seconds(1.5))
+            guard !Task.isCancelled else { return }
+            copied = false
         }
     }
 

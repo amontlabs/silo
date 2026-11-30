@@ -10,7 +10,8 @@ private struct JumpItem: Identifiable {
         case shortcut(String)
     }
 
-    /// Stays the same from one render to the next, so the list keeps its rows.
+    /// Stays the same from one render to the next, so the list keeps its rows and the picked
+    /// row stays picked while the engine's state changes under it.
     let id: String
     let title: String
     var detail: String?
@@ -22,15 +23,16 @@ private struct JumpItem: Identifiable {
 }
 
 /// Jump to (⌘K): a field over everything the app can open or do, matched as the person types.
-/// The arrow keys move through the list, Return runs the row, Escape closes.
+/// The arrow keys move through the list, Return runs the picked row, Escape closes.
 struct JumpToPalette: View {
     let store: SiloStore
     let shell: ShellState
 
     @State private var query = ""
-    @State private var cursor = 0
-    /// Where the pointer last was. A row takes the cursor only when the pointer itself moves,
-    /// not when the list scrolls under it.
+    /// The picked row, by its id. `nil` picks the first.
+    @State private var pickedId: String?
+    /// Where the pointer last was. A row is picked only when the pointer itself moves, not when
+    /// the list scrolls under it.
     @State private var pointer: CGPoint?
     @FocusState private var fieldFocused: Bool
 
@@ -43,26 +45,32 @@ struct JumpToPalette: View {
 
     var body: some View {
         let items = matches
-        let selected = min(cursor, max(items.count - 1, 0))
+        let picked = Self.picked(in: items, id: pickedId)
 
         FloatingPanelLayer(width: Self.width, onDismiss: close) {
             VStack(spacing: 0) {
-                field(items, selected: selected)
+                field(items, picked: picked)
                 Hairline()
-                results(items, selected: selected)
+                results(items, picked: picked)
             }
         }
         .onAppear {
             fieldFocused = true
             loadCheckpoints()
         }
-        .onChange(of: query) { _, _ in cursor = 0 }
+        .onChange(of: query) { _, _ in pickedId = nil }
         .onExitCommand { close() }
+    }
+
+    /// The picked row's id: the one asked for while it is listed, else the first row's.
+    private static func picked(in items: [JumpItem], id: String?) -> String? {
+        if let id, items.contains(where: { $0.id == id }) { return id }
+        return items.first?.id
     }
 
     // MARK: Parts
 
-    private func field(_ items: [JumpItem], selected: Int) -> some View {
+    private func field(_ items: [JumpItem], picked: String?) -> some View {
         HStack(spacing: 10) {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 13, weight: .medium))
@@ -81,13 +89,13 @@ struct JumpToPalette: View {
                     .foregroundStyle(palette.ink)
                     .tint(palette.ink)
                     .focused($fieldFocused)
-                    .onSubmit { run(items, selected) }
+                    .onSubmit { run(picked) }
                     .onKeyPress(.downArrow) {
-                        move(1, count: items.count)
+                        move(1, in: items, from: picked)
                         return .handled
                     }
                     .onKeyPress(.upArrow) {
-                        move(-1, count: items.count)
+                        move(-1, in: items, from: picked)
                         return .handled
                     }
                     .onKeyPress(.escape) {
@@ -104,7 +112,7 @@ struct JumpToPalette: View {
     }
 
     @ViewBuilder
-    private func results(_ items: [JumpItem], selected: Int) -> some View {
+    private func results(_ items: [JumpItem], picked: String?) -> some View {
         if items.isEmpty {
             Text("Nothing matches.")
                 .font(.silo(.body))
@@ -116,8 +124,8 @@ struct JumpToPalette: View {
             ScrollViewReader { scroller in
                 ScrollView {
                     LazyVStack(spacing: 0) {
-                        ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                            ShellRow(highlighted: index == selected) {
+                        ForEach(items) { item in
+                            ShellRow(highlighted: item.id == picked) {
                                 item.run()
                             } label: {
                                 JumpRow(item: item)
@@ -125,7 +133,7 @@ struct JumpToPalette: View {
                             }
                             .id(item.id)
                             .onContinuousHover(coordinateSpace: .global) { phase in
-                                if case .active(let point) = phase { pointerMoved(to: point, over: index) }
+                                if case .active(let point) = phase { pointerMoved(to: point, over: item.id) }
                             }
                         }
                     }
@@ -133,8 +141,8 @@ struct JumpToPalette: View {
                 }
                 .scrollIndicators(.never)
                 .frame(height: CGFloat(min(items.count, Self.visibleRows)) * Self.rowHeight + 2 * Self.listPadding)
-                .onChange(of: selected) { _, index in
-                    if items.indices.contains(index) { scroller.scrollTo(items[index].id) }
+                .onChange(of: picked) { _, id in
+                    if let id { scroller.scrollTo(id) }
                 }
             }
         }
@@ -229,7 +237,7 @@ struct JumpToPalette: View {
             }
         }
 
-        out.append(JumpItem(id: "panel-secrets", title: "Secrets", symbol: "key.horizontal", trailing: .shortcut("⌘⇧S")) {
+        out.append(JumpItem(id: "panel-secrets", title: "Secrets", symbol: "key.horizontal", trailing: .shortcut("⌘5")) {
             shell.open(.secrets)
         })
         out.append(JumpItem(id: "panel-new", title: "New computer", symbol: "plus", trailing: .shortcut("⌘N")) {
@@ -244,8 +252,11 @@ struct JumpToPalette: View {
         return out
     }
 
-    /// What can be done to `computer` in the state the engine shows it in, and nothing else.
+    /// What can be done to `computer` in the state the engine shows it in, and nothing else:
+    /// none while the engine is not connected, no change of state while one is pending, and no
+    /// checkpoint while one is being taken.
     private func actions(on computer: ComputerRow) -> [JumpItem] {
+        guard store.connectionState.isLive else { return [] }
         let store = store
         let shell = shell
         let id = computer.id
@@ -258,9 +269,10 @@ struct JumpToPalette: View {
             })
         }
 
-        if !computer.state.isTransitional {
+        if !computer.state.isTransitional, !store.isPending(.createCheckpoint, computer: id) {
             add("checkpoint", "Take checkpoint", "plus.circle", .createCheckpoint(computer: id))
         }
+        guard !store.lifecycleIsPending(computer: id) else { return out }
         switch computer.state {
         case .stopped:
             add("start", "Start", "play", .start(computer: id))
@@ -278,28 +290,29 @@ struct JumpToPalette: View {
 
     // MARK: Actions
 
-    private func run(_ items: [JumpItem], _ selected: Int) {
-        guard items.indices.contains(selected) else { return }
-        items[selected].run()
+    private func run(_ id: String?) {
+        guard let id, let item = matches.first(where: { $0.id == id }) else { return }
+        item.run()
     }
 
-    private func move(_ step: Int, count: Int) {
-        guard count > 0 else { return }
-        cursor = min(max(cursor + step, 0), count - 1)
+    private func move(_ step: Int, in items: [JumpItem], from id: String?) {
+        guard !items.isEmpty else { return }
+        let index = items.firstIndex { $0.id == id } ?? 0
+        pickedId = items[min(max(index + step, 0), items.count - 1)].id
     }
 
     private func close() {
         shell.close()
     }
 
-    private func pointerMoved(to point: CGPoint, over index: Int) {
+    private func pointerMoved(to point: CGPoint, over id: String) {
         guard let last = pointer else {
             pointer = point
             return
         }
         guard point != last else { return }
         pointer = point
-        cursor = index
+        pickedId = id
     }
 
     /// Reads the checkpoints of the computers whose checkpoints are not read yet, so that
@@ -310,6 +323,16 @@ struct JumpToPalette: View {
         for computer in store.peerComputers where store.checkpointsByComputer[computer.id] == nil {
             Task { await store.loadCheckpoints(computer: computer.id) }
         }
+    }
+}
+
+extension SiloStore {
+    /// The kinds of action that move a computer from one state to another.
+    static let lifecycleKinds: Set<ActionSummary.Kind> = [.start, .stop, .pause, .resume, .drop, .restoreCheckpoint]
+
+    /// Whether an action that moves `computer` from one state to another is pending.
+    func lifecycleIsPending(computer id: UInt64) -> Bool {
+        pendingActions.contains { $0.summary.computer == id && Self.lifecycleKinds.contains($0.summary.kind) }
     }
 }
 

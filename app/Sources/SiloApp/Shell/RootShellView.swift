@@ -92,15 +92,44 @@ extension SiloStore {
         activeView = .overview
     }
 
-    /// Sends `action` and returns why the engine turned it down, or why it could not be sent,
-    /// for a panel that shows the reason beside its own form. The notice the store raised for
-    /// that reason is taken down, so the reason shows once. `nil` when nothing went wrong.
-    func performShowingProblem(_ action: UserAction) async -> String? {
-        let before = toasts.items.last?.id ?? 0
-        await perform(action)
-        let problems = toasts.items.filter { $0.id > before && ($0.kind == .error || $0.kind == .warning) }
-        for problem in problems { dismissToast(problem.id) }
-        return problems.last?.message
+    /// Whether the pending action `id` has not resolved: on its way, waiting for its operation,
+    /// or with an outcome that is not known yet.
+    func isPendingAction(_ id: UInt64?) -> Bool {
+        guard let id else { return false }
+        return pendingActions.contains { $0.id == id }
+    }
+
+    /// The name of a computer the engine's state holds or held in this history.
+    func computerName(_ id: UInt64) -> String? {
+        projection?.computer(id)?.name ?? observedComputerNames[id]
+    }
+}
+
+extension ActionSummary.Kind {
+    /// The action in a few words, as a person asked for it.
+    var title: String {
+        switch self {
+        case .setup: "Set up computer"
+        case .start: "Start"
+        case .stop: "Stop"
+        case .pause: "Pause"
+        case .resume: "Resume"
+        case .drop: "Drop"
+        case .setMode: "Change network mode"
+        case .allowHost: "Allow host"
+        case .revokeHost: "Revoke host"
+        case .addSecret: "Add secret"
+        case .attachSecret: "Attach secret"
+        case .detachSecret: "Detach secret"
+        case .deleteSecret: "Delete secret"
+        case .createCheckpoint: "Take checkpoint"
+        case .restoreCheckpoint: "Restore checkpoint"
+        case .fork: "Fork"
+        case .approveLink: "Open link in browser"
+        case .denyLink: "Deny link"
+        case .openPort: "Open port"
+        case .closePort: "Close port"
+        }
     }
 }
 
@@ -117,7 +146,8 @@ struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
     private let overview: (_ onOpenNewComputer: @escaping () -> Void) -> OverviewContent
     private let workspace: (_ computerId: UInt64, _ onOpenSecrets: @escaping () -> Void) -> WorkspaceContent
 
-    @State private var ownShell = ShellState()
+    /// Made only when no shell state is passed in.
+    @State private var ownShell: ShellState?
     @State private var isFullScreen = false
     @Environment(\.palette) private var palette
 
@@ -129,11 +159,16 @@ struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
     ) {
         self.store = store
         self.shellOverride = shell
+        _ownShell = State(initialValue: shell == nil ? ShellState() : nil)
         self.overview = overview
         self.workspace = workspace
     }
 
-    private var shell: ShellState { shellOverride ?? ownShell }
+    private var shell: ShellState {
+        if let shellOverride { return shellOverride }
+        if let ownShell { return ownShell }
+        return ShellState()
+    }
 
     var body: some View {
         let shell = shell
@@ -305,7 +340,7 @@ private struct OverviewPill: View {
         .buttonStyle(TopBarPillStyle(active: store.activeView == .overview))
         .focusEffectDisabled()
         .siloAnimation(Motion.hover, value: waiting > 0)
-        .help("Overview (⌘0)")
+        .help("Overview (⌘1)")
         .accessibilityLabel("Overview")
         .accessibilityValue(waiting == 1 ? "1 link waits for you" : waiting > 1 ? "\(waiting) links wait for you" : "")
     }
@@ -336,7 +371,7 @@ private struct SecretsButton: View {
         }
         .buttonStyle(ActionButtonStyle(role: .ghost, iconOnly: count == 0, isOn: shell.panel == .secrets))
         .focusEffectDisabled()
-        .help("Secrets (⌘⇧S)")
+        .help("Secrets (⌘5)")
         .accessibilityLabel("Secrets")
         .accessibilityValue(count > 0 ? "\(count)" : "")
     }
@@ -347,6 +382,40 @@ private struct JumpToButton: View {
     var isOn: Bool
     let action: @MainActor () -> Void
 
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 11, weight: .medium))
+                    .accessibilityHidden(true)
+                Text("Jump to")
+                    .font(.silo(.small))
+                Spacer(minLength: 10)
+                Keycap(text: "⌘K")
+            }
+        }
+        .buttonStyle(JumpToButtonStyle(isOn: isOn))
+        .focusEffectDisabled()
+        .help("Jump to (⌘K)")
+        .accessibilityLabel("Jump to")
+    }
+}
+
+/// The look of the Jump to button. The style reads the keyboard focus, so its ring shows.
+private struct JumpToButtonStyle: ButtonStyle {
+    let isOn: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        JumpToButtonBody(configuration: configuration, isOn: isOn)
+    }
+}
+
+private struct JumpToButtonBody: View {
+    let configuration: ButtonStyleConfiguration
+    let isOn: Bool
+
     @State private var hovering = false
     @Environment(\.isFocused) private var isFocused
     @Environment(\.displayScale) private var displayScale
@@ -354,20 +423,10 @@ private struct JumpToButton: View {
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous)
-        let lit = hovering || isOn
+        let lit = hovering || isOn || configuration.isPressed
 
-        Button(action: action) {
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(lit ? palette.ink : palette.ink2)
-                    .accessibilityHidden(true)
-                Text("Jump to")
-                    .font(.silo(.small))
-                    .foregroundStyle(lit ? palette.ink2 : palette.ink3)
-                Spacer(minLength: 10)
-                Keycap(text: "⌘K")
-            }
+        configuration.label
+            .foregroundStyle(lit ? palette.ink2 : palette.ink3)
             .lineLimit(1)
             .padding(.leading, 9)
             .padding(.trailing, 5)
@@ -378,13 +437,8 @@ private struct JumpToButton: View {
                 FocusRing(visible: isFocused, radius: Metrics.Radius.control)
             }
             .contentShape(shape)
-        }
-        .buttonStyle(.plain)
-        .focusEffectDisabled()
-        .onHover { hovering = $0 }
-        .siloAnimation(Motion.hover, value: hovering)
-        .help("Jump to (⌘K)")
-        .accessibilityLabel("Jump to")
+            .onHover { hovering = $0 }
+            .siloAnimation(Motion.hover, value: hovering)
     }
 }
 
@@ -553,15 +607,36 @@ private struct ShellBanners: View {
                 ConnectionBanner(store: store)
                     .transition(.opacity)
             }
-            if store.pendingActions.contains(where: \.isUnknown) {
-                ShellBanner(busy: true) {
-                    Text("An action's outcome is unknown. The app shows it once the engine's state says how it ended.")
+            if let first = unknown.first {
+                // While disconnected nothing is being read, so nothing turns.
+                ShellBanner(busy: !isDisconnected) {
+                    Text(Self.unknownText(first, more: unknown.count - 1, store: store))
                 }
                 .transition(.opacity)
             }
         }
         .siloAnimation(Motion.select, value: store.connectionState)
-        .siloAnimation(Motion.select, value: store.pendingActions.contains(where: \.isUnknown))
+        .siloAnimation(Motion.select, value: unknown.isEmpty)
+    }
+
+    private var unknown: [PendingAction] {
+        store.pendingActions.filter(\.isUnknown)
+    }
+
+    private var isDisconnected: Bool {
+        if case .disconnected = store.connectionState { return true }
+        return false
+    }
+
+    /// `Outcome unknown: Start on dev-box.`, naming the oldest such action and how many more.
+    static func unknownText(_ action: PendingAction, more: Int, store: SiloStore) -> String {
+        var what = action.summary.kind.title
+        if let subject = action.summary.subject { what += " \(subject)" }
+        if let computer = action.summary.computer {
+            what += " on \(store.computerName(computer) ?? "computer \(computer)")"
+        }
+        let rest = more > 0 ? " and \(more) more" : ""
+        return "Outcome unknown: \(what)\(rest). It shows here once the engine's state says how it ended."
     }
 }
 
@@ -638,19 +713,20 @@ private struct WaitingForEngineView: View {
             switch store.connectionState {
             case .disconnected(let error):
                 VStack(spacing: 6) {
-                    Text("Silo is waiting for the engine.")
-                        .font(.silo(.title, weight: .semibold))
-                        .foregroundStyle(palette.ink)
-                    Text("Start \(Text("silo-engine").font(.siloMono(.body))) to connect automatically.")
-                        .font(.silo(.body))
-                        .foregroundStyle(palette.ink2)
-                    if let error {
+                    if Self.engineNotRunning(error) {
+                        Text("Silo is waiting for the engine.")
+                            .font(.silo(.title, weight: .semibold))
+                            .foregroundStyle(palette.ink)
+                        Text("Start \(Text("silo-engine").font(.siloMono(.body))) to connect automatically.")
+                            .font(.silo(.body))
+                            .foregroundStyle(palette.ink2)
+                    } else if let error {
+                        // The engine is there but the connection cannot work as it is: what to do
+                        // differs, so the reason is the headline.
                         Text(error.userMessage)
-                            .font(.silo(.small))
-                            .foregroundStyle(palette.ink3)
-                            .multilineTextAlignment(.center)
-                            .frame(maxWidth: 420)
-                            .padding(.top, 4)
+                            .font(.silo(.title, weight: .semibold))
+                            .foregroundStyle(palette.ink)
+                            .frame(maxWidth: 460)
                     }
                 }
                 .multilineTextAlignment(.center)
@@ -670,5 +746,12 @@ private struct WaitingForEngineView: View {
         .padding(32)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(palette.canvas)
+    }
+
+    /// No engine answered yet: nothing went wrong but its absence.
+    static func engineNotRunning(_ error: SiloError?) -> Bool {
+        guard let error else { return true }
+        if case .failed(.engineUnreachable, _) = error { return true }
+        return false
     }
 }
