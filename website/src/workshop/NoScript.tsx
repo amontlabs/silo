@@ -1,47 +1,18 @@
-// What a reader without JavaScript gets under the plan: every part with its features and then its decisions, and the
-// decisions of Product, as a plain list (id, name, state), after the line that says what needs JavaScript.
-// It goes inside the page's <noscript>, so a browser that runs the script never draws it.
-import { stateText } from './Entry';
-import { allRows, buildPlan, splitRows } from './plan';
+// What a reader without JavaScript gets under the Workshop: every part's features, guarantees,
+// and decisions as a plain list inside <noscript>.
+import { buildPlan, featureBadge } from './plan';
 import type { BuildData, Row } from './plan';
 
-export const NOSCRIPT_LINE = 'Reading an entry\'s notes, seeing the suggestions, suggesting a feature, voting and commenting, and choosing a color theme need JavaScript.';
+export const NOSCRIPT_LINE = 'Switching views, searching, reading notes, proposing features or technical ideas, voting, commenting, and choosing a color theme need JavaScript.';
 
-function Rows({ rows, all }: { rows: Row[]; all: Map<string, Row> }) {
-  return (
-    <ul className="ws-noscript-rows">
-      {rows.map((row) => {
-        const by = row.replacedBy === null ? undefined : all.get(row.replacedBy);
-        return (
-          <li key={row.key}>
-            <code>{row.key.replace(/^entry-/, '')}</code>{` ${row.name} `}<span className="ws-noscript-state">{stateText(row)}</span>
-            {by ? <>{' Replaced by '}<code>{by.key.replace(/^entry-/, '')}</code>{` ${by.name}`}</> : null}
-          </li>
-        );
-      })}
-    </ul>
-  );
-}
-
-/** A part's features under "Features", then its decisions under "Decisions"; a group with no row shows nothing. Without `headed`, one list. */
-function Groups({ rows, all, headed = true }: { rows: Row[]; all: Map<string, Row>; headed?: boolean }) {
-  if (!headed) return <Rows rows={rows} all={all} />;
-  const { features, decisions } = splitRows(rows);
-  return (
-    <>
-      {([['Features', features], ['Decisions', decisions]] as const).filter(([, group]) => group.length).map(([title, group]) => (
-        <div key={title}>
-          <h3>{title}</h3>
-          <Rows rows={group} all={all} />
-        </div>
-      ))}
-    </>
-  );
+function plainStatus(row: Row): string {
+  if (row.of === 'feature') return featureBadge(row);
+  return row.status === 'decided' ? 'Decided' : row.status === 'undecided' ? 'Open' : row.status;
 }
 
 export function NoScript({ data }: { data: BuildData }) {
   const plan = buildPlan(data, null);
-  const all = new Map(allRows(plan).map((row) => [row.key, row]));
+  const wholeDecisions = plan.decisions.filter((d) => d.part === null && d.status !== 'dropped' && d.status !== 'replaced');
   return (
     <div className="ws-noscript">
       <p className="ws-quiet">{NOSCRIPT_LINE}</p>
@@ -49,13 +20,54 @@ export function NoScript({ data }: { data: BuildData }) {
         <section key={group.part.id} data-part={group.part.id}>
           <h2>{group.part.title}</h2>
           {group.part.line ? <p>{group.part.line}</p> : null}
-          <Groups rows={group.rows} all={all} />
+          {group.features.length ? (
+            <div>
+              <h3>Features</h3>
+              <ul className="ws-noscript-rows">
+                {group.features.map((row) => (
+                  <li key={row.key}>
+                    <code>{row.id}</code>{` ${row.name} `}<span className="ws-noscript-state">{plainStatus(row)}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+          {group.decisions.length ? (
+            <div>
+              <h3>Decisions</h3>
+              <ul className="ws-noscript-rows">
+                {group.decisions.map((row) => (
+                  <li key={row.key}>
+                    <code>{row.id}</code>{` ${row.name} `}<span className="ws-noscript-state">{plainStatus(row)}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
         </section>
       ))}
-      {plan.product.length ? (
+      {wholeDecisions.length ? (
         <section data-part="product">
-          <h2>Product</h2>
-          <Groups rows={plan.product} all={all} headed={false} />
+          <h2>Whole product decisions</h2>
+          <ul className="ws-noscript-rows">
+            {wholeDecisions.map((row) => (
+              <li key={row.key}>
+                <code>{row.id}</code>{` ${row.name} `}<span className="ws-noscript-state">{plainStatus(row)}</span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      ) : null}
+      {plan.guarantees.length ? (
+        <section data-part="guarantees">
+          <h2>Guarantees</h2>
+          <ul className="ws-noscript-rows">
+            {plan.guarantees.map((g) => (
+              <li key={g.id}>
+                <code>{g.id}</code>{` ${g.says} `}<span className="ws-noscript-state">{g.at.length ? 'Validated' : 'Not yet validated'}</span>
+              </li>
+            ))}
+          </ul>
         </section>
       ) : null}
     </div>

@@ -8,6 +8,7 @@ test('decline drops a suggestion, closed with GitHub\'s own reason "not planned"
   t.after(fake.stop);
   const box = sandbox(t);
   const suggestion = fake.addIssue({ title: 'Idea', labels: ['workshop:suggestion'], user: { login: 'visitor', type: 'User' } });
+  const technical = fake.addIssue({ title: 'OTel export', labels: ['workshop:technical'], user: { login: 'visitor', type: 'User' } });
   const entry = fake.addIssue({ title: 'Fork', body: 'Copies.\n\n<!-- silo-entry: fork -->', labels: ['workshop:entry'], user: fake.bot });
   const plain = fake.addIssue({ title: 'Bug', labels: [], user: { login: 'visitor', type: 'User' } });
 
@@ -16,6 +17,10 @@ test('decline drops a suggestion, closed with GitHub\'s own reason "not planned"
   assert.equal(result.stdout, `Dropped #${suggestion.number}: closed with GitHub's own reason "not planned".\n`);
   assert.deepEqual([suggestion.state, suggestion.state_reason], ['closed', 'not_planned']);
   assert.deepEqual(fake.commentsOn(suggestion.number).map((c) => [c.user.login, c.body]), [[fake.bot.login, 'Out of scope for Silo.']]);
+
+  const techResult = await run(['decline', `#${technical.number}`, '--why', 'Better as an extension.'], { fake, box });
+  assert.equal(techResult.code, 0, techResult.stderr);
+  assert.deepEqual([technical.state, technical.state_reason], ['closed', 'not_planned']);
 
   const again = await run(['decline', String(suggestion.number), '--why', 'Again.'], { fake, box });
   assert.equal(again.code, 1);

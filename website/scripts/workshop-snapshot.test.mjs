@@ -48,7 +48,7 @@ test('1,000 anonymous reads of state and issues cause no GitHub call beyond the 
     assert.ok(refreshes <= Math.floor(elapsed / SNAPSHOT.maxAge), `${refreshes} refreshes in ${elapsed} ms`);
     const calls = t.fake.state.requests.slice(afterCold).filter((r) => r.kind !== 'app');
     assert.ok(calls.every((r) => LIST.test(r.path) || COMMENTS.test(r.path)), 'only refresh calls');
-    assert.equal(calls.length, refreshes * 3, 'one page of each of the two lists and one comment call per refresh');
+    assert.equal(calls.length, refreshes * 4, 'one page of each of the three lists and one comment call per refresh');
   } finally { await t.close(); }
 });
 

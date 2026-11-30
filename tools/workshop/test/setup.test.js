@@ -51,7 +51,7 @@ test('setup registers the App from a manifest, stores the credentials and writes
     redirect_url: `${new URL(local).origin}/callback`,
     callback_urls: ['https://silo.amontlabs.com/api/workshop/callback'],
     public: true,
-    default_permissions: { contents: 'write', issues: 'write', metadata: 'read' },
+    default_permissions: { issues: 'write', metadata: 'read' },
     default_events: [],
     request_oauth_on_install: false,
   });
@@ -321,13 +321,14 @@ test('doctor: sources only, the App public and installed, its permissions, the l
   assert.deepEqual(report.credentials, { WORKSHOP_APP_ID: 'keychain', WORKSHOP_CLIENT_ID: 'missing', WORKSHOP_CLIENT_SECRET: 'missing', WORKSHOP_PRIVATE_KEY: 'keychain' });
   assert.equal(report.public, true);
   assert.equal(report.installed, true);
-  assert.deepEqual(Object.keys(report.labels), ['workshop:entry', 'workshop:suggestion']);
-  assert.match(report.problems.join('\n'), /labels missing \(create them on GitHub, in the repository's labels\): workshop:entry, workshop:suggestion$/m);
+  assert.deepEqual(Object.keys(report.labels), ['workshop:entry', 'workshop:suggestion', 'workshop:technical']);
+  assert.match(report.problems.join('\n'), /labels missing \(create them on GitHub, in the repository's labels\): workshop:entry, workshop:suggestion, workshop:technical$/m);
   assert.deepEqual(report.duplicates, {});
-  fake.labels.push({ name: 'Workshop:Suggestion' }, { name: 'workshop:entry' });
+  fake.labels.push({ name: 'Workshop:Suggestion' }, { name: 'workshop:entry' }, { name: 'workshop:technical' });
   const ok = await run(['doctor'], { fake, box });
   assert.equal(ok.code, 0, ok.stdout);
   assert.match(ok.stdout, /^Label workshop:suggestion: yes$/m);
+  assert.match(ok.stdout, /^Label workshop:technical: yes$/m);
   assert.match(ok.stdout, /^Label workshop:entry: yes$/m);
   assert.match(ok.stdout, /^Entries with several issues: 0$/m);
 
@@ -341,10 +342,10 @@ test('doctor: sources only, the App public and installed, its permissions, the l
   const found = JSON.parse(twice.stdout);
   assert.deepEqual(found.duplicates, { fork: [first.number, second.number] });
   assert.match(found.problems.join('\n'), new RegExp(`the entry fork has several issues: #${first.number}, #${second.number}\\. #${first.number} is its thread`));
-  // Without Contents: write, the owner's verdicts cannot reach main.
+  // Issues write is required; Contents write is not.
   fake.installationPermissions = { issues: 'write', metadata: 'read' };
-  const noContents = JSON.parse((await run(['doctor', '--json'], { fake, box })).stdout);
-  assert.match(noContents.problems.join('\n'), /^the App cannot write contents: the owner's Take and Drop on the Workshop need the permission Contents: Read and write/m);
+  const withoutContents = JSON.parse((await run(['doctor', '--json'], { fake, box })).stdout);
+  assert.doesNotMatch(withoutContents.problems.join('\n'), /contents/);
   fake.public = false;
   assert.match((await run(['doctor'], { fake, box })).stdout, /Public: no/);
 });

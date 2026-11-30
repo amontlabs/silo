@@ -11,11 +11,8 @@
     "typecheck": "tsc --noEmit",
     "build:vercel": "npm run build && node scripts/prepare-vercel.mjs",
     "workshop:dev": "node scripts/workshop-dev.mjs",
-    "load-check": "node scripts/load-check.mjs",
-    "motion-sheet": "node scripts/motion-sheet.mjs",
     "home-check": "node scripts/home-check.mjs",
-    "film-seams": "node scripts/film-seams.mjs",
-    "reload-check": "node scripts/reload-check.mjs"
+    "film-seams": "node scripts/film-seams.mjs"
   },
   "devDependencies": {
     "@testing-library/jest-dom": "^8.0.0",

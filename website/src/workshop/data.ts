@@ -1,24 +1,15 @@
 // The plan as the repository holds it, in plan/: read with tools/plan/read and checked with tools/plan/check
 // at build time. Any error stops the build with the file, the field and the fix.
-import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { listKind, wordId } from '../../../tools/plan/model/index.js';
-import { repoAddress } from '../../../tools/workshop/model/index.js';
-import { entryHistory, readSteps } from '../../../tools/plan/history/index.js';
-import { loadDir } from '../../../tools/plan/read/index.js';
-import { holdsOnlyChoice, parseChoice, splitNotes } from './choice.ts';
-import { NO_MAP, pageLayout, SILO_MAP } from './map.ts';
-import { checkBuild, checkedPlan as checkPlanFiles, layoutPlanOf, PlanFileError } from './build-check.ts';
-import type { LayoutPlan, MapLayout } from './map.ts';
-import { playableFilms } from '../../scripts/films.mjs';
-import { readFilms } from '../../../films/tools/behind.mjs';
-import { buildCommit } from '../../scripts/build-commit.mjs';
-import type { BuildData, Change, Entry, EntryFacts, Facts, Film, Histories, Notes, SplitNotes, Statement, Verdict } from './plan.ts';
+import { checkFiles, formatProblem } from '../../../tools/plan/check/index.js';
+import { loadDir, parsePlan } from '../../../tools/plan/read/index.js';
+import { hasSiloMap } from './map.ts';
+import type { BuildData, Entry, Guarantee, Notes, Principle, Verdict } from './plan.ts';
 
 export const PLAN_DIR = 'plan';
 
-export { PlanFileError };
+export class PlanFileError extends Error {}
 
 interface RawEntry {
   id: string;
@@ -38,180 +29,49 @@ interface RawEntry {
   replaced_by?: string;
   started?: string;
   built?: string;
-  suggest?: { verdict?: string; why?: string };
-  sets?: Record<string, unknown>[];
-  removes?: string[];
-  adds?: string[];
-  keeps?: string[];
-  surfaces?: { app?: string; cli?: string };
+}
+
+interface RawProperty {
+  id: string;
+  part: string | null;
+  says: string;
+  kind?: string;
+  check?: string | string[];
+  at?: string | string[];
+  from?: string;
+}
+
+interface RawPrinciple {
+  id: string;
+  says: string;
+  asks: string;
+  known_as?: string;
+  why?: string;
 }
 
 interface RawPlan {
   parts: { id: string; title: string; line: string }[];
   stages: { id: string; title: string; line: string; entries: string[] }[];
   entries: Record<string, RawEntry>;
-  words: { word: string; means: string; id: string | null }[];
-  principles: { id: string; says: string; asks: string }[];
-  properties: { id: string; says: string }[];
+  properties: RawProperty[];
+  principles: RawPrinciple[];
 }
-
-/** What the repository's history says of the plan's entries: each one's changes, newest first, and whether the clone it was read from is shallow. */
-export interface HistorySource {
-  changes: Map<string, Change[]>;
-  shallow: boolean;
-}
-
-/** The map, and what the page may do beyond showing the plan: the history of its entries (none by default). */
-export interface BuildOptions {
-  map?: MapLayout;
-  history?: HistorySource | null;
-  /** The films whose page the build writes (scripts/films.mjs); none by default. */
-  films?: string[];
-  /** What each film of films/ says of itself and which of its entries it is behind (`readFilms`), in the order films/README.md gives; none by default. */
-  filmInfo?: FilmInfo[];
-  /** The commit the plan was read from (scripts/build-commit.mjs); none by default. */
-  builtFrom?: string | null;
-}
-
-/** A film as films/<id>/film.json describes it, with the ids of the entries it shows that changed after it. */
-export type FilmInfo = Omit<Film, 'playable'>;
 
 const hasNotes = (raw: RawEntry) => typeof raw.notes === 'string' && raw.notes.trim() !== '';
-
 const ordered = (plan: RawPlan): RawEntry[] => plan.stages.flatMap((stage) => stage.entries).map((id) => plan.entries[id]).filter(Boolean);
+const stringList = (value: unknown): string[] => {
+  if (typeof value === 'string') return value ? [value] : [];
+  if (Array.isArray(value)) return value.filter((item): item is string => typeof item === 'string' && item.length > 0);
+  return [];
+};
 
-/** The notes of an entry cut around its choice, while it has no verdict; null once it has one, or without a choice. */
-const openChoice = (raw: RawEntry): SplitNotes | null => (!raw.verdict && hasNotes(raw) ? splitNotes(raw.notes as string) : null);
-
-/**
- * The notes of the entries that have some, by id: the chunk the page loads when a person reaches "Notes". Those of an
- * entry that shows its choice in place come cut around it, so Notes can leave it out.
- */
 export function toNotes(plan: RawPlan): Notes {
   const notes: Notes = {};
-  for (const raw of ordered(plan)) if (hasNotes(raw)) notes[raw.id] = openChoice(raw) ?? (raw.notes as string);
+  for (const raw of ordered(plan)) if (hasNotes(raw)) notes[raw.id] = raw.notes as string;
   return notes;
 }
 
-/** What a closed History line needs of an entry's changes (newest first): the newest and how many there are. */
-function summaryOf(changes: Change[] | undefined): Entry['history'] {
-  return changes?.length ? { date: changes[0].date, what: changes[0].what, ...(changes[0].agents ? { agents: true as const } : {}), count: changes.length } : null;
-}
-
-const list = (value: unknown): string[] => (Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : []);
-const text = (value: unknown): string => (typeof value === 'string' ? value : '');
-
-/** A statement of a list, or an item of `sets`, as the page holds it; null for what is no statement. */
-function statementOf(kind: Statement['kind'], item: Record<string, unknown>): Statement | null {
-  if (kind === 'word') return typeof item.word === 'string' ? { id: wordId(item.word), kind, word: item.word, text: text(item.means), asks: null } : null;
-  if (typeof item.id !== 'string') return null;
-  return { id: item.id, kind, word: null, text: text(item.says), asks: kind === 'principle' ? text(item.asks) : null };
-}
-
-/** What the page draws of an entry from its files, as far as they have it; null when they have none. */
-function factsOf(raw: RawEntry): EntryFacts | null {
-  const facts: EntryFacts = {};
-  const choice = openChoice(raw);
-  if (choice) facts.choice = parseChoice(choice.choice);
-  const suggest = raw.suggest;
-  if (suggest && (suggest.verdict === 'take' || suggest.verdict === 'drop')) facts.suggest = { verdict: suggest.verdict, why: text(suggest.why) };
-  const sets = (Array.isArray(raw.sets) ? raw.sets : []).flatMap((item) => {
-    const kind = item && typeof item === 'object' ? listKind(item.in) : null;
-    const statement = kind ? statementOf(kind, item) : null;
-    return statement ? [statement] : [];
-  });
-  if (sets.length) facts.sets = sets;
-  for (const key of ['removes', 'adds', 'keeps'] as const) if (list(raw[key]).length) facts[key] = list(raw[key]);
-  const surfaces = raw.surfaces && typeof raw.surfaces === 'object' ? { ...(text(raw.surfaces.app) ? { app: text(raw.surfaces.app) } : {}), ...(text(raw.surfaces.cli) ? { cli: text(raw.surfaces.cli) } : {}) } : {};
-  if (surfaces.app || surfaces.cli) facts.surfaces = surfaces;
-  return Object.keys(facts).length ? facts : null;
-}
-
-/**
- * Whether an entry has anything to draw from its facts: its choice, a recommendation and what a yes would write only
- * while it has no verdict, what it added once taken, and a feature's properties and surfaces whatever its verdict.
- */
-function hasFacts(raw: RawEntry): boolean {
-  const facts = factsOf(raw);
-  if (!facts) return false;
-  const open = !raw.verdict;
-  return Boolean((open && (facts.choice || facts.suggest || facts.sets || facts.removes)) || (raw.verdict === 'take' && facts.adds) || (raw.kind === 'feature' && (facts.keeps || facts.surfaces)));
-}
-
-/** Every statement in force, by id: the page's lists. */
-function statementsOf(plan: RawPlan): Record<string, Statement> {
-  const statements: Record<string, Statement> = {};
-  for (const word of plan.words) {
-    const statement = statementOf('word', word);
-    if (statement) statements[statement.id] = statement;
-  }
-  for (const principle of plan.principles) {
-    const statement = statementOf('principle', principle);
-    if (statement) statements[statement.id] = statement;
-  }
-  for (const property of plan.properties) {
-    const statement = statementOf('property', property);
-    if (statement) statements[statement.id] = statement;
-  }
-  return statements;
-}
-
-/** The facts of the entries that have some, and the statements in force: the chunk the page loads when a row is first opened. */
-export function toFacts(plan: RawPlan): Facts {
-  const entries: Facts['entries'] = {};
-  for (const raw of ordered(plan)) {
-    const facts = hasFacts(raw) ? factsOf(raw) : null;
-    if (facts) entries[raw.id] = facts;
-  }
-  return { entries, statements: statementsOf(plan) };
-}
-
-/** The changes of the entries of the plan, by id: the chunk the page loads when a History is first opened. */
-export function toHistories(plan: RawPlan, source: HistorySource | null): Histories {
-  const histories: Histories = {};
-  for (const raw of ordered(plan)) {
-    const changes = source?.changes.get(raw.id);
-    if (changes?.length) histories[raw.id] = changes;
-  }
-  return histories;
-}
-
-/**
- * The parts each part depends on, by part id. Part X depends on part Y when an entry of X names an entry of Y in `needs`
- * and Y starts before X in the plan's order, so that no two parts depend on each other. A part starts at its first feature
- * in the order of order.json, or at its first entry when it has no feature. An entry of the same part, of no part, or that
- * a later part holds, says nothing. Each list follows `order`, the order of the map; a part the map does not place comes
- * after those it does, in the order of plan/parts.json.
- */
-export function partDepends(parts: { id: string }[], entries: Pick<Entry, 'id' | 'kind' | 'part' | 'position' | 'needs'>[], order: string[]): Map<string, string[]> {
-  const partOf = new Map(entries.map((entry) => [entry.id, entry.part]));
-  const start = new Map<string, number>();
-  for (const part of parts) {
-    const own = entries.filter((entry) => entry.part === part.id);
-    const features = own.filter((entry) => entry.kind === 'feature');
-    const first = features.length ? features : own;
-    if (first.length) start.set(part.id, Math.min(...first.map((entry) => entry.position)));
-  }
-  const rank = (id: string) => { const at = order.indexOf(id); return at === -1 ? order.length : at; };
-  const sorted = parts.map((part) => part.id).sort((a, b) => rank(a) - rank(b));
-  const depends = new Map(parts.map((part) => [part.id, new Set<string>()]));
-  for (const entry of entries) {
-    if (entry.part === null) continue;
-    for (const id of entry.needs) {
-      const other = partOf.get(id);
-      if (other === undefined || other === null || other === entry.part) continue;
-      if ((start.get(other) ?? Infinity) < (start.get(entry.part) ?? -Infinity)) depends.get(entry.part)?.add(other);
-    }
-  }
-  return new Map(parts.map((part) => [part.id, sorted.filter((id) => depends.get(part.id)?.has(id))]));
-}
-
-/** The plan object of tools/plan/read, as the page holds it: decisions and features in the order of order.json. */
-export function toBuildData(plan: RawPlan, { map = SILO_MAP, history = null, films = [], filmInfo = [], builtFrom = null }: BuildOptions = {}): BuildData {
-  const choiceOnly = (raw: RawEntry) => {
-    const notes = openChoice(raw);
-    return notes !== null && holdsOnlyChoice(notes);
-  };
+export function toBuildData(plan: RawPlan): BuildData {
   const entries: Entry[] = ordered(plan).map((raw) => ({
     id: raw.id,
     kind: raw.kind,
@@ -228,52 +88,52 @@ export function toBuildData(plan: RawPlan, { map = SILO_MAP, history = null, fil
     started: raw.started ?? null,
     built: raw.built ?? null,
     notes: hasNotes(raw),
-    ...(choiceOnly(raw) ? { choiceOnly: true as const } : {}),
-    more: hasFacts(raw),
-    history: summaryOf(history?.changes.get(raw.id)),
   }));
-  const depends = partDepends(plan.parts, entries, Object.keys(map.places));
+
+  const properties: Guarantee[] = (plan.properties ?? []).map((prop) => ({
+    id: prop.id,
+    part: prop.part ?? null,
+    says: prop.says,
+    kind: (prop.kind === 'liveness' || prop.kind === 'measured' ? prop.kind : 'safety'),
+    check: stringList(prop.check),
+    at: stringList(prop.at),
+    from: typeof prop.from === 'string' ? prop.from : null,
+  }));
+
+  const principles: Principle[] = (plan.principles ?? []).map((pr) => ({
+    id: pr.id,
+    says: pr.says,
+    asks: pr.asks,
+    knownAs: typeof pr.known_as === 'string' ? pr.known_as : null,
+    why: typeof pr.why === 'string' ? pr.why : null,
+  }));
+
+  const parts = plan.parts.map((part) => ({ id: part.id, title: part.title, line: part.line }));
+
   return {
-    parts: plan.parts.map((part) => ({ id: part.id, title: part.title, line: part.line, dependsOn: depends.get(part.id)! })),
+    parts,
     stages: plan.stages.map((stage) => ({ id: stage.id, title: stage.title, line: stage.line })),
     entries,
-    map: pageLayout(map, layoutPlanOf(plan)),
-    shallow: history?.shallow === true,
-    films: filmInfo.map((film) => ({ ...film, playable: films.includes(film.id) })),
-    builtFrom,
+    properties,
+    principles,
+    hasMap: hasSiloMap(parts.map((p) => p.id)),
   };
 }
 
-/** Checks the files of a plan with the plan tool's check (build-check.ts), or throws with every problem. */
-const checkedPlan = (files: Map<string, string>): RawPlan => checkPlanFiles(files) as RawPlan;
+export function checkedPlan(files: Map<string, string>, exists?: (path: string) => boolean): RawPlan {
+  const { errors } = checkFiles(files, exists ? { exists } : {});
+  if (errors.length) throw new PlanFileError(errors.map(formatProblem).join('\n'));
+  return parsePlan(files).plan as RawPlan;
+}
 
-/** Checks the files of a plan and gives their notes, or throws with every problem. */
+export function buildDataFrom(files: Map<string, string>, exists?: (path: string) => boolean): BuildData {
+  return toBuildData(checkedPlan(files, exists));
+}
+
 export function notesFrom(files: Map<string, string>): Notes {
   return toNotes(checkedPlan(files));
 }
 
-/** Checks the files of a plan and gives its histories, or throws with every problem. */
-export function historiesFrom(files: Map<string, string>, source: HistorySource | null): Histories {
-  return toHistories(checkedPlan(files), source);
-}
-
-/** Checks the files of a plan and gives its facts, or throws with every problem. */
-export function factsFrom(files: Map<string, string>): Facts {
-  return toFacts(checkedPlan(files));
-}
-
-/** Checks the files of a plan and gives what the map's check reads of it, or throws with every problem. */
-export function layoutPlanFrom(files: Map<string, string>): LayoutPlan {
-  return layoutPlanOf(checkedPlan(files));
-}
-
-/** Checks the files of a plan and gives the page's data, or throws with every problem. */
-export function buildDataFrom(files: Map<string, string>, options: BuildOptions = {}, exists?: (path: string) => boolean): BuildData {
-  // Every check that can stop the build is in build-check.ts, which the server runs on a verdict's plan too.
-  return toBuildData(checkBuild(files, options.map ?? SILO_MAP, exists) as RawPlan, options);
-}
-
-/** The plan's folder: `WORKSHOP_PLAN` when set (a fixture plan, for a build that proves the page), else plan/ under `repository`. */
 export function planDir(repository: string, env: Record<string, string | undefined> = process.env): string {
   return env.WORKSHOP_PLAN || join(repository, PLAN_DIR);
 }
@@ -286,90 +146,10 @@ function planFilesIn(dir: string): Map<string, string> {
   }
 }
 
-/** What a build does to read the history of the repository: its git, and its way of fetching what a shallow clone lacks. */
-export interface Git {
-  readSteps: typeof readSteps;
-  unshallow: (root: string) => void;
+export function readBuildData(repository: string): BuildData {
+  return buildDataFrom(planFilesIn(planDir(repository)), (path) => existsSync(join(repository, path)));
 }
 
-/** What a fetch of history may do: it never asks for a credential (the repository is public) and never waits more than five minutes. */
-function fetchHistory(root: string, args: string[]): void {
-  execFileSync('git', ['-C', root, ...args], { stdio: 'ignore', timeout: 5 * 60_000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
-}
-
-/**
- * Fetches what a shallow clone lacks. First `git fetch --unshallow origin`; Vercel's clone has no remote, so when that
- * fails, the commit being built from the repository's public address, whatever branch it is on. Only objects are
- * fetched: the working tree and the checked-out commit stay as they are.
- */
-export function unshallow(root: string, address = repoAddress()): void {
-  try {
-    fetchHistory(root, ['fetch', '--unshallow', 'origin']);
-    return;
-  } catch {
-    // No such remote, or it cannot be reached: the public address is next.
-  }
-  const head = execFileSync('git', ['-C', root, 'rev-parse', 'HEAD'], { encoding: 'utf8', timeout: 60_000 }).trim();
-  fetchHistory(root, ['fetch', '--unshallow', address, head]);
-}
-
-/**
- * The changes of every entry, read from the git repository at `repository`. A shallow clone is fetched whole once
- * (from origin, else from the repository's public address) and read again; when both fail the build goes on with what
- * the clone holds and `shallow` says so.
- */
-export function historyFromGit(repository: string, git: Git = { readSteps, unshallow }): HistorySource {
-  let read = git.readSteps(repository);
-  if (read.shallow) {
-    try {
-      git.unshallow(repository);
-    } catch {
-      // The host may not reach any remote: the build goes on with the clone it has.
-    }
-    read = git.readSteps(repository);
-  }
-  return { changes: entryHistory(read.steps) as Map<string, Change[]>, shallow: read.shallow };
-}
-
-const readOnce = new Map<string, HistorySource>();
-
-/**
- * The history of this repository's plan, read once per build. A plan read from another folder (`WORKSHOP_PLAN`) has
- * none: its files are not this repository's.
- */
-export function readHistory(repository: string): HistorySource | null {
-  if (planDir(repository) !== join(repository, PLAN_DIR)) return null;
-  let source = readOnce.get(repository);
-  if (!source) readOnce.set(repository, (source = historyFromGit(repository)));
-  return source;
-}
-
-// When a film is behind the plan is one rule, in films/tools/behind.mjs: the films' command `node tools/behind.mjs`
-// runs the same code, so the Workshop and the films never disagree.
-export { filmOrder, planAt, planNow, printedChanged, printedChanges, readFilms } from '../../../films/tools/behind.mjs';
-export type { PlanAt } from '../../../films/tools/behind.mjs';
-
-/** Reads the plan of `repository` and returns the page's data for the real build. Silo's map draws plan/; another plan has none. */
-export function readBuildData(repository: string, map: MapLayout = planDir(repository) === join(repository, PLAN_DIR) ? SILO_MAP : NO_MAP): BuildData {
-  const films = playableFilms(join(repository, 'films'));
-  const history = readHistory(repository);
-  // Another plan's folder is not this repository's: its films are not shown with it.
-  const filmInfo = history ? readFilms(repository, history.shallow) : [];
-  const builtFrom = buildCommit(repository, planDir(repository));
-  return buildDataFrom(planFilesIn(planDir(repository)), { map, history, films, filmInfo, builtFrom }, (path) => existsSync(join(repository, path)));
-}
-
-/** Reads the plan of `repository` and returns its facts, or throws. */
-export function readFacts(repository: string): Facts {
-  return factsFrom(planFilesIn(planDir(repository)));
-}
-
-/** Reads the plan of `repository` and returns its notes, or throws. */
 export function readNotes(repository: string): Notes {
   return notesFrom(planFilesIn(planDir(repository)));
-}
-
-/** Reads the plan of `repository` and returns the changes of its entries, or throws. */
-export function readHistories(repository: string): Histories {
-  return historiesFrom(planFilesIn(planDir(repository)), readHistory(repository));
 }

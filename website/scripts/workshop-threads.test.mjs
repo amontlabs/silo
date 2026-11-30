@@ -54,11 +54,11 @@ test('the first comment on an entry opens one issue as the App and posts the com
     assert.equal(state.threads['fork-computers'], n);
     assert.equal(state.issues[n].entry, 'fork-computers');
 
-    // A decision's title is cut at a word, with an ellipsis, to the title limit; its row is under #product.
+    // A decision's title is cut at a word, with an ellipsis, to the title limit; its row is under #technical.
     const decision = await c.call('POST', 'comment', { body: { entry: 'long-title', text: 'Hm.' } });
     const opened = issueOf(t.fake, decision.json.n);
     assert.ok([...opened.title].length <= 120 && opened.title.endsWith('very…'), opened.title);
-    assert.match(opened.body, /^Decision of the Silo plan: https:\/\/silo\.test\/workshop#product\/long-title\n/);
+    assert.match(opened.body, /^Decision of the Silo plan: https:\/\/silo\.test\/workshop#technical\/long-title\n/);
   } finally { await t.close(); }
 });
 

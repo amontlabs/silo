@@ -4,9 +4,9 @@ Read this before you build a page or a screen: the site, the Workshop, the app.
 
 - Pages for people must be obvious to use and short on text: one place to look, no explanatory
   paragraphs, no assistant-sounding copy.
-- The Workshop is where people meet the product, the owner first and any visitor after. It has to
-  be convenient for both, and it has to make a visitor want the product. Features come before
-  decisions, and a film before text.
+- The Workshop is where visitors meet the product. It shows the full product vision, where each
+  release stands, and verified guarantees in code. Architecture and features come before internal
+  decision logs.
 - What a person came to look at is louder than the controls. Controls fit one line and stay few:
   what is always needed is visible, and the rest is one click away in a menu.
 - No caption explains the page. A control's own content says what it is. What a mark means is in a

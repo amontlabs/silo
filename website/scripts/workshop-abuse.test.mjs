@@ -350,7 +350,7 @@ test('a lost refresh is aborted and stops spending; a late failure does not set 
       await t.workshop.idle();
       await wait(600);
       const calls = t.fake.state.requests.slice(before).filter((r) => r.kind === 'installation' && r.method === 'GET');
-      assert.equal(calls.length, 3 + 3, 'the lost refresh made no call after its first three, sent together; the new one made its three');
+      assert.equal(calls.length, 4 + 4, 'the lost refresh made no call after its first four, sent together; the new one made its four');
     });
     await withSnapshot({ lostAfter: 200, refreshLimit: 400 }, async () => {
       t.clock.t += 31_000;
@@ -375,8 +375,8 @@ test('only Workshop issues are listed: foreign issues are neither fetched nor co
     const state = (await t.client().call('GET', 'state')).json;
     assert.equal(Object.keys(state.issues).length, 4);
     const pages = t.fake.state.requests.filter((r) => LIST.test(r.path));
-    assert.equal(pages.length, 2, 'one page of each of the two lists');
-    assert.ok(pages.every((r) => /labels=workshop%3A(entry|suggestion)/.test(r.query)));
+    assert.equal(pages.length, 3, 'one page of each of the three lists');
+    assert.ok(pages.every((r) => /labels=workshop%3A(entry|suggestion|technical)/.test(r.query)));
   } finally { await t.close(); }
 });
 

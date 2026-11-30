@@ -1,436 +1,182 @@
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { resolve } from 'node:path';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
-import { buildData, FEATURES, issue, liveState } from './fixtures';
+import { api } from './api';
+import { readBuildData } from './data';
+import { memoryConfig } from './memory';
 import type { LiveState } from './plan';
-import {
-  partTitle, detail, itemOf, mockApi, ok, owner, part, refused, renderApp, rowButton, tile,
-} from './test-support';
-import type { Route } from './test-support';
 
-// `core`, `calls` and `create` are built and `fork` is taken, as their files say; `shells` is being built, or with
-// `started` false only taken.
-const builtData = (started = true) => buildData({ features: FEATURES.map((feature) => (['core', 'calls', 'create'].includes(feature.id) ? { ...feature, verdict: 'take' as const, built: '2026-11-16' } : feature.id === 'fork' ? { ...feature, verdict: 'take' as const } : feature.id === 'shells' && !started ? { ...feature, started: undefined } : feature)) });
+const REPOSITORY = resolve(process.cwd(), '..');
+const REAL_DATA = readBuildData(REPOSITORY);
 
-describe('the map', () => {
-  it('shows the title, one line, every part with its state and only the states present', async () => {
-    mockApi();
-    await renderApp();
-    expect(screen.getByRole('heading', { level: 1, name: 'Workshop' })).toBeInTheDocument();
-    expect(screen.getByText('Part C is being built.')).toBeInTheDocument();
-    expect(document.querySelectorAll('.ws-part')).toHaveLength(5);
-    expect(part('part-a')).toHaveClass('s-next');
-    expect(part('part-a')).toHaveTextContent('next');
-    expect(part('part-c')).toHaveClass('s-building');
-    expect(part('part-c')).toHaveTextContent('being built');
-    expect(part('part-b')).toHaveClass('s-open');
-    expect(part('part-a')).toHaveAccessibleName('Part A, next, 2 features, 1 decision. A tall part with a glyph.');
-    expect(part('part-b')).toHaveAccessibleName('Part B, not decided, 2 features. A part that holds another.');
-    expect(part('part-c')).toHaveAccessibleName('Part C, being built, 1 feature. A part inside Part B.');
-    expect(part('part-d')).toHaveAccessibleName('Part D, not decided, 7 features, 2 decisions. A part with copies behind it.');
-    expect(tile('part-c').parentElement).toHaveClass('s-building');
-    expect(tile('part-c')).toHaveTextContent('being built');
-    expect(tile('part-c')).toHaveAccessibleName('Part C, being built, 1 feature. A part inside Part B.');
-    // The feature being built has its own mark, in its part's dots.
-    expect([...tile('part-c').querySelectorAll('.ws-pips i')].map((pip) => pip.className)).toEqual(['ws-pip building']);
-  });
+function liveState(): LiveState {
+  return {
+    repo: 'amontlabs/silo',
+    fetchedAt: new Date().toISOString(),
+    threads: {
+      'engine-program-and-clients': 101,
+      'linux-vm-engine': 102,
+    },
+    issues: {
+      101: {
+        kind: 'entry', entry: 'engine-program-and-clients', title: 'Engine program and clients',
+        state: 'open', reason: null, up: 6, comments: 1, author: 'silo-workshop[bot]', bot: true,
+        createdAt: '2026-11-01T10:00:00Z', closedAt: null,
+      },
+      102: {
+        kind: 'entry', entry: 'linux-vm-engine', title: 'Linux VM engine',
+        state: 'open', reason: null, up: 4, comments: 0, author: 'silo-workshop[bot]', bot: true,
+        createdAt: '2026-11-02T10:00:00Z', closedAt: null,
+      },
+      201: {
+        kind: 'suggestion', entry: null, title: 'Start a task from Slack',
+        state: 'open', reason: null, up: 14, comments: 0, author: 'mara-k', bot: false,
+        createdAt: '2026-11-10T10:00:00Z', closedAt: null,
+      },
+      202: {
+        kind: 'technical', entry: null, title: 'Export OTel spans from boundary',
+        state: 'open', reason: null, up: 9, comments: 0, author: 'lin-qi', bot: false,
+        createdAt: '2026-11-12T10:00:00Z', closedAt: null,
+      },
+    },
+  };
+}
 
-  it('shows built and next parts, on the map and the tiles alike', async () => {
-    mockApi();
-    await renderApp(builtData());
-    expect(screen.getByText('Part C is being built.')).toBeInTheDocument();
-    expect(part('part-a')).toHaveClass('s-built');
-    expect(part('part-a')).toHaveTextContent('built');
-    expect(part('part-b')).toHaveClass('s-built');
-    expect(part('part-d')).toHaveClass('s-next');
-    for (const [id, state] of [['part-a', 's-built'], ['part-b', 's-built'], ['part-d', 's-next'], ['part-c', 's-building'], ['part-e', 's-open']]) {
-      expect(tile(id).parentElement).toHaveClass(state);
-    }
-    expect(tile('part-a')).toHaveTextContent('built');
-  });
+let origApi: typeof api;
 
-  it('shows a decided part, and the line says what is next, when no part is being built', async () => {
-    mockApi();
-    await renderApp(builtData(false));
-    expect(screen.getByText('Part D is next.')).toBeInTheDocument();
-    expect(part('part-c')).toHaveClass('s-decided');
-    expect(part('part-c')).toHaveTextContent('1 decided');
-    expect(part('part-c')).toHaveAccessibleName('Part C, 1 decided, 1 feature. A part inside Part B.');
-    expect(tile('part-c').parentElement).toHaveClass('s-decided');
-    expect(tile('part-c')).toHaveTextContent('1 decided');
-  });
-
-  it('switches to All and back, a move Back undoes, and keeps the tiles for narrow windows', async () => {
-    mockApi();
-    await renderApp();
-    expect(screen.getByRole('button', { name: /^Map/ })).toHaveAttribute('aria-pressed', 'true');
-    await userEvent.click(screen.getByRole('button', { name: 'All' }));
-    expect(screen.getByRole('button', { name: 'All' })).toHaveAttribute('aria-pressed', 'true');
-    expect(location.search).toBe('?view=all');
-    expect(document.querySelector('.ws')).toHaveClass('v-all', 'is-all');
-    expect(document.querySelector('.ws-stage, .wa-films')).toBeNull();
-    expect(screen.getByRole('toolbar', { name: 'What the list shows' })).toBeInTheDocument();
-    act(() => history.back());
-    await waitFor(() => expect(screen.getByRole('button', { name: /^Map/ })).toHaveAttribute('aria-pressed', 'true'));
-    expect(location.search).toBe('');
-    // The tiles stand in the map's place under 1200 px, and have no view of their own.
-    const order = [...document.querySelectorAll<HTMLElement>('.ws-tile')].map((t) => t.dataset.part);
-    expect(order.slice(0, 4)).toEqual(['part-a', 'part-b', 'part-c', 'part-d']);
-    expect(screen.queryByRole('button', { name: 'Order' })).toBeNull();
-    // The old address of the tiles shows the map.
-    history.replaceState(null, '', '/workshop?view=order');
-    act(() => { dispatchEvent(new PopStateEvent('popstate')); });
-    expect(screen.getByRole('button', { name: /^Map/ })).toHaveAttribute('aria-pressed', 'true');
-  });
-
-  it('holds Product, Search and the suggestions in the title row, then the switch, on every place', async () => {
-    mockApi();
-    await renderApp();
-    const row = () => screen.getByRole('navigation', { name: 'Places' });
-    const links = () => within(row()).getAllByRole('link').map((a) => [a.textContent, a.getAttribute('href'), a.getAttribute('aria-current')]);
-    expect(links()).toEqual([['Product', '#product', null], ['Suggest a feature', '#suggested', null]]);
-    expect(within(row()).getByRole('button', { name: 'Search' })).toBeInTheDocument();
-    expect(row().closest('.ws-tools')?.lastElementChild).toHaveAttribute('aria-label', 'View');
-    await userEvent.click(part('part-b'));
-    expect(links().map(([name]) => name)).toEqual(['Product', 'Suggest a feature']);
-    await userEvent.click(screen.getByRole('link', { name: 'Product' }));
-    expect(location.hash).toBe('#product');
-    expect(links()).toEqual([['Product', '#product', 'true'], ['Suggest a feature', '#suggested', null]]);
-    // The open one, pressed again, goes back to the plain view.
-    await userEvent.click(screen.getByRole('link', { name: 'Product' }));
-    await waitFor(() => expect(location.hash).toBe(''));
-    expect(screen.getByRole('link', { name: 'Product' })).not.toHaveAttribute('aria-current');
-  });
+beforeEach(() => {
+  localStorage.clear();
+  window.history.replaceState(null, '', '/workshop');
+  document.cookie = 'workshop-hint=1; path=/';
+  memoryConfig.on = false;
+  origApi = { ...api };
+  api.state = vi.fn(async () => liveState());
+  api.me = vi.fn(async () => ({ login: 'alice', avatar: '' }));
+  api.issue = vi.fn(async (n: number) => ({
+    number: n,
+    title: `Issue ${n}`,
+    body: n === 201 ? 'Trigger a fork from Slack.' : '',
+    url: `https://github.com/amontlabs/silo/issues/${n}`,
+    up: 6,
+    comments: n === 101 ? [{ id: 501, author: 'bob', avatar: '', bot: false, createdAt: '2026-11-15T10:00:00Z', text: 'Great foundation.', up: 2 }] : [],
+  }));
+  api.myVote = vi.fn(async () => ({ on: false, comments: [] }));
+  api.vote = vi.fn(async () => ({ up: 7, n: 101 }));
+  api.comment = vi.fn(async () => ({ comments: 2, id: 502, n: 101 }));
+  api.commentVote = vi.fn(async () => ({ up: 3 }));
+  api.suggest = vi.fn(async (_title, _text, kind) => ({ number: kind === 'technical' ? 302 : 301, kind }));
+  api.logout = vi.fn(async () => ({}));
 });
 
-describe('a part', () => {
-  it('opens from its part: the map folds, the part and its entries show, the address and focus follow', async () => {
-    mockApi();
-    await renderApp();
-    await userEvent.click(part('part-b'));
-    expect(location.hash).toBe('#part-b');
-    expect(document.querySelector('.ws-stage')).toHaveClass('fold');
-    expect(part('part-b')).toHaveAttribute('aria-current', 'true');
-    expect(screen.getByRole('heading', { level: 2, name: 'Part B' })).toHaveFocus();
-    expect(within(document.querySelector('.ws-detail') as HTMLElement).getByText('A part that holds another.')).toBeInTheDocument();
-    expect(screen.getByText('2 not decided')).toBeInTheDocument();
-    expect(rowButton('Create and delete a computer')).toBeInTheDocument();
-    expect(rowButton('Run a command')).toBeInTheDocument();
-    expect(screen.getByText('Part B, open')).toBeInTheDocument();
-  });
-
-  it('switches to another part, goes back with the button, Escape and Back, and returns focus', async () => {
-    mockApi();
-    await renderApp();
-    await userEvent.click(part('part-b'));
-    await userEvent.click(part('part-d'));
-    expect(location.hash).toBe('#part-d');
-    expect(screen.getByRole('heading', { level: 2, name: 'Part D' })).toBeInTheDocument();
-    await userEvent.click(screen.getByRole('button', { name: /Full map/ }));
-    expect(location.hash).toBe('');
-    expect(document.querySelector('.ws-stage')).not.toHaveClass('fold');
-    expect(part('part-d')).toHaveFocus();
-
-    await userEvent.click(part('part-e'));
-    fireEvent.keyDown(document.activeElement as Element, { key: 'Escape' });
-    expect(partTitle()).toBeNull();
-    expect(part('part-e')).toHaveFocus();
-
-    await userEvent.click(part('part-a'));
-    act(() => history.back());
-    await waitFor(() => expect(partTitle()).toBeNull());
-    act(() => history.forward());
-    await waitFor(() => expect(screen.getByRole('heading', { level: 2, name: 'Part A' })).toBeInTheDocument());
-  });
-
-  it('opens from a tile too, and the same tile closes it', async () => {
-    mockApi();
-    await renderApp();
-    await userEvent.click(tile('part-e'));
-    expect(location.hash).toBe('#part-e');
-    expect(tile('part-e')).toHaveAttribute('aria-current', 'true');
-    await userEvent.click(tile('part-e'));
-    expect(location.hash).toBe('');
-  });
-
-  it('shows each entry\'s state by its pip and its votes as a count; the thumb and the comments are in the opened row', async () => {
-    history.replaceState(null, '', '/workshop#part-a');
-    mockApi();
-    await renderApp();
-    expect(within(itemOf('The engine runs on its own')).getByRole('img', { name: 'decided' })).toBeInTheDocument();
-    expect(itemOf('The engine runs on its own').querySelector(':scope > .wa-row > .wa-side')).toHaveTextContent('👍 8');
-    expect(within(itemOf('The engine runs on its own')).queryByRole('link', { name: /votes/ })).toBeNull();
-    act(() => { location.hash = '#part-b/create'; });
-    await waitFor(() => expect(within(itemOf('Create and delete a computer')).getByText('💬 2')).toBeInTheDocument());
-    expect(within(itemOf('Create and delete a computer')).getByRole('link', { name: '12 votes, sign in to vote' })).toHaveTextContent('👍12');
-    expect(itemOf('Run a command').querySelector(':scope > .wa-row > .wa-side')).toHaveTextContent('👍 4');
-  });
+afterEach(() => {
+  Object.assign(api, origApi);
+  memoryConfig.on = true;
+  document.cookie = 'workshop-hint=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/';
+  vi.restoreAllMocks();
 });
 
-describe('an entry', () => {
-  it('opens in place, loads its comments and is linked', async () => {
-    const calls = mockApi({ routes: { 'GET issue': (url) => ok(detail(Number(url.searchParams.get('n')), { comments: [{ id: 1, author: 'mara-k', avatar: '', bot: false, createdAt: '2026-11-14T10:00:00Z', text: 'Keep stop separate from pause.' }] })) } });
-    history.replaceState(null, '', '/workshop#part-b');
-    await renderApp();
-    await userEvent.click(rowButton('Create and delete a computer'));
-    expect(rowButton('Create and delete a computer')).toHaveAttribute('aria-expanded', 'true');
-    expect(screen.getByText('Make a Linux computer.')).toBeInTheDocument();
-    expect(screen.getByText('Not decided.')).toBeInTheDocument();
-    expect(await screen.findByText('Keep stop separate from pause.')).toBeInTheDocument();
-    expect(screen.getByRole('link', { name: 'or comment directly on GitHub' })).toHaveAttribute('href', 'https://github.com/amontlabs/silo/issues/12');
-    expect(calls.some((call) => call.path === 'issue' && call.method === 'GET')).toBe(true);
-    expect(location.hash).toBe('#part-b/create');
-    expect(document.querySelector('video')).toBeNull();
-    expect(screen.getByText('Create and delete a computer, open')).toBeInTheDocument();
+describe('Workshop App', () => {
+  it('renders the planar Map view, switches inspected parts, expands a feature, and supports voting & commenting', async () => {
+    const user = userEvent.setup();
+    render(<App data={REAL_DATA} accountSlot={false} loadNotes={async () => ({ 'engine-program-and-clients': 'Engine notes text.' })} />);
 
-    // A second entry opens beside the first; each row closes only itself.
-    await userEvent.click(rowButton('Run a command'));
-    expect(rowButton('Create and delete a computer')).toHaveAttribute('aria-expanded', 'true');
-    expect(rowButton('Run a command')).toHaveAttribute('aria-expanded', 'true');
-    expect(location.hash).toBe('#part-b/exec');
-    await userEvent.click(rowButton('Create and delete a computer'));
-    expect(rowButton('Create and delete a computer')).toHaveAttribute('aria-expanded', 'false');
-    await waitFor(() => expect(screen.queryByText('Make a Linux computer.')).not.toBeInTheDocument());
-    expect(rowButton('Run a command')).toHaveAttribute('aria-expanded', 'true');
-    expect(location.hash).toBe('#part-b/exec');
-    await userEvent.click(rowButton('Run a command'));
-    expect(location.hash).toBe('#part-b');
+    expect(screen.getByRole('heading', { name: 'Workshop' })).toBeInTheDocument();
+    expect(screen.getByRole('img', { name: /Silo spatial architecture map/i })).toBeInTheDocument();
+
+    // Default inspector shows The engine and its built feature.
+    const inspector = document.querySelector('.ws-inspector') as HTMLElement;
+    expect(within(inspector).getByRole('heading', { name: 'The engine' })).toBeInTheDocument();
+
+    // Click the built feature inside the inspector to open details + comments + notes.
+    await user.click(within(inspector).getByRole('button', { name: /The engine and the programs that follow it/ }));
+    await waitFor(() => expect(screen.getByText('Great foundation.')).toBeInTheDocument());
+
+    // Vote and comment on the feature.
+    const detail = inspector.querySelector('.ws-insp-detail') as HTMLElement;
+    const voteBtn = within(detail).getByRole('button', { name: /^Vote \(/ });
+    await user.click(voteBtn);
+    await waitFor(() => expect(api.vote).toHaveBeenCalledWith({ entry: 'engine-program-and-clients' }, true));
+
+    const input = within(detail).getByPlaceholderText('Add a comment on this feature…');
+    await user.type(input, 'Looks super clean!');
+    await user.click(within(detail).getByRole('button', { name: 'Comment' }));
+    await waitFor(() => expect(api.comment).toHaveBeenCalledWith({ entry: 'engine-program-and-clients' }, 'Looks super clean!'));
+
+    // Click another block on the SVG map (The boundary) to switch the inspector.
+    const boundaryNode = document.querySelector('.ws-map-svg [data-part="boundary"]') as Element;
+    await user.click(boundaryNode);
+    expect(within(document.querySelector('.ws-inspector') as HTMLElement).getByRole('heading', { name: 'The boundary' })).toBeInTheDocument();
   });
 
-  it('says decided, being built and not decided in a few words', async () => {
-    mockApi();
-    history.replaceState(null, '', '/workshop#part-c/shells');
-    await renderApp();
-    expect(await screen.findByText('Being built.')).toBeInTheDocument();
-    expect(within(itemOf('Your shell inside')).getByRole('img', { name: 'being built' })).toBeInTheDocument();
-    expect(itemOf('Your shell inside').querySelector('.ws-pip')).toHaveClass('building');
-    act(() => { location.hash = '#part-a/calls'; });
-    await waitFor(() => expect(screen.getByText('Decided.')).toBeInTheDocument());
-    expect(within(itemOf('Every call defined once')).getByRole('img', { name: 'decided' })).toBeInTheDocument();
-    expect(itemOf('Every call defined once').querySelector('.ws-pip')).toHaveClass('decided');
-    act(() => { location.hash = '#part-a/core-in-zig'; });
-    await waitFor(() => expect(within(itemOf('Which language is the core written in?')).getByText('Decided.')).toBeInTheDocument());
-    expect(within(itemOf('Which language is the core written in?')).getByRole('img', { name: 'decided' })).toBeInTheDocument();
-    expect(screen.getByText('Zig. It is the core piece.')).toBeInTheDocument();
-    act(() => { location.hash = '#part-d/one-way'; });
-    await waitFor(() => expect(screen.getByText('Not decided.')).toBeInTheDocument());
-    expect(within(itemOf('Which way do changes go?')).getByRole('img', { name: 'not decided' })).toHaveClass('undecided');
+  it('switches to Features view with 6 product pillars, drill-down, v0.1 release lens, search, and proposals', async () => {
+    const user = userEvent.setup();
+    render(<App data={REAL_DATA} accountSlot={false} />);
+
+    await user.click(screen.getByRole('tab', { name: 'Features' }));
+
+    // 6 visual pillars in Full product view.
+    expect(document.querySelectorAll('.ws-pillar')).toHaveLength(6);
+    expect(screen.getByText('Isolated computers & agents')).toBeInTheDocument();
+    expect(screen.getByText('Boundary, network & secrets')).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByText('Start a task from Slack')).toBeInTheDocument());
+
+    // Switch to v0.1 lens.
+    await user.click(screen.getByRole('button', { name: /^v0\.1 \(/ }));
+    expect(screen.getByRole('heading', { name: /v0\.1 · First release/ })).toBeInTheDocument();
+
+    // Search across features.
+    await user.type(screen.getByLabelText('Search features'), 'checkpoint');
+    expect(screen.getByRole('heading', { name: /for “checkpoint”/ })).toBeInTheDocument();
   });
 
-  it('shows a verdict written in the file as decided, with nothing to confirm', async () => {
-    mockApi();
-    history.replaceState(null, '', '/workshop#part-a/calls');
-    await renderApp();
-    expect(await screen.findByText('Decided.')).toBeInTheDocument();
-    expect(screen.queryByText(/carried over/)).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: /^Confirm/ })).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: /^Refine/ })).not.toBeInTheDocument();
-  });
-});
+  it('switches to Technical view with 4 stack cards, Guarantees filter with GitHub code links, and Decisions search', async () => {
+    const user = userEvent.setup();
+    render(<App data={REAL_DATA} accountSlot={false} />);
 
-describe('addresses', () => {
-  it('open a part and an entry, and old entry links open the entry where it now lives', async () => {
-    history.replaceState(null, '', '/workshop#entry-exec');
-    mockApi();
-    await renderApp();
-    await waitFor(() => expect(rowButton('Run a command')).toHaveAttribute('aria-expanded', 'true'));
-    expect(location.hash).toBe('#part-b/exec');
-    // A link followed: the browser pushes the address and says so (hashchange; the Navigation API tells a push from a
-    // traverse, which jsdom lacks).
-    act(() => { history.pushState(null, '', '/workshop#entry-reviewer'); dispatchEvent(new HashChangeEvent('hashchange')); });
-    await waitFor(() => expect(rowButton('A hosted reviewer')).toHaveAttribute('aria-expanded', 'true'));
-    expect(location.hash).toBe('#part-e/reviewer');
-    expect(screen.getByRole('heading', { level: 2, name: 'Part E' })).toBeInTheDocument();
-    // A decision of the whole product lives in its own place.
-    act(() => { history.pushState(null, '', '/workshop#entry-one-host'); dispatchEvent(new HashChangeEvent('hashchange')); });
-    await waitFor(() => expect(rowButton('Which host runs Silo first?')).toHaveAttribute('aria-expanded', 'true'));
-    expect(location.hash).toBe('#product/one-host');
-    expect(screen.getByRole('heading', { level: 2, name: 'Product' })).toBeInTheDocument();
+    await user.click(screen.getByRole('tab', { name: 'Technical' }));
+
+    expect(document.querySelectorAll('.ws-stack-card')).toHaveLength(4);
+    expect(screen.getByRole('heading', { name: 'Guarantees' })).toBeInTheDocument();
+    expect(document.querySelectorAll('.ws-code-pill').length).toBeGreaterThan(0);
+
+    // Toggle Guarantees to Not yet.
+    await user.click(screen.getByRole('button', { name: /^Not yet \(/ }));
+    expect(document.querySelectorAll('.ws-lrow.is-unval').length).toBeGreaterThan(0);
+
+    // Switch Decisions to Proposed and verify workshop:technical proposal appears.
+    await user.click(screen.getByRole('button', { name: /^Proposed \(/ }));
+    await waitFor(() => expect(screen.getByText('Export OTel spans from boundary')).toBeInTheDocument());
+
+    // Search across all decisions in plan/.
+    await user.type(screen.getByLabelText('Search all technical decisions'), 'libkrun');
+    expect(screen.getByText('Linux VM engine')).toBeInTheDocument();
   });
 
-  it('open a suggestion once the live state arrives', async () => {
-    history.replaceState(null, '', '/workshop#issue-31');
-    mockApi();
-    await renderApp();
-    await waitFor(() => expect(rowButton('Share a base computer')).toHaveAttribute('aria-expanded', 'true'));
-    expect(location.hash).toBe('#suggested/issue-31');
-    expect(await screen.findByText('Body of 31.')).toBeInTheDocument();
-  });
+  it('submits both a feature proposal and a technical proposal via the + Propose drawer', async () => {
+    const user = userEvent.setup();
+    render(<App data={REAL_DATA} accountSlot={false} />);
+    await waitFor(() => expect(api.me).toHaveBeenCalled());
 
-  it('fall back to the map when they name nothing, or cannot be decoded', async () => {
-    history.replaceState(null, '', '/workshop#entry-nothing');
-    mockApi();
-    const first = await renderApp();
-    await waitFor(() => expect(location.hash).toBe(''));
-    expect(partTitle()).toBeNull();
-    first.unmount();
-    history.replaceState(null, '', '/workshop#entry-%E0%A4%A');
-    await renderApp();
-    expect(screen.getByRole('heading', { level: 1, name: 'Workshop' })).toBeInTheDocument();
-    expect(document.querySelector('.ws-item.open')).toBeNull();
-  });
+    const head = document.querySelector('.ws-head') as HTMLElement;
 
-  it('open what was left out in All, with the dropped entries, and an old left-out row where it lives', async () => {
-    mockApi();
-    history.replaceState(null, '', '/workshop#left');
-    await renderApp(buildData({ features: FEATURES.map((feature) => (feature.id === 'exec' ? { ...feature, verdict: 'drop' as const } : feature)) }));
-    expect(location.search).toBe('?view=all&state=dropped');
-    expect(location.hash).toBe('');
-    await userEvent.click(rowButton('Run a command'));
-    expect(rowButton('Run a command')).toHaveAttribute('aria-expanded', 'true');
-    expect(location.hash).toBe('#part-b/exec');
-    // Followed by hand, the old address is written in its own form; read from the history, it is shown as it is.
-    act(() => { history.pushState(null, '', '/workshop#left/exec'); dispatchEvent(new HashChangeEvent('hashchange')); });
-    await waitFor(() => expect(screen.getByRole('heading', { level: 2, name: 'Part B' })).toBeInTheDocument());
-    expect(location.hash).toBe('#part-b/exec');
-    act(() => { history.replaceState(null, '', '/workshop#left/exec'); dispatchEvent(new PopStateEvent('popstate')); });
-    expect(screen.getByRole('heading', { level: 2, name: 'Part B' })).toBeInTheDocument();
-    expect(location.hash).toBe('#left/exec');
-  });
+    // Submit a Feature proposal.
+    await user.click(within(head).getByRole('button', { name: '+ Propose' }));
+    await user.type(screen.getByPlaceholderText('Name the feature'), 'Linear issue trigger');
+    await user.type(screen.getByPlaceholderText('What should it do, and why?'), 'Start a fork from a Linear ticket.');
+    await user.click(screen.getByRole('button', { name: 'Submit proposal' }));
 
-  it('open the part when its entry no longer exists, and find an entry under another part', async () => {
-    history.replaceState(null, '', '/workshop#part-a/gone-away');
-    mockApi();
-    const first = await renderApp();
-    expect(screen.getByRole('heading', { level: 2, name: 'Part A' })).toBeInTheDocument();
-    expect(location.hash).toBe('#part-a');
-    first.unmount();
-    history.replaceState(null, '', '/workshop#part-d/exec');
-    await renderApp();
-    await waitFor(() => expect(rowButton('Run a command')).toHaveAttribute('aria-expanded', 'true'));
-    expect(location.hash).toBe('#part-b/exec');
-  });
-});
+    await waitFor(() => expect(api.suggest).toHaveBeenCalledWith('Linear issue trigger', 'Start a fork from a Linear ticket.', 'suggestion'));
+    await waitFor(() => expect(screen.getByText('Linear issue trigger')).toBeInTheDocument());
 
-describe('the places of the title row', () => {
-  it('gives what was left out as a filter of All: every dropped entry of the parts, decisions and features', async () => {
-    mockApi();
-    await renderApp();
-    expect(screen.queryByRole('link', { name: /Left out/ })).toBeNull();
-    history.replaceState(null, '', '/workshop?view=all&state=dropped');
-    act(() => { dispatchEvent(new PopStateEvent('popstate')); });
-    await waitFor(() => expect(document.querySelector('.wa-list')).not.toBeNull());
-    expect([...document.querySelectorAll('.wa-list .wa-name > span:first-child')].map((name) => name.textContent)).toEqual(['Part E', 'Which format does an export use?', 'A hosted reviewer', 'An earlier desktop stack']);
-    // The dropped decision no feature rests on stands, unfolded, under its part's row, before its stage's features.
-    expect(within(itemOf('A hosted reviewer')).getByRole('img', { name: 'dropped' })).toBeInTheDocument();
-    expect(itemOf('A hosted reviewer')).toHaveClass('gone');
-    await userEvent.click(rowButton('An earlier desktop stack'));
-    expect(screen.getByText('Dropped.')).toBeInTheDocument();
-  });
+    // Submit a Technical proposal.
+    await user.click(within(head).getByRole('button', { name: '+ Propose' }));
+    await user.click(screen.getByRole('button', { name: /^Technical$/ }));
+    await user.type(screen.getByPlaceholderText(/Technical question/), 'Deterministic clock fuzzing');
+    await user.click(screen.getByRole('button', { name: 'Submit proposal' }));
 
-  it('counts a part\'s features as built, being built, decided, not decided and dropped, in that order, each with its mark', async () => {
-    const states: Record<string, object> = { triggers: { verdict: 'take', built: '2026-11-16' }, linux: { verdict: 'take', started: '2026-11-15' }, release: { verdict: 'take' } };
-    mockApi();
-    history.replaceState(null, '', '/workshop#part-e');
-    await renderApp(buildData({ features: FEATURES.map((feature) => ({ ...feature, ...states[feature.id] })) }));
-    expect(document.querySelector('.ws-detail .ws-tally')?.textContent?.replace(/\u00a0/g, ' ')).toBe('1 built · 1 being built · 1 decided · 4 not decided · 1 dropped');
-    expect(within(itemOf('A Linux server')).getByRole('img', { name: 'being built' })).toBeInTheDocument();
-    expect(within(itemOf('Signed releases')).getByRole('img', { name: 'decided' })).toBeInTheDocument();
-    expect(within(itemOf('Tasks from GitHub events')).getByRole('img', { name: 'built' })).toBeInTheDocument();
-    expect([...tile('part-e').querySelectorAll('.ws-pips i')].map((pip) => pip.className).slice(0, 3)).toEqual(['ws-pip built', 'ws-pip building', 'ws-pip decided']);
-    expect(part('part-e')).toHaveClass('s-building');
-    expect(part('part-e')).toHaveAccessibleName('Part E, being built, 7 features, 2 decisions. A wide bar under the drawing.');
-  });
-
-  it('opens the decisions of the whole product, with their tally', async () => {
-    mockApi();
-    await renderApp();
-    await userEvent.click(screen.getByRole('link', { name: 'Product' }));
-    expect(location.hash).toBe('#product');
-    expect(screen.getByRole('heading', { level: 2, name: 'Product' })).toHaveFocus();
-    expect([...document.querySelectorAll('.ws-detail .wa-name > span:first-child')].map((name) => name.textContent)).toEqual(['How is security built?', 'Which host runs Silo first?', 'Which logs does Silo keep?']);
-    expect(document.querySelector('.ws-detail .ws-tally')).toHaveTextContent('Decisions: 1 decided · 1 not decided · 1 replaced');
-  });
-
-  it('opens the suggestions by votes, with a way to sign in for a visitor', async () => {
-    mockApi();
-    await renderApp();
-    await userEvent.click(screen.getByRole('link', { name: 'Suggest a feature' }));
-    expect(location.hash).toBe('#suggested');
-    const group = screen.getByRole('region', { name: 'Suggested by people' });
-    expect(within(group).getAllByRole('button', { name: /^(Share|Start)/ }).map((b) => b.textContent)).toEqual(['Share a base computer', 'Start a task from Slack']);
-    expect(screen.getByRole('link', { name: 'Sign in to suggest' })).toHaveAttribute('href', '/api/workshop/login?return=%2Fworkshop%23suggested');
-  });
-
-  it('returns to the link that opened Product or the suggestions', async () => {
-    mockApi({ me: owner });
-    await renderApp();
-    for (const [name, title] of [['Product', 'Product'], ['Suggest a feature', 'Suggest a feature']]) {
-      await userEvent.click(screen.getByRole('link', { name }));
-      expect(screen.getByRole('heading', { level: 2, name: title })).toHaveFocus();
-      fireEvent.keyDown(document.activeElement as Element, { key: 'Escape' });
-      await waitFor(() => expect(screen.getByRole('link', { name })).toHaveFocus());
-    }
-  });
-
-  it('returns to the link of the place being closed, not to the one that opened an earlier place', async () => {
-    mockApi({ me: owner });
-    await renderApp();
-    await userEvent.click(screen.getByRole('link', { name: 'Product' }));
-    // The address changed by hand: the suggestions are reached by their address, with no opener of their own.
-    act(() => { location.hash = '#suggested'; });
-    await waitFor(() => expect(screen.getByRole('heading', { level: 2, name: 'Suggest a feature' })).toBeInTheDocument());
-    await userEvent.click(screen.getByRole('button', { name: /← Full map/ }));
-    await waitFor(() => expect(location.hash).toBe(''));
-    await waitFor(() => expect(screen.getByRole('link', { name: 'Suggest a feature' })).toHaveFocus());
-  });
-});
-
-describe('text written on GitHub', () => {
-  it('never becomes HTML', async () => {
-    const hostile = 'Look <img src=x onerror="window.hacked=1"> <script>window.hacked=1</script>\n\n[click](javascript:alert(1)) javascript:alert(1) and `<b>code</b>` and https://example.com/ok.';
-    mockApi({ routes: { 'GET issue': (url) => ok(detail(Number(url.searchParams.get('n')), { body: hostile, comments: [{ id: 1, author: 'eve', avatar: 'javascript:alert(1)', bot: false, createdAt: '2026-11-14T10:00:00Z', text: hostile }] })) } });
-    history.replaceState(null, '', '/workshop#suggested/issue-30');
-    await renderApp();
-    await screen.findAllByText(/onerror/);
-    const more = document.getElementById('issue-30-more') as HTMLElement;
-    expect(more.querySelector('img, script, p b')).toBeNull();
-    expect(more.textContent).toContain('<img src=x onerror="window.hacked=1">');
-    expect(more.textContent).toContain('[click](javascript:alert(1))');
-    const hrefs = [...more.querySelectorAll('a')].map((a) => a.getAttribute('href'));
-    expect(hrefs.filter((href) => href?.startsWith('javascript'))).toEqual([]);
-    expect(hrefs).toContain('https://example.com/ok');
-    expect(more.querySelectorAll('code')[0].textContent).toBe('<b>code</b>');
-    expect((window as unknown as { hacked?: number }).hacked).toBeUndefined();
-  });
-});
-
-describe('when the API is missing or slow', () => {
-  for (const [label, state] of [
-    ['not configured', () => refused(503, 'not configured')],
-    ['GitHub failing', () => refused(502, 'GitHub failed')],
-    ['unreachable', () => { throw new TypeError('offline'); }],
-  ] as [string, Route][]) {
-    it(`shows the whole plan without live parts when ${label}`, async () => {
-      mockApi({ state, me: owner });
-      await renderApp();
-      // On the plain view, on the line under the title.
-      expect(screen.getByText('Votes and comments are offline.').closest('.ws-status')).not.toBeNull();
-      expect(part('part-a')).toHaveClass('s-next');
-      // Who is signed in does not depend on the live state.
-      expect(screen.getByText('polarzero')).toBeInTheDocument();
-      expect(screen.queryByText(/^Decisions/)).not.toBeInTheDocument();
-      expect(screen.getByRole('link', { name: 'Suggest a feature' })).toBeInTheDocument();
-      await userEvent.click(part('part-b'));
-      expect(document.querySelector('.ws-vote')).toBeNull();
-      await userEvent.click(rowButton('Create and delete a computer'));
-      expect(screen.getByText('Not decided.')).toBeInTheDocument();
-      expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
-    });
-  }
-
-  it('shows the plan from the file while the state is still loading', async () => {
-    let release: (value: { status: number; body: unknown }) => void = () => {};
-    mockApi({ state: () => new Promise((resolve) => { release = resolve; }) });
-    history.replaceState(null, '', '/workshop#part-b');
-    render(<App data={buildData()} />);
-    expect(part('part-a')).toHaveClass('s-next');
-    expect(rowButton('Create and delete a computer')).toBeInTheDocument();
-    expect(screen.queryByText('Live comments are unavailable.')).not.toBeInTheDocument();
-    expect(document.querySelector('.ws-vote')).toBeNull();
-    expect(itemOf('Create and delete a computer').querySelector('.wa-side .wa-ph-side')).not.toBeNull();
-    await act(async () => release(ok(liveState())));
-    await waitFor(() => expect(itemOf('Create and delete a computer').querySelector('.wa-side')).toHaveTextContent('👍 12'));
+    await waitFor(() => expect(api.suggest).toHaveBeenCalledWith('Deterministic clock fuzzing', '', 'technical'));
+    await waitFor(() => expect(screen.getByText('Deterministic clock fuzzing')).toBeInTheDocument());
   });
 });

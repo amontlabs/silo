@@ -1,20 +1,12 @@
-// The Workshop's model: the plan built into the page, merged with the live state from GitHub. An entry's status
-// comes from its file alone, through the plan's model (tools/plan/model); this adds the rows, the parts' counts
-// and states, and the words the page uses for them.
+// The Workshop's model: the plan built into the page, merged with live GitHub state.
+// Every feature, decision, guarantee, and count comes straight from plan/ via tools/plan/model.
 import { entryStatus as modelStatus } from '../../../tools/plan/model/index.js';
 import type { Verdict } from '../../../tools/plan/model/status.js';
-import type { PageLayout } from './map';
 
 export type { Verdict };
 
-/**
- * A row's status, in the page's words: not decided, decided, being built, built. A taken feature is decided until its
- * build starts; a taken decision is decided, or replaced once a later decision has taken its place: a replaced
- * decision is no longer in force.
- */
 export type Status = 'built' | 'building' | 'decided' | 'undecided' | 'dropped' | 'replaced';
 
-/** A decision or a feature, as the page holds it. */
 export interface Entry {
   id: string;
   kind: 'decision' | 'feature';
@@ -29,127 +21,31 @@ export interface Entry {
   what: string | null;
   needs: string[];
   verdict: Verdict | null;
-  /** Who wrote the verdict when it was the agents (`"by": "agents"`); null for the owner, and for no verdict. */
   by: 'agents' | null;
-  /** A decision's `replaces`: the ids of the decisions it takes the place of. */
   replaces: string[];
-  /** A decision's `replaced_by`: the id of the decision that replaced it, written by `plan take`. */
   replacedBy: string | null;
-  /** The day its build started, `YYYY-MM-DD`. */
   started: string | null;
-  /** The day it was built, `YYYY-MM-DD`. */
   built: string | null;
-  /** Whether it has notes; their text is a chunk of its own (`virtual:workshop-notes`), loaded on demand. */
   notes: boolean;
-  /** Set on an entry with no verdict whose notes hold nothing but their choice, which it shows in place. */
-  choiceOnly?: true;
-  /** Whether it has anything to show from `Facts` (the chunk `virtual:workshop-facts`), given its verdict. */
-  more: boolean;
-  /** What a closed History line says: its newest change and how many it has; null with no change. The changes themselves are `Histories`. */
-  history: HistorySummary | null;
 }
 
-/** What the history of an entry names (tools/plan/history `WHAT`), never the name of a key of its file. */
-export type ChangeName = 'added' | 'moved' | 'text' | 'sets' | 'needs' | 'keeps' | 'surfaces' | 'suggest' | 'notes' | 'taken' | 'dropped' | 'cleared' | 'replaced' | 'started' | 'built';
-
-/** A title and a body, as an entry's text before or after a change; a part is null when the entry has none. */
-export interface ChangeText {
-  title: string | null;
-  body: string | null;
-}
-
-/** One change of an entry, as a commit made it. */
-export interface Change {
-  /** The full hash. */
-  commit: string;
-  /** The committer date, `2026-11-20T12:00:00Z`. */
-  date: string;
-  what: ChangeName[];
-  /** With `text`: the title and body before and after. */
-  text?: { before: ChangeText; after: ChangeText };
-  /** With `replaced`: the id of the decision that replaced it. */
-  by?: string;
-  /** With `taken` or `dropped`: the agents wrote the verdict, not the owner. */
-  agents?: true;
-}
-
-/** The newest change of an entry and the number of its changes: all a closed History line needs. */
-export interface HistorySummary {
-  date: string;
-  what: ChangeName[];
-  /** Whether the newest change is a verdict the agents wrote. */
-  agents?: true;
-  count: number;
-}
-
-/** The changes of every entry that has some, newest first, by entry id: a chunk of its own (`virtual:workshop-history`), loaded when a History is first opened. */
-export type Histories = Record<string, Change[]>;
-
-export type StatementKind = 'word' | 'principle' | 'property';
-
-/** A statement of the plan's lists: a word, a principle or a property. */
-export interface Statement {
+export interface Guarantee {
   id: string;
-  kind: StatementKind;
-  /** A word's own spelling; null for the others. */
-  word: string | null;
-  /** A word's `means`, a principle's or a property's `says`. */
-  text: string;
-  /** A principle's question; null for the others. */
-  asks: string | null;
+  part: string | null;
+  says: string;
+  kind: 'safety' | 'liveness' | 'measured';
+  check: string[];
+  at: string[];
+  from: string | null;
 }
 
-/** One option of a choice. */
-export interface ChoiceOption {
-  name: string;
-  /** What it means; empty when the option says only what it costs. */
-  what: string;
-  cost?: string;
-  recommended?: true;
+export interface Principle {
+  id: string;
+  says: string;
+  asks: string;
+  knownAs: string | null;
+  why: string | null;
 }
-
-/** A choice as the opened row draws it. */
-export interface ChoiceTable {
-  /** Paragraphs, with a blank line between. */
-  case: string;
-  options: ChoiceOption[];
-  why: string;
-  /** The paragraphs after the recommendation's, which go on with the reason: Markdown, with a blank line between. */
-  whyMore?: string;
-}
-
-/** The section "The choice" of an entry's notes (choice.ts): a table, or Markdown when it has another shape. */
-export type Choice = ChoiceTable | { text: string };
-
-/** What an entry's files hold beyond what the rows need to be drawn. */
-export interface EntryFacts {
-  /** The choice of an entry with no verdict. */
-  choice?: Choice;
-  suggest?: { verdict: Verdict; why: string };
-  /** What a yes would write into the lists, as statements. */
-  sets?: Statement[];
-  removes?: string[];
-  adds?: string[];
-  keeps?: string[];
-  surfaces?: { app?: string; cli?: string };
-}
-
-/** The statements in force and what each entry says of them: a chunk of its own (`virtual:workshop-facts`), loaded when a row is first opened. */
-export interface Facts {
-  entries: Record<string, EntryFacts>;
-  /** Every statement in force, by id. */
-  statements: Record<string, Statement>;
-}
-
-/** The notes of an entry with no verdict cut around their choice; put back together, they are the notes. */
-export interface SplitNotes {
-  before: string;
-  choice: string;
-  after: string;
-}
-
-/** The notes of the entries that have some, Markdown, by entry id. */
-export type Notes = Record<string, string | SplitNotes>;
 
 export interface Stage {
   id: string;
@@ -161,51 +57,24 @@ export interface Part {
   id: string;
   title: string;
   line: string;
-  /** The parts it depends on, in the order of the map: one of its entries names an entry of each in `needs`, and that part starts before this one in the plan's order. */
-  dependsOn: string[];
 }
+
+export type Notes = Record<string, string>;
 
 export interface BuildData {
   parts: Part[];
   stages: Stage[];
-  /** Every decision and feature, in the order of order.json. */
   entries: Entry[];
-  /** Where the parts sit on the map: Silo's own (map.ts), or the example the tests draw. Without places, no map. */
-  map: PageLayout;
-  /** Set when the build could not read the whole history of the repository: every History ends with a line that says so. */
-  shallow: boolean;
-  /** The films of films/, in the order films/README.md gives. */
-  films: Film[];
-  /**
-   * The commit the plan was read from, which the owner's verdict names (`POST verdict`); null when the page shows text
-   * no commit holds (another plan's folder, changes under plan/ not committed), and then the page offers no verdict.
-   */
-  builtFrom: string | null;
+  properties: Guarantee[];
+  principles: Principle[];
+  /** True when the plan holds all 13 parts of the Silo architecture map. */
+  hasMap: boolean;
 }
 
-/** A film of films/: what its film.json says, and whether the site plays it. */
-export interface Film {
-  id: string;
-  title: string;
-  line: string;
-  /** The ids of the entries it shows. */
-  shows: string[];
-  /** The ids of the entries it shows that changed in what they say, or were dropped or replaced, after the film last changed. */
-  behind: string[];
-  /** Whether the build wrote its page, at /films/<id>/. */
-  playable: boolean;
-}
-
-/** A film with what the page works out of it. */
-export interface FilmItem extends Film {
-  /** The parts of the entries it shows, in the order of the parts. */
-  parts: string[];
-  /** The keys of the rows of the entries it shows, in the plan's order; an id the plan no longer holds is left out. */
-  rows: string[];
-}
+export type ProposalKind = 'suggestion' | 'technical';
 
 export interface LiveIssue {
-  kind: 'entry' | 'suggestion';
+  kind: 'entry' | ProposalKind;
   entry: string | null;
   title: string;
   state: 'open' | 'closed';
@@ -222,130 +91,223 @@ export interface LiveState {
   repo: string;
   fetchedAt: string;
   issues: Record<string, LiveIssue>;
-  /** The issue number of each entry's thread, by entry id; an entry with no comment or vote yet has none. */
   threads?: Record<string, number>;
-  /** Set when the snapshot is older than the server's freshness bound, or a cache served it stale. */
   old?: boolean;
 }
 
-export type RowKind = 'entry' | 'suggestion';
+export type RowKind = 'entry' | ProposalKind;
 
 export interface Row {
   key: string;
+  id: string;
   kind: RowKind;
-  /** For an entry: a decision or a feature. */
   of: Entry['kind'] | null;
   name: string;
   what: string | null;
+  /** Curated short headline for technical decisions, or null. */
+  headline: string | null;
+  /** Curated short one-line summary for technical decisions, or null. */
+  summary: string | null;
   issue: number | null;
   status: Status;
   stage: string | null;
+  /** Release label shown to visitors (e.g. 'v0.1') when targeted for the first release. */
+  release: string | null;
   part: string | null;
-  /** Place in order.json, for entries. */
   n: number | null;
-  /** Whether the entry has notes. */
   notes: boolean;
-  /** Whether they hold nothing but a choice, which the row shows in place while it has no verdict. */
-  choiceOnly: boolean;
-  /** Whether the entry has something to show from `Facts`. */
-  more: boolean;
-  /** The ids of the films that show this entry, in the films' order. */
-  films: string[];
-  /** Whether a film that shows it is behind on it. */
-  filmBehind: boolean;
-  /** The entry's closed History line; null when it has no change. */
-  history: HistorySummary | null;
-  /** The entry's verdict; null for no verdict, and for anything that is not an entry. */
   verdict: Verdict | null;
-  /** Who wrote the verdict when it was the agents; null for the owner, and for anything that is not an entry. */
   by: 'agents' | null;
-  /** The keys of the rows of the entries it needs. */
-  needs: string[];
-  /** The day the file says its build started. */
   started: string | null;
-  /** The day the file says it was built. */
   built: string | null;
   author: string | null;
   up: number | null;
   comments: number | null;
-  /** The keys of the rows of the decisions this one replaces, or would replace while it has no verdict. */
   replaces: string[];
-  /** The key of the row of the decision that replaced this one. */
   replacedBy: string | null;
   date: string | null;
   closedAt: string | null;
-  /** Whether the thread of this entry is closed on GitHub. */
   closed: boolean;
 }
 
-/** A part's features by status. */
-export interface Counts {
+export interface PillarDef {
+  id: string;
+  title: string;
+  desc: string;
+  parts: string[];
+  highlights: string[];
+}
+
+export interface PillarGroup extends PillarDef {
+  features: Row[];
   built: number;
   building: number;
-  decided: number;
-  undecided: number;
-  dropped: number;
+  v01: number;
+  total: number;
 }
 
-/** A part's decisions: taken, open or answered, replaced, dropped. */
-export interface DecisionCounts {
-  decided: number;
-  undecided: number;
-  replaced: number;
-  dropped: number;
-}
-
-/**
- * building: a feature being built; built: something built and nothing decided left; next: holds the first decided
- * feature in order, neither being built nor built (one part at most); decided; open: no feature decided.
- */
-export type PartState = 'building' | 'built' | 'next' | 'decided' | 'open';
-
-export interface PartGroup {
+export interface PartSummary {
   part: Part;
-  /** Position in plan/parts.json, from 1. */
-  number: number;
-  /** Its decisions and features in the order of order.json, dropped ones included. */
-  rows: Row[];
-  /** Its features' counts: a part's state, counts and status line come from its features only. */
-  counts: Counts;
-  decisions: DecisionCounts;
-  state: PartState;
-  /** Holds an entry of the first STARTER_STAGES stages, so it sits in the first band of the sheet. */
-  first: boolean;
+  features: Row[];
+  decisions: Row[];
+  built: number;
+  building: number;
+  v01: number;
+  total: number;
+  guarantees: number;
+  validatedGuarantees: number;
+}
+
+export interface ArchCard {
+  eyebrow: string;
+  title: string;
+  body: string;
 }
 
 export interface Plan {
-  parts: PartGroup[];
-  /** The decisions of the whole product (plan/decisions/), in order. */
-  product: Row[];
-  /** Suggestions by votes; dropped ones last. */
-  suggestions: Row[];
-  /** The films, in the order films/README.md gives. */
-  films: FilmItem[];
-  /** Whether the history is cut short (BuildData.shallow). */
-  shallow: boolean;
+  parts: PartSummary[];
+  partById: ReadonlyMap<string, PartSummary>;
+  features: Row[];
+  decisions: Row[];
+  /** Active features (not dropped). */
+  activeFeatures: Row[];
+  /** Features already built. */
+  builtFeatures: Row[];
+  /** Features targeted for v0.1 (stage === 'mvp', not dropped). */
+  v01Features: Row[];
+  /** Six visual capability pillars for the full product vision. */
+  pillars: PillarGroup[];
+  /** Community feature proposals (workshop:suggestion). */
+  featureProposals: Row[];
+  /** Community technical proposals (workshop:technical). */
+  technicalProposals: Row[];
+  /** Guarantees (plan properties), validated first. */
+  guarantees: Guarantee[];
+  validatedCount: number;
+  principles: Principle[];
+  hasMap: boolean;
 }
 
-/** How many stages make the first band of the sheet. */
-export const STARTER_STAGES = 5;
+export const FIRST_RELEASE = 'v0.1';
 
-/** A list's features and its decisions, each in the order the list had. A list shows them in that order: features first. */
-export function splitRows(rows: Row[]): { features: Row[]; decisions: Row[] } {
-  return { features: rows.filter((row) => row.of === 'feature'), decisions: rows.filter((row) => row.of === 'decision') };
+export const ARCH_CARDS: readonly ArchCard[] = [
+  {
+    eyebrow: 'Engine',
+    title: 'Zig core + per-VM helpers',
+    body: 'Pure deterministic state machine with injected I/O. One helper per VM holds the boundary and outlives restarts.',
+  },
+  {
+    eyebrow: 'Isolation',
+    title: 'Hostile VMs, outside boundary',
+    body: 'Zero approval prompts inside the VM. Network limits, TLS inspection, and wire-only secret swaps happen strictly outside.',
+  },
+  {
+    eyebrow: 'Policy model',
+    title: 'Facts → Rules · Guesses → Precautions',
+    body: 'Only exact outside facts (or you) can grant or destroy. Reports and classifier opinions trigger protective actions only.',
+  },
+  {
+    eyebrow: 'Verification',
+    title: 'TLA+ + deterministic fault simulation',
+    body: 'Throwaway TLC models before concurrent code; Zig core/disk simulator, OOM injection, fuzzing, and hostile tests.',
+  },
+];
+
+export const PILLAR_DEFS: readonly PillarDef[] = [
+  {
+    id: 'compute',
+    title: 'Isolated computers & agents',
+    desc: 'Unmodified agents running at full speed in macOS & Linux VMs, with real desktops and plain-text recipes.',
+    parts: ['computers', 'agent-programs', 'recipes'],
+    highlights: ['computers-linux-main-on-a-mac', 'agent-programs-reach-every-computer', 'computers-main-on-a-mac', 'made-from-a-recipe'],
+  },
+  {
+    id: 'edge',
+    title: 'Boundary, network & secrets',
+    desc: 'Network limits, wire-only secret swaps, held asks, and full LLM call visibility enforced strictly outside.',
+    parts: ['boundary', 'traffic'],
+    highlights: ['secrets-held-outside', 'open-limited-or-closed', 'model-traffic-read', 'held-requests-and-asks'],
+  },
+  {
+    id: 'memory',
+    title: 'Outside record & rewind',
+    desc: 'Outside record of model calls and disk diffs, plus automatic CoW checkpoints and instant forks.',
+    parts: ['record', 'going-back'],
+    highlights: ['record-of-a-computer', 'checkpoints-taken-on-their-own', 'forking-a-computer', 'a-path-from-a-checkpoint'],
+  },
+  {
+    id: 'policy',
+    title: 'Rules, classifiers & extensions',
+    desc: 'Deterministic hard rules on facts, protective precautions on guesses, and isolated VM extensions.',
+    parts: ['rules', 'opinions', 'extensions'],
+    highlights: ['allow-hold-or-deny', 'spend-per-conversation', 'said-compared-with-done', 'transaction-guard'],
+  },
+  {
+    id: 'surfaces',
+    title: 'App, CLI & receipts',
+    desc: 'Native Swift Mac app, scriptable silo CLI, and shareable verified receipts for every run and PR.',
+    parts: ['views'],
+    highlights: ['mac-app', 'silo-command', 'receipts-of-work', 'receipts-on-pull-requests'],
+  },
+  {
+    id: 'core',
+    title: 'Engine & verification',
+    desc: 'Deterministic Zig engine, crash-resilient per-VM helpers, fault simulators, and hostile verification.',
+    parts: ['engine', 'checking'],
+    highlights: ['engine-program-and-clients', 'engine-outlived-by-computers', 'simulated-core-histories', 'hostile-tests-on-the-real-thing'],
+  },
+];
+
+/** Curated statement headlines + scannable summaries for key architectural decisions. */
+export const DECISION_META: Readonly<Record<string, { head: string; sum: string; featured?: 'open' | 'decided' }>> = {
+  'linux-vm-engine': { head: 'Linux VM engine', sum: 'libkrun with Silo patches on Mac & Linux', featured: 'open' },
+  'ending-the-encrypted-connection': { head: 'Model traffic inspection', sum: 'Selective TLS termination at the boundary', featured: 'open' },
+  'secret-and-prompt-cache': { head: 'Secret wire swap & prompt cache', sum: 'Byte-preserving substitution keeps provider caches warm', featured: 'open' },
+  'network-stack': { head: 'Boundary network stack', sum: 'One Silo-owned stack across Linux and macOS VMs', featured: 'open' },
+  'which-process-holds-the-boundary': { head: 'Per-VM helper boundary', sum: 'Helper holds VM + boundary so rules survive engine restarts', featured: 'open' },
+  'fork-shares-disk-blocks': { head: 'Copy-on-write fork storage', sum: 'Forks share parent disk blocks via APFS CoW', featured: 'open' },
+  'processes-from-inside-linux': { head: 'In-kernel Linux observer', sum: 'Small observer built into Silo’s Linux kernel for process reports', featured: 'open' },
+  'matching-reports-to-facts': { head: 'Exact-key report matching', sum: 'Match inside reports to outside facts by exact keys, never timestamps', featured: 'open' },
+  'guarantees-outside-the-computer': { head: 'Outside guarantee boundary', sum: 'Every safety and liveness property enforced outside the VM', featured: 'open' },
+  'computer-reached-over-ssh': { head: 'Named SSH computer access', sum: 'Reach every VM over SSH from any terminal, editor, or agent app', featured: 'open' },
+  'network-modes': { head: 'Open, limited, or closed network', sum: 'Three modes per computer; Mac, LAN, VPN, and metadata always blocked', featured: 'open' },
+  'secret-placeholder': { head: 'Placeholder wire swap', sum: 'VM sees only placeholders; boundary swaps real values mid-flight', featured: 'open' },
+  'checkpoint-per-system': { head: 'Outside copy-on-write checkpoints', sum: 'Snapshots taken from outside the VM without trusting the guest', featured: 'open' },
+  'mac-app-design': { head: 'Mac app design', sum: 'Native Swift views-only client following engine events', featured: 'open' },
+  'what-a-receipt-is': { head: 'Verified work receipts', sum: 'Outside account of model calls, file diffs, and hosts for a run or fork', featured: 'open' },
+  'record-path-and-core': { head: 'Dedicated record path', sum: 'Facts flow to storage on their own path without stalling the core', featured: 'open' },
+
+  'engine-language': { head: 'Zig engine core', sum: 'Deterministic memory, compile-time exhaustiveness, C ABI', featured: 'decided' },
+  'engine-shape': { head: 'Pure core + effect drivers', sum: 'Core decides transitions and touches zero I/O', featured: 'decided' },
+  'protocol-model-before-code': { head: 'Throwaway TLA+ before code', sum: 'TLC check on concurrent protocols; permanent checks in Zig', featured: 'decided' },
+  'file-changes-from-outside': { head: 'Outside file diffs', sum: 'Compare virtual disks between checkpoints from outside', featured: 'decided' },
+  'record-queried-with-ordinary-tools': { head: 'JSON-lines record export', sum: 'Read-only JSONL stream via silo for grep, jq, and SIEMs', featured: 'decided' },
+  'security-framing': { head: 'Hostile-agent threat model', sum: 'Assume prompt injection inside; zero prompts, hard outside limits', featured: 'decided' },
+  'law-of-triggers': { head: 'Less sure, less power', sum: 'Opinions and inside reports trigger protective precautions only', featured: 'decided' },
+  'extension-manifest': { head: 'Isolated extension VMs', sum: 'Every extension runs in its own VM from a manifest', featured: 'decided' },
+  'core-simulator': { head: 'Deterministic core simulator', sum: 'Single-process simulation under injected crashes, drops, and OOM', featured: 'decided' },
+  'device-not-shared': { head: 'Zero host sharing', sum: 'Nothing from your Mac is mounted or shared into a computer', featured: 'decided' },
+  'main-and-its-agents': { head: 'One main computer + forks', sum: 'Long-lived main VM for daily work; copy-on-write forks for tasks', featured: 'decided' },
+  'engine-design': { head: 'Single deterministic engine', sum: 'App, CLI, and helpers share one authenticated event protocol', featured: 'decided' },
+};
+
+/** Short, crisp headline for any decision, even uncurated ones found via search. */
+export function decisionHeadline(id: string, asks: string): string {
+  const curated = DECISION_META[id];
+  if (curated) return curated.head;
+  const words = id.replace(/-/g, ' ');
+  if (words.length <= 44) return words.charAt(0).toUpperCase() + words.slice(1);
+  return asks;
 }
 
-/**
- * A row's state word with who decided it: "decided by agents" and "dropped by agents" for a verdict the agents wrote,
- * the word as it is for anything else.
- */
-export function byWho(row: Row, word: string): string {
-  return row.by === 'agents' && (row.status === 'decided' || row.status === 'dropped') ? `${word} by agents` : word;
-}
-
-/** Whether a row stands as decided: a replaced decision does not, whatever it once was. */
-export function isDecided(row: Row): boolean {
-  return row.status !== 'undecided' && row.status !== 'replaced';
+/** First concise clause of a decision's answer for one-line scanning. */
+export function decisionSummary(id: string, answer: string | null): string {
+  const curated = DECISION_META[id];
+  if (curated) return curated.sum;
+  if (!answer) return 'Open question awaiting input';
+  const clean = answer.replace(/\s+/g, ' ').trim();
+  const sentence = clean.match(/^[^.!?]+[.!?]/)?.[0] ?? clean;
+  return sentence.length > 96 ? `${sentence.slice(0, 93).replace(/\s+\S*$/, '')}…` : sentence.replace(/\.$/, '');
 }
 
 type ModelEntry = Parameters<typeof modelStatus>[0];
@@ -357,13 +319,11 @@ function modelEntry(entry: Entry): ModelEntry {
     ...(entry.kind === 'decision' && entry.what !== null ? { answer: entry.what } : {}),
     ...(entry.started ? { started: entry.started } : {}),
     ...(entry.built ? { built: entry.built } : {}),
-    // The model reads a replaced decision from this key alone.
     ...(entry.kind === 'decision' && entry.replacedBy !== null ? { replaced_by: entry.replacedBy } : {}),
     needs: entry.needs,
   };
 }
 
-/** The page's status of every entry, by id: the model's, from the files alone, in the page's words. */
 export function entryStatuses(entries: Entry[]): Map<string, Status> {
   const models: Record<string, ModelEntry> = Object.fromEntries(entries.map((entry) => [entry.id, modelEntry(entry)]));
   return new Map(entries.map((entry) => {
@@ -378,120 +338,42 @@ export function entryStatuses(entries: Entry[]): Map<string, Status> {
   }));
 }
 
-/** A suggestion, by its issue alone: closed as not planned is dropped, closed as completed is built, open is not decided. */
-function suggestionStatus(live: LiveIssue): Status {
+function proposalStatus(live: LiveIssue): Status {
   if (live.state === 'closed' && live.reason === 'completed') return 'built';
   if (live.state === 'closed' && live.reason === 'not_planned') return 'dropped';
   return 'undecided';
 }
 
-function baseRow(key: string, kind: RowKind, name: string): Row {
-  return {
-    key, kind, of: null, name, what: null, issue: null, status: 'undecided', stage: null, part: null, n: null, notes: false, choiceOnly: false, more: false, films: [], filmBehind: false, history: null, verdict: null, by: null, needs: [], started: null, built: null,
-    author: null, up: null, comments: null, replaces: [], replacedBy: null, date: null, closedAt: null, closed: false,
-  };
+export function featurePip(row: Row): 'built' | 'building' | 'next' | 'plan' {
+  if (row.status === 'built') return 'built';
+  if (row.status === 'building') return 'building';
+  if (row.release !== null) return 'next';
+  return 'plan';
 }
 
-/** @param rows the features of a part */
-export function countRows(rows: { status: Status }[]): Counts {
-  const counts: Counts = { built: 0, building: 0, decided: 0, undecided: 0, dropped: 0 };
-  for (const row of rows) if (row.status !== 'replaced') counts[row.status] += 1;
-  return counts;
+export function featureBadge(row: Row): string {
+  if (row.status === 'built') return 'Built';
+  if (row.status === 'building') return 'Building';
+  if (row.release) return row.release;
+  return 'Planned';
 }
 
-/** @param rows the decisions of a part */
-export function countDecisions(rows: { status: Status }[]): DecisionCounts {
-  const counts: DecisionCounts = { decided: 0, undecided: 0, replaced: 0, dropped: 0 };
-  for (const row of rows) {
-    if (row.status === 'dropped') counts.dropped += 1;
-    else if (row.status === 'replaced') counts.replaced += 1;
-    else if (row.status === 'undecided') counts.undecided += 1;
-    else counts.decided += 1;
-  }
-  return counts;
+/** Formats property check methods for compact pills. */
+export function formatCheckMethod(checks: readonly string[]): string {
+  if (!checks.length) return 'check';
+  return checks.map((c) => {
+    if (c === 'bounded exhaustive test') return 'exhaustive';
+    return c;
+  }).join(' + ');
 }
 
-/** Each part's state, from its features: being built, built, next (at most one), decided, open. */
-export function partStates(groups: { rows: Row[]; counts: Counts }[]): PartState[] {
-  const states: PartState[] = groups.map(({ counts }) => (counts.building ? 'building' : counts.built && !counts.decided ? 'built' : counts.decided ? 'decided' : 'open'));
-  let next = -1;
-  let lowest = Infinity;
-  groups.forEach(({ rows }, index) => {
-    for (const row of rows) {
-      if (row.of === 'feature' && row.status === 'decided' && row.n !== null && row.n < lowest) {
-        lowest = row.n;
-        next = index;
-      }
-    }
-  });
-  // A part both next and being built reads being built.
-  if (next !== -1 && states[next] !== 'building') states[next] = 'next';
-  return states;
-}
-
-/**
- * Where the build is, in one line: while no feature is decided, how many are proposed; then the part being built, or
- * else the part that holds the first decided feature.
- */
-export function statusLine(groups: { part: Part; state: PartState; counts: Counts }[]): string {
-  if (groups.every((group) => !group.counts.decided && !group.counts.building && !group.counts.built)) {
-    const proposed = groups.reduce((sum, group) => sum + group.counts.undecided, 0);
-    return `${proposed} ${proposed === 1 ? 'feature' : 'features'} proposed, none decided yet.`;
-  }
-  const building = groups.find((group) => group.state === 'building');
-  if (building) return `${building.part.title} is being built.`;
-  const next = groups.find((group) => group.state === 'next');
-  if (!next) return '';
-  if (groups.some((group) => group.counts.built > 0)) return `${next.part.title} is next.`;
-  return `Starting with ${next.part.title}.`;
-}
-
-/** The few words on a part's tile or place on the map. */
-export function stateWords(group: { state: PartState; counts: Counts }): string {
-  const { built, decided } = group.counts;
-  switch (group.state) {
-    case 'building': return 'being built';
-    case 'built': return 'built';
-    case 'next': return 'next';
-    case 'decided': return built ? `${built}/${built + decided} built` : `${decided} decided`;
-    default: return '';
-  }
-}
-
-/**
- * The build's data with the owner's verdicts written since (writes.ts `keptVerdicts`) laid over it, as the page shows
- * them until a new build carries them: the verdict, the owner's (no `by`); a drop ends a build (`started`); a taken
- * decision replaces the decisions it names in `replaces`.
- */
-export function withVerdicts(data: BuildData, verdicts: ReadonlyMap<string, Verdict>): BuildData {
-  if (!verdicts.size) return data;
-  const replacedBy = new Map<string, string>();
-  for (const entry of data.entries) {
-    if (verdicts.get(entry.id) === 'take' && entry.kind === 'decision') for (const id of entry.replaces) replacedBy.set(id, entry.id);
-  }
-  return {
-    ...data,
-    entries: data.entries.map((entry) => {
-      const verdict = verdicts.get(entry.id);
-      const replaced = replacedBy.get(entry.id);
-      if (!verdict && !replaced) return entry;
-      return {
-        ...entry,
-        ...(verdict ? { verdict, by: null, ...(verdict === 'drop' ? { started: null } : {}) } : {}),
-        ...(replaced ? { replacedBy: replaced } : {}),
-      };
-    }),
-  };
-}
-
-/** @param closedKeys the rows whose thread the server refused a write on as closed, before the state says so */
 export function buildPlan(data: BuildData, live: LiveState | null, closedKeys: ReadonlySet<string> = new Set()): Plan {
   const issues = live?.issues ?? {};
-  // An entry's thread is the issue the server names for it; the page matches none by itself.
   const threads = live?.threads ?? {};
   const threadNumbers = new Set(Object.values(threads));
-  // An entry with no thread yet shows no vote and no comment, once a state is shown.
-  const counts = (row: Row) => {
+  const statuses = entryStatuses(data.entries);
+
+  const attachLive = (row: Row) => {
     const issue = row.issue === null ? undefined : issues[row.issue];
     if (issue) {
       row.up = issue.up;
@@ -504,109 +386,222 @@ export function buildPlan(data: BuildData, live: LiveState | null, closedKeys: R
     }
   };
 
-  const statuses = entryStatuses(data.entries);
-  const entries = new Map<string, Row>();
+  const entryRows: Row[] = [];
   for (const entry of data.entries) {
-    const row = baseRow(`entry-${entry.id}`, 'entry', entry.name);
-    row.of = entry.kind;
-    row.what = entry.what;
-    row.stage = entry.stage;
-    row.part = entry.part;
-    row.n = entry.position;
-    row.notes = entry.notes;
-    row.choiceOnly = entry.choiceOnly === true;
-    row.more = entry.more;
-    row.history = entry.history;
-    row.verdict = entry.verdict;
-    row.by = entry.by;
-    row.needs = entry.needs.map((id) => `entry-${id}`);
-    row.started = entry.started;
-    row.built = entry.built;
-    // A dropped decision replaces nothing, so it names nothing.
-    row.replaces = entry.kind === 'decision' && statuses.get(entry.id) !== 'dropped' ? entry.replaces.map((id) => `entry-${id}`) : [];
-    row.replacedBy = entry.replacedBy === null ? null : `entry-${entry.replacedBy}`;
-    row.issue = Number.isSafeInteger(threads[entry.id]) ? threads[entry.id] : null;
-    row.status = statuses.get(entry.id) as Status;
-    counts(row);
-    entries.set(entry.id, row);
+    const status = statuses.get(entry.id) as Status;
+    const isDecision = entry.kind === 'decision';
+    const row: Row = {
+      key: `entry-${entry.id}`,
+      id: entry.id,
+      kind: 'entry',
+      of: entry.kind,
+      name: entry.name,
+      what: entry.what,
+      headline: isDecision ? decisionHeadline(entry.id, entry.name) : null,
+      summary: isDecision ? decisionSummary(entry.id, entry.what) : null,
+      issue: Number.isSafeInteger(threads[entry.id]) ? threads[entry.id] : null,
+      status,
+      stage: entry.stage,
+      release: entry.kind === 'feature' && entry.stage === 'mvp' && status !== 'dropped' ? FIRST_RELEASE : null,
+      part: entry.part,
+      n: entry.position,
+      notes: entry.notes,
+      verdict: entry.verdict,
+      by: entry.by,
+      started: entry.started,
+      built: entry.built,
+      author: null,
+      up: null,
+      comments: null,
+      replaces: isDecision && status !== 'dropped' ? entry.replaces : [],
+      replacedBy: entry.replacedBy,
+      date: null,
+      closedAt: null,
+      closed: false,
+    };
+    attachLive(row);
+    entryRows.push(row);
   }
-  const rows = [...entries.values()];
 
-  const starter = new Set(data.stages.slice(0, STARTER_STAGES).map((stage) => stage.id));
-  const groups: PartGroup[] = data.parts.map((part, index) => {
-    const own = rows.filter((row) => row.part === part.id);
+  const features = entryRows.filter((row) => row.of === 'feature');
+  const decisions = entryRows.filter((row) => row.of === 'decision');
+  const activeFeatures = features.filter((row) => row.status !== 'dropped');
+  const builtFeatures = activeFeatures.filter((row) => row.status === 'built');
+  const v01Features = activeFeatures.filter((row) => row.release === FIRST_RELEASE);
+
+  const guarantees = [...data.properties].sort((a, b) => Number(b.at.length > 0) - Number(a.at.length > 0));
+  const validatedCount = guarantees.filter((g) => g.at.length > 0).length;
+
+  const parts: PartSummary[] = data.parts.map((part) => {
+    const partFeats = activeFeatures.filter((f) => f.part === part.id);
+    const partDecs = decisions.filter((d) => d.part === part.id && d.status !== 'dropped' && d.status !== 'replaced');
+    const partProps = guarantees.filter((g) => g.part === part.id);
     return {
-      part, number: index + 1, rows: own,
-      counts: countRows(own.filter((row) => row.of === 'feature')),
-      decisions: countDecisions(own.filter((row) => row.of === 'decision')),
-      state: 'open', first: own.some((row) => row.stage !== null && starter.has(row.stage)),
+      part,
+      features: partFeats,
+      decisions: partDecs,
+      built: partFeats.filter((f) => f.status === 'built').length,
+      building: partFeats.filter((f) => f.status === 'building').length,
+      v01: partFeats.filter((f) => f.release === FIRST_RELEASE).length,
+      total: partFeats.length,
+      guarantees: partProps.length,
+      validatedGuarantees: partProps.filter((g) => g.at.length > 0).length,
     };
   });
-  partStates(groups).forEach((state, index) => { groups[index].state = state; });
+  const partById = new Map(parts.map((p) => [p.part.id, p]));
 
-  const suggestions: Row[] = [];
-  for (const [key, issue] of Object.entries(issues)) {
-    if (issue.kind !== 'suggestion') continue;
-    const number = Number(key);
-    // A feature written from a suggestion shows once, as the feature.
-    if (threadNumbers.has(number)) continue;
-    const row = baseRow(`issue-${number}`, 'suggestion', issue.title);
-    row.issue = number;
-    row.author = issue.author;
-    row.date = issue.createdAt;
-    row.status = suggestionStatus(issue);
-    counts(row);
-    suggestions.push(row);
-  }
-  const dropped = (row: Row) => (row.status === 'dropped' ? 1 : 0);
-  suggestions.sort((a, b) => dropped(a) - dropped(b) || (b.up ?? 0) - (a.up ?? 0) || (a.issue ?? 0) - (b.issue ?? 0));
+  // Build 6 visual pillars for Silo's plan, or fall back to one pillar per part for fixture plans.
+  const matchedPillarParts = new Set<string>();
+  const curatedPillars: PillarGroup[] = PILLAR_DEFS
+    .map((def) => {
+      const presentParts = def.parts.filter((pid) => partById.has(pid));
+      for (const pid of presentParts) matchedPillarParts.add(pid);
+      const list = activeFeatures.filter((f) => f.part !== null && presentParts.includes(f.part));
+      return {
+        ...def,
+        parts: presentParts,
+        features: list,
+        built: list.filter((f) => f.status === 'built').length,
+        building: list.filter((f) => f.status === 'building').length,
+        v01: list.filter((f) => f.release === FIRST_RELEASE).length,
+        total: list.length,
+      };
+    })
+    .filter((p) => p.parts.length > 0 && p.total > 0);
 
-  const films: FilmItem[] = data.films.map((film) => {
-    const shown = film.shows.map((id) => entries.get(id)).filter((row): row is Row => row !== undefined).sort((a, b) => (a.n ?? 0) - (b.n ?? 0));
-    for (const row of shown) {
-      row.films.push(film.id);
-      if (film.behind.includes(row.key.slice('entry-'.length))) row.filmBehind = true;
+  const fallbackPillars: PillarGroup[] = parts
+    .filter((p) => !matchedPillarParts.has(p.part.id) && p.total > 0)
+    .map((p) => ({
+      id: p.part.id,
+      title: p.part.title,
+      desc: p.part.line,
+      parts: [p.part.id],
+      highlights: p.features.slice(0, 4).map((f) => f.id),
+      features: p.features,
+      built: p.built,
+      building: p.building,
+      v01: p.v01,
+      total: p.total,
+    }));
+
+  const pillars = [...curatedPillars, ...fallbackPillars];
+
+  const makeProposals = (kind: ProposalKind): Row[] => {
+    const out: Row[] = [];
+    for (const [key, issue] of Object.entries(issues)) {
+      if (issue.kind !== kind) continue;
+      const number = Number(key);
+      if (threadNumbers.has(number)) continue;
+      const row: Row = {
+        key: `issue-${number}`,
+        id: `issue-${number}`,
+        kind,
+        of: null,
+        name: issue.title,
+        what: null,
+        headline: null,
+        summary: null,
+        issue: number,
+        status: proposalStatus(issue),
+        stage: null,
+        release: null,
+        part: null,
+        n: null,
+        notes: false,
+        verdict: null,
+        by: null,
+        started: null,
+        built: null,
+        author: issue.author,
+        up: issue.up,
+        comments: issue.comments,
+        replaces: [],
+        replacedBy: null,
+        date: issue.createdAt,
+        closedAt: issue.closedAt,
+        closed: issue.state === 'closed',
+      };
+      out.push(row);
     }
-    const covered = new Set(shown.flatMap((row) => (row.part ? [row.part] : [])));
-    return { ...film, parts: data.parts.map((part) => part.id).filter((id) => covered.has(id)), rows: shown.map((row) => row.key) };
-  });
+    const dropped = (row: Row) => (row.status === 'dropped' ? 1 : 0);
+    out.sort((a, b) => dropped(a) - dropped(b) || (b.up ?? 0) - (a.up ?? 0) || (a.issue ?? 0) - (b.issue ?? 0));
+    return out;
+  };
 
-  const product = rows.filter((row) => row.part === null);
-  return { parts: groups, product, suggestions, films, shallow: data.shallow };
+  return {
+    parts,
+    partById,
+    features,
+    decisions,
+    activeFeatures,
+    builtFeatures,
+    v01Features,
+    pillars,
+    featureProposals: makeProposals('suggestion'),
+    technicalProposals: makeProposals('technical'),
+    guarantees,
+    validatedCount,
+    principles: data.principles,
+    hasMap: data.hasMap,
+  };
 }
 
-/** Every row once: the parts' entries, the whole product's decisions, then suggestions. */
 export function allRows(plan: Plan): Row[] {
-  return [...plan.parts.flatMap((group) => group.rows), ...plan.product, ...plan.suggestions];
+  return [...plan.features, ...plan.decisions, ...plan.featureProposals, ...plan.technicalProposals];
 }
 
-/** The page's words for each name of a change; a taken entry is decided. */
-const PHRASES: Record<ChangeName, string> = {
-  added: 'Added',
-  moved: 'Moved to another part',
-  text: 'Text changed',
-  sets: 'What a yes would do changed',
-  needs: 'Needs changed',
-  keeps: 'What it must keep changed',
-  surfaces: 'Where it shows changed',
-  suggest: 'Recommendation changed',
-  notes: 'Notes edited',
-  dropped: 'Dropped',
-  cleared: 'Back to not decided',
-  replaced: 'Replaced by',
-  taken: 'Decided',
-  started: 'Being built',
-  built: 'Built',
-};
-
-/** What one name of a change says, on an entry of either kind. */
-export function changePhrase(name: ChangeName, agents = false): string {
-  return agents && (name === 'taken' || name === 'dropped') ? `${PHRASES[name]} by agents` : PHRASES[name];
+/** Curated + open MVP decisions for the default "Open for input" list in Technical. */
+export function openDecisionsOf(plan: Plan): Row[] {
+  const open = plan.decisions.filter((d) => d.status === 'undecided');
+  const mvp = open.filter((d) => d.stage === 'mvp');
+  const pool = mvp.length ? mvp : open;
+  return [...pool].sort((a, b) => {
+    const af = DECISION_META[a.id]?.featured === 'open' ? 0 : 1;
+    const bf = DECISION_META[b.id]?.featured === 'open' ? 0 : 1;
+    return af - bf || (a.n ?? 0) - (b.n ?? 0);
+  });
 }
 
-/** What a change says on one line: its phrases, in the module's order, joined by " · ". */
-export function changeLine(what: readonly ChangeName[], agents = false): string {
-  return what.map((name) => changePhrase(name, agents)).join(' · ');
+/** Key decided architectural decisions for the "Decided" list in Technical (all 591 remain searchable). */
+export function decidedHighlightsOf(plan: Plan): Row[] {
+  const decided = plan.decisions.filter((d) => d.status === 'decided');
+  const featured = decided.filter((d) => DECISION_META[d.id]?.featured === 'decided');
+  return featured.length ? featured : decided.slice(0, 20);
+}
+
+/** Highlight features for a pillar card: built first, then curated highlights, then v0.1/remaining up to 4. */
+export function pillarHighlights(pillar: PillarGroup): Row[] {
+  const byId = new Map(pillar.features.map((f) => [f.id, f]));
+  const picked: Row[] = [];
+  const seen = new Set<string>();
+  const add = (row: Row | undefined) => {
+    if (!row || seen.has(row.id) || picked.length >= 4) return;
+    seen.add(row.id);
+    picked.push(row);
+  };
+  for (const row of pillar.features.filter((f) => f.status === 'built' || f.status === 'building')) add(row);
+  for (const id of pillar.highlights) add(byId.get(id));
+  for (const row of pillar.features.filter((f) => f.release === FIRST_RELEASE)) add(row);
+  for (const row of pillar.features) add(row);
+  return picked;
+}
+
+/** Top flagship features shown in the inline Map inspector for one part (built + v0.1 + curated, up to 6). */
+export function partInspectorFeatures(part: PartSummary): Row[] {
+  if (part.features.length <= 6) return part.features;
+  const highlightSet = new Set(PILLAR_DEFS.flatMap((p) => p.highlights));
+  const picked: Row[] = [];
+  const seen = new Set<string>();
+  const add = (row: Row) => {
+    if (seen.has(row.id) || picked.length >= 6) return;
+    seen.add(row.id);
+    picked.push(row);
+  };
+  for (const row of part.features.filter((f) => f.status === 'built' || f.status === 'building')) add(row);
+  for (const row of part.features.filter((f) => f.release === FIRST_RELEASE)) add(row);
+  for (const row of part.features.filter((f) => highlightSet.has(f.id))) add(row);
+  for (const row of part.features) add(row);
+  return picked;
 }
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];

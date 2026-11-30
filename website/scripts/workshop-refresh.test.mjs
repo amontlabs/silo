@@ -255,17 +255,17 @@ test('issue waits up to ageWait for a refresh that another request started', asy
   });
 });
 
-test('a cold refresh reads both issue lists and the first comment page together, within the same page budget and ceiling', async () => {
+test('a cold refresh reads all three issue lists and the first comment page together, within the same page budget and ceiling', async () => {
   const t = await setup();
   try {
     t.fake.state.hook = (r) => (r.kind === 'installation' && (LIST.test(r.path) || COMMENTS.test(r.path)) ? { delay: 150 } : null);
     assert.equal((await t.client().call('GET', 'state')).status, 200);
     const calls = t.fake.state.requests.filter((r) => r.kind === 'installation');
-    assert.equal(calls.length, 3);
+    assert.equal(calls.length, 4);
     const lastStart = Math.max(...calls.map((r) => r.wall));
     const firstEnd = Math.min(...calls.map((r) => r.done));
-    assert.ok(lastStart < firstEnd, 'all three were in flight at once');
-    assert.ok(calls.some((r) => r.query.includes('workshop%3Aentry')) && calls.some((r) => r.query.includes('workshop%3Asuggestion')) && calls.some((r) => COMMENTS.test(r.path)));
+    assert.ok(lastStart < firstEnd, 'all four were in flight at once');
+    assert.ok(calls.some((r) => r.query.includes('workshop%3Aentry')) && calls.some((r) => r.query.includes('workshop%3Asuggestion')) && calls.some((r) => r.query.includes('workshop%3Atechnical')) && calls.some((r) => COMMENTS.test(r.path)));
   } finally { t.fake.state.hook = null; await t.close(); }
 
   // With one item a page, the calls a cold refresh makes; a ceiling one short of that refuses it.
@@ -321,7 +321,7 @@ async function failedRefresh(failing) {
     await t.workshop.idle();
     await wait(500);
     const calls = t.fake.state.requests.slice(from).filter(listings);
-    assert.equal(calls.length, 3, 'the other calls were aborted: no further page was asked for');
+    assert.equal(calls.length, 4, 'the other calls were aborted: no further page was asked for');
     assert.ok(calls.every((r) => /[?&]page=1$/.test(r.query)));
     assert.ok(t.logs.some((line) => line === '{"snapshot":"refresh_failed","github":500}'), 'the refresh failed with GitHub\'s answer, not with the aborts');
     assert.ok(!t.logs.some((line) => line.includes('"refresh_failed","github":0')));
@@ -331,7 +331,7 @@ async function failedRefresh(failing) {
     const waiting = await timed(c, 'state?fresh=1');
     assert.ok(waiting.ms < 100, 'while GitHub asks us to wait, fresh=1 answers at once');
     assert.equal(waiting.json.old, true);
-    assert.equal(t.fake.state.requests.slice(from).filter(listings).length, 3, 'and starts no refresh');
+    assert.equal(t.fake.state.requests.slice(from).filter(listings).length, 4, 'and starts no refresh');
 
     t.fake.state.hook = null;
     t.clock.t += SNAPSHOT.retryAfter + 1000;

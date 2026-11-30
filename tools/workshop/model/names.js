@@ -7,11 +7,13 @@ export const ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,62}$/;
 
 export const ENTRY_LABEL = 'workshop:entry';
 export const SUGGESTION_LABEL = 'workshop:suggestion';
+export const TECHNICAL_LABEL = 'workshop:technical';
 
 /** Every label the Workshop's issues carry. */
 export const LABELS = Object.freeze([
   { name: ENTRY_LABEL, color: '0e8a16', description: 'Workshop: an entry of the plan' },
   { name: SUGGESTION_LABEL, color: 'fbca04', description: 'Workshop: a feature suggested by a visitor' },
+  { name: TECHNICAL_LABEL, color: '1d76db', description: 'Workshop: a technical idea proposed by a visitor' },
 ]);
 
 /**

@@ -1,9 +1,9 @@
 // How GitHub issues and comments become Workshop data: kinds, the
 // markers, and the cuts that bound every answer. Names, labels and markers come
 // from the Workshop's model (tools/workshop/model).
-import { ENTRY_LABEL, readEntryMarker, SUGGESTION_LABEL, withoutMarkers } from '../../tools/workshop/model/index.js';
+import { ENTRY_LABEL, readEntryMarker, SUGGESTION_LABEL, TECHNICAL_LABEL, withoutMarkers } from '../../tools/workshop/model/index.js';
 
-export const LABELS = { entry: ENTRY_LABEL, suggestion: SUGGESTION_LABEL };
+export const LABELS = { entry: ENTRY_LABEL, suggestion: SUGGESTION_LABEL, technical: TECHNICAL_LABEL };
 export const CUTS = { body: 20_000, comment: 5000 };
 const KIND_BY_LABEL = new Map(Object.entries(LABELS).map(([kind, label]) => [label, kind]));
 

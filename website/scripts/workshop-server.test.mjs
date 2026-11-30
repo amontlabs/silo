@@ -346,7 +346,7 @@ test('an issue with only the retired decision label is not a Workshop issue', as
   } finally { await t.close(); }
 });
 
-test('there is no decide endpoint, and a verdict is never written on an issue: it lives in the plan\'s files only', async () => {
+test('there is no decide or verdict endpoint: verdicts live in the plan tool only', async () => {
   const t = await setup();
   try {
     const c = t.client();
@@ -357,16 +357,33 @@ test('there is no decide endpoint, and a verdict is never written on an issue: i
     const post = await c.call('POST', 'decide', { body: { n: retiredNumber, text: 'Debian.' } });
     assert.deepEqual([post.status, post.json.error], [404, 'not_found']);
     assert.equal((await c.call('GET', 'decide')).status, 404);
-    // A verdict names an entry, never an issue.
     for (const verdict of ['take', 'later', 'drop', null]) {
       const response = await c.call('POST', 'verdict', { body: { n: entryNumber, verdict } });
-      assert.deepEqual([response.status, response.json.error], [400, 'bad_input']);
+      assert.deepEqual([response.status, response.json.error], [404, 'not_found']);
     }
-    assert.equal((await c.call('GET', 'verdict')).status, 405);
+    assert.equal((await c.call('GET', 'verdict')).status, 404);
     assert.equal(JSON.stringify([...t.fake.state.issues.values()]), before);
     assert.equal(t.fake.state.requests.slice(requests).filter((r) => r.method !== 'GET').length, 0, 'nothing was written on GitHub');
     assert.equal(ENDPOINTS.includes('decide'), false);
-    assert.equal(ENDPOINTS.includes('verdict'), true);
+    assert.equal(ENDPOINTS.includes('verdict'), false);
+  } finally { await t.close(); }
+});
+
+test('technical proposals use workshop:technical and appear in state', async () => {
+  const t = await setup();
+  try {
+    const c = t.client();
+    await c.signIn('visitor-fake');
+    const created = await c.call('POST', 'suggest', { body: { title: 'Expose OTel spans', text: 'Map outside facts to OTLP.', kind: 'technical' } });
+    assert.equal(created.status, 200, created.body);
+    assert.equal(created.json.kind, 'technical');
+    const issue = issueOf(t.fake, created.json.number);
+    assert.deepEqual(issue.labels, ['workshop:technical']);
+    const state = (await c.call('GET', 'state')).json;
+    assert.equal(state.issues[created.json.number].kind, 'technical');
+    assert.equal(state.issues[created.json.number].title, 'Expose OTel spans');
+    const bad = await c.call('POST', 'suggest', { body: { title: 'Bad kind', text: 'x', kind: 'other' } });
+    assert.deepEqual([bad.status, bad.json.error], [400, 'bad_input']);
   } finally { await t.close(); }
 });
 
@@ -393,9 +410,9 @@ test('every refusal in the contract', async () => {
       [visitor, 'vote', { n: 7, on: true }, {}, 404, 'not_found'],
       [visitor, 'comment', { n: 8, text: 'x' }, {}, 404, 'not_found'],
       [owner, 'decide', { n: 4, text: 'x' }, {}, 404, 'not_found'],
-      [owner, 'verdict', { n: 1, verdict: 'take' }, {}, 400, 'bad_input'],
-      [visitor, 'verdict', { entry: 'which-distro', verdict: 'take', built: 'a'.repeat(40) }, {}, 403, 'not_owner'],
-      [anonymous, 'verdict', { entry: 'which-distro', verdict: 'take', built: 'a'.repeat(40) }, {}, 401, 'signed_out'],
+      [owner, 'verdict', { n: 1, verdict: 'take' }, {}, 404, 'not_found'],
+      [visitor, 'verdict', { entry: 'which-distro', verdict: 'take', built: 'a'.repeat(40) }, {}, 404, 'not_found'],
+      [anonymous, 'verdict', { entry: 'which-distro', verdict: 'take', built: 'a'.repeat(40) }, {}, 404, 'not_found'],
       [visitor, 'comment', { n: 1, text: 'x'.repeat(5001) }, {}, 400, 'too_long'],
       [visitor, 'comment', { n: 1, text: '   ' }, {}, 400, 'empty'],
       [visitor, 'comment', { n: '1', text: 'x' }, {}, 400, 'bad_input'],
@@ -652,7 +669,7 @@ test('model: writes only reach Workshop issues, never change an entry, and an en
       } else if (op === 0) {
         const verdict = verdicts[rand(verdicts.length)];
         response = await who.call('POST', 'verdict', { body: { n, verdict } });
-        assert.deepEqual([response.status, response.json.error], isOwner ? [400, 'bad_input'] : [403, 'not_owner'], `${isOwner ? 'owner' : 'visitor'} #${n}`);
+        assert.deepEqual([response.status, response.json.error], [404, 'not_found'], `${isOwner ? 'owner' : 'visitor'} #${n}`);
       } else if (op === 1) {
         response = await who.call('POST', 'comment', { body: { n, text: `c ${step}` } });
         assert.equal(response.status === 200, workshop.has(n), response.body);
@@ -817,18 +834,13 @@ test('Build Output layout: static site, one Node.js function at every endpoint, 
     assert.equal(HANDLER, vc.handler);
     assert.match(vc.runtime, /^nodejs(22|24|26)\.x$/);
     assert.deepEqual((await readdir(main)).sort(), ['.vc-config.json', 'tools', 'website']);
-    // No package ships: the server runs on Node's standard library. Of the page's code, only the site's build checks
-    // a verdict runs on the plan it leaves, and the map they check, with the package.json that makes them ES modules.
-    assert.deepEqual((await readdir(join(main, 'website'))).sort(), ['api', 'package.json', 'server', 'src']);
-    assert.deepEqual((await listFiles(join(main, 'website', 'src'))).sort(), ['workshop/build-check.ts', 'workshop/map-fit.ts', 'workshop/map.ts', 'workshop/routes.ts']);
-    // The Workshop's model ships beside the server, at its place in the repository, as ESM; of the plan tool, the
-    // files the owner's verdict loads (write/ and what it imports), as ESM too.
+    // No package ships: the server runs on Node's standard library, with its API, server, and package.json.
+    assert.deepEqual((await readdir(join(main, 'website'))).sort(), ['api', 'package.json', 'server']);
+    // The Workshop's model ships beside the server, at its place in the repository, as ESM.
     const model = (await readdir(new URL('../../tools/workshop/model/', import.meta.url))).filter((name) => name.endsWith('.js')).sort();
     assert.ok(model.includes('index.js') && model.includes('markers.js'));
-    const plan = ['plan/package.json', 'plan/write/index.js', 'plan/check/index.js', 'plan/read/index.js', 'plan/model/index.js', 'plan/model/names.js', 'plan/model/canonical.js', 'plan/model/status.js'];
-    assert.deepEqual((await listFiles(join(main, 'tools'))).sort(), ['workshop/package.json', ...model.map((name) => `workshop/model/${name}`), ...plan].sort());
+    assert.deepEqual((await listFiles(join(main, 'tools'))).sort(), ['workshop/package.json', ...model.map((name) => `workshop/model/${name}`)].sort());
     assert.equal(JSON.parse(await readFile(join(main, 'tools', 'workshop', 'package.json'), 'utf8')).type, 'module');
-    assert.equal(JSON.parse(await readFile(join(main, 'tools', 'plan', 'package.json'), 'utf8')).type, 'module');
 
     assert.equal(JSON.parse(await readFile(join(main, 'website', 'package.json'), 'utf8')).type, 'module');
 
@@ -852,7 +864,7 @@ test('Build Output layout: static site, one Node.js function at every endpoint, 
       }
     } finally { await rm(clean, { recursive: true, force: true }); }
     const serverFiles = (await readdir(join(main, 'website', 'server'))).sort();
-    assert.deepEqual(serverFiles, ['app-auth.mjs', 'config.mjs', 'entries.mjs', 'github.mjs', 'issues.mjs', 'node.mjs', 'plan-entries.json', 'session.mjs', 'snapshot.mjs', 'verdicts.mjs', 'workshop.mjs']);
+    assert.deepEqual(serverFiles, ['app-auth.mjs', 'config.mjs', 'entries.mjs', 'github.mjs', 'issues.mjs', 'node.mjs', 'plan-entries.json', 'session.mjs', 'snapshot.mjs', 'workshop.mjs']);
     // The plan's entries, made from the plan at build time, beside the server.
     const shippedEntries = JSON.parse(await readFile(join(main, 'website', 'server', 'plan-entries.json'), 'utf8'));
     assert.deepEqual(shippedEntries, planEntries());
@@ -1158,23 +1170,20 @@ test('configuration: a non-canonical secret or a bad key is not_configured at th
   }
 });
 
-test('packaging ships server/ and api/ at any depth, the model of the Workshop and the plan tool\'s files a verdict loads, and refuses any other file the function loads', async () => {
+test('packaging ships server/ and api/ at any depth and the model of the Workshop, and refuses any other file the function loads', async () => {
   const root = await mkdtemp(join(tmpdir(), 'workshop-repo-'));
   try {
     const site = join(root, 'website');
     const here = new URL('..', import.meta.url).pathname;
-    for (const part of ['server', 'api', 'src/workshop', 'package.json']) await cp(join(here, part), join(site, part), { recursive: true });
+    for (const part of ['server', 'api', 'package.json']) await cp(join(here, part), join(site, part), { recursive: true });
     await cp(new URL('../../tools/workshop/model', import.meta.url).pathname, join(root, 'tools', 'workshop', 'model'), { recursive: true });
     await cp(new URL('../../tools/workshop/package.json', import.meta.url).pathname, join(root, 'tools', 'workshop', 'package.json'));
-    for (const part of ['write', 'check', 'model', 'read', 'package.json']) await cp(new URL(`../../tools/plan/${part}`, import.meta.url).pathname, join(root, 'tools', 'plan', part), { recursive: true });
     const dist = await fixtureSite();
     try {
       const fine = await prepareVercel({ siteDir: site, distDir: join(dist, 'dist'), outputDir: join(root, 'a', '.vercel', 'output') });
       assert.ok(fine.files.includes(join('tools', 'workshop', 'model', 'markers.js')));
-      assert.ok(fine.files.includes(join('tools', 'plan', 'write', 'index.js')));
-      assert.ok(fine.files.includes(join('website', 'src', 'workshop', 'build-check.ts')));
       assert.ok(fine.files.includes(join('website', 'package.json')));
-      // Another folder of the plan tool is refused.
+      // Any folder outside the Workshop model is refused.
       await mkdir(join(root, 'tools', 'plan', 'history'), { recursive: true });
       await writeFile(join(root, 'tools', 'plan', 'history', 'x.js'), 'export const x = 1;\n');
       const config = join(site, 'server', 'config.mjs');
@@ -1192,14 +1201,14 @@ test('packaging ships server/ and api/ at any depth, the model of the Workshop a
       await mkdir(join(site, 'lib'), { recursive: true });
       await writeFile(join(site, 'lib', 'z.mjs'), 'export const z = 1;\n');
       await writeFile(config, `import '../lib/z.mjs';\n${original}`);
-      await assert.rejects(prepareVercel({ siteDir: site, distDir: join(dist, 'dist'), outputDir: join(root, 'd', '.vercel', 'output') }), /lib\/z\.mjs, in website\/ but outside website\/server\/, website\/api\/ and the site's checks/);
+      await assert.rejects(prepareVercel({ siteDir: site, distDir: join(dist, 'dist'), outputDir: join(root, 'd', '.vercel', 'output') }), /lib\/z\.mjs, in website\/ but outside website\/server\/ and website\/api\//);
       await assert.rejects(lstat(join(root, 'd', '.vercel', 'output')), 'nothing is written');
       // A package is refused like any other file outside server/ and api/.
       await mkdir(join(site, 'node_modules', 'pkg'), { recursive: true });
       await writeFile(join(site, 'node_modules', 'pkg', 'package.json'), '{ "name": "pkg", "type": "module", "main": "index.js" }\n');
       await writeFile(join(site, 'node_modules', 'pkg', 'index.js'), 'export const p = 1;\n');
       await writeFile(config, `import 'pkg';\n${original}`);
-      await assert.rejects(prepareVercel({ siteDir: site, distDir: join(dist, 'dist'), outputDir: join(root, 'e', '.vercel', 'output') }), /node_modules\/pkg\/index\.js, in website\/ but outside website\/server\/, website\/api\/ and the site's checks/);
+      await assert.rejects(prepareVercel({ siteDir: site, distDir: join(dist, 'dist'), outputDir: join(root, 'e', '.vercel', 'output') }), /node_modules\/pkg\/index\.js, in website\/ but outside website\/server\/ and website\/api\//);
       await assert.rejects(lstat(join(root, 'e', '.vercel', 'output')), 'nothing is written');
     } finally { await rm(dist, { recursive: true, force: true }); }
   } finally { await rm(root, { recursive: true, force: true }); }

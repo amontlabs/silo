@@ -1,191 +1,388 @@
-// The map of the plan, part by part, drawn from a layout (map.ts). Every part is a button; opening one folds the drawing to a strip that
-// stays on screen. Each box carries both of its places, so the fold is a CSS transition of the same elements.
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import type { CSSProperties } from 'react';
-import { arrowPath, crossPath, FOLD_HEIGHT, MAP_HEIGHT, MAP_WIDTH, placeStyle } from './map';
-import type { Drawing, Glyph, PageLayout } from './map';
-import { stateWords } from './plan';
-import type { PartGroup, PartState } from './plan';
+// Planar spatial architecture map (OUTSIDE · YOUR MAC -> INSIDE · ISOLATED VMs -> THE BOUNDARY -> WORLD)
+// plus Verification bedrock and inline contextual part inspector directly underneath.
+import type { KeyboardEvent } from 'react';
+import { MAP_ROLES } from './map';
+import { featureBadge, featurePip, partInspectorFeatures } from './plan';
+import type { PartSummary, Plan, ProposalKind, Row } from './plan';
+import { Thread } from './Thread';
+import type { Workshop } from './useWorkshop';
 
-const SPOKEN: Record<PartState, string> = { building: 'being built', built: 'built', next: 'next', decided: 'decided', open: 'not decided' };
-
-/** The titles of some parts, in the order given, joined by commas. */
-const titlesOf = (ids: string[], titles: Map<string, string>) => ids.map((id) => titles.get(id) ?? id).join(', ');
-
-/** What a screen reader hears for a part or a tile; with `titles` (part titles by id), also the parts it depends on, which it cannot see marked. */
-export function spoken(group: PartGroup, titles?: Map<string, string>): string {
-  const features = group.counts.built + group.counts.building + group.counts.decided + group.counts.undecided;
-  const decisions = group.decisions.decided + group.decisions.undecided;
-  const state = group.state === 'decided' ? stateWords(group) : SPOKEN[group.state];
-  const counted = [`${features} ${features === 1 ? 'feature' : 'features'}`, ...(decisions ? [`${decisions} ${decisions === 1 ? 'decision' : 'decisions'}`] : [])];
-  const depends = titles && group.part.dependsOn.length ? ` Depends on ${titlesOf(group.part.dependsOn, titles)}.` : '';
-  return `${group.part.title}, ${state}, ${counted.join(', ')}. ${group.part.line}${depends}`;
+function nodeStat(part: PartSummary | undefined): string {
+  if (!part) return '';
+  if (part.building > 0) return `◐ ${part.built} / ${part.total} built`;
+  if (part.built > 0) return `● ${part.built} / ${part.total} built`;
+  return `${part.total} ${part.total === 1 ? 'capability' : 'capabilities'}`;
 }
 
-/** A part's glyph, drawn from the layout's paths. */
-function GlyphView({ glyph }: { glyph: Glyph }) {
-  const [left, top, width] = glyph.at;
-  return (
-    <svg className="ws-gl" viewBox={glyph.viewBox} strokeLinecap="round" aria-hidden="true" style={{ left: `calc(${left} * var(--u))`, top: `calc(${top} * var(--u))`, width: `calc(${width} * var(--u))` }}>
-      {glyph.paths.map((path, index) => <path key={index} className={path.kind} vectorEffect="non-scaling-stroke" d={path.d} />)}
-    </svg>
-  );
+function barWidth(part: PartSummary | undefined, maxW: number): number {
+  if (!part || part.total === 0 || part.built === 0) return 0;
+  return Math.max(18, Math.round((part.built / part.total) * maxW));
 }
 
-/** A wire as one map draws it: its lines there, the part whose state colours it, and whether it is not decided. */
-interface Drawn {
-  of: string;
-  drawing: Drawing;
-  undecided?: boolean;
-}
-
-/** The classes of a wire, a wire's word, a zone or a text: its part's state when it has one, and `undecided` when its `rests` say it is not decided. */
-const marks = (base: string, thing: { undecided?: boolean }, state?: PartState) => [base, state ? `s-${state}` : '', thing.undecided ? 'undecided' : ''].filter(Boolean).join(' ');
-
-function Wires({ wires, height, className, states }: { wires: Drawn[]; height: number; className: string; states: Map<string, PartState> }) {
-  return (
-    <svg className={`ws-wires ${className}`} viewBox={`0 0 ${MAP_WIDTH} ${height}`} aria-hidden="true">
-      {wires.map(({ of, drawing, undecided }, index) => (
-        <g className={marks('ws-wire', { undecided }, states.get(of) ?? 'open')} key={index}>
-          <path d={drawing.cross ? `${drawing.d}${crossPath(drawing.cross)}` : drawing.d} />
-          {drawing.arrows?.map((arrow) => <path className="ah" key={arrow.join()} d={arrowPath(arrow)} />)}
-        </g>
-      ))}
-    </svg>
-  );
-}
-
-/** What a solid and a dashed line mean, drawn as the wires draw them. */
-function Key({ at: [x, y], marked }: { at: [number, number]; marked: boolean }) {
-  const line = (undecided: boolean) => (
-    <svg className={marks('ws-wire', { undecided })} viewBox="0 0 24 2"><path d="M0 1H24" /></svg>
-  );
-  return (
-    <div className="ws-mapkey" aria-hidden="true" style={style({ '--lx': x, '--ly': y })}>
-      <span>{line(false)}decided</span>
-      <span>{line(true)}not decided</span>
-      {marked ? <span><i className="ws-litkey" />it depends on</span> : null}
-    </div>
-  );
-}
-
-function focusVisible(node: Element): boolean {
-  try {
-    return node.matches(':focus-visible');
-  } catch {
-    return false;
+function onNodeKey(event: KeyboardEvent, action: () => void) {
+  if (event.key === 'Enter' || event.key === ' ') {
+    event.preventDefault();
+    action();
   }
 }
 
-const style = (vars: Record<string, string | number>) => vars as CSSProperties;
+export function MapView({
+  plan,
+  selectedPart,
+  inspFeature,
+  onSelectPart,
+  onSelectFeature,
+  onOpenTechnical,
+  onOpenPillarForPart,
+  onOpenPropose,
+  workshop,
+  returnHash,
+}: {
+  plan: Plan;
+  selectedPart: string;
+  inspFeature: string | null;
+  onSelectPart: (partId: string, focusFeature?: string | null) => void;
+  onSelectFeature: (featureId: string | null) => void;
+  onOpenTechnical: () => void;
+  onOpenPillarForPart: (partId: string) => void;
+  onOpenPropose: (kind: ProposalKind) => void;
+  workshop: Workshop;
+  returnHash: string;
+}) {
+  const sel = plan.partById.get(selectedPart) ?? plan.parts[0];
+  const inspFeats: Row[] = sel ? partInspectorFeatures(sel) : [];
+  const openFeat = inspFeature ? plan.features.find((f) => f.id === inspFeature) ?? null : null;
 
-export interface MapViewProps {
-  layout: PageLayout;
-  groups: PartGroup[];
-  folded: boolean;
-  current: string | null;
-  /** Parts marked from outside the map (a film's), on the full map and the folded one; every other part fades. */
-  marked?: ReadonlySet<string> | null;
-  onOpen: (part: string) => void;
-}
+  const p = (id: string) => plan.partById.get(id);
+  const nodeClass = (id: string, extra = '') => {
+    const part = p(id);
+    const built = part && (part.built > 0 || part.building > 0) ? ' is-built' : '';
+    const active = selectedPart === id ? ' is-sel' : '';
+    return `ws-node${extra ? ` ${extra}` : ''}${built}${active}`;
+  };
 
-export function MapView({ layout, groups, folded, current, marked = null, onOpen }: MapViewProps) {
-  const states = new Map(groups.map((group) => [group.part.id, group.state]));
-  const byId = new Map(groups.map((group) => [group.part.id, group]));
-  const titles = new Map(groups.map((group) => [group.part.id, group.part.title]));
-  // The part under the pointer and the one holding the keyboard's focus. While either is on a part, that part is the active one,
-  // the pointer's winning when they differ: the parts it depends on are marked, and every other part fades.
-  // Only on the full map; the strip marks and fades nothing. The marks go when neither is on a part.
-  const [pointer, setPointer] = useState<string | null>(null);
-  const [focus, setFocus] = useState<string | null>(null);
-  const active = pointer ?? focus;
-  const related = active && !folded ? byId.get(active)?.part : undefined;
-  const [tip, setTip] = useState<{ head: string; x: number; top: number; bottom: number } | null>(null);
-  const stageRef = useRef<HTMLDivElement>(null);
-  const tipRef = useRef<HTMLDivElement>(null);
-  // Centred on its part and kept 8 px inside the window. It never covers its part while it fits below it, or else above it;
-  // it is as tall as its lines, and is pulled inside the window only when it fits in neither place.
-  useLayoutEffect(() => {
-    const node = tipRef.current;
-    if (!node || !tip) return;
-    const { offsetWidth: width, offsetHeight: height } = node;
-    const left = Math.max(8, Math.min(innerWidth - width - 8, tip.x - width / 2));
-    const lowest = innerHeight - height - 8;
-    const below = tip.bottom + 8;
-    const above = tip.top - height - 8;
-    const top = below <= lowest ? below : above >= 8 ? above : Math.max(8, Math.min(lowest, above));
-    node.style.transform = `translate(${Math.round(left)}px, ${Math.round(top)}px)`;
-  }, [tip]);
-  // The tip of the active part shows after 240 ms, and goes when the active part changes or none is left.
-  useEffect(() => {
-    setTip(null);
-    if (!active) return;
-    const timer = setTimeout(() => {
-      const group = byId.get(active);
-      const target = [...(stageRef.current?.querySelectorAll<HTMLElement>('.ws-part') ?? [])].find((node) => node.dataset.part === active);
-      if (!group || !target) return;
-      const box = target.getBoundingClientRect();
-      const head = folded ? `${group.part.title}. ${group.part.line}` : group.part.line;
-      setTip({ head, x: box.left + box.width / 2, top: box.top, bottom: box.bottom });
-    }, 240);
-    return () => clearTimeout(timer);
-  }, [active, folded]);
+  const valRatio = plan.guarantees.length ? Math.round((plan.validatedCount / plan.guarantees.length) * 110) : 0;
+  const valWidth = plan.validatedCount > 0 ? Math.max(12, valRatio) : 0;
 
   return (
-    <section className="ws-mapsec" aria-label="Silo, part by part">
-      <div ref={stageRef} className={['ws-stage', folded ? 'fold' : '', related || marked ? 'relating' : '', groups.length ? '' : 'ws-stage-empty'].filter(Boolean).join(' ')}>
-        {groups.length ? null : <p className="ws-quiet">No part yet.</p>}
-        {layout.zones.map((zone) => (
-          // A zone with no folded place stays where it is and fades out as the map folds.
-          <div className={marks(`ws-geo ws-zone${zone.rounded ? ' rounded' : ''}${zone.fold ? '' : ' off-fold'}`, zone)} key={zone.label} style={style(placeStyle(zone.full, zone.fold ?? zone.full))} aria-hidden="true">
-            <span className="ws-zlabel">{zone.label}</span>
-            {zone.corners ? <><i className="ws-dia tl" /><i className="ws-dia tr" /><i className="ws-dia bl" /><i className="ws-dia br" /></> : null}
+    <section className="ws-map-card" aria-label="Silo architecture map">
+      {plan.hasMap ? (
+        <div className="ws-map-diagram">
+          <div className="ws-map-top">
+            <div className="ws-map-legend">
+              <span className="ws-leg"><i className="ws-leg-dot built" />Built</span>
+              <span className="ws-leg"><i className="ws-leg-dot next" />Next (v0.1)</span>
+              <span className="ws-leg"><i className="ws-leg-dot plan" />Full vision</span>
+              <span className="ws-leg"><i className="ws-leg-dot ok" />Validated</span>
+            </div>
+            <span className="ws-hint">Click any block to inspect · Boundary sits outside the VMs</span>
           </div>
-        ))}
-        <Wires wires={layout.wires.map((wire) => ({ of: wire.of, drawing: wire, undecided: wire.undecided }))} height={MAP_HEIGHT} className="w-full" states={states} />
-        <Wires wires={layout.wires.flatMap((wire) => (wire.fold ? [{ of: wire.of, drawing: wire.fold, undecided: wire.undecided }] : []))} height={FOLD_HEIGHT} className="w-fold" states={states} />
-        {layout.wires.filter((wire) => wire.label).map((wire, index) => {
-          const [x, y, text, anchor] = wire.label!;
-          return (
-            <span className={marks(`ws-wl${anchor === 'middle' ? ' mid' : ''}`, wire, states.get(wire.of) ?? 'open')} key={index} aria-hidden="true" style={style({ '--lx': x, '--ly': y })}>{text}</span>
-          );
-        })}
-        {layout.key ? <Key at={layout.key} marked={Boolean(related?.dependsOn.length)} /> : null}
-        {layout.notes.map((note) => (
-          // A text with no folded place stays where it is and fades out as the map folds.
-          <div className={marks(`ws-geo ws-node${note.fold ? '' : ' off-fold'}`, note)} key={note.title} style={style(placeStyle(note.full, note.fold ?? note.full))} aria-hidden="true">
-            <b>{note.title}</b><span>{note.line}</span>
-          </div>
-        ))}
-        {layout.ghosts.map((ghost, index) => (
-          <i className={`ws-geo ws-ghost s-${states.get(ghost.of) ?? 'open'}`} key={index} style={style(placeStyle(ghost.full, ghost.fold))} aria-hidden="true" />
-        ))}
-        {Object.entries(layout.places).map(([id, place]) => {
-          const group = byId.get(id);
-          if (!group) return null;
-          const on = current === id;
-          const classes = ['ws-geo', 'ws-part', `s-${group.state}`, place.inner ? 'inner' : '', place.tall ? 'tall' : '', place.wide ? 'wide' : '', on ? 'on' : '',
-            ...(marked && !related ? [marked.has(id) ? 'marked' : 'faint'] : [related && related.dependsOn.includes(id) ? 'marked' : '', related && id !== related.id && !related.dependsOn.includes(id) ? 'faint' : ''])].filter(Boolean).join(' ');
+
+          <svg className="ws-map-svg" viewBox="0 0 980 464" role="img" aria-label="Silo spatial architecture map">
+            {/* ZONE 1: OUTSIDE · YOUR MAC */}
+            <rect className="z-outer" x="10" y="10" width="392" height="382" rx="6" />
+            <text className="z-tag" x="24" y="29">OUTSIDE · YOUR MAC</text>
+            <text className="z-sub" x="388" y="29" textAnchor="end">Trusted · Untouchable</text>
+
+            {/* ZONE 2: INSIDE · ISOLATED VMs */}
+            <rect className="z-vm" x="414" y="10" width="234" height="382" rx="6" />
+            <text className="z-tag" x="428" y="29">INSIDE · ISOLATED VMs</text>
+            <text className="z-sub" x="428" y="42">Full speed · Zero prompts</text>
+
+            {/* ZONE 3: THE BOUNDARY SPINE */}
+            <rect className="z-bound" x="664" y="10" width="154" height="382" rx="6" />
+            <text className="z-tag z-tag-hot" x="741" y="29" textAnchor="middle">THE BOUNDARY</text>
+            <text className="z-sub" x="741" y="42" textAnchor="middle">Enforced outside VM</text>
+
+            {/* ZONE 4: WORLD */}
+            <text className="z-tag" x="834" y="29">WORLD</text>
+            <rect x="834" y="64" width="136" height="46" rx="4" fill="none" stroke="var(--line)" strokeWidth="1.15" />
+            <text className="ext-t" x="844" y="84">Model providers</text>
+            <text className="ext-s" x="844" y="99">Claude · OpenAI</text>
+            <rect x="834" y="148" width="136" height="46" rx="4" fill="none" stroke="var(--line)" strokeWidth="1.15" />
+            <text className="ext-t" x="844" y="168">The internet</text>
+            <text className="ext-s" x="844" y="183">Allowlisted hosts</text>
+            <g
+              className="ws-node"
+              role="button"
+              tabIndex={0}
+              aria-label="Scale out: Linux servers, team hosts, cloud, and phone alerts"
+              onClick={() => onSelectPart('computers', 'teams')}
+              onKeyDown={(e) => onNodeKey(e, () => onSelectPart('computers', 'teams'))}
+            >
+              <rect x="834" y="274" width="136" height="74" rx="4" fill="none" stroke="var(--wire)" strokeWidth="1" strokeDasharray="4 3" opacity=".75" />
+              <text className="ext-t" x="844" y="296" opacity=".86">Scale out</text>
+              <text className="ext-s" x="844" y="312" opacity=".8">Linux servers</text>
+              <text className="ext-s" x="844" y="326" opacity=".8">Team hosts · Cloud</text>
+              <text className="ext-s" x="844" y="340" opacity=".8">Phone alerts</text>
+            </g>
+
+            {/* PLANAR NON-CROSSING WIRES */}
+            <path className="w-line" d="M192 106 H212" /><polygon className="w-arr" points="216,106 209,102 209,110" />
+            <path className="w-line" d="M382 106 H426" /><polygon className="w-arr" points="430,106 423,102 423,110" />
+            <text className="w-lbl" x="406" y="99" textAnchor="middle">runs</text>
+            <path className="w-hot" d="M632 90 H672" /><polygon className="w-arr-hot" points="676,90 669,86 669,94" />
+            <path className="w-hot" d="M632 172 H672" /><polygon className="w-arr-hot" points="676,172 669,168 669,176" />
+            <path className="w-hot" d="M806 87 H830" /><polygon className="w-arr-hot" points="834,87 827,83 827,91" />
+            <path className="w-hot" d="M806 172 H830" /><polygon className="w-arr-hot" points="834,172 827,168 827,176" />
+            <path className="w-hot" d="M718 226 V358 H392 V258 H386" /><polygon className="w-arr-hot" points="382,258 389,254 389,262" />
+            <text className="w-lbl w-lbl-hot" x="710" y="294" textAnchor="end">facts</text>
+            <path className="w-line" d="M336 364 V378 H752 V230" /><polygon className="w-arr" points="752,226 748,233 756,233" />
+            <text className="w-lbl" x="759" y="294">enforces</text>
+            <path className="w-line" d="M216 258 H196" /><polygon className="w-arr" points="192,258 199,254 199,262" />
+            <path className="w-line" d="M299 294 V306" /><polygon className="w-arr" points="299,310 295,303 303,303" />
+            <path className="w-line" d="M108 294 V338 H212" /><polygon className="w-arr" points="216,338 209,334 209,342" />
+            <path className="w-line" d="M242 224 V170 H204 V132 H196" /><polygon className="w-arr" points="192,132 199,128 199,136" />
+
+            {/* NODES: OUTSIDE */}
+            <g className={nodeClass('views')} data-part="views" role="button" tabIndex={0} aria-pressed={selectedPart === 'views'} onClick={() => onSelectPart('views')} onKeyDown={(e) => onNodeKey(e, () => onSelectPart('views'))}>
+              <rect className="nbox" x="24" y="64" width="168" height="86" rx="5" />
+              <text className="n-title" x="36" y="87">What you see</text>
+              <text className="n-role" x="36" y="105">{MAP_ROLES.views}</text>
+              <rect className="n-bar-bg" x="36" y="119" width="144" height="4" rx="2" />
+              {barWidth(p('views'), 144) > 0 ? <rect className="n-bar-fg" x="36" y="119" width={barWidth(p('views'), 144)} height="4" rx="2" /> : null}
+              <text className="n-stat" x="36" y="138">{p('views')?.built ?? 0} / {p('views')?.total ?? 0} built</text>
+            </g>
+
+            <g className={nodeClass('engine')} data-part="engine" role="button" tabIndex={0} aria-pressed={selectedPart === 'engine'} onClick={() => onSelectPart('engine')} onKeyDown={(e) => onNodeKey(e, () => onSelectPart('engine'))}>
+              <rect className="nbox" x="216" y="64" width="166" height="86" rx="5" />
+              <text className="n-title" x="228" y="87">The engine</text>
+              <text className="n-role" x="228" y="105">{MAP_ROLES.engine}</text>
+              <rect className="n-bar-bg" x="228" y="119" width="142" height="4" rx="2" />
+              {barWidth(p('engine'), 142) > 0 ? <rect className="n-bar-fg" x="228" y="119" width={barWidth(p('engine'), 142)} height="4" rx="2" /> : null}
+              <text className="n-stat" x="228" y="138">{nodeStat(p('engine'))}</text>
+            </g>
+
+            <g className={nodeClass('extensions')} data-part="extensions" role="button" tabIndex={0} aria-pressed={selectedPart === 'extensions'} onClick={() => onSelectPart('extensions')} onKeyDown={(e) => onNodeKey(e, () => onSelectPart('extensions'))}>
+              <rect className="nbox" x="24" y="160" width="168" height="54" rx="5" />
+              <text className="n-title" x="36" y="182">Extensions</text>
+              <text className="n-role" x="36" y="200">{MAP_ROLES.extensions}</text>
+            </g>
+
+            <g className={nodeClass('opinions')} data-part="opinions" role="button" tabIndex={0} aria-pressed={selectedPart === 'opinions'} onClick={() => onSelectPart('opinions')} onKeyDown={(e) => onNodeKey(e, () => onSelectPart('opinions'))}>
+              <rect className="nbox" x="24" y="224" width="168" height="70" rx="5" />
+              <text className="n-title" x="36" y="247">Opinions</text>
+              <text className="n-role" x="36" y="265">{MAP_ROLES.opinions}</text>
+              <text className="n-stat" x="36" y="283">{nodeStat(p('opinions'))}</text>
+            </g>
+
+            <g className={nodeClass('record')} data-part="record" role="button" tabIndex={0} aria-pressed={selectedPart === 'record'} onClick={() => onSelectPart('record')} onKeyDown={(e) => onNodeKey(e, () => onSelectPart('record'))}>
+              <rect className="nbox" x="216" y="224" width="166" height="70" rx="5" />
+              <text className="n-title" x="228" y="247">The record</text>
+              <text className="n-role" x="228" y="265">{MAP_ROLES.record}</text>
+              <text className="n-stat" x="228" y="283">{nodeStat(p('record'))}</text>
+            </g>
+
+            <g className={nodeClass('rules')} data-part="rules" role="button" tabIndex={0} aria-pressed={selectedPart === 'rules'} onClick={() => onSelectPart('rules')} onKeyDown={(e) => onNodeKey(e, () => onSelectPart('rules'))}>
+              <rect className="nbox" x="216" y="310" width="166" height="54" rx="5" />
+              <text className="n-title" x="228" y="332">Rules &amp; precautions</text>
+              <text className="n-role" x="228" y="350">{MAP_ROLES.rules}</text>
+            </g>
+
+            {/* NODES: INSIDE */}
+            <rect x="440" y="72" width="198" height="140" rx="5" fill="var(--surface)" stroke="var(--line)" strokeWidth="1.1" />
+            <rect x="435" y="68" width="198" height="140" rx="5" fill="var(--surface)" stroke="var(--line)" strokeWidth="1.1" />
+            <g className={nodeClass('computers')} data-part="computers" role="button" tabIndex={0} aria-pressed={selectedPart === 'computers'} onClick={() => onSelectPart('computers')} onKeyDown={(e) => onNodeKey(e, () => onSelectPart('computers'))}>
+              <rect className="nbox" x="430" y="64" width="198" height="140" rx="5" />
+              <text className="n-title" x="442" y="86">Computers</text>
+              <text className="n-role" x="442" y="104">{MAP_ROLES.computers}</text>
+              <text className="n-stat" x="442" y="194">{nodeStat(p('computers'))}</text>
+            </g>
+            <g className={nodeClass('agent-programs')} data-part="agent-programs" role="button" tabIndex={0} aria-pressed={selectedPart === 'agent-programs'} onClick={() => onSelectPart('agent-programs')} onKeyDown={(e) => onNodeKey(e, () => onSelectPart('agent-programs'))}>
+              <rect className="nbox" x="442" y="116" width="174" height="58" rx="4" />
+              <text className="n-title n-title-sm" x="452" y="136">Agent programs</text>
+              <text className="n-role n-role-sm" x="452" y="152">{MAP_ROLES['agent-programs']}</text>
+              <text className="n-stat n-stat-sm" x="452" y="166">{nodeStat(p('agent-programs'))}</text>
+            </g>
+
+            <g className={nodeClass('going-back')} data-part="going-back" role="button" tabIndex={0} aria-pressed={selectedPart === 'going-back'} onClick={() => onSelectPart('going-back')} onKeyDown={(e) => onNodeKey(e, () => onSelectPart('going-back'))}>
+              <rect className="nbox" x="430" y="218" width="198" height="58" rx="5" />
+              <text className="n-title" x="442" y="239">Going back</text>
+              <text className="n-role" x="442" y="256">{MAP_ROLES['going-back']}</text>
+              <text className="n-stat" x="442" y="270">{nodeStat(p('going-back'))}</text>
+            </g>
+
+            <g className={nodeClass('recipes')} data-part="recipes" role="button" tabIndex={0} aria-pressed={selectedPart === 'recipes'} onClick={() => onSelectPart('recipes')} onKeyDown={(e) => onNodeKey(e, () => onSelectPart('recipes'))}>
+              <rect className="nbox" x="430" y="288" width="198" height="54" rx="5" />
+              <text className="n-title" x="442" y="310">Recipes &amp; tasks</text>
+              <text className="n-role" x="442" y="328">{MAP_ROLES.recipes}</text>
+            </g>
+
+            {/* NODES: BOUNDARY */}
+            <g className={nodeClass('traffic', 'is-bound')} data-part="traffic" role="button" tabIndex={0} aria-pressed={selectedPart === 'traffic'} onClick={() => onSelectPart('traffic')} onKeyDown={(e) => onNodeKey(e, () => onSelectPart('traffic'))}>
+              <rect className="nbox" x="676" y="64" width="130" height="62" rx="5" />
+              <text className="n-title" x="687" y="86">Model traffic</text>
+              <text className="n-role" x="687" y="103">{MAP_ROLES.traffic}</text>
+              <text className="n-stat" x="687" y="118">{nodeStat(p('traffic'))}</text>
+            </g>
+
+            <g className={nodeClass('boundary', 'is-bound')} data-part="boundary" role="button" tabIndex={0} aria-pressed={selectedPart === 'boundary'} onClick={() => onSelectPart('boundary')} onKeyDown={(e) => onNodeKey(e, () => onSelectPart('boundary'))}>
+              <rect className="nbox" x="676" y="142" width="130" height="84" rx="5" />
+              <text className="n-title" x="687" y="165">The boundary</text>
+              <text className="n-role" x="687" y="183">Network policy</text>
+              <text className="n-role" x="687" y="197">Wire secret swap</text>
+              <text className="n-stat" x="687" y="216">{nodeStat(p('boundary'))}</text>
+            </g>
+
+            {/* BOTTOM BEDROCK: VERIFICATION */}
+            <g className="ws-node is-check" data-part="checking" role="button" tabIndex={0} aria-label="Open Technical view to inspect validated guarantees" onClick={onOpenTechnical} onKeyDown={(e) => onNodeKey(e, onOpenTechnical)}>
+              <rect className="nbox" x="10" y="404" width="960" height="50" rx="5" />
+              <text className="n-title" x="26" y="434">Verification bedrock</text>
+              <text className="n-role" x="192" y="434">TLA+ models · Zig fault simulator · OOM &amp; fuzz · Hostile tests</text>
+              <rect className="n-bar-bg" x="622" y="427" width="110" height="5" rx="2.5" />
+              {valWidth > 0 ? <rect className="n-bar-ok" x="622" y="427" width={valWidth} height="5" rx="2.5" /> : null}
+              <text className="n-stat" x="954" y="434" textAnchor="end">{plan.validatedCount} / {plan.guarantees.length} validated in code →</text>
+            </g>
+          </svg>
+        </div>
+      ) : null}
+
+      {/* Mobile card stack (or primary selector for non-Silo fixture plans) */}
+      <div className={`ws-mobile-parts${plan.hasMap ? '' : ' is-always'}`}>
+        {plan.parts.map((item) => {
+          const isChecking = item.part.id === 'checking';
+          const isBuilt = item.built > 0 || item.building > 0;
+          const isSel = selectedPart === item.part.id;
           return (
             <button
-              type="button" key={id} data-part={id} className={classes} style={style(placeStyle(place.full, place.fold, place))}
-              aria-label={spoken(group, titles)} aria-current={on ? 'true' : undefined}
-              onClick={() => { setPointer(null); setFocus(null); onOpen(id); }}
-              onMouseEnter={() => setPointer(id)} onMouseLeave={() => setPointer((now) => (now === id ? null : now))}
-              onFocus={(event) => { if (focusVisible(event.currentTarget)) setFocus(id); }} onBlur={() => setFocus((now) => (now === id ? null : now))}
+              key={item.part.id}
+              type="button"
+              data-part={item.part.id}
+              className={`ws-mp-card${isBuilt ? ' is-built' : isChecking ? ' is-check' : ''}${isSel ? ' is-sel' : ''}`}
+              aria-pressed={isSel}
+              onClick={() => (isChecking ? onOpenTechnical() : onSelectPart(item.part.id))}
             >
-              <span className="ws-p-ttl">{group.part.title}</span>
-              <span className="ws-p-st"><i className="ws-mk" /><span>{stateWords(group)}</span></span>
-              {place.glyph ? <GlyphView glyph={place.glyph} /> : null}
+              <div>
+                <b>{item.part.title}</b>
+                <div className="ws-hint">{MAP_ROLES[item.part.id] ?? item.part.line}</div>
+              </div>
+              <span className={`ws-tag${isBuilt ? ' is-built' : ''}`}>
+                {isBuilt
+                  ? `${item.built}/${item.total} built`
+                  : isChecking
+                    ? `${plan.validatedCount}/${plan.guarantees.length} validated`
+                    : `${item.total}`}
+              </span>
             </button>
           );
         })}
       </div>
-      {tip ? (
-        <div className="ws-tip" ref={tipRef} aria-hidden="true" style={{ transform: `translate(${Math.round(tip.x)}px, ${Math.round(tip.top)}px) translateX(-50%)` }}>
-          {tip.head}
-        </div>
+
+      {sel ? (
+        <PartInspector
+          part={sel}
+          features={inspFeats}
+          openFeature={openFeat}
+          onSelectFeature={onSelectFeature}
+          onOpenTechnical={onOpenTechnical}
+          onOpenPillarForPart={onOpenPillarForPart}
+          onOpenPropose={onOpenPropose}
+          workshop={workshop}
+          returnHash={returnHash}
+        />
       ) : null}
     </section>
+  );
+}
+
+function PartInspector({
+  part,
+  features,
+  openFeature,
+  onSelectFeature,
+  onOpenTechnical,
+  onOpenPillarForPart,
+  onOpenPropose,
+  workshop,
+  returnHash,
+}: {
+  part: PartSummary;
+  features: Row[];
+  openFeature: Row | null;
+  onSelectFeature: (id: string | null) => void;
+  onOpenTechnical: () => void;
+  onOpenPillarForPart: (partId: string) => void;
+  onOpenPropose: (kind: ProposalKind) => void;
+  workshop: Workshop;
+  returnHash: string;
+}) {
+  return (
+    <div className="ws-inspector" aria-live="polite">
+      <div className="ws-insp-head">
+        <div>
+          <h2 className="ws-insp-title">{part.part.title}</h2>
+          <p className="ws-insp-line">{part.part.line}</p>
+        </div>
+        <div className="ws-insp-actions">
+          {part.guarantees > 0 ? (
+            <button type="button" className="ws-btn-ghost" onClick={onOpenTechnical}>
+              {part.guarantees} {part.guarantees === 1 ? 'guarantee' : 'guarantees'} →
+            </button>
+          ) : null}
+          <button type="button" className="ws-btn-soft" onClick={() => onOpenPropose('suggestion')}>
+            + Propose
+          </button>
+        </div>
+      </div>
+
+      {features.length > 0 ? (
+        <div className="ws-insp-grid">
+          {features.map((feat) => {
+            const votes = workshop.voteCountOf(feat);
+            const isOpen = openFeature?.id === feat.id;
+            const isBuilt = feat.status === 'built';
+            return (
+              <button
+                key={feat.id}
+                type="button"
+                className={`ws-insp-item${isOpen ? ' is-open' : ''}`}
+                aria-expanded={isOpen}
+                onClick={() => onSelectFeature(isOpen ? null : feat.id)}
+              >
+                <i className={`ws-pip ${featurePip(feat)}`} />
+                <span className="ws-insp-nm">{feat.name}</span>
+                <span className={`ws-insp-meta${isBuilt ? ' is-built' : ''}`}>
+                  {isBuilt ? 'Built' : votes ? `👍 ${votes}` : featureBadge(feat)}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      ) : (
+        <p className="ws-hint">No planned features in this part yet.</p>
+      )}
+
+      {features.length < part.total ? (
+        <div className="ws-insp-foot">
+          <span>Showing {features.length} flagship of {part.total} capabilities in {part.part.title}</span>
+          <button type="button" className="ws-p-more" onClick={() => onOpenPillarForPart(part.part.id)}>
+            View all in Features →
+          </button>
+        </div>
+      ) : null}
+
+      {openFeature && openFeature.part === part.part.id ? (
+        <div className="ws-insp-detail">
+          <div className="ws-insp-detail-hd">
+            <b>{openFeature.name}</b>
+            <span className={`ws-tag${openFeature.status === 'built' ? ' is-built' : openFeature.release ? ' is-open' : ''}`}>
+              {openFeature.status === 'built' && openFeature.built
+                ? `Built · ${openFeature.built}`
+                : openFeature.release
+                  ? `Target ${openFeature.release}`
+                  : 'Full vision'}
+            </span>
+          </div>
+          {openFeature.what ? <p className="ws-row-what">{openFeature.what}</p> : null}
+          <Thread
+            row={openFeature}
+            workshop={workshop}
+            returnHash={returnHash}
+            placeholder="Add a comment on this feature…"
+            showPlanLink
+          />
+        </div>
+      ) : null}
+    </div>
   );
 }

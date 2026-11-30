@@ -101,7 +101,8 @@ function threadsOf(snapshot, entries) {
   const threads = new Map();
   for (const [id, numbers] of entryIssuesOf(snapshot)) if (entries.has(id)) threads.set(id, numbers[0]);
   for (const entry of entries.values()) {
-    if (entry.suggestedIn && snapshot.issues.get(entry.suggestedIn)?.summary.kind === 'suggestion') threads.set(entry.id, entry.suggestedIn);
+    const kind = snapshot.issues.get(entry.suggestedIn)?.summary.kind;
+    if (entry.suggestedIn && (kind === 'suggestion' || kind === 'technical')) threads.set(entry.id, entry.suggestedIn);
   }
   return threads;
 }

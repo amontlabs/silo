@@ -1,13 +1,11 @@
 // The browser side of the Workshop's HTTP contract (`/api/workshop/`).
-import type { LiveState, Verdict } from './plan';
+import type { LiveState, ProposalKind } from './plan';
 
 export const API = '/api/workshop';
 
 export interface Me {
   login: string;
   avatar: string;
-  /** The owner, who takes and drops entries (`POST verdict`); `me` says so, and nothing remembers it. */
-  owner?: true;
 }
 
 export interface Comment {
@@ -17,14 +15,12 @@ export interface Comment {
   bot: boolean;
   createdAt: string;
   text: string;
-  /** The comment's 👍 count; absent counts as 0. */
   up?: number;
 }
 
 /** What a write names: an issue by its number, or an entry of the plan by its id (the server finds or opens its thread). */
 export type Target = { n: number } | { entry: string };
 
-/** What the person's own votes on an issue are: its 👍, and the comments they gave one. */
 export interface MyVotes {
   on: boolean;
   comments: (string | number)[];
@@ -37,12 +33,10 @@ export interface IssueDetail {
   url: string;
   up: number;
   comments: Comment[];
-  /** True when GitHub holds earlier comments than these. */
   more?: boolean;
 }
 
 export class ApiError extends Error {
-  /** `n`: the thread, when the server names it in its refusal of a write on an entry. */
   constructor(readonly status: number, readonly code: string, message: string, readonly n: number | null = null) {
     super(message);
   }
@@ -58,7 +52,6 @@ const FALLBACK: Record<number, string> = {
   503: 'Not available.',
 };
 
-/** A write the server has not answered after this long counts as not saved. */
 export const apiConfig = { writeTimeoutMs: 20_000 };
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -70,7 +63,6 @@ async function respond<T>(path: string, init?: RequestInit): Promise<{ body: T; 
   const write = init?.method === 'POST';
   const controller = write ? new AbortController() : null;
   const timer = controller ? setTimeout(() => controller.abort(), apiConfig.writeTimeoutMs) : undefined;
-  /** A connection lost, or no answer in time for a write: the request may have been done all the same. */
   const lost = () => (controller?.signal.aborted ? new ApiError(0, 'timeout', 'No answer.') : new ApiError(0, 'network', 'No connection.'));
   try {
     response = await fetch(`${API}/${path}`, { credentials: 'same-origin', ...init, ...(controller ? { signal: controller.signal } : {}) });
@@ -79,7 +71,6 @@ async function respond<T>(path: string, init?: RequestInit): Promise<{ body: T; 
     throw lost();
   }
   if (response.ok) {
-    // The body of a success is part of the answer: a connection cut while it is read is an answer lost.
     try {
       return { body: (await response.json()) as T, headers: response.headers };
     } catch (error) {
@@ -104,10 +95,8 @@ async function respond<T>(path: string, init?: RequestInit): Promise<{ body: T; 
   throw new ApiError(response.status, code, message, n);
 }
 
-/** A cached answer this many seconds old or more counts as old: the CDN serves it while it revalidates. */
 const STALE_AGE_S = 10;
 
-/** The live state; `fresh` waits for a snapshot at most 30 seconds old. `old` is set when the answer is older. */
 async function state(fresh = false): Promise<LiveState> {
   const { body, headers } = await respond<LiveState>(fresh ? 'state?fresh=1' : 'state');
   const age = Number(headers.get('Age'));
@@ -138,19 +127,10 @@ export const api = {
     const body = await request<{ on?: unknown; comments?: unknown }>(`vote?n=${n}`, { cache: 'no-store' });
     return { on: body.on === true, comments: Array.isArray(body.comments) ? body.comments.filter((id): id is string | number => typeof id === 'number' || typeof id === 'string') : [] };
   },
-  /** `comments`: the issue's whole count after the comment, when the server says; `id`: the comment; `n`: the thread, answered when the write named an entry. */
   comment: (target: Target, text: string) => post<{ comments?: unknown; id?: unknown; n?: unknown }>('comment', { ...target, text }),
-  /** `up`: the issue's 👍 count after the vote, when the server says; `n`: the thread, answered when the write named an entry. */
   vote: (target: Target, on: boolean) => post<{ up?: unknown; n?: unknown }>('vote', { ...target, on }),
-  /** `up`: the comment's 👍 count after the vote, when the server says. */
   commentVote: (n: number, comment: string | number, on: boolean) => post<{ up?: unknown }>('comment-vote', { n, comment, on }),
-  suggest: (title: string, text: string) => post<{ number: number }>('suggest', { title, text }),
-  /**
-   * The owner's verdict on an entry, written on main as `plan take` or `plan drop` would. `built` is the commit the
-   * page was built from: the server refuses when the entry changed on main since. `commit` is the commit made, null
-   * when the entry already had that verdict.
-   */
-  verdict: (entry: string, verdict: Verdict, built: string) => post<{ commit?: unknown; already?: unknown }>('verdict', { entry, verdict, built }),
+  suggest: (title: string, text: string, kind: ProposalKind = 'suggestion') => post<{ number: number; kind?: ProposalKind }>('suggest', { title, text, kind }),
   logout: () => post<unknown>('logout', {}),
 };
 
@@ -158,9 +138,7 @@ export function loginUrl(hash: string): string {
   return `${API}/login?return=${encodeURIComponent(`/workshop${hash}`)}`;
 }
 
-/** The server sets this readable marker beside the session cookie; without it there is no session to ask about. */
 export function hasSessionHint(): boolean {
-  // At build time there is no document: nobody is signed in.
   if (typeof document === 'undefined') return false;
   return /(?:^|;\s*)workshop-hint=1(?:;|$)/.test(document.cookie);
 }

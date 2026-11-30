@@ -1,9 +1,9 @@
 import { Component } from 'react';
 import type { ErrorInfo, ReactNode } from 'react';
-import { allRows, buildPlan, splitRows, statusLine } from './plan';
+import { buildPlan, featureBadge } from './plan';
 import type { BuildData, Row } from './plan';
 
-/** If the Workshop fails to render, the plan stays readable from the data built into the page: each part's features and then its decisions, with their state, then the decisions of Product. */
+/** If the Workshop fails to render, the plan stays readable from the data built into the page. */
 export class Boundary extends Component<{ data: BuildData; children: ReactNode }, { failed: boolean }> {
   state = { failed: false };
 
@@ -21,39 +21,21 @@ export class Boundary extends Component<{ data: BuildData; children: ReactNode }
   }
 }
 
-/** What the list says of a row: its status in the page's words, a decision's own. */
 function plainState(row: Row): string {
-  switch (row.status) {
-    case 'undecided': return 'not decided';
-    case 'building': return 'being built';
-    default: return row.status;
-  }
+  if (row.of === 'feature') return featureBadge(row);
+  if (row.status === 'undecided') return 'open';
+  return row.status;
 }
 
-function PlainList({ rows, all }: { rows: Row[]; all: Map<string, Row> }) {
+function PlainList({ rows }: { rows: Row[] }) {
   return (
     <ul>
-      {rows.map((row) => {
-        const by = row.replacedBy === null ? undefined : all.get(row.replacedBy);
-        return <li key={row.key}>{row.name} <small>({row.of === 'decision' ? 'decision' : 'feature'}, {plainState(row)})</small>{by ? <small>{` Replaced by ${by.name}`}</small> : null}</li>;
-      })}
+      {rows.map((row) => (
+        <li key={row.key}>
+          {row.name} <small>({row.of === 'decision' ? 'decision' : 'feature'}, {plainState(row)})</small>
+        </li>
+      ))}
     </ul>
-  );
-}
-
-/** A part's features under "Features", then its decisions under "Decisions"; a group with no row shows nothing. Product's decisions are one list. */
-function PlainRows({ title, rows, all, headed = true }: { title: string; rows: Row[]; all: Map<string, Row>; headed?: boolean }) {
-  const { features, decisions } = splitRows(rows);
-  return (
-    <section aria-label={title}>
-      <h2>{title}</h2>
-      {headed ? ([['Features', features], ['Decisions', decisions]] as const).filter(([, group]) => group.length).map(([name, group]) => (
-        <div key={name}>
-          <h3>{name}</h3>
-          <PlainList rows={group} all={all} />
-        </div>
-      )) : <PlainList rows={rows} all={all} />}
-    </section>
   );
 }
 
@@ -64,17 +46,40 @@ function PlainPlan({ data }: { data: BuildData }) {
   } catch {
     plan = null;
   }
-  const all = new Map(plan ? allRows(plan).map((row) => [row.key, row]) : []);
+  const wholeDecisions = plan ? plan.decisions.filter((d) => d.part === null && d.status !== 'dropped' && d.status !== 'replaced') : [];
   return (
     <div className="ws ws-plain">
-      <div className="ws-top">
-        <div className="ws-head">
-          <h1>Workshop</h1>
-          <p className="ws-status">{plan ? statusLine(plan.parts) : ''}</p>
-        </div>
+      <div className="ws-head">
+        <h1 className="ws-h1">Workshop</h1>
+        {plan ? (
+          <p className="ws-hint">
+            {plan.builtFeatures.length} / {plan.activeFeatures.length} features built · {plan.validatedCount} / {plan.guarantees.length} guarantees validated
+          </p>
+        ) : null}
       </div>
-      {plan?.parts.map((group) => <PlainRows key={group.part.id} title={group.part.title} rows={group.rows} all={all} />)}
-      {plan?.product.length ? <PlainRows title="Product" rows={plan.product} all={all} headed={false} /> : null}
+      {plan?.parts.map((group) => (
+        <section key={group.part.id} aria-label={group.part.title}>
+          <h2>{group.part.title}</h2>
+          {group.features.length ? (
+            <div>
+              <h3>Features</h3>
+              <PlainList rows={group.features} />
+            </div>
+          ) : null}
+          {group.decisions.length ? (
+            <div>
+              <h3>Decisions</h3>
+              <PlainList rows={group.decisions} />
+            </div>
+          ) : null}
+        </section>
+      ))}
+      {wholeDecisions.length ? (
+        <section aria-label="Whole product">
+          <h2>Whole product</h2>
+          <PlainList rows={wholeDecisions} />
+        </section>
+      ) : null}
     </div>
   );
 }

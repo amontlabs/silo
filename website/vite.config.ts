@@ -5,7 +5,7 @@ import { defineConfig } from 'vitest/config';
 import { createReadStream } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { extname, resolve, sep } from 'node:path';
-import { planDir, readBuildData, readFacts, readHistories, readNotes } from './src/workshop/data.ts';
+import { planDir, readBuildData, readNotes } from './src/workshop/data.ts';
 import { FILMS_URL, filmFileFor, filmFiles, writeFilms } from './scripts/films.mjs';
 
 const repository = fileURLToPath(new URL('..', import.meta.url));
@@ -34,32 +34,6 @@ function workshopNotes(): Plugin {
     load(source) {
       if (source !== `\0${id}`) return null;
       return `export default ${JSON.stringify(readNotes(repository))};`;
-    },
-  };
-}
-
-/** `virtual:workshop-facts`: the statements in force and what each entry says of them, a chunk of their own that the page loads when a row is first opened. */
-function workshopFacts(): Plugin {
-  const id = 'virtual:workshop-facts';
-  return {
-    name: 'workshop-facts',
-    resolveId: (source) => (source === id ? `\0${id}` : null),
-    load(source) {
-      if (source !== `\0${id}`) return null;
-      return `export default ${JSON.stringify(readFacts(repository))};`;
-    },
-  };
-}
-
-/** `virtual:workshop-history`: the changes of every entry, read from git, a chunk of their own that the page loads when a History is first opened. */
-function workshopHistory(): Plugin {
-  const id = 'virtual:workshop-history';
-  return {
-    name: 'workshop-history',
-    resolveId: (source) => (source === id ? `\0${id}` : null),
-    load(source) {
-      if (source !== `\0${id}`) return null;
-      return `export default ${JSON.stringify(readHistories(repository))};`;
     },
   };
 }
@@ -97,7 +71,7 @@ function planWatch(): Plugin {
       server.watcher.add(plan);
       server.watcher.on('all', (_event, file) => {
         if (!file.startsWith(plan)) return;
-        for (const id of ['\0virtual:workshop-data', '\0virtual:workshop-notes', '\0virtual:workshop-facts', '\0virtual:workshop-history']) {
+        for (const id of ['\0virtual:workshop-data', '\0virtual:workshop-notes']) {
           const module = server.moduleGraph.getModuleById(id);
           if (module) server.moduleGraph.invalidateModule(module);
         }
@@ -155,7 +129,7 @@ function films(): Plugin {
 export default defineConfig({
   // website/, wherever Vite is started from: films/ is found beside it.
   root: fileURLToPath(new URL('.', import.meta.url)),
-  plugins: [react(), workshopBuild(), workshopData(), workshopNotes(), workshopFacts(), workshopHistory(), planWatch(), films()],
+  plugins: [react(), workshopBuild(), workshopData(), workshopNotes(), planWatch(), films()],
   // The page imports the plan's model from tools/plan/model, outside website/.
   server: { fs: { allow: [repository] } },
   build: {

@@ -5,9 +5,8 @@
 // Identities: anonymous reads are answered from the in-memory snapshot
 // (snapshot.mjs), which alone reads GitHub for them, with the installation
 // token. Everything done for a signed-in person uses that person's token,
-// except labelling a suggestion and opening an entry's thread (with the reads
-// of entry issues before and after it), which the App does. The owner's verdict
-// is written on main with the owner's token alone (verdicts.mjs).
+// except labelling a proposal and opening an entry's thread (with the reads
+// of entry issues before and after it), which the App does.
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createAppAuth } from './app-auth.mjs';
@@ -16,7 +15,6 @@ import { clean, commentIssue, countOf, kindOf, LABELS, labelNames } from './issu
 import { entryMarker, LABELS as LABEL_DEFINITIONS, readEntryMarker } from '../../tools/workshop/model/index.js';
 import { clearCookie, cookieNames, HINT_COOKIE, parseCookies, seal, serializeCookie, SESSION_MAX_AGE, STATE_MAX_AGE, unseal } from './session.mjs';
 import { createSnapshot, SNAPSHOT } from './snapshot.mjs';
-import { VerdictRefusal, writeVerdict } from './verdicts.mjs';
 
 export { LABELS };
 
@@ -39,7 +37,6 @@ export const BUDGET = {
   writesPerMinute: 20,
   suggestionsPerMinute: 3,
   suggestionsPerHour: 10,
-  verdictsPerMinute: 6,
   sessionReadsPerMinute: 60,
 };
 const CEILINGS = {
@@ -69,10 +66,8 @@ const PRIVATE = 'private, no-store';
 
 const ENDPOINTS = new Map(Object.entries({
   state: ['GET'], me: ['GET'], issue: ['GET'], login: ['GET'], callback: ['GET'], vote: ['GET', 'POST'],
-  logout: ['POST'], comment: ['POST'], 'comment-vote': ['POST'], suggest: ['POST'], verdict: ['POST'],
+  logout: ['POST'], comment: ['POST'], 'comment-vote': ['POST'], suggest: ['POST'],
 }));
-const VERDICT_KEYS = new Set(['entry', 'verdict', 'built']);
-const COMMIT = /^[0-9a-f]{40}$/;
 
 // The person's 👍 on the latest 100 comments of an issue, in one GraphQL call with their token. A
 // comment id passed 2^31 long ago: `fullDatabaseId` is the REST id as a string.
@@ -135,10 +130,9 @@ function memory(forMs) {
   };
 }
 
-// `entries`: the plan's entries by id, from entries.mjs. `map`: the map's layout a verdict's plan is checked against
-// (verdicts.mjs), Silo's by default.
+// `entries`: the plan's entries by id, from entries.mjs.
 export function createWorkshop({
-  config, entries = new Map(), fetch = globalThis.fetch, now = Date.now, log = defaultLog, map,
+  config, entries = new Map(), fetch = globalThis.fetch, now = Date.now, log = defaultLog,
   timeoutMs = DEFAULT_TIMEOUT, deadlineMs = DEADLINE, keepAlive = () => {},
 }) {
   // Every handler's GitHub calls, and every wait it does, share one deadline; background work runs outside it.
@@ -157,7 +151,6 @@ export function createWorkshop({
   const writes = counter(60_000);
   const suggestionsMinute = counter(60_000);
   const suggestionsHour = counter(3600_000);
-  const verdicts = counter(60_000);
   const sessionReads = counter(60_000);
   const openings = new Map();
   const usedSignins = memory(STATE_MAX_AGE * 1000);
@@ -387,28 +380,39 @@ export function createWorkshop({
     }
   }
 
-  async function labelSuggestion(number) {
+  async function labelProposal(number, kind = 'suggestion') {
+    const label = LABELS[kind];
     spendOrRefuse('label');
-    await installationRequest('POST', `/repos/${repo}/issues/${number}/labels`, { body: { labels: [LABELS.suggestion] } });
+    try {
+      await installationRequest('POST', `/repos/${repo}/issues/${number}/labels`, { body: { labels: [label] } });
+    } catch (error) {
+      if (!(error instanceof GitHubError && (error.status === 404 || error.status === 422))) throw error;
+      const definition = LABEL_DEFINITIONS.find((item) => item.name === label);
+      if (!definition) throw error;
+      await installationRequest('POST', `/repos/${repo}/labels`, { body: definition }).catch((createErr) => {
+        if (!(createErr instanceof GitHubError && createErr.status === 422)) throw createErr;
+      });
+      await installationRequest('POST', `/repos/${repo}/issues/${number}/labels`, { body: { labels: [label] } });
+    }
   }
 
-  // Suggestions created but not labelled. Retried, outside any request, after a successful suggestion
+  // Proposals created but not labelled. Retried, outside any request, after a successful proposal
   // and after each snapshot refresh: an issue is labelled only if it is still open and has no label
   // at all; anything else leaves the list, a failing number does not hold up the others, and a number
   // that failed five times is dropped.
   let retrying = null;
   function retryLabels() {
     retrying ??= detach(async () => {
-      for (const [number, failures] of [...unlabelled]) {
+      for (const [number, entry] of [...unlabelled]) {
         if (!hasRoom('label', 2)) break;
         try {
           spendOrRefuse('label');
           const { data: issue } = await installationRequest('GET', `/repos/${repo}/issues/${number}`);
-          if (issue.state === 'open' && !issue.pull_request && labelNames(issue).length === 0) await labelSuggestion(number);
+          if (issue.state === 'open' && !issue.pull_request && labelNames(issue).length === 0) await labelProposal(number, entry.kind);
           unlabelled.delete(number);
         } catch (error) {
-          if ((error instanceof GitHubError && [404, 410, 422].includes(error.status)) || failures + 1 >= LABEL_ATTEMPTS) unlabelled.delete(number);
-          else unlabelled.set(number, failures + 1);
+          if ((error instanceof GitHubError && [404, 410, 422].includes(error.status)) || entry.failures + 1 >= LABEL_ATTEMPTS) unlabelled.delete(number);
+          else unlabelled.set(number, { ...entry, failures: entry.failures + 1 });
         }
       }
     }).finally(() => { retrying = null; });
@@ -438,7 +442,7 @@ export function createWorkshop({
   // issue whose marker names it.
   function isThreadOf(issue, entry) {
     const kind = kindOf(issue);
-    if (kind === 'suggestion') return issue.number === entry.suggestedIn;
+    if (kind === 'suggestion' || kind === 'technical') return issue.number === entry.suggestedIn;
     return kind === 'entry' && readEntryMarker(issue.body) === entry.id;
   }
 
@@ -489,7 +493,8 @@ export function createWorkshop({
   // What the issue is, with a link to its row on the Workshop, then the marker that names the entry.
   function threadBody(entry) {
     const what = entry.kind === 'decision' ? 'Decision' : 'Feature';
-    return `${what} of the Silo plan: ${config.origin}/workshop#${entry.part ?? 'product'}/${entry.id}\n\n${entryMarker(entry.id)}`;
+    const place = entry.kind === 'decision' ? 'technical' : (entry.part ?? 'features');
+    return `${what} of the Silo plan: ${config.origin}/workshop#${place}/${entry.id}\n\n${entryMarker(entry.id)}`;
   }
 
   // An App call that repairs what an opening left (a label, a duplicate issue): charged to the `open`
@@ -800,9 +805,6 @@ export function createWorkshop({
     if (wait) tooMany(wait, 'Too many changes in a minute. Try again shortly.');
   }
 
-  // The owner is the account WORKSHOP_OWNER_ID names; without it, nobody.
-  const isOwner = (session) => config.ownerId !== null && config.ownerId !== undefined && session.id === config.ownerId;
-
   async function writer(ctx) {
     const session = await requireUser(ctx);
     countWrite(session);
@@ -864,7 +866,7 @@ export function createWorkshop({
         clearSession(ctx);
         refuse(401, 'signed_out', 'Sign in with GitHub first.');
       }
-      return json(200, { login: session.login, avatar: session.avatar, ...(isOwner(session) ? { owner: true } : {}) });
+      return json(200, { login: session.login, avatar: session.avatar });
     },
 
     async 'GET issue'(ctx) {
@@ -1024,13 +1026,15 @@ export function createWorkshop({
       return json(200, up === null ? { ok: true } : { ok: true, up });
     },
 
-    // At most 3 suggestions a minute and 10 an hour per person; nothing is created when the label
+    // At most 3 proposals a minute and 10 an hour per person; nothing is created when the label
     // ceiling has no room left, and the label is charged when its call is made.
     async 'POST suggest'(ctx) {
       const session = await writer(ctx);
       const input = readJson(ctx);
       const title = text(input.title, { limit: LIMITS.title, what: 'The title', oneLine: true });
       const body = text(input.text, { required: false, what: 'The description' });
+      const kind = input.kind === undefined ? 'suggestion' : input.kind;
+      if (kind !== 'suggestion' && kind !== 'technical') refuse(400, 'bad_input', 'Proposal kind must be suggestion or technical.');
       const minute = suggestionsMinute.peek(session.id, BUDGET.suggestionsPerMinute, now());
       if (minute) tooMany(minute, 'Too many suggestions. Try again shortly.');
       const hour = suggestionsHour.peek(session.id, BUDGET.suggestionsPerHour, now());
@@ -1042,45 +1046,16 @@ export function createWorkshop({
       suggestionsHour.take(session.id, BUDGET.suggestionsPerHour, now());
       const number = data.number;
       try {
-        await labelSuggestion(number).catch(() => labelSuggestion(number));
+        await labelProposal(number, kind).catch(() => labelProposal(number, kind));
       } catch (error) {
         if (error instanceof GitHubError) ctx.githubStatus = error.status;
-        unlabelled.set(number, 0);
+        unlabelled.set(number, { kind, failures: 0 });
         if (unlabelled.size > UNLABELLED_LIMIT) unlabelled.delete(unlabelled.keys().next().value);
-        refuse(502, 'github', 'The suggestion was posted on GitHub but could not be added to the Workshop.', { number });
+        refuse(502, 'github', 'The proposal was posted on GitHub but could not be added to the Workshop.', { number });
       }
-      snapshots.patch.issue(data, 'suggestion');
+      snapshots.patch.issue(data, kind);
       if (unlabelled.size) retryLabels().catch(() => {});
-      return json(200, { number });
-    },
-
-    // The owner's verdict on an entry: what `plan take <id>` or `plan drop <id>` and a push to main do, as one commit
-    // on main made with the owner's own token. The page sends the entry's id, the verdict and `built`, the commit it
-    // was built from: the entry's file on main must still be the one there. Nothing else is taken from the page.
-    async 'POST verdict'(ctx) {
-      const session = await requireUser(ctx);
-      if (!isOwner(session)) refuse(403, 'not_owner', 'Only the owner can take or drop an entry.');
-      countWrite(session);
-      const input = readJson(ctx);
-      if (Object.keys(input).some((key) => !VERDICT_KEYS.has(key))) refuse(400, 'bad_input', 'The request was not understood.');
-      if (typeof input.entry !== 'string') refuse(400, 'bad_input', 'That entry is not valid.');
-      const entry = entries.get(input.entry);
-      if (!entry) refuse(404, 'not_found', 'This is not an entry of the plan.');
-      if (input.verdict !== 'take' && input.verdict !== 'drop') refuse(400, 'bad_input', 'The verdict is take or drop.');
-      if (typeof input.built !== 'string' || !COMMIT.test(input.built)) refuse(400, 'bad_input', 'The page does not say which commit it was built from.');
-      // Counted once the request is one GitHub will see.
-      const wait = verdicts.take(session.id, BUDGET.verdictsPerMinute, now());
-      if (wait) tooMany(wait, 'Too many verdicts in a minute. Try again shortly.');
-      const call = (method, path, options = {}) => github.request(method, path, { ...options, token: session.t, as: 'user' });
-      let result;
-      try {
-        result = await writeVerdict({ call, repo, entry, verdict: input.verdict, built: input.built, ...(map ? { map } : {}) });
-      } catch (error) {
-        // verdicts.mjs says when GitHub refused the write itself (DENIED); any other failure is answered as for every route.
-        if (error instanceof VerdictRefusal) refuse(error.status, error.code, error.message);
-        throw error;
-      }
-      return json(200, { ok: true, entry: entry.id, verdict: input.verdict, commit: result.commit, ...(result.status === 'already' ? { already: true } : {}), message: result.message });
+      return json(200, { number, kind });
     },
 
   }));

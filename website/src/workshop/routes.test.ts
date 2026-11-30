@@ -1,43 +1,60 @@
 import { describe, expect, it } from 'vitest';
-import { buildDataFrom, PlanFileError } from './data';
-import { buildData, DECISIONS, FEATURES, issue, liveState, PARTS, planFiles } from './fixtures';
-import { allRows, buildPlan } from './plan';
-import { formatHash, RESERVED_ADDRESSES, resolveHash } from './routes';
+import { buildPlan } from './plan';
+import type { BuildData } from './plan';
+import { defaultRoute, parseRoute, toHash } from './routes';
 
-/** The fixture plan with one more feature in part-a, whose id looks like a suggestion's key, and a suggestion that has that key. */
-function withIssueLikeEntry() {
-  const data = buildData({ features: [...FEATURES, { id: 'issue-42', stage: 'second', part: 'part-a', name: 'An entry named like an issue', what: 'Its id begins with issue-.' }] });
-  const plan = buildPlan(data, liveState({ 42: issue({ kind: 'suggestion', title: 'A suggestion numbered 42', author: 'mara-k', bot: false }) }));
-  const rows = new Map(allRows(plan).map((row) => [row.key, row]));
-  return { plan, rows };
-}
+const DATA: BuildData = {
+  parts: [
+    { id: 'engine', title: 'The engine', line: 'Core.' },
+    { id: 'boundary', title: 'The boundary', line: 'Edge.' },
+  ],
+  stages: [{ id: 'mvp', title: 'v0.1', line: 'First.' }],
+  entries: [
+    {
+      id: 'engine-program-and-clients', kind: 'feature', part: 'engine', stage: 'mvp', position: 1,
+      name: 'Engine program', what: 'Runs.', needs: [], verdict: 'take', by: null,
+      replaces: [], replacedBy: null, started: null, built: '2026-10-01', notes: false,
+    },
+    {
+      id: 'engine-language', kind: 'decision', part: 'engine', stage: 'mvp', position: 2,
+      name: 'Language?', what: 'Zig.', needs: [], verdict: 'take', by: null,
+      replaces: [], replacedBy: null, started: null, built: null, notes: false,
+    },
+  ],
+  properties: [],
+  principles: [],
+  hasMap: false,
+};
 
-describe('an address that names an entry whose id begins with issue-', () => {
-  it('opens the entry, not the suggestion that has the same key, whatever place the address names', () => {
-    const { plan, rows } = withIssueLikeEntry();
-    expect(rows.get('issue-42')?.kind).toBe('suggestion');
-    for (const hash of ['#part-a/issue-42', '#part-b/issue-42', '#product/issue-42', '#left/issue-42', '#suggested/issue-42']) {
-      expect([hash, resolveHash(hash, plan, rows)]).toEqual([hash, { place: { kind: 'part', part: 'part-a' }, key: 'entry-issue-42' }]);
-    }
-    expect(formatHash({ kind: 'part', part: 'part-a' }, 'entry-issue-42')).toBe('#part-a/issue-42');
+const plan = buildPlan(DATA, null);
+
+describe('routes.ts', () => {
+  it('parses and serializes Map, Features, and Technical routes', () => {
+    expect(parseRoute('', plan)).toEqual(defaultRoute(plan));
+    expect(toHash(defaultRoute(plan), plan)).toBe('');
+
+    const mapPart = parseRoute('#map/boundary', plan);
+    expect(mapPart).toMatchObject({ tab: 'map', part: 'boundary', inspFeature: null });
+    expect(toHash(mapPart, plan)).toBe('#map/boundary');
+
+    const v01 = parseRoute('#features/v0.1', plan);
+    expect(v01).toMatchObject({ tab: 'features', featLens: 'v0.1', pillar: null });
+    expect(toHash(v01, plan)).toBe('#features/v0.1');
+
+    const pillar = parseRoute('#features/core', plan);
+    expect(pillar).toMatchObject({ tab: 'features', pillar: 'core' });
+    expect(toHash(pillar, plan)).toBe('#features/core');
+
+    const techProp = parseRoute('#technical/proposed', plan);
+    expect(techProp).toMatchObject({ tab: 'technical', decFilter: 'proposed' });
+    expect(toHash(techProp, plan)).toBe('#technical/proposed');
   });
 
-  it('still opens a suggestion by its key when no entry has that id', () => {
-    const { plan, rows } = withIssueLikeEntry();
-    expect(resolveHash('#suggested/issue-31', plan, rows)).toEqual({ place: { kind: 'suggested' }, key: 'issue-31' });
-    expect(resolveHash('#issue-31', plan, rows)).toEqual({ place: { kind: 'suggested' }, key: 'issue-31' });
+  it('keeps legacy deep links working across features, decisions, product, and suggestions', () => {
+    expect(parseRoute('#suggested/42', plan)).toMatchObject({ tab: 'features', featLens: 'proposed', openKey: 'issue-42' });
+    expect(parseRoute('#product/engine-language', plan)).toMatchObject({ tab: 'technical', openKey: 'entry-engine-language' });
+    expect(parseRoute('#engine/engine-program-and-clients', plan)).toMatchObject({ tab: 'map', part: 'engine', inspFeature: 'engine-program-and-clients' });
+    expect(parseRoute('#engine/engine-language', plan)).toMatchObject({ tab: 'technical', decFilter: 'decided', openKey: 'entry-engine-language' });
+    expect(parseRoute('#technical/engine-language', plan)).toMatchObject({ tab: 'technical', decFilter: 'decided', openKey: 'entry-engine-language' });
   });
-});
-
-describe('a part whose id is an address the page keeps', () => {
-  for (const id of RESERVED_ADDRESSES) {
-    it(`stops the build on a part named "${id}", with the part and the fix`, () => {
-      const parts = PARTS.map((part) => (part.id === 'part-e' ? { ...part, id } : part));
-      const features = FEATURES.map((feature) => (feature.part === 'part-e' ? { ...feature, part: id } : feature));
-      const decisions = DECISIONS.map((decision) => (decision.part === 'part-e' ? { ...decision, part: id } : decision));
-      const files = planFiles({ parts, features, decisions });
-      expect(() => buildDataFrom(files)).toThrow(PlanFileError);
-      expect(() => buildDataFrom(files)).toThrow(`plan/parts.json: the part "${id}" takes an address the Workshop keeps for its own page (#${id}). Fix: give the part another id`);
-    });
-  }
 });
