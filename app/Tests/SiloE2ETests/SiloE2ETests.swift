@@ -8,9 +8,38 @@ import Testing
 /// and names its computers `e2e-…`. Nothing here reads `$SILO_DATA` or the owner's data.
 ///
 /// The suites run one test at a time: `libsilo_client` is started and stopped once per process,
-/// and each test starts and stops it.
-@Suite(.serialized, .timeLimit(.minutes(2)))
+/// and each test starts and stops it. For the same reason they run only when no other test can
+/// run beside them: SwiftPM runs every test target in one process, where `SiloClientTests`
+/// stop and start the library on their own, and a store reconnecting meanwhile starts it again
+/// under them. A run of every test skips this suite and says how to run it.
+@Suite(
+    .serialized, .timeLimit(.minutes(2)),
+    .enabled(
+        if: E2ERun.runsAlone,
+        "the end-to-end tests share libsilo_client with SiloClientTests: run them with `swift test --filter SiloE2ETests`, or every test with `swift test --no-parallel`"
+    )
+)
 struct SiloE2ETests {}
+
+/// How the test process was started.
+enum E2ERun {
+    /// Whether no test of another target can run while these do: tests run one at a time, or
+    /// every filter of the run names this target.
+    static let runsAlone: Bool = {
+        let arguments = ProcessInfo.processInfo.arguments
+        if arguments.contains("--no-parallel") { return true }
+        var filters: [String] = []
+        var rest = arguments[...]
+        while let argument = rest.popFirst() {
+            if argument == "--filter", let value = rest.popFirst() {
+                filters.append(value)
+            } else if argument.hasPrefix("--filter=") {
+                filters.append(String(argument.dropFirst("--filter=".count)))
+            }
+        }
+        return !filters.isEmpty && filters.allSatisfy { $0.contains("SiloE2ETests") }
+    }()
+}
 
 // ---------------------------------------------------------------------------------------------
 // The real engine: `silo-engine` and its `LocalDriver`
