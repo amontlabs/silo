@@ -3,5 +3,6 @@
   "answer": "Deterministic, fuzzed format parsers sit inside Silo's boundary and decode raw wire bytes into facts. They take no opinions and hold no domain logic such as pricing or audits, which stay in extensions. Parsers follow wire formats rather than agent programs or hosts: four formats cover nearly all model traffic (Anthropic's Messages, OpenAI's Responses, OpenAI's Chat Completions and Google's), chosen by host and request path since one host can serve several formats. For custom or niche APIs without a built-in parser, the boundary still records raw HTTP facts and an extension in its own computer can interpret them into opinions or panels.",
   "replaces": [
     "adapters-follow-providers"
-  ]
+  ],
+  "verdict": "take"
 }
