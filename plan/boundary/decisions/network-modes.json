@@ -1,4 +1,5 @@
 {
   "asks": "Which network settings does a computer have?",
-  "answer": "Each computer is open, limited to a list of hosts, or closed. Opening or closing is one step. Closing cuts the connections already open, and limiting cuts those to hosts that are not on the list. Open never includes your device. In limited mode, the boundary resolves allowed host names itself (so a computer cannot spoof a server name to another address), refuses bare addresses and encrypted server names (ECH), refuses disallowed connections immediately rather than dropping them silently, and offers named host groups for common ecosystems (such as GitHub, PyPI, crates and Docker Hub) alongside individual hosts."
+  "answer": "Each computer is open, limited to a list of hosts, or closed. Opening or closing is one step. Closing cuts the connections already open, and limiting cuts those to hosts that are not on the list. Open never includes your device. In limited mode, the boundary resolves allowed host names itself (so a computer cannot spoof a server name to another address), refuses bare addresses and encrypted server names (ECH), refuses disallowed connections immediately rather than dropping them silently, and offers named host groups for common ecosystems (such as GitHub, PyPI, crates and Docker Hub) alongside individual hosts.",
+  "verdict": "take"
 }
