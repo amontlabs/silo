@@ -1,0 +1,2 @@
+lock: taken after 35 s for fork loop
+source: 1 writer process(es), 226 MiB/s written to its disk over 5 s; parent identity ['66dd937adb8b4550a191ef21e5324978', 'bench', '5a:94:ef:00:00:01', 'SHA256:ctyEQ63Pk46XGmQE1YRzUCdEn/4aZh/DQsB5qNcAYHg', 'none']

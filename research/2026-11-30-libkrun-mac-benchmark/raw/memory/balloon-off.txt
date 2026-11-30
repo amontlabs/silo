@@ -1,0 +1,2 @@
+page_reporting_order -1
+virtio_balloon built in or absent

@@ -1,0 +1,46 @@
+lock: waiting for '22446 sb2'
+lock: waiting for '22446 sb2'
+lock: waiting for '22446 sb2'
+lock: waiting for '22446 sb2'
+lock: taken after 1180 s for memory r1 avfballoon touch
+r1 avfballoon touch     idle       0 s  footprint  1339.2 MiB  rss  1807.7 MiB  guest free 7230 MiB
+r1 avfballoon touch     peak       0 s  footprint  5383.0 MiB  rss  5849.5 MiB  guest free 3114 MiB
+r1 avfballoon touch     freed      5 s  footprint  5383.1 MiB  rss  5849.6 MiB  guest free 7244 MiB
+balloon 2048: ok
+r1 avfballoon touch     freed     30 s  footprint  7234.0 MiB  rss  5163.8 MiB  guest free 1080 MiB
+r1 avfballoon touch     freed     60 s  footprint  7233.9 MiB  rss  4656.2 MiB  guest free 1092 MiB
+r1 avfballoon touch     freed    180 s  footprint  7233.9 MiB  rss  4658.3 MiB  guest free 1083 MiB
+lock: waiting for '49713 sb3'
+lock: taken after 149 s for memory r1 avf touch
+r1 avf     touch     idle       0 s  footprint  1358.8 MiB  rss  1830.6 MiB  guest free 7219 MiB
+r1 avf     touch     peak       0 s  footprint  5389.0 MiB  rss  5858.9 MiB  guest free 3095 MiB
+r1 avf     touch     freed      5 s  footprint  5389.4 MiB  rss  5859.4 MiB  guest free 7226 MiB
+r1 avf     touch     freed     30 s  footprint  5389.4 MiB  rss  5859.4 MiB  guest free 7229 MiB
+r1 avf     touch     freed     60 s  footprint  5389.4 MiB  rss  5859.4 MiB  guest free 7229 MiB
+r1 avf     touch     freed    180 s  footprint  5389.4 MiB  rss  5859.4 MiB  guest free 7229 MiB
+lock: waiting for '11093 sb2'
+lock: taken after 42 s for memory r1 avfballoon work
+r1 avfballoon work      idle       0 s  footprint  1365.2 MiB  rss  1840.8 MiB  guest free 7250 MiB
+r1 avfballoon work      end        0 s  footprint  3320.7 MiB  rss  4082.7 MiB  guest free 6059 MiB
+balloon 2048: ok
+r1 avfballoon work      idle      10 s  footprint  8207.4 MiB  rss  8967.2 MiB  guest free 164 MiB
+r1 avfballoon work      idle      30 s  footprint  8207.4 MiB  rss  8968.1 MiB  guest free 220 MiB
+r1 avfballoon work      idle      60 s  footprint  8207.4 MiB  rss  8968.2 MiB  guest free 225 MiB
+r1 avfballoon work      idle     180 s  footprint  8207.5 MiB  rss  8969.5 MiB  guest free 222 MiB
+r1 avfballoon work      idle     300 s  footprint  8207.5 MiB  rss  8969.7 MiB  guest free 222 MiB
+r1 avfballoon work      dropped    10 s  footprint  8207.6 MiB  rss  8970.6 MiB  guest free 1301 MiB
+r1 avfballoon work      dropped    30 s  footprint  8207.6 MiB  rss  8973.6 MiB  guest free 1300 MiB
+r1 avfballoon work      dropped    60 s  footprint  8207.6 MiB  rss  8973.8 MiB  guest free 1300 MiB
+lock: waiting for '49713 sb3'
+lock: waiting for '49713 sb3'
+lock: taken after 437 s for memory r1 avf work
+r1 avf     work      idle       0 s  footprint  1357.8 MiB  rss  1828.8 MiB  guest free 7245 MiB
+r1 avf     work      end        0 s  footprint  3323.5 MiB  rss  4076.7 MiB  guest free 5940 MiB
+r1 avf     work      idle      10 s  footprint  3323.5 MiB  rss  4076.8 MiB  guest free 6057 MiB
+r1 avf     work      idle      30 s  footprint  3323.5 MiB  rss  4076.8 MiB  guest free 6206 MiB
+r1 avf     work      idle      60 s  footprint  3323.5 MiB  rss  4076.8 MiB  guest free 6222 MiB
+r1 avf     work      idle     180 s  footprint  3323.5 MiB  rss  4076.8 MiB  guest free 6221 MiB
+r1 avf     work      idle     300 s  footprint  3323.5 MiB  rss  4076.9 MiB  guest free 6221 MiB
+r1 avf     work      dropped    10 s  footprint  3323.6 MiB  rss  4078.2 MiB  guest free 7448 MiB
+r1 avf     work      dropped    30 s  footprint  3323.6 MiB  rss  4079.9 MiB  guest free 7442 MiB
+r1 avf     work      dropped    60 s  footprint  3323.6 MiB  rss  4080.0 MiB  guest free 7438 MiB

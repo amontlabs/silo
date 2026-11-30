@@ -1,0 +1,90 @@
+
+== boot with network, balloon (replace), sync full
+boot to SSH: 4 s
+bench-helper +28.0ms: built: 8 vcpus, 8192 MiB, balloon replace, sync 2, direct_io false, net true, seed false, shutdown_support true
+
+== systemctl is-system-running --wait
+running
+
+== failed units
+count: 0
+
+== guest
+7.0.0-43-generic
+root=LABEL=cloudimg-rootfs ro console=hvc0
+8
+MemTotal:        8104840 kB
+docker0
+eth0
+lo
+lo               UNKNOWN        127.0.0.1/8 ::1/128 
+eth0             UP             192.168.127.3/24 metric 100 fe80::5894:efff:fee4:c42/64 
+docker0          DOWN           172.17.0.1/16 
+6
+virtio0 device=0x0003 driver=virtio_console
+virtio1 device=0x0002 driver=virtio_blk
+virtio2 device=0x0013 driver=vmw_vsock_virtio_transport
+virtio3 device=0x0001 driver=virtio_net
+virtio4 device=0x0005 driver=virtio_balloon
+virtio5 device=0x0004 driver=virtio_rng
+device virtio4 features 01010100000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+page_reporting_order 9
+virtio_balloon built in or absent
+NAME     SIZE RO TYPE MOUNTPOINTS
+vda       24G  0 disk 
+├─vda1    23G  0 part /
+├─vda13  923M  0 part /boot
+└─vda15   99M  0 part /boot/efi
+rw,relatime,discard,errors=remount-ro
+0
+write back
+0
+active
+/dev/gpiochip0
+N: Name="gpio-keys"
+P: Phys=gpio-keys/input0
+S: Sysfs=/devices/platform/gpio-keys/input/input0
+
+== docker build (RUN reaches the internet through the bridge)
+DEPRECATED: The legacy builder is deprecated and will be removed in a future release.
+            Install the buildx component to build images with BuildKit:
+            https://docs.docker.com/go/buildx/
+
+sha256:5f0bc14c2549d1daaf0fb071b12262e5a0899c7817fe255e1fbce5485ab545cd
+docker build: ok
+
+== docker run on the default bridge
+built-with-net
+    inet 172.17.0.2/16 brd 172.17.255.255 scope global eth0
+default via 172.17.0.1 dev eth0 
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 3.2//EN">
+<HTML>
+<HE
+published port: hello-from-container
+overlayfs systemd cgroup v2 7.0.0-43-generic
+docker0          DOWN           3e:fb:b9:8b:37:d6 <NO-CARRIER,BROADCAST,MULTICAST,UP> 
+
+== pause and resume
+pause: ok
+SSH did not answer within 4 s while paused
+resume: ok
+answers after resume
+10:13:57
+10:14:02
+
+== orderly stop: krun_vmm_handle_shutdown
+helper exited after: 1.19 s (answer: ok)
+
+== next boot: the journal of the stopped boot
+boot to SSH: 5 s
+[    4.196292] bench systemd[1]: ua-reboot-cmds.service - Ubuntu Pro reboot cmds skipped, unmet condition check ConditionPathExists=/var/lib/ubuntu-advantage/private/machine-token.json
+[   10.035364] bench systemd-logind[1034]: Reboot key pressed short.
+[   10.035376] bench systemd-logind[1034]: Powering off...
+[   10.437329] bench systemd[1]: plymouth-poweroff.service - Show Plymouth Power Off Screen skipped, unmet condition check ConditionKernelCommandLine=splash
+[   10.560451] bench systemd[1]: Finished systemd-poweroff.service - System Power Off.
+[   10.560518] bench systemd[1]: Reached target poweroff.target - System Power Off.
+Nov 30 10:14:05 localhost kernel: EXT4-fs (vda1): mounted filesystem 882916ad-adf1-438e-82ee-bf415e4a3496 ro with ordered data mode. Quota mode: none.
+Nov 30 10:14:07 bench kernel: EXT4-fs (vda1): re-mounted 882916ad-adf1-438e-82ee-bf415e4a3496 r/w.
+Nov 30 10:14:08 bench kernel: EXT4-fs (vda13): mounted filesystem feec9b4a-fffd-42e5-b12c-302d907be405 r/w with ordered data mode. Quota mode: none.
+running
+stop: 1.20

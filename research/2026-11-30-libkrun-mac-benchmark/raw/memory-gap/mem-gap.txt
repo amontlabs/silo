@@ -1,0 +1,81 @@
+lock: waiting for '34800 sb4 wal round 3' (60 s)
+lock: waiting for '34800 sb4 wal under a writer' (121 s)
+lock: waiting for '34800 sb4 wal under a writer' (182 s)
+lock: waiting for '34800 sb4 wal under a writer' (243 s)
+lock: waiting for '34800 sb4 wal under a writer' (304 s)
+lock: taken after 317 s for memory gap
+boot to SSH: 8 s
+bench-helper +35.7ms: malloc_zone_pressure_relief gave back 0 bytes
+
+== idle 60 s (load 16.52)
+mac: {"t": 1796035338.124, "footprint_mib": 1671.1, "rss_mib": 1675.4, "max_mib": 1716.9}
+  MALLOC_LARGE (empty) 156.5M resident 156.5M dirty 156.5M
+  MALLOC_SMALL 28.0M 1488K resident 1488K dirty 0K
+  MALLOC_SMALL (empty) 8192K resident 192K dirty 192K
+  Stack 63.0M 336K resident 336K dirty 0K
+  VM_ALLOCATE 8K 8K resident 8K dirty 0K
+  page table in resident kernel dirty 1875K
+guest: {"MemTotal":8104836,"MemFree":7403204,"MemAvailable":7613684,"Cached":341908,"AnonPages":193924}
+buddyinfo order:  0..10 (4 KiB..4 MiB), free blocks
+Node 0, zone      DMA      1      1      1      1      1      2      0      1      2      2      2      3      2     58 
+Node 0, zone   Normal   2939   1472    552    236    118     66     36     14     36     16      3      4      2    159 
+free in blocks of 2 MiB or more: 7120 MiB of 7228 MiB free
+
+== 20 s after compact_memory (load 17.65)
+mac: {"t": 1796035360.053, "footprint_mib": 1666.3, "rss_mib": 1670.6, "max_mib": 1716.9}
+  MALLOC_LARGE (empty) 156.5M resident 156.5M dirty 156.5M
+  MALLOC_SMALL 28.0M 1488K resident 1488K dirty 0K
+  MALLOC_SMALL (empty) 8192K resident 192K dirty 192K
+  Stack 63.0M 336K resident 336K dirty 0K
+  VM_ALLOCATE 8K 8K resident 8K dirty 0K
+  page table in resident kernel dirty 1875K
+guest: {"MemTotal":8104836,"MemFree":7402852,"MemAvailable":7614432,"Cached":342964,"AnonPages":193932}
+buddyinfo order:  0..10 (4 KiB..4 MiB), free blocks
+Node 0, zone      DMA      1      1      1      1      1      2      0      1      2      2      2      3      2     58 
+Node 0, zone   Normal   1798   1148    454    204    112     61     35     23     36     19      3      4      2    159 
+free in blocks of 2 MiB or more: 7126 MiB of 7230 MiB free
+
+== 20 s after drop_caches and compact_memory (load 19.18)
+mac: {"t": 1796035381.42, "footprint_mib": 1554.8, "rss_mib": 1559.0, "max_mib": 1716.9}
+  MALLOC_LARGE (empty) 156.5M resident 156.5M dirty 156.5M
+  MALLOC_SMALL 28.0M 1488K resident 1488K dirty 0K
+  MALLOC_SMALL (empty) 8192K resident 208K dirty 208K
+  Stack 63.0M 336K resident 336K dirty 0K
+  VM_ALLOCATE 8K 8K resident 8K dirty 0K
+  page table in resident kernel dirty 1875K
+guest: {"MemTotal":8104836,"MemFree":7607860,"MemAvailable":7624288,"Cached":160828,"AnonPages":192052}
+buddyinfo order:  0..10 (4 KiB..4 MiB), free blocks
+Node 0, zone      DMA      1      1      1      1      1      2      0      1      2      2      2      3      2     58 
+Node 0, zone   Normal   1456   1563    953    602    386    232    125     72     58     32     10      4      3    159 
+free in blocks of 2 MiB or more: 7196 MiB of 7428 MiB free
+
+== 30 s after Git make -j8 and npm ci (load 19.18)
+mac: {"t": 1796035448.162, "footprint_mib": 3541.6, "rss_mib": 3544.4, "max_mib": 4330.7}
+  MALLOC_LARGE (empty) 156.5M resident 156.5M dirty 156.5M
+  MALLOC_SMALL 28.0M 1824K resident 1824K dirty 0K
+  MALLOC_SMALL (empty) 8192K resident 224K dirty 224K
+  Stack 63.0M 336K resident 336K dirty 0K
+  VM_ALLOCATE 8K 8K resident 8K dirty 0K
+  page table in resident kernel dirty 3285K
+guest: {"MemTotal":8104836,"MemFree":6534992,"MemAvailable":7546872,"Cached":1038984,"AnonPages":195828}
+buddyinfo order:  0..10 (4 KiB..4 MiB), free blocks
+Node 0, zone      DMA      1      1      1      1      1      2      0      1      2      2      2      3      2     58 
+Node 0, zone   Normal  11357   5812   1289    475    280    211    156     94     68     84     31     16      6    113 
+free in blocks of 2 MiB or more: 6056 MiB of 6379 MiB free
+memory.reclaim exit 1
+
+== 20 s after memory.reclaim 3G and compact_memory (load 18.42)
+mac: {"t": 1796035469.569, "footprint_mib": 1972.5, "rss_mib": 1975.9, "max_mib": 4330.7}
+  MALLOC_LARGE (empty) 156.5M resident 156.5M dirty 156.5M
+  MALLOC_SMALL 28.0M 1824K resident 1824K dirty 0K
+  MALLOC_SMALL (empty) 8192K resident 240K dirty 240K
+  Stack 63.0M 336K resident 336K dirty 0K
+  VM_ALLOCATE 8K 8K resident 8K dirty 0K
+  page table in resident kernel dirty 2708K
+guest: {"MemTotal":8104836,"MemFree":7582860,"MemAvailable":7579812,"Cached":111852,"AnonPages":194092}
+buddyinfo order:  0..10 (4 KiB..4 MiB), free blocks
+Node 0, zone      DMA      1      1      1      1      1      2      0      1      2      2      2      3      2     58 
+Node 0, zone   Normal   2589   1688    831    960    286    541    350    219    111    123     53     26     18    127 
+free in blocks of 2 MiB or more: 6942 MiB of 7404 MiB free
+
+stop: 2.15

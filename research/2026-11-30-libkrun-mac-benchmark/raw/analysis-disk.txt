@@ -1,0 +1,50 @@
+Rounds: [1, 2, 3, 4, 5, 6]
+| bench | arm | unit | n | median | p95 | p99 | max (worst) | min |
+|---|---|---|---|---|---|---|---|---|
+| seq-direct | full | MBps | 12 | 1104.000 | 756.600 | 756.600 | 756.600 | 2033.700 |
+| seq-direct | relaxed | MBps | 12 | 1487.800 | 728.400 | 728.400 | 728.400 | 2490.200 |
+| seq-direct | none | MBps | 12 | 5907.400 | 304.300 | 304.300 | 304.300 | 8647.500 |
+| seq-nocache-fsync | host | MBps | 12 | 3552.500 | 953.400 | 953.400 | 953.400 | 5643.200 |
+| seq-nocache-fullfsync | host | MBps | 12 | 3115.050 | 1624.500 | 1624.500 | 1624.500 | 5198.400 |
+| rand4k-dsync | full | wps | 12 | 219.400 | 211.000 | 211.000 | 211.000 | 237.600 |
+| rand4k-dsync | relaxed | wps | 12 | 10787.550 | 2894.300 | 2894.300 | 2894.300 | 12579.700 |
+| rand4k-dsync | none | wps | 12 | 20479.850 | 5488.700 | 5488.700 | 5488.700 | 26300.700 |
+| rand4k-fsync | host | wps | 12 | 24882.200 | 4418.600 | 4418.600 | 4418.600 | 44753.900 |
+| rand4k-fullfsync | host | wps | 12 | 232.300 | 104.200 | 104.200 | 104.200 | 245.500 |
+| build | full | s | 12 | 7.848 | 8.104 | 8.104 | 8.104 | 7.560 |
+| build | relaxed | s | 12 | 7.941 | 11.816 | 11.816 | 11.816 | 7.597 |
+| build | none | s | 12 | 7.937 | 8.442 | 8.442 | 8.442 | 7.418 |
+| build | host | s | 12 | 7.412 | 7.719 | 7.719 | 7.719 | 7.224 |
+| checkout | full | s | 12 | 0.935 | 1.075 | 1.075 | 1.075 | 0.850 |
+| checkout | relaxed | s | 12 | 1.004 | 1.247 | 1.247 | 1.247 | 0.867 |
+| checkout | none | s | 12 | 0.948 | 1.097 | 1.097 | 1.097 | 0.814 |
+| checkout | host | s | 12 | 2.212 | 4.402 | 4.402 | 4.402 | 1.847 |
+| npmci | full | s | 12 | 5.963 | 6.918 | 6.918 | 6.918 | 5.693 |
+| npmci | relaxed | s | 12 | 5.926 | 8.333 | 8.333 | 8.333 | 5.702 |
+| npmci | none | s | 12 | 5.648 | 6.158 | 6.158 | 6.158 | 5.281 |
+| npmci | host | s | 12 | 3.724 | 4.033 | 4.033 | 4.033 | 3.566 |
+| smallfiles | full | s | 12 | 0.782 | 0.985 | 0.985 | 0.985 | 0.669 |
+| smallfiles | relaxed | s | 12 | 0.746 | 1.105 | 1.105 | 1.105 | 0.631 |
+| smallfiles | none | s | 12 | 0.627 | 0.841 | 0.841 | 0.841 | 0.576 |
+| smallfiles | host | s | 12 | 7.650 | 8.526 | 8.526 | 8.526 | 6.873 |
+| docker | full | s | 12 | 4.468 | 5.017 | 5.017 | 5.017 | 4.206 |
+| docker | relaxed | s | 12 | 2.460 | 3.660 | 3.660 | 3.660 | 2.276 |
+| docker | none | s | 12 | 2.263 | 2.581 | 2.581 | 2.581 | 2.076 |
+
+Computer against the Mac (median over median; for seconds, above 1 is slower; for MB/s and writes/s, below 1 is slower):
+| computer bench | Mac bench | full | relaxed | none |
+|---|---|---|---|---|
+| seq-direct | seq-nocache-fullfsync | 0.35 | 0.48 | 1.90 |
+| seq-direct | seq-nocache-fsync | 0.31 | 0.42 | 1.66 |
+| rand4k-dsync | rand4k-fullfsync | 0.94 | 46.44 | 88.16 |
+| rand4k-dsync | rand4k-fsync | 0.01 | 0.43 | 0.82 |
+| build | build | 1.06 | 1.07 | 1.07 |
+| checkout | checkout | 0.42 | 0.45 | 0.43 |
+| npmci | npmci | 1.60 | 1.59 | 1.52 |
+| smallfiles | smallfiles | 0.10 | 0.10 | 0.08 |
+
+Load average (1 min) before each run:
+  relaxed: median 7.0, min 5.1, max 15.1 over 84 runs
+  none: median 7.2, min 5.7, max 10.7 over 84 runs
+  host: median 8.1, min 6.6, max 14.8 over 96 runs
+  full: median 7.0, min 4.4, max 11.6 over 84 runs

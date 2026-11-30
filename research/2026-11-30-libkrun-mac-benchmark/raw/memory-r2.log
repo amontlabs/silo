@@ -1,0 +1,39 @@
+lock: waiting for '69215 sb3'
+lock: taken after 220 s for memory r2 replace work
+r2 replace work      idle       0 s  footprint  1655.4 MiB  rss  1659.7 MiB  guest free 7239 MiB
+r2 replace work      end        0 s  footprint  4609.4 MiB  rss  4612.0 MiB  guest free 6059 MiB
+r2 replace work      idle      10 s  footprint  3886.1 MiB  rss  3889.0 MiB  guest free 6098 MiB
+r2 replace work      idle      30 s  footprint  3813.8 MiB  rss  3816.7 MiB  guest free 6201 MiB
+r2 replace work      idle      60 s  footprint  3811.8 MiB  rss  3814.6 MiB  guest free 6213 MiB
+r2 replace work      idle     180 s  footprint  3811.8 MiB  rss  3814.6 MiB  guest free 6213 MiB
+r2 replace work      idle     300 s  footprint  3811.8 MiB  rss  3814.7 MiB  guest free 6217 MiB
+r2 replace work      dropped    10 s  footprint  2238.8 MiB  rss  2242.3 MiB  guest free 7446 MiB
+r2 replace work      dropped    30 s  footprint  2239.5 MiB  rss  2243.0 MiB  guest free 7446 MiB
+r2 replace work      dropped    60 s  footprint  2239.5 MiB  rss  2243.0 MiB  guest free 7446 MiB
+r2 replace work stop: 1.21
+lock: waiting for '86299 sb3'
+lock: taken after 144 s for memory r2 off work
+r2 off     work      idle       0 s  footprint  1845.2 MiB  rss  1849.4 MiB  guest free 7238 MiB
+r2 off     work      end        0 s  footprint  4759.8 MiB  rss  4762.4 MiB  guest free 5967 MiB
+r2 off     work      idle      10 s  footprint  4760.0 MiB  rss  4762.5 MiB  guest free 6063 MiB
+r2 off     work      idle      30 s  footprint  4760.7 MiB  rss  4763.3 MiB  guest free 6205 MiB
+r2 off     work      idle      60 s  footprint  4760.7 MiB  rss  4763.3 MiB  guest free 6213 MiB
+r2 off     work      idle     180 s  footprint  4760.7 MiB  rss  4763.3 MiB  guest free 6215 MiB
+r2 off     work      idle     300 s  footprint  4760.7 MiB  rss  4763.3 MiB  guest free 6214 MiB
+r2 off     work      dropped    10 s  footprint  4761.6 MiB  rss  4764.1 MiB  guest free 7446 MiB
+r2 off     work      dropped    30 s  footprint  4762.8 MiB  rss  4765.3 MiB  guest free 7445 MiB
+r2 off     work      dropped    60 s  footprint  4762.8 MiB  rss  4765.3 MiB  guest free 7444 MiB
+r2 off work stop: 1.35
+lock: waiting for '86299 sb3'
+lock: taken after 142 s for memory r2 default work
+r2 default work      idle       0 s  footprint  1785.8 MiB  rss  1790.1 MiB  guest free 7234 MiB
+r2 default work      end        0 s  footprint  4712.3 MiB  rss  4714.8 MiB  guest free 5926 MiB
+r2 default work      idle      10 s  footprint  4712.3 MiB  rss  4714.9 MiB  guest free 6065 MiB
+r2 default work      idle      30 s  footprint  4712.3 MiB  rss  4714.9 MiB  guest free 6201 MiB
+r2 default work      idle      60 s  footprint  4712.3 MiB  rss  4714.9 MiB  guest free 6213 MiB
+r2 default work      idle     180 s  footprint  4712.3 MiB  rss  4714.9 MiB  guest free 6212 MiB
+r2 default work      idle     300 s  footprint  4712.3 MiB  rss  4714.9 MiB  guest free 6213 MiB
+r2 default work      dropped    10 s  footprint  4712.9 MiB  rss  4715.5 MiB  guest free 7435 MiB
+r2 default work      dropped    30 s  footprint  4713.8 MiB  rss  4716.4 MiB  guest free 7430 MiB
+r2 default work      dropped    60 s  footprint  4714.2 MiB  rss  4716.8 MiB  guest free 7434 MiB
+r2 default work stop: 1.21

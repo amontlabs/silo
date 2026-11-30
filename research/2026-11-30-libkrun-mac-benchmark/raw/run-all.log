@@ -1,0 +1,22 @@
+== gap 11:35:51 load { 16.65 13.37 9.57 }
+== gap exit 0 11:44:36
+== memory-rest 11:44:36 load { 18.07 16.10 12.60 }
+== memory-rest exit 130 12:44:19
+== fork 12:44:19 load { 5.12 6.99 8.37 }
+== fork exit 1 13:26:30
+== disk 13:26:30 load { 5.27 6.47 7.38 }
+== restart after the session ended at about 13:30; disk had recorded nothing, fork run 2 three forks
+== fork-cont 13:39:16 load { 5.29 5.75 6.52 }
+== fork-cont exit 0 13:46:11
+== disk 13:46:11 load { 4.93 4.82 5.68 }
+== restart 14:22: disk stopped after round 1 while it waited for the lock; resumed one hold per round
+== disk-rest 14:20:48 load { 5.21 5.21 5.69 }
+== restart: disk-rest stopped after round 2 while it waited for the lock (another agent retook it without a gap); the lock's wait now polls every 2 ms
+== disk-rest2 14:51:28 load { 8.23 7.88 7.53 }
+== disk-rest2 exit 0 15:13:13
+== memory-off-work 15:13:13 load { 14.41 9.44 8.10 }
+== memory-off-work exit 0 15:25:04
+== avf-short 15:25:04 load { 4.19 6.97 8.67 }
+== avf-short exit 0 16:18:51
+== memory2-work 16:18:51 load { 4.10 5.07 5.48 }
+== memory2-work exit 0 16:49:30

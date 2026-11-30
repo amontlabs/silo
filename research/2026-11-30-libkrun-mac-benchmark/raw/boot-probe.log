@@ -1,0 +1,15 @@
+lock: waiting for '67223 sb1 fork loop' (63 s)
+lock: waiting for '67223 sb1 fork loop' (125 s)
+lock: taken after 137 s for boot probe
+{"boot": 0, "load": 4.78, "banner_s": 4.716, "tries": [{"start_s": 4.716, "took_s": 5.689, "rc": 0, "err": ""}]}
+lock: waiting for '83260 sb3' (63 s)
+lock: waiting for '83260 sb3' (125 s)
+lock: waiting for '1138 sb3' (188 s)
+lock: waiting for '92168 sb4 gbench discard vs nodiscard' (251 s)
+lock: waiting for '92168 sb4 gbench discard vs nodiscard' (315 s)
+lock: waiting for '92168 sb4 gbench discard vs nodiscard' (379 s)
+lock: waiting for '92168 sb4 gbench discard vs nodiscard' (443 s)
+lock: waiting for '78463 sb1 fork loop' (506 s)
+lock: waiting for '78463 sb1 fork loop' (569 s)
+lock: waiting for '78463 sb1 fork loop' (632 s)
+lock: waiting for '78463 sb1 fork loop' (694 s)

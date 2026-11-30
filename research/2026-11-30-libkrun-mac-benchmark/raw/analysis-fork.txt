@@ -1,0 +1,23 @@
+| mode | n | ok | step | median ms | p95 | p99 | max |
+|---|---|---|---|---|---|---|---|
+| live | 10 | 10 | clone_ms | 0.8 | 80.5 | 80.5 | 80.5 |
+| live | 10 | 10 | spawn_ms | 13.9 | 94.5 | 94.5 | 94.5 |
+| live | 10 | 10 | banner_ms | 4793.9 | 4924.5 | 4924.5 | 4924.5 |
+| live | 10 | 10 | ssh_cmd_ms | 5499.9 | 5816.3 | 5816.3 | 5816.3 |
+| live | 10 | 10 | ssh_exit_ms | 5501.1 | 5817.6 | 5817.6 | 5817.6 |
+| paused | 11 | 11 | settle_ms | 12.6 | 12.7 | 12.7 | 12.7 |
+| paused | 11 | 11 | clone_ms | 13.6 | 16.0 | 16.0 | 16.0 |
+| paused | 11 | 11 | source_paused_ms | 13.7 | 16.1 | 16.1 | 16.1 |
+| paused | 11 | 11 | spawn_ms | 26.5 | 28.9 | 28.9 | 28.9 |
+| paused | 11 | 11 | banner_ms | 4770.7 | 4861.6 | 4861.6 | 4861.6 |
+| paused | 11 | 11 | ssh_cmd_ms | 5441.6 | 5688.5 | 5688.5 | 5688.5 |
+| paused | 11 | 11 | ssh_exit_ms | 5442.9 | 5689.8 | 5689.8 | 5689.8 |
+
+machine_id_new: 21 of 21
+hostname_new: 21 of 21
+mac_new: 21 of 21
+hostkey_new: 21 of 21
+marker_found: 21 of 21
+systemd states: {'running': 20, None: 1}
+forks whose kernel log mentions ext4 recovery: 0 of 21
+load average: median 4.9, min 4.3, max 5.2

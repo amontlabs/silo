@@ -1,0 +1,10 @@
+first boot to SSH: 37 s
+status: done
+docker 29.1.3, node v22.22.1 npm 9.2.0 gcc 15
+setup-done
+LABEL=cloudimg-rootfs	/	 ext4	discard,commit=5,errors=remount-ro	0 1
+npm packages: 618, files: 62589, dirs: 3290, MB: 467
+docker context files: 2689
+prep-done
+stop: 1.30
+9595672 -rw-r--r--@ 1 polarzero  wheel  25769803776 Nov 30 11:11 /tmp/sb1/vm/base/disk.raw

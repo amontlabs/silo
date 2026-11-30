@@ -1,0 +1,42 @@
+running
+Startup finished in 185ms (kernel) + 2.108s (initrd) + 2.748s (userspace) = 5.041s 
+graphical.target reached after 2.747s in userspace.
+InactiveExitTimestampMonotonic=4338958
+ActiveEnterTimestampMonotonic=4345226
+
+InactiveExitTimestampMonotonic=4338494
+ActiveEnterTimestampMonotonic=4387036
+
+InactiveExitTimestampMonotonic=4543061
+ActiveEnterTimestampMonotonic=4763128
+
+InactiveExitTimestampMonotonic=4524048
+ActiveEnterTimestampMonotonic=4542264
+
+InactiveExitTimestampMonotonic=4325080
+ActiveEnterTimestampMonotonic=4325394
+
+InactiveExitTimestampMonotonic=5040890
+ActiveEnterTimestampMonotonic=5040890
+
+InactiveExitTimestampMonotonic=0
+ActiveEnterTimestampMonotonic=0
+[    4.325022] bench systemd[1]: Listening on sshd-unix-local.socket - OpenSSH Server Socket (systemd-ssh-generator, AF_UNIX Local).
+[    4.325399] bench systemd[1]: Listening on sshd-vsock.socket.
+[    4.337073] bench systemd[1]: sshd-keygen.service - Generate sshd host keys on first boot skipped, unmet condition check ConditionFirstBoot=yes
+[    4.343932] bench systemd[1]: Created slice system-sshd\x2dvsock.slice - Slice /system/sshd-vsock.
+[    4.344960] bench systemd[1]: Started sshd-vsock@0-1-3:22-2:1671310931.service - vsock:2:1671310931.
+[    4.387419] bench sshd-session[1052]: Connection closed by UNKNOWN port 65535
+[    4.388114] bench systemd[1]: sshd-vsock@0-1-3:22-2:1671310931.service: Deactivated successfully.
+[    4.400036] bench systemd[1]: Started sshd-vsock@1-4097-3:22-2:502588672.service - vsock:2:502588672.
+[    4.502904] bench sshd-session[1112]: Accepted publickey for silo from UNKNOWN port 65535 ssh2: ED25519 SHA256:Ji2KD0fu+sA8EFZA+JMQmIAPsmYKey7mU+Z5o6z0Yh4
+[    4.503610] bench sshd-session[1112]: pam_unix(sshd:session): session opened for user silo(uid=1000) by silo(uid=0)
+[    4.564845] bench (systemd)[1163]: pam_unix(systemd-user:session): session opened for user silo(uid=1000) by silo(uid=0)
+[    5.068107] bench sshd-session[1555]: Received disconnect from UNKNOWN port 65535:11: disconnected by user
+[    5.068163] bench sshd-session[1555]: Disconnected from user silo UNKNOWN port 65535
+[    5.068321] bench sshd-session[1112]: pam_unix(sshd:session): session closed for user silo
+[    5.068854] bench systemd[1]: sshd-vsock@1-4097-3:22-2:502588672.service: Deactivated successfully.
+[   10.088827] bench systemd[1]: Started sshd-vsock@2-8193-3:22-2:3990556292.service - vsock:2:3990556292.
+[   10.140043] bench sshd-session[1560]: Accepted publickey for silo from UNKNOWN port 65535 ssh2: ED25519 SHA256:Ji2KD0fu+sA8EFZA+JMQmIAPsmYKey7mU+Z5o6z0Yh4
+[   10.140663] bench sshd-session[1560]: pam_unix(sshd:session): session opened for user silo(uid=1000) by silo(uid=0)
+[   10.205928] bench sudo[1620]: pam_unix(sudo:session): session opened for user root(uid=0) by silo(uid=1000)

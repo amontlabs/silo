@@ -1,0 +1,13 @@
+Iteration 7, paused: the fork answered 'ssh true' (fresh connection), then the next SSH connection
+(the identity read) got no answer within 60 s and fork.py stopped with TimeoutExpired at 13:26:30.
+At 13:26:43 a new SSH connection to the same fork answered in 0.33 s: uptime 1 min, systemd running, machine-id 6c17f611..., hostname fork7.
+The helper's own log lines (libkrun warnings) of that fork:
+bench-helper +27.1ms: built: 8 vcpus, 8192 MiB, balloon replace, sync 2, direct_io false, net true, seed false, shutdown_support true
+[2026-11-30T12:25:22.212045Z WARN  krun_devices::virtio::vsock::muxer_thread] deferring proxy removal: 97428913923
+[2026-11-30T12:25:22.853206Z WARN  krun_devices::virtio::vsock::muxer_thread] deferring proxy removal: 97006983521
+[2026-11-30T12:25:27.949769Z WARN  krun_devices::virtio::vsock::muxer_thread] deferring proxy removal: 95332124392
+[2026-11-30T12:26:21.340736Z ERROR krun_devices::virtio::vsock::muxer] unexpected dgram pkt: 3
+[2026-11-30T12:26:43.088845Z WARN  krun_devices::virtio::vsock::muxer_thread] deferring proxy removal: 96452210623
+Traceback (most recent call last):
+  File "/Users/polarzero/.t3/worktrees/microsandbox-workspaces/t3-bd7523eb-4fbc65b9a7e3a2de/research/2026-11-30-libkrun-mac-benchmark/scripts/fork.py", line 182, in <module>
+    got = identity(d) if ok else []

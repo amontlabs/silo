@@ -1,0 +1,428 @@
+lock: waiting for '3411 sb4 l5 100000 clone modes' (63 s)
+lock: taken after 131 s for disk r1 relaxed
+r1 relaxed rep1 seq-direct {"bench": "seq", "mode": "direct", "s": 1.4057, "MBps": 728.4} load 5.38
+r1 relaxed rep1 rand4k-dsync {"bench": "rand4k", "mode": "dsync", "s": 0.1862, "wps": 10739.7, "lat_p50_us": 88.7, "lat_p99_us": 183.0} load 5.19
+r1 relaxed rep1 build {"s":8.165} load 5.19
+r1 relaxed rep1 checkout {"s":1.132} load 6.05
+r1 relaxed rep1 npmci {"s":6.328} load 15.10
+r1 relaxed rep1 smallfiles {"s":0.738} load 14.61
+r1 relaxed rep1 docker {"s":2.620} load 14.61
+r1 relaxed rep2 seq-direct {"bench": "seq", "mode": "direct", "s": 0.7399, "MBps": 1384.0} load 14.32
+r1 relaxed rep2 rand4k-dsync {"bench": "rand4k", "mode": "dsync", "s": 0.1687, "wps": 11853.6, "lat_p50_us": 81.5, "lat_p99_us": 121.0} load 14.32
+r1 relaxed rep2 build {"s":7.624} load 14.32
+r1 relaxed rep2 checkout {"s":0.875} load 14.37
+r1 relaxed rep2 npmci {"s":5.834} load 13.94
+r1 relaxed rep2 smallfiles {"s":0.631} load 13.15
+r1 relaxed rep2 docker {"s":2.297} load 13.15
+r1 relaxed stop: 1.19
+lock: taken after 13 s for disk r1 none
+r1 none rep1 seq-direct {"bench": "seq", "mode": "direct", "s": 0.1304, "MBps": 7851.7} load 10.72
+r1 none rep1 rand4k-dsync {"bench": "rand4k", "mode": "dsync", "s": 0.3023, "wps": 6616.6, "lat_p50_us": 159.9, "lat_p99_us": 211.1} load 10.72
+r1 none rep1 build {"s":8.113} load 10.72
+r1 none rep1 checkout {"s":1.096} load 10.42
+r1 none rep1 npmci {"s":6.158} load 10.42
+r1 none rep1 smallfiles {"s":0.789} load 10.14
+r1 none rep1 docker {"s":2.442} load 10.14
+r1 none rep2 seq-direct {"bench": "seq", "mode": "direct", "s": 0.1381, "MBps": 7416.5} load 9.81
+r1 none rep2 rand4k-dsync {"bench": "rand4k", "mode": "dsync", "s": 0.3644, "wps": 5488.7, "lat_p50_us": 166.2, "lat_p99_us": 617.2} load 9.81
+r1 none rep2 build {"s":7.559} load 9.81
+r1 none rep2 checkout {"s":0.819} load 9.67
+r1 none rep2 npmci {"s":5.856} load 9.67
+r1 none rep2 smallfiles {"s":0.612} load 9.21
+r1 none rep2 docker {"s":2.165} load 9.21
+r1 none stop: 1.82
+lock: waiting for '69686 sb2' (62 s)
+lock: waiting for '69686 sb2' (125 s)
+lock: waiting for '69686 sb2' (188 s)
+lock: waiting for '69686 sb2' (250 s)
+lock: waiting for '43816 sb4 l5 fresh clone modes' (313 s)
+lock: waiting for '40114 sb3' (376 s)
+lock: waiting for '40114 sb3' (439 s)
+lock: waiting for '2045 sb3' (502 s)
+lock: taken after 528 s for disk r1 host
+r1 host rep1 seq-nocache-fsync {"bench": "seq", "mode": "nocache-fsync", "s": 0.6163, "MBps": 1661.5} load 6.71
+r1 host rep1 seq-nocache-fullfsync {"bench": "seq", "mode": "nocache-fullfsync", "s": 0.4406, "MBps": 2323.9} load 6.71
+r1 host rep1 rand4k-fsync {"bench": "rand4k", "mode": "fsync", "s": 0.3444, "wps": 5806.7, "lat_p50_us": 136.0, "lat_p99_us": 1680.8} load 6.71
+r1 host rep1 rand4k-fullfsync {"bench": "rand4k", "mode": "fullfsync", "s": 8.9056, "wps": 224.6, "lat_p50_us": 4186.1, "lat_p99_us": 7710.8} load 6.71
+r1 host rep1 build {"s":7.600} load 6.68
+r1 host rep1 checkout {"s":2.188} load 7.27
+r1 host rep1 npmci {"s":3.882} load 7.27
+r1 host rep1 smallfiles {"s":7.684} load 7.48
+r1 host rep2 seq-nocache-fsync {"bench": "seq", "mode": "nocache-fsync", "s": 0.2653, "MBps": 3860.2} load 8.08
+r1 host rep2 seq-nocache-fullfsync {"bench": "seq", "mode": "nocache-fullfsync", "s": 0.377, "MBps": 2716.4} load 8.08
+r1 host rep2 rand4k-fsync {"bench": "rand4k", "mode": "fsync", "s": 0.3351, "wps": 5967.8, "lat_p50_us": 125.5, "lat_p99_us": 1444.9} load 8.08
+r1 host rep2 rand4k-fullfsync {"bench": "rand4k", "mode": "fullfsync", "s": 8.6868, "wps": 230.2, "lat_p50_us": 4043.4, "lat_p99_us": 8944.0} load 8.08
+r1 host rep2 build {"s":7.627} load 7.45
+r1 host rep2 checkout {"s":2.668} load 9.33
+r1 host rep2 npmci {"s":3.841} load 9.33
+r1 host rep2 smallfiles {"s":7.559} load 8.65
+lock: waiting for '84505 sb2' (63 s)
+lock: waiting for '84505 sb2' (126 s)
+lock: waiting for '84505 sb2' (189 s)
+lock: waiting for '84505 sb2' (253 s)
+lock: waiting for '84505 sb2' (316 s)
+lock: waiting for '20230 sb4 frag-host level unshared' (380 s)
+lock: waiting for '68619 sb4 frag-host level 500000' (443 s)
+lock: waiting for '68619 sb4 frag-host level 500000' (507 s)
+lock: waiting for '68619 sb4 frag-host level 500000' (570 s)
+lock: waiting for '68619 sb4 frag-host level 500000' (633 s)
+lock: waiting for '68619 sb4 frag-host level 500000' (696 s)
+lock: waiting for '68619 sb4 frag-host level 500000' (759 s)
+lock: waiting for '68619 sb4 frag-host level 500000' (822 s)
+lock: waiting for '68619 sb4 frag-host level 500000' (885 s)
+lock: waiting for '68619 sb4 frag-host level 500000' (949 s)
+lock: waiting for '68619 sb4 frag-host level 500000' (1012 s)
+lock: taken after 1021 s for disk r1 full
+r1 full rep1 seq-direct {"bench": "seq", "mode": "direct", "s": 1.3534, "MBps": 756.6} load 4.37
+r1 full rep1 rand4k-dsync {"bench": "rand4k", "mode": "dsync", "s": 9.4804, "wps": 211.0, "lat_p50_us": 4873.0, "lat_p99_us": 9883.8} load 4.37
+r1 full rep1 build {"s":7.931} load 4.64
+r1 full rep1 checkout {"s":0.959} load 5.07
+r1 full rep1 npmci {"s":5.948} load 4.90
+r1 full rep1 smallfiles {"s":0.821} load 4.91
+r1 full rep1 docker {"s":4.541} load 4.91
+r1 full rep2 seq-direct {"bench": "seq", "mode": "direct", "s": 0.8049, "MBps": 1272.2} load 5.00
+r1 full rep2 rand4k-dsync {"bench": "rand4k", "mode": "dsync", "s": 9.1767, "wps": 217.9, "lat_p50_us": 4117.0, "lat_p99_us": 9574.5} load 5.00
+r1 full rep2 build {"s":7.560} load 4.70
+r1 full rep2 checkout {"s":0.876} load 5.28
+r1 full rep2 npmci {"s":5.693} load 5.18
+r1 full rep2 smallfiles {"s":0.669} load 5.56
+r1 full rep2 docker {"s":4.206} load 5.56
+r1 full stop: 1.29
+lock: taken after 16 s for disk round 2
+r2 none rep1 seq-direct {"bench": "seq", "mode": "direct", "s": 0.1311, "MBps": 7811.6} load 5.69
+r2 none rep1 rand4k-dsync {"bench": "rand4k", "mode": "dsync", "s": 0.0978, "wps": 20444.7, "lat_p50_us": 47.7, "lat_p99_us": 66.8} load 5.69
+r2 none rep1 build {"s":7.830} load 5.69
+r2 none rep1 checkout {"s":1.004} load 6.75
+r2 none rep1 npmci {"s":5.518} load 6.75
+r2 none rep1 smallfiles {"s":0.665} load 6.36
+r2 none rep1 docker {"s":2.320} load 6.36
+r2 none rep2 seq-direct {"bench": "seq", "mode": "direct", "s": 0.4402, "MBps": 2326.3} load 6.18
+r2 none rep2 rand4k-dsync {"bench": "rand4k", "mode": "dsync", "s": 0.087, "wps": 22991.1, "lat_p50_us": 41.5, "lat_p99_us": 58.6} load 6.18
+r2 none rep2 build {"s":7.418} load 6.18
+r2 none rep2 checkout {"s":0.863} load 7.06
+r2 none rep2 npmci {"s":5.281} load 7.06
+r2 none rep2 smallfiles {"s":0.592} load 7.22
+r2 none rep2 docker {"s":2.141} load 7.22
+r2 none stop: 1.51
+r2 host rep1 seq-nocache-fsync {"bench": "seq", "mode": "nocache-fsync", "s": 0.2242, "MBps": 4568.2} load 7.04
+r2 host rep1 seq-nocache-fullfsync {"bench": "seq", "mode": "nocache-fullfsync", "s": 0.3104, "MBps": 3298.9} load 7.04
+r2 host rep1 rand4k-fsync {"bench": "rand4k", "mode": "fsync", "s": 0.2906, "wps": 6883.5, "lat_p50_us": 130.7, "lat_p99_us": 256.6} load 7.04
+r2 host rep1 rand4k-fullfsync {"bench": "rand4k", "mode": "fullfsync", "s": 8.4444, "wps": 236.8, "lat_p50_us": 4014.8, "lat_p99_us": 8260.5} load 7.04
+r2 host rep1 build {"s":7.507} load 13.83
+r2 host rep1 checkout {"s":2.273} load 14.00
+r2 host rep1 npmci {"s":3.584} load 13.44
+r2 host rep1 smallfiles {"s":7.026} load 14.81
+r2 host rep2 seq-nocache-fsync {"bench": "seq", "mode": "nocache-fsync", "s": 0.4522, "MBps": 2264.4} load 14.66
+r2 host rep2 seq-nocache-fullfsync {"bench": "seq", "mode": "nocache-fullfsync", "s": 0.2677, "MBps": 3824.9} load 14.66
+r2 host rep2 rand4k-fsync {"bench": "rand4k", "mode": "fsync", "s": 0.0466, "wps": 42880.9, "lat_p50_us": 22.7, "lat_p99_us": 33.5} load 14.66
+r2 host rep2 rand4k-fullfsync {"bench": "rand4k", "mode": "fullfsync", "s": 8.1477, "wps": 245.5, "lat_p50_us": 4004.8, "lat_p99_us": 5014.5} load 14.66
+r2 host rep2 build {"s":7.387} load 12.95
+r2 host rep2 checkout {"s":2.151} load 13.28
+r2 host rep2 npmci {"s":3.737} load 13.25
+r2 host rep2 smallfiles {"s":7.055} load 13.34
+r2 full rep1 seq-direct {"bench": "seq", "mode": "direct", "s": 0.98, "MBps": 1044.9} load 11.64
+r2 full rep1 rand4k-dsync {"bench": "rand4k", "mode": "dsync", "s": 8.5199, "wps": 234.7, "lat_p50_us": 4019.3, "lat_p99_us": 9936.3} load 11.64
+r2 full rep1 build {"s":7.965} load 11.42
+r2 full rep1 checkout {"s":1.038} load 11.00
+r2 full rep1 npmci {"s":5.840} load 11.00
+r2 full rep1 smallfiles {"s":0.774} load 10.68
+r2 full rep1 docker {"s":4.446} load 10.86
+r2 full rep2 seq-direct {"bench": "seq", "mode": "direct", "s": 0.667, "MBps": 1535.3} load 10.31
+r2 full rep2 rand4k-dsync {"bench": "rand4k", "mode": "dsync", "s": 8.4668, "wps": 236.2, "lat_p50_us": 4034.3, "lat_p99_us": 8892.5} load 10.31
+r2 full rep2 build {"s":7.655} load 9.89
+r2 full rep2 checkout {"s":0.858} load 9.78
+r2 full rep2 npmci {"s":5.817} load 9.78
+r2 full rep2 smallfiles {"s":0.777} load 9.63
+r2 full rep2 docker {"s":4.234} load 9.98
+r2 full stop: 1.40
+r2 relaxed rep1 seq-direct {"bench": "seq", "mode": "direct", "s": 0.6138, "MBps": 1668.2} load 9.24
+r2 relaxed rep1 rand4k-dsync {"bench": "rand4k", "mode": "dsync", "s": 0.1846, "wps": 10835.4, "lat_p50_us": 89.5, "lat_p99_us": 160.7} load 9.24
+r2 relaxed rep1 build {"s":8.042} load 9.24
+r2 relaxed rep1 checkout {"s":1.008} load 9.27
+r2 relaxed rep1 npmci {"s":6.230} load 9.27
+r2 relaxed rep1 smallfiles {"s":0.763} load 9.25
+r2 relaxed rep1 docker {"s":2.486} load 9.25
+r2 relaxed rep2 seq-direct {"bench": "seq", "mode": "direct", "s": 0.6436, "MBps": 1591.1} load 8.83
+r2 relaxed rep2 rand4k-dsync {"bench": "rand4k", "mode": "dsync", "s": 0.2082, "wps": 9607.4, "lat_p50_us": 102.6, "lat_p99_us": 148.0} load 8.83
+r2 relaxed rep2 build {"s":7.656} load 8.83
+r2 relaxed rep2 checkout {"s":0.879} load 9.85
+r2 relaxed rep2 npmci {"s":5.702} load 9.85
+r2 relaxed rep2 smallfiles {"s":0.686} load 9.70
+r2 relaxed rep2 docker {"s":2.276} load 9.70
+r2 relaxed stop: 1.09
+lock: waiting for '35465 sb3' (63 s)
+lock: waiting for '35465 sb3' (126 s)
+lock: waiting for '35465 sb3' (189 s)
+lock: waiting for '35465 sb3' (252 s)
+lock: waiting for '35465 sb3' (315 s)
+lock: waiting for '35465 sb3' (378 s)
+lock: waiting for '35465 sb3' (441 s)
+lock: waiting for '35465 sb3' (504 s)
+lock: waiting for '35465 sb3' (567 s)
+lock: waiting for '35465 sb3' (630 s)
+lock: waiting for '35465 sb3' (694 s)
+lock: waiting for '35465 sb3' (757 s)
+lock: waiting for '35465 sb3' (820 s)
+lock: waiting for '35465 sb3' (883 s)
+lock: waiting for '35465 sb3' (946 s)
+lock: waiting for '35465 sb3' (1009 s)
+lock: waiting for '35465 sb3' (1072 s)
+lock: waiting for '35465 sb3' (1135 s)
+lock: waiting for '35465 sb3' (1198 s)
+lock: waiting for '35465 sb3' (1261 s)
+lock: waiting for '35465 sb3' (1324 s)
+lock: waiting for '35465 sb3' (1387 s)
+lock: waiting for '35465 sb3' (1450 s)
+lock: waiting for '35465 sb3' (1513 s)
+lock: waiting for '35465 sb3'
+lock: taken after 35 s for disk round 3
+r3 host rep1 seq-nocache-fsync {"bench": "seq", "mode": "nocache-fsync", "s": 0.243, "MBps": 4214.6} load 8.52
+r3 host rep1 seq-nocache-fullfsync {"bench": "seq", "mode": "nocache-fullfsync", "s": 0.197, "MBps": 5198.4} load 8.52
+r3 host rep1 rand4k-fsync {"bench": "rand4k", "mode": "fsync", "s": 0.0459, "wps": 43571.9, "lat_p50_us": 21.6, "lat_p99_us": 34.3} load 8.52
+r3 host rep1 rand4k-fullfsync {"bench": "rand4k", "mode": "fullfsync", "s": 8.323, "wps": 240.3, "lat_p50_us": 4047.5, "lat_p99_us": 6057.0} load 8.52
+r3 host rep1 build {"s":7.302} load 8.00
+r3 host rep1 checkout {"s":2.235} load 8.16
+r3 host rep1 npmci {"s":3.574} load 7.98
+r3 host rep1 smallfiles {"s":6.873} load 8.07
+r3 host rep2 seq-nocache-fsync {"bench": "seq", "mode": "nocache-fsync", "s": 0.2071, "MBps": 4944.8} load 7.82
+r3 host rep2 seq-nocache-fullfsync {"bench": "seq", "mode": "nocache-fullfsync", "s": 0.1998, "MBps": 5124.9} load 7.82
+r3 host rep2 rand4k-fsync {"bench": "rand4k", "mode": "fsync", "s": 0.0462, "wps": 43336.5, "lat_p50_us": 22.0, "lat_p99_us": 34.5} load 7.82
+r3 host rep2 rand4k-fullfsync {"bench": "rand4k", "mode": "fullfsync", "s": 8.2914, "wps": 241.2, "lat_p50_us": 4029.0, "lat_p99_us": 7901.3} load 7.82
+r3 host rep2 build {"s":7.224} load 8.92
+r3 host rep2 checkout {"s":1.847} load 9.09
+r3 host rep2 npmci {"s":3.566} load 8.92
+r3 host rep2 smallfiles {"s":6.882} load 8.44
+r3 full rep1 seq-direct {"bench": "seq", "mode": "direct", "s": 0.5035, "MBps": 2033.7} load 6.81
+r3 full rep1 rand4k-dsync {"bench": "rand4k", "mode": "dsync", "s": 8.9454, "wps": 223.6, "lat_p50_us": 4096.3, "lat_p99_us": 9013.8} load 6.81
+r3 full rep1 build {"s":7.818} load 6.38
+r3 full rep1 checkout {"s":1.068} load 6.69
+r3 full rep1 npmci {"s":5.993} load 6.69
+r3 full rep1 smallfiles {"s":0.766} load 7.04
+r3 full rep1 docker {"s":4.427} load 7.04
+r3 full rep2 seq-direct {"bench": "seq", "mode": "direct", "s": 0.7089, "MBps": 1444.5} load 6.64
+r3 full rep2 rand4k-dsync {"bench": "rand4k", "mode": "dsync", "s": 8.765, "wps": 228.2, "lat_p50_us": 4052.9, "lat_p99_us": 8071.4} load 6.64
+r3 full rep2 build {"s":7.743} load 6.23
+r3 full rep2 checkout {"s":0.859} load 6.56
+r3 full rep2 npmci {"s":5.763} load 6.56
+r3 full rep2 smallfiles {"s":0.705} load 6.59
+r3 full rep2 docker {"s":4.272} load 6.59
+r3 full stop: 1.29
+r3 relaxed rep1 seq-direct {"bench": "seq", "mode": "direct", "s": 0.4112, "MBps": 2490.2} load 5.53
+r3 relaxed rep1 rand4k-dsync {"bench": "rand4k", "mode": "dsync", "s": 0.1674, "wps": 11950.2, "lat_p50_us": 80.7, "lat_p99_us": 120.9} load 5.24
+r3 relaxed rep1 build {"s":7.927} load 5.24
+r3 relaxed rep1 checkout {"s":1.012} load 5.71
+r3 relaxed rep1 npmci {"s":5.862} load 5.71
+r3 relaxed rep1 smallfiles {"s":0.726} load 6.03
+r3 relaxed rep1 docker {"s":2.434} load 6.03
+r3 relaxed rep2 seq-direct {"bench": "seq", "mode": "direct", "s": 0.6534, "MBps": 1567.2} load 6.03
+r3 relaxed rep2 rand4k-dsync {"bench": "rand4k", "mode": "dsync", "s": 0.159, "wps": 12579.7, "lat_p50_us": 77.2, "lat_p99_us": 103.4} load 6.03
+r3 relaxed rep2 build {"s":7.597} load 6.03
+r3 relaxed rep2 checkout {"s":0.867} load 7.10
+r3 relaxed rep2 npmci {"s":5.802} load 7.10
+r3 relaxed rep2 smallfiles {"s":0.658} load 7.25
+r3 relaxed rep2 docker {"s":2.306} load 7.25
+r3 relaxed stop: 1.19
+r3 none rep1 seq-direct {"bench": "seq", "mode": "direct", "s": 0.1678, "MBps": 6102.3} load 6.64
+r3 none rep1 rand4k-dsync {"bench": "rand4k", "mode": "dsync", "s": 0.1056, "wps": 18946.3, "lat_p50_us": 51.5, "lat_p99_us": 89.4} load 6.64
+r3 none rep1 build {"s":7.961} load 6.64
+r3 none rep1 checkout {"s":0.998} load 8.24
+r3 none rep1 npmci {"s":5.632} load 8.24
+r3 none rep1 smallfiles {"s":0.709} load 8.54
+r3 none rep1 docker {"s":2.374} load 8.54
+r3 none rep2 seq-direct {"bench": "seq", "mode": "direct", "s": 3.3649, "MBps": 304.3} load 8.66
+r3 none rep2 rand4k-dsync {"bench": "rand4k", "mode": "dsync", "s": 0.091, "wps": 21975.8, "lat_p50_us": 44.6, "lat_p99_us": 64.5} load 8.69
+r3 none rep2 build {"s":7.494} load 8.69
+r3 none rep2 checkout {"s":0.814} load 9.03
+r3 none rep2 npmci {"s":5.378} load 9.03
+r3 none rep2 smallfiles {"s":0.599} load 8.95
+r3 none rep2 docker {"s":2.101} load 8.63
+r3 none stop: 1.50
+lock: waiting for '90614 sb4 l5 500000 restores'
+lock: taken after 26 s for disk round 4
+r4 full rep1 seq-direct {"bench": "seq", "mode": "direct", "s": 1.1637, "MBps": 880.0} load 8.97
+r4 full rep1 rand4k-dsync {"bench": "rand4k", "mode": "dsync", "s": 8.4182, "wps": 237.6, "lat_p50_us": 4035.7, "lat_p99_us": 8057.5} load 8.65
+r4 full rep1 build {"s":8.104} load 8.76
+r4 full rep1 checkout {"s":1.075} load 8.66
+r4 full rep1 npmci {"s":6.356} load 8.66
+r4 full rep1 smallfiles {"s":0.796} load 8.32
+r4 full rep1 docker {"s":4.513} load 8.32
+r4 full rep2 seq-direct {"bench": "seq", "mode": "direct", "s": 0.9271, "MBps": 1104.5} load 8.22
+r4 full rep2 rand4k-dsync {"bench": "rand4k", "mode": "dsync", "s": 9.4391, "wps": 211.9, "lat_p50_us": 4366.2, "lat_p99_us": 9198.0} load 8.22
+r4 full rep2 build {"s":7.907} load 7.64
+r4 full rep2 checkout {"s":0.850} load 7.98
+r4 full rep2 npmci {"s":5.978} load 7.75
+r4 full rep2 smallfiles {"s":0.786} load 7.60
+r4 full rep2 docker {"s":4.491} load 7.60
+r4 full stop: 1.41
+r4 relaxed rep1 seq-direct {"bench": "seq", "mode": "direct", "s": 0.6314, "MBps": 1621.9} load 6.46
+r4 relaxed rep1 rand4k-dsync {"bench": "rand4k", "mode": "dsync", "s": 0.5247, "wps": 3811.8, "lat_p50_us": 198.6, "lat_p99_us": 1803.8} load 6.34
+r4 relaxed rep1 build {"s":7.956} load 6.34
+r4 relaxed rep1 checkout {"s":1.025} load 6.71
+r4 relaxed rep1 npmci {"s":5.769} load 6.71
+r4 relaxed rep1 smallfiles {"s":0.755} load 6.53
+r4 relaxed rep1 docker {"s":2.493} load 6.53
+r4 relaxed rep2 seq-direct {"bench": "seq", "mode": "direct", "s": 0.7271, "MBps": 1408.4} load 6.53
+r4 relaxed rep2 rand4k-dsync {"bench": "rand4k", "mode": "dsync", "s": 0.691, "wps": 2894.3, "lat_p50_us": 221.3, "lat_p99_us": 2255.0} load 6.53
+r4 relaxed rep2 build {"s":7.609} load 6.41
+r4 relaxed rep2 checkout {"s":0.890} load 6.93
+r4 relaxed rep2 npmci {"s":5.991} load 6.93
+r4 relaxed rep2 smallfiles {"s":0.953} load 6.47
+r4 relaxed rep2 docker {"s":2.335} load 6.47
+r4 relaxed stop: 1.30
+r4 none rep1 seq-direct {"bench": "seq", "mode": "direct", "s": 0.1793, "MBps": 5712.5} load 5.67
+r4 none rep1 rand4k-dsync {"bench": "rand4k", "mode": "dsync", "s": 0.0834, "wps": 23991.1, "lat_p50_us": 38.5, "lat_p99_us": 85.8} load 5.67
+r4 none rep1 build {"s":8.442} load 5.67
+r4 none rep1 checkout {"s":0.989} load 7.13
+r4 none rep1 npmci {"s":5.921} load 7.13
+r4 none rep1 smallfiles {"s":0.744} load 7.04
+r4 none rep1 docker {"s":2.581} load 7.04
+r4 none rep2 seq-direct {"bench": "seq", "mode": "direct", "s": 0.2214, "MBps": 4625.5} load 7.67
+r4 none rep2 rand4k-dsync {"bench": "rand4k", "mode": "dsync", "s": 0.1723, "wps": 11607.7, "lat_p50_us": 48.2, "lat_p99_us": 1107.0} load 7.67
+r4 none rep2 build {"s":7.925} load 7.67
+r4 none rep2 checkout {"s":0.892} load 8.10
+r4 none rep2 npmci {"s":5.518} load 7.93
+r4 none rep2 smallfiles {"s":0.635} load 7.94
+r4 none rep2 docker {"s":2.123} load 7.94
+r4 none stop: 1.51
+r4 host rep1 seq-nocache-fsync {"bench": "seq", "mode": "nocache-fsync", "s": 0.3221, "MBps": 3179.4} load 7.78
+r4 host rep1 seq-nocache-fullfsync {"bench": "seq", "mode": "nocache-fullfsync", "s": 0.3493, "MBps": 2931.2} load 7.78
+r4 host rep1 rand4k-fsync {"bench": "rand4k", "mode": "fsync", "s": 0.4526, "wps": 4418.6, "lat_p50_us": 148.8, "lat_p99_us": 2001.2} load 7.78
+r4 host rep1 rand4k-fullfsync {"bench": "rand4k", "mode": "fullfsync", "s": 19.2004, "wps": 104.2, "lat_p50_us": 8681.5, "lat_p99_us": 16524.8} load 7.78
+r4 host rep1 build {"s":7.683} load 6.70
+r4 host rep1 checkout {"s":4.402} load 7.51
+r4 host rep1 npmci {"s":3.824} load 7.31
+r4 host rep1 smallfiles {"s":7.722} load 7.68
+r4 host rep2 seq-nocache-fsync {"bench": "seq", "mode": "nocache-fsync", "s": 1.074, "MBps": 953.4} load 7.62
+r4 host rep2 seq-nocache-fullfsync {"bench": "seq", "mode": "nocache-fullfsync", "s": 0.3698, "MBps": 2768.9} load 7.33
+r4 host rep2 rand4k-fsync {"bench": "rand4k", "mode": "fsync", "s": 0.0462, "wps": 43278.6, "lat_p50_us": 22.0, "lat_p99_us": 31.8} load 7.33
+r4 host rep2 rand4k-fullfsync {"bench": "rand4k", "mode": "fullfsync", "s": 8.6515, "wps": 231.2, "lat_p50_us": 4055.9, "lat_p99_us": 8202.1} load 7.33
+r4 host rep2 build {"s":7.436} load 6.59
+r4 host rep2 checkout {"s":2.108} load 7.27
+r4 host rep2 npmci {"s":3.711} load 7.27
+r4 host rep2 smallfiles {"s":7.616} load 6.68
+lock: waiting for '84451 sb4 l5 100000 clone modes'
+lock: taken after 65 s for disk round 5
+r5 relaxed rep1 seq-direct {"bench": "seq", "mode": "direct", "s": 1.2476, "MBps": 820.8} load 5.06
+r5 relaxed rep1 rand4k-dsync {"bench": "rand4k", "mode": "dsync", "s": 0.1614, "wps": 12392.1, "lat_p50_us": 70.7, "lat_p99_us": 131.2} load 5.06
+r5 relaxed rep1 build {"s":8.037} load 5.06
+r5 relaxed rep1 checkout {"s":1.031} load 5.98
+r5 relaxed rep1 npmci {"s":6.536} load 5.98
+r5 relaxed rep1 smallfiles {"s":0.890} load 6.14
+r5 relaxed rep1 docker {"s":2.549} load 6.14
+r5 relaxed rep2 seq-direct {"bench": "seq", "mode": "direct", "s": 1.0837, "MBps": 944.9} load 6.05
+r5 relaxed rep2 rand4k-dsync {"bench": "rand4k", "mode": "dsync", "s": 0.172, "wps": 11629.3, "lat_p50_us": 81.1, "lat_p99_us": 160.7} load 6.05
+r5 relaxed rep2 build {"s":7.767} load 6.05
+r5 relaxed rep2 checkout {"s":0.893} load 6.88
+r5 relaxed rep2 npmci {"s":5.805} load 6.88
+r5 relaxed rep2 smallfiles {"s":0.636} load 6.65
+r5 relaxed rep2 docker {"s":2.301} load 6.65
+r5 relaxed stop: 1.19
+r5 none rep1 seq-direct {"bench": "seq", "mode": "direct", "s": 0.1531, "MBps": 6689.0} load 5.76
+r5 none rep1 rand4k-dsync {"bench": "rand4k", "mode": "dsync", "s": 0.1013, "wps": 19736.1, "lat_p50_us": 49.1, "lat_p99_us": 90.4} load 5.76
+r5 none rep1 build {"s":7.971} load 5.76
+r5 none rep1 checkout {"s":1.041} load 6.79
+r5 none rep1 npmci {"s":6.017} load 6.79
+r5 none rep1 smallfiles {"s":0.576} load 6.81
+r5 none rep1 docker {"s":2.353} load 6.81
+r5 none rep2 seq-direct {"bench": "seq", "mode": "direct", "s": 0.392, "MBps": 2612.5} load 6.90
+r5 none rep2 rand4k-dsync {"bench": "rand4k", "mode": "dsync", "s": 0.0975, "wps": 20515.0, "lat_p50_us": 47.4, "lat_p99_us": 92.7} load 6.90
+r5 none rep2 build {"s":7.775} load 6.90
+r5 none rep2 checkout {"s":0.906} load 7.55
+r5 none rep2 npmci {"s":5.664} load 7.26
+r5 none rep2 smallfiles {"s":0.606} load 7.32
+r5 none rep2 docker {"s":2.076} load 7.32
+r5 none stop: 1.61
+r5 host rep1 seq-nocache-fsync {"bench": "seq", "mode": "nocache-fsync", "s": 0.1815, "MBps": 5643.2} load 7.06
+r5 host rep1 seq-nocache-fullfsync {"bench": "seq", "mode": "nocache-fullfsync", "s": 0.4295, "MBps": 2384.2} load 7.06
+r5 host rep1 rand4k-fsync {"bench": "rand4k", "mode": "fsync", "s": 0.0448, "wps": 44668.8, "lat_p50_us": 21.6, "lat_p99_us": 30.6} load 7.06
+r5 host rep1 rand4k-fullfsync {"bench": "rand4k", "mode": "fullfsync", "s": 8.9083, "wps": 224.5, "lat_p50_us": 4065.5, "lat_p99_us": 7930.3} load 7.06
+r5 host rep1 build {"s":7.322} load 8.50
+r5 host rep1 checkout {"s":1.859} load 8.62
+r5 host rep1 npmci {"s":3.750} load 8.57
+r5 host rep1 smallfiles {"s":8.291} load 7.70
+r5 host rep2 seq-nocache-fsync {"bench": "seq", "mode": "nocache-fsync", "s": 0.2075, "MBps": 4934.8} load 7.65
+r5 host rep2 seq-nocache-fullfsync {"bench": "seq", "mode": "nocache-fullfsync", "s": 0.2426, "MBps": 4221.8} load 7.65
+r5 host rep2 rand4k-fsync {"bench": "rand4k", "mode": "fsync", "s": 0.0447, "wps": 44753.9, "lat_p50_us": 21.9, "lat_p99_us": 32.9} load 7.65
+r5 host rep2 rand4k-fullfsync {"bench": "rand4k", "mode": "fullfsync", "s": 8.3576, "wps": 239.3, "lat_p50_us": 4027.8, "lat_p99_us": 7967.8} load 7.65
+r5 host rep2 build {"s":7.264} load 7.83
+r5 host rep2 checkout {"s":2.127} load 9.26
+r5 host rep2 npmci {"s":3.586} load 9.26
+r5 host rep2 smallfiles {"s":8.298} load 8.62
+r5 full rep1 seq-direct {"bench": "seq", "mode": "direct", "s": 0.7607, "MBps": 1346.1} load 6.71
+r5 full rep1 rand4k-dsync {"bench": "rand4k", "mode": "dsync", "s": 9.131, "wps": 219.0, "lat_p50_us": 4121.3, "lat_p99_us": 9892.5} load 6.71
+r5 full rep1 build {"s":7.877} load 6.14
+r5 full rep1 checkout {"s":1.025} load 6.53
+r5 full rep1 npmci {"s":5.902} load 6.17
+r5 full rep1 smallfiles {"s":0.833} load 6.23
+r5 full rep1 docker {"s":4.557} load 6.23
+r5 full rep2 seq-direct {"bench": "seq", "mode": "direct", "s": 0.928, "MBps": 1103.5} load 6.21
+r5 full rep2 rand4k-dsync {"bench": "rand4k", "mode": "dsync", "s": 9.4803, "wps": 211.0, "lat_p50_us": 4322.8, "lat_p99_us": 10996.4} load 6.21
+r5 full rep2 build {"s":7.760} load 5.87
+r5 full rep2 checkout {"s":0.912} load 6.09
+r5 full rep2 npmci {"s":6.918} load 6.09
+r5 full rep2 smallfiles {"s":0.985} load 6.56
+r5 full rep2 docker {"s":5.017} load 6.56
+r5 full stop: 1.40
+lock: waiting for '84451 sb4 l5 100000 delta'
+lock: taken after 14 s for disk round 6
+r6 none rep1 seq-direct {"bench": "seq", "mode": "direct", "s": 0.1184, "MBps": 8647.5} load 6.03
+r6 none rep1 rand4k-dsync {"bench": "rand4k", "mode": "dsync", "s": 0.0792, "wps": 25240.1, "lat_p50_us": 38.8, "lat_p99_us": 56.2} load 6.03
+r6 none rep1 build {"s":8.422} load 6.03
+r6 none rep1 checkout {"s":1.097} load 6.35
+r6 none rep1 npmci {"s":6.122} load 6.08
+r6 none rep1 smallfiles {"s":0.841} load 6.15
+r6 none rep1 docker {"s":2.480} load 6.15
+r6 none rep2 seq-direct {"bench": "seq", "mode": "direct", "s": 0.4503, "MBps": 2274.1} load 6.15
+r6 none rep2 rand4k-dsync {"bench": "rand4k", "mode": "dsync", "s": 0.076, "wps": 26300.7, "lat_p50_us": 36.2, "lat_p99_us": 62.9} load 8.14
+r6 none rep2 build {"s":7.949} load 8.14
+r6 none rep2 checkout {"s":0.831} load 8.61
+r6 none rep2 npmci {"s":5.587} load 8.61
+r6 none rep2 smallfiles {"s":0.619} load 8.14
+r6 none rep2 docker {"s":2.207} load 8.14
+r6 none stop: 2.03
+r6 host rep1 seq-nocache-fsync {"bench": "seq", "mode": "nocache-fsync", "s": 0.5059, "MBps": 2024.3} load 8.21
+r6 host rep1 seq-nocache-fullfsync {"bench": "seq", "mode": "nocache-fullfsync", "s": 0.6303, "MBps": 1624.5} load 8.21
+r6 host rep1 rand4k-fsync {"bench": "rand4k", "mode": "fsync", "s": 0.2918, "wps": 6853.3, "lat_p50_us": 127.5, "lat_p99_us": 226.9} load 8.21
+r6 host rep1 rand4k-fullfsync {"bench": "rand4k", "mode": "fullfsync", "s": 8.5698, "wps": 233.4, "lat_p50_us": 4047.0, "lat_p99_us": 8085.2} load 8.21
+r6 host rep1 build {"s":7.719} load 8.16
+r6 host rep1 checkout {"s":2.549} load 8.47
+r6 host rep1 npmci {"s":4.033} load 8.27
+r6 host rep1 smallfiles {"s":8.011} load 7.93
+r6 host rep2 seq-nocache-fsync {"bench": "seq", "mode": "nocache-fsync", "s": 0.3156, "MBps": 3244.8} load 8.31
+r6 host rep2 seq-nocache-fullfsync {"bench": "seq", "mode": "nocache-fullfsync", "s": 0.2728, "MBps": 3754.2} load 8.31
+r6 host rep2 rand4k-fsync {"bench": "rand4k", "mode": "fsync", "s": 0.3016, "wps": 6632.3, "lat_p50_us": 123.3, "lat_p99_us": 1432.6} load 8.31
+r6 host rep2 rand4k-fullfsync {"bench": "rand4k", "mode": "fullfsync", "s": 8.8478, "wps": 226.0, "lat_p50_us": 4057.4, "lat_p99_us": 8039.5} load 8.31
+r6 host rep2 build {"s":7.382} load 7.73
+r6 host rep2 checkout {"s":2.382} load 8.47
+r6 host rep2 npmci {"s":3.703} load 8.67
+r6 host rep2 smallfiles {"s":8.526} load 8.62
+r6 full rep1 seq-direct {"bench": "seq", "mode": "direct", "s": 1.0889, "MBps": 940.4} load 8.66
+r6 full rep1 rand4k-dsync {"bench": "rand4k", "mode": "dsync", "s": 9.4349, "wps": 212.0, "lat_p50_us": 4673.6, "lat_p99_us": 11855.3} load 8.05
+r6 full rep1 build {"s":7.905} load 7.52
+r6 full rep1 checkout {"s":1.037} load 7.72
+r6 full rep1 npmci {"s":6.134} load 7.72
+r6 full rep1 smallfiles {"s":0.828} load 7.51
+r6 full rep1 docker {"s":4.498} load 7.51
+r6 full rep2 seq-direct {"bench": "seq", "mode": "direct", "s": 1.1655, "MBps": 878.6} load 7.07
+r6 full rep2 rand4k-dsync {"bench": "rand4k", "mode": "dsync", "s": 9.0972, "wps": 219.8, "lat_p50_us": 4091.8, "lat_p99_us": 10176.7} load 7.07
+r6 full rep2 build {"s":7.605} load 6.85
+r6 full rep2 checkout {"s":0.885} load 7.10
+r6 full rep2 npmci {"s":6.056} load 7.10
+r6 full rep2 smallfiles {"s":0.722} load 7.26
+r6 full rep2 docker {"s":4.302} load 7.26
+r6 full stop: 1.40
+r6 relaxed rep1 seq-direct {"bench": "seq", "mode": "direct", "s": 0.546, "MBps": 1875.4} load 7.24
+r6 relaxed rep1 rand4k-dsync {"bench": "rand4k", "mode": "dsync", "s": 0.287, "wps": 6967.6, "lat_p50_us": 93.4, "lat_p99_us": 189.8} load 7.24
+r6 relaxed rep1 build {"s":10.019} load 7.24
+r6 relaxed rep1 checkout {"s":1.247} load 9.30
+r6 relaxed rep1 npmci {"s":8.333} load 9.68
+r6 relaxed rep1 smallfiles {"s":1.105} load 10.18
+r6 relaxed rep1 docker {"s":3.660} load 10.89
+r6 relaxed rep2 seq-direct {"bench": "seq", "mode": "direct", "s": 0.8372, "MBps": 1223.1} load 10.89
+r6 relaxed rep2 rand4k-dsync {"bench": "rand4k", "mode": "dsync", "s": 0.3451, "wps": 5796.0, "lat_p50_us": 129.5, "lat_p99_us": 437.1} load 11.30
+r6 relaxed rep2 build {"s":11.816} load 11.30
+r6 relaxed rep2 checkout {"s":1.001} load 13.49
+r6 relaxed rep2 npmci {"s":7.933} load 13.49
+r6 relaxed rep2 smallfiles {"s":0.953} load 14.58
+r6 relaxed rep2 docker {"s":3.200} load 14.58
+r6 relaxed stop: 1.33
