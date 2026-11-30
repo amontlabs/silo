@@ -2,8 +2,9 @@
 
 The public site at [silo.amontlabs.com](https://silo.amontlabs.com), built with Vite. It has two pages:
 
-- **Home** (`index.html`, `src/style.css`, `src/home.ts`): the strip into the Workshop, the headline and pitch with the three-video hero stage (`First sight` 0:59, `Product overview` 5:20, `Technical overview` 5:08 in `public/videos/`, shareable via `?watch=overview` and `?watch=architecture`), the auto-mode vs. Silo shift comparison, six feature cards, the extensible core band, a "go deeper" strip, and the development notice. Nothing on the home page is read from the plan.
-  - Every diagram is inline SVG using the shared theme variables from `src/site.css`.
+- **Home** (`index.html`, `src/style.css`, `src/home.ts`, `src/trilogy/`): the Workshop strip, headline and pitch, live three-film walkthrough stage (`First sight` 0:59, `Product overview` 5:20, `Technical overview` 5:08), auto-mode comparison, six feature cards, extensible core band, deeper links, and development notice. Nothing on the home page is read from the plan.
+  - The hero walkthroughs render as live Light/Dark vector scenes synced to stereo audio in `public/audio/`, shareable via `?watch=overview` and `?watch=architecture`. Export a standalone 1080p MP4 with `npm --prefix website run export-video`.
+  - Every schematic diagram is inline SVG using the shared theme variables from `src/site.css`.
   - After changing the home page, with the dev server running, run `npm --prefix website run home-check` (`npm test` does not run it).
 - **Workshop** (`workshop/index.html`, `src/workshop/`), at [silo.amontlabs.com/workshop](https://silo.amontlabs.com/workshop): public showcase of Silo's architecture, capabilities, technical guarantees, and community proposals across three views:
   1. **Map**: planar left-to-right spatial SVG diagram (`Outside · Your Mac` → `Inside · Isolated VMs` → `The boundary` → `World`) over the `Verification bedrock` bar, with an inline part inspector below it and a responsive card stack on narrow viewports (or non-Silo fixture plans).

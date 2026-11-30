@@ -61,7 +61,6 @@
     <link rel="preload" href="/fonts/ibm-plex-serif-400-normal.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="preload" href="/fonts/ibm-plex-sans-400-normal.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="preload" href="/fonts/ibm-plex-mono-400-normal.woff2" as="font" type="font/woff2" crossorigin />
-    <link rel="preload" href="/videos/poster-teaser.jpg" as="image" />
     <link rel="stylesheet" href="/fonts/fonts.css" />
     <link rel="stylesheet" href="/src/site.css" />
     <link rel="stylesheet" href="/src/style.css" />
@@ -80,8 +79,16 @@
         <symbol id="out" viewBox="0 0 9 9"><path d="M2 7 7.5 1.5M3.2 1.5h4.3v4.3" /></symbol>
         <symbol id="go" viewBox="0 0 13 13"><path d="M2 6.5h9M7.5 3 11 6.5 7.5 10" /></symbol>
         <symbol id="play-mark" viewBox="0 0 16 16"><path d="M4.5 2.75 13 8l-8.5 5.25Z" fill="currentColor" stroke="none" /></symbol>
+        <symbol id="pause-mark" viewBox="0 0 16 16"><rect x="3.5" y="2.75" width="3" height="10.5" rx="0.8" fill="currentColor" stroke="none" /><rect x="9.5" y="2.75" width="3" height="10.5" rx="0.8" fill="currentColor" stroke="none" /></symbol>
+        <symbol id="vol-on" viewBox="0 0 16 16"><path d="M2.5 6h2.6l3.4-2.8v9.6L5.1 10H2.5Z" fill="currentColor" stroke="none" /><path d="M11 5.6a3.4 3.4 0 0 1 0 4.8M12.8 3.8a6 6 0 0 1 0 8.4" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" /></symbol>
+        <symbol id="vol-off" viewBox="0 0 16 16"><path d="M2.5 6h2.6l3.4-2.8v9.6L5.1 10H2.5Z" fill="currentColor" stroke="none" /><path d="m10.6 5.8 3.6 4.4M14.2 5.8l-3.6 4.4" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" /></symbol>
+        <symbol id="fs-enter" viewBox="0 0 16 16"><path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" /></symbol>
+        <symbol id="fs-exit" viewBox="0 0 16 16"><path d="M6 2.5V6H2.5M13.5 6H10V2.5M10 13.5V10h3.5M2.5 10H6v3.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" /></symbol>
         <symbol id="replay-mark" viewBox="0 0 16 16">
           <path d="M3.2 8a4.8 4.8 0 1 0 1.4-3.4L3 6.2M3 2.8v3.4h3.4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+        </symbol>
+        <symbol id="chevron-down" viewBox="0 0 12 12">
+          <path d="M2.5 4.25 6 7.75l3.5-3.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
         </symbol>
       </defs>
     </svg>
@@ -125,52 +132,34 @@
             </p>
           </div>
 
-          <div class="stage" id="watch" data-video-stage data-active="teaser">
-            <figure class="stage-frame" aria-labelledby="hero-title" aria-describedby="stage-caption">
+          <div class="stage is-idle" id="watch" data-video-stage data-active="teaser">
+            <figure class="stage-frame" id="stage-panel" role="tabpanel" aria-labelledby="tab-teaser" aria-describedby="stage-caption">
               <figcaption class="sr-only" id="stage-caption">
-                Three narrated videos introduce Silo: First sight (0:59), Product overview (5:20), and Technical overview (5:08).
+                Three interactive narrated walkthroughs introduce Silo: First sight (0:59), Product overview (5:20), and Technical overview (5:08).
               </figcaption>
-              <div class="stage-viewport">
-                <video
-                  class="stage-video"
-                  data-video-player
-                  src="/videos/silo-teaser.mp4"
-                  poster="/videos/poster-teaser.jpg"
-                  controls
-                  playsinline
-                  preload="metadata"
-                  width="1920"
-                  height="1080"
-                ></video>
-                <div class="stage-cover" data-video-cover>
-                  <img
-                    class="stage-poster"
-                    data-video-poster
-                    src="/videos/poster-teaser.jpg"
-                    alt=""
-                    width="1600"
-                    height="900"
-                    fetchpriority="high"
-                  />
-                  <div class="stage-scrim" aria-hidden="true"></div>
-                  <button
-                    class="stage-play"
-                    type="button"
-                    data-video-play
-                    aria-label="Play First sight, 59 seconds"
-                  >
-                    <span class="stage-play-disc" aria-hidden="true">
-                      <svg class="stage-play-icon" viewBox="0 0 16 16"><use href="#play-mark" /></svg>
-                    </span>
-                    <span class="stage-play-copy">
-                      <span class="stage-play-title" data-video-play-title>Watch first sight</span>
-                      <span class="stage-play-meta" data-video-play-meta>0:59 · narrated with subtitles</span>
-                    </span>
-                  </button>
-                </div>
+              <div class="stage-viewport" data-stage-viewport>
+                <div class="stage-canvas" data-stage-canvas aria-hidden="true"></div>
+                <audio
+                  class="stage-audio"
+                  data-stage-audio
+                  src="/audio/silo-teaser.m4a"
+                  preload="none"
+                ></audio>
+                <button
+                  class="stage-play"
+                  type="button"
+                  data-video-play
+                  aria-label="Play First sight, 59 seconds"
+                >
+                  <span class="stage-play-disc" aria-hidden="true">
+                    <svg class="stage-play-icon" viewBox="0 0 16 16"><use href="#play-mark" /></svg>
+                  </span>
+                  <span class="stage-play-copy">
+                    <span class="stage-play-title" data-video-play-title>Play first sight</span>
+                    <span class="stage-play-meta" data-video-play-meta>0:59 · narrated</span>
+                  </span>
+                </button>
                 <div class="stage-ended" data-video-ended hidden>
-                  <p class="stage-ended-label" data-video-ended-label>Finished First sight</p>
-                  <p class="stage-ended-heading" data-video-ended-heading>See the full product in action.</p>
                   <div class="stage-ended-actions">
                     <button class="button primary" type="button" data-video-next>
                       <span data-video-next-label>Watch product overview (5:20)</span>
@@ -187,15 +176,117 @@
                   </div>
                 </div>
               </div>
+              <div class="stage-sub" data-stage-subtitle></div>
             </figure>
 
-            <div class="reel-tabs" role="tablist" aria-label="Silo videos">
+            <div class="stage-controls" data-stage-controls>
+              <div
+                class="stage-scrub"
+                data-stage-scrub
+                role="slider"
+                tabindex="0"
+                aria-label="Playback position"
+                aria-valuemin="0"
+                aria-valuemax="59"
+                aria-valuenow="0"
+                aria-valuetext="0:00 of 0:59"
+              >
+                <div class="stage-scrub-track">
+                  <div class="stage-scrub-buffer" aria-hidden="true"></div>
+                  <div class="stage-scrub-hover" data-stage-scrub-hover aria-hidden="true"></div>
+                  <div class="stage-scrub-fill" data-stage-scrub-fill></div>
+                  <div class="stage-ticks" data-stage-ticks aria-hidden="true"></div>
+                  <span class="stage-scrub-thumb" data-stage-scrub-thumb aria-hidden="true"></span>
+                </div>
+                <span class="stage-tip" data-stage-tip aria-hidden="true"></span>
+              </div>
+              <div class="stage-bar">
+                <div class="stage-bar-left">
+                  <button
+                    class="stage-btn stage-toggle"
+                    type="button"
+                    data-stage-toggle
+                    aria-label="Play"
+                    title="Play (Space)"
+                  >
+                    <svg class="stage-btn-icon is-play" viewBox="0 0 16 16" aria-hidden="true"><use href="#play-mark" /></svg>
+                    <svg class="stage-btn-icon is-pause" viewBox="0 0 16 16" aria-hidden="true"><use href="#pause-mark" /></svg>
+                    <span class="stage-toggle-label" data-stage-toggle-label>Play</span>
+                  </button>
+                  <span class="stage-time" data-stage-time><span data-stage-time-now>0:59</span><span class="stage-time-total" data-stage-time-total></span></span>
+                  <div class="stage-chapter-wrap" data-stage-chapter-wrap>
+                    <button
+                      class="stage-chapter-btn"
+                      type="button"
+                      data-stage-chapter-btn
+                      aria-haspopup="menu"
+                      aria-expanded="false"
+                      aria-controls="stage-chapter-menu"
+                    >
+                      <span class="stage-chapter" data-stage-chapter></span>
+                      <svg class="stage-caret" viewBox="0 0 12 12" aria-hidden="true"><use href="#chevron-down" /></svg>
+                    </button>
+                    <div class="stage-chapter-menu" id="stage-chapter-menu" role="menu" aria-label="Chapters" data-stage-chapter-menu hidden></div>
+                  </div>
+                </div>
+                <div class="stage-bar-right">
+                  <button
+                    class="stage-btn stage-btn-text"
+                    type="button"
+                    data-stage-transcript-btn
+                    aria-expanded="false"
+                    aria-controls="stage-transcript"
+                    title="Toggle transcript"
+                  >Transcript</button>
+                  <button
+                    class="stage-btn stage-btn-text is-on"
+                    type="button"
+                    data-stage-cc
+                    aria-pressed="true"
+                    aria-label="CC subtitles"
+                    title="Toggle subtitles (C)"
+                  >CC</button>
+                  <button
+                    class="stage-btn stage-btn-text"
+                    type="button"
+                    data-stage-speed
+                    aria-label="Playback speed 1x"
+                    title="Playback speed"
+                  >1x</button>
+                  <button
+                    class="stage-btn"
+                    type="button"
+                    data-stage-mute
+                    aria-pressed="false"
+                    aria-label="Mute"
+                    title="Mute (M)"
+                  >
+                    <svg class="stage-btn-icon is-vol-on" viewBox="0 0 16 16" aria-hidden="true"><use href="#vol-on" /></svg>
+                    <svg class="stage-btn-icon is-vol-off" viewBox="0 0 16 16" aria-hidden="true"><use href="#vol-off" /></svg>
+                  </button>
+                  <button
+                    class="stage-btn"
+                    type="button"
+                    data-stage-fullscreen
+                    aria-pressed="false"
+                    aria-label="Fullscreen"
+                    title="Fullscreen (F)"
+                  >
+                    <svg class="stage-btn-icon is-fs-enter" viewBox="0 0 16 16" aria-hidden="true"><use href="#fs-enter" /></svg>
+                    <svg class="stage-btn-icon is-fs-exit" viewBox="0 0 16 16" aria-hidden="true"><use href="#fs-exit" /></svg>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div class="reel-tabs" role="tablist" aria-label="Silo walkthroughs">
               <button
                 class="reel-tab is-active"
                 type="button"
                 role="tab"
                 id="tab-teaser"
                 aria-selected="true"
+                aria-controls="stage-panel"
                 tabindex="0"
                 data-video-tab="teaser"
               >
@@ -204,7 +295,7 @@
                   <span class="reel-name">First sight</span>
                   <span class="reel-time">0:59</span>
                 </span>
-                <span class="reel-desc">One-minute overview</span>
+                <span class="reel-desc">The shift, outside rules &amp; rewind</span>
               </button>
               <button
                 class="reel-tab"
@@ -212,6 +303,7 @@
                 role="tab"
                 id="tab-overview"
                 aria-selected="false"
+                aria-controls="stage-panel"
                 tabindex="-1"
                 data-video-tab="overview"
               >
@@ -228,6 +320,7 @@
                 role="tab"
                 id="tab-architecture"
                 aria-selected="false"
+                aria-controls="stage-panel"
                 tabindex="-1"
                 data-video-tab="architecture"
               >
@@ -239,13 +332,16 @@
                 <span class="reel-desc">Core, boundary, policy &amp; verification</span>
               </button>
             </div>
+            <div class="stage-transcript" id="stage-transcript" data-stage-transcript hidden></div>
             <noscript>
-              <p class="stage-noscript">
-                Direct video files:
-                <a href="/videos/silo-teaser.mp4">First sight (0:59)</a>,
-                <a href="/videos/silo-overview.mp4">Product overview (5:20)</a>,
-                <a href="/videos/silo-architecture.mp4">Technical overview (5:08)</a>.
-              </p>
+              <div class="stage-noscript">
+                <p>Enable JavaScript for the interactive visual walkthroughs, or listen directly:</p>
+                <p>
+                  <a href="/audio/silo-teaser.m4a">First sight (0:59)</a>,
+                  <a href="/audio/silo-overview.m4a">Product overview (5:20)</a>,
+                  <a href="/audio/silo-architecture.m4a">Technical overview (5:08)</a>.
+                </p>
+              </div>
             </noscript>
           </div>
         </section>

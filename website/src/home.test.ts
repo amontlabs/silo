@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { VIDEO_ORDER, VIDEOS, mountStage, videoFromQuery } from './home';
+import { VIDEO_ORDER, VIDEOS, formatClock, mountStage, videoFromQuery } from './home';
 
 const read = (file: string) => readFileSync(join(process.cwd(), file), 'utf8');
 const html = read('index.html');
@@ -9,6 +9,11 @@ const css = read('src/style.css');
 const script = read('src/home.ts');
 const theme = read('public/theme.js');
 const workshop = read('workshop/index.html');
+const filmSources = [
+  read('src/trilogy/films/teaser.ts'),
+  read('src/trilogy/films/overview.ts'),
+  read('src/trilogy/films/architecture.ts'),
+];
 
 const HEADLINE = 'Your agents work at full speed in computers of their own.';
 const DESCRIPTION =
@@ -21,6 +26,7 @@ const text = (selector: string, from: Document = doc) =>
 
 afterEach(() => {
   vi.restoreAllMocks();
+  window.localStorage.clear();
   document.body.innerHTML = '';
   window.history.replaceState(null, '', '/');
 });
@@ -38,7 +44,7 @@ describe('the home page', () => {
     expect(doc.querySelector('meta[property="og:title"]')?.getAttribute('content')).toBe('Silo');
   });
 
-  it('orders the Workshop strip, hero video stage, shift, features, extensions, deeper links and notice', () => {
+  it('orders the Workshop strip, hero stage, shift, features, extensions, deeper links and notice', () => {
     const blocks = [...doc.querySelectorAll('main > *')].map((node) => `${node.tagName}.${node.className.split(' ')[0]}`);
     expect(blocks).toEqual([
       'A.strip',
@@ -59,16 +65,14 @@ describe('the home page', () => {
     expect([...doc.querySelectorAll('script[type="module"]')].map((node) => node.getAttribute('src'))).toEqual(['/src/home.ts']);
   });
 
-  it('ships all three trilogy videos and poster images in public/videos/', () => {
+  it('ships all three trilogy audio tracks in public/audio/ with no legacy MP4 embeds', () => {
     for (const id of VIDEO_ORDER) {
       const entry = VIDEOS[id];
-      expect(existsSync(join(process.cwd(), 'public', entry.src)), entry.src).toBe(true);
-      expect(existsSync(join(process.cwd(), 'public', entry.poster)), entry.poster).toBe(true);
+      expect(existsSync(join(process.cwd(), 'public', entry.audioSrc)), entry.audioSrc).toBe(true);
     }
-    const video = doc.querySelector<HTMLVideoElement>('[data-video-player]')!;
-    expect(video.getAttribute('src')).toBe(VIDEOS.teaser.src);
-    expect(video.getAttribute('poster')).toBe(VIDEOS.teaser.poster);
-    expect(video.hasAttribute('controls')).toBe(true);
+    expect(doc.querySelector('video')).toBeNull();
+    const audio = doc.querySelector<HTMLAudioElement>('[data-stage-audio]')!;
+    expect(audio.getAttribute('src')).toBe(VIDEOS.teaser.audioSrc);
     expect(text('[data-video-tab] .reel-name')).toEqual(['First sight', 'Product overview', 'Technical overview']);
     expect(text('[data-video-tab] .reel-time')).toEqual(['0:59', '5:20', '5:08']);
   });
@@ -117,11 +121,15 @@ describe('the home page', () => {
     expect(bodyText).not.toMatch(/sandbox|\bsafe\b|\bsecure\b|\bproven\b|dashboard|monitor|observab|operating system for agents|\broot\b/i);
   });
 
-  it('takes every colour in main, style.css and home.ts from theme CSS variables', () => {
+  it('takes every colour in main, style.css, home.ts and trilogy films from theme CSS variables', () => {
     const mainMarkup = html.slice(html.indexOf('<main'));
     expect(mainMarkup).not.toMatch(/(?:fill|stroke|style)="[^"]*#[0-9a-f]{3,8}/i);
     expect(script).not.toMatch(/#[0-9a-f]{3,8}\b/i);
     expect(css.replace(/\/\*[\s\S]*?\*\//g, '')).not.toMatch(/#[0-9a-f]{3,8}\b|rgba?\(|hsla?\(/i);
+    for (const src of filmSources) {
+      expect(src).not.toMatch(/(?:fill|stroke|color|background|stop-color|border[^:]*)\s*[:=]\s*["']?[^"']*#[0-9a-f]{3,8}\b|rgba?\(/i);
+      expect(src).not.toMatch(/corner-mark|corner-tag/i);
+    }
   });
 
   it('keeps no unused class or id selectors in src/style.css', () => {
@@ -167,42 +175,49 @@ describe('the home page', () => {
   });
 });
 
-describe('trilogy video stage', () => {
+describe('live trilogy stage', () => {
   const setup = (search = '') => {
     window.history.replaceState(null, '', `/${search}`);
     document.body.innerHTML = parse(html).body.innerHTML;
-    const player = document.querySelector<HTMLVideoElement>('[data-video-player]')!;
-    const playSpy = vi.spyOn(player, 'play').mockImplementation(() => Promise.resolve());
-    const pauseSpy = vi.spyOn(player, 'pause').mockImplementation(() => {});
-    const loadSpy = vi.spyOn(player, 'load').mockImplementation(() => {});
+    const audio = document.querySelector<HTMLAudioElement>('[data-stage-audio]')!;
+    const playSpy = vi.spyOn(audio, 'play').mockImplementation(() => Promise.resolve());
+    const pauseSpy = vi.spyOn(audio, 'pause').mockImplementation(() => {});
+    const loadSpy = vi.spyOn(audio, 'load').mockImplementation(() => {});
     const scrollSpy = vi.fn();
     document.querySelector<HTMLElement>('[data-video-stage]')!.scrollIntoView = scrollSpy;
     const controller = mountStage(document.body)!;
-    return { controller, player, playSpy, pauseSpy, loadSpy, scrollSpy };
+    return { controller, audio, playSpy, pauseSpy, loadSpy, scrollSpy };
   };
 
-  it('parses the initial video from the query string safely', () => {
+  it('formats playback timestamps and parses ?watch= safely', () => {
+    expect(formatClock(0)).toBe('0:00');
+    expect(formatClock(59.8)).toBe('0:59');
+    expect(formatClock(308)).toBe('5:08');
     expect(videoFromQuery('')).toBe('teaser');
     expect(videoFromQuery('?watch=overview')).toBe('overview');
     expect(videoFromQuery('?watch=architecture')).toBe('architecture');
     expect(videoFromQuery('?watch=unknown')).toBe('teaser');
   });
 
-  it('opens on the video named by ?watch=', () => {
-    const { controller, player } = setup('?watch=architecture');
+  it('mounts the live vector stage with zero corner watermarks and opens on ?watch=', () => {
+    const { controller, audio } = setup('?watch=architecture');
     expect(controller.active()).toBe('architecture');
-    expect(player.getAttribute('src')).toBe(VIDEOS.architecture.src);
-    expect(player.getAttribute('poster')).toBe(VIDEOS.architecture.poster);
+    expect(audio.getAttribute('src')).toBe(VIDEOS.architecture.audioSrc);
+    expect(document.querySelector('.trilogy-root.is-blueprint')).not.toBeNull();
+    expect(document.querySelector('.st-scene-layer.is-active')).not.toBeNull();
+    expect(document.querySelector('#corner-mark, #corner-tag')).toBeNull();
     expect(document.querySelector('#tab-architecture')?.getAttribute('aria-selected')).toBe('true');
     expect(document.querySelector('#tab-teaser')?.getAttribute('aria-selected')).toBe('false');
+    controller.destroy();
   });
 
-  it('switches videos on tab click and keyboard arrows and keeps the URL in sync', () => {
-    const { controller, player } = setup();
+  it('switches films on tab click and keyboard arrows and keeps the URL in sync', () => {
+    const { controller, audio } = setup();
     document.querySelector<HTMLButtonElement>('#tab-overview')!.click();
     expect(controller.active()).toBe('overview');
-    expect(player.getAttribute('src')).toBe(VIDEOS.overview.src);
+    expect(audio.getAttribute('src')).toBe(VIDEOS.overview.audioSrc);
     expect(window.location.search).toBe('?watch=overview');
+    expect(document.querySelectorAll('.stage-tick').length).toBeGreaterThan(5);
 
     document.querySelector<HTMLButtonElement>('#tab-overview')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
     expect(controller.active()).toBe('architecture');
@@ -211,20 +226,73 @@ describe('trilogy video stage', () => {
     document.querySelector<HTMLButtonElement>('#tab-architecture')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true }));
     expect(controller.active()).toBe('teaser');
     expect(window.location.search).toBe('');
+    controller.destroy();
   });
 
-  it('starts playback, shows the next-film end card when finished, and advances cleanly', () => {
-    const { controller, player, playSpy } = setup();
+  it('drives play, seek, subtitles, speed, mute, end-card advance and deeper jumps cleanly', () => {
+    const { controller, audio, playSpy, scrollSpy } = setup();
     const stage = document.querySelector<HTMLElement>('[data-video-stage]')!;
     const ended = document.querySelector<HTMLElement>('[data-video-ended]')!;
     const nextBtn = document.querySelector<HTMLButtonElement>('[data-video-next]')!;
     const workshopLink = document.querySelector<HTMLAnchorElement>('[data-video-workshop]')!;
+    const sub = document.querySelector<HTMLElement>('[data-stage-subtitle]')!;
+    const ccBtn = document.querySelector<HTMLButtonElement>('[data-stage-cc]')!;
+    const speedBtn = document.querySelector<HTMLButtonElement>('[data-stage-speed]')!;
+    const muteBtn = document.querySelector<HTMLButtonElement>('[data-stage-mute]')!;
 
     document.querySelector<HTMLButtonElement>('[data-video-play]')!.click();
     expect(stage.classList.contains('is-playing')).toBe(true);
     expect(playSpy).toHaveBeenCalledTimes(1);
 
-    player.dispatchEvent(new Event('ended'));
+    controller.seek(12.5);
+    expect(sub.textContent).toBe('Silo flips the model.');
+    expect(sub.classList.contains('is-visible')).toBe(true);
+
+    ccBtn.click();
+    expect(ccBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(sub.classList.contains('is-visible')).toBe(false);
+
+    speedBtn.click();
+    expect(speedBtn.textContent).toBe('1.25x');
+    expect(audio.playbackRate).toBe(1.25);
+    expect(audio.defaultPlaybackRate).toBe(1.25);
+
+    // Clicking the already-active tab does not interrupt playback or reset position
+    document.querySelector<HTMLButtonElement>('#tab-teaser')!.click();
+    expect(stage.classList.contains('is-playing')).toBe(true);
+
+    // Chapter menu opens and jumps to a chosen chapter
+    const chapterBtn = document.querySelector<HTMLButtonElement>('[data-stage-chapter-btn]')!;
+    const chapterMenu = document.querySelector<HTMLElement>('[data-stage-chapter-menu]')!;
+    chapterBtn.click();
+    expect(chapterMenu.hidden).toBe(false);
+    const items = [...chapterMenu.querySelectorAll<HTMLButtonElement>('.stage-chapter-item')];
+    expect(items.length).toBe(6);
+    items[3].click();
+    expect(chapterMenu.hidden).toBe(true);
+    expect(document.querySelector('[data-stage-scrub]')?.getAttribute('aria-valuetext')).toContain('Outside truth');
+
+    // Slider PageDown/PageUp jumps chapters cleanly
+    const scrub = document.querySelector<HTMLElement>('[data-stage-scrub]')!;
+    scrub.dispatchEvent(new KeyboardEvent('keydown', { key: 'PageUp', bubbles: true }));
+    expect(scrub.getAttribute('aria-valuetext')).toContain('Rewind');
+
+    // Transcript drawer opens and lets clicking a line jump straight there
+    ccBtn.click(); // re-enable subtitles before verifying caption cue on transcript jump
+    const transcriptBtn = document.querySelector<HTMLButtonElement>('[data-stage-transcript-btn]')!;
+    const transcriptEl = document.querySelector<HTMLElement>('[data-stage-transcript]')!;
+    transcriptBtn.click();
+    expect(transcriptEl.hidden).toBe(false);
+    const lines = [...transcriptEl.querySelectorAll<HTMLButtonElement>('.stage-transcript-line')];
+    expect(lines.length).toBeGreaterThan(6);
+    lines[2].click();
+    expect(sub.textContent).toBe('Silo flips the model.');
+
+    muteBtn.click();
+    expect(audio.muted).toBe(true);
+    expect(muteBtn.getAttribute('aria-pressed')).toBe('true');
+
+    audio.dispatchEvent(new Event('ended'));
     expect(stage.classList.contains('is-ended')).toBe(true);
     expect(ended.hidden).toBe(false);
     expect(nextBtn.hidden).toBe(false);
@@ -233,19 +301,44 @@ describe('trilogy video stage', () => {
     nextBtn.click();
     expect(controller.active()).toBe('overview');
     expect(stage.classList.contains('is-playing')).toBe(true);
+    // Speed persists across film switch (both playbackRate and defaultPlaybackRate)
+    expect(audio.playbackRate).toBe(1.25);
+    expect(audio.defaultPlaybackRate).toBe(1.25);
     expect(playSpy).toHaveBeenCalledTimes(2);
 
-    controller.select('architecture', { autoplay: false });
-    player.dispatchEvent(new Event('ended'));
-    expect(nextBtn.hidden).toBe(true);
-    expect(workshopLink.hidden).toBe(false);
-  });
-
-  it('jumps from the deeper section to the requested video and starts playing', () => {
-    const { controller, playSpy, scrollSpy } = setup();
     document.querySelector<HTMLButtonElement>('[data-jump-video="architecture"]')!.click();
     expect(controller.active()).toBe('architecture');
     expect(scrollSpy).toHaveBeenCalledTimes(1);
-    expect(playSpy).toHaveBeenCalledTimes(1);
+    expect(playSpy).toHaveBeenCalledTimes(3);
+
+    audio.dispatchEvent(new Event('ended'));
+    expect(nextBtn.hidden).toBe(true);
+    expect(workshopLink.hidden).toBe(false);
+    controller.destroy();
+  });
+
+  it('falls back to visual clock with captions forced on if audio fails', async () => {
+    window.history.replaceState(null, '', '/');
+    document.body.innerHTML = parse(html).body.innerHTML;
+    const audio = document.querySelector<HTMLAudioElement>('[data-stage-audio]')!;
+    vi.spyOn(audio, 'play').mockImplementation(() => Promise.reject(new Error('decode failed')));
+    vi.spyOn(audio, 'pause').mockImplementation(() => {});
+    const controller = mountStage(document.body)!;
+
+    const ccBtn = document.querySelector<HTMLButtonElement>('[data-stage-cc]')!;
+    const muteBtn = document.querySelector<HTMLButtonElement>('[data-stage-mute]')!;
+    const stage = document.querySelector<HTMLElement>('[data-video-stage]')!;
+
+    // Turn captions off first, then trigger audio error + play
+    ccBtn.click();
+    expect(ccBtn.getAttribute('aria-pressed')).toBe('false');
+    audio.dispatchEvent(new Event('error'));
+    document.querySelector<HTMLButtonElement>('[data-video-play]')!.click();
+    await Promise.resolve();
+
+    expect(stage.classList.contains('is-playing')).toBe(true);
+    expect(ccBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(muteBtn.disabled).toBe(true);
+    controller.destroy();
   });
 });

@@ -1,101 +1,502 @@
-// Home page trilogy video switcher and playback controls.
-// Supports `?watch=overview` and `?watch=architecture` for direct sharing of any of the three videos.
+// Home page live trilogy stage: native vector DOM/SVG scenes synced to stereo audio.
+// Supports `?watch=overview` and `?watch=architecture` for direct sharing of any of the three films.
 
-export type VideoId = 'teaser' | 'overview' | 'architecture';
+import './trilogy/trilogy.css';
+import { TrilogyEngine, activeSubtitleAt, activeTheme } from './trilogy/engine';
+import { FILM_MODULES, FILM_ORDER, FILMS, type FilmCatalogEntry } from './trilogy/registry';
+import type { FilmId, FilmModule } from './trilogy/types';
 
-export interface VideoEntry {
-  id: VideoId;
-  title: string;
-  duration: string;
-  durationSpoken: string;
-  playLabel: string;
-  src: string;
-  poster: string;
-  endedLabel: string;
-  endedHeading: string;
-  nextId?: VideoId;
-  nextLabel?: string;
-}
+export type VideoId = FilmId;
+export type VideoEntry = FilmCatalogEntry;
+export const VIDEOS = FILMS;
+export const VIDEO_ORDER = FILM_ORDER;
 
-export const VIDEOS: Record<VideoId, VideoEntry> = {
-  teaser: {
-    id: 'teaser',
-    title: 'First sight',
-    duration: '0:59',
-    durationSpoken: '59 seconds',
-    playLabel: 'Watch first sight',
-    src: '/videos/silo-teaser.mp4',
-    poster: '/videos/poster-teaser.jpg',
-    endedLabel: 'Finished First sight',
-    endedHeading: 'See the full product in action.',
-    nextId: 'overview',
-    nextLabel: 'Watch product overview (5:20)',
-  },
-  overview: {
-    id: 'overview',
-    title: 'Product overview',
-    duration: '5:20',
-    durationSpoken: '5 minutes 20 seconds',
-    playLabel: 'Watch product overview',
-    src: '/videos/silo-overview.mp4',
-    poster: '/videos/poster-overview.jpg',
-    endedLabel: 'Finished Product overview',
-    endedHeading: 'Look inside the architecture.',
-    nextId: 'architecture',
-    nextLabel: 'Watch technical overview (5:08)',
-  },
-  architecture: {
-    id: 'architecture',
-    title: 'Technical overview',
-    duration: '5:08',
-    durationSpoken: '5 minutes 8 seconds',
-    playLabel: 'Watch technical overview',
-    src: '/videos/silo-architecture.mp4',
-    poster: '/videos/poster-architecture.jpg',
-    endedLabel: 'Finished Technical overview',
-    endedHeading: 'Follow the build in the Workshop.',
-  },
+const SPEEDS = [1, 1.25, 1.5, 2] as const;
+const STORAGE_SPEED = 'silo-trilogy-speed';
+const STORAGE_CC = 'silo-trilogy-cc';
+
+type FullscreenDocument = Document & {
+  webkitFullscreenEnabled?: boolean;
+  webkitFullscreenElement?: Element | null;
+  webkitExitFullscreen?: () => Promise<void> | void;
+};
+type FullscreenElement = HTMLElement & {
+  webkitRequestFullscreen?: () => Promise<void> | void;
 };
 
-export const VIDEO_ORDER: readonly VideoId[] = ['teaser', 'overview', 'architecture'];
-
-export function videoFromQuery(search: string): VideoId {
+export function videoFromQuery(search: string): FilmId {
   const param = new URLSearchParams(search).get('watch');
   return param === 'overview' || param === 'architecture' ? param : 'teaser';
 }
 
+export function formatClock(seconds: number): string {
+  const clamped = Math.max(0, Math.floor(Number.isFinite(seconds) ? seconds : 0));
+  const mins = Math.floor(clamped / 60);
+  const secs = clamped % 60;
+  return `${mins}:${secs < 10 ? '0' : ''}${secs}`;
+}
+
+function readStoredString(key: string): string | null {
+  try {
+    return window.localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredString(key: string, value: string): void {
+  try {
+    window.localStorage.setItem(key, value);
+  } catch {
+    /* Storage is optional in private or restricted environments. */
+  }
+}
+
 export interface StageController {
-  select(id: VideoId, options?: { autoplay?: boolean; syncUrl?: boolean }): void;
+  select(id: FilmId, options?: { autoplay?: boolean; syncUrl?: boolean }): void;
   play(): void;
-  active(): VideoId;
+  pause(): void;
+  seek(seconds: number): void;
+  active(): FilmId;
+  destroy(): void;
 }
 
 export function mountStage(root: HTMLElement = document.body): StageController | null {
   const stage = root.querySelector<HTMLElement>('[data-video-stage]');
-  const player = stage?.querySelector<HTMLVideoElement>('[data-video-player]');
-  const poster = stage?.querySelector<HTMLImageElement>('[data-video-poster]');
+  const hero = stage?.closest<HTMLElement>('.hero') ?? null;
+  const stagePanel = stage?.querySelector<HTMLElement>('.stage-frame') ?? null;
+  const viewport = stage?.querySelector<HTMLElement>('[data-stage-viewport]');
+  const canvasHost = stage?.querySelector<HTMLElement>('[data-stage-canvas]');
+  const audio = stage?.querySelector<HTMLAudioElement>('[data-stage-audio]');
+  const subtitleEl = stage?.querySelector<HTMLElement>('[data-stage-subtitle]');
   const playBtn = stage?.querySelector<HTMLButtonElement>('[data-video-play]');
   const playTitle = stage?.querySelector<HTMLElement>('[data-video-play-title]');
   const playMeta = stage?.querySelector<HTMLElement>('[data-video-play-meta]');
+  const toggleBtn = stage?.querySelector<HTMLButtonElement>('[data-stage-toggle]');
+  const toggleLabel = stage?.querySelector<HTMLElement>('[data-stage-toggle-label]');
+  const timeNowEl = stage?.querySelector<HTMLElement>('[data-stage-time-now]');
+  const timeTotalEl = stage?.querySelector<HTMLElement>('[data-stage-time-total]');
+  const chapterWrap = stage?.querySelector<HTMLElement>('[data-stage-chapter-wrap]');
+  const chapterBtn = stage?.querySelector<HTMLButtonElement>('[data-stage-chapter-btn]');
+  const chapterEl = stage?.querySelector<HTMLElement>('[data-stage-chapter]');
+  const chapterMenu = stage?.querySelector<HTMLElement>('[data-stage-chapter-menu]');
+  const scrubEl = stage?.querySelector<HTMLElement>('[data-stage-scrub]');
+  const scrubFill = stage?.querySelector<HTMLElement>('[data-stage-scrub-fill]');
+  const scrubHover = stage?.querySelector<HTMLElement>('[data-stage-scrub-hover]');
+  const scrubThumb = stage?.querySelector<HTMLElement>('[data-stage-scrub-thumb]');
+  const scrubTicks = stage?.querySelector<HTMLElement>('[data-stage-ticks]');
+  const scrubTip = stage?.querySelector<HTMLElement>('[data-stage-tip]');
+  const transcriptBtn = stage?.querySelector<HTMLButtonElement>('[data-stage-transcript-btn]');
+  const transcriptEl = stage?.querySelector<HTMLElement>('[data-stage-transcript]');
+  const ccBtn = stage?.querySelector<HTMLButtonElement>('[data-stage-cc]');
+  const speedBtn = stage?.querySelector<HTMLButtonElement>('[data-stage-speed]');
+  const muteBtn = stage?.querySelector<HTMLButtonElement>('[data-stage-mute]');
+  const fsBtn = stage?.querySelector<HTMLButtonElement>('[data-stage-fullscreen]');
   const endedBox = stage?.querySelector<HTMLElement>('[data-video-ended]');
-  const endedLabel = stage?.querySelector<HTMLElement>('[data-video-ended-label]');
-  const endedHeading = stage?.querySelector<HTMLElement>('[data-video-ended-heading]');
   const nextBtn = stage?.querySelector<HTMLButtonElement>('[data-video-next]');
   const nextLabel = stage?.querySelector<HTMLElement>('[data-video-next-label]');
   const workshopLink = stage?.querySelector<HTMLAnchorElement>('[data-video-workshop]');
   const replayBtn = stage?.querySelector<HTMLButtonElement>('[data-video-replay]');
   const tabs = [...(stage?.querySelectorAll<HTMLButtonElement>('[data-video-tab]') ?? [])];
-  if (!stage || !player || !poster || !playBtn || !endedBox || !tabs.length) return null;
 
-  let current: VideoId = videoFromQuery(window.location.search);
+  if (!stage || !viewport || !canvasHost || !audio || !playBtn || !endedBox || !tabs.length) {
+    return null;
+  }
 
-  const setState = (state: 'idle' | 'playing' | 'ended') => {
-    stage.classList.toggle('is-playing', state === 'playing');
-    stage.classList.toggle('is-ended', state === 'ended');
-    endedBox.hidden = state !== 'ended';
+  const engine = new TrilogyEngine(canvasHost);
+  let current: FilmId = videoFromQuery(window.location.search);
+  let activeModule: FilmModule = FILM_MODULES[current];
+  let initialized = false;
+  let state: 'idle' | 'playing' | 'paused' | 'ended' = 'idle';
+
+  // Restore saved CC and playback speed preferences
+  const storedCc = readStoredString(STORAGE_CC);
+  let captionsOn = storedCc === '0' ? false : true;
+  const storedSpeed = Number(readStoredString(STORAGE_SPEED));
+  let speedIndex = Math.max(0, SPEEDS.indexOf(storedSpeed as (typeof SPEEDS)[number]));
+  let muted = false;
+
+  let rafId = 0;
+  let seekFlushRaf = 0;
+  let pendingAudioSeek: number | null = null;
+  let destroyed = false;
+  let inView = true;
+
+  // Audio playback resilience state
+  let buffering = false;
+  let startingFromIdle = false;
+  let fallbackClock = false;
+  let audioUnavailable = false;
+
+  // Smoothed 60/120fps visual clock locked to audio.currentTime (or performance.now() in fallback mode)
+  let visualTime = 0;
+  let anchorAudioTime = 0;
+  let anchorPerfNow = 0;
+  let idleStartPerf = performance.now();
+
+  // Cached DOM state to eliminate per-frame attribute/text churn
+  let lastSubtitleText = '';
+  let lastChapterIndex = -1;
+  let lastChapterTitle = '';
+  let lastClockText = '';
+  let lastAriaNow = '';
+  let lastAriaMax = '';
+  let lastAriaText = '';
+  let lastTranscriptIdx = -1;
+
+  let scrubbing = false;
+  let scrubHovered = false;
+  let scrubFocused = false;
+  let wasPlayingBeforeScrub = false;
+  let chapterMenuOpen = false;
+  let transcriptOpen = false;
+  let fsQuietTimer = 0;
+
+  let chapterButtons: HTMLButtonElement[] = [];
+  let transcriptLineButtons: { btn: HTMLButtonElement; start: number; end: number }[] = [];
+
+  // Cached prefers-reduced-motion query
+  const motionQuery = typeof window !== 'undefined' ? window.matchMedia?.('(prefers-reduced-motion: reduce)') ?? null : null;
+  let reducedMotion = Boolean(motionQuery?.matches);
+  engine.setReducedMotion(reducedMotion);
+
+  const fsDoc = document as FullscreenDocument;
+  const fsStage = stage as FullscreenElement;
+  const fsSupported = Boolean(
+    (fsDoc.fullscreenEnabled || fsDoc.webkitFullscreenEnabled) &&
+      (fsStage.requestFullscreen || fsStage.webkitRequestFullscreen),
+  );
+  if (fsBtn && !fsSupported) fsBtn.hidden = true;
+
+  const duration = () => activeModule.timeline.totalDuration;
+
+  const syncScrubActive = () => {
+    stage.classList.toggle('is-scrub-active', scrubHovered || scrubFocused || scrubbing);
   };
 
-  const syncQuery = (id: VideoId) => {
+  const setBuffering = (next: boolean) => {
+    if (buffering === next) return;
+    buffering = next;
+    stage.classList.toggle('is-buffering', next);
+  };
+
+  const syncCcUi = () => {
+    if (!ccBtn) return;
+    ccBtn.setAttribute('aria-pressed', String(captionsOn));
+    ccBtn.classList.toggle('is-on', captionsOn);
+  };
+
+  const syncSpeedUi = () => {
+    const rate = SPEEDS[speedIndex];
+    audio.defaultPlaybackRate = rate;
+    audio.playbackRate = rate;
+    if (speedBtn) {
+      speedBtn.textContent = `${rate}x`;
+      speedBtn.setAttribute('aria-label', `Playback speed ${rate}x`);
+    }
+  };
+
+  const syncMuteUi = () => {
+    if (!muteBtn) return;
+    if (audioUnavailable) {
+      muteBtn.disabled = true;
+      muteBtn.classList.add('is-muted');
+      muteBtn.setAttribute('aria-pressed', 'true');
+      muteBtn.title = 'Audio unavailable (showing subtitles)';
+      return;
+    }
+    muteBtn.disabled = false;
+    muteBtn.setAttribute('aria-pressed', String(muted));
+    muteBtn.classList.toggle('is-muted', muted);
+    muteBtn.title = muted ? 'Unmute (M)' : 'Mute (M)';
+  };
+
+  const enterFallbackClock = (permanentError: boolean) => {
+    fallbackClock = true;
+    startingFromIdle = false;
+    setBuffering(false);
+    if (permanentError) audioUnavailable = true;
+    captionsOn = true;
+    syncCcUi();
+    syncMuteUi();
+    syncAnchor(visualTime);
+    updateSubtitle(visualTime);
+  };
+
+  const updateScale = () => {
+    const width = viewport.clientWidth;
+    if (width > 0) engine.setScale(width / 1920);
+  };
+
+  const hideSubtitle = () => {
+    if (!subtitleEl) return;
+    if (lastSubtitleText !== '') {
+      lastSubtitleText = '';
+      subtitleEl.textContent = '';
+    }
+    subtitleEl.classList.remove('is-visible');
+  };
+
+  const clearFsQuiet = () => {
+    if (fsQuietTimer) {
+      window.clearTimeout(fsQuietTimer);
+      fsQuietTimer = 0;
+    }
+    stage.classList.remove('is-fs-quiet');
+  };
+
+  const scheduleFsQuiet = () => {
+    clearFsQuiet();
+    const isFs = stage.classList.contains('is-fullscreen');
+    if (!isFs || state !== 'playing' || scrubbing || chapterMenuOpen) return;
+    fsQuietTimer = window.setTimeout(() => {
+      if (
+        !destroyed &&
+        stage.classList.contains('is-fullscreen') &&
+        state === 'playing' &&
+        !scrubbing &&
+        !chapterMenuOpen &&
+        !stage.querySelector('[data-stage-controls]')?.contains(document.activeElement)
+      ) {
+        stage.classList.add('is-fs-quiet');
+      }
+    }, 2500);
+  };
+
+  const closeChapterMenu = (returnFocus = false) => {
+    if (!chapterMenuOpen) return;
+    chapterMenuOpen = false;
+    if (chapterMenu) chapterMenu.hidden = true;
+    if (chapterBtn) {
+      chapterBtn.setAttribute('aria-expanded', 'false');
+      if (returnFocus) chapterBtn.focus();
+    }
+    scheduleFsQuiet();
+  };
+
+  const openChapterMenu = () => {
+    if (!chapterMenu || !chapterBtn || !chapterButtons.length) return;
+    chapterMenuOpen = true;
+    chapterMenu.hidden = false;
+    chapterBtn.setAttribute('aria-expanded', 'true');
+    clearFsQuiet();
+    const active = chapterButtons[Math.max(0, lastChapterIndex)] ?? chapterButtons[0];
+    active?.focus();
+  };
+
+  const setState = (next: 'idle' | 'playing' | 'paused' | 'ended') => {
+    const focusInsideStage = stage.contains(document.activeElement);
+    state = next;
+    stage.classList.toggle('is-idle', next === 'idle');
+    stage.classList.toggle('is-playing', next === 'playing');
+    stage.classList.toggle('is-paused', next === 'paused');
+    stage.classList.toggle('is-ended', next === 'ended');
+    hero?.classList.toggle('is-playing', next === 'playing');
+    endedBox.hidden = next !== 'ended';
+    if (toggleBtn) {
+      toggleBtn.setAttribute('aria-label', next === 'playing' ? 'Pause' : 'Play');
+      toggleBtn.title = next === 'playing' ? 'Pause (Space)' : 'Play (Space)';
+    }
+    if (toggleLabel) {
+      toggleLabel.textContent = next === 'playing' ? 'Pause' : 'Play';
+    }
+    if (next !== 'playing') {
+      setBuffering(false);
+      startingFromIdle = false;
+      clearFsQuiet();
+    } else {
+      scheduleFsQuiet();
+    }
+    if (next === 'idle' || next === 'ended') {
+      hideSubtitle();
+      closeChapterMenu();
+    }
+    if (next === 'ended' && focusInsideStage) {
+      const target = nextBtn && !nextBtn.hidden ? nextBtn : workshopLink;
+      target?.focus();
+    }
+  };
+
+  const updateSubtitle = (t: number) => {
+    if (!subtitleEl) return;
+    if (!captionsOn || state === 'idle' || state === 'ended' || startingFromIdle) {
+      hideSubtitle();
+      return;
+    }
+    const cue = activeSubtitleAt(activeModule.subtitles, t);
+    if (cue) {
+      if (lastSubtitleText !== cue.text) {
+        lastSubtitleText = cue.text;
+        subtitleEl.textContent = cue.text;
+      }
+      subtitleEl.classList.add('is-visible');
+    } else {
+      subtitleEl.classList.remove('is-visible');
+    }
+  };
+
+  const highlightTranscript = (t: number) => {
+    if (!transcriptOpen || !transcriptLineButtons.length) return;
+    let activeIdx = -1;
+    if (state !== 'idle') {
+      for (let i = 0; i < transcriptLineButtons.length; i++) {
+        const item = transcriptLineButtons[i];
+        if (t >= item.start && t <= item.end) {
+          activeIdx = i;
+          break;
+        }
+      }
+    }
+    if (activeIdx === lastTranscriptIdx) return;
+    if (lastTranscriptIdx >= 0) transcriptLineButtons[lastTranscriptIdx]?.btn.classList.remove('is-current');
+    if (activeIdx >= 0) transcriptLineButtons[activeIdx]?.btn.classList.add('is-current');
+    lastTranscriptIdx = activeIdx;
+  };
+
+  const updateChrome = (t: number) => {
+    const total = duration();
+    const clamped = Math.max(0, Math.min(total, t));
+    const displayT = state === 'idle' ? 0 : clamped;
+    const ratio = total > 0 ? displayT / total : 0;
+
+    if (scrubFill) scrubFill.style.transform = `scaleX(${ratio.toFixed(5)})`;
+    if (scrubThumb) scrubThumb.style.left = `${(ratio * 100).toFixed(3)}%`;
+
+    const scene = engine.sceneAt(displayT);
+    const chapter = scene?.title ?? '';
+    const chapterIdx = scene?.index ?? 0;
+
+    if (scrubEl) {
+      const maxStr = String(Math.round(total));
+      const nowStr = String(Math.round(displayT));
+      const valueText = chapter
+        ? `${formatClock(displayT)} of ${FILMS[current].duration}, ${chapter}`
+        : `${formatClock(displayT)} of ${FILMS[current].duration}`;
+      if (maxStr !== lastAriaMax) {
+        lastAriaMax = maxStr;
+        scrubEl.setAttribute('aria-valuemax', maxStr);
+      }
+      if (nowStr !== lastAriaNow) {
+        lastAriaNow = nowStr;
+        scrubEl.setAttribute('aria-valuenow', nowStr);
+      }
+      if (valueText !== lastAriaText) {
+        lastAriaText = valueText;
+        scrubEl.setAttribute('aria-valuetext', valueText);
+      }
+    }
+
+    const nowText = state === 'idle' ? FILMS[current].duration : formatClock(displayT);
+    const totalText = state === 'idle' ? '' : ` / ${FILMS[current].duration}`;
+    const clockText = `${nowText}${totalText}`;
+    if (clockText !== lastClockText) {
+      lastClockText = clockText;
+      if (timeNowEl) timeNowEl.textContent = nowText;
+      if (timeTotalEl) timeTotalEl.textContent = totalText;
+    }
+
+    if (chapterEl && chapter !== lastChapterTitle) {
+      lastChapterTitle = chapter;
+      chapterEl.textContent = chapter;
+    }
+    if (chapterIdx !== lastChapterIndex) {
+      if (lastChapterIndex >= 0) chapterButtons[lastChapterIndex]?.classList.remove('is-current');
+      chapterButtons[chapterIdx]?.classList.add('is-current');
+      lastChapterIndex = chapterIdx;
+    }
+
+    highlightTranscript(displayT);
+  };
+
+  const positionScrubTip = (ratio: number, t: number) => {
+    if (!scrubEl || !scrubTip) return;
+    const rect = scrubEl.getBoundingClientRect();
+    const scene = engine.sceneAt(t);
+    scrubTip.textContent = scene ? `${formatClock(t)} · ${scene.title}` : formatClock(t);
+    if (rect.width <= 0) {
+      scrubTip.style.left = `${(ratio * 100).toFixed(2)}%`;
+      return;
+    }
+    const half = (scrubTip.offsetWidth || 120) / 2;
+    const pad = 8;
+    const rawX = ratio * rect.width;
+    const minX = Math.min(rect.width / 2, half + pad);
+    const maxX = Math.max(rect.width / 2, rect.width - half - pad);
+    const clampedX = Math.max(minX, Math.min(maxX, rawX));
+    scrubTip.style.left = `${clampedX.toFixed(1)}px`;
+  };
+
+  const renderChapterControls = (mod: FilmModule) => {
+    const total = mod.timeline.totalDuration;
+    if (scrubTicks) {
+      scrubTicks.innerHTML = mod.timeline.scenes
+        .slice(1)
+        .map((s) => `<span class="stage-tick" style="left:${((s.start / total) * 100).toFixed(3)}%"></span>`)
+        .join('');
+    }
+    chapterButtons = [];
+    lastChapterIndex = -1;
+    if (chapterMenu) {
+      chapterMenu.replaceChildren();
+      for (const s of mod.timeline.scenes) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'stage-chapter-item';
+        btn.setAttribute('role', 'menuitem');
+        btn.tabIndex = -1;
+        const timeSpan = document.createElement('span');
+        timeSpan.className = 'stage-chapter-item-time';
+        timeSpan.textContent = formatClock(s.start);
+        const titleSpan = document.createElement('span');
+        titleSpan.textContent = s.title;
+        btn.append(timeSpan, titleSpan);
+        btn.addEventListener('click', () => {
+          closeChapterMenu();
+          seek(s.start);
+          if (state !== 'playing') play();
+        });
+        chapterMenu.appendChild(btn);
+        chapterButtons.push(btn);
+      }
+    }
+  };
+
+  const renderTranscript = (mod: FilmModule) => {
+    transcriptLineButtons = [];
+    lastTranscriptIdx = -1;
+    if (!transcriptEl) return;
+    transcriptEl.replaceChildren();
+    for (const scene of mod.timeline.scenes) {
+      if (!scene.lines.length) continue;
+      const group = document.createElement('div');
+      group.className = 'stage-transcript-group';
+      const heading = document.createElement('p');
+      heading.className = 'stage-transcript-heading';
+      heading.textContent = `${formatClock(scene.start)} · ${scene.title}`;
+      group.appendChild(heading);
+
+      for (const line of scene.lines) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'stage-transcript-line';
+        const timeSpan = document.createElement('span');
+        timeSpan.className = 'stage-transcript-time';
+        timeSpan.textContent = formatClock(line.start);
+        const textSpan = document.createElement('span');
+        textSpan.textContent = line.text;
+        btn.append(timeSpan, textSpan);
+        btn.addEventListener('click', () => {
+          seek(line.start);
+          if (state !== 'playing') play();
+        });
+        group.appendChild(btn);
+        transcriptLineButtons.push({ btn, start: line.start, end: line.end });
+      }
+      transcriptEl.appendChild(group);
+    }
+  };
+
+  const syncQuery = (id: FilmId) => {
     try {
       const url = new URL(window.location.href);
       if (id === 'teaser') url.searchParams.delete('watch');
@@ -106,20 +507,232 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     }
   };
 
-  const play = () => {
-    setState('playing');
-    const attempt = player.play?.();
-    if (attempt && typeof attempt.catch === 'function') {
-      attempt.catch(() => {
-        /* If playback is blocked, leave the native video controls accessible. */
-      });
+  const syncAnchor = (t: number) => {
+    visualTime = t;
+    anchorAudioTime = t;
+    anchorPerfNow = performance.now();
+  };
+
+  const stopLoop = () => {
+    if (rafId) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
     }
   };
 
-  const select = (id: VideoId, { autoplay = false, syncUrl = true }: { autoplay?: boolean; syncUrl?: boolean } = {}) => {
-    const entry = VIDEOS[id];
-    const changed = current !== id || player.getAttribute('src') !== entry.src;
+  const finishPlayback = () => {
+    stopLoop();
+    const total = duration();
+    syncAnchor(total);
+    engine.renderAt(total);
+    setState('ended');
+    updateChrome(total);
+  };
+
+  const tick = (now: number) => {
+    rafId = 0;
+    if (destroyed) return;
+
+    if (state === 'idle') {
+      if (!reducedMotion && inView && !document.hidden) {
+        const elapsed = (now - idleStartPerf) / 1000;
+        engine.renderAt(activeModule.previewTime, activeModule.previewTime + elapsed);
+        rafId = requestAnimationFrame(tick);
+      }
+      return;
+    }
+
+    if (state === 'playing') {
+      const rate = SPEEDS[speedIndex];
+
+      if (fallbackClock) {
+        visualTime = anchorAudioTime + ((now - anchorPerfNow) / 1000) * rate;
+        if (visualTime >= duration()) {
+          finishPlayback();
+          return;
+        }
+        engine.renderAt(visualTime);
+        updateChrome(visualTime);
+        updateSubtitle(visualTime);
+        rafId = requestAnimationFrame(tick);
+        return;
+      }
+
+      const audioT = Number.isFinite(audio.currentTime) ? audio.currentTime : visualTime;
+      if (startingFromIdle && audio.readyState < 2 && audioT === 0) {
+        // Hold preview frame gracefully while initial audio buffers
+        if (!reducedMotion) {
+          const elapsed = (now - idleStartPerf) / 1000;
+          engine.renderAt(activeModule.previewTime, activeModule.previewTime + elapsed);
+        }
+        rafId = requestAnimationFrame(tick);
+        return;
+      }
+
+      if (startingFromIdle) {
+        startingFromIdle = false;
+        setBuffering(false);
+        syncAnchor(audioT);
+      }
+
+      if (audio.paused || audio.readyState < 2) {
+        visualTime = audioT;
+        anchorAudioTime = audioT;
+        anchorPerfNow = now;
+      } else {
+        const predicted = anchorAudioTime + ((now - anchorPerfNow) / 1000) * rate;
+        const drift = audioT - predicted;
+        if (Math.abs(drift) > 0.085) {
+          visualTime = audioT;
+          anchorAudioTime = audioT;
+          anchorPerfNow = now;
+        } else {
+          anchorAudioTime += drift * 0.14;
+          visualTime = anchorAudioTime + ((now - anchorPerfNow) / 1000) * rate;
+        }
+      }
+
+      const total = duration();
+      if (visualTime >= total) visualTime = total;
+
+      engine.renderAt(visualTime);
+      updateChrome(visualTime);
+      updateSubtitle(visualTime);
+      rafId = requestAnimationFrame(tick);
+    }
+  };
+
+  const ensureLoop = () => {
+    if (destroyed || rafId) return;
+    if (state === 'playing' || (state === 'idle' && !reducedMotion && inView && !document.hidden)) {
+      rafId = requestAnimationFrame(tick);
+    }
+  };
+
+  const flushAudioSeek = () => {
+    seekFlushRaf = 0;
+    if (pendingAudioSeek === null || fallbackClock) return;
+    const target = pendingAudioSeek;
+    pendingAudioSeek = null;
+    try {
+      audio.currentTime = target;
+    } catch {
+      /* Seeking before metadata is optional. */
+    }
+  };
+
+  const seek = (seconds: number, { throttleAudio = false }: { throttleAudio?: boolean } = {}) => {
+    const total = duration();
+    const target = Math.max(0, Math.min(total, seconds));
+    startingFromIdle = false;
+    setBuffering(false);
+    if (state === 'idle' || state === 'ended') {
+      setState('paused');
+    }
+    if (!fallbackClock) {
+      if (throttleAudio) {
+        pendingAudioSeek = target;
+        if (!seekFlushRaf) seekFlushRaf = requestAnimationFrame(flushAudioSeek);
+      } else {
+        pendingAudioSeek = null;
+        try {
+          audio.currentTime = target;
+        } catch {
+          /* Seeking before metadata is optional. */
+        }
+      }
+    }
+    syncAnchor(target);
+    engine.renderAt(target);
+    updateChrome(target);
+    updateSubtitle(target);
+  };
+
+  const play = () => {
+    const fromIdleOrEnded = state === 'idle' || state === 'ended';
+    if (fromIdleOrEnded) {
+      if (!fallbackClock) {
+        try {
+          audio.currentTime = 0;
+        } catch {
+          /* Seeking before metadata is optional. */
+        }
+      }
+      syncAnchor(0);
+    } else {
+      syncAnchor(fallbackClock ? visualTime : Number.isFinite(audio.currentTime) ? audio.currentTime : visualTime);
+    }
+
+    if (audioUnavailable) {
+      enterFallbackClock(true);
+      setState('playing');
+      engine.renderAt(visualTime);
+      updateChrome(visualTime);
+      updateSubtitle(visualTime);
+      ensureLoop();
+      return;
+    }
+
+    const needsInitialBuffer = fromIdleOrEnded && audio.readyState < 2 && !fallbackClock;
+    startingFromIdle = needsInitialBuffer;
+    setState('playing');
+    if (needsInitialBuffer) {
+      setBuffering(true);
+    } else {
+      engine.renderAt(visualTime);
+      updateChrome(visualTime);
+      updateSubtitle(visualTime);
+    }
+
+    const attempt = audio.play?.();
+    if (attempt && typeof attempt.catch === 'function') {
+      attempt.catch(() => {
+        if (!destroyed && state === 'playing') {
+          enterFallbackClock(false);
+          engine.renderAt(visualTime);
+          updateChrome(visualTime);
+          updateSubtitle(visualTime);
+          ensureLoop();
+        }
+      });
+    }
+    ensureLoop();
+  };
+
+  const pause = () => {
+    audio.pause?.();
+    if (state === 'playing') {
+      const t = fallbackClock ? visualTime : Number.isFinite(audio.currentTime) ? audio.currentTime : visualTime;
+      syncAnchor(t);
+      setState('paused');
+      engine.renderAt(t);
+      updateChrome(t);
+      updateSubtitle(t);
+    }
+    stopLoop();
+  };
+
+  const togglePlay = () => {
+    if (state === 'playing') pause();
+    else play();
+  };
+
+  const triggerCrossfade = () => {
+    if (reducedMotion || !initialized) return;
+    canvasHost.classList.add('is-fading');
+    requestAnimationFrame(() => {
+      if (!destroyed) canvasHost.classList.remove('is-fading');
+    });
+  };
+
+  const select = (id: FilmId, { autoplay = false, syncUrl = true }: { autoplay?: boolean; syncUrl?: boolean } = {}) => {
+    if (initialized && id === current && !autoplay) return;
+
+    const entry = FILMS[id];
+    const mod = FILM_MODULES[id];
+    const changed = !initialized || current !== id || audio.getAttribute('src') !== entry.audioSrc;
     current = id;
+    activeModule = mod;
     stage.dataset.active = id;
 
     for (const tab of tabs) {
@@ -128,14 +741,12 @@ export function mountStage(root: HTMLElement = document.body): StageController |
       tab.setAttribute('aria-selected', String(selected));
       tab.tabIndex = selected ? 0 : -1;
     }
+    stagePanel?.setAttribute('aria-labelledby', `tab-${id}`);
 
-    poster.src = entry.poster;
     playBtn.setAttribute('aria-label', `Play ${entry.title}, ${entry.durationSpoken}`);
     if (playTitle) playTitle.textContent = entry.playLabel;
-    if (playMeta) playMeta.textContent = `${entry.duration} · narrated with subtitles`;
+    if (playMeta) playMeta.textContent = `${entry.duration} · narrated`;
 
-    if (endedLabel) endedLabel.textContent = entry.endedLabel;
-    if (endedHeading) endedHeading.textContent = entry.endedHeading;
     if (nextBtn && workshopLink) {
       if (entry.nextId && entry.nextLabel) {
         nextBtn.hidden = false;
@@ -147,15 +758,25 @@ export function mountStage(root: HTMLElement = document.body): StageController |
       }
     }
 
+    fallbackClock = false;
+    audioUnavailable = false;
+    syncMuteUi();
+
+    const rate = SPEEDS[speedIndex];
+    audio.defaultPlaybackRate = rate;
+    audio.muted = muted;
+    audio.preload = 'metadata';
+
     if (changed) {
-      player.pause?.();
-      player.setAttribute('poster', entry.poster);
-      player.setAttribute('src', entry.src);
-      player.load?.();
+      audio.pause?.();
+      if (audio.getAttribute('src') !== entry.audioSrc) {
+        audio.setAttribute('src', entry.audioSrc);
+      }
+      audio.playbackRate = rate;
     } else if (!autoplay) {
-      player.pause?.();
+      audio.pause?.();
       try {
-        player.currentTime = 0;
+        audio.currentTime = 0;
       } catch {
         /* Seeking before metadata is optional. */
       }
@@ -163,36 +784,423 @@ export function mountStage(root: HTMLElement = document.body): StageController |
 
     if (syncUrl) syncQuery(id);
 
+    idleStartPerf = performance.now();
+    lastClockText = '';
+    lastChapterTitle = '';
+    lastAriaNow = '';
+    lastAriaMax = '';
+    lastAriaText = '';
+    renderChapterControls(mod);
+    renderTranscript(mod);
+    triggerCrossfade();
+    engine.load(mod, autoplay ? 0 : mod.previewTime);
+    updateScale();
+    initialized = true;
+
     if (autoplay) {
+      syncAnchor(0);
+      setState('idle');
       play();
     } else {
+      syncAnchor(0);
       setState('idle');
+      updateChrome(0);
+      ensureLoop();
     }
   };
 
-  playBtn.addEventListener('click', () => play());
+  // --- Event listeners ---
 
-  player.addEventListener('play', () => setState('playing'));
-  player.addEventListener('ended', () => setState('ended'));
+  playBtn.addEventListener('click', (event) => {
+    event.stopPropagation();
+    play();
+  });
+
+  toggleBtn?.addEventListener('click', () => togglePlay());
+
+  viewport.addEventListener('click', (event) => {
+    const target = event.target as HTMLElement | null;
+    if (target?.closest('[data-video-ended], [data-video-play]')) return;
+    togglePlay();
+  });
+
+  viewport.addEventListener('dblclick', (event) => {
+    if (!fsSupported) return;
+    const target = event.target as HTMLElement | null;
+    if (target?.closest('[data-video-ended], [data-video-play]')) return;
+    toggleFullscreen();
+  });
+
+  audio.addEventListener('play', () => {
+    if (fallbackClock) return;
+    if (state !== 'playing') {
+      syncAnchor(Number.isFinite(audio.currentTime) ? audio.currentTime : 0);
+      setState('playing');
+      ensureLoop();
+    }
+  });
+
+  audio.addEventListener('playing', () => {
+    if (fallbackClock) return;
+    startingFromIdle = false;
+    setBuffering(false);
+    const t = Number.isFinite(audio.currentTime) ? audio.currentTime : visualTime;
+    syncAnchor(t);
+    if (state === 'playing') {
+      engine.renderAt(t);
+      updateChrome(t);
+      updateSubtitle(t);
+    }
+  });
+
+  audio.addEventListener('canplay', () => {
+    if (fallbackClock) return;
+    setBuffering(false);
+    if (startingFromIdle && state === 'playing') {
+      startingFromIdle = false;
+      const t = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+      syncAnchor(t);
+      engine.renderAt(t);
+      updateChrome(t);
+      updateSubtitle(t);
+    }
+  });
+
+  audio.addEventListener('waiting', () => {
+    if (state === 'playing' && !fallbackClock) setBuffering(true);
+  });
+
+  audio.addEventListener('stalled', () => {
+    if (state === 'playing' && !fallbackClock && audio.readyState < 3) setBuffering(true);
+  });
+
+  audio.addEventListener('error', () => {
+    if (destroyed) return;
+    if (state === 'playing') {
+      enterFallbackClock(true);
+      engine.renderAt(visualTime);
+      updateChrome(visualTime);
+      updateSubtitle(visualTime);
+      ensureLoop();
+    } else {
+      audioUnavailable = true;
+      syncMuteUi();
+    }
+  });
+
+  audio.addEventListener('pause', () => {
+    if (state === 'playing' && audio.paused && !scrubbing && !audio.ended && !fallbackClock) {
+      syncAnchor(Number.isFinite(audio.currentTime) ? audio.currentTime : visualTime);
+      setState('paused');
+      stopLoop();
+    }
+  });
+
+  audio.addEventListener('ended', () => {
+    if (fallbackClock) return;
+    finishPlayback();
+  });
+
+  audio.addEventListener('seeked', () => {
+    if (scrubbing || fallbackClock) return;
+    const t = Number.isFinite(audio.currentTime) ? audio.currentTime : visualTime;
+    syncAnchor(t);
+    if (state !== 'idle') {
+      engine.renderAt(t);
+      updateChrome(t);
+      updateSubtitle(t);
+    }
+  });
 
   replayBtn?.addEventListener('click', () => {
-    try {
-      player.currentTime = 0;
-    } catch {
-      /* Ignore seek errors in non-media environments. */
+    if (!fallbackClock) {
+      try {
+        audio.currentTime = 0;
+      } catch {
+        /* Ignore seek errors in non-media environments. */
+      }
     }
+    syncAnchor(0);
     play();
   });
 
   nextBtn?.addEventListener('click', () => {
-    const next = VIDEOS[current].nextId;
+    const next = FILMS[current].nextId;
     if (next) select(next, { autoplay: true });
   });
 
+  ccBtn?.addEventListener('click', () => {
+    captionsOn = !captionsOn;
+    writeStoredString(STORAGE_CC, captionsOn ? '1' : '0');
+    syncCcUi();
+    updateSubtitle(visualTime);
+  });
+
+  speedBtn?.addEventListener('click', () => {
+    speedIndex = (speedIndex + 1) % SPEEDS.length;
+    const rate = SPEEDS[speedIndex];
+    writeStoredString(STORAGE_SPEED, String(rate));
+    syncSpeedUi();
+    if (state === 'playing') {
+      syncAnchor(fallbackClock ? visualTime : Number.isFinite(audio.currentTime) ? audio.currentTime : visualTime);
+    }
+  });
+
+  muteBtn?.addEventListener('click', () => {
+    if (audioUnavailable) return;
+    muted = !muted;
+    audio.muted = muted;
+    syncMuteUi();
+  });
+
+  const syncFullscreen = () => {
+    const fsEl = fsDoc.fullscreenElement ?? fsDoc.webkitFullscreenElement ?? null;
+    const isFs = fsEl === stage;
+    stage.classList.toggle('is-fullscreen', isFs);
+    if (fsBtn) {
+      fsBtn.setAttribute('aria-pressed', String(isFs));
+      fsBtn.title = isFs ? 'Exit fullscreen (F)' : 'Fullscreen (F)';
+    }
+    if (isFs) scheduleFsQuiet();
+    else clearFsQuiet();
+    requestAnimationFrame(updateScale);
+  };
+
+  const toggleFullscreen = () => {
+    if (!fsSupported) return;
+    const fsEl = fsDoc.fullscreenElement ?? fsDoc.webkitFullscreenElement ?? null;
+    if (fsEl === stage) {
+      const exit = fsDoc.exitFullscreen ?? fsDoc.webkitExitFullscreen;
+      void Promise.resolve(exit?.call(fsDoc)).catch(() => {});
+    } else {
+      const enter = fsStage.requestFullscreen ?? fsStage.webkitRequestFullscreen;
+      void Promise.resolve(enter?.call(fsStage)).catch(() => {});
+    }
+  };
+
+  fsBtn?.addEventListener('click', toggleFullscreen);
+  document.addEventListener('fullscreenchange', syncFullscreen);
+  document.addEventListener('webkitfullscreenchange', syncFullscreen);
+
+  const onFsActivity = () => {
+    if (stage.classList.contains('is-fullscreen')) scheduleFsQuiet();
+  };
+  stage.addEventListener('pointermove', onFsActivity);
+  stage.addEventListener('pointerdown', onFsActivity);
+
+  // Chapter menu interactions
+  chapterBtn?.addEventListener('click', (event) => {
+    event.stopPropagation();
+    if (chapterMenuOpen) closeChapterMenu();
+    else openChapterMenu();
+  });
+
+  chapterMenu?.addEventListener('keydown', (event) => {
+    const idx = chapterButtons.indexOf(document.activeElement as HTMLButtonElement);
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      closeChapterMenu(true);
+    } else if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      chapterButtons[(idx + 1) % chapterButtons.length]?.focus();
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      chapterButtons[(idx - 1 + chapterButtons.length) % chapterButtons.length]?.focus();
+    } else if (event.key === 'Home') {
+      event.preventDefault();
+      chapterButtons[0]?.focus();
+    } else if (event.key === 'End') {
+      event.preventDefault();
+      chapterButtons[chapterButtons.length - 1]?.focus();
+    }
+  });
+
+  const onDocPointerDown = (event: PointerEvent) => {
+    if (chapterMenuOpen && chapterWrap && !chapterWrap.contains(event.target as Node)) {
+      closeChapterMenu();
+    }
+  };
+  document.addEventListener('pointerdown', onDocPointerDown);
+
+  // Transcript drawer toggle
+  transcriptBtn?.addEventListener('click', () => {
+    if (!transcriptEl) return;
+    transcriptOpen = !transcriptOpen;
+    if (transcriptOpen && stagePanel && hero) {
+      const currentH = stagePanel.getBoundingClientRect().height;
+      if (currentH > 0) hero.style.setProperty('--stage-open-h', `${Math.round(currentH)}px`);
+    }
+    transcriptEl.hidden = !transcriptOpen;
+    hero?.classList.toggle('is-transcript-open', transcriptOpen);
+    transcriptBtn.setAttribute('aria-expanded', String(transcriptOpen));
+    transcriptBtn.classList.toggle('is-on', transcriptOpen);
+    if (transcriptOpen) highlightTranscript(state === 'idle' ? 0 : visualTime);
+    requestAnimationFrame(updateScale);
+  });
+
+  // Interactive chapter scrubber with snap, hover preview fill, thumb & pixel-clamped tooltip
+  const timeFromPointer = (clientX: number, snapToChapter = false) => {
+    if (!scrubEl) return { ratio: 0, time: 0 };
+    const rect = scrubEl.getBoundingClientRect();
+    if (rect.width <= 0) return { ratio: 0, time: 0 };
+    let ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    const total = duration();
+    if (snapToChapter && total > 0) {
+      const snapRatio = 6 / rect.width;
+      for (const s of activeModule.timeline.scenes) {
+        const sRatio = s.start / total;
+        if (Math.abs(ratio - sRatio) <= snapRatio) {
+          ratio = sRatio;
+          break;
+        }
+      }
+    }
+    return { ratio, time: ratio * total };
+  };
+
+  const jumpChapter = (delta: -1 | 1) => {
+    const scenes = activeModule.timeline.scenes;
+    const t = state === 'idle' ? 0 : visualTime;
+    const currentScene = engine.sceneAt(t);
+    const idx = currentScene?.index ?? 0;
+    let targetTime = 0;
+    if (delta > 0) {
+      const next = scenes[Math.min(scenes.length - 1, idx + 1)];
+      targetTime = next ? next.start : duration();
+    } else {
+      if (currentScene && t - currentScene.start > 2) {
+        targetTime = currentScene.start;
+      } else {
+        const prev = scenes[Math.max(0, idx - 1)];
+        targetTime = prev ? prev.start : 0;
+      }
+    }
+    seek(targetTime);
+    const total = duration();
+    positionScrubTip(total > 0 ? targetTime / total : 0, targetTime);
+  };
+
+  if (scrubEl) {
+    scrubEl.addEventListener('pointerenter', () => {
+      scrubHovered = true;
+      syncScrubActive();
+    });
+    scrubEl.addEventListener('pointerleave', () => {
+      scrubHovered = false;
+      syncScrubActive();
+    });
+    scrubEl.addEventListener('focus', () => {
+      scrubFocused = true;
+      syncScrubActive();
+      const t = state === 'idle' ? 0 : visualTime;
+      const total = duration();
+      positionScrubTip(total > 0 ? t / total : 0, t);
+    });
+    scrubEl.addEventListener('blur', () => {
+      scrubFocused = false;
+      syncScrubActive();
+    });
+    scrubEl.addEventListener('pointerdown', (event) => {
+      scrubbing = true;
+      scrubEl.classList.add('is-scrubbing');
+      syncScrubActive();
+      wasPlayingBeforeScrub = state === 'playing';
+      if (wasPlayingBeforeScrub && !fallbackClock) audio.pause?.();
+      scrubEl.setPointerCapture?.(event.pointerId);
+      const { ratio, time } = timeFromPointer(event.clientX, true);
+      seek(time, { throttleAudio: true });
+      if (scrubHover) scrubHover.style.transform = `scaleX(${ratio.toFixed(5)})`;
+      positionScrubTip(ratio, time);
+    });
+    scrubEl.addEventListener('pointermove', (event) => {
+      const { ratio, time } = timeFromPointer(event.clientX, scrubbing);
+      if (scrubHover) scrubHover.style.transform = `scaleX(${ratio.toFixed(5)})`;
+      positionScrubTip(ratio, time);
+      if (!scrubbing) return;
+      seek(time, { throttleAudio: true });
+    });
+    const finishScrub = () => {
+      if (!scrubbing) return;
+      scrubbing = false;
+      scrubEl.classList.remove('is-scrubbing');
+      syncScrubActive();
+      if (pendingAudioSeek !== null) flushAudioSeek();
+      if (wasPlayingBeforeScrub) play();
+      else scheduleFsQuiet();
+    };
+    scrubEl.addEventListener('pointerup', finishScrub);
+    scrubEl.addEventListener('pointercancel', finishScrub);
+    scrubEl.addEventListener('keydown', (event) => {
+      const step = event.shiftKey ? 15 : 5;
+      let target: number | null = null;
+      if (event.key === 'ArrowRight' || event.key === 'ArrowUp') {
+        target = (state === 'idle' ? 0 : visualTime) + step;
+      } else if (event.key === 'ArrowLeft' || event.key === 'ArrowDown') {
+        target = (state === 'idle' ? 0 : visualTime) - step;
+      } else if (event.key === 'Home') {
+        target = 0;
+      } else if (event.key === 'End') {
+        target = duration();
+      } else if (event.key === 'PageUp') {
+        event.preventDefault();
+        jumpChapter(1);
+        return;
+      } else if (event.key === 'PageDown') {
+        event.preventDefault();
+        jumpChapter(-1);
+        return;
+      }
+      if (target === null) return;
+      event.preventDefault();
+      const clamped = Math.max(0, Math.min(duration(), target));
+      seek(clamped);
+      const total = duration();
+      positionScrubTip(total > 0 ? clamped / total : 0, clamped);
+    });
+  }
+
+  const handleShortcut = (event: KeyboardEvent, target: HTMLElement | null) => {
+    if (target?.closest('[role="tablist"], [role="menu"]')) return;
+    if (event.metaKey || event.ctrlKey || event.altKey) return;
+    const key = event.key.toLowerCase();
+    if ((key === ' ' && target?.tagName !== 'BUTTON' && target?.tagName !== 'A') || key === 'k') {
+      event.preventDefault();
+      togglePlay();
+    } else if (key === 'm') {
+      event.preventDefault();
+      muteBtn?.click();
+    } else if (key === 'c') {
+      event.preventDefault();
+      ccBtn?.click();
+    } else if (key === 'f' && fsSupported) {
+      event.preventDefault();
+      toggleFullscreen();
+    } else if (event.key === 'ArrowRight' && target !== scrubEl) {
+      event.preventDefault();
+      seek((state === 'idle' ? 0 : visualTime) + 5);
+    } else if (event.key === 'ArrowLeft' && target !== scrubEl) {
+      event.preventDefault();
+      seek((state === 'idle' ? 0 : visualTime) - 5);
+    }
+  };
+
+  stage.addEventListener('keydown', (event) => {
+    onFsActivity();
+    handleShortcut(event, event.target as HTMLElement | null);
+  });
+
+  const onDocKeyDown = (event: KeyboardEvent) => {
+    if (event.defaultPrevented) return;
+    if (document.activeElement !== document.body) return;
+    if (!inView || (state !== 'playing' && state !== 'paused')) return;
+    handleShortcut(event, null);
+  };
+  document.addEventListener('keydown', onDocKeyDown);
+
   for (const tab of tabs) {
     tab.addEventListener('click', () => {
-      const id = tab.dataset.videoTab as VideoId;
-      if (id in VIDEOS) select(id, { autoplay: false });
+      const id = tab.dataset.videoTab as FilmId;
+      if (id in FILMS && id !== current) select(id, { autoplay: false });
     });
     tab.addEventListener('keydown', (event) => {
       const index = tabs.indexOf(tab);
@@ -205,27 +1213,85 @@ export function mountStage(root: HTMLElement = document.body): StageController |
       event.preventDefault();
       const nextTab = tabs[target];
       nextTab.focus();
-      const id = nextTab.dataset.videoTab as VideoId;
-      if (id in VIDEOS) select(id, { autoplay: false });
+      const id = nextTab.dataset.videoTab as FilmId;
+      if (id in FILMS && id !== current) select(id, { autoplay: false });
     });
   }
 
   for (const jump of root.querySelectorAll<HTMLElement>('[data-jump-video]')) {
     jump.addEventListener('click', () => {
-      const id = jump.dataset.jumpVideo as VideoId;
-      if (!(id in VIDEOS)) return;
-      const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-      stage.scrollIntoView?.({ behavior: reduced ? 'auto' : 'smooth', block: 'center' });
+      const id = jump.dataset.jumpVideo as FilmId;
+      if (!(id in FILMS)) return;
+      stage.scrollIntoView?.({ behavior: reducedMotion ? 'auto' : 'smooth', block: 'center' });
       select(id, { autoplay: true });
     });
   }
 
+  const resizeObserver = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => updateScale()) : null;
+  resizeObserver?.observe(viewport);
+  window.addEventListener('resize', updateScale);
+
+  const intersectionObserver =
+    typeof IntersectionObserver !== 'undefined'
+      ? new IntersectionObserver(
+          (entries) => {
+            inView = entries.some((entry) => entry.isIntersecting);
+            if (!inView && state === 'idle') stopLoop();
+            else if (inView) ensureLoop();
+          },
+          { threshold: 0.01 },
+        )
+      : null;
+  intersectionObserver?.observe(stage);
+
+  const themeObserver =
+    typeof MutationObserver !== 'undefined' ? new MutationObserver(() => engine.setTheme(activeTheme())) : null;
+  themeObserver?.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+
+  const onMotionChange = (event: MediaQueryListEvent) => {
+    reducedMotion = event.matches;
+    engine.setReducedMotion(reducedMotion);
+    if (reducedMotion && state === 'idle') stopLoop();
+    else ensureLoop();
+  };
+  motionQuery?.addEventListener?.('change', onMotionChange);
+
+  const onVisibility = () => {
+    if (document.hidden && state === 'idle') stopLoop();
+    else if (!document.hidden) ensureLoop();
+  };
+  document.addEventListener('visibilitychange', onVisibility);
+
+  syncCcUi();
+  syncSpeedUi();
+  syncMuteUi();
   select(current, { autoplay: false, syncUrl: false });
 
   return {
     select,
     play,
+    pause,
+    seek,
     active: () => current,
+    destroy() {
+      destroyed = true;
+      stopLoop();
+      clearFsQuiet();
+      if (seekFlushRaf) {
+        cancelAnimationFrame(seekFlushRaf);
+        seekFlushRaf = 0;
+      }
+      resizeObserver?.disconnect();
+      intersectionObserver?.disconnect();
+      themeObserver?.disconnect();
+      motionQuery?.removeEventListener?.('change', onMotionChange);
+      window.removeEventListener('resize', updateScale);
+      document.removeEventListener('fullscreenchange', syncFullscreen);
+      document.removeEventListener('webkitfullscreenchange', syncFullscreen);
+      document.removeEventListener('pointerdown', onDocPointerDown);
+      document.removeEventListener('keydown', onDocKeyDown);
+      document.removeEventListener('visibilitychange', onVisibility);
+    },
   };
 }
 

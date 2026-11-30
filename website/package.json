@@ -12,6 +12,7 @@
     "build:vercel": "npm run build && node scripts/prepare-vercel.mjs",
     "workshop:dev": "node scripts/workshop-dev.mjs",
     "home-check": "node scripts/home-check.mjs",
+    "export-video": "node scripts/export-video.mjs",
     "film-seams": "node scripts/film-seams.mjs"
   },
   "devDependencies": {

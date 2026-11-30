@@ -1,0 +1,418 @@
+/* Silo Live Trilogy Stage — Seamless Light & Dark Design System
+   Aliases neutrals and accents directly to site.css tokens so there is one palette
+   across the page and the stage, with a transparent canvas and feathered atmosphere. */
+
+:root {
+  --st-surface: var(--surface-hover);
+  --st-surface-soft: var(--surface);
+  --st-surface-2: color-mix(in srgb, var(--paper) 92%, var(--ink));
+  --st-well: color-mix(in srgb, var(--paper) 95%, var(--ink));
+  --st-ink: var(--ink);
+  --st-code-ink: color-mix(in srgb, var(--ink) 88%, var(--muted));
+  --st-muted: var(--muted);
+  --st-faint: color-mix(in srgb, var(--muted) 78%, var(--paper));
+  --st-line: var(--line);
+  --st-line-hi: color-mix(in srgb, var(--wire) 72%, var(--line));
+  --st-wire: var(--wire);
+
+  --st-accent: var(--accent);
+  --st-accent-hi: var(--accent-ink);
+  --st-accent-wash: var(--accent-wash);
+  --st-accent-wash-strong: color-mix(in srgb, var(--accent) 20%, var(--paper));
+  --st-accent-border: color-mix(in srgb, var(--accent-ink) 42%, var(--line));
+  --st-accent-card: linear-gradient(180deg, var(--accent-wash) 0%, var(--surface-hover) 100%);
+
+  --st-ok: #15803d;
+  --st-ok-bright: #16a34a;
+  --st-ok-wash: rgba(22, 163, 74, 0.10);
+  --st-ok-wash-strong: rgba(22, 163, 74, 0.17);
+  --st-ok-border: rgba(21, 128, 61, 0.36);
+  --st-ok-card: linear-gradient(180deg, #f2fbf5 0%, var(--surface-hover) 100%);
+
+  --st-bad: #c53030;
+  --st-bad-wash: rgba(220, 38, 38, 0.09);
+  --st-bad-wash-strong: rgba(220, 38, 38, 0.16);
+  --st-bad-border: rgba(197, 48, 48, 0.38);
+  --st-bad-card: linear-gradient(180deg, #fef3f3 0%, var(--surface-hover) 100%);
+
+  --st-violet: #6d28d9;
+  --st-violet-soft: #5b21b6;
+  --st-violet-wash: rgba(124, 58, 237, 0.09);
+  --st-violet-border: rgba(109, 40, 217, 0.34);
+  --st-violet-card: linear-gradient(180deg, #f7f4fe 0%, var(--surface-hover) 100%);
+
+  --st-info: #1d4ed8;
+  --st-info-bright: #2563eb;
+  --st-info-wash: rgba(37, 99, 235, 0.09);
+  --st-info-wash-strong: rgba(37, 99, 235, 0.16);
+  --st-info-border: rgba(29, 78, 216, 0.34);
+  --st-info-card: linear-gradient(180deg, #f2f7fe 0%, var(--surface-hover) 100%);
+
+  --st-muted-wash: color-mix(in srgb, var(--muted) 9%, transparent);
+  --st-muted-border: color-mix(in srgb, var(--muted) 26%, transparent);
+
+  --st-svg-bg: var(--surface-hover);
+  --st-svg-surface: var(--paper);
+  --st-svg-well: color-mix(in srgb, var(--paper) 94%, var(--ink));
+  --st-svg-amber: var(--accent-wash);
+  --st-svg-ok: #eefaf2;
+  --st-svg-bad: #fdecec;
+  --st-svg-violet: #f5f0ff;
+  --st-svg-info: #edf4fe;
+  --st-svg-ring-stroke: var(--surface-hover);
+  --st-svg-dot-light: var(--surface-hover);
+  --st-svg-bar-track: color-mix(in srgb, var(--line) 85%, var(--paper));
+  --st-svg-chrome-dot: color-mix(in srgb, var(--wire) 55%, var(--line));
+  --st-svg-window-head: color-mix(in srgb, var(--paper) 94%, var(--ink));
+  --st-svg-desktop-bg: radial-gradient(ellipse 680px 320px at 50% 20%, rgba(37, 99, 235, 0.10), #f2f4f7 78%);
+  --st-svg-block-shared: #e7f0fd;
+
+  --st-grid-dot: color-mix(in srgb, var(--ink) 11%, transparent);
+  --st-grid-line: color-mix(in srgb, var(--ink) 5.5%, transparent);
+  --st-glow-a: radial-gradient(ellipse 920px 560px at 50% 46%, color-mix(in srgb, var(--accent) 11%, transparent), transparent 66%);
+  --st-glow-b: radial-gradient(ellipse 760px 480px at 22% 74%, color-mix(in srgb, var(--accent) 5%, transparent), transparent 66%);
+  --st-halo-amber: color-mix(in srgb, var(--accent) 15%, transparent);
+  --st-breach-glow: rgba(220, 38, 38, 0.13);
+
+  --st-shadow: 0 18px 44px color-mix(in srgb, var(--ink) 7%, transparent), 0 2px 6px color-mix(in srgb, var(--ink) 4%, transparent);
+  --st-shadow-amber: 0 18px 46px color-mix(in srgb, var(--accent-ink) 8%, transparent), 0 2px 6px color-mix(in srgb, var(--ink) 4%, transparent);
+  --st-cursor-fill: var(--ink);
+  --st-cursor-stroke: var(--surface-hover);
+  --st-cursor-shadow: drop-shadow(0 3px 6px rgba(30, 32, 36, 0.25));
+}
+
+:root[data-theme="dark"] {
+  --st-surface: var(--surface);
+  --st-surface-soft: color-mix(in srgb, var(--surface) 72%, var(--paper));
+  --st-surface-2: var(--surface-hover);
+  --st-well: color-mix(in srgb, var(--paper) 88%, #000);
+  --st-ink: var(--ink);
+  --st-code-ink: color-mix(in srgb, var(--ink) 92%, var(--muted));
+  --st-muted: var(--muted);
+  --st-faint: color-mix(in srgb, var(--muted) 68%, var(--paper));
+  --st-line: var(--line);
+  --st-line-hi: color-mix(in srgb, var(--wire) 72%, var(--line));
+  --st-wire: var(--wire);
+
+  --st-accent: var(--accent);
+  --st-accent-hi: var(--accent-ink);
+  --st-accent-wash: var(--accent-wash);
+  --st-accent-wash-strong: color-mix(in srgb, var(--accent) 20%, var(--paper));
+  --st-accent-border: color-mix(in srgb, var(--accent) 46%, var(--line));
+  --st-accent-card: linear-gradient(180deg, color-mix(in srgb, var(--accent-wash) 92%, var(--surface)) 0%, var(--surface) 100%);
+
+  --st-ok: #4ade80;
+  --st-ok-bright: #4ade80;
+  --st-ok-wash: rgba(74, 222, 128, 0.11);
+  --st-ok-wash-strong: rgba(74, 222, 128, 0.18);
+  --st-ok-border: rgba(74, 222, 128, 0.42);
+  --st-ok-card: linear-gradient(180deg, rgba(22, 41, 32, 0.92) 0%, var(--surface) 100%);
+
+  --st-bad: #f26b6b;
+  --st-bad-wash: rgba(242, 107, 107, 0.12);
+  --st-bad-wash-strong: rgba(242, 107, 107, 0.22);
+  --st-bad-border: rgba(242, 107, 107, 0.48);
+  --st-bad-card: linear-gradient(180deg, rgba(46, 24, 26, 0.92) 0%, var(--surface) 100%);
+
+  --st-violet: #c4b5fd;
+  --st-violet-soft: #e4ddff;
+  --st-violet-wash: rgba(139, 92, 246, 0.14);
+  --st-violet-border: rgba(167, 139, 250, 0.46);
+  --st-violet-card: linear-gradient(180deg, rgba(35, 27, 54, 0.92) 0%, var(--surface) 100%);
+
+  --st-info: #60a5fa;
+  --st-info-bright: #93c5fd;
+  --st-info-wash: rgba(96, 165, 250, 0.11);
+  --st-info-wash-strong: rgba(96, 165, 250, 0.18);
+  --st-info-border: rgba(96, 165, 250, 0.44);
+  --st-info-card: linear-gradient(180deg, rgba(22, 34, 48, 0.92) 0%, var(--surface) 100%);
+
+  --st-muted-wash: color-mix(in srgb, var(--muted) 12%, transparent);
+  --st-muted-border: color-mix(in srgb, var(--muted) 26%, transparent);
+
+  --st-svg-bg: var(--paper);
+  --st-svg-surface: var(--surface);
+  --st-svg-well: color-mix(in srgb, var(--paper) 88%, #000);
+  --st-svg-amber: var(--accent-wash);
+  --st-svg-ok: #15251e;
+  --st-svg-bad: #2b1719;
+  --st-svg-violet: #201a30;
+  --st-svg-info: #172330;
+  --st-svg-ring-stroke: var(--ink);
+  --st-svg-dot-light: var(--ink);
+  --st-svg-bar-track: var(--surface-hover);
+  --st-svg-chrome-dot: var(--wire);
+  --st-svg-window-head: var(--surface-hover);
+  --st-svg-desktop-bg: radial-gradient(ellipse 680px 320px at 50% 20%, rgba(96, 165, 250, 0.14), #13171a 78%);
+  --st-svg-block-shared: #1e3446;
+
+  --st-grid-dot: color-mix(in srgb, var(--ink) 8.5%, transparent);
+  --st-grid-line: color-mix(in srgb, var(--ink) 4.5%, transparent);
+  --st-glow-a: radial-gradient(ellipse 920px 560px at 50% 46%, color-mix(in srgb, var(--accent) 10%, transparent), transparent 66%);
+  --st-glow-b: radial-gradient(ellipse 780px 520px at 22% 74%, rgba(96, 165, 250, 0.05), transparent 66%);
+  --st-halo-amber: color-mix(in srgb, var(--accent) 16%, transparent);
+  --st-breach-glow: rgba(242, 107, 107, 0.20);
+
+  --st-shadow: 0 22px 54px rgba(0, 0, 0, 0.40), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  --st-shadow-amber: 0 22px 56px rgba(0, 0, 0, 0.42), 0 0 36px color-mix(in srgb, var(--accent) 7%, transparent), inset 0 1px 0 color-mix(in srgb, var(--accent-ink) 16%, transparent);
+  --st-cursor-fill: var(--ink);
+  --st-cursor-stroke: var(--paper);
+  --st-cursor-shadow: drop-shadow(0 4px 10px rgba(0, 0, 0, 0.65));
+}
+
+/* Scaled logical 1920x1080 stage: completely transparent background so it blends into --paper. */
+.trilogy-root {
+  position: relative;
+  width: 1920px;
+  height: 1080px;
+  overflow: hidden;
+  background: transparent;
+  color: var(--st-ink);
+  font-family: var(--sans);
+  transform-origin: 0 0;
+  user-select: none;
+  -webkit-font-smoothing: antialiased;
+}
+
+.trilogy-root.is-export {
+  background: var(--paper);
+}
+
+/* Softly feathered static ambient dot/blueprint field: dissolves into --paper with zero edge seam. */
+.st-atmosphere {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  -webkit-mask-image: radial-gradient(ellipse 76% 74% at 50% 48%, #000 32%, transparent 94%);
+  mask-image: radial-gradient(ellipse 76% 74% at 50% 48%, #000 32%, transparent 94%);
+}
+
+.st-bg-grid {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background-image: radial-gradient(var(--st-grid-dot) 1.25px, transparent 1.25px);
+  background-size: 38px 38px;
+}
+
+.trilogy-root.is-blueprint .st-bg-grid {
+  background-image:
+    linear-gradient(var(--st-grid-line) 1px, transparent 1px),
+    linear-gradient(90deg, var(--st-grid-line) 1px, transparent 1px);
+  background-size: 64px 64px;
+}
+
+.st-bg-glow-a,
+.st-bg-glow-b {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.st-bg-glow-a {
+  background: var(--st-glow-a);
+}
+
+.st-bg-glow-b {
+  background: var(--st-glow-b);
+}
+
+.st-stage {
+  position: absolute;
+  inset: 0;
+  z-index: 10;
+}
+
+/* Per-scene independent camera rigs so cross-glides never snap */
+.st-scene-layer {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  visibility: hidden;
+}
+
+.st-scene-layer.is-active {
+  visibility: visible;
+}
+
+.st-scene-cam {
+  position: absolute;
+  inset: 0;
+  transform-origin: 960px 540px;
+}
+
+.st-serif {
+  font-family: var(--serif);
+  font-style: italic;
+  font-weight: 400;
+  color: var(--st-ink);
+  letter-spacing: -0.024em;
+  line-height: 1.12;
+  margin: 0;
+}
+
+.st-serif-gold {
+  color: var(--st-accent-hi);
+}
+
+.st-mono {
+  font-family: var(--mono);
+}
+
+.st-sans {
+  font-family: var(--sans);
+}
+
+.st-card {
+  background: var(--st-surface);
+  border: 1.5px solid var(--st-line);
+  border-radius: 16px;
+  box-shadow: var(--st-shadow);
+}
+
+.st-card-soft {
+  background: var(--st-surface-soft);
+  border: 1.4px solid var(--st-line);
+  border-radius: 14px;
+}
+
+.st-card-amber {
+  background: var(--st-accent-card);
+  border: 1.8px solid var(--st-accent-border);
+  border-radius: 16px;
+  box-shadow: var(--st-shadow-amber);
+}
+
+.st-card-ok {
+  background: var(--st-ok-card);
+  border: 1.8px solid var(--st-ok-border);
+  border-radius: 16px;
+  box-shadow: var(--st-shadow);
+}
+
+.st-card-bad {
+  background: var(--st-bad-card);
+  border: 1.8px solid var(--st-bad-border);
+  border-radius: 16px;
+  box-shadow: var(--st-shadow);
+}
+
+.st-card-violet {
+  background: var(--st-violet-card);
+  border: 1.8px solid var(--st-violet-border);
+  border-radius: 16px;
+  box-shadow: var(--st-shadow);
+}
+
+.st-card-info {
+  background: var(--st-info-card);
+  border: 1.8px solid var(--st-info-border);
+  border-radius: 16px;
+  box-shadow: var(--st-shadow);
+}
+
+/* Sized for crisp legibility at embedded scale (~10px rendered at 1440x900, >=7.5px at 1280x720) */
+.st-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+  border-radius: 999px;
+  font-family: var(--mono);
+  font-size: 19px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.st-pill-amber {
+  background: var(--st-accent-wash);
+  color: var(--st-accent-hi);
+  border: 1.2px solid var(--st-accent-border);
+}
+
+.st-pill-ok {
+  background: var(--st-ok-wash);
+  color: var(--st-ok);
+  border: 1.2px solid var(--st-ok-border);
+}
+
+.st-pill-bad {
+  background: var(--st-bad-wash);
+  color: var(--st-bad);
+  border: 1.2px solid var(--st-bad-border);
+}
+
+.st-pill-violet {
+  background: var(--st-violet-wash);
+  color: var(--st-violet);
+  border: 1.2px solid var(--st-violet-border);
+}
+
+.st-pill-info {
+  background: var(--st-info-wash);
+  color: var(--st-info);
+  border: 1.2px solid var(--st-info-border);
+}
+
+.st-pill-muted {
+  background: var(--st-muted-wash);
+  color: var(--st-muted);
+  border: 1.2px solid var(--st-muted-border);
+}
+
+.st-well {
+  border-radius: 10px;
+  background: var(--st-well);
+  border: 1.2px solid var(--st-line);
+}
+
+.trilogy-root svg text {
+  font-family: var(--sans);
+  user-select: none;
+}
+
+.trilogy-root h1,
+.trilogy-root h2,
+.trilogy-root h3 {
+  margin: 0;
+}
+
+/* Standalone-video-only elements (e.g. closing URL line): hidden on the website itself. */
+.st-export-only {
+  display: none;
+}
+
+.trilogy-root.is-export .st-export-only {
+  display: block;
+}
+
+/* Export-only burned-in subtitle pill (hidden in website mode where responsive HTML captions take over). */
+.st-export-sub {
+  display: none;
+}
+
+.trilogy-root.is-export .st-export-sub {
+  display: block;
+  position: absolute;
+  left: 50%;
+  bottom: 30px;
+  transform: translateX(-50%);
+  z-index: 80;
+  padding: 13px 28px;
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--paper) 92%, var(--st-ink));
+  border: 1.2px solid var(--st-line-hi);
+  box-shadow: var(--st-shadow);
+  font-family: var(--sans);
+  font-size: 27px;
+  font-weight: 500;
+  line-height: 1.25;
+  letter-spacing: -0.01em;
+  color: var(--st-ink);
+  white-space: nowrap;
+  max-width: 1760px;
+  text-align: center;
+  opacity: 0;
+  pointer-events: none;
+}
