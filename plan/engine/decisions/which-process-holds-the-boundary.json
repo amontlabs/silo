@@ -3,5 +3,6 @@
   "answer": "The helper of that computer. It holds the boundary, and with it the real values of the computer's secrets.",
   "needs": [
     "processes"
-  ]
+  ],
+  "verdict": "take"
 }
