@@ -1,0 +1,674 @@
+import AppKit
+import SiloAppCore
+import SiloClient
+import SwiftUI
+
+// MARK: - Shell state
+
+/// The floating panels of the window. One shows at a time.
+enum ShellPanel: Hashable, Sendable {
+    case newComputer
+    case secrets
+    case jumpTo
+}
+
+/// What the window shows over its stage: a panel, or the list of every computer. The menu
+/// commands, the menu bar panel and the window share one, so each can open a panel.
+@MainActor @Observable
+final class ShellState {
+    var panel: ShellPanel?
+    /// The list of every computer, hung under the top bar's overflow pill.
+    var showsSwitcher = false
+    /// Where the overflow pill is, in the shell's coordinate space.
+    var switcherAnchor: CGRect = .zero
+
+    func open(_ panel: ShellPanel) {
+        showsSwitcher = false
+        self.panel = panel
+    }
+
+    func toggle(_ panel: ShellPanel) {
+        showsSwitcher = false
+        self.panel = self.panel == panel ? nil : panel
+    }
+
+    func close() {
+        panel = nil
+    }
+}
+
+/// The coordinate space of the whole window, below the title bar's safe area.
+enum ShellSpace {
+    static let name = "silo.shell"
+}
+
+// MARK: - What the shell reads from the store
+
+extension SiloStore {
+    /// The computer the window shows, if it shows one.
+    var activeComputerId: UInt64? {
+        if case .computer(let id) = activeView { return id }
+        return nil
+    }
+
+    /// Every computer, in the order of the top bar's tabs. All computers are peers
+    /// (`computers-are-peers`): each has a tab, and none comes first by right.
+    var peerComputers: [ComputerRow] {
+        guard let p = projection else { return [] }
+        let byId = Dictionary(p.computers.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        var seen = Set<UInt64>()
+        var out = peerTabOrder.compactMap { id -> ComputerRow? in
+            guard seen.insert(id).inserted else { return nil }
+            return byId[id]
+        }
+        for c in p.computers where seen.insert(c.id).inserted { out.append(c) }
+        return out
+    }
+
+    /// The browser links that wait for the owner on one computer.
+    func pendingLinks(computer id: UInt64) -> [LinkRow] {
+        projection?.links.filter { $0.computer == id } ?? []
+    }
+
+    /// The mark of the connection to the engine.
+    var connectionMark: EngineConnection {
+        switch connectionState {
+        case .live: .connected
+        case .syncing, .resyncing: .connecting
+        case .disconnected: .disconnected
+        }
+    }
+
+    /// Whether an action of this kind waits for the engine, on `computer` when one is given.
+    func isPending(_ kind: ActionSummary.Kind, computer: UInt64? = nil) -> Bool {
+        pendingActions.contains { action in
+            action.summary.kind == kind && (computer == nil || action.summary.computer == computer)
+        }
+    }
+
+    /// Opens Overview, in `mode` when one is given.
+    func showOverview(_ mode: OverviewMode? = nil) {
+        if let mode { overviewMode = mode }
+        activeView = .overview
+    }
+
+    /// Sends `action` and returns why the engine turned it down, or why it could not be sent,
+    /// for a panel that shows the reason beside its own form. The notice the store raised for
+    /// that reason is taken down, so the reason shows once. `nil` when nothing went wrong.
+    func performShowingProblem(_ action: UserAction) async -> String? {
+        let before = toasts.items.last?.id ?? 0
+        await perform(action)
+        let problems = toasts.items.filter { $0.id > before && ($0.kind == .error || $0.kind == .warning) }
+        for problem in problems { dismissToast(problem.id) }
+        return problems.last?.message
+    }
+}
+
+// MARK: - Root
+
+/// The window: a 40pt top bar over the stage. Banners about the connection sit under the bar;
+/// the list of computers, the floating panels and the notices float above everything, in that
+/// order.
+///
+/// The stage is one of two slots: Overview, or the workspace of the computer the window shows.
+struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
+    let store: SiloStore
+    private let shellOverride: ShellState?
+    private let overview: (_ onOpenNewComputer: @escaping () -> Void) -> OverviewContent
+    private let workspace: (_ computerId: UInt64, _ onOpenSecrets: @escaping () -> Void) -> WorkspaceContent
+
+    @State private var ownShell = ShellState()
+    @State private var isFullScreen = false
+    @Environment(\.palette) private var palette
+
+    init(
+        store: SiloStore,
+        shell: ShellState? = nil,
+        @ViewBuilder overview: @escaping (_ onOpenNewComputer: @escaping () -> Void) -> OverviewContent,
+        @ViewBuilder workspace: @escaping (_ computerId: UInt64, _ onOpenSecrets: @escaping () -> Void) -> WorkspaceContent
+    ) {
+        self.store = store
+        self.shellOverride = shell
+        self.overview = overview
+        self.workspace = workspace
+    }
+
+    private var shell: ShellState { shellOverride ?? ownShell }
+
+    var body: some View {
+        let shell = shell
+
+        VStack(spacing: 0) {
+            TopBar(store: store, shell: shell, isFullScreen: isFullScreen)
+            Hairline()
+            ShellBanners(store: store)
+            stage
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        // The bar stays at the top and the window keeps its size whatever the stage draws.
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(palette.canvas)
+        .coordinateSpace(name: ShellSpace.name)
+        .overlay(alignment: .topLeading) {
+            if shell.showsSwitcher {
+                PeerSwitcherLayer(store: store, shell: shell)
+                    .transition(.opacity)
+            }
+        }
+        .overlay {
+            panelLayer
+        }
+        .overlay(alignment: .bottomTrailing) {
+            ToastOverlay(store: store)
+        }
+        .ignoresSafeArea(.container, edges: .top)
+        .background(WindowChrome(isFullScreen: $isFullScreen))
+        .onExitCommand { handleEscape() }
+        .siloAnimation(Motion.select, value: shell.panel)
+        .siloAnimation(Motion.hover, value: shell.showsSwitcher)
+        .onChange(of: store.peerTabOrder) { _, order in
+            // A computer that is gone has no workspace to show.
+            if let id = store.activeComputerId, !order.contains(id) {
+                store.showOverview()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var stage: some View {
+        if store.projection == nil {
+            WaitingForEngineView(store: store)
+        } else {
+            switch store.activeView {
+            case .overview:
+                overview { shell.open(.newComputer) }
+            case .computer(let id):
+                if store.projection?.computer(id) != nil {
+                    workspace(id) { shell.open(.secrets) }
+                } else {
+                    overview { shell.open(.newComputer) }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var panelLayer: some View {
+        let shell = shell
+        switch shell.panel {
+        case .newComputer:
+            NewComputerPanel(store: store) { shell.close() }
+                .transition(.opacity)
+        case .secrets:
+            SecretsPanel(store: store) { shell.close() }
+                .transition(.opacity)
+        case .jumpTo:
+            JumpToPalette(store: store, shell: shell)
+                .transition(.opacity)
+        case nil:
+            EmptyView()
+        }
+    }
+
+    /// Escape closes what is on top, one thing per press: a panel, the list of computers, then
+    /// the receipt the open computer is scoped to.
+    private func handleEscape() {
+        let shell = shell
+        if shell.panel != nil {
+            shell.close()
+        } else if shell.showsSwitcher {
+            shell.showsSwitcher = false
+        } else if let id = store.activeComputerId, !store.scope(of: id).isLive {
+            store.returnToLive(computer: id)
+        }
+    }
+}
+
+// MARK: - Top bar
+
+private struct TopBar: View {
+    let store: SiloStore
+    let shell: ShellState
+    let isFullScreen: Bool
+
+    @Environment(\.palette) private var palette
+
+    static let height: CGFloat = 40
+    /// Where the traffic lights end under a compact toolbar. Full screen has none.
+    private static let trafficLightsWidth: CGFloat = 72
+
+    var body: some View {
+        HStack(spacing: 0) {
+            if !isFullScreen {
+                Color.clear
+                    .frame(width: Self.trafficLightsWidth)
+                    .allowsHitTesting(false)
+            }
+            SiloLogoMark(size: 16)
+                .padding(.leading, isFullScreen ? 14 : 4)
+                .padding(.trailing, 10)
+            OverviewPill(store: store, shell: shell)
+            Hairline(color: palette.lineStrong, vertical: true)
+                .frame(height: 16)
+                .padding(.horizontal, 10)
+                .allowsHitTesting(false)
+            // The strip is measured before the spacer, so it gives up its full form only when
+            // the bar is out of room.
+            PeerTabStrip(store: store, shell: shell)
+                .layoutPriority(1)
+            Spacer(minLength: 16)
+            trailingControls
+        }
+        .padding(.trailing, 10)
+        .frame(height: Self.height)
+        .background(WindowDragHandle())
+        .background(palette.plane)
+        .siloAnimation(Motion.select, value: isFullScreen)
+    }
+
+    private var trailingControls: some View {
+        HStack(spacing: 4) {
+            IconButton(symbol: "plus", title: "New computer (⌘N)", isOn: shell.panel == .newComputer) {
+                shell.toggle(.newComputer)
+            }
+            SecretsButton(store: store, shell: shell)
+            JumpToButton(isOn: shell.panel == .jumpTo) {
+                shell.toggle(.jumpTo)
+            }
+            .padding(.leading, 4)
+            ConnectionButton(store: store)
+        }
+    }
+}
+
+/// The Overview pill. Its amber count is of the browser links that wait for the owner; it is
+/// there only while one waits.
+private struct OverviewPill: View {
+    let store: SiloStore
+    let shell: ShellState
+
+    var body: some View {
+        let waiting = store.projection?.links.count ?? 0
+
+        Button {
+            shell.showsSwitcher = false
+            store.showOverview()
+        } label: {
+            HStack(spacing: 6) {
+                Text("Overview")
+                if waiting > 0 {
+                    StatusBadge(text: "\(waiting)", tone: .attention, filled: true)
+                        .transition(.opacity)
+                }
+            }
+        }
+        .buttonStyle(TopBarPillStyle(active: store.activeView == .overview))
+        .focusEffectDisabled()
+        .siloAnimation(Motion.hover, value: waiting > 0)
+        .help("Overview (⌘0)")
+        .accessibilityLabel("Overview")
+        .accessibilityValue(waiting == 1 ? "1 link waits for you" : waiting > 1 ? "\(waiting) links wait for you" : "")
+    }
+}
+
+/// The key button. It shows how many secrets Silo holds, when it holds any.
+private struct SecretsButton: View {
+    let store: SiloStore
+    let shell: ShellState
+
+    var body: some View {
+        let count = store.projection?.secrets.count ?? 0
+
+        Button {
+            shell.toggle(.secrets)
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "key.horizontal")
+                    .font(.system(size: 13, weight: .medium))
+                    .accessibilityHidden(true)
+                if count > 0 {
+                    Text("\(count)")
+                        .font(.siloMono(.small, weight: .medium))
+                        .monospacedDigit()
+                }
+            }
+            .padding(.horizontal, count > 0 ? -4 : 0)
+        }
+        .buttonStyle(ActionButtonStyle(role: .ghost, iconOnly: count == 0, isOn: shell.panel == .secrets))
+        .focusEffectDisabled()
+        .help("Secrets (⌘⇧S)")
+        .accessibilityLabel("Secrets")
+        .accessibilityValue(count > 0 ? "\(count)" : "")
+    }
+}
+
+/// Opens Jump to: a field look with its shortcut, so the shortcut is learned by seeing it.
+private struct JumpToButton: View {
+    var isOn: Bool
+    let action: @MainActor () -> Void
+
+    @State private var hovering = false
+    @Environment(\.isFocused) private var isFocused
+    @Environment(\.displayScale) private var displayScale
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous)
+        let lit = hovering || isOn
+
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(lit ? palette.ink : palette.ink2)
+                    .accessibilityHidden(true)
+                Text("Jump to")
+                    .font(.silo(.small))
+                    .foregroundStyle(lit ? palette.ink2 : palette.ink3)
+                Spacer(minLength: 10)
+                Keycap(text: "⌘K")
+            }
+            .lineLimit(1)
+            .padding(.leading, 9)
+            .padding(.trailing, 5)
+            .frame(width: 132, height: 26)
+            .background(shape.fill(lit ? palette.hover : palette.canvas.opacity(palette.isDark ? 0.6 : 0.9)))
+            .overlay(shape.strokeBorder(lit ? palette.lineStrong : palette.line, lineWidth: 1 / max(displayScale, 1)))
+            .overlay {
+                FocusRing(visible: isFocused, radius: Metrics.Radius.control)
+            }
+            .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .onHover { hovering = $0 }
+        .siloAnimation(Motion.hover, value: hovering)
+        .help("Jump to (⌘K)")
+        .accessibilityLabel("Jump to")
+    }
+}
+
+/// The connection's mark. A click shows where the connection stands, the engine's status
+/// when it is read, and a way to connect again now.
+private struct ConnectionButton: View {
+    let store: SiloStore
+
+    @State private var showsDetails = false
+
+    var body: some View {
+        Button {
+            showsDetails.toggle()
+        } label: {
+            ConnectionDot(connection: store.connectionMark)
+        }
+        .buttonStyle(ActionButtonStyle(role: .ghost, iconOnly: true, isOn: showsDetails))
+        .focusEffectDisabled()
+        .help(store.connectionMark.title)
+        .accessibilityLabel("Engine \(store.connectionMark.title.lowercased())")
+        .popover(isPresented: $showsDetails, arrowEdge: .bottom) {
+            ConnectionDetails(store: store)
+        }
+    }
+}
+
+/// What the connection button shows.
+struct ConnectionDetails: View {
+    let store: SiloStore
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                ConnectionDot(connection: store.connectionMark)
+                Text(store.connectionMark.title)
+                    .font(.silo(.body, weight: .semibold))
+                    .foregroundStyle(palette.ink)
+                Spacer(minLength: 0)
+                if case .syncing = store.connectionState { BusySpinner(size: 10, color: palette.ink2) }
+                if case .resyncing = store.connectionState { BusySpinner(size: 10, color: palette.ink2) }
+            }
+            Text(store.connectionState.userMessage)
+                .font(.silo(.small))
+                .foregroundStyle(palette.ink2)
+                .fixedSize(horizontal: false, vertical: true)
+            if store.connectionState.isLive, let status = store.engineStatus.value {
+                Hairline()
+                VStack(alignment: .leading, spacing: 4) {
+                    detailRow("Event", "#\(status.eventSeq)")
+                    detailRow("Recorder", "\(status.recorderState.title) · #\(status.recorderAckedSeq)")
+                    detailRow("Computers", "\(status.computersCount)")
+                }
+            }
+            if case .disconnected = store.connectionState {
+                HStack {
+                    Spacer(minLength: 0)
+                    ActionButton(title: "Reconnect now", symbol: "arrow.clockwise", size: .compact) {
+                        store.reconnectNow()
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .frame(width: 280, alignment: .leading)
+        .background(palette.elevated)
+        .task(id: store.epoch) {
+            if store.connectionState.isLive { await store.loadEngineStatus() }
+        }
+    }
+
+    private func detailRow(_ title: String, _ value: String) -> some View {
+        HStack(spacing: 8) {
+            Text(title)
+                .font(.silo(.small))
+                .foregroundStyle(palette.ink3)
+            Spacer(minLength: 8)
+            Text(value)
+                .font(.siloMono(.small))
+                .foregroundStyle(palette.ink)
+                .monospacedDigit()
+        }
+    }
+}
+
+extension RecorderState {
+    var title: String {
+        switch self {
+        case .running: "Recording"
+        case .behind: "Behind"
+        case .stopped: "Stopped"
+        }
+    }
+}
+
+// MARK: - Top bar pills
+
+/// A pill of the top bar: 28pt tall and one weight, so that selecting it never changes its width.
+struct TopBarPillStyle: ButtonStyle {
+    var active: Bool = false
+    /// Picked up and being dragged.
+    var lifted: Bool = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        TopBarPillBody(configuration: configuration, active: active, lifted: lifted)
+    }
+}
+
+private struct TopBarPillBody: View {
+    let configuration: ButtonStyleConfiguration
+    let active: Bool
+    let lifted: Bool
+
+    @State private var hovering = false
+    @Environment(\.isFocused) private var isFocused
+    @Environment(\.appearsActive) private var appearsActive
+    @Environment(\.displayScale) private var displayScale
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous)
+        let lit = active || hovering || configuration.isPressed || lifted
+
+        configuration.label
+            .font(.silo(.body, weight: .medium))
+            .foregroundStyle(lit ? palette.ink : palette.ink2)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, 10)
+            .frame(height: Metrics.regularHeight)
+            .background(shape.fill(fill))
+            .overlay {
+                if lifted {
+                    shape.strokeBorder(palette.lineStrong, lineWidth: 1 / max(displayScale, 1))
+                }
+            }
+            .overlay {
+                FocusRing(visible: isFocused, radius: Metrics.Radius.control)
+            }
+            .shadow(color: lifted ? .black.opacity(palette.isDark ? 0.35 : 0.14) : .clear, radius: 6, y: 2)
+            .contentShape(shape)
+            .onHover { hovering = $0 }
+            .siloAnimation(Motion.hover, value: hovering)
+            .siloAnimation(Motion.select, value: active)
+    }
+
+    private var fill: Color {
+        if lifted { return palette.elevated }
+        if configuration.isPressed { return palette.activeFill }
+        if active { return appearsActive ? palette.activeFill : palette.inactiveActiveFill }
+        return hovering ? palette.hover : .clear
+    }
+}
+
+// MARK: - Banners and the wait for the engine
+
+/// Bands under the top bar that say what the app does not know yet: the connection is not
+/// live, or an action's outcome is unknown. They never block the window.
+private struct ShellBanners: View {
+    let store: SiloStore
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if store.projection != nil, !store.connectionState.isLive {
+                ConnectionBanner(store: store)
+                    .transition(.opacity)
+            }
+            if store.pendingActions.contains(where: \.isUnknown) {
+                ShellBanner(busy: true) {
+                    Text("An action's outcome is unknown. The app shows it once the engine's state says how it ended.")
+                }
+                .transition(.opacity)
+            }
+        }
+        .siloAnimation(Motion.select, value: store.connectionState)
+        .siloAnimation(Motion.select, value: store.pendingActions.contains(where: \.isUnknown))
+    }
+}
+
+private struct ConnectionBanner: View {
+    let store: SiloStore
+
+    var body: some View {
+        let disconnected: Bool = if case .disconnected = store.connectionState { true } else { false }
+
+        ShellBanner(busy: !disconnected, connection: disconnected ? .disconnected : nil) {
+            Text(store.connectionState.userMessage)
+        } trailing: {
+            if disconnected {
+                ActionButton(title: "Reconnect now", symbol: "arrow.clockwise", size: .compact) {
+                    store.reconnectNow()
+                }
+            }
+        }
+    }
+}
+
+/// One band: a mark, one line of text, and an optional button.
+private struct ShellBanner<Message: View, Trailing: View>: View {
+    var busy: Bool
+    var connection: EngineConnection?
+    @ViewBuilder var message: Message
+    @ViewBuilder var trailing: Trailing
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Group {
+                    if let connection {
+                        ConnectionDot(connection: connection)
+                    } else if busy {
+                        BusySpinner(size: 11, color: palette.ink2)
+                    }
+                }
+                .frame(width: 12)
+                message
+                    .font(.silo(.small))
+                    .foregroundStyle(palette.ink2)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 8)
+                trailing
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 32)
+            .background(palette.plane)
+            Hairline()
+        }
+        .accessibilityElement(children: .contain)
+    }
+}
+
+extension ShellBanner where Trailing == EmptyView {
+    init(busy: Bool, connection: EngineConnection? = nil, @ViewBuilder message: () -> Message) {
+        self.init(busy: busy, connection: connection, message: message) { EmptyView() }
+    }
+}
+
+/// The stage before the engine's first state arrives.
+private struct WaitingForEngineView: View {
+    let store: SiloStore
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        VStack(spacing: 14) {
+            SiloLogoMark(size: 40)
+            switch store.connectionState {
+            case .disconnected(let error):
+                VStack(spacing: 6) {
+                    Text("Silo is waiting for the engine.")
+                        .font(.silo(.title, weight: .semibold))
+                        .foregroundStyle(palette.ink)
+                    Text("Start \(Text("silo-engine").font(.siloMono(.body))) to connect automatically.")
+                        .font(.silo(.body))
+                        .foregroundStyle(palette.ink2)
+                    if let error {
+                        Text(error.userMessage)
+                            .font(.silo(.small))
+                            .foregroundStyle(palette.ink3)
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: 420)
+                            .padding(.top, 4)
+                    }
+                }
+                .multilineTextAlignment(.center)
+                ActionButton(title: "Reconnect now", symbol: "arrow.clockwise") {
+                    store.reconnectNow()
+                }
+                .padding(.top, 4)
+            case .syncing, .resyncing, .live:
+                HStack(spacing: 8) {
+                    BusySpinner(size: 12, color: palette.ink2)
+                    Text(store.connectionState.userMessage)
+                        .font(.silo(.body))
+                        .foregroundStyle(palette.ink2)
+                }
+            }
+        }
+        .padding(32)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(palette.canvas)
+    }
+}
