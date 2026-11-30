@@ -1,0 +1,576 @@
+import SiloAppCore
+import SiloClient
+import SwiftUI
+
+/// The files that changed between two checkpoints: the engine's diff, and beside it the
+/// `file_change` facts the record and the receipt hold for the same span. When the engine cannot
+/// diff yet, it says so, and only the recorded facts are shown: no change is ever made up.
+struct DiffPaneView: View {
+    let store: SiloStore
+    let computerId: UInt64
+    let scope: ComputerScope
+
+    @State private var liveFrom: UInt64?
+    @State private var liveTo: UInt64?
+    @State private var selectedPath: String?
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        let checkpoints = WorkspaceScoping.sortedCheckpoints(store: store, computer: computerId)
+        let pair = comparedPair(checkpoints)
+        let key = pair.map { DiffKey(computer: computerId, from: $0.from, to: $0.to) }
+        let facts = recordedFacts(pair: pair)
+        VStack(spacing: 0) {
+            DiffHeader(
+                store: store, computerId: computerId, scope: scope, checkpoints: checkpoints, pair: pair,
+                rows: key.flatMap { store.diffCache[$0]?.value }, liveFrom: $liveFrom, liveTo: $liveTo)
+            Hairline()
+            content(key: key, pair: pair, checkpoints: checkpoints, facts: facts)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .background(palette.canvas)
+        .task(id: key) {
+            if let key { await store.loadDiff(key) }
+        }
+    }
+
+    // MARK: Which checkpoints
+
+    /// The two checkpoints compared: the receipt's, or in Live the two picked, by default the
+    /// last checkpoint and the one before it.
+    private func comparedPair(_ checkpoints: [CheckpointRow]) -> (from: UInt64, to: UInt64)? {
+        switch scope {
+        case .receipt(let span):
+            guard let from = span.from ?? WorkspaceScoping.previousCheckpoint(before: span.to, store: store, computer: computerId) else { return nil }
+            return (from, span.to)
+        case .live:
+            guard let to = liveTo ?? checkpoints.last?.id,
+                  let from = liveFrom ?? WorkspaceScoping.previousCheckpoint(before: to, store: store, computer: computerId),
+                  from != to
+            else { return nil }
+            return (from, to)
+        }
+    }
+
+    // MARK: Recorded facts
+
+    private struct RecordedFacts {
+        var lines: [PresentedRecordLine] = []
+        var receipt: [PresentedFact] = []
+        var isEmpty: Bool { lines.isEmpty && receipt.isEmpty }
+    }
+
+    private func recordedFacts(pair: (from: UInt64, to: UInt64)?) -> RecordedFacts {
+        var facts = RecordedFacts()
+        let window: WorkspaceWindow
+        switch scope {
+        case .receipt(let span):
+            window = WorkspaceScoping.window(store: store, computer: computerId, scope: scope)
+            let key = WorkspaceScoping.receiptKey(computer: computerId, span: span)
+            facts.receipt = store.receiptPresentation(key)?.verifiedFacts.filter { $0.factKind == .fileChange } ?? []
+        case .live:
+            guard let pair, let to = WorkspaceScoping.checkpoint(pair.to, store: store) else { return facts }
+            let from = WorkspaceScoping.checkpoint(pair.from, store: store)
+            window = WorkspaceWindow(fromNs: from?.createdAtNs, toNs: to.createdAtNs, isResolved: from != nil)
+        }
+        facts.lines = WorkspaceScoping.lines(store: store, computer: computerId, window: window)
+            .filter { $0.kind == .fileChange }
+            .map(PresentedRecordLine.init)
+        return facts
+    }
+
+    // MARK: Content
+
+    @ViewBuilder
+    private func content(key: DiffKey?, pair: (from: UInt64, to: UInt64)?, checkpoints: [CheckpointRow], facts: RecordedFacts) -> some View {
+        if let key, let pair {
+            let state = store.diffCache[key]
+            if let rows = state?.value {
+                if rows.isEmpty {
+                    VStack(spacing: 0) {
+                        WorkspaceNotice(symbol: "equal.circle", text: "No files changed between #\(pair.from) and #\(pair.to).")
+                            .padding(WorkspaceMetrics.gutter)
+                        factsList(facts)
+                    }
+                } else {
+                    HStack(spacing: 0) {
+                        DiffFileList(rows: rows, selection: $selectedPath)
+                            .frame(width: 320)
+                        Hairline(vertical: true)
+                        DiffFileDetail(row: rows.first { $0.path == selectedPath } ?? rows[0], lines: facts.lines)
+                    }
+                }
+            } else if let reason = state?.unsupportedReason {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        DiffUnavailableCard(reason: reason, pair: pair)
+                        factsList(facts)
+                    }
+                    .padding(WorkspaceMetrics.gutter)
+                    .frame(maxWidth: 760, alignment: .leading)
+                    .frame(maxWidth: .infinity)
+                }
+            } else if let error = state?.error {
+                VStack(spacing: 8) {
+                    WorkspaceNotice(symbol: "exclamationmark.triangle", text: error.userMessage, tone: .alert)
+                        .fixedSize()
+                    ActionButton(title: "Try again", role: .secondary, size: .compact) {
+                        Task { await store.loadDiff(key) }
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                WorkspaceLoadingLine(text: "Reading the diff of #\(pair.from) → #\(pair.to)")
+                    .fixedSize()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        } else {
+            VStack(spacing: 0) {
+                WorkspaceNotice(symbol: "info.circle", text: noPairText(checkpoints))
+                    .fixedSize()
+                    .padding(WorkspaceMetrics.gutter)
+                if !facts.isEmpty { factsList(facts) }
+                Spacer(minLength: 0)
+            }
+        }
+    }
+
+    private func noPairText(_ checkpoints: [CheckpointRow]) -> String {
+        if case .receipt(let span) = scope {
+            if checkpointsLoading { return "Reading the checkpoints of this computer." }
+            return "#\(span.to) is the first checkpoint of this computer, so there is none before it to compare."
+        }
+        if checkpointsLoading { return "Reading the checkpoints of this computer." }
+        return checkpoints.isEmpty ? "Save two checkpoints to compare their files." : "Pick two different checkpoints to compare."
+    }
+
+    private var checkpointsLoading: Bool {
+        store.checkpointsByComputer[computerId]?.value == nil
+    }
+
+    @ViewBuilder
+    private func factsList(_ facts: RecordedFacts) -> some View {
+        if facts.isEmpty {
+            WorkspaceNotice(symbol: "doc", text: "The record holds no file change for this span.")
+                .padding(.horizontal, WorkspaceMetrics.gutter)
+        } else {
+            VStack(alignment: .leading, spacing: 4) {
+                if !facts.receipt.isEmpty {
+                    SectionHeader("File changes in the receipt")
+                        .padding(.horizontal, WorkspaceMetrics.gutter)
+                    ForEach(Array(facts.receipt.enumerated()), id: \.offset) { _, fact in
+                        DiffFactRow(kind: fact.kind, alert: false, text: fact.text, trailing: nil)
+                    }
+                }
+                if !facts.lines.isEmpty {
+                    SectionHeader("File changes in the record")
+                        .padding(.horizontal, WorkspaceMetrics.gutter)
+                        .padding(.top, facts.receipt.isEmpty ? 0 : 8)
+                    ForEach(facts.lines) { row in
+                        DiffFactRow(
+                            kind: row.kind, alert: row.kind != .opinion && WorkspaceRecordText.isAlert(row.line),
+                            text: WorkspaceRecordText.summary(row.line), trailing: WorkspaceFormat.clock(row.line.time))
+                    }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Header
+
+private struct DiffHeader: View {
+    let store: SiloStore
+    let computerId: UInt64
+    let scope: ComputerScope
+    let checkpoints: [CheckpointRow]
+    let pair: (from: UInt64, to: UInt64)?
+    let rows: [DiffRow]?
+    @Binding var liveFrom: UInt64?
+    @Binding var liveTo: UInt64?
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        HStack(spacing: 8) {
+            switch scope {
+            case .receipt:
+                Text("Files")
+                    .font(.silo(.small, weight: .semibold))
+                    .foregroundStyle(palette.ink2)
+                if let pair {
+                    Text(verbatim: "#\(pair.from) → #\(pair.to)")
+                        .font(.siloMono(.small, weight: .semibold))
+                        .foregroundStyle(palette.ink)
+                }
+            case .live:
+                DiffCheckpointPicker(title: "From", value: pair?.from, checkpoints: checkpoints) { liveFrom = $0 }
+                Image(systemName: "arrow.right")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(palette.ink3)
+                    .accessibilityHidden(true)
+                DiffCheckpointPicker(title: "To", value: pair?.to, checkpoints: checkpoints) { liveTo = $0 }
+            }
+            Spacer(minLength: 8)
+            if let rows, !rows.isEmpty {
+                DiffCounts(rows: rows)
+            }
+        }
+        .padding(.horizontal, WorkspaceMetrics.gutter)
+        .frame(height: WorkspaceMetrics.subBarHeight)
+    }
+}
+
+private struct DiffCheckpointPicker: View {
+    let title: String
+    let value: UInt64?
+    let checkpoints: [CheckpointRow]
+    let pick: (UInt64) -> Void
+
+    @State private var isOpen = false
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        Button {
+            isOpen.toggle()
+        } label: {
+            HStack(spacing: 5) {
+                Text(title).foregroundStyle(palette.ink2)
+                Text(value.map { "#\($0)" } ?? "–")
+                    .font(.siloMono(.small, weight: .semibold))
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8, weight: .bold))
+                    .accessibilityHidden(true)
+            }
+        }
+        .buttonStyle(ActionButtonStyle(role: .secondary, compact: true))
+        .focusEffectDisabled()
+        .disabled(checkpoints.isEmpty)
+        .accessibilityLabel("\(title) checkpoint")
+        .accessibilityValue(value.map { "#\($0)" } ?? "None")
+        .popover(isPresented: $isOpen, arrowEdge: .bottom) {
+            WorkspacePopover(width: 320) {
+                ScrollView {
+                    VStack(spacing: 0) {
+                        ForEach(checkpoints.reversed(), id: \.id) { row in
+                            Button {
+                                pick(row.id)
+                                isOpen = false
+                            } label: {
+                                WorkspaceCheckpointLine(row: row, selected: row.id == value)
+                            }
+                            .buttonStyle(WorkspaceMenuRowStyle())
+                        }
+                    }
+                }
+                .frame(maxHeight: 280)
+            }
+        }
+    }
+}
+
+private struct DiffCounts: View {
+    let rows: [DiffRow]
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        let added = rows.filter { $0.kind == .added }.count
+        let removed = rows.filter { $0.kind == .removed }.count
+        let changed = rows.filter { $0.kind == .changed }.count
+        HStack(spacing: 8) {
+            if added > 0 { Text(verbatim: "\(added) added").foregroundStyle(palette.emeraldText) }
+            if removed > 0 { Text(verbatim: "\(removed) removed").foregroundStyle(palette.crimsonText) }
+            if changed > 0 { Text(verbatim: "\(changed) changed").foregroundStyle(palette.ink2) }
+        }
+        .font(.silo(.small, weight: .medium))
+        .monospacedDigit()
+    }
+}
+
+// MARK: - File list
+
+private struct DiffFileList: View {
+    let rows: [DiffRow]
+    @Binding var selection: String?
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(spacing: 0) {
+                ForEach(rows, id: \.path) { row in
+                    Button {
+                        selection = row.path
+                    } label: {
+                        DiffFileRow(row: row)
+                    }
+                    .buttonStyle(DiffFileRowStyle(isSelected: (selection ?? rows.first?.path) == row.path))
+                    .accessibilityAddTraits((selection ?? rows.first?.path) == row.path ? .isSelected : [])
+                }
+            }
+            .padding(.vertical, 4)
+        }
+    }
+}
+
+private struct DiffFileRow: View {
+    let row: DiffRow
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        HStack(spacing: 8) {
+            DiffKindLetter(kind: row.kind)
+            Text(row.path)
+                .font(.siloMono(.body))
+                .foregroundStyle(palette.ink)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .help(row.path)
+            Spacer(minLength: 6)
+            Text(DiffSize.delta(row))
+                .font(.siloMono(.small))
+                .foregroundStyle(palette.ink2)
+                .fixedSize()
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(row.kind.workspaceTitle): \(row.path), \(DiffSize.delta(row))")
+    }
+}
+
+private struct DiffFileRowStyle: ButtonStyle {
+    let isSelected: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        DiffFileRowBody(configuration: configuration, isSelected: isSelected)
+    }
+}
+
+private struct DiffFileRowBody: View {
+    let configuration: ButtonStyleConfiguration
+    let isSelected: Bool
+
+    @State private var hovering = false
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        configuration.label
+            .padding(.horizontal, WorkspaceMetrics.gutter)
+            .frame(height: Metrics.rowHeight)
+            .background(isSelected || configuration.isPressed ? palette.activeFill : (hovering ? palette.hover : .clear))
+            .contentShape(Rectangle())
+            .onHover { hovering = $0 }
+    }
+}
+
+/// `A`, `D` or `M` in a small square: added is emerald, removed crimson, changed neutral.
+private struct DiffKindLetter: View {
+    let kind: DiffKind
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: Metrics.Radius.badge, style: .continuous)
+        Text(letter)
+            .font(.siloMono(.small, weight: .bold))
+            .foregroundStyle(foreground)
+            .frame(width: 16, height: 16)
+            .background(shape.fill(fill))
+            .help(kind.workspaceTitle)
+            .accessibilityHidden(true)
+    }
+
+    private var letter: String {
+        switch kind {
+        case .added: "A"
+        case .removed: "D"
+        case .changed: "M"
+        }
+    }
+
+    private var foreground: Color {
+        switch kind {
+        case .added: palette.emeraldText
+        case .removed: palette.crimsonText
+        case .changed: palette.ink2
+        }
+    }
+
+    private var fill: Color {
+        switch kind {
+        case .added: palette.emeraldWash
+        case .removed: palette.crimsonWash
+        case .changed: palette.hover
+        }
+    }
+}
+
+private enum DiffSize {
+    static func delta(_ row: DiffRow) -> String {
+        switch (row.sizeBefore, row.sizeAfter) {
+        case (nil, let after?): return "+" + bytes(after)
+        case (let before?, nil): return "−" + bytes(before)
+        case (let before?, let after?):
+            if after == before { return "same size" }
+            return after > before ? "+" + bytes(after - before) : "−" + bytes(before - after)
+        case (nil, nil): return ""
+        }
+    }
+
+    private static func bytes(_ n: UInt64) -> String {
+        ByteCountFormatter.string(fromByteCount: Int64(clamping: n), countStyle: .file)
+    }
+}
+
+extension DiffKind {
+    var workspaceTitle: String {
+        switch self {
+        case .added: "Added"
+        case .removed: "Removed"
+        case .changed: "Changed"
+        }
+    }
+}
+
+// MARK: - Detail
+
+/// One file of the diff: what the engine says of it, and the record's lines about the same path.
+private struct DiffFileDetail: View {
+    let row: DiffRow
+    let lines: [PresentedRecordLine]
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        let matching = lines.filter { $0.line.fields["path"]?.stringValue == row.path }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 8) {
+                    DiffKindLetter(kind: row.kind)
+                    Text(row.path)
+                        .font(.siloMono(.title, weight: .medium))
+                        .foregroundStyle(palette.ink)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                WorkspaceFactGrid(rows: [
+                    ("Change", row.kind.workspaceTitle),
+                    ("Size before", row.sizeBefore.map(WorkspaceFormat.bytes) ?? "–"),
+                    ("Size after", row.sizeAfter.map(WorkspaceFormat.bytes) ?? "–"),
+                ])
+                SectionHeader("In the record")
+                if matching.isEmpty {
+                    WorkspaceNotice(symbol: "doc", text: "The record holds no line about this path for this span.")
+                } else {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(matching) { line in
+                            DiffRecordedLine(row: line)
+                        }
+                    }
+                }
+            }
+            .padding(WorkspaceMetrics.gutter)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
+/// A `file_change` line of the record, with its fields as stored.
+private struct DiffRecordedLine: View {
+    let row: PresentedRecordLine
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        let spec = row.visual
+        HStack(alignment: .top, spacing: 8) {
+            WorkspaceRailMark(kind: row.kind, alert: row.kind != .opinion && WorkspaceRecordText.isAlert(row.line))
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(WorkspaceFormat.clock(row.line.time))
+                        .font(.siloMono(.small))
+                        .foregroundStyle(palette.ink2)
+                    Text(verbatim: "seq \(row.line.seq)")
+                        .font(.siloMono(.small))
+                        .foregroundStyle(palette.ink3)
+                    WorkspaceKindBadge(spec: spec)
+                }
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(WorkspaceRecordText.prettyLines(row.line).enumerated()), id: \.offset) { _, text in
+                        Text(CodeSyntax.render(text, language: .json, palette: palette))
+                            .font(spec.usesItalicText ? .siloMono(.body).italic() : .siloMono(.body))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .textSelection(.enabled)
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(spec.accessibilityText(WorkspaceRecordText.summary(row.line)))
+    }
+}
+
+/// One fact or line in a list, with its rail.
+private struct DiffFactRow: View {
+    let kind: EpistemicKind
+    let alert: Bool
+    let text: String
+    let trailing: String?
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        let spec = EpistemicVisualSpec.of(kind)
+        HStack(spacing: 8) {
+            WorkspaceRailMark(kind: kind, alert: alert)
+            Text(text)
+                .font(spec.usesItalicText ? .siloMono(.body).italic() : .siloMono(.body))
+                .foregroundStyle(kind == .report ? palette.ink2 : palette.ink)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .help(text)
+            Spacer(minLength: 8)
+            WorkspaceKindBadge(spec: spec)
+            if let trailing {
+                Text(trailing)
+                    .font(.siloMono(.small))
+                    .foregroundStyle(palette.ink2)
+            }
+        }
+        .padding(.horizontal, WorkspaceMetrics.gutter)
+        .frame(height: Metrics.rowHeight)
+        .background(kind == .gap ? palette.amberWash : .clear)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(spec.accessibilityText(text))
+    }
+}
+
+/// Says plainly that this engine build cannot diff checkpoints yet.
+private struct DiffUnavailableCard: View {
+    let reason: String
+    let pair: (from: UInt64, to: UInt64)
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        Surface(level: .plane, radius: Metrics.Radius.inset) {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: "doc.on.doc")
+                    .font(.system(size: 18, weight: .light))
+                    .foregroundStyle(palette.ink3)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("File diffs between checkpoints are not supported by this engine build yet.")
+                        .font(.silo(.body, weight: .medium))
+                        .foregroundStyle(palette.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(verbatim: "#\(pair.from) → #\(pair.to) · \(reason)")
+                        .font(.silo(.small))
+                        .foregroundStyle(palette.ink2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(12)
+        }
+    }
+}
