@@ -41,3 +41,18 @@ connects to `run/helpers/<id>.sock`, and both sides prove they hold the computer
 over a nonce. A helper that answers with the boot the engine last saw is taken back with nothing
 done. If the Mac kit shows this cannot work, the engine stops each computer at its own start
 instead, and the first build promises only that main runs while the engine is down.
+
+## Measured on this Mac (30 November 2026)
+
+An agent's part, 30 November 2026, from
+[`research/2026-11-30-apfs-checkpoints-durability/`](../../../research/2026-11-30-apfs-checkpoints-durability/README.md)
+on polarzero's M4 Max (live Ubuntu 26.04 VM on libkrun behind gvproxy):
+
+- **6 of 6 survival modes passed:** Both detaching strategies (double-fork + `setsid` and per-helper
+  `launchd` user agent) survived engine `SIGKILL` and `launchctl bootout` of the engine's own
+  launchd job with 0% guest ping loss (~274/274 pings per trial) and no SSH heartbeat gap beyond
+  normal Mac scheduler noise (18–28 ms).
+- **Authenticated reconnect:** 10 of 10 reconnects per mode verified peer UID (`getpeereid`) and
+  bidirectional HMAC-SHA256 over fresh nonces in **0.53–4.93 ms** median, while rejecting
+  unauthenticated peers and wrong-key engines. Linux host survival remains to verify before
+  `linux-server-host`.

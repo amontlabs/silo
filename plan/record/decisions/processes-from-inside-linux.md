@@ -2,56 +2,103 @@
 
 ## The choice
 
-An agent's part, 29 November 2026. An agent runs `npm ci` inside main (29,000 file events), edits a
-file via `mmap`, or accidentally or intentionally kills background processes as root.
+An agent's part, 30 November 2026 (updated with M4 Max measurements). An agent runs `npm ci` inside
+a Linux computer, edits a file via `mmap`, or accidentally or intentionally kills background
+processes as root.
 
 The options:
 
-- Built-in Silo LSM and tracepoints over a kernel-only lockless virtio ring (recommended). Silo
-  already compiles and ships its own Linux 6.12 kernel (`linux-vm-engine`). Moving process,
-  live file-mutation (`VFS` + `mmap` + `link`, including `tmpfs` and short-lived files) and socket
-  emission into the kernel over a shared-memory ring cuts guest CPU from 4.6% on `npm ci` down to
-  under 1–2%, removes `kill -9` and userspace vsock spoofing, catches `mmap` writes that `fanotify`
-  misses, and stamps `(inode, generation)` and ext4 `jbd2` transaction ids directly. It costs
-  maintaining a small, strictly non-blocking kernel LSM across LTS upgrades and gating it with
-  KASAN/KCSAN tests.
-- Userspace `fanotify` + eBPF probe over vsock, as the earlier answer proposed. It already measured
-  4.6% guest CPU on `npm ci` (nearly hitting the 5% `record-overhead-limit`), misses `mmap` writes,
-  and can be stopped or spoofed by root (even accidentally).
+- Built-in Silo kernel observer over a device-tree shared-memory ring (recommended). Silo already
+  compiles and ships its own Linux 6.12 kernel (`linux-vm-engine`). Verified on polarzero's Mac on
+  30 November 2026: +0.02% overhead on Git build (under 1% target), −1.42% median on `npm ci`,
+  −0.55% combined across five workloads (against 4.6% for the old userspace probe), 0 drops across
+  120 runs and at 1.18M reports/s flood, exact `gap` accounting when drain pauses, 35/35 exact ext4
+  `i_sync_tid` transaction matches, catches `mmap` and `io_uring` writes, and exposes no process or
+  virtio driver for root to kill or unbind. It costs maintaining a small (~525-line), strictly
+  non-blocking kernel patch across LTS upgrades and gating it with KASAN/KCSAN on Linux KVM.
+- Userspace `fanotify` + eBPF probe over vsock, as the earlier answer proposed. Measured 4.6% guest
+  CPU on `npm ci` (nearly hitting the 5% `record-overhead-limit`), misses `mmap` writes, and can be
+  stopped or spoofed by root (even accidentally).
 
-Recommended: built-in Silo LSM + lockless virtio ring, staying strictly a **report**
-(`source: "kernel:<computer>"`, never a `fact`), because `root` with `CAP_SYS_ADMIN`, `bpf()` and
-`nf_tables` can still reach kernel bugs and macOS computers cannot run a Silo-compiled kernel.
+Recommended: built-in Silo kernel observer over a device-tree shared-memory ring, staying strictly
+a **report** (`source: "kernel:<computer>"`, never a `fact`), because `root` with `CAP_SYS_ADMIN`,
+`bpf()` and `nf_tables` can still reach kernel bugs and macOS computers cannot run a Silo-compiled
+kernel.
 
 ## polarzero's direction (29 November 2026)
 
-polarzero chose the built-in Linux kernel LSM + lockless virtio ring over the userspace `fanotify`
-probe (too much overhead and too easily killed, even accidentally) and asked to bring
-`processes-in-the-record` into MVP so live process and in-memory file reports ship beside the
-outside disk facts.
+polarzero chose the built-in Linux kernel observer over the userspace `fanotify` probe (too much
+overhead and too easily killed, even accidentally) and asked to bring `processes-in-the-record`
+into MVP so live process and in-memory file reports ship beside the outside disk facts.
+
+## Measured on this Mac (30 November 2026)
+
+An agent's part, 30 November 2026, from
+[`research/2026-11-30-silo-kernel-benchmark/`](../../../research/2026-11-30-silo-kernel-benchmark/README.md)
+on polarzero's M4 Max (reproducible Linux 6.12.119 arm64 kernel with no initrd on libkrun).
+
+- **Overhead (8 paired rounds, 24 runs per workload, `lsm` vs `base`):**
+  - Git `make -j8`: **+0.02%** (`[-1.83%, +0.73%]`, meets `<1%` target even at 95% upper bound).
+  - `npm ci`: **−1.42%** (`[-4.15%, +2.32%]`, meets `<2%` target at median; interval reflects shared
+    Mac noise).
+  - Checkout: +1.45%; Docker build: +0.54%; 50k small files: +1.36%; all five combined: **−0.55%**
+    (`[-2.51%, +1.61%]`). And `base` itself ran 3.5% faster than Ubuntu's 7.0 kernel.
+- **Drops, floods and gaps:** **0 drops / 0 gaps** across all 120 workload runs (peak 8,275 of
+  65,536 slots = 13% of a 4 MiB ring at 1 ms drain; 100 ms drain would need 12 MiB). Sustained
+  1.18M reports/s tmpfs flood had **0 drops** (host drain thread used 2% of one core). Pausing host
+  drain for 3 s cleanly dropped 3,544,085 reports without slowing the guest and emitted one exact
+  `gap` matching the kernel's counters.
+- **Exactness and compatibility:** 35/35 ext4 mutation records matched ext4's own `jbd2` commit
+  trace (0 out of order). Covered `write`, `io_uring`, `mmap_shared`/`mmap_write`, `O_TMPFILE` +
+  `linkat`, `rename_over`, `fork`/`exec`/`exit`, IPv4/IPv6 `connect`. `systemctl is-system-running`
+  returned `running` (0 failed units across 39 boots); Docker 29 `check-config.sh`, `docker build`,
+  bridged `docker run -p` and `docker-<id>.scope` all passed.
+- **Hostile root checks (K13):** `modprobe`, `insmod`, `init_module`, `kexec_load`, `/dev/mem`,
+  `/dev/port`, `/proc/kcore`, lowering lockdown, hibernate, and `/boot` overwrite + reboot all
+  blocked or cleanly ignored; no platform/virtio device appeared in sysfs for the ring.
 
 ## Kernel implementation details for builders
 
-- **Kernel build:** Silo's Linux 6.12 LTS kernel built with `CONFIG_MODULES=n`, `kexec` off,
-  `/dev/mem` off, `lockdown=integrity`, and Docker/systemd dependencies built in
-  (`CONFIG_CGROUP_BPF`, overlayfs, namespaces, bridge, veth, nftables, binfmt_misc, fuse, loop).
-- **Hooks:** Built-in Silo LSM + tracepoints covering fork/exec/exit (on its own kernel ring count
-  so file floods cannot break run attribution), VFS mutations (create, unlink, rename, link, write,
-  `O_TMPFILE`+`linkat`, plus raw `/dev/vda` device writes with byte range), `mmap` dirtying
-  (`file_modified` / `page_mkwrite`), and socket first-transmit + boundary NIC egress
-  (`net_dev_xmit`, carrying TCP ISN; `tcp_v4_connect` is too early). For ext4 metadata/name ops,
-  read the `jbd2` transaction id from the `jbd2_handle_start` tracepoint in the same task rather
-  than `current->journal_info` (which is `NULL` in VFS LSM and fsnotify hooks); for `fsync`, read
-  the committed `i_datasync_tid`/`i_sync_tid`. Record cgroup moves and `ptrace` as `process`
-  reports; use systemd scopes for per-run CPU/memory totals only, not run membership.
-- **Transport:** Kernel-only lockless shared-memory virtio ring drained by `silo-helper` (never
-  blocking inside VFS/LSM locks; drops on full increment an atomic drop counter and emit a `gap`).
-  Never use synchronous hypercalls per file event.
-- **Raw block writes:** Do not rely on `CONFIG_BLK_DEV_WRITE_MOUNTED=n` (whole-disk `/dev/vda`
-  writes still bypass it and ext4 maintainers advise against it in production); the outside
-  `virtio-blk` write hook catches raw disk writes.
-- **Hostile test list:** `kill -9`, `mmap`+`close`+mutate, `io_uring`, `O_TMPFILE`+`linkat`, raw
-  `/dev/vda` writes, and multi-threaded `tmpfs` ring floods.
+Updated 30 November 2026 to match the verified prototype (`kernel/silo.config`,
+`kernel/0001-security-silo-report-ring.patch`, `kernel/variant-coalesce-more.patch`,
+`libkrun/0004`):
+
+- **Kernel build:** Silo's Linux 6.12 LTS kernel (`kernel/silo.config`) built with
+  `CONFIG_MODULES=n`, `kexec` off, `/dev/mem` and `/dev/port` off,
+  `LOCK_DOWN_KERNEL_FORCE_INTEGRITY`, `RAID6_PQ_BENCHMARK=n`, `MD_AUTODETECT=n`, and Docker/systemd
+  dependencies built in (`CONFIG_CGROUP_BPF`, overlayfs, namespaces, bridge, veth, nftables,
+  `IP_NF_RAW`/`IP6_NF_RAW`, `BLK_DEV_DM`/`DM_MULTIPATH`, `PSI`, binfmt_misc, fuse, loop). Drop the
+  legacy eBPF-probe options (`BPF_EVENTS`, `UPROBE_EVENTS`, `DEBUG_INFO_BTF`, `FANOTIFY`,
+  `PROC_EVENTS`) once built without them — they are no longer needed and shrink attack surface and
+  build time.
+- **Transport (changed from virtio ring):** A dedicated shared-memory region outside guest RAM,
+  named in the device tree (`compatible = "silo,ring"`), mapped via `memremap(MEMREMAP_WB)` at
+  `core_initcall` with the node marked populated so no platform or virtio device appears in sysfs
+  for root to unbind. Zero VM exits or interrupts per report; host drains locklessly every 1 ms
+  (4 MiB = 65,536 slots of 64 bytes), validating geometry and bounds from host-owned config rather
+  than trusting the shared header.
+- **Hooks (refined from pure LSM):**
+  - Process lifecycle: kernel-registered `sched_process_fork`, `_exec`, `_exit` tracepoints (not
+    via tracefs). Emit 48-byte continuation records after `exec` to carry command-line arguments
+    (`processes-in-the-record`), capped at a few hundred bytes, without changing the 64-byte slot
+    size.
+  - File mutations: VFS notification points (`fsnotify_create`/`_mkdir`/`_link`/`_delete`/`_move`/
+    `_modify`/`_change`) run *after* the operation (when new files already have an inode number,
+    unlike pre-op LSM hooks) across ext4, tmpfs and overlayfs, plus `do_page_mkwrite()` in
+    `mm/memory.c` for ext4 shared-mmap dirtying.
+  - Four built-in LSM hooks (`LSM_ORDER_LAST`): `mmap_file` and `file_mprotect` (shared writable
+    mappings, the only trace tmpfs mmap leaves), `inode_post_create_tmpfile` (`O_TMPFILE`), and
+    `socket_connect`.
+  - Ext4 transaction id: read `i_sync_tid` on the inode via a small helper in `fs/ext4/super.c`
+    (post-op, ext4 has already stopped its handle so `current->journal_info` is `NULL`).
+  - Coalescing: coalesce repeated writes *and* attribute changes (`setattr`) per task, inode and
+    transaction (4-entry per-task cache cut Docker build reports by a third, `108,104 -> 70,867`,
+    with zero measured slowdown; a per-inode mark can catch multi-thread `npm ci` repeats if
+    needed).
+- **Raw block writes:** Caught by the outside `virtio-blk` write hook rather than
+  `CONFIG_BLK_DEV_WRITE_MOUNTED=n`.
+- **Remaining gate before shipping:** Run KASAN and KCSAN kernel builds on Linux KVM to verify
+  memory safety and lockless ring concurrency, plus check `fmod_ret` BPF attachment behavior.
 
 ## Earlier notes
 

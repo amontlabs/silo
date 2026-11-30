@@ -214,3 +214,39 @@ Three drafts challenge this answer from different sides, and they fit together. 
 ## Settled in the consolidation (27 November 2026)
 
 Settled, 27 November 2026, in the consolidation: the answer stands, the simpler of the two. A checkpoint is a list of written blocks where Silo carries the writes and a clone where it does not. Silo's own compressed files (#411), which reach about six times further back on a 512 GB Mac, are kept as the option to take if the reach of `thinning-checkpoints` proves too short on a real Mac.
+
+## Measured on this Mac (30 November 2026)
+
+An agent's part, 30 November 2026, from
+[`research/2026-11-30-apfs-checkpoints-durability/`](../../../research/2026-11-30-apfs-checkpoints-durability/README.md)
+on polarzero's M4 Max (both host APFS benchmarks up to 500,145 pieces and live Ubuntu 26.04 VM on
+libkrun up to 279,464 pieces).
+
+- **APFS `clonefile` stalls as a disk ages, just like XFS:** On the host writer (1,000 writes/s),
+  `clonefile` stalled cached writes for 0.75 s p50 at 10k–67k pieces, 1.32 s at 111k–172k, and
+  **6.45 s p50 (8.42 s max)** at 500k pieces; unlinking a clone stalled nearly as long (5.98 s p50
+  at 500k). In the live Ubuntu VM on libkrun, live `clonefile` stalled guest writes 0.2–0.4 s at
+  10k pieces, 0.6–0.7 s at 105k, and **2.45 s p50 (4.96 s max)** at 279k pieces.
+- **Copy-before-write `delta` keeps stalls in milliseconds at every age:** On libkrun's write hook,
+  the checkpoint moment is a pointer swap (<0.2 µs, up to 23 ms if waiting on an in-progress copy),
+  and writes in flight took **0–7 ms** in the live VM (**0 ms p50 / 0 ms max** at 279k pieces) and
+  **4.2 ms p50** on the host at 500k pieces. Every restored delta matched a paused reference
+  `clonefile` byte-for-byte. Restores took 0.7–4.9 s (computer stopped anyway).
+- **160 of 160 checkpoints crash-consistent with no pause:** Across live clone, async `pause()`,
+  synchronous `pause_wait()` (`patches/0004`) and `delta`, every image passed `e2fsck` cleanly
+  after journal replay with an exact, untorn prefix of synced writes.
+- **Pausing does not make `clonefile` cheap:** `libkrun`'s `handle.pause()` only queues the request
+  (returns in 2 µs) and needs patch `0004` (`pause_wait()`) to actually freeze vCPUs. Even with
+  `pause_wait()`, the first write after resume still waited 0.2–0.4 s at 10k pieces and 1.0–2.4 s
+  at 279k pieces (plus 1.2–3.7 s paused during the clone itself).
+- **Delta details for builders:**
+  - Copy-before-write clones *nothing* while the computer runs (updated in the answer above to avoid
+    cloning a prior checkpoint during runtime).
+  - With copy-before-write, the hook runs *before* each write lands and the moment falls between
+    hook calls, so the earlier bitmap write-in-flight race does not occur.
+  - Discards (`VIRTIO_BLK_T_DISCARD`) targeting blocks held by an open delta checkpoint currently
+    trigger a copy (~1 GiB/s on the block thread); a follow-up libkrun patch allowing the hook to
+    drop such discards avoids the copy for free.
+  - Sealing the closed delta file with `F_FULLFSYNC` off the block thread took 12–83 ms (up to
+    0.7 s) and correlated with some >50 ms hook copies; `F_BARRIERFSYNC` or batched sealing is worth
+    trying when building the checkpoint driver.

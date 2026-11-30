@@ -111,3 +111,19 @@ places, and the image was copied while it wrote. The copy was then read back.
 Two ways to keep the pieces down, neither tried: copy the live disk in full now and then while
 the computer sleeps, which gives one piece again at the price of the space it shared; or make the
 computer's own file system write in larger blocks.
+
+## Measured on this Mac (30 November 2026)
+
+An agent's part, 30 November 2026, from
+[`research/2026-11-30-apfs-checkpoints-durability/`](../../../research/2026-11-30-apfs-checkpoints-durability/README.md)
+and [`research/2026-11-30-libkrun-mac-benchmark/`](../../../research/2026-11-30-libkrun-mac-benchmark/README.md)
+on polarzero's M4 Max:
+
+- On APFS, a live `clonefile` of a fresh disk took 0.1–1 ms (up to 104 ms under a 226 MiB/s writer)
+  and produced 35/35 consistent forks with fresh identities.
+- As the source disk ages into many pieces, a live `clonefile` stalls source writes just like XFS:
+  0.2–0.4 s at 10k pieces, 0.6–0.7 s at 105k, 2.45 s p50 (4.96 s max) at 279k in a live VM, and
+  6.45 s p50 (8.42 s max) at 500k on the host. Unlinking an aged clone took up to 6.0 s p50 and
+  also held back flushes. That confirms using copy-before-write `delta` for frequent checkpoints
+  (`checkpoint-per-system`), keeping `clonefile` for occasional forks and stopped restores (4–6 ms
+  with the computer stopped).

@@ -1,0 +1,12 @@
+{
+  "asks": "Is there a privileged main computer, or are all computers peers?",
+  "answer": "All computers are peers, with no special main role in Silo. You create a computer from a base image or a recipe whenever you want and give it any name you like. You can fork any computer from a checkpoint into another computer; the fork keeps its link to the source computer and checkpoint so you can compare them or decide what to do with each later.",
+  "replaces": [
+    "main-and-its-agents",
+    "several-agents-in-main",
+    "main-repositories"
+  ],
+  "removes": [
+    "main"
+  ]
+}

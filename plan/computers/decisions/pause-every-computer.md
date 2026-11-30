@@ -16,3 +16,13 @@ The options:
 
 Recommended: resume only what it paused. Pausing everything is for an emergency, and undoing it
 should not undo anything else.
+
+## Clock drift after resume on libkrun (30 November 2026)
+
+An agent's part, 30 November 2026, from
+[`research/2026-11-30-libkrun-mac-benchmark/`](../../../research/2026-11-30-libkrun-mac-benchmark/README.md).
+On resume, `libkrun` advances the virtual timer offset by the paused duration so the guest never
+sees the pause, leaving its wall clock behind by the time spent paused (4 s late after a 4 s
+pause). A closed computer has no NTP, so resuming a Linux computer should explicitly sync the
+guest's wall clock to the host. Also note `krun_vmm_handle_pause` only queues the pause unless
+patched with synchronous `pause_wait()` (`2026-11-30-apfs-checkpoints-durability/patches/0004`).

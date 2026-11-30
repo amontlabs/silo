@@ -1,22 +1,32 @@
-# Which system main runs first
+# Which guest system Silo builds first
 
 ## The choice
 
-An agent's part, 28 November 2026. You install Silo on your Mac. Main is where your agents will
-live, and it is either a Linux computer first or a macOS computer first.
+An agent's part, 30 November 2026. You install Silo on your Mac and create your first computer.
+Silo builds either Linux computers first or macOS computers first.
 
 The options:
 
-- Linux first (recommended). Main is lighter, gives idle memory back, runs Docker, avoids Apple's
-  two-VM cap and >10 GB macOS restore download, and lets MVP ship without waiting on macOS-guest
-  provisioning unknowns. A macOS main follows after MVP for Mac and iOS builds. It costs Xcode and
-  macOS-native apps in main during MVP.
-- macOS first. Your agents get a Mac of their own right away, so they can build and test Mac and iOS
-  apps and keep Mac paths. It costs downloading over 10 GB from Apple on first run, higher RAM and
-  disk use, Apple's two-VM cap, and several unverified macOS-guest unknowns before MVP can ship.
+- Linux computers first (recommended). Linux computers are lighter, return idle memory on Apple
+  Silicon (verified 30 November 2026), run Docker, avoid Apple's two-VM cap and >10 GB macOS
+  restore download, and let MVP ship on a verified kernel and VM engine. macOS computers follow
+  after MVP for Mac and iOS builds, designed separately for Apple's platform constraints. It costs
+  Xcode and macOS-native apps during MVP.
+- macOS computers first. Your agents get a virtual Mac right away, so they can build and test Mac
+  and iOS apps. It costs downloading over 10 GB from Apple on first run, higher RAM and disk use,
+  Apple's two-VM cap, and unverified macOS-guest provisioning and idle-memory unknowns before MVP
+  can ship.
 
-Recommended: Linux first. It gets a real, fast daily-driver Silo running first on the same Zig core,
-boundary and record that a macOS main will reuse right after MVP.
+Recommended: Linux computers first. It ships a fast, verified Linux computer on the same Zig core,
+boundary and record that macOS computers reuse after MVP.
+
+## polarzero's words, 30 November 2026
+
+polarzero dropped the `main` framing (`computers-are-peers`) and confirmed building Linux
+computers first to the highest bar, then tackling macOS computers with the same care. polarzero
+also asked to drop the proposed property `linux-never-copies-macos-main` because a Linux computer
+obviously cannot be forked from a macOS computer. The entry keeps its id (`main-on-macos-first`)
+so existing links stay intact.
 
 ## polarzero's words, 28 November 2026
 

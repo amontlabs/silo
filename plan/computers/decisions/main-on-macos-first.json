@@ -1,15 +1,4 @@
 {
-  "asks": "Which system does main run first?",
-  "answer": "In the first build, main is a Linux computer on the Mac, and its forks are Linux. A macOS main comes after it, as the main that builds Mac and iOS software. A Linux computer beside a macOS main is a fresh computer.",
-  "sets": [
-    {
-      "in": "computers/properties",
-      "id": "linux-never-copies-macos-main",
-      "says": "A Linux computer is never a copy of a macOS main.",
-      "kind": "safety",
-      "check": [
-        "types"
-      ]
-    }
-  ]
+  "asks": "Which guest system does Silo build first?",
+  "answer": "Linux computers first, designed to the highest bar for speed, isolation and reliability. macOS computers come next, designed with the same care for the extra constraints of Apple's platform."
 }

@@ -2,27 +2,30 @@
 
 ## The choice
 
-An agent's part, 22 November 2026. You want a Linux computer beside main on your Mac, and later the
-same computers on a Linux server. Something has to run the virtual machine. The facts below are of
-19 November 2026.
+An agent's part, 30 November 2026 (updated with M4 Max measurements). You run Linux computers on
+your Mac, and later the same computers on a Linux host. Something has to run the virtual machine.
 
 The options:
 
-- libkrun, with Silo's own patches (recommended). One library on a Mac and on Linux, kept by Red Hat
-  with several regular maintainers. It accepts Silo's own network, gives idle memory back to the
-  Mac, and runs each computer in a program of its own. It costs forks of a running computer for now:
-  libkrun cannot save a computer's memory, so a Linux fork starts from a copied disk with a cold
-  boot, until that lands upstream or Silo writes it. Silo also builds the window for the screen.
-- MicroSandbox. It forks a running computer today, on a Mac and on Linux. It costs what the old Silo
-  already paid: 24 patches, and regressions at each upgrade. It cannot take Silo's network, gives no
-  memory back on a Mac, and rests on two founders whose copy of libkrun is 653 commits behind.
-- Apple's framework on the Mac, another virtual machine monitor on Linux. A native screen at once,
-  and mature ones on servers. It costs two virtual machine monitors to build on and keep alike,
-  memory that is not given back on a Mac, and still no fork of a running computer on the Mac.
+- libkrun 2.0, with Silo's own patches (recommended). One library on a Mac and on Linux, led by
+  Red Hat with several regular maintainers. Verified on polarzero's Mac on 30 November 2026: a
+  328-line Zig helper on libkrun's C interface boots Ubuntu 26.04 with systemd and Docker, accepts
+  Silo's network stack over a socketpair, gives idle memory back to macOS (in `replace` mode plus
+  guest idle reclaim), matches native `F_FULLFSYNC` disk durability, and runs each computer in its
+  own helper process. It costs live memory forks for now (a Linux fork starts with a cold boot in
+  2.8 s on a trimmed disk with Silo's initrd-free kernel, until memory snapshots land upstream or
+  Silo adds them) and building the Mac window for `linux-screen`.
+- MicroSandbox. It forks a running computer today, on a Mac and on Linux. It costs what the old
+  Silo already paid: 24 patches and regressions at each upgrade, no way to plug in Silo's network
+  stack, no idle memory returned on a Mac, and a copy of libkrun 653 commits behind upstream.
+- Apple's Virtualization framework on the Mac, another virtual machine monitor on Linux. Measured
+  on polarzero's Mac on 30 November 2026: it returned 0 MiB of idle memory, and driving its
+  traditional balloon made it hold the entire 8 GiB guest RAM (8,208 MiB) because Ubuntu zeroes
+  newly allocated balloon pages. It also requires maintaining a second engine on Linux hosts.
 
-Recommended: libkrun, which is polarzero's own view of 19 November. Five measurements come before it is
-relied on, among them whether systemd and Docker run and how long a cold fork takes. If one fails,
-the question comes back to you.
+Recommended: libkrun 2.0 with Silo's patches. Every Apple Silicon check passed on 30 November
+2026; the remaining gates are a soak test of SSH over vsock before shipping and the Linux-host KVM
+check before `linux-server-host`.
 
 ## Notes
 
@@ -373,3 +376,62 @@ change the `libkrun` choice on its own because Apple's framework still runs only
 does not return freed guest memory to macOS as `libkrun` does. It is worth checking on a Mac only
 if one of `libkrun`'s five measurements fails or if Silo ever needs a save/restore-capable
 `VZCustomVirtioDevice` on macOS 27.
+
+## Measured on this Mac (30 November 2026)
+
+An agent's part, 30 November 2026, from
+[`research/2026-11-30-libkrun-mac-benchmark/`](../../../research/2026-11-30-libkrun-mac-benchmark/README.md),
+[`research/2026-11-30-silo-kernel-benchmark/`](../../../research/2026-11-30-silo-kernel-benchmark/README.md)
+and [`research/2026-11-30-apfs-checkpoints-durability/`](../../../research/2026-11-30-apfs-checkpoints-durability/README.md)
+on polarzero's M4 Max (16 cores, 64 GB, macOS 26.5). Stale measurement 5 ("how fast the work
+folders are") no longer applies because `device-not-shared` forbids shared host folders; the
+computer's own virtual disk was measured against native Mac APFS instead.
+
+- **Zig C-FFI helper, systemd, Docker and orderly stop:** A 328-line Zig helper importing
+  `include/libkrun.h` (`libkrun` `main` `715c1c98` + Silo patches) booted Ubuntu 26.04 arm64 with
+  systemd `running` (0 failed units across all boots), Docker 29 building images and running
+  bridged containers with published ports, and 34 of 34 orderly shutdowns via
+  `krun_vmm_handle_shutdown` in 1.09–2.53 s (median 1.37 s).
+- **Silo's custom Linux 6.12.119 kernel (no initrd):** Built reproducibly (bit-identical `Image`),
+  booted straight from `/dev/vda1` with 0.19 s kernel time (down from 1.15 s after disabling
+  `RAID6_PQ_BENCHMARK` and `MD_AUTODETECT`), reached SSH banner in 2,268 ms vs 4,556 ms for
+  Ubuntu+initrd, answered `ssh true` in 2.79 s on a trimmed Ubuntu disk (4.23 s untrimmed vs 5.01 s
+  Ubuntu), ran 5 workloads 3.5% faster than Ubuntu's 7.0 kernel, and blocked `modprobe`, `kexec`,
+  `/dev/mem`, `/dev/port`, `/proc/kcore` and `/boot` overwrite.
+- **Idle memory on Apple Silicon (critical config findings):**
+  - `libkrun`'s default free-page reporting uses `madvise(MADV_FREE)` and returns **0 MiB** on
+    macOS (`5,776 -> 5,715 MiB` after freeing 4 GiB). The helper **must** call
+    `krun_balloon_device_set_free_page_reporting_mode(KRUN_FREE_PAGE_REPORTING_MODE_REPLACE)`,
+    which returned **4,058 MiB** (`5,770 -> 1,712 MiB`) within 5 s.
+  - After realistic work (Git `make -j8` + `npm ci`) and 300 s idle, `replace` alone still held
+    3,822 MiB because Linux keeps page cache and sub-2 MiB fragments. Guest idle reclaim
+    (`memory.reclaim` + `compact_memory`) dropped `3,542 -> 1,972 MiB` within 20 s.
+  - Apple's Virtualization framework returned 0 MiB left alone, and driving its traditional balloon
+    to 2 GiB inflated footprint to **8,208 MiB** (full 8 GiB guest RAM) because Ubuntu zeroes pages
+    on allocation.
+  - `libkrun` currently reads the kernel/initrd into host heap buffers that macOS keeps dirty
+    (156.5 MiB here); Silo's patches should load the kernel straight into guest RAM.
+  - Measure with `phys_footprint` (`proc_pid_rusage`), not `ps` RSS or `footprint`'s summary.
+- **Virtual disk vs native Mac APFS (`full` = `F_FULLFSYNC`):** Synced 4 KiB writes ran at 0.94×
+  native (219 vs 232 writes/s), Git build 1.05× (7.85 vs 7.41 s), Git checkouts 0.41× (0.94 vs
+  2.21 s), 50k small files 0.10× (0.78 vs 7.65 s), 1 GiB sequential `O_DIRECT` 0.36× (1,104 vs
+  3,115 MB/s). Sync mode `full` cost nothing measurable except +83% on `docker build`; the helper
+  must set `full` explicitly (libkrun defaults to `relaxed`). Stock libkrun (`imago 0.2.6`) already
+  punches APFS holes via `F_PUNCHHOLE` (4,096 MiB reclaimed in 1.04 s with `fstrim`); online
+  `mount -o discard` slowed `npm ci` by +4.1% across all 4 rounds, so use `nodiscard` + periodic
+  `fstrim`.
+- **Cold forks from a live dirty disk:** Live APFS `clonefile()` took 0.8 ms median (80.5 ms max)
+  with 35/35 synced markers preserved and fresh identity (`systemd.machine_id=`,
+  `systemd.hostname=`, MAC, 8–21 ms SSH host-key unit). Pausing adds no consistency benefit for
+  disk-only forks, and `krun_vmm_handle_pause` is asynchronous unless patched (`pause_wait()` in
+  `2026-11-30-apfs-checkpoints-durability/patches/0004`).
+- **Implementation catches to fix before shipping:**
+  1. Give the default console a pseudo-terminal and copy from it into `console.log` (passing a
+     plain file sends hvc0 to libkrun's stderr log instead).
+  2. Reset the guest wall clock on resume (`libkrun` hides paused time from the virtual timer).
+  3. Soak-test SSH over vsock: 2 of ~230 fresh post-fork connections hung 60 s around libkrun's
+     `deferring proxy removal` log.
+  4. Size both ends of any `socketpair` passed to `krun_net_device_new_unixgram_fd` (macOS defaults
+     to 2,048-byte datagram send buffer), and do not use libkrun's `unixstream` transport (an empty
+     frame from guest root panics its network thread).
+- **Still to verify:** Linux-host KVM run before `linux-server-host`.

@@ -1,10 +1,8 @@
 {
-  "name": "A Linux main on your Mac",
-  "what": "Silo runs main on your Mac as a Linux computer: Ubuntu for arm64, with a kernel Silo builds and main cannot replace. Several agents work in it at once, across several repositories, with Docker. Nothing from your Mac is shared into it, and files go in or out only through a channel you grant.",
+  "name": "Linux computers on your Mac",
+  "what": "Silo creates and runs Linux computers on your Mac: Ubuntu for arm64, booted with a locked-down kernel Silo builds and the computer cannot replace. Nothing from your Mac is shared into a computer; files move between your Mac and a computer only through an explicit channel you grant.",
   "needs": [
-    "main-and-its-agents",
-    "several-agents-in-main",
-    "main-repositories",
+    "computers-are-peers",
     "device-not-shared",
     "one-kind-of-computer",
     "main-on-macos-first",
@@ -17,6 +15,6 @@
   ],
   "suggest": {
     "verdict": "take",
-    "why": "polarzero confirmed starting with a Linux main on 28 November 2026: it avoids macOS-guest unknowns, runs Docker, and uses the same engine and boundary that a macOS main reuses after MVP."
+    "why": "Linux computers on Apple Silicon are verified on polarzero's Mac (30 November 2026): Zig helper on libkrun, Silo's initrd-free Linux 6.12 kernel, Docker and systemd working, idle memory returned, and the sealed network stack verified."
   }
 }

@@ -203,7 +203,7 @@
     {
       "id": "mvp",
       "title": "MVP",
-      "line": "One settled engine API, a Linux main on your Mac, the Swift Mac app and silo command, boundary secrets, outside record, checkpoints and forks, model calls, and exportable receipts.",
+      "line": "One settled engine API, Linux computers on your Mac, the Swift Mac app and silo command, boundary secrets, outside record, checkpoints and forks, model calls, and exportable receipts.",
       "entries": [
         "mvp-scope",
         "mvp-api",
@@ -222,6 +222,7 @@
         "first-screen-branching-timeline",
         "mac-app-design",
         "mac-app",
+        "computers-are-peers",
         "main-on-macos-first",
         "linux-vm-engine",
         "network-stack",

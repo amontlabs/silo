@@ -1,4 +1,15 @@
 {
   "asks": "What carries a computer's network at the boundary?",
-  "answer": "Silo's network stack, on Linux and on macOS computers. Never Apple's NAT, which cannot apply a rule or hold a secret at the boundary. Every packet of a computer goes through the stack. If the stack stops, the computer has no network: nothing goes around it. Where the stack uses gvproxy, it is a copy patched so that nothing inside a computer reaches the stack's own API, the Mac's loopback, the Mac's own addresses, or a private or link-local address that no rule names. The stack takes large frames. What it costs in speed against a plain machine is measured before it is relied on."
+  "answer": "Silo's network stack, on Linux and on macOS computers. Never Apple's NAT, which cannot apply a rule or hold a secret at the boundary. Every packet of a computer goes through the stack. If the stack stops, the computer has no network: nothing goes around it. Where the stack uses gvproxy, it is a patched copy based on upstream `main` with the short-frame fix (#781) plus Silo's patches: nothing inside a computer reaches the stack's own API, the Mac's loopback, the Mac's own addresses, or a private or link-local address that no rule names; the vfkit socket connects once, stream and hand-off sockets use 8 MiB buffers, gVisor's `TIME_WAIT` is set to 1 s, and the link runs at MTU 65520. On libkrun, the helper holds a sized datagram `socketpair` and hands one end to gvproxy (`fd://` patch) so a stack restart restores the computer's network without restarting the computer. Speed and isolation were verified on Apple Silicon (30 November 2026).",
+  "sets": [
+    {
+      "in": "engine/properties",
+      "id": "nothing-inside-reaches-the-stack",
+      "says": "Nothing inside a computer reaches a control API of the network stack, or any gateway port Silo did not open for it (only DNS on port 53 when enabled).",
+      "kind": "safety",
+      "check": [
+        "hostile test"
+      ]
+    }
+  ]
 }

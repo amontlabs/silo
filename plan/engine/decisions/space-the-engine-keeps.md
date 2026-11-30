@@ -33,3 +33,19 @@ An agent's part, 25 November 2026, written while merging every draft into one br
 ## Settled in the consolidation (27 November 2026)
 
 Settled, 27 November 2026, in the consolidation: no change to the answer. The level where checkpoints stop counts only space that is free now, never space a removal would free, which the Mac kit's test 46 measures.
+
+## Measured on this Mac (30 November 2026)
+
+An agent's part, 30 November 2026, from
+[`research/2026-11-30-apfs-checkpoints-durability/`](../../../research/2026-11-30-apfs-checkpoints-durability/README.md)
+on polarzero's M4 Max:
+
+- **Guest deletions return space to APFS out of the box:** Stock `libkrun` `main` (`imago 0.2.6`)
+  already translates `VIRTIO_BLK_T_DISCARD` to `fcntl(F_PUNCHHOLE)` on macOS. `fstrim` reclaimed
+  all 4,096 MiB of a deleted file in 1.04 s; online `mount -o discard` returned it within 7 s but
+  slowed `npm ci` by +4.1% across 4 rounds, so `nodiscard` + periodic/idle `fstrim` is preferred.
+  While an APFS clone holds those blocks, `disk.raw` shrinks but volume free space does not rise
+  until the clone is removed (confirming this entry's assumption).
+- **Preallocated overwrites need new space whenever cloned:** Overwriting a 256 MiB preallocated
+  file moved 0% of blocks unshared, but moved **100% of blocks** (taking 256 MiB of new free space)
+  while an APFS clone shared it, confirming the need for the engine's reserve file.

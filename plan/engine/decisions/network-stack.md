@@ -2,6 +2,33 @@
 
 ## The choice
 
+An agent's part, 30 November 2026 (updated with M4 Max measurements). You start a Linux computer
+on your Mac and want every packet subject to Silo's rules, secrets and record without slowing down
+package installs or transfers.
+
+The options:
+
+- Silo's patched `gvproxy` stack from the start, with the property `nothing-inside-reaches-the-stack`
+  (recommended). Verified on polarzero's M4 Max on 30 November 2026: blocked 37 of 37 hostile cases
+  from root inside a live VM (Mac loopback, Wi-Fi/Ethernet/direct-link/Tailscale, router, peer
+  machines, metadata ping, gvproxy API, unused gateway ports), survived root's 4-byte short frames
+  once rebased onto upstream `#781`, survived 3 of 3 stack restarts over a helper-owned `socketpair`
+  (`fd://` patch), fixed gVisor's 60 s `TIME_WAIT` drop bug (0 of 10,000 burst failures at 1 s),
+  and carried 33.9 Gbit/s up / 16.5 down at MTU 65520 (29.1 / 12.1 Gbit/s through the PROXY v2
+  hand-off to the boundary). It costs carrying a small, clean patch series on top of upstream
+  `gvproxy`.
+- Apple's NAT. Cannot enforce rules, hold secrets at the boundary, or record hosts, and exposes
+  local-network and wildcard Mac services.
+- Writing a custom user-space TCP/IP stack or using `passt`. `passt` has no macOS build, and
+  profiling showed 76–78% of `gvproxy`'s CPU is macOS datagram syscalls while gVisor's TCP stack is
+  only 3–5%, so a custom stack would pay the same per-frame syscall floor.
+
+Recommended: Silo's patched `gvproxy` stack from the start, setting `nothing-inside-reaches-the-stack`.
+For a closed or allowlist-only computer without raw UDP/ICMP, `#378`'s vsock `CONNECT` proxy stays
+available as a clean fallback (8.2 / 6.9 Gbit/s measured).
+
+## Earlier choice (25 November 2026)
+
 An agent's part, 25 November 2026. The drafts disagree here, and the choice of the first build decides it.
 
 The case: polarzero starts main for the first time. Stock gvproxy, the driver #352 proposes, serves an
@@ -298,3 +325,55 @@ An agent's part, 27 November 2026. These reports bear on this entry, and its not
 
 - `research/2026-11-25-gvproxy-upstream/` (#430) holds the patches, the suite and the texts for upstream that the note of #430 above describes.
 - `research/2026-11-25-red-team-round-two/` (#435), finding 1: on gvproxy v0.9.0, a frame shorter than an Ethernet header cut a computer's link for good or ended gvproxy. Upstream's `main` drops such a frame since, as read on 27 November 2026 at commit `e161590`, so a gvproxy built from it needs no patch for this. The report also finds that the helper cannot count on SIGTERM to stop gvproxy.
+
+## Measured on this Mac (30 November 2026)
+
+An agent's part, 30 November 2026, from
+[`research/2026-11-30-network-stack-mac-benchmark/`](../../../research/2026-11-30-network-stack-mac-benchmark/README.md)
+on polarzero's M4 Max (real Ubuntu 26.04 arm64 VM on libkrun, root inside, against the Mac's real
+loopback services, Wi-Fi/Ethernet, direct link and Tailscale).
+
+- **Hostile seal (`nothing-inside-reaches-the-stack`, `device-out-of-reach`):** `#430`'s `-sealed`,
+  `-closed` and `-outbound-handoff` blocked **37 of 37** cases over TCP, UDP and macOS ICMP `ping`
+  (loopback Postgres/T3 Code/AirPlay/SSH, Wi-Fi/Ethernet/direct-link/Tailscale, router, peer Linux
+  host, `100.100.100.100`, `169.254.169.254` ping, gvproxy API, 1,031 unused gateway ports). Stock
+  gvproxy and upstream `main` (`3711fba6`) failed all of them and let one guest `curl` open a
+  LAN-reachable port on `0.0.0.0`. Note: under `-sealed` alone without `-closed`, `-dns-upstream`
+  or hand-off, DNS on gateway port 53 still reaches the Mac's resolver, so Silo must bind DNS to
+  its own boundary resolver or refuse it in closed mode. Also `host-networks` inspects interface
+  masks, not tunnel routes (Tailscale `100.64.0.0/10` is covered by `private`; a VPN routing a
+  public CIDR would need route inspection).
+- **Short-frame fix requires rebasing `#430`:** `#430` pinned pre-`#781` commits (`197eea05` +
+  `#750`), where 3 frames of 4 bytes from a guest kernel module killed the VM's network for good
+  with nothing logged. Rebasing `#430`'s ten patches cleanly onto `main` `3711fba6` merged with
+  `#750` survived every short frame.
+- **Use libkrun datagram transport over a sized `socketpair`, never `unixstream`:**
+  - On libkrun's `unixstream` transport, an empty frame from guest root panics libkrun's network
+    thread (`unixstream/mod.rs:84`) and kills gvproxy.
+  - On restart recovery (3 SIGKILL restarts of gvproxy), **only** `#425`'s `fd://` patch over a
+    helper-owned datagram `socketpair` brought the VM's network back (3 of 3, instantly on restart).
+    Connecting straight to gvproxy and `#425`'s no-patch re-connect both left libkrun's link dead
+    (correcting the 25 November Linux-only note).
+  - The helper must explicitly size both ends of the `socketpair` (65,550-byte send buffer and
+    7 MiB receive buffer): libkrun leaves handed FDs at macOS's 2,048-byte default, which breaks
+    every bulk transfer.
+- **gVisor `TIME_WAIT` bug (mandatory fix):** Default 60 s `TIME_WAIT` dropped **18–23%** of a
+  2,000-connection burst (1,643–2,331 of 10,000 across 5 rounds) and broke 4 ordinary HTTP runs
+  when the guest reused an ephemeral source port after the server closed first. Setting `TIME_WAIT`
+  to **1 s** hit 1,716 conn/s with **0 of 31,184** sequential failures and **0 of 10,000** burst
+  failures (1.07 s wall time vs 10–15 s).
+- **Throughput, latency and CPU profiling:**
+  - `sample` profiling showed **76–78%** of gvproxy CPU is macOS syscalls (`sendto` with path
+    lookup alone is 28% at MTU 1500) and only **3–5%** is gVisor TCP. `passt` has no macOS build.
+  - Three small patches (connecting the vfkit socket once after `VFKT`, setting 8 MiB buffers on
+    stream and hand-off Unix sockets to bypass macOS's 8 KB default, and 1 s `TIME_WAIT`) at MTU
+    65520 reached **33.9 Gbit/s up / 16.5 down** (vs 27.5 / 12.0 unpatched) and **29.1 / 12.1
+    Gbit/s** in `-outbound-handoff` mode (up from 6.7 / 5.4); at MTU 1500, connecting the socket
+    doubled download speed (`2.05 -> 3.69 Gbit/s`) at half the CPU/GB. Kept-alive HTTP round trips
+    added only 0.07–0.09 ms over native Mac loopback (0.11–0.13 ms vs 0.04 ms).
+  - `#378`'s vsock `CONNECT` proxy reached 8.2 up / 6.9 down, 0.15 ms kept-alive, 2,190 conn/s.
+- **128 concurrent dial cap:** Under `-sealed`, 200 stalled SYNs stalled new connections for >10 s
+  (30 s timeout); one gvproxy per computer isolates that to the computer itself, and in hand-off
+  mode the boundary enforces its own per-computer dial limit without stalling gvproxy.
+- **Still to verify:** `VZFileHandleNetworkDeviceAttachment` large MTU and restart behavior on
+  Apple's framework for macOS computers (Mac kit tests 36 and 42).
