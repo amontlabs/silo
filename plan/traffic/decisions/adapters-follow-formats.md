@@ -1,24 +1,42 @@
-# Do Silo's adapters follow agent programs or model providers
+# How the boundary decodes model traffic into facts
 
 ## The choice
 
-An agent's part, 25 November 2026, from #367 and #369, which ran eleven agent programs through a prototype of
-the boundary.
-
-The case: Aider sends Chat Completions to `api.openai.com`, and Codex, Cline, OpenCode and Goose
-send OpenAI's Responses to the same host. A reader chosen by host, one per provider as the earlier
-answer reads, picks the wrong reader for one of them. The prototype now chooses by path
-(`/chat/completions`, `/responses`, `/messages`, `generateContent`), and every program that ran was
-read.
+An agent's part, 30 November 2026 (updating the 25 November entry from #367 and #369). Calling these
+"adapters" blurred the line between Silo's boundary and extensions. Meanwhile, #367 and #369 showed
+that one host (`api.openai.com`) serves both Chat Completions (Aider) and Responses (Codex, Cline,
+OpenCode, Goose), so picking a parser by host picks the wrong one.
 
 The options:
 
-- Readers follow formats, chosen by the request's path (recommended). The four formats are named.
-  Ollama's own lines, for a model served from your Mac, would be a fifth; `program-that-cannot-be-read`
-  and the open draft `vendor-runs-the-model-calls` (#369) cover what is not read. It costs nothing
-  the earlier answer did not already pay: still a few readers, not one per program.
-- Readers follow providers, as the earlier answer says. It costs Aider, or the four Responses
-  programs, on `api.openai.com`.
+- Deterministic, fuzzed format parsers inside the boundary, chosen by host and request path
+  (recommended). Four wire formats cover nearly all model traffic (`/v1/messages`, `/v1/responses`,
+  `/v1/chat/completions`, `generateContent`) and emit raw **facts** (model, tokens, limits, tool
+  calls) in MVP with no extension runtime needed. Domain uses (pricing, budgets, audits) and
+  custom-API interpreters stay in extensions, which run in their own computers and emit opinions or
+  panels. It costs maintaining a small, fuzzed parser for each standard wire format inside Silo.
+- Move model-call parsing to an extension. It costs delaying structured model calls behind the
+  post-MVP extension runtime, and extensions cannot emit inline boundary **facts** that hard rules
+  and budgets trigger on.
+- Keep one reader per provider host, as `adapters-follow-providers` says. It breaks on hosts that
+  serve multiple API formats (`api.openai.com`).
 
-Recommended: formats, chosen by path. It is what the earlier answer meant by "three or four
-formats"; the change is that a host no longer picks the reader.
+Recommended: built-in boundary format parsers chosen by host and request path, keeping the line
+sharp between deterministic wire **facts** (boundary parsers) and domain logic or **opinions**
+(extensions).
+
+## polarzero's direction (30 November 2026)
+
+polarzero flagged that calling these "adapters" sounded like an extension and asked to frame the
+boundary mechanism clearly. polarzero approved the two-layer framing: fuzzed format parsers inside
+the boundary emit **facts** for standard wire formats; extensions sit on top for pricing, budgets,
+audits, and custom APIs.
+
+## Earlier notes (25 November 2026)
+
+From #367 and #369, which ran eleven agent programs through a prototype of the boundary. Aider sent
+Chat Completions to `api.openai.com`, while Codex, Cline, OpenCode and Goose sent OpenAI's
+Responses to the same host. Choosing by path (`/chat/completions`, `/responses`, `/messages`,
+`generateContent`) read every program that ran. Ollama's own lines, for a model served from your
+Mac, would be a fifth format; `program-that-cannot-be-read` and `vendor-runs-the-model-calls` cover
+what is not read.
