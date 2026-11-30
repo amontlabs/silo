@@ -5,7 +5,7 @@ Vite. It has two pages:
 
 - **Home** (`index.html`, `src/style.css`, `src/home.ts`): the strip into the
   Workshop, the headline and pitch with the three-video hero stage under them
-  (`First sight` 0:59, `Product overview` 5:20, `Technical overview` 4:13 in
+  (`First sight` 0:59, `Product overview` 5:20, `Technical overview` 5:08 in
   `public/videos/`, shareable via `?watch=overview` and `?watch=architecture`),
   the auto-mode vs. Silo shift comparison, six feature cards (native & desktops,
   outside record, rules & precautions, secrets, rewind & forks, recipes &

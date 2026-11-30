@@ -70,7 +70,7 @@ describe('the home page', () => {
     expect(video.getAttribute('poster')).toBe(VIDEOS.teaser.poster);
     expect(video.hasAttribute('controls')).toBe(true);
     expect(text('[data-video-tab] .reel-name')).toEqual(['First sight', 'Product overview', 'Technical overview']);
-    expect(text('[data-video-tab] .reel-time')).toEqual(['0:59', '5:20', '4:13']);
+    expect(text('[data-video-tab] .reel-time')).toEqual(['0:59', '5:20', '5:08']);
   });
 
   it('keeps domain policy like spend budgets and package age in the extensions band, not the core rules card', () => {
