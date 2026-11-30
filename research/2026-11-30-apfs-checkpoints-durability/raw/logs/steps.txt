@@ -1,0 +1,26 @@
+11:27:15 start wal
+11:41:08 end wal: exit 0
+11:41:08 start host-fresh
+11:45:22 end host-fresh: exit 0
+11:45:22 start l5-fresh
+12:06:49 end l5-fresh: exit 0
+12:06:49 start trim
+12:53:36 start gbench
+13:34:48 end gbench: exit 0
+13:34:48 start build
+13:34:50 end build: exit 0
+13:34:50 start host-10000
+13:40:40 end host-10000: exit 0
+13:40:40 start host-100000
+13:43:51 end host-100000: exit 0
+13:43:51 start l5-100000
+13:51:59 end l5-100000: exit 0
+13:51:59 start l5-fresh-r2
+14:01:29 end l5-fresh-r2: exit 0
+14:01:29 start host-unshared
+14:08:01 end host-unshared: exit 0
+14:08:01 start host-500000
+14:17:55 end host-500000: exit 0
+14:17:55 start l5-500000
+15:00:59 end l5-500000: exit 0
+15:00:59 all timed parts done

@@ -1,0 +1,12 @@
+1796034806 own fragmenting stopped
+1796034806 acquired after 371 s for wal round 1, loadavg { 17.16 12.86 8.79 }
+1796034879 released, loadavg { 13.74 12.57 9.01 }
+1796034881 own fragmenting stopped
+1796034881 acquired after 3 s for wal round 2, loadavg { 13.74 12.57 9.01 }
+1796034951 released, loadavg { 16.65 13.37 9.57 }
+1796034953 own fragmenting stopped
+1796034953 acquired after 2 s for wal round 3, loadavg { 16.60 13.41 9.60 }
+1796035023 released, loadavg { 18.46 14.65 10.37 }
+1796035025 own fragmenting stopped
+1796035025 acquired after 2 s for wal under a writer, loadavg { 18.46 14.65 10.37 }
+1796035268 released, loadavg { 8.71 12.48 10.60 }

@@ -1,0 +1,130 @@
+## Part 3: the write-ahead log
+
+| load | flush | record | records per flush | layout | clone | records/s | p50 ms | p95 ms | p99 ms | max ms (all rounds) | share of blocks moved | rounds |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| quiet | none | 4 KiB | 1 | append | no | 295,652 | 0.003 | 0.004 | 0.008 | 0.02 | – | 3 |
+| quiet | none | 4 KiB | 1 | append | yes | 181,818 | 0.003 | 0.004 | 0.009 | 1.26 | – | 3 |
+| quiet | none | 4 KiB | 1 | prealloc | no | 534,601 | 0.001 | 0.003 | 0.020 | 0.59 | 0.00 | 3 |
+| quiet | none | 4 KiB | 1 | prealloc | yes | 654,189 | 0.001 | 0.002 | 0.003 | 0.12 | 1.00 | 3 |
+| quiet | none | 4 KiB | 8 | append | no | 319,478 | 0.024 | 0.030 | 0.048 | 0.20 | – | 3 |
+| quiet | none | 4 KiB | 8 | append | yes | 223,022 | 0.025 | 0.034 | 0.803 | 1.19 | – | 3 |
+| quiet | none | 4 KiB | 8 | prealloc | no | 628,313 | 0.011 | 0.024 | 0.081 | 0.54 | 0.00 | 3 |
+| quiet | none | 4 KiB | 8 | prealloc | yes | 669,456 | 0.010 | 0.013 | 0.111 | 0.15 | 1.00 | 3 |
+| quiet | none | 4 KiB | 64 | append | no | 302,499 | 0.201 | 0.282 | 0.630 | 0.92 | – | 3 |
+| quiet | none | 4 KiB | 64 | append | yes | 265,607 | 0.203 | 0.808 | 0.901 | 1.16 | – | 3 |
+| quiet | none | 4 KiB | 64 | prealloc | no | 655,004 | 0.083 | 0.130 | 0.492 | 0.52 | 0.00 | 3 |
+| quiet | none | 4 KiB | 64 | prealloc | yes | 546,921 | 0.083 | 0.365 | 1.032 | 3.78 | 1.00 | 3 |
+| quiet | none | 64 KiB | 1 | append | no | 98,022 | 0.007 | 0.014 | 0.026 | 0.47 | – | 3 |
+| quiet | none | 64 KiB | 1 | append | yes | 81,905 | 0.007 | 0.011 | 0.397 | 0.66 | – | 3 |
+| quiet | none | 64 KiB | 1 | prealloc | no | 134,794 | 0.004 | 0.009 | 0.035 | 0.62 | 0.00 | 3 |
+| quiet | none | 64 KiB | 1 | prealloc | yes | 59,642 | 0.005 | 0.017 | 0.351 | 1.46 | 1.00 | 3 |
+| quiet | none | 64 KiB | 8 | append | no | 98,966 | 0.053 | 0.440 | 0.482 | 5.25 | – | 3 |
+| quiet | none | 64 KiB | 8 | append | yes | 68,391 | 0.052 | 0.577 | 3.727 | 7.10 | – | 3 |
+| quiet | none | 64 KiB | 8 | prealloc | no | 125,524 | 0.037 | 0.376 | 0.668 | 0.92 | 0.00 | 3 |
+| quiet | none | 64 KiB | 8 | prealloc | yes | 55,759 | 0.036 | 0.876 | 2.473 | 4.07 | 1.00 | 3 |
+| quiet | none | 64 KiB | 64 | append | no | 95,583 | 0.811 | 1.036 | 1.051 | 3.30 | – | 3 |
+| quiet | none | 64 KiB | 64 | append | yes | 80,837 | 0.897 | 2.402 | 3.740 | 7.76 | – | 3 |
+| quiet | none | 64 KiB | 64 | prealloc | no | 132,492 | 0.330 | 0.765 | 0.945 | 1.01 | 0.00 | 3 |
+| quiet | none | 64 KiB | 64 | prealloc | yes | 42,639 | 1.266 | 4.285 | 5.464 | 9.08 | 1.00 | 3 |
+| quiet | fsync | 4 KiB | 1 | append | no | 29,361 | 0.034 | 0.041 | 0.057 | 0.21 | – | 3 |
+| quiet | fsync | 4 KiB | 1 | append | yes | 23,886 | 0.037 | 0.062 | 0.095 | 79.35 | – | 3 |
+| quiet | fsync | 4 KiB | 1 | prealloc | no | 37,886 | 0.022 | 0.040 | 0.059 | 0.15 | 0.00 | 3 |
+| quiet | fsync | 4 KiB | 1 | prealloc | yes | 20,380 | 0.029 | 0.133 | 0.148 | 0.32 | 1.00 | 3 |
+| quiet | fsync | 4 KiB | 8 | append | no | 123,064 | 0.059 | 0.093 | 0.193 | 0.20 | – | 3 |
+| quiet | fsync | 4 KiB | 8 | append | yes | 97,920 | 0.065 | 0.095 | 1.373 | 1.78 | – | 3 |
+| quiet | fsync | 4 KiB | 8 | prealloc | no | 108,178 | 0.037 | 0.050 | 0.611 | 4.60 | 0.00 | 3 |
+| quiet | fsync | 4 KiB | 8 | prealloc | yes | 116,943 | 0.063 | 0.093 | 0.247 | 0.26 | 1.00 | 3 |
+| quiet | fsync | 4 KiB | 64 | append | no | 216,408 | 0.280 | 0.559 | 0.627 | 1.50 | – | 3 |
+| quiet | fsync | 4 KiB | 64 | append | yes | 197,919 | 0.286 | 0.873 | 1.065 | 9.55 | – | 3 |
+| quiet | fsync | 4 KiB | 64 | prealloc | no | 450,509 | 0.135 | 0.189 | 0.253 | 1.02 | 0.00 | 3 |
+| quiet | fsync | 4 KiB | 64 | prealloc | yes | 349,992 | 0.169 | 0.300 | 0.384 | 1.20 | 1.00 | 3 |
+| quiet | fsync | 64 KiB | 1 | append | no | 21,498 | 0.042 | 0.058 | 0.073 | 2.34 | – | 3 |
+| quiet | fsync | 64 KiB | 1 | append | yes | 19,312 | 0.044 | 0.065 | 0.132 | 2.40 | – | 3 |
+| quiet | fsync | 64 KiB | 1 | prealloc | no | 27,648 | 0.032 | 0.042 | 0.114 | 0.72 | 0.00 | 3 |
+| quiet | fsync | 64 KiB | 1 | prealloc | yes | 16,313 | 0.053 | 0.091 | 0.198 | 1.80 | 1.00 | 3 |
+| quiet | fsync | 64 KiB | 8 | append | no | 24,604 | 0.147 | 1.621 | 2.515 | 4.43 | – | 3 |
+| quiet | fsync | 64 KiB | 8 | append | yes | 41,673 | 0.152 | 0.302 | 2.240 | 2.75 | – | 3 |
+| quiet | fsync | 64 KiB | 8 | prealloc | no | 70,157 | 0.109 | 0.132 | 0.194 | 0.28 | 0.00 | 3 |
+| quiet | fsync | 64 KiB | 8 | prealloc | yes | 23,003 | 0.144 | 1.807 | 3.270 | 4.75 | 1.00 | 3 |
+| quiet | fsync | 64 KiB | 64 | append | no | 55,624 | 1.007 | 2.571 | 2.892 | 33.11 | – | 3 |
+| quiet | fsync | 64 KiB | 64 | append | yes | 33,723 | 1.047 | 5.235 | 7.310 | 15.23 | – | 3 |
+| quiet | fsync | 64 KiB | 64 | prealloc | no | 75,303 | 0.821 | 0.943 | 1.178 | 13.18 | 0.00 | 3 |
+| quiet | fsync | 64 KiB | 64 | prealloc | yes | 25,913 | 2.089 | 5.095 | 5.175 | 16.29 | 1.00 | 3 |
+| quiet | barrier | 4 KiB | 1 | append | no | 3,224 | 0.236 | 0.564 | 0.886 | 2.32 | – | 3 |
+| quiet | barrier | 4 KiB | 1 | append | yes | 3,617 | 0.255 | 0.358 | 0.829 | 83.39 | – | 3 |
+| quiet | barrier | 4 KiB | 1 | fprealloc | no | 2,381 | 0.356 | 0.850 | 1.857 | 3.37 | 0.00 | 3 |
+| quiet | barrier | 4 KiB | 1 | fprealloc | yes | 2,915 | 0.290 | 0.677 | 1.087 | 4.79 | 1.00 | 3 |
+| quiet | barrier | 4 KiB | 1 | prealloc | no | 1,778 | 0.428 | 1.550 | 2.592 | 21.33 | 0.00 | 3 |
+| quiet | barrier | 4 KiB | 1 | prealloc | yes | 3,096 | 0.264 | 0.602 | 0.899 | 15.41 | 1.00 | 3 |
+| quiet | barrier | 4 KiB | 8 | append | no | 17,216 | 0.470 | 0.949 | 1.782 | 2.63 | – | 3 |
+| quiet | barrier | 4 KiB | 8 | append | yes | 6,396 | 0.303 | 1.881 | 8.367 | 153.28 | – | 3 |
+| quiet | barrier | 4 KiB | 8 | prealloc | no | 20,906 | 0.349 | 0.511 | 1.217 | 9.13 | 0.00 | 3 |
+| quiet | barrier | 4 KiB | 8 | prealloc | yes | 15,330 | 0.441 | 0.820 | 1.642 | 19.05 | 1.00 | 3 |
+| quiet | barrier | 4 KiB | 64 | append | no | 54,098 | 0.740 | 2.037 | 2.706 | 12.47 | – | 3 |
+| quiet | barrier | 4 KiB | 64 | append | yes | 54,803 | 0.930 | 2.518 | 2.801 | 7.25 | – | 3 |
+| quiet | barrier | 4 KiB | 64 | prealloc | no | 102,778 | 0.581 | 0.965 | 1.481 | 4.47 | 0.00 | 3 |
+| quiet | barrier | 4 KiB | 64 | prealloc | yes | 68,939 | 0.806 | 1.546 | 2.760 | 3.06 | 1.00 | 3 |
+| quiet | barrier | 64 KiB | 1 | append | no | 2,091 | 0.383 | 0.758 | 2.201 | 5.61 | – | 3 |
+| quiet | barrier | 64 KiB | 1 | append | yes | 1,153 | 0.286 | 2.087 | 3.384 | 98.52 | – | 3 |
+| quiet | barrier | 64 KiB | 1 | prealloc | no | 1,521 | 0.359 | 0.690 | 1.461 | 278.67 | 0.00 | 3 |
+| quiet | barrier | 64 KiB | 1 | prealloc | yes | 1,652 | 0.358 | 1.774 | 2.342 | 4.86 | 1.00 | 3 |
+| quiet | barrier | 64 KiB | 8 | append | no | 10,159 | 0.514 | 1.563 | 8.813 | 9.85 | – | 3 |
+| quiet | barrier | 64 KiB | 8 | append | yes | 19,254 | 0.365 | 0.680 | 2.222 | 2.53 | – | 3 |
+| quiet | barrier | 64 KiB | 8 | prealloc | no | 19,166 | 0.454 | 0.661 | 0.815 | 2.26 | 0.00 | 3 |
+| quiet | barrier | 64 KiB | 8 | prealloc | yes | 13,987 | 0.571 | 0.928 | 2.527 | 3.10 | 1.00 | 3 |
+| quiet | barrier | 64 KiB | 64 | append | no | 34,016 | 1.730 | 4.663 | 6.214 | 8.29 | – | 3 |
+| quiet | barrier | 64 KiB | 64 | append | yes | 33,885 | 1.777 | 3.015 | 4.440 | 5.99 | – | 3 |
+| quiet | barrier | 64 KiB | 64 | prealloc | no | 45,838 | 1.332 | 1.832 | 1.959 | 80.84 | 0.00 | 3 |
+| quiet | barrier | 64 KiB | 64 | prealloc | yes | 19,505 | 2.837 | 5.133 | 8.495 | 55.12 | 1.00 | 3 |
+| quiet | full | 4 KiB | 1 | append | no | 240 | 4.063 | 5.007 | 8.031 | 29.44 | – | 3 |
+| quiet | full | 4 KiB | 1 | append | yes | 219 | 4.073 | 6.025 | 9.050 | 21.56 | – | 3 |
+| quiet | full | 4 KiB | 1 | fprealloc | no | 235 | 4.029 | 5.613 | 8.948 | 18.77 | 0.00 | 3 |
+| quiet | full | 4 KiB | 1 | fprealloc | yes | 237 | 4.027 | 5.083 | 8.103 | 20.47 | 1.00 | 3 |
+| quiet | full | 4 KiB | 1 | prealloc | no | 243 | 4.003 | 4.568 | 8.001 | 8.69 | 0.00 | 3 |
+| quiet | full | 4 KiB | 1 | prealloc | yes | 227 | 4.015 | 6.783 | 8.061 | 31.05 | 1.00 | 3 |
+| quiet | full | 4 KiB | 8 | append | no | 1,914 | 4.005 | 5.144 | 8.093 | 9.98 | – | 3 |
+| quiet | full | 4 KiB | 8 | append | yes | 1,860 | 4.001 | 4.501 | 8.845 | 23.97 | – | 3 |
+| quiet | full | 4 KiB | 8 | prealloc | no | 1,908 | 4.052 | 5.019 | 10.147 | 22.13 | 0.00 | 3 |
+| quiet | full | 4 KiB | 8 | prealloc | yes | 1,850 | 4.022 | 6.119 | 12.914 | 14.90 | 1.00 | 3 |
+| quiet | full | 4 KiB | 64 | append | no | 13,238 | 4.887 | 5.977 | 9.017 | 18.58 | – | 3 |
+| quiet | full | 4 KiB | 64 | append | yes | 13,553 | 4.120 | 5.973 | 6.020 | 9.00 | – | 3 |
+| quiet | full | 4 KiB | 64 | prealloc | no | 15,573 | 4.011 | 5.036 | 5.482 | 6.03 | 0.00 | 3 |
+| quiet | full | 4 KiB | 64 | prealloc | yes | 14,538 | 4.053 | 5.154 | 5.308 | 7.92 | 1.00 | 3 |
+| quiet | full | 64 KiB | 1 | append | no | 241 | 4.015 | 4.988 | 8.023 | 11.51 | – | 3 |
+| quiet | full | 64 KiB | 1 | append | yes | 226 | 4.031 | 5.846 | 8.006 | 19.57 | – | 3 |
+| quiet | full | 64 KiB | 1 | prealloc | no | 249 | 4.010 | 4.150 | 4.719 | 9.84 | 0.00 | 3 |
+| quiet | full | 64 KiB | 1 | prealloc | yes | 228 | 4.078 | 5.104 | 8.086 | 18.76 | 1.00 | 3 |
+| quiet | full | 64 KiB | 8 | append | no | 1,835 | 4.060 | 5.086 | 7.798 | 8.44 | – | 3 |
+| quiet | full | 64 KiB | 8 | append | yes | 1,711 | 4.882 | 5.940 | 9.003 | 12.18 | – | 3 |
+| quiet | full | 64 KiB | 8 | prealloc | no | 1,830 | 4.018 | 6.118 | 9.974 | 10.31 | 0.00 | 3 |
+| quiet | full | 64 KiB | 8 | prealloc | yes | 1,766 | 4.040 | 5.088 | 11.952 | 14.85 | 1.00 | 3 |
+| quiet | full | 64 KiB | 64 | append | no | 9,056 | 6.965 | 9.520 | 10.980 | 12.40 | – | 3 |
+| quiet | full | 64 KiB | 64 | append | yes | 8,819 | 6.780 | 10.615 | 11.986 | 18.43 | – | 3 |
+| quiet | full | 64 KiB | 64 | prealloc | no | 10,615 | 5.940 | 8.058 | 8.172 | 13.15 | 0.00 | 3 |
+| quiet | full | 64 KiB | 64 | prealloc | yes | 8,207 | 7.087 | 11.367 | 16.172 | 17.62 | 1.00 | 3 |
+| busy | fsync | 4 KiB | 1 | prealloc | no | 4,301 | 0.223 | 0.490 | 0.537 | 0.55 | 0.00 | 1 |
+| busy | fsync | 4 KiB | 1 | prealloc | yes | 3,998 | 0.253 | 0.494 | 0.554 | 0.56 | 1.00 | 1 |
+| busy | fsync | 4 KiB | 8 | prealloc | no | 28,415 | 0.293 | 0.506 | 0.576 | 0.58 | 0.00 | 1 |
+| busy | fsync | 4 KiB | 8 | prealloc | yes | 440 | 12.597 | 27.192 | 416.725 | 416.73 | 1.00 | 1 |
+| busy | fsync | 4 KiB | 64 | prealloc | no | 82,569 | 0.587 | 1.744 | 8.533 | 8.53 | 0.00 | 1 |
+| busy | fsync | 4 KiB | 64 | prealloc | yes | 100,966 | 0.556 | 1.965 | 3.830 | 3.83 | 1.00 | 1 |
+| busy | barrier | 4 KiB | 1 | prealloc | no | 196 | 2.295 | 20.696 | 96.518 | 113.65 | 0.00 | 1 |
+| busy | barrier | 4 KiB | 1 | prealloc | yes | 42 | 1.657 | 61.041 | 584.079 | 966.16 | 1.00 | 1 |
+| busy | barrier | 4 KiB | 8 | prealloc | no | 1,369 | 0.784 | 7.220 | 377.784 | 377.78 | 0.00 | 1 |
+| busy | barrier | 4 KiB | 8 | prealloc | yes | 283 | 4.455 | 205.396 | 573.095 | 573.10 | 1.00 | 1 |
+| busy | barrier | 4 KiB | 64 | prealloc | no | 630 | 64.181 | 455.841 | 684.136 | 684.14 | 0.00 | 1 |
+| busy | barrier | 4 KiB | 64 | prealloc | yes | 3,142 | 3.522 | 238.158 | 270.258 | 270.26 | 1.00 | 1 |
+| busy | full | 4 KiB | 1 | prealloc | no | 9 | 101.934 | 265.402 | 476.026 | 820.09 | 0.00 | 1 |
+| busy | full | 4 KiB | 1 | prealloc | yes | 6 | 125.894 | 447.513 | 1,000.384 | 1,357.52 | 1.00 | 1 |
+| busy | full | 4 KiB | 8 | prealloc | no | 30 | 179.371 | 590.150 | 3,963.023 | 3,963.02 | 0.00 | 1 |
+| busy | full | 4 KiB | 8 | prealloc | yes | 29 | 187.183 | 866.198 | 2,873.628 | 2,873.63 | 1.00 | 1 |
+| busy | full | 4 KiB | 64 | prealloc | no | 279 | 233.184 | 538.260 | 855.591 | 855.59 | 0.00 | 1 |
+| busy | full | 4 KiB | 64 | prealloc | yes | 417 | 138.472 | 274.512 | 275.177 | 275.18 | 1.00 | 1 |
+
+- 256 MiB log overwritten in full, clone 0: moved 0.000 of sampled blocks; volume free space fell 1 MiB (other programs move it too); round 1
+- 256 MiB log overwritten in full, clone 1: moved 1.000 of sampled blocks; volume free space fell 256 MiB (other programs move it too); round 1
+- 256 MiB log overwritten in full, clone 0: moved 0.000 of sampled blocks; volume free space fell 0 MiB (other programs move it too); round 2
+- 256 MiB log overwritten in full, clone 1: moved 1.000 of sampled blocks; volume free space fell 256 MiB (other programs move it too); round 2
+- 256 MiB log overwritten in full, clone 0: moved 0.000 of sampled blocks; volume free space fell 0 MiB (other programs move it too); round 3
+- 256 MiB log overwritten in full, clone 1: moved 1.000 of sampled blocks; volume free space fell 256 MiB (other programs move it too); round 3
+

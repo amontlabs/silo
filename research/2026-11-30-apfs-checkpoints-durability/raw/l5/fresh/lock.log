@@ -1,0 +1,9 @@
+1796035789 own fragmenting stopped
+1796035789 acquired after 256 s for l5 fresh clone modes, loadavg { 5.71 10.62 11.30 }
+1796035859 released, loadavg { 8.39 10.10 11.03 }
+1796036124 own fragmenting stopped
+1796036124 acquired after 258 s for l5 fresh delta, loadavg { 12.15 12.97 12.17 }
+1796036146 released, loadavg { 10.19 12.45 12.00 }
+1796036633 own fragmenting stopped
+1796036633 acquired after 485 s for l5 fresh restores, loadavg { 4.77 10.01 11.56 }
+1796036643 released, loadavg { 4.79 9.84 11.48 }

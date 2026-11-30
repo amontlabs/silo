@@ -1,0 +1,21 @@
+total 543104
+-rw-r--r--@ 1 polarzero  wheel  15364096 Nov 30 13:48 d-1.data
+-rw-r--r--@ 1 polarzero  wheel     60016 Nov 30 13:48 d-1.idx
+-rw-r--r--@ 1 polarzero  wheel  69308416 Nov 30 13:48 d-10.data
+-rw-r--r--@ 1 polarzero  wheel    276336 Nov 30 13:48 d-10.idx
+-rw-r--r--@ 1 polarzero  wheel  20058112 Nov 30 13:48 d-2.data
+-rw-r--r--@ 1 polarzero  wheel     78352 Nov 30 13:48 d-2.idx
+-rw-r--r--@ 1 polarzero  wheel   9867264 Nov 30 13:48 d-3.data
+-rw-r--r--@ 1 polarzero  wheel     38544 Nov 30 13:48 d-3.idx
+-rw-r--r--@ 1 polarzero  wheel  17735680 Nov 30 13:48 d-4.data
+-rw-r--r--@ 1 polarzero  wheel     69280 Nov 30 13:48 d-4.idx
+-rw-r--r--@ 1 polarzero  wheel  18542592 Nov 30 13:48 d-5.data
+-rw-r--r--@ 1 polarzero  wheel     72432 Nov 30 13:48 d-5.idx
+-rw-r--r--@ 1 polarzero  wheel    958464 Nov 30 13:48 d-6.data
+-rw-r--r--@ 1 polarzero  wheel      3776 Nov 30 13:48 d-6.idx
+-rw-r--r--@ 1 polarzero  wheel  24883200 Nov 30 13:48 d-7.data
+-rw-r--r--@ 1 polarzero  wheel     97232 Nov 30 13:48 d-7.idx
+-rw-r--r--@ 1 polarzero  wheel  40071168 Nov 30 13:48 d-8.data
+-rw-r--r--@ 1 polarzero  wheel    156528 Nov 30 13:48 d-8.idx
+-rw-r--r--@ 1 polarzero  wheel  40140800 Nov 30 13:48 d-9.data
+-rw-r--r--@ 1 polarzero  wheel    156800 Nov 30 13:48 d-9.idx

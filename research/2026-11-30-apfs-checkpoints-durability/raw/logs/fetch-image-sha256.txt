@@ -1,0 +1,3 @@
+ubuntu-26.04-server-cloudimg-arm64.img sha256 ok cf3b8472b84e7de37cdc2d2e9a9bf82b3edf0ab97113a1422eff048f26688e2f
+ubuntu-26.04-server-cloudimg-arm64-vmlinuz-generic sha256 ok f6fee5a2298e2526280007775aceb6a4dbf027b2920116e01297eb975210210a
+ubuntu-26.04-server-cloudimg-arm64-initrd-generic sha256 ok f5ab8a419fd7b3b5f4e7c9e3e11ac03a1f8b31784a6ca14f318ef362cf7345e0

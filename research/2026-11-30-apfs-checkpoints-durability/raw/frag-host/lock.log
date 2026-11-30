@@ -1,0 +1,12 @@
+1796035475 own fragmenting stopped
+1796035475 acquired after 207 s for frag-host level fresh, loadavg { 18.07 16.10 12.60 }
+1796035522 released, loadavg { 18.14 16.47 12.92 }
+1796042301 stale lock of pid 78463 (78463 sb1 fork loop) removed
+1796042301 acquired after 211 s for frag-host level 10000, loadavg { 6.26 5.91 6.63 }
+1796042439 released, loadavg { 3.66 5.12 6.21 }
+1796042440 acquired after 0 s for frag-host level 100000, loadavg { 3.66 5.12 6.21 }
+1796042631 released, loadavg { 4.38 4.68 5.79 }
+1796043980 acquired after 291 s for frag-host level unshared, loadavg { 5.16 5.82 6.58 }
+1796044081 released, loadavg { 4.51 5.33 6.30 }
+1796044081 acquired after 0 s for frag-host level 500000, loadavg { 4.51 5.33 6.30 }
+1796044675 released, loadavg { 4.97 5.28 5.83 }

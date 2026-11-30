@@ -1,0 +1,12 @@
+ssh after 11 s
+7.0.0-43-generic
+/dev/vda1        23G  2.3G   20G  10% /
+LABEL=cloudimg-rootfs	/	 ext4	discard,commit=30,errors=remount-ro	0 1
+apt 0
+git version 2.53.0
+v22.22.1
+9.2.0
+LABEL=cloudimg-rootfs	/	 ext4	discard,commit=5,errors=remount-ro	0 1
+prep-done
+/: 18.3 GiB (19641077760 bytes) trimmed
+exit 255

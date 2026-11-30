@@ -1,0 +1,2 @@
+  PID  PPID  PGID   SESS COMMAND
+24543     1 24543      0 /Users/polarzero/.t3/worktrees/microsandbox-workspaces/t3-0b288751-f56712aae65144e6/research/2026-11-30-apfs-checkpoints-durability/launcher/target/release/silo-ckpt --arm off --kernel /tmp/sb4/img/Image --initrd /tmp/sb4/img/initrd --disk /tmp/sb4/vm/hs/disk.raw --ssh-sock /tmp/sb4/vm/hs/ssh.sock --ctl-sock /tmp/sb4/vm/hs/ctl.sock --out /tmp/sb4/vm/hs/out --cpus 2 --mem 2048 --key-file /tmp/sb4/hs/plain-launchd/key --net-sock /tmp/sb4/vm/hs/net.sock

@@ -1,0 +1,92 @@
+gui/501/dev.silo.sb4.helper.27487 = {
+	active count = 1
+	path = /private/tmp/sb4/hs/launchd-launchd/dev.silo.sb4.helper.27487.plist
+	type = LaunchAgent
+	state = running
+
+	program = /Users/polarzero/.t3/worktrees/microsandbox-workspaces/t3-0b288751-f56712aae65144e6/research/2026-11-30-apfs-checkpoints-durability/scripts/helper.sh
+	arguments = {
+		/Users/polarzero/.t3/worktrees/microsandbox-workspaces/t3-0b288751-f56712aae65144e6/research/2026-11-30-apfs-checkpoints-durability/scripts/helper.sh
+		/tmp/sb4/vm/hs
+		/Users/polarzero/.t3/worktrees/microsandbox-workspaces/t3-0b288751-f56712aae65144e6/research/2026-11-30-apfs-checkpoints-durability/launcher/target/release/silo-ckpt
+		--arm
+		off
+		--kernel
+		/tmp/sb4/img/Image
+		--initrd
+		/tmp/sb4/img/initrd
+		--disk
+		/tmp/sb4/vm/hs/disk.raw
+		--ssh-sock
+		/tmp/sb4/vm/hs/ssh.sock
+		--ctl-sock
+		/tmp/sb4/vm/hs/ctl.sock
+		--out
+		/tmp/sb4/vm/hs/out
+		--cpus
+		2
+		--mem
+		2048
+		--key-file
+		/tmp/sb4/hs/launchd-launchd/key
+	}
+
+	stdout path = /tmp/sb4/hs/launchd-launchd/helper.log
+	stderr path = /tmp/sb4/hs/launchd-launchd/helper.log
+	inherited environment = {
+		SSH_AUTH_SOCK => /var/run/com.apple.launchd.mz0QwRtfH5/Listeners
+	}
+
+	default environment = {
+		PATH => /usr/bin:/bin:/usr/sbin:/sbin
+	}
+
+	environment = {
+		OSLogRateLimit => 64
+		XPC_SERVICE_NAME => dev.silo.sb4.helper.27487
+	}
+
+	domain = gui/501 [100025]
+	asid = 100025
+	minimum runtime = 10
+	exit timeout = 5
+	runs = 1
+	pid = 27492
+	immediate reason = speculative
+	forks = 4
+	execs = 2
+	initialized = 1
+	trampolined = 1
+	started suspended = 0
+	proxy started suspended = 0
+	checked allocations = 0 (queried = 1)
+	checked allocations reason = no host
+	checked allocations flags = 0x0
+	last exit code = (never exited)
+
+	resource coalition = {
+		ID = 19158
+		type = resource
+		state = active
+		active count = 1
+		name = dev.silo.sb4.helper.27487
+	}
+
+	jetsam coalition = {
+		ID = 19159
+		type = jetsam
+		state = active
+		active count = 1
+		name = dev.silo.sb4.helper.27487
+	}
+
+	spawn type = interactive (4)
+	jetsam priority = 40
+	jetsam memory limit (active) = (unlimited)
+	jetsam memory limit (inactive) = (unlimited)
+	jetsamproperties category = daemon
+	jetsam thread limit = 32
+	cpumon = default
+
+	properties = runatload | inferred program
+}

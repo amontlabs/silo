@@ -1,0 +1,6 @@
+1796043337 acquired after 212 s for l5 fresh clone modes, loadavg { 9.26 9.02 7.51 }
+1796043402 released, loadavg { 6.70 8.27 7.33 }
+1796043496 acquired after 87 s for l5 fresh delta, loadavg { 8.46 8.47 7.50 }
+1796043512 released, loadavg { 8.08 8.38 7.49 }
+1796043566 acquired after 52 s for l5 fresh restores, loadavg { 6.95 8.00 7.40 }
+1796043573 released, loadavg { 6.71 7.93 7.38 }

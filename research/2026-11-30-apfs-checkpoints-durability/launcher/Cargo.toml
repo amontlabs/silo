@@ -1,0 +1,19 @@
+[package]
+name = "silo-ckpt"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# A trial, never product: the helper of the 30 November 2026 APFS study. It boots one Linux
+# computer on libkrun and answers a control socket: a live clonefile, a clonefile inside
+# pause/resume, a copy-before-write delta checkpoint on libkrun's write hook, and an
+# authenticated hello for a restarted engine. `libkrun-src` is a link to libkrun at 715c1c98 with
+# patches 0001 to 0003 (research/2026-11-25-write-log/libkrun, research/2026-11-29-jbd2-benchmark/libkrun).
+[dependencies]
+libkrun = { path = "libkrun-src/src/libkrun", features = ["blk", "net"] }
+libc = "0.2"
+hmac = "0.12"
+sha2 = "0.10"
+
+[profile.release]
+debug = 1

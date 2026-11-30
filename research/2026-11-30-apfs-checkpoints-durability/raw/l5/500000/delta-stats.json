@@ -1,0 +1,1 @@
+{"open":"d-10","open_blocks":9,"open_data_blocks":9,"hook":{"writes":125607,"write_bytes":524143104,"zeroes":0,"zero_bytes":0,"discards":44,"discard_bytes":9080832,"hook_ns":2474456343,"hook_max_ns":176806750,"cow_blocks":90134,"cow_ns":877219362,"errors":0,"hist_log2ns":[20,0,0,0,0,0,31280,4076,118,27,10,0,1,0,0,89609,334,76,13,43,16,5,16,6,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0]}}

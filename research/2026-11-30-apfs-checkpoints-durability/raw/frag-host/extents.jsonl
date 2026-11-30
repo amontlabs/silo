@@ -1,0 +1,5 @@
+{"extents": 4653, "size": 25769803776, "allocated": 8589934592, "count_s": 0.009, "level": "fresh"}
+{"extents": 10575, "size": 25769803776, "allocated": 8589934592, "count_s": 0.031, "level": "10000"}
+{"extents": 111098, "size": 25769803776, "allocated": 8589934592, "count_s": 0.358, "level": "100000"}
+{"extents": 8274, "size": 25769803776, "allocated": 8589934592, "count_s": 0.015, "level": "unshared"}
+{"extents": 500145, "size": 25769803776, "allocated": 8589934592, "count_s": 0.92, "level": "500000"}

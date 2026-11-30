@@ -1,0 +1,2 @@
+{"from":"clone-1","restore":{"clone_ms":0.519,"apply_ms":0.034,"total_ms":4.335,"blocks_written":0,"blocks_shadowed":0}}
+{"from":"wclone-1","restore":{"clone_ms":0.266,"apply_ms":0.026,"total_ms":5.554,"blocks_written":0,"blocks_shadowed":0}}

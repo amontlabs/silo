@@ -1,0 +1,110 @@
+   Compiling proc-macro2 v1.0.106
+   Compiling quote v1.0.45
+   Compiling libc v0.2.186
+   Compiling unicode-ident v1.0.24
+   Compiling cfg-if v1.0.4
+   Compiling autocfg v1.5.0
+   Compiling cfg_aliases v0.2.1
+   Compiling thiserror v2.0.18
+   Compiling crossbeam-utils v0.8.21
+   Compiling bitflags v2.11.0
+   Compiling bitflags v1.3.2
+   Compiling zerocopy v0.8.47
+   Compiling log v0.4.29
+   Compiling semver v1.0.27
+   Compiling parking_lot_core v0.9.12
+   Compiling scopeguard v1.2.0
+   Compiling memoffset v0.9.1
+   Compiling rustc_version v0.4.1
+   Compiling getrandom v0.4.2
+   Compiling nix v0.30.1
+   Compiling rand_core v0.10.1
+   Compiling once_cell v1.21.4
+   Compiling smallvec v1.16.4
+   Compiling lock_api v0.4.14
+   Compiling adler2 v2.0.1
+   Compiling imago v0.2.6
+   Compiling tracing-core v0.1.36
+   Compiling foldhash v0.2.0
+   Compiling equivalent v1.0.2
+   Compiling allocator-api2 v0.2.21
+   Compiling krun-arch-gen v0.1.0-2.0.0-dev (/private/tmp/sb4/libkrun/src/arch_gen)
+   Compiling pin-project-lite v0.2.17
+   Compiling miniz_oxide v0.8.9
+   Compiling hashbrown v0.16.1
+   Compiling chacha20 v0.10.0
+   Compiling libloading v0.8.9
+   Compiling vm-fdt v0.3.0
+   Compiling virtio-bindings v0.2.7
+   Compiling lru v0.16.3
+   Compiling syn v2.0.117
+   Compiling thiserror-impl v2.0.18
+   Compiling zerocopy-derive v0.8.47
+   Compiling tracing-attributes v0.1.31
+   Compiling maybe-async v0.2.11
+   Compiling tracing v0.1.44
+   Compiling acpi_tables v0.2.1
+   Compiling crossbeam-channel v0.5.15
+   Compiling vmm-sys-util v0.15.0
+   Compiling page_size v0.6.0
+   Compiling parking_lot v0.12.5
+   Compiling rand v0.10.2
+   Compiling krun-utils v0.1.0-2.0.0-dev (/private/tmp/sb4/libkrun/src/utils)
+   Compiling krun-polly v0.1.0-2.0.0-dev (/private/tmp/sb4/libkrun/src/polly)
+   Compiling vm-memory v0.18.0
+   Compiling krun-smbios v0.1.0-2.0.0-dev (/private/tmp/sb4/libkrun/src/smbios)
+   Compiling krun-arch v0.1.0-2.0.0-dev (/private/tmp/sb4/libkrun/src/arch)
+   Compiling krun-hvf v0.1.0-2.0.0-dev (/private/tmp/sb4/libkrun/src/hvf)
+   Compiling krun-devices v0.1.0-2.0.0-dev (/private/tmp/sb4/libkrun/src/devices)
+warning: unused import: `std::sync::mpsc`
+   --> src/devices/src/virtio/vsock/unix_proxy/unix.rs:564:9
+    |
+564 |     use std::sync::mpsc;
+    |         ^^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `std::thread`
+   --> src/devices/src/virtio/vsock/unix_proxy/unix.rs:565:9
+    |
+565 |     use std::thread;
+    |         ^^^^^^^^^^^
+
+warning: unused import: `std::time::Duration`
+   --> src/devices/src/virtio/vsock/unix_proxy/unix.rs:566:9
+    |
+566 |     use std::time::Duration;
+    |         ^^^^^^^^^^^^^^^^^^^
+
+mbx[progress]: 15s elapsed; 62 hits, 6 misses, 4 bypassed, 0 not looked up; ~18.77s compiler work saved
+warning: `krun-devices` (lib test) generated 3 warnings (run `cargo fix --lib -p krun-devices --tests` to apply 3 suggestions)
+    Finished `release` profile [optimized] target(s) in 16.94s
+     Running unittests src/lib.rs (/private/tmp/sb4/libkrun/target/release/deps/krun_devices-597d8a17bb7d719d)
+/private/tmp/sb4/libkrun/target/release/deps/krun_devices-597d8a17bb7d719d: replacing existing signature
+
+running 19 tests
+test virtio::block::worker::tests::automatic_read_pool_size_uses_existing_sizing ... ok
+test virtio::block::worker::tests::explicit_read_pool_size_requires_enough_available_parallelism ... ok
+test virtio::block::worker::tests::failed_read_completion_writes_status_after_data_region ... ok
+test virtio::block::worker::tests::read_buffer_budget_rejects_oversized_parallel_reads ... ok
+test virtio::block::device::tests::disk_image_id_accepts_empty_block_id ... ok
+test virtio::block::device::tests::disk_image_id_prefers_supplied_block_id ... ok
+test virtio::block::worker::tests::read_completion_uses_snapshot_and_copies_data_before_status ... ok
+test virtio::block::worker::write_hook_tests::a_refused_change_fails_and_leaves_the_disk ... ok
+test virtio::block::worker::write_hook_tests::a_refused_write_reports_no_bytes ... ok
+test virtio::block::device::tests::disk_image_id_truncates_supplied_block_id_to_virtio_limit ... ok
+test virtio::block::worker::write_hook_tests::hook_sees_each_change_before_it_lands ... ok
+test virtio::block::worker::write_hook_tests::empty_changes_inside_the_disk_reach_the_hook ... ok
+test virtio::block::worker::write_hook_tests::changes_outside_the_disk_are_refused_before_the_hook ... ok
+test virtio::block::worker::write_hook_tests::reads_flushes_and_ids_do_not_call_the_hook ... ok
+test virtio::block::worker::tests::changes_outside_the_disk_are_refused ... ok
+test virtio::block::worker::tests::read_pool_wakes_dispatcher_and_drains_overlapping_reads_on_drop ... ok
+test virtio::block::worker::write_hook_tests::written_bytes_reach_the_hook_only_when_asked ... ok
+test virtio::block::worker::tests::serialized_and_fallback_reads_keep_status_outside_data ... ok
+test virtio::block::worker::write_hook_tests::random_requests_change_only_what_the_hook_was_told ... ok
+
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 133 filtered out; finished in 0.05s
+
+mbx[cache]: 62 hits, 7 misses, 4 bypassed; 0 B downloaded, 0 B uploaded, 10.7 MiB stored locally
+mbx[savings]: 863.9 GiB logical of build debris binned so far. cargo clean remains unemployed.
+exit 0

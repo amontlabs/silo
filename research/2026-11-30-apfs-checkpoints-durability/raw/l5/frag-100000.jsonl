@@ -1,0 +1,5 @@
+{"round":0,"extents":9927,"s":0}
+{"round":10,"extents":46209,"clone_s":0.2634,"s":15.6}
+{"round":20,"extents":77797,"clone_s":0.3604,"s":38.9}
+{"round":30,"extents":105123,"clone_s":0.3582,"s":74.5}
+{"done":true,"rounds":30,"extents":105123,"s":74.6}

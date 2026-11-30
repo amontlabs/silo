@@ -1,0 +1,5 @@
+1796037127 own fragmenting stopped
+1796037127 acquired after 311 s for trim off arm, loadavg { 2.83 4.84 8.20 }
+1796037166 released, loadavg { 3.73 4.81 8.04 }
+1796041823 acquired after 2194 s for trim delta arm, loadavg { 7.40 6.85 7.29 }
+1796041829 released, loadavg { 6.97 6.77 7.26 }

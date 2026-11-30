@@ -1,0 +1,6 @@
+1796042768 acquired after 129 s for l5 100000 clone modes, loadavg { 4.92 4.82 5.68 }
+1796042855 released, loadavg { 4.07 4.58 5.51 }
+1796042878 acquired after 16 s for l5 100000 delta, loadavg { 4.01 4.52 5.46 }
+1796042901 released, loadavg { 4.23 4.52 5.43 }
+1796042965 acquired after 62 s for l5 100000 restores, loadavg { 12.57 7.02 6.30 }
+1796042982 released, loadavg { 10.74 6.89 6.27 }

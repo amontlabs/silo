@@ -1,0 +1,23 @@
+1796042856.654102 start pid 24681 ppid 3411 pgid 4694 sid 4694 boot 920552bcc1e959da6ce61ae9c5b82de5 arm delta
+1796042881.487474 peer uid 501 pid 27466
+1796042881.490166 ckpt /tmp/sb4/snaps/100000/delta d-1 -> {"make_ms":2.633,"swap_us":0.042,"stopped_ms":0.000,"ref_clone_ms":0.000,"sealed":"","sealed_blocks":0,"sealed_data_blocks":0,"sealed_age_s":0.000,"seal_ms":0.000,"seal_ok":true}
+1796042882.537022 peer uid 501 pid 27510
+1796042882.744509 ckpt /tmp/sb4/snaps/100000/delta d-2 -> {"make_ms":0.131,"swap_us":0.083,"stopped_ms":0.000,"ref_clone_ms":0.000,"sealed":"d-1","sealed_blocks":3751,"sealed_data_blocks":3751,"sealed_age_s":1.047,"seal_ms":207.281,"seal_ok":true}
+1796042883.790768 peer uid 501 pid 27548
+1796042883.940784 ckpt /tmp/sb4/snaps/100000/delta d-3 -> {"make_ms":0.139,"swap_us":0.041,"stopped_ms":0.000,"ref_clone_ms":0.000,"sealed":"d-2","sealed_blocks":4897,"sealed_data_blocks":4897,"sealed_age_s":1.254,"seal_ms":149.797,"seal_ok":true}
+1796042884.986197 peer uid 501 pid 27574
+1796042887.525887 ckpt /tmp/sb4/snaps/100000/delta d-4 -> {"make_ms":0.414,"swap_us":0.084,"stopped_ms":0.000,"ref_clone_ms":0.000,"sealed":"d-3","sealed_blocks":2409,"sealed_data_blocks":2409,"sealed_age_s":3.704,"seal_ms":30.622,"seal_ok":true}
+1796042888.570709 peer uid 501 pid 27720
+1796042888.779420 ckpt /tmp/sb4/snaps/100000/delta d-5 -> {"make_ms":0.178,"swap_us":0.042,"stopped_ms":0.000,"ref_clone_ms":0.000,"sealed":"d-4","sealed_blocks":4330,"sealed_data_blocks":4330,"sealed_age_s":1.246,"seal_ms":38.294,"seal_ok":true}
+1796042889.822803 peer uid 501 pid 27778
+1796042890.098774 ckpt /tmp/sb4/snaps/100000/delta d-6 -> {"make_ms":0.223,"swap_us":0.167,"stopped_ms":0.000,"ref_clone_ms":0.000,"sealed":"d-5","sealed_blocks":4527,"sealed_data_blocks":4527,"sealed_age_s":1.275,"seal_ms":83.065,"seal_ok":true}
+1796042891.143443 peer uid 501 pid 27877
+1796042895.042422 ckpt /tmp/sb4/snaps/100000/delta d-7 -> {"make_ms":1.215,"swap_us":0.083,"stopped_ms":0.000,"ref_clone_ms":0.000,"sealed":"d-6","sealed_blocks":236,"sealed_data_blocks":234,"sealed_age_s":4.983,"seal_ms":43.977,"seal_ok":true}
+1796042896.086910 peer uid 501 pid 28006
+1796042896.344839 ckpt /tmp/sb4/snaps/100000/delta d-8 -> {"make_ms":0.133,"swap_us":0.125,"stopped_ms":0.000,"ref_clone_ms":0.000,"sealed":"d-7","sealed_blocks":6077,"sealed_data_blocks":6075,"sealed_age_s":1.089,"seal_ms":257.721,"seal_ok":true}
+1796042897.393069 peer uid 501 pid 28072
+1796042897.460982 ckpt /tmp/sb4/snaps/100000/delta d-9 -> {"make_ms":0.142,"swap_us":0.084,"stopped_ms":0.000,"ref_clone_ms":0.000,"sealed":"d-8","sealed_blocks":9783,"sealed_data_blocks":9783,"sealed_age_s":1.306,"seal_ms":67.693,"seal_ok":true}
+1796042898.509205 peer uid 501 pid 28124
+1796042898.705819 pckpt /tmp/sb4/snaps/100000/delta d-10 /tmp/sb4/snaps/100000/ref-10.raw -> {"make_ms":0.358,"swap_us":0.500,"stopped_ms":0.275,"ref_clone_ms":0.170,"sealed":"d-9","sealed_blocks":9800,"sealed_data_blocks":9800,"sealed_age_s":1.223,"seal_ms":89.387,"seal_ok":true}
+1796042901.895228 peer uid 501 pid 28250
+1796042901.895306 stats -> {"open":"d-10","open_blocks":16263,"open_data_blocks":16263,"hook":{"writes":67492,"write_bytes":287209984,"zeroes":0,"zero_bytes":0,"discards":43,"discard_bytes":8470528,"hook_ns":6230788421,"hook_max_ns":2682568042,"cow_blocks":62073,"cow_ns":5120664004,"errors":0,"hist_log2ns":[4,0,0,0,0,0,3774,1469,180,52,9,1,0,0,0,59925,1762,193,19,37,29,21,14,16,10,7,1,7,4,0,0,0,1,0,0,0,0,0,0,0]}}
