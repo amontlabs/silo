@@ -29,7 +29,7 @@ public final class SiloClientHandle: Sendable {
     /// library must be started (`SiloLibrary`).
     public static func open(dataDirectory: String) throws(SiloError) -> SiloClientHandle {
         var raw: UInt64 = 0
-        let status = withSiloStr(dataDirectory) { silo_client_open($0, &raw) }
+        let status = LargeStack.run { withSiloStr(dataDirectory) { silo_client_open($0, &raw) } }
         try checkStatus(status)
         return SiloClientHandle(raw: raw)
     }

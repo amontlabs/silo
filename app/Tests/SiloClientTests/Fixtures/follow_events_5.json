@@ -1,0 +1,1 @@
+{"v":1,"events":[{"seq":14,"ends_input":true,"event":{"kind":"call_refused","data":{"session":1,"number":9,"code":"unknown_computer"}}},{"seq":15,"ends_input":true,"event":{"kind":"operation_started","data":{"op":2,"computer":null,"kind":"delete_secret","holds_computer":false}}}]}

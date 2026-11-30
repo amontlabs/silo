@@ -4,7 +4,8 @@ import Foundation
 /// The client that calls the engine through `libsilo_client`.
 ///
 /// Every buffer the library hands out is copied and freed once, before the call's status is
-/// read, so a failed call frees its buffers as a successful one does.
+/// read, so a failed call frees its buffers as a successful one does. Every call runs on a
+/// thread with a large stack (`LargeStack`).
 public final class LiveSiloClient: SiloClientProtocol {
     public let handle: SiloClientHandle
 
@@ -29,7 +30,8 @@ public final class LiveSiloClient: SiloClientProtocol {
     /// A read: its JSON, its buffer freed whatever the status.
     private func read(_ call: (UInt64, UnsafeMutablePointer<SiloBuf>) -> SiloStatus) throws(SiloError) -> Data {
         var out = emptyBuf
-        let status = call(handle.raw, &out)
+        let raw = handle.raw
+        let status = LargeStack.run { call(raw, &out) }
         let data = consumeBuffer(&out)
         try checkStatus(status)
         return data
@@ -38,7 +40,8 @@ public final class LiveSiloClient: SiloClientProtocol {
     /// A mutating call: its fields, `details_json` freed whatever the status.
     private func mutate(_ call: (UInt64, UnsafeMutablePointer<SiloAccepted>) -> SiloStatus) throws(SiloError) -> SiloAcceptedResult {
         var out = SiloAccepted()
-        let status = call(handle.raw, &out)
+        let raw = handle.raw
+        let status = LargeStack.run { call(raw, &out) }
         let details = consumeBuffer(&out.details_json)
         try checkStatus(status)
         func id(_ raw: UInt64) -> UInt64? { raw == 0 ? nil : raw }
@@ -68,7 +71,8 @@ public final class LiveSiloClient: SiloClientProtocol {
 
     public func follow(timeoutMs: Int32) throws(SiloError) -> FollowResult {
         var out = SiloFollow()
-        let status = silo_engine_follow(handle.raw, timeoutMs, &out)
+        let raw = handle.raw
+        let status = LargeStack.run { silo_engine_follow(raw, timeoutMs, &out) }
         let events = consumeBuffer(&out.events_json)
         try checkStatus(status)
         let history = HistoryId(hi: out.history_hi, lo: out.history_lo)

@@ -1,0 +1,1 @@
+{"v":1,"events":[{"seq":16,"ends_input":false,"event":{"kind":"secret_deleted","data":{"secret":1}}},{"seq":17,"ends_input":true,"event":{"kind":"operation_finished","data":{"op":2,"outcome":{"kind":"done"}}}}]}
