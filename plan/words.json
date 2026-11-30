@@ -190,5 +190,9 @@
   {
     "word": "line",
     "means": "One fact or one report, as it is written in the record."
+  },
+  {
+    "word": "source",
+    "means": "What saw a fact, or what told a report."
   }
 ]

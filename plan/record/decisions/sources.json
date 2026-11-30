@@ -4,11 +4,8 @@
   "needs": [
     "word-line"
   ],
-  "sets": [
-    {
-      "in": "words",
-      "word": "source",
-      "means": "What saw a fact, or what told a report."
-    }
-  ]
+  "adds": [
+    "source"
+  ],
+  "verdict": "take"
 }
