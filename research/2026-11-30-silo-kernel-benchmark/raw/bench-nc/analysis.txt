@@ -1,0 +1,53 @@
+120 runs, rounds [1, 2, 3, 4], arms ['lsm', 'lsmnc']
+host load average (1 min) at the start of each run: median 6.59, min 3.93, max 9.22
+
+Wall time in seconds over all runs
+workload   arm       n   median      p95      max  host cpu
+build      lsm      12    7.255    7.589    7.589     49.32
+build      lsmnc    12    7.240    7.608    7.608     49.34
+checkout   lsm      12    0.835    1.115    1.115      0.87
+checkout   lsmnc    12    0.813    1.375    1.375      0.85
+npmci      lsm      12    5.620    6.131    6.131     12.76
+npmci      lsmnc    12    5.607    6.312    6.312     12.88
+docker     lsm      12    2.260    2.457    2.457      3.24
+docker     lsmnc    12    2.252    2.485    2.485      3.20
+smallfiles lsm      12    0.607    0.686    0.686      1.13
+smallfiles lsmnc    12    0.605    0.752    0.752      1.14
+
+Overhead paired by round (median of per-round ratios, 95% interval over rounds)
+workload                         lsmnc vs lsm
+build               -0.58% [-1.28, +2.57] n=4
+checkout            -2.11% [-5.38, +2.61] n=4
+npmci               +0.33% [-3.78, +5.85] n=4
+docker              -0.50% [-2.85, +3.73] n=4
+smallfiles         +0.61% [-1.80, +16.19] n=4
+all five            -0.16% [-2.28, +4.17] n=4
+
+The ring on lsm, per workload run (medians; max where said)
+workload     records    rec/s    KB/s coalesced drops gaps  peak fill med/max drain cpu ms
+build          16684     2300     147     64679     0    0       284 / 562             86.2
+checkout       34499    41291    2643      4710     0    0       486 / 607              5.5
+npmci         206493    36733    2351      4540     0    0       605 / 2159            44.6
+docker        108099    47826    3061     58409     0    0      1631 / 2120            15.7
+smallfiles    150474   247904   15866         0     0    0      2136 / 2806             5.5
+records by kind (median per run):
+  build      exit 3128, fork 3112, exec 2999, write 2948, unlink 1934, create 1796, setattr 605, link 138, rename 25
+  checkout   create 11512, unlink 11504, write 11310, fork 67, exit 67, connect 12, exec 11, rename 8, rename_over 8
+  npmci      write 74486, create 65920, unlink 65919, setattr 42, fork 35, exit 35, mmap_shared 18, exec 14
+  docker     setattr 60999, create 17517, unlink 14594, write 13950, fork 314, exit 297, rename 157, exec 99, connect 80, rename_over 59, mmap_write 15, link 9, tmpfile 7
+  smallfiles create 50209, unlink 50209, write 50000, fork 18, exec 18, exit 18, setattr 2
+
+The ring on lsmnc, per workload run (medians; max where said)
+workload     records    rec/s    KB/s coalesced drops gaps  peak fill med/max drain cpu ms
+build          81362    11150     714         0     0    0      2216 / 3745           102.1
+checkout       39209    48198    3085         0     0    0       500 / 1543             5.1
+npmci         211005    37633    2408         0     0    0       620 / 3289            45.0
+docker        166529    73972    4734         0     0    0      1703 / 19779           17.9
+smallfiles    150474   248968   15934         0     0    0      2456 / 6273             5.6
+records by kind (median per run):
+  build      write 67628, exit 3128, fork 3112, exec 2999, unlink 1934, create 1796, setattr 605, link 138, rename 25
+  checkout   write 16020, create 11512, unlink 11504, fork 67, exit 67, connect 12, exec 11, rename 8, rename_over 8
+  npmci      write 79022, create 65920, unlink 65919, setattr 42, fork 35, exit 35, mmap_shared 18, exec 14
+  docker     write 71816, setattr 60999, create 17517, unlink 14594, mmap_write 574, fork 316, exit 298, rename 157, exec 99, connect 80, rename_over 59, link 9, tmpfile 7
+  smallfiles create 50209, unlink 50209, write 50000, fork 18, exec 18, exit 18, setattr 2
+

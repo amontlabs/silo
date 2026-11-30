@@ -1,0 +1,24 @@
+records in the window: 180, of the test process: 48, all kinds {'create': 30, 'write': 33, 'rename': 16, 'link': 4, 'unlink': 6, 'setattr': 26, 'mmap_shared': 2, 'mmap_write': 3, 'tmpfile': 2, 'rename_over': 14, 'exec': 3, 'connect': 17, 'exit': 19, 'fork': 5}
+create_and_1000_writes (ext4)                        ino 574034 gen 2162813173: {'create': 1, 'write': 1, 'rename': 1, 'link': 1, 'unlink': 1, 'setattr': 2}; write reports in 1 transaction(s) [11536]
+rename (ext4)                                        ino 574034 gen 2162813173: {'create': 1, 'write': 1, 'rename': 1, 'link': 1, 'unlink': 1, 'setattr': 2}
+link (ext4)                                          ino 574034 gen 2162813173: {'create': 1, 'write': 1, 'rename': 1, 'link': 1, 'unlink': 1, 'setattr': 2}
+unlink (ext4)                                        ino 574034 gen 2162813173: {'create': 1, 'write': 1, 'rename': 1, 'link': 1, 'unlink': 1, 'setattr': 2}
+truncate_and_chmod (ext4)                            ino 574034 gen 2162813173: {'create': 1, 'write': 1, 'rename': 1, 'link': 1, 'unlink': 1, 'setattr': 2}
+mmap_shared_256_pages_twice_after_close (ext4)       ino 574042 gen 3740544769: {'create': 1, 'setattr': 1, 'mmap_shared': 1, 'mmap_write': 2}
+tmpfile_then_linkat (ext4)                           ino 574043 gen 4045877500: {'tmpfile': 1, 'write': 1, 'link': 1}
+rename_over (ext4)                                   ino 574048 gen 4052108591: {'create': 1, 'write': 1, 'rename': 1}; the inode it replaced: {'create': 1, 'write': 1, 'rename_over': 1}
+create_and_1000_writes (tmpfs)                       ino 3 gen None: {'create': 1, 'write': 1, 'rename': 1, 'link': 1, 'unlink': 1, 'setattr': 2}; write reports in 1 transaction(s) [0]
+rename (tmpfs)                                       ino 3 gen None: {'create': 1, 'write': 1, 'rename': 1, 'link': 1, 'unlink': 1, 'setattr': 2}
+link (tmpfs)                                         ino 3 gen None: {'create': 1, 'write': 1, 'rename': 1, 'link': 1, 'unlink': 1, 'setattr': 2}
+unlink (tmpfs)                                       ino 3 gen None: {'create': 1, 'write': 1, 'rename': 1, 'link': 1, 'unlink': 1, 'setattr': 2}
+truncate_and_chmod (tmpfs)                           ino 3 gen None: {'create': 1, 'write': 1, 'rename': 1, 'link': 1, 'unlink': 1, 'setattr': 2}
+mmap_shared_256_pages_twice_after_close (tmpfs)      ino 4 gen None: {'create': 1, 'setattr': 1, 'mmap_shared': 1}
+tmpfile_then_linkat (tmpfs)                          ino 5 gen None: {'tmpfile': 1, 'write': 1, 'link': 1}
+rename_over (tmpfs)                                  ino 7 gen None: {'create': 1, 'write': 1, 'rename': 1}; the inode it replaced: {'create': 1, 'write': 1, 'rename_over': 1}
+slow_writes_12s (ext4)                               ino 574044 gen 1441555387: {'create': 1, 'write': 3}; write reports in 3 transaction(s) [11537, 11538, 11539]
+connect 192.0.2.7                                    ['192.0.2.7:9']
+connect 2001:db8::7                                  ['[2001:0db8:0000:0000:0000:0000:0000:0007]:9']
+fork, exec /bin/sh, exit 7                           forks 1 execs 1 exits [(7, 0)] (status >> 8, flags)
+ext4 records with a transaction: 35; checked against the commit trace: 35; transaction never committed in the trace: 0; out of order: 0
+transactions committed during the run: 4 (11536 to 11539)
+{"records": 17369, "kinds": {"create": 3938, "fork": 1723, "setattr": 1753, "exit": 1628, "exec": 1053, "write": 5204, "tmpfile": 22, "link": 25, "connect": 127, "unlink": 561, "rename": 973, "mmap_shared": 9, "mmap_write": 58, "rename_over": 295}, "gaps": 0, "dropped": 0, "sequence_breaks": 0, "last_seq": 17368}

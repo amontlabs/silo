@@ -1,0 +1,22 @@
+== lsm, load { 8.26 8.39 7.43 }
+flood 8 x 10 s in /dev/shm/fl: ops 3924992 seconds 10.003 per_s 392382; ssh round trip during it 0.025 s
+  ring over the run: {"records": 11775066, "gaps": 0, "dropped": 0, "waits": 558, "drain_cpu_ns": 208085583, "host_max_fill": 17924, "guest_max_fill": 18093, "drops_total": 0}
+flood 8 x 10 s in /home/silo/fl: ops 1733888 seconds 10.006 per_s 173281; ssh round trip during it 0.024 s
+  ring over the run: {"records": 5201770, "gaps": 0, "dropped": 0, "waits": 283, "drain_cpu_ns": 156028041, "host_max_fill": 24025, "guest_max_fill": 24108, "drops_total": 0}
+-- the host stops draining for 3 s of flood
+ops 1203200 seconds 3.003 per_s 400699
+  records drained after: 65539 gaps: 1 dropped (sum carried by records): 3544085 drops counted by the kernel: 3544085 full on producers: 3544085
+-- the kernel's log after the floods
+[    0.000000] Linux version 6.12.119 (silo@kit) (gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0, GNU ld (GNU Binutils for Ubuntu) 2.46) #1 SMP PREEMPT 2026-11-30
+[    0.000000] rcu: Preemptible hierarchical RCU implementation.
+[    0.000000] rcu: 	RCU event tracing is enabled.
+[    0.000000] rcu: 	RCU restricting CPUs from NR_CPUS=512 to nr_cpu_ids=8.
+[    0.000000] 	Trampoline variant of Tasks RCU enabled.
+[    0.000000] 	Tracing variant of Tasks RCU enabled.
+[    0.000000] rcu: RCU calculated value of scheduler-enlistment delay is 25 jiffies.
+[    0.000000] rcu: Adjusting geometry for rcu_fanout_leaf=16, nr_cpu_ids=8
+[    0.000000] RCU Tasks: Setting shift to 3 and lim to 1 rcu_task_cb_adjust=1 rcu_task_cpu_ids=8.
+[    0.000000] RCU Tasks Trace: Setting shift to 3 and lim to 1 rcu_task_cb_adjust=1 rcu_task_cpu_ids=8.
+dmesg lines: 439
+ 12:58:04 up 0 min,  1 user,  load average: 1.98, 0.52, 0.17
+{"records": 17059193, "kinds": {"create": 5684623, "fork": 1672, "setattr": 1719, "exit": 1568, "exec": 1045, "write": 5685876, "tmpfile": 20, "link": 21, "connect": 71, "unlink": 5681269, "rename": 953, "mmap_shared": 7, "mmap_write": 56, "rename_over": 293}, "gaps": 1, "dropped": 3544085, "sequence_breaks": 0, "last_seq": 17059192}

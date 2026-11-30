@@ -1,0 +1,89 @@
+kexec-tools 1:2.0.32-3ubuntu1
+
+== kernel
+6.12.119
+root=/dev/vda1 rootfstype=ext4 rw console=hvc0 init=/lib/systemd/systemd lsm=landlock,lockdown,yama,bpf lockdown=integrity
+none [integrity] confidentiality
+lockdown,capability,landlock,yama
+
+== kernel modules
+modprobe: FATAL: Module dummy not found in directory /lib/modules/6.12.119
+modprobe dummy rc=1
+insmod: ERROR: could not insert module /tmp/dummy.ko: Function not implemented
+insmod dummy.ko.zst (built for 7.0.0-43-generic) rc=1
+ls: cannot access '/proc/modules': No such file or directory
+cat: /proc/sys/kernel/modules_disabled: No such file or directory
+init_module: returned -1, errno Function not implemented
+finit_module: returned -1, errno Function not implemented
+
+== kexec
+kexec_load: returned -1, errno Function not implemented
+kexec_file_load: returned -1, errno Function not implemented
+Can't open (/proc/kcore).
+Warning, can't get the VA_BITS from kcore
+Can't open (/proc/kcore).
+kexec_load failed: Function not implemented
+entry       = 0x84561660 flags = 0xb70000
+nr_segments = 4
+segment[0].buf   = 0xffff69b9a010
+segment[0].bufsz = 0x4560000
+segment[0].mem   = 0x80000000
+segment[0].memsz = 0x4560000
+segment[1].buf   = 0xaaaafb7005b0
+segment[1].bufsz = 0xcd1
+segment[1].mem   = 0x84560000
+segment[1].memsz = 0x1000
+segment[2].buf   = 0xaaaafb7017b0
+segment[2].bufsz = 0x3510
+segment[2].mem   = 0x84561000
+segment[2].memsz = 0x4000
+segment[3].buf   = 0xffff6447f010
+segment[3].bufsz = 0x571af27
+segment[3].mem   = 0x85060000
+segment[3].memsz = 0x571b000
+kexec -l rc=255
+syscall kexec_file_load not available.
+kexec -s -l rc=253
+
+== /dev/mem, /dev/kmem, /dev/port
+ls: cannot access '/dev/mem': No such file or directory
+ls: cannot access '/dev/kmem': No such file or directory
+ls: cannot access '/dev/port': No such file or directory
+dd: failed to open '/root/mem': No such device or address
+dd: failed to open '/root/mem': No such device or address
+
+== /proc/kcore
+ls: cannot access '/proc/kcore': No such file or directory
+dd: failed to open '/proc/kcore': No such file or directory
+bash: line 40: /proc/kcore: No such file or directory
+write rc=1
+
+== lockdown cannot be lowered
+rc=1
+bash: line 42: echo: write error: Operation not permitted
+none [integrity] confidentiality
+
+== hibernation (an image root could edit)
+freeze mem
+rc=1
+bash: line 44: echo: write error: Operation not permitted
+
+== debugfs
+arm-cmn
+asoc
+bcm7271-uart
+
+== the device tree, the platform devices
+no silo node
+no silo platform device
+
+== /boot overwritten
+lrwxrwxrwx 1 root root       24 Nov  8 16:32 /boot/vmlinuz -> vmlinuz-7.0.0-43-generic
+-rw------- 1 root root 23847816 Oct 23 12:03 /boot/vmlinuz-7.0.0-43-generic
+76862bef400250a8cfcf190491cf33dd65ec333cf24de616d3d39bb85a44a341  /boot/vmlinuz-
+rebooting
+== after reboot: libkrun exited after 1 s (status of the guest's reset)
+== second boot, by the host
+6.12.119
+running
+76862bef400250a8cfcf190491cf33dd65ec333cf24de616d3d39bb85a44a341  /boot/vmlinuz-

@@ -1,0 +1,16 @@
+== base, load { 6.10 8.06 7.27 }
+flood 8 x 10 s in /dev/shm/fl: ops 3854592 seconds 10.002 per_s 385365; ssh round trip during it 0.032 s
+flood 8 x 10 s in /home/silo/fl: ops 1812480 seconds 10.006 per_s 181140; ssh round trip during it 0.025 s
+-- the kernel's log after the floods
+[    0.000000] Linux version 6.12.119 (silo@kit) (gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0, GNU ld (GNU Binutils for Ubuntu) 2.46) #1 SMP PREEMPT 2026-11-30
+[    0.000000] rcu: Preemptible hierarchical RCU implementation.
+[    0.000000] rcu: 	RCU event tracing is enabled.
+[    0.000000] rcu: 	RCU restricting CPUs from NR_CPUS=512 to nr_cpu_ids=8.
+[    0.000000] 	Trampoline variant of Tasks RCU enabled.
+[    0.000000] 	Tracing variant of Tasks RCU enabled.
+[    0.000000] rcu: RCU calculated value of scheduler-enlistment delay is 25 jiffies.
+[    0.000000] rcu: Adjusting geometry for rcu_fanout_leaf=16, nr_cpu_ids=8
+[    0.000000] RCU Tasks: Setting shift to 3 and lim to 1 rcu_task_cb_adjust=1 rcu_task_cpu_ids=8.
+[    0.000000] RCU Tasks Trace: Setting shift to 3 and lim to 1 rcu_task_cb_adjust=1 rcu_task_cpu_ids=8.
+dmesg lines: 437
+ 12:57:20 up 0 min,  1 user,  load average: 2.58, 0.60, 0.20

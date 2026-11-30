@@ -1,0 +1,44 @@
+360 runs, rounds [1, 2, 3, 4, 5, 6, 7, 9], arms ['ubuntu', 'base', 'lsm']
+host load average (1 min) at the start of each run: median 7.58, min 3.92, max 10.31
+
+Wall time in seconds over all runs
+workload   arm       n   median      p95      max  host cpu
+build      ubuntu   24    7.613    7.743    7.748     51.93
+build      base     24    7.254    7.418    7.494     49.24
+build      lsm      24    7.223    7.427    7.473     49.25
+checkout   ubuntu   24    0.876    1.012    1.013      0.91
+checkout   base     24    0.826    1.017    1.087      0.85
+checkout   lsm      24    0.835    1.032    1.049      0.88
+npmci      ubuntu   24    5.703    5.914    5.980     13.75
+npmci      base     24    5.663    5.900    5.973     12.93
+npmci      lsm      24    5.630    5.963    5.967     12.95
+docker     ubuntu   24    2.314    2.410    2.477      3.63
+docker     base     24    2.269    2.488    2.562      3.29
+docker     lsm      24    2.264    2.434    2.460      3.29
+smallfiles ubuntu   24    0.643    0.674    0.686      1.30
+smallfiles base     24    0.611    0.660    0.685      1.10
+smallfiles lsm      24    0.613    0.680    0.728      1.14
+
+Overhead paired by round (median of per-round ratios, 95% interval over rounds)
+workload                          lsm vs base                    base vs ubuntu                     lsm vs ubuntu
+build               +0.02% [-1.83, +0.73] n=8         -4.87% [-6.29, -3.89] n=8         -5.55% [-6.23, -3.92] n=8
+checkout            +1.45% [-0.59, +3.76] n=8         -6.32% [-7.50, -3.44] n=8         -4.39% [-5.13, -3.83] n=8
+npmci               -1.42% [-4.15, +2.32] n=8         -0.74% [-3.65, +2.00] n=8         -2.32% [-3.31, +0.25] n=8
+docker              +0.54% [-2.15, +2.21] n=8         -1.52% [-4.76, +0.99] n=8         -1.44% [-4.09, +0.67] n=8
+smallfiles          +1.36% [-0.34, +3.79] n=8         -6.66% [-8.42, -3.15] n=8         -5.37% [-6.82, -2.68] n=8
+all five            -0.55% [-2.51, +1.61] n=8         -3.52% [-5.08, -1.59] n=8         -3.94% [-5.88, -2.11] n=8
+
+The ring on lsm, per workload run (medians; max where said)
+workload     records    rec/s    KB/s coalesced drops gaps  peak fill med/max drain cpu ms
+build          16684     2310     148     64679     0    0       276 / 399             87.7
+checkout       34499    41317    2644      4710     0    0       493 / 667              5.6
+npmci         206510    36675    2347      4516     0    0       594 / 1460            46.6
+docker        108096    47737    3055     58412     0    0      1726 / 5052            15.5
+smallfiles    150474   245505   15712         0     0    0      2398 / 8275             5.5
+records by kind (median per run):
+  build      exit 3128, fork 3112, exec 2999, write 2948, unlink 1934, create 1796, setattr 605, link 138, rename 25
+  checkout   create 11512, unlink 11504, write 11310, fork 67, exit 67, connect 12, exec 11, rename 8, rename_over 8
+  npmci      write 74510, create 65920, unlink 65919, setattr 42, fork 35, exit 35, mmap_shared 18, exec 14
+  docker     setattr 60997, create 17515, unlink 14592, write 13956, fork 314, exit 297, rename 157, exec 99, connect 80, rename_over 59, mmap_write 15, link 9, tmpfile 7
+  smallfiles create 50209, unlink 50209, write 50000, fork 18, exec 18, exit 18, setattr 2
+

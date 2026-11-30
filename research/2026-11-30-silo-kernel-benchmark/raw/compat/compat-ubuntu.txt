@@ -1,0 +1,101 @@
+
+== kernel
+7.0.0-43-generic
+root=LABEL=cloudimg-rootfs ro console=hvc0
+
+== systemd
+running
+Startup finished in 181ms (kernel) + 2.080s (initrd) + 2.861s (userspace) = 5.123s 
+graphical.target reached after 2.861s in userspace.
+
+== critical chain
+The time when unit became active or started is printed after the "@" character.
+The time the unit took to start is printed after the "+" character.
+
+graphical.target @2.861s
+└─multi-user.target @2.861s
+  └─docker.service @2.559s +301ms
+    └─containerd.service @2.389s +165ms
+      └─dbus.service @2.078s +310ms
+        └─basic.target @2.064s
+          └─sockets.target @2.064s
+            └─lxd-installer.socket @2.056s +7ms
+              └─sysinit.target @2.053s
+                └─snapd.apparmor.service @2.045s +6ms
+                  └─apparmor.service @1.973s +71ms
+                    └─local-fs.target @1.972s
+                      └─boot-efi.mount @1.959s +12ms
+                        └─boot.mount @1.942s +14ms
+                          └─systemd-fsck@dev-disk-by\x2dlabel-BOOT.service @1.123s +25ms
+                            └─dev-disk-by\x2dlabel-BOOT.device
+
+== blame, top 12
+1.986s sys-module-configfs.device
+1.986s sys-module-fuse.device
+1.983s sys-devices-virtual-tty-hvc7.device
+1.983s dev-hvc7.device
+1.977s sys-devices-virtual-tty-hvc4.device
+1.977s dev-hvc4.device
+1.976s sys-devices-virtual-tty-hvc6.device
+1.976s dev-hvc6.device
+1.975s dev-hvc5.device
+1.975s sys-devices-virtual-tty-hvc5.device
+1.971s sys-devices-virtual-tty-hvc1.device
+1.971s dev-hvc1.device
+
+== cgroups
+cgroup2fs
+cpuset cpu io memory hugetlb pids rdma misc dmem
+
+== docker info
+server 29.1.3 storage overlayfs cgroup driver systemd cgroup v2 security [name=apparmor name=seccomp,profile=builtin name=cgroupns]
+no warnings
+
+== docker check-config (missing items only)
+Generally Necessary:
+Optional Features:
+- Network Drivers:
+- Storage Drivers:
+    - zfs command: missing
+    - zpool command: missing
+Limits:
+
+== docker build --no-cache, with the network inside the build
+Step 3/3 : RUN echo built > /built
+ ---> Running in c44298baede8
+ ---> Removed intermediate container c44298baede8
+ ---> 8a91b06296ea
+Successfully built 8a91b06296ea
+Successfully tagged cb:latest
+rc=0
+
+== docker run on the bridge, port 18080 published
+hello from a container
+curl rc=0
+    inet 172.17.0.2/16 brd 172.17.255.255 scope global eth0
+<title>Example Domain</title>
+egress rc=0
+container cgroup: 0::/system.slice/docker-bc83608584badfc885e064508612546086e7e8a48ab8e0c5a33295ec4aac811d.scope
+ActiveState=active
+MemoryCurrent=1015808
+CPUUsageNSec=27827000
+TasksCurrent=2
+
+== overlay2 mounts
+1
+
+== nat rules
+-P PREROUTING ACCEPT
+-P INPUT ACCEPT
+-P OUTPUT ACCEPT
+-P POSTROUTING ACCEPT
+-N DOCKER
+-A PREROUTING -m addrtype --dst-type LOCAL -j DOCKER
+-A OUTPUT ! -d 127.0.0.0/8 -m addrtype --dst-type LOCAL -j DOCKER
+-A POSTROUTING -s 172.17.0.0/16 ! -o docker0 -j MASQUERADE
+iptables v1.8.11 (nf_tables)
+
+== bridge netfilter
+sysctl: cannot stat /proc/sys/net/bridge/bridge-nf-call-iptables: No such file or directory
+
+== done

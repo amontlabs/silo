@@ -1,0 +1,15 @@
+[package]
+name = "silo-boot"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# A trial, never product: boots one Linux computer on libkrun for the 30 November 2026 kernel
+# benchmark, and drains Silo's report ring. `libkrun-src` is a link to libkrun at 715c1c98 with
+# the write log's 0001 and 0002, the jbd2 benchmark's 0003 and this folder's 0004.
+[dependencies]
+libkrun = { path = "libkrun-src/src/libkrun", features = ["blk", "net"] }
+libc = "0.2"
+
+[profile.release]
+debug = 1

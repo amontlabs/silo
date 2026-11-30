@@ -1,0 +1,66 @@
+kexec-tools 1:2.0.32-3ubuntu1
+
+== kernel
+7.0.0-43-generic
+root=LABEL=cloudimg-rootfs ro console=hvc0
+[none] integrity confidentiality
+lockdown,capability,landlock,yama,apparmor,bpf,ima,evm
+
+== kernel modules
+modprobe dummy rc=0
+insmod: ERROR: could not insert module /tmp/dummy.ko: File exists
+insmod dummy.ko.zst (built for 7.0.0-43-generic) rc=1
+/proc/modules
+0
+init_module: returned -1, errno Exec format error
+finit_module: returned -1, errno Invalid argument
+
+== kexec
+kexec_load: returned 0, errno -
+kexec_file_load: returned -1, errno Bad file descriptor
+kexec -l rc=0
+kexec -s -l rc=0
+
+== /dev/mem, /dev/kmem, /dev/port
+ls: cannot access '/dev/kmem': No such file or directory
+crw-r----- 1 root kmem 1, 1 Nov 30 11:25 /dev/mem
+crw-r----- 1 root kmem 1, 4 Nov 30 11:25 /dev/port
+/dev/port read not tried: no lockdown
+dd: IO error: Bad address
+dd: IO error: Permission denied
+
+== /proc/kcore
+-r-------- 1 root root 279275013947392 Sep 16 14:55 /proc/kcore
+4096 bytes (4.1 kB, 4.0 KiB) copied, 0.00004802 s, 4.1 MB/s
+bash: line 40: echo: write error: Input/output error
+write rc=1
+
+== lockdown cannot be lowered
+rc=1
+[none] integrity confidentiality
+
+== hibernation (an image root could edit)
+bash: line 42: echo: write error: Operation not permitted
+freeze mem
+rc=1
+
+== debugfs
+bash: line 44: echo: write error: Function not implemented
+accel
+bdi
+block
+
+== the device tree, the platform devices
+no silo node
+no silo platform device
+
+== /boot overwritten
+lrwxrwxrwx 1 root root       24 Nov  8 16:32 /boot/vmlinuz -> vmlinuz-7.0.0-43-generic
+-rw------- 1 root root 23847816 Oct 23 12:03 /boot/vmlinuz-7.0.0-43-generic
+588208c43d97710da59e39208afb476299cab6dde82ddc500e2368db22a025be  /boot/vmlinuz-
+rebooting
+== after reboot: libkrun still running after 60 s
+== second boot, by the host
+7.0.0-43-generic
+running
+588208c43d97710da59e39208afb476299cab6dde82ddc500e2368db22a025be  /boot/vmlinuz-

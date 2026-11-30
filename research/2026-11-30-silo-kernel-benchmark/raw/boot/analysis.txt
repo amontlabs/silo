@@ -1,0 +1,27 @@
+24 boots, rounds [1, 2, 3, 4, 5, 6, 7, 8]; load average at start: median 5.3, 4.6 to 8.0
+
+arm            n     built med (min-max)    banner med (min-max)       ssh med (min-max)   running med (min-max)     off
+base           8              19 (18-21)        2268 (2241-2437)        4228 (3870-4670)        4342 (3983-4786)   1.26s
+lsm            8              19 (18-20)        2268 (2248-2288)        4302 (3852-4653)        4418 (3975-4777)   1.20s
+ubuntu         8              31 (26-37)        4556 (4500-4581)        5008 (4938-5066)        5100 (5031-5165)   0.98s
+
+systemd-analyze, ms (median, min-max)
+  base         kernel 193 (184-350)  userspace 3992 (3714-4504)
+  lsm          kernel 198 (187-201)  userspace 4112 (3718-4466)
+  ubuntu       kernel 184 (177-191)  initrd 1988 (1966-2027)  userspace 2464 (2434-2487)
+
+state, failed units, power-off by the GPIO key
+  base         states {'running': 8}  failed none  exit status {'0': 8}  off 1.15-1.31 s
+  lsm          states {'running': 8}  failed none  exit status {'0': 8}  off 1.19-1.31 s
+  ubuntu       states {'running': 8}  failed none  exit status {'0': 8}  off 0.97-0.99 s
+
+paired by round: difference in ms, median over rounds [95% interval]
+  base - ubuntu           banner     -2289 [-2318, -2231]  n=8
+  base - ubuntu           ssh         -761 [-888, -602]  n=8
+  base - ubuntu           running     -732 [-885, -582]  n=8
+  lsm - ubuntu            banner     -2290 [-2304, -2274]  n=8
+  lsm - ubuntu            ssh         -661 [-984, -599]  n=8
+  lsm - ubuntu            running     -649 [-948, -580]  n=8
+  lsm - base              banner        +2 [-65, +14]  n=8
+  lsm - base              ssh         +175 [-336, +258]  n=8
+  lsm - base              running     +173 [-341, +305]  n=8

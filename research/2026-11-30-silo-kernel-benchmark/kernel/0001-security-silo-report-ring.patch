@@ -1,0 +1,697 @@
+diff --git a/fs/ext4/super.c b/fs/ext4/super.c
+index a551f70..a143435 100644
+--- a/fs/ext4/super.c
++++ b/fs/ext4/super.c
+@@ -59,6 +59,7 @@
+ 
+ #define CREATE_TRACE_POINTS
+ #include <trace/events/ext4.h>
++#include <linux/silo.h>
+ 
+ static struct ext4_lazy_init *ext4_li_info;
+ static DEFINE_MUTEX(ext4_li_mtx);
+@@ -1665,6 +1666,20 @@ static const struct super_operations ext4_sops = {
+ #endif
+ };
+ 
++#ifdef CONFIG_SECURITY_SILO
++/*
++ * The jbd2 transaction that holds the latest change to @inode, for Silo's reports, which are
++ * made after the change: ext4 has stopped its handle by then, and the handle left its
++ * transaction in i_sync_tid. 0 when @inode is not on ext4 with a journal.
++ */
++u32 ext4_silo_tid(struct inode *inode)
++{
++	if (inode->i_sb->s_op != &ext4_sops || !EXT4_SB(inode->i_sb)->s_journal)
++		return 0;
++	return READ_ONCE(EXT4_I(inode)->i_sync_tid);
++}
++#endif
++
+ static const struct export_operations ext4_export_ops = {
+ 	.encode_fh = generic_encode_ino32_fh,
+ 	.fh_to_dentry = ext4_fh_to_dentry,
+diff --git a/include/linux/fsnotify.h b/include/linux/fsnotify.h
+index 8d18491..0f1429e 100644
+--- a/include/linux/fsnotify.h
++++ b/include/linux/fsnotify.h
+@@ -16,6 +16,7 @@
+ #include <linux/audit.h>
+ #include <linux/slab.h>
+ #include <linux/bug.h>
++#include <linux/silo.h>
+ 
+ /* Are there any inode/mount/sb objects watched with priority prio or above? */
+ static inline bool fsnotify_sb_has_priority_watchers(struct super_block *sb,
+@@ -240,6 +241,10 @@ static inline void fsnotify_move(struct inode *old_dir, struct inode *new_dir,
+ 	fsnotify_name(new_dir_mask, source, FSNOTIFY_EVENT_INODE,
+ 		      new_dir, new_name, fs_cookie);
+ 
++	silo_inode(SILO_RENAME, source, new_dir, 0);
++	if (target)
++		silo_inode(SILO_RENAME_OVER, target, new_dir, 0);
++
+ 	if (target)
+ 		fsnotify_link_count(target);
+ 	fsnotify_inode(source, FS_MOVE_SELF);
+@@ -280,6 +285,7 @@ static inline void fsnotify_inoderemove(struct inode *inode)
+  */
+ static inline void fsnotify_create(struct inode *dir, struct dentry *dentry)
+ {
++	silo_inode(SILO_CREATE, d_inode(dentry), dir, 0);
+ 	audit_inode_child(dir, dentry, AUDIT_TYPE_CHILD_CREATE);
+ 
+ 	fsnotify_dirent(dir, dentry, FS_CREATE);
+@@ -295,6 +301,7 @@ static inline void fsnotify_create(struct inode *dir, struct dentry *dentry)
+ static inline void fsnotify_link(struct inode *dir, struct inode *inode,
+ 				 struct dentry *new_dentry)
+ {
++	silo_inode(SILO_LINK, inode, dir, 0);
+ 	fsnotify_link_count(inode);
+ 	audit_inode_child(dir, new_dentry, AUDIT_TYPE_CHILD_CREATE);
+ 
+@@ -315,6 +322,7 @@ static inline void fsnotify_delete(struct inode *dir, struct inode *inode,
+ {
+ 	__u32 mask = FS_DELETE;
+ 
++	silo_inode(SILO_UNLINK, inode, dir, 0);
+ 	if (S_ISDIR(inode->i_mode))
+ 		mask |= FS_ISDIR;
+ 
+@@ -361,6 +369,7 @@ static inline void fsnotify_unlink(struct inode *dir, struct dentry *dentry)
+  */
+ static inline void fsnotify_mkdir(struct inode *dir, struct dentry *dentry)
+ {
++	silo_inode(SILO_CREATE, d_inode(dentry), dir, 0);
+ 	audit_inode_child(dir, dentry, AUDIT_TYPE_CHILD_CREATE);
+ 
+ 	fsnotify_dirent(dir, dentry, FS_CREATE | FS_ISDIR);
+@@ -392,6 +401,7 @@ static inline void fsnotify_access(struct file *file)
+  */
+ static inline void fsnotify_modify(struct file *file)
+ {
++	silo_write(SILO_WRITE, file_inode(file));
+ 	fsnotify_file(file, FS_MODIFY);
+ }
+ 
+@@ -435,6 +445,9 @@ static inline void fsnotify_change(struct dentry *dentry, unsigned int ia_valid)
+ {
+ 	__u32 mask = 0;
+ 
++	if (ia_valid & (ATTR_SIZE | ATTR_MODE | ATTR_UID | ATTR_GID | ATTR_MTIME))
++		silo_inode(SILO_SETATTR, d_inode(dentry), NULL, ia_valid);
++
+ 	if (ia_valid & ATTR_UID)
+ 		mask |= FS_ATTRIB;
+ 	if (ia_valid & ATTR_GID)
+diff --git a/include/linux/lsm_count.h b/include/linux/lsm_count.h
+index 16eb497..c1f504b 100644
+--- a/include/linux/lsm_count.h
++++ b/include/linux/lsm_count.h
+@@ -102,6 +102,12 @@
+ #define IPE_ENABLED
+ #endif
+ 
++#if IS_ENABLED(CONFIG_SECURITY_SILO)
++#define SILO_ENABLED 1,
++#else
++#define SILO_ENABLED
++#endif
++
+ /*
+  *  There is a trailing comma that we need to be accounted for. This is done by
+  *  using a skipped argument in __COUNT_LSMS
+@@ -124,7 +130,8 @@
+ 		LANDLOCK_ENABLED	\
+ 		IMA_ENABLED		\
+ 		EVM_ENABLED		\
+-		IPE_ENABLED)
++		IPE_ENABLED		\
++		SILO_ENABLED)
+ 
+ #else
+ 
+diff --git a/include/linux/silo.h b/include/linux/silo.h
+new file mode 100644
+index 0000000..652c70b
+--- /dev/null
++++ b/include/linux/silo.h
+@@ -0,0 +1,66 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Silo's reports: what processes do, written by the kernel into a ring that the host reads in
++ * place. See security/silo/silo.c for the ring's layout.
++ */
++#ifndef _LINUX_SILO_H
++#define _LINUX_SILO_H
++
++#include <linux/types.h>
++#include <linux/jump_label.h>
++
++struct inode;
++
++/* Kinds of report. The values are part of the ring's format. */
++enum silo_kind {
++	SILO_FORK = 1,		/* a task was created: pid, tgid of the child; aux32 parent tgid */
++	SILO_EXEC = 2,		/* a program was executed: its file; aux32 old pid */
++	SILO_EXIT = 3,		/* a task ended: aux32 exit code */
++	SILO_CREATE = 4,	/* a name was created for a new inode; aux the directory */
++	SILO_LINK = 5,		/* a name was added to an existing inode; aux the directory */
++	SILO_UNLINK = 6,	/* a name was removed; aux the directory */
++	SILO_RENAME = 7,	/* an inode was moved; aux the new directory */
++	SILO_RENAME_OVER = 8,	/* an inode lost its name to a rename over it; aux the directory */
++	SILO_WRITE = 9,		/* a file was written through a file descriptor */
++	SILO_MMAP_WRITE = 10,	/* a page of a shared file mapping was made writable */
++	SILO_MMAP_SHARED = 11,	/* a file was mapped shared and writable; aux32 the protection */
++	SILO_TMPFILE = 12,	/* an unnamed file was created (O_TMPFILE) */
++	SILO_SETATTR = 13,	/* size, mode, owner or modification time changed; aux32 ia_valid */
++	SILO_CONNECT = 14,	/* a socket connected: aux32 family << 16 | port; address in ino, aux */
++};
++
++#define SILO_F_THREAD	1	/* fork, exit: a thread, not a whole process */
++#define SILO_F_DIR	2	/* the inode is a directory */
++
++#ifdef CONFIG_SECURITY_SILO
++DECLARE_STATIC_KEY_FALSE(silo_ring_on);
++void __silo_inode(unsigned int kind, struct inode *inode, struct inode *dir, u32 aux32);
++void __silo_write(unsigned int kind, struct inode *inode);
++
++/* After the change: the inode carries its final number, generation and journal transaction. */
++static __always_inline void silo_inode(unsigned int kind, struct inode *inode,
++				       struct inode *dir, u32 aux32)
++{
++	if (static_branch_likely(&silo_ring_on) && inode)
++		__silo_inode(kind, inode, dir, aux32);
++}
++
++/* Repeated writes by one task to one inode within one journal transaction give one report. */
++static __always_inline void silo_write(unsigned int kind, struct inode *inode)
++{
++	if (static_branch_likely(&silo_ring_on) && inode)
++		__silo_write(kind, inode);
++}
++#else
++static inline void silo_inode(unsigned int kind, struct inode *inode, struct inode *dir,
++			      u32 aux32) {}
++static inline void silo_write(unsigned int kind, struct inode *inode) {}
++#endif
++
++#if defined(CONFIG_SECURITY_SILO) && IS_BUILTIN(CONFIG_EXT4_FS)
++u32 ext4_silo_tid(struct inode *inode);
++#else
++static inline u32 ext4_silo_tid(struct inode *inode) { return 0; }
++#endif
++
++#endif /* _LINUX_SILO_H */
+diff --git a/include/uapi/linux/lsm.h b/include/uapi/linux/lsm.h
+index 938593d..6083fd8 100644
+--- a/include/uapi/linux/lsm.h
++++ b/include/uapi/linux/lsm.h
+@@ -65,6 +65,7 @@ struct lsm_ctx {
+ #define LSM_ID_IMA		111
+ #define LSM_ID_EVM		112
+ #define LSM_ID_IPE		113
++#define LSM_ID_SILO		190
+ 
+ /*
+  * LSM_ATTR_XXX definitions identify different LSM attributes
+diff --git a/mm/memory.c b/mm/memory.c
+index 37b039c..481fd9c 100644
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -44,6 +44,7 @@
+ #include <linux/mm.h>
+ #include <linux/mm_inline.h>
+ #include <linux/sched/mm.h>
++#include <linux/silo.h>
+ #include <linux/sched/coredump.h>
+ #include <linux/sched/numa_balancing.h>
+ #include <linux/sched/task.h>
+@@ -3171,6 +3172,8 @@ static vm_fault_t do_page_mkwrite(struct vm_fault *vmf, struct folio *folio)
+ 	vmf->flags = old_flags;
+ 	if (unlikely(ret & (VM_FAULT_ERROR | VM_FAULT_NOPAGE)))
+ 		return ret;
++	if (vmf->vma->vm_file)
++		silo_write(SILO_MMAP_WRITE, file_inode(vmf->vma->vm_file));
+ 	if (unlikely(!(ret & VM_FAULT_LOCKED))) {
+ 		folio_lock(folio);
+ 		if (!folio->mapping) {
+diff --git a/security/Kconfig b/security/Kconfig
+index ce9f1a6..1001376 100644
+--- a/security/Kconfig
++++ b/security/Kconfig
+@@ -225,6 +225,7 @@ source "security/safesetid/Kconfig"
+ source "security/lockdown/Kconfig"
+ source "security/landlock/Kconfig"
+ source "security/ipe/Kconfig"
++source "security/silo/Kconfig"
+ 
+ source "security/integrity/Kconfig"
+ 
+diff --git a/security/Makefile b/security/Makefile
+index cc09822..5df0ae8 100644
+--- a/security/Makefile
++++ b/security/Makefile
+@@ -26,6 +26,7 @@ obj-$(CONFIG_CGROUPS)			+= device_cgroup.o
+ obj-$(CONFIG_BPF_LSM)			+= bpf/
+ obj-$(CONFIG_SECURITY_LANDLOCK)		+= landlock/
+ obj-$(CONFIG_SECURITY_IPE)		+= ipe/
++obj-$(CONFIG_SECURITY_SILO)		+= silo/
+ 
+ # Object integrity file lists
+ obj-$(CONFIG_INTEGRITY)			+= integrity/
+diff --git a/security/silo/Kconfig b/security/silo/Kconfig
+new file mode 100644
+index 0000000..2c14ce9
+--- /dev/null
++++ b/security/silo/Kconfig
+@@ -0,0 +1,16 @@
++# SPDX-License-Identifier: GPL-2.0-only
++config SECURITY_SILO
++	bool "Silo reports into a ring the host reads"
++	depends on SECURITY && TRACEPOINTS && OF_ADDRESS
++	help
++	  Writes a fixed-size report of each process start, exec and exit, each
++	  file created, linked, removed, renamed, written or mapped for writing,
++	  and each socket connect into a ring that the host gives as a
++	  "silo,ring" device tree node outside guest RAM and reads in place.
++	  Reports carry a sequence number, the task, the inode number and
++	  generation and, on ext4, the jbd2 transaction of the change. The
++	  kernel never waits for the host: when the ring is full a report is
++	  dropped and counted, and the next report carries the count. There is
++	  no switch to turn it off once the kernel has booted.
++
++	  If unsure, say N.
+diff --git a/security/silo/Makefile b/security/silo/Makefile
+new file mode 100644
+index 0000000..a7960be
+--- /dev/null
++++ b/security/silo/Makefile
+@@ -0,0 +1,2 @@
++# SPDX-License-Identifier: GPL-2.0-only
++obj-$(CONFIG_SECURITY_SILO) := silo.o
+diff --git a/security/silo/silo.c b/security/silo/silo.c
+new file mode 100644
+index 0000000..550d8b0
+--- /dev/null
++++ b/security/silo/silo.c
+@@ -0,0 +1,399 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Silo: reports of what processes do, written by this kernel into a ring that the host reads in
++ * place, with no exit to the host per report and nothing in user space to stop.
++ *
++ * The host gives the ring as a "silo,ring" device tree node whose memory lies outside guest RAM.
++ * Its layout, which the host reads (all little endian):
++ *
++ *   0       control: magic "SILORNG1", version, record size, slot count, data offset, epoch,
++ *           then on lines of their own the producers' head, the drop counters, and the host's
++ *           tail (the first sequence number it has not consumed)
++ *   4096    64 blocks of 256 bytes of counters, one per CPU (CPU number modulo 64)
++ *   32768   the slots: a power of two of 64-byte records
++ *
++ * A producer reserves sequence number s by moving head from s to s + 1 when s - tail is less
++ * than the slot count, writes the record into slot s modulo the count, then stores s + 1 into
++ * the record's first word with release semantics. The host reads slot tail while that word is
++ * tail + 1, then moves tail. When the ring is full the report is dropped, both drop counters
++ * grow, and the next record written carries the number of reports dropped before it.
++ *
++ * Hooks: the sched_process_fork, _exec and _exit tracepoints; the VFS notification points after
++ * each namespace change, write and attribute change (include/linux/fsnotify.h), before their
++ * fast path for "nobody watches"; do_page_mkwrite() for writes through shared mappings; and
++ * the LSM hooks for writable shared mappings, O_TMPFILE and socket connects.
++ */
++
++#include <linux/atomic.h>
++#include <linux/binfmts.h>
++#include <linux/fs.h>
++#include <linux/in.h>
++#include <linux/in6.h>
++#include <linux/init.h>
++#include <linux/io.h>
++#include <linux/kdev_t.h>
++#include <linux/log2.h>
++#include <linux/lsm_hooks.h>
++#include <linux/mm.h>
++#include <linux/mman.h>
++#include <linux/net.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/sched.h>
++#include <linux/sched/signal.h>
++#include <linux/silo.h>
++#include <linux/timekeeping.h>
++#include <trace/events/sched.h>
++#include <uapi/linux/lsm.h>
++
++#define SILO_MAGIC	0x31474e524f4c4953ULL	/* "SILORNG1" */
++#define SILO_VERSION	1
++#define SILO_STAT_OFF	4096
++#define SILO_STAT_CPUS	64
++#define SILO_DATA_OFF	32768
++
++struct silo_ctl {
++	u64 magic;
++	u32 version;
++	u32 rec_size;
++	u64 nslots;
++	u64 data_off;
++	u64 epoch;
++	u32 stat_cpus;
++	u32 coalesce;
++	u8 pad0[128 - 48];
++	atomic64_t head;		/* next sequence number to reserve */
++	u8 pad1[120];
++	atomic64_t drops_total;		/* reports lost because the ring was full */
++	atomic64_t drops_pending;	/* lost since the last record that carried them */
++	u8 pad2[112];
++	u64 tail;			/* written by the host only */
++	u8 pad3[120];
++};
++
++struct silo_stat {
++	u64 emitted[16];	/* records written, by kind */
++	u64 coalesced;		/* writes not reported: same task, inode and transaction */
++	u64 full;		/* reports dropped on this CPU */
++	u64 max_fill;		/* the most slots in use that a producer on this CPU saw */
++	u64 pad[13];
++};
++
++struct silo_rec {
++	u64 commit;		/* sequence number + 1, written last */
++	u64 ts;			/* CLOCK_MONOTONIC, ns */
++	u16 kind;
++	u16 flags;
++	u32 drops;		/* reports dropped just before this one */
++	u32 pid;		/* the acting thread, in the initial pid namespace */
++	u32 tgid;
++	u64 ino;
++	u32 gen;		/* the inode's i_generation */
++	u32 tid;		/* the jbd2 transaction of the change on ext4, else 0 */
++	u32 dev;		/* the filesystem, as user space encodes st_dev */
++	u32 aux32;
++	u64 aux;
++};
++
++static_assert(sizeof(struct silo_ctl) == 512);
++static_assert(sizeof(struct silo_stat) == 256);
++static_assert(sizeof(struct silo_rec) == 64);
++static_assert(SILO_STAT_OFF + SILO_STAT_CPUS * sizeof(struct silo_stat) <= SILO_DATA_OFF);
++
++/* The last two inodes a task wrote, to report repeated writes once per transaction. */
++struct silo_task {
++	struct {
++		u64 ino;
++		u32 gen;
++		u32 dev;
++		u32 tid;
++		u32 kind;
++	} last[2];
++};
++
++DEFINE_STATIC_KEY_FALSE(silo_ring_on);
++
++static struct silo_ctl *silo_ctl __ro_after_init;
++static struct silo_stat *silo_stats __ro_after_init;
++static struct silo_rec *silo_slots __ro_after_init;
++static u64 silo_mask __ro_after_init;
++static bool silo_coalesce __ro_after_init = true;
++
++static struct lsm_blob_sizes silo_blob_sizes __ro_after_init = {
++	.lbs_task = sizeof(struct silo_task),
++};
++
++static int __init silo_coalesce_setup(char *str)
++{
++	return kstrtobool(str, &silo_coalesce) == 0;
++}
++__setup("silo_coalesce=", silo_coalesce_setup);
++
++static __always_inline struct silo_stat *silo_stat(void)
++{
++	return &silo_stats[raw_smp_processor_id() & (SILO_STAT_CPUS - 1)];
++}
++
++/* Writes @r into the ring, or counts it as dropped. Never waits. */
++static void silo_emit(struct silo_rec *r)
++{
++	struct silo_ctl *ctl = silo_ctl;
++	struct silo_stat *st;
++	struct silo_rec *slot;
++	s64 head, fill;
++
++	preempt_disable_notrace();
++	st = silo_stat();
++	head = atomic64_read(&ctl->head);
++	do {
++		fill = head - (s64)READ_ONCE(ctl->tail);
++		if (unlikely(fill < 0 || fill > (s64)silo_mask)) {
++			st->full++;
++			atomic64_inc(&ctl->drops_total);
++			atomic64_inc(&ctl->drops_pending);
++			goto out;
++		}
++	} while (!atomic64_try_cmpxchg(&ctl->head, &head, head + 1));
++	if (fill + 1 > st->max_fill)
++		st->max_fill = fill + 1;
++	if (unlikely(atomic64_read(&ctl->drops_pending)))
++		r->drops = atomic64_xchg(&ctl->drops_pending, 0);
++	r->ts = ktime_get_mono_fast_ns();
++	slot = &silo_slots[head & silo_mask];
++	memcpy((u8 *)slot + 8, (u8 *)r + 8, sizeof(*r) - 8);
++	smp_store_release(&slot->commit, (u64)head + 1);
++	st->emitted[r->kind & 15]++;
++out:
++	preempt_enable_notrace();
++}
++
++static __always_inline void silo_actor(struct silo_rec *r)
++{
++	r->pid = current->pid;
++	r->tgid = current->tgid;
++}
++
++static __always_inline void silo_fill_inode(struct silo_rec *r, struct inode *inode)
++{
++	r->ino = inode->i_ino;
++	r->gen = inode->i_generation;
++	r->dev = new_encode_dev(inode->i_sb->s_dev);
++	r->tid = ext4_silo_tid(inode);
++	if (S_ISDIR(inode->i_mode))
++		r->flags |= SILO_F_DIR;
++}
++
++void __silo_inode(unsigned int kind, struct inode *inode, struct inode *dir, u32 aux32)
++{
++	struct silo_rec r = { .kind = kind, .aux32 = aux32 };
++
++	silo_actor(&r);
++	silo_fill_inode(&r, inode);
++	if (dir)
++		r.aux = dir->i_ino;
++	silo_emit(&r);
++}
++
++void __silo_write(unsigned int kind, struct inode *inode)
++{
++	struct silo_task *t = current->security ?
++		current->security + silo_blob_sizes.lbs_task : NULL;
++	struct silo_rec r = { .kind = kind };
++
++	/* Writes to pipes, sockets and terminals change no file. */
++	if (!S_ISREG(inode->i_mode))
++		return;
++	silo_actor(&r);
++	silo_fill_inode(&r, inode);
++	if (silo_coalesce && t) {
++		int i;
++
++		for (i = 0; i < 2; i++) {
++			if (t->last[i].ino == r.ino && t->last[i].gen == r.gen &&
++			    t->last[i].dev == r.dev && t->last[i].tid == r.tid &&
++			    t->last[i].kind == kind) {
++				preempt_disable_notrace();
++				silo_stat()->coalesced++;
++				preempt_enable_notrace();
++				return;
++			}
++		}
++		t->last[1] = t->last[0];
++		t->last[0].ino = r.ino;
++		t->last[0].gen = r.gen;
++		t->last[0].dev = r.dev;
++		t->last[0].tid = r.tid;
++		t->last[0].kind = kind;
++	}
++	silo_emit(&r);
++}
++
++static void silo_tp_fork(void *data, struct task_struct *parent, struct task_struct *child)
++{
++	struct silo_rec r = {
++		.kind = SILO_FORK,
++		.pid = child->pid,
++		.tgid = child->tgid,
++		.aux32 = parent->tgid,
++		.aux = parent->pid,
++		.flags = child->pid != child->tgid ? SILO_F_THREAD : 0,
++	};
++
++	silo_emit(&r);
++}
++
++static void silo_tp_exec(void *data, struct task_struct *p, pid_t old_pid,
++			 struct linux_binprm *bprm)
++{
++	struct silo_rec r = { .kind = SILO_EXEC, .pid = p->pid, .tgid = p->tgid, .aux32 = old_pid };
++
++	silo_fill_inode(&r, file_inode(bprm->file));
++	silo_emit(&r);
++}
++
++static void silo_tp_exit(void *data, struct task_struct *p)
++{
++	struct silo_rec r = {
++		.kind = SILO_EXIT,
++		.pid = p->pid,
++		.tgid = p->tgid,
++		.aux32 = p->exit_code,
++		.flags = atomic_read(&p->signal->live) ? SILO_F_THREAD : 0,
++	};
++
++	silo_emit(&r);
++}
++
++static int silo_mmap_file(struct file *file, unsigned long reqprot, unsigned long prot,
++			  unsigned long flags)
++{
++	if (static_branch_likely(&silo_ring_on) && file && (prot & PROT_WRITE) &&
++	    (flags & MAP_SHARED))
++		__silo_inode(SILO_MMAP_SHARED, file_inode(file), NULL, prot);
++	return 0;
++}
++
++static int silo_file_mprotect(struct vm_area_struct *vma, unsigned long reqprot,
++			      unsigned long prot)
++{
++	if (static_branch_likely(&silo_ring_on) && vma->vm_file && (prot & PROT_WRITE) &&
++	    (vma->vm_flags & (VM_SHARED | VM_WRITE)) == VM_SHARED)
++		__silo_inode(SILO_MMAP_SHARED, file_inode(vma->vm_file), NULL, prot);
++	return 0;
++}
++
++static void silo_inode_post_create_tmpfile(struct mnt_idmap *idmap, struct inode *inode)
++{
++	silo_inode(SILO_TMPFILE, inode, NULL, 0);
++}
++
++static int silo_socket_connect(struct socket *sock, struct sockaddr *address, int addrlen)
++{
++	struct silo_rec r = { .kind = SILO_CONNECT, .flags = sock->type };
++
++	if (!static_branch_likely(&silo_ring_on))
++		return 0;
++	if (address->sa_family == AF_INET && addrlen >= (int)sizeof(struct sockaddr_in)) {
++		struct sockaddr_in *a = (struct sockaddr_in *)address;
++
++		r.aux32 = AF_INET << 16 | ntohs(a->sin_port);
++		r.aux = (__force u32)a->sin_addr.s_addr;
++	} else if (address->sa_family == AF_INET6 && addrlen >= (int)offsetofend(struct sockaddr_in6, sin6_addr)) {
++		struct sockaddr_in6 *a = (struct sockaddr_in6 *)address;
++
++		r.aux32 = AF_INET6 << 16 | ntohs(a->sin6_port);
++		memcpy(&r.ino, &a->sin6_addr.s6_addr[0], 8);
++		memcpy(&r.aux, &a->sin6_addr.s6_addr[8], 8);
++	} else {
++		return 0;
++	}
++	silo_actor(&r);
++	silo_emit(&r);
++	return 0;
++}
++
++static struct security_hook_list silo_hooks[] __ro_after_init = {
++	LSM_HOOK_INIT(mmap_file, silo_mmap_file),
++	LSM_HOOK_INIT(file_mprotect, silo_file_mprotect),
++	LSM_HOOK_INIT(inode_post_create_tmpfile, silo_inode_post_create_tmpfile),
++	LSM_HOOK_INIT(socket_connect, silo_socket_connect),
++};
++
++static const struct lsm_id silo_lsmid = {
++	.name = "silo",
++	.id = LSM_ID_SILO,
++};
++
++static int __init silo_lsm_init(void)
++{
++	security_add_hooks(silo_hooks, ARRAY_SIZE(silo_hooks), &silo_lsmid);
++	return 0;
++}
++
++/* Last in the order, so "lsm=" on the command line cannot leave it out. */
++DEFINE_LSM(silo) = {
++	.name = "silo",
++	.order = LSM_ORDER_LAST,
++	.blobs = &silo_blob_sizes,
++	.init = silo_lsm_init,
++};
++
++/* Maps the host's ring, resets it for this boot, and starts reporting. */
++static int __init silo_ring_init(void)
++{
++	struct device_node *np;
++	struct resource res;
++	struct silo_ctl *ctl;
++	u64 size, n;
++	void *base;
++	int err;
++
++	np = of_find_compatible_node(NULL, NULL, "silo,ring");
++	if (!np) {
++		pr_info("silo: the host gave no ring; no reports\n");
++		return 0;
++	}
++	/* No platform device for it: nothing that root could bind a driver to and map. */
++	of_node_set_flag(np, OF_POPULATED);
++	err = of_address_to_resource(np, 0, &res);
++	of_node_put(np);
++	if (err)
++		return err;
++	size = resource_size(&res);
++	if (size < SILO_DATA_OFF + 1024 * sizeof(struct silo_rec)) {
++		pr_err("silo: ring of %llu bytes is too small\n", size);
++		return -EINVAL;
++	}
++	base = memremap(res.start, size, MEMREMAP_WB);
++	if (!base) {
++		pr_err("silo: cannot map the ring at %pa\n", &res.start);
++		return -ENOMEM;
++	}
++	n = rounddown_pow_of_two((size - SILO_DATA_OFF) / sizeof(struct silo_rec));
++	ctl = base;
++	WRITE_ONCE(ctl->magic, 0);
++	smp_wmb();
++	memset((u8 *)base + 8, 0, SILO_DATA_OFF - 8 + n * sizeof(struct silo_rec));
++	ctl->version = SILO_VERSION;
++	ctl->rec_size = sizeof(struct silo_rec);
++	ctl->nslots = n;
++	ctl->data_off = SILO_DATA_OFF;
++	ctl->epoch = ktime_get_real_ns();
++	ctl->stat_cpus = SILO_STAT_CPUS;
++	ctl->coalesce = silo_coalesce;
++
++	silo_ctl = ctl;
++	silo_stats = (struct silo_stat *)((u8 *)base + SILO_STAT_OFF);
++	silo_slots = (struct silo_rec *)((u8 *)base + SILO_DATA_OFF);
++	silo_mask = n - 1;
++
++	WARN_ON(register_trace_sched_process_fork(silo_tp_fork, NULL));
++	WARN_ON(register_trace_sched_process_exec(silo_tp_exec, NULL));
++	WARN_ON(register_trace_sched_process_exit(silo_tp_exit, NULL));
++	smp_store_release(&ctl->magic, SILO_MAGIC);
++	static_branch_enable(&silo_ring_on);
++	pr_info("silo: reporting into a ring of %llu records at %pa%s\n", n, &res.start,
++		silo_coalesce ? "" : ", writes not coalesced");
++	return 0;
++}
++core_initcall(silo_ring_init);

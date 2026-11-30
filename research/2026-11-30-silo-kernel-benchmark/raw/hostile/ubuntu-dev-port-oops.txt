@@ -1,0 +1,14 @@
+# Ubuntu 26.04's own kernel (7.0.0-43-generic, no lockdown), root ran `dd if=/dev/port bs=1 count=1`
+# in guest-hostile.sh's first version. Excerpt of the computer's console, as libkrun logged it
+# (the full log was not kept). The shell running the test hung; the computer was stopped from the host.
+[   12.490390] CPU: 2 UID: 0 PID: 8409 Comm: dd Not tainted 7.0.0-43-generic #43-Ubuntu PREEMPT(lazy)
+[   12.490520] Hardware name: linux,dummy-virt (DT)
+[   12.490599] pstate: 81400005 (Nzcv daif +PAN -UAO -TCO +DIT -SSBS BTYPE=--)
+[   12.490691] pc : logic_inb+0xe8/0x140
+[   12.490754] lr : read_port+0xf4/0x1f8
+[   12.491940] Call trace:
+[   12.491990]  logic_inb+0xe8/0x140 (P)
+[   12.492059]  vfs_read+0xd0/0x380
+[   12.492107]  ksys_read+0x70/0x130
+[   12.492150]  __arm64_sys_read+0x24/0x50
+[   12.492632] ---[ end trace 0000000000000000 ]---

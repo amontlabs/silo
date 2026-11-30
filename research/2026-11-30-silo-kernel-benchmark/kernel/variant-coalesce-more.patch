@@ -1,0 +1,107 @@
+diff --git a/include/linux/fsnotify.h b/include/linux/fsnotify.h
+index 0f1429e..e71290a 100644
+--- a/include/linux/fsnotify.h
++++ b/include/linux/fsnotify.h
+@@ -446,7 +446,7 @@ static inline void fsnotify_change(struct dentry *dentry, unsigned int ia_valid)
+ 	__u32 mask = 0;
+ 
+ 	if (ia_valid & (ATTR_SIZE | ATTR_MODE | ATTR_UID | ATTR_GID | ATTR_MTIME))
+-		silo_inode(SILO_SETATTR, d_inode(dentry), NULL, ia_valid);
++		silo_setattr(d_inode(dentry), ia_valid);
+ 
+ 	if (ia_valid & ATTR_UID)
+ 		mask |= FS_ATTRIB;
+diff --git a/include/linux/silo.h b/include/linux/silo.h
+index 652c70b..c7f4d3b 100644
+--- a/include/linux/silo.h
++++ b/include/linux/silo.h
+@@ -35,7 +35,7 @@ enum silo_kind {
+ #ifdef CONFIG_SECURITY_SILO
+ DECLARE_STATIC_KEY_FALSE(silo_ring_on);
+ void __silo_inode(unsigned int kind, struct inode *inode, struct inode *dir, u32 aux32);
+-void __silo_write(unsigned int kind, struct inode *inode);
++void __silo_write(unsigned int kind, struct inode *inode, u32 aux32);
+ 
+ /* After the change: the inode carries its final number, generation and journal transaction. */
+ static __always_inline void silo_inode(unsigned int kind, struct inode *inode,
+@@ -49,12 +49,20 @@ static __always_inline void silo_inode(unsigned int kind, struct inode *inode,
+ static __always_inline void silo_write(unsigned int kind, struct inode *inode)
+ {
+ 	if (static_branch_likely(&silo_ring_on) && inode)
+-		__silo_write(kind, inode);
++		__silo_write(kind, inode, 0);
++}
++
++/* Attribute changes coalesce like writes: the first of a transaction carries its ia_valid. */
++static __always_inline void silo_setattr(struct inode *inode, u32 ia_valid)
++{
++	if (static_branch_likely(&silo_ring_on) && inode)
++		__silo_write(SILO_SETATTR, inode, ia_valid);
+ }
+ #else
+ static inline void silo_inode(unsigned int kind, struct inode *inode, struct inode *dir,
+ 			      u32 aux32) {}
+ static inline void silo_write(unsigned int kind, struct inode *inode) {}
++static inline void silo_setattr(struct inode *inode, u32 ia_valid) {}
+ #endif
+ 
+ #if defined(CONFIG_SECURITY_SILO) && IS_BUILTIN(CONFIG_EXT4_FS)
+diff --git a/security/silo/silo.c b/security/silo/silo.c
+index 550d8b0..fa3f17b 100644
+--- a/security/silo/silo.c
++++ b/security/silo/silo.c
+@@ -100,7 +100,8 @@ static_assert(sizeof(struct silo_stat) == 256);
+ static_assert(sizeof(struct silo_rec) == 64);
+ static_assert(SILO_STAT_OFF + SILO_STAT_CPUS * sizeof(struct silo_stat) <= SILO_DATA_OFF);
+ 
+-/* The last two inodes a task wrote, to report repeated writes once per transaction. */
++/* The last inodes a task wrote or changed, to report repeated changes once per transaction. */
++#define SILO_LAST 4
+ struct silo_task {
+ 	struct {
+ 		u64 ino;
+@@ -108,7 +109,7 @@ struct silo_task {
+ 		u32 dev;
+ 		u32 tid;
+ 		u32 kind;
+-	} last[2];
++	} last[SILO_LAST];
+ };
+ 
+ DEFINE_STATIC_KEY_FALSE(silo_ring_on);
+@@ -194,21 +195,21 @@ void __silo_inode(unsigned int kind, struct inode *inode, struct inode *dir, u32
+ 	silo_emit(&r);
+ }
+ 
+-void __silo_write(unsigned int kind, struct inode *inode)
++void __silo_write(unsigned int kind, struct inode *inode, u32 aux32)
+ {
+ 	struct silo_task *t = current->security ?
+ 		current->security + silo_blob_sizes.lbs_task : NULL;
+-	struct silo_rec r = { .kind = kind };
++	struct silo_rec r = { .kind = kind, .aux32 = aux32 };
+ 
+ 	/* Writes to pipes, sockets and terminals change no file. */
+-	if (!S_ISREG(inode->i_mode))
++	if (kind != SILO_SETATTR && !S_ISREG(inode->i_mode))
+ 		return;
+ 	silo_actor(&r);
+ 	silo_fill_inode(&r, inode);
+ 	if (silo_coalesce && t) {
+ 		int i;
+ 
+-		for (i = 0; i < 2; i++) {
++		for (i = 0; i < SILO_LAST; i++) {
+ 			if (t->last[i].ino == r.ino && t->last[i].gen == r.gen &&
+ 			    t->last[i].dev == r.dev && t->last[i].tid == r.tid &&
+ 			    t->last[i].kind == kind) {
+@@ -218,7 +219,8 @@ void __silo_write(unsigned int kind, struct inode *inode)
+ 				return;
+ 			}
+ 		}
+-		t->last[1] = t->last[0];
++		for (i = SILO_LAST - 1; i > 0; i--)
++			t->last[i] = t->last[i - 1];
+ 		t->last[0].ino = r.ino;
+ 		t->last[0].gen = r.gen;
+ 		t->last[0].dev = r.dev;

@@ -1,0 +1,3 @@
+io_uring run: {"pid": 7763, "ino": 262166, "dev": 64769, "size": 262144, "t0": 11073043439, "t1": 11074596897}
+system calls of a traced run with 2 writes (write, pwrite64, pwritev on fd 3; io_uring_enter):       2 io_uring_enter(4, 1, 0, 0, NULL, 8)     = 1;
+records of that process naming the file: [('create', 11626), ('write', 11626)]

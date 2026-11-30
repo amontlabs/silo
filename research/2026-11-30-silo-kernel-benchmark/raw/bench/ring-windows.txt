@@ -1,0 +1,15 @@
+Most records within any window, per workload run (max over runs; arm lsm)
+workload         1 ms     10 ms    100 ms   1000 ms   slots for a 100 ms drain (x2 margin)
+build             246      1302      2114      5377       4228 = 264 KiB
+checkout          427      2472      7695     34520      15390 = 962 KiB
+npmci             568      3035     26307     66693      52614 = 3288 KiB
+docker           1484      7882     31971     72258      63942 = 3996 KiB
+smallfiles       1739     16298    100270    150495     200540 = 12534 KiB
+
+Repeats left after coalescing: a write, page made writable or attribute change whose
+(kind, task, inode, generation, transaction, device) an earlier report of the run had (max over runs)
+  build      {}
+  checkout   {}
+  npmci      {'write': 6859}
+  docker     {'setattr': 37763, 'write': 42}
+  smallfiles {}

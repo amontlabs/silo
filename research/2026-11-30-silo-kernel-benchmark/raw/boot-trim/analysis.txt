@@ -1,0 +1,27 @@
+15 boots, rounds [1, 2, 3, 4, 5]; load average at start: median 7.9, 6.5 to 9.3
+
+arm            n     built med (min-max)    banner med (min-max)       ssh med (min-max)   running med (min-max)     off
+lsm@trim       5              19 (18-21)        2256 (2242-2330)        2792 (2771-2848)        2928 (2897-2988)   1.15s
+ubuntu@trim    5              29 (27-30)        4562 (4481-4664)        5002 (4921-5088)        5098 (5013-5180)   0.99s
+base@trim      5              19 (19-22)        2266 (2244-2298)        2789 (2777-2813)        2918 (2913-2941)   1.20s
+
+systemd-analyze, ms (median, min-max)
+  lsm@trim     kernel 208 (191-264)  userspace 2644 (2624-2667)
+  ubuntu@trim  kernel 188 (178-193)  initrd 1982 (1976-2109)  userspace 2391 (2384-2419)
+  base@trim    kernel 209 (186-216)  userspace 2637 (2617-2689)
+
+state, failed units, power-off by the GPIO key
+  lsm@trim     states {'running': 5}  failed none  exit status {'0': 5}  off 1.11-1.22 s
+  ubuntu@trim  states {'running': 5}  failed none  exit status {'0': 5}  off 0.98-1.00 s
+  base@trim    states {'running': 5}  failed none  exit status {'0': 5}  off 1.16-1.22 s
+
+paired by round: difference in ms, median over rounds [95% interval]
+  lsm@trim - ubuntu@trim  banner     -2306 [-2422, -2209]  n=5
+  lsm@trim - ubuntu@trim  ssh        -2192 [-2296, -2150]  n=5
+  lsm@trim - ubuntu@trim  running    -2151 [-2252, -2116]  n=5
+  base@trim - ubuntu@trim banner     -2300 [-2388, -2215]  n=5
+  base@trim - ubuntu@trim ssh        -2202 [-2289, -2145]  n=5
+  base@trim - ubuntu@trim running    -2170 [-2262, -2100]  n=5
+  lsm@trim - base@trim    banner       -21 [-34, +86]  n=5
+  lsm@trim - base@trim    ssh           -3 [-7, +59]  n=5
+  lsm@trim - base@trim    running       +6 [-16, +49]  n=5
