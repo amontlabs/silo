@@ -19,8 +19,10 @@ public final class SiloClientHandle: @unchecked Sendable {
     private let cond = NSCondition()
     private var state: State
     /// Events were applied by the library and not handed to the caller whole: the next
-    /// `follow` says `resync`, until a `snapshot` succeeds.
+    /// `follow` says `resync`, until a `snapshot` succeeds. `resyncGeneration` moves on at every
+    /// mark, so a snapshot clears only a mark made before it began.
     private var owesResync = false
+    private var resyncMarks: UInt64 = 0
     /// Where the last `follow` found the state, for a `resync` that does not reach the library.
     private var lastHistory = HistoryId(hi: 0, lo: 0)
     private var lastSeq: UInt64 = 0
@@ -91,14 +93,22 @@ public final class SiloClientHandle: @unchecked Sendable {
         cond.unlock()
     }
 
-    /// The library closed the handle as it stopped.
-    func markClosedByLibrary() {
+    /// Moves an open handle to `.closing` for `SiloLibrary.shutdown()`, which then closes it
+    /// in the library and calls `finishClose()`. False when another thread is closing it, or
+    /// it is closed.
+    func claimClose() -> Bool {
         cond.lock()
         defer { cond.unlock() }
-        if case .open = state {
-            state = .closed
-            cond.broadcast()
-        }
+        guard case .open = state else { return false }
+        state = .closing
+        return true
+    }
+
+    func finishClose() {
+        cond.lock()
+        defer { cond.unlock() }
+        state = .closed
+        cond.broadcast()
     }
 
     // -----------------------------------------------------------------------------------------
@@ -119,10 +129,27 @@ public final class SiloClientHandle: @unchecked Sendable {
         lastSeq = seq
     }
 
-    func setOwesResync(_ owes: Bool) {
+    /// The caller does not hold the library's state: the next `follow` says `resync`.
+    func markOwesResync() {
         cond.lock()
         defer { cond.unlock() }
-        owesResync = owes
+        owesResync = true
+        resyncMarks &+= 1
+    }
+
+    /// The marks made so far, read before a snapshot asks the library for the state.
+    func resyncGeneration() -> UInt64 {
+        cond.lock()
+        defer { cond.unlock() }
+        return resyncMarks
+    }
+
+    /// A snapshot begun at `generation` was handed out whole: the mark goes, unless another
+    /// was made since.
+    func clearResyncIfUnchanged(since generation: UInt64) {
+        cond.lock()
+        defer { cond.unlock() }
+        if resyncMarks == generation { owesResync = false }
     }
 }
 

@@ -13,6 +13,7 @@ final class Counter: @unchecked Sendable {
 }
 
 /// Runs `body` with `hook` called after every call into the library, then removes it.
+@discardableResult
 func withAfterCallHook<T>(_ hook: @escaping @Sendable () -> Void, _ body: () throws -> T) rethrows -> T {
     SiloLibrary.afterCallHook.withLock { $0 = hook }
     defer { SiloLibrary.afterCallHook.withLock { $0 = nil } }
@@ -183,7 +184,7 @@ extension FFI {
             ]
             let calls = Counter()
             for (kind, announced, json) in broken {
-                client.handle.setOwesResync(false)
+                client.handle.clearResyncIfUnchanged(since: client.handle.resyncGeneration())
                 #expect(throws: SiloError.self) {
                     try client.interpretFollow(kind: kind, history: history, seq: 6, announced: announced, eventsJSON: json)
                 }
@@ -196,8 +197,173 @@ extension FFI {
             }
             #expect(calls.value == 0)
             // A snapshot clears it; then the follow reaches the library again.
-            client.handle.setOwesResync(false)
+            client.handle.clearResyncIfUnchanged(since: client.handle.resyncGeneration())
             #expect(FFI.code { _ = try client.follow(timeoutMs: 0) } == .invalidHandle)
+            client.close()
+            FFI.stopClean()
+        }
+
+        /// A `close()` during a stop waits until the library closed the handle: once it returned,
+        /// the library holds no session for it.
+        @Test func aCloseDuringAStopWaitsForTheLibrarysClose() throws {
+            try FFI.startFresh()
+            let handle = SiloClientHandle.wrapping(raw: .max)
+            let reached = DispatchSemaphore(value: 0)
+            let release = DispatchSemaphore(value: 0)
+            let closes = Counter()
+            let stopDone = DispatchSemaphore(value: 0)
+            let closeDone = DispatchSemaphore(value: 0)
+            SiloLibrary.beforeCloseHook.withLock {
+                $0 = {
+                    closes.add()
+                    guard closes.value == 1 else { return }
+                    reached.signal()
+                    release.wait()
+                }
+            }
+            defer { SiloLibrary.beforeCloseHook.withLock { $0 = nil } }
+            Thread {
+                try? SiloLibrary.shutdown()
+                stopDone.signal()
+            }.start()
+            // The stop is about to close the handle in the library, and waits there.
+            reached.wait()
+            #expect(handle.isClosed)
+            Thread {
+                handle.close()
+                closeDone.signal()
+            }.start()
+            #expect(closeDone.wait(timeout: .now() + 0.3) == .timedOut, "close returned before the library closed the handle")
+            release.signal()
+            #expect(closeDone.wait(timeout: .now() + 5) == .success)
+            #expect(stopDone.wait(timeout: .now() + 5) == .success)
+            // One close in the library: the stop's.
+            #expect(closes.value == 1)
+            #expect(!SiloLibrary.isInitialized)
+            #expect(SiloLibrary.refusedFrees.load(ordering: .relaxed) == 0)
+        }
+
+        /// A `close()` already under way when a stop begins finishes it; the stop waits for it.
+        @Test func aStopWaitsForACloseUnderWay() throws {
+            try FFI.startFresh()
+            let handle = SiloClientHandle.wrapping(raw: .max)
+            let reached = DispatchSemaphore(value: 0)
+            let release = DispatchSemaphore(value: 0)
+            let closes = Counter()
+            let stopDone = DispatchSemaphore(value: 0)
+            let closeDone = DispatchSemaphore(value: 0)
+            SiloLibrary.beforeCloseHook.withLock {
+                $0 = {
+                    closes.add()
+                    guard closes.value == 1 else { return }
+                    reached.signal()
+                    release.wait()
+                }
+            }
+            defer { SiloLibrary.beforeCloseHook.withLock { $0 = nil } }
+            Thread {
+                handle.close()
+                closeDone.signal()
+            }.start()
+            reached.wait()
+            Thread {
+                try? SiloLibrary.shutdown()
+                stopDone.signal()
+            }.start()
+            #expect(stopDone.wait(timeout: .now() + 0.3) == .timedOut, "the stop did not wait for the close")
+            release.signal()
+            #expect(closeDone.wait(timeout: .now() + 5) == .success)
+            #expect(stopDone.wait(timeout: .now() + 5) == .success)
+            #expect(closes.value == 1)
+            #expect(SiloLibrary.refusedFrees.load(ordering: .relaxed) == 0)
+        }
+
+        /// The library counts a snapshot as handed out once it returned its bytes: one this
+        /// client could not read leaves a `resync` owed.
+        @Test func aSnapshotThatCannotBeReadLeavesAResyncOwed() throws {
+            try FFI.startFresh()
+            let client = LiveSiloClient(handle: .wrapping(raw: .max))
+            let history = HistoryId(hi: 3, lo: 4)
+            _ = try client.interpretFollow(kind: 0, history: history, seq: 9, announced: 0, eventsJSON: Data())
+            let before = client.handle.resyncGeneration()
+            #expect(throws: SiloError.self) { try client.finishSnapshot(Data("{".utf8), generationBefore: before) }
+            #expect(try client.follow(timeoutMs: -1) == FollowResult(kind: .resync, history: history, seq: 9))
+            // A snapshot read whole clears it.
+            let good = try fixture("snapshot_empty.json")
+            _ = try client.finishSnapshot(good, generationBefore: client.handle.resyncGeneration())
+            #expect(FFI.code { _ = try client.follow(timeoutMs: 0) } == .invalidHandle)
+            client.close()
+            FFI.stopClean()
+        }
+
+        /// A batch lost while a snapshot was under way is not cleared by that older snapshot.
+        @Test func aSnapshotClearsOnlyWhatWasOwedBeforeIt() throws {
+            try FFI.startFresh()
+            let client = LiveSiloClient(handle: .wrapping(raw: .max))
+            let good = try fixture("snapshot_empty.json")
+            let before = client.handle.resyncGeneration()
+            // A follow on another thread loses a batch while the snapshot is in the library.
+            #expect(throws: SiloError.self) {
+                try client.interpretFollow(kind: 1, history: HistoryId(hi: 5, lo: 6), seq: 2, announced: 3, eventsJSON: Data(#"{"v":1,"events":[]}"#.utf8))
+            }
+            _ = try client.finishSnapshot(good, generationBefore: before)
+            #expect(try client.follow(timeoutMs: -1).kind == .resync)
+            // The next snapshot, begun after the loss, clears it.
+            _ = try client.finishSnapshot(good, generationBefore: client.handle.resyncGeneration())
+            #expect(FFI.code { _ = try client.follow(timeoutMs: 0) } == .invalidHandle)
+            client.close()
+            FFI.stopClean()
+        }
+
+        /// Bytes written into a secret the moment its call let go of them are the caller's:
+        /// nothing wipes them after the call's own wipe.
+        @Test func aSecretRefilledAfterItsCallIsNotWiped() throws {
+            try FFI.startFresh()
+            let client = LiveSiloClient(handle: .wrapping(raw: .max))
+            let value = SecretBytes(copying: Array("first".utf8))
+            let reached = DispatchSemaphore(value: 0)
+            let release = DispatchSemaphore(value: 0)
+            let refilled = DispatchSemaphore(value: 0)
+            let calls = Counter()
+            withAfterCallHook({
+                calls.add()
+                guard calls.value == 1 else { return }
+                reached.signal()
+                release.wait()
+            }) {
+                let callDone = DispatchSemaphore(value: 0)
+                Thread {
+                    _ = try? client.secretsAdd(name: "s", allowedHosts: ["a.example"], value: value)
+                    callDone.signal()
+                }.start()
+                reached.wait()
+                // Waits on the secret's lock, which the call holds, then writes at once.
+                Thread {
+                    value.withMutableBytes { $0.copyBytes(from: Array("again".utf8)) }
+                    refilled.signal()
+                }.start()
+                release.signal()
+                #expect(callDone.wait(timeout: .now() + 5) == .success)
+                #expect(refilled.wait(timeout: .now() + 5) == .success)
+            }
+            #expect(!value.isWiped)
+            #expect(value.withUnsafeBytes { Array($0) } == Array("again".utf8))
+            client.close()
+            FFI.stopClean()
+        }
+
+        @Test func aSecretNeverFilledIsRefused() throws {
+            try FFI.startFresh()
+            let client = LiveSiloClient(handle: .wrapping(raw: .max))
+            let unfilled = SecretBytes(count: 16)
+            #expect(unfilled.isWiped)
+            let calls = Counter()
+            withAfterCallHook({ calls.add() }) {
+                #expect(throws: SiloError.failed(.invalidArgument, message: "secret was already wiped")) {
+                    try client.secretsAdd(name: "s", allowedHosts: ["a.example"], value: unfilled)
+                }
+            }
+            #expect(calls.value == 0)
             client.close()
             FFI.stopClean()
         }

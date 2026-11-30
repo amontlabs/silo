@@ -80,10 +80,24 @@ public final class LiveSiloClient: SiloClientProtocol {
         try SiloJSON.decode(EngineStatus.self, from: read { silo_engine_status($0, $1) })
     }
 
-    /// The whole state. A success clears a `resync` this client owes.
+    /// The whole state. Handed out whole, it clears a `resync` this client owed before it
+    /// began; one the library handed out and this client could not read leaves one owed, since
+    /// the library counts it as handed out.
     public func snapshot() throws(SiloError) -> SiloProjection {
-        let projection = try SiloJSON.decode(SiloProjection.self, from: read { silo_engine_snapshot($0, $1) })
-        handle.setOwesResync(false)
+        let generation = handle.resyncGeneration()
+        let data = try read { silo_engine_snapshot($0, $1) }
+        return try finishSnapshot(data, generationBefore: generation)
+    }
+
+    func finishSnapshot(_ data: Data, generationBefore: UInt64) throws(SiloError) -> SiloProjection {
+        let projection: SiloProjection
+        do {
+            projection = try SiloJSON.decode(SiloProjection.self, from: data)
+        } catch {
+            handle.markOwesResync()
+            throw error
+        }
+        handle.clearResyncIfUnchanged(since: generationBefore)
         return projection
     }
 
@@ -127,11 +141,11 @@ public final class LiveSiloClient: SiloClientProtocol {
                 }
                 return FollowResult(kind: .events, history: history, seq: seq, events: events)
             } catch {
-                handle.setOwesResync(true)
+                handle.markOwesResync()
                 throw error
             }
         default:
-            handle.setOwesResync(true)
+            handle.markOwesResync()
             throw .decodingFailed("SiloFollow: kind \(kind)")
         }
     }
@@ -201,10 +215,16 @@ public final class LiveSiloClient: SiloClientProtocol {
     // -----------------------------------------------------------------------------------------
 
     public func secretsAdd(name: String, allowedHosts: [String], value: SecretBytes) throws(SiloError) -> SiloAcceptedResult {
-        // The library wipes the bytes it was handed; this wipes them again on every way out,
-        // including the ones that never reach the library.
-        defer { value.wipe() }
-        let raw = try handle.openRaw()
+        // The bytes are wiped on every way out: here when the handle is closed, else inside
+        // `consumeAndWipe`, under its lock, whatever the call does. Nothing wipes them after
+        // that lock is let go, when they may already hold another secret.
+        let raw: UInt64
+        do {
+            raw = try handle.openRaw()
+        } catch {
+            value.wipe()
+            throw error
+        }
         return try value.consumeAndWipe { (bytes) throws(SiloError) -> SiloAcceptedResult in
             try mutate(raw: raw) { h, out in
                 withSiloStr(name) { nameStr in

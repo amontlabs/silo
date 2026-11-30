@@ -125,6 +125,33 @@ func onSmallStack<T: Sendable>(_ body: @escaping @Sendable () -> T) -> T? {
         #expect((try? RecordLine.decode(line: text)) != nil)
     }
 
+    /// `JSONDecoder` reads bytes with 0s in them as UTF-16, whose brackets the depth check
+    /// would not see: such bytes are refused before they are parsed.
+    @Test func utf16IsRefusedBeforeItIsParsed() throws {
+        let deep = String(repeating: "[", count: 300) + "1" + String(repeating: "]", count: 300)
+        let text = #"{"a":"\#u{4122}","b":"# + deep + "}"
+        let utf16 = try #require(text.data(using: .utf16LittleEndian))
+        #expect(utf16.first == UInt8(ascii: "{") && utf16.contains(0x22) && utf16.contains(0))
+        let error = onSmallStack { () -> SiloError? in
+            do {
+                _ = try RecordLine.decodeLines(utf16)
+                return nil
+            } catch let error as SiloError {
+                return error
+            } catch {
+                return nil
+            }
+        }
+        #expect(error == Optional(Optional(SiloError.decodingFailed("JSON is not UTF-8"))))
+        let direct = onSmallStack { () -> Bool in
+            (try? SiloJSON.decode(EngineStatus.self, from: utf16)) == nil
+        }
+        #expect(direct == true)
+        for bytes in [Data([0xef, 0xbb, 0xbf]) + Data(#"{"v":1}"#.utf8), Data([0xff, 0xfe, 0x7b, 0x00])] {
+            #expect(throws: SiloError.decodingFailed("JSON is not UTF-8")) { try SiloJSON.decode(EngineStatus.self, from: bytes) }
+        }
+    }
+
     @Test func aFailureNeverRepeatsWhatItRead() {
         let secretish = "sk-live-0123456789"
         let texts = [

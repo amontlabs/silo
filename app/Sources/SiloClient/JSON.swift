@@ -95,7 +95,12 @@ enum SiloJSON {
     static let maxDepth = 64
 
     /// Refuses JSON nested deeper than `maxDepth`, in one pass that keeps no stack of its own.
+    /// It reads UTF-8 only: a 0 byte anywhere, or a first byte that is not ASCII, is refused,
+    /// since `JSONDecoder` would read such bytes as UTF-16 or UTF-32, whose quotes and brackets
+    /// this pass does not see.
     static func checkDepth(_ data: Data) throws(SiloError) {
+        if let first = data.first, first >= 0x80 { throw .decodingFailed("JSON is not UTF-8") }
+        if data.contains(0) { throw .decodingFailed("JSON is not UTF-8") }
         var depth = 0
         var inString = false
         var escaped = false

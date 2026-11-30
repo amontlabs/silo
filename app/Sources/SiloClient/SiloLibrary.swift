@@ -83,18 +83,29 @@ public enum SiloLibrary {
         guard g.state == .initialized else { throw .failed(.notInitialized, message: "not_initialized") }
         g.state = .shuttingDown
         while true {
-            if !g.handles.isEmpty {
-                let open = Array(g.handles.values)
-                g.handles.removeAll()
-                g.cond.unlock()
-                for entry in open {
-                    entry.handle.handle?.markClosedByLibrary()
-                    closeInLibrary(entry.raw)
+            // A handle still open is closed by this stop, as its own `close()` would: through
+            // `.closing`, so a `close()` on another thread waits until the library closed it.
+            // A handle another thread is closing, or one going away, is left to that thread,
+            // which removes its entry and wakes this one.
+            var claimed: (id: ObjectIdentifier, raw: UInt64, handle: SiloClientHandle)?
+            for (id, entry) in g.handles {
+                if let handle = entry.handle.handle, handle.claimClose() {
+                    claimed = (id, entry.raw, handle)
+                    break
                 }
+            }
+            if let c = claimed {
+                g.cond.unlock()
+                closeInLibrary(c.raw)
+                g.cond.lock()
+                g.handles.removeValue(forKey: c.id)
+                g.cond.broadcast()
+                g.cond.unlock()
+                c.handle.finishClose()
                 g.cond.lock()
                 continue
             }
-            if g.activeCalls > 0 {
+            if !g.handles.isEmpty || g.activeCalls > 0 {
                 g.cond.wait()
                 continue
             }
@@ -135,20 +146,28 @@ public enum SiloLibrary {
     }
 
     /// Records an open handle, so that `shutdown()` closes it. Called inside the active call
-    /// that opened it.
+    /// that opened it; a handle made while the library is stopped has nothing to close.
     static func register(_ handle: SiloClientHandle, raw: UInt64) {
         gate.cond.lock()
         defer { gate.cond.unlock() }
+        guard gate.state != .uninitialized else { return }
         gate.handles[ObjectIdentifier(handle)] = (raw, WeakHandle(handle: handle))
     }
 
-    /// Closes the handle `id` in the library, unless `shutdown()` already did or the library is
-    /// stopped, which closed it. A close counts as an active call even while the library stops,
-    /// so the library is never stopped under it.
+    /// Closes the handle `id` in the library, for the thread that moved it to `.closing`. Its
+    /// entry is removed only once the library closed it, so `shutdown()` waits for it. A close
+    /// counts as an active call even while the library stops, so the library is never stopped
+    /// under it. A handle the library never held, or one of a library since stopped, has
+    /// nothing to close.
     static func close(_ id: ObjectIdentifier) {
         let g = gate
         g.cond.lock()
-        guard let entry = g.handles.removeValue(forKey: id), g.state != .uninitialized else {
+        guard let entry = g.handles[id] else {
+            g.cond.unlock()
+            return
+        }
+        guard g.state != .uninitialized else {
+            g.handles.removeValue(forKey: id)
             g.cond.unlock()
             return
         }
@@ -156,12 +175,18 @@ public enum SiloLibrary {
         g.cond.unlock()
         closeInLibrary(entry.raw)
         g.cond.lock()
+        g.handles.removeValue(forKey: id)
         g.activeCalls -= 1
         g.cond.broadcast()
         g.cond.unlock()
     }
 
+    /// Called before every `silo_client_close`, for a test that holds a close there.
+    static let beforeCloseHook = Mutex<(@Sendable () -> Void)?>(nil)
+
     private static func closeInLibrary(_ raw: UInt64) {
+        let hook = beforeCloseHook.withLock { $0 }
+        hook?()
         let status = silo_client_close(raw)
         var message = status.message
         freeBuffer(&message)

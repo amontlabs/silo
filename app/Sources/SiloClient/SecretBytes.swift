@@ -12,9 +12,11 @@ public final class SecretBytes: @unchecked Sendable {
     // recursive, so `isWiped` and `count` can be read inside `withUnsafeBytes`.
     private let lock = NSRecursiveLock()
     private let storage: UnsafeMutableRawBufferPointer
-    private var wiped = false
+    /// True until bytes are written: zeros never filled in, or wiped, are never a secret.
+    private var wiped = true
 
-    /// `count` zero bytes, to fill with `withMutableBytes`.
+    /// `count` zero bytes, to fill with `withMutableBytes`. Until then they count as wiped, and
+    /// are refused if handed on.
     public init(count: Int) {
         storage = UnsafeMutableRawBufferPointer.allocate(byteCount: max(count, 0), alignment: 1)
         storage.initializeMemory(as: UInt8.self, repeating: 0)
@@ -24,6 +26,7 @@ public final class SecretBytes: @unchecked Sendable {
     public convenience init(copying bytes: some Collection<UInt8>) {
         self.init(count: bytes.count)
         _ = storage.initializeMemory(as: UInt8.self, from: bytes)
+        wiped = false
     }
 
     deinit {
@@ -34,7 +37,7 @@ public final class SecretBytes: @unchecked Sendable {
     /// The number of bytes, which stays the same after a wipe.
     public var count: Int { storage.count }
 
-    /// Whether `wipe()` ran since the bytes were last written.
+    /// Whether the bytes were wiped, or never written, since they were last written.
     public var isWiped: Bool {
         lock.withLock { wiped }
     }
