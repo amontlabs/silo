@@ -17,5 +17,13 @@
     "at": [
       "engine/test/record_version_test.zig"
     ]
+  },
+  {
+    "id": "lines-bypass-the-core",
+    "says": "Facts and reports do not pass through the core.",
+    "kind": "safety",
+    "check": [
+      "types"
+    ]
   }
 ]

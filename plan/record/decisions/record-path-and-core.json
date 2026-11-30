@@ -4,15 +4,8 @@
   "needs": [
     "engine-shape"
   ],
-  "sets": [
-    {
-      "in": "record/properties",
-      "id": "lines-bypass-the-core",
-      "says": "Facts and reports do not pass through the core.",
-      "kind": "safety",
-      "check": [
-        "types"
-      ]
-    }
-  ]
+  "adds": [
+    "lines-bypass-the-core"
+  ],
+  "verdict": "take"
 }
