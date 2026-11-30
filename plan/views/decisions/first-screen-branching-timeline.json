@@ -3,5 +3,6 @@
   "answer": "The first screen is Overview: a compact strip of live blocking asks above a shared view of all computers with two modes — Timeline (default: a branching timeline of all peer computers, their checkpoints, forks, pre-restore saves and activity, with past alerts marked directly on the timeline) and History (a chronological log of checkpoints, forks, restores and user-initiated changes across all computers, filterable by computer, with explicit revert and restore actions). When no blocking ask waits on you, the top strip disappears. It is not a dashboard. Clicking a computer opens it live; clicking a checkpoint or span opens that computer scoped to that receipt.",
   "replaces": [
     "first-screen"
-  ]
+  ],
+  "verdict": "take"
 }
