@@ -3,8 +3,7 @@
 The plan is the design of Silo, kept as small files: its vocabulary, what must always be true of
 it, the questions about it, and the features to build. The Workshop shows these files on the
 site. The owner says yes or no to each question and each feature in a conversation, where the
-agent writes the answer with `plan take` or `plan drop`, or on the Workshop, whose Take and Drop
-run the same code and make the same commit on `main`.
+agent writes the answer with `plan take` or `plan drop`.
 
 This page explains how the files work. To read the plan itself, use the tool: `plan` prints what
 is next, and `plan show <id>` prints one item with everything that applies to it.
@@ -118,8 +117,7 @@ verdict sets it. The word then has the meaning that decision gives it.
 | `take` | `plan take <id>` | Yes to exactly what the entry showed: its text, what it sets and what it removes. |
 | `drop` | `plan drop <id>` | No to what the entry showed. A no does not say what should be true instead. The entry stays in its file, and the tool skips it. |
 
-- A verdict is written only by these two commands, or by the Workshop's Take and Drop, which run
-  the same code and make the same commit, and only when the owner said so. The one exception is an
+- A verdict is written only by these two commands, and only when the owner said so. The one exception is an
   entry about how Silo is built: agents decide those, as `owners-part-on-engine` says, and write
   the verdict with `plan take <id> --by agents` or `plan drop <id> --by agents`. The entry then
   holds `"by": "agents"` beside its verdict, and the commit is named `Agents: take <id>` or
@@ -288,24 +286,23 @@ These keys hold ids of other items, or paths. The check refuses an id that does 
 
 ### States
 
-The tool gives each entry a state. The Workshop says how far an entry is in one set of words:
-not decided, decided, being built, built. For an entry whose verdict has `"by": "agents"` it
-says "decided by agents" where it says "decided", and "dropped by agents" where it says "dropped".
-`by` changes no state.
+The tool gives each entry a state internally. On the public Workshop, features show as Built,
+Building, their release target (such as v0.1), or Planned; guarantees show as Validated or Not yet;
+and decisions show as Decided or Open (`workshop-state-words`). `by` changes no state.
 
 | Kind | State | When | The Workshop says |
 |---|---|---|---|
-| Decision | `open` | No verdict, no `answer` and nothing under `sets`. | not decided |
-| | `answered` | No verdict, and an `answer` or something under `sets`. | not decided |
-| | `taken` | Taken, and not replaced. | decided |
-| | `replaced` | Taken, and `replaced_by` names the decision that replaced it. It is no longer in force. | replaced |
-| | `dropped` | The verdict. | dropped |
-| Feature | `undecided` | No verdict. | not decided |
-| | `taken` | Taken, not started, and something it needs is not done. | decided |
-| | `ready` | Taken, not started, and everything it needs is done. | decided |
-| | `building` | Taken, and `started` holds the date. | being built |
-| | `built` | `built` holds the date. | built |
-| | `dropped` | The verdict. | dropped |
+| Decision | `open` | No verdict, no `answer` and nothing under `sets`. | Open |
+| | `answered` | No verdict, and an `answer` or something under `sets`. | Open |
+| | `taken` | Taken, and not replaced. | Decided |
+| | `replaced` | Taken, and `replaced_by` names the decision that replaced it. It is no longer in force. | Replaced |
+| | `dropped` | The verdict. | Dropped |
+| Feature | `undecided` | No verdict. | Release target (v0.1) or Planned |
+| | `taken` | Taken, not started, and something it needs is not done. | Release target (v0.1) or Planned |
+| | `ready` | Taken, not started, and everything it needs is done. | Release target (v0.1) or Planned |
+| | `building` | Taken, and `started` holds the date. | Building |
+| | `built` | `built` holds the date. | Built |
+| | `dropped` | The verdict. | Dropped |
 
 ### The tool
 
