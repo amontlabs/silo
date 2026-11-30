@@ -14,5 +14,6 @@
   "suggest": {
     "verdict": "take",
     "why": "Every other limit and observation at the edge of a computer stands on owning the network boundary."
-  }
+  },
+  "verdict": "take"
 }
