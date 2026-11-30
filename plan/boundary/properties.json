@@ -38,5 +38,13 @@
     "check": [
       "hostile test"
     ]
+  },
+  {
+    "id": "secret-swap-keeps-the-request",
+    "says": "Swapping a secret into a request leaves every other byte of the request unchanged.",
+    "kind": "safety",
+    "check": [
+      "live check"
+    ]
   }
 ]
