@@ -1,4 +1,5 @@
 {
   "asks": "Which guest system does Silo build first?",
-  "answer": "Linux computers first, designed to the highest bar for speed, isolation and reliability. macOS computers come next, designed with the same care for the extra constraints of Apple's platform."
+  "answer": "Linux computers first, designed to the highest bar for speed, isolation and reliability. macOS computers come next, designed with the same care for the extra constraints of Apple's platform.",
+  "verdict": "take"
 }
