@@ -440,8 +440,11 @@ final class Harness {
         // A read on the reader finds the new history; it is not kept.
         #expect(await h.store.loadCheckpoints(computer: b) == false)
         #expect(h.store.checkpointsByComputer[b] == readBefore)
-        // The drop is asked for in the old history: the session refuses it.
+        // The drop is asked for in the old history: the session refuses it. Were it carried
+        // out, it would finish at once.
+        h.engine.autoFinish = true
         await h.store.perform(.drop(computer: b))
+        h.engine.autoFinish = false
         #expect(h.engine.currentState.computers.contains { $0.id == b }, "the new history's computer was dropped")
         h.engine.releaseFollow()
         try await h.converge("new history")
