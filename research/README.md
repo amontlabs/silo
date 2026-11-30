@@ -108,6 +108,7 @@ Read a report only when a note of the plan cites it. Three things to know before
 | [`2026-11-30-apfs-checkpoints-durability/`](2026-11-30-apfs-checkpoints-durability/) | | APFS checkpoints (`clonefile` vs write-hook `delta`), guest TRIM/discard, M4 Max WAL `F_FULLFSYNC` durability, and helper survival across engine kills (30 November 2026) |
 | [`2026-11-30-kido-reference/`](2026-11-30-kido-reference/) | | Reference notes from kido: KidoDarwin limits, VZ Linux live forks and ARM64 KVM post-fork checks (30 November 2026) |
 | [`2026-11-30-libkrun-mac-benchmark/`](2026-11-30-libkrun-mac-benchmark/) | | libkrun 2.0 on M4 Max: Zig C-FFI helper, idle memory return vs Apple Virtualization.framework, disk vs APFS, dirty cold forks (30 November 2026) |
+| [`2026-11-30-mac-app-ui-reference/`](2026-11-30-mac-app-ui-reference/) | | Interactive SwiftUI + AppKit UI reference study for the MVP Mac app on macOS 26 (30 November 2026) |
 | [`2026-11-30-network-stack-mac-benchmark/`](2026-11-30-network-stack-mac-benchmark/) | | Network stack showdown and hostile seal on M4 Max: patched gvproxy (unixgram/unixstream/handoff/MTU), dead-end vsock proxy, TIME_WAIT, restart recovery (30 November 2026) |
 | [`2026-11-30-silo-kernel-benchmark/`](2026-11-30-silo-kernel-benchmark/) | | Silo's locked-down Linux 6.12.119 arm64 kernel (no initrd) and built-in shared-memory report ring on M4 Max (30 November 2026) |
 | [`mac-test-kit/`](mac-test-kit/) | #359 | Silo's Mac test kit |
