@@ -29,12 +29,17 @@ let package = Package(
         // The store and the view models: everything the views read, and no view.
         .target(name: "SiloAppCore", dependencies: ["SiloClient"]),
         .executableTarget(name: "SiloApp", dependencies: ["SiloClient", "SiloAppCore"]),
+        // What test targets share: the gate that runs one suite at a time on `libsilo_client`.
+        .target(name: "SiloTestSupport", path: "Tests/SiloTestSupport"),
         .testTarget(
             name: "SiloClientTests",
-            dependencies: ["SiloClient"],
+            dependencies: ["SiloClient", "SiloTestSupport"],
             resources: [.copy("Fixtures")]
         ),
         .testTarget(name: "SiloAppTests", dependencies: ["SiloAppCore", "SiloClient"]),
+        // End to end: the store, the client and the library against real engine programs, which
+        // `Scripts/build-engine-lib.sh` and `zig build e2e-engine` build into `app/.zig-out`.
+        .testTarget(name: "SiloE2ETests", dependencies: ["SiloAppCore", "SiloClient", "SiloTestSupport"]),
     ],
     swiftLanguageModes: [.v6]
 )

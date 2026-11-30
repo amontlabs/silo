@@ -1,11 +1,13 @@
 import Foundation
+import SiloTestSupport
 import Testing
 
 @testable import SiloClient
 
-/// Every test that calls `libsilo_client`. The library is one per process, so these run one at a
-/// time; every other suite leaves it alone.
-@Suite(.serialized) struct FFI {
+/// Every test of this target that calls `libsilo_client`. The library is one per process, so
+/// these run one at a time, and never beside another target's suite that starts or stops it
+/// (`libraryGate`).
+@Suite(.serialized, .libraryGate) struct FFI {
     /// Starts the library from stopped.
     static func startFresh() throws {
         if SiloLibrary.isInitialized { try SiloLibrary.shutdown() }
