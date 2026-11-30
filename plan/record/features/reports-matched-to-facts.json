@@ -1,14 +1,17 @@
 {
   "name": "Reports matched to facts",
-  "what": "Silo compares a report with the facts about the same thing, and gives it the opinion \"matched\" when they agree, or \"mismatch\" when they disagree. A matched report is still unverified, and a report with nothing to compare it with is simply unverified.",
+  "what": "Silo compares a report with the facts about the same thing, and stores a built-in opinion beside the record—apart from the record itself—marking it \"matched\" when they agree or \"mismatch\" when they disagree. A matched report is still unverified, and a report with nothing to compare it with stays unverified. Extension-supplied classifiers and other opinions come after MVP (`opinions-beside-the-record`).",
   "needs": [
     "file-changes-in-the-record",
     "processes-in-the-record",
     "report-matched",
     "as-sure-as-least-sure",
     "matching-reports-to-facts",
-    "word-unverified",
-    "opinions-beside-the-record"
+    "word-unverified"
+  ],
+  "keeps": [
+    "opinion-stored-apart",
+    "never-shown-as-a-fact"
   ],
   "suggest": {
     "verdict": "take",

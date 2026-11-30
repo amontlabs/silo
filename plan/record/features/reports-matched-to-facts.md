@@ -21,5 +21,12 @@ the record.
 An agent's doubt, from drafting this feature on 21 November 2026.
 
 Matched and mismatch are opinions, so they are kept beside the record and say whose they are. This
-feature therefore comes after `opinions-beside-the-record`. Which classifier gives them is not
-said, and how a report is matched to a fact is open: `matching-reports-to-facts`.
+feature therefore originally came after `opinions-beside-the-record`. Which classifier gives them is
+not said, and how a report is matched to a fact is open: `matching-reports-to-facts`.
+
+An agent's part, 30 November 2026. On polarzero's direction, `matching-reports-to-facts` and this
+feature moved into `mvp` right after `processes-in-the-record` so MVP ties kernel reports to outside
+disk and network facts and flags mismatches directly. `opinions-beside-the-record` was removed from
+`needs` because it bundles post-MVP extension classifiers; MVP keeps a small built-in opinion slot
+apart from the record for `matched` and `mismatch`, keeping `opinion-stored-apart` and
+`never-shown-as-a-fact`.
