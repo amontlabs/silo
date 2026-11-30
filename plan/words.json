@@ -194,5 +194,9 @@
   {
     "word": "source",
     "means": "What saw a fact, or what told a report."
+  },
+  {
+    "word": "gap",
+    "means": "Facts or reports that were lost, or that a source could not see, recorded as missing."
   }
 ]
