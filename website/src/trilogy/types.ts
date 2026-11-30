@@ -121,5 +121,7 @@ export interface FilmModule {
   xfade: number;
   /** Timestamp shown as the live idle hero frame before playback starts. */
   previewTime: number;
+  /** True only when the preview frame has continuous ambient motion (avoids pointless idle rAF loops). */
+  idleAnimated: boolean;
   scenes: Record<string, SceneBuilder>;
 }

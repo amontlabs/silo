@@ -182,7 +182,7 @@ interface BuiltScene {
   meta: SceneMeta;
   layer: HTMLDivElement;
   camEl: HTMLDivElement;
-  update: SceneUpdate;
+  update: SceneUpdate | null;
   visible: boolean;
 }
 
@@ -215,6 +215,8 @@ export class TrilogyEngine {
 
   private film: FilmModule | null = null;
   private built: BuiltScene[] = [];
+  private prewarmHandle = 0;
+  private prewarmIsIdle = false;
   private currentCam = { x: 960, y: 540, z: 1 };
   private theme: ThemeMode = activeTheme();
   private palette: Record<ThemeColorToken, [number, number, number]>;
@@ -457,7 +459,47 @@ export class TrilogyEngine {
     return op;
   }
 
+  private cancelPrewarm() {
+    if (!this.prewarmHandle) return;
+    if (this.prewarmIsIdle && typeof cancelIdleCallback === 'function') {
+      cancelIdleCallback(this.prewarmHandle);
+    } else {
+      clearTimeout(this.prewarmHandle);
+    }
+    this.prewarmHandle = 0;
+    this.prewarmIsIdle = false;
+  }
+
+  private ensureBuilt(b: BuiltScene): SceneUpdate {
+    if (b.update) return b.update;
+    const builder = this.film?.scenes[b.meta.id];
+    b.update = builder ? builder(b.camEl, b.meta, this.api) : () => {};
+    return b.update;
+  }
+
+  private schedulePrewarm() {
+    if (this.exportMode || this.prewarmHandle) return;
+    const nextUnbuilt = this.built.find((b) => !b.update);
+    if (!nextUnbuilt) return;
+    const run = () => {
+      this.prewarmHandle = 0;
+      this.prewarmIsIdle = false;
+      const target = this.built.find((b) => !b.update);
+      if (!target || !this.film) return;
+      this.ensureBuilt(target);
+      this.schedulePrewarm();
+    };
+    if (typeof requestIdleCallback === 'function') {
+      this.prewarmIsIdle = true;
+      this.prewarmHandle = requestIdleCallback(run);
+    } else {
+      this.prewarmIsIdle = false;
+      this.prewarmHandle = window.setTimeout(run, 150);
+    }
+  }
+
   load(film: FilmModule, initialTime = film.previewTime) {
+    this.cancelPrewarm();
     this.film = film;
     this.theme = activeTheme();
     this.palette = this.readComputedPalette(this.theme);
@@ -481,12 +523,17 @@ export class TrilogyEngine {
       camEl.className = 'st-scene-cam';
       layer.appendChild(camEl);
       this.stageEl.appendChild(layer);
-      const builder = film.scenes[meta.id];
-      const update = builder ? builder(camEl, meta, this.api) : () => {};
-      return { meta, layer, camEl, update, visible: false };
+      return { meta, layer, camEl, update: null, visible: false };
     });
 
+    // Build only the initial active scene synchronously so film switching stays under 16ms;
+    // remaining scenes pre-warm one-by-one during idle time (or right before they enter).
     this.renderAt(initialTime);
+    this.schedulePrewarm();
+  }
+
+  destroy() {
+    this.cancelPrewarm();
   }
 
   setTheme(mode: ThemeMode) {
@@ -556,6 +603,7 @@ export class TrilogyEngine {
 
       const vis = alpha > 0.001 && t >= start - preIn - 0.05 && t <= end + postOut + 0.08;
       if (vis) {
+        const update = this.ensureBuilt(b);
         if (!b.visible) {
           b.layer.classList.add('is-active');
           b.visible = true;
@@ -575,7 +623,7 @@ export class TrilogyEngine {
         }
 
         this.currentCam = { x: 960, y: 540, z: 1 };
-        b.update(t - start, t, motionT - start);
+        update(t - start, t, motionT - start);
         if (this.exportMode && !this.reducedMotion) {
           const tx = (960 - this.currentCam.x) * this.currentCam.z;
           const cty = (540 - this.currentCam.y) * this.currentCam.z;

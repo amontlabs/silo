@@ -171,7 +171,14 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   const duration = () => activeModule.timeline.totalDuration;
 
   const syncScrubActive = () => {
-    stage.classList.toggle('is-scrub-active', scrubHovered || scrubFocused || scrubbing);
+    const active = scrubHovered || scrubFocused || scrubbing;
+    stage.classList.toggle('is-scrub-active', active);
+    if (active && scrubThumb) {
+      const total = duration();
+      const displayT = state === 'idle' ? 0 : Math.max(0, Math.min(total, visualTime));
+      const ratio = total > 0 ? displayT / total : 0;
+      scrubThumb.style.left = `${(ratio * 100).toFixed(3)}%`;
+    }
   };
 
   const setBuffering = (next: boolean) => {
@@ -360,7 +367,10 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     const ratio = total > 0 ? displayT / total : 0;
 
     if (scrubFill) scrubFill.style.transform = `scaleX(${ratio.toFixed(5)})`;
-    if (scrubThumb) scrubThumb.style.left = `${(ratio * 100).toFixed(3)}%`;
+    // Only touch layout property `left` on the thumb while it is actually visible (hovered/focused/scrubbing).
+    if (scrubThumb && (scrubHovered || scrubFocused || scrubbing)) {
+      scrubThumb.style.left = `${(ratio * 100).toFixed(3)}%`;
+    }
 
     const scene = engine.sceneAt(displayT);
     const chapter = scene?.title ?? '';
@@ -509,7 +519,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
 
   const syncAnchor = (t: number) => {
     visualTime = t;
-    clock.reset(t, performance.now());
+    clock.reset(t);
   };
 
   const stopLoop = () => {
@@ -533,7 +543,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     if (destroyed) return;
 
     if (state === 'idle') {
-      if (!reducedMotion && inView && !document.hidden) {
+      if (activeModule.idleAnimated && !reducedMotion && inView && !document.hidden) {
         const elapsed = (now - idleStartPerf) / 1000;
         engine.renderAt(activeModule.previewTime, activeModule.previewTime + elapsed);
         rafId = requestAnimationFrame(tick);
@@ -560,7 +570,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
       const audioT = Number.isFinite(audio.currentTime) ? audio.currentTime : visualTime;
       if (startingFromIdle && audio.readyState < 2 && audioT === 0) {
         // Hold preview frame gracefully while initial audio buffers
-        if (!reducedMotion) {
+        if (activeModule.idleAnimated && !reducedMotion) {
           const elapsed = (now - idleStartPerf) / 1000;
           engine.renderAt(activeModule.previewTime, activeModule.previewTime + elapsed);
         }
@@ -589,7 +599,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
 
   const ensureLoop = () => {
     if (destroyed || rafId) return;
-    if (state === 'playing' || (state === 'idle' && !reducedMotion && inView && !document.hidden)) {
+    if (state === 'playing' || (state === 'idle' && activeModule.idleAnimated && !reducedMotion && inView && !document.hidden)) {
       rafId = requestAnimationFrame(tick);
     }
   };
@@ -827,28 +837,23 @@ export function mountStage(root: HTMLElement = document.body): StageController |
 
   audio.addEventListener('playing', () => {
     if (fallbackClock) return;
+    const wasStarting = startingFromIdle;
     startingFromIdle = false;
     setBuffering(false);
     const t = Number.isFinite(audio.currentTime) ? audio.currentTime : visualTime;
-    syncAnchor(t);
+    if (wasStarting || Math.abs(t - visualTime) > 0.15) {
+      syncAnchor(t);
+    }
     if (state === 'playing') {
-      engine.renderAt(t);
-      updateChrome(t);
-      updateSubtitle(t);
+      engine.renderAt(visualTime);
+      updateChrome(visualTime);
+      updateSubtitle(visualTime);
     }
   });
 
   audio.addEventListener('canplay', () => {
     if (fallbackClock) return;
     setBuffering(false);
-    if (startingFromIdle && state === 'playing') {
-      startingFromIdle = false;
-      const t = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
-      syncAnchor(t);
-      engine.renderAt(t);
-      updateChrome(t);
-      updateSubtitle(t);
-    }
   });
 
   audio.addEventListener('waiting', () => {
@@ -1262,6 +1267,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
       destroyed = true;
       stopLoop();
       clearFsQuiet();
+      engine.destroy();
       if (seekFlushRaf) {
         cancelAnimationFrame(seekFlushRaf);
         seekFlushRaf = 0;

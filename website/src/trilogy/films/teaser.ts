@@ -196,6 +196,7 @@ export const teaserFilm: FilmModule = {
   blueprint: false,
   xfade: 0.68,
   previewTime: 26.8,
+  idleAnimated: false,
   scenes: {
     hook(root: HTMLElement, meta: SceneMeta, E: StageEngineApi) {
       const l0 = LS(meta, 0);
@@ -496,7 +497,7 @@ export const teaserFilm: FilmModule = {
                 <div style="width:68px;height:4px;border-radius:99px;background:var(--st-svg-chrome-dot);margin:0 auto;"></div>
               </div>
 
-              <svg id="c-cursor" width="30" height="30" viewBox="0 0 24 24" style="position:absolute;left:0;top:0;pointer-events:none;filter:var(--st-cursor-shadow);">
+              <svg id="c-cursor" width="30" height="30" viewBox="0 0 24 24" style="position:absolute;left:0;top:0;pointer-events:none;will-change:transform;filter:var(--st-cursor-shadow);">
                 <path d="M5 3l14 9-6.5 1.5L9 20z" fill="var(--st-cursor-fill)" stroke="var(--st-cursor-stroke)" stroke-width="1.5"/>
               </svg>
             </div>

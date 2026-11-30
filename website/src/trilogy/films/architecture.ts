@@ -184,6 +184,7 @@ export const architectureFilm: FilmModule = {
   blueprint: true,
   xfade: 0.72,
   previewTime: 61.2,
+  idleAnimated: false,
   scenes: {
     edge(root: HTMLElement, meta: SceneMeta, E: StageEngineApi) {
       const l1 = LS(meta, 1);

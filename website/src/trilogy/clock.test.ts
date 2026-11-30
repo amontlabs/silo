@@ -4,7 +4,8 @@ import { PlaybackClock } from './clock';
 describe('PlaybackClock', () => {
   it('stays completely smooth at 120Hz even when audio.currentTime quantizes to 200ms steps', () => {
     const clock = new PlaybackClock();
-    clock.reset(0, 0);
+    clock.reset(0);
+    clock.step(0, 1, 0, true);
 
     const frameMs = 1000 / 120;
     const deltas: number[] = [];
@@ -27,9 +28,10 @@ describe('PlaybackClock', () => {
 
   it('converges genuine hardware audio clock skew gently without jumping backwards', () => {
     const clock = new PlaybackClock();
-    clock.reset(0, 0);
+    clock.reset(0);
+    clock.step(0, 1, 0, true);
 
-    // Simulate audio hardware running 1.5% faster than performance.now()
+    // Simulate audio hardware running 1.5% faster than rAF wall time
     let prev = 0;
     for (let frame = 1; frame <= 300; frame++) {
       const now = frame * (1000 / 60);
@@ -40,16 +42,28 @@ describe('PlaybackClock', () => {
       prev = t;
     }
 
-    // After 5 seconds of 1.5% skew, visual time stays tightly synced within 50ms
     const trueAudioAt5s = 5 * 1.015;
     expect(Math.abs(clock.current() - trueAudioAt5s)).toBeLessThan(0.05);
   });
 
   it('re-anchors cleanly after a large discontinuity such as tab sleep', () => {
     const clock = new PlaybackClock();
-    clock.reset(10, 1000);
+    clock.reset(10);
+    clock.step(1000, 1, 10, true);
     clock.step(1016, 1, 10.016, true);
     const recovered = clock.step(1032, 1, 12.5, true);
     expect(recovered).toBeCloseTo(12.5, 3);
+  });
+
+  it('holds visual time instead of racing ahead when audio stalls past 320ms', () => {
+    const clock = new PlaybackClock();
+    clock.reset(2);
+    clock.step(0, 1, 2, true);
+    for (let ms = 16; ms <= 600; ms += 16) {
+      clock.step(ms, 1, 2, true);
+    }
+    // Stopped advancing around 2.32s instead of racing to 2.60s and snapping back
+    expect(clock.current()).toBeLessThan(2.35);
+    expect(clock.current()).toBeGreaterThan(2.28);
   });
 });
