@@ -15,6 +15,7 @@ let package = Package(
     platforms: [.macOS(.v15)],
     products: [
         .library(name: "SiloClient", targets: ["SiloClient"]),
+        .library(name: "SiloAppCore", targets: ["SiloAppCore"]),
         .executable(name: "SiloApp", targets: ["SiloApp"]),
     ],
     targets: [
@@ -25,12 +26,15 @@ let package = Package(
             dependencies: ["CSiloClient"],
             linkerSettings: [.unsafeFlags([engineArchive])]
         ),
-        .executableTarget(name: "SiloApp", dependencies: ["SiloClient"]),
+        // The store and the view models: everything the views read, and no view.
+        .target(name: "SiloAppCore", dependencies: ["SiloClient"]),
+        .executableTarget(name: "SiloApp", dependencies: ["SiloClient", "SiloAppCore"]),
         .testTarget(
             name: "SiloClientTests",
             dependencies: ["SiloClient"],
             resources: [.copy("Fixtures")]
         ),
+        .testTarget(name: "SiloAppTests", dependencies: ["SiloAppCore", "SiloClient"]),
     ],
     swiftLanguageModes: [.v6]
 )
