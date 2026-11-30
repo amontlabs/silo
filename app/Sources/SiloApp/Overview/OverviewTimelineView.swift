@@ -22,6 +22,7 @@ struct OverviewTimelineView: View {
     @State private var width: CGFloat = 0
     /// The width of the graph, measured, so the scene is placed for it.
     @State private var graphWidth: CGFloat = 0
+    @State private var heads = TimelineHeadMemory()
 
     @Environment(\.palette) private var palette
 
@@ -31,7 +32,8 @@ struct OverviewTimelineView: View {
         } else {
             let railWidth = width < TimelineLayout.wideFrom ? TimelineLayout.narrowRail : TimelineLayout.wideRail
             let scene = TimelineScene(
-                store: store, gaps: gaps, onlyFlagged: onlyFlagged, flags: flags, viewportWidth: graphWidth)
+                store: store, gaps: gaps, heads: heads, onlyFlagged: onlyFlagged, flags: flags,
+                viewportWidth: graphWidth)
             // The scene is built here and nowhere below: what the pointer, the pick and the
             // scrolling change lives below, so none of it builds the scene again.
             TimelineBody(
@@ -145,6 +147,20 @@ struct TimelineCompare: Equatable, Sendable {
 struct TimelineSpan: Equatable, Sendable {
     let computer: UInt64
     let span: ReceiptSpan
+}
+
+/// The checkpoint each computer was last seen at, among those read, for the moment between the
+/// state naming a new one and its checkpoints being read again. It holds for one history.
+@MainActor
+final class TimelineHeadMemory {
+    private var history: String?
+    var heads: [UInt64: UInt64] = [:]
+
+    func keep(history: String) {
+        guard history != self.history else { return }
+        self.history = history
+        heads = [:]
+    }
 }
 
 /// Where the graph is scrolled and what the pointer is on. Only the views that draw from it read
@@ -275,8 +291,12 @@ struct TimelineScene: Equatable, Sendable {
     private var laneIndex: [UInt64: Int] = [:]
 
     @MainActor
-    init(store: SiloStore, gaps: OverviewGapIndex, onlyFlagged: Bool, flags: OverviewFlags, viewportWidth: CGFloat) {
+    init(
+        store: SiloStore, gaps: OverviewGapIndex, heads: TimelineHeadMemory, onlyFlagged: Bool, flags: OverviewFlags,
+        viewportWidth: CGFloat
+    ) {
         guard let p = store.projection else { return }
+        heads.keep(history: p.history)
         let live = store.connectionState.isLive
         let byId = Dictionary(p.computers.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         let rows = store.peerTabOrder.compactMap { byId[$0] }
@@ -367,9 +387,14 @@ struct TimelineScene: Equatable, Sendable {
             if let last = row.lastCheckpoint, inLane[last] != nil {
                 start = last
                 head = last
+                heads.heads[row.id] = last
             } else if row.lastCheckpoint != nil, row.lastCheckpoint == row.parentCheckpoint {
                 // A fork at the checkpoint it was made from: its line is the fork's own start.
                 start = nil
+            } else if let remembered = heads.heads[row.id], inLane[remembered] != nil {
+                // A checkpoint named that the list read does not hold yet: the line stays where
+                // it was until the list catches up, so what a restore left stays raised.
+                start = remembered
             } else {
                 // No checkpoint named, or one the list read does not hold yet: the newest read
                 // stands for it until the list catches up, so the line does not jump meanwhile.
@@ -817,6 +842,7 @@ private struct TimelineBody: View {
             .onKeyPress(.escape) {
                 if typing {
                     cardStep = .actions
+                    focused = true
                 } else if compare != nil {
                     compare = nil
                 } else if selection != nil {
@@ -1162,6 +1188,11 @@ private struct TimelineGraph: View {
                 transitionMarks
                 card
             }
+            // A card scrolled out of view gives up its name field or confirmation, so the keys
+            // come back to the timeline.
+            .onChange(of: cardShows) { _, shows in
+                if !shows, cardStep != .actions { cardStep = .actions }
+            }
             .frame(width: scene.width, height: contentHeight, alignment: .topLeading)
         }
         .scrollPosition($position)
@@ -1190,10 +1221,19 @@ private struct TimelineGraph: View {
     /// The card of the picked checkpoint: under it, or over it near the bottom, kept inside
     /// what shows. It follows the checkpoint sideways, and hides while the checkpoint is
     /// scrolled out of view.
+    /// Whether the card of the picked checkpoint shows: its checkpoint is in view sideways, and
+    /// its row is within what shows of the timeline's height.
+    private var cardShows: Bool {
+        guard compare == nil, case .checkpoint(let key)? = selection, let node = scene.node(key) else { return false }
+        let left = viewport.x
+        let inHeight = viewport.height <= 0
+            || (node.point.y >= viewport.y - 20 && node.point.y <= viewport.y + viewport.height + 20)
+        return node.point.x >= left - 4 && node.point.x <= left + viewportWidth + 4 && inHeight
+    }
+
     @ViewBuilder private var card: some View {
         let left = viewport.x
-        if compare == nil, case .checkpoint(let key)? = selection, let node = scene.node(key),
-           node.point.x >= left - 4, node.point.x <= left + viewportWidth + 4 {
+        if cardShows, case .checkpoint(let key)? = selection, let node = scene.node(key) {
             let width = cardWidth
             let low = left + width / 2 + 8
             let high = left + viewportWidth - width / 2 - 8
@@ -1699,6 +1739,7 @@ private struct TimelineCheckpointCard: View {
                 Spacer(minLength: 4)
                 IconButton(symbol: "xmark", title: "Close", compact: true) {
                     selection = nil
+                    focused.wrappedValue = true
                 }
             }
             ViewThatFits(in: .horizontal) {
@@ -1785,6 +1826,7 @@ private struct TimelineCheckpointCard: View {
                 Spacer(minLength: 0)
                 ActionButton(title: "Cancel", role: .secondary, size: .compact) {
                     step = .actions
+                    focused.wrappedValue = true
                 }
                 .keyboardShortcut(.cancelAction)
                 ActionButton(title: "Fork", role: .primary, size: .compact, isBusy: busy) {
@@ -1825,6 +1867,7 @@ private struct TimelineCheckpointCard: View {
                 Spacer(minLength: 0)
                 ActionButton(title: "Cancel", role: .secondary, size: .compact) {
                     step = .actions
+                    focused.wrappedValue = true
                 }
                 .keyboardShortcut(.cancelAction)
                 ActionButton(title: "Restore", role: .primary, size: .compact, isBusy: busy) {
@@ -1859,6 +1902,7 @@ private struct TimelineCheckpointCard: View {
     private func finish(_ key: TimelineNodeKey, accepted: Bool) {
         guard accepted, selection == .checkpoint(key) else { return }
         selection = nil
+        focused.wrappedValue = true
     }
 }
 

@@ -176,8 +176,17 @@ private struct OverviewAsksStrip: View {
     let links: [LinkRow]
 
     /// The answer given to each link of the history shown. It holds until the link is gone from
-    /// the engine's state, or until the call failed.
-    @State private var answers: [UInt64: OverviewAskRow.Choice] = [:]
+    /// the engine's state, the call failed, the action it became is no longer pending, or the
+    /// state is read again.
+    @State private var answers: [UInt64: Answer] = [:]
+
+    private struct Answer: Equatable {
+        let choice: OverviewAskRow.Choice
+        /// The call has returned.
+        var returned = false
+        /// The store's pending action the call became, while it is pending.
+        var action: UInt64?
+    }
     @State private var collapsed = false
 
     @Environment(\.palette) private var palette
@@ -203,6 +212,16 @@ private struct OverviewAsksStrip: View {
             answers = answers.filter { present.contains($0.key) }
         }
         .onChange(of: store.projection?.history) { answers = [:] }
+        // An answer whose action was pending is over once the store resolves it, whatever its
+        // outcome: a link still there can be answered again.
+        .onChange(of: store.pendingActions.map(\.id)) { _, pending in
+            answers = answers.filter { $0.value.action.map(pending.contains) ?? true }
+        }
+        // The state was read again: an answer already returned with nothing pending holds no
+        // longer; the state read says whether the link is still there.
+        .onChange(of: store.epoch) {
+            answers = answers.filter { !$0.value.returned || $0.value.action != nil }
+        }
     }
 
     private var header: some View {
@@ -236,7 +255,7 @@ private struct OverviewAsksStrip: View {
     private var rows: some View {
         VStack(spacing: 0) {
             ForEach(links, id: \.id) { link in
-                OverviewAskRow(store: store, link: link, busy: answers[link.id]) { choice in
+                OverviewAskRow(store: store, link: link, busy: answers[link.id]?.choice) { choice in
                     answer(link.id, choice)
                 }
             }
@@ -248,7 +267,7 @@ private struct OverviewAsksStrip: View {
     /// state shows it. It frees the row at once when the call was not sent or failed.
     private func answer(_ link: UInt64, _ choice: OverviewAskRow.Choice) {
         guard answers[link] == nil else { return }
-        answers[link] = choice
+        answers[link] = Answer(choice: choice)
         let history = store.projection?.history
         let mark = OverviewNoticeMark(store)
         Task {
@@ -256,13 +275,15 @@ private struct OverviewAsksStrip: View {
             case .open: await store.perform(.approveLink(link: link))
             case .deny: await store.perform(.denyLink(link: link))
             }
-            guard store.projection?.history == history else { return }
-            let pending = id.map { id in store.pendingActions.contains { $0.id == id } } ?? false
-            if id == nil || (!pending && mark.failed(since: store)) {
+            // Cleared meanwhile, or of another history: nothing to keep.
+            guard store.projection?.history == history, answers[link] != nil else { return }
+            let pending = id.flatMap { id in store.pendingActions.contains { $0.id == id } ? id : nil }
+            let gone = !(store.projection?.links.contains { $0.id == link } ?? false)
+            if id == nil || gone || (pending == nil && mark.failed(since: store)) {
                 answers[link] = nil
-            }
-            if !(store.projection?.links.contains { $0.id == link } ?? false) {
-                answers[link] = nil
+            } else {
+                answers[link]?.returned = true
+                answers[link]?.action = pending
             }
         }
     }
