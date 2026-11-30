@@ -2,10 +2,11 @@
 
 ## The choice
 
-An agent's part, 28 November 2026. You want to use Silo every day on your Mac: create main, switch
-its network between open, limited and closed, enter a secret without pasting it into a chat, approve
-a browser sign-in, restore a checkpoint, fork main, inspect a receipt and copy or export it to give
-to an agent for analysis.
+An agent's part, 28 November 2026 (updated 30 November 2026). You want to use Silo every day on
+your Mac: create a computer, switch its network between open, limited and closed, enter a secret
+without pasting it into a chat, approve a browser sign-in, restore a checkpoint, fork a computer,
+review and revert recent actions in History, inspect a receipt and copy or export it to give to an
+agent for analysis.
 
 The options:
 
