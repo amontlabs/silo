@@ -166,6 +166,7 @@
   width: 1920px;
   height: 1080px;
   overflow: hidden;
+  contain: layout style paint;
   background: transparent;
   color: var(--st-ink);
   font-family: var(--sans);
@@ -233,6 +234,7 @@
 
 .st-scene-layer.is-active {
   visibility: visible;
+  will-change: transform, opacity;
 }
 
 .st-scene-cam {

@@ -9,7 +9,7 @@ export const OVERVIEW_TIMELINE: TimelineData = {
     {
       index: 0,
       id: 'flaw',
-      title: 'The flaw in auto-mode',
+      title: 'Auto-mode on your laptop',
       start: 0.0,
       end: 24.8635,
       duration: 24.8635,
@@ -23,7 +23,7 @@ export const OVERVIEW_TIMELINE: TimelineData = {
     {
       index: 1,
       id: 'outside',
-      title: 'Move every guarantee outside',
+      title: 'Enforced from outside',
       start: 24.8635,
       end: 47.8686,
       duration: 23.0051,
@@ -36,7 +36,7 @@ export const OVERVIEW_TIMELINE: TimelineData = {
     {
       index: 2,
       id: 'native',
-      title: 'Native UX & real desktops',
+      title: 'Native tools and real desktops',
       start: 47.8686,
       end: 89.5672,
       duration: 41.6986,
@@ -51,7 +51,7 @@ export const OVERVIEW_TIMELINE: TimelineData = {
     {
       index: 3,
       id: 'record',
-      title: 'Truth that cannot be faked',
+      title: 'The outside record',
       start: 89.5672,
       end: 126.3608,
       duration: 36.7936,
@@ -65,7 +65,7 @@ export const OVERVIEW_TIMELINE: TimelineData = {
     {
       index: 4,
       id: 'law',
-      title: 'Less sure, less power',
+      title: 'Rules and precautions',
       start: 126.3608,
       end: 174.2289,
       duration: 47.8681,
@@ -79,7 +79,7 @@ export const OVERVIEW_TIMELINE: TimelineData = {
     {
       index: 5,
       id: 'extensions',
-      title: 'Small core, isolated extensions',
+      title: 'Core and isolated extensions',
       start: 174.2289,
       end: 246.4416,
       duration: 72.2126,
@@ -95,7 +95,7 @@ export const OVERVIEW_TIMELINE: TimelineData = {
     {
       index: 6,
       id: 'timetravel',
-      title: 'Instant rewind & forks',
+      title: 'Rewind and forks',
       start: 246.4416,
       end: 276.6047,
       duration: 30.1632,
@@ -108,7 +108,7 @@ export const OVERVIEW_TIMELINE: TimelineData = {
     {
       index: 7,
       id: 'recipes',
-      title: 'Recipes, sharing & zero lock-in',
+      title: 'Recipes and open files',
       start: 276.6047,
       end: 309.3427,
       duration: 32.7379,
@@ -121,7 +121,7 @@ export const OVERVIEW_TIMELINE: TimelineData = {
     {
       index: 8,
       id: 'finale',
-      title: 'Silo',
+      title: 'Summary',
       start: 309.3427,
       end: 319.7088,
       duration: 10.3662,
@@ -300,7 +300,7 @@ export const overviewFilm: FilmModule = {
 
         <div id="fl-b" style="position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:70px 140px 100px;">
           <h2 class="st-serif" style="font-size:64px;text-align:center;max-width:1360px;margin-bottom:54px;">
-            Flip the trust model.
+            Move every guarantee outside the computer.
           </h2>
           <div style="display:grid;grid-template-columns:1fr 90px 1fr;align-items:center;width:1360px;gap:22px;">
             <div id="fl-old" class="st-card-bad" style="padding:40px 38px;">
@@ -357,8 +357,8 @@ export const overviewFilm: FilmModule = {
 
         const u1 = ((mt * 0.52) % 1 + 1) % 1;
         const u2 = ((mt * 0.52 + 0.5) % 1 + 1) % 1;
-        E.setAttr(p1, 'cx', (268 + u1 * 182).toFixed(1));
-        E.setAttr(p2, 'cx', (268 + u2 * 182).toFixed(1));
+        E.setAttr(p1, 'cx', (268 + u1 * 182).toFixed(3));
+        E.setAttr(p2, 'cx', (268 + u2 * 182).toFixed(3));
 
         E.reveal(f1, lt, l1 + 0.3, { x: 24, y: 0, dur: 0.58 });
         E.reveal(f2, lt, l1 + d1 * 0.3, { x: 24, y: 0, dur: 0.58 });
@@ -386,7 +386,7 @@ export const overviewFilm: FilmModule = {
 
       root.innerHTML = `
         <div id="ou-hdr" style="position:absolute;top:70px;left:110px;right:110px;text-align:center;">
-          <h2 class="st-serif" style="font-size:56px;">Untrusted inside. <span class="st-serif-gold">Every guarantee outside.</span></h2>
+          <h2 class="st-serif" style="font-size:56px;">Agents run untrusted while <span class="st-serif-gold">Silo enforces outside.</span></h2>
         </div>
 
         <div style="position:absolute;left:110px;right:110px;top:192px;height:680px;display:grid;grid-template-columns:1.34fr 0.78fr;gap:30px;">
@@ -485,13 +485,13 @@ export const overviewFilm: FilmModule = {
 
         const un = ((mt * 0.72) % 1 + 1) % 1;
         const ud = ((mt * 0.72 + 0.5) % 1 + 1) % 1;
-        E.setAttr(npkt, 'cx', (664 + un * 88).toFixed(1));
-        E.setAttr(dpkt, 'cx', (664 + ud * 88).toFixed(1));
+        E.setAttr(npkt, 'cx', (664 + un * 88).toFixed(3));
+        E.setAttr(dpkt, 'cx', (664 + ud * 88).toFixed(3));
 
         E.setOp(sres, E.P(lt, l2 + 3.0, 0.7, E.easeOutQuint));
         if (lt > l2 + 2.8) {
           const w = (((mt - (l2 + 2.8)) * 0.72) % 1 + 1) % 1;
-          E.setAttr(swave, 'r', (8 + w * 42).toFixed(1));
+          E.setAttr(swave, 'r', (8 + w * 42).toFixed(3));
           E.setOp(swave, (1 - w) * 0.85);
         } else {
           E.setOp(swave, 0);
@@ -508,7 +508,7 @@ export const overviewFilm: FilmModule = {
 
       root.innerHTML = `
         <div id="na-hdr" style="position:absolute;top:68px;left:110px;right:110px;text-align:center;">
-          <h2 class="st-serif" style="font-size:54px;">Isolated underneath. <span class="st-serif-gold">Native on your Mac.</span></h2>
+          <h2 class="st-serif" style="font-size:54px;">Isolated virtual machines, <span class="st-serif-gold">native on your Mac.</span></h2>
         </div>
 
         <div id="na-a" style="position:absolute;left:110px;right:110px;top:196px;height:668px;display:grid;grid-template-columns:1fr 140px 1.06fr;align-items:center;">
@@ -701,16 +701,16 @@ export const overviewFilm: FilmModule = {
         E.reveal(m3, lt, l2 + 2.4, { x: -18, y: 0, dur: 0.55 });
 
         const u = ((mt * 0.68) % 1 + 1) % 1;
-        E.setAttr(b1, 'cx', (10 + u * 120).toFixed(1));
-        E.setAttr(b2, 'cx', (10 + ((u + 0.33) % 1) * 120).toFixed(1));
-        E.setAttr(b3, 'cx', (10 + ((u + 0.66) % 1) * 120).toFixed(1));
+        E.setAttr(b1, 'cx', (10 + u * 120).toFixed(3));
+        E.setAttr(b2, 'cx', (10 + ((u + 0.33) % 1) * 120).toFixed(3));
+        E.setAttr(b3, 'cx', (10 + ((u + 0.66) % 1) * 120).toFixed(3));
 
         const tB = Math.max(0, lt - l3);
         const uA = E.P(tB, 0.8, 2.4, E.easeInOutQuart);
         const uB = E.P(tB, 4.2, 2.6, E.easeInOutQuart);
         const cx = E.lerp(E.lerp(420, 142, uA), 715, uB);
-        const cy = E.lerp(E.lerp(340, 310, uA), 350, uB) + Math.sin(mt * 2.2) * 3;
-        E.setTf(cur, `translate3d(${cx.toFixed(1)}px, ${cy.toFixed(1)}px, 0)`);
+        const cy = E.lerp(E.lerp(340, 310, uA), 350, uB);
+        E.setTf(cur, `translate3d(${cx.toFixed(3)}px, ${cy.toFixed(3)}px, 0)`);
         E.setOp(vok, E.P(tB, 3.1, 0.55, E.easeOutQuint));
       };
     },
@@ -723,7 +723,7 @@ export const overviewFilm: FilmModule = {
 
       root.innerHTML = `
         <div id="rc-hdr" style="position:absolute;top:68px;left:110px;right:110px;text-align:center;">
-          <h2 class="st-serif" style="font-size:54px;">What actually happened — <span class="st-serif-gold">written once outside.</span></h2>
+          <h2 class="st-serif" style="font-size:54px;">Every model call and disk write is <span class="st-serif-gold">recorded outside.</span></h2>
         </div>
 
         <div id="rc-a" style="position:absolute;left:110px;right:110px;top:196px;height:668px;display:grid;grid-template-columns:0.96fr 1.14fr;gap:28px;">
@@ -849,7 +849,7 @@ export const overviewFilm: FilmModule = {
 
       root.innerHTML = `
         <div id="lw-hdr" style="position:absolute;top:68px;left:110px;right:110px;text-align:center;">
-          <h2 class="st-serif" style="font-size:54px;">The less sure the trigger, <span class="st-serif-gold">the less power it has.</span></h2>
+          <h2 class="st-serif" style="font-size:54px;">Facts trigger rules, and <span class="st-serif-gold">guesses only protect.</span></h2>
         </div>
 
         <div id="lw-a" style="position:absolute;left:110px;right:110px;top:196px;height:668px;display:grid;grid-template-columns:1fr 1.08fr;gap:28px;">
@@ -1006,9 +1006,9 @@ export const overviewFilm: FilmModule = {
         E.beat(lwC, lt, l3 - 0.12, null, { inDur: 0.68 });
 
         const u = ((mt * 0.72) % 1 + 1) % 1;
-        E.setAttr(sp1, 'cx', (458 + u * 110).toFixed(1));
-        E.setAttr(sp2, 'cx', (1068 + u * 110).toFixed(1));
-        E.setAttr(sp3, 'cx', (1178 - u * 110).toFixed(1));
+        E.setAttr(sp1, 'cx', (458 + u * 110).toFixed(3));
+        E.setAttr(sp2, 'cx', (1068 + u * 110).toFixed(3));
+        E.setAttr(sp3, 'cx', (1178 - u * 110).toFixed(3));
       };
     },
 
@@ -1021,7 +1021,7 @@ export const overviewFilm: FilmModule = {
 
       root.innerHTML = `
         <div id="ex-hdr" style="position:absolute;top:68px;left:110px;right:110px;text-align:center;">
-          <h2 class="st-serif" style="font-size:54px;">Unopinionated core. <span class="st-serif-gold">Domain logic outside.</span></h2>
+          <h2 class="st-serif" style="font-size:54px;">The core stays small while <span class="st-serif-gold">extensions run outside.</span></h2>
         </div>
 
         <div id="ex-a" style="position:absolute;left:110px;right:110px;top:230px;height:590px;display:flex;flex-direction:column;justify-content:space-between;">
@@ -1230,7 +1230,7 @@ export const overviewFilm: FilmModule = {
         E.reveal(b3, lt, l1 + 4.4, { y: 24, dur: 0.65 });
 
         const u = ((mt * 0.65) % 1 + 1) % 1;
-        E.setAttr(p1, 'cx', (480 + u * 290).toFixed(1));
+        E.setAttr(p1, 'cx', (480 + u * 290).toFixed(3));
       };
     },
 
@@ -1241,7 +1241,7 @@ export const overviewFilm: FilmModule = {
 
       root.innerHTML = `
         <div id="tt-hdr" style="position:absolute;top:68px;left:110px;right:110px;text-align:center;">
-          <h2 class="st-serif" style="font-size:54px;">Instant rewind. <span class="st-serif-gold">Forks in seconds.</span></h2>
+          <h2 class="st-serif" style="font-size:54px;">Rewind the whole computer or <span class="st-serif-gold">fork a clean copy.</span></h2>
         </div>
 
         <div id="tt-a" class="st-card" style="position:absolute;left:110px;right:110px;top:196px;height:668px;padding:34px 38px;display:flex;flex-direction:column;justify-content:space-between;">
@@ -1347,7 +1347,7 @@ export const overviewFilm: FilmModule = {
 
       root.innerHTML = `
         <div id="rp-hdr" style="position:absolute;top:68px;left:110px;right:110px;text-align:center;">
-          <h2 class="st-serif" style="font-size:54px;">Plain-text recipes. <span class="st-serif-gold">Zero lock-in.</span></h2>
+          <h2 class="st-serif" style="font-size:54px;">Share plain-text recipes with <span class="st-serif-gold">no lock-in.</span></h2>
         </div>
 
         <div id="rp-a" style="position:absolute;left:110px;right:110px;top:196px;height:668px;display:grid;grid-template-columns:1.12fr 0.94fr;gap:28px;">

@@ -9,7 +9,7 @@ export const ARCHITECTURE_TIMELINE: TimelineData = {
     {
       index: 0,
       id: 'edge',
-      title: 'One design constraint',
+      title: 'Nothing inside is trusted',
       start: 0.0,
       end: 31.4371,
       duration: 31.4371,
@@ -22,7 +22,7 @@ export const ARCHITECTURE_TIMELINE: TimelineData = {
     {
       index: 1,
       id: 'separation',
-      title: 'Split deciding from doing',
+      title: 'Core, drivers and helpers',
       start: 31.4371,
       end: 74.6204,
       duration: 43.1833,
@@ -36,7 +36,7 @@ export const ARCHITECTURE_TIMELINE: TimelineData = {
     {
       index: 2,
       id: 'boundary',
-      title: 'The unopinionated boundary',
+      title: 'Boundary primitives',
       start: 74.6204,
       end: 117.2179,
       duration: 42.5975,
@@ -51,7 +51,7 @@ export const ARCHITECTURE_TIMELINE: TimelineData = {
     {
       index: 3,
       id: 'disk',
-      title: 'Honest truth from outside',
+      title: 'Reports and disk facts',
       start: 117.2179,
       end: 224.0546,
       duration: 106.8367,
@@ -67,7 +67,7 @@ export const ARCHITECTURE_TIMELINE: TimelineData = {
     {
       index: 4,
       id: 'policy',
-      title: 'Mechanism vs. policy',
+      title: 'Isolated extensions',
       start: 224.0546,
       end: 274.8585,
       duration: 50.8039,
@@ -80,7 +80,7 @@ export const ARCHITECTURE_TIMELINE: TimelineData = {
     {
       index: 5,
       id: 'verification',
-      title: 'Deterministic verification',
+      title: 'Deterministic checks',
       start: 274.8585,
       end: 307.7736,
       duration: 32.9151,
@@ -191,7 +191,7 @@ export const architectureFilm: FilmModule = {
 
       root.innerHTML = `
         <div id="ar1-hdr" style="position:absolute;top:68px;left:110px;right:110px;text-align:center;">
-          <h2 class="st-serif" style="font-size:54px;">Never trust anything running <span class="st-serif-gold">inside the agent's environment.</span></h2>
+          <h2 class="st-serif" style="font-size:54px;">Nothing inside the computer <span class="st-serif-gold">is trusted.</span></h2>
         </div>
 
         <div style="position:absolute;left:110px;right:110px;top:196px;height:668px;display:grid;grid-template-columns:0.86fr 0.86fr 1.28fr;gap:26px;">
@@ -293,8 +293,8 @@ export const architectureFilm: FilmModule = {
         E.setStrokeDraw(outer, 2200, E.P(lt, l2 - 0.1, 1.2, E.easeOutQuint));
 
         const u = ((mt * 0.72) % 1 + 1) % 1;
-        E.setAttr(p1, 'cx', (400 + u * 62).toFixed(1));
-        E.setAttr(p2, 'cx', (400 + ((u + 0.5) % 1) * 62).toFixed(1));
+        E.setAttr(p1, 'cx', (400 + u * 62).toFixed(3));
+        E.setAttr(p2, 'cx', (400 + ((u + 0.5) % 1) * 62).toFixed(3));
       };
     },
 
@@ -307,7 +307,7 @@ export const architectureFilm: FilmModule = {
 
       root.innerHTML = `
         <div id="ar2-hdr" style="position:absolute;top:66px;left:110px;right:110px;display:flex;justify-content:space-between;align-items:center;">
-          <h2 class="st-serif" style="font-size:54px;">Split <span class="st-serif-gold">deciding</span> from <span style="color:var(--st-ok);">doing.</span></h2>
+          <h2 class="st-serif" style="font-size:54px;">The core <span class="st-serif-gold">decides</span>, and drivers <span style="color:var(--st-ok);">act outside.</span></h2>
           <span id="ar2-status" class="st-pill st-pill-ok" style="font-size:19px;padding:9px 18px;">ALL PROCESSES RUNNING</span>
         </div>
 
@@ -432,7 +432,7 @@ export const architectureFilm: FilmModule = {
 
       root.innerHTML = `
         <div id="ar3-hdr" style="position:absolute;top:68px;left:110px;right:110px;text-align:center;">
-          <h2 class="st-serif" style="font-size:54px;">Unopinionated primitives — <span class="st-serif-gold">never domain policy.</span></h2>
+          <h2 class="st-serif" style="font-size:54px;">The boundary gives primitives and <span class="st-serif-gold">leaves policy outside.</span></h2>
         </div>
 
         <div id="ar3-a" style="position:absolute;left:110px;right:110px;top:196px;height:668px;display:grid;grid-template-columns:repeat(3,1fr);gap:26px;">
@@ -556,10 +556,10 @@ export const architectureFilm: FilmModule = {
         E.reveal(p3, lt, l3 - 0.2, { y: 24, dur: 0.62 });
 
         const uf = ((mt * 0.8) % 1 + 1) % 1;
-        E.setAttr(flow, 'cx', (18 + uf * 384).toFixed(1));
-        E.setAttr(s1, 'cx', (460 + uf * 108).toFixed(1));
-        E.setAttr(s2, 'cx', (1064 + uf * 108).toFixed(1));
-        E.setAttr(s3, 'cx', (1172 - uf * 108).toFixed(1));
+        E.setAttr(flow, 'cx', (18 + uf * 384).toFixed(3));
+        E.setAttr(s1, 'cx', (460 + uf * 108).toFixed(3));
+        E.setAttr(s2, 'cx', (1064 + uf * 108).toFixed(3));
+        E.setAttr(s3, 'cx', (1172 - uf * 108).toFixed(3));
       };
     },
 
@@ -576,7 +576,7 @@ export const architectureFilm: FilmModule = {
 
       root.innerHTML = `
         <div id="ar4-hdr" style="position:absolute;top:68px;left:110px;right:110px;text-align:center;">
-          <h2 class="st-serif" style="font-size:54px;">Live inside reports. <span class="st-serif-gold">Outside disk truth.</span></h2>
+          <h2 class="st-serif" style="font-size:54px;">Inside reports stay separate from <span class="st-serif-gold">disk facts.</span></h2>
         </div>
 
         <div id="ar4-a" style="position:absolute;left:110px;right:110px;top:196px;height:668px;display:flex;flex-direction:column;justify-content:space-between;">
@@ -797,7 +797,7 @@ export const architectureFilm: FilmModule = {
                 <span id="ar4-ram-lbl" class="st-pill st-pill-ok">IDLE RAM: 4.0 GB</span>
               </div>
               <div style="height:24px;border-radius:999px;background:var(--st-svg-bar-track);border:1px solid var(--st-ok-border);overflow:hidden;">
-                <div id="ar4-ram-bar" style="height:100%;width:85%;background:linear-gradient(90deg,var(--st-ok-bright),var(--st-info-bright));border-radius:999px;"></div>
+                <div id="ar4-ram-bar" style="height:100%;width:100%;transform-origin:0 50%;transform:scaleX(0.86);background:linear-gradient(90deg,var(--st-ok-bright),var(--st-info-bright));border-radius:999px;"></div>
               </div>
             </div>
           </div>
@@ -863,11 +863,11 @@ export const architectureFilm: FilmModule = {
         E.reveal(good, lt, l1 - 0.15, { y: 24, dur: 0.68 });
 
         const ud = ((mt * 0.62) % 1 + 1) % 1;
-        E.setAttr(dp1, 'cx', (204 + ud * 356).toFixed(1));
-        E.setAttr(dp2, 'cx', (204 + ((ud + 0.5) % 1) * 356).toFixed(1));
+        E.setAttr(dp1, 'cx', (204 + ud * 356).toFixed(3));
+        E.setAttr(dp2, 'cx', (204 + ((ud + 0.5) % 1) * 356).toFixed(3));
         const uj = ((mt * 0.78) % 1 + 1) % 1;
-        E.setAttr(jp0, 'cy', (120 + uj * 82).toFixed(1));
-        E.setAttr(jp1, 'cx', (474 + uj * 90).toFixed(1));
+        E.setAttr(jp0, 'cy', (120 + uj * 82).toFixed(3));
+        E.setAttr(jp1, 'cx', (474 + uj * 90).toFixed(3));
 
         E.reveal(s1, lt, l2 - 0.05, { x: -20, y: 0, dur: 0.62 });
         E.reveal(s2, lt, l2 + 0.55, { x: -20, y: 0, dur: 0.62 });
@@ -903,12 +903,12 @@ export const architectureFilm: FilmModule = {
         }
 
         const uk = ((mt * 1.15) % 1 + 1) % 1;
-        E.setAttr(k1, 'cx', (14 + uk * 654).toFixed(1));
-        E.setAttr(k2, 'cx', (14 + ((uk + 0.33) % 1) * 654).toFixed(1));
-        E.setAttr(k3, 'cx', (14 + ((uk + 0.66) % 1) * 654).toFixed(1));
+        E.setAttr(k1, 'cx', (14 + uk * 654).toFixed(3));
+        E.setAttr(k2, 'cx', (14 + ((uk + 0.33) % 1) * 654).toFixed(3));
+        E.setAttr(k3, 'cx', (14 + ((uk + 0.66) % 1) * 654).toFixed(3));
         const us = ((mt * 0.36) % 1 + 1) % 1;
-        E.setAttr(d1, 'cx', (14 + us * 654).toFixed(1));
-        E.setAttr(d2, 'cx', (14 + ((us + 0.5) % 1) * 654).toFixed(1));
+        E.setAttr(d1, 'cx', (14 + us * 654).toFixed(3));
+        E.setAttr(d2, 'cx', (14 + ((us + 0.5) % 1) * 654).toFixed(3));
 
         E.reveal(r1, lt, l4 + 0.1, { y: 10, dur: 0.48 });
         E.reveal(r2, lt, l4 + d4 * 0.1, { y: 10, dur: 0.52 });
@@ -918,7 +918,7 @@ export const architectureFilm: FilmModule = {
         E.reveal(eff, lt, l4 + 0.2, { x: 20, y: 0, dur: 0.68, maxOp: E.lerp(0.42, 1.0, effFocus) });
         const rp = E.P(lt, l5 + 1.2, 4.6, E.easeInOutQuart);
         const gb = E.lerp(4.0, 0.6, rp);
-        E.setStyle(ramBar, 'width', `${E.lerp(86, 18, rp).toFixed(1)}%`);
+        E.setTf(ramBar, `scaleX(${E.lerp(0.86, 0.18, rp).toFixed(4)})`);
         E.setText(ramLbl, `IDLE RAM: ${gb.toFixed(1)} GB`);
       };
     },
@@ -930,7 +930,7 @@ export const architectureFilm: FilmModule = {
 
       root.innerHTML = `
         <div id="ar5-hdr" style="position:absolute;top:68px;left:110px;right:110px;text-align:center;">
-          <h2 class="st-serif" style="font-size:54px;">Domain logic lives outside — <span class="st-serif-gold">enforced by construction.</span></h2>
+          <h2 class="st-serif" style="font-size:54px;">Extensions run outside and <span class="st-serif-gold">cannot grant or destroy.</span></h2>
         </div>
 
         <div id="ar5-a" style="position:absolute;left:110px;right:110px;top:196px;height:668px;display:flex;flex-direction:column;justify-content:space-between;">
@@ -1041,7 +1041,7 @@ export const architectureFilm: FilmModule = {
       root.innerHTML = `
         <div id="ar6-a" style="position:absolute;inset:0;">
           <div id="ar6-hdr" style="position:absolute;top:68px;left:110px;right:110px;text-align:center;">
-            <h2 class="st-serif" style="font-size:54px;">Deterministic verification <span class="st-serif-gold">at every step.</span></h2>
+            <h2 class="st-serif" style="font-size:54px;">Deterministic simulation <span class="st-serif-gold">checks every guarantee.</span></h2>
           </div>
 
           <div style="position:absolute;left:110px;right:110px;top:196px;height:668px;display:flex;flex-direction:column;justify-content:space-between;">

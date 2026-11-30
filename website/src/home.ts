@@ -2,6 +2,7 @@
 // Supports `?watch=overview` and `?watch=architecture` for direct sharing of any of the three films.
 
 import './trilogy/trilogy.css';
+import { PlaybackClock } from './trilogy/clock';
 import { TrilogyEngine, activeSubtitleAt, activeTheme } from './trilogy/engine';
 import { FILM_MODULES, FILM_ORDER, FILMS, type FilmCatalogEntry } from './trilogy/registry';
 import type { FilmId, FilmModule } from './trilogy/types';
@@ -128,10 +129,9 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   let fallbackClock = false;
   let audioUnavailable = false;
 
-  // Smoothed 60/120fps visual clock locked to audio.currentTime (or performance.now() in fallback mode)
+  // Monotonic jitter-free 60/120fps visual clock softly slewed to fresh audio ticks
+  const clock = new PlaybackClock();
   let visualTime = 0;
-  let anchorAudioTime = 0;
-  let anchorPerfNow = 0;
   let idleStartPerf = performance.now();
 
   // Cached DOM state to eliminate per-frame attribute/text churn
@@ -509,8 +509,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
 
   const syncAnchor = (t: number) => {
     visualTime = t;
-    anchorAudioTime = t;
-    anchorPerfNow = performance.now();
+    clock.reset(t, performance.now());
   };
 
   const stopLoop = () => {
@@ -546,7 +545,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
       const rate = SPEEDS[speedIndex];
 
       if (fallbackClock) {
-        visualTime = anchorAudioTime + ((now - anchorPerfNow) / 1000) * rate;
+        visualTime = clock.step(now, rate, null, true);
         if (visualTime >= duration()) {
           finishPlayback();
           return;
@@ -575,22 +574,8 @@ export function mountStage(root: HTMLElement = document.body): StageController |
         syncAnchor(audioT);
       }
 
-      if (audio.paused || audio.readyState < 2) {
-        visualTime = audioT;
-        anchorAudioTime = audioT;
-        anchorPerfNow = now;
-      } else {
-        const predicted = anchorAudioTime + ((now - anchorPerfNow) / 1000) * rate;
-        const drift = audioT - predicted;
-        if (Math.abs(drift) > 0.085) {
-          visualTime = audioT;
-          anchorAudioTime = audioT;
-          anchorPerfNow = now;
-        } else {
-          anchorAudioTime += drift * 0.14;
-          visualTime = anchorAudioTime + ((now - anchorPerfNow) / 1000) * rate;
-        }
-      }
+      const audioAdvancing = !audio.paused && audio.readyState >= 2;
+      visualTime = clock.step(now, rate, audioT, audioAdvancing);
 
       const total = duration();
       if (visualTime >= total) visualTime = total;

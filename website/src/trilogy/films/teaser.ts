@@ -9,7 +9,7 @@ export const TEASER_TIMELINE: TimelineData = {
     {
       index: 0,
       id: 'hook',
-      title: "Auto-mode's flaw",
+      title: 'Auto-mode on your laptop',
       start: 0.0,
       end: 11.9033,
       duration: 11.9033,
@@ -37,7 +37,7 @@ export const TEASER_TIMELINE: TimelineData = {
     {
       index: 1,
       id: 'flip',
-      title: 'Flip the boundary',
+      title: 'Move guarantees outside',
       start: 11.9033,
       end: 18.2476,
       duration: 6.3443,
@@ -65,7 +65,7 @@ export const TEASER_TIMELINE: TimelineData = {
     {
       index: 2,
       id: 'computers',
-      title: 'Native computers & desktops',
+      title: 'macOS and Linux desktops',
       start: 18.2476,
       end: 28.9507,
       duration: 10.7031,
@@ -93,7 +93,7 @@ export const TEASER_TIMELINE: TimelineData = {
     {
       index: 3,
       id: 'truth',
-      title: 'Outside truth & rules',
+      title: 'Record, rules and precautions',
       start: 28.9507,
       end: 41.241,
       duration: 12.2903,
@@ -121,7 +121,7 @@ export const TEASER_TIMELINE: TimelineData = {
     {
       index: 4,
       id: 'scale',
-      title: 'Rewind, recipes & extensions',
+      title: 'Rewind, forks, recipes and extensions',
       start: 41.241,
       end: 51.9119,
       duration: 10.6709,
@@ -149,7 +149,7 @@ export const TEASER_TIMELINE: TimelineData = {
     {
       index: 5,
       id: 'close',
-      title: 'Silo',
+      title: 'Summary',
       start: 51.9119,
       end: 59.385,
       duration: 7.4731,
@@ -299,8 +299,8 @@ export const teaserFilm: FilmModule = {
 
         const u1 = ((mt * 0.55) % 1 + 1) % 1;
         const u2 = ((mt * 0.55 + 0.5) % 1 + 1) % 1;
-        E.setAttr(pkt1, 'cx', (270 + u1 * 180).toFixed(1));
-        E.setAttr(pkt2, 'cx', (270 + u2 * 180).toFixed(1));
+        E.setAttr(pkt1, 'cx', (270 + u1 * 180).toFixed(3));
+        E.setAttr(pkt2, 'cx', (270 + u2 * 180).toFixed(3));
 
         E.reveal(r1, lt, l1 - 0.05, { x: 24, y: 0, dur: 0.55 });
         E.reveal(r2, lt, l1 + d1 * 0.28, { x: 24, y: 0, dur: 0.55 });
@@ -413,10 +413,10 @@ export const teaserFilm: FilmModule = {
         E.reveal(eDisk, lt, l1 + 0.85, { x: 20, y: 0, dur: 0.58 });
 
         const rp = ((mt * 0.72) % 1 + 1) % 1;
-        E.setAttr(netPulse, 'r', (10 + rp * 22).toFixed(1));
+        E.setAttr(netPulse, 'r', (10 + rp * 22).toFixed(3));
         E.setOp(netPulse, (1 - rp) * 0.85);
         const rp2 = ((mt * 0.72 + 0.5) % 1 + 1) % 1;
-        E.setAttr(diskPulse, 'r', (10 + rp2 * 22).toFixed(1));
+        E.setAttr(diskPulse, 'r', (10 + rp2 * 22).toFixed(3));
         E.setOp(diskPulse, (1 - rp2) * 0.85);
       };
     },
@@ -427,7 +427,7 @@ export const teaserFilm: FilmModule = {
 
       root.innerHTML = `
         <div id="c-hdr" style="position:absolute;top:70px;left:110px;right:110px;text-align:center;">
-          <h2 class="st-serif" style="font-size:56px;">Full macOS &amp; Linux computers with <span class="st-serif-gold">real desktops.</span></h2>
+          <h2 class="st-serif" style="font-size:56px;">macOS and Linux computers with <span class="st-serif-gold">real desktops</span></h2>
         </div>
 
         <div style="position:absolute;left:110px;right:110px;top:188px;display:grid;grid-template-columns:1fr 1.12fr;gap:28px;height:566px;">
@@ -453,7 +453,7 @@ export const teaserFilm: FilmModule = {
                   <span id="c-pct">0%</span>
                 </div>
                 <div style="height:8px;border-radius:999px;background:var(--st-svg-bar-track);overflow:hidden;">
-                  <div id="c-bar" style="height:100%;width:0%;background:linear-gradient(90deg,var(--st-ok-bright),var(--st-info-bright));border-radius:999px;"></div>
+                  <div id="c-bar" style="height:100%;width:100%;transform-origin:0 50%;transform:scaleX(0);background:linear-gradient(90deg,var(--st-ok-bright),var(--st-info-bright));border-radius:999px;"></div>
                 </div>
               </div>
             </div>
@@ -547,14 +547,14 @@ export const teaserFilm: FilmModule = {
         lines.forEach((el, idx) => E.reveal(el, lt, l0 + 0.7 + idx * 0.72, { y: 10, dur: 0.45 }));
 
         const bp = E.P(lt, l0 + 0.9, 6.2, E.easeInOutQuart);
-        E.setStyle(bar, 'width', `${(bp * 100).toFixed(1)}%`);
+        E.setTf(bar, `scaleX(${bp.toFixed(4)})`);
         E.setText(pct, `${Math.round(bp * 100)}%`);
 
         const uA = E.P(lt, l0 + 1.0, 2.2, E.easeInOutQuart);
         const uB = E.P(lt, l1 + 0.4, 2.4, E.easeInOutQuart);
         const cx = E.lerp(E.lerp(380, 145, uA), 650, uB);
-        const cy = E.lerp(E.lerp(300, 238, uA), 332, uB) + Math.sin(mt * 2.2) * 3;
-        E.setTf(cursor, `translate3d(${cx.toFixed(1)}px, ${cy.toFixed(1)}px, 0)`);
+        const cy = E.lerp(E.lerp(300, 238, uA), 332, uB);
+        E.setTf(cursor, `translate3d(${cx.toFixed(3)}px, ${cy.toFixed(3)}px, 0)`);
 
         const clicked = E.P(lt, l0 + 3.1, 0.45, E.easeOutQuint);
         E.setStyle(vbtn, 'background', clicked > 0.3 ? 'var(--st-ok-wash-strong)' : 'var(--st-info-wash-strong)');
@@ -574,7 +574,7 @@ export const teaserFilm: FilmModule = {
 
       root.innerHTML = `
         <div id="t-hdr" style="position:absolute;top:70px;left:110px;right:110px;text-align:center;">
-          <h2 class="st-serif" style="font-size:56px;">Outside truth. <span class="st-serif-gold">Less sure, less power.</span></h2>
+          <h2 class="st-serif" style="font-size:56px;">Facts trigger rules, and <span class="st-serif-gold">guesses only protect.</span></h2>
         </div>
 
         <div style="position:absolute;left:110px;right:110px;top:192px;display:grid;grid-template-columns:1.06fr 1fr;gap:30px;height:680px;">
@@ -660,7 +660,7 @@ export const teaserFilm: FilmModule = {
         evs.forEach((el, idx) => E.reveal(el, lt, l0 + 0.45 + idx * 0.78, { y: 14, dur: 0.5 }));
 
         const u = ((mt * 0.85) % 1 + 1) % 1;
-        E.setAttr(dot, 'cx', (10 + u * 72).toFixed(1));
+        E.setAttr(dot, 'cx', (10 + u * 72).toFixed(3));
 
         E.reveal(facts, lt, l1 - 0.1, { x: 26, y: 0, dur: 0.62 });
         E.reveal(guess, lt, l1 + 1.55, { x: 26, y: 0, dur: 0.65 });
@@ -674,7 +674,7 @@ export const teaserFilm: FilmModule = {
 
       root.innerHTML = `
         <div id="s-hdr" style="position:absolute;top:70px;left:110px;right:110px;text-align:center;">
-          <h2 class="st-serif" style="font-size:56px;">Rewind, fork, share — and <span class="st-serif-gold">extend.</span></h2>
+          <h2 class="st-serif" style="font-size:56px;">Rewind, fork, share recipes and <span class="st-serif-gold">add extensions.</span></h2>
         </div>
 
         <div style="position:absolute;left:110px;right:110px;top:188px;display:grid;grid-template-columns:1fr 1fr;grid-template-rows:328px 338px;gap:26px;">

@@ -270,7 +270,7 @@ describe('live trilogy stage', () => {
     expect(items.length).toBe(6);
     items[3].click();
     expect(chapterMenu.hidden).toBe(true);
-    expect(document.querySelector('[data-stage-scrub]')?.getAttribute('aria-valuetext')).toContain('Outside truth');
+    expect(document.querySelector('[data-stage-scrub]')?.getAttribute('aria-valuetext')).toContain('Record, rules and precautions');
 
     // Slider PageDown/PageUp jumps chapters cleanly
     const scrub = document.querySelector<HTMLElement>('[data-stage-scrub]')!;

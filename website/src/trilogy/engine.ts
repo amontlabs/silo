@@ -186,6 +186,16 @@ interface BuiltScene {
   visible: boolean;
 }
 
+interface CircleGeom {
+  cx0: number;
+  cy0: number;
+  r0: number;
+  cx: number;
+  cy: number;
+  r: number;
+  scaled: boolean;
+}
+
 export function activeTheme(): ThemeMode {
   return typeof document !== 'undefined' && document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
 }
@@ -200,8 +210,6 @@ export function activeSubtitleAt(cues: readonly SubtitleCue[], t: number): Subti
 
 export class TrilogyEngine {
   readonly root: HTMLDivElement;
-  private readonly glowA: HTMLDivElement;
-  private readonly glowB: HTMLDivElement;
   private readonly stageEl: HTMLDivElement;
   private readonly exportSubEl: HTMLDivElement;
 
@@ -224,6 +232,7 @@ export class TrilogyEngine {
   private classCache = new WeakMap<Element, string>();
   private attrCache = new WeakMap<Element, Map<string, string>>();
   private styleCache = new WeakMap<Element, Map<string, string>>();
+  private circleCache = new WeakMap<Element, CircleGeom>();
 
   readonly api: StageEngineApi;
 
@@ -233,18 +242,17 @@ export class TrilogyEngine {
 
     this.root = document.createElement('div');
     this.root.className = this.exportMode ? 'trilogy-root is-export' : 'trilogy-root';
+    // Glow gradients already fade to transparent; keep them outside the masked grid so the mask never re-composites.
     this.root.innerHTML = `
       <div class="st-atmosphere" aria-hidden="true">
         <div class="st-bg-grid"></div>
-        <div class="st-bg-glow-a"></div>
-        <div class="st-bg-glow-b"></div>
       </div>
+      <div class="st-bg-glow-a" aria-hidden="true"></div>
+      <div class="st-bg-glow-b" aria-hidden="true"></div>
       <div class="st-stage"></div>
       <div class="st-export-sub" aria-hidden="true"></div>
     `;
 
-    this.glowA = this.root.querySelector<HTMLDivElement>('.st-bg-glow-a')!;
-    this.glowB = this.root.querySelector<HTMLDivElement>('.st-bg-glow-b')!;
     this.stageEl = this.root.querySelector<HTMLDivElement>('.st-stage')!;
     this.exportSubEl = this.root.querySelector<HTMLDivElement>('.st-export-sub')!;
 
@@ -324,6 +332,40 @@ export class TrilogyEngine {
 
   private setAttr(el: Element | null, k: string, v: string) {
     if (!el) return;
+    // GPU-composite animated SVG circles via transform instead of mutating cx/cy/r attributes,
+    // preventing SVG repaint jitter and device-pixel snapping at 60/120Hz.
+    if (el.tagName.toLowerCase() === 'circle' && (k === 'cx' || k === 'cy' || k === 'r')) {
+      const num = Number(v);
+      if (Number.isFinite(num)) {
+        let geom = this.circleCache.get(el);
+        if (!geom) {
+          const cx0 = Number(el.getAttribute('cx')) || 0;
+          const cy0 = Number(el.getAttribute('cy')) || 0;
+          const r0 = Number(el.getAttribute('r')) || 1;
+          geom = { cx0, cy0, r0, cx: cx0, cy: cy0, r: r0, scaled: false };
+          this.circleCache.set(el, geom);
+          (el as SVGElement).style.transformOrigin = `${cx0}px ${cy0}px`;
+        }
+        if (k === 'cx') geom.cx = num;
+        else if (k === 'cy') geom.cy = num;
+        else {
+          geom.r = num;
+          if (!geom.scaled) {
+            geom.scaled = true;
+            el.setAttribute('vector-effect', 'non-scaling-stroke');
+          }
+        }
+        const dx = geom.cx - geom.cx0;
+        const dy = geom.cy - geom.cy0;
+        const sc = geom.r0 > 0 ? geom.r / geom.r0 : 1;
+        const tf = geom.scaled
+          ? `translate3d(${dx.toFixed(3)}px, ${dy.toFixed(3)}px, 0) scale(${sc.toFixed(4)})`
+          : `translate3d(${dx.toFixed(3)}px, ${dy.toFixed(3)}px, 0)`;
+        this.setTf(el as SVGElement, tf);
+        return;
+      }
+    }
+
     let map = this.attrCache.get(el);
     if (!map) {
       map = new Map();
@@ -337,7 +379,7 @@ export class TrilogyEngine {
   private setStrokeDraw(el: Element | null, len: number, u: number) {
     if (!el) return;
     this.setAttr(el, 'stroke-dasharray', `${len}`);
-    this.setAttr(el, 'stroke-dashoffset', `${(len * (1 - clamp(u))).toFixed(2)}`);
+    this.setAttr(el, 'stroke-dashoffset', `${(len * (1 - clamp(u))).toFixed(3)}`);
   }
 
   private setText(el: Element | null, text: string) {
@@ -371,14 +413,19 @@ export class TrilogyEngine {
     const dur = opts.dur ?? 0.64;
     const x = opts.x ?? 0;
     const y = opts.y ?? 22;
-    const s = opts.scale ?? 0.982;
+    // In live web mode, avoid subtle default 0.982->1 scale on translating text cards (prevents 1px text snap).
+    const s = opts.scale ?? (this.exportMode ? 0.982 : 1);
     const u = P(lt, at, dur, easeOutQuint);
     const op = P(lt, at, dur * 0.72, easeOutQuart);
     this.setOp(el, op * (opts.maxOp ?? 1));
     if (this.reducedMotion) {
-      this.setTf(el, 'translate3d(0, 0, 0) scale(1)');
+      this.setTf(el, 'translate3d(0, 0, 0)');
+    } else if (u >= 0.9999) {
+      this.setTf(el, 'translate3d(0, 0, 0)');
+    } else if (s !== 1) {
+      this.setTf(el, `translate3d(${lerp(x, 0, u).toFixed(3)}px, ${lerp(y, 0, u).toFixed(3)}px, 0) scale(${lerp(s, 1, u).toFixed(4)})`);
     } else {
-      this.setTf(el, `translate3d(${lerp(x, 0, u).toFixed(2)}px, ${lerp(y, 0, u).toFixed(2)}px, 0) scale(${lerp(s, 1, u).toFixed(4)})`);
+      this.setTf(el, `translate3d(${lerp(x, 0, u).toFixed(3)}px, ${lerp(y, 0, u).toFixed(3)}px, 0)`);
     }
     return u;
   }
@@ -389,8 +436,8 @@ export class TrilogyEngine {
     const outDur = opts.outDur ?? 0.52;
     const yIn = opts.yIn ?? 24;
     const yOut = opts.yOut ?? -16;
-    const sIn = opts.sIn ?? 0.974;
-    const sOut = opts.sOut ?? 1.022;
+    const sIn = opts.sIn ?? (this.exportMode ? 0.974 : 1);
+    const sOut = opts.sOut ?? (this.exportMode ? 1.022 : 1);
 
     const uIn = inAt == null ? 1 : P(lt, inAt, inDur, easeOutQuint);
     const opIn = inAt == null ? 1 : P(lt, inAt, inDur * 0.75, easeOutQuart);
@@ -402,7 +449,11 @@ export class TrilogyEngine {
 
     this.setOp(el, op);
     this.setVis(el, op > 0.002 ? 'visible' : 'hidden');
-    this.setTf(el, `translate3d(0, ${ty.toFixed(2)}px, 0) scale(${sc.toFixed(4)})`);
+    if (sc !== 1) {
+      this.setTf(el, `translate3d(0, ${ty.toFixed(3)}px, 0) scale(${sc.toFixed(4)})`);
+    } else {
+      this.setTf(el, `translate3d(0, ${ty.toFixed(3)}px, 0)`);
+    }
     return op;
   }
 
@@ -420,6 +471,7 @@ export class TrilogyEngine {
     this.classCache = new WeakMap();
     this.attrCache = new WeakMap();
     this.styleCache = new WeakMap();
+    this.circleCache = new WeakMap();
 
     this.built = film.timeline.scenes.map((meta) => {
       const layer = document.createElement('div');
@@ -476,15 +528,6 @@ export class TrilogyEngine {
     this.lastT = t;
     this.lastMotionT = motionT;
 
-    // Gentle living atmospheric parallax (static under reduced motion; dot/blueprint grid stays static for cheap compositing).
-    if (this.reducedMotion) {
-      this.setTf(this.glowA, 'translate3d(0, 0, 0)');
-      this.setTf(this.glowB, 'translate3d(0, 0, 0)');
-    } else {
-      this.setTf(this.glowA, `translate3d(${(Math.sin(motionT * 0.24) * 34).toFixed(2)}px, ${(Math.cos(motionT * 0.19) * 20).toFixed(2)}px, 0)`);
-      this.setTf(this.glowB, `translate3d(${(Math.cos(motionT * 0.21) * 28).toFixed(2)}px, ${(Math.sin(motionT * 0.17) * 16).toFixed(2)}px, 0)`);
-    }
-
     // Export-only burned-in subtitle bar (for offline MP4 renders)
     if (this.exportMode) {
       const cue = this.showExportSubs ? activeSubtitleAt(film.subtitles, t) : null;
@@ -520,21 +563,26 @@ export class TrilogyEngine {
         this.setOp(b.layer, alpha);
 
         if (this.reducedMotion) {
-          this.setTf(b.layer, 'translate3d(0, 0, 0) scale(1)');
-        } else {
+          this.setTf(b.layer, 'translate3d(0, 0, 0)');
+        } else if (this.exportMode) {
           const ty = (i === 0 ? 0 : lerp(24, 0, uIn)) + lerp(0, -18, uOut);
           const sc = (i === 0 ? 1 : lerp(0.968, 1.0, uIn)) * lerp(1.0, 1.028, uOut);
-          this.setTf(b.layer, `translate3d(0, ${ty.toFixed(2)}px, 0) scale(${sc.toFixed(4)})`);
+          this.setTf(b.layer, `translate3d(0, ${ty.toFixed(3)}px, 0) scale(${sc.toFixed(4)})`);
+        } else {
+          // Pure GPU translate crossfade without scale so live text and 1px borders never pixel-snap.
+          const ty = (i === 0 ? 0 : lerp(18, 0, uIn)) + lerp(0, -14, uOut);
+          this.setTf(b.layer, Math.abs(ty) < 0.01 ? 'translate3d(0, 0, 0)' : `translate3d(0, ${ty.toFixed(3)}px, 0)`);
         }
 
         this.currentCam = { x: 960, y: 540, z: 1 };
         b.update(t - start, t, motionT - start);
-        if (this.reducedMotion) {
-          this.setTf(b.camEl, 'translate3d(0, 0, 0) scale(1)');
-        } else {
+        if (this.exportMode && !this.reducedMotion) {
           const tx = (960 - this.currentCam.x) * this.currentCam.z;
           const cty = (540 - this.currentCam.y) * this.currentCam.z;
-          this.setTf(b.camEl, `translate3d(${tx.toFixed(2)}px, ${cty.toFixed(2)}px, 0) scale(${this.currentCam.z.toFixed(4)})`);
+          this.setTf(b.camEl, `translate3d(${tx.toFixed(3)}px, ${cty.toFixed(3)}px, 0) scale(${this.currentCam.z.toFixed(4)})`);
+        } else {
+          // Keep live DOM scenes un-zoomed so continuous slow Ken-Burns scale never snaps typography by 1px.
+          this.setTf(b.camEl, 'none');
         }
       } else if (b.visible) {
         b.layer.classList.remove('is-active');
