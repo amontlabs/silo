@@ -69,9 +69,8 @@ struct ComputerWorkspaceView: View {
         .background(palette.canvas)
         .task(id: WorkspaceReload(id: computerId, store: store)) {
             guard store.connectionState.isLive else { return }
-            async let checkpoints = store.loadCheckpoints(computer: computerId)
-            async let hosts = store.loadHosts(computer: computerId)
-            _ = await (checkpoints, hosts)
+            // Hosts are read by the Network lens, which shows them.
+            await store.loadCheckpoints(computer: computerId)
         }
     }
 
@@ -169,8 +168,9 @@ private struct WorkspaceBar: View {
             .layoutPriority(2)
             .accessibilityLabel("Lens")
 
+            // The spine gives way first when the bar is narrow, and draws only inside its frame.
             CheckpointSpineView(store: store, computer: computer, scope: scope)
-                .frame(minWidth: 120, maxWidth: .infinity)
+                .frame(minWidth: 0, maxWidth: .infinity)
 
             HStack(spacing: 4) {
                 WorkspaceBusyPill(store: store, computer: computer)
@@ -462,6 +462,7 @@ private struct ForkSheet: View {
     @State private var checkpoint: UInt64?
     @State private var name = ""
     @State private var sending = WorkspaceSending()
+    @State private var refusal: String?
     @Environment(\.palette) private var palette
 
     var body: some View {
@@ -504,6 +505,9 @@ private struct ForkSheet: View {
             }
             SectionHeader("New computer")
             SiloTextField(placeholder: "Name", text: $name, focusOnAppear: true, onSubmit: fork)
+            if let refusal {
+                WorkspaceNotice(symbol: "exclamationmark.triangle", text: refusal, tone: .alert)
+            }
             HStack(spacing: 8) {
                 Spacer()
                 ActionButton(title: "Cancel", role: .ghost) { dismiss() }
@@ -516,7 +520,9 @@ private struct ForkSheet: View {
         .frame(width: 380)
         .background(palette.elevated)
         .onAppear { checkpoint = initialCheckpoint ?? checkpoints.first?.id }
-        .onWorkspaceSendEnd($sending, store: store) { dismiss() }
+        .onWorkspaceSendEnd($sending, store: store, reached: { WorkspaceScoping.forkShown(store: store, name: trimmedName, checkpoint: checkpoint) }) { result in
+            if result.succeeded { dismiss() } else { refusal = result.refusal }
+        }
     }
 
     private var trimmedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -525,6 +531,7 @@ private struct ForkSheet: View {
         guard let checkpoint, !trimmedName.isEmpty, !sending.isBusy(store),
               WorkspaceScoping.sortedCheckpoints(store: store, computer: computer.id).contains(where: { $0.id == checkpoint })
         else { return }
+        refusal = nil
         WorkspaceSending.run(.fork(computer: computer.id, checkpoint: checkpoint, name: trimmedName), store: store, state: $sending)
     }
 }
@@ -562,7 +569,7 @@ private struct DropSheet: View {
         .padding(20)
         .frame(width: 360)
         .background(palette.elevated)
-        .onWorkspaceSendEnd($sending, store: store) {
+        .onWorkspaceSendEnd($sending, store: store) { _ in
             if store.projection?.computer(computer.id) == nil { dismiss() } else { notDropped = true }
         }
     }
@@ -691,13 +698,8 @@ private struct ReceiptStrip: View {
             .help(text)
     }
 
-    /// The engine builds a receipt from one computer's record. A span that starts on the base
-    /// computer of a fork names a checkpoint that record does not hold, and the engine says so.
     private func errorText(_ error: SiloError) -> String {
-        if error.code == .unknownCheckpoint, let from = span.from, from == computer.parentCheckpoint {
-            return "Silo cannot make a receipt that starts on the base computer's #\(from) yet."
-        }
-        return error.userMessage
+        WorkspaceScoping.receiptErrorText(error, span: span, computer: computer)
     }
 
     /// Fork and Restore act on the checkpoint the receipt ends at, so each names it.
@@ -948,12 +950,16 @@ private struct ReceiptForkPopover: View {
 
     @State private var name = ""
     @State private var sending = WorkspaceSending()
+    @State private var refusal: String?
 
     var body: some View {
         WorkspacePopover(width: WorkspaceMetrics.popoverWidth) {
             SectionHeader("Fork from #\(checkpoint)")
             SiloTextField(placeholder: "New computer name", text: $name, compact: true, focusOnAppear: true, onSubmit: fork)
                 .padding(.horizontal, 6)
+            if let refusal {
+                WorkspaceNotice(symbol: "exclamationmark.triangle", text: refusal, tone: .alert)
+            }
             HStack(spacing: 6) {
                 Spacer()
                 ActionButton(title: "Cancel", role: .ghost, size: .compact) { dismiss() }
@@ -963,13 +969,16 @@ private struct ReceiptForkPopover: View {
             }
             .padding(6)
         }
-        .onWorkspaceSendEnd($sending, store: store) { dismiss() }
+        .onWorkspaceSendEnd($sending, store: store, reached: { WorkspaceScoping.forkShown(store: store, name: trimmed, checkpoint: checkpoint) }) { result in
+            if result.succeeded { dismiss() } else { refusal = result.refusal }
+        }
     }
 
     private var trimmed: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     private func fork() {
         guard !trimmed.isEmpty, !sending.isBusy(store) else { return }
+        refusal = nil
         WorkspaceSending.run(.fork(computer: computer.id, checkpoint: checkpoint, name: trimmed), store: store, state: $sending)
     }
 }
@@ -981,6 +990,7 @@ private struct RestorePopover: View {
     let dismiss: () -> Void
 
     @State private var sending = WorkspaceSending()
+    @State private var refusal: String?
     @Environment(\.palette) private var palette
 
     var body: some View {
@@ -999,17 +1009,23 @@ private struct RestorePopover: View {
                 }
             }
             .padding(6)
+            if let refusal {
+                WorkspaceNotice(symbol: "exclamationmark.triangle", text: refusal, tone: .alert)
+            }
             HStack(spacing: 6) {
                 Spacer()
                 ActionButton(title: "Cancel", role: .ghost, size: .compact) { dismiss() }
                     .keyboardShortcut(.cancelAction)
                 ActionButton(title: "Restore", role: .primary, size: .compact, isBusy: sending.isBusy(store)) {
+                    refusal = nil
                     WorkspaceSending.run(.restoreCheckpoint(computer: computer.id, checkpoint: checkpoint), store: store, state: $sending)
                 }
             }
             .padding(6)
         }
-        .onWorkspaceSendEnd($sending, store: store) { dismiss() }
+        .onWorkspaceSendEnd($sending, store: store, reached: { store.projection?.computer(computer.id)?.lastCheckpoint == checkpoint }) { result in
+            if result.succeeded { dismiss() } else { refusal = result.refusal }
+        }
     }
 }
 
@@ -1076,6 +1092,12 @@ struct WorkspaceSpan {
     /// Gap lines in the window, and gaps of the receipt read.
     let gapCount: Int
     let isConnected: Bool
+    /// The receipt shown, when the lens shows one.
+    let receiptKey: ReceiptKey?
+    /// The computers whose checkpoints bound the receipt: this one, and the base computer of a fork.
+    let boundsComputers: [UInt64]
+    /// While the bounds are not known: why, once nothing that could find them is being read.
+    let boundsProblem: String?
 
     var isRead: Bool { state?.value != nil }
     var error: SiloError? { isRead ? nil : state?.error }
@@ -1094,6 +1116,11 @@ enum WorkspaceScoping {
     /// A computer's checkpoints, oldest first.
     static func sortedCheckpoints(store: SiloStore, computer: UInt64) -> [CheckpointRow] {
         (store.checkpointsByComputer[computer]?.value ?? []).sorted { ($0.createdAtNs, $0.id) < ($1.createdAtNs, $1.id) }
+    }
+
+    /// Whether the state shown holds a fork named `name` made from `checkpoint`.
+    static func forkShown(store: SiloStore, name: String, checkpoint: UInt64?) -> Bool {
+        store.projection?.computers.contains { $0.name == name && $0.parentCheckpoint == checkpoint } ?? false
     }
 
     /// A checkpoint of any computer read, such as the base checkpoint of a fork.
@@ -1164,8 +1191,49 @@ enum WorkspaceScoping {
         if let log = state?.value, log.isTruncated, let first = log.lines.first {
             cut = window.isResolved && window.startsBefore(first)
         }
+        var key: ReceiptKey?
+        var boundsComputers = [computer]
+        var problem: String?
+        if case .receipt(let receiptSpan) = scope {
+            let receiptKey = receiptKey(computer: computer, span: receiptSpan)
+            key = receiptKey
+            let row = store.projection?.computer(computer)
+            if let row, let parent = store.parentComputerId(for: row) { boundsComputers.append(parent) }
+            if !window.isResolved {
+                problem = boundsProblem(
+                    store: store, key: receiptKey, span: receiptSpan, computer: row, computers: boundsComputers, record: state)
+            }
+        }
         return WorkspaceSpan(
-            window: window, lines: lines, state: state, isCut: cut, gapCount: gaps, isConnected: store.connectionState.isLive)
+            window: window, lines: lines, state: state, isCut: cut, gapCount: gaps, isConnected: store.connectionState.isLive,
+            receiptKey: key, boundsComputers: boundsComputers, boundsProblem: problem)
+    }
+
+    /// Why a receipt's bounds are not known, or nil while something that could give them is
+    /// still being read: the receipt, the record, or the checkpoints of its computers.
+    private static func boundsProblem(
+        store: SiloStore, key: ReceiptKey, span: ReceiptSpan, computer: ComputerRow?, computers: [UInt64],
+        record: LoadState<RecordLog>?
+    ) -> String? {
+        guard store.connectionState.isLive else { return store.connectionState.userMessage }
+        let receipt = store.receiptDetailCache[key]
+        if let error = receipt?.error { return receiptErrorText(error, span: span, computer: computer) }
+        if let reason = receipt?.unsupportedReason { return reason }
+        // Not asked yet counts as being read: the strip asks for it as soon as it shows.
+        let reading = receipt == nil || receipt?.isLoading == true || record?.isLoading == true
+            || computers.contains { store.checkpointsByComputer[$0]?.isLoading == true }
+        if reading { return nil }
+        return "The bounds of this receipt are not known: Silo has not read the checkpoints it names."
+    }
+
+    /// What the engine's refusal of a receipt means. The engine builds a receipt from one
+    /// computer's record: a span that starts on the base computer of a fork names a checkpoint
+    /// that record does not hold.
+    static func receiptErrorText(_ error: SiloError, span: ReceiptSpan, computer: ComputerRow?) -> String {
+        if error.code == .unknownCheckpoint, let from = span.from, from == computer?.parentCheckpoint {
+            return "Silo cannot make a receipt that starts on the base computer's #\(from) yet."
+        }
+        return error.userMessage
     }
 
     /// The record lines the window holds, oldest first.
@@ -1245,7 +1313,21 @@ struct WorkspaceRecordState: View {
         } else if !span.isRead {
             WorkspaceLoadingLine(text: "Reading the record")
         } else if !span.window.isResolved {
-            WorkspaceLoadingLine(text: "Reading the bounds of this receipt")
+            if let problem = span.boundsProblem {
+                VStack(spacing: 8) {
+                    WorkspaceNotice(symbol: "exclamationmark.triangle", text: problem, tone: .alert)
+                    if span.isConnected {
+                        ActionButton(title: "Try again", role: .secondary, size: .compact) {
+                            Task {
+                                if let key = span.receiptKey { await store.loadReceipt(key) }
+                                for computer in span.boundsComputers { await store.loadCheckpoints(computer: computer) }
+                            }
+                        }
+                    }
+                }
+            } else {
+                WorkspaceLoadingLine(text: "Reading the bounds of this receipt")
+            }
         }
     }
 
@@ -1264,6 +1346,9 @@ struct WorkspaceSending: Equatable {
     var isSending = false
     /// The pending action the store made for it.
     var id: UInt64?
+    /// The newest notice of the store when the action was sent: a notice after it may be the
+    /// engine's refusal of this action.
+    var noticesBefore: UInt64 = 0
 
     @MainActor
     func isBusy(_ store: SiloStore) -> Bool {
@@ -1272,23 +1357,46 @@ struct WorkspaceSending: Equatable {
         return store.pendingActions.contains { $0.id == id }
     }
 
+    /// The text of the newest warning or error the store showed since the action was sent.
+    @MainActor
+    func notice(_ store: SiloStore) -> String? {
+        store.toasts.items.last { $0.id > noticesBefore && ($0.kind == .error || $0.kind == .warning) }?.message
+    }
+
     @MainActor
     static func run(_ action: UserAction, store: SiloStore, state: Binding<WorkspaceSending>) {
-        state.wrappedValue = WorkspaceSending(isSending: true, id: nil)
+        let before = store.toasts.items.map(\.id).max() ?? 0
+        state.wrappedValue = WorkspaceSending(isSending: true, id: nil, noticesBefore: before)
         Task { @MainActor in
             let id = await store.perform(action)
-            state.wrappedValue = WorkspaceSending(isSending: false, id: id)
+            state.wrappedValue = WorkspaceSending(isSending: false, id: id, noticesBefore: before)
         }
     }
 }
 
+/// How an action sent from a form ended, as far as the view can tell.
+struct WorkspaceSendResult {
+    /// The state the action was for is shown, or no notice of a refusal came: the form may
+    /// close and its fields may be cleared.
+    let succeeded: Bool
+    /// The store's notice, shown in the form that stays open.
+    let refusal: String?
+}
+
 extension View {
-    /// Runs `ended` once the action sent through `state` is no longer pending.
-    func onWorkspaceSendEnd(_ state: Binding<WorkspaceSending>, store: SiloStore, ended: @escaping @MainActor () -> Void) -> some View {
+    /// Runs `ended` once the action sent through `state` is no longer pending. `reached` says
+    /// whether the engine's state now shows what the action was for; when it does not and a
+    /// warning or error came meanwhile, the action did not succeed.
+    func onWorkspaceSendEnd(
+        _ state: Binding<WorkspaceSending>, store: SiloStore, reached: @escaping @MainActor () -> Bool = { false },
+        ended: @escaping @MainActor (WorkspaceSendResult) -> Void
+    ) -> some View {
         onChange(of: state.wrappedValue.isBusy(store)) { _, busy in
             guard !busy, state.wrappedValue.id != nil else { return }
+            let notice = state.wrappedValue.notice(store)
             state.wrappedValue.id = nil
-            ended()
+            let succeeded = reached() || notice == nil
+            ended(WorkspaceSendResult(succeeded: succeeded, refusal: succeeded ? nil : notice))
         }
     }
 }

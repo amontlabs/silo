@@ -27,48 +27,71 @@ struct CheckpointSpineView: View {
 
     var body: some View {
         let checkpoints = WorkspaceScoping.sortedCheckpoints(store: store, computer: computer.id)
-        HStack(spacing: 4) {
-            GeometryReader { geometry in
-                let layout = SpineLayout(width: geometry.size.width, count: checkpoints.count, origin: computer.parentCheckpoint)
-                ZStack(alignment: .leading) {
-                    canvas(checkpoints: checkpoints, layout: layout)
-                    if layout.hiddenCount > 0 {
-                        // Its own slot at the left of the line, which no node uses.
-                        Button {
-                            showsPicker = true
-                        } label: {
-                            Text(verbatim: "+\(layout.hiddenCount)")
-                                .font(.siloMono(.small, weight: .medium))
-                        }
-                        .buttonStyle(ActionButtonStyle(role: .ghost, compact: true))
-                        .focusEffectDisabled()
-                        .frame(width: layout.overflowWidth - 4)
-                        .help("\(layout.hiddenCount) earlier checkpoints")
-                        .accessibilityLabel("\(layout.hiddenCount) earlier checkpoints")
-                    }
-                }
+        // The widest arrangement that fits: the readout goes first when room is short, then the
+        // picker; whatever is left is clipped to the spine's own frame, never drawn over the bar.
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 4) {
+                track(checkpoints, minWidth: 96)
+                pickerButton(checkpoints)
+                SpineReadout(hovered: hovered, scope: scope, liveSince: checkpoints.last?.id, computer: computer, store: store)
+                    .frame(minWidth: 140, maxWidth: 220, alignment: .leading)
+                Spacer(minLength: 0)
+                createButton
+                liveButton
             }
-            // As wide as the checkpoints need, so the readout keeps the rest.
-            .frame(minWidth: 96, maxWidth: SpineLayout.idealWidth(count: checkpoints.count, origin: computer.parentCheckpoint))
-            .frame(height: WorkspaceMetrics.barHeight)
-            .layoutPriority(1)
-
-            IconButton(symbol: "arrow.left.and.right", title: "Pick a receipt", compact: true, isOn: showsPicker) {
-                showsPicker.toggle()
+            HStack(spacing: 4) {
+                track(checkpoints, minWidth: 72)
+                pickerButton(checkpoints)
+                Spacer(minLength: 0)
+                createButton
+                liveButton
             }
-            .popover(isPresented: $showsPicker, arrowEdge: .bottom) {
-                SpinePicker(store: store, computer: computer, checkpoints: checkpoints) { showsPicker = false }
+            HStack(spacing: 4) {
+                track(checkpoints, minWidth: 40)
+                createButton
+                liveButton
             }
-
-            SpineReadout(hovered: hovered, scope: scope, liveSince: checkpoints.last?.id, computer: computer, store: store)
-                .frame(minWidth: 140, maxWidth: 220, alignment: .leading)
-
-            Spacer(minLength: 0)
-            createButton
-            liveButton
         }
+        .clipped()
         .onChange(of: scope) {
             if anchor?.scope != scope { anchor = nil }
+        }
+    }
+
+    private func track(_ checkpoints: [CheckpointRow], minWidth: CGFloat) -> some View {
+        GeometryReader { geometry in
+            let layout = SpineLayout(width: geometry.size.width, count: checkpoints.count, origin: computer.parentCheckpoint)
+            ZStack(alignment: .leading) {
+                canvas(checkpoints: checkpoints, layout: layout)
+                if layout.hiddenCount > 0 {
+                    // Its own slot at the left of the line, which no node uses.
+                    let label = layout.hiddenCount == 1 ? "1 earlier checkpoint" : "\(layout.hiddenCount) earlier checkpoints"
+                    Button {
+                        showsPicker = true
+                    } label: {
+                        Text(verbatim: "+\(layout.hiddenCount)")
+                            .font(.siloMono(.small, weight: .medium))
+                    }
+                    .buttonStyle(ActionButtonStyle(role: .ghost, compact: true))
+                    .focusEffectDisabled()
+                    .frame(width: layout.overflowWidth - 4)
+                    .help(label)
+                    .accessibilityLabel(label)
+                }
+            }
+        }
+        // As wide as the checkpoints need, so the readout keeps the rest.
+        .frame(minWidth: minWidth, maxWidth: max(minWidth, SpineLayout.idealWidth(count: checkpoints.count, origin: computer.parentCheckpoint)))
+        .frame(height: WorkspaceMetrics.barHeight)
+        .layoutPriority(1)
+    }
+
+    private func pickerButton(_ checkpoints: [CheckpointRow]) -> some View {
+        IconButton(symbol: "arrow.left.and.right", title: "Pick a receipt", compact: true, isOn: showsPicker) {
+            showsPicker.toggle()
+        }
+        .popover(isPresented: $showsPicker, arrowEdge: .bottom) {
+            SpinePicker(store: store, computer: computer, checkpoints: checkpoints) { showsPicker = false }
         }
     }
 
@@ -175,6 +198,8 @@ struct CheckpointSpineView: View {
             let from = anchor.flatMap { $0.scope == scope ? $0.target : nil } ?? currentEnd
             if let from, from != target {
                 openSpan(from, target, checkpoints: checkpoints)
+                // The next Shift-click stretches from the same node.
+                anchor = SpineAnchor(target: from, scope: store.scope(of: computer.id))
                 return
             }
         }
@@ -402,8 +427,8 @@ private struct SpinePicture {
     private func drawBand(in context: inout GraphicsContext, centerY: CGFloat) {
         guard case .receipt(let span) = scope, let toX = xOf(.checkpoint(span.to)) else { return }
         // A start the spine does not show (an older checkpoint, or one on another computer)
-        // runs the band to the left edge.
-        let fromX = bandFrom.flatMap(xOf) ?? SpineLayout.padding
+        // runs the band to the left end of the track, after the `+N` slot when there is one.
+        let fromX = bandFrom.flatMap(xOf) ?? (layout.hiddenCount > 0 ? layout.startX - 2 : SpineLayout.padding)
         let rect = CGRect(x: min(fromX, toX) - 6, y: centerY - 6, width: abs(toX - fromX) + 12, height: 12)
         let shape = Path(roundedRect: rect, cornerRadius: 6, style: .continuous)
         context.fill(shape, with: .color(palette.amberWash))
@@ -492,27 +517,31 @@ private struct SpineReadout: View {
     @Environment(\.palette) private var palette
 
     var body: some View {
+        // The full line when it fits, then without how the checkpoint was taken and when; the
+        // last form truncates the name rather than lose the line.
         ViewThatFits(in: .horizontal) {
-            line(full: true)
-            line(full: false)
-            Color.clear.frame(width: 0)
+            line(detail: true).fixedSize()
+            line(detail: false).fixedSize()
+            line(detail: false)
         }
+        .font(.silo(.small))
         .lineLimit(1)
         .accessibilityElement(children: .combine)
     }
 
-    private func line(full: Bool) -> some View {
+    private func line(detail: Bool) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 5) {
             switch hovered {
             case .origin(let id):
-                Text("Fork from").foregroundStyle(palette.ink2)
+                Text("Fork from").foregroundStyle(palette.ink2).fixedSize()
                 if let parent = parentName {
-                    Text(parent).foregroundStyle(palette.ink)
+                    Text(parent).foregroundStyle(palette.ink).truncationMode(.tail)
                 }
                 Text(verbatim: "#\(id)")
                     .font(.siloMono(.small, weight: .medium))
                     .foregroundStyle(palette.ink)
-                if full, let row = WorkspaceScoping.checkpoint(id, store: store) {
+                    .fixedSize()
+                if detail, let row = WorkspaceScoping.checkpoint(id, store: store) {
                     Text(WorkspaceFormat.day(ns: row.createdAtNs))
                         .monospacedDigit()
                         .foregroundStyle(palette.ink2)
@@ -521,16 +550,17 @@ private struct SpineReadout: View {
                 Text(verbatim: "#\(id)")
                     .font(.siloMono(.small, weight: .medium))
                     .foregroundStyle(palette.ink)
+                    .fixedSize()
                 if let row = WorkspaceScoping.checkpoint(id, store: store) {
                     if let name = row.label, !name.isEmpty {
-                        Text(name).foregroundStyle(palette.ink)
+                        Text(name).foregroundStyle(palette.ink).truncationMode(.tail)
                     }
-                    if full {
+                    if detail {
                         Text(row.trigger.workspaceTitle).foregroundStyle(palette.ink2)
+                        Text(WorkspaceFormat.day(ns: row.createdAtNs))
+                            .monospacedDigit()
+                            .foregroundStyle(palette.ink2)
                     }
-                    Text(WorkspaceFormat.day(ns: row.createdAtNs))
-                        .monospacedDigit()
-                        .foregroundStyle(palette.ink2)
                 }
             case nil:
                 if scope.isLive, let liveSince {
@@ -541,8 +571,6 @@ private struct SpineReadout: View {
                 }
             }
         }
-        .font(.silo(.small))
-        .fixedSize()
     }
 
     private var parentName: String? {
@@ -669,6 +697,7 @@ private struct CreateCheckpointPopover: View {
 
     @State private var name = ""
     @State private var sending = WorkspaceSending()
+    @State private var refusal: String?
 
     var body: some View {
         let pending = sending.isBusy(store) || WorkspaceActions.isPending(store, .createCheckpoint, computer: computer.id)
@@ -676,6 +705,9 @@ private struct CreateCheckpointPopover: View {
             SectionHeader("New checkpoint of \(computer.name)")
             SiloTextField(placeholder: "Name (optional)", text: $name, compact: true, focusOnAppear: true, onSubmit: create)
                 .padding(.horizontal, 6)
+            if let refusal {
+                WorkspaceNotice(symbol: "exclamationmark.triangle", text: refusal, tone: .alert)
+            }
             HStack(spacing: 6) {
                 Spacer()
                 ActionButton(title: "Cancel", role: .ghost, size: .compact) { dismiss() }
@@ -684,14 +716,19 @@ private struct CreateCheckpointPopover: View {
             }
             .padding(6)
         }
-        .onWorkspaceSendEnd($sending, store: store) {
-            name = ""
-            dismiss()
+        .onWorkspaceSendEnd($sending, store: store) { result in
+            if result.succeeded {
+                name = ""
+                dismiss()
+            } else {
+                refusal = result.refusal
+            }
         }
     }
 
     private func create() {
         guard !sending.isBusy(store) else { return }
+        refusal = nil
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         WorkspaceSending.run(.createCheckpoint(computer: computer.id, name: trimmed.isEmpty ? nil : trimmed), store: store, state: $sending)
     }

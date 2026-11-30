@@ -61,6 +61,9 @@ struct DiffPaneView: View {
         var span: WorkspaceSpan?
         var lines: [PresentedRecordLine] = []
         var receipt: [PresentedFact] = []
+        /// The receipt read holds more facts than the engine sent: how many more, 0 when it did
+        /// not say.
+        var receiptLeftOut: Int?
         var isEmpty: Bool { lines.isEmpty && receipt.isEmpty }
     }
 
@@ -73,7 +76,11 @@ struct DiffPaneView: View {
         case .receipt(let span):
             factScope = scope
             let key = WorkspaceScoping.receiptKey(computer: computerId, span: span)
-            facts.receipt = store.receiptPresentation(key).map { WorkspaceReceiptFacts($0).items.filter { $0.factKind == .fileChange } } ?? []
+            if let presentation = store.receiptPresentation(key) {
+                let all = WorkspaceReceiptFacts(presentation)
+                facts.receipt = all.items.filter { $0.factKind == .fileChange }
+                facts.receiptLeftOut = all.leftOut
+            }
         case .live:
             guard let pair else { return facts }
             factScope = .receipt(ReceiptSpan(from: pair.from, to: pair.to))
@@ -106,6 +113,7 @@ struct DiffPaneView: View {
                             .frame(width: 320)
                         Hairline(vertical: true)
                         DiffFileDetail(
+                            store: store, computerId: computerId,
                             row: rows.first { $0.path == selectedPath } ?? rows[0], lines: facts.lines, span: facts.span)
                     }
                 }
@@ -152,13 +160,17 @@ struct DiffPaneView: View {
     @ViewBuilder
     private func noPairNotice(_ checkpoints: [CheckpointRow]) -> some View {
         let state = store.checkpointsByComputer[computerId]
-        if state?.value == nil, let error = state?.error {
+        if state?.value == nil, let reason = state?.unsupportedReason {
+            WorkspaceNotice(symbol: "info.circle", text: reason)
+        } else if state?.value == nil, let error = state?.error {
             VStack(alignment: .leading, spacing: 8) {
                 WorkspaceNotice(symbol: "exclamationmark.triangle", text: error.userMessage, tone: .alert)
                 ActionButton(title: "Try again", role: .secondary, size: .compact) {
                     Task { await store.loadCheckpoints(computer: computerId) }
                 }
             }
+        } else if state?.value == nil, !store.connectionState.isLive {
+            WorkspaceNotice(symbol: "bolt.horizontal", text: store.connectionState.userMessage)
         } else if state?.value == nil {
             WorkspaceLoadingLine(text: "Reading the checkpoints of this computer")
         } else if case .receipt(let span) = scope {
@@ -177,10 +189,10 @@ struct DiffPaneView: View {
         VStack(alignment: .leading, spacing: 4) {
             if let span = facts.span {
                 WorkspaceSpanNotices(span: span)
-                if facts.receipt.isEmpty, WorkspaceRecordState.blocks(span) {
+                if WorkspaceRecordState.blocks(span) {
                     WorkspaceRecordState(store: store, computerId: computerId, span: span)
                         .padding(.horizontal, WorkspaceMetrics.gutter)
-                } else if facts.isEmpty, span.gapCount == 0, !span.isCut {
+                } else if facts.isEmpty, span.gapCount == 0, !span.isCut, facts.receiptLeftOut == nil {
                     WorkspaceNotice(symbol: "doc", text: "The record holds no file change for this span.")
                         .padding(.horizontal, WorkspaceMetrics.gutter)
                 }
@@ -192,6 +204,14 @@ struct DiffPaneView: View {
                 ForEach(Array(facts.receipt.enumerated()), id: \.offset) { _, fact in
                     DiffFactRow(kind: fact.kind, alert: false, text: fact.text, trailing: nil)
                 }
+            }
+            if let leftOut = facts.receiptLeftOut {
+                WorkspaceNotice(
+                    symbol: "square.and.arrow.up",
+                    text: leftOut > 0
+                        ? "The receipt holds \(leftOut) more facts than shown here. Export it to read all."
+                        : "The receipt holds more facts than shown. Export it to read all.")
+                    .padding(.horizontal, WorkspaceMetrics.gutter)
             }
             if !facts.lines.isEmpty {
                 SectionHeader("File changes in the record")
@@ -467,6 +487,8 @@ extension DiffKind {
 
 /// One file of the diff: what the engine says of it, and the record's lines about the same path.
 private struct DiffFileDetail: View {
+    let store: SiloStore
+    let computerId: UInt64
     let row: DiffRow
     let lines: [PresentedRecordLine]
     let span: WorkspaceSpan?
@@ -496,8 +518,8 @@ private struct DiffFileDetail: View {
                         .padding(.horizontal, -WorkspaceMetrics.gutter)
                 }
                 if matching.isEmpty {
-                    if let span, !span.isRead || !span.window.isResolved {
-                        WorkspaceLoadingLine(text: "Reading the record")
+                    if let span, WorkspaceRecordState.blocks(span) {
+                        WorkspaceRecordState(store: store, computerId: computerId, span: span)
                     } else if let span, span.gapCount == 0, !span.isCut {
                         WorkspaceNotice(symbol: "doc", text: "The record holds no line about this path for this span.")
                     }

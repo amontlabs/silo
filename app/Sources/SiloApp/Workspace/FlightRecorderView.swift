@@ -392,15 +392,16 @@ private struct RecorderModel: Sendable {
     }
 
     /// The rows of `lines` (already those of the window) for a pill and a search. Off the main
-    /// actor; nil once cancelled.
+    /// actor; nil once cancelled. The search ignores case and accents, as Finder does: `resume`
+    /// finds `résumé.txt`.
     @concurrent
     nonisolated static func build(lines: [RecordLine], key: RecorderKey, version: Int) async -> RecorderModel? {
-        let needle = Array(key.search.utf8).map(asciiLower)
+        let query = key.search
         var counts: [RecordPill: Int] = [:]
         var rows: [PresentedRecordLine] = []
         for (index, line) in lines.enumerated() {
-            if index & 511 == 0, Task.isCancelled { return nil }
-            if !needle.isEmpty, !contains(line.raw, needle) { continue }
+            if index & 255 == 0, Task.isCancelled { return nil }
+            if !query.isEmpty, !line.raw.localizedStandardContains(query) { continue }
             let row = PresentedRecordLine(line)
             let group = RecordPill.of(row)
             counts[group, default: 0] += 1
@@ -408,32 +409,6 @@ private struct RecorderModel: Sendable {
             if key.pill == .all || key.pill == group { rows.append(row) }
         }
         return RecorderModel(rows: rows, counts: counts, totalInWindow: lines.count, version: version, key: key)
-    }
-
-    private static func asciiLower(_ byte: UInt8) -> UInt8 {
-        byte >= 0x41 && byte <= 0x5A ? byte | 0x20 : byte
-    }
-
-    /// Whether `text` holds `needle`, ignoring the case of ASCII letters. Bytes, not Unicode
-    /// collation: a line of the record is mostly ASCII, and this keeps 10,000 lines fast.
-    private static func contains(_ text: String, _ needle: [UInt8]) -> Bool {
-        var text = text
-        return text.withUTF8 { hay in
-            let n = needle.count
-            guard n <= hay.count else { return false }
-            let first = needle[0]
-            var i = 0
-            let last = hay.count - n
-            while i <= last {
-                if asciiLower(hay[i]) == first {
-                    var j = 1
-                    while j < n, asciiLower(hay[i + j]) == needle[j] { j += 1 }
-                    if j == n { return true }
-                }
-                i += 1
-            }
-            return false
-        }
     }
 }
 

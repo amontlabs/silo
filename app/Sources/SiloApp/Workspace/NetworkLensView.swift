@@ -174,7 +174,9 @@ private struct AllowedHostsSection: View {
     let computer: ComputerRow
 
     @State private var newHost = ""
+    @State private var sentHost = ""
     @State private var sending = WorkspaceSending()
+    @State private var refusal: String?
     @Environment(\.palette) private var palette
 
     var body: some View {
@@ -190,6 +192,9 @@ private struct AllowedHostsSection: View {
                 ActionButton(title: "Allow", role: .amber, size: .compact, isBusy: sending.isBusy(store), action: allow)
                     .disabled(trimmed.isEmpty)
             }
+            if let refusal {
+                WorkspaceNotice(symbol: "exclamationmark.triangle", text: refusal, tone: .alert)
+            }
             if allowed.isEmpty {
                 WorkspaceNotice(
                     symbol: "list.bullet",
@@ -204,13 +209,25 @@ private struct AllowedHostsSection: View {
                 }
             }
         }
-        .onWorkspaceSendEnd($sending, store: store) { newHost = "" }
+        // The field is cleared only once the host is allowed; on a refusal it keeps the text.
+        .onWorkspaceSendEnd($sending, store: store, reached: {
+            (store.hostsByComputer[computer.id]?.value?.allowed ?? []).contains(sentHost)
+                || (store.projection?.computer(computer.id)?.hosts ?? []).contains(sentHost)
+        }) { result in
+            if result.succeeded {
+                if newHost.trimmingCharacters(in: .whitespacesAndNewlines) == sentHost { newHost = "" }
+            } else {
+                refusal = result.refusal
+            }
+        }
     }
 
     private var trimmed: String { newHost.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     private func allow() {
         guard !trimmed.isEmpty, !sending.isBusy(store) else { return }
+        refusal = nil
+        sentHost = trimmed
         WorkspaceSending.run(.allowHost(computer: computer.id, host: trimmed), store: store, state: $sending)
     }
 }
@@ -390,8 +407,10 @@ private struct PortsSection: View {
     let computer: ComputerRow
 
     @State private var guestPort = ""
+    @State private var sentPort: UInt16?
     @State private var kind: PortKindOption = PortKindOption(kind: .forward)
     @State private var sending = WorkspaceSending()
+    @State private var refusal: String?
 
     var body: some View {
         let ports = (store.projection?.ports ?? []).filter { $0.computer == computer.id }.sorted { $0.guestPort < $1.guestPort }
@@ -406,6 +425,9 @@ private struct PortsSection: View {
                 ActionButton(title: "Open port", role: .secondary, size: .compact, isBusy: sending.isBusy(store), action: open)
                     .disabled(port == nil)
             }
+            if let refusal {
+                WorkspaceNotice(symbol: "exclamationmark.triangle", text: refusal, tone: .alert)
+            }
             if ports.isEmpty {
                 WorkspaceNotice(symbol: "point.3.connected.trianglepath.dotted", text: "No port is open.")
             } else {
@@ -419,7 +441,16 @@ private struct PortsSection: View {
                 }
             }
         }
-        .onWorkspaceSendEnd($sending, store: store) { guestPort = "" }
+        // The field is cleared only once the port shows; on a refusal it keeps the number.
+        .onWorkspaceSendEnd($sending, store: store, reached: {
+            (store.projection?.ports ?? []).contains { $0.computer == computer.id && $0.guestPort == sentPort }
+        }) { result in
+            if result.succeeded {
+                if port == sentPort { guestPort = "" }
+            } else {
+                refusal = result.refusal
+            }
+        }
     }
 
     private var port: UInt16? {
@@ -429,6 +460,8 @@ private struct PortsSection: View {
 
     private func open() {
         guard let port, !sending.isBusy(store) else { return }
+        refusal = nil
+        sentPort = port
         WorkspaceSending.run(.openPort(computer: computer.id, guestPort: port, kind: kind.kind), store: store, state: $sending)
     }
 }
