@@ -353,3 +353,23 @@ as ext4 journal extents alongside the dirty-block log, for cheap checkpoints and
 file facts) and a kernel-only lockless virtio ring for Silo's built-in Linux kernel reports
 (`processes-from-inside-linux`). They are the first entries for `libkrun-patches` and
 `engine-patch-review`.
+
+## Live forks on Apple's framework for Linux-style guests (30 November 2026)
+
+Agent, 30 November 2026, from
+[`research/2026-11-30-kido-reference/`](../../../research/2026-11-30-kido-reference/README.md).
+Section 4 above says no evidence was found for restoring one `Virtualization.framework` saved state
+as a second, separate VM. [kido](https://github.com/kido-sh/kido) (Apache-2.0, commit `8e598c95`)
+implements concurrent live forks from one `saveMachineStateToURL:` file under
+`VZGenericPlatformConfiguration` and `VZLinuxBootLoader` (`vmm/kido-vmm.m`,
+`internal/runtime/snapshot.go`, `vmm/nat_proxy.c`). Each fork clones `vm.vzsave`, `machine.id` and
+`disk.img` on APFS, and puts a stateless 1:1 L2/L3 NAT translator in front so sibling forks keep
+their frozen guest IP and MAC without colliding on `vmnet`. On macOS 27 it implements that
+translator with `VZCustomVirtioDevice` (`supportsSaveRestore = YES`).
+
+This was read in source only and not run on a Mac. It applies to Linux-style guests under
+`VZGenericPlatformConfiguration`, not to macOS guests (`VZMacPlatformConfiguration`). It does not
+change the `libkrun` choice on its own because Apple's framework still runs only on a Mac and still
+does not return freed guest memory to macOS as `libkrun` does. It is worth checking on a Mac only
+if one of `libkrun`'s five measurements fails or if Silo ever needs a save/restore-capable
+`VZCustomVirtioDevice` on macOS 27.

@@ -105,4 +105,5 @@ Read a report only when a note of the plan cites it. Three things to know before
 | [`2026-11-25-write-log/`](2026-11-25-write-log/) | #391 (integrated) | The write log: libkrun's hook, Silo's side of it, and the checkpoint reader |
 | [`2026-11-26-headline-numbers/`](2026-11-26-headline-numbers/) | #439 | The recap's headline numbers, re-run (26 November 2026) |
 | [`2026-11-29-jbd2-benchmark/`](2026-11-29-jbd2-benchmark/) | | The live jbd2 tap against compare-only marks, measured on polarzero's Mac (29 November 2026) |
+| [`2026-11-30-kido-reference/`](2026-11-30-kido-reference/) | | Reference notes from kido: KidoDarwin limits, VZ Linux live forks and ARM64 KVM post-fork checks (30 November 2026) |
 | [`mac-test-kit/`](mac-test-kit/) | #359 | Silo's Mac test kit |

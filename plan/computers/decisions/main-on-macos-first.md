@@ -142,3 +142,17 @@ a macOS main has more ways to fail before the first night (macOS 27, provisionin
 macOS computer, the Keychain over SSH); and B's first morning holds processes and Docker. The
 recommendation stays this answer, with an order of building that leaves the choice open until the
 Mac's tests have run.
+
+## Open-source Darwin (`KidoDarwin`) does not replace a macOS computer (30 November 2026)
+
+Agent, 30 November 2026, from
+[`research/2026-11-30-kido-reference/`](../../../research/2026-11-30-kido-reference/README.md).
+[kido](https://github.com/kido-sh/kido) boots an open-source Darwin guest
+([KidoDarwin](https://github.com/kido-sh/darwin)) in around a second from a ~40 MB image on both
+Apple Silicon and ARM64 Linux, avoiding Apple's two-VM limit and >10 GB restore download because
+`xnu-loader` boots XNU as a Linux-shaped kernel image under `VZLinuxBootLoader` and
+`VZGenericPlatformConfiguration` (or Linux KVM). It does not replace a real macOS computer in Silo.
+It has no Xcode, no `CoreSimulator`, no GUI or AppKit/UIKit/WindowServer
+(`agents-drive-the-screen`), no Rosetta, missing proprietary Apple frameworks, and an unaudited,
+LLM-modified guest `corecrypto` that its own docs warn not to rely on. A macOS main still requires
+real macOS under `VZMacOSBootLoader`, and Ubuntu stays the system for fast Linux computers.

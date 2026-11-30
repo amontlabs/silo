@@ -20,3 +20,17 @@ Recommended: help upstream land it. A copy that drifts costs more at each releas
 from a copied disk already keeps everything the agents wrote.
 
 Split on 22 November 2026 from `libkrun-patches`, which keeps how Silo carries its patches.
+
+## Reference for ARM64 KVM snapshots and post-fork checks (30 November 2026)
+
+Agent, 30 November 2026, from
+[`research/2026-11-30-kido-reference/`](../../../research/2026-11-30-kido-reference/README.md).
+When live memory-snapshot forks arrive on Linux, [kido](https://github.com/kido-sh/kido)
+(Apache-2.0, commit `8e598c95`) gives a compact Rust ARM64 KVM snapshot reference
+(`vmm-linux/src/snapshot.rs`, `vmm-linux/src/virtio/cow.rs`) and five post-fork checks
+(`benchmarks/fork_bench/README.md`) to run beside the clock and randomness checks already noted in
+`checkpoints-with-memory`. Those five checks cover distinct 32-byte `/dev/random` outputs across 10
+concurrent forks, rotated host and guest credentials that reject the snapshot's old tokens,
+distinct MAC addresses with monotonic timer progression and synced UTC wall clock, CoW root disk
+write isolation between sibling forks, and hard disk-quota `ENOSPC` handling with VMM recovery.
+Read in source only, not run.
