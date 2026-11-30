@@ -4,5 +4,6 @@
   "needs": [
     "file-changes-from-outside",
     "sources-number-their-lines"
-  ]
+  ],
+  "verdict": "take"
 }
