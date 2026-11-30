@@ -35,6 +35,9 @@ let package = Package(
             resources: [.copy("Fixtures")]
         ),
         .testTarget(name: "SiloAppTests", dependencies: ["SiloAppCore", "SiloClient"]),
+        // End to end: the store, the client and the library against real engine programs, which
+        // `Scripts/build-engine-lib.sh` and `zig build e2e-engine` build into `app/.zig-out`.
+        .testTarget(name: "SiloE2ETests", dependencies: ["SiloAppCore", "SiloClient"]),
     ],
     swiftLanguageModes: [.v6]
 )
