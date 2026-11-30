@@ -1,11 +1,11 @@
 {
   "asks": "What does the record say when Silo missed something?",
-  "answer": "A source that loses facts or reports records a gap, with the count when it is known. A silence is not a gap: when a source sends nothing for longer than its fixed interval, the recorder writes that it fell silent, as a fact, since a paused computer or a sleeping Mac loses nothing. The source's next line shows whether anything was lost. What Silo shows of a run says how it was captured and how complete it is: a run with a gap in it never looks whole, and while the probe of its computer is silent, the run says so.",
+  "answer": "A source that loses facts or reports, or could not see a stretch, records a gap, with the count when it is known. A silence is not a gap: when a source that could send sends nothing for longer than its fixed interval (counting only while the computer runs and the Mac is awake; pause and sleep are control facts), the recorder writes that it fell silent, as a fact. The source's next line or the end of the count settles whether anything was lost. What Silo shows of a run says how it was captured and how complete it is: a run with a gap in it never looks whole, and while the kernel source or probe of its computer is silent, the run says so.",
   "sets": [
     {
       "in": "record/properties",
       "id": "every-loss-is-a-gap",
-      "says": "Every loss of facts or reports is itself recorded as a gap.",
+      "says": "Every loss of facts or reports, and every stretch a source could not see, is recorded as a gap.",
       "kind": "safety",
       "check": [
         "simulator"

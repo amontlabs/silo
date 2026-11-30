@@ -1,6 +1,6 @@
 {
   "asks": "Which kinds of facts and reports does the record hold?",
-  "answer": "Control, process, file, connection, model call, screen, meter, gap and silence, as the table in the notes gives them. The list is short and fixed, and an extension adds no kind. A process line also gives the processor and memory that a run's processes use while they run, sampled, as a report.",
+  "answer": "A kind says what a line is about, and every line has exactly one: control, process, file, connection, model call, screen, meter, gap, silence or mark, as the table in the notes gives them. Whether a line is a fact or a report is a separate question, fixed by its source and never by its kind. The list is fixed: an extension adds no kind, and a release of Silo adds one only with a new version of the line format. A grant to read names kinds, and the gaps, silences and marks of a source come with every kind that source writes so readers can tell when lines are missing. A count that ended without its final number, a number sent twice under an open count and a damaged part of the record are gaps, not kinds of their own. Deliberate acts on the record itself, such as removing bulky content or cutting a torn tail at start, are control. A process line also gives the processor and memory that a run's processes use while they run, sampled, as a report.",
   "needs": [
     "word-gap"
   ]

@@ -35,10 +35,15 @@ outside disk facts.
 - **Kernel build:** Silo's Linux 6.12 LTS kernel built with `CONFIG_MODULES=n`, `kexec` off,
   `/dev/mem` off, `lockdown=integrity`, and Docker/systemd dependencies built in
   (`CONFIG_CGROUP_BPF`, overlayfs, namespaces, bridge, veth, nftables, binfmt_misc, fuse, loop).
-- **Hooks:** Built-in Silo LSM + tracepoints covering fork/exec/exit, VFS mutations (create,
-  unlink, rename, link, write, `O_TMPFILE`+`linkat`), `mmap` dirtying (`file_modified` /
-  `page_mkwrite`), and socket connects; stamped with monotonic ring sequence number,
-  `(inode, generation)` and ext4 `jbd2` transaction id (`current->journal_info`).
+- **Hooks:** Built-in Silo LSM + tracepoints covering fork/exec/exit (on its own kernel ring count
+  so file floods cannot break run attribution), VFS mutations (create, unlink, rename, link, write,
+  `O_TMPFILE`+`linkat`, plus raw `/dev/vda` device writes with byte range), `mmap` dirtying
+  (`file_modified` / `page_mkwrite`), and socket first-transmit + boundary NIC egress
+  (`net_dev_xmit`, carrying TCP ISN; `tcp_v4_connect` is too early). For ext4 metadata/name ops,
+  read the `jbd2` transaction id from the `jbd2_handle_start` tracepoint in the same task rather
+  than `current->journal_info` (which is `NULL` in VFS LSM and fsnotify hooks); for `fsync`, read
+  the committed `i_datasync_tid`/`i_sync_tid`. Record cgroup moves and `ptrace` as `process`
+  reports; use systemd scopes for per-run CPU/memory totals only, not run membership.
 - **Transport:** Kernel-only lockless shared-memory virtio ring drained by `silo-helper` (never
   blocking inside VFS/LSM locks; drops on full increment an atomic drop counter and emit a `gap`).
   Never use synchronous hypercalls per file event.

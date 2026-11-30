@@ -92,6 +92,10 @@ across Git build (`-j8`), Git checkout, `npm ci` (62k files), Docker build, and 
   every checksum in the transaction verifies; a forged valid transaction using the journal seed is
   caught at retained checkpoints; inode-number reuse under the same name requires generation
   comparison; Linux 7.0 clean mounts restart at `s_head` with `s_sequence + 1`.
+- **Implementation notes from report matching (30 November 2026):** (1) Emit in-place data-block
+  `write` facts immediately at `fsync`/`msync`/mark rather than waiting for the next metadata
+  commit, so synced-write mismatch checks in `matching-reports-to-facts` have a tight check point;
+  (2) emit a `mark` line per committed transaction (plus pause, checkpoint and fixed interval).
 
 ## The earlier choice (22 November 2026)
 

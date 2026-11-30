@@ -75,3 +75,9 @@ with a wait of 3 s, 491 requests were refused with Silo's sentence and the agent
 full, half the waits were over a minute and only 209 operations were tried. With 30 s, the same
 as no limit until 30 s, then refusals. Every waiting line was written once when the recorder came
 back. The room sets how long a stall goes unnoticed; only the wait changes what programs see.
+
+An agent's part, 30 November 2026 (from Fable's protocol review of `sources-number-their-lines`).
+Challenge to note before building: because boundary decisions live in the helper process (`processes`),
+a helper crash while holding unacknowledged decision lines in RAM loses them in an unclosed-count
+gap, violating `nothing-decided-unrecorded`. Either keep buffered decision lines in memory shared
+with the engine (surviving helper crash) or flush before forwarding traffic.

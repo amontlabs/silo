@@ -16,10 +16,15 @@ The options:
 Recommended: said wherever the run is shown. Silo never fills a hole, and a hole you are not shown
 is one you fill yourself.
 
-A silence is not a loss. If your Mac sleeps for an hour while a run is going, the record says the
-probe was silent for that hour, and its next line shows that nothing was lost, so the run still
-looks whole.
+A silence is not a loss. Pause and Mac sleep are recorded as `control` facts and pause the silence
+timer. When a source that should be active stops sending while the computer runs and the Mac is
+awake, the record writes a `silence`, and its next line or the end of its count settles whether
+anything was lost.
 
 ## Notes
 
 The record checks the property with a simulator that has a faulty source.
+
+An agent's part, 30 November 2026. Aligned `every-loss-is-a-gap` with the widened `word-gap`
+polarzero took today, and updated `silence` to stop its timer during pause and Mac sleep per
+polarzero's direction on `sources-number-their-lines`.

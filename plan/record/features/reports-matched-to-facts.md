@@ -29,4 +29,7 @@ feature moved into `mvp` right after `processes-in-the-record` so MVP ties kerne
 disk and network facts and flags mismatches directly. `opinions-beside-the-record` was removed from
 `needs` because it bundles post-MVP extension classifiers; MVP keeps a small built-in opinion slot
 apart from the record for `matched` and `mismatch`, keeping `opinion-stored-apart` and
-`never-shown-as-a-fact`.
+`never-shown-as-a-fact`. Note on the 22 November example above: under `matching-reports-to-facts`,
+a buffered content write to `out.log` gets `mismatch` only once a sync or committed transaction is
+contradicted by the disk fact; hidden writes with no report show as `unattributed` (no report while
+the kernel count had no gap).
