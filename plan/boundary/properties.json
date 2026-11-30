@@ -22,5 +22,21 @@
     "check": [
       "simulator"
     ]
+  },
+  {
+    "id": "secret-value-never-inside",
+    "says": "Silo never puts the real value of a secret into a computer.",
+    "kind": "safety",
+    "check": [
+      "hostile test"
+    ]
+  },
+  {
+    "id": "secret-never-written-down",
+    "says": "The real value of a secret is never written to the record, a log or an event.",
+    "kind": "safety",
+    "check": [
+      "hostile test"
+    ]
   }
 ]
