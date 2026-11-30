@@ -4,6 +4,7 @@ import SwiftUI
 
 /// The model calls and tool calls the record holds for the span shown, grouped by conversation
 /// when the lines name one. Every name, status and number shown is a field of the line itself.
+/// When Silo missed part of the span, the list says it may be incomplete.
 struct TrafficLensView: View {
     let store: SiloStore
     let computerId: UInt64
@@ -13,35 +14,46 @@ struct TrafficLensView: View {
     @Environment(\.palette) private var palette
 
     var body: some View {
-        let state = store.recordsByComputer[computerId]
-        let window = WorkspaceScoping.window(store: store, computer: computerId, scope: scope)
-        let calls = WorkspaceScoping.lines(store: store, computer: computerId, window: window)
+        let span = WorkspaceScoping.span(store: store, computer: computerId, scope: scope)
+        let calls = span.lines
             .filter { $0.kind == .modelCall || $0.kind == .toolCall }
             .map(PresentedRecordLine.init)
-        Group {
-            if state?.value == nil, let reason = state?.unsupportedReason {
-                centered(WorkspaceNotice(symbol: "info.circle", text: reason))
-            } else if state?.value == nil, let error = state?.error {
-                centered(WorkspaceNotice(symbol: "exclamationmark.triangle", text: error.userMessage, tone: .alert))
-            } else if state?.value == nil {
-                centered(WorkspaceLoadingLine(text: "Reading the record"))
-            } else if !window.isResolved {
-                centered(WorkspaceLoadingLine(text: "Reading the times of this receipt"))
-            } else if calls.isEmpty {
-                centered(WorkspaceNotice(symbol: "bubble.left.and.bubble.right", text: "No model or tool traffic recorded for this span yet."))
-            } else {
-                let groups = TrafficGroup.build(calls)
-                let selected = calls.first { $0.id == selection } ?? calls[calls.count - 1]
-                HStack(spacing: 0) {
-                    TrafficList(groups: groups, selection: selected.id) { selection = $0 }
-                        .frame(width: 420)
-                    Hairline(vertical: true)
-                    TrafficInspector(row: selected)
+        let selected = calls.first { $0.id == selection }
+        VStack(spacing: 0) {
+            WorkspaceSpanNotices(span: span)
+            Group {
+                if WorkspaceRecordState.blocks(span) {
+                    centered(WorkspaceRecordState(store: store, computerId: computerId, span: span))
+                } else if calls.isEmpty {
+                    if span.gapCount == 0 && !span.isCut {
+                        centered(WorkspaceNotice(symbol: "bubble.left.and.bubble.right", text: emptyText))
+                    } else {
+                        centered(WorkspaceNotice(symbol: "bubble.left.and.bubble.right", text: "The record held in memory has no model or tool traffic for this span."))
+                    }
+                } else {
+                    HStack(spacing: 0) {
+                        TrafficList(groups: TrafficGroup.build(calls), selection: selected?.id) { selection = $0 }
+                            .frame(width: 420)
+                        Hairline(vertical: true)
+                        if let selected {
+                            TrafficInspector(row: selected)
+                        } else {
+                            Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
+                        }
+                    }
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(palette.canvas)
+        // The newest call is selected once when nothing is; new calls do not move the selection.
+        .task(id: selected == nil ? calls.last?.id : nil) {
+            if selected == nil, let last = calls.last?.id { selection = last }
+        }
+    }
+
+    private var emptyText: String {
+        scope.isLive ? "No model or tool traffic recorded for this span yet." : "No model or tool traffic recorded for this span."
     }
 
     private func centered(_ view: some View) -> some View {
@@ -110,7 +122,7 @@ private enum TrafficText {
 
 private struct TrafficList: View {
     let groups: [TrafficGroup]
-    let selection: UInt64
+    let selection: UInt64?
     let select: (UInt64) -> Void
 
     @Environment(\.palette) private var palette
@@ -128,6 +140,7 @@ private struct TrafficList: View {
                                     TrafficRow(row: row)
                                 }
                                 .buttonStyle(TrafficRowStyle(isSelected: row.id == selection))
+                                .focusEffectDisabled()
                                 .accessibilityAddTraits(row.id == selection ? .isSelected : [])
                                 .id(row.id)
                             }
@@ -137,7 +150,9 @@ private struct TrafficList: View {
                     }
                 }
             }
-            .onAppear { proxy.scrollTo(selection, anchor: .bottom) }
+            .onAppear {
+                if let selection { proxy.scrollTo(selection, anchor: .bottom) }
+            }
         }
     }
 
@@ -228,11 +243,13 @@ private struct TrafficRowBody: View {
     let isSelected: Bool
 
     @State private var hovering = false
+    @Environment(\.isFocused) private var isFocused
     @Environment(\.palette) private var palette
 
     var body: some View {
         configuration.label
             .background(isSelected || configuration.isPressed ? palette.activeFill : (hovering ? palette.hover : .clear))
+            .overlay { FocusRing(visible: isFocused, radius: Metrics.Radius.control).padding(3) }
             .contentShape(Rectangle())
             .onHover { hovering = $0 }
     }

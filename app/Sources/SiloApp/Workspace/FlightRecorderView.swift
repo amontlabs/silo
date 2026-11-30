@@ -265,7 +265,8 @@ enum WorkspaceRecordText {
 // MARK: - Record lens
 
 /// A computer's record, scoped to live or to the receipt open. Lines are an AppKit table, which
-/// stays smooth over the 10,000 lines the store keeps.
+/// stays smooth over the 10,000 lines the store keeps. Pills and search are worked out off the
+/// main actor, the search after a short pause in typing.
 struct FlightRecorderView: View {
     let store: SiloStore
     let computerId: UInt64
@@ -275,21 +276,30 @@ struct FlightRecorderView: View {
     @State private var pill: RecordPill = .all
     @State private var search = ""
     @State private var selection: UInt64?
-    @State private var cache = RecorderCache()
+    @State private var model = RecorderModel.empty
+    @State private var tableFocused = false
     @Environment(\.palette) private var palette
 
     var body: some View {
-        let state = store.recordsByComputer[computerId]
-        let window = WorkspaceScoping.window(store: store, computer: computerId, scope: scope)
-        let model = cache.model(lines: state?.value?.lines ?? [], window: window, pill: pill, search: search)
+        let span = WorkspaceScoping.span(store: store, computer: computerId, scope: scope)
+        let log = span.state?.value
+        let key = RecorderKey(
+            count: log?.lines.count ?? 0, firstSeq: log?.lines.first?.seq, lastSeq: log?.lines.last?.seq,
+            window: span.window, pill: pill, search: search.trimmingCharacters(in: .whitespaces))
+        let isCurrent = model.key == key
         VStack(spacing: 0) {
-            RecorderSubBar(
-                store: store, computerId: computerId, pill: $pill, search: $search, counts: model.counts,
-                state: state)
+            RecorderSubBar(store: store, computerId: computerId, pill: $pill, search: $search, counts: model.counts, state: span.state)
             Hairline()
+            WorkspaceSpanNotices(span: span)
             ZStack {
-                RecorderTable(rows: model.rows, version: model.version, selection: $selection, palette: palette, isActive: isActive)
-                placeholder(state: state, window: window, model: model)
+                RecorderTable(
+                    rows: model.rows, version: model.version, selection: $selection, focused: $tableFocused,
+                    palette: palette, isActive: isActive)
+                    .overlay {
+                        FocusRing(visible: isActive && tableFocused, radius: Metrics.Radius.control)
+                            .padding(3)
+                    }
+                placeholder(span: span, isCurrent: isCurrent)
             }
             if let selection, let row = model.row(seq: selection) {
                 Hairline(color: palette.lineStrong)
@@ -299,27 +309,33 @@ struct FlightRecorderView: View {
         }
         .background(palette.canvas)
         .onExitCommand { selection = nil }
+        .task(id: key) {
+            await refilter(key, lines: span.lines, typed: key.search != model.key?.search && !key.search.isEmpty)
+        }
+    }
+
+    /// Works out the rows for `key` off the main actor. A new search waits for typing to pause;
+    /// a newer key cancels it.
+    private func refilter(_ key: RecorderKey, lines: [RecordLine], typed: Bool) async {
+        if typed {
+            try? await Task.sleep(for: .milliseconds(120))
+            if Task.isCancelled { return }
+        }
+        guard let next = await RecorderModel.build(lines: lines, key: key, version: model.version + 1) else { return }
+        if Task.isCancelled { return }
+        model = next
     }
 
     @ViewBuilder
-    private func placeholder(state: LoadState<RecordLog>?, window: WorkspaceWindow, model: RecorderModel) -> some View {
+    private func placeholder(span: WorkspaceSpan, isCurrent: Bool) -> some View {
         if model.rows.isEmpty {
             Group {
-                if state?.value == nil, let reason = state?.unsupportedReason {
-                    WorkspaceNotice(symbol: "info.circle", text: reason)
-                } else if state?.value == nil, let error = state?.error {
-                    VStack(spacing: 8) {
-                        WorkspaceNotice(symbol: "exclamationmark.triangle", text: error.userMessage, tone: .alert)
-                        ActionButton(title: "Try again", role: .secondary, size: .compact) {
-                            Task { await store.loadRecords(computer: computerId, full: true) }
-                        }
-                    }
-                } else if state?.value == nil {
-                    WorkspaceLoadingLine(text: "Reading the record")
-                } else if !window.isResolved {
-                    WorkspaceLoadingLine(text: "Reading the times of this receipt")
+                if WorkspaceRecordState.blocks(span) {
+                    WorkspaceRecordState(store: store, computerId: computerId, span: span)
+                } else if !isCurrent {
+                    WorkspaceLoadingLine(text: search.isEmpty ? "Reading the record" : "Searching")
                 } else if model.totalInWindow == 0 {
-                    WorkspaceNotice(symbol: "list.bullet", text: scope.isLive ? "No lines in this computer's record yet." : "No lines of the record fall in this receipt.")
+                    WorkspaceNotice(symbol: "list.bullet", text: emptyText(span))
                 } else {
                     WorkspaceNotice(symbol: "line.3.horizontal.decrease", text: "No lines match.")
                 }
@@ -329,55 +345,35 @@ struct FlightRecorderView: View {
             .background(palette.canvas)
         }
     }
-}
 
-/// The lines on show, and how many each pill holds. Worked out again only when the lines, the
-/// receipt, the pill or the search change, never on another redraw.
-@MainActor
-private final class RecorderCache {
-    private struct Key: Equatable {
-        let count: Int
-        let firstSeq: UInt64?
-        let lastSeq: UInt64?
-        let window: WorkspaceWindow
-        let pill: RecordPill
-        let search: String
-    }
-
-    private var key: Key?
-    private var current = RecorderModel(rows: [], counts: [:], totalInWindow: 0, version: 0)
-    private var version = 0
-
-    func model(lines: [RecordLine], window: WorkspaceWindow, pill: RecordPill, search: String) -> RecorderModel {
-        let query = search.trimmingCharacters(in: .whitespaces)
-        let key = Key(count: lines.count, firstSeq: lines.first?.seq, lastSeq: lines.last?.seq, window: window, pill: pill, search: query)
-        if key == self.key { return current }
-        self.key = key
-        version += 1
-        var counts: [RecordPill: Int] = [:]
-        var rows: [PresentedRecordLine] = []
-        var total = 0
-        for line in lines where window == .live || window.contains(line.timeNs) {
-            total += 1
-            if !query.isEmpty, line.raw.range(of: query, options: [.caseInsensitive, .diacriticInsensitive]) == nil { continue }
-            let row = PresentedRecordLine(line)
-            let group = RecordPill.of(row)
-            counts[group, default: 0] += 1
-            counts[.all, default: 0] += 1
-            if pill == .all || pill == group { rows.append(row) }
-        }
-        current = RecorderModel(rows: rows, counts: counts, totalInWindow: total, version: version)
-        return current
+    /// No line in the span: said plainly only when nothing is known to be missing.
+    private func emptyText(_ span: WorkspaceSpan) -> String {
+        if span.isCut { return "The lines of this span are older than those held in memory." }
+        if span.gapCount > 0 { return "No line was recorded in this span, and Silo missed part of it." }
+        return scope.isLive ? "No lines in this computer's record yet." : "No lines of the record fall in this receipt."
     }
 }
 
-private struct RecorderModel {
+/// What the rows on show were worked out from.
+private struct RecorderKey: Hashable, Sendable {
+    let count: Int
+    let firstSeq: UInt64?
+    let lastSeq: UInt64?
+    let window: WorkspaceWindow
+    let pill: RecordPill
+    let search: String
+}
+
+private struct RecorderModel: Sendable {
     /// Oldest first, by `seq`.
     let rows: [PresentedRecordLine]
     let counts: [RecordPill: Int]
     /// Lines in the window before any pill or search.
     let totalInWindow: Int
     let version: Int
+    let key: RecorderKey?
+
+    static let empty = RecorderModel(rows: [], counts: [:], totalInWindow: 0, version: 0, key: nil)
 
     func row(seq: UInt64) -> PresentedRecordLine? {
         let i = RecorderModel.lowerBound(rows, seq)
@@ -393,6 +389,51 @@ private struct RecorderModel {
             if rows[mid].id < seq { low = mid + 1 } else { high = mid }
         }
         return low
+    }
+
+    /// The rows of `lines` (already those of the window) for a pill and a search. Off the main
+    /// actor; nil once cancelled.
+    @concurrent
+    nonisolated static func build(lines: [RecordLine], key: RecorderKey, version: Int) async -> RecorderModel? {
+        let needle = Array(key.search.utf8).map(asciiLower)
+        var counts: [RecordPill: Int] = [:]
+        var rows: [PresentedRecordLine] = []
+        for (index, line) in lines.enumerated() {
+            if index & 511 == 0, Task.isCancelled { return nil }
+            if !needle.isEmpty, !contains(line.raw, needle) { continue }
+            let row = PresentedRecordLine(line)
+            let group = RecordPill.of(row)
+            counts[group, default: 0] += 1
+            counts[.all, default: 0] += 1
+            if key.pill == .all || key.pill == group { rows.append(row) }
+        }
+        return RecorderModel(rows: rows, counts: counts, totalInWindow: lines.count, version: version, key: key)
+    }
+
+    private static func asciiLower(_ byte: UInt8) -> UInt8 {
+        byte >= 0x41 && byte <= 0x5A ? byte | 0x20 : byte
+    }
+
+    /// Whether `text` holds `needle`, ignoring the case of ASCII letters. Bytes, not Unicode
+    /// collation: a line of the record is mostly ASCII, and this keeps 10,000 lines fast.
+    private static func contains(_ text: String, _ needle: [UInt8]) -> Bool {
+        var text = text
+        return text.withUTF8 { hay in
+            let n = needle.count
+            guard n <= hay.count else { return false }
+            let first = needle[0]
+            var i = 0
+            let last = hay.count - n
+            while i <= last {
+                if asciiLower(hay[i]) == first {
+                    var j = 1
+                    while j < n, asciiLower(hay[i + j]) == needle[j] { j += 1 }
+                    if j == n { return true }
+                }
+                i += 1
+            }
+            return false
+        }
     }
 }
 
@@ -575,11 +616,13 @@ private struct RecorderTable: NSViewRepresentable {
     /// Changes whenever `rows` do: the table compares this, not the rows.
     let version: Int
     @Binding var selection: UInt64?
+    /// Whether the table has the keyboard focus, for the focus ring drawn around it.
+    @Binding var focused: Bool
     let palette: Palette
     let isActive: Bool
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(selection: $selection)
+        Coordinator(selection: $selection, focused: $focused)
     }
 
     func makeNSView(context: Context) -> NSScrollView {
@@ -625,23 +668,30 @@ private struct RecorderTable: NSViewRepresentable {
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         context.coordinator.selection = $selection
+        context.coordinator.focused = $focused
         context.coordinator.update(rows: rows, version: version, selected: selection, palette: palette, isActive: isActive)
     }
 
     @MainActor
     final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
         var selection: Binding<UInt64?>
+        var focused: Binding<Bool>
         private var rows: [PresentedRecordLine] = []
         private var version = -1
         private var palette: Palette?
+        private var lastSelected: UInt64?
+        /// A line was just selected: it is brought into view once the inspector has taken its
+        /// room under the table.
+        private var revealSelection = false
         /// True while the coordinator itself changes the table, so the selection it sets is not
         /// written back.
         private var isSyncing = false
         private weak var table: RecorderTableView?
         private weak var scroll: NSScrollView?
 
-        init(selection: Binding<UInt64?>) {
+        init(selection: Binding<UInt64?>, focused: Binding<Bool>) {
             self.selection = selection
+            self.focused = focused
         }
 
         fileprivate func attach(table: RecorderTableView, scroll: NSScrollView) {
@@ -650,6 +700,15 @@ private struct RecorderTable: NSViewRepresentable {
             table.dataSource = self
             table.delegate = self
             table.observeScrolling(of: scroll)
+            table.onFocusChange = { [weak self] isFocused in
+                guard let binding = self?.focused else { return }
+                Task { @MainActor in
+                    if binding.wrappedValue != isFocused { binding.wrappedValue = isFocused }
+                }
+            }
+            scroll.postsFrameChangedNotifications = true
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(scrollFrameChanged), name: NSView.frameDidChangeNotification, object: scroll)
         }
 
         func update(rows incoming: [PresentedRecordLine], version: Int, selected: UInt64?, palette: Palette, isActive: Bool) {
@@ -666,6 +725,25 @@ private struct RecorderTable: NSViewRepresentable {
                 apply(incoming)
             }
             syncSelection(selected)
+            if selected != lastSelected {
+                lastSelected = selected
+                if selected != nil {
+                    revealSelection = true
+                    // When the inspector is already open the table keeps its size: bring the
+                    // line into view after this update.
+                    Task { @MainActor [weak self] in self?.reveal() }
+                }
+            }
+        }
+
+        @objc private func scrollFrameChanged() {
+            reveal()
+        }
+
+        private func reveal() {
+            guard revealSelection, let table, table.selectedRow >= 0 else { return }
+            revealSelection = false
+            table.scrollRowToVisible(table.selectedRow)
         }
 
         // MARK: Rows
@@ -799,7 +877,8 @@ private struct RecorderTable: NSViewRepresentable {
     }
 }
 
-/// Adds what an AppKit table lacks: a hovered row, and Esc to clear the selection.
+/// Adds what an AppKit table lacks: a hovered row, Esc to clear the selection, and word of when
+/// it takes or loses the keyboard focus.
 private final class RecorderTableView: NSTableView {
     private static let escapeKeyCode: UInt16 = 53
 
@@ -816,11 +895,30 @@ private final class RecorderTableView: NSTableView {
         }
     }
 
+    var onFocusChange: ((Bool) -> Void)?
+
     private(set) var hoveredRow = -1
     private var hoverArea: NSTrackingArea?
     private var isLiveScrolling = false
 
     override var acceptsFirstResponder: Bool { isInteractive }
+
+    override func becomeFirstResponder() -> Bool {
+        let became = super.becomeFirstResponder()
+        if became { focusChanged(true) }
+        return became
+    }
+
+    override func resignFirstResponder() -> Bool {
+        let resigned = super.resignFirstResponder()
+        if resigned { focusChanged(false) }
+        return resigned
+    }
+
+    private func focusChanged(_ isFocused: Bool) {
+        onFocusChange?(isFocused)
+        if selectedRow >= 0 { rowView(atRow: selectedRow, makeIfNecessary: false)?.needsDisplay = true }
+    }
 
     override func keyDown(with event: NSEvent) {
         if event.keyCode == Self.escapeKeyCode, selectedRow >= 0 {
@@ -917,7 +1015,8 @@ private final class RecorderTableView: NSTableView {
     }
 }
 
-/// Draws a gap's amber wash, the hover and the selection across the whole row.
+/// Draws a gap's amber wash, the hover and the selection across the whole row. The selection is
+/// full only while the table has the focus in the key window.
 private final class RecorderRowView: NSTableRowView {
     static let reuseIdentifier = NSUserInterfaceItemIdentifier("RecorderRow")
 
@@ -968,8 +1067,8 @@ private final class RecorderRowView: NSTableRowView {
             palette.nsAmberWash.setFill()
             bounds.fill(using: .sourceOver)
         }
-        let isKey = window?.isKeyWindow ?? false
-        (isKey ? palette.nsActiveFill : palette.nsInactiveActiveFill).setFill()
+        let isActive = (window?.isKeyWindow ?? false) && superview != nil && window?.firstResponder === superview
+        (isActive ? palette.nsActiveFill : palette.nsInactiveActiveFill).setFill()
         bounds.fill(using: .sourceOver)
     }
 

@@ -7,7 +7,8 @@ import SwiftUI
 ///
 /// - A click on a checkpoint `#B` opens the receipt that ends at `#B`.
 /// - A Shift-click, or a drag from `#A` to `#B`, opens the receipt between them.
-/// - The square at the left of a fork is the checkpoint it was made from, on its base computer.
+/// - The mark below the line at the left of a fork is the checkpoint it was made from, on its
+///   base computer.
 /// - `+` saves a checkpoint; `Live` goes back to the computer live.
 struct CheckpointSpineView: View {
     let store: SiloStore
@@ -15,8 +16,9 @@ struct CheckpointSpineView: View {
     let scope: ComputerScope
 
     @State private var hovered: SpineTarget?
-    /// The node last clicked without Shift: where a Shift-click stretches a receipt from.
-    @State private var anchor: SpineTarget?
+    /// The node last clicked without Shift, and the scope that click opened: a Shift-click
+    /// stretches from it only while that scope is still the one shown.
+    @State private var anchor: SpineAnchor?
     @State private var drag: SpineDrag?
     @State private var showsPicker = false
     @State private var showsCreate = false
@@ -31,12 +33,18 @@ struct CheckpointSpineView: View {
                 ZStack(alignment: .leading) {
                     canvas(checkpoints: checkpoints, layout: layout)
                     if layout.hiddenCount > 0 {
-                        Button("+\(layout.hiddenCount)") { showsPicker = true }
-                            .buttonStyle(ActionButtonStyle(role: .ghost, compact: true))
-                            .focusEffectDisabled()
-                            .font(.siloMono(.small))
-                            .help("\(layout.hiddenCount) earlier checkpoints")
-                            .padding(.leading, 2)
+                        // Its own slot at the left of the line, which no node uses.
+                        Button {
+                            showsPicker = true
+                        } label: {
+                            Text(verbatim: "+\(layout.hiddenCount)")
+                                .font(.siloMono(.small, weight: .medium))
+                        }
+                        .buttonStyle(ActionButtonStyle(role: .ghost, compact: true))
+                        .focusEffectDisabled()
+                        .frame(width: layout.overflowWidth - 4)
+                        .help("\(layout.hiddenCount) earlier checkpoints")
+                        .accessibilityLabel("\(layout.hiddenCount) earlier checkpoints")
                     }
                 }
             }
@@ -44,16 +52,6 @@ struct CheckpointSpineView: View {
             .frame(minWidth: 96, maxWidth: SpineLayout.idealWidth(count: checkpoints.count, origin: computer.parentCheckpoint))
             .frame(height: WorkspaceMetrics.barHeight)
             .layoutPriority(1)
-            .accessibilityElement()
-            .accessibilityLabel("Checkpoints")
-            .accessibilityValue(accessibilityValue)
-            .accessibilityAdjustableAction { direction in
-                switch direction {
-                case .increment: step(1, checkpoints: checkpoints)
-                case .decrement: step(-1, checkpoints: checkpoints)
-                @unknown default: break
-                }
-            }
 
             IconButton(symbol: "arrow.left.and.right", title: "Pick a receipt", compact: true, isOn: showsPicker) {
                 showsPicker.toggle()
@@ -62,12 +60,15 @@ struct CheckpointSpineView: View {
                 SpinePicker(store: store, computer: computer, checkpoints: checkpoints) { showsPicker = false }
             }
 
-            SpineReadout(hovered: hovered, scope: scope, liveSince: checkpoints.last?.id, store: store)
-                .frame(minWidth: 0, maxWidth: 200, alignment: .leading)
+            SpineReadout(hovered: hovered, scope: scope, liveSince: checkpoints.last?.id, computer: computer, store: store)
+                .frame(minWidth: 140, maxWidth: 220, alignment: .leading)
 
             Spacer(minLength: 0)
             createButton
             liveButton
+        }
+        .onChange(of: scope) {
+            if anchor?.scope != scope { anchor = nil }
         }
     }
 
@@ -94,18 +95,32 @@ struct CheckpointSpineView: View {
         .gesture(
             DragGesture(minimumDistance: 6)
                 .onChanged { value in
+                    // Far above or below the line, the drag is let go of.
+                    guard abs(value.translation.height) <= SpineLayout.dragBand else {
+                        drag = nil
+                        return
+                    }
                     guard let current = layout.target(at: value.location.x, checkpoints: checkpoints),
                           let start = drag?.start ?? layout.target(at: value.startLocation.x, checkpoints: checkpoints)
                     else { return }
                     drag = SpineDrag(start: start, current: current)
                 }
-                .onEnded { _ in
-                    if let drag, drag.start != drag.current {
-                        openSpan(drag.start, drag.current, checkpoints: checkpoints)
-                    }
-                    drag = nil
+                .onEnded { value in
+                    defer { drag = nil }
+                    guard abs(value.translation.height) <= SpineLayout.dragBand, let drag, drag.start != drag.current else { return }
+                    openSpan(drag.start, drag.current, checkpoints: checkpoints)
                 }
         )
+        .accessibilityElement()
+        .accessibilityLabel("Checkpoints")
+        .accessibilityValue(accessibilityValue)
+        .accessibilityAdjustableAction { direction in
+            switch direction {
+            case .increment: step(1, checkpoints: checkpoints)
+            case .decrement: step(-1, checkpoints: checkpoints)
+            @unknown default: break
+            }
+        }
     }
 
     // MARK: Controls
@@ -153,15 +168,15 @@ struct CheckpointSpineView: View {
 
     // MARK: Acting
 
-    private var currentEnd: SpineTarget? {
-        if case .receipt(let span) = scope { return .checkpoint(span.to) }
-        return nil
-    }
-
     private func activate(_ target: SpineTarget, extending: Bool, checkpoints: [CheckpointRow]) {
-        if extending, let from = anchor ?? currentEnd, from != target {
-            openSpan(from, target, checkpoints: checkpoints)
-            return
+        // A fork with no checkpoint of its own has nothing to open from its base checkpoint.
+        if case .origin = target, checkpoints.isEmpty { return }
+        if extending {
+            let from = anchor.flatMap { $0.scope == scope ? $0.target : nil } ?? currentEnd
+            if let from, from != target {
+                openSpan(from, target, checkpoints: checkpoints)
+                return
+            }
         }
         switch target {
         case .checkpoint(let id):
@@ -172,7 +187,12 @@ struct CheckpointSpineView: View {
                 store.openReceipt(computer: computer.id, span: ReceiptSpan(from: base, to: last.id))
             }
         }
-        anchor = target
+        anchor = SpineAnchor(target: target, scope: store.scope(of: computer.id))
+    }
+
+    private var currentEnd: SpineTarget? {
+        if case .receipt(let span) = scope { return .checkpoint(span.to) }
+        return nil
     }
 
     /// Opens the receipt between two nodes, the older first.
@@ -224,21 +244,27 @@ private enum SpineTarget: Hashable, Sendable {
     }
 }
 
+private struct SpineAnchor: Equatable {
+    let target: SpineTarget
+    let scope: ComputerScope
+}
+
 private struct SpineDrag: Equatable {
     let start: SpineTarget
     let current: SpineTarget
 }
 
 /// Where each node sits. Nodes keep at least `minSpacing` apart: when they do not all fit, the
-/// oldest are left to the picker and a `+N` button stands in their place.
+/// oldest are left to the picker and a `+N` button takes a slot of its own at the left.
 private struct SpineLayout {
     static let padding: CGFloat = 8
     static let maxSpacing: CGFloat = 28
     static let minSpacing: CGFloat = 12
-    static let overflowWidth: CGFloat = 34
-    static let originSpacing: CGFloat = 20
+    static let originSpacing: CGFloat = 22
     /// The track that runs on past the last checkpoint toward the live end.
     static let tail: CGFloat = 16
+    /// How far above or below the line a drag may end and still open a span.
+    static let dragBand: CGFloat = 36
 
     let width: CGFloat
     let count: Int
@@ -247,6 +273,7 @@ private struct SpineLayout {
     let startX: CGFloat
     let originX: CGFloat?
     let origin: UInt64?
+    let overflowWidth: CGFloat
 
     var hiddenCount: Int { firstShown }
 
@@ -258,6 +285,8 @@ private struct SpineLayout {
     init(width: CGFloat, count: Int, origin: UInt64?) {
         self.width = width
         self.count = count
+        // Room for `+` and as many digits as the count has, the most the button can need.
+        overflowWidth = 22 + 7.5 * CGFloat(String(count).count)
         let usable = max(0, width - 2 * Self.padding - Self.tail)
         let originRoom = origin == nil ? 0 : Self.originSpacing
         let fullSpacing = count > 1 ? (usable - originRoom) / CGFloat(count - 1) : Self.maxSpacing
@@ -265,18 +294,18 @@ private struct SpineLayout {
             firstShown = 0
             spacing = min(Self.maxSpacing, max(fullSpacing, 0))
             self.origin = origin
-            originX = origin == nil ? nil : Self.padding
+            originX = origin == nil ? nil : Self.padding + 4
             startX = Self.padding + originRoom
         } else {
             // Too many to show: the newest that fit, after the `+N` button. The base checkpoint
             // of a fork is then in the picker too.
-            let room = max(0, usable - Self.overflowWidth)
+            let room = max(0, usable - overflowWidth)
             let fit = max(1, Int(room / Self.minSpacing) + 1)
             firstShown = max(0, count - fit)
             spacing = Self.minSpacing
             self.origin = nil
             originX = nil
-            startX = Self.padding + Self.overflowWidth
+            startX = overflowWidth + Self.padding
         }
     }
 
@@ -289,7 +318,7 @@ private struct SpineLayout {
     func target(at pointX: CGFloat, checkpoints: [CheckpointRow]) -> SpineTarget? {
         let reach = min(10, max(spacing / 2, 6))
         if let originX, let origin, abs(pointX - originX) <= reach { return .origin(origin) }
-        guard count > firstShown else { return nil }
+        guard count > firstShown, pointX >= startX - reach else { return nil }
         let raw = ((pointX - startX) / max(spacing, 1)).rounded() + CGFloat(firstShown)
         let index = min(max(Int(raw), firstShown), count - 1)
         guard abs(pointX - x(index)) <= reach, checkpoints.indices.contains(index) else { return nil }
@@ -297,8 +326,8 @@ private struct SpineLayout {
     }
 }
 
-/// Draws the spine: the track, the receipt open as an amber band, and one mark per checkpoint,
-/// shaped by how it was taken.
+/// Draws the spine: the track, the receipt open as an amber band, one mark per checkpoint shaped
+/// by how it was taken, and for a fork the base computer's line below with its checkpoint.
 private struct SpinePicture {
     let checkpoints: [CheckpointRow]
     let layout: SpineLayout
@@ -309,10 +338,13 @@ private struct SpinePicture {
     let palette: Palette
     let pixel: CGFloat
 
+    /// How far below the track the base computer's line runs.
+    private static let originDrop: CGFloat = 7
+
     func draw(in context: inout GraphicsContext, size: CGSize) {
         let midY = (size.height / 2).rounded(.down)
         let centerY = midY + pixel / 2
-        let firstX = layout.originX ?? (checkpoints.isEmpty ? SpineLayout.padding : layout.x(layout.firstShown))
+        let firstX = layout.originX.map { $0 + 10 } ?? (checkpoints.isEmpty ? layout.startX : layout.x(layout.firstShown))
         let endX = size.width - SpineLayout.padding
 
         // The track up to the last checkpoint, then dashed on to the live end.
@@ -332,7 +364,7 @@ private struct SpinePicture {
         drawBand(in: &context, centerY: centerY)
 
         if let originX = layout.originX, let origin = layout.origin {
-            drawOrigin(in: &context, x: originX, centerY: centerY, isEnd: bandFrom == .origin(origin))
+            drawOrigin(in: &context, x: originX, centerY: centerY, isStart: bandFrom == .origin(origin))
         }
         for index in layout.firstShown..<checkpoints.count {
             drawCheckpoint(checkpoints[index], x: layout.x(index), centerY: centerY, in: &context)
@@ -372,20 +404,34 @@ private struct SpinePicture {
         // A start the spine does not show (an older checkpoint, or one on another computer)
         // runs the band to the left edge.
         let fromX = bandFrom.flatMap(xOf) ?? SpineLayout.padding
-        let rect = CGRect(x: min(fromX, toX) - 5, y: centerY - 5, width: abs(toX - fromX) + 10, height: 10)
-        let shape = Path(roundedRect: rect, cornerRadius: 5, style: .continuous)
+        let rect = CGRect(x: min(fromX, toX) - 6, y: centerY - 6, width: abs(toX - fromX) + 12, height: 12)
+        let shape = Path(roundedRect: rect, cornerRadius: 6, style: .continuous)
         context.fill(shape, with: .color(palette.amberWash))
-        context.stroke(shape, with: .color(palette.amber.opacity(0.7)), lineWidth: 1)
+        context.stroke(shape, with: .color(palette.amber), lineWidth: 1)
     }
 
-    private func drawOrigin(in context: inout GraphicsContext, x: CGFloat, centerY: CGFloat, isEnd: Bool) {
-        let side: CGFloat = 7
-        let square = CGRect(x: x - side / 2, y: centerY - side / 2, width: side, height: side)
-        if case .origin = hovered {
-            context.fill(Path(ellipseIn: square.insetBy(dx: -5, dy: -5)), with: .color(palette.hover))
+    /// The base computer's line, passing under the track, its checkpoint as a dot on it, and the
+    /// tick that climbs from that dot into the fork's own track.
+    private func drawOrigin(in context: inout GraphicsContext, x: CGFloat, centerY: CGFloat, isStart: Bool) {
+        let y = centerY + Self.originDrop
+        var base = Path()
+        base.move(to: CGPoint(x: max(0, x - 8), y: y))
+        base.addLine(to: CGPoint(x: x + 5, y: y))
+        context.stroke(base, with: .color(palette.lineStrong), lineWidth: 1)
+        var tick = Path()
+        tick.move(to: CGPoint(x: x, y: y))
+        tick.addQuadCurve(to: CGPoint(x: x + 10, y: centerY), control: CGPoint(x: x + 8, y: y))
+        context.stroke(tick, with: .color(palette.ink3), style: StrokeStyle(lineWidth: 1, lineCap: .round))
+        // A fork with no checkpoint of its own opens nothing from here, so it shows no hover.
+        if case .origin = hovered, !checkpoints.isEmpty {
+            context.fill(Path(ellipseIn: CGRect(x: x - 7, y: y - 7, width: 14, height: 14)), with: .color(palette.hover))
         }
-        context.fill(Path(square), with: .color(isEnd ? palette.ink : palette.plane))
-        context.stroke(Path(square.insetBy(dx: 0.625, dy: 0.625)), with: .color(palette.ink2), lineWidth: 1.25)
+        let r: CGFloat = 2.75
+        let dot = Path(ellipseIn: CGRect(x: x - r, y: y - r, width: 2 * r, height: 2 * r))
+        context.fill(dot, with: .color(isStart ? palette.ink : palette.ink2))
+        if isStart {
+            context.stroke(Path(ellipseIn: CGRect(x: x - r - 2.5, y: y - r - 2.5, width: 2 * r + 5, height: 2 * r + 5)), with: .color(palette.ink), lineWidth: 1)
+        }
     }
 
     private func drawCheckpoint(_ row: CheckpointRow, x: CGFloat, centerY: CGFloat, in context: inout GraphicsContext) {
@@ -400,35 +446,47 @@ private struct SpinePicture {
             context.fill(Path(ellipseIn: CGRect(x: x - 9, y: centerY - 9, width: 18, height: 18)), with: .color(palette.hover))
         }
         let stroke = isEnd || isStart || isHovered ? palette.ink : palette.ink2
-        let fill = isEnd ? palette.ink : palette.plane
+        // The mark keeps its shape and fill, whichever end it is: an asked checkpoint is a
+        // hollow dot, a scheduled one a small solid dot, one saved before a restore or a drop a
+        // hollow square.
         let shape: Path
+        let radius: CGFloat
         var solid = false
         switch row.trigger {
         case .asked:
-            let r: CGFloat = isEnd ? 4.5 : 4
-            shape = Path(ellipseIn: CGRect(x: x - r, y: centerY - r, width: 2 * r, height: 2 * r))
+            radius = 4
+            shape = Path(ellipseIn: CGRect(x: x - radius, y: centerY - radius, width: 2 * radius, height: 2 * radius))
         case .scheduled:
-            let r: CGFloat = isEnd ? 4 : 3
-            shape = Path(ellipseIn: CGRect(x: x - r, y: centerY - r, width: 2 * r, height: 2 * r))
+            radius = 3
+            shape = Path(ellipseIn: CGRect(x: x - radius, y: centerY - radius, width: 2 * radius, height: 2 * radius))
             solid = true
         case .beforeRestore, .beforeDrop:
-            // Saved on its own before a restore or a drop: a square, not a dot.
-            let side: CGFloat = isEnd ? 8 : 7
-            shape = Path(CGRect(x: x - side / 2, y: centerY - side / 2, width: side, height: side))
+            radius = 3.5
+            shape = Path(CGRect(x: x - radius, y: centerY - radius, width: 2 * radius, height: 2 * radius))
         }
-        context.fill(shape, with: .color(solid && !isEnd ? stroke : fill))
+        context.fill(shape, with: .color(solid ? stroke : palette.plane))
         context.stroke(shape, with: .color(stroke), lineWidth: 1.25)
+        // The ends of the open receipt carry a ring around the mark: solid at the end, thin at
+        // the start.
+        if isEnd || isStart {
+            let ring = radius + 3
+            context.stroke(
+                Path(ellipseIn: CGRect(x: x - ring, y: centerY - ring, width: 2 * ring, height: 2 * ring)),
+                with: .color(isEnd ? palette.ink : palette.ink2), lineWidth: isEnd ? 1.5 : 1)
+        }
     }
 }
 
 // MARK: - Readout
 
-/// A fixed slot beside the spine: what the pointer is over, or else what the computer is open on.
+/// A fixed slot beside the spine: what the pointer is over, or what live is. In a receipt it
+/// stays empty until a node is hovered: the strip under the bar names the receipt.
 private struct SpineReadout: View {
     let hovered: SpineTarget?
     let scope: ComputerScope
     /// The last checkpoint: live is the work since it.
     let liveSince: UInt64?
+    let computer: ComputerRow
     let store: SiloStore
 
     @Environment(\.palette) private var palette
@@ -446,7 +504,20 @@ private struct SpineReadout: View {
     private func line(full: Bool) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 5) {
             switch hovered {
-            case .checkpoint(let id), .origin(let id):
+            case .origin(let id):
+                Text("Fork from").foregroundStyle(palette.ink2)
+                if let parent = parentName {
+                    Text(parent).foregroundStyle(palette.ink)
+                }
+                Text(verbatim: "#\(id)")
+                    .font(.siloMono(.small, weight: .medium))
+                    .foregroundStyle(palette.ink)
+                if full, let row = WorkspaceScoping.checkpoint(id, store: store) {
+                    Text(WorkspaceFormat.day(ns: row.createdAtNs))
+                        .monospacedDigit()
+                        .foregroundStyle(palette.ink2)
+                }
+            case .checkpoint(let id):
                 Text(verbatim: "#\(id)")
                     .font(.siloMono(.small, weight: .medium))
                     .foregroundStyle(palette.ink)
@@ -460,28 +531,22 @@ private struct SpineReadout: View {
                     Text(WorkspaceFormat.day(ns: row.createdAtNs))
                         .monospacedDigit()
                         .foregroundStyle(palette.ink2)
-                } else if case .origin = hovered {
-                    Text("Fork point").foregroundStyle(palette.ink2)
                 }
             case nil:
-                switch scope {
-                case .live:
-                    if let liveSince {
-                        Text("Since").foregroundStyle(palette.ink2)
-                        Text(verbatim: "#\(liveSince)")
-                            .font(.siloMono(.small, weight: .medium))
-                            .foregroundStyle(palette.ink2)
-                    }
-                case .receipt(let span):
-                    Text("Receipt").foregroundStyle(palette.amberText)
-                    Text(span.spanText)
+                if scope.isLive, let liveSince {
+                    Text("Since").foregroundStyle(palette.ink2)
+                    Text(verbatim: "#\(liveSince)")
                         .font(.siloMono(.small, weight: .medium))
-                        .foregroundStyle(palette.ink)
+                        .foregroundStyle(palette.ink2)
                 }
             }
         }
         .font(.silo(.small))
         .fixedSize()
+    }
+
+    private var parentName: String? {
+        store.parentComputerId(for: computer).flatMap { store.observedComputerNames[$0] }
     }
 }
 
@@ -505,13 +570,22 @@ private struct SpinePicker: View {
     @Environment(\.palette) private var palette
 
     var body: some View {
+        let state = store.checkpointsByComputer[computer.id]
         WorkspacePopover(width: 340) {
             HStack {
                 SlidingControl(options: Mode.allCases, selection: $mode, title: { $0.title }, compact: true)
                 Spacer()
             }
             .padding(.bottom, 4)
-            if checkpoints.isEmpty && computer.parentCheckpoint == nil {
+            if state?.value == nil {
+                if let error = state?.error {
+                    WorkspaceNotice(symbol: "exclamationmark.triangle", text: error.userMessage, tone: .alert)
+                } else if let reason = state?.unsupportedReason {
+                    WorkspaceNotice(symbol: "info.circle", text: reason)
+                } else {
+                    WorkspaceLoadingLine(text: "Reading the checkpoints")
+                }
+            } else if checkpoints.isEmpty {
                 WorkspaceNotice(symbol: "info.circle", text: "\(computer.name) has no checkpoint yet.")
             } else {
                 ScrollView {
@@ -522,14 +596,14 @@ private struct SpinePicker: View {
                             } label: {
                                 WorkspaceCheckpointLine(row: row, selected: from == row.id, mark: from == row.id ? "From" : nil)
                             }
-                            .buttonStyle(WorkspaceMenuRowStyle())
+                            .workspaceMenuRow()
                         }
                         if let base = computer.parentCheckpoint {
                             Button {
                                 pick(base)
                             } label: {
                                 HStack(spacing: 8) {
-                                    Image(systemName: "square")
+                                    Image(systemName: "arrow.turn.right.up")
                                         .font(.system(size: 9, weight: .medium))
                                         .foregroundStyle(palette.ink3)
                                         .accessibilityHidden(true)
@@ -543,7 +617,7 @@ private struct SpinePicker: View {
                                     }
                                 }
                             }
-                            .buttonStyle(WorkspaceMenuRowStyle())
+                            .workspaceMenuRow()
                             .disabled(mode == .ending)
                         }
                     }
@@ -556,7 +630,7 @@ private struct SpinePicker: View {
 
     private var baseName: String {
         let parent = store.parentComputerId(for: computer).flatMap { store.observedComputerNames[$0] }
-        return parent.map { "Fork point on \($0)" } ?? "Fork point"
+        return parent.map { "Fork from \($0)" } ?? "Fork from the base computer"
     }
 
     private func pick(_ id: UInt64) {
@@ -579,6 +653,7 @@ private struct SpinePicker: View {
                 return checkpoints.firstIndex { $0.id == c } ?? Int.max
             }
             let (a, b) = order(start) <= order(id) ? (start, id) : (id, start)
+            guard b != computer.parentCheckpoint else { return }
             store.openReceipt(computer: computer.id, span: ReceiptSpan(from: a, to: b))
             dismiss()
         }
@@ -593,41 +668,31 @@ private struct CreateCheckpointPopover: View {
     let dismiss: () -> Void
 
     @State private var name = ""
-    @State private var sending = false
-    @State private var refusal: String?
+    @State private var sending = WorkspaceSending()
 
     var body: some View {
-        let pending = sending || WorkspaceActions.isPending(store, .createCheckpoint, computer: computer.id)
+        let pending = sending.isBusy(store) || WorkspaceActions.isPending(store, .createCheckpoint, computer: computer.id)
         WorkspacePopover(width: 260) {
             SectionHeader("New checkpoint of \(computer.name)")
             SiloTextField(placeholder: "Name (optional)", text: $name, compact: true, focusOnAppear: true, onSubmit: create)
                 .padding(.horizontal, 6)
-            if let refusal {
-                WorkspaceNotice(symbol: "exclamationmark.triangle", text: refusal, tone: .alert)
-            }
             HStack(spacing: 6) {
                 Spacer()
                 ActionButton(title: "Cancel", role: .ghost, size: .compact) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
                 ActionButton(title: "Save checkpoint", role: .primary, size: .compact, isBusy: pending, action: create)
             }
             .padding(6)
         }
+        .onWorkspaceSendEnd($sending, store: store) {
+            name = ""
+            dismiss()
+        }
     }
 
     private func create() {
-        guard !sending else { return }
+        guard !sending.isBusy(store) else { return }
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        sending = true
-        refusal = nil
-        Task {
-            let answer = await WorkspaceActions.send(.createCheckpoint(computer: computer.id, name: trimmed.isEmpty ? nil : trimmed), store: store)
-            sending = false
-            if let answer {
-                refusal = answer
-            } else {
-                name = ""
-                dismiss()
-            }
-        }
+        WorkspaceSending.run(.createCheckpoint(computer: computer.id, name: trimmed.isEmpty ? nil : trimmed), store: store, state: $sending)
     }
 }
