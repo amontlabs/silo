@@ -36,7 +36,7 @@ enum Wire {
     static func null(_ v: UInt64?) -> Any { v.map { $0 as Any } ?? NSNull() }
 
     /// The JSON a projection is written in, as `silo_engine_snapshot` writes it.
-    static func json(_ p: ClientProjection) -> [String: Any] {
+    static func json(_ p: FakeState) -> [String: Any] {
         [
             "v": 1, "history": p.history, "seq": p.seq,
             "computers": p.computers.map { c in
@@ -67,7 +67,7 @@ enum Wire {
         ]
     }
 
-    static func projection(_ p: ClientProjection) -> SiloProjection {
+    static func projection(_ p: FakeState) -> SiloProjection {
         decode(SiloProjection.self, json(p))
     }
 

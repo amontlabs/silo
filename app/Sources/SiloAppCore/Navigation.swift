@@ -21,6 +21,8 @@ public enum OverviewMode: String, Hashable, Sendable, CaseIterable {
 
 /// The span of a receipt: between two checkpoints, or ending at one (`from` nil: the receipt
 /// that ends at `to`, as clicking a single checkpoint opens it).
+///
+/// Two spans are the same span when they have the same checkpoints, whatever their title.
 public struct ReceiptSpan: Hashable, Sendable {
     public let from: UInt64?
     public let to: UInt64
@@ -39,6 +41,20 @@ public struct ReceiptSpan: Hashable, Sendable {
         self.from = from
         self.to = to
         self.title = title
+    }
+
+    public static func == (a: ReceiptSpan, b: ReceiptSpan) -> Bool {
+        a.from == b.from && a.to == b.to
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(from)
+        hasher.combine(to)
+    }
+
+    /// Whether it names checkpoints at all, and two different ones.
+    public var isValid: Bool {
+        to != 0 && from != 0 && from != to
     }
 
     /// `#A → #B`, or `#B` for a receipt ending at one checkpoint.

@@ -1,0 +1,167 @@
+import Foundation
+import SiloClient
+import Testing
+
+@testable import SiloAppCore
+
+/// History says only what the events show: what an event leaves uncertain makes no entry.
+@Suite struct HistoryTests {
+    static let h = Wire.historyHex(5)
+
+    /// Events numbered from 1, each ending its own input.
+    static func events(_ list: [(SiloEventKind, [String: Any])]) -> [EventRecord] {
+        list.enumerated().map { i, e in Wire.record(UInt64(i + 1), ends: true, e.0, e.1) }
+    }
+
+    static func added(_ c: UInt64, _ name: String, parent: UInt64? = nil, state: String = "setting_up") -> (SiloEventKind, [String: Any]) {
+        (.computerAdded, [
+            "computer": c, "name": name, "role": parent == nil ? "main" : "fork", "state": state,
+            "network_mode": "open", "parent_checkpoint": Wire.null(parent), "op": NSNull(),
+        ])
+    }
+
+    static func state(_ c: UInt64, _ s: String) -> (SiloEventKind, [String: Any]) {
+        (.computerState, ["computer": c, "state": s])
+    }
+
+    static func checkpoint(_ c: UInt64, _ cp: UInt64, parent: UInt64?) -> (SiloEventKind, [String: Any]) {
+        (.computerCheckpoint, ["computer": c, "checkpoint": cp, "parent": Wire.null(parent)])
+    }
+
+    static func started(_ op: UInt64, _ c: UInt64, _ kind: String) -> (SiloEventKind, [String: Any]) {
+        (.operationStarted, ["op": op, "computer": c, "kind": kind, "holds_computer": true])
+    }
+
+    static func finished(_ op: UInt64) -> (SiloEventKind, [String: Any]) {
+        (.operationFinished, ["op": op, "outcome": ["kind": "done"]])
+    }
+
+    static func build(_ list: [(SiloEventKind, [String: Any])], projection: FakeState? = nil) -> [HistoryEntry] {
+        let records = events(list)
+        let p = projection ?? FakeState(history: h, seq: UInt64(records.count))
+        return HistoryBuilder.build(recordItems: [], liveEvents: records, projection: Wire.projection(p), names: [:]).reversed()
+    }
+
+    /// A restore to a later checkpoint is a restore, not a checkpoint taken.
+    @Test func aRestoreForwardIsARestore() {
+        let entries = Self.build([
+            Self.added(1, "dev-box", state: "stopped"),
+            Self.started(10, 1, "create_checkpoint"), Self.checkpoint(1, 1, parent: nil), Self.finished(10),
+            Self.started(11, 1, "create_checkpoint"), Self.checkpoint(1, 2, parent: 1), Self.finished(11),
+            Self.started(12, 1, "restore_checkpoint"), Self.state(1, "restoring"), Self.checkpoint(1, 1, parent: 2),
+            Self.state(1, "stopped"), Self.finished(12),
+            Self.started(13, 1, "restore_checkpoint"), Self.state(1, "restoring"), Self.checkpoint(1, 2, parent: 1),
+            Self.state(1, "stopped"), Self.finished(13),
+        ])
+        #expect(entries.map(\.category) == [.lifecycle, .checkpoint, .checkpoint, .restore, .restore])
+        #expect(entries.last?.title == "Restored dev-box to checkpoint #2")
+    }
+
+    /// The save taken before a restore is a checkpoint; the one gone back to is the restore.
+    @Test func theSaveBeforeARestoreIsACheckpoint() {
+        let entries = Self.build([
+            Self.added(1, "dev-box", state: "stopped"),
+            Self.checkpoint(1, 1, parent: nil),
+            Self.started(12, 1, "restore_checkpoint"), Self.state(1, "restoring"),
+            Self.checkpoint(1, 3, parent: 1), Self.checkpoint(1, 1, parent: 3), Self.state(1, "stopped"), Self.finished(12),
+        ])
+        #expect(entries.map(\.category) == [.lifecycle, .checkpoint, .checkpoint, .restore])
+    }
+
+    /// A restore of a running or paused computer says nothing of the state it comes back in.
+    @Test func aRestoreSaysNothingOfTheStateAfter() {
+        let entries = Self.build([
+            Self.added(1, "dev-box", state: "stopped"),
+            Self.state(1, "starting"), Self.state(1, "running"),
+            Self.state(1, "restoring"), Self.state(1, "running"),
+            Self.state(1, "pausing"), Self.state(1, "paused"),
+            Self.state(1, "restoring"), Self.state(1, "paused"),
+        ])
+        #expect(entries.map(\.title) == ["Set up dev-box", "Started dev-box", "Paused dev-box"])
+    }
+
+    /// A state change whose state before is not known makes no entry.
+    @Test func aStateChangeWithoutItsStateBeforeSaysNothing() {
+        let entries = Self.build([Self.state(1, "running"), Self.state(1, "stopped")])
+        #expect(entries.isEmpty)
+    }
+
+    /// A computer that goes before its setup finished failed to be set up; it was not dropped.
+    @Test func aFailedSetupOrForkIsSaidSo() {
+        let entries = Self.build([
+            Self.added(1, "dev-box"), (.computerDropped, ["computer": 1]),
+            Self.added(2, "try-bun", parent: 7), (.computerDropped, ["computer": 2]),
+            Self.added(3, "keep", state: "stopped"), (.computerDropped, ["computer": 3]),
+            Self.added(4, "ready"), Self.state(4, "stopped"),
+            (.linkResolved, ["link": 9, "outcome": "expired"]),
+        ])
+        #expect(entries.map(\.title) == [
+            "Set up dev-box", "Setup failed for dev-box", "Forked try-bun from checkpoint #7", "Setup failed for try-bun",
+            "Set up keep", "Dropped keep", "Set up ready",
+        ])
+    }
+
+    /// Lines of several computers' records come in the engine's order, whatever their clocks.
+    @Test func recordsOfSeveralComputersFollowTheEnginesOrder() {
+        func line(_ seq: UInt64, computer: UInt64, timeNs: Int64, _ kind: String, _ fields: [String: Any]) -> RecordLine {
+            Wire.recordLine(seq: seq, history: Self.h, eventSeq: seq, computer: computer, timeNs: timeNs, kind: kind, fields: fields)
+        }
+        let base: Int64 = 1_764_000_000_000_000_000
+        // Computer 2's clock is behind: its later events carry earlier times.
+        let lines = [
+            line(1, computer: 1, timeNs: base + 10, "computer_added", [
+                "computer_id": 1, "name": "a", "role": "main", "state": "stopped", "network_mode": "open",
+                "parent_checkpoint": NSNull(), "op": NSNull(),
+            ]),
+            line(2, computer: 2, timeNs: base + 1, "computer_added", [
+                "computer_id": 2, "name": "b", "role": "main", "state": "stopped", "network_mode": "open",
+                "parent_checkpoint": NSNull(), "op": NSNull(),
+            ]),
+            line(3, computer: 1, timeNs: base + 20, "network_mode", ["computer_id": 1, "mode": "closed"]),
+            line(4, computer: 2, timeNs: base + 2, "network_mode", ["computer_id": 2, "mode": "limited"]),
+        ]
+        let p = FakeState(history: Self.h, seq: 4)
+        let entries = HistoryBuilder.build(
+            recordItems: HistoryBuilder.recordItems(lines), liveEvents: [], projection: Wire.projection(p), names: [:])
+        #expect(entries.map(\.eventSeq) == [4, 3, 2, 1])
+        #expect(entries.allSatisfy { if case .record = $0.source { $0.time != nil } else { false } })
+    }
+
+    /// A revert is offered only for a computer that exists, is settled, and would change.
+    @Test func revertsAreOfferedOnlyWhenTheyApply() {
+        let list = [
+            Self.added(1, "dev-box", state: "stopped"),
+            Self.checkpoint(1, 1, parent: nil),
+            Self.checkpoint(1, 2, parent: 1),
+            (SiloEventKind.networkMode, ["computer": 1, "mode": "closed"] as [String: Any]),
+        ]
+        var p = FakeState(history: Self.h, seq: 4)
+        p.computers = [.init(id: 1, name: "dev-box", role: .main, state: .stopped, networkMode: .closed, lastCheckpoint: 2)]
+        let settled = Self.build(list, projection: p)
+        #expect(settled[1].revert?.call == .restoreCheckpoint(computer: 1, checkpoint: 1))
+        #expect(settled[2].revert == nil, "the computer is at #2 already")
+        #expect(settled[3].revert == HistoryRevertAction(history: Self.h, call: .setNetworkMode(computer: 1, mode: .open)))
+
+        p.computers[0].op = 9
+        #expect(Self.build(list, projection: p).allSatisfy { $0.revert == nil }, "an operation holds it")
+        p.computers[0].op = nil
+        p.computers[0].state = .starting
+        #expect(Self.build(list, projection: p).allSatisfy { $0.revert == nil }, "it is not settled")
+        p.computers = []
+        #expect(Self.build(list, projection: p).allSatisfy { $0.revert == nil }, "it is gone")
+    }
+
+    /// A record of an earlier history, or of the first version with no history, makes entries
+    /// that offer nothing to do.
+    @Test func anEarlierHistoryOffersNoRevert() {
+        let old = Wire.historyHex(4)
+        let line = Wire.recordLine(
+            seq: 1, history: old, eventSeq: 9, computer: 1, timeNs: 1_764_000_000_000_000_000,
+            kind: "host_allowed", fields: ["computer_id": 1, "host": "a.example"])
+        var p = FakeState(history: Self.h, seq: 1)
+        p.computers = [.init(id: 1, name: "dev-box", role: .main, state: .stopped, networkMode: .open, hosts: ["a.example"])]
+        let entries = HistoryBuilder.build(
+            recordItems: HistoryBuilder.recordItems([line]), liveEvents: [], projection: Wire.projection(p), names: [:])
+        #expect(entries.count == 1 && entries[0].revert == nil)
+    }
+}

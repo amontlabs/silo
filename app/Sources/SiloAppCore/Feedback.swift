@@ -56,11 +56,20 @@ public enum ConnectionState: Equatable, Sendable {
 public enum UserText {
     public static let notConnected = "Silo's engine is not connected. The app connects again on its own."
     public static let notConnectedForAction = "Silo's engine is not connected. Try again once the app is connected."
+    public static let otherHistory = "Silo's engine started a new history since this was shown. Nothing was changed."
     public static let exportWritten = "Receipt exported."
     public static let exportCopied = "Receipt copied."
+    public static let exportPathNotAbsolute = "Choose a full path for the export, starting with /."
+    public static let exportPathGoesUp = "Choose a path for the export without \"..\" in it."
+    public static let exportFolderMissing = "The folder for the export does not exist. Choose another one."
+    public static let exportFileIsLink = "The export would be written through a link. Choose another file name."
 
-    public static func secretAdded(name: String) -> String {
-        "Secret \(name) added. A computer sees only its placeholder, never its value."
+    /// A secret was added or attached: what the computer sees in its place.
+    public static func placeholderReady(name: String?) -> String {
+        if let name {
+            return "Secret \(name) is ready. A computer sees only its placeholder, never its value."
+        }
+        return "The secret is ready. A computer sees only its placeholder, never its value."
     }
 
     public static func outcomeUnknown(_ error: SiloError) -> String {
@@ -74,8 +83,9 @@ public enum UserText {
     /// Every fixed text above, with a sample of each one that takes a value.
     public static var all: [String] {
         [
-            notConnected, notConnectedForAction, exportWritten, exportCopied,
-            secretAdded(name: "github"),
+            notConnected, notConnectedForAction, otherHistory, exportWritten, exportCopied,
+            exportPathNotAbsolute, exportPathGoesUp, exportFolderMissing, exportFileIsLink,
+            placeholderReady(name: "github"), placeholderReady(name: nil),
             outcomeUnknown(.failed(.outcomeUnknown, message: "outcome_unknown")),
         ]
     }

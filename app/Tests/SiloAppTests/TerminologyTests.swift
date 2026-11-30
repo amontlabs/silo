@@ -11,27 +11,48 @@ import Testing
     static let repository = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
 
-    /// `guides/writing.md`, "What not to say".
-    static let writingGuideBans = [
-        "operating system for agents", "sandbox", "safe", "secure", "proven", "observability", "dashboard",
-        "monitoring",
-    ]
-
     struct Word: Decodable {
         let word: String
         let not: [String]?
     }
 
+    /// The words of `plan/words.json`'s `not` lists, and those `guides/writing.md` says not to
+    /// write under "What not to say", as both files have them now.
     static func banned() throws -> [String] {
         let data = try Data(contentsOf: repository.appendingPathComponent("plan/words.json"))
         let words = try JSONDecoder().decode([Word].self, from: data)
-        return words.flatMap { $0.not ?? [] } + writingGuideBans
+        let guide = try String(contentsOf: repository.appendingPathComponent("guides/writing.md"), encoding: .utf8)
+        return Array(Set(words.flatMap { $0.not ?? [] } + writingGuideBans(guide))).sorted()
     }
 
-    /// The banned words found in `text`, as whole words, in any case.
+    /// The quoted words of the bullets of "## What not to say": `- **"Safe", "secure".**`.
+    static func writingGuideBans(_ guide: String) -> [String] {
+        guard let start = guide.range(of: "## What not to say") else { return [] }
+        let section = guide[start.upperBound...].prefix { _ in true }
+        let end = section.range(of: "\n## ").map { section[..<$0.lowerBound] } ?? section
+        var found: [String] = []
+        let quoted = try? NSRegularExpression(pattern: #""([^"]+)""#)
+        for line in end.split(separator: "\n") where line.hasPrefix("- **") {
+            let bold = line.dropFirst(4).prefix { $0 != "*" }
+            let text = String(bold)
+            for m in quoted?.matches(in: text, range: NSRange(text.startIndex..., in: text)) ?? [] {
+                guard let r = Range(m.range(at: 1), in: text) else { continue }
+                var word = text[r].lowercased()
+                while word.last == "." || word.last == "," { word.removeLast() }
+                found.append(word)
+            }
+        }
+        return found
+    }
+
+    /// The banned words found in `text`, in any case, with their usual endings: "labels",
+    /// "labelled", "watching", "safely", "security", "sandboxes".
     static func offending(_ text: String, _ banned: [String]) -> [String] {
         Set(banned.filter { word in
-            let pattern = "\\b" + NSRegularExpression.escapedPattern(for: word) + "\\b"
+            var stems = [NSRegularExpression.escapedPattern(for: word)]
+            if word.hasSuffix("e") { stems.append(NSRegularExpression.escapedPattern(for: String(word.dropLast()))) }
+            let endings = "(s|es|d|ed|led|ing|ling|ly|ely|ity|ty|y|er|ers)?"
+            let pattern = "\\b(" + stems.joined(separator: "|") + ")" + endings + "\\b"
             return text.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
         }).sorted()
     }
@@ -52,10 +73,11 @@ import Testing
         texts += ComputerLens.allCases.map(\.title) + OverviewMode.allCases.map(\.title)
         texts += HistoryCategory.allCases.map(\.title)
         texts += [ReceiptSpan(endingAt: 4).spanText, ReceiptSpan(from: 2, to: 4).spanText]
-        texts += [
-            HistoryRevertAction.restoreCheckpoint(computer: 1, checkpoint: 2), .revokeHost(computer: 1, host: "a.example"),
+        let calls: [HistoryRevertAction.Call] = [
+            .restoreCheckpoint(computer: 1, checkpoint: 2), .revokeHost(computer: 1, host: "a.example"),
             .setNetworkMode(computer: 1, mode: .open), .detachSecret(secret: 1, computer: 1),
-        ].map(\.title)
+        ]
+        texts += calls.map { HistoryRevertAction(history: Wire.historyHex(1), call: $0).title }
         texts += sampleHistory().map(\.title)
         return texts
     }
@@ -95,7 +117,7 @@ import Testing
             r(.computerDropped, ["computer": 2]),
         ]
         return HistoryBuilder.build(
-            recordLines: [], liveEvents: events, projection: ClientProjection(history: h, seq: seq), names: [:])
+            recordItems: [], liveEvents: events, projection: Wire.projection(FakeState(history: h, seq: seq)), names: [:])
     }
 
     @Test @MainActor func everyTextUsesSilosWords() throws {
@@ -111,13 +133,18 @@ import Testing
         #expect(Set(Self.sampleHistory().map(\.category)) == Set(HistoryCategory.allCases))
     }
 
-    /// Every string written in `SiloAppCore`'s source, whether or not a test above reaches it.
-    @Test func noSourceTextOfTheStoreUsesABannedWord() throws {
+    /// Every string written in the source of the store and of the app, whether or not a test
+    /// above reaches it.
+    @Test func noSourceTextOfTheAppUsesABannedWord() throws {
         let banned = try Self.banned()
-        let folder = Self.repository.appendingPathComponent("app/Sources/SiloAppCore")
-        let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
-            .filter { $0.pathExtension == "swift" }
-        #expect(!files.isEmpty)
+        var files: [URL] = []
+        for folder in ["app/Sources/SiloAppCore", "app/Sources/SiloApp"] {
+            files += try FileManager.default.contentsOfDirectory(
+                at: Self.repository.appendingPathComponent(folder), includingPropertiesForKeys: nil
+            ).filter { $0.pathExtension == "swift" }
+        }
+        #expect(files.contains { $0.lastPathComponent == "SiloStore.swift" })
+        #expect(files.contains { $0.lastPathComponent == "SiloAppMain.swift" })
         let literal = try NSRegularExpression(pattern: #""(?:[^"\\\n]|\\.)*""#)
         for file in files {
             let source = try String(contentsOf: file, encoding: .utf8)
@@ -131,11 +158,26 @@ import Testing
         }
     }
 
-    @Test func theCheckFindsAPlantedWord() throws {
+    @Test func theBansAreReadFromBothFiles() throws {
+        let banned = try Self.banned()
+        for word in ["label", "door", "wall", "hook", "watch", "judge", "reversible", "sandbox", "safe", "secure",
+                     "proven", "observability", "dashboard", "monitoring", "operating system for agents"] {
+            #expect(banned.contains(word), "\(word) is not read")
+        }
+    }
+
+    @Test func theCheckFindsAPlantedWordInAnyForm() throws {
         let banned = try Self.banned()
         #expect(Self.offending("Open the sandbox door", banned) == ["door", "sandbox"])
-        #expect(Self.offending("A label on the line", banned) == ["label"])
-        #expect(Self.offending("Unsafe is not the word safe", banned) == ["safe"])
-        #expect(Self.offending("Labelled", banned).isEmpty)
+        let forms = [
+            "sandboxes": "sandbox", "labels": "label", "labelled": "label", "hooks": "hook", "doors": "door",
+            "walls": "wall", "dashboards": "dashboard", "watching": "watch", "safely": "safe", "security": "secure",
+            "judged": "judge",
+        ]
+        for (form, word) in forms {
+            #expect(Self.offending("A text with \(form) in it", banned) == [word], "\(form)")
+        }
+        #expect(Self.offending("Unsafe is not the same word", banned).isEmpty)
+        #expect(Self.offending("Wallet and doorstep", banned).isEmpty)
     }
 }

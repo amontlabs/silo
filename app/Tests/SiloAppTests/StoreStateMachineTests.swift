@@ -15,20 +15,21 @@ struct TimedOut: Error, CustomStringConvertible {
 /// A store following a fake engine, and every projection and connection state it showed.
 @MainActor
 final class Harness {
-    let engine = FakeEngine()
+    let engine: FakeEngine
     let store: SiloStore
     private(set) var shownStates: [ConnectionState] = []
     private(set) var shownCount = 0
     /// Each projection shown that was not a state the engine had, or went back within a history.
     private(set) var violations: [String] = []
-    private var last: ClientProjection?
+    private var last: SiloProjection?
 
     init(
+        engine: FakeEngine = FakeEngine(),
         followTimeoutMs: Int32 = 25,
         backoff: ReconnectPolicy = ReconnectPolicy(initial: .milliseconds(2), maximum: .milliseconds(20)),
         defaults: UserDefaults? = nil
     ) {
-        let engine = engine
+        self.engine = engine
         store = SiloStore(
             clientFactory: { () throws(SiloError) -> any SiloClientProtocol in try engine.connect() },
             followTimeoutMs: followTimeoutMs, reconnectBackoff: backoff, defaults: defaults)
@@ -53,7 +54,7 @@ final class Harness {
     }
 
     var converged: Bool {
-        store.connectionState == .live && store.projection == engine.currentState
+        store.connectionState == .live && store.projection == engine.currentProjection
     }
 
     /// EventuallyConverges: the store is live and shows the engine's state.
@@ -66,25 +67,31 @@ final class Harness {
         let deadline = clock.now + timeout
         while !condition() {
             if clock.now > deadline {
-                throw TimedOut(description: "\(what): store \(store.connectionState) at \(store.projection.map { "\($0.history):\($0.seq)" } ?? "none"), engine at \(engine.currentState.seq)")
+                throw TimedOut(description: "\(what): store \(store.connectionState) at \(store.projection.map { "\($0.history):\($0.seq)" } ?? "none"), engine at \(engine.currentState.history):\(engine.currentState.seq)")
             }
             try await Task.sleep(for: .milliseconds(1))
         }
     }
 
-    /// Every rule of the protocol that holds whenever the store is converged.
+    var disconnected: Bool {
+        if case .disconnected = store.connectionState { return true }
+        return false
+    }
+
+    /// Every rule of the protocol that holds whenever the store is converged and no call is
+    /// on its way.
     func checkConverged() {
         #expect(violations.isEmpty, "\(violations)")
         let running = Set(engine.runningOps)
         for action in store.pendingActions {
             switch action.phase {
-            case .waitingOp(let op):
+            case .waitingOp(let op, _):
                 // NoStuckCompletedOp: an action waits only on an operation still running.
                 #expect(running.contains(op), "action \(action.id) waits on op \(op), which is not running")
                 #expect(store.completedOpsInHistory[op] == nil, "action waits on op \(op), which finished")
             case .unknownOutcome:
-                // ClientMutationLost: resolved by the whole state read since.
-                Issue.record("action \(action.id) still unknown after a whole state read")
+                // ClientMutationLost: settled by the connection made since.
+                Issue.record("action \(action.id) still unknown on a new connection")
             case .sending:
                 Issue.record("action \(action.id) still sending after its call returned")
             }
@@ -109,190 +116,28 @@ final class Harness {
                 #expect(row.id >> 32 == generation, "checkpoint \(row.id) of computer \(c) from another history")
             }
         }
-    }
-
-    func stop() async {
-        await store.stop()
-        #expect(engine.openClients == 0, "a connection was left open")
-    }
-}
-
-// ---------------------------------------------------------------------------------------------
-// The reducer
-// ---------------------------------------------------------------------------------------------
-
-@Suite struct ProjectionReducerTests {
-    /// The answers of a real engine (`SiloClientTests/Fixtures`): its events, applied to its
-    /// snapshot, give the state it handed out.
-    @Test func realEventsAppliedToARealSnapshotGiveTheEnginesState() throws {
-        var p = ClientProjection(try Wire.fixtureProjection("snapshot_empty.json"))
-        for i in 1...4 {
-            p = try SiloProjectionReducer.apply(try Wire.fixtureEvents("follow_events_\(i).json"), to: p)
-        }
-        #expect(p.seq == 11)
-        #expect(p.computers.isEmpty && p.operations.isEmpty)
-        #expect(p.secrets == [.init(id: 1, name: "github", hosts: ["api.github.com"])])
-
-        // Events 12 and 13 were not kept as files; the engine's snapshot at 13 goes on from there.
-        let after = ClientProjection(try Wire.fixtureProjection("snapshot_after.json"))
-        #expect(after.secrets == p.secrets && after.computers == p.computers)
-        var q = try SiloProjectionReducer.apply(try Wire.fixtureEvents("follow_events_5.json"), to: after)
-        #expect(q.operations.map(\.kind) == [.deleteSecret])
-        q = try SiloProjectionReducer.apply(try Wire.fixtureEvents("follow_events_6.json"), to: q)
-        #expect(q.seq == 17 && q.secrets.isEmpty && q.operations.isEmpty)
-    }
-
-    /// A dropped computer's operation stays until it finishes, as in `projection.zig`: the real
-    /// engine sends `computer_dropped` before the setup's `operation_finished`.
-    @Test func aDroppedComputersOperationStaysUntilItFinishes() throws {
-        let start = ClientProjection(try Wire.fixtureProjection("snapshot_empty.json"))
-        let events = try Wire.fixtureEvents("follow_events_1.json") + Wire.fixtureEvents("follow_events_2.json")
-        var p = start
-        try SiloProjectionReducer.apply(events[0], to: &p)
-        try SiloProjectionReducer.apply(events[1], to: &p)
-        try SiloProjectionReducer.apply(events[2], to: &p)
-        #expect(p.computers.isEmpty)
-        #expect(p.operations.map(\.id) == [1])
-        try SiloProjectionReducer.apply(events[3], to: &p)
-        #expect(p.operations.isEmpty)
-    }
-
-    static let h = Wire.historyHex(7)
-
-    /// One event of each of the 22 kinds, each with what it must change.
-    @Test func everyEventKindChangesWhatProjectionZigChanges() throws {
-        var covered = Set<SiloEventKind>()
-        var p = ClientProjection(history: Self.h, seq: 0)
-        func step(_ kind: SiloEventKind, _ data: [String: Any], ends: Bool = true) throws {
-            let r = Wire.record(p.seq + 1, ends: ends, kind, data)
-            try SiloProjectionReducer.apply(r, to: &p)
-            covered.insert(kind)
-        }
-
-        try step(.sessionRegistered, ["session": 1])
-        try step(.computerAdded, [
-            "computer": 1, "name": "dev-box", "role": "main", "state": "setting_up", "network_mode": "open",
-            "parent_checkpoint": NSNull(), "op": NSNull(),
-        ])
-        #expect(p.computers == [.init(id: 1, name: "dev-box", role: .main, state: .settingUp, networkMode: .open)])
-        try step(.operationStarted, ["op": 10, "computer": 1, "kind": "setup", "holds_computer": true])
-        #expect(p.computer(1)?.op == 10 && p.operations == [.init(id: 10, computer: 1, kind: .setup)])
-        try step(.operationStarted, ["op": 11, "computer": 1, "kind": "set_mode", "holds_computer": false])
-        #expect(p.computer(1)?.op == 10, "an operation that does not hold the computer leaves its op")
-        try step(.computerState, ["computer": 1, "state": "stopped"])
-        #expect(p.computer(1)?.state == .stopped)
-        try step(.operationFinished, ["op": 11, "outcome": ["kind": "done"]])
-        #expect(p.computer(1)?.op == 10, "finishing another operation leaves the computer's op")
-        try step(.operationFinished, ["op": 10, "outcome": ["kind": "failed", "data": "driver_failed"]])
-        #expect(p.computer(1)?.op == nil && p.operations.isEmpty)
-        try step(.computerCheckpoint, ["computer": 1, "checkpoint": 5, "parent": NSNull()])
-        #expect(p.computer(1)?.lastCheckpoint == 5)
-        try step(.networkMode, ["computer": 1, "mode": "limited"])
-        #expect(p.computer(1)?.networkMode == .limited)
-        try step(.hostAllowed, ["computer": 1, "host": "api.github.com"])
-        try step(.hostAllowed, ["computer": 1, "host": "pypi.org"])
-        #expect(p.computer(1)?.hosts == ["api.github.com", "pypi.org"])
-        try step(.hostRevoked, ["computer": 1, "host": "api.github.com"])
-        #expect(p.computer(1)?.hosts == ["pypi.org"])
-        try step(.secretAdded, ["secret": 2, "name": "github"], ends: false)
-        try step(.secretHost, ["secret": 2, "host": "api.github.com"])
-        #expect(p.secrets == [.init(id: 2, name: "github", hosts: ["api.github.com"])])
-        try step(.secretAttached, ["secret": 2, "computer": 1, "env_var": "GITHUB_TOKEN"])
-        #expect(p.attachments.map(\.envVar) == ["GITHUB_TOKEN"])
-        try step(.secretDetached, ["secret": 2, "computer": 1])
-        #expect(p.attachments.isEmpty)
-        try step(.secretAttached, ["secret": 2, "computer": 1, "env_var": "GITHUB_TOKEN"])
-        try step(.secretDeleted, ["secret": 2])
-        #expect(p.secrets.isEmpty && p.attachments.isEmpty, "deleting a secret removes its attachments")
-        try step(.linkRequested, ["id": 3, "computer": 1, "url": "https://x.example/a", "callback_port": 8400, "requested_awake_ns": 9])
-        #expect(p.links.map(\.id) == [3])
-        try step(.linkResolved, ["link": 3, "outcome": "approved"])
-        #expect(p.links.isEmpty)
-        try step(.portOpening, ["id": 4, "computer": 1, "guest_port": 3000, "host_port": 41000, "kind": "forward", "state": "opening"])
-        try step(.portState, ["port": 4, "state": "open"])
-        #expect(p.ports.map(\.state) == [.open])
-        try step(.portClosed, ["port": 4])
-        #expect(p.ports.isEmpty)
-        try step(.callRefused, ["session": 1, "number": 3, "code": "operation_under_way"])
-
-        // A drop removes the computer's attachments, links and ports, and leaves its operations.
-        try step(.secretAdded, ["secret": 6, "name": "npm"])
-        try step(.secretAttached, ["secret": 6, "computer": 1, "env_var": "NPM_TOKEN"])
-        try step(.linkRequested, ["id": 7, "computer": 1, "url": "https://x.example/b", "callback_port": NSNull(), "requested_awake_ns": 9])
-        try step(.portOpening, ["id": 8, "computer": 1, "guest_port": 22, "host_port": 41001, "kind": "forward", "state": "opening"])
-        try step(.operationStarted, ["op": 12, "computer": 1, "kind": "drop", "holds_computer": true])
-        try step(.computerDropped, ["computer": 1])
-        #expect(p.computers.isEmpty && p.attachments.isEmpty && p.links.isEmpty && p.ports.isEmpty)
-        #expect(p.operations.map(\.id) == [12])
-        try step(.operationFinished, ["op": 12, "outcome": ["kind": "done"]])
-        #expect(p.operations.isEmpty && p.secrets.map(\.id) == [6])
-        try step(.sessionEvicted, ["session": 1])
-
-        #expect(covered == Set(SiloEventKind.allCases), "not covered: \(Set(SiloEventKind.allCases).subtracting(covered))")
-        #expect(SiloEventKind.allCases.count == 22)
-    }
-
-    @Test func anEventThatDoesNotFollowIsAGap() {
-        let p = ClientProjection(history: Self.h, seq: 4)
-        #expect(throws: SiloProjectionReducer.Failure.gap(expected: 5, got: 6)) {
-            try SiloProjectionReducer.apply([Wire.record(6, ends: true, .sessionRegistered, ["session": 1])], to: p)
-        }
-        #expect(throws: SiloProjectionReducer.Failure.gap(expected: 5, got: 4)) {
-            try SiloProjectionReducer.apply([Wire.record(4, ends: true, .sessionRegistered, ["session": 1])], to: p)
-        }
-        let top = ClientProjection(history: Self.h, seq: .max)
-        #expect(throws: SiloProjectionReducer.Failure.self) {
-            try SiloProjectionReducer.apply([Wire.record(0, ends: true, .sessionRegistered, ["session": 1])], to: top)
-        }
-    }
-
-    /// Every event that names a row fails on a projection without it, as `UnknownRow`.
-    @Test func everyEventNamingAMissingRowFails() {
-        let p = ClientProjection(history: Self.h, seq: 0)
-        let cases: [(SiloEventKind, [String: Any])] = [
-            (.computerState, ["computer": 9, "state": "running"]),
-            (.computerDropped, ["computer": 9]),
-            (.computerCheckpoint, ["computer": 9, "checkpoint": 1, "parent": NSNull()]),
-            (.networkMode, ["computer": 9, "mode": "closed"]),
-            (.hostAllowed, ["computer": 9, "host": "a.example"]),
-            (.hostRevoked, ["computer": 9, "host": "a.example"]),
-            (.secretHost, ["secret": 9, "host": "a.example"]),
-            (.secretDetached, ["secret": 9, "computer": 9]),
-            (.secretDeleted, ["secret": 9]),
-            (.linkResolved, ["link": 9, "outcome": "denied"]),
-            (.portState, ["port": 9, "state": "open"]),
-            (.portClosed, ["port": 9]),
-            (.operationStarted, ["op": 1, "computer": 9, "kind": "start", "holds_computer": true]),
-            (.operationFinished, ["op": 9, "outcome": ["kind": "done"]]),
-        ]
-        for (kind, data) in cases {
-            #expect(throws: SiloProjectionReducer.Failure.unknownRow(seq: 1, kind: kind)) {
-                try SiloProjectionReducer.apply([Wire.record(1, ends: true, kind, data)], to: p)
+        for (c, log) in store.recordsByComputer {
+            for line in log.value?.lines ?? [] {
+                if case .engineEvent(_, let h) = line.source {
+                    #expect(h == p.history, "record line of computer \(c) from another history")
+                }
             }
         }
     }
 
-    /// A batch applies whole or not at all, and only when its last event ends an input.
-    @Test func aBatchAppliesWholeOrNotAtAll() throws {
-        let p = ClientProjection(history: Self.h, seq: 0)
-        let added = Wire.record(1, ends: false, .secretAdded, ["secret": 1, "name": "a"])
-        #expect(throws: SiloProjectionReducer.Failure.partialInput(lastSeq: 1)) {
-            try SiloProjectionReducer.apply([added], to: p)
+    func stop() async {
+        engine.locked {
+            engine.holdReads = false
+            engine.holdActions = false
+            engine.holdFollow = false
         }
-        let bad = Wire.record(2, ends: true, .secretHost, ["secret": 2, "host": "a.example"])
-        #expect(throws: SiloProjectionReducer.Failure.unknownRow(seq: 2, kind: .secretHost)) {
-            try SiloProjectionReducer.apply([added, bad], to: p)
-        }
-        let good = Wire.record(2, ends: true, .secretHost, ["secret": 1, "host": "a.example"])
-        let q = try SiloProjectionReducer.apply([added, good], to: p)
-        #expect(q.seq == 2 && q.secrets.first?.hosts == ["a.example"])
-        #expect(try SiloProjectionReducer.apply([], to: p) == p)
+        engine.releaseReads()
+        engine.releaseActions()
+        await store.stop()
+        #expect(engine.openClients == 0, "a connection was left open")
+        #expect(!store.session.isRunning)
     }
 }
-
-// ---------------------------------------------------------------------------------------------
-// The store, one rule at a time
-// ---------------------------------------------------------------------------------------------
 
 @MainActor
 @Suite(.serialized) struct StoreStateMachineTests {
@@ -308,30 +153,51 @@ final class Harness {
         return c
     }
 
-    @Test func connectsReadsTheWholeStateAndGoesLive() async throws {
+    func checkpoint(_ h: Harness, _ c: UInt64) async throws -> UInt64 {
+        h.engine.autoFinish = true
+        await h.store.perform(.createCheckpoint(computer: c))
+        h.engine.autoFinish = false
+        try await h.converge("checkpoint")
+        guard let cp = h.store.projection?.computer(c)?.lastCheckpoint else { throw TimedOut(description: "no checkpoint") }
+        return cp
+    }
+
+    /// Events the follower can no longer catch up with: the next `follow` says RESYNC.
+    func ringBurst(_ h: Harness) {
+        h.engine.locked {
+            h.engine.ringCapacity = 1
+            for _ in 0..<3 {
+                let s = h.engine.id()
+                h.engine.state.secrets.append(.init(id: s, name: "burst\(s)", hosts: []))
+                h.engine.input([(.secretAdded, ["secret": s, "name": "burst\(s)"])])
+            }
+            h.engine.ringCapacity = 4_096
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // One rule at a time
+    // -----------------------------------------------------------------------------------------
+
+    /// The first state is read before the first `follow`: one sync, never two.
+    @Test func connectsReadsTheWholeStateOnceAndGoesLive() async throws {
         let h = Harness()
         try await h.start()
-        #expect(h.shownStates.first == .syncing)
-        #expect(h.store.epoch >= 2)
-        #expect(h.store.connectionState.isLive)
+        #expect(Array(h.shownStates.prefix(2)) == [.syncing, .live])
+        #expect(!h.shownStates.contains { if case .resyncing = $0 { true } else { false } })
         h.checkConverged()
         await h.stop()
     }
 
-    /// AppShowsOnlyRealStates: an action changes nothing shown; only the engine's events do.
+    /// AppShowsOnlyRealStates: an action changes nothing shown; only the engine's state does.
     @Test func anActionNeverChangesTheShownState() async throws {
         let h = Harness()
         try await h.start()
         let c = try await computer(h)
         let before = h.store.projection
-        h.engine.holdReads = false
         let id = await h.store.perform(.start(computer: c))
-        guard let id, let action = h.store.pendingActions.first(where: { $0.id == id }) else {
+        guard let id, let op = h.store.pendingActions.first(where: { $0.id == id })?.waitingOp else {
             Issue.record("the action resolved before its operation finished")
-            return
-        }
-        guard case .waitingOp(let op) = action.phase else {
-            Issue.record("phase \(action.phase)")
             return
         }
         try await h.converge("start accepted")
@@ -346,8 +212,8 @@ final class Harness {
         await h.stop()
     }
 
-    /// NoStuckCompletedOp: `follow` delivers the operation's end before the call returns; the
-    /// action resolves the moment the call returns.
+    /// NoStuckCompletedOp: the store shows the operation's end before the call returns; the
+    /// action resolves the moment the call returns, and a failure says so.
     @Test func anOperationFinishedBeforeItsCallReturnedResolvesAtOnce() async throws {
         let h = Harness()
         try await h.start()
@@ -358,7 +224,6 @@ final class Harness {
         #expect(h.store.projection?.computer(c)?.networkMode == .closed)
         #expect(h.store.completedOpsInHistory.values.contains(.done))
 
-        // The same race with a failure shows the failure.
         h.engine.locked {
             h.engine.armFollowBeatsAccepted = true
             h.engine.autoOutcome = .failed(.driverFailed)
@@ -370,7 +235,9 @@ final class Harness {
         await h.stop()
     }
 
-    /// An accepted call that started nothing, or no operation, resolves at once.
+    /// An accepted call that started nothing, or no operation, resolves at once. A secret's
+    /// placeholder can be copied, after `secrets.add` and after `secrets.attach`, which names
+    /// no secret.
     @Test func anUnchangedOrOperationlessCallResolvesAtOnce() async throws {
         let h = Harness()
         try await h.start()
@@ -381,11 +248,15 @@ final class Harness {
         await h.store.perform(.addSecret(name: "github", allowedHosts: ["api.github.com"], value: value))
         #expect(h.store.pendingActions.isEmpty)
         #expect(value.isWiped)
-        let toast = h.store.toasts.items.last
-        #expect(toast?.kind == .success)
-        #expect(toast?.detail?.text.hasPrefix("silo-secret-") == true)
+        #expect(h.store.toasts.items.last?.kind == .success)
+        #expect(h.store.toasts.items.last?.message == UserText.placeholderReady(name: "github"))
         try await h.converge("secret added")
-        #expect(h.store.projection?.secrets.map(\.name) == ["github"])
+        guard let s = h.store.projection?.secrets.first?.id else { throw TimedOut(description: "no secret") }
+        h.engine.autoFinish = true
+        await h.store.perform(.attachSecret(secret: s, computer: c, envVar: "GITHUB_TOKEN"))
+        let toast = h.store.toasts.items.last
+        #expect(toast?.message == UserText.placeholderReady(name: nil))
+        #expect(toast?.detail?.text == "silo-secret-\(s)")
         await h.stop()
     }
 
@@ -403,56 +274,123 @@ final class Harness {
         #expect(h.store.toasts.items.last?.kind == .error)
         #expect(h.store.toasts.items.last?.message == SiloErrorCode.operationUnderWay.userMessage)
         try await h.converge("after the refusal")
-        // Only the refusal's own event came: the state is what it was.
-        var expected = shown
-        expected?.seq = h.engine.currentState.seq
-        #expect(h.store.projection == expected)
+        // Only the refusal's own event came: every row is as it was.
+        let now = h.store.projection
+        #expect(now?.computers == shown?.computers && now?.operations == shown?.operations)
+        #expect(now?.secrets == shown?.secrets && now?.ports == shown?.ports)
         await h.stop()
     }
 
-    /// EngineCrash / ClientMutationLost: the call's outcome is unknown; the action says so,
-    /// the store reads the whole state again, and the action resolves once it lands.
-    @Test func aLostCallIsUnknownUntilTheWholeStateIsReadAgain() async throws {
+    /// ClientMutationLost: the call's outcome is unknown; the store connects again and the
+    /// action resolves once the new connection is live.
+    @Test func aLostCallIsUnknownUntilANewConnectionIsLive() async throws {
         let h = Harness()
         try await h.start()
         let c = try await computer(h)
-        let epoch = h.store.epoch
+        let before = h.store.session.activeConnectionId
         h.engine.locked { h.engine.armOutcomeUnknown = true }
         let id = await h.store.perform(.createCheckpoint(computer: c))
         if let action = h.store.pendingActions.first(where: { $0.id == id }) {
-            #expect(action.phase == .unknownOutcome)
+            #expect(action.isUnknown)
         }
         #expect(h.store.toasts.items.last?.kind == .warning)
-        #expect(h.store.epoch > epoch)
+        #expect(h.store.connectionState == .resyncing(reason: .outcomeUnknown))
         try await h.converge("after the lost call")
         #expect(h.store.pendingActions.isEmpty)
-        #expect(h.shownStates.contains(.resyncing(reason: .outcomeUnknown)))
+        #expect((h.store.session.activeConnectionId ?? 0) > (before ?? 0))
         // The call did reach the engine: its operation shows.
         #expect(h.store.projection?.computer(c)?.op != nil)
         await h.stop()
     }
 
-    /// EngineCrash: the connection drops, waiting actions become unknown, the store connects
-    /// again once the engine is back and converges.
+    /// An outcome that becomes unknown on a connection already replaced settles on its
+    /// replacement, which it never closes; one that becomes unknown while the engine is down
+    /// waits for the next connection.
+    @Test func anOutcomeUnknownDuringReconnectionResolvesOnTheNewConnection() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await computer(h)
+        h.engine.locked { h.engine.holdActions = true }
+        let store = h.store
+        let first = Task { @MainActor in await store.perform(.createCheckpoint(computer: c)) }
+        try await h.eventually("call held") { h.engine.locked { h.engine.actionsWaiting } == 1 }
+        let old = h.store.session.activeConnectionId
+        h.engine.evictSessions()
+        try await h.eventually("replaced") { h.store.isLiveOn(newerThan: old) }
+        let replacement = h.store.session.activeConnectionId
+        h.engine.locked { h.engine.armOutcomeUnknown = true }
+        h.engine.releaseActions()
+        _ = await first.value
+        #expect(h.store.pendingActions.isEmpty)
+        #expect(h.store.session.activeConnectionId == replacement, "a late failure closed the replacement")
+        #expect(h.store.connectionState == .live)
+
+        // The engine goes down while the call waits.
+        h.engine.finishAll()
+        try await h.converge("first checkpoint finished")
+        let second = Task { @MainActor in await store.perform(.createCheckpoint(computer: c)) }
+        try await h.eventually("call held") { h.engine.locked { h.engine.actionsWaiting } == 1 }
+        h.engine.crash()
+        try await h.eventually("disconnected") { h.disconnected }
+        h.engine.locked { h.engine.armOutcomeUnknown = true }
+        h.engine.releaseActions()
+        _ = await second.value
+        #expect(h.store.pendingActions.first?.isUnknown == true)
+        h.engine.locked { h.engine.holdActions = false }
+        h.engine.restart()
+        try await h.converge("back")
+        #expect(h.store.pendingActions.isEmpty)
+        h.checkConverged()
+        await h.stop()
+    }
+
+    /// An operation accepted after the state was read again in the same history still waits,
+    /// and its failure still shows.
+    @Test func anOperationAcceptedAcrossAResyncWaitsAndShowsItsFailure() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await computer(h)
+        h.engine.locked { h.engine.holdActions = true }
+        let store = h.store
+        let call = Task { @MainActor in await store.perform(.start(computer: c)) }
+        try await h.eventually("call held") { h.engine.locked { h.engine.actionsWaiting } == 1 }
+        let epoch = h.store.epoch
+        ringBurst(h)
+        try await h.converge("after the resync")
+        #expect(h.store.epoch > epoch)
+        #expect(h.shownStates.contains(.resyncing(reason: .followResync)))
+        h.engine.releaseActions()
+        _ = await call.value
+        guard let op = h.store.pendingActions.first?.waitingOp else {
+            Issue.record("the accepted operation was dropped")
+            await h.stop()
+            return
+        }
+        h.engine.finish(op, outcome: .failed(.driverFailed))
+        try await h.converge("failed")
+        #expect(h.store.pendingActions.isEmpty)
+        #expect(h.store.toasts.items.last?.message == SiloErrorCode.driverFailed.userMessage)
+        await h.stop()
+    }
+
+    /// EngineCrash: the connection drops, the store connects again once the engine is back and
+    /// converges, and a waiting action resolves.
     @Test func aCrashedEngineIsFollowedAgainOnceItIsBack() async throws {
         let h = Harness()
         try await h.start()
         let c = try await computer(h)
         await h.store.perform(.start(computer: c))
-        #expect(h.store.pendingActions.first?.phase != nil)
+        #expect(h.store.pendingActions.first?.waitingOp != nil)
         h.engine.crash()
-        try await h.eventually("disconnected") {
-            if case .disconnected = h.store.connectionState { return true }
-            return false
-        }
-        #expect(h.store.pendingActions.allSatisfy { $0.phase == .unknownOutcome })
-        // Nothing can be sent while disconnected; a secret's value is still wiped.
+        try await h.eventually("disconnected") { h.disconnected }
         let value = SecretBytes(copying: Array("v".utf8))
         #expect(await h.store.perform(.addSecret(name: "x", allowedHosts: ["a.example"], value: value)) == nil)
         #expect(value.isWiped)
         h.engine.restart()
         try await h.converge("after restart")
         #expect(h.shownStates.contains(.resyncing(reason: .reconnected)))
+        h.engine.finishAll()
+        try await h.converge("finished")
         #expect(h.store.pendingActions.isEmpty)
         h.checkConverged()
         await h.stop()
@@ -463,56 +401,87 @@ final class Harness {
         let h = Harness()
         try await h.start()
         let c = try await computer(h)
-        h.engine.autoFinish = true
-        await h.store.perform(.createCheckpoint(computer: c))
-        h.engine.autoFinish = false
-        try await h.converge("checkpoint")
-        #expect(await h.store.loadCheckpoints(computer: c))
+        _ = try await checkpoint(h, c)
         #expect(await h.store.loadEngineStatus())
-        #expect(await h.store.loadRecords(computer: c))
+        try await h.eventually("auto-loaded") { h.store.checkpointsByComputer[c]?.value?.isEmpty == false }
         await h.store.perform(.start(computer: c))
-        #expect(!h.store.checkpointsByComputer.isEmpty && !h.store.pendingActions.isEmpty)
-        #expect(!h.store.completedOpsInHistory.isEmpty && !h.store.historyEntries.isEmpty)
+        h.store.openComputer(c)
+        #expect(!h.store.pendingActions.isEmpty && !h.store.historyEntries.isEmpty)
         let old = h.store.projection?.history
         h.engine.rebuild()
         try await h.converge("new history")
         #expect(h.store.projection?.history != old)
-        #expect(h.store.checkpointsByComputer.isEmpty && h.store.recordsByComputer.isEmpty)
+        #expect(h.store.activeView == .overview)
         #expect(h.store.engineStatus == .idle && h.store.pendingActions.isEmpty)
         #expect(h.store.completedOpsInHistory.isEmpty)
-        #expect(h.store.historyEntries.allSatisfy { $0.id.hasPrefix(h.engine.history) })
+        #expect(h.shownStates.contains(.resyncing(reason: .historyMismatch)))
+        try await h.eventually("history of the new one") {
+            h.store.historyEntries.allSatisfy { $0.id.hasPrefix(h.engine.history) || $0.revert == nil }
+        }
+        h.checkConverged()
+        await h.stop()
+    }
+
+    /// After a rebuild that keeps computer numbers, while the follower still shows the old
+    /// history and the engine's other connection is already on the new one: dropping a
+    /// computer of the old history never drops the new history's computer of that number, and
+    /// no read of the new history is kept as the old one's.
+    @Test func anActionOfTheOldHistoryNeverActsOnTheNewOne() async throws {
+        let h = Harness()
+        try await h.start()
+        _ = try await computer(h, "a")
+        let b = try await computer(h, "b")
+        let oldHistory = h.store.projection?.history
+        try await h.eventually("checkpoints read") { h.store.checkpointsByComputer[b] != nil }
+        let readBefore = h.store.checkpointsByComputer[b]
+        h.engine.locked { h.engine.holdFollow = true }
+        h.engine.rebuild()
+        #expect(h.store.projection?.history == oldHistory)
+        // A read on the reader finds the new history; it is not kept.
+        #expect(await h.store.loadCheckpoints(computer: b) == false)
+        #expect(h.store.checkpointsByComputer[b] == readBefore)
+        // The drop is asked for in the old history: the session refuses it.
+        await h.store.perform(.drop(computer: b))
+        #expect(h.engine.currentState.computers.contains { $0.id == b }, "the new history's computer was dropped")
+        h.engine.releaseFollow()
+        try await h.converge("new history")
+        #expect(h.store.projection?.history != oldHistory)
+        #expect(h.store.projection?.computer(b) != nil)
+        #expect(h.store.pendingActions.isEmpty)
         h.checkConverged()
         await h.stop()
     }
 
     /// ClientFollowResync: events the engine could no longer hand out make it say RESYNC; the
-    /// store reads the whole state again and converges.
+    /// store takes the state read again and converges.
     @Test func ringEvictionResyncsAndConverges() async throws {
         let h = Harness(followTimeoutMs: 200)
         try await h.start()
-        let c = try await computer(h)
-        h.engine.locked {
-            h.engine.ringCapacity = 2
-            for _ in 0..<6 {
-                guard let i = h.engine.index(c) else { return }
-                _ = i
-                let l = h.engine.id()
-                let row: [String: Any] = [
-                    "id": l, "computer": c, "url": "https://example.com/a", "callback_port": NSNull(), "requested_awake_ns": 1,
-                ]
-                h.engine.state.links.append(Wire.decode(LinkRow.self, row))
-                h.engine.input([(.linkRequested, row)])
-            }
-        }
+        ringBurst(h)
         try await h.converge("after the burst")
         #expect(h.shownStates.contains(.resyncing(reason: .followResync)))
-        #expect(h.store.projection?.links.count == 6)
+        #expect(h.store.projection?.secrets.count == 3)
         h.checkConverged()
         await h.stop()
     }
 
-    /// The engine closes the app's session: the store connects again and reads the whole state.
-    @Test func anEvictedSessionConnectsAgainAndResyncs() async throws {
+    /// A follower that takes one input at a time still converges, through states the engine had.
+    @Test func aLaggingFollowerConvergesThroughRealStates() async throws {
+        let h = Harness()
+        h.engine.inputsPerFollow = 1
+        try await h.start()
+        let c = try await computer(h)
+        h.engine.autoFinish = true
+        for host in ["a.example", "b.example", "c.example"] {
+            await h.store.perform(.allowHost(computer: c, host: host))
+        }
+        try await h.converge("caught up")
+        #expect(h.store.projection?.computer(c)?.hosts == ["a.example", "b.example", "c.example"])
+        h.checkConverged()
+        await h.stop()
+    }
+
+    @Test func anEvictedSessionConnectsAgain() async throws {
         let h = Harness()
         try await h.start()
         h.engine.evictSessions()
@@ -530,10 +499,9 @@ final class Harness {
         let h = Harness()
         try await h.start()
         let c = try await computer(h)
-        h.engine.autoFinish = true
-        await h.store.perform(.createCheckpoint(computer: c))
-        h.engine.autoFinish = false
-        try await h.converge("checkpoint")
+        _ = try await checkpoint(h, c)
+        try await h.eventually("auto reads done") { h.store.checkpointsByComputer[c]?.value?.isEmpty == false }
+        let kept = h.store.checkpointsByComputer[c]?.value
         h.engine.locked { h.engine.holdReads = true }
         let store = h.store
         let reads = Task { @MainActor in
@@ -542,32 +510,71 @@ final class Harness {
             async let d = store.loadRecordHead(computer: c)
             return await [a, b, d]
         }
-        try await h.eventually("reads started") { h.store.checkpointsByComputer[c] == .loading }
+        try await h.eventually("reads started") { h.store.checkpointsByComputer[c]?.isLoading == true }
         h.engine.rebuild()
         try await h.converge("new history")
         h.engine.locked { h.engine.holdReads = false }
         h.engine.releaseReads()
         #expect(await reads.value == [false, false, false])
-        #expect(h.store.checkpointsByComputer[c] == nil)
-        #expect(h.store.engineStatus == .idle)
+        #expect(h.store.checkpointsByComputer[c]?.value != kept)
         h.checkCaches()
 
-        // The same within one history: a read that crosses a whole state read is dropped, and
+        // The same within one history: a read that crosses a new connection is dropped, and
         // shows as not loading any more.
         h.engine.locked { h.engine.holdReads = true }
         let again = Task { @MainActor in await store.loadEngineStatus() }
-        try await h.eventually("read started") { h.store.engineStatus == .loading }
+        try await h.eventually("read started") { h.store.engineStatus.isLoading }
         h.engine.evictSessions()
         try await h.converge("after eviction")
-        #expect(h.store.engineStatus == .idle)
+        #expect(!h.store.engineStatus.isLoading)
         h.engine.locked { h.engine.holdReads = false }
         h.engine.releaseReads()
         #expect(await again.value == false)
-        #expect(h.store.engineStatus == .idle)
 
-        // Live and unchanged, a read is kept.
+        // Live and unchanged, a read is kept, and a refresh keeps the value while it runs.
         #expect(await h.store.loadEngineStatus())
         #expect(h.store.engineStatus.value?.history == h.engine.history)
+        await h.stop()
+    }
+
+    /// States that arrive late or from a connection replaced are never shown.
+    @Test func staleStatesAreRejected() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await computer(h)
+        _ = c
+        guard let shown = h.store.projection, let id = h.store.session.activeConnectionId else {
+            throw TimedOut(description: "not live")
+        }
+        var older = h.engine.currentState
+        older.seq = 1
+        older.computers = []
+        let stale = Wire.projection(older)
+        h.store.sessionResynced(connection: id, snapshot: stale, whole: true, ticket: 1)
+        #expect(h.store.projection == shown)
+        var newer = h.engine.currentState
+        newer.seq += 50
+        h.store.sessionResynced(connection: id + 7, snapshot: Wire.projection(newer), whole: true, ticket: 1)
+        h.store.sessionFollowed(connection: id + 7, result: FollowResult(kind: .events, history: Wire.historyId(newer.history), seq: newer.seq), snapshot: Wire.projection(newer))
+        #expect(h.store.projection == shown)
+        var other = h.engine.currentState
+        other.history = Wire.historyHex(99)
+        h.store.sessionResynced(connection: id, snapshot: Wire.projection(other), whole: true, ticket: 1)
+        #expect(h.store.projection == shown)
+        #expect(h.violations.isEmpty)
+        await h.stop()
+    }
+
+    @Test func aStopRacingAStartLeavesTheNewRunAlone() async throws {
+        let h = Harness()
+        try await h.start()
+        let store = h.store
+        let stopping = Task { @MainActor in await store.stop() }
+        await Task.yield()
+        h.store.start()
+        await stopping.value
+        try await h.converge("running again")
+        #expect(h.store.session.isRunning)
         await h.stop()
     }
 
@@ -577,9 +584,12 @@ final class Harness {
         try await h.start()
         let c = try await computer(h)
         await h.store.loadSshInfo(computer: c)
-        await h.store.loadDiff(DiffKey(computer: c, from: 1, to: 2))
-        #expect(h.store.sshInfoByComputer[c] == .unsupported(SiloErrorCode.notSupportedInMvp.userMessage))
-        #expect(h.store.diffCache[DiffKey(computer: c, from: 1, to: 2)] == .unsupported(SiloErrorCode.notSupportedInMvp.userMessage))
+        let key = DiffKey(computer: c, from: 1, to: 2)
+        await h.store.loadDiff(key)
+        let message = SiloErrorCode.notSupportedInMvp.userMessage
+        #expect(h.store.sshInfoByComputer[c]?.unsupportedReason == message)
+        #expect(h.store.sshInfoByComputer[c]?.value == nil)
+        #expect(h.store.diffCache[key]?.unsupportedReason == message)
         await h.stop()
     }
 
@@ -590,18 +600,14 @@ final class Harness {
         let started = clock.now
         await h.stop()
         #expect(clock.now - started < .seconds(5))
-        #expect(!h.store.session.isRunning)
-        if case .disconnected = h.store.connectionState {} else { Issue.record("still \(h.store.connectionState)") }
+        #expect(h.disconnected)
     }
 
     @Test func reconnectNowSkipsTheBackoff() async throws {
         let h = Harness(backoff: ReconnectPolicy(initial: .seconds(60), maximum: .seconds(60)))
         try await h.start()
         h.engine.crash()
-        try await h.eventually("disconnected") {
-            if case .disconnected = h.store.connectionState { return true }
-            return false
-        }
+        try await h.eventually("disconnected") { h.disconnected }
         h.engine.restart()
         h.store.reconnectNow()
         try await h.converge("reconnected at once", timeout: .seconds(10))
@@ -609,10 +615,46 @@ final class Harness {
     }
 
     // -----------------------------------------------------------------------------------------
+    // Exports
+    // -----------------------------------------------------------------------------------------
+
+    @Test func anExportChecksItsPathAndItsHistory() async throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent("silo-export-\(UUID().uuidString)")
+        let real = base.appendingPathComponent("real")
+        let link = base.appendingPathComponent("link")
+        try fm.createDirectory(at: real, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: base) }
+        try fm.createSymbolicLink(at: link, withDestinationURL: real)
+        try fm.createSymbolicLink(at: real.appendingPathComponent("leaf.md"), withDestinationURL: real.appendingPathComponent("elsewhere.md"))
+        guard let resolved = realpath(real.path, nil) else { throw TimedOut(description: "no realpath") }
+        let realPath = String(cString: resolved)
+        free(resolved)
+
+        let h = Harness()
+        try await h.start()
+        #expect(await h.store.exportReceipt(1, format: .markdown) == .success(.inlineText("# Receipt 1\n")))
+        #expect(await h.store.exportReceipt(1, format: .markdown, destPath: link.path + "/r.md")
+            == .success(.written(path: realPath + "/r.md")))
+        #expect(await h.store.exportReceipt(1, format: .markdown, destPath: real.path + "/leaf.md") == .failure(.fileIsLink))
+        #expect(await h.store.exportReceipt(1, format: .markdown, destPath: base.path + "/none/r.md") == .failure(.folderMissing))
+        #expect(await h.store.exportReceipt(1, format: .markdown, destPath: "r.md") == .failure(.pathNotAbsolute))
+        #expect(await h.store.exportReceipt(1, format: .markdown, destPath: real.path + "/../r.md") == .failure(.pathGoesUp))
+        #expect(h.store.toasts.items.last?.message == UserText.exportPathGoesUp)
+        // The engine has a new history the follower has not seen: receipt 1 is not this one's.
+        h.engine.locked { h.engine.holdFollow = true }
+        h.engine.rebuild()
+        #expect(await h.store.exportReceipt(1, format: .markdown) == .failure(.otherHistory))
+        h.engine.releaseFollow()
+        await h.stop()
+        #expect(await h.store.exportReceipt(1, format: .markdown) == .failure(.notConnected))
+    }
+
+    // -----------------------------------------------------------------------------------------
     // View models
     // -----------------------------------------------------------------------------------------
 
-    @Test func peerTabsFollowTheComputersAndKeepTheirOrder() async throws {
+    @Test func peerTabsFollowTheComputersAndAreKeptPerHistory() async throws {
         let suite = "silo.tests.\(UUID().uuidString)"
         guard let defaults = UserDefaults(suiteName: suite) else { return }
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -628,42 +670,51 @@ final class Harness {
         #expect(h.store.peerTabOrder == [a, b, c])
         h.store.movePeerTab(id: a, before: nil)
         #expect(h.store.peerTabOrder == [b, c, a])
-        #expect((defaults.array(forKey: "silo.peerTabOrder") as? [NSNumber])?.map(\.uint64Value) == [b, c, a])
+        let key = "silo.peerTabOrder.\(h.engine.history)"
+        #expect((defaults.array(forKey: key) as? [NSNumber])?.map(\.uint64Value) == [b, c, a])
         h.engine.autoFinish = true
         await h.store.perform(.drop(computer: c))
         try await h.converge("drop")
         #expect(h.store.peerTabOrder == [b, a])
         await h.stop()
 
-        let again = Harness(defaults: defaults)
+        // A store opened again on the same history finds its order.
+        let again = Harness(engine: h.engine, defaults: defaults)
+        try await again.start()
         #expect(again.store.peerTabOrder == [b, a])
+        // A new history starts from its own order.
+        again.engine.rebuild()
+        try await again.converge("new history")
+        #expect(again.store.peerTabOrder == [a, b])
+        await again.stop()
     }
 
-    @Test func aForksParentIsFoundFromTheCheckpointsRead() async throws {
+    @Test func aForksParentIsFoundOnceItsCheckpointsAreRead() async throws {
         let h = Harness()
         try await h.start()
         let c = try await computer(h)
+        let cp = try await checkpoint(h, c)
         h.engine.autoFinish = true
-        await h.store.perform(.createCheckpoint(computer: c))
-        try await h.converge("checkpoint")
-        guard let cp = h.store.projection?.computer(c)?.lastCheckpoint else { throw TimedOut(description: "no checkpoint") }
         await h.store.perform(.fork(computer: c, checkpoint: cp, name: "try-bun"))
         try await h.converge("fork")
         guard let fork = h.store.projection?.computers.first(where: { $0.name == "try-bun" }) else {
             throw TimedOut(description: "no fork")
         }
-        #expect(h.store.parentComputerId(for: fork) == nil)
-        await h.store.loadCheckpoints(computer: c)
-        #expect(h.store.parentComputerId(for: fork) == c)
-        h.store.openReceipt(computer: fork.id, span: ReceiptSpan(from: cp, to: cp))
-        #expect(h.store.activeView == .computer(fork.id) && !h.store.scope(of: fork.id).isLive)
+        // Checkpoints are read on their own once the checkpoint was taken.
+        try await h.eventually("lineage") { h.store.parentComputerId(for: fork) == c }
+        #expect(h.store.openReceipt(computer: fork.id, span: ReceiptSpan(from: cp, to: cp)) == false)
+        #expect(h.store.openReceipt(computer: fork.id, span: ReceiptSpan(endingAt: 0)) == false)
+        #expect(h.store.openReceipt(computer: 999, span: ReceiptSpan(endingAt: cp)) == false)
+        #expect(h.store.openReceipt(computer: fork.id, span: ReceiptSpan(endingAt: cp, title: "x")))
+        #expect(h.store.activeView == .computer(fork.id))
+        #expect(h.store.scope(of: fork.id) == .receipt(ReceiptSpan(endingAt: cp, title: "another title")))
         h.store.returnToLive(computer: fork.id)
         #expect(h.store.scope(of: fork.id) == .live)
         await h.stop()
     }
 
-    /// History lists each engine event once, from the record once read, with only real calls
-    /// as reverts.
+    /// History lists each engine event once, with only real calls as reverts, bound to the
+    /// history they were offered in.
     @Test func historyComesFromRealEventsWithRealReverts() async throws {
         let h = Harness()
         try await h.start()
@@ -677,42 +728,39 @@ final class Harness {
         await h.store.perform(.createCheckpoint(computer: c))
         await h.store.perform(.restoreCheckpoint(computer: c, checkpoint: cp))
         try await h.converge("restore")
+        try await h.eventually("records read") { !h.store.historyIsPartial }
 
-        func check() {
-            let entries = h.store.historyEntries
-            let categories = Set(entries.map(\.category))
-            #expect(categories.isSuperset(of: [.lifecycle, .boundary, .checkpoint, .restore]))
-            #expect(Set(entries.map(\.id)).count == entries.count)
-            #expect(entries.allSatisfy { $0.kind == .fact })
-            let allowed = entries.first { $0.title.hasPrefix("Allowed api.github.com") }
-            #expect(allowed?.revert == .revokeHost(computer: c, host: "api.github.com"))
-            let mode = entries.first { $0.title.contains("to limited") }
-            #expect(mode?.revert == .setNetworkMode(computer: c, mode: .open))
-            let restore = entries.first { $0.category == .restore }
-            #expect(restore?.title.contains("#\(cp)") == true)
-            if case .restoreCheckpoint(let rc, _)? = restore?.revert { #expect(rc == c) } else { Issue.record("restore without revert") }
-            // Newest first.
-            let seqs = entries.map(\.eventSeq)
-            #expect(seqs == seqs.sorted(by: >))
-        }
-        check()
-        #expect(h.store.historyEntries.allSatisfy { $0.source == .liveEvent && $0.time == nil })
-        await h.store.loadRecords(computer: c)
-        check()
-        #expect(h.store.historyEntries.filter { $0.computer == c }.allSatisfy { $0.time != nil })
+        let history = h.engine.history
+        let entries = h.store.historyEntries
+        #expect(Set(entries.map(\.category)).isSuperset(of: [.lifecycle, .boundary, .checkpoint, .restore]))
+        #expect(Set(entries.map(\.id)).count == entries.count)
+        #expect(entries.allSatisfy { $0.kind == .fact })
+        let seqs = entries.map(\.eventSeq)
+        #expect(seqs == seqs.sorted(by: >), "newest first")
+        let allowed = entries.first { $0.title.hasPrefix("Allowed api.github.com") }
+        #expect(allowed?.revert == HistoryRevertAction(history: history, call: .revokeHost(computer: c, host: "api.github.com")))
+        let mode = entries.first { $0.title.contains("to limited") }
+        #expect(mode?.revert?.call == .setNetworkMode(computer: c, mode: .open))
+        let restore = entries.first { $0.category == .restore }
+        #expect(restore?.title.contains("#\(cp)") == true)
+        #expect(entries.filter { $0.category == .checkpoint }.count == 3, "two asked for and one saved before the restore")
+        #expect(!entries.contains { $0.title.hasPrefix("Finished") })
 
         h.store.historyFilter = 999
         #expect(h.store.visibleHistory.isEmpty)
         h.store.historyFilter = nil
 
-        // A revert is a real call: revoking the host takes it off the computer.
-        guard let revoke = h.store.historyEntries.first(where: { $0.revert == .revokeHost(computer: c, host: "api.github.com") })?.revert else {
-            throw TimedOut(description: "no revert")
-        }
-        await h.store.perform(revoke.action)
+        // A revert is a real call.
+        guard let revoke = allowed?.revert else { throw TimedOut(description: "no revert") }
+        await h.store.performRevert(revoke)
         try await h.converge("revoked")
         #expect(h.store.projection?.computer(c)?.hosts == [])
-        #expect(!h.store.historyEntries.contains { $0.revert == .revokeHost(computer: c, host: "api.github.com") })
+        #expect(!h.store.historyEntries.contains { $0.revert == revoke })
+        // One offered in another history is refused.
+        h.engine.rebuild()
+        try await h.converge("new history")
+        #expect(await h.store.performRevert(HistoryRevertAction(history: history, call: .revokeHost(computer: c, host: "x.example"))) == nil)
+        #expect(h.store.toasts.items.last?.message == UserText.otherHistory)
         await h.stop()
     }
 
@@ -724,26 +772,32 @@ final class Harness {
                             kind: "tool_call", fields: [:], outside: "probe")
         }
         log.merge([line(3), line(1), line(2), line(2)])
-        #expect(log.lines.map(\.seq) == [1, 2, 3])
+        #expect(log.lines.map(\.seq) == [1, 2, 3] && !log.isTruncated)
         log.merge((1...UInt64(RecordLog.capacity + 5)).map(line))
-        #expect(log.lines.count == RecordLog.capacity)
+        #expect(log.lines.count == RecordLog.capacity && log.isTruncated)
         #expect(log.lines.first?.seq == 6 && log.lines.last?.seq == UInt64(RecordLog.capacity + 5))
 
         var cache = LRUCache<Int, LoadState<Int>>(capacity: SiloStore.detailCacheCapacity)
-        for i in 0..<100 { cache.set(i, .loaded(i)) }
-        #expect(cache.count == 64 && cache[35] == nil && cache[36] == .loaded(36))
-        cache.set(36, .loaded(-1))
-        cache.set(100, .loaded(100))
-        #expect(cache[36] == .loaded(-1) && cache[37] == nil)
+        for i in 0..<100 { cache.set(i, LoadState(value: i)) }
+        #expect(cache.count == 64 && cache.keys.first == 36 && !cache.keys.contains(35))
+        // Reading 36 makes it the most recently used: 37 goes first.
+        #expect(cache[36]?.value == 36)
+        cache.set(100, LoadState(value: 100))
+        #expect(cache.keys.contains(36) && !cache.keys.contains(37) && cache.keys.last == 100)
+
+        var ops = CompletedOps()
+        for op in 1...UInt64(CompletedOps.capacity + 10) { ops.record(op, .done) }
+        #expect(ops.count == CompletedOps.capacity && ops[1] == nil && ops[UInt64(CompletedOps.capacity + 10)] == .done)
 
         var toasts = ToastQueue()
         for i in 0..<9 { toasts.push(.info, "notice \(i)") }
         #expect(toasts.items.count == ToastQueue.capacity && toasts.items.first?.message == "notice 4")
-    }
 
-    @Test func exportResolvesTheLinksOfItsFolder() {
-        #expect(SiloStore.resolvingParentLinks("/tmp/receipt.md") == "/private/tmp/receipt.md")
-        #expect(SiloStore.resolvingParentLinks("/private/var/x/r.md").hasSuffix("/r.md"))
+        var state = LoadState<Int>(value: 1)
+        state.begin()
+        #expect(state.value == 1 && state.isLoading)
+        state.finish(.failure(.failed(.writeFailed, message: "")))
+        #expect(state.value == 1 && state.error != nil && !state.isLoading)
     }
 
     // -----------------------------------------------------------------------------------------
@@ -761,21 +815,24 @@ final class Harness {
     func randomHistoriesKeepEveryRule(seed: UInt64) async throws {
         var rng = SplitMix64(seed: seed)
         let h = Harness()
+        // Half the seeds follow one input at a time, so the state shown lags the engine's.
+        if seed % 2 == 0 { h.engine.inputsPerFollow = 1 }
         try await h.start()
         var counts: [String: Int] = [:]
-        let steps = 70
-        for step in 0..<steps {
+        for step in 0..<70 {
             let name = try await randomStep(h, &rng)
             counts[name, default: 0] += 1
             do {
                 try await h.converge("seed \(seed) step \(step) (\(name))")
+                try await h.eventually("seed \(seed) step \(step): no unknown outcome") {
+                    !h.store.pendingActions.contains { $0.isUnknown } && h.converged
+                }
             } catch {
                 Issue.record("\(error)")
                 break
             }
             h.checkConverged()
         }
-        // ActionsEventuallyResolve: once every operation ends, nothing is pending.
         h.engine.finishAll()
         try await h.converge("seed \(seed): all finished")
         try await h.eventually("seed \(seed): nothing pending") { h.store.pendingActions.isEmpty }
@@ -789,14 +846,34 @@ final class Harness {
         let p = h.engine.currentState
         let computers = p.computers.map(\.id)
         let anyComputer = computers.isEmpty ? nil : computers[Int(rng.next() % UInt64(computers.count))]
-        switch rng.next() % 16 {
-        case 0, 1, 2, 3:
+        switch rng.next() % 17 {
+        case 0, 1, 2:
             guard let action = randomAction(p, anyComputer, &rng) else {
                 await h.store.perform(.setUpComputer(name: "c\(rng.next() % 1000)", networkMode: .limited))
                 return "setup"
             }
             await h.store.perform(action)
             return "action"
+        case 3:
+            // Calls at once, with a fault while they are on their way.
+            var actions: [UserAction] = []
+            for _ in 0..<3 {
+                if let a = randomAction(p, anyComputer, &rng) { actions.append(a) }
+            }
+            let fault = rng.next() % 3
+            let store = h.store
+            var calls: [Task<Void, Never>] = []
+            for a in actions {
+                calls.append(Task { @MainActor in _ = await store.perform(a) })
+            }
+            await Task.yield()
+            switch fault {
+            case 0: h.engine.evictSessions()
+            case 1: ringBurst(h)
+            default: h.engine.rebuild()
+            }
+            for call in calls { await call.value }
+            return "concurrent"
         case 4:
             guard let action = randomAction(p, anyComputer, &rng) else { return "none" }
             h.engine.locked { h.engine.armFollowBeatsAccepted = true }
@@ -818,6 +895,7 @@ final class Harness {
                 default: try e.createCheckpoint(c)
                 }
             }
+            if rng.next() % 3 == 0 { _ = h.engine.requestLink(c) }
             return "external"
         case 8, 9:
             let running = h.engine.runningOps
@@ -827,30 +905,30 @@ final class Harness {
             return "finish"
         case 10:
             h.engine.crash()
-            try await h.eventually("disconnected") {
-                if case .disconnected = h.store.connectionState { return true }
-                return false
-            }
+            try await h.eventually("disconnected") { h.disconnected }
             h.engine.restart()
             return "crash-restart"
         case 11:
             h.engine.rebuild()
             return "rebuild"
         case 12:
+            // The engine has a new history the follower does not see yet; an action and a
+            // read go to it meanwhile.
+            h.engine.locked { h.engine.holdFollow = true }
+            h.engine.rebuild()
+            if let c = anyComputer {
+                await h.store.perform(.drop(computer: c))
+                await h.store.loadCheckpoints(computer: c)
+            }
+            h.engine.releaseFollow()
+            return "split-history"
+        case 13:
             h.engine.evictSessions()
             return "evict"
-        case 13:
-            h.engine.locked {
-                h.engine.ringCapacity = 1
-                for _ in 0..<3 {
-                    let s = h.engine.id()
-                    h.engine.state.secrets.append(.init(id: s, name: "burst\(s)", hosts: []))
-                    h.engine.input([(.secretAdded, ["secret": s, "name": "burst\(s)"])])
-                }
-                h.engine.ringCapacity = 4_096
-            }
-            return "ring-burst"
         case 14:
+            ringBurst(h)
+            return "ring-burst"
+        case 15:
             guard let c = anyComputer else { return "none" }
             h.engine.locked { h.engine.holdReads = true }
             let store = h.store
@@ -877,8 +955,8 @@ final class Harness {
         }
     }
 
-    private func randomAction(_ p: ClientProjection, _ c: UInt64?, _ rng: inout SplitMix64) -> UserAction? {
-        guard let c, let row = p.computer(c) else { return nil }
+    private func randomAction(_ p: FakeState, _ c: UInt64?, _ rng: inout SplitMix64) -> UserAction? {
+        guard let c, let row = p.computers.first(where: { $0.id == c }) else { return nil }
         let secret = p.secrets.first?.id
         switch rng.next() % 14 {
         case 0: return .start(computer: c)
@@ -887,9 +965,9 @@ final class Harness {
         case 3: return .allowHost(computer: c, host: "h\(rng.next() % 4).example")
         case 4: return row.hosts.first.map { .revokeHost(computer: c, host: $0) } ?? .allowHost(computer: c, host: "x.example")
         case 5: return .addSecret(name: "s\(rng.next() % 5)", allowedHosts: ["a.example"], value: SecretBytes(copying: [1, 2, 3]))
-        case 6: return secret.map { .attachSecret(secret: $0, computer: c, envVar: "TOKEN") } ?? .createCheckpoint(computer: c, name: nil)
-        case 7: return secret.map { .detachSecret(secret: $0, computer: c) } ?? .createCheckpoint(computer: c, name: nil)
-        case 8: return .createCheckpoint(computer: c, name: nil)
+        case 6: return secret.map { .attachSecret(secret: $0, computer: c, envVar: "TOKEN") } ?? .createCheckpoint(computer: c)
+        case 7: return secret.map { .detachSecret(secret: $0, computer: c) } ?? .createCheckpoint(computer: c)
+        case 8: return .createCheckpoint(computer: c)
         case 9:
             guard let cp = row.lastCheckpoint else { return .createCheckpoint(computer: c, name: "first") }
             return rng.next() % 2 == 0 ? .restoreCheckpoint(computer: c, checkpoint: cp) : .fork(computer: c, checkpoint: cp, name: "f\(rng.next() % 100)")
@@ -898,6 +976,13 @@ final class Harness {
         case 12: return p.links.first.map { rng.next() % 2 == 0 ? .approveLink(link: $0.id) : .denyLink(link: $0.id) } ?? .stop(computer: c)
         default: return secret.map { .deleteSecret(secret: $0) } ?? .drop(computer: c)
         }
+    }
+}
+
+extension SiloStore {
+    /// Live on a connection newer than `old`.
+    func isLiveOn(newerThan old: UInt64?) -> Bool {
+        connectionState.isLive && (session.activeConnectionId ?? 0) > (old ?? 0)
     }
 }
 

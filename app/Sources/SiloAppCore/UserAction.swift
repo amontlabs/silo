@@ -110,16 +110,26 @@ public struct PendingAction: Hashable, Sendable, Identifiable {
     public enum Phase: Hashable, Sendable {
         /// The call is on its way to the engine.
         case sending
-        /// The engine accepted it and started operation `op`; it resolves when the op finishes.
-        case waitingOp(UInt64)
-        /// The connection dropped before the engine answered: it may or may not have happened.
-        /// It resolves when the whole state is read again.
-        case unknownOutcome
+        /// The engine accepted it and started operation `op`. It resolves when `follow` says the
+        /// op finished, when a later state shows it is no longer running, or when the engine
+        /// read its whole state again after `acceptTicket` without it.
+        case waitingOp(UInt64, acceptTicket: UInt64)
+        /// The call failed in a way that leaves its outcome unknown, on connection
+        /// `connection`. It resolves once a connection opened after that one is live.
+        case unknownOutcome(connection: UInt64)
     }
 
     public let id: UInt64
     public let summary: ActionSummary
     public var phase: Phase
-    /// The epoch the phase was set in; an unknown outcome resolves on a whole state read after it.
-    public var phaseEpoch: UInt64
+
+    public var isUnknown: Bool {
+        if case .unknownOutcome = phase { return true }
+        return false
+    }
+
+    public var waitingOp: UInt64? {
+        if case .waitingOp(let op, _) = phase { return op }
+        return nil
+    }
 }

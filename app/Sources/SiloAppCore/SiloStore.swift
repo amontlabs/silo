@@ -4,18 +4,23 @@ import SiloClient
 
 /// What the app shows, and the one place it changes.
 ///
-/// It follows the protocol checked in the `## Protocol model` notes of `mac-app`:
-/// - `projection` changes only when a whole state read with `snapshot()` lands in the epoch it
-///   was asked in, or when `follow()` delivers whole inputs that directly follow it, in its
-///   history. An action never changes it (`AppShowsOnlyRealStates`).
-/// - `epoch` goes up on every connection, every read of the whole state and every disconnection.
-///   A read of the whole state, and any other read, keeps its answer only if the epoch and the
-///   history are still the ones it was asked in (`AuxCacheMatchesHistory`).
-/// - An action resolves when the engine says how it ended, when the whole state is read again,
-///   or at once when nothing is left to wait for (`NoStuckCompletedOp`,
+/// It follows the protocol checked in the `## Protocol model` notes of `mac-app`. The state shown
+/// is always one `libsilo_client` handed out with `snapshot()`, which follows the engine and
+/// applies its events itself (`mac-app-language`: the app holds no logic):
+/// - `projection` changes only when a connection's first state lands, when `follow` delivered
+///   events together with the state they lead to, or when the state was read again. An action
+///   never changes it (`AppShowsOnlyRealStates`); within a history its event number never goes
+///   back (`NeverAheadOfEngine`).
+/// - `epoch` goes up on every connection, every state read again and every disconnection. Any
+///   other read keeps its answer only if the epoch, the history and the connection are still
+///   the ones it was asked in, and the engine answered it for that history
+///   (`AuxCacheMatchesHistory`).
+/// - An action resolves when the engine says how it ended, when a later state shows it ended,
+///   or once a new connection is live after its outcome became unknown (`NoStuckCompletedOp`,
 ///   `ActionsEventuallyResolve`).
 ///
-/// Every call of the engine runs off the main actor.
+/// Every call of the engine runs on a thread of its own, never on the main actor: actions one at
+/// a time, other reads at most four at a time.
 @MainActor
 @Observable
 public final class SiloStore {
@@ -25,11 +30,14 @@ public final class SiloStore {
 
     public private(set) var connectionState: ConnectionState = .disconnected(lastError: nil)
     public private(set) var epoch: UInt64 = 0
-    public private(set) var projection: ClientProjection?
+    public private(set) var projection: SiloProjection?
     /// Actions asked for and not resolved, oldest first.
     public private(set) var pendingActions: [PendingAction] = []
     /// How each operation of this history ended, as `follow` said.
-    public private(set) var completedOpsInHistory: [UInt64: OperationOutcome] = [:]
+    public private(set) var completedOpsInHistory = CompletedOps()
+    /// The highest operation number seen in this history. Operations are numbered in the order
+    /// the engine starts them, so one numbered at most this and not running has ended.
+    public private(set) var highestObservedOpId: UInt64 = 0
 
     // -----------------------------------------------------------------------------------------
     // Reads of this history
@@ -42,7 +50,7 @@ public final class SiloStore {
     public private(set) var recordHeadByComputer: [UInt64: LoadState<RecordHead>] = [:]
     public private(set) var hostsByComputer: [UInt64: LoadState<HostLists>] = [:]
     public private(set) var sshInfoByComputer: [UInt64: LoadState<SshInfo>] = [:]
-    public private(set) var receiptsByComputer: [UInt64: LoadState<[ReceiptSummary]>] = [:]
+    public private(set) var receiptsByQuery: [ReceiptQueryKey: LoadState<[ReceiptSummary]>] = [:]
     public static let detailCacheCapacity = 64
     public private(set) var receiptDetailCache = LRUCache<ReceiptKey, LoadState<ReceiptDetail>>(capacity: detailCacheCapacity)
     public private(set) var diffCache = LRUCache<DiffKey, LoadState<[DiffRow]>>(capacity: detailCacheCapacity)
@@ -62,7 +70,7 @@ public final class SiloStore {
     public var historyFilter: UInt64?
     public private(set) var scopeByComputer: [UInt64: ComputerScope] = [:]
     public private(set) var lensByComputer: [UInt64: ComputerLens] = [:]
-    /// The order of the computers' tabs. Every computer is a peer and has one.
+    /// The order of the computers' tabs, kept per history. Every computer is a peer and has one.
     public private(set) var peerTabOrder: [UInt64] = []
 
     // -----------------------------------------------------------------------------------------
@@ -71,34 +79,32 @@ public final class SiloStore {
 
     @ObservationIgnored let session: EngineSessionController
     @ObservationIgnored private var connection: EngineConnection?
-    @ObservationIgnored private var lastDisconnectError: SiloError?
-    /// What `follow` delivered while the whole state was being read, replayed once it lands.
-    @ObservationIgnored private var bufferedFollow: [FollowResult] = []
-    static let bufferedFollowCapacity = 256
+    /// The connection whose first state is shown, or a later one of the same run.
+    @ObservationIgnored private var liveConnectionId: UInt64 = 0
     /// The events `follow` delivered in this history, for History until the record holds them.
     @ObservationIgnored private var liveEvents: [EventRecord] = []
-    /// History's part read from the record, rebuilt only when the record is read again.
-    @ObservationIgnored private var recordHistoryItems = HistoryBuilder.recordItems([])
     static let liveEventsCapacity = 2_000
+    /// History's items read from each computer's record, decoded off the main actor.
+    @ObservationIgnored private var recordItemsByComputer: [UInt64: [HistoryBuilder.Item]] = [:]
+    /// Per computer: the number of the last record read asked for, and of the last one kept.
+    @ObservationIgnored private var recordReadsAsked: [UInt64: UInt64] = [:]
+    @ObservationIgnored private var recordReadsKept: [UInt64: UInt64] = [:]
     @ObservationIgnored private var nextActionId: UInt64 = 1
     @ObservationIgnored private var tasks: [UInt64: Task<Void, Never>] = [:]
     @ObservationIgnored private var nextTaskId: UInt64 = 1
+    /// Goes up with each `start` and `stop`, so a `stop` that finishes after a new `start` leaves
+    /// the new run alone.
+    @ObservationIgnored private var lifecycle: UInt64 = 0
+    @ObservationIgnored private let actionLimiter = AsyncLimiter(limit: 1)
+    @ObservationIgnored private let readLimiter = AsyncLimiter(limit: 4)
+    @ObservationIgnored private var autoInFlight: Set<AutoLoad> = []
+    @ObservationIgnored private var autoAgain: Set<AutoLoad> = []
     @ObservationIgnored private let defaults: UserDefaults?
     @ObservationIgnored private let peerTabOrderKey: String
     /// Told of every projection the store shows, and of every connection state, in order: for
     /// the tests of the protocol.
-    @ObservationIgnored var projectionObserver: ((ClientProjection) -> Void)?
+    @ObservationIgnored var projectionObserver: ((SiloProjection) -> Void)?
     @ObservationIgnored var connectionObserver: ((ConnectionState) -> Void)?
-
-    private func show(_ p: ClientProjection) {
-        projection = p
-        projectionObserver?(p)
-    }
-
-    private func setConnection(_ s: ConnectionState) {
-        connectionState = s
-        connectionObserver?(s)
-    }
 
     public init(
         clientFactory: @escaping EngineSessionController.ClientFactory,
@@ -111,22 +117,29 @@ public final class SiloStore {
             clientFactory: clientFactory, followTimeoutMs: followTimeoutMs, reconnectBackoff: reconnectBackoff)
         self.defaults = defaults
         self.peerTabOrderKey = peerTabOrderKey
-        if let saved = defaults?.array(forKey: peerTabOrderKey) as? [NSNumber] {
-            peerTabOrder = saved.map(\.uint64Value)
-        }
+    }
+
+    deinit {
+        session.shutDown()
     }
 
     /// Connects to the engine and follows it until `stop()`.
     public func start() {
+        lifecycle += 1
         session.start(delegate: self)
     }
 
     /// Closes the connection and waits for every call the store started to return.
     public func stop() async {
+        lifecycle += 1
+        let mine = lifecycle
         await session.stop()
+        guard lifecycle == mine else { return }
         markDisconnected(nil)
-        while let (_, task) = tasks.first {
+        while let (id, task) = tasks.first {
             await task.value
+            tasks[id] = nil
+            guard lifecycle == mine else { return }
         }
     }
 
@@ -135,126 +148,169 @@ public final class SiloStore {
         session.reconnectNow()
     }
 
+    private var isLive: Bool { connectionState.isLive }
+
+    private func show(_ p: SiloProjection) {
+        projection = p
+        projectionObserver?(p)
+    }
+
+    private func setConnection(_ s: ConnectionState) {
+        connectionState = s
+        connectionObserver?(s)
+    }
+
     // -----------------------------------------------------------------------------------------
-    // Connection and the whole state
+    // Tasks
     // -----------------------------------------------------------------------------------------
 
-    /// Starts a task the store waits for in `stop()`.
-    private func track(_ body: @escaping @MainActor () async -> Void) {
-        let id = nextTaskId
-        nextTaskId += 1
-        tasks[id] = Task { @MainActor [weak self] in
-            await body()
+    /// Runs `op` in a task the store waits for in `stop()`, and returns its result.
+    private func tracked<T: Sendable>(_ op: @escaping @MainActor () async -> T) async -> T {
+        let task = Task { @MainActor in await op() }
+        let id = register(task)
+        let value = await task.value
+        tasks[id] = nil
+        return value
+    }
+
+    /// Starts `op` in a task the store waits for in `stop()`.
+    private func spawn(_ op: @escaping @MainActor () async -> Void) {
+        let task = Task { @MainActor in await op() }
+        let id = register(task)
+        Task { @MainActor [weak self] in
+            await task.value
             self?.tasks[id] = nil
         }
     }
 
+    private func register<T: Sendable>(_ task: Task<T, Never>) -> UInt64 {
+        let id = nextTaskId
+        nextTaskId += 1
+        tasks[id] = Task { _ = await task.value }
+        return id
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // States from the engine
+    // -----------------------------------------------------------------------------------------
+
     private func markDisconnected(_ error: SiloError?) {
         epoch += 1
         connection = nil
-        lastDisconnectError = error
         setConnection(.disconnected(lastError: error))
-        bufferedFollow = []
-        for i in pendingActions.indices {
-            if case .waitingOp = pendingActions[i].phase {
-                pendingActions[i].phase = .unknownOutcome
-                pendingActions[i].phaseEpoch = epoch
-            }
-        }
         resetLoading()
     }
 
-    /// Reads the whole state again, in a new epoch. Its answer is kept only in that epoch.
-    func beginSync(_ reason: ResyncReason?) {
-        guard let c = connection else { return }
-        epoch += 1
-        let e = epoch
-        if let reason {
-            setConnection(.resyncing(reason: reason))
-        } else {
-            setConnection(projection == nil ? .syncing : .resyncing(reason: .reconnected))
-        }
-        bufferedFollow = []
-        resetLoading()
-        let client = c.client
-        track { [weak self] in
-            let result = await OffMain.run { () throws(SiloError) -> SiloProjection in try client.snapshot() }
-            self?.snapshotReturned(result, epoch: e, connection: c.id)
-        }
-    }
-
-    private func snapshotReturned(_ result: Result<SiloProjection, SiloError>, epoch e: UInt64, connection id: UInt64) {
-        guard e == epoch, connection?.id == id else { return }
-        switch result {
-        case .success(let snapshot):
-            commitSnapshot(ClientProjection(snapshot), epoch: e)
-        case .failure(let error):
-            // The connection is broken or the answer unreadable: start again from a new one.
-            // An evicted session or a connection that dropped connects again at once.
-            session.restartConnection(immediately: Self.endsConnection(error))
-        }
-    }
-
-    private func commitSnapshot(_ snapshot: ClientProjection, epoch e: UInt64) {
-        if projection?.history != snapshot.history { wipeHistory() }
+    /// A state that replaces the one shown: a connection's first, or one read again.
+    private func commitWhole(_ snapshot: SiloProjection, whole: Bool, ticket: UInt64) {
+        if projection?.history != snapshot.history { wipeHistory(for: snapshot.history) }
+        highestObservedOpId = max(highestObservedOpId, snapshot.operations.map(\.id).max() ?? 0)
         show(snapshot)
         setConnection(.live)
-        let stillRunning = Set(snapshot.operations.map(\.id))
+        resolvePending(whole: whole, ticket: ticket)
+        projectionChanged()
+        for c in snapshot.computers {
+            autoLoad(.checkpoints(c.id))
+            autoLoad(.records(c.id))
+        }
+    }
+
+    /// Resolves what the state shown now settles.
+    private func resolvePending(whole: Bool, ticket: UInt64) {
+        guard let p = projection else { return }
+        let running = Set(p.operations.map(\.id))
         for action in pendingActions {
             switch action.phase {
             case .sending:
                 break
-            case .unknownOutcome:
-                if action.phaseEpoch < e { removePending(action.id) }
-            case .waitingOp(let op):
-                if !stillRunning.contains(op) { resolveFinished(action.id, outcome: completedOpsInHistory[op]) }
+            case .waitingOp(let op, let acceptTicket):
+                if let outcome = completedOpsInHistory[op] {
+                    resolveFinished(action.id, outcome: outcome)
+                } else if !running.contains(op), highestObservedOpId >= op || (whole && ticket > acceptTicket) {
+                    removePending(action.id)
+                }
+            case .unknownOutcome(let lost):
+                if isLive, liveConnectionId > lost { removePending(action.id) }
             }
         }
-        let buffered = bufferedFollow
-        bufferedFollow = []
-        for result in buffered where result.historyHex == snapshot.history {
-            applyFollow(result)
-            guard connectionState.isLive else { break }
-        }
-        projectionChanged()
     }
 
-    /// What depends on the projection: names, tabs, navigation, History.
+    /// What depends on the projection: names, tabs, navigation, caches, History.
     private func projectionChanged() {
         guard let p = projection else { return }
         for c in p.computers { observedComputerNames[c.id] = c.name }
         syncPeerTabs()
         let present = Set(p.computers.map(\.id))
         if case .computer(let id) = activeView, !present.contains(id) { activeView = .overview }
+        pruneComputers(keeping: present)
         rebuildHistory()
     }
 
+    /// Drops what was read of computers that are gone. Their History stays.
+    private func pruneComputers(keeping present: Set<UInt64>) {
+        func keep<V>(_ d: inout [UInt64: V]) {
+            if d.keys.contains(where: { !present.contains($0) }) { d = d.filter { present.contains($0.key) } }
+        }
+        keep(&checkpointsByComputer)
+        keep(&recordsByComputer)
+        keep(&recordVerifyByComputer)
+        keep(&recordHeadByComputer)
+        keep(&hostsByComputer)
+        keep(&sshInfoByComputer)
+        keep(&scopeByComputer)
+        keep(&lensByComputer)
+        if receiptsByQuery.keys.contains(where: { !present.contains($0.computer) }) {
+            receiptsByQuery = receiptsByQuery.filter { present.contains($0.key.computer) }
+        }
+        if diffCache.keys.contains(where: { !present.contains($0.computer) }) {
+            diffCache.removeAll { !present.contains($0.computer) }
+        }
+        let goneReceipts = receiptDetailCache.keys.contains {
+            if case .between(let c, _, _) = $0 { return !present.contains(c) }
+            return false
+        }
+        if goneReceipts {
+            receiptDetailCache.removeAll {
+                if case .between(let c, _, _) = $0 { return !present.contains(c) }
+                return false
+            }
+        }
+    }
+
     /// A new history: nothing read in the old one holds in it.
-    private func wipeHistory() {
+    private func wipeHistory(for history: String) {
         checkpointsByComputer = [:]
         recordsByComputer = [:]
         recordVerifyByComputer = [:]
         recordHeadByComputer = [:]
         hostsByComputer = [:]
         sshInfoByComputer = [:]
-        receiptsByComputer = [:]
+        receiptsByQuery = [:]
         receiptDetailCache.removeAll()
         diffCache.removeAll()
-        completedOpsInHistory = [:]
+        completedOpsInHistory = CompletedOps()
+        highestObservedOpId = 0
         observedComputerNames = [:]
         historyEntries = []
         pendingActions = []
         liveEvents = []
-        recordHistoryItems = HistoryBuilder.recordItems([])
+        recordItemsByComputer = [:]
+        recordReadsKept = [:]
         engineStatus = .idle
         scopeByComputer = [:]
         lensByComputer = [:]
         historyFilter = nil
+        activeView = .overview
+        peerTabOrder = savedPeerTabOrder(history)
     }
 
-    /// A read whose answer will be dropped no longer shows as loading.
+    /// A read whose answer will be dropped no longer shows as loading. Values read stay.
     private func resetLoading() {
-        func idle<V>(_ s: LoadState<V>) -> LoadState<V> { s.isLoading ? .idle : s }
+        func idle<V>(_ s: LoadState<V>) -> LoadState<V> {
+            var s = s
+            s.abandon()
+            return s
+        }
         engineStatus = idle(engineStatus)
         checkpointsByComputer = checkpointsByComputer.mapValues(idle)
         recordsByComputer = recordsByComputer.mapValues(idle)
@@ -262,60 +318,9 @@ public final class SiloStore {
         recordHeadByComputer = recordHeadByComputer.mapValues(idle)
         hostsByComputer = hostsByComputer.mapValues(idle)
         sshInfoByComputer = sshInfoByComputer.mapValues(idle)
-        receiptsByComputer = receiptsByComputer.mapValues(idle)
+        receiptsByQuery = receiptsByQuery.mapValues(idle)
         receiptDetailCache.mapValues(idle)
         diffCache.mapValues(idle)
-    }
-
-    // -----------------------------------------------------------------------------------------
-    // Follow
-    // -----------------------------------------------------------------------------------------
-
-    private func applyFollow(_ r: FollowResult) {
-        guard let p = projection else { return }
-        if r.historyHex != p.history {
-            beginSync(.historyMismatch)
-            return
-        }
-        switch r.kind {
-        case .resync:
-            beginSync(.followResync)
-        case .none:
-            if r.seq > p.seq { beginSync(.gap) }
-        case .events:
-            // Events the whole state already holds are skipped. The state is read between
-            // inputs, so what is left starts an input.
-            let fresh = r.events.filter { $0.seq > p.seq }
-            guard !fresh.isEmpty else {
-                if r.seq > p.seq { beginSync(.gap) }
-                return
-            }
-            let next: ClientProjection
-            do {
-                next = try SiloProjectionReducer.apply(fresh, to: p)
-            } catch {
-                beginSync(.gap)
-                return
-            }
-            guard next.seq == r.seq else {
-                beginSync(.gap)
-                return
-            }
-            show(next)
-            liveEvents.append(contentsOf: fresh)
-            if liveEvents.count > Self.liveEventsCapacity {
-                liveEvents.removeFirst(liveEvents.count - Self.liveEventsCapacity)
-            }
-            for record in fresh {
-                if case .operationFinished(let op, let outcome) = record.event {
-                    completedOpsInHistory[op] = outcome
-                    if let action = pendingActions.first(where: { $0.phase == .waitingOp(op) }) {
-                        resolveFinished(action.id, outcome: outcome)
-                    }
-                }
-            }
-            projectionChanged()
-        }
     }
 
     // -----------------------------------------------------------------------------------------
@@ -324,61 +329,95 @@ public final class SiloStore {
 
     /// Sends `action` to the engine and returns once the engine answered the call, with the
     /// pending action's id (nil when it was not sent). The shown state does not change here:
-    /// the action is pending until the engine's events or a whole state read show its end.
+    /// the action is pending until the engine's state shows its end.
     @discardableResult
     public func perform(_ action: UserAction) async -> UInt64? {
-        guard connectionState.isLive, let c = connection, let p = projection else {
+        guard isLive, let c = connection, let p = projection else {
             action.discard()
             toasts.push(.warning, UserText.notConnectedForAction)
             return nil
         }
         let id = nextActionId
         nextActionId += 1
-        let requestEpoch = epoch
+        pendingActions.append(PendingAction(id: id, summary: action.summary, phase: .sending))
         let history = p.history
-        pendingActions.append(PendingAction(id: id, summary: action.summary, phase: .sending, phaseEpoch: epoch))
-        let client = c.client
-        let result = await OffMain.run { () throws(SiloError) -> SiloAcceptedResult in try action.call(on: client) }
-        callReturned(id, result, requestEpoch: requestEpoch, history: history)
+        let client = c.session
+        let controller = session
+        let limiter = actionLimiter
+        let answer = await tracked {
+            await limiter.run { () throws(SiloError) -> CallAnswer in
+                let result = Result { () throws(SiloError) -> SiloAcceptedResult in try action.call(on: client) }
+                return CallAnswer(result: result, ticket: controller.currentTicket)
+            }
+        }
+        switch answer {
+        case .success(let a): callReturned(id, a.result, ticket: a.ticket, history: history, connection: c.id)
+        case .failure(let e): callReturned(id, .failure(e), ticket: 0, history: history, connection: c.id)
+        }
         return id
     }
 
+    /// Sends a revert from History, only if the engine still has the history it was offered in.
+    @discardableResult
+    public func performRevert(_ revert: HistoryRevertAction) async -> UInt64? {
+        guard projection?.history == revert.history else {
+            toasts.push(.warning, UserText.otherHistory)
+            return nil
+        }
+        return await perform(revert.action)
+    }
+
+    private struct CallAnswer: Sendable {
+        let result: Result<SiloAcceptedResult, SiloError>
+        /// The session's ticket right after the call returned.
+        let ticket: UInt64
+    }
+
     private func callReturned(
-        _ id: UInt64, _ result: Result<SiloAcceptedResult, SiloError>, requestEpoch: UInt64, history: String
+        _ id: UInt64, _ result: Result<SiloAcceptedResult, SiloError>, ticket: UInt64, history: String,
+        connection: UInt64
     ) {
-        // Gone: the history changed while the call was on its way, and nothing of the old one
-        // is shown.
         guard let index = pendingActions.firstIndex(where: { $0.id == id }) else { return }
+        // The history changed while the call was on its way: nothing of the old one is shown.
+        guard projection?.history == history else {
+            removePending(id)
+            return
+        }
         switch result {
         case .success(let accepted):
-            if let details = accepted.secretDetails, let placeholder = details.placeholder, let name = details.secretName {
+            if let details = accepted.secretDetails, let placeholder = details.placeholder {
                 toasts.push(
-                    .success, UserText.secretAdded(name: name),
+                    .success, UserText.placeholderReady(name: details.secretName),
                     detail: ToastItem.CopyableDetail(title: "Placeholder", text: placeholder))
             }
             guard let op = accepted.op, !accepted.isUnchanged else {
                 removePending(id)
                 return
             }
+            let running = projection?.operations.contains { $0.id == op } ?? false
             if let outcome = completedOpsInHistory[op] {
                 // `follow` delivered the end before the call returned.
                 resolveFinished(id, outcome: outcome)
-            } else if epoch != requestEpoch || !connectionState.isLive || projection?.history != history {
-                // A whole state read since then shows where it stands.
+            } else if !running && highestObservedOpId >= op {
                 removePending(id)
             } else {
-                pendingActions[index].phase = .waitingOp(op)
-                pendingActions[index].phaseEpoch = epoch
+                // Running, or not yet in the state shown: the state may be one step behind the
+                // engine's answer.
+                pendingActions[index].phase = .waitingOp(op, acceptTicket: ticket)
             }
         case .failure(let error) where Self.outcomeIsUnknown(error):
-            pendingActions[index].phase = .unknownOutcome
-            pendingActions[index].phaseEpoch = epoch
+            pendingActions[index].phase = .unknownOutcome(connection: connection)
             toasts.push(.warning, UserText.outcomeUnknown(error))
-            if Self.endsConnection(error) {
-                session.restartConnection(immediately: true)
-            } else if connectionState.isLive {
-                beginSync(.outcomeUnknown)
+            // Only a new connection's state can say what happened. A connection already
+            // replaced is left alone, and its replacement settles it.
+            if session.restartConnection(ifCurrent: connection) {
+                // The connection shown is being replaced: nothing more is taken from it.
+                epoch += 1
+                self.connection = nil
+                setConnection(.resyncing(reason: .outcomeUnknown))
+                resetLoading()
             }
+            resolvePending(whole: false, ticket: 0)
         case .failure(let error):
             // Refused: the engine changed nothing.
             removePending(id)
@@ -411,14 +450,6 @@ public final class SiloStore {
         }
     }
 
-    /// The connection cannot be used again.
-    static func endsConnection(_ error: SiloError) -> Bool {
-        switch error.code {
-        case .engineUnreachable, .sessionEvicted, .handleClosed, .invalidHandle: true
-        default: false
-        }
-    }
-
     public func dismissToast(_ id: UInt64) {
         toasts.dismiss(id)
     }
@@ -427,155 +458,302 @@ public final class SiloStore {
     // Reads
     // -----------------------------------------------------------------------------------------
 
-    /// Runs one read off the main actor. `begin` runs only if the read starts, `commit` only if
-    /// its answer still belongs to the shown state. Returns whether it was kept.
-    @discardableResult
-    func auxRead<T: Sendable>(
+    enum ReadAnswer<T: Sendable>: Sendable {
+        case value(T)
+        /// The engine answered for another history than the one shown.
+        case otherHistory
+    }
+
+    /// Runs one read on the connection's reader, at most four at a time. The engine then says
+    /// which history it answered for. `begin` runs if the read starts; `commit` only if its
+    /// answer is of the shown history, epoch and connection; `abandon` otherwise. Returns
+    /// whether it was kept.
+    private func auxRead<T: Sendable>(
         _ body: @escaping @Sendable (any SiloClientProtocol) throws(SiloError) -> T,
+        historyOf: (@Sendable (T) -> String)? = nil,
         begin: () -> Void,
-        commit: (Result<T, SiloError>) -> Void
+        commit: (Result<T, SiloError>) -> Void,
+        abandon: () -> Void
     ) async -> Bool {
-        guard connectionState.isLive, let c = connection, let history = projection?.history else { return false }
+        guard isLive, let c = connection, let history = projection?.history else { return false }
         let requestEpoch = epoch
         begin()
-        let client = c.client
-        let result = await OffMain.run { () throws(SiloError) -> T in try body(client) }
-        guard epoch == requestEpoch, projection?.history == history, connectionState.isLive else { return false }
-        commit(result)
-        return true
+        let reader = c.reader
+        let answer = await readLimiter.run { () throws(SiloError) -> ReadAnswer<T> in
+            let value = try body(reader)
+            let answered: String
+            if let historyOf {
+                answered = historyOf(value)
+            } else {
+                answered = try reader.engineStatus().history
+            }
+            return answered == history ? .value(value) : .otherHistory
+        }
+        let fresh = epoch == requestEpoch && projection?.history == history && isLive && connection?.id == c.id
+        switch answer {
+        case .success(.value(let v)) where fresh:
+            commit(.success(v))
+            return true
+        case .failure(let e) where fresh && !Self.outcomeIsUnknown(e):
+            commit(.failure(e))
+            return true
+        default:
+            abandon()
+            return false
+        }
     }
 
     @discardableResult
     public func loadEngineStatus() async -> Bool {
-        await auxRead({ client throws(SiloError) in try client.engineStatus() },
-                      begin: { engineStatus = .loading }, commit: { engineStatus = LoadState($0) })
+        await tracked {
+            await self.auxRead({ client throws(SiloError) in try client.engineStatus() }, historyOf: { $0.history },
+                               begin: { self.engineStatus.begin() }, commit: { self.engineStatus.finish($0) },
+                               abandon: { self.engineStatus.abandon() })
+        }
     }
 
     @discardableResult
     public func loadCheckpoints(computer c: UInt64) async -> Bool {
-        await auxRead({ client throws(SiloError) in try client.checkpointsList(computer: c) },
-                      begin: { checkpointsByComputer[c] = .loading },
-                      commit: { checkpointsByComputer[c] = LoadState($0) })
+        await tracked {
+            await self.auxRead({ client throws(SiloError) in try client.checkpointsList(computer: c) },
+                               begin: { self.checkpointsByComputer[c, default: .idle].begin() },
+                               commit: { self.checkpointsByComputer[c, default: .idle].finish($0) },
+                               abandon: { self.checkpointsByComputer[c]?.abandon() })
+        }
     }
 
     /// Reads a computer's record: the lines after the last one held, or all of it when `full`
-    /// or when none is held.
+    /// or when none is held. Lines are merged and decoded off the main actor, and a read never
+    /// replaces one asked for after it.
     @discardableResult
     public func loadRecords(computer c: UInt64, full: Bool = false) async -> Bool {
+        await tracked { await self.recordsNow(c, full: full) }
+    }
+
+    private func recordsNow(_ c: UInt64, full: Bool) async -> Bool {
         let held = full ? nil : recordsByComputer[c]?.value
+        let number = (recordReadsAsked[c] ?? 0) + 1
         let query = RecordQuery(computer: c, sinceNs: held?.lastTimeNs)
         let kept = await auxRead(
-            { client throws(SiloError) in try client.recordQuery(query) },
-            begin: { if held == nil { recordsByComputer[c] = .loading } },
+            { client throws(SiloError) -> RecordRead in
+                let lines = try client.recordQuery(query)
+                var log = held ?? RecordLog()
+                log.merge(lines)
+                return RecordRead(log: log, items: HistoryBuilder.recordItems(log.lines))
+            },
+            begin: {
+                recordReadsAsked[c] = number
+                recordsByComputer[c, default: .idle].begin()
+            },
             commit: { result in
+                guard number > (recordReadsKept[c] ?? 0) else { return }
+                recordReadsKept[c] = number
                 switch result {
-                case .success(let lines):
-                    var log = held == nil ? RecordLog() : (recordsByComputer[c]?.value ?? RecordLog())
-                    log.merge(lines)
-                    recordsByComputer[c] = .loaded(log)
-                case .failure(let error):
-                    recordsByComputer[c] = LoadState(.failure(error))
+                case .success(let read):
+                    recordsByComputer[c, default: .idle].finish(.success(read.log))
+                    recordItemsByComputer[c] = read.items
+                case .failure(let e):
+                    recordsByComputer[c, default: .idle].finish(.failure(e))
                 }
-            })
-        if kept {
-            recordHistoryItems = HistoryBuilder.recordItems(recordsByComputer.values.flatMap { $0.value?.lines ?? [] })
-            rebuildHistory()
-        }
+            },
+            abandon: { if recordReadsAsked[c] == number { recordsByComputer[c]?.abandon() } })
+        if kept { rebuildHistory() }
         return kept
+    }
+
+    private struct RecordRead: Sendable {
+        let log: RecordLog
+        let items: [HistoryBuilder.Item]
     }
 
     @discardableResult
     public func loadRecordHead(computer c: UInt64) async -> Bool {
-        await auxRead({ client throws(SiloError) in try client.recordHead(computer: c) },
-                      begin: { recordHeadByComputer[c] = .loading },
-                      commit: { recordHeadByComputer[c] = LoadState($0) })
+        await tracked {
+            await self.auxRead({ client throws(SiloError) in try client.recordHead(computer: c) },
+                               begin: { self.recordHeadByComputer[c, default: .idle].begin() },
+                               commit: { self.recordHeadByComputer[c, default: .idle].finish($0) },
+                               abandon: { self.recordHeadByComputer[c]?.abandon() })
+        }
     }
 
     @discardableResult
     public func verifyRecord(computer c: UInt64) async -> Bool {
-        await auxRead({ client throws(SiloError) in try client.recordVerify(computer: c) },
-                      begin: { recordVerifyByComputer[c] = .loading },
-                      commit: { recordVerifyByComputer[c] = LoadState($0) })
+        await tracked {
+            await self.auxRead({ client throws(SiloError) in try client.recordVerify(computer: c) },
+                               begin: { self.recordVerifyByComputer[c, default: .idle].begin() },
+                               commit: { self.recordVerifyByComputer[c, default: .idle].finish($0) },
+                               abandon: { self.recordVerifyByComputer[c]?.abandon() })
+        }
     }
 
     @discardableResult
     public func loadHosts(computer c: UInt64) async -> Bool {
-        await auxRead({ client throws(SiloError) in try client.networkListHosts(computer: c) },
-                      begin: { hostsByComputer[c] = .loading },
-                      commit: { hostsByComputer[c] = LoadState($0) })
+        await tracked {
+            await self.auxRead({ client throws(SiloError) in try client.networkListHosts(computer: c) },
+                               begin: { self.hostsByComputer[c, default: .idle].begin() },
+                               commit: { self.hostsByComputer[c, default: .idle].finish($0) },
+                               abandon: { self.hostsByComputer[c]?.abandon() })
+        }
     }
 
     @discardableResult
     public func loadSshInfo(computer c: UInt64) async -> Bool {
-        await auxRead({ client throws(SiloError) in try client.computersSshInfo(computer: c) },
-                      begin: { sshInfoByComputer[c] = .loading },
-                      commit: { sshInfoByComputer[c] = LoadState($0) })
+        await tracked {
+            await self.auxRead({ client throws(SiloError) in try client.computersSshInfo(computer: c) },
+                               begin: { self.sshInfoByComputer[c, default: .idle].begin() },
+                               commit: { self.sshInfoByComputer[c, default: .idle].finish($0) },
+                               abandon: { self.sshInfoByComputer[c]?.abandon() })
+        }
     }
 
     @discardableResult
-    public func loadReceipts(computer c: UInt64, sinceNs: Int64? = nil, untilNs: Int64? = nil) async -> Bool {
-        await auxRead({ client throws(SiloError) in try client.receiptsList(computer: c, sinceNs: sinceNs, untilNs: untilNs) },
-                      begin: { receiptsByComputer[c] = .loading },
-                      commit: { receiptsByComputer[c] = LoadState($0) })
+    public func loadReceipts(_ key: ReceiptQueryKey) async -> Bool {
+        await tracked {
+            await self.auxRead(
+                { client throws(SiloError) in try client.receiptsList(computer: key.computer, sinceNs: key.sinceNs, untilNs: key.untilNs) },
+                begin: { self.receiptsByQuery[key, default: .idle].begin() },
+                commit: { self.receiptsByQuery[key, default: .idle].finish($0) },
+                abandon: { self.receiptsByQuery[key]?.abandon() })
+        }
     }
 
     @discardableResult
     public func loadReceipt(_ key: ReceiptKey) async -> Bool {
-        await auxRead(
-            { client throws(SiloError) in
-                switch key {
-                case .receipt(let id): try client.receiptsGet(receipt: id)
-                case .between(let c, let from, let to): try client.receiptsGetBetween(computer: c, from: from, to: to)
-                }
-            },
-            begin: { receiptDetailCache.set(key, .loading) },
-            commit: { receiptDetailCache.set(key, LoadState($0)) })
+        await tracked {
+            await self.auxRead(
+                { client throws(SiloError) in
+                    switch key {
+                    case .receipt(let id): try client.receiptsGet(receipt: id)
+                    case .between(let c, let from, let to): try client.receiptsGetBetween(computer: c, from: from, to: to)
+                    }
+                },
+                begin: { self.receiptDetailCache.update(key, default: .idle) { $0.begin() } },
+                commit: { r in self.receiptDetailCache.update(key, default: .idle) { $0.finish(r) } },
+                abandon: { self.receiptDetailCache.update(key, default: .idle) { $0.abandon() } })
+        }
     }
 
     @discardableResult
     public func loadDiff(_ key: DiffKey) async -> Bool {
-        await auxRead({ client throws(SiloError) in try client.checkpointsDiff(computer: key.computer, from: key.from, to: key.to) },
-                      begin: { diffCache.set(key, .loading) },
-                      commit: { diffCache.set(key, LoadState($0)) })
+        await tracked {
+            await self.auxRead(
+                { client throws(SiloError) in try client.checkpointsDiff(computer: key.computer, from: key.from, to: key.to) },
+                begin: { self.diffCache.update(key, default: .idle) { $0.begin() } },
+                commit: { r in self.diffCache.update(key, default: .idle) { $0.finish(r) } },
+                abandon: { self.diffCache.update(key, default: .idle) { $0.abandon() } })
+        }
     }
 
     /// A receipt as the app shows it, once read.
     public func receiptPresentation(_ key: ReceiptKey) -> ReceiptPresentation? {
-        receiptDetailCache.peek(key)?.value.map(ReceiptPresentation.init(detail:))
+        receiptDetailCache[key]?.value.map(ReceiptPresentation.init(detail:))
     }
 
-    /// Exports a receipt. With `destPath`, the engine writes it there: the folder's links are
-    /// resolved first, since the engine writes through no symbolic link (`/tmp` is one on macOS).
+    private enum ExportAnswer: Sendable {
+        case done(ExportOutput)
+        case refused(ExportFailure)
+    }
+
+    /// Exports a receipt of the history shown. With `destPath`, the engine writes it there; the
+    /// path is checked and its folder's links resolved off the main actor first.
     public func exportReceipt(
         _ receipt: UInt64, format: ExportFormat, includeRecord: Bool = true, includeDiffs: Bool = true,
         destPath: String? = nil
-    ) async -> Result<ExportOutput, SiloError> {
-        guard let c = connection else { return .failure(.failed(.engineUnreachable, message: "not connected")) }
-        let client = c.client
-        let path = destPath.map(Self.resolvingParentLinks)
-        let result = await OffMain.run { () throws(SiloError) -> ExportOutput in
-            try client.receiptsExport(
-                receipt: receipt, format: format, includeRecord: includeRecord, includeDiffs: includeDiffs, destPath: path)
+    ) async -> Result<ExportOutput, ExportFailure> {
+        await tracked {
+            await self.exportNow(receipt, format, includeRecord, includeDiffs, destPath)
+        }
+    }
+
+    private func exportNow(
+        _ receipt: UInt64, _ format: ExportFormat, _ includeRecord: Bool, _ includeDiffs: Bool, _ destPath: String?
+    ) async -> Result<ExportOutput, ExportFailure> {
+        guard isLive, let c = connection, let history = projection?.history else {
+            toasts.push(.warning, ExportFailure.notConnected.userMessage)
+            return .failure(.notConnected)
+        }
+        let reader = c.reader
+        let answer = await readLimiter.run { () throws(SiloError) -> ExportAnswer in
+            var path: String?
+            if let destPath {
+                switch ExportPath.resolve(destPath) {
+                case .failure(let f): return .refused(f)
+                case .success(let p): path = p
+                }
+            }
+            // The receipt's number is of the history shown; the engine must still have it.
+            guard try reader.engineStatus().history == history else { return .refused(.otherHistory) }
+            return .done(try reader.receiptsExport(
+                receipt: receipt, format: format, includeRecord: includeRecord, includeDiffs: includeDiffs, destPath: path))
+        }
+        let result: Result<ExportOutput, ExportFailure>
+        switch answer {
+        case .success(.done(let out)): result = .success(out)
+        case .success(.refused(let f)): result = .failure(f)
+        case .failure(let e): result = .failure(.engine(e))
         }
         switch result {
         case .success(.written): toasts.push(.success, UserText.exportWritten)
         case .success(.inlineText): break
-        case .failure(let error): toasts.push(.error, error.userMessage)
+        case .failure(let f): toasts.push(.error, f.userMessage)
         }
         return result
     }
 
-    /// `path` with its folder's symbolic links resolved; the last part is kept as given.
-    /// `realpath` is used, not `URL.resolvingSymlinksInPath`, which takes `/private` back off
-    /// `/private/tmp` and so leaves the link `/tmp` in place. A folder that does not exist is
-    /// kept as given, and the engine refuses it.
-    nonisolated static func resolvingParentLinks(_ path: String) -> String {
-        let url = URL(fileURLWithPath: path)
-        let folder = url.deletingLastPathComponent().path
-        guard let resolved = realpath(folder, nil) else { return url.path }
-        defer { free(resolved) }
-        return URL(fileURLWithPath: String(cString: resolved), isDirectory: true)
-            .appendingPathComponent(url.lastPathComponent).path
+    // -----------------------------------------------------------------------------------------
+    // Reads the store keeps fresh on its own
+    // -----------------------------------------------------------------------------------------
+
+    /// A read the store makes on its own when the state changes, so Overview has what it shows.
+    enum AutoLoad: Hashable {
+        case checkpoints(UInt64)
+        case records(UInt64)
+        case hosts(UInt64)
+    }
+
+    /// Runs `load`, once at a time per read: asked again while it runs, it runs once more after.
+    private func autoLoad(_ load: AutoLoad) {
+        guard isLive else { return }
+        if autoInFlight.contains(load) {
+            autoAgain.insert(load)
+            return
+        }
+        autoInFlight.insert(load)
+        spawn { [weak self] in
+            guard let self else { return }
+            repeat {
+                self.autoAgain.remove(load)
+                guard self.isLive else { break }
+                switch load {
+                case .checkpoints(let c): _ = await self.loadCheckpoints(computer: c)
+                case .records(let c): _ = await self.loadRecords(computer: c)
+                case .hosts(let c): _ = await self.loadHosts(computer: c)
+                }
+            } while self.autoAgain.contains(load)
+            self.autoInFlight.remove(load)
+        }
+    }
+
+    /// The reads events make stale.
+    private func autoLoad(after events: [EventRecord], operationsBefore: [OperationRow]) {
+        var opComputer = Dictionary(operationsBefore.compactMap { op in op.computer.map { (op.id, $0) } }, uniquingKeysWith: { a, _ in a })
+        for record in events {
+            switch record.event {
+            case .computerAdded(let e):
+                autoLoad(.checkpoints(e.computer))
+                autoLoad(.records(e.computer))
+            case .computerCheckpoint(let e):
+                autoLoad(.checkpoints(e.computer))
+            case .hostAllowed(let c, _), .hostRevoked(let c, _), .networkMode(let c, _):
+                if hostsByComputer[c] != nil { autoLoad(.hosts(c)) }
+            case .operationStarted(let e):
+                if let c = e.computer { opComputer[e.op] = c }
+            case .operationFinished(let op, _):
+                if let c = opComputer[op], projection?.computer(c) != nil { autoLoad(.records(c)) }
+            default:
+                break
+            }
+        }
     }
 
     // -----------------------------------------------------------------------------------------
@@ -583,14 +761,27 @@ public final class SiloStore {
     // -----------------------------------------------------------------------------------------
 
     private func rebuildHistory() {
+        let items = recordItemsByComputer.keys.sorted().flatMap { recordItemsByComputer[$0] ?? [] }
         historyEntries = HistoryBuilder.build(
-            recordItems: recordHistoryItems, liveEvents: liveEvents, projection: projection, names: observedComputerNames)
+            recordItems: items, liveEvents: liveEvents, projection: projection, names: observedComputerNames)
     }
 
     /// History as shown: every entry, or one computer's when `historyFilter` is set.
     public var visibleHistory: [HistoryEntry] {
         guard let filter = historyFilter else { return historyEntries }
         return historyEntries.filter { $0.computer == filter }
+    }
+
+    /// Whether History may lack entries: a computer's record is not read, is being read, could
+    /// not be read or was cut to its limit. Events `follow` delivered stand in for a record not
+    /// read only in part (the last `liveEventsCapacity`, and none skipped by a state read
+    /// again), so a record not read always makes History partial.
+    public var historyIsPartial: Bool {
+        guard let p = projection else { return true }
+        return p.computers.contains { c in
+            guard let state = recordsByComputer[c.id], let log = state.value else { return true }
+            return state.isLoading || state.error != nil || state.unsupportedReason != nil || log.isTruncated
+        }
     }
 
     // -----------------------------------------------------------------------------------------
@@ -603,11 +794,14 @@ public final class SiloStore {
         activeView = .computer(id)
     }
 
-    /// Opens a computer scoped to a receipt.
-    public func openReceipt(computer id: UInt64, span: ReceiptSpan) {
-        guard projection?.computer(id) != nil else { return }
+    /// Opens a computer scoped to a receipt. A span that names no checkpoint, or the same one
+    /// twice, or a computer that is gone, opens nothing.
+    @discardableResult
+    public func openReceipt(computer id: UInt64, span: ReceiptSpan) -> Bool {
+        guard span.isValid, projection?.computer(id) != nil else { return false }
         scopeByComputer[id] = .receipt(span)
         activeView = .computer(id)
+        return true
     }
 
     public func returnToLive(computer id: UInt64) {
@@ -628,11 +822,7 @@ public final class SiloStore {
 
     /// The computer a fork was made from: the one whose checkpoints, as read, hold the fork's
     /// parent checkpoint. nil when that is not read or not known.
-    public func parentComputerId(for row: ComputerRow) -> UInt64? {
-        parentComputerId(for: ClientProjection.Computer(row))
-    }
-
-    public func parentComputerId(for computer: ClientProjection.Computer) -> UInt64? {
+    public func parentComputerId(for computer: ComputerRow) -> UInt64? {
         guard let parent = computer.parentCheckpoint else { return nil }
         for (id, state) in checkpointsByComputer where id != computer.id {
             if state.value?.contains(where: { $0.id == parent }) ?? false { return id }
@@ -644,20 +834,29 @@ public final class SiloStore {
     // Tabs
     // -----------------------------------------------------------------------------------------
 
+    private func tabKey(_ history: String) -> String { "\(peerTabOrderKey).\(history)" }
+
+    private func savedPeerTabOrder(_ history: String) -> [UInt64] {
+        let saved = (defaults?.array(forKey: tabKey(history)) as? [NSNumber])?.map(\.uint64Value) ?? []
+        var seen = Set<UInt64>()
+        return saved.filter { seen.insert($0).inserted }
+    }
+
     private func syncPeerTabs() {
         guard let p = projection else { return }
-        let ids = p.computers.map(\.id)
-        let present = Set(ids)
-        var order = peerTabOrder.filter { present.contains($0) }
-        var seen = Set(order)
-        for id in ids where seen.insert(id).inserted { order.append(id) }
+        let present = Set(p.computers.map(\.id))
+        var seen = Set<UInt64>()
+        var order = peerTabOrder.filter { present.contains($0) && seen.insert($0).inserted }
+        for c in p.computers where seen.insert(c.id).inserted { order.append(c.id) }
         setPeerTabOrder(order)
     }
 
     private func setPeerTabOrder(_ order: [UInt64]) {
         guard order != peerTabOrder else { return }
         peerTabOrder = order
-        defaults?.set(order.map { NSNumber(value: $0) }, forKey: peerTabOrderKey)
+        if let history = projection?.history {
+            defaults?.set(order.map { NSNumber(value: $0) }, forKey: tabKey(history))
+        }
     }
 
     /// Moves the tabs at `offsets` to before `toOffset`, as SwiftUI's `onMove` asks.
@@ -682,27 +881,57 @@ public final class SiloStore {
 }
 
 extension SiloStore: EngineSessionDelegate {
-    public func sessionConnected(_ connection: EngineConnection) {
-        self.connection = connection
+    func sessionConnecting(reason: ResyncReason?) {
         epoch += 1
-        let reason: ResyncReason? = projection == nil
-            ? nil : (lastDisconnectError?.code == .sessionEvicted ? .sessionEvicted : .reconnected)
-        beginSync(reason)
+        connection = nil
+        setConnection(projection == nil ? .syncing : .resyncing(reason: reason ?? .reconnected))
+        resetLoading()
     }
 
-    public func sessionFollowed(_ result: FollowResult, connection id: UInt64) {
-        guard connection?.id == id else { return }
-        switch connectionState {
-        case .live:
-            applyFollow(result)
-        case .syncing, .resyncing:
-            if bufferedFollow.count < Self.bufferedFollowCapacity { bufferedFollow.append(result) }
-        case .disconnected:
-            break
+    func sessionLive(_ connection: EngineConnection, snapshot: SiloProjection, ticket: UInt64) {
+        self.connection = connection
+        liveConnectionId = connection.id
+        epoch += 1
+        commitWhole(snapshot, whole: true, ticket: ticket)
+    }
+
+    func sessionFollowed(connection id: UInt64, result: FollowResult, snapshot: SiloProjection) {
+        guard connection?.id == id, isLive, let p = projection, snapshot.history == p.history, snapshot.seq > p.seq else {
+            return
         }
+        let fresh = result.events.filter { $0.seq > p.seq }
+        for record in fresh {
+            switch record.event {
+            case .operationStarted(let e):
+                highestObservedOpId = max(highestObservedOpId, e.op)
+            case .operationFinished(let op, let outcome):
+                highestObservedOpId = max(highestObservedOpId, op)
+                completedOpsInHistory.record(op, outcome)
+            default:
+                break
+            }
+        }
+        highestObservedOpId = max(highestObservedOpId, snapshot.operations.map(\.id).max() ?? 0)
+        liveEvents.append(contentsOf: fresh)
+        if liveEvents.count > Self.liveEventsCapacity {
+            liveEvents.removeFirst(liveEvents.count - Self.liveEventsCapacity)
+        }
+        show(snapshot)
+        resolvePending(whole: false, ticket: 0)
+        autoLoad(after: fresh, operationsBefore: p.operations)
+        projectionChanged()
     }
 
-    public func sessionDisconnected(_ error: SiloError?) {
+    func sessionResynced(connection id: UInt64, snapshot: SiloProjection, whole: Bool, ticket: UInt64) {
+        guard connection?.id == id, let p = projection, snapshot.history == p.history, snapshot.seq >= p.seq else {
+            return
+        }
+        epoch += 1
+        setConnection(.resyncing(reason: .followResync))
+        commitWhole(snapshot, whole: whole, ticket: ticket)
+    }
+
+    func sessionDisconnected(_ error: SiloError?) {
         markDisconnected(error)
     }
 }

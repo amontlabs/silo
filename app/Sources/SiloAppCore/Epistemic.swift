@@ -85,28 +85,20 @@ public struct PresentedFact: Hashable, Sendable {
     public var visual: EpistemicVisualSpec { .of(kind) }
 }
 
-/// The agent's own summary of a receipt's span: a report, unverified, shown apart from the facts.
-public struct UnverifiedReportBlock: Hashable, Sendable {
-    public let text: String
-    public var kind: EpistemicKind { .report }
-    public var visual: EpistemicVisualSpec { .of(.report) }
-}
-
-/// A receipt as the app shows it: what Silo saw (each item a fact, or a gap where it saw
-/// nothing), and apart from it the agent's own summary, which is never among them.
+/// A receipt as the app shows it: what Silo saw, each item a fact or a gap where it saw nothing.
+///
+/// No summary by the agent is shown beside it (the owner dropped
+/// `agent-summary-beside-receipt`): a receipt spans any two checkpoints, and the engine's
+/// `unverified_summary` field, when an older engine sends one, is left out.
 public struct ReceiptPresentation: Hashable, Sendable {
     public let summary: ReceiptSummary
     /// Facts Silo saw, and gaps where it saw nothing. Never a report.
     public let verifiedFacts: [PresentedFact]
-    public let unverifiedAgentSummary: UnverifiedReportBlock?
 
     public init(detail: ReceiptDetail) {
         summary = detail.summary
         verifiedFacts = detail.facts.map {
             PresentedFact(kind: EpistemicClassifier.classify(receiptFact: $0), factKind: $0.kind, text: $0.text)
-        }
-        unverifiedAgentSummary = detail.unverifiedSummary.flatMap {
-            $0.isEmpty ? nil : UnverifiedReportBlock(text: $0)
         }
     }
 }

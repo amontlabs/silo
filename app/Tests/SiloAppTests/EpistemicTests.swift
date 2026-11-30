@@ -74,8 +74,10 @@ import Testing
         #expect(EpistemicClassifier.classify(recordLine: event) == .fact)
     }
 
-    /// A receipt keeps the agent's summary apart from what Silo saw, and never among the facts.
-    @Test func aReceiptKeepsTheAgentsSummaryApart() {
+    /// A receipt shows what Silo saw: facts, and gaps where it saw nothing. An agent's summary
+    /// an older engine still sends is left out (`agent-summary-beside-receipt` was dropped).
+    @Test func aReceiptShowsOnlyWhatSiloSaw() {
+        let summary = "I fixed the login bug and ran the tests."
         let detail = Wire.decode(ReceiptDetail.self, [
             "summary": ["id": 1, "computer": 1, "from": 3, "to": 4, "started_ns": 1, "ended_ns": 2, "title": "Fix login"] as [String: Any],
             "facts": [
@@ -83,22 +85,16 @@ import Testing
                 ["kind": "file_change", "text": "wrote src/login.ts"],
                 ["kind": "gap", "text": "no line from 10:01 to 10:02"],
             ],
-            "unverified_summary": "I fixed the login bug and ran the tests.",
+            "unverified_summary": summary,
         ] as [String: Any])
         let presentation = ReceiptPresentation(detail: detail)
         #expect(presentation.verifiedFacts.map(\.kind) == [.fact, .fact, .gap])
         #expect(presentation.verifiedFacts.allSatisfy { $0.kind != .report && $0.kind != .opinion })
-        #expect(!presentation.verifiedFacts.contains { $0.text == detail.unverifiedSummary })
-        #expect(presentation.unverifiedAgentSummary?.text == detail.unverifiedSummary)
-        #expect(presentation.unverifiedAgentSummary?.kind == .report)
-        #expect(presentation.unverifiedAgentSummary?.visual.isVerifiedFact == false)
         #expect(presentation.verifiedFacts.last?.visual.badgeText == "RECORD GAP")
-
-        let none = Wire.decode(ReceiptDetail.self, [
-            "summary": ["id": 2, "computer": 1, "from": NSNull(), "to": 4, "started_ns": 1, "ended_ns": 2, "title": "t"] as [String: Any],
-            "facts": [[String: Any]](), "unverified_summary": "",
-        ] as [String: Any])
-        #expect(ReceiptPresentation(detail: none).unverifiedAgentSummary == nil)
+        var shown = ""
+        dump(presentation, to: &shown)
+        #expect(!shown.contains(summary))
+        #expect(Mirror(reflecting: presentation).children.map(\.label) == ["summary", "verifiedFacts"])
     }
 
     /// History is made of engine events, which are facts; a report never enters it.
@@ -107,9 +103,9 @@ import Testing
         let summary = Self.line(2, kind: "agent_summary", is: "report")
         let event = Wire.recordLine(
             seq: 3, history: Self.h, eventSeq: 7, computer: 1, timeNs: 1_764_000_000_000_000_003,
-            kind: "computer_state", fields: ["computer_id": 1, "state": "running"])
+            kind: "host_allowed", fields: ["computer_id": 1, "host": "a.example"])
         let entries = HistoryBuilder.build(
-            recordLines: [report, summary, event], liveEvents: [], projection: ClientProjection(history: Self.h, seq: 7),
+            recordItems: HistoryBuilder.recordItems([report, summary, event]), liveEvents: [], projection: Wire.projection(FakeState(history: Self.h, seq: 7)),
             names: [1: "dev-box"])
         #expect(entries.count == 1)
         #expect(entries.allSatisfy { $0.kind == .fact })
@@ -131,6 +127,12 @@ import Testing
         await h.store.perform(.attachSecret(secret: s, computer: c, envVar: "GITHUB_TOKEN"))
         try await h.converge("attached")
         await h.store.loadRecords(computer: c)
+        await h.store.loadCheckpoints(computer: c)
+        await h.store.loadHosts(computer: c)
+        await h.store.loadReceipt(.receipt(1))
+        await h.store.loadReceipts(ReceiptQueryKey(computer: c))
+        await h.store.loadDiff(DiffKey(computer: c, from: 1, to: 2))
+        await h.store.loadEngineStatus()
         #expect(value.isWiped)
         value.withUnsafeBytes { #expect($0.allSatisfy { $0 == 0 }) }
 
@@ -140,6 +142,14 @@ import Testing
         dump(h.store.pendingActions, to: &everything)
         dump(h.store.historyEntries, to: &everything)
         dump(h.store.recordsByComputer, to: &everything)
+        dump(h.store.checkpointsByComputer, to: &everything)
+        dump(h.store.hostsByComputer, to: &everything)
+        dump(h.store.receiptDetailCache, to: &everything)
+        dump(h.store.receiptsByQuery, to: &everything)
+        dump(h.store.diffCache, to: &everything)
+        dump(h.store.engineStatus, to: &everything)
+        dump(h.store.completedOpsInHistory, to: &everything)
+        dump(h.store.connectionState, to: &everything)
         dump(UserAction.addSecret(name: "n", allowedHosts: [], value: SecretBytes(copying: Array(secret.utf8))), to: &everything)
         #expect(!everything.contains(secret))
         #expect(everything.contains("silo-secret-"), "the placeholder can be copied")
