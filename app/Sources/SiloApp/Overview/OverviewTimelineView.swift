@@ -80,9 +80,9 @@ enum TimelineLayout {
 
     static let headerHeight: CGFloat = 24
     static let laneHeight: CGFloat = 56
-    /// How far above its computer's line a checkpoint the computer went back from sits, and how
-    /// much taller its lane is for it.
-    static let raise: CGFloat = 20
+    /// How far apart the rows of checkpoints a computer went back from sit above its line, and
+    /// how much taller its lane is for each: room for a number between two rows.
+    static let raise: CGFloat = 26
     /// From the top of a lane down to its line.
     static let lineOffset: CGFloat = 26
     static let bottomPad: CGFloat = 16
@@ -121,6 +121,12 @@ enum TimelineLayout {
 struct TimelineNodeKey: Hashable, Sendable {
     let lane: UInt64
     let checkpoint: UInt64
+}
+
+/// What the card of a picked checkpoint shows: its actions, the name of a fork, or the
+/// confirmation of a restore.
+enum TimelineCardStep: Equatable, Sendable {
+    case actions, fork, restore
 }
 
 /// What the timeline has picked: a checkpoint, or a computer's line from the keyboard.
@@ -217,6 +223,8 @@ struct TimelineScene: Equatable, Sendable {
         let parentLane: UInt64?
         /// Where gaps in the record fall on the line.
         let gapXs: [CGFloat]
+        /// Where a faint lead into the line starts, for a gap before its first checkpoint.
+        let leadInX: CGFloat?
         let checkpointCount: Int
         let checkpointsRead: Bool
         let checkpointsLoading: Bool
@@ -333,7 +341,8 @@ struct TimelineScene: Equatable, Sendable {
 
         // First pass: each lane's rows and its checkpoints placed. The line of a lane runs from
         // the checkpoint the computer is at back along the parents; any other checkpoint is one
-        // it went back from, and sits raised above the line.
+        // it went back from, and sits raised above the line, each branch it left on a row of its
+        // own wherever two would overlap.
         struct Placed {
             let item: Item
             let top: CGFloat
@@ -358,25 +367,56 @@ struct TimelineScene: Equatable, Sendable {
             if let last = row.lastCheckpoint, inLane[last] != nil {
                 start = last
                 head = last
-            } else if row.lastCheckpoint == nil {
-                start = item.checkpoints.last?.id
+            } else if row.lastCheckpoint != nil, row.lastCheckpoint == row.parentCheckpoint {
+                // A fork at the checkpoint it was made from: its line is the fork's own start.
+                start = nil
+            } else {
+                // No checkpoint named, or one the list read does not hold yet: the newest read
+                // stands for it until the list catches up, so the line does not jump meanwhile.
+                start = item.checkpoints.max { $0.id < $1.id }?.id
             }
             var onLine = Set<UInt64>()
             var walk = start
             while let id = walk, inLane[id] != nil, onLine.insert(id).inserted {
                 walk = parents[id]
             }
-            let hasRaised = item.checkpoints.contains { !onLine.contains($0.id) }
-            let height = TimelineLayout.laneHeight + (hasRaised ? TimelineLayout.raise : 0)
-            let lineY = top + TimelineLayout.lineOffset + (hasRaised ? TimelineLayout.raise : 0)
+
+            func xOfCheckpoint(_ id: UInt64) -> CGFloat {
+                columnOf[TimelineNodeKey(lane: row.id, checkpoint: id)].flatMap { xOf[$0] } ?? TimelineLayout.leftPad
+            }
+            // Each branch left by a restore: from a leaf back to where it leaves the line, or
+            // another branch. Branches take the lowest raised row they do not overlap on.
+            var levelOf: [UInt64: Int] = [:]
+            var rowEnds: [CGFloat] = []
+            let raisedParents = Set(item.checkpoints.filter { !onLine.contains($0.id) }.compactMap(\.parent))
+            let leaves = item.checkpoints.filter { !onLine.contains($0.id) && !raisedParents.contains($0.id) }
+            for leaf in leaves {
+                var path: [UInt64] = []
+                var current: UInt64? = leaf.id
+                while let c = current, inLane[c] != nil, !onLine.contains(c), levelOf[c] == nil, !path.contains(c) {
+                    path.append(c)
+                    current = parents[c]
+                }
+                guard !path.isEmpty else { continue }
+                let xs = path.map(xOfCheckpoint)
+                let attachX = current.flatMap { inLane[$0] != nil ? xOfCheckpoint($0) : nil } ?? ((xs.min() ?? 0) - 12)
+                let low = min(attachX, xs.min() ?? attachX)
+                let high = xs.max() ?? attachX
+                var level = rowEnds.firstIndex { $0 + 14 < low } ?? rowEnds.count
+                if level == rowEnds.count { rowEnds.append(high) } else { rowEnds[level] = high }
+                level += 1
+                for c in path { levelOf[c] = level }
+            }
+            let levels = CGFloat(rowEnds.count)
+            let height = TimelineLayout.laneHeight + TimelineLayout.raise * levels
+            let lineY = top + TimelineLayout.lineOffset + TimelineLayout.raise * levels
             let nodes = item.checkpoints.map { cp -> Node in
                 let key = TimelineNodeKey(lane: row.id, checkpoint: cp.id)
-                let x = columnOf[key].flatMap { xOf[$0] } ?? TimelineLayout.leftPad
-                let raised = !onLine.contains(cp.id)
+                let level = CGFloat(onLine.contains(cp.id) ? 0 : levelOf[cp.id] ?? 1)
                 return Node(
-                    key: key, point: CGPoint(x: x, y: raised ? lineY - TimelineLayout.raise : lineY),
+                    key: key, point: CGPoint(x: xOfCheckpoint(cp.id), y: lineY - TimelineLayout.raise * level),
                     trigger: cp.trigger, name: cp.label.flatMap { $0.isEmpty ? nil : $0 },
-                    createdAtNs: cp.createdAtNs, isHead: head == cp.id, isRaised: raised)
+                    createdAtNs: cp.createdAtNs, isHead: head == cp.id, isRaised: level > 0)
             }
             for node in nodes { nodesByKey[node.key] = node }
             placed.append(Placed(
@@ -437,13 +477,15 @@ struct TimelineScene: Equatable, Sendable {
                 let x = axis.x(ns, endX: endX).rounded()
                 if gapXs.last != x { gapXs.append(x) }
             }
+            // A gap before the line starts gets a faint lead into it, so no tick floats alone.
+            let leadIn = gapXs.min().flatMap { $0 < originX - 1 ? $0 : nil }
             let state = item.state
             laneIndex[row.id] = index
             lanes.append(Lane(
                 id: row.id, index: index, name: row.name, state: row.state, networkMode: row.networkMode,
                 top: lanePlaced.top, height: lanePlaced.height, lineY: lineY, originX: originX, tailStartX: tailStart,
                 endX: endX, nodes: lanePlaced.nodes, parents: lanePlaced.parents, parentCheckpoint: row.parentCheckpoint,
-                parentLane: item.parentLane, gapXs: Array(Set(gapXs)).sorted(),
+                parentLane: item.parentLane, gapXs: Array(Set(gapXs)).sorted(), leadInX: leadIn,
                 checkpointCount: Set((state?.value ?? []).map(\.id)).count,
                 checkpointsRead: state?.value != nil,
                 checkpointsLoading: live && state?.value == nil && state?.error == nil && state?.unsupportedReason == nil,
@@ -698,6 +740,12 @@ private struct TimelineBody: View {
 
     @State private var selection: TimelineSelection?
     @State private var compare: TimelineCompare?
+    /// What the card of the picked checkpoint shows. While it asks for a name or a
+    /// confirmation, the keys belong to it.
+    @State private var cardStep = TimelineCardStep.actions
+    /// The checkpoints a receipt being picked cannot end on, worked out once per first
+    /// checkpoint and per change of what is shown.
+    @State private var ineligible: Set<TimelineNodeKey> = []
     @State private var viewport = TimelineViewport()
     @State private var horizontal = ScrollPosition(edge: .trailing)
     @State private var vertical = ScrollPosition(edge: .top)
@@ -735,7 +783,7 @@ private struct TimelineBody: View {
                     TimelineGraph(
                         store: store, scene: scene, viewport: viewport, viewportWidth: graphWidth,
                         contentHeight: contentHeight, selection: $selection, compare: $compare,
-                        position: $horizontal, focused: $focused)
+                        cardStep: $cardStep, position: $horizontal, focused: $focused)
                         .frame(maxWidth: .infinity)
                         .frame(height: contentHeight)
                         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { setGraphWidth($0) }
@@ -753,19 +801,23 @@ private struct TimelineBody: View {
                     palette.plane.frame(width: railWidth)
                     Hairline(vertical: true)
                     TimelineCanvas(
-                        scene: scene, viewport: viewport, selection: selection, compare: compare, focused: focused)
+                        scene: scene, viewport: viewport, selection: selection, compare: compare,
+                        dimmed: compare?.target == nil ? ineligible : [], focused: focused)
                 }
             }
             .focusable()
             .focusEffectDisabled()
             .focused($focused)
-            .onKeyPress(.leftArrow) { step(columns: -1, lanes: 0) }
-            .onKeyPress(.rightArrow) { step(columns: 1, lanes: 0) }
-            .onKeyPress(.upArrow) { step(columns: 0, lanes: -1) }
-            .onKeyPress(.downArrow) { step(columns: 0, lanes: 1) }
-            .onKeyPress(.return) { openPicked() ? .handled : .ignored }
+            // While the card asks for a name or a confirmation, arrows and Return go to it.
+            .onKeyPress(.leftArrow) { typing ? .ignored : step(columns: -1, lanes: 0) }
+            .onKeyPress(.rightArrow) { typing ? .ignored : step(columns: 1, lanes: 0) }
+            .onKeyPress(.upArrow) { typing ? .ignored : step(columns: 0, lanes: -1) }
+            .onKeyPress(.downArrow) { typing ? .ignored : step(columns: 0, lanes: 1) }
+            .onKeyPress(.return) { !typing && openPicked() ? .handled : .ignored }
             .onKeyPress(.escape) {
-                if compare != nil {
+                if typing {
+                    cardStep = .actions
+                } else if compare != nil {
                     compare = nil
                 } else if selection != nil {
                     selection = nil
@@ -776,7 +828,22 @@ private struct TimelineBody: View {
             }
         }
         .siloAnimation(Motion.select, value: compare != nil)
-        .onChange(of: scene.signature) { revalidate() }
+        .onChange(of: scene.signature) {
+            revalidate()
+            computeIneligible()
+        }
+        .onChange(of: compare?.anchor) { computeIneligible() }
+        .onChange(of: selection) { cardStep = .actions }
+    }
+
+    private var typing: Bool { cardStep != .actions }
+
+    private func computeIneligible() {
+        guard let anchor = compare?.anchor else {
+            if !ineligible.isEmpty { ineligible = [] }
+            return
+        }
+        ineligible = Set(scene.lanes.flatMap(\.nodes).map(\.key).filter { $0 != anchor && scene.span(anchor, $0) == nil })
     }
 
     private var selectedLane: UInt64? {
@@ -1070,6 +1137,7 @@ private struct TimelineGraph: View {
     let contentHeight: CGFloat
     @Binding var selection: TimelineSelection?
     @Binding var compare: TimelineCompare?
+    @Binding var cardStep: TimelineCardStep
     @Binding var position: ScrollPosition
     var focused: FocusState<Bool>.Binding
 
@@ -1134,7 +1202,9 @@ private struct TimelineGraph: View {
             Color.clear
                 .frame(width: 1, height: 1)
                 .overlay(alignment: below ? .top : .bottom) {
-                    TimelineCheckpointCard(store: store, node: node, selection: $selection, compare: $compare)
+                    TimelineCheckpointCard(
+                        store: store, node: node, selection: $selection, compare: $compare, step: $cardStep,
+                        focused: focused)
                         .frame(width: width)
                         .padding(below ? .top : .bottom, 14)
                         .id(key)
@@ -1217,6 +1287,8 @@ private struct TimelineCanvas: View {
     let viewport: TimelineViewport
     let selection: TimelineSelection?
     let compare: TimelineCompare?
+    /// The checkpoints a receipt being picked cannot end on.
+    let dimmed: Set<TimelineNodeKey>
     let focused: Bool
 
     @Environment(\.palette) private var palette
@@ -1253,11 +1325,7 @@ private struct TimelineCanvas: View {
                 let (fromKey, toKey) = span.span.from == compare.anchor.checkpoint ? (compare.anchor, end) : (end, compare.anchor)
                 state.trail = scene.trail(from: fromKey, to: toKey) ?? []
             }
-            if compare.target == nil {
-                state.dimmed = Set(scene.lanes.flatMap(\.nodes).map(\.key).filter {
-                    $0 != compare.anchor && scene.span(compare.anchor, $0) == nil
-                })
-            }
+            state.dimmed = dimmed
         }
         return state
     }
@@ -1463,6 +1531,12 @@ private struct TimelinePainter {
     private func drawGaps(_ context: GraphicsContext, lanes: ArraySlice<TimelineScene.Lane>, visible: CGRect, scale: CGFloat) {
         for lane in lanes {
             let ly = y(lane.lineY, scale)
+            if let lead = lane.leadInX {
+                var path = Path()
+                path.move(to: CGPoint(x: lead, y: ly))
+                path.addLine(to: CGPoint(x: lane.originX, y: ly))
+                context.stroke(path, with: .color(palette.line), style: StrokeStyle(lineWidth: TimelineLayout.lineWidth, dash: [2, 3]))
+            }
             for x in lane.gapXs where x >= visible.minX && x <= visible.maxX {
                 let rect = CGRect(x: x - 1.25, y: ly - 7, width: 2.5, height: 14)
                 context.fill(Path(rect.insetBy(dx: -1, dy: -1)), with: .color(palette.canvas))
@@ -1541,7 +1615,8 @@ private struct TimelinePainter {
     private func drawText(_ context: GraphicsContext, lanes: ArraySlice<TimelineScene.Lane>, visible: CGRect) {
         let advance: CGFloat = 6.2
         for lane in lanes {
-            var taken: [Bool: [ClosedRange<CGFloat>]] = [:]
+            // Numbers that would touch on one row: the first placed keeps its place.
+            var taken: [CGFloat: [ClosedRange<CGFloat>]] = [:]
             let order = lane.nodes.filter { $0.point.x >= visible.minX && $0.point.x <= visible.maxX }.sorted { a, b in
                 let la = a.key == state.selected || a.key == state.hoveredNode || a.key == state.target
                 let lb = b.key == state.selected || b.key == state.hoveredNode || b.key == state.target
@@ -1553,8 +1628,8 @@ private struct TimelinePainter {
                 // Kept inside the graph when the checkpoint sits near its left edge.
                 let x = max(node.point.x, half + 2)
                 let span = (x - half - 3)...(x + half + 3)
-                guard !(taken[node.isRaised]?.contains { $0.overlaps(span) } ?? false) else { continue }
-                taken[node.isRaised, default: []].append(span)
+                guard !(taken[node.point.y]?.contains { $0.overlaps(span) } ?? false) else { continue }
+                taken[node.point.y, default: []].append(span)
                 let lit = node.key == state.selected || node.key == state.hoveredNode || node.key == state.target
                     || node.key == state.anchor
                 var label = context
@@ -1562,7 +1637,7 @@ private struct TimelinePainter {
                 label.draw(
                     Text(verbatim: text).font(.siloMono(.caption, weight: lit ? .semibold : .regular))
                         .foregroundStyle(lit ? palette.ink : palette.ink2),
-                    at: CGPoint(x: x, y: node.point.y + (node.isRaised ? -14 : 15)), anchor: .center)
+                    at: CGPoint(x: x, y: node.point.y + (node.isRaised ? -13 : 15)), anchor: .center)
             }
         }
         for origin in scene.origins where lanes.contains(where: { $0.id == origin.lane }) {
@@ -1581,10 +1656,9 @@ private struct TimelineCheckpointCard: View {
     let node: TimelineScene.Node
     @Binding var selection: TimelineSelection?
     @Binding var compare: TimelineCompare?
+    @Binding var step: TimelineCardStep
+    var focused: FocusState<Bool>.Binding
 
-    private enum Step { case actions, fork, restore }
-
-    @State private var step = Step.actions
     @State private var forkName = ""
     @State private var busy = false
 
@@ -1690,6 +1764,8 @@ private struct TimelineCheckpointCard: View {
     @ViewBuilder private var secondaryButtons: some View {
         ActionButton(title: "Compare from here", role: .ghost, size: .compact) {
             compare = TimelineCompare(anchor: node.key)
+            // The card goes; the keys go back to the timeline, where the arrows pick the second.
+            focused.wrappedValue = true
         }
         .help("Pick a second checkpoint")
         ActionButton(title: "Fork…", role: .ghost, size: .compact) {
@@ -1728,11 +1804,11 @@ private struct TimelineCheckpointCard: View {
         guard !busy, !name.isEmpty else { return }
         busy = true
         let (c, cp, key) = (computer, node.checkpoint, node.key)
+        let mark = OverviewNoticeMark(store)
         Task {
             let id = await store.perform(.fork(computer: c, checkpoint: cp, name: name))
             busy = false
-            let shows = store.projection?.computers.contains { $0.name == name && $0.parentCheckpoint == cp } ?? false
-            finish(key, accepted: accepted(id) || shows)
+            finish(key, accepted: accepted(id, since: mark))
         }
     }
 
@@ -1763,19 +1839,19 @@ private struct TimelineCheckpointCard: View {
         guard !busy else { return }
         busy = true
         let (c, cp, key) = (computer, node.checkpoint, node.key)
+        let mark = OverviewNoticeMark(store)
         Task {
             let id = await store.perform(.restoreCheckpoint(computer: c, checkpoint: cp))
             busy = false
-            let row = store.projection?.computer(c)
-            let shows = row.map { $0.state == .restoring || $0.op != nil } ?? false
-            finish(key, accepted: accepted(id) || shows)
+            finish(key, accepted: accepted(id, since: mark))
         }
     }
 
-    /// The engine took the call: it is still pending, waiting for its operation to end.
-    private func accepted(_ id: UInt64?) -> Bool {
+    /// The engine took the call: it was sent, and either it is still pending or no failure was
+    /// told since it was asked. An operation that already ended counts as taken.
+    private func accepted(_ id: UInt64?, since mark: OverviewNoticeMark) -> Bool {
         guard let id else { return false }
-        return store.pendingActions.contains { $0.id == id }
+        return store.pendingActions.contains { $0.id == id } || !mark.failed(since: store)
     }
 
     /// Closes the card once the engine took the call, and only if the checkpoint is still the

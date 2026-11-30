@@ -175,17 +175,12 @@ private struct OverviewAsksStrip: View {
     let store: SiloStore
     let links: [LinkRow]
 
-    /// The answer given to each link, and the action it became once sent.
-    @State private var answers: [UInt64: Answer] = [:]
+    /// The answer given to each link of the history shown. It holds until the link is gone from
+    /// the engine's state, or until the call failed.
+    @State private var answers: [UInt64: OverviewAskRow.Choice] = [:]
     @State private var collapsed = false
 
     @Environment(\.palette) private var palette
-
-    struct Answer: Equatable {
-        let choice: OverviewAskRow.Choice
-        /// nil while the call is on its way.
-        var action: UInt64?
-    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -204,6 +199,10 @@ private struct OverviewAsksStrip: View {
         .background(palette.plane)
         .clipped()
         .siloAnimation(Motion.select, value: collapsed)
+        .onChange(of: links.map(\.id)) { _, present in
+            answers = answers.filter { present.contains($0.key) }
+        }
+        .onChange(of: store.projection?.history) { answers = [:] }
     }
 
     private var header: some View {
@@ -237,37 +236,34 @@ private struct OverviewAsksStrip: View {
     private var rows: some View {
         VStack(spacing: 0) {
             ForEach(links, id: \.id) { link in
-                OverviewAskRow(store: store, link: link, busy: busy(link.id)) { choice in
+                OverviewAskRow(store: store, link: link, busy: answers[link.id]) { choice in
                     answer(link.id, choice)
                 }
             }
         }
     }
 
-    /// The answer still under way for a link: on its way, or sent and not yet ended. It ends
-    /// only when the engine's state says so, never when the call merely returns.
-    private func busy(_ link: UInt64) -> OverviewAskRow.Choice? {
-        guard let answer = answers[link] else { return nil }
-        guard let action = answer.action else { return answer.choice }
-        return store.pendingActions.contains { $0.id == action } ? answer.choice : nil
-    }
-
+    /// Sends the answer. The row stays busy until the engine's state no longer holds the link,
+    /// never only because the call returned: a denial ends without an operation, before the
+    /// state shows it. It frees the row at once when the call was not sent or failed.
     private func answer(_ link: UInt64, _ choice: OverviewAskRow.Choice) {
-        guard busy(link) == nil else { return }
-        answers[link] = Answer(choice: choice, action: nil)
+        guard answers[link] == nil else { return }
+        answers[link] = choice
+        let history = store.projection?.history
+        let mark = OverviewNoticeMark(store)
         Task {
             let id = switch choice {
             case .open: await store.perform(.approveLink(link: link))
             case .deny: await store.perform(.denyLink(link: link))
             }
-            if let id {
-                answers[link]?.action = id
-            } else {
+            guard store.projection?.history == history else { return }
+            let pending = id.map { id in store.pendingActions.contains { $0.id == id } } ?? false
+            if id == nil || (!pending && mark.failed(since: store)) {
                 answers[link] = nil
             }
-            // Answers to links that are gone are not kept.
-            let present = Set((store.projection?.links ?? []).map(\.id))
-            answers = answers.filter { present.contains($0.key) || $0.value.action == nil }
+            if !(store.projection?.links.contains { $0.id == link } ?? false) {
+                answers[link] = nil
+            }
         }
     }
 }
@@ -291,14 +287,17 @@ struct OverviewAskRow: View {
     }
 
     /// The host the link leads to, only when the link names it plainly: http or https, with no
-    /// user part and no character a browser might read another way. Otherwise only the link
-    /// itself is shown, as the engine holds it.
+    /// user part and no character a browser might read another way, and a host written as it
+    /// reads, in ASCII letters, digits, dots and dashes, with no label in punycode. Otherwise
+    /// only the link itself is shown, exactly as the engine holds it.
     private var plainHost: String? {
         let url = link.url
         guard !url.contains("\\"), !url.contains("@"), let parts = URLComponents(string: url),
               parts.user == nil, parts.password == nil,
               let scheme = parts.scheme?.lowercased(), scheme == "http" || scheme == "https",
-              let host = parts.host, !host.isEmpty
+              let host = parts.percentEncodedHost, !host.isEmpty,
+              host.unicodeScalars.allSatisfy({ $0.isASCII && ($0.properties.isAlphabetic || ("0"..."9").contains($0) || $0 == "." || $0 == "-") }),
+              !host.split(separator: ".").contains(where: { $0.lowercased().hasPrefix("xn--") })
         else { return nil }
         return host
     }
@@ -378,6 +377,24 @@ struct OverviewNameTag: View {
             .background(shape.fill(palette.hover))
             .overlay(shape.strokeBorder(palette.line, lineWidth: 1 / max(displayScale, 1)))
             .help(name)
+    }
+}
+
+// MARK: - Notices
+
+/// Where the store's notices stood before a call. The store tells a refused or failed call only
+/// by a notice, and notices are numbered in order, so a new one of warning or error since the
+/// mark says the call did not go through.
+@MainActor
+struct OverviewNoticeMark {
+    private let last: UInt64
+
+    init(_ store: SiloStore) {
+        last = store.toasts.items.map(\.id).max() ?? 0
+    }
+
+    func failed(since store: SiloStore) -> Bool {
+        store.toasts.items.contains { $0.id > last && ($0.kind == .error || $0.kind == .warning) }
     }
 }
 

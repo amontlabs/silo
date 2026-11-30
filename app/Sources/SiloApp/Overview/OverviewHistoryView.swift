@@ -11,6 +11,9 @@ struct OverviewHistoryView: View {
     /// Only entries of this kind when set.
     let category: HistoryCategory?
 
+    /// Held here, not in the rows: a lazy list makes and drops rows as they scroll.
+    @State private var reverts = HistoryRevertTracker()
+
     @Environment(\.palette) private var palette
 
     var body: some View {
@@ -24,7 +27,7 @@ struct OverviewHistoryView: View {
                 ScrollView(.vertical) {
                     LazyVStack(spacing: 0) {
                         ForEach(entries) { entry in
-                            HistoryRow(store: store, entry: entry)
+                            HistoryRow(store: store, entry: entry, reverts: reverts)
                         }
                     }
                     .padding(.bottom, 24)
@@ -77,6 +80,7 @@ private enum HistoryLayout {
 private struct HistoryRow: View {
     let store: SiloStore
     let entry: HistoryEntry
+    let reverts: HistoryRevertTracker
 
     @State private var hovering = false
 
@@ -120,7 +124,7 @@ private struct HistoryRow: View {
             .frame(maxWidth: .infinity, alignment: .leading)
 
             if let revert = entry.revert {
-                RevertButton(store: store, revert: revert)
+                RevertButton(store: store, entry: entry.id, revert: revert, reverts: reverts)
             }
         }
         .padding(.leading, OverviewLayout.gutter - HistoryLayout.railWidth / 2)
@@ -235,17 +239,19 @@ private struct HistoryRail: View {
 /// engine's state does.
 private struct RevertButton: View {
     let store: SiloStore
+    let entry: String
     let revert: HistoryRevertAction
+    let reverts: HistoryRevertTracker
 
     @State private var confirming = false
-    /// The call is on its way and not yet among the store's pending actions.
-    @State private var sending = false
 
     @Environment(\.palette) private var palette
 
+    /// The revert this entry asked for: on its way, or the store's pending action it became.
     private var busy: Bool {
-        let summary = revert.action.summary
-        return sending || store.pendingActions.contains { $0.summary == summary }
+        if reverts.sending.contains(entry) { return true }
+        guard let action = reverts.actions[entry] else { return false }
+        return store.pendingActions.contains { $0.id == action }
     }
 
     var body: some View {
@@ -297,11 +303,21 @@ private struct RevertButton: View {
 
     private func run() {
         guard !busy else { return }
-        sending = true
+        reverts.sending.insert(entry)
         Task {
-            await store.performRevert(revert)
-            sending = false
+            let id = await store.performRevert(revert)
+            reverts.sending.remove(entry)
+            reverts.actions[entry] = id
             confirming = false
         }
     }
+}
+
+/// The reverts History asked for, by entry: those on their way, and the store's pending action
+/// each became.
+@MainActor
+@Observable
+final class HistoryRevertTracker {
+    var sending: Set<String> = []
+    var actions: [String: UInt64] = [:]
 }
