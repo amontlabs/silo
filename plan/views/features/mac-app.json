@@ -14,5 +14,6 @@
   "suggest": {
     "verdict": "take",
     "why": "You can handle every MVP action and view from the Swift app without touching the command line, exercising the C interface from the first build."
-  }
+  },
+  "verdict": "take"
 }
