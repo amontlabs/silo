@@ -2,6 +2,99 @@
 
 ## The choice
 
+An agent's part, 29 November 2026 (updating the earlier 22 November choice after a four-judge review).
+An agent runs a build with 8 jobs in a computer, then unpacks 50,000 small files, and edits
+`~/.gitconfig` mid-turn. Two trials on 21 November ruled out serving work folders from the host, and
+the 29 November review showed that comparing disks only at retained checkpoints couples file-fact
+freshness to checkpoint cadence unnecessarily.
+
+The options:
+
+- Stream committed disk transactions / compare-only marks from the block write hook, reconciled at
+  checkpoints (recommended). Silo already hooks every `virtio-blk` write in `libkrun` and reads
+  checksum-verified ext4 `jbd2` journals. Copying write payloads for journal extents only (~2 to 5%
+  of disk writes) lets a host thread emit file facts within seconds of each commit (and immediately
+  on `fsync`), keyed by `(inode, generation)` so renames are exact, with checkpoints kept purely for
+  going back and checking the stream. It costs extending the write hook before upstreaming, handling
+  record volume on rebuildable trees (`node_modules`, `target`), and a paired Apple Silicon
+  benchmark comparing live `jbd2` tapping against compare-only temporary disk marks.
+- Compare only at retained checkpoints. Simpler, but file facts lag minutes or a whole turn,
+  forcing checkpoint cadence to serve two conflicting jobs and freezing checkpoint-pair boundaries
+  into `old-records-stay-readable`.
+- Watch every file operation live through a host-served folder (`virtio-fs`). Every create, unlink
+  and rename pays a synchronous VM exit and host APFS call, even with tuned caches; builds ran 1.6
+  to 2.1 times slower and 50,000 small files 12.6 to 192 times slower, Docker `overlay2` cannot use
+  APFS `virtio-fs` as an upper layer, and root can work outside the served folder.
+
+Recommended: stream committed disk transactions from the block write hook (benchmarking live `jbd2`
+tapping directly against compare-only marks on Apple Silicon right away), keeping the record schema
+keyed by disk marks or commit ids from the first record written.
+
+## Four-judge review and polarzero's direction (29 November 2026)
+
+An agent's part, 29 November 2026. Four independent architecture reviews (Fable, Opus, GPT 6.2 Astra
+and Neon XHigh) evaluated `virtio-fs`, locked-down guest kernels, hypervisor VMI, alternative guest
+filesystems, compare-only temporary disk marks and live `jbd2` journal tapping:
+
+- Unanimous: keep file facts on the virtual block disk, drop `virtio-fs` for work folders, keep
+  guest-kernel telemetry as a `report` (never a `fact`), and decouple file facts from retained
+  checkpoints before the first record freezes the format (`old-records-stay-readable`).
+- Exact renames hold at commit or mark grain via `(inode, generation)` rather than inode numbers
+  alone. Blocks written outside any file, metadata or journal are flagged so books balance at block
+  level too.
+- polarzero chose to benchmark the live `jbd2` commit tap right away alongside compare-only marks so
+  Silo can ship the stronger option directly if it passes the overhead bar, paired with the built-in
+  Linux kernel report ring (`processes-from-inside-linux`) to cover in-memory and short-lived files
+  as reports.
+
+## Apple Silicon benchmark: live jbd2 tap vs. compare-only marks (29 November 2026)
+
+An agent's part, 29 November 2026, from
+[`research/2026-11-29-jbd2-benchmark/`](../../../research/2026-11-29-jbd2-benchmark/README.md).
+Measured on polarzero's M4 Max (macOS 26.5, load average 5.5 to 11.3) in a real Ubuntu 26.04 arm64
+VM (8 vCPUs, 8 GiB, ext4 with 64 MiB `jbd2` journal, mounted `discard,commit=5`) booted through
+patched `libkrun` on Apple's Hypervisor framework, 8 interleaved rounds × 3 reps (24 runs per cell)
+across Git build (`-j8`), Git checkout, `npm ci` (62k files), Docker build, and 50,000 small files.
+
+- **Verdict: ship the live `jbd2` commit tap directly in MVP.**
+  - **Wall-time overhead (paired by round):** tap −0.0% combined (95% CI [−1.6%, +0.7%]); highest
+    upper bound on any workload +4.6% (the 0.67 s 50k-file burst), within the 5% target.
+  - **Host cost and reliability:** tap observer used 2.53 s CPU per ~4 min boot (~1% of one core),
+    copied 378 MiB of journal writes with 0 MiB read back from disk, and had **0 gaps and 0 ring
+    drops** over 8 boots (peaking at 5,384 / 16,384 slots). Compare-only marks used 4.13 s CPU,
+    read back 341 MiB, and hit 5 gaps in 4 boots.
+  - **Hook cost per 4 KiB write:** 46 ns for data writes; 218 ns (152 ns + 66 ns copy) for journal
+    writes.
+  - **Delay (operation → fact):** 5.8 s median (range 2.5–6.4 s) for create/delete/rename at
+    `commit=5`; 10–30 ms after `fsync`/`sync`; 31–35 s for buffered or `mmap` in-place overwrites
+    (Linux's 30 s dirty writeback default).
+  - **Exactness and hostile cases:** 0 differences at all 4 checkpoints vs. independent
+    `ckptread.py` walk; all 17 edge cases passed (including exact renames by `(inode, generation)`
+    and raw `dd` to a free block). `remount,commit=3600` raised a clean `commits-stalled` gap and
+    recovered on `sync`; a forced 64-slot ring overflow rebuilt exact state in 617 ms.
+- **Final `libkrun` hook API (to upstream with 0002):** `before_write(user, kind, off, len)`
+  returning `0` (proceed), `1` (proceed and hand bytes to `written`) or error, plus
+  `written(user, off, data, len)` on the same thread before replying to the guest. Passing `kind`
+  (`write`, `write-zeroes`, `discard`) is required because Ubuntu with `discard` issued ~425 GB of
+  free-space discards in one session.
+- **Three operational findings for implementation:**
+  1. **Mount with `commit=5` explicitly:** Ubuntu 26.04 defaults to `commit=30`, which stretches
+     delays sixfold. Note that `git commit` does not `fsync` refs by default, so it rides the 5 s
+     commit timer.
+  2. **Refine the unowned-block check:** Only flag a block when no nearby transaction logged that
+     block group's allocation bitmap; without that filter, normal temp files (`dockerd`,
+     `containerd`, `npm`) caused 276–828 false flags per boot, and with it false flags dropped to 0
+     while root's raw `dd` was still caught.
+  3. **Fold container layers alongside rebuildable trees:** `npm ci` dropped from 194k lines (37 MB
+     raw, 3.0 MB zstd) to 13 lines when folding `node_modules`; Docker builds emitted 27.6k lines
+     under `/var/lib/containerd` that should be folded the same way.
+- **Bugs caught during the trial:** forged commit blocks must not advance `expected_seq` unless
+  every checksum in the transaction verifies; a forged valid transaction using the journal seed is
+  caught at retained checkpoints; inode-number reuse under the same name requires generation
+  comparison; Linux 7.0 clean mounts restart at `s_head` with `s_sequence + 1`.
+
+## The earlier choice (22 November 2026)
+
 An agent's part, 22 November 2026. An agent runs a build with 8 jobs in a computer, then unpacks
 50,000 small files. Two trials on 21 November measured both ways of seeing those changes from
 outside.

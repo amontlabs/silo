@@ -7,8 +7,9 @@ product: nothing here is built into Silo, and a report is not edited after its d
 
 Read a report only when a note of the plan cites it. Three things to know before trusting one:
 
-- **Every number is a Linux prototype result.** No report ran on a Mac, and none ran on a real
-  model's API key unless it says so. The Mac kit (`mac-test-kit/`) is how a Mac checks them.
+- **Every number up to 26 November is a Linux prototype result.** No report of those days ran on
+  a Mac, and none ran on a real model's API key unless it says so. The Mac kit (`mac-test-kit/`)
+  is how a Mac checks them. `2026-11-29-jbd2-benchmark` ran on polarzero's Mac.
 - **Reports written the same day sometimes disagree.** The plan says which reading holds: each
   entry's answer, and its notes under "Settled in the consolidation". A report is never the
   authority over the plan.
@@ -103,4 +104,5 @@ Read a report only when a note of the plan cites it. Three things to know before
 | [`2026-11-25-whole-policy-writes/`](2026-11-25-whole-policy-writes/) | #437 | Grants hidden in whole-policy writes |
 | [`2026-11-25-write-log/`](2026-11-25-write-log/) | #391 (integrated) | The write log: libkrun's hook, Silo's side of it, and the checkpoint reader |
 | [`2026-11-26-headline-numbers/`](2026-11-26-headline-numbers/) | #439 | The recap's headline numbers, re-run (26 November 2026) |
+| [`2026-11-29-jbd2-benchmark/`](2026-11-29-jbd2-benchmark/) | | The live jbd2 tap against compare-only marks, measured on polarzero's Mac (29 November 2026) |
 | [`mac-test-kit/`](mac-test-kit/) | #359 | Silo's Mac test kit |

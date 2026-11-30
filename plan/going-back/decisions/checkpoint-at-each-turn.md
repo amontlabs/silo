@@ -35,3 +35,10 @@ number the answer leaves to find out.
 - A checkpoint then takes 12 to 16 s to finish copying on that disk, and the next one cannot take
   its moment before the last one finished. With three turns a minute, a turn that comes sooner gets
   no checkpoint of its own, and the record says so, as the answer already allows.
+
+## Decoupled from file facts (29 November 2026)
+
+An agent's part, 29 November 2026. Under the updated `file-changes-from-outside`, knowing which
+files changed per turn no longer requires retaining a full disk checkpoint per turn—a disk mark or
+journal commit supplies the file facts. Turn-boundary checkpoints remain strictly for going back to
+the moment before an agent's command.

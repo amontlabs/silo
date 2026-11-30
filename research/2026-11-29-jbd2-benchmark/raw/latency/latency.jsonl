@@ -1,0 +1,116 @@
+{"arm": "tap", "case": "create", "i": 0, "delay_s": 5.292506364, "fact": "create", "write_delay_s": null}
+{"arm": "tap", "case": "create", "i": 1, "delay_s": 5.313427015, "fact": "create", "write_delay_s": null}
+{"arm": "tap", "case": "create", "i": 2, "delay_s": 5.455345032, "fact": "create", "write_delay_s": null}
+{"arm": "tap", "case": "create", "i": 3, "delay_s": 6.15709267, "fact": "create", "write_delay_s": null}
+{"arm": "tap", "case": "create", "i": 4, "delay_s": 5.548649042, "fact": "create", "write_delay_s": null}
+{"arm": "tap", "case": "create", "i": 5, "delay_s": 5.768533328, "fact": "create", "write_delay_s": null}
+{"arm": "tap", "case": "create", "i": 6, "delay_s": 5.760815846, "fact": "create", "write_delay_s": null}
+{"arm": "tap", "case": "create", "i": 7, "delay_s": 6.092109242, "fact": "create", "write_delay_s": null}
+{"arm": "tap", "case": "create", "i": 8, "delay_s": 5.541565231, "fact": "create", "write_delay_s": null}
+{"arm": "tap", "case": "create", "i": 9, "delay_s": 5.991506919, "fact": "create", "write_delay_s": null}
+{"arm": "tap", "case": "unlink", "i": 0, "delay_s": 2.47810426, "fact": "delete", "write_delay_s": null}
+{"arm": "tap", "case": "unlink", "i": 1, "delay_s": 5.660848279, "fact": "delete", "write_delay_s": null}
+{"arm": "tap", "case": "unlink", "i": 2, "delay_s": 5.593076468, "fact": "delete", "write_delay_s": null}
+{"arm": "tap", "case": "unlink", "i": 3, "delay_s": 5.823816862, "fact": "delete", "write_delay_s": null}
+{"arm": "tap", "case": "unlink", "i": 4, "delay_s": 5.49615898, "fact": "delete", "write_delay_s": null}
+{"arm": "tap", "case": "unlink", "i": 5, "delay_s": 5.758523921, "fact": "delete", "write_delay_s": null}
+{"arm": "tap", "case": "unlink", "i": 6, "delay_s": 5.852889323, "fact": "delete", "write_delay_s": null}
+{"arm": "tap", "case": "unlink", "i": 7, "delay_s": 6.129221233, "fact": "delete", "write_delay_s": null}
+{"arm": "tap", "case": "unlink", "i": 8, "delay_s": 6.352195534, "fact": "delete", "write_delay_s": null}
+{"arm": "tap", "case": "unlink", "i": 9, "delay_s": 5.360109583, "fact": "delete", "write_delay_s": null}
+{"arm": "tap", "case": "rename", "i": 0, "delay_s": 5.845694828, "fact": "rename", "write_delay_s": null}
+{"arm": "tap", "case": "rename", "i": 1, "delay_s": 5.348959783, "fact": "rename", "write_delay_s": null}
+{"arm": "tap", "case": "rename", "i": 2, "delay_s": 6.036205471, "fact": "rename", "write_delay_s": null}
+{"arm": "tap", "case": "rename", "i": 3, "delay_s": 6.445924499, "fact": "rename", "write_delay_s": null}
+{"arm": "tap", "case": "rename", "i": 4, "delay_s": 5.742582394, "fact": "rename", "write_delay_s": null}
+{"arm": "tap", "case": "rename", "i": 5, "delay_s": 5.925392617, "fact": "rename", "write_delay_s": null}
+{"arm": "tap", "case": "rename", "i": 6, "delay_s": 5.441033419, "fact": "rename", "write_delay_s": null}
+{"arm": "tap", "case": "rename", "i": 7, "delay_s": 6.072023898, "fact": "rename", "write_delay_s": null}
+{"arm": "tap", "case": "rename", "i": 8, "delay_s": 5.751534541, "fact": "rename", "write_delay_s": null}
+{"arm": "tap", "case": "rename", "i": 9, "delay_s": 6.077101531, "fact": "rename", "write_delay_s": null}
+{"arm": "tap", "case": "create+fsync", "i": 0, "delay_s": 0.014942657, "fact": "create", "write_delay_s": null}
+{"arm": "tap", "case": "create+fsync", "i": 1, "delay_s": 0.011137249, "fact": "create", "write_delay_s": null}
+{"arm": "tap", "case": "create+fsync", "i": 2, "delay_s": 0.010680006, "fact": "create", "write_delay_s": null}
+{"arm": "tap", "case": "create+fsync", "i": 3, "delay_s": 0.010644754, "fact": "create", "write_delay_s": null}
+{"arm": "tap", "case": "create+fsync", "i": 4, "delay_s": 0.012367619, "fact": "create", "write_delay_s": null}
+{"arm": "tap", "case": "create+fsync", "i": 5, "delay_s": 0.012533148, "fact": "create", "write_delay_s": null}
+{"arm": "tap", "case": "create+fsync", "i": 6, "delay_s": 0.011774781, "fact": "create", "write_delay_s": null}
+{"arm": "tap", "case": "create+fsync", "i": 7, "delay_s": 0.011473877, "fact": "create", "write_delay_s": null}
+{"arm": "tap", "case": "create+fsync", "i": 8, "delay_s": 0.011953239, "fact": "create", "write_delay_s": null}
+{"arm": "tap", "case": "create+fsync", "i": 9, "delay_s": 0.011933251, "fact": "create", "write_delay_s": null}
+{"arm": "tap", "case": "git commit", "i": 0, "delay_s": 5.128435229, "fact": "create", "write_delay_s": null}
+{"arm": "tap", "case": "git commit", "i": 1, "delay_s": 5.738237248, "fact": "create", "write_delay_s": null}
+{"arm": "tap", "case": "git commit", "i": 2, "delay_s": 6.373984355, "fact": "create", "write_delay_s": null}
+{"arm": "tap", "case": "git commit", "i": 3, "delay_s": 6.054978281, "fact": "create", "write_delay_s": null}
+{"arm": "tap", "case": "git commit", "i": 4, "delay_s": 2.70529625, "fact": "create", "write_delay_s": null}
+{"arm": "tap", "case": "git commit", "i": 5, "delay_s": 2.359233343, "fact": "create", "write_delay_s": null}
+{"arm": "tap", "case": "git commit", "i": 6, "delay_s": 3.422110407, "fact": "create", "write_delay_s": null}
+{"arm": "tap", "case": "git commit", "i": 7, "delay_s": 1.090946834, "fact": "create", "write_delay_s": null}
+{"arm": "tap", "case": "git commit", "i": 8, "delay_s": 5.799033196, "fact": "create", "write_delay_s": null}
+{"arm": "tap", "case": "git commit", "i": 9, "delay_s": 5.383703296, "fact": "create", "write_delay_s": null}
+{"arm": "tap", "case": "overwrite, no sync", "i": 0, "delay_s": 5.497820868, "fact": "change", "write_delay_s": 33.444545868}
+{"arm": "tap", "case": "overwrite, no sync", "i": 1, "delay_s": 5.116121635, "fact": "change", "write_delay_s": 35.181164635}
+{"arm": "tap", "case": "overwrite, no sync", "i": 2, "delay_s": 5.551927902, "fact": "change", "write_delay_s": 35.590583902}
+{"arm": "tap", "case": "overwrite + sync", "i": 0, "delay_s": 0.010401475, "fact": "change", "write_delay_s": null}
+{"arm": "tap", "case": "overwrite + sync", "i": 1, "delay_s": 0.010472155, "fact": "change", "write_delay_s": null}
+{"arm": "tap", "case": "overwrite + sync", "i": 2, "delay_s": 0.029721311, "fact": "change", "write_delay_s": null}
+{"arm": "tap", "case": "mmap, no msync", "i": 0, "delay_s": 6.192028784, "fact": "change", "write_delay_s": 31.248653784}
+{"arm": "tap", "case": "mmap + msync", "i": 0, "delay_s": 3.531023104, "fact": "write", "write_delay_s": 3.531023104}
+{"arm": "marks", "case": "create", "i": 0, "delay_s": 9.903448497, "fact": "create", "write_delay_s": null}
+{"arm": "marks", "case": "create", "i": 1, "delay_s": 7.455706085, "fact": "create", "write_delay_s": null}
+{"arm": "marks", "case": "create", "i": 2, "delay_s": 6.773329316, "fact": "create", "write_delay_s": null}
+{"arm": "marks", "case": "create", "i": 3, "delay_s": 7.877379203, "fact": "create", "write_delay_s": null}
+{"arm": "marks", "case": "create", "i": 4, "delay_s": 6.456117087, "fact": "create", "write_delay_s": null}
+{"arm": "marks", "case": "create", "i": 5, "delay_s": 8.891924692, "fact": "create", "write_delay_s": null}
+{"arm": "marks", "case": "create", "i": 6, "delay_s": 9.261959955, "fact": "create", "write_delay_s": null}
+{"arm": "marks", "case": "create", "i": 7, "delay_s": 10.636970764, "fact": "create", "write_delay_s": null}
+{"arm": "marks", "case": "create", "i": 8, "delay_s": 8.883967029, "fact": "create", "write_delay_s": null}
+{"arm": "marks", "case": "create", "i": 9, "delay_s": 9.235779147, "fact": "create", "write_delay_s": null}
+{"arm": "marks", "case": "unlink", "i": 0, "delay_s": 8.057441932, "fact": "delete", "write_delay_s": null}
+{"arm": "marks", "case": "unlink", "i": 1, "delay_s": 8.97927206, "fact": "delete", "write_delay_s": null}
+{"arm": "marks", "case": "unlink", "i": 2, "delay_s": 9.020227654, "fact": "delete", "write_delay_s": null}
+{"arm": "marks", "case": "unlink", "i": 3, "delay_s": 10.083519742, "fact": "delete", "write_delay_s": null}
+{"arm": "marks", "case": "unlink", "i": 4, "delay_s": 8.624756008, "fact": "delete", "write_delay_s": null}
+{"arm": "marks", "case": "unlink", "i": 5, "delay_s": 10.70006398, "fact": "delete", "write_delay_s": null}
+{"arm": "marks", "case": "unlink", "i": 6, "delay_s": 7.757695081, "fact": "delete", "write_delay_s": null}
+{"arm": "marks", "case": "unlink", "i": 7, "delay_s": 8.951054916, "fact": "delete", "write_delay_s": null}
+{"arm": "marks", "case": "unlink", "i": 8, "delay_s": 8.108564315, "fact": "delete", "write_delay_s": null}
+{"arm": "marks", "case": "unlink", "i": 9, "delay_s": 11.022961331, "fact": "delete", "write_delay_s": null}
+{"arm": "marks", "case": "rename", "i": 0, "delay_s": 9.055889219, "fact": "rename", "write_delay_s": null}
+{"arm": "marks", "case": "rename", "i": 1, "delay_s": 10.055015303, "fact": "rename", "write_delay_s": null}
+{"arm": "marks", "case": "rename", "i": 2, "delay_s": 10.941063918, "fact": "rename", "write_delay_s": null}
+{"arm": "marks", "case": "rename", "i": 3, "delay_s": 6.689707455, "fact": "rename", "write_delay_s": null}
+{"arm": "marks", "case": "rename", "i": 4, "delay_s": 6.057696332, "fact": "rename", "write_delay_s": null}
+{"arm": "marks", "case": "rename", "i": 5, "delay_s": 6.532733148, "fact": "rename", "write_delay_s": null}
+{"arm": "marks", "case": "rename", "i": 6, "delay_s": 8.23355819, "fact": "rename", "write_delay_s": null}
+{"arm": "marks", "case": "rename", "i": 7, "delay_s": 10.986859028, "fact": "rename", "write_delay_s": null}
+{"arm": "marks", "case": "rename", "i": 8, "delay_s": 8.054431999, "fact": "rename", "write_delay_s": null}
+{"arm": "marks", "case": "rename", "i": 9, "delay_s": 7.937361561, "fact": "rename", "write_delay_s": null}
+{"arm": "marks", "case": "create+fsync", "i": 0, "delay_s": 0.914595399, "fact": "create", "write_delay_s": null}
+{"arm": "marks", "case": "create+fsync", "i": 1, "delay_s": 3.525552876, "fact": "create", "write_delay_s": null}
+{"arm": "marks", "case": "create+fsync", "i": 2, "delay_s": 3.691274554, "fact": "create", "write_delay_s": null}
+{"arm": "marks", "case": "create+fsync", "i": 3, "delay_s": 3.65723735, "fact": "create", "write_delay_s": null}
+{"arm": "marks", "case": "create+fsync", "i": 4, "delay_s": 1.955091443, "fact": "create", "write_delay_s": null}
+{"arm": "marks", "case": "create+fsync", "i": 5, "delay_s": 0.279467081, "fact": "create", "write_delay_s": null}
+{"arm": "marks", "case": "create+fsync", "i": 6, "delay_s": 3.055048062, "fact": "create", "write_delay_s": null}
+{"arm": "marks", "case": "create+fsync", "i": 7, "delay_s": 1.572256396, "fact": "create", "write_delay_s": null}
+{"arm": "marks", "case": "create+fsync", "i": 8, "delay_s": 5.000130984, "fact": "create", "write_delay_s": null}
+{"arm": "marks", "case": "create+fsync", "i": 9, "delay_s": 2.917342562, "fact": "create", "write_delay_s": null}
+{"arm": "marks", "case": "git commit", "i": 0, "delay_s": 8.143545007, "fact": "create", "write_delay_s": null}
+{"arm": "marks", "case": "git commit", "i": 1, "delay_s": 7.18960796, "fact": "create", "write_delay_s": null}
+{"arm": "marks", "case": "git commit", "i": 2, "delay_s": 8.175030693, "fact": "create", "write_delay_s": null}
+{"arm": "marks", "case": "git commit", "i": 3, "delay_s": 8.069885678, "fact": "create", "write_delay_s": null}
+{"arm": "marks", "case": "git commit", "i": 4, "delay_s": 7.377983226, "fact": "create", "write_delay_s": null}
+{"arm": "marks", "case": "git commit", "i": 5, "delay_s": 8.5780297, "fact": "create", "write_delay_s": null}
+{"arm": "marks", "case": "git commit", "i": 6, "delay_s": 5.436400068, "fact": "create", "write_delay_s": null}
+{"arm": "marks", "case": "git commit", "i": 7, "delay_s": 6.107973477, "fact": "create", "write_delay_s": null}
+{"arm": "marks", "case": "git commit", "i": 8, "delay_s": 9.899256147, "fact": "create", "write_delay_s": null}
+{"arm": "marks", "case": "git commit", "i": 9, "delay_s": 6.015169767, "fact": "create", "write_delay_s": null}
+{"arm": "marks", "case": "overwrite, no sync", "i": 0, "delay_s": 3.78153201, "fact": "change", "write_delay_s": 33.78033701}
+{"arm": "marks", "case": "overwrite, no sync", "i": 1, "delay_s": 9.148903757, "fact": "change", "write_delay_s": 34.149581757}
+{"arm": "marks", "case": "overwrite, no sync", "i": 2, "delay_s": 6.131946201, "fact": "change", "write_delay_s": 31.133903201}
+{"arm": "marks", "case": "overwrite + sync", "i": 0, "delay_s": 2.072889441, "fact": "change", "write_delay_s": null}
+{"arm": "marks", "case": "overwrite + sync", "i": 1, "delay_s": 3.464719291, "fact": "change", "write_delay_s": null}
+{"arm": "marks", "case": "overwrite + sync", "i": 2, "delay_s": 1.573346241, "fact": "change", "write_delay_s": null}
+{"arm": "marks", "case": "mmap, no msync", "i": 0, "delay_s": 7.950402595, "fact": "change", "write_delay_s": 32.951707595}
+{"arm": "marks", "case": "mmap + msync", "i": 0, "delay_s": 2.38015384, "fact": "write", "write_delay_s": 2.38015384}

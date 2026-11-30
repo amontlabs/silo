@@ -1,0 +1,960 @@
+r1 marks build       7.496 s load 5.4 cpu 51.2 s
+r1 marks checkout    0.992 s load 5.7 cpu 1.0 s
+r1 marks npmci       5.706 s load 5.7 cpu 14.0 s
+r1 marks docker      3.702 s load 5.1 cpu 5.7 s
+r1 marks smallfiles  0.598 s load 5.1 cpu 1.3 s
+r1 marks build       7.376 s load 5.1 cpu 52.1 s
+r1 marks checkout    0.832 s load 5.3 cpu 0.9 s
+r1 marks npmci       5.427 s load 5.3 cpu 13.3 s
+r1 marks docker      3.503 s load 5.3 cpu 5.6 s
+r1 marks smallfiles  0.635 s load 5.2 cpu 1.3 s
+r1 marks build       7.461 s load 5.2 cpu 52.3 s
+r1 marks checkout    0.809 s load 5.5 cpu 0.9 s
+r1 marks npmci       5.472 s load 5.5 cpu 13.3 s
+r1 marks docker      3.508 s load 5.5 cpu 5.6 s
+r1 marks smallfiles  0.622 s load 5.5 cpu 1.3 s
+r1 tap   build       7.517 s load 4.3 cpu 51.1 s
+r1 tap   checkout    0.999 s load 5.0 cpu 1.0 s
+r1 tap   npmci       5.556 s load 5.0 cpu 13.9 s
+r1 tap   docker      3.722 s load 4.8 cpu 5.8 s
+r1 tap   smallfiles  0.625 s load 4.8 cpu 1.6 s
+r1 tap   build       7.519 s load 4.7 cpu 51.9 s
+r1 tap   checkout    0.830 s load 5.1 cpu 0.9 s
+r1 tap   npmci       5.471 s load 5.1 cpu 13.6 s
+r1 tap   docker      3.476 s load 4.9 cpu 5.3 s
+r1 tap   smallfiles  0.602 s load 5.3 cpu 1.5 s
+r1 tap   build       8.261 s load 5.3 cpu 55.1 s
+r1 tap   checkout    0.838 s load 6.3 cpu 0.9 s
+r1 tap   npmci       6.564 s load 6.3 cpu 16.0 s
+r1 tap   docker      3.926 s load 7.7 cpu 6.1 s
+r1 tap   smallfiles  0.752 s load 7.7 cpu 1.9 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r1 tap   smallfiles  0.752 s load 7.7 cpu 1.9 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r1 tap   smallfiles  0.752 s load 7.7 cpu 1.9 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r1 tap   smallfiles  0.752 s load 7.7 cpu 1.9 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r1 tap   smallfiles  0.752 s load 7.7 cpu 1.9 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r1 tap   smallfiles  0.752 s load 7.7 cpu 1.9 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r1 tap   smallfiles  0.752 s load 7.7 cpu 1.9 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r1 tap   smallfiles  0.752 s load 7.7 cpu 1.9 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r1 tap   smallfiles  0.752 s load 7.7 cpu 1.9 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r1 tap   smallfiles  0.752 s load 7.7 cpu 1.9 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r1 tap   smallfiles  0.752 s load 7.7 cpu 1.9 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r1 tap   smallfiles  0.752 s load 7.7 cpu 1.9 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r1 tap   smallfiles  0.752 s load 7.7 cpu 1.9 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r1 tap   smallfiles  0.752 s load 7.7 cpu 1.9 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r1 tap   smallfiles  0.752 s load 7.7 cpu 1.9 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r1 tap   smallfiles  0.752 s load 7.7 cpu 1.9 s
+r2 tap   build      10.206 s load 12.2 cpu 63.9 s
+r2 tap   checkout    1.079 s load 18.0 cpu 1.1 s
+r2 tap   npmci       7.090 s load 18.0 cpu 16.6 s
+r2 tap   docker      4.284 s load 16.9 cpu 6.7 s
+r2 tap   smallfiles  0.792 s load 16.4 cpu 1.9 s
+r2 tap   build       9.645 s load 16.4 cpu 62.2 s
+r2 tap   checkout    0.889 s load 18.1 cpu 0.9 s
+r2 tap   npmci       6.143 s load 18.1 cpu 15.0 s
+r2 tap   docker      3.688 s load 17.4 cpu 5.7 s
+r2 tap   smallfiles  0.669 s load 17.4 cpu 1.6 s
+r2 tap   build       7.777 s load 17.4 cpu 52.8 s
+r2 tap   checkout    0.876 s load 17.7 cpu 0.9 s
+r2 tap   npmci       5.717 s load 17.7 cpu 14.1 s
+r2 tap   docker      3.606 s load 16.8 cpu 5.5 s
+r2 tap   smallfiles  0.661 s load 15.6 cpu 1.6 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r2 tap   smallfiles  0.661 s load 15.6 cpu 1.6 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r2 tap   smallfiles  0.661 s load 15.6 cpu 1.6 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r2 tap   smallfiles  0.661 s load 15.6 cpu 1.6 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r2 tap   smallfiles  0.661 s load 15.6 cpu 1.6 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r2 tap   smallfiles  0.661 s load 15.6 cpu 1.6 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r2 tap   smallfiles  0.661 s load 15.6 cpu 1.6 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r2 tap   smallfiles  0.661 s load 15.6 cpu 1.6 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r2 tap   smallfiles  0.661 s load 15.6 cpu 1.6 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r2 tap   smallfiles  0.661 s load 15.6 cpu 1.6 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r2 tap   smallfiles  0.661 s load 15.6 cpu 1.6 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r2 tap   smallfiles  0.661 s load 15.6 cpu 1.6 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r2 tap   smallfiles  0.661 s load 15.6 cpu 1.6 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r2 tap   smallfiles  0.661 s load 15.6 cpu 1.6 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r2 tap   smallfiles  0.661 s load 15.6 cpu 1.6 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r2 tap   smallfiles  0.661 s load 15.6 cpu 1.6 s
+r2 marks build       7.813 s load 13.0 cpu 52.3 s
+r2 marks checkout    1.147 s load 12.7 cpu 1.1 s
+r2 marks npmci       8.044 s load 13.1 cpu 16.3 s
+r2 marks docker      3.720 s load 13.2 cpu 6.1 s
+r2 marks smallfiles  0.599 s load 12.6 cpu 1.3 s
+r2 marks build       7.563 s load 12.6 cpu 53.1 s
+r2 marks checkout    0.874 s load 12.0 cpu 0.9 s
+r2 marks npmci       5.680 s load 12.0 cpu 13.9 s
+r2 marks docker      3.581 s load 11.7 cpu 5.8 s
+r2 marks smallfiles  0.612 s load 10.8 cpu 1.3 s
+r2 marks build       7.670 s load 10.8 cpu 53.2 s
+r2 marks checkout    0.864 s load 10.6 cpu 0.9 s
+r2 marks npmci       5.675 s load 10.6 cpu 13.8 s
+r2 marks docker      3.599 s load 10.3 cpu 5.7 s
+r2 marks smallfiles  0.638 s load 10.3 cpu 1.3 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r2 marks smallfiles  0.638 s load 10.3 cpu 1.3 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r2 marks smallfiles  0.638 s load 10.3 cpu 1.3 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r2 marks smallfiles  0.638 s load 10.3 cpu 1.3 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r2 marks smallfiles  0.638 s load 10.3 cpu 1.3 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r2 marks smallfiles  0.638 s load 10.3 cpu 1.3 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r2 marks smallfiles  0.638 s load 10.3 cpu 1.3 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r2 marks smallfiles  0.638 s load 10.3 cpu 1.3 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r2 marks smallfiles  0.638 s load 10.3 cpu 1.3 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r2 marks smallfiles  0.638 s load 10.3 cpu 1.3 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r2 marks smallfiles  0.638 s load 10.3 cpu 1.3 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r2 marks smallfiles  0.638 s load 10.3 cpu 1.3 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r2 marks smallfiles  0.638 s load 10.3 cpu 1.3 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r2 marks smallfiles  0.638 s load 10.3 cpu 1.3 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r2 marks smallfiles  0.638 s load 10.3 cpu 1.3 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r2 marks smallfiles  0.638 s load 10.3 cpu 1.3 s
+r3 marks build       7.755 s load 8.0 cpu 52.6 s
+r3 marks checkout    0.967 s load 8.2 cpu 1.0 s
+r3 marks npmci       5.984 s load 8.2 cpu 14.5 s
+r3 marks docker      3.859 s load 8.4 cpu 6.3 s
+r3 marks smallfiles  0.676 s load 8.7 cpu 1.3 s
+r3 marks build       7.594 s load 8.7 cpu 52.6 s
+r3 marks checkout    0.830 s load 8.1 cpu 0.9 s
+r3 marks npmci       5.739 s load 8.1 cpu 14.0 s
+r3 marks docker      3.580 s load 8.0 cpu 5.4 s
+r3 marks smallfiles  0.665 s load 7.5 cpu 1.6 s
+r3 marks build       7.442 s load 7.5 cpu 52.1 s
+r3 marks checkout    0.799 s load 7.7 cpu 0.8 s
+r3 marks npmci       5.492 s load 7.7 cpu 14.2 s
+r3 marks docker      3.515 s load 7.5 cpu 5.3 s
+r3 marks smallfiles  0.611 s load 7.0 cpu 1.2 s
+r3 tap   build       7.629 s load 5.7 cpu 51.6 s
+r3 tap   checkout    1.056 s load 6.0 cpu 1.1 s
+r3 tap   npmci       5.811 s load 6.0 cpu 14.3 s
+r3 tap   docker      3.768 s load 6.0 cpu 5.8 s
+r3 tap   smallfiles  0.644 s load 6.0 cpu 1.5 s
+r3 tap   build       7.515 s load 5.6 cpu 51.6 s
+r3 tap   checkout    0.877 s load 6.1 cpu 0.9 s
+r3 tap   npmci       5.504 s load 6.1 cpu 13.6 s
+r3 tap   docker      3.573 s load 6.1 cpu 5.4 s
+r3 tap   smallfiles  0.623 s load 6.1 cpu 1.5 s
+r3 tap   build       7.469 s load 6.1 cpu 51.3 s
+r3 tap   checkout    0.803 s load 6.3 cpu 0.8 s
+r3 tap   npmci       5.531 s load 6.3 cpu 13.6 s
+r3 tap   docker      3.499 s load 6.2 cpu 5.4 s
+r3 tap   smallfiles  0.628 s load 6.0 cpu 1.5 s
+r4 marks build       7.679 s load 4.5 cpu 52.4 s
+r4 marks checkout    1.021 s load 5.2 cpu 1.1 s
+r4 marks npmci       5.986 s load 5.7 cpu 14.4 s
+r4 marks docker      3.852 s load 5.4 cpu 6.1 s
+r4 marks smallfiles  0.628 s load 5.6 cpu 1.3 s
+r4 marks build       7.516 s load 5.6 cpu 52.4 s
+r4 marks checkout    0.852 s load 5.7 cpu 0.9 s
+r4 marks npmci       5.535 s load 5.7 cpu 13.4 s
+r4 marks docker      3.614 s load 5.8 cpu 5.4 s
+r4 marks smallfiles  0.598 s load 5.8 cpu 1.3 s
+r4 marks build       7.439 s load 5.8 cpu 51.9 s
+r4 marks checkout    0.807 s load 6.2 cpu 0.9 s
+r4 marks npmci       5.484 s load 5.9 cpu 13.4 s
+r4 marks docker      3.517 s load 5.8 cpu 5.6 s
+r4 marks smallfiles  0.599 s load 5.8 cpu 1.2 s
+r4 tap   build       7.674 s load 4.8 cpu 52.2 s
+r4 tap   checkout    1.018 s load 5.1 cpu 1.0 s
+r4 tap   npmci       5.820 s load 5.1 cpu 14.2 s
+r4 tap   docker      3.757 s load 5.2 cpu 5.9 s
+r4 tap   smallfiles  0.659 s load 4.8 cpu 1.6 s
+r4 tap   build       7.588 s load 4.8 cpu 51.9 s
+r4 tap   checkout    0.894 s load 5.4 cpu 1.0 s
+r4 tap   npmci       5.800 s load 5.4 cpu 14.3 s
+r4 tap   docker      3.562 s load 5.2 cpu 5.5 s
+r4 tap   smallfiles  0.664 s load 5.1 cpu 1.5 s
+r4 tap   build       7.515 s load 5.1 cpu 51.6 s
+r4 tap   checkout    0.791 s load 5.3 cpu 0.8 s
+r4 tap   npmci       5.545 s load 5.3 cpu 13.7 s
+r4 tap   docker      3.567 s load 5.3 cpu 5.4 s
+r4 tap   smallfiles  0.655 s load 5.1 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r4 tap   smallfiles  0.655 s load 5.1 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r4 tap   smallfiles  0.655 s load 5.1 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r4 tap   smallfiles  0.655 s load 5.1 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r4 tap   smallfiles  0.655 s load 5.1 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r4 tap   smallfiles  0.655 s load 5.1 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r4 tap   smallfiles  0.655 s load 5.1 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r4 tap   smallfiles  0.655 s load 5.1 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r4 tap   smallfiles  0.655 s load 5.1 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r4 tap   smallfiles  0.655 s load 5.1 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r4 tap   smallfiles  0.655 s load 5.1 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r4 tap   smallfiles  0.655 s load 5.1 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r4 tap   smallfiles  0.655 s load 5.1 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r4 tap   smallfiles  0.655 s load 5.1 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r4 tap   smallfiles  0.655 s load 5.1 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r4 tap   smallfiles  0.655 s load 5.1 cpu 1.5 s
+r5 tap   build       7.561 s load 4.0 cpu 51.4 s
+r5 tap   checkout    1.010 s load 4.5 cpu 1.0 s
+r5 tap   npmci       5.810 s load 4.7 cpu 14.2 s
+r5 tap   docker      3.715 s load 5.3 cpu 5.8 s
+r5 tap   smallfiles  0.615 s load 5.3 cpu 1.5 s
+r5 tap   build       7.502 s load 5.3 cpu 51.2 s
+r5 tap   checkout    0.836 s load 5.8 cpu 0.9 s
+r5 tap   npmci       5.578 s load 5.8 cpu 13.7 s
+r5 tap   docker      3.540 s load 5.6 cpu 5.4 s
+r5 tap   smallfiles  0.622 s load 5.6 cpu 1.5 s
+r5 tap   build       7.589 s load 5.4 cpu 51.5 s
+r5 tap   checkout    0.857 s load 5.7 cpu 0.9 s
+r5 tap   npmci       5.616 s load 5.7 cpu 13.8 s
+r5 tap   docker      3.460 s load 5.3 cpu 5.3 s
+r5 tap   smallfiles  0.630 s load 5.3 cpu 1.4 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r5 tap   smallfiles  0.630 s load 5.3 cpu 1.4 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r5 tap   smallfiles  0.630 s load 5.3 cpu 1.4 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r5 tap   smallfiles  0.630 s load 5.3 cpu 1.4 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r5 tap   smallfiles  0.630 s load 5.3 cpu 1.4 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r5 tap   smallfiles  0.630 s load 5.3 cpu 1.4 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r5 tap   smallfiles  0.630 s load 5.3 cpu 1.4 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r5 tap   smallfiles  0.630 s load 5.3 cpu 1.4 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r5 tap   smallfiles  0.630 s load 5.3 cpu 1.4 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r5 tap   smallfiles  0.630 s load 5.3 cpu 1.4 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r5 tap   smallfiles  0.630 s load 5.3 cpu 1.4 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r5 tap   smallfiles  0.630 s load 5.3 cpu 1.4 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r5 tap   smallfiles  0.630 s load 5.3 cpu 1.4 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r5 tap   smallfiles  0.630 s load 5.3 cpu 1.4 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r5 tap   smallfiles  0.630 s load 5.3 cpu 1.4 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r5 tap   smallfiles  0.630 s load 5.3 cpu 1.4 s
+r5 marks build       7.427 s load 3.6 cpu 50.4 s
+r5 marks checkout    0.950 s load 4.2 cpu 1.0 s
+r5 marks npmci       5.572 s load 4.0 cpu 14.0 s
+r5 marks docker      3.642 s load 4.1 cpu 5.6 s
+r5 marks smallfiles  0.640 s load 4.1 cpu 1.5 s
+r5 marks build       7.308 s load 4.1 cpu 50.8 s
+r5 marks checkout    0.803 s load 4.4 cpu 0.9 s
+r5 marks npmci       5.442 s load 4.4 cpu 13.3 s
+r5 marks docker      3.488 s load 4.2 cpu 5.5 s
+r5 marks smallfiles  0.651 s load 4.2 cpu 1.2 s
+r5 marks build       7.327 s load 4.2 cpu 51.5 s
+r5 marks checkout    0.833 s load 4.3 cpu 0.9 s
+r5 marks npmci       5.303 s load 4.3 cpu 13.2 s
+r5 marks docker      3.489 s load 4.4 cpu 5.5 s
+r5 marks smallfiles  0.608 s load 4.1 cpu 1.2 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r5 marks smallfiles  0.608 s load 4.1 cpu 1.2 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r5 marks smallfiles  0.608 s load 4.1 cpu 1.2 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r5 marks smallfiles  0.608 s load 4.1 cpu 1.2 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r5 marks smallfiles  0.608 s load 4.1 cpu 1.2 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r5 marks smallfiles  0.608 s load 4.1 cpu 1.2 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r5 marks smallfiles  0.608 s load 4.1 cpu 1.2 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r5 marks smallfiles  0.608 s load 4.1 cpu 1.2 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r5 marks smallfiles  0.608 s load 4.1 cpu 1.2 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r5 marks smallfiles  0.608 s load 4.1 cpu 1.2 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r5 marks smallfiles  0.608 s load 4.1 cpu 1.2 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r5 marks smallfiles  0.608 s load 4.1 cpu 1.2 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r5 marks smallfiles  0.608 s load 4.1 cpu 1.2 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r5 marks smallfiles  0.608 s load 4.1 cpu 1.2 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r5 marks smallfiles  0.608 s load 4.1 cpu 1.2 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r5 marks smallfiles  0.608 s load 4.1 cpu 1.2 s
+r6 marks build       7.351 s load 6.0 cpu 49.9 s
+r6 marks checkout    0.956 s load 6.1 cpu 1.0 s
+r6 marks npmci       5.583 s load 6.1 cpu 13.8 s
+r6 marks docker      3.629 s load 5.8 cpu 5.6 s
+r6 marks smallfiles  0.586 s load 5.4 cpu 1.2 s
+r6 marks build       7.321 s load 5.4 cpu 51.6 s
+r6 marks checkout    0.820 s load 5.7 cpu 0.9 s
+r6 marks npmci       5.429 s load 5.7 cpu 13.4 s
+r6 marks docker      3.554 s load 5.6 cpu 5.5 s
+r6 marks smallfiles  0.620 s load 5.4 cpu 1.2 s
+r6 marks build       7.393 s load 5.4 cpu 51.5 s
+r6 marks checkout    0.766 s load 6.1 cpu 0.8 s
+r6 marks npmci       5.442 s load 6.1 cpu 13.3 s
+r6 marks docker      3.486 s load 5.8 cpu 5.5 s
+r6 marks smallfiles  0.607 s load 5.5 cpu 1.2 s
+r6 tap   build       7.439 s load 4.8 cpu 50.3 s
+r6 tap   checkout    0.986 s load 5.1 cpu 1.0 s
+r6 tap   npmci       5.644 s load 5.1 cpu 13.4 s
+r6 tap   docker      3.686 s load 4.7 cpu 5.6 s
+r6 tap   smallfiles  0.622 s load 4.5 cpu 1.5 s
+r6 tap   build       7.285 s load 4.5 cpu 50.2 s
+r6 tap   checkout    0.821 s load 5.1 cpu 0.9 s
+r6 tap   npmci       5.432 s load 5.1 cpu 13.4 s
+r6 tap   docker      3.492 s load 5.0 cpu 5.3 s
+r6 tap   smallfiles  0.607 s load 5.0 cpu 1.5 s
+r6 tap   build       7.453 s load 5.0 cpu 51.0 s
+r6 tap   checkout    0.864 s load 5.7 cpu 0.9 s
+r6 tap   npmci       5.540 s load 5.7 cpu 13.6 s
+r6 tap   docker      3.574 s load 5.7 cpu 5.4 s
+r6 tap   smallfiles  0.630 s load 5.3 cpu 1.5 s
+r7 marks build       7.367 s load 3.9 cpu 50.4 s
+r7 marks checkout    0.994 s load 4.2 cpu 1.0 s
+r7 marks npmci       5.661 s load 4.2 cpu 14.1 s
+r7 marks docker      3.627 s load 4.2 cpu 5.5 s
+r7 marks smallfiles  0.602 s load 4.2 cpu 1.2 s
+r7 marks build       7.221 s load 3.9 cpu 50.9 s
+r7 marks checkout    0.830 s load 4.3 cpu 0.9 s
+r7 marks npmci       5.363 s load 4.1 cpu 13.3 s
+r7 marks docker      3.464 s load 4.0 cpu 5.2 s
+r7 marks smallfiles  0.658 s load 4.0 cpu 1.6 s
+r7 marks build       7.304 s load 4.0 cpu 51.0 s
+r7 marks checkout    0.788 s load 4.4 cpu 0.8 s
+r7 marks npmci       5.318 s load 4.4 cpu 14.0 s
+r7 marks docker      3.474 s load 4.2 cpu 5.4 s
+r7 marks smallfiles  0.646 s load 4.1 cpu 1.2 s
+r7 tap   build       7.334 s load 3.1 cpu 50.0 s
+r7 tap   checkout    0.978 s load 3.5 cpu 1.0 s
+r7 tap   npmci       5.822 s load 3.3 cpu 14.3 s
+r7 tap   docker      3.782 s load 3.5 cpu 5.9 s
+r7 tap   smallfiles  0.595 s load 3.5 cpu 1.5 s
+r7 tap   build       7.577 s load 3.5 cpu 51.7 s
+r7 tap   checkout    0.808 s load 3.9 cpu 0.9 s
+r7 tap   npmci       5.665 s load 3.7 cpu 14.1 s
+r7 tap   docker      3.601 s load 3.8 cpu 5.5 s
+r7 tap   smallfiles  0.626 s load 3.6 cpu 1.5 s
+r7 tap   build       7.538 s load 3.6 cpu 51.7 s
+r7 tap   checkout    0.867 s load 4.3 cpu 0.9 s
+r7 tap   npmci       5.763 s load 4.3 cpu 14.2 s
+r7 tap   docker      3.602 s load 4.4 cpu 5.5 s
+r7 tap   smallfiles  0.628 s load 4.4 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r7 tap   smallfiles  0.628 s load 4.4 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r7 tap   smallfiles  0.628 s load 4.4 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r7 tap   smallfiles  0.628 s load 4.4 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r7 tap   smallfiles  0.628 s load 4.4 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r7 tap   smallfiles  0.628 s load 4.4 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r7 tap   smallfiles  0.628 s load 4.4 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r7 tap   smallfiles  0.628 s load 4.4 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r7 tap   smallfiles  0.628 s load 4.4 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r7 tap   smallfiles  0.628 s load 4.4 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r7 tap   smallfiles  0.628 s load 4.4 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r7 tap   smallfiles  0.628 s load 4.4 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r7 tap   smallfiles  0.628 s load 4.4 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r7 tap   smallfiles  0.628 s load 4.4 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r7 tap   smallfiles  0.628 s load 4.4 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r7 tap   smallfiles  0.628 s load 4.4 cpu 1.5 s
+r8 tap   build       7.791 s load 5.3 cpu 52.8 s
+r8 tap   checkout    1.035 s load 6.1 cpu 1.1 s
+r8 tap   npmci       6.125 s load 5.9 cpu 14.9 s
+r8 tap   docker      3.825 s load 5.8 cpu 6.0 s
+r8 tap   smallfiles  0.630 s load 5.5 cpu 1.6 s
+r8 tap   build       7.738 s load 5.5 cpu 52.9 s
+r8 tap   checkout    0.850 s load 5.9 cpu 0.9 s
+r8 tap   npmci       5.700 s load 5.9 cpu 14.0 s
+r8 tap   docker      3.576 s load 5.9 cpu 5.5 s
+r8 tap   smallfiles  0.635 s load 5.7 cpu 1.5 s
+r8 tap   build       7.515 s load 5.7 cpu 51.5 s
+r8 tap   checkout    0.850 s load 6.0 cpu 0.9 s
+r8 tap   npmci       5.633 s load 5.6 cpu 13.9 s
+r8 tap   docker      3.615 s load 5.5 cpu 5.5 s
+r8 tap   smallfiles  0.624 s load 5.3 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r8 tap   smallfiles  0.624 s load 5.3 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r8 tap   smallfiles  0.624 s load 5.3 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r8 tap   smallfiles  0.624 s load 5.3 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r8 tap   smallfiles  0.624 s load 5.3 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r8 tap   smallfiles  0.624 s load 5.3 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r8 tap   smallfiles  0.624 s load 5.3 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r8 tap   smallfiles  0.624 s load 5.3 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r8 tap   smallfiles  0.624 s load 5.3 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r8 tap   smallfiles  0.624 s load 5.3 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r8 tap   smallfiles  0.624 s load 5.3 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r8 tap   smallfiles  0.624 s load 5.3 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r8 tap   smallfiles  0.624 s load 5.3 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r8 tap   smallfiles  0.624 s load 5.3 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r8 tap   smallfiles  0.624 s load 5.3 cpu 1.5 s
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+    if k in p1:
+       ^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+r8 tap   smallfiles  0.624 s load 5.3 cpu 1.5 s
+r8 marks build       7.748 s load 5.9 cpu 52.3 s
+r8 marks checkout    0.999 s load 6.1 cpu 1.0 s
+r8 marks npmci       6.057 s load 6.0 cpu 14.7 s
+r8 marks docker      3.786 s load 6.0 cpu 6.1 s
+r8 marks smallfiles  0.630 s load 5.8 cpu 1.3 s
+r8 marks build       7.465 s load 5.8 cpu 52.5 s
+r8 marks checkout    0.861 s load 6.4 cpu 0.9 s
+r8 marks npmci       5.556 s load 6.3 cpu 13.7 s
+r8 marks docker      3.545 s load 6.1 cpu 5.4 s
+r8 marks smallfiles  0.630 s load 6.1 cpu 1.5 s
+r8 marks build       7.524 s load 6.1 cpu 51.7 s
+r8 marks checkout    0.834 s load 6.5 cpu 0.9 s
+r8 marks npmci       5.707 s load 6.5 cpu 14.0 s
+r8 marks docker      3.552 s load 7.1 cpu 5.4 s
+r8 marks smallfiles  0.624 s load 7.1 cpu 1.3 s

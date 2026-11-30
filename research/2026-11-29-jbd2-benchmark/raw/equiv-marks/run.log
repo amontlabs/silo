@@ -1,0 +1,39 @@
+boot to ssh: 6 s
+ck0: reference   232633 paths, shadow   232633, differing lines 0
+build: elapsed 9.539
+checkout: elapsed 1.062
+npmci: elapsed 6.719
+docker: elapsed 4.028
+smallfiles: elapsed 0.688
+ck1: reference   232634 paths, shadow   232634, differing lines 0
+facts 384765 in 104 commits {"change": 120078, "create": 132310, "delete": 132309, "rename": 56, "write": 12}
+folded 232634 paths, reference 232634: 0 missing, 0 extra, 0 fold problems
+ops: f9 787901 1795978665 big 787904
+ck2: reference   232694 paths, shadow   232694, differing lines 0
+facts 76 in 4 commits {"change": 2, "create": 62, "delete": 3, "link": 1, "rename": 6, "unowned": 1, "write": 1}
+folded 232694 paths, reference 232694: 0 missing, 0 extra, 0 fold problems
+PASS rename in place, exact
+PASS rename across directories
+PASS rename over a file
+PASS the file it replaced is deleted
+PASS directory renamed once, not its contents
+PASS swap in one commit: both renames
+PASS hard link
+PASS symlink
+PASS chmod
+PASS same-size overwrite, time put back: a write (or, at mark grain, its create in the same mark)
+PASS ... and no change of size or time
+PASS truncate
+PASS delete
+PASS made and gone within one commit: not seen
+PASS gone and new under one name: delete + create, two identities
+PASS 64 MiB file: created, its content said
+FAIL no unowned blocks, no gap
+raw: free-block 3000000 big-block 1445888
+ck3: reference   232697 paths, shadow   232697, differing lines 0
+facts 9 in 4 commits {"change": 3, "create": 3, "unowned": 1, "write": 2}
+folded 232697 paths, reference 232697: 0 missing, 0 extra, 0 fold problems
+PASS raw write to a free block: unowned, that block
+PASS raw write into a file's block: a write to that file
+PASS ... and no change of the file
+FAIL nothing else unowned

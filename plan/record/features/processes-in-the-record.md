@@ -7,10 +7,12 @@ know which command it is, what started it, and how it ended.
 
 The options:
 
-- Build it (recommended). The commands a computer ran are in the record, each with its parent, the
-  processor and memory it used while it ran, and how it ended. They are told by a part of Silo
-  inside the computer, so they are reports, and an agent with full access can interfere with them. It costs that small part running in every
-  computer, and on macOS the list may only be sampled, which is still to find out.
+- Build it (recommended). The commands a Linux computer ran—plus live file mutations (including
+  `tmpfs` and short-lived files) and socket events—are in the record from Silo's built-in kernel
+  ring (`processes-from-inside-linux`), each with parent, sampled processor and memory use, exit
+  status and exact keys to join outside facts. They remain reports (unverified, never read by
+  rules), and macOS computers get Endpoint Security reports after MVP (`processes-from-inside-macos`,
+  `macos-ships-facts-first`). It costs maintaining the built-in Linux kernel emitter and ring.
 - Leave it out. The record holds files and connections with no command behind them. It costs knowing
   which run did what, stopping a run, and the timeline: nine features need it.
 

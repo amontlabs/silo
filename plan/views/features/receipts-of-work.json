@@ -1,11 +1,12 @@
 {
   "name": "Receipts",
-  "what": "Each run or fork has a receipt made from the outside record, not by the agent: the model calls and tool calls, the files created, changed or deleted between checkpoints, the hosts reached and bytes sent, and anything missing from the record. The agent's own summary is shown beside it as plain text marked as the agent's words. In the Swift Mac app and in `silo`, you can inspect a receipt and copy or export the full receipt together with its relevant record lines and file diffs (with no secret values) to hand to any agent for analysis. Later features add processes, spend, tasks and screen recordings to the same receipt.",
+  "what": "Each run or fork has a receipt made from the outside record, not by the agent: the model calls and tool calls, the files created, changed, renamed or deleted as they reached disk, the hosts reached and bytes sent, and anything missing from the record. Processes and live in-memory file reports from inside (`processes-in-the-record`) and the agent's own summary are shown beside the facts and clearly marked as unverified. In the Swift Mac app and in `silo`, you can inspect a receipt and copy or export the full receipt together with its relevant record lines and file diffs (with no secret values) to hand to any agent for analysis. Later features add spend, tasks and screen recordings to the same receipt.",
   "needs": [
     "silo-command",
     "mac-app",
     "record-of-a-computer",
     "file-changes-in-the-record",
+    "processes-in-the-record",
     "model-calls-in-the-record",
     "checkpoints-taken-on-their-own",
     "restore-to-a-checkpoint",

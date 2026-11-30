@@ -347,7 +347,9 @@ kit written for a Linux host with KVM (K01, K06, K02) or for the Mac (L2, L3), w
 keeps or reopens the choice. Read again on 25 November 2026: libkrun's `main` is still the untagged
 2.0 interface, which has pause and resume, an orderly stop on an arm64 Mac, an external kernel and
 a generic vhost-user device (Linux only); the newest release is 1.19.8, which has no pause. A
-helper for a Linux main would pin a commit of `main`. One patch is proposed on top: a hook in the
-block device before each write, from which Silo keeps a log of the blocks written, for cheap
-checkpoints and exact file facts. It is the first entry for `libkrun-patches` and
+helper for a Linux main would pin a commit of `main`. Two patches are proposed on top: a hook in
+the block device (extended before upstreaming to pass write payloads for registered byte ranges such
+as ext4 journal extents alongside the dirty-block log, for cheap checkpoints and decoupled live
+file facts) and a kernel-only lockless virtio ring for Silo's built-in Linux kernel reports
+(`processes-from-inside-linux`). They are the first entries for `libkrun-patches` and
 `engine-patch-review`.

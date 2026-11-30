@@ -1,0 +1,15 @@
+[package]
+name = "silo-observe"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# A trial, never product: the launcher and the two file observers of the 29 November 2026
+# benchmark. `libkrun-src` is a link to libkrun at 715c1c98 with the patches in ../libkrun.
+[dependencies]
+libkrun = { path = "libkrun-src/src/libkrun", features = ["blk", "net"] }
+crc32c = "0.6"
+libc = "0.2"
+
+[profile.release]
+debug = 1

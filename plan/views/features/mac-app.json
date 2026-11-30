@@ -5,7 +5,8 @@
     "engine-program-and-clients",
     "mvp-api",
     "mac-app-language",
-    "kinds-look-different"
+    "kinds-look-different",
+    "mac-app-design"
   ],
   "keeps": [
     "never-shown-as-a-fact"

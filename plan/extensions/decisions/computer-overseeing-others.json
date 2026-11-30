@@ -1,0 +1,9 @@
+{
+  "asks": "How does a dedicated computer oversee other computers?",
+  "answer": "As an extension. Installing it starts a computer of its own from the recipe in its manifest, lets you choose which other computers it can read or protect, and lets it draw panels and raise alerts in the app. Because it is an extension, it can never grant or destroy anything, and the computers it reads have no channel back to it. An interactive agent running in that computer uses the same manifest tools rather than a separate permission system.",
+  "needs": [
+    "extension-ships-a-computer",
+    "extension-tools",
+    "what-an-extension-never-does"
+  ]
+}
