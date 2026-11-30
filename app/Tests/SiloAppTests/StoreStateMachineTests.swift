@@ -583,9 +583,14 @@ final class Harness {
         try await h.start()
         let store = h.store
         for round in 0..<200 {
-            let stopping = Task { @MainActor in await store.stop() }
-            // The stop has done all it does at once and now waits.
-            try await h.eventually("round \(round): stopping") { h.disconnected }
+            // The stop runs at once up to its first wait; the start comes right then.
+            let stopping: Task<Void, Never>
+            if #available(macOS 26, *) {
+                stopping = Task.immediate { @MainActor in await store.stop() }
+            } else {
+                stopping = Task { @MainActor in await store.stop() }
+                try await h.eventually("round \(round): stopping") { h.disconnected }
+            }
             h.store.start()
             await stopping.value
             try await h.converge("round \(round): running again")
