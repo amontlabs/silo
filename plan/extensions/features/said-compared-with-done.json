@@ -1,6 +1,6 @@
 {
-  "name": "What the agent said, compared with what Silo saw",
-  "what": "An extension that ships with Silo. When an agent ends a turn with no tool call, a model lists what that reply says was done, and a second call compares each claim with the record alone, without reading the agent's words. The extension gives one opinion about the reply: matched, mismatch, or nothing in the record shows it, with the lines it rests on. It asks a model with a key you give it, or a model in its own computer.",
+  "name": "Shipped Audit extension on receipts",
+  "what": "An extension that ships with Silo and adds a promptable Audit lens to any receipt or computer time window. Using read-only tools over Silo's differentiated facts, unverified reports, diffs, network records and model transcript, it ships built-in audits — comparing what the agent claimed against the record (two-reading anti-injection check), checking intent and subagent prompt drift (tool-result-blind), surfacing silent unmentioned edits and sealed-reasoning spikes, and reviewing boundary/persistence risks — and lets you prompt custom audits on any span. Every finding is recorded as an extension opinion citing verified core lines, using a key you give it or a local model in its own computer.",
   "needs": [
     "importing-an-extension",
     "what-wakes-an-extension",
@@ -15,6 +15,6 @@
   ],
   "suggest": {
     "verdict": "take",
-    "why": "polarzero named this comparison as what Silo is for, and what an agent says it did is the one account every agent gives."
+    "why": "Silo's core already captures the unopinionated facts, reports, diffs and model transcript; shipping a promptable multi-aspect Audit extension puts that ground truth to work without putting opinions in the core."
   }
 }

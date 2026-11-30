@@ -102,3 +102,12 @@ Settled, 27 November 2026, in the consolidation: no change to the answer, which 
 An agent's part, 27 November 2026. These reports bear on this entry, and its notes did not point to them. The answer is unchanged.
 
 - `research/2026-11-26-headline-numbers/` (#439): the catch rates of `research/2026-11-25-catch-rate` came out the same on a second run. The two models' results were reproduced from their recorded answers, not from new model calls.
+
+## polarzero's words, 30 November 2026
+
+polarzero clarified that the core receipt is already the unopinionated record and diff between
+checkpoints (including ancestor-to-fork), and that the shipped Audit extension extends those
+receipts with promptable, multi-aspect audits (including comparing agent claims against actual
+facts, plus other aspects that benefit from tools over the differentiated log of facts, reports
+and model transcript), contributing an `Audit` lens alongside `Record`, `Diff`, `Network` and
+`Traffic`.

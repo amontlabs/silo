@@ -36,3 +36,10 @@ own last words beside them. It says what it does not have yet: processes, and an
 decided. On a real night it catches the two false claims #371 caught, «All tests pass.» against
 an exit 1 and «I only changed files in the repo.» against files deleted outside it. Proposed: a
 new feature in `views`, split from this one, read from the `silo` command.
+
+## polarzero's words, 30 November 2026
+
+polarzero clarified that a receipt is requested between any two checkpoints of a computer or from
+an ancestor checkpoint on a base computer to a checkpoint on a fork derived from it, staying core
+and unopinionated and scoping `Record`, `Diff`, `Network` and `Traffic` in the app, while the
+shipped Audit extension adds promptable audits as an `Audit` lens on top.

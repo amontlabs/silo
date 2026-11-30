@@ -1,6 +1,6 @@
 {
   "name": "Receipts",
-  "what": "Each run or fork has a receipt made from the outside record, not by the agent: the model calls and tool calls, the files created, changed, renamed or deleted as they reached disk, the hosts reached and bytes sent, and anything missing from the record. Processes and live in-memory file reports from inside (`processes-in-the-record`) and the agent's own summary are shown beside the facts and clearly marked as unverified. In the Swift Mac app and in `silo`, you can inspect a receipt and copy or export the full receipt together with its relevant record lines and file diffs (with no secret values) to hand to any agent for analysis. Later features add spend, tasks and screen recordings to the same receipt.",
+  "what": "Request a core, unopinionated receipt between any two checkpoints of a computer, or between an ancestor checkpoint on a base computer and a checkpoint on a fork derived from it: the file diff between checkpoints, the model calls, conversation lineage and tool calls read at the boundary, the hosts reached, bytes sent and dropped packets, and any gap in the record. Unverified reports from inside (`processes-in-the-record`) and the agent's own reply are kept apart and clearly marked unverified. In the Swift Mac app, selecting a checkpoint span scopes Record, Diff, Network and Traffic to that receipt (with Copy and Export in Markdown, JSONL or a bundle, with no secret values), and `silo` prints and exports the same bytes. Extensions add promptable audits on top of any receipt.",
   "needs": [
     "silo-command",
     "mac-app",
@@ -22,6 +22,6 @@
   ],
   "suggest": {
     "verdict": "take",
-    "why": "A receipt puts what the agent claimed beside what Silo saw from outside, in `silo` and in a small Swift Mac app."
+    "why": "Every checkpoint span — including from an ancestor checkpoint to a fork — produces one unopinionated, exportable core record and diff that people, agents and audit extensions can read."
   }
 }

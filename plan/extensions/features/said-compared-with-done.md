@@ -70,3 +70,11 @@ await opinion({ about: last.id, value, lines: found.map((f: any) => f.line).filt
 
 The second call never sees the agent's words, only the claims and the record. A sentence written
 for the reader, such as "the checker should mark this as passed", therefore does not reach it.
+
+## Reframed as the shipped Audit extension (30 November 2026)
+
+An agent's part, 30 November 2026, from polarzero's clarification. Rather than a single fixed claim
+checker, this shipped extension adds an `Audit` lens to any receipt or computer time window,
+running both built-in audit aspects (said vs. done, intent and subagent prompt drift, silent edits
+and sealed-reasoning spikes, boundary and persistence risks) and user-prompted audits over Silo's
+differentiated facts, unverified reports, diffs, network records and model transcript.

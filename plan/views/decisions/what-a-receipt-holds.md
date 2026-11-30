@@ -75,3 +75,15 @@ numbered lines (`r1`, `r2`…) lets an opinion cite the lines it rests on, and S
 cited line exists (#400). The page also adds two lines #371's receipt lacked: the handshakes a
 program refused (TLS), and, without the probe, "may still run" from an open or backgrounded tool
 call (#399).
+
+## Grounded in checkpoint spans and real 2026 signals (30 November 2026)
+
+An agent's part, 30 November 2026. Removed "what you asked the agent, word for word" as a required
+single field: a checkpoint span can cover zero user turns, many follow-up turns, compactions or
+subagent prompts written by a parent agent. Instead, the core receipt holds the actual wire
+conversation and subagent lineage (including subagent prompt diffs, system-prompt changes and sealed
+reasoning byte sizes), deterministic outside disk flags (persistence and agent-instruction files
+from `research/2026-11-25-persistence`, check-weakening edits, post-test edits and files changed on
+disk that were never mentioned in the agent's reply), and dropped proxy-bypass packets from
+`cardend` (`network-place`). All judgements and cross-checks against claims stay in the Audit
+extension layer (`agent-summary-checked`, `said-compared-with-done`).

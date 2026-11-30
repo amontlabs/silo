@@ -1,5 +1,6 @@
 {
   "asks": "What kind of Mac app is Silo, and how should it look and feel?",
+  "answer": "A two-level native Swift Mac app (views only, over `libsilo_client`) with a menu-bar companion and floating panels for Secrets and Jump to. Level 1 is Overview: a compact collapsible Needs you strip above a shared branching timeline of all computers, their checkpoints, forks, pre-restore saves and activity. Level 2 is a computer's workspace scoped by an explicit time window: Live by default, Up to #N when a single checkpoint is selected (marked clearly as not live, with one click back to Live), or a receipt span #A → #B between any two checkpoints on the computer or from an ancestor checkpoint on a base computer to a fork. Every time window scopes the same unopinionated core lenses (Record, Diff, Network, Traffic) and offers Copy/Export receipt; installed extensions add their own visually distinct lenses beside them (such as the shipped Audit extension's indigo Audit lens). Facts (solid rail), unverified reports (dotted rail, italic), opinions (indigo diamond rail) and gaps (amber rail) always look unmistakably different.",
   "needs": [
     "mac-app-language",
     "first-screen",

@@ -29,3 +29,10 @@ Recommended: four that each use a different part of the interface.
 Receipts stay a view of the core for now. A receipt is made from the record, and which lines
 matter in it is a position, so it belongs with these. No tool lets an extension write a document
 or add output to the `silo` command yet. To find out.
+
+## Update, 30 November 2026
+
+An agent's part, 30 November 2026. Following polarzero's clarification, core receipts stay purely
+unopinionated checkpoint-span records and diffs (including ancestor-to-fork), while
+`said-compared-with-done` ships as the promptable multi-aspect Audit extension adding an `Audit`
+lens on top of any receipt.

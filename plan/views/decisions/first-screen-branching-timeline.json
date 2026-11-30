@@ -1,0 +1,7 @@
+{
+  "asks": "What is the first screen of the app?",
+  "answer": "The first screen shows a compact strip of what needs you above a shared branching timeline of all computers, their checkpoints, forks, restores and activity. When nothing needs you, the strip collapses and the timeline fills the window. It is not a dashboard. Clicking a computer, a checkpoint or a span between checkpoints opens that computer's workspace scoped to live, up to that checkpoint, or to that span.",
+  "replaces": [
+    "first-screen"
+  ]
+}

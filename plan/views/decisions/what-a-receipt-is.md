@@ -2,25 +2,31 @@
 
 ## The choice
 
-An agent's part, 22 November 2026. claude #1 worked for 1 h 12 in a fork and ends with "Refactored
-the parser, all tests pass". You want to know in a minute whether to trust it.
+An agent's part, updated 30 November 2026. You fork `try-bun` from `main` #40 and let an agent work
+until `try-bun` #46. You want to inspect what actually happened between `main` #40 and `try-bun` #46
+— or between any two checkpoints of one computer — without trusting the agent's own summary.
 
 The options:
 
-- Silo writes it from the record (recommended). The receipt lists what Silo saw and was told: the
-  commands and their exit codes, the files changed, the hosts reached and what was spent. A test run
-  that failed shows as failed, whatever the agent says. It costs the agent's reasons, which the
-  record does not hold. They can be shown beside the receipt, marked as the agent's, which is a
-  question of its own.
-- The agent writes it. Silo shows the agent's own summary, as agent programs already do. It costs
-  the check: an agent with full access can write anything, and a summary is often written to please.
+- Core checkpoint-span account made from the record and diffs, extended by audit extensions
+  (recommended). Silo's core computes the receipt deterministically for any `(from, to)` checkpoint
+  pair on a computer, or from an ancestor checkpoint on a base computer to a checkpoint on a fork in
+  its lineage. It holds facts (diffs, model traffic, hosts, dropped packets, gaps) kept strictly
+  apart from unverified inside reports and the agent's reply, and in the app it scopes `Record`,
+  `Diff`, `Network` and `Traffic` to that span with copy and export. Opinionated audits (such as
+  checking agent claims against the record or auditing subagent prompt drift) live in an extension
+  that adds an `Audit` lens on top of the receipt.
+- A separate run-centric summary written or judged inside core. Forces core to guess where a single
+  "initial request" started across multi-turn or forked histories and mixes extension opinions into
+  core facts.
 
-Recommended: Silo writes it from the record. polarzero called the receipt the main thing Silo gives, and
-it is worth that only if the agent cannot shape it.
+Recommended: core checkpoint-span account, extended by audit extensions. It stays grounded in what
+Silo reliably captures and makes every checkpoint span — including ancestor-to-fork spans — directly
+inspectable, exportable and auditable.
 
-## Notes
+## polarzero's words, 30 November 2026
 
-polarzero called the receipt the core of what Silo gives.
-
-The design record states these sentences with no mark, so they are not in force. The meaning of
-the word `receipt` is worded from them.
+polarzero clarified that a receipt is fundamentally a way to use checkpoints: requesting an
+unopinionated core diff and record between any two checkpoints of a computer, or from an ancestor
+checkpoint of a base computer to a checkpoint of a forked computer. Extensions then extend those
+receipts with promptable audits over the differentiated log of facts, reports and model transcript.

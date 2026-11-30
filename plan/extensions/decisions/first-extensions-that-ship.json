@@ -1,6 +1,6 @@
 {
   "asks": "Which extensions ship with Silo first?",
-  "answer": "Four, beside spend and budgets. Said compared with done gives an opinion on what the agent said it did, from the record alone. Whose instruction a call follows gives an opinion on whether a tool call follows from what you asked. The transaction guard simulates a transaction a computer asks to have signed and holds the request, unless you approved that transaction and it simulates as declared. The rules that hold destructive calls to the APIs agents reach most. Each uses the same manifest as any extension, and none is switched on until you install it.",
+  "answer": "Four, beside spend and budgets. The Audit extension (`said-compared-with-done`) extends receipts with a promptable Audit lens covering multiple aspects — comparing what an agent claimed with what Silo saw, auditing subagent prompt drift, surfacing silent edits and sealed-reasoning spikes, and letting you prompt custom audits over the differentiated core record. `whose-instruction-a-call-follows` gives synchronous opinions while a model reply waits at the boundary. The transaction guard simulates a transaction a computer asks to have signed and holds the request unless approved. The rules of `destructive-calls-held` hold destructive calls to common APIs. Each uses the same manifest as any extension, and none is switched on until you install it.",
   "needs": [
     "what-ships-with-silo",
     "shipped-extensions-use-the-manifest",
