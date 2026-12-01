@@ -1,16 +1,17 @@
 # Computers
 
-A whole virtual machine where your agents work: main, forks and fresh computers, on macOS or
-Linux.
+Peer macOS and Linux virtual machines where your agents work, created from base images, recipes or
+checkpoints of another computer.
 
 ## For
 
-To give agents a computer of their own, and to keep what they do there away from your device.
+To give agents isolated computers of their own with full access inside, while keeping what they do
+away from your host machine.
 
 ## Why it is so
 
-- **One main, where the agents live** (`main-and-its-agents`, `several-agents-in-main`,
-  `main-repositories`).
+- **All computers are peers** (`computers-are-peers`). You create any computer you want, name it
+  whatever you like, and fork any computer from a checkpoint into another computer.
 - **Nothing of your device goes in** (`nothing-shared-from-your-device`). What a computer can
   reach is the work of `boundary`.
 - **The same thing on both systems** (`macos-and-linux-consistent`, `agents-drive-the-screen`,
@@ -21,5 +22,6 @@ To give agents a computer of their own, and to keep what they do there away from
 
 ## One example
 
-Three agents work in main, in two repositories. A task runs in a fork. The Mac runs low on
-memory: the meter is a fact, so what Silo does is a rule.
+Three agents work in a daily computer across two repositories, and a risky try runs in a fork taken
+from one of its checkpoints. The Mac runs low on memory: the meter is a fact, so what Silo does is
+a rule.
