@@ -1303,7 +1303,7 @@ test "a call after an unknown outcome opens its session on a new connection when
 }
 
 fn closedIdle(e: *const loop.Engine) bool {
-    return @atomicLoad(u64, &e.stats.closed_idle, .acquire) >= 1;
+    return e.stats.load(.closed_idle) >= 1;
 }
 
 test "a call whose session was evicted and whose connection was closed while idle is carried out in a new session" {
