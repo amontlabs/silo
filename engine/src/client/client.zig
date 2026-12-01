@@ -404,13 +404,14 @@ pub const Client = struct {
             },
             .engine, .computers, .network, .secrets, .checkpoints, .links, .ports, .record => false,
         };
+        var sent = false;
         var attempt: u32 = 0;
         while (attempt <= self.opts.retries) : (attempt += 1) {
-            if (writes_files and attempt > 0) return error.OutcomeUnknown;
+            if (writes_files and sent) return error.OutcomeUnknown;
             // A read in a rebuilt engine would answer about rows of another history than the
             // one the caller's state is of: `reconnect` fails with `HistoryChanged` instead.
             if (self.conn.fd < 0) try self.reconnect();
-            if (readOn(self.gpa, &self.conn, self.session_history, c)) |r| return r else |err| switch (err) {
+            if (readOn(self.gpa, &self.conn, self.session_history, c, &sent)) |r| return r else |err| switch (err) {
                 error.EngineUnreachable => {
                     self.conn.close();
                     continue;
@@ -584,8 +585,8 @@ fn exportPart(reply: *const api.ReadReply) ?*const api.Chunk {
 }
 
 /// Sends a read of `history` on `conn` and puts its answer together. The engine refuses a read of
-/// another history than its own.
-fn readOn(gpa: std.mem.Allocator, conn: *Conn, history: api.HistoryId, c: *const api.ReadCall) Error!Answer {
+/// another history than its own. Sets `sent.*` once the whole request frame has been written.
+fn readOn(gpa: std.mem.Allocator, conn: *Conn, history: api.HistoryId, c: *const api.ReadCall, sent: ?*bool) Error!Answer {
     const req: api.Read = .{ .history = history, .call = c.* };
     const body = api.encodeToBuffer(api.Read, &req, conn.buf[api.header_size..]) catch |err| switch (err) {
         // A read fits in a frame: the protocol checks it when compiling.
@@ -594,6 +595,7 @@ fn readOn(gpa: std.mem.Allocator, conn: *Conn, history: api.HistoryId, c: *const
     socket.sendRaw(conn.fd, conn.buf, .read, 0, 0, body.len) catch |err| switch (err) {
         error.SendFailed => return error.EngineUnreachable,
     };
+    if (sent) |flag| flag.* = true;
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
     var expected: u16 = 0;
@@ -743,7 +745,7 @@ pub const Follower = struct {
     /// connection, so the next `poll` starts again; what the follower shows stays as it was.
     fn resync(self: *Follower) Error!void {
         errdefer self.conn.close();
-        const snap = switch (try snapshotOn(self.gpa, try readOn(self.gpa, &self.conn, self.conn.history, &.{ .engine = .snapshot }))) {
+        const snap = switch (try snapshotOn(self.gpa, try readOn(self.gpa, &self.conn, self.conn.history, &.{ .engine = .snapshot }, null))) {
             .ok => |p| p,
             .refused => return error.ProtocolViolation,
         };
@@ -1242,10 +1244,12 @@ const RebuiltEngine = struct {
             self.conn_fd = fd;
             self.mutex.unlock();
             self.serveConn(fd);
+            // Close under the lock before clearing `conn_fd`: `dropLocked` cannot `shutdown` a
+            // reused descriptor, and `waitClosed` returns only once the peer sees the close.
             self.mutex.lock();
+            sys.close(fd);
             self.conn_fd = -1;
             self.mutex.unlock();
-            sys.close(fd);
         }
     }
 
