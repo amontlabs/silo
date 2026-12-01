@@ -303,14 +303,6 @@ struct TimelineScene: Equatable, Sendable {
             .filter { !onlyFlagged || flags.reason($0.id) != nil }
         let shown = Set(rows.map(\.id))
 
-        // Which computers each checkpoint was read on, once, for every fork's parent.
-        var owners: [UInt64: [UInt64]] = [:]
-        for id in shown.sorted() {
-            for cp in Set((store.checkpointsByComputer[id]?.value ?? []).map(\.id)) {
-                owners[cp, default: []].append(id)
-            }
-        }
-
         struct Item {
             let row: ComputerRow
             let parentLane: UInt64?
@@ -321,7 +313,8 @@ struct TimelineScene: Equatable, Sendable {
         var items: [Item] = []
         for row in rows {
             let state = store.checkpointsByComputer[row.id]
-            let parentLane = row.parentCheckpoint.flatMap { owners[$0]?.first { $0 != row.id } }
+            // A fork is drawn from the lane of the computer it was forked from, when that is shown.
+            let parentLane = row.parentComputer.flatMap { shown.contains($0) && $0 != row.id ? $0 : nil }
             var seen = Set<UInt64>()
             let list = (state?.value ?? [])
                 .filter { seen.insert($0.id).inserted }

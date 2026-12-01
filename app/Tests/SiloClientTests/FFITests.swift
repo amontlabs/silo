@@ -74,6 +74,7 @@ import Testing
         ("silo_receipts_get", { _ = try $0.receiptsGet(receipt: 1) }),
         ("silo_receipts_get_between", { _ = try $0.receiptsGetBetween(computer: 1, from: 1, to: 2) }),
         ("silo_receipts_export", { _ = try $0.receiptsExport(receipt: 1, format: .markdown, includeRecord: true, includeDiffs: true, destPath: nil) }),
+        ("silo_receipts_export_between", { _ = try $0.receiptsExportBetween(computer: 1, from: 1, to: 2, format: .jsonl, includeRecord: true, includeDiffs: false, destPath: nil) }),
     ]
 
     @Suite struct Library {
@@ -131,7 +132,7 @@ import Testing
                     #expect(FFI.code { try call(client) } == .handleClosed, "\(name) on closed \(raw)")
                 }
             }
-            #expect(FFI.everyCall.count == 40)
+            #expect(FFI.everyCall.count == 41)
             FFI.stopClean()
         }
 

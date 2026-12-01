@@ -13,10 +13,13 @@ import Testing
         list.enumerated().map { i, e in Wire.record(UInt64(i + 1), ends: true, e.0, e.1) }
     }
 
-    static func added(_ c: UInt64, _ name: String, parent: UInt64? = nil, state: String = "setting_up") -> (SiloEventKind, [String: Any]) {
+    /// A computer set up, or forked from computer `from` at checkpoint `parent`.
+    static func added(
+        _ c: UInt64, _ name: String, parent: UInt64? = nil, from: UInt64 = 1, state: String = "setting_up"
+    ) -> (SiloEventKind, [String: Any]) {
         (.computerAdded, [
-            "computer": c, "name": name, "role": parent == nil ? "main" : "fork", "state": state,
-            "network_mode": "open", "parent_checkpoint": Wire.null(parent), "op": NSNull(),
+            "computer": c, "name": name, "state": state, "network_mode": "open",
+            "parent_computer": parent == nil ? NSNull() : from, "parent_checkpoint": Wire.null(parent), "op": NSNull(),
         ])
     }
 
@@ -110,12 +113,12 @@ import Testing
         // Computer 2's clock is behind: its later events carry earlier times.
         let lines = [
             line(1, computer: 1, timeNs: base + 10, "computer_added", [
-                "computer_id": 1, "name": "a", "role": "main", "state": "stopped", "network_mode": "open",
-                "parent_checkpoint": NSNull(), "op": NSNull(),
+                "computer_id": 1, "name": "a", "state": "stopped", "network_mode": "open",
+                "parent_computer": NSNull(), "parent_checkpoint": NSNull(), "op": NSNull(),
             ]),
             line(2, computer: 2, timeNs: base + 1, "computer_added", [
-                "computer_id": 2, "name": "b", "role": "main", "state": "stopped", "network_mode": "open",
-                "parent_checkpoint": NSNull(), "op": NSNull(),
+                "computer_id": 2, "name": "b", "state": "stopped", "network_mode": "open",
+                "parent_computer": NSNull(), "parent_checkpoint": NSNull(), "op": NSNull(),
             ]),
             line(3, computer: 1, timeNs: base + 20, "network_mode", ["computer_id": 1, "mode": "closed"]),
             line(4, computer: 2, timeNs: base + 2, "network_mode", ["computer_id": 2, "mode": "limited"]),
@@ -176,7 +179,7 @@ import Testing
             (SiloEventKind.networkMode, ["computer": 1, "mode": "closed"] as [String: Any]),
         ]
         var p = FakeState(history: Self.h, seq: 4)
-        p.computers = [.init(id: 1, name: "dev-box", role: .main, state: .stopped, networkMode: .closed, lastCheckpoint: 2)]
+        p.computers = [.init(id: 1, name: "dev-box", state: .stopped, networkMode: .closed, lastCheckpoint: 2)]
         let settled = Self.build(list, projection: p)
         #expect(settled[1].revert?.call == .restoreCheckpoint(computer: 1, checkpoint: 1))
         #expect(settled[2].revert == nil, "the computer is at #2 already")
@@ -199,7 +202,7 @@ import Testing
             seq: 1, history: old, eventSeq: 9, computer: 1, timeNs: 1_764_000_000_000_000_000,
             kind: "host_allowed", fields: ["computer_id": 1, "host": "a.example"])
         var p = FakeState(history: Self.h, seq: 1)
-        p.computers = [.init(id: 1, name: "dev-box", role: .main, state: .stopped, networkMode: .open, hosts: ["a.example"])]
+        p.computers = [.init(id: 1, name: "dev-box", state: .stopped, networkMode: .open, hosts: ["a.example"])]
         let entries = HistoryBuilder.build(
             recordItems: HistoryBuilder.recordItems([line]), liveEvents: [], projection: Wire.projection(p), names: [:])
         #expect(entries.count == 1 && entries[0].revert == nil)

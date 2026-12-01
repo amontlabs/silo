@@ -35,6 +35,12 @@ func onSmallStack<T: Sendable>(_ body: @escaping @Sendable () -> T) -> T? {
         #"{"v":1,"seq":1,"prev":"\#(zeros)","time":"2026-11-28T10:00:00.000000000Z","computer":"c2","source":\#(source),"is":"\#(isText)","kind":"\#(kind)"\#(fields)}"#
     }
 
+    /// Records keep their own version, 1, whatever the protocol's (`old-records-stay-readable`).
+    @Test func recordsKeepTheirOwnVersion() {
+        #expect(RecordLine.formatVersion == 1)
+        #expect(SiloJSON.version == 2)
+    }
+
     @Test func theFrozenFirstVersionStillReads() throws {
         let lines = try RecordLine.decodeLines(Data(Self.frozenV1.utf8))
         #expect(lines.map(\.seq) == [1, 2, 3, 4])
@@ -42,7 +48,8 @@ func onSmallStack<T: Sendable>(_ body: @escaping @Sendable () -> T) -> T? {
         #expect(lines[0].kind == .event(.computerAdded))
         #expect(lines[0].fields == ["name": .string("main"), "role": .string("main")])
         #expect(lines[1].source == .outside("boundary") && lines[1].kind == .other("network"))
-        #expect(lines[2].is == .report && lines[2].kind == .agentSummary)
+        // The agent's summary of itself: a kind this build no longer names, still a report.
+        #expect(lines[2].is == .report && lines[2].kind == .other("agent_summary"))
         #expect(lines[3].source == .engineEvent(seq: 9, history: nil) && lines[3].label == "one")
         #expect(lines[3].timeNs == 1_764_288_003_000_000_000)
         // Its lines do not carry their events' fields: reading the event fails, the line does not.
@@ -167,12 +174,12 @@ func onSmallStack<T: Sendable>(_ body: @escaping @Sendable () -> T) -> T? {
             }
         }
         do {
-            _ = try SiloJSON.decode(SecretAcceptedDetails.self, from: Data(#"{"v":1,"\#(secretish)":{"x":[1,"#.utf8))
+            _ = try SiloJSON.decode(SecretAcceptedDetails.self, from: Data(#"{"v":2,"\#(secretish)":{"x":[1,"#.utf8))
         } catch {
             #expect(!"\(error)".contains(secretish))
         }
         do {
-            _ = try ExportOutput.decode(Data(#"{"v":1,"kind":"\#(secretish)","data":"p"}"#.utf8), wroteToPath: true)
+            _ = try ExportOutput.decode(Data(#"{"v":2,"kind":"\#(secretish)","data":"p"}"#.utf8), wroteToPath: true)
         } catch {
             #expect(!"\(error)".contains(secretish))
         }

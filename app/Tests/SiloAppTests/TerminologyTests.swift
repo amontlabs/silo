@@ -91,7 +91,7 @@ import Testing
             return Wire.record(seq, ends: true, kind, data)
         }
         let events = [
-            r(.computerAdded, ["computer": 1, "name": "dev-box", "role": "main", "state": "setting_up", "network_mode": "open", "parent_checkpoint": NSNull(), "op": NSNull()]),
+            r(.computerAdded, ["computer": 1, "name": "dev-box", "state": "setting_up", "network_mode": "open", "parent_computer": NSNull(), "parent_checkpoint": NSNull(), "op": NSNull()]),
             r(.computerState, ["computer": 1, "state": "stopped"]),
             r(.computerState, ["computer": 1, "state": "running"]),
             r(.computerState, ["computer": 1, "state": "paused"]),
@@ -100,7 +100,7 @@ import Testing
             r(.computerState, ["computer": 1, "state": "stopped"]),
             r(.computerCheckpoint, ["computer": 1, "checkpoint": 3, "parent": NSNull()]),
             r(.computerCheckpoint, ["computer": 1, "checkpoint": 2, "parent": 3]),
-            r(.computerAdded, ["computer": 2, "name": "try-bun", "role": "fork", "state": "setting_up", "network_mode": "open", "parent_checkpoint": 3, "op": NSNull()]),
+            r(.computerAdded, ["computer": 2, "name": "try-bun", "state": "setting_up", "network_mode": "open", "parent_computer": 1, "parent_checkpoint": 3, "op": NSNull()]),
             r(.networkMode, ["computer": 1, "mode": "closed"]),
             r(.hostAllowed, ["computer": 1, "host": "api.github.com"]),
             r(.hostRevoked, ["computer": 1, "host": "api.github.com"]),

@@ -156,7 +156,7 @@ private enum RecordPill: String, Hashable, Identifiable, CaseIterable, Sendable 
             default:
                 return .control
             }
-        case .control, .gap, .report, .agentSummary, .other:
+        case .control, .gap, .report, .other:
             return .control
         }
     }
@@ -176,8 +176,8 @@ enum WorkspaceRecordText {
         case .hostReached: "Host"
         case .control: "Control"
         case .gap: "Gap"
-        case .report, .agentSummary: "Report"
-        case .other(let name): name
+        case .report: "Report"
+        case .other(let name): line.kind == EpistemicClassifier.agentSummaryOfOldRecords ? "Report" : name
         }
     }
 
@@ -185,8 +185,8 @@ enum WorkspaceRecordText {
         var parts: [String] = []
         switch line.kind {
         case .event(let e): parts.append(e.rawValue.replacingOccurrences(of: "_", with: " "))
-        case .agentSummary: parts.append("agent summary")
-        case .other(let name): parts.append(name)
+        case .other(let name):
+            parts.append(line.kind == EpistemicClassifier.agentSummaryOfOldRecords ? "agent summary" : name)
         default: break
         }
         let keys = line.fields.keys.filter { $0 != "computer_id" }.sorted { a, b in
@@ -377,7 +377,7 @@ private struct RecorderModel: Sendable {
 
     func row(seq: UInt64) -> PresentedRecordLine? {
         let i = RecorderModel.lowerBound(rows, seq)
-        return i < rows.count && rows[i].id == seq ? rows[i] : nil
+        return i < rows.count && rows[i].line.seq == seq ? rows[i] : nil
     }
 
     /// The first index whose `seq` is at least `seq`.
@@ -386,7 +386,7 @@ private struct RecorderModel: Sendable {
         var high = rows.count
         while low < high {
             let mid = (low + high) / 2
-            if rows[mid].id < seq { low = mid + 1 } else { high = mid }
+            if rows[mid].line.seq < seq { low = mid + 1 } else { high = mid }
         }
         return low
     }
@@ -769,13 +769,13 @@ private struct RecorderTable: NSViewRepresentable {
             let top = scroll.contentView.bounds.minY
             let row = table.row(at: NSPoint(x: 0, y: top))
             guard rows.indices.contains(row) else { return nil }
-            return (rows[row].id, top - table.rect(ofRow: row).minY)
+            return (rows[row].line.seq, top - table.rect(ofRow: row).minY)
         }
 
         private func restore(_ anchor: (seq: UInt64, offset: CGFloat)) {
             guard let table, let scroll, !rows.isEmpty else { return }
             let index = min(RecorderModel.lowerBound(rows, anchor.seq), rows.count - 1)
-            let offset = rows[index].id == anchor.seq ? anchor.offset : 0
+            let offset = rows[index].line.seq == anchor.seq ? anchor.offset : 0
             let clip = scroll.contentView
             let maxY = max(0, table.frame.height - clip.bounds.height)
             clip.scroll(to: NSPoint(x: clip.bounds.minX, y: min(max(0, table.rect(ofRow: index).minY + offset), maxY)))
@@ -805,7 +805,7 @@ private struct RecorderTable: NSViewRepresentable {
 
         private var selectedSeq: UInt64? {
             guard let table, rows.indices.contains(table.selectedRow) else { return nil }
-            return rows[table.selectedRow].id
+            return rows[table.selectedRow].line.seq
         }
 
         private func syncSelection(_ wanted: UInt64?) {
@@ -815,7 +815,7 @@ private struct RecorderTable: NSViewRepresentable {
                 return
             }
             let index = RecorderModel.lowerBound(rows, wanted)
-            if index < rows.count, rows[index].id == wanted {
+            if index < rows.count, rows[index].line.seq == wanted {
                 table.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
             } else {
                 table.deselectAll(nil)

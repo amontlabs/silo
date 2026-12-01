@@ -169,7 +169,7 @@ extension FFI {
             try FFI.startFresh()
             let client = LiveSiloClient(handle: .wrapping(raw: .max))
             let history = HistoryId(hi: 1, lo: 2)
-            let one = Data(#"{"v":1,"events":[{"seq":5,"ends_input":true,"event":{"kind":"port_closed","data":{"port":1}}}]}"#.utf8)
+            let one = Data(#"{"v":2,"events":[{"seq":5,"ends_input":true,"event":{"kind":"port_closed","data":{"port":1}}}]}"#.utf8)
             let read = try client.interpretFollow(kind: 1, history: history, seq: 5, announced: 1, eventsJSON: one)
             #expect(read.kind == .events && read.events.count == 1)
             #expect(try client.interpretFollow(kind: 0, history: history, seq: 5, announced: 0, eventsJSON: Data()).kind == .none)
@@ -179,7 +179,7 @@ extension FFI {
                 (1, 2, one),
                 (1, 0, one),
                 (1, 1, Data("{".utf8)),
-                (1, 1, Data(#"{"v":2,"events":[]}"#.utf8)),
+                (1, 1, Data(#"{"v":1,"events":[]}"#.utf8)),
                 (7, 0, Data()),
             ]
             let calls = Counter()
@@ -379,28 +379,51 @@ extension FFI {
     }
 }
 
-@Suite struct LargeStackTests {
-    @Test func aCallFromASmallStackRunsOnALargeOne() {
-        let ran = onSmallStack { () -> Bool in
-            #expect(!LargeStack.onLargeStack)
-            return (try? LargeStack.run { LargeStack.onLargeStack }) ?? false
-        }
-        #expect(ran == true)
-    }
-
-    @Test func aCallOnALargeStackRunsInPlace() throws {
-        let inner = try LargeStack.run { () -> Bool in
-            let me = pthread_self()
-            return (try? LargeStack.run { pthread_equal(pthread_self(), me) != 0 }) ?? false
-        }
-        #expect(inner)
-    }
-
-    @Test func runAsyncHandsBackTheResultOrTheFailure() async throws {
-        let onLarge = try await LargeStack.runAsync { () throws(SiloError) -> Bool in LargeStack.onLargeStack }
-        #expect(onLarge)
-        await #expect(throws: SiloError.failed(.portBusy, message: "x")) {
-            try await LargeStack.runAsync { () throws(SiloError) -> Int in throw .failed(.portBusy, message: "x") }
+extension FFI {
+    /// The library fits in the 512 KiB stack of a secondary thread, the stack of Dispatch's queues
+    /// and Swift's tasks: every call runs on the caller's thread, with no thread of its own.
+    @Suite(.enabled(if: FileManager.default.isExecutableFile(atPath: engineProgram), "build the engine with Scripts/build-engine-lib.sh"))
+    struct SmallStackTests {
+        @Test func everyCallRunsInPlaceOnA512KiBThread() throws {
+            try FFI.startFresh()
+            let engine = try EngineUnderTest()
+            defer { engine.stop() }
+            let client = try engine.connect()
+            let failures = onSmallStack { () -> [String] in
+                // 512 KiB and its guard page: far below the 16 MiB thread of its own each call used
+            // to run on.
+            #expect(pthread_get_stacksize_np(pthread_self()) < 1 << 20)
+                var failures: [String] = []
+                do {
+                    _ = try client.engineStatus()
+                    _ = try client.snapshot()
+                    _ = try client.follow(timeoutMs: 0)
+                    let setup = try client.computersSetup(name: "small", networkMode: .open)
+                    _ = try client.computersList()
+                    if let computer = setup.computer {
+                        _ = try client.recordQuery(RecordQuery(computer: computer))
+                        _ = try client.recordHead(computer: computer)
+                        _ = try client.recordVerify(computer: computer)
+                    }
+                    _ = try client.recordQuery(RecordQuery(computer: nil))
+                    _ = try client.recordVerify(computer: nil)
+                } catch {
+                    failures.append("\(error)")
+                }
+                // Every call reaches the library from this thread and comes back with an answer or
+                // a named refusal.
+                for (name, call) in FFI.everyCall {
+                    do {
+                        try call(client)
+                    } catch {
+                        if (error as? SiloError)?.code?.isEngineCode != true { failures.append("\(name): \(error)") }
+                    }
+                }
+                return failures
+            }
+            #expect(failures == [])
+            client.close()
+            FFI.stopClean()
         }
     }
 }

@@ -17,10 +17,10 @@ struct FakeState: Hashable, Sendable {
     struct Computer: Hashable, Sendable {
         var id: UInt64
         var name: String
-        var role: ComputerRole
         var state: ComputerState
         var networkMode: NetworkMode
         var lastCheckpoint: UInt64? = nil
+        var parentComputer: UInt64? = nil
         var parentCheckpoint: UInt64? = nil
         var op: UInt64? = nil
         var hosts: [String] = []
@@ -110,6 +110,8 @@ final class FakeEngine: @unchecked Sendable {
     var inputsPerFollow = Int.max
     /// The last event of this history the store showed, as `Harness` tells it.
     private var shownSeq: UInt64 = 0
+    /// Reads of the engine's own record fail.
+    var failEngineRecord = false
     /// Operations end as soon as they start.
     var autoFinish = false
     /// The outcome operations end with when `autoFinish` is on.
@@ -490,10 +492,10 @@ final class FakeEngine: @unchecked Sendable {
     func setup(name: String, mode: NetworkMode) throws(SiloError) -> SiloAcceptedResult {
         guard !name.isEmpty else { throw .failed(.invalidInput, message: "") }
         let c = id()
-        state.computers.append(.init(id: c, name: name, role: .main, state: .settingUp, networkMode: mode))
+        state.computers.append(.init(id: c, name: name, state: .settingUp, networkMode: mode))
         let added: (SiloEventKind, [String: Any]) = (.computerAdded, [
-            "computer": c, "name": name, "role": "main", "state": "setting_up", "network_mode": mode.rawValue,
-            "parent_checkpoint": NSNull(), "op": NSNull(),
+            "computer": c, "name": name, "state": "setting_up", "network_mode": mode.rawValue,
+            "parent_computer": NSNull(), "parent_checkpoint": NSNull(), "op": NSNull(),
         ])
         let op = start(.setup, computer: c, holds: true, first: [added]) { e, outcome in
             if case .failed = outcome {
@@ -672,10 +674,10 @@ final class FakeEngine: @unchecked Sendable {
         guard checkpoints[c]?.contains(where: { $0.id == cp }) ?? false else { throw .failed(.unknownCheckpoint, message: "") }
         let f = id()
         state.computers.append(.init(
-            id: f, name: name, role: .fork, state: .settingUp, networkMode: source.networkMode, parentCheckpoint: cp))
+            id: f, name: name, state: .settingUp, networkMode: source.networkMode, parentComputer: c, parentCheckpoint: cp))
         let added: (SiloEventKind, [String: Any]) = (.computerAdded, [
-            "computer": f, "name": name, "role": "fork", "state": "setting_up", "network_mode": source.networkMode.rawValue,
-            "parent_checkpoint": cp, "op": NSNull(),
+            "computer": f, "name": name, "state": "setting_up", "network_mode": source.networkMode.rawValue,
+            "parent_computer": c, "parent_checkpoint": cp, "op": NSNull(),
         ])
         let op = start(.fork, computer: f, holds: true, first: [added]) { e, outcome in
             if case .failed = outcome { return e.dropRows(f) }
@@ -778,7 +780,7 @@ final class FakeEngine: @unchecked Sendable {
 
     func engineStatusRow() -> EngineStatus {
         Wire.decode(EngineStatus.self, [
-            "v": 1, "version": 1, "history": state.history, "event_seq": state.seq, "recorder_acked_seq": state.seq,
+            "v": 2, "version": 2, "history": state.history, "event_seq": state.seq, "recorder_acked_seq": state.seq,
             "recorder_state": "running", "computers_count": state.computers.count,
         ] as [String: Any])
     }
@@ -797,12 +799,12 @@ final class FakeEngine: @unchecked Sendable {
         Wire.decode(RecordHead.self, ["seq": state.seq, "hash": state.history + state.history, "time_ns": clock] as [String: Any])
     }
 
-    /// The record of computer `c`: one line for each event of this history that names it.
-    func recordLines(_ c: UInt64) -> [RecordLine] {
+    /// The record of computer `c`: one line for each event of this history that names it. The
+    /// engine's own record, for a nil `c`, holds every event.
+    func recordLines(_ c: UInt64?) -> [RecordLine] {
         eventData.keys.sorted().compactMap { seq -> RecordLine? in
             guard let (kind, data) = eventData[seq] else { return nil }
-            let named = (data["computer"] as? UInt64) == c
-            guard named else { return nil }
+            if let c, (data["computer"] as? UInt64) != c { return nil }
             var fields: [String: Any] = [:]
             for (k, v) in data {
                 switch k {
@@ -938,12 +940,13 @@ final class FakeClient: SiloClientProtocol, @unchecked Sendable {
     }
 
     func recordQuery(_ query: RecordQuery) throws(SiloError) -> [RecordLine] {
-        try engine.read(self) { e in
-            e.recordLines(query.computer).filter { line in query.sinceNs.map { line.timeNs >= $0 } ?? true }
+        try engine.read(self) { e throws(SiloError) in
+            if query.computer == nil, e.failEngineRecord { throw .failed(.logDamaged, message: "log_damaged") }
+            return e.recordLines(query.computer).filter { line in query.sinceNs.map { line.timeNs >= $0 } ?? true }
         }
     }
-    func recordHead(computer: UInt64) throws(SiloError) -> RecordHead { try engine.read(self, slow: true) { $0.recordHeadRow() } }
-    func recordVerify(computer: UInt64) throws(SiloError) -> RecordVerify {
+    func recordHead(computer: UInt64?) throws(SiloError) -> RecordHead { try engine.read(self, slow: true) { $0.recordHeadRow() } }
+    func recordVerify(computer: UInt64?) throws(SiloError) -> RecordVerify {
         try engine.read(self) { _ in Wire.decode(RecordVerify.self, ["ok": true, "checked_lines": 1, "first_bad_seq": NSNull()] as [String: Any]) }
     }
 
@@ -961,7 +964,6 @@ final class FakeClient: SiloClientProtocol, @unchecked Sendable {
                     ["kind": "file_change", "text": "wrote src/app.ts"],
                     ["kind": "gap", "text": "no line from 10:01 to 10:02"],
                 ],
-                "unverified_summary": "I fixed the login bug.",
             ] as [String: Any])
         }
     }
@@ -972,6 +974,14 @@ final class FakeClient: SiloClientProtocol, @unchecked Sendable {
         receipt: UInt64, format: ExportFormat, includeRecord: Bool, includeDiffs: Bool, destPath: String?
     ) throws(SiloError) -> ExportOutput {
         try engine.read(self, slow: true) { _ in destPath.map { ExportOutput.written(path: $0) } ?? .inlineText("# Receipt \(receipt)\n") }
+    }
+    func receiptsExportBetween(
+        computer: UInt64, from: UInt64, to: UInt64, format: ExportFormat, includeRecord: Bool, includeDiffs: Bool,
+        destPath: String?
+    ) throws(SiloError) -> ExportOutput {
+        try engine.read(self, slow: true) { _ in
+            destPath.map { ExportOutput.written(path: $0) } ?? .inlineText("# Receipt #\(from) to #\(to) of computer \(computer)\n")
+        }
     }
 
     func close() {

@@ -76,8 +76,9 @@ public enum JSONValue: Hashable, Sendable, Codable {
 
 /// The JSON forms of `libsilo_client`'s answers: snake_case keys, `"v"` first.
 enum SiloJSON {
-    /// Every answer of this build's form carries `"v": 1`.
-    static let version = 1
+    /// Every answer of this build's form carries `"v": 2`, the protocol's version. Record lines
+    /// carry the record's own version instead (`RecordLine.formatVersion`).
+    static let version = 2
 
     static func decoder() -> JSONDecoder {
         let d = JSONDecoder()
@@ -145,7 +146,7 @@ enum SiloJSON {
         }
     }
 
-    /// `{"v":1,"rows":[...]}`.
+    /// `{"v":2,"rows":[...]}`.
     static func rows<Row: Decodable>(_ type: Row.Type, from data: Data) throws(SiloError) -> [Row] {
         try decode(Rows<Row>.self, from: data).rows
     }

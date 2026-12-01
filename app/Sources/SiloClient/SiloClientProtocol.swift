@@ -59,17 +59,26 @@ public protocol SiloClientProtocol: Sendable {
     func portsClose(port: UInt64) throws(SiloError) -> SiloAcceptedResult
 
     // record
+    // A nil computer reads the engine's own record, which holds every event.
     func recordQuery(_ query: RecordQuery) throws(SiloError) -> [RecordLine]
-    func recordHead(computer: UInt64) throws(SiloError) -> RecordHead
-    func recordVerify(computer: UInt64) throws(SiloError) -> RecordVerify
+    func recordHead(computer: UInt64?) throws(SiloError) -> RecordHead
+    func recordVerify(computer: UInt64?) throws(SiloError) -> RecordVerify
 
     // receipts
     func receiptsList(computer: UInt64, sinceNs: Int64?, untilNs: Int64?) throws(SiloError) -> [ReceiptSummary]
     func receiptsGet(receipt: UInt64) throws(SiloError) -> ReceiptDetail
+    /// The span from checkpoint `from` to checkpoint `to`, taken of `computer`. `from` is taken
+    /// of `computer` before `to`, or of a computer `computer` descends from by forks, at or before
+    /// the checkpoint the fork on the way down was made from.
     func receiptsGetBetween(computer: UInt64, from: UInt64, to: UInt64) throws(SiloError) -> ReceiptDetail
     /// With no `destPath` the export's text comes back; with one, the engine writes it there.
     func receiptsExport(
         receipt: UInt64, format: ExportFormat, includeRecord: Bool, includeDiffs: Bool, destPath: String?
+    ) throws(SiloError) -> ExportOutput
+    /// The span `receiptsGetBetween` reads, exported as `receiptsExport` does.
+    func receiptsExportBetween(
+        computer: UInt64, from: UInt64, to: UInt64, format: ExportFormat, includeRecord: Bool, includeDiffs: Bool,
+        destPath: String?
     ) throws(SiloError) -> ExportOutput
 
     /// Closes the connection. Every later call fails with `handleClosed`.

@@ -577,7 +577,7 @@ private struct SpineReadout: View {
     }
 
     private var parentName: String? {
-        store.parentComputerId(for: computer).flatMap { store.observedComputerNames[$0] }
+        computer.parentComputer.flatMap { store.observedComputerNames[$0] }
     }
 }
 
@@ -660,7 +660,7 @@ private struct SpinePicker: View {
     }
 
     private var baseName: String {
-        let parent = store.parentComputerId(for: computer).flatMap { store.observedComputerNames[$0] }
+        let parent = computer.parentComputer.flatMap { store.observedComputerNames[$0] }
         return parent.map { "Fork from \($0)" } ?? "Fork from the base computer"
     }
 

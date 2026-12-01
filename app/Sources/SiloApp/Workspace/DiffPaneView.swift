@@ -87,7 +87,7 @@ struct DiffPaneView: View {
         }
         let span = WorkspaceScoping.span(store: store, computer: computerId, scope: factScope, receiptShown: !scope.isLive)
         facts.span = span
-        facts.lines = span.lines.filter { $0.kind == .fileChange }.map(PresentedRecordLine.init)
+        facts.lines = span.receiptLines.filter { $0.kind == .fileChange }.map(PresentedRecordLine.init)
         return facts
     }
 

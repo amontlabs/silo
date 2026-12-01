@@ -47,7 +47,8 @@ public enum RecordQueryKind: Hashable, Sendable, CaseIterable {
 
 /// What `recordQuery` asks for.
 public struct RecordQuery: Hashable, Sendable {
-    public var computer: UInt64
+    /// The computer whose record is read, or nil for the engine's own, which holds every event.
+    public var computer: UInt64?
     public var sinceNs: Int64?
     public var untilNs: Int64?
     /// nil is every kind.
@@ -57,7 +58,7 @@ public struct RecordQuery: Hashable, Sendable {
     public var limit: UInt32?
 
     public init(
-        computer: UInt64, sinceNs: Int64? = nil, untilNs: Int64? = nil, kinds: Set<RecordQueryKind>? = nil,
+        computer: UInt64?, sinceNs: Int64? = nil, untilNs: Int64? = nil, kinds: Set<RecordQueryKind>? = nil,
         filter: RecordFilter = .all, limit: UInt32? = nil
     ) {
         self.computer = computer
@@ -84,7 +85,6 @@ public enum RecordLineKind: Hashable, Sendable {
     case control
     case gap
     case report
-    case agentSummary
     case other(String)
 
     /// The kind a line names. Only a line whose source is an engine event names an engine
@@ -103,7 +103,6 @@ public enum RecordLineKind: Hashable, Sendable {
         case "control": self = .control
         case "gap": self = .gap
         case "report": self = .report
-        case "agent_summary": self = .agentSummary
         default: self = .other(rawValue)
         }
     }
@@ -118,7 +117,6 @@ public enum RecordLineKind: Hashable, Sendable {
         case .control: "control"
         case .gap: "gap"
         case .report: "report"
-        case .agentSummary: "agent_summary"
         case .other(let s): s
         }
     }
@@ -150,6 +148,10 @@ public enum RecordSource: Hashable, Sendable {
 
 /// One stored line of the record, as `engine/src/recorder/recorder.zig` writes it.
 public struct RecordLine: Hashable, Sendable {
+    /// The version every stored line is written with. It is the record's own, not the
+    /// protocol's: lines keep it so that old records stay readable (`old-records-stay-readable`).
+    public static let formatVersion = 1
+
     public let v: Int
     public let seq: UInt64
     /// The hash of the line before, 64 hex digits.
@@ -218,7 +220,7 @@ public struct RecordLine: Hashable, Sendable {
         }
         func fail(_ what: String) -> SiloError { .decodingFailed("RecordLine: \(what)") }
         guard let vNumber = object["v"]?.int64Value else { throw fail("no v") }
-        guard vNumber == Int64(SiloJSON.version) else { throw .unsupportedVersion(Int(clamping: vNumber)) }
+        guard vNumber == Int64(formatVersion) else { throw .unsupportedVersion(Int(clamping: vNumber)) }
         guard let seq = object["seq"]?.uint64Value else { throw fail("no seq") }
         guard let prev = object["prev"]?.stringValue, isLowerHex(prev, count: 64) else { throw fail("no prev") }
         guard let timeString = object["time"]?.stringValue, let timeNs = parseRFC3339(timeString) else {

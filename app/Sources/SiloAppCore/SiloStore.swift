@@ -19,8 +19,8 @@ import SiloClient
 ///   or once a new connection is live after its outcome became unknown (`NoStuckCompletedOp`,
 ///   `ActionsEventuallyResolve`).
 ///
-/// Every call of the engine runs on a thread of its own, never on the main actor: actions one at
-/// a time, other reads at most four at a time.
+/// Every call of the engine runs off the main actor, on a worker thread of its own queue: actions
+/// one at a time, other reads at most four at a time.
 @MainActor
 @Observable
 public final class SiloStore {
@@ -46,6 +46,9 @@ public final class SiloStore {
     public private(set) var engineStatus: LoadState<EngineStatus> = .idle
     public private(set) var checkpointsByComputer: [UInt64: LoadState<[CheckpointRow]>] = [:]
     public private(set) var recordsByComputer: [UInt64: LoadState<RecordLog>] = [:]
+    /// The engine's own record, which holds every event: the secrets' too, and those of
+    /// computers dropped before the app started.
+    public private(set) var engineRecord: LoadState<RecordLog> = .idle
     public private(set) var recordVerifyByComputer: [UInt64: LoadState<RecordVerify>] = [:]
     public private(set) var recordHeadByComputer: [UInt64: LoadState<RecordHead>] = [:]
     public private(set) var hostsByComputer: [UInt64: LoadState<HostLists>] = [:]
@@ -93,9 +96,15 @@ public final class SiloStore {
     static let liveEventsCapacity = 2_000
     /// History's items read from each computer's record, decoded off the main actor.
     @ObservationIgnored private var recordItemsByComputer: [UInt64: [HistoryBuilder.Item]] = [:]
-    /// Per computer: the number of the last record read asked for, and of the last one kept.
+    /// History's items read from the engine's own record.
+    @ObservationIgnored private var engineRecordItems: [HistoryBuilder.Item] = []
+    /// Per record (a computer's id, or `engineScope`): the number of the last read asked for,
+    /// and of the last one kept.
     @ObservationIgnored private var recordReadsAsked: [UInt64: UInt64] = [:]
     @ObservationIgnored private var recordReadsKept: [UInt64: UInt64] = [:]
+    /// The key of the engine's own record in `recordReadsAsked` and `recordReadsKept`: the
+    /// engine numbers computers from 1.
+    private static let engineScope: UInt64 = 0
     @ObservationIgnored private var nextActionId: UInt64 = 1
     @ObservationIgnored private var tasks: [UInt64: Task<Void, Never>] = [:]
     @ObservationIgnored private var nextTaskId: UInt64 = 1
@@ -228,6 +237,7 @@ public final class SiloStore {
             autoLoad(.checkpoints(c.id))
             autoLoad(.records(c.id))
         }
+        autoLoad(.engineRecord)
     }
 
     /// Resolves what the state shown now settles.
@@ -296,6 +306,7 @@ public final class SiloStore {
     private func wipeHistory(for history: String) {
         checkpointsByComputer = [:]
         recordsByComputer = [:]
+        engineRecord = .idle
         recordVerifyByComputer = [:]
         recordHeadByComputer = [:]
         hostsByComputer = [:]
@@ -312,6 +323,7 @@ public final class SiloStore {
         liveEventsSkipped = false
         historyLacksEvents = false
         recordItemsByComputer = [:]
+        engineRecordItems = []
         recordReadsKept = [:]
         engineStatus = .idle
         scopeByComputer = [:]
@@ -331,6 +343,7 @@ public final class SiloStore {
         engineStatus = idle(engineStatus)
         checkpointsByComputer = checkpointsByComputer.mapValues(idle)
         recordsByComputer = recordsByComputer.mapValues(idle)
+        engineRecord = idle(engineRecord)
         recordVerifyByComputer = recordVerifyByComputer.mapValues(idle)
         recordHeadByComputer = recordHeadByComputer.mapValues(idle)
         hostsByComputer = hostsByComputer.mapValues(idle)
@@ -558,10 +571,28 @@ public final class SiloStore {
         await tracked { await self.recordsNow(c, full: full) }
     }
 
-    private func recordsNow(_ c: UInt64, full: Bool) async -> Bool {
-        let held = full ? nil : recordsByComputer[c]?.value
-        let number = (recordReadsAsked[c] ?? 0) + 1
-        let query = RecordQuery(computer: c, sinceNs: held?.lastTimeNs)
+    /// Reads the engine's own record as `loadRecords` reads a computer's.
+    @discardableResult
+    public func loadEngineRecord(full: Bool = false) async -> Bool {
+        await tracked { await self.recordsNow(nil, full: full) }
+    }
+
+    /// The state of the record of `computer`, or of the engine's own when nil.
+    private func recordState(_ computer: UInt64?) -> LoadState<RecordLog>? {
+        guard let computer else { return engineRecord }
+        return recordsByComputer[computer]
+    }
+
+    private func updateRecordState(_ computer: UInt64?, _ body: (inout LoadState<RecordLog>) -> Void) {
+        guard let computer else { return body(&engineRecord) }
+        body(&recordsByComputer[computer, default: .idle])
+    }
+
+    private func recordsNow(_ computer: UInt64?, full: Bool) async -> Bool {
+        let key = computer ?? Self.engineScope
+        let held = full ? nil : recordState(computer)?.value
+        let number = (recordReadsAsked[key] ?? 0) + 1
+        let query = RecordQuery(computer: computer, sinceNs: held?.lastTimeNs)
         let kept = await auxRead(
             { client throws(SiloError) -> RecordRead in
                 let lines = try client.recordQuery(query)
@@ -570,21 +601,32 @@ public final class SiloStore {
                 return RecordRead(log: log, items: HistoryBuilder.recordItems(log.lines))
             },
             begin: {
-                recordReadsAsked[c] = number
-                recordsByComputer[c, default: .idle].begin()
+                recordReadsAsked[key] = number
+                updateRecordState(computer) { $0.begin() }
             },
             commit: { result in
-                guard number > (recordReadsKept[c] ?? 0) else { return }
-                recordReadsKept[c] = number
+                guard number > (recordReadsKept[key] ?? 0) else { return }
+                recordReadsKept[key] = number
                 switch result {
                 case .success(let read):
-                    recordsByComputer[c, default: .idle].finish(.success(read.log))
-                    recordItemsByComputer[c] = read.items
+                    updateRecordState(computer) { $0.finish(.success(read.log)) }
+                    if let computer {
+                        recordItemsByComputer[computer] = read.items
+                    } else {
+                        engineRecordItems = read.items
+                    }
                 case .failure(let e):
-                    recordsByComputer[c, default: .idle].finish(.failure(e))
+                    updateRecordState(computer) { $0.finish(.failure(e)) }
                 }
             },
-            abandon: { if recordReadsAsked[c] == number { recordsByComputer[c]?.abandon() } })
+            abandon: {
+                guard recordReadsAsked[key] == number else { return }
+                if let computer {
+                    recordsByComputer[computer]?.abandon()
+                } else {
+                    engineRecord.abandon()
+                }
+            })
         if kept { rebuildHistory() }
         return kept
     }
@@ -682,6 +724,12 @@ public final class SiloStore {
         case refused(ExportFailure)
     }
 
+    /// What an export exports: a receipt named by its id, or the span between two checkpoints.
+    private enum ExportTarget: Sendable {
+        case receipt(UInt64)
+        case between(computer: UInt64, from: UInt64, to: UInt64)
+    }
+
     /// Exports a receipt of the history shown. With `destPath`, the engine writes it there; the
     /// path is checked and its folder's links resolved off the main actor first.
     public func exportReceipt(
@@ -689,12 +737,24 @@ public final class SiloStore {
         destPath: String? = nil
     ) async -> Result<ExportOutput, ExportFailure> {
         await tracked {
-            await self.exportNow(receipt, format, includeRecord, includeDiffs, destPath)
+            await self.exportNow(.receipt(receipt), format, includeRecord, includeDiffs, destPath)
+        }
+    }
+
+    /// Exports the span from checkpoint `from` to checkpoint `to` of `computer`, as
+    /// `exportReceipt` exports one receipt. `from` may be a checkpoint of a computer `computer`
+    /// was forked from.
+    public func exportReceiptBetween(
+        computer: UInt64, from: UInt64, to: UInt64, format: ExportFormat, includeRecord: Bool = true,
+        includeDiffs: Bool = true, destPath: String? = nil
+    ) async -> Result<ExportOutput, ExportFailure> {
+        await tracked {
+            await self.exportNow(.between(computer: computer, from: from, to: to), format, includeRecord, includeDiffs, destPath)
         }
     }
 
     private func exportNow(
-        _ receipt: UInt64, _ format: ExportFormat, _ includeRecord: Bool, _ includeDiffs: Bool, _ destPath: String?
+        _ target: ExportTarget, _ format: ExportFormat, _ includeRecord: Bool, _ includeDiffs: Bool, _ destPath: String?
     ) async -> Result<ExportOutput, ExportFailure> {
         guard isLive, let c = connection, let history = projection?.history else {
             toasts.push(.warning, ExportFailure.notConnected.userMessage)
@@ -710,10 +770,18 @@ public final class SiloStore {
                 case .success(let p): path = p
                 }
             }
-            // The receipt's number is of the history shown; the engine must still have it.
+            // The receipt's numbers are of the history shown; the engine must still have it.
             guard try reader.engineStatus().history == history else { return .refused(.otherHistory) }
-            let out = try reader.receiptsExport(
-                receipt: receipt, format: format, includeRecord: includeRecord, includeDiffs: includeDiffs, destPath: path)
+            let out: ExportOutput
+            switch target {
+            case .receipt(let receipt):
+                out = try reader.receiptsExport(
+                    receipt: receipt, format: format, includeRecord: includeRecord, includeDiffs: includeDiffs, destPath: path)
+            case .between(let computer, let from, let to):
+                out = try reader.receiptsExportBetween(
+                    computer: computer, from: from, to: to, format: format, includeRecord: includeRecord,
+                    includeDiffs: includeDiffs, destPath: path)
+            }
             // A text handed back is of the history the engine had when it answered: if that
             // changed meanwhile, the text may be of the new one.
             if path == nil, try reader.engineStatus().history != history { return .refused(.otherHistory) }
@@ -744,6 +812,8 @@ public final class SiloStore {
     enum AutoLoad: Hashable {
         case checkpoints(UInt64)
         case records(UInt64)
+        /// The engine's own record.
+        case engineRecord
         case hosts(UInt64)
     }
 
@@ -763,6 +833,7 @@ public final class SiloStore {
                 switch load {
                 case .checkpoints(let c): _ = await self.loadCheckpoints(computer: c)
                 case .records(let c): _ = await self.loadRecords(computer: c)
+                case .engineRecord: _ = await self.loadEngineRecord()
                 case .hosts(let c): _ = await self.loadHosts(computer: c)
                 }
             } while self.autoAgain.contains(load)
@@ -782,6 +853,9 @@ public final class SiloStore {
                 autoLoad(.checkpoints(e.computer))
             case .hostAllowed(let c, _), .hostRevoked(let c, _), .networkMode(let c, _):
                 if hostsByComputer[c] != nil { autoLoad(.hosts(c)) }
+            case .secretAdded, .secretDeleted:
+                // Only the engine's own record holds a secret's events.
+                autoLoad(.engineRecord)
             case .operationStarted(let e):
                 if let c = e.computer { opComputer[e.op] = c }
             case .operationFinished(let op, _):
@@ -797,15 +871,22 @@ public final class SiloStore {
     // -----------------------------------------------------------------------------------------
 
     private func rebuildHistory() {
-        let items = recordItemsByComputer.keys.sorted().flatMap { recordItemsByComputer[$0] ?? [] }
+        // A computer's lines first: an event is kept once, from the first line that holds it,
+        // and a computer's line carries what the engine's own does not, such as a checkpoint's
+        // label.
+        let items = recordItemsByComputer.keys.sorted().flatMap { recordItemsByComputer[$0] ?? [] } + engineRecordItems
+        var complete = Set(recordItemsByComputer.keys)
+        // The engine's own record holds every event: read whole, it holds every computer's.
+        if let log = engineRecord.value, !log.isTruncated { complete.formUnion(observedComputerNames.keys) }
         historyEntries = HistoryBuilder.build(
             recordItems: items, liveEvents: liveEvents, projection: projection, names: observedComputerNames,
-            completeComputers: Set(recordItemsByComputer.keys))
+            completeComputers: complete)
         historyLacksEvents = lacksEvents(items)
     }
 
-    /// Protocol v1 reads no record of the engine's own scope, so a secret's events are only in
-    /// what `follow` delivered; a dropped computer's are in its record or in those events.
+    /// Whether the shown state holds what no event read explains: a secret whose adding is in
+    /// no record line or event read, or a dropped computer whose record was never read and
+    /// whose setup is in none. The engine's own record holds both once it is read.
     private func lacksEvents(_ items: [HistoryBuilder.Item]) -> Bool {
         guard let p = projection else { return false }
         var secretsAdded = Set<UInt64>()
@@ -830,16 +911,18 @@ public final class SiloStore {
         return historyEntries.filter { $0.computer == filter }
     }
 
-    /// Whether History may lack entries: a computer's record is not read, is being read, could
-    /// not be read or was cut to its limit; events went by that the store does not hold; or the
-    /// shown state holds what no event read explains.
+    /// Whether History may lack entries: the engine's own record or a computer's is not read, is
+    /// being read, could not be read or was cut to its limit; events went by that the store does
+    /// not hold; or the shown state holds what no event read explains.
     public var historyIsPartial: Bool {
         guard let p = projection else { return true }
         if liveEventsSkipped || historyLacksEvents { return true }
-        return p.computers.contains { c in
-            guard let state = recordsByComputer[c.id], let log = state.value else { return true }
+        func partial(_ state: LoadState<RecordLog>?) -> Bool {
+            guard let state, let log = state.value else { return true }
             return state.isLoading || state.error != nil || state.unsupportedReason != nil || log.isTruncated
         }
+        if partial(engineRecord) { return true }
+        return p.computers.contains { partial(recordsByComputer[$0.id]) }
     }
 
     // -----------------------------------------------------------------------------------------
@@ -876,16 +959,6 @@ public final class SiloStore {
 
     public func lens(of id: UInt64) -> ComputerLens {
         lensByComputer[id] ?? .record
-    }
-
-    /// The computer a fork was made from: the one whose checkpoints, as read, hold the fork's
-    /// parent checkpoint. nil when that is not read or not known.
-    public func parentComputerId(for computer: ComputerRow) -> UInt64? {
-        guard let parent = computer.parentCheckpoint else { return nil }
-        for (id, state) in checkpointsByComputer where id != computer.id {
-            if state.value?.contains(where: { $0.id == parent }) ?? false { return id }
-        }
-        return nil
     }
 
     // -----------------------------------------------------------------------------------------

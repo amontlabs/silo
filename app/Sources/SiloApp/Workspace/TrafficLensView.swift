@@ -10,12 +10,12 @@ struct TrafficLensView: View {
     let computerId: UInt64
     let scope: ComputerScope
 
-    @State private var selection: UInt64?
+    @State private var selection: RecordLineID?
     @Environment(\.palette) private var palette
 
     var body: some View {
         let span = WorkspaceScoping.span(store: store, computer: computerId, scope: scope)
-        let calls = span.lines
+        let calls = span.receiptLines
             .filter { $0.kind == .modelCall || $0.kind == .toolCall }
             .map(PresentedRecordLine.init)
         let selected = calls.first { $0.id == selection }
@@ -122,8 +122,8 @@ private enum TrafficText {
 
 private struct TrafficList: View {
     let groups: [TrafficGroup]
-    let selection: UInt64?
-    let select: (UInt64) -> Void
+    let selection: RecordLineID?
+    let select: (RecordLineID) -> Void
 
     @Environment(\.palette) private var palette
 

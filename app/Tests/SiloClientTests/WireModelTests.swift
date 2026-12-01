@@ -4,7 +4,9 @@ import Testing
 @testable import SiloClient
 
 /// The files of `Fixtures/` are the answers of a real `silo-engine` (history
-/// `53fbea09739b7b597503424f062f8fc0`), taken through `libsilo_client` on a Mac. Forms that
+/// `53fbea09739b7b597503424f062f8fc0`), taken through `libsilo_client` on a Mac with protocol
+/// v1 and moved to the form of v2: `"v":2`, and a computer's `parent_computer` where its `role`
+/// was. The record lines of `record_query.jsonl` stay as stored, of the record's version 1. Forms that
 /// engine could not give there (its driver fails every effect a helper carries out) are written
 /// below in the form `engine/src/io/json.zig` and `engine/src/recorder/recorder.zig` write.
 func fixture(_ name: String) throws -> Data {
@@ -32,11 +34,11 @@ func json(_ text: String) -> Data { Data(text.utf8) }
 
     @Test func everyRowOfAFullStateDecodes() throws {
         let p = try SiloJSON.decode(SiloProjection.self, from: json("""
-        {"v":1,"history":"0000000000000000000000000000abcd","seq":40,
-         "computers":[{"id":1,"name":"main","role":"main","state":"running","network_mode":"limited",
-           "last_checkpoint":3,"parent_checkpoint":null,"op":7,"hosts":["api.github.com","pypi.org"]},
-          {"id":2,"name":"try","role":"fork","state":"setting_up","network_mode":"closed",
-           "last_checkpoint":null,"parent_checkpoint":3,"op":null,"hosts":[]}],
+        {"v":2,"history":"0000000000000000000000000000abcd","seq":40,
+         "computers":[{"id":1,"name":"main","state":"running","network_mode":"limited",
+           "last_checkpoint":3,"parent_computer":null,"parent_checkpoint":null,"op":7,"hosts":["api.github.com","pypi.org"]},
+          {"id":2,"name":"try","state":"setting_up","network_mode":"closed",
+           "last_checkpoint":null,"parent_computer":1,"parent_checkpoint":3,"op":null,"hosts":[]}],
          "secrets":[{"id":4,"name":"github","hosts":["api.github.com"]}],
          "attachments":[{"secret":4,"computer":1,"env_var":"GITHUB_TOKEN"}],
          "links":[{"id":5,"computer":1,"url":"https://github.com/login","callback_port":50946,"requested_awake_ns":1200}],
@@ -45,7 +47,8 @@ func json(_ text: String) -> Data { Data(text.utf8) }
         """))
         #expect(p.computers[0].networkMode == .limited)
         #expect(p.computers[0].op == 7)
-        #expect(p.computers[1].role == .fork && p.computers[1].state == .settingUp && p.computers[1].parentCheckpoint == 3)
+        #expect(p.computers[0].parentComputer == nil && p.computers[0].parentCheckpoint == nil)
+        #expect(p.computers[1].state == .settingUp && p.computers[1].parentComputer == 1 && p.computers[1].parentCheckpoint == 3)
         #expect(p.attachments == [AttachmentRow(secret: 4, computer: 1, envVar: "GITHUB_TOKEN")])
         #expect(p.links[0].callbackPort == 50946)
         #expect(p.ports[0] == PortRow(id: 6, computer: 1, guestPort: 3000, hostPort: 49152, kind: .forward, state: .open))
@@ -53,7 +56,7 @@ func json(_ text: String) -> Data { Data(text.utf8) }
     }
 
     @Test func largeIdsKeepEveryBit() throws {
-        let p = try SiloJSON.decode(OperationRow.self, from: json(#"{"v":1,"id":18446744073709551615,"computer":9007199254740993,"kind":"fork"}"#))
+        let p = try SiloJSON.decode(OperationRow.self, from: json(#"{"v":2,"id":18446744073709551615,"computer":9007199254740993,"kind":"fork"}"#))
         #expect(p.id == UInt64.max)
         #expect(p.computer == 9_007_199_254_740_993)
     }
@@ -93,7 +96,7 @@ func json(_ text: String) -> Data { Data(text.utf8) }
         }
         #expect(all.map(\.seq) == [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 14, 15, 16, 17])
         #expect(all[0] == EventRecord(seq: 2, endsInput: false, event: .computerAdded(.init(
-            computer: 1, name: "main", role: .main, state: .settingUp, networkMode: .open, parentCheckpoint: nil, op: nil))))
+            computer: 1, name: "main", state: .settingUp, networkMode: .open, parentComputer: nil, parentCheckpoint: nil, op: nil))))
         #expect(all[1].event == .operationStarted(.init(op: 1, computer: 1, kind: .setup, holdsComputer: true)))
         #expect(all[2].event == .computerDropped(computer: 1))
         #expect(all[3].event == .operationFinished(op: 1, outcome: .failed(.driverFailed)))
@@ -114,8 +117,8 @@ func json(_ text: String) -> Data { Data(text.utf8) }
         (#"{"kind":"session_registered","data":{"session":3}}"#, .sessionRegistered(session: 3)),
         (#"{"kind":"session_evicted","data":{"session":3}}"#, .sessionEvicted(session: 3)),
         (#"{"kind":"call_refused","data":{"session":3,"number":9,"code":"port_busy"}}"#, .callRefused(refused(3, 9, "port_busy"))),
-        (#"{"kind":"computer_added","data":{"computer":2,"name":"try","role":"fork","state":"setting_up","network_mode":"closed","parent_checkpoint":4,"op":8}}"#,
-         .computerAdded(.init(computer: 2, name: "try", role: .fork, state: .settingUp, networkMode: .closed, parentCheckpoint: 4, op: 8))),
+        (#"{"kind":"computer_added","data":{"computer":2,"name":"try","state":"setting_up","network_mode":"closed","parent_computer":1,"parent_checkpoint":4,"op":8}}"#,
+         .computerAdded(.init(computer: 2, name: "try", state: .settingUp, networkMode: .closed, parentComputer: 1, parentCheckpoint: 4, op: 8))),
         (#"{"kind":"computer_state","data":{"computer":2,"state":"restoring"}}"#, .computerState(computer: 2, state: .restoring)),
         (#"{"kind":"computer_dropped","data":{"computer":2}}"#, .computerDropped(computer: 2)),
         (#"{"kind":"computer_checkpoint","data":{"computer":2,"checkpoint":5,"parent":null}}"#, .computerCheckpoint(.init(computer: 2, checkpoint: 5, parent: nil))),
@@ -180,15 +183,15 @@ func json(_ text: String) -> Data { Data(text.utf8) }
         for text in bad {
             #expect(throws: (any Error).self, "\(text)") { try d.decode(SiloEvent.self, from: json(text)) }
         }
-        #expect(throws: SiloError.self) { try FollowResult.decodeEvents(json(#"{"v":1,"events":[{"seq":1,"event":{"kind":"port_closed","data":{"port":1}}}]}"#)) }
-        #expect(throws: SiloError.unsupportedVersion(2)) { try FollowResult.decodeEvents(json(#"{"v":2,"events":[]}"#)) }
+        #expect(throws: SiloError.self) { try FollowResult.decodeEvents(json(#"{"v":2,"events":[{"seq":1,"event":{"kind":"port_closed","data":{"port":1}}}]}"#)) }
+        #expect(throws: SiloError.unsupportedVersion(1)) { try FollowResult.decodeEvents(json(#"{"v":1,"events":[]}"#)) }
     }
 }
 
 @Suite struct ReadModelTests {
     @Test func realReadsDecode() throws {
         let status = try SiloJSON.decode(EngineStatus.self, from: fixture("engine_status.json"))
-        #expect(status == EngineStatus(version: 1, history: "53fbea09739b7b597503424f062f8fc0", eventSeq: 1, recorderAckedSeq: 1, recorderState: .running, computersCount: 0))
+        #expect(status == EngineStatus(version: 2, history: "53fbea09739b7b597503424f062f8fc0", eventSeq: 1, recorderAckedSeq: 1, recorderState: .running, computersCount: 0))
         #expect(try SiloJSON.rows(ComputerSummary.self, from: fixture("computers_list.json")).isEmpty)
         #expect(try SiloJSON.rows(CheckpointRow.self, from: fixture("checkpoints_list.json")).isEmpty)
         #expect(try SiloJSON.rows(LinkRow.self, from: fixture("links_list_pending.json")).isEmpty)
@@ -203,24 +206,25 @@ func json(_ text: String) -> Data { Data(text.utf8) }
 
     @Test func everyOtherReadDecodes() throws {
         let computer = try SiloJSON.decode(ComputerSummary.self, from: json("""
-        {"v":1,"id":1,"name":"main","role":"main","state":"paused","network_mode":"open","ssh_alias":"silo-main",
-         "last_checkpoint":4,"parent_checkpoint":null,"op":null}
+        {"v":2,"id":1,"name":"main","state":"paused","network_mode":"open","ssh_alias":"silo-main",
+         "last_checkpoint":4,"parent_computer":null,"parent_checkpoint":null,"op":null}
         """))
         #expect(computer.sshAlias == "silo-main" && computer.state == .paused && computer.lastCheckpoint == 4)
-        let list = try SiloJSON.rows(ComputerSummary.self, from: json(#"{"v":1,"rows":[{"id":2,"name":"b","role":"fork","state":"stopped","network_mode":"closed","ssh_alias":"silo-b","last_checkpoint":null,"parent_checkpoint":4,"op":9}]}"#))
-        #expect(list.first?.op == 9)
+        #expect(computer.parentComputer == nil)
+        let list = try SiloJSON.rows(ComputerSummary.self, from: json(#"{"v":2,"rows":[{"id":2,"name":"b","state":"stopped","network_mode":"closed","ssh_alias":"silo-b","last_checkpoint":null,"parent_computer":1,"parent_checkpoint":4,"op":9}]}"#))
+        #expect(list.first?.op == 9 && list.first?.parentComputer == 1 && list.first?.parentCheckpoint == 4)
 
-        let ssh = try SiloJSON.decode(SshInfo.self, from: json(#"{"v":1,"ssh_alias":"silo-main","user":"agent","config_installed":false,"ssh_command":"ssh silo-main"}"#))
+        let ssh = try SiloJSON.decode(SshInfo.self, from: json(#"{"v":2,"ssh_alias":"silo-main","user":"agent","config_installed":false,"ssh_command":"ssh silo-main"}"#))
         #expect(ssh == SshInfo(sshAlias: "silo-main", user: "agent", configInstalled: false, sshCommand: "ssh silo-main"))
 
-        let hosts = try SiloJSON.decode(HostLists.self, from: json(#"{"v":1,"allowed":["pypi.org"],"seen":["pypi.org","evil.example"],"denied":["evil.example"]}"#))
+        let hosts = try SiloJSON.decode(HostLists.self, from: json(#"{"v":2,"allowed":["pypi.org"],"seen":["pypi.org","evil.example"],"denied":["evil.example"]}"#))
         #expect(hosts.denied == ["evil.example"] && hosts.seen.count == 2)
 
-        let secrets = try SiloJSON.rows(SecretSummary.self, from: json(#"{"v":1,"rows":[{"id":3,"name":"npm","allowed_hosts":["registry.npmjs.org"],"attached_computers":[1,2]}]}"#))
+        let secrets = try SiloJSON.rows(SecretSummary.self, from: json(#"{"v":2,"rows":[{"id":3,"name":"npm","allowed_hosts":["registry.npmjs.org"],"attached_computers":[1,2]}]}"#))
         #expect(secrets.first?.attachedComputers == [1, 2])
 
         let checkpoints = try SiloJSON.rows(CheckpointRow.self, from: json("""
-        {"v":1,"rows":[{"id":1,"created_at_ns":10,"trigger":"asked","label":"before tests","parent":null},
+        {"v":2,"rows":[{"id":1,"created_at_ns":10,"trigger":"asked","label":"before tests","parent":null},
          {"id":2,"created_at_ns":20,"trigger":"scheduled","label":null,"parent":1},
          {"id":3,"created_at_ns":30,"trigger":"before_restore","label":null,"parent":2},
          {"id":4,"created_at_ns":40,"trigger":"before_drop","label":null,"parent":3}]}
@@ -229,40 +233,38 @@ func json(_ text: String) -> Data { Data(text.utf8) }
         #expect(checkpoints[0].label == "before tests" && checkpoints[1].parent == 1)
 
         let diffs = try SiloJSON.rows(DiffRow.self, from: json("""
-        {"v":1,"rows":[{"path":"/home/agent/a.py","kind":"added","size_before":null,"size_after":12},
+        {"v":2,"rows":[{"path":"/home/agent/a.py","kind":"added","size_before":null,"size_after":12},
          {"path":"/home/agent/b.py","kind":"removed","size_before":7,"size_after":null},
          {"path":"/etc/hosts","kind":"changed","size_before":100,"size_after":120}]}
         """))
         #expect(diffs.map(\.kind) == [.added, .removed, .changed])
         #expect(diffs[0].sizeBefore == nil && diffs[0].sizeAfter == 12)
 
-        let links = try SiloJSON.rows(LinkRow.self, from: json(#"{"v":1,"rows":[{"id":1,"computer":2,"url":"https://x.example/a","callback_port":8976,"requested_awake_ns":5}]}"#))
+        let links = try SiloJSON.rows(LinkRow.self, from: json(#"{"v":2,"rows":[{"id":1,"computer":2,"url":"https://x.example/a","callback_port":8976,"requested_awake_ns":5}]}"#))
         #expect(links.first?.callbackPort == 8976)
 
-        let ports = try SiloJSON.rows(PortRow.self, from: json(#"{"v":1,"rows":[{"id":1,"computer":2,"guest_port":8976,"host_port":50946,"kind":"oneshot_callback","state":"opening"}]}"#))
+        let ports = try SiloJSON.rows(PortRow.self, from: json(#"{"v":2,"rows":[{"id":1,"computer":2,"guest_port":8976,"host_port":50946,"kind":"oneshot_callback","state":"opening"}]}"#))
         #expect(ports.first?.kind == .oneshotCallback)
 
-        let status = try SiloJSON.decode(EngineStatus.self, from: json(#"{"v":1,"version":1,"history":"0000000000000000000000000000abcd","event_seq":9,"recorder_acked_seq":7,"recorder_state":"behind","computers_count":2}"#))
+        let status = try SiloJSON.decode(EngineStatus.self, from: json(#"{"v":2,"version":1,"history":"0000000000000000000000000000abcd","event_seq":9,"recorder_acked_seq":7,"recorder_state":"behind","computers_count":2}"#))
         #expect(status.recorderState == .behind)
 
-        let verify = try SiloJSON.decode(RecordVerify.self, from: json(#"{"v":1,"ok":false,"checked_lines":12,"first_bad_seq":7}"#))
+        let verify = try SiloJSON.decode(RecordVerify.self, from: json(#"{"v":2,"ok":false,"checked_lines":12,"first_bad_seq":7}"#))
         #expect(verify.firstBadSeq == 7 && !verify.ok)
     }
 
-    @Test func receiptsDecodeWithTheirSummaryApartFromTheFacts() throws {
-        let list = try SiloJSON.rows(ReceiptSummary.self, from: json(#"{"v":1,"rows":[{"id":4,"computer":1,"from":null,"to":4,"started_ns":-5,"ended_ns":100,"title":"main #4"}]}"#))
+    @Test func receiptsDecodeAsTheFactsSiloSaw() throws {
+        let list = try SiloJSON.rows(ReceiptSummary.self, from: json(#"{"v":2,"rows":[{"id":4,"computer":1,"from":null,"to":4,"started_ns":-5,"ended_ns":100,"title":"main #4"}]}"#))
         #expect(list == [ReceiptSummary(id: 4, computer: 1, from: nil, to: 4, startedNs: -5, endedNs: 100, title: "main #4")])
 
         let detail = try SiloJSON.decode(ReceiptDetail.self, from: json("""
-        {"v":1,"summary":{"id":4,"computer":1,"from":3,"to":4,"started_ns":1,"ended_ns":2,"title":"main #3 to #4"},
+        {"v":2,"summary":{"id":4,"computer":1,"from":3,"to":4,"started_ns":1,"ended_ns":2,"title":"main #3 to #4"},
          "facts":[{"kind":"model_call","text":"claude, 1200 tokens"},{"kind":"tool_call","text":"pytest"},
-          {"kind":"file_change","text":"src/a.py"},{"kind":"host_reached","text":"pypi.org"},{"kind":"gap","text":"no record 10:01 to 10:02"}],
-         "unverified_summary":"I fixed the tests."}
+          {"kind":"file_change","text":"src/a.py"},{"kind":"host_reached","text":"pypi.org"},{"kind":"gap","text":"no record 10:01 to 10:02"}]}
         """))
         #expect(detail.facts.map(\.kind) == ReceiptFactKind.allCases)
-        #expect(detail.unverifiedSummary == "I fixed the tests.")
-        let none = try SiloJSON.decode(ReceiptDetail.self, from: json(#"{"v":1,"summary":{"id":4,"computer":1,"from":null,"to":null,"started_ns":1,"ended_ns":2,"title":""},"facts":[],"unverified_summary":null}"#))
-        #expect(none.unverifiedSummary == nil && none.facts.isEmpty)
+        let none = try SiloJSON.decode(ReceiptDetail.self, from: json(#"{"v":2,"summary":{"id":4,"computer":1,"from":null,"to":null,"started_ns":1,"ended_ns":2,"title":""},"facts":[]}"#))
+        #expect(none.facts.isEmpty)
     }
 
     @Test func anExportIsItsTextOrWhereItWasWritten() throws {
@@ -271,33 +273,35 @@ func json(_ text: String) -> Data { Data(text.utf8) }
         // An export of JSON lines is text even though each line looks like an answer.
         let jsonl = #"{"v":1,"seq":1,"kind":"written","data":"x"}"# + "\n"
         #expect(try ExportOutput.decode(json(jsonl), wroteToPath: false) == .inlineText(jsonl))
-        #expect(try ExportOutput.decode(json(#"{"v":1,"kind":"written","data":"/Users/me/receipt-4"}"#), wroteToPath: true) == .written(path: "/Users/me/receipt-4"))
-        #expect(throws: SiloError.self) { try ExportOutput.decode(json(#"{"v":1,"kind":"text","data":"x"}"#), wroteToPath: true) }
+        #expect(try ExportOutput.decode(json(#"{"v":2,"kind":"written","data":"/Users/me/receipt-4"}"#), wroteToPath: true) == .written(path: "/Users/me/receipt-4"))
+        #expect(throws: SiloError.self) { try ExportOutput.decode(json(#"{"v":2,"kind":"text","data":"x"}"#), wroteToPath: true) }
         #expect(throws: SiloError.self) { try ExportOutput.decode(Data([0xff, 0xfe]), wroteToPath: false) }
     }
 
     @Test func secretDetailsDecodeWithoutAValue() throws {
         let add = try SiloJSON.decode(SecretAcceptedDetails.self, from: fixture("accepted_secrets_add.json"))
         #expect(add == SecretAcceptedDetails(op: nil, computer: nil, secret: 1, secretName: "github", allowedHosts: ["api.github.com"], placeholder: nil))
-        let attach = try SiloJSON.decode(SecretAcceptedDetails.self, from: json(#"{"v":1,"op":7,"computer":2,"secret":3,"checkpoint":null,"link":null,"port":null,"host_port":null,"secret_name":null,"allowed_hosts":null,"placeholder":"silo-secret-3"}"#))
+        let attach = try SiloJSON.decode(SecretAcceptedDetails.self, from: json(#"{"v":2,"op":7,"computer":2,"secret":3,"checkpoint":null,"link":null,"port":null,"host_port":null,"secret_name":null,"allowed_hosts":null,"placeholder":"silo-secret-3"}"#))
         #expect(attach.placeholder == "silo-secret-3" && attach.op == 7 && attach.secretName == nil)
     }
 
     @Test func malformedAnswersAreRefusedWithoutACrash() {
-        #expect(throws: SiloError.unsupportedVersion(2)) { try SiloJSON.decode(EngineStatus.self, from: json(#"{"v":2}"#)) }
+        // Protocol v1's answers, and a later version's, are not read.
+        #expect(throws: SiloError.unsupportedVersion(1)) { try SiloJSON.decode(EngineStatus.self, from: json(#"{"v":1,"version":1,"history":"0000000000000000000000000000abcd","event_seq":9,"recorder_acked_seq":7,"recorder_state":"behind","computers_count":2}"#)) }
+        #expect(throws: SiloError.unsupportedVersion(3)) { try SiloJSON.decode(EngineStatus.self, from: json(#"{"v":3}"#)) }
         #expect(throws: SiloError.unsupportedVersion(0)) { try SiloJSON.rows(PortRow.self, from: json(#"{"v":0,"rows":[]}"#)) }
         let bad = [
-            "", "{", "[]", "null", #"{"rows":[]}"#, #"{"v":"1","rows":[]}"#, #"{"v":1}"#,
-            #"{"v":1,"rows":[{"id":1}]}"#,
-            #"{"v":1,"rows":[{"id":1,"computer":2,"guest_port":70000,"host_port":1,"kind":"forward","state":"open"}]}"#,
-            #"{"v":1,"rows":[{"id":1,"computer":2,"guest_port":1,"host_port":1,"kind":"tunnel","state":"open"}]}"#,
-            #"{"v":1,"rows":[{"id":-1,"computer":2,"guest_port":1,"host_port":1,"kind":"forward","state":"open"}]}"#,
+            "", "{", "[]", "null", #"{"rows":[]}"#, #"{"v":"1","rows":[]}"#, #"{"v":2}"#,
+            #"{"v":2,"rows":[{"id":1}]}"#,
+            #"{"v":2,"rows":[{"id":1,"computer":2,"guest_port":70000,"host_port":1,"kind":"forward","state":"open"}]}"#,
+            #"{"v":2,"rows":[{"id":1,"computer":2,"guest_port":1,"host_port":1,"kind":"tunnel","state":"open"}]}"#,
+            #"{"v":2,"rows":[{"id":-1,"computer":2,"guest_port":1,"host_port":1,"kind":"forward","state":"open"}]}"#,
         ]
         for text in bad {
             #expect(throws: SiloError.self, "\(text)") { try SiloJSON.rows(PortRow.self, from: json(text)) }
         }
         do {
-            _ = try SiloJSON.rows(PortRow.self, from: json(#"{"v":1,"rows":[{"id":1}]}"#))
+            _ = try SiloJSON.rows(PortRow.self, from: json(#"{"v":2,"rows":[{"id":1}]}"#))
         } catch {
             if case .decodingFailed(let why) = error { #expect(why.contains("missing key")) }
         }
@@ -321,7 +325,9 @@ func json(_ text: String) -> Data { Data(text.utf8) }
         #expect(first.fields["name"] == .string("main"))
         #expect(first.fields["parent_checkpoint"] == .null)
         #expect(first.fields["v"] == nil && first.fields["kind"] == nil)
-        #expect(try first.engineEvent() == .computerAdded(.init(computer: 1, name: "main", role: .main, state: .settingUp, networkMode: .open, parentCheckpoint: nil, op: nil)))
+        // A line of a record written with protocol v1 names a role and no parent computer: the role
+        // is left out, and no parent computer is read as none.
+        #expect(try first.engineEvent() == .computerAdded(.init(computer: 1, name: "main", state: .settingUp, networkMode: .open, parentComputer: nil, parentCheckpoint: nil, op: nil)))
         #expect(lines[1].operationKind == .setup)
         #expect(try lines[1].engineEvent() == .operationStarted(.init(op: 1, computer: 1, kind: .setup, holdsComputer: true)))
         #expect(try lines[2].engineEvent() == .computerDropped(computer: 1))
@@ -363,7 +369,9 @@ func json(_ text: String) -> Data { Data(text.utf8) }
         #expect(lines.count == 9)
         #expect(lines[0].source == .outside("boundary") && lines[0].is == .fact && lines[0].kind == .hostReached)
         #expect(lines[0].fields == ["host": .string("pypi.org"), "bytes_out": .int(10), "bytes_in": .int(2000)])
-        #expect(lines[1].is == .report && lines[1].kind == .agentSummary)
+        // An agent's summary of itself, which only older records hold, is a report of a kind
+        // this build no longer names.
+        #expect(lines[1].is == .report && lines[1].kind == .other("agent_summary"))
         #expect(lines[2].kind == .other("progress") && lines[2].kind.rawValue == "progress")
         #expect(lines[2].fields["nested"] == .object(["a": .array([.int(1), .int(-2), .double(1.5), .bool(true), .null])]))
         #expect(lines[3].kind == .gap && lines[3].fields["to_ns"] == .uint(.max))
@@ -418,6 +426,11 @@ func json(_ text: String) -> Data { Data(text.utf8) }
                     "2026-01-01T00:00:00.-00000000Z", "2026-13-01T00:00:00.000000000Z", ""] {
             #expect(parseRFC3339(bad) == nil, "\(bad)")
         }
+    }
+
+    @Test func theEnginesOwnRecordIsComputerNil() {
+        #expect(RecordQuery(computer: nil).computer == nil)
+        #expect(RecordQuery(computer: 4).computer == 4)
     }
 
     @Test func queryKindsAreTheHeadersBits() {

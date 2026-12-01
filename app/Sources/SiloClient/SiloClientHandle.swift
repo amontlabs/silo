@@ -43,7 +43,7 @@ public final class SiloClientHandle: @unchecked Sendable {
     public static func open(dataDirectory: String) throws(SiloError) -> SiloClientHandle {
         try SiloLibrary.withActiveCall { () throws(SiloError) -> SiloClientHandle in
             var raw: UInt64 = 0
-            let status = try LargeStack.run { withSiloStr(dataDirectory) { silo_client_open($0, &raw) } }
+            let status = withSiloStr(dataDirectory) { silo_client_open($0, &raw) }
             SiloLibrary.afterCall()
             try checkStatus(status)
             let handle = SiloClientHandle(raw: raw)

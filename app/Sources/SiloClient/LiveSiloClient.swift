@@ -4,8 +4,8 @@ import Foundation
 /// The client that calls the engine through `libsilo_client`.
 ///
 /// Every buffer the library hands out is copied and freed once, before the call's status is
-/// read, so a failed call frees its buffers as a successful one does. Every call runs on a
-/// thread with a large stack (`LargeStack`).
+/// read, so a failed call frees its buffers as a successful one does. Calls run on the caller's
+/// thread: the library fits in the 512 KiB stack of a secondary thread, so any thread will do.
 public final class LiveSiloClient: SiloClientProtocol {
     public let handle: SiloClientHandle
 
@@ -28,15 +28,15 @@ public final class LiveSiloClient: SiloClientProtocol {
     // -----------------------------------------------------------------------------------------
     //
     // Each first checks the handle is open, so every call after `close()` is `handleClosed`
-    // whatever its arguments. Then, as one active call of `SiloLibrary`: the call, on a large
-    // stack, and the copying and freeing of every buffer it returned.
+    // whatever its arguments. Then, as one active call of `SiloLibrary`: the call, and the
+    // copying and freeing of every buffer it returned.
 
     /// A read: its JSON, its buffer freed whatever the status.
     private func read(_ call: (UInt64, UnsafeMutablePointer<SiloBuf>) -> SiloStatus) throws(SiloError) -> Data {
         let raw = try handle.openRaw()
         return try SiloLibrary.withActiveCall { () throws(SiloError) -> Data in
             var out = emptyBuf
-            let status = try LargeStack.run { call(raw, &out) }
+            let status = call(raw, &out)
             SiloLibrary.afterCall()
             let data = consumeBuffer(&out)
             try checkStatus(status)
@@ -53,7 +53,7 @@ public final class LiveSiloClient: SiloClientProtocol {
     private func mutate(raw: UInt64, _ call: (UInt64, UnsafeMutablePointer<SiloAccepted>) -> SiloStatus) throws(SiloError) -> SiloAcceptedResult {
         let (out, details) = try SiloLibrary.withActiveCall { () throws(SiloError) -> (SiloAccepted, Data) in
             var out = SiloAccepted()
-            let status = try LargeStack.run { call(raw, &out) }
+            let status = call(raw, &out)
             SiloLibrary.afterCall()
             let details = consumeBuffer(&out.details_json)
             try checkStatus(status)
@@ -112,7 +112,7 @@ public final class LiveSiloClient: SiloClientProtocol {
         }
         let (out, events) = try SiloLibrary.withActiveCall { () throws(SiloError) -> (SiloFollow, Data) in
             var out = SiloFollow()
-            let status = try LargeStack.run { silo_engine_follow(raw, timeoutMs, &out) }
+            let status = silo_engine_follow(raw, timeoutMs, &out)
             SiloLibrary.afterCall()
             let events = consumeBuffer(&out.events_json)
             try checkStatus(status)
@@ -323,18 +323,18 @@ public final class LiveSiloClient: SiloClientProtocol {
         let limit = SiloOptU32(present: query.limit != nil, value: query.limit ?? 0)
         let data = try read {
             silo_record_query(
-                $0, query.computer, optI64(query.sinceNs), optI64(query.untilNs), kinds,
+                $0, query.computer ?? 0, optI64(query.sinceNs), optI64(query.untilNs), kinds,
                 query.filter.rawCode, limit, $1)
         }
         return try RecordLine.decodeLines(data)
     }
 
-    public func recordHead(computer: UInt64) throws(SiloError) -> RecordHead {
-        try SiloJSON.decode(RecordHead.self, from: read { silo_record_head($0, computer, $1) })
+    public func recordHead(computer: UInt64?) throws(SiloError) -> RecordHead {
+        try SiloJSON.decode(RecordHead.self, from: read { silo_record_head($0, computer ?? 0, $1) })
     }
 
-    public func recordVerify(computer: UInt64) throws(SiloError) -> RecordVerify {
-        try SiloJSON.decode(RecordVerify.self, from: read { silo_record_verify($0, computer, $1) })
+    public func recordVerify(computer: UInt64?) throws(SiloError) -> RecordVerify {
+        try SiloJSON.decode(RecordVerify.self, from: read { silo_record_verify($0, computer ?? 0, $1) })
     }
 
     // -----------------------------------------------------------------------------------------
@@ -362,6 +362,19 @@ public final class LiveSiloClient: SiloClientProtocol {
         let data = try read { h, out in
             withSiloStr(dest) {
                 silo_receipts_export(h, receipt, format.rawCode, includeRecord, includeDiffs, $0, out)
+            }
+        }
+        return try ExportOutput.decode(data, wroteToPath: !dest.isEmpty)
+    }
+
+    public func receiptsExportBetween(
+        computer: UInt64, from: UInt64, to: UInt64, format: ExportFormat, includeRecord: Bool, includeDiffs: Bool,
+        destPath: String?
+    ) throws(SiloError) -> ExportOutput {
+        let dest = destPath ?? ""
+        let data = try read { h, out in
+            withSiloStr(dest) {
+                silo_receipts_export_between(h, computer, from, to, format.rawCode, includeRecord, includeDiffs, $0, out)
             }
         }
         return try ExportOutput.decode(data, wroteToPath: !dest.isEmpty)
