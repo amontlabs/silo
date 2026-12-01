@@ -3,7 +3,9 @@
 import type { ReactNode } from 'react';
 
 // A labelled link's address may hold one level of brackets: `[x](https://en.wikipedia.org/wiki/Fork_(software))`.
-const TOKEN = /(`[^`\n]+`)|\[([^\]\n]+)\]\((https?:\/\/(?:[^\s()]|\([^\s()]*\))+)\)|(https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"])/g;
+// A label holds no `[`, so that a search from each `[` stops at the next one: the time stays linear in the line's
+// length, whatever anyone writes on GitHub.
+const TOKEN = /(`[^`\n]+`)|\[([^[\]\n]+)\]\((https?:\/\/(?:[^\s()]|\([^\s()]*\))+)\)|(https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"])/g;
 
 export function safeHref(url: string): string | null {
   try {

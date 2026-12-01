@@ -429,14 +429,19 @@ export function createFakeGitHub({ repo = 'amontlabs/silo', now = Date.now, clie
 
     if (!rest && req.method === 'GET') return json(res, 200, issueJson(issue));
     if (!rest && req.method === 'PATCH') {
-      if (!canWrite(who)) return json(res, 403, { message: 'Forbidden' });
+      // As on GitHub, an issue's author may close it with either reason without push access, and reopen it only
+      // when they closed it themselves; labels from anyone without push access are silently dropped.
+      const author = who.kind === 'user' && who.user?.id === issue.user?.id;
+      if (!canWrite(who) && !author) return json(res, 403, { message: 'Forbidden' });
       const body = await readBody(req);
-      if (body.labels) setLabels(issue, body.labels);
+      if (body.labels && canWrite(who)) setLabels(issue, body.labels);
       if (body.state === 'closed') {
         if (issue.state !== 'closed') issue.closed_at = iso();
         issue.state = 'closed';
         issue.state_reason = body.state_reason || 'completed';
+        issue.closedBy = who.user?.id ?? null;
       }
+      if (body.state === 'open' && issue.state !== 'open' && !canWrite(who) && issue.closedBy !== who.user?.id) return json(res, 403, { message: 'Forbidden' });
       if (body.state === 'open' && issue.state !== 'open') {
         issue.state = 'open';
         issue.closed_at = null;

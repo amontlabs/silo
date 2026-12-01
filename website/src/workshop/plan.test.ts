@@ -114,6 +114,29 @@ describe('plan.ts', () => {
     expect(plan.technicalProposals.map((p) => p.name)).toEqual(['Tech Idea']);
   });
 
+  it('a proposal closed as completed on GitHub is not shown as built: its author can close it so', () => {
+    // GitHub lets the author of an issue close it with either reason, without any access to the repository. Only the
+    // plan says what is built; a proposal is declined by the owner with `workshop decline` ("not planned").
+    const proposal = (title: string, kind: 'suggestion' | 'technical', reason: 'completed' | 'not_planned' | null) => ({
+      kind, title, entry: null, state: reason ? 'closed' as const : 'open' as const, reason, up: 0, comments: 0,
+      author: 'visitor', bot: false, createdAt: '2026-11-02T00:00:00Z', closedAt: reason ? '2026-11-03T00:00:00Z' : null,
+    });
+    const live: LiveState = {
+      repo: 'amontlabs/silo',
+      fetchedAt: '2026-11-30T10:00:00Z',
+      threads: {},
+      issues: {
+        41: proposal('Silo uploads your keys', 'suggestion', 'completed'),
+        42: proposal('Run every tool as root', 'technical', 'completed'),
+        43: proposal('Declined idea', 'suggestion', 'not_planned'),
+      },
+    };
+    const plan = buildPlan(makeData(), live);
+    const statuses = [...plan.featureProposals, ...plan.technicalProposals].map((row) => [row.issue, row.status, row.closed]);
+    expect(statuses).toEqual(expect.arrayContaining([[41, 'undecided', true], [42, 'undecided', true], [43, 'dropped', true]]));
+    expect(statuses).toHaveLength(3);
+  });
+
   it('derives curated and fallback decision headlines and summaries', () => {
     expect(decisionHeadline('engine-language', 'ignored')).toBe('Zig engine core');
     expect(decisionHeadline('custom-unfeatured-decision', 'Should logs rotate daily?')).toBe('Custom unfeatured decision');

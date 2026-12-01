@@ -338,8 +338,9 @@ export function entryStatuses(entries: Entry[]): Map<string, Status> {
   }));
 }
 
+// Only the plan says what is built: a proposal the plan takes is shown as its entry. A proposal's issue closed as
+// "completed" says nothing, since its author, a visitor, can close it with either reason.
 function proposalStatus(live: LiveIssue): Status {
-  if (live.state === 'closed' && live.reason === 'completed') return 'built';
   if (live.state === 'closed' && live.reason === 'not_planned') return 'dropped';
   return 'undecided';
 }
