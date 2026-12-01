@@ -151,16 +151,16 @@ import Testing
     @Test func noSourceTextOfTheAppUsesABannedWord() throws {
         let banned = try Self.banned()
         var files: [URL] = []
-        for folder in ["app/Sources/SiloAppCore", "app/Sources/SiloApp"] {
+        for folder in ["app/Sources/SiloAppCore", "app/Sources/SiloAppUI", "app/Sources/SiloApp"] {
             files += try Self.swiftFiles(under: folder)
         }
         #expect(files.contains { $0.lastPathComponent == "SiloStore.swift" })
         #expect(files.contains { $0.lastPathComponent == "SiloAppMain.swift" })
-        // Files in folders below `SiloApp`, such as `DesignSystem`, are read too.
-        let app = Self.repository.appendingPathComponent("app/Sources/SiloApp").standardizedFileURL.path
+        #expect(files.contains { $0.lastPathComponent == "SiloAppRoot.swift" })
+        // Files in folders below `SiloAppUI`, such as `DesignSystem`, are read too.
+        let ui = Self.repository.appendingPathComponent("app/Sources/SiloAppUI").standardizedFileURL.path
         #expect(files.contains {
-            let folder = $0.deletingLastPathComponent().standardizedFileURL.path
-            return folder.hasPrefix(app + "/")
+            $0.deletingLastPathComponent().standardizedFileURL.path == ui + "/DesignSystem"
         })
         let literal = try NSRegularExpression(pattern: #""(?:[^"\\\n]|\\.)*""#)
         for file in files {

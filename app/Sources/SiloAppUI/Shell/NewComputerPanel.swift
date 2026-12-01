@@ -48,9 +48,11 @@ struct NewComputerPanel: View {
     }
 
     var body: some View {
-        FloatingPanelLayer(width: Self.width, onDismiss: onClose) {
+        FloatingPanelLayer(width: Self.width, onDismiss: onClose, accessibilityIdentifier: SiloAccessibilityID.panelNewComputer) {
             VStack(alignment: .leading, spacing: 0) {
-                PanelHeader(title: "New computer", onClose: onClose)
+                PanelHeader(
+                    title: "New computer", closeAccessibilityIdentifier: SiloAccessibilityID.panelNewComputerClose,
+                    onClose: onClose)
                 Hairline()
                 form
                 Hairline()
@@ -80,7 +82,7 @@ struct NewComputerPanel: View {
                 SectionHeader("Name")
                 SiloTextField(
                     placeholder: "api-worker", text: $name, monospaced: true, focusOnAppear: true,
-                    onSubmit: create)
+                    accessibilityIdentifier: SiloAccessibilityID.panelNewComputerNameField, onSubmit: create)
                 .disabled(busy)
             }
             VStack(alignment: .leading, spacing: 6) {
@@ -119,7 +121,9 @@ struct NewComputerPanel: View {
             }
             Spacer(minLength: 0)
             ActionButton(title: "Cancel") { onClose() }
+                .accessibilityIdentifier(SiloAccessibilityID.panelNewComputerCancel)
             ActionButton(title: "Create computer", role: .primary, isBusy: busy) { create() }
+                .accessibilityIdentifier(SiloAccessibilityID.panelNewComputerCreate)
                 .disabled(!busy && (trimmedName.isEmpty || !store.connectionState.isLive))
         }
         .padding(.horizontal, 16)

@@ -76,6 +76,8 @@ struct KeyFocusSink: View {
 struct FloatingPanelLayer<Panel: View>: View {
     let width: CGFloat
     let onDismiss: @MainActor () -> Void
+    /// The panel's identifier, set on the panel as one element that contains its controls.
+    var accessibilityIdentifier: String? = nil
     @ViewBuilder let panel: Panel
 
     @Environment(\.palette) private var palette
@@ -87,16 +89,34 @@ struct FloatingPanelLayer<Panel: View>: View {
                     .contentShape(Rectangle())
                     .onTapGesture { onDismiss() }
                     .accessibilityHidden(true)
+                    .accessibilityIdentifier(SiloAccessibilityID.panelBackdrop)
 
                 HeightCap(cap: max((proxy.size.height * 0.75).rounded(), 0)) {
                     panel
                 }
                 .frame(width: min(width, max(proxy.size.width - 32, 0)))
                 .siloFloatingPanel()
+                .modifier(PanelIdentifier(id: accessibilityIdentifier))
                     .padding(.top, (proxy.size.height * 0.16).rounded())
                     .accessibilityAddTraits(.isModal)
             }
             .frame(width: proxy.size.width, height: proxy.size.height, alignment: .top)
+        }
+    }
+}
+
+/// Makes a panel one accessibility element that contains its controls, so its identifier names
+/// the panel and is not passed down to each control in it.
+private struct PanelIdentifier: ViewModifier {
+    let id: String?
+
+    func body(content: Content) -> some View {
+        if let id {
+            content
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier(id)
+        } else {
+            content
         }
     }
 }
@@ -106,6 +126,8 @@ struct PanelHeader<Trailing: View>: View {
     let title: String
     /// Escape presses the close button, even while an AppKit field holds the keyboard.
     var closesOnEscape: Bool = true
+    /// The close button's accessibility identifier.
+    var closeAccessibilityIdentifier: String? = nil
     let onClose: @MainActor () -> Void
     @ViewBuilder var trailing: Trailing
 
@@ -120,6 +142,7 @@ struct PanelHeader<Trailing: View>: View {
             Spacer(minLength: 8)
             trailing
             IconButton(symbol: "xmark", title: "Close (esc)") { onClose() }
+                .accessibilityIdentifier(ifSet: closeAccessibilityIdentifier)
                 .keyboardShortcut(closesOnEscape ? .cancelAction : nil)
         }
         .padding(.leading, 16)
@@ -129,8 +152,14 @@ struct PanelHeader<Trailing: View>: View {
 }
 
 extension PanelHeader where Trailing == EmptyView {
-    init(title: String, closesOnEscape: Bool = true, onClose: @escaping @MainActor () -> Void) {
-        self.init(title: title, closesOnEscape: closesOnEscape, onClose: onClose) { EmptyView() }
+    init(
+        title: String, closesOnEscape: Bool = true, closeAccessibilityIdentifier: String? = nil,
+        onClose: @escaping @MainActor () -> Void
+    ) {
+        self.init(
+            title: title, closesOnEscape: closesOnEscape, closeAccessibilityIdentifier: closeAccessibilityIdentifier,
+            onClose: onClose
+        ) { EmptyView() }
     }
 }
 

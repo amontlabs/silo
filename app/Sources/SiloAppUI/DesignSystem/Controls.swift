@@ -483,6 +483,8 @@ struct SiloTextField: View {
     /// Shows a button that empties the field while it has text.
     var clearable: Bool = false
     var focusOnAppear: Bool = false
+    /// Set on the text field alone, not on its Clear button.
+    var accessibilityIdentifier: String?
     var onSubmit: (@MainActor () -> Void)?
 
     @FocusState private var focused: Bool
@@ -510,6 +512,7 @@ struct SiloTextField: View {
                     .focused($focused)
                     .onSubmit { onSubmit?() }
                     .accessibilityLabel(placeholder)
+                    .accessibilityIdentifier(ifSet: accessibilityIdentifier)
             }
             .font(font)
             if clearable, !text.isEmpty {

@@ -55,13 +55,17 @@ struct SecretsPanel: View {
     }
 
     var body: some View {
-        FloatingPanelLayer(width: Self.width, onDismiss: close) {
+        FloatingPanelLayer(width: Self.width, onDismiss: close, accessibilityIdentifier: SiloAccessibilityID.panelSecrets) {
             VStack(alignment: .leading, spacing: 0) {
-                PanelHeader(title: "Secrets", closesOnEscape: confirmingDelete == nil && !adding, onClose: close) {
+                PanelHeader(
+                    title: "Secrets", closesOnEscape: confirmingDelete == nil && !adding,
+                    closeAccessibilityIdentifier: SiloAccessibilityID.panelSecretsClose, onClose: close
+                ) {
                     IconButton(symbol: "plus", title: "Add secret", isOn: adding) {
                         if adding { cancelAdd() } else { startAdd() }
                     }
                     .disabled(store.projection == nil)
+                    .accessibilityIdentifier(SiloAccessibilityID.panelSecretsAdd)
                 }
                 Hairline()
                 if adding {
@@ -158,10 +162,14 @@ struct SecretsPanel: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .top, spacing: 12) {
                 field("Name") {
-                    SiloTextField(placeholder: "github", text: $newName, monospaced: true, focusOnAppear: true)
+                    SiloTextField(
+                        placeholder: "github", text: $newName, monospaced: true, focusOnAppear: true,
+                        accessibilityIdentifier: SiloAccessibilityID.panelSecretsNameField)
                 }
                 field("Value") {
-                    SecureSecretField(handle: secretHandle, placeholder: "Paste or type the value")
+                    SecureSecretField(
+                        handle: secretHandle, placeholder: "Paste or type the value",
+                        accessibilityIdentifier: SiloAccessibilityID.panelSecretsValueField)
                 }
             }
             .disabled(addBusy)
@@ -169,7 +177,7 @@ struct SecretsPanel: View {
                 VStack(alignment: .leading, spacing: 6) {
                     SiloTextField(
                         placeholder: "api.github.com", text: $hostDraft, monospaced: true,
-                        onSubmit: commitHostDraft)
+                        accessibilityIdentifier: SiloAccessibilityID.panelSecretsHostsField, onSubmit: commitHostDraft)
                     .onChange(of: hostDraft) { _, draft in
                         if draft.contains(where: { $0 == "," || $0 == "\n" || $0 == " " }) { commitHostDraft() }
                     }
@@ -201,10 +209,12 @@ struct SecretsPanel: View {
                 Spacer(minLength: 0)
                 ActionButton(title: "Cancel", size: .compact) { cancelAdd() }
                     .keyboardShortcut(confirmingDelete == nil ? .cancelAction : nil)
+                    .accessibilityIdentifier(SiloAccessibilityID.panelSecretsCancelAdd)
                 ActionButton(title: "Add secret", role: .primary, size: .compact, isBusy: addBusy) {
                     addSecret()
                 }
                 .disabled(!canAdd && !addBusy)
+                .accessibilityIdentifier(SiloAccessibilityID.panelSecretsSubmitAdd)
             }
         }
         .padding(16)

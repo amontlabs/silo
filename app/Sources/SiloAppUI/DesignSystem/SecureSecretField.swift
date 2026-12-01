@@ -187,6 +187,7 @@ private struct SecretFieldRepresentable: NSViewRepresentable {
     let palette: Palette
     let compact: Bool
     let focusOnAppear: Bool
+    let accessibilityIdentifier: String?
     let onFocusChange: @MainActor (Bool) -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -244,6 +245,7 @@ private struct SecretFieldRepresentable: NSViewRepresentable {
         )
         field.isEnabled = context.environment.isEnabled
         field.setAccessibilityLabel(placeholder)
+        field.setAccessibilityIdentifier(accessibilityIdentifier)
         field.onFocusChange = onFocusChange
     }
 
@@ -285,6 +287,8 @@ struct SecureSecretField: View {
     let placeholder: String
     var compact: Bool = false
     var focusOnAppear: Bool = false
+    /// Set on the AppKit field itself, which is the element tools and VoiceOver reach.
+    var accessibilityIdentifier: String?
 
     @State private var focused = false
     @Environment(\.isEnabled) private var isEnabled
@@ -298,8 +302,10 @@ struct SecureSecretField: View {
                 palette: palette,
                 compact: compact,
                 focusOnAppear: focusOnAppear,
+                accessibilityIdentifier: accessibilityIdentifier,
                 onFocusChange: { focused = $0 }
             )
+            .accessibilityIdentifier(ifSet: accessibilityIdentifier)
             .frame(maxWidth: .infinity)
         }
         .onTapGesture { handle.focus() }

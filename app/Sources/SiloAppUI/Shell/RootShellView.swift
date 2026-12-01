@@ -299,6 +299,9 @@ private struct TopBar: View {
         .background(WindowDragHandle())
         .background(palette.plane)
         .siloAnimation(Motion.select, value: isFullScreen)
+        // One element that contains the bar's controls, so its identifier is not passed down.
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(SiloAccessibilityID.topBar)
     }
 
     private var trailingControls: some View {
@@ -306,6 +309,7 @@ private struct TopBar: View {
             IconButton(symbol: "plus", title: "New computer (⌘N)", isOn: shell.panel == .newComputer) {
                 shell.toggle(.newComputer)
             }
+            .accessibilityIdentifier(SiloAccessibilityID.topBarNewComputer)
             SecretsButton(store: store, shell: shell)
             JumpToButton(isOn: shell.panel == .jumpTo) {
                 shell.toggle(.jumpTo)
@@ -343,6 +347,7 @@ private struct OverviewPill: View {
         .help("Overview (⌘1)")
         .accessibilityLabel("Overview")
         .accessibilityValue(waiting == 1 ? "1 link waits for you" : waiting > 1 ? "\(waiting) links wait for you" : "")
+        .accessibilityIdentifier(SiloAccessibilityID.topBarOverview)
     }
 }
 
@@ -374,6 +379,7 @@ private struct SecretsButton: View {
         .help("Secrets (⌘5)")
         .accessibilityLabel("Secrets")
         .accessibilityValue(count > 0 ? "\(count)" : "")
+        .accessibilityIdentifier(SiloAccessibilityID.topBarSecrets)
     }
 }
 
@@ -400,6 +406,7 @@ private struct JumpToButton: View {
         .focusEffectDisabled()
         .help("Jump to (⌘K)")
         .accessibilityLabel("Jump to")
+        .accessibilityIdentifier(SiloAccessibilityID.topBarJumpTo)
     }
 }
 
@@ -459,6 +466,7 @@ private struct ConnectionButton: View {
         .focusEffectDisabled()
         .help(store.connectionMark.title)
         .accessibilityLabel("Engine \(store.connectionMark.title.lowercased())")
+        .accessibilityIdentifier(SiloAccessibilityID.topBarConnection)
         .popover(isPresented: $showsDetails, arrowEdge: .bottom) {
             ConnectionDetails(store: store)
         }

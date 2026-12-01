@@ -47,7 +47,7 @@ struct JumpToPalette: View {
         let items = matches
         let picked = Self.picked(in: items, id: pickedId)
 
-        FloatingPanelLayer(width: Self.width, onDismiss: close) {
+        FloatingPanelLayer(width: Self.width, onDismiss: close, accessibilityIdentifier: SiloAccessibilityID.panelJumpTo) {
             VStack(spacing: 0) {
                 field(items, picked: picked)
                 Hairline()
@@ -103,6 +103,7 @@ struct JumpToPalette: View {
                         return .handled
                     }
                     .accessibilityLabel("Jump to a computer, checkpoint or action")
+                    .accessibilityIdentifier(SiloAccessibilityID.panelJumpToField)
             }
             .font(.silo(.title))
             Keycap(text: "esc")

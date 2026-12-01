@@ -16,6 +16,7 @@ let package = Package(
     products: [
         .library(name: "SiloClient", targets: ["SiloClient"]),
         .library(name: "SiloAppCore", targets: ["SiloAppCore"]),
+        .library(name: "SiloAppUI", targets: ["SiloAppUI"]),
         .executable(name: "SiloApp", targets: ["SiloApp"]),
     ],
     targets: [
@@ -28,7 +29,11 @@ let package = Package(
         ),
         // The store and the view models: everything the views read, and no view.
         .target(name: "SiloAppCore", dependencies: ["SiloClient"]),
-        .executableTarget(name: "SiloApp", dependencies: ["SiloClient", "SiloAppCore"]),
+        // The views, the scenes and the app's delegate: everything the app shows, apart from the
+        // program, so tests can import them.
+        .target(name: "SiloAppUI", dependencies: ["SiloClient", "SiloAppCore"]),
+        // The program alone: its `@main` type shows the scenes of `SiloAppUI`.
+        .executableTarget(name: "SiloApp", dependencies: ["SiloClient", "SiloAppCore", "SiloAppUI"]),
         // What test targets share: the gate that runs one suite at a time on `libsilo_client`.
         .target(name: "SiloTestSupport", path: "Tests/SiloTestSupport"),
         .testTarget(
@@ -36,7 +41,7 @@ let package = Package(
             dependencies: ["SiloClient", "SiloTestSupport"],
             resources: [.copy("Fixtures")]
         ),
-        .testTarget(name: "SiloAppTests", dependencies: ["SiloAppCore", "SiloClient"]),
+        .testTarget(name: "SiloAppTests", dependencies: ["SiloAppCore", "SiloClient", "SiloAppUI"]),
         // End to end: the store, the client and the library against real engine programs, which
         // `Scripts/build-engine-lib.sh` and `zig build e2e-engine` build into `app/.zig-out`.
         .testTarget(name: "SiloE2ETests", dependencies: ["SiloAppCore", "SiloClient", "SiloTestSupport"]),
