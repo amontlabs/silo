@@ -153,8 +153,8 @@ public final class SiloStore {
         self.peerTabOrderKey = peerTabOrderKey
         self.tracer = tracer
         if let tracer, tracer.isEnabled {
-            // Held weakly: a store that is gone reports only that.
-            tracer.registerStateDumper(name: "store") { [weak self] in self?.traceState() ?? ["released": "true"] }
+            // Held weakly: a store that is gone is left out of every snapshot.
+            tracer.registerStateDumper(name: "store") { [weak self] in self?.traceState() }
         }
     }
 
@@ -253,9 +253,12 @@ public final class SiloStore {
         }
     }
 
-    private func traceAction(_ name: String, _ id: UInt64?, _ summary: ActionSummary, _ more: [String: String] = [:]) {
+    /// `more` is built only when the store's events are traced.
+    private func traceAction(
+        _ name: String, _ id: UInt64?, _ summary: ActionSummary, _ more: @autoclosure () -> [String: String] = [:]
+    ) {
         tracer?.record(category: .store, name: name, fields: {
-            var fields = more
+            var fields = more()
             fields["kind"] = summary.kind.rawValue
             if let id { fields["action"] = String(id) }
             if let c = summary.computer { fields["computer"] = String(c) }
