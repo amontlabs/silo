@@ -8,5 +8,6 @@
     "silo-command-reads-the-app",
     "one-name-per-concept"
   ],
-  "verdict": "take"
+  "verdict": "take",
+  "replaced_by": "mvp-api-v2"
 }
