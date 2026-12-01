@@ -1,6 +1,7 @@
 import Foundation
 import SiloAppCore
 import SiloClient
+import SwiftUI
 import Testing
 
 @testable import SiloAppUI
@@ -91,7 +92,24 @@ import Testing
     @Test func aFailedRecheckIsNotShownAsIntact() {
         let error = SiloError.decodingFailed("log_damaged")
         let state = LoadState(value: Self.verify(ok: true, lines: 12), error: error)
-        #expect(RecordVerifyStatus.of(state, head: Self.head(12)) == .unreadable(error.userMessage))
+        #expect(RecordVerifyStatus.of(state, head: Self.head(12)) == .unreadable(text: error.userMessage, help: RecordVerifyStatus.unreadableHelp))
+    }
+
+    /// A check that gave no answer says the engine's message under the row and keeps its
+    /// tooltip to six words, however long that message is.
+    @Test func aCheckWithoutAnAnswerKeepsItsTooltipShort() {
+        let long = String(repeating: "the engine said something long ", count: 8)
+        let unsupported = LoadState<RecordVerify>(unsupportedReason: long)
+        let failed = LoadState<RecordVerify>(error: SiloError.decodingFailed(long))
+        for state in [unsupported, failed] {
+            switch RecordVerifyStatus.of(state, head: nil) {
+            case .unsupported(let text, let help)?, .unreadable(let text, let help)?:
+                #expect(text.count > help.count, "the full message stays on the line")
+                #expect(help.split(separator: " ").count <= 6, "\(help)")
+            default:
+                Issue.record("no status for \(state)")
+            }
+        }
     }
 
     @Test func theHeadIsNamedOnlyWhenTheCheckEndedAtIt() {
@@ -129,10 +147,10 @@ import Testing
             fields: ["host": "\(text).example.com"])
     }
 
-    static func key(_ lines: [RecordLine], search: String = "", pill: RecordPill = .all) -> RecorderKey {
+    static func key(_ lines: [RecordLine], search: String = "", pill: RecordPill = .all, version: UInt64 = 1) -> RecorderKey {
         RecorderKey(
             count: lines.count, firstSeq: lines.first?.seq, lastSeq: lines.last?.seq, shown: lines.count,
-            digest: RecorderModel.digest(lines), epoch: 1, window: .live,
+            versions: [version], epoch: 1, window: .live,
             pill: pill, search: search)
     }
 
@@ -148,13 +166,29 @@ import Testing
         }
     }
 
-    /// A line read again with other content at the same number changes the key.
-    @Test func theKeyFollowsWhatTheLinesSay() {
-        let before = [Self.recordLine(1), Self.recordLine(2, text: "b")]
-        let after = [Self.recordLine(1), Self.recordLine(2, text: "c")]
-        #expect(RecorderModel.digest(before) != RecorderModel.digest(after))
-        #expect(RecorderModel.digest(before) == RecorderModel.digest([Self.recordLine(1), Self.recordLine(2, text: "b")]))
-        #expect(Self.key(before) != Self.key(after))
+    /// A line read again with other content at the same number changes the key through the
+    /// record's version, not through the lines.
+    @Test func theKeyFollowsTheRecordsVersion() {
+        let lines = [Self.recordLine(1), Self.recordLine(2, text: "b")]
+        #expect(Self.key(lines, version: 1) != Self.key(lines, version: 2))
+        #expect(Self.key(lines, version: 3) == Self.key(lines, version: 3))
+    }
+
+    /// Texts that differ only in how an accent is written are equal as `String`s but are other
+    /// bytes, and a row of one is never reused for the other.
+    @Test func rowsAreReusedOnlyForTheSameBytes() async throws {
+        let composed = "caf\u{E9}", decomposed = "cafe\u{301}"
+        #expect(composed == decomposed, "Swift's String equality is canonical")
+        #expect(!RecorderModel.sameBytes(composed, decomposed))
+        #expect(RecorderModel.sameBytes(composed, "caf\u{E9}"))
+
+        let first = [Self.recordLine(1, text: composed)]
+        let second = [Self.recordLine(1, text: decomposed), Self.recordLine(2)]
+        try #require(!RecorderModel.sameBytes(first[0].raw, second[0].raw), "the line was read again with other bytes")
+        let one = try #require(await RecorderModel.build(lines: first, key: Self.key(first), version: 1))
+        let two = try #require(await RecorderModel.build(lines: second, key: Self.key(second, version: 2), version: 2, reusing: one.built))
+        #expect(RecorderModel.sameBytes(two.rows[0].line.raw, second[0].raw), "the row shows the bytes read last")
+        #expect(!RecorderModel.isAppend(old: one.rows, new: two.rows), "a row with other bytes is not an append")
     }
 
     /// A build keeps the rows of lines that did not change and works out the rest again.
@@ -186,6 +220,33 @@ import Testing
         #expect(!RecorderModel.isAppend(old: [all[0], all[2]], new: all), "a row in the middle moved")
         #expect(!RecorderModel.isAppend(old: [], new: all))
         #expect(!RecorderModel.isAppend(old: all, new: all))
+    }
+
+    /// Under Increase Contrast the edge of the receipt's region on the spine stands out from its
+    /// wash at 3.5:1 or more, on either surface, in both schemes, held or not.
+    @Test func theSpineRegionsEdgeHoldsUnderIncreaseContrast() {
+        func over(_ top: Swatch, _ base: [Double]) -> [Double] {
+            [top.red, top.green, top.blue].enumerated().map { $1 * top.alpha + base[$0] * (1 - top.alpha) }
+        }
+        func luminance(_ c: [Double]) -> Double {
+            let l = c.map { $0 <= 0.03928 ? $0 / 12.92 : pow(($0 + 0.055) / 1.055, 2.4) }
+            return 0.2126 * l[0] + 0.7152 * l[1] + 0.0722 * l[2]
+        }
+        func ratio(_ a: [Double], _ b: [Double]) -> Double {
+            let (hi, lo) = (max(luminance(a), luminance(b)), min(luminance(a), luminance(b)))
+            return (hi + 0.05) / (lo + 0.05)
+        }
+        for scheme in [ColorScheme.light, .dark] {
+            let palette = Palette(scheme: scheme, highContrast: true)
+            for surface in [palette.swatch(.canvas), palette.swatch(.plane)] {
+                for (body, held) in [(false, false), (true, false), (true, true)] {
+                    let colors = SpineRegionColors(palette: palette, body: body, isHeld: held)
+                    let wash = colors.fills.reduce([surface.red, surface.green, surface.blue]) { over($1, $0) }
+                    let value = ratio(over(colors.edge, wash), wash)
+                    #expect(value >= 3.5, "\(scheme) \(surface.hex) body \(body) held \(held): \(value)")
+                }
+            }
+        }
     }
 
     /// The inspector is as wide as its widest line, wherever that line is.

@@ -494,13 +494,19 @@ private struct ComputerActionsButton: View {
 enum RecordVerifyStatus: Equatable {
     case intact(text: String, help: String)
     case failed(text: String, help: String)
-    case unsupported(String)
-    case unreadable(String)
+    /// The engine's reason is the text; the tooltip stays a short summary.
+    case unsupported(text: String, help: String)
+    case unreadable(text: String, help: String)
+
+    /// Tooltips of a check that did not give an answer. Each is at most six words: the engine's
+    /// own message, which can be long, is the line under the row.
+    static let unsupportedHelp = "This engine cannot verify records"
+    static let unreadableHelp = "The record could not be checked"
 
     static func of(_ verify: LoadState<RecordVerify>?, head: RecordHead?) -> RecordVerifyStatus? {
         guard let verify else { return nil }
-        if let error = verify.error { return .unreadable(error.userMessage) }
-        if let reason = verify.unsupportedReason { return .unsupported(reason) }
+        if let error = verify.error { return .unreadable(text: error.userMessage, help: unreadableHelp) }
+        if let reason = verify.unsupportedReason { return .unsupported(text: reason, help: unsupportedHelp) }
         guard let result = verify.value else { return nil }
         if result.ok {
             let text = result.checkedLines == 1 ? "Intact · 1 line" : "Intact · \(result.checkedLines.formatted()) lines"
@@ -555,10 +561,10 @@ private struct VerifyRecordRow: View {
             line(symbol: "checkmark.circle.fill", color: palette.emeraldText, textColor: palette.ink2, text: text, help: help)
         case .failed(let text, let help):
             line(symbol: "xmark.octagon.fill", color: palette.crimsonText, textColor: palette.crimsonText, text: text, help: help)
-        case .unsupported(let reason):
-            line(symbol: "info.circle", color: palette.ink2, textColor: palette.ink2, text: reason, help: reason)
-        case .unreadable(let message):
-            line(symbol: "exclamationmark.triangle", color: palette.crimsonText, textColor: palette.crimsonText, text: message, help: message)
+        case .unsupported(let text, let help):
+            line(symbol: "info.circle", color: palette.ink2, textColor: palette.ink2, text: text, help: help)
+        case .unreadable(let text, let help):
+            line(symbol: "exclamationmark.triangle", color: palette.crimsonText, textColor: palette.crimsonText, text: text, help: help)
         case nil:
             EmptyView()
         }
@@ -1391,6 +1397,14 @@ enum WorkspaceScoping {
             (store.recordsByComputer[segment.computer]?.value?.lines ?? []).filter(segment.contains)
         }
         return above + all.filter(window.contains)
+    }
+
+    /// The versions of the records `lines` reads for the same window, in the same order: they
+    /// change whenever those lines may, and reading them costs nothing per line.
+    static func recordVersions(store: SiloStore, computer: UInt64, window: WorkspaceWindow) -> [UInt64] {
+        let own = store.recordVersion(of: computer)
+        if window.isLive { return [own] }
+        return window.ancestors.map { store.recordVersion(of: $0.computer) } + [own]
     }
 }
 

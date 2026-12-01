@@ -317,7 +317,8 @@ struct FlightRecorderView: View {
         let log = span.state?.value
         let key = RecorderKey(
             count: log?.lines.count ?? 0, firstSeq: log?.lines.first?.seq, lastSeq: log?.lines.last?.seq,
-            shown: span.receiptLines.count, digest: RecorderModel.digest(span.receiptLines), epoch: store.epoch,
+            shown: span.receiptLines.count,
+            versions: WorkspaceScoping.recordVersions(store: store, computer: computerId, window: span.window), epoch: store.epoch,
             window: span.window, pill: pill, search: search.trimmingCharacters(in: .whitespaces))
         let isCurrent = model.key == key
         VStack(spacing: 0) {
@@ -336,11 +337,17 @@ struct FlightRecorderView: View {
                     if let selection, let row = model.row(selection) {
                         let height = inspectorHeight(available: available)
                         InspectorSplitter(height: height) { wanted in
+                            // A drag that outlives its line moves nothing.
+                            guard self.selection == selection else { return }
                             dragHeight = RecorderLayout.clamp(wanted, available: available)
                         } onEnd: {
+                            guard self.selection == selection else { return }
                             if let dragHeight { storedHeight = Double(dragHeight) }
                             dragHeight = nil
                         }
+                        // The edge is a new one for each line, so a drag started on one line
+                        // ends with it: another line never takes that drag's height.
+                        .id(selection)
                         // A drag cut short, by the line leaving the table, keeps no height.
                         .onDisappear { dragHeight = nil }
                         RecordInspector(row: row.row, from: WorkspaceScoping.otherComputer(row.line, shown: computerId, store: store))
@@ -473,9 +480,10 @@ struct RecorderKey: Hashable, Sendable {
     let lastSeq: UInt64?
     /// How many lines the span holds, those of the computers above this one too.
     let shown: Int
-    /// The lines of the span themselves, so a line read again with other content at the same
-    /// number counts as a change.
-    let digest: Int
+    /// The versions of the records the span reads (`WorkspaceScoping.recordVersions`), so a line
+    /// read again with other content at the same number counts as a change without the main
+    /// actor reading every line.
+    let versions: [UInt64]
     let epoch: UInt64
     let window: WorkspaceWindow
     let pill: RecordPill
@@ -574,20 +582,14 @@ struct RecorderModel: Sendable {
     /// the same text.
     nonisolated static func isAppend(old: [DisplayRow], new: [DisplayRow]) -> Bool {
         guard !old.isEmpty, new.count > old.count else { return false }
-        return old.indices.allSatisfy { new[$0].id == old[$0].id && new[$0].line.raw == old[$0].line.raw }
+        return old.indices.allSatisfy { new[$0].id == old[$0].id && sameBytes(new[$0].line.raw, old[$0].line.raw) }
     }
 
-    /// A digest of `lines`: which lines they are and what each says.
-    nonisolated static func digest(_ lines: [RecordLine]) -> Int {
-        var hasher = Hasher()
-        hasher.combine(lines.count)
-        for line in lines {
-            hasher.combine(line.computer)
-            hasher.combine(line.seq)
-            var raw = line.raw
-            raw.withUTF8 { hasher.combine(bytes: UnsafeRawBufferPointer($0)) }
-        }
-        return hasher.finalize()
+    /// Whether two texts are the same bytes. `String`'s `==` takes texts that differ only in how
+    /// an accent is written (`é` as one character, or `e` and a combining accent) as equal; a
+    /// line whose bytes changed must still be worked out again.
+    nonisolated static func sameBytes(_ lhs: String, _ rhs: String) -> Bool {
+        lhs.utf8.elementsEqual(rhs.utf8)
     }
 
     /// Where a line goes among `rows`: its own index, else that of the first later line of
@@ -615,7 +617,7 @@ struct RecorderModel: Sendable {
         for (index, line) in lines.enumerated() {
             if index & 255 == 0, Task.isCancelled { return nil }
             let id = RecordLineID(scope: line.computer, seq: line.seq)
-            let kept = previous[id].flatMap { $0.line.raw == line.raw ? $0 : nil }
+            let kept = previous[id].flatMap { sameBytes($0.line.raw, line.raw) ? $0 : nil }
             if !query.isEmpty, !line.raw.localizedStandardContains(query) {
                 if let kept { built[id] = kept }
                 continue
@@ -705,11 +707,11 @@ private struct VerifyReadout: View {
         case .failed(let text, let help):
             StatusBadge(text: text, tone: .alert)
                 .help(help)
-        case .unreadable(let message):
+        case .unreadable(let message, let help):
             Image(systemName: "exclamationmark.triangle")
                 .font(.system(size: 10, weight: .medium))
                 .foregroundStyle(palette.crimsonText)
-                .help("Record could not be checked")
+                .help(help)
                 .accessibilityLabel(message)
         case .intact, .unsupported, nil:
             EmptyView()
@@ -822,9 +824,10 @@ private final class InspectorRenderCache {
     /// The advance of one character of the inspector's font.
     private static let advance: CGFloat = ("0" as NSString).size(withAttributes: [.font: NSFont.siloMono(.body)]).width
 
-
     static func of(_ row: PresentedRecordLine, palette: Palette) -> InspectorRenderCache {
-        if let current, current.id == row.id, current.palette == palette, current.raw == row.line.raw { return current }
+        if let current, current.id == row.id, current.palette == palette, RecorderModel.sameBytes(current.raw, row.line.raw) {
+            return current
+        }
         let next = InspectorRenderCache(row, palette: palette)
         current = next
         return next

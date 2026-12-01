@@ -1068,6 +1068,44 @@ final class Harness {
         await h.stop()
     }
 
+    /// A computer's record version changes when a read brings other lines, stays when a read
+    /// brings nothing new, never comes back to a number given before, and goes with the record.
+    @Test func theRecordVersionFollowsTheLinesHeld() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await computer(h)
+        let store = h.store
+        func settled() -> Bool {
+            let records = store.recordsByComputer[c]
+            return records?.isLoading == false
+                && records?.value?.lines.count == h.engine.locked { h.engine.recordLines(c).count }
+        }
+        try await h.eventually("the record read after the setup") { settled() }
+        let first = store.recordVersion(of: c)
+        #expect(first > 0, "a record that holds lines has a version")
+
+        #expect(await store.loadRecords(computer: c))
+        #expect(store.recordVersion(of: c) == first, "a read that brings nothing new keeps the version")
+
+        _ = try await checkpoint(h, c)
+        #expect(await store.loadRecords(computer: c))
+        try await h.eventually("the record read after the checkpoint") { settled() }
+        let second = store.recordVersion(of: c)
+        #expect(second > first, "new lines give a new version")
+
+        h.engine.autoFinish = true
+        await store.perform(.drop(computer: c))
+        try await h.converge("dropped")
+        #expect(store.recordVersion(of: c) == 0 && store.recordVersionByComputer[c] == nil, "the version goes with the record")
+
+        let other = try await computer(h, "other")
+        try await h.eventually("the other record read") {
+            store.recordsByComputer[other]?.value?.lines.isEmpty == false
+        }
+        #expect(store.recordVersion(of: other) > second, "a number is never given twice")
+        await h.stop()
+    }
+
     /// History lists each engine event once, with only real calls as reverts, bound to the
     /// history they were offered in.
     @Test func historyComesFromRealEventsWithRealReverts() async throws {

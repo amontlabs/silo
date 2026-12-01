@@ -95,6 +95,23 @@ import Testing
         #expect(!away.pane && !away.checkpoint)
     }
 
+    /// A checkpoint picked and scrolled out of view leaves the ring round the whole pane, so the
+    /// keyboard's focus always shows.
+    @Test func theTimelineRingsThePaneWhenThePickedCheckpointIsScrolledAway() {
+        let picked = TimelineSelection.checkpoint(TimelineNodeKey(lane: 1, checkpoint: 4))
+        let away = TimelineCanvas.focusCue(focused: true, selection: picked, isKeyboardNavigating: true, selectionInView: false)
+        #expect(away.pane && !away.checkpoint)
+        let clicked = TimelineCanvas.focusCue(focused: true, selection: picked, isKeyboardNavigating: false, selectionInView: false)
+        #expect(!clicked.pane && !clicked.checkpoint)
+
+        let visible = CGRect(x: 100, y: 50, width: 400, height: 300)
+        #expect(TimelineCanvas.isInView(CGPoint(x: 300, y: 200), visible: visible))
+        #expect(TimelineCanvas.isInView(CGPoint(x: 100, y: 350), visible: visible), "on the edge still shows")
+        #expect(!TimelineCanvas.isInView(CGPoint(x: 60, y: 200), visible: visible), "scrolled off to the left")
+        #expect(!TimelineCanvas.isInView(CGPoint(x: 300, y: 400), visible: visible), "scrolled off below")
+        #expect(TimelineCanvas.isInView(CGPoint(x: 900, y: 900), visible: .zero), "nothing measured yet")
+    }
+
     /// Glass only on macOS 26, and never under Reduce Transparency or Increase Contrast.
     @Test func glassGivesWayToTransparencyAndContrastSettings() {
         #expect(!SiloGlass.isEnabled(reduceTransparency: true, highContrast: false))

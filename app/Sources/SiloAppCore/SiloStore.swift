@@ -50,6 +50,11 @@ public final class SiloStore {
     public private(set) var engineStatus: LoadState<EngineStatus> = .idle
     public private(set) var checkpointsByComputer: [UInt64: LoadState<[CheckpointRow]>] = [:]
     public private(set) var recordsByComputer: [UInt64: LoadState<RecordLog>] = [:]
+    /// Per computer, a number that changes whenever the lines held of its record change, so a
+    /// view tells a new record from the one it worked from without reading every line. Each
+    /// change takes the next number of `lastRecordVersion`, so a number is never given twice,
+    /// even to a record dropped and read again. A computer with no entry holds no line.
+    public private(set) var recordVersionByComputer: [UInt64: UInt64] = [:]
     /// The engine's own record, which holds every event: the secrets' too, and those of
     /// computers dropped before the app started.
     public private(set) var engineRecord: LoadState<RecordLog> = .idle
@@ -125,6 +130,8 @@ public final class SiloStore {
     /// and of the last one kept.
     @ObservationIgnored private var recordReadsAsked: [UInt64: UInt64] = [:]
     @ObservationIgnored private var recordReadsKept: [UInt64: UInt64] = [:]
+    /// The last number given in `recordVersionByComputer`. It only goes up.
+    @ObservationIgnored private var lastRecordVersion: UInt64 = 0
     /// The key of the engine's own record in `recordReadsAsked` and `recordReadsKept`: the
     /// engine numbers computers from 1.
     private static let engineScope: UInt64 = 0
@@ -375,7 +382,9 @@ public final class SiloStore {
             if d.keys.contains(where: { !kept.contains($0) }) { d = d.filter { kept.contains($0.key) } }
         }
         keep(&checkpointsByComputer)
-        keep(&recordsByComputer, present.union(ancestorsOfPresent(present)))
+        let recordsKept = present.union(ancestorsOfPresent(present))
+        keep(&recordsByComputer, recordsKept)
+        keep(&recordVersionByComputer, recordsKept)
         keep(&recordVerifyByComputer)
         keep(&recordHeadByComputer)
         keep(&hostsByComputer)
@@ -418,6 +427,7 @@ public final class SiloStore {
     private func wipeHistory(for history: String) {
         checkpointsByComputer = [:]
         recordsByComputer = [:]
+        recordVersionByComputer = [:]
         engineRecord = .idle
         recordVerifyByComputer = [:]
         recordHeadByComputer = [:]
@@ -750,9 +760,25 @@ public final class SiloStore {
         body(&recordsByComputer[computer, default: .idle])
     }
 
+    /// The version of the record of `computer` (see `recordVersionByComputer`): 0 while it holds
+    /// no line.
+    public func recordVersion(of computer: UInt64) -> UInt64 {
+        recordVersionByComputer[computer] ?? 0
+    }
+
+    /// Gives the record of `computer` the next version, while the store keeps it.
+    private func recordLinesChanged(_ computer: UInt64) {
+        guard keepsRecord(of: computer) else { return }
+        lastRecordVersion += 1
+        recordVersionByComputer[computer] = lastRecordVersion
+    }
+
     private func recordsNow(_ computer: UInt64?, full: Bool) async -> Bool {
         let key = computer ?? Self.engineScope
         let held = full ? nil : recordState(computer)?.value
+        // What the read starts from. If the record changed before the answer lands, the answer
+        // replaces lines other than `held`, so it is a change even when it adds nothing to them.
+        let versionAsked = computer.map(recordVersion(of:))
         let number = (recordReadsAsked[key] ?? 0) + 1
         let query = RecordQuery(computer: computer, sinceNs: held?.lastTimeNs)
         let kept = await auxRead(
@@ -760,7 +786,9 @@ public final class SiloStore {
                 let lines = try client.recordQuery(query)
                 var log = held ?? RecordLog()
                 log.merge(lines)
-                return RecordRead(log: log, items: HistoryBuilder.recordItems(log.lines))
+                // Compared off the main actor; a merge that adds nothing keeps the same buffer,
+                // which compares at once.
+                return RecordRead(log: log, items: HistoryBuilder.recordItems(log.lines), changed: log != held)
             },
             begin: {
                 recordReadsAsked[key] = number
@@ -773,12 +801,16 @@ public final class SiloStore {
                 case .success(let read):
                     updateRecordState(computer) { $0.finish(.success(read.log)) }
                     if let computer {
+                        if read.changed || recordVersion(of: computer) != versionAsked { recordLinesChanged(computer) }
                         recordItemsByComputer[computer] = read.items
                     } else {
                         engineRecordItems = read.items
                     }
                 case .failure(let e):
+                    let hadLines = recordState(computer)?.value != nil
                     updateRecordState(computer) { $0.finish(.failure(e)) }
+                    // An answer that the engine does not support this drops the lines held.
+                    if let computer, hadLines, recordState(computer)?.value == nil { recordLinesChanged(computer) }
                 }
             },
             abandon: {
@@ -796,6 +828,8 @@ public final class SiloStore {
     private struct RecordRead: Sendable {
         let log: RecordLog
         let items: [HistoryBuilder.Item]
+        /// Whether `log` holds other lines than the read started from.
+        let changed: Bool
     }
 
     @discardableResult

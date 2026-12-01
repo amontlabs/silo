@@ -910,7 +910,7 @@ private struct TimelineBody: View {
                     palette.plane.frame(width: railWidth)
                     Hairline(vertical: true)
                     TimelineCanvas(
-                        scene: scene, viewport: viewport, selection: selection, compare: compare,
+                        scene: scene, viewport: viewport, viewportWidth: graphWidth, selection: selection, compare: compare,
                         dimmed: compare?.target == nil ? ineligible : [], focused: focused)
                 }
             }
@@ -1501,6 +1501,8 @@ final class TimelinePaintCache {
 struct TimelineCanvas: View {
     let scene: TimelineScene
     let viewport: TimelineViewport
+    /// The width of the graph on screen.
+    let viewportWidth: CGFloat
     let selection: TimelineSelection?
     let compare: TimelineCompare?
     /// The checkpoints a receipt being picked cannot end on.
@@ -1514,8 +1516,10 @@ struct TimelineCanvas: View {
         // While the keyboard moves focus, Tab reaching the timeline shows where the keys act: a
         // ring round the selected checkpoint when one is picked, else round the whole pane. A
         // click never draws either.
+        let keyboard = KeyboardFocusTracker.shared.isKeyboardNavigating
         let cue = TimelineCanvas.focusCue(
-            focused: focused, selection: selection, isKeyboardNavigating: KeyboardFocusTracker.shared.isKeyboardNavigating)
+            focused: focused, selection: selection, isKeyboardNavigating: keyboard,
+            selectionInView: selectionInView(keyboard: keyboard))
         let key = TimelinePaintCache.Key(
             generation: scene.generation, selection: selection, compare: compare, hovered: hovered,
             dimmed: dimmed, ring: cue.pane, selectionRing: cue.checkpoint)
@@ -1523,15 +1527,33 @@ struct TimelineCanvas: View {
         TimelineCanvasLayer(scene: scene, state: state, viewport: viewport)
     }
 
+    /// Whether the checkpoint picked is in the part of the graph on screen. Where the graph is
+    /// scrolled is read only while the ring could go round that checkpoint, so scrolling works
+    /// nothing out here otherwise.
+    private func selectionInView(keyboard: Bool) -> Bool {
+        guard focused, keyboard, case .checkpoint(let picked)? = selection, let node = scene.node(picked) else { return true }
+        let visible = CGRect(x: viewport.x, y: viewport.y, width: viewportWidth, height: viewport.height)
+        return TimelineCanvas.isInView(node.point, visible: visible)
+    }
+
     /// Which keyboard focus ring the timeline draws: round the selected checkpoint, or round
-    /// the whole pane when nothing or a computer is picked. None unless the timeline has the
-    /// focus and the person moves with the keyboard.
+    /// the whole pane when nothing or a computer is picked, or when the checkpoint picked is
+    /// scrolled out of view, so the focus always shows. None unless the timeline has the focus
+    /// and the person moves with the keyboard.
     static func focusCue(
-        focused: Bool, selection: TimelineSelection?, isKeyboardNavigating: Bool
+        focused: Bool, selection: TimelineSelection?, isKeyboardNavigating: Bool, selectionInView: Bool = true
     ) -> (pane: Bool, checkpoint: Bool) {
         guard focused, isKeyboardNavigating else { return (false, false) }
-        if case .checkpoint? = selection { return (false, true) }
+        if case .checkpoint? = selection, selectionInView { return (false, true) }
         return (true, false)
+    }
+
+    /// Whether a checkpoint at `point` is in the part of the graph on screen, `visible`. A side
+    /// not measured yet (0 or less) counts as showing it.
+    static func isInView(_ point: CGPoint, visible: CGRect) -> Bool {
+        let inWidth = visible.width <= 0 || (point.x >= visible.minX && point.x <= visible.maxX)
+        let inHeight = visible.height <= 0 || (point.y >= visible.minY && point.y <= visible.maxY)
+        return inWidth && inHeight
     }
 
     private func paintState(hovered: TimelineScene.Target?, ring: Bool, selectionRing: Bool) -> TimelinePaintState {

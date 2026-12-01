@@ -640,6 +640,27 @@ struct SpineLine {
     }
 }
 
+/// The colors of the receipt's region on the spine: washes laid one over the other, bottom
+/// first, and the edge drawn round them. Under Increase Contrast the wash is deeper and the edge
+/// is the amber made for text, so the edge stands out from the wash at 3.5:1 or more in both
+/// schemes, also while the region is held; the plain amber reaches only 2.9:1 on the light wash.
+struct SpineRegionColors {
+    let fills: [Swatch]
+    let edge: Swatch
+    let edgeWidth: CGFloat
+
+    /// `body`: the pointer is on the region or holds it; `isHeld`: it is being dragged.
+    init(palette: Palette, body: Bool, isHeld: Bool) {
+        let amber = palette.swatch(.amber)
+        var fills = [palette.swatch(.amberWash)]
+        if palette.highContrast { fills.append(amber.opacity(0.14)) }
+        if body { fills.append(amber.opacity(isHeld ? 0.16 : 0.09)) }
+        self.fills = fills
+        edge = palette.highContrast ? palette.swatch(.amberText) : amber.opacity(0.5)
+        edgeWidth = palette.highContrast ? 1.5 : 1
+    }
+}
+
 /// Draws the spine: a calm track, the receipt as an amber region with an edge to hold at each
 /// end, one mark per checkpoint shaped by how it was taken, and for a fork the base computer's line
 /// below with its checkpoint.
@@ -697,18 +718,11 @@ private struct SpinePicture {
     private func drawRegion(_ region: SpineRegion, in context: inout GraphicsContext, centerY: CGFloat) {
         let rect = line.band(region, centerY: centerY)
         let shape = Path(roundedRect: rect, cornerRadius: Metrics.Radius.badge, style: .continuous)
-        context.fill(shape, with: .color(palette.amberWash))
-        // Under Increase Contrast the wash is deeper and the edge is the full amber, so the
-        // region stands out from the track at 3.5:1 or more.
-        if palette.highContrast {
-            context.fill(shape, with: .color(palette.amber.opacity(0.14)))
+        let colors = SpineRegionColors(palette: palette, body: grip == .body, isHeld: isHeld)
+        for fill in colors.fills {
+            context.fill(shape, with: .color(fill.color))
         }
-        if grip == .body {
-            context.fill(shape, with: .color(palette.amber.opacity(isHeld ? 0.16 : 0.09)))
-        }
-        context.stroke(
-            shape, with: .color(palette.highContrast ? palette.amber : palette.amber.opacity(0.5)),
-            lineWidth: palette.highContrast ? 1.5 : 1)
+        context.stroke(shape, with: .color(colors.edge.color), lineWidth: colors.edgeWidth)
         if region.start != SpineLine.elsewhere {
             drawHandle(x: rect.minX, centerY: centerY, isActive: grip == .start, in: &context)
         }
