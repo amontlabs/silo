@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const api = @import("engine").api;
+const printable = @import("printable.zig");
 
 pub const Stringify = std.json.Stringify;
 pub const Error = Stringify.Error;
@@ -46,7 +47,10 @@ pub const Filter = struct {
     gpa: std.mem.Allocator,
 };
 
-/// Writes a string value, through `filter` when there is one.
+/// Writes a string value, through `filter` when there is one: always a JSON string of valid
+/// UTF-8, every control character, DEL, C1 control and invisible character escaped as
+/// `\uXXXX`, and every byte that is not UTF-8 written as U+FFFD, so that no text reaches a
+/// terminal or a reader of the JSON as a command, and none is written as an array of numbers.
 pub fn writeString(jw: *Stringify, text: []const u8, filter: ?Filter) Error!void {
     if (filter) |f| {
         const changed = f.filter_fn(f.ctx, f.gpa, text) catch |err| switch (err) {
@@ -57,10 +61,36 @@ pub fn writeString(jw: *Stringify, text: []const u8, filter: ?Filter) Error!void
                 std.crypto.secureZero(u8, owned);
                 f.gpa.free(owned);
             }
-            return jw.write(owned);
+            return writeSafe(jw, owned);
         }
     }
-    try jw.write(text);
+    try writeSafe(jw, text);
+}
+
+fn writeSafe(jw: *Stringify, text: []const u8) Error!void {
+    try jw.beginWriteRaw();
+    try writeStringLiteral(jw.writer, text);
+    jw.endWriteRaw();
+}
+
+/// `text` as a JSON string, quotes and all, as `writeString` writes it.
+pub fn writeStringLiteral(w: *std.Io.Writer, text: []const u8) Error!void {
+    try w.writeByte('"');
+    var it: printable.Iterator = .{ .bytes = text };
+    while (it.next()) |item| switch (item) {
+        .byte => try w.writeAll("\\ufffd"),
+        .char => |c| switch (c.cp) {
+            '"' => try w.writeAll("\\\""),
+            '\\' => try w.writeAll("\\\\"),
+            '\n' => try w.writeAll("\\n"),
+            '\r' => try w.writeAll("\\r"),
+            '\t' => try w.writeAll("\\t"),
+            0x08 => try w.writeAll("\\b"),
+            0x0c => try w.writeAll("\\f"),
+            else => if (printable.isShown(c.cp)) try w.writeAll(c.bytes) else try printable.writeJsonEscape(w, c.cp),
+        },
+    };
+    try w.writeByte('"');
 }
 
 /// Writes `v` as one JSON value.
@@ -274,4 +304,26 @@ test "a time that is not a real instant of the clock is refused, never a panic" 
         const t = prng.random().intRangeAtMost(i64, 0, std.math.maxInt(i64));
         try std.testing.expectEqual(@as(?i64, t), parseRfc3339(rfc3339(&buf, t)));
     }
+}
+
+test "a string is written as JSON of valid UTF-8 that shows no control or invisible character" {
+    const gpa = std.testing.allocator;
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    var jw: Stringify = .{ .writer = &aw.writer };
+    try jw.beginArray();
+    for ([_][]const u8{
+        "ok\xffbad",              "c1:\xc2\x9b",         "bidi:\u{202e}",       "del:\x7f",
+        "esc:\x1b \"q\" \\ \n\t", "tag:\u{e0041}",       "caf\u{e9} \u{1f600}", "cut:\xe2\x80",
+        "zw:\u{200b}\u{feff}",    "ls:\u{2028}\u{2029}", "shy:\u{ad}",
+    }) |text| try writeString(&jw, text, null);
+    try jw.endArray();
+    try std.testing.expectEqualStrings(
+        \\["ok\ufffdbad","c1:\u009b","bidi:\u202e","del:\u007f","esc:\u001b \"q\" \\ \n\t","tag:\udb40\udc41","café 😀","cut:\ufffd\ufffd","zw:\u200b\ufeff","ls:\u2028\u2029","shy:\u00ad"]
+    , aw.written());
+    // A Text of the protocol goes the same way.
+    const label = try api.Label.init("x\xc2\x9by");
+    const out = try alloc(gpa, api.Label, &label);
+    defer gpa.free(out);
+    try std.testing.expectEqualStrings("\"x\\u009by\"", out);
 }

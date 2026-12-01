@@ -84,12 +84,15 @@ import Testing
                 ["kind": "file_change", "text": "wrote src/login.ts"],
                 ["kind": "gap", "text": "no line from 10:01 to 10:02"],
             ],
+            "omitted_facts": 3,
         ] as [String: Any])
         let presentation = ReceiptPresentation(detail: detail)
         #expect(presentation.verifiedFacts.map(\.kind) == [.fact, .fact, .gap])
         #expect(presentation.verifiedFacts.allSatisfy { $0.kind != .report && $0.kind != .opinion })
         #expect(presentation.verifiedFacts.last?.visual.badgeText == "RECORD GAP")
-        #expect(Mirror(reflecting: presentation).children.map(\.label) == ["summary", "verifiedFacts"])
+        // The facts the engine left out are counted, never shown as a fact or a gap.
+        #expect(presentation.omittedFacts == 3)
+        #expect(Mirror(reflecting: presentation).children.map(\.label) == ["summary", "verifiedFacts", "omittedFacts"])
     }
 
     /// History is made of engine events, which are facts; a report never enters it.

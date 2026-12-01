@@ -6,7 +6,7 @@
 //! (`SwallowedOutOfMemoryError`).
 //!
 //! The entry points run so: the vault's redaction; JSON of a whole state, plain and through a
-//! filter; receipts read, rendered and bundled; a scope of the record opened with lines past its
+//! filter; receipts read, rendered and bundled, from lines whose text must be escaped; a scope of the record opened with lines past its
 //! head, written, committed, queried and verified; a store replayed with the record caught up;
 //! the runtime (`loop/runtime.zig`) opened, given a call of every kind that allocates on its way
 //! to the disk (a computer, whose record opens its scope, a secret, a labelled checkpoint, whose
@@ -117,8 +117,10 @@ const record_text =
     \\{"v":1,"seq":1,"prev":"00","time":"2026-11-28T10:00:00.000000000Z","computer":"c1","source":{"engine_event":3},"is":"fact","kind":"computer_checkpoint","computer_id":1,"checkpoint":1,"label":"first"}
     \\{"v":1,"seq":2,"prev":"00","time":"2026-11-28T10:01:00.000000000Z","computer":"c1","source":{"outside":"boundary"},"is":"fact","kind":"host_reached","host":"pypi.org","bytes_out":10,"bytes_in":2000}
     \\{"v":1,"seq":3,"prev":"00","time":"2026-11-28T10:01:30.000000000Z","computer":"c1","source":{"outside":"probe"},"is":"fact","kind":"file_change","path":"/src/a.zig"}
-    \\{"v":1,"seq":4,"prev":"00","time":"2026-11-28T10:02:00.000000000Z","computer":"c1","source":{"outside":"probe"},"is":"report","kind":"agent_summary","text":"I fixed the tests."}
-    \\{"v":1,"seq":5,"prev":"00","time":"2026-11-28T10:03:00.000000000Z","computer":"c1","source":{"engine_event":9},"is":"fact","kind":"computer_checkpoint","computer_id":1,"checkpoint":2,"parent":1}
+    \\{"v":1,"seq":4,"prev":"00","time":"2026-11-28T10:01:40.000000000Z","computer":"c1","source":{"outside":"boundary"},"is":"fact","kind":"host_reached","host":"a|b<i>``\u009b\u202e","bytes_out":1,"bytes_in":2}
+    \\{"v":1,"seq":5,"prev":"00","time":"2026-11-28T10:01:50.000000000Z","computer":"c1","source":{"outside":"probe"},"is":"fact","kind":"file_change","path":"```</code>\u2028\udb40\udc41"}
+    \\{"v":1,"seq":6,"prev":"00","time":"2026-11-28T10:02:00.000000000Z","computer":"c1","source":{"outside":"probe"},"is":"report","kind":"agent_summary","text":"I fixed the tests."}
+    \\{"v":1,"seq":7,"prev":"00","time":"2026-11-28T10:03:00.000000000Z","computer":"c1","source":{"engine_event":9},"is":"fact","kind":"computer_checkpoint","computer_id":1,"checkpoint":2,"parent":1}
     \\
 ;
 

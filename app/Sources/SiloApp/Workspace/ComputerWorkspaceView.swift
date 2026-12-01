@@ -845,28 +845,19 @@ private struct ReceiptStrip: View {
     }
 }
 
-/// A receipt's items as the strip counts them. The engine sends at most 63 items and then one
-/// `gap` item that says how many more there are: that note is no gap in the record, so it is
-/// counted apart.
+/// A receipt's items as the strip counts them: the facts and gaps the engine sent, and how many
+/// facts it left out of its answer, which an export holds.
 struct WorkspaceReceiptFacts {
-    static let overflowSuffix = "more facts: export the receipt to read them all"
-
     let presentation: ReceiptPresentation
-    /// Facts and gaps, without the engine's note of facts left out.
+    /// Facts and gaps.
     let items: [PresentedFact]
-    /// How many facts the engine left out, when it left any out; 0 when it did not say how many.
+    /// How many facts the engine left out, when it left any out.
     let leftOut: Int?
 
     init(_ presentation: ReceiptPresentation) {
         self.presentation = presentation
-        var items = presentation.verifiedFacts
-        if let last = items.last, last.factKind == .gap, last.text.hasSuffix(Self.overflowSuffix) {
-            items.removeLast()
-            leftOut = Int(last.text.split(separator: " ").first ?? "") ?? 0
-        } else {
-            leftOut = nil
-        }
-        self.items = items
+        items = presentation.verifiedFacts
+        leftOut = presentation.omittedFacts > 0 ? presentation.omittedFacts : nil
     }
 
     var gapCount: Int { items.filter { $0.kind == .gap }.count }
@@ -910,7 +901,7 @@ private struct ReceiptFactsPanel: View {
                         .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(palette.ink3)
                         .accessibilityHidden(true)
-                    Text(leftOut > 0 ? "\(leftOut) more facts. Export to read all." : "More facts. Export to read all.")
+                    Text(leftOut == 1 ? "1 more fact. Export to read all." : "\(leftOut) more facts. Export to read all.")
                         .font(.silo(.small))
                         .foregroundStyle(palette.ink2)
                     Spacer(minLength: 0)

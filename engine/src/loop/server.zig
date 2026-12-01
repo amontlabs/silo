@@ -1398,35 +1398,26 @@ pub const Engine = struct {
         return self.putReceipt(arena, &found.receipt, found.computer);
     }
 
-    /// A receipt as the protocol carries it: its facts, each as one line of text.
+    /// A receipt as the protocol carries it: its first facts, each as one line of text cut to fit
+    /// where a character ends, and how many facts come after them. A gap is a fact of the record,
+    /// so nothing but the count says that facts were left out.
     fn putReceipt(self: *Engine, arena: std.mem.Allocator, r: *const receipts.Receipt, computer: api.ComputerId) error{OutOfMemory}!Answered {
         self.reply.* = .{ .read = .{ .receipts_get = .{ .summary = summaryOfReceipt(r, computer), .facts = .{} } } };
         const out = &self.reply.read.receipts_get;
-        var more: usize = 0;
         for (r.lines) |*l| {
             const kind = factKind(l) orelse continue;
-            if (out.facts.len + 1 >= out.facts.items.len) {
-                more += 1;
+            if (out.facts.len == out.facts.items.len) {
+                out.omitted_facts +|= 1;
                 continue;
             }
             const text = try receipts.factText(arena, l);
-            out.facts.append(.{ .kind = kind, .text = api.FactText.init(text[0..@min(text.len, api.FactText.capacity)]) catch |err| switch (err) {
-                error.TooLong => .{},
-            } }) catch |err| switch (err) {
-                error.Full => more += 1,
-            };
-        }
-        if (more > 0) {
-            // A receipt says when it holds only part of the facts; the export holds them all.
-            var buf: [96]u8 = undefined;
-            const note = std.fmt.bufPrint(&buf, "{d} more facts: export the receipt to read them all", .{more}) catch |err| switch (err) {
-                error.NoSpaceLeft => "more facts: export the receipt to read them all",
-            };
-            out.facts.append(.{ .kind = .gap, .text = api.FactText.init(note) catch |err| switch (err) {
-                error.TooLong => .{},
-            } }) catch |err| switch (err) {
-                error.Full => {},
-            };
+            out.facts.appendAssumeCapacity(.{
+                .kind = kind,
+                .text = api.FactText.init(io.printable.cut(text, api.FactText.capacity)) catch |err| switch (err) {
+                    // `cut` gives at most the bound.
+                    error.TooLong => unreachable,
+                },
+            });
         }
         if (self.linesLeak(r.lines)) return self.refuse(.not_allowed);
         return .reply;
@@ -2257,4 +2248,76 @@ test "a lineage whose records do not agree is damage, and one written before par
 
 test "lineages read across records the test wrote, every allocation failed" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, lineageReads, .{});
+}
+
+/// The receipt of `facts` lines of `kind` with `fields`, then checkpoint 1, as `receipts.get`
+/// answers it.
+fn putReceiptOf(e: *Engine, arena: std.mem.Allocator, facts: usize, kind: []const u8, fields: []const u8) !*const api.Receipt {
+    var text: std.ArrayList(u8) = .empty;
+    for (0..facts) |i| try text.print(arena, "{{\"v\":1,\"seq\":{d},\"prev\":\"00\",\"time\":\"2026-11-28T10:00:00.000000000Z\",\"computer\":\"c1\",\"source\":{{\"outside\":\"boundary\"}},\"is\":\"fact\",\"kind\":\"{s}\"{s}}}\n", .{ i + 1, kind, fields });
+    try text.print(arena, "{{\"v\":1,\"seq\":{d},\"prev\":\"00\",\"time\":\"2026-11-28T10:01:00.000000000Z\",\"computer\":\"c1\",\"source\":{{\"engine_event\":1}},\"is\":\"fact\",\"kind\":\"computer_checkpoint\",\"checkpoint\":1}}\n", .{facts + 1});
+    const lines = try receipts.parseLines(arena, text.items);
+    const r = try receipts.receiptEndingAt("c1", lines, try receipts.marks(arena, lines), 1);
+    try expectReply(try e.putReceipt(arena, &r, @fromBackingInt(1)));
+    return switch (e.reply.read) {
+        .receipts_get => |*got| got,
+        else => error.TestUnexpectedResult,
+    };
+}
+
+test "a receipt read holds as many facts as it has room for, counts the rest, and makes up no gap" {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    try readyForReads(e, gpa, &ops);
+    defer {
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const room: usize = @FieldType(api.Receipt, "facts").capacity;
+    for ([_]usize{ 0, 1, room - 1, room, room + 1, room + 70 }) |n| {
+        const got = try putReceiptOf(e, arena.allocator(), n, "host_reached", ",\"host\":\"pypi.org\"");
+        // Every fact it holds is one the record holds: a host reached, never a gap it made up.
+        try std.testing.expectEqual(@min(n, room), got.facts.len);
+        for (got.facts.constSlice()) |*f| try std.testing.expectEqual(api.FactKind.host_reached, f.kind);
+        // The rest are counted, and only counted.
+        try std.testing.expectEqual(@as(u32, @intCast(n -| room)), got.omitted_facts);
+    }
+}
+
+test "a fact cut to fit a receipt read ends where a character ends" {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    try readyForReads(e, gpa, &ops);
+    defer {
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    // `{"path":"` then characters of two, three and four bytes, past the bound: each lands a
+    // character across it at one offset or another.
+    for ([_][]const u8{ "\u{e9}", "\u{20ac}", "\u{1d11e}" }) |c| for (0..4) |shift| {
+        var fields: std.ArrayList(u8) = .empty;
+        try fields.appendSlice(arena.allocator(), ",\"path\":\"");
+        try fields.appendNTimes(arena.allocator(), 'a', shift);
+        for (0..api.FactText.capacity / c.len + 1) |_| try fields.appendSlice(arena.allocator(), c);
+        try fields.appendSlice(arena.allocator(), "\"");
+        const got = try putReceiptOf(e, arena.allocator(), 1, "file_change", fields.items);
+        const text = got.facts.constSlice()[0].text.slice();
+        try std.testing.expect(text.len > api.FactText.capacity - 4);
+        if (!std.unicode.utf8ValidateSlice(text)) {
+            std.debug.print("a fact cut inside a character: ...{x}\n", .{text[text.len - 4 ..]});
+            return error.TestUnexpectedResult;
+        }
+    };
 }

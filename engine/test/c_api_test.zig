@@ -1512,6 +1512,9 @@ fn everyFunction() !void {
         defer gpa.free(got);
         try expectHolds(got, "\"summary\":{\"id\":2,\"computer\":1,\"from\":1,\"to\":2,");
         try expectLacks(got, "unverified");
+        // Every fact fits: none is left out, and none is made up to say so.
+        try expectHolds(got, "],\"omitted_facts\":0}");
+        try expectLacks(got, "more facts");
         const between = try takeText(lib("silo_receipts_get_between")(a, main, cp1, cp3, &out), &out);
         defer gpa.free(between);
         try expectHolds(between, "\"from\":1,\"to\":3,");

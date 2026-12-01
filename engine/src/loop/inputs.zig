@@ -256,7 +256,10 @@ pub fn redactObservation(gpa: std.mem.Allocator, vault: *const Vault, raw: *inpu
                     std.crypto.secureZero(u8, redacted);
                     gpa.free(redacted);
                 }
-                l.url = api.Url.init(redacted[0..@min(redacted.len, api.Url.capacity)]) catch |err| switch (err) {
+                // A placeholder is longer than some values: a URL that no longer fits a link is
+                // dropped whole, never cut, which would end it inside a placeholder and send the
+                // browser where the program never asked.
+                l.url = api.Url.init(redacted) catch |err| switch (err) {
                     error.TooLong => return .drop,
                 };
                 return .redacted;
@@ -336,4 +339,39 @@ pub fn keepRepeatedValue(state: *const core.State, vault: *Vault, reply: api.Rep
 /// input is durable and before its effects leave.
 pub fn noteEffects(recording: *recording_mod.Recording, outputs: *const core.Outputs) RecordError!void {
     for (outputs.effects.constSlice()) |*row| try recording.noteEffect(row);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------------------------
+
+const testing = std.testing;
+
+/// An observation that a program inside computer 1 asked to open `url`.
+fn linkRequested(url: []const u8) !input.Raw {
+    return .{ .observation = .{ .link_requested = .{ .computer = @fromBackingInt(1), .url = try api.Url.init(url), .callback_port = null } } };
+}
+
+test "a URL that grows past its bound once a value is taken out is dropped, never cut" {
+    var vault = try Vault.init(testing.allocator);
+    defer vault.deinit();
+    try vault.put(@fromBackingInt(1), "hunter2");
+    // Each `hunter2` becomes `silo-secret-1`, six bytes longer: the URL fits as it came, and
+    // would not once its values are taken out.
+    var url: [api.Url.capacity]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&url);
+    try w.writeAll("https://x.example/?");
+    while (w.end + "hunter2&".len <= url.len) try w.writeAll("hunter2&");
+    var raw = try linkRequested(w.buffered());
+    const taken = redactObservation(testing.allocator, &vault, &raw);
+    if (taken != .drop) {
+        const kept = raw.observation.link_requested.url.slice();
+        std.debug.print("{t}: a URL of {d} bytes, ending {s}\n", .{ taken, kept.len, kept[kept.len - 16 ..] });
+        return error.TestUnexpectedResult;
+    }
+
+    // One that still fits is kept, with its value taken out whole.
+    var short = try linkRequested("https://x.example/?code=hunter2");
+    try testing.expectEqual(Taken.redacted, redactObservation(testing.allocator, &vault, &short));
+    try testing.expectEqualStrings("https://x.example/?code=silo-secret-1", short.observation.link_requested.url.slice());
 }

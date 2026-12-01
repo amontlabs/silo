@@ -98,12 +98,15 @@ public struct ReceiptPresentation: Hashable, Sendable {
     public let summary: ReceiptSummary
     /// Facts Silo saw, and gaps where it saw nothing. Never a report.
     public let verifiedFacts: [PresentedFact]
+    /// How many facts of the receipt come after `verifiedFacts`: an export holds them all.
+    public let omittedFacts: Int
 
     public init(detail: ReceiptDetail) {
         summary = detail.summary
         verifiedFacts = detail.facts.map {
             PresentedFact(kind: EpistemicClassifier.classify(receiptFact: $0), factKind: $0.kind, text: $0.text)
         }
+        omittedFacts = Int(detail.omittedFacts)
     }
 }
 

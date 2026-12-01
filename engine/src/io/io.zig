@@ -1,15 +1,18 @@
 //! The engine's and the client's reach outside the process: calls to the operating system, the
-//! Unix socket and its frames, and the one JSON encoder; and a simulated machine in place of the
-//! operating system, for tests. The root of the `io` module.
+//! Unix socket and its frames, the one JSON encoder, and which characters of a text reach a
+//! terminal as they are; and a simulated machine in place of the operating system, for tests. The
+//! root of the `io` module.
 
 pub const sys = @import("sys.zig");
 pub const socket = @import("socket.zig");
 pub const json = @import("json.zig");
 pub const sim_sys = @import("sim_sys.zig");
+pub const printable = @import("printable.zig");
 
 test {
     _ = sys;
     _ = socket;
     _ = json;
     _ = sim_sys;
+    _ = printable;
 }

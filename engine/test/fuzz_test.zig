@@ -3,10 +3,12 @@
 //! sealing of a call, validation of what reaches the core (a call's body, a URL a program asked
 //! to open, a clock), the saved state and the slots of the log, with their checksums made to
 //! hold again so the bytes behind them are read too, the record's segments, lines and head, a
-//! scope opened, verified and queried over them, its times, the receipts' lines, the names of
-//! the record's directories, and the vault's redaction of any text. Each target reads any bytes
-//! without a crash, a hang or a broken assertion, and what it reads whole it writes back the
-//! same. `zig build test` runs every target on its corpus; `zig build test-fuzz --fuzz` fuzzes
+//! scope opened, verified and queried over them, its times, the receipts' lines and every form
+//! a receipt is written in from them, the names of the record's directories, the vault's
+//! redaction of any text, and the escaping of any text (`io/printable.zig` and the JSON
+//! encoder's strings), which never lets a control or an invisible character reach a terminal.
+//! Each target reads any bytes without a crash, a hang or a broken assertion, and what it reads
+//! whole it writes back the same. `zig build test` runs every target on its corpus; `zig build test-fuzz --fuzz` fuzzes
 //! them where the system supports it. Tests planted with a broken parser, check or redaction
 //! show the targets catch it (`check-must-catch-a-fault`).
 //!
@@ -507,12 +509,23 @@ fn fuzzReceipts(_: void, smith: *Smith) anyerror!void {
         error.Damaged => return,
         error.OutOfMemory => return err,
     };
-    // Lines that read make receipts that render.
+    // Lines that read make receipts that render, and show a terminal nothing they must not:
+    // JSON lines keep a tab between two values, and Markdown holds no `<` at all, so no text of
+    // the record is read as HTML.
     const all = try receipts.marks(a, lines);
     for (all) |m| {
         const r = receipts.receiptEndingAt("c1", lines, all, m.checkpoint) catch continue;
-        _ = try receipts.render(a, &r, .markdown, true, true);
-        _ = try receipts.render(a, &r, .jsonl, true, true);
+        const md = try receipts.render(a, &r, .markdown, true, true);
+        if (!terminalSafe(md, false)) return error.MarkdownShowsControl;
+        if (std.mem.indexOfScalar(u8, md, '<') != null) return error.MarkdownHoldsTag;
+        const jl = try receipts.render(a, &r, .jsonl, true, true);
+        if (!terminalSafe(jl, true)) return error.JsonLinesShowControl;
+        var it = std.mem.splitScalar(u8, jl, '\n');
+        while (it.next()) |line| if (line.len > 0) {
+            _ = std.json.parseFromSliceLeaky(std.json.Value, a, line, .{}) catch return error.JsonLineNotJson;
+        };
+        const b = try receipts.bundle(a, &r, true, true);
+        if (!terminalSafe(b.receipt_md, false) or !terminalSafe(b.record_jsonl.?, true) or !terminalSafe(b.diffs_json.?, true)) return error.BundleShowsControl;
     }
 }
 
@@ -527,7 +540,94 @@ test "fuzz: the lines a receipt is made of" {
         \\
     );
     try entry(&corpus, "{\"seq\":1}\n{\n");
+    try entry(&corpus,
+        \\{"v":1,"seq":1,"prev":"00","time":"2026-11-28T10:00:00.000000000Z","computer":"c1","source":{"outside":"boundary"},"is":"fact","kind":"host_reached","host":"a|b<i>`\u009b\u202e\u2028","bytes_out":1}
+        \\{"v":1,"seq":2,"prev":"00","time":"2026-11-28T10:01:00.000000000Z","computer":"c1","source":{"outside":"probe"},"is":"fact","kind":"file_change","path":"```\u0000</code>\u00ad\udb40\udc41"}
+        \\{"v":1,"seq":3,"prev":"00","time":"2026-11-28T10:02:00.000000000Z","computer":"c1","source":{"outside":"probe"},"is":"report","kind":"t`o<b>","text":"\\\\<x>&\u0007"}
+        \\{"v":1,"seq":4,"prev":"00","time":"2026-11-28T10:03:00.000000000Z","computer":"c1","source":{"engine_event":9},"is":"fact","kind":"computer_checkpoint","checkpoint":1}
+        \\
+    );
     try testing.fuzz({}, fuzzReceipts, .{ .corpus = corpus.items });
+}
+
+/// Whether `out` shows a terminal no control character but the newline, and the tab with `tab`;
+/// no DEL, no C1 control, no byte that is not UTF-8, and no bidi, zero-width, separator or tag
+/// character. Written apart from `io/printable.zig`, which it checks.
+fn terminalSafe(out: []const u8, tab: bool) bool {
+    var i: usize = 0;
+    while (i < out.len) {
+        const b = out[i];
+        if (b == '\n' or (tab and b == '\t') or (b >= 0x20 and b < 0x7f)) {
+            i += 1;
+            continue;
+        }
+        if (b < 0x80) return false;
+        const len = std.unicode.utf8ByteSequenceLength(b) catch return false;
+        if (i + len > out.len) return false;
+        const cp = std.unicode.utf8Decode(out[i..][0..len]) catch return false;
+        if (cp < 0xa0 or cp == 0xad or cp == 0x61c or cp == 0x180e or (cp >= 0x200b and cp <= 0x200f) or (cp >= 0x2028 and cp <= 0x202e) or
+            (cp >= 0x2060 and cp <= 0x206f) or cp == 0xfeff or (cp >= 0xfff9 and cp <= 0xfffb) or (cp >= 0xe0000 and cp <= 0xe007f)) return false;
+        i += len;
+    }
+    return true;
+}
+
+const StringWriter = fn (*std.Io.Writer, []const u8) std.Io.Writer.Error!void;
+
+/// Fails unless `write` writes `text` as one JSON string that shows a terminal nothing it must
+/// not, and that reads back as `text` when `text` is UTF-8.
+fn checkJsonString(comptime write: StringWriter, text: []const u8) !void {
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    try write(&aw.writer, text);
+    if (!terminalSafe(aw.written(), false)) return error.StringShowsControl;
+    const back = std.json.parseFromSlice([]const u8, gpa, aw.written(), .{}) catch return error.StringNotJson;
+    defer back.deinit();
+    if (std.unicode.utf8ValidateSlice(text) and !std.mem.eql(u8, back.value, text)) return error.StringReadsBackOther;
+}
+
+fn fuzzPrintable(_: void, smith: *Smith) anyerror!void {
+    var buf: [1024]u8 = undefined;
+    const text = bytesOf(smith, &buf, 0x5901);
+    try checkJsonString(json.writeStringLiteral, text);
+    // Text for a person: nothing it must not show, a tab among them.
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    try io.printable.writeEscaped(&aw.writer, text);
+    if (!terminalSafe(aw.written(), false)) return error.EscapedShowsControl;
+    // JSON made safe: whatever the bytes, nothing it must not show; JSON stays the same JSON.
+    aw.clearRetainingCapacity();
+    try io.printable.writeSafeJson(&aw.writer, text);
+    if (!terminalSafe(aw.written(), true)) return error.SafeJsonShowsControl;
+    if (std.json.parseFromSlice(std.json.Value, gpa, text, .{})) |want| {
+        defer want.deinit();
+        const got = std.json.parseFromSlice(std.json.Value, gpa, aw.written(), .{}) catch return error.SafeJsonNotJson;
+        defer got.deinit();
+        const a = try std.json.Stringify.valueAlloc(gpa, want.value, .{});
+        defer gpa.free(a);
+        const b = try std.json.Stringify.valueAlloc(gpa, got.value, .{});
+        defer gpa.free(b);
+        if (!std.mem.eql(u8, a, b)) return error.SafeJsonMeansOther;
+    } else |_| {}
+    // A cut: a start of the text, at most `max` bytes, at most three short of them, and UTF-8
+    // when the text is.
+    const max = smith.valueWithHash(u16, 0x5902) % (text.len + 2);
+    const cut = io.printable.cut(text, max);
+    try testing.expect(std.mem.startsWith(u8, text, cut));
+    try testing.expect(cut.len <= max or cut.len == text.len);
+    if (text.len > max) try testing.expect(cut.len + 3 >= max);
+    if (std.unicode.utf8ValidateSlice(text)) try testing.expect(std.unicode.utf8ValidateSlice(cut));
+}
+
+test "fuzz: the escaping of any text, as JSON, for a person, and cut to a size" {
+    var corpus: std.ArrayList([]const u8) = .empty;
+    defer freeCorpus(&corpus);
+    for ([_][]const u8{
+        "plain",                                       "\x1b[2J\x07\x7f",                  "\xc2\x9b\xc2\x85\u{202e}\u{2066}\u{200b}\u{feff}\u{ad}",
+        "\u{2028}\u{2029}\u{e0041}\u{1f600}caf\u{e9}", "\xff\xe2\x80\xc0\xaf\xed\xa0\x80", "{\"a\":[\"\\u009b\",1,\t\"\u{202e}\"]}\n{}",
+        "\"\\\n\r\t\x08\x0c",
+    }) |t| try entry(&corpus, t);
+    try testing.fuzz({}, fuzzPrintable, .{ .corpus = corpus.items });
 }
 
 fn fuzzNames(_: void, smith: *Smith) anyerror!void {
@@ -819,6 +919,21 @@ test "planted: a URL check that takes a space is caught" {
     }.valid;
     try testing.expectError(error.UrlWithByteNotPrintable, checkUrl(takesSpace, "https://a b"));
     try checkUrl(core.input.validUrl, "https://a b");
+}
+
+test "planted: a JSON string that leaves a C1 control or a bidi control as it is, is caught" {
+    const plain = struct {
+        fn write(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
+            var jw: json.Stringify = .{ .writer = w };
+            jw.write(text) catch |err| switch (err) {
+                error.WriteFailed => return error.WriteFailed,
+            };
+        }
+    }.write;
+    for ([_][]const u8{ "a\xc2\x9bb", "a\u{202e}b" }) |text| {
+        try testing.expectError(error.StringShowsControl, checkJsonString(plain, text));
+        try checkJsonString(json.writeStringLiteral, text);
+    }
 }
 
 test "planted: a redaction that leaves a value in base64 is caught" {

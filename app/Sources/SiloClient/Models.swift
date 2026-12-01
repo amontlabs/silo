@@ -284,10 +284,12 @@ public struct ReceiptFact: Hashable, Sendable, Decodable {
     public let text: String
 }
 
-/// A receipt: the facts Silo saw.
+/// A receipt: the facts Silo saw, oldest first, as many as one answer holds.
 public struct ReceiptDetail: Hashable, Sendable, Decodable {
     public let summary: ReceiptSummary
     public let facts: [ReceiptFact]
+    /// How many facts of the receipt come after `facts`: an export holds them all.
+    public let omittedFacts: UInt32
 }
 
 public enum ExportFormat: String, Sendable, CaseIterable {

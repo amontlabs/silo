@@ -309,7 +309,7 @@ extension SiloE2ETests {
                 let reportsSection = try section(of: markdown, from: "\n## Reports (unverified)\n", to: "\n## ")
                 for fact in facts {
                     if fact.factKind == .hostReached {
-                        #expect(factsSection.contains("| api.example.com | 10 | 20 |"), "the host is not under Facts")
+                        #expect(factsSection.contains("| `api.example.com` | 10 | 20 |"), "the host is not under Facts")
                     } else {
                         #expect(factsSection.contains(fact.text), "\(fact.factKind) is not under Facts: \(fact.text)")
                     }
