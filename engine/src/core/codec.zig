@@ -23,8 +23,8 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 const State = state_mod.State;
 
 /// The format of the saved state this build writes, and the ones it reads.
-pub const state_format_version: u16 = 2;
-pub const state_formats_read = [_]u16{2};
+pub const state_format_version: u16 = 3;
+pub const state_formats_read = [_]u16{3};
 /// The format of a slot of the log this build writes, and the ones it reads.
 pub const slot_format_version: u16 = 1;
 pub const slot_formats_read = [_]u16{1};

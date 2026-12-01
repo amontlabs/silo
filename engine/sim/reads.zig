@@ -93,11 +93,11 @@ fn summaryOf(row: *const api.ComputerRow) api.ComputerSummary {
     return .{
         .id = row.id,
         .name = row.name,
-        .role = row.role,
         .state = row.state,
         .network_mode = row.network_mode,
         .ssh_alias = .{},
         .last_checkpoint = row.last_checkpoint,
+        .parent_computer = row.parent_computer,
         .parent_checkpoint = row.parent_checkpoint,
         .op = row.op,
     };

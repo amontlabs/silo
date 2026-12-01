@@ -212,8 +212,8 @@ test "a record ahead of the engine's log stops the start" {
 }
 
 test "a saved state of a later or an earlier format is refused by name" {
-    // 1 is the layout of before the state's version 2; 3 is a later one.
-    for ([_]u16{ 1, 3 }) |format| {
+    // 2 is the layout of before computers were peers, which held a role; 4 is a later one.
+    for ([_]u16{ 2, 4 }) |format| {
         var mock: drivers.MockDriver = .{};
         var tmp = try support.TmpDir.make("eng-format");
         defer tmp.remove();

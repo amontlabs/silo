@@ -369,21 +369,19 @@ fn pendingOnComputer(state: *const State, computer: ids.ComputerId) bool {
 
 fn setup(ctx: *Ctx, a: *const api.Setup) Error!api.Reply {
     const state = ctx.state;
+    // Every computer is a peer: any number are set up, each under a name of its own.
     for (state.computers.constSlice()) |*c| {
-        switch (c.role) {
-            .main => return refuse(.already_set_up),
-            .fork => if (c.name.eql(&a.name)) return refuse(.invalid_input),
-        }
+        if (c.name.eql(&a.name)) return refuse(.invalid_input);
     }
     if (state.computers.isFull() or !roomForOperation(ctx)) return refuse(.table_full);
     const id = try nextId(ids.ComputerId, &state.next.computer);
     try addComputer(ctx, &.{
         .id = id,
         .name = a.name,
-        .role = .main,
         .state = .setting_up,
         .network_mode = a.network_mode,
         .last_checkpoint = null,
+        .parent_computer = null,
         .parent_checkpoint = null,
         .op = null,
         .hosts = .{},
@@ -404,9 +402,9 @@ fn addComputer(ctx: *Ctx, row: *const api.ComputerRow) Error!void {
     try emit(ctx, .{ .computer_added = .{
         .computer = row.id,
         .name = row.name,
-        .role = row.role,
         .state = row.state,
         .network_mode = row.network_mode,
+        .parent_computer = row.parent_computer,
         .parent_checkpoint = row.parent_checkpoint,
         .op = row.op,
     } });
@@ -416,9 +414,6 @@ fn control(ctx: *Ctx, id: ids.ComputerId, control_kind: moves.Control) Error!api
     const state = ctx.state;
     const i = state_mod.indexOf(&state.computers, id) orelse return refuse(.unknown_computer);
     const c = &state.computers.items[i];
-    // A refusal that holds in every state comes first: main is never dropped, even while it is
-    // being made.
-    if (moves.refusedInEveryState(control_kind, c.role)) |code| return refuse(code);
     if (moves.beingMadeOrDropped(c.state)) return refuse(.operation_under_way);
     if (c.op != null) return refuse(.operation_under_way);
     switch (control_kind) {
@@ -426,7 +421,7 @@ fn control(ctx: *Ctx, id: ids.ComputerId, control_kind: moves.Control) Error!api
         .drop => if (pendingOnComputer(state, id)) return refuse(.operation_under_way),
         .start, .stop, .pause, .@"resume" => {},
     }
-    const moving = switch (moves.step(control_kind, c.role, c.state)) {
+    const moving = switch (moves.step(control_kind, c.state)) {
         .moves => |m| m,
         .refused => |code| return refuse(code),
     };
@@ -596,10 +591,10 @@ const ForkPolicy = enum {
 const fork_inherits: std.enums.EnumFieldStruct(std.meta.FieldEnum(api.ComputerRow), ForkPolicy, null) = .{
     .id = .fresh,
     .name = .fresh,
-    .role = .fresh,
     .state = .fresh,
     .network_mode = .inherit,
     .last_checkpoint = .reset,
+    .parent_computer = .fresh,
     .parent_checkpoint = .fresh,
     .op = .reset,
     .hosts = .reset,
@@ -609,8 +604,8 @@ const fork_inherits: std.enums.EnumFieldStruct(std.meta.FieldEnum(api.ComputerRo
 const ForkFresh = struct {
     id: ids.ComputerId,
     name: api.ComputerName,
-    role: api.Role,
     state: api.ComputerState,
+    parent_computer: ?ids.ComputerId,
     parent_checkpoint: ?ids.CheckpointId,
 };
 
@@ -670,8 +665,8 @@ fn fork(ctx: *Ctx, a: *const api.Fork) Error!api.Reply {
     const row = forkRow(&state.computers.items[i], .{
         .id = id,
         .name = a.name,
-        .role = .fork,
         .state = .setting_up,
+        .parent_computer = a.computer,
         .parent_checkpoint = a.checkpoint,
     });
     try addComputer(ctx, &row);
@@ -902,7 +897,7 @@ fn finish(ctx: *Ctx, work: *const Work, outcome: moves.Outcome) Error!void {
             .done => try setComputerState(ctx, w.fork, .stopped),
             .failed => try removeComputer(ctx, w.fork),
         },
-        .control => |w| switch (moves.end(w.control, rowOf(&state.computers, w.computer).role, w.before, outcome)) {
+        .control => |w| switch (moves.end(w.control, w.before, outcome)) {
             .state => |s| try setComputerState(ctx, w.computer, s),
             .removed => try removeComputer(ctx, w.computer),
         },

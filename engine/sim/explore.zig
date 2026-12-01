@@ -216,7 +216,7 @@ const Canon = struct {
                         c.put(v.slice());
                     },
                     .path, .secret_value, .placeholder, .ssh_alias, .ssh_user, .ssh_command => noReading(T),
-                    .record_lines, .receipt_title, .fact, .agent_summary, .chunk => noReading(T),
+                    .record_lines, .receipt_title, .fact, .chunk => noReading(T),
                 }
             } else if (comptime core.meta.isList(T)) {
                 c.place(v.len);
@@ -247,22 +247,22 @@ const Canon = struct {
 pub const Root = enum {
     /// Nothing is set up.
     empty,
-    /// Main is stopped.
-    main_stopped,
-    /// Main runs. Its first checkpoint was made, its second failed, its third was made, and it
-    /// went back to the first.
-    main_restored,
-    /// Main and a fork made from its checkpoint, both stopped. A secret is attached to both, and
-    /// the fork has an open port and a pending link.
-    main_and_fork,
-    /// Main is stopped, and a fork made from its checkpoint is paused.
+    /// One computer is set up, and stopped.
+    one_stopped,
+    /// One computer runs. Its first checkpoint was made, its second failed, its third was made,
+    /// and it went back to the first.
+    one_restored,
+    /// A computer and a fork made from its checkpoint, both stopped. A secret is attached to
+    /// both, and the fork has an open port and a pending link.
+    computer_and_fork,
+    /// A computer is stopped, and a fork made from its checkpoint is paused.
     fork_paused,
-    /// Main runs, with a port open on the callback's number and links pending, half their time
-    /// gone: one short of a full table, up to three.
+    /// A computer runs, with a port open on the callback's number and links pending, half their
+    /// time gone: one short of a full table, up to three.
     links_and_ports,
-    /// Main, with operations under way on its mode, a host, a port, a secret and a checkpoint:
-    /// one short of a full table, up to five. Two links wait for an answer, so that two more
-    /// operations can be asked for at once.
+    /// A computer, with operations under way on its mode, a host, a port, a secret and a
+    /// checkpoint: one short of a full table, up to five. Two links wait for an answer, so that
+    /// two more operations can be asked for at once.
     crowded,
     /// Nothing is set up, and the table of sessions is full. One session was pushed out of it
     /// already, and the search's own was used last: a register pushes another out.
@@ -294,27 +294,27 @@ fn addSecret(b: *Bench) BuildError!ids.SecretId {
 fn build(root: Root, b: *Bench) BuildError!void {
     switch (root) {
         .empty => {},
-        .main_stopped => _ = try setUp(b),
-        .main_restored => {
-            const main = try setUp(b);
+        .one_stopped => _ = try setUp(b),
+        .one_restored => {
+            const base = try setUp(b);
             for ([_]core.effects.DriverOutcome{ .ok, .{ .failed = .disk_too_small }, .ok }) |outcome| {
-                _ = try accepted(try b.call(.{ .checkpoints_create = .{ .computer = main, .label = null } }));
+                _ = try accepted(try b.call(.{ .checkpoints_create = .{ .computer = base, .label = null } }));
                 try b.drive(outcome);
             }
-            _ = try accepted(try b.call(.{ .checkpoints_restore = .{ .computer = main, .checkpoint = ids.make(ids.CheckpointId, 1) } }));
+            _ = try accepted(try b.call(.{ .checkpoints_restore = .{ .computer = base, .checkpoint = ids.make(ids.CheckpointId, 1) } }));
             try b.drive(.ok);
-            _ = try accepted(try b.call(.{ .computers_start = .{ .computer = main } }));
+            _ = try accepted(try b.call(.{ .computers_start = .{ .computer = base } }));
             try b.drive(.ok);
         },
-        .main_and_fork => {
-            const main = try setUp(b);
-            _ = try accepted(try b.call(.{ .checkpoints_create = .{ .computer = main, .label = null } }));
+        .computer_and_fork => {
+            const base = try setUp(b);
+            _ = try accepted(try b.call(.{ .checkpoints_create = .{ .computer = base, .label = null } }));
             try b.drive(.ok);
-            _ = try accepted(try b.call(.{ .checkpoints_fork = .{ .computer = main, .checkpoint = ids.make(ids.CheckpointId, 1), .name = text(api.ComputerName, "fork") } }));
+            _ = try accepted(try b.call(.{ .checkpoints_fork = .{ .computer = base, .checkpoint = ids.make(ids.CheckpointId, 1), .name = text(api.ComputerName, "fork") } }));
             try b.drive(.ok);
             const fork = b.state.computers.items[1].id;
             const secret = try addSecret(b);
-            for ([_]ids.ComputerId{ main, fork }) |computer| {
+            for ([_]ids.ComputerId{ base, fork }) |computer| {
                 _ = try accepted(try b.call(.{ .secrets_attach = .{ .secret = secret, .computer = computer, .env_var = text(api.EnvVar, env_vars[0]) } }));
                 try b.drive(.ok);
             }
@@ -323,10 +323,10 @@ fn build(root: Root, b: *Bench) BuildError!void {
             try b.observe(.{ .link_requested = .{ .computer = fork, .url = text(api.Url, url), .callback_port = null } });
         },
         .fork_paused => {
-            const main = try setUp(b);
-            _ = try accepted(try b.call(.{ .checkpoints_create = .{ .computer = main, .label = null } }));
+            const base = try setUp(b);
+            _ = try accepted(try b.call(.{ .checkpoints_create = .{ .computer = base, .label = null } }));
             try b.drive(.ok);
-            _ = try accepted(try b.call(.{ .checkpoints_fork = .{ .computer = main, .checkpoint = ids.make(ids.CheckpointId, 1), .name = text(api.ComputerName, "fork") } }));
+            _ = try accepted(try b.call(.{ .checkpoints_fork = .{ .computer = base, .checkpoint = ids.make(ids.CheckpointId, 1), .name = text(api.ComputerName, "fork") } }));
             try b.drive(.ok);
             const fork = b.state.computers.items[1].id;
             _ = try accepted(try b.call(.{ .computers_start = .{ .computer = fork } }));
@@ -335,28 +335,28 @@ fn build(root: Root, b: *Bench) BuildError!void {
             try b.drive(.ok);
         },
         .links_and_ports => {
-            const main = try setUp(b);
-            _ = try accepted(try b.call(.{ .computers_start = .{ .computer = main } }));
+            const base = try setUp(b);
+            _ = try accepted(try b.call(.{ .computers_start = .{ .computer = base } }));
             try b.drive(.ok);
-            _ = try accepted(try b.call(.{ .ports_open = .{ .computer = main, .guest_port = callback_port, .kind = .oneshot_callback } }));
+            _ = try accepted(try b.call(.{ .ports_open = .{ .computer = base, .guest_port = callback_port, .kind = .oneshot_callback } }));
             try b.drive(.ok);
             for (0..@min(limits.links - 1, 3)) |i| {
-                try b.observe(.{ .link_requested = .{ .computer = main, .url = text(api.Url, url), .callback_port = if (i == 0) callback_port else null } });
+                try b.observe(.{ .link_requested = .{ .computer = base, .url = text(api.Url, url), .callback_port = if (i == 0) callback_port else null } });
             }
             try b.tick(tick_ns);
         },
         .crowded => {
-            const main = try setUp(b);
+            const base = try setUp(b);
             const secret = try addSecret(b);
             const calls = [_]input.Call{
-                .{ .network_set_mode = .{ .computer = main, .mode = .open } },
-                .{ .network_allow_host = .{ .computer = main, .host = text(api.Host, host) } },
-                .{ .ports_open = .{ .computer = main, .guest_port = guest_port, .kind = .oneshot_callback } },
-                .{ .secrets_attach = .{ .secret = secret, .computer = main, .env_var = text(api.EnvVar, env_vars[0]) } },
-                .{ .checkpoints_create = .{ .computer = main, .label = null } },
+                .{ .network_set_mode = .{ .computer = base, .mode = .open } },
+                .{ .network_allow_host = .{ .computer = base, .host = text(api.Host, host) } },
+                .{ .ports_open = .{ .computer = base, .guest_port = guest_port, .kind = .oneshot_callback } },
+                .{ .secrets_attach = .{ .secret = secret, .computer = base, .env_var = text(api.EnvVar, env_vars[0]) } },
+                .{ .checkpoints_create = .{ .computer = base, .label = null } },
             };
             for (calls[0..@min(limits.operations - 1, calls.len)]) |call| _ = try accepted(try b.call(call));
-            for (0..2) |_| try b.observe(.{ .link_requested = .{ .computer = main, .url = text(api.Url, url), .callback_port = null } });
+            for (0..2) |_| try b.observe(.{ .link_requested = .{ .computer = base, .url = text(api.Url, url), .callback_port = null } });
         },
         .sessions_full => {
             // The search's session is the first of the table. Others fill it.
@@ -377,7 +377,7 @@ fn build(root: Root, b: *Bench) BuildError!void {
 /// Interleavings that take several steps to set up, each told from the one transition that
 /// ends it. The search says how often it met each.
 pub const Race = enum {
-    /// A setup failed: main is gone, and nothing of it stays.
+    /// A setup failed: the computer is gone, and nothing of it stays.
     failed_setup_leaves_nothing,
     /// A fork's making failed: the fork is gone.
     failed_fork_leaves_nothing,
@@ -409,9 +409,10 @@ pub const Race = enum {
     full_links_push_the_oldest_out,
     /// A call was refused because no operation had room.
     no_room_for_an_operation,
-    /// A drop of main was refused as a drop of main while its setup was under way, not as
-    /// something under way.
-    drop_of_main_being_set_up_refused,
+    /// A second computer was set up from nothing beside one that already was.
+    second_computer_set_up,
+    /// A computer that a fork was made from was dropped, and the fork stays, naming it.
+    source_dropped_while_its_fork_stays,
     /// A register pushed the session used longest ago out of a full table.
     register_pushed_a_session_out,
     /// A call of a session that was pushed out of the table was refused.
@@ -430,7 +431,8 @@ pub fn raceIsMet(race: Race) bool {
         .drop_refused_while_forked_from, .port_finished_before_it_opened, .port_finished_while_its_closing_failed => true,
         .failed_checkpoint_refused, .checkpoint_being_made_refused, .fork_first_checkpoint_names_its_origin => true,
         .restore_names_the_checkpoint_left, .failed_restore_changes_nothing, .deleted_secret_takes_its_attachments => true,
-        .callback_port_busy, .drop_of_main_being_set_up_refused, .register_pushed_a_session_out, .evicted_session_refused => true,
+        .callback_port_busy, .register_pushed_a_session_out, .evicted_session_refused => true,
+        .second_computer_set_up, .source_dropped_while_its_fork_stays => true,
     };
 }
 
@@ -458,8 +460,16 @@ fn noteRaces(t: *const laws.Transition, races: *Races) void {
             .setup => if (failed) met(races, .failed_setup_leaves_nothing),
             .fork => if (failed) met(races, .failed_fork_leaves_nothing),
             .control => |w| switch (w.control) {
-                .drop => if (!failed and belongsTo(&before.ports, w.computer) and belongsTo(&before.links, w.computer) and belongsTo(&before.attachments, w.computer)) {
-                    met(races, .drop_takes_ports_links_and_secrets);
+                .drop => if (!failed) {
+                    if (belongsTo(&before.ports, w.computer) and belongsTo(&before.links, w.computer) and belongsTo(&before.attachments, w.computer)) {
+                        met(races, .drop_takes_ports_links_and_secrets);
+                    }
+                    for (t.after.computers.constSlice()) |*c| {
+                        if (c.parent_computer == w.computer) {
+                            met(races, .source_dropped_while_its_fork_stays);
+                            break;
+                        }
+                    }
                 },
                 .start, .stop, .pause, .@"resume" => {},
             },
@@ -496,12 +506,6 @@ fn noteRaces(t: *const laws.Transition, races: *Races) void {
             .checkpoints_restore => |a| a.checkpoint,
             .checkpoints_fork => |*a| a.checkpoint,
             .computers_drop => |a| blk: {
-                if (laws.rowOf(&before.computers, a.computer)) |was| {
-                    switch (was.role) {
-                        .main => if (was.state == .setting_up and laws.refusedWith(reply, &.{.cannot_drop_main})) met(races, .drop_of_main_being_set_up_refused),
-                        .fork => {},
-                    }
-                }
                 if (laws.refusedWith(reply, &.{.operation_under_way})) {
                     for (before.operations.constSlice()) |*op| {
                         switch (op.work) {
@@ -519,7 +523,11 @@ fn noteRaces(t: *const laws.Transition, races: *Races) void {
                 if (laws.refusedWith(reply, &.{.expired})) met(races, .approval_after_its_time_refused);
                 break :blk null;
             },
-            .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume => null,
+            .computers_setup => blk: {
+                if (reply.* == .accepted and before.computers.len > 0) met(races, .second_computer_set_up);
+                break :blk null;
+            },
+            .computers_start, .computers_stop, .computers_pause, .computers_resume => null,
             .network_set_mode, .network_allow_host, .network_revoke_host, .secrets_add, .secrets_attach => null,
             .secrets_detach, .secrets_delete, .checkpoints_create, .links_deny, .ports_open, .ports_close => null,
         };
@@ -1032,7 +1040,11 @@ const Moves = struct {
         var hosts: api.SecretHosts = .{};
         hosts.appendAssumeCapacity(the_host);
         switch (kind) {
-            .computers_setup => try m.call(.host, .{ .computers_setup = .{ .name = text(api.ComputerName, "main"), .network_mode = .limited } }),
+            .computers_setup => {
+                try m.call(.host, .{ .computers_setup = .{ .name = text(api.ComputerName, "main"), .network_mode = .limited } });
+                // Beside a computer, another under a name of its own: every computer is a peer.
+                if (state.computers.len > 0) try m.call(.host, .{ .computers_setup = .{ .name = numbered(api.ComputerName, "c", state.next.computer), .network_mode = .limited } });
+            },
             .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop => {
                 if (kind == .computers_start) try m.call(.host, .{ .computers_start = .{ .computer = m.nowhere() } });
                 for (state.computers.constSlice()) |*c| try m.call(.host, @unionInit(input.Call, @tagName(kind), .{ .computer = c.id }));

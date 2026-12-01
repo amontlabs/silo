@@ -42,7 +42,8 @@ extern "C" {
 
 #define SILO_PROTOCOL_VERSION 1
 
-/* Named failures. 1 to 34 are the engine's own, with the numbers of protocol v1. */
+/* Named failures. 1 to 34 are the engine's own, with the numbers of protocol v1. 13 and 18 name
+   nothing, so no number ever names two failures. */
 typedef enum SiloErrorCode {
     SILO_OK = 0,
     SILO_ENGINE_UNREACHABLE = 1,
@@ -57,12 +58,10 @@ typedef enum SiloErrorCode {
     SILO_RECORD_BEHIND = 10,
     SILO_OUTCOME_UNKNOWN = 11,
     SILO_NOT_ALLOWED = 12,
-    SILO_ALREADY_SET_UP = 13,
     SILO_DISK_TOO_SMALL = 14,
     SILO_UNKNOWN_COMPUTER = 15,
     SILO_INVALID_STATE = 16,
     SILO_OPERATION_UNDER_WAY = 17,
-    SILO_CANNOT_DROP_MAIN = 18,
     SILO_COMPUTER_RUNNING = 19,
     SILO_INVALID_HOST = 20,
     SILO_DUPLICATE_SECRET_NAME = 21,

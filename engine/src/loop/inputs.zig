@@ -209,7 +209,7 @@ fn fromOutside(comptime kind: api.TextKind) bool {
         .computer_name, .secret_name, .host, .env_var, .label, .url, .path => true,
         // A value never enters the state; the others are the engine's own words, or never in the
         // state.
-        .secret_value, .placeholder, .ssh_alias, .ssh_user, .ssh_command, .record_lines, .receipt_title, .fact, .agent_summary, .chunk => false,
+        .secret_value, .placeholder, .ssh_alias, .ssh_user, .ssh_command, .record_lines, .receipt_title, .fact, .chunk => false,
     };
 }
 

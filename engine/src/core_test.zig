@@ -154,12 +154,12 @@ fn secretAdd(name: []const u8, host: []const u8, value: []const u8) !api.Mutatio
     } } };
 }
 
-/// A harness with a session and main set up.
-fn withMain(h: *Harness) !struct { session: ids.SessionId, main: ids.ComputerId, next: u64 } {
+/// A harness with a session and one computer set up.
+fn withComputer(h: *Harness) !struct { session: ids.SessionId, base: ids.ComputerId, next: u64 } {
     const s = try h.register();
-    const main = (try acceptedOf(try h.call(s, 1, try setupCall("main")))).computer.computer;
+    const base = (try acceptedOf(try h.call(s, 1, try setupCall("main")))).computer.computer;
     try h.driverOk();
-    return .{ .session = s, .main = main, .next = 2 };
+    return .{ .session = s, .base = base, .next = 2 };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -173,7 +173,7 @@ test "a call runs once, its repeat changes nothing, and a client follows every c
     try h.follow();
 
     const first = try acceptedOf(try h.call(s, 1, try setupCall("main")));
-    const main = first.computer.computer;
+    const base = first.computer.computer;
     const setup_effect = h.lastEffect();
     try h.follow();
 
@@ -193,7 +193,7 @@ test "a call runs once, its repeat changes nothing, and a client follows every c
 
     try h.finish(setup_effect, .ok);
     try h.follow();
-    const start: api.MutationCall = .{ .computers = .{ .start = .{ .computer = main } } };
+    const start: api.MutationCall = .{ .computers = .{ .start = .{ .computer = base } } };
     _ = try acceptedOf(try h.call(s, 2, start));
     try h.driverOk();
     try h.follow();
@@ -213,8 +213,8 @@ test "a call runs once, its repeat changes nothing, and a client follows every c
 test "a call from inside a computer never reads or uses a session of your Mac" {
     var h = try Harness.init();
     defer h.deinit();
-    const m = try withMain(&h);
-    const start: api.MutationCall = .{ .computers = .{ .start = .{ .computer = m.main } } };
+    const m = try withComputer(&h);
+    const start: api.MutationCall = .{ .computers = .{ .start = .{ .computer = m.base } } };
     const before = h.digest();
 
     // Replaying the host's last number does not hand out its cached reply.
@@ -283,25 +283,25 @@ test "a repeated secrets.add with another value is refused as content_differs" {
 test "links, callback ports, secrets and hosts follow their events" {
     var h = try Harness.init();
     defer h.deinit();
-    const m = try withMain(&h);
+    const m = try withComputer(&h);
     const s = m.session;
 
     const added = try acceptedOf(try h.call(s, 2, try secretAdd("github", "api.github.com", "ghp_secret_value")));
     const attached = try acceptedOf(try h.call(s, 3, .{ .secrets = .{ .attach = .{
         .secret = added.secret.secret,
-        .computer = m.main,
+        .computer = m.base,
         .env_var = try api.EnvVar.init("GITHUB_TOKEN"),
     } } }));
     try testing.expectEqualStrings("silo-secret-1", attached.attachment.placeholder.slice());
     try h.driverOk();
-    _ = try acceptedOf(try h.call(s, 4, try hostCall(.allow, m.main, "pypi.org")));
+    _ = try acceptedOf(try h.call(s, 4, try hostCall(.allow, m.base, "pypi.org")));
     try h.driverOk();
     try h.follow();
     try testing.expectEqual(@as(u16, 1), h.state.attachments.len);
     try testing.expectEqual(@as(u16, 1), h.state.computers.items[0].hosts.len);
 
     try h.run(.{ .observation = .{ .link_requested = .{
-        .computer = m.main,
+        .computer = m.base,
         .url = try api.Url.init("https://accounts.example.com/auth?redirect_uri=http://localhost:50946/callback"),
         .callback_port = 50946,
     } } });
@@ -314,10 +314,10 @@ test "links, callback ports, secrets and hosts follow their events" {
     try h.follow();
     try h.run(.{ .observation = .{ .port_finished = .{ .port = approved.link_callback.port } } });
     try testing.expectEqual(@as(u16, 0), h.state.ports.len);
-    try testing.expectEqual(refused(.not_supported_in_mvp), try h.call(s, 6, .{ .ports = .{ .open = .{ .computer = m.main, .guest_port = 3000, .kind = .forward } } }));
+    try testing.expectEqual(refused(.not_supported_in_mvp), try h.call(s, 6, .{ .ports = .{ .open = .{ .computer = m.base, .guest_port = 3000, .kind = .forward } } }));
 
     // A link left unanswered expires with the clock, which the core asks for.
-    try h.run(.{ .observation = .{ .link_requested = .{ .computer = m.main, .url = try api.Url.init("https://example.com"), .callback_port = null } } });
+    try h.run(.{ .observation = .{ .link_requested = .{ .computer = m.base, .url = try api.Url.init("https://example.com"), .callback_port = null } } });
     try testing.expectEqual(@as(?u64, limits.link_ttl_ns), h.out.deadline_awake_ns);
     try h.run(.{ .clock = .{ .awake_ns = limits.link_ttl_ns + 1 } });
     try testing.expectEqual(@as(u16, 0), h.state.links.len);
@@ -327,16 +327,16 @@ test "links, callback ports, secrets and hosts follow their events" {
 test "a callback port is held by one computer of your Mac at a time" {
     var h = try Harness.init();
     defer h.deinit();
-    const m = try withMain(&h);
-    _ = try acceptedOf(try h.call(m.session, 2, .{ .checkpoints = .{ .create = .{ .computer = m.main, .label = null } } }));
+    const m = try withComputer(&h);
+    _ = try acceptedOf(try h.call(m.session, 2, .{ .checkpoints = .{ .create = .{ .computer = m.base, .label = null } } }));
     try h.driverOk();
     const fork = (try acceptedOf(try h.call(m.session, 3, .{ .checkpoints = .{ .fork = .{
-        .computer = m.main,
+        .computer = m.base,
         .checkpoint = ids.make(ids.CheckpointId, 1),
         .name = try api.ComputerName.init("fork"),
     } } }))).computer.computer;
     try h.driverOk();
-    for ([_]ids.ComputerId{ m.main, fork }) |c| {
+    for ([_]ids.ComputerId{ m.base, fork }) |c| {
         try h.run(.{ .observation = .{ .link_requested = .{
             .computer = c,
             .url = try api.Url.init("https://accounts.example.com/auth"),
@@ -350,8 +350,8 @@ test "a callback port is held by one computer of your Mac at a time" {
 test "a one-shot port that finishes before its opening is answered closes" {
     var h = try Harness.init();
     defer h.deinit();
-    const m = try withMain(&h);
-    const opened = try acceptedOf(try h.call(m.session, 2, .{ .ports = .{ .open = .{ .computer = m.main, .guest_port = 8085, .kind = .oneshot_callback } } }));
+    const m = try withComputer(&h);
+    const opened = try acceptedOf(try h.call(m.session, 2, .{ .ports = .{ .open = .{ .computer = m.base, .guest_port = 8085, .kind = .oneshot_callback } } }));
     const open_effect = h.lastEffect();
     try h.run(.{ .observation = .{ .port_finished = .{ .port = opened.port.port } } });
     try testing.expect(h.out.changed);
@@ -360,7 +360,7 @@ test "a one-shot port that finishes before its opening is answered closes" {
     try h.follow();
 
     // During a close, a finished port that fails to close still closes.
-    const again = try acceptedOf(try h.call(m.session, 3, .{ .ports = .{ .open = .{ .computer = m.main, .guest_port = 8085, .kind = .oneshot_callback } } }));
+    const again = try acceptedOf(try h.call(m.session, 3, .{ .ports = .{ .open = .{ .computer = m.base, .guest_port = 8085, .kind = .oneshot_callback } } }));
     try h.driverOk();
     _ = try acceptedOf(try h.call(m.session, 4, .{ .ports = .{ .close = .{ .port = again.port.port } } }));
     const close_effect = h.lastEffect();
@@ -373,27 +373,27 @@ test "a one-shot port that finishes before its opening is answered closes" {
 test "effects under way on the same thing are refused, and their room is kept" {
     var h = try Harness.init();
     defer h.deinit();
-    const m = try withMain(&h);
+    const m = try withComputer(&h);
     const s = m.session;
     var n: u64 = 2;
 
-    _ = try acceptedOf(try h.call(s, n, try hostCall(.allow, m.main, "pypi.org")));
+    _ = try acceptedOf(try h.call(s, n, try hostCall(.allow, m.base, "pypi.org")));
     n += 1;
     const allow_effect = h.lastEffect();
-    try testing.expectEqual(refused(.operation_under_way), try h.call(s, n, try hostCall(.revoke, m.main, "pypi.org")));
+    try testing.expectEqual(refused(.operation_under_way), try h.call(s, n, try hostCall(.revoke, m.base, "pypi.org")));
     n += 1;
-    try testing.expectEqual(refused(.operation_under_way), try h.call(s, n, try hostCall(.allow, m.main, "pypi.org")));
+    try testing.expectEqual(refused(.operation_under_way), try h.call(s, n, try hostCall(.allow, m.base, "pypi.org")));
     n += 1;
-    _ = try acceptedOf(try h.call(s, n, .{ .network = .{ .set_mode = .{ .computer = m.main, .mode = .closed } } }));
+    _ = try acceptedOf(try h.call(s, n, .{ .network = .{ .set_mode = .{ .computer = m.base, .mode = .closed } } }));
     n += 1;
-    try testing.expectEqual(refused(.operation_under_way), try h.call(s, n, .{ .network = .{ .set_mode = .{ .computer = m.main, .mode = .open } } }));
+    try testing.expectEqual(refused(.operation_under_way), try h.call(s, n, .{ .network = .{ .set_mode = .{ .computer = m.base, .mode = .open } } }));
     n += 1;
 
     // A fork with something under way is not dropped.
-    _ = try acceptedOf(try h.call(s, n, .{ .checkpoints = .{ .create = .{ .computer = m.main, .label = null } } }));
+    _ = try acceptedOf(try h.call(s, n, .{ .checkpoints = .{ .create = .{ .computer = m.base, .label = null } } }));
     n += 1;
     try h.driverOk();
-    const fork = (try acceptedOf(try h.call(s, n, .{ .checkpoints = .{ .fork = .{ .computer = m.main, .checkpoint = ids.make(ids.CheckpointId, 1), .name = try api.ComputerName.init("f") } } }))).computer.computer;
+    const fork = (try acceptedOf(try h.call(s, n, .{ .checkpoints = .{ .fork = .{ .computer = m.base, .checkpoint = ids.make(ids.CheckpointId, 1), .name = try api.ComputerName.init("f") } } }))).computer.computer;
     n += 1;
     try h.driverOk();
     _ = try acceptedOf(try h.call(s, n, try hostCall(.allow, fork, "crates.io")));
@@ -408,16 +408,16 @@ test "effects under way on the same thing are refused, and their room is kept" {
     // Secrets: attach and detach of one pair, and a delete, never race.
     const secret = (try acceptedOf(try h.call(s, n, try secretAdd("token", "api.github.com", "v")))).secret.secret;
     n += 1;
-    const attach: api.MutationCall = .{ .secrets = .{ .attach = .{ .secret = secret, .computer = m.main, .env_var = try api.EnvVar.init("TOKEN") } } };
+    const attach: api.MutationCall = .{ .secrets = .{ .attach = .{ .secret = secret, .computer = m.base, .env_var = try api.EnvVar.init("TOKEN") } } };
     _ = try acceptedOf(try h.call(s, n, attach));
     n += 1;
-    try testing.expectEqual(refused(.operation_under_way), try h.call(s, n, .{ .secrets = .{ .detach = .{ .secret = secret, .computer = m.main } } }));
+    try testing.expectEqual(refused(.operation_under_way), try h.call(s, n, .{ .secrets = .{ .detach = .{ .secret = secret, .computer = m.base } } }));
     n += 1;
     try testing.expectEqual(refused(.operation_under_way), try h.call(s, n, .{ .secrets = .{ .delete = .{ .secret = secret } } }));
     n += 1;
     const other = (try acceptedOf(try h.call(s, n, try secretAdd("other", "pypi.org", "v")))).secret.secret;
     n += 1;
-    try testing.expectEqual(refused(.operation_under_way), try h.call(s, n, .{ .secrets = .{ .attach = .{ .secret = other, .computer = m.main, .env_var = try api.EnvVar.init("TOKEN") } } }));
+    try testing.expectEqual(refused(.operation_under_way), try h.call(s, n, .{ .secrets = .{ .attach = .{ .secret = other, .computer = m.base, .env_var = try api.EnvVar.init("TOKEN") } } }));
     n += 1;
 
     // The first allow still completes into its kept room.
@@ -429,20 +429,20 @@ test "effects under way on the same thing are refused, and their room is kept" {
 test "hosts being allowed count against the table before the driver answers" {
     var h = try Harness.init();
     defer h.deinit();
-    const m = try withMain(&h);
+    const m = try withComputer(&h);
     var n: u64 = 2;
     var name: [16]u8 = undefined;
     // Some allows are left under way at the end, as many as the table of operations takes
     // beside one more: the last refusal is then for want of room for a host, not an operation.
     const under_way: usize = @min(limits.operations - 1, 8);
     for (0..limits.allowed_hosts_per_computer) |i| {
-        _ = try acceptedOf(try h.call(m.session, n, try hostCall(.allow, m.main, try std.fmt.bufPrint(&name, "h{d}.example.com", .{i}))));
+        _ = try acceptedOf(try h.call(m.session, n, try hostCall(.allow, m.base, try std.fmt.bufPrint(&name, "h{d}.example.com", .{i}))));
         n += 1;
         if (i < limits.allowed_hosts_per_computer - under_way) try h.driverOk();
     }
     try testing.expectEqual(@as(u16, under_way), h.state.operations.len);
     try testing.expect(!h.state.operations.isFull());
-    try testing.expectEqual(refused(.table_full), try h.call(m.session, n, try hostCall(.allow, m.main, "one-more.example.com")));
+    try testing.expectEqual(refused(.table_full), try h.call(m.session, n, try hostCall(.allow, m.base, "one-more.example.com")));
     // Every allow completes: room was kept for each.
     while (h.state.operations.len > 0) try h.finish(h.state.operations.items[0].effectRow(), .ok);
     try testing.expectEqual(@as(u16, limits.allowed_hosts_per_computer), h.state.computers.items[0].hosts.len);
@@ -452,15 +452,15 @@ test "hosts being allowed count against the table before the driver answers" {
 test "a checkpoint that failed or is still being made is never restored or forked" {
     var h = try Harness.init();
     defer h.deinit();
-    const m = try withMain(&h);
-    const cp = (try acceptedOf(try h.call(m.session, 2, .{ .checkpoints = .{ .create = .{ .computer = m.main, .label = null } } }))).checkpoint.checkpoint;
+    const m = try withComputer(&h);
+    const cp = (try acceptedOf(try h.call(m.session, 2, .{ .checkpoints = .{ .create = .{ .computer = m.base, .label = null } } }))).checkpoint.checkpoint;
     const create = h.lastEffect();
-    try testing.expectEqual(refused(.unknown_checkpoint), try h.call(m.session, 3, .{ .checkpoints = .{ .fork = .{ .computer = m.main, .checkpoint = cp, .name = try api.ComputerName.init("f") } } }));
+    try testing.expectEqual(refused(.unknown_checkpoint), try h.call(m.session, 3, .{ .checkpoints = .{ .fork = .{ .computer = m.base, .checkpoint = cp, .name = try api.ComputerName.init("f") } } }));
     try h.finish(create, .{ .failed = .disk_too_small });
     // The failure carries its name.
     const record = h.state.ring.get(h.state.ring.last).?;
     try testing.expectEqualDeep(api.OperationOutcome{ .failed = .disk_too_small }, record.event.operation_finished.outcome);
-    try testing.expectEqual(refused(.unknown_checkpoint), try h.call(m.session, 4, .{ .checkpoints = .{ .restore = .{ .computer = m.main, .checkpoint = cp } } }));
+    try testing.expectEqual(refused(.unknown_checkpoint), try h.call(m.session, 4, .{ .checkpoints = .{ .restore = .{ .computer = m.base, .checkpoint = cp } } }));
     try h.follow();
 }
 
@@ -500,9 +500,9 @@ test "a client applies an input's events only once they have all arrived" {
 test "a tick expires at most one message of links, and asks for the clock again" {
     var h = try Harness.init();
     defer h.deinit();
-    const m = try withMain(&h);
+    const m = try withComputer(&h);
     for (0..limits.links) |_| {
-        try h.run(.{ .observation = .{ .link_requested = .{ .computer = m.main, .url = try api.Url.init("https://example.com"), .callback_port = null } } });
+        try h.run(.{ .observation = .{ .link_requested = .{ .computer = m.base, .url = try api.Url.init("https://example.com"), .callback_port = null } } });
     }
     try h.run(.{ .clock = .{ .awake_ns = limits.link_ttl_ns } });
     try testing.expectEqual(@as(u64, limits.link_expiries_per_tick), h.out.events.?.last - h.out.events.?.first + 1);
@@ -641,20 +641,23 @@ test "a slot or a state of another format is refused by name, and damage is neve
 
     const state_copy = try testing.allocator.dupe(u8, saved);
     defer testing.allocator.free(state_copy);
-    // A state is saved as format 2, and a slot as format 1: each has its own version.
-    try testing.expectEqual(@as(u16, 2), std.mem.readInt(u16, state_copy[8..10], .little));
+    // A state is saved as format 3, and a slot as format 1: each has its own version.
+    try testing.expectEqual(@as(u16, 3), std.mem.readInt(u16, state_copy[8..10], .little));
     try testing.expectEqual(@as(u16, 1), std.mem.readInt(u16, log.slots[0][32..34], .little));
-    // Format 3, without and then with its checksum made.
-    std.mem.writeInt(u16, state_copy[8..10], 3, .little);
+    // Format 4, without and then with its checksum made.
+    std.mem.writeInt(u16, state_copy[8..10], 4, .little);
     try testing.expectError(error.StateDamaged, codec.decodeState(state_copy, back));
     codec.resealState(state_copy);
     try testing.expectError(error.VersionUnsupported, codec.decodeState(state_copy, back));
-    // Format 1, the layout of before: refused by name, never read as damage.
-    std.mem.writeInt(u16, state_copy[8..10], 1, .little);
-    codec.resealState(state_copy);
-    try testing.expectError(error.VersionUnsupported, codec.decodeState(state_copy, back));
-    try testing.expectError(error.VersionUnsupported, codec.replay(.none, back, state_copy, &.{}));
-    std.mem.writeInt(u16, state_copy[8..10], 2, .little);
+    // Formats 1 and 2, the layouts of before: refused by name, never read as damage. Format 2
+    // held a role on each computer.
+    for ([_]u16{ 1, 2 }) |older| {
+        std.mem.writeInt(u16, state_copy[8..10], older, .little);
+        codec.resealState(state_copy);
+        try testing.expectError(error.VersionUnsupported, codec.decodeState(state_copy, back));
+        try testing.expectError(error.VersionUnsupported, codec.replay(.none, back, state_copy, &.{}));
+    }
+    std.mem.writeInt(u16, state_copy[8..10], 3, .little);
     state_copy[12] = 1;
     codec.resealState(state_copy);
     try testing.expectError(error.StateDamaged, codec.decodeState(state_copy, back));
@@ -740,18 +743,18 @@ test "reads, bad hosts, bad numbers, bad lengths and versions are refused" {
 // Round 2: races with a drop, rollback of a client's view, the log
 // ---------------------------------------------------------------------------------------------
 
-/// Main with a checkpoint, and a stopped fork of it.
-fn withFork(h: *Harness) !struct { session: ids.SessionId, main: ids.ComputerId, fork: ids.ComputerId, next: u64 } {
-    const m = try withMain(h);
-    _ = try acceptedOf(try h.call(m.session, 2, .{ .checkpoints = .{ .create = .{ .computer = m.main, .label = null } } }));
+/// The base computer with a checkpoint, and a stopped fork of it.
+fn withFork(h: *Harness) !struct { session: ids.SessionId, base: ids.ComputerId, fork: ids.ComputerId, next: u64 } {
+    const m = try withComputer(h);
+    _ = try acceptedOf(try h.call(m.session, 2, .{ .checkpoints = .{ .create = .{ .computer = m.base, .label = null } } }));
     try h.driverOk();
     const fork = (try acceptedOf(try h.call(m.session, 3, .{ .checkpoints = .{ .fork = .{
-        .computer = m.main,
+        .computer = m.base,
         .checkpoint = ids.make(ids.CheckpointId, 1),
         .name = try api.ComputerName.init("fork"),
     } } }))).computer.computer;
     try h.driverOk();
-    return .{ .session = m.session, .main = m.main, .fork = fork, .next = 4 };
+    return .{ .session = m.session, .base = m.base, .fork = fork, .next = 4 };
 }
 
 test "a computer being forked from is not dropped" {
@@ -862,23 +865,23 @@ test "nothing starts on a computer that is still being set up" {
     var h = try Harness.init();
     defer h.deinit();
     const s = try h.register();
-    const main = (try acceptedOf(try h.call(s, 1, try setupCall("main")))).computer.computer;
+    const base = (try acceptedOf(try h.call(s, 1, try setupCall("main")))).computer.computer;
     const setup_effect = h.lastEffect();
     try testing.expectEqual(api.ComputerState.setting_up, h.state.computers.items[0].state);
 
     // Every call that would start something on it is refused until its setup is answered.
     const secret = (try acceptedOf(try h.call(s, 2, try secretAdd("token", "api.github.com", "v")))).secret.secret;
     const calls = [_]api.MutationCall{
-        .{ .ports = .{ .open = .{ .computer = main, .guest_port = 8080, .kind = .oneshot_callback } } },
-        try hostCall(.allow, main, "pypi.org"),
-        try hostCall(.revoke, main, "pypi.org"),
-        .{ .network = .{ .set_mode = .{ .computer = main, .mode = .open } } },
-        .{ .secrets = .{ .attach = .{ .secret = secret, .computer = main, .env_var = try api.EnvVar.init("TOKEN") } } },
-        .{ .secrets = .{ .detach = .{ .secret = secret, .computer = main } } },
-        .{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } },
-        .{ .checkpoints = .{ .restore = .{ .computer = main, .checkpoint = ids.make(ids.CheckpointId, 1) } } },
-        .{ .checkpoints = .{ .fork = .{ .computer = main, .checkpoint = ids.make(ids.CheckpointId, 1), .name = try api.ComputerName.init("early") } } },
-        .{ .computers = .{ .start = .{ .computer = main } } },
+        .{ .ports = .{ .open = .{ .computer = base, .guest_port = 8080, .kind = .oneshot_callback } } },
+        try hostCall(.allow, base, "pypi.org"),
+        try hostCall(.revoke, base, "pypi.org"),
+        .{ .network = .{ .set_mode = .{ .computer = base, .mode = .open } } },
+        .{ .secrets = .{ .attach = .{ .secret = secret, .computer = base, .env_var = try api.EnvVar.init("TOKEN") } } },
+        .{ .secrets = .{ .detach = .{ .secret = secret, .computer = base } } },
+        .{ .checkpoints = .{ .create = .{ .computer = base, .label = null } } },
+        .{ .checkpoints = .{ .restore = .{ .computer = base, .checkpoint = ids.make(ids.CheckpointId, 1) } } },
+        .{ .checkpoints = .{ .fork = .{ .computer = base, .checkpoint = ids.make(ids.CheckpointId, 1), .name = try api.ComputerName.init("early") } } },
+        .{ .computers = .{ .start = .{ .computer = base } } },
     };
     var n: u64 = 3;
     for (calls) |c| {
@@ -889,11 +892,11 @@ test "nothing starts on a computer that is still being set up" {
             return error.TestUnexpectedResult;
         }
     }
-    // Main is never dropped, whatever it is doing: it is told so even while it is being made.
-    try testing.expectEqual(refused(.cannot_drop_main), try h.call(s, n, .{ .computers = .{ .drop = .{ .computer = main } } }));
+    // Nor is it dropped while it is being made.
+    try testing.expectEqual(refused(.operation_under_way), try h.call(s, n, .{ .computers = .{ .drop = .{ .computer = base } } }));
     n += 1;
     // A link it asks to open waits, and is not answered either.
-    try h.run(.{ .observation = .{ .link_requested = .{ .computer = main, .url = try api.Url.init("https://example.com"), .callback_port = 8085 } } });
+    try h.run(.{ .observation = .{ .link_requested = .{ .computer = base, .url = try api.Url.init("https://example.com"), .callback_port = 8085 } } });
     try testing.expectEqual(refused(.operation_under_way), try h.call(s, n, .{ .links = .{ .approve = .{ .link = h.state.links.items[0].id } } }));
     try testing.expectEqual(refused(.operation_under_way), try h.call(s, n + 1, .{ .links = .{ .deny = .{ .link = h.state.links.items[0].id } } }));
     try testing.expectEqual(@as(u16, 0), h.state.ports.len);
@@ -913,9 +916,9 @@ test "nothing starts on a computer that is still being set up" {
 
 const moves = core.moves;
 
-/// What a control does to a computer of one role in one state, written out by hand: the table
-/// is held against it, cell by cell.
-fn expectedStep(control: moves.Control, role: api.Role, state: api.ComputerState) moves.Step {
+/// What a control does to a computer in one state, written out by hand: the table is held
+/// against it, cell by cell.
+fn expectedStep(control: moves.Control, state: api.ComputerState) moves.Step {
     const invalid: moves.Step = .{ .refused = .invalid_state };
     switch (control) {
         .start => return if (state == .stopped) .{ .moves = .{ .during = .starting, .done = .{ .state = .running } } } else invalid,
@@ -923,7 +926,6 @@ fn expectedStep(control: moves.Control, role: api.Role, state: api.ComputerState
         .pause => return if (state == .running) .{ .moves = .{ .during = .pausing, .done = .{ .state = .paused } } } else invalid,
         .@"resume" => return if (state == .paused) .{ .moves = .{ .during = .resuming, .done = .{ .state = .running } } } else invalid,
         .drop => {
-            if (role == .main) return .{ .refused = .cannot_drop_main };
             if (state == .stopped) return .{ .moves = .{ .during = .dropping, .done = .removed } };
             if (state == .running or state == .paused) return .{ .refused = .computer_running };
             return invalid;
@@ -931,27 +933,29 @@ fn expectedStep(control: moves.Control, role: api.Role, state: api.ComputerState
     }
 }
 
-/// A harness with a computer of `role` brought to `state` by the calls a caller would make, the
-/// last of them left under way when the state is one between two others. Null when no call
-/// leads there: main is never being dropped.
+/// How a computer came to be: every computer is a peer, and the table holds of both alike.
+const Origin = enum { set_up, forked };
+
+/// A harness with a computer of `origin` brought to `state` by the calls a caller would make,
+/// the last of them left under way when the state is one between two others.
 const Brought = struct { h: Harness, session: ids.SessionId, computer: ids.ComputerId, next: u64, held: bool };
 
-fn bring(role: api.Role, state: api.ComputerState) !?Brought {
+fn bring(origin: Origin, state: api.ComputerState) !Brought {
     var h = try Harness.init();
     errdefer h.deinit();
     const s = try h.register();
     var n: u64 = 1;
-    const main = (try acceptedOf(try h.call(s, n, try setupCall("main")))).computer.computer;
+    const base = (try acceptedOf(try h.call(s, n, try setupCall("main")))).computer.computer;
     n += 1;
-    var computer = main;
-    switch (role) {
-        .main => if (state == .setting_up) return .{ .h = h, .session = s, .computer = computer, .next = n, .held = true },
-        .fork => {
+    var computer = base;
+    switch (origin) {
+        .set_up => if (state == .setting_up) return .{ .h = h, .session = s, .computer = computer, .next = n, .held = true },
+        .forked => {
             try h.driverOk();
-            _ = try acceptedOf(try h.call(s, n, .{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } }));
+            _ = try acceptedOf(try h.call(s, n, .{ .checkpoints = .{ .create = .{ .computer = base, .label = null } } }));
             n += 1;
             try h.driverOk();
-            computer = (try acceptedOf(try h.call(s, n, .{ .checkpoints = .{ .fork = .{ .computer = main, .checkpoint = ids.make(ids.CheckpointId, 1), .name = try api.ComputerName.init("fork") } } }))).computer.computer;
+            computer = (try acceptedOf(try h.call(s, n, .{ .checkpoints = .{ .fork = .{ .computer = base, .checkpoint = ids.make(ids.CheckpointId, 1), .name = try api.ComputerName.init("fork") } } }))).computer.computer;
             n += 1;
             if (state == .setting_up) return .{ .h = h, .session = s, .computer = computer, .next = n, .held = true };
         },
@@ -975,17 +979,11 @@ fn bring(role: api.Role, state: api.ComputerState) !?Brought {
         .pausing => .{ .calls = &.{ start, pause }, .held = true },
         .paused => .{ .calls = &.{ start, pause }, .held = false },
         .resuming => .{ .calls = &.{ start, pause, unpause }, .held = true },
-        .dropping => switch (role) {
-            .main => {
-                h.deinit();
-                return null;
-            },
-            .fork => .{ .calls = &.{drop}, .held = true },
-        },
-        // A checkpoint exists only once main has one; a main with none is restored to nothing.
+        .dropping => .{ .calls = &.{drop}, .held = true },
+        // A computer set up from nothing has no checkpoint until one is taken of it.
         .restoring => blk: {
-            if (role == .main) {
-                _ = try acceptedOf(try h.call(s, n, .{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } }));
+            if (origin == .set_up) {
+                _ = try acceptedOf(try h.call(s, n, .{ .checkpoints = .{ .create = .{ .computer = base, .label = null } } }));
                 n += 1;
                 try h.driverOk();
             }
@@ -1019,27 +1017,27 @@ fn controlCall(control: moves.Control, computer: ids.ComputerId) api.MutationCal
     } };
 }
 
-test "every control, for every role, in every state, with every outcome" {
+test "every control, for a computer set up and one forked, in every state, with every outcome" {
     var moved: usize = 0;
     var cells: usize = 0;
     for (std.enums.values(moves.Control)) |control| {
-        for (std.enums.values(api.Role)) |role| {
+        for (std.enums.values(Origin)) |origin| {
             for (std.enums.values(api.ComputerState)) |state| {
                 // The table says what this hand-written copy says, for this cell.
-                const expected = expectedStep(control, role, state);
-                try testing.expectEqualDeep(expected, moves.step(control, role, state));
+                const expected = expectedStep(control, state);
+                try testing.expectEqualDeep(expected, moves.step(control, state));
                 for (std.enums.values(moves.Outcome)) |outcome| {
                     cells += 1;
                     const want_end: moves.End = switch (expected) {
                         .refused => .{ .state = state },
                         .moves => |m| if (outcome == .done) m.done else .{ .state = state },
                     };
-                    try testing.expectEqualDeep(want_end, moves.end(control, role, state, outcome));
+                    try testing.expectEqualDeep(want_end, moves.end(control, state, outcome));
 
                     // The core does what the cell says, from a state reached by real calls.
-                    var b = (try bring(role, state)) orelse continue;
+                    var b = try bring(origin, state);
                     defer b.h.deinit();
-                    errdefer std.debug.print("{s} of a {s} that is {s}, driver {s}\n", .{ @tagName(control), @tagName(role), @tagName(state), @tagName(outcome) });
+                    errdefer std.debug.print("{s} of a computer {s} that is {s}, driver {s}\n", .{ @tagName(control), @tagName(origin), @tagName(state), @tagName(outcome) });
                     const before = b.h.digest();
                     const reply = try b.h.call(b.session, b.next, controlCall(control, b.computer));
                     const told: api.ErrorCode = switch (expected) {
@@ -1058,12 +1056,9 @@ test "every control, for every role, in every state, with every outcome" {
                             moved += 1;
                             continue;
                         },
-                        // Main is told it is never dropped whatever it is doing, even while
-                        // it is being made. Any other computer being made or dropped answers
-                        // nothing but that, and one held by an operation is told that first.
-                        .refused => |code| if (code == .cannot_drop_main)
-                            code
-                        else if (state == .setting_up or state == .dropping)
+                        // A computer being made or dropped answers nothing but that, and one
+                        // held by an operation is told that first.
+                        .refused => |code| if (state == .setting_up or state == .dropping)
                             .operation_under_way
                         else if (b.held) .operation_under_way else code,
                     };
@@ -1076,11 +1071,11 @@ test "every control, for every role, in every state, with every outcome" {
             }
         }
     }
-    // 5 controls, 2 roles, 10 states, 2 outcomes. 11 of the 100 cells move a computer: start
-    // from stopped, stop from running and from paused, pause from running, resume from paused,
-    // each for both roles, and the drop of a stopped fork.
+    // 5 controls, 2 origins, 10 states, 2 outcomes. 12 of the 100 cells move a computer: start
+    // from stopped, stop from running and from paused, pause from running, resume from paused
+    // and drop from stopped, each for a computer set up and one forked.
     try testing.expectEqual(@as(usize, 200), cells);
-    try testing.expectEqual(@as(usize, 22), moved);
+    try testing.expectEqual(@as(usize, 24), moved);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1090,27 +1085,60 @@ test "every control, for every role, in every state, with every outcome" {
 test "a fork takes its source's network mode, and none of its hosts, checkpoints or operations" {
     var h = try Harness.init();
     defer h.deinit();
-    const m = try withMain(&h);
+    const m = try withComputer(&h);
     const s = m.session;
-    _ = try acceptedOf(try h.call(s, 2, .{ .network = .{ .set_mode = .{ .computer = m.main, .mode = .closed } } }));
+    _ = try acceptedOf(try h.call(s, 2, .{ .network = .{ .set_mode = .{ .computer = m.base, .mode = .closed } } }));
     try h.driverOk();
-    _ = try acceptedOf(try h.call(s, 3, try hostCall(.allow, m.main, "pypi.org")));
+    _ = try acceptedOf(try h.call(s, 3, try hostCall(.allow, m.base, "pypi.org")));
     try h.driverOk();
-    const cp = (try acceptedOf(try h.call(s, 4, .{ .checkpoints = .{ .create = .{ .computer = m.main, .label = null } } }))).checkpoint.checkpoint;
+    const cp = (try acceptedOf(try h.call(s, 4, .{ .checkpoints = .{ .create = .{ .computer = m.base, .label = null } } }))).checkpoint.checkpoint;
     try h.driverOk();
-    // Main is held by an operation while the fork is made.
-    _ = try acceptedOf(try h.call(s, 5, .{ .computers = .{ .start = .{ .computer = m.main } } }));
-    const forked = try acceptedOf(try h.call(s, 6, .{ .checkpoints = .{ .fork = .{ .computer = m.main, .checkpoint = cp, .name = try api.ComputerName.init("fork") } } }));
+    // The base computer is held by an operation while the fork is made.
+    _ = try acceptedOf(try h.call(s, 5, .{ .computers = .{ .start = .{ .computer = m.base } } }));
+    const forked = try acceptedOf(try h.call(s, 6, .{ .checkpoints = .{ .fork = .{ .computer = m.base, .checkpoint = cp, .name = try api.ComputerName.init("fork") } } }));
     const fork = &h.state.computers.items[1];
     try testing.expectEqual(forked.computer.computer, fork.id);
     try testing.expectEqualStrings("fork", fork.name.slice());
-    try testing.expectEqual(api.Role.fork, fork.role);
+    try testing.expectEqual(@as(?ids.ComputerId, m.base), fork.parent_computer);
     try testing.expectEqual(api.ComputerState.setting_up, fork.state);
     try testing.expectEqual(api.NetworkMode.closed, fork.network_mode);
     try testing.expectEqual(@as(?ids.CheckpointId, null), fork.last_checkpoint);
     try testing.expectEqual(@as(?ids.CheckpointId, cp), fork.parent_checkpoint);
     try testing.expectEqual(@as(?ids.OperationId, forked.computer.op), fork.op);
     try testing.expectEqual(@as(u16, 0), fork.hosts.len);
+    try h.follow();
+}
+
+test "every computer is a peer: any number set up, one name each, and any dropped while its forks stay" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const f = try withFork(&h);
+    var n = f.next;
+    // Another computer is set up from nothing beside the first, under a name of its own.
+    const second = (try acceptedOf(try h.call(f.session, n, try setupCall("second")))).computer.computer;
+    n += 1;
+    try h.driverOk();
+    const row = &h.state.computers.items[state_index(&h, second)];
+    try testing.expectEqual(@as(?ids.ComputerId, null), row.parent_computer);
+    try testing.expectEqual(@as(?ids.CheckpointId, null), row.parent_checkpoint);
+    // A name already taken, by a computer set up or forked, is refused.
+    for ([_][]const u8{ "main", "fork", "second" }) |taken| {
+        try testing.expectEqual(refused(.invalid_input), try h.call(f.session, n, try setupCall(taken)));
+        n += 1;
+    }
+    try testing.expectEqual(@as(u16, 3), h.state.computers.len);
+
+    // The computer the fork was made from is dropped like any other; the fork keeps naming it.
+    _ = try acceptedOf(try h.call(f.session, n, .{ .computers = .{ .drop = .{ .computer = f.base } } }));
+    n += 1;
+    try h.driverOk();
+    for (h.state.computers.constSlice()) |*c| try testing.expect(c.id != f.base);
+    const fork = &h.state.computers.items[state_index(&h, f.fork)];
+    try testing.expectEqual(@as(?ids.ComputerId, f.base), fork.parent_computer);
+    try testing.expectEqual(@as(?ids.CheckpointId, ids.make(ids.CheckpointId, 1)), fork.parent_checkpoint);
+    // Its name is free again.
+    _ = try acceptedOf(try h.call(f.session, n, try setupCall("main")));
+    try h.driverOk();
     try h.follow();
 }
 
@@ -1129,24 +1157,25 @@ fn lastParent(h: *const Harness) !?ids.CheckpointId {
 test "a checkpoint's parent is the one its computer was at: after a restore, and in a fork" {
     var h = try Harness.init();
     defer h.deinit();
-    const m = try withMain(&h);
+    const m = try withComputer(&h);
     const s = m.session;
-    const create: api.MutationCall = .{ .checkpoints = .{ .create = .{ .computer = m.main, .label = null } } };
+    const create: api.MutationCall = .{ .checkpoints = .{ .create = .{ .computer = m.base, .label = null } } };
     const cp1 = (try acceptedOf(try h.call(s, 2, create))).checkpoint.checkpoint;
     try h.driverOk();
     try testing.expectEqual(@as(?ids.CheckpointId, null), try lastParent(&h));
     const cp2 = (try acceptedOf(try h.call(s, 3, create))).checkpoint.checkpoint;
     try h.driverOk();
     try testing.expectEqual(@as(?ids.CheckpointId, cp1), try lastParent(&h));
-    // Main goes back to the first; the next checkpoint descends from it, not from the second.
-    _ = try acceptedOf(try h.call(s, 4, .{ .checkpoints = .{ .restore = .{ .computer = m.main, .checkpoint = cp1 } } }));
+    // The computer goes back to the first; the next checkpoint descends from it, not from the
+    // second.
+    _ = try acceptedOf(try h.call(s, 4, .{ .checkpoints = .{ .restore = .{ .computer = m.base, .checkpoint = cp1 } } }));
     try h.driverOk();
     try testing.expectEqual(@as(?ids.CheckpointId, cp2), try lastParent(&h));
     _ = try acceptedOf(try h.call(s, 5, create));
     try h.driverOk();
     try testing.expectEqual(@as(?ids.CheckpointId, cp1), try lastParent(&h));
     // The first checkpoint of a fork descends from the checkpoint the fork was made from.
-    const fork = (try acceptedOf(try h.call(s, 6, .{ .checkpoints = .{ .fork = .{ .computer = m.main, .checkpoint = cp2, .name = try api.ComputerName.init("fork") } } }))).computer.computer;
+    const fork = (try acceptedOf(try h.call(s, 6, .{ .checkpoints = .{ .fork = .{ .computer = m.base, .checkpoint = cp2, .name = try api.ComputerName.init("fork") } } }))).computer.computer;
     try h.driverOk();
     _ = try acceptedOf(try h.call(s, 7, .{ .checkpoints = .{ .create = .{ .computer = fork, .label = null } } }));
     try h.driverOk();
@@ -1157,8 +1186,8 @@ test "a checkpoint's parent is the one its computer was at: after a restore, and
 test "a saved state that reads and is not one the engine could be in is refused as damaged" {
     var h = try Harness.init();
     defer h.deinit();
-    const m = try withMain(&h);
-    _ = try acceptedOf(try h.call(m.session, 2, .{ .ports = .{ .open = .{ .computer = m.main, .guest_port = 8080, .kind = .oneshot_callback } } }));
+    const m = try withComputer(&h);
+    _ = try acceptedOf(try h.call(m.session, 2, .{ .ports = .{ .open = .{ .computer = m.base, .guest_port = 8080, .kind = .oneshot_callback } } }));
     const back = try testing.allocator.create(State);
     defer testing.allocator.destroy(back);
     const saved_buf = try testing.allocator.alloc(u8, codec.state_size_max);

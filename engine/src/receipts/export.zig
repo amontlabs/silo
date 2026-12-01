@@ -4,8 +4,8 @@
 //! same bytes for the same record.
 //!
 //! A receipt keeps the facts, which the engine saw from outside the computer, apart from the
-//! reports, which a program inside said about itself: an agent's summary is a report, marked
-//! unverified, and never merged into the facts. The root of the `receipts` module.
+//! reports, which a program inside said about itself: every report, of whatever kind, is marked
+//! unverified and never merged into the facts. The root of the `receipts` module.
 
 const std = @import("std");
 const io = @import("io");
@@ -196,16 +196,6 @@ fn hostTotals(arena: std.mem.Allocator, r: *const Receipt) error{OutOfMemory}![]
     return out.toOwnedSlice(arena);
 }
 
-/// The agent's own summary: the last report of kind `agent_summary`, if any.
-pub fn agentSummary(r: *const Receipt) ?[]const u8 {
-    var found: ?[]const u8 = null;
-    for (r.lines) |*l| {
-        if (l.is_fact or !std.mem.eql(u8, l.kind, "agent_summary")) continue;
-        found = strField(l.object, "text") orelse found;
-    }
-    return found;
-}
-
 fn writeRawLine(jw: *json.Stringify, raw: []const u8) json.Error!void {
     try jw.beginWriteRaw();
     try jw.writer.writeAll(raw);
@@ -262,18 +252,9 @@ pub fn writeReceiptJson(arena: std.mem.Allocator, jw: *json.Stringify, r: *const
     try jw.objectField("reports");
     try jw.beginArray();
     for (r.lines) |*l| {
-        if (!l.is_fact and !std.mem.eql(u8, l.kind, "agent_summary")) try writeRawLine(jw, l.raw);
+        if (!l.is_fact) try writeRawLine(jw, l.raw);
     }
     try jw.endArray();
-    try jw.objectField("agent_summary");
-    if (agentSummary(r)) |text| {
-        try jw.beginObject();
-        try jw.objectField("unverified");
-        try jw.write(true);
-        try jw.objectField("text");
-        try jw.write(text);
-        try jw.endObject();
-    } else try jw.write(null);
     try jw.endObject();
 }
 
@@ -385,16 +366,11 @@ pub fn writeMarkdown(w: *std.Io.Writer, arena: std.mem.Allocator, r: *const Rece
     try w.writeAll("\n## Reports (unverified)\n\nWhat programs inside the computer said about themselves. Silo has not checked them.\n\n");
     var any = false;
     for (r.lines) |*l| {
-        if (l.is_fact or std.mem.eql(u8, l.kind, "agent_summary")) continue;
+        if (l.is_fact) continue;
         try writeFactMd(w, arena, l);
         any = true;
     }
     if (!any) try w.writeAll("None.\n");
-    try w.writeAll("\n### Agent summary (unverified)\n\n");
-    if (agentSummary(r)) |text| {
-        var lines = std.mem.splitScalar(u8, text, '\n');
-        while (lines.next()) |t| try w.print("> {s}\n", .{t});
-    } else try w.writeAll("None.\n");
 
     if (include_diffs) {
         try w.writeAll("\n## Diffs\n\n```json\n");
@@ -478,8 +454,8 @@ fn writeDiffsObject(w: *std.Io.Writer, r: *const Receipt) std.Io.Writer.Error!vo
 }
 
 /// The fields whose text comes from outside the engine: a caller, a program inside a computer,
-/// or a host. Every other string value of a line is a word of the engine (a state, a role, a
-/// kind), never text that can hold a secret's value.
+/// or a host. Every other string value of a line is a word of the engine (a state, a network
+/// mode, a kind), never text that can hold a secret's value.
 const outside_text_fields = [_][]const u8{ "name", "label", "url", "host", "env_var", "text", "summary", "path", "title", "model", "tool", "command" };
 
 fn isOutsideText(key: []const u8) bool {
@@ -536,7 +512,7 @@ pub fn render(arena: std.mem.Allocator, r: *const Receipt, format: Format, inclu
     return aw.written();
 }
 
-test "a receipt keeps facts apart from the agent's summary" {
+test "a receipt keeps facts apart from what programs said, whatever kind of report they made" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -554,9 +530,18 @@ test "a receipt keeps facts apart from the agent's summary" {
     try std.testing.expectEqual(@as(?u64, 1), r.from_checkpoint);
     const md = try render(arena, &r, .markdown, false, false);
     try std.testing.expect(std.mem.indexOf(u8, md, "| pypi.org | 10 | 2000 |") != null);
-    try std.testing.expect(std.mem.indexOf(u8, md, "### Agent summary (unverified)\n\n> I fixed the tests.") != null);
+    // A report of an old kind, `agent_summary`, is one report among the others: never a section
+    // of its own.
+    try std.testing.expect(std.mem.indexOf(u8, md, "Agent summary") == null);
+    const reports = std.mem.indexOf(u8, md, "## Reports (unverified)").?;
+    try std.testing.expect(std.mem.indexOfPos(u8, md, reports, "I fixed the tests.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md[0..reports], "I fixed the tests.") == null);
     const jl = try render(arena, &r, .jsonl, true, true);
-    try std.testing.expect(std.mem.indexOf(u8, jl, "\"agent_summary\":{\"unverified\":true,\"text\":\"I fixed the tests.\"}") != null);
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, jl[0..std.mem.indexOfScalar(u8, jl, '\n').?], .{});
+    try std.testing.expect(parsed.object.get("agent_summary") == null);
+    const in_reports = parsed.object.get("reports").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), in_reports.len);
+    try std.testing.expectEqualStrings("agent_summary", in_reports[0].object.get("kind").?.string);
     try std.testing.expect(std.mem.startsWith(u8, jl, "{\"v\":1,\"kind\":\"receipt\""));
     // The same record gives the same bytes.
     try std.testing.expectEqualStrings(md, try render(arena, &r, .markdown, false, false));
@@ -643,7 +628,7 @@ test "a receipt with nothing in it, and checkpoints the record does not show" {
     try std.testing.expectEqual(@as(usize, 1), r.lines.len);
     const md = try render(arena, &r, .markdown, false, false);
     try std.testing.expect(std.mem.indexOf(u8, md, "### Hosts\n\nNone.\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, md, "### Agent summary (unverified)\n\nNone.\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "## Reports (unverified)\n\nWhat programs inside the computer said about themselves. Silo has not checked them.\n\nNone.\n") != null);
     // From a checkpoint to itself: no line.
     const same = try receiptBetween("c1", lines, all, 2, 2);
     try std.testing.expectEqual(@as(usize, 0), same.lines.len);
@@ -701,8 +686,7 @@ test "the same record gives the same bytes, in every form" {
             "\"facts\":{\"model_calls\":[],\"tool_calls\":[],\"file_diffs\":[],\"gaps\":[],\"engine\":[" ++
             "{\"v\":1,\"seq\":5,\"prev\":\"00\",\"time\":\"2026-11-28T10:04:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"outside\":\"test\"},\"is\":\"fact\",\"kind\":\"computer_checkpoint\",\"checkpoint\":2}]," ++
             "\"hosts\":[{\"host\":\"pypi.org\",\"bytes_out\":11,\"bytes_in\":22}]}," ++
-            "\"reports\":[{\"v\":1,\"seq\":4,\"prev\":\"00\",\"time\":\"2026-11-28T10:03:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"outside\":\"test\"},\"is\":\"report\",\"kind\":\"progress\",\"text\":\"half way\"}]," ++
-            "\"agent_summary\":null}\n",
+            "\"reports\":[{\"v\":1,\"seq\":4,\"prev\":\"00\",\"time\":\"2026-11-28T10:03:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"outside\":\"test\"},\"is\":\"report\",\"kind\":\"progress\",\"text\":\"half way\"}]}\n",
         jl,
     );
     // Every form, rendered twice from records read twice, is the same bytes.

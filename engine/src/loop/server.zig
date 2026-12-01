@@ -1185,10 +1185,9 @@ pub const Engine = struct {
         }
     }
 
-    /// A receipt as the protocol carries it: its facts, each as one line of text, and the
-    /// agent's summary apart, unverified.
+    /// A receipt as the protocol carries it: its facts, each as one line of text.
     fn putReceipt(self: *Engine, arena: std.mem.Allocator, r: *const receipts.Receipt, computer: api.ComputerId) error{OutOfMemory}!Answered {
-        self.reply.* = .{ .read = .{ .receipts_get = .{ .summary = summaryOfReceipt(r, computer), .facts = .{}, .unverified_summary = null } } };
+        self.reply.* = .{ .read = .{ .receipts_get = .{ .summary = summaryOfReceipt(r, computer), .facts = .{} } } };
         const out = &self.reply.read.receipts_get;
         var more: usize = 0;
         for (r.lines) |*l| {
@@ -1214,11 +1213,6 @@ pub const Engine = struct {
                 error.TooLong => .{},
             } }) catch |err| switch (err) {
                 error.Full => {},
-            };
-        }
-        if (receipts.agentSummary(r)) |s| {
-            out.unverified_summary = api.AgentSummary.init(s[0..@min(s.len, api.AgentSummary.capacity)]) catch |err| switch (err) {
-                error.TooLong => null,
             };
         }
         if (self.linesLeak(r.lines)) return self.refuse(.not_allowed);
@@ -1393,12 +1387,12 @@ fn summaryOf(row: *const api.ComputerRow) api.ComputerSummary {
     return .{
         .id = row.id,
         .name = row.name,
-        .role = row.role,
         .state = row.state,
         .network_mode = row.network_mode,
         // SSH lands with the helper: until then a computer has no alias.
         .ssh_alias = .{},
         .last_checkpoint = row.last_checkpoint,
+        .parent_computer = row.parent_computer,
         .parent_checkpoint = row.parent_checkpoint,
         .op = row.op,
     };

@@ -225,7 +225,7 @@ test "two clients follow a live engine in lockstep, through a resync" {
     try expectOk(silo.silo_network_allow_host(b, main, str("pypi.org"), &acc));
     try expectOk(silo.silo_network_allow_host(a, main, str("api.github.com"), &acc));
     try expectCode(@backingInt(api.ErrorCode.invalid_host), silo.silo_network_allow_host(a, main, str("127.0.0.1"), &acc));
-    try expectCode(@backingInt(api.ErrorCode.already_set_up), silo.silo_computers_setup(b, str("other"), h.SILO_NETWORK_OPEN, &acc));
+    try expectCode(@backingInt(api.ErrorCode.invalid_input), silo.silo_computers_setup(b, str("main"), h.SILO_NETWORK_OPEN, &acc));
     try expectLockstep(a, b, r.engine, tmp.path());
 
     // B's events carry the change A made, numbered.
@@ -313,7 +313,7 @@ test "a call sent again after the engine stopped mid-call is carried out once" {
     try testing.expectEqual(api.ComputerState.stopped, st.computers.items[0].state);
     try testing.expectEqual(@as(u64, 2), st.next.computer);
     var acc: silo.SiloAccepted = undefined;
-    try expectCode(@backingInt(api.ErrorCode.already_set_up), silo.silo_computers_setup(a, str("main"), h.SILO_NETWORK_LIMITED, &acc));
+    try expectCode(@backingInt(api.ErrorCode.invalid_input), silo.silo_computers_setup(a, str("main"), h.SILO_NETWORK_LIMITED, &acc));
     stopped = true;
     try r.stop(gpa);
 }
@@ -1009,7 +1009,8 @@ fn everyFunction() !void {
     {
         const list = try takeText(lib("silo_computers_list")(a, &out), &out);
         defer gpa.free(list);
-        try expectHolds(list, "\"name\":\"main\",\"role\":\"main\",\"state\":\"stopped\"");
+        try expectHolds(list, "\"name\":\"main\",\"state\":\"stopped\"");
+        try expectHolds(list, "\"parent_computer\":null,\"parent_checkpoint\":null");
     }
     try expectCode(@backingInt(api.ErrorCode.invalid_state), lib("silo_computers_pause")(a, main, &acc));
     const steps = .{
@@ -1136,9 +1137,9 @@ fn everyFunction() !void {
     {
         const got = try takeText(lib("silo_computers_get")(a, fork, &out), &out);
         defer gpa.free(got);
-        try expectHolds(got, "\"role\":\"fork\",\"state\":\"stopped\",\"network_mode\":\"closed\"");
-        var needle_buf: [48]u8 = undefined;
-        try expectHolds(got, try std.fmt.bufPrint(&needle_buf, "\"parent_checkpoint\":{d}", .{cp2}));
+        try expectHolds(got, "\"name\":\"fork\",\"state\":\"stopped\",\"network_mode\":\"closed\"");
+        var needle_buf: [64]u8 = undefined;
+        try expectHolds(got, try std.fmt.bufPrint(&needle_buf, "\"parent_computer\":{d},\"parent_checkpoint\":{d}", .{ main, cp2 }));
     }
 
     // links
@@ -1196,8 +1197,7 @@ fn everyFunction() !void {
     }
     try expectCode(@backingInt(api.ErrorCode.unknown_port), lib("silo_ports_close")(a, port, &acc));
 
-    // A fork is dropped once nothing is under way on it; main never is.
-    try expectCode(@backingInt(api.ErrorCode.cannot_drop_main), lib("silo_computers_drop")(a, main, &acc));
+    // A computer is dropped once nothing is under way on it, whatever it was made from.
     try expectOk(lib("silo_computers_drop")(a, fork, &acc));
     try testing.expect(acc.op != 0);
     try support.waitIdle(data);
@@ -1252,7 +1252,7 @@ fn everyFunction() !void {
         const got = try takeText(lib("silo_receipts_get")(a, cp2, &out), &out);
         defer gpa.free(got);
         try expectHolds(got, "\"summary\":{\"id\":2,\"computer\":1,\"from\":1,\"to\":2,");
-        try expectHolds(got, "\"unverified_summary\":null");
+        try expectLacks(got, "unverified");
         const between = try takeText(lib("silo_receipts_get_between")(a, main, cp1, cp3, &out), &out);
         defer gpa.free(between);
         try expectHolds(between, "\"from\":1,\"to\":3,");

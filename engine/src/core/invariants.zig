@@ -47,8 +47,6 @@ pub const InvariantError = error{
     HostNotUnique,
     /// A secret is attached twice to one computer, or two are attached under one name.
     AttachmentNotUnique,
-    /// There is more than one main.
-    MainNotUnique,
     /// Two ports hold one port of your Mac.
     HostPortNotUnique,
     /// A port holds a port of your Mac that is neither one the engine gives nor its callback's.
@@ -73,8 +71,9 @@ pub const InvariantError = error{
     FromTheFuture,
     /// A counter, the clock or the number of the last input or event is lower than it was.
     WentBackwards,
-    /// A fork does not name the checkpoint it was made from, or main names one: main is made
-    /// from nothing, and a fork from a checkpoint.
+    /// A computer names a source computer without the checkpoint it was forked from, or the
+    /// other way round, or names itself as its source: a computer set up from nothing names
+    /// neither, and a fork names both.
     ParentCheckpointWrong,
     /// An operation under way restores or forks a checkpoint that failed, or that another
     /// operation is still making.
@@ -147,6 +146,8 @@ const state_rules = [_]Rule{
     .{ .path = "sessions.last", .rule = .past },
     .{ .path = "computers.id", .rule = .key },
     .{ .path = "computers.last_checkpoint", .rule = .issued },
+    // A fork's source may be dropped while the fork stays.
+    .{ .path = "computers.parent_computer", .rule = .issued },
     .{ .path = "computers.parent_checkpoint", .rule = .issued },
     .{ .path = "computers.op", .rule = .live },
     .{ .path = "secrets.id", .rule = .key },
@@ -192,6 +193,8 @@ const state_rules = [_]Rule{
 const projection_rules = [_]Rule{
     .{ .path = "computers.id", .rule = .key },
     .{ .path = "computers.last_checkpoint", .rule = .issued },
+    // A fork's source may be dropped while the fork stays.
+    .{ .path = "computers.parent_computer", .rule = .issued },
     .{ .path = "computers.parent_checkpoint", .rule = .issued },
     .{ .path = "computers.op", .rule = .live },
     .{ .path = "secrets.id", .rule = .key },
@@ -432,22 +435,18 @@ fn hostsUnique(hosts: []const api.Host) InvariantError!void {
 }
 
 fn checkComputers(computers: []const api.ComputerRow) InvariantError!void {
-    var mains: usize = 0;
     for (computers, 0..) |*c, i| {
-        // Main is made from nothing, and a fork from the checkpoint it names.
-        switch (c.role) {
-            .main => {
-                mains += 1;
-                if (c.parent_checkpoint != null) return error.ParentCheckpointWrong;
-            },
-            .fork => if (c.parent_checkpoint == null) return error.ParentCheckpointWrong,
+        // A computer set up from nothing names no source, and a fork names the computer and the
+        // checkpoint it was made from: never itself.
+        if ((c.parent_computer == null) != (c.parent_checkpoint == null)) return error.ParentCheckpointWrong;
+        if (c.parent_computer) |source| {
+            if (source == c.id) return error.ParentCheckpointWrong;
         }
         for (computers[0..i]) |*earlier| {
             if (earlier.name.eql(&c.name)) return error.NameNotUnique;
         }
         try hostsUnique(c.hosts.constSlice());
     }
-    if (mains > 1) return error.MainNotUnique;
 }
 
 fn checkSecrets(secrets: []const api.SecretRow) InvariantError!void {
@@ -495,15 +494,9 @@ fn checkFailedCheckpoints(state: *const State) InvariantError!void {
 /// computer is one it can hold.
 fn held(c: *const api.ComputerRow, op: *const Operation) bool {
     return switch (op.work) {
-        .setup => switch (c.role) {
-            .main => settingUp(c.state),
-            .fork => false,
-        },
-        .fork => switch (c.role) {
-            .main => false,
-            .fork => settingUp(c.state),
-        },
-        .control => |w| switch (moves.step(w.control, c.role, w.before)) {
+        .setup => c.parent_computer == null and c.parent_checkpoint == null and settingUp(c.state),
+        .fork => c.parent_computer != null and c.parent_checkpoint != null and settingUp(c.state),
+        .control => |w| switch (moves.step(w.control, w.before)) {
             .moves => |m| c.state == m.during,
             .refused => false,
         },
@@ -780,7 +773,7 @@ pub fn projectionHolds(view: *const Projection) bool {
 fn passed(result: InvariantError!void) bool {
     result catch |err| switch (err) {
         error.IdZero, error.IdsOutOfOrder, error.IdNotIssued, error.IdListedTwice, error.RowMissing => return false,
-        error.NameNotUnique, error.HostNotUnique, error.AttachmentNotUnique, error.MainNotUnique => return false,
+        error.NameNotUnique, error.HostNotUnique, error.AttachmentNotUnique => return false,
         error.HostPortNotUnique, error.HostPortOutOfRange, error.GuestPortNotUnique => return false,
         error.ComputerHeldWrongly, error.OperationRacesSetupOrDrop, error.OperationsRace, error.OperationCannotFinish => return false,
         error.PortStateMismatch, error.RingDamaged, error.FromTheFuture, error.WentBackwards => return false,
@@ -792,14 +785,8 @@ fn passed(result: InvariantError!void) bool {
 /// The state of a computer while an operation of `kind` holds it, as a client can tell.
 fn shownHeld(c: *const api.ComputerRow, kind: api.OperationKind) bool {
     const during: api.ComputerState = switch (kind) {
-        .setup => switch (c.role) {
-            .main => .setting_up,
-            .fork => return false,
-        },
-        .fork => switch (c.role) {
-            .main => return false,
-            .fork => .setting_up,
-        },
+        .setup => if (c.parent_computer == null and c.parent_checkpoint == null) .setting_up else return false,
+        .fork => if (c.parent_computer != null and c.parent_checkpoint != null) .setting_up else return false,
         .start => .starting,
         .stop => .stopping,
         .pause => .pausing,
@@ -897,7 +884,6 @@ pub const Planted = enum {
     two_computers_with_one_name,
     host_allowed_twice,
     two_secrets_under_one_variable,
-    two_mains,
     two_ports_on_one_host_port,
     host_port_not_given,
     two_ports_on_one_guest_port,
@@ -911,7 +897,9 @@ pub const Planted = enum {
     link_from_the_future,
     counter_went_back,
     fork_with_no_parent,
-    main_with_a_parent,
+    setup_with_a_parent,
+    fork_of_itself,
+    fork_of_a_computer_never_made,
     restore_of_a_failed_checkpoint,
     restore_of_a_checkpoint_being_made,
 };
@@ -921,14 +909,13 @@ pub fn caughtAs(fault: Planted) InvariantError {
     return switch (fault) {
         .id_zero => error.IdZero,
         .two_rows_with_one_id => error.IdsOutOfOrder,
-        .id_past_its_counter => error.IdNotIssued,
+        .id_past_its_counter, .fork_of_a_computer_never_made => error.IdNotIssued,
         .checkpoint_failed_twice => error.IdListedTwice,
         .attachment_of_no_computer, .attachment_of_no_secret, .port_of_no_computer, .link_of_no_computer => error.RowMissing,
         .operation_on_no_port, .operation_on_no_computer, .computer_held_by_no_operation => error.RowMissing,
         .two_secrets_with_one_name, .two_computers_with_one_name => error.NameNotUnique,
         .host_allowed_twice => error.HostNotUnique,
         .two_secrets_under_one_variable => error.AttachmentNotUnique,
-        .two_mains => error.MainNotUnique,
         .two_ports_on_one_host_port => error.HostPortNotUnique,
         .host_port_not_given => error.HostPortOutOfRange,
         .two_ports_on_one_guest_port => error.GuestPortNotUnique,
@@ -940,7 +927,7 @@ pub fn caughtAs(fault: Planted) InvariantError {
         .ring_ends_inside_an_input => error.RingDamaged,
         .link_from_the_future => error.FromTheFuture,
         .counter_went_back => error.WentBackwards,
-        .fork_with_no_parent, .main_with_a_parent => error.ParentCheckpointWrong,
+        .fork_with_no_parent, .setup_with_a_parent, .fork_of_itself => error.ParentCheckpointWrong,
         .restore_of_a_failed_checkpoint, .restore_of_a_checkpoint_being_made => error.CheckpointUnusable,
     };
 }
@@ -968,10 +955,10 @@ fn fixtureEvent(ring: *events.Ring, seq: u64, session: u64) void {
 }
 
 /// Builds, in place, a state that holds every kind of row and of which every invariant holds:
-/// a running main, a fork being started and a stopped one, two secrets, one attached, a link, a
-/// port open and one being opened, and four operations under way.
+/// a running computer set up from nothing, a fork of it being started and a stopped one, two
+/// secrets, one attached, a link, a port open and one being opened, and four operations under way.
 pub fn fixture(state: *State) void {
-    const main = ids.make(ids.ComputerId, 1);
+    const base = ids.make(ids.ComputerId, 1);
     const starting = ids.make(ids.ComputerId, 2);
     const stopped = ids.make(ids.ComputerId, 3);
     const github = ids.make(ids.SecretId, 1);
@@ -979,7 +966,7 @@ pub fn fixture(state: *State) void {
     const first_checkpoint = ids.make(ids.CheckpointId, 1);
     const opening: effects.OpenPort = .{
         .port = ids.make(ids.PortId, 2),
-        .computer = main,
+        .computer = base,
         .guest_port = 3000,
         .host_port = limits.host_port_first + 1,
         .kind = .oneshot_callback,
@@ -998,12 +985,12 @@ pub fn fixture(state: *State) void {
     state.sessions.appendAssumeCapacity(.{ .id = ids.make(ids.SessionId, 2), .last = null, .last_input = 7 });
 
     state.computers.appendAssumeCapacity(.{
-        .id = main,
+        .id = base,
         .name = fixtureText(api.ComputerName, "main"),
-        .role = .main,
         .state = .running,
         .network_mode = .limited,
         .last_checkpoint = first_checkpoint,
+        .parent_computer = null,
         .parent_checkpoint = null,
         .op = null,
         .hosts = fixtureHosts(@FieldType(api.ComputerRow, "hosts"), &.{"pypi.org"}),
@@ -1011,10 +998,10 @@ pub fn fixture(state: *State) void {
     state.computers.appendAssumeCapacity(.{
         .id = starting,
         .name = fixtureText(api.ComputerName, "fork"),
-        .role = .fork,
         .state = .starting,
         .network_mode = .limited,
         .last_checkpoint = null,
+        .parent_computer = base,
         .parent_checkpoint = first_checkpoint,
         .op = ids.make(ids.OperationId, 1),
         .hosts = .{},
@@ -1022,10 +1009,10 @@ pub fn fixture(state: *State) void {
     state.computers.appendAssumeCapacity(.{
         .id = stopped,
         .name = fixtureText(api.ComputerName, "other"),
-        .role = .fork,
         .state = .stopped,
         .network_mode = .closed,
         .last_checkpoint = null,
+        .parent_computer = base,
         .parent_checkpoint = first_checkpoint,
         .op = null,
         .hosts = .{},
@@ -1041,11 +1028,11 @@ pub fn fixture(state: *State) void {
         .name = fixtureText(api.SecretName, "npm"),
         .hosts = fixtureHosts(api.SecretHosts, &.{"registry.npmjs.org"}),
     });
-    state.attachments.appendAssumeCapacity(.{ .secret = github, .computer = main, .env_var = fixtureText(api.EnvVar, "GITHUB_TOKEN") });
+    state.attachments.appendAssumeCapacity(.{ .secret = github, .computer = base, .env_var = fixtureText(api.EnvVar, "GITHUB_TOKEN") });
 
     state.links.appendAssumeCapacity(.{
         .id = ids.make(ids.LinkId, 1),
-        .computer = main,
+        .computer = base,
         .url = fixtureText(api.Url, "https://example.com/auth"),
         .callback_port = null,
         .requested_awake_ns = 500,
@@ -1053,7 +1040,7 @@ pub fn fixture(state: *State) void {
 
     state.ports.appendAssumeCapacity(.{
         .id = ids.make(ids.PortId, 1),
-        .computer = main,
+        .computer = base,
         .guest_port = 8080,
         .host_port = limits.host_port_first,
         .kind = .oneshot_callback,
@@ -1081,7 +1068,7 @@ pub fn fixture(state: *State) void {
     state.operations.appendAssumeCapacity(.{
         .id = ids.make(ids.OperationId, 3),
         .effect = ids.make(ids.EffectId, 3),
-        .work = .{ .allow_host = .{ .computer = main, .host = fixtureText(api.Host, "crates.io") } },
+        .work = .{ .allow_host = .{ .computer = base, .host = fixtureText(api.Host, "crates.io") } },
     });
     state.operations.appendAssumeCapacity(.{
         .id = ids.make(ids.OperationId, 4),
@@ -1120,11 +1107,6 @@ pub fn plant(state: *State, fault: Planted) void {
             .computer = computers[0].id,
             .env_var = state.attachments.items[0].env_var,
         }),
-        .two_mains => {
-            // A second main, made from nothing as a main is.
-            computers[2].role = .main;
-            computers[2].parent_checkpoint = null;
-        },
         .two_ports_on_one_host_port => ports[1].host_port = ports[0].host_port,
         .host_port_not_given => ports[0].host_port = 80,
         .two_ports_on_one_guest_port => ports[1].guest_port = ports[0].guest_port,
@@ -1152,14 +1134,16 @@ pub fn plant(state: *State, fault: Planted) void {
         .link_from_the_future => state.links.items[0].requested_awake_ns = state.awake_ns + 1,
         .counter_went_back => state.next.checkpoint -= 1,
         .fork_with_no_parent => computers[2].parent_checkpoint = null,
-        .main_with_a_parent => computers[0].parent_checkpoint = computers[1].parent_checkpoint,
+        .setup_with_a_parent => computers[0].parent_checkpoint = computers[1].parent_checkpoint,
+        .fork_of_itself => computers[2].parent_computer = computers[2].id,
+        .fork_of_a_computer_never_made => computers[2].parent_computer = nowhere,
         .restore_of_a_failed_checkpoint => {
             // The fork being started is being restored instead, to the checkpoint that failed.
             computers[1].state = .restoring;
             operations[0].work = .{ .restore = .{ .computer = computers[1].id, .checkpoint = state.failed_checkpoints.items[0], .before = .stopped } };
         },
         .restore_of_a_checkpoint_being_made => {
-            // Main is taking checkpoint 4, and the fork being started is being restored to it.
+            // The base computer is taking checkpoint 4, and the fork being started is being restored to it.
             const making = ids.make(ids.CheckpointId, 4);
             state.operations.appendAssumeCapacity(.{
                 .id = ids.make(ids.OperationId, 5),
@@ -1243,7 +1227,7 @@ test "what a client sees is held to the same: every violation planted in it is c
     base.fill(state);
     const view = try testing.allocator.create(Projection);
     defer testing.allocator.destroy(view);
-    const Fault = enum { id_zero, two_rows_with_one_id, attachment_of_no_computer, computer_names_no_operation, two_mains, fork_with_no_parent, two_ports_on_one_host_port, held_computer_names_no_operation, held_computer_in_another_state, operation_on_a_computer_being_dropped };
+    const Fault = enum { id_zero, two_rows_with_one_id, attachment_of_no_computer, computer_names_no_operation, fork_of_itself, fork_with_no_parent, two_ports_on_one_host_port, held_computer_names_no_operation, held_computer_in_another_state, operation_on_a_computer_being_dropped };
     for (std.enums.values(Fault)) |fault| {
         view.copyFrom(base);
         const expected: InvariantError = switch (fault) {
@@ -1263,10 +1247,9 @@ test "what a client sees is held to the same: every violation planted in it is c
                 view.computers.items[2].op = ids.make(ids.OperationId, 99);
                 break :blk error.RowMissing;
             },
-            .two_mains => blk: {
-                view.computers.items[2].role = .main;
-                view.computers.items[2].parent_checkpoint = null;
-                break :blk error.MainNotUnique;
+            .fork_of_itself => blk: {
+                view.computers.items[2].parent_computer = view.computers.items[2].id;
+                break :blk error.ParentCheckpointWrong;
             },
             .fork_with_no_parent => blk: {
                 view.computers.items[2].parent_checkpoint = null;
