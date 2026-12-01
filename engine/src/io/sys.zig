@@ -154,6 +154,34 @@ pub fn readFull(fd: Fd, buf: []u8) ReadError!usize {
     return done;
 }
 
+/// Whether `fd` is an open file descriptor of the process.
+pub fn isOpen(fd: Fd) bool {
+    return fd >= 0 and c.fcntl(fd, c.F.GETFD) != -1;
+}
+
+/// The columns of the terminal `fd` is, or null when it is none.
+pub fn terminalColumns(fd: Fd) ?u16 {
+    if (c.isatty(fd) != 1) return null;
+    var ws: std.posix.winsize = .{ .row = 0, .col = 0, .xpixel = 0, .ypixel = 0 };
+    if (ioctl(fd, std.posix.T.IOCGWINSZ, &ws) != 0 or ws.col == 0) return null;
+    return ws.col;
+}
+
+extern "c" fn ioctl(fd: Fd, request: c_ulong, ...) c_int;
+
+/// One `read`, again when a signal cut it short: the bytes it read, 0 at the end of the file.
+/// For a terminal, which hands out a line at a time.
+pub fn readSome(fd: Fd, buf: []u8) ReadError!usize {
+    while (true) {
+        const rc = c.read(fd, buf.ptr, buf.len);
+        if (rc < 0) switch (errnoOf(rc)) {
+            .INTR => continue,
+            else => return error.ReadFailed,
+        };
+        return @intCast(rc);
+    }
+}
+
 pub fn preadFull(fd: Fd, buf: []u8, offset: u64) ReadError!usize {
     var done: usize = 0;
     while (done < buf.len) {

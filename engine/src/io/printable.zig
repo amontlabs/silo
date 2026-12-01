@@ -4,7 +4,7 @@
 //! UTF-8, and the characters that change how text is shown without being seen (every
 //! default-ignorable character, bidi controls, variation selectors and tags among them, and the
 //! line and paragraph separators) are escaped by every writer of text the engine and its clients
-//! have: the JSON encoder and the receipts' Markdown and JSON lines.
+//! have: the JSON encoder, the receipts' Markdown and JSON lines, and the command's text.
 
 const std = @import("std");
 
@@ -146,6 +146,13 @@ pub fn allShown(text: []const u8, tab: bool) bool {
         .char => |c| if (!(isShown(c.cp) or c.cp == '\n' or (tab and c.cp == '\t'))) return false,
     };
     return true;
+}
+
+/// The columns a terminal may take to show `cp`, at most: 2 for every character past ASCII,
+/// which may be wide, or of ambiguous width in a terminal that shows those wide. A row measured
+/// so never takes more than it was given, on any terminal.
+pub fn columnsOf(cp: u21) usize {
+    return if (cp < 0x80) 1 else 2;
 }
 
 // ---------------------------------------------------------------------------------------------
