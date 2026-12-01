@@ -260,7 +260,7 @@ SiloStatus silo_ports_list(SiloClient client, uint64_t computer, SiloBuf *out_js
 SiloStatus silo_ports_open(SiloClient client, uint64_t computer, uint16_t guest_port, int32_t kind, SiloAccepted *out);
 SiloStatus silo_ports_close(SiloClient client, uint64_t port, SiloAccepted *out);
 
-/* record */
+/* record. computer 0 reads the engine's own record, which holds every event. */
 /* Every matching line, page after page, as stored, one per line. kinds not present is every
  * kind; is is a SiloRecordIs; a limit of 0 is no line. */
 SiloStatus silo_record_query(SiloClient client, uint64_t computer, SiloOptI64 since_ns, SiloOptI64 until_ns, SiloOptU64 kinds,
@@ -270,19 +270,27 @@ SiloStatus silo_record_verify(SiloClient client, uint64_t computer, SiloBuf *out
 
 /* receipts. A receipt is named by the checkpoint that ends it.
  *
- * silo_receipts_export: with an empty dest_path, out holds the exported Markdown or JSON lines.
- * With dest_path, the engine writes the export there and out is {"v":2,"kind":"written",
- * "data":"<dest_path>"}: a file for Markdown and JSON lines, a directory for a bundle, which
- * needs dest_path and holds receipt.md, record.jsonl with include_record, and diffs.json
- * ({"v":2,"diffs":[...]}) with include_diffs. A bundle is made beside dest_path and put in place
- * in one step. dest_path is absolute, passes through no symbolic link, names no "." or "..",
- * and is not inside the engine's data directory. An export written to a file is not sent again
+ * silo_receipts_get_between and silo_receipts_export_between: the span from checkpoint from to
+ * checkpoint to, taken of computer. from is taken of computer before to, or of a computer that
+ * computer descends from by forks, at any depth, at or before the checkpoint the fork on the way
+ * down was made from; that computer may have been dropped since. Any other from, such as one of
+ * a sibling or one taken of an ancestor after the fork, is refused with SILO_UNKNOWN_CHECKPOINT.
+ *
+ * silo_receipts_export and silo_receipts_export_between: with an empty dest_path, out holds the
+ * exported Markdown or JSON lines. With dest_path, the engine writes the export there and out is
+ * {"v":2,"kind":"written","data":"<dest_path>"}: a file for Markdown and JSON lines, a directory
+ * for a bundle, which needs dest_path and holds receipt.md, record.jsonl with include_record, and
+ * diffs.json ({"v":2,"diffs":[...]}) with include_diffs. A bundle is made beside dest_path and
+ * put in place in one step. dest_path is absolute, passes through no symbolic link, names no "."
+ * or "..", and is not inside the engine's data directory. An export written to a file is not sent again
  * after the connection drops: the call fails with SILO_OUTCOME_UNKNOWN. */
 SiloStatus silo_receipts_list(SiloClient client, uint64_t computer, SiloOptI64 since_ns, SiloOptI64 until_ns, SiloBuf *out_json);
 SiloStatus silo_receipts_get(SiloClient client, uint64_t receipt, SiloBuf *out_json);
 SiloStatus silo_receipts_get_between(SiloClient client, uint64_t computer, uint64_t from, uint64_t to, SiloBuf *out_json);
 SiloStatus silo_receipts_export(SiloClient client, uint64_t receipt, int32_t format, bool include_record, bool include_diffs,
                                 SiloStr dest_path, SiloBuf *out);
+SiloStatus silo_receipts_export_between(SiloClient client, uint64_t computer, uint64_t from, uint64_t to, int32_t format,
+                                        bool include_record, bool include_diffs, SiloStr dest_path, SiloBuf *out);
 
 #ifdef __cplusplus
 }

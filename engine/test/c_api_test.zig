@@ -784,17 +784,18 @@ test "the C interface is the app's: its calls and its follows say so" {
 
 /// Every function the library exports, as the header declares them.
 const exported = [_][]const u8{
-    "silo_client_init",         "silo_client_deinit",    "silo_buf_free",             "silo_client_open",
-    "silo_client_close",        "silo_engine_status",    "silo_engine_snapshot",      "silo_engine_follow",
-    "silo_computers_setup",     "silo_computers_list",   "silo_computers_get",        "silo_computers_start",
-    "silo_computers_stop",      "silo_computers_pause",  "silo_computers_resume",     "silo_computers_drop",
-    "silo_computers_ssh_info",  "silo_network_set_mode", "silo_network_allow_host",   "silo_network_revoke_host",
-    "silo_network_list_hosts",  "silo_secrets_add",      "silo_secrets_list",         "silo_secrets_attach",
-    "silo_secrets_detach",      "silo_secrets_delete",   "silo_checkpoints_create",   "silo_checkpoints_list",
-    "silo_checkpoints_restore", "silo_checkpoints_fork", "silo_checkpoints_diff",     "silo_links_list_pending",
-    "silo_links_approve",       "silo_links_deny",       "silo_ports_list",           "silo_ports_open",
-    "silo_ports_close",         "silo_record_query",     "silo_record_head",          "silo_record_verify",
-    "silo_receipts_list",       "silo_receipts_get",     "silo_receipts_get_between", "silo_receipts_export",
+    "silo_client_init",             "silo_client_deinit",    "silo_buf_free",             "silo_client_open",
+    "silo_client_close",            "silo_engine_status",    "silo_engine_snapshot",      "silo_engine_follow",
+    "silo_computers_setup",         "silo_computers_list",   "silo_computers_get",        "silo_computers_start",
+    "silo_computers_stop",          "silo_computers_pause",  "silo_computers_resume",     "silo_computers_drop",
+    "silo_computers_ssh_info",      "silo_network_set_mode", "silo_network_allow_host",   "silo_network_revoke_host",
+    "silo_network_list_hosts",      "silo_secrets_add",      "silo_secrets_list",         "silo_secrets_attach",
+    "silo_secrets_detach",          "silo_secrets_delete",   "silo_checkpoints_create",   "silo_checkpoints_list",
+    "silo_checkpoints_restore",     "silo_checkpoints_fork", "silo_checkpoints_diff",     "silo_links_list_pending",
+    "silo_links_approve",           "silo_links_deny",       "silo_ports_list",           "silo_ports_open",
+    "silo_ports_close",             "silo_record_query",     "silo_record_head",          "silo_record_verify",
+    "silo_receipts_list",           "silo_receipts_get",     "silo_receipts_get_between", "silo_receipts_export",
+    "silo_receipts_export_between",
 };
 
 fn isExported(comptime name: []const u8) bool {
@@ -819,7 +820,7 @@ test "the library exports the functions the header declares, and no other" {
             if (std.mem.startsWith(u8, name, "silo_") and !isExported(name)) @compileError("the header declares a function the library does not export: " ++ name);
         }
     }
-    try testing.expectEqual(@as(usize, 44), exported.len);
+    try testing.expectEqual(@as(usize, 45), exported.len);
 }
 
 /// Whether the library's type `Z` and the header's type `C` are the same to C: integers of one
@@ -1141,6 +1142,16 @@ fn everyFunction() !void {
         var needle_buf: [64]u8 = undefined;
         try expectHolds(got, try std.fmt.bufPrint(&needle_buf, "\"parent_computer\":{d},\"parent_checkpoint\":{d}", .{ main, cp2 }));
     }
+    // A fork of the fork, whose receipts run back through the fork once it is dropped.
+    try expectOk(lib("silo_checkpoints_create")(a, fork, no_str, &acc));
+    const cp4 = acc.checkpoint;
+    try support.waitIdle(data);
+    try expectOk(lib("silo_checkpoints_fork")(a, fork, cp4, str("grand"), &acc));
+    const grand = acc.computer;
+    try support.waitIdle(data);
+    try expectOk(lib("silo_checkpoints_create")(a, grand, no_str, &acc));
+    const cp5 = acc.checkpoint;
+    try support.waitIdle(data);
 
     // links
     for ([_]?u16{ null, null, 50946 }) |callback| {
@@ -1244,6 +1255,22 @@ fn everyFunction() !void {
     }
     try expectCode(unknown_computer, lib("silo_record_head")(a, 99, &out));
     try expectCode(unknown_computer, lib("silo_record_verify")(a, 99, &out));
+    // Computer 0: the engine's own record, which holds the events of every computer.
+    {
+        const lines = try takeText(lib("silo_record_query")(a, 0, none, none, .{ .present = false, .value = 0 }, h.SILO_RECORD_ALL, .{ .present = false, .value = 0 }, &out), &out);
+        defer gpa.free(lines);
+        try expectHolds(lines, "\"computer\":\"engine\"");
+        try expectHolds(lines, "\"kind\":\"computer_dropped\"");
+        try expectLacks(lines, "\"computer\":\"c1\"");
+        const head = try takeText(lib("silo_record_head")(a, 0, &out), &out);
+        defer gpa.free(head);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, head, .{});
+        defer parsed.deinit();
+        try testing.expect(parsed.value.object.get("seq").?.integer >= @as(i64, @intCast(std.mem.count(u8, lines, "\n"))));
+        const verified = try takeText(lib("silo_record_verify")(a, 0, &out), &out);
+        defer gpa.free(verified);
+        try expectHolds(verified, "\"ok\":true,\"checked_lines\":");
+    }
 
     // receipts: each is named by the checkpoint that ends it.
     {
@@ -1279,6 +1306,30 @@ fn everyFunction() !void {
     try expectCode(unknown_computer, lib("silo_receipts_get_between")(a, 99, cp1, cp2, &out));
     try expectCode(unknown_computer, lib("silo_receipts_list")(a, 99, none, none, &out));
     try expectCode(@backingInt(api.ErrorCode.unknown_receipt), lib("silo_receipts_export")(a, 99, h.SILO_EXPORT_JSONL, true, false, no_str, &out));
+    // From a checkpoint of `main` to one of `grand`, through `fork`, dropped since.
+    {
+        const across = try takeText(lib("silo_receipts_get_between")(a, grand, cp1, cp5, &out), &out);
+        defer gpa.free(across);
+        var needle_buf: [64]u8 = undefined;
+        try expectHolds(across, try std.fmt.bufPrint(&needle_buf, "\"computer\":{d},\"from\":{d},\"to\":{d},", .{ grand, cp1, cp5 }));
+        const md = try takeText(lib("silo_receipts_export_between")(a, grand, cp1, cp5, h.SILO_EXPORT_MARKDOWN, true, false, no_str, &out), &out);
+        defer gpa.free(md);
+        try testing.expect(std.mem.startsWith(u8, md, "# Receipt 5\n"));
+        try expectHolds(md, "- From checkpoint 1, ");
+        // Its record holds lines of the three computers, oldest first.
+        const at_main = std.mem.indexOf(u8, md, "\"computer\":\"c1\"").?;
+        const at_fork = std.mem.indexOf(u8, md, "\"computer\":\"c2\"").?;
+        const at_grand = std.mem.indexOf(u8, md, "\"computer\":\"c3\"").?;
+        try testing.expect(at_main < at_fork and at_fork < at_grand);
+        const one = try takeText(lib("silo_receipts_export_between")(a, main, cp1, cp3, h.SILO_EXPORT_JSONL, false, false, no_str, &out), &out);
+        defer gpa.free(one);
+        try testing.expect(std.mem.startsWith(u8, one, "{\"v\":2,\"kind\":\"receipt\",\"receipt\":3,"));
+    }
+    // Taken of `main` after the fork, which the fork never had.
+    try expectCode(@backingInt(api.ErrorCode.unknown_checkpoint), lib("silo_receipts_get_between")(a, grand, cp3, cp5, &out));
+    try expectCode(@backingInt(api.ErrorCode.unknown_checkpoint), lib("silo_receipts_export_between")(a, grand, cp3, cp5, h.SILO_EXPORT_MARKDOWN, false, false, no_str, &out));
+    try expectCode(unknown_computer, lib("silo_receipts_export_between")(a, 99, cp1, cp5, h.SILO_EXPORT_MARKDOWN, false, false, no_str, &out));
+    try expectCode(@backingInt(silo.Code.invalid_argument), lib("silo_receipts_export_between")(a, grand, cp1, cp5, h.SILO_EXPORT_BUNDLE, false, false, no_str, &out));
 
     // The whole state, then the next change as events after it.
     const snap = try takeText(lib("silo_engine_snapshot")(a, &out), &out);

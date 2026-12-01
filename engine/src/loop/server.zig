@@ -919,10 +919,10 @@ pub const Engine = struct {
             .record => |r| switch (r) {
                 .query => |q| return self.recordQuery(&q),
                 .head => |h| {
-                    const scope = self.rt.recording.existingScope(@backingInt(h.computer)) orelse {
-                        if (indexOf(&st.computers, h.computer) == null) return self.refuse(.unknown_computer);
+                    const scope = if (h.computer) |id| self.rt.recording.existingScope(@backingInt(id)) orelse {
+                        if (indexOf(&st.computers, id) == null) return self.refuse(.unknown_computer);
                         return self.refuse(.record_behind);
-                    };
+                    } else &self.rt.recording.engine_scope;
                     const head = scope.head() orelse return self.refuse(.record_behind);
                     // A scope with a head holds its last line, and the time that line was read
                     // or written with.
@@ -931,7 +931,10 @@ pub const Engine = struct {
                     return .reply;
                 },
                 .verify => |v| {
-                    const scope = self.rt.recording.existingScope(@backingInt(v.computer)) orelse return self.refuse(.unknown_computer);
+                    const scope = if (v.computer) |id|
+                        self.rt.recording.existingScope(@backingInt(id)) orelse return self.refuse(.unknown_computer)
+                    else
+                        &self.rt.recording.engine_scope;
                     // Through the scope's writer: its files must end at the line it last wrote, so
                     // a segment or a head taken away while the directory stays shows too.
                     const rep = scope.verify() catch |err| switch (err) {
@@ -998,11 +1001,11 @@ pub const Engine = struct {
     }
 
     fn recordQuery(self: *Engine, q: *const api.RecordQuery) error{OutOfMemory}!Answered {
-        const scope = self.rt.recording.existingScope(@backingInt(q.computer)) orelse {
-            if (indexOf(&self.rt.store.state.computers, q.computer) == null) return self.refuse(.unknown_computer);
+        const scope = if (q.computer) |id| self.rt.recording.existingScope(@backingInt(id)) orelse {
+            if (indexOf(&self.rt.store.state.computers, id) == null) return self.refuse(.unknown_computer);
             self.reply.* = .{ .read = .{ .record_query = .{ .lines = .{}, .next_seq = null } } };
             return .reply;
-        };
+        } else &self.rt.recording.engine_scope;
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(self.gpa);
         const page = recorder.queryWithSys(self.gpa, self.ops, scope.dirZ(), scope.computer, .{
@@ -1139,18 +1142,52 @@ pub const Engine = struct {
         return .reply;
     }
 
-    const Found = struct { parsed: Parsed, receipt: receipts.Receipt, computer: api.ComputerId };
+    /// The texts of the records one read loaded, freed together once it has answered: the lines
+    /// of its receipt point into them.
+    const Loaded = struct {
+        texts: std.ArrayList([]u8) = .empty,
+
+        fn deinit(l: *Loaded, gpa: std.mem.Allocator) void {
+            for (l.texts.items) |t| gpa.free(t);
+            l.texts.deinit(gpa);
+        }
+    };
+
+    /// The record of `computer`, its text held by `loaded`.
+    fn loadRecord(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, computer: api.ComputerId) error{OutOfMemory}!union(enum) { ok: Parsed, refused: api.ErrorCode } {
+        try loaded.texts.ensureUnusedCapacity(self.gpa, 1);
+        const p = switch (try self.parsedRecord(arena, computer)) {
+            .refused => |code| return .{ .refused = code },
+            .ok => |p| p,
+        };
+        loaded.texts.appendAssumeCapacity(p.text);
+        return .{ .ok = p };
+    }
+
+    const Resolved = struct { receipt: receipts.Receipt, computer: api.ComputerId };
+    const Resolution = union(enum) { ok: Resolved, refused: api.ErrorCode };
+
+    /// The receipt `target` names, for `receipts.get` and `receipts.export` alike: the one that
+    /// ends at a checkpoint, or the span between two.
+    fn resolveReceipt(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, target: api.ReceiptGet) error{OutOfMemory}!Resolution {
+        return switch (target) {
+            .by_id => |id| self.findReceipt(arena, loaded, id),
+            .between => |b| self.receiptAcross(arena, loaded, b),
+        };
+    }
 
     /// The receipt named `id`, searched for in every computer's record of this history. A record
     /// that does not read is said so by name, never taken for one without the receipt.
-    fn findReceipt(self: *Engine, arena: std.mem.Allocator, id: api.ReceiptId) error{OutOfMemory}!union(enum) { ok: Found, refused: api.ErrorCode } {
+    fn findReceipt(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, id: api.ReceiptId) error{OutOfMemory}!Resolution {
         for (self.rt.recording.computers.keys()) |computer| {
+            try loaded.texts.ensureUnusedCapacity(self.gpa, 1);
             const p = switch (try self.parsedRecord(arena, @fromBackingInt(computer))) {
                 .refused => |code| return .{ .refused = code },
                 .ok => |p| p,
             };
             if (receipts.receiptEndingAt(p.name, p.lines, p.marks, @backingInt(id))) |r| {
-                return .{ .ok = .{ .parsed = p, .receipt = r, .computer = @fromBackingInt(computer) } };
+                loaded.texts.appendAssumeCapacity(p.text);
+                return .{ .ok = .{ .receipt = r, .computer = @fromBackingInt(computer) } };
             } else |err| switch (err) {
                 error.UnknownReceipt, error.UnknownCheckpoint => self.gpa.free(p.text),
             }
@@ -1158,31 +1195,207 @@ pub const Engine = struct {
         return .{ .refused = .unknown_receipt };
     }
 
+    /// The receipt from `b.from` to `b.to`, a checkpoint taken of `b.computer`. `from` is taken
+    /// of `b.computer` before `to`, or of a computer it descends from by forks, at or before the
+    /// checkpoint the fork on the way down was made from. A fork may be made at a checkpoint its
+    /// source did not take but holds from its own source: no line of that source is then on the
+    /// way, which goes on up to the computer that took the checkpoint. The receipt holds, oldest
+    /// first, the lines of the computer `from` was taken of, after `from` up to the checkpoint
+    /// the way down leaves it at, those of every computer below it whose lines are on the way,
+    /// up to the checkpoint it was left at, and those of `b.computer` up to `to`. A checkpoint
+    /// of a sibling, or one taken of an ancestor after the way down left it, is on no such way:
+    /// `unknown_checkpoint`. Parents that go round are damage: `log_damaged`.
+    fn receiptAcross(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, b: api.ReceiptBetween) error{OutOfMemory}!Resolution {
+        const target = switch (try self.loadRecord(arena, loaded, b.computer)) {
+            .refused => |code| return .{ .refused = code },
+            .ok => |p| p,
+        };
+        const from = @backingInt(b.from);
+        const to = @backingInt(b.to);
+        // No checkpoint is numbered 0.
+        if (from == 0) return .{ .refused = .unknown_checkpoint };
+        const to_mark = takenMarkOf(target.marks, to) orelse return .{ .refused = .unknown_checkpoint };
+        if (takenMarkOf(target.marks, from) != null) {
+            const r = receipts.receiptBetween(target.name, target.lines, target.marks, from, to) catch |err| switch (err) {
+                error.UnknownCheckpoint, error.UnknownReceipt => return .{ .refused = .unknown_checkpoint },
+            };
+            return .{ .ok = .{ .receipt = r, .computer = b.computer } };
+        }
+        // The lines of each computer on the way, newest first.
+        var parts: std.ArrayList([]const receipts.Line) = .empty;
+        try parts.append(arena, target.lines[0 .. to_mark.index + 1]);
+        var walked: std.ArrayList(u64) = .empty;
+        try walked.append(arena, @backingInt(b.computer));
+        var child_id = b.computer;
+        var child = target;
+        // The checkpoint the child was forked at, when its parent did not take it: the parent
+        // holds it from a computer above it, which it was forked from at that checkpoint or a
+        // later one, since checkpoints are numbered in the order they are taken.
+        var through: ?u64 = null;
+        const first: receipts.Mark = while (true) {
+            const fork = switch (try self.originOf(child_id, &child)) {
+                .refused => |code| return .{ .refused = code },
+                .ok => |origin| switch (origin) {
+                    // The top of the lineage, and `from` was not on the way.
+                    .none => return .{ .refused = .unknown_checkpoint },
+                    .fork => |f| f,
+                },
+            };
+            // The checkpoint the child holds, which this parent took or holds in turn.
+            const held = if (through) |cp| blk: {
+                if (cp > fork.checkpoint) return .{ .refused = .unknown_checkpoint };
+                break :blk cp;
+            } else fork.checkpoint;
+            const parent_id: u64 = @backingInt(fork.computer);
+            for (walked.items) |c| {
+                if (c == parent_id) return .{ .refused = .log_damaged };
+            }
+            try walked.append(arena, parent_id);
+            // A parent the engine holds no record of: the records do not agree.
+            if (self.rt.recording.existingScope(parent_id) == null) return .{ .refused = .log_damaged };
+            const parent = switch (try self.loadRecord(arena, loaded, fork.computer)) {
+                .refused => |code| return .{ .refused = code },
+                .ok => |p| p,
+            };
+            const from_mark = takenMarkOf(parent.marks, from);
+            if (takenMarkOf(parent.marks, held)) |fork_mark| {
+                if (held == from) break fork_mark;
+                if (from_mark) |f| {
+                    // Taken after the fork: the fork never had what came after it.
+                    if (f.index > fork_mark.index) return .{ .refused = .unknown_checkpoint };
+                    try parts.append(arena, parent.lines[f.index + 1 .. fork_mark.index + 1]);
+                    break f;
+                }
+                try parts.append(arena, parent.lines[0 .. fork_mark.index + 1]);
+                through = null;
+            } else {
+                // None of the parent's lines is on the way, and a checkpoint it took is after.
+                if (from_mark != null) return .{ .refused = .unknown_checkpoint };
+                through = held;
+            }
+            child_id = fork.computer;
+            child = parent;
+        };
+        var count: usize = 0;
+        for (parts.items) |part| count += part.len;
+        const lines = try arena.alloc(receipts.Line, count);
+        var at: usize = 0;
+        var i = parts.items.len;
+        while (i > 0) {
+            i -= 1;
+            const part = parts.items[i];
+            @memcpy(lines[at..][0..part.len], part);
+            at += part.len;
+        }
+        return .{ .ok = .{ .computer = b.computer, .receipt = .{
+            .id = to,
+            .computer = target.name,
+            .from_checkpoint = from,
+            .to_checkpoint = to,
+            .from_time = first.time,
+            .to_time = to_mark.time,
+            .from_time_ns = first.time_ns,
+            .to_time_ns = to_mark.time_ns,
+            .lines = lines,
+        } } };
+    }
+
+    const Origin = union(enum) {
+        /// Set up, not forked.
+        none,
+        fork: struct { computer: api.ComputerId, checkpoint: u64 },
+    };
+    const OriginRead = union(enum) { ok: Origin, refused: api.ErrorCode };
+
+    /// Where `computer`, whose record is `p`, was forked from, as the `computer_added` line of
+    /// its record says. A line written before lines named the parent computer names only the
+    /// checkpoint: the parent is then the one the state names, or the computer whose record took
+    /// that checkpoint. A record with neither falls back on the state. A parent named in part,
+    /// one that is the computer itself, or one that is not a number is damage.
+    fn originOf(self: *Engine, computer: api.ComputerId, p: *const Parsed) error{OutOfMemory}!OriginRead {
+        const damaged: OriginRead = .{ .refused = .log_damaged };
+        const added: ?*const receipts.Line = for (p.lines) |*l| {
+            if (l.is_fact and std.mem.eql(u8, l.kind, "computer_added")) break l;
+        } else null;
+        const line = added orelse return self.liveOrigin(computer);
+        const parent = idField(line, "parent_computer") catch |err| switch (err) {
+            error.Damaged => return damaged,
+        };
+        const checkpoint = idField(line, "parent_checkpoint") catch |err| switch (err) {
+            error.Damaged => return damaged,
+        };
+        switch (checkpoint) {
+            .absent => switch (parent) {
+                .absent => return self.liveOrigin(computer),
+                .none, .id => return damaged,
+            },
+            .none => switch (parent) {
+                .absent, .none => return .{ .ok = .none },
+                .id => return damaged,
+            },
+            .id => |cp| switch (parent) {
+                .none => return damaged,
+                .id => |pc| {
+                    const own: u64 = @backingInt(computer);
+                    if (pc == own) return damaged;
+                    return .{ .ok = .{ .fork = .{ .computer = @fromBackingInt(pc), .checkpoint = cp } } };
+                },
+                .absent => return self.legacyParent(computer, cp),
+            },
+        }
+    }
+
+    /// Where `computer` was forked from, as its row in the state says.
+    fn liveOrigin(self: *const Engine, computer: api.ComputerId) OriginRead {
+        const st = self.rt.store.state;
+        const i = indexOf(&st.computers, computer) orelse return .{ .refused = .log_damaged };
+        const row = &st.computers.items[i];
+        const pc = row.parent_computer orelse return if (row.parent_checkpoint == null) .{ .ok = .none } else .{ .refused = .log_damaged };
+        const cp = row.parent_checkpoint orelse return .{ .refused = .log_damaged };
+        if (pc == computer) return .{ .refused = .log_damaged };
+        return .{ .ok = .{ .fork = .{ .computer = pc, .checkpoint = @backingInt(cp) } } };
+    }
+
+    /// The computer `computer` was forked from at `checkpoint`, for a record whose line names
+    /// only the checkpoint: the one the state names, or else the computer whose record took it.
+    /// A record that does not read is passed over; if it was the real parent, no other record
+    /// took `checkpoint`, so the scan still ends with `log_damaged`.
+    fn legacyParent(self: *Engine, computer: api.ComputerId, checkpoint: u64) error{OutOfMemory}!OriginRead {
+        const st = self.rt.store.state;
+        if (indexOf(&st.computers, computer)) |i| {
+            const row = &st.computers.items[i];
+            if (row.parent_computer) |pc| if (row.parent_checkpoint) |cp| {
+                const at: u64 = @backingInt(cp);
+                if (at == checkpoint and pc != computer) return .{ .ok = .{ .fork = .{ .computer = pc, .checkpoint = checkpoint } } };
+            };
+        }
+        const own: u64 = @backingInt(computer);
+        for (self.rt.recording.computers.keys()) |other| {
+            if (other == own) continue;
+            // Each record read is freed before the next, whole.
+            var scan: std.heap.ArenaAllocator = .init(self.gpa);
+            defer scan.deinit();
+            const q = switch (try self.parsedRecord(scan.allocator(), @fromBackingInt(other))) {
+                .refused => continue,
+                .ok => |q| q,
+            };
+            defer self.gpa.free(q.text);
+            if (takenMarkOf(q.marks, checkpoint) != null) return .{ .ok = .{ .fork = .{ .computer = @fromBackingInt(other), .checkpoint = checkpoint } } };
+        }
+        return .{ .refused = .log_damaged };
+    }
+
     fn receiptGet(self: *Engine, g: *const api.ReceiptGet) error{OutOfMemory}!Answered {
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        switch (g.*) {
-            .by_id => |id| {
-                const found = switch (try self.findReceipt(arena, id)) {
-                    .refused => |code| return self.refuse(code),
-                    .ok => |f| f,
-                };
-                defer self.gpa.free(found.parsed.text);
-                return self.putReceipt(arena, &found.receipt, found.computer);
-            },
-            .between => |b| {
-                const p = switch (try self.parsedRecord(arena, b.computer)) {
-                    .refused => |code| return self.refuse(code),
-                    .ok => |p| p,
-                };
-                defer self.gpa.free(p.text);
-                const r = receipts.receiptBetween(p.name, p.lines, p.marks, @backingInt(b.from), @backingInt(b.to)) catch |err| switch (err) {
-                    error.UnknownCheckpoint, error.UnknownReceipt => return self.refuse(.unknown_checkpoint),
-                };
-                return self.putReceipt(arena, &r, b.computer);
-            },
-        }
+        var loaded: Loaded = .{};
+        defer loaded.deinit(self.gpa);
+        const found = switch (try self.resolveReceipt(arena, &loaded, g.*)) {
+            .refused => |code| return self.refuse(code),
+            .ok => |f| f,
+        };
+        return self.putReceipt(arena, &found.receipt, found.computer);
     }
 
     /// A receipt as the protocol carries it: its facts, each as one line of text.
@@ -1229,11 +1442,12 @@ pub const Engine = struct {
             .markdown, .jsonl => {},
         }
         if (dest) |d| if (self.unsafeDest(d, e.format)) |code| return self.refuse(code);
-        const found = switch (try self.findReceipt(arena, e.receipt)) {
+        var loaded: Loaded = .{};
+        defer loaded.deinit(self.gpa);
+        const found = switch (try self.resolveReceipt(arena, &loaded, e.target)) {
             .refused => |code| return self.refuse(code),
             .ok => |f| f,
         };
-        defer self.gpa.free(found.parsed.text);
         const r = &found.receipt;
         if (self.linesLeak(r.lines)) return self.refuse(.not_allowed);
         switch (e.format) {
@@ -1474,6 +1688,33 @@ fn takenMark(l: *const receipts.Line) bool {
     };
 }
 
+/// The checkpoint `checkpoint` among checkpoints taken, if it is one.
+fn takenMarkOf(taken: []const receipts.Mark, checkpoint: u64) ?receipts.Mark {
+    for (taken) |m| {
+        if (m.checkpoint == checkpoint) return m;
+    }
+    return null;
+}
+
+/// What a line says of a computer or a checkpoint it may name.
+const IdField = union(enum) {
+    /// The line was written before lines named it.
+    absent,
+    none,
+    id: u64,
+};
+
+/// The id the field `name` of `l` names. A value that is there and is neither null nor an id is
+/// damage.
+fn idField(l: *const receipts.Line, name: []const u8) error{Damaged}!IdField {
+    const v = l.object.get(name) orelse return .absent;
+    return switch (v) {
+        .null => .none,
+        .integer => |n| if (n > 0) .{ .id = @intCast(n) } else error.Damaged,
+        .bool, .float, .number_string, .string, .array, .object => error.Damaged,
+    };
+}
+
 /// The position of the row whose id is `id`.
 fn indexOf(list: anytype, id: anytype) ?usize {
     for (list.constSlice(), 0..) |*row, i| {
@@ -1539,9 +1780,18 @@ const TestSink = struct {
     pub fn publish(_: *TestSink, _: *const core.Outputs) void {}
 };
 
-/// An engine whose runtime is open on `ops`, with no socket, a computer and two labelled
-/// checkpoints taken of it: a receipt between them, and lines in its record. Only what reads
-/// need is made; `gpa` is what the reads allocate with.
+/// An engine whose runtime is open on `ops`, with no socket, and computers with checkpoints
+/// taken of them (each labelled with its number), forked from one another:
+///
+/// - `main` (1): checkpoints 1 and 2, then 5 after the forks;
+/// - `fork` (2), forked from `main` at 2: checkpoint 3, and dropped since;
+/// - `grand` (3), forked from `fork` at 3: checkpoint 4, and dropped since;
+/// - `side` (4), forked from `main` at 1: checkpoint 6, and dropped since;
+/// - `later` (5), forked from `main` at 5: checkpoint 7;
+/// - `inherit` (6), forked from `later` at 2, which `later` holds from `main`: checkpoint 8.
+///
+/// No more than three computers are there at once, as the tiny limits allow.
+/// Only what reads need is made; `gpa` is what the reads allocate with.
 fn readyForReads(e: *Engine, gpa: std.mem.Allocator, ops: *const sys.Sys) !void {
     const setup_gpa = std.testing.allocator;
     e.gpa = gpa;
@@ -1562,18 +1812,59 @@ fn readyForReads(e: *Engine, gpa: std.mem.Allocator, ops: *const sys.Sys) !void 
     var number: u64 = 1;
     const body = try setup_gpa.create([api.body_size_max]u8);
     defer setup_gpa.destroy(body);
-    var main: ?api.ComputerId = null;
-    for (0..4) |step| {
-        const call: api.MutationCall = switch (step) {
-            0 => .{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } },
-            1 => .{ .network = .{ .allow_host = .{ .computer = main.?, .host = try api.Host.init("pypi.org") } } },
-            else => .{ .checkpoints = .{ .create = .{ .computer = main.?, .label = try api.Label.init(if (step == 2) "one" else "two") } } },
-        };
-        const request: api.Request = .{ .history = e.rt.state().history, .call = call };
+    const id = struct {
+        fn computer(n: u64) api.ComputerId {
+            return @fromBackingInt(n);
+        }
+        fn checkpoint(n: u64) api.CheckpointId {
+            return @fromBackingInt(n);
+        }
+        fn take(n: u64, label: []const u8) !api.MutationCall {
+            return .{ .checkpoints = .{ .create = .{ .computer = computer(n), .label = try api.Label.init(label) } } };
+        }
+        fn fork(n: u64, at: u64, name: []const u8) !api.MutationCall {
+            return .{ .checkpoints = .{ .fork = .{ .computer = computer(n), .checkpoint = checkpoint(at), .name = try api.ComputerName.init(name) } } };
+        }
+    };
+    const calls = [_]api.MutationCall{
+        .{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } },
+        .{ .network = .{ .allow_host = .{ .computer = id.computer(1), .host = try api.Host.init("pypi.org") } } },
+        try id.take(1, "one"),
+        try id.take(1, "two"),
+        try id.fork(1, 2, "fork"),
+        try id.take(2, "three"),
+        try id.fork(2, 3, "grand"),
+        try id.take(3, "four"),
+        .{ .computers = .{ .drop = .{ .computer = id.computer(2) } } },
+        try id.take(1, "five"),
+        try id.fork(1, 1, "side"),
+        try id.take(4, "six"),
+        .{ .computers = .{ .drop = .{ .computer = id.computer(4) } } },
+        .{ .computers = .{ .drop = .{ .computer = id.computer(3) } } },
+        try id.fork(1, 5, "later"),
+        try id.take(5, "seven"),
+        try id.fork(5, 2, "inherit"),
+        try id.take(6, "eight"),
+    };
+    for (&calls) |*call| {
+        const request: api.Request = .{ .history = e.rt.state().history, .call = call.* };
         const bytes = try api.encodeToBuffer(api.Request, &request, body);
         try e.rt.call(.host, hdr(.request, session, number, bytes), bytes, &sink);
         number += 1;
-        main = e.rt.state().computers.items[0].id;
+        switch (sink.answered.?) {
+            .reply => |r| switch (r) {
+                .accepted => {},
+                .refused => |code| {
+                    std.debug.print("setting up for reads: refused {t}\n", .{code});
+                    return error.TestUnexpectedResult;
+                },
+            },
+            .refused => |code| {
+                std.debug.print("setting up for reads: refused {t}\n", .{code});
+                return error.TestUnexpectedResult;
+            },
+            .registered => return error.TestUnexpectedResult,
+        }
         // The driver answers every effect under way: done.
         while (e.rt.state().operations.len > 0) {
             const row = e.rt.state().operations.items[0].effectRow();
@@ -1599,6 +1890,10 @@ fn readsLife(gpa: std.mem.Allocator) !void {
     const two: api.CheckpointId = @fromBackingInt(2);
     // A receipt is named by the checkpoint it ends at.
     const receipt: api.ReceiptId = @fromBackingInt(2);
+    const grand: api.ComputerId = @fromBackingInt(3);
+    const four: api.CheckpointId = @fromBackingInt(4);
+    // From `main` through `fork`, dropped, to `grand`.
+    const across: api.ReceiptGet = .{ .between = .{ .computer = grand, .from = one, .to = four } };
     const reads = [_]api.ReadCall{
         .{ .engine = .status },
         .{ .engine = .snapshot },
@@ -1612,11 +1907,17 @@ fn readsLife(gpa: std.mem.Allocator) !void {
         .{ .record = .{ .query = .{ .computer = main, .since_ns = null, .until_ns = null, .kinds = null, .is = .all, .limit = null, .after_seq = null } } },
         .{ .record = .{ .head = .{ .computer = main } } },
         .{ .record = .{ .verify = .{ .computer = main } } },
+        .{ .record = .{ .query = .{ .computer = null, .since_ns = null, .until_ns = null, .kinds = null, .is = .all, .limit = null, .after_seq = null } } },
+        .{ .record = .{ .head = .{ .computer = null } } },
+        .{ .record = .{ .verify = .{ .computer = null } } },
         .{ .receipts = .{ .list = .{ .computer = main, .since_ns = null, .until_ns = null, .after = null } } },
         .{ .receipts = .{ .get = .{ .by_id = receipt } } },
         .{ .receipts = .{ .get = .{ .between = .{ .computer = main, .from = one, .to = two } } } },
-        .{ .receipts = .{ .@"export" = .{ .receipt = receipt, .format = .markdown, .include_record = true, .include_diffs = false, .dest_path = null } } },
-        .{ .receipts = .{ .@"export" = .{ .receipt = receipt, .format = .jsonl, .include_record = true, .include_diffs = false, .dest_path = null } } },
+        .{ .receipts = .{ .@"export" = .{ .target = .{ .by_id = receipt }, .format = .markdown, .include_record = true, .include_diffs = false, .dest_path = null } } },
+        .{ .receipts = .{ .@"export" = .{ .target = .{ .by_id = receipt }, .format = .jsonl, .include_record = true, .include_diffs = false, .dest_path = null } } },
+        .{ .receipts = .{ .get = across } },
+        .{ .receipts = .{ .@"export" = .{ .target = across, .format = .markdown, .include_record = true, .include_diffs = true, .dest_path = null } } },
+        .{ .receipts = .{ .@"export" = .{ .target = across, .format = .jsonl, .include_record = true, .include_diffs = false, .dest_path = null } } },
     };
     for (&reads) |*read_call| {
         switch (try e.answer(read_call)) {
@@ -1638,4 +1939,322 @@ fn readsLife(gpa: std.mem.Allocator) !void {
 
 test "the answers to every read and to an export, every allocation failed" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, readsLife, .{});
+}
+
+/// The receipt `target` names, which must be one.
+fn receiptFor(e: *Engine, arena: std.mem.Allocator, loaded: *Engine.Loaded, target: api.ReceiptGet) !receipts.Receipt {
+    return switch (try e.resolveReceipt(arena, loaded, target)) {
+        .ok => |found| found.receipt,
+        .refused => |code| {
+            std.debug.print("{any} refused: {t}\n", .{ target, code });
+            return error.TestUnexpectedResult;
+        },
+    };
+}
+
+/// Why `target` names no receipt.
+fn refusalFor(e: *Engine, arena: std.mem.Allocator, loaded: *Engine.Loaded, target: api.ReceiptGet) !api.ErrorCode {
+    return switch (try e.resolveReceipt(arena, loaded, target)) {
+        .ok => {
+            std.debug.print("{any} is a receipt\n", .{target});
+            return error.TestUnexpectedResult;
+        },
+        .refused => |code| code,
+    };
+}
+
+fn expectReply(a: Engine.Answered) !void {
+    switch (a) {
+        .reply => {},
+        .snapshot => return error.TestUnexpectedResult,
+        .text_chunks => |text| {
+            std.testing.allocator.free(text);
+            return error.TestUnexpectedResult;
+        },
+    }
+}
+
+fn spanOf(computer: u64, from: u64, to: u64) api.ReceiptGet {
+    return .{ .between = .{ .computer = @fromBackingInt(computer), .from = @fromBackingInt(from), .to = @fromBackingInt(to) } };
+}
+
+/// The scope each line of `r` was read from, one letter run per computer: `c1 c2 c3` for lines
+/// of `c1`, then of `c2`, then of `c3`.
+fn scopesOf(arena: std.mem.Allocator, r: *const receipts.Receipt) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var last: []const u8 = "";
+    for (r.lines) |*l| {
+        const c = receipts.strField(l.object, "computer").?;
+        if (std.mem.eql(u8, c, last)) continue;
+        if (out.items.len > 0) try out.append(arena, ' ');
+        try out.appendSlice(arena, c);
+        last = c;
+    }
+    return out.items;
+}
+
+/// The lines of `computer`'s record after checkpoint `after`, or from its start, up to and with
+/// checkpoint `upto`.
+fn recordSpan(e: *Engine, arena: std.mem.Allocator, loaded: *Engine.Loaded, computer: u64, after: ?u64, upto: u64) ![]const receipts.Line {
+    const p = switch (try e.loadRecord(arena, loaded, @fromBackingInt(computer))) {
+        .ok => |p| p,
+        .refused => return error.TestUnexpectedResult,
+    };
+    const start = if (after) |a| takenMarkOf(p.marks, a).?.index + 1 else 0;
+    return p.lines[start .. takenMarkOf(p.marks, upto).?.index + 1];
+}
+
+fn expectSameLines(want: []const []const receipts.Line, got: []const receipts.Line) !void {
+    var at: usize = 0;
+    for (want) |part| {
+        for (part) |*l| {
+            try std.testing.expect(at < got.len);
+            try std.testing.expectEqualStrings(l.raw, got[at].raw);
+            at += 1;
+        }
+    }
+    try std.testing.expectEqual(at, got.len);
+}
+
+test "a receipt runs from a checkpoint of an ancestor to one of a fork, through a computer dropped since" {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    try readyForReads(e, gpa, &ops);
+    defer {
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var loaded: Engine.Loaded = .{};
+    defer loaded.deinit(gpa);
+
+    // `main` 1 → `grand` 4: what `main` did after 1 up to the fork at 2, all `fork` did up to
+    // the fork at 3, and all `grand` did up to 4.
+    const across = try receiptFor(e, arena, &loaded, spanOf(3, 1, 4));
+    try std.testing.expectEqualStrings("c1 c2 c3", try scopesOf(arena, &across));
+    try expectSameLines(&.{
+        try recordSpan(e, arena, &loaded, 1, 1, 2),
+        try recordSpan(e, arena, &loaded, 2, null, 3),
+        try recordSpan(e, arena, &loaded, 3, null, 4),
+    }, across.lines);
+    try std.testing.expectEqual(@as(?u64, 1), across.from_checkpoint);
+    try std.testing.expectEqual(@as(u64, 4), across.to_checkpoint);
+    try std.testing.expectEqualStrings("c3", across.computer);
+    const until_one = try recordSpan(e, arena, &loaded, 1, null, 1);
+    try std.testing.expectEqualStrings(until_one[until_one.len - 1].time, across.from_time.?);
+    try std.testing.expectEqualStrings(across.lines[across.lines.len - 1].time, across.to_time);
+
+    // From the checkpoint a fork was made from: none of the parent's lines.
+    const from_fork = try receiptFor(e, arena, &loaded, spanOf(3, 2, 4));
+    try expectSameLines(&.{ try recordSpan(e, arena, &loaded, 2, null, 3), try recordSpan(e, arena, &loaded, 3, null, 4) }, from_fork.lines);
+    const from_grand_fork = try receiptFor(e, arena, &loaded, spanOf(3, 3, 4));
+    try expectSameLines(&.{try recordSpan(e, arena, &loaded, 3, null, 4)}, from_grand_fork.lines);
+    const side = try receiptFor(e, arena, &loaded, spanOf(4, 1, 6));
+    try expectSameLines(&.{try recordSpan(e, arena, &loaded, 4, null, 6)}, side.lines);
+    // The dropped computer's own receipts still read, and one computer's span is as before.
+    const of_dropped = try receiptFor(e, arena, &loaded, spanOf(2, 1, 3));
+    try std.testing.expectEqualStrings("c1 c2", try scopesOf(arena, &of_dropped));
+    try std.testing.expectEqual(@as(usize, 0), (try receiptFor(e, arena, &loaded, spanOf(3, 4, 4))).lines.len);
+    try expectSameLines(&.{try recordSpan(e, arena, &loaded, 1, 1, 5)}, (try receiptFor(e, arena, &loaded, spanOf(1, 1, 5))).lines);
+
+    // A fork made at a checkpoint its source holds from its own source: none of the source's
+    // lines, and those of `main` up to that checkpoint.
+    const inherited = try receiptFor(e, arena, &loaded, spanOf(6, 2, 8));
+    try std.testing.expectEqualStrings("c6", try scopesOf(arena, &inherited));
+    try expectSameLines(&.{try recordSpan(e, arena, &loaded, 6, null, 8)}, inherited.lines);
+    const inherited_from_one = try receiptFor(e, arena, &loaded, spanOf(6, 1, 8));
+    try expectSameLines(&.{ try recordSpan(e, arena, &loaded, 1, 1, 2), try recordSpan(e, arena, &loaded, 6, null, 8) }, inherited_from_one.lines);
+    try std.testing.expectEqual(until_one[until_one.len - 1].time_ns, inherited_from_one.from_time_ns.?);
+
+    // A checkpoint off the way down is none of the fork's past.
+    const Refusal = struct { target: api.ReceiptGet, code: api.ErrorCode };
+    for ([_]Refusal{
+        // Taken of `main` after the fork at 2.
+        .{ .target = spanOf(3, 5, 4), .code = .unknown_checkpoint },
+        // A sibling's, and a cousin's.
+        .{ .target = spanOf(3, 6, 4), .code = .unknown_checkpoint },
+        .{ .target = spanOf(4, 3, 6), .code = .unknown_checkpoint },
+        // Taken of `main` after `side` was forked from it at 1.
+        .{ .target = spanOf(4, 2, 6), .code = .unknown_checkpoint },
+        // Taken of `main` after 2, and taken of `later` itself: `inherit` holds neither.
+        .{ .target = spanOf(6, 5, 8), .code = .unknown_checkpoint },
+        .{ .target = spanOf(6, 7, 8), .code = .unknown_checkpoint },
+        // No checkpoint is numbered 0.
+        .{ .target = spanOf(6, 0, 8), .code = .unknown_checkpoint },
+        // An end that is not the computer's, an end before the start, no checkpoint at all.
+        .{ .target = spanOf(3, 1, 3), .code = .unknown_checkpoint },
+        .{ .target = spanOf(1, 2, 1), .code = .unknown_checkpoint },
+        .{ .target = spanOf(3, 99, 4), .code = .unknown_checkpoint },
+        .{ .target = spanOf(99, 1, 4), .code = .unknown_computer },
+    }) |case| {
+        try std.testing.expectEqual(case.code, try refusalFor(e, arena, &loaded, case.target));
+    }
+
+    // A secret's value in a line of an ancestor refuses the receipt that holds that line, read
+    // or exported, and not one that leaves it out.
+    try e.rt.vault.put(@fromBackingInt(77), "two");
+    defer e.rt.vault.remove(@fromBackingInt(77));
+    const leaks = [_]api.ReadCall{
+        .{ .receipts = .{ .get = spanOf(3, 1, 4) } },
+        .{ .receipts = .{ .@"export" = .{ .target = spanOf(3, 1, 4), .format = .jsonl, .include_record = false, .include_diffs = false, .dest_path = null } } },
+    };
+    for (&leaks) |*call| {
+        try expectReply(try e.answer(call));
+        try std.testing.expectEqual(api.ErrorCode.not_allowed, e.reply.read.refused);
+    }
+    try expectReply(try e.answer(&.{ .receipts = .{ .get = spanOf(3, 2, 4) } }));
+    try std.testing.expectEqual(@as(u64, 2), @backingInt(e.reply.read.receipts_get.summary.from.?));
+    // `main`'s line labelled `two` is in the inherited span from 1, and not in the one from 2.
+    try expectReply(try e.answer(&.{ .receipts = .{ .get = spanOf(6, 1, 8) } }));
+    try std.testing.expectEqual(api.ErrorCode.not_allowed, e.reply.read.refused);
+    try expectReply(try e.answer(&.{ .receipts = .{ .get = spanOf(6, 2, 8) } }));
+    try std.testing.expectEqual(@as(u64, 8), @backingInt(e.reply.read.receipts_get.summary.to.?));
+}
+
+test "a span across forks exports as the engine renders it" {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    try readyForReads(e, gpa, &ops);
+    defer {
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+    for ([_][3]u64{ .{ 6, 2, 8 }, .{ 6, 1, 8 } }) |span| {
+        const call: api.ReadCall = .{ .receipts = .{ .@"export" = .{ .target = spanOf(span[0], span[1], span[2]), .format = .jsonl, .include_record = true, .include_diffs = false, .dest_path = null } } };
+        const text = switch (try e.answer(&call)) {
+            .text_chunks => |t| t,
+            .reply, .snapshot => return error.TestUnexpectedResult,
+        };
+        defer gpa.free(text);
+        var want: [128]u8 = undefined;
+        try std.testing.expect(std.mem.startsWith(u8, text, try std.fmt.bufPrint(&want, "{{\"v\":2,\"kind\":\"receipt\",\"receipt\":8,\"computer\":\"c6\",\"from_checkpoint\":{d},", .{span[1]})));
+        // `main`'s lines are in the span from 1 only.
+        try std.testing.expectEqual(span[1] == 1, std.mem.indexOf(u8, text, "\"computer\":\"c1\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "\"computer\":\"c5\"") == null);
+    }
+    for ([_]u64{ 3, 5, 7 }) |from| {
+        try expectReply(try e.answer(&.{ .receipts = .{ .@"export" = .{ .target = spanOf(6, from, 8), .format = .markdown, .include_record = false, .include_diffs = false, .dest_path = null } } }));
+        try std.testing.expectEqual(api.ErrorCode.unknown_checkpoint, e.reply.read.refused);
+    }
+}
+
+/// Fields a test writes in a line, after the line's own.
+const TestFields = struct {
+    fields: []const struct { []const u8, std.json.Value },
+
+    pub fn writeFields(f: TestFields, jw: *json.Stringify) json.Error!void {
+        for (f.fields) |field| {
+            try jw.objectField(field[0]);
+            try jw.write(field[1]);
+        }
+    }
+};
+
+/// A record for `computer` the engine never made: its `computer_added` line with `added`, if
+/// any, then checkpoint `taken` taken of it.
+fn writeRecord(e: *Engine, computer: u64, added: ?[]const struct { []const u8, std.json.Value }, taken: u64) !void {
+    const scope = try e.rt.recording.scopeFor(computer);
+    const time_ns: i64 = 1_800_000_000_000_000_000;
+    if (added) |fields| try scope.append(time_ns, .fact, "computer_added", .{ .outside = "test" }, TestFields{ .fields = fields });
+    try scope.append(time_ns, .fact, "computer_checkpoint", .{ .outside = "test" }, TestFields{ .fields = &.{
+        .{ "checkpoint", .{ .integer = @intCast(taken) } },
+        .{ "taken", .{ .bool = true } },
+    } });
+    try scope.commit();
+}
+
+/// Reads of lineages whose records the test wrote, `gpa` what the reads allocate with.
+fn lineageReads(gpa: std.mem.Allocator) !void {
+    var sim: io.sim_sys.SimSys = .init(std.testing.allocator, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try std.testing.allocator.create(Engine);
+    defer std.testing.allocator.destroy(e);
+    try readyForReads(e, gpa, &ops);
+    defer {
+        e.rt.close(.crash);
+        std.testing.allocator.destroy(e.reply);
+    }
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var loaded: Engine.Loaded = .{};
+    defer loaded.deinit(gpa);
+    const int = struct {
+        fn of(n: i64) std.json.Value {
+            return .{ .integer = n };
+        }
+    }.of;
+    // Each computer `n` takes checkpoint `n + 50`.
+    // 50 and 51 name each other as parents.
+    try writeRecord(e, 50, &.{ .{ "parent_computer", int(51) }, .{ "parent_checkpoint", int(101) } }, 100);
+    try writeRecord(e, 51, &.{ .{ "parent_computer", int(50) }, .{ "parent_checkpoint", int(100) } }, 101);
+    // Its own parent; a parent named in part; a parent that is no number; a parent with no
+    // record; no `computer_added` line and no row in the state.
+    try writeRecord(e, 52, &.{ .{ "parent_computer", int(52) }, .{ "parent_checkpoint", int(1) } }, 102);
+    try writeRecord(e, 53, &.{ .{ "parent_computer", int(1) }, .{ "parent_checkpoint", .null } }, 103);
+    try writeRecord(e, 54, &.{ .{ "parent_computer", .{ .string = "1" } }, .{ "parent_checkpoint", int(1) } }, 104);
+    try writeRecord(e, 57, &.{ .{ "parent_computer", int(77) }, .{ "parent_checkpoint", int(1) } }, 107);
+    try writeRecord(e, 58, null, 108);
+    // Written before lines named the parent computer: the one whose record took checkpoint 2,
+    // or none.
+    try writeRecord(e, 55, &.{.{ "parent_checkpoint", int(2) }}, 105);
+    try writeRecord(e, 56, &.{.{ "parent_checkpoint", int(999) }}, 106);
+    // Written so, beside a record that does not read: the search passes over it to the record
+    // that took 114.
+    {
+        const scope = try e.rt.recording.scopeFor(63);
+        try scope.append(1_800_000_000_000_000_000, .fact, "computer_checkpoint", .{ .outside = "test" }, TestFields{ .fields = &.{} });
+        try scope.commit();
+    }
+    try writeRecord(e, 64, null, 114);
+    try writeRecord(e, 65, &.{.{ "parent_checkpoint", int(114) }}, 115);
+    // Forked from `side` at 1, which `side` was itself forked at and took no checkpoint of;
+    // forked from `fork` at 1, which `fork` holds from `main`.
+    try writeRecord(e, 59, &.{ .{ "parent_computer", int(4) }, .{ "parent_checkpoint", int(1) } }, 109);
+    try writeRecord(e, 60, &.{ .{ "parent_computer", int(2) }, .{ "parent_checkpoint", int(1) } }, 110);
+    // Forked from `fork` at 5, which `main` took after `fork` was forked at 2: `fork` does not
+    // hold 5, so walking past `fork` must refuse rather than reaching `main`'s 5.
+    try writeRecord(e, 62, &.{ .{ "parent_computer", int(2) }, .{ "parent_checkpoint", int(5) } }, 112);
+    // Set up, not forked: no earlier checkpoint is in its past.
+    try writeRecord(e, 61, &.{ .{ "parent_computer", .null }, .{ "parent_checkpoint", .null } }, 111);
+
+    for ([_]u64{ 50, 52, 53, 54, 57, 58, 56 }) |computer| {
+        std.testing.expectEqual(api.ErrorCode.log_damaged, try refusalFor(e, arena, &loaded, spanOf(computer, 1, computer + 50))) catch |err| {
+            std.debug.print("computer {d}\n", .{computer});
+            return err;
+        };
+    }
+    try std.testing.expectEqual(api.ErrorCode.unknown_checkpoint, try refusalFor(e, arena, &loaded, spanOf(62, 1, 112)));
+    try std.testing.expectEqual(api.ErrorCode.unknown_checkpoint, try refusalFor(e, arena, &loaded, spanOf(60, 3, 110)));
+    try std.testing.expectEqual(api.ErrorCode.unknown_checkpoint, try refusalFor(e, arena, &loaded, spanOf(61, 1, 111)));
+    try std.testing.expectEqual(api.ErrorCode.unknown_checkpoint, try refusalFor(e, arena, &loaded, spanOf(59, 6, 109)));
+
+    const legacy = try receiptFor(e, arena, &loaded, spanOf(55, 1, 105));
+    try expectSameLines(&.{ try recordSpan(e, arena, &loaded, 1, 1, 2), try recordSpan(e, arena, &loaded, 55, null, 105) }, legacy.lines);
+    const through = try receiptFor(e, arena, &loaded, spanOf(59, 1, 109));
+    try expectSameLines(&.{try recordSpan(e, arena, &loaded, 59, null, 109)}, through.lines);
+    const past_damage = try receiptFor(e, arena, &loaded, spanOf(65, 114, 115));
+    try expectSameLines(&.{try recordSpan(e, arena, &loaded, 65, null, 115)}, past_damage.lines);
+    try std.testing.expectEqual(api.ErrorCode.log_damaged, try refusalFor(e, arena, &loaded, spanOf(63, 1, 113)));
+    const held = try receiptFor(e, arena, &loaded, spanOf(60, 1, 110));
+    try expectSameLines(&.{try recordSpan(e, arena, &loaded, 60, null, 110)}, held.lines);
+}
+
+test "a lineage whose records do not agree is damage, and one written before parents were named is followed" {
+    try lineageReads(std.testing.allocator);
+}
+
+test "lineages read across records the test wrote, every allocation failed" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, lineageReads, .{});
 }

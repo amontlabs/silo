@@ -501,7 +501,8 @@ pub const RecordKind = enum(u6) {
 /// Whether a query returns facts Silo saw, reports from inside the computer, or both.
 pub const RecordIs = enum(u8) { all = 1, fact = 2, report = 3 };
 pub const RecordQuery = struct {
-    computer: ComputerId,
+    /// The computer whose record is read, or the engine's own record when null.
+    computer: ?ComputerId,
     since_ns: ?i64,
     until_ns: ?i64,
     kinds: ?u64,
@@ -511,10 +512,14 @@ pub const RecordQuery = struct {
     after_seq: ?u64,
 };
 pub const ReceiptsList = struct { computer: ComputerId, since_ns: ?i64, until_ns: ?i64, after: ?ReceiptId };
+/// The span from `from` to `to`, a checkpoint taken of `computer`. `from` is a checkpoint taken
+/// of `computer` before `to`, or one taken of a computer `computer` was forked from, at any
+/// depth, at or before the checkpoint that fork was made from.
 pub const ReceiptBetween = struct { computer: ComputerId, from: CheckpointId, to: CheckpointId };
 pub const ReceiptGet = union(enum(u8)) { by_id: ReceiptId = 1, between: ReceiptBetween = 2 };
 pub const ReceiptExport = struct {
-    receipt: ReceiptId,
+    /// The receipt exported: one named by its id, or the span between two checkpoints.
+    target: ReceiptGet,
     format: ExportFormat,
     include_record: bool,
     include_diffs: bool,
@@ -547,7 +552,8 @@ pub const LinksMutation = union(enum(u8)) { approve: LinkRef = 2, deny: LinkRef 
 pub const LinksRead = union(enum(u8)) { list_pending: LinksQuery = 1 };
 pub const PortsMutation = union(enum(u8)) { open: PortOpen = 2, close: PortRef = 3 };
 pub const PortsRead = union(enum(u8)) { list: ComputerFilter = 1 };
-pub const RecordRead = union(enum(u8)) { query: RecordQuery = 1, head: ComputerRef = 2, verify: ComputerRef = 3 };
+/// A null computer reads the engine's own record, which holds every event.
+pub const RecordRead = union(enum(u8)) { query: RecordQuery = 1, head: ComputerFilter = 2, verify: ComputerFilter = 3 };
 pub const ReceiptsRead = union(enum(u8)) {
     list: ReceiptsList = 1,
     get: ReceiptGet = 2,
