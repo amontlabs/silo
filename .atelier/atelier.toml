@@ -41,6 +41,10 @@ name = "engine"
 run = ["tools/ci/check.sh", "engine"]
 
 [[check.steps]]
+name = "app"
+run = ["tools/ci/check.sh", "app"]
+
+[[check.steps]]
 name = "plan-check"
 run = ["tools/ci/check.sh", "plan"]
 
