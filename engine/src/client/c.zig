@@ -538,25 +538,18 @@ fn readJson(h: SiloClient, out: ?*SiloBuf, c: *const api.ReadCall) SiloStatus {
     defer e.call_mutex.unlock();
     const r = e.client.readReply(c) catch |err| return fromError(err);
     defer g.gpa.destroy(r);
-    return switch (r.*) {
-        .refused => |code| refused(code),
-        .engine_status => |*p| handOut(o, api.EngineStatus, p),
-        .computers_list => |*p| handOut(o, api.ComputerList, p),
-        .computers_get => |*p| handOut(o, api.ComputerSummary, p),
-        .computers_ssh_info => |*p| handOut(o, api.SshInfo, p),
-        .network_list_hosts => |*p| handOut(o, api.HostLists, p),
-        .secrets_list => |*p| handOut(o, api.SecretList, p),
-        .checkpoints_list => |*p| handOut(o, api.CheckpointList, p),
-        .checkpoints_diff => |*p| handOut(o, api.DiffList, p),
-        .links_list_pending => |*p| handOut(o, api.LinkList, p),
-        .ports_list => |*p| handOut(o, api.PortList, p),
-        .record_query => |*p| handOut(o, api.RecordLines, p),
-        .record_head => |*p| handOut(o, api.RecordHead, p),
-        .record_verify => |*p| handOut(o, api.RecordVerify, p),
-        .receipts_list => |*p| handOut(o, api.ReceiptList, p),
-        .receipts_get => |*p| handOut(o, api.Receipt, p),
-        .receipts_export => |*p| handOut(o, api.ExportResult, p),
+    // The reply's case is read apart, so the reply is never copied onto the caller's stack.
+    return switch (api.tagOf(api.ReadReply, r)) {
+        .refused => refused(api.caseOf(api.ReadReply, "refused", r).*),
+        inline .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .secrets_list => |tag| replyOut(o, r, tag),
+        inline .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .record_query, .record_head => |tag| replyOut(o, r, tag),
+        inline .record_verify, .receipts_list, .receipts_get, .receipts_export => |tag| replyOut(o, r, tag),
     };
+}
+
+/// Hands the value of the reply `r`, of case `tag`, to the caller as JSON.
+fn replyOut(o: *SiloBuf, r: *api.ReadReply, comptime tag: std.meta.Tag(api.ReadReply)) SiloStatus {
+    return handOut(o, @FieldType(api.ReadReply, @tagName(tag)), api.caseOf(api.ReadReply, @tagName(tag), r));
 }
 
 /// The most pages one paged read takes. Each page is also held to be a step past the one
@@ -583,11 +576,11 @@ fn Paged(comptime tag: std.meta.Tag(api.ReadReply)) type {
 /// The page a paged read's reply holds, when the reply is the one `tag` names. The engine's
 /// refusal stops the read with its code, and any other reply with `protocol_violation`.
 fn pageOf(comptime tag: std.meta.Tag(api.ReadReply), r: *api.ReadReply) Paged(tag) {
-    return switch (r.*) {
-        .refused => |code| .{ .stop = refused(code) },
-        inline .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .secrets_list => |*p, got| if (comptime got == tag) .{ .page = p } else violation(tag),
-        inline .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .record_query, .record_head => |*p, got| if (comptime got == tag) .{ .page = p } else violation(tag),
-        inline .record_verify, .receipts_list, .receipts_get, .receipts_export => |*p, got| if (comptime got == tag) .{ .page = p } else violation(tag),
+    return switch (api.tagOf(api.ReadReply, r)) {
+        .refused => .{ .stop = refused(api.caseOf(api.ReadReply, "refused", r).*) },
+        inline .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .secrets_list => |got| if (comptime got == tag) .{ .page = api.caseOf(api.ReadReply, @tagName(tag), r) } else violation(tag),
+        inline .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .record_query, .record_head => |got| if (comptime got == tag) .{ .page = api.caseOf(api.ReadReply, @tagName(tag), r) } else violation(tag),
+        inline .record_verify, .receipts_list, .receipts_get, .receipts_export => |got| if (comptime got == tag) .{ .page = api.caseOf(api.ReadReply, @tagName(tag), r) } else violation(tag),
     };
 }
 
@@ -1133,9 +1126,9 @@ pub export fn silo_receipts_export(h: SiloClient, receipt: u64, format: i32, inc
     defer got.deinit(g.gpa);
     switch (got) {
         .bytes => |text| return handOutText(o, text),
-        .reply => |r| switch (r.*) {
-            .refused => |code| return refused(code),
-            .receipts_export => |*x| return handOut(o, api.ExportResult, x),
+        .reply => |r| switch (api.tagOf(api.ReadReply, r)) {
+            .refused => return refused(api.caseOf(api.ReadReply, "refused", r).*),
+            .receipts_export => return handOut(o, api.ExportResult, api.caseOf(api.ReadReply, "receipts_export", r)),
             // No other reply answers an export.
             .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts => return failCode(.protocol_violation, "protocol_violation"),
             .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list => return failCode(.protocol_violation, "protocol_violation"),

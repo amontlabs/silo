@@ -854,13 +854,43 @@ fn idOf(text: []const u8, row: usize) !u64 {
 }
 
 test "every exported function is called, and answers as the engine does" {
+    try everyFunction();
+}
+
+/// The stack of a thread Swift or GCD starts on macOS, from which the app calls the library.
+const app_thread_stack = 512 * 1024;
+
+fn everyFunctionOnThread(failed: *?anyerror) void {
+    everyFunction() catch |err| {
+        failed.* = err;
+    };
+}
+
+test "every exported function runs on a thread with the stack an app's thread has" {
+    // Half of it too, so a call that grows towards the bound is seen before it reaches it.
+    for ([_]usize{ app_thread_stack, app_thread_stack / 2 }) |stack_size| {
+        var failed: ?anyerror = null;
+        const thread = try std.Thread.spawn(.{ .stack_size = stack_size }, everyFunctionOnThread, .{&failed});
+        thread.join();
+        if (failed) |err| {
+            std.debug.print("on a stack of {d} bytes\n", .{stack_size});
+            return err;
+        }
+    }
+}
+
+/// Calls every exported function against a live engine, and holds each answer to the engine's.
+fn everyFunction() !void {
     silo.useAllocator(gpa);
     try expectOk(lib("silo_client_init")());
     var stopped = false;
     defer if (!stopped) endChecked();
     var tmp = try support.TmpDir.make("c-all");
     defer tmp.remove();
-    var mock: drivers.MockDriver = .{};
+    // On the heap, so the stack a thread runs this on is the library's, not the mock's.
+    const mock = try gpa.create(drivers.MockDriver);
+    defer gpa.destroy(mock);
+    mock.* = .{};
     const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
     var engine_stopped = false;
     errdefer if (!engine_stopped) r.stop(gpa) catch {};
