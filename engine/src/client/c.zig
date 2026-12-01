@@ -1022,6 +1022,11 @@ pub export fn silo_ports_close(h: SiloClient, port: u64, out: ?*SiloAccepted) Si
 
 // record ---------------------------------------------------------------------------------------
 
+/// The record a call names: a computer's, or the engine's own for 0.
+fn recordOf(computer: u64) ?api.ComputerId {
+    return if (computer == 0) null else idOf(api.ComputerId, computer);
+}
+
 fn optI64(v: SiloOptI64) ?i64 {
     return if (v.present) v.value else null;
 }
@@ -1041,7 +1046,7 @@ pub export fn silo_record_query(h: SiloClient, computer: u64, since_ns: SiloOptI
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(g.gpa);
     var c: api.ReadCall = .{ .record = .{ .query = .{
-        .computer = idOf(api.ComputerId, computer),
+        .computer = recordOf(computer),
         .since_ns = optI64(since_ns),
         .until_ns = optI64(until_ns),
         .kinds = if (kinds.present) kinds.value else null,
@@ -1076,12 +1081,12 @@ pub export fn silo_record_query(h: SiloClient, computer: u64, since_ns: SiloOptI
 }
 
 pub export fn silo_record_head(h: SiloClient, computer: u64, out: ?*SiloBuf) SiloStatus {
-    const c: api.ReadCall = .{ .record = .{ .head = .{ .computer = idOf(api.ComputerId, computer) } } };
+    const c: api.ReadCall = .{ .record = .{ .head = .{ .computer = recordOf(computer) } } };
     return readJson(h, out, &c);
 }
 
 pub export fn silo_record_verify(h: SiloClient, computer: u64, out: ?*SiloBuf) SiloStatus {
-    const c: api.ReadCall = .{ .record = .{ .verify = .{ .computer = idOf(api.ComputerId, computer) } } };
+    const c: api.ReadCall = .{ .record = .{ .verify = .{ .computer = recordOf(computer) } } };
     return readJson(h, out, &c);
 }
 
@@ -1108,6 +1113,15 @@ pub export fn silo_receipts_get_between(h: SiloClient, computer: u64, from: u64,
 /// The receipt as the engine renders it: its text in `out`, or, given `dest_path`, written there
 /// by the engine and `out` naming where.
 pub export fn silo_receipts_export(h: SiloClient, receipt: u64, format: i32, include_record: bool, include_diffs: bool, dest_path: SiloStr, out: ?*SiloBuf) SiloStatus {
+    return exportReceipt(h, .{ .by_id = idOf(api.ReceiptId, receipt) }, format, include_record, include_diffs, dest_path, out);
+}
+
+/// `silo_receipts_export` of the span `silo_receipts_get_between` reads.
+pub export fn silo_receipts_export_between(h: SiloClient, computer: u64, from: u64, to: u64, format: i32, include_record: bool, include_diffs: bool, dest_path: SiloStr, out: ?*SiloBuf) SiloStatus {
+    return exportReceipt(h, .{ .between = .{ .computer = idOf(api.ComputerId, computer), .from = idOf(api.CheckpointId, from), .to = idOf(api.CheckpointId, to) } }, format, include_record, include_diffs, dest_path, out);
+}
+
+fn exportReceipt(h: SiloClient, target: api.ReceiptGet, format: i32, include_record: bool, include_diffs: bool, dest_path: SiloStr, out: ?*SiloBuf) SiloStatus {
     const o = out orelse return invalidArg("out is NULL");
     o.* = empty_buf;
     const f = std.enums.fromInt(api.ExportFormat, format) orelse return refused(.invalid_input);
@@ -1125,7 +1139,7 @@ pub export fn silo_receipts_export(h: SiloClient, receipt: u64, format: i32, inc
     e.call_mutex.lock();
     defer e.call_mutex.unlock();
     const c: api.ReadCall = .{ .receipts = .{ .@"export" = .{
-        .receipt = idOf(api.ReceiptId, receipt),
+        .target = target,
         .format = f,
         .include_record = include_record,
         .include_diffs = include_diffs,

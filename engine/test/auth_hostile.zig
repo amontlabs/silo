@@ -414,7 +414,7 @@ test "a secret's value is in no file, snapshot, event, record line or export" {
     const eng_verify = try recorder.verify(gpa, r.engine.rt.recording.engine_scope.dirZ(), 0);
     try testing.expectEqual(recorder.Outcome.intact, eng_verify.outcome);
     for ([_]api.ExportFormat{ .markdown, .jsonl }) |format| {
-        const got = try cl.read(&.{ .receipts = .{ .@"export" = .{ .receipt = @fromBackingInt(@backingInt(second)), .format = format, .include_record = true, .include_diffs = true, .dest_path = null } } });
+        const got = try cl.read(&.{ .receipts = .{ .@"export" = .{ .target = .{ .by_id = @fromBackingInt(@backingInt(second)) }, .format = format, .include_record = true, .include_diffs = true, .dest_path = null } } });
         defer got.deinit(gpa);
         const out = switch (got) {
             .bytes => |b| b,
@@ -427,14 +427,14 @@ test "a secret's value is in no file, snapshot, event, record line or export" {
     // An export into the engine's own data is refused; one beside it is written.
     var inside_buf: sys.PathBuf = undefined;
     const inside = try tmp.sub(&inside_buf, "export");
-    const refused_export = try cl.readReply(&.{ .receipts = .{ .@"export" = .{ .receipt = @fromBackingInt(@backingInt(second)), .format = .bundle, .include_record = true, .include_diffs = true, .dest_path = try api.Path.init(inside) } } });
+    const refused_export = try cl.readReply(&.{ .receipts = .{ .@"export" = .{ .target = .{ .by_id = @fromBackingInt(@backingInt(second)) }, .format = .bundle, .include_record = true, .include_diffs = true, .dest_path = try api.Path.init(inside) } } });
     defer gpa.destroy(refused_export);
     try testing.expectEqual(api.ErrorCode.not_allowed, refused_export.refused);
     var out_dir = try support.TmpDir.make("auth-canary-out");
     defer out_dir.remove();
     var dest_buf: sys.PathBuf = undefined;
     const dest = try out_dir.sub(&dest_buf, "export");
-    const written = try cl.readReply(&.{ .receipts = .{ .@"export" = .{ .receipt = @fromBackingInt(@backingInt(second)), .format = .bundle, .include_record = true, .include_diffs = true, .dest_path = try api.Path.init(dest) } } });
+    const written = try cl.readReply(&.{ .receipts = .{ .@"export" = .{ .target = .{ .by_id = @fromBackingInt(@backingInt(second)) }, .format = .bundle, .include_record = true, .include_diffs = true, .dest_path = try api.Path.init(dest) } } });
     defer gpa.destroy(written);
     switch (written.*) {
         .receipts_export => |e| try testing.expectEqualStrings(dest, e.written.slice()),

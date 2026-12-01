@@ -615,7 +615,7 @@ test "every read the core's tables answer has its bucket, and no read the loop a
         .{ .computers = .{ .ssh_info = .{ .computer = ids.make(ids.ComputerId, 1) } } },
         .{ .checkpoints = .{ .list = .{ .computer = ids.make(ids.ComputerId, 1), .after = null } } },
         .{ .record = .{ .head = .{ .computer = ids.make(ids.ComputerId, 1) } } },
-        .{ .receipts = .{ .@"export" = .{ .receipt = ids.make(ids.ReceiptId, 1), .format = .jsonl, .include_record = false, .include_diffs = false, .dest_path = null } } },
+        .{ .receipts = .{ .@"export" = .{ .target = .{ .by_id = ids.make(ids.ReceiptId, 1) }, .format = .jsonl, .include_record = false, .include_diffs = false, .dest_path = null } } },
     };
     for (&of_the_loop) |*call| try testing.expectEqual(@as(?usize, null), reads.indexOf(call));
     var cov: Coverage = .{};
