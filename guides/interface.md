@@ -34,5 +34,11 @@ Read this before you build a page or a screen: the site, the Workshop, the app.
   moving the layout while it plays) runs in Playwright's Firefox, Chromium and WebKit. An agent
   looks at pictures in one browser only, and opens another browser's pictures only when the script
   fails there.
-- A change to what the user sees or does is proven by driving the real built app through the
+- A change to what the user sees or does is shown by driving the real built app through the
   flow, on throwaway `e2e-*` computers, never on the owner's own.
+- In the Mac app, an agent in the `gui` role drives `Silo.app` through LCU. It starts the app
+  with `app/Scripts/launch-traced.sh`, which sets `SILO_TRACE` and gives the app data of its own.
+  [`app/README.md`](../app/README.md) has the commands.
+- A bug of focus, clicks or windows in the Mac app is reproduced in the real app, never in a
+  script that runs AppKit in its own process. After two or three tries that do not show it, the
+  agent stops and gives the owner the `launch-traced.sh` command to run on their screen.
