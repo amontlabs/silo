@@ -879,10 +879,12 @@ pub export fn silo_secrets_add(
     value_len: usize,
     out: ?*SiloAccepted,
 ) SiloStatus {
-    // The caller's copy of the value is wiped, whatever happens.
+    // The caller's copy of the value is wiped, whatever happens: as soon as it
+    // has been copied into the call, or on any early return before that.
     var none: [0]u8 = .{};
     const given: []u8 = if (value) |v| v[0..value_len] else &none;
-    defer std.crypto.secureZero(u8, given);
+    var caller_wiped = false;
+    defer if (!caller_wiped) std.crypto.secureZero(u8, given);
     if (value == null and value_len != 0) return invalidArg("value");
     if (given.len > api.SecretValue.capacity) return refused(.invalid_input);
 
@@ -907,6 +909,8 @@ pub export fn silo_secrets_add(
     const slot = &api.caseOf(api.SecretsMutation, "add", api.caseOf(api.MutationCall, "secrets", &c)).value;
     @memcpy(slot.bytes[0..given.len], given);
     slot.len = @intCast(given.len);
+    std.crypto.secureZero(u8, given);
+    caller_wiped = true;
     return mutate(h, out, &c);
 }
 
