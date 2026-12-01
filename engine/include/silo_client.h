@@ -32,6 +32,11 @@
  *   are not pinned: they follow the engine into the new history, and the follow says
  *   SILO_FOLLOW_RESYNC with it, so the caller sees the rebuild. The handle stays open until the
  *   caller closes it with silo_client_close; a new handle works in the new history.
+ * - A call is sent again, with the same number, when the connection drops before its reply, and
+ *   once more in a new session when the engine had evicted its session before reading it. It
+ *   fails with SILO_OUTCOME_UNKNOWN when it may or may not have been carried out: the connection
+ *   dropped every time, or the engine, when the call was sent again after a drop, had evicted
+ *   its session or taken a later number of it. The next call then goes in a new session.
  * - Answers are UTF-8 JSON objects whose first field is "v", the version of their form. A list
  *   is {"v":2,"rows":[...]}, every page of it: the library pages through the engine's answer.
  *   silo_record_query answers with the stored record lines, one per line, each with its "v":

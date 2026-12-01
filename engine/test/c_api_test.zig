@@ -703,15 +703,19 @@ const scanned_stack = 384 * 1024;
 const SecretScan = struct {
     data: []const u8,
     name: []const u8,
-    /// Leaves a copy of the value on the stack after the call, as a call that forgot to wipe one
+    /// Leaves part of the value on the stack after the call, as a call that forgot to wipe it
     /// would: the search must find it.
-    plant: bool,
+    plant: Plant,
     /// Where the stack holds 8 bytes of the value in a row: a whole copy, or a piece of one.
     pieces: usize = 0,
     failed: ?anyerror = null,
 };
 
 const scanned_value = "tok_SCAN_7781_value";
+
+/// What a scan leaves of the value on the stack: nothing, a whole copy, or only 8 bytes of it
+/// in a row, as a register spilled with part of the value would.
+const Plant = enum { none, whole, piece };
 
 /// Leaves a copy of `value` in a frame that returns without wiping it.
 noinline fn leaveCopy(value: []const u8) void {
@@ -742,7 +746,11 @@ fn addThenScan(s: *SecretScan, top: usize) !void {
     const hosts = [_]silo.SiloStr{str("api.github.com")};
     var acc: silo.SiloAccepted = undefined;
     const st = lib("silo_secrets_add")(a, str(s.name), &hosts, hosts.len, &value, value.len, &acc);
-    if (s.plant) leaveCopy(scanned_value);
+    switch (s.plant) {
+        .none => {},
+        .whole => leaveCopy(scanned_value),
+        .piece => leaveCopy(scanned_value[5..][0..piece_len]),
+    }
     var here: u8 = 0;
     const low = top - scanned_stack;
     const stack: [*]const volatile u8 = @ptrFromInt(low);
@@ -770,14 +778,24 @@ test "silo_secrets_add leaves no 8 bytes of the value in a row on the caller's s
     const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
-    for ([_]SecretScan{ .{ .data = tmp.path(), .name = "scanned", .plant = false }, .{ .data = tmp.path(), .name = "planted", .plant = true } }) |case| {
+    const cases = [_]SecretScan{
+        .{ .data = tmp.path(), .name = "scanned", .plant = .none },
+        .{ .data = tmp.path(), .name = "planted", .plant = .whole },
+        .{ .data = tmp.path(), .name = "piece", .plant = .piece },
+    };
+    for (cases) |case| {
         var s = case;
         const thread = try std.Thread.spawn(.{ .stack_size = app_thread_stack }, addThenScanThread, .{&s});
         thread.join();
         if (s.failed) |err| return err;
-        // A whole copy planted holds a piece of the value at each of its first bytes.
-        if ((s.pieces != 0) != s.plant) {
-            std.debug.print("{d} places on the stack hold {d} bytes of the value in a row, with a copy planted: {}\n", .{ s.pieces, piece_len, s.plant });
+        // A whole copy planted holds a piece of the value at each of its first bytes, and a
+        // piece planted alone is found as well.
+        const planted = switch (s.plant) {
+            .none => false,
+            .whole, .piece => true,
+        };
+        if ((s.pieces != 0) != planted) {
+            std.debug.print("{d} places on the stack hold {d} bytes of the value in a row, with {t} planted\n", .{ s.pieces, piece_len, s.plant });
             return error.TestUnexpectedResult;
         }
     }
