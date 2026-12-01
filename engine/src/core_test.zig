@@ -684,6 +684,27 @@ test "hosts: public names and addresses pass, local ones are refused" {
     }
 }
 
+test "AUDIT-A: an address written in hex, in octal or in fewer parts is refused as a host" {
+    // Most read, by `inet_aton` and the resolvers built on it, as a loopback, private or
+    // link-local address, the cloud's metadata service among them; `8.8.8.0x8` reads as a public
+    // address in another spelling. `a.0x1` and `example.1e` are no address `inet_aton` reads, and
+    // are refused only because their last label starts with a digit.
+    for ([_][]const u8{
+        "0x7f.0x0.0x0.0x1", "0x7f000001",        "0x7f.0x1",            "0177.0.0.0x1",
+        "0xa.0x0.0x0.0x1",  "0xc0.0xa8.0x1.0x1", "0xa9.0xfe.0xa9.0xfe", "0xa9fea9fe",
+        "8.8.8.0x8",        "a.0x1",             "example.1e",
+    }) |host| {
+        if (input.validHost(host)) {
+            std.debug.print("taken as a host: {s}\n", .{host});
+            return error.TestUnexpectedResult;
+        }
+    }
+    // A name whose other labels start with a digit is still a name.
+    for ([_][]const u8{ "1password.com", "0x.example.com", "123.example.org", "a.b1" }) |host| {
+        try testing.expect(input.validHost(host));
+    }
+}
+
 test "names, variables, labels and urls" {
     try testing.expect(input.validComputerName("main"));
     try testing.expect(!input.validComputerName("Main"));

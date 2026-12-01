@@ -335,7 +335,9 @@ pub fn validUrl(url: []const u8) bool {
 
 /// A host a computer may reach: a lowercase DNS name or a public IPv4 address. Loopback,
 /// private, link-local and other local names and addresses are refused, and so is anything with
-/// a port, a wildcard or a trailing dot.
+/// a port, a wildcard or a trailing dot. An address is four decimal parts: a name's last label
+/// starts with a letter, as every top-level domain does, so no form `inet_aton` reads as an
+/// address (hex `0x7f.0x1`, octal `0177.1`, or fewer parts) passes as a name.
 pub fn validHost(host: []const u8) bool {
     if (host.len == 0 or host.len > api.Host.capacity) return false;
     if (std.mem.eql(u8, host, "localhost")) return false;
@@ -355,12 +357,11 @@ pub fn validHost(host: []const u8) bool {
         if (!numeric) all_numeric = false;
     }
     if (all_numeric) return publicIpv4(host);
-    // A name whose last label is a number reads as an address: refuse it.
-    const last = host[(std.mem.lastIndexOfScalar(u8, host, '.') orelse 0)..];
-    for (last) |c| {
-        if (std.ascii.isLower(c)) return true;
-    }
-    return false;
+    // A last label that starts with a digit reads as a number to `inet_aton` and the resolvers
+    // built on it, in decimal, octal or hex: the name would be an address no check above saw.
+    // Every label has a first byte: an empty one is refused above.
+    const last_start = if (std.mem.lastIndexOfScalar(u8, host, '.')) |dot| dot + 1 else 0;
+    return std.ascii.isLower(host[last_start]);
 }
 
 fn publicIpv4(host: []const u8) bool {

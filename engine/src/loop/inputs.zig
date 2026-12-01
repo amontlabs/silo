@@ -243,21 +243,26 @@ fn holdsText(comptime T: type) bool {
 pub const Taken = enum { keep, redacted, drop };
 
 /// Replaces a secret's value in a URL a program inside asked to open by the secret's placeholder,
-/// before it enters the state, the log or an event: the URL is text the program chose. Without
-/// memory to take the value out, the observation is dropped, so the URL never enters as it is.
+/// before it enters the state, the log or an event: the URL is text the program chose. The
+/// observation is dropped when there is no memory to take the value out, or when the URL with its
+/// placeholders is longer than `api.Url.capacity`; a dropped observation's URL is wiped, so the
+/// value is left in no byte of it.
 pub fn redactObservation(gpa: std.mem.Allocator, vault: *const Vault, raw: *input.Raw) Taken {
     switch (raw.*) {
         .observation => |*o| switch (o.*) {
             .link_requested => |*l| if (l.url.checkedSlice()) |text| if (vault.appearsIn(text)) {
                 const redacted = vault.redact(gpa, text) catch |err| switch (err) {
-                    error.OutOfMemory => return .drop,
+                    error.OutOfMemory => return wipeAndDrop(&l.url),
                 };
                 defer {
                     std.crypto.secureZero(u8, redacted);
                     gpa.free(redacted);
                 }
-                l.url = api.Url.init(redacted[0..@min(redacted.len, api.Url.capacity)]) catch |err| switch (err) {
-                    error.TooLong => return .drop,
+                // A placeholder is longer than some values: a URL that no longer fits a link is
+                // dropped whole, never cut, which would end it inside a placeholder and send the
+                // browser where the program never asked.
+                l.url = api.Url.init(redacted) catch |err| switch (err) {
+                    error.TooLong => return wipeAndDrop(&l.url),
                 };
                 return .redacted;
             },
@@ -266,6 +271,13 @@ pub fn redactObservation(gpa: std.mem.Allocator, vault: *const Vault, raw: *inpu
         .frame, .driver, .clock => {},
     }
     return .keep;
+}
+
+/// Zeroes every byte of a URL that held a secret's value, and drops the observation it came in.
+fn wipeAndDrop(url: *api.Url) Taken {
+    std.crypto.secureZero(u8, &url.bytes);
+    url.len = 0;
+    return .drop;
 }
 
 pub const RecordError = error{ WriteFailed, OutOfMemory };
@@ -336,4 +348,98 @@ pub fn keepRepeatedValue(state: *const core.State, vault: *Vault, reply: api.Rep
 /// input is durable and before its effects leave.
 pub fn noteEffects(recording: *recording_mod.Recording, outputs: *const core.Outputs) RecordError!void {
     for (outputs.effects.constSlice()) |*row| try recording.noteEffect(row);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------------------------
+
+const testing = std.testing;
+
+/// An observation that a program inside computer 1 asked to open `url`.
+fn linkRequested(url: []const u8) !input.Raw {
+    return .{ .observation = .{ .link_requested = .{ .computer = @fromBackingInt(1), .url = try api.Url.init(url), .callback_port = null } } };
+}
+
+test "AUDIT-L: a URL that grows past its bound once a value is taken out is dropped, never cut" {
+    var vault = try Vault.init(testing.allocator);
+    defer vault.deinit();
+    try vault.put(@fromBackingInt(1), "hunter2");
+    // Each `hunter2` becomes `silo-secret-1`, six bytes longer: the URL fits as it came, and
+    // would not once its values are taken out.
+    var url: [api.Url.capacity]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&url);
+    try w.writeAll("https://x.example/?");
+    while (w.end + "hunter2&".len <= url.len) try w.writeAll("hunter2&");
+    var raw = try linkRequested(w.buffered());
+    const taken = redactObservation(testing.allocator, &vault, &raw);
+    if (taken != .drop) {
+        const kept = raw.observation.link_requested.url.slice();
+        std.debug.print("{t}: a URL of {d} bytes, ending {s}\n", .{ taken, kept.len, kept[kept.len - 16 ..] });
+        return error.TestUnexpectedResult;
+    }
+    try expectWiped(&raw);
+
+    // One that still fits is kept, with its value taken out whole.
+    var short = try linkRequested("https://x.example/?code=hunter2");
+    try testing.expectEqual(Taken.redacted, redactObservation(testing.allocator, &vault, &short));
+    try testing.expectEqualStrings("https://x.example/?code=silo-secret-1", short.observation.link_requested.url.slice());
+}
+
+/// A URL of `len` bytes, `https://x.example/?` then `a`s, ending in `hunter2`.
+fn paddedToSecret(buf: *[api.Url.capacity]u8, len: usize) []const u8 {
+    const head = "https://x.example/?";
+    const tail = "hunter2";
+    @memcpy(buf[0..head.len], head);
+    @memset(buf[head.len .. len - tail.len], 'a');
+    @memcpy(buf[len - tail.len .. len], tail);
+    return buf[0..len];
+}
+
+/// Fails unless no byte of the observation's URL is left: a dropped URL held a secret's value.
+fn expectWiped(raw: *const input.Raw) !void {
+    const url = &raw.observation.link_requested.url;
+    try testing.expectEqual(0, url.len);
+    try testing.expect(std.mem.allEqual(u8, &url.bytes, 0));
+}
+
+test "AUDIT-L: a URL redacted to exactly its bound is kept, one byte past it is dropped and wiped" {
+    var vault = try Vault.init(testing.allocator);
+    defer vault.deinit();
+    try vault.put(@fromBackingInt(1), "hunter2");
+    const grows = "silo-secret-1".len - "hunter2".len;
+    var buf: [api.Url.capacity]u8 = undefined;
+
+    var fits = try linkRequested(paddedToSecret(&buf, api.Url.capacity - grows));
+    try testing.expectEqual(Taken.redacted, redactObservation(testing.allocator, &vault, &fits));
+    const kept = fits.observation.link_requested.url.slice();
+    try testing.expectEqual(api.Url.capacity, kept.len);
+    try testing.expect(std.mem.endsWith(u8, kept, "a" ++ "silo-secret-1"));
+
+    var past = try linkRequested(paddedToSecret(&buf, api.Url.capacity - grows + 1));
+    try testing.expectEqual(Taken.drop, redactObservation(testing.allocator, &vault, &past));
+    try expectWiped(&past);
+}
+
+test "AUDIT-L: a URL dropped for want of memory is wiped" {
+    var vault = try Vault.init(testing.allocator);
+    defer vault.deinit();
+    try vault.put(@fromBackingInt(1), "hunter2");
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+    var raw = try linkRequested("https://x.example/?code=hunter2");
+    try testing.expectEqual(Taken.drop, redactObservation(failing.allocator(), &vault, &raw));
+    try expectWiped(&raw);
+}
+
+test "AUDIT-L: every secret in one URL is taken out, each by its own placeholder" {
+    var vault = try Vault.init(testing.allocator);
+    defer vault.deinit();
+    try vault.put(@fromBackingInt(1), "hunter2");
+    try vault.put(@fromBackingInt(2), "s3cr3t");
+    var raw = try linkRequested("https://x.example/?a=hunter2&b=s3cr3t&c=hunter2");
+    try testing.expectEqual(Taken.redacted, redactObservation(testing.allocator, &vault, &raw));
+    try testing.expectEqualStrings(
+        "https://x.example/?a=silo-secret-1&b=silo-secret-2&c=silo-secret-1",
+        raw.observation.link_requested.url.slice(),
+    );
 }
