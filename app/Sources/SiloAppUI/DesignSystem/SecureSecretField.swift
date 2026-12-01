@@ -147,6 +147,7 @@ final class SecretTextField: NSSecureTextField {
         if accepted {
             hardenEditor()
             onFocusChange?(true)
+            AppKitTracerBridge.shared.noteSecretFieldFocus(true)
         }
         return accepted
     }
@@ -187,6 +188,7 @@ private struct SecretFieldRepresentable: NSViewRepresentable {
     let palette: Palette
     let compact: Bool
     let focusOnAppear: Bool
+    let accessibilityIdentifier: String?
     let onFocusChange: @MainActor (Bool) -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -228,6 +230,7 @@ private struct SecretFieldRepresentable: NSViewRepresentable {
         field.delegate = nil
         field.onFocusChange = nil
         coordinator.handle.detach(field)
+        AppKitTracerBridge.shared.noteSecretFieldFocus(false)
     }
 
     private func style(_ field: SecretTextField, context: Context) {
@@ -244,6 +247,7 @@ private struct SecretFieldRepresentable: NSViewRepresentable {
         )
         field.isEnabled = context.environment.isEnabled
         field.setAccessibilityLabel(placeholder)
+        field.setAccessibilityIdentifier(accessibilityIdentifier)
         field.onFocusChange = onFocusChange
     }
 
@@ -257,6 +261,7 @@ private struct SecretFieldRepresentable: NSViewRepresentable {
 
         func controlTextDidBeginEditing(_ notification: Notification) {
             (notification.object as? SecretTextField)?.hardenEditor()
+            AppKitTracerBridge.shared.noteSecretFieldFocus(true)
         }
 
         func controlTextDidChange(_ notification: Notification) {
@@ -265,6 +270,7 @@ private struct SecretFieldRepresentable: NSViewRepresentable {
 
         func controlTextDidEndEditing(_ notification: Notification) {
             (notification.object as? SecretTextField)?.onFocusChange?(false)
+            AppKitTracerBridge.shared.noteSecretFieldFocus(false)
         }
 
         func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
@@ -285,6 +291,8 @@ struct SecureSecretField: View {
     let placeholder: String
     var compact: Bool = false
     var focusOnAppear: Bool = false
+    /// Set on the AppKit field itself, which is the element tools and VoiceOver reach.
+    var accessibilityIdentifier: String?
 
     @State private var focused = false
     @Environment(\.isEnabled) private var isEnabled
@@ -298,6 +306,7 @@ struct SecureSecretField: View {
                 palette: palette,
                 compact: compact,
                 focusOnAppear: focusOnAppear,
+                accessibilityIdentifier: accessibilityIdentifier,
                 onFocusChange: { focused = $0 }
             )
             .frame(maxWidth: .infinity)

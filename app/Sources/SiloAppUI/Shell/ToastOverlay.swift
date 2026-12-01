@@ -28,6 +28,9 @@ struct ToastOverlay: View {
         }
         .padding(16)
         .siloAnimation(Motion.select, value: items.map(\.id))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(SiloAccessibilityID.toastOverlay)
+        .accessibilityLabel("Notices")
     }
 }
 

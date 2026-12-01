@@ -23,17 +23,23 @@ final class ShellState {
     var switcherAnchor: CGRect = .zero
 
     func open(_ panel: ShellPanel) {
+        let before = (self.panel, showsSwitcher)
         showsSwitcher = false
         self.panel = panel
+        AppKitTracerBridge.shared.noteShellChanged("shell.open", before: before, shell: self)
     }
 
     func toggle(_ panel: ShellPanel) {
+        let before = (self.panel, showsSwitcher)
         showsSwitcher = false
         self.panel = self.panel == panel ? nil : panel
+        AppKitTracerBridge.shared.noteShellChanged("shell.toggle", before: before, shell: self)
     }
 
     func close() {
+        let before = (panel, showsSwitcher)
         panel = nil
+        AppKitTracerBridge.shared.noteShellChanged("shell.close", before: before, shell: self)
     }
 }
 
@@ -249,6 +255,7 @@ struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
     /// the receipt the open computer is scoped to.
     private func handleEscape() {
         let shell = shell
+        let before = shell.panel?.traceName ?? (shell.showsSwitcher ? "switcher" : "none")
         if shell.panel != nil {
             shell.close()
         } else if shell.showsSwitcher {
@@ -256,6 +263,9 @@ struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
         } else if let id = store.activeComputerId, !store.scope(of: id).isLive {
             store.returnToLive(computer: id)
         }
+        AppKitTracerBridge.shared.noteEscape("panel.escape", fields: [
+            "before": before, "after": shell.panel?.traceName ?? (shell.showsSwitcher ? "switcher" : "none"),
+        ])
     }
 }
 
@@ -283,6 +293,7 @@ private struct TopBar: View {
                 .padding(.leading, isFullScreen ? 14 : 4)
                 .padding(.trailing, 10)
             OverviewPill(store: store, shell: shell)
+                .tracedTopBarFrame(SiloAccessibilityID.topBarOverview)
             Hairline(color: palette.lineStrong, vertical: true)
                 .frame(height: 16)
                 .padding(.horizontal, 10)
@@ -299,6 +310,10 @@ private struct TopBar: View {
         .background(WindowDragHandle())
         .background(palette.plane)
         .siloAnimation(Motion.select, value: isFullScreen)
+        // One element that contains the bar's controls, so its identifier is not passed down.
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(SiloAccessibilityID.topBar)
+        .accessibilityLabel("Top bar")
     }
 
     private var trailingControls: some View {
@@ -306,12 +321,17 @@ private struct TopBar: View {
             IconButton(symbol: "plus", title: "New computer (⌘N)", isOn: shell.panel == .newComputer) {
                 shell.toggle(.newComputer)
             }
+            .accessibilityIdentifier(SiloAccessibilityID.topBarNewComputer)
+            .tracedTopBarFrame(SiloAccessibilityID.topBarNewComputer)
             SecretsButton(store: store, shell: shell)
+                .tracedTopBarFrame(SiloAccessibilityID.topBarSecrets)
             JumpToButton(isOn: shell.panel == .jumpTo) {
                 shell.toggle(.jumpTo)
             }
+            .tracedTopBarFrame(SiloAccessibilityID.topBarJumpTo)
             .padding(.leading, 4)
             ConnectionButton(store: store)
+                .tracedTopBarFrame(SiloAccessibilityID.topBarConnection)
         }
     }
 }
@@ -343,6 +363,7 @@ private struct OverviewPill: View {
         .help("Overview (⌘1)")
         .accessibilityLabel("Overview")
         .accessibilityValue(waiting == 1 ? "1 link waits for you" : waiting > 1 ? "\(waiting) links wait for you" : "")
+        .accessibilityIdentifier(SiloAccessibilityID.topBarOverview)
     }
 }
 
@@ -374,6 +395,7 @@ private struct SecretsButton: View {
         .help("Secrets (⌘5)")
         .accessibilityLabel("Secrets")
         .accessibilityValue(count > 0 ? "\(count)" : "")
+        .accessibilityIdentifier(SiloAccessibilityID.topBarSecrets)
     }
 }
 
@@ -400,6 +422,7 @@ private struct JumpToButton: View {
         .focusEffectDisabled()
         .help("Jump to (⌘K)")
         .accessibilityLabel("Jump to")
+        .accessibilityIdentifier(SiloAccessibilityID.topBarJumpTo)
     }
 }
 
@@ -459,6 +482,7 @@ private struct ConnectionButton: View {
         .focusEffectDisabled()
         .help(store.connectionMark.title)
         .accessibilityLabel("Engine \(store.connectionMark.title.lowercased())")
+        .accessibilityIdentifier(SiloAccessibilityID.topBarConnection)
         .popover(isPresented: $showsDetails, arrowEdge: .bottom) {
             ConnectionDetails(store: store)
         }

@@ -47,7 +47,10 @@ struct JumpToPalette: View {
         let items = matches
         let picked = Self.picked(in: items, id: pickedId)
 
-        FloatingPanelLayer(width: Self.width, onDismiss: close) {
+        FloatingPanelLayer(
+            width: Self.width, onDismiss: close, accessibilityIdentifier: SiloAccessibilityID.panelJumpTo,
+            accessibilityTitle: "Jump to"
+        ) {
             VStack(spacing: 0) {
                 field(items, picked: picked)
                 Hairline()
@@ -57,9 +60,11 @@ struct JumpToPalette: View {
         .onAppear {
             fieldFocused = true
             loadCheckpoints()
+            AppKitTracerBridge.shared.notePanelMounted(.jumpTo, mounted: true)
         }
+        .onDisappear { AppKitTracerBridge.shared.notePanelMounted(.jumpTo, mounted: false) }
         .onChange(of: query) { _, _ in pickedId = nil }
-        .onExitCommand { close() }
+        .onExitCommand { escape() }
     }
 
     /// The picked row's id: the one asked for while it is listed, else the first row's.
@@ -99,10 +104,11 @@ struct JumpToPalette: View {
                         return .handled
                     }
                     .onKeyPress(.escape) {
-                        close()
+                        escape()
                         return .handled
                     }
                     .accessibilityLabel("Jump to a computer, checkpoint or action")
+                    .accessibilityIdentifier(SiloAccessibilityID.panelJumpToField)
             }
             .font(.silo(.title))
             Keycap(text: "esc")
@@ -303,6 +309,11 @@ struct JumpToPalette: View {
 
     private func close() {
         shell.close()
+    }
+
+    private func escape() {
+        AppKitTracerBridge.shared.noteEscape("panel.escape.jumpTo", fields: ["step": "close"])
+        close()
     }
 
     private func pointerMoved(to point: CGPoint, over id: String) {

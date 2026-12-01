@@ -55,13 +55,20 @@ struct SecretsPanel: View {
     }
 
     var body: some View {
-        FloatingPanelLayer(width: Self.width, onDismiss: close) {
+        FloatingPanelLayer(
+            width: Self.width, onDismiss: close, accessibilityIdentifier: SiloAccessibilityID.panelSecrets,
+            accessibilityTitle: "Secrets"
+        ) {
             VStack(alignment: .leading, spacing: 0) {
-                PanelHeader(title: "Secrets", closesOnEscape: confirmingDelete == nil && !adding, onClose: close) {
+                PanelHeader(
+                    title: "Secrets", closesOnEscape: confirmingDelete == nil && !adding,
+                    closeAccessibilityIdentifier: SiloAccessibilityID.panelSecretsClose, onClose: close
+                ) {
                     IconButton(symbol: "plus", title: "Add secret", isOn: adding) {
                         if adding { cancelAdd() } else { startAdd() }
                     }
                     .disabled(store.projection == nil)
+                    .accessibilityIdentifier(SiloAccessibilityID.panelSecretsAdd)
                 }
                 Hairline()
                 if adding {
@@ -82,10 +89,15 @@ struct SecretsPanel: View {
         .onAppear {
             panelFocused = true
             secretHandle.onSubmit = { addSecret() }
+            AppKitTracerBridge.shared.notePanelMounted(.secrets, mounted: true)
         }
         .onDisappear {
             secretHandle.onSubmit = nil
             secretHandle.clear()
+            AppKitTracerBridge.shared.notePanelMounted(.secrets, mounted: false)
+        }
+        .onChange(of: panelFocused) { _, focused in
+            AppTracer.shared.record(category: .focus, name: "focus.secretsPanel", fields: ["focused": String(focused)])
         }
         .onChange(of: store.projection?.secrets) { _, _ in
             finishAddIfShown()
@@ -158,10 +170,14 @@ struct SecretsPanel: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .top, spacing: 12) {
                 field("Name") {
-                    SiloTextField(placeholder: "github", text: $newName, monospaced: true, focusOnAppear: true)
+                    SiloTextField(
+                        placeholder: "github", text: $newName, monospaced: true, focusOnAppear: true,
+                        accessibilityIdentifier: SiloAccessibilityID.panelSecretsNameField)
                 }
                 field("Value") {
-                    SecureSecretField(handle: secretHandle, placeholder: "Paste or type the value")
+                    SecureSecretField(
+                        handle: secretHandle, placeholder: "Paste or type the value",
+                        accessibilityIdentifier: SiloAccessibilityID.panelSecretsValueField)
                 }
             }
             .disabled(addBusy)
@@ -169,7 +185,7 @@ struct SecretsPanel: View {
                 VStack(alignment: .leading, spacing: 6) {
                     SiloTextField(
                         placeholder: "api.github.com", text: $hostDraft, monospaced: true,
-                        onSubmit: commitHostDraft)
+                        accessibilityIdentifier: SiloAccessibilityID.panelSecretsHostsField, onSubmit: commitHostDraft)
                     .onChange(of: hostDraft) { _, draft in
                         if draft.contains(where: { $0 == "," || $0 == "\n" || $0 == " " }) { commitHostDraft() }
                     }
@@ -201,10 +217,12 @@ struct SecretsPanel: View {
                 Spacer(minLength: 0)
                 ActionButton(title: "Cancel", size: .compact) { cancelAdd() }
                     .keyboardShortcut(confirmingDelete == nil ? .cancelAction : nil)
+                    .accessibilityIdentifier(SiloAccessibilityID.panelSecretsCancelAdd)
                 ActionButton(title: "Add secret", role: .primary, size: .compact, isBusy: addBusy) {
                     addSecret()
                 }
                 .disabled(!canAdd && !addBusy)
+                .accessibilityIdentifier(SiloAccessibilityID.panelSecretsSubmitAdd)
             }
         }
         .padding(16)
@@ -224,17 +242,23 @@ struct SecretsPanel: View {
     /// Escape closes what is on top: a delete waiting for its confirmation, then the add form,
     /// then the panel.
     private func handleEscape() {
+        let step: String
         if confirmingDelete != nil {
+            step = "cancelDelete"
             confirmingDelete = nil
         } else if adding {
+            step = "cancelAdd"
             cancelAdd()
         } else {
+            step = "close"
             close()
         }
+        AppKitTracerBridge.shared.noteEscape("panel.escape.secrets", fields: ["step": step])
     }
 
     private func startAdd() {
         adding = true
+        AppTracer.shared.record(category: .panel, name: "panel.secrets.startAdd")
     }
 
     /// Empties the form. A secret already sent stays pending in the store; the form no longer
@@ -248,6 +272,7 @@ struct SecretsPanel: View {
         awaiting = nil
         addActionId = nil
         panelFocused = true
+        AppTracer.shared.record(category: .panel, name: "panel.secrets.cancelAdd")
     }
 
     private func close() {

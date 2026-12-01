@@ -48,20 +48,27 @@ struct NewComputerPanel: View {
     }
 
     var body: some View {
-        FloatingPanelLayer(width: Self.width, onDismiss: onClose) {
+        FloatingPanelLayer(
+            width: Self.width, onDismiss: onClose, accessibilityIdentifier: SiloAccessibilityID.panelNewComputer,
+            accessibilityTitle: "New computer"
+        ) {
             VStack(alignment: .leading, spacing: 0) {
-                PanelHeader(title: "New computer", onClose: onClose)
+                PanelHeader(
+                    title: "New computer", closeAccessibilityIdentifier: SiloAccessibilityID.panelNewComputerClose,
+                    onClose: onClose)
                 Hairline()
                 form
                 Hairline()
                 footer
             }
             .onKeyPress(.escape) {
-                onClose()
+                escape()
                 return .handled
             }
         }
-        .onExitCommand { onClose() }
+        .onExitCommand { escape() }
+        .onAppear { AppKitTracerBridge.shared.notePanelMounted(.newComputer, mounted: true) }
+        .onDisappear { AppKitTracerBridge.shared.notePanelMounted(.newComputer, mounted: false) }
         .onChange(of: store.projection?.computers.map(\.id)) { _, _ in
             openIfSetUp()
         }
@@ -80,7 +87,7 @@ struct NewComputerPanel: View {
                 SectionHeader("Name")
                 SiloTextField(
                     placeholder: "api-worker", text: $name, monospaced: true, focusOnAppear: true,
-                    onSubmit: create)
+                    accessibilityIdentifier: SiloAccessibilityID.panelNewComputerNameField, onSubmit: create)
                 .disabled(busy)
             }
             VStack(alignment: .leading, spacing: 6) {
@@ -119,7 +126,9 @@ struct NewComputerPanel: View {
             }
             Spacer(minLength: 0)
             ActionButton(title: "Cancel") { onClose() }
+                .accessibilityIdentifier(SiloAccessibilityID.panelNewComputerCancel)
             ActionButton(title: "Create computer", role: .primary, isBusy: busy) { create() }
+                .accessibilityIdentifier(SiloAccessibilityID.panelNewComputerCreate)
                 .disabled(!busy && (trimmedName.isEmpty || !store.connectionState.isLive))
         }
         .padding(.horizontal, 16)
@@ -130,6 +139,11 @@ struct NewComputerPanel: View {
     private var statusText: String {
         let unknown = store.pendingActions.first { $0.id == actionId }?.isUnknown ?? false
         return unknown ? "Outcome unknown until the engine's state shows it." : "Setting up…"
+    }
+
+    private func escape() {
+        AppKitTracerBridge.shared.noteEscape("panel.escape.newComputer", fields: ["step": "close"])
+        onClose()
     }
 
     private func create() {

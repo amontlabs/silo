@@ -106,6 +106,7 @@ struct PeerTabStrip: View {
         .accessibilityLabel(computer.name)
         .accessibilityValue(computer.state.title)
         .accessibilityAddTraits(id == active ? .isSelected : [])
+        .accessibilityIdentifier(SiloAccessibilityID.topBarTab(id))
     }
 
     /// The offset that keeps the dragged tab under the pointer, held within the strip.
@@ -162,6 +163,7 @@ struct PeerTabStrip: View {
         .help("All computers")
         .accessibilityLabel("All computers")
         .accessibilityValue("\(count) more")
+        .accessibilityIdentifier(SiloAccessibilityID.topBarOthers)
     }
 
     private func switcherPill(_ front: ComputerRow, active: UInt64?) -> some View {
@@ -183,6 +185,7 @@ struct PeerTabStrip: View {
         .help("Switch computer")
         .accessibilityLabel("Switch computer")
         .accessibilityValue(front.name)
+        .accessibilityIdentifier(SiloAccessibilityID.topBarSwitcher)
     }
 }
 
@@ -267,6 +270,9 @@ struct PeerSwitcherLayer: View {
                 list(peers)
                     .frame(width: Self.width)
                     .siloFloatingPanel()
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier(SiloAccessibilityID.switcherList)
+                    .accessibilityLabel("Computers")
                     .offset(x: x, y: anchor.maxY + 6)
             }
         }
@@ -292,12 +298,15 @@ struct PeerSwitcherLayer: View {
         }
         .onKeyPress(.escape) {
             shell.showsSwitcher = false
+            AppKitTracerBridge.shared.noteEscape("panel.escape.switcher", fields: ["step": "close"])
             return .handled
         }
         .onAppear {
             cursor = peers.firstIndex { $0.id == store.activeComputerId }
             focused = true
+            AppKitTracerBridge.shared.noteSwitcherMounted(true)
         }
+        .onDisappear { AppKitTracerBridge.shared.noteSwitcherMounted(false) }
     }
 
     private func list(_ peers: [ComputerRow]) -> some View {

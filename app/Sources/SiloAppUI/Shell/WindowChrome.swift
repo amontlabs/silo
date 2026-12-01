@@ -48,6 +48,7 @@ struct WindowChrome: NSViewRepresentable {
             super.viewWillMove(toWindow: newWindow)
             if let window {
                 NotificationCenter.default.removeObserver(self, name: nil, object: window)
+                if window !== newWindow { AppKitTracerBridge.shared.detach(window: window) }
             }
         }
 
@@ -55,6 +56,7 @@ struct WindowChrome: NSViewRepresentable {
             super.viewDidMoveToWindow()
             guard let window else { return }
             SiloMainWindow.current = window
+            AppKitTracerBridge.shared.attach(window: window)
             inFullScreen = window.styleMask.contains(.fullScreen)
             applyChrome()
 
