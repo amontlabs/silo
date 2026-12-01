@@ -571,6 +571,30 @@ public final class SiloStore {
         }
     }
 
+    /// Whether the store keeps what is read of computer `c`: only while it is present, as
+    /// `pruneComputers` keeps it. A read asked or answered once `c` is dropped writes nothing,
+    /// so it does not bring back what the drop removed.
+    private func keepsReads(of c: UInt64) -> Bool {
+        projection?.computer(c) != nil
+    }
+
+    /// Whether the store keeps the record of computer `c`: while it is present, or a present
+    /// computer was forked from it, as `pruneComputers` keeps records.
+    private func keepsRecord(of c: UInt64) -> Bool {
+        if keepsReads(of: c) { return true }
+        guard let p = projection else { return false }
+        return ancestorsOfPresent(Set(p.computers.map(\.id))).contains(c)
+    }
+
+    /// Changes what is read of computer `c` in `states`, while the store keeps it.
+    private func updateRead<V>(
+        _ states: ReferenceWritableKeyPath<SiloStore, [UInt64: LoadState<V>]>, _ c: UInt64,
+        _ change: (inout LoadState<V>) -> Void
+    ) {
+        guard keepsReads(of: c) else { return }
+        change(&self[keyPath: states][c, default: .idle])
+    }
+
     @discardableResult
     public func loadEngineStatus() async -> Bool {
         await tracked {
@@ -584,8 +608,8 @@ public final class SiloStore {
     public func loadCheckpoints(computer c: UInt64) async -> Bool {
         await tracked {
             await self.auxRead({ client throws(SiloError) in try client.checkpointsList(computer: c) },
-                               begin: { self.checkpointsByComputer[c, default: .idle].begin() },
-                               commit: { self.checkpointsByComputer[c, default: .idle].finish($0) },
+                               begin: { self.updateRead(\.checkpointsByComputer, c) { $0.begin() } },
+                               commit: { r in self.updateRead(\.checkpointsByComputer, c) { $0.finish(r) } },
                                abandon: { self.checkpointsByComputer[c]?.abandon() })
         }
     }
@@ -610,8 +634,11 @@ public final class SiloStore {
         return recordsByComputer[computer]
     }
 
+    /// Changes the state of the record of `computer`, or of the engine's own when nil, while the
+    /// store keeps it. History's items are kept either way: History stays for gone computers.
     private func updateRecordState(_ computer: UInt64?, _ body: (inout LoadState<RecordLog>) -> Void) {
         guard let computer else { return body(&engineRecord) }
+        guard keepsRecord(of: computer) else { return }
         body(&recordsByComputer[computer, default: .idle])
     }
 
@@ -667,8 +694,8 @@ public final class SiloStore {
     public func loadRecordHead(computer c: UInt64) async -> Bool {
         await tracked {
             await self.auxRead({ client throws(SiloError) in try client.recordHead(computer: c) },
-                               begin: { self.recordHeadByComputer[c, default: .idle].begin() },
-                               commit: { self.recordHeadByComputer[c, default: .idle].finish($0) },
+                               begin: { self.updateRead(\.recordHeadByComputer, c) { $0.begin() } },
+                               commit: { r in self.updateRead(\.recordHeadByComputer, c) { $0.finish(r) } },
                                abandon: { self.recordHeadByComputer[c]?.abandon() })
         }
     }
@@ -677,8 +704,8 @@ public final class SiloStore {
     public func verifyRecord(computer c: UInt64) async -> Bool {
         await tracked {
             await self.auxRead({ client throws(SiloError) in try client.recordVerify(computer: c) },
-                               begin: { self.recordVerifyByComputer[c, default: .idle].begin() },
-                               commit: { self.recordVerifyByComputer[c, default: .idle].finish($0) },
+                               begin: { self.updateRead(\.recordVerifyByComputer, c) { $0.begin() } },
+                               commit: { r in self.updateRead(\.recordVerifyByComputer, c) { $0.finish(r) } },
                                abandon: { self.recordVerifyByComputer[c]?.abandon() })
         }
     }
@@ -687,8 +714,8 @@ public final class SiloStore {
     public func loadHosts(computer c: UInt64) async -> Bool {
         await tracked {
             await self.auxRead({ client throws(SiloError) in try client.networkListHosts(computer: c) },
-                               begin: { self.hostsByComputer[c, default: .idle].begin() },
-                               commit: { self.hostsByComputer[c, default: .idle].finish($0) },
+                               begin: { self.updateRead(\.hostsByComputer, c) { $0.begin() } },
+                               commit: { r in self.updateRead(\.hostsByComputer, c) { $0.finish(r) } },
                                abandon: { self.hostsByComputer[c]?.abandon() })
         }
     }
@@ -697,8 +724,8 @@ public final class SiloStore {
     public func loadSshInfo(computer c: UInt64) async -> Bool {
         await tracked {
             await self.auxRead({ client throws(SiloError) in try client.computersSshInfo(computer: c) },
-                               begin: { self.sshInfoByComputer[c, default: .idle].begin() },
-                               commit: { self.sshInfoByComputer[c, default: .idle].finish($0) },
+                               begin: { self.updateRead(\.sshInfoByComputer, c) { $0.begin() } },
+                               commit: { r in self.updateRead(\.sshInfoByComputer, c) { $0.finish(r) } },
                                abandon: { self.sshInfoByComputer[c]?.abandon() })
         }
     }
@@ -708,8 +735,8 @@ public final class SiloStore {
         await tracked {
             await self.auxRead(
                 { client throws(SiloError) in try client.receiptsList(computer: key.computer, sinceNs: key.sinceNs, untilNs: key.untilNs) },
-                begin: { self.receiptsByQuery[key, default: .idle].begin() },
-                commit: { self.receiptsByQuery[key, default: .idle].finish($0) },
+                begin: { if self.keepsReads(of: key.computer) { self.receiptsByQuery[key, default: .idle].begin() } },
+                commit: { r in if self.keepsReads(of: key.computer) { self.receiptsByQuery[key, default: .idle].finish(r) } },
                 abandon: { self.receiptsByQuery[key]?.abandon() })
         }
     }
@@ -724,9 +751,9 @@ public final class SiloStore {
                     case .between(let c, let from, let to): try client.receiptsGetBetween(computer: c, from: from, to: to)
                     }
                 },
-                begin: { self.receiptDetailCache.update(key, default: .idle) { $0.begin() } },
-                commit: { r in self.receiptDetailCache.update(key, default: .idle) { $0.finish(r) } },
-                abandon: { self.receiptDetailCache.update(key, default: .idle) { $0.abandon() } })
+                begin: { self.updateReceipt(key) { $0.begin() } },
+                commit: { r in self.updateReceipt(key) { $0.finish(r) } },
+                abandon: { self.updateReceipt(key) { $0.abandon() } })
         }
     }
 
@@ -735,10 +762,23 @@ public final class SiloStore {
         await tracked {
             await self.auxRead(
                 { client throws(SiloError) in try client.checkpointsDiff(computer: key.computer, from: key.from, to: key.to) },
-                begin: { self.diffCache.update(key, default: .idle) { $0.begin() } },
-                commit: { r in self.diffCache.update(key, default: .idle) { $0.finish(r) } },
-                abandon: { self.diffCache.update(key, default: .idle) { $0.abandon() } })
+                begin: { self.updateDiff(key) { $0.begin() } },
+                commit: { r in self.updateDiff(key) { $0.finish(r) } },
+                abandon: { self.updateDiff(key) { $0.abandon() } })
         }
+    }
+
+    /// Changes a receipt read: one between two checkpoints of a computer only while the store
+    /// keeps what is read of it.
+    private func updateReceipt(_ key: ReceiptKey, _ change: (inout LoadState<ReceiptDetail>) -> Void) {
+        if case .between(let c, _, _) = key, !keepsReads(of: c) { return }
+        receiptDetailCache.update(key, default: .idle, change)
+    }
+
+    /// Changes a diff read, while the store keeps what is read of its computer.
+    private func updateDiff(_ key: DiffKey,_ change: (inout LoadState<[DiffRow]>) -> Void) {
+        guard keepsReads(of: key.computer) else { return }
+        diffCache.update(key, default: .idle, change)
     }
 
     /// A receipt as the app shows it, once read.

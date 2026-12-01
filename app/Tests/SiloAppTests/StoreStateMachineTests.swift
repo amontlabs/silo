@@ -143,6 +143,7 @@ final class Harness {
     func stop() async {
         engine.locked {
             engine.holdReads = false
+            engine.holdRecordReads = false
             engine.holdActions = false
             engine.holdFollow = false
         }
@@ -1014,6 +1015,59 @@ final class Harness {
         await h.stop()
     }
 
+    /// A read of a computer answered after the computer is dropped keeps nothing of it: the
+    /// answer does not bring back what the drop removed, and a read asked after the drop holds
+    /// nothing either.
+    @Test func aReadAnsweredAfterItsComputerIsDroppedKeepsNothing() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await computer(h)
+        let cp = try await checkpoint(h, c)
+        let store = h.store
+        // The reads the checkpoint started have landed: none is left to answer once reads are held.
+        try await h.eventually("the reads after the checkpoint") {
+            let records = store.recordsByComputer[c], checkpoints = store.checkpointsByComputer[c]
+            return records?.isLoading == false && checkpoints?.isLoading == false
+                && records?.value?.lines.count == h.engine.locked { h.engine.recordLines(c).count }
+                && checkpoints?.value?.contains { $0.id == cp } == true
+        }
+        func holdsNothing() -> Bool {
+            store.recordsByComputer[c] == nil && store.checkpointsByComputer[c] == nil
+                && store.recordHeadByComputer[c] == nil
+        }
+        h.engine.locked {
+            h.engine.holdReads = true
+            h.engine.holdRecordReads = true
+        }
+        let reads = Task { @MainActor in
+            async let records = store.loadRecords(computer: c)
+            async let checkpoints = store.loadCheckpoints(computer: c)
+            async let head = store.loadRecordHead(computer: c)
+            _ = await (records, checkpoints, head)
+        }
+        try await h.eventually("reads held") {
+            h.engine.locked { h.engine.readsWaiting } >= 3 && store.recordsByComputer[c]?.isLoading == true
+                && store.checkpointsByComputer[c]?.isLoading == true && store.recordHeadByComputer[c]?.isLoading == true
+        }
+        h.engine.autoFinish = true
+        await h.store.perform(.drop(computer: c))
+        try await h.converge("dropped")
+        #expect(holdsNothing())
+        h.engine.locked {
+            h.engine.holdReads = false
+            h.engine.holdRecordReads = false
+        }
+        h.engine.releaseReads()
+        await reads.value
+        #expect(holdsNothing())
+
+        _ = await h.store.loadRecords(computer: c)
+        _ = await h.store.loadCheckpoints(computer: c)
+        _ = await h.store.loadRecordHead(computer: c)
+        #expect(holdsNothing())
+        await h.stop()
+    }
+
     /// History lists each engine event once, with only real calls as reverts, bound to the
     /// history they were offered in.
     @Test func historyComesFromRealEventsWithRealReverts() async throws {
@@ -1067,7 +1121,8 @@ final class Harness {
 
     /// A secret added before the app connected is in the engine's own record, which the app reads:
     /// History lists it and is whole. When that record cannot be read, History says it may lack
-    /// entries. One added while the app follows is explained either way.
+    /// entries. One added while the app follows is explained either way. History may lack
+    /// entries while that record is being read, so it is checked once no read is running.
     @Test func historyIsPartialWhenTheStateHoldsWhatNoEventExplains() async throws {
         func early(failing: Bool) async throws -> Harness {
             let h = Harness()
@@ -1080,8 +1135,11 @@ final class Harness {
             try await h.start()
             return h
         }
+        func engineRecordRead(_ h: Harness) -> Bool {
+            h.store.engineRecord.value != nil && !h.store.engineRecord.isLoading
+        }
         let read = try await early(failing: false)
-        try await read.eventually("the engine's own record") { read.store.engineRecord.value != nil }
+        try await read.eventually("the engine's own record") { engineRecordRead(read) }
         #expect(!read.store.historyIsPartial)
         #expect(read.store.historyEntries.contains { $0.title == "Added secret early" })
         await read.stop()
@@ -1093,9 +1151,17 @@ final class Harness {
 
         let followed = Harness()
         try await followed.start()
+        try await followed.eventually("the engine's own record") { engineRecordRead(followed) }
         #expect(!followed.store.historyIsPartial)
         await followed.store.perform(.addSecret(name: "late", allowedHosts: ["a.example"], value: SecretBytes(copying: [1])))
         try await followed.converge("secret added")
+        // The event followed explains it before the engine's own record is read again.
+        #expect(followed.store.historyEntries.contains { $0.title == "Added secret late" })
+        try await followed.eventually("the engine's own record read again") {
+            engineRecordRead(followed) && followed.store.engineRecord.value?.lines.count == followed.engine.locked {
+                followed.engine.recordLines(nil).count
+            }
+        }
         #expect(!followed.store.historyIsPartial)
         await followed.stop()
     }
