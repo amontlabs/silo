@@ -28,7 +28,7 @@ struct TrafficLensView: View {
                     if span.gapCount == 0 && !span.isCut && span.receiptLeftOut == nil {
                         centered(WorkspaceNotice(symbol: "bubble.left.and.bubble.right", text: emptyText))
                     } else {
-                        centered(WorkspaceNotice(symbol: "bubble.left.and.bubble.right", text: "The record held in memory has no model or tool calls for this span."))
+                        centered(WorkspaceNotice(symbol: "bubble.left.and.bubble.right", text: "The record held in memory has no traffic for this span."))
                     }
                 } else {
                     HStack(spacing: 0) {
@@ -54,7 +54,7 @@ struct TrafficLensView: View {
     }
 
     private var emptyText: String {
-        scope.isLive ? "No model or tool calls recorded for this span yet." : "No model or tool calls recorded for this span."
+        scope.isLive ? "No traffic recorded for this span yet." : "No traffic recorded for this span."
     }
 
     private func centered(_ view: some View) -> some View {

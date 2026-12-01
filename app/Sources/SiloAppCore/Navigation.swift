@@ -85,7 +85,7 @@ public enum ComputerLens: String, Hashable, Sendable, CaseIterable {
         case .record: "Record"
         case .diff: "Diff"
         case .network: "Network"
-        case .traffic: "Model & tools"
+        case .traffic: "Traffic"
         }
     }
 }
