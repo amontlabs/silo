@@ -191,13 +191,20 @@ struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
         .background(palette.canvas)
         .coordinateSpace(name: ShellSpace.name)
         .overlay(alignment: .topLeading) {
-            if shell.showsSwitcher {
-                PeerSwitcherLayer(store: store, shell: shell)
-                    .transition(.opacity)
+            // The layer that fades out stays in the tree for a moment. It takes no clicks from
+            // the moment the list closes, so the top bar answers at once.
+            Group {
+                if shell.showsSwitcher {
+                    PeerSwitcherLayer(store: store, shell: shell)
+                        .transition(.opacity)
+                }
             }
+            .allowsHitTesting(shell.showsSwitcher)
         }
         .overlay {
+            // The same for a panel: its backdrop must not catch a click while it fades out.
             panelLayer
+                .allowsHitTesting(shell.panel != nil)
         }
         .overlay(alignment: .bottomTrailing) {
             ToastOverlay(store: store)
