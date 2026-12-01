@@ -95,6 +95,7 @@ struct SecretsPanel: View {
         .onDisappear {
             secretHandle.onSubmit = nil
             secretHandle.clear()
+            ShellState.releaseOrphanedResponder()
             AppKitTracerBridge.shared.notePanelMounted(.secrets, mounted: false)
         }
         .onChange(of: panelFocused) { _, focused in

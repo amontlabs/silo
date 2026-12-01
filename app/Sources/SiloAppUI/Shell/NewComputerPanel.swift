@@ -75,7 +75,10 @@ struct NewComputerPanel: View {
         }
         .onExitCommand { escape() }
         .onAppear { AppKitTracerBridge.shared.notePanelMounted(.newComputer, mounted: true) }
-        .onDisappear { AppKitTracerBridge.shared.notePanelMounted(.newComputer, mounted: false) }
+        .onDisappear {
+            ShellState.releaseOrphanedResponder()
+            AppKitTracerBridge.shared.notePanelMounted(.newComputer, mounted: false)
+        }
         .onChange(of: store.projection?.computers.map(\.id)) { _, _ in
             openIfSetUp()
         }
@@ -160,6 +163,7 @@ struct NewComputerPanel: View {
             name: name, existing: Set(store.projection?.computers.map(\.id) ?? []),
             history: store.projection?.history)
         sending = true
+        ShellState.releaseDismissedPanelFocus()
         let mode = choice.mode
         Task {
             actionId = await store.perform(.setUpComputer(name: name, networkMode: mode))

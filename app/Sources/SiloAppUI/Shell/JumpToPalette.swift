@@ -62,7 +62,10 @@ struct JumpToPalette: View {
             loadCheckpoints()
             AppKitTracerBridge.shared.notePanelMounted(.jumpTo, mounted: true)
         }
-        .onDisappear { AppKitTracerBridge.shared.notePanelMounted(.jumpTo, mounted: false) }
+        .onDisappear {
+            ShellState.releaseOrphanedResponder()
+            AppKitTracerBridge.shared.notePanelMounted(.jumpTo, mounted: false)
+        }
         .onChange(of: query) { _, _ in pickedId = nil }
         .onExitCommand { escape() }
     }

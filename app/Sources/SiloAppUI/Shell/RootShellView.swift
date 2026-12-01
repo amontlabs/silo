@@ -26,6 +26,7 @@ final class ShellState {
         let before = (self.panel, showsSwitcher)
         showsSwitcher = false
         self.panel = panel
+        if before.0 != nil, before.0 != panel { Self.releaseDismissedPanelFocus() }
         AppKitTracerBridge.shared.noteShellChanged("shell.open", before: before, shell: self)
     }
 
@@ -33,13 +34,40 @@ final class ShellState {
         let before = (self.panel, showsSwitcher)
         showsSwitcher = false
         self.panel = self.panel == panel ? nil : panel
+        if before.0 != nil, self.panel != before.0 { Self.releaseDismissedPanelFocus() }
         AppKitTracerBridge.shared.noteShellChanged("shell.toggle", before: before, shell: self)
     }
 
     func close() {
         let before = (panel, showsSwitcher)
         panel = nil
+        if before.0 != nil { Self.releaseDismissedPanelFocus() }
         AppKitTracerBridge.shared.noteShellChanged("shell.close", before: before, shell: self)
+    }
+
+    /// Moves keyboard focus off a text field or hidden/detached responder when a modal panel closes
+    /// or changes, so AppKit never leaves `firstResponder` stranded on a dismissing field editor.
+    static func releaseDismissedPanelFocus(in window: NSWindow? = SiloMainWindow.current) {
+        guard let window, let responder = window.firstResponder as? NSView,
+              responder !== window.contentView,
+              responder is NSTextView || responder is NSTextField
+                  || responder.window !== window || responder.isHiddenOrHasHiddenAncestor
+        else { return }
+        if !window.makeFirstResponder(window.contentView) {
+            window.makeFirstResponder(nil)
+        }
+    }
+
+    /// Clears `firstResponder` only when it is already hidden or detached from `window`, safe to
+    /// call when an outgoing panel finishes fading out after another panel may already have opened.
+    static func releaseOrphanedResponder(in window: NSWindow? = SiloMainWindow.current) {
+        guard let window, let responder = window.firstResponder as? NSView,
+              responder !== window.contentView,
+              responder.window !== window || responder.isHiddenOrHasHiddenAncestor
+        else { return }
+        if !window.makeFirstResponder(window.contentView) {
+            window.makeFirstResponder(nil)
+        }
     }
 }
 
