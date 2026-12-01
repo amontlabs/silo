@@ -32,6 +32,7 @@ struct SecretsPanel: View {
     @FocusState private var panelFocused: Bool
 
     @Environment(\.palette) private var palette
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     private struct Awaiting: Equatable {
         let name: String
@@ -94,6 +95,7 @@ struct SecretsPanel: View {
         .onDisappear {
             secretHandle.onSubmit = nil
             secretHandle.clear()
+            ShellState.releaseOrphanedResponder()
             AppKitTracerBridge.shared.notePanelMounted(.secrets, mounted: false)
         }
         .onChange(of: panelFocused) { _, focused in
@@ -226,12 +228,19 @@ struct SecretsPanel: View {
             }
         }
         .padding(16)
-        .background(palette.plane)
+        // Over the panel's glass a light tint sets the form apart; an opaque plane would block it out.
+        .background(formOnGlass ? palette.hover : palette.plane)
+    }
+
+    private var formOnGlass: Bool {
+        SiloGlass.isEnabled(reduceTransparency: reduceTransparency, highContrast: palette.highContrast)
     }
 
     private func field<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            SectionHeader(title)
+            // `ink3` holds its contrast only on an opaque surface; over the panel's glass the
+            // headers take `ink2`.
+            SectionHeader(title, color: formOnGlass ? palette.ink2 : nil)
             content()
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -383,7 +392,7 @@ private struct SecretRowView: View {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text("Sent only to")
                     .font(.silo(.small))
-                    .foregroundStyle(palette.ink3)
+                    .foregroundStyle(palette.ink2)
                     .fixedSize()
                 FlowLayout(spacing: 4) {
                     ForEach(secret.hosts, id: \.self) { host in
@@ -435,7 +444,7 @@ private struct SecretRowView: View {
                 .truncationMode(.middle)
             Image(systemName: "arrow.right")
                 .font(.system(size: 9, weight: .medium))
-                .foregroundStyle(palette.ink3)
+                .foregroundStyle(palette.ink2)
                 .accessibilityHidden(true)
             Text(attachment.envVar)
                 .font(.siloMono(.small))
@@ -458,7 +467,7 @@ private struct SecretRowView: View {
         return HStack(alignment: .center, spacing: 8) {
             Text("Attach to")
                 .font(.silo(.small))
-                .foregroundStyle(palette.ink3)
+                .foregroundStyle(palette.ink2)
                 .fixedSize()
             // The computers wrap onto more lines rather than hide past the edge.
             FlowLayout(spacing: 4) {

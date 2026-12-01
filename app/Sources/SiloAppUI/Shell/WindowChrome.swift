@@ -21,16 +21,22 @@ enum SiloMainWindow {
     }
 }
 
-/// Sets up the window this view lands in and reports whether it is full screen.
+/// Sets up the window this view lands in and reports whether it is full screen and where its
+/// traffic lights end.
 ///
 /// An empty compact toolbar makes the title bar as tall as the top bar, so the traffic lights
 /// sit on the bar's center line. The window moves only by `WindowDragHandle`.
 struct WindowChrome: NSViewRepresentable {
     @Binding var isFullScreen: Bool
+    /// How much of the top bar's leading edge the traffic lights take, with a gap after them.
+    @Binding var leadingChromeInset: CGFloat
 
     func makeNSView(context: Context) -> ChromeView {
         let view = ChromeView()
         view.onFullScreenChange = { [binding = $isFullScreen] value in
+            if binding.wrappedValue != value { binding.wrappedValue = value }
+        }
+        view.onLeadingInsetChange = { [binding = $leadingChromeInset] value in
             if binding.wrappedValue != value { binding.wrappedValue = value }
         }
         return view
@@ -42,7 +48,12 @@ struct WindowChrome: NSViewRepresentable {
 
     final class ChromeView: NSView {
         var onFullScreenChange: ((Bool) -> Void)?
+        var onLeadingInsetChange: ((CGFloat) -> Void)?
         private var inFullScreen = false
+        private var reportedInset: CGFloat?
+
+        /// The gap between the zoom button and the first control of the top bar.
+        private static let gapAfterTrafficLights: CGFloat = 8
 
         override func viewWillMove(toWindow newWindow: NSWindow?) {
             super.viewWillMove(toWindow: newWindow)
@@ -73,6 +84,7 @@ struct WindowChrome: NSViewRepresentable {
             let fullScreen = inFullScreen
             Task { @MainActor [weak self] in
                 self?.onFullScreenChange?(fullScreen)
+                self?.reportLeadingInset()
             }
         }
 
@@ -99,6 +111,24 @@ struct WindowChrome: NSViewRepresentable {
             if window.toolbarStyle != .unifiedCompact {
                 window.toolbarStyle = .unifiedCompact
             }
+            // Measured after SwiftUI's update, where state must not change.
+            Task { @MainActor [weak self] in
+                self?.reportLeadingInset()
+            }
+        }
+
+        /// Reports where the traffic lights end, measured from the zoom button: their place
+        /// differs between versions of macOS, and the window's rounder corners on macOS 26 push
+        /// them further in. Nothing is reported while they are not laid out yet.
+        private func reportLeadingInset() {
+            guard let window, !inFullScreen,
+                  let zoom = window.standardWindowButton(.zoomButton) else { return }
+            let zoomMaxX = zoom.frame.maxX
+            guard zoomMaxX > 0 else { return }
+            let inset = ceil(zoomMaxX) + Self.gapAfterTrafficLights
+            guard inset != reportedInset else { return }
+            reportedInset = inset
+            onLeadingInsetChange?(inset)
         }
 
         /// Full screen has no traffic lights to center, and a toolbar would lay its own band
@@ -113,6 +143,9 @@ struct WindowChrome: NSViewRepresentable {
             inFullScreen = false
             window?.toolbar?.isVisible = true
             onFullScreenChange?(false)
+            // The toolbar came back, and the traffic lights with it.
+            reportedInset = nil
+            reportLeadingInset()
         }
     }
 }

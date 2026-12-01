@@ -391,6 +391,38 @@ private func sigusr1Disposition() -> Int {
         window.close()
     }
 
+    @Test func closingAPanelReleasesTextFieldFocusBeforeItFadesOut() {
+        let shell = ShellState()
+        let (bridge, tracer, _, window) = setUp(shell)
+        let previousWindow = SiloMainWindow.current
+        SiloMainWindow.current = window
+        defer { SiloMainWindow.current = previousWindow }
+
+        let field = NSTextField(frame: NSRect(x: 20, y: 20, width: 200, height: 22))
+        window.contentView?.addSubview(field)
+        shell.open(.newComputer)
+        #expect(window.makeFirstResponder(field))
+        #expect(window.firstResponder !== window.contentView)
+
+        shell.close()
+        field.removeFromSuperview()
+        bridge.checkInvariantsNow(window: window, trigger: "firstResponder")
+        #expect(window.firstResponder === window.contentView || window.firstResponder === window)
+        #expect(tracer.failures.isEmpty)
+
+        // An already-hidden responder is cleared on disappear without disturbing a visible field.
+        let visibleField = NSTextField(frame: NSRect(x: 20, y: 60, width: 200, height: 22))
+        window.contentView?.addSubview(visibleField)
+        #expect(window.makeFirstResponder(visibleField))
+        ShellState.releaseOrphanedResponder(in: window)
+        #expect(window.firstResponder !== window.contentView && window.firstResponder !== window)
+        visibleField.isHidden = true
+        ShellState.releaseOrphanedResponder(in: window)
+        #expect(window.firstResponder === window.contentView || window.firstResponder === window)
+        #expect(tracer.failures.isEmpty)
+        window.close()
+    }
+
     @Test func aBackdropTapWithNoPanelOpenIsCaughtAndOneWithAPanelOpenIsNot() {
         let shell = ShellState()
         let (bridge, tracer, _, window) = setUp(shell)

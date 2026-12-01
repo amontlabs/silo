@@ -28,7 +28,7 @@ struct TrafficLensView: View {
                     if span.gapCount == 0 && !span.isCut && span.receiptLeftOut == nil {
                         centered(WorkspaceNotice(symbol: "bubble.left.and.bubble.right", text: emptyText))
                     } else {
-                        centered(WorkspaceNotice(symbol: "bubble.left.and.bubble.right", text: "The record held in memory has no model or tool traffic for this span."))
+                        centered(WorkspaceNotice(symbol: "bubble.left.and.bubble.right", text: "The record held in memory has no model or tool calls for this span."))
                     }
                 } else {
                     HStack(spacing: 0) {
@@ -54,7 +54,7 @@ struct TrafficLensView: View {
     }
 
     private var emptyText: String {
-        scope.isLive ? "No model or tool traffic recorded for this span yet." : "No model or tool traffic recorded for this span."
+        scope.isLive ? "No model or tool calls recorded for this span yet." : "No model or tool calls recorded for this span."
     }
 
     private func centered(_ view: some View) -> some View {
@@ -151,6 +151,7 @@ private struct TrafficList: View {
                     }
                 }
             }
+            .workspaceHardScrollTop()
             .onAppear {
                 if let selection { proxy.scrollTo(selection, anchor: .bottom) }
             }
@@ -305,18 +306,13 @@ private struct TrafficInspector: View {
                 VStack(alignment: .leading, spacing: 12) {
                     WorkspaceFactGrid(rows: fieldRows)
                     SectionHeader("Line as recorded")
-                    VStack(alignment: .leading, spacing: 0) {
-                        ForEach(Array(WorkspaceRecordText.prettyLines(row.line).enumerated()), id: \.offset) { _, text in
-                            Text(CodeSyntax.render(text, language: .json, palette: palette))
-                                .font(.siloMono(.body))
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                    .textSelection(.enabled)
+                    WorkspaceRecordedJSON(line: row.line)
+                        .textSelection(.enabled)
                 }
                 .padding(WorkspaceMetrics.gutter)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .workspaceHardScrollTop()
         }
         .accessibilityElement(children: .contain)
         .onChange(of: row.id) { copied = false }

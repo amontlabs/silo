@@ -40,8 +40,15 @@ private struct ShellRowBody: View {
     @Environment(\.palette) private var palette
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous)
+        if #available(macOS 26, *) {
+            // Concentric with the panel it sits in, never rounder than a control.
+            styled(ConcentricRectangle(corners: .concentric(minimum: .fixed(Metrics.Radius.control)), isUniform: true))
+        } else {
+            styled(RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous))
+        }
+    }
 
+    private func styled<S: Shape>(_ shape: S) -> some View {
         configuration.label
             .foregroundStyle(palette.ink)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -99,7 +106,8 @@ struct FloatingPanelLayer<Panel: View>: View {
     var body: some View {
         GeometryReader { proxy in
             ZStack(alignment: .top) {
-                Color.black.opacity(palette.isDark ? 0.45 : 0.20)
+                // Light enough that a glass panel still reads the stage under it.
+                Color.black.opacity(palette.isDark ? 0.36 : 0.16)
                     .contentShape(Rectangle())
                     .onTapGesture {
                         AppKitTracerBridge.shared.noteBackdropTap(panel: accessibilityIdentifier)

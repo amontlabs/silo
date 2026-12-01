@@ -30,6 +30,13 @@ struct NewComputerPanel: View {
     @State private var asked: Asked?
 
     @Environment(\.palette) private var palette
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    /// The panel's headers: `ink3` holds its contrast only on an opaque surface, so over the
+    /// panel's glass they take `ink2`.
+    private var headerInk: Color? {
+        SiloGlass.isEnabled(reduceTransparency: reduceTransparency, highContrast: palette.highContrast) ? palette.ink2 : nil
+    }
 
     private struct Asked: Equatable {
         let name: String
@@ -68,7 +75,10 @@ struct NewComputerPanel: View {
         }
         .onExitCommand { escape() }
         .onAppear { AppKitTracerBridge.shared.notePanelMounted(.newComputer, mounted: true) }
-        .onDisappear { AppKitTracerBridge.shared.notePanelMounted(.newComputer, mounted: false) }
+        .onDisappear {
+            ShellState.releaseOrphanedResponder()
+            AppKitTracerBridge.shared.notePanelMounted(.newComputer, mounted: false)
+        }
         .onChange(of: store.projection?.computers.map(\.id)) { _, _ in
             openIfSetUp()
         }
@@ -84,14 +94,14 @@ struct NewComputerPanel: View {
     private var form: some View {
         VStack(alignment: .leading, spacing: 16) {
             VStack(alignment: .leading, spacing: 6) {
-                SectionHeader("Name")
+                SectionHeader("Name", color: headerInk)
                 SiloTextField(
                     placeholder: "api-worker", text: $name, monospaced: true, focusOnAppear: true,
                     accessibilityIdentifier: SiloAccessibilityID.panelNewComputerNameField, onSubmit: create)
                 .disabled(busy)
             }
             VStack(alignment: .leading, spacing: 6) {
-                SectionHeader("Network")
+                SectionHeader("Network", color: headerInk)
                 SlidingControl(options: NetworkChoice.all, selection: $choice, title: { $0.mode.title })
                     .disabled(busy)
                 HStack(spacing: 6) {

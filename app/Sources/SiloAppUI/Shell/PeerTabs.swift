@@ -84,6 +84,8 @@ struct PeerTabStrip: View {
         } action: { frame in
             if draggable { tabFrames[id] = frame }
         }
+        // A tab that can be dragged shows the open hand, and the closed one while it moves.
+        .pointerStyle(draggable ? (isDragging ? PointerStyle.grabActive : PointerStyle.grabIdle) : PointerStyle.default)
         .offset(x: isDragging ? dragOffset(for: id) : 0)
         .zIndex(isDragging ? 10 : 0)
         .highPriorityGesture(

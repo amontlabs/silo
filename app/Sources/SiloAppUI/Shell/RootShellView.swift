@@ -26,6 +26,7 @@ final class ShellState {
         let before = (self.panel, showsSwitcher)
         showsSwitcher = false
         self.panel = panel
+        if before.0 != nil, before.0 != panel { Self.releaseDismissedPanelFocus() }
         AppKitTracerBridge.shared.noteShellChanged("shell.open", before: before, shell: self)
     }
 
@@ -33,13 +34,40 @@ final class ShellState {
         let before = (self.panel, showsSwitcher)
         showsSwitcher = false
         self.panel = self.panel == panel ? nil : panel
+        if before.0 != nil, self.panel != before.0 { Self.releaseDismissedPanelFocus() }
         AppKitTracerBridge.shared.noteShellChanged("shell.toggle", before: before, shell: self)
     }
 
     func close() {
         let before = (panel, showsSwitcher)
         panel = nil
+        if before.0 != nil { Self.releaseDismissedPanelFocus() }
         AppKitTracerBridge.shared.noteShellChanged("shell.close", before: before, shell: self)
+    }
+
+    /// Moves keyboard focus off a text field or hidden/detached responder when a modal panel closes
+    /// or changes, so AppKit never leaves `firstResponder` stranded on a dismissing field editor.
+    static func releaseDismissedPanelFocus(in window: NSWindow? = SiloMainWindow.current) {
+        guard let window, let responder = window.firstResponder as? NSView,
+              responder !== window.contentView,
+              responder is NSTextView || responder is NSTextField
+                  || responder.window !== window || responder.isHiddenOrHasHiddenAncestor
+        else { return }
+        if !window.makeFirstResponder(window.contentView) {
+            window.makeFirstResponder(nil)
+        }
+    }
+
+    /// Clears `firstResponder` only when it is already hidden or detached from `window`, safe to
+    /// call when an outgoing panel finishes fading out after another panel may already have opened.
+    static func releaseOrphanedResponder(in window: NSWindow? = SiloMainWindow.current) {
+        guard let window, let responder = window.firstResponder as? NSView,
+              responder !== window.contentView,
+              responder.window !== window || responder.isHiddenOrHasHiddenAncestor
+        else { return }
+        if !window.makeFirstResponder(window.contentView) {
+            window.makeFirstResponder(nil)
+        }
     }
 }
 
@@ -155,6 +183,8 @@ struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
     /// Made only when no shell state is passed in.
     @State private var ownShell: ShellState?
     @State private var isFullScreen = false
+    /// Where the traffic lights end, as the window reports it.
+    @State private var leadingChromeInset = TopBar.defaultLeadingInset
     @Environment(\.palette) private var palette
 
     init(
@@ -180,7 +210,7 @@ struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
         let shell = shell
 
         VStack(spacing: 0) {
-            TopBar(store: store, shell: shell, isFullScreen: isFullScreen)
+            TopBar(store: store, shell: shell, isFullScreen: isFullScreen, leadingChromeInset: leadingChromeInset)
             Hairline()
             ShellBanners(store: store)
             stage
@@ -190,28 +220,36 @@ struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(palette.canvas)
         .coordinateSpace(name: ShellSpace.name)
+        // Each layer animates only itself: an animation on the whole window would carry every
+        // open and close through the stage and the top bar too.
         .overlay(alignment: .topLeading) {
             // The layer that fades out stays in the tree for a moment. `PanelFade` makes that
             // copy take no clicks from the moment the list closes, so the top bar answers at
             // once, even if the list opens again while the old copy is still going.
-            if shell.showsSwitcher {
-                PeerSwitcherLayer(store: store, shell: shell)
-                    .transition(PanelFade())
+            ZStack(alignment: .topLeading) {
+                if shell.showsSwitcher {
+                    PeerSwitcherLayer(store: store, shell: shell)
+                        .transition(PanelFade())
+                }
             }
+            .siloAnimation(Motion.hover, value: shell.showsSwitcher)
         }
         .overlay {
             // The same for a panel: each one fades on its own, so its backdrop never catches a
             // click while it fades out, whatever opens next.
-            panelLayer
+            ZStack {
+                panelLayer
+            }
+            .siloAnimation(Motion.select, value: shell.panel)
         }
         .overlay(alignment: .bottomTrailing) {
             ToastOverlay(store: store)
         }
         .ignoresSafeArea(.container, edges: .top)
-        .background(WindowChrome(isFullScreen: $isFullScreen))
+        .background(WindowChrome(isFullScreen: $isFullScreen, leadingChromeInset: $leadingChromeInset))
         .onExitCommand { handleEscape() }
-        .siloAnimation(Motion.select, value: shell.panel)
-        .siloAnimation(Motion.hover, value: shell.showsSwitcher)
+        // Watches the keyboard from the window's first moment, so its first Tab shows the ring.
+        .onAppear { KeyboardFocusTracker.shared.install() }
         .onChange(of: store.peerTabOrder) { _, order in
             // A computer that is gone has no workspace to show.
             if let id = store.activeComputerId, !order.contains(id) {
@@ -280,45 +318,80 @@ private struct TopBar: View {
     let store: SiloStore
     let shell: ShellState
     let isFullScreen: Bool
+    /// Where the traffic lights end, with a gap after them. Full screen has none.
+    let leadingChromeInset: CGFloat
 
     @Environment(\.palette) private var palette
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     static let height: CGFloat = 40
-    /// Where the traffic lights end under a compact toolbar. Full screen has none.
-    private static let trafficLightsWidth: CGFloat = 72
+
+    /// Where the traffic lights end under a compact toolbar until the window has measured them.
+    nonisolated static var defaultLeadingInset: CGFloat {
+        if #available(macOS 26, *) { return 76 }
+        return 72
+    }
+
+    private var usesGlass: Bool {
+        SiloGlass.isEnabled(reduceTransparency: reduceTransparency, highContrast: palette.highContrast)
+    }
 
     var body: some View {
+        bar
+            .padding(.trailing, 10)
+            .frame(height: Self.height)
+            .background(WindowDragHandle())
+            .background(palette.plane)
+            .siloAnimation(Motion.select, value: isFullScreen)
+            // One element that contains the bar's controls, so its identifier is not passed down.
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier(SiloAccessibilityID.topBar)
+            .accessibilityLabel("Top bar")
+    }
+
+    /// On macOS 26 the bar's two groups of controls are islands of glass, drawn together by one
+    /// container. The empty bar between them stays plain.
+    @ViewBuilder
+    private var bar: some View {
+        if #available(macOS 26, *), usesGlass {
+            GlassEffectContainer(spacing: 6) {
+                row(glass: true)
+            }
+        } else {
+            row(glass: false)
+        }
+    }
+
+    private func row(glass: Bool) -> some View {
         HStack(spacing: 0) {
             if !isFullScreen {
                 Color.clear
-                    .frame(width: Self.trafficLightsWidth)
+                    .frame(width: leadingChromeInset)
                     .allowsHitTesting(false)
             }
-            SiloLogoMark(size: 16)
-                .padding(.leading, isFullScreen ? 14 : 4)
-                .padding(.trailing, 10)
+            // The strip inside is measured before the spacer, so it gives up its full form only
+            // when the bar is out of room.
+            navigation
+                .modifier(TopBarIsland(enabled: glass))
+                .padding(.leading, isFullScreen ? 12 : 0)
+                .layoutPriority(1)
+            Spacer(minLength: 16)
+            trailingControls
+                .modifier(TopBarIsland(enabled: glass))
+        }
+    }
+
+    private var navigation: some View {
+        HStack(spacing: 0) {
             OverviewPill(store: store, shell: shell)
                 .tracedTopBarFrame(SiloAccessibilityID.topBarOverview)
             Hairline(color: palette.lineStrong, vertical: true)
                 .frame(height: 16)
                 .padding(.horizontal, 10)
                 .allowsHitTesting(false)
-            // The strip is measured before the spacer, so it gives up its full form only when
-            // the bar is out of room.
             PeerTabStrip(store: store, shell: shell)
                 .layoutPriority(1)
-            Spacer(minLength: 16)
-            trailingControls
         }
-        .padding(.trailing, 10)
-        .frame(height: Self.height)
-        .background(WindowDragHandle())
-        .background(palette.plane)
-        .siloAnimation(Motion.select, value: isFullScreen)
-        // One element that contains the bar's controls, so its identifier is not passed down.
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier(SiloAccessibilityID.topBar)
-        .accessibilityLabel("Top bar")
     }
 
     private var trailingControls: some View {
@@ -499,6 +572,12 @@ struct ConnectionDetails: View {
     let store: SiloStore
 
     @Environment(\.palette) private var palette
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    /// On macOS 26 a popover is glass of its own: an opaque fill would hide it.
+    private var onGlass: Bool {
+        SiloGlass.isEnabled(reduceTransparency: reduceTransparency, highContrast: palette.highContrast)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -534,7 +613,7 @@ struct ConnectionDetails: View {
         }
         .padding(12)
         .frame(width: 280, alignment: .leading)
-        .background(palette.elevated)
+        .background(onGlass ? Color.clear : palette.elevated)
         .task(id: store.epoch) {
             if store.connectionState.isLive { await store.loadEngineStatus() }
         }
@@ -544,7 +623,7 @@ struct ConnectionDetails: View {
         HStack(spacing: 8) {
             Text(title)
                 .font(.silo(.small))
-                .foregroundStyle(palette.ink3)
+                .foregroundStyle(onGlass ? palette.ink2 : palette.ink3)
             Spacer(minLength: 8)
             Text(value)
                 .font(.siloMono(.small))
@@ -560,6 +639,28 @@ extension RecorderState {
         case .running: "Recording"
         case .behind: "Behind"
         case .stopped: "Stopped"
+        }
+    }
+}
+
+/// One group of the top bar's controls on calm, neutral glass, its corners concentric with the
+/// pills inside. Off, the group draws nothing behind it.
+private struct TopBarIsland: ViewModifier {
+    let enabled: Bool
+
+    @Environment(\.palette) private var palette
+
+    private static let inset: CGFloat = 3
+
+    func body(content: Content) -> some View {
+        if #available(macOS 26, *), enabled {
+            content
+                .padding(Self.inset)
+                .glassEffect(
+                    .regular.tint(palette.glassControlTint),
+                    in: RoundedRectangle(cornerRadius: Metrics.Radius.control + Self.inset, style: .continuous))
+        } else {
+            content
         }
     }
 }

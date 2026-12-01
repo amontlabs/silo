@@ -12,6 +12,7 @@ struct MenuBarDeck: View {
 
     @Environment(\.openWindow) private var openWindow
     @Environment(\.palette) private var palette
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     private static let width: CGFloat = 340
     private static let linkLimit = 4
@@ -58,10 +59,15 @@ struct MenuBarDeck: View {
             .padding(6)
         }
         .frame(width: Self.width)
-        .background(palette.elevated)
+        // On macOS 26 the menu bar window is glass of its own: an opaque fill would hide it.
+        .background(usesSystemGlass ? Color.clear : palette.elevated)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(SiloAccessibilityID.menuBarDeck)
         .accessibilityLabel("Silo")
+    }
+
+    private var usesSystemGlass: Bool {
+        SiloGlass.isEnabled(reduceTransparency: reduceTransparency, highContrast: palette.highContrast)
     }
 
     private var connection: some View {

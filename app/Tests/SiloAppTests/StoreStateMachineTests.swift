@@ -1068,6 +1068,72 @@ final class Harness {
         await h.stop()
     }
 
+    /// A computer's record version changes when a read brings other lines, stays when a read
+    /// brings nothing new, never comes back to a number given before, and goes with the record.
+    @Test func theRecordVersionFollowsTheLinesHeld() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await computer(h)
+        let store = h.store
+        func settled() -> Bool {
+            let records = store.recordsByComputer[c]
+            return records?.isLoading == false
+                && records?.value?.lines.count == h.engine.locked { h.engine.recordLines(c).count }
+        }
+        try await h.eventually("the record read after the setup") { settled() }
+        let first = store.recordVersion(of: c)
+        #expect(first > 0, "a record that holds lines has a version")
+
+        #expect(await store.loadRecords(computer: c))
+        #expect(store.recordVersion(of: c) == first, "a read that brings nothing new keeps the version")
+
+        _ = try await checkpoint(h, c)
+        #expect(await store.loadRecords(computer: c))
+        try await h.eventually("the record read after the checkpoint") { settled() }
+        let second = store.recordVersion(of: c)
+        #expect(second > first, "new lines give a new version")
+
+        // Replacing a held line at the same seq with canonically equivalent Unicode (different
+        // UTF-8 bytes) still bumps the version so caches rebuild with the new bytes.
+        let replacedSeq: UInt64 = 9001
+        let replacedNs: Int64 = (store.recordsByComputer[c]?.value?.lastTimeNs ?? 1_764_000_000_000_000_000) + 1_000_000
+        let historyHex = h.engine.history
+        let composedLine = Wire.recordLine(
+            seq: replacedSeq, history: historyHex, eventSeq: replacedSeq, computer: c,
+            timeNs: replacedNs, kind: "model_request", fields: ["model": "caf\u{00E9}"])
+        let decomposedLine = Wire.recordLine(
+            seq: replacedSeq, history: historyHex, eventSeq: replacedSeq, computer: c,
+            timeNs: replacedNs, kind: "model_request", fields: ["model": "cafe\u{0301}"])
+        #expect(composedLine == decomposedLine, "Swift String equality treats both accents as equal")
+        #expect(!composedLine.raw.utf8.elementsEqual(decomposedLine.raw.utf8))
+        h.engine.locked {
+            h.engine.extraRecordLines[c, default: []].append(composedLine)
+        }
+        #expect(await store.loadRecords(computer: c))
+        let third = store.recordVersion(of: c)
+        #expect(third > second)
+        h.engine.locked {
+            h.engine.extraRecordLines[c] = (h.engine.extraRecordLines[c] ?? []).filter { $0.seq != replacedSeq } + [decomposedLine]
+        }
+        #expect(await store.loadRecords(computer: c))
+        let fourth = store.recordVersion(of: c)
+        #expect(fourth > third, "a re-read changing only UTF-8 encoding gives a new version")
+        let storedRaw = store.recordsByComputer[c]?.value?.lines.first { $0.seq == replacedSeq }?.raw
+        #expect(storedRaw?.utf8.elementsEqual(decomposedLine.raw.utf8) == true)
+
+        h.engine.autoFinish = true
+        await store.perform(.drop(computer: c))
+        try await h.converge("dropped")
+        #expect(store.recordVersion(of: c) == 0 && store.recordVersionByComputer[c] == nil, "the version goes with the record")
+
+        let other = try await computer(h, "other")
+        try await h.eventually("the other record read") {
+            store.recordsByComputer[other]?.value?.lines.isEmpty == false
+        }
+        #expect(store.recordVersion(of: other) > fourth, "a number is never given twice")
+        await h.stop()
+    }
+
     /// History lists each engine event once, with only real calls as reverts, bound to the
     /// history they were offered in.
     @Test func historyComesFromRealEventsWithRealReverts() async throws {

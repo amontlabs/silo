@@ -1,3 +1,5 @@
+import AppKit
+import Observation
 import SwiftUI
 
 // MARK: - Hairline and surfaces
@@ -56,13 +58,61 @@ struct Surface<Content: View>: View {
     }
 }
 
-/// A panel that floats over the window: a sheet, a jump panel, a toast.
+/// Whether a surface is drawn as Liquid Glass: only on macOS 26, and only while the Mac asks for
+/// neither less transparency nor more contrast. Under either setting a backdrop that can be
+/// anything would undo it, so the surface is opaque.
+enum SiloGlass {
+    static func isEnabled(reduceTransparency: Bool, highContrast: Bool) -> Bool {
+        if #available(macOS 26, *) { return !reduceTransparency && !highContrast }
+        return false
+    }
+}
+
+/// The role of a floating panel, which chooses its Liquid Glass tint.
+enum FloatingPanelRole {
+    case panel
+    case toast
+}
+
+/// A panel that floats over the window: a sheet, a jump panel, a toast. On macOS 26 it is
+/// Liquid Glass with a neutral tint; the glass draws its own rim and depth, so no border or
+/// shadow is added over it. Before macOS 26, and under Reduce Transparency or Increase Contrast,
+/// it is an opaque elevated surface with a one-pixel border and a shadow.
 private struct FloatingPanelModifier: ViewModifier {
+    let role: FloatingPanelRole
+
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.displayScale) private var displayScale
     @Environment(\.palette) private var palette
 
+    private var shape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: Metrics.Radius.floating, style: .continuous)
+    }
+
+    private var glassTint: Color {
+        switch role {
+        case .panel: palette.glassPanelTint
+        case .toast: palette.glassToastTint
+        }
+    }
+
+    @ViewBuilder
     func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: Metrics.Radius.floating, style: .continuous)
+        if #available(macOS 26, *) {
+            if !SiloGlass.isEnabled(reduceTransparency: reduceTransparency, highContrast: palette.highContrast) {
+                opaque(content)
+            } else {
+                content
+                    .clipShape(shape)
+                    .glassEffect(.regular.tint(glassTint), in: shape)
+                    .containerShape(.rect(cornerRadius: Metrics.Radius.floating, style: .continuous))
+            }
+        } else {
+            opaque(content)
+        }
+    }
+
+    private func opaque(_ content: Content) -> some View {
         content
             .background(shape.fill(palette.elevated))
             .clipShape(shape)
@@ -72,25 +122,95 @@ private struct FloatingPanelModifier: ViewModifier {
 }
 
 extension View {
-    func siloFloatingPanel() -> some View {
-        modifier(FloatingPanelModifier())
+    func siloFloatingPanel(_ role: FloatingPanelRole = .panel) -> some View {
+        modifier(FloatingPanelModifier(role: role))
     }
 }
 
-/// The keyboard focus ring of the family: 1.5pt, 1pt outside the control it rings.
+// MARK: - Focus ring
+
+/// Whether the person is moving through the app with the keyboard. A click on a control gives it
+/// focus as Tab does, but only Tab and the arrow keys should show where that focus is: a mouse
+/// press turns the rings off and one of those keys turns them back on.
+@MainActor @Observable
+final class KeyboardFocusTracker {
+    static let shared = KeyboardFocusTracker()
+
+    private(set) var isKeyboardNavigating = false {
+        didSet {
+            // AppKit views that draw their own ring listen for this instead of observing.
+            NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
+        }
+    }
+
+    /// Posted on the main thread whenever `isKeyboardNavigating` changes.
+    static let didChangeNotification = Notification.Name("SiloKeyboardFocusTrackerDidChange")
+
+    @ObservationIgnored private var monitor: Any?
+
+    private init() {}
+
+    /// Starts watching events. The root view calls it as the window opens, so the first Tab of
+    /// a fresh window already counts; calling it again does nothing.
+    func install() {
+        guard monitor == nil else { return }
+        monitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown]
+        ) { event in
+            // Only plain values leave the event: it is not Sendable.
+            let (type, keyCode) = Self.values(of: event)
+            // A local monitor runs on the main thread, where AppKit delivers events.
+            MainActor.assumeIsolated {
+                KeyboardFocusTracker.shared.note(type: type, keyCode: keyCode)
+            }
+            return event
+        }
+    }
+
+    /// The type of an event and, for a key event only, its key. `keyCode` exists only on a key
+    /// event: AppKit raises an exception when it is read on a mouse event.
+    nonisolated static func values(of event: NSEvent) -> (NSEvent.EventType, UInt16?) {
+        let type = event.type
+        return (type, type == .keyDown ? event.keyCode : nil)
+    }
+
+    /// Takes one event: a mouse press turns the rings off, Tab or an arrow key turns them on.
+    /// `keyCode` is the key of a key event and nil for any other event.
+    func note(type: NSEvent.EventType, keyCode: UInt16?) {
+        switch type {
+        case .leftMouseDown, .rightMouseDown, .otherMouseDown:
+            if isKeyboardNavigating { isKeyboardNavigating = false }
+        case .keyDown:
+            if let keyCode, Self.navigationKeys.contains(keyCode), !isKeyboardNavigating {
+                isKeyboardNavigating = true
+            }
+        default:
+            break
+        }
+    }
+
+    /// Tab, and the left, right, down and up arrows.
+    static let navigationKeys: Set<UInt16> = [48, 123, 124, 125, 126]
+}
+
+/// The keyboard focus ring of the family: 1.5pt, 1pt outside the control it rings. By default
+/// it shows only while the person moves with the keyboard, never after a click; a text field
+/// sets `keyboardOnly` to false so its ring shows while typing in it, however it got focus.
 struct FocusRing: View {
     let visible: Bool
     let radius: CGFloat
+    var keyboardOnly: Bool = true
 
     @Environment(\.palette) private var palette
 
     private let outset: CGFloat = 2.5
 
     var body: some View {
+        let shown = visible && (!keyboardOnly || KeyboardFocusTracker.shared.isKeyboardNavigating)
         RoundedRectangle(cornerRadius: radius + outset, style: .continuous)
             .strokeBorder(palette.focusRing, lineWidth: Metrics.focusRingWidth)
             .padding(-outset)
-            .opacity(visible ? 1 : 0)
+            .opacity(shown ? 1 : 0)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
     }
@@ -99,24 +219,29 @@ struct FocusRing: View {
 // MARK: - Busy spinner
 
 /// A thin arc that turns once a second. Under Reduce Motion it stands still: the arc is still
-/// there to say that work is under way, it just does not move.
+/// there to say that work is under way, it just does not move. The turn is one repeating
+/// animation that the render server plays, so the view's body is not evaluated on every frame.
 struct BusySpinner: View {
     var size: CGFloat = 12
     /// Without a color the arc takes the foreground style it sits in.
     var color: Color?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var spinning = false
 
     var body: some View {
-        TimelineView(.animation(paused: reduceMotion)) { timeline in
-            let turn = reduceMotion ? 0 : timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1)
-            Circle()
-                .trim(from: 0, to: 0.72)
-                .stroke(color.map { AnyShapeStyle($0) } ?? AnyShapeStyle(.foreground), style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
-                .rotationEffect(.degrees(turn * 360))
-        }
-        .frame(width: size, height: size)
-        .accessibilityHidden(true)
+        Circle()
+            .trim(from: 0, to: 0.72)
+            .stroke(color.map { AnyShapeStyle($0) } ?? AnyShapeStyle(.foreground), style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
+            .rotationEffect(.degrees(spinning ? 360 : 0))
+            // Scoped to the arc: turning the spin off sets the angle back at once, which ends
+            // the repeating animation instead of letting it run on.
+            .animation(spinning ? .linear(duration: 1).repeatForever(autoreverses: false) : nil, value: spinning)
+            .frame(width: size, height: size)
+            .accessibilityHidden(true)
+            .onAppear { spinning = !reduceMotion }
+            .onDisappear { spinning = false }
+            .onChange(of: reduceMotion) { _, reduce in spinning = !reduce }
     }
 }
 
@@ -440,6 +565,9 @@ struct FieldShell<Content: View>: View {
     /// An SF Symbol shown before the text, like `magnifyingglass`.
     var symbol: String?
     var isFocused: Bool
+    /// True for a shell that is a button, which rings only while the person moves with the
+    /// keyboard; a text field's rings while it is typed in, however it got focus.
+    var keyboardOnly: Bool = false
     @ViewBuilder var content: Content
 
     @Environment(\.isEnabled) private var isEnabled
@@ -463,7 +591,7 @@ struct FieldShell<Content: View>: View {
         .background(shape.fill(palette.elevated))
         .overlay(shape.strokeBorder(palette.lineStrong, lineWidth: 1 / max(displayScale, 1)))
         .overlay {
-            FocusRing(visible: isEnabled && isFocused, radius: Metrics.Radius.control)
+            FocusRing(visible: isEnabled && isFocused, radius: Metrics.Radius.control, keyboardOnly: keyboardOnly)
         }
         .contentShape(shape)
         .opacity(isEnabled ? 1 : Metrics.disabledOpacity)

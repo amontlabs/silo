@@ -76,23 +76,27 @@ struct ComputerStatusMark: View {
     }
 }
 
-/// The ring of a change in progress, with a center that pulses once every 1.4 seconds.
+/// The ring of a change in progress, with a center that pulses once every 1.4 seconds: it dims
+/// to 55% and back. The pulse is one repeating animation that the render server plays, so the
+/// view's body is not evaluated on every frame.
 private struct TransitionMark: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.palette) private var palette
+    @State private var pulsing = false
 
     var body: some View {
-        TimelineView(.animation(paused: reduceMotion)) { timeline in
-            let phase = timeline.date.timeIntervalSinceReferenceDate / 1.4 * 2 * .pi
-            let level = reduceMotion ? 1 : 0.55 + 0.45 * (0.5 + 0.5 * sin(phase))
-            ZStack {
-                Circle().strokeBorder(palette.ink2, lineWidth: 1.5)
-                Circle()
-                    .fill(palette.ink)
-                    .opacity(level)
-                    .padding(2.25)
-            }
+        ZStack {
+            Circle().strokeBorder(palette.ink2, lineWidth: 1.5)
+            Circle()
+                .fill(palette.ink)
+                .opacity(pulsing ? 0.55 : 1)
+                // Turning the pulse off lights the center at once and ends the animation.
+                .animation(pulsing ? .easeInOut(duration: 0.7).repeatForever(autoreverses: true) : nil, value: pulsing)
+                .padding(2.25)
         }
+        .onAppear { pulsing = !reduceMotion }
+        .onDisappear { pulsing = false }
+        .onChange(of: reduceMotion) { _, reduce in pulsing = !reduce }
     }
 }
 
@@ -182,7 +186,6 @@ enum EngineConnection: Sendable, CaseIterable {
 struct ConnectionDot: View {
     let connection: EngineConnection
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.palette) private var palette
 
     private let side: CGFloat = 8
@@ -193,12 +196,7 @@ struct ConnectionDot: View {
             case .connected:
                 Circle().fill(palette.emerald)
             case .connecting:
-                TimelineView(.animation(paused: reduceMotion)) { timeline in
-                    let turn = reduceMotion ? 0 : timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 2) / 2
-                    Circle()
-                        .strokeBorder(palette.ink2, style: StrokeStyle(lineWidth: 1.5, dash: [2, 1.6]))
-                        .rotationEffect(.degrees(turn * 360))
-                }
+                TurningRing()
             case .disconnected:
                 ZStack {
                     Circle().strokeBorder(palette.crimson, lineWidth: 1.5)
@@ -214,5 +212,24 @@ struct ConnectionDot: View {
         .help(connection.title)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Engine \(connection.title.lowercased())")
+    }
+}
+
+/// The dashed ring of `ConnectionDot` while connecting: one turn every two seconds, played by the
+/// render server as one repeating animation. Under Reduce Motion it stands still.
+private struct TurningRing: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.palette) private var palette
+    @State private var turning = false
+
+    var body: some View {
+        Circle()
+            .strokeBorder(palette.ink2, style: StrokeStyle(lineWidth: 1.5, dash: [2, 1.6]))
+            .rotationEffect(.degrees(turning ? 360 : 0))
+            // Turning off sets the angle back at once and ends the animation.
+            .animation(turning ? .linear(duration: 2).repeatForever(autoreverses: false) : nil, value: turning)
+            .onAppear { turning = !reduceMotion }
+            .onDisappear { turning = false }
+            .onChange(of: reduceMotion) { _, reduce in turning = !reduce }
     }
 }

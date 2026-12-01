@@ -24,8 +24,12 @@ struct Swatch: Equatable, Sendable {
 /// Every color of the app, for one color scheme. Text tokens reach 4.5:1 on the surfaces named
 /// beside them; the `…Text` variants exist because the plain accent is too light on its own
 /// wash. Lines, rails and marks reach 3.5:1 where they carry meaning.
+///
+/// With `highContrast` (the system's Increase Contrast setting) lines, rails and fills are
+/// stronger, `ink2` reaches 7:1 on every surface, and `ink3` takes the plain `ink2` value.
 struct Palette: Equatable, Sendable {
     let scheme: ColorScheme
+    var highContrast: Bool = false
     var isDark: Bool { scheme == .dark }
 
     enum Token: CaseIterable, Sendable {
@@ -49,10 +53,10 @@ struct Palette: Equatable, Sendable {
         case .elevated: pick(0x191D24, 0xFFFFFF)
 
         // Fills laid over a surface
-        case .hover: isDark ? .white.opacity(0.06) : .black.opacity(0.05)
-        case .activeFill: isDark ? .white.opacity(0.10) : .black.opacity(0.08)
+        case .hover: wash(dark: highContrast ? 0.10 : 0.06, light: highContrast ? 0.09 : 0.05)
+        case .activeFill: wash(dark: highContrast ? 0.18 : 0.10, light: highContrast ? 0.15 : 0.08)
         // Selection in a window that is not key.
-        case .inactiveActiveFill: isDark ? .white.opacity(0.07) : .black.opacity(0.06)
+        case .inactiveActiveFill: wash(dark: highContrast ? 0.12 : 0.07, light: highContrast ? 0.11 : 0.06)
         // The moving part of a sliding control.
         case .thumb: isDark ? .white.opacity(0.14) : Swatch(hex: 0xFFFFFF)
 
@@ -60,14 +64,15 @@ struct Palette: Equatable, Sendable {
         case .thumbEdge: isDark ? .white.opacity(0.30) : .black.opacity(0.30)
 
         // Lines
-        case .line: isDark ? .white.opacity(0.10) : .black.opacity(0.10)
-        case .lineStrong: isDark ? .white.opacity(0.16) : .black.opacity(0.16)
+        case .line: wash(highContrast ? 0.24 : 0.10)
+        case .lineStrong: wash(highContrast ? 0.36 : 0.16)
         case .focusRing: isDark ? Swatch(hex: 0xF3F5F8, alpha: 0.45) : Swatch(hex: 0x111318, alpha: 0.55)
 
         // Ink. `ink3` holds 4.5:1 on canvas, plane and elevated; on a fill or a wash use `ink2`.
+        // Under high contrast `ink2` holds 7:1 on all three and `ink3` takes the plain `ink2`.
         case .ink: pick(0xF3F5F8, 0x111318)
-        case .ink2: pick(0x9AA2B1, 0x525A69)
-        case .ink3: pick(0x7D8595, 0x656D7F)
+        case .ink2: highContrast ? pick(0xB4BBC8, 0x3F4654) : pick(0x9AA2B1, 0x525A69)
+        case .ink3: highContrast ? pick(0x9AA2B1, 0x525A69) : pick(0x7D8595, 0x656D7F)
 
         // Amber: a decision that waits for the owner, a gap, a host seen for the first time.
         case .amber: pick(0xFF9F0A, 0xB45309)
@@ -107,8 +112,11 @@ struct Palette: Equatable, Sendable {
         case .synNum: pick(0xFDBA74, 0x9A3412)
 
         // Rails: a fact is a solid edge, a report is dotted. Both hold 3.5:1.
-        case .factRail: isDark ? Swatch(hex: 0xF3F5F8, alpha: 0.44) : Swatch(hex: 0x111318, alpha: 0.54)
-        case .reportRail: pick(0x7D8595, 0x6B7385)
+        case .factRail:
+            isDark
+                ? Swatch(hex: 0xF3F5F8, alpha: highContrast ? 0.66 : 0.44)
+                : Swatch(hex: 0x111318, alpha: highContrast ? 0.76 : 0.54)
+        case .reportRail: highContrast ? pick(0x9AA2B1, 0x525A69) : pick(0x7D8595, 0x6B7385)
         }
     }
 
@@ -117,6 +125,33 @@ struct Palette: Equatable, Sendable {
 
     private func pick(_ dark: UInt32, _ light: UInt32) -> Swatch {
         Swatch(hex: isDark ? dark : light)
+    }
+
+    /// White over a dark surface, black over a light one, at the given opacity.
+    private func wash(_ alpha: Double) -> Swatch {
+        wash(dark: alpha, light: alpha)
+    }
+
+    private func wash(dark: Double, light: Double) -> Swatch {
+        isDark ? .white.opacity(dark) : .black.opacity(light)
+    }
+
+    // Liquid Glass tints. They only tone the glass toward the app's surfaces, so they stay
+    // neutral: amber and indigo carry meaning and never tint a surface.
+
+    /// A sheet or a jump panel.
+    var glassPanelTint: Color {
+        (isDark ? Swatch(hex: 0x13161B, alpha: 0.42) : Swatch(hex: 0xFFFFFF, alpha: 0.56)).color
+    }
+
+    /// A toast.
+    var glassToastTint: Color {
+        (isDark ? Swatch(hex: 0x13161B, alpha: 0.48) : Swatch(hex: 0xFFFFFF, alpha: 0.62)).color
+    }
+
+    /// A control that sits on glass.
+    var glassControlTint: Color {
+        (isDark ? Swatch(hex: 0x191D24, alpha: 0.32) : Swatch(hex: 0xFFFFFF, alpha: 0.45)).color
     }
 
     // SwiftUI colors
@@ -211,7 +246,10 @@ extension Color {
 }
 
 extension EnvironmentValues {
-    /// The palette of the current color scheme. It is read from `colorScheme`, so a view that
-    /// sets the scheme with `.environment(\.colorScheme, …)` gets the matching palette below it.
-    var palette: Palette { Palette(scheme: colorScheme) }
+    /// The palette of the current color scheme and contrast. It is read from `colorScheme`, so a
+    /// view that sets the scheme with `.environment(\.colorScheme, …)` gets the matching palette
+    /// below it, and from `colorSchemeContrast`, so Increase Contrast strengthens it.
+    var palette: Palette {
+        Palette(scheme: colorScheme, highContrast: colorSchemeContrast == .increased)
+    }
 }

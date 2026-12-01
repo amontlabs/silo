@@ -106,6 +106,7 @@ struct DiffPaneView: View {
                             factsList(facts)
                         }
                     }
+                    .workspaceHardScrollTop()
                 } else {
                     HStack(spacing: 0) {
                         DiffFileList(rows: rows, selection: $selectedPath)
@@ -127,6 +128,7 @@ struct DiffPaneView: View {
                     .frame(maxWidth: 760, alignment: .leading)
                     .frame(maxWidth: .infinity)
                 }
+                .workspaceHardScrollTop()
             } else if let error = state?.error {
                 VStack(spacing: 8) {
                     WorkspaceNotice(symbol: "exclamationmark.triangle", text: error.userMessage, tone: .alert)
@@ -358,6 +360,7 @@ private struct DiffFileList: View {
             }
             .padding(.vertical, 4)
         }
+        .workspaceHardScrollTop()
     }
 }
 
@@ -533,6 +536,7 @@ private struct DiffFileDetail: View {
             .padding(WorkspaceMetrics.gutter)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .workspaceHardScrollTop()
     }
 }
 
@@ -564,14 +568,8 @@ private struct DiffRecordedLine: View {
                     }
                     WorkspaceKindBadge(spec: spec)
                 }
-                VStack(alignment: .leading, spacing: 0) {
-                    ForEach(Array(WorkspaceRecordText.prettyLines(row.line).enumerated()), id: \.offset) { _, text in
-                        Text(CodeSyntax.render(text, language: .json, palette: palette))
-                            .font(spec.usesItalicText ? .siloMono(.body).italic() : .siloMono(.body))
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                .textSelection(.enabled)
+                WorkspaceRecordedJSON(line: row.line, font: spec.usesItalicText ? .siloMono(.body).italic() : .siloMono(.body))
+                    .textSelection(.enabled)
             }
         }
         .accessibilityElement(children: .combine)

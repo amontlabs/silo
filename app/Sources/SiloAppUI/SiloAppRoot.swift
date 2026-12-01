@@ -134,6 +134,8 @@ public struct SiloAppScenes: Scene {
         }
         .windowStyle(.hiddenTitleBar)
         .windowToolbarStyle(.unifiedCompact(showsTitle: false))
+        // The window moves only by the top bar's empty part, never by a drag on the stage.
+        .windowBackgroundDragBehavior(.disabled)
         .defaultSize(width: 1260, height: 760)
         .commands {
             SiloCommands(
