@@ -475,6 +475,19 @@ pub fn randomBytes(buf: []u8) EntropyError!void {
     }
 }
 
+/// Turns core dumps off for the rest of the process: an abort never writes its memory, the
+/// values of secrets among it, to a file. The hard limit goes to 0 with the soft one, so nothing
+/// the process runs raises it again. On Linux the process is made not dumpable too: a core
+/// pattern that pipes the core to a program ignores the limit, and the kernel dumps no core of a
+/// process that is not dumpable, nor lets another process of the user attach to it.
+pub fn disableCoreDumps() error{LimitFailed}!void {
+    const none: c.rlimit = .{ .cur = 0, .max = 0 };
+    if (c.setrlimit(.CORE, &none) != 0) return error.LimitFailed;
+    if (builtin.os.tag == .linux) {
+        if (c.prctl(@backingInt(std.os.linux.PR.SET_DUMPABLE), @as(c_ulong, 0)) != 0) return error.LimitFailed;
+    }
+}
+
 pub fn sleepMs(ms: u32) void {
     const ts: c.timespec = .{ .sec = @intCast(ms / 1000), .nsec = @intCast(@as(u64, ms % 1000) * std.time.ns_per_ms) };
     _ = c.nanosleep(&ts, null);
