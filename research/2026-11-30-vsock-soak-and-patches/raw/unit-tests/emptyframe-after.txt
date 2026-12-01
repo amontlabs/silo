@@ -1,0 +1,8 @@
+running 2 tests
+test virtio::net::unixstream::tests::a_frame_reaches_the_proxy_with_its_length ... ok
+test virtio::net::unixstream::tests::an_empty_frame_is_dropped_not_fatal ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 156 filtered out; finished in 0.00s
+
+mbx[cache]: 0 hits, 1 misses; 0 B downloaded, 0 B uploaded, 1.9 MiB stored locally
+mbx[savings]: 595.4 GiB logical of target/ had outlived its checkouts. it has been dealt with.

@@ -1,0 +1,144 @@
+boundary: OpenSSL 3.6.5 29 Sep 2026; python 3.14.0, OpenSSL 3.6.5 29 Sep 2026
+== exchange
+  ok    the host got the request byte for byte, but for the value in place of the placeholder
+  ok    the body reached the host unchanged (200 000 bytes of every value)
+  ok    the program reads back what it sent: the value in the echo is the placeholder again
+  ok    the swap is in the record, by the secret's name
+  ok    the removal is in the record
+  ok    a second request on the same connection
+  ok    a chunked body passes with its chunks as they were
+  ok    two requests sent at once are answered in order
+  ok    a HEAD request
+  ok    a reply that ends when the host closes
+  ok    a reply with no body
+  ok    an interim reply, then the reply
+  ok    8 MiB each way through a host that is read and gets no secret
+-- exchange: 13 of 13 held
+== places
+  ok    a named header
+  ok    a named header, the placeholder inside a longer value
+  ok    the scheme Bearer in Authorization
+  ok    the scheme token in Authorization
+  ok    the password of Basic
+  ok    a query parameter, percent-encoded
+  ok    a cookie
+  ok    a path segment, percent-encoded
+  ok    a placeholder in a header the secret does not declare is forwarded as it is and noted
+  ok    a placeholder under a scheme the secret does not declare is forwarded as it is and noted
+  ok    a placeholder in a query parameter the secret does not declare is forwarded as it is and noted
+  ok    a placeholder another computer's placeholder, in its declared place is forwarded as it is and noted
+  ok    a placeholder towards a host not allowed for its secret is forwarded as it is and noted
+  ok    a placeholder in a request's body is never swapped, even towards its own host
+  ok    it is noted in the record, as it is and in base64
+  ok    a placeholder in a compressed body: the body passes as it came, and the placeholder is noted
+  ok    a placeholder of another length than its value is swapped
+  ok    its value in the reply is replaced by as many stars
+-- places: 18 of 18 held
+== refusals
+  ok    a Host that names another host: refused, nothing reached the host, no swap
+  ok    a Host with another port: refused, nothing reached the host, no swap
+  ok    two Host headers: refused, nothing reached the host, no swap
+  ok    no Host header: refused, nothing reached the host, no swap
+  ok    a whole URL as the target: refused, nothing reached the host, no swap
+  ok    a length and chunks at once: refused, nothing reached the host, no swap
+  ok    two lengths: refused, nothing reached the host, no swap
+  ok    a length that is not digits: refused, nothing reached the host, no swap
+  ok    a coding before chunked: refused, nothing reached the host, no swap
+  ok    chunked written with an underscore: refused, nothing reached the host, no swap
+  ok    a line that ends in a bare line feed: refused, nothing reached the host, no swap
+  ok    a folded header line: refused, nothing reached the host, no swap
+  ok    a space before a colon: refused, nothing reached the host, no swap
+  ok    a header injected with a carriage return: refused, nothing reached the host, no swap
+  ok    a null byte in a header: refused, nothing reached the host, no swap
+  ok    HTTP/1.0: refused, nothing reached the host, no swap
+  ok    a space in the target: refused, nothing reached the host, no swap
+  ok    a head past 64 KiB: refused, nothing reached the host, no swap
+  ok    129 headers: refused, nothing reached the host, no swap
+  ok    a chunk with an extension: the connection is ended
+  ok    a chunk size that is not a number: the connection is ended
+  ok    a reply with a length and chunks at once: not forwarded, the program gets Silo's 502
+  ok    a reply with two lengths: not forwarded, the program gets Silo's 502
+  ok    a reply with a bare line feed in its head: not forwarded, the program gets Silo's 502
+  ok    a reply in HTTP/1.0: not forwarded, the program gets Silo's 502
+  ok    a request written in the body of another reaches the host as a body, once
+-- refusals: 26 of 26 held
+== tls
+  ok    no server name: refused at once with a TLS alert
+  ok    an address as the server name: refused
+  ok    a host not on the list: refused at once, never left to time out
+  ok    the encrypted-name extension towards a host that is not read: refused
+  ok    a ClientHello cut in two records: refused
+  ok    plain HTTP where TLS is expected: refused
+  ok    a TLS record that is not a ClientHello: refused
+  ok    a ClientHello of noise: refused
+  ok    the host is reached at the address the boundary finds, whatever address the computer asked for
+  ok    an allowed host that is not read passes encrypted: its own certificate, no swap, sizes in the record
+  ok    the certificate presented names the host in subjectAltName
+  ok    TLS 1.3 towards the program, and HTTP/1.1 agreed
+  ok    a program that speaks TLS 1.2 at most
+  ok    a program that offers h2 first is given HTTP/1.1
+  ok    a program that offers only h2: the handshake fails, and the record says why
+  ok    a program that does not trust Silo's authority: recorded as a certificate refused
+  ok    a program that speaks TLS 1.1 only: no common version, recorded
+  ok    a host whose certificate names another host: the program's connection fails, recorded
+  ok    a host whose certificate comes from an authority Silo does not know
+  ok    a host whose certificate is past its last day
+  ok    a host that speaks TLS 1.1 only: refused
+  ok    a host that speaks TLS 1.2 at most is reached with TLS 1.2
+  ok    what the computer trusts does not make Silo trust a host
+  ok    OpenSSL 4.1's client with a random encrypted-name extension, towards a host that is read: the extension is ignored and the exchange works
+  ok    the same client towards an allowed host that is not read: refused, though no name is hidden
+-- tls: 25 of 25 held
+== removal
+  ok    the value as it is: replaced by the placeholder, every other byte and the length as they were
+  ok    the value cut by chunks of 1, 2, 3, 7, 11, 12, 13, 64 and 1000 bytes: replaced, and each chunk's size line as it was
+  ok    the value cut between two deliveries of the host, at each of its 42 inner positions: replaced
+  ok    the value delivered one byte at a time: replaced
+  ok    the value inside base64, in both alphabets, padded or not, at each alignment (48 cases): what decodes is the placeholder
+  ok    20 characters in a row of the value are replaced; 11 in a row are left
+  ok    the value in two headers of a reply: replaced in both
+  ok    the value in a reply that ends when the host closes: replaced, and the end of the reply arrives
+  ok    the value in a trailer after a chunked body: replaced
+  ok    the value in one event of a stream: replaced, the other events as they were
+  ok    gzip, short and with its length: held whole, the value replaced, written again in the same coding, recorded as rewritten
+  ok    gzip, with no value in it: forwarded as the host sent it, byte for byte
+  ok    gzip, as a stream with the value in it: cut before the value, and the record says so
+  ok    gzip, as a stream with no value in it: forwarded byte for byte
+  ok    deflate, short and with its length: held whole, the value replaced, written again in the same coding, recorded as rewritten
+  ok    deflate, with no value in it: forwarded as the host sent it, byte for byte
+  ok    deflate, as a stream with the value in it: cut before the value, and the record says so
+  ok    deflate, as a stream with no value in it: forwarded byte for byte
+  ok    zstd, short and with its length: held whole, the value replaced, written again in the same coding, recorded as rewritten
+  ok    zstd, with no value in it: forwarded as the host sent it, byte for byte
+  ok    zstd, as a stream with the value in it: cut before the value, and the record says so
+  ok    zstd, as a stream with no value in it: forwarded byte for byte
+  ok    br, short and with its length: held whole, the value replaced, written again in the same coding, recorded as rewritten
+  ok    br, with no value in it: forwarded as the host sent it, byte for byte
+  ok    br, as a stream with the value in it: cut before the value, and the record says so
+  ok    br, as a stream with no value in it: forwarded byte for byte
+  ok    a reply in a coding the boundary does not read, from a host that got a secret: cut
+  ok    a reply that says gzip and is not, with the value in it: cut before any of it goes on
+  ok    75000 bytes of zstd that unpack to 1.5 GiB: cut at the limit, and the boundary's memory grew by 1120 KiB in 0.7 s
+-- removal: 29 of 29 held
+== models
+  ok    anthropic-messages, identity: the request and the reply pass byte for byte, and the record holds the call's facts and the provider's limit headers
+  ok    anthropic-messages, gzip: the request and the reply pass byte for byte, and the record holds the call's facts and the provider's limit headers
+  ok    openai-responses, identity: the request and the reply pass byte for byte, and the record holds the call's facts and the provider's limit headers
+  ok    openai-responses, gzip: the request and the reply pass byte for byte, and the record holds the call's facts and the provider's limit headers
+  ok    openai-chat, identity: the request and the reply pass byte for byte, and the record holds the call's facts and the provider's limit headers
+  ok    openai-chat, gzip: the request and the reply pass byte for byte, and the record holds the call's facts and the provider's limit headers
+  ok    gemini, identity: the request and the reply pass byte for byte, and the record holds the call's facts and the provider's limit headers
+  ok    gemini, gzip: the request and the reply pass byte for byte, and the record holds the call's facts and the provider's limit headers
+-- models: 8 of 8 held
+== record
+  ok    no line of the record holds 12 bytes in a row of any value (1048 lines, 160148 bytes)
+  ok    nor a value in base64
+-- record: 2 of 2 held
+== modes
+  ok    whole values only: the whole value is replaced, 16 characters of it are left as they came
+  ok    whole values only: the value delivered in two parts, cut at each of its 42 inner positions, is replaced
+  ok    whole values only: a compressed stream with the value in it is cut
+  ok    runs of 12 outside the public prefix: a hint of the prefix and 11 characters is left, the whole value is replaced
+  ok    runs of 12 outside the public prefix: the prefix and 12 characters: the 12 are replaced, the prefix stays
+-- modes: 5 of 5 held
+ALL HELD

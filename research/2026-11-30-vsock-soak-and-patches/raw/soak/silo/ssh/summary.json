@@ -1,0 +1,75 @@
+{
+ "cmd": "ssh /tmp/silo-r1-vsock/runs/final/silo/ssh 1000 --conc 1,4 --lock",
+ "helper": "/tmp/silo-r1-vsock/soak-silo/bin/soak-helper",
+ "rust_log": null,
+ "kinds": {
+  "ssh": {
+   "n": 2000,
+   "ok": 2000,
+   "hang": 0,
+   "err": 0,
+   "p50": 177.883,
+   "p95": 623.677,
+   "p99": 1058.444,
+   "max": 1744.09
+  },
+  "ssh-guest-sockets": {
+   "n": 1,
+   "ok": 1,
+   "hang": 0,
+   "err": 0,
+   "p50": 158.574,
+   "p95": 158.574,
+   "p99": 158.574,
+   "max": 158.574
+  },
+  "ssh-ready": {
+   "n": 1,
+   "ok": 1,
+   "hang": 0,
+   "err": 0,
+   "p50": 2153.124,
+   "p95": 2153.124,
+   "p99": 2153.124,
+   "max": 2153.124
+  }
+ },
+ "hangs": [],
+ "helper_samples": [
+  {
+   "fds": 114,
+   "footprint_mib": 1156.4,
+   "what": "start",
+   "vm": "s0",
+   "t": 1796080413.587
+  },
+  {
+   "fds": 131,
+   "footprint_mib": 1157.7,
+   "what": "after conc 1",
+   "vm": "s0",
+   "t": 1796080672.493
+  },
+  {
+   "fds": 239,
+   "footprint_mib": 1241.5,
+   "what": "after conc 4",
+   "vm": "s0",
+   "t": 1796080735.529
+  },
+  {
+   "fds": 236,
+   "footprint_mib": 1243.3,
+   "what": "end",
+   "vm": "s0",
+   "t": 1796080735.689
+  },
+  {
+   "fds": 112,
+   "footprint_mib": 1217.3,
+   "what": "settled",
+   "vm": "s0",
+   "t": 1796080742.692
+  }
+ ]
+}

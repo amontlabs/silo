@@ -1,0 +1,5 @@
+[2026-11-30T22:24:24.664946Z DEBUG krun_devices::virtio::vsock::muxer] send_dgram_pkt: src_port=123 dst_port=123
+[2026-11-30T22:24:24.664992Z ERROR krun_devices::virtio::vsock::muxer] unexpected dgram pkt: 3
+--
+[2026-11-30T22:25:24.870104Z DEBUG krun_devices::virtio::vsock::muxer] send_dgram_pkt: src_port=123 dst_port=123
+[2026-11-30T22:25:24.870119Z ERROR krun_devices::virtio::vsock::muxer] unexpected dgram pkt: 3

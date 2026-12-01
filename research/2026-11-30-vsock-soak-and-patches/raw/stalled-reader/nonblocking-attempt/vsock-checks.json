@@ -1,0 +1,169 @@
+{
+ "helper": "/tmp/silo-r1-vsock/soak-nb/bin/soak-helper",
+ "helper_args": "",
+ "halfclose": {
+  "answered": 20,
+  "n": 20,
+  "end_ms_max": 8.0,
+  "end_ms_median": 0.6,
+  "each": [
+   {
+    "answer": true,
+    "answer_ms": 3.0,
+    "end_ms": 3.4
+   },
+   {
+    "answer": true,
+    "answer_ms": 0.7,
+    "end_ms": 0.7
+   },
+   {
+    "answer": true,
+    "answer_ms": 0.6,
+    "end_ms": 0.6
+   },
+   {
+    "answer": true,
+    "answer_ms": 0.7,
+    "end_ms": 0.7
+   },
+   {
+    "answer": true,
+    "answer_ms": 0.4,
+    "end_ms": 0.4
+   },
+   {
+    "answer": true,
+    "answer_ms": 0.4,
+    "end_ms": 0.4
+   },
+   {
+    "answer": true,
+    "answer_ms": 0.6,
+    "end_ms": 0.6
+   },
+   {
+    "answer": true,
+    "answer_ms": 0.6,
+    "end_ms": 0.6
+   },
+   {
+    "answer": true,
+    "answer_ms": 0.7,
+    "end_ms": 0.7
+   },
+   {
+    "answer": true,
+    "answer_ms": 0.5,
+    "end_ms": 0.5
+   },
+   {
+    "answer": true,
+    "answer_ms": 8.0,
+    "end_ms": 8.0
+   },
+   {
+    "answer": true,
+    "answer_ms": 0.7,
+    "end_ms": 0.7
+   },
+   {
+    "answer": true,
+    "answer_ms": 0.6,
+    "end_ms": 0.6
+   },
+   {
+    "answer": true,
+    "answer_ms": 0.6,
+    "end_ms": 0.6
+   },
+   {
+    "answer": true,
+    "answer_ms": 0.6,
+    "end_ms": 0.6
+   },
+   {
+    "answer": true,
+    "answer_ms": 0.9,
+    "end_ms": 0.9
+   },
+   {
+    "answer": true,
+    "answer_ms": 0.5,
+    "end_ms": 0.5
+   },
+   {
+    "answer": true,
+    "answer_ms": 0.6,
+    "end_ms": 0.6
+   },
+   {
+    "answer": true,
+    "answer_ms": 0.5,
+    "end_ms": 0.5
+   },
+   {
+    "answer": true,
+    "answer_ms": 0.6,
+    "end_ms": 0.6
+   }
+  ]
+ },
+ "sshlinger": {
+  "n": 10,
+  "ok": 10,
+  "ms_median": 273.5,
+  "ms_max": 527.1,
+  "each": [
+   {
+    "ok": true,
+    "ms": 527.1
+   },
+   {
+    "ok": true,
+    "ms": 115.4
+   },
+   {
+    "ok": true,
+    "ms": 134.9
+   },
+   {
+    "ok": true,
+    "ms": 128.9
+   },
+   {
+    "ok": true,
+    "ms": 273.5
+   },
+   {
+    "ok": true,
+    "ms": 191.1
+   },
+   {
+    "ok": true,
+    "ms": 148.9
+   },
+   {
+    "ok": true,
+    "ms": 323.8
+   },
+   {
+    "ok": true,
+    "ms": 435.2
+   },
+   {
+    "ok": true,
+    "ms": 421.1
+   }
+  ]
+ },
+ "backlog": {
+  "ok": 64
+ },
+ "sigpipe": {
+  "alive": true,
+  "after": 500,
+  "returncode": null
+ },
+ "stop_s": 1.6409763749979902
+}

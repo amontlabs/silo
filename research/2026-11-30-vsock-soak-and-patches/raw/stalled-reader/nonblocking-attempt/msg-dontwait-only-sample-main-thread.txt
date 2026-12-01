@@ -1,0 +1,13 @@
+24:    1490 Thread_12801378   DispatchQueue_1: com.apple.main-thread  (serial)
+25-    + 1490 start  (in dyld) + 6992  [0x187b9be00]
+26-    +   1490 main  (in soak-helper) + 4944  [0x102b1ab10]  start.zig:754
+27-    +     1490 krun_vmm_run  (in libkrun.2.dylib) + 120  [0x1031de6ec]
+28-    +       1490 _RNvMs3_NtNtCsfj1IFcI330s_4krun3api11vmm_builderNtB5_3Vmm3run  (in libkrun.2.dylib) + 84  [0x1031ec464]
+29-    +         1490 _RNvMs0_NtCs4KwVSJ1AmhY_10krun_polly13event_managerNtB5_12EventManager16run_with_timeout  (in libkrun.2.dylib) + 768  [0x1033a70d0]
+30-    +           1490 _RNvXs_NtNtNtCslNWfIIRHyDA_12krun_devices6virtio5vsock13event_handlerNtNtB6_6device5VsockNtNtCs4KwVSJ1AmhY_10krun_polly13event_manager10Subscriber7process  (in libkrun.2.dylib) + 1932  [0x103359be0]
+31-    +             1490 _RNvMNtNtNtCslNWfIIRHyDA_12krun_devices6virtio5vsock6deviceNtB2_5Vsock17process_stream_tx  (in libkrun.2.dylib) + 884  [0x103353bb8]
+32-    +               1490 _RNvMNtNtNtCslNWfIIRHyDA_12krun_devices6virtio5vsock5muxerNtB2_10VsockMuxer15send_stream_pkt  (in libkrun.2.dylib) + 6000  [0x103351130]
+33-    +                 1490 _RNvNtNtNtNtCslNWfIIRHyDA_12krun_devices6virtio5vsock10unix_proxy4unix7sendmsg  (in libkrun.2.dylib) + 468  [0x103305a30]
+34-    +                   1490 _RNvNtNtCskh7cRK9OWqJ_3nix3sys6socket4send  (in libkrun.2.dylib) + 20  [0x1033adbfc]
+35-    +                     1490 __sendto  (in libsystem_kernel.dylib) + 8  [0x187f1a390]
+36-    1490 Thread_12801385: com.apple.virtualization.thread.virtual-clock

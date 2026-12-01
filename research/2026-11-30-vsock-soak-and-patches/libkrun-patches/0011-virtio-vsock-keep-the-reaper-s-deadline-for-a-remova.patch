@@ -1,0 +1,130 @@
+From c889e3752c9b4e0f328e900216742c3f80dda008 Mon Sep 17 00:00:00 2001
+From: Silo research <research@silo.invalid>
+Date: Mon, 30 Nov 2026 23:06:00 +0100
+Subject: [PATCH 11/15] virtio/vsock: keep the reaper's deadline for a removal
+ deferred in the same tick
+
+The reaper removes a released proxy 5 seconds after its removal was deferred. It
+computed its next wake-up from the largest elapsed time among the pending
+removals and slept with no deadline when that was zero. A removal deferred
+in the clock tick of the check that follows it has an elapsed time of zero:
+on macOS the clock moves in 41.67 ns steps, and the insertion and the check
+are a few dozen nanoseconds apart. When that removal is the only one pending,
+the reaper then waits until another proxy is released, however long that
+takes, and the proxy keeps its host socket open all that time. A host client
+that waits for that socket to close (`nc -U` as ssh's ProxyCommand, once ssh
+has exited) waits with it; the next connection that closes frees it.
+
+Track the oldest pending removal as an Option, so a pending removal always
+sets a deadline, and take the current time as an argument so the tests can
+fix it.
+---
+ src/devices/src/virtio/vsock/reaper.rs | 74 +++++++++++++++++++++-----
+ 1 file changed, 62 insertions(+), 12 deletions(-)
+
+diff --git a/src/devices/src/virtio/vsock/reaper.rs b/src/devices/src/virtio/vsock/reaper.rs
+index 8768aa89..9caf541e 100644
+--- a/src/devices/src/virtio/vsock/reaper.rs
++++ b/src/devices/src/virtio/vsock/reaper.rs
+@@ -24,17 +24,20 @@ impl ReaperThread {
+         }
+     }
+ 
+-    fn check_expiration(&mut self) -> Duration {
+-        let mut highest_elapsed = Duration::ZERO;
++    /// Removes the proxies whose removal is due at `now`, and returns how long to wait until
++    /// the next one is due, or `Duration::MAX` when none is pending.
++    fn check_expiration(&mut self, now: Instant) -> Duration {
++        // The elapsed time of the oldest removal still pending. It can be zero: a removal
++        // deferred in the clock tick of this check (macOS's clock moves in 41.67 ns steps).
++        let mut oldest_pending: Option<Duration> = None;
+         let mut expired: Vec<u64> = Vec::new();
+-        let now = Instant::now();
+ 
+         for (id, exptime) in self.released_map.iter() {
+-            let elapsed = now.duration_since(*exptime);
++            let elapsed = now.saturating_duration_since(*exptime);
+             if elapsed >= TIMEOUT {
+                 expired.push(*id);
+-            } else if elapsed > highest_elapsed {
+-                highest_elapsed = elapsed;
++            } else if oldest_pending.is_none_or(|oldest| elapsed > oldest) {
++                oldest_pending = Some(elapsed);
+             }
+         }
+ 
+@@ -48,17 +51,15 @@ impl ReaperThread {
+             debug!("remainig proxies: {}", pmap.len());
+         }
+ 
+-        let mut timeout = Duration::MAX;
+-        if highest_elapsed > Duration::ZERO {
+-            timeout = TIMEOUT - highest_elapsed;
+-            assert!(timeout > Duration::ZERO);
++        match oldest_pending {
++            Some(elapsed) => TIMEOUT - elapsed,
++            None => Duration::MAX,
+         }
+-        timeout
+     }
+ 
+     fn work(&mut self) {
+         loop {
+-            let timeout = self.check_expiration();
++            let timeout = self.check_expiration(Instant::now());
+             if let Ok(id) = self.receiver.recv_timeout(timeout) {
+                 self.released_map.insert(id, Instant::now());
+             }
+@@ -72,3 +73,52 @@ impl ReaperThread {
+             .unwrap();
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crossbeam_channel::unbounded;
++
++    fn reaper() -> ReaperThread {
++        let (_sender, receiver) = unbounded();
++        ReaperThread::new(receiver, Arc::new(RwLock::new(HashMap::new())))
++    }
++
++    /// A removal deferred in the clock tick of the check that follows it has an elapsed time of
++    /// zero (macOS's clock moves in 41.67 ns steps). It must still get its deadline: without
++    /// one the reaper sleeps until another proxy is released, and this proxy's host socket
++    /// stays open all that time.
++    #[test]
++    fn a_removal_deferred_in_the_same_tick_still_gets_its_deadline() {
++        let mut reaper = reaper();
++        let now = Instant::now();
++        reaper.released_map.insert(1, now);
++        assert_eq!(reaper.check_expiration(now), TIMEOUT);
++    }
++
++    #[test]
++    fn the_oldest_pending_removal_sets_the_deadline() {
++        let mut reaper = reaper();
++        let now = Instant::now() + Duration::from_secs(10);
++        reaper.released_map.insert(1, now - Duration::from_secs(4));
++        reaper.released_map.insert(2, now);
++        assert_eq!(reaper.check_expiration(now), Duration::from_secs(1));
++    }
++
++    #[test]
++    fn due_removals_leave_and_the_rest_keep_their_deadline() {
++        let mut reaper = reaper();
++        let now = Instant::now() + Duration::from_secs(10);
++        reaper.released_map.insert(1, now - TIMEOUT);
++        reaper.released_map.insert(2, now - Duration::from_secs(2));
++        assert_eq!(reaper.check_expiration(now), Duration::from_secs(3));
++        assert!(!reaper.released_map.contains_key(&1));
++        assert!(reaper.released_map.contains_key(&2));
++    }
++
++    #[test]
++    fn nothing_pending_means_no_deadline() {
++        let mut reaper = reaper();
++        assert_eq!(reaper.check_expiration(Instant::now()), Duration::MAX);
++    }
++}

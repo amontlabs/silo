@@ -1,0 +1,24 @@
+PASS  0. no mismatch from real reports               0 mismatches []
+PASS  1. ordinary changes matched                    12 reports (create,link,rename,setattr,sync,unlink,write): ['matched']
+PASS  1. their facts attributed to run A             7 facts: [('attributed (unverified)', 'A')]
+PASS  2. create+delete in one transaction: no opinion 15 reports, one transaction each: True, [('no opinion', 'created and removed, or never named, within one transaction'), ('no opinion', 'no sync, and the disk shows no content change yet')]
+PASS  3. buffered write, dirty stop: no opinion      [('create', 'no opinion', 'transaction 12164 not committed before the stop'), ('write', 'no opinion', 'no sync, and the disk shows no content change yet')]
+PASS  4. real writes with fsync matched              4 reports: [('sync', 'matched'), ('write', 'matched')]
+PASS  4. hostile write + sync: mismatch              [('write', 'mismatch', 'the sync returned and the disk passed transaction 12135 with no content change'), ('sync', 'mismatch', 'no content change by transaction 12135')]
+PASS  5. tmpfs: no opinion                           13 reports: [('create', 'not a filesystem read from outside'), ('rename', 'not a filesystem read from outside'), ('sync', 'not a filesystem read from outside'), ('write', 'not a filesystem read from outside')]
+PASS  6. raw write(2) to /dev/vda1: attributed by its range [('attributed (unverified)', 'A', [[4000000, 1]])]
+PASS  6. BLKZEROOUT, no report: unattributed, no gap [('unattributed: no report while the kernel count had no gap', [[5000000, 1]])]
+PASS  7. each run's own file attributed to it        {'A': [('attributed (unverified)', 'A')], 'B': [('attributed (unverified)', 'B')]}
+PASS  7. the shared file: several runs, not shared out [('unattributed: several runs', "['A', 'B']")]
+PASS  8. reparented and cgroup-moved children: run A 2 facts [('attributed (unverified)', 'A')]; ppid after reparenting [1]; 10 cgroup reports
+PASS  9. file ring: exact gap                        gaps 2, dropped 1295111, the kernel's count 1295111
+PASS  9. process ring: 0 drops during it             dropped 0, kernel count 0, 300 execs of /bin/true with their arguments
+PASS  9. a file written after it by the line: run A  [('attributed (unverified)', 'A')]
+PASS  10. a run's connection: joined by ISN, attributed to A [(1363669112, ['pid 1425 (python3 /home/silo/gs.py in-s10)'])]
+PASS  10. Docker behind NAT: joined to the container's process [('192.168.127.3', 39807, ['pid 1517 (nc -z -w)'], 'unattributed: a process in no run')]
+PASS  10. loopback: no egress, no opinion, no mismatch 1 socket reports without egress
+PASS  10. hostile egress, ISN never seen: mismatch   [('egress', 'mismatch', 'the boundary passed mark 102 without the packet')]
+PASS  hostile: every injected report a mismatch      5 injected: [('rename', 'mismatch'), ('create', 'mismatch'), ('write', 'mismatch'), ('sync', 'mismatch'), ('egress', 'mismatch')]
+PASS  hostile: no other mismatch outside their folds 4 real reports share a fold with a hostile one: ['link', 'rename', 'setattr']
+PASS  argv: exec's arguments in the report           61 execs of gs.py, e.g. b'bash -c cat > gs.py '
+23 of 23 pass

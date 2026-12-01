@@ -1,0 +1,86 @@
+load average before: { 148.00 131.48 107.80 }
+boundary-bench: best of 9 rounds, safety checks on, codecs zlib 1.2.12, zstd 1.5.7, brotli 1.2.0
+windows looked for: 1 secret 891, 5 secrets 4455, 50 secrets 44550 (any 12 in a row); 1 secret 7, 50 secrets 350 (whole values)
+
+copy, nothing else                             100 KB         99811 MB/s     0.16 us per 16 KiB      0.00 ms in all
+search only, 1 secret, 12 in a row             100 KB          1349 MB/s    12.15 us per 16 KiB      0.07 ms in all
+search only, 50 secrets, 12 in a row           100 KB          1188 MB/s    13.79 us per 16 KiB      0.08 ms in all
+removal: JSON, 1 secret, 12 in a row           100 KB          1367 MB/s    11.98 us per 16 KiB      0.07 ms in all
+removal: JSON, 5 secrets, 12 in a row          100 KB          1367 MB/s    11.98 us per 16 KiB      0.07 ms in all
+removal: JSON, 50 secrets, 12 in a row         100 KB          1174 MB/s    13.95 us per 16 KiB      0.09 ms in all
+removal: JSON, 1 secret, whole values          100 KB          1721 MB/s     9.52 us per 16 KiB      0.06 ms in all
+removal: JSON, 50 secrets, whole values        100 KB          1664 MB/s     9.85 us per 16 KiB      0.06 ms in all
+removal: events, 1 secret, 12 in a row         100 KB          1366 MB/s    12.00 us per 16 KiB      0.07 ms in all
+removal: events in pieces of 200 bytes         100 KB          1133 MB/s    14.46 us per 16 KiB      0.09 ms in all
+decode only: gzip                              100 KB (38% of plain)      1263 MB/s    12.97 us per 16 KiB      0.08 ms in all
+decode and search: gzip, 1 secret              100 KB (38% of plain)       601 MB/s    27.25 us per 16 KiB      0.17 ms in all
+decode only: zstd                              100 KB (39% of plain)      1560 MB/s    10.51 us per 16 KiB      0.06 ms in all
+decode and search: zstd, 1 secret              100 KB (39% of plain)       616 MB/s    26.59 us per 16 KiB      0.16 ms in all
+decode only: brotli                            100 KB (38% of plain)       723 MB/s    22.65 us per 16 KiB      0.14 ms in all
+decode and search: brotli, 1 secret            100 KB (38% of plain)       438 MB/s    37.43 us per 16 KiB      0.23 ms in all
+decode and search: gzip events, flushed        100 KB           968 MB/s    16.93 us per 16 KiB      0.10 ms in all
+decode only, Zig's own: gzip                   100 KB           302 MB/s    54.17 us per 16 KiB      0.33 ms in all
+decode only, Zig's own: zstd                   100 KB            46 MB/s   356.53 us per 16 KiB      2.17 ms in all
+read a reply's events into facts               100 KB           576 MB/s    28.43 us per 16 KiB      0.17 ms in all
+read a request's JSON into facts               100 KB          1634 MB/s    10.03 us per 16 KiB      0.06 ms in all
+JSON tokenizer alone                           100 KB          1846 MB/s     8.88 us per 16 KiB      0.05 ms in all
+Zig's own JSON scanner, for comparison         100 KB           702 MB/s    23.34 us per 16 KiB      0.14 ms in all
+search a request's body for 8 placeholders     100 KB          1404 MB/s    11.67 us per 16 KiB      0.07 ms in all
+
+copy, nothing else                             1 MB           83320 MB/s     0.20 us per 16 KiB      0.01 ms in all
+search only, 1 secret, 12 in a row             1 MB            1298 MB/s    12.62 us per 16 KiB      0.77 ms in all
+search only, 50 secrets, 12 in a row           1 MB            1125 MB/s    14.57 us per 16 KiB      0.89 ms in all
+removal: JSON, 1 secret, 12 in a row           1 MB            1093 MB/s    14.99 us per 16 KiB      0.92 ms in all
+removal: JSON, 5 secrets, 12 in a row          1 MB            1309 MB/s    12.52 us per 16 KiB      0.76 ms in all
+removal: JSON, 50 secrets, 12 in a row         1 MB            1030 MB/s    15.91 us per 16 KiB      0.97 ms in all
+removal: JSON, 1 secret, whole values          1 MB            1548 MB/s    10.59 us per 16 KiB      0.65 ms in all
+removal: JSON, 50 secrets, whole values        1 MB            1543 MB/s    10.62 us per 16 KiB      0.65 ms in all
+removal: events, 1 secret, 12 in a row         1 MB            1406 MB/s    11.65 us per 16 KiB      0.71 ms in all
+removal: events in pieces of 200 bytes         1 MB            1118 MB/s    14.65 us per 16 KiB      0.89 ms in all
+decode only: gzip                              1 MB (38% of plain)      1165 MB/s    14.06 us per 16 KiB      0.86 ms in all
+decode and search: gzip, 1 secret              1 MB (38% of plain)       556 MB/s    29.46 us per 16 KiB      1.80 ms in all
+decode only: zstd                              1 MB (39% of plain)      1499 MB/s    10.93 us per 16 KiB      0.67 ms in all
+decode and search: zstd, 1 secret              1 MB (39% of plain)       626 MB/s    26.17 us per 16 KiB      1.60 ms in all
+decode only: brotli                            1 MB (37% of plain)       704 MB/s    23.27 us per 16 KiB      1.42 ms in all
+decode and search: brotli, 1 secret            1 MB (37% of plain)       450 MB/s    36.39 us per 16 KiB      2.22 ms in all
+decode and search: gzip events, flushed        1 MB            1121 MB/s    14.62 us per 16 KiB      0.89 ms in all
+decode only, Zig's own: gzip                   1 MB             298 MB/s    54.96 us per 16 KiB      3.35 ms in all
+decode only, Zig's own: zstd                   1 MB              49 MB/s   332.04 us per 16 KiB     20.26 ms in all
+read a reply's events into facts               1 MB             593 MB/s    27.61 us per 16 KiB      1.69 ms in all
+read a request's JSON into facts               1 MB            1394 MB/s    11.75 us per 16 KiB      0.72 ms in all
+JSON tokenizer alone                           1 MB            1851 MB/s     8.85 us per 16 KiB      0.54 ms in all
+Zig's own JSON scanner, for comparison         1 MB             808 MB/s    20.27 us per 16 KiB      1.24 ms in all
+search a request's body for 8 placeholders     1 MB            1677 MB/s     9.77 us per 16 KiB      0.60 ms in all
+
+copy, nothing else                             10 MB          74626 MB/s     0.22 us per 16 KiB      0.13 ms in all
+search only, 1 secret, 12 in a row             10 MB           1528 MB/s    10.72 us per 16 KiB      6.54 ms in all
+search only, 50 secrets, 12 in a row           10 MB           1080 MB/s    15.17 us per 16 KiB      9.26 ms in all
+removal: JSON, 1 secret, 12 in a row           10 MB           1227 MB/s    13.36 us per 16 KiB      8.15 ms in all
+removal: JSON, 5 secrets, 12 in a row          10 MB           1284 MB/s    12.76 us per 16 KiB      7.79 ms in all
+removal: JSON, 50 secrets, 12 in a row         10 MB            949 MB/s    17.26 us per 16 KiB     10.53 ms in all
+removal: JSON, 1 secret, whole values          10 MB           1599 MB/s    10.25 us per 16 KiB      6.26 ms in all
+removal: JSON, 50 secrets, whole values        10 MB           1665 MB/s     9.84 us per 16 KiB      6.01 ms in all
+removal: events, 1 secret, 12 in a row         10 MB           1363 MB/s    12.02 us per 16 KiB      7.34 ms in all
+removal: events in pieces of 200 bytes         10 MB           1100 MB/s    14.90 us per 16 KiB      9.09 ms in all
+decode only: gzip                              10 MB (37% of plain)      1058 MB/s    15.48 us per 16 KiB      9.45 ms in all
+decode and search: gzip, 1 secret              10 MB (37% of plain)       522 MB/s    31.42 us per 16 KiB     19.18 ms in all
+decode only: zstd                              10 MB (39% of plain)      1405 MB/s    11.66 us per 16 KiB      7.12 ms in all
+decode and search: zstd, 1 secret              10 MB (39% of plain)       576 MB/s    28.43 us per 16 KiB     17.35 ms in all
+decode only: brotli                            10 MB (37% of plain)       435 MB/s    37.69 us per 16 KiB     23.00 ms in all
+decode and search: brotli, 1 secret            10 MB (37% of plain)       311 MB/s    52.75 us per 16 KiB     32.19 ms in all
+decode and search: gzip events, flushed        10 MB           1079 MB/s    15.18 us per 16 KiB      9.27 ms in all
+read a reply's events into facts               10 MB            593 MB/s    27.63 us per 16 KiB     16.86 ms in all
+read a request's JSON into facts               10 MB           1656 MB/s     9.90 us per 16 KiB      6.04 ms in all
+JSON tokenizer alone                           10 MB           1843 MB/s     8.89 us per 16 KiB      5.43 ms in all
+Zig's own JSON scanner, for comparison         10 MB            746 MB/s    21.95 us per 16 KiB     13.40 ms in all
+search a request's body for 8 placeholders     10 MB           1378 MB/s    11.89 us per 16 KiB      7.26 ms in all
+
+a request's head of 799 bytes and 21 headers, read strictly and swapped: 5.60 us
+a ClientHello of 1311 bytes read: 0.017 us
+a host's certificate made and signed (ECDSA P-256, Zig's standard library): 94.5 us
+a new P-256 key: 64.9 us
+the tables of 1 secrets of 108 bytes, runs: built in 0.03 ms, 891 windows, 43 KiB
+the tables of 50 secrets of 108 bytes, runs: built in 0.88 ms, 44550 windows, 2334 KiB
+the tables of 128 secrets of 108 bytes, runs: built in 6.20 ms, 114048 windows, 5545 KiB
+the tables of 128 secrets of 108 bytes, whole: built in 0.62 ms, 896 windows, 43 KiB
+load average after: { 149.44 132.85 108.84 }

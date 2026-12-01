@@ -1,0 +1,34 @@
+wall time, s: median (max), runs
+  build      base-slim 8.651 (20.412) n=24  v2-slim 7.669 (17.956) n=24
+  checkout   base-slim 0.875 (1.755) n=24  v2-slim 0.845 (1.560) n=24
+  npmci      base-slim 7.443 (17.535) n=24  v2-slim 5.780 (16.428) n=24
+  docker     base-slim 2.922 (5.319) n=24  v2-slim 2.333 (6.783) n=24
+  smallfiles base-slim 0.807 (3.314) n=24  v2-slim 0.679 (3.810) n=24
+host load average at the start of a run: median 16.9, 8.9 to 90.0
+
+v2-slim against base-slim, paired by round: median ratio [95% interval]
+  build      -7.84% [-47.91%, +3.63%] (8 rounds)
+  checkout   -2.26% [-8.08%, +8.18%] (8 rounds)
+  npmci      -11.96% [-57.18%, +7.75%] (8 rounds)
+  docker     -8.87% [-29.54%, +12.30%] (8 rounds)
+  smallfiles -6.66% [-15.74%, +12.87%] (8 rounds)
+  the five   -9.84% [-41.36%, +8.58%] (8 rounds)
+
+the host CPU of the whole computer (its processors, libkrun, the drain thread), the same way:
+  build      50.22 s against 51.27 s: -1.58% [-7.92%, +4.54%]
+  checkout   0.89 s against 0.91 s: -0.13% [-6.96%, +2.35%]
+  npmci      12.98 s against 14.10 s: -0.60% [-19.76%, +1.88%]
+  docker     3.32 s against 3.93 s: -0.48% [-22.52%, +2.77%]
+  smallfiles 1.26 s against 1.39 s: +0.01% [-11.42%, +7.25%]
+
+the rings on v2-slim, per workload run: medians (peak over runs)
+  build      process 41523, file 11340 slots (records and their pieces); 6712/s; coalesced 64679; dropped 0; gaps 0; peak fill 516 / 2390; drain CPU 109.4 ms
+             piece 36180, exit 3128, fork 3112, exec 2999, write 2947, unlink 1934, create 1796, setattr 604, link 138, rename 25, connect 10, rename_over 1, mmap_write 1
+  checkout   process 159, file 57546 slots (records and their pieces); 68292/s; coalesced 4710; dropped 0; gaps 0; peak fill 40 / 3304; drain CPU 6.6 ms
+             piece 23206, create 11512, unlink 11504, write 11310, fork 67, exit 67, connect 12, exec 11, rename 8, rename_over 8
+  npmci      process 104, file 337187 slots (records and their pieces); 55529/s; coalesced 5826; dropped 0; gaps 0; peak fill 12 / 4404; drain CPU 55.0 ms
+             piece 132129, write 73201, create 65927, unlink 65926, setattr 42, fork 35, exit 35, mmap_shared 18, exec 14, connect 10
+  docker     process 960, file 140865 slots (records and their pieces); 60829/s; coalesced 58310; dropped 0; gaps 0; peak fill 58 / 5688; drain CPU 18.6 ms
+             setattr 60834, piece 33251, create 17511, unlink 14589, write 14179, sync 417, fork 314, exit 297, rename 157, exec 99, connect 80, rename_over 59, mmap_write 16, link 9, tmpfile 7, cgroup 2
+  smallfiles process 123, file 250838 slots (records and their pieces); 369632/s; coalesced 0; dropped 7639; gaps 1; peak fill 76 / 55808; drain CPU 9.1 ms
+             piece 100487, create 50209, unlink 50209, write 50000, fork 18, exec 18, exit 18, setattr 2, rename 2, rename_over 2, mmap_write 1

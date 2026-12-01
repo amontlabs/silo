@@ -1,0 +1,2 @@
+v2-full, bpf_probe_write_user on a raw_tp program, verifier and kernel log:
+[    6.365938] Lockdown: bpftool: use of bpf to write user RAM is restricted; see man kernel_lockdown.7

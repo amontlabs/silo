@@ -1,0 +1,34 @@
+From f8b4200ebdb40b6828362e4f85b4b54f73b0541d Mon Sep 17 00:00:00 2001
+From: Silo research <research@silo.invalid>
+Date: Mon, 30 Nov 2026 23:17:22 +0100
+Subject: [PATCH 14/15] virtio/vsock: listen on a host unix port with the
+ system's largest backlog
+
+A listening unix port (krun_vsock_device_add_unix_port with listen) accepted
+with a backlog of 5. The muxer thread accepts one connection per event, after
+handling the events before it, so a client that opens more connections at once
+than that gets the rest refused: 21 of 2,000 connections opened 32 at a time
+were refused with ECONNREFUSED on macOS. Listen with SOMAXCONN instead.
+---
+ src/devices/src/virtio/vsock/unix_proxy/unix.rs | 8 +++-----
+ 1 file changed, 3 insertions(+), 5 deletions(-)
+
+diff --git a/src/devices/src/virtio/vsock/unix_proxy/unix.rs b/src/devices/src/virtio/vsock/unix_proxy/unix.rs
+index 933b6937..b3ba2076 100644
+--- a/src/devices/src/virtio/vsock/unix_proxy/unix.rs
++++ b/src/devices/src/virtio/vsock/unix_proxy/unix.rs
+@@ -538,11 +538,9 @@ pub(crate) fn new_acceptor_proxy(
+         path: path.to_path_buf(),
+         identity: (metadata.dev(), metadata.ino()),
+     };
+-    listen(
+-        &proxy.fd,
+-        Backlog::new(5)
+-            .map_err(|e| ProxyError::CreatingSocket(std::io::Error::from_raw_os_error(e as i32)))?,
+-    )
++    // Clients may open many connections at once (an engine starting several sessions): with
++    // a short queue the host refuses the ones beyond it (ECONNREFUSED on macOS).
++    listen(&proxy.fd, Backlog::MAXCONN)
+     .map_err(|e| ProxyError::CreatingSocket(std::io::Error::from_raw_os_error(e as i32)))?;
+     Ok(proxy)
+ }

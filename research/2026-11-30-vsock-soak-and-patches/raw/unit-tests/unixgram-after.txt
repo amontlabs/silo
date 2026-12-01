@@ -1,0 +1,3 @@
+test virtio::net::unixgram::tests::a_handed_socket_carries_a_full_frame ... ok
+test virtio::net::unixgram::tests::a_larger_buffer_set_by_the_caller_is_kept ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 158 filtered out; finished in 0.00s

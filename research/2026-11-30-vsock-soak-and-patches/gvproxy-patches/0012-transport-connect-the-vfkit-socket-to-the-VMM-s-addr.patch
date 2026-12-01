@@ -1,0 +1,62 @@
+From c41967007591078a5d437fb0ba00a5813a48b5d5 Mon Sep 17 00:00:00 2001
+From: Silo research <research@silo.invalid>
+Date: Mon, 30 Nov 2026 23:21:28 +0100
+Subject: [PATCH 12/14] transport: connect the vfkit socket to the VMM's
+ address once it is known
+
+A vfkit unixgram socket sent every frame with sendto(2) and the VMM's path, and
+macOS resolves that path for each datagram. Once peekAddress has the VMM's
+address, connect the socket to it and send with send(2). On an Apple silicon
+Mac with libkrun, one TCP stream into the computer went from 12.0 to 16.5
+Gbit/s at MTU 65,520 and from 2.05 to 3.69 Gbit/s at MTU 1,500, at half the
+CPU per gigabyte; out of the computer from 27.5 to 33.9 Gbit/s. A socket that
+cannot connect keeps sending to the address.
+---
+ pkg/transport/unixgram_unix.go | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/pkg/transport/unixgram_unix.go b/pkg/transport/unixgram_unix.go
+index dd437911..7f1e4f66 100644
+--- a/pkg/transport/unixgram_unix.go
++++ b/pkg/transport/unixgram_unix.go
+@@ -15,6 +15,9 @@ import (
+ type connectedUnixgramConn struct {
+ 	*net.UnixConn
+ 	remoteAddr *net.UnixAddr
++	// connected is true once the socket is connected to remoteAddr: each frame is then a
++	// send(2), not a sendto(2) whose path the kernel resolves for every datagram.
++	connected bool
+ }
+ 
+ func connectListeningUnixgramConn(conn *net.UnixConn, remoteAddr *net.UnixAddr) (*connectedUnixgramConn, error) {
+@@ -34,9 +37,20 @@ func connectListeningUnixgramConn(conn *net.UnixConn, remoteAddr *net.UnixAddr)
+ 		return nil, err
+ 	}
+ 
++	// Connect to the peer once, now that its address is known: on macOS a sendto(2) with a
++	// path costs a lookup per datagram, a quarter to a half of the speed toward the computer.
++	// A socket that cannot connect keeps sending to the address.
++	connected := false
++	if cerr := rawConn.Control(func(fd uintptr) {
++		connected = syscall.Connect(int(fd), &syscall.SockaddrUnix{Name: remoteAddr.Name}) == nil // #nosec G115 - fd always fits in int
++	}); cerr != nil {
++		connected = false
++	}
++
+ 	return &connectedUnixgramConn{
+ 		UnixConn:   conn,
+ 		remoteAddr: remoteAddr,
++		connected:  connected,
+ 	}, nil
+ }
+ 
+@@ -45,6 +59,9 @@ func (conn *connectedUnixgramConn) RemoteAddr() net.Addr {
+ }
+ 
+ func (conn *connectedUnixgramConn) Write(b []byte) (int, error) {
++	if conn.connected {
++		return conn.UnixConn.Write(b)
++	}
+ 	return conn.WriteTo(b, conn.remoteAddr)
+ }
+ 

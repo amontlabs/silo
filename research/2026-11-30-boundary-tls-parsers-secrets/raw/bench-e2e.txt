@@ -1,0 +1,47 @@
+boundary with OpenSSL 3.6.5 29 Sep 2026; python 3.14.0; 15 rounds; load 149.43603515625
+measuring lock taken after 0 s
+
+A new connection and one small request, to the first byte of the reply (ms, median [slowest])
+  directly                                       2.39 [   84.04] ms
+  through the boundary, read                     4.13 [   19.19] ms
+  through the boundary, read and searched        4.06 [   12.35] ms
+
+One small request and its reply on an open connection (ms, median [slowest])
+  directly                                       0.28 [   22.02] ms
+  through the boundary, read                     0.43 [   24.14] ms
+  through the boundary, read and searched        0.42 [   13.88] ms
+
+A reply of 100 KB, from the request to its last byte (ms, median [slowest]; MB/s of what crossed)
+  JSON with its length       directly                                       0.51 [    0.69] ms      196 MB/s
+  JSON with its length       through the boundary, read                     0.65 [    0.96] ms      153 MB/s
+  JSON with its length       through the boundary, read and searched        0.96 [    1.56] ms      105 MB/s
+  events in chunks of 2 KB   directly                                       0.83 [    5.60] ms      120 MB/s
+  events in chunks of 2 KB   through the boundary, read                     0.86 [    7.04] ms      116 MB/s
+  events in chunks of 2 KB   through the boundary, read and searched        1.34 [    1.94] ms       75 MB/s
+  gzip in chunks of 16 KB    directly                                       0.47 [    0.56] ms      101 MB/s
+  gzip in chunks of 16 KB    through the boundary, read                     0.56 [    1.56] ms       84 MB/s
+  gzip in chunks of 16 KB    through the boundary, read and searched        1.14 [    1.30] ms       41 MB/s
+
+A reply of 1 MB, from the request to its last byte (ms, median [slowest]; MB/s of what crossed)
+  JSON with its length       directly                                       2.50 [    2.98] ms      399 MB/s
+  JSON with its length       through the boundary, read                     2.82 [   68.70] ms      354 MB/s
+  JSON with its length       through the boundary, read and searched        4.33 [    8.61] ms      231 MB/s
+  events in chunks of 2 KB   directly                                      10.54 [   85.23] ms       95 MB/s
+  events in chunks of 2 KB   through the boundary, read                    13.50 [   55.84] ms       74 MB/s
+  events in chunks of 2 KB   through the boundary, read and searched       11.88 [   82.01] ms       84 MB/s
+  gzip in chunks of 16 KB    directly                                       1.46 [    7.40] ms      317 MB/s
+  gzip in chunks of 16 KB    through the boundary, read                     1.72 [    2.78] ms      269 MB/s
+  gzip in chunks of 16 KB    through the boundary, read and searched        6.49 [   35.28] ms       71 MB/s
+
+A reply of 10 MB, from the request to its last byte (ms, median [slowest]; MB/s of what crossed)
+  JSON with its length       directly                                     725.35 [  796.12] ms       14 MB/s
+  JSON with its length       through the boundary, read                   535.45 [ 1069.53] ms       19 MB/s
+  JSON with its length       through the boundary, read and searched      280.70 [  522.40] ms       36 MB/s
+  events in chunks of 2 KB   directly                                     775.76 [  821.70] ms       13 MB/s
+  events in chunks of 2 KB   through the boundary, read                   925.82 [ 1003.70] ms       11 MB/s
+  events in chunks of 2 KB   through the boundary, read and searched     1392.43 [ 1511.04] ms        7 MB/s
+  gzip in chunks of 16 KB    directly                                      24.55 [   96.36] ms      187 MB/s
+  gzip in chunks of 16 KB    through the boundary, read                    25.78 [   38.68] ms      178 MB/s
+  gzip in chunks of 16 KB    through the boundary, read and searched       38.24 [   48.32] ms      120 MB/s
+
+replies cut or refused during the run: 0

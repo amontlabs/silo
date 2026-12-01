@@ -1,0 +1,2 @@
+{"label": "direct", "round": 0, "booted": true, "footprint_mib": 1195.3, "malloc_large": [], "helper": "/tmp/silo-r1-vsock/soak-t2/bin/soak-helper"}
+{"label": "direct", "round": 1, "booted": true, "footprint_mib": 1217.1, "malloc_large": [], "helper": "/tmp/silo-r1-vsock/soak-t2/bin/soak-helper"}

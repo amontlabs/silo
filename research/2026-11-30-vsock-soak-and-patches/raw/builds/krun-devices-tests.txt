@@ -1,0 +1,3 @@
+test legacy::rtc_pl031::tests::test_rtc_read_write_and_event ... FAILED
+thread 'legacy::rtc_pl031::tests::test_rtc_read_write_and_event' (12630334) panicked at src/devices/src/legacy/rtc_pl031.rs:229:9:
+test result: FAILED. 161 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.02s

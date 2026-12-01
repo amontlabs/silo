@@ -1,0 +1,48 @@
+{
+ "helper": "/tmp/silo-r1-vsock/soak-silo/bin/soak-helper",
+ "gvproxy": "/tmp/silo-r1-vsock/bin/gvproxy-silo",
+ "ready": "running\n2: eth0    inet 192.168.127.3/24 metric 100 brd 192.168.127.255 scope global dynamic eth0\\       valid_lft 3597sec preferred_lft 3597sec",
+ "ring_host": "0x1071f0000 4194304",
+ "ring_guest": [
+  "/proc/device-tree/silo-ring@1c0000000",
+  "silo,ring",
+  "00000001c00000000000000000400000"
+ ],
+ "cpu_s_per_s_running": 0.017,
+ "pause_wait": "ok 20.106",
+ "cpu_s_per_s_paused": 0.0,
+ "resume_wait": "ok 13.338",
+ "ssh_after_resume": "alive",
+ "journal_ranges": [
+  [
+   2148532224,
+   67108864
+  ]
+ ],
+ "hook_before": "writes 715 (10668544 B) write-zeroes 0 (0 B) discards 13 (14766080 B) dropped-discards 0 asked 0 captured 0 B in-range 0 B jbd2-blocks 0",
+ "hook_after_payload": "writes 2848 (92290048 B) write-zeroes 0 (0 B) discards 14 (14770176 B) dropped-discards 0 asked 406 captured 6807552 B in-range 6807552 B jbd2-blocks 406",
+ "discard_off": {
+  "allocated_mib_before_rm": 3135.1,
+  "allocated_mib_after_trim": 2623.1,
+  "fstrim": "/: 21.7 MiB (22732800 bytes) trimmed",
+  "hook": "writes 3238 (630959104 B) write-zeroes 0 (0 B) discards 251 (5324587008 B) dropped-discards 0 asked 416 captured 7012352 B in-range 7012352 B jbd2-blocks 417"
+ },
+ "discard_on": {
+  "allocated_mib_before_rm": 3135.1,
+  "allocated_mib_after_trim": 3135.1,
+  "fstrim": "/: 259.8 MiB (272384000 bytes) trimmed",
+  "hook": "writes 3547 (1169140736 B) write-zeroes 0 (0 B) discards 284 (6252285952 B) dropped-discards 33 asked 424 captured 7208960 B in-range 7208960 B jbd2-blocks 426"
+ },
+ "http_before": "200",
+ "gvproxy_kill": "ok",
+ "http_while_killed": "000fail",
+ "gvproxy_start": "ok 26289",
+ "http_after": "200",
+ "http_back_after_s": 0.32,
+ "footprint_mib": 1299.2,
+ "malloc_large": [],
+ "stop_s": 1.5826147499901708,
+ "gvproxy_left_running": [
+  26289
+ ]
+}

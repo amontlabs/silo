@@ -1,0 +1,18 @@
+fuzz-soak, first long pass, seed 20261201 (before the last changes to the code)
+target        runs        seconds   runs a second
+json            6000000       15.1       398588
+formats         6000000       41.6       144172
+events          6000000       16.8       357773
+frames          6000000       14.0       428928
+request         6000000       30.8       194866
+reply           6000000       13.9       430196
+decoders        6000000       19.6       305405
+clienthello     6000000        7.7       783271
+quic            6000000        5.8      1038197
+config          6000000       17.3       347574
+total 60000000 runs, seed 20261201: no failure, no leak
+target        runs        seconds   runs a second
+removal         1000000      400.9         2495
+guard           1000000       54.4        18373
+mint            1000000      169.9         5885
+total 3000000 runs, seed 20261201: no failure, no leak

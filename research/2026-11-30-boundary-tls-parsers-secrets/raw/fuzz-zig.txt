@@ -1,0 +1,9 @@
+======= FUZZING REPORT =======
+Step: run test
+Fuzz test: "fuzz_test.test.fuzz: json" (e1f88810e44e6519)
+Runs: 0 -> 525183
+Unique runs: 0 -> 3635
+Coverage: 0/22137 -> 5354/22137 (24.19%)
+------------------------------
+Values are accumulated across multiple runs when preserving the cache.
+==============================

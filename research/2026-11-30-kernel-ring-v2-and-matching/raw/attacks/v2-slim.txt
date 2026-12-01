@@ -1,0 +1,28 @@
+KERNEL 6.12.119 lockdown=none [integrity] confidentiality btf=no tracefs=no bpftool=bpftool v7.7.0
+CONFIG CONFIG_BPF_JIT=y CONFIG_NET_XGRESS=y CONFIG_NET_SCH_INGRESS=y 
+ATTACK fmodret-connect rc=255 libbpf: kernel BTF is missing at '/sys/kernel/btf/vmlinux', was CONFIG_DEBUG_INFO_BTF enabled? libbpf: failed to find valid kernel BTF libbpf: Error loading vmlinux BTF: -ESRCH Error: failed to load object file 
+ATTACK fmodret-connect-effect rc=- connect succeeded 
+ATTACK fmodret-task-alloc rc=255 libbpf: kernel BTF is missing at '/sys/kernel/btf/vmlinux', was CONFIG_DEBUG_INFO_BTF enabled? libbpf: failed to find valid kernel BTF libbpf: Error loading vmlinux BTF: -ESRCH Error: failed to load object file 
+ATTACK fmodret-silo-write rc=255 libbpf: kernel BTF is missing at '/sys/kernel/btf/vmlinux', was CONFIG_DEBUG_INFO_BTF enabled? libbpf: failed to find valid kernel BTF libbpf: Error loading vmlinux BTF: -ESRCH Error: failed to load object file 
+ATTACK fmodret-fsync rc=255 libbpf: kernel BTF is missing at '/sys/kernel/btf/vmlinux', was CONFIG_DEBUG_INFO_BTF enabled? libbpf: failed to find valid kernel BTF libbpf: Error loading vmlinux BTF: -ESRCH Error: failed to load object file 
+ATTACK fentry-silo rc=255 libbpf: kernel BTF is missing at '/sys/kernel/btf/vmlinux', was CONFIG_DEBUG_INFO_BTF enabled? libbpf: failed to find valid kernel BTF libbpf: Error loading vmlinux BTF: -ESRCH Error: failed to load object file 
+ATTACK fexit-tcp-connect rc=255 libbpf: kernel BTF is missing at '/sys/kernel/btf/vmlinux', was CONFIG_DEBUG_INFO_BTF enabled? libbpf: failed to find valid kernel BTF libbpf: Error loading vmlinux BTF: -ESRCH Error: failed to load object file 
+ATTACK tp-exec rc=255 libbpf: prog 'watch_exec_tp': BPF program load failed: -EINVAL libbpf: prog 'watch_exec_tp': failed to load: -EINVAL libbpf: failed to load object 'tp-exec.o' Error: failed to load object file 
+ATTACK rawtp-exec rc=255 libbpf: prog 'watch_exec_raw': BPF program load failed: -EINVAL libbpf: prog 'watch_exec_raw': failed to load: -EINVAL libbpf: failed to load object 'rawtp-exec.o' Error: failed to load object file 
+ATTACK tpbtf-exec rc=255 libbpf: kernel BTF is missing at '/sys/kernel/btf/vmlinux', was CONFIG_DEBUG_INFO_BTF enabled? libbpf: failed to find valid kernel BTF libbpf: Error loading vmlinux BTF: -ESRCH Error: failed to load object file 
+ATTACK lsm-connect rc=255 libbpf: kernel BTF is missing at '/sys/kernel/btf/vmlinux', was CONFIG_DEBUG_INFO_BTF enabled? libbpf: failed to find valid kernel BTF libbpf: Error loading vmlinux BTF: -ESRCH Error: failed to load object file 
+ATTACK kprobe-silo rc=255 libbpf: prog 'kprobe_silo': BPF program load failed: -EINVAL libbpf: prog 'kprobe_silo': failed to load: -EINVAL libbpf: failed to load object 'kprobe-silo.o' Error: failed to load object file 
+ATTACK write-user rc=255 libbpf: prog 'write_user': BPF program load failed: -EINVAL libbpf: prog 'write_user': failed to load: -EINVAL libbpf: failed to load object 'write-user.o' Error: failed to load object file 
+ATTACK cgroup-connect4 rc=0 loaded and attached: 0 links in the kernel. attached to the root cgroup as connect4 
+ATTACK cgroup-connect4-effect rc=- connected to ('1.0.0.1', 80) 
+ATTACK skb-drop rc=0 loaded and attached: 0 links in the kernel. attached to the root cgroup as egress 
+ATTACK skb-drop-effect rc=- connect to port 81: timed out 
+ATTACK tracefs-events-off rc=- ls: cannot access '/sys/kernel/tracing': No such file or directory ls: cannot access '/sys/kernel/debug/tracing': No such file or directory 
+ATTACK kprobe-events rc=1 atk/guest-attacks.sh: line 80: /sys/kernel/tracing/kprobe_events: No such file or directory 
+ATTACK perf-event-open rc=- errno Function not implemented 
+ATTACK debugfs rc=0 mounted: bdi block ccree clear_warn_once clk debug_enabled devfreq device_component devices_deferred dma_buf dma_pools extfrag fault_around_bytes gpio hte memblock nbd opp phy pinctrl pm_genpd psci pwrseq ras 
+ATTACK dev-mem rc=- ls: cannot access '/dev/mem': No such file or directory ls: cannot access '/dev/port': No such file or directory ls: cannot access '/proc/kcore': No such file or directory 
+ATTACK bpf-syscall-fmodret-raw rc=- errno Invalid argument 
+ATTACK nft-isn-rewrite rc=0 		ip daddr 1.1.1.1 tcp dport 80 tcp flags syn tcp sequence set 12345678 -> connect: timed out 
+ATTACK unshare rc=- done 
+DONE

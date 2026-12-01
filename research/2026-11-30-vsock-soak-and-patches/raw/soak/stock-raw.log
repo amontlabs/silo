@@ -1,0 +1,16 @@
+ready: ['running', 'active']
+lock: taken after 0 s, load 71.39
+conc 1: 4000 done in 33.8 s, 4000 ok, 0 hang, 0 err
+conc 8: 4000 done in 7.4 s, 4000 ok, 0 hang, 0 err
+conc 32: 4000 done in 6.4 s, 3953 ok, 0 hang, 47 err
+guest vsock sockets at the end: ['8', '      1 ESTAB', '      6 LISTEN', '      1 State', '']
+abort            n=1500   ok=1486   hang=0    err=14   p50=0.247 p95=0.968 p99=6.33 max=38.471
+abortrx          n=1500   ok=1488   hang=0    err=12   p50=0.271 p95=1.074 p99=5.218 max=31.321
+banner           n=1500   ok=1491   hang=0    err=9    p50=3.203 p95=76.92 p99=126.707 max=188.583
+bulk             n=1500   ok=1500   hang=0    err=0    p50=8.373 p95=148.245 p99=239.017 max=340.816
+echo             n=1500   ok=1488   hang=0    err=12   p50=2.239 p95=66.133 p99=106.054 max=181.91
+gclose           n=1500   ok=1500   hang=0    err=0    p50=1.559 p95=36.805 p99=86.456 max=177.071
+slow             n=1500   ok=1500   hang=0    err=0    p50=40.651 p95=134.529 p99=185.538 max=223.555
+ssh-guest-sockets n=1      ok=1      hang=0    err=0    p50=281.613 p95=281.613 p99=281.613 max=281.613
+ssh-ready        n=1      ok=1      hang=0    err=0    p50=1561.932 p95=1561.932 p99=1561.932 max=1561.932
+sshbanner        n=1500   ok=1500   hang=0    err=0    p50=23.187 p95=272.819 p99=489.492 max=617.233

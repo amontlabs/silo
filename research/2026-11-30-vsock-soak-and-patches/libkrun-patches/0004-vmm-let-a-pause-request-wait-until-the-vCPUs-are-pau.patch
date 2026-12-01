@@ -1,0 +1,100 @@
+From efdfdd51882c7d622901696e8863c04842de0b07 Mon Sep 17 00:00:00 2001
+From: sb4 <sb4@localhost>
+Date: Mon, 30 Nov 2026 12:32:02 +0100
+Subject: [PATCH 04/15] vmm: let a pause request wait until the vCPUs are
+ paused
+
+VmmHandle::pause() only queues VmCtl::Pause for the event loop and
+returns, so a caller that copies the disk right after it may copy
+while the vCPUs still run. pause_wait() queues the pause and then
+VmCtl::Ack, which the event loop answers once every request before it
+has been carried out, so it returns with every vCPU frozen.
+resume_wait() does the same for resume. Device worker threads are not
+stopped by either.
+---
+ src/libkrun/src/api/vmm_builder.rs | 34 ++++++++++++++++++++++++++++++
+ src/libkrun/src/vmm/mod.rs         |  6 ++++++
+ src/libkrun/src/vmm/tests.rs       |  1 +
+ 3 files changed, 41 insertions(+)
+
+diff --git a/src/libkrun/src/api/vmm_builder.rs b/src/libkrun/src/api/vmm_builder.rs
+index 716aa2e4..55e9487f 100644
+--- a/src/libkrun/src/api/vmm_builder.rs
++++ b/src/libkrun/src/api/vmm_builder.rs
+@@ -302,6 +302,40 @@ impl VmmHandle {
+         Err(VmmError::FeatureDisabled())
+     }
+ 
++    /// Pause the VM and return once every vCPU is frozen, or fail after `timeout_ms`.
++    ///
++    /// [`VmmHandle::pause`] only queues the request; this one waits until the event loop has
++    /// carried it out, so that what follows (a copy of the disk, for example) runs with no vCPU
++    /// executing. Devices' worker threads are not stopped: a request the guest queued before
++    /// the pause can still complete.
++    pub fn pause_wait(&self, timeout_ms: u32) -> Result<(), VmmError> {
++        self.pause()?;
++        self.ack(timeout_ms)
++    }
++
++    /// Resume the VM and return once every vCPU runs again, or fail after `timeout_ms`.
++    pub fn resume_wait(&self, timeout_ms: u32) -> Result<(), VmmError> {
++        self.resume()?;
++        self.ack(timeout_ms)
++    }
++
++    fn ack(&self, timeout_ms: u32) -> Result<(), VmmError> {
++        #[cfg(any(target_os = "macos", target_os = "linux"))]
++        {
++            let (tx, rx) = crossbeam_channel::bounded(1);
++            self.vm_ctl_tx
++                .send(VmCtl::Ack(tx))
++                .map_err(|e| VmmError::Internal(format!("ack: {e}")))?;
++            rx.recv_timeout(std::time::Duration::from_millis(timeout_ms.into()))
++                .map_err(|e| VmmError::Internal(format!("ack: {e}")))
++        }
++        #[cfg(target_os = "windows")]
++        {
++            let _ = timeout_ms;
++            Err(VmmError::FeatureDisabled())
++        }
++    }
++
+     /// Signal the guest to perform an orderly ACPI shutdown.
+     ///
+     /// This requires [`VmmBuilder::shutdown_support`] to have been enabled
+diff --git a/src/libkrun/src/vmm/mod.rs b/src/libkrun/src/vmm/mod.rs
+index 422bd608..d2ae24bb 100644
+--- a/src/libkrun/src/vmm/mod.rs
++++ b/src/libkrun/src/vmm/mod.rs
+@@ -229,6 +229,8 @@ enum VcpuRunState {
+ pub enum VmCtl {
+     Pause,
+     Resume,
++    /// Answered once every request queued before it has been carried out.
++    Ack(Sender<()>),
+ }
+ 
+ impl Vmm {
+@@ -617,6 +619,10 @@ impl Subscriber for Vmm {
+                 let res = match req {
+                     VmCtl::Pause => self.pause(),
+                     VmCtl::Resume => self.resume(),
++                    VmCtl::Ack(ref tx) => {
++                        let _ = tx.send(());
++                        Ok(())
++                    }
+                 };
+                 if let Err(e) = res {
+                     error!("vm {req:?} failed: {e}");
+diff --git a/src/libkrun/src/vmm/tests.rs b/src/libkrun/src/vmm/tests.rs
+index 4b588b15..c09666de 100644
+--- a/src/libkrun/src/vmm/tests.rs
++++ b/src/libkrun/src/vmm/tests.rs
+@@ -91,6 +91,7 @@ fn check_terminal_responses(test_name: &str, control: VmCtl) {
+     match control {
+         VmCtl::Pause => vmm.pause().unwrap(),
+         VmCtl::Resume => vmm.resume().unwrap(),
++        VmCtl::Ack(_) => unreachable!("only pause and resume reach the vCPUs"),
+     }
+     panic!("VM control returned after a terminal vCPU response");
+ }

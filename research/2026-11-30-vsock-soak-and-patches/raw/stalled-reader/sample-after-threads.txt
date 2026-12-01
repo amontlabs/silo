@@ -1,0 +1,12 @@
+24:    1577 Thread_12143745   DispatchQueue_1: com.apple.main-thread  (serial)
+32:    1577 Thread_12143749: com.apple.virtualization.thread.virtual-clock
+39:    1577 Thread_12143750: balloon reclaim
+52:    1577 Thread_12143751: fc_vcpu 0
+66:    1577 Thread_12143752: fc_vcpu 1
+80:    1577 Thread_12143753: fc_vcpu 2
+94:    1577 Thread_12143754: fc_vcpu 3
+106:    1577 Thread_12143755: vmm worker
+119:    1577 Thread_12143756
+124:    1577 Thread_12143762
+135:    1577 Thread_12143763: block worker
+144:    1577 Thread_12144240: vsock timesync

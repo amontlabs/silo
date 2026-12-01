@@ -1,0 +1,18 @@
+== clients
+  ok    curl (x86_64-apple-darwin25.0) libcurl/8.7.1 (SecureTransport) Li, trusting Silo's authority: the host gets the value, the program reads its placeholder back (TLSv1.3 TLS_CHACHA20_POLY1305_SHA256)
+  ok    curl (x86_64-apple-darwin25.0) libcurl/8.7.1 (SecureTransport) Li, not trusting it: no request reaches the host, and the record says certificate-refused (unknown_ca)
+  ok    Python 3.14.0 OpenSSL 3.6.5 29 Sep 2026, trusting Silo's authority: the host gets the value, the program reads its placeholder back (TLSv1.3 TLS_AES_256_GCM_SHA384)
+  ok    Python 3.14.0 OpenSSL 3.6.5 29 Sep 2026, not trusting it: no request reaches the host, and the record says certificate-refused (unknown_ca)
+  ok    Python 3.13.8 OpenSSL 3.6.5 29 Sep 2026, trusting Silo's authority: the host gets the value, the program reads its placeholder back (TLSv1.3 TLS_AES_256_GCM_SHA384)
+  ok    Python 3.13.8 OpenSSL 3.6.5 29 Sep 2026, not trusting it: no request reaches the host, and the record says certificate-refused (unknown_ca)
+  ok    Python 3.12.10 OpenSSL 3.0.16 11 Feb 2025, trusting Silo's authority: the host gets the value, the program reads its placeholder back (TLSv1.3 TLS_AES_256_GCM_SHA384)
+  ok    Python 3.12.10 OpenSSL 3.0.16 11 Feb 2025, not trusting it: no request reaches the host, and the record says certificate-refused (unknown_ca)
+  ok    Node v26.10.0 OpenSSL 3.5.8, trusting Silo's authority: the host gets the value, the program reads its placeholder back (TLSv1.3 TLS_AES_256_GCM_SHA384)
+  ok    Node v26.10.0 OpenSSL 3.5.8, not trusting it: no request reaches the host, and the record says closed-after-certificate
+  ok    Bun 1.3.14, trusting Silo's authority: the host gets the value, the program reads its placeholder back (TLSv1.3 TLS_AES_128_GCM_SHA256)
+  ok    Bun 1.3.14, not trusting it: no request reaches the host, and the record says closed-after-certificate
+  ok    deno 2.2.9 (stable, release, aarch64-apple-darwin) (rustls), trusting Silo's authority: the host gets the value, the program reads its placeholder back (TLSv1.3 TLS_AES_256_GCM_SHA384)
+  ok    deno 2.2.9 (stable, release, aarch64-apple-darwin) (rustls), not trusting it: no request reaches the host, and the record says closed-after-certificate
+  ok    go1.25.0 (crypto/tls), trusting Silo's authority: the host gets the value, the program reads its placeholder back (TLSv1.3 TLS_AES_128_GCM_SHA256)
+  ok    go1.25.0 (crypto/tls), not trusting it: no request reaches the host, and the record says certificate-refused (bad_certificate)
+-- clients: 16 of 16 held

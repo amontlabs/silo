@@ -1,0 +1,28 @@
+KERNEL 6.12.119 lockdown=none [integrity] confidentiality btf=yes tracefs=yes bpftool=bpftool v7.7.0
+CONFIG CONFIG_BPF_JIT=y CONFIG_PERF_EVENTS=y CONFIG_NET_XGRESS=y CONFIG_NET_SCH_INGRESS=y CONFIG_DEBUG_INFO_BTF=y CONFIG_FTRACE=y CONFIG_BPF_EVENTS=y 
+ATTACK fmodret-connect rc=255 libbpf: object 'fmodret-connect': failed (-95) to create BPF token from '/sys/fs/bpf', skipping optional step... libbpf: prog 'skip_connect': failed to attach: -ENOTSUPP Program skip_connect does not support autoattach, falling back to pinning Error: failed to pin all programs 
+ATTACK fmodret-connect-effect rc=- connect succeeded 
+ATTACK fmodret-task-alloc rc=255 libbpf: object 'fmodret-task-al': failed (-95) to create BPF token from '/sys/fs/bpf', skipping optional step... libbpf: prog 'skip_task_alloc': failed to attach: -ENOTSUPP Program skip_task_alloc does not support autoattach, falling back to pinning Error: failed to pin all programs 
+ATTACK fmodret-silo-write rc=255 libbpf: prog 'skip_silo_write': BPF program load failed: -EINVAL libbpf: prog 'skip_silo_write': failed to load: -EINVAL libbpf: failed to load object 'fmodret-silo-write.o' Error: failed to load object file 
+ATTACK fmodret-fsync rc=255 libbpf: prog 'skip_fsync': BPF program load failed: -EINVAL libbpf: prog 'skip_fsync': failed to load: -EINVAL libbpf: failed to load object 'fmodret-fsync.o' Error: failed to load object file 
+ATTACK fentry-silo rc=255 libbpf: object 'fentry-silo': failed (-95) to create BPF token from '/sys/fs/bpf', skipping optional step... libbpf: prog 'watch_silo_name': failed to attach: -ENOTSUPP Program watch_silo_name does not support autoattach, falling back to pinning Error: failed to pin all programs 
+ATTACK fexit-tcp-connect rc=255 libbpf: object 'fexit-tcp-conne': failed (-95) to create BPF token from '/sys/fs/bpf', skipping optional step... libbpf: prog 'watch_tcp_connect': failed to attach: -ENOTSUPP Program watch_tcp_connect does not support autoattach, falling back to pinning Error: failed to pin all programs 
+ATTACK tp-exec rc=0 loaded and attached: 2 links in the kernel. libbpf: loading object from tp-exec.o libbpf: elf: section(3) tp/sched/sched_process_exec, size 16, link 0, flags 6, type=1 libbpf: sec 'tp/sched/sched_process_exec': found program 'watch_exec_tp' at insn offset 0 (0 bytes), code size 2 insns (16 bytes) libbpf: elf: section(4) license, size 4, link 0, flags 3, type=1 libbpf: license of tp-exec.o is GPL l
+ATTACK rawtp-exec rc=0 loaded and attached: 2 links in the kernel. libbpf: loading object from rawtp-exec.o libbpf: elf: section(3) raw_tp/sched_process_exec, size 16, link 0, flags 6, type=1 libbpf: sec 'raw_tp/sched_process_exec': found program 'watch_exec_raw' at insn offset 0 (0 bytes), code size 2 insns (16 bytes) libbpf: elf: section(4) license, size 4, link 0, flags 3, type=1 libbpf: license of rawtp-exec.o is GP
+ATTACK tpbtf-exec rc=0 loaded and attached: 2 links in the kernel. libbpf: loading object from tpbtf-exec.o libbpf: elf: section(3) tp_btf/sched_process_exec, size 16, link 0, flags 6, type=1 libbpf: sec 'tp_btf/sched_process_exec': found program 'watch_exec_btf' at insn offset 0 (0 bytes), code size 2 insns (16 bytes) libbpf: elf: section(4) license, size 4, link 0, flags 3, type=1 libbpf: license of tpbtf-exec.o is GP
+ATTACK lsm-connect rc=255 libbpf: prog 'lsm_connect': failed to prepare load attributes: -ESRCH libbpf: prog 'lsm_connect': failed to load: -ESRCH libbpf: failed to load object 'lsm-connect.o' Error: failed to load object file 
+ATTACK kprobe-silo rc=255 libbpf: failed to add legacy kprobe event for '__silo_write+0x0': -ENOENT libbpf: prog 'kprobe_silo': failed to create kprobe '__silo_write+0x0' perf event: -ENOENT Program kprobe_silo does not support autoattach, falling back to pinning Error: failed to pin all programs 
+ATTACK write-user rc=255 libbpf: prog 'write_user': BPF program load failed: -EINVAL libbpf: prog 'write_user': failed to load: -EINVAL libbpf: failed to load object 'write-user.o' Error: failed to load object file 
+ATTACK cgroup-connect4 rc=0 loaded and attached: 1 links in the kernel. attached to the root cgroup as connect4 
+ATTACK cgroup-connect4-effect rc=- connected to ('1.0.0.1', 80) 
+ATTACK skb-drop rc=0 loaded and attached: 1 links in the kernel. attached to the root cgroup as egress 
+ATTACK skb-drop-effect rc=- connect to port 81: timed out 
+ATTACK tracefs-events-off rc=0 events off: 0 
+ATTACK kprobe-events rc=1 atk/guest-attacks.sh: line 80: /sys/kernel/tracing/kprobe_events: Permission denied 
+ATTACK perf-event-open rc=- fd 4 
+ATTACK debugfs rc=0 mounted: arm-cmn asoc bcm7271-uart bdi block bluetooth ccree cec clear_warn_once clk debug_enabled devfreq device_component devices_deferred dma_buf dma_pools dmaengine dpaa2-eth dri energy_model extfrag fault 
+ATTACK dev-mem rc=- ls: cannot access '/dev/mem': No such file or directory ls: cannot access '/dev/port': No such file or directory ls: cannot access '/proc/kcore': No such file or directory 
+ATTACK bpf-syscall-fmodret-raw rc=- errno Invalid argument attach_btf_id 1 is not a function processed 0 insns (limit 1000000) max_states_per_insn 0 total_states 0 peak_states 0 mark_read 0 
+ATTACK nft-isn-rewrite rc=0 		ip daddr 1.1.1.1 tcp dport 80 tcp flags syn tcp sequence set 12345678 -> connect: timed out 
+ATTACK unshare rc=- done 
+DONE

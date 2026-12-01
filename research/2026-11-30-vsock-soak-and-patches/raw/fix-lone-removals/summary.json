@@ -1,0 +1,10 @@
+{
+ "trials": 400,
+ "stuck": 0,
+ "rescued": 0,
+ "eof_s_min": 5.001,
+ "eof_s_median": 5.015,
+ "eof_s_max": 5.065,
+ "helper": "/tmp/silo-r1-vsock/soak-fix/bin/soak-helper",
+ "rust_log": "warn,krun_devices::virtio::vsock::reaper=debug,krun_devices::virtio::vsock::muxer=info"
+}

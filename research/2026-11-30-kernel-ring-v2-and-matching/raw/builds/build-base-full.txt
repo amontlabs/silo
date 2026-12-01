@@ -1,0 +1,7 @@
+name base-full
+seconds 677.186832334
+jobs 10
+image_bytes 93270528
+vmlinux_bytes 1026177704
+sha256 6a2e14ea9ea47a0b4766402d0d1f3879d10353e325b3f62471ab72cafd246d02
+gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0

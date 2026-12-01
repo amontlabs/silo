@@ -1,0 +1,21 @@
+[2026-11-30T21:59:51.058541Z DEBUG krun_devices::virtio::vsock::reaper] removing proxy: 21475340398053
+[2026-11-30T21:59:51.058576Z DEBUG krun_devices::virtio::vsock::reaper] remainig proxies: 6
+[2026-11-30T21:59:57.053885Z WARN  krun_devices::virtio::vsock::muxer_thread] deferring proxy removal: 21475065246776
+[2026-11-30T21:59:57.054286Z INFO  krun_devices::virtio::vsock::muxer] deferring proxy removal: 21475065246776
+[2026-11-30T22:00:02.058824Z DEBUG krun_devices::virtio::vsock::reaper] removing proxy: 21475065246776
+[2026-11-30T22:00:02.058864Z DEBUG krun_devices::virtio::vsock::reaper] remainig proxies: 6
+[2026-11-30T22:00:08.056297Z WARN  krun_devices::virtio::vsock::muxer_thread] deferring proxy removal: 21476369641466
+[2026-11-30T22:00:08.058417Z INFO  krun_devices::virtio::vsock::muxer] deferring proxy removal: 21476369641466
+[2026-11-30T22:00:13.065023Z DEBUG krun_devices::virtio::vsock::reaper] removing proxy: 21476369641466
+[2026-11-30T22:00:13.065237Z DEBUG krun_devices::virtio::vsock::reaper] remainig proxies: 6
+[2026-11-30T22:00:19.058484Z WARN  krun_devices::virtio::vsock::muxer_thread] deferring proxy removal: 21475175656953
+[2026-11-30T22:00:19.063320Z INFO  krun_devices::virtio::vsock::muxer] deferring proxy removal: 21475175656953
+[2026-11-30T22:00:34.061576Z INFO  krun_devices::virtio::vsock::muxer] deferring proxy removal: 21485840840979
+[2026-11-30T22:00:34.062136Z DEBUG krun_devices::virtio::vsock::reaper] removing proxy: 21475175656953
+[2026-11-30T22:00:34.062154Z DEBUG krun_devices::virtio::vsock::reaper] remainig proxies: 7
+[2026-11-30T22:00:39.068877Z DEBUG krun_devices::virtio::vsock::reaper] removing proxy: 21485840840979
+[2026-11-30T22:00:39.068909Z DEBUG krun_devices::virtio::vsock::reaper] remainig proxies: 6
+[2026-11-30T22:00:40.070787Z WARN  krun_devices::virtio::vsock::muxer_thread] deferring proxy removal: 21477471807605
+[2026-11-30T22:00:40.071005Z INFO  krun_devices::virtio::vsock::muxer] deferring proxy removal: 21477471807605
+[2026-11-30T22:00:45.076720Z DEBUG krun_devices::virtio::vsock::reaper] removing proxy: 21477471807605
+[2026-11-30T22:00:45.076891Z DEBUG krun_devices::virtio::vsock::reaper] remainig proxies: 6

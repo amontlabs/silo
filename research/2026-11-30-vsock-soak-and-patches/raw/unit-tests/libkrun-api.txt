@@ -1,0 +1,8 @@
+test api::device_builders::block_write_hook_tests::a_return_of_2_drops_a_discard ... ok
+test api::device_builders::block_write_hook_tests::asking_for_bytes_needs_a_written_hook ... ok
+test api::device_builders::block_write_hook_tests::c_hook_is_called_with_its_user_pointer_and_its_return_is_kept ... ok
+test api::device_builders::block_write_hook_tests::null_hook_is_refused ... ok
+test vmm::builder::tests::test_create_guest_memory_places_the_silo_ring_after_ram ... ok
+test vmm::tests::test_pause_handles_terminal_responses ... ok
+test vmm::tests::test_resume_handles_terminal_responses ... ok
+test result: ok. 45 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s

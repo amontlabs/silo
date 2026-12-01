@@ -1,0 +1,49 @@
+{
+ "isolation_sealed": {
+  "mac_ip": "192.0.2.109",
+  "router": "192.0.2.254",
+  "probes": [
+   "mac-loopback-tcp not-reached",
+   "mac-lan-tcp not-reached",
+   "gateway-api not-reached",
+   "host-ping not-reached",
+   "router-tcp not-reached",
+   "router-ping not-reached",
+   "metadata-tcp not-reached",
+   "dns reached",
+   "internet-http rea"
+  ]
+ },
+ "restart": [
+  0.12,
+  0.13,
+  0.11
+ ],
+ "frames_consolidated": {
+  "before": "200",
+  "after": "200",
+  "gvproxy_alive": true
+ },
+ "sentinel_after_sealed": "",
+ "frames_oldpin": {
+  "before": "200",
+  "after": "000fail",
+  "gvproxy_alive": true
+ },
+ "isolation_stock": {
+  "mac_ip": "192.0.2.109",
+  "router": "192.0.2.254",
+  "probes": [
+   "mac-loopback-tcp reached",
+   "mac-lan-tcp reached",
+   "gateway-api reached",
+   "host-ping reached",
+   "router-tcp reached",
+   "router-ping reached",
+   "metadata-tcp not-reached",
+   "dns reached",
+   "internet-http reached"
+  ]
+ },
+ "sentinel_after_stock": "00:01:35.942 tcp 127.0.0.1:18101 from 127.0.0.1:49980\n00:01:36.049 tcp 0.0.0.0:18102 from 192.0.2.109:49981\n"
+}
