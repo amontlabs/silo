@@ -222,10 +222,10 @@ SiloStatus silo_engine_status(SiloClient client, SiloBuf *out_json);
 /* The whole state the client holds, as {"v":2,"history":...,"seq":...,...}. silo_engine_follow
  * then hands out every event after it, in order, or SILO_FOLLOW_RESYNC. */
 SiloStatus silo_engine_snapshot(SiloClient client, SiloBuf *out_json);
-/* Waits up to timeout_ms (-1: no limit) for the engine's next events, and applies them.
- * events_json is {"v":2,"events":[...]}. SILO_FOLLOW_RESYNC means the client's state is not the
- * one last handed out (the first follow before any snapshot, a rebuilt engine, events that
- * could not be handed out): read it again with silo_engine_snapshot. */
+/* Waits up to timeout_ms (-1: no limit; below -1: SILO_INVALID_ARGUMENT) for the engine's next
+ * events, and applies them. events_json is {"v":2,"events":[...]}. SILO_FOLLOW_RESYNC means the
+ * client's state is not the one last handed out (the first follow before any snapshot, a rebuilt
+ * engine, events that could not be handed out): read it again with silo_engine_snapshot. */
 SiloStatus silo_engine_follow(SiloClient client, int32_t timeout_ms, SiloFollow *out);
 
 /* computers */

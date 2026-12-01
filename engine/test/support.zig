@@ -196,14 +196,26 @@ pub fn waitIdle(data: []const u8) !void {
     }
 }
 
-/// An engine a test scripts: it speaks protocol v1 on the socket of a data directory and sends
-/// what the test tells it to, right or wrong. For clients that must cope with an engine that
-/// misbehaves, which the real one never does.
+/// What a `FakeEngine` does with one request it gets.
+pub const RequestAnswer = union(enum) {
+    /// Closes the connection unanswered: as an engine that stopped once the call was carried out.
+    close,
+    /// Answers with this reply, under the request's number.
+    reply: api.Reply,
+    /// Answers with a reply whose body does not read.
+    garbage,
+};
+
+/// An engine a test scripts: it speaks the engine's protocol on the socket of a data directory
+/// and sends what the test tells it to, right or wrong. For clients that must cope with an engine
+/// that misbehaves, which the real one never does.
 pub const FakeEngine = struct {
     gpa: std.mem.Allocator,
     listen_fd: sys.Fd,
     thread: std.Thread,
     stop_requested: std.atomic.Value(bool) = .init(false),
+    /// Set by `closeConnections`, and cleared once every connection is closed.
+    close_requested: std.atomic.Value(bool) = .init(false),
     mutex: sys.Mutex = .{},
     /// The whole state it answers a snapshot with. Changed only with `mutex` held.
     projection: *core.projection.Projection,
@@ -215,6 +227,14 @@ pub const FakeEngine = struct {
     roles_len: usize = 0,
     conns: [8]sys.Fd = @splat(-1),
     buf: *socket.FrameBuf,
+    /// What it does with the n-th request it gets. Past the list, a request is refused with
+    /// `not_supported_in_mvp`.
+    requests: []const RequestAnswer = &.{},
+    requests_seen: usize = 0,
+    /// The session and the number of each of the first requests it got, in order.
+    seen: [16][2]u64 = undefined,
+    /// Sessions are numbered from 1, in the order of the registers.
+    registers_seen: u64 = 0,
 
     pub fn start(gpa: std.mem.Allocator, data: [:0]const u8, history: api.HistoryId, follows: []const []const api.EventRecord) !*FakeEngine {
         var run_buf: sys.PathBuf = undefined;
@@ -258,6 +278,21 @@ pub const FakeEngine = struct {
         return out[0..self.roles_len];
     }
 
+    /// Makes it answer the requests it gets as `answers` say, in order. Called before any comes.
+    pub fn answerRequests(self: *FakeEngine, answers: []const RequestAnswer) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.requests = answers;
+    }
+
+    /// The session and number of every request it got so far, up to the first 16.
+    pub fn requestsSeen(self: *FakeEngine, out: *[16][2]u64) []const [2]u64 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        out.* = self.seen;
+        return out[0..@min(self.requests_seen, out.len)];
+    }
+
     /// How many `follow` messages it got so far.
     pub fn followsSeen(self: *FakeEngine) usize {
         self.mutex.lock();
@@ -270,6 +305,13 @@ pub const FakeEngine = struct {
         return self.followsSeen() >= 2;
     }
 
+    /// Closes every connection it holds, as an engine closes the connections that sat idle too
+    /// long, and returns once they are closed.
+    pub fn closeConnections(self: *FakeEngine) void {
+        self.close_requested.store(true, .release);
+        while (self.close_requested.load(.acquire)) sys.sleepMs(2);
+    }
+
     /// Moves the whole state it answers with to event `seq`.
     pub fn setSeq(self: *FakeEngine, seq: u64) void {
         self.mutex.lock();
@@ -279,6 +321,13 @@ pub const FakeEngine = struct {
 
     fn serve(self: *FakeEngine) void {
         while (!self.stop_requested.load(.acquire)) {
+            if (self.close_requested.load(.acquire)) {
+                for (&self.conns) |*slot| {
+                    if (slot.* >= 0) sys.close(slot.*);
+                    slot.* = -1;
+                }
+                self.close_requested.store(false, .release);
+            }
             var fds: [9]std.c.pollfd = undefined;
             fds[0] = .{ .fd = self.listen_fd, .events = std.c.POLL.IN, .revents = 0 };
             var n: usize = 1;
@@ -335,8 +384,9 @@ pub const FakeEngine = struct {
                 try socket.sendMessage(fd, self.buf, .welcome, 0, 0, &welcome);
             },
             .register => {
-                const registered: api.Registered = .{ .session = @fromBackingInt(1) };
-                try socket.sendMessage(fd, self.buf, .registered, 1, 0, &registered);
+                self.registers_seen += 1;
+                const registered: api.Registered = .{ .session = @fromBackingInt(self.registers_seen) };
+                try socket.sendMessage(fd, self.buf, .registered, self.registers_seen, 0, &registered);
             },
             .read => try self.sendState(fd),
             .follow => {
@@ -356,10 +406,24 @@ pub const FakeEngine = struct {
                 }
             },
             .request => {
-                const reply = try self.gpa.create(api.ReplyBody);
-                defer self.gpa.destroy(reply);
-                reply.* = .{ .call = .{ .refused = .not_supported_in_mvp } };
-                try socket.sendMessage(fd, self.buf, .reply, msg.header.session, msg.header.number, reply);
+                const nth = self.requests_seen;
+                self.requests_seen += 1;
+                if (nth < self.seen.len) self.seen[nth] = .{ msg.header.session, msg.header.number };
+                const answer: RequestAnswer = if (nth < self.requests.len) self.requests[nth] else .{ .reply = .{ .refused = .not_supported_in_mvp } };
+                switch (answer) {
+                    .close => return error.Closed,
+                    .garbage => {
+                        // A reply of a case the protocol does not have.
+                        self.buf[api.header_size] = 0xff;
+                        try socket.sendRaw(fd, self.buf, .reply, msg.header.session, msg.header.number, 1);
+                    },
+                    .reply => |r| {
+                        const reply = try self.gpa.create(api.ReplyBody);
+                        defer self.gpa.destroy(reply);
+                        reply.* = .{ .call = r };
+                        try socket.sendMessage(fd, self.buf, .reply, msg.header.session, msg.header.number, reply);
+                    },
+                }
             },
             .welcome, .registered, .reply, .state, .events, .resync, .error_msg => return error.Closed,
         }

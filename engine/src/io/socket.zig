@@ -205,13 +205,17 @@ pub fn sendSome(fd: Fd, bytes: []const u8) SendError!usize {
 }
 
 pub const PollError = error{PollFailed};
+/// A wait of `pollReadable`, whose time comes from its caller, fails by name on a time no wait
+/// has.
+pub const WaitError = PollError || error{InvalidTimeout};
 
 /// Whether a read of `fd` would not wait, within `timeout_ms` (-1 waits for ever): it has bytes,
 /// its peer closed, or its socket holds an error, which the read then returns. A descriptor that
 /// is not open, and a `poll` that fails, are `PollFailed`, never readable. An interrupted wait
-/// goes on for the time left.
-pub fn pollReadable(fd: Fd, timeout_ms: i32) PollError!bool {
-    std.debug.assert(timeout_ms >= -1);
+/// goes on for the time left. A time below -1 is `InvalidTimeout`, and nothing is waited for: it
+/// comes from the caller, and a caller's mistake never stops the process.
+pub fn pollReadable(fd: Fd, timeout_ms: i32) WaitError!bool {
+    if (timeout_ms < -1) return error.InvalidTimeout;
     const deadline: ?u64 = if (timeout_ms > 0)
         (sys.tryAwakeNs() catch |err| switch (err) {
             error.ClockFailed => return error.PollFailed,
@@ -498,6 +502,9 @@ test "a wait on a descriptor that is not open fails, and is never readable" {
     try std.testing.expectEqual(@as(c_int, 0), c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &fds));
     defer sys.close(fds[0]);
     try std.testing.expect(!try pollReadable(fds[1], 0));
+    // A time no wait has is refused by name, before anything is waited for.
+    try std.testing.expectError(error.InvalidTimeout, pollReadable(fds[1], -2));
+    try std.testing.expectError(error.InvalidTimeout, pollReadable(fds[1], std.math.minInt(i32)));
     try sendAll(fds[0], "x");
     try std.testing.expect(try pollReadable(fds[1], 1000));
     sys.close(fds[1]);
