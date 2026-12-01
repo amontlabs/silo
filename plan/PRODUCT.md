@@ -6,20 +6,47 @@ and does not repeat them: `plan show <id>` gives each one.
 
 ## Thesis
 
-Most agent tooling treats agents like semi-trusted teammates: it asks for approval on every step,
-runs uncertain classifiers inside the user's laptop to police the agent live, or trusts logs and
-hooks that live inside the same environment the agent controls. That both limits what agents can do
-and leaves no real ground truth or boundary underneath.
+Agents are inherently non-deterministic, yet most agent tooling treats them like semi-trusted
+teammates: it interrupts every step for approval, runs uncertain classifiers inside the user's
+laptop to police the agent live, or trusts hooks and logs that live inside the same environment the
+agent controls. Stacking probabilistic guesses on top of a probabilistic agent yields unpredictable
+behavior; placing deterministic hooks inside the guest still leaves them within reach of an agent
+with full access. Neither gives ground truth or a boundary that holds.
 
-Silo treats agents as untrusted tools. Your usual agents and tools run with full access inside
-isolated macOS and Linux virtual machines (`full-access-inside`, `computers-are-peers`), while Silo
-stays strictly outside the network and virtual disk edges where nothing inside can reach
-(`one-position`). From
-that one position, Silo provides untamperable, composable primitives: isolated computers, an
-outside record that separates facts from inside reports and opinions, deterministic boundary rules,
-secrets kept off the computer, and copy-on-write checkpoints and forks (`record`, `boundary`,
-`the-shape`). The engine holds only mechanisms, never domain policy (`mechanism-or-use`), so you can
-verify what happened yourself and build extensions and guardrails upon primitives that hold.
+| | Probabilistic (guesses) | Deterministic (exact rules and facts) |
+|---|---|---|
+| **Inside** (agent can reach or bypass) | Auto-mode classifiers, prompt rules, agent self-summaries | In-guest hooks, local command allowlists |
+| **Outside** (agent cannot reach or alter) | External LLM judges watching logs | **Silo**: isolated computers with untamperable, deterministic primitives outside |
+
+Silo treats agents as untrusted tools and separates raw autonomy inside from predictable,
+deterministic control outside. Your usual agents and tools run with full access inside isolated
+macOS and Linux computers (`full-access-inside`, `computers-are-peers`), while Silo stays strictly
+outside the network and virtual disk edges where nothing inside can reach (`one-position`). From
+that one position, Silo provides untamperable, deterministic, composable primitives: isolated
+computers, an outside record that separates facts from inside reports and opinions, exact boundary
+rules, secrets kept off the computer, and copy-on-write checkpoints and forks (`record`, `boundary`,
+`the-shape`).
+
+## Positioning
+
+Silo is open-source runtime containment and deterministic control infrastructure for autonomous
+agents, not a convenience wrapper around local virtual machines.
+
+- **Predictable guarantees around non-deterministic agents.** Deterministic rules act only on exact
+  outside facts, while Silo's own state machine is a pure deterministic core verified under fault
+  simulation. Probabilistic classifiers still have a place, but strictly outside as isolated
+  extensions limited to protective precautions that can hold, checkpoint, pause or alert and can
+  never grant access or destroy data (`less-sure-less-power`, `grant-needs-a-fact-or-you`,
+  `precaution-grants-nothing`).
+- **Untamperable by position, not by convention.** Because the network edge, virtual disk journal,
+  secret swap and recorder all run outside the guest address space, an agent with full access inside
+  cannot inspect, silence or forge what Silo sees or enforces (`one-position`,
+  `facts-before-reports`).
+- **Primitives to build upon, not one opinionated wrapper.** Like cryptographic primitives replaced
+  self-reported trust with independent verification, Silo's engine holds only mechanisms and never
+  domain policy (`mechanism-or-use`, `mechanism-not-use`). Anyone (you, your agents or external
+  tools) can verify what actually happened from the outside record and compose custom validation,
+  budgets, deploy guards or AI control extensions upon a solid, untamperable base.
 
 ## For
 
