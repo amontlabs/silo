@@ -487,6 +487,36 @@ private struct ComputerActionsButton: View {
     }
 }
 
+/// What the last check of a record's chain of hashes says, as the workspace words it. A check
+/// that failed to answer is said first: its state still holds the answer of an older check,
+/// which no longer stands. The head read beside it is named only when it is the last line the
+/// check covered.
+enum RecordVerifyStatus: Equatable {
+    case intact(text: String, help: String)
+    case failed(text: String, help: String)
+    case unsupported(String)
+    case unreadable(String)
+
+    static func of(_ verify: LoadState<RecordVerify>?, head: RecordHead?) -> RecordVerifyStatus? {
+        guard let verify else { return nil }
+        if let error = verify.error { return .unreadable(error.userMessage) }
+        if let reason = verify.unsupportedReason { return .unsupported(reason) }
+        guard let result = verify.value else { return nil }
+        if result.ok {
+            let text = result.checkedLines == 1 ? "Intact · 1 line" : "Intact · \(result.checkedLines.formatted()) lines"
+            let help = head.flatMap { $0.seq == result.checkedLines ? "Chain intact, head \($0.hash.prefix(12))…" : nil }
+                ?? "Chain of hashes intact"
+            return .intact(text: text, help: help)
+        }
+        return .failed(text: failureText(result), help: "Chain of hashes broken")
+    }
+
+    /// What a failed check says, in the menu and in the recorder alike.
+    static func failureText(_ result: RecordVerify) -> String {
+        result.firstBadSeq.map { "Failed at seq \($0)" } ?? "Record failed verification"
+    }
+}
+
 /// Checks the record's chain of hashes and reads its head, and says what the engine answered
 /// under the row. The menu stays open while it checks. The head hash is in the tooltip, not on
 /// screen.
@@ -520,29 +550,18 @@ private struct VerifyRecordRow: View {
 
     @ViewBuilder
     private func status(verify: LoadState<RecordVerify>?, head: RecordHead?) -> some View {
-        if let result = verify?.value {
-            if result.ok {
-                line(
-                    symbol: "checkmark.circle.fill", color: palette.emeraldText, textColor: palette.ink2,
-                    text: result.checkedLines == 1 ? "Intact · 1 line" : "Intact · \(result.checkedLines.formatted()) lines",
-                    help: "The record's chain of hashes is intact" + headText(head))
-            } else {
-                line(
-                    symbol: "xmark.octagon.fill", color: palette.crimsonText, textColor: palette.crimsonText,
-                    text: result.firstBadSeq.map { "Failed at seq \($0)" } ?? "Failed",
-                    help: "The record's chain of hashes is broken" + headText(head))
-            }
-        } else if let reason = verify?.unsupportedReason {
+        switch RecordVerifyStatus.of(verify, head: head) {
+        case .intact(let text, let help):
+            line(symbol: "checkmark.circle.fill", color: palette.emeraldText, textColor: palette.ink2, text: text, help: help)
+        case .failed(let text, let help):
+            line(symbol: "xmark.octagon.fill", color: palette.crimsonText, textColor: palette.crimsonText, text: text, help: help)
+        case .unsupported(let reason):
             line(symbol: "info.circle", color: palette.ink2, textColor: palette.ink2, text: reason, help: reason)
-        } else if let error = verify?.error {
-            line(
-                symbol: "exclamationmark.triangle", color: palette.crimsonText, textColor: palette.crimsonText,
-                text: error.userMessage, help: error.userMessage)
+        case .unreadable(let message):
+            line(symbol: "exclamationmark.triangle", color: palette.crimsonText, textColor: palette.crimsonText, text: message, help: message)
+        case nil:
+            EmptyView()
         }
-    }
-
-    private func headText(_ head: RecordHead?) -> String {
-        head.map { ". Head line \($0.seq): \($0.hash)" } ?? ""
     }
 
     /// One line under the row, its text lined up with the row's title.
@@ -584,7 +603,7 @@ private struct ForkSheet: View {
 
     var body: some View {
         let state = store.checkpointsByComputer[computer.id]
-        let headerColor: Color? = WorkspaceGlass.isOn(reduceTransparency: reduceTransparency) ? palette.ink2 : nil
+        let headerColor: Color? = WorkspaceGlass.isOn(reduceTransparency: reduceTransparency, highContrast: palette.highContrast) ? palette.ink2 : nil
         let checkpoints = Array(WorkspaceScoping.sortedCheckpoints(store: store, computer: computer.id).reversed())
         let valid = checkpoint.map { id in checkpoints.contains { $0.id == id } } ?? false
         VStack(alignment: .leading, spacing: 12) {
@@ -1622,7 +1641,7 @@ struct WorkspacePopover<Content: View>: View {
         // Wide enough that nothing inside meets the popover's rounded corners.
         .padding(8)
         .frame(width: width, alignment: .leading)
-        if WorkspaceGlass.isOn(reduceTransparency: reduceTransparency) {
+        if WorkspaceGlass.isOn(reduceTransparency: reduceTransparency, highContrast: palette.highContrast) {
             column.environment(\.workspaceOnGlass, true)
         } else {
             column.presentationBackground(palette.elevated)
@@ -1631,11 +1650,10 @@ struct WorkspacePopover<Content: View>: View {
 }
 
 /// Whether workspace popovers and sheets sit on Liquid Glass: on macOS 26, unless the Mac asks
-/// for less transparency.
+/// for less transparency or more contrast.
 enum WorkspaceGlass {
-    static func isOn(reduceTransparency: Bool) -> Bool {
-        if #available(macOS 26, *) { return !reduceTransparency }
-        return false
+    static func isOn(reduceTransparency: Bool, highContrast: Bool) -> Bool {
+        SiloGlass.isEnabled(reduceTransparency: reduceTransparency, highContrast: highContrast)
     }
 }
 
@@ -1670,7 +1688,7 @@ private struct WorkspaceSheetSurface: ViewModifier {
 
     @ViewBuilder
     func body(content: Content) -> some View {
-        if WorkspaceGlass.isOn(reduceTransparency: reduceTransparency) {
+        if WorkspaceGlass.isOn(reduceTransparency: reduceTransparency, highContrast: palette.highContrast) {
             content.environment(\.workspaceOnGlass, true)
         } else {
             content.background(palette.elevated)

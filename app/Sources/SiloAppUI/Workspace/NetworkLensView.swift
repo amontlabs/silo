@@ -59,8 +59,15 @@ struct ComputerSettingsSheet: View {
                     .foregroundStyle(palette.ink)
                     .lineLimit(1)
                     .truncationMode(.middle)
-                StatusBadge(text: "Now", tone: .positive, mono: false)
-                    .help("As the engine has it now, whatever span the workspace shows")
+                // What the sheet holds is the engine's now only while the engine is connected;
+                // otherwise it is what was last read.
+                if store.connectionState.isLive {
+                    StatusBadge(text: "Now", tone: .positive, mono: false)
+                        .help("As the engine has it now")
+                } else {
+                    StatusBadge(text: "Offline", tone: .neutral, mono: false)
+                        .help("Last read from the engine")
+                }
                 Spacer(minLength: 8)
                 IconButton(symbol: "xmark", title: "Close", compact: true, action: onClose)
                     .keyboardShortcut(.cancelAction)
@@ -70,6 +77,9 @@ struct ComputerSettingsSheet: View {
             Hairline()
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
+                    if !store.connectionState.isLive {
+                        WorkspaceNotice(symbol: "bolt.horizontal", text: store.connectionState.userMessage)
+                    }
                     ComputerSettingsGroup(title: "Network", symbol: "network")
                     ModeSection(store: store, computer: row)
                     AllowedHostsSection(store: store, computer: row)
@@ -153,14 +163,13 @@ private struct ReachedSection: View {
     @Environment(\.palette) private var palette
 
     var body: some View {
+        // Only what the record observed in the span: where a host stands on the computer's
+        // lists now is the settings sheet's to say.
         let reached = HostTally.of(span.receiptLines).sorted
-        let lists = store.hostsByComputer[computerId]?.value
-        let allowed = Set(lists?.allowed ?? store.projection?.computer(computerId)?.hosts ?? [])
-        let denied = Set(lists?.denied ?? [])
         VStack(alignment: .leading, spacing: 8) {
             SectionHeader(title: scope.isLive ? "Hosts reached" : "Hosts reached in this receipt") {
                 ActionButton(title: "Computer settings…", symbol: "slider.horizontal.3", role: .ghost, size: .compact, action: onOpenSettings)
-                    .help("Network mode, allowed hosts and ports of this computer")
+                    .help("Network mode, hosts and ports")
             }
             .padding(.horizontal, WorkspaceMetrics.gutter)
             WorkspaceSpanNotices(span: span)
@@ -177,19 +186,13 @@ private struct ReachedSection: View {
             } else {
                 HostTable {
                     ForEach(reached, id: \.host) { item in
-                        let standing: HostStanding? = denied.contains(item.host) ? .denied : (allowed.contains(item.host) ? .allowed : nil)
-                        HostRow(host: item.host, tally: item.entry, mark: .reached, standing: standing) { EmptyView() }
+                        HostRow(host: item.host, tally: item.entry, mark: .reached) { EmptyView() }
                     }
                 }
                 .padding(.horizontal, WorkspaceMetrics.gutter)
             }
         }
     }
-}
-
-/// Where a host the record says was reached stands now, on the computer's current lists.
-private enum HostStanding {
-    case allowed, denied
 }
 
 private struct WorkspaceModeOption: Hashable, Identifiable {
@@ -249,10 +252,12 @@ private struct AllowedHostsSection: View {
 
     var body: some View {
         let lists = store.hostsByComputer[computer.id]
-        let allowed = lists?.value?.allowed ?? computer.hosts
+        // The computer's row in the engine's state, which every change of its list updates; the
+        // lists read on their own are read once and can lag behind it.
+        let allowed = computer.hosts
         VStack(alignment: .leading, spacing: 8) {
             SectionHeader(title: "Allowed hosts", color: onGlass ? palette.ink2 : nil) {
-                if lists?.isLoading == true { BusySpinner(size: 10, color: palette.ink3) }
+                if lists?.isLoading == true { BusySpinner(size: 10, color: onGlass ? palette.ink2 : palette.ink3) }
             }
             HStack(spacing: 6) {
                 SiloTextField(placeholder: "Host, like api.github.com", text: $newHost, compact: true, monospaced: true, onSubmit: allow)
@@ -345,18 +350,24 @@ private struct SeenHostsSection: View {
 
     var body: some View {
         let lists = store.hostsByComputer[computer.id]
-        let allowed = Set(lists?.value?.allowed ?? computer.hosts)
-        let denied = lists?.value?.denied ?? []
+        let allowed = Set(computer.hosts)
+        let denied = (lists?.value?.denied ?? []).filter { !allowed.contains($0) }
         let seen = (lists?.value?.seen ?? []).filter { !allowed.contains($0) && !denied.contains($0) }
         VStack(alignment: .leading, spacing: 8) {
             SectionHeader("Seen and denied", color: onGlass ? palette.ink2 : nil)
-            if let reason = lists?.unsupportedReason {
-                WorkspaceNotice(symbol: "info.circle", text: reason)
-            } else if let error = lists?.error, lists?.value == nil {
+            // A read that failed is said, even over the lists an older read left: those may no
+            // longer stand.
+            if let error = lists?.error {
                 WorkspaceNotice(symbol: "exclamationmark.triangle", text: error.userMessage, tone: .alert)
                 ActionButton(title: "Try again", role: .secondary, size: .compact) {
                     Task { await store.loadHosts(computer: computer.id) }
                 }
+                .disabled(!store.connectionState.isLive || lists?.isLoading == true)
+            }
+            if let reason = lists?.unsupportedReason {
+                WorkspaceNotice(symbol: "info.circle", text: reason)
+            } else if lists?.value == nil, lists?.error != nil {
+                EmptyView()
             } else if lists?.value == nil {
                 if store.connectionState.isLive {
                     WorkspaceLoadingLine(text: "Reading the hosts")
@@ -403,11 +414,10 @@ private struct HostRow<Trailing: View>: View {
     let host: String
     let tally: HostTally.Entry?
     let mark: Mark
-    /// For a host reached: where it stands now on the computer's lists, when it is on one.
-    var standing: HostStanding? = nil
     @ViewBuilder var trailing: Trailing
 
     @Environment(\.palette) private var palette
+    @Environment(\.workspaceOnGlass) private var onGlass
 
     var body: some View {
         HStack(spacing: 8) {
@@ -426,21 +436,7 @@ private struct HostRow<Trailing: View>: View {
             switch mark {
             case .denied: StatusBadge(text: "Denied", tone: .alert, mono: false)
             case .seen: StatusBadge(text: "Seen", tone: .attention, mono: false)
-            case .reached:
-                switch standing {
-                case .denied:
-                    StatusBadge(text: "Denied now", tone: .alert, mono: false)
-                        .help("On the denied list now")
-                case .allowed:
-                    Image(systemName: "checkmark.circle")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(palette.emeraldText)
-                        .help("On the allowed list now")
-                        .accessibilityLabel("Allowed now")
-                case nil:
-                    EmptyView()
-                }
-            case .allowed: EmptyView()
+            case .reached, .allowed: EmptyView()
             }
             Spacer(minLength: 8)
             if let tally {
@@ -472,7 +468,8 @@ private struct HostRow<Trailing: View>: View {
         switch mark {
         case .denied: palette.crimson
         case .seen: palette.amber
-        case .allowed, .reached: palette.ink3
+        // `ink3` holds its contrast only on an opaque surface; on glass it takes `ink2`.
+        case .allowed, .reached: onGlass ? palette.ink2 : palette.ink3
         }
     }
 
@@ -567,6 +564,7 @@ private struct PortRowView: View {
 
     @State private var sending = WorkspaceSending()
     @Environment(\.palette) private var palette
+    @Environment(\.workspaceOnGlass) private var onGlass
 
     var body: some View {
         HStack(spacing: 8) {
@@ -575,7 +573,7 @@ private struct PortRowView: View {
                 .foregroundStyle(palette.ink)
             Image(systemName: "arrow.right")
                 .font(.system(size: 9, weight: .semibold))
-                .foregroundStyle(palette.ink3)
+                .foregroundStyle(onGlass ? palette.ink2 : palette.ink3)
                 .accessibilityHidden(true)
             Text(verbatim: "localhost:\(row.hostPort)")
                 .font(.siloMono(.body))

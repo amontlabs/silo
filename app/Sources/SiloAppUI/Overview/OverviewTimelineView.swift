@@ -1458,7 +1458,10 @@ struct TimelinePaintState: Equatable {
     /// The pieces of line of the receipt being picked, or of the one a click would end on.
     var trail: [TimelinePiece] = []
     var dimmed: Set<TimelineNodeKey> = []
+    /// The ring round the whole pane: Tab reached the timeline.
     var focused = false
+    /// The ring round the selected checkpoint: Tab reached the timeline with it picked.
+    var selectionFocused = false
 
     var hoveredNode: TimelineNodeKey? {
         if case .node(let key)? = hovered { return key }
@@ -1477,6 +1480,7 @@ final class TimelinePaintCache {
         let hovered: TimelineScene.Target?
         let dimmed: Set<TimelineNodeKey>
         let ring: Bool
+        let selectionRing: Bool
     }
 
     private var key: Key?
@@ -1494,7 +1498,7 @@ final class TimelinePaintCache {
 /// the timeline scrolled into view. This view works out what lights and reads only what the
 /// pointer is on; the layer below it reads where the graph is scrolled, so scrolling draws again
 /// without working anything out.
-private struct TimelineCanvas: View {
+struct TimelineCanvas: View {
     let scene: TimelineScene
     let viewport: TimelineViewport
     let selection: TimelineSelection?
@@ -1507,21 +1511,34 @@ private struct TimelineCanvas: View {
 
     var body: some View {
         let hovered = viewport.hovered
-        // The ring round the whole pane says only that Tab has reached the timeline: it shows
-        // while the keyboard moves focus and nothing is picked. A click never draws it, and once
-        // a checkpoint or a computer is picked its own mark shows where the keys act.
-        let ring = focused && selection == nil && KeyboardFocusTracker.shared.isKeyboardNavigating
+        // While the keyboard moves focus, Tab reaching the timeline shows where the keys act: a
+        // ring round the selected checkpoint when one is picked, else round the whole pane. A
+        // click never draws either.
+        let cue = TimelineCanvas.focusCue(
+            focused: focused, selection: selection, isKeyboardNavigating: KeyboardFocusTracker.shared.isKeyboardNavigating)
         let key = TimelinePaintCache.Key(
             generation: scene.generation, selection: selection, compare: compare, hovered: hovered,
-            dimmed: dimmed, ring: ring)
-        let state = cache.state(for: key) { paintState(hovered: hovered, ring: ring) }
+            dimmed: dimmed, ring: cue.pane, selectionRing: cue.checkpoint)
+        let state = cache.state(for: key) { paintState(hovered: hovered, ring: cue.pane, selectionRing: cue.checkpoint) }
         TimelineCanvasLayer(scene: scene, state: state, viewport: viewport)
     }
 
-    private func paintState(hovered: TimelineScene.Target?, ring: Bool) -> TimelinePaintState {
+    /// Which keyboard focus ring the timeline draws: round the selected checkpoint, or round
+    /// the whole pane when nothing or a computer is picked. None unless the timeline has the
+    /// focus and the person moves with the keyboard.
+    static func focusCue(
+        focused: Bool, selection: TimelineSelection?, isKeyboardNavigating: Bool
+    ) -> (pane: Bool, checkpoint: Bool) {
+        guard focused, isKeyboardNavigating else { return (false, false) }
+        if case .checkpoint? = selection { return (false, true) }
+        return (true, false)
+    }
+
+    private func paintState(hovered: TimelineScene.Target?, ring: Bool, selectionRing: Bool) -> TimelinePaintState {
         var state = TimelinePaintState()
         state.hovered = hovered
         state.focused = ring
+        state.selectionFocused = selectionRing
         switch selection {
         case .checkpoint(let key): state.selected = key
         case .lane(let id): state.selectedLane = id
@@ -1837,6 +1854,12 @@ private struct TimelinePainter {
                     let ring = TimelineLayout.nodeSize + (node.isHead ? 13 : 7)
                     let rect = CGRect(x: center.x - ring / 2, y: center.y - ring / 2, width: ring, height: ring)
                     context.stroke(Path(ellipseIn: rect), with: .color(palette.focusRing), lineWidth: Metrics.focusRingWidth)
+                    if state.selectionFocused, key == state.selected {
+                        // The keyboard focus ring, a second ring clear of the selection's, so
+                        // a selected checkpoint with the focus differs from one without it.
+                        let outer = rect.insetBy(dx: -4, dy: -4)
+                        context.stroke(Path(ellipseIn: outer), with: .color(palette.focusRing), lineWidth: Metrics.focusRingWidth)
+                    }
                 }
             }
         }

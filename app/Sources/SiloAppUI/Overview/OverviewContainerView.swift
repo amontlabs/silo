@@ -13,11 +13,6 @@ struct OverviewContainerView: View {
 
     /// True while the timeline shows only the computers that are flagged.
     @State private var flaggedOnly = false
-    /// History shows only entries of these kinds when any is picked.
-    @State private var historyCategories: Set<HistoryCategory> = []
-    /// History shows only entries of these computers when any is picked. Ids belong to one
-    /// history of the engine, so they are dropped when it has another.
-    @State private var historyComputers: Set<UInt64> = []
     @State private var gaps = OverviewGapIndex()
 
     @Environment(\.palette) private var palette
@@ -25,6 +20,8 @@ struct OverviewContainerView: View {
     var body: some View {
         let links = store.projection?.links ?? []
         let flags = OverviewFlags(store: store, gaps: gaps)
+        // History's filters are the store's, so they outlast this view while a computer is open.
+        @Bindable var store = store
 
         VStack(spacing: 0) {
             if !links.isEmpty {
@@ -33,7 +30,7 @@ struct OverviewContainerView: View {
             }
             OverviewModeBar(
                 store: store, flags: flags, flaggedOnly: $flaggedOnly,
-                historyCategories: $historyCategories, historyComputers: $historyComputers,
+                historyCategories: $store.historyCategories, historyComputers: $store.historyComputers,
                 onOpenNewComputer: onOpenNewComputer)
             Hairline()
             Group {
@@ -47,7 +44,7 @@ struct OverviewContainerView: View {
                             onOpenNewComputer: onOpenNewComputer)
                     case .history:
                         OverviewHistoryView(
-                            store: store, categories: historyCategories, computers: historyComputers)
+                            store: store, categories: store.historyCategories, computers: store.historyComputers)
                     }
                 }
             }
@@ -60,12 +57,11 @@ struct OverviewContainerView: View {
         .onChange(of: flags.isEmpty) { _, empty in
             if empty { flaggedOnly = false }
         }
-        .onChange(of: store.projection?.history) { historyComputers = [] }
         // A computer the store was asked to narrow History to becomes one of the picked
         // computers, so one set of filters says what History shows.
         .onChange(of: store.historyFilter, initial: true) { _, id in
             guard let id else { return }
-            historyComputers.insert(id)
+            store.historyComputers.insert(id)
             store.historyFilter = nil
         }
     }
@@ -516,7 +512,7 @@ private enum HistoryFilterItem: Hashable {
 }
 
 /// A computer History can be narrowed to. `state` is nil for a computer that was dropped.
-private struct HistoryFilterComputer: Identifiable, Hashable {
+struct HistoryFilterComputer: Identifiable, Hashable {
     let id: UInt64
     let name: String
     let state: ComputerState?
@@ -537,14 +533,19 @@ extension HistoryCategory {
 
 extension SiloStore {
     /// The computers History can be narrowed to: those there are, in the order of their tabs,
-    /// then each dropped one History still names.
-    fileprivate var historyFilterComputers: [HistoryFilterComputer] {
+    /// then each dropped one History still names, those dropped before the app started too.
+    var historyFilterComputers: [HistoryFilterComputer] {
         let byId = Dictionary((projection?.computers ?? []).map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         var list = peerTabOrder.compactMap { id in
             byId[id].map { HistoryFilterComputer(id: id, name: $0.name, state: $0.state) }
         }
-        let gone = observedComputerNames.keys.filter { byId[$0] == nil }.sorted()
-        list += gone.map { HistoryFilterComputer(id: $0, name: observedComputerNames[$0] ?? "Computer #\($0)", state: nil) }
+        let listed = Set(list.map(\.id))
+        var gone = Set(observedComputerNames.keys)
+        gone.formUnion(historyEntries.compactMap(\.computer))
+        list += gone.filter { byId[$0] == nil && !listed.contains($0) }.sorted().map { id in
+            HistoryFilterComputer(
+                id: id, name: observedComputerNames[id] ?? historyComputerNames[id] ?? "Computer #\(id)", state: nil)
+        }
         return list
     }
 }
@@ -643,7 +644,8 @@ private struct HistoryFilterFieldBody: View {
     @Environment(\.palette) private var palette
 
     var body: some View {
-        FieldShell(compact: true, symbol: "line.3.horizontal.decrease", isFocused: isEnabled && isFocused) {
+        // A button that opens the choices: a click shows no ring, Tab does.
+        FieldShell(compact: true, symbol: "line.3.horizontal.decrease", isFocused: isEnabled && isFocused, keyboardOnly: true) {
             configuration.label
                 .font(.silo(Metrics.controlTextSize(compact: true)))
                 .foregroundStyle(hovering || configuration.isPressed ? palette.ink2 : palette.ink3)
@@ -729,7 +731,7 @@ private struct HistoryFilterChoices: View {
     /// The quietest ink in the popover. `ink3` holds its contrast only on an opaque surface;
     /// over Liquid Glass, whatever shows through can lower it, so the quiet text takes `ink2`.
     private var quietInk: Color {
-        OverviewPopoverSurface.isGlass(reduceTransparency: reduceTransparency) ? palette.ink2 : palette.ink3
+        OverviewPopoverSurface.isGlass(reduceTransparency: reduceTransparency, highContrast: palette.highContrast) ? palette.ink2 : palette.ink3
     }
 
     var body: some View {
@@ -1012,19 +1014,18 @@ private struct OverviewRowButtonBody: View {
 
 /// The surface under a popover's content. On macOS 26 a popover is Liquid Glass of its own, and
 /// an opaque fill would cover it; the fill stays on macOS 15, and when the person asked the Mac to
-/// reduce transparency, where the popover is opaque.
+/// reduce transparency or increase contrast, where the popover is opaque.
 struct OverviewPopoverSurface: ViewModifier {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.palette) private var palette
 
     /// Whether the popover shows the system's Liquid Glass rather than the opaque fill.
-    static func isGlass(reduceTransparency: Bool) -> Bool {
-        if #available(macOS 26, *) { return !reduceTransparency }
-        return false
+    static func isGlass(reduceTransparency: Bool, highContrast: Bool) -> Bool {
+        SiloGlass.isEnabled(reduceTransparency: reduceTransparency, highContrast: highContrast)
     }
 
     func body(content: Content) -> some View {
-        content.background(Self.isGlass(reduceTransparency: reduceTransparency) ? Color.clear : palette.elevated)
+        content.background(Self.isGlass(reduceTransparency: reduceTransparency, highContrast: palette.highContrast) ? Color.clear : palette.elevated)
     }
 }
 

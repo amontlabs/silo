@@ -220,6 +220,8 @@ struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
         .ignoresSafeArea(.container, edges: .top)
         .background(WindowChrome(isFullScreen: $isFullScreen, leadingChromeInset: $leadingChromeInset))
         .onExitCommand { handleEscape() }
+        // Watches the keyboard from the window's first moment, so its first Tab shows the ring.
+        .onAppear { KeyboardFocusTracker.shared.install() }
         .onChange(of: store.peerTabOrder) { _, order in
             // A computer that is gone has no workspace to show.
             if let id = store.activeComputerId, !order.contains(id) {
@@ -303,8 +305,7 @@ private struct TopBar: View {
     }
 
     private var usesGlass: Bool {
-        if #available(macOS 26, *) { return !reduceTransparency }
-        return false
+        SiloGlass.isEnabled(reduceTransparency: reduceTransparency, highContrast: palette.highContrast)
     }
 
     var body: some View {
@@ -547,8 +548,7 @@ struct ConnectionDetails: View {
 
     /// On macOS 26 a popover is glass of its own: an opaque fill would hide it.
     private var onGlass: Bool {
-        if #available(macOS 26, *) { return !reduceTransparency }
-        return false
+        SiloGlass.isEnabled(reduceTransparency: reduceTransparency, highContrast: palette.highContrast)
     }
 
     var body: some View {

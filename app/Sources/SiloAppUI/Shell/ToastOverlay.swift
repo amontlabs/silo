@@ -18,13 +18,14 @@ struct ToastOverlay: View {
     let store: SiloStore
 
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.palette) private var palette
     @Namespace private var toastGlassNamespace
 
     var body: some View {
         let items = store.toasts.items
 
         Group {
-            if #available(macOS 26, *), !reduceTransparency {
+            if #available(macOS 26, *), SiloGlass.isEnabled(reduceTransparency: reduceTransparency, highContrast: palette.highContrast) {
                 // One container, so the notices' glass is drawn together and each one comes
                 // and goes as glass.
                 GlassEffectContainer(spacing: 8) {

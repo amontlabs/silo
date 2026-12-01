@@ -119,7 +119,7 @@ struct WorkspaceKindBadge: View {
 // MARK: - Lines as text
 
 /// The pills that narrow the record. Each line is in exactly one besides All.
-private enum RecordPill: String, Hashable, Identifiable, CaseIterable, Sendable {
+enum RecordPill: String, Hashable, Identifiable, CaseIterable, Sendable {
     case all, model, tool, files, network, control, reports, gaps
 
     var id: String { rawValue }
@@ -164,6 +164,32 @@ private enum RecordPill: String, Hashable, Identifiable, CaseIterable, Sendable 
 
 /// What a line says, as one line of text, from its own fields only.
 enum WorkspaceRecordText {
+    /// The width of the widest of `lines` at `advance` per character, rounded up. A character
+    /// that takes two columns, as in Chinese, counts twice.
+    static func width(of lines: [String], advance: CGFloat) -> CGFloat {
+        var widest = 0
+        for line in lines {
+            var columns = 0
+            for scalar in line.unicodeScalars where scalar.properties.generalCategory != .nonspacingMark {
+                columns += isWide(scalar) ? 2 : 1
+            }
+            widest = max(widest, columns)
+        }
+        return ceil(CGFloat(widest) * advance) + 1
+    }
+
+    /// Whether a character takes two columns of a monospaced font: Hangul, the Chinese and
+    /// Japanese blocks, full-width forms and pictographs.
+    private static func isWide(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.value {
+        case 0x1100...0x115F, 0x2E80...0xA4CF, 0xAC00...0xD7A3, 0xF900...0xFAFF, 0xFE30...0xFE4F, 0xFF00...0xFF60,
+             0xFFE0...0xFFE6, 0x1F300...0x1F64F, 0x1F900...0x1F9FF, 0x20000...0x3FFFD:
+            true
+        default:
+            false
+        }
+    }
+
     /// Fields that say most about a line, shown first and without their name.
     static let leadKeys = ["path", "host", "model", "provider", "tool", "name", "status", "state", "mode", "text", "message", "reason"]
 
@@ -291,8 +317,8 @@ struct FlightRecorderView: View {
         let log = span.state?.value
         let key = RecorderKey(
             count: log?.lines.count ?? 0, firstSeq: log?.lines.first?.seq, lastSeq: log?.lines.last?.seq,
-            shown: span.receiptLines.count, window: span.window, pill: pill,
-            search: search.trimmingCharacters(in: .whitespaces))
+            shown: span.receiptLines.count, digest: RecorderModel.digest(span.receiptLines), epoch: store.epoch,
+            window: span.window, pill: pill, search: search.trimmingCharacters(in: .whitespaces))
         let isCurrent = model.key == key
         VStack(spacing: 0) {
             RecorderSubBar(store: store, computerId: computerId, pill: $pill, search: $search, counts: model.counts, state: span.state)
@@ -303,7 +329,7 @@ struct FlightRecorderView: View {
                 VStack(spacing: 0) {
                     ZStack {
                         RecorderTable(
-                            rows: model.rows, version: model.version, selection: $selection,
+                            rows: model.rows, version: model.version, context: model.key?.context, selection: $selection,
                             palette: palette, isActive: isActive)
                         placeholder(span: span, isCurrent: isCurrent)
                     }
@@ -315,6 +341,8 @@ struct FlightRecorderView: View {
                             if let dragHeight { storedHeight = Double(dragHeight) }
                             dragHeight = nil
                         }
+                        // A drag cut short, by the line leaving the table, keeps no height.
+                        .onDisappear { dragHeight = nil }
                         RecordInspector(row: row.row, from: WorkspaceScoping.otherComputer(row.line, shown: computerId, store: store))
                             .frame(height: height)
                     }
@@ -323,6 +351,8 @@ struct FlightRecorderView: View {
         }
         .background(palette.canvas)
         .onExitCommand { selection = nil }
+        // A drag of the inspector's edge belongs to the line it was opened for.
+        .onChange(of: selection) { dragHeight = nil }
         .task(id: key) {
             await refilter(key, lines: span.receiptLines, typed: key.search != model.key?.search && !key.search.isEmpty)
         }
@@ -342,7 +372,7 @@ struct FlightRecorderView: View {
             try? await Task.sleep(for: .milliseconds(120))
             if Task.isCancelled { return }
         }
-        guard let next = await RecorderModel.build(lines: lines, key: key, version: model.version + 1) else { return }
+        guard let next = await RecorderModel.build(lines: lines, key: key, version: model.version + 1, reusing: model.built) else { return }
         if Task.isCancelled { return }
         model = next
     }
@@ -437,18 +467,36 @@ private struct InspectorSplitter: View {
 }
 
 /// What the rows on show were worked out from.
-private struct RecorderKey: Hashable, Sendable {
+struct RecorderKey: Hashable, Sendable {
     let count: Int
     let firstSeq: UInt64?
     let lastSeq: UInt64?
     /// How many lines the span holds, those of the computers above this one too.
     let shown: Int
+    /// The lines of the span themselves, so a line read again with other content at the same
+    /// number counts as a change.
+    let digest: Int
+    let epoch: UInt64
+    let window: WorkspaceWindow
+    let pill: RecordPill
+    let search: String
+
+    /// What the rows are chosen by, apart from the lines: rows added at the end under the same
+    /// context are only more of the same list.
+    var context: RecorderContext {
+        RecorderContext(epoch: epoch, window: window, pill: pill, search: search)
+    }
+}
+
+/// The span, filter and search the table's rows are chosen by.
+struct RecorderContext: Hashable, Sendable {
+    let epoch: UInt64
     let window: WorkspaceWindow
     let pill: RecordPill
     let search: String
 }
 
-private struct RecorderModel: Sendable {
+struct RecorderModel: Sendable {
     /// What a table row shows, worked out once off the main actor so that scrolling only sets
     /// strings on recycled cells.
     struct DisplayRow: Sendable, Identifiable {
@@ -474,7 +522,7 @@ private struct RecorderModel: Sendable {
             let tag = WorkspaceRecordText.tag(line)
             let summary = WorkspaceRecordText.summary(line)
             self.row = row
-            clock = RecorderModel.clock(line.time)
+            clock = RecorderModel.clock(ns: line.timeNs)
             self.tag = tag
             self.summary = summary
             isAlert = row.kind != .opinion && WorkspaceRecordText.isAlert(line)
@@ -498,20 +546,48 @@ private struct RecorderModel: Sendable {
     let totalInWindow: Int
     let version: Int
     let key: RecorderKey?
+    /// Every row worked out for the lines of the last build, by its line, whether or not the
+    /// pill and search show it: the next build takes a line whose text has not changed from
+    /// here instead of working it out again.
+    let built: [RecordLineID: DisplayRow]
 
-    static let empty = RecorderModel(rows: [], index: [:], counts: [:], totalInWindow: 0, version: 0, key: nil)
+    static let empty = RecorderModel(rows: [], index: [:], counts: [:], totalInWindow: 0, version: 0, key: nil, built: [:])
 
     func row(_ id: RecordLineID) -> DisplayRow? {
         index[id].map { rows[$0] }
     }
 
     /// `14:02:11.204` in the Mac's time zone, like `WorkspaceFormat.clock`, which belongs to the
-    /// main actor.
-    nonisolated static func clock(_ date: Date) -> String {
-        let parts = Calendar.current.dateComponents([.hour, .minute, .second], from: date)
-        let seconds = date.timeIntervalSince1970
-        let millis = min(999, max(0, Int((seconds - seconds.rounded(.down)) * 1000)))
-        return String(format: "%02ld:%02ld:%02ld.%03ld", parts.hour ?? 0, parts.minute ?? 0, parts.second ?? 0, millis)
+    /// main actor. The milliseconds are cut from the nanoseconds in whole numbers: through a
+    /// `Double` of seconds since 1970, `.123` can come out as `.122`.
+    nonisolated static func clock(ns: Int64) -> String {
+        // Rounded down, also before 1970.
+        let totalMs = ns >= 0 ? ns / 1_000_000 : -((-ns + 999_999) / 1_000_000)
+        let ms = Int(((totalMs % 1000) + 1000) % 1000)
+        let wholeSeconds = (totalMs - Int64(ms)) / 1000
+        let parts = Calendar.current.dateComponents(
+            [.hour, .minute, .second], from: Date(timeIntervalSince1970: TimeInterval(wholeSeconds)))
+        return String(format: "%02ld:%02ld:%02ld.%03ld", parts.hour ?? 0, parts.minute ?? 0, parts.second ?? 0, ms)
+    }
+
+    /// Whether `new` is `old` with rows added at the end: every row of `old` in its place, with
+    /// the same text.
+    nonisolated static func isAppend(old: [DisplayRow], new: [DisplayRow]) -> Bool {
+        guard !old.isEmpty, new.count > old.count else { return false }
+        return old.indices.allSatisfy { new[$0].id == old[$0].id && new[$0].line.raw == old[$0].line.raw }
+    }
+
+    /// A digest of `lines`: which lines they are and what each says.
+    nonisolated static func digest(_ lines: [RecordLine]) -> Int {
+        var hasher = Hasher()
+        hasher.combine(lines.count)
+        for line in lines {
+            hasher.combine(line.computer)
+            hasher.combine(line.seq)
+            var raw = line.raw
+            raw.withUTF8 { hasher.combine(bytes: UnsafeRawBufferPointer($0)) }
+        }
+        return hasher.finalize()
     }
 
     /// Where a line goes among `rows`: its own index, else that of the first later line of
@@ -524,22 +600,36 @@ private struct RecorderModel: Sendable {
     /// The rows of `lines` (already those of the window) for a pill and a search. Off the main
     /// actor; nil once cancelled. The search ignores case and accents, as Finder does: `resume`
     /// finds `résumé.txt`.
+    ///
+    /// A row of `reusing` whose line has the same text is taken as it is, so one line added to
+    /// 10,000 works out one row.
     @concurrent
-    nonisolated static func build(lines: [RecordLine], key: RecorderKey, version: Int) async -> RecorderModel? {
+    nonisolated static func build(
+        lines: [RecordLine], key: RecorderKey, version: Int, reusing previous: [RecordLineID: DisplayRow] = [:]
+    ) async -> RecorderModel? {
         let query = key.search
         var counts: [RecordPill: Int] = [:]
         var rows: [DisplayRow] = []
+        var built: [RecordLineID: DisplayRow] = [:]
+        built.reserveCapacity(lines.count)
         for (index, line) in lines.enumerated() {
             if index & 255 == 0, Task.isCancelled { return nil }
-            if !query.isEmpty, !line.raw.localizedStandardContains(query) { continue }
-            let row = PresentedRecordLine(line)
-            let group = RecordPill.of(row)
+            let id = RecordLineID(scope: line.computer, seq: line.seq)
+            let kept = previous[id].flatMap { $0.line.raw == line.raw ? $0 : nil }
+            if !query.isEmpty, !line.raw.localizedStandardContains(query) {
+                if let kept { built[id] = kept }
+                continue
+            }
+            let display = kept ?? DisplayRow(PresentedRecordLine(line))
+            built[id] = display
+            let group = RecordPill.of(display.row)
             counts[group, default: 0] += 1
             counts[.all, default: 0] += 1
-            if key.pill == .all || key.pill == group { rows.append(DisplayRow(row)) }
+            if key.pill == .all || key.pill == group { rows.append(display) }
         }
         let index = Dictionary(rows.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { a, _ in a })
-        return RecorderModel(rows: rows, index: index, counts: counts, totalInWindow: lines.count, version: version, key: key)
+        return RecorderModel(
+            rows: rows, index: index, counts: counts, totalInWindow: lines.count, version: version, key: key, built: built)
     }
 }
 
@@ -611,17 +701,18 @@ private struct VerifyReadout: View {
     @Environment(\.palette) private var palette
 
     var body: some View {
-        let verify = store.recordVerifyByComputer[computerId]
-        if let result = verify?.value, !result.ok {
-            StatusBadge(
-                text: result.firstBadSeq.map { "Record issue at seq \($0)" } ?? "Record failed verification",
-                tone: .alert)
-        } else if let error = verify?.error {
+        switch RecordVerifyStatus.of(store.recordVerifyByComputer[computerId], head: nil) {
+        case .failed(let text, let help):
+            StatusBadge(text: text, tone: .alert)
+                .help(help)
+        case .unreadable(let message):
             Image(systemName: "exclamationmark.triangle")
                 .font(.system(size: 10, weight: .medium))
                 .foregroundStyle(palette.crimsonText)
-                .help(error.userMessage)
-                .accessibilityLabel(error.userMessage)
+                .help("Record could not be checked")
+                .accessibilityLabel(message)
+        case .intact, .unsupported, nil:
+            EmptyView()
         }
     }
 }
@@ -687,6 +778,10 @@ private struct RecordInspector: View {
                                 .frame(minHeight: 18, alignment: .leading)
                         }
                     }
+                    // A lazy stack is as wide as the lines it has laid out, which may not
+                    // include the widest: it is given the width of the widest line, so every
+                    // line scrolls into view.
+                    .frame(minWidth: cache.contentWidth, alignment: .leading)
                     .padding(12)
                     .textSelection(.enabled)
                     .frame(minWidth: geo.size.width, minHeight: geo.size.height, alignment: .topLeading)
@@ -711,6 +806,8 @@ private final class InspectorRenderCache {
     private let raw: String
     private let palette: Palette
     let lines: [String]
+    /// The width of the widest line in the inspector's monospaced font.
+    let contentWidth: CGFloat
     private var rendered: [AttributedString?]
 
     private init(_ row: PresentedRecordLine, palette: Palette) {
@@ -718,8 +815,13 @@ private final class InspectorRenderCache {
         raw = row.line.raw
         self.palette = palette
         lines = WorkspaceRecordText.prettyLines(row.line)
+        contentWidth = WorkspaceRecordText.width(of: lines, advance: Self.advance)
         rendered = Array(repeating: nil, count: lines.count)
     }
+
+    /// The advance of one character of the inspector's font.
+    private static let advance: CGFloat = ("0" as NSString).size(withAttributes: [.font: NSFont.siloMono(.body)]).width
+
 
     static func of(_ row: PresentedRecordLine, palette: Palette) -> InspectorRenderCache {
         if let current, current.id == row.id, current.palette == palette, current.raw == row.line.raw { return current }
@@ -742,6 +844,8 @@ private struct RecorderTable: NSViewRepresentable {
     let rows: [RecorderModel.DisplayRow]
     /// Changes whenever `rows` do: the table compares this, not the rows.
     let version: Int
+    /// What the rows were chosen by: rows added at the end are inserted only under the same one.
+    let context: RecorderContext?
     @Binding var selection: RecordLineID?
     let palette: Palette
     let isActive: Bool
@@ -793,7 +897,8 @@ private struct RecorderTable: NSViewRepresentable {
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         context.coordinator.selection = $selection
-        context.coordinator.update(rows: rows, version: version, selected: selection, palette: palette, isActive: isActive)
+        context.coordinator.update(
+            rows: rows, version: version, context: self.context, selected: selection, palette: palette, isActive: isActive)
     }
 
     @MainActor
@@ -801,6 +906,7 @@ private struct RecorderTable: NSViewRepresentable {
         var selection: Binding<RecordLineID?>
         private var rows: [RecorderModel.DisplayRow] = []
         private var version = -1
+        private var context: RecorderContext?
         private var palette: Palette?
         private var lastSelected: RecordLineID?
         /// The index of each row on show, by its line.
@@ -829,7 +935,10 @@ private struct RecorderTable: NSViewRepresentable {
                 self, selector: #selector(scrollFrameChanged), name: NSView.frameDidChangeNotification, object: scroll)
         }
 
-        func update(rows incoming: [RecorderModel.DisplayRow], version: Int, selected: RecordLineID?, palette: Palette, isActive: Bool) {
+        func update(
+            rows incoming: [RecorderModel.DisplayRow], version: Int, context: RecorderContext?, selected: RecordLineID?,
+            palette: Palette, isActive: Bool
+        ) {
             guard let table else { return }
             isSyncing = true
             defer { isSyncing = false }
@@ -840,7 +949,9 @@ private struct RecorderTable: NSViewRepresentable {
             table.isInteractive = isActive
             if version != self.version {
                 self.version = version
-                apply(incoming)
+                let sameContext = context != nil && context == self.context
+                self.context = context
+                apply(incoming, sameContext: sameContext)
             }
             syncSelection(selected)
             if selected != lastSelected {
@@ -869,14 +980,13 @@ private struct RecorderTable: NSViewRepresentable {
         /// Shows `incoming`. Lines added at the end are inserted, and the table follows them
         /// only when it was already at its end. Any other change keeps the line at the top of
         /// the view where it was.
-        private func apply(_ incoming: [RecorderModel.DisplayRow]) {
+        private func apply(_ incoming: [RecorderModel.DisplayRow], sameContext: Bool) {
             guard let table else { return }
             let old = rows
             let atEnd = isAtEnd()
             table.clearHover()
             rowIndex = Dictionary(incoming.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { a, _ in a })
-            if !old.isEmpty, incoming.count > old.count, incoming[0].id == old[0].id,
-               incoming[old.count - 1].id == old[old.count - 1].id {
+            if sameContext, RecorderModel.isAppend(old: old, new: incoming) {
                 rows = incoming
                 table.insertRows(at: IndexSet(integersIn: old.count..<incoming.count), withAnimation: [])
                 if atEnd { scrollToEnd() }
@@ -934,6 +1044,7 @@ private struct RecorderTable: NSViewRepresentable {
         private func applyPalette(_ palette: Palette) {
             guard let table, let scroll else { return }
             scroll.backgroundColor = palette.nsCanvas
+            table.focusColor = palette.nsFocusRing
             // The scroller is drawn by the system, so it follows the appearance.
             scroll.appearance = NSAppearance(named: palette.isDark ? .darkAqua : .aqua)
             table.backgroundColor = palette.nsCanvas
@@ -998,7 +1109,7 @@ private struct RecorderTable: NSViewRepresentable {
 /// Adds what an AppKit table lacks: a hovered row, Esc to clear the selection, a click that
 /// selects even when it also brings the window forward, and a redraw of the selected row when
 /// the table takes or loses the keyboard focus.
-private final class RecorderTableView: NSTableView {
+final class RecorderTableView: NSTableView {
     private static let escapeKeyCode: UInt16 = 53
 
     /// False while another lens covers the table.
@@ -1017,10 +1128,28 @@ private final class RecorderTableView: NSTableView {
     private(set) var hoveredRow = -1
     private var hoverArea: NSTrackingArea?
     private var isLiveScrolling = false
+    private var isFocused = false
+
+    /// The color of the keyboard focus ring.
+    var focusColor: NSColor = .keyboardFocusIndicatorColor {
+        didSet { updateFocusRing() }
+    }
 
     override var acceptsFirstResponder: Bool { isInteractive }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(focusRingInputsChanged), name: KeyboardFocusTracker.didChangeNotification, object: nil)
+        center.addObserver(self, selector: #selector(focusRingInputsChanged), name: NSTableView.selectionDidChangeNotification, object: self)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        nil
+    }
 
     override func becomeFirstResponder() -> Bool {
         let became = super.becomeFirstResponder()
@@ -1035,7 +1164,31 @@ private final class RecorderTableView: NSTableView {
     }
 
     private func focusChanged(_ isFocused: Bool) {
+        self.isFocused = isFocused
         if selectedRow >= 0 { rowView(atRow: selectedRow, makeIfNecessary: false)?.needsDisplay = true }
+        updateFocusRing()
+    }
+
+    @objc private func focusRingInputsChanged() {
+        updateFocusRing()
+    }
+
+    /// The table with the focus and no line selected says so with a ring, drawn here on the
+    /// scroll view's layer rather than by SwiftUI: a SwiftUI state for it would update the
+    /// representable, whose selection sync would then undo the click that gave the focus. The
+    /// ring shows only while the person moves with the keyboard; a selected line is its own cue.
+    private func updateFocusRing() {
+        guard let scroll = enclosingScrollView else { return }
+        let shows = Self.showsFocusRing(
+            isFocused: isFocused, hasSelection: selectedRow >= 0,
+            isKeyboardNavigating: KeyboardFocusTracker.shared.isKeyboardNavigating)
+        scroll.wantsLayer = true
+        scroll.layer?.borderColor = focusColor.cgColor
+        scroll.layer?.borderWidth = shows ? Metrics.focusRingWidth : 0
+    }
+
+    static func showsFocusRing(isFocused: Bool, hasSelection: Bool, isKeyboardNavigating: Bool) -> Bool {
+        isFocused && !hasSelection && isKeyboardNavigating
     }
 
     override func keyDown(with event: NSEvent) {
@@ -1234,13 +1387,10 @@ private final class RecorderCellView: NSView {
 
     override var isFlipped: Bool { true }
 
+    /// A click on the line, its fields included, selects it on the first click: every part of
+    /// the cell takes the first click, and its fields neither edit nor select, so the click
+    /// goes on to the table. Each part stays hit, so the rail's and the text's tooltips show.
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-
-    /// A click anywhere on the line goes to the line, not to one of its fields, so the table
-    /// selects it on the first click.
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        super.hitTest(point) == nil ? nil : self
-    }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -1262,7 +1412,7 @@ private final class RecorderCellView: NSView {
     }
 
     private static func makeField(_ font: NSFont, alignment: NSTextAlignment = .left) -> NSTextField {
-        let field = NSTextField(labelWithString: "")
+        let field = RecorderTextField(labelWithString: "")
         field.font = font
         field.alignment = alignment
         field.lineBreakMode = .byTruncatingTail
@@ -1347,12 +1497,20 @@ private final class RecorderCellView: NSView {
     }
 }
 
+/// A text field of a row, which neither edits nor selects. It takes the first click, so a click
+/// on it selects the row even when the click also brings the window forward.
+private final class RecorderTextField: NSTextField {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
 /// The rail of one row, drawn from `WorkspaceRail`.
 private final class RecorderRailView: NSView {
     private var style: RailStyle?
     private var color: NSColor = .clear
 
     override var isFlipped: Bool { true }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     func set(style: RailStyle, color: NSColor, tip: String) {
         guard style != self.style || color != self.color else { return }
@@ -1386,6 +1544,8 @@ private final class RecorderBadgeView: NSView {
     private var stroke: NSColor = .clear
 
     var preferredWidth: CGFloat { ceil(text.size().width) + 10 }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     func set(text: String?, kind: EpistemicKind, palette: Palette) {
         isHidden = text == nil

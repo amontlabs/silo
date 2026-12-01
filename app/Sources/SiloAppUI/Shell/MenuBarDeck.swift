@@ -67,8 +67,7 @@ struct MenuBarDeck: View {
     }
 
     private var usesSystemGlass: Bool {
-        if #available(macOS 26, *) { return !reduceTransparency }
-        return false
+        SiloGlass.isEnabled(reduceTransparency: reduceTransparency, highContrast: palette.highContrast)
     }
 
     private var connection: some View {

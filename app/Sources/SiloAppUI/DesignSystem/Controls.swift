@@ -58,6 +58,16 @@ struct Surface<Content: View>: View {
     }
 }
 
+/// Whether a surface is drawn as Liquid Glass: only on macOS 26, and only while the Mac asks for
+/// neither less transparency nor more contrast. Under either setting a backdrop that can be
+/// anything would undo it, so the surface is opaque.
+enum SiloGlass {
+    static func isEnabled(reduceTransparency: Bool, highContrast: Bool) -> Bool {
+        if #available(macOS 26, *) { return !reduceTransparency && !highContrast }
+        return false
+    }
+}
+
 /// The role of a floating panel, which chooses its Liquid Glass tint.
 enum FloatingPanelRole {
     case panel
@@ -66,8 +76,8 @@ enum FloatingPanelRole {
 
 /// A panel that floats over the window: a sheet, a jump panel, a toast. On macOS 26 it is
 /// Liquid Glass with a neutral tint; the glass draws its own rim and depth, so no border or
-/// shadow is added over it. Before macOS 26, and under Reduce Transparency, it is an opaque
-/// elevated surface with a one-pixel border and a shadow.
+/// shadow is added over it. Before macOS 26, and under Reduce Transparency or Increase Contrast,
+/// it is an opaque elevated surface with a one-pixel border and a shadow.
 private struct FloatingPanelModifier: ViewModifier {
     let role: FloatingPanelRole
 
@@ -89,7 +99,7 @@ private struct FloatingPanelModifier: ViewModifier {
     @ViewBuilder
     func body(content: Content) -> some View {
         if #available(macOS 26, *) {
-            if reduceTransparency {
+            if !SiloGlass.isEnabled(reduceTransparency: reduceTransparency, highContrast: palette.highContrast) {
                 opaque(content)
             } else {
                 content
@@ -126,17 +136,29 @@ extension View {
 final class KeyboardFocusTracker {
     static let shared = KeyboardFocusTracker()
 
-    private(set) var isKeyboardNavigating = false
+    private(set) var isKeyboardNavigating = false {
+        didSet {
+            // AppKit views that draw their own ring listen for this instead of observing.
+            NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
+        }
+    }
+
+    /// Posted on the main thread whenever `isKeyboardNavigating` changes.
+    static let didChangeNotification = Notification.Name("SiloKeyboardFocusTrackerDidChange")
 
     @ObservationIgnored private var monitor: Any?
 
-    private init() {
+    private init() {}
+
+    /// Starts watching events. The root view calls it as the window opens, so the first Tab of
+    /// a fresh window already counts; calling it again does nothing.
+    func install() {
+        guard monitor == nil else { return }
         monitor = NSEvent.addLocalMonitorForEvents(
             matching: [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown]
         ) { event in
             // Only plain values leave the event: it is not Sendable.
-            let type = event.type
-            let keyCode = event.keyCode
+            let (type, keyCode) = Self.values(of: event)
             // A local monitor runs on the main thread, where AppKit delivers events.
             MainActor.assumeIsolated {
                 KeyboardFocusTracker.shared.note(type: type, keyCode: keyCode)
@@ -145,19 +167,30 @@ final class KeyboardFocusTracker {
         }
     }
 
-    private func note(type: NSEvent.EventType, keyCode: UInt16) {
+    /// The type of an event and, for a key event only, its key. `keyCode` exists only on a key
+    /// event: AppKit raises an exception when it is read on a mouse event.
+    nonisolated static func values(of event: NSEvent) -> (NSEvent.EventType, UInt16?) {
+        let type = event.type
+        return (type, type == .keyDown ? event.keyCode : nil)
+    }
+
+    /// Takes one event: a mouse press turns the rings off, Tab or an arrow key turns them on.
+    /// `keyCode` is the key of a key event and nil for any other event.
+    func note(type: NSEvent.EventType, keyCode: UInt16?) {
         switch type {
         case .leftMouseDown, .rightMouseDown, .otherMouseDown:
             if isKeyboardNavigating { isKeyboardNavigating = false }
-        case .keyDown where Self.navigationKeys.contains(keyCode):
-            if !isKeyboardNavigating { isKeyboardNavigating = true }
+        case .keyDown:
+            if let keyCode, Self.navigationKeys.contains(keyCode), !isKeyboardNavigating {
+                isKeyboardNavigating = true
+            }
         default:
             break
         }
     }
 
     /// Tab, and the left, right, down and up arrows.
-    private static let navigationKeys: Set<UInt16> = [48, 123, 124, 125, 126]
+    static let navigationKeys: Set<UInt16> = [48, 123, 124, 125, 126]
 }
 
 /// The keyboard focus ring of the family: 1.5pt, 1pt outside the control it rings. By default
@@ -532,6 +565,9 @@ struct FieldShell<Content: View>: View {
     /// An SF Symbol shown before the text, like `magnifyingglass`.
     var symbol: String?
     var isFocused: Bool
+    /// True for a shell that is a button, which rings only while the person moves with the
+    /// keyboard; a text field's rings while it is typed in, however it got focus.
+    var keyboardOnly: Bool = false
     @ViewBuilder var content: Content
 
     @Environment(\.isEnabled) private var isEnabled
@@ -555,7 +591,7 @@ struct FieldShell<Content: View>: View {
         .background(shape.fill(palette.elevated))
         .overlay(shape.strokeBorder(palette.lineStrong, lineWidth: 1 / max(displayScale, 1)))
         .overlay {
-            FocusRing(visible: isEnabled && isFocused, radius: Metrics.Radius.control, keyboardOnly: false)
+            FocusRing(visible: isEnabled && isFocused, radius: Metrics.Radius.control, keyboardOnly: keyboardOnly)
         }
         .contentShape(shape)
         .opacity(isEnabled ? 1 : Metrics.disabledOpacity)

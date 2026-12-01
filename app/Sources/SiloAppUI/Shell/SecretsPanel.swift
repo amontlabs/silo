@@ -232,13 +232,14 @@ struct SecretsPanel: View {
     }
 
     private var formOnGlass: Bool {
-        if #available(macOS 26, *) { return !reduceTransparency }
-        return false
+        SiloGlass.isEnabled(reduceTransparency: reduceTransparency, highContrast: palette.highContrast)
     }
 
     private func field<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            SectionHeader(title)
+            // `ink3` holds its contrast only on an opaque surface; over the panel's glass the
+            // headers take `ink2`.
+            SectionHeader(title, color: formOnGlass ? palette.ink2 : nil)
             content()
         }
         .frame(maxWidth: .infinity, alignment: .leading)

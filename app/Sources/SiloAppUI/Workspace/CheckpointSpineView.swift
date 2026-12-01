@@ -121,9 +121,7 @@ struct CheckpointSpineView: View {
         // The open receipt's region, when its end is on the line: only then can it be grabbed.
         let open = line.region(of: scope).flatMap { line.isShown($0.end) ? $0 : nil }
         let held = drag.flatMap { $0.isOutside ? nil : $0 }
-        // While a drag is on the line, the region shows what letting go would open; a drag taken
-        // off the line shows the receipt as it is.
-        let shown: ComputerScope = held.map { $0.preview.map(ComputerScope.receipt) ?? .live } ?? scope
+        let shown = SpineDrag.shown(held, scope: scope)
         let picture = SpinePicture(
             line: line, shown: shown, hovered: drag == nil ? hovered : nil,
             grip: held?.grip ?? (drag == nil ? hoverGrip : nil), isHeld: held != nil,
@@ -315,7 +313,7 @@ struct CheckpointSpineView: View {
 
 // MARK: - Model
 
-private enum SpineTarget: Hashable, Sendable {
+enum SpineTarget: Hashable, Sendable {
     case checkpoint(UInt64)
     /// The checkpoint a fork was made from.
     case origin(UInt64)
@@ -333,11 +331,11 @@ private struct SpineAnchor: Equatable {
 }
 
 /// The part of a region a pointer can take hold of.
-private enum SpineGrip: Equatable {
+enum SpineGrip: Equatable {
     case start, end, body
 }
 
-private enum SpineCursor: Equatable {
+enum SpineCursor: Equatable {
     case resize, openHand, closedHand
 
     init(hovering grip: SpineGrip) {
@@ -355,18 +353,19 @@ private enum SpineCursor: Equatable {
 
 /// A stretch of the line between two positions of `SpineLine`, the older first. `start == end`
 /// is one checkpoint: the receipt that ends at it.
-private struct SpineRegion: Equatable {
+struct SpineRegion: Equatable {
     var start: Int
     var end: Int
 }
 
 /// A drag on the line, and the receipt letting go of it would open.
-private struct SpineDrag: Equatable {
+struct SpineDrag: Equatable {
     enum Kind: Equatable {
         /// A new region from `fixed` to the pointer.
         case sweep(fixed: Int)
-        /// An edge of the open region moved, the other end staying at `fixed`.
-        case trim(fixed: Int)
+        /// An edge of the open region moved, the other end staying at `fixed`. `original` is the
+        /// region as the drag took hold of it, and `held` the edge it took.
+        case trim(fixed: Int, original: SpineRegion, held: SpineGrip)
         /// The open region moved whole, from where the pointer first held it.
         case slide(original: SpineRegion, from: Int)
     }
@@ -386,19 +385,26 @@ private struct SpineDrag: Equatable {
         }
     }
 
+    /// What the line shows while `held` is on it: what letting go would open. A drag taken off
+    /// the line, or one that would open nothing yet, as on the base mark of a fork before it
+    /// reaches a checkpoint, shows the receipt as it is, never the computer live.
+    static func shown(_ held: SpineDrag?, scope: ComputerScope) -> ComputerScope {
+        held.flatMap { $0.preview.map(ComputerScope.receipt) } ?? scope
+    }
+
     /// What a drag starting at `x` does: an edge of the open region trims it, its body slides it,
     /// anywhere else sweeps out a new one.
     static func begin(at x: CGFloat, on line: SpineLine, open: SpineRegion?, scope: ComputerScope) -> SpineDrag? {
         if let open, let grip = line.grip(at: x, in: open) {
             switch grip {
             case .start:
-                return SpineDrag(kind: .trim(fixed: open.end), region: open, grip: .start, preview: line.span(of: open, scope: scope))
+                return SpineDrag(kind: .trim(fixed: open.end, original: open, held: .start), region: open, grip: .start, preview: line.span(of: open, scope: scope))
             case .end:
                 // A start before the first checkpoint of a computer that is not a fork is where
                 // the computer began, which no receipt between two checkpoints can start from: the
                 // end moves from the first checkpoint instead.
                 let fixed = open.start == SpineLine.elsewhere ? open.start : max(open.start, line.lowest)
-                return SpineDrag(kind: .trim(fixed: fixed), region: open, grip: .end, preview: line.span(of: open, scope: scope))
+                return SpineDrag(kind: .trim(fixed: fixed, original: open, held: .end), region: open, grip: .end, preview: line.span(of: open, scope: scope))
             case .body:
                 guard let from = line.nearest(x) else { return nil }
                 return SpineDrag(
@@ -412,9 +418,15 @@ private struct SpineDrag: Equatable {
 
     mutating func move(to position: Int, on line: SpineLine, scope: ComputerScope) {
         switch kind {
-        case .sweep(let fixed), .trim(let fixed):
+        case .sweep(let fixed):
             region = SpineRegion(start: min(fixed, position), end: max(fixed, position))
             grip = position < fixed ? .start : .end
+        case .trim(let fixed, let original, let held):
+            // An edge brought onto the other end stays one node short of it: the region would
+            // otherwise become the receipt ending there, whose start is not the fixed end.
+            guard let moved = Self.trimmed(fixed: fixed, original: original, held: held, position: position, movingStart: grip == .start, on: line) else { return }
+            region = moved.region
+            grip = moved.grip
         case .slide(let original, let from):
             guard let a = line.slot(of: from), let b = line.slot(of: position) else { return }
             let width = original.end - original.start
@@ -425,11 +437,33 @@ private struct SpineDrag: Equatable {
         }
         preview = line.span(of: region, scope: scope)
     }
+
+    /// Where a trimmed edge lands when it is let go at `position`, the other end staying at
+    /// `fixed`. Past the other end the two swap; on it, the edge stops one node short, on the
+    /// side it came from, or on the other side when that one has no node. Nil when neither side
+    /// has one. The edge `held` of `original` can sit on `fixed` itself, when the end of the
+    /// receipt ending at a computer's first checkpoint is held: brought back there, it keeps the
+    /// region as it was, so that drag changes nothing.
+    static func trimmed(
+        fixed: Int, original: SpineRegion, held: SpineGrip, position: Int, movingStart: Bool, on line: SpineLine
+    ) -> (region: SpineRegion, grip: SpineGrip)? {
+        var position = position
+        if position == fixed, (held == .start ? original.start : original.end) == fixed {
+            return (original, held)
+        }
+        if position == fixed {
+            let before = fixed - 1 >= line.lowest ? fixed - 1 : nil
+            let after = fixed + 1 <= line.last ? fixed + 1 : nil
+            guard let next = movingStart ? (before ?? after) : (after ?? before) else { return nil }
+            position = next
+        }
+        return (SpineRegion(start: min(fixed, position), end: max(fixed, position)), position < fixed ? .start : .end)
+    }
 }
 
 /// Where each node sits. Nodes keep at least `minSpacing` apart: when they do not all fit, the
 /// oldest are left to the picker and a `+N` button takes a slot of its own at the left.
-private struct SpineLayout {
+struct SpineLayout {
     static let padding: CGFloat = 8
     static let maxSpacing: CGFloat = 32
     static let minSpacing: CGFloat = 14
@@ -509,7 +543,7 @@ private struct SpineLayout {
 /// computer's checkpoints at `0, 1, …`. Without a base, `-1` is where the computer began, the
 /// start of the receipt ending at its first checkpoint. A position the line does not show sits at
 /// its left end.
-private struct SpineLine {
+struct SpineLine {
     let layout: SpineLayout
     let checkpoints: [CheckpointRow]
     let base: UInt64?
@@ -557,22 +591,15 @@ private struct SpineLine {
         shown.firstIndex(of: position)
     }
 
-    /// Where `scope`'s receipt sits on the line: a receipt ending at `#B` covers the work since
-    /// `#B`'s parent checkpoint, which after a restore is the checkpoint restored and not the one
-    /// taken just before `#B`.
+    /// Where `scope`'s receipt sits on the line. A receipt ending at `#B` is cut, by the app
+    /// (`ReceiptCut`) and by the engine's export alike, from the checkpoint taken just before
+    /// `#B` in the record, or from where the computer began (`-1`) for its first: not from
+    /// `#B`'s parent, which after a restore is the checkpoint restored. A receipt between two
+    /// checkpoints runs from the first to the second.
     func region(of scope: ComputerScope) -> SpineRegion? {
         guard case .receipt(let span) = scope, let end = position(of: span.to), end >= 0 else { return nil }
-        guard let from = span.from else { return SpineRegion(start: parentStart(of: end), end: end) }
+        guard let from = span.from else { return SpineRegion(start: max(end - 1, -1), end: end) }
         return SpineRegion(start: position(of: from) ?? Self.elsewhere, end: end)
-    }
-
-    /// Where the receipt ending at the checkpoint at `end` starts: at its parent, on this line or
-    /// the base checkpoint of a fork. Without a parent the work runs from where the computer
-    /// began, `-1`. A parent the line does not hold starts elsewhere.
-    private func parentStart(of end: Int) -> Int {
-        guard let parent = checkpoints[end].parent else { return -1 }
-        guard let start = position(of: parent), start < end else { return Self.elsewhere }
-        return start
     }
 
     /// The receipt `region` stands for. The open one when it has not moved, so a drag that ends
@@ -582,10 +609,8 @@ private struct SpineLine {
         guard region.end >= 0, let to = id(region.end) else { return nil }
         if region.start >= region.end { return ReceiptSpan(endingAt: to) }
         if region.start == Self.elsewhere {
-            // The start the line cannot place is the open receipt's: its `from`, or the parent
-            // of the checkpoint it ends at.
-            guard case .receipt(let open) = scope,
-                  let from = open.from ?? checkpoints.first(where: { $0.id == open.to })?.parent else { return nil }
+            // The start the line cannot place is the open receipt's `from`.
+            guard case .receipt(let open) = scope, let from = open.from else { return nil }
             return ReceiptSpan(from: from, to: to)
         }
         guard let from = id(region.start) else { return nil }
@@ -673,10 +698,17 @@ private struct SpinePicture {
         let rect = line.band(region, centerY: centerY)
         let shape = Path(roundedRect: rect, cornerRadius: Metrics.Radius.badge, style: .continuous)
         context.fill(shape, with: .color(palette.amberWash))
+        // Under Increase Contrast the wash is deeper and the edge is the full amber, so the
+        // region stands out from the track at 3.5:1 or more.
+        if palette.highContrast {
+            context.fill(shape, with: .color(palette.amber.opacity(0.14)))
+        }
         if grip == .body {
             context.fill(shape, with: .color(palette.amber.opacity(isHeld ? 0.16 : 0.09)))
         }
-        context.stroke(shape, with: .color(palette.amber.opacity(0.5)), lineWidth: 1)
+        context.stroke(
+            shape, with: .color(palette.highContrast ? palette.amber : palette.amber.opacity(0.5)),
+            lineWidth: palette.highContrast ? 1.5 : 1)
         if region.start != SpineLine.elsewhere {
             drawHandle(x: rect.minX, centerY: centerY, isActive: grip == .start, in: &context)
         }
@@ -978,7 +1010,7 @@ private struct CreateCheckpointPopover: View {
     var body: some View {
         let pending = sending.isBusy(store) || WorkspaceActions.isPending(store, .createCheckpoint, computer: computer.id)
         WorkspacePopover(width: 260) {
-            SectionHeader("New checkpoint of \(computer.name)")
+            WorkspacePopoverHeader("New checkpoint of \(computer.name)")
             SiloTextField(placeholder: "Name (optional)", text: $name, compact: true, focusOnAppear: true, onSubmit: create)
                 .padding(.horizontal, 6)
             if let refusal {

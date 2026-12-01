@@ -63,6 +63,9 @@ public final class SiloStore {
     public private(set) var diffCache = LRUCache<DiffKey, LoadState<[DiffRow]>>(capacity: detailCacheCapacity)
     /// The name of every computer seen in this history, dropped ones too.
     public private(set) var observedComputerNames: [UInt64: String] = [:]
+    /// The name each computer was set up with, as the events History is built from say: a
+    /// computer dropped before the app started is named here, never in a state the app saw.
+    public private(set) var historyComputerNames: [UInt64: String] = [:]
     /// Newest first.
     public private(set) var historyEntries: [HistoryEntry] = []
 
@@ -85,6 +88,12 @@ public final class SiloStore {
     }
     /// History shows only this computer's entries when set.
     public var historyFilter: UInt64?
+    /// History shows only entries of these kinds when any is picked. Kept here, not by a view,
+    /// so the filters stay while the person opens a computer and comes back.
+    public var historyCategories: Set<HistoryCategory> = []
+    /// History shows only entries of these computers when any is picked. Ids belong to one
+    /// history of the engine, so they are dropped when it has another.
+    public var historyComputers: Set<UInt64> = []
     public private(set) var scopeByComputer: [UInt64: ComputerScope] = [:]
     public private(set) var lensByComputer: [UInt64: ComputerLens] = [:]
     /// The order of the computers' tabs, kept per history. Every computer is a peer and has one.
@@ -420,6 +429,7 @@ public final class SiloStore {
         completedOpsInHistory = CompletedOps()
         highestObservedOpId = 0
         observedComputerNames = [:]
+        historyComputerNames = [:]
         historyEntries = []
         pendingActions = []
         liveEvents = []
@@ -432,6 +442,7 @@ public final class SiloStore {
         scopeByComputer = [:]
         lensByComputer = [:]
         historyFilter = nil
+        historyComputers = []
         activeView = .overview
         peerTabOrder = savedPeerTabOrder(history)
     }
@@ -1042,6 +1053,11 @@ public final class SiloStore {
             recordItems: items, liveEvents: liveEvents, projection: projection, names: observedComputerNames,
             completeComputers: complete)
         historyLacksEvents = lacksEvents(items)
+        var named: [UInt64: String] = [:]
+        for event in items.map(\.event) + liveEvents.map(\.event) {
+            if case .computerAdded(let e) = event { named[e.computer] = e.name }
+        }
+        if named != historyComputerNames { historyComputerNames = named }
     }
 
     /// Whether the shown state holds what no event read explains: a secret whose adding is in
