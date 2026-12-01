@@ -198,7 +198,7 @@ extension FFI {
             let read = try client.interpretFollow(kind: 1, history: history, seq: 5, announced: 1, eventsJSON: one)
             let at = FollowPosition(history: history, seq: 5)
             guard case .events(at, let batch) = read else { throw SiloError.decodingFailed("not events: \(read)") }
-            #expect(batch.records.count == 1 && batch.lastSeq == 5)
+            #expect(batch.records.count == 1 && batch.records.last?.seq == 5)
             #expect(try client.interpretFollow(kind: 0, history: history, seq: 5, announced: 0, eventsJSON: Data()) == .none(at: at))
             #expect(try client.interpretFollow(kind: 2, history: history, seq: 5, announced: 0, eventsJSON: Data()) == .resync(at: at))
 

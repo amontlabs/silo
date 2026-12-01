@@ -185,7 +185,9 @@ public struct RecordLine: Hashable, Sendable {
 
     /// The engine event a fact of source `engine_event` records, read back from its fields.
     /// nil for any other line. Fails for a line that does not carry every field of its event,
-    /// as the lines of the first version do not.
+    /// as the lines of the first version do not, with one exception: a `computer_added` line of a
+    /// fork recorded by protocol v1, which names `parent_checkpoint` and no `parent_computer`, is
+    /// read, with no parent computer.
     public func engineEvent() throws(SiloError) -> SiloEvent? {
         guard self.is == .fact, case .engineEvent = source, case .event(let kind) = kind else { return nil }
         var data: [String: JSONValue] = [:]

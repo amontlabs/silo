@@ -61,6 +61,23 @@ enum ReadKey: Hashable, Sendable {
         case .diff(let diff): diff.computer
         }
     }
+
+    /// What the read is, as a trace names it: never what it asks for beyond its computer.
+    var traceName: String {
+        switch self {
+        case .engineStatus: "engineStatus"
+        case .engineRecord: "engineRecord"
+        case .checkpoints: "checkpoints"
+        case .records: "records"
+        case .recordHead: "recordHead"
+        case .recordVerify: "recordVerify"
+        case .hosts: "hosts"
+        case .sshInfo: "sshInfo"
+        case .receipts: "receipts"
+        case .receipt: "receipt"
+        case .diff: "diff"
+        }
+    }
 }
 
 /// What the app shows, and the one place it changes.
@@ -799,13 +816,20 @@ public final class SiloStore {
             switch code {
             case .historyChanged, .handleClosed, .engineUnreachable, .sessionEvicted, .invalidHandle, .outcomeUnknown:
                 return true
-            case .versionUnsupported, .unauthenticated, .invalidInput, .numberTooLow, .contentDiffers, .sourceFull,
-                 .tableFull, .recordBehind, .notAllowed, .diskTooSmall, .unknownComputer, .invalidState,
-                 .operationUnderWay, .computerRunning, .invalidHost, .duplicateSecretName, .emptyHosts, .unknownSecret,
-                 .unknownCheckpoint, .unknownLink, .portBusy, .expired, .unknownPort, .notSupportedInMvp,
-                 .unknownReceipt, .writeFailed, .stateDamaged, .logDamaged, .driverFailed, .invalidArgument,
-                 .outOfMemory, .notInitialized, .alreadyInitialized, .leftOpen, .protocolViolation, .invalidBuffer,
-                 .socketPathTooLong, .unknown:
+            // A read meets these only when its connection dropped and the library could not open
+            // it again (`ReadClient.reconnect` in `engine/src/client/client.zig`): the handle no
+            // longer reaches the engine. The new connection is opened by the session, which waits
+            // out its backoff after an open that fails the same way, so this never spins.
+            case .versionUnsupported, .unauthenticated, .socketPathTooLong:
+                return true
+            // `protocolViolation` and `outOfMemory` end the connection too, but the library opens
+            // it again on the next call of the same handle: they are the read's own answer.
+            case .invalidInput, .numberTooLow, .contentDiffers, .sourceFull, .tableFull, .recordBehind, .notAllowed,
+                 .diskTooSmall, .unknownComputer, .invalidState, .operationUnderWay, .computerRunning, .invalidHost,
+                 .duplicateSecretName, .emptyHosts, .unknownSecret, .unknownCheckpoint, .unknownLink, .portBusy,
+                 .expired, .unknownPort, .notSupportedInMvp, .unknownReceipt, .writeFailed, .stateDamaged, .logDamaged,
+                 .driverFailed, .invalidArgument, .outOfMemory, .notInitialized, .alreadyInitialized, .leftOpen,
+                 .protocolViolation, .invalidBuffer, .unknown:
                 return false
             }
         }
@@ -1041,20 +1065,38 @@ public final class SiloStore {
         kept: (LoadState<V>) -> Void = { _ in }
     ) -> Bool {
         // The entry is never made again here: what a drop or a new history removed stays gone.
-        guard phase.connection?.id == c.id, var state = slot.get(), state.reading?.current == n else { return false }
+        guard phase.connection?.id == c.id, var state = slot.get(), state.reading?.current == n else {
+            traceReadAnswer(key, n, c, taken: "dropped")
+            return false
+        }
         if case .failure(let e) = result, Self.readLostItsConnection(e) {
+            traceReadAnswer(key, n, c, taken: "lostConnection")
             let dropped = state.abandon()
             slot.put(state)
             resume(dropped, kept: false)
             replaceConnection(c.id, reason: Self.replacementReason(e))
             return false
         }
-        guard let settled = state.settle(n, result) else { return false }
+        guard let settled = state.settle(n, result) else {
+            traceReadAnswer(key, n, c, taken: "dropped")
+            return false
+        }
+        traceReadAnswer(key, n, c, taken: "kept")
         slot.put(state)
         kept(state)
         resume([n], kept: true)
         if case .startNext(let m, let full) = settled { dispatch(key, m, full: full, on: c) }
         return true
+    }
+
+    /// How the answer of read `n` of `key`, which came on connection `c`, was taken: kept,
+    /// dropped as it is, or taken as the sign that the connection is gone.
+    private func traceReadAnswer(_ key: ReadKey, _ n: ReadNumber, _ c: EngineConnection, taken: String) {
+        tracer?.record(category: .store, name: "store.read.answer", fields: {
+            var fields = ["read": key.traceName, "number": String(n.value), "connection": String(c.id), "taken": taken]
+            if let computer = key.computer { fields["computer"] = String(computer) }
+            return fields
+        }())
     }
 
     /// Every read under way or asked, by entry, and every read someone waits on: for the tests

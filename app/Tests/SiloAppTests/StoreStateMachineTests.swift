@@ -29,12 +29,13 @@ final class Harness {
         engine: FakeEngine = FakeEngine(),
         followTimeoutMs: Int32 = 25,
         backoff: ReconnectPolicy = ReconnectPolicy(initial: .milliseconds(2), maximum: .milliseconds(20)),
-        defaults: UserDefaults? = nil
+        defaults: UserDefaults? = nil,
+        tracer: AppTracer? = nil
     ) {
         self.engine = engine
         store = SiloStore(
             clientFactory: { () throws(SiloError) -> any SiloClientProtocol in try engine.connect() },
-            followTimeoutMs: followTimeoutMs, reconnectBackoff: backoff, defaults: defaults)
+            followTimeoutMs: followTimeoutMs, reconnectBackoff: backoff, defaults: defaults, tracer: tracer)
         store.projectionObserver = { [unowned self] p in
             shownCount += 1
             engine.noteShown(p)
@@ -1296,16 +1297,17 @@ final class Harness {
     }
 
     /// The read waiting at the gate that `matches`, releasing on the way every other read of
-    /// the connection shown that comes to the gate before it.
+    /// the connection shown that comes to the gate before it, but `kept`.
     func gated(
-        _ h: Harness, _ what: String, releasingOthers: Bool = true, _ matches: (FakeEngine.GatedRead) -> Bool
+        _ h: Harness, _ what: String, releasingOthers: Bool = true, keeping kept: FakeEngine.GatedRead? = nil,
+        _ matches: (FakeEngine.GatedRead) -> Bool
     ) async throws -> FakeEngine.GatedRead {
         var found: FakeEngine.GatedRead?
         try await h.eventually("\(what) at the gate") {
             let gated = h.engine.locked { h.engine.gatedReads }
             found = gated.first(where: matches)
             if found == nil, releasingOthers {
-                for g in gated { h.engine.releaseRead(g.id) }
+                for g in gated where g.id != kept?.id { h.engine.releaseRead(g.id) }
             }
             return found != nil
         }
@@ -1403,7 +1405,8 @@ final class Harness {
     /// answers after the new connection's read of the same entry changes nothing, and the ask
     /// that waited on it was told at once.
     @Test func aLateAnswerOfAReplacedConnectionNeverReplacesANewerOne() async throws {
-        let h = Harness()
+        let tracer = Self.readTracer()
+        let h = Harness(tracer: tracer)
         try await h.start()
         _ = try await computer(h)
         try await drainReads(h)
@@ -1415,19 +1418,24 @@ final class Harness {
         let old = Task { @MainActor in await store.loadEngineStatus() }
         let g1 = try await gated(h, "status")
         let oldConnection = h.store.session.activeConnectionId
+        // Only one read of an entry is under way at a time, and none starts on a connection no
+        // longer shown: the next answer of this connection's status read is g1's.
+        let taken = Self.answers(tracer, "engineStatus", on: oldConnection).count
         // The engine moves on before the new connection reads: its answer counts two computers.
         _ = try h.engine.mutate(nil) { e throws(SiloError) in try e.setup(name: "second", mode: .open) }
         h.engine.evictSessions()
         try await h.eventually("a new connection") { h.store.isLiveOn(newerThan: oldConnection) }
         #expect(await old.value == false, "the ask waited on a read of a replaced connection")
         let fresh = Task { @MainActor in await store.loadEngineStatus() }
-        let g2 = try await gated(h, "status (new)") { $0.key == "status" && $0.session != g1.session }
+        let g2 = try await gated(h, "status (new)", keeping: g1) { $0.key == "status" && $0.session != g1.session }
         h.engine.releaseRead(g2.id)
         #expect(await fresh.value)
         #expect(h.store.engineStatus.value?.computersCount == 2)
         h.engine.releaseRead(g1.id)
-        try await h.eventually("the old read answered") { !h.engine.locked { h.engine.gatedReads.contains(g1) } }
-        try await Task.sleep(for: .milliseconds(20))
+        try await h.eventually("the old read's answer taken in") {
+            Self.answers(tracer, "engineStatus", on: oldConnection).count > taken
+        }
+        #expect(Self.answers(tracer, "engineStatus", on: oldConnection).dropFirst(taken) == ["dropped"])
         #expect(h.store.engineStatus.value?.computersCount == 2, "the older answer replaced the newer one")
         checkReads(h)
         h.engine.locked {
@@ -1488,7 +1496,8 @@ final class Harness {
     /// An answer of a replaced connection that says the history changed is dropped as it is:
     /// it never replaces the connection that replaced it.
     @Test func aLateHistoryChangeOfAnOldConnectionLeavesTheNewOneAlone() async throws {
-        let h = Harness()
+        let tracer = Self.readTracer()
+        let h = Harness(tracer: tracer)
         try await h.start()
         let c = try await computer(h)
         try await drainReads(h)
@@ -1499,6 +1508,8 @@ final class Harness {
         let store = h.store
         let read = Task { @MainActor in await store.loadRecordHead(computer: c) }
         let g = try await gated(h, "head:\(c)")
+        let oldConnection = h.store.session.activeConnectionId
+        let taken = Self.answers(tracer, "recordHead", on: oldConnection).count
         h.engine.rebuild()
         try await h.converge("new history")
         #expect(await read.value == false)
@@ -1506,8 +1517,10 @@ final class Harness {
         let connection = h.store.session.activeConnectionId
         let marked = h.shownStates.count
         h.engine.releaseRead(g.id)
-        try await h.eventually("the old read answered") { !h.engine.locked { h.engine.gatedReads.contains(g) } }
-        try await Task.sleep(for: .milliseconds(30))
+        try await h.eventually("the old read's answer taken in") {
+            Self.answers(tracer, "recordHead", on: oldConnection).count > taken
+        }
+        #expect(Self.answers(tracer, "recordHead", on: oldConnection).dropFirst(taken) == ["dropped"])
         #expect(h.store.session.activeConnectionId == connection, "the new connection was replaced")
         #expect(h.shownStates.count == marked, "\(h.shownStates.dropFirst(marked))")
         #expect(h.store.connectionState == .live)
@@ -1517,6 +1530,21 @@ final class Harness {
         }
         try await drainReads(h)
         await h.stop()
+    }
+
+    /// A tracer that keeps the store's events, for a test that waits until the store took in an
+    /// answer it drops, which changes nothing it shows.
+    static func readTracer() -> AppTracer {
+        AppTracer(config: TracerConfig(enabled: true, categories: [.store], enableStepCapture: true, retainInMemory: true))
+    }
+
+    /// How each answer of a read named `read` that came on `connection` was taken, in order.
+    static func answers(_ tracer: AppTracer, _ read: String, on connection: UInt64?) -> [String] {
+        tracer.capturedEvents.compactMap { e in
+            guard e.name == "store.read.answer", e.fields["read"] == read,
+                  e.fields["connection"] == connection.map({ String($0) }) else { return nil }
+            return e.fields["taken"]
+        }
     }
 
     /// Releases every read at the gate but `kept`, until the store reads nothing else.
@@ -1582,6 +1610,27 @@ final class Harness {
         #expect(h.store.engineStatus.error?.code == .protocolViolation)
         #expect(await h.store.loadRecordHead(computer: c))
         #expect(h.store.recordHeadByComputer[c]?.error == nil)
+        await h.stop()
+    }
+
+    /// A read that failed because its connection dropped and could not be opened again (the
+    /// library's reconnect, in `ReadClient.reconnect`, met another engine) says nothing of what
+    /// it asked: no error is shown, and the connection is replaced.
+    @Test func aReadThatCouldNotConnectAgainReplacesTheConnection() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await computer(h)
+        #expect(await h.store.loadRecordHead(computer: c))
+        for code: SiloErrorCode in [.versionUnsupported, .unauthenticated, .socketPathTooLong] {
+            try await h.converge("live before \(code)")
+            let connection = h.store.session.activeConnectionId
+            h.engine.locked { h.engine.failNextRead["head:\(c)"] = .failed(code, message: "\(code)") }
+            #expect(await h.store.loadRecordHead(computer: c) == false, "\(code)")
+            #expect(h.store.recordHeadByComputer[c]?.error == nil, "\(code) shown as the read's answer")
+            try await h.eventually("replaced after \(code)") { h.store.isLiveOn(newerThan: connection) }
+        }
+        #expect(await h.store.loadRecordHead(computer: c))
+        #expect(h.store.recordHeadByComputer[c]?.value != nil)
         await h.stop()
     }
 

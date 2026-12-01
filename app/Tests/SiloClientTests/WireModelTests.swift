@@ -199,7 +199,7 @@ func json(_ text: String) -> Data { Data(text.utf8) }
         #expect(EventBatch([]) == nil)
         let events = try FollowResult.decodeEvents(json(#"{"v":2,"events":[{"seq":4,"ends_input":false,"event":{"kind":"session_registered","data":{"session":1}}},{"seq":5,"ends_input":true,"event":{"kind":"session_evicted","data":{"session":1}}}]}"#))
         let batch = try #require(EventBatch(events))
-        #expect(batch.lastSeq == 5)
+        #expect(batch.records.last?.seq == 5)
         let at = FollowPosition(history: HistoryId(hi: 1, lo: 2), seq: 5)
         #expect(FollowResult.events(at: at, batch).position == at)
         #expect(FollowResult.resync(at: nil).position == nil)

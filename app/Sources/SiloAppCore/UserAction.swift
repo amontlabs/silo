@@ -46,7 +46,7 @@ public enum UserAction: Sendable {
         case .approveLink: ActionSummary(kind: .approveLink, computer: nil)
         case .denyLink: ActionSummary(kind: .denyLink, computer: nil)
         case .openPort(let c, let port, _): ActionSummary(kind: .openPort, computer: c, subject: "\(port)")
-        case .closePort: ActionSummary(kind: .closePort, computer: nil)
+        case .closePort(let p): ActionSummary(kind: .closePort, computer: nil, subject: "#\(p)")
         }
     }
 

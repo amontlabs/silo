@@ -603,7 +603,7 @@ private struct PortRowView: View {
             let action = UserAction.closePort(port: row.id)
             ActionButton(
                 title: "Close", role: .ghost, size: .compact,
-                isBusy: sending.isBusy(pending: store.pendingActions) || row.state == .closing
+                isBusy: sending.isBusy(pending: store.pendingActions, next: action.summary) || row.state == .closing
             ) {
                 ActionSend.run(action, asked: row.id, store: store, state: $sending)
             }

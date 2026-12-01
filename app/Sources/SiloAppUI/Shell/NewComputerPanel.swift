@@ -15,8 +15,9 @@ private struct NetworkChoice: Hashable, Identifiable {
 /// Nothing is shown before the engine has it (`app-shows-only-real-states`): the panel waits
 /// for as long as its action is pending, its outcome unknown included, then closes and opens
 /// the computer once the engine's state holds it. A refusal is the engine's notice; the form
-/// is then free again. The panel follows its setup only while it is on screen: closed, it
-/// leaves the setup to the store, and a setup that ends after it closed opens nothing.
+/// is then free again. The panel follows its setup only while it is open: once closed, even
+/// while it fades out, it leaves the setup to the store, and a setup that ends after it closed
+/// opens nothing.
 struct NewComputerPanel: View {
     let store: SiloStore
     /// Closes this panel, and no other that opened since.
@@ -25,7 +26,7 @@ struct NewComputerPanel: View {
     @State private var name = ""
     @State private var choice = NetworkChoice(mode: .limited)
     @State private var setup = ActionSend<Asked>.idle
-    /// The call on its way, cancelled when the panel goes.
+    /// The call on its way, cancelled when the panel is closed.
     @State private var setupTask: Task<Void, Never>?
 
     @Environment(\.palette) private var palette
@@ -67,13 +68,13 @@ struct NewComputerPanel: View {
 
     var body: some View {
         FloatingPanelLayer(
-            width: Self.width, onDismiss: onClose, accessibilityIdentifier: SiloAccessibilityID.panelNewComputer,
+            width: Self.width, onDismiss: close, accessibilityIdentifier: SiloAccessibilityID.panelNewComputer,
             accessibilityTitle: "New computer"
         ) {
             VStack(alignment: .leading, spacing: 0) {
                 PanelHeader(
                     title: "New computer", closeAccessibilityIdentifier: SiloAccessibilityID.panelNewComputerClose,
-                    onClose: onClose)
+                    onClose: close)
                 Hairline()
                 form
                 Hairline()
@@ -87,8 +88,7 @@ struct NewComputerPanel: View {
         .onExitCommand { escape() }
         .onAppear { AppKitTracerBridge.shared.notePanelMounted(.newComputer, mounted: true) }
         .onDisappear {
-            setupTask?.cancel()
-            setupTask = nil
+            stopFollowingSetup()
             ShellState.releaseOrphanedResponder()
             AppKitTracerBridge.shared.notePanelMounted(.newComputer, mounted: false)
         }
@@ -145,7 +145,7 @@ struct NewComputerPanel: View {
                     .lineLimit(1)
             }
             Spacer(minLength: 0)
-            ActionButton(title: "Cancel") { onClose() }
+            ActionButton(title: "Cancel") { close() }
                 .accessibilityIdentifier(SiloAccessibilityID.panelNewComputerCancel)
             ActionButton(title: "Create computer", role: .primary, isBusy: busy) { create() }
                 .accessibilityIdentifier(SiloAccessibilityID.panelNewComputerCreate)
@@ -163,7 +163,21 @@ struct NewComputerPanel: View {
 
     private func escape() {
         AppKitTracerBridge.shared.noteEscape("panel.escape.newComputer", fields: ["step": "close"])
+        close()
+    }
+
+    /// Closes the panel and stops following its setup at once: the panel fades out after it
+    /// closed, and a setup that ends meanwhile must neither open the computer nor close a panel
+    /// opened since.
+    private func close() {
+        stopFollowingSetup()
         onClose()
+    }
+
+    private func stopFollowingSetup() {
+        setupTask?.cancel()
+        setupTask = nil
+        setup = .idle
     }
 
     private func create() {
@@ -188,9 +202,7 @@ struct NewComputerPanel: View {
     /// Closes the panel and opens the computer once the engine's state holds it.
     private func openIfSetUp(_ asked: Asked) {
         guard let made = made(asked) else { return }
-        setupTask?.cancel()
-        setupTask = nil
-        setup = .idle
+        stopFollowingSetup()
         onClose()
         store.openComputer(made.id)
     }

@@ -235,8 +235,6 @@ public struct EventBatch: Hashable, Sendable {
         guard !records.isEmpty else { return nil }
         self.records = records
     }
-
-    public var lastSeq: UInt64 { records[records.count - 1].seq }
 }
 
 /// What one `follow` found.

@@ -204,17 +204,48 @@ import Testing
 
         var forked = Builder(2)
         forked.added(parentComputer: 1, parentCheckpoint: 11)
-        #expect(ReceiptCut.origin(record: forked.log) == .fork(computer: 1, checkpoint: 11))
+        #expect(ReceiptCut.origin(record: forked.log, of: 2) == .fork(computer: 1, checkpoint: 11))
         var setUp = Builder(3)
         setUp.added()
-        #expect(ReceiptCut.origin(record: setUp.log) == .setUp)
+        #expect(ReceiptCut.origin(record: setUp.log, of: 3) == .setUp)
         // A record of protocol v1 names the checkpoint and a role, never the parent computer.
         let legacy = Wire.recordLine(
             seq: 1, history: Self.h, eventSeq: 1, computer: 4, timeNs: 1_764_000_000_000_000_000, kind: "computer_added",
             fields: ["computer_id": 4, "name": "old", "role": "fork", "state": "setting_up", "network_mode": "open",
                      "parent_checkpoint": 11, "op": NSNull()])
-        #expect(ReceiptCut.origin(record: RecordLog(lines: [legacy])) == .unknown)
-        #expect(ReceiptCut.origin(record: nil) == .unknown)
-        #expect(ReceiptCut.origin(record: RecordLog()) == .unknown)
+        #expect(ReceiptCut.origin(record: RecordLog(lines: [legacy]), of: 4) == .unknown)
+        #expect(ReceiptCut.origin(record: nil, of: 4) == .unknown)
+        #expect(ReceiptCut.origin(record: RecordLog(), of: 4) == .unknown)
+    }
+
+    /// The record's `computer_added` line is read by its two parent fields alone, as the
+    /// engine's `originOf` reads it (`engine/src/loop/server.zig`).
+    @Test func aComputersOriginIsReadFromItsRecordAsTheEngineReadsIt() {
+        func origin(_ fields: [String: Any], of computer: UInt64 = 4) -> ReceiptCut.Origin {
+            var fields = fields
+            fields["computer_id"] = computer
+            let line = Wire.recordLine(
+                seq: 1, history: Self.h, eventSeq: 1, computer: computer, timeNs: 1_764_000_000_000_000_000,
+                kind: "computer_added", fields: fields)
+            return ReceiptCut.origin(record: RecordLog(lines: [line]), of: computer)
+        }
+        let rest: [String: Any] = ["name": "c", "state": "setting_up", "network_mode": "open", "op": NSNull()]
+        func with(_ parents: [String: Any]) -> [String: Any] { rest.merging(parents) { $1 } }
+        // Neither field: the engine falls back on its state, which the app does not hold here.
+        #expect(origin(rest) == .unknown)
+        // A field this build does not know the value of says nothing of where it came from.
+        let future = with(["parent_computer": NSNull(), "parent_checkpoint": NSNull(), "state": "hibernating"])
+        #expect(origin(future) == .setUp)
+        // A setup of protocol v1 names a null checkpoint and no parent computer.
+        #expect(origin(with(["role": "setup", "parent_checkpoint": NSNull()])) == .setUp)
+        // A parent named in part, one that is the computer itself, or one that is not a number
+        // is damage.
+        #expect(origin(with(["parent_computer": 1])) == .unknown)
+        #expect(origin(with(["parent_computer": 1, "parent_checkpoint": NSNull()])) == .unknown)
+        #expect(origin(with(["parent_computer": NSNull(), "parent_checkpoint": 11])) == .unknown)
+        #expect(origin(with(["parent_computer": 4, "parent_checkpoint": 11])) == .unknown)
+        #expect(origin(with(["parent_computer": "1", "parent_checkpoint": 11])) == .unknown)
+        #expect(origin(with(["parent_computer": 0, "parent_checkpoint": 11])) == .unknown)
+        #expect(origin(with(["parent_computer": 1, "parent_checkpoint": 11])) == .fork(computer: 1, checkpoint: 11))
     }
 }

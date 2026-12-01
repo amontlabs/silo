@@ -143,7 +143,7 @@ struct ActionSendTests {
         #expect(end(.pending(id: 7, "web", wasReached: true), outcome: .unknown, reached: { _ in true }) == .unknown)
         #expect(end(.unsent, outcome: nil) == .notSent)
         #expect(end(.idle, outcome: .succeeded) == nil)
-        #expect(end(.sending("web", wasReached: false), outcome: .succeeded) == nil)
+        #expect(end(.sending(SendToken.next(), "web", wasReached: false), outcome: .succeeded) == nil)
     }
 
     /// Another action of the store, waiting or ended, says nothing of this one.
@@ -155,32 +155,32 @@ struct ActionSendTests {
     }
 
     /// What is checked against the state is what was sent, never the form as edited since.
-    @Test func theStateIsCheckedAgainstWhatWasSent() {
+    @Test func theStateIsCheckedAgainstWhatWasSent() throws {
         var send = Send.idle
-        let began = send.begin("web", wasReached: false, pending: [], next: nil)
-        #expect(began)
-        send.storeAnswered(id: 7)
+        let tokenBegan = send.begin("web", wasReached: false, pending: [], next: nil)
+        let token = try #require(tokenBegan)
+        send.storeAnswered(token: token, id: 7)
         var checked: [String] = []
         let ended = send.end(pending: [], outcome: { _ in .unknown }, reached: { checked.append($0); return $0 == "web" })
         #expect(checked == ["web"])
         #expect(ended == .succeeded)
     }
 
-    @Test func itIsBusyFromTheClickUntilTheStoreNoLongerHoldsIt() {
+    @Test func itIsBusyFromTheClickUntilTheStoreNoLongerHoldsIt() throws {
         var send = Send.idle
         #expect(!send.isBusy(pending: []))
-        let began = send.begin("web", wasReached: false, pending: [], next: nil)
-        #expect(began)
+        let tokenBegan = send.begin("web", wasReached: false, pending: [], next: nil)
+        let token = try #require(tokenBegan)
         #expect(send.isBusy(pending: []))
         // A second click while it is on its way sends nothing.
         let againOnItsWay = send.begin("other", wasReached: false, pending: [], next: nil)
-        #expect(!againOnItsWay)
+        #expect(againOnItsWay == nil)
         #expect(send.asked == "web")
-        send.storeAnswered(id: 7)
+        send.storeAnswered(token: token, id: 7)
         #expect(send == .pending(id: 7, "web", wasReached: false))
         #expect(send.isBusy(pending: [pending(7)]))
         let againPending = send.begin("other", wasReached: false, pending: [pending(7)], next: nil)
-        #expect(!againPending)
+        #expect(againPending == nil)
         #expect(!send.isBusy(pending: []))
     }
 
@@ -191,25 +191,70 @@ struct ActionSendTests {
         var send = Send.idle
         #expect(send.isBusy(pending: [pending(3, setup)], next: setup))
         let same = send.begin("web", wasReached: false, pending: [pending(3, setup)], next: setup)
-        #expect(!same)
+        #expect(same == nil)
         #expect(send == .idle)
         #expect(!send.isBusy(pending: [pending(3, setup)], next: other))
         let another = send.begin("db", wasReached: false, pending: [pending(3, setup)], next: other)
-        #expect(another)
+        #expect(another != nil)
     }
 
     /// A form cancelled while its call was on its way takes no id when the call returns.
-    @Test func aFormResetMeanwhileIgnoresTheLateAnswer() {
+    @Test func aFormResetMeanwhileIgnoresTheLateAnswer() throws {
         var send = Send.idle
-        let began = send.begin("web", wasReached: false, pending: [], next: nil)
-        #expect(began)
+        let tokenBegan = send.begin("web", wasReached: false, pending: [], next: nil)
+        let token = try #require(tokenBegan)
         send = .idle
-        send.storeAnswered(id: 7)
+        send.storeAnswered(token: token, id: 7)
         #expect(send == .idle)
         #expect(send.id == nil)
-        var unsent = Send.sending("web", wasReached: false)
-        unsent.storeAnswered(id: nil)
+        let unsentToken = SendToken.next()
+        var unsent = Send.sending(unsentToken, "web", wasReached: false)
+        unsent.storeAnswered(token: unsentToken, id: nil)
         #expect(unsent == .unsent)
+    }
+
+    /// Closing one port waits on that port only: another port's Close stays free and sends,
+    /// while a second close of the same port is busy and sends nothing.
+    @Test func closingOnePortLeavesAnotherFreeToClose() {
+        let closeA = UserAction.closePort(port: 1).summary
+        let closeB = UserAction.closePort(port: 2).summary
+        let waiting = [pending(3, closeA)]
+        var rowB = ActionSend<UInt64>.idle
+        #expect(!rowB.isBusy(pending: waiting, next: closeB))
+        let sentB = rowB.begin(2, wasReached: false, pending: waiting, next: closeB)
+        #expect(sentB != nil)
+        var rowA = ActionSend<UInt64>.idle
+        #expect(rowA.isBusy(pending: waiting, next: closeA))
+        let sentA = rowA.begin(1, wasReached: false, pending: waiting, next: closeA)
+        #expect(sentA == nil)
+        #expect(rowA == .idle)
+    }
+
+    /// A form says what the store's notice says when the connection changed or the engine
+    /// started a new history before its action was sent: nothing was changed.
+    @Test func aRefusalBeforeSendingReadsAsTheStoresNotice() {
+        let closed = SiloError.failed(.handleClosed, message: "handle_closed")
+        let otherHistory = SiloError.failed(.historyChanged, message: "history_changed")
+        #expect(ActionEnd.refused(closed).text == UserText.connectionReplacedForAction)
+        #expect(ActionEnd.refused(otherHistory).text == UserText.otherHistory)
+        let refusal = SiloError.failed(.invalidInput, message: "invalid_input")
+        #expect(ActionEnd.refused(refusal).text == refusal.userMessage)
+    }
+
+    /// A call of a send the form reset never answers a send begun since: its id is not taken.
+    @Test func aLateAnswerOfAResetSendNeverAttachesToANewerOne() throws {
+        var send = Send.idle
+        let staleBegan = send.begin("web", wasReached: false, pending: [], next: nil)
+        let stale = try #require(staleBegan)
+        send = .idle
+        let freshBegan = send.begin("db", wasReached: false, pending: [], next: nil)
+        let fresh = try #require(freshBegan)
+        #expect(fresh != stale)
+        send.storeAnswered(token: stale, id: 7)
+        #expect(send.id == nil, "the answer of the reset send was taken by the newer one")
+        #expect(send.asked == "db")
+        send.storeAnswered(token: fresh, id: 8)
+        #expect(send == .pending(id: 8, "db", wasReached: false))
     }
 
     /// On the real store: an action that succeeds while another is refused, with its notice,
@@ -223,13 +268,13 @@ struct ActionSendTests {
         let c = try #require(h.store.projection?.computers.first { $0.name == "web" }?.id)
 
         var started = Send.idle
-        let startBegan = started.begin("start", wasReached: false, pending: h.store.pendingActions, next: nil)
-        #expect(startBegan)
-        started.storeAnswered(id: await h.store.perform(.start(computer: c)))
+        let startTokenBegan = started.begin("start", wasReached: false, pending: h.store.pendingActions, next: nil)
+        let startToken = try #require(startTokenBegan)
+        started.storeAnswered(token: startToken, id: await h.store.perform(.start(computer: c)))
         var refused = Send.idle
-        let refusalBegan = refused.begin("missing", wasReached: false, pending: h.store.pendingActions, next: nil)
-        #expect(refusalBegan)
-        refused.storeAnswered(id: await h.store.perform(.start(computer: 9_999)))
+        let refusalTokenBegan = refused.begin("missing", wasReached: false, pending: h.store.pendingActions, next: nil)
+        let refusalToken = try #require(refusalTokenBegan)
+        refused.storeAnswered(token: refusalToken, id: await h.store.perform(.start(computer: 9_999)))
         try await h.converge("both answered")
         #expect(h.store.toasts.items.contains { $0.kind == .error })
 

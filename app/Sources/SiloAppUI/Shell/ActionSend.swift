@@ -1,5 +1,6 @@
 import SiloAppCore
 import SiloClient
+import Synchronization
 import SwiftUI
 
 /// How an action a form sent ended, as the store says.
@@ -20,10 +21,32 @@ enum ActionEnd: Equatable {
     var text: String? {
         switch self {
         case .succeeded: nil
-        case .refused(let error): error.userMessage
+        case .refused(let error): Self.refusalText(error)
         case .unknown: Self.unknownText
         case .notSent: UserText.notConnectedForAction
         }
+    }
+
+    /// What a refusal says: the store's own notice for a call the library refused before
+    /// sending it, which changed nothing, and the error's message for any other.
+    private static func refusalText(_ error: SiloError) -> String {
+        switch error.code {
+        case .handleClosed: UserText.connectionReplacedForAction
+        case .historyChanged: UserText.otherHistory
+        default: error.userMessage
+        }
+    }
+}
+
+/// The number of one send of a form, never given twice while the app runs: a call's answer is
+/// taken only by the send that made the call.
+struct SendToken: Hashable, Sendable {
+    let value: UInt64
+
+    private static let last = Atomic<UInt64>(0)
+
+    static func next() -> SendToken {
+        SendToken(value: last.add(1, ordering: .relaxed).newValue)
     }
 }
 
@@ -35,10 +58,10 @@ enum ActionEnd: Equatable {
 /// the call is on its way, while its operation runs, and while its outcome is unknown.
 enum ActionSend<Asked: Equatable>: Equatable {
     case idle
-    /// The call is on its way: the store has not handed back the action's id. `wasReached`: the
-    /// engine's state already showed what was asked when it was sent, so showing it after says
-    /// nothing of the action.
-    case sending(Asked, wasReached: Bool)
+    /// The call is on its way: the store has not handed back the action's id. `token` is this
+    /// send's own, which the call's answer must name. `wasReached`: the engine's state already
+    /// showed what was asked when it was sent, so showing it after says nothing of the action.
+    case sending(SendToken, Asked, wasReached: Bool)
     /// The store made pending action `id` for it.
     case pending(id: UInt64, Asked, wasReached: Bool)
     /// The store did not send it.
@@ -47,7 +70,7 @@ enum ActionSend<Asked: Equatable>: Equatable {
     /// What was asked, while it is on its way or pending.
     var asked: Asked? {
         switch self {
-        case .sending(let asked, _), .pending(_, let asked, _): asked
+        case .sending(_, let asked, _), .pending(_, let asked, _): asked
         case .idle, .unsent: nil
         }
     }
@@ -75,17 +98,20 @@ enum ActionSend<Asked: Equatable>: Equatable {
         return pending.contains { $0.summary == next }
     }
 
-    /// Starts sending what was asked, unless the form is busy. True when it started.
-    mutating func begin(_ asked: Asked, wasReached: Bool, pending: [PendingAction], next: ActionSummary?) -> Bool {
-        guard !isBusy(pending: pending, next: next) else { return false }
-        self = .sending(asked, wasReached: wasReached)
-        return true
+    /// Starts sending what was asked, unless the form is busy. Returns the send's token, which
+    /// its call's answer names, or nil when it did not start.
+    mutating func begin(_ asked: Asked, wasReached: Bool, pending: [PendingAction], next: ActionSummary?) -> SendToken? {
+        guard !isBusy(pending: pending, next: next) else { return nil }
+        let token = SendToken.next()
+        self = .sending(token, asked, wasReached: wasReached)
+        return token
     }
 
-    /// The store answered the call with the pending action's id, or nil when it did not send it.
-    /// Only an action on its way takes the answer: a form reset meanwhile ignores it.
-    mutating func storeAnswered(id: UInt64?) {
-        guard case .sending(let asked, let wasReached) = self else { return }
+    /// The store answered the call of send `token` with the pending action's id, or nil when it
+    /// did not send it. Only that send, still on its way, takes the answer: a form reset
+    /// meanwhile ignores it, and so does a send begun since.
+    mutating func storeAnswered(token: SendToken, id: UInt64?) {
+        guard case .sending(let own, let asked, let wasReached) = self, own == token else { return }
         self = id.map { .pending(id: $0, asked, wasReached: wasReached) } ?? .unsent
     }
 
@@ -126,7 +152,8 @@ extension ActionSend {
         _ asked: Asked, store: SiloStore, state: Binding<Self>, next: ActionSummary?,
         reached: (Asked) -> Bool = { _ in false }, action make: () -> UserAction?
     ) -> Task<Void, Never>? {
-        guard state.wrappedValue.begin(asked, wasReached: reached(asked), pending: store.pendingActions, next: next)
+        guard let token = state.wrappedValue.begin(
+            asked, wasReached: reached(asked), pending: store.pendingActions, next: next)
         else { return nil }
         guard let action = make() else {
             state.wrappedValue = .idle
@@ -135,7 +162,7 @@ extension ActionSend {
         return Task { @MainActor in
             let id = await store.perform(action)
             guard !Task.isCancelled else { return }
-            state.wrappedValue.storeAnswered(id: id)
+            state.wrappedValue.storeAnswered(token: token, id: id)
         }
     }
 
