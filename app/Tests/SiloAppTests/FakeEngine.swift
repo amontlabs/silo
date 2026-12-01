@@ -1055,6 +1055,7 @@ final class FakeClient: SiloClientProtocol, @unchecked Sendable {
                     ["kind": "file_change", "text": "wrote src/app.ts"],
                     ["kind": "gap", "text": "no line from 10:01 to 10:02"],
                 ],
+                "omitted_facts": 0,
             ] as [String: Any])
         }
     }

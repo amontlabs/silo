@@ -260,11 +260,14 @@ func json(_ text: String) -> Data { Data(text.utf8) }
         let detail = try SiloJSON.decode(ReceiptDetail.self, from: json("""
         {"v":2,"summary":{"id":4,"computer":1,"from":3,"to":4,"started_ns":1,"ended_ns":2,"title":"main #3 to #4"},
          "facts":[{"kind":"model_call","text":"claude, 1200 tokens"},{"kind":"tool_call","text":"pytest"},
-          {"kind":"file_change","text":"src/a.py"},{"kind":"host_reached","text":"pypi.org"},{"kind":"gap","text":"no record 10:01 to 10:02"}]}
+          {"kind":"file_change","text":"src/a.py"},{"kind":"host_reached","text":"pypi.org"},{"kind":"gap","text":"no record 10:01 to 10:02"}],
+         "omitted_facts":7}
         """))
         #expect(detail.facts.map(\.kind) == ReceiptFactKind.allCases)
-        let none = try SiloJSON.decode(ReceiptDetail.self, from: json(#"{"v":2,"summary":{"id":4,"computer":1,"from":null,"to":null,"started_ns":1,"ended_ns":2,"title":""},"facts":[]}"#))
-        #expect(none.facts.isEmpty)
+        // The facts left out are a count beside the facts, never a fact.
+        #expect(detail.omittedFacts == 7)
+        let none = try SiloJSON.decode(ReceiptDetail.self, from: json(#"{"v":2,"summary":{"id":4,"computer":1,"from":null,"to":null,"started_ns":1,"ended_ns":2,"title":""},"facts":[],"omitted_facts":0}"#))
+        #expect(none.facts.isEmpty && none.omittedFacts == 0)
     }
 
     @Test func anExportIsItsTextOrWhereItWasWritten() throws {

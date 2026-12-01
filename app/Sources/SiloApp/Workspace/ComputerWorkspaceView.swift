@@ -845,41 +845,6 @@ private struct ReceiptStrip: View {
     }
 }
 
-/// A receipt's items as the strip counts them. The engine sends at most 63 items and then one
-/// `gap` item that says how many more there are: that note is no gap in the record, so it is
-/// counted apart.
-struct WorkspaceReceiptFacts {
-    static let overflowSuffix = "more facts: export the receipt to read them all"
-
-    let presentation: ReceiptPresentation
-    /// Facts and gaps, without the engine's note of facts left out.
-    let items: [PresentedFact]
-    /// How many facts the engine left out, when it left any out; 0 when it did not say how many.
-    let leftOut: Int?
-
-    init(_ presentation: ReceiptPresentation) {
-        self.presentation = presentation
-        var items = presentation.verifiedFacts
-        if let last = items.last, last.factKind == .gap, last.text.hasSuffix(Self.overflowSuffix) {
-            items.removeLast()
-            leftOut = Int(last.text.split(separator: " ").first ?? "") ?? 0
-        } else {
-            leftOut = nil
-        }
-        self.items = items
-    }
-
-    var gapCount: Int { items.filter { $0.kind == .gap }.count }
-
-    var countText: String {
-        let facts = items.count - gapCount
-        var text = facts == 1 ? "1 fact" : "\(facts) facts"
-        if leftOut != nil { text = "\(facts)+ facts" }
-        if gapCount > 0 { text += gapCount == 1 ? " · 1 gap" : " · \(gapCount) gaps" }
-        return text
-    }
-}
-
 /// What Silo saw in a receipt: each item a fact, or a gap where it saw nothing.
 private struct ReceiptFactsPanel: View {
     let facts: WorkspaceReceiptFacts
@@ -888,13 +853,13 @@ private struct ReceiptFactsPanel: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if facts.items.isEmpty {
+            if facts.items.isEmpty && facts.leftOut == nil {
                 Text("Silo saw nothing in this receipt.")
                     .font(.silo(.small))
                     .foregroundStyle(palette.ink2)
                     .frame(maxWidth: .infinity, minHeight: Metrics.rowHeight, alignment: .leading)
                     .padding(.horizontal, WorkspaceMetrics.gutter)
-            } else {
+            } else if !facts.items.isEmpty {
                 ScrollView {
                     LazyVStack(spacing: 0) {
                         ForEach(Array(facts.items.enumerated()), id: \.offset) { _, fact in
@@ -910,7 +875,7 @@ private struct ReceiptFactsPanel: View {
                         .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(palette.ink3)
                         .accessibilityHidden(true)
-                    Text(leftOut > 0 ? "\(leftOut) more facts. Export to read all." : "More facts. Export to read all.")
+                    Text(leftOut == 1 ? "1 more fact. Export to read all." : "\(leftOut) more facts. Export to read all.")
                         .font(.silo(.small))
                         .foregroundStyle(palette.ink2)
                     Spacer(minLength: 0)
@@ -1122,6 +1087,9 @@ struct WorkspaceSpan {
     let isCut: Bool
     /// Gap lines in the window, and gaps of the receipt read.
     let gapCount: Int
+    /// How many facts the receipt read left out, when it left any out: the record shown may then
+    /// lack what the receipt holds, so an empty list says nothing about what the record holds.
+    let receiptLeftOut: Int?
     let isConnected: Bool
     /// The receipt shown, when the lens shows one.
     let receiptKey: ReceiptKey?
@@ -1211,10 +1179,13 @@ enum WorkspaceScoping {
         let own = window.isLive ? all : all.filter(window.contains)
         let receiptLines = lines(store: store, computer: computer, window: window)
         var gaps = receiptLines.reduce(0) { $0 + (EpistemicClassifier.classify(recordLine: $1) == .gap ? 1 : 0) }
+        var leftOut: Int?
         if case .receipt(let span) = scope,
            let presentation = store.receiptPresentation(receiptKey(computer: computer, span: span)) {
+            let facts = WorkspaceReceiptFacts(presentation)
             // The receipt's gaps cover lines the app may not hold; the larger count stands.
-            gaps = max(gaps, WorkspaceReceiptFacts(presentation).gapCount)
+            gaps = max(gaps, facts.gapCount)
+            leftOut = facts.leftOut
         }
         var cut = false
         if let log = state?.value, log.isTruncated, let first = log.lines.first {
@@ -1240,7 +1211,7 @@ enum WorkspaceScoping {
         }
         return WorkspaceSpan(
             window: window, lines: own, receiptLines: receiptLines, state: state, isCut: cut, gapCount: gaps,
-            isConnected: store.connectionState.isLive,
+            receiptLeftOut: leftOut, isConnected: store.connectionState.isLive,
             receiptKey: key, boundsComputers: boundsComputers, boundsProblem: problem)
     }
 

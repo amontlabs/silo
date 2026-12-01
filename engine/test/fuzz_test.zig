@@ -4,11 +4,13 @@
 //! C library reads addresses, a URL a program asked to open, a clock), the saved state and the
 //! slots of the log, with their checksums made to hold again so the bytes behind them are read
 //! too, the record's segments, lines and head, a scope opened, verified and queried over them,
-//! its times, the receipts' lines, the names of the record's directories, and the vault's
-//! redaction of any text. Each target reads any bytes without a crash, a hang or a broken
-//! assertion, and what it reads whole it writes back the same. `zig build test` runs every target
-//! on its corpus; `zig build test-fuzz --fuzz` fuzzes them where the system supports it. Tests
-//! planted with a broken parser, check or redaction show the targets catch it
+//! its times, the receipts' lines and every form a receipt is written in from them, the names of
+//! the record's directories, the vault's redaction of any text, and the escaping of any text
+//! (`io/printable.zig` and the JSON encoder's strings), which never lets a control or an
+//! invisible character reach a terminal. Each target reads any bytes without a crash, a hang or a
+//! broken assertion, and what it reads whole it writes back the same. `zig build test` runs every
+//! target on its corpus; `zig build test-fuzz --fuzz` fuzzes them where the system supports it.
+//! Tests planted with a broken parser, check or redaction show the targets catch it
 //! (`check-must-catch-a-fault`).
 //!
 //! Each format is also tested here on both sides of its limits, and round-trips.
@@ -497,10 +499,146 @@ test "a time written reads back the same, and every time past the limits does no
     }
 }
 
+/// A corpus entry as two calls of `bytesOf` read it, `first` then `second`.
+fn entryPair(list: *std.ArrayList([]const u8), first: []const u8, second: []const u8) !void {
+    const e = try gpa.alloc(u8, 8 + first.len + second.len);
+    std.mem.writeInt(u32, e[0..4], @intCast(first.len), .little);
+    @memcpy(e[4..][0..first.len], first);
+    std.mem.writeInt(u32, e[4 + first.len ..][0..4], @intCast(second.len), .little);
+    @memcpy(e[8 + first.len ..], second);
+    try list.append(gpa, e);
+}
+
+/// A corpus entry as `bytesOf` then a number read it.
+fn entryAndNumber(list: *std.ArrayList([]const u8), bytes: []const u8, n: u64) !void {
+    const e = try gpa.alloc(u8, 12 + bytes.len);
+    std.mem.writeInt(u32, e[0..4], @intCast(bytes.len), .little);
+    @memcpy(e[4..][0..bytes.len], bytes);
+    std.mem.writeInt(u64, e[4 + bytes.len ..][0..8], n, .little);
+    try list.append(gpa, e);
+}
+
+/// Whether `a` and `b` are the same JSON value. Neither reading is an error: one that does not
+/// read is not the same.
+fn sameJson(a: std.mem.Allocator, x: []const u8, y: []const u8) !bool {
+    const vx = std.json.parseFromSliceLeaky(std.json.Value, a, x, .{}) catch return false;
+    const vy = std.json.parseFromSliceLeaky(std.json.Value, a, y, .{}) catch return false;
+    const sx = try std.json.Stringify.valueAlloc(a, vx, .{});
+    const sy = try std.json.Stringify.valueAlloc(a, vy, .{});
+    return std.mem.eql(u8, sx, sy);
+}
+
+/// The headings a receipt's Markdown has of its own, each once.
+const own_headings = [_][]const u8{ "## Facts", "### Model calls", "### Tool calls", "### File changes", "### Hosts", "### Gaps in the record", "### Changes made by Silo", "## Reports (unverified)", "## Diffs", "## Record" };
+
+/// The lines of a receipt's Markdown that are neither a heading, an item, a row nor in a fence.
+const own_prose = [_][]const u8{ "", "None.", "Seen by Silo from outside the computer.", "What programs inside the computer said about themselves. Silo has not checked them." };
+
+/// Fails unless `md` is a receipt's Markdown in the engine's own shape, whatever the record held:
+/// nothing a terminal must not show and no `<`; its first line the title; every other line one
+/// of its own headings, each once, an item, a row of the hosts' table with the table's four `|`
+/// and no other, a line of its own, or a line of a fenced block; and every fenced block closed,
+/// with no backtick in it and JSON in it, one value for the diffs and one per line for the
+/// record. Gives how many lines the record's block holds.
+fn checkMarkdown(a: std.mem.Allocator, md: []const u8) !usize {
+    if (!io.printable.allShown(md, false)) return error.MarkdownShowsControl;
+    if (std.mem.indexOfScalar(u8, md, '<') != null) return error.MarkdownHoldsTag;
+    var seen: [own_headings.len]bool = @splat(false);
+    var fence: ?enum { json, jsonl } = null;
+    var fenced: std.ArrayList(u8) = .empty;
+    var record_lines: usize = 0;
+    var it = std.mem.splitScalar(u8, md, '\n');
+    var first = true;
+    while (it.next()) |line| {
+        if (first) {
+            first = false;
+            const n = if (std.mem.startsWith(u8, line, "# Receipt ")) line["# Receipt ".len..] else return error.MarkdownForeignLine;
+            _ = std.fmt.parseInt(u64, n, 10) catch return error.MarkdownForeignLine;
+            continue;
+        }
+        if (fence) |f| {
+            if (std.mem.eql(u8, line, "```")) {
+                if (f == .json and !(try sameJson(a, fenced.items, fenced.items))) return error.FenceNotJson;
+                fence = null;
+                continue;
+            }
+            if (std.mem.indexOfScalar(u8, line, '`') != null) return error.FenceHoldsBacktick;
+            switch (f) {
+                .json => try fenced.appendSlice(a, line),
+                .jsonl => {
+                    if (!(try sameJson(a, line, line))) return error.FenceNotJson;
+                    record_lines += 1;
+                },
+            }
+            continue;
+        }
+        if (std.mem.eql(u8, line, "```json")) {
+            fence = .json;
+            fenced.clearRetainingCapacity();
+            continue;
+        }
+        if (std.mem.eql(u8, line, "```jsonl")) {
+            fence = .jsonl;
+            continue;
+        }
+        if (std.mem.startsWith(u8, std.mem.trimStart(u8, line, " \t"), "#")) {
+            const at = for (own_headings, 0..) |h, i| {
+                if (std.mem.eql(u8, line, h)) break i;
+            } else return error.MarkdownForeignHeading;
+            if (seen[at]) return error.MarkdownHeadingTwice;
+            seen[at] = true;
+            continue;
+        }
+        if (std.mem.startsWith(u8, line, "|")) {
+            if (std.mem.count(u8, line, "|") != 4) return error.HostRowCells;
+            continue;
+        }
+        if (std.mem.startsWith(u8, line, "- ")) continue;
+        for (own_prose) |p| {
+            if (std.mem.eql(u8, line, p)) break;
+        } else return error.MarkdownForeignLine;
+    }
+    if (fence != null) return error.FenceNotClosed;
+    return record_lines;
+}
+
+/// Fails unless every line of `text` is JSON, the same as the line of `same_as` it stands for
+/// when given, and shows a terminal nothing it must not but a tab.
+fn checkJsonLines(a: std.mem.Allocator, text: []const u8, same_as: ?[]const receipts.Line) !void {
+    if (!io.printable.allShown(text, true)) return error.JsonLinesShowControl;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    var i: usize = 0;
+    while (it.next()) |line| : (i += 1) {
+        if (line.len == 0) continue;
+        if (same_as) |lines| {
+            if (i >= lines.len) return error.JsonLinesTooMany;
+            if (!(try sameJson(a, lines[i].raw, line))) return error.JsonLineMeansOther;
+        } else if (!(try sameJson(a, line, line))) return error.JsonLineNotJson;
+    }
+    if (same_as) |lines| if (i != lines.len + 1) return error.JsonLinesTooFew;
+}
+
+/// Fails unless every form receipt `r` is written in is safe and in its shape: its Markdown as
+/// `checkMarkdown` checks it, with a line of the record for each it holds; its JSON lines and the
+/// files of its bundle JSON that shows a terminal nothing it must not, the record's lines the
+/// same JSON as the record's.
+fn checkReceiptForms(a: std.mem.Allocator, r: *const receipts.Receipt) !void {
+    const md = try receipts.render(a, r, .markdown, true, true);
+    if (try checkMarkdown(a, md) != r.lines.len) return error.MarkdownRecordOther;
+    try checkJsonLines(a, try receipts.render(a, r, .jsonl, true, true), null);
+    const b = try receipts.bundle(a, r, true, true);
+    if (try checkMarkdown(a, b.receipt_md) != 0) return error.MarkdownRecordOther;
+    try checkJsonLines(a, b.record_jsonl.?, r.lines);
+    try checkJsonLines(a, b.diffs_json.?, null);
+}
+
 fn fuzzReceipts(_: void, smith: *Smith) anyerror!void {
     const buf = try gpa.alloc(u8, 8192);
     defer gpa.free(buf);
     const text = bytesOf(smith, buf, 0x5201);
+    // The computer's name, which whoever named it chose.
+    var name_buf: [64]u8 = undefined;
+    const computer = bytesOf(smith, &name_buf, 0x5202);
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -508,27 +646,134 @@ fn fuzzReceipts(_: void, smith: *Smith) anyerror!void {
         error.Damaged => return,
         error.OutOfMemory => return err,
     };
-    // Lines that read make receipts that render.
     const all = try receipts.marks(a, lines);
     for (all) |m| {
-        const r = receipts.receiptEndingAt("c1", lines, all, m.checkpoint) catch continue;
-        _ = try receipts.render(a, &r, .markdown, true, true);
-        _ = try receipts.render(a, &r, .jsonl, true, true);
+        const r = receipts.receiptEndingAt(computer, lines, all, m.checkpoint) catch continue;
+        try checkReceiptForms(a, &r);
     }
 }
 
 test "fuzz: the lines a receipt is made of" {
     var corpus: std.ArrayList([]const u8) = .empty;
     defer freeCorpus(&corpus);
-    try entry(&corpus,
+    try entryPair(&corpus,
         \\{"v":1,"seq":1,"prev":"00","time":"2026-11-28T10:00:00.000000000Z","computer":"c1","source":{"engine_event":3},"is":"fact","kind":"computer_checkpoint","computer_id":1,"checkpoint":1}
         \\{"v":1,"seq":2,"prev":"00","time":"2026-11-28T10:01:00.000000000Z","computer":"c1","source":{"outside":"boundary"},"is":"fact","kind":"host_reached","host":"pypi.org","bytes_out":10,"bytes_in":2000}
         \\{"v":1,"seq":3,"prev":"00","time":"2026-11-28T10:02:00.000000000Z","computer":"c1","source":{"outside":"probe"},"is":"report","kind":"agent_summary","text":"done"}
         \\{"v":1,"seq":4,"prev":"00","time":"2026-11-28T10:03:00.000000000Z","computer":"c1","source":{"engine_event":9},"is":"fact","kind":"computer_checkpoint","computer_id":1,"checkpoint":2}
         \\
-    );
+    , "c1");
     try entry(&corpus, "{\"seq\":1}\n{\n");
+    try entryPair(&corpus,
+        \\{"v":1,"seq":1,"prev":"00","time":"2026-11-28T10:00:00.000000000Z","computer":"c1","source":{"outside":"boundary"},"is":"fact","kind":"host_reached","host":"a|b<i>`\u009b\u202e\u2028\u3164\udb40\udd68","bytes_out":1}
+        \\{"v":1,"seq":2,"prev":"00","time":"2026-11-28T10:01:00.000000000Z","computer":"c1","source":{"outside":"probe"},"is":"fact","kind":"file_change","path":"```\u0000</code>\u00ad\udb40\udc41"}
+        \\{"v":1,"seq":3,"prev":"00","time":"2026-11-28T10:02:00.000000000Z","computer":"c1","source":{"outside":"probe"},"is":"report","kind":"t`o<b>\n## Facts","text":"\\\\<x>&\u0007"}
+        \\{"v":1,"seq":4,"prev":"00","time":"2026-11-28T10:03:00.000000000Z","computer":"c1","source":{"engine_event":9},"is":"fact","kind":"computer_checkpoint","checkpoint":1}
+        \\
+    , "x\n# Receipt 9 [a](javascript:1) ![i](x) <b>`|\\\x1b\xc2\x9b\u{202e}\u{3164}\xff");
     try testing.fuzz({}, fuzzReceipts, .{ .corpus = corpus.items });
+}
+
+const StringWriter = fn (*std.Io.Writer, []const u8) std.Io.Writer.Error!void;
+
+/// Fails unless `write` writes `text` as one JSON string that shows a terminal nothing it must
+/// not, and that reads back as `text` when `text` is UTF-8.
+fn checkJsonString(comptime write: StringWriter, text: []const u8) !void {
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    try write(&aw.writer, text);
+    if (!io.printable.allShown(aw.written(), false)) return error.StringShowsControl;
+    const back = std.json.parseFromSlice([]const u8, gpa, aw.written(), .{}) catch return error.StringNotJson;
+    defer back.deinit();
+    if (std.unicode.utf8ValidateSlice(text) and !std.mem.eql(u8, back.value, text)) return error.StringReadsBackOther;
+}
+
+/// Fails unless `write` writes `text` for a person with nothing a terminal must not show, and
+/// text that holds only what is shown and no line end as it is.
+fn checkEscaped(comptime write: StringWriter, text: []const u8) !void {
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    try write(&aw.writer, text);
+    if (!io.printable.allShown(aw.written(), false)) return error.EscapedShowsControl;
+    if (io.printable.allShown(text, false) and std.mem.indexOfScalar(u8, text, '\n') == null and
+        !std.mem.eql(u8, aw.written(), text)) return error.EscapedChangedShownText;
+}
+
+/// Fails unless `write` writes `text` with nothing a terminal must not show but a tab, and,
+/// when `text` is JSON, as the same JSON.
+fn checkSafeJson(comptime write: StringWriter, text: []const u8) !void {
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    try write(&aw.writer, text);
+    if (!io.printable.allShown(aw.written(), true)) return error.SafeJsonShowsControl;
+    const want = std.json.parseFromSlice(std.json.Value, gpa, text, .{}) catch return;
+    defer want.deinit();
+    const got = std.json.parseFromSlice(std.json.Value, gpa, aw.written(), .{}) catch return error.SafeJsonNotJson;
+    defer got.deinit();
+    const x = try std.json.Stringify.valueAlloc(gpa, want.value, .{});
+    defer gpa.free(x);
+    const y = try std.json.Stringify.valueAlloc(gpa, got.value, .{});
+    defer gpa.free(y);
+    if (!std.mem.eql(u8, x, y)) return error.SafeJsonMeansOther;
+}
+
+const Cut = fn ([]const u8, usize) []const u8;
+
+/// Fails unless `cut` gives a start of `text` of at most `max` bytes, at most three short of them;
+/// exactly `max` of them when those are UTF-8, so no whole character is dropped; and UTF-8 when
+/// the text is.
+fn checkCut(comptime cut: Cut, text: []const u8, max: usize) !void {
+    const got = cut(text, max);
+    if (!std.mem.startsWith(u8, text, got)) return error.CutNotAStart;
+    if (got.len > max) return error.CutTooLong;
+    if (text.len > max and got.len + 3 < max) return error.CutTooShort;
+    const start = text[0..@min(text.len, max)];
+    if (std.unicode.utf8ValidateSlice(start) and !std.mem.eql(u8, got, start)) return error.CutDropsWholeCharacter;
+    if (std.unicode.utf8ValidateSlice(text) and !std.unicode.utf8ValidateSlice(got)) return error.CutSplitsCharacter;
+}
+
+fn fuzzPrintable(_: void, smith: *Smith) anyerror!void {
+    var buf: [1024]u8 = undefined;
+    const text = bytesOf(smith, &buf, 0x5901);
+    try checkJsonString(json.writeStringLiteral, text);
+    try checkEscaped(io.printable.writeEscaped, text);
+    try checkSafeJson(io.printable.writeSafeJson, text);
+    const max = smith.valueWithHash(u16, 0x5902) % (text.len + 2);
+    try checkCut(io.printable.cut, text, max);
+}
+
+test "fuzz: the escaping of any text, as JSON, for a person, and cut to a size" {
+    var corpus: std.ArrayList([]const u8) = .empty;
+    defer freeCorpus(&corpus);
+    // Text, and where to cut it: inside a character, after one, and before a byte that
+    // continues none.
+    const cases = [_]struct { []const u8, u64 }{
+        .{ "plain", 3 },
+        .{ "\x1b[2J\x07\x7f", 2 },
+        .{ "\xc2\x9b\xc2\x85\u{202e}\u{2066}\u{200b}\u{feff}\u{ad}", 5 },
+        .{ "\u{2028}\u{2029}\u{e0041}\u{1f600}caf\u{e9}", 12 },
+        .{ "\xff\xe2\x80\xc0\xaf\xed\xa0\x80", 3 },
+        .{ "{\"a\":[\"\\u009b\",1,\t\"\u{202e}\"]}\n{}", 9 },
+        .{ "\"\\\n\r\t\x08\x0c", 4 },
+        .{ "a\u{1f600}\x80", 5 },
+        .{ "\u{3164}\u{ffa0}\u{e0168}\u{fe0f}\u{34f}\u{1d173}", 7 },
+        // One JSON value each, so the JSON made safe is read back and held to the same value:
+        // a line end, a tab and white space between its tokens; DEL, a C1 control, a bidi
+        // control, a tag and a variation selector raw in its strings, and escaped.
+        .{ "{\"a\":\"x\u{7f}\u{85}\xc2\x9b\u{202e}\u{e0041}\u{e0168}\u{3164}\",\r\n\t\"b\":[1,\"\\u001b\\u202e\\udb40\\udd68\"]}", 10 },
+        .{ "[\"\u{2028}\",\t\"\u{feff}\u{ad}\",\r{\"\u{200b}k\":null}]", 6 },
+        .{ "\"\u{1f600}\u{e0100}\"", 4 },
+    };
+    // The corpus holds JSON values, so a run on it alone holds JSON made safe to the same value.
+    var values: usize = 0;
+    for (cases) |e| {
+        try entryAndNumber(&corpus, e[0], e[1]);
+        const v = std.json.parseFromSlice(std.json.Value, gpa, e[0], .{}) catch continue;
+        v.deinit();
+        values += 1;
+    }
+    try testing.expectEqual(@as(usize, 3), values);
+    try testing.fuzz({}, fuzzPrintable, .{ .corpus = corpus.items });
 }
 
 fn fuzzNames(_: void, smith: *Smith) anyerror!void {
@@ -919,6 +1164,21 @@ test "planted: a URL check that takes a space is caught" {
     try checkUrl(core.input.validUrl, "https://a b");
 }
 
+test "planted: a JSON string that leaves a C1 control or a bidi control as it is, is caught" {
+    const plain = struct {
+        fn write(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
+            var jw: json.Stringify = .{ .writer = w };
+            jw.write(text) catch |err| switch (err) {
+                error.WriteFailed => return error.WriteFailed,
+            };
+        }
+    }.write;
+    for ([_][]const u8{ "a\xc2\x9bb", "a\u{202e}b" }) |text| {
+        try testing.expectError(error.StringShowsControl, checkJsonString(plain, text));
+        try checkJsonString(json.writeStringLiteral, text);
+    }
+}
+
 test "planted: a redaction that leaves a value in base64 is caught" {
     const rawOnly = struct {
         fn redact(v: *const loop.secret_vault.Vault, a: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]u8 {
@@ -938,6 +1198,105 @@ test "planted: a redaction that leaves a value in base64 is caught" {
     const values = [_][]const u8{"hunter2"};
     try testing.expectError(error.ValueLeftAfterRedaction, checkRedact(rawOnly, &v, &values, "a=hunter2&b=aHVudGVyMg"));
     try checkRedact(vaultRedact, &v, &values, "a=hunter2&b=aHVudGVyMg");
+}
+
+test "planted: a cut that cuts nothing, or that drops a whole character before a stray byte, is caught" {
+    const none = struct {
+        fn cut(text: []const u8, _: usize) []const u8 {
+            return text;
+        }
+    }.cut;
+    // Backs up over every byte `10xxxxxx` at the cut, the one after it among them.
+    const tooFar = struct {
+        fn cut(text: []const u8, max: usize) []const u8 {
+            if (text.len <= max) return text;
+            var end = max;
+            var back: usize = 0;
+            while (back < 3 and end > 0 and text[end] & 0xc0 == 0x80) : (back += 1) end -= 1;
+            return text[0..end];
+        }
+    }.cut;
+    try testing.expectError(error.CutTooLong, checkCut(none, "a\u{1f600}x", 3));
+    try testing.expectError(error.CutDropsWholeCharacter, checkCut(tooFar, "a\u{1f600}\x80", 5));
+    try checkCut(io.printable.cut, "a\u{1f600}x", 3);
+    try checkCut(io.printable.cut, "a\u{1f600}\x80", 5);
+}
+
+test "planted: text for a person written as it is, or with what is shown escaped, is caught" {
+    const asIs = struct {
+        fn write(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
+            try w.writeAll(text);
+        }
+    }.write;
+    const allEscaped = struct {
+        fn write(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
+            for (text) |b| try w.print("\\x{x:0>2}", .{b});
+        }
+    }.write;
+    for ([_][]const u8{ "a\x1bb", "a\u{3164}b", "a\u{e0168}b" }) |text| {
+        try testing.expectError(error.EscapedShowsControl, checkEscaped(asIs, text));
+        try checkEscaped(io.printable.writeEscaped, text);
+    }
+    try testing.expectError(error.EscapedChangedShownText, checkEscaped(allEscaped, "caf\u{e9}"));
+    try checkEscaped(io.printable.writeEscaped, "caf\u{e9}");
+}
+
+test "planted: JSON made safe that leaves a control as it is, or changes what it means, is caught" {
+    const asIs = struct {
+        fn write(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
+            try w.writeAll(text);
+        }
+    }.write;
+    // Writes `?` for every character it would not show: safe, and other JSON.
+    const replaced = struct {
+        fn write(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
+            var it: io.printable.Iterator = .{ .bytes = text };
+            while (it.next()) |item| switch (item) {
+                .byte => try w.writeByte('?'),
+                .char => |c| if (io.printable.isShown(c.cp) or c.cp == '\n' or c.cp == '\t') try w.writeAll(c.bytes) else try w.writeByte('?'),
+            };
+        }
+    }.write;
+    const text = "{\"a\":\"x\xc2\x9b\u{202e}\u{e0168}\"}";
+    try testing.expectError(error.SafeJsonShowsControl, checkSafeJson(asIs, text));
+    try testing.expectError(error.SafeJsonMeansOther, checkSafeJson(replaced, text));
+    try checkSafeJson(io.printable.writeSafeJson, text);
+}
+
+test "planted: a receipt written with a name, a host or a line of the record as it is, is caught" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const lines = try receipts.parseLines(a,
+        \\{"v":1,"seq":1,"prev":"00","time":"2026-11-28T10:00:00.000000000Z","computer":"c1","source":{"outside":"boundary"},"is":"fact","kind":"host_reached","host":"a|b","bytes_out":1,"bytes_in":2}
+        \\{"v":1,"seq":2,"prev":"00","time":"2026-11-28T10:01:00.000000000Z","computer":"c1","source":{"outside":"probe"},"is":"fact","kind":"file_change","path":"x`<b>"}
+        \\{"v":1,"seq":3,"prev":"00","time":"2026-11-28T10:02:00.000000000Z","computer":"c1","source":{"engine_event":9},"is":"fact","kind":"computer_checkpoint","checkpoint":1}
+        \\
+    );
+    const r = try receipts.receiptEndingAt("x\n## Facts", lines, try receipts.marks(a, lines), 1);
+    try checkReceiptForms(a, &r);
+    const md = try receipts.render(a, &r, .markdown, true, true);
+    const Plant = struct { escaped: []const u8, raw: []const u8, caught: anyerror };
+    for ([_]Plant{
+        // The computer's name as it is, in the header.
+        .{ .escaped = "- Computer: `x\\u000a## Facts`", .raw = "- Computer: x\n## Facts", .caught = error.MarkdownHeadingTwice },
+        // A host's `|` as it is, in its cell.
+        .{ .escaped = "| `a\\u007cb` |", .raw = "| `a|b` |", .caught = error.HostRowCells },
+        // A backtick of the record as it is, in its fenced block.
+        .{ .escaped = "\"path\":\"x\\u0060", .raw = "\"path\":\"x`", .caught = error.FenceHoldsBacktick },
+        // A `<` as it is.
+        .{ .escaped = "\\u003cb>", .raw = "<b>", .caught = error.MarkdownHoldsTag },
+    }) |p| {
+        const at = std.mem.indexOf(u8, md, p.escaped) orelse return error.PlantNotFound;
+        const broken = try std.mem.concat(a, u8, &.{ md[0..at], p.raw, md[at + p.escaped.len ..] });
+        try testing.expectError(p.caught, checkMarkdown(a, broken));
+    }
+    // A line of the bundle's record that is other JSON than the record's.
+    const b = try receipts.bundle(a, &r, true, true);
+    const at = std.mem.indexOf(u8, b.record_jsonl.?, "\"bytes_in\":2").? + "\"bytes_in\":".len;
+    const other = try a.dupe(u8, b.record_jsonl.?);
+    other[at] = '3';
+    try testing.expectError(error.JsonLineMeansOther, checkJsonLines(a, other, r.lines));
 }
 
 test "a head that names a line its segment does not hold is damage to the writer and to every reader" {

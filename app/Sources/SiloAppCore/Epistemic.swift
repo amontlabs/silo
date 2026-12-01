@@ -98,12 +98,41 @@ public struct ReceiptPresentation: Hashable, Sendable {
     public let summary: ReceiptSummary
     /// Facts Silo saw, and gaps where it saw nothing. Never a report.
     public let verifiedFacts: [PresentedFact]
+    /// How many facts of the receipt come after `verifiedFacts`: an export holds them all.
+    public let omittedFacts: Int
 
     public init(detail: ReceiptDetail) {
         summary = detail.summary
         verifiedFacts = detail.facts.map {
             PresentedFact(kind: EpistemicClassifier.classify(receiptFact: $0), factKind: $0.kind, text: $0.text)
         }
+        omittedFacts = Int(detail.omittedFacts)
+    }
+}
+
+/// A receipt's items as the strip counts them: the facts and gaps the engine sent, and how many
+/// facts it left out of its answer, which an export holds.
+public struct WorkspaceReceiptFacts: Sendable {
+    public let presentation: ReceiptPresentation
+    /// Facts and gaps.
+    public let items: [PresentedFact]
+    /// How many facts the engine left out, when it left any out.
+    public let leftOut: Int?
+
+    public init(_ presentation: ReceiptPresentation) {
+        self.presentation = presentation
+        items = presentation.verifiedFacts
+        leftOut = presentation.omittedFacts > 0 ? presentation.omittedFacts : nil
+    }
+
+    public var gapCount: Int { items.filter { $0.kind == .gap }.count }
+
+    public var countText: String {
+        let facts = items.count - gapCount
+        var text = facts == 1 ? "1 fact" : "\(facts) facts"
+        if leftOut != nil { text = "\(facts)+ facts" }
+        if gapCount > 0 { text += gapCount == 1 ? " · 1 gap" : " · \(gapCount) gaps" }
+        return text
     }
 }
 

@@ -25,7 +25,7 @@ struct TrafficLensView: View {
                 if WorkspaceRecordState.blocks(span) {
                     centered(WorkspaceRecordState(store: store, computerId: computerId, span: span))
                 } else if calls.isEmpty {
-                    if span.gapCount == 0 && !span.isCut {
+                    if span.gapCount == 0 && !span.isCut && span.receiptLeftOut == nil {
                         centered(WorkspaceNotice(symbol: "bubble.left.and.bubble.right", text: emptyText))
                     } else {
                         centered(WorkspaceNotice(symbol: "bubble.left.and.bubble.right", text: "The record held in memory has no model or tool traffic for this span."))

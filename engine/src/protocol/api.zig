@@ -907,10 +907,13 @@ pub const ReceiptSummary = struct {
 pub const ReceiptList = struct { rows: List(ReceiptSummary, 128), next: ?ReceiptId };
 pub const FactKind = enum(u8) { model_call = 1, tool_call = 2, file_change = 3, host_reached = 4, gap = 5 };
 pub const Fact = struct { kind: FactKind, text: FactText };
-/// A receipt: the facts Silo saw.
+/// A receipt: the facts Silo saw, oldest first, as many as `facts` holds.
 pub const Receipt = struct {
     summary: ReceiptSummary,
     facts: List(Fact, 64),
+    /// How many facts of the receipt come after those `facts` holds, at most `maxInt(u32)`: an
+    /// export holds them all.
+    omitted_facts: u32 = 0,
 };
 pub const Chunk = struct { index: u16, count: u16, bytes: ChunkBytes };
 pub const ExportResult = union(enum(u8)) { text: Chunk = 1, written: Path = 2 };

@@ -84,12 +84,42 @@ import Testing
                 ["kind": "file_change", "text": "wrote src/login.ts"],
                 ["kind": "gap", "text": "no line from 10:01 to 10:02"],
             ],
+            "omitted_facts": 3,
         ] as [String: Any])
         let presentation = ReceiptPresentation(detail: detail)
         #expect(presentation.verifiedFacts.map(\.kind) == [.fact, .fact, .gap])
         #expect(presentation.verifiedFacts.allSatisfy { $0.kind != .report && $0.kind != .opinion })
         #expect(presentation.verifiedFacts.last?.visual.badgeText == "RECORD GAP")
-        #expect(Mirror(reflecting: presentation).children.map(\.label) == ["summary", "verifiedFacts"])
+        // The facts the engine left out are counted, never shown as a fact or a gap.
+        #expect(presentation.omittedFacts == 3)
+        #expect(Mirror(reflecting: presentation).children.map(\.label) == ["summary", "verifiedFacts", "omittedFacts"])
+    }
+
+    /// The strip counts facts and gaps apart, and says when the engine left facts out: never a
+    /// count that reads as all of them, and never a fact left out shown as a gap.
+    @Test func aReceiptsFactsAreCountedWithThoseLeftOut() {
+        func facts(_ kinds: [String], omitted: Int) -> WorkspaceReceiptFacts {
+            let detail = Wire.decode(ReceiptDetail.self, [
+                "summary": ["id": 1, "computer": 1, "from": 3, "to": 4, "started_ns": 1, "ended_ns": 2, "title": "t"] as [String: Any],
+                "facts": kinds.map { ["kind": $0, "text": "t"] },
+                "omitted_facts": omitted,
+            ] as [String: Any])
+            return WorkspaceReceiptFacts(ReceiptPresentation(detail: detail))
+        }
+        let none = facts([], omitted: 0)
+        #expect(none.items.isEmpty && none.leftOut == nil && none.gapCount == 0)
+        #expect(none.countText == "0 facts")
+        let one = facts(["model_call"], omitted: 0)
+        #expect(one.leftOut == nil && one.countText == "1 fact")
+        let mixed = facts(["model_call", "gap", "file_change", "gap"], omitted: 0)
+        #expect(mixed.gapCount == 2 && mixed.countText == "2 facts · 2 gaps")
+        // Facts left out: counted apart, the count marked as a floor, the gaps those sent.
+        let cut = facts(["model_call", "gap"], omitted: 5)
+        #expect(cut.leftOut == 5 && cut.gapCount == 1)
+        #expect(cut.countText == "1+ facts · 1 gap")
+        let onlyLeftOut = facts([], omitted: 1)
+        #expect(onlyLeftOut.items.isEmpty && onlyLeftOut.leftOut == 1)
+        #expect(onlyLeftOut.countText == "0+ facts")
     }
 
     /// History is made of engine events, which are facts; a report never enters it.

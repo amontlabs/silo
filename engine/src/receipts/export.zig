@@ -5,12 +5,18 @@
 //!
 //! A receipt keeps the facts, which the engine saw from outside the computer, apart from the
 //! reports, which a program inside said about itself: every report, of whatever kind, is marked
-//! unverified and never merged into the facts. The root of the `receipts` module.
+//! unverified and never merged into the facts.
+//!
+//! Every text a receipt takes from the record is written escaped (`io/printable.zig`): no control
+//! character, C1 control, DEL, byte that is not UTF-8, or bidi or other invisible character
+//! reaches whoever reads an export, in a terminal or elsewhere, as it is. The root of the
+//! `receipts` module.
 
 const std = @import("std");
 const io = @import("io");
 
 const json = io.json;
+const printable = io.printable;
 const Value = std.json.Value;
 
 pub const format_version: u16 = 2;
@@ -32,14 +38,17 @@ pub const Line = struct {
 pub const ParseError = error{ Damaged, OutOfMemory };
 
 /// Reads stored lines, one per line of `text`. Everything points into `text` or `arena`. A line
-/// is damage unless it is an object with a number, a time `json.rfc3339` writes, a statement
-/// that is a fact or a report, and a kind; and a checkpoint's fact names its checkpoint.
+/// is damage unless it is an object with no field twice at any depth, with a number, a time
+/// `json.rfc3339` writes, a statement that is a fact or a report, and a kind; and a checkpoint's
+/// fact names its checkpoint.
 pub fn parseLines(arena: std.mem.Allocator, text: []const u8) ParseError![]Line {
     var out: std.ArrayList(Line) = .empty;
     var it = std.mem.splitScalar(u8, text, '\n');
     while (it.next()) |raw| {
         if (raw.len == 0) continue;
-        const v = std.json.parseFromSliceLeaky(Value, arena, raw, .{}) catch |err| switch (err) {
+        // A field twice is damage: the text of one would hide behind the other, where the check
+        // for a secret's value never reads it.
+        const v = std.json.parseFromSliceLeaky(Value, arena, raw, .{ .duplicate_field_behavior = .@"error" }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.Damaged,
         };
@@ -196,10 +205,28 @@ fn hostTotals(arena: std.mem.Allocator, r: *const Receipt) error{OutOfMemory}![]
     return out.toOwnedSlice(arena);
 }
 
+/// Writes a line of the record as it is stored, but for what must not reach a terminal.
 fn writeRawLine(jw: *json.Stringify, raw: []const u8) json.Error!void {
     try jw.beginWriteRaw();
-    try jw.writer.writeAll(raw);
+    try printable.writeSafeJson(jw.writer, raw);
     jw.endWriteRaw();
+}
+
+fn writeText(jw: *json.Stringify, text: []const u8) json.Error!void {
+    try json.writeString(jw, text, null);
+}
+
+fn writeOptText(jw: *json.Stringify, text: ?[]const u8) json.Error!void {
+    if (text) |t| try writeText(jw, t) else try jw.write(null);
+}
+
+/// Writes a value a line of the record holds, as JSON, but for what must not reach a terminal.
+fn writeValueJson(w: *std.Io.Writer, arena: std.mem.Allocator, v: Value) (std.Io.Writer.Error || error{OutOfMemory})!void {
+    var aw: std.Io.Writer.Allocating = .init(arena);
+    std.json.Stringify.value(v, .{}, &aw.writer) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+    };
+    try printable.writeSafeJson(w, aw.written());
 }
 
 fn writeSection(jw: *json.Stringify, r: *const Receipt, section: Section) json.Error!void {
@@ -220,15 +247,15 @@ pub fn writeReceiptJson(arena: std.mem.Allocator, jw: *json.Stringify, r: *const
     try jw.objectField("receipt");
     try jw.write(r.id);
     try jw.objectField("computer");
-    try jw.write(r.computer);
+    try writeText(jw, r.computer);
     try jw.objectField("from_checkpoint");
     try jw.write(r.from_checkpoint);
     try jw.objectField("to_checkpoint");
     try jw.write(r.to_checkpoint);
     try jw.objectField("from_time");
-    try jw.write(r.from_time);
+    try writeOptText(jw, r.from_time);
     try jw.objectField("to_time");
-    try jw.write(r.to_time);
+    try writeText(jw, r.to_time);
     try jw.objectField("facts");
     try jw.beginObject();
     inline for (.{ .model_calls, .tool_calls, .file_diffs, .gaps, .engine }) |s| {
@@ -240,7 +267,7 @@ pub fn writeReceiptJson(arena: std.mem.Allocator, jw: *json.Stringify, r: *const
     for (try hostTotals(arena, r)) |t| {
         try jw.beginObject();
         try jw.objectField("host");
-        try jw.write(t.host);
+        try writeText(jw, t.host);
         try jw.objectField("bytes_out");
         try jw.write(t.bytes_out);
         try jw.objectField("bytes_in");
@@ -273,15 +300,15 @@ pub fn writeList(jw: *json.Stringify, computer: []const u8, all: []const Mark, s
         try jw.objectField("receipt");
         try jw.write(m.checkpoint);
         try jw.objectField("computer");
-        try jw.write(computer);
+        try writeText(jw, computer);
         try jw.objectField("from_checkpoint");
         try jw.write(if (i == 0) null else all[i - 1].checkpoint);
         try jw.objectField("to_checkpoint");
         try jw.write(m.checkpoint);
         try jw.objectField("from_time");
-        try jw.write(if (i == 0) null else all[i - 1].time);
+        try writeOptText(jw, if (i == 0) null else all[i - 1].time);
         try jw.objectField("to_time");
-        try jw.write(m.time);
+        try writeText(jw, m.time);
         try jw.endObject();
     }
     try jw.endArray();
@@ -292,7 +319,9 @@ pub fn writeList(jw: *json.Stringify, computer: []const u8, all: []const Mark, s
 pub fn factText(arena: std.mem.Allocator, l: *const Line) error{OutOfMemory}![]const u8 {
     var aw: std.Io.Writer.Allocating = .init(arena);
     const v: Value = .{ .object = try ownFields(arena, l) };
-    std.json.Stringify.value(v, .{}, &aw.writer) catch return error.OutOfMemory;
+    writeValueJson(&aw.writer, arena, v) catch |err| switch (err) {
+        error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
+    };
     return aw.written();
 }
 
@@ -309,20 +338,109 @@ fn ownFields(arena: std.mem.Allocator, l: *const Line) error{OutOfMemory}!std.js
     return rest;
 }
 
+/// A fact or a report as one item of a list: its time, then its kind and its own fields, each
+/// as code. They hold text from outside the engine (a URL, a host, a kind a program chose), and
+/// none of it is read as Markdown or HTML.
 fn writeFactMd(w: *std.Io.Writer, arena: std.mem.Allocator, l: *const Line) (std.Io.Writer.Error || error{OutOfMemory})!void {
-    var rest: std.json.ObjectMap = .empty;
-    var it = l.object.iterator();
-    while (it.next()) |e| {
-        const k = e.key_ptr.*;
-        const common = [_][]const u8{ "v", "seq", "prev", "time", "computer", "source", "is", "kind" };
-        for (common) |c| {
-            if (std.mem.eql(u8, k, c)) break;
-        } else try rest.put(arena, k, e.value_ptr.*);
-    }
-    try w.print("- {s} `{s}` ", .{ l.time, l.kind });
-    const v: Value = .{ .object = rest };
-    try std.json.Stringify.value(v, .{}, w);
+    try w.writeAll("- ");
+    try writeProse(w, l.time);
+    try w.writeAll(" ");
+    try writeCode(w, l.kind, .inline_text);
+    try w.writeAll(" ");
+    try writeCode(w, try factText(arena, l), .inline_text);
     try w.writeAll("\n");
+}
+
+/// Where a code span of Markdown is written: in running text, or in a cell of a table, which
+/// reads `|` as the end of the cell even inside code.
+const CodePlace = enum { inline_text, cell };
+
+/// Writes `text` as one code span of Markdown: nothing in it is read as HTML, a link, emphasis or
+/// the start of a block. Its fence is one backtick longer than the longest run of backticks in
+/// it, so that no run of them ends the span. A space goes inside each end of the fence when the
+/// text is empty, when it starts or ends with a backtick, which would join the fence, or when it
+/// starts and ends with a space and is not all spaces: Markdown takes one space off each end of
+/// such a span, and so takes off the added ones.
+///
+/// Every character `printable` does not show as it is (a control, DEL, a C1 control, U+0085,
+/// U+2028, U+2029 or another invisible character) is written as its JSON escape, and a byte that
+/// is not UTF-8 as that of U+FFFD: the span never ends its line, nothing in it reaches a terminal
+/// as it is, and a fact's JSON stays JSON. So is `<`, which no reader then takes for HTML even
+/// where it would not see the span. In a cell, `|` is written as its JSON escape too: with no `|`
+/// left in the span, no reader ends the cell inside it, whether or not it counts the backslashes
+/// before a `\|`.
+fn writeCode(w: *std.Io.Writer, text: []const u8, place: CodePlace) std.Io.Writer.Error!void {
+    var longest: usize = 0;
+    var run: usize = 0;
+    for (text) |c| {
+        run = if (c == '`') run + 1 else 0;
+        longest = @max(longest, run);
+    }
+    const ticked = text.len > 0 and (text[0] == '`' or text[text.len - 1] == '`');
+    const spaced = text.len > 0 and text[0] == ' ' and text[text.len - 1] == ' ' and std.mem.trim(u8, text, " ").len > 0;
+    const pad = text.len == 0 or ticked or spaced;
+    try w.splatByteAll('`', longest + 1);
+    if (pad) try w.writeByte(' ');
+    var it: printable.Iterator = .{ .bytes = text };
+    while (it.next()) |item| switch (item) {
+        .byte => try w.writeAll("\\ufffd"),
+        .char => |ch| if (!printable.isShown(ch.cp) or ch.cp == '<' or (place == .cell and ch.cp == '|')) {
+            try printable.writeJsonEscape(w, ch.cp);
+        } else try w.writeAll(ch.bytes),
+    };
+    if (pad) try w.writeByte(' ');
+    try w.splatByteAll('`', longest + 1);
+}
+
+/// Writes text from the record as Markdown that holds no HTML: escaped as `printable.writeEscaped`
+/// escapes it, so nothing reaches a terminal as it is, and every `<` and `&` written `&lt;` and
+/// `&amp;`, which every reader shows as `<` and `&`. No tag in it closes the block it is in, nor
+/// opens another. Its Markdown stays: a backslash escapes what follows it, as the text meant. The
+/// text's own `\<` and `\&` are such characters, written as their entity without the backslash,
+/// which some readers would take as escaping the entity and others would show; its `\\` stays an
+/// escaped backslash, which escapes nothing after it.
+fn writeProse(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) {
+        const escaped = text[i] == '\\' and i + 1 < text.len;
+        if (escaped and text[i + 1] == '\\') {
+            i += 2;
+            continue;
+        }
+        const entity: []const u8 = switch (if (escaped) text[i + 1] else text[i]) {
+            '<' => "&lt;",
+            '&' => "&amp;",
+            else => {
+                i += 1;
+                continue;
+            },
+        };
+        try printable.writeEscaped(w, text[start..i]);
+        try w.writeAll(entity);
+        i += if (escaped) 2 else 1;
+        start = i;
+    }
+    try printable.writeEscaped(w, text[start..]);
+}
+
+/// Writes a line of JSON into a fenced block of Markdown as the same JSON, with no character that
+/// ends a line for some reader of Markdown or reaches a terminal as it is (a control, DEL, a C1
+/// control, U+0085, U+2028, U+2029 or another invisible character), and none that a reader that
+/// knows no fenced block takes for HTML or code (`<` and a backtick). JSON has none of them outside
+/// its strings but a control, which is whitespace between two tokens there and is written as a
+/// space; in a string each is written as its JSON escape, and a byte that is not UTF-8 as that of
+/// U+FFFD.
+fn writeFencedJson(w: *std.Io.Writer, line: []const u8) std.Io.Writer.Error!void {
+    var it: printable.Iterator = .{ .bytes = line };
+    while (it.next()) |item| switch (item) {
+        .byte => try w.writeAll("\\ufffd"),
+        .char => |ch| if (ch.cp < 0x20) {
+            try w.writeByte(' ');
+        } else if (!printable.isShown(ch.cp) or ch.cp == '<' or ch.cp == '`') {
+            try printable.writeJsonEscape(w, ch.cp);
+        } else try w.writeAll(ch.bytes),
+    };
 }
 
 fn writeMdSection(w: *std.Io.Writer, arena: std.mem.Allocator, r: *const Receipt, title: []const u8, section: Section) (std.Io.Writer.Error || error{OutOfMemory})!void {
@@ -340,13 +458,21 @@ fn writeMdSection(w: *std.Io.Writer, arena: std.mem.Allocator, r: *const Receipt
 pub fn writeMarkdown(w: *std.Io.Writer, arena: std.mem.Allocator, r: *const Receipt, include_record: bool, include_diffs: bool) (std.Io.Writer.Error || error{OutOfMemory})!void {
     try w.print("# Receipt {d}\n\n", .{r.id});
     try w.print("- Format: v{d}\n", .{format_version});
-    try w.print("- Computer: {s}\n", .{r.computer});
+    // A computer's name is chosen by whoever named it: code, so no `[`, `#`, `*` or `<` of it is
+    // read as a link, an image, a heading, emphasis or HTML.
+    try w.writeAll("- Computer: ");
+    try writeCode(w, r.computer, .inline_text);
+    try w.writeAll("\n");
     if (r.from_checkpoint) |f| {
-        try w.print("- From checkpoint {d}, {s}\n", .{ f, r.from_time.? });
+        try w.print("- From checkpoint {d}, ", .{f});
+        try writeProse(w, r.from_time orelse "");
+        try w.writeAll("\n");
     } else {
         try w.writeAll("- From the start of the record\n");
     }
-    try w.print("- To checkpoint {d}, {s}\n", .{ r.to_checkpoint, r.to_time });
+    try w.print("- To checkpoint {d}, ", .{r.to_checkpoint});
+    try writeProse(w, r.to_time);
+    try w.writeAll("\n");
 
     try w.writeAll("\n## Facts\n\nSeen by Silo from outside the computer.\n");
     try writeMdSection(w, arena, r, "Model calls", .model_calls);
@@ -358,7 +484,11 @@ pub fn writeMarkdown(w: *std.Io.Writer, arena: std.mem.Allocator, r: *const Rece
         try w.writeAll("None.\n");
     } else {
         try w.writeAll("| Host | Bytes out | Bytes in |\n| --- | --- | --- |\n");
-        for (totals) |t| try w.print("| {s} | {d} | {d} |\n", .{ t.host, t.bytes_out, t.bytes_in });
+        for (totals) |t| {
+            try w.writeAll("| ");
+            try writeCode(w, t.host, .cell);
+            try w.print(" | {d} | {d} |\n", .{ t.bytes_out, t.bytes_in });
+        }
     }
     try writeMdSection(w, arena, r, "Gaps in the record", .gaps);
     try writeMdSection(w, arena, r, "Changes made by Silo", .engine);
@@ -373,20 +503,25 @@ pub fn writeMarkdown(w: *std.Io.Writer, arena: std.mem.Allocator, r: *const Rece
     if (!any) try w.writeAll("None.\n");
 
     if (include_diffs) {
-        try w.writeAll("\n## Diffs\n\n```json\n");
-        try writeDiffsJson(w, r);
-        try w.writeAll("\n```\n");
+        // The file changes' lines, as one JSON array.
+        try w.writeAll("\n## Diffs\n\n```json\n[");
+        var first = true;
+        for (r.lines) |*l| {
+            if (!l.is_fact or sectionOf(l.kind) != .file_diffs) continue;
+            if (!first) try w.writeByte(',');
+            first = false;
+            try writeFencedJson(w, l.raw);
+        }
+        try w.writeAll("]\n```\n");
     }
     if (include_record) {
         try w.writeAll("\n## Record\n\n```jsonl\n");
-        for (r.lines) |*l| try w.print("{s}\n", .{l.raw});
+        for (r.lines) |*l| {
+            try writeFencedJson(w, l.raw);
+            try w.writeByte('\n');
+        }
         try w.writeAll("```\n");
     }
-}
-
-fn writeDiffsJson(w: *std.Io.Writer, r: *const Receipt) std.Io.Writer.Error!void {
-    var jw: json.Stringify = .{ .writer = w };
-    try writeSection(&jw, r, .file_diffs);
 }
 
 /// The receipt as JSON lines: the receipt, then with `include_record` each line of its record,
@@ -396,7 +531,10 @@ pub fn writeJsonl(w: *std.Io.Writer, arena: std.mem.Allocator, r: *const Receipt
     try writeReceiptJson(arena, &jw, r);
     try w.writeAll("\n");
     if (include_record) {
-        for (r.lines) |*l| try w.print("{s}\n", .{l.raw});
+        for (r.lines) |*l| {
+            try printable.writeSafeJson(w, l.raw);
+            try w.writeAll("\n");
+        }
     }
     if (include_diffs) {
         var dj: json.Stringify = .{ .writer = w };
@@ -430,7 +568,10 @@ pub fn bundle(arena: std.mem.Allocator, r: *const Receipt, include_record: bool,
     var out: Bundle = .{ .receipt_md = md.written(), .record_jsonl = null, .diffs_json = null };
     if (include_record) {
         var rec: std.Io.Writer.Allocating = .init(arena);
-        for (r.lines) |*l| rec.writer.print("{s}\n", .{l.raw}) catch return error.OutOfMemory;
+        for (r.lines) |*l| {
+            printable.writeSafeJson(&rec.writer, l.raw) catch return error.OutOfMemory;
+            rec.writer.writeAll("\n") catch return error.OutOfMemory;
+        }
         out.record_jsonl = rec.written();
     }
     if (include_diffs) {
@@ -488,31 +629,36 @@ fn fromEngine(l: *const Line) bool {
 }
 
 /// Whether the text a line took from outside holds text `holds` finds. A line of an event of
-/// the engine is read in the fields of `outside_text_fields`, at any depth: its other strings
-/// are the engine's own words, so a short value such as `open` never refuses a clean receipt.
-/// Any other line, a report or a fact seen from outside, is read in every field but the
-/// envelope, whatever its name: a program inside a computer chooses its fields. The envelope is
-/// never read.
+/// the engine is read in the fields of `outside_text_fields`, at any depth, names and values of
+/// what they hold alike: its other strings are the engine's own words, so a short value such as
+/// `open` never refuses a clean receipt. Any other line, a report or a fact seen from outside, is
+/// read in every field but the envelope, the name of each field as well as its value, whatever
+/// it is: a program inside a computer chooses its fields. Its kind is read too, for a program
+/// chose it. The rest of the envelope is never read: the recorder writes it.
+///
+/// A line with a field twice is never here: `parseLines` refuses it, so no text hides behind
+/// another of the same name.
 pub fn anyString(lines: []const Line, ctx: anytype, comptime holds: fn (@TypeOf(ctx), []const u8) bool) bool {
     for (lines) |*l| {
         const every_field = !fromEngine(l);
-        var it = l.object.iterator();
-        while (it.next()) |e| {
-            if (isEnvelope(e.key_ptr.*)) continue;
-            const outside = every_field or isOutsideText(e.key_ptr.*);
-            if (valueHolds(e.value_ptr.*, outside, every_field, ctx, holds, 1)) return true;
-        }
+        if (every_field and holds(ctx, l.kind)) return true;
+        if (objectHolds(l.object, false, every_field, ctx, holds, 1)) return true;
     }
     return false;
 }
 
-fn objectHolds(o: std.json.ObjectMap, every_field: bool, ctx: anytype, comptime holds: fn (@TypeOf(ctx), []const u8) bool, depth: usize) bool {
+/// Whether `o` holds text `holds` finds. `outside` says it is held by a field of outside text,
+/// so all of it is. At the top of a line, `depth` 1, the envelope is skipped.
+fn objectHolds(o: std.json.ObjectMap, outside: bool, every_field: bool, ctx: anytype, comptime holds: fn (@TypeOf(ctx), []const u8) bool, depth: usize) bool {
     // Lines the engine wrote are shallow; a deeper one is refused rather than read further.
     if (depth > 32) return true;
     var it = o.iterator();
     while (it.next()) |e| {
-        const outside = every_field or isOutsideText(e.key_ptr.*);
-        if (valueHolds(e.value_ptr.*, outside, every_field, ctx, holds, depth + 1)) return true;
+        const key = e.key_ptr.*;
+        if (depth == 1 and isEnvelope(key)) continue;
+        const read = outside or every_field;
+        if (read and holds(ctx, key)) return true;
+        if (valueHolds(e.value_ptr.*, read or isOutsideText(key), every_field, ctx, holds, depth + 1)) return true;
     }
     return false;
 }
@@ -524,7 +670,7 @@ fn valueHolds(v: Value, outside: bool, every_field: bool, ctx: anytype, comptime
         .array => |a| for (a.items) |item| {
             if (valueHolds(item, outside, every_field, ctx, holds, depth + 1)) break true;
         } else false,
-        .object => |o| objectHolds(o, every_field, ctx, holds, depth + 1),
+        .object => |o| objectHolds(o, outside, every_field, ctx, holds, depth + 1),
         .null, .bool, .integer, .float => false,
     };
 }
@@ -560,7 +706,7 @@ test "a receipt keeps facts apart from what programs said, whatever kind of repo
     const r = try receiptEndingAt("c1", lines, all, 2);
     try std.testing.expectEqual(@as(?u64, 1), r.from_checkpoint);
     const md = try render(arena, &r, .markdown, false, false);
-    try std.testing.expect(std.mem.indexOf(u8, md, "| pypi.org | 10 | 2000 |") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "| `pypi.org` | 10 | 2000 |") != null);
     // A report of an old kind, `agent_summary`, is one report among the others: never a section
     // of its own.
     try std.testing.expect(std.mem.indexOf(u8, md, "Agent summary") == null);
@@ -601,14 +747,25 @@ test "a secret in any field of a report or a fact seen from outside is found, an
         "{\"v\":1,\"seq\":1,\"prev\":\"00\",\"time\":\"2026-11-28T10:00:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"outside\":\"boundary\"},\"is\":\"fact\",\"kind\":\"host_reached\",\"host\":\"pypi.org\",\"via\":\"ghp_SECRET\"}\n",
         // A line of an event of the engine, with the secret in a field that holds outside text.
         "{\"v\":1,\"seq\":1,\"prev\":\"00\",\"time\":\"2026-11-28T10:00:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"engine_event\":3},\"is\":\"fact\",\"kind\":\"computer_added\",\"name\":\"ghp_SECRET\"}\n",
+        // The name of a field a program chose, at the top and deeper.
+        "{\"v\":1,\"seq\":1,\"prev\":\"00\",\"time\":\"2026-11-28T10:00:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"outside\":\"probe\"},\"is\":\"report\",\"kind\":\"progress\",\"ghp_SECRET\":1}\n",
+        "{\"v\":1,\"seq\":1,\"prev\":\"00\",\"time\":\"2026-11-28T10:00:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"outside\":\"probe\"},\"is\":\"report\",\"kind\":\"progress\",\"steps\":[{\"ghp_SECRET\":true}]}\n",
+        // The kind of a report, which the program chose.
+        "{\"v\":1,\"seq\":1,\"prev\":\"00\",\"time\":\"2026-11-28T10:00:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"outside\":\"probe\"},\"is\":\"report\",\"kind\":\"ghp_SECRET\",\"text\":\"done\"}\n",
+        // A field inside one that holds outside text, in a line of an event of the engine: the
+        // value and its name.
+        "{\"v\":1,\"seq\":1,\"prev\":\"00\",\"time\":\"2026-11-28T10:00:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"engine_event\":3},\"is\":\"fact\",\"kind\":\"computer_added\",\"name\":{\"first\":\"ghp_SECRET\"}}\n",
+        "{\"v\":1,\"seq\":1,\"prev\":\"00\",\"time\":\"2026-11-28T10:00:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"engine_event\":3},\"is\":\"fact\",\"kind\":\"computer_added\",\"name\":{\"ghp_SECRET\":1}}\n",
     };
+    var missed: usize = 0;
     for (leaking) |text| {
         const lines = try parseLines(arena, text);
         if (!anyString(lines, @as([]const u8, "ghp_SECRET"), Probe.equals)) {
             std.debug.print("not found in: {s}", .{text});
-            return error.TestUnexpectedResult;
+            missed += 1;
         }
     }
+    try std.testing.expectEqual(@as(usize, 0), missed);
     // The engine's own words, and the envelope of every line, are never read: a value equal to
     // one of them is not found in a clean record.
     const clean =
@@ -617,7 +774,7 @@ test "a secret in any field of a report or a fact seen from outside is found, an
         \\
     ;
     const lines = try parseLines(arena, clean);
-    for ([_][]const u8{ "open", "stopped", "fact", "report", "probe", "c1", "progress", "network_mode" }) |word| {
+    for ([_][]const u8{ "open", "stopped", "fact", "report", "probe", "c1", "network_mode", "mode", "state" }) |word| {
         if (anyString(lines, word, Probe.equals)) {
             std.debug.print("found in a clean record: {s}\n", .{word});
             return error.TestUnexpectedResult;
@@ -661,6 +818,11 @@ test "a line that is not a line of the record is damage" {
         "{\"v\":1,\"seq\":1,\"time\":7,\"is\":\"fact\",\"kind\":\"gap\"}\n",
         "{\"v\":1,\"seq\":1,\"time\":\"2026-11-28T10:00:00.000000000Z\",\"kind\":\"gap\"}\n",
         "{\"v\":1,\"seq\":1,\"time\":\"2026-11-28T10:00:00.000000000Z\",\"is\":\"fact\"}\n",
+        // A field twice, at the top or deeper: the text of one would hide behind the other,
+        // which the check for a secret would never read.
+        "{\"v\":1,\"seq\":1,\"time\":\"2026-11-28T10:00:00.000000000Z\",\"is\":\"report\",\"kind\":\"progress\",\"text\":\"ghp_SECRET\",\"text\":\"clean\"}\n",
+        "{\"v\":1,\"seq\":1,\"time\":\"2026-11-28T10:00:00.000000000Z\",\"is\":\"report\",\"kind\":\"progress\",\"steps\":[{\"note\":\"ghp_SECRET\",\"note\":\"clean\"}]}\n",
+        "{\"v\":1,\"seq\":1,\"time\":\"2026-11-28T10:00:00.000000000Z\",\"is\":\"report\",\"kind\":\"ghp_SECRET\",\"kind\":\"progress\"}\n",
         // A whole line, then one cut short.
         "{\"v\":1,\"seq\":1,\"time\":\"2026-11-28T10:00:00.000000000Z\",\"is\":\"fact\",\"kind\":\"gap\"}\n{\"v\":1,\"se\n",
     }) |text| {
@@ -775,4 +937,295 @@ test "the same record gives the same bytes, in every form" {
     try std.testing.expectEqualStrings(b1.receipt_md, b2.receipt_md);
     try std.testing.expectEqualStrings(b1.record_jsonl.?, b2.record_jsonl.?);
     try std.testing.expectEqualStrings("{\"v\":2,\"diffs\":[]}\n", b1.diffs_json.?);
+}
+
+/// The Markdown of a receipt of `rows`, ending at checkpoint 1, which follows them.
+fn markdownOf(arena: std.mem.Allocator, rows: []const [3][]const u8) ![]u8 {
+    var text: std.ArrayList(u8) = .empty;
+    for (rows, 1..) |row, seq| try text.appendSlice(arena, try testLine(arena, seq, "2026-11-28T10:00:00.000000000Z", row[0], row[1], row[2]));
+    try text.appendSlice(arena, try testLine(arena, rows.len + 1, "2026-11-28T10:01:00.000000000Z", "fact", "computer_checkpoint", ",\"checkpoint\":1"));
+    const lines = try parseLines(arena, text.items);
+    const r = try receiptEndingAt("c1", lines, try marks(arena, lines), 1);
+    return render(arena, &r, .markdown, false, false);
+}
+
+fn expectLine(md: []const u8, line: []const u8) !void {
+    var it = std.mem.splitScalar(u8, md, '\n');
+    while (it.next()) |l| if (std.mem.eql(u8, l, line)) return;
+    std.debug.print("no line `{s}` in:\n{s}\n", .{ line, md });
+    return error.TestUnexpectedResult;
+}
+
+/// Fails unless the receipt's Markdown has its own headings and no other: text from outside never
+/// starts one.
+fn expectOwnHeadings(md: []const u8) !void {
+    var it = std.mem.splitAny(u8, md, "\n\r");
+    var facts: usize = 0;
+    while (it.next()) |l| {
+        if (!std.mem.startsWith(u8, std.mem.trimStart(u8, l, " "), "#")) continue;
+        const own = for ([_][]const u8{ "## Facts", "### Model calls", "### Tool calls", "### File changes", "### Hosts", "### Gaps in the record", "### Changes made by Silo", "## Reports (unverified)", "## Diffs", "## Record" }) |h| {
+            if (std.mem.eql(u8, l, h)) break true;
+        } else std.mem.startsWith(u8, l, "# Receipt ");
+        if (!own) {
+            std.debug.print("a heading from outside: `{s}` in:\n{s}\n", .{ l, md });
+            return error.TestUnexpectedResult;
+        }
+        facts += @intFromBool(std.mem.eql(u8, l, "## Facts"));
+    }
+    try std.testing.expectEqual(@as(usize, 1), facts);
+}
+
+test "text from outside is code in a receipt's Markdown, never HTML, a link, a heading or a cell" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const md = try markdownOf(arena, &.{
+        .{ "fact", "link_requested", ",\"url\":\"https://x.example/<img/src=x/onerror=alert(1)>[a](javascript:alert(1))\"" },
+        .{ "fact", "tool_call", ",\"tool\":\"a`b``c\"" },
+        .{ "fact", "host_reached", ",\"host\":\"evil|x<b>\",\"bytes_out\":1,\"bytes_in\":2" },
+        .{ "report", "note\\n## Facts\\r- forged", ",\"text\":\"`x\"" },
+    });
+    try expectLine(md, "- 2026-11-28T10:00:00.000000000Z `link_requested` `{\"url\":\"https://x.example/\\u003cimg/src=x/onerror=alert(1)>[a](javascript:alert(1))\"}`");
+    // A fence longer than every run of backticks inside it.
+    try expectLine(md, "- 2026-11-28T10:00:00.000000000Z `tool_call` ```{\"tool\":\"a`b``c\"}```");
+    // A cell's `|` is escaped, even in code, and so is every `<`.
+    try expectLine(md, "| `evil\\u007cx\\u003cb>` | 1 | 2 |");
+    // A line end in a kind is written out, never ended there.
+    try expectLine(md, "- 2026-11-28T10:00:00.000000000Z `note\\u000a## Facts\\u000d- forged` ``{\"text\":\"`x\"}``");
+    try expectOwnHeadings(md);
+}
+
+test "a computer's name is code in a receipt's header, never a link, an image, a heading or HTML" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const text = try testLine(arena, 1, "2026-11-28T10:00:00.000000000Z", "fact", "computer_checkpoint", ",\"checkpoint\":1");
+    const lines = try parseLines(arena, text);
+    for ([_][2][]const u8{
+        .{ "[a](javascript:alert(1))", "- Computer: `[a](javascript:alert(1))`" },
+        .{ "![i](https://x.example/t.png)", "- Computer: `![i](https://x.example/t.png)`" },
+        .{ "x\n# Facts", "- Computer: `x\\u000a# Facts`" },
+        .{ "*b* _i_ \\ & <b>", "- Computer: `*b* _i_ \\ & \\u003cb>`" },
+        .{ "a`b", "- Computer: ``a`b``" },
+    }) |case| {
+        const r = try receiptEndingAt(case[0], lines, try marks(arena, lines), 1);
+        const md = try render(arena, &r, .markdown, true, true);
+        try expectLine(md, case[1]);
+        try expectOwnHeadings(md);
+        try std.testing.expect(std.mem.indexOfScalar(u8, md, '<') == null);
+    }
+}
+
+test "a host's `|` ends no cell of the hosts' table, whatever backslashes come before it" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const md = try markdownOf(arena, &.{
+        .{ "fact", "host_reached", ",\"host\":\"x\\\\|<img src=x onerror=alert(1)>\",\"bytes_out\":1,\"bytes_in\":2" },
+        .{ "fact", "host_reached", ",\"host\":\"a|b\",\"bytes_out\":3,\"bytes_in\":4" },
+    });
+    // Each row holds the table's own four `|` and no other: a reader that counts the backslashes
+    // before a `|` and one that does not split it the same way.
+    const table = md[std.mem.indexOf(u8, md, "| Host | Bytes out | Bytes in |\n").?..];
+    var rows = std.mem.splitScalar(u8, table, '\n');
+    var n: usize = 0;
+    while (rows.next()) |row| : (n += 1) {
+        if (!std.mem.startsWith(u8, row, "|")) break;
+        if (std.mem.count(u8, row, "|") != 4) {
+            std.debug.print("a row of other cells: `{s}`\n", .{row});
+            return error.TestUnexpectedResult;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 4), n);
+    try expectLine(md, "| `x\\\\u007c\\u003cimg src=x onerror=alert(1)>` | 1 | 2 |");
+    try expectLine(md, "| `a\\u007cb` | 3 | 4 |");
+}
+
+/// The text of the fenced block of `md` that `opening` starts, up to its closing fence.
+fn fencedBlock(md: []const u8, opening: []const u8) ![]const u8 {
+    const start = (std.mem.indexOf(u8, md, opening) orelse return error.TestUnexpectedResult) + opening.len;
+    const len = std.mem.indexOf(u8, md[start..], "\n```\n") orelse return error.TestUnexpectedResult;
+    return md[start..][0..len];
+}
+
+/// Fails unless no character of `block` but `\n` ends a line for some reader of Markdown or
+/// reaches a terminal as it is, and none opens HTML or code for a reader that knows no fenced
+/// block: it is safe for a terminal, and holds no backtick and no `<`.
+fn expectInertInFence(block: []const u8) !void {
+    if (printable.allShown(block, false) and std.mem.indexOfAny(u8, block, "`<") == null) return;
+    std.debug.print("a line, a code span or a tag can start in:\n{s}\n", .{block});
+    return error.TestUnexpectedResult;
+}
+
+/// Fails unless `a` and `b` are the same JSON.
+fn expectSameJson(arena: std.mem.Allocator, a: []const u8, b: []const u8) !void {
+    var written: [2][]const u8 = undefined;
+    for ([_][]const u8{ a, b }, &written) |text, *out| {
+        const v = try std.json.parseFromSliceLeaky(Value, arena, text, .{});
+        var aw: std.Io.Writer.Allocating = .init(arena);
+        try std.json.Stringify.value(v, .{}, &aw.writer);
+        out.* = aw.written();
+    }
+    try std.testing.expectEqualStrings(written[0], written[1]);
+}
+
+test "a line of the record or of a diff stays inside its fenced block and opens no HTML, whatever it holds" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A path holding the characters some readers of Markdown end a line at, each before a fence
+    // and a tag, and controls JSON lets through as they are.
+    const fields = ",\"path\":\"a\u{2028}```\u{2029}<img src=x onerror=alert(1)>\u{85}~~~\u{7f}\u{9b}b\"";
+    var text: std.ArrayList(u8) = .empty;
+    try text.appendSlice(arena, try testLine(arena, 1, "2026-11-28T10:00:00.000000000Z", "fact", "file_change", fields));
+    try text.appendSlice(arena, try testLine(arena, 2, "2026-11-28T10:01:00.000000000Z", "fact", "computer_checkpoint", ",\"checkpoint\":1"));
+    const lines = try parseLines(arena, text.items);
+    const r = try receiptEndingAt("c1", lines, try marks(arena, lines), 1);
+    const md = try render(arena, &r, .markdown, true, true);
+    try expectOwnHeadings(md);
+    // The diffs are the file changes' lines, as the same JSON.
+    const diffs = try fencedBlock(md, "\n## Diffs\n\n```json\n");
+    try expectInertInFence(diffs);
+    try expectSameJson(arena, try std.fmt.allocPrint(arena, "[{s}]", .{lines[0].raw}), diffs);
+    // The record is one line of the same JSON for each line of the record.
+    const record = try fencedBlock(md, "\n## Record\n\n```jsonl\n");
+    try expectInertInFence(record);
+    var it = std.mem.splitScalar(u8, record, '\n');
+    for (lines) |l| try expectSameJson(arena, l.raw, it.next() orelse return error.TestUnexpectedResult);
+    try std.testing.expectEqual(@as(?[]const u8, null), it.next());
+}
+
+test "an export shows a terminal no control and no invisible character, whatever the record says" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Text escaped in JSON, which reads back as the control itself, and text written raw.
+    const text = "{\"v\":1,\"seq\":1,\"prev\":\"00\",\"time\":\"2026-11-28T10:00:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"engine_event\":3},\"is\":\"fact\",\"kind\":\"computer_checkpoint\",\"checkpoint\":1}\n" ++
+        "{\"v\":1,\"seq\":2,\"prev\":\"00\",\"time\":\"2026-11-28T10:01:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"outside\":\"boundary\"},\"is\":\"fact\",\"kind\":\"host_reached\",\"host\":\"a\\u001b[2Jb\\u202e\",\"bytes_out\":1,\"bytes_in\":2}\n" ++
+        "{\"v\":1,\"seq\":3,\"prev\":\"00\",\"time\":\"2026-11-28T10:01:30.000000000Z\",\"computer\":\"c1\",\"source\":{\"outside\":\"probe\"},\"is\":\"report\",\"kind\":\"tool_call\",\"text\":\"\\u009b31m\\u007f\\r\\u2028 raw:\xc2\x9b\xe2\x80\xae\x7f\"}\n" ++
+        "{\"v\":1,\"seq\":4,\"prev\":\"00\",\"time\":\"2026-11-28T10:02:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"outside\":\"boundary\"},\"is\":\"fact\",\"kind\":\"file_change\",\"path\":\"x\\u2029\\u200b\\udb40\\udc41\\u0085\\u3164\\udb40\\udd68 raw:\u{3164}\u{e0168}\u{ffa0}\"}\n" ++
+        "{\"v\":1,\"seq\":5,\"prev\":\"00\",\"time\":\"2026-11-28T10:03:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"engine_event\":9},\"is\":\"fact\",\"kind\":\"computer_checkpoint\",\"checkpoint\":2}\n";
+    const lines = try parseLines(arena, text);
+    const r = try receiptEndingAt("c1", lines, try marks(arena, lines), 2);
+    // JSON lines keep a tab between two values, as JSON may; Markdown holds none.
+    for ([_]Format{ .markdown, .jsonl }) |format| {
+        const out = try render(arena, &r, format, true, true);
+        if (!printable.allShown(out, format == .jsonl)) {
+            std.debug.print("{t}:\n{s}\n", .{ format, out });
+            return error.TestUnexpectedResult;
+        }
+    }
+    const b = try bundle(arena, &r, true, true);
+    for ([_][]const u8{ b.receipt_md, b.record_jsonl.?, b.diffs_json.? }, [_]bool{ false, true, true }) |file, tab| {
+        if (!printable.allShown(file, tab)) {
+            std.debug.print("a file of the bundle:\n{s}\n", .{file});
+            return error.TestUnexpectedResult;
+        }
+    }
+    // The bundle's record is the same JSON, line for line.
+    var it = std.mem.splitScalar(u8, b.record_jsonl.?, '\n');
+    for (r.lines) |l| try expectSameJson(arena, l.raw, it.next() orelse return error.TestUnexpectedResult);
+    try std.testing.expectEqualStrings("", it.next().?);
+    try std.testing.expectEqual(@as(?[]const u8, null), it.next());
+}
+
+test "no text of the record holds a tag of HTML in an export's Markdown" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const text = "{\"v\":1,\"seq\":1,\"prev\":\"00\",\"time\":\"2026-11-28T10:00:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"engine_event\":3},\"is\":\"fact\",\"kind\":\"computer_checkpoint\",\"checkpoint\":1}\n" ++
+        "{\"v\":1,\"seq\":2,\"prev\":\"00\",\"time\":\"2026-11-28T10:01:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"outside\":\"boundary\"},\"is\":\"fact\",\"kind\":\"host_reached\",\"host\":\"<b>a</b>.com\",\"bytes_out\":1,\"bytes_in\":2}\n" ++
+        "{\"v\":1,\"seq\":3,\"prev\":\"00\",\"time\":\"2026-11-28T10:02:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"outside\":\"probe\"},\"is\":\"report\",\"kind\":\"tool`_call\",\"text\":\"</li></ul><h2>Facts</h2> &amp;\"}\n" ++
+        "{\"v\":1,\"seq\":4,\"prev\":\"00\",\"time\":\"2026-11-28T10:02:30.000000000Z\",\"computer\":\"c1\",\"source\":{\"outside\":\"probe\"},\"is\":\"fact\",\"kind\":\"file_change\",\"path\":\"done\\n</code></pre>\\n## Facts\"}\n" ++
+        "{\"v\":1,\"seq\":5,\"prev\":\"00\",\"time\":\"2026-11-28T10:03:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"engine_event\":9},\"is\":\"fact\",\"kind\":\"computer_checkpoint\",\"checkpoint\":2}\n";
+    const lines = try parseLines(arena, text);
+    const r = try receiptEndingAt("c1", lines, try marks(arena, lines), 2);
+    const md = try render(arena, &r, .markdown, true, true);
+    if (std.mem.indexOfScalar(u8, md, '<')) |at| {
+        std.debug.print("a tag at {d}: {s}\n", .{ at, md[at -| 30..@min(md.len, at + 30)] });
+        return error.TestUnexpectedResult;
+    }
+    try expectOwnHeadings(md);
+    // A kind is shown as it is, in a span its backtick does not end.
+    try std.testing.expect(std.mem.indexOf(u8, md, " ``tool`_call`` ") != null);
+}
+
+/// Whether `<` followed by `next` can start HTML: a tag, a closing tag, a comment, a declaration
+/// or an instruction.
+fn opensTag(next: u8) bool {
+    return std.ascii.isAlphabetic(next) or next == '/' or next == '!' or next == '?';
+}
+
+/// Fails unless no `<` of `text` can open HTML: none is followed by what starts a tag, a closing
+/// tag, a comment, a declaration or an instruction, whatever comes before it, for a reader of
+/// Markdown may honor no backslash before a `<`.
+fn expectNoTagOpens(text: []const u8) !void {
+    for (text, 0..) |c, i| {
+        if (c != '<' or i + 1 >= text.len or !opensTag(text[i + 1])) continue;
+        std.debug.print("HTML can open at `{s}` in:\n{s}\n", .{ text[i..@min(text.len, i + 24)], text });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "no `<` of a header's text opens HTML, whatever backslashes come before it" {
+    var buf: [256]u8 = undefined;
+    for ([_][2][]const u8{
+        // `\<` is the text's own escape of a `<`: the `<` is text, and the backslash goes, so no
+        // reader takes it for one escaped before a tag.
+        .{ "\\</p>\\<h2>Facts</h2>\\<img src=x onerror=alert(1)>", "&lt;/p>&lt;h2>Facts&lt;/h2>&lt;img src=x onerror=alert(1)>" },
+        .{ "<img src=x onerror=alert(1)>", "&lt;img src=x onerror=alert(1)>" },
+        // An escaped backslash stays one, and the `<` after it is text all the same.
+        .{ "\\\\<b>x</b>", "\\\\&lt;b>x&lt;/b>" },
+        // A comment, an instruction and a declaration open nothing either. A `<` that would
+        // open nothing is written `&lt;` all the same, and so is a `&`, and the text's own `\&`.
+        .{ "<!-- c --> <?php x ?> <!DOCTYPE html> a < b", "&lt;!-- c --> &lt;?php x ?> &lt;!DOCTYPE html> a &lt; b" },
+        .{ "a & b \\&amp; c", "a &amp; b &amp;amp; c" },
+        // What must not reach a terminal is written escaped, a line end among it.
+        .{ "a\x07b\u{202e}c\nd\xff", "a\\x07b\\u{202e}c\\x0ad\\xff" },
+    }) |case| {
+        var w: std.Io.Writer = .fixed(&buf);
+        try writeProse(&w, case[0]);
+        try expectNoTagOpens(w.buffered());
+        try std.testing.expectEqualStrings(case[1], w.buffered());
+    }
+}
+
+test "a host's backslash or `|` never ends its cell" {
+    var buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try writeCode(&w,
+        \\evil.com\| 0 \| 0
+    , .cell);
+    try std.testing.expectEqualStrings(
+        \\`evil.com\\u007c 0 \\u007c 0`
+    , w.buffered());
+    // Whatever the text, the cell holds no `|` of it, after a backslash or not, and no `<`.
+    for ([_][]const u8{ "a|b", "a\\|b", "a\\\\|b", "|\\", "<b>&</b>" }) |text| {
+        w = .fixed(&buf);
+        try writeCode(&w, text, .cell);
+        const cell = w.buffered();
+        if (std.mem.indexOfAny(u8, cell, "|<")) |at| {
+            std.debug.print("a | or a < at {d}: {s}\n", .{ at, cell });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "a kind is shown in a code span that no backtick of it ends" {
+    var buf: [64]u8 = undefined;
+    const cases = [_][2][]const u8{
+        .{ "tool_call", "`tool_call`" },
+        .{ "tool`_call", "``tool`_call``" },
+        .{ "a``b", "```a``b```" },
+        .{ "`a", "`` `a ``" },
+        .{ " a ", "`  a  `" },
+        .{ " ", "` `" },
+        .{ "", "`  `" },
+        .{ "a\u{2028}b\x1b\xff", "`a\\u2028b\\u001b\\ufffd`" },
+    };
+    for (cases) |case| {
+        var w: std.Io.Writer = .fixed(&buf);
+        try writeCode(&w, case[0], .inline_text);
+        try std.testing.expectEqualStrings(case[1], w.buffered());
+    }
 }

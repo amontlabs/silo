@@ -61,8 +61,7 @@ struct DiffPaneView: View {
         var span: WorkspaceSpan?
         var lines: [PresentedRecordLine] = []
         var receipt: [PresentedFact] = []
-        /// The receipt read holds more facts than the engine sent: how many more, 0 when it did
-        /// not say.
+        /// The receipt read holds more facts than the engine sent: how many more.
         var receiptLeftOut: Int?
         var isEmpty: Bool { lines.isEmpty && receipt.isEmpty }
     }
@@ -208,11 +207,9 @@ struct DiffPaneView: View {
             if let leftOut = facts.receiptLeftOut {
                 WorkspaceNotice(
                     symbol: "square.and.arrow.up",
-                    text: leftOut > 0
-                        ? (leftOut == 1
-                            ? "The receipt holds 1 more fact than shown here. Export it to read all."
-                            : "The receipt holds \(leftOut) more facts than shown here. Export it to read all.")
-                        : "The receipt holds more facts than shown. Export it to read all.")
+                    text: leftOut == 1
+                        ? "The receipt holds 1 more fact than shown here. Export it to read all."
+                        : "The receipt holds \(leftOut) more facts than shown here. Export it to read all.")
                     .padding(.horizontal, WorkspaceMetrics.gutter)
             }
             if !facts.lines.isEmpty {
@@ -522,7 +519,7 @@ private struct DiffFileDetail: View {
                 if matching.isEmpty {
                     if let span, WorkspaceRecordState.blocks(span) {
                         WorkspaceRecordState(store: store, computerId: computerId, span: span)
-                    } else if let span, span.gapCount == 0, !span.isCut {
+                    } else if let span, span.gapCount == 0, !span.isCut, span.receiptLeftOut == nil {
                         WorkspaceNotice(symbol: "doc", text: "The record holds no line about this path for this span.")
                     }
                 } else {
