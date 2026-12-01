@@ -685,8 +685,10 @@ test "hosts: public names and addresses pass, local ones are refused" {
 }
 
 test "AUDIT-A: an address written in hex, in octal or in fewer parts is refused as a host" {
-    // Each reads, by `inet_aton` and the resolvers built on it, as a loopback, private or
-    // link-local address: the cloud's metadata service among them.
+    // Most read, by `inet_aton` and the resolvers built on it, as a loopback, private or
+    // link-local address, the cloud's metadata service among them; `8.8.8.0x8` reads as a public
+    // address in another spelling. `a.0x1` and `example.1e` are no address `inet_aton` reads, and
+    // are refused only because their last label starts with a digit.
     for ([_][]const u8{
         "0x7f.0x0.0x0.0x1", "0x7f000001",        "0x7f.0x1",            "0177.0.0.0x1",
         "0xa.0x0.0x0.0x1",  "0xc0.0xa8.0x1.0x1", "0xa9.0xfe.0xa9.0xfe", "0xa9fea9fe",

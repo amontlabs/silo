@@ -586,7 +586,8 @@ fn checkUrl(comptime valid: fn ([]const u8) bool, url: []const u8) !void {
 
 /// The C library's reader of IPv4 addresses, which resolvers use: it takes decimal, octal and hex
 /// parts, and one to four of them.
-extern "c" fn inet_aton(cp: [*:0]const u8, inp: *[4]u8) c_int;
+/// `inp` is a C `struct in_addr *`: its one field is a `uint32_t`, so the pointer is 4-aligned.
+extern "c" fn inet_aton(cp: [*:0]const u8, inp: *align(4) [4]u8) c_int;
 
 /// Fails unless every host `valid` takes that `inet_aton` reads as an address is that address
 /// written in four decimal parts, and a public one: no other spelling of an address passes, and
@@ -596,7 +597,7 @@ fn checkHost(comptime valid: fn ([]const u8) bool, host: []const u8) !void {
     var z: [api.Host.capacity + 1]u8 = undefined;
     @memcpy(z[0..host.len], host);
     z[host.len] = 0;
-    var addr: [4]u8 = undefined;
+    var addr: [4]u8 align(4) = undefined;
     if (inet_aton(z[0..host.len :0].ptr, &addr) == 0) return;
     var dotted: [16]u8 = undefined;
     const canonical = try std.fmt.bufPrint(&dotted, "{d}.{d}.{d}.{d}", .{ addr[0], addr[1], addr[2], addr[3] });
@@ -612,7 +613,9 @@ fn checkHost(comptime valid: fn ([]const u8) bool, host: []const u8) !void {
 /// them. Their bytes are not compared: a union leaves the room its active case does not fill
 /// undefined, and it holds whatever the stack held there.
 fn expectSameInput(a: *const core.input.Input, b: *const core.input.Input) !void {
-    try testing.expectEqualSlices(u8, &api.digest(core.input.Body, &a.body), &api.digest(core.input.Body, &b.body));
+    const da = api.digest(core.input.Body, &a.body);
+    const db = api.digest(core.input.Body, &b.body);
+    if (!std.mem.eql(u8, &da, &db)) return error.InputsDiffer;
 }
 
 fn fuzzValidate(_: void, smith: *Smith) anyerror!void {
@@ -640,7 +643,7 @@ fn fuzzValidate(_: void, smith: *Smith) anyerror!void {
     if (core.input.validate(&clock)) |_| {} else |_| {}
 }
 
-test "fuzz: validation of a call's body, a URL a program asked to open, and a clock" {
+test "fuzz: validation of a call's body, a host, a URL a program asked to open, and a clock" {
     var corpus: std.ArrayList([]const u8) = .empty;
     defer freeCorpus(&corpus);
     var out: [api.body_size_max]u8 = undefined;
@@ -653,7 +656,8 @@ test "fuzz: validation of a call's body, a URL a program asked to open, and a cl
     try testing.fuzz({}, fuzzValidate, .{ .corpus = corpus.items });
 }
 
-/// Names, and addresses spelled every way `inet_aton` reads them.
+/// Names, addresses spelled every way `inet_aton` reads them, and names whose last label starts
+/// with a digit, which `inet_aton` does not read (`a.0x1`) but a host check must still refuse.
 const host_spellings = [_][]const u8{
     "8.8.8.8",         "1.1.1.1",       "api.example.com", "0x7f.0x0.0x0.0x1",  "0x7f000001",
     "0x7f.0x1",        "0177.0.0.0x1",  "0xa.0x0.0x0.0x1", "0xc0.0xa8.0x1.0x1", "0xa9.0xfe.0xa9.0xfe",
@@ -666,15 +670,22 @@ test "V1: an input validated twice is the same input, whatever the bytes no fiel
     const setup: api.SealedRequest = .{ .history = @fromBackingInt(9), .call = .{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } } };
     const body = try api.encodeToBuffer(api.SealedRequest, &setup, &out);
     const raw: core.input.Raw = .{ .frame = .{ .origin = .host, .header = header(.request, 1, 1, body), .sealed = body } };
-    const a = try core.input.validate(&raw);
+    var a = try core.input.validate(&raw);
     var b = try core.input.validate(&raw);
     // A short call leaves most of the room of the union of calls unused: what the stack held
-    // there before is no part of the input.
+    // there before is no part of the input. Each is given its own byte there.
     const setup_at = @intFromPtr(&b.body.request.call.computers_setup) - @intFromPtr(&b.body);
     const unused = setup_at + @sizeOf(api.Setup) + 16;
     try testing.expect(unused < setup_at + @sizeOf(core.input.SecretMeta));
-    std.mem.asBytes(&b.body)[unused] ^= 0xa5;
+    std.mem.asBytes(&a.body)[unused] = 0x00;
+    std.mem.asBytes(&b.body)[unused] = 0xa5;
+    try testing.expect(!std.mem.eql(u8, std.mem.asBytes(&a.body), std.mem.asBytes(&b.body)));
     try expectSameInput(&a, &b);
+
+    // Planted: a field that differs is caught (`check-must-catch-a-fault`).
+    var c = b;
+    c.body.request.number +%= 1;
+    try testing.expectError(error.InputsDiffer, expectSameInput(&a, &c));
 }
 
 test "AUDIT-A: no host taken is another spelling of an address, nor a local one" {
@@ -693,6 +704,16 @@ test "planted: a host check that takes an address spelled in hex is caught" {
     }.valid;
     try testing.expectError(error.HostIsAnotherSpellingOfAnAddress, checkHost(takesHex, "0x7f.0x0.0x0.0x1"));
     try checkHost(core.input.validHost, "0x7f.0x0.0x0.0x1");
+}
+
+test "planted: a host check that takes a loopback address is caught" {
+    const takesAll = struct {
+        fn valid(_: []const u8) bool {
+            return true;
+        }
+    }.valid;
+    try testing.expectError(error.HostIsALocalAddress, checkHost(takesAll, "127.0.0.1"));
+    try checkHost(core.input.validHost, "127.0.0.1");
 }
 
 test "a URL on both sides of its limits" {
