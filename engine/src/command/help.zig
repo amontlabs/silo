@@ -364,7 +364,25 @@ pub fn writeProblem(w: *Writer, u: *const parse.Usage) Error!void {
             }
             try w.writeAll(".");
         },
-        .bundle_needs_dest_path => try w.writeAll("A bundle is several files: --format bundle needs --dest-path."),
+        .needs => |n| {
+            try w.print("{s}: ", .{n.why});
+            if (scope.action) |a| for (table.specOf(a).params) |*p| {
+                if (std.mem.eql(u8, p.name, n.choice)) try writeParamName(w, p);
+            };
+            try w.print(" {s} needs ", .{n.word});
+            if (scope.action) |a| for (table.specOf(a).params) |*p| {
+                if (std.mem.eql(u8, p.name, n.needs)) try writeParamName(w, p);
+            };
+            try w.writeAll(".");
+        },
+        .refused_value => |r| {
+            try writeParamName(w, r.param);
+            try w.writeAll(" does not take ");
+            try writeWord(w, scope, r.given);
+            try w.writeAll(". ");
+            try writeTakes(w, r.param);
+            try w.print(" The engine refuses it, {s}, and it is not sent.", .{@tagName(r.code)});
+        },
         .invalid => |code| try w.print("The engine does not take this input, and it is not sent: {s}. {s}", .{ @tagName(code), failure.aboutCode(code) }),
         .closed_fd => |fd| try w.print("--value-fd {d} names no open file descriptor.", .{fd}),
         .closed_stdin => try w.writeAll("--value-stdin reads standard input, and it is not open."),

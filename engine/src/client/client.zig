@@ -443,9 +443,11 @@ pub const Client = struct {
     /// taking a number of the session: `invalid_input` or `invalid_host`. Null when validation
     /// takes it. The encoded call, which can hold a secret's value, is wiped before it returns.
     pub fn refusedBeforeSending(self: *Client, c: *const api.MutationCall) ?api.ErrorCode {
+        // Looking for the value in the name and the hosts leaves it on the stack too: the stack
+        // is wiped on every way out, a refusal found there included.
+        defer scrubStack();
         if (secretInMeta(c)) return .invalid_input;
         defer std.crypto.secureZero(u8, self.scratch);
-        defer scrubStack();
         const body = encodeRequestInto(self.scratch, self.reads.pinned, c) catch |err| switch (err) {
             error.NoSpace => return .invalid_input,
         };
@@ -668,8 +670,9 @@ fn snapshotOn(gpa: std.mem.Allocator, got: Answer) Error!Result(*Projection) {
 }
 
 /// Whether a `secrets.add` names its own value in its name or its hosts, or has no value: the
-/// engine refuses it, before its name and hosts are written down.
-fn secretInMeta(c: *const api.MutationCall) bool {
+/// engine refuses it, before its name and hosts are written down. Never inlined, so its frame
+/// lies below its caller's, where `scrubStack` writes.
+noinline fn secretInMeta(c: *const api.MutationCall) bool {
     switch (c.*) {
         .secrets => |*s| switch (s.*) {
             .add => |*a| {
@@ -690,7 +693,7 @@ fn secretInMeta(c: *const api.MutationCall) bool {
 /// Encodes an `api.Request` of `history` and `c` into `buf`, as `api.encode` writes one: its
 /// fields in order, each from where it is. The call, which can hold a secret's value, is never
 /// copied into a `Request` to be encoded.
-fn encodeRequestInto(buf: []u8, history: api.HistoryId, c: *const api.MutationCall) api.EncodeError![]u8 {
+noinline fn encodeRequestInto(buf: []u8, history: api.HistoryId, c: *const api.MutationCall) api.EncodeError![]u8 {
     comptime {
         const fields = @typeInfo(api.Request).@"struct".field_names;
         if (fields.len != 2 or !std.mem.eql(u8, fields[0], "history") or !std.mem.eql(u8, fields[1], "call")) {
@@ -723,7 +726,7 @@ const Check = struct {
 };
 
 /// The refusal the engine's validation gives the request `body`, found before sending it.
-fn refusedLocally(body: []const u8, session: u64, number: u64, check: *Check) ?api.ErrorCode {
+noinline fn refusedLocally(body: []const u8, session: u64, number: u64, check: *Check) ?api.ErrorCode {
     const header: api.Header = .{
         .version = api.version,
         .kind = .request,

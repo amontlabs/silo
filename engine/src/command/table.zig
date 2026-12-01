@@ -98,8 +98,9 @@ pub const Param = struct {
 };
 
 /// What a text must be beyond its length, as the engine's validation takes it
-/// (`core/input.zig`). The parser holds a text to its rule, so the command says what is wrong
-/// before it connects to the engine, and before it asks for a secret's value.
+/// (`core/input.zig`). The parser holds a text to its rule, so the command refuses it, with the
+/// name the engine would, before it connects to the engine and before it asks for a secret's
+/// value.
 pub const TextRule = enum {
     any,
     computer_name,
@@ -128,6 +129,15 @@ pub const TextRule = enum {
             .secret_name => secret_name_pattern,
             .env_var => env_var_pattern,
             .label => label_pattern,
+        };
+    }
+
+    /// The name the engine refuses a text with when it breaks the rule, or is empty or too long:
+    /// `invalid_host` for a host, `invalid_input` for any other.
+    pub fn refusal(r: TextRule) api.ErrorCode {
+        return switch (r) {
+            .host => .invalid_host,
+            .any, .computer_name, .secret_name, .env_var, .label => .invalid_input,
         };
     }
 
@@ -171,6 +181,8 @@ pub const Spec = struct {
     forms: []const []const []const u8 = &.{},
     /// Parameters of which at most one is given.
     exclusive: []const []const u8 = &.{},
+    /// A word of a choice that needs another parameter given.
+    needs: []const Needs = &.{},
     shape: Shape,
     /// The engine's refusals this action is most likely to meet, as `mvp-api-v2` lists them. Any
     /// call can also meet the refusals every call shares.
@@ -183,6 +195,16 @@ pub const Spec = struct {
     /// Whether the action takes a secret's value: no word given to it is ever repeated, since one
     /// may be the value typed in the wrong place.
     takes_secret: bool = false,
+};
+
+/// A word of a choice that needs another parameter given: `--format bundle` needs `--dest-path`.
+/// The parser holds a command line to it, and the action's schema says it.
+pub const Needs = struct {
+    choice: []const u8,
+    word: []const u8,
+    needs: []const u8,
+    /// Why, in a few words.
+    why: []const u8,
 };
 
 fn arg(name: []const u8, value: Value, about: []const u8) Param {
@@ -498,6 +520,7 @@ pub const specs = [_]Spec{
             flag("dest_path", .path, "Writes the export at this path, outside the engine's data, instead of printing it. One file takes the place of a file already there. A bundle takes the place of an empty directory or of an earlier bundle, and is never written over a directory that holds anything else."),
         }),
         .forms = receipt_forms,
+        .needs = &.{.{ .choice = "format", .word = "bundle", .needs = "dest_path", .why = "A bundle is several files" }},
         .shape = .export_text,
         .refusals = &.{ .unknown_computer, .unknown_checkpoint, .unknown_receipt, .invalid_input, .not_allowed, .write_failed },
     },
@@ -624,7 +647,7 @@ pub const Exit = enum(u8) {
     pub fn about(e: Exit) []const u8 {
         return switch (e) {
             .done => "Done.",
-            .refused => "The engine refused the call with a named error, or a check failed: record verify found a damaged line.",
+            .refused => "Refused with a named error: by the engine, or before the call is sent when the engine's validation refuses its input whatever its state (invalid_host, invalid_input); or a check failed: record verify found a damaged line.",
             .failed => "Wrong arguments or flags, no data directory, or a failure on the way: an engine of another protocol version or of another user, an engine rebuilt with a new history while the command ran, a reply protocol 2 does not allow, a call whose outcome is unknown, or a read or a write that failed.",
             .engine_unreachable => "No engine answers on the data directory's socket.",
         };
@@ -730,6 +753,19 @@ comptime {
             }
         }
         for (s.exclusive) |n| if (!hasParam(&s, n)) @compileError("an exclusive set names no parameter of " ++ @tagName(s.action) ++ ": " ++ n);
+        // What a word needs: a word of a choice of the action, and an optional parameter of it.
+        for (s.needs) |n| {
+            const choice = paramNamed(&s, n.choice) orelse @compileError("a need names no parameter of " ++ @tagName(s.action) ++ ": " ++ n.choice);
+            const words_of = switch (choice.value) {
+                .choice => |ws| ws,
+                .id, .text, .number, .time, .path, .fd, .on => @compileError("a need is of a parameter that is no choice: " ++ n.choice),
+            };
+            for (words_of) |w| {
+                if (std.mem.eql(u8, w, n.word)) break;
+            } else @compileError("a need names no word of " ++ n.choice ++ ": " ++ n.word);
+            const needed = paramNamed(&s, n.needs) orelse @compileError("a need names no parameter of " ++ @tagName(s.action) ++ ": " ++ n.needs);
+            if (needed.required) @compileError("a need of a parameter always given: " ++ n.needs);
+        }
         // The field that says a check passed is a `bool` of the answer.
         if (s.passes) |field| {
             const T = Line(s.action);

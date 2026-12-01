@@ -8,9 +8,10 @@
 //!
 //! The data directory is `--data`, else `$SILO_DATA`, else `~/Library/Application Support/Silo`
 //! on a Mac and `$XDG_DATA_HOME/silo` or `~/.local/share/silo` on Linux, as for `silo-engine`; a
-//! variable set to nothing counts as not set. It exits 0 when done; 1 when the engine refused the
-//! call with a named error or a check failed; 2 on wrong arguments or another failure; 3 when no
-//! engine answers. The root of the `command` module, and of the program `silo`.
+//! variable set to nothing counts as not set. It exits 0 when done; 1 when the call is refused
+//! with a named error, by the engine or before it is sent when the engine's validation refuses
+//! its input whatever its state, or a check failed; 2 on wrong arguments or another failure; 3
+//! when no engine answers. The root of the `command` module, and of the program `silo`.
 
 const std = @import("std");
 const io = @import("io");
@@ -113,7 +114,7 @@ fn writeMessage(w: *Writer, f: *const Failure) Writer.Error!void {
         .refused => |code| try w.print("The engine refused the call: {s}. {s}", .{ @tagName(code), failure.aboutCode(code) }),
         .engine_unreachable, .version_unsupported, .unauthenticated, .outcome_unknown, .protocol_violation, .history_changed => try w.writeAll(failure.about(f.*)),
         .socket_path_too_long, .out_of_memory, .no_data_dir, .data_dir_too_long, .secret_value_empty => try w.writeAll(failure.about(f.*)),
-        .secret_value_too_long, .secret_value_lines, .not_a_terminal, .read_failed, .output_failed, .clock_failed, .check_failed => try w.writeAll(failure.about(f.*)),
+        .secret_value_too_long, .secret_value_lines, .not_a_terminal, .read_failed, .output_failed, .clock_failed, .check_failed, .core_dumps_on => try w.writeAll(failure.about(f.*)),
     }
 }
 
@@ -133,7 +134,8 @@ fn report(world: *const World, json: bool, f: Failure) Writer.Error!void {
     try writeMessage(w, &f);
     try w.writeAll("\n");
     switch (f) {
-        .usage => |u| if (u.scope.action) |a| {
+        // A refused input is no wrong command line: no usage is shown.
+        .usage => |u| if (u.refusal() != null) {} else if (u.scope.action) |a| {
             try w.writeAll("Usage:\n");
             try help.writeUsageIndented(w, a, "  ");
             try w.print("Run silo {s} {s} --help for its arguments and flags.\n", .{ @tagName(table.groupOf(a)), table.nameOf(a) });
@@ -142,7 +144,7 @@ fn report(world: *const World, json: bool, f: Failure) Writer.Error!void {
         } else try w.writeAll("Run silo --help for the groups.\n"),
         .refused, .engine_unreachable, .version_unsupported, .unauthenticated, .outcome_unknown, .protocol_violation, .history_changed => {},
         .socket_path_too_long, .out_of_memory, .no_data_dir, .data_dir_too_long, .secret_value_empty => {},
-        .secret_value_too_long, .secret_value_lines, .not_a_terminal, .read_failed, .output_failed, .clock_failed, .check_failed => {},
+        .secret_value_too_long, .secret_value_lines, .not_a_terminal, .read_failed, .output_failed, .clock_failed, .check_failed, .core_dumps_on => {},
     }
     try w.flush();
 }
@@ -204,7 +206,45 @@ fn onSignal(sig: std.posix.SIG) callconv(.c) void {
     std.c._exit(128 + @as(c_int, @intCast(@backingInt(sig))));
 }
 
+/// Whether `--json` is among the process's arguments, read without allocating: for a failure
+/// said before the command line is read.
+fn jsonAsked(args: std.process.Args) bool {
+    var it = args.iterate();
+    _ = it.next();
+    while (it.next()) |a| {
+        if (std.mem.eql(u8, a, "--json")) return true;
+    }
+    return false;
+}
+
+/// Says `f` on standard error before the command line is read, as one JSON line when `--json`
+/// is among the arguments, and gives its exit code.
+fn failEarly(err_w: *Writer, args: std.process.Args, f: Failure) u8 {
+    say: {
+        if (jsonAsked(args)) {
+            jsonl.errorLine(err_w, failure.nameOf(f), failure.exitOf(f), failure.about(f)) catch break :say;
+        } else {
+            err_w.print("silo: {s}\n", .{failure.about(f)}) catch break :say;
+        }
+        err_w.flush() catch break :say;
+    }
+    return @backingInt(failure.exitOf(f));
+}
+
 pub fn main(init: std.process.Init.Minimal) u8 {
+    // No core file, before anything is read: a secret's value is read into this process.
+    const hardened = if (sys.disableCoreDumps()) |_| true else |err| switch (err) {
+        error.LimitFailed => false,
+    };
+    // A write to an output whose reader went away fails rather than raising SIGPIPE, which would
+    // end the process with the terminal's echo still off: the command puts the terminal back and
+    // says the write failed.
+    var ignore: std.posix.Sigaction = .{
+        .handler = .{ .handler = std.posix.SIG.IGN },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(.PIPE, &ignore, null);
     // A standard descriptor left closed is opened on /dev/null, before anything else opens one:
     // else the engine's socket could take its number, and be read as standard input.
     for ([_]sys.Fd{ std.c.STDIN_FILENO, std.c.STDOUT_FILENO, std.c.STDERR_FILENO }) |fd| {
@@ -221,16 +261,9 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     defer args.deinit(gpa);
     var it = init.args.iterate();
     _ = it.next();
+    if (!hardened) return failEarly(&err_w.interface, init.args, .core_dumps_on);
     while (it.next()) |a| args.append(gpa, a) catch |err| switch (err) {
-        error.OutOfMemory => {
-            err_w.interface.writeAll("silo: The command ran out of memory.\n") catch |werr| switch (werr) {
-                error.WriteFailed => {},
-            };
-            err_w.interface.flush() catch |werr| switch (werr) {
-                error.WriteFailed => {},
-            };
-            return @backingInt(table.Exit.failed);
-        },
+        error.OutOfMemory => return failEarly(&err_w.interface, init.args, .out_of_memory),
     };
 
     var cwd_buf: [sys.path_max]u8 = undefined;

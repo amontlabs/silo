@@ -233,12 +233,17 @@ pub const Problem = union(enum) {
     no_value: *const Param,
     takes_no_value: *const Param,
     bad_value: struct { param: *const Param, given: []const u8 },
+    /// A text the command line gives in its place that the engine's validation refuses whatever
+    /// its state: no wrong command line, but a refusal by the engine's name, found before
+    /// anything is sent.
+    refused_value: struct { param: *const Param, given: []const u8, code: api.ErrorCode },
     too_many: *const Param,
     exclusive: [2]*const Param,
     /// Neither of an action's forms is given whole, or more than one is.
     form,
-    /// `receipts export --format bundle` with no `--dest-path`: a bundle is files.
-    bundle_needs_dest_path,
+    /// A word of a choice given without the parameter it needs: `receipts export --format
+    /// bundle` with no `--dest-path`.
+    needs: *const table.Needs,
     /// An input the engine's own validation refuses, found before anything is sent.
     invalid: api.ErrorCode,
     /// `--value-fd` names a file descriptor that is not open.
@@ -254,6 +259,18 @@ pub const Problem = union(enum) {
 pub const Usage = struct {
     scope: Scope,
     problem: Problem,
+
+    /// The engine's name for the refusal, when the command line is right and its input is what
+    /// the engine refuses; null when the command line itself is wrong.
+    pub fn refusal(self: *const Usage) ?api.ErrorCode {
+        return switch (self.problem) {
+            .invalid => |code| code,
+            .refused_value => |r| r.code,
+            .no_group, .unknown_group, .no_action, .unknown_action, .unknown_flag, .secret_value_flag, .global_value => null,
+            .missing, .extra_argument, .no_value, .takes_no_value, .bad_value, .too_many, .exclusive, .form => null,
+            .needs, .closed_fd, .closed_stdin, .no_such_dir, .path_too_long => null,
+        };
+    }
 };
 
 pub const What = union(enum) {
@@ -355,6 +372,18 @@ pub fn wholeNumber(s: []const u8) ?u64 {
     return n;
 }
 
+/// Whether `raw`, given to the parameter `p`, is a text the engine's validation refuses: a
+/// text held to a rule that breaks it, or whose length the engine does not take.
+fn refusedText(p: *const Param, raw: []const u8) bool {
+    return switch (p.value) {
+        .text => switch (p.rule) {
+            .any => false,
+            .computer_name, .secret_name, .env_var, .label, .host => convert(p, raw) == null,
+        },
+        .id, .choice, .number, .time, .path, .fd, .on => false,
+    };
+}
+
 /// `raw` as the parameter `p` takes it, or null when it is not a value of it.
 pub fn convert(p: *const Param, raw: []const u8) ?Given {
     switch (p.value) {
@@ -396,6 +425,9 @@ pub fn parse(args: []const []const u8) Request {
     var arguments: usize = 0;
     var only_arguments = false;
     var problem: ?Problem = null;
+    // A text the engine refuses is said only when the command line is right otherwise: a wrong
+    // command line comes first.
+    var refusal: ?Problem = null;
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -466,6 +498,10 @@ pub fn parse(args: []const []const u8) Request {
                         i += 1;
                         break :raw args[i];
                     };
+                    if (refusedText(p, raw)) {
+                        refusal = refusal orelse .{ .refused_value = .{ .param = p, .given = raw, .code = p.rule.refusal() } };
+                        break :blk .{ .text = raw };
+                    }
                     break :blk convert(p, raw) orelse {
                         problem = .{ .bad_value = .{ .param = p, .given = raw } };
                         continue;
@@ -508,7 +544,10 @@ pub fn parse(args: []const []const u8) Request {
         };
         arguments += 1;
         const p = &s.params[at];
-        const value = convert(p, a) orelse {
+        const value: Given = if (refusedText(p, a)) blk: {
+            refusal = refusal orelse .{ .refused_value = .{ .param = p, .given = a, .code = p.rule.refusal() } };
+            break :blk .{ .text = a };
+        } else convert(p, a) orelse {
             problem = .{ .bad_value = .{ .param = p, .given = a } };
             continue;
         };
@@ -523,6 +562,7 @@ pub fn parse(args: []const []const u8) Request {
     if (schema) return withWhat(req, .{ .schema = scope });
     const s = spec orelse return withWhat(req, .{ .usage = .{ .scope = scope, .problem = if (scope.group == null) .no_group else .no_action } });
     if (check(s, &parsed)) |p| return withWhat(req, .{ .usage = .{ .scope = scope, .problem = p } });
+    if (refusal) |p| return withWhat(req, .{ .usage = .{ .scope = scope, .problem = p } });
     return withWhat(req, .{ .run = parsed });
 }
 
@@ -533,8 +573,9 @@ fn withWhat(req: Request, what: What) Request {
 }
 
 /// What the action needs of its parameters as a whole, in this order: each required one given;
-/// one of its forms given whole, and nothing of the others; and at most one of a set that
-/// excludes the others. No parameter of a form is required: the table holds it so.
+/// one of its forms given whole, and nothing of the others; at most one of a set that excludes
+/// the others; and what a word of a choice needs. No parameter of a form is required: the table
+/// holds it so.
 fn check(s: *const Spec, parsed: *const Parsed) ?Problem {
     for (s.params, 0..) |*p, i| {
         if (p.required and parsed.slots[i].len == 0) return .{ .missing = p };
@@ -566,6 +607,25 @@ fn check(s: *const Spec, parsed: *const Parsed) ?Problem {
             if (first) |f| return .{ .exclusive = .{ f, p } };
             first = p;
         }
+    }
+    for (s.needs) |*n| {
+        const chosen = chosenWord(s, parsed, n.choice) orelse continue;
+        if (!std.mem.eql(u8, chosen, n.word)) continue;
+        if (!givenNamed(s, parsed, n.needs)) return .{ .needs = n };
+    }
+    return null;
+}
+
+/// The word given to the choice `name`, or its default when it is not given; null when it has
+/// neither. The table holds that `name` is a choice.
+fn chosenWord(s: *const Spec, parsed: *const Parsed, name: []const u8) ?[]const u8 {
+    for (s.params, 0..) |*p, i| {
+        if (!std.mem.eql(u8, p.name, name)) continue;
+        const words = switch (p.value) {
+            .choice => |ws| ws,
+            .id, .text, .number, .time, .path, .fd, .on => return null,
+        };
+        return if (parsed.slots[i].len > 0) words[parsed.slots[i].values[0].word] else p.default;
     }
     return null;
 }
@@ -663,7 +723,7 @@ test "wrong command lines are refused, each by what is wrong" {
         .{ .args = &.{ "computers", "get", "x1" }, .want = .bad_value },
         .{ .args = &.{ "computers", "get", "18446744073709551616" }, .want = .bad_value },
         .{ .args = &.{ "computers", "setup", "main", "wide" }, .want = .bad_value },
-        .{ .args = &.{ "computers", "setup", "a-name-longer-than-thirty-two-bytes", "open" }, .want = .bad_value },
+        .{ .args = &.{ "computers", "setup", "a-name-longer-than-thirty-two-bytes", "open" }, .want = .refused_value },
         .{ .args = &.{ "computers", "list", "--verbose" }, .want = .unknown_flag },
         .{ .args = &.{ "--label", "x", "checkpoints", "create", "1" }, .want = .unknown_flag },
         .{ .args = &.{ "checkpoints", "create", "1", "--label" }, .want = .no_value },
@@ -681,14 +741,21 @@ test "wrong command lines are refused, each by what is wrong" {
         .{ .args = &.{ "receipts", "get", "2", "--to", "3" }, .want = .form },
         .{ .args = &.{ "receipts", "export", "--format", "jsonl" }, .want = .form },
         .{ .args = &.{ "receipts", "export", "2", "--computer", "1", "--from", "1", "--to", "2" }, .want = .form },
+        .{ .args = &.{ "receipts", "export", "2", "--format", "bundle" }, .want = .needs },
         // The engine's own record is named by leaving the computer out, never by 0.
         .{ .args = &.{ "record", "query", "0" }, .want = .bad_value },
         .{ .args = &.{ "record", "head", "0" }, .want = .bad_value },
-        // A text the engine's validation refuses is refused here, before anything is asked.
-        .{ .args = &.{ "computers", "setup", "Main", "open" }, .want = .bad_value },
-        .{ .args = &.{ "network", "allow_host", "1", "127.0.0.1" }, .want = .bad_value },
-        .{ .args = &.{ "secrets", "attach", "1", "1", "lower" }, .want = .bad_value },
-        .{ .args = &.{ "secrets", "add", "bad name", "--host", "a.com", "--value-stdin" }, .want = .bad_value },
+        // A text the engine's validation refuses is refused here, by the engine's name, before
+        // anything is asked; a wrong command line is said before it.
+        .{ .args = &.{ "computers", "setup", "Main", "open" }, .want = .refused_value },
+        .{ .args = &.{ "network", "allow_host", "1", "127.0.0.1" }, .want = .refused_value },
+        .{ .args = &.{ "secrets", "attach", "1", "1", "lower" }, .want = .refused_value },
+        .{ .args = &.{ "secrets", "add", "bad name", "--host", "a.com", "--value-stdin" }, .want = .refused_value },
+        .{ .args = &.{ "secrets", "add", "gh", "--host", "10.0.0.1", "--value-stdin" }, .want = .refused_value },
+        .{ .args = &.{ "checkpoints", "create", "1", "--label=" }, .want = .refused_value },
+        .{ .args = &.{ "network", "allow_host", "1", "127.0.0.1", "--bogus" }, .want = .unknown_flag },
+        .{ .args = &.{ "network", "allow_host", "x", "127.0.0.1" }, .want = .bad_value },
+        .{ .args = &.{ "secrets", "add", "bad name", "--value-stdin" }, .want = .missing },
         // What is required is said first, before the forms.
         .{ .args = &.{ "secrets", "add", "gh", "--value-stdin" }, .want = .missing },
         .{ .args = &.{ "engine", "status", "--json=yes" }, .want = .global_value },
@@ -711,6 +778,20 @@ test "wrong command lines are refused, each by what is wrong" {
     try testing.expectEqual(@as(?u64, 1), export_between.optNumber(.receipts_export, "from"));
     // A word after `--` is an argument, even when it starts with `-`: a secret's name may.
     try testing.expectEqualStrings("-x", (try run(&.{ "secrets", "add", "--host", "a.com", "--value-stdin", "--", "-x" })).text(.secrets_add, "name"));
+}
+
+test "a text the engine refuses carries the engine's name: invalid_host for a host, invalid_input for any other" {
+    const host = parse(&.{ "network", "allow_host", "1", "192.168.1.10" }).what.usage;
+    try testing.expectEqual(@as(?api.ErrorCode, .invalid_host), host.refusal());
+    try testing.expectEqualStrings("192.168.1.10", host.problem.refused_value.given);
+    for ([_][]const []const u8{
+        &.{ "computers", "setup", "Main", "open" },
+        &.{ "secrets", "add", "bad name", "--host", "a.com", "--value-stdin" },
+        &.{ "secrets", "attach", "1", "1", "lower" },
+        &.{ "checkpoints", "create", "1", "--label", "tab\there" },
+    }) |args| try testing.expectEqual(@as(?api.ErrorCode, .invalid_input), parse(args).what.usage.refusal());
+    // A wrong command line names no refusal.
+    try testing.expectEqual(@as(?api.ErrorCode, null), parse(&.{ "computers", "get", "0" }).what.usage.refusal());
 }
 
 test "a secret's value is never taken from the command line, and the word after the flag is passed over" {

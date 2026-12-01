@@ -556,6 +556,38 @@ pub fn writeInputSchema(jw: *Stringify, action: Action, own: bool) Error!void {
         try jw.endArray();
         try jw.endObject();
     }
+    if (s.needs.len > 0) {
+        // A word of a choice, given, needs another parameter given too.
+        try jw.objectField("allOf");
+        try jw.beginArray();
+        for (s.needs) |n| {
+            try jw.beginObject();
+            try jw.objectField("if");
+            try jw.beginObject();
+            try jw.objectField("properties");
+            try jw.beginObject();
+            try jw.objectField(n.choice);
+            try jw.beginObject();
+            try jw.objectField("const");
+            try jw.write(n.word);
+            try jw.endObject();
+            try jw.endObject();
+            try jw.objectField("required");
+            try jw.beginArray();
+            try jw.write(n.choice);
+            try jw.endArray();
+            try jw.endObject();
+            try jw.objectField("then");
+            try jw.beginObject();
+            try jw.objectField("required");
+            try jw.beginArray();
+            try jw.write(n.needs);
+            try jw.endArray();
+            try jw.endObject();
+            try jw.endObject();
+        }
+        try jw.endArray();
+    }
     try jw.objectField("additionalProperties");
     try jw.write(false);
     try jw.endObject();

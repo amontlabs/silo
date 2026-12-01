@@ -26,14 +26,19 @@ pub const Env = struct {
     }
 };
 
-/// The data directory when `--data` is not given: `$SILO_DATA`, else a directory under `$HOME`
-/// that depends on the system; none when neither is set to something. A path too long is a
-/// failure, never taken for none.
+/// The data directory when `--data` is not given: `$SILO_DATA`; else on a Mac a directory under
+/// `$HOME`, and on Linux one under `$XDG_DATA_HOME`, which needs no `$HOME`, or under `$HOME`.
+/// None when none of them is set to something. A relative `$XDG_DATA_HOME` is not taken, as the
+/// XDG spec says. A path too long is a failure, never taken for none.
 pub fn defaultData(buf: *sys.PathBuf, env: Env, darwin: bool) error{NameTooLong}!?[]const u8 {
     if (env.get("SILO_DATA")) |d| return try sys.pathZ(buf, "{s}", .{d});
+    if (!darwin) {
+        if (env.get("XDG_DATA_HOME")) |x| {
+            if (x[0] == '/') return try sys.pathZ(buf, "{s}/silo", .{x});
+        }
+    }
     const home = env.get("HOME") orelse return null;
     if (darwin) return try sys.pathZ(buf, "{s}/Library/Application Support/Silo", .{home});
-    if (env.get("XDG_DATA_HOME")) |x| return try sys.pathZ(buf, "{s}/silo", .{x});
     return try sys.pathZ(buf, "{s}/.local/share/silo", .{home});
 }
 
@@ -64,7 +69,7 @@ fn expectDefault(want: ?[]const u8, pairs: []const [2][]const u8, darwin: bool) 
     var buf: sys.PathBuf = undefined;
     const e: TestEnv = .{ .pairs = pairs };
     const got = try defaultData(&buf, e.env(), darwin);
-    if (want) |w| try testing.expectEqualStrings(w, got.?) else try testing.expectEqual(@as(?[]const u8, null), got);
+    if (want) |w| try testing.expectEqualStrings(w, got orelse return error.TestUnexpectedResult) else try testing.expectEqual(@as(?[]const u8, null), got);
 }
 
 test "the default data directory: SILO_DATA, then HOME by system, then XDG_DATA_HOME on Linux" {
@@ -72,8 +77,13 @@ test "the default data directory: SILO_DATA, then HOME by system, then XDG_DATA_
         try expectDefault("/s", &.{ .{ "SILO_DATA", "/s" }, .{ "HOME", "/h" }, .{ "XDG_DATA_HOME", "/x" } }, darwin);
         // No SILO_DATA and no HOME: none, and the program says so.
         try expectDefault(null, &.{}, darwin);
-        try expectDefault(null, &.{.{ "XDG_DATA_HOME", "/x" }}, darwin);
     }
+    // XDG_DATA_HOME needs no HOME on Linux; a Mac never reads it.
+    try expectDefault(null, &.{.{ "XDG_DATA_HOME", "/x" }}, true);
+    try expectDefault("/x/silo", &.{.{ "XDG_DATA_HOME", "/x" }}, false);
+    // A relative XDG_DATA_HOME is not one: the XDG spec has it ignored.
+    try expectDefault("/h/.local/share/silo", &.{ .{ "HOME", "/h" }, .{ "XDG_DATA_HOME", "x" } }, false);
+    try expectDefault(null, &.{.{ "XDG_DATA_HOME", "x" }}, false);
     try expectDefault("/h/Library/Application Support/Silo", &.{ .{ "HOME", "/h" }, .{ "XDG_DATA_HOME", "/x" } }, true);
     try expectDefault("/x/silo", &.{ .{ "HOME", "/h" }, .{ "XDG_DATA_HOME", "/x" } }, false);
     try expectDefault("/h/.local/share/silo", &.{.{ "HOME", "/h" }}, false);
@@ -93,8 +103,10 @@ test "a variable set to nothing counts as not set" {
         try expectDefault(null, &.{.{ "SILO_DATA", "" }}, darwin);
         try expectDefault(null, &.{ .{ "SILO_DATA", "" }, .{ "HOME", "" } }, darwin);
         try expectDefault(null, &.{.{ "HOME", "" }}, darwin);
-        try expectDefault(null, &.{ .{ "HOME", "" }, .{ "XDG_DATA_HOME", "/x" } }, darwin);
     }
+    // HOME set to nothing: XDG_DATA_HOME still gives the directory on Linux.
+    try expectDefault(null, &.{ .{ "HOME", "" }, .{ "XDG_DATA_HOME", "/data" } }, true);
+    try expectDefault("/data/silo", &.{ .{ "HOME", "" }, .{ "XDG_DATA_HOME", "/data" } }, false);
     // XDG_DATA_HOME set to nothing: the directory under HOME, never `/silo`.
     try expectDefault("/h/.local/share/silo", &.{ .{ "HOME", "/h" }, .{ "XDG_DATA_HOME", "" } }, false);
 }

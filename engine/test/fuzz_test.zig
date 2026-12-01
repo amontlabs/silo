@@ -941,6 +941,73 @@ test "AUDIT-A: no host taken is another spelling of an address, nor a local one"
     for (host_spellings) |h| try checkHost(core.input.validHost, h);
 }
 
+test "planted: a command line read without a parameter its action requires is caught" {
+    const forgets = struct {
+        fn parse(words: []const []const u8) command.parse.Request {
+            var req = command.parse.parse(words);
+            switch (req.what) {
+                .run => |*p| for (command.table.specOf(p.action).params, 0..) |param, i| {
+                    if (param.required) {
+                        p.slots[i].len = 0;
+                        break;
+                    }
+                },
+                else => {},
+            }
+            return req;
+        }
+    }.parse;
+    var buf: [4096]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&buf);
+    const words = [_][]const u8{ "computers", "get", "1" };
+    try testing.expectError(error.RequiredMissing, checkCommandLine(forgets, &words, &out));
+    try checkCommandLine(command.parse.parse, &words, &out);
+}
+
+test "planted: a bundle read without --dest-path is caught" {
+    const ignores = struct {
+        fn parse(words: []const []const u8) command.parse.Request {
+            var with: [16][]const u8 = undefined;
+            @memcpy(with[0..words.len], words);
+            with[words.len] = "--dest-path";
+            with[words.len + 1] = "/tmp/b";
+            var req = command.parse.parse(with[0 .. words.len + 2]);
+            switch (req.what) {
+                .run => |*p| for (command.table.specOf(p.action).params, 0..) |param, i| {
+                    if (std.mem.eql(u8, param.name, "dest_path")) p.slots[i].len = 0;
+                },
+                else => {},
+            }
+            return req;
+        }
+    }.parse;
+    var buf: [4096]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&buf);
+    const words = [_][]const u8{ "receipts", "export", "2", "--format", "bundle" };
+    try testing.expectError(error.NeedsMissing, checkCommandLine(ignores, &words, &out));
+    try checkCommandLine(command.parse.parse, &words, &out);
+}
+
+test "planted: a secret's value repeated in what a command line gets wrong is caught" {
+    const repeats = struct {
+        fn parse(words: []const []const u8) command.parse.Request {
+            var req = command.parse.parse(words);
+            switch (req.what) {
+                // The word given is said as a flag's name, which is said as it is.
+                .usage => |*u| u.problem = .{ .global_value = words[2] },
+                else => {},
+            }
+            return req;
+        }
+    }.parse;
+    var buf: [4096]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&buf);
+    const words = [_][]const u8{ "secrets", "add", "ghp_value", "--value-stdin" };
+    try testing.expectError(error.SecretValueRepeated, checkCommandLine(repeats, &words, &out));
+    out = .fixed(&buf);
+    try checkCommandLine(command.parse.parse, &words, &out);
+}
+
 test "planted: a host check that takes an address spelled in hex is caught" {
     // The check of before: a name is taken when its last label holds a letter, and `x` is one.
     const takesHex = struct {
@@ -1170,32 +1237,33 @@ fn wordsOf(bytes: []const u8, out: *[32][]const u8) []const []const u8 {
     return out[0..n];
 }
 
-fn fuzzCommandLine(_: void, smith: *Smith) anyerror!void {
-    var buf: [512]u8 = undefined;
-    var words_buf: [32][]const u8 = undefined;
-    const words = wordsOf(bytesOf(smith, &buf, 0x5c01), &words_buf);
-    const req = command.parse.parse(words);
-    const out_buf = try gpa.alloc(u8, 1 << 16);
-    defer gpa.free(out_buf);
-    var out: std.Io.Writer = .fixed(out_buf);
+/// What every command line read must hold, whatever its words, read by `parseFn`. Returns what
+/// does not hold, by name.
+fn checkCommandLine(comptime parseFn: fn ([]const []const u8) command.parse.Request, words: []const []const u8, out: *std.Io.Writer) !void {
+    const req = parseFn(words);
     switch (req.what) {
         // Whatever is wrong is said, and a word that looks like a secret's value, given to
         // `secrets add`, is never repeated.
         .usage => |u| {
-            try command.help.writeProblem(&out, &u);
+            try command.help.writeProblem(out, &u);
             if (u.scope.action) |a| if (command.table.specOf(a).takes_secret) {
                 for (words) |w| {
-                    if (std.mem.startsWith(u8, w, "ghp_") and w.len > 4) try testing.expect(std.mem.indexOf(u8, out.buffered(), w) == null);
+                    if (std.mem.startsWith(u8, w, "ghp_") and w.len > 4 and std.mem.indexOf(u8, out.buffered(), w) != null) return error.SecretValueRepeated;
                 }
             };
+            // A text the engine refuses carries the name the engine gives its rule.
+            switch (u.problem) {
+                .refused_value => |r| if (r.code != r.param.rule.refusal()) return error.RefusalMisnamed,
+                else => {},
+            }
         },
-        .help => |scope| try command.help.writeHelp(&out, scope),
-        // A command line that reads gives every parameter its action needs, and one of its forms
-        // whole, if it has forms.
+        .help => |scope| try command.help.writeHelp(out, scope),
+        // A command line that reads gives every parameter its action needs, one of its forms
+        // whole if it has forms, and what a word of a choice needs.
         .run => |p| {
             const s = command.table.specOf(p.action);
             for (s.params, 0..) |param, i| {
-                if (param.required) try testing.expect(p.slots[i].len > 0);
+                if (param.required and p.slots[i].len == 0) return error.RequiredMissing;
             }
             var whole: usize = 0;
             for (s.forms) |form| {
@@ -1207,10 +1275,32 @@ fn fuzzCommandLine(_: void, smith: *Smith) anyerror!void {
                 }
                 if (all) whole += 1;
             }
-            if (s.forms.len > 0) try testing.expectEqual(@as(usize, 1), whole);
+            if (s.forms.len > 0 and whole != 1) return error.NotOneFormWhole;
+            for (s.needs) |n| {
+                var chosen: ?[]const u8 = null;
+                var needed_given = false;
+                for (s.params, 0..) |param, i| {
+                    if (std.mem.eql(u8, param.name, n.choice)) {
+                        const ws = param.value.choice;
+                        chosen = if (p.slots[i].len > 0) ws[p.slots[i].values[0].word] else param.default;
+                    }
+                    if (std.mem.eql(u8, param.name, n.needs)) needed_given = p.slots[i].len > 0;
+                }
+                if (chosen != null and std.mem.eql(u8, chosen.?, n.word) and !needed_given) return error.NeedsMissing;
+            }
         },
         .version, .llms, .schema => {},
     }
+}
+
+fn fuzzCommandLine(_: void, smith: *Smith) anyerror!void {
+    var buf: [512]u8 = undefined;
+    var words_buf: [32][]const u8 = undefined;
+    const words = wordsOf(bytesOf(smith, &buf, 0x5c01), &words_buf);
+    const out_buf = try gpa.alloc(u8, 1 << 16);
+    defer gpa.free(out_buf);
+    var out: std.Io.Writer = .fixed(out_buf);
+    try checkCommandLine(command.parse.parse, words, &out);
 }
 
 test "fuzz: the command line of silo" {
@@ -1221,6 +1311,9 @@ test "fuzz: the command line of silo" {
         "record\x00query\x003\x00--kind\x00file-change\x00--since=2026-11-30T09:00:00Z\x00--json",
         "record\x00verify",
         "receipts\x00export\x00--computer\x001\x00--from\x001\x00--to\x002\x00--format\x00bundle",
+        "receipts\x00export\x002\x00--format\x00bundle\x00--dest-path\x00/tmp/b",
+        "network\x00allow_host\x001\x00192.168.1.10\x00--json",
+        "secrets\x00add\x00ghp_name\x00--host\x00localhost\x00--value-stdin",
         "network\x00allow_host\x001\x00127.0.0.1",
         "secrets\x00add\x00gh\x00--host\x00api.github.com\x00ghp_value",
         "secrets\x00add\x00gh\x00--value\x00ghp_value",
@@ -1324,6 +1417,7 @@ fn fuzzSecretValue(_: void, smith: *Smith) anyerror!void {
         error.MoreThanOneLine, error.NotATerminal, error.ReadFailed, error.WriteFailed => return err,
     };
     // The value is the bytes read, but the one newline that ends them, and nothing is asked.
+    try testing.expect(got.len <= command.secret_input.max);
     try testing.expectEqualStrings(want, got);
     try testing.expectEqual(@as(usize, 0), prompt.end);
 }
@@ -1332,7 +1426,8 @@ test "fuzz: a secret's value read from a descriptor" {
     var corpus: std.ArrayList([]const u8) = .empty;
     defer freeCorpus(&corpus);
     const longest: [command.secret_input.max]u8 = @splat('v');
-    for ([_][]const u8{ "ghp_value", "ghp_value\n", "two\nlines\r\n", "", "\n", &longest }) |v| try entry(&corpus, v);
+    const one_more: [command.secret_input.max + 1]u8 = @splat('v');
+    for ([_][]const u8{ "ghp_value", "ghp_value\n", "two\nlines\r\n", "", "\n", &longest, &one_more, longest ++ "\n", longest ++ "\r\n" }) |v| try entry(&corpus, v);
     try testing.fuzz({}, fuzzSecretValue, .{ .corpus = corpus.items });
 }
 

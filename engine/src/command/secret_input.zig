@@ -46,14 +46,18 @@ var restore_settings: c.termios = undefined;
 /// The terminal a prompt changed, or -1 when none: stored after `restore_settings`, with release,
 /// and read by a handler with acquire, so a handler that sees it sees the settings whole.
 var restore_fd: std.atomic.Value(sys.Fd) = .init(-1);
+/// Whether the prompt asked the terminal to mark pastes, which a signal then turns off.
+var restore_bracketed: std.atomic.Value(bool) = .init(false);
 
 /// Puts the terminal back as it was, if a prompt changed it, and throws away what was typed and
-/// not read: for a signal handler, which then ends the process, so that nothing typed reaches
-/// the program that reads the terminal next. Safe in a handler: it reads an atomic and calls only
-/// `tcsetattr`.
+/// not read, and stops the terminal marking pastes: for a signal handler, which then ends the
+/// process, so that nothing typed reaches the program that reads the terminal next. Safe in a
+/// handler: it reads atomics and calls only `write` and `tcsetattr`.
 pub fn restoreEcho() void {
     const fd = restore_fd.load(.acquire);
-    if (fd >= 0) _ = c.tcsetattr(fd, .FLUSH, &restore_settings);
+    if (fd < 0) return;
+    if (restore_bracketed.load(.acquire)) _ = c.write(fd, bracketed_off, bracketed_off.len);
+    _ = c.tcsetattr(fd, .FLUSH, &restore_settings);
 }
 
 /// Whether `fd` is a terminal, where a value can be typed.
@@ -108,14 +112,137 @@ fn readSome(fd: sys.Fd, into: []u8, how: enum { once, full }) Error!usize {
     };
 }
 
-/// How long the prompt waits, after Enter, for more of a paste: a value is one line.
-const paste_wait_ms = 50;
+/// The marks a terminal in bracketed paste mode sends around what is pasted, whatever its timing.
+const paste_start = "\x1b[200~";
+const paste_end = "\x1b[201~";
+/// Asks the terminal to mark what is pasted, and to stop.
+const bracketed_on = "\x1b[?2004h";
+const bracketed_off = "\x1b[?2004l";
+
+/// After the line ends, the terminal is read, with its echo still off, until it has been quiet
+/// this long: the rest of a paste is read and thrown away rather than shown and left for the
+/// shell. Inside a paste, the read waits for its end mark instead.
+const quiet_ms = 100;
+/// How long, and how many bytes, the terminal is read after the line ends at most: a terminal
+/// that never goes quiet does not hold the command.
+const drain_ms_max = 2000;
+const drain_bytes_max = 1 << 20;
+
+/// One line read a key at a time, and what came after it. Paste marks are taken out of what is
+/// read wherever they come.
+const Line = struct {
+    buf: *Buffer,
+    got: usize = 0,
+    too_long: bool = false,
+    in_paste: bool = false,
+    phase: enum {
+        /// The line is being typed.
+        typing,
+        /// A newline came inside a paste: the line ends there if the paste ends next, as a
+        /// copied line ends with its newline.
+        newline_in_paste,
+        /// The line ended, and nothing came after it.
+        ended,
+        /// Something came after the line ended: more than one line.
+        more,
+    } = .typing,
+    /// The newline in a paste was `\r`, which a `\n` may follow.
+    after_cr: bool = false,
+    /// The bytes of what may be a paste mark, not yet taken as one or as typed.
+    mark: [paste_start.len]u8 = undefined,
+    mark_len: u8 = 0,
+
+    fn wipe(self: *Line) void {
+        std.crypto.secureZero(u8, &self.mark);
+    }
+
+    /// Whether the line is still being read, rather than what comes after it.
+    fn open(self: *const Line) bool {
+        return switch (self.phase) {
+            .typing, .newline_in_paste => true,
+            .ended, .more => false,
+        };
+    }
+
+    fn feed(self: *Line, b: u8) void {
+        if (self.mark_len == 0 and b != 0x1b) return self.typed(b);
+        self.mark[self.mark_len] = b;
+        self.mark_len += 1;
+        const m = self.mark[0..self.mark_len];
+        if (std.mem.eql(u8, m, paste_start)) {
+            self.mark_len = 0;
+            self.in_paste = true;
+            return;
+        }
+        if (std.mem.eql(u8, m, paste_end)) {
+            self.mark_len = 0;
+            self.in_paste = false;
+            switch (self.phase) {
+                .newline_in_paste => self.phase = .ended,
+                .typing, .ended, .more => {},
+            }
+            return;
+        }
+        if (std.mem.startsWith(u8, paste_start, m) or std.mem.startsWith(u8, paste_end, m)) return;
+        // No mark: its bytes were typed. An escape that broke it may start the next one.
+        const pending = self.mark_len;
+        self.mark_len = 0;
+        const again = b == 0x1b and pending > 1;
+        for (self.mark[0..if (again) pending - 1 else pending]) |x| self.typed(x);
+        if (again) {
+            self.mark[0] = 0x1b;
+            self.mark_len = 1;
+        }
+    }
+
+    fn typed(self: *Line, b: u8) void {
+        switch (self.phase) {
+            .more => {},
+            .ended => self.phase = .more,
+            .newline_in_paste => if (b == '\n' and self.after_cr) {
+                self.after_cr = false;
+            } else {
+                self.phase = .more;
+            },
+            .typing => switch (b) {
+                // Enter, as the terminal sends it, and Ctrl-D: the line ends. Inside a paste it
+                // ends only if the paste ends next.
+                '\r', '\n', 0x04 => if (self.in_paste) {
+                    self.phase = .newline_in_paste;
+                    self.after_cr = b == '\r';
+                } else {
+                    self.phase = .ended;
+                },
+                // Backspace takes back the last character, every byte of it.
+                0x7f, 0x08 => while (self.got > 0) {
+                    self.got -= 1;
+                    if (self.buf[self.got] & 0xc0 != 0x80) break;
+                },
+                // Ctrl-U takes back the whole line.
+                0x15 => self.got = 0,
+                0...0x03, 0x05...0x07, 0x09, 0x0b, 0x0c, 0x0e...0x14, 0x16...0x7e, 0x80...0xff => {
+                    if (self.got == self.buf.len) {
+                        self.too_long = true;
+                        return;
+                    }
+                    self.buf[self.got] = b;
+                    self.got += 1;
+                },
+            },
+        }
+    }
+};
 
 /// Asks for the value on the terminal `fd` with its echo off, and reads one line, a key at a time:
 /// what you type is never shown, and a value of up to `max` bytes is taken whole, past the line
 /// a terminal edits itself. Backspace takes back a character, Ctrl-U the whole line, and Enter or
 /// Ctrl-D ends it. The echo is off before the question is asked, and the terminal is put back,
 /// with what was typed and not read thrown away, however the read ends.
+///
+/// A value is one line. The terminal is asked to mark a paste, so a paste of several lines is
+/// told from one line however it arrives; and after the line ends, what still comes is read with
+/// the echo off and thrown away, until the terminal is quiet, so no line of a paste is shown or
+/// left for the shell. Anything that came after the line refuses it.
 fn readTyped(buf: *Buffer, fd: sys.Fd, prompt: *std.Io.Writer, name: []const u8) (Error || error{WriteFailed})!usize {
     var settings: c.termios = undefined;
     if (c.tcgetattr(fd, &settings) != 0) return error.ReadFailed;
@@ -123,70 +250,87 @@ fn readTyped(buf: *Buffer, fd: sys.Fd, prompt: *std.Io.Writer, name: []const u8)
     quiet.lflag.ECHO = false;
     quiet.lflag.ECHONL = false;
     quiet.lflag.ICANON = false;
+    // Enter arrives as `\r`, so a pasted `\r\n` stays one newline.
+    quiet.iflag.ICRNL = false;
     quiet.cc[@backingInt(c.V.MIN)] = 1;
     quiet.cc[@backingInt(c.V.TIME)] = 0;
     // A signal from here on puts the terminal back: armed before the echo goes off, and disarmed
     // only once the terminal is back.
     restore_settings = settings;
     restore_fd.store(fd, .release);
+    var bracketed = false;
     defer {
+        if (bracketed) {
+            restore_bracketed.store(false, .release);
+            sys.writeAll(fd, bracketed_off) catch |err| switch (err) {
+                // It was written once, to turn the marks on: the terminal is put back anyway.
+                error.WriteFailed => {},
+            };
+        }
         _ = c.tcsetattr(fd, .FLUSH, &settings);
         restore_fd.store(-1, .release);
     }
     if (c.tcsetattr(fd, .FLUSH, &quiet) != 0) return error.ReadFailed;
+    // A terminal that cannot be written to is read without paste marks.
+    if (sys.writeAll(fd, bracketed_on)) |_| {
+        bracketed = true;
+        restore_bracketed.store(true, .release);
+    } else |_| {}
     // The name is escaped, as any text the command prints: the terminal is never sent a command.
     try prompt.writeAll("Value of the secret ");
     try io.printable.writeEscaped(prompt, name);
     try prompt.writeAll(" (what you type is not shown): ");
     try prompt.flush();
 
-    var got: usize = 0;
-    var too_long = false;
-    var more_lines = false;
+    var line: Line = .{ .buf = buf };
+    defer line.wipe();
     var chunk: [256]u8 = undefined;
     defer std.crypto.secureZero(u8, &chunk);
-    read: while (true) {
+    var hung_up = false;
+    while (line.open()) {
         const n = try readSome(fd, &chunk, .once);
-        if (n == 0) break;
-        for (chunk[0..n], 0..) |b, i| {
-            switch (b) {
-                // Enter, as the terminal sends it, and Ctrl-D: the line ends. A byte after it is
-                // another line.
-                '\r', '\n', 0x04 => {
-                    if (i + 1 < n) more_lines = true;
-                    break :read;
-                },
-                // Backspace takes back the last character, every byte of it.
-                0x7f, 0x08 => while (got > 0) {
-                    got -= 1;
-                    if (buf[got] & 0xc0 != 0x80) break;
-                },
-                // Ctrl-U takes back the whole line.
-                0x15 => got = 0,
-                0...0x03, 0x05...0x07, 0x09, 0x0b, 0x0c, 0x0e...0x14, 0x16...0x7e, 0x80...0xff => {
-                    if (got == buf.len) {
-                        too_long = true;
-                        continue;
-                    }
-                    buf[got] = b;
-                    got += 1;
-                },
-            }
+        if (n == 0) {
+            hung_up = true;
+            break;
         }
+        for (chunk[0..n]) |b| line.feed(b);
     }
-    // A paste of several lines sends the next ones at once: they are not taken for this value,
-    // and are thrown away with the rest when the terminal is put back.
-    if (!more_lines) more_lines = io.socket.pollReadable(fd, paste_wait_ms) catch |err| switch (err) {
-        error.PollFailed => false,
-        // `paste_wait_ms` is a time a wait has: never refused.
-        error.InvalidTimeout => false,
-    };
+    if (!hung_up) drain(fd, &line, &chunk);
     // The newline you typed was not shown either.
     try prompt.writeAll("\n");
     try prompt.flush();
-    if (more_lines) return error.MoreThanOneLine;
-    if (too_long) return error.TooLong;
-    return got;
+    switch (line.phase) {
+        .more => return error.MoreThanOneLine,
+        // A paste whose end never came holds a newline and more.
+        .newline_in_paste => return error.MoreThanOneLine,
+        .typing, .ended => {},
+    }
+    if (line.too_long) return error.TooLong;
+    return line.got;
+}
+
+/// Reads what comes after the line, with the echo still off, until the terminal has been quiet
+/// for `quiet_ms` outside a paste, or for as long as a drain lasts.
+fn drain(fd: sys.Fd, line: *Line, chunk: []u8) void {
+    const start = sys.tryAwakeNs() catch return;
+    var drained: usize = 0;
+    while (drained < drain_bytes_max) {
+        const now = sys.tryAwakeNs() catch return;
+        const spent_ms = (now -| start) / std.time.ns_per_ms;
+        if (spent_ms >= drain_ms_max) return;
+        const left_ms: u64 = drain_ms_max - spent_ms;
+        const in_paste = line.in_paste or switch (line.phase) {
+            .newline_in_paste => true,
+            .typing, .ended, .more => false,
+        };
+        const wait_ms: u64 = if (in_paste) left_ms else @min(quiet_ms, left_ms);
+        const readable = io.socket.pollReadable(fd, @intCast(wait_ms)) catch return;
+        if (!readable) return;
+        const n = readSome(fd, chunk, .once) catch return;
+        if (n == 0) return;
+        for (chunk[0..n]) |b| line.feed(b);
+        drained += n;
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -201,6 +345,40 @@ fn pipeWith(bytes: []const u8) ![2]sys.Fd {
     try sys.writeAll(fds[1], bytes);
     sys.close(fds[1]);
     return fds;
+}
+
+fn lineOf(buf: *Buffer, bytes: []const u8) Line {
+    var line: Line = .{ .buf = buf };
+    for (bytes) |b| line.feed(b);
+    return line;
+}
+
+test "a line typed or pasted: paste marks are taken out, and one line only is a value" {
+    var buf: Buffer = undefined;
+    defer std.crypto.secureZero(u8, &buf);
+    for ([_]struct { bytes: []const u8, value: ?[]const u8 }{
+        .{ .bytes = "key\r", .value = "key" },
+        .{ .bytes = "\x1b[200~key\x1b[201~\r", .value = "key" },
+        .{ .bytes = "\x1b[200~key\n\x1b[201~", .value = "key" },
+        .{ .bytes = "\x1b[200~key\r\n\x1b[201~", .value = "key" },
+        // An escape that starts no mark is typed, and so is a mark cut short.
+        .{ .bytes = "a\x1bb\r", .value = "a\x1bb" },
+        .{ .bytes = "\x1b[20x\r", .value = "\x1b[20x" },
+        .{ .bytes = "\x1b\x1b[200~k\x1b[201~\r", .value = "\x1bk" },
+        // More than one line, however it comes.
+        .{ .bytes = "one\rtwo", .value = null },
+        .{ .bytes = "\x1b[200~one\ntwo\x1b[201~", .value = null },
+        .{ .bytes = "\x1b[200~one\n\ntwo\x1b[201~", .value = null },
+        .{ .bytes = "\x1b[200~key\x1b[201~\r\x1b[200~x\x1b[201~", .value = null },
+    }) |case| {
+        const line = lineOf(&buf, case.bytes);
+        if (case.value) |v| {
+            try testing.expect(line.phase == .ended);
+            try testing.expectEqualStrings(v, buf[0..line.got]);
+        } else try testing.expect(line.phase == .more);
+    }
+    // A newline in a paste whose end has not come yet keeps the line open.
+    try testing.expect(lineOf(&buf, "\x1b[200~one\n").open());
 }
 
 test "a value read to its end, without the one newline that ends it" {

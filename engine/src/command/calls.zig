@@ -326,7 +326,7 @@ fn derived(s: *Session, comptime action: Action, p: *const Parsed) RunError!?Fai
 }
 
 /// An input the engine would refuse whatever its state, found here before anything is sent: a
-/// wrong argument, with the name the engine gives it.
+/// refusal by the name the engine gives it, exit 1, as when the engine refuses it.
 fn notTaken(comptime action: Action, code: api.ErrorCode) ?Failure {
     return .{ .usage = .{ .scope = .{ .group = table.groupOf(action), .action = action }, .problem = .{ .invalid = code } } };
 }
@@ -406,7 +406,7 @@ fn listPages(s: *Session, comptime action: Action, first: api.ReadCall) RunError
 }
 
 /// A mutating call: what the engine accepted, or its refusal. An input its validation refuses
-/// whatever its state is a wrong argument, said before anything is sent.
+/// whatever its state is refused by its name before anything is sent.
 fn mutate(s: *Session, comptime action: Action, c: *const api.MutationCall) RunError!?Failure {
     const cl = try s.calls();
     if (cl.refusedBeforeSending(c)) |code| return notTaken(action, code);
@@ -491,6 +491,9 @@ fn secretsAdd(s: *Session, p: *const Parsed) RunError!?Failure {
     if (value.len > into.bytes.len) return .secret_value_too_long;
     @memcpy(into.bytes[0..value.len], value);
     into.len = @intCast(value.len);
+    // The bytes read are wiped as soon as the call holds them, before the engine is waited on
+    // (`mvp-api-v2`): the call is the one copy left, and it is wiped when this returns.
+    std.crypto.secureZero(u8, &buf);
     if (cl.refusedBeforeSending(&c)) |code| return notTaken(.secrets_add, code);
     const reply = try cl.call(&c);
     switch (reply) {
@@ -586,7 +589,9 @@ fn receiptsExport(s: *Session, p: *const Parsed) RunError!?Failure {
         return .{ .usage = .{ .scope = .{ .group = .receipts, .action = .receipts_export }, .problem = problem } };
     } else null;
     switch (format) {
-        .bundle => if (dest == null) return .{ .usage = .{ .scope = .{ .group = .receipts, .action = .receipts_export }, .problem = .bundle_needs_dest_path } },
+        // The parser held the command line to the table's needs: kept here for a caller that
+        // did not.
+        .bundle => if (dest == null) return .{ .usage = .{ .scope = .{ .group = .receipts, .action = .receipts_export }, .problem = .{ .needs = &table.specOf(.receipts_export).needs[0] } } },
         .markdown, .jsonl => {},
     }
     const payload: api.ReceiptExport = .{

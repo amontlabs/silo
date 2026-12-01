@@ -283,6 +283,9 @@ fn violation(schema: Value, value: Value) ?[]const u8 {
         if (n != 1) return "not exactly one of oneOf";
     }
     if (s.get("not")) |n| if (violation(n, value) == null) return "what not forbids";
+    if (s.get("if")) |cond| if (violation(cond, value) == null) {
+        if (s.get("then")) |then| if (violation(then, value)) |v| return v;
+    };
     return null;
 }
 
@@ -443,6 +446,33 @@ fn badArgument(live: *const Live, group: []const u8, name: []const u8, args: []c
     try expectHolds(ran.err, "\"error\":\"usage\",\"exit\":2");
 }
 
+/// Runs `group name args...` with and without `--json`: both are refused with `code`, exit 1,
+/// said before the engine is asked: `word` is a text the engine's validation refuses whatever its
+/// state; with `--json` the error is `code`.
+fn refusedUnsent(live: *const Live, group: []const u8, name: []const u8, args: []const []const u8, word: []const u8, code: api.ErrorCode) !void {
+    var full: std.ArrayList([]const u8) = .empty;
+    defer full.deinit(gpa);
+    try full.appendSlice(gpa, &.{ group, name });
+    try full.appendSlice(gpa, args);
+    {
+        const ran = try runIn(live.data, full.items, .{});
+        defer ran.deinit();
+        try ran.expectCode(1);
+        try testing.expectEqualStrings("", ran.out);
+        var buf: [128]u8 = undefined;
+        try expectHolds(ran.err, try std.fmt.bufPrint(&buf, "does not take `{s}`", .{word}));
+        try expectHolds(ran.err, @tagName(code));
+    }
+    try full.append(gpa, "--json");
+    const ran = try runIn(live.data, full.items, .{});
+    defer ran.deinit();
+    try ran.expectCode(1);
+    try testing.expectEqualStrings("", ran.out);
+    try live.manifest.expectErrorHolds(ran.err);
+    var buf: [128]u8 = undefined;
+    try expectHolds(ran.err, try std.fmt.bufPrint(&buf, "\"error\":\"{s}\",\"exit\":1", .{@tagName(code)}));
+}
+
 fn int(o: ObjectMap, name: []const u8) i64 {
     return o.get(name).?.integer;
 }
@@ -497,8 +527,8 @@ test "every action of the nine groups, as JSON lines and as text, with its exit 
     try testing.expectEqualStrings("main", str(listed[0], "name"));
     try testing.expectEqualStrings("stopped", str(listed[0], "state"));
     try expectHolds(try live.text("computers", "list", &.{}), "id  name  state    network_mode");
-    // A name the engine's validation refuses is a wrong argument, said before the engine is asked.
-    try badArgument(&live, "computers", "setup", &.{ "Main", "open" }, "Main");
+    // A name the engine's validation refuses is refused by name, said before the engine is asked.
+    try refusedUnsent(&live, "computers", "setup", &.{ "Main", "open" }, "Main", .invalid_input);
     try live.refused("computers", "pause", &.{m}, .invalid_state);
     for ([_][2][]const u8{ .{ "start", "running" }, .{ "pause", "paused" }, .{ "resume", "running" }, .{ "stop", "stopped" } }) |step| {
         const accepted = try live.one("computers", step[0], &.{m});
@@ -526,9 +556,9 @@ test "every action of the nine groups, as JSON lines and as text, with its exit 
     try testing.expectEqual(@as(usize, 0), (try live.one("network", "list_hosts", &.{m})).get("allowed").?.array.items.len);
     try testing.expectEqualStrings("closed", str(try live.one("computers", "get", &.{m}), "network_mode"));
     try live.refused("network", "list_hosts", &.{"99"}, .unknown_computer);
-    // A host the engine's validation refuses whatever its state: a wrong argument, never sent.
-    try badArgument(&live, "network", "revoke_host", &.{ m, "localhost" }, "localhost");
-    try badArgument(&live, "network", "allow_host", &.{ m, "192.168.1.10" }, "192.168.1.10");
+    // A host the engine's validation refuses whatever its state: refused by name, never sent.
+    try refusedUnsent(&live, "network", "revoke_host", &.{ m, "localhost" }, "localhost", .invalid_host);
+    try refusedUnsent(&live, "network", "allow_host", &.{ m, "192.168.1.10" }, "192.168.1.10", .invalid_host);
 
     // secrets, the value given on a descriptor
     const value = "tok_0123456789";
@@ -772,6 +802,35 @@ test "the program ends with 0, 1, 2 or 3, and says why on standard error" {
         try manifest.expectErrorHolds(ran.err);
         try expectHolds(ran.err, "\"error\":\"usage\",\"exit\":2");
     }
+    // A text the engine's validation refuses whatever its state: refused by name, 1, before any
+    // engine is asked. No engine runs here, and none is reached.
+    for ([_]struct { args: []const []const u8, says: []const u8 }{
+        .{ .args = &.{ "network", "allow_host", "1", "192.168.1.10", "--json" }, .says = "\"error\":\"invalid_host\",\"exit\":1" },
+        .{ .args = &.{ "network", "revoke-host", "1", "localhost", "--json" }, .says = "\"error\":\"invalid_host\",\"exit\":1" },
+        .{ .args = &.{ "computers", "setup", "Main", "open", "--json" }, .says = "\"error\":\"invalid_input\",\"exit\":1" },
+        .{ .args = &.{ "secrets", "attach", "1", "1", "lower", "--json" }, .says = "\"error\":\"invalid_input\",\"exit\":1" },
+        .{ .args = &.{ "checkpoints", "create", "1", "--label", "tab\there", "--json" }, .says = "\"error\":\"invalid_input\",\"exit\":1" },
+        .{ .args = &.{ "network", "allow_host", "1", "192.168.1.10" }, .says = "invalid_host" },
+    }) |case| {
+        var full: std.ArrayList([]const u8) = .empty;
+        defer full.deinit(gpa);
+        try full.appendSlice(gpa, &.{ "--data", tmp.path() });
+        try full.appendSlice(gpa, case.args);
+        const ran = try runProgram(full.items, null);
+        defer ran.deinit();
+        try ran.expectCode(1);
+        try testing.expectEqualStrings("", ran.out);
+        try expectHolds(ran.err, case.says);
+        try expectLacks(ran.err, "No engine answers");
+        if (std.mem.eql(u8, case.args[case.args.len - 1], "--json")) try manifest.expectErrorHolds(ran.err);
+    }
+    // A wrong command line is said before a refused text: 2.
+    {
+        const ran = try runProgram(&.{ "--data", tmp.path(), "network", "allow_host", "1", "192.168.1.10", "--bogus", "--json" }, null);
+        defer ran.deinit();
+        try ran.expectCode(2);
+        try expectHolds(ran.err, "\"error\":\"usage\",\"exit\":2");
+    }
 
     var mock: drivers.MockDriver = .{};
     const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
@@ -873,22 +932,27 @@ test "secrets add reads the value from standard input, prints it nowhere and lea
         try expectLacks(ran.err, "CMDVALUE");
         try expectLacks(ran.out, "CMDVALUE");
     }
-    // A name or a host the engine refuses is a wrong argument, said before the engine is reached:
-    // 2, even with no engine there.
+    // A name or a host the engine refuses is refused by name, said before the engine is reached
+    // and before the value is read: 1, even with no engine there.
     var no_engine = try support.TmpDir.make("cmd-secret-none");
     defer no_engine.remove();
-    for ([_][]const []const u8{
-        &.{ "secrets", "add", "bad name", "--host", "api.github.com", "--value-stdin" },
-        &.{ "secrets", "add", "github", "--host", "localhost", "--value-stdin" },
-    }) |extra| {
+    for ([_]struct { args: []const []const u8, code: api.ErrorCode }{
+        .{ .args = &.{ "secrets", "add", "bad name", "--host", "api.github.com", "--value-stdin", "--json" }, .code = .invalid_input },
+        .{ .args = &.{ "secrets", "add", "github", "--host", "localhost", "--value-stdin", "--json" }, .code = .invalid_host },
+        .{ .args = &.{ "secrets", "add", "github", "--host", "api.github.com", "--host", "10.0.0.1", "--value-stdin", "--json" }, .code = .invalid_host },
+    }) |case| {
         var full: std.ArrayList([]const u8) = .empty;
         defer full.deinit(gpa);
         try full.appendSlice(gpa, &.{ "--data", no_engine.path() });
-        try full.appendSlice(gpa, extra);
+        try full.appendSlice(gpa, case.args);
         const ran = try runProgram(full.items, value ++ "\n");
         defer ran.deinit();
-        try ran.expectCode(2);
+        try ran.expectCode(1);
+        var buf: [64]u8 = undefined;
+        try expectHolds(ran.err, try std.fmt.bufPrint(&buf, "\"error\":\"{s}\",\"exit\":1", .{@tagName(case.code)}));
         try expectLacks(ran.err, "CMDVALUE");
+        // A word given to `secrets add` is never repeated.
+        try expectLacks(ran.err, "bad name");
     }
     // With no engine, nothing is read: 3.
     {
@@ -933,6 +997,13 @@ test "with no engine, nobody is asked for a secret's value" {
     try ran.expectCode(3);
     try expectLacks(ran.err, "Value of the secret");
     try testing.expect(!echoIsOff(pty.terminal));
+    // A host the engine refuses: refused by name before the prompt, with no engine reached.
+    const bad = try runIn(none.path(), &.{ "secrets", "add", "typed", "--host", "192.168.1.10", "--json" }, .{ .stdin = pty.terminal });
+    defer bad.deinit();
+    try bad.expectCode(1);
+    try expectHolds(bad.err, "\"error\":\"invalid_host\",\"exit\":1");
+    try expectLacks(bad.err, "Value of the secret");
+    try testing.expect(!echoIsOff(pty.terminal));
 }
 
 test "a value typed at the prompt is not shown, and the terminal's echo comes back after" {
@@ -943,16 +1014,10 @@ test "a value typed at the prompt is not shown, and the terminal's echo comes ba
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
 
-    const flags: u32 = @bitCast(std.c.O{ .ACCMODE = .RDWR, .NOCTTY = true });
-    const master = posix_openpt(@bitCast(flags));
-    try testing.expect(master >= 0);
-    defer sys.close(master);
-    try testing.expectEqual(@as(c_int, 0), grantpt(master));
-    try testing.expectEqual(@as(c_int, 0), unlockpt(master));
-    const name = ptsname(master) orelse return error.TestUnexpectedResult;
-    const terminal = std.c.open(name, .{ .ACCMODE = .RDWR, .NOCTTY = true });
-    try testing.expect(terminal >= 0);
-    defer sys.close(terminal);
+    // A terminal whose window reads what it is sent, as a real one does.
+    const pty = try Pty.open();
+    defer pty.close();
+    const terminal = pty.terminal;
     try testing.expect(!echoIsOff(terminal));
 
     const Run = struct {
@@ -966,12 +1031,8 @@ test "a value typed at the prompt is not shown, and the terminal's echo comes ba
     var run: Run = .{ .data = tmp.path(), .stdin = terminal };
     const thread = try std.Thread.spawn(.{}, Run.go, .{&run});
     // The value is typed once the prompt has turned the echo off.
-    var waited: u32 = 0;
-    while (!echoIsOff(terminal)) : (waited += 5) {
-        if (waited > 10_000) return error.Timeout;
-        sys.sleepMs(5);
-    }
-    try sys.writeAll(master, "ghp_TYPED_VALUE\n");
+    try pty.waitEchoOff();
+    try sys.writeAll(pty.master, "ghp_TYPED_VALUE\n");
     thread.join();
     const ran = run.ran orelse return error.TestUnexpectedResult;
     defer ran.deinit();
@@ -979,14 +1040,7 @@ test "a value typed at the prompt is not shown, and the terminal's echo comes ba
     try expectHolds(ran.err, "Value of the secret typed (what you type is not shown): ");
     try expectHolds(ran.out, "Added secret 1, typed");
     // What the terminal showed holds nothing of the value, and its echo is back.
-    var shown: [256]u8 = undefined;
-    var shown_len: usize = 0;
-    while (try io.socket.pollReadable(master, 50)) {
-        const n = sys.readSome(master, shown[shown_len..]) catch break;
-        if (n == 0) break;
-        shown_len += n;
-    }
-    try expectLacks(shown[0..shown_len], "TYPED");
+    try expectLacks(pty.shown(), "TYPED");
     try testing.expect(!echoIsOff(terminal));
     stopped = true;
     try r.stop(gpa);
@@ -1320,6 +1374,30 @@ test "a command line made from each action's schema reads, and one without a req
     const group = try runArgs(&.{ "--schema", "network" }, .{});
     defer group.deinit();
     try testing.expectEqual(@as(usize, 4), std.mem.count(u8, group.out, "\n"));
+
+    // A bundle needs --dest-path: the schema says it as the parser holds to it.
+    const exported = try runArgs(&.{ "--schema", "receipts", "export" }, .{});
+    defer exported.deinit();
+    try exported.expectCode(0);
+    const schema = try std.json.parseFromSlice(Value, a, exported.out, .{});
+    for ([_]struct { input: []const u8, args: []const []const u8, holds: bool }{
+        .{ .input = "{\"receipt\":2,\"format\":\"bundle\"}", .args = &.{ "receipts", "export", "2", "--format", "bundle" }, .holds = false },
+        .{ .input = "{\"receipt\":2,\"format\":\"bundle\",\"dest_path\":\"/tmp/b\"}", .args = &.{ "receipts", "export", "2", "--format", "bundle", "--dest-path", "/tmp/b" }, .holds = true },
+        .{ .input = "{\"receipt\":2,\"format\":\"jsonl\"}", .args = &.{ "receipts", "export", "2", "--format", "jsonl" }, .holds = true },
+        .{ .input = "{\"receipt\":2}", .args = &.{ "receipts", "export", "2" }, .holds = true },
+    }) |case| {
+        const input = try std.json.parseFromSlice(Value, a, case.input, .{});
+        const v = violation(schema.value, input.value);
+        if ((v == null) != case.holds) {
+            std.debug.print("{s}: {s}\n", .{ case.input, v orelse "holds" });
+            return error.TestUnexpectedResult;
+        }
+        const reads = switch (command.parse.parse(case.args).what) {
+            .run => true,
+            .usage, .help, .version, .llms, .schema => false,
+        };
+        try testing.expectEqual(case.holds, reads);
+    }
 }
 
 /// A value of `T` with every field set: `alt` picks the other case of each optional and union.
@@ -1921,6 +1999,31 @@ const fionread: c_ulong = if (@import("builtin").os.tag == .linux) 0x541b else 0
 const Pty = struct {
     master: sys.Fd,
     terminal: sys.Fd,
+    /// What the terminal is sent, read as a terminal's window reads it: else a program that waits
+    /// for its output to be read, as one that puts the terminal back does, waits for ever.
+    output: *Output,
+
+    const Output = struct {
+        stop: std.atomic.Value(bool) = .init(false),
+        thread: ?std.Thread = null,
+        bytes: [16 * 1024]u8 = undefined,
+        len: usize = 0,
+
+        fn read(self: *Output, master: sys.Fd) void {
+            var buf: [1024]u8 = undefined;
+            while (!self.stop.load(.acquire)) {
+                const readable = io.socket.pollReadable(master, 20) catch return;
+                if (!readable) continue;
+                const n = std.c.read(master, &buf, buf.len);
+                if (n == 0) return;
+                if (n < 0) continue;
+                const got = buf[0..@intCast(n)];
+                const room = @min(got.len, self.bytes.len - self.len);
+                @memcpy(self.bytes[self.len..][0..room], got[0..room]);
+                self.len += room;
+            }
+        }
+    };
 
     fn open() !Pty {
         const flags: u32 = @bitCast(std.c.O{ .ACCMODE = .RDWR, .NOCTTY = true });
@@ -1931,10 +2034,27 @@ const Pty = struct {
         const name = ptsname(master) orelse return error.NoPty;
         const terminal = std.c.open(name, .{ .ACCMODE = .RDWR, .NOCTTY = true });
         if (terminal < 0) return error.NoPty;
-        return .{ .master = master, .terminal = terminal };
+        errdefer sys.close(terminal);
+        const output = try gpa.create(Output);
+        errdefer gpa.destroy(output);
+        output.* = .{};
+        output.thread = try std.Thread.spawn(.{}, Output.read, .{ output, master });
+        return .{ .master = master, .terminal = terminal, .output = output };
+    }
+
+    /// Everything the terminal was sent: its output stops being read.
+    fn shown(self: *const Pty) []const u8 {
+        if (self.output.thread) |t| {
+            self.output.stop.store(true, .release);
+            t.join();
+            self.output.thread = null;
+        }
+        return self.output.bytes[0..self.output.len];
     }
 
     fn close(self: *const Pty) void {
+        _ = self.shown();
+        gpa.destroy(self.output);
         sys.close(self.terminal);
         sys.close(self.master);
     }
@@ -2064,6 +2184,135 @@ test "the prompt turns the echo off before it asks, takes 4096 bytes, edits, and
         } else try testing.expect(t.failed);
         try testing.expectEqual(@as(usize, 0), try pty.leftForNextReader());
         try testing.expect(!echoIsOff(pty.terminal));
+    }
+}
+
+/// Reads a value at the prompt on `pty` while `chunks` are written to it, each `gap_ms` after the
+/// one before, once the echo is off. Returns the value, or the error that refused it; a read that
+/// never ends hangs the terminal up and fails.
+fn readWhileTyped(pty: *const Pty, buf: *command.secret_input.Buffer, chunks: []const []const u8, gap_ms: u32) !command.secret_input.Error![]const u8 {
+    const Typed = struct {
+        pty: *const Pty,
+        buf: *command.secret_input.Buffer,
+        got: (command.secret_input.Error || error{WriteFailed})![]u8 = error.ReadFailed,
+        done: std.atomic.Value(bool) = .init(false),
+        fn read(self: *@This()) void {
+            var prompt_buf: [256]u8 = undefined;
+            var prompt: std.Io.Writer = .fixed(&prompt_buf);
+            self.got = command.secret_input.read(self.buf, .{ .prompt = self.pty.terminal }, &prompt, "typed");
+            self.done.store(true, .release);
+        }
+        /// Writes every chunk, waiting while the terminal holds as much as it takes; gives up
+        /// when nothing reads it for 5 s, as when a paste is left to the next reader.
+        fn typeIn(p: *const Pty, parts: []const []const u8, gap: u32, stuck: *bool) void {
+            p.waitEchoOff() catch return;
+            for (parts, 0..) |part, i| {
+                if (i > 0) sys.sleepMs(gap);
+                var at: usize = 0;
+                var waited: u32 = 0;
+                while (at < part.len) {
+                    const rc = std.c.write(p.master, part[at..].ptr, @min(part.len - at, 512));
+                    if (rc > 0) {
+                        at += @intCast(rc);
+                        waited = 0;
+                        continue;
+                    }
+                    if (waited >= 5_000) {
+                        stuck.* = true;
+                        return;
+                    }
+                    sys.sleepMs(1);
+                    waited += 1;
+                }
+            }
+        }
+    };
+    var t: Typed = .{ .pty = pty, .buf = buf };
+    var stuck = false;
+    const flags = std.c.fcntl(pty.master, std.c.F.GETFL);
+    _ = std.c.fcntl(pty.master, std.c.F.SETFL, flags | @as(c_int, @bitCast(std.c.O{ .NONBLOCK = true })));
+    defer _ = std.c.fcntl(pty.master, std.c.F.SETFL, flags);
+    const reader = try std.Thread.spawn(.{}, Typed.read, .{&t});
+    const typist = try std.Thread.spawn(.{}, Typed.typeIn, .{ pty, chunks, gap_ms, &stuck });
+    var waited: u32 = 0;
+    while (!t.done.load(.acquire) and waited < 10_000) : (waited += 10) sys.sleepMs(10);
+    const hung = !t.done.load(.acquire);
+    if (hung) _ = std.c.shutdown(pty.master, 2);
+    reader.join();
+    typist.join();
+    if (hung) std.debug.print("the read never ended\n", .{});
+    try testing.expect(!hung);
+    // Every byte typed was taken by the terminal: none waits to be written for the next reader.
+    if (stuck) std.debug.print("the terminal took no more of what was typed\n", .{});
+    try testing.expect(!stuck);
+    const value = t.got catch |err| switch (err) {
+        error.WriteFailed => return error.TestUnexpectedResult,
+        else => |e| {
+            const refused: command.secret_input.Error![]const u8 = e;
+            return refused;
+        },
+    };
+    return value;
+}
+
+test "a line pasted at the prompt between paste marks is the value" {
+    // One line, pasted between the marks a terminal in bracketed paste sends, then Enter.
+    {
+        const pty = try Pty.open();
+        defer pty.close();
+        var buf: command.secret_input.Buffer = undefined;
+        defer std.crypto.secureZero(u8, &buf);
+        const got = try readWhileTyped(&pty, &buf, &.{"\x1b[200~key\x1b[201~\n"}, 0);
+        try testing.expectEqualStrings("key", try got);
+        try testing.expectEqual(@as(usize, 0), try pty.leftForNextReader());
+        try testing.expect(!echoIsOff(pty.terminal));
+        // The terminal was asked to mark pastes, and to stop once the line was read; nothing
+        // pasted was shown.
+        try testing.expectEqualStrings("\x1b[?2004h\x1b[?2004l", pty.shown());
+    }
+    // One line, with the newline a copied line ends with inside the marks.
+    {
+        const pty = try Pty.open();
+        defer pty.close();
+        var buf: command.secret_input.Buffer = undefined;
+        defer std.crypto.secureZero(u8, &buf);
+        const got = try readWhileTyped(&pty, &buf, &.{ "\x1b[200~ke", "y\n\x1b[2", "01~" }, 30);
+        try testing.expectEqualStrings("key", try got);
+        try testing.expectEqual(@as(usize, 0), try pty.leftForNextReader());
+    }
+}
+
+test "a paste of 47 lines at the prompt is refused, and every byte of it read unseen" {
+    // 47 lines, 3008 bytes, pasted with no marks at all: refused, and every byte of it read with
+    // the echo off, none left for the shell.
+    {
+        const pty = try Pty.open();
+        defer pty.close();
+        var paste: [3008]u8 = undefined;
+        for (&paste, 0..) |*b, i| b.* = if (i % 64 == 63) '\n' else 'a' + @as(u8, @intCast(i % 26));
+        try testing.expectEqual(@as(usize, 47), std.mem.count(u8, &paste, "\n"));
+        var buf: command.secret_input.Buffer = undefined;
+        defer std.crypto.secureZero(u8, &buf);
+        const got = try readWhileTyped(&pty, &buf, &.{&paste}, 0);
+        try testing.expectError(error.MoreThanOneLine, got);
+        try testing.expectEqual(@as(usize, 0), try pty.leftForNextReader());
+        try testing.expectEqual(false, echoIsOff(pty.terminal));
+        try testing.expectEqualStrings("\x1b[?2004h\x1b[?2004l", pty.shown());
+    }
+}
+
+test "lines pasted between paste marks and arriving apart are refused, and none of them left" {
+    // Three lines between paste marks, arriving 200 ms apart: refused, and none of it left.
+    {
+        const pty = try Pty.open();
+        defer pty.close();
+        var buf: command.secret_input.Buffer = undefined;
+        defer std.crypto.secureZero(u8, &buf);
+        const got = try readWhileTyped(&pty, &buf, &.{ "\x1b[200~line one\n", "line two\n", "line three\x1b[201~" }, 200);
+        try testing.expectError(error.MoreThanOneLine, got);
+        try testing.expectEqual(@as(usize, 0), try pty.leftForNextReader());
+        try testing.expectEqual(false, echoIsOff(pty.terminal));
+        try testing.expectEqualStrings("\x1b[?2004h\x1b[?2004l", pty.shown());
     }
 }
 

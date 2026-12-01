@@ -31,10 +31,20 @@ An agent's part, 1 December 2026. Built on `mvp-api-v2`, in `engine/src/command/
   history the engine welcomed it with, and never registers a session. Only a call that changes
   the state opens one. A script that runs `silo computers list` in a loop takes none of the
   sessions the engine holds (64, or 4 with the tiny limits), so it never evicts the app's.
-- The exit codes are 0 when done, 1 when the engine refused the call with a named error or a
-  check failed (`record verify` found a damaged line), 2 on wrong arguments or a failure on the
-  way, and 3 when no engine answers. An engine rebuilt with a new history while the command ran
-  is a failure on the way: `history_changed`, exit 2.
+- The exit codes are 0 when done, 1 when the call was refused with a named error or a check
+  failed (`record verify` found a damaged line), 2 on wrong arguments or a failure on the way, and
+  3 when no engine answers. An engine rebuilt with a new history while the command ran is a
+  failure on the way: `history_changed`, exit 2.
+- An input the engine's validation refuses whatever its state is refused with the engine's own
+  name and exit 1, as `mvp-api-v2` lists it, even though `silo` finds it before it connects and
+  before it asks for a secret's value: `silo network allow_host 1 192.168.1.10 --json` prints
+  `"error":"invalid_host","exit":1`, and a computer's name, a secret's name, an environment
+  variable or a label the engine refuses gives `invalid_input`. Exit 2 is kept for a wrong
+  command line, which is said first when a command line is wrong as well.
+- A value is typed at the prompt as one line. The prompt asks the terminal to mark a paste, and
+  after the line ends it reads what still comes, with the echo off, until the terminal is quiet
+  for 100 ms (2 s at most): a paste of several lines is refused, and none of its lines is shown
+  or left for the shell.
 - Each line `--json` prints carries `"v":2`, the protocol's version, as the C interface's answers
   do. `silo record query --json` prints the record's lines as the record stores them, each with
   its own `"v":1`, and the schema `--llms` gives a record line says `"v":1` too.
@@ -54,12 +64,14 @@ builds it.
 
 ## Protocol model
 
-Checked 1 December 2026, on Apple Silicon macOS. No TLA+ trial was run for this feature. A read
-client sends the same frames a client sent before: the engine, its frames and its table of
-sessions are as they were. What changed is that a read client never sends `register`. That takes
-an action out of the model the trial `client-history-pinning` checked (see `mac-app`), and adds
-none. That trial already holds a read to the history it was opened on through crashes, dropped
-connections, evictions and rebuilds.
+An agent's part, 1 December 2026. No trial: none of the four triggers of `guides/engineering.md`
+applies, because the command adds no message, no state of the engine and no transition of a
+client. A read client sends the same frames a client sent before, and the engine, its frames and
+its table of sessions are as they were; what changed is that a read client never sends
+`register`, which takes an action out of the model the trial `client-history-pinning` checked
+(see `mac-app`) and adds none. That trial already holds a read to the history it was opened on
+through crashes, dropped connections, evictions and rebuilds. No liveness property applies: a
+command runs once and ends. Checked on Apple Silicon macOS.
 
 The property this feature adds is that a read registers no session. It is checked in Zig. A
 planted fault, a read client that sends `register` when it connects, failed both tests that hold

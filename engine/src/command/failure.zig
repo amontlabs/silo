@@ -24,11 +24,12 @@ pub const Failure = union(enum) {
     history_changed,
     socket_path_too_long,
     out_of_memory,
-    /// No `--data`, no `$SILO_DATA` and no `$HOME`.
+    /// No `--data`, no `$SILO_DATA`, no `$HOME`, and on Linux no `$XDG_DATA_HOME`.
     no_data_dir,
     /// The default data directory's path is longer than a path holds.
     data_dir_too_long,
-    /// The command line is wrong.
+    /// The command line is wrong; or it is right and gives a text the engine's validation
+    /// refuses whatever its state, which is refused by the engine's name before it is sent.
     usage: parse.Usage,
     secret_value_empty,
     secret_value_too_long,
@@ -44,6 +45,9 @@ pub const Failure = union(enum) {
     clock_failed,
     /// `record verify` found a damaged line.
     check_failed,
+    /// The process could not be kept from writing a core file, which would hold what it reads:
+    /// a secret's value. It does nothing then.
+    core_dumps_on,
 };
 
 /// The failure of each way the client fails, by the protocol's name when it has one.
@@ -64,10 +68,10 @@ pub fn fromClient(err: client_mod.Error) Failure {
 pub fn nameOf(f: Failure) []const u8 {
     return switch (f) {
         .refused => |code| @tagName(code),
-        .usage => "usage",
+        .usage => |*u| if (u.refusal()) |code| @tagName(code) else "usage",
         .engine_unreachable, .version_unsupported, .unauthenticated, .outcome_unknown, .protocol_violation, .history_changed => @tagName(f),
         .socket_path_too_long, .out_of_memory, .no_data_dir, .data_dir_too_long, .secret_value_empty => @tagName(f),
-        .secret_value_too_long, .secret_value_lines, .not_a_terminal, .read_failed, .output_failed, .clock_failed, .check_failed => @tagName(f),
+        .secret_value_too_long, .secret_value_lines, .not_a_terminal, .read_failed, .output_failed, .clock_failed, .check_failed, .core_dumps_on => @tagName(f),
     };
 }
 
@@ -88,11 +92,12 @@ pub fn exitOfCode(code: api.ErrorCode) Exit {
 pub fn exitOf(f: Failure) Exit {
     return switch (f) {
         .refused => |code| exitOfCode(code),
+        .usage => |*u| if (u.refusal()) |code| exitOfCode(code) else .failed,
         .engine_unreachable => .engine_unreachable,
         .check_failed => .refused,
         .version_unsupported, .unauthenticated, .outcome_unknown, .protocol_violation, .history_changed, .socket_path_too_long => .failed,
-        .out_of_memory, .no_data_dir, .data_dir_too_long, .usage, .secret_value_empty, .secret_value_too_long => .failed,
-        .secret_value_lines, .not_a_terminal, .read_failed, .output_failed, .clock_failed => .failed,
+        .out_of_memory, .no_data_dir, .data_dir_too_long, .secret_value_empty, .secret_value_too_long => .failed,
+        .secret_value_lines, .not_a_terminal, .read_failed, .output_failed, .clock_failed, .core_dumps_on => .failed,
     };
 }
 
@@ -146,7 +151,7 @@ pub fn about(f: Failure) []const u8 {
         .history_changed => "The engine was rebuilt with a new history while the command ran: nothing was read or carried out there. Run the command again.",
         .socket_path_too_long => "The data directory's path is too long for its socket.",
         .out_of_memory => "The command ran out of memory.",
-        .no_data_dir => "No data directory: give --data, or set SILO_DATA or HOME.",
+        .no_data_dir => "No data directory: give --data, or set SILO_DATA or HOME, or XDG_DATA_HOME on Linux.",
         .data_dir_too_long => "The default data directory's path is too long: give --data.",
         .usage => "The command line is wrong.",
         .secret_value_empty => "The secret's value is empty.",
@@ -157,6 +162,7 @@ pub fn about(f: Failure) []const u8 {
         .output_failed => "The command's output could not be written.",
         .clock_failed => "The clock could not be read.",
         .check_failed => "A line of the record is damaged: it does not hold together with the line before it. first_bad_seq is its number.",
+        .core_dumps_on => "Core files could not be turned off, and a core file would hold what the command reads: nothing was done.",
     };
 }
 
@@ -181,6 +187,14 @@ test "every refusal of the engine exits with 1, but those that never reached it 
     try testing.expectEqual(Exit.refused, exitOf(.check_failed));
     try testing.expectEqualStrings("unknown_computer", nameOf(.{ .refused = .unknown_computer }));
     try testing.expectEqualStrings("engine_unreachable", nameOf(fromClient(error.EngineUnreachable)));
+    // An input the engine refuses whatever its state, found before it is sent: 1, by the
+    // engine's name. A wrong command line: 2, `usage`.
+    const host: Failure = .{ .usage = .{ .scope = .{}, .problem = .{ .invalid = .invalid_host } } };
+    try testing.expectEqual(Exit.refused, exitOf(host));
+    try testing.expectEqualStrings("invalid_host", nameOf(host));
+    const wrong: Failure = .{ .usage = .{ .scope = .{}, .problem = .no_group } };
+    try testing.expectEqual(Exit.failed, exitOf(wrong));
+    try testing.expectEqualStrings("usage", nameOf(wrong));
     // An engine rebuilt while the command ran: a failure on the way, named by the client.
     try testing.expectEqual(Exit.failed, exitOf(fromClient(error.HistoryChanged)));
     try testing.expectEqualStrings("history_changed", nameOf(fromClient(error.HistoryChanged)));
