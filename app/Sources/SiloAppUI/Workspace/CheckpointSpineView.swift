@@ -1018,14 +1018,20 @@ private struct CreateCheckpointPopover: View {
     let dismiss: () -> Void
 
     @State private var name = ""
-    @State private var sending = WorkspaceSending()
+    @State private var sending = ActionSend<String?>.idle
     @State private var refusal: String?
 
+    /// Busy while any checkpoint of this computer is being taken, from this popover or one that
+    /// has closed since.
+    private var busy: Bool {
+        sending.isBusy(pending: store.pendingActions) || WorkspaceActions.isPending(store, .createCheckpoint, computer: computer.id)
+    }
+
     var body: some View {
-        let pending = sending.isBusy(store) || WorkspaceActions.isPending(store, .createCheckpoint, computer: computer.id)
         WorkspacePopover(width: 260) {
             WorkspacePopoverHeader("New checkpoint of \(computer.name)")
             SiloTextField(placeholder: "Name (optional)", text: $name, compact: true, focusOnAppear: true, onSubmit: create)
+                .disabled(sending.isBusy(pending: store.pendingActions))
                 .padding(.horizontal, 6)
             if let refusal {
                 WorkspaceNotice(symbol: "exclamationmark.triangle", text: refusal, tone: .alert)
@@ -1034,24 +1040,26 @@ private struct CreateCheckpointPopover: View {
                 Spacer()
                 ActionButton(title: "Cancel", role: .ghost, size: .compact) { dismiss() }
                     .keyboardShortcut(.cancelAction)
-                ActionButton(title: "Save checkpoint", role: .primary, size: .compact, isBusy: pending, action: create)
+                ActionButton(title: "Save checkpoint", role: .primary, size: .compact, isBusy: busy, action: create)
             }
             .padding(6)
         }
-        .onWorkspaceSendEnd($sending, store: store) { result in
-            if result.succeeded {
+        .onActionEnd($sending, store: store) { end, _ in
+            if end == .succeeded {
                 name = ""
                 dismiss()
             } else {
-                refusal = result.refusal
+                refusal = end.text
             }
         }
     }
 
     private func create() {
-        guard !sending.isBusy(store) else { return }
+        guard !busy else { return }
         refusal = nil
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        WorkspaceSending.run(.createCheckpoint(computer: computer.id, name: trimmed.isEmpty ? nil : trimmed), store: store, state: $sending)
+        let checkpointName = trimmed.isEmpty ? nil : trimmed
+        ActionSend.run(
+            .createCheckpoint(computer: computer.id, name: checkpointName), asked: checkpointName, store: store, state: $sending)
     }
 }

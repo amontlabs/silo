@@ -14,6 +14,7 @@ import SwiftUI
 /// computers it is attached to, a way to attach, detach and delete it, and a form to add one.
 struct SecretsPanel: View {
     let store: SiloStore
+    /// Closes this panel, and no other that opened since.
     let onClose: @MainActor () -> Void
 
     @State private var secretHandle = SecretInputHandle()
@@ -21,11 +22,10 @@ struct SecretsPanel: View {
     @State private var newName = ""
     @State private var hostDraft = ""
     @State private var hosts: [String] = []
-    @State private var sendingAdd = false
-    @State private var addActionId: UInt64?
-    /// The secret sent, until the engine's state holds it: its name, the secrets there were
-    /// then and the history it was sent in.
-    @State private var awaiting: Awaiting?
+    /// The add the form sent, until it ends or the form is cancelled.
+    @State private var add = ActionSend<Awaiting>.idle
+    /// The call on its way, cancelled when the form is cancelled or the panel goes.
+    @State private var addTask: Task<Void, Never>?
     /// The secret whose delete waits for a confirmation. One at a time.
     @State private var confirmingDelete: UInt64?
     @State private var listHeight: CGFloat = 0
@@ -34,6 +34,7 @@ struct SecretsPanel: View {
     @Environment(\.palette) private var palette
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
+    /// The secret sent: its name, the secrets there were then and the history it was sent in.
     private struct Awaiting: Equatable {
         let name: String
         let existing: Set<UInt64>
@@ -46,8 +47,19 @@ struct SecretsPanel: View {
         newName.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// The form's own add waits: what it sent stays as it was.
+    private var sendingOwn: Bool {
+        add.isBusy(pending: store.pendingActions)
+    }
+
+    /// Busy too while an add of the same name waits, sent from a form that was cancelled or a
+    /// panel that has closed since.
     private var addBusy: Bool {
-        sendingAdd || store.isPendingAction(addActionId)
+        add.isBusy(pending: store.pendingActions, next: Self.summary(name: trimmedName))
+    }
+
+    private static func summary(name: String) -> ActionSummary {
+        ActionSummary(kind: .addSecret, computer: nil, subject: name)
     }
 
     private var canAdd: Bool {
@@ -93,6 +105,7 @@ struct SecretsPanel: View {
             AppKitTracerBridge.shared.notePanelMounted(.secrets, mounted: true)
         }
         .onDisappear {
+            stopFollowingAdd()
             secretHandle.onSubmit = nil
             secretHandle.clear()
             ShellState.releaseOrphanedResponder()
@@ -107,12 +120,13 @@ struct SecretsPanel: View {
                 confirmingDelete = nil
             }
         }
-        .onChange(of: store.projection?.history) { _, history in
-            if let awaiting, awaiting.history != history {
-                self.awaiting = nil
-                addActionId = nil
-            }
+        .onChange(of: store.projection?.history) { _, _ in
             confirmingDelete = nil
+        }
+        // A refusal is the store's notice, and leaves the form open with the name and hosts
+        // typed; the value left its field when it was sent.
+        .onActionEnd($add, store: store, reached: isShown) { end, _ in
+            if end == .succeeded { cancelAdd() }
         }
         .siloAnimation(Motion.select, value: adding)
     }
@@ -182,7 +196,7 @@ struct SecretsPanel: View {
                         accessibilityIdentifier: SiloAccessibilityID.panelSecretsValueField)
                 }
             }
-            .disabled(addBusy)
+            .disabled(sendingOwn)
             field("Allowed hosts") {
                 VStack(alignment: .leading, spacing: 6) {
                     SiloTextField(
@@ -200,11 +214,11 @@ struct SecretsPanel: View {
                     }
                 }
             }
-            .disabled(addBusy)
+            .disabled(sendingOwn)
             HStack(spacing: 8) {
                 // An add whose outcome is unknown says so first: the add was sent, so asking to
                 // try again once connected would be wrong beside its spinning button.
-                if addBusy, store.pendingActions.first(where: { $0.id == addActionId })?.isUnknown ?? false {
+                if addBusy, store.pendingActions.first(where: { $0.id == add.id })?.isUnknown ?? false {
                     Text("Outcome unknown until the engine's state shows it.")
                         .font(.silo(.small))
                         .foregroundStyle(palette.ink2)
@@ -271,15 +285,14 @@ struct SecretsPanel: View {
     }
 
     /// Empties the form. A secret already sent stays pending in the store; the form no longer
-    /// follows it.
+    /// follows it, and a new form with the same name is busy until it ends.
     private func cancelAdd() {
+        stopFollowingAdd()
         secretHandle.clear()
         adding = false
         newName = ""
         hostDraft = ""
         hosts = []
-        awaiting = nil
-        addActionId = nil
         panelFocused = true
         AppTracer.shared.record(category: .panel, name: "panel.secrets.cancelAdd")
     }
@@ -287,6 +300,12 @@ struct SecretsPanel: View {
     private func close() {
         secretHandle.clear()
         onClose()
+    }
+
+    private func stopFollowingAdd() {
+        addTask?.cancel()
+        addTask = nil
+        add = .idle
     }
 
     /// Hosts are typed one after the other, split by commas, spaces or new lines.
@@ -311,25 +330,26 @@ struct SecretsPanel: View {
         guard store.connectionState.isLive, !addBusy, !name.isEmpty, !hosts.isEmpty, !secretHandle.isEmpty else {
             return
         }
-        guard let secretBytes = secretHandle.takeSecretBytesAndClear() else { return }
-        awaiting = Awaiting(
+        let awaiting = Awaiting(
             name: name, existing: Set(store.projection?.secrets.map(\.id) ?? []),
             history: store.projection?.history)
-        sendingAdd = true
         let allowedHosts = hosts
-        Task {
-            addActionId = await store.perform(.addSecret(name: name, allowedHosts: allowedHosts, value: secretBytes))
-            sendingAdd = false
-            finishAddIfShown()
+        let task = ActionSend.run(awaiting, store: store, state: $add, next: Self.summary(name: name), reached: isShown) {
+            secretHandle.takeSecretBytesAndClear().map { .addSecret(name: name, allowedHosts: allowedHosts, value: $0) }
         }
+        if let task { addTask = task }
+    }
+
+    /// Whether the engine's state holds the secret `awaiting` sent: one with that name, not
+    /// there when it was sent, in the same history.
+    private func isShown(_ awaiting: Awaiting) -> Bool {
+        guard let p = store.projection, p.history == awaiting.history else { return false }
+        return p.secrets.contains { $0.name == awaiting.name && !awaiting.existing.contains($0.id) }
     }
 
     /// Closes the form once the engine's state holds the secret that was sent.
     private func finishAddIfShown() {
-        guard let awaiting, !sendingAdd,
-              store.projection?.secrets.contains(where: { $0.name == awaiting.name && !awaiting.existing.contains($0.id) })
-                ?? false
-        else { return }
+        guard let awaiting = add.asked, isShown(awaiting) else { return }
         cancelAdd()
     }
 }

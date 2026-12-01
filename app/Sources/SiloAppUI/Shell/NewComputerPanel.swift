@@ -15,19 +15,18 @@ private struct NetworkChoice: Hashable, Identifiable {
 /// Nothing is shown before the engine has it (`app-shows-only-real-states`): the panel waits
 /// for as long as its action is pending, its outcome unknown included, then closes and opens
 /// the computer once the engine's state holds it. A refusal is the engine's notice; the form
-/// is then free again.
+/// is then free again. The panel follows its setup only while it is on screen: closed, it
+/// leaves the setup to the store, and a setup that ends after it closed opens nothing.
 struct NewComputerPanel: View {
     let store: SiloStore
+    /// Closes this panel, and no other that opened since.
     let onClose: @MainActor () -> Void
 
     @State private var name = ""
     @State private var choice = NetworkChoice(mode: .limited)
-    /// True while the call is on its way and the store has not handed back its action's id.
-    @State private var sending = false
-    @State private var actionId: UInt64?
-    /// What was asked for and the computers there were then: the new computer is the one with
-    /// that name that was not among them.
-    @State private var asked: Asked?
+    @State private var setup = ActionSend<Asked>.idle
+    /// The call on its way, cancelled when the panel goes.
+    @State private var setupTask: Task<Void, Never>?
 
     @Environment(\.palette) private var palette
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -38,6 +37,8 @@ struct NewComputerPanel: View {
         SiloGlass.isEnabled(reduceTransparency: reduceTransparency, highContrast: palette.highContrast) ? palette.ink2 : nil
     }
 
+    /// What was asked for and the computers there were then: the new computer is the one with
+    /// that name that was not among them, in the history it was asked in.
     private struct Asked: Equatable {
         let name: String
         let existing: Set<UInt64>
@@ -50,8 +51,18 @@ struct NewComputerPanel: View {
         name.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// This panel's own setup waits: what it asked stays as it was sent.
+    private var sendingOwn: Bool {
+        setup.isBusy(pending: store.pendingActions)
+    }
+
+    /// Busy too while a setup of the same name waits, sent from a panel that has closed since.
     private var busy: Bool {
-        sending || store.isPendingAction(actionId)
+        setup.isBusy(pending: store.pendingActions, next: Self.summary(name: trimmedName))
+    }
+
+    private static func summary(name: String) -> ActionSummary {
+        ActionSummary(kind: .setup, computer: nil, subject: name)
     }
 
     var body: some View {
@@ -76,18 +87,17 @@ struct NewComputerPanel: View {
         .onExitCommand { escape() }
         .onAppear { AppKitTracerBridge.shared.notePanelMounted(.newComputer, mounted: true) }
         .onDisappear {
+            setupTask?.cancel()
+            setupTask = nil
             ShellState.releaseOrphanedResponder()
             AppKitTracerBridge.shared.notePanelMounted(.newComputer, mounted: false)
         }
         .onChange(of: store.projection?.computers.map(\.id)) { _, _ in
-            openIfSetUp()
+            if let asked = setup.asked { openIfSetUp(asked) }
         }
-        .onChange(of: store.projection?.history) { _, history in
-            // Another history holds nothing of what was asked in this one.
-            if let asked, asked.history != history {
-                self.asked = nil
-                actionId = nil
-            }
+        // A refusal is the store's notice, and leaves the form free with what was typed.
+        .onActionEnd($setup, store: store, reached: { made($0) != nil }) { end, asked in
+            if end == .succeeded, let asked { openIfSetUp(asked) }
         }
     }
 
@@ -98,12 +108,12 @@ struct NewComputerPanel: View {
                 SiloTextField(
                     placeholder: "api-worker", text: $name, monospaced: true, focusOnAppear: true,
                     accessibilityIdentifier: SiloAccessibilityID.panelNewComputerNameField, onSubmit: create)
-                .disabled(busy)
+                .disabled(sendingOwn)
             }
             VStack(alignment: .leading, spacing: 6) {
                 SectionHeader("Network", color: headerInk)
                 SlidingControl(options: NetworkChoice.all, selection: $choice, title: { $0.mode.title })
-                    .disabled(busy)
+                    .disabled(sendingOwn)
                 HStack(spacing: 6) {
                     Image(systemName: choice.mode.symbol)
                         .font(.system(size: 10, weight: .medium))
@@ -147,7 +157,7 @@ struct NewComputerPanel: View {
 
     /// What the pending setup is waiting for.
     private var statusText: String {
-        let unknown = store.pendingActions.first { $0.id == actionId }?.isUnknown ?? false
+        let unknown = store.pendingActions.first { $0.id == setup.id }?.isUnknown ?? false
         return unknown ? "Outcome unknown until the engine's state shows it." : "Setting up…"
     }
 
@@ -158,26 +168,29 @@ struct NewComputerPanel: View {
 
     private func create() {
         let name = trimmedName
-        guard !name.isEmpty, !busy, store.connectionState.isLive else { return }
-        asked = Asked(
+        guard !name.isEmpty, store.connectionState.isLive else { return }
+        let asked = Asked(
             name: name, existing: Set(store.projection?.computers.map(\.id) ?? []),
             history: store.projection?.history)
-        sending = true
-        let mode = choice.mode
-        Task {
-            actionId = await store.perform(.setUpComputer(name: name, networkMode: mode))
-            sending = false
-            openIfSetUp()
-        }
+        let task = ActionSend.run(
+            .setUpComputer(name: name, networkMode: choice.mode), asked: asked, store: store, state: $setup,
+            reached: { made($0) != nil })
+        if let task { setupTask = task }
+    }
+
+    /// The computer the setup `asked` made, once the engine's state holds it: one with that
+    /// name, not there when it was asked, in the same history.
+    private func made(_ asked: Asked) -> ComputerRow? {
+        guard let p = store.projection, p.history == asked.history else { return nil }
+        return p.computers.first { !asked.existing.contains($0.id) && $0.name == asked.name }
     }
 
     /// Closes the panel and opens the computer once the engine's state holds it.
-    private func openIfSetUp() {
-        guard let asked, let p = store.projection,
-              let made = p.computers.first(where: { !asked.existing.contains($0.id) && $0.name == asked.name })
-        else { return }
-        self.asked = nil
-        actionId = nil
+    private func openIfSetUp(_ asked: Asked) {
+        guard let made = made(asked) else { return }
+        setupTask?.cancel()
+        setupTask = nil
+        setup = .idle
         onClose()
         store.openComputer(made.id)
     }

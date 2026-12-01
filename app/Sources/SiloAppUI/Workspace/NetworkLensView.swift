@@ -206,12 +206,12 @@ private struct ModeSection: View {
     let store: SiloStore
     let computer: ComputerRow
 
-    @State private var sending = WorkspaceSending()
+    @State private var sending = ActionSend<NetworkMode>.idle
     @Environment(\.palette) private var palette
     @Environment(\.workspaceOnGlass) private var onGlass
 
     var body: some View {
-        let busy = sending.isBusy(store) || WorkspaceActions.isPending(store, .setMode, computer: computer.id)
+        let busy = sending.isBusy(pending: store.pendingActions) || WorkspaceActions.isPending(store, .setMode, computer: computer.id)
         VStack(alignment: .leading, spacing: 8) {
             SectionHeader("Network mode", color: onGlass ? palette.ink2 : nil)
             HStack(spacing: 10) {
@@ -222,7 +222,9 @@ private struct ModeSection: View {
                         get: { WorkspaceModeOption(mode: computer.networkMode) },
                         set: { option in
                             guard option.mode != computer.networkMode, !busy else { return }
-                            WorkspaceSending.run(.setNetworkMode(computer: computer.id, mode: option.mode), store: store, state: $sending)
+                            ActionSend.run(
+                                .setNetworkMode(computer: computer.id, mode: option.mode), asked: option.mode, store: store,
+                                state: $sending)
                         }),
                     title: { $0.mode.title }
                 )
@@ -244,8 +246,7 @@ private struct AllowedHostsSection: View {
     let computer: ComputerRow
 
     @State private var newHost = ""
-    @State private var sentHost = ""
-    @State private var sending = WorkspaceSending()
+    @State private var sending = ActionSend<String>.idle
     @State private var refusal: String?
     @Environment(\.palette) private var palette
     @Environment(\.workspaceOnGlass) private var onGlass
@@ -262,7 +263,11 @@ private struct AllowedHostsSection: View {
             HStack(spacing: 6) {
                 SiloTextField(placeholder: "Host, like api.github.com", text: $newHost, compact: true, monospaced: true, onSubmit: allow)
                     .frame(maxWidth: 320)
-                ActionButton(title: "Allow", role: .amber, size: .compact, isBusy: sending.isBusy(store), action: allow)
+                ActionButton(
+                    title: "Allow", role: .amber, size: .compact,
+                    isBusy: sending.isBusy(
+                        pending: store.pendingActions, next: UserAction.allowHost(computer: computer.id, host: trimmed).summary),
+                    action: allow)
                     .disabled(trimmed.isEmpty)
             }
             if let refusal {
@@ -282,30 +287,30 @@ private struct AllowedHostsSection: View {
                 }
             }
         }
-        // The field is cleared only once the host is allowed; on a refusal it keeps the text.
-        .onWorkspaceSendEnd($sending, store: store, reached: {
-            (store.hostsByComputer[computer.id]?.value?.allowed ?? []).contains(sentHost)
-                || (store.projection?.computer(computer.id)?.hosts ?? []).contains(sentHost)
-        }) { result in
-            if result.succeeded {
-                if newHost.trimmingCharacters(in: .whitespacesAndNewlines) == sentHost { newHost = "" }
+        // The field is cleared only once the host is allowed, and only if it still holds that
+        // host; on a refusal it keeps the text.
+        .onActionEnd($sending, store: store, reached: isAllowed) { end, host in
+            if end == .succeeded {
+                if trimmed == host { newHost = "" }
             } else {
-                refusal = result.refusal
+                refusal = end.text
             }
         }
     }
 
     private var trimmed: String { newHost.trimmingCharacters(in: .whitespacesAndNewlines) }
 
+    /// Whether the engine's state shows `host` allowed.
+    private func isAllowed(_ host: String) -> Bool {
+        (store.hostsByComputer[computer.id]?.value?.allowed ?? []).contains(host)
+            || (store.projection?.computer(computer.id)?.hosts ?? []).contains(host)
+    }
+
     private func allow() {
-        guard !trimmed.isEmpty, !sending.isBusy(store) else { return }
+        guard !trimmed.isEmpty else { return }
         refusal = nil
-        sentHost = trimmed
-        let host = trimmed
-        WorkspaceSending.run(.allowHost(computer: computer.id, host: host), store: store, state: $sending) {
-            (store.hostsByComputer[computer.id]?.value?.allowed ?? []).contains(host)
-                || (store.projection?.computer(computer.id)?.hosts ?? []).contains(host)
-        }
+        ActionSend.run(
+            .allowHost(computer: computer.id, host: trimmed), asked: trimmed, store: store, state: $sending, reached: isAllowed)
     }
 }
 
@@ -314,12 +319,15 @@ private struct RevokeButton: View {
     let computer: ComputerRow
     let host: String
 
-    @State private var sending = WorkspaceSending()
+    @State private var sending = ActionSend<String>.idle
 
     var body: some View {
-        let pending = WorkspaceActions.isPending(store, .revokeHost, computer: computer.id, subject: host)
-        ActionButton(title: "Revoke", role: .ghost, size: .compact, isBusy: sending.isBusy(store) || pending) {
-            WorkspaceSending.run(.revokeHost(computer: computer.id, host: host), store: store, state: $sending)
+        let action = UserAction.revokeHost(computer: computer.id, host: host)
+        ActionButton(
+            title: "Revoke", role: .ghost, size: .compact,
+            isBusy: sending.isBusy(pending: store.pendingActions, next: action.summary)
+        ) {
+            ActionSend.run(action, asked: host, store: store, state: $sending)
         }
     }
 }
@@ -329,12 +337,15 @@ private struct QuickAllowButton: View {
     let computer: ComputerRow
     let host: String
 
-    @State private var sending = WorkspaceSending()
+    @State private var sending = ActionSend<String>.idle
 
     var body: some View {
-        let pending = WorkspaceActions.isPending(store, .allowHost, computer: computer.id, subject: host)
-        ActionButton(title: "Allow", role: .amber, size: .compact, isBusy: sending.isBusy(store) || pending) {
-            WorkspaceSending.run(.allowHost(computer: computer.id, host: host), store: store, state: $sending)
+        let action = UserAction.allowHost(computer: computer.id, host: host)
+        ActionButton(
+            title: "Allow", role: .amber, size: .compact,
+            isBusy: sending.isBusy(pending: store.pendingActions, next: action.summary)
+        ) {
+            ActionSend.run(action, asked: host, store: store, state: $sending)
         }
     }
 }
@@ -495,9 +506,8 @@ private struct PortsSection: View {
     let computer: ComputerRow
 
     @State private var guestPort = ""
-    @State private var sentPort: UInt16?
     @State private var kind: PortKindOption = PortKindOption(kind: .forward)
-    @State private var sending = WorkspaceSending()
+    @State private var sending = ActionSend<UInt16>.idle
     @State private var refusal: String?
     @Environment(\.palette) private var palette
     @Environment(\.workspaceOnGlass) private var onGlass
@@ -512,7 +522,12 @@ private struct PortsSection: View {
                 SlidingControl(
                     options: [PortKindOption(kind: .forward), PortKindOption(kind: .oneshotCallback)],
                     selection: $kind, title: { $0.kind.workspaceTitle }, compact: true)
-                ActionButton(title: "Open port", role: .secondary, size: .compact, isBusy: sending.isBusy(store), action: open)
+                ActionButton(
+                    title: "Open port", role: .secondary, size: .compact,
+                    isBusy: sending.isBusy(
+                        pending: store.pendingActions,
+                        next: port.map { UserAction.openPort(computer: computer.id, guestPort: $0, kind: kind.kind).summary }),
+                    action: open)
                     .disabled(port == nil)
             }
             if let refusal {
@@ -531,16 +546,20 @@ private struct PortsSection: View {
                 }
             }
         }
-        // The field is cleared only once the port shows; on a refusal it keeps the number.
-        .onWorkspaceSendEnd($sending, store: store, reached: {
-            (store.projection?.ports ?? []).contains { $0.computer == computer.id && $0.guestPort == sentPort }
-        }) { result in
-            if result.succeeded {
-                if port == sentPort { guestPort = "" }
+        // The field is cleared only once the port shows, and only if it still holds that port;
+        // on a refusal it keeps the number.
+        .onActionEnd($sending, store: store, reached: isOpen) { end, sent in
+            if end == .succeeded {
+                if port == sent { guestPort = "" }
             } else {
-                refusal = result.refusal
+                refusal = end.text
             }
         }
+    }
+
+    /// Whether the engine's state shows `guestPort` open on this computer.
+    private func isOpen(_ guestPort: UInt16) -> Bool {
+        (store.projection?.ports ?? []).contains { $0.computer == computer.id && $0.guestPort == guestPort }
     }
 
     private var port: UInt16? {
@@ -549,12 +568,11 @@ private struct PortsSection: View {
     }
 
     private func open() {
-        guard let port, !sending.isBusy(store) else { return }
+        guard let port else { return }
         refusal = nil
-        sentPort = port
-        WorkspaceSending.run(.openPort(computer: computer.id, guestPort: port, kind: kind.kind), store: store, state: $sending) {
-            (store.projection?.ports ?? []).contains { $0.computer == computer.id && $0.guestPort == port }
-        }
+        ActionSend.run(
+            .openPort(computer: computer.id, guestPort: port, kind: kind.kind), asked: port, store: store, state: $sending,
+            reached: isOpen)
     }
 }
 
@@ -562,7 +580,7 @@ private struct PortRowView: View {
     let store: SiloStore
     let row: PortRow
 
-    @State private var sending = WorkspaceSending()
+    @State private var sending = ActionSend<UInt64>.idle
     @Environment(\.palette) private var palette
     @Environment(\.workspaceOnGlass) private var onGlass
 
@@ -582,8 +600,12 @@ private struct PortRowView: View {
             StatusBadge(text: row.kind.workspaceTitle, mono: false)
             StatusBadge(text: row.state.workspaceTitle, tone: row.state == .open ? .positive : .neutral, mono: false)
             Spacer(minLength: 8)
-            ActionButton(title: "Close", role: .ghost, size: .compact, isBusy: sending.isBusy(store) || row.state == .closing) {
-                WorkspaceSending.run(.closePort(port: row.id), store: store, state: $sending)
+            let action = UserAction.closePort(port: row.id)
+            ActionButton(
+                title: "Close", role: .ghost, size: .compact,
+                isBusy: sending.isBusy(pending: store.pendingActions) || row.state == .closing
+            ) {
+                ActionSend.run(action, asked: row.id, store: store, state: $sending)
             }
         }
         .padding(.horizontal, 10)

@@ -63,7 +63,7 @@ struct PeerTabStrip: View {
         }
         .coordinateSpace(name: Self.space)
         // The list hangs from a pill this form does not have.
-        .onAppear { shell.showsSwitcher = false }
+        .onAppear { shell.closeSwitcher() }
     }
 
     private func tab(_ computer: ComputerRow, active: UInt64?, draggable: Bool) -> some View {
@@ -72,7 +72,7 @@ struct PeerTabStrip: View {
 
         return Button {
             guard draggedId == nil else { return }
-            shell.showsSwitcher = false
+            shell.closeSwitcher()
             store.openComputer(id)
         } label: {
             PeerTabLabel(computer: computer, waiting: !store.pendingLinks(computer: id).isEmpty)
@@ -151,7 +151,7 @@ struct PeerTabStrip: View {
 
     private func othersPill(_ count: Int, waiting: Bool) -> some View {
         Button {
-            shell.showsSwitcher.toggle()
+            shell.toggleSwitcher()
         } label: {
             HStack(spacing: 6) {
                 Text("+\(count)")
@@ -170,7 +170,7 @@ struct PeerTabStrip: View {
 
     private func switcherPill(_ front: ComputerRow, active: UInt64?) -> some View {
         Button {
-            shell.showsSwitcher.toggle()
+            shell.toggleSwitcher()
         } label: {
             HStack(spacing: 6) {
                 PeerTabLabel(
@@ -267,7 +267,7 @@ struct PeerSwitcherLayer: View {
             ZStack(alignment: .topLeading) {
                 Color.clear
                     .contentShape(Rectangle())
-                    .onTapGesture { shell.showsSwitcher = false }
+                    .onTapGesture { shell.closeSwitcher() }
 
                 list(peers)
                     .frame(width: Self.width)
@@ -299,7 +299,7 @@ struct PeerSwitcherLayer: View {
             return .handled
         }
         .onKeyPress(.escape) {
-            shell.showsSwitcher = false
+            shell.closeSwitcher()
             AppKitTracerBridge.shared.noteEscape("panel.escape.switcher", fields: ["step": "close"])
             return .handled
         }
@@ -388,7 +388,7 @@ struct PeerSwitcherLayer: View {
     }
 
     private func open(_ id: UInt64) {
-        shell.showsSwitcher = false
+        shell.closeSwitcher()
         store.openComputer(id)
     }
 }

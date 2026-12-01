@@ -428,17 +428,17 @@ private func sigusr1Disposition() -> Int {
         let (bridge, tracer, _, window) = setUp(shell)
 
         // A tap that closes an open panel lands while the panel is still open.
-        shell.panel = .secrets
+        shell.open(.secrets)
         bridge.noteBackdropTap(panel: SiloAccessibilityID.panelSecrets)
         #expect(tracer.failures.isEmpty)
 
         // A tap on a backdrop that is going or gone lands with no panel open.
-        shell.panel = nil
+        shell.close()
         bridge.noteBackdropTap(panel: SiloAccessibilityID.panelSecrets)
         #expect(kinds(tracer) == [.staleOverlayHit])
 
         // A tap on an outgoing panel's backdrop after another panel opened is also caught.
-        shell.panel = .jumpTo
+        shell.open(.jumpTo)
         bridge.noteBackdropTap(panel: SiloAccessibilityID.panelSecrets)
         #expect(kinds(tracer) == [.staleOverlayHit, .staleOverlayHit])
         window.close()
@@ -456,13 +456,13 @@ private func sigusr1Disposition() -> Int {
         #expect(AppKitTracerBridge.hits(in: window, at: NSPoint(x: 200, y: 150)).content === window.contentView)
 
         // A panel is open: its backdrop belongs there.
-        shell.panel = .secrets
+        shell.open(.secrets)
         bridge.checkInvariantsNow(window: window, trigger: "settle")
         bridge.checkInvariantsNow(window: window, trigger: "mouseDown", clickedPoint: NSPoint(x: 200, y: 150))
         #expect(tracer.failures.isEmpty)
 
         // The panel is closed and the backdrop stayed.
-        shell.panel = nil
+        shell.close()
         bridge.checkInvariantsNow(window: window, trigger: "settle")
         #expect(kinds(tracer) == [.staleOverlayHit])
         bridge.checkInvariantsNow(window: window, trigger: "mouseDown", clickedPoint: NSPoint(x: 200, y: 150))
@@ -523,19 +523,19 @@ private func sigusr1Disposition() -> Int {
         bridge.checkInvariantsNow(window: window, trigger: "settle")
         #expect(kinds(tracer) == [.panelLifecycleMismatch])
 
-        shell.panel = .secrets
+        shell.open(.secrets)
         bridge.checkInvariantsNow(window: window, trigger: "settle")
         #expect(tracer.failures.count == 1)
 
         // The shell says Jump to while Secrets is still on screen.
-        shell.panel = .jumpTo
+        shell.open(.jumpTo)
         bridge.checkInvariantsNow(window: window, trigger: "settle")
         #expect(kinds(tracer) == [.panelLifecycleMismatch, .panelLifecycleMismatch])
 
         // The list of computers counts too.
-        shell.panel = nil
+        shell.close()
         bridge.notePanelMounted(.secrets, mounted: false)
-        shell.showsSwitcher = true
+        shell.openSwitcher()
         bridge.checkInvariantsNow(window: window, trigger: "settle")
         #expect(tracer.failures.count == 3)
         bridge.noteSwitcherMounted(true)
@@ -544,7 +544,7 @@ private func sigusr1Disposition() -> Int {
 
         // A window off screen shows no panel, whatever the shell says.
         bridge.windowIsShown = { _ in false }
-        shell.showsSwitcher = false
+        shell.closeSwitcher()
         bridge.checkInvariantsNow(window: window, trigger: "settle")
         #expect(tracer.failures.count == 3)
         bridge.uninstall()
@@ -601,7 +601,7 @@ private func sigusr1Disposition() -> Int {
         let tracer = fullTracer(lines)
         let bridge = AppKitTracerBridge()
         let shell = ShellState()
-        shell.panel = .secrets
+        shell.open(.secrets)
         bridge.bind(shell: shell, store: nil, tracer: tracer)
         let window = offScreenWindow()
         bridge.attach(window: window)
@@ -797,7 +797,7 @@ private func sigusr1Disposition() -> Int {
         let shell = ShellState()
         let (bridge, tracer, _, window) = setUp(shell)
         bridge.windowIsShown = { _ in true }
-        shell.panel = .jumpTo
+        shell.open(.jumpTo)
 
         // The new view appears before the old one has finished going.
         bridge.notePanelMounted(.jumpTo, mounted: true)
@@ -809,11 +809,11 @@ private func sigusr1Disposition() -> Int {
         #expect(tracer.failures.isEmpty)
 
         // The switcher's list is counted the same way.
-        shell.panel = nil
+        shell.close()
         bridge.notePanelMounted(.jumpTo, mounted: false)
         bridge.notePanelMounted(.jumpTo, mounted: false)
         #expect(bridge.mountedPanelCounts.isEmpty)
-        shell.showsSwitcher = true
+        shell.openSwitcher()
         bridge.noteSwitcherMounted(true)
         bridge.noteSwitcherMounted(true)
         bridge.noteSwitcherMounted(false)
@@ -844,7 +844,7 @@ private func sigusr1Disposition() -> Int {
         let inButton = NSPoint(x: 315, y: 280)
 
         // The panel has just closed: its backdrop is still fading out over the button.
-        bridge.noteShellChanged("panel.close", before: (panel: .secrets, showsSwitcher: false), shell: shell)
+        bridge.noteShellChanged("panel.close", before: .panel(.secrets), shell: shell)
         bridge.checkInvariantsNow(window: window, trigger: "mouseDown", clickedPoint: inButton)
         #expect(tracer.failures.isEmpty)
 
