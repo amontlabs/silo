@@ -163,7 +163,6 @@ struct NewComputerPanel: View {
             name: name, existing: Set(store.projection?.computers.map(\.id) ?? []),
             history: store.projection?.history)
         sending = true
-        ShellState.releaseDismissedPanelFocus()
         let mode = choice.mode
         Task {
             actionId = await store.perform(.setUpComputer(name: name, networkMode: mode))

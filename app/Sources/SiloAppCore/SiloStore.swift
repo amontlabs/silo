@@ -786,8 +786,8 @@ public final class SiloStore {
                 let lines = try client.recordQuery(query)
                 var log = held ?? RecordLog()
                 log.merge(lines)
-                // Compared byte-for-byte off the main actor; a merge that adds nothing keeps the
-                // same storage buffer, which compares in O(1).
+                // Compared byte-for-byte off the main actor; an empty answer keeps the same
+                // storage buffer, which compares in O(1).
                 return RecordRead(log: log, items: HistoryBuilder.recordItems(log.lines), changed: !log.sameBytes(as: held))
             },
             begin: {
