@@ -636,6 +636,9 @@ struct FilterPill: View {
     let title: String
     var count: Int?
     var isSelected: Bool
+    /// Shortens the title in the middle when the pill is offered less than its width, instead of
+    /// keeping its width whatever it is offered.
+    var truncates = false
     let action: @MainActor () -> Void
 
     @Environment(\.palette) private var palette
@@ -652,7 +655,7 @@ struct FilterPill: View {
                 }
             }
         }
-        .buttonStyle(FilterPillStyle(isSelected: isSelected))
+        .buttonStyle(FilterPillStyle(isSelected: isSelected, truncates: truncates))
         .focusEffectDisabled()
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
@@ -660,15 +663,17 @@ struct FilterPill: View {
 
 private struct FilterPillStyle: ButtonStyle {
     let isSelected: Bool
+    let truncates: Bool
 
     func makeBody(configuration: Configuration) -> some View {
-        FilterPillBody(configuration: configuration, isSelected: isSelected)
+        FilterPillBody(configuration: configuration, isSelected: isSelected, truncates: truncates)
     }
 }
 
 private struct FilterPillBody: View {
     let configuration: ButtonStyleConfiguration
     let isSelected: Bool
+    let truncates: Bool
 
     @State private var hovering = false
     @Environment(\.isEnabled) private var isEnabled
@@ -686,7 +691,8 @@ private struct FilterPillBody: View {
             .font(.silo(.small, weight: .medium))
             .foregroundStyle(isSelected || hovered ? palette.ink : palette.ink2)
             .lineLimit(1)
-            .fixedSize()
+            .truncationMode(.middle)
+            .fixedSize(horizontal: !truncates, vertical: true)
             .padding(.horizontal, 8)
             .frame(height: Metrics.compactHeight)
             .background(shape.fill(fill))

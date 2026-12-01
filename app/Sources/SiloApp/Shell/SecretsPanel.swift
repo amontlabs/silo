@@ -438,9 +438,10 @@ private struct SecretRowView: View {
             // The computers wrap onto more lines rather than hide past the edge.
             FlowLayout(spacing: 4) {
                 ForEach(free, id: \.id) { computer in
-                    FilterPill(title: computer.name, isSelected: attachTo == computer.id) {
+                    FilterPill(title: computer.name, isSelected: attachTo == computer.id, truncates: true) {
                         attachTo = attachTo == computer.id ? nil : computer.id
                     }
+                    .help(computer.name)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -601,7 +602,7 @@ struct FlowLayout: Layout {
         for row in arrange(width: bounds.width, subviews: subviews) {
             var x = bounds.minX
             for index in row.indices {
-                let size = subviews[index].sizeThatFits(.unspecified)
+                let size = Self.size(of: subviews[index], within: bounds.width)
                 subviews[index].place(
                     at: CGPoint(x: x, y: y + (row.height - size.height) / 2), anchor: .topLeading,
                     proposal: ProposedViewSize(size))
@@ -609,6 +610,15 @@ struct FlowLayout: Layout {
             }
             y += row.height + spacing
         }
+    }
+
+    /// A child's own size, no wider than the row: one wider than the row is offered the row's
+    /// width, and shortens its text if it can.
+    private static func size(of subview: LayoutSubview, within width: CGFloat) -> CGSize {
+        let ideal = subview.sizeThatFits(.unspecified)
+        guard width.isFinite, ideal.width > width else { return ideal }
+        let fitted = subview.sizeThatFits(ProposedViewSize(width: max(width, 0), height: ideal.height))
+        return CGSize(width: min(fitted.width, width), height: fitted.height)
     }
 
     private struct Row {
@@ -621,7 +631,7 @@ struct FlowLayout: Layout {
         var rows: [Row] = []
         var row = Row()
         for index in subviews.indices {
-            let size = subviews[index].sizeThatFits(.unspecified)
+            let size = Self.size(of: subviews[index], within: width)
             let needed = row.indices.isEmpty ? size.width : row.width + spacing + size.width
             if needed > width, !row.indices.isEmpty {
                 rows.append(row)

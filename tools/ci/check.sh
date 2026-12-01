@@ -140,35 +140,41 @@ zig_tests() {
 
 engine() { step engine zig_engine; }
 
-# swift_tests_verdict LOG: fails unless the Swift Testing run of LOG passed with at least one test
-# and skipped none (`every-check-runs`). The summary line counts skipped tests among those it
-# ran, so each skipped test or suite is looked for on its own line.
+# The marks Swift Testing starts its own lines with: a test or suite started, passed, failed,
+# passed with a known issue, did not run to its end (skipped or cancelled), and details.
+SWIFT_TESTING_MARK='(◇|✔|✘|━|➜|↳)'
+
+# swift_tests_verdict LOG: fails unless the swift test run of LOG passed with at least one test,
+# and every test ran to its end with no issue (`every-check-runs`). Only the runners' own lines
+# count, so a test named with the word skipped, or a line a test printed, changes nothing. The
+# summary counts skipped and cancelled tests among those it ran, so they are looked for apart.
 swift_tests_verdict() {
-  local log=$1 summary count skipped
-  summary=$(grep -E 'Test run with [0-9]+ tests? in [0-9]+ suites? passed after' "$log" | tail -n 1)
+  local log=$1 summary count bad
+  bad=$(grep -E "^✘ |^➜ |^$SWIFT_TESTING_MARK (Test|Suite) .* with [1-9][0-9]* known issues?\.\$|^Test Case '.*' skipped \(|with [1-9][0-9]* tests? skipped" "$log" | head -n 20)
+  if [ -n "$bad" ]; then
+    echo "a test failed, was skipped, was cancelled or has a known issue:" >&2
+    printf '%s\n' "$bad" >&2
+    return 1
+  fi
+  summary=$(grep -E '^✔ Test run with [0-9]+ tests? in [0-9]+ suites? passed after [0-9.]+ seconds\.$' "$log" | tail -n 1)
   if [ -z "$summary" ]; then
     echo "no passing Swift Testing summary" >&2
     return 1
   fi
-  count=$(printf '%s\n' "$summary" | sed -E 's/.*Test run with ([0-9]+) tests?.*/\1/')
+  count=$(printf '%s\n' "$summary" | sed -E 's/^✔ Test run with ([0-9]+) tests?.*/\1/')
   if [ "$count" -eq 0 ]; then
     echo "the run held no test: $summary" >&2
     return 1
   fi
-  skipped=$(grep -E '(Test|Suite) .* skipped(\.|: .*)$' "$log")
-  if [ -n "$skipped" ]; then
-    echo "a test was skipped:" >&2
-    printf '%s\n' "$skipped" >&2
-    return 1
-  fi
-  printf '%s\n' "$summary" | sed -E 's/^[^T]*//'
+  printf '%s\n' "${summary#✔ }"
 }
 
-# swift_tests_selfcheck: the verdict on a Swift Testing run catches what it must
-# (`check-must-catch-a-fault`): it takes a run whose tests all passed, one of them named with the
-# word skipped, and refuses one that ran no
-# test, one with a skipped test, one with a skipped suite, one that failed, and one with no
-# summary. The lines are those swift test prints.
+# swift_tests_selfcheck: the verdict on a swift test run catches what it must
+# (`check-must-catch-a-fault`). It takes a run whose tests all passed, with a test named with the
+# word skipped and a line a test printed with it. It refuses a run that held no test, one with a
+# skipped test, a skipped suite, a cancelled test, a known issue, a failed test, an XCTest test
+# skipped, one with no summary, and one whose only summary is a line a test printed. The lines
+# are those swift test prints.
 swift_tests_selfcheck() {
   local log status=0
   log=$(mktemp "${TMPDIR:-/tmp}/silo-app-selfcheck.XXXXXX") || return 1
@@ -177,26 +183,43 @@ swift_tests_selfcheck() {
     printf '◇ Test run started.\n'
     printf '%s\n' "$@"
   }
-  swift_run '✔ Test a() passed after 0.001 seconds.' '✔ Test "a line marked skipped is kept"() passed after 0.001 seconds.' \
-    '✔ Test run with 2 tests in 1 suite passed after 0.001 seconds.' >"$log"
-  swift_tests_verdict "$log" >/dev/null 2>&1 || { echo "check.sh: a run whose every test passed was refused" >&2; status=1; }
-  swift_run '✔ Test run with 0 tests in 0 suites passed after 0.001 seconds.' >"$log"
-  swift_tests_verdict "$log" >/dev/null 2>&1 && { echo "check.sh: a run that held no test was taken" >&2; status=1; }
-  swift_run '➜ Test b() skipped: "off"' '✔ Test run with 2 tests in 0 suites passed after 0.001 seconds.' >"$log"
-  swift_tests_verdict "$log" >/dev/null 2>&1 && { echo "check.sh: a run with a skipped test was taken" >&2; status=1; }
-  swift_run '➜ Suite S skipped.' '✔ Test run with 2 tests in 1 suite passed after 0.001 seconds.' >"$log"
-  swift_tests_verdict "$log" >/dev/null 2>&1 && { echo "check.sh: a run with a skipped suite was taken" >&2; status=1; }
-  swift_run '✘ Test run with 1 test in 0 suites failed after 0.001 seconds with 1 issue.' >"$log"
-  swift_tests_verdict "$log" >/dev/null 2>&1 && { echo "check.sh: a failed run was taken" >&2; status=1; }
-  swift_run >"$log"
-  swift_tests_verdict "$log" >/dev/null 2>&1 && { echo "check.sh: a run with no summary was taken" >&2; status=1; }
+  taken() {
+    swift_run "$@" >"$log"
+    swift_tests_verdict "$log" >/dev/null 2>&1
+  }
+  taken '◇ Test "restore is skipped: the head holds" started.' 'engine: Test connection skipped.' \
+    '✔ Test "restore is skipped: the head holds" passed after 0.001 seconds.' '✔ Test a() passed after 0.001 seconds.' \
+    '✔ Test run with 2 tests in 1 suite passed after 0.001 seconds.' ||
+    { echo "check.sh: a run whose every test passed was refused" >&2; status=1; }
+  taken '✔ Test run with 0 tests in 0 suites passed after 0.001 seconds.' &&
+    { echo "check.sh: a run that held no test was taken" >&2; status=1; }
+  taken '➜ Test b() skipped: "off"' '✔ Test run with 2 tests in 1 suite passed after 0.001 seconds.' &&
+    { echo "check.sh: a run with a skipped test was taken" >&2; status=1; }
+  taken '➜ Suite S skipped.' '✔ Test run with 2 tests in 1 suite passed after 0.001 seconds.' &&
+    { echo "check.sh: a run with a skipped suite was taken" >&2; status=1; }
+  taken '➜ Test c() was cancelled after 0.001 seconds: "not now"' '✔ Test run with 2 tests in 1 suite passed after 0.001 seconds.' &&
+    { echo "check.sh: a run with a cancelled test was taken" >&2; status=1; }
+  taken '━ Test k() passed after 0.001 seconds with 1 known issue.' \
+    '━ Test run with 2 tests in 1 suite passed after 0.001 seconds with 1 known issue.' &&
+    { echo "check.sh: a run with a known issue was taken" >&2; status=1; }
+  taken '✘ Test a() failed after 0.001 seconds with 1 issue.' '✔ Test run with 2 tests in 1 suite passed after 0.001 seconds.' &&
+    { echo "check.sh: a run with a failed test was taken" >&2; status=1; }
+  taken "Test Case '-[T.X testSkip]' skipped (0.001 seconds)." \
+    '	 Executed 1 test, with 1 test skipped and 0 failures (0 unexpected) in 0.001 (0.001) seconds' \
+    '✔ Test run with 2 tests in 1 suite passed after 0.001 seconds.' &&
+    { echo "check.sh: a run with an XCTest test skipped was taken" >&2; status=1; }
+  taken '✔ Test a() passed after 0.001 seconds.' &&
+    { echo "check.sh: a run with no summary was taken" >&2; status=1; }
+  taken '✔ Test a() passed after 0.001 seconds.' 'engine: ✔ Test run with 2 tests in 1 suite passed after 0.001 seconds.' &&
+    { echo "check.sh: a run whose only summary a test printed was taken" >&2; status=1; }
   rm -f "$log"
   return "$status"
 }
 
 # swift_tests APP: runs the tests already built in APP, and fails unless they all passed, at least
 # one ran and none was skipped (`swift_tests_verdict`). What swift test printed goes to a file
-# removed when the subshell ends, and its end is shown on a failure.
+# removed when the subshell ends. On a failure, the lines that name what failed come first, then
+# the end of the run.
 swift_tests() {
   (
     local log status
@@ -205,6 +228,9 @@ swift_tests() {
     (cd "$1" && swift test --skip-build) >"$log" 2>&1
     status=$?
     if [ "$status" -ne 0 ]; then
+      echo "swift test failed; what failed:" >&2
+      grep -E "^✘ |recorded an issue|^Test Case '.*' failed|error:" "$log" | head -n 40 >&2
+      echo "the end of the run:" >&2
       tail -n 60 "$log" >&2
       exit "$status"
     fi
@@ -217,7 +243,7 @@ swift_tests() {
 
 # The Mac app, on macOS only: the verdict's own check, the engine's library and its E2E harness
 # into app/.zig-out, the package and its tests with every warning an error, every test, and the
-# signed bundle.
+# signed bundle, built with the same flags so nothing is compiled twice.
 mac_app() {
   if [ "$(uname -s)" != "Darwin" ]; then
     echo "mac-app: skipped on $(uname -s) (macOS only)"
@@ -235,10 +261,6 @@ mac_app() {
   (cd "$app" && swift build --build-tests -Xswiftc -warnings-as-errors) || return 1
   swift_tests "$app" || return 1
   ZIG=$zig "$app/Scripts/bundle-app.sh" debug || return 1
-  if [ ! -x "$app/.build/Silo.app/Contents/MacOS/Silo" ]; then
-    echo "bundle-app.sh made no $app/.build/Silo.app/Contents/MacOS/Silo" >&2
-    return 1
-  fi
   codesign --verify "$app/.build/Silo.app"
 }
 

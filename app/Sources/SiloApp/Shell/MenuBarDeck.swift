@@ -154,6 +154,9 @@ private struct DeckLinkRow: View {
     /// The store's pending action the answer became, while it is pending.
     @State private var actionId: UInt64?
     @State private var mark: OverviewNoticeMark?
+    /// The action's outcome was unknown at some point: how it ended is read from the engine's
+    /// state, and no notice from that time says it was refused.
+    @State private var wentUnknown = false
     /// Why the last answer did not go through.
     @State private var refusal: String?
     @Environment(\.palette) private var palette
@@ -208,9 +211,18 @@ private struct DeckLinkRow: View {
         .accessibilityElement(children: .contain)
         // The action the answer became is resolved, whatever its outcome: a link still there can
         // be answered again, and a failure says why.
-        .onChange(of: store.pendingActions.map(\.id)) { _, pending in
-            guard let id = actionId, !pending.contains(id) else { return }
-            refusal = mark?.failure(since: store)
+        .onChange(of: store.pendingActions.map { PendingMark(id: $0.id, unknown: $0.isUnknown) }) { _, pending in
+            guard let id = actionId else { return }
+            if let still = pending.first(where: { $0.id == id }) {
+                if still.unknown { wentUnknown = true }
+                return
+            }
+            refusal = wentUnknown ? nil : mark?.failure(since: store)
+            clear()
+        }
+        // Another history: no answer given in the one before holds.
+        .onChange(of: store.projection?.history) {
+            refusal = nil
             clear()
         }
         // The state was read again: an answer already returned with nothing pending holds no
@@ -234,8 +246,13 @@ private struct DeckLinkRow: View {
             case .open: await store.perform(.approveLink(link: linkId))
             case .deny: await store.perform(.denyLink(link: linkId))
             }
-            // Cleared meanwhile, or of another history: nothing to keep.
-            guard choice == given, store.projection?.history == history else { return }
+            // Cleared meanwhile: nothing to keep. Of another history: the row is free again.
+            guard choice == given else { return }
+            guard store.projection?.history == history else {
+                refusal = nil
+                clear()
+                return
+            }
             let pending = id.flatMap { id in store.pendingActions.contains { $0.id == id } ? id : nil }
             let gone = !(store.projection?.links.contains { $0.id == linkId } ?? false)
             if id == nil || (pending == nil && start.failed(since: store)) {
@@ -246,6 +263,9 @@ private struct DeckLinkRow: View {
             } else {
                 returned = true
                 actionId = pending
+                wentUnknown = pending.flatMap { id in store.pendingActions.first { $0.id == id }?.isUnknown } ?? false
+                // Notices from here on are about how the action ends, not about the call.
+                mark = OverviewNoticeMark(store)
             }
         }
     }
@@ -255,7 +275,15 @@ private struct DeckLinkRow: View {
         returned = false
         actionId = nil
         mark = nil
+        wentUnknown = false
     }
+}
+
+/// A pending action as the row follows it: whether it is there, and whether its outcome is
+/// unknown.
+private struct PendingMark: Equatable {
+    let id: UInt64
+    let unknown: Bool
 }
 
 /// One computer in the menu bar panel: its state, its name, its network mode, the actions its

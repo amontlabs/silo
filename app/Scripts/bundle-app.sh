@@ -20,14 +20,15 @@ app="$(cd "$here/.." && pwd)"
 "$here/build-engine-lib.sh" safe
 
 cd "$app"
-bin_dir="$(swift build -c "$config" --show-bin-path)"
+bin_dir="$(swift build -c "$config" --show-bin-path -Xswiftc -warnings-as-errors)"
 # SwiftPM does not count the archive among the link's inputs: a program older than the archive
 # is removed, so swift build links it again with the archive as it is now.
 archive="$app/.zig-out/lib/libsilo_client.a"
 if [[ -f "$bin_dir/SiloApp" && "$archive" -nt "$bin_dir/SiloApp" ]]; then
   rm -f "$bin_dir/SiloApp"
 fi
-swift build -c "$config" --product SiloApp
+# Every warning is an error, as in tools/ci/check.sh: the same flags build each module once.
+swift build -c "$config" --product SiloApp -Xswiftc -warnings-as-errors
 
 bundle="$app/.build/Silo.app"
 rm -rf "$bundle"

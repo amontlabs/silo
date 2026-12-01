@@ -1238,14 +1238,19 @@ enum WorkspaceScoping {
         let receipt = store.receiptDetailCache[key]
         if let error = receipt?.error { return receiptErrorText(error, span: span, computer: computer) }
         if let reason = receipt?.unsupportedReason { return reason }
-        // Not asked yet counts as being read only when the strip is there to ask for it. A record
-        // read again while its last answer shows is not a first read: the live poll reads it
-        // every two seconds, and counting that would make the alert come and go.
+        // Not asked yet counts as being read only when the strip is there to ask for it. Only a
+        // first read counts: one read again after an answer or a failure is the live poll, every
+        // two seconds, and counting it would make the alert come and go.
         let reading = (receipt == nil && receiptShown) || receipt?.isLoading == true
-            || (record?.isLoading == true && record?.value == nil)
-            || computers.contains { store.checkpointsByComputer[$0]?.isLoading == true }
+            || record.map(Self.isFirstRead) == true
+            || computers.contains { store.checkpointsByComputer[$0].map(Self.isFirstRead) == true }
         if reading { return nil }
         return "The bounds of this receipt are not known: Silo has not read the checkpoints it names."
+    }
+
+    /// A read under way with no answer and no failure before it.
+    private static func isFirstRead<Value>(_ state: LoadState<Value>) -> Bool {
+        state.isLoading && state.value == nil && state.error == nil && state.unsupportedReason == nil
     }
 
     /// What the engine's refusal of a receipt means. The engine builds a receipt from one
