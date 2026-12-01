@@ -391,6 +391,22 @@ private func sigusr1Disposition() -> Int {
         window.close()
     }
 
+    @Test func aBackdropTapWithNoPanelOpenIsCaughtAndOneWithAPanelOpenIsNot() {
+        let shell = ShellState()
+        let (bridge, tracer, _, window) = setUp(shell)
+
+        // A tap that closes an open panel lands while the panel is still open.
+        shell.panel = .secrets
+        bridge.noteBackdropTap(panel: SiloAccessibilityID.panelSecrets)
+        #expect(tracer.failures.isEmpty)
+
+        // A tap on a backdrop that is going or gone lands with no panel open.
+        shell.panel = nil
+        bridge.noteBackdropTap(panel: SiloAccessibilityID.panelSecrets)
+        #expect(kinds(tracer) == [.staleOverlayHit])
+        window.close()
+    }
+
     @Test func aBackdropLeftOverTheWindowWithNoPanelIsCaught() {
         let shell = ShellState()
         let (bridge, tracer, _, window) = setUp(shell)

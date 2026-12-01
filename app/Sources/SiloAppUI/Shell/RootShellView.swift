@@ -191,20 +191,18 @@ struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
         .background(palette.canvas)
         .coordinateSpace(name: ShellSpace.name)
         .overlay(alignment: .topLeading) {
-            // The layer that fades out stays in the tree for a moment. It takes no clicks from
-            // the moment the list closes, so the top bar answers at once.
-            Group {
-                if shell.showsSwitcher {
-                    PeerSwitcherLayer(store: store, shell: shell)
-                        .transition(.opacity)
-                }
+            // The layer that fades out stays in the tree for a moment. `PanelFade` makes that
+            // copy take no clicks from the moment the list closes, so the top bar answers at
+            // once, even if the list opens again while the old copy is still going.
+            if shell.showsSwitcher {
+                PeerSwitcherLayer(store: store, shell: shell)
+                    .transition(PanelFade())
             }
-            .allowsHitTesting(shell.showsSwitcher)
         }
         .overlay {
-            // The same for a panel: its backdrop must not catch a click while it fades out.
+            // The same for a panel: each one fades on its own, so its backdrop never catches a
+            // click while it fades out, whatever opens next.
             panelLayer
-                .allowsHitTesting(shell.panel != nil)
         }
         .overlay(alignment: .bottomTrailing) {
             ToastOverlay(store: store)
@@ -246,13 +244,13 @@ struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
         switch shell.panel {
         case .newComputer:
             NewComputerPanel(store: store) { shell.close() }
-                .transition(.opacity)
+                .transition(PanelFade())
         case .secrets:
             SecretsPanel(store: store) { shell.close() }
-                .transition(.opacity)
+                .transition(PanelFade())
         case .jumpTo:
             JumpToPalette(store: store, shell: shell)
-                .transition(.opacity)
+                .transition(PanelFade())
         case nil:
             EmptyView()
         }
@@ -360,7 +358,7 @@ private struct OverviewPill: View {
                 Text("Overview")
                 if waiting > 0 {
                     StatusBadge(text: "\(waiting)", tone: .attention, filled: true)
-                        .transition(.opacity)
+                        .transition(PanelFade())
                 }
             }
         }
@@ -636,14 +634,14 @@ private struct ShellBanners: View {
         VStack(spacing: 0) {
             if store.projection != nil, !store.connectionState.isLive, !unknownSaysIt {
                 ConnectionBanner(store: store)
-                    .transition(.opacity)
+                    .transition(PanelFade())
             }
             if let first = unknown.first {
                 // While disconnected nothing is being read, so nothing turns.
                 ShellBanner(busy: !isDisconnected) {
                     Text(Self.unknownText(first, more: unknown.count - 1, store: store))
                 }
-                .transition(.opacity)
+                .transition(PanelFade())
             }
         }
         .siloAnimation(Motion.select, value: store.connectionState)

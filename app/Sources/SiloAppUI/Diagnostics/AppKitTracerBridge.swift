@@ -346,8 +346,15 @@ final class AppKitTracerBridge {
         ])
     }
 
+    /// A click on a panel's backdrop. It is noted before the panel is asked to close, so a panel
+    /// is open for every real tap: one with none open landed on a backdrop that is still there
+    /// while it fades out or after it.
     func noteBackdropTap(panel id: String?) {
-        tracer?.record(category: .panel, name: "panel.backdropTap", fields: ["id": id ?? "none"])
+        guard let tracer else { return }
+        tracer.record(category: .panel, name: "panel.backdropTap", fields: ["id": id ?? "none"])
+        tracer.assert(
+            shell?.panel != nil, kind: .staleOverlayHit, "a click landed on a panel's backdrop with no panel open",
+            fields: ["id": id ?? "none", "trigger": "backdropTap"])
     }
 
     /// Where the top bar's control `id` is, in SwiftUI's global space; nil once it is gone.
