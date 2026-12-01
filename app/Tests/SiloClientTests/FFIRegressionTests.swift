@@ -169,7 +169,7 @@ extension FFI {
             try FFI.startFresh()
             let client = LiveSiloClient(handle: .wrapping(raw: .max))
             let history = HistoryId(hi: 1, lo: 2)
-            let one = Data(#"{"v":2,"events":[{"seq":5,"ends_input":true,"event":{"kind":"port_closed","data":{"port":1}}}]}"#.utf8)
+            let one = Data(#"{"v":2,"events":[{"seq":5,"ends_input":true,"event":{"kind":"port_closed","data":{"port":1,"computer":1}}}]}"#.utf8)
             let read = try client.interpretFollow(kind: 1, history: history, seq: 5, announced: 1, eventsJSON: one)
             #expect(read.kind == .events && read.events.count == 1)
             #expect(try client.interpretFollow(kind: 0, history: history, seq: 5, announced: 0, eventsJSON: Data()).kind == .none)
@@ -180,6 +180,8 @@ extension FFI {
                 (1, 0, one),
                 (1, 1, Data("{".utf8)),
                 (1, 1, Data(#"{"v":1,"events":[]}"#.utf8)),
+                // A port's closing that names no computer.
+                (1, 1, Data(#"{"v":2,"events":[{"seq":6,"ends_input":true,"event":{"kind":"port_closed","data":{"port":1}}}]}"#.utf8)),
                 (7, 0, Data()),
             ]
             let calls = Counter()

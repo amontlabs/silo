@@ -99,7 +99,7 @@ func json(_ text: String) -> Data { Data(text.utf8) }
             computer: 1, name: "main", state: .settingUp, networkMode: .open, parentComputer: nil, parentCheckpoint: nil, op: nil))))
         #expect(all[1].event == .operationStarted(.init(op: 1, computer: 1, kind: .setup, holdsComputer: true)))
         #expect(all[2].event == .computerDropped(computer: 1))
-        #expect(all[3].event == .operationFinished(op: 1, outcome: .failed(.driverFailed)))
+        #expect(all[3].event == .operationFinished(op: 1, outcome: .failed(.driverFailed), computer: 1))
         #expect(all[4].event == .callRefused(Self.refused(1, 2, "unknown_computer")))
         if case .callRefused(let r) = all[4].event {
             #expect(r.session == 1 && r.number == 2 && r.code == .unknownComputer)
@@ -108,7 +108,7 @@ func json(_ text: String) -> Data { Data(text.utf8) }
         #expect(all[8].event == .secretHost(secret: 1, host: "api.github.com"))
         #expect(all[11].event == .operationStarted(.init(op: 2, computer: nil, kind: .deleteSecret, holdsComputer: false)))
         #expect(all[12].event == .secretDeleted(secret: 1))
-        #expect(all[13].event == .operationFinished(op: 2, outcome: .done))
+        #expect(all[13].event == .operationFinished(op: 2, outcome: .done, computer: nil))
         #expect(all.filter(\.endsInput).map(\.seq) == [3, 5, 6, 7, 8, 10, 11, 14, 15, 17])
     }
 
@@ -121,7 +121,8 @@ func json(_ text: String) -> Data { Data(text.utf8) }
          .computerAdded(.init(computer: 2, name: "try", state: .settingUp, networkMode: .closed, parentComputer: 1, parentCheckpoint: 4, op: 8))),
         (#"{"kind":"computer_state","data":{"computer":2,"state":"restoring"}}"#, .computerState(computer: 2, state: .restoring)),
         (#"{"kind":"computer_dropped","data":{"computer":2}}"#, .computerDropped(computer: 2)),
-        (#"{"kind":"computer_checkpoint","data":{"computer":2,"checkpoint":5,"parent":null}}"#, .computerCheckpoint(.init(computer: 2, checkpoint: 5, parent: nil))),
+        (#"{"kind":"computer_checkpoint","data":{"computer":2,"checkpoint":5,"parent":null,"taken":true,"label":"before tests"}}"#,
+         .computerCheckpoint(.init(computer: 2, checkpoint: 5, parent: nil, taken: true, label: "before tests"))),
         (#"{"kind":"network_mode","data":{"computer":2,"mode":"limited"}}"#, .networkMode(computer: 2, mode: .limited)),
         (#"{"kind":"host_allowed","data":{"computer":2,"host":"pypi.org"}}"#, .hostAllowed(computer: 2, host: "pypi.org")),
         (#"{"kind":"host_revoked","data":{"computer":2,"host":"pypi.org"}}"#, .hostRevoked(computer: 2, host: "pypi.org")),
@@ -132,14 +133,15 @@ func json(_ text: String) -> Data { Data(text.utf8) }
         (#"{"kind":"secret_deleted","data":{"secret":1}}"#, .secretDeleted(secret: 1)),
         (#"{"kind":"link_requested","data":{"id":6,"computer":2,"url":"https://github.com/login/device","callback_port":null,"requested_awake_ns":42}}"#,
          .linkRequested(LinkRow(id: 6, computer: 2, url: "https://github.com/login/device", callbackPort: nil, requestedAwakeNs: 42))),
-        (#"{"kind":"link_resolved","data":{"link":6,"outcome":"expired"}}"#, .linkResolved(link: 6, outcome: .expired)),
+        (#"{"kind":"link_resolved","data":{"link":6,"outcome":"expired","computer":2}}"#, .linkResolved(link: 6, outcome: .expired, computer: 2)),
         (#"{"kind":"port_opening","data":{"id":7,"computer":2,"guest_port":8080,"host_port":0,"kind":"oneshot_callback","state":"opening"}}"#,
          .portOpening(PortRow(id: 7, computer: 2, guestPort: 8080, hostPort: 0, kind: .oneshotCallback, state: .opening))),
-        (#"{"kind":"port_state","data":{"port":7,"state":"closing"}}"#, .portState(port: 7, state: .closing)),
-        (#"{"kind":"port_closed","data":{"port":7}}"#, .portClosed(port: 7)),
+        (#"{"kind":"port_state","data":{"port":7,"state":"closing","computer":2}}"#, .portState(port: 7, state: .closing, computer: 2)),
+        (#"{"kind":"port_closed","data":{"port":7,"computer":2}}"#, .portClosed(port: 7, computer: 2)),
         (#"{"kind":"operation_started","data":{"op":8,"computer":2,"kind":"restore_checkpoint","holds_computer":true}}"#,
          .operationStarted(.init(op: 8, computer: 2, kind: .restoreCheckpoint, holdsComputer: true))),
-        (#"{"kind":"operation_finished","data":{"op":8,"outcome":{"kind":"failed","data":"disk_too_small"}}}"#, .operationFinished(op: 8, outcome: .failed(.diskTooSmall))),
+        (#"{"kind":"operation_finished","data":{"op":8,"outcome":{"kind":"failed","data":"disk_too_small"},"computer":2}}"#,
+         .operationFinished(op: 8, outcome: .failed(.diskTooSmall), computer: 2)),
     ]
 
     static func refused(_ session: UInt64, _ number: UInt64, _ code: String) -> SiloEvent.CallRefused {
@@ -178,6 +180,10 @@ func json(_ text: String) -> Data { Data(text.utf8) }
             #"{"kind":"computer_state"}"#,
             #"{"data":{"computer":1}}"#,
             #"{"kind":"call_refused","data":{"session":1,"number":2,"code":"invalid_handle"}}"#,
+            // A link's or a port's event that names no computer.
+            #"{"kind":"link_resolved","data":{"link":6,"outcome":"expired"}}"#,
+            #"{"kind":"port_state","data":{"port":7,"state":"closing"}}"#,
+            #"{"kind":"port_closed","data":{"port":7}}"#,
             #"[1,2]"#, "", "{", "null",
         ]
         for text in bad {
@@ -334,7 +340,8 @@ func json(_ text: String) -> Data { Data(text.utf8) }
         #expect(lines[1].operationKind == .setup)
         #expect(try lines[1].engineEvent() == .operationStarted(.init(op: 1, computer: 1, kind: .setup, holdsComputer: true)))
         #expect(try lines[2].engineEvent() == .computerDropped(computer: 1))
-        #expect(try lines[3].engineEvent() == .operationFinished(op: 1, outcome: .failed(.driverFailed)))
+        // A line of `operation_finished` does not hold its computer: the scope it is in names it.
+        #expect(try lines[3].engineEvent() == .operationFinished(op: 1, outcome: .failed(.driverFailed), computer: 1))
         // The time, to the microsecond a Date holds.
         #expect(abs(first.time.timeIntervalSince1970 - 1_796_069_523.772407) < 0.000_001)
         #expect(first.raw.hasPrefix(#"{"v":1,"seq":1,"#))
@@ -347,7 +354,7 @@ func json(_ text: String) -> Data { Data(text.utf8) }
 
         let checkpoint = try RecordLine.decode(line: #"{"v":1,"seq":6,"prev":"0000000000000000000000000000000000000000000000000000000000000000","time":"2026-11-28T10:00:00.000000000Z","computer":"c2","source":{"engine_event":10,"history":"0000000000000000000000000000abcd"},"is":"fact","kind":"computer_checkpoint","computer_id":2,"checkpoint":4,"parent":3,"taken":true,"label":"before tests"}"#)
         #expect(checkpoint.taken == true && checkpoint.label == "before tests")
-        #expect(try checkpoint.engineEvent() == .computerCheckpoint(.init(computer: 2, checkpoint: 4, parent: 3)))
+        #expect(try checkpoint.engineEvent() == .computerCheckpoint(.init(computer: 2, checkpoint: 4, parent: 3, taken: true, label: "before tests")))
 
         let engine = try RecordLine.decode(line: #"{"v":1,"seq":1,"prev":"0000000000000000000000000000000000000000000000000000000000000000","time":"2026-11-28T10:00:00.000000000Z","computer":"engine","source":{"engine_event":1,"history":"0000000000000000000000000000abcd"},"is":"fact","kind":"session_registered","session":1}"#)
         #expect(engine.computer == .engine)

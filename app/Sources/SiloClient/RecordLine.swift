@@ -165,8 +165,8 @@ public struct RecordLine: Hashable, Sendable {
     public let source: RecordSource
     public let `is`: RecordLineIs
     public let kind: RecordLineKind
-    /// Every field after `kind`, as written: an event's own fields (with `computer_id`,
-    /// `operation_kind`, `port_kind`, `taken` and `label`), or what a fact or report carries.
+    /// Every field after `kind`, as written: an event's own fields (its `computer` and `kind`
+    /// written `computer_id`, `operation_kind` and `port_kind`), or what a fact or report carries.
     public let fields: [String: JSONValue]
     /// The line as stored.
     public let raw: String
@@ -194,10 +194,15 @@ public struct RecordLine: Hashable, Sendable {
             case ("computer_id", _): data["computer"] = value
             case ("operation_kind", .operationStarted): data["kind"] = value
             case ("port_kind", .portOpening): data["kind"] = value
-            // Added to a checkpoint's line by the recorder; the event itself has neither.
-            case ("taken", .computerCheckpoint), ("label", .computerCheckpoint): continue
             default: data[key] = value
             }
+        }
+        // Lines written before these four named their computer do not hold it; in a computer's
+        // own scope, the scope names it.
+        switch kind {
+        case .linkResolved, .portState, .portClosed, .operationFinished:
+            if data["computer"] == nil, case .computer(let id) = computer { data["computer"] = .uint(id) }
+        default: break
         }
         let wrapped: JSONValue = .object(["kind": .string(kind.rawValue), "data": .object(data)])
         do {

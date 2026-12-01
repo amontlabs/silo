@@ -746,7 +746,7 @@ fn approveLink(ctx: *Ctx, id: ids.LinkId) Error!api.Reply {
     }
     if (!roomForOperation(ctx)) return refuse(.table_full);
     state.links.orderedRemove(i);
-    try emit(ctx, .{ .link_resolved = .{ .link = id, .outcome = .approved } });
+    try emit(ctx, .{ .link_resolved = .{ .link = id, .outcome = .approved, .computer = link.computer } });
     const open: effects.OpenLink = .{ .link = id, .computer = link.computer, .url = link.url };
     if (link.callback_port) |callback| {
         const port = try addPort(ctx, link.computer, callback, callback, .oneshot_callback);
@@ -760,9 +760,10 @@ fn approveLink(ctx: *Ctx, id: ids.LinkId) Error!api.Reply {
 fn denyLink(ctx: *Ctx, id: ids.LinkId) Error!api.Reply {
     const state = ctx.state;
     const i = state_mod.indexOf(&state.links, id) orelse return refuse(.unknown_link);
-    if (moves.beingMadeOrDropped(rowOf(&state.computers, state.links.items[i].computer).state)) return refuse(.operation_under_way);
+    const computer = state.links.items[i].computer;
+    if (moves.beingMadeOrDropped(rowOf(&state.computers, computer).state)) return refuse(.operation_under_way);
     state.links.orderedRemove(i);
-    try emit(ctx, .{ .link_resolved = .{ .link = id, .outcome = .denied } });
+    try emit(ctx, .{ .link_resolved = .{ .link = id, .outcome = .denied, .computer = computer } });
     return accept(.{ .link_denied = id });
 }
 
@@ -794,7 +795,7 @@ fn closePort(ctx: *Ctx, id: ids.PortId) Error!api.Reply {
     if (!roomForOperation(ctx)) return refuse(.table_full);
     p.state = .closing;
     const computer = p.computer;
-    try emit(ctx, .{ .port_state = .{ .port = id, .state = .closing } });
+    try emit(ctx, .{ .port_state = .{ .port = id, .state = .closing, .computer = computer } });
     const op = try startOperation(ctx, .{ .close_port = .{ .port = id, .computer = computer, .port_finished = false } });
     return accept(.{ .op = op });
 }
@@ -830,7 +831,7 @@ fn driverResult(ctx: *Ctx, r: effects.DriverResult) Error!void {
         .ok => .done,
         .failed => .failed,
     });
-    try emit(ctx, .{ .operation_finished = .{ .op = op.id, .outcome = outcome } });
+    try emit(ctx, .{ .operation_finished = .{ .op = op.id, .outcome = outcome, .computer = op.computer() } });
 }
 
 fn setComputerState(ctx: *Ctx, id: ids.ComputerId, to: api.ComputerState) Error!void {
@@ -865,22 +866,35 @@ fn removeWhere(list: anytype, computer: ids.ComputerId) void {
 fn removePort(ctx: *Ctx, id: ids.PortId) Error!void {
     const index = state_mod.indexOf(&ctx.state.ports, id);
     std.debug.assert(index != null);
+    const computer = ctx.state.ports.items[index.?].computer;
     ctx.state.ports.orderedRemove(index.?);
-    try emit(ctx, .{ .port_closed = .{ .port = id } });
+    try emit(ctx, .{ .port_closed = .{ .port = id, .computer = computer } });
 }
 
 fn setPortState(ctx: *Ctx, id: ids.PortId, to: api.PortState) Error!void {
-    rowOf(&ctx.state.ports, id).state = to;
-    try emit(ctx, .{ .port_state = .{ .port = id, .state = to } });
+    const row = rowOf(&ctx.state.ports, id);
+    row.state = to;
+    try emit(ctx, .{ .port_state = .{ .port = id, .state = to, .computer = row.computer } });
 }
 
+/// How a computer reached a checkpoint: it was taken, asked for with a label or none, or the
+/// computer went back to it.
+const Reached = union(enum) {
+    taken: ?api.Label,
+    gone_back,
+};
+
 /// A computer is now at `checkpoint`: one just taken of it, or one it went back to.
-fn reachCheckpoint(ctx: *Ctx, computer: ids.ComputerId, checkpoint: ids.CheckpointId) Error!void {
+fn reachCheckpoint(ctx: *Ctx, computer: ids.ComputerId, checkpoint: ids.CheckpointId, how: Reached) Error!void {
     const c = rowOf(&ctx.state.computers, computer);
     // A fork that has no checkpoint of its own yet is at the one it was made from.
     const parent = c.last_checkpoint orelse c.parent_checkpoint;
     c.last_checkpoint = checkpoint;
-    try emit(ctx, .{ .computer_checkpoint = .{ .computer = computer, .checkpoint = checkpoint, .parent = parent } });
+    const reached: api.ComputerCheckpoint = switch (how) {
+        .taken => |label| .{ .computer = computer, .checkpoint = checkpoint, .parent = parent, .taken = true, .label = label },
+        .gone_back => .{ .computer = computer, .checkpoint = checkpoint, .parent = parent, .taken = false, .label = null },
+    };
+    try emit(ctx, .{ .computer_checkpoint = reached });
 }
 
 /// Carries out what a driver's answer means for the operation that did `work`. Every row the
@@ -905,7 +919,7 @@ fn finish(ctx: *Ctx, work: *const Work, outcome: moves.Outcome) Error!void {
             // Restored or not, the computer is in the state it was in.
             try setComputerState(ctx, w.computer, w.before);
             switch (outcome) {
-                .done => try reachCheckpoint(ctx, w.computer, w.checkpoint),
+                .done => try reachCheckpoint(ctx, w.computer, w.checkpoint, .gone_back),
                 .failed => {},
             }
         },
@@ -972,7 +986,7 @@ fn finish(ctx: *Ctx, work: *const Work, outcome: moves.Outcome) Error!void {
             .failed => {},
         },
         .create_checkpoint => |*w| switch (outcome) {
-            .done => try reachCheckpoint(ctx, w.computer, w.checkpoint),
+            .done => try reachCheckpoint(ctx, w.computer, w.checkpoint, .{ .taken = w.label }),
             .failed => {
                 // A checkpoint that was never made is never restored or forked.
                 if (state.failed_checkpoints.isFull()) state.failed_checkpoints.orderedRemove(0);
@@ -1011,8 +1025,9 @@ fn observation(ctx: *Ctx, o: *const input.Observation) Error!void {
             if (state.links.isFull()) {
                 // The oldest pending link makes room, and says so.
                 const oldest = state.links.items[0].id;
+                const computer = state.links.items[0].computer;
                 state.links.orderedRemove(0);
-                try emit(ctx, .{ .link_resolved = .{ .link = oldest, .outcome = .expired } });
+                try emit(ctx, .{ .link_resolved = .{ .link = oldest, .outcome = .expired, .computer = computer } });
             }
             const row: api.LinkRow = .{
                 .id = try nextId(ids.LinkId, &state.next.link),
@@ -1080,8 +1095,9 @@ fn clock(ctx: *Ctx, c: input.Clock) Error!void {
     while (i < state.links.len and expired_now < limits.link_expiries_per_tick) {
         if (expired(state, &state.links.items[i])) {
             const id = state.links.items[i].id;
+            const computer = state.links.items[i].computer;
             state.links.orderedRemove(i);
-            try emit(ctx, .{ .link_resolved = .{ .link = id, .outcome = .expired } });
+            try emit(ctx, .{ .link_resolved = .{ .link = id, .outcome = .expired, .computer = computer } });
             expired_now += 1;
         } else {
             i += 1;

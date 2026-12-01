@@ -367,7 +367,7 @@ fn runtimeWork(gpa: std.mem.Allocator, ops: *const sys.Sys) !void {
     var hosts: api.SecretHosts = .{};
     try hosts.append(try api.Host.init("api.github.com"));
     try c.call(.{ .secrets = .{ .add = .{ .name = try api.SecretName.init("github"), .allowed_hosts = hosts, .value = try api.SecretValue.init(value) } } });
-    // A checkpoint with a label: the record learns it from the effect, until its line is written.
+    // A checkpoint with a label, still being made when the engine stops.
     try c.call(.{ .checkpoints = .{ .create = .{ .computer = main, .label = try api.Label.init("first") } } });
     try c.call(.{ .network = .{ .allow_host = .{ .computer = main, .host = try api.Host.init("pypi.org") } } });
     // A URL that holds the value: the vault takes it out. A word the runtime drops for want of
@@ -376,13 +376,23 @@ fn runtimeWork(gpa: std.mem.Allocator, ops: *const sys.Sys) !void {
     if (rt.stats.dropped != 0) return error.OutOfMemory;
     try testing.expectEqual(@as(u64, 1), rt.stats.redacted);
     try rt.tick(try ops.awakeNs(), &c.sink);
-    // The start after a clean stop learns the checkpoint under way and its label again.
+    // Made after the start that follows a clean stop: its event carries its label, which its
+    // line is made from.
     open = false;
     rt.close(.clean);
     try rt.open(gpa, ops, .{ .data = "/data", .segment_size_max = 600 });
     open = true;
     try c.drive();
-    try testing.expectEqual(@as(u32, 0), rt.recording.labels.count());
+    var seq = rt.state().ring.last;
+    const reached = while (seq > 0) : (seq -= 1) {
+        const r = rt.state().ring.get(seq) orelse break null;
+        switch (r.event) {
+            .computer_checkpoint => |e| break e,
+            else => {},
+        }
+    } else null;
+    try testing.expectEqualStrings("first", reached.?.label.?.slice());
+    try testing.expect(reached.?.taken);
 }
 
 test "the runtime: a start, every input that allocates, a stop and a start again, every allocation failed" {

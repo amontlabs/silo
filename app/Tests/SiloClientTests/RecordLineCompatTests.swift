@@ -31,8 +31,8 @@ func onSmallStack<T: Sendable>(_ body: @escaping @Sendable () -> T) -> T? {
     static let zeros = String(repeating: "0", count: 64)
     static let history = "0000000000000000000000000000abcd"
 
-    static func line(source: String, is isText: String = "fact", kind: String, fields: String = "") -> String {
-        #"{"v":1,"seq":1,"prev":"\#(zeros)","time":"2026-11-28T10:00:00.000000000Z","computer":"c2","source":\#(source),"is":"\#(isText)","kind":"\#(kind)"\#(fields)}"#
+    static func line(scope: String = "c2", source: String, is isText: String = "fact", kind: String, fields: String = "") -> String {
+        #"{"v":1,"seq":1,"prev":"\#(zeros)","time":"2026-11-28T10:00:00.000000000Z","computer":"\#(scope)","source":\#(source),"is":"\#(isText)","kind":"\#(kind)"\#(fields)}"#
     }
 
     /// Records keep their own version, 1, whatever the protocol's (`old-records-stay-readable`).
@@ -100,6 +100,38 @@ func onSmallStack<T: Sendable>(_ body: @escaping @Sendable () -> T) -> T? {
             source: #"{"engine_event":3,"history":"\#(Self.history)"}"#, kind: "operation_started",
             fields: #","op":1,"computer_id":2,"port_kind":"forward","holds_computer":true"#))
         #expect(throws: SiloError.self) { try wrong.engineEvent() }
+    }
+
+    /// `link_resolved`, `port_state`, `port_closed` and `operation_finished` name their computer
+    /// in every scope. Older lines of a computer's record, written without it, take it from their
+    /// scope; a line's own is never replaced.
+    @Test func linkPortAndFinishedLinesNameTheirComputer() throws {
+        let source = #"{"engine_event":3,"history":"\#(Self.history)"}"#
+        let cases: [(kind: String, fields: String, event: (UInt64) -> SiloEvent)] = [
+            ("link_resolved", #","link":5,"outcome":"approved""#, { .linkResolved(link: 5, outcome: .approved, computer: $0) }),
+            ("port_state", #","port":6,"state":"open""#, { .portState(port: 6, state: .open, computer: $0) }),
+            ("port_closed", #","port":6"#, { .portClosed(port: 6, computer: $0) }),
+            ("operation_finished", #","op":4,"outcome":{"kind":"done"}"#, { .operationFinished(op: 4, outcome: .done, computer: $0) }),
+        ]
+        for c in cases {
+            let named = c.fields + #","computer_id":2"#
+            for (scope, fields) in [("c2", c.fields), ("c2", named), ("engine", named)] {
+                let line = try RecordLine.decode(line: Self.line(scope: scope, source: source, kind: c.kind, fields: fields))
+                #expect(try line.engineEvent() == c.event(2), "\(c.kind) in \(scope): \(fields)")
+            }
+            // A line that names another computer than its scope keeps the one it names.
+            let other = try RecordLine.decode(line: Self.line(source: source, kind: c.kind, fields: c.fields + #","computer_id":3"#))
+            #expect(try other.engineEvent() == c.event(3), "\(c.kind)")
+        }
+        // An operation about no computer names none, in the engine's own record.
+        let none = try RecordLine.decode(line: Self.line(scope: "engine", source: source, kind: "operation_finished", fields: #","op":4,"outcome":{"kind":"done"},"computer_id":null"#))
+        #expect(try none.engineEvent() == .operationFinished(op: 4, outcome: .done, computer: nil))
+        // An older line of the engine's own record names no computer: a link's or a port's does
+        // not read as its event.
+        for c in cases.prefix(3) {
+            let old = try RecordLine.decode(line: Self.line(scope: "engine", source: source, kind: c.kind, fields: c.fields))
+            #expect(throws: SiloError.self, "\(c.kind)") { try old.engineEvent() }
+        }
     }
 
     @Test func prevIsSixtyFourLowercaseHexDigits() {

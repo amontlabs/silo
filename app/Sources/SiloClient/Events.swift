@@ -44,12 +44,14 @@ public enum SiloEvent: Hashable, Sendable, Decodable {
     case secretDetached(secret: UInt64, computer: UInt64)
     case secretDeleted(secret: UInt64)
     case linkRequested(LinkRow)
-    case linkResolved(link: UInt64, outcome: LinkOutcome)
+    /// `computer` in these four is the computer the link, port or operation is about; only an
+    /// operation about no computer, such as deleting a secret, has none.
+    case linkResolved(link: UInt64, outcome: LinkOutcome, computer: UInt64)
     case portOpening(PortRow)
-    case portState(port: UInt64, state: PortState)
-    case portClosed(port: UInt64)
+    case portState(port: UInt64, state: PortState, computer: UInt64)
+    case portClosed(port: UInt64, computer: UInt64)
     case operationStarted(OperationStarted)
-    case operationFinished(op: UInt64, outcome: OperationOutcome)
+    case operationFinished(op: UInt64, outcome: OperationOutcome, computer: UInt64?)
 
     public struct CallRefused: Hashable, Sendable, Decodable {
         public let session: UInt64
@@ -81,11 +83,15 @@ public enum SiloEvent: Hashable, Sendable, Decodable {
         public let op: UInt64?
     }
 
-    /// A computer is now at `checkpoint`; `parent` is the one it was at before, if any.
+    /// A computer is now at `checkpoint`; `parent` is the one it was at before, if any. `taken`
+    /// says the checkpoint was just taken, rather than gone back to; `label` is the text a
+    /// checkpoint just taken was asked for with.
     public struct ComputerCheckpoint: Hashable, Sendable, Decodable {
         public let computer: UInt64
         public let checkpoint: UInt64
         public let parent: UInt64?
+        public let taken: Bool
+        public let label: String?
     }
 
     public struct OperationStarted: Hashable, Sendable, Decodable {
@@ -134,10 +140,10 @@ public enum SiloEvent: Hashable, Sendable, Decodable {
     private struct SecretHost: Decodable { let secret: UInt64; let host: String }
     private struct Detach: Decodable { let secret: UInt64; let computer: UInt64 }
     private struct SecretRef: Decodable { let secret: UInt64 }
-    private struct LinkResolved: Decodable { let link: UInt64; let outcome: LinkOutcome }
-    private struct PortStateChanged: Decodable { let port: UInt64; let state: PortState }
-    private struct PortRef: Decodable { let port: UInt64 }
-    private struct OperationFinished: Decodable { let op: UInt64; let outcome: OperationOutcome }
+    private struct LinkResolved: Decodable { let link: UInt64; let outcome: LinkOutcome; let computer: UInt64 }
+    private struct PortStateChanged: Decodable { let port: UInt64; let state: PortState; let computer: UInt64 }
+    private struct PortClosed: Decodable { let port: UInt64; let computer: UInt64 }
+    private struct OperationFinished: Decodable { let op: UInt64; let outcome: OperationOutcome; let computer: UInt64? }
 
     /// `{"kind":"<case>","data":{...}}`.
     public init(from decoder: any Decoder) throws {
@@ -182,16 +188,18 @@ public enum SiloEvent: Hashable, Sendable, Decodable {
         case .linkRequested: self = .linkRequested(try data(LinkRow.self))
         case .linkResolved:
             let d = try data(LinkResolved.self)
-            self = .linkResolved(link: d.link, outcome: d.outcome)
+            self = .linkResolved(link: d.link, outcome: d.outcome, computer: d.computer)
         case .portOpening: self = .portOpening(try data(PortRow.self))
         case .portState:
             let d = try data(PortStateChanged.self)
-            self = .portState(port: d.port, state: d.state)
-        case .portClosed: self = .portClosed(port: try data(PortRef.self).port)
+            self = .portState(port: d.port, state: d.state, computer: d.computer)
+        case .portClosed:
+            let d = try data(PortClosed.self)
+            self = .portClosed(port: d.port, computer: d.computer)
         case .operationStarted: self = .operationStarted(try data(OperationStarted.self))
         case .operationFinished:
             let d = try data(OperationFinished.self)
-            self = .operationFinished(op: d.op, outcome: d.outcome)
+            self = .operationFinished(op: d.op, outcome: d.outcome, computer: d.computer)
         }
     }
 }

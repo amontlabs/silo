@@ -343,13 +343,6 @@ pub fn keepRepeatedValue(state: *const core.State, vault: *Vault, reply: api.Rep
         .refused => {},
     }
 }
-
-/// Learns the label of every checkpoint the input asked for, so its line can carry it, once the
-/// input is durable and before its effects leave.
-pub fn noteEffects(recording: *recording_mod.Recording, outputs: *const core.Outputs) RecordError!void {
-    for (outputs.effects.constSlice()) |*row| try recording.noteEffect(row);
-}
-
 // ---------------------------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------------------------

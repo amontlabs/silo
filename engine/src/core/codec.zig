@@ -1,13 +1,15 @@
-//! The engine's saved formats (`formats-carry-versions`): a saved state, of version 3, and a slot
+//! The engine's saved formats (`formats-carry-versions`): a saved state, of version 4, and a slot
 //! of the log, of version 1. Both start with their format's version, carry a SHA-256 checksum,
 //! and encode every field explicitly through the protocol's codec, never as raw memory. A reader
 //! states the formats it reads and refuses any other with a named error.
 //!
-//! The saved state is version 3: a computer's row holds the computer and the checkpoint it was
-//! forked from, and no role. Version 2 held a role, and version 1 kept a session's last call and
-//! each operation under way in another layout; a state saved as either is refused by name, never
-//! read as damage. The engine's working state may be rebuilt (`formats-carry-versions`); the
-//! record never is.
+//! The saved state is version 4: the events of its ring name their computer and, for a checkpoint
+//! reached, whether it was taken and its label. Version 3, which held the same rows, had events
+//! without them. Version 3 also gave a computer's row the computer and the checkpoint it was
+//! forked from in place of a role, which version 2 held; version 1 kept a session's last call and
+//! each operation under way in another layout. A state saved as any of them is refused by name,
+//! never read as damage. The engine's working state may be rebuilt (`formats-carry-versions`);
+//! the record never is.
 
 const std = @import("std");
 const api = @import("../protocol/api.zig");
@@ -24,8 +26,8 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 const State = state_mod.State;
 
 /// The format of the saved state this build writes, and the ones it reads.
-pub const state_format_version: u16 = 3;
-pub const state_formats_read = [_]u16{3};
+pub const state_format_version: u16 = 4;
+pub const state_formats_read = [_]u16{4};
 /// The format of a slot of the log this build writes, and the ones it reads.
 pub const slot_format_version: u16 = 1;
 pub const slot_formats_read = [_]u16{1};

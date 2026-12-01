@@ -37,6 +37,9 @@ pub const Options = struct {
     /// For tests: stop as a crash would, right after this many inputs were flushed, before the
     /// last one's answer leaves and before its record lines are written.
     crash_after_flushes: ?u64 = null,
+    /// A fault planted for the loop's simulator, to show its check of stops catches it: see
+    /// `Recording.Options`. Never set in the engine.
+    unlabelled_catch_up: bool = false,
 };
 
 pub const OpenError = store_mod.OpenError || recorder.OpenError || error{ OutOfMemory, RecordAheadOfEngine };
@@ -100,7 +103,7 @@ pub const Runtime = struct {
         errdefer rt.store.deinit();
         rt.vault = try secret_vault.Vault.init(gpa);
         errdefer rt.vault.deinit();
-        rt.recording = try recording_mod.Recording.openWithOptions(gpa, &rt.dir, &rt.vault, @backingInt(rt.store.state.history), .{ .segment_size_max = opts.segment_size_max });
+        rt.recording = try recording_mod.Recording.openWithOptions(gpa, &rt.dir, &rt.vault, @backingInt(rt.store.state.history), .{ .segment_size_max = opts.segment_size_max, .unlabelled_catch_up = opts.unlabelled_catch_up });
         errdefer rt.recording.close();
         try rt.recording.catchUp(rt.store.state, rt.store.last_wall_ns);
         rt.awake_base = rt.store.state.awake_ns;
@@ -246,10 +249,9 @@ pub const Runtime = struct {
         try inputs.followAndRecord(st, &rt.vault, &rt.recording, rt.outputs.events, secret_value, wall_ns);
     }
 
-    /// Once an input is durable and its caller answered: the labels of the checkpoints it asked
-    /// for, its events and effects, and a save when one is due.
+    /// Once an input is durable and its caller answered: its events and effects, and a save when
+    /// one is due.
     fn publish(rt: *Runtime, sink: anytype) InputError!void {
-        try inputs.noteEffects(&rt.recording, rt.outputs);
         sink.publish(rt.outputs);
         const saves = rt.store.save;
         try rt.store.saveIfDue();
@@ -431,4 +433,75 @@ test "a short value only the engine's own words hold is kept" {
     try c.drive();
     for ([_][2][]const u8{ .{ "digit", "1" }, .{ "word", "fact" } }) |sv| _ = try c.accepted(try addSecret(sv[0], &.{"pypi.org"}, sv[1]));
     try testing.expectEqual(@as(usize, 3), c.rt.vault.count());
+}
+
+/// Makes the engine stop as a crash would, right after the next input's slot is flushed and
+/// before its record lines are written.
+fn crashAfterNextFlush(c: *Caller) void {
+    c.rt.crash_after_flushes = c.rt.stats.inputs_flushed + 1;
+}
+
+/// The machine stops with the engine, then the engine starts again and catches its record up.
+fn restartAfterCrash(c: *Caller) !void {
+    c.sim.crash();
+    c.rt.close(.crash);
+    c.sim.restart();
+    try c.rt.open(testing.allocator, &c.ops, .{ .data = "/data" });
+}
+
+/// The lines of the record of `computer` that hold `needle`.
+fn countLines(c: *Caller, computer: api.ComputerId, needle: []const u8) !usize {
+    var buf: sys.PathBuf = undefined;
+    const dir = try sys.pathZ(&buf, "{s}/c{d}", .{ c.rt.recording.rootZ(), @backingInt(computer) });
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    _ = try recorder.queryWithSys(testing.allocator, &c.ops, dir, @backingInt(computer), .{}, &out);
+    var n: usize = 0;
+    var it = std.mem.splitScalar(u8, out.items, '\n');
+    while (it.next()) |line| n += @intFromBool(std.mem.indexOf(u8, line, needle) != null);
+    return n;
+}
+
+test "a checkpoint taken keeps its label when the engine stops between its slot and its lines" {
+    const c = try testing.allocator.create(Caller);
+    defer testing.allocator.destroy(c);
+    try c.open();
+    defer c.close();
+    const main = (try c.accepted(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } })).computer.computer;
+    try c.drive();
+    _ = try c.accepted(.{ .checkpoints = .{ .create = .{ .computer = main, .label = try api.Label.init("before tests") } } });
+    crashAfterNextFlush(c);
+    try testing.expectError(error.Crashed, c.drive());
+    try restartAfterCrash(c);
+    const want = "\"kind\":\"computer_checkpoint\",\"computer_id\":1,\"checkpoint\":1,\"parent\":null,\"taken\":true,\"label\":\"before tests\"";
+    if (try countLines(c, main, want) != 1) {
+        std.debug.print("no line `{s}` in the record of main\n", .{want});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "a checkpoint taken is told taken, in its computer's record, when its start left the ring before a stop" {
+    const c = try testing.allocator.create(Caller);
+    defer testing.allocator.destroy(c);
+    try c.open();
+    defer c.close();
+    const main = (try c.accepted(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } })).computer.computer;
+    try c.drive();
+    _ = try c.accepted(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+    // While the checkpoint is being made, the ring turns over: its `operation_started` leaves it.
+    const started = c.rt.state().ring.last;
+    while (c.rt.state().ring.last - started <= core.events.capacity) {
+        try c.rt.call(.host, Caller.header(.register, 0, 0, ""), "", c.sink());
+    }
+    crashAfterNextFlush(c);
+    try testing.expectError(error.Crashed, c.drive());
+    try restartAfterCrash(c);
+    const taken = "\"kind\":\"computer_checkpoint\",\"computer_id\":1,\"checkpoint\":1,\"parent\":null,\"taken\":true";
+    const finished = "\"kind\":\"operation_finished\"";
+    const got = .{ try countLines(c, main, taken), try countLines(c, main, finished) };
+    // The setup's operation and the checkpoint's each finished once.
+    if (got[0] != 1 or got[1] != 2) {
+        std.debug.print("main's record holds {d} checkpoint taken and {d} operations finished, of 1 and 2\n", .{ got[0], got[1] });
+        return error.TestUnexpectedResult;
+    }
 }

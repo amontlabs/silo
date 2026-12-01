@@ -212,8 +212,9 @@ test "a record ahead of the engine's log stops the start" {
 }
 
 test "a saved state of a later or an earlier format is refused by name" {
-    // 2 is the layout of before computers were peers, which held a role; 4 is a later one.
-    for ([_]u16{ 2, 4 }) |format| {
+    // 2 is the layout of before computers were peers, which held a role; 3 is the one whose
+    // events did not name their computer; 5 is a later one.
+    for ([_]u16{ 2, 3, 5 }) |format| {
         var mock: drivers.MockDriver = .{};
         var tmp = try support.TmpDir.make("eng-format");
         defer tmp.remove();
@@ -443,8 +444,11 @@ test "a checkpoint that fails leaves no label behind" {
     }
     _ = mock.release(.{ .failed = .failed });
     try support.waitIdle(tmp.path());
-    try testing.expectEqual(@as(u32, 0), r.engine.rt.recording.labels.count());
-    try testing.expectEqual(@as(u32, 0), r.engine.rt.recording.checkpoint_ops.count());
+    // The label goes with its operation: only a checkpoint taken has a line, and it carries its
+    // own label. No line of the record holds this one.
+    var record_buf: sys.PathBuf = undefined;
+    var found_buf: sys.PathBuf = undefined;
+    try testing.expectEqual(@as(?[]const u8, null), try support.findInFiles(gpa, try tmp.sub(&record_buf, "record"), "doomed", &found_buf));
     engine_stopped = true;
     try r.stop(gpa);
 }

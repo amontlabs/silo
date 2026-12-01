@@ -723,6 +723,8 @@ fn operationsStartAndFinishOnce(t: *const Transition, its_case: *bool) ?[]const 
                 finished += 1;
                 const op = ended orelse return "an operation finished that no driver's result names";
                 if (op.id != e.op) return "another operation finished than the one its driver answered";
+                const about = op.computer();
+                if (!same.eql(?ids.ComputerId, &e.computer, &about)) return "an operation finished names another computer than the one it was about";
                 if (rowOf(&t.after.operations, e.op) != null) return "an operation that finished is still under way";
                 const result = resultOf(t) orelse return "an operation finished that no driver's result names";
                 const expected: api.OperationOutcome = switch (result.outcome) {
@@ -991,8 +993,14 @@ fn checkpointsKeepTheirLineage(t: *const Transition, its_case: *bool) ?[]const u
                     .failed => return "a computer reached a checkpoint its driver failed to make or restore",
                 }
                 switch (op.work) {
-                    .create_checkpoint => |*w| if (w.computer != e.computer or w.checkpoint != e.checkpoint) return "a computer reached another checkpoint than the one made",
-                    .restore => |w| if (w.computer != e.computer or w.checkpoint != e.checkpoint) return "a computer reached another checkpoint than the one restored",
+                    .create_checkpoint => |*w| {
+                        if (w.computer != e.computer or w.checkpoint != e.checkpoint) return "a computer reached another checkpoint than the one made";
+                        if (!e.taken or !same.eql(?api.Label, &e.label, &w.label)) return "a checkpoint made is not told taken, with the label it was asked for";
+                    },
+                    .restore => |w| {
+                        if (w.computer != e.computer or w.checkpoint != e.checkpoint) return "a computer reached another checkpoint than the one restored";
+                        if (e.taken or e.label != null) return "a checkpoint gone back to is told taken, or with a label";
+                    },
                     .setup, .fork, .control, .set_mode, .allow_host, .revoke_host, .attach_secret => return "a computer reached a checkpoint no driver made or restored",
                     .detach_secret, .delete_secret, .open_link, .open_link_and_callback, .open_port, .close_port => return "a computer reached a checkpoint no driver made or restored",
                 }
@@ -1125,6 +1133,21 @@ fn portsAreUniqueAndNoneLeaks(t: *const Transition, its_case: *bool) ?[]const u8
     const ports = t.after.ports.constSlice();
     // A state that holds a port, or an input that removes a computer.
     if (ports.len != 0) its_case.* = true;
+    // An event about a port names the computer the port belongs to.
+    var it = eventsOf(t);
+    while (it.next()) |record| {
+        const port: ids.PortId, const computer: ids.ComputerId = switch (record.event) {
+            .port_state => |e| .{ e.port, e.computer },
+            .port_closed => |e| .{ e.port, e.computer },
+            .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped => continue,
+            .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .secret_added, .secret_host => continue,
+            .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_opening => continue,
+            .operation_started, .operation_finished => continue,
+        };
+        its_case.* = true;
+        const was = rowOf(&t.before.ports, port) orelse return "an event names a port the state did not hold";
+        if (was.computer != computer) return "an event about a port names another computer than the port's";
+    }
     for (ports, 0..) |*p, i| {
         for (ports[0..i]) |*earlier| {
             if (earlier.host_port == p.host_port) return "two ports hold one port of your Mac";
@@ -1249,6 +1272,7 @@ fn linksResolveOnce(t: *const Transition, its_case: *bool) ?[]const u8 {
             .link_resolved => |e| {
                 its_case.* = true;
                 const was = rowOf(&t.before.links, e.link) orelse return "a link that was not pending was resolved";
+                if (e.computer != was.computer) return "a resolved link names another computer than its own";
                 if (rowOf(&t.after.links, e.link) != null) return "a resolved link is still pending";
                 switch (e.outcome) {
                     .approved => {
@@ -1789,6 +1813,9 @@ const Change = struct {
     computer: ?ids.ComputerId = null,
     state: ?api.ComputerState = null,
     checkpoint: ?ids.CheckpointId = null,
+    /// Of the checkpoint reached: whether it was just taken, and the label it was asked for with.
+    checkpoint_taken: bool = false,
+    checkpoint_label: ?api.Label = null,
     network_mode: ?api.NetworkMode = null,
     host_allowed: ?*const api.Host = null,
     host_revoked: ?*const api.Host = null,
@@ -1800,7 +1827,7 @@ const Change = struct {
     /// A port that is added, being opened.
     port_added: ?api.PortRow = null,
     port_state: ?api.PortStateChanged = null,
-    port_closed: ?ids.PortId = null,
+    port_closed: ?api.PortClosed = null,
     /// A checkpoint is handed out, to be made.
     checkpoint_handed_out: bool = false,
     /// A checkpoint whose creation failed is remembered.
@@ -2067,7 +2094,7 @@ fn portsAre(t: *const Transition, c: *const Change) bool {
             if (gone == was.computer) continue;
         }
         if (c.port_closed) |gone| {
-            if (gone == was.id) {
+            if (gone.port == was.id) {
                 named += 1;
                 continue;
             }
@@ -2149,7 +2176,7 @@ fn tells(t: *const Transition, c: *const Change) bool {
         if (c.checkpoint) |checkpoint| {
             // A fork that has no checkpoint of its own yet is at the one it was made from.
             const parent: ?ids.CheckpointId = if (rowOf(&t.before.computers, computer)) |was| was.last_checkpoint orelse was.parent_checkpoint else null;
-            told.next(.{ .computer_checkpoint = .{ .computer = computer, .checkpoint = checkpoint, .parent = parent } });
+            told.next(.{ .computer_checkpoint = .{ .computer = computer, .checkpoint = checkpoint, .parent = parent, .taken = c.checkpoint_taken, .label = c.checkpoint_label } });
         }
         if (c.network_mode) |mode| told.next(.{ .network_mode = .{ .computer = computer, .mode = mode } });
         if (c.host_allowed) |host| told.next(.{ .host_allowed = .{ .computer = computer, .host = host.* } });
@@ -2165,7 +2192,7 @@ fn tells(t: *const Transition, c: *const Change) bool {
     if (c.secret_deleted) |secret| told.next(.{ .secret_deleted = .{ .secret = secret } });
     if (c.port_added) |new| told.next(.{ .port_opening = new });
     if (c.port_state) |changed| told.next(.{ .port_state = changed });
-    if (c.port_closed) |port| told.next(.{ .port_closed = .{ .port = port } });
+    if (c.port_closed) |closed| told.next(.{ .port_closed = closed });
     if (startedBy(t.before, c)) |*op| told.next(.{ .operation_started = .{
         .op = op.id,
         .computer = op.computer(),
@@ -2273,7 +2300,7 @@ fn acceptedAs(before: *const Before, call: *const input.Call, c: *Change) ?api.A
         },
         .links_approve => |a| {
             const link = rowOf(&before.links, a.link) orelse return null;
-            c.link = .{ .link = a.link, .outcome = .approved };
+            c.link = .{ .link = a.link, .outcome = .approved, .computer = link.computer };
             const open: core.effects.OpenLink = .{ .link = link.id, .computer = link.computer, .url = link.url };
             // A callback takes its own number on your Mac.
             if (link.callback_port) |callback| {
@@ -2292,8 +2319,8 @@ fn acceptedAs(before: *const Before, call: *const input.Call, c: *Change) ?api.A
             return .{ .link = .{ .op = op, .link = a.link } };
         },
         .links_deny => |a| {
-            if (rowOf(&before.links, a.link) == null) return null;
-            c.link = .{ .link = a.link, .outcome = .denied };
+            const link = rowOf(&before.links, a.link) orelse return null;
+            c.link = .{ .link = a.link, .outcome = .denied, .computer = link.computer };
             return .{ .link_denied = a.link };
         },
         .ports_open => |a| {
@@ -2310,7 +2337,7 @@ fn acceptedAs(before: *const Before, call: *const input.Call, c: *Change) ?api.A
         },
         .ports_close => |a| {
             const port = rowOf(&before.ports, a.port) orelse return null;
-            c.port_state = .{ .port = a.port, .state = .closing };
+            c.port_state = .{ .port = a.port, .state = .closing, .computer = port.computer };
             c.started = .{ .close_port = .{ .port = a.port, .computer = port.computer, .port_finished = false } };
             return .{ .op = op };
         },
@@ -2332,11 +2359,11 @@ fn acceptedCallDoesWhatItAnswers(t: *const Transition, its_case: *bool) ?[]const
 }
 
 /// A port's opening ended. A one-shot port that already forwarded its response closes.
-fn portOpened(c: *Change, port: ids.PortId, port_finished: bool, done: bool) void {
+fn portOpened(c: *Change, port: ids.PortId, computer: ids.ComputerId, port_finished: bool, done: bool) void {
     if (done and !port_finished) {
-        c.port_state = .{ .port = port, .state = .open };
+        c.port_state = .{ .port = port, .state = .open, .computer = computer };
     } else {
-        c.port_closed = port;
+        c.port_closed = .{ .port = port, .computer = computer };
     }
 }
 
@@ -2346,7 +2373,7 @@ fn endsAs(before: *const Before, op: *const Operation, outcome: core.effects.Dri
     var c: Change = .{ .ended = .{ .op = op.id, .outcome = switch (outcome) {
         .ok => .done,
         .failed => |failure| .{ .failed = failure.code() },
-    } } };
+    }, .computer = op.computer() } };
     const done = switch (outcome) {
         .ok => true,
         .failed => false,
@@ -2399,17 +2426,21 @@ fn endsAs(before: *const Before, op: *const Operation, outcome: core.effects.Dri
         .create_checkpoint => |*w| {
             c.computer = w.computer;
             c.hold = .released;
-            if (done) c.checkpoint = w.checkpoint else c.checkpoint_failed = w.checkpoint;
+            if (done) {
+                c.checkpoint = w.checkpoint;
+                c.checkpoint_taken = true;
+                c.checkpoint_label = w.label;
+            } else c.checkpoint_failed = w.checkpoint;
         },
         // The link left its table when it was approved.
         .open_link => {},
-        .open_link_and_callback => |*w| portOpened(&c, w.port.port, w.port_finished, done),
-        .open_port => |*w| portOpened(&c, w.port.port, w.port_finished, done),
+        .open_link_and_callback => |*w| portOpened(&c, w.port.port, w.port.computer, w.port_finished, done),
+        .open_port => |*w| portOpened(&c, w.port.port, w.port.computer, w.port_finished, done),
         // A port that already forwarded its one response closes all the same.
         .close_port => |w| if (done or w.port_finished) {
-            c.port_closed = w.port;
+            c.port_closed = .{ .port = w.port, .computer = w.computer };
         } else {
-            c.port_state = .{ .port = w.port, .state = .open };
+            c.port_state = .{ .port = w.port, .state = .open, .computer = w.computer };
         },
     }
     return c;

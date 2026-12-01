@@ -122,7 +122,7 @@ extension FFI {
             let computer = try #require(setup.computer)
             let op = try #require(setup.op)
             let events = try Self.follow(client) { seen in
-                seen.contains { if case .operationFinished(op, _) = $0.event { true } else { false } }
+                seen.contains { if case .operationFinished(op, _, _) = $0.event { true } else { false } }
             }
             #expect(events.first?.event.kind == .computerAdded)
             #expect(events.allSatisfy { $0.seq > snapshot.seq })
@@ -184,7 +184,7 @@ extension FFI {
             let deleted = try client.secretsDelete(secret: secret)
             let deleteOp = try #require(deleted.op)
             _ = try Self.follow(client) { seen in
-                seen.contains { $0.event == .operationFinished(op: deleteOp, outcome: .done) }
+                seen.contains { $0.event == .operationFinished(op: deleteOp, outcome: .done, computer: nil) }
             }
             // Every call reaches the engine and comes back with an answer or a named refusal.
             for (name, call) in FFI.everyCall {

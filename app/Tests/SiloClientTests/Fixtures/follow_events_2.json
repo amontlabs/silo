@@ -1,1 +1,1 @@
-{"v":2,"events":[{"seq":4,"ends_input":false,"event":{"kind":"computer_dropped","data":{"computer":1}}},{"seq":5,"ends_input":true,"event":{"kind":"operation_finished","data":{"op":1,"outcome":{"kind":"failed","data":"driver_failed"}}}}]}
+{"v":2,"events":[{"seq":4,"ends_input":false,"event":{"kind":"computer_dropped","data":{"computer":1}}},{"seq":5,"ends_input":true,"event":{"kind":"operation_finished","data":{"op":1,"outcome":{"kind":"failed","data":"driver_failed"},"computer":1}}}]}

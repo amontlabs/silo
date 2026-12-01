@@ -1,6 +1,8 @@
 //! What the engine writes to the record: every event goes to the engine's scope, and every event
 //! about a computer also to that computer's scope. Each line names its event by number and
-//! history, so after a stop the events a scope missed are written again from the ring, once.
+//! history, so after a stop the events a scope missed are written again from the ring, once. A
+//! line is made from its event alone, which names its computer and all the line says, so the
+//! lines written again after a stop are those the engine would have written before it.
 //!
 //! Each history has a directory of its own, `record/h<history>/`, holding `engine/` and
 //! `c<id>/`: a rebuilt engine starts a new history, and never mixes its computers, checkpoints
@@ -22,8 +24,6 @@ const core = engine.core;
 const sys = io.sys;
 const json = io.json;
 
-const OpInfo = struct { computer: ?u64, kind: api.OperationKind };
-
 /// The most segment files of computers' scopes held open at once; the others are opened again
 /// when they are next written.
 pub const open_scopes_max = 16;
@@ -41,20 +41,20 @@ pub const Recording = struct {
     /// When each computer's scope was last written, to close the least used.
     used: std.AutoHashMapUnmanaged(u64, u64) = .empty,
     tick: u64 = 0,
-    links: std.AutoHashMapUnmanaged(u64, u64) = .empty,
-    ports: std.AutoHashMapUnmanaged(u64, u64) = .empty,
-    ops: std.AutoHashMapUnmanaged(u64, OpInfo) = .empty,
-    labels: std.AutoHashMapUnmanaged(u64, api.Label) = .empty,
-    /// The checkpoint each `create_checkpoint` operation under way makes, so its label goes when
-    /// the operation ends, whether it made it or failed.
-    checkpoint_ops: std.AutoHashMapUnmanaged(u64, u64) = .empty,
     /// The size past which each scope begins a new segment.
     segment_size_max: u64 = recorder.segment_size_max_default,
+    /// `Options.unlabelled_catch_up`.
+    unlabelled_catch_up: bool = false,
 
     pub const Options = struct {
         /// A segment is closed and the next one begun past this size: small, for a test that
         /// rotates segments often.
         segment_size_max: u64 = recorder.segment_size_max_default,
+        /// A fault planted for the loop's simulator, to show its check of stops catches it: a
+        /// catch-up writes each checkpoint's line without its label, as a line made from what
+        /// the process held, which a stop took away, rather than from its event alone. Never set
+        /// in the engine.
+        unlabelled_catch_up: bool = false,
     };
 
     pub const OpenError = recorder.OpenError;
@@ -79,6 +79,7 @@ pub const Recording = struct {
             .root_len = 0,
             .engine_scope = undefined,
             .segment_size_max = opts.segment_size_max,
+            .unlabelled_catch_up = opts.unlabelled_catch_up,
         };
         const ops = dir.ops;
         var rel_buf: [48]u8 = undefined;
@@ -126,11 +127,6 @@ pub const Recording = struct {
         }
         self.computers.deinit(self.gpa);
         self.used.deinit(self.gpa);
-        self.links.deinit(self.gpa);
-        self.ports.deinit(self.gpa);
-        self.ops.deinit(self.gpa);
-        self.labels.deinit(self.gpa);
-        self.checkpoint_ops.deinit(self.gpa);
     }
 
     fn filterText(ctx: *const anyopaque, gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]u8 {
@@ -162,20 +158,13 @@ pub const Recording = struct {
         return self.computers.get(computer);
     }
 
-    /// Learns the live links, ports, operations and checkpoint labels from the state, after a
-    /// start, then writes every event of the ring a scope has not written yet. A record that
+    /// Writes every event of the ring a scope has not written yet, after a start. A record that
     /// holds an event the state does not, of this history, stops the engine: the engine lost
     /// an input its record saw, and does not carry on as if it had not.
     pub fn catchUp(self: *Recording, state: *const core.State, wall_ns: i64) CatchUpError!void {
         if (self.engine_scope.last_engine_event > state.ring.last) return error.RecordAheadOfEngine;
         for (self.computers.values()) |s| {
             if (s.last_engine_event > state.ring.last) return error.RecordAheadOfEngine;
-        }
-        for (state.links.constSlice()) |*l| try self.links.put(self.gpa, @backingInt(l.id), @backingInt(l.computer));
-        for (state.ports.constSlice()) |*p| try self.ports.put(self.gpa, @backingInt(p.id), @backingInt(p.computer));
-        for (state.operations.constSlice()) |*o| {
-            try self.ops.put(self.gpa, @backingInt(o.id), .{ .computer = if (o.computer()) |c| @backingInt(c) else null, .kind = o.kind() });
-            try self.noteEffect(&o.effectRow());
         }
         if (state.ring.last == 0) return;
         var seq = state.ring.oldest();
@@ -188,19 +177,6 @@ pub const Recording = struct {
             }
             try self.recordInput(state, .{ .first = seq, .last = end }, true, wall_ns);
             seq = end + 1;
-        }
-    }
-
-    /// Remembers the label of a checkpoint asked for, so its line can carry it.
-    pub fn noteEffect(self: *Recording, row: *const core.EffectRow) WriteError!void {
-        switch (row.effect) {
-            .create_checkpoint => |e| if (e.label) |l| {
-                try self.labels.put(self.gpa, @backingInt(e.checkpoint), l);
-                try self.checkpoint_ops.put(self.gpa, @backingInt(row.op), @backingInt(e.checkpoint));
-            },
-            .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer => {},
-            .update_network_mode, .allow_host, .revoke_host, .attach_secret, .detach_secret, .delete_secret => {},
-            .restore_checkpoint, .fork_computer, .open_link, .open_link_and_callback, .open_port, .close_port => {},
         }
     }
 
@@ -218,44 +194,33 @@ pub const Recording = struct {
     fn recordInput(self: *Recording, state: *const core.State, range: core.EventRange, catching_up: bool, wall_ns: i64) (WriteError || OpenError)!void {
         const first = range.first;
         const last = range.last;
-        // The operation this input finished, if any: a checkpoint's line says which operation
-        // made it.
-        var finished: ?OpInfo = null;
-        var seq = first;
-        while (seq <= last) : (seq += 1) {
-            const r = state.ring.get(seq) orelse continue;
-            switch (r.event) {
-                .operation_finished => |e| finished = self.ops.get(@backingInt(e.op)),
-                .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .operation_started => {},
-            }
-        }
         self.tick += 1;
         var touched: std.ArrayList(*recorder.Scope) = .empty;
         defer touched.deinit(self.gpa);
         var dropped: std.ArrayList(u64) = .empty;
         defer dropped.deinit(self.gpa);
-        seq = first;
+        var unlabelled_buf: api.Event = undefined;
+        var seq = first;
         while (seq <= last) : (seq += 1) {
             const r = state.ring.get(seq) orelse continue;
-            const computer = self.computerOf(&r.event);
+            const event = if (catching_up and self.unlabelled_catch_up) unlabelled(&unlabelled_buf, &r.event) else &r.event;
+            const computer = computerOf(event);
             if (computer) |c| {
                 const scope = try self.scopeFor(c);
                 try self.used.put(self.gpa, c, self.tick);
                 if (!catching_up or scope.last_engine_event < seq) {
-                    try self.writeEvent(scope, wall_ns, seq, &r.event, finished);
+                    try self.writeEvent(scope, wall_ns, seq, event);
                     try addTouched(self.gpa, &touched, scope);
                 }
             }
             if (!catching_up or self.engine_scope.last_engine_event < seq) {
-                try self.writeEvent(&self.engine_scope, wall_ns, seq, &r.event, finished);
+                try self.writeEvent(&self.engine_scope, wall_ns, seq, event);
                 try addTouched(self.gpa, &touched, &self.engine_scope);
             }
-            switch (r.event) {
+            switch (event.*) {
                 .computer_dropped => |e| try dropped.append(self.gpa, @backingInt(e.computer)),
-                .computer_checkpoint => |e| _ = self.labels.remove(@backingInt(e.checkpoint)),
-                .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .network_mode, .host_allowed, .host_revoked, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished => {},
+                .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished => {},
             }
-            try self.learn(&r.event);
         }
         for (touched.items) |s| s.commit() catch |err| switch (err) {
             error.WriteFailed, error.LineTooLong => return error.WriteFailed,
@@ -293,83 +258,56 @@ pub const Recording = struct {
         try list.append(gpa, s);
     }
 
-    fn writeEvent(self: *Recording, scope: *recorder.Scope, wall_ns: i64, seq: u64, event: *const api.Event, finished: ?OpInfo) WriteError!void {
+    fn writeEvent(self: *Recording, scope: *recorder.Scope, wall_ns: i64, seq: u64, event: *const api.Event) WriteError!void {
         const Fields = struct {
             event: *const api.Event,
-            finished: ?OpInfo,
-            labels: *const std.AutoHashMapUnmanaged(u64, api.Label),
             filter: json.Filter,
 
             pub fn writeFields(f: @This(), jw: *json.Stringify) json.Error!void {
                 try writeEventFields(jw, f.event, f.filter);
-                switch (f.event.*) {
-                    .computer_checkpoint => |e| {
-                        const kind: ?api.OperationKind = if (f.finished) |o| o.kind else null;
-                        try jw.objectField("taken");
-                        try jw.write(if (kind) |k| takes(k) else false);
-                        try jw.objectField("label");
-                        if (f.labels.get(@backingInt(e.checkpoint))) |*l| try json.writeString(jw, l.slice(), f.filter) else try jw.write(null);
-                    },
-                    .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped, .network_mode, .host_allowed, .host_revoked, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished => {},
-                }
             }
         };
         scope.append(wall_ns, .fact, @tagName(std.meta.activeTag(event.*)), .{ .engine_event = .{ .seq = seq, .history = self.history } }, Fields{
             .event = event,
-            .finished = finished,
-            .labels = &self.labels,
             .filter = self.filter(),
         }) catch |err| switch (err) {
             error.WriteFailed, error.LineTooLong => return error.WriteFailed,
             error.OutOfMemory => return error.OutOfMemory,
         };
     }
-
-    fn learn(self: *Recording, event: *const api.Event) error{OutOfMemory}!void {
-        switch (event.*) {
-            .link_requested => |*e| try self.links.put(self.gpa, @backingInt(e.id), @backingInt(e.computer)),
-            .link_resolved => |e| _ = self.links.remove(@backingInt(e.link)),
-            .port_opening => |e| try self.ports.put(self.gpa, @backingInt(e.id), @backingInt(e.computer)),
-            .port_closed => |e| _ = self.ports.remove(@backingInt(e.port)),
-            .operation_started => |e| try self.ops.put(self.gpa, @backingInt(e.op), .{ .computer = if (e.computer) |c| @backingInt(c) else null, .kind = e.kind }),
-            .operation_finished => |e| {
-                _ = self.ops.remove(@backingInt(e.op));
-                if (self.checkpoint_ops.fetchRemove(@backingInt(e.op))) |kv| _ = self.labels.remove(kv.value);
-            },
-            .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .port_state => {},
-        }
-    }
-
-    /// The computer an event is about, if any.
-    fn computerOf(self: *const Recording, event: *const api.Event) ?u64 {
-        return switch (event.*) {
-            .session_registered, .session_evicted, .call_refused => null,
-            .secret_added, .secret_host, .secret_deleted => null,
-            .computer_added => |e| @backingInt(e.computer),
-            .computer_state => |e| @backingInt(e.computer),
-            .computer_dropped => |e| @backingInt(e.computer),
-            .computer_checkpoint => |e| @backingInt(e.computer),
-            .network_mode => |e| @backingInt(e.computer),
-            .host_allowed, .host_revoked => |e| @backingInt(e.computer),
-            .secret_attached => |e| @backingInt(e.computer),
-            .secret_detached => |e| @backingInt(e.computer),
-            .link_requested => |e| @backingInt(e.computer),
-            .link_resolved => |e| self.links.get(@backingInt(e.link)),
-            .port_opening => |e| @backingInt(e.computer),
-            .port_state => |e| self.ports.get(@backingInt(e.port)),
-            .port_closed => |e| self.ports.get(@backingInt(e.port)),
-            .operation_started => |e| if (e.computer) |c| @backingInt(c) else null,
-            .operation_finished => |e| if (self.ops.get(@backingInt(e.op))) |o| o.computer else null,
-        };
-    }
 };
 
-/// Whether an operation of this kind takes a checkpoint, rather than going back to one.
-fn takes(kind: api.OperationKind) bool {
-    return switch (kind) {
-        .create_checkpoint => true,
-        .setup, .start, .stop, .pause, .@"resume", .drop, .set_mode, .allow_host, .revoke_host => false,
-        .attach_secret, .detach_secret, .delete_secret, .restore_checkpoint, .fork, .open_link, .open_port, .close_port => false,
+/// `event` without the label a checkpoint's event carries, copied into `out`: the fault
+/// `Options.unlabelled_catch_up` plants.
+fn unlabelled(out: *api.Event, event: *const api.Event) *const api.Event {
+    out.* = event.*;
+    switch (out.*) {
+        .computer_checkpoint => |*e| e.label = null,
+        .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped, .network_mode, .host_allowed, .host_revoked, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished => {},
+    }
+    return out;
+}
+
+/// The computer an event is about, if any: from the event alone.
+fn computerOf(event: *const api.Event) ?u64 {
+    return switch (event.*) {
+        .session_registered, .session_evicted, .call_refused => null,
+        .secret_added, .secret_host, .secret_deleted => null,
+        .computer_added => |e| @backingInt(e.computer),
+        .computer_state => |e| @backingInt(e.computer),
+        .computer_dropped => |e| @backingInt(e.computer),
+        .computer_checkpoint => |e| @backingInt(e.computer),
+        .network_mode => |e| @backingInt(e.computer),
+        .host_allowed, .host_revoked => |e| @backingInt(e.computer),
+        .secret_attached => |e| @backingInt(e.computer),
+        .secret_detached => |e| @backingInt(e.computer),
+        .link_requested => |e| @backingInt(e.computer),
+        .link_resolved => |e| @backingInt(e.computer),
+        .port_opening => |e| @backingInt(e.computer),
+        .port_state => |e| @backingInt(e.computer),
+        .port_closed => |e| @backingInt(e.computer),
+        .operation_started => |e| if (e.computer) |c| @backingInt(c) else null,
+        .operation_finished => |e| if (e.computer) |c| @backingInt(c) else null,
     };
 }
 
@@ -400,6 +338,8 @@ fn lineFieldName(comptime name: []const u8, comptime T: type) []const u8 {
 /// An event's own fields, after `kind`, named as `lineFieldName` says, their string values
 /// through `filter`.
 pub fn writeEventFields(jw: *json.Stringify, event: *const api.Event, filter: ?json.Filter) json.Error!void {
+    // Every field of every event is named when building, each name compared byte by byte.
+    @setEvalBranchQuota(20_000);
     const u = @typeInfo(api.Event).@"union";
     const tag = std.meta.activeTag(event.*);
     inline for (u.field_names, u.field_types) |name, F| {
@@ -483,4 +423,24 @@ test "a history's directory found after a stop is made durable before a line is 
         try testing.expectEqual(recorder.Outcome.intact, (try rec.engine_scope.verify()).outcome);
     }
     try sim.expectNoLeaks();
+}
+
+test "the line of an event names its computer, so the engine's own record holds it too" {
+    const cases = [_]struct { event: api.Event, line: []const u8 }{
+        .{ .event = .{ .link_resolved = .{ .link = @fromBackingInt(3), .outcome = .approved, .computer = @fromBackingInt(1) } }, .line = "{\"link\":3,\"outcome\":\"approved\",\"computer_id\":1}" },
+        .{ .event = .{ .port_state = .{ .port = @fromBackingInt(2), .state = .open, .computer = @fromBackingInt(1) } }, .line = "{\"port\":2,\"state\":\"open\",\"computer_id\":1}" },
+        .{ .event = .{ .port_closed = .{ .port = @fromBackingInt(2), .computer = @fromBackingInt(1) } }, .line = "{\"port\":2,\"computer_id\":1}" },
+        .{ .event = .{ .operation_finished = .{ .op = @fromBackingInt(4), .outcome = .done, .computer = @fromBackingInt(1) } }, .line = "{\"op\":4,\"outcome\":{\"kind\":\"done\"},\"computer_id\":1}" },
+        .{ .event = .{ .operation_finished = .{ .op = @fromBackingInt(5), .outcome = .done, .computer = null } }, .line = "{\"op\":5,\"outcome\":{\"kind\":\"done\"},\"computer_id\":null}" },
+        .{ .event = .{ .computer_checkpoint = .{ .computer = @fromBackingInt(1), .checkpoint = @fromBackingInt(2), .parent = null, .taken = true, .label = try api.Label.init("before") } }, .line = "{\"computer_id\":1,\"checkpoint\":2,\"parent\":null,\"taken\":true,\"label\":\"before\"}" },
+    };
+    for (&cases) |*c| {
+        var aw: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer aw.deinit();
+        var jw: json.Stringify = .{ .writer = &aw.writer };
+        try jw.beginObject();
+        try writeEventFields(&jw, &c.event, null);
+        try jw.endObject();
+        try testing.expectEqualStrings(c.line, aw.written());
+    }
 }

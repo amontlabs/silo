@@ -641,23 +641,23 @@ test "a slot or a state of another format is refused by name, and damage is neve
 
     const state_copy = try testing.allocator.dupe(u8, saved);
     defer testing.allocator.free(state_copy);
-    // A state is saved as format 3, and a slot as format 1: each has its own version.
-    try testing.expectEqual(@as(u16, 3), std.mem.readInt(u16, state_copy[8..10], .little));
+    // A state is saved as format 4, and a slot as format 1: each has its own version.
+    try testing.expectEqual(@as(u16, 4), std.mem.readInt(u16, state_copy[8..10], .little));
     try testing.expectEqual(@as(u16, 1), std.mem.readInt(u16, log.slots[0][32..34], .little));
-    // Format 4, without and then with its checksum made.
-    std.mem.writeInt(u16, state_copy[8..10], 4, .little);
+    // Format 5, without and then with its checksum made.
+    std.mem.writeInt(u16, state_copy[8..10], 5, .little);
     try testing.expectError(error.StateDamaged, codec.decodeState(state_copy, back));
     codec.resealState(state_copy);
     try testing.expectError(error.VersionUnsupported, codec.decodeState(state_copy, back));
-    // Formats 1 and 2, the layouts of before: refused by name, never read as damage. Format 2
-    // held a role on each computer.
-    for ([_]u16{ 1, 2 }) |older| {
+    // Formats 1 to 3, the layouts of before: refused by name, never read as damage. Format 2
+    // held a role on each computer, and format 3 events that did not name their computer.
+    for ([_]u16{ 1, 2, 3 }) |older| {
         std.mem.writeInt(u16, state_copy[8..10], older, .little);
         codec.resealState(state_copy);
         try testing.expectError(error.VersionUnsupported, codec.decodeState(state_copy, back));
         try testing.expectError(error.VersionUnsupported, codec.replay(.none, back, state_copy, &.{}));
     }
-    std.mem.writeInt(u16, state_copy[8..10], 3, .little);
+    std.mem.writeInt(u16, state_copy[8..10], 4, .little);
     state_copy[12] = 1;
     codec.resealState(state_copy);
     try testing.expectError(error.StateDamaged, codec.decodeState(state_copy, back));
