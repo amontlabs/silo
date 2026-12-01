@@ -196,15 +196,19 @@ extension FFI {
             let history = HistoryId(hi: 1, lo: 2)
             let one = Data(#"{"v":2,"events":[{"seq":5,"ends_input":true,"event":{"kind":"port_closed","data":{"port":1,"computer":1}}}]}"#.utf8)
             let read = try client.interpretFollow(kind: 1, history: history, seq: 5, announced: 1, eventsJSON: one)
-            #expect(read.kind == .events && read.events.count == 1)
-            #expect(try client.interpretFollow(kind: 0, history: history, seq: 5, announced: 0, eventsJSON: Data()).kind == .none)
-            #expect(try client.interpretFollow(kind: 2, history: history, seq: 5, announced: 0, eventsJSON: Data()).kind == .resync)
+            let at = FollowPosition(history: history, seq: 5)
+            guard case .events(at, let batch) = read else { throw SiloError.decodingFailed("not events: \(read)") }
+            #expect(batch.records.count == 1 && batch.lastSeq == 5)
+            #expect(try client.interpretFollow(kind: 0, history: history, seq: 5, announced: 0, eventsJSON: Data()) == .none(at: at))
+            #expect(try client.interpretFollow(kind: 2, history: history, seq: 5, announced: 0, eventsJSON: Data()) == .resync(at: at))
 
             let broken: [(Int32, UInt32, Data)] = [
                 (1, 2, one),
                 (1, 0, one),
                 (1, 1, Data("{".utf8)),
                 (1, 1, Data(#"{"v":1,"events":[]}"#.utf8)),
+                // Events announced with none handed out: a batch is never empty.
+                (1, 0, Data(#"{"v":2,"events":[]}"#.utf8)),
                 // A port's closing that names no computer.
                 (1, 1, Data(#"{"v":2,"events":[{"seq":6,"ends_input":true,"event":{"kind":"port_closed","data":{"port":1}}}]}"#.utf8)),
                 (7, 0, Data()),
@@ -218,7 +222,7 @@ extension FFI {
                 withAfterCallHook({ calls.add() }) {
                     for _ in 0..<2 {
                         let next = try? client.follow(timeoutMs: -1)
-                        #expect(next == FollowResult(kind: .resync, history: history, seq: 6))
+                        #expect(next == .resync(at: FollowPosition(history: history, seq: 6)))
                     }
                 }
             }
@@ -314,11 +318,22 @@ extension FFI {
             _ = try client.interpretFollow(kind: 0, history: history, seq: 9, announced: 0, eventsJSON: Data())
             let before = client.handle.resyncGeneration()
             #expect(throws: SiloError.self) { try client.finishSnapshot(Data("{".utf8), generationBefore: before) }
-            #expect(try client.follow(timeoutMs: -1) == FollowResult(kind: .resync, history: history, seq: 9))
+            #expect(try client.follow(timeoutMs: -1) == .resync(at: FollowPosition(history: history, seq: 9)))
             // A snapshot read whole clears it.
             let good = try fixture("snapshot_empty.json")
             _ = try client.finishSnapshot(good, generationBefore: client.handle.resyncGeneration())
             #expect(FFI.code { _ = try client.follow(timeoutMs: 0) } == .invalidHandle)
+            client.close()
+            FFI.stopClean()
+        }
+
+        /// A resync owed before any follow reached the library names no position: it never
+        /// makes up a history of zeros.
+        @Test func aResyncOwedBeforeAnyFollowNamesNoPosition() throws {
+            try FFI.startFresh()
+            let client = LiveSiloClient(handle: .wrapping(raw: .max))
+            #expect(throws: SiloError.self) { try client.finishSnapshot(Data("{".utf8), generationBefore: client.handle.resyncGeneration()) }
+            #expect(try client.follow(timeoutMs: -1) == .resync(at: nil))
             client.close()
             FFI.stopClean()
         }
@@ -334,7 +349,7 @@ extension FFI {
                 try client.interpretFollow(kind: 1, history: HistoryId(hi: 5, lo: 6), seq: 2, announced: 3, eventsJSON: Data(#"{"v":1,"events":[]}"#.utf8))
             }
             _ = try client.finishSnapshot(good, generationBefore: before)
-            #expect(try client.follow(timeoutMs: -1).kind == .resync)
+            #expect(try client.follow(timeoutMs: -1) == .resync(at: FollowPosition(history: HistoryId(hi: 5, lo: 6), seq: 2)))
             // The next snapshot, begun after the loss, clears it.
             _ = try client.finishSnapshot(good, generationBefore: client.handle.resyncGeneration())
             #expect(FFI.code { _ = try client.follow(timeoutMs: 0) } == .invalidHandle)

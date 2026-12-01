@@ -2,6 +2,67 @@ import Foundation
 import Observation
 import SiloClient
 
+/// Where the store's connection to the engine stands. A connection is held only in the phases
+/// that have one, so no phase can name a connection it does not have.
+enum SessionPhase {
+    /// No connection; the session tries again on its own. `lastError` is why the last one ended.
+    case disconnected(lastError: SiloError?)
+    /// Connected or connecting, reading the whole state for the first time.
+    case syncing
+    /// Following the engine on `connection`: what is shown is the engine's state.
+    case live(EngineConnection)
+    /// Reading the whole state again: on the connection shown when it is the same one, whose
+    /// reads go on (`M5`), or on a new one being made, when it is nil.
+    case resyncing(EngineConnection?, reason: ResyncReason)
+
+    var connectionState: ConnectionState {
+        switch self {
+        case .disconnected(let error): .disconnected(lastError: error)
+        case .syncing: .syncing
+        case .live: .live
+        case .resyncing(_, let reason): .resyncing(reason: reason)
+        }
+    }
+
+    /// The connection whose answers the store keeps.
+    var connection: EngineConnection? {
+        switch self {
+        case .live(let c): c
+        case .resyncing(let c, _): c
+        case .disconnected, .syncing: nil
+        }
+    }
+}
+
+/// One read the store makes of the engine: what it reads, and the entry that keeps its answer.
+enum ReadKey: Hashable, Sendable {
+    case engineStatus
+    /// The engine's own record.
+    case engineRecord
+    case checkpoints(UInt64)
+    case records(UInt64)
+    case recordHead(UInt64)
+    case recordVerify(UInt64)
+    case hosts(UInt64)
+    case sshInfo(UInt64)
+    case receipts(ReceiptQueryKey)
+    case receipt(ReceiptKey)
+    case diff(DiffKey)
+
+    /// The computer the read is of: its answer is kept only while the store keeps that
+    /// computer's reads. Nil for a read of the engine as a whole.
+    var computer: UInt64? {
+        switch self {
+        case .engineStatus, .engineRecord: nil
+        case .checkpoints(let c), .records(let c), .recordHead(let c), .recordVerify(let c), .hosts(let c), .sshInfo(let c): c
+        case .receipts(let query): query.computer
+        case .receipt(.receipt): nil
+        case .receipt(.between(let c, _, _)): c
+        case .diff(let diff): diff.computer
+        }
+    }
+}
+
 /// What the app shows, and the one place it changes.
 ///
 /// It follows the protocol checked in the `## Protocol model` notes of `mac-app`. The state shown
@@ -11,18 +72,22 @@ import SiloClient
 ///   events together with the state they lead to, or when the state was read again. An action
 ///   never changes it (`AppShowsOnlyRealStates`); within a history its event number never goes
 ///   back (`NeverAheadOfEngine`).
-/// - `epoch` goes up on every connection, every state read again and every disconnection. Any
-///   other read keeps its answer only if the epoch, the history and the connection are still
-///   the ones it was asked in (`AuxCacheMatchesHistory`). The connection's one handle is pinned
-///   by the library to the history it opened on, the one shown: no action or read of it is
-///   carried out or answered in another (`NoCrossHistoryMutation`, `NoCrossHistoryReadCommit`).
-///   One that fails with `historyChanged` replaces the connection at once.
+/// - Every other read goes through one entry per `ReadKey`, a `LoadState` that holds at most
+///   one read under way and one asked after it, each with a `ReadNumber` never given twice. An
+///   answer is kept only when it came on the connection shown, its entry still exists, and its
+///   number is the read under way (`OneLiveReadPerKey`, `NoOlderAnswerKept`,
+///   `AuxCacheMatchesHistory`). Every read dropped (a new connection, a computer gone, a new
+///   history, an entry evicted) tells whoever waits on it at once (`EveryAskSettles`). The
+///   connection's one handle is pinned by the library to the history it opened on, the one
+///   shown: no action or read of it is carried out or answered in another
+///   (`NoCrossHistoryMutation`, `NoCrossHistoryReadCommit`). One that fails with
+///   `historyChanged` replaces the connection at once.
 /// - An action resolves when the engine says how it ended, when a later state shows it ended,
 ///   or once a new connection is live after its outcome became unknown (`NoStuckCompletedOp`,
 ///   `ActionsEventuallyResolve`).
 ///
-/// Every call of the engine runs off the main actor, on a worker thread of its own queue: actions
-/// one at a time, other reads at most four at a time.
+/// Every call of the engine runs off the main actor, one at a time per connection, actions
+/// before reads (`CallQueue`).
 @MainActor
 @Observable
 public final class SiloStore {
@@ -30,13 +95,18 @@ public final class SiloStore {
     // The protocol's state
     // -----------------------------------------------------------------------------------------
 
-    public private(set) var connectionState: ConnectionState = .disconnected(lastError: nil)
+    private(set) var phase: SessionPhase = .disconnected(lastError: nil)
+    public var connectionState: ConnectionState { phase.connectionState }
+    /// Goes up on every connection, every state read again and every disconnection: views
+    /// that read on their own read again when it changes.
     public private(set) var epoch: UInt64 = 0 {
         didSet { tracer?.record(category: .store, name: "store.epoch", fields: ["epoch": String(epoch)]) }
     }
     public private(set) var projection: SiloProjection?
     /// Actions asked for and not resolved, oldest first.
     public private(set) var pendingActions: [PendingAction] = []
+    /// How each action sent ended, by the id `perform` returned.
+    public private(set) var actionOutcomes = ActionOutcomes()
     /// How each operation of this history ended, as `follow` said.
     public private(set) var completedOpsInHistory = CompletedOps()
     /// The highest operation number seen in this history. Operations are numbered in the order
@@ -79,7 +149,9 @@ public final class SiloStore {
     // -----------------------------------------------------------------------------------------
 
     public private(set) var toasts = ToastQueue()
-    public var activeView: ActiveView = .overview {
+    /// Changed through `showOverview`, `openComputer` and `openReceipt`, which open only a
+    /// computer the state shown holds.
+    public internal(set) var activeView: ActiveView = .overview {
         didSet {
             guard activeView != oldValue else { return }
             tracer?.record(category: .store, name: "store.activeView", fields: ["view": Self.traceName(activeView)])
@@ -109,9 +181,6 @@ public final class SiloStore {
     // -----------------------------------------------------------------------------------------
 
     @ObservationIgnored let session: EngineSessionController
-    @ObservationIgnored private var connection: EngineConnection?
-    /// The connection whose first state is shown, or a later one of the same run.
-    @ObservationIgnored private var liveConnectionId: UInt64 = 0
     /// The events `follow` delivered in this history, for History until the record holds them.
     @ObservationIgnored private var liveEvents: [EventRecord] = []
     /// Events of this history went by that `liveEvents` does not hold: more came than it keeps,
@@ -126,25 +195,19 @@ public final class SiloStore {
     @ObservationIgnored private var recordItemsByComputer: [UInt64: [HistoryBuilder.Item]] = [:]
     /// History's items read from the engine's own record.
     @ObservationIgnored private var engineRecordItems: [HistoryBuilder.Item] = []
-    /// Per record (a computer's id, or `engineScope`): the number of the last read asked for,
-    /// and of the last one kept.
-    @ObservationIgnored private var recordReadsAsked: [UInt64: UInt64] = [:]
-    @ObservationIgnored private var recordReadsKept: [UInt64: UInt64] = [:]
     /// The last number given in `recordVersionByComputer`. It only goes up.
     @ObservationIgnored private var lastRecordVersion: UInt64 = 0
-    /// The key of the engine's own record in `recordReadsAsked` and `recordReadsKept`: the
-    /// engine numbers computers from 1.
-    private static let engineScope: UInt64 = 0
+    /// The last `ReadNumber` given. It only goes up, for the life of the store.
+    @ObservationIgnored private var lastReadNumber: UInt64 = 0
+    /// Who waits on each read asked: told whether its answer was kept once it is, or at once
+    /// when the read is dropped.
+    @ObservationIgnored private var readWaiters: [ReadNumber: [CheckedContinuation<Bool, Never>]] = [:]
     @ObservationIgnored private var nextActionId: UInt64 = 1
     @ObservationIgnored private var tasks: [UInt64: Task<Void, Never>] = [:]
     @ObservationIgnored private var nextTaskId: UInt64 = 1
     /// Goes up with each `start` and `stop`, so a `stop` that finishes after a new `start` leaves
     /// the new run alone.
     @ObservationIgnored private var lifecycle: UInt64 = 0
-    @ObservationIgnored private let actionLimiter = AsyncLimiter(limit: 1)
-    @ObservationIgnored private let readLimiter = AsyncLimiter(limit: 4)
-    @ObservationIgnored private var autoInFlight: Set<AutoLoad> = []
-    @ObservationIgnored private var autoAgain: Set<AutoLoad> = []
     @ObservationIgnored private let defaults: UserDefaults?
     @ObservationIgnored private let peerTabOrderKey: String
     /// Told of every projection the store shows, and of every connection state, in order: for
@@ -206,7 +269,10 @@ public final class SiloStore {
         session.reconnectNow()
     }
 
-    private var isLive: Bool { connectionState.isLive }
+    private var isLive: Bool {
+        if case .live = phase { return true }
+        return false
+    }
 
     private func show(_ p: SiloProjection) {
         projection = p
@@ -217,8 +283,9 @@ public final class SiloStore {
         ])
     }
 
-    private func setConnection(_ s: ConnectionState) {
-        connectionState = s
+    private func setPhase(_ p: SessionPhase) {
+        phase = p
+        let s = p.connectionState
         connectionObserver?(s)
         tracer?.record(category: .store, name: "store.connection", fields: Self.traceFields(s))
     }
@@ -318,13 +385,13 @@ public final class SiloStore {
 
     private func markDisconnected(_ error: SiloError?) {
         epoch += 1
-        connection = nil
-        setConnection(.disconnected(lastError: error))
-        resetLoading()
+        setPhase(.disconnected(lastError: error))
+        abandonAll()
     }
 
-    /// A state that replaces the one shown: a connection's first, or one read again.
-    private func commitWhole(_ snapshot: SiloProjection, whole: Bool, ticket: UInt64) {
+    /// A state that replaces the one shown, on connection `c`: a connection's first, or one
+    /// read again.
+    private func commitWhole(_ snapshot: SiloProjection, whole: Bool, ticket: UInt64, on c: EngineConnection) {
         if projection?.history != snapshot.history {
             wipeHistory(for: snapshot.history)
         } else if let p = projection, snapshot.seq > p.seq {
@@ -333,14 +400,32 @@ public final class SiloStore {
         }
         highestObservedOpId = max(highestObservedOpId, snapshot.operations.map(\.id).max() ?? 0)
         show(snapshot)
-        setConnection(.live)
+        setPhase(.live(c))
         resolvePending(whole: whole, ticket: ticket)
         projectionChanged()
-        for c in snapshot.computers {
-            autoLoad(.checkpoints(c.id))
-            autoLoad(.records(c.id))
+        for computer in snapshot.computers {
+            refresh(.checkpoints(computer.id))
+            refresh(.records(computer.id))
         }
-        autoLoad(.engineRecord)
+        refresh(.engineRecord)
+    }
+
+    /// Takes how operations ended from `events` of the history shown.
+    private func noteOperations(_ events: [EventRecord]) {
+        for record in events {
+            switch record.event {
+            case .operationStarted(let e):
+                highestObservedOpId = max(highestObservedOpId, e.op)
+            case .operationFinished(let op, let outcome, _):
+                highestObservedOpId = max(highestObservedOpId, op)
+                completedOpsInHistory.record(op, outcome)
+            case .sessionRegistered, .sessionEvicted, .callRefused, .computerAdded, .computerState, .computerDropped,
+                 .computerCheckpoint, .networkMode, .hostAllowed, .hostRevoked, .secretAdded, .secretHost,
+                 .secretAttached, .secretDetached, .secretDeleted, .linkRequested, .linkResolved, .portOpening,
+                 .portState, .portClosed:
+                break
+            }
+        }
     }
 
     /// Resolves what the state shown now settles.
@@ -355,10 +440,11 @@ public final class SiloStore {
                 if let outcome = completedOpsInHistory[op] {
                     resolveFinished(action.id, outcome: outcome)
                 } else if !running.contains(op), highestObservedOpId >= op || (whole && ticket > acceptTicket) {
-                    removePending(action.id)
+                    // It ended, in events the store was not handed one by one: how is not known.
+                    resolve(action.id, .unknown)
                 }
             case .unknownOutcome(let lost):
-                if isLive, liveConnectionId > lost { removePending(action.id) }
+                if case .live(let c) = phase, c.id > lost { resolve(action.id, .unknown) }
             }
         }
     }
@@ -374,39 +460,53 @@ public final class SiloStore {
         rebuildHistory()
     }
 
-    /// Drops what was read of computers that are gone. Their History stays, and so do the
-    /// records of gone computers a present one was forked from, at any depth: a receipt that
-    /// starts on one of them is cut from its record.
+    /// Drops what was read of computers that are gone, and every read of them under way. Their
+    /// History stays, and so do the records of gone computers a present one was forked from, at
+    /// any depth: a receipt that starts on one of them is cut from its record.
     private func pruneComputers(keeping present: Set<UInt64>) {
         func keep<V>(_ d: inout [UInt64: V], _ kept: Set<UInt64> = present) {
             if d.keys.contains(where: { !kept.contains($0) }) { d = d.filter { kept.contains($0.key) } }
         }
-        keep(&checkpointsByComputer)
         let recordsKept = present.union(ancestorsOfPresent(present))
-        keep(&recordsByComputer, recordsKept)
+        drop(&checkpointsByComputer) { !present.contains($0) }
+        drop(&recordsByComputer) { !recordsKept.contains($0) }
         keep(&recordVersionByComputer, recordsKept)
-        keep(&recordVerifyByComputer)
-        keep(&recordHeadByComputer)
-        keep(&hostsByComputer)
-        keep(&sshInfoByComputer)
+        drop(&recordVerifyByComputer) { !present.contains($0) }
+        drop(&recordHeadByComputer) { !present.contains($0) }
+        drop(&hostsByComputer) { !present.contains($0) }
+        drop(&sshInfoByComputer) { !present.contains($0) }
         keep(&scopeByComputer)
         keep(&lensByComputer)
-        if receiptsByQuery.keys.contains(where: { !present.contains($0.computer) }) {
-            receiptsByQuery = receiptsByQuery.filter { present.contains($0.key.computer) }
-        }
+        drop(&receiptsByQuery) { !present.contains($0.computer) }
         if diffCache.keys.contains(where: { !present.contains($0.computer) }) {
-            diffCache.removeAll { !present.contains($0.computer) }
+            retire(diffCache.removeAll { !present.contains($0.computer) })
         }
-        let goneReceipts = receiptDetailCache.keys.contains {
-            if case .between(let c, _, _) = $0 { return !present.contains(c) }
+        func gone(_ key: ReceiptKey) -> Bool {
+            if case .between(let c, _, _) = key { return !present.contains(c) }
             return false
         }
-        if goneReceipts {
-            receiptDetailCache.removeAll {
-                if case .between(let c, _, _) = $0 { return !present.contains(c) }
-                return false
-            }
+        if receiptDetailCache.keys.contains(where: gone) {
+            retire(receiptDetailCache.removeAll(where: gone))
         }
+    }
+
+    /// Removes the entries of `d` whose key `gone` names, and drops every read of them.
+    private func drop<K: Hashable, V>(_ d: inout [K: LoadState<V>], where gone: (K) -> Bool) {
+        guard d.keys.contains(where: gone) else { return }
+        var kept: [K: LoadState<V>] = [:]
+        var dropped: [ReadNumber] = []
+        for (key, var state) in d {
+            if gone(key) { dropped += state.abandon() } else { kept[key] = state }
+        }
+        d = kept
+        resume(dropped, kept: false)
+    }
+
+    /// Drops every read of entries removed from a cache.
+    private func retire<V>(_ removed: [LoadState<V>]) {
+        var dropped: [ReadNumber] = []
+        for var state in removed { dropped += state.abandon() }
+        resume(dropped, kept: false)
     }
 
     /// The computers present ones were forked from, at any depth, as the state shown names
@@ -423,8 +523,14 @@ public final class SiloStore {
         return found
     }
 
-    /// A new history: nothing read in the old one holds in it.
+    /// A new history: nothing read in the old one holds in it, and no read of it goes on.
     private func wipeHistory(for history: String) {
+        abandonAll()
+        // An action of the old history that had not resolved never will: its outcome is not
+        // known. Outcomes of the old history go.
+        let unresolved = actionOutcomes.pending
+        actionOutcomes = ActionOutcomes()
+        for id in unresolved { actionOutcomes.record(id, .unknown) }
         checkpointsByComputer = [:]
         recordsByComputer = [:]
         recordVersionByComputer = [:]
@@ -447,7 +553,6 @@ public final class SiloStore {
         historyLacksEvents = false
         recordItemsByComputer = [:]
         engineRecordItems = []
-        recordReadsKept = [:]
         engineStatus = .idle
         scopeByComputer = [:]
         lensByComputer = [:]
@@ -457,29 +562,43 @@ public final class SiloStore {
         peerTabOrder = savedPeerTabOrder(history)
     }
 
-    /// A read whose answer will be dropped no longer shows as loading. Values read stay.
-    private func resetLoading() {
-        func idle<V>(_ s: LoadState<V>) -> LoadState<V> {
-            var s = s
-            s.abandon()
-            return s
+    /// Drops every read under way or asked, of every entry: none of their answers will be
+    /// kept, and every one waiting on them is told at once. Values read stay.
+    private func abandonAll() {
+        func idle<K: Hashable, V>(_ d: inout [K: LoadState<V>]) {
+            guard d.values.contains(where: \.isLoading) else { return }
+            for key in Array(d.keys) { _ = d[key]?.abandon() }
         }
-        engineStatus = idle(engineStatus)
-        checkpointsByComputer = checkpointsByComputer.mapValues(idle)
-        recordsByComputer = recordsByComputer.mapValues(idle)
-        engineRecord = idle(engineRecord)
-        recordVerifyByComputer = recordVerifyByComputer.mapValues(idle)
-        recordHeadByComputer = recordHeadByComputer.mapValues(idle)
-        hostsByComputer = hostsByComputer.mapValues(idle)
-        sshInfoByComputer = sshInfoByComputer.mapValues(idle)
-        receiptsByQuery = receiptsByQuery.mapValues(idle)
-        receiptDetailCache.mapValues(idle)
-        diffCache.mapValues(idle)
+        if engineStatus.isLoading { _ = engineStatus.abandon() }
+        if engineRecord.isLoading { _ = engineRecord.abandon() }
+        idle(&checkpointsByComputer)
+        idle(&recordsByComputer)
+        idle(&recordVerifyByComputer)
+        idle(&recordHeadByComputer)
+        idle(&hostsByComputer)
+        idle(&sshInfoByComputer)
+        idle(&receiptsByQuery)
+        if receiptDetailCache.keys.contains(where: { receiptDetailCache.peek($0)?.isLoading == true }) {
+            receiptDetailCache.modifyAll { _ = $0.abandon() }
+        }
+        if diffCache.keys.contains(where: { diffCache.peek($0)?.isLoading == true }) {
+            diffCache.modifyAll { _ = $0.abandon() }
+        }
+        // No read is under way any more: whoever still waits waits on a read dropped.
+        let waiting = readWaiters
+        readWaiters = [:]
+        for continuation in waiting.values.joined() { continuation.resume(returning: false) }
     }
 
     // -----------------------------------------------------------------------------------------
     // Actions
     // -----------------------------------------------------------------------------------------
+
+    /// How the action `id` that `perform` returned ended, as far as the store knows: nil for an
+    /// id it never returned, or one too old to be kept.
+    public func actionOutcome(for id: UInt64) -> ActionOutcome? {
+        actionOutcomes[id]
+    }
 
     /// Sends `action` to the engine and returns once the engine answered the call, with the
     /// pending action's id (nil when it was not sent). The shown state does not change here:
@@ -489,7 +608,7 @@ public final class SiloStore {
         // A secret's value is wiped whatever happens: sent, refused, or never sent because no
         // thread could be made or the connection was closed.
         defer { action.discard() }
-        guard isLive, let c = connection, let p = projection else {
+        guard case .live(let c) = phase, let p = projection else {
             traceAction("store.action.unsent", nil, action.summary, ["reason": "notConnected"])
             toasts.push(.warning, UserText.notConnectedForAction)
             return nil
@@ -497,17 +616,18 @@ public final class SiloStore {
         let id = nextActionId
         nextActionId += 1
         pendingActions.append(PendingAction(id: id, summary: action.summary, phase: .sending))
+        actionOutcomes.record(id, .pending)
         traceAction("store.action.start", id, action.summary)
         let history = p.history
         let client = c.client
         let controller = session
-        let limiter = actionLimiter
+        let calls = c.calls
         let answer = await tracked {
-            await limiter.run { () throws(SiloError) -> CallAnswer in
-                // Actions run one at a time on the connection's handle. Once the engine has
-                // another history than the one the handle opened on, the library carries out no
-                // call of it there: each fails with `historyChanged`, or `outcomeUnknown` when it
-                // was already sent.
+            await calls.submit(.action) { () throws(SiloError) -> CallAnswer in
+                // Actions run one at a time on the connection's handle, before any read waiting.
+                // Once the engine has another history than the one the handle opened on, the
+                // library carries out no call of it there: each fails with `historyChanged`, or
+                // `outcomeUnknown` when it was already sent.
                 let result = Result { () throws(SiloError) -> SiloAcceptedResult in try action.call(on: client) }
                 return CallAnswer(result: result, ticket: controller.currentTicket)
             }
@@ -549,7 +669,7 @@ public final class SiloStore {
         }
         // The history changed while the call was on its way: nothing of the old one is shown.
         guard projection?.history == history else {
-            removePending(id)
+            resolve(id, .unknown)
             return
         }
         switch result {
@@ -560,7 +680,7 @@ public final class SiloStore {
                     detail: ToastItem.CopyableDetail(title: "Placeholder", text: placeholder))
             }
             guard let op = accepted.op, !accepted.isUnchanged else {
-                removePending(id)
+                resolve(id, .succeeded)
                 return
             }
             let running = projection?.operations.contains { $0.id == op } ?? false
@@ -568,7 +688,8 @@ public final class SiloStore {
                 // `follow` delivered the end before the call returned.
                 resolveFinished(id, outcome: outcome)
             } else if !running && highestObservedOpId >= op {
-                removePending(id)
+                // It ended, in events the store was not handed one by one: how is not known.
+                resolve(id, .unknown)
             } else {
                 // Running, or not yet in the state shown: the state may be one step behind the
                 // engine's answer.
@@ -577,7 +698,7 @@ public final class SiloStore {
         case .failure(let error) where error.code == .historyChanged:
             // The library refused the call before sending it: the engine has a new history, and
             // nothing was changed. The connection is of the old one: it is replaced at once.
-            removePending(id)
+            resolve(id, .failed(error))
             toasts.push(.warning, UserText.otherHistory)
             replaceConnection(connection, reason: .historyMismatch)
         case .failure(let error) where Self.outcomeIsUnknown(error):
@@ -585,6 +706,7 @@ public final class SiloStore {
             // already open, even a replacement, may have read its state before the call landed.
             let lostAfter = max(connection, session.highestConnectionId)
             pendingActions[index].phase = .unknownOutcome(connection: lostAfter)
+            actionOutcomes.record(id, .unknown)
             toasts.push(.warning, UserText.outcomeUnknown(error))
             if let active = session.activeConnectionId, active <= lostAfter {
                 replaceConnection(active, reason: .outcomeUnknown)
@@ -594,57 +716,108 @@ public final class SiloStore {
             // The call waited behind the close of its connection, which the app closed to connect
             // again: the library never sent it, and nothing was changed. The connection that
             // replaced the closed one stays.
-            removePending(id)
+            resolve(id, .failed(error))
             toasts.push(.warning, UserText.connectionReplacedForAction)
         case .failure(let error):
             // Refused: the engine changed nothing.
-            removePending(id)
+            resolve(id, .failed(error))
             toasts.push(.error, error.userMessage)
         }
     }
 
     /// Has the session replace connection `id` at once, if it is still the open one. When it is
-    /// the one shown, nothing more is taken from it.
+    /// the one shown, nothing more is taken from it, and every read on it is dropped.
     private func replaceConnection(_ id: UInt64, reason: ResyncReason) {
-        guard session.restartConnection(ifCurrent: id, reason: reason), id == connection?.id else { return }
+        guard session.restartConnection(ifCurrent: id, reason: reason), id == phase.connection?.id else { return }
         epoch += 1
-        connection = nil
-        setConnection(.resyncing(reason: reason))
-        resetLoading()
+        setPhase(.resyncing(nil, reason: reason))
+        abandonAll()
     }
 
-    private func resolveFinished(_ id: UInt64, outcome: OperationOutcome?) {
-        removePending(id)
-        if case .failed(let code) = outcome {
+    private func resolveFinished(_ id: UInt64, outcome: OperationOutcome) {
+        switch outcome {
+        case .done:
+            resolve(id, .succeeded)
+        case .failed(let code):
+            resolve(id, .failed(.failed(code, message: code.engineName ?? "")))
             toasts.push(.error, UserText.operationFailed(code))
         }
     }
 
-    private func removePending(_ id: UInt64) {
+    /// The action `id` resolved: it is no longer pending, and ended as `outcome` says. One whose
+    /// outcome became unknown stays unknown.
+    private func resolve(_ id: UInt64, _ outcome: ActionOutcome) {
         if tracer?.isEnabled == true, let action = pendingActions.first(where: { $0.id == id }) {
             traceAction("store.action.resolved", id, action.summary)
         }
         pendingActions.removeAll { $0.id == id }
+        if actionOutcomes[id] != .unknown { actionOutcomes.record(id, outcome) }
     }
 
-    /// The call may or may not have reached the engine. `handleClosed` and `historyChanged` are
-    /// not: the library returns them only for a call it never sent.
+    /// Whether the call may have been carried out though its answer did not say so: the
+    /// engine's own refusals and the library's refusals made before anything was sent say it
+    /// was not. Every code is named here, so a new one is classed when it is added; a code
+    /// this build does not know may be anything, so it counts as unknown.
     nonisolated static func outcomeIsUnknown(_ error: SiloError) -> Bool {
         switch error {
-        case .decodingFailed, .unsupportedVersion: true
+        // The answer came and could not be read: what it said is not known.
+        case .decodingFailed, .unsupportedVersion: return true
         case .failed(let code, _):
             switch code {
-            case .outcomeUnknown, .engineUnreachable, .sessionEvicted, .invalidHandle, .protocolViolation:
-                true
-            default: false
+            // Said by the library once the request may have left whole (`client.zig`,
+            // `noteUnresolved`): sent and not answered, the connection lost after sending,
+            // or the reply not read.
+            case .outcomeUnknown, .engineUnreachable, .sessionEvicted, .invalidHandle, .protocolViolation,
+                 .outOfMemory, .versionUnsupported, .unauthenticated, .socketPathTooLong:
+                return true
+            // The engine's answer to the call: it refused it, and changed nothing. A driver's
+            // failure or a write that failed is a refusal too when it is the call's answer; an
+            // operation that ends with one says so in `operationFinished`.
+            case .invalidInput, .numberTooLow, .contentDiffers, .sourceFull, .tableFull, .recordBehind, .notAllowed,
+                 .diskTooSmall, .unknownComputer, .invalidState, .operationUnderWay, .computerRunning, .invalidHost,
+                 .duplicateSecretName, .emptyHosts, .unknownSecret, .unknownCheckpoint, .unknownLink, .portBusy,
+                 .expired, .unknownPort, .notSupportedInMvp, .unknownReceipt, .writeFailed, .stateDamaged, .logDamaged,
+                 .driverFailed:
+                return false
+            // The library refused the call before sending anything.
+            case .handleClosed, .invalidArgument, .notInitialized, .alreadyInitialized, .leftOpen, .invalidBuffer,
+                 .historyChanged:
+                return false
+            case .unknown:
+                return true
             }
         }
     }
 
-    /// A read failed because of its connection, not because of what it asked: what it read
-    /// stays as it was.
-    nonisolated static func connectionFailed(_ error: SiloError) -> Bool {
-        outcomeIsUnknown(error) || error.code == .handleClosed || error.code == .historyChanged
+    /// Whether a read failed because its connection is gone or of another history, not because
+    /// of what it asked: its answer says nothing, and the connection is replaced. Every other
+    /// failure is the read's own answer (`M2`), shown as its error.
+    nonisolated static func readLostItsConnection(_ error: SiloError) -> Bool {
+        switch error {
+        case .decodingFailed, .unsupportedVersion: return false
+        case .failed(let code, _):
+            switch code {
+            case .historyChanged, .handleClosed, .engineUnreachable, .sessionEvicted, .invalidHandle, .outcomeUnknown:
+                return true
+            case .versionUnsupported, .unauthenticated, .invalidInput, .numberTooLow, .contentDiffers, .sourceFull,
+                 .tableFull, .recordBehind, .notAllowed, .diskTooSmall, .unknownComputer, .invalidState,
+                 .operationUnderWay, .computerRunning, .invalidHost, .duplicateSecretName, .emptyHosts, .unknownSecret,
+                 .unknownCheckpoint, .unknownLink, .portBusy, .expired, .unknownPort, .notSupportedInMvp,
+                 .unknownReceipt, .writeFailed, .stateDamaged, .logDamaged, .driverFailed, .invalidArgument,
+                 .outOfMemory, .notInitialized, .alreadyInitialized, .leftOpen, .protocolViolation, .invalidBuffer,
+                 .socketPathTooLong, .unknown:
+                return false
+            }
+        }
+    }
+
+    /// Why a connection a read found gone is replaced.
+    private static func replacementReason(_ error: SiloError) -> ResyncReason {
+        switch error.code {
+        case .historyChanged: .historyMismatch
+        case .sessionEvicted: .sessionEvicted
+        default: .reconnected
+        }
     }
 
     public func dismissToast(_ id: UInt64) {
@@ -655,109 +828,295 @@ public final class SiloStore {
     // Reads
     // -----------------------------------------------------------------------------------------
 
-    /// Runs one read on the connection's handle, at most four at a time. The handle is pinned
-    /// to the history shown, so an answer it hands out is of that history, and once the engine
-    /// has another the read fails with `historyChanged`, which replaces the connection at once.
-    /// `begin` runs if the read starts; `commit` only if its answer is of the shown history,
-    /// epoch and connection; `abandon` otherwise. Returns whether it was kept.
-    private func auxRead<T: Sendable>(
-        _ body: @escaping @Sendable (any SiloClientProtocol) throws(SiloError) -> T,
-        begin: () -> Void,
-        commit: (Result<T, SiloError>) -> Void,
-        abandon: () -> Void
-    ) async -> Bool {
-        guard isLive, let c = connection, let history = projection?.history else { return false }
-        let requestEpoch = epoch
-        begin()
-        let client = c.client
-        let answer = await readLimiter.run { () throws(SiloError) -> T in try body(client) }
-        let fresh = epoch == requestEpoch && projection?.history == history && isLive && connection?.id == c.id
-        switch answer {
-        case .success(let v) where fresh:
-            commit(.success(v))
-            return true
-        case .failure(let e) where e.code == .historyChanged:
-            abandon()
-            replaceConnection(c.id, reason: .historyMismatch)
-            return false
-        case .failure(let e) where fresh && !Self.connectionFailed(e):
-            commit(.failure(e))
-            return true
-        default:
-            abandon()
-            return false
-        }
-    }
-
-    /// Whether the store keeps what is read of computer `c`: only while it is present, as
-    /// `pruneComputers` keeps it. A read asked or answered once `c` is dropped writes nothing,
-    /// so it does not bring back what the drop removed.
-    private func keepsReads(of c: UInt64) -> Bool {
-        projection?.computer(c) != nil
-    }
-
-    /// Whether the store keeps the record of computer `c`: while it is present, or a present
-    /// computer was forked from it, as `pruneComputers` keeps records.
-    private func keepsRecord(of c: UInt64) -> Bool {
-        if keepsReads(of: c) { return true }
-        guard let p = projection else { return false }
-        return ancestorsOfPresent(Set(p.computers.map(\.id))).contains(c)
-    }
-
-    /// Changes what is read of computer `c` in `states`, while the store keeps it.
-    private func updateRead<V>(
-        _ states: ReferenceWritableKeyPath<SiloStore, [UInt64: LoadState<V>]>, _ c: UInt64,
-        _ change: (inout LoadState<V>) -> Void
-    ) {
-        guard keepsReads(of: c) else { return }
-        change(&self[keyPath: states][c, default: .idle])
-    }
+    @discardableResult
+    public func loadEngineStatus() async -> Bool { await read(.engineStatus) }
 
     @discardableResult
-    public func loadEngineStatus() async -> Bool {
-        await tracked {
-            await self.auxRead({ client throws(SiloError) in try client.engineStatus() },
-                               begin: { self.engineStatus.begin() }, commit: { self.engineStatus.finish($0) },
-                               abandon: { self.engineStatus.abandon() })
-        }
-    }
-
-    @discardableResult
-    public func loadCheckpoints(computer c: UInt64) async -> Bool {
-        await tracked {
-            await self.auxRead({ client throws(SiloError) in try client.checkpointsList(computer: c) },
-                               begin: { self.updateRead(\.checkpointsByComputer, c) { $0.begin() } },
-                               commit: { r in self.updateRead(\.checkpointsByComputer, c) { $0.finish(r) } },
-                               abandon: { self.checkpointsByComputer[c]?.abandon() })
-        }
-    }
+    public func loadCheckpoints(computer c: UInt64) async -> Bool { await read(.checkpoints(c)) }
 
     /// Reads a computer's record: the lines after the last one held, or all of it when `full`
-    /// or when none is held. Lines are merged and decoded off the main actor, and a read never
-    /// replaces one asked for after it.
+    /// or when none is held. Lines are merged and decoded off the main actor. A whole read asked
+    /// while another read of the record is under way is not undone by it: the read after it is
+    /// whole (`FullReadNeverUndone`).
     @discardableResult
-    public func loadRecords(computer c: UInt64, full: Bool = false) async -> Bool {
-        await tracked { await self.recordsNow(c, full: full) }
-    }
+    public func loadRecords(computer c: UInt64, full: Bool = false) async -> Bool { await read(.records(c), full: full) }
 
     /// Reads the engine's own record as `loadRecords` reads a computer's.
     @discardableResult
-    public func loadEngineRecord(full: Bool = false) async -> Bool {
-        await tracked { await self.recordsNow(nil, full: full) }
+    public func loadEngineRecord(full: Bool = false) async -> Bool { await read(.engineRecord, full: full) }
+
+    @discardableResult
+    public func loadRecordHead(computer c: UInt64) async -> Bool { await read(.recordHead(c)) }
+
+    @discardableResult
+    public func verifyRecord(computer c: UInt64) async -> Bool { await read(.recordVerify(c)) }
+
+    @discardableResult
+    public func loadHosts(computer c: UInt64) async -> Bool { await read(.hosts(c)) }
+
+    @discardableResult
+    public func loadSshInfo(computer c: UInt64) async -> Bool { await read(.sshInfo(c)) }
+
+    @discardableResult
+    public func loadReceipts(_ key: ReceiptQueryKey) async -> Bool { await read(.receipts(key)) }
+
+    @discardableResult
+    public func loadReceipt(_ key: ReceiptKey) async -> Bool { await read(.receipt(key)) }
+
+    @discardableResult
+    public func loadDiff(_ key: DiffKey) async -> Bool { await read(.diff(key)) }
+
+    /// Asks for `key` and waits until the read that answers the ask ends. True when its answer
+    /// was kept (a value, an error or "unsupported"); false when the read was refused or
+    /// dropped. Every ask returns: a dropped read tells its waiters at once.
+    private func read(_ key: ReadKey, full: Bool = false) async -> Bool {
+        await withCheckedContinuation { continuation in
+            // Asked and registered in one step on the main actor: no answer can come between.
+            guard let number = ask(key, full: full) else {
+                continuation.resume(returning: false)
+                return
+            }
+            readWaiters[number, default: []].append(continuation)
+        }
     }
 
-    /// The state of the record of `computer`, or of the engine's own when nil.
-    private func recordState(_ computer: UInt64?) -> LoadState<RecordLog>? {
-        guard let computer else { return engineRecord }
-        return recordsByComputer[computer]
+    /// Asks for `key` without waiting for it: for the reads the store makes on its own.
+    private func refresh(_ key: ReadKey, full: Bool = false) {
+        _ = ask(key, full: full)
     }
 
-    /// Changes the state of the record of `computer`, or of the engine's own when nil, while the
-    /// store keeps it. History's items are kept either way: History stays for gone computers.
-    private func updateRecordState(_ computer: UInt64?, _ body: (inout LoadState<RecordLog>) -> Void) {
-        guard let computer else { return body(&engineRecord) }
-        guard keepsRecord(of: computer) else { return }
-        body(&recordsByComputer[computer, default: .idle])
+    /// Asks for `key` on the connection shown: starts a read now, or, while one is under way,
+    /// joins the one asked after it. Returns the number of the read that answers the ask; nil
+    /// when the store reads nothing now: no connection is live, or the computer read is not
+    /// kept. A refused ask leaves no entry behind.
+    private func ask(_ key: ReadKey, full: Bool) -> ReadNumber? {
+        guard case .live(let c) = phase, keeps(key) else { return nil }
+        let asked: ReadAsk
+        switch key {
+        case .engineStatus: asked = ask(slot(\.engineStatus), full)
+        case .engineRecord: asked = ask(recordSlot(nil), full)
+        case .checkpoints(let id): asked = ask(slot(\.checkpointsByComputer, id), full)
+        case .records(let id): asked = ask(recordSlot(id), full)
+        case .recordHead(let id): asked = ask(slot(\.recordHeadByComputer, id), full)
+        case .recordVerify(let id): asked = ask(slot(\.recordVerifyByComputer, id), full)
+        case .hosts(let id): asked = ask(slot(\.hostsByComputer, id), full)
+        case .sshInfo(let id): asked = ask(slot(\.sshInfoByComputer, id), full)
+        case .receipts(let query): asked = ask(slot(\.receiptsByQuery, query), full)
+        case .receipt(let receipt): asked = ask(receiptSlot(receipt), full)
+        case .diff(let diff): asked = ask(diffSlot(diff), full)
+        }
+        if case .start(let n, let full) = asked { dispatch(key, n, full: full, on: c) }
+        return asked.number
+    }
+
+    private func ask<V>(_ slot: Slot<V>, _ full: Bool) -> ReadAsk {
+        var state = slot.get() ?? .idle
+        let asked = state.ask(full: full, number: nextReadNumber)
+        slot.put(state)
+        return asked
+    }
+
+    private func nextReadNumber() -> ReadNumber {
+        lastReadNumber += 1
+        return ReadNumber(value: lastReadNumber)
+    }
+
+    /// Whether the store keeps what is read for `key`: a computer's reads only while it is
+    /// present, its record also while a present computer was forked from it, as
+    /// `pruneComputers` keeps them. A read of the engine as a whole is kept while a state is
+    /// shown.
+    private func keeps(_ key: ReadKey) -> Bool {
+        guard let p = projection else { return false }
+        guard let c = key.computer else { return true }
+        if p.computer(c) != nil { return true }
+        guard case .records = key else { return false }
+        return ancestorsOfPresent(Set(p.computers.map(\.id))).contains(c)
+    }
+
+    /// Starts read `n` of `key` on connection `c`, in the connection's queue.
+    private func dispatch(_ key: ReadKey, _ n: ReadNumber, full: Bool, on c: EngineConnection) {
+        switch key {
+        case .engineStatus:
+            carry(key, n, c, slot(\.engineStatus)) { client throws(SiloError) in try client.engineStatus() }
+        case .engineRecord:
+            carryRecord(nil, n, full: full, on: c)
+        case .checkpoints(let id):
+            carry(key, n, c, slot(\.checkpointsByComputer, id)) { client throws(SiloError) in try client.checkpointsList(computer: id) }
+        case .records(let id):
+            carryRecord(id, n, full: full, on: c)
+        case .recordHead(let id):
+            carry(key, n, c, slot(\.recordHeadByComputer, id)) { client throws(SiloError) in try client.recordHead(computer: id) }
+        case .recordVerify(let id):
+            carry(key, n, c, slot(\.recordVerifyByComputer, id)) { client throws(SiloError) in try client.recordVerify(computer: id) }
+        case .hosts(let id):
+            carry(key, n, c, slot(\.hostsByComputer, id)) { client throws(SiloError) in try client.networkListHosts(computer: id) }
+        case .sshInfo(let id):
+            carry(key, n, c, slot(\.sshInfoByComputer, id)) { client throws(SiloError) in try client.computersSshInfo(computer: id) }
+        case .receipts(let q):
+            carry(key, n, c, slot(\.receiptsByQuery, q)) { client throws(SiloError) in
+                try client.receiptsList(computer: q.computer, sinceNs: q.sinceNs, untilNs: q.untilNs)
+            }
+        case .receipt(let receipt):
+            carry(key, n, c, receiptSlot(receipt)) { client throws(SiloError) in
+                switch receipt {
+                case .receipt(let id): try client.receiptsGet(receipt: id)
+                case .between(let computer, let from, let to): try client.receiptsGetBetween(computer: computer, from: from, to: to)
+                }
+            }
+        case .diff(let d):
+            carry(key, n, c, diffSlot(d)) { client throws(SiloError) in
+                try client.checkpointsDiff(computer: d.computer, from: d.from, to: d.to)
+            }
+        }
+    }
+
+    /// Carries out read `n` of `key` and settles its answer.
+    private func carry<V: Sendable & Equatable>(
+        _ key: ReadKey, _ n: ReadNumber, _ c: EngineConnection, _ slot: Slot<V>,
+        _ body: @escaping @Sendable (any SiloClientProtocol) throws(SiloError) -> V
+    ) {
+        let client = c.client
+        let calls = c.calls
+        spawn {
+            let result = await calls.submit(.read) { () throws(SiloError) -> V in try body(client) }
+            self.settle(key, n, c, slot, result)
+        }
+    }
+
+    /// Reads a record, the engine's own when `computer` is nil, from the lines held now: those
+    /// the read before kept, since only one read of an entry is under way at a time. A whole
+    /// read starts from nothing.
+    private func carryRecord(_ computer: UInt64?, _ n: ReadNumber, full: Bool, on c: EngineConnection) {
+        let key: ReadKey = computer.map { .records($0) } ?? .engineRecord
+        let slot = recordSlot(computer)
+        let before = slot.get()?.value
+        let base = full ? nil : before
+        let query = RecordQuery(computer: computer, sinceNs: base?.lastTimeNs)
+        let client = c.client
+        let calls = c.calls
+        spawn {
+            let answer = await calls.submit(.read) { () throws(SiloError) -> RecordRead in
+                let lines = try client.recordQuery(query)
+                var log = base ?? RecordLog()
+                log.merge(lines)
+                // Compared byte for byte off the main actor with the lines held when the read
+                // started, which are still those held when it is kept; an empty answer to a
+                // read that is not whole keeps the same storage buffer, which compares in O(1).
+                return RecordRead(log: log, items: HistoryBuilder.recordItems(log.lines), changed: !log.sameBytes(as: before))
+            }
+            let settled = self.settle(key, n, c, slot, answer.map(\.log)) { state in
+                switch answer {
+                case .success(let read):
+                    if let computer {
+                        if read.changed { self.recordLinesChanged(computer) }
+                        self.recordItemsByComputer[computer] = read.items
+                    } else {
+                        self.engineRecordItems = read.items
+                    }
+                case .failure:
+                    // An answer that the engine does not support this drops the lines held.
+                    if let computer, before != nil, state.value == nil { self.recordLinesChanged(computer) }
+                }
+            }
+            if settled { self.rebuildHistory() }
+        }
+    }
+
+    private struct RecordRead: Sendable {
+        let log: RecordLog
+        let items: [HistoryBuilder.Item]
+        /// Whether `log` holds other lines than were held when the read started.
+        let changed: Bool
+    }
+
+    /// Takes the answer of read `n` of `key`, which came on connection `c`. It is kept only when
+    /// `c` is the connection shown, the entry is still there, and `n` is its read under way;
+    /// anything else is dropped as it is, and never replaces a connection. A failure that says
+    /// the connection is gone keeps nothing, drops every read of the entry and replaces the
+    /// connection. `kept` runs once the answer is kept, before anyone waiting on it is told.
+    /// Returns whether it was kept.
+    @discardableResult
+    private func settle<V>(
+        _ key: ReadKey, _ n: ReadNumber, _ c: EngineConnection, _ slot: Slot<V>, _ result: Result<V, SiloError>,
+        kept: (LoadState<V>) -> Void = { _ in }
+    ) -> Bool {
+        // The entry is never made again here: what a drop or a new history removed stays gone.
+        guard phase.connection?.id == c.id, var state = slot.get(), state.reading?.current == n else { return false }
+        if case .failure(let e) = result, Self.readLostItsConnection(e) {
+            let dropped = state.abandon()
+            slot.put(state)
+            resume(dropped, kept: false)
+            replaceConnection(c.id, reason: Self.replacementReason(e))
+            return false
+        }
+        guard let settled = state.settle(n, result) else { return false }
+        slot.put(state)
+        kept(state)
+        resume([n], kept: true)
+        if case .startNext(let m, let full) = settled { dispatch(key, m, full: full, on: c) }
+        return true
+    }
+
+    /// Every read under way or asked, by entry, and every read someone waits on: for the tests
+    /// of the protocol, which check that each waiter waits on a read under way or asked.
+    var readsInFlight: (byEntry: [String: [ReadNumber]], waitedOn: Set<ReadNumber>) {
+        var byEntry: [String: [ReadNumber]] = [:]
+        func note<V>(_ name: String, _ state: LoadState<V>?) {
+            guard let reading = state?.reading else { return }
+            byEntry[name] = switch reading {
+            case .one(let n): [n]
+            case .oneThenAgain(let n, let m, _): [n, m]
+            }
+        }
+        note("engineStatus", engineStatus)
+        note("engineRecord", engineRecord)
+        for (c, s) in checkpointsByComputer { note("checkpoints:\(c)", s) }
+        for (c, s) in recordsByComputer { note("records:\(c)", s) }
+        for (c, s) in recordVerifyByComputer { note("verify:\(c)", s) }
+        for (c, s) in recordHeadByComputer { note("head:\(c)", s) }
+        for (c, s) in hostsByComputer { note("hosts:\(c)", s) }
+        for (c, s) in sshInfoByComputer { note("ssh:\(c)", s) }
+        for (q, s) in receiptsByQuery { note("receipts:\(q)", s) }
+        for k in receiptDetailCache.keys { note("receipt:\(k)", receiptDetailCache.peek(k)) }
+        for k in diffCache.keys { note("diff:\(k)", diffCache.peek(k)) }
+        return (byEntry, Set(readWaiters.keys))
+    }
+
+    /// Tells everyone waiting on `numbers` whether the read's answer was kept.
+    private func resume(_ numbers: [ReadNumber], kept: Bool) {
+        for n in numbers {
+            for continuation in readWaiters.removeValue(forKey: n) ?? [] { continuation.resume(returning: kept) }
+        }
+    }
+
+    /// Where one entry of the store's reads is kept: read and written in place.
+    private struct Slot<V: Sendable & Equatable> {
+        let get: @MainActor () -> LoadState<V>?
+        let put: @MainActor (LoadState<V>) -> Void
+    }
+
+    private func slot<V>(_ path: ReferenceWritableKeyPath<SiloStore, LoadState<V>>) -> Slot<V> {
+        Slot(get: { self[keyPath: path] }, put: { self[keyPath: path] = $0 })
+    }
+
+    private func slot<K: Hashable, V>(_ path: ReferenceWritableKeyPath<SiloStore, [K: LoadState<V>]>, _ key: K) -> Slot<V> {
+        Slot(get: { self[keyPath: path][key] }, put: { self[keyPath: path][key] = $0 })
+    }
+
+    private func recordSlot(_ computer: UInt64?) -> Slot<RecordLog> {
+        guard let computer else { return slot(\.engineRecord) }
+        return slot(\.recordsByComputer, computer)
+    }
+
+    /// An entry of a cache: an entry being read is never evicted, and the reads of one that is
+    /// are dropped.
+    private func receiptSlot(_ key: ReceiptKey) -> Slot<ReceiptDetail> {
+        Slot(get: { self.receiptDetailCache.peek(key) },
+             put: { self.retire(self.receiptDetailCache.set(key, $0, protecting: \.isLoading)) })
+    }
+
+    private func diffSlot(_ key: DiffKey) -> Slot<[DiffRow]> {
+        Slot(get: { self.diffCache.peek(key) }, put: { self.retire(self.diffCache.set(key, $0, protecting: \.isLoading)) })
     }
 
     /// The version of the record of `computer` (see `recordVersionByComputer`): 0 before a read
@@ -768,159 +1127,9 @@ public final class SiloStore {
 
     /// Gives the record of `computer` the next version, while the store keeps it.
     private func recordLinesChanged(_ computer: UInt64) {
-        guard keepsRecord(of: computer) else { return }
+        guard keeps(.records(computer)) else { return }
         lastRecordVersion += 1
         recordVersionByComputer[computer] = lastRecordVersion
-    }
-
-    private func recordsNow(_ computer: UInt64?, full: Bool) async -> Bool {
-        let key = computer ?? Self.engineScope
-        let held = full ? nil : recordState(computer)?.value
-        // What the read starts from. If the record changed before the answer lands, the answer
-        // replaces lines other than `held`, so it is a change even when it adds nothing to them.
-        let versionAsked = computer.map(recordVersion(of:))
-        let number = (recordReadsAsked[key] ?? 0) + 1
-        let query = RecordQuery(computer: computer, sinceNs: held?.lastTimeNs)
-        let kept = await auxRead(
-            { client throws(SiloError) -> RecordRead in
-                let lines = try client.recordQuery(query)
-                var log = held ?? RecordLog()
-                log.merge(lines)
-                // Compared byte-for-byte off the main actor; an empty answer keeps the same
-                // storage buffer, which compares in O(1).
-                return RecordRead(log: log, items: HistoryBuilder.recordItems(log.lines), changed: !log.sameBytes(as: held))
-            },
-            begin: {
-                recordReadsAsked[key] = number
-                updateRecordState(computer) { $0.begin() }
-            },
-            commit: { result in
-                guard number > (recordReadsKept[key] ?? 0) else { return }
-                recordReadsKept[key] = number
-                switch result {
-                case .success(let read):
-                    updateRecordState(computer) { $0.finish(.success(read.log)) }
-                    if let computer {
-                        if read.changed || recordVersion(of: computer) != versionAsked { recordLinesChanged(computer) }
-                        recordItemsByComputer[computer] = read.items
-                    } else {
-                        engineRecordItems = read.items
-                    }
-                case .failure(let e):
-                    let hadLines = recordState(computer)?.value != nil
-                    updateRecordState(computer) { $0.finish(.failure(e)) }
-                    // An answer that the engine does not support this drops the lines held.
-                    if let computer, hadLines, recordState(computer)?.value == nil { recordLinesChanged(computer) }
-                }
-            },
-            abandon: {
-                guard recordReadsAsked[key] == number else { return }
-                if let computer {
-                    recordsByComputer[computer]?.abandon()
-                } else {
-                    engineRecord.abandon()
-                }
-            })
-        if kept { rebuildHistory() }
-        return kept
-    }
-
-    private struct RecordRead: Sendable {
-        let log: RecordLog
-        let items: [HistoryBuilder.Item]
-        /// Whether `log` holds other lines than the read started from.
-        let changed: Bool
-    }
-
-    @discardableResult
-    public func loadRecordHead(computer c: UInt64) async -> Bool {
-        await tracked {
-            await self.auxRead({ client throws(SiloError) in try client.recordHead(computer: c) },
-                               begin: { self.updateRead(\.recordHeadByComputer, c) { $0.begin() } },
-                               commit: { r in self.updateRead(\.recordHeadByComputer, c) { $0.finish(r) } },
-                               abandon: { self.recordHeadByComputer[c]?.abandon() })
-        }
-    }
-
-    @discardableResult
-    public func verifyRecord(computer c: UInt64) async -> Bool {
-        await tracked {
-            await self.auxRead({ client throws(SiloError) in try client.recordVerify(computer: c) },
-                               begin: { self.updateRead(\.recordVerifyByComputer, c) { $0.begin() } },
-                               commit: { r in self.updateRead(\.recordVerifyByComputer, c) { $0.finish(r) } },
-                               abandon: { self.recordVerifyByComputer[c]?.abandon() })
-        }
-    }
-
-    @discardableResult
-    public func loadHosts(computer c: UInt64) async -> Bool {
-        await tracked {
-            await self.auxRead({ client throws(SiloError) in try client.networkListHosts(computer: c) },
-                               begin: { self.updateRead(\.hostsByComputer, c) { $0.begin() } },
-                               commit: { r in self.updateRead(\.hostsByComputer, c) { $0.finish(r) } },
-                               abandon: { self.hostsByComputer[c]?.abandon() })
-        }
-    }
-
-    @discardableResult
-    public func loadSshInfo(computer c: UInt64) async -> Bool {
-        await tracked {
-            await self.auxRead({ client throws(SiloError) in try client.computersSshInfo(computer: c) },
-                               begin: { self.updateRead(\.sshInfoByComputer, c) { $0.begin() } },
-                               commit: { r in self.updateRead(\.sshInfoByComputer, c) { $0.finish(r) } },
-                               abandon: { self.sshInfoByComputer[c]?.abandon() })
-        }
-    }
-
-    @discardableResult
-    public func loadReceipts(_ key: ReceiptQueryKey) async -> Bool {
-        await tracked {
-            await self.auxRead(
-                { client throws(SiloError) in try client.receiptsList(computer: key.computer, sinceNs: key.sinceNs, untilNs: key.untilNs) },
-                begin: { if self.keepsReads(of: key.computer) { self.receiptsByQuery[key, default: .idle].begin() } },
-                commit: { r in if self.keepsReads(of: key.computer) { self.receiptsByQuery[key, default: .idle].finish(r) } },
-                abandon: { self.receiptsByQuery[key]?.abandon() })
-        }
-    }
-
-    @discardableResult
-    public func loadReceipt(_ key: ReceiptKey) async -> Bool {
-        await tracked {
-            await self.auxRead(
-                { client throws(SiloError) in
-                    switch key {
-                    case .receipt(let id): try client.receiptsGet(receipt: id)
-                    case .between(let c, let from, let to): try client.receiptsGetBetween(computer: c, from: from, to: to)
-                    }
-                },
-                begin: { self.updateReceipt(key) { $0.begin() } },
-                commit: { r in self.updateReceipt(key) { $0.finish(r) } },
-                abandon: { self.updateReceipt(key) { $0.abandon() } })
-        }
-    }
-
-    @discardableResult
-    public func loadDiff(_ key: DiffKey) async -> Bool {
-        await tracked {
-            await self.auxRead(
-                { client throws(SiloError) in try client.checkpointsDiff(computer: key.computer, from: key.from, to: key.to) },
-                begin: { self.updateDiff(key) { $0.begin() } },
-                commit: { r in self.updateDiff(key) { $0.finish(r) } },
-                abandon: { self.updateDiff(key) { $0.abandon() } })
-        }
-    }
-
-    /// Changes a receipt read: one between two checkpoints of a computer only while the store
-    /// keeps what is read of it.
-    private func updateReceipt(_ key: ReceiptKey, _ change: (inout LoadState<ReceiptDetail>) -> Void) {
-        if case .between(let c, _, _) = key, !keepsReads(of: c) { return }
-        receiptDetailCache.update(key, default: .idle, change)
-    }
-
-    /// Changes a diff read, while the store keeps what is read of its computer.
-    private func updateDiff(_ key: DiffKey,_ change: (inout LoadState<[DiffRow]>) -> Void) {
-        guard keepsReads(of: key.computer) else { return }
-        diffCache.update(key, default: .idle, change)
     }
 
     /// A receipt as the app shows it, once read.
@@ -965,13 +1174,12 @@ public final class SiloStore {
     private func exportNow(
         _ target: ExportTarget, _ format: ExportFormat, _ includeRecord: Bool, _ includeDiffs: Bool, _ destPath: String?
     ) async -> Result<ExportOutput, ExportFailure> {
-        guard isLive, let c = connection, let history = projection?.history else {
+        guard case .live(let c) = phase, let history = projection?.history else {
             toasts.push(.warning, ExportFailure.notConnected.userMessage)
             return .failure(.notConnected)
         }
         let client = c.client
-        let requestEpoch = epoch
-        let answer = await readLimiter.run { () throws(SiloError) -> ExportAnswer in
+        let answer = await c.calls.submit(.read) { () throws(SiloError) -> ExportAnswer in
             var path: String?
             if let destPath {
                 switch ExportPath.resolve(destPath) {
@@ -995,8 +1203,9 @@ public final class SiloStore {
         }
         let result: Result<ExportOutput, ExportFailure>
         switch answer {
-        case .success(.done(.inlineText)) where !(epoch == requestEpoch && projection?.history == history && isLive && connection?.id == c.id):
-            // The state shown changed while the text was made: it may not be of the receipt shown.
+        case .success(.done(.inlineText)) where !(projection?.history == history && phase.connection?.id == c.id):
+            // The connection shown changed while the text was made: it may not be of the receipt
+            // shown.
             result = .failure(.otherHistory)
         case .success(.done(let out)): result = .success(out)
         case .success(.refused(let f)): result = .failure(f)
@@ -1017,56 +1226,35 @@ public final class SiloStore {
     // Reads the store keeps fresh on its own
     // -----------------------------------------------------------------------------------------
 
-    /// A read the store makes on its own when the state changes, so Overview has what it shows.
-    enum AutoLoad: Hashable {
-        case checkpoints(UInt64)
-        case records(UInt64)
-        /// The engine's own record.
-        case engineRecord
-        case hosts(UInt64)
-    }
-
-    /// Runs `load`, once at a time per read: asked again while it runs, it runs once more after.
-    private func autoLoad(_ load: AutoLoad) {
-        guard isLive else { return }
-        if autoInFlight.contains(load) {
-            autoAgain.insert(load)
-            return
-        }
-        autoInFlight.insert(load)
-        spawn { [weak self] in
-            guard let self else { return }
-            repeat {
-                self.autoAgain.remove(load)
-                guard self.isLive else { break }
-                switch load {
-                case .checkpoints(let c): _ = await self.loadCheckpoints(computer: c)
-                case .records(let c): _ = await self.loadRecords(computer: c)
-                case .engineRecord: _ = await self.loadEngineRecord()
-                case .hosts(let c): _ = await self.loadHosts(computer: c)
-                }
-            } while self.autoAgain.contains(load)
-            self.autoInFlight.remove(load)
-        }
-    }
-
-    /// The reads events make stale.
-    private func autoLoad(after events: [EventRecord]) {
+    /// Reads again what `events` made stale, so Overview and History have what they show. The
+    /// state shown holds the rest: each kind of event says here what it refreshes, if anything.
+    private func refresh(after events: [EventRecord]) {
         for record in events {
             switch record.event {
             case .computerAdded(let e):
-                autoLoad(.checkpoints(e.computer))
-                autoLoad(.records(e.computer))
+                refresh(.checkpoints(e.computer))
+                refresh(.records(e.computer))
             case .computerCheckpoint(let e):
-                autoLoad(.checkpoints(e.computer))
+                refresh(.checkpoints(e.computer))
             case .hostAllowed(let c, _), .hostRevoked(let c, _), .networkMode(let c, _):
-                if hostsByComputer[c] != nil { autoLoad(.hosts(c)) }
+                // Only lists a view asked for are kept fresh.
+                if hostsByComputer[c] != nil { refresh(.hosts(c)) }
             case .secretAdded, .secretDeleted:
                 // Only the engine's own record holds a secret's events.
-                autoLoad(.engineRecord)
+                refresh(.engineRecord)
             case .operationFinished(_, _, let computer):
-                if let c = computer, projection?.computer(c) != nil { autoLoad(.records(c)) }
-            default:
+                // An operation's lines are in its computer's record once it ended.
+                if let c = computer, projection?.computer(c) != nil { refresh(.records(c)) }
+            case .computerDropped:
+                // What was read of it goes with it (`pruneComputers`).
+                break
+            case .sessionRegistered, .sessionEvicted, .callRefused:
+                // About connections to the engine: nothing the app reads.
+                break
+            case .computerState, .secretHost, .secretAttached, .secretDetached, .linkRequested, .linkResolved,
+                 .portOpening, .portState, .portClosed, .operationStarted:
+                // The state shown holds them; a computer's record is read again once the
+                // operation that wrote them ends.
                 break
             }
         }
@@ -1139,6 +1327,12 @@ public final class SiloStore {
     // Navigation
     // -----------------------------------------------------------------------------------------
 
+    /// Opens Overview, in `mode` when one is given.
+    public func showOverview(_ mode: OverviewMode? = nil) {
+        if let mode { overviewMode = mode }
+        activeView = .overview
+    }
+
     public func openComputer(_ id: UInt64) {
         guard projection?.computer(id) != nil else { return }
         scopeByComputer[id] = .live
@@ -1155,7 +1349,9 @@ public final class SiloStore {
         return true
     }
 
+    /// Shows computer `id` live again. A computer the state shown does not hold keeps nothing.
     public func returnToLive(computer id: UInt64) {
+        guard projection?.computer(id) != nil else { return }
         scopeByComputer[id] = .live
     }
 
@@ -1163,7 +1359,10 @@ public final class SiloStore {
         scopeByComputer[id] ?? .live
     }
 
+    /// Picks the lens computer `id` shows. A computer the state shown does not hold keeps
+    /// nothing.
     public func selectLens(_ lens: ComputerLens, computer id: UInt64) {
+        guard projection?.computer(id) != nil else { return }
         lensByComputer[id] = lens
     }
 
@@ -1221,37 +1420,27 @@ public final class SiloStore {
     }
 }
 
+
 extension SiloStore: EngineSessionDelegate {
     func sessionConnecting(reason: ResyncReason?) {
         epoch += 1
-        connection = nil
-        setConnection(projection == nil ? .syncing : .resyncing(reason: reason ?? .reconnected))
-        resetLoading()
+        setPhase(projection == nil ? .syncing : .resyncing(nil, reason: reason ?? .reconnected))
+        abandonAll()
     }
 
     func sessionLive(_ connection: EngineConnection, snapshot: SiloProjection, ticket: UInt64) {
-        self.connection = connection
-        liveConnectionId = connection.id
+        // Reads of any other connection are dropped before this one is shown.
+        if phase.connection?.id != connection.id { abandonAll() }
         epoch += 1
-        commitWhole(snapshot, whole: true, ticket: ticket)
+        commitWhole(snapshot, whole: true, ticket: ticket, on: connection)
     }
 
-    func sessionFollowed(connection id: UInt64, result: FollowResult, snapshot: SiloProjection) {
-        guard connection?.id == id, isLive, let p = projection, snapshot.history == p.history, snapshot.seq > p.seq else {
-            return
-        }
-        let fresh = result.events.filter { $0.seq > p.seq }
-        for record in fresh {
-            switch record.event {
-            case .operationStarted(let e):
-                highestObservedOpId = max(highestObservedOpId, e.op)
-            case .operationFinished(let op, let outcome, _):
-                highestObservedOpId = max(highestObservedOpId, op)
-                completedOpsInHistory.record(op, outcome)
-            default:
-                break
-            }
-        }
+    func sessionFollowed(connection id: UInt64, events: EventBatch, snapshot: SiloProjection) {
+        guard case .live(let c) = phase, c.id == id, let p = projection, snapshot.history == p.history,
+              snapshot.seq > p.seq
+        else { return }
+        let fresh = events.records.filter { $0.seq > p.seq }
+        noteOperations(fresh)
         highestObservedOpId = max(highestObservedOpId, snapshot.operations.map(\.id).max() ?? 0)
         liveEvents.append(contentsOf: fresh)
         if liveEvents.count > Self.liveEventsCapacity {
@@ -1260,17 +1449,23 @@ extension SiloStore: EngineSessionDelegate {
         }
         show(snapshot)
         resolvePending(whole: false, ticket: 0)
-        autoLoad(after: fresh)
+        refresh(after: fresh)
         projectionChanged()
     }
 
-    func sessionResynced(connection id: UInt64, snapshot: SiloProjection, whole: Bool, ticket: UInt64) {
-        guard connection?.id == id, let p = projection, snapshot.history == p.history, snapshot.seq >= p.seq else {
-            return
-        }
+    /// The state read again on the same connection: its reads go on (`M5`), and how the
+    /// operations of the events `follow` delivered ended is kept, though the events are not
+    /// shown one by one.
+    func sessionResynced(
+        connection id: UInt64, snapshot: SiloProjection, whole: Bool, ticket: UInt64, events: [EventRecord]
+    ) {
+        guard let c = phase.connection, c.id == id, let p = projection, snapshot.history == p.history,
+              snapshot.seq >= p.seq
+        else { return }
         epoch += 1
-        setConnection(.resyncing(reason: .followResync))
-        commitWhole(snapshot, whole: whole, ticket: ticket)
+        setPhase(.resyncing(c, reason: .followResync))
+        noteOperations(events.filter { $0.seq > p.seq })
+        commitWhole(snapshot, whole: whole, ticket: ticket, on: c)
     }
 
     func sessionDisconnected(_ error: SiloError?) {

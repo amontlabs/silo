@@ -89,8 +89,8 @@ extension FFI {
             var seen: [EventRecord] = []
             for _ in 0..<20 {
                 let r = try client.follow(timeoutMs: 1000)
-                switch r.kind {
-                case .events: seen += r.events
+                switch r {
+                case .events(_, let batch): seen += batch.records
                 case .resync: _ = try client.snapshot()
                 case .none: break
                 }
@@ -111,7 +111,7 @@ extension FFI {
             let snapshot = try client.snapshot()
             #expect(snapshot.history == status.history)
             // The history the follow names is the one the state is written with.
-            let first = try client.follow(timeoutMs: 0)
+            let first = try #require(try client.follow(timeoutMs: 0).position)
             #expect(first.historyHex == snapshot.history)
             #expect(first.history == snapshot.historyId)
             #expect(first.seq == snapshot.seq)

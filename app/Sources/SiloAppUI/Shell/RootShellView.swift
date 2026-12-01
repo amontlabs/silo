@@ -120,12 +120,6 @@ extension SiloStore {
         }
     }
 
-    /// Opens Overview, in `mode` when one is given.
-    func showOverview(_ mode: OverviewMode? = nil) {
-        if let mode { overviewMode = mode }
-        activeView = .overview
-    }
-
     /// Whether the pending action `id` has not resolved: on its way, waiting for its operation,
     /// or with an outcome that is not known yet.
     func isPendingAction(_ id: UInt64?) -> Bool {

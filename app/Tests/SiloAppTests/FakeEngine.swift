@@ -140,6 +140,37 @@ final class FakeEngine: @unchecked Sendable {
     var unpinned = false
     /// The outcome operations end with when `autoFinish` is on.
     var autoOutcome: OperationOutcome = .done
+    /// Every read a client made, in order: which client, what it read, and, for a record, from
+    /// when (nil: the whole record).
+    private(set) var readLog: [ReadCall] = []
+    /// While set, each read waits once it read its answer, until the test releases it by its
+    /// id (`gatedReads`, `releaseRead`), in any order. Closing its client wakes it.
+    var gateReads = false
+    private(set) var gatedReads: [GatedRead] = []
+    private var releasedReads: Set<UInt64> = []
+    private var nextGateId: UInt64 = 1
+    /// The next read of each key fails with its error, once, after any gate.
+    var failNextRead: [String: SiloError] = [:]
+    /// Every call of a client that reached the engine, in order: a read's key, or "action".
+    private(set) var callOrder: [String] = []
+
+    /// One read a client made.
+    struct ReadCall: Hashable {
+        let session: UInt64
+        let key: String
+        /// For a record read: from when, nil for the whole record.
+        let sinceNs: Int64??
+    }
+
+    /// The key of a client's first `engine_status`, the session's own check when it connects.
+    static let connectStatus = "connect-status"
+
+    /// One read waiting at the gate.
+    struct GatedRead: Hashable {
+        let id: UInt64
+        let session: UInt64
+        let key: String
+    }
 
     init() {
         state = FakeState(history: Wire.historyHex(1), seq: 0)
@@ -371,7 +402,7 @@ final class FakeEngine: @unchecked Sendable {
             try check(client)
             if holdFollow {
                 if !cond.wait(until: deadline) {
-                    return FollowResult(kind: .none, history: Wire.historyId(client.cursorHistory), seq: client.cursorSeq)
+                    return .none(at: FollowPosition(history: Wire.historyId(client.cursorHistory), seq: client.cursorSeq))
                 }
                 continue
             }
@@ -379,7 +410,7 @@ final class FakeEngine: @unchecked Sendable {
             if client.cursorHistory != state.history || (client.cursorSeq + 1 < oldest && client.cursorSeq < state.seq) {
                 client.cursorHistory = state.history
                 client.cursorSeq = state.seq
-                return FollowResult(kind: .resync, history: Wire.historyId(state.history), seq: state.seq)
+                return .resync(at: FollowPosition(history: Wire.historyId(state.history), seq: state.seq))
             }
             if state.seq > client.cursorSeq {
                 var events: [EventRecord] = []
@@ -394,10 +425,12 @@ final class FakeEngine: @unchecked Sendable {
                 let last = events.last?.seq ?? state.seq
                 client.cursorSeq = last
                 cond.broadcast()
-                return FollowResult(kind: .events, history: Wire.historyId(state.history), seq: last, events: events)
+                let at = FollowPosition(history: Wire.historyId(state.history), seq: last)
+                guard let batch = EventBatch(events) else { return .none(at: at) }
+                return .events(at: at, batch)
             }
             if !cond.wait(until: deadline) {
-                return FollowResult(kind: .none, history: Wire.historyId(client.cursorHistory), seq: client.cursorSeq)
+                return .none(at: FollowPosition(history: Wire.historyId(client.cursorHistory), seq: client.cursorSeq))
             }
         }
     }
@@ -422,6 +455,7 @@ final class FakeEngine: @unchecked Sendable {
         defer { cond.unlock() }
         if let client {
             clientCalls += 1
+            callOrder.append("action")
             cond.broadcast()
             // Never carried out in a history the client was not opened in.
             try checkPinned(client)
@@ -845,20 +879,71 @@ final class FakeEngine: @unchecked Sendable {
     /// How many reads are held.
     private(set) var readsWaiting = 0
 
+    /// Waits at the gate until the test releases this read. Called with `cond` held.
+    private func gated(_ client: FakeClient, _ key: String) throws(SiloError) {
+        let gate = GatedRead(id: nextGateId, session: client.session, key: key)
+        nextGateId += 1
+        gatedReads.append(gate)
+        cond.broadcast()
+        let deadline = Date().addingTimeInterval(10)
+        // With `lateAnswers`, the answer is read and only its way back is late: closing the
+        // client does not end the wait.
+        while !releasedReads.contains(gate.id) && !(client.closed && !lateAnswers) {
+            if !cond.wait(until: deadline) { break }
+        }
+        gatedReads.removeAll { $0.id == gate.id }
+        releasedReads.remove(gate.id)
+        cond.broadcast()
+        if client.closed && !lateAnswers { throw .failed(.engineUnreachable, message: "engine_unreachable") }
+        if lostToRebuild(client) { throw .failed(.historyChanged, message: "history_changed") }
+    }
+
+    /// Lets the gated read `id` answer.
+    func releaseRead(_ id: UInt64) {
+        locked {
+            releasedReads.insert(id)
+            cond.broadcast()
+        }
+    }
+
+    /// Blocks until a read of `key` waits at the gate, for at most `seconds`, and returns it.
+    func waitForGatedRead(_ key: String, seconds: Double = 5) -> GatedRead? {
+        locked {
+            let deadline = Date().addingTimeInterval(seconds)
+            while true {
+                if let g = gatedReads.first(where: { $0.key == key }) { return g }
+                if !cond.wait(until: deadline) { return gatedReads.first { $0.key == key } }
+            }
+        }
+    }
+
+    /// How many reads of `key` client `session` made, or every client when nil.
+    func reads(of key: String, session: UInt64? = nil) -> [ReadCall] {
+        locked { readLog.filter { $0.key == key && (session == nil || $0.session == session) } }
+    }
+
     func read<T>(
-        _ client: FakeClient, slow: Bool = false, writesFile: Bool = false, heldBy: KeyPath<FakeEngine, Bool>? = nil,
-        _ body: (FakeEngine) throws(SiloError) -> T
+        _ client: FakeClient, key: String, sinceNs: Int64?? = nil, slow: Bool = false, writesFile: Bool = false,
+        heldBy: KeyPath<FakeEngine, Bool>? = nil, _ body: (FakeEngine) throws(SiloError) -> T
     ) throws(SiloError) -> T {
         cond.lock()
         defer { cond.unlock() }
         // Never answered from a history the client was not opened in.
         try checkPinned(client)
-        let answer = try body(self)
+        readLog.append(ReadCall(session: client.session, key: key, sinceNs: sinceNs))
+        callOrder.append(key)
+        cond.broadcast()
+        let failure = failNextRead.removeValue(forKey: key)
+        let answer = Result { () throws(SiloError) -> T in try body(self) }
+        // The session's own check when it connects is never held.
+        if gateReads && key != Self.connectStatus { try gated(client, key) }
+        if let failure { throw failure }
+        let value = try answer.get()
         // A slow read answers late with what it read when it was asked.
         if slow { try slowRead(client, writesFile: writesFile, held: \.holdReads) }
         // One held by its own switch answers late, as a slow read, only while that switch is on.
         else if let heldBy, self[keyPath: heldBy] { try slowRead(client, writesFile: writesFile, held: heldBy) }
-        return answer
+        return value
     }
 
     /// The client's `engine_status`: held as a slow read, except the client's first, which is
@@ -868,7 +953,7 @@ final class FakeEngine: @unchecked Sendable {
             defer { client.checkedStatus = true }
             return !client.checkedStatus
         }
-        return try read(client, slow: !first) { $0.engineStatusRow() }
+        return try read(client, key: first ? Self.connectStatus : "status", slow: !first) { $0.engineStatusRow() }
     }
 
     func engineStatusRow() -> EngineStatus {
@@ -970,7 +1055,7 @@ final class FakeClient: SiloClientProtocol, @unchecked Sendable {
         try engine.mutate(self) { e throws(SiloError) in try e.lifecycle(computer, .drop) }
     }
     func computersSshInfo(computer: UInt64) throws(SiloError) -> SshInfo {
-        try engine.read(self) { _ throws(SiloError) in throw .failed(.notSupportedInMvp, message: "not_supported_in_mvp") }
+        try engine.read(self, key: "ssh:\(computer)") { _ throws(SiloError) in throw .failed(.notSupportedInMvp, message: "not_supported_in_mvp") }
     }
 
     func networkSetMode(computer: UInt64, mode: NetworkMode) throws(SiloError) -> SiloAcceptedResult {
@@ -983,7 +1068,7 @@ final class FakeClient: SiloClientProtocol, @unchecked Sendable {
         try engine.mutate(self) { e throws(SiloError) in try e.revokeHost(computer, host) }
     }
     func networkListHosts(computer: UInt64) throws(SiloError) -> HostLists {
-        try engine.read(self) { e throws(SiloError) in
+        try engine.read(self, key: "hosts:\(computer)") { e throws(SiloError) in
             guard let i = e.index(computer) else { throw .failed(.unknownComputer, message: "") }
             return Wire.decode(HostLists.self, ["allowed": e.state.computers[i].hosts, "seen": [String](), "denied": [String]()] as [String: Any])
         }
@@ -1008,7 +1093,7 @@ final class FakeClient: SiloClientProtocol, @unchecked Sendable {
         try engine.mutate(self) { e throws(SiloError) in try e.createCheckpoint(computer) }
     }
     func checkpointsList(computer: UInt64) throws(SiloError) -> [CheckpointRow] {
-        try engine.read(self, slow: true) { $0.checkpointRows(computer) }
+        try engine.read(self, key: "checkpoints:\(computer)", slow: true) { $0.checkpointRows(computer) }
     }
     func checkpointsRestore(computer: UInt64, checkpoint: UInt64) throws(SiloError) -> SiloAcceptedResult {
         try engine.mutate(self) { e throws(SiloError) in try e.restore(computer, checkpoint) }
@@ -1017,7 +1102,7 @@ final class FakeClient: SiloClientProtocol, @unchecked Sendable {
         try engine.mutate(self) { e throws(SiloError) in try e.fork(computer, checkpoint, name) }
     }
     func checkpointsDiff(computer: UInt64, from: UInt64, to: UInt64) throws(SiloError) -> [DiffRow] {
-        try engine.read(self) { _ throws(SiloError) in throw .failed(.notSupportedInMvp, message: "not_supported_in_mvp") }
+        try engine.read(self, key: "diff:\(computer)") { _ throws(SiloError) in throw .failed(.notSupportedInMvp, message: "not_supported_in_mvp") }
     }
 
     func linksListPending() throws(SiloError) -> [LinkRow] { try notHere() }
@@ -1037,21 +1122,26 @@ final class FakeClient: SiloClientProtocol, @unchecked Sendable {
     }
 
     func recordQuery(_ query: RecordQuery) throws(SiloError) -> [RecordLine] {
-        try engine.read(self, heldBy: query.computer == nil ? nil : \.holdRecordReads) { e throws(SiloError) in
+        try engine.read(
+            self, key: query.computer.map { "records:\($0)" } ?? "engineRecord", sinceNs: .some(query.sinceNs),
+            heldBy: query.computer == nil ? nil : \.holdRecordReads
+        ) { e throws(SiloError) in
             if query.computer == nil, e.failEngineRecord { throw .failed(.logDamaged, message: "log_damaged") }
             return e.recordLines(query.computer).filter { line in query.sinceNs.map { line.timeNs >= $0 } ?? true }
         }
     }
-    func recordHead(computer: UInt64?) throws(SiloError) -> RecordHead { try engine.read(self, slow: true) { $0.recordHeadRow() } }
+    func recordHead(computer: UInt64?) throws(SiloError) -> RecordHead {
+        try engine.read(self, key: "head:\(computer ?? 0)", slow: true) { $0.recordHeadRow() }
+    }
     func recordVerify(computer: UInt64?) throws(SiloError) -> RecordVerify {
-        try engine.read(self) { _ in Wire.decode(RecordVerify.self, ["ok": true, "checked_lines": 1, "first_bad_seq": NSNull()] as [String: Any]) }
+        try engine.read(self, key: "verify:\(computer ?? 0)") { _ in Wire.decode(RecordVerify.self, ["ok": true, "checked_lines": 1, "first_bad_seq": NSNull()] as [String: Any]) }
     }
 
     func receiptsList(computer: UInt64, sinceNs: Int64?, untilNs: Int64?) throws(SiloError) -> [ReceiptSummary] {
-        try engine.read(self) { _ in [] }
+        try engine.read(self, key: "receipts:\(computer)") { _ in [] }
     }
     func receiptsGet(receipt: UInt64) throws(SiloError) -> ReceiptDetail {
-        try engine.read(self) { e in
+        try engine.read(self, key: "receipt:\(receipt)") { e in
             Wire.decode(ReceiptDetail.self, [
                 "summary": [
                     "id": receipt, "computer": 1, "from": 1, "to": 2, "started_ns": 1, "ended_ns": 2,
@@ -1071,7 +1161,7 @@ final class FakeClient: SiloClientProtocol, @unchecked Sendable {
     func receiptsExport(
         receipt: UInt64, format: ExportFormat, includeRecord: Bool, includeDiffs: Bool, destPath: String?
     ) throws(SiloError) -> ExportOutput {
-        try engine.read(self, slow: true, writesFile: destPath != nil) { _ in
+        try engine.read(self, key: "export:\(receipt)", slow: true, writesFile: destPath != nil) { _ in
             destPath.map { ExportOutput.written(path: $0) } ?? .inlineText("# Receipt \(receipt)\n")
         }
     }
@@ -1079,7 +1169,7 @@ final class FakeClient: SiloClientProtocol, @unchecked Sendable {
         computer: UInt64, from: UInt64, to: UInt64, format: ExportFormat, includeRecord: Bool, includeDiffs: Bool,
         destPath: String?
     ) throws(SiloError) -> ExportOutput {
-        try engine.read(self, slow: true, writesFile: destPath != nil) { _ in
+        try engine.read(self, key: "export:\(from)-\(to)", slow: true, writesFile: destPath != nil) { _ in
             destPath.map { ExportOutput.written(path: $0) } ?? .inlineText("# Receipt #\(from) to #\(to) of computer \(computer)\n")
         }
     }

@@ -192,6 +192,18 @@ func json(_ text: String) -> Data { Data(text.utf8) }
         #expect(throws: SiloError.self) { try FollowResult.decodeEvents(json(#"{"v":2,"events":[{"seq":1,"event":{"kind":"port_closed","data":{"port":1}}}]}"#)) }
         #expect(throws: SiloError.unsupportedVersion(1)) { try FollowResult.decodeEvents(json(#"{"v":1,"events":[]}"#)) }
     }
+
+    /// A batch of events is never empty, and a result says where the state is only when it
+    /// knows.
+    @Test func aFollowResultHoldsOnlyWhatTheLibrarySaid() throws {
+        #expect(EventBatch([]) == nil)
+        let events = try FollowResult.decodeEvents(json(#"{"v":2,"events":[{"seq":4,"ends_input":false,"event":{"kind":"session_registered","data":{"session":1}}},{"seq":5,"ends_input":true,"event":{"kind":"session_evicted","data":{"session":1}}}]}"#))
+        let batch = try #require(EventBatch(events))
+        #expect(batch.lastSeq == 5)
+        let at = FollowPosition(history: HistoryId(hi: 1, lo: 2), seq: 5)
+        #expect(FollowResult.events(at: at, batch).position == at)
+        #expect(FollowResult.resync(at: nil).position == nil)
+    }
 }
 
 @Suite struct ReadModelTests {

@@ -1,5 +1,5 @@
 import Foundation
-import SiloAppCore
+@testable import SiloAppCore
 import SiloClient
 import SwiftUI
 import Testing
@@ -91,7 +91,7 @@ import Testing
     /// A check that failed to answer is said over the older answer its state still holds.
     @Test func aFailedRecheckIsNotShownAsIntact() {
         let error = SiloError.decodingFailed("log_damaged")
-        let state = LoadState(value: Self.verify(ok: true, lines: 12), error: error)
+        let state = LoadState(answer: .failed(error, kept: Self.verify(ok: true, lines: 12)))
         #expect(RecordVerifyStatus.of(state, head: Self.head(12)) == .unreadable(text: error.userMessage, help: RecordVerifyStatus.unreadableHelp))
     }
 
@@ -99,8 +99,8 @@ import Testing
     /// tooltip to six words, however long that message is.
     @Test func aCheckWithoutAnAnswerKeepsItsTooltipShort() {
         let long = String(repeating: "the engine said something long ", count: 8)
-        let unsupported = LoadState<RecordVerify>(unsupportedReason: long)
-        let failed = LoadState<RecordVerify>(error: SiloError.decodingFailed(long))
+        let unsupported = LoadState<RecordVerify>(answer: .unsupported(reason: long))
+        let failed = LoadState<RecordVerify>(answer: .failed(SiloError.decodingFailed(long), kept: nil))
         for state in [unsupported, failed] {
             switch RecordVerifyStatus.of(state, head: nil) {
             case .unsupported(let text, let help)?, .unreadable(let text, let help)?:
@@ -133,10 +133,10 @@ import Testing
     @Test func aFailedCheckIsWordedOneWay() {
         let atSeven = LoadState(value: Self.verify(ok: false, lines: 12, bad: 7))
         #expect(RecordVerifyStatus.of(atSeven, head: nil) == .failed(text: "Failed at seq 7", help: "Chain of hashes broken"))
-        let somewhere = LoadState(value: Self.verify(ok: false, lines: 12))
-        #expect(RecordVerifyStatus.of(somewhere, head: nil) == .failed(text: "Record failed verification", help: "Chain of hashes broken"))
         #expect(RecordVerifyStatus.of(nil, head: nil) == nil)
-        #expect(RecordVerifyStatus.of(LoadState<RecordVerify>(isLoading: true), head: nil) == nil)
+        var loading = LoadState<RecordVerify>()
+        _ = loading.ask(full: false) { ReadNumber(value: 1) }
+        #expect(RecordVerifyStatus.of(loading, head: nil) == nil)
     }
 
     // MARK: Record rows

@@ -110,8 +110,9 @@ public final class LiveSiloClient: SiloClientProtocol {
         guard timeoutMs >= -1 else { throw .failed(.invalidArgument, message: "timeoutMs must be >= -1") }
         // A batch the library applied and this client could not hand out whole: the caller
         // reads the whole state again before anything else.
-        if let owed = handle.pendingResync {
-            return FollowResult(kind: .resync, history: owed.history, seq: owed.seq)
+        let pending = handle.pendingResync
+        if pending.owed {
+            return .resync(at: pending.at)
         }
         let (out, events) = try SiloLibrary.withActiveCall { () throws(SiloError) -> (SiloFollow, Data) in
             var out = SiloFollow()
@@ -130,19 +131,24 @@ public final class LiveSiloClient: SiloClientProtocol {
     /// cannot read whole, or a kind it does not know, the library has already moved its state
     /// past them: the next `follow` says `resync`, until a `snapshot` succeeds.
     func interpretFollow(kind: Int32, history: HistoryId, seq: UInt64, announced: UInt32, eventsJSON: Data) throws(SiloError) -> FollowResult {
-        handle.noteFollow(history: history, seq: seq)
+        let at = FollowPosition(history: history, seq: seq)
+        handle.noteFollow(at)
         switch kind {
         case Int32(SILO_FOLLOW_NONE.rawValue):
-            return FollowResult(kind: .none, history: history, seq: seq)
+            return .none(at: at)
         case Int32(SILO_FOLLOW_RESYNC.rawValue):
-            return FollowResult(kind: .resync, history: history, seq: seq)
+            return .resync(at: at)
         case Int32(SILO_FOLLOW_EVENTS.rawValue):
             do throws(SiloError) {
                 let events = try FollowResult.decodeEvents(eventsJSON)
                 guard events.count == Int(announced) else {
                     throw .decodingFailed("SiloFollow: \(events.count) events where \(announced) were announced")
                 }
-                return FollowResult(kind: .events, history: history, seq: seq, events: events)
+                // The library hands out events only when some were applied.
+                guard let batch = EventBatch(events) else {
+                    throw .decodingFailed("SiloFollow: events announced with none handed out")
+                }
+                return .events(at: at, batch)
             } catch {
                 handle.markOwesResync()
                 throw error

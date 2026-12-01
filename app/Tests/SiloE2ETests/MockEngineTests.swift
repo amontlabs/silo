@@ -785,13 +785,13 @@ final class GatedFollowClient: SiloClientProtocol, @unchecked Sendable {
         if gate.enter() {
             defer { gate.leave() }
             let r = try inner.follow(timeoutMs: timeoutMs)
-            note(r.history, r.seq)
+            if let at = r.position { note(at.history, at.seq) }
             return r
         }
         gate.wait(ms: timeoutMs) { closed }
         if closed { throw .failed(.handleClosed, message: "handle_closed") }
         guard let at = lock.withLock({ last }) else { return try inner.follow(timeoutMs: timeoutMs) }
-        return FollowResult(kind: .none, history: at.history, seq: at.seq)
+        return .none(at: FollowPosition(history: at.history, seq: at.seq))
     }
 
     func close() {

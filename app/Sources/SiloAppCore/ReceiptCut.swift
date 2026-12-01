@@ -145,15 +145,14 @@ public struct ReceiptCut: Hashable, Sendable {
         return origin(record: store.recordsByComputer[computer]?.value)
     }
 
-    /// Where a computer came from, as the `computer_added` line of its record says. A line
-    /// written before lines named the parent computer says nothing of it.
+    /// Where a computer came from, as the `computer_added` line of its record says, read as the
+    /// engine's event it records. A fork recorded by protocol v1 names its checkpoint and not the
+    /// computer it was forked from, so where it came from is not known.
     static func origin(record: RecordLog?) -> Origin {
         guard let added = record?.lines.first(where: { $0.is == .fact && $0.kind == .event(.computerAdded) }),
-              let parent = added.fields["parent_computer"], let checkpoint = added.fields["parent_checkpoint"]
+              case .computerAdded(let event)? = try? added.engineEvent()
         else { return .unknown }
-        if parent == .null && checkpoint == .null { return .setUp }
-        guard let pc = parent.uint64Value, let cp = checkpoint.uint64Value else { return .unknown }
-        return .fork(computer: pc, checkpoint: cp)
+        return origin(parentComputer: event.parentComputer, parentCheckpoint: event.parentCheckpoint)
     }
 
     static func origin(parentComputer: UInt64?, parentCheckpoint: UInt64?) -> Origin {

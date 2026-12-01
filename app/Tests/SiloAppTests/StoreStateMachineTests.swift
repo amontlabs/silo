@@ -744,16 +744,17 @@ final class Harness {
         older.seq = 1
         older.computers = []
         let stale = Wire.projection(older)
-        h.store.sessionResynced(connection: id, snapshot: stale, whole: true, ticket: 1)
+        h.store.sessionResynced(connection: id, snapshot: stale, whole: true, ticket: 1, events: [])
         #expect(h.store.projection == shown)
         var newer = h.engine.currentState
         newer.seq += 50
-        h.store.sessionResynced(connection: id + 7, snapshot: Wire.projection(newer), whole: true, ticket: 1)
-        h.store.sessionFollowed(connection: id + 7, result: FollowResult(kind: .events, history: Wire.historyId(newer.history), seq: newer.seq), snapshot: Wire.projection(newer))
+        h.store.sessionResynced(connection: id + 7, snapshot: Wire.projection(newer), whole: true, ticket: 1, events: [])
+        let batch = try #require(EventBatch([Wire.record(newer.seq, ends: true, .sessionRegistered, ["session": 99])]))
+        h.store.sessionFollowed(connection: id + 7, events: batch, snapshot: Wire.projection(newer))
         #expect(h.store.projection == shown)
         var other = h.engine.currentState
         other.history = Wire.historyHex(99)
-        h.store.sessionResynced(connection: id, snapshot: Wire.projection(other), whole: true, ticket: 1)
+        h.store.sessionResynced(connection: id, snapshot: Wire.projection(other), whole: true, ticket: 1, events: [])
         #expect(h.store.projection == shown)
         #expect(h.violations.isEmpty)
         await h.stop()
@@ -1043,14 +1044,17 @@ final class Harness {
             async let records = store.loadRecords(computer: c)
             async let checkpoints = store.loadCheckpoints(computer: c)
             async let head = store.loadRecordHead(computer: c)
-            _ = await (records, checkpoints, head)
+            return await [records, checkpoints, head]
         }
+        // The connection carries out one call at a time: the first read is held in the engine,
+        // the others wait in the queue behind it.
         try await h.eventually("reads held") {
-            h.engine.locked { h.engine.readsWaiting } >= 3 && store.recordsByComputer[c]?.isLoading == true
+            h.engine.locked { h.engine.readsWaiting } >= 1 && store.recordsByComputer[c]?.isLoading == true
                 && store.checkpointsByComputer[c]?.isLoading == true && store.recordHeadByComputer[c]?.isLoading == true
         }
+        // Another client drops it: the store's own action would wait behind the held read.
         h.engine.autoFinish = true
-        await h.store.perform(.drop(computer: c))
+        _ = try h.engine.mutate(nil) { e throws(SiloError) in try e.lifecycle(c, .drop) }
         try await h.converge("dropped")
         #expect(holdsNothing())
         h.engine.locked {
@@ -1058,7 +1062,7 @@ final class Harness {
             h.engine.holdRecordReads = false
         }
         h.engine.releaseReads()
-        await reads.value
+        #expect(await reads.value == [false, false, false], "a read dropped with its computer was kept")
         #expect(holdsNothing())
 
         _ = await h.store.loadRecords(computer: c)
@@ -1271,10 +1275,387 @@ final class Harness {
         #expect(toasts.items.count == ToastQueue.capacity && toasts.items.first?.message == "notice 4")
 
         var state = LoadState<Int>(value: 1)
-        state.begin()
+        let asked = state.ask(full: false) { ReadNumber(value: 1) }
         #expect(state.value == 1 && state.isLoading)
-        state.finish(.failure(.failed(.writeFailed, message: "")))
+        #expect(state.settle(asked.number, .failure(.failed(.writeFailed, message: ""))) == .done)
         #expect(state.value == 1 && state.error != nil && !state.isLoading)
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Reads: the protocol model of the store's reads
+    // -----------------------------------------------------------------------------------------
+
+    /// Waits until the store reads nothing and no read waits at the gate, releasing every read
+    /// that comes to it.
+    func drainReads(_ h: Harness) async throws {
+        try await h.eventually("every read answered") {
+            let gated = h.engine.locked { h.engine.gatedReads }
+            for g in gated { h.engine.releaseRead(g.id) }
+            return gated.isEmpty && h.store.readsInFlight.byEntry.isEmpty && h.store.readsInFlight.waitedOn.isEmpty
+        }
+    }
+
+    /// The read waiting at the gate that `matches`, releasing on the way every other read of
+    /// the connection shown that comes to the gate before it.
+    func gated(
+        _ h: Harness, _ what: String, releasingOthers: Bool = true, _ matches: (FakeEngine.GatedRead) -> Bool
+    ) async throws -> FakeEngine.GatedRead {
+        var found: FakeEngine.GatedRead?
+        try await h.eventually("\(what) at the gate") {
+            let gated = h.engine.locked { h.engine.gatedReads }
+            found = gated.first(where: matches)
+            if found == nil, releasingOthers {
+                for g in gated { h.engine.releaseRead(g.id) }
+            }
+            return found != nil
+        }
+        return try #require(found)
+    }
+
+    func gated(_ h: Harness, _ key: String, releasingOthers: Bool = true) async throws -> FakeEngine.GatedRead {
+        try await gated(h, key, releasingOthers: releasingOthers) { $0.key == key }
+    }
+
+    /// EveryAskSettles and OneLiveReadPerKey, as they hold at any moment: each read number is
+    /// held by one entry only, and everyone waiting waits on a read an entry holds.
+    func checkReads(_ h: Harness, _ when: String = "") {
+        let (byEntry, waitedOn) = h.store.readsInFlight
+        let held = byEntry.values.flatMap { $0 }
+        #expect(Set(held).count == held.count, "\(when): a read number held twice: \(byEntry)")
+        #expect(waitedOn.isSubset(of: Set(held)), "\(when): a waiter waits on a read no entry holds")
+        for (entry, numbers) in byEntry {
+            #expect(numbers.count <= 2, "\(when): \(entry) holds more than a read and the next")
+        }
+    }
+
+    /// OneLiveReadPerKey: reads asked while one runs join one read after it, of every entry
+    /// asked; each shows as loading until the last read asked of it ends.
+    @Test func overlappingReadsStayLoadingUntilTheLastEnds() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await computer(h)
+        try await drainReads(h)
+        h.engine.locked { h.engine.gateReads = true }
+        let store = h.store
+        let headsBefore = h.engine.reads(of: "head:\(c)").count
+        let first = Task { @MainActor in await store.loadRecordHead(computer: c) }
+        let g1 = try await gated(h, "head:\(c)")
+        let asked = Counter()
+        let second = Task { @MainActor in asked.count += 1; return await store.loadRecordHead(computer: c) }
+        let third = Task { @MainActor in asked.count += 1; return await store.loadRecordHead(computer: c) }
+        let checkpoints = Task { @MainActor in asked.count += 1; return await store.loadCheckpoints(computer: c) }
+        try await h.eventually("asked") { asked.count == 3 }
+        #expect(h.store.readsInFlight.byEntry["head:\(c)"]?.count == 2)
+        checkReads(h)
+        h.engine.releaseRead(g1.id)
+        #expect(await first.value)
+        #expect(h.store.recordHeadByComputer[c]?.isLoading == true, "loading ended with a read still asked")
+        let g2 = try await gated(h, "checkpoints:\(c)", releasingOthers: false)
+        h.engine.releaseRead(g2.id)
+        #expect(await checkpoints.value)
+        #expect(h.store.checkpointsByComputer[c]?.isLoading == false)
+        #expect(h.store.recordHeadByComputer[c]?.isLoading == true)
+        let g3 = try await gated(h, "head:\(c)", releasingOthers: false)
+        h.engine.releaseRead(g3.id)
+        let (secondKept, thirdKept) = (await second.value, await third.value)
+        #expect(secondKept && thirdKept)
+        #expect(h.store.recordHeadByComputer[c]?.isLoading == false)
+        #expect(h.engine.reads(of: "head:\(c)").count == headsBefore + 2, "two asks made two reads after the first")
+        h.engine.locked { h.engine.gateReads = false }
+        try await drainReads(h)
+        await h.stop()
+    }
+
+    /// FullReadNeverUndone: a whole read of a record asked while a read of it runs is not
+    /// undone by a part read asked after it. Three asks make two reads, the second whole.
+    @Test func aWholeRecordReadIsNeverUndoneByAPartOne() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await computer(h)
+        try await drainReads(h)
+        let key = "records:\(c)"
+        let readsBefore = h.engine.reads(of: key).count
+        h.engine.locked { h.engine.gateReads = true }
+        let store = h.store
+        let part = Task { @MainActor in await store.loadRecords(computer: c) }
+        let g1 = try await gated(h, key)
+        let asked = Counter()
+        let whole = Task { @MainActor in asked.count += 1; return await store.loadRecords(computer: c, full: true) }
+        let partAgain = Task { @MainActor in asked.count += 1; return await store.loadRecords(computer: c) }
+        try await h.eventually("asked") { asked.count == 2 }
+        h.engine.releaseRead(g1.id)
+        #expect(await part.value)
+        let g2 = try await gated(h, key, releasingOthers: false)
+        h.engine.releaseRead(g2.id)
+        let (wholeKept, partKept) = (await whole.value, await partAgain.value)
+        #expect(wholeKept && partKept)
+        let reads = Array(h.engine.reads(of: key).dropFirst(readsBefore))
+        #expect(reads.count == 2, "\(reads)")
+        #expect(reads.first?.sinceNs != .some(nil), "the first read was asked as a part read")
+        #expect(reads.last?.sinceNs == .some(nil), "the whole read asked was undone")
+        #expect(h.store.recordsByComputer[c]?.value?.lines.count == h.engine.locked { h.engine.recordLines(c).count })
+        h.engine.locked { h.engine.gateReads = false }
+        try await drainReads(h)
+        await h.stop()
+    }
+
+    /// NoOlderAnswerKept and AuxCacheMatchesHistory: a read of a replaced connection that
+    /// answers after the new connection's read of the same entry changes nothing, and the ask
+    /// that waited on it was told at once.
+    @Test func aLateAnswerOfAReplacedConnectionNeverReplacesANewerOne() async throws {
+        let h = Harness()
+        try await h.start()
+        _ = try await computer(h)
+        try await drainReads(h)
+        h.engine.locked {
+            h.engine.gateReads = true
+            h.engine.lateAnswers = true
+        }
+        let store = h.store
+        let old = Task { @MainActor in await store.loadEngineStatus() }
+        let g1 = try await gated(h, "status")
+        let oldConnection = h.store.session.activeConnectionId
+        // The engine moves on before the new connection reads: its answer counts two computers.
+        _ = try h.engine.mutate(nil) { e throws(SiloError) in try e.setup(name: "second", mode: .open) }
+        h.engine.evictSessions()
+        try await h.eventually("a new connection") { h.store.isLiveOn(newerThan: oldConnection) }
+        #expect(await old.value == false, "the ask waited on a read of a replaced connection")
+        let fresh = Task { @MainActor in await store.loadEngineStatus() }
+        let g2 = try await gated(h, "status (new)") { $0.key == "status" && $0.session != g1.session }
+        h.engine.releaseRead(g2.id)
+        #expect(await fresh.value)
+        #expect(h.store.engineStatus.value?.computersCount == 2)
+        h.engine.releaseRead(g1.id)
+        try await h.eventually("the old read answered") { !h.engine.locked { h.engine.gatedReads.contains(g1) } }
+        try await Task.sleep(for: .milliseconds(20))
+        #expect(h.store.engineStatus.value?.computersCount == 2, "the older answer replaced the newer one")
+        checkReads(h)
+        h.engine.locked {
+            h.engine.gateReads = false
+            h.engine.lateAnswers = false
+        }
+        try await drainReads(h)
+        await h.stop()
+    }
+
+    /// NoOrphanedWaiter: a new connection, or a computer dropped, tells both the ask waiting on
+    /// the read under way and the one waiting on the read after it, at once, while that read is
+    /// still in the engine.
+    @Test func droppedReadsTellEveryWaiterAtOnce() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await computer(h)
+        try await drainReads(h)
+        h.engine.locked {
+            h.engine.gateReads = true
+            h.engine.lateAnswers = true
+        }
+        let store = h.store
+        let asked = Counter()
+        let current = Task { @MainActor in await store.loadRecordHead(computer: c) }
+        let g1 = try await gated(h, "head:\(c)")
+        let next = Task { @MainActor in asked.count += 1; return await store.loadRecordHead(computer: c) }
+        try await h.eventually("asked") { asked.count == 1 }
+        let oldConnection = h.store.session.activeConnectionId
+        h.engine.evictSessions()
+        try await h.eventually("replaced") { h.store.isLiveOn(newerThan: oldConnection) }
+        let (currentKept, nextKept) = (await current.value, await next.value)
+        #expect(!currentKept && !nextKept)
+        #expect(h.engine.locked { h.engine.gatedReads.contains(g1) }, "the read was not still in the engine")
+        checkReads(h, "after the new connection")
+
+        // The same when its computer is dropped, by another client.
+        let onNew = Task { @MainActor in await store.loadRecordHead(computer: c) }
+        let g2 = try await gated(h, "head:\(c) on the new connection") { $0.key == "head:\(c)" && $0.id != g1.id }
+        let nextOnNew = Task { @MainActor in asked.count += 1; return await store.loadRecordHead(computer: c) }
+        try await h.eventually("asked") { asked.count == 2 }
+        h.engine.autoFinish = true
+        _ = try h.engine.mutate(nil) { e throws(SiloError) in try e.lifecycle(c, .drop) }
+        try await h.eventually("dropped") { h.store.projection?.computer(c) == nil }
+        let (onNewKept, nextOnNewKept) = (await onNew.value, await nextOnNew.value)
+        #expect(!onNewKept && !nextOnNewKept)
+        #expect(h.engine.locked { h.engine.gatedReads.contains(g2) })
+        #expect(h.store.recordHeadByComputer[c] == nil)
+        checkReads(h, "after the drop")
+        h.engine.locked {
+            h.engine.gateReads = false
+            h.engine.lateAnswers = false
+        }
+        try await drainReads(h)
+        await h.stop()
+    }
+
+    /// An answer of a replaced connection that says the history changed is dropped as it is:
+    /// it never replaces the connection that replaced it.
+    @Test func aLateHistoryChangeOfAnOldConnectionLeavesTheNewOneAlone() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await computer(h)
+        try await drainReads(h)
+        h.engine.locked {
+            h.engine.gateReads = true
+            h.engine.lateAnswers = true
+        }
+        let store = h.store
+        let read = Task { @MainActor in await store.loadRecordHead(computer: c) }
+        let g = try await gated(h, "head:\(c)")
+        h.engine.rebuild()
+        try await h.converge("new history")
+        #expect(await read.value == false)
+        try await drainReadsExcept(h, g)
+        let connection = h.store.session.activeConnectionId
+        let marked = h.shownStates.count
+        h.engine.releaseRead(g.id)
+        try await h.eventually("the old read answered") { !h.engine.locked { h.engine.gatedReads.contains(g) } }
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(h.store.session.activeConnectionId == connection, "the new connection was replaced")
+        #expect(h.shownStates.count == marked, "\(h.shownStates.dropFirst(marked))")
+        #expect(h.store.connectionState == .live)
+        h.engine.locked {
+            h.engine.gateReads = false
+            h.engine.lateAnswers = false
+        }
+        try await drainReads(h)
+        await h.stop()
+    }
+
+    /// Releases every read at the gate but `kept`, until the store reads nothing else.
+    func drainReadsExcept(_ h: Harness, _ kept: FakeEngine.GatedRead) async throws {
+        try await h.eventually("every other read answered") {
+            let gated = h.engine.locked { h.engine.gatedReads }.filter { $0.id != kept.id }
+            for g in gated { h.engine.releaseRead(g.id) }
+            return gated.isEmpty && h.store.readsInFlight.byEntry.isEmpty
+        }
+    }
+
+    /// M5: the state read again on the same connection keeps the reads on it, the one under
+    /// way and the one asked after it, and both are kept.
+    @Test func aResyncOnTheSameConnectionKeepsItsReads() async throws {
+        let h = Harness(followTimeoutMs: 200)
+        try await h.start()
+        let c = try await computer(h)
+        try await drainReads(h)
+        h.engine.locked { h.engine.gateReads = true }
+        let store = h.store
+        let key = "records:\(c)"
+        let first = Task { @MainActor in await store.loadRecords(computer: c) }
+        let g1 = try await gated(h, key)
+        let asked = Counter()
+        let second = Task { @MainActor in asked.count += 1; return await store.loadRecords(computer: c) }
+        try await h.eventually("asked") { asked.count == 1 }
+        let connection = h.store.session.activeConnectionId
+        let marked = h.shownStates.count
+        ringBurst(h)
+        try await h.eventually("resynced") {
+            h.shownStates.dropFirst(marked).contains(.resyncing(reason: .followResync)) && h.converged
+        }
+        #expect(h.store.session.activeConnectionId == connection)
+        #expect(h.store.readsInFlight.byEntry[key]?.count == 2, "the reads of the connection were dropped")
+        h.engine.releaseRead(g1.id)
+        #expect(await first.value)
+        // The reads the resync asked of other entries went in the queue before the next one.
+        let g2 = try await gated(h, key)
+        h.engine.releaseRead(g2.id)
+        #expect(await second.value)
+        h.engine.locked { h.engine.gateReads = false }
+        try await drainReads(h)
+        await h.stop()
+    }
+
+    /// M2: a read that fails while its connection is live, with an answer that cannot be read,
+    /// shows its error over the value it read before, and the connection stays.
+    @Test func aLiveReadErrorIsShownNotDropped() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await computer(h)
+        #expect(await h.store.loadRecordHead(computer: c))
+        let before = try #require(h.store.recordHeadByComputer[c]?.value)
+        let connection = h.store.session.activeConnectionId
+        let garbled = SiloError.decodingFailed("garbled")
+        h.engine.locked { h.engine.failNextRead["head:\(c)"] = garbled }
+        #expect(await h.store.loadRecordHead(computer: c))
+        #expect(h.store.recordHeadByComputer[c]?.error == garbled)
+        #expect(h.store.recordHeadByComputer[c]?.value == before)
+        #expect(h.store.session.activeConnectionId == connection && h.store.connectionState == .live)
+        h.engine.locked { h.engine.failNextRead["status"] = .failed(.protocolViolation, message: "protocol_violation") }
+        #expect(await h.store.loadEngineStatus())
+        #expect(h.store.engineStatus.error?.code == .protocolViolation)
+        #expect(await h.store.loadRecordHead(computer: c))
+        #expect(h.store.recordHeadByComputer[c]?.error == nil)
+        await h.stop()
+    }
+
+    /// An action asked while reads wait on the connection goes before them.
+    @Test func anActionGoesBeforeTheReadsWaiting() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await computer(h)
+        try await drainReads(h)
+        h.engine.locked { h.engine.gateReads = true }
+        let store = h.store
+        let held = Task { @MainActor in await store.loadRecordHead(computer: c) }
+        let g = try await gated(h, "head:\(c)")
+        let reads = Task { @MainActor in
+            async let status = store.loadEngineStatus()
+            async let verify = store.verifyRecord(computer: c)
+            return await [status, verify]
+        }
+        let queue = try #require(h.store.phase.connection?.calls)
+        try await h.eventually("reads queued") { queue.waitingCount == 2 }
+        h.engine.autoFinish = true
+        let action = Task { @MainActor in await store.perform(.allowHost(computer: c, host: "a.example")) }
+        try await h.eventually("action queued") { queue.waitingCount == 3 }
+        let marked = h.engine.locked { h.engine.callOrder.count }
+        h.engine.releaseRead(g.id)
+        #expect(await held.value)
+        h.engine.locked { h.engine.gateReads = false }
+        try await drainReads(h)
+        #expect(await reads.value == [true, true])
+        _ = await action.value
+        let order = h.engine.locked { Array(h.engine.callOrder.dropFirst(marked)) }
+        #expect(order.first == "action", "\(order)")
+        await h.stop()
+    }
+
+    /// Each action sent is known by its id: pending until it resolves, then how it ended.
+    @Test func everyActionsOutcomeIsKnownByItsId() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await computer(h)
+
+        h.engine.autoFinish = true
+        let allowed = try #require(await h.store.perform(.allowHost(computer: c, host: "a.example")))
+        try await h.eventually("allowed") { h.store.actionOutcome(for: allowed) == .succeeded }
+
+        let refused = try #require(await h.store.perform(.start(computer: 999)))
+        #expect(h.store.actionOutcome(for: refused) == .failed(.failed(.unknownComputer, message: "unknown_computer")))
+
+        h.engine.autoFinish = false
+        let checkpoint = try #require(await h.store.perform(.createCheckpoint(computer: c)))
+        #expect(h.store.actionOutcome(for: checkpoint) == .pending)
+        let op = try #require(h.store.pendingActions.first { $0.id == checkpoint }?.waitingOp)
+        h.engine.finish(op, outcome: .failed(.driverFailed))
+        try await h.eventually("checkpoint failed") { h.store.actionOutcome(for: checkpoint) != .pending }
+        #expect(h.store.actionOutcome(for: checkpoint)?.failedCode == .driverFailed)
+
+        h.engine.locked { h.engine.armOutcomeUnknown = true }
+        let lost = try #require(await h.store.perform(.allowHost(computer: c, host: "b.example")))
+        #expect(h.store.actionOutcome(for: lost) == .unknown)
+        try await h.converge("after the lost call")
+        try await h.eventually("resolved") { h.store.pendingActions.isEmpty }
+        #expect(h.store.actionOutcome(for: lost) == .unknown, "an unknown outcome became known")
+        h.engine.finishAll()
+
+        // One pending when the history changes never resolves: unknown.
+        try await h.converge("all finished")
+        let pending = try #require(await h.store.perform(.start(computer: c)))
+        #expect(h.store.actionOutcome(for: pending) == .pending)
+        h.engine.rebuild()
+        try await h.converge("new history")
+        #expect(h.store.actionOutcome(for: pending) == .unknown)
+        #expect(h.store.actionOutcome(for: allowed) == nil, "an outcome of the old history was kept")
+        #expect(h.store.actionOutcome(for: 12_345) == nil)
+        await h.stop()
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1319,13 +1700,14 @@ final class Harness {
         #expect(h.shownCount > 0)
         await h.stop()
         #expect(counts.count >= 8, "seed \(seed) ran only \(counts)")
+        #expect(counts["gated-asks", default: 0] > 0, "seed \(seed) never asked reads at once")
     }
 
     private func randomStep(_ h: Harness, _ rng: inout SplitMix64) async throws -> String {
         let p = h.engine.currentState
         let computers = p.computers.map(\.id)
         let anyComputer = computers.isEmpty ? nil : computers[Int(rng.next() % UInt64(computers.count))]
-        switch rng.next() % 19 {
+        switch rng.next() % 21 {
         case 0, 1, 2:
             guard let action = randomAction(p, anyComputer, &rng) else {
                 await h.store.perform(.setUpComputer(name: "c\(rng.next() % 1000)", networkMode: .limited))
@@ -1468,6 +1850,9 @@ final class Harness {
             try await h.converge("after the read found the rebuild")
             h.engine.releaseFollow()
             return "read-finds-rebuild"
+        case 19, 20:
+            guard let c = anyComputer else { return "none" }
+            return try await gatedAsks(h, c, &rng)
         default:
             guard let c = anyComputer else { return "none" }
             await h.store.loadCheckpoints(computer: c)
@@ -1476,6 +1861,70 @@ final class Harness {
             await h.store.loadRecords(computer: c)
             return "reads"
         }
+    }
+
+    /// Reads asked at once and answered in a random order, some on a connection replaced or a
+    /// history gone meanwhile, checking the rules of the reads after every answer: each ask
+    /// ends, an older answer is never kept, and once nothing is asked nothing is loading.
+    private func gatedAsks(_ h: Harness, _ c: UInt64, _ rng: inout SplitMix64) async throws -> String {
+        let late = rng.next() % 2 == 0
+        h.engine.locked {
+            h.engine.gateReads = true
+            h.engine.lateAnswers = late
+        }
+        let store = h.store
+        let ended = Counter()
+        var asks: [Task<Bool, Never>] = []
+        let count = 2 + Int(rng.next() % 5)
+        for _ in 0..<count {
+            let pick = rng.next() % 6
+            let full = rng.next() % 2 == 0
+            asks.append(Task { @MainActor in
+                defer { ended.count += 1 }
+                switch pick {
+                case 0: return await store.loadRecords(computer: c, full: full)
+                case 1: return await store.loadRecordHead(computer: c)
+                case 2: return await store.loadEngineStatus()
+                case 3: return await store.loadCheckpoints(computer: c)
+                case 4: return await store.loadEngineRecord(full: full)
+                default: return await store.verifyRecord(computer: c)
+                }
+            })
+        }
+        let fault = rng.next() % 4
+        let faultAt = Int(rng.next() % 4)
+        var faulted = false
+        var released = 0
+        for round in 0..<2_000 {
+            try await Task.sleep(for: .milliseconds(1))
+            checkReads(h, "gated asks, round \(round)")
+            if !faulted && released >= faultAt {
+                faulted = true
+                switch fault {
+                case 0: h.engine.evictSessions()
+                case 1: ringBurst(h)
+                case 2: h.engine.rebuild()
+                default: break
+                }
+            }
+            let gated = h.engine.locked { h.engine.gatedReads }
+            if gated.isEmpty {
+                if faulted && ended.count == count { break }
+                continue
+            }
+            h.engine.releaseRead(gated[Int(rng.next() % UInt64(gated.count))].id)
+            released += 1
+        }
+        h.engine.locked {
+            h.engine.gateReads = false
+            h.engine.lateAnswers = false
+        }
+        try await drainReads(h)
+        for ask in asks { _ = await ask.value }
+        checkReads(h, "gated asks, quiet")
+        let (byEntry, waitedOn) = h.store.readsInFlight
+        #expect(byEntry.isEmpty && waitedOn.isEmpty, "loading with nothing asked: \(byEntry)")
+        return "gated-asks"
     }
 
     private func randomAction(_ p: FakeState, _ c: UInt64?, _ rng: inout SplitMix64) -> UserAction? {
@@ -1499,6 +1948,13 @@ final class Harness {
         case 12: return p.links.first.map { rng.next() % 2 == 0 ? .approveLink(link: $0.id) : .denyLink(link: $0.id) } ?? .stop(computer: c)
         default: return secret.map { .deleteSecret(secret: $0) } ?? .drop(computer: c)
         }
+    }
+}
+
+extension ActionOutcome {
+    var failedCode: SiloErrorCode? {
+        if case .failed(let e) = self { return e.code }
+        return nil
     }
 }
 
