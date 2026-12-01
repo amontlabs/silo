@@ -885,7 +885,7 @@ public final class SiloStore {
                 autoLoad(.engineRecord)
             case .operationStarted(let e):
                 if let c = e.computer { opComputer[e.op] = c }
-            case .operationFinished(let op, _):
+            case .operationFinished(let op, _, _):
                 if let c = opComputer[op], projection?.computer(c) != nil { autoLoad(.records(c)) }
             default:
                 break
@@ -1062,7 +1062,7 @@ extension SiloStore: EngineSessionDelegate {
             switch record.event {
             case .operationStarted(let e):
                 highestObservedOpId = max(highestObservedOpId, e.op)
-            case .operationFinished(let op, let outcome):
+            case .operationFinished(let op, let outcome, _):
                 highestObservedOpId = max(highestObservedOpId, op)
                 completedOpsInHistory.record(op, outcome)
             default:

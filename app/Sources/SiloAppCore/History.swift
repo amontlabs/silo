@@ -283,7 +283,7 @@ public enum HistoryBuilder {
                     }
                 }
                 return nil
-            case .operationFinished(let op, _):
+            case .operationFinished(let op, _, _):
                 if let c = operationComputer.removeValue(forKey: op) {
                     holding[c] = nil
                     movedInOperation.remove(c)
@@ -347,7 +347,7 @@ public enum HistoryBuilder {
                     attached && present ? revert(.detachSecret(secret: row.secret, computer: row.computer)) : nil)
             case .secretDetached(let s, let c):
                 return make(.boundary, c, "Took secret \(secretName(s)) back from \(name(c))")
-            case .linkResolved(_, let outcome):
+            case .linkResolved(_, let outcome, _):
                 switch outcome {
                 case .approved: return make(.boundary, nil, "Approved a browser sign-in link")
                 case .denied: return make(.boundary, nil, "Denied a browser sign-in link")
@@ -356,7 +356,7 @@ public enum HistoryBuilder {
             case .portOpening(let row):
                 portComputers[row.id] = (row.computer, row.guestPort)
                 return make(.boundary, row.computer, "Opened port \(row.guestPort) of \(name(row.computer))")
-            case .portClosed(let p):
+            case .portClosed(let p, _):
                 guard let port = portComputers[p] else { return make(.boundary, nil, "Closed a port") }
                 return make(.boundary, port.computer, "Closed port \(port.guestPort) of \(name(port.computer))")
             case .sessionRegistered, .sessionEvicted, .callRefused, .secretHost, .linkRequested, .portState:

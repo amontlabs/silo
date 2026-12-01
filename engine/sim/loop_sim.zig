@@ -26,6 +26,12 @@
 //! machine, and the record is the same byte for byte (`secret-values`): the value changes
 //! nothing but its seal's digest.
 //!
+//! The same history is run again with the engine stopped, as by a crash, between the slot of an
+//! input and its record lines, at every input: a register, a call, an answer of the driver, a
+//! program's word and a tick of the clock. Once the record is caught up at the next start, every
+//! scope holds the lines of the run with no stop, but for their times. A line is made from its
+//! event alone, never from what the stopped process held.
+//!
 //! Each check has a fault planted for it (`plants`), and a test shows each caught by its own
 //! check (`check-must-catch-a-fault`).
 //!
@@ -60,6 +66,9 @@ pub const Property = enum {
     descriptors_closed,
     secret_never_written,
     record_independent_of_secret,
+    /// A stop between an input's slot and its record lines changes no line of the record but its
+    /// time, once the next start caught the record up.
+    record_independent_of_stops,
 };
 
 pub const Violation = struct {
@@ -96,6 +105,9 @@ pub const Planted = enum {
     vault_not_told,
     /// A checkpoint's label is made from a digest of the secret's value.
     label_from_value,
+    /// A catch-up of the record writes each checkpoint's line without its label. It is planted in
+    /// the recorder the process opens.
+    unlabelled_catch_up,
 };
 
 /// The fault planted for each property: every property has one, and each fault is planted for
@@ -110,6 +122,7 @@ pub const plants: std.EnumArray(Property, Planted) = .init(.{
     .descriptors_closed = .descriptor_leaked,
     .secret_never_written = .vault_not_told,
     .record_independent_of_secret = .label_from_value,
+    .record_independent_of_stops = .unlabelled_catch_up,
 });
 
 comptime {
@@ -137,6 +150,15 @@ pub const Stats = struct {
     wall_jumps: u64 = 0,
     files_compared: u64 = 0,
     bytes_scanned: u64 = 0,
+    /// Stops between an input's slot and its record lines.
+    stops_before_lines: u64 = 0,
+    /// Of those, stops before the lines of a register, of a program's word, and of a tick that
+    /// expired a link.
+    stops_before_register: u64 = 0,
+    stops_before_observation: u64 = 0,
+    stops_before_expiry: u64 = 0,
+    /// Lines of the record held to those of a run with no stop.
+    lines_compared: u64 = 0,
 };
 
 const data_path = "/data";
@@ -165,6 +187,12 @@ pub const Options = struct {
     save_every: u32 = 3,
     /// Segments small enough that every history rotates them.
     segment_size_max: u64 = 1024,
+    /// The engine stops, as by a crash, right after the first slot of every input is flushed,
+    /// before its record lines are written.
+    stop_before_lines: bool = false,
+    /// The driver answers each effect by the action and the effect alone, the same however many
+    /// times the action is done again after a stop: a run with stops answers as one without.
+    keyed_answers: bool = false,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -175,10 +203,13 @@ pub const Options = struct {
 const Action = union(enum) {
     register,
     call: CallFn,
-    /// The driver answers every effect under way: done, or failed when the seed says.
-    drive: struct { fail_percent: u8 = 0 },
+    /// The driver answers the effects under way: done, or failed when the seed says. It answers
+    /// each with a chance of `answer_percent`, so an operation can stay under way.
+    drive: struct { fail_percent: u8 = 0, answer_percent: u8 = 100 },
     /// A program inside `main` asks to open a URL that holds the secrets' values in every form.
     link_requested,
+    /// A program inside `main` asks to open a URL that holds no secret's value.
+    link_requested_plain,
     port_finished,
     /// The awake clock moves on, and the engine reads it.
     tick: u64,
@@ -259,7 +290,7 @@ pub const World = struct {
                 w.lying.flushDir = noFlushDir;
             },
             .write_refused => w.lying.pwriteAll = refusedWrite,
-            .none, .layout_damaged, .state_broken, .input_not_recorded, .record_damaged, .descriptor_leaked, .vault_not_told, .label_from_value => {},
+            .none, .layout_damaged, .state_broken, .input_not_recorded, .record_damaged, .descriptor_leaked, .vault_not_told, .label_from_value, .unlabelled_catch_up => {},
         }
         return w;
     }
@@ -318,7 +349,11 @@ pub const World = struct {
     fn openProcess(w: *World) !*Runtime {
         const p = try w.gpa.create(Runtime);
         errdefer w.gpa.destroy(p);
-        try p.open(w.gpa, &w.ops, .{ .data = data_path, .save_every = w.opts.save_every, .segment_size_max = w.opts.segment_size_max });
+        const unlabelled = switch (w.opts.planted) {
+            .unlabelled_catch_up => true,
+            .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .descriptor_leaked, .vault_not_told, .label_from_value => false,
+        };
+        try p.open(w.gpa, &w.ops, .{ .data = data_path, .save_every = w.opts.save_every, .segment_size_max = w.opts.segment_size_max, .unlabelled_catch_up = unlabelled });
         return p;
     }
 
@@ -477,7 +512,7 @@ pub const World = struct {
     fn plantAfterStop(w: *World) void {
         switch (w.opts.planted) {
             .layout_damaged => w.machine.writeDurable(data_path ++ "/LAYOUT", "silo-data 9\n"),
-            .none, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .descriptor_leaked, .vault_not_told, .label_from_value => {},
+            .none, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .descriptor_leaked, .vault_not_told, .label_from_value, .unlabelled_catch_up => {},
         }
     }
 
@@ -508,7 +543,7 @@ pub const World = struct {
                 w.machine.writeDurable(path, changed);
             },
             .descriptor_leaked => _ = w.ops.open(data_path ++ "/LAYOUT", .read) catch return,
-            .none, .layout_damaged, .write_refused, .nothing_flushed, .vault_not_told, .label_from_value => {},
+            .none, .layout_damaged, .write_refused, .nothing_flushed, .vault_not_told, .label_from_value, .unlabelled_catch_up => {},
         }
     }
 
@@ -562,7 +597,7 @@ pub const World = struct {
         switch (w.opts.planted) {
             // The vault forgets every value an input gave it.
             .vault_not_told => for (p.state().secrets.constSlice()) |*s| p.vault.remove(s.id),
-            .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .descriptor_leaked, .label_from_value => {},
+            .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .descriptor_leaked, .label_from_value, .unlabelled_catch_up => {},
         }
         if (w.acked < p.state().last_input) w.stats.inputs_acked += 1;
         w.acked = p.state().last_input;
@@ -611,44 +646,59 @@ pub const World = struct {
         }
     }
 
-    fn drive(w: *World, p: *Runtime, fail_percent: u8) !void {
+    fn drive(w: *World, p: *Runtime, fail_percent: u8, answer_percent: u8) !void {
         // Every effect under way, as the engine hands them out after a start.
         var rows: std.ArrayList(core.EffectRow) = .empty;
         defer rows.deinit(w.gpa);
         for (p.state().operations.constSlice()) |*op| try rows.append(w.gpa, op.effectRow());
-        const r = w.rng.random();
         for (rows.items) |*row| {
+            if (answer_percent < 100 and w.roll(row.id, 0) >= answer_percent) continue;
             const outcome: core.effects.DriverOutcome = switch (row.effect) {
                 // A secret whose value the engine does not hold cannot be handed out.
-                .attach_secret => |e| if (!p.vault.has(e.secret)) .{ .failed = .failed } else chosen(r, fail_percent),
+                .attach_secret => |e| if (!p.vault.has(e.secret)) .{ .failed = .failed } else w.chosen(row.id, fail_percent),
                 .create_checkpoint => |e| blk: {
-                    const o = chosen(r, fail_percent);
+                    const o = w.chosen(row.id, fail_percent);
                     switch (o) {
                         .ok => try w.made.put(w.gpa, @backingInt(e.checkpoint), {}),
                         .failed => {},
                     }
                     break :blk o;
                 },
-                .restore_checkpoint => |e| if (w.made.contains(@backingInt(e.checkpoint))) chosen(r, fail_percent) else .{ .failed = .unknown_checkpoint },
-                .fork_computer => |e| if (w.made.contains(@backingInt(e.checkpoint))) chosen(r, fail_percent) else .{ .failed = .unknown_checkpoint },
-                .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer => chosen(r, fail_percent),
-                .update_network_mode, .allow_host, .revoke_host, .detach_secret, .delete_secret => chosen(r, fail_percent),
-                .open_link, .open_link_and_callback, .open_port, .close_port => chosen(r, fail_percent),
+                .restore_checkpoint => |e| if (w.made.contains(@backingInt(e.checkpoint))) w.chosen(row.id, fail_percent) else .{ .failed = .unknown_checkpoint },
+                .fork_computer => |e| if (w.made.contains(@backingInt(e.checkpoint))) w.chosen(row.id, fail_percent) else .{ .failed = .unknown_checkpoint },
+                .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer => w.chosen(row.id, fail_percent),
+                .update_network_mode, .allow_host, .revoke_host, .detach_secret, .delete_secret => w.chosen(row.id, fail_percent),
+                .open_link, .open_link_and_callback, .open_port, .close_port => w.chosen(row.id, fail_percent),
             };
             try p.fromDriver(.{ .driver = .{ .effect = row.id, .op = row.op, .outcome = outcome } }, Sink{ .w = w });
         }
     }
 
-    fn chosen(r: std.Random, fail_percent: u8) core.effects.DriverOutcome {
-        if (fail_percent == 0 or r.uintLessThan(u8, 100) >= fail_percent) return .ok;
+    fn chosen(w: *World, effect: core.ids.EffectId, fail_percent: u8) core.effects.DriverOutcome {
+        if (fail_percent == 0 or w.roll(effect, 1) >= fail_percent) return .ok;
         return .{ .failed = .failed };
+    }
+
+    /// A number below 100 for the `which`-th choice the driver makes of `effect`: drawn from the
+    /// world's seed in turn, or, with `keyed_answers`, made of the action and the effect alone.
+    fn roll(w: *World, effect: core.ids.EffectId, which: u8) u8 {
+        if (!w.opts.keyed_answers) return w.rng.random().uintLessThan(u8, 100);
+        var h: std.hash.Wyhash = .init(w.opts.seed);
+        h.update(std.mem.asBytes(&w.step));
+        h.update(std.mem.asBytes(&effect));
+        h.update(&.{which});
+        return @intCast(h.final() % 100);
     }
 
     fn act(w: *World, p: *Runtime, action: Action) !void {
         switch (action) {
             .register => try w.register(p),
             .call => |f| if (f(w)) |c| try w.call(p, c),
-            .drive => |d| try w.drive(p, d.fail_percent),
+            .drive => |d| try w.drive(p, d.fail_percent, d.answer_percent),
+            .link_requested_plain => {
+                const main_id = computerNamed(p.state(), "main") orelse return;
+                try p.fromDriver(.{ .observation = .{ .link_requested = .{ .computer = main_id, .url = try api.Url.init("https://login.example.com/cb?x=1"), .callback_port = null } } }, Sink{ .w = w });
+            },
             .link_requested => {
                 const main_id = computerNamed(p.state(), "main") orelse return;
                 var url_buf: [1024]u8 = undefined;
@@ -680,12 +730,47 @@ pub const World = struct {
     pub fn run(w: *World, action: Action) Failed!void {
         w.step += 1;
         w.stats.actions += 1;
+        // A call is made once: after a stop it is sent again as it was, with the same number.
+        var made: ?api.MutationCall = null;
+        var is_made = false;
         var tries: usize = 0;
         while (tries < 4) : (tries += 1) {
             const p = try w.ensureStarted();
             if (w.violation != null) return error.Stopped;
             w.machine.struck = false;
-            w.act(p, action) catch |err| {
+            const stops = w.opts.stop_before_lines and tries == 0 and w.stopsBeforeLines(action);
+            if (stops) p.crash_after_flushes = p.stats.inputs_flushed + 1;
+            const done = switch (action) {
+                .call => |f| blk: {
+                    if (!is_made) {
+                        made = f(w);
+                        is_made = true;
+                    }
+                    break :blk if (made) |c| w.call(p, c) else {};
+                },
+                .register, .drive, .link_requested, .link_requested_plain, .port_finished, .tick, .wall, .save => w.act(p, action),
+            };
+            done catch |err| {
+                if (stops and err == error.Crashed) {
+                    // The input's slot is flushed and its lines are not written: the machine
+                    // stops with the engine, and the next start catches the record up.
+                    w.countStop(p, action);
+                    w.crash(.lose_all);
+                    if (repeatsAfterStop(action)) continue;
+                    // The input is in the log, which the start replays: it is not done again.
+                    const started = try w.ensureStarted();
+                    if (w.violation != null) return error.Stopped;
+                    switch (action) {
+                        // The caller takes the session its register opened, as if the answer had
+                        // come: the run with stops then calls as the one without.
+                        .register => {
+                            w.session = started.state().next.session - 1;
+                            w.next_number = 1;
+                        },
+                        .link_requested, .link_requested_plain, .port_finished, .tick, .call, .drive, .wall, .save => {},
+                    }
+                    return;
+                }
                 if (!w.machine.struck) {
                     w.fail(.inputs_fail_only_by_fault, "{t} with no fault struck", .{err});
                     return error.Stopped;
@@ -694,11 +779,46 @@ pub const World = struct {
                 w.afterStop();
                 continue;
             };
+            if (stops) p.crash_after_flushes = null;
             if (w.violation != null) return error.Stopped;
             return;
         }
         w.fail(.opens_after_every_stop, "an action failed {d} times", .{tries});
         return error.Stopped;
+    }
+
+    /// Whether `action` is stopped between its first slot and its lines, with
+    /// `stop_before_lines`: every input is, but a call that opens its session first, whose
+    /// register is the input stopped and would be opened again when the call is sent again.
+    fn stopsBeforeLines(w: *const World, action: Action) bool {
+        return switch (action) {
+            .call => w.session != null,
+            .register, .drive, .link_requested, .link_requested_plain, .port_finished, .tick => true,
+            // Neither is an input.
+            .wall, .save => false,
+        };
+    }
+
+    /// Whether `action`, stopped before its lines, is done again after the start: done again, it
+    /// does nothing twice. A call is: sent again with its number, it gets its first reply. An
+    /// answer of the driver is: the effects it answered are no longer under way. A register, a
+    /// program's word or a tick would be applied twice.
+    fn repeatsAfterStop(action: Action) bool {
+        return switch (action) {
+            .call, .drive => true,
+            .register, .link_requested, .link_requested_plain, .port_finished, .tick, .wall, .save => false,
+        };
+    }
+
+    /// Counts a stop before the lines of `action`'s input, by the kind of input it is.
+    fn countStop(w: *World, p: *const Runtime, action: Action) void {
+        w.stats.stops_before_lines += 1;
+        switch (action) {
+            .register => w.stats.stops_before_register += 1,
+            .link_requested, .link_requested_plain, .port_finished => w.stats.stops_before_observation += 1,
+            .tick => w.stats.stops_before_expiry += @intFromBool(expiredLink(p)),
+            .call, .drive, .wall, .save => {},
+        }
     }
 
     /// Stops the process cleanly, or as the machine stopping `how` says, starts it again and
@@ -727,6 +847,22 @@ pub const World = struct {
         w.plantAfterStop();
     }
 };
+
+/// Whether the input the process applied last expired a link.
+fn expiredLink(p: *const Runtime) bool {
+    const range = p.outputs.events orelse return false;
+    for (range.first..range.last + 1) |seq| {
+        const r = p.state().ring.get(seq) orelse continue;
+        switch (r.event) {
+            .link_resolved => |e| switch (e.outcome) {
+                .expired => return true,
+                .approved, .denied => {},
+            },
+            .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished => {},
+        }
+    }
+    return false;
+}
 
 fn computerNamed(st: *const core.State, name: []const u8) ?api.ComputerId {
     for (st.computers.constSlice()) |*c| {
@@ -817,7 +953,7 @@ const script = struct {
                 const hex = std.fmt.bytesToHex(digest[0..8].*, .lower);
                 return checkpoint(w, &hex);
             },
-            .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .descriptor_leaked, .vault_not_told => {},
+            .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .descriptor_leaked, .vault_not_told, .unlabelled_catch_up => {},
         }
         return checkpoint(w, "first");
     }
@@ -958,6 +1094,41 @@ const scenario = [_]Action{
     .save,
 };
 
+/// The history the run with stops is held to: every kind of event about a computer, a checkpoint
+/// made while another is asked for and a port opened, links answered and expired, and no text
+/// that holds a secret's value, which a stop takes out of the vault until it is given again.
+const stop_scenario = [_]Action{
+    .register,
+    .{ .call = script.setupMain },
+    .{ .drive = .{} },
+    .{ .call = script.allowHost },
+    .{ .drive = .{} },
+    .{ .call = script.checkpointFirst },
+    .{ .drive = .{} },
+    .{ .call = script.checkpointSecond },
+    .{ .call = script.openPort },
+    .{ .drive = .{} },
+    .port_finished,
+    .{ .call = script.closePort },
+    .{ .drive = .{} },
+    .link_requested_plain,
+    .{ .call = script.approveLink },
+    .{ .drive = .{} },
+    .link_requested_plain,
+    .{ .call = random.denyLink },
+    .link_requested_plain,
+    .{ .call = script.restoreFirst },
+    .{ .drive = .{} },
+    .{ .call = script.checkpointPlain },
+    .{ .drive = .{ .answer_percent = 0 } },
+    .{ .call = script.forkSecond },
+    .{ .drive = .{} },
+    .{ .tick = 61 * std.time.ns_per_s },
+    .{ .tick = 11 * 60 * std.time.ns_per_s },
+    .{ .call = script.dropFork },
+    .{ .drive = .{} },
+};
+
 /// Runs the scripted history on a fresh machine, with a fault, then stops the machine as `end`
 /// says and checks what the next start finds. A fault that struck no call of the history is
 /// `FaultNotStruck`: the run would show nothing about it.
@@ -1069,6 +1240,41 @@ fn randomCall(w: *World) ?api.MutationCall {
             },
             .restore => script.restoreFirst(w),
             .fork => if (r.boolean()) script.forkSecond(w) else script.forkSecretName(w),
+        },
+        .links => switch (randomTag(api.LinksMutation, r)) {
+            .approve => script.approveLink(w),
+            .deny => random.denyLink(w),
+        },
+        .ports => switch (randomTag(api.PortsMutation, r)) {
+            .open => script.openPort(w),
+            .close => script.closePort(w),
+        },
+    };
+}
+
+/// A call of a kind the world's seed picks, as `randomCall`, but none that adds a secret: with no
+/// secret, no text holds a value, and a stop that empties the vault changes nothing.
+fn plainCall(w: *World) ?api.MutationCall {
+    const r = w.rng.random();
+    return switch (randomTag(api.MutationCall, r)) {
+        .computers => switch (randomTag(api.ComputersMutation, r)) {
+            .setup => script.setupMain(w),
+            .start => random.ofAny(w, .start),
+            .stop => random.ofAny(w, .stop),
+            .pause => random.ofAny(w, .pause),
+            .@"resume" => random.ofAny(w, .@"resume"),
+            .drop => script.dropFork(w),
+        },
+        .network => switch (randomTag(api.NetworkMutation, r)) {
+            .set_mode => random.setMode(w),
+            .allow_host => script.allowHost(w),
+            .revoke_host => random.revokeHost(w),
+        },
+        .secrets => null,
+        .checkpoints => switch (randomTag(api.CheckpointsMutation, r)) {
+            .create => if (r.boolean()) script.checkpointFirst(w) else script.checkpointPlain(w),
+            .restore => script.restoreFirst(w),
+            .fork => script.forkSecond(w),
         },
         .links => switch (randomTag(api.LinksMutation, r)) {
             .approve => script.approveLink(w),
@@ -1304,6 +1510,126 @@ pub fn differential(gpa: Allocator, seed: u64, steps: ?u64, planted: Planted, st
     return null;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Stops: the record the same whether the engine stopped before an input's lines or not
+// ---------------------------------------------------------------------------------------------
+
+/// Runs one history twice: as it is, then with the engine stopped, as by a crash, between the
+/// slot of every input and its record lines. Once each stop's next start caught the record up,
+/// every scope of the second run holds the lines of the first, in the same order, but for their
+/// times and the hashes that chain them. The history is the scripted one of stops, or `steps`
+/// random actions; the driver answers some effects and leaves others under way, so operations end
+/// after the events that started them left the ring.
+pub fn stopsDifferential(gpa: Allocator, seed: u64, steps: ?u64, planted: Planted, stats: *Stats) !?Violation {
+    var machines: [2]SimSys = .{ .init(gpa, .{ .seed = seed }), .init(gpa, .{ .seed = seed }) };
+    defer for (&machines) |*m| m.deinit();
+    for (&machines, [2]bool{ false, true }) |*machine, stops| {
+        var w: World = try .init(gpa, machine, .{ .seed = seed, .planted = planted, .stop_before_lines = stops, .keyed_answers = true });
+        defer w.deinit();
+        w.watch();
+        if (steps) |n| {
+            var prng: std.Random.DefaultPrng = .init(seed);
+            const r = prng.random();
+            var i: u64 = 0;
+            while (i < n and w.violation == null) : (i += 1) {
+                const roll = r.uintLessThan(u8, 100);
+                const action: Action = if (roll < 55)
+                    .{ .call = plainCall }
+                else if (roll < 80)
+                    .{ .drive = .{ .fail_percent = 20, .answer_percent = 40 } }
+                else if (roll < 88)
+                    .link_requested_plain
+                else if (roll < 92)
+                    .port_finished
+                else
+                    .{ .tick = r.uintLessThan(u64, 120 * std.time.ns_per_s) };
+                w.run(action) catch break;
+            }
+        } else for (stop_scenario) |action| w.run(action) catch break;
+        w.finish(null);
+        add(stats, &w.stats);
+        stats.runs += 1;
+        if (w.violation) |v| return v;
+    }
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const clean = try recordByScope(arena, &machines[0]);
+    const stopped = try recordByScope(arena, &machines[1]);
+    var v: Violation = .{ .property = .record_independent_of_stops, .step = 0 };
+    if (clean.len == 0) {
+        const written = std.fmt.bufPrint(&v.detail, "no record to compare", .{}) catch v.detail[0..];
+        v.detail_len = written.len;
+        return v;
+    }
+    for (0..@max(clean.len, stopped.len)) |i| {
+        const a: ?ScopeLines = if (i < clean.len) clean[i] else null;
+        const b: ?ScopeLines = if (i < stopped.len) stopped[i] else null;
+        if (a == null or b == null or !std.mem.eql(u8, a.?.name, b.?.name)) {
+            const written = std.fmt.bufPrint(&v.detail, "the record holds other scopes: {s} and {s}", .{ if (a) |x| x.name else "none", if (b) |x| x.name else "none" }) catch v.detail[0..];
+            v.detail_len = written.len;
+            return v;
+        }
+        const la = a.?.lines;
+        const lb = b.?.lines;
+        for (0..@max(la.len, lb.len)) |j| {
+            const x: []const u8 = if (j < la.len) la[j] else "none";
+            const y: []const u8 = if (j < lb.len) lb[j] else "none";
+            if (!std.mem.eql(u8, x, y)) {
+                // From a little before the first byte that differs.
+                const at = (std.mem.indexOfDiff(u8, x, y) orelse 0) -| 16;
+                const name = a.?.name[std.mem.indexOfScalar(u8, a.?.name, '/').? + 1 ..];
+                const written = std.fmt.bufPrint(&v.detail, "{s}, line {d}: ...{s} | after stops: ...{s}", .{ name, j + 1, x[at..@min(x.len, at + 56)], y[at..@min(y.len, at + 56)] }) catch v.detail[0..];
+                v.detail_len = written.len;
+                return v;
+            }
+            stats.lines_compared += 1;
+        }
+    }
+    return null;
+}
+
+/// The lines of one scope of the record, each without its time and the hash of the line before.
+const ScopeLines = struct { name: []const u8, lines: []const []const u8 };
+
+/// Every scope of every history of the record on `machine`, by path, each with its lines.
+fn recordByScope(arena: Allocator, machine: *SimSys) ![]ScopeLines {
+    const ops = machine.ops();
+    var out: std.ArrayList(ScopeLines) = .empty;
+    const histories = try ops.listDir(arena, data_path ++ "/record");
+    std.mem.sort([]u8, histories, {}, lessThan);
+    for (histories) |h| {
+        var hbuf: sys.PathBuf = undefined;
+        const hdir = try sys.pathZ(&hbuf, "{s}/record/{s}", .{ data_path, h });
+        const scopes = try ops.listDir(arena, hdir);
+        std.mem.sort([]u8, scopes, {}, lessThan);
+        for (scopes) |name| {
+            const computer: u64 = if (std.mem.eql(u8, name, "engine")) 0 else loop.recording.computerOfScope(name) orelse continue;
+            var sbuf: sys.PathBuf = undefined;
+            const dir = try sys.pathZ(&sbuf, "{s}/{s}", .{ hdir, name });
+            var stored: std.ArrayList(u8) = .empty;
+            _ = try recorder.queryWithSys(arena, &ops, dir, computer, .{}, &stored);
+            var lines: std.ArrayList([]const u8) = .empty;
+            var it = std.mem.splitScalar(u8, stored.items, '\n');
+            while (it.next()) |line| {
+                if (line.len == 0) continue;
+                var parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{});
+                _ = parsed.object.orderedRemove("time");
+                _ = parsed.object.orderedRemove("prev");
+                var aw: std.Io.Writer.Allocating = .init(arena);
+                try std.json.Stringify.value(parsed, .{}, &aw.writer);
+                try lines.append(arena, aw.written());
+            }
+            try out.append(arena, .{ .name = try std.fmt.allocPrint(arena, "{s}/{s}", .{ h, name }), .lines = lines.items });
+        }
+    }
+    return out.items;
+}
+
+fn lessThan(_: void, a: []u8, b: []u8) bool {
+    return std.mem.order(u8, a, b) == .lt;
+}
+
 fn nextRecordFile(files: []const SimSys.File, at: *usize) ?SimSys.File {
     while (at.* < files.len) {
         const f = files[at.*];
@@ -1327,6 +1653,7 @@ pub fn runPlanted(gpa: Allocator, property: Property, stats: *Stats) !?Violation
     const planted = plants.get(property);
     return switch (planted) {
         .label_from_value => differential(gpa, 1, null, planted, stats),
+        .unlabelled_catch_up => stopsDifferential(gpa, 1, null, planted, stats),
         // A descriptor left open shows when the process stops without a crash.
         .descriptor_leaked => runScenario(gpa, .{ .seed = 1, .planted = planted }, null, null, stats),
         .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .vault_not_told => runScenario(gpa, .{ .seed = 1, .planted = planted }, null, .lose_all, stats),
@@ -1364,18 +1691,27 @@ pub fn main(init: std.process.Init) !void {
             std.debug.print("seed {d}, the secret's value changed: {t}: {s}\n", .{ seed, v.property, v.text() });
             failed = true;
         }
+        if (try stopsDifferential(gpa, seed, steps / 4, .none, &stats)) |v| {
+            std.debug.print("seed {d}, stops before the record's lines: {t}: {s}\n", .{ seed, v.property, v.text() });
+            failed = true;
+        }
     }
     if (!failed) {
         if (try differential(gpa, first, null, .none, &stats)) |v| {
             std.debug.print("the scripted history, the secret's value changed: {t}: {s}\n", .{ v.property, v.text() });
             failed = true;
         }
+        if (try stopsDifferential(gpa, first, null, .none, &stats)) |v| {
+            std.debug.print("the scripted history of stops: {t}: {s}\n", .{ v.property, v.text() });
+            failed = true;
+        }
     }
-    std.debug.print("loop-sim: {d} runs, {d} faults struck, {d} actions, {d} inputs acknowledged, {d} starts, {d} stops by a fault, {d} crashes, {d} warm restarts, {d} saves, {d} segments rotated, {d} scopes verified, {d} calls refused, {d} values redacted, {d} wall jumps, {d} record files compared, {d} bytes scanned for secrets\n", .{
-        stats.runs,            stats.faults_struck, stats.actions,          stats.inputs_acked, stats.starts,
-        stats.stops_by_fault,  stats.crashes,       stats.warm_restarts,    stats.saves,        stats.segments_rotated,
-        stats.scopes_verified, stats.calls_refused, stats.secrets_redacted, stats.wall_jumps,   stats.files_compared,
-        stats.bytes_scanned,
+    std.debug.print("loop-sim: {d} runs, {d} faults struck, {d} actions, {d} inputs acknowledged, {d} starts, {d} stops by a fault, {d} crashes, {d} warm restarts, {d} saves, {d} segments rotated, {d} scopes verified, {d} calls refused, {d} values redacted, {d} wall jumps, {d} record files compared, {d} bytes scanned for secrets, {d} stops before lines ({d} of registers, {d} of programs' words, {d} of ticks that expired a link), {d} lines compared after them\n", .{
+        stats.runs,            stats.faults_struck,      stats.actions,               stats.inputs_acked,             stats.starts,
+        stats.stops_by_fault,  stats.crashes,            stats.warm_restarts,         stats.saves,                    stats.segments_rotated,
+        stats.scopes_verified, stats.calls_refused,      stats.secrets_redacted,      stats.wall_jumps,               stats.files_compared,
+        stats.bytes_scanned,   stats.stops_before_lines, stats.stops_before_register, stats.stops_before_observation, stats.stops_before_expiry,
+        stats.lines_compared,
     });
     if (failed) std.process.exit(1);
 }
@@ -1442,6 +1778,24 @@ test "no secret's value is ever written, and the record is the same whatever it 
     try expectNone(try differential(testing.allocator, 1, null, .none, &stats));
     try expectNone(try differential(testing.allocator, 5, 150, .none, &stats));
     try testing.expect(stats.files_compared > 0 and stats.bytes_scanned > 0);
+}
+
+test "a stop between an input's slot and its lines changes no line of the record but its time" {
+    var stats: Stats = .{};
+    try expectNone(try stopsDifferential(testing.allocator, 1, null, .none, &stats));
+    const scripted = stats.stops_before_lines;
+    try testing.expect(scripted >= 10);
+    for ([_]u64{ 1, 2, 3 }) |seed| try expectNone(try stopsDifferential(testing.allocator, seed, 400, .none, &stats));
+    try testing.expect(stats.stops_before_lines > scripted and stats.lines_compared > 200);
+}
+
+test "the run with stops stops before the lines of every kind of input, a tick that expires a link among them" {
+    var stats: Stats = .{};
+    try expectNone(try stopsDifferential(testing.allocator, 1, null, .none, &stats));
+    if (stats.stops_before_register == 0 or stats.stops_before_observation < 2 or stats.stops_before_expiry == 0) {
+        std.debug.print("stops before the lines of {d} registers, {d} programs' words and {d} ticks that expired a link\n", .{ stats.stops_before_register, stats.stops_before_observation, stats.stops_before_expiry });
+        return error.TestUnexpectedResult;
+    }
 }
 
 test "every check catches the fault planted for it, and no other check does first" {

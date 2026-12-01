@@ -493,7 +493,7 @@ final class FakeEngine: @unchecked Sendable {
         case .done: ["kind": "done"]
         case .failed(let code): ["kind": "failed", "data": code.engineName ?? ""]
         }
-        events.append((.operationFinished, ["op": op, "outcome": outcomeJSON]))
+        events.append((.operationFinished, ["op": op, "outcome": outcomeJSON, "computer": Wire.null(r.computer)]))
         input(events)
     }
 
@@ -545,7 +545,7 @@ final class FakeEngine: @unchecked Sendable {
         let parent = state.computers[i].lastCheckpoint ?? state.computers[i].parentCheckpoint
         state.computers[i].lastCheckpoint = cp
         checkpoints[c, default: []].append(Checkpoint(id: cp, parent: parent, createdAtNs: tick()))
-        return (.computerCheckpoint, ["computer": c, "checkpoint": cp, "parent": Wire.null(parent)])
+        return (.computerCheckpoint, ["computer": c, "checkpoint": cp, "parent": Wire.null(parent), "taken": true, "label": NSNull()])
     }
 
     // The calls. Each changes the state, then hands out the events of that change.
@@ -723,7 +723,7 @@ final class FakeEngine: @unchecked Sendable {
             if let saved = e.takeCheckpoint(c) { events.append(saved) }
             let parent = e.state.computers[i].lastCheckpoint
             e.state.computers[i].lastCheckpoint = cp
-            events.append((.computerCheckpoint, ["computer": c, "checkpoint": cp, "parent": Wire.null(parent)]))
+            events.append((.computerCheckpoint, ["computer": c, "checkpoint": cp, "parent": Wire.null(parent), "taken": false, "label": NSNull()]))
             events.append(e.setState(c, .stopped))
             return events
         }
@@ -762,10 +762,10 @@ final class FakeEngine: @unchecked Sendable {
             guard let i = e.state.ports.firstIndex(where: { $0.id == p }) else { return [] }
             if case .failed = outcome {
                 e.state.ports.remove(at: i)
-                return [(.portClosed, ["port": p])]
+                return [(.portClosed, ["port": p, "computer": c])]
             }
             e.state.ports[i].state = .open
-            return [(.portState, ["port": p, "state": "open"])]
+            return [(.portState, ["port": p, "state": "open", "computer": c])]
         }
         return SiloAcceptedResult(op: op, computer: c, port: p, hostPort: host)
     }
@@ -775,10 +775,11 @@ final class FakeEngine: @unchecked Sendable {
             throw .failed(.unknownPort, message: "")
         }
         state.ports[i].state = .closing
-        let op = start(.closePort, computer: state.ports[i].computer, holds: false, after: [(.portState, ["port": p, "state": "closing"])]) { e, _ in
+        let c = state.ports[i].computer
+        let op = start(.closePort, computer: c, holds: false, after: [(.portState, ["port": p, "state": "closing", "computer": c])]) { e, _ in
             guard let j = e.state.ports.firstIndex(where: { $0.id == p }) else { return [] }
             e.state.ports.remove(at: j)
-            return [(.portClosed, ["port": p])]
+            return [(.portClosed, ["port": p, "computer": c])]
         }
         return SiloAcceptedResult(op: op, port: p)
     }
@@ -799,8 +800,9 @@ final class FakeEngine: @unchecked Sendable {
 
     func resolveLink(_ l: UInt64, _ outcome: LinkOutcome) throws(SiloError) -> SiloAcceptedResult {
         guard let i = state.links.firstIndex(where: { $0.id == l }) else { throw .failed(.unknownLink, message: "") }
+        let c = state.links[i].computer
         state.links.remove(at: i)
-        input([(.linkResolved, ["link": l, "outcome": outcome.rawValue])])
+        input([(.linkResolved, ["link": l, "outcome": outcome.rawValue, "computer": c])])
         return SiloAcceptedResult(link: l)
     }
 

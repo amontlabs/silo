@@ -778,14 +778,25 @@ pub const ComputerAdded = struct {
     op: ?OperationId,
 };
 pub const ComputerStateChanged = struct { computer: ComputerId, state: ComputerState };
-/// A computer is now at `checkpoint`: one just taken of it, or one it went back to. `parent` is
-/// the checkpoint it was at before, null when it was at none: of a checkpoint just taken, the
-/// checkpoint it descends from.
-pub const ComputerCheckpoint = struct { computer: ComputerId, checkpoint: CheckpointId, parent: ?CheckpointId };
+/// A computer is now at `checkpoint`: one just taken of it (`taken`), or one it went back to.
+/// `parent` is the checkpoint it was at before, null when it was at none: of a checkpoint just
+/// taken, the checkpoint it descends from. `label` is the text a checkpoint just taken was asked
+/// for with; one gone back to has none here, as it had its own when it was taken.
+pub const ComputerCheckpoint = struct {
+    computer: ComputerId,
+    checkpoint: CheckpointId,
+    parent: ?CheckpointId,
+    taken: bool,
+    label: ?Label,
+};
 pub const SecretAdded = struct { secret: SecretId, name: SecretName };
 pub const SecretHost = struct { secret: SecretId, host: Host };
-pub const LinkResolved = struct { link: LinkId, outcome: LinkOutcome };
-pub const PortStateChanged = struct { port: PortId, state: PortState };
+// An event about a computer names it, even when its row is named another way: the record files
+// the event under its computer from the event alone, though the events that first told of the
+// row may have left the ring.
+pub const LinkResolved = struct { link: LinkId, outcome: LinkOutcome, computer: ComputerId };
+pub const PortStateChanged = struct { port: PortId, state: PortState, computer: ComputerId };
+pub const PortClosed = struct { port: PortId, computer: ComputerId };
 pub const OperationStarted = struct {
     op: OperationId,
     computer: ?ComputerId,
@@ -793,7 +804,8 @@ pub const OperationStarted = struct {
     /// Whether the operation holds its computer until it finishes.
     holds_computer: bool,
 };
-pub const OperationFinished = struct { op: OperationId, outcome: OperationOutcome };
+/// `computer` is the computer the operation was about, as `operation_started` told.
+pub const OperationFinished = struct { op: OperationId, outcome: OperationOutcome, computer: ?ComputerId };
 
 /// What happened. Every change of the state the clients see puts out one of these.
 pub const Event = union(enum(u8)) {
@@ -816,7 +828,7 @@ pub const Event = union(enum(u8)) {
     link_resolved: LinkResolved = 17,
     port_opening: PortRow = 18,
     port_state: PortStateChanged = 19,
-    port_closed: PortRef = 20,
+    port_closed: PortClosed = 20,
     operation_started: OperationStarted = 21,
     operation_finished: OperationFinished = 22,
 };

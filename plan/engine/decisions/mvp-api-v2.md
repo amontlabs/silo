@@ -43,6 +43,9 @@ Recommended: replace `mvp-api` with the settled v2 contract.
     follow the engine stream and are not pinned to one history; when `N` leaves the engine's ring or
     `history_id` changes, `follow` delivers `resync`, and Swift takes a fresh snapshot or closes and
     reopens the handle on a new history.
+  - Each v2 event carries what it means without the events before it: `computer_checkpoint`
+    carries `taken` and `label`, and `link_resolved`, `port_state`, `port_closed` and
+    `operation_finished` carry their `computer`.
 - **Command line (`silo <group> <action> [--json]`):** Links the same Zig client. Default output is
   plain text for a person; `--json` prints one versioned JSON object per line (`"v":2`). Exit codes
   are `0` done, `1` refused with named error, `2` wrong arguments, `3` engine unreachable.

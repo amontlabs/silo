@@ -27,8 +27,8 @@ import Testing
         (.computerState, ["computer": c, "state": s])
     }
 
-    static func checkpoint(_ c: UInt64, _ cp: UInt64, parent: UInt64?) -> (SiloEventKind, [String: Any]) {
-        (.computerCheckpoint, ["computer": c, "checkpoint": cp, "parent": Wire.null(parent)])
+    static func checkpoint(_ c: UInt64, _ cp: UInt64, parent: UInt64?, taken: Bool) -> (SiloEventKind, [String: Any]) {
+        (.computerCheckpoint, ["computer": c, "checkpoint": cp, "parent": Wire.null(parent), "taken": taken, "label": NSNull()])
     }
 
     static func started(_ op: UInt64, _ c: UInt64, _ kind: String) -> (SiloEventKind, [String: Any]) {
@@ -36,7 +36,7 @@ import Testing
     }
 
     static func finished(_ op: UInt64) -> (SiloEventKind, [String: Any]) {
-        (.operationFinished, ["op": op, "outcome": ["kind": "done"]])
+        (.operationFinished, ["op": op, "outcome": ["kind": "done"], "computer": NSNull()])
     }
 
     static func build(_ list: [(SiloEventKind, [String: Any])], projection: FakeState? = nil) -> [HistoryEntry] {
@@ -49,11 +49,11 @@ import Testing
     @Test func aRestoreForwardIsARestore() {
         let entries = Self.build([
             Self.added(1, "dev-box", state: "stopped"),
-            Self.started(10, 1, "create_checkpoint"), Self.checkpoint(1, 1, parent: nil), Self.finished(10),
-            Self.started(11, 1, "create_checkpoint"), Self.checkpoint(1, 2, parent: 1), Self.finished(11),
-            Self.started(12, 1, "restore_checkpoint"), Self.state(1, "restoring"), Self.checkpoint(1, 1, parent: 2),
+            Self.started(10, 1, "create_checkpoint"), Self.checkpoint(1, 1, parent: nil, taken: true), Self.finished(10),
+            Self.started(11, 1, "create_checkpoint"), Self.checkpoint(1, 2, parent: 1, taken: true), Self.finished(11),
+            Self.started(12, 1, "restore_checkpoint"), Self.state(1, "restoring"), Self.checkpoint(1, 1, parent: 2, taken: false),
             Self.state(1, "stopped"), Self.finished(12),
-            Self.started(13, 1, "restore_checkpoint"), Self.state(1, "restoring"), Self.checkpoint(1, 2, parent: 1),
+            Self.started(13, 1, "restore_checkpoint"), Self.state(1, "restoring"), Self.checkpoint(1, 2, parent: 1, taken: false),
             Self.state(1, "stopped"), Self.finished(13),
         ])
         #expect(entries.map(\.category) == [.lifecycle, .checkpoint, .checkpoint, .restore, .restore])
@@ -64,9 +64,9 @@ import Testing
     @Test func theSaveBeforeARestoreIsACheckpoint() {
         let entries = Self.build([
             Self.added(1, "dev-box", state: "stopped"),
-            Self.checkpoint(1, 1, parent: nil),
+            Self.checkpoint(1, 1, parent: nil, taken: true),
             Self.started(12, 1, "restore_checkpoint"), Self.state(1, "restoring"),
-            Self.checkpoint(1, 3, parent: 1), Self.checkpoint(1, 1, parent: 3), Self.state(1, "stopped"), Self.finished(12),
+            Self.checkpoint(1, 3, parent: 1, taken: true), Self.checkpoint(1, 1, parent: 3, taken: false), Self.state(1, "stopped"), Self.finished(12),
         ])
         #expect(entries.map(\.category) == [.lifecycle, .checkpoint, .checkpoint, .restore])
     }
@@ -96,7 +96,7 @@ import Testing
             Self.added(2, "try-bun", parent: 7), (.computerDropped, ["computer": 2]),
             Self.added(3, "keep", state: "stopped"), (.computerDropped, ["computer": 3]),
             Self.added(4, "ready"), Self.state(4, "stopped"),
-            (.linkResolved, ["link": 9, "outcome": "expired"]),
+            (.linkResolved, ["link": 9, "outcome": "expired", "computer": 4]),
         ])
         #expect(entries.map(\.title) == [
             "Set up dev-box", "Setup failed for dev-box", "Forked try-bun from checkpoint #7", "Setup failed for try-bun",
@@ -174,8 +174,8 @@ import Testing
     @Test func revertsAreOfferedOnlyWhenTheyApply() {
         let list = [
             Self.added(1, "dev-box", state: "stopped"),
-            Self.checkpoint(1, 1, parent: nil),
-            Self.checkpoint(1, 2, parent: 1),
+            Self.checkpoint(1, 1, parent: nil, taken: true),
+            Self.checkpoint(1, 2, parent: 1, taken: true),
             (SiloEventKind.networkMode, ["computer": 1, "mode": "closed"] as [String: Any]),
         ]
         var p = FakeState(history: Self.h, seq: 4)
