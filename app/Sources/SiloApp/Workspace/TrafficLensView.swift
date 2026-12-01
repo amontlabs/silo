@@ -214,9 +214,12 @@ private struct TrafficRow: View {
                     .lineLimit(1)
             }
             Spacer(minLength: 6)
+            // The badges keep their width, so a long title is what gets shortened.
             WorkspaceKindBadge(spec: spec)
+                .fixedSize()
             if let status = TrafficText.status(row.line) {
                 StatusBadge(text: status, tone: alert ? .alert : .neutral, mono: false)
+                    .fixedSize()
             }
             Text(WorkspaceFormat.clock(row.line.time))
                 .font(.siloMono(.small))

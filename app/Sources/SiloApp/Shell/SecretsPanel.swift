@@ -435,16 +435,14 @@ private struct SecretRowView: View {
                 .font(.silo(.small))
                 .foregroundStyle(palette.ink3)
                 .fixedSize()
-            ScrollView(.horizontal) {
-                HStack(spacing: 4) {
-                    ForEach(free, id: \.id) { computer in
-                        FilterPill(title: computer.name, isSelected: attachTo == computer.id) {
-                            attachTo = attachTo == computer.id ? nil : computer.id
-                        }
+            // The computers wrap onto more lines rather than hide past the edge.
+            FlowLayout(spacing: 4) {
+                ForEach(free, id: \.id) { computer in
+                    FilterPill(title: computer.name, isSelected: attachTo == computer.id) {
+                        attachTo = attachTo == computer.id ? nil : computer.id
                     }
                 }
             }
-            .scrollIndicators(.never)
             .frame(maxWidth: .infinity, alignment: .leading)
             .disabled(attachBusy)
             SiloTextField(placeholder: "GITHUB_TOKEN", text: $envVar, compact: true, monospaced: true) {
