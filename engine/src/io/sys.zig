@@ -484,7 +484,10 @@ pub fn disableCoreDumps() error{LimitFailed}!void {
     const none: c.rlimit = .{ .cur = 0, .max = 0 };
     if (c.setrlimit(.CORE, &none) != 0) return error.LimitFailed;
     if (builtin.os.tag == .linux) {
-        if (c.prctl(@backingInt(std.os.linux.PR.SET_DUMPABLE), @as(c_ulong, 0)) != 0) return error.LimitFailed;
+        // The raw call takes its five arguments by fixed arity: the C wrapper is variadic, and
+        // reads four `unsigned long`s whether passed or not.
+        const linux = std.os.linux;
+        if (linux.errno(linux.prctl(@backingInt(linux.PR.SET_DUMPABLE), 0, 0, 0, 0)) != .SUCCESS) return error.LimitFailed;
     }
 }
 

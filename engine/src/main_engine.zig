@@ -267,7 +267,9 @@ test "the engine's process can write no core file, nor raise its limit to write 
     // On Linux a core pattern that pipes the core to a program ignores the limit: the process
     // must not be dumpable.
     if (builtin.os.tag == .linux) {
-        const dumpable = std.c.prctl(@backingInt(std.os.linux.PR.GET_DUMPABLE));
+        const linux = std.os.linux;
+        const dumpable = linux.prctl(@backingInt(linux.PR.GET_DUMPABLE), 0, 0, 0, 0);
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(dumpable));
         if (dumpable != 0) {
             std.debug.print("the process is dumpable: {d}\n", .{dumpable});
             return error.TestUnexpectedResult;
