@@ -15,9 +15,9 @@ const filmSources = [
   read('src/trilogy/films/architecture.ts'),
 ];
 
-const HEADLINE = 'Your agents work at full speed in computers of their own.';
+const HEADLINE = 'Computers for agents, built on untamperable primitives.';
 const DESCRIPTION =
-  'Run agents unmodified in isolated macOS and Linux computers on your Mac, with rules, secrets, records and rewind enforced from outside.';
+  'Run your usual agents and tools with full access inside isolated macOS and Linux computers on your machines, with an immutable record, hard rules, secrets, and rewind outside.';
 
 const parse = (source: string) => new DOMParser().parseFromString(source, 'text/html');
 const doc = parse(html);
@@ -35,8 +35,8 @@ describe('the home page', () => {
   it('leads with the headline, pitch and metadata, and is titled Silo', () => {
     expect(text('h1')).toEqual([HEADLINE]);
     expect(text('.pitch span')).toEqual([
-      'Run agents unmodified in isolated macOS and Linux computers on your Mac, with zero prompts inside.',
-      'Your rules, secrets, records and rewind are enforced from outside, where nothing inside can reach.',
+      'Run your usual agents and tools with full access inside isolated macOS and Linux computers on your machines.',
+      'Silo sits outside as a composable base to verify runs and build upon, with an immutable record, hard rules, secrets kept off the computer, and rewind.',
     ]);
     expect(doc.querySelector('meta[name="description"]')?.getAttribute('content')).toBe(DESCRIPTION);
     expect(doc.querySelector('meta[property="og:description"]')?.getAttribute('content')).toBe(DESCRIPTION);
