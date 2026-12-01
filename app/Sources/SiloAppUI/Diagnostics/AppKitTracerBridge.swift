@@ -9,8 +9,12 @@ import SwiftUI
 // any event monitor, observer or signal source.
 //
 // What is typed never reaches the trace. A key is named by its key code alone, and only when it
-// is a key that moves or edits (Escape, Return, Tab, the arrows); any other key is `printable`,
-// or `<redacted>` while a field that takes a secret has the keyboard.
+// is a key that moves or edits (Escape, Return, Tab, the arrows); any other key is `printable`.
+// While a field that takes a secret has the keyboard, nothing tells how a secret is typed: only
+// Escape, Return and Tab are recorded, without modifiers or repeat state; any other key leaves
+// at most one `input.secretInput` marker for the whole time the field has the keyboard, with no
+// count; no modifier change is recorded; and the field's editor, whose width grows with what is
+// typed, is never measured.
 
 /// Feeds `AppTracer` from AppKit and checks the rules of the window's layers.
 @MainActor
@@ -34,23 +38,36 @@ final class AppKitTracerBridge {
 
     private var monitors: [Any] = []
     private var signalSource: DispatchSourceSignal?
-    private var previousSignalHandler: sig_t?
+    /// What `SIGUSR1` did before the bridge made the process ignore it.
+    private var previousSignalAction: sigaction?
+    /// The least time between two dumps that `SIGUSR1` asks for, so a flood of signals cannot
+    /// spend the trace's byte budget.
+    private let signalDumpInterval: Duration
+    private var lastSignalDump: ContinuousClock.Instant?
     private var dumperNames: [String] = []
     private var windows: [ObjectIdentifier: WindowObservation] = [:]
     /// The main window: the one the checks run on.
     private weak var primaryWindow: NSWindow?
 
-    /// The panels whose views are on screen, by `ShellPanel.traceName`.
-    private(set) var mountedPanels: Set<String> = []
-    private(set) var switcherMounted = false
+    /// How many views of each panel are on screen. A panel closed and opened again quickly has
+    /// two for a moment: the one fading out and the new one.
+    private(set) var mountedPanelCounts: [ShellPanel: Int] = [:]
+    /// How many views of the computer switcher are on screen, counted as the panels are.
+    private(set) var switcherMountCount = 0
     /// The backdrops on screen, by the identifier of their panel.
     private(set) var mountedBackdrops: [String: Int] = [:]
     /// Where each of the top bar's controls is, in SwiftUI's global space: top-left origin, in
     /// points of the window's content.
     private(set) var topBarControls: [String: CGRect] = [:]
     /// A `SecureSecretField` said it has the keyboard.
-    private var explicitSecretFieldFocused = false
+    private(set) var explicitSecretFieldFocused = false
+    /// The one `input.secretInput` marker of the time a secret's field has the keyboard is
+    /// written; cleared when the keyboard leaves it.
+    private var emittedSecretInputForCurrentFocus = false
     private var settleTask: Task<Void, Never>?
+    /// Checks asked for from inside an AppKit callback, run on the main actor's next turn: one
+    /// for each window and trigger, however many times it was asked meanwhile.
+    private var deferredChecks: [DeferredCheckKey: Task<Void, Never>] = [:]
     private var escapePending = false
     private var lastShellChange: ContinuousClock.Instant?
 
@@ -61,7 +78,11 @@ final class AppKitTracerBridge {
     /// Whether secure event input is on, in this app or another one.
     var secureEventInputEnabled: () -> Bool = { IsSecureEventInputEnabled() }
 
-    init() {}
+    /// `signalDumpInterval` is the least time between two dumps that `SIGUSR1` asks for, in
+    /// seconds.
+    init(signalDumpInterval: TimeInterval = 1.0) {
+        self.signalDumpInterval = .seconds(max(signalDumpInterval, 0))
+    }
 
     isolated deinit {
         uninstall()
@@ -93,18 +114,25 @@ final class AppKitTracerBridge {
         dumperNames = ["window", "shell"]
     }
 
-    /// Removes every monitor, observer, signal source and dumper the bridge added.
-    func uninstall() {
+    /// Removes every monitor, observer, signal source and dumper the bridge added. With
+    /// `restoreSignal` false, `SIGUSR1` stays ignored: the app calls it so while it quits, so a
+    /// late `kill -USR1` cannot end it before it has finished.
+    func uninstall(restoreSignal: Bool = true) {
         settleTask?.cancel()
         settleTask = nil
+        for task in deferredChecks.values { task.cancel() }
+        deferredChecks = [:]
         for monitor in monitors { NSEvent.removeMonitor(monitor) }
         monitors = []
         if let source = signalSource {
             source.cancel()
             signalSource = nil
-            signal(SIGUSR1, previousSignalHandler ?? SIG_DFL)
-            previousSignalHandler = nil
         }
+        if restoreSignal, var previous = previousSignalAction {
+            _ = sigaction(SIGUSR1, &previous, nil)
+        }
+        previousSignalAction = nil
+        lastSignalDump = nil
         for observation in windows.values { observation.invalidate() }
         windows = [:]
         for name in dumperNames { tracer?.unregisterStateDumper(name: name) }
@@ -113,11 +141,12 @@ final class AppKitTracerBridge {
         shell = nil
         store = nil
         primaryWindow = nil
-        mountedPanels = []
-        switcherMounted = false
+        mountedPanelCounts = [:]
+        switcherMountCount = 0
         mountedBackdrops = [:]
         topBarControls = [:]
         explicitSecretFieldFocused = false
+        emittedSecretInputForCurrentFocus = false
         escapePending = false
         lastShellChange = nil
     }
@@ -127,6 +156,12 @@ final class AppKitTracerBridge {
     var hasSignalSource: Bool { signalSource != nil }
     var registeredDumperNames: [String] { dumperNames }
     var observedWindowCount: Int { windows.count }
+    var pendingDeferredCheckCount: Int { deferredChecks.count }
+
+    /// The panels whose views are on screen, by `ShellPanel.traceName`.
+    var mountedPanels: Set<String> { Set(mountedPanelCounts.filter { $0.value > 0 }.map(\.key.traceName)) }
+    /// Whether a view of the computer switcher is on screen.
+    var switcherMounted: Bool { switcherMountCount > 0 }
 
     private func installMonitors(_ tracer: AppTracer) {
         guard !tracer.config.categories.isDisjoint(with: [.input, .hitTest, .invariants]) else { return }
@@ -140,8 +175,16 @@ final class AppKitTracerBridge {
 
     /// `SIGUSR1` writes a snapshot and leaves the app running. The signal itself is ignored, so
     /// its default action, which ends the process, never runs; the dispatch source still hears it.
+    /// When the process cannot be made to ignore it, no source is added and the signal keeps
+    /// what it did.
     private func installSignalSource() {
-        previousSignalHandler = signal(SIGUSR1, SIG_IGN)
+        var ignore = sigaction()
+        ignore.__sigaction_u.__sa_handler = SIG_IGN
+        sigemptyset(&ignore.sa_mask)
+        ignore.sa_flags = 0
+        var previous = sigaction()
+        guard sigaction(SIGUSR1, &ignore, &previous) == 0 else { return }
+        previousSignalAction = previous
         let source = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)
         source.setEventHandler { [weak self] in
             MainActor.assumeIsolated { self?.dumpOnSignal() }
@@ -150,8 +193,12 @@ final class AppKitTracerBridge {
         signalSource = source
     }
 
-    private func dumpOnSignal() {
+    /// Writes the snapshot `SIGUSR1` asks for, at most once each `signalDumpInterval`.
+    func dumpOnSignal() {
         guard let tracer else { return }
+        let now = ContinuousClock.now
+        if let last = lastSignalDump, now - last < signalDumpInterval { return }
+        lastSignalDump = now
         tracer.dumpSnapshot(reason: "sigusr1")
         tracer.flush()
     }
@@ -161,13 +208,18 @@ final class AppKitTracerBridge {
     // -----------------------------------------------------------------------------------------
 
     /// Follows `window`'s key and main state, full screen and first responder, and makes it the
-    /// window the checks run on.
+    /// window the checks run on, until the window closes.
     func attach(window: NSWindow) {
         guard let tracer else { return }
         primaryWindow = window
+        // A window that is gone may have left its identifier to a new one.
+        for (key, observation) in windows where observation.window == nil {
+            observation.invalidate()
+            windows[key] = nil
+        }
         let key = ObjectIdentifier(window)
         guard windows[key] == nil else { return }
-        let observation = WindowObservation()
+        let observation = WindowObservation(window: window)
         let center = NotificationCenter.default
         let names: [(Notification.Name, String)] = [
             (NSWindow.didBecomeKeyNotification, "focus.windowDidBecomeKey"),
@@ -185,6 +237,14 @@ final class AppKitTracerBridge {
             }
             observation.tokens.append(token)
         }
+        let closing = center.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) {
+            [weak self, weak window] _ in
+            MainActor.assumeIsolated {
+                guard let self, let window else { return }
+                self.detach(window: window)
+            }
+        }
+        observation.tokens.append(closing)
         observation.firstResponder = window.observe(\.firstResponder, options: [.new]) { [weak self] window, _ in
             MainActor.assumeIsolated { self?.firstResponderChanged(in: window) }
         }
@@ -205,9 +265,14 @@ final class AppKitTracerBridge {
 
     private func firstResponderChanged(in window: NSWindow) {
         guard let tracer else { return }
+        // A disabled `SecureSecretField` loses the keyboard without saying so: the responder
+        // that took it is what counts.
+        if !Self.isSecretResponder(window.firstResponder, secureEventInput: false) {
+            explicitSecretFieldFocused = false
+        }
         syncSecretField(window: window)
         tracer.record(category: .focus, name: "focus.firstResponder", fields: responderFields(window))
-        if window === primaryWindow { checkInvariantsNow(window: window, trigger: "firstResponder") }
+        if window === primaryWindow { scheduleDeferredCheck(window: window, trigger: "firstResponder") }
     }
 
     private func windowFields(_ window: NSWindow) -> [String: String] {
@@ -257,7 +322,8 @@ final class AppKitTracerBridge {
 
     func notePanelMounted(_ panel: ShellPanel, mounted: Bool) {
         guard let tracer else { return }
-        if mounted { mountedPanels.insert(panel.traceName) } else { mountedPanels.remove(panel.traceName) }
+        let count = max((mountedPanelCounts[panel] ?? 0) + (mounted ? 1 : -1), 0)
+        mountedPanelCounts[panel] = count == 0 ? nil : count
         tracer.record(category: .panel, name: mounted ? "panel.appear" : "panel.disappear", fields: [
             "panel": panel.traceName, "mountedPanels": mountedPanels.sorted().joined(separator: ","),
         ])
@@ -266,7 +332,7 @@ final class AppKitTracerBridge {
 
     func noteSwitcherMounted(_ mounted: Bool) {
         guard let tracer else { return }
-        switcherMounted = mounted
+        switcherMountCount = max(switcherMountCount + (mounted ? 1 : -1), 0)
         tracer.record(category: .panel, name: mounted ? "switcher.appear" : "switcher.disappear")
         scheduleSettle()
     }
@@ -304,7 +370,9 @@ final class AppKitTracerBridge {
     private func syncSecretField(window: NSWindow?) {
         guard let tracer else { return }
         let secret = Self.isSecretResponder(window?.firstResponder, secureEventInput: secureEventInputEnabled())
-        tracer.setSecretFieldActive(secret || explicitSecretFieldFocused)
+        let active = secret || explicitSecretFieldFocused
+        tracer.setSecretFieldActive(active)
+        if !active { emittedSecretInputForCurrentFocus = false }
     }
 
     /// Runs the checks once the views of a change have come or gone. A new change starts the
@@ -323,6 +391,26 @@ final class AppKitTracerBridge {
         }
     }
 
+    private struct DeferredCheckKey: Hashable {
+        let window: ObjectIdentifier
+        let trigger: String
+    }
+
+    /// Runs the checks on the main actor's next turn rather than inside the AppKit callback
+    /// that asks: a walk of the view tree there would hold up the key or focus change. Asked
+    /// again for the same window and trigger before it runs, it still runs once.
+    private func scheduleDeferredCheck(window: NSWindow, trigger: String) {
+        guard let tracer, tracer.config.enableValidation else { return }
+        let key = DeferredCheckKey(window: ObjectIdentifier(window), trigger: trigger)
+        guard deferredChecks[key] == nil else { return }
+        deferredChecks[key] = Task { @MainActor [weak self, weak window] in
+            guard !Task.isCancelled, let self else { return }
+            self.deferredChecks[key] = nil
+            guard let window else { return }
+            self.checkInvariantsNow(window: window, trigger: trigger)
+        }
+    }
+
     // -----------------------------------------------------------------------------------------
     // Events
     // -----------------------------------------------------------------------------------------
@@ -334,18 +422,24 @@ final class AppKitTracerBridge {
         syncSecretField(window: window ?? primaryWindow)
         switch event.type {
         case .keyDown:
-            // The key's characters are read only for a Command shortcut outside a secret's field.
-            let secret = tracer.isSecretFieldActive
-            let command = event.modifierFlags.contains(.command) && !secret
+            if tracer.isSecretFieldActive {
+                secretKeyDown(event, window: window, tracer: tracer)
+                return
+            }
+            // The key's characters are read only for a Command shortcut.
+            let command = event.modifierFlags.contains(.command)
             let summary = Self.safeKeySummary(
-                keyCode: event.keyCode, modifiers: event.modifierFlags, secretActive: secret,
+                keyCode: event.keyCode, modifiers: event.modifierFlags, secretActive: false,
                 charactersIgnoringModifiers: command ? event.charactersIgnoringModifiers : nil)
             tracer.record(category: .input, name: "input.keyDown", fields: [
                 "keyName": summary.keyName, "modifiers": summary.modifiers, "isRepeat": String(event.isARepeat),
                 "window": windowTag(window),
             ])
-            if let window, window === primaryWindow { checkInvariantsNow(window: window, trigger: "keyDown") }
+            if let window, window === primaryWindow { scheduleDeferredCheck(window: window, trigger: "keyDown") }
         case .flagsChanged:
+            // A modifier pressed in a secret's field would tell when, and how often, Shift is
+            // held while it is typed.
+            guard !tracer.isSecretFieldActive else { return }
             tracer.record(category: .input, name: "input.flagsChanged", fields: [
                 "modifiers": Self.modifierNames(event.modifierFlags), "window": windowTag(window),
             ])
@@ -358,6 +452,23 @@ final class AppKitTracerBridge {
         default:
             break
         }
+    }
+
+    /// A key pressed while a secret's field has the keyboard. Only the keys that leave or
+    /// confirm the field are named, without modifiers or repeat state. Any other key leaves one
+    /// `input.secretInput` marker for the whole time the field has the keyboard, so neither the
+    /// length of the secret nor the rhythm of its typing reaches the trace.
+    private func secretKeyDown(_ event: NSEvent, window: NSWindow?, tracer: AppTracer) {
+        if let name = Self.secretFieldKeys[event.keyCode] {
+            tracer.record(category: .input, name: "input.keyDown", fields: [
+                "keyName": name, "modifiers": TraceRedaction.redactedToken, "window": windowTag(window),
+            ])
+            if let window, window === primaryWindow { scheduleDeferredCheck(window: window, trigger: "keyDown") }
+            return
+        }
+        guard !emittedSecretInputForCurrentFocus else { return }
+        emittedSecretInputForCurrentFocus = true
+        tracer.record(category: .input, name: "input.secretInput", fields: ["window": windowTag(window)])
     }
 
     private func mouseDown(_ event: NSEvent, window: NSWindow?, tracer: AppTracer) {
@@ -436,15 +547,18 @@ final class AppKitTracerBridge {
                          "markers": covering.map(\.markerID).joined(separator: ",")])
         }
 
-        // A click inside a top bar control reaches it, not the drag area or a backdrop.
+        // A click inside a top bar control reaches it: not the drag area, not the title bar
+        // outside the content, and not a backdrop that stays once its panel has finished going.
         if nothingOpen, let point = clickedPoint, let hits, let control = topBarControl(at: point, in: window) {
-            let covered = markers.contains { $0.convert($0.bounds, to: nil).contains(point) }
+            let covered = isSettled && markers.contains { $0.convert($0.bounds, to: nil).contains(point) }
             let interceptor = [hits.content, hits.theme].compactMap { $0 }.first(where: Self.intercepts)
+            let themeHitInContent = Self.isInside(hits.theme, window.contentView)
             tracer.assert(
-                interceptor == nil && !covered, kind: .topBarClickIntercepted,
-                "a click inside a top bar control went to the drag area or a backdrop",
+                interceptor == nil && themeHitInContent && !covered, kind: .topBarClickIntercepted,
+                "a click inside a top bar control went to the drag area, the title bar or a backdrop",
                 fields: ["trigger": trigger, "control": control, "point": Self.pointText(point),
-                         "hitView": Self.describeView(hits.content), "themeHitView": Self.describeView(hits.theme)])
+                         "hitView": Self.describeView(hits.content), "themeHitView": Self.describeView(hits.theme),
+                         "themeHitInContent": String(themeHitInContent)])
         }
 
         // Escape that closed a panel leaves the window key while the app is active.
@@ -483,10 +597,10 @@ final class AppKitTracerBridge {
             .map(\.key).sorted().first
     }
 
-    /// A view that takes a click away from the control it lies under or over: the top bar's
-    /// drag area or a backdrop.
+    /// A view that takes a click away from the control it lies under: the top bar's drag area.
+    /// A backdrop's marker takes no click; the check finds it by its frame.
     private static func intercepts(_ view: NSView) -> Bool {
-        view is WindowDragHandle.HandleView || view is PanelBackdropMarkerNSView
+        view is WindowDragHandle.HandleView
     }
 
     struct Hits {
@@ -528,6 +642,9 @@ final class AppKitTracerBridge {
         53: "escape", 36: "return", 76: "return", 48: "tab", 51: "delete", 117: "forwardDelete",
         123: "left", 124: "right", 125: "down", 126: "up", 49: "space",
     ]
+
+    /// The keys named while a secret's field has the keyboard: they leave or confirm it.
+    static let secretFieldKeys: [UInt16: String] = [53: "escape", 36: "return", 76: "return", 48: "tab"]
 
     /// A key's name for the trace, from its code alone. A key that types is `printable`, or
     /// `<redacted>` while a secret's field has the keyboard; so is Space then. A Command
@@ -573,6 +690,18 @@ final class AppKitTracerBridge {
         return false
     }
 
+    /// Whether `view` is a secret's field or lies inside one: its editor, or the view that
+    /// clips the editor.
+    static func isInsideSecretField(_ view: NSView) -> Bool {
+        if isSecretResponder(view, secureEventInput: false) { return true }
+        var ancestor = view.superview
+        while let current = ancestor {
+            if current is NSSecureTextField { return true }
+            ancestor = current.superview
+        }
+        return false
+    }
+
     /// The class of the editor AppKit gives a secure field, asked of AppKit itself.
     private static let secureEditorClass: AnyClass? = {
         NSSecureTextFieldCell().fieldEditor(for: NSSecureTextField()).map { type(of: $0) }
@@ -587,8 +716,9 @@ final class AppKitTracerBridge {
         let className: String
         let identifier: String?
         let role: String?
-        /// In the window's coordinates, rounded to whole points.
-        let frame: CGRect
+        /// In the window's coordinates, rounded to whole points. Nil for the views inside a
+        /// secret's field, whose width follows what is typed.
+        let frame: CGRect?
         let alpha: CGFloat
         let isHidden: Bool
         let isHiddenOrHasHiddenAncestor: Bool
@@ -597,7 +727,11 @@ final class AppKitTracerBridge {
             var parts = [className]
             if let identifier { parts.append("id=\(identifier)") }
             if let role { parts.append("role=\(role)") }
-            parts.append("frame=\(Int(frame.minX)),\(Int(frame.minY)),\(Int(frame.width)),\(Int(frame.height))")
+            if let frame {
+                parts.append("frame=" + AppKitTracerBridge.rectText(frame))
+            } else {
+                parts.append("frame=" + TraceRedaction.redactedToken)
+            }
             if alpha < 1 { parts.append("alpha=\(String(format: "%.2f", Double(alpha)))") }
             if isHidden { parts.append("hidden") } else if isHiddenOrHasHiddenAncestor { parts.append("hiddenAncestor") }
             return parts.joined(separator: " ")
@@ -606,10 +740,12 @@ final class AppKitTracerBridge {
 
     static func describe(_ view: NSView) -> ViewDescriptor {
         let identifier = view.accessibilityIdentifier()
-        let frame = view.window == nil ? view.frame : view.convert(view.bounds, to: nil)
+        // A secret's field keeps the frame its layout gives it; what lies inside it does not.
+        let editor = !(view is NSSecureTextField) && isInsideSecretField(view)
+        let frame = editor ? nil : (view.window == nil ? view.frame : view.convert(view.bounds, to: nil)).integral
         return ViewDescriptor(
             className: className(of: view), identifier: identifier.isEmpty ? nil : identifier,
-            role: view.accessibilityRole()?.rawValue, frame: frame.integral, alpha: view.alphaValue,
+            role: view.accessibilityRole()?.rawValue, frame: frame, alpha: view.alphaValue,
             isHidden: view.isHidden, isHiddenOrHasHiddenAncestor: view.isHiddenOrHasHiddenAncestor)
     }
 
@@ -641,7 +777,8 @@ final class AppKitTracerBridge {
     }
 
     /// The view tree under `root`, depth first, one line a view, at most `maxNodes` views. A
-    /// last line says how many were left out when the tree is larger.
+    /// last line says how many were left out when the tree is larger. A secret's field is listed
+    /// without what lies inside it.
     static func summarizeViewTree(_ root: NSView?, maxNodes: Int) -> [String] {
         guard let root, maxNodes > 0 else { return [] }
         var lines: [String] = []
@@ -653,6 +790,7 @@ final class AppKitTracerBridge {
                 continue
             }
             lines.append("\(depth) " + describe(view).text)
+            if view is NSSecureTextField { continue }
             for child in view.subviews.reversed() { stack.append((child, depth + 1)) }
         }
         if skipped > 0 { lines.append("+\(skipped) more") }
@@ -660,7 +798,8 @@ final class AppKitTracerBridge {
     }
 
     private static func countSubviews(_ view: NSView) -> Int {
-        view.subviews.reduce(0) { $0 + 1 + countSubviews($1) }
+        if view is NSSecureTextField { return 0 }
+        return view.subviews.reduce(0) { $0 + 1 + countSubviews($1) }
     }
 
     /// The type's name without its module, private context or generic arguments: SwiftUI's
@@ -679,8 +818,22 @@ final class AppKitTracerBridge {
         return TraceText.bounded(name, maxBytes: 96)
     }
 
-    static func pointText(_ point: NSPoint) -> String {
-        "\(Int(point.x.rounded())),\(Int(point.y.rounded()))"
+    nonisolated static func pointText(_ point: NSPoint) -> String {
+        "\(finiteInt(point.x)),\(finiteInt(point.y))"
+    }
+
+    /// `x,y,width,height` in whole points.
+    nonisolated static func rectText(_ rect: CGRect) -> String {
+        "\(finiteInt(rect.minX)),\(finiteInt(rect.minY)),\(finiteInt(rect.width)),\(finiteInt(rect.height))"
+    }
+
+    /// `value` rounded to a whole number; 0 for a value that is not finite, which `Int` would
+    /// stop the app on.
+    private nonisolated static func finiteInt(_ value: CGFloat) -> Int {
+        guard value.isFinite else { return 0 }
+        let rounded = value.rounded()
+        guard rounded > CGFloat(Int.min), rounded < CGFloat(Int.max) else { return 0 }
+        return Int(rounded)
     }
 
     // -----------------------------------------------------------------------------------------
@@ -695,7 +848,7 @@ final class AppKitTracerBridge {
             "attached": "true",
             "key": String(window.isKeyWindow), "main": String(window.isMainWindow), "visible": String(window.isVisible),
             "fullScreen": String(window.styleMask.contains(.fullScreen)),
-            "frame": "\(Int(frame.minX)),\(Int(frame.minY)),\(Int(frame.width)),\(Int(frame.height))",
+            "frame": Self.rectText(frame),
             "appActive": String(appIsActive()),
             "firstResponder": Self.describeResponder(responder),
             "secretFieldActive": String(tracer?.isSecretFieldActive ?? false),
@@ -732,8 +885,7 @@ final class AppKitTracerBridge {
         // in the value: a field named after the Secrets button would be redacted.
         for (index, id) in topBarControls.keys.sorted().enumerated() {
             guard let frame = topBarControls[id] else { continue }
-            state["topBarFrame.\(index)"] =
-                "\(id) \(Int(frame.minX)),\(Int(frame.minY)),\(Int(frame.width)),\(Int(frame.height))"
+            state["topBarFrame.\(index)"] = "\(id) " + Self.rectText(frame)
         }
         if let shell {
             state["panel"] = shell.panel?.traceName ?? "none"
@@ -747,7 +899,13 @@ final class AppKitTracerBridge {
 /// What the bridge holds to stop following one window.
 @MainActor
 private final class WindowObservation {
+    /// Nil once the window is gone.
+    weak var window: NSWindow?
     var tokens: [NSObjectProtocol] = []
+
+    init(window: NSWindow) {
+        self.window = window
+    }
     var firstResponder: NSKeyValueObservation?
 
     func invalidate() {

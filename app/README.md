@@ -78,9 +78,13 @@ mode `0700`. It refuses a link, a named pipe, a file another user owns and a fil
 or other users can read. A refused file is reported as `writeFailed` in the trace, and the app
 keeps running.
 
-`kill -USR1 <pid>` appends the app's current state to the trace file. The app keeps running. The
-dump holds the main window and its first responder, a summary of its view tree, the shell's panels
-and the frames of the top bar's controls, the store, and the ring buffer.
+`kill -USR1 <pid>` writes the app's current state, and the app keeps running. This works only
+while `SILO_TRACE` turns tracing on. With tracing off, the app does not handle `SIGUSR1`, and the
+signal ends the app as it does any macOS program. The state goes to `SILO_TRACE_FILE`, or to
+standard error when `SILO_TRACE_FILE` is not set, as with `SILO_TRACE=debug`. The app writes at
+most one dump a second: a signal that comes sooner is dropped. The dump holds the main window and
+its first responder, a summary of its view tree, the shell's panels and the frames of the top
+bar's controls, the store, and the ring buffer.
 
 An invariant check that fails does not stop the app. It writes the failure to the trace, adds one
 to `failedChecks` and dumps the ring buffer. Each failure has one of these kinds:
@@ -88,11 +92,11 @@ to `failedChecks` and dumps the ring buffer. Each failure has one of these kinds
 | Kind | What failed |
 |---|---|
 | `assertion` | A condition the code states did not hold |
-| `staleOverlayHit` | A click landed on an overlay that should be gone |
-| `orphanedFirstResponder` | Keyboard focus is on a view that is no longer in the window |
-| `topBarClickIntercepted` | A view other than the top bar took a click on the top bar |
-| `panelLifecycleMismatch` | A panel was opened or closed out of order |
-| `keyWindowLost` | The app's window stopped being the key window when it should not have |
+| `staleOverlayHit` | A panel's backdrop is still in the window once the panel has closed and settled, or a click landed on one after it settled while no panel is open |
+| `orphanedFirstResponder` | Keyboard focus is on a view that is out of the window, or hidden, itself or by a view it is part of |
+| `topBarClickIntercepted` | A click inside one of the five top bar controls (Overview, New computer, Secrets, Jump to, Connection) went to the window's drag area, to the title bar outside the content, or to a backdrop that has settled |
+| `panelLifecycleMismatch` | A short time after a change, the panels or the computer switcher on screen differ from the ones `ShellState` shows |
+| `keyWindowLost` | Right after Escape closed a panel, the visible window is no longer the key window while the app is active |
 | `secretRedactionViolation` | A secret's value was about to reach the trace |
 
 The trace never holds a secret. While a `SecureSecretField` or an `NSSecureTextField` has the
@@ -100,6 +104,13 @@ keyboard focus, `AppTracer` knows it through `setSecretFieldActive`. What is typ
 as `<redacted>` in events, in failures and in state dumps. A value under a key that names a
 secret, such as `password` or `Secret-Value`, is always written as `<redacted>`, whatever its case
 or punctuation.
+
+While a secret's field has the keyboard, the trace does not say how the secret is typed. It
+records Escape, Return and Tab, without their modifiers and without whether the key repeats. Any
+other key leaves at most one `input.secretInput` event for the whole time the field has the
+keyboard, with no count of keys. No change of a modifier key is recorded. A dump of the view tree
+lists an `NSSecureTextField` but nothing inside it, and never the width of its editor, which grows
+with what is typed.
 
 ## Launching the app traced
 

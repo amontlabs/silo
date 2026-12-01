@@ -101,10 +101,11 @@ public final class SiloAppDelegate: NSObject, NSApplicationDelegate {
         NSApp.reply(toApplicationShouldTerminate: true)
     }
 
-    /// Writes the trace to disk and stops observing AppKit, before the app quits.
+    /// Writes the trace to disk and stops observing AppKit, before the app quits. `SIGUSR1`
+    /// stays ignored, so a late `kill -USR1` cannot end the app while it finishes quitting.
     private func stopTracing() {
         AppTracer.shared.flush()
-        AppKitTracerBridge.shared.uninstall()
+        AppKitTracerBridge.shared.uninstall(restoreSignal: false)
     }
 }
 

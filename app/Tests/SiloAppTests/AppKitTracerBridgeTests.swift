@@ -51,10 +51,34 @@ private func kinds(_ tracer: AppTracer) -> [TraceFailureKind] {
 }
 
 @MainActor
-private func keyEvent(_ keyCode: UInt16, _ characters: String, modifiers: NSEvent.ModifierFlags = []) -> NSEvent {
+private func keyEvent(
+    _ keyCode: UInt16, _ characters: String, modifiers: NSEvent.ModifierFlags = [], isARepeat: Bool = false,
+    type: NSEvent.EventType = .keyDown, window: NSWindow? = nil
+) -> NSEvent {
     NSEvent.keyEvent(
-        with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: 0, context: nil,
-        characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: keyCode)!
+        with: type, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: window?.windowNumber ?? 0,
+        context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: isARepeat,
+        keyCode: keyCode)!
+}
+
+/// A content view whose origin is at the top left, as SwiftUI's hosting view's is.
+private final class FlippedView: NSView {
+    override var isFlipped: Bool { true }
+}
+
+/// Lets the checks the bridge put off run, on the main actor's next turns.
+@MainActor
+private func drainDeferredChecks(_ bridge: AppKitTracerBridge) async {
+    for _ in 0..<200 where bridge.pendingDeferredCheckCount > 0 {
+        await Task.yield()
+    }
+}
+
+/// What the process does on `SIGUSR1`, as the raw value of its handler.
+private func sigusr1Disposition() -> Int {
+    var current = sigaction()
+    _ = sigaction(SIGUSR1, nil, &current)
+    return unsafeBitCast(current.__sigaction_u.__sa_handler, to: Int.self)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -93,7 +117,7 @@ private func keyEvent(_ keyCode: UInt16, _ characters: String, modifiers: NSEven
     @Test func installOnAddsMonitorsSignalAndDumpersAndUninstallRemovesThemAll() async throws {
         let lines = Lines()
         let tracer = fullTracer(lines)
-        let bridge = AppKitTracerBridge()
+        let bridge = AppKitTracerBridge(signalDumpInterval: 0)
         let window = offScreenWindow()
         bridge.install(shell: ShellState(), store: nil, tracer: tracer)
         bridge.attach(window: window)
@@ -238,8 +262,8 @@ private func keyEvent(_ keyCode: UInt16, _ characters: String, modifiers: NSEven
         bridge.observe(keyEvent(36, "\r"))
 
         let keys = tracer.capturedEvents.filter { $0.name == "input.keyDown" }.map { $0.fields["keyName"] ?? "" }
-        let r = TraceRedaction.redactedToken
-        #expect(keys == ["printable", "cmd+k", "escape", r, r, r, "return"])
+        #expect(keys == ["printable", "cmd+k", "escape", "return"])
+        #expect(tracer.capturedEvents.filter { $0.name == "input.secretInput" }.count == 1)
         for event in tracer.capturedEvents {
             for value in event.fields.values {
                 #expect(!["z", "e", "v", " "].contains(value), "\(event.name) carries a typed character")
@@ -564,12 +588,373 @@ private func keyEvent(_ keyCode: UInt16, _ characters: String, modifiers: NSEven
         #expect(shellState["topBarControls"] == "1")
         #expect(shellState["topBarFrame.0"] == "silo.topBar.secrets 300,5,30,30")
         #expect(!snapshot.ring.isEmpty)
-        #expect(snapshot.ring.contains { $0.name == "input.keyDown" && $0.fields["keyName"] == TraceRedaction.redactedToken })
+        #expect(snapshot.ring.contains { $0.name == "input.secretInput" && $0.fields.keys.sorted() == ["window"] })
+        #expect(!snapshot.ring.contains { $0.name == "input.keyDown" })
 
         for written in lines.all + [text] {
             #expect(!written.contains("hunter2"))
         }
         bridge.uninstall()
         window.close()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// What a secret's field gives away
+// ---------------------------------------------------------------------------------------------
+
+@Suite @MainActor struct AppKitTracerBridgeSecretFieldTests {
+    @Test func typingASecretLeavesNoKeyCountTimingOrModifier() {
+        let lines = Lines()
+        let tracer = fullTracer(lines)
+        let bridge = AppKitTracerBridge()
+        bridge.secureEventInputEnabled = { false }
+        let window = offScreenWindow()
+        bridge.bind(shell: ShellState(), store: nil, tracer: tracer)
+        bridge.attach(window: window)
+        let field = SecretTextField(frame: NSRect(x: 10, y: 10, width: 200, height: 24))
+        window.contentView?.addSubview(field)
+        #expect(window.makeFirstResponder(field))
+        #expect(tracer.isSecretFieldActive)
+
+        let inputBefore = tracer.capturedEvents.filter { $0.category == "input" }.count
+        for (code, text) in zip([0, 1, 2, 3, 4, 5, 6, 7, 8, 9] as [UInt16], "asdfhgzxcv") {
+            bridge.observe(keyEvent(code, String(text), modifiers: code.isMultiple(of: 2) ? [.shift] : []))
+        }
+        bridge.observe(keyEvent(51, "\u{7f}"))
+        bridge.observe(keyEvent(117, "\u{7f}"))
+        for arrow: UInt16 in [123, 124, 125, 126] { bridge.observe(keyEvent(arrow, "")) }
+        bridge.observe(keyEvent(49, " "))
+        bridge.observe(keyEvent(56, "", modifiers: [.shift], type: .flagsChanged))
+        bridge.observe(keyEvent(56, "", modifiers: [], type: .flagsChanged))
+        bridge.observe(keyEvent(9, "v", modifiers: [.command]))
+
+        // Eighteen keys and two modifier changes: one marker, with no count in it.
+        let typed = tracer.capturedEvents.filter { $0.category == "input" }.dropFirst(inputBefore)
+        #expect(typed.map(\.name) == ["input.secretInput"])
+        // An event made here belongs to no window.
+        #expect(typed.first?.fields == ["window": "none"])
+
+        // The keys that leave or confirm the field are still named, without modifiers or repeat.
+        bridge.observe(keyEvent(53, "\u{1b}", modifiers: [.shift], isARepeat: true))
+        bridge.observe(keyEvent(36, "\r", modifiers: [.option]))
+        bridge.observe(keyEvent(76, "\u{3}"))
+        bridge.observe(keyEvent(48, "\t", modifiers: [.shift]))
+        let named = tracer.capturedEvents.filter { $0.name == "input.keyDown" }
+        #expect(named.map { $0.fields["keyName"] ?? "" } == ["escape", "return", "return", "tab"])
+        for event in named {
+            #expect(event.fields["modifiers"] == TraceRedaction.redactedToken)
+            #expect(event.fields["isRepeat"] == nil)
+        }
+        #expect(!tracer.capturedEvents.contains { $0.name == "input.flagsChanged" })
+        for event in tracer.capturedEvents {
+            for value in event.fields.values {
+                #expect(!["a", "s", "z", "v", " ", "shift", "cmd"].contains(value), "\(event.name) carries \(value)")
+            }
+        }
+
+        // The keyboard leaves the field and comes back: one new marker, and modifiers outside it again.
+        _ = window.makeFirstResponder(nil)
+        bridge.observe(keyEvent(56, "", modifiers: [.shift], type: .flagsChanged))
+        #expect(tracer.capturedEvents.last?.name == "input.flagsChanged")
+        #expect(window.makeFirstResponder(field))
+        bridge.observe(keyEvent(0, "a"))
+        bridge.observe(keyEvent(1, "s"))
+        #expect(tracer.capturedEvents.filter { $0.name == "input.secretInput" }.count == 2)
+        bridge.uninstall()
+        window.close()
+    }
+
+    @Test func theWidthOfASecretFieldsEditorNeverReachesTheTrace() throws {
+        let window = offScreenWindow()
+        let field = NSSecureTextField(frame: NSRect(x: 10, y: 10, width: 200, height: 24))
+        window.contentView?.addSubview(field)
+        // An editor grown by a long secret, wider than the field and the window.
+        let editor = NSTextView(frame: NSRect(x: 0, y: 0, width: 1200, height: 20))
+        field.addSubview(editor)
+
+        #expect(AppKitTracerBridge.isInsideSecretField(editor))
+        #expect(AppKitTracerBridge.isInsideSecretField(field))
+        #expect(!AppKitTracerBridge.isInsideSecretField(try #require(window.contentView)))
+        let described = AppKitTracerBridge.describe(editor)
+        #expect(described.frame == nil)
+        #expect(described.text.contains("frame=" + TraceRedaction.redactedToken))
+        #expect(!described.text.contains("1200"))
+        // The field keeps the frame its layout gives it.
+        #expect(AppKitTracerBridge.describe(field).frame == CGRect(x: 10, y: 10, width: 200, height: 24))
+
+        // The tree lists the field and nothing inside it, not even in the count of what was cut.
+        let lines = AppKitTracerBridge.summarizeViewTree(window.contentView, maxNodes: 80)
+        #expect(lines.count == 2)
+        #expect(lines[1].hasPrefix("1 NSSecureTextField") && lines[1].contains("frame=10,10,200,24"))
+        #expect(!lines.joined().contains("1200") && !lines.joined().contains("NSTextView"))
+        #expect(AppKitTracerBridge.summarizeViewTree(window.contentView, maxNodes: 1).last == "+1 more")
+
+        // The real editor of a secret field, with the keyboard, is described without its frame.
+        let secret = SecretTextField(frame: NSRect(x: 10, y: 60, width: 200, height: 24))
+        window.contentView?.addSubview(secret)
+        #expect(window.makeFirstResponder(secret))
+        let realEditor = try #require(window.firstResponder as? NSTextView)
+        realEditor.string = String(repeating: "x", count: 400)
+        #expect(AppKitTracerBridge.isInsideSecretField(realEditor))
+        #expect(AppKitTracerBridge.describeResponder(realEditor).contains("frame=" + TraceRedaction.redactedToken))
+        let all = AppKitTracerBridge.summarizeViewTree(window.contentView, maxNodes: 80)
+        #expect(all.count == 3)
+        #expect(!all.contains { $0.contains("frame=" + TraceRedaction.redactedToken) })
+        window.close()
+    }
+
+    @Test func aSecretFieldThatLosesTheKeyboardSilentlyStopsCountingAsOne() {
+        let tracer = fullTracer(Lines())
+        let bridge = AppKitTracerBridge()
+        bridge.secureEventInputEnabled = { false }
+        let window = offScreenWindow()
+        bridge.bind(shell: ShellState(), store: nil, tracer: tracer)
+        bridge.attach(window: window)
+
+        // The field said it has the keyboard, then was disabled and never said it lost it.
+        bridge.noteSecretFieldFocus(true)
+        #expect(bridge.explicitSecretFieldFocused && tracer.isSecretFieldActive)
+        let other = PlantedResponder(frame: NSRect(x: 0, y: 0, width: 50, height: 20))
+        window.contentView?.addSubview(other)
+        #expect(window.makeFirstResponder(other))
+        #expect(!bridge.explicitSecretFieldFocused)
+        #expect(!tracer.isSecretFieldActive)
+        bridge.observe(keyEvent(40, "k", modifiers: [.command]))
+        #expect(tracer.capturedEvents.last?.fields["keyName"] == "cmd+k")
+        bridge.uninstall()
+        window.close()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fixes to the checks and to what the bridge follows
+// ---------------------------------------------------------------------------------------------
+
+@Suite @MainActor struct AppKitTracerBridgeLifecycleTests {
+    private func setUp(_ shell: ShellState) -> (AppKitTracerBridge, AppTracer, Lines, NSWindow) {
+        let lines = Lines()
+        let tracer = fullTracer(lines)
+        let bridge = AppKitTracerBridge()
+        bridge.bind(shell: shell, store: nil, tracer: tracer)
+        return (bridge, tracer, lines, offScreenWindow())
+    }
+
+    @Test func aPanelReopenedWhileItsOldViewFadesOutStaysMounted() {
+        let shell = ShellState()
+        let (bridge, tracer, _, window) = setUp(shell)
+        bridge.windowIsShown = { _ in true }
+        shell.panel = .jumpTo
+
+        // The new view appears before the old one has finished going.
+        bridge.notePanelMounted(.jumpTo, mounted: true)
+        bridge.notePanelMounted(.jumpTo, mounted: true)
+        bridge.notePanelMounted(.jumpTo, mounted: false)
+        #expect(bridge.mountedPanelCounts[.jumpTo] == 1)
+        #expect(bridge.mountedPanels == ["jumpTo"])
+        bridge.checkInvariantsNow(window: window, trigger: "settle")
+        #expect(tracer.failures.isEmpty)
+
+        // The switcher's list is counted the same way.
+        shell.panel = nil
+        bridge.notePanelMounted(.jumpTo, mounted: false)
+        bridge.notePanelMounted(.jumpTo, mounted: false)
+        #expect(bridge.mountedPanelCounts.isEmpty)
+        shell.showsSwitcher = true
+        bridge.noteSwitcherMounted(true)
+        bridge.noteSwitcherMounted(true)
+        bridge.noteSwitcherMounted(false)
+        #expect(bridge.switcherMountCount == 1 && bridge.switcherMounted)
+        bridge.checkInvariantsNow(window: window, trigger: "settle")
+        #expect(tracer.failures.isEmpty)
+
+        // A count never goes below zero, and a real difference is still caught.
+        bridge.noteSwitcherMounted(false)
+        bridge.noteSwitcherMounted(false)
+        #expect(bridge.switcherMountCount == 0)
+        bridge.checkInvariantsNow(window: window, trigger: "settle")
+        #expect(kinds(tracer) == [.panelLifecycleMismatch])
+        bridge.uninstall()
+        window.close()
+    }
+
+    @Test func aTopBarClickDuringABackdropsFadeOutIsNotCaught() async throws {
+        let shell = ShellState()
+        let (bridge, tracer, _, window) = setUp(shell)
+        let button = ButtonLikeView(frame: NSRect(x: 300, y: 265, width: 30, height: 30))
+        window.contentView?.addSubview(button)
+        bridge.noteTopBarControl(SiloAccessibilityID.topBarSecrets, frame: CGRect(x: 300, y: 5, width: 30, height: 30))
+        let marker = PanelBackdropMarkerNSView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+        marker.markerID = SiloAccessibilityID.panelSecrets
+        marker.bridge = bridge
+        window.contentView?.addSubview(marker)
+        let inButton = NSPoint(x: 315, y: 280)
+
+        // The panel has just closed: its backdrop is still fading out over the button.
+        bridge.noteShellChanged("panel.close", before: (panel: .secrets, showsSwitcher: false), shell: shell)
+        bridge.checkInvariantsNow(window: window, trigger: "mouseDown", clickedPoint: inButton)
+        #expect(tracer.failures.isEmpty)
+
+        // Once the close has settled, a backdrop still there is caught.
+        try await Task.sleep(for: AppKitTracerBridge.settleDelay + .milliseconds(100))
+        bridge.checkInvariantsNow(window: window, trigger: "mouseDown", clickedPoint: inButton)
+        #expect(Set(kinds(tracer)) == [.staleOverlayHit, .topBarClickIntercepted])
+        bridge.uninstall()
+        window.close()
+    }
+
+    @Test func aTopBarClickIsPlacedRightInAFlippedContentView() {
+        let shell = ShellState()
+        let (bridge, tracer, _, window) = setUp(shell)
+        window.contentView = FlippedView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+        // The top bar of a flipped view: its first 40 points.
+        let handle = WindowDragHandle.HandleView(frame: NSRect(x: 0, y: 0, width: 400, height: 40))
+        window.contentView?.addSubview(handle)
+        bridge.noteTopBarControl(SiloAccessibilityID.topBarSecrets, frame: CGRect(x: 300, y: 5, width: 30, height: 30))
+        let inButton = NSPoint(x: 315, y: 280)
+        #expect(bridge.topBarControl(at: inButton, in: window) == SiloAccessibilityID.topBarSecrets)
+        #expect(bridge.topBarControl(at: NSPoint(x: 315, y: 20), in: window) == nil)
+
+        #expect(AppKitTracerBridge.hits(in: window, at: inButton).content === handle)
+        bridge.checkInvariantsNow(window: window, trigger: "mouseDown", clickedPoint: inButton)
+        #expect(kinds(tracer) == [.topBarClickIntercepted])
+
+        let button = ButtonLikeView(frame: NSRect(x: 300, y: 5, width: 30, height: 30))
+        window.contentView?.addSubview(button)
+        #expect(AppKitTracerBridge.hits(in: window, at: inButton).content === button)
+        bridge.checkInvariantsNow(window: window, trigger: "mouseDown", clickedPoint: inButton)
+        #expect(tracer.failures.count == 1)
+        window.close()
+    }
+
+    @Test func aTopBarClickTakenByTheTitleBarIsCaught() throws {
+        for flipped in [false, true] {
+            let shell = ShellState()
+            let (bridge, tracer, lines, window) = setUp(shell)
+            if flipped { window.contentView = FlippedView(frame: NSRect(x: 0, y: 0, width: 400, height: 300)) }
+            // A control laid 10 points above the content, where the window's title bar is.
+            bridge.noteTopBarControl(SiloAccessibilityID.topBarOverview, frame: CGRect(x: 300, y: -25, width: 30, height: 30))
+            let inTitleBar = NSPoint(x: 315, y: 310)
+            #expect(bridge.topBarControl(at: inTitleBar, in: window) == SiloAccessibilityID.topBarOverview)
+            let hits = AppKitTracerBridge.hits(in: window, at: inTitleBar)
+            #expect(hits.content == nil)
+            #expect(hits.theme != nil)
+
+            bridge.checkInvariantsNow(window: window, trigger: "mouseDown", clickedPoint: inTitleBar)
+            #expect(kinds(tracer) == [.topBarClickIntercepted])
+            #expect(lines.all.contains { $0.contains(#""themeHitInContent":"false""#) })
+            window.close()
+        }
+    }
+
+    @Test func aFrameOrPointThatIsNotFiniteIsWrittenAsZero() {
+        let descriptor = AppKitTracerBridge.ViewDescriptor(
+            className: "NSView", identifier: nil, role: nil,
+            frame: CGRect(x: .nan, y: .infinity, width: -.infinity, height: 1e300), alpha: .nan,
+            isHidden: false, isHiddenOrHasHiddenAncestor: false)
+        #expect(descriptor.text.contains("frame=0,0,0,0"))
+        #expect(AppKitTracerBridge.pointText(NSPoint(x: CGFloat.nan, y: -CGFloat.infinity)) == "0,0")
+        #expect(AppKitTracerBridge.rectText(CGRect(x: 1.4, y: 2.6, width: 3, height: 4)) == "1,3,3,4")
+    }
+
+    @Test func checksAskedFromAppKitCallbacksRunOnceOnTheNextTurn() async throws {
+        let shell = ShellState()
+        let (bridge, tracer, _, window) = setUp(shell)
+        bridge.secureEventInputEnabled = { false }
+        bridge.attach(window: window)
+        let first = PlantedResponder(frame: NSRect(x: 0, y: 0, width: 50, height: 20))
+        let second = PlantedResponder(frame: NSRect(x: 0, y: 30, width: 50, height: 20))
+        window.contentView?.addSubview(first)
+        window.contentView?.addSubview(second)
+
+        // Two focus changes in one turn, and the view that took the keyboard taken out of the
+        // window after them. A check inside the callbacks would see it in place; the one check
+        // after sees it gone.
+        #expect(window.makeFirstResponder(first))
+        #expect(window.makeFirstResponder(second))
+        second.plantedDetached = true
+        #expect(tracer.failures.isEmpty)
+        #expect(bridge.pendingDeferredCheckCount == 1)
+        await drainDeferredChecks(bridge)
+        #expect(bridge.pendingDeferredCheckCount == 0)
+        #expect(kinds(tracer) == [.orphanedFirstResponder])
+
+        // Keys pressed in the window are checked the same way.
+        let keyWindow = try #require(keyEvent(0, "a", window: window).window)
+        #expect(keyWindow === window)
+        second.plantedDetached = false
+        for _ in 0..<3 { bridge.observe(keyEvent(0, "a", window: window)) }
+        second.plantedDetached = true
+        #expect(tracer.failures.count == 1)
+        #expect(bridge.pendingDeferredCheckCount == 1)
+        await drainDeferredChecks(bridge)
+        #expect(kinds(tracer) == [.orphanedFirstResponder, .orphanedFirstResponder])
+
+        // Uninstalling drops a check still waiting.
+        bridge.observe(keyEvent(0, "a", window: window))
+        #expect(bridge.pendingDeferredCheckCount == 1)
+        bridge.uninstall()
+        #expect(bridge.pendingDeferredCheckCount == 0)
+        await Task.yield()
+        #expect(tracer.failures.count == 2)
+        window.close()
+    }
+
+    @Test func aWindowThatClosesIsNoLongerFollowed() {
+        let (bridge, tracer, _, window) = setUp(ShellState())
+        bridge.attach(window: window)
+        #expect(bridge.observedWindowCount == 1)
+        window.close()
+        #expect(bridge.observedWindowCount == 0)
+        #expect(tracer.capturedEvents.last?.name == "focus.windowDetached")
+
+        let next = offScreenWindow()
+        bridge.attach(window: next)
+        #expect(bridge.observedWindowCount == 1)
+        bridge.uninstall()
+        next.close()
+    }
+
+    @Test func signalDumpsAreLimitedToOneASecond() {
+        let lines = Lines()
+        let tracer = fullTracer(lines)
+        let limited = AppKitTracerBridge()
+        limited.bind(shell: ShellState(), store: nil, tracer: tracer)
+        for _ in 0..<5 { limited.dumpOnSignal() }
+        #expect(lines.all.filter { $0.contains(#""reason":"sigusr1""#) }.count == 1)
+        limited.uninstall()
+
+        let other = Lines()
+        let unlimited = AppKitTracerBridge(signalDumpInterval: 0)
+        unlimited.bind(shell: ShellState(), store: nil, tracer: fullTracer(other))
+        for _ in 0..<3 { unlimited.dumpOnSignal() }
+        #expect(other.all.filter { $0.contains(#""reason":"sigusr1""#) }.count == 3)
+        unlimited.uninstall()
+    }
+
+    /// Runs in one turn of the main actor, so no other test sees the signal's disposition change.
+    @Test func quittingKeepsTheSignalIgnoredAndAnUninstallRestoresIt() {
+        let before = sigusr1Disposition()
+        let ignored = unsafeBitCast(SIG_IGN, to: Int.self)
+
+        let restoring = AppKitTracerBridge(signalDumpInterval: 0)
+        restoring.install(shell: ShellState(), store: nil, tracer: fullTracer(Lines()))
+        #expect(restoring.hasSignalSource)
+        #expect(sigusr1Disposition() == ignored)
+        restoring.uninstall()
+        #expect(sigusr1Disposition() == before)
+
+        let quitting = AppKitTracerBridge(signalDumpInterval: 0)
+        quitting.install(shell: ShellState(), store: nil, tracer: fullTracer(Lines()))
+        quitting.uninstall(restoreSignal: false)
+        #expect(!quitting.hasSignalSource)
+        #expect(sigusr1Disposition() == ignored)
+
+        // Back to what the process did before.
+        var previous = sigaction()
+        previous.__sigaction_u.__sa_handler = unsafeBitCast(before, to: sig_t?.self)
+        sigemptyset(&previous.sa_mask)
+        _ = sigaction(SIGUSR1, &previous, nil)
+        #expect(sigusr1Disposition() == before)
     }
 }
