@@ -30,6 +30,9 @@ const socket = io.socket;
 const json = io.json;
 
 pub const conns_max = 64;
+/// The most connections that follow at once. The others are kept for callers: followers, however
+/// many and however idle, never keep a call out.
+pub const followers_max = conns_max - 8;
 
 /// Decides whether a connection may call, from the kernel's word on its peer. It reads nothing
 /// from the connection. By default the peer must be the user the engine runs as.
@@ -81,6 +84,11 @@ pub const Stats = struct {
     closed_bad_frames: u64 = 0,
     closed_slow: u64 = 0,
     closed_idle: u64 = 0,
+    /// Followers closed to make room for a newer one, past `followers_max`.
+    closed_followers: u64 = 0,
+    /// Connections closed because the engine had no memory to answer a read: their clients send
+    /// it again.
+    closed_out_of_memory: u64 = 0,
     /// Results of effects the engine answers itself that the sink had no place for. It keeps
     /// one for every operation under way, so this stays 0.
     results_refused: u64 = 0,
@@ -89,6 +97,12 @@ pub const Stats = struct {
     accepts_failed: u64 = 0,
     /// Turns of the loop, each one wait: a loop that does not wait turns without end.
     turns: u64 = 0,
+
+    /// Adds `n` to one of the counts. The loop alone writes them, and a test reads them from
+    /// another thread while the loop runs: each is written atomically.
+    fn add(stats: *Stats, comptime field: std.meta.FieldEnum(Stats), n: u64) void {
+        _ = @atomicRmw(u64, &@field(stats, @tagName(field)), .Add, n, .release);
+    }
 };
 
 const Follow = struct { history: api.HistoryId, after: u64 };
@@ -103,6 +117,8 @@ const Conn = struct {
     need: usize = api.header_size,
     /// When the frame being read began to arrive, or null between frames.
     frame_started_ns: ?u64 = null,
+    /// When the connection last moved bytes, either way: a frame came in, or its peer took bytes
+    /// sent to it.
     last_active_ns: u64 = 0,
     /// Bytes waiting to be sent, from `out_pos`.
     out: std.ArrayList(u8) = .empty,
@@ -131,6 +147,8 @@ pub const Engine = struct {
     stop_requested: std.atomic.Value(bool) = .init(false),
     stats: Stats = .{},
     next_clock_ns: u64,
+    /// The machine's awake time as the loop last read it: when a connection last moved bytes.
+    now_ns: u64,
     /// While set, the listening socket is not waited on, until this awake time: a connection
     /// that could not be taken stays waiting, and would wake the loop again at once.
     accept_paused_until: ?u64 = null,
@@ -161,6 +179,7 @@ pub const Engine = struct {
         self.stop_requested = .init(false);
         self.stats = .{};
         self.next_clock_ns = 0;
+        self.now_ns = 0;
         self.accept_paused_until = null;
 
         self.out_buf = try gpa.create(socket.FrameBuf);
@@ -238,20 +257,26 @@ pub const Engine = struct {
         return @as(u64, n) * std.time.ns_per_ms;
     }
 
+    /// Reads the machine's awake clock, and keeps what it read as the loop's time.
+    fn awake(self: *Engine) sys.ClockError!u64 {
+        self.now_ns = try self.ops.awakeNs();
+        return self.now_ns;
+    }
+
     /// Runs until `requestStop`, or until a write or the wait fails. Every socket is
     /// non-blocking: the loop waits only in `poll`, so no peer can hold up the others, the clock
     /// or the drivers.
     pub fn run(self: *Engine) RunError!void {
         // Effects still under way when the engine stopped are handed out again.
         for (self.rt.store.state.operations.constSlice()) |*op| self.issue(&op.effectRow());
-        self.next_clock_ns = (try self.ops.awakeNs()) + ms(self.opts.clock_interval_ms);
+        self.next_clock_ns = (try self.awake()) + ms(self.opts.clock_interval_ms);
         var fds: [conns_max + 2]socket.PollFd = undefined;
         var owners: [conns_max + 2]?usize = undefined;
         while (!self.stop_requested.load(.acquire)) {
-            self.stats.turns += 1;
+            self.stats.add(.turns, 1);
             while (self.sink.take()) |pending| try self.fromDriver(pending);
             try self.tickClock();
-            const now = try self.ops.awakeNs();
+            const now = try self.awake();
             self.expireConns(now);
             if (self.accept_paused_until) |until| {
                 if (now >= until) self.accept_paused_until = null;
@@ -304,7 +329,7 @@ pub const Engine = struct {
     fn expireConns(self: *Engine, now: u64) void {
         for (&self.conns) |*c| {
             if (!c.live() or now < self.deadlineOf(c)) continue;
-            if (c.frame_started_ns != null) self.stats.closed_bad_frames += 1 else self.stats.closed_idle += 1;
+            if (c.frame_started_ns != null) self.stats.add(.closed_bad_frames, 1) else self.stats.add(.closed_idle, 1);
             self.closeConn(c);
         }
     }
@@ -324,8 +349,8 @@ pub const Engine = struct {
                 // pauses, so the loop waits rather than turn without end. A connection closed
                 // meanwhile frees a descriptor and ends the pause.
                 error.TooManyOpen, error.AcceptFailed => {
-                    self.stats.accepts_failed += 1;
-                    self.accept_paused_until = (try self.ops.awakeNs()) + ms(accept_pause_ms);
+                    self.stats.add(.accepts_failed, 1);
+                    self.accept_paused_until = (try self.awake()) + ms(accept_pause_ms);
                     return;
                 },
             };
@@ -337,14 +362,14 @@ pub const Engine = struct {
     fn acceptOne(self: *Engine, fd: sys.Fd) RunError!void {
         // The peer is checked before anything is read from it.
         if (!self.opts.peer_auth.allows(self.ops, fd)) {
-            self.stats.refused_peers += 1;
+            self.stats.add(.refused_peers, 1);
             socket.close(fd);
             return;
         }
         socket.setNonBlocking(fd) catch |err| switch (err) {
             // A connection that waits would hold up the loop: it is not taken.
             error.NonBlockingFailed => {
-                self.stats.accepts_failed += 1;
+                self.stats.add(.accepts_failed, 1);
                 socket.close(fd);
                 return;
             },
@@ -365,7 +390,7 @@ pub const Engine = struct {
         }
         // A clock that cannot be read stops the loop: the connection it was taking goes with it.
         errdefer socket.close(fd);
-        const now = try self.ops.awakeNs();
+        const now = try self.awake();
         const slot = self.freeSlot() orelse {
             socket.close(fd);
             return;
@@ -378,7 +403,7 @@ pub const Engine = struct {
             },
         };
         slot.* = .{ .fd = fd, .in = in, .last_active_ns = now };
-        self.stats.accepted += 1;
+        self.stats.add(.accepted, 1);
     }
 
     /// A free connection, or the one idle longest that neither follows nor is mid-frame, closed
@@ -391,7 +416,7 @@ pub const Engine = struct {
             if (idlest == null or c.last_active_ns < idlest.?.last_active_ns) idlest = c;
         }
         const c = idlest orelse return null;
-        self.stats.closed_idle += 1;
+        self.stats.add(.closed_idle, 1);
         self.closeConn(c);
         return c;
     }
@@ -416,11 +441,11 @@ pub const Engine = struct {
     fn queue(self: *Engine, c: *Conn, bytes: []const u8) void {
         if (!c.live()) return;
         if (c.pending() + bytes.len > self.opts.out_queue_max) {
-            self.stats.closed_slow += 1;
+            self.stats.add(.closed_slow, 1);
             return self.closeConn(c);
         }
         c.out.appendSlice(self.gpa, bytes) catch {
-            self.stats.closed_slow += 1;
+            self.stats.add(.closed_slow, 1);
             return self.closeConn(c);
         };
         self.flushOut(c);
@@ -433,6 +458,9 @@ pub const Engine = struct {
             };
             if (sent == 0) break;
             c.out_pos += sent;
+            // A peer that takes its bytes is active: a follower that reads its events is never
+            // taken for one that stopped reading.
+            c.last_active_ns = self.now_ns;
         }
         if (c.pending() == 0) {
             c.out.clearRetainingCapacity();
@@ -475,19 +503,19 @@ pub const Engine = struct {
             const n = got orelse return;
             if (n == 0) {
                 // The peer closed: between frames that is a goodbye, mid-frame a frame cut short.
-                if (c.in_len > 0) self.stats.closed_bad_frames += 1;
+                if (c.in_len > 0) self.stats.add(.closed_bad_frames, 1);
                 self.wipeFrame(c);
                 return self.closeConn(c);
             }
-            self.stats.bytes_read += n;
-            const now = try self.ops.awakeNs();
+            self.stats.add(.bytes_read, n);
+            const now = try self.awake();
             if (c.in_len == 0) c.frame_started_ns = now;
             c.in_len += n;
             c.last_active_ns = now;
             if (c.in_len < c.need) continue;
             if (c.need == api.header_size) {
                 const header = api.decodeHeader(buf[0..api.header_size]) catch |err| {
-                    self.stats.closed_bad_frames += 1;
+                    self.stats.add(.closed_bad_frames, 1);
                     self.wipeFrame(c);
                     return switch (api.headerVerdict(err)) {
                         .close => self.closeConn(c),
@@ -520,7 +548,7 @@ pub const Engine = struct {
         };
         const msg: socket.Message = .{ .header = header, .body = buf[api.header_size..c.need] };
         api.checkFrame(header, msg.body) catch |err| {
-            self.stats.closed_bad_frames += 1;
+            self.stats.add(.closed_bad_frames, 1);
             std.crypto.secureZero(u8, buf[0..c.in_len]);
             return switch (api.frameVerdict(err)) {
                 .close => self.closeConn(c),
@@ -530,7 +558,7 @@ pub const Engine = struct {
         if (!c.ready) return self.hello(c, &msg);
         switch (msg.header.kind) {
             .register, .request => try self.call(c, &msg),
-            .read => try self.read(c, &msg),
+            .read => self.read(c, &msg),
             .follow => self.startFollow(c, &msg),
             .hello, .welcome, .registered, .reply, .state, .events, .resync, .error_msg => self.closeWith(c, .invalid_input),
         }
@@ -624,7 +652,7 @@ pub const Engine = struct {
                 self.sink.complete(row, .{ .failed = .failed }) catch |err| switch (err) {
                     // The sink keeps a place for the result of every operation under way, and
                     // this effect is answered here only: its place is free.
-                    error.Full => self.stats.results_refused += 1,
+                    error.Full => self.stats.add(.results_refused, 1),
                 };
                 return;
             },
@@ -648,7 +676,7 @@ pub const Engine = struct {
         if (self.rt.takeClockDue()) |due| {
             if (due < self.next_clock_ns) self.next_clock_ns = due;
         }
-        const now = try self.ops.awakeNs();
+        const now = try self.awake();
         if (now < self.next_clock_ns) return;
         self.next_clock_ns = now + ms(self.opts.clock_interval_ms);
         try self.rt.tick(now, DriverSink{ .engine = self });
@@ -663,8 +691,25 @@ pub const Engine = struct {
         socket.decodeBody(.follow, msg, &f) catch |err| switch (err) {
             error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return self.closeWith(c, .invalid_input),
         };
+        if (c.follow == null) self.roomForFollower();
         c.follow = .{ .history = f.history, .after = @backingInt(f.after) };
         self.pushEvents(c);
+    }
+
+    /// Makes room for one more follower: past `followers_max`, the follower active least
+    /// recently is closed. Its client follows again from the whole state, on a connection of its
+    /// own; one that stopped reading is gone for good.
+    fn roomForFollower(self: *Engine) void {
+        var followers: usize = 0;
+        var oldest: ?*Conn = null;
+        for (&self.conns) |*o| {
+            if (!o.live() or o.follow == null) continue;
+            followers += 1;
+            if (oldest == null or o.last_active_ns < oldest.?.last_active_ns) oldest = o;
+        }
+        if (followers < followers_max) return;
+        self.stats.add(.closed_followers, 1);
+        self.closeConn(oldest.?);
     }
 
     /// Sends a follower every flushed event after its number, or `resync`.
@@ -712,7 +757,7 @@ pub const Engine = struct {
         text_chunks: []u8,
     };
 
-    fn read(self: *Engine, c: *Conn, msg: *const socket.Message) RunError!void {
+    fn read(self: *Engine, c: *Conn, msg: *const socket.Message) void {
         defer std.crypto.secureZero(u8, std.mem.asBytes(self.read_request));
         // A mutating call sent as a read does not decode as one: it is refused, by name.
         api.decodeAll(api.Read, msg.body, self.read_request) catch |err| switch (err) {
@@ -722,13 +767,15 @@ pub const Engine = struct {
         if (self.read_request.history != self.rt.store.state.history) return self.readRefused(c, msg, .session_evicted);
         const call_value = &self.read_request.call;
         const how = self.answer(call_value) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
+            error.OutOfMemory => return self.closeOutOfMemory(c),
         };
         switch (how) {
             .reply => self.sendReply(c, msg),
             .snapshot => {
                 self.projection.fill(self.rt.store.state);
-                const bytes = try self.encodedAlloc(core.projection.Projection, self.projection);
+                const bytes = self.encodedAlloc(core.projection.Projection, self.projection) catch |err| switch (err) {
+                    error.OutOfMemory => return self.closeOutOfMemory(c),
+                };
                 defer self.gpa.free(bytes);
                 self.sendStateChunks(c, msg, bytes);
             },
@@ -737,6 +784,14 @@ pub const Engine = struct {
                 self.sendExportChunks(c, msg, text);
             },
         }
+    }
+
+    /// A read the engine has no memory to answer: its connection is closed, and its client sends
+    /// it again, as after any drop. The engine goes on: a read changes nothing, and failing one
+    /// loses nothing.
+    fn closeOutOfMemory(self: *Engine, c: *Conn) void {
+        self.stats.add(.closed_out_of_memory, 1);
+        self.closeConn(c);
     }
 
     fn sendReply(self: *Engine, c: *Conn, msg: *const socket.Message) void {
@@ -1939,6 +1994,111 @@ fn readsLife(gpa: std.mem.Allocator) !void {
 
 test "the answers to every read and to an export, every allocation failed" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, readsLife, .{});
+}
+
+test "a read the engine has no memory to answer closes its connection, and the engine goes on" {
+    const setup_gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(setup_gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    var failing: std.testing.FailingAllocator = .init(setup_gpa, .{});
+    const e = try setup_gpa.create(Engine);
+    defer setup_gpa.destroy(e);
+    try readyForReads(e, failing.allocator(), &ops);
+    defer {
+        e.rt.close(.crash);
+        setup_gpa.destroy(e.reply);
+    }
+    e.stats = .{};
+    e.read_request = try setup_gpa.create(api.Read);
+    defer setup_gpa.destroy(e.read_request);
+    e.out_buf = try setup_gpa.create(socket.FrameBuf);
+    defer setup_gpa.destroy(e.out_buf);
+    e.projection = try setup_gpa.create(core.projection.Projection);
+    defer setup_gpa.destroy(e.projection);
+    e.chunk = try setup_gpa.create(api.StateChunk);
+    defer setup_gpa.destroy(e.chunk);
+    const main = e.rt.state().computers.items[0].id;
+    // From `main` through `fork`, dropped, to `grand`.
+    const across: api.ReceiptGet = .{ .between = .{ .computer = @fromBackingInt(3), .from = @fromBackingInt(1), .to = @fromBackingInt(4) } };
+    // Reads that take memory to answer: the whole state, a list made from the record, an export
+    // of one receipt and of one across forks, and the engine's whole record.
+    const reads = [_]api.ReadCall{
+        .{ .engine = .snapshot },
+        .{ .checkpoints = .{ .list = .{ .computer = main, .after = null } } },
+        .{ .receipts = .{ .@"export" = .{ .target = .{ .by_id = @fromBackingInt(2) }, .format = .markdown, .include_record = true, .include_diffs = false, .dest_path = null } } },
+        .{ .receipts = .{ .@"export" = .{ .target = across, .format = .markdown, .include_record = true, .include_diffs = true, .dest_path = null } } },
+        .{ .record = .{ .query = .{ .computer = null, .since_ns = null, .until_ns = null, .kinds = null, .is = .all, .limit = null, .after_seq = null } } },
+    };
+    for (reads) |read_call| {
+        for ([_]bool{ false, true }) |memory| {
+            var fds: [2]sys.Fd = undefined;
+            try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+            defer sys.close(fds[1]);
+            var c: Conn = .{ .fd = fds[0], .ready = true };
+            // As every connection of the engine: an answer larger than the socket holds waits in
+            // the connection's queue, never in a send.
+            try socket.setNonBlocking(c.fd);
+            var body_buf: [256]u8 = undefined;
+            const request: api.Read = .{ .history = e.rt.state().history, .call = read_call };
+            const body = try api.encodeToBuffer(api.Read, &request, &body_buf);
+            const msg: socket.Message = .{
+                .header = .{ .version = api.version, .kind = .read, .body_size = @intCast(body.len), .body_crc = api.crc32c(body), .session = 0, .number = 0 },
+                .body = body,
+            };
+            if (!memory) failing.fail_index = failing.alloc_index;
+            const closed = e.stats.closed_out_of_memory;
+            e.read(&c, &msg);
+            failing.fail_index = std.math.maxInt(usize);
+            // Without memory the read is not answered: its connection is closed, and its client
+            // sends it again. With memory, the same engine answers it.
+            const live = c.live();
+            if (live) e.closeConn(&c);
+            if (live != memory) {
+                std.debug.print("{t} with memory {}: the connection is live {}\n", .{ std.meta.activeTag(read_call), memory, live });
+                return error.TestUnexpectedResult;
+            }
+            try std.testing.expectEqual(closed + @intFromBool(!memory), e.stats.closed_out_of_memory);
+        }
+    }
+}
+
+test "a follower that takes its events is active, and one that stopped reading is closed first to make room" {
+    const gpa = std.testing.allocator;
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    e.gpa = gpa;
+    e.opts = .{ .data = "/data", .driver = undefined };
+    e.stats = .{};
+    e.conns = @splat(.{});
+    e.accept_paused_until = null;
+    e.now_ns = 0;
+    var peers: [followers_max]sys.Fd = @splat(-1);
+    defer for (peers) |fd| if (fd >= 0) sys.close(fd);
+    defer for (&e.conns) |*c| e.closeConn(c);
+    // As many followers as may follow at once. The first followed first, and none has sent a
+    // byte since it followed.
+    for (e.conns[0..followers_max], &peers, 1..) |*c, *peer, at| {
+        var fds: [2]sys.Fd = undefined;
+        try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+        peer.* = fds[1];
+        c.* = .{ .fd = fds[0], .ready = true, .follow = .{ .history = @fromBackingInt(1), .after = 0 }, .last_active_ns = at };
+        try socket.setNonBlocking(c.fd);
+    }
+    const events: [4096]u8 = @splat(0xee);
+    // Every follower but the first is sent events until its socket is full: it stopped reading.
+    e.now_ns = 100;
+    for (e.conns[1..followers_max]) |*c| while (c.pending() == 0) e.queue(c, &events);
+    // Later, more events: the first follower takes them, and the others take none.
+    e.now_ns = 200;
+    for (e.conns[0..followers_max]) |*c| e.queue(c, &events);
+    // One more follows: the follower closed to make room is one that stopped reading.
+    e.roomForFollower();
+    if (!e.conns[0].live() or e.conns[1].live()) {
+        std.debug.print("closed: the follower that reads {}, the first that stopped {}\n", .{ !e.conns[0].live(), !e.conns[1].live() });
+        return error.TestUnexpectedResult;
+    }
+    try std.testing.expectEqual(@as(u64, 1), e.stats.closed_followers);
 }
 
 /// The receipt `target` names, which must be one.
