@@ -6,8 +6,8 @@ import Testing
 @Suite struct ErrorCodeTests {
     @Test func everyCodeOfTheHeaderHasItsNumberAndName() {
         let header = headerErrorCodes()
-        #expect(header.count == 42)
-        #expect(SiloErrorCode.allCases.count == 42)
+        #expect(header.count == 43)
+        #expect(SiloErrorCode.allCases.count == 43)
         for (name, raw) in header {
             let code = SiloErrorCode(rawCode: raw)
             #expect(code.rawCode == raw, "\(name)")
@@ -16,11 +16,11 @@ import Testing
             if case .unknown = code { Issue.record("\(name) (\(raw)) has no case") }
         }
         // No two codes share a number or a name.
-        #expect(Set(SiloErrorCode.allCases.map(\.rawCode)).count == 42)
-        #expect(Set(SiloErrorCode.allCases.compactMap(\.engineName)).count == 42)
+        #expect(Set(SiloErrorCode.allCases.map(\.rawCode)).count == 43)
+        #expect(Set(SiloErrorCode.allCases.compactMap(\.engineName)).count == 43)
     }
 
-    @Test func theEngineOwnsOneTo34AndTheClient1001To1010() {
+    @Test func theEngineOwnsOneTo34AndTheClient1001To1011() {
         for code in SiloErrorCode.allCases {
             #expect(code.isEngineCode == (code.rawCode <= 34))
         }
@@ -36,7 +36,7 @@ import Testing
     @Test func aNumberThisBuildDoesNotNameIsKept() {
         #expect(SiloErrorCode(rawCode: 0) == .unknown(0))
         #expect(SiloErrorCode(rawCode: 35) == .unknown(35))
-        #expect(SiloErrorCode(rawCode: 1011) == .unknown(1011))
+        #expect(SiloErrorCode(rawCode: 1012) == .unknown(1012))
         #expect(SiloErrorCode.unknown(77).rawCode == 77)
         #expect(SiloErrorCode.unknown(77).engineName == nil)
         #expect(SiloErrorCode(engineName: "no_such_code") == nil)
@@ -79,7 +79,7 @@ import Testing
             }
         }
         // Each code says something of its own.
-        #expect(Set(SiloErrorCode.allCases.map(\.userMessage)).count == 42)
+        #expect(Set(SiloErrorCode.allCases.map(\.userMessage)).count == 43)
     }
 
     @Test func anErrorDescribesItselfWithItsUserMessage() {

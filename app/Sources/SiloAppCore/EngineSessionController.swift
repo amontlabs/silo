@@ -21,35 +21,18 @@ public struct ReconnectPolicy: Sendable, Hashable {
     }
 }
 
-/// One connection to the engine: two handles, opened together and closed together.
+/// One connection to the engine: one handle of `libsilo_client`.
 ///
-/// `session` follows the engine, hands out its state, and carries the person's actions. It never
-/// makes a read, so its session stays on the history the app shows: once the engine has a new
-/// history, an action on it fails with `outcome_unknown` instead of acting on the new one.
-/// `reader` makes every other read; a read on it may move to a new history unnoticed, so each
-/// read checks the history it answered for.
+/// The handle follows the engine, hands out its state, carries the person's actions and makes
+/// every other read. Its calls and reads are pinned by the library to the history it opened on:
+/// once the engine has a new history, none of them is carried out or answered in it. A call
+/// already sent then fails with `outcomeUnknown`, every other with `historyChanged`, and the
+/// connection is replaced. `follow` and `snapshot` are not pinned: they move to the new history,
+/// which is how the session sees it.
 public struct EngineConnection: Sendable {
     /// Goes up with each connection, never repeats.
     public let id: UInt64
-    let session: any SiloClientProtocol
-    let reader: any SiloClientProtocol
-    /// Set once an action on `session` failed in a way that may have moved it to another
-    /// history, or once the connection is closed: no later action is sent on it. Actions run one
-    /// at a time, and the one that fails sets this before the next may start.
-    let poison = PoisonFlag()
-
-    public var isPoisoned: Bool { poison.isSet }
-}
-
-/// A flag that is set once and read from any thread.
-final class PoisonFlag: Sendable {
-    private let flag = Atomic<Bool>(false)
-
-    var isSet: Bool { flag.load(ordering: .sequentiallyConsistent) }
-
-    func set() {
-        flag.store(true, ordering: .sequentiallyConsistent)
-    }
+    let client: any SiloClientProtocol
 }
 
 /// What the session tells the store. Every call comes on the main actor, in order.
@@ -75,10 +58,10 @@ protocol EngineSessionDelegate: AnyObject {
 /// It connects, reads the whole state, then calls `follow` in a loop. After each `follow` that
 /// delivered events it reads the state again on the same thread before the next `follow`, so
 /// the store always receives events together with the state they lead to. When the history
-/// changes, when the connection fails, or when the store asks, it closes both handles and
+/// changes, when the connection fails, or when the store asks, it closes the handle and
 /// connects again.
 ///
-/// `stop()` closes the handles, which wakes a waiting `follow` at once, and returns once the
+/// `stop()` closes the handle, which wakes a waiting `follow` at once, and returns once the
 /// loop has ended. A loop that was stopped never calls the delegate again.
 public final class EngineSessionController: Sendable {
     public typealias ClientFactory = @Sendable () throws(SiloError) -> any SiloClientProtocol
@@ -96,8 +79,8 @@ public final class EngineSessionController: Sendable {
         var retiring: [UInt64: Task<Void, Never>] = [:]
         var active: EngineConnection?
         var nextConnectionId: UInt64 = 0
-        /// The connection the store asked to replace.
-        var restartRequested: UInt64?
+        /// The connection the store asked to replace, and why.
+        var restartRequested: (id: UInt64, reason: ResyncReason)?
         /// Set by `reconnectNow` and `restartConnection`: the next wait is skipped.
         var wakeRequested = false
         var waiter: (id: UInt64, continuation: CheckedContinuation<Void, Never>)?
@@ -178,9 +161,7 @@ public final class EngineSessionController: Sendable {
         }
         for loop in retiring { loop.cancel() }
         timer?.cancel()
-        active?.poison.set()
-        active?.session.close()
-        active?.reader.close()
+        active?.client.close()
         waiter?.resume()
         return retiring
     }
@@ -199,18 +180,17 @@ public final class EngineSessionController: Sendable {
     }
 
     /// Closes connection `id` and connects again at once, if it is still the open one: a call
-    /// that failed on a connection already replaced never closes its replacement.
+    /// that failed on a connection already replaced never closes its replacement. `reason` is
+    /// what the new connection shows as the reason it replaced this one.
     @discardableResult
-    public func restartConnection(ifCurrent id: UInt64) -> Bool {
+    public func restartConnection(ifCurrent id: UInt64, reason: ResyncReason = .outcomeUnknown) -> Bool {
         let active: EngineConnection? = state.withLock { s in
             guard let a = s.active, a.id == id else { return nil }
-            s.restartRequested = id
+            s.restartRequested = (id, reason)
             s.wakeRequested = true
             return a
         }
-        active?.poison.set()
-        active?.session.close()
-        active?.reader.close()
+        active?.client.close()
         return active != nil
     }
 
@@ -239,7 +219,7 @@ public final class EngineSessionController: Sendable {
     private enum Ending {
         case failed(SiloError)
         case historyChanged
-        case restartRequested
+        case restartRequested(ResyncReason)
         case stopped
     }
 
@@ -256,18 +236,8 @@ public final class EngineSessionController: Sendable {
                 await deliver(run, box) { $0.sessionConnecting(reason: why) }
             }
             let factory = clientFactory
-            let opened = await offMain { () throws(SiloError) -> EngineConnectionPair in
-                let session = try factory()
-                let reader: any SiloClientProtocol
-                do throws(SiloError) {
-                    reader = try factory()
-                } catch {
-                    session.close()
-                    throw error
-                }
-                return EngineConnectionPair(session: session, reader: reader)
-            }
-            guard case .success(let pair) = opened else {
+            let opened = await offMain { () throws(SiloError) -> any SiloClientProtocol in try factory() }
+            guard case .success(let client) = opened else {
                 if case .failure(let error) = opened {
                     await deliver(run, box) { $0.sessionDisconnected(error) }
                 }
@@ -279,13 +249,12 @@ public final class EngineSessionController: Sendable {
             let connection: EngineConnection? = state.withLock { s -> EngineConnection? in
                 guard s.runId == run else { return nil }
                 s.nextConnectionId += 1
-                let c = EngineConnection(id: s.nextConnectionId, session: pair.session, reader: pair.reader)
+                let c = EngineConnection(id: s.nextConnectionId, client: client)
                 s.active = c
                 return c
             }
             guard let connection else {
-                pair.session.close()
-                pair.reader.close()
+                client.close()
                 break
             }
             if !replacing {
@@ -298,11 +267,9 @@ public final class EngineSessionController: Sendable {
 
             state.withLock { s in
                 if s.active?.id == connection.id { s.active = nil }
-                if s.restartRequested == connection.id { s.restartRequested = nil }
+                if s.restartRequested?.id == connection.id { s.restartRequested = nil }
             }
-            connection.poison.set()
-            connection.session.close()
-            connection.reader.close()
+            connection.client.close()
             guard isCurrent(run) else { break }
             switch ending {
             case .stopped:
@@ -310,8 +277,8 @@ public final class EngineSessionController: Sendable {
             case .historyChanged:
                 reason = .historyMismatch
                 replacing = true
-            case .restartRequested:
-                reason = .outcomeUnknown
+            case .restartRequested(let why):
+                reason = why
                 replacing = true
             case .failed(let error):
                 reason = error.code == .sessionEvicted ? .sessionEvicted : .reconnected
@@ -326,24 +293,25 @@ public final class EngineSessionController: Sendable {
         }
     }
 
-    private struct EngineConnectionPair: Sendable {
-        let session: any SiloClientProtocol
-        let reader: any SiloClientProtocol
-    }
-
+    /// How a connection that failed with `error` ends: as the store asked, or, once the
+    /// handle's history is gone from the engine, by connecting again at once.
     private func ending(_ error: SiloError, _ connection: EngineConnection) -> Ending {
-        let asked = state.withLock { $0.restartRequested == connection.id }
-        return asked ? .restartRequested : .failed(error)
+        let asked = state.withLock { s -> ResyncReason? in
+            guard let r = s.restartRequested, r.id == connection.id else { return nil }
+            return r.reason
+        }
+        if let asked { return .restartRequested(asked) }
+        return error.code == .historyChanged ? .historyChanged : .failed(error)
     }
 
     /// Reads the whole state, then follows, until the connection ends.
     private func serve(
         _ connection: EngineConnection, _ run: UInt64, _ box: DelegateBox, onLive: () -> Void
     ) async -> Ending {
-        let session = connection.session
+        let client = connection.client
         let firstTicket = nextTicket()
         let first = await offMain { () throws(SiloError) -> (SiloProjection, EngineStatus) in
-            (try session.snapshot(), try session.engineStatus())
+            (try client.snapshot(), try client.engineStatus())
         }
         guard case .success(let (snapshot, status)) = first else {
             if case .failure(let error) = first { return ending(error, connection) }
@@ -351,7 +319,9 @@ public final class EngineSessionController: Sendable {
         }
         guard isCurrent(run) else { return .stopped }
         // The state and the engine must be of one history; if not, the engine changed history
-        // while connecting: connect again.
+        // while connecting: connect again. The snapshot follows the engine, while the status
+        // read is pinned to the handle's history, and fails with `historyChanged` once the
+        // engine left it.
         guard status.history == snapshot.history else { return .historyChanged }
         let history = snapshot.history
         onLive()
@@ -362,7 +332,7 @@ public final class EngineSessionController: Sendable {
         while true {
             guard isCurrent(run) else { return .stopped }
             let ticket = nextTicket()
-            let followed = await offMain { () throws(SiloError) -> FollowResult in try session.follow(timeoutMs: timeout) }
+            let followed = await offMain { () throws(SiloError) -> FollowResult in try client.follow(timeoutMs: timeout) }
             guard isCurrent(run) else { return .stopped }
             let result: FollowResult
             switch followed {
@@ -374,7 +344,7 @@ public final class EngineSessionController: Sendable {
             case .none:
                 continue
             case .events, .resync:
-                let read = await offMain { () throws(SiloError) -> SiloProjection in try session.snapshot() }
+                let read = await offMain { () throws(SiloError) -> SiloProjection in try client.snapshot() }
                 guard isCurrent(run) else { return .stopped }
                 let state: SiloProjection
                 switch read {

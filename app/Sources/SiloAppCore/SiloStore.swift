@@ -13,8 +13,10 @@ import SiloClient
 ///   back (`NeverAheadOfEngine`).
 /// - `epoch` goes up on every connection, every state read again and every disconnection. Any
 ///   other read keeps its answer only if the epoch, the history and the connection are still
-///   the ones it was asked in, and the engine answered it for that history
-///   (`AuxCacheMatchesHistory`).
+///   the ones it was asked in (`AuxCacheMatchesHistory`). The connection's one handle is pinned
+///   by the library to the history it opened on, the one shown: no action or read of it is
+///   carried out or answered in another (`NoCrossHistoryMutation`, `NoCrossHistoryReadCommit`).
+///   One that fails with `historyChanged` replaces the connection at once.
 /// - An action resolves when the engine says how it ended, when a later state shows it ended,
 ///   or once a new connection is live after its outcome became unknown (`NoStuckCompletedOp`,
 ///   `ActionsEventuallyResolve`).
@@ -389,19 +391,16 @@ public final class SiloStore {
         nextActionId += 1
         pendingActions.append(PendingAction(id: id, summary: action.summary, phase: .sending))
         let history = p.history
-        let client = c.session
+        let client = c.client
         let controller = session
         let limiter = actionLimiter
-        let poison = c.poison
         let answer = await tracked {
             await limiter.run { () throws(SiloError) -> CallAnswer in
-                // Actions run one at a time. One that failed in a way that may have moved the
-                // session to another history set the flag before this one could start.
-                guard !poison.isSet else {
-                    return CallAnswer(result: .failure(.failed(.handleClosed, message: "connection_poisoned")), ticket: 0)
-                }
+                // Actions run one at a time on the connection's handle. Once the engine has
+                // another history than the one the handle opened on, the library carries out no
+                // call of it there: each fails with `historyChanged`, or `outcomeUnknown` when it
+                // was already sent.
                 let result = Result { () throws(SiloError) -> SiloAcceptedResult in try action.call(on: client) }
-                if case .failure(let e) = result, Self.outcomeIsUnknown(e) { poison.set() }
                 return CallAnswer(result: result, ticket: controller.currentTicket)
             }
         }
@@ -460,26 +459,39 @@ public final class SiloStore {
                 // engine's answer.
                 pendingActions[index].phase = .waitingOp(op, acceptTicket: ticket)
             }
+        case .failure(let error) where error.code == .historyChanged:
+            // The library refused the call before sending it: the engine has a new history, and
+            // nothing was changed. The connection is of the old one: it is replaced at once.
+            removePending(id)
+            toasts.push(.warning, UserText.otherHistory)
+            replaceConnection(connection, reason: .historyMismatch)
         case .failure(let error) where Self.outcomeIsUnknown(error):
             // Only the state of a connection opened after this answer can say what happened: one
             // already open, even a replacement, may have read its state before the call landed.
             let lostAfter = max(connection, session.highestConnectionId)
             pendingActions[index].phase = .unknownOutcome(connection: lostAfter)
             toasts.push(.warning, UserText.outcomeUnknown(error))
-            if let active = session.activeConnectionId, active <= lostAfter,
-               session.restartConnection(ifCurrent: active), active == self.connection?.id {
-                // The connection shown is being replaced: nothing more is taken from it.
-                epoch += 1
-                self.connection = nil
-                setConnection(.resyncing(reason: .outcomeUnknown))
-                resetLoading()
+            if let active = session.activeConnectionId, active <= lostAfter {
+                replaceConnection(active, reason: .outcomeUnknown)
             }
             resolvePending(whole: false, ticket: 0)
         case .failure(let error):
-            // Refused: the engine changed nothing.
+            // Refused: the engine changed nothing. A call that waited behind a close fails with
+            // `handleClosed` before it is sent, so it is refused too, and the connection that
+            // replaced the closed one stays.
             removePending(id)
             toasts.push(.error, error.userMessage)
         }
+    }
+
+    /// Has the session replace connection `id` at once, if it is still the open one. When it is
+    /// the one shown, nothing more is taken from it.
+    private func replaceConnection(_ id: UInt64, reason: ResyncReason) {
+        guard session.restartConnection(ifCurrent: id, reason: reason), id == connection?.id else { return }
+        epoch += 1
+        connection = nil
+        setConnection(.resyncing(reason: reason))
+        resetLoading()
     }
 
     private func resolveFinished(_ id: UInt64, outcome: OperationOutcome?) {
@@ -493,18 +505,24 @@ public final class SiloStore {
         pendingActions.removeAll { $0.id == id }
     }
 
-    /// The call may or may not have reached the engine.
+    /// The call may or may not have reached the engine. `handleClosed` and `historyChanged` are
+    /// not: the library returns them only for a call it never sent.
     nonisolated static func outcomeIsUnknown(_ error: SiloError) -> Bool {
         switch error {
         case .decodingFailed, .unsupportedVersion: true
         case .failed(let code, _):
             switch code {
-            case .outcomeUnknown, .engineUnreachable, .sessionEvicted, .handleClosed, .invalidHandle,
-                 .protocolViolation:
+            case .outcomeUnknown, .engineUnreachable, .sessionEvicted, .invalidHandle, .protocolViolation:
                 true
             default: false
             }
         }
+    }
+
+    /// A read failed because of its connection, not because of what it asked: what it read
+    /// stays as it was.
+    nonisolated static func connectionFailed(_ error: SiloError) -> Bool {
+        outcomeIsUnknown(error) || error.code == .handleClosed || error.code == .historyChanged
     }
 
     public func dismissToast(_ id: UInt64) {
@@ -515,19 +533,13 @@ public final class SiloStore {
     // Reads
     // -----------------------------------------------------------------------------------------
 
-    enum ReadAnswer<T: Sendable>: Sendable {
-        case value(T)
-        /// The engine answered for another history than the one shown.
-        case otherHistory
-    }
-
-    /// Runs one read on the connection's reader, at most four at a time. The engine then says
-    /// which history it answered for. `begin` runs if the read starts; `commit` only if its
-    /// answer is of the shown history, epoch and connection; `abandon` otherwise. Returns
-    /// whether it was kept.
+    /// Runs one read on the connection's handle, at most four at a time. The handle is pinned
+    /// to the history shown, so an answer it hands out is of that history, and once the engine
+    /// has another the read fails with `historyChanged`, which replaces the connection at once.
+    /// `begin` runs if the read starts; `commit` only if its answer is of the shown history,
+    /// epoch and connection; `abandon` otherwise. Returns whether it was kept.
     private func auxRead<T: Sendable>(
         _ body: @escaping @Sendable (any SiloClientProtocol) throws(SiloError) -> T,
-        historyOf: (@Sendable (T) -> String)? = nil,
         begin: () -> Void,
         commit: (Result<T, SiloError>) -> Void,
         abandon: () -> Void
@@ -535,23 +547,18 @@ public final class SiloStore {
         guard isLive, let c = connection, let history = projection?.history else { return false }
         let requestEpoch = epoch
         begin()
-        let reader = c.reader
-        let answer = await readLimiter.run { () throws(SiloError) -> ReadAnswer<T> in
-            let value = try body(reader)
-            let answered: String
-            if let historyOf {
-                answered = historyOf(value)
-            } else {
-                answered = try reader.engineStatus().history
-            }
-            return answered == history ? .value(value) : .otherHistory
-        }
+        let client = c.client
+        let answer = await readLimiter.run { () throws(SiloError) -> T in try body(client) }
         let fresh = epoch == requestEpoch && projection?.history == history && isLive && connection?.id == c.id
         switch answer {
-        case .success(.value(let v)) where fresh:
+        case .success(let v) where fresh:
             commit(.success(v))
             return true
-        case .failure(let e) where fresh && !Self.outcomeIsUnknown(e):
+        case .failure(let e) where e.code == .historyChanged:
+            abandon()
+            replaceConnection(c.id, reason: .historyMismatch)
+            return false
+        case .failure(let e) where fresh && !Self.connectionFailed(e):
             commit(.failure(e))
             return true
         default:
@@ -563,7 +570,7 @@ public final class SiloStore {
     @discardableResult
     public func loadEngineStatus() async -> Bool {
         await tracked {
-            await self.auxRead({ client throws(SiloError) in try client.engineStatus() }, historyOf: { $0.history },
+            await self.auxRead({ client throws(SiloError) in try client.engineStatus() },
                                begin: { self.engineStatus.begin() }, commit: { self.engineStatus.finish($0) },
                                abandon: { self.engineStatus.abandon() })
         }
@@ -776,7 +783,7 @@ public final class SiloStore {
             toasts.push(.warning, ExportFailure.notConnected.userMessage)
             return .failure(.notConnected)
         }
-        let reader = c.reader
+        let client = c.client
         let requestEpoch = epoch
         let answer = await readLimiter.run { () throws(SiloError) -> ExportAnswer in
             var path: String?
@@ -786,21 +793,18 @@ public final class SiloStore {
                 case .success(let p): path = p
                 }
             }
-            // The receipt's numbers are of the history shown; the engine must still have it.
-            guard try reader.engineStatus().history == history else { return .refused(.otherHistory) }
+            // The receipt's numbers are of the history shown, the one the handle is pinned to:
+            // once the engine has another, the export fails with `historyChanged`.
             let out: ExportOutput
             switch target {
             case .receipt(let receipt):
-                out = try reader.receiptsExport(
+                out = try client.receiptsExport(
                     receipt: receipt, format: format, includeRecord: includeRecord, includeDiffs: includeDiffs, destPath: path)
             case .between(let computer, let from, let to):
-                out = try reader.receiptsExportBetween(
+                out = try client.receiptsExportBetween(
                     computer: computer, from: from, to: to, format: format, includeRecord: includeRecord,
                     includeDiffs: includeDiffs, destPath: path)
             }
-            // A text handed back is of the history the engine had when it answered: if that
-            // changed meanwhile, the text may be of the new one.
-            if path == nil, try reader.engineStatus().history != history { return .refused(.otherHistory) }
             return .done(out)
         }
         let result: Result<ExportOutput, ExportFailure>
@@ -810,6 +814,9 @@ public final class SiloStore {
             result = .failure(.otherHistory)
         case .success(.done(let out)): result = .success(out)
         case .success(.refused(let f)): result = .failure(f)
+        case .failure(let e) where e.code == .historyChanged:
+            replaceConnection(c.id, reason: .historyMismatch)
+            result = .failure(.otherHistory)
         case .failure(let e): result = .failure(.engine(e))
         }
         switch result {

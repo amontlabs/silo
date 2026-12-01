@@ -1,6 +1,6 @@
 import Foundation
 
-/// A named failure of `silo_client.h`: 1 to 34 are the engine's own, 1001 to 1010 the client's.
+/// A named failure of `silo_client.h`: 1 to 34 are the engine's own, 1001 to 1011 the client's.
 /// 13 and 18 name nothing in protocol v2, so no number ever names two failures.
 public enum SiloErrorCode: Hashable, Sendable, CaseIterable {
     case engineUnreachable
@@ -46,6 +46,7 @@ public enum SiloErrorCode: Hashable, Sendable, CaseIterable {
     case protocolViolation
     case invalidBuffer
     case socketPathTooLong
+    case historyChanged
 
     /// A number this build does not name.
     case unknown(Int32)
@@ -99,6 +100,7 @@ public enum SiloErrorCode: Hashable, Sendable, CaseIterable {
         (.protocolViolation, 1008, "protocol_violation"),
         (.invalidBuffer, 1009, "invalid_buffer"),
         (.socketPathTooLong, 1010, "socket_path_too_long"),
+        (.historyChanged, 1011, "history_changed"),
     ]
 
     private static let byRaw: [Int32: SiloErrorCode] = Dictionary(
@@ -178,6 +180,7 @@ public enum SiloErrorCode: Hashable, Sendable, CaseIterable {
         case .protocolViolation: "Silo's engine sent an answer this app cannot read. Install the same release of both."
         case .invalidBuffer: "The app gave back memory Silo did not hand out. This is a bug in the app."
         case .socketPathTooLong: "The path to Silo's data folder is too long. Choose a shorter folder."
+        case .historyChanged: "Silo's engine started a new history. Reconnecting to read the new state."
         case .unknown(let raw): "Silo failed with code \(raw)."
         }
     }

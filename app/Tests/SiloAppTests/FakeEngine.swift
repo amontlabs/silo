@@ -50,9 +50,10 @@ struct FakeState: Hashable, Sendable {
 
 /// An engine in memory, for the store's tests, with a client library in front of it as
 /// `libsilo_client` is: each client's follower holds its own view of the state, which `follow`
-/// moves on and `snapshot` hands out; a client's session stays on the history it was opened in,
-/// so a mutating call after a rebuild fails with `outcome_unknown`, while a read quietly moves
-/// to the new history (`client.zig`). Every fault of the protocol model is a method: `crash`,
+/// moves on into a new history and `snapshot` hands out. Every other call and read of a client
+/// is pinned to the history it was opened in (`client.zig`): once the engine has another, the
+/// client latches, and each fails with `history_changed`, or `outcome_unknown` for one already
+/// sent, until the client is closed. Every fault of the protocol model is a method: `crash`,
 /// `restart`, `rebuild`, ring eviction, `evictSessions`, calls whose outcome is unknown, calls
 /// that answer only after the store showed their end, held follows, actions and reads, followers
 /// that lag, and changes made by another client.
@@ -78,6 +79,12 @@ final class FakeEngine: @unchecked Sendable {
     private(set) var up = true
     /// Every whole state of every history, by "history:seq": what the app may show.
     private(set) var states: [String: FakeState] = [:]
+    /// Each mutating call carried out for a client: the history the client was opened in, and
+    /// the one it was carried out in (`NoCrossHistoryMutation`: always the same).
+    private(set) var carriedOut: [(opened: String, engine: String)] = []
+
+    /// The calls carried out in another history than the one their client was opened in.
+    var crossHistoryCalls: Int { locked { carriedOut.filter { $0.opened != $0.engine }.count } }
     private var ring: [EventRecord] = []
     var ringCapacity = 4_096
     /// The JSON of each event of this history, by seq, for the record.
@@ -95,8 +102,9 @@ final class FakeEngine: @unchecked Sendable {
     /// The next mutating call that starts an operation finishes it at once, and answers only
     /// once `follow` delivered the end to the caller.
     var armFollowBeatsAccepted = false
-    /// Reads of `checkpoints_list`, `record_head` and `engine_status` on a reader answer what
-    /// they read, but only once `releaseReads()` is called.
+    /// Reads of `checkpoints_list`, `record_head`, `engine_status` and exports answer what they
+    /// read, but only once `releaseReads()` is called. A client's first `engine_status`, the
+    /// session's own check when it connects, is never held.
     var holdReads = false
     private var readsReleased = 0
     /// `follow` hands out nothing while set: the follower lags while calls go ahead.
@@ -106,6 +114,8 @@ final class FakeEngine: @unchecked Sendable {
     private var actionsReleased = 0
     /// How many mutating calls are waiting.
     private(set) var actionsWaiting = 0
+    /// How many mutating calls of clients reached the engine, carried out or not.
+    private(set) var clientCalls = 0
     /// The most whole inputs one `follow` hands out: a follower may take several to catch up.
     var inputsPerFollow = Int.max
     /// The last event of this history the store showed, as `Harness` tells it.
@@ -114,6 +124,9 @@ final class FakeEngine: @unchecked Sendable {
     var failEngineRecord = false
     /// Operations end as soon as they start.
     var autoFinish = false
+    /// A planted fault: the library before pinning, which registered a client again in a
+    /// rebuilt engine's new history and carried on there.
+    var unpinned = false
     /// The outcome operations end with when `autoFinish` is on.
     var autoOutcome: OperationOutcome = .done
 
@@ -196,7 +209,7 @@ final class FakeEngine: @unchecked Sendable {
     /// The engine comes back with a new history: same computers with the same numbers, events
     /// numbered again. Running operations are lost, as a rebuilt engine forgets them. Open
     /// clients stay open, as the library's do: their followers say `resync` when they next
-    /// follow, their sessions refuse mutating calls, and their reads move to the new history.
+    /// follow, and their calls and reads fail with `history_changed`.
     func rebuild() {
         locked {
             up = true
@@ -230,6 +243,19 @@ final class FakeEngine: @unchecked Sendable {
         }
     }
 
+    /// Blocks until `n` mutating calls of clients reached the engine and the last of them
+    /// returned or waits, for at most `seconds`. A test on the main actor that calls it holds the
+    /// store still meanwhile. False when they did not come.
+    func waitForClientCalls(_ n: Int, seconds: Double = 5) -> Bool {
+        locked {
+            let deadline = Date().addingTimeInterval(seconds)
+            while clientCalls < n {
+                if !cond.wait(until: deadline) { return clientCalls >= n }
+            }
+            return true
+        }
+    }
+
     func releaseReads() {
         locked {
             readsReleased += 1
@@ -259,11 +285,10 @@ final class FakeEngine: @unchecked Sendable {
         cond.lock()
         defer { cond.unlock() }
         guard up else { throw .failed(.engineUnreachable, message: "engine_unreachable") }
-        let client = FakeClient(engine: self, session: id())
+        let client = FakeClient(engine: self, session: id(), history: state.history)
         clients.append(client)
         input([(.sessionRegistered, ["session": client.session])])
         // Opening fills the follower with the whole state.
-        client.sessionHistory = state.history
         client.cursorHistory = state.history
         client.cursorSeq = state.seq
         return client
@@ -288,12 +313,38 @@ final class FakeEngine: @unchecked Sendable {
         guard up else { throw .failed(.engineUnreachable, message: "engine_unreachable") }
     }
 
+    /// A call or read of `client`, other than `follow` and `snapshot`, is carried out only in
+    /// the history the client was opened in. Once the engine has another, the client latches:
+    /// this and every later one fails with `history_changed`. Called with `cond` held.
+    private func checkPinned(_ client: FakeClient) throws(SiloError) {
+        try check(client)
+        if unpinned {
+            client.sessionHistory = state.history
+            return
+        }
+        if client.historyChanged || client.sessionHistory != state.history {
+            client.historyChanged = true
+            throw .failed(.historyChanged, message: "history_changed")
+        }
+    }
+
+    /// A call already sent finds, once it waited, that the engine was rebuilt under it: its
+    /// answer is lost with the old engine, and the client latches. Called with `cond` held.
+    private func lostToRebuild(_ client: FakeClient) -> Bool {
+        guard client.sessionHistory != state.history else { return false }
+        if unpinned {
+            client.sessionHistory = state.history
+        } else {
+            client.historyChanged = true
+        }
+        return true
+    }
+
     /// The follower's view: never ahead of what `follow` reached.
     func snapshot(_ client: FakeClient) throws(SiloError) -> SiloProjection {
         cond.lock()
         defer { cond.unlock() }
         try check(client)
-        client.tookSnapshot = true
         guard let view = states["\(client.cursorHistory):\(client.cursorSeq)"] else {
             throw .failed(.protocolViolation, message: "no view")
         }
@@ -358,15 +409,10 @@ final class FakeEngine: @unchecked Sendable {
         cond.lock()
         defer { cond.unlock() }
         if let client {
-            try check(client)
-            // The session stays on its history: a call made for another history is never
-            // carried out on this one.
-            // The library then registers the handle again, on the new history (`client.zig`):
-            // the next call on it is carried out there.
-            if client.sessionHistory != state.history {
-                client.sessionHistory = state.history
-                throw .failed(.outcomeUnknown, message: "outcome_unknown")
-            }
+            clientCalls += 1
+            cond.broadcast()
+            // Never carried out in a history the client was not opened in.
+            try checkPinned(client)
         } else if !up {
             throw .failed(.engineUnreachable, message: "")
         }
@@ -381,6 +427,7 @@ final class FakeEngine: @unchecked Sendable {
             throw refuse(client, error.code ?? .invalidInput)
         }
         callNumber += 1
+        if let client { carriedOut.append((client.openedHistory, state.history)) }
         if let op = accepted.op, autoFinish || race {
             finishLocked(op, outcome: autoOutcome)
         }
@@ -390,14 +437,17 @@ final class FakeEngine: @unchecked Sendable {
             let history = state.history
             let deadline = Date().addingTimeInterval(5)
             while shownSeq < end, state.history == history, !client.closed, cond.wait(until: deadline) {}
+            if lostToRebuild(client) { throw .failed(.outcomeUnknown, message: "outcome_unknown") }
         }
-        if client != nil && holdActions {
+        if let client, holdActions {
             let ticket = actionsReleased
             actionsWaiting += 1
             cond.broadcast()
             let deadline = Date().addingTimeInterval(5)
             while holdActions, actionsReleased == ticket, cond.wait(until: deadline) {}
             actionsWaiting -= 1
+            // The engine was rebuilt while the call waited for its answer.
+            if lostToRebuild(client) { throw .failed(.outcomeUnknown, message: "outcome_unknown") }
             // Armed while the call waited.
             if armOutcomeUnknown {
                 armOutcomeUnknown = false
@@ -749,8 +799,11 @@ final class FakeEngine: @unchecked Sendable {
 
     /// Waits while reads are held. Called with `cond` held. A read whose client is closed while
     /// it waits fails with `handleClosed` and answers nothing, as a call of the library that
-    /// `close()` wakes does.
-    private func slowRead(_ client: FakeClient) throws(SiloError) {
+    /// `close()` wakes does. One whose engine was rebuilt while it waited lost its answer with
+    /// the old engine: the library sends it again, finds the new history and latches, so it
+    /// fails with `history_changed`, or with `outcome_unknown` when the engine may have written
+    /// a file for it.
+    private func slowRead(_ client: FakeClient, writesFile: Bool) throws(SiloError) {
         let ticket = readsReleased
         let deadline = Date().addingTimeInterval(5)
         readsWaiting += 1
@@ -760,22 +813,37 @@ final class FakeEngine: @unchecked Sendable {
         }
         readsWaiting -= 1
         if client.closed { throw .failed(.handleClosed, message: "handle_closed") }
+        if lostToRebuild(client) {
+            throw writesFile
+                ? .failed(.outcomeUnknown, message: "outcome_unknown")
+                : .failed(.historyChanged, message: "history_changed")
+        }
     }
 
     /// How many reads are held.
     private(set) var readsWaiting = 0
 
-    func read<T>(_ client: FakeClient, slow: Bool = false, _ body: (FakeEngine) throws(SiloError) -> T) throws(SiloError) -> T {
+    func read<T>(
+        _ client: FakeClient, slow: Bool = false, writesFile: Bool = false, _ body: (FakeEngine) throws(SiloError) -> T
+    ) throws(SiloError) -> T {
         cond.lock()
         defer { cond.unlock() }
-        try check(client)
-        // A read finds the engine's new history and goes on in it, as `client.zig` does.
-        client.sessionHistory = state.history
+        // Never answered from a history the client was not opened in.
+        try checkPinned(client)
         let answer = try body(self)
         // A slow read answers late with what it read when it was asked.
-        // Only a reader's reads are held: the session's own check when it connects is not.
-        if slow && !client.tookSnapshot { try slowRead(client) }
+        if slow { try slowRead(client, writesFile: writesFile) }
         return answer
+    }
+
+    /// The client's `engine_status`: held as a slow read, except the client's first, which is
+    /// the session's own check when it connects.
+    func status(_ client: FakeClient) throws(SiloError) -> EngineStatus {
+        let first = locked {
+            defer { client.checkedStatus = true }
+            return !client.checkedStatus
+        }
+        return try read(client, slow: !first) { $0.engineStatusRow() }
     }
 
     func engineStatusRow() -> EngineStatus {
@@ -831,24 +899,32 @@ final class FakeClient: SiloClientProtocol, @unchecked Sendable {
     // Guarded by `engine.cond`.
     var closed = false
     var evicted = false
-    /// The history the session is on: mutating calls are carried out only in it.
-    var sessionHistory = ""
-    /// Whether this client handed out a state: the store's session does, its reader never.
-    var tookSnapshot = false
+    /// The history the client was opened in: its calls and reads are carried out only in it.
+    let openedHistory: String
+    /// The history its calls are carried out in: `openedHistory`, unless the engine is
+    /// `unpinned`.
+    var sessionHistory: String
+    /// The engine was found in another history: every call and read fails with
+    /// `history_changed` until the client is closed.
+    var historyChanged = false
+    /// Whether the client answered its first `engine_status`.
+    var checkedStatus = false
     /// Where the follower's view is.
     var cursorHistory = ""
     var cursorSeq: UInt64 = 0
 
-    init(engine: FakeEngine, session: UInt64) {
+    init(engine: FakeEngine, session: UInt64, history: String) {
         self.engine = engine
         self.session = session
+        openedHistory = history
+        sessionHistory = history
     }
 
     private func notHere<T>() throws(SiloError) -> T {
         throw .failed(.notSupportedInMvp, message: "not_supported_in_mvp")
     }
 
-    func engineStatus() throws(SiloError) -> EngineStatus { try engine.read(self, slow: true) { $0.engineStatusRow() } }
+    func engineStatus() throws(SiloError) -> EngineStatus { try engine.status(self) }
     func snapshot() throws(SiloError) -> SiloProjection { try engine.snapshot(self) }
     func follow(timeoutMs: Int32) throws(SiloError) -> FollowResult { try engine.follow(self, timeoutMs: timeoutMs) }
 
@@ -973,13 +1049,15 @@ final class FakeClient: SiloClientProtocol, @unchecked Sendable {
     func receiptsExport(
         receipt: UInt64, format: ExportFormat, includeRecord: Bool, includeDiffs: Bool, destPath: String?
     ) throws(SiloError) -> ExportOutput {
-        try engine.read(self, slow: true) { _ in destPath.map { ExportOutput.written(path: $0) } ?? .inlineText("# Receipt \(receipt)\n") }
+        try engine.read(self, slow: true, writesFile: destPath != nil) { _ in
+            destPath.map { ExportOutput.written(path: $0) } ?? .inlineText("# Receipt \(receipt)\n")
+        }
     }
     func receiptsExportBetween(
         computer: UInt64, from: UInt64, to: UInt64, format: ExportFormat, includeRecord: Bool, includeDiffs: Bool,
         destPath: String?
     ) throws(SiloError) -> ExportOutput {
-        try engine.read(self, slow: true) { _ in
+        try engine.read(self, slow: true, writesFile: destPath != nil) { _ in
             destPath.map { ExportOutput.written(path: $0) } ?? .inlineText("# Receipt #\(from) to #\(to) of computer \(computer)\n")
         }
     }
