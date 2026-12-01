@@ -760,8 +760,8 @@ public final class SiloStore {
         body(&recordsByComputer[computer, default: .idle])
     }
 
-    /// The version of the record of `computer` (see `recordVersionByComputer`): 0 while it holds
-    /// no line.
+    /// The version of the record of `computer` (see `recordVersionByComputer`): 0 before a read
+    /// has landed, or after the record is dropped or wiped.
     public func recordVersion(of computer: UInt64) -> UInt64 {
         recordVersionByComputer[computer] ?? 0
     }
@@ -786,9 +786,9 @@ public final class SiloStore {
                 let lines = try client.recordQuery(query)
                 var log = held ?? RecordLog()
                 log.merge(lines)
-                // Compared off the main actor; a merge that adds nothing keeps the same buffer,
-                // which compares at once.
-                return RecordRead(log: log, items: HistoryBuilder.recordItems(log.lines), changed: log != held)
+                // Compared byte-for-byte off the main actor; a merge that adds nothing keeps the
+                // same storage buffer, which compares in O(1).
+                return RecordRead(log: log, items: HistoryBuilder.recordItems(log.lines), changed: !log.sameBytes(as: held))
             },
             begin: {
                 recordReadsAsked[key] = number

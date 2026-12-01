@@ -581,7 +581,6 @@ private struct VerifyRecordRow: View {
                 .font(.silo(.small))
                 .monospacedDigit()
                 .foregroundStyle(textColor)
-                .lineLimit(2)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.leading, 28)

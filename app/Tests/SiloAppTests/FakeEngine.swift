@@ -93,6 +93,8 @@ final class FakeEngine: @unchecked Sendable {
     private var nextId: UInt64 = 1
     private(set) var running: [UInt64: Running] = [:]
     private(set) var checkpoints: [UInt64: [Checkpoint]] = [:]
+    /// Extra record lines injected by tests, keyed by computer id.
+    var extraRecordLines: [UInt64: [RecordLine]] = [:]
     private var callNumber: UInt64 = 0
     private var clock: Int64 = 1_764_000_000_000_000_000
 
@@ -907,7 +909,7 @@ final class FakeEngine: @unchecked Sendable {
             return Wire.recordLine(
                 seq: seq, history: state.history, eventSeq: seq, computer: c,
                 timeNs: 1_764_000_000_000_000_000 + Int64(seq) * 1_000_000, kind: kind.rawValue, fields: fields)
-        }
+        } + (c.flatMap { extraRecordLines[$0] } ?? [])
     }
 }
 

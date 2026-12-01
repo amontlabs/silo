@@ -151,6 +151,23 @@ public struct RecordLog: Equatable, Sendable {
         merge(lines)
     }
 
+    /// Whether this log and `other` hold the same lines byte for byte, including the truncation
+    /// flag. Swift's `String ==` treats canonically equivalent Unicode sequences as equal; this
+    /// compares raw UTF-8 bytes so a re-read that changes only encoding counts as a change.
+    public func sameBytes(as other: RecordLog?) -> Bool {
+        guard let other, isTruncated == other.isTruncated, lines.count == other.lines.count else {
+            return false
+        }
+        let sameStorage = lines.withUnsafeBufferPointer { a in
+            other.lines.withUnsafeBufferPointer { b in a.baseAddress == b.baseAddress }
+        }
+        if sameStorage { return true }
+        for (a, b) in zip(lines, other.lines) {
+            if a != b || !a.raw.utf8.elementsEqual(b.raw.utf8) { return false }
+        }
+        return true
+    }
+
     /// Adds `new`; a line already held is replaced by the newer read of it.
     public mutating func merge(_ new: [RecordLine]) {
         guard !new.isEmpty else { return }
