@@ -519,7 +519,7 @@ private struct DiffFileDetail: View {
                 if matching.isEmpty {
                     if let span, WorkspaceRecordState.blocks(span) {
                         WorkspaceRecordState(store: store, computerId: computerId, span: span)
-                    } else if let span, span.gapCount == 0, !span.isCut {
+                    } else if let span, span.gapCount == 0, !span.isCut, span.receiptLeftOut == nil {
                         WorkspaceNotice(symbol: "doc", text: "The record holds no line about this path for this span.")
                     }
                 } else {

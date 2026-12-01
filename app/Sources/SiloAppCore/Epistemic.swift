@@ -110,6 +110,32 @@ public struct ReceiptPresentation: Hashable, Sendable {
     }
 }
 
+/// A receipt's items as the strip counts them: the facts and gaps the engine sent, and how many
+/// facts it left out of its answer, which an export holds.
+public struct WorkspaceReceiptFacts: Sendable {
+    public let presentation: ReceiptPresentation
+    /// Facts and gaps.
+    public let items: [PresentedFact]
+    /// How many facts the engine left out, when it left any out.
+    public let leftOut: Int?
+
+    public init(_ presentation: ReceiptPresentation) {
+        self.presentation = presentation
+        items = presentation.verifiedFacts
+        leftOut = presentation.omittedFacts > 0 ? presentation.omittedFacts : nil
+    }
+
+    public var gapCount: Int { items.filter { $0.kind == .gap }.count }
+
+    public var countText: String {
+        let facts = items.count - gapCount
+        var text = facts == 1 ? "1 fact" : "\(facts) facts"
+        if leftOut != nil { text = "\(facts)+ facts" }
+        if gapCount > 0 { text += gapCount == 1 ? " · 1 gap" : " · \(gapCount) gaps" }
+        return text
+    }
+}
+
 /// A line of a record, named apart from the same number in another computer's record: a receipt
 /// that starts on a computer this one was forked from shows lines of both.
 public struct RecordLineID: Hashable, Sendable {

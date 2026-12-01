@@ -108,7 +108,7 @@ private struct ReachedSection: View {
                 WorkspaceRecordState(store: store, computerId: computerId, span: span)
                     .padding(.horizontal, WorkspaceMetrics.gutter)
             } else if reached.isEmpty {
-                if span.gapCount == 0 && !span.isCut {
+                if span.gapCount == 0 && !span.isCut && span.receiptLeftOut == nil {
                     WorkspaceNotice(
                         symbol: "network",
                         text: scope.isLive ? "The record holds no host reached yet." : "The record holds no host reached in this receipt.")

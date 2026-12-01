@@ -1402,6 +1402,9 @@ pub const Engine = struct {
     /// where a character ends, and how many facts come after them. A gap is a fact of the record,
     /// so nothing but the count says that facts were left out.
     fn putReceipt(self: *Engine, arena: std.mem.Allocator, r: *const receipts.Receipt, computer: api.ComputerId) error{OutOfMemory}!Answered {
+        // Checked before any fact is copied: a refused receipt leaves no text of it in the
+        // answer, nor in `arena`.
+        if (self.linesLeak(r.lines)) return self.refuse(.not_allowed);
         self.reply.* = .{ .read = .{ .receipts_get = .{ .summary = summaryOfReceipt(r, computer), .facts = .{} } } };
         const out = &self.reply.read.receipts_get;
         for (r.lines) |*l| {
@@ -1419,7 +1422,6 @@ pub const Engine = struct {
                 },
             });
         }
-        if (self.linesLeak(r.lines)) return self.refuse(.not_allowed);
         return .reply;
     }
 
@@ -2320,4 +2322,34 @@ test "a fact cut to fit a receipt read ends where a character ends" {
             return error.TestUnexpectedResult;
         }
     };
+}
+
+test "a receipt read that would hand out a secret's value is refused before any fact is copied" {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    try readyForReads(e, gpa, &ops);
+    defer {
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    try e.rt.vault.put(@fromBackingInt(77), "ghp_SECRET");
+    defer e.rt.vault.remove(@fromBackingInt(77));
+    const text =
+        \\{"v":1,"seq":1,"prev":"00","time":"2026-11-28T10:00:00.000000000Z","computer":"c1","source":{"outside":"boundary"},"is":"fact","kind":"host_reached","host":"ghp_SECRET.example"}
+        \\{"v":1,"seq":2,"prev":"00","time":"2026-11-28T10:01:00.000000000Z","computer":"c1","source":{"engine_event":1},"is":"fact","kind":"computer_checkpoint","checkpoint":1}
+        \\
+    ;
+    const lines = try receipts.parseLines(arena.allocator(), text);
+    const r = try receipts.receiptEndingAt("c1", lines, try receipts.marks(arena.allocator(), lines), 1);
+    try expectReply(try e.putReceipt(arena.allocator(), &r, @fromBackingInt(1)));
+    try std.testing.expectEqual(api.ErrorCode.not_allowed, e.reply.read.refused);
+    // The answer's memory holds no fact of the receipt refused, not even where the refusal does
+    // not reach.
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.asBytes(e.reply), "ghp_SECRET") == null);
 }

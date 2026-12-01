@@ -38,14 +38,17 @@ pub const Line = struct {
 pub const ParseError = error{ Damaged, OutOfMemory };
 
 /// Reads stored lines, one per line of `text`. Everything points into `text` or `arena`. A line
-/// is damage unless it is an object with a number, a time `json.rfc3339` writes, a statement
-/// that is a fact or a report, and a kind; and a checkpoint's fact names its checkpoint.
+/// is damage unless it is an object with no field twice at any depth, with a number, a time
+/// `json.rfc3339` writes, a statement that is a fact or a report, and a kind; and a checkpoint's
+/// fact names its checkpoint.
 pub fn parseLines(arena: std.mem.Allocator, text: []const u8) ParseError![]Line {
     var out: std.ArrayList(Line) = .empty;
     var it = std.mem.splitScalar(u8, text, '\n');
     while (it.next()) |raw| {
         if (raw.len == 0) continue;
-        const v = std.json.parseFromSliceLeaky(Value, arena, raw, .{}) catch |err| switch (err) {
+        // A field twice is damage: the text of one would hide behind the other, where the check
+        // for a secret's value never reads it.
+        const v = std.json.parseFromSliceLeaky(Value, arena, raw, .{ .duplicate_field_behavior = .@"error" }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.Damaged,
         };
@@ -455,8 +458,10 @@ fn writeMdSection(w: *std.Io.Writer, arena: std.mem.Allocator, r: *const Receipt
 pub fn writeMarkdown(w: *std.Io.Writer, arena: std.mem.Allocator, r: *const Receipt, include_record: bool, include_diffs: bool) (std.Io.Writer.Error || error{OutOfMemory})!void {
     try w.print("# Receipt {d}\n\n", .{r.id});
     try w.print("- Format: v{d}\n", .{format_version});
+    // A computer's name is chosen by whoever named it: code, so no `[`, `#`, `*` or `<` of it is
+    // read as a link, an image, a heading, emphasis or HTML.
     try w.writeAll("- Computer: ");
-    try writeProse(w, r.computer);
+    try writeCode(w, r.computer, .inline_text);
     try w.writeAll("\n");
     if (r.from_checkpoint) |f| {
         try w.print("- From checkpoint {d}, ", .{f});
@@ -624,31 +629,36 @@ fn fromEngine(l: *const Line) bool {
 }
 
 /// Whether the text a line took from outside holds text `holds` finds. A line of an event of
-/// the engine is read in the fields of `outside_text_fields`, at any depth: its other strings
-/// are the engine's own words, so a short value such as `open` never refuses a clean receipt.
-/// Any other line, a report or a fact seen from outside, is read in every field but the
-/// envelope, whatever its name: a program inside a computer chooses its fields. The envelope is
-/// never read.
+/// the engine is read in the fields of `outside_text_fields`, at any depth, names and values of
+/// what they hold alike: its other strings are the engine's own words, so a short value such as
+/// `open` never refuses a clean receipt. Any other line, a report or a fact seen from outside, is
+/// read in every field but the envelope, the name of each field as well as its value, whatever
+/// it is: a program inside a computer chooses its fields. Its kind is read too, for a program
+/// chose it. The rest of the envelope is never read: the recorder writes it.
+///
+/// A line with a field twice is never here: `parseLines` refuses it, so no text hides behind
+/// another of the same name.
 pub fn anyString(lines: []const Line, ctx: anytype, comptime holds: fn (@TypeOf(ctx), []const u8) bool) bool {
     for (lines) |*l| {
         const every_field = !fromEngine(l);
-        var it = l.object.iterator();
-        while (it.next()) |e| {
-            if (isEnvelope(e.key_ptr.*)) continue;
-            const outside = every_field or isOutsideText(e.key_ptr.*);
-            if (valueHolds(e.value_ptr.*, outside, every_field, ctx, holds, 1)) return true;
-        }
+        if (every_field and holds(ctx, l.kind)) return true;
+        if (objectHolds(l.object, false, every_field, ctx, holds, 1)) return true;
     }
     return false;
 }
 
-fn objectHolds(o: std.json.ObjectMap, every_field: bool, ctx: anytype, comptime holds: fn (@TypeOf(ctx), []const u8) bool, depth: usize) bool {
+/// Whether `o` holds text `holds` finds. `outside` says it is held by a field of outside text,
+/// so all of it is. At the top of a line, `depth` 1, the envelope is skipped.
+fn objectHolds(o: std.json.ObjectMap, outside: bool, every_field: bool, ctx: anytype, comptime holds: fn (@TypeOf(ctx), []const u8) bool, depth: usize) bool {
     // Lines the engine wrote are shallow; a deeper one is refused rather than read further.
     if (depth > 32) return true;
     var it = o.iterator();
     while (it.next()) |e| {
-        const outside = every_field or isOutsideText(e.key_ptr.*);
-        if (valueHolds(e.value_ptr.*, outside, every_field, ctx, holds, depth + 1)) return true;
+        const key = e.key_ptr.*;
+        if (depth == 1 and isEnvelope(key)) continue;
+        const read = outside or every_field;
+        if (read and holds(ctx, key)) return true;
+        if (valueHolds(e.value_ptr.*, read or isOutsideText(key), every_field, ctx, holds, depth + 1)) return true;
     }
     return false;
 }
@@ -660,7 +670,7 @@ fn valueHolds(v: Value, outside: bool, every_field: bool, ctx: anytype, comptime
         .array => |a| for (a.items) |item| {
             if (valueHolds(item, outside, every_field, ctx, holds, depth + 1)) break true;
         } else false,
-        .object => |o| objectHolds(o, every_field, ctx, holds, depth + 1),
+        .object => |o| objectHolds(o, outside, every_field, ctx, holds, depth + 1),
         .null, .bool, .integer, .float => false,
     };
 }
@@ -737,14 +747,25 @@ test "a secret in any field of a report or a fact seen from outside is found, an
         "{\"v\":1,\"seq\":1,\"prev\":\"00\",\"time\":\"2026-11-28T10:00:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"outside\":\"boundary\"},\"is\":\"fact\",\"kind\":\"host_reached\",\"host\":\"pypi.org\",\"via\":\"ghp_SECRET\"}\n",
         // A line of an event of the engine, with the secret in a field that holds outside text.
         "{\"v\":1,\"seq\":1,\"prev\":\"00\",\"time\":\"2026-11-28T10:00:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"engine_event\":3},\"is\":\"fact\",\"kind\":\"computer_added\",\"name\":\"ghp_SECRET\"}\n",
+        // The name of a field a program chose, at the top and deeper.
+        "{\"v\":1,\"seq\":1,\"prev\":\"00\",\"time\":\"2026-11-28T10:00:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"outside\":\"probe\"},\"is\":\"report\",\"kind\":\"progress\",\"ghp_SECRET\":1}\n",
+        "{\"v\":1,\"seq\":1,\"prev\":\"00\",\"time\":\"2026-11-28T10:00:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"outside\":\"probe\"},\"is\":\"report\",\"kind\":\"progress\",\"steps\":[{\"ghp_SECRET\":true}]}\n",
+        // The kind of a report, which the program chose.
+        "{\"v\":1,\"seq\":1,\"prev\":\"00\",\"time\":\"2026-11-28T10:00:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"outside\":\"probe\"},\"is\":\"report\",\"kind\":\"ghp_SECRET\",\"text\":\"done\"}\n",
+        // A field inside one that holds outside text, in a line of an event of the engine: the
+        // value and its name.
+        "{\"v\":1,\"seq\":1,\"prev\":\"00\",\"time\":\"2026-11-28T10:00:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"engine_event\":3},\"is\":\"fact\",\"kind\":\"computer_added\",\"name\":{\"first\":\"ghp_SECRET\"}}\n",
+        "{\"v\":1,\"seq\":1,\"prev\":\"00\",\"time\":\"2026-11-28T10:00:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"engine_event\":3},\"is\":\"fact\",\"kind\":\"computer_added\",\"name\":{\"ghp_SECRET\":1}}\n",
     };
+    var missed: usize = 0;
     for (leaking) |text| {
         const lines = try parseLines(arena, text);
         if (!anyString(lines, @as([]const u8, "ghp_SECRET"), Probe.equals)) {
             std.debug.print("not found in: {s}", .{text});
-            return error.TestUnexpectedResult;
+            missed += 1;
         }
     }
+    try std.testing.expectEqual(@as(usize, 0), missed);
     // The engine's own words, and the envelope of every line, are never read: a value equal to
     // one of them is not found in a clean record.
     const clean =
@@ -753,7 +774,7 @@ test "a secret in any field of a report or a fact seen from outside is found, an
         \\
     ;
     const lines = try parseLines(arena, clean);
-    for ([_][]const u8{ "open", "stopped", "fact", "report", "probe", "c1", "progress", "network_mode" }) |word| {
+    for ([_][]const u8{ "open", "stopped", "fact", "report", "probe", "c1", "network_mode", "mode", "state" }) |word| {
         if (anyString(lines, word, Probe.equals)) {
             std.debug.print("found in a clean record: {s}\n", .{word});
             return error.TestUnexpectedResult;
@@ -797,6 +818,11 @@ test "a line that is not a line of the record is damage" {
         "{\"v\":1,\"seq\":1,\"time\":7,\"is\":\"fact\",\"kind\":\"gap\"}\n",
         "{\"v\":1,\"seq\":1,\"time\":\"2026-11-28T10:00:00.000000000Z\",\"kind\":\"gap\"}\n",
         "{\"v\":1,\"seq\":1,\"time\":\"2026-11-28T10:00:00.000000000Z\",\"is\":\"fact\"}\n",
+        // A field twice, at the top or deeper: the text of one would hide behind the other,
+        // which the check for a secret would never read.
+        "{\"v\":1,\"seq\":1,\"time\":\"2026-11-28T10:00:00.000000000Z\",\"is\":\"report\",\"kind\":\"progress\",\"text\":\"ghp_SECRET\",\"text\":\"clean\"}\n",
+        "{\"v\":1,\"seq\":1,\"time\":\"2026-11-28T10:00:00.000000000Z\",\"is\":\"report\",\"kind\":\"progress\",\"steps\":[{\"note\":\"ghp_SECRET\",\"note\":\"clean\"}]}\n",
+        "{\"v\":1,\"seq\":1,\"time\":\"2026-11-28T10:00:00.000000000Z\",\"is\":\"report\",\"kind\":\"ghp_SECRET\",\"kind\":\"progress\"}\n",
         // A whole line, then one cut short.
         "{\"v\":1,\"seq\":1,\"time\":\"2026-11-28T10:00:00.000000000Z\",\"is\":\"fact\",\"kind\":\"gap\"}\n{\"v\":1,\"se\n",
     }) |text| {
@@ -969,6 +995,27 @@ test "text from outside is code in a receipt's Markdown, never HTML, a link, a h
     try expectOwnHeadings(md);
 }
 
+test "a computer's name is code in a receipt's header, never a link, an image, a heading or HTML" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const text = try testLine(arena, 1, "2026-11-28T10:00:00.000000000Z", "fact", "computer_checkpoint", ",\"checkpoint\":1");
+    const lines = try parseLines(arena, text);
+    for ([_][2][]const u8{
+        .{ "[a](javascript:alert(1))", "- Computer: `[a](javascript:alert(1))`" },
+        .{ "![i](https://x.example/t.png)", "- Computer: `![i](https://x.example/t.png)`" },
+        .{ "x\n# Facts", "- Computer: `x\\u000a# Facts`" },
+        .{ "*b* _i_ \\ & <b>", "- Computer: `*b* _i_ \\ & \\u003cb>`" },
+        .{ "a`b", "- Computer: ``a`b``" },
+    }) |case| {
+        const r = try receiptEndingAt(case[0], lines, try marks(arena, lines), 1);
+        const md = try render(arena, &r, .markdown, true, true);
+        try expectLine(md, case[1]);
+        try expectOwnHeadings(md);
+        try std.testing.expect(std.mem.indexOfScalar(u8, md, '<') == null);
+    }
+}
+
 test "a host's `|` ends no cell of the hosts' table, whatever backslashes come before it" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
@@ -1005,7 +1052,7 @@ fn fencedBlock(md: []const u8, opening: []const u8) ![]const u8 {
 /// reaches a terminal as it is, and none opens HTML or code for a reader that knows no fenced
 /// block: it is safe for a terminal, and holds no backtick and no `<`.
 fn expectInertInFence(block: []const u8) !void {
-    if (terminalSafe(block) and std.mem.indexOfAny(u8, block, "`<") == null) return;
+    if (printable.allShown(block, false) and std.mem.indexOfAny(u8, block, "`<") == null) return;
     std.debug.print("a line, a code span or a tag can start in:\n{s}\n", .{block});
     return error.TestUnexpectedResult;
 }
@@ -1048,27 +1095,6 @@ test "a line of the record or of a diff stays inside its fenced block and opens 
     try std.testing.expectEqual(@as(?[]const u8, null), it.next());
 }
 
-/// Whether `out` shows a terminal no control character but the newline, no DEL, no C1 control,
-/// no byte that is not UTF-8, and no bidi, zero-width, separator or tag character.
-fn terminalSafe(out: []const u8) bool {
-    var i: usize = 0;
-    while (i < out.len) {
-        const b = out[i];
-        if (b == '\n' or (b >= 0x20 and b < 0x7f)) {
-            i += 1;
-            continue;
-        }
-        if (b < 0x80) return false;
-        const len = std.unicode.utf8ByteSequenceLength(b) catch return false;
-        if (i + len > out.len) return false;
-        const cp = std.unicode.utf8Decode(out[i..][0..len]) catch return false;
-        if (cp < 0xa0 or cp == 0xad or cp == 0x61c or (cp >= 0x200b and cp <= 0x200f) or (cp >= 0x2028 and cp <= 0x202e) or
-            (cp >= 0x2060 and cp <= 0x206f) or cp == 0xfeff or (cp >= 0xe0000 and cp <= 0xe007f)) return false;
-        i += len;
-    }
-    return true;
-}
-
 test "an export shows a terminal no control and no invisible character, whatever the record says" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
@@ -1077,20 +1103,21 @@ test "an export shows a terminal no control and no invisible character, whatever
     const text = "{\"v\":1,\"seq\":1,\"prev\":\"00\",\"time\":\"2026-11-28T10:00:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"engine_event\":3},\"is\":\"fact\",\"kind\":\"computer_checkpoint\",\"checkpoint\":1}\n" ++
         "{\"v\":1,\"seq\":2,\"prev\":\"00\",\"time\":\"2026-11-28T10:01:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"outside\":\"boundary\"},\"is\":\"fact\",\"kind\":\"host_reached\",\"host\":\"a\\u001b[2Jb\\u202e\",\"bytes_out\":1,\"bytes_in\":2}\n" ++
         "{\"v\":1,\"seq\":3,\"prev\":\"00\",\"time\":\"2026-11-28T10:01:30.000000000Z\",\"computer\":\"c1\",\"source\":{\"outside\":\"probe\"},\"is\":\"report\",\"kind\":\"tool_call\",\"text\":\"\\u009b31m\\u007f\\r\\u2028 raw:\xc2\x9b\xe2\x80\xae\x7f\"}\n" ++
-        "{\"v\":1,\"seq\":4,\"prev\":\"00\",\"time\":\"2026-11-28T10:02:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"outside\":\"boundary\"},\"is\":\"fact\",\"kind\":\"file_change\",\"path\":\"x\\u2029\\u200b\\udb40\\udc41\\u0085\"}\n" ++
+        "{\"v\":1,\"seq\":4,\"prev\":\"00\",\"time\":\"2026-11-28T10:02:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"outside\":\"boundary\"},\"is\":\"fact\",\"kind\":\"file_change\",\"path\":\"x\\u2029\\u200b\\udb40\\udc41\\u0085\\u3164\\udb40\\udd68 raw:\u{3164}\u{e0168}\u{ffa0}\"}\n" ++
         "{\"v\":1,\"seq\":5,\"prev\":\"00\",\"time\":\"2026-11-28T10:03:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"engine_event\":9},\"is\":\"fact\",\"kind\":\"computer_checkpoint\",\"checkpoint\":2}\n";
     const lines = try parseLines(arena, text);
     const r = try receiptEndingAt("c1", lines, try marks(arena, lines), 2);
+    // JSON lines keep a tab between two values, as JSON may; Markdown holds none.
     for ([_]Format{ .markdown, .jsonl }) |format| {
         const out = try render(arena, &r, format, true, true);
-        if (!terminalSafe(out)) {
+        if (!printable.allShown(out, format == .jsonl)) {
             std.debug.print("{t}:\n{s}\n", .{ format, out });
             return error.TestUnexpectedResult;
         }
     }
     const b = try bundle(arena, &r, true, true);
-    for ([_][]const u8{ b.receipt_md, b.record_jsonl.?, b.diffs_json.? }) |file| {
-        if (!terminalSafe(file)) {
+    for ([_][]const u8{ b.receipt_md, b.record_jsonl.?, b.diffs_json.? }, [_]bool{ false, true, true }) |file, tab| {
+        if (!printable.allShown(file, tab)) {
             std.debug.print("a file of the bundle:\n{s}\n", .{file});
             return error.TestUnexpectedResult;
         }
