@@ -64,3 +64,47 @@ external CLI clients, and temporal liveness of UI action resolution and converge
 | `EngineCrash` / `ClientMutationLost` (`SILO_OUTCOME_UNKNOWN`, `SILO_ENGINE_UNREACHABLE`, reconnect & resync) | `app/Tests/SiloAppTests/StoreStateMachineTests.swift`, `app/Tests/SiloClientTests/` |
 | `EngineRebuildNewHistory` / `ClientFollowResync` (`SILO_FOLLOW_RESYNC`, `SILO_SESSION_EVICTED`, cache wipe) | `app/Tests/SiloAppTests/StoreStateMachineTests.swift`, `app/Tests/SiloE2ETests/` |
 | `ExternalStartOp` / `ClientMutationRefused` (`SILO_OPERATION_UNDER_WAY` without mutating displayed state) | `app/Tests/SiloAppTests/StoreStateMachineTests.swift`, `app/Tests/SiloClientTests/` |
+
+### One handle pinned to its history (1 December 2026)
+
+Checked 1 December 2026 on Apple Silicon (`tools/tla/tlc`, TLC 2.19) on throwaway branch
+`trial/client-history-pinning`, never merged. The question: can one `libsilo_client` handle stay
+pinned to the history it opened on, so that the app needs no second `reader` handle and no
+`PoisonFlag`?
+
+Before this change, `Client.reconnect` registered a new session in a rebuilt engine and carried
+on. A rebuilt engine numbers its sessions and computers from 1 again, so a call asked on the old
+history could start computer 1 of the new one. Now the client sets a `history_changed` latch
+instead. From then on every call and read of that handle fails with `SILO_HISTORY_CHANGED` (1011).
+A call already written to the engine when it was rebuilt fails with `SILO_OUTCOME_UNKNOWN`. The
+handle stays open until the app closes it and opens a new one. `silo_engine_follow` and
+`silo_engine_snapshot` are not pinned: they follow the engine into the new history, and the follow
+says `SILO_FOLLOW_RESYNC` with it, which is how the app sees the rebuild.
+
+- **State space:** 51,593,088 states generated, 11,988,716 distinct, depth 67, with deadlock and
+  liveness checking on (`ActionsEventuallyResolve`, `EventuallyConverges`) and zero dead actions.
+  Bounds: 2 histories, 2 user actions, 1 auxiliary read, 2 faults (crash, socket drop, session
+  eviction), session and operation ids reused across histories.
+- **Planted faults caught:** today's `reconnect`, which registers in the new history, broke
+  `NoCrossHistoryMutation` in 19 states: a second action asked on history 1 ran in history 2 with
+  session id 1. With every invariant on, the same fault broke `NoCrossHistoryReadCommit` first, in
+  20 states: a read answered by history 2 was cached under history 1. A store that keeps a handle
+  after `SILO_OUTCOME_UNKNOWN` broke `ActionsEventuallyResolve` in 25 states.
+- **Found while building the model:** results come back to the store in any order, because
+  `perform` and `serve` are separate tasks. The status read's `history == snapshot.history` guard
+  is not needed under the pin: without it the state space is the same and the store still shows
+  only the pinned history. An action queued behind a closed handle gets `SILO_HANDLE_CLOSED`,
+  which the store treats as an unknown outcome: it costs one extra reconnection.
+
+| TLA+ property or transition | Check |
+|---|---|
+| `HReconnectNewPinned` (no session in the new history; a call written before is `OutcomeUnknown`, one not written is `HistoryChanged`) | `engine/src/client/client.zig`: "a call sent before the engine was rebuilt has an unknown outcome…", "a call on an idle connection to an engine rebuilt since is never written…", "a call not yet sent when the engine was rebuilt fails with HistoryChanged"; `engine/test/c_api_test.zig`: "a call written before the engine was rebuilt has an unknown outcome, and the next fails with SILO_HISTORY_CHANGED" |
+| `HLatched` (a latched handle reaches the engine no more) | `engine/src/client/client.zig`: every pinning test ends by checking that no call or read reaches the engine |
+| `HNewSession` (a new session only in the opened history) | `engine/src/client/client.zig`: "a new session after an unknown outcome is never opened in a rebuilt engine" |
+| `HSend` and `HRecvRead` (a read names the opened history) | `engine/src/client/client.zig`: "a read, a reply and a whole state are never answered from a rebuilt engine" |
+| `NoCrossHistoryMutation`, `NoCrossHistoryReadCommit` | `engine/src/client/client.zig`: "a client never carries out a call or reads in a history it was not opened on, random drops, evictions and rebuilds" (random operations against an engine that drops, evicts and is rebuilt, checked after every step); `app/Tests/SiloAppTests/StoreStateMachineTests.swift` |
+| `SFollowNewHistory`, `FRingResync` (the follow and the snapshot are not pinned) | `engine/test/c_api_test.zig`: "a handle is pinned to the history it opened on, and a follow resyncs into the new one", "two clients follow a live engine in lockstep, through a resync" |
+| `CloseCore` (a call queued behind a close never reaches the engine) | `engine/test/c_api_test.zig`: "a call queued behind a close returns SILO_HANDLE_CLOSED without reaching the engine" |
+| The C interface fits an app's thread | `engine/test/c_api_test.zig`: "a rebuild seen by a handle fits the stack an app's thread has" (512 KiB and 256 KiB) |
+| `UserPerform`, `SResMut*`, `AuxStart`, `SResReadCommit`, `LivePinned` (one handle, no `PoisonFlag`, the app closes the handle on `SILO_HISTORY_CHANGED`) | `app/Tests/SiloAppTests/StoreStateMachineTests.swift`, `app/Tests/SiloE2ETests/`, with the app change that removes the `reader` handle |
+| `ActionsEventuallyResolve`, `EventuallyConverges` with `SILO_HISTORY_CHANGED` | `app/Tests/SiloAppTests/StoreStateMachineTests.swift`, `app/Tests/SiloE2ETests/` |
