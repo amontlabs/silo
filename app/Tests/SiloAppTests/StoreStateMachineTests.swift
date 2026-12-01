@@ -800,6 +800,43 @@ final class Harness {
         await h.stop()
     }
 
+    /// A computer dropped after a fork was made from it: its record, read again, is kept while
+    /// the fork is there, names where it came from, and cuts a receipt that starts on it.
+    @Test func aDroppedAncestorsRecordIsKeptForReceiptsAcrossIt() async throws {
+        let h = Harness()
+        try await h.start()
+        let base = try await computer(h, "base")
+        let cp0 = try await checkpoint(h, base)
+        let cp1 = try await checkpoint(h, base)
+        h.engine.autoFinish = true
+        await h.store.perform(.fork(computer: base, checkpoint: cp1, name: "fork"))
+        try await h.converge("fork")
+        let fork = try #require(h.store.projection?.computers.first { $0.name == "fork" }).id
+        await h.store.perform(.drop(computer: base))
+        try await h.converge("base dropped")
+        #expect(h.store.projection?.computer(base) == nil)
+        h.engine.autoFinish = false
+        let forkCp = try await checkpoint(h, fork)
+
+        #expect(await h.store.loadRecords(computer: base, full: true))
+        #expect(await h.store.loadRecords(computer: fork, full: true))
+        #expect(ReceiptCut.origin(of: base, store: h.store) == .setUp)
+        #expect(ReceiptCut.origin(of: fork, store: h.store) == .fork(computer: base, checkpoint: cp1))
+        guard case .cut(let cut) = ReceiptCut.of(span: ReceiptSpan(from: cp0, to: forkCp), computer: fork, store: h.store) else {
+            throw TimedOut(description: "no cut across the dropped base")
+        }
+        #expect(cut.segments.map(\.computer) == [base, fork])
+
+        // Later states keep it while the fork is there.
+        _ = try await checkpoint(h, fork)
+        #expect(h.store.recordsByComputer[base]?.value != nil)
+        h.engine.autoFinish = true
+        await h.store.perform(.drop(computer: fork))
+        try await h.converge("fork dropped")
+        #expect(h.store.recordsByComputer[base] == nil && h.store.recordsByComputer[fork] == nil)
+        await h.stop()
+    }
+
     /// History lists each engine event once, with only real calls as reverts, bound to the
     /// history they were offered in.
     @Test func historyComesFromRealEventsWithRealReverts() async throws {

@@ -264,7 +264,9 @@ enum WorkspaceRecordText {
 
 // MARK: - Record lens
 
-/// A computer's record, scoped to live or to the receipt open. Lines are an AppKit table, which
+/// A computer's record, scoped to live or to the receipt open: for a receipt that starts on a
+/// computer this one was forked from, the lines of each computer on the way come first, each
+/// named by the record it is of. Lines are an AppKit table, which
 /// stays smooth over the 10,000 lines the store keeps. Pills and search are worked out off the
 /// main actor, the search after a short pause in typing.
 struct FlightRecorderView: View {
@@ -275,7 +277,7 @@ struct FlightRecorderView: View {
 
     @State private var pill: RecordPill = .all
     @State private var search = ""
-    @State private var selection: UInt64?
+    @State private var selection: RecordLineID?
     @State private var model = RecorderModel.empty
     @State private var tableFocused = false
     @Environment(\.palette) private var palette
@@ -285,7 +287,8 @@ struct FlightRecorderView: View {
         let log = span.state?.value
         let key = RecorderKey(
             count: log?.lines.count ?? 0, firstSeq: log?.lines.first?.seq, lastSeq: log?.lines.last?.seq,
-            window: span.window, pill: pill, search: search.trimmingCharacters(in: .whitespaces))
+            shown: span.receiptLines.count, window: span.window, pill: pill,
+            search: search.trimmingCharacters(in: .whitespaces))
         let isCurrent = model.key == key
         VStack(spacing: 0) {
             RecorderSubBar(store: store, computerId: computerId, pill: $pill, search: $search, counts: model.counts, state: span.state)
@@ -301,16 +304,16 @@ struct FlightRecorderView: View {
                     }
                 placeholder(span: span, isCurrent: isCurrent)
             }
-            if let selection, let row = model.row(seq: selection) {
+            if let selection, let row = model.row(selection) {
                 Hairline(color: palette.lineStrong)
-                RecordInspector(row: row)
+                RecordInspector(row: row, from: WorkspaceScoping.otherComputer(row.line, shown: computerId, store: store))
                     .frame(height: WorkspaceMetrics.inspectorHeight)
             }
         }
         .background(palette.canvas)
         .onExitCommand { selection = nil }
         .task(id: key) {
-            await refilter(key, lines: span.lines, typed: key.search != model.key?.search && !key.search.isEmpty)
+            await refilter(key, lines: span.receiptLines, typed: key.search != model.key?.search && !key.search.isEmpty)
         }
     }
 
@@ -359,36 +362,36 @@ private struct RecorderKey: Hashable, Sendable {
     let count: Int
     let firstSeq: UInt64?
     let lastSeq: UInt64?
+    /// How many lines the span holds, those of the computers above this one too.
+    let shown: Int
     let window: WorkspaceWindow
     let pill: RecordPill
     let search: String
 }
 
 private struct RecorderModel: Sendable {
-    /// Oldest first, by `seq`.
+    /// Oldest first: by `seq` within each record, the records of the computers above this one
+    /// first.
     let rows: [PresentedRecordLine]
+    /// The index of each row, by its line.
+    let index: [RecordLineID: Int]
     let counts: [RecordPill: Int]
     /// Lines in the window before any pill or search.
     let totalInWindow: Int
     let version: Int
     let key: RecorderKey?
 
-    static let empty = RecorderModel(rows: [], counts: [:], totalInWindow: 0, version: 0, key: nil)
+    static let empty = RecorderModel(rows: [], index: [:], counts: [:], totalInWindow: 0, version: 0, key: nil)
 
-    func row(seq: UInt64) -> PresentedRecordLine? {
-        let i = RecorderModel.lowerBound(rows, seq)
-        return i < rows.count && rows[i].line.seq == seq ? rows[i] : nil
+    func row(_ id: RecordLineID) -> PresentedRecordLine? {
+        index[id].map { rows[$0] }
     }
 
-    /// The first index whose `seq` is at least `seq`.
-    static func lowerBound(_ rows: [PresentedRecordLine], _ seq: UInt64) -> Int {
-        var low = 0
-        var high = rows.count
-        while low < high {
-            let mid = (low + high) / 2
-            if rows[mid].line.seq < seq { low = mid + 1 } else { high = mid }
-        }
-        return low
+    /// Where a line goes among `rows`: its own index, else that of the first later line of
+    /// its record, else the last row.
+    static func place(_ id: RecordLineID, in rows: [PresentedRecordLine]) -> Int {
+        if let i = rows.firstIndex(where: { $0.line.computer == id.scope && $0.line.seq >= id.seq }) { return i }
+        return max(rows.count - 1, 0)
     }
 
     /// The rows of `lines` (already those of the window) for a pill and a search. Off the main
@@ -408,7 +411,8 @@ private struct RecorderModel: Sendable {
             counts[.all, default: 0] += 1
             if key.pill == .all || key.pill == group { rows.append(row) }
         }
-        return RecorderModel(rows: rows, counts: counts, totalInWindow: lines.count, version: version, key: key)
+        let index = Dictionary(rows.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { a, _ in a })
+        return RecorderModel(rows: rows, index: index, counts: counts, totalInWindow: lines.count, version: version, key: key)
     }
 }
 
@@ -525,9 +529,12 @@ private struct VerifyReadout: View {
 
 // MARK: Inspector
 
-/// The selected line in full: its kind, number, time and source, and the line as stored.
+/// The selected line in full: its kind, number, time and source, the computer whose record
+/// holds it when that is another than the one open, and the line as stored.
 private struct RecordInspector: View {
     let row: PresentedRecordLine
+    /// The computer the line is of, when it is not the one open.
+    let from: String?
 
     @State private var copied = false
     @Environment(\.palette) private var palette
@@ -546,6 +553,12 @@ private struct RecordInspector: View {
                 Text(verbatim: "seq \(row.line.seq)")
                     .font(.siloMono(.small))
                     .foregroundStyle(palette.ink2)
+                if let from {
+                    Text(from)
+                        .font(.silo(.small, weight: .medium))
+                        .foregroundStyle(palette.ink)
+                        .lineLimit(1)
+                }
                 Text(row.line.timeString)
                     .font(.siloMono(.small))
                     .foregroundStyle(palette.ink2)
@@ -590,7 +603,7 @@ private struct RecorderTable: NSViewRepresentable {
     let rows: [PresentedRecordLine]
     /// Changes whenever `rows` do: the table compares this, not the rows.
     let version: Int
-    @Binding var selection: UInt64?
+    @Binding var selection: RecordLineID?
     /// Whether the table has the keyboard focus, for the focus ring drawn around it.
     @Binding var focused: Bool
     let palette: Palette
@@ -649,12 +662,14 @@ private struct RecorderTable: NSViewRepresentable {
 
     @MainActor
     final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
-        var selection: Binding<UInt64?>
+        var selection: Binding<RecordLineID?>
         var focused: Binding<Bool>
         private var rows: [PresentedRecordLine] = []
         private var version = -1
         private var palette: Palette?
-        private var lastSelected: UInt64?
+        private var lastSelected: RecordLineID?
+        /// The index of each row on show, by its line.
+        private var rowIndex: [RecordLineID: Int] = [:]
         /// A line was just selected: it is brought into view once the inspector has taken its
         /// room under the table.
         private var revealSelection = false
@@ -664,7 +679,7 @@ private struct RecorderTable: NSViewRepresentable {
         private weak var table: RecorderTableView?
         private weak var scroll: NSScrollView?
 
-        init(selection: Binding<UInt64?>, focused: Binding<Bool>) {
+        init(selection: Binding<RecordLineID?>, focused: Binding<Bool>) {
             self.selection = selection
             self.focused = focused
         }
@@ -686,7 +701,7 @@ private struct RecorderTable: NSViewRepresentable {
                 self, selector: #selector(scrollFrameChanged), name: NSView.frameDidChangeNotification, object: scroll)
         }
 
-        func update(rows incoming: [PresentedRecordLine], version: Int, selected: UInt64?, palette: Palette, isActive: Bool) {
+        func update(rows incoming: [PresentedRecordLine], version: Int, selected: RecordLineID?, palette: Palette, isActive: Bool) {
             guard let table else { return }
             isSyncing = true
             defer { isSyncing = false }
@@ -731,6 +746,7 @@ private struct RecorderTable: NSViewRepresentable {
             let old = rows
             let atEnd = isAtEnd()
             table.clearHover()
+            rowIndex = Dictionary(incoming.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { a, _ in a })
             if !old.isEmpty, incoming.count > old.count, incoming[0].id == old[0].id,
                incoming[old.count - 1].id == old[old.count - 1].id {
                 rows = incoming
@@ -764,18 +780,18 @@ private struct RecorderTable: NSViewRepresentable {
         }
 
         /// The line at the top of the view, and how far into it the view starts.
-        private func topAnchor() -> (seq: UInt64, offset: CGFloat)? {
+        private func topAnchor() -> (line: RecordLineID, offset: CGFloat)? {
             guard let table, let scroll else { return nil }
             let top = scroll.contentView.bounds.minY
             let row = table.row(at: NSPoint(x: 0, y: top))
             guard rows.indices.contains(row) else { return nil }
-            return (rows[row].line.seq, top - table.rect(ofRow: row).minY)
+            return (rows[row].id, top - table.rect(ofRow: row).minY)
         }
 
-        private func restore(_ anchor: (seq: UInt64, offset: CGFloat)) {
+        private func restore(_ anchor: (line: RecordLineID, offset: CGFloat)) {
             guard let table, let scroll, !rows.isEmpty else { return }
-            let index = min(RecorderModel.lowerBound(rows, anchor.seq), rows.count - 1)
-            let offset = rows[index].line.seq == anchor.seq ? anchor.offset : 0
+            let index = rowIndex[anchor.line] ?? RecorderModel.place(anchor.line, in: rows)
+            let offset = rows[index].id == anchor.line ? anchor.offset : 0
             let clip = scroll.contentView
             let maxY = max(0, table.frame.height - clip.bounds.height)
             clip.scroll(to: NSPoint(x: clip.bounds.minX, y: min(max(0, table.rect(ofRow: index).minY + offset), maxY)))
@@ -803,19 +819,18 @@ private struct RecorderTable: NSViewRepresentable {
 
         // MARK: Selection
 
-        private var selectedSeq: UInt64? {
+        private var selectedLine: RecordLineID? {
             guard let table, rows.indices.contains(table.selectedRow) else { return nil }
-            return rows[table.selectedRow].line.seq
+            return rows[table.selectedRow].id
         }
 
-        private func syncSelection(_ wanted: UInt64?) {
-            guard let table, wanted != selectedSeq else { return }
+        private func syncSelection(_ wanted: RecordLineID?) {
+            guard let table, wanted != selectedLine else { return }
             guard let wanted else {
                 table.deselectAll(nil)
                 return
             }
-            let index = RecorderModel.lowerBound(rows, wanted)
-            if index < rows.count, rows[index].line.seq == wanted {
+            if let index = rowIndex[wanted] {
                 table.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
             } else {
                 table.deselectAll(nil)
@@ -846,8 +861,8 @@ private struct RecorderTable: NSViewRepresentable {
 
         func tableViewSelectionDidChange(_ notification: Notification) {
             guard !isSyncing else { return }
-            let seq = selectedSeq
-            if selection.wrappedValue != seq { selection.wrappedValue = seq }
+            let line = selectedLine
+            if selection.wrappedValue != line { selection.wrappedValue = line }
         }
     }
 }

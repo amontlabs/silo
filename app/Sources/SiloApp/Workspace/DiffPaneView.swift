@@ -528,7 +528,7 @@ private struct DiffFileDetail: View {
                 } else {
                     VStack(alignment: .leading, spacing: 8) {
                         ForEach(matching) { line in
-                            DiffRecordedLine(row: line)
+                            DiffRecordedLine(row: line, from: WorkspaceScoping.otherComputer(line.line, shown: computerId, store: store))
                         }
                     }
                 }
@@ -539,9 +539,12 @@ private struct DiffFileDetail: View {
     }
 }
 
-/// A `file_change` line of the record, with its fields as stored.
+/// A `file_change` line of the record, with its fields as stored, and the computer whose record
+/// holds it when that is another than the one open.
 private struct DiffRecordedLine: View {
     let row: PresentedRecordLine
+    /// The computer the line is of, when it is not the one open.
+    let from: String?
 
     @Environment(\.palette) private var palette
 
@@ -557,6 +560,11 @@ private struct DiffRecordedLine: View {
                     Text(verbatim: "seq \(row.line.seq)")
                         .font(.siloMono(.small))
                         .foregroundStyle(palette.ink3)
+                    if let from {
+                        Text(from)
+                            .font(.silo(.small, weight: .medium))
+                            .foregroundStyle(palette.ink2)
+                    }
                     WorkspaceKindBadge(spec: spec)
                 }
                 VStack(alignment: .leading, spacing: 0) {

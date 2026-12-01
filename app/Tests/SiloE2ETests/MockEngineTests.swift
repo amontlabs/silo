@@ -445,6 +445,16 @@ extension SiloE2ETests {
                 #expect(store.receiptPresentation(afterDrop) == shown)
                 let markdownAfter = try inline(await store.exportReceiptBetween(computer: fork, from: cp0, to: forkCp, format: .markdown))
                 #expect(markdownAfter.contains("/work/e2e-base.txt"))
+                // The engine keeps the dropped base's record: read again, the app keeps it while
+                // the fork is there and cuts the same lines from it.
+                #expect(await store.loadRecords(computer: base, full: true))
+                #expect(ReceiptCut.origin(of: base, store: store) == .setUp)
+                guard case .cut(let after) = ReceiptCut.of(span: span, computer: fork, store: store) else {
+                    throw E2EFailure("the app could not cut the receipt across the dropped base")
+                }
+                #expect(after == cut)
+                _ = try await env.checkpoint(fork, label: "fork-later")
+                #expect(store.recordsByComputer[base]?.value != nil, "the dropped base's record was let go")
                 #expect(env.errorToasts.isEmpty)
             }
         }

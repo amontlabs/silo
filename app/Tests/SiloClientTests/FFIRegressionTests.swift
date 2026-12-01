@@ -390,9 +390,9 @@ extension FFI {
             defer { engine.stop() }
             let client = try engine.connect()
             let failures = onSmallStack { () -> [String] in
-                // 512 KiB and its guard page: far below the 16 MiB thread of its own each call used
-            // to run on.
-            #expect(pthread_get_stacksize_np(pthread_self()) < 1 << 20)
+                // 512 KiB and its guard page: far below the 16 MiB thread of its own each call
+                // used to run on.
+                #expect(pthread_get_stacksize_np(pthread_self()) < 1 << 20)
                 var failures: [String] = []
                 do {
                     _ = try client.engineStatus()

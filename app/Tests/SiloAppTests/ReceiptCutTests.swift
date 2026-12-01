@@ -168,9 +168,53 @@ import Testing
         #expect(Self.cut(ReceiptSpan(from: 1, to: 60), of: 6, logs: [6: truncated], origins: [6: .setUp]) == .unknown)
     }
 
-    @Test func aDroppedComputersOriginIsReadFromItsRecord() {
+    /// A fork made at a checkpoint its source inherited and never took: the walk goes on up to
+    /// the computer that took it, as long as each fork on the way was made at that checkpoint.
+    @Test func aForkAtAnInheritedCheckpointIsCutThroughItsSource() {
+        var base = Builder(1)
+        base.added()
+        base.taken(10)
+        base.work()
+        base.taken(11)
+        var middle = Builder(2)
+        middle.added(parentComputer: 1, parentCheckpoint: 11)
+        middle.work()
+        var last = Builder(3)
+        last.added(parentComputer: 2, parentCheckpoint: 11)
+        last.work()
+        last.taken(30)
+        let logs: [UInt64: RecordLog] = [1: base.log, 2: middle.log, 3: last.log]
+        let origins: [UInt64: ReceiptCut.Origin] = [1: .setUp, 2: .fork(computer: 1, checkpoint: 11), 3: .fork(computer: 2, checkpoint: 11)]
+        // The middle computer holds none of the lines on the way.
+        #expect(Self.cut(ReceiptSpan(from: 10, to: 30), of: 3, logs: logs, origins: origins)
+            == .cut(ReceiptCut(segments: [
+                .init(computer: 1, afterSeq: 2, throughSeq: 4),
+                .init(computer: 3, afterSeq: nil, throughSeq: last.lastSeq),
+            ])))
+        // A middle computer forked at another checkpoint than the one passed down: no such way.
+        var other = origins
+        other[2] = .fork(computer: 1, checkpoint: 10)
+        #expect(Self.cut(ReceiptSpan(from: 10, to: 30), of: 3, logs: logs, origins: other) == .notOnTheWay)
+    }
+
+    @Test func aComputersOriginIsReadFromItsStateOrItsRecord() {
         #expect(ReceiptCut.origin(parentComputer: nil, parentCheckpoint: nil) == .setUp)
         #expect(ReceiptCut.origin(parentComputer: 1, parentCheckpoint: 11) == .fork(computer: 1, checkpoint: 11))
         #expect(ReceiptCut.origin(parentComputer: 1, parentCheckpoint: nil) == .unknown)
+
+        var forked = Builder(2)
+        forked.added(parentComputer: 1, parentCheckpoint: 11)
+        #expect(ReceiptCut.origin(record: forked.log) == .fork(computer: 1, checkpoint: 11))
+        var setUp = Builder(3)
+        setUp.added()
+        #expect(ReceiptCut.origin(record: setUp.log) == .setUp)
+        // A record of protocol v1 names the checkpoint and a role, never the parent computer.
+        let legacy = Wire.recordLine(
+            seq: 1, history: Self.h, eventSeq: 1, computer: 4, timeNs: 1_764_000_000_000_000_000, kind: "computer_added",
+            fields: ["computer_id": 4, "name": "old", "role": "fork", "state": "setting_up", "network_mode": "open",
+                     "parent_checkpoint": 11, "op": NSNull()])
+        #expect(ReceiptCut.origin(record: RecordLog(lines: [legacy])) == .unknown)
+        #expect(ReceiptCut.origin(record: nil) == .unknown)
+        #expect(ReceiptCut.origin(record: RecordLog()) == .unknown)
     }
 }

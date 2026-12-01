@@ -271,13 +271,15 @@ public final class SiloStore {
         rebuildHistory()
     }
 
-    /// Drops what was read of computers that are gone. Their History stays.
+    /// Drops what was read of computers that are gone. Their History stays, and so do the
+    /// records of gone computers a present one was forked from, at any depth: a receipt that
+    /// starts on one of them is cut from its record.
     private func pruneComputers(keeping present: Set<UInt64>) {
-        func keep<V>(_ d: inout [UInt64: V]) {
-            if d.keys.contains(where: { !present.contains($0) }) { d = d.filter { present.contains($0.key) } }
+        func keep<V>(_ d: inout [UInt64: V], _ kept: Set<UInt64> = present) {
+            if d.keys.contains(where: { !kept.contains($0) }) { d = d.filter { kept.contains($0.key) } }
         }
         keep(&checkpointsByComputer)
-        keep(&recordsByComputer)
+        keep(&recordsByComputer, present.union(ancestorsOfPresent(present)))
         keep(&recordVerifyByComputer)
         keep(&recordHeadByComputer)
         keep(&hostsByComputer)
@@ -300,6 +302,20 @@ public final class SiloStore {
                 return false
             }
         }
+    }
+
+    /// The computers present ones were forked from, at any depth, as the state shown names
+    /// them and, for one that is gone, as its record held names its own source.
+    private func ancestorsOfPresent(_ present: Set<UInt64>) -> Set<UInt64> {
+        var found = Set<UInt64>()
+        for start in present {
+            var current = projection?.computer(start)?.parentComputer
+            while let c = current, !present.contains(c), found.insert(c).inserted {
+                guard case .fork(let parent, _) = ReceiptCut.origin(of: c, store: self) else { break }
+                current = parent
+            }
+        }
+        return found
     }
 
     /// A new history: nothing read in the old one holds in it.

@@ -1190,13 +1190,14 @@ enum WorkspaceScoping {
         return .time(from: from.createdAtNs, to: to.createdAtNs)
     }
 
-    /// Reads the records a receipt's cut needs and does not hold, of computers still there:
-    /// those of the computers it was forked from, for a span that starts on one of them.
+    /// Reads the records a receipt's cut needs and does not hold: those of the computers it was
+    /// forked from, for a span that starts on one of them, dropped ones too, whose records the
+    /// engine keeps. Each is asked for once: one that fails leaves the cut to the receipt's times.
     static func loadRecordsOfCut(store: SiloStore, computer: UInt64, span: ReceiptSpan) async {
         var asked = Set<UInt64>()
         while store.connectionState.isLive,
               case .needsRecord(let c) = ReceiptCut.of(span: span, computer: computer, store: store),
-              store.projection?.computer(c) != nil, asked.insert(c).inserted {
+              asked.insert(c).inserted {
             await store.loadRecords(computer: c)
         }
     }
@@ -1266,6 +1267,13 @@ enum WorkspaceScoping {
     /// A read under way with no answer and no failure before it.
     private static func isFirstRead<Value>(_ state: LoadState<Value>) -> Bool {
         state.isLoading && state.value == nil && state.error == nil && state.unsupportedReason == nil
+    }
+
+    /// "From <computer>" for a line of another computer's record than `shown`, as a receipt that
+    /// starts on a computer `shown` was forked from holds; nil for a line of `shown`'s own.
+    static func otherComputer(_ line: RecordLine, shown: UInt64, store: SiloStore) -> String? {
+        guard case .computer(let id) = line.computer, id != shown else { return nil }
+        return "From \(store.observedComputerNames[id] ?? "computer \(id)")"
     }
 
     /// What the engine's refusal of a receipt means.
