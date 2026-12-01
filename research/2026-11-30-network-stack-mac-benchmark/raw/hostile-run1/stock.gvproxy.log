@@ -3,7 +3,7 @@ time="2026-11-30T11:16:05+01:00" level=debug msg="os: \"darwin\" arch: \"arm64\"
 time="2026-11-30T11:16:05+01:00" level=debug msg="command line: [\"/tmp/sb2/bin/gvproxy-stock\" \"-listen-vfkit\" \"unixgram:///tmp/sb2/vm/h-stock/gv.sock\" \"-mtu\" \"1500\" \"-ssh-port\" \"-1\" \"-log-file\" \"/tmp/sb2/vm/h-stock/gvproxy.log\" \"-debug\" \"-listen\" \"unix:///tmp/sb2/vm/h-stock/ap
 time="2026-11-30T11:16:05+01:00" level=debug msg="Using search domains: [lan]"
 time="2026-11-30T11:16:05+01:00" level=info msg="gvproxy version v0.9.1-0.20261113084404-197eea05a7b2"
-time="2026-11-30T11:16:05+01:00" level=info msg="using DNS servers [[<the router's IPv6 address>]:53 192.168.1.254:53] from /etc/resolv.conf for SOA/PTR and other unhandled query types"
+time="2026-11-30T11:16:05+01:00" level=info msg="using DNS servers [[<the router's IPv6 address>]:53 192.0.2.254:53] from /etc/resolv.conf for SOA/PTR and other unhandled query types"
 time="2026-11-30T11:16:05+01:00" level=warning msg="No API token configured, API authentication disabled (backwards compatibility mode)"
 time="2026-11-30T11:16:05+01:00" level=info msg="waiting for clients..."
 time="2026-11-30T11:16:05+01:00" level=info msg="listening unix:///tmp/sb2/vm/h-stock/api.sock"

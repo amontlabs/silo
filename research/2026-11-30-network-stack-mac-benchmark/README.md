@@ -71,7 +71,7 @@ How it ran and how to run it again: [`METHOD.md`](METHOD.md). Raw results: [`raw
 listeners on `127.0.0.1` and on every address (`nb sentinel`), the list of listening ports, the
 Mac's own TCP sockets, and gvproxy's log. The Mac's real surroundings stand in for a user's: its
 loopback runs Postgres, T3 Code, a Node service, AirPlay (`*:5000`, `*:7000`) and SSH; it has a
-Wi-Fi and an Ethernet address on `192.168.1.0/24` behind router `192.168.1.254`, a direct link
+Wi-Fi and an Ethernet address on `192.168.1.0/24` behind router `192.0.2.254`, a direct link
 `10.77.77.0/30` to a Linux machine, and Tailscale.
 
 | From inside the computer, as root | stock `197eea05` | upstream `main` `3711fba6` | #430 on-main | series `-sealed` | series `-closed` | hand-off | hand-off, boundary stopped |
