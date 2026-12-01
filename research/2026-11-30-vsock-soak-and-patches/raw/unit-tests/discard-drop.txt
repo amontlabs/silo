@@ -1,0 +1,11 @@
+test virtio::block::worker::write_hook_tests::reads_flushes_and_ids_do_not_call_the_hook ... ok
+test virtio::block::worker::write_hook_tests::only_a_discard_can_be_dropped ... ok
+test virtio::block::worker::write_hook_tests::a_refused_write_reports_no_bytes ... ok
+test virtio::block::worker::write_hook_tests::empty_changes_inside_the_disk_reach_the_hook ... ok
+test virtio::block::worker::write_hook_tests::hook_sees_each_change_before_it_lands ... ok
+test virtio::block::worker::write_hook_tests::a_refused_change_fails_and_leaves_the_disk ... ok
+test virtio::block::worker::write_hook_tests::changes_outside_the_disk_are_refused_before_the_hook ... ok
+test virtio::block::worker::write_hook_tests::written_bytes_reach_the_hook_only_when_asked ... ok
+test virtio::block::worker::write_hook_tests::a_dropped_discard_completes_and_leaves_the_disk ... ok
+test virtio::block::worker::write_hook_tests::random_requests_change_only_what_the_hook_was_told ... ok
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 152 filtered out; finished in 0.04s

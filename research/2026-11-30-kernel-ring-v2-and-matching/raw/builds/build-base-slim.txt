@@ -1,0 +1,7 @@
+name base-slim
+seconds 188.412994135
+jobs 10
+image_bytes 16482312
+vmlinux_bytes 19348384
+sha256 573690b2792d79a56b77612603cb585a41281af66f05bcc697e727806b4fd2e3
+gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0

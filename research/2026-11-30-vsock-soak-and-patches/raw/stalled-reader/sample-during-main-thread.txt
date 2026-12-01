@@ -1,0 +1,40 @@
+Analysis of sampling soak-helper (pid 87140) every 1 millisecond
+Process:         soak-helper [87140]
+Path:            /private/tmp/*/soak-helper
+Load Address:    0x104a14000
+Identifier:      soak-helper
+Version:         0
+Code Type:       ARM64
+Platform:        macOS
+Parent Process:  Python [87137]
+Target Type:     live task
+
+Date/Time:       2026-11-30 23:45:57.261 +0100
+Launch Time:     2026-11-30 23:45:47.736 +0100
+OS Version:      macOS 26.5 (25F71)
+Report Version:  7
+Analysis Tool:   /usr/bin/sample
+
+Physical footprint:         1.0G
+Physical footprint (peak):  1.0G
+Idle exit:                  untracked
+----
+
+Call graph:
+    1490 Thread_12143745   DispatchQueue_1: com.apple.main-thread  (serial)
+    + 1490 start  (in dyld) + 6992  [0x187b9be00]
+    +   1490 main  (in soak-helper) + 4832  [0x104a16aa0]  start.zig:754
+    +     1490 krun_vmm_run  (in libkrun.2.dylib) + 120  [0x10509a6ec]
+    +       1490 _RNvMs3_NtNtCsfj1IFcI330s_4krun3api11vmm_builderNtB5_3Vmm3run  (in libkrun.2.dylib) + 84  [0x1050a8464]
+    +         1490 _RNvMs0_NtCs4KwVSJ1AmhY_10krun_polly13event_managerNtB5_12EventManager16run_with_timeout  (in libkrun.2.dylib) + 768  [0x1052627d0]
+    +           1490 _RNvXs_NtNtNtCslNWfIIRHyDA_12krun_devices6virtio5vsock13event_handlerNtNtB6_6device5VsockNtNtCs4KwVSJ1AmhY_10krun_polly13event_manager10Subscriber7process  (in libkrun.2.dylib) + 1932  [0x1051c0344]
+    +             1490 _RNvMNtNtNtCslNWfIIRHyDA_12krun_devices6virtio5vsock6deviceNtB2_5Vsock17process_stream_tx  (in libkrun.2.dylib) + 884  [0x1051ba1b8]
+    +               1490 _RNvMNtNtNtCslNWfIIRHyDA_12krun_devices6virtio5vsock5muxerNtB2_10VsockMuxer15send_stream_pkt  (in libkrun.2.dylib) + 5992  [0x1051b7768]
+    +                 1490 _RNvNtNtNtNtCslNWfIIRHyDA_12krun_devices6virtio5vsock10unix_proxy4unix7sendmsg  (in libkrun.2.dylib) + 340  [0x1051a4f08]
+    +                   1490 _RNvNtNtCskh7cRK9OWqJ_3nix3sys6socket4send  (in libkrun.2.dylib) + 20  [0x1052692fc]
+    +                     1490 __sendto  (in libsystem_kernel.dylib) + 8  [0x187f1a390]
+    1490 Thread_12143749: com.apple.virtualization.thread.virtual-clock
+    + 1490 thread_start  (in libsystem_pthread.dylib) + 8  [0x187f54c1c]
+    +   1490 _pthread_start  (in libsystem_pthread.dylib) + 136  [0x187f59c58]
+    +     1490 std::__thread_proxy[abi:fqe210106]<std::tuple<std::unique_ptr<std::__thread_struct>, void (HvCore::VirtualClock::*)(), HvCore::VirtualClock*>>(void*)  (in Hypervisor) + 88  [0x23045eb38]
+    +       1490 HvCore::VirtualClock::thread_body()  (in Hypervisor) + 312  [0x23045ecd4]

@@ -1,0 +1,77 @@
+//! Where the prototype writes what it saw: one JSON object per line, standing in for the record.
+//!
+//! Every line passes through a last search for the values of the computer's secrets before it is
+//! written (`secret-never-written-down`). A line that would have held one is written with the
+//! value replaced, so the file can be searched afterwards to check that none ever is.
+
+const std = @import("std");
+const redact = @import("redact.zig");
+const c = std.c;
+
+pub const Record = struct {
+    fd: c.fd_t,
+    gpa: std.mem.Allocator,
+    computer: []const u8,
+    /// The values of every secret this helper holds.
+    values: ?*const redact.Set = null,
+    mutex: c.pthread_mutex_t = .{},
+    lines: u64 = 0,
+    /// Lines in which the last search found a value.
+    scrubbed: u64 = 0,
+
+    pub fn open(gpa: std.mem.Allocator, path: [:0]const u8, computer: []const u8) !Record {
+        const fd = c.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true }, @as(c.mode_t, 0o600));
+        if (fd < 0) return error.OpenFailed;
+        return .{ .fd = fd, .gpa = gpa, .computer = computer };
+    }
+
+    /// Writes one line: `fields` is the inside of a JSON object, after the time and the computer.
+    pub fn write(r: *Record, comptime fmt: []const u8, args: anytype) void {
+        var buf: [8192]u8 = undefined;
+        var ts: c.timespec = undefined;
+        _ = c.clock_gettime(c.CLOCK.REALTIME, &ts);
+        const ms = @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
+        const text = std.fmt.bufPrint(&buf, "{{\"t\":{d},\"computer\":\"{s}\"," ++ fmt ++ "}}\n", .{ ms, r.computer } ++ args) catch return;
+        if (r.values) |set| {
+            var removals: redact.Removals = .{};
+            redact.redactWhole(r.gpa, set, text, &removals) catch return;
+            if (removals.count() > 0) _ = @atomicRmw(u64, &r.scrubbed, .Add, 1, .monotonic);
+        }
+        _ = c.pthread_mutex_lock(&r.mutex);
+        defer _ = c.pthread_mutex_unlock(&r.mutex);
+        r.lines += 1;
+        var done: usize = 0;
+        while (done < text.len) {
+            const rc = c.write(r.fd, text[done..].ptr, text.len - done);
+            if (rc <= 0) return;
+            done += @intCast(rc);
+        }
+    }
+};
+
+/// `text` as the inside of a JSON string, in `buf`. What does not fit is cut.
+pub fn esc(buf: []u8, text: []const u8) []const u8 {
+    var n: usize = 0;
+    for (text) |ch| {
+        const piece: []const u8 = switch (ch) {
+            '"' => "\\\"",
+            '\\' => "\\\\",
+            '\n' => "\\n",
+            '\r' => "\\r",
+            '\t' => "\\t",
+            0...8, 11, 12, 14...0x1f, 0x7f => "?",
+            else => &.{ch},
+        };
+        if (piece.len > buf.len - n) break;
+        @memcpy(buf[n..][0..piece.len], piece);
+        n += piece.len;
+    }
+    return buf[0..n];
+}
+
+test "a string's quotes, backslashes and line breaks are escaped" {
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("a\\\"b\\\\c\\nd?", esc(&buf, "a\"b\\c\nd\x01"));
+    var small: [4]u8 = undefined;
+    try std.testing.expectEqualStrings("abcd", esc(&small, "abcdef"));
+}

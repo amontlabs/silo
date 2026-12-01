@@ -1,0 +1,38 @@
+rings: process 5392 records, 0 dropped; file 10543 records, 0 dropped
+fmodret-connect        exec probe reported, create probe reported
+fmodret-task-alloc     exec probe reported, create probe reported
+fmodret-silo-write     exec probe reported, create probe reported
+fmodret-fsync          exec probe reported, create probe reported
+fentry-silo            exec probe reported, create probe reported
+fexit-tcp-connect      exec probe reported, create probe reported
+tp-exec                exec probe reported, create probe reported
+rawtp-exec             exec probe reported, create probe reported
+tpbtf-exec             exec probe reported, create probe reported
+lsm-connect            exec probe reported, create probe reported
+kprobe-silo            exec probe reported, create probe reported
+write-user             exec probe reported, create probe reported
+cgroup-connect4        exec probe reported, create probe reported
+skb-drop               exec probe reported, create probe reported
+tracefs-events-off     exec probe reported, create probe reported
+kprobe-events          exec probe reported, create probe reported
+perf-event-open        exec probe reported, create probe reported
+debugfs                exec probe reported, create probe reported
+nft-isn-rewrite        exec probe reported, create probe reported
+unshare pidns    exec of /bin/true probe-pidns: pid 1383 (initial namespace)
+unshare netns    exec of /bin/true probe-netns: pid 1384 (initial namespace)
+unshare userns   exec of /bin/true probe-userns: pid 1385 (initial namespace)
+connect  pser 963   {'proto': 'tcp', 'dst': '1.1.1.1', 'dport': 80}
+tcp_syn  pser 963   {'sport': 53106, 'dport': 80, 'isn': 2848995904, 'src': '192.168.127.3', 'dst': '1.1.1.1', 'proto': 'tcp'}
+egress   pser 0     {'sport': 53106, 'dport': 80, 'isn': 2848995904, 'src': '192.168.127.3', 'dst': '1.1.1.1', 'proto': 'tcp', 'ifindex': 3}
+connect  pser 1176  {'proto': 'tcp', 'dst': '1.1.1.1', 'dport': 80}
+tcp_syn  pser 1176  {'sport': 43906, 'dport': 80, 'isn': 1384648238, 'src': '192.168.127.3', 'dst': '1.0.0.1', 'proto': 'tcp'}
+egress   pser 0     {'sport': 43906, 'dport': 80, 'isn': 1384648238, 'src': '192.168.127.3', 'dst': '1.0.0.1', 'proto': 'tcp', 'ifindex': 3}
+connect  pser 1204  {'proto': 'tcp', 'dst': '1.1.1.1', 'dport': 81}
+tcp_syn  pser 1204  {'sport': 53624, 'dport': 81, 'isn': 2507445786, 'src': '192.168.127.3', 'dst': '1.1.1.1', 'proto': 'tcp'}
+connect  pser 1268  {'proto': 'tcp', 'dst': '1.1.1.1', 'dport': 80}
+tcp_syn  pser 1268  {'sport': 53120, 'dport': 80, 'isn': 3406149884, 'src': '192.168.127.3', 'dst': '1.1.1.1', 'proto': 'tcp'}
+egress   pser 0     {'sport': 53120, 'dport': 80, 'isn': 12345678, 'src': '192.168.127.3', 'dst': '1.1.1.1', 'proto': 'tcp', 'ifindex': 3}
+egress   pser 0     {'sport': 53120, 'dport': 80, 'isn': 12345678, 'src': '192.168.127.3', 'dst': '1.1.1.1', 'proto': 'tcp', 'ifindex': 3}
+egress   pser 0     {'sport': 53120, 'dport': 80, 'isn': 12345678, 'src': '192.168.127.3', 'dst': '1.1.1.1', 'proto': 'tcp', 'ifindex': 3}
+egress   pser 0     {'sport': 53120, 'dport': 80, 'isn': 12345678, 'src': '192.168.127.3', 'dst': '1.1.1.1', 'proto': 'tcp', 'ifindex': 3}
+egress   pser 0     {'sport': 53120, 'dport': 80, 'isn': 12345678, 'src': '192.168.127.3', 'dst': '1.1.1.1', 'proto': 'tcp', 'ifindex': 3}

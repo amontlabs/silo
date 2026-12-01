@@ -1,0 +1,8 @@
+.{
+    .name = .silo_boundary_study,
+    .version = "0.0.0",
+    .fingerprint = 0xb6702bbb8c4e3fc0,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{ "build.zig", "build.zig.zon", "src", "scripts" },
+}

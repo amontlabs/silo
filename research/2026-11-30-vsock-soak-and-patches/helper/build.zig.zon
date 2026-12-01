@@ -1,0 +1,8 @@
+.{
+    .name = .soak_helper,
+    .version = "0.0.0",
+    .fingerprint = 0x95ab0a40c1371fc,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{ "build.zig", "build.zig.zon", "src" },
+}

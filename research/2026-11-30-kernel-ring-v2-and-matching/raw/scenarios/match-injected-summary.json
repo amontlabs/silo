@@ -1,0 +1,266 @@
+{
+ "rings": {
+  "process": {
+   "records": 3929,
+   "gaps": 0,
+   "dropped": 0,
+   "bad": []
+  },
+  "file": {
+   "records": 49935,
+   "gaps": 2,
+   "dropped": 1295111,
+   "bad": []
+  }
+ },
+ "runs": {
+  "A": {
+   "processes": 343,
+   "roots": [
+    944,
+    946,
+    947,
+    949,
+    950,
+    952,
+    953,
+    955,
+    961,
+    970,
+    972,
+    974,
+    979,
+    986,
+    980,
+    992,
+    1306,
+    1308,
+    1309,
+    1311,
+    1376,
+    1378
+   ]
+  },
+  "B": {
+   "processes": 1,
+   "roots": [
+    971
+   ]
+  }
+ },
+ "reports": {
+  "create": {
+   "no opinion: not a filesystem read from outside": 16786,
+   "matched": 79,
+   "no opinion: created and removed, or never named, within one transaction": 11,
+   "mismatch: names [(801120, 'ghost.txt')] reported, [] on disk": 1,
+   "no opinion: kernel gap: the transaction's reports may be incomplete": 1,
+   "no opinion: transaction 12164 not committed before the stop": 1
+  },
+  "setattr": {
+   "no opinion: not a filesystem read from outside": 1574,
+   "matched": 74,
+   "mismatch: names [(801120, 'a-link.txt'), (801120, 'a-renamed.txt'), (801120, 'not-the-name.txt')] reported, [(801120, 'a-link.txt'), (801120, 'a-renamed.txt')] on disk": 2
+  },
+  "tmpfile": {
+   "no opinion: not a filesystem read from outside": 14,
+   "no opinion: created and removed, or never named, within one transaction": 3
+  },
+  "link": {
+   "no opinion: not a filesystem read from outside": 14,
+   "matched": 4,
+   "mismatch: names [(801120, 'a-link.txt'), (801120, 'a-renamed.txt'), (801120, 'not-the-name.txt')] reported, [(801120, 'a-link.txt'), (801120, 'a-renamed.txt')] on disk": 1
+  },
+  "unlink": {
+   "no opinion: not a filesystem read from outside": 13514,
+   "no opinion: created and removed, or never named, within one transaction": 11,
+   "matched": 47
+  },
+  "rename": {
+   "no opinion: not a filesystem read from outside": 891,
+   "matched": 24,
+   "mismatch: names [(801120, 'a-link.txt'), (801120, 'a-renamed.txt'), (801120, 'not-the-name.txt')] reported, [(801120, 'a-link.txt'), (801120, 'a-renamed.txt')] on disk": 2,
+   "no opinion: created and removed, or never named, within one transaction": 3
+  },
+  "rename_over": {
+   "no opinion: not a filesystem read from outside": 267,
+   "matched": 12
+  },
+  "write": {
+   "no opinion: not a filesystem read from outside": 16044,
+   "matched": 159,
+   "mismatch: the sync returned and the disk passed transaction 12135 with no content change": 1,
+   "no opinion: no sync, and the disk shows no content change yet": 7
+  },
+  "sync": {
+   "no opinion: not a filesystem read from outside": 19,
+   "no opinion: no write reported before it": 7,
+   "matched": 105,
+   "mismatch: no content change by transaction 12135": 1
+  },
+  "mmap_write": {
+   "matched": 47,
+   "no opinion: no sync, and the disk shows no content change yet": 1
+  },
+  "blkwrite": {
+   "no opinion: the tap names no range for these blocks": 4,
+   "matched": 1
+  },
+  "egress": {
+   "matched": 40,
+   "mismatch: the boundary passed mark 102 without the packet": 1
+  },
+  "tcp_syn": {
+   "matched": 2,
+   "no opinion: no egress report: loopback, local or dropped": 1
+  }
+ },
+ "facts": {
+  "connection": {
+   "unattributed: no socket report": 1,
+   "unattributed: a process in no run": 35,
+   "attributed (unverified)": 1
+  },
+  "change": {
+   "unattributed: a process in no run": 129,
+   "unattributed: no report while the kernel count had no gap": 1,
+   "attributed (unverified)": 3,
+   "unattributed: kernel gap": 1,
+   "unattributed: several runs": 1
+  },
+  "write": {
+   "unattributed: a process in no run": 36
+  },
+  "create": {
+   "unattributed: a process in no run": 70,
+   "attributed (unverified)": 9,
+   "unattributed: several runs": 1
+  },
+  "delete": {
+   "unattributed: a process in no run": 51,
+   "attributed (unverified)": 1
+  },
+  "rename": {
+   "unattributed: a process in no run": 11,
+   "unattributed: no report while the kernel count had no gap": 1
+  },
+  "link": {
+   "unattributed: no report while the kernel count had no gap": 1
+  },
+  "unowned": {
+   "attributed (unverified)": 1,
+   "unattributed: no report while the kernel count had no gap": 1
+  }
+ },
+ "mismatches": [
+  {
+   "seq": 14837,
+   "kind": "rename",
+   "expect": null,
+   "pser": 946,
+   "ino": 801129,
+   "gen": 3071686728,
+   "tid": 12131,
+   "status": "mismatch",
+   "why": "names [(801120, 'a-link.txt'), (801120, 'a-renamed.txt'), (801120, 'not-the-name.txt')] reported, [(801120, 'a-link.txt'), (801120, 'a-renamed.txt')] on disk",
+   "injected": false
+  },
+  {
+   "seq": 14837.2,
+   "kind": "rename",
+   "expect": "mismatch",
+   "pser": 946,
+   "ino": 801129,
+   "gen": 3071686728,
+   "tid": 12131,
+   "status": "mismatch",
+   "why": "names [(801120, 'a-link.txt'), (801120, 'a-renamed.txt'), (801120, 'not-the-name.txt')] reported, [(801120, 'a-link.txt'), (801120, 'a-renamed.txt')] on disk",
+   "injected": true
+  },
+  {
+   "seq": 14839,
+   "kind": "setattr",
+   "expect": null,
+   "pser": 946,
+   "ino": 801129,
+   "gen": 3071686728,
+   "tid": 12131,
+   "status": "mismatch",
+   "why": "names [(801120, 'a-link.txt'), (801120, 'a-renamed.txt'), (801120, 'not-the-name.txt')] reported, [(801120, 'a-link.txt'), (801120, 'a-renamed.txt')] on disk",
+   "injected": false
+  },
+  {
+   "seq": 14840,
+   "kind": "link",
+   "expect": null,
+   "pser": 946,
+   "ino": 801129,
+   "gen": 3071686728,
+   "tid": 12131,
+   "status": "mismatch",
+   "why": "names [(801120, 'a-link.txt'), (801120, 'a-renamed.txt'), (801120, 'not-the-name.txt')] reported, [(801120, 'a-link.txt'), (801120, 'a-renamed.txt')] on disk",
+   "injected": false
+  },
+  {
+   "seq": 14842,
+   "kind": "setattr",
+   "expect": null,
+   "pser": 946,
+   "ino": 801129,
+   "gen": 3071686728,
+   "tid": 12131,
+   "status": "mismatch",
+   "why": "names [(801120, 'a-link.txt'), (801120, 'a-renamed.txt'), (801120, 'not-the-name.txt')] reported, [(801120, 'a-link.txt'), (801120, 'a-renamed.txt')] on disk",
+   "injected": false
+  },
+  {
+   "seq": 14837.1,
+   "kind": "create",
+   "expect": "mismatch",
+   "pser": 946,
+   "ino": 1701129,
+   "gen": 7,
+   "tid": 12131,
+   "status": "mismatch",
+   "why": "names [(801120, 'ghost.txt')] reported, [] on disk",
+   "injected": true
+  },
+  {
+   "seq": 14893.1,
+   "kind": "write",
+   "expect": "mismatch",
+   "pser": 952,
+   "ino": 801131,
+   "gen": 3009955153,
+   "tid": 12134,
+   "status": "mismatch",
+   "why": "the sync returned and the disk passed transaction 12135 with no content change",
+   "injected": true
+  },
+  {
+   "seq": 14893.2,
+   "kind": "sync",
+   "expect": "mismatch",
+   "pser": 952,
+   "ino": 801131,
+   "gen": 3009955153,
+   "tid": 12134,
+   "status": "mismatch",
+   "why": "no content change by transaction 12135",
+   "injected": true
+  },
+  {
+   "seq": 80734.1,
+   "kind": "egress",
+   "expect": "mismatch",
+   "pser": 0,
+   "ino": 72340172879931584,
+   "gen": 5297260,
+   "tid": 186493474,
+   "status": "mismatch",
+   "why": "the boundary passed mark 102 without the packet",
+   "injected": true
+  }
+ ],
+ "mismatch_count": 9
+}

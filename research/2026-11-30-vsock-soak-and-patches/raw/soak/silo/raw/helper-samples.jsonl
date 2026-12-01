@@ -1,0 +1,6 @@
+{"fds": 114, "footprint_mib": 1171.9, "what": "start", "vm": "s0", "t": 1796080229.821}
+{"fds": 690, "footprint_mib": 1164.6, "what": "after conc 1", "vm": "s0", "t": 1796080380.717}
+{"fds": 3070, "footprint_mib": 1204.5, "what": "after conc 8", "vm": "s0", "t": 1796080387.059}
+{"fds": 3113, "footprint_mib": 1203.6, "what": "after conc 32", "vm": "s0", "t": 1796080393.1}
+{"fds": 3002, "footprint_mib": 1213.4, "what": "end", "vm": "s0", "t": 1796080393.833}
+{"fds": 112, "footprint_mib": 1191.4, "what": "settled", "vm": "s0", "t": 1796080400.834}

@@ -1,0 +1,5 @@
+[    0.000063] LSM: initializing lsm=lockdown,capability,landlock,yama,silo
+[    0.006276] silo: reporting into rings of 16384 and 65536 records at 0x00000002c0000000, coalescing 1, arguments 1024 bytes, names, raw block writes
+[    0.011615] 9p: Installing v9fs 9p2000 file system support
+[    0.028627] 9pnet: Installing 9P2000 support
+[    1.043322] systemd[1]: Mounting sys-kernel-debug.mount - Kernel Debug File System...

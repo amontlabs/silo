@@ -1,0 +1,18 @@
+fuzz-soak, the final code, seed 20261202
+target        runs        seconds   runs a second
+json            6000000       11.3       532854
+formats         6000000       25.3       236980
+events          6000000       11.4       525405
+frames          6000000        9.7       617041
+request         6000000       18.9       317979
+reply           6000000       10.2       588740
+decoders        6000000       14.0       427530
+clienthello     6000000        5.5      1082253
+quic            6000000        4.1      1450835
+config          6000000       11.9       504229
+total 60000000 runs, seed 20261202: no failure, no leak
+target        runs        seconds   runs a second
+removal         1000000      221.6         4513
+guard           1000000       27.4        36521
+mint            1000000       79.5        12582
+total 3000000 runs, seed 20261202: no failure, no leak

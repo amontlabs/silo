@@ -1,0 +1,40 @@
+{"fds": 118, "footprint_mib": 1134.7, "what": "boot 0 after ssh", "vm": "b0", "t": 1796080781.463}
+{"fds": 318, "footprint_mib": 1152.0, "what": "boot 0 end", "vm": "b0", "t": 1796080781.847}
+{"fds": 118, "footprint_mib": 1144.4, "what": "boot 1 after ssh", "vm": "b1", "t": 1796080794.28}
+{"fds": 318, "footprint_mib": 1153.3, "what": "boot 1 end", "vm": "b1", "t": 1796080794.579}
+{"fds": 118, "footprint_mib": 1186.2, "what": "boot 2 after ssh", "vm": "b0", "t": 1796080807.364}
+{"fds": 318, "footprint_mib": 1200.6, "what": "boot 2 end", "vm": "b0", "t": 1796080807.621}
+{"fds": 118, "footprint_mib": 1205.8, "what": "boot 3 after ssh", "vm": "b1", "t": 1796080820.869}
+{"fds": 318, "footprint_mib": 1227.6, "what": "boot 3 end", "vm": "b1", "t": 1796080821.146}
+{"fds": 118, "footprint_mib": 1206.6, "what": "boot 4 after ssh", "vm": "b0", "t": 1796080834.718}
+{"fds": 318, "footprint_mib": 1226.9, "what": "boot 4 end", "vm": "b0", "t": 1796080834.96}
+{"fds": 118, "footprint_mib": 1201.4, "what": "boot 5 after ssh", "vm": "b1", "t": 1796080849.022}
+{"fds": 318, "footprint_mib": 1215.8, "what": "boot 5 end", "vm": "b1", "t": 1796080849.306}
+{"fds": 118, "footprint_mib": 1172.3, "what": "boot 6 after ssh", "vm": "b0", "t": 1796080862.464}
+{"fds": 318, "footprint_mib": 1178.9, "what": "boot 6 end", "vm": "b0", "t": 1796080862.735}
+{"fds": 118, "footprint_mib": 1185.2, "what": "boot 7 after ssh", "vm": "b1", "t": 1796080875.494}
+{"fds": 318, "footprint_mib": 1197.7, "what": "boot 7 end", "vm": "b1", "t": 1796080875.739}
+{"fds": 118, "footprint_mib": 1182.7, "what": "boot 8 after ssh", "vm": "b0", "t": 1796080891.374}
+{"fds": 318, "footprint_mib": 1199.7, "what": "boot 8 end", "vm": "b0", "t": 1796080891.725}
+{"fds": 118, "footprint_mib": 1213.8, "what": "boot 9 after ssh", "vm": "b1", "t": 1796080905.117}
+{"fds": 318, "footprint_mib": 1228.5, "what": "boot 9 end", "vm": "b1", "t": 1796080905.43}
+{"fds": 118, "footprint_mib": 1210.5, "what": "boot 10 after ssh", "vm": "b0", "t": 1796080921.614}
+{"fds": 318, "footprint_mib": 1220.4, "what": "boot 10 end", "vm": "b0", "t": 1796080921.861}
+{"fds": 118, "footprint_mib": 1202.3, "what": "boot 11 after ssh", "vm": "b1", "t": 1796080935.161}
+{"fds": 318, "footprint_mib": 1213.9, "what": "boot 11 end", "vm": "b1", "t": 1796080935.366}
+{"fds": 118, "footprint_mib": 1133.9, "what": "boot 12 after ssh", "vm": "b0", "t": 1796080952.131}
+{"fds": 318, "footprint_mib": 1157.4, "what": "boot 12 end", "vm": "b0", "t": 1796080952.427}
+{"fds": 117, "footprint_mib": 1153.3, "what": "boot 13 after ssh", "vm": "b1", "t": 1796080969.915}
+{"fds": 317, "footprint_mib": 1162.2, "what": "boot 13 end", "vm": "b1", "t": 1796080970.219}
+{"fds": 118, "footprint_mib": 1184.4, "what": "boot 14 after ssh", "vm": "b0", "t": 1796080983.764}
+{"fds": 318, "footprint_mib": 1195.2, "what": "boot 14 end", "vm": "b0", "t": 1796080984.056}
+{"fds": 118, "footprint_mib": 1218.8, "what": "boot 15 after ssh", "vm": "b1", "t": 1796081001.109}
+{"fds": 318, "footprint_mib": 1235.6, "what": "boot 15 end", "vm": "b1", "t": 1796081001.478}
+{"fds": 118, "footprint_mib": 1163.9, "what": "boot 16 after ssh", "vm": "b0", "t": 1796081020.216}
+{"fds": 318, "footprint_mib": 1175.9, "what": "boot 16 end", "vm": "b0", "t": 1796081020.492}
+{"fds": 118, "footprint_mib": 1171.1, "what": "boot 17 after ssh", "vm": "b1", "t": 1796081040.21}
+{"fds": 318, "footprint_mib": 1179.1, "what": "boot 17 end", "vm": "b1", "t": 1796081040.499}
+{"fds": 117, "footprint_mib": 1171.3, "what": "boot 18 after ssh", "vm": "b0", "t": 1796081059.074}
+{"fds": 317, "footprint_mib": 1181.6, "what": "boot 18 end", "vm": "b0", "t": 1796081059.323}
+{"fds": 118, "footprint_mib": 1142.5, "what": "boot 19 after ssh", "vm": "b1", "t": 1796081074.429}
+{"fds": 318, "footprint_mib": 1164.7, "what": "boot 19 end", "vm": "b1", "t": 1796081074.817}

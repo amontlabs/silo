@@ -1,0 +1,7 @@
+name v2-slim
+seconds 291.276381256
+jobs 10
+image_bytes 16547848
+vmlinux_bytes 19317184
+sha256 08fda3fa41893b50571e45eb1106f2534628c93ae35aeff80c9bb074e893c639
+gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0

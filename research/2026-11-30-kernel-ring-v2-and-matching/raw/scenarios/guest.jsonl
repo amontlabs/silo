@@ -1,0 +1,14 @@
+{"root_dev": 64769, "shm_dev": 24, "base": {"path": "/home/silo/sc", "ino": 801119, "gen": 4247473189, "dev": 64769}}
+{"phase": "s1", "files": [{"path": "/home/silo/sc/s1/a-renamed.txt", "ino": 801129, "gen": 3071686728, "dev": 64769}, {"path": "/home/silo/sc/s1/b.txt", "ino": 801130, "gen": 2583965128, "dev": 64769}, {"path": "/home/silo/sc/s1/sub", "ino": 801130, "gen": 2879994613, "dev": 64769}]}
+{"phase": "s2", "files": [{"path": "/home/silo/sc/s2/short0", "ino": 801131, "gen": 4247888557, "dev": 64769}, {"path": "/home/silo/sc/s2/short1", "ino": 801131, "gen": 2086463724, "dev": 64769}, {"path": "/home/silo/sc/s2/short2", "ino": 801131, "gen": 3912357035, "dev": 64769}, {"path": "/home/silo/sc/s2/short3", "ino": 801131, "gen": 3561803440, "dev": 64769}, {"path": "/home/silo/sc/s2/short4", "ino": 801131, "gen": 597682829, "dev": 64769}]}
+{"phase": "s4", "files": [{"path": "/home/silo/sc/s4/victim.txt", "ino": 801131, "gen": 3009955153, "dev": 64769}]}
+{"phase": "s5", "files": [{"path": "/dev/shm/s5/t2.bin", "ino": 3, "gen": -1, "dev": 24}]}
+{"phase": "s6", "dev": "/dev/vda1", "written": 4000000, "zeroed": 5000000}
+{"phase": "s7", "tag": "B", "files": [{"path": "/home/silo/sc/s7/own-B.txt", "ino": 801136, "gen": 987941032, "dev": 64769}, {"path": "/home/silo/sc/s7/shared.txt", "ino": 801135, "gen": 3650946497, "dev": 64769}]}
+{"phase": "s7", "tag": "A", "files": [{"path": "/home/silo/sc/s7/own-A.txt", "ino": 801132, "gen": 3304622845, "dev": 64769}, {"path": "/home/silo/sc/s7/shared.txt", "ino": 801135, "gen": 3650946497, "dev": 64769}]}
+{"phase": "s8", "files": [{"path": "/home/silo/sc/s8/moved.txt", "ino": 801138, "gen": 3158748068, "dev": 64769, "cgroup": "0::/silo-other"}, {"path": "/home/silo/sc/s8/orphan.txt", "ino": 801141, "gen": 2920407464, "dev": 64769, "ppid": 1}]}
+{"phase": "s9", "files": [{"path": "/home/silo/sc/s9/after-flood.txt", "ino": 801142, "gen": 1546763667, "dev": 64769}]}
+{"phase": "s10", "own": true, "dst": "1.1.1.1", "dport": 80}
+{"phase": "s10-loopback", "port": 0}
+{"phase": "s10-docker", "stdout": "connected", "stderr": "", "dst": "1.1.1.1", "dport": 80}
+{"phase": "s3", "files": [{"path": "/home/silo/sc/s3/dirty.txt", "ino": 801143, "gen": 485706011, "dev": 64769}]}

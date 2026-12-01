@@ -1,0 +1,4 @@
+{"fds": 112, "footprint_mib": 1301.6, "what": "start", "vm": "nh", "t": 1796081638.399}
+{"fds": 112, "footprint_mib": 1280.2, "what": "after conc 1", "vm": "nh", "t": 1796082673.948}
+{"fds": 112, "footprint_mib": 1282.6, "what": "end", "vm": "nh", "t": 1796082679.057}
+{"fds": 112, "footprint_mib": 1282.6, "what": "settled", "vm": "nh", "t": 1796082686.059}

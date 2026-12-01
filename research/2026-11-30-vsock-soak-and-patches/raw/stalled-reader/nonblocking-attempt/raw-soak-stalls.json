@@ -1,0 +1,13 @@
+{
+ "connections": 806,
+ "stalled": 54,
+ "stalled_by_kind": {
+  "bulk": 16,
+  "slow": 18,
+  "echo": 5,
+  "sshbanner": 5,
+  "gclose": 4,
+  "banner": 6
+ },
+ "note": "raw soak, one connection at a time, on the non-blocking build; stopped after 806"
+}

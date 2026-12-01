@@ -1,0 +1,12 @@
+[    0.000000] Linux version 6.12.119 (silo@kit) (gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0, GNU ld (GNU Binutils for Ubuntu) 2.46) #1 SMP PREEMPT 2026-11-30
+[    0.000000] Kernel is locked down from command line; see man kernel_lockdown.7
+[    0.000000] Kernel command line: root=/dev/vda1 rootfstype=ext4 rw console=hvc0 init=/lib/systemd/systemd lsm=landlock,lockdown,yama,bpf lockdown=integrity
+[    0.000099] LSM: initializing lsm=lockdown,capability,landlock,yama,silo
+[    0.006904] silo: reporting into rings of 16384 and 65536 records at 0x00000002c0000000, coalescing 1, arguments 1024 bytes, names, raw block writes
+[    0.075866] 'struct module' btf id not found. Is CONFIG_MODULES enabled? bpf_struct_ops 'tcp_congestion_ops' needs module support.
+[    0.076526] Lockdown: swapper/0: hibernation is restricted; see man kernel_lockdown.7
+[    1.085526] systemd[1]: systemd 259.9-0ubuntu0.1 running in system mode (+PAM +AUDIT +SELINUX +APPARMOR +IMA +IPE +SMACK +SECCOMP +GCRYPT -GNUTLS +OPENSSL +ACL +BLKID +CURL +ELFUTILS +FIDO2 +IDN2 -IDN +KMOD +LIBCRYPTSETUP +LIBCRYPTSETUP_PLUGINS +LIBFDISK +PCRE2 +PWQUALITY +P11KIT +QRENCODE +TPM2 +BZIP2 +LZ4 +XZ +ZLIB +ZSTD +BPF_FRAMEWORK +BTF -XKBCOMMON -UTMP +SYSVINIT +LIBARCHIVE)
+[    1.131842] systemd[1]: bpf-restrict-fs: BPF LSM hook not enabled in the kernel, BPF LSM not supported.
+[    1.262193] systemd[1]: Mounting sys-kernel-debug.mount - Kernel Debug File System...
+[    5.134989] Lockdown: bpftool: use of bpf to write user RAM is restricted; see man kernel_lockdown.7
+[    5.135004] Lockdown: bpftool: use of bpf to write user RAM is restricted; see man kernel_lockdown.7

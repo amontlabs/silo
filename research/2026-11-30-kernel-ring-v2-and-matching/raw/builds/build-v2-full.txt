@@ -1,0 +1,7 @@
+name v2-full
+seconds 819.414184968
+jobs 10
+image_bytes 93336064
+vmlinux_bytes 1026655432
+sha256 a13bbfd4de49ece1aa1cc10f092e95628be5c2912657dcb6b8d077f19a2e8f18
+gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0

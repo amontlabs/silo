@@ -1,0 +1,22 @@
+
+running 2 tests
+test virtio::net::unixstream::tests::a_frame_reaches_the_proxy_with_its_length ... ok
+test virtio::net::unixstream::tests::an_empty_frame_is_dropped_not_fatal ... FAILED
+
+failures:
+
+---- virtio::net::unixstream::tests::an_empty_frame_is_dropped_not_fatal stdout ----
+
+thread 'virtio::net::unixstream::tests::an_empty_frame_is_dropped_not_fatal' (11669594) panicked at src/devices/src/virtio/net/unixstream/mod.rs:84:9:
+assertion failed: buf.len() > hdr_len
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    virtio::net::unixstream::tests::an_empty_frame_is_dropped_not_fatal
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 156 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p krun-devices --lib`
+mbx[cache]: 0 hits, 1 misses; 0 B downloaded, 0 B uploaded, 1.9 MiB stored locally
+mbx[savings]: 595.4 GiB logical of outputs had survived their checkouts. an unnatural state, now corrected.

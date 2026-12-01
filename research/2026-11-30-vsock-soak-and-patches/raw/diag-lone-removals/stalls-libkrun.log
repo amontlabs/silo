@@ -1,0 +1,28 @@
+# The two stalls of the diagnostic run (libkrun 715c1c98 plus one log line in reaper.rs, no fix),
+# copied from the helpers' logs of computers r0 and r2 (RUST_LOG=warn,
+# krun_devices::virtio::vsock::reaper=debug,krun_devices::virtio::vsock::muxer=info). The
+# helper.log files themselves were lost: a second run reused the folder names r0..r3 before they
+# were saved (README, "What did not go to plan").
+
+## r2, trial 6 (stuck, freed 7 ms after the rescue connection)
+[2026-11-30T22:07:58.858932Z DEBUG krun_devices::virtio::vsock::reaper] remainig proxies: 6
+[2026-11-30T22:08:04.890857Z WARN  krun_devices::virtio::vsock::muxer_thread] deferring proxy removal: 21478740780716
+[2026-11-30T22:08:04.892795Z INFO  krun_devices::virtio::vsock::muxer] deferring proxy removal: 21478740780716
+[2026-11-30T22:08:04.895307Z WARN  krun_devices::virtio::vsock::reaper] reaper: sleeping with no deadline while 1 proxies wait for removal: [(21478740780716, 0ns)]
+[2026-11-30T22:08:19.928598Z INFO  krun_devices::virtio::vsock::muxer] deferring proxy removal: 21484350277081
+[2026-11-30T22:08:19.937574Z DEBUG krun_devices::virtio::vsock::reaper] removing proxy: 21478740780716
+[2026-11-30T22:08:19.937602Z DEBUG krun_devices::virtio::vsock::reaper] remainig proxies: 7
+[2026-11-30T22:08:24.942824Z DEBUG krun_devices::virtio::vsock::reaper] removing proxy: 21484350277081
+
+## r0, trial 32 (stuck, freed 1 ms after the rescue connection)
+[2026-11-30T22:12:51.569505Z DEBUG krun_devices::virtio::vsock::reaper] remainig proxies: 6
+[2026-11-30T22:12:57.660349Z INFO  krun_devices::virtio::vsock::muxer] deferring proxy removal: 21477873222685
+[2026-11-30T22:12:57.658112Z WARN  krun_devices::virtio::vsock::muxer_thread] deferring proxy removal: 21477873222685
+[2026-11-30T22:12:57.665997Z WARN  krun_devices::virtio::vsock::reaper] reaper: sleeping with no deadline while 1 proxies wait for removal: [(21477873222685, 0ns)]
+[2026-11-30T22:13:12.678323Z INFO  krun_devices::virtio::vsock::muxer] deferring proxy removal: 21484133490590
+[2026-11-30T22:13:12.678732Z DEBUG krun_devices::virtio::vsock::reaper] removing proxy: 21477873222685
+[2026-11-30T22:13:12.678782Z DEBUG krun_devices::virtio::vsock::reaper] remainig proxies: 7
+[2026-11-30T22:13:17.706636Z DEBUG krun_devices::virtio::vsock::reaper] removing proxy: 21484133490590
+
+# Both stuck trials of the run, and the only two "sleeping with no deadline" lines in the four
+# logs (r0: 1 in 42 deferrals from the Mac side, r1: 0 in 40, r2: 1 in 39, r3: 0 in 42).

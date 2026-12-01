@@ -1,0 +1,12 @@
+/private/tmp/silo-r1-vsock/ks/target/release/deps/krun_devices-90b8d82d99fddc63: replacing existing signature
+
+running 4 tests
+test virtio::vsock::reaper::tests::due_removals_leave_and_the_rest_keep_their_deadline ... ok
+test virtio::vsock::reaper::tests::a_removal_deferred_in_the_same_tick_still_gets_its_deadline ... ok
+test virtio::vsock::reaper::tests::nothing_pending_means_no_deadline ... ok
+test virtio::vsock::reaper::tests::the_oldest_pending_removal_sets_the_deadline ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 152 filtered out; finished in 0.00s
+
+mbx[cache]: 0 hits, 1 misses; 0 B downloaded, 0 B uploaded, 1.9 MiB stored locally
+mbx[savings]: linked 173.7 GiB into place. copying is for people with disk to spare.

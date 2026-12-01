@@ -1,0 +1,75 @@
+From d5858404b5538fae35b03ea273328dbd47215d37 Mon Sep 17 00:00:00 2001
+From: Silo research <research@silo.invalid>
+Date: Mon, 30 Nov 2026 23:27:01 +0100
+Subject: [PATCH 09/15] virtio/net: drop an empty frame on the unixstream
+ backend instead of panicking
+
+write_frame asserted that a frame from the guest is longer than its virtio-net
+header. A guest decides the length of what it posts, and its root can post a
+frame of the header alone (a small kernel module hands the card any length):
+the assertion then panicked the network worker thread, the stream to the proxy
+closed and gvproxy exited, leaving the guest without a network until it
+restarted. The unixgram backend passes such a frame on, and gvproxy drops it.
+
+Drop an empty frame here; frames with a payload are sent as before.
+---
+ src/devices/src/virtio/net/unixstream/mod.rs | 42 +++++++++++++++++++-
+ 1 file changed, 41 insertions(+), 1 deletion(-)
+
+diff --git a/src/devices/src/virtio/net/unixstream/mod.rs b/src/devices/src/virtio/net/unixstream/mod.rs
+index 009710bf..62ac7972 100644
+--- a/src/devices/src/virtio/net/unixstream/mod.rs
++++ b/src/devices/src/virtio/net/unixstream/mod.rs
+@@ -81,7 +81,13 @@ impl NetBackend for Unixstream {
+             hdr_len >= FRAME_HEADER_LEN,
+             "Not enough space to write the frame header"
+         );
+-        assert!(buf.len() > hdr_len);
++        // A frame of nothing but the virtio-net header carries nothing for the proxy. The
++        // guest decides what it posts (its root can post this one), so drop it rather than
++        // stop the device's thread.
++        if buf.len() <= hdr_len {
++            log::debug!("Dropping an empty frame from the guest");
++            return Ok(());
++        }
+         let frame_length = buf.len() - hdr_len;
+         buf[hdr_len - FRAME_HEADER_LEN..hdr_len]
+             .copy_from_slice(&(frame_length as u32).to_be_bytes());
+@@ -159,3 +165,37 @@ impl NetBackend for Unixstream {
+         sys::read_frames_to_guest(self, mem, rx_queue)
+     }
+ }
++
++#[cfg(all(test, unix))]
++mod tests {
++    use super::*;
++    use std::os::unix::net::UnixStream;
++
++    /// A frame of nothing but the virtio-net header is something a guest's root can post (a
++    /// kernel module hands the card any length). It carries nothing for the network proxy and
++    /// must not stop the device's thread.
++    #[test]
++    fn an_empty_frame_is_dropped_not_fatal() {
++        let (ours, theirs) = UnixStream::pair().unwrap();
++        let mut backend = Unixstream::new(OwnedFd::from(ours));
++        let hdr_len = super::super::VNET_HDR_LEN;
++        let mut frame = vec![0u8; hdr_len];
++        assert!(backend.write_frame(hdr_len, &mut frame).is_ok());
++        theirs.set_nonblocking(true).unwrap();
++        let mut got = [0u8; 16];
++        assert!(std::io::Read::read(&mut &theirs, &mut got).is_err(), "nothing reaches the proxy");
++    }
++
++    #[test]
++    fn a_frame_reaches_the_proxy_with_its_length() {
++        let (ours, theirs) = UnixStream::pair().unwrap();
++        let mut backend = Unixstream::new(OwnedFd::from(ours));
++        let hdr_len = super::super::VNET_HDR_LEN;
++        let mut frame = vec![0u8; hdr_len + 3];
++        frame[hdr_len..].copy_from_slice(b"abc");
++        assert!(backend.write_frame(hdr_len, &mut frame).is_ok());
++        let mut got = [0u8; 7];
++        std::io::Read::read_exact(&mut &theirs, &mut got).unwrap();
++        assert_eq!(&got, b"\0\0\0\x03abc");
++    }
++}

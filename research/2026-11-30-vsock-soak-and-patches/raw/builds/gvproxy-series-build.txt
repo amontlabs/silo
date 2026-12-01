@@ -1,0 +1,23 @@
+01 darwin:ok linux:ok windows:ok gvproxy: pass -ec2-metadata-access to the virtual network
+02 darwin:ok linux:ok windows:ok forwarder: do not forward pings to link-local addresses
+03 darwin:ok linux:ok windows:ok gvproxy: add -no-gateway-api
+04 darwin:ok linux:ok windows:ok gvproxy: add -no-host-loopback
+05 darwin:ok linux:ok windows:ok gvproxy: add -dns-upstream
+06 darwin:ok linux:ok windows:ok virtualnetwork: do not forward connections to the gateway's own address
+07 darwin:ok linux:ok windows:ok gvproxy: add -outbound-deny
+08 darwin:ok linux:ok windows:ok forwarder: let an embedder open the host side of TCP connections
+09 darwin:ok linux:ok windows:ok gvproxy: add -outbound-handoff
+10 darwin:ok linux:ok windows:ok gvproxy: add -sealed and -closed (Silo's fork only, not proposed upstream)
+11 darwin:ok linux:ok windows:ok gvproxy: accept -listen-vfkit fd://N, a datagram socket handed by the parent
+12 darwin:ok linux:ok windows:ok transport: connect the vfkit socket to the VMM's address once it is known
+13 darwin:ok linux:ok windows:ok gvproxy: give the stream and hand-off sockets 8 MiB buffers
+14 darwin:ok linux:ok windows:ok gvproxy: add -tcp-time-wait, the stack's TIME_WAIT for TCP
+go test at the top:
+ok  	github.com/containers/gvisor-tap-vsock/cmd/gvproxy	0.547s
+ok  	github.com/containers/gvisor-tap-vsock/pkg/transport	0.288s
+ok  	github.com/containers/gvisor-tap-vsock/pkg/outbound	0.902s
+ok  	github.com/containers/gvisor-tap-vsock/pkg/virtualnetwork	0.305s
+?   	github.com/containers/gvisor-tap-vsock/pkg/types	[no test files]
+ok  	github.com/containers/gvisor-tap-vsock/pkg/services/dhcp	0.606s
+ok  	github.com/containers/gvisor-tap-vsock/pkg/services/dns	1.641s
+ok  	github.com/containers/gvisor-tap-vsock/pkg/services/forwarder	5.420s

@@ -1,0 +1,287 @@
+From 0db84b56a670ac71a6168e642507f4f1f7d1498c Mon Sep 17 00:00:00 2001
+From: Silo research <research@silo.invalid>
+Date: Mon, 30 Nov 2026 23:38:51 +0100
+Subject: [PATCH 06/15] api: export the shared ring and the waiting pause and
+ resume to C
+
+With the ffi feature on, libkrun did not build once the shared ring was added:
+ffier cannot read the signature of Vmm::silo_ring, which returns a tuple, even
+when told to skip it. And VmmHandle::pause_wait and resume_wait were in no
+header, so a host written in C, Swift or Zig could not use them.
+
+Keep the tuple accessor for Rust callers in an impl block ffier does not export,
+add silo_ring_address and silo_ring_size (0 when the VM has no ring), and
+regenerate the C header and its schema (make gen-libkrun-bindings). New in
+include/libkrun.h: krun_vmm_builder_silo_ring, krun_vmm_silo_ring_address,
+krun_vmm_silo_ring_size, krun_vmm_handle_pause_wait and
+krun_vmm_handle_resume_wait.
+---
+ bindings/libkrun-via-libc/ffier-krun.json | 98 +++++++++++++++++++++++
+ include/libkrun.h                         | 34 ++++++++
+ src/libkrun/src/api/vmm_builder.rs        | 57 ++++++++-----
+ 3 files changed, 168 insertions(+), 21 deletions(-)
+
+diff --git a/bindings/libkrun-via-libc/ffier-krun.json b/bindings/libkrun-via-libc/ffier-krun.json
+index 27ed390b..d6455935 100644
+--- a/bindings/libkrun-via-libc/ffier-krun.json
++++ b/bindings/libkrun-via-libc/ffier-krun.json
+@@ -2072,6 +2072,28 @@
+           },
+           "ffi_name": "krun_vmm_builder_shutdown_support"
+         },
++        {
++          "name": "silo_ring",
++          "doc": [
++            " Give the guest a shared ring of `bytes` (a multiple of the page size) outside its RAM,",
++            " described by a `silo,ring` device tree node. The guest kernel writes reports into it and",
++            " the host reads them in place, at [`Vmm::silo_ring_address`] for",
++            " [`Vmm::silo_ring_size`] bytes; no exit per report. aarch64 only."
++          ],
++          "receiver": "value",
++          "params": [
++            {
++              "name": "bytes",
++              "param_kind": "regular",
++              "type": "usize"
++            }
++          ],
++          "ret": {
++            "return_kind": "value",
++            "type": "Self"
++          },
++          "ffi_name": "krun_vmm_builder_silo_ring"
++        },
+         {
+           "name": "build",
+           "receiver": "value",
+@@ -2116,6 +2138,35 @@
+           },
+           "ffi_name": "krun_vmm_handle"
+         },
++        {
++          "name": "silo_ring_address",
++          "doc": [
++            " The address, in this process, of the ring set with [`VmmBuilder::silo_ring`], or 0",
++            " when the VM has none. It stays mapped for as long as the VM runs. The guest writes it at",
++            " any time: read it with atomic loads and check every value before use."
++          ],
++          "receiver": "ref",
++          "params": [],
++          "ret": {
++            "return_kind": "value",
++            "type": "u64"
++          },
++          "ffi_name": "krun_vmm_silo_ring_address"
++        },
++        {
++          "name": "silo_ring_size",
++          "doc": [
++            " The length in bytes of the ring set with [`VmmBuilder::silo_ring`], or 0 when the VM",
++            " has none."
++          ],
++          "receiver": "ref",
++          "params": [],
++          "ret": {
++            "return_kind": "value",
++            "type": "u64"
++          },
++          "ffi_name": "krun_vmm_silo_ring_size"
++        },
+         {
+           "name": "run",
+           "receiver": "value",
+@@ -2172,6 +2223,53 @@
+           },
+           "ffi_name": "krun_vmm_handle_resume"
+         },
++        {
++          "name": "pause_wait",
++          "doc": [
++            " Pause the VM and return once every vCPU is frozen, or fail after `timeout_ms`.",
++            "",
++            " [`VmmHandle::pause`] only queues the request; this one waits until the event loop has",
++            " carried it out, so that what follows (a copy of the disk, for example) runs with no vCPU",
++            " executing. Devices' worker threads are not stopped: a request the guest queued before",
++            " the pause can still complete."
++          ],
++          "receiver": "ref",
++          "params": [
++            {
++              "name": "timeout_ms",
++              "param_kind": "regular",
++              "type": "u32"
++            }
++          ],
++          "ret": {
++            "return_kind": "result",
++            "ok": null,
++            "err_type": "VmmError",
++            "c_convention": "out_param"
++          },
++          "ffi_name": "krun_vmm_handle_pause_wait"
++        },
++        {
++          "name": "resume_wait",
++          "doc": [
++            " Resume the VM and return once every vCPU runs again, or fail after `timeout_ms`."
++          ],
++          "receiver": "ref",
++          "params": [
++            {
++              "name": "timeout_ms",
++              "param_kind": "regular",
++              "type": "u32"
++            }
++          ],
++          "ret": {
++            "return_kind": "result",
++            "ok": null,
++            "err_type": "VmmError",
++            "c_convention": "out_param"
++          },
++          "ffi_name": "krun_vmm_handle_resume_wait"
++        },
+         {
+           "name": "shutdown",
+           "doc": [
+diff --git a/include/libkrun.h b/include/libkrun.h
+index 0dd599bc..04015154 100644
+--- a/include/libkrun.h
++++ b/include/libkrun.h
+@@ -610,6 +610,14 @@ typedef void (*krun_vmm_builder_add_smbios_oem_string_fn)(KrunVmmBuilder* handle
+  */
+ void krun_vmm_builder_shutdown_support(KrunVmmBuilder* handle, bool enabled);
+ typedef void (*krun_vmm_builder_shutdown_support_fn)(KrunVmmBuilder* handle, bool enabled);
++/**
++ * Give the guest a shared ring of `bytes` (a multiple of the page size) outside its RAM,
++ * described by a `silo,ring` device tree node. The guest kernel writes reports into it and
++ * the host reads them in place, at [`Vmm::silo_ring_address`] for
++ * [`Vmm::silo_ring_size`] bytes; no exit per report. aarch64 only.
++ */
++void krun_vmm_builder_silo_ring(KrunVmmBuilder* handle, size_t bytes);
++typedef void (*krun_vmm_builder_silo_ring_fn)(KrunVmmBuilder* handle, size_t bytes);
+ KrunVmm krun_vmm_builder_build(KrunVmmBuilder* handle, KrunError* err_out);
+ typedef KrunVmm (*krun_vmm_builder_build_fn)(KrunVmmBuilder* handle, KrunError* err_out);
+ void krun_vmm_builder_destroy(KrunVmmBuilder handle);
+@@ -625,6 +633,19 @@ typedef void (*krun_vmm_builder_destroy_fn)(KrunVmmBuilder handle);
+  */
+ KrunVmmHandle krun_vmm_handle(KrunVmm handle, KrunError* err_out);
+ typedef KrunVmmHandle (*krun_vmm_handle_fn)(KrunVmm handle, KrunError* err_out);
++/**
++ * The address, in this process, of the ring set with [`VmmBuilder::silo_ring`], or 0
++ * when the VM has none. It stays mapped for as long as the VM runs. The guest writes it at
++ * any time: read it with atomic loads and check every value before use.
++ */
++uint64_t krun_vmm_silo_ring_address(KrunVmm handle);
++typedef uint64_t (*krun_vmm_silo_ring_address_fn)(KrunVmm handle);
++/**
++ * The length in bytes of the ring set with [`VmmBuilder::silo_ring`], or 0 when the VM
++ * has none.
++ */
++uint64_t krun_vmm_silo_ring_size(KrunVmm handle);
++typedef uint64_t (*krun_vmm_silo_ring_size_fn)(KrunVmm handle);
+ void krun_vmm_run(KrunVmm handle);
+ typedef void (*krun_vmm_run_fn)(KrunVmm handle);
+ void krun_vmm_destroy(KrunVmm handle);
+@@ -649,6 +670,19 @@ typedef KrunResult (*krun_vmm_handle_pause_fn)(KrunVmmHandle handle, KrunError*
+  */
+ KrunResult krun_vmm_handle_resume(KrunVmmHandle handle, KrunError* err_out);
+ typedef KrunResult (*krun_vmm_handle_resume_fn)(KrunVmmHandle handle, KrunError* err_out);
++/**
++ * Pause the VM and return once every vCPU is frozen, or fail after `timeout_ms`.
++ *
++ * [`VmmHandle::pause`] only queues the request; this one waits until the event loop has
++ * carried it out, so that what follows (a copy of the disk, for example) runs with no vCPU
++ * executing. Devices' worker threads are not stopped: a request the guest queued before
++ * the pause can still complete.
++ */
++KrunResult krun_vmm_handle_pause_wait(KrunVmmHandle handle, uint32_t timeout_ms, KrunError* err_out);
++typedef KrunResult (*krun_vmm_handle_pause_wait_fn)(KrunVmmHandle handle, uint32_t timeout_ms, KrunError* err_out);
++/** Resume the VM and return once every vCPU runs again, or fail after `timeout_ms`. */
++KrunResult krun_vmm_handle_resume_wait(KrunVmmHandle handle, uint32_t timeout_ms, KrunError* err_out);
++typedef KrunResult (*krun_vmm_handle_resume_wait_fn)(KrunVmmHandle handle, uint32_t timeout_ms, KrunError* err_out);
+ /**
+  * Signal the guest to perform an orderly ACPI shutdown.
+  *
+diff --git a/src/libkrun/src/api/vmm_builder.rs b/src/libkrun/src/api/vmm_builder.rs
+index 24dc2d51..072c7b72 100644
+--- a/src/libkrun/src/api/vmm_builder.rs
++++ b/src/libkrun/src/api/vmm_builder.rs
+@@ -208,7 +208,8 @@ impl<'a> VmmBuilder<'a> {
+ 
+     /// Give the guest a shared ring of `bytes` (a multiple of the page size) outside its RAM,
+     /// described by a `silo,ring` device tree node. The guest kernel writes reports into it and
+-    /// the host reads them in place through [`Vmm::silo_ring`]; no exit per report. aarch64 only.
++    /// the host reads them in place, at [`Vmm::silo_ring_address`] for
++    /// [`Vmm::silo_ring_size`] bytes; no exit per report. aarch64 only.
+     pub fn silo_ring(mut self, bytes: usize) -> Self {
+         self.silo_ring_size = Some(bytes);
+         self
+@@ -398,26 +399,17 @@ impl<'a> Vmm<'a> {
+         }
+     }
+ 
+-    /// The host address and length of the ring set with [`VmmBuilder::silo_ring`], mapped in
+-    /// this process for as long as the VM runs. The guest writes it at any time: read it with
+-    /// atomic loads and check every value before use.
+-    #[cfg_attr(feature = "ffi", ffier(skip))]
+-    pub fn silo_ring(&self) -> Option<(usize, usize)> {
+-        match &self.inner {
+-            #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
+-            VmmInner::Vmm { vmm, .. } => {
+-                use vm_memory::GuestMemoryBackend;
+-                let vmm = vmm.lock().unwrap();
+-                let (gpa, len) = vmm.arch_memory_info.silo_ring?;
+-                let host = vmm
+-                    .guest_memory
+-                    .get_host_address(vm_memory::GuestAddress(gpa))
+-                    .ok()?;
+-                Some((host as usize, len as usize))
+-            }
+-            #[allow(unreachable_patterns)]
+-            _ => None,
+-        }
++    /// The address, in this process, of the ring set with [`VmmBuilder::silo_ring`], or 0
++    /// when the VM has none. It stays mapped for as long as the VM runs. The guest writes it at
++    /// any time: read it with atomic loads and check every value before use.
++    pub fn silo_ring_address(&self) -> u64 {
++        self.silo_ring().map_or(0, |(address, _)| address as u64)
++    }
++
++    /// The length in bytes of the ring set with [`VmmBuilder::silo_ring`], or 0 when the VM
++    /// has none.
++    pub fn silo_ring_size(&self) -> u64 {
++        self.silo_ring().map_or(0, |(_, size)| size as u64)
+     }
+ 
+     pub fn run(self) {
+@@ -442,6 +434,29 @@ impl<'a> Vmm<'a> {
+     }
+ }
+ 
++impl<'a> Vmm<'a> {
++    /// The host address and length of the ring set with [`VmmBuilder::silo_ring`], mapped in
++    /// this process for as long as the VM runs. The guest writes it at any time: read it with
++    /// atomic loads and check every value before use.
++    pub fn silo_ring(&self) -> Option<(usize, usize)> {
++        match &self.inner {
++            #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
++            VmmInner::Vmm { vmm, .. } => {
++                use vm_memory::GuestMemoryBackend;
++                let vmm = vmm.lock().unwrap();
++                let (gpa, len) = vmm.arch_memory_info.silo_ring?;
++                let host = vmm
++                    .guest_memory
++                    .get_host_address(vm_memory::GuestAddress(gpa))
++                    .ok()?;
++                Some((host as usize, len as usize))
++            }
++            #[allow(unreachable_patterns)]
++            _ => None,
++        }
++    }
++}
++
+ #[cfg_attr(feature = "ffi", ffier::export)]
+ pub fn check_nested_virt() -> bool {
+     #[cfg(target_os = "macos")]

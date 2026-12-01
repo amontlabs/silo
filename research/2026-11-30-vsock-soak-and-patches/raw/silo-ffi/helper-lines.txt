@@ -1,0 +1,5 @@
+soak-helper +2.7ms: gvproxy started: pid 24929
+soak-helper +55.7ms: ring: 4194304 bytes at 0x1071f0000 in this process
+soak-helper +55.9ms: built: 4 vcpus, 4096 MiB, balloon replace, sync 2, vsock ports 6, net none, seed false
+soak-helper +42581.8ms: gvproxy started: pid 26289
+soak-helper +44579.0ms: control: shutdown -> success

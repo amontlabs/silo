@@ -1,0 +1,169 @@
+{
+ "helper": "/tmp/silo-r1-vsock/soak-t1/bin/soak-helper",
+ "helper_args": "",
+ "halfclose": {
+  "answered": 20,
+  "n": 20,
+  "end_ms_max": 17.9,
+  "end_ms_median": 0.8,
+  "each": [
+   {
+    "answer": true,
+    "answer_ms": 11.0,
+    "end_ms": 11.0
+   },
+   {
+    "answer": true,
+    "answer_ms": 17.9,
+    "end_ms": 17.9
+   },
+   {
+    "answer": true,
+    "answer_ms": 11.3,
+    "end_ms": 11.3
+   },
+   {
+    "answer": true,
+    "answer_ms": 0.7,
+    "end_ms": 0.7
+   },
+   {
+    "answer": true,
+    "answer_ms": 0.6,
+    "end_ms": 0.6
+   },
+   {
+    "answer": true,
+    "answer_ms": 0.7,
+    "end_ms": 0.8
+   },
+   {
+    "answer": true,
+    "answer_ms": 0.8,
+    "end_ms": 0.8
+   },
+   {
+    "answer": true,
+    "answer_ms": 0.8,
+    "end_ms": 0.8
+   },
+   {
+    "answer": true,
+    "answer_ms": 0.5,
+    "end_ms": 0.5
+   },
+   {
+    "answer": true,
+    "answer_ms": 0.8,
+    "end_ms": 0.8
+   },
+   {
+    "answer": true,
+    "answer_ms": 0.7,
+    "end_ms": 0.7
+   },
+   {
+    "answer": true,
+    "answer_ms": 0.6,
+    "end_ms": 0.7
+   },
+   {
+    "answer": true,
+    "answer_ms": 0.7,
+    "end_ms": 0.7
+   },
+   {
+    "answer": true,
+    "answer_ms": 0.7,
+    "end_ms": 0.7
+   },
+   {
+    "answer": true,
+    "answer_ms": 0.4,
+    "end_ms": 0.4
+   },
+   {
+    "answer": true,
+    "answer_ms": 0.7,
+    "end_ms": 0.8
+   },
+   {
+    "answer": true,
+    "answer_ms": 0.6,
+    "end_ms": 0.6
+   },
+   {
+    "answer": true,
+    "answer_ms": 0.7,
+    "end_ms": 0.7
+   },
+   {
+    "answer": true,
+    "answer_ms": 0.7,
+    "end_ms": 0.8
+   },
+   {
+    "answer": true,
+    "answer_ms": 0.8,
+    "end_ms": 0.8
+   }
+  ]
+ },
+ "sshlinger": {
+  "n": 10,
+  "ok": 10,
+  "ms_median": 278.3,
+  "ms_max": 492.9,
+  "each": [
+   {
+    "ok": true,
+    "ms": 258.2
+   },
+   {
+    "ok": true,
+    "ms": 370.6
+   },
+   {
+    "ok": true,
+    "ms": 491.1
+   },
+   {
+    "ok": true,
+    "ms": 303.9
+   },
+   {
+    "ok": true,
+    "ms": 278.3
+   },
+   {
+    "ok": true,
+    "ms": 492.9
+   },
+   {
+    "ok": true,
+    "ms": 255.1
+   },
+   {
+    "ok": true,
+    "ms": 196.4
+   },
+   {
+    "ok": true,
+    "ms": 143.2
+   },
+   {
+    "ok": true,
+    "ms": 275.0
+   }
+  ]
+ },
+ "backlog": {
+  "ok": 64
+ },
+ "sigpipe": {
+  "alive": true,
+  "after": 500,
+  "returncode": null
+ },
+ "stop_s": 2.287486709014047
+}

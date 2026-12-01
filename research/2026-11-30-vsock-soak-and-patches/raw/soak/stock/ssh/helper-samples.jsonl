@@ -1,0 +1,4 @@
+{"fds": 114, "footprint_mib": 1314.7, "what": "start", "vm": "s0", "t": 1796079563.938}
+{"fds": 138, "footprint_mib": 1326.7, "what": "after conc 1", "vm": "s0", "t": 1796079701.694}
+{"fds": 180, "footprint_mib": 1514.4, "what": "after conc 4", "vm": "s0", "t": 1796079767.961}
+{"fds": 181, "footprint_mib": 1515.5, "what": "end", "vm": "s0", "t": 1796079768.146}

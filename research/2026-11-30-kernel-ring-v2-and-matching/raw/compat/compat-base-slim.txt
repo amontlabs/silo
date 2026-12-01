@@ -1,0 +1,125 @@
+
+== kernel
+6.12.119
+root=/dev/vda1 rootfstype=ext4 rw console=hvc0 init=/lib/systemd/systemd lsm=landlock,lockdown,yama,bpf lockdown=integrity
+
+== systemd
+running
+Startup finished in 281ms (kernel) + 4.678s (userspace) = 4.960s 
+graphical.target reached after 4.642s in userspace.
+
+== critical chain
+The time when unit became active or started is printed after the "@" character.
+The time the unit took to start is printed after the "+" character.
+
+graphical.target @4.642s
+└─multi-user.target @4.642s
+  └─docker.service @3.966s +675ms
+    └─network-online.target @3.964s
+      └─systemd-networkd-wait-online.service @2.239s +1.724s
+        └─systemd-networkd.service @2.183s +50ms
+          └─systemd-networkd-resolve-hook.socket @2.177s +21us
+            └─network-pre.target @2.176s
+              └─netplan-configure.service @2.084s +90ms
+                └─local-fs.target @2.080s
+                  └─run-user-1000.mount @4.572s
+                    └─local-fs-pre.target @1.190s
+                      └─multipathd.service @1.138s +52ms
+                        └─systemd-remount-fs.service @1.027s +109ms
+                          └─systemd-journald.socket @973ms +39us
+                            └─system.slice @937ms
+                              └─-.slice @937ms
+
+== blame, top 12
+1.724s systemd-networkd-wait-online.service
+ 675ms docker.service
+ 538ms e2scrub_reap.service
+ 459ms networkd-dispatcher.service
+ 416ms containerd.service
+ 347ms dev-vda1.device
+ 238ms ModemManager.service
+ 225ms grub-initrd-fallback.service
+ 190ms apport.service
+ 163ms udisks2.service
+ 155ms grub2-common.service
+ 123ms chrony.service
+
+== cgroups
+cgroup2fs
+cpuset cpu io memory hugetlb pids
+
+== docker info
+server 29.1.3 storage overlayfs cgroup driver systemd cgroup v2 security [name=seccomp,profile=builtin name=cgroupns]
+no warnings
+
+== docker check-config (missing items only)
+Generally Necessary:
+Optional Features:
+- CONFIG_CGROUP_PERF: missing
+- CONFIG_NET_CLS_CGROUP: missing
+- CONFIG_IP_NF_TARGET_REDIRECT: missing
+- CONFIG_IP_SCTP: missing
+- CONFIG_IP_VS_NFCT: missing
+- CONFIG_IP_VS_PROTO_TCP: missing
+- CONFIG_IP_VS_PROTO_UDP: missing
+- CONFIG_IP_VS_RR: missing
+- CONFIG_SECURITY_SELINUX: missing
+- CONFIG_SECURITY_APPARMOR: missing
+- Network Drivers:
+      - CONFIG_CRYPTO_SEQIV: missing
+      - CONFIG_XFRM: missing
+      - CONFIG_XFRM_USER: missing
+      - CONFIG_XFRM_ALGO: missing
+      - CONFIG_INET_ESP: missing
+      - CONFIG_NETFILTER_XT_MATCH_BPF: missing
+    - CONFIG_NF_NAT_FTP: missing
+    - CONFIG_NF_CONNTRACK_FTP: missing
+    - CONFIG_NF_NAT_TFTP: missing
+    - CONFIG_NF_CONNTRACK_TFTP: missing
+- Storage Drivers:
+    - CONFIG_BTRFS_FS: missing
+    - CONFIG_BTRFS_FS_POSIX_ACL: missing
+    - /dev/zfs: missing
+    - zfs command: missing
+    - zpool command: missing
+Limits:
+
+== docker build --no-cache, with the network inside the build
+Step 3/3 : RUN echo built > /built
+ ---> Running in 09e1aa30122f
+ ---> Removed intermediate container 09e1aa30122f
+ ---> 42033fb03c56
+Successfully built 42033fb03c56
+Successfully tagged cb:latest
+rc=0
+
+== docker run on the bridge, port 18080 published
+hello from a container
+curl rc=0
+    inet 172.17.0.2/16 brd 172.17.255.255 scope global eth0
+<title>Example Domain</title>
+egress rc=0
+container cgroup: 0::/system.slice/docker-e69445cf838844bf0efad44a54c7977986a035c1070ad7797240f681e30f7726.scope
+ActiveState=active
+MemoryCurrent=524288
+CPUUsageNSec=36331000
+TasksCurrent=2
+
+== overlay2 mounts
+1
+
+== nat rules
+-P PREROUTING ACCEPT
+-P INPUT ACCEPT
+-P OUTPUT ACCEPT
+-P POSTROUTING ACCEPT
+-N DOCKER
+-A PREROUTING -m addrtype --dst-type LOCAL -j DOCKER
+-A OUTPUT ! -d 127.0.0.0/8 -m addrtype --dst-type LOCAL -j DOCKER
+-A POSTROUTING -s 172.17.0.0/16 ! -o docker0 -j MASQUERADE
+iptables v1.8.11 (nf_tables)
+
+== bridge netfilter
+net.bridge.bridge-nf-call-iptables = 1
+
+== done

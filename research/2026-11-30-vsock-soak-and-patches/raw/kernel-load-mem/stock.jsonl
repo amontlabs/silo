@@ -1,0 +1,2 @@
+{"label": "stock", "round": 0, "booted": true, "footprint_mib": 1391.5, "malloc_large": ["MALLOC_LARGE (empty)             156.5M   156.5M   156.5M       0K       0K       0K       0K        2         see MALLOC ZONE table below"], "helper": "/tmp/silo-r1-vsock/soak-base/bin/soak-helper"}
+{"label": "stock", "round": 1, "booted": true, "footprint_mib": 1361.8, "malloc_large": ["MALLOC_LARGE (empty)             156.5M       0K       0K   156.5M       0K       0K       0K        2         see MALLOC ZONE table below"], "helper": "/tmp/silo-r1-vsock/soak-base/bin/soak-helper"}

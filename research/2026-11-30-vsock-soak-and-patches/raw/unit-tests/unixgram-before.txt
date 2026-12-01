@@ -1,0 +1,5 @@
+test virtio::net::unixgram::tests::a_larger_buffer_set_by_the_caller_is_kept ... ok
+test virtio::net::unixgram::tests::a_handed_socket_carries_a_full_frame ... FAILED
+thread 'virtio::net::unixgram::tests::a_handed_socket_carries_a_full_frame' (11712147) panicked at src/devices/src/virtio/net/unixgram.rs:231:13:
+a 9000-byte frame
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 158 filtered out; finished in 0.00s

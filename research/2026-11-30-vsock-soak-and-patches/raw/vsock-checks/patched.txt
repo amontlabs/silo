@@ -1,0 +1,4 @@
+halfclose: {'answered': 20, 'n': 20, 'end_ms_max': 17.9, 'end_ms_median': 0.8}
+sshlinger: {'n': 10, 'ok': 10, 'ms_median': 278.3, 'ms_max': 492.9}
+backlog: {'ok': 64}
+sigpipe: {'alive': True, 'after': 500, 'returncode': None}

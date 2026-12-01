@@ -1,0 +1,8 @@
+ready: ['running', 'active']
+lock: taken after 0 s, load 71.08
+conc 1: 1000 done in 137.7 s, 1000 ok, 0 hang, 0 err
+conc 4: 1000 done in 66.3 s, 1000 ok, 0 hang, 0 err
+guest vsock sockets at the end: ['8', '      1 ESTAB', '      6 LISTEN', '      1 State', '']
+ssh              n=2000   ok=2000   hang=0    err=0    p50=159.764 p95=476.789 p99=747.469 max=1074.587
+ssh-guest-sockets n=1      ok=1      hang=0    err=0    p50=183.444 p95=183.444 p99=183.444 max=183.444
+ssh-ready        n=1      ok=1      hang=0    err=0    p50=1595.19 p95=1595.19 p99=1595.19 max=1595.19

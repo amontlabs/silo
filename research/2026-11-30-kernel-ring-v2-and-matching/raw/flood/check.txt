@@ -1,0 +1,11 @@
+drain process ring:      8083 records written,         0 dropped (0 gaps carrying 0), offered 0.00 million/s; peak fill 126 of 16384
+drain file    ring:  17707566 records written,         0 dropped (0 gaps carrying 0), offered 1.77 million/s; peak fill 31288 of 65536
+drain flood: 3541504 operations in 10.002 s, 354093 per second; the host's load 6.30
+drain spawn loop: 2000 of 2000 execs in the process ring, 2000 with all their arguments
+stop  process ring:      8059 records written,         0 dropped (0 gaps carrying 0), offered 0.00 million/s; peak fill 126 of 16384
+stop  file    ring:     65538 records written,   8400384 dropped (1 gaps carrying 8400384), offered 1.69 million/s; peak fill 31288 of 65536
+stop  flood: 1693184 operations in 5.002 s, 338497 per second; the host's load 7.45
+stop  spawn loop: 2000 of 2000 execs in the process ring, 2000 with all their arguments
+saved: process ring 16527 records in 22546 of 22546 slots, in order (bad: none); file ring 10674334 records in 17789329 of 17789329 slots (bad: none)
+process ring over the boot: gaps none, dropped by the kernel's count 0
+file ring over the boot: gaps [(17787880, 8400384)], dropped by the kernel's count 8400384
