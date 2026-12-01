@@ -1,14 +1,15 @@
 //! Every parser of bytes the engine did not write itself this run, fuzzed
 //! (`fuzz-untrusted-parsers`): the protocol's header and messages (a follow among them), the
-//! sealing of a call, validation of what reaches the core (a call's body, a URL a program asked
-//! to open, a clock), the saved state and the slots of the log, with their checksums made to
-//! hold again so the bytes behind them are read too, the record's segments, lines and head, a
-//! scope opened, verified and queried over them, its times, the receipts' lines, the names of
-//! the record's directories, and the vault's redaction of any text. Each target reads any bytes
-//! without a crash, a hang or a broken assertion, and what it reads whole it writes back the
-//! same. `zig build test` runs every target on its corpus; `zig build test-fuzz --fuzz` fuzzes
-//! them where the system supports it. Tests planted with a broken parser, check or redaction
-//! show the targets catch it (`check-must-catch-a-fault`).
+//! sealing of a call, validation of what reaches the core (a call's body, a host, held to how the
+//! C library reads addresses, a URL a program asked to open, a clock), the saved state and the
+//! slots of the log, with their checksums made to hold again so the bytes behind them are read
+//! too, the record's segments, lines and head, a scope opened, verified and queried over them,
+//! its times, the receipts' lines, the names of the record's directories, and the vault's
+//! redaction of any text. Each target reads any bytes without a crash, a hang or a broken
+//! assertion, and what it reads whole it writes back the same. `zig build test` runs every target
+//! on its corpus; `zig build test-fuzz --fuzz` fuzzes them where the system supports it. Tests
+//! planted with a broken parser, check or redaction show the targets catch it
+//! (`check-must-catch-a-fault`).
 //!
 //! Each format is also tested here on both sides of its limits, and round-trips.
 
@@ -583,16 +584,49 @@ fn checkUrl(comptime valid: fn ([]const u8) bool, url: []const u8) !void {
     for (url) |c| if (c <= 0x20 or c > 0x7e) return error.UrlWithByteNotPrintable;
 }
 
+/// The C library's reader of IPv4 addresses, which resolvers use: it takes decimal, octal and hex
+/// parts, and one to four of them.
+extern "c" fn inet_aton(cp: [*:0]const u8, inp: *[4]u8) c_int;
+
+/// Fails unless every host `valid` takes that `inet_aton` reads as an address is that address
+/// written in four decimal parts, and a public one: no other spelling of an address passes, and
+/// no loopback, private or link-local one.
+fn checkHost(comptime valid: fn ([]const u8) bool, host: []const u8) !void {
+    if (host.len > api.Host.capacity or !valid(host)) return;
+    var z: [api.Host.capacity + 1]u8 = undefined;
+    @memcpy(z[0..host.len], host);
+    z[host.len] = 0;
+    var addr: [4]u8 = undefined;
+    if (inet_aton(z[0..host.len :0].ptr, &addr) == 0) return;
+    var dotted: [16]u8 = undefined;
+    const canonical = try std.fmt.bufPrint(&dotted, "{d}.{d}.{d}.{d}", .{ addr[0], addr[1], addr[2], addr[3] });
+    if (!std.mem.eql(u8, canonical, host)) return error.HostIsAnotherSpellingOfAnAddress;
+    const a = addr[0];
+    const b = addr[1];
+    const local = a == 0 or a == 10 or a == 127 or a >= 224 or (a == 169 and b == 254) or
+        (a == 172 and b >= 16 and b <= 31) or (a == 192 and b == 168) or (a == 100 and b >= 64 and b <= 127);
+    if (local) return error.HostIsALocalAddress;
+}
+
+/// Fails unless `a` and `b` are the same input: the same fields, compared as the codec writes
+/// them. Their bytes are not compared: a union leaves the room its active case does not fill
+/// undefined, and it holds whatever the stack held there.
+fn expectSameInput(a: *const core.input.Input, b: *const core.input.Input) !void {
+    try testing.expectEqualSlices(u8, &api.digest(core.input.Body, &a.body), &api.digest(core.input.Body, &b.body));
+}
+
 fn fuzzValidate(_: void, smith: *Smith) anyerror!void {
     var buf: [api.body_size_max]u8 = undefined;
     const body = bytesOf(smith, &buf, 0x5601);
+    // A host: taken only when no resolver reads it as an address other than the one it says.
+    try checkHost(core.input.validHost, body[0..@min(body.len, api.Host.capacity)]);
     // A call's sealed body, as the core reads it: validated the same twice, or refused twice.
     const raw: core.input.Raw = .{ .frame = .{ .origin = .host, .header = header(.request, 1, 1, body), .sealed = body } };
     const first = core.input.validate(&raw);
     const second = core.input.validate(&raw);
     if (first) |a| {
         const b = try second;
-        try testing.expectEqualSlices(u8, std.mem.asBytes(&a.body), std.mem.asBytes(&b.body));
+        try expectSameInput(&a, &b);
     } else |err| try testing.expectError(err, second);
     // A URL a program asked to open: taken only when it is one.
     const url = body[0..@min(body.len, api.Url.capacity)];
@@ -615,7 +649,50 @@ test "fuzz: validation of a call's body, a URL a program asked to open, and a cl
     sealed_req.call = .{ .network = .{ .allow_host = .{ .computer = @fromBackingInt(1), .host = try api.Host.init("pypi.org") } } };
     try entry(&corpus, try api.encodeToBuffer(api.SealedRequest, &sealed_req, &out));
     for ([_][]const u8{ "https://login.example.com/cb?code=1", "http://a", "https://", "https://a b", "ftp://a", "https://a\x7f" }) |u| try entry(&corpus, u);
+    for (host_spellings) |h| try entry(&corpus, h);
     try testing.fuzz({}, fuzzValidate, .{ .corpus = corpus.items });
+}
+
+/// Names, and addresses spelled every way `inet_aton` reads them.
+const host_spellings = [_][]const u8{
+    "8.8.8.8",         "1.1.1.1",       "api.example.com", "0x7f.0x0.0x0.0x1",  "0x7f000001",
+    "0x7f.0x1",        "0177.0.0.0x1",  "0xa.0x0.0x0.0x1", "0xc0.0xa8.0x1.0x1", "0xa9.0xfe.0xa9.0xfe",
+    "0xa9fea9fe",      "127.1",         "2130706433",      "017700000001",      "a.0x1",
+    "0x8.0x8.0x8.0x8", "1password.com", "0x.example.com",
+};
+
+test "V1: an input validated twice is the same input, whatever the bytes no field of it holds" {
+    var out: [api.body_size_max]u8 = undefined;
+    const setup: api.SealedRequest = .{ .history = @fromBackingInt(9), .call = .{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } } };
+    const body = try api.encodeToBuffer(api.SealedRequest, &setup, &out);
+    const raw: core.input.Raw = .{ .frame = .{ .origin = .host, .header = header(.request, 1, 1, body), .sealed = body } };
+    const a = try core.input.validate(&raw);
+    var b = try core.input.validate(&raw);
+    // A short call leaves most of the room of the union of calls unused: what the stack held
+    // there before is no part of the input.
+    const setup_at = @intFromPtr(&b.body.request.call.computers_setup) - @intFromPtr(&b.body);
+    const unused = setup_at + @sizeOf(api.Setup) + 16;
+    try testing.expect(unused < setup_at + @sizeOf(core.input.SecretMeta));
+    std.mem.asBytes(&b.body)[unused] ^= 0xa5;
+    try expectSameInput(&a, &b);
+}
+
+test "AUDIT-A: no host taken is another spelling of an address, nor a local one" {
+    for (host_spellings) |h| try checkHost(core.input.validHost, h);
+}
+
+test "planted: a host check that takes an address spelled in hex is caught" {
+    // The check of before: a name is taken when its last label holds a letter, and `x` is one.
+    const takesHex = struct {
+        fn valid(host: []const u8) bool {
+            for (host) |c| if (!(std.ascii.isLower(c) or std.ascii.isDigit(c) or c == '.')) return false;
+            const last = host[(std.mem.lastIndexOfScalar(u8, host, '.') orelse 0)..];
+            for (last) |c| if (std.ascii.isLower(c)) return true;
+            return false;
+        }
+    }.valid;
+    try testing.expectError(error.HostIsAnotherSpellingOfAnAddress, checkHost(takesHex, "0x7f.0x0.0x0.0x1"));
+    try checkHost(core.input.validHost, "0x7f.0x0.0x0.0x1");
 }
 
 test "a URL on both sides of its limits" {
