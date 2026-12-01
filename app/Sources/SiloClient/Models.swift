@@ -116,6 +116,42 @@ public struct ComputerRow: Hashable, Sendable, Decodable {
     public let hosts: [String]
 }
 
+extension ComputerRow {
+    private enum Keys: String, CodingKey { case id, name, state, networkMode, lastCheckpoint, op, hosts }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: Keys.self)
+        id = try c.decode(UInt64.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        state = try c.decode(ComputerState.self, forKey: .state)
+        networkMode = try c.decode(NetworkMode.self, forKey: .networkMode)
+        lastCheckpoint = try c.decodeIfPresent(UInt64.self, forKey: .lastCheckpoint)
+        let parent = try ParentFields.decode(decoder)
+        parentComputer = parent.computer
+        parentCheckpoint = parent.checkpoint
+        op = try c.decodeIfPresent(UInt64.self, forKey: .op)
+        hosts = try c.decode([String].self, forKey: .hosts)
+    }
+}
+
+/// Reads `parent_computer` and `parent_checkpoint`. The engine writes both for a fork and neither
+/// for a computer set up from nothing (`engine/src/core/invariants.zig`): one without the other
+/// is refused, so no computer read names half a parent.
+enum ParentFields {
+    private enum Keys: String, CodingKey { case parentComputer, parentCheckpoint }
+
+    static func decode(_ decoder: any Decoder) throws -> (computer: UInt64?, checkpoint: UInt64?) {
+        let c = try decoder.container(keyedBy: Keys.self)
+        let computer = try c.decodeIfPresent(UInt64.self, forKey: .parentComputer)
+        let checkpoint = try c.decodeIfPresent(UInt64.self, forKey: .parentCheckpoint)
+        guard (computer == nil) == (checkpoint == nil) else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .parentCheckpoint, in: c, debugDescription: "parent computer and checkpoint differ in presence")
+        }
+        return (computer, checkpoint)
+    }
+}
+
 public struct SecretRow: Hashable, Sendable, Decodable {
     public let id: UInt64
     public let name: String
@@ -200,6 +236,24 @@ public struct ComputerSummary: Hashable, Sendable, Decodable {
     public let op: UInt64?
 }
 
+extension ComputerSummary {
+    private enum Keys: String, CodingKey { case id, name, state, networkMode, sshAlias, lastCheckpoint, op }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: Keys.self)
+        id = try c.decode(UInt64.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        state = try c.decode(ComputerState.self, forKey: .state)
+        networkMode = try c.decode(NetworkMode.self, forKey: .networkMode)
+        sshAlias = try c.decode(String.self, forKey: .sshAlias)
+        lastCheckpoint = try c.decodeIfPresent(UInt64.self, forKey: .lastCheckpoint)
+        let parent = try ParentFields.decode(decoder)
+        parentComputer = parent.computer
+        parentCheckpoint = parent.checkpoint
+        op = try c.decodeIfPresent(UInt64.self, forKey: .op)
+    }
+}
+
 public struct SshInfo: Hashable, Sendable, Decodable {
     public let sshAlias: String
     public let user: String
@@ -255,10 +309,29 @@ public struct RecordHead: Hashable, Sendable, Decodable {
     public let timeNs: Int64
 }
 
+/// Whether a record holds together. `ok` is true exactly when no line is named bad.
 public struct RecordVerify: Hashable, Sendable, Decodable {
     public let ok: Bool
     public let checkedLines: UInt64
     public let firstBadSeq: UInt64?
+}
+
+extension RecordVerify {
+    private enum Keys: String, CodingKey { case ok, checkedLines, firstBadSeq }
+
+    /// Refuses a verdict that says the record holds together and names a bad line, or says it
+    /// does not and names none: `engine/src/loop/server.zig` writes `first_bad_seq` exactly when
+    /// `ok` is false.
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: Keys.self)
+        ok = try c.decode(Bool.self, forKey: .ok)
+        checkedLines = try c.decode(UInt64.self, forKey: .checkedLines)
+        firstBadSeq = try c.decodeIfPresent(UInt64.self, forKey: .firstBadSeq)
+        guard ok == (firstBadSeq == nil) else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .firstBadSeq, in: c, debugDescription: "ok and first_bad_seq disagree")
+        }
+    }
 }
 
 public struct ReceiptSummary: Hashable, Sendable, Decodable {

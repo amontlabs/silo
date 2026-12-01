@@ -210,6 +210,35 @@ func json(_ text: String) -> Data { Data(text.utf8) }
         #expect(try SiloJSON.decode(RecordVerify.self, from: fixture("record_verify.json")) == RecordVerify(ok: true, checkedLines: 4, firstBadSeq: nil))
     }
 
+    /// `ok` is true exactly when no line is bad, as the engine writes it.
+    @Test func aVerifyNamesABadLineExactlyWhenItFails() throws {
+        let failed = try SiloJSON.decode(RecordVerify.self, from: json(#"{"v":2,"ok":false,"checked_lines":3,"first_bad_seq":4}"#))
+        #expect(!failed.ok && failed.firstBadSeq == 4)
+        for text in [
+            #"{"v":2,"ok":true,"checked_lines":3,"first_bad_seq":4}"#,
+            #"{"v":2,"ok":false,"checked_lines":3,"first_bad_seq":null}"#,
+            #"{"v":2,"ok":false,"checked_lines":3}"#,
+        ] {
+            #expect(throws: SiloError.self, "\(text)") { try SiloJSON.decode(RecordVerify.self, from: json(text)) }
+        }
+    }
+
+    /// A fork names both the computer and the checkpoint it came from, and a computer set up
+    /// from nothing names neither: one without the other is refused.
+    @Test func aParentIsBothFieldsOrNeither() throws {
+        for (computer, checkpoint) in [("1", "null"), ("null", "4")] {
+            let parent = #""parent_computer":\#(computer),"parent_checkpoint":\#(checkpoint)"#
+            let row = #"{"v":2,"id":2,"name":"b","state":"stopped","network_mode":"closed","last_checkpoint":null,\#(parent),"op":null,"hosts":[]}"#
+            #expect(throws: SiloError.self, "\(parent)") { try SiloJSON.decode(ComputerRow.self, from: json(row)) }
+            let summary = #"{"v":2,"id":2,"name":"b","state":"stopped","network_mode":"closed","ssh_alias":"silo-b","last_checkpoint":null,\#(parent),"op":null}"#
+            #expect(throws: SiloError.self, "\(parent)") { try SiloJSON.decode(ComputerSummary.self, from: json(summary)) }
+            let added = #"{"seq":3,"ends_input":true,"event":{"kind":"computer_added","data":{"computer":2,"name":"b","state":"setting_up","network_mode":"open",\#(parent),"op":8}}}"#
+            #expect(throws: SiloError.self, "\(parent)") { try FollowResult.decodeEvents(json(#"{"v":2,"events":[\#(added)]}"#)) }
+        }
+        let missing = #"{"v":2,"id":2,"name":"b","state":"stopped","network_mode":"closed","ssh_alias":"silo-b","last_checkpoint":null,"parent_computer":1,"op":null}"#
+        #expect(throws: SiloError.self) { try SiloJSON.decode(ComputerSummary.self, from: json(missing)) }
+    }
+
     @Test func everyOtherReadDecodes() throws {
         let computer = try SiloJSON.decode(ComputerSummary.self, from: json("""
         {"v":2,"id":1,"name":"main","state":"paused","network_mode":"open","ssh_alias":"silo-main",

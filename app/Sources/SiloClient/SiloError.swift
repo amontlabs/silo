@@ -48,8 +48,18 @@ public enum SiloErrorCode: Hashable, Sendable, CaseIterable {
     case socketPathTooLong
     case historyChanged
 
-    /// A number this build does not name.
-    case unknown(Int32)
+    /// A number this build does not name. Only `init(rawCode:)` makes one, so a number this
+    /// build names is always its own case, never `unknown`.
+    case unknown(UnknownCode)
+
+    /// A number no case of this build names.
+    public struct UnknownCode: Hashable, Sendable {
+        public let rawCode: Int32
+
+        fileprivate init(_ rawCode: Int32) {
+            self.rawCode = rawCode
+        }
+    }
 
     /// Every named code, without `unknown`.
     public static var allCases: [SiloErrorCode] {
@@ -110,7 +120,7 @@ public enum SiloErrorCode: Hashable, Sendable, CaseIterable {
 
     /// The code of a failed status. 0 is success and is no failure: it maps to `unknown(0)`.
     public init(rawCode: Int32) {
-        self = Self.byRaw[rawCode] ?? .unknown(rawCode)
+        self = Self.byRaw[rawCode] ?? .unknown(UnknownCode(rawCode))
     }
 
     /// The code the engine names in its JSON (`"driver_failed"`), or nil for a name it does not
@@ -121,7 +131,7 @@ public enum SiloErrorCode: Hashable, Sendable, CaseIterable {
     }
 
     public var rawCode: Int32 {
-        if case .unknown(let raw) = self { return raw }
+        if case .unknown(let unknown) = self { return unknown.rawCode }
         return Self.table.first { $0.code == self }?.raw ?? 0
     }
 
@@ -181,7 +191,7 @@ public enum SiloErrorCode: Hashable, Sendable, CaseIterable {
         case .invalidBuffer: "The app gave back memory Silo did not hand out. This is a bug in the app."
         case .socketPathTooLong: "The path to Silo's data folder is too long. Choose a shorter folder."
         case .historyChanged: "Silo's engine started a new history. Reconnecting to read the new state."
-        case .unknown(let raw): "Silo failed with code \(raw)."
+        case .unknown(let unknown): "Silo failed with code \(unknown.rawCode)."
         }
     }
 }

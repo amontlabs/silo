@@ -77,12 +77,23 @@ func onSmallStack<T: Sendable>(_ body: @escaping @Sendable () -> T) -> T? {
         let outside = try RecordLine.decode(line: Self.line(source: #"{"outside":"probe"}"#, kind: "computer_state", fields: #","computer_id":2,"state":"running""#))
         #expect(outside.kind == .other("computer_state"))
         #expect(try outside.engineEvent() == nil)
-        // Nor is a report, whatever its source says.
-        let report = try RecordLine.decode(line: Self.line(source: #"{"engine_event":3,"history":"\#(Self.history)"}"#, is: "report", kind: "computer_state", fields: #","computer_id":2,"state":"running""#))
-        #expect(report.kind == .event(.computerState))
-        #expect(try report.engineEvent() == nil)
         let fact = try RecordLine.decode(line: Self.line(source: #"{"engine_event":3,"history":"\#(Self.history)"}"#, kind: "computer_state", fields: #","computer_id":2,"state":"running""#))
         #expect(try fact.engineEvent() == .computerState(computer: 2, state: .running))
+    }
+
+    /// The recorder writes every engine event as a fact: a line that says an engine event is a
+    /// report is refused, so no line read is both.
+    @Test func anEngineEventIsAlwaysAFact() throws {
+        let source = #"{"engine_event":3,"history":"\#(Self.history)"}"#
+        #expect(throws: SiloError.decodingFailed("RecordLine: an engine event that is a report")) {
+            try RecordLine.decode(line: Self.line(source: source, is: "report", kind: "computer_state", fields: #","computer_id":2,"state":"running""#))
+        }
+        #expect(throws: SiloError.self) {
+            try RecordLine.decode(line: Self.line(source: #"{"engine_event":3}"#, is: "report", kind: "report"))
+        }
+        // From outside, a report stays a report.
+        let report = try RecordLine.decode(line: Self.line(source: #"{"outside":"probe"}"#, is: "report", kind: "report"))
+        #expect(report.is == .report && report.kind == .report)
     }
 
     @Test func onlyAnEventsOwnKindFieldIsRenamedBack() throws {

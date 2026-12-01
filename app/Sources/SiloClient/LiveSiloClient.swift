@@ -33,8 +33,11 @@ public final class LiveSiloClient: SiloClientProtocol {
 
     /// A read: its JSON, its buffer freed whatever the status.
     private func read(_ call: (UInt64, UnsafeMutablePointer<SiloBuf>) -> SiloStatus) throws(SiloError) -> Data {
-        let raw = try handle.openRaw()
-        return try SiloLibrary.withActiveCall { () throws(SiloError) -> Data in
+        try read(raw: handle.openRaw(), call)
+    }
+
+    private func read(raw: UInt64, _ call: (UInt64, UnsafeMutablePointer<SiloBuf>) -> SiloStatus) throws(SiloError) -> Data {
+        try SiloLibrary.withActiveCall { () throws(SiloError) -> Data in
             var out = emptyBuf
             let status = call(raw, &out)
             SiloLibrary.afterCall()
@@ -358,25 +361,33 @@ public final class LiveSiloClient: SiloClientProtocol {
     public func receiptsExport(
         receipt: UInt64, format: ExportFormat, includeRecord: Bool, includeDiffs: Bool, destPath: String?
     ) throws(SiloError) -> ExportOutput {
-        let dest = destPath ?? ""
-        let data = try read { h, out in
-            withSiloStr(dest) {
-                silo_receipts_export(h, receipt, format.rawCode, includeRecord, includeDiffs, $0, out)
-            }
+        try export(destPath) { h, dest, out in
+            silo_receipts_export(h, receipt, format.rawCode, includeRecord, includeDiffs, dest, out)
         }
-        return try ExportOutput.decode(data, wroteToPath: !dest.isEmpty)
     }
 
     public func receiptsExportBetween(
         computer: UInt64, from: UInt64, to: UInt64, format: ExportFormat, includeRecord: Bool, includeDiffs: Bool,
         destPath: String?
     ) throws(SiloError) -> ExportOutput {
-        let dest = destPath ?? ""
-        let data = try read { h, out in
-            withSiloStr(dest) {
-                silo_receipts_export_between(h, computer, from, to, format.rawCode, includeRecord, includeDiffs, $0, out)
-            }
+        try export(destPath) { h, dest, out in
+            silo_receipts_export_between(h, computer, from, to, format.rawCode, includeRecord, includeDiffs, dest, out)
         }
-        return try ExportOutput.decode(data, wroteToPath: !dest.isEmpty)
+    }
+
+    /// An export, to `destPath` or, when it is nil, back as text. The library reads a path of no
+    /// bytes as no destination, so an empty `destPath` is refused here rather than sent: an
+    /// export asked for a file never comes back as text. A closed handle is reported first.
+    private func export(
+        _ destPath: String?, _ call: (UInt64, SiloStr, UnsafeMutablePointer<SiloBuf>) -> SiloStatus
+    ) throws(SiloError) -> ExportOutput {
+        let raw = try handle.openRaw()
+        guard let destPath else {
+            let data = try read(raw: raw) { h, out in call(h, SiloStr(ptr: nil, len: 0), out) }
+            return try ExportOutput.decode(data, wroteToPath: false)
+        }
+        guard !destPath.isEmpty else { throw .failed(.invalidArgument, message: "destPath is empty") }
+        let data = try read(raw: raw) { h, out in withSiloStr(destPath) { call(h, $0, out) } }
+        return try ExportOutput.decode(data, wroteToPath: true)
     }
 }

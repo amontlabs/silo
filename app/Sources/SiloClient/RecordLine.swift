@@ -146,7 +146,8 @@ public enum RecordSource: Hashable, Sendable {
     case outside(String)
 }
 
-/// One stored line of the record, as `engine/src/recorder/recorder.zig` writes it.
+/// One stored line of the record, as `engine/src/recorder/recorder.zig` writes it. A line whose
+/// source is an engine event is a fact, and only such a line names an engine event's kind.
 public struct RecordLine: Hashable, Sendable {
     /// The version every stored line is written with. It is the record's own, not the
     /// protocol's: lines keep it so that old records stay readable (`old-records-stay-readable`).
@@ -252,12 +253,15 @@ public struct RecordLine: Hashable, Sendable {
         guard let isText = object["is"]?.stringValue, let isValue = RecordLineIs(rawValue: isText) else {
             throw fail("no is")
         }
+        let fromEngine = if case .engineEvent = source { true } else { false }
+        // The recorder writes every engine event as a fact.
+        guard !fromEngine || isValue == .fact else { throw fail("an engine event that is a report") }
         guard let kindText = object["kind"]?.stringValue else { throw fail("no kind") }
         return RecordLine(
             v: Int(vNumber), seq: seq, prev: prev,
             time: Date(timeIntervalSince1970: TimeInterval(timeNs) / 1_000_000_000),
             timeString: timeString, timeNs: timeNs, computer: scope, source: source, is: isValue,
-            kind: RecordLineKind(rawValue: kindText, fromEngine: { if case .engineEvent = source { true } else { false } }()),
+            kind: RecordLineKind(rawValue: kindText, fromEngine: fromEngine),
             fields: object.filter { !commonKeys.contains($0.key) },
             raw: line)
     }

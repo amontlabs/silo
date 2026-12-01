@@ -246,3 +246,19 @@ public struct FollowResult: Hashable, Sendable {
         try SiloJSON.decode(Events.self, from: data).events
     }
 }
+
+extension SiloEvent.ComputerAdded {
+    private enum Keys: String, CodingKey { case computer, name, state, networkMode, op }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: Keys.self)
+        computer = try c.decode(UInt64.self, forKey: .computer)
+        name = try c.decode(String.self, forKey: .name)
+        state = try c.decode(ComputerState.self, forKey: .state)
+        networkMode = try c.decode(NetworkMode.self, forKey: .networkMode)
+        let parent = try ParentFields.decode(decoder)
+        parentComputer = parent.computer
+        parentCheckpoint = parent.checkpoint
+        op = try c.decodeIfPresent(UInt64.self, forKey: .op)
+    }
+}
