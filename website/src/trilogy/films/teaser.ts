@@ -4,189 +4,189 @@ const LS = (meta: SceneMeta, i: number) => (meta.lines[i] ? meta.lines[i].localS
 const LE = (meta: SceneMeta, i: number) => (meta.lines[i] ? meta.lines[i].localEnd : meta.duration);
 
 export const TEASER_TIMELINE: TimelineData = {
-  title: 'Silo — First Sight',
-  scenes: [
+  "title": "Silo · First Sight",
+  "scenes": [
     {
-      index: 0,
-      id: 'hook',
-      title: 'Auto-mode on your laptop',
-      start: 0.0,
-      end: 11.9033,
-      duration: 11.9033,
-      lines: [
+      "index": 0,
+      "id": "hook",
+      "title": "Inside the agent's reach",
+      "start": 0.0,
+      "end": 11.4318,
+      "duration": 11.4318,
+      "lines": [
         {
-          index: 0,
-          text: "Today's coding agents run on auto-mode — asking an uncertain model to police itself inside your own laptop.",
-          start: 0.35,
-          end: 6.6246,
-          localStart: 0.35,
-          localEnd: 6.6246,
-          duration: 6.2746,
+          "index": 0,
+          "text": "Today's agent tooling runs classifiers inside your machine, or trusts hooks the agent controls.",
+          "start": 0.35,
+          "end": 5.7149,
+          "localStart": 0.35,
+          "localEnd": 5.7149,
+          "duration": 5.3649
         },
         {
-          index: 1,
-          text: 'It blocks normal work, burns tokens, and still gets tricked on the one command that matters.',
-          start: 6.8046,
-          end: 11.6033,
-          localStart: 6.8046,
-          localEnd: 11.6033,
-          duration: 4.7987,
-        },
-      ],
+          "index": 1,
+          "text": "Classifiers block normal work and get tricked, while in-guest rules sit inside the agent's reach.",
+          "start": 5.8949,
+          "end": 11.1318,
+          "localStart": 5.8949,
+          "localEnd": 11.1318,
+          "duration": 5.2369
+        }
+      ]
     },
     {
-      index: 1,
-      id: 'flip',
-      title: 'Move guarantees outside',
-      start: 11.9033,
-      end: 18.2476,
-      duration: 6.3443,
-      lines: [
+      "index": 1,
+      "id": "flip",
+      "title": "Deterministic primitives outside",
+      "start": 11.4318,
+      "end": 19.3958,
+      "duration": 7.964,
+      "lines": [
         {
-          index: 0,
-          text: 'Silo flips the model.',
-          start: 12.2033,
-          end: 13.4543,
-          localStart: 0.3,
-          localEnd: 1.551,
-          duration: 1.251,
+          "index": 0,
+          "text": "Silo changes where control lives.",
+          "start": 11.7318,
+          "end": 13.4613,
+          "localStart": 0.3,
+          "localEnd": 2.0296,
+          "duration": 1.7296
         },
         {
-          index: 1,
-          text: 'Treat every agent as untrusted, and move every guarantee outside its reach.',
-          start: 13.6343,
-          end: 17.9476,
-          localStart: 1.731,
-          localEnd: 6.0443,
-          duration: 4.3133,
-        },
-      ],
+          "index": 1,
+          "text": "Treat every agent as untrusted, and run deterministic primitives strictly outside its reach.",
+          "start": 13.6413,
+          "end": 19.0958,
+          "localStart": 2.2096,
+          "localEnd": 7.664,
+          "duration": 5.4545
+        }
+      ]
     },
     {
-      index: 2,
-      id: 'computers',
-      title: 'macOS and Linux desktops',
-      start: 18.2476,
-      end: 28.9507,
-      duration: 10.7031,
-      lines: [
+      "index": 2,
+      "id": "computers",
+      "title": "macOS and Linux computers",
+      "start": 19.3958,
+      "end": 31.2509,
+      "duration": 11.8551,
+      "lines": [
         {
-          index: 0,
-          text: 'Full macOS and Linux computers with real desktops, native to your Mac.',
-          start: 18.5476,
-          end: 22.7727,
-          localStart: 0.3,
-          localEnd: 4.5251,
-          duration: 4.2251,
+          "index": 0,
+          "text": "Run your usual agents and tools in isolated macOS and Linux computers, with real desktops.",
+          "start": 19.6958,
+          "end": 25.4687,
+          "localStart": 0.3,
+          "localEnd": 6.0729,
+          "duration": 5.7729
         },
         {
-          index: 1,
-          text: 'Full access and zero prompts inside — without ever touching your mouse, your keys, or your host files.',
-          start: 22.9527,
-          end: 28.6507,
-          localStart: 4.7051,
-          localEnd: 10.4031,
-          duration: 5.6981,
-        },
-      ],
+          "index": 1,
+          "text": "Agents get full access inside, without ever touching your mouse, your keys, or your host files.",
+          "start": 25.6487,
+          "end": 30.9509,
+          "localStart": 6.2529,
+          "localEnd": 11.5551,
+          "duration": 5.3022
+        }
+      ]
     },
     {
-      index: 3,
-      id: 'truth',
-      title: 'Record, rules and precautions',
-      start: 28.9507,
-      end: 41.241,
-      duration: 12.2903,
-      lines: [
+      "index": 3,
+      "id": "truth",
+      "title": "Record, rules and precautions",
+      "start": 31.2509,
+      "end": 43.3911,
+      "duration": 12.1402,
+      "lines": [
         {
-          index: 0,
-          text: 'From outside, Silo keeps an immutable record of every model call and live disk write.',
-          start: 29.2508,
-          end: 34.1126,
-          localStart: 0.3,
-          localEnd: 5.1619,
-          duration: 4.8619,
+          "index": 0,
+          "text": "From outside, Silo keeps an immutable record of every model call and live disk write.",
+          "start": 31.5509,
+          "end": 36.4127,
+          "localStart": 0.3,
+          "localEnd": 5.1619,
+          "duration": 4.8619
         },
         {
-          index: 1,
-          text: 'Exact facts trigger hard rules. Uncertain guesses can only hold, checkpoint, or pause — never grant or destroy.',
-          start: 34.2926,
-          end: 40.941,
-          localStart: 5.3419,
-          localEnd: 11.9903,
-          duration: 6.6484,
-        },
-      ],
+          "index": 1,
+          "text": "Exact facts trigger hard rules. Uncertain guesses can only hold, checkpoint, or pause, never grant or destroy.",
+          "start": 36.5927,
+          "end": 43.0911,
+          "localStart": 5.3419,
+          "localEnd": 11.8402,
+          "duration": 6.4984
+        }
+      ]
     },
     {
-      index: 4,
-      id: 'scale',
-      title: 'Rewind, forks, recipes and extensions',
-      start: 41.241,
-      end: 51.9119,
-      duration: 10.6709,
-      lines: [
+      "index": 4,
+      "id": "scale",
+      "title": "Rewind, forks, recipes and extensions",
+      "start": 43.3911,
+      "end": 53.4894,
+      "duration": 10.0983,
+      "lines": [
         {
-          index: 0,
-          text: 'Rewind a whole computer in one click. Fork experiments in seconds.',
-          start: 41.541,
-          end: 45.3154,
-          localStart: 0.3,
-          localEnd: 4.0744,
-          duration: 3.7744,
+          "index": 0,
+          "text": "Rewind a whole computer in one click, or fork a peer computer in seconds.",
+          "start": 43.6911,
+          "end": 47.6658,
+          "localStart": 0.3,
+          "localEnd": 4.2747,
+          "duration": 3.9747
         },
         {
-          index: 1,
-          text: 'Share plain-text recipes, and add isolated extensions — from spend budgets to guardrails you build yourself.',
-          start: 45.4954,
-          end: 51.6119,
-          localStart: 4.2544,
-          localEnd: 10.3709,
-          duration: 6.1165,
-        },
-      ],
+          "index": 1,
+          "text": "Share plain-text recipes, and build isolated extensions upon a small composable base.",
+          "start": 47.8458,
+          "end": 53.1894,
+          "localStart": 4.4547,
+          "localEnd": 9.7983,
+          "duration": 5.3436
+        }
+      ]
     },
     {
-      index: 5,
-      id: 'close',
-      title: 'Summary',
-      start: 51.9119,
-      end: 59.385,
-      duration: 7.4731,
-      lines: [
+      "index": 5,
+      "id": "close",
+      "title": "Summary",
+      "start": 53.4894,
+      "end": 60.9625,
+      "duration": 7.4731,
+      "lines": [
         {
-          index: 0,
-          text: 'Let your agents run at full speed, with your rules enforced from outside.',
-          start: 52.2619,
-          end: 55.985,
-          localStart: 0.35,
-          localEnd: 4.0731,
-          duration: 3.7231,
-        },
-      ],
-    },
+          "index": 0,
+          "text": "Let your agents run at full speed, with your rules enforced from outside.",
+          "start": 53.8394,
+          "end": 57.5625,
+          "localStart": 0.35,
+          "localEnd": 4.0731,
+          "duration": 3.7231
+        }
+      ]
+    }
   ],
-  totalDuration: 59.385,
-  audioDuration: 59.835,
+  "totalDuration": 60.9625,
+  "audioDuration": 61.4125
 };
 
 export const TEASER_SUBTITLES: SubtitleCue[] = [
-  { start: 0.35, end: 2.67, text: "Today's coding agents run on auto-mode", index: 1 },
-  { start: 2.69, end: 6.55, text: 'asking an uncertain model to police itself inside your own laptop.', index: 2 },
-  { start: 6.805, end: 9.01, text: 'It blocks normal work, burns tokens,', index: 3 },
-  { start: 9.03, end: 11.66, text: 'and still gets tricked on the one command that matters.', index: 4 },
-  { start: 12.203, end: 13.52, text: 'Silo flips the model.', index: 5 },
-  { start: 13.634, end: 18.0, text: 'Treat every agent as untrusted, and move every guarantee outside its reach.', index: 6 },
-  { start: 18.56, end: 22.68, text: 'Full macOS and Linux computers with real desktops, native to your Mac.', index: 7 },
-  { start: 22.96, end: 27.53, text: 'Full access and zero prompts inside — without ever touching your mouse, your keys,', index: 8 },
-  { start: 27.55, end: 28.69, text: 'or your host files.', index: 9 },
-  { start: 29.26, end: 34.12, text: 'From outside, Silo keeps an immutable record of every model call and live disk write.', index: 10 },
-  { start: 34.293, end: 36.18, text: 'Exact facts trigger hard rules.', index: 11 },
-  { start: 36.2, end: 40.92, text: 'Uncertain guesses can only hold, checkpoint, or pause — never grant or destroy.', index: 12 },
-  { start: 41.541, end: 45.37, text: 'Rewind a whole computer in one click. Fork experiments in seconds.', index: 13 },
-  { start: 45.495, end: 48.9, text: 'Share plain-text recipes, and add isolated extensions', index: 14 },
-  { start: 48.92, end: 51.55, text: 'from spend budgets to guardrails you build yourself.', index: 15 },
-  { start: 52.262, end: 55.97, text: 'Let your agents run at full speed, with your rules enforced from outside.', index: 16 },
+  { start: 0.35, end: 3.58, text: "Today's agent tooling runs classifiers inside your machine,", index: 1 },
+  { start: 3.6, end: 5.76, text: "or trusts hooks the agent controls.", index: 2 },
+  { start: 5.8949, end: 8.41, text: "Classifiers block normal work and get tricked,", index: 3 },
+  { start: 8.43, end: 11.19, text: "while in-guest rules sit inside the agent's reach.", index: 4 },
+  { start: 11.7318, end: 13.51, text: "Silo changes where control lives.", index: 5 },
+  { start: 13.6413, end: 15.57, text: "Treat every agent as untrusted,", index: 6 },
+  { start: 15.59, end: 19.15, text: "and run deterministic primitives strictly outside its reach.", index: 7 },
+  { start: 19.6958, end: 25.52, text: "Run your usual agents and tools in isolated macOS and Linux computers, with real desktops.", index: 8 },
+  { start: 25.6487, end: 29.88, text: "Agents get full access inside, without ever touching your mouse, your keys,", index: 9 },
+  { start: 29.9, end: 30.99, text: "or your host files.", index: 10 },
+  { start: 31.5509, end: 36.42, text: "From outside, Silo keeps an immutable record of every model call and live disk write.", index: 11 },
+  { start: 36.5927, end: 38.44, text: "Exact facts trigger hard rules.", index: 12 },
+  { start: 38.46, end: 43.07, text: "Uncertain guesses can only hold, checkpoint, or pause, never grant or destroy.", index: 13 },
+  { start: 43.6911, end: 47.73, text: "Rewind a whole computer in one click, or fork a peer computer in seconds.", index: 14 },
+  { start: 47.8458, end: 53.22, text: "Share plain-text recipes, and build isolated extensions upon a small composable base.", index: 15 },
+  { start: 53.8394, end: 57.55, text: "Let your agents run at full speed, with your rules enforced from outside.", index: 16 },
 ];
 
 export const teaserFilm: FilmModule = {
@@ -195,7 +195,7 @@ export const teaserFilm: FilmModule = {
   subtitles: TEASER_SUBTITLES,
   blueprint: false,
   xfade: 0.68,
-  previewTime: 26.8,
+  previewTime: 28.0,
   idleAnimated: false,
   poster(root: HTMLElement, E: StageEngineApi) {
     root.innerHTML = `
@@ -469,7 +469,7 @@ export const teaserFilm: FilmModule = {
 
       root.innerHTML = `
         <div id="h-hdr" style="position:absolute;top:74px;left:110px;right:110px;text-align:center;">
-          <h2 class="st-serif" style="font-size:60px;">Auto-mode polices agents <span style="color:var(--st-bad);">inside your laptop.</span></h2>
+          <h2 class="st-serif" style="font-size:60px;">Policing agents <span style="color:var(--st-bad);">inside the environment.</span></h2>
         </div>
 
         <div id="h-laptop" class="st-card" style="position:absolute;left:130px;top:204px;width:1660px;height:664px;padding:30px 38px;border-color:var(--st-bad-border);overflow:hidden;display:flex;flex-direction:column;">
@@ -482,9 +482,10 @@ export const teaserFilm: FilmModule = {
                 <i style="width:12px;height:12px;border-radius:50%;background:var(--st-svg-chrome-dot);display:block;"></i>
                 <i style="width:12px;height:12px;border-radius:50%;background:var(--st-svg-chrome-dot);display:block;"></i>
               </span>
-              <span class="st-mono" style="font-size:19px;color:var(--st-muted);letter-spacing:0.06em;">YOUR MAC</span>
+              <span class="st-mono" style="font-size:19px;color:var(--st-muted);letter-spacing:0.06em;">YOUR MACHINE</span>
             </div>
             <div style="display:flex;gap:10px;">
+              <span class="st-pill st-pill-muted">in-guest hooks</span>
               <span class="st-pill st-pill-muted">~/.ssh</span>
               <span class="st-pill st-pill-muted">.env</span>
               <span class="st-pill st-pill-muted">host files</span>
@@ -589,11 +590,11 @@ export const teaserFilm: FilmModule = {
       root.innerHTML = `
         <div style="position:absolute;inset:0;display:grid;grid-template-columns:0.92fr 1.18fr;align-items:center;padding:70px 120px 100px 120px;gap:40px;">
           <div id="f-copy">
-            <h2 class="st-serif" style="font-size:74px;line-height:1.1;margin-bottom:36px;">Silo flips <span class="st-serif-gold">the model.</span></h2>
+            <h2 class="st-serif" style="font-size:74px;line-height:1.1;margin-bottom:36px;">Control moves <span class="st-serif-gold">outside their reach.</span></h2>
             <div id="f-pills" style="display:flex;flex-direction:column;align-items:flex-start;gap:16px;">
-              <span class="st-pill st-pill-ok" style="font-size:20px;padding:11px 22px;">${E.svgIcon('shield', 19, 'var(--st-ok)')} Hard rules outside</span>
-              <span class="st-pill st-pill-amber" style="font-size:20px;padding:11px 22px;">${E.svgIcon('filetext', 19, 'var(--st-accent-hi)')} Immutable outside record</span>
-              <span class="st-pill st-pill-info" style="font-size:20px;padding:11px 22px;">${E.svgIcon('key', 19, 'var(--st-info)')} Wire secret swap</span>
+              <span class="st-pill st-pill-ok" style="font-size:20px;padding:11px 22px;">${E.svgIcon('shield', 19, 'var(--st-ok)')} Exact boundary rules</span>
+              <span class="st-pill st-pill-amber" style="font-size:20px;padding:11px 22px;">${E.svgIcon('filetext', 19, 'var(--st-accent-hi)')} Untamperable outside record</span>
+              <span class="st-pill st-pill-info" style="font-size:20px;padding:11px 22px;">${E.svgIcon('key', 19, 'var(--st-info)')} Off-computer secrets</span>
             </div>
           </div>
 
@@ -612,14 +613,14 @@ export const teaserFilm: FilmModule = {
               <rect id="f-outer-ring" x="58" y="48" width="710" height="624" rx="36" fill="none" stroke="var(--st-accent)" stroke-width="3"/>
 
               <g id="f-out-lbl">
-                <rect x="248" y="23" width="330" height="50" rx="25" fill="var(--st-svg-amber)" stroke="var(--st-accent)" stroke-width="1.6"/>
-                <text x="413" y="55" text-anchor="middle" fill="var(--st-accent-hi)" font-family="IBM Plex Mono" font-size="20" font-weight="500" letter-spacing="1.2">SILO · OUTSIDE</text>
+                <rect x="208" y="23" width="410" height="50" rx="25" fill="var(--st-svg-amber)" stroke="var(--st-accent)" stroke-width="1.6"/>
+                <text x="413" y="55" text-anchor="middle" fill="var(--st-accent-hi)" font-family="IBM Plex Mono" font-size="20" font-weight="500" letter-spacing="1.2">SILO · PRIMITIVES OUTSIDE</text>
               </g>
 
               <g id="f-inner">
                 <rect x="172" y="168" width="480" height="384" rx="24" fill="var(--st-svg-surface)" stroke="var(--st-line-hi)" stroke-width="2" stroke-dasharray="8 6"/>
-                <text x="412" y="300" text-anchor="middle" fill="var(--st-ink)" font-size="40" font-weight="500">Untrusted Agent</text>
-                <text x="412" y="348" text-anchor="middle" fill="var(--st-muted)" font-size="24">Full access · 0 prompts</text>
+                <text x="412" y="300" text-anchor="middle" fill="var(--st-ink)" font-size="40" font-weight="500">Isolated Computer</text>
+                <text x="412" y="348" text-anchor="middle" fill="var(--st-muted)" font-size="24">Your usual tools · full access</text>
 
                 <rect x="236" y="398" width="352" height="58" rx="12" fill="var(--st-bad-wash)" stroke="var(--st-bad-border)"/>
                 <text x="412" y="434" text-anchor="middle" fill="var(--st-bad)" font-family="IBM Plex Mono" font-size="20">cannot reach Silo</text>
@@ -710,7 +711,7 @@ export const teaserFilm: FilmModule = {
                 <div id="c-t1"><span style="color:var(--st-ok);">$</span> npm test &amp;&amp; docker compose up -d</div>
                 <div id="c-t2" style="color:var(--st-ok);">✓ 148 tests passed · :3000</div>
                 <div id="c-t3" style="margin-top:14px;"><span style="color:var(--st-ok);">$</span> sudo apt-get install -y sqlite3</div>
-                <div id="c-t4" style="color:var(--st-accent-hi);">✓ 0 approval prompts</div>
+                <div id="c-t4" style="color:var(--st-accent-hi);">✓ sqlite3 installed · full access</div>
               </div>
               <div>
                 <div style="display:flex;justify-content:space-between;font-size:19px;color:var(--st-muted);margin-bottom:10px;">
@@ -881,7 +882,7 @@ export const teaserFilm: FilmModule = {
               <div style="display:flex;flex-wrap:wrap;gap:14px;">
                 <span class="st-pill st-pill-ok" style="font-size:19px;padding:11px 20px;">Open / Limited / Closed</span>
                 <span class="st-pill st-pill-ok" style="font-size:19px;padding:11px 20px;">Allow · Hold · Deny</span>
-                <span class="st-pill st-pill-info" style="font-size:19px;padding:11px 20px;">Wire Secret Swap</span>
+                <span class="st-pill st-pill-info" style="font-size:19px;padding:11px 20px;">Off-computer secrets</span>
               </div>
             </div>
 
@@ -971,13 +972,13 @@ export const teaserFilm: FilmModule = {
               <path id="s-fk-1" d="M 192 95 C 320 95, 350 48, 476 48" fill="none" stroke="var(--st-info)" stroke-width="3.2"/>
               <path id="s-fk-2" d="M 192 95 C 320 95, 350 142, 476 142" fill="none" stroke="var(--st-ok)" stroke-width="3.2"/>
               <rect x="28" y="64" width="164" height="62" rx="14" fill="var(--st-svg-surface)" stroke="var(--st-line-hi)" stroke-width="1.8"/>
-              <text x="110" y="102" text-anchor="middle" fill="var(--st-ink)" font-family="IBM Plex Mono" font-size="20">main</text>
+              <text x="110" y="102" text-anchor="middle" fill="var(--st-ink)" font-family="IBM Plex Mono" font-size="20">api-dev</text>
 
               <rect x="476" y="18" width="256" height="60" rx="14" fill="var(--st-svg-info)" stroke="var(--st-info-border)" stroke-width="1.6"/>
-              <text x="604" y="55" text-anchor="middle" fill="var(--st-info)" font-family="IBM Plex Mono" font-size="19">fork-a</text>
+              <text x="604" y="55" text-anchor="middle" fill="var(--st-info)" font-family="IBM Plex Mono" font-size="19">fork-a · peer</text>
 
               <rect x="476" y="112" width="256" height="60" rx="14" fill="var(--st-svg-ok)" stroke="var(--st-ok-border)" stroke-width="1.6"/>
-              <text x="604" y="149" text-anchor="middle" fill="var(--st-ok)" font-family="IBM Plex Mono" font-size="19">fork-b → main</text>
+              <text x="604" y="149" text-anchor="middle" fill="var(--st-ok)" font-family="IBM Plex Mono" font-size="19">fork-b · compare</text>
             </svg>
           </div>
 
@@ -1001,16 +1002,16 @@ export const teaserFilm: FilmModule = {
             </div>
             <div style="display:flex;flex-direction:column;gap:14px;">
               <div class="st-well" style="padding:18px 22px;display:flex;justify-content:space-between;align-items:center;">
-                <span style="font-size:19px;font-weight:500;">Spend Budgets</span>
-                <span class="st-pill st-pill-ok">built-in</span>
+                <span style="font-size:19px;font-weight:500;">Spend budgets</span>
+                <span class="st-pill st-pill-ok">ships with Silo</span>
               </div>
               <div class="st-well" style="padding:18px 22px;display:flex;justify-content:space-between;align-items:center;">
-                <span style="font-size:19px;font-weight:500;">Package-Age Rules</span>
-                <span class="st-pill st-pill-ok">built-in</span>
+                <span style="font-size:19px;font-weight:500;">Claims vs. facts</span>
+                <span class="st-pill st-pill-violet">extension</span>
               </div>
               <div class="st-well" style="padding:18px 22px;display:flex;justify-content:space-between;align-items:center;">
-                <span style="font-size:19px;font-weight:500;">Custom Guardrails</span>
-                <span class="st-pill st-pill-violet">own VM</span>
+                <span style="font-size:19px;font-weight:500;">Package-age gate</span>
+                <span class="st-pill st-pill-violet">own computer</span>
               </div>
             </div>
           </div>

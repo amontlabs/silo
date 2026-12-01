@@ -2,7 +2,7 @@
 
 The public site at [silo.amontlabs.com](https://silo.amontlabs.com), built with Vite. It has two pages:
 
-- **Home** (`index.html`, `src/style.css`, `src/home.ts`, `src/trilogy/`): the Workshop strip, headline and pitch, live three-film walkthrough stage (`First sight` 0:59, `Product overview` 5:20, `Technical overview` 5:08), auto-mode comparison, six feature cards, extensible core band, deeper links, and development notice. Nothing on the home page is read from the plan.
+- **Home** (`index.html`, `src/style.css`, `src/home.ts`, `src/trilogy/`): the Workshop strip, headline and pitch, live three-film walkthrough stage (`First sight` 1:01, `Product overview` 5:11, `Technical overview` 5:05), inside-vs-outside comparison, four primitive cards, isolated extensions band, closing actions, and development notice. Nothing on the home page is read from the plan.
   - The hero walkthroughs render as live Light/Dark vector scenes synced to stereo audio in `public/audio/`, shareable via `?watch=overview` and `?watch=architecture`. Export a standalone 1080p MP4 with `npm --prefix website run export-video`.
   - Every schematic diagram is inline SVG using the shared theme variables from `src/site.css`.
   - After changing the home page, with the dev server running, run `npm --prefix website run home-check` (`npm test` does not run it).

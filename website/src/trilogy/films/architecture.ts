@@ -4,177 +4,370 @@ const LS = (meta: SceneMeta, i: number) => (meta.lines[i] ? meta.lines[i].localS
 const LE = (meta: SceneMeta, i: number) => (meta.lines[i] ? meta.lines[i].localEnd : meta.duration);
 
 export const ARCHITECTURE_TIMELINE: TimelineData = {
-  title: 'Silo — Architecture & Design',
-  scenes: [
+  "title": "Silo · Technical Overview",
+  "scenes": [
     {
-      index: 0,
-      id: 'edge',
-      title: 'Nothing inside is trusted',
-      start: 0.0,
-      end: 31.4371,
-      duration: 31.4371,
-      lines: [
-        { index: 0, text: "Good systems architecture starts from one constraint. In Silo, that constraint is simple: never trust anything running inside the agent's environment.", start: 0.5, end: 9.4133, localStart: 0.5, localEnd: 9.4133, duration: 8.9133 },
-        { index: 1, text: 'Process wrappers share your host operating system. Containers share its kernel. A virtual machine narrows everything an untrusted agent can touch down to two virtual edges: the network and the disk.', start: 9.6333, end: 22.0305, localStart: 9.6333, localEnd: 22.0305, duration: 12.3972 },
-        { index: 2, text: 'Silo lives strictly outside both edges — in a separate operating system and address space that nothing inside can reach, inspect, or silence.', start: 22.2505, end: 31.0371, localStart: 22.2505, localEnd: 31.0371, duration: 8.7866 },
-      ],
+      "index": 0,
+      "id": "edge",
+      "title": "Nothing inside is trusted",
+      "start": 0.0,
+      "end": 31.3342,
+      "duration": 31.3342,
+      "lines": [
+        {
+          "index": 0,
+          "text": "Good systems architecture starts from one constraint. In Silo, that constraint is simple: never trust anything running inside the agent's environment.",
+          "start": 0.5,
+          "end": 9.4099,
+          "localStart": 0.5,
+          "localEnd": 9.4099,
+          "duration": 8.9099
+        },
+        {
+          "index": 1,
+          "text": "Process wrappers share your host operating system. Containers share its kernel. A virtual machine narrows everything an untrusted agent can touch down to two virtual edges: the network and the disk.",
+          "start": 9.6299,
+          "end": 22.0294,
+          "localStart": 9.6299,
+          "localEnd": 22.0294,
+          "duration": 12.3995
+        },
+        {
+          "index": 2,
+          "text": "Silo lives strictly outside both edges, in a separate operating system and address space that nothing inside can reach, inspect, or silence.",
+          "start": 22.2494,
+          "end": 30.9342,
+          "localStart": 22.2494,
+          "localEnd": 30.9342,
+          "duration": 8.6848
+        }
+      ]
     },
     {
-      index: 1,
-      id: 'separation',
-      title: 'Core, drivers and helpers',
-      start: 31.4371,
-      end: 74.6204,
-      duration: 43.1833,
-      lines: [
-        { index: 0, text: 'Inside Silo itself, we split deciding from doing.', start: 31.7871, end: 34.7879, localStart: 0.35, localEnd: 3.3508, duration: 3.0008 },
-        { index: 1, text: 'Every client — the Mac app, the command line, and external tools — is a thin view talking to one versioned engine API.', start: 35.0079, end: 42.3488, localStart: 3.5708, localEnd: 10.9117, duration: 7.3409 },
-        { index: 2, text: 'At the center sits a pure deterministic core written in Zig. It touches no sockets, no files, and no hypervisors — fixed memory, bounded loops, no hidden side effects. Given a call, it emits numbered events and effects for drivers to execute.', start: 42.5688, end: 57.9556, localStart: 11.1317, localEnd: 26.5185, duration: 15.3868 },
-        { index: 3, text: 'And each computer is owned by its own isolated helper process, holding the virtual machine and enforcing its boundary directly. If the engine crashes or restarts, every running helper stays up and keeps enforcing every rule without dropping a single connection.', start: 58.1756, end: 74.2204, localStart: 26.7385, localEnd: 42.7833, duration: 16.0448 },
-      ],
+      "index": 1,
+      "id": "separation",
+      "title": "Core, drivers and helpers",
+      "start": 31.3342,
+      "end": 75.2864,
+      "duration": 43.9522,
+      "lines": [
+        {
+          "index": 0,
+          "text": "Inside Silo itself, we split deciding from doing.",
+          "start": 31.6842,
+          "end": 34.6848,
+          "localStart": 0.35,
+          "localEnd": 3.3506,
+          "duration": 3.0006
+        },
+        {
+          "index": 1,
+          "text": "Every client, including the desktop app, the command line, and external tools, is a thin view talking to one versioned engine API.",
+          "start": 34.9048,
+          "end": 42.99,
+          "localStart": 3.5706,
+          "localEnd": 11.6557,
+          "duration": 8.0851
+        },
+        {
+          "index": 2,
+          "text": "At the center sits a pure deterministic core written in Zig. It touches no sockets, no files, and no hypervisors, with fixed memory, bounded loops, and no hidden side effects. Given a call, it emits numbered events and effects for drivers to execute.",
+          "start": 43.21,
+          "end": 58.6189,
+          "localStart": 11.8757,
+          "localEnd": 27.2847,
+          "duration": 15.4089
+        },
+        {
+          "index": 3,
+          "text": "And each computer is owned by its own isolated helper process, holding the virtual machine and enforcing its boundary directly. If the engine crashes or restarts, every running helper stays up and keeps enforcing every rule without dropping a single connection.",
+          "start": 58.8389,
+          "end": 74.8864,
+          "localStart": 27.5047,
+          "localEnd": 43.5522,
+          "duration": 16.0475
+        }
+      ]
     },
     {
-      index: 2,
-      id: 'boundary',
-      title: 'Boundary primitives',
-      start: 74.6204,
-      end: 117.2179,
-      duration: 42.5975,
-      lines: [
-        { index: 0, text: "Zoom into a helper's boundary, and you find only unopinionated primitives — never domain policy.", start: 74.9704, end: 80.9656, localStart: 0.35, localEnd: 6.3452, duration: 5.9952 },
-        { index: 1, text: 'All outbound packets pass through a host-owned network stack, where your Mac and local network are unreachable even in open mode.', start: 81.1856, end: 88.3614, localStart: 6.5652, localEnd: 13.741, duration: 7.1758 },
-        { index: 2, text: 'Model traffic is read directly on the wire from outside — no in-guest hooks an agent could tamper with or bypass.', start: 88.5814, end: 95.2977, localStart: 13.961, localEnd: 20.6773, duration: 6.7163 },
-        { index: 3, text: 'Deterministic rules allow, hold, or deny requests on exact facts, letting one call pause synchronously at the boundary without ever stalling the core.', start: 95.5177, end: 104.7159, localStart: 20.8973, localEnd: 30.0955, duration: 9.1981 },
-        { index: 4, text: 'And secrets exist inside the computer only as placeholders — swapped mid-flight strictly to their permitted host, with echoed values scrubbed from replies and prompt-cache prefixes left intact.', start: 104.9359, end: 116.8179, localStart: 30.3155, localEnd: 42.1975, duration: 11.882 },
-      ],
+      "index": 2,
+      "id": "boundary",
+      "title": "Boundary primitives",
+      "start": 75.2864,
+      "end": 117.9955,
+      "duration": 42.709,
+      "lines": [
+        {
+          "index": 0,
+          "text": "Zoom into a helper's boundary, and you find only deterministic primitives, never domain policy.",
+          "start": 75.6364,
+          "end": 81.6322,
+          "localStart": 0.35,
+          "localEnd": 6.3457,
+          "duration": 5.9958
+        },
+        {
+          "index": 1,
+          "text": "All outbound packets pass through a host-owned network stack, where your host and local network are unreachable even in open mode.",
+          "start": 81.8522,
+          "end": 89.1044,
+          "localStart": 6.5657,
+          "localEnd": 13.818,
+          "duration": 7.2523
+        },
+        {
+          "index": 2,
+          "text": "Model traffic is read directly on the wire from outside, with no in-guest hooks an agent could tamper with or bypass.",
+          "start": 89.3244,
+          "end": 96.3043,
+          "localStart": 14.038,
+          "localEnd": 21.0179,
+          "duration": 6.9799
+        },
+        {
+          "index": 3,
+          "text": "Deterministic rules allow, hold, or deny requests on exact facts, letting one call pause synchronously at the boundary without ever stalling the core.",
+          "start": 96.5243,
+          "end": 105.7224,
+          "localStart": 21.2379,
+          "localEnd": 30.436,
+          "duration": 9.1981
+        },
+        {
+          "index": 4,
+          "text": "And secrets exist inside the computer only as placeholders, swapped mid-flight strictly to their permitted host, with echoed values scrubbed from replies and prompt-cache prefixes left intact.",
+          "start": 105.9424,
+          "end": 117.5955,
+          "localStart": 30.656,
+          "localEnd": 42.309,
+          "duration": 11.653
+        }
+      ]
     },
     {
-      index: 3,
-      id: 'disk',
-      title: 'Reports and disk facts',
-      start: 117.2179,
-      end: 224.0546,
-      duration: 106.8367,
-      lines: [
-        { index: 0, text: 'Watching file changes outside a virtual machine used to force a bad tradeoff. Shared folders make builds twice as slow and small files over a hundred times slower. Diffing checkpoints lags behind and loses renames, and an inside watcher alone fails once an agent has full access.', start: 117.5679, end: 135.278, localStart: 0.35, localEnd: 18.0601, duration: 17.7101 },
-        { index: 1, text: "Every virtual disk write already passes through Silo's helper. Silo copies only the small file system journal right in memory — zero extra disk reads and virtually zero overhead on Apple Silicon — decoding each checksummed commit every five seconds, or in milliseconds on an explicit save, for creates, edits, deletes, and exact renames.", start: 135.498, end: 156.7343, localStart: 18.2801, localEnd: 39.5164, duration: 21.2363 },
-        { index: 2, text: 'On Linux, Silo pairs that with a small observer built into its locked-down kernel, streaming processes and live mutations — including memory-only and short-lived files — over a lockless ring in milliseconds. Because it runs inside the guest, everything from it stays an unverified report that rules can never read.', start: 156.9543, end: 176.6052, localStart: 39.7364, localEnd: 59.3873, duration: 19.6509 },
-        { index: 3, text: 'Both streams stamp the same file identity, generation, and transaction keys, never guessing by timestamps. Seconds later, the disk commit locks in the fact and marks the report matched — or flags a mismatch if anything inside lied or bypassed the file system. Memory-only files stay unverified reports.', start: 176.8252, end: 195.8704, localStart: 59.6073, localEnd: 78.6525, duration: 19.0452 },
-        { index: 4, text: 'Generated directories like package trees and container layers fold down from hundreds of thousands of events to a handful of lines, while bursts coalesce without touching history. If a buffer overflows or commits stall, Silo writes an explicit gap and reconciles back to exact disk truth.', start: 196.0904, end: 213.5982, localStart: 78.8725, localEnd: 96.3803, duration: 17.5078 },
-        { index: 5, text: 'Checkpoints go back to one job: instant copy-on-write rewind and forks, plus reconciling the stream — while idle computers return unused memory to the host.', start: 213.8182, end: 223.6546, localStart: 96.6003, localEnd: 106.4367, duration: 9.8364 },
-      ],
+      "index": 3,
+      "id": "disk",
+      "title": "Reports and disk facts",
+      "start": 117.9955,
+      "end": 224.4757,
+      "duration": 106.4803,
+      "lines": [
+        {
+          "index": 0,
+          "text": "Watching file changes outside a virtual machine used to force a bad tradeoff. Shared folders make builds twice as slow and small files over a hundred times slower. Diffing checkpoints lags behind and loses renames, and an inside watcher alone fails once an agent has full access.",
+          "start": 118.3455,
+          "end": 136.0553,
+          "localStart": 0.35,
+          "localEnd": 18.0598,
+          "duration": 17.7098
+        },
+        {
+          "index": 1,
+          "text": "Every virtual disk write already passes through Silo's helper. Silo copies only the small file system journal right in memory, with zero extra disk reads and virtually zero overhead on Apple Silicon, decoding each checksummed commit every five seconds, or in milliseconds on an explicit save, for creates, edits, deletes, and exact renames.",
+          "start": 136.2752,
+          "end": 157.6825,
+          "localStart": 18.2798,
+          "localEnd": 39.687,
+          "duration": 21.4073
+        },
+        {
+          "index": 2,
+          "text": "On Linux, Silo pairs that with a small observer built into its locked-down kernel, streaming processes and live mutations, including memory-only and short-lived files, over a lockless ring in milliseconds. Because it runs inside the guest, everything from it stays an unverified report that rules can never read.",
+          "start": 157.9025,
+          "end": 177.1771,
+          "localStart": 39.907,
+          "localEnd": 59.1816,
+          "duration": 19.2746
+        },
+        {
+          "index": 3,
+          "text": "Both streams stamp the same file identity, generation, and transaction keys, never guessing by timestamps. Seconds later, the disk commit locks in the fact and marks the report matched, or flags a mismatch if anything inside lied or bypassed the file system. Memory-only files stay unverified reports.",
+          "start": 177.3971,
+          "end": 196.3681,
+          "localStart": 59.4016,
+          "localEnd": 78.3726,
+          "duration": 18.971
+        },
+        {
+          "index": 4,
+          "text": "Generated directories like package trees and container layers fold down from hundreds of thousands of events to a handful of lines, while bursts coalesce without touching history. If a buffer overflows or commits stall, Silo writes an explicit gap and reconciles back to exact disk truth.",
+          "start": 196.5881,
+          "end": 214.0959,
+          "localStart": 78.5926,
+          "localEnd": 96.1004,
+          "duration": 17.5078
+        },
+        {
+          "index": 5,
+          "text": "Checkpoints go back to one job: instant copy-on-write rewind and forks, plus reconciling the stream, while idle computers return unused memory to the host.",
+          "start": 214.3159,
+          "end": 224.0757,
+          "localStart": 96.3204,
+          "localEnd": 106.0803,
+          "duration": 9.7598
+        }
+      ]
     },
     {
-      index: 4,
-      id: 'policy',
-      title: 'Isolated extensions',
-      start: 224.0546,
-      end: 274.8585,
-      duration: 50.8039,
-      lines: [
-        { index: 0, text: 'Because the core stays unopinionated, anything that knows a domain — pricing model calls for spend budgets, checking package ages on registries, or classifying suspicious tool calls — lives outside the core as an extension.', start: 224.4046, end: 238.1758, localStart: 0.35, localEnd: 14.1212, duration: 13.7712 },
-        { index: 1, text: "This split only works because the privilege boundary is enforced by construction. In the core's access model, only an exact fact or the user can grant access. An opinion or inside report can trigger only a protective precaution — holding a call, taking a checkpoint, pausing, or alerting. Granting or destroying from a guess is simply unrepresentable.", start: 238.3958, end: 259.7109, localStart: 14.3412, localEnd: 35.6562, duration: 21.3151 },
-        { index: 2, text: 'Any extension that executes code runs in its own isolated virtual machine with only the channels its manifest declares — able to replay against recorded history before going live, and physically incapable of weakening your rules.', start: 259.9309, end: 274.4585, localStart: 35.8763, localEnd: 50.4039, duration: 14.5276 },
-      ],
+      "index": 4,
+      "id": "policy",
+      "title": "Isolated extensions",
+      "start": 224.4757,
+      "end": 271.8165,
+      "duration": 47.3407,
+      "lines": [
+        {
+          "index": 0,
+          "text": "Because the core stays unopinionated, anything that knows a domain, like spend budgets, package-age gates, or checking claims against facts, lives outside the core as an extension.",
+          "start": 224.8257,
+          "end": 235.2746,
+          "localStart": 0.35,
+          "localEnd": 10.7989,
+          "duration": 10.4489
+        },
+        {
+          "index": 1,
+          "text": "This split only works because the privilege boundary is enforced by construction. In the core's access model, only an exact fact or the user can grant access. An opinion or inside report can trigger only a protective precaution: holding a call, taking a checkpoint, pausing, or alerting. Granting or destroying from a guess is simply unrepresentable.",
+          "start": 235.4946,
+          "end": 256.844,
+          "localStart": 11.0189,
+          "localEnd": 32.3682,
+          "duration": 21.3494
+        },
+        {
+          "index": 2,
+          "text": "Any extension that executes code runs in its own isolated virtual machine with only the channels its manifest declares, able to replay against recorded history before going live, and physically incapable of weakening your rules.",
+          "start": 257.064,
+          "end": 271.4165,
+          "localStart": 32.5882,
+          "localEnd": 46.9407,
+          "duration": 14.3525
+        }
+      ]
     },
     {
-      index: 5,
-      id: 'verification',
-      title: 'Deterministic checks',
-      start: 274.8585,
-      end: 307.7736,
-      duration: 32.9151,
-      lines: [
-        { index: 0, text: 'Keeping the core pure unlocks the final piece of the architecture: deterministic verification.', start: 275.2085, end: 280.777, localStart: 0.35, localEnd: 5.9185, duration: 5.5685 },
-        { index: 1, text: 'A fault simulator drives the real core across millions of random event orderings and engine crashes — injecting dropped facts, delayed deliveries, and lying guest reports while checking every invariant at every step.', start: 280.997, end: 294.0725, localStart: 6.1385, localEnd: 19.214, duration: 13.0755 },
-        { index: 2, text: 'Real virtual machine builds face hostile escape suites, startup and memory budgets are measured on real hardware, and every public guarantee stays tied to a passing check.', start: 294.2925, end: 304.3736, localStart: 19.434, localEnd: 29.5151, duration: 10.0811 },
-      ],
-    },
+      "index": 5,
+      "id": "verification",
+      "title": "Deterministic checks",
+      "start": 271.8165,
+      "end": 304.5511,
+      "duration": 32.7346,
+      "lines": [
+        {
+          "index": 0,
+          "text": "Keeping the core pure unlocks the final piece of the architecture: deterministic verification.",
+          "start": 272.1665,
+          "end": 277.7353,
+          "localStart": 0.35,
+          "localEnd": 5.9188,
+          "duration": 5.5688
+        },
+        {
+          "index": 1,
+          "text": "A fault simulator drives the real core across millions of random event orderings and engine crashes, injecting dropped facts, delayed deliveries, and lying guest reports while checking every invariant at every step.",
+          "start": 277.9553,
+          "end": 290.8518,
+          "localStart": 6.1388,
+          "localEnd": 19.0353,
+          "duration": 12.8965
+        },
+        {
+          "index": 2,
+          "text": "Real virtual machine builds face hostile escape suites, startup and memory budgets are measured on real hardware, and every public guarantee stays tied to a passing check.",
+          "start": 291.0718,
+          "end": 301.1511,
+          "localStart": 19.2553,
+          "localEnd": 29.3346,
+          "duration": 10.0793
+        }
+      ]
+    }
   ],
-  totalDuration: 307.7736,
-  audioDuration: 308.2236,
+  "totalDuration": 304.5511,
+  "audioDuration": 305.0011
 };
 
 export const ARCHITECTURE_SUBTITLES: SubtitleCue[] = [
-  { start: 0.5, end: 3.67, text: 'Good systems architecture starts from one constraint.', index: 1 },
-  { start: 3.69, end: 5.96, text: 'In Silo, that constraint is simple:', index: 2 },
+  { start: 0.5, end: 3.67, text: "Good systems architecture starts from one constraint.", index: 1 },
+  { start: 3.69, end: 5.96, text: "In Silo, that constraint is simple:", index: 2 },
   { start: 5.98, end: 9.36, text: "never trust anything running inside the agent's environment.", index: 3 },
-  { start: 9.64, end: 12.82, text: 'Process wrappers share your host operating system.', index: 4 },
-  { start: 12.84, end: 14.93, text: 'Containers share its kernel.', index: 5 },
-  { start: 14.95, end: 17.8, text: 'A virtual machine narrows everything an untrusted', index: 6 },
-  { start: 17.82, end: 22.02, text: 'agent can touch down to two virtual edges: the network and the disk.', index: 7 },
-  { start: 22.25, end: 24.62, text: 'Silo lives strictly outside both edges', index: 8 },
-  { start: 24.64, end: 30.05, text: 'in a separate operating system and address space that nothing inside can reach, inspect,', index: 9 },
-  { start: 30.07, end: 31.06, text: 'or silence.', index: 10 },
-  { start: 31.787, end: 34.84, text: 'Inside Silo itself, we split deciding from doing.', index: 11 },
-  { start: 35.008, end: 39.02, text: 'Every client — the Mac app, the command line, and external tools', index: 12 },
-  { start: 39.04, end: 42.34, text: 'is a thin view talking to one versioned engine API.', index: 13 },
-  { start: 42.569, end: 46.16, text: 'At the center sits a pure deterministic core written in Zig.', index: 14 },
-  { start: 46.18, end: 51.66, text: 'It touches no sockets, no files, and no hypervisors — fixed memory, bounded loops,', index: 15 },
-  { start: 51.68, end: 53.43, text: 'no hidden side effects.', index: 16 },
-  { start: 53.45, end: 57.94, text: 'Given a call, it emits numbered events and effects for drivers to execute.', index: 17 },
-  { start: 58.176, end: 61.89, text: 'And each computer is owned by its own isolated helper process,', index: 18 },
-  { start: 61.91, end: 66.01, text: 'holding the virtual machine and enforcing its boundary directly.', index: 19 },
-  { start: 66.03, end: 68.5, text: 'If the engine crashes or restarts,', index: 20 },
-  { start: 68.52, end: 71.67, text: 'every running helper stays up and keeps enforcing every rule', index: 21 },
-  { start: 71.69, end: 74.2, text: 'without dropping a single connection.', index: 22 },
-  { start: 74.97, end: 80.96, text: "Zoom into a helper's boundary, and you find only unopinionated primitives — never domain policy.", index: 23 },
-  { start: 81.186, end: 84.51, text: 'All outbound packets pass through a host-owned network stack,', index: 24 },
-  { start: 84.53, end: 88.28, text: 'where your Mac and local network are unreachable even in open mode.', index: 25 },
-  { start: 88.581, end: 91.73, text: 'Model traffic is read directly on the wire from outside', index: 26 },
-  { start: 91.75, end: 95.35, text: 'no in-guest hooks an agent could tamper with or bypass.', index: 27 },
-  { start: 95.518, end: 99.62, text: 'Deterministic rules allow, hold, or deny requests on exact facts,', index: 28 },
-  { start: 99.64, end: 104.71, text: 'letting one call pause synchronously at the boundary without ever stalling the core.', index: 29 },
-  { start: 104.936, end: 108.58, text: 'And secrets exist inside the computer only as placeholders', index: 30 },
-  { start: 108.6, end: 111.62, text: 'swapped mid-flight strictly to their permitted host,', index: 31 },
-  { start: 111.64, end: 116.67, text: 'with echoed values scrubbed from replies and prompt-cache prefixes left intact.', index: 32 },
-  { start: 117.568, end: 122.35, text: 'Watching file changes outside a virtual machine used to force a bad tradeoff.', index: 33 },
-  { start: 122.37, end: 127.89, text: 'Shared folders make builds twice as slow and small files over a hundred times slower.', index: 34 },
-  { start: 127.91, end: 131.15, text: 'Diffing checkpoints lags behind and loses renames,', index: 35 },
-  { start: 131.17, end: 135.32, text: 'and an inside watcher alone fails once an agent has full access.', index: 36 },
-  { start: 135.498, end: 139.81, text: "Every virtual disk write already passes through Silo's helper.", index: 37 },
-  { start: 139.83, end: 143.05, text: 'Silo copies only the small file system journal right in memory', index: 38 },
-  { start: 143.07, end: 146.58, text: 'zero extra disk reads and virtually zero overhead on Apple Silicon', index: 39 },
-  { start: 146.6, end: 150.3, text: 'decoding each checksummed commit every five seconds,', index: 40 },
-  { start: 150.32, end: 156.78, text: 'or in milliseconds on an explicit save, for creates, edits, deletes, and exact renames.', index: 41 },
-  { start: 156.954, end: 161.99, text: 'On Linux, Silo pairs that with a small observer built into its locked-down kernel,', index: 42 },
-  { start: 162.01, end: 167.0, text: 'streaming processes and live mutations — including memory-only and short-lived files', index: 43 },
-  { start: 167.02, end: 169.69, text: 'over a lockless ring in milliseconds.', index: 44 },
-  { start: 169.71, end: 172.28, text: 'Because it runs inside the guest,', index: 45 },
-  { start: 172.3, end: 176.53, text: 'everything from it stays an unverified report that rules can never read.', index: 46 },
-  { start: 176.825, end: 181.7, text: 'Both streams stamp the same file identity, generation, and transaction keys,', index: 47 },
-  { start: 181.72, end: 183.83, text: 'never guessing by timestamps.', index: 48 },
-  { start: 183.85, end: 188.35, text: 'Seconds later, the disk commit locks in the fact and marks the report matched', index: 49 },
-  { start: 188.37, end: 192.98, text: 'or flags a mismatch if anything inside lied or bypassed the file system.', index: 50 },
-  { start: 193.0, end: 195.92, text: 'Memory-only files stay unverified reports.', index: 51 },
-  { start: 196.09, end: 199.79, text: 'Generated directories like package trees and container layers fold down', index: 52 },
-  { start: 199.81, end: 203.69, text: 'from hundreds of thousands of events to a handful of lines,', index: 53 },
-  { start: 203.71, end: 206.9, text: 'while bursts coalesce without touching history.', index: 54 },
-  { start: 206.92, end: 209.35, text: 'If a buffer overflows or commits stall,', index: 55 },
-  { start: 209.37, end: 213.58, text: 'Silo writes an explicit gap and reconciles back to exact disk truth.', index: 56 },
-  { start: 213.818, end: 218.09, text: 'Checkpoints go back to one job: instant copy-on-write rewind and forks,', index: 57 },
-  { start: 218.11, end: 223.67, text: 'plus reconciling the stream — while idle computers return unused memory to the host.', index: 58 },
-  { start: 224.405, end: 228.53, text: 'Because the core stays unopinionated, anything that knows a domain', index: 59 },
-  { start: 228.55, end: 233.23, text: 'pricing model calls for spend budgets, checking package ages on registries,', index: 60 },
-  { start: 233.25, end: 238.22, text: 'or classifying suspicious tool calls — lives outside the core as an extension.', index: 61 },
-  { start: 238.396, end: 242.86, text: 'This split only works because the privilege boundary is enforced by construction.', index: 62 },
-  { start: 242.88, end: 247.72, text: "In the core's access model, only an exact fact or the user can grant access.", index: 63 },
-  { start: 247.74, end: 252.7, text: 'An opinion or inside report can trigger only a protective precaution — holding a call,', index: 64 },
-  { start: 252.72, end: 255.9, text: 'taking a checkpoint, pausing, or alerting.', index: 65 },
-  { start: 255.92, end: 259.76, text: 'Granting or destroying from a guess is simply unrepresentable.', index: 66 },
-  { start: 259.931, end: 264.54, text: 'Any extension that executes code runs in its own isolated virtual machine', index: 67 },
-  { start: 264.56, end: 266.88, text: 'with only the channels its manifest declares', index: 68 },
-  { start: 266.9, end: 270.42, text: 'able to replay against recorded history before going live,', index: 69 },
-  { start: 270.44, end: 274.51, text: 'and physically incapable of weakening your rules.', index: 70 },
-  { start: 275.209, end: 278.73, text: 'Keeping the core pure unlocks the final piece of the architecture:', index: 71 },
-  { start: 278.75, end: 280.82, text: 'deterministic verification.', index: 72 },
-  { start: 280.997, end: 282.86, text: 'A fault simulator drives the real core', index: 73 },
-  { start: 282.88, end: 288.41, text: 'across millions of random event orderings and engine crashes — injecting dropped facts,', index: 74 },
-  { start: 288.43, end: 289.87, text: 'delayed deliveries,', index: 75 },
-  { start: 289.89, end: 293.99, text: 'and lying guest reports while checking every invariant at every step.', index: 76 },
-  { start: 294.293, end: 297.45, text: 'Real virtual machine builds face hostile escape suites,', index: 77 },
-  { start: 297.47, end: 300.8, text: 'startup and memory budgets are measured on real hardware,', index: 78 },
-  { start: 300.82, end: 304.28, text: 'and every public guarantee stays tied to a passing check.', index: 79 },
+  { start: 9.6299, end: 12.81, text: "Process wrappers share your host operating system.", index: 4 },
+  { start: 12.83, end: 14.93, text: "Containers share its kernel.", index: 5 },
+  { start: 14.95, end: 17.8, text: "A virtual machine narrows everything an untrusted", index: 6 },
+  { start: 17.82, end: 22.02, text: "agent can touch down to two virtual edges: the network and the disk.", index: 7 },
+  { start: 22.2494, end: 24.62, text: "Silo lives strictly outside both edges,", index: 8 },
+  { start: 24.64, end: 29.95, text: "in a separate operating system and address space that nothing inside can reach, inspect,", index: 9 },
+  { start: 29.97, end: 30.96, text: "or silence.", index: 10 },
+  { start: 31.6842, end: 34.73, text: "Inside Silo itself, we split deciding from doing.", index: 11 },
+  { start: 34.9048, end: 39.84, text: "Every client, including the desktop app, the command line, and external tools,", index: 12 },
+  { start: 39.86, end: 42.97, text: "is a thin view talking to one versioned engine API.", index: 13 },
+  { start: 43.21, end: 46.73, text: "At the center sits a pure deterministic core written in Zig.", index: 14 },
+  { start: 46.75, end: 52.5, text: "It touches no sockets, no files, and no hypervisors, with fixed memory, bounded loops,", index: 15 },
+  { start: 52.52, end: 54.25, text: "and no hidden side effects.", index: 16 },
+  { start: 54.27, end: 58.66, text: "Given a call, it emits numbered events and effects for drivers to execute.", index: 17 },
+  { start: 58.8389, end: 62.56, text: "And each computer is owned by its own isolated helper process,", index: 18 },
+  { start: 62.58, end: 66.68, text: "holding the virtual machine and enforcing its boundary directly.", index: 19 },
+  { start: 66.7, end: 69.01, text: "If the engine crashes or restarts,", index: 20 },
+  { start: 69.03, end: 72.33, text: "every running helper stays up and keeps enforcing every rule", index: 21 },
+  { start: 72.35, end: 74.89, text: "without dropping a single connection.", index: 22 },
+  { start: 75.6364, end: 80.06, text: "Zoom into a helper's boundary, and you find only deterministic primitives,", index: 23 },
+  { start: 80.08, end: 81.63, text: "never domain policy.", index: 24 },
+  { start: 81.8522, end: 85.19, text: "All outbound packets pass through a host-owned network stack,", index: 25 },
+  { start: 85.21, end: 89.03, text: "where your host and local network are unreachable even in open mode.", index: 26 },
+  { start: 89.3244, end: 92.65, text: "Model traffic is read directly on the wire from outside,", index: 27 },
+  { start: 92.67, end: 96.36, text: "with no in-guest hooks an agent could tamper with or bypass.", index: 28 },
+  { start: 96.5243, end: 100.63, text: "Deterministic rules allow, hold, or deny requests on exact facts,", index: 29 },
+  { start: 100.65, end: 105.72, text: "letting one call pause synchronously at the boundary without ever stalling the core.", index: 30 },
+  { start: 105.9424, end: 109.42, text: "And secrets exist inside the computer only as placeholders,", index: 31 },
+  { start: 109.44, end: 112.59, text: "swapped mid-flight strictly to their permitted host,", index: 32 },
+  { start: 112.61, end: 117.45, text: "with echoed values scrubbed from replies and prompt-cache prefixes left intact.", index: 33 },
+  { start: 118.3455, end: 123.13, text: "Watching file changes outside a virtual machine used to force a bad tradeoff.", index: 34 },
+  { start: 123.15, end: 128.67, text: "Shared folders make builds twice as slow and small files over a hundred times slower.", index: 35 },
+  { start: 128.69, end: 131.93, text: "Diffing checkpoints lags behind and loses renames,", index: 36 },
+  { start: 131.95, end: 136.1, text: "and an inside watcher alone fails once an agent has full access.", index: 37 },
+  { start: 136.2752, end: 140.0, text: "Every virtual disk write already passes through Silo's helper.", index: 38 },
+  { start: 140.02, end: 143.89, text: "Silo copies only the small file system journal right in memory,", index: 39 },
+  { start: 143.91, end: 148.35, text: "with zero extra disk reads and virtually zero overhead on Apple Silicon,", index: 40 },
+  { start: 148.37, end: 151.51, text: "decoding each checksummed commit every five seconds,", index: 41 },
+  { start: 151.53, end: 157.73, text: "or in milliseconds on an explicit save, for creates, edits, deletes, and exact renames.", index: 42 },
+  { start: 157.9025, end: 162.81, text: "On Linux, Silo pairs that with a small observer built into its locked-down kernel,", index: 43 },
+  { start: 162.83, end: 168.21, text: "streaming processes and live mutations, including memory-only and short-lived files,", index: 44 },
+  { start: 168.23, end: 170.62, text: "over a lockless ring in milliseconds.", index: 45 },
+  { start: 170.64, end: 172.88, text: "Because it runs inside the guest,", index: 46 },
+  { start: 172.9, end: 177.11, text: "everything from it stays an unverified report that rules can never read.", index: 47 },
+  { start: 177.3971, end: 182.27, text: "Both streams stamp the same file identity, generation, and transaction keys,", index: 48 },
+  { start: 182.29, end: 184.42, text: "never guessing by timestamps.", index: 49 },
+  { start: 184.44, end: 188.9, text: "Seconds later, the disk commit locks in the fact and marks the report matched,", index: 50 },
+  { start: 188.92, end: 193.54, text: "or flags a mismatch if anything inside lied or bypassed the file system.", index: 51 },
+  { start: 193.56, end: 196.42, text: "Memory-only files stay unverified reports.", index: 52 },
+  { start: 196.5881, end: 200.29, text: "Generated directories like package trees and container layers fold down", index: 53 },
+  { start: 200.31, end: 204.18, text: "from hundreds of thousands of events to a handful of lines,", index: 54 },
+  { start: 204.2, end: 207.4, text: "while bursts coalesce without touching history.", index: 55 },
+  { start: 207.42, end: 209.85, text: "If a buffer overflows or commits stall,", index: 56 },
+  { start: 209.87, end: 214.08, text: "Silo writes an explicit gap and reconciles back to exact disk truth.", index: 57 },
+  { start: 214.3159, end: 218.59, text: "Checkpoints go back to one job: instant copy-on-write rewind and forks,", index: 58 },
+  { start: 218.61, end: 224.09, text: "plus reconciling the stream, while idle computers return unused memory to the host.", index: 59 },
+  { start: 224.8257, end: 229.96, text: "Because the core stays unopinionated, anything that knows a domain, like spend budgets,", index: 60 },
+  { start: 229.98, end: 232.92, text: "package-age gates, or checking claims against facts,", index: 61 },
+  { start: 232.94, end: 235.32, text: "lives outside the core as an extension.", index: 62 },
+  { start: 235.4946, end: 239.94, text: "This split only works because the privilege boundary is enforced by construction.", index: 63 },
+  { start: 239.96, end: 244.83, text: "In the core's access model, only an exact fact or the user can grant access.", index: 64 },
+  { start: 244.85, end: 249.93, text: "An opinion or inside report can trigger only a protective precaution: holding a call,", index: 65 },
+  { start: 249.95, end: 253.02, text: "taking a checkpoint, pausing, or alerting.", index: 66 },
+  { start: 253.04, end: 256.88, text: "Granting or destroying from a guess is simply unrepresentable.", index: 67 },
+  { start: 257.064, end: 261.66, text: "Any extension that executes code runs in its own isolated virtual machine", index: 68 },
+  { start: 261.68, end: 264.53, text: "with only the channels its manifest declares,", index: 69 },
+  { start: 264.55, end: 268.49, text: "able to replay against recorded history before going live,", index: 70 },
+  { start: 268.51, end: 271.47, text: "and physically incapable of weakening your rules.", index: 71 },
+  { start: 272.1665, end: 275.69, text: "Keeping the core pure unlocks the final piece of the architecture:", index: 72 },
+  { start: 275.71, end: 277.78, text: "deterministic verification.", index: 73 },
+  { start: 277.9553, end: 279.79, text: "A fault simulator drives the real core", index: 74 },
+  { start: 279.81, end: 285.25, text: "across millions of random event orderings and engine crashes, injecting dropped facts,", index: 75 },
+  { start: 285.27, end: 286.67, text: "delayed deliveries,", index: 76 },
+  { start: 286.69, end: 290.77, text: "and lying guest reports while checking every invariant at every step.", index: 77 },
+  { start: 291.0718, end: 294.22, text: "Real virtual machine builds face hostile escape suites,", index: 78 },
+  { start: 294.24, end: 297.57, text: "startup and memory budgets are measured on real hardware,", index: 79 },
+  { start: 297.59, end: 301.06, text: "and every public guarantee stays tied to a passing check.", index: 80 },
 ];
 
 export const architectureFilm: FilmModule = {
@@ -183,7 +376,7 @@ export const architectureFilm: FilmModule = {
   subtitles: ARCHITECTURE_SUBTITLES,
   blueprint: true,
   xfade: 0.72,
-  previewTime: 61.2,
+  previewTime: 62.5,
   idleAnimated: false,
   scenes: {
     edge(root: HTMLElement, meta: SceneMeta, E: StageEngineApi) {
@@ -208,7 +401,7 @@ export const architectureFilm: FilmModule = {
               <text x="103" y="134" text-anchor="middle" fill="var(--st-ink)" font-size="20" font-weight="500">Agent</text>
               <line x1="180" y1="128" x2="210" y2="128" stroke="var(--st-bad)" stroke-width="2" stroke-dasharray="4 4"/>
               <rect x="210" y="64" width="154" height="128" rx="12" fill="var(--st-svg-well)" stroke="var(--st-line)" stroke-width="1.5"/>
-              <text x="287" y="134" text-anchor="middle" fill="var(--st-muted)" font-size="20" font-weight="500">Your Mac</text>
+              <text x="287" y="134" text-anchor="middle" fill="var(--st-muted)" font-size="20" font-weight="500">Your Host</text>
             </svg>
             <div class="st-well" style="padding:20px;display:flex;flex-wrap:wrap;gap:10px;">
               <span class="st-pill st-pill-bad">host files</span>
@@ -316,7 +509,7 @@ export const architectureFilm: FilmModule = {
           <div id="ar2-t1" class="st-card" style="padding:22px 32px;display:flex;align-items:center;justify-content:space-between;">
             <div style="display:flex;align-items:center;gap:14px;">
               <span class="st-mono" style="font-size:19px;color:var(--st-info);letter-spacing:0.06em;">THIN CLIENTS</span>
-              <span class="st-pill st-pill-info" style="font-size:19px;padding:8px 16px;">Mac App</span>
+              <span class="st-pill st-pill-info" style="font-size:19px;padding:8px 16px;">Desktop App</span>
               <span class="st-pill st-pill-info" style="font-size:19px;padding:8px 16px;">CLI</span>
               <span class="st-pill st-pill-info" style="font-size:19px;padding:8px 16px;">Tools</span>
             </div>
@@ -447,7 +640,7 @@ export const architectureFilm: FilmModule = {
               <div style="display:flex;justify-content:space-between;"><span style="color:var(--st-muted);">host loopback</span><span style="color:var(--st-bad);">dropped</span></div>
               <div style="display:flex;justify-content:space-between;"><span style="color:var(--st-muted);">LAN</span><span style="color:var(--st-bad);">dropped</span></div>
             </div>
-            <div class="st-card-bad" style="padding:22px;text-align:center;font-size:20px;font-weight:500;">Mac &amp; LAN unreachable</div>
+            <div class="st-card-bad" style="padding:22px;text-align:center;font-size:20px;font-weight:500;">Host &amp; LAN unreachable</div>
           </div>
 
           <div id="ar3-p2" class="st-card" style="padding:34px;display:flex;flex-direction:column;justify-content:space-between;">
@@ -942,8 +1135,8 @@ export const architectureFilm: FilmModule = {
             </div>
             <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:22px;">
               <div class="st-well" style="padding:30px;text-align:center;"><div style="font-size:26px;font-weight:500;">Spend Budgets</div></div>
-              <div class="st-well" style="padding:30px;text-align:center;"><div style="font-size:26px;font-weight:500;">Package-Age Rules</div></div>
-              <div class="st-well" style="padding:30px;text-align:center;"><div style="font-size:26px;font-weight:500;">Tool Classifiers</div></div>
+              <div class="st-well" style="padding:30px;text-align:center;"><div style="font-size:26px;font-weight:500;">Package-Age Gate</div></div>
+              <div class="st-well" style="padding:30px;text-align:center;"><div style="font-size:26px;font-weight:500;">Claims vs. Facts</div></div>
             </div>
           </div>
 

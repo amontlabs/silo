@@ -73,7 +73,7 @@ describe('the home page', () => {
     const audio = doc.querySelector<HTMLAudioElement>('[data-stage-audio]')!;
     expect(audio.getAttribute('src')).toBe(VIDEOS.teaser.audioSrc);
     expect(text('[data-video-tab] .reel-name')).toEqual(['First sight', 'Product overview', 'Technical overview']);
-    expect(text('[data-video-tab] .reel-time')).toEqual(['0:59', '5:20', '5:08']);
+    expect(text('[data-video-tab] .reel-time')).toEqual(['1:01', '5:11', '5:05']);
   });
 
   it('keeps domain policy like spend budgets and package age in the extensions band, not the core rules card', () => {
@@ -104,8 +104,8 @@ describe('the home page', () => {
 
     expect(text('.closing-actions .button span')).toEqual([
       'Open Workshop',
-      'Product overview (5:20)',
-      'Technical overview (5:08)',
+      'Product overview (5:11)',
+      'Technical overview (5:05)',
     ]);
   });
 
@@ -246,7 +246,7 @@ describe('live trilogy stage', () => {
     expect(playSpy).toHaveBeenCalledTimes(1);
 
     controller.seek(12.5);
-    expect(sub.textContent).toBe('Silo flips the model.');
+    expect(sub.textContent).toBe('Silo changes where control lives.');
     expect(sub.classList.contains('is-visible')).toBe(true);
 
     ccBtn.click();
@@ -287,7 +287,7 @@ describe('live trilogy stage', () => {
     const lines = [...transcriptEl.querySelectorAll<HTMLButtonElement>('.stage-transcript-line')];
     expect(lines.length).toBeGreaterThan(6);
     lines[2].click();
-    expect(sub.textContent).toBe('Silo flips the model.');
+    expect(sub.textContent).toBe('Silo changes where control lives.');
 
     muteBtn.click();
     expect(audio.muted).toBe(true);
