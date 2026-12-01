@@ -20,7 +20,6 @@ enum SiloAccessibilityID {
     static func topBarTab(_ id: UInt64) -> String { "silo.topBar.tab.\(id)" }
 
     // The floating panels.
-    static let panelBackdrop = "silo.panel.backdrop"
     static let panelSecrets = "silo.panel.secrets"
     static let panelSecretsAdd = "silo.panel.secrets.add"
     static let panelSecretsClose = "silo.panel.secrets.close"
@@ -38,7 +37,7 @@ enum SiloAccessibilityID {
     static let panelJumpToField = "silo.panel.jumpTo.field"
 
     // The layers over the window, and the menu bar panel.
-    static let switcherLayer = "silo.switcher.layer"
+    static let switcherList = "silo.switcher.list"
     static let toastOverlay = "silo.toast.overlay"
     static let menuBarDeck = "silo.menuBar.deck"
 
@@ -46,25 +45,19 @@ enum SiloAccessibilityID {
     static let allStatic: [String] = [
         topBar, topBarOverview, topBarNewComputer, topBarSecrets, topBarJumpTo, topBarConnection,
         topBarOthers, topBarSwitcher,
-        panelBackdrop,
         panelSecrets, panelSecretsAdd, panelSecretsClose, panelSecretsNameField, panelSecretsValueField,
         panelSecretsHostsField, panelSecretsCancelAdd, panelSecretsSubmitAdd,
         panelNewComputer, panelNewComputerClose, panelNewComputerNameField, panelNewComputerCancel,
         panelNewComputerCreate,
         panelJumpTo, panelJumpToField,
-        switcherLayer, toastOverlay, menuBarDeck,
+        switcherList, toastOverlay, menuBarDeck,
     ]
 }
 
 extension View {
-    /// Sets `id` as the accessibility identifier when there is one, and leaves the view as it is
-    /// otherwise.
-    @ViewBuilder
+    /// Sets `id` as the accessibility identifier, or an empty one when there is none. One
+    /// modifier either way, so the view keeps its identity when `id` comes or goes.
     func accessibilityIdentifier(ifSet id: String?) -> some View {
-        if let id {
-            accessibilityIdentifier(id)
-        } else {
-            self
-        }
+        accessibilityIdentifier(id ?? "")
     }
 }

@@ -55,7 +55,10 @@ struct SecretsPanel: View {
     }
 
     var body: some View {
-        FloatingPanelLayer(width: Self.width, onDismiss: close, accessibilityIdentifier: SiloAccessibilityID.panelSecrets) {
+        FloatingPanelLayer(
+            width: Self.width, onDismiss: close, accessibilityIdentifier: SiloAccessibilityID.panelSecrets,
+            accessibilityTitle: "Secrets"
+        ) {
             VStack(alignment: .leading, spacing: 0) {
                 PanelHeader(
                     title: "Secrets", closesOnEscape: confirmingDelete == nil && !adding,
@@ -86,10 +89,15 @@ struct SecretsPanel: View {
         .onAppear {
             panelFocused = true
             secretHandle.onSubmit = { addSecret() }
+            AppKitTracerBridge.shared.notePanelMounted(.secrets, mounted: true)
         }
         .onDisappear {
             secretHandle.onSubmit = nil
             secretHandle.clear()
+            AppKitTracerBridge.shared.notePanelMounted(.secrets, mounted: false)
+        }
+        .onChange(of: panelFocused) { _, focused in
+            AppTracer.shared.record(category: .focus, name: "focus.secretsPanel", fields: ["focused": String(focused)])
         }
         .onChange(of: store.projection?.secrets) { _, _ in
             finishAddIfShown()
@@ -234,17 +242,23 @@ struct SecretsPanel: View {
     /// Escape closes what is on top: a delete waiting for its confirmation, then the add form,
     /// then the panel.
     private func handleEscape() {
+        let step: String
         if confirmingDelete != nil {
+            step = "cancelDelete"
             confirmingDelete = nil
         } else if adding {
+            step = "cancelAdd"
             cancelAdd()
         } else {
+            step = "close"
             close()
         }
+        AppKitTracerBridge.shared.noteEscape("panel.escape.secrets", fields: ["step": step])
     }
 
     private func startAdd() {
         adding = true
+        AppTracer.shared.record(category: .panel, name: "panel.secrets.startAdd")
     }
 
     /// Empties the form. A secret already sent stays pending in the store; the form no longer
@@ -258,6 +272,7 @@ struct SecretsPanel: View {
         awaiting = nil
         addActionId = nil
         panelFocused = true
+        AppTracer.shared.record(category: .panel, name: "panel.secrets.cancelAdd")
     }
 
     private func close() {

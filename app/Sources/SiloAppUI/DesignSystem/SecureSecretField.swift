@@ -147,6 +147,7 @@ final class SecretTextField: NSSecureTextField {
         if accepted {
             hardenEditor()
             onFocusChange?(true)
+            AppKitTracerBridge.shared.noteSecretFieldFocus(true)
         }
         return accepted
     }
@@ -229,6 +230,7 @@ private struct SecretFieldRepresentable: NSViewRepresentable {
         field.delegate = nil
         field.onFocusChange = nil
         coordinator.handle.detach(field)
+        AppKitTracerBridge.shared.noteSecretFieldFocus(false)
     }
 
     private func style(_ field: SecretTextField, context: Context) {
@@ -259,6 +261,7 @@ private struct SecretFieldRepresentable: NSViewRepresentable {
 
         func controlTextDidBeginEditing(_ notification: Notification) {
             (notification.object as? SecretTextField)?.hardenEditor()
+            AppKitTracerBridge.shared.noteSecretFieldFocus(true)
         }
 
         func controlTextDidChange(_ notification: Notification) {
@@ -267,6 +270,7 @@ private struct SecretFieldRepresentable: NSViewRepresentable {
 
         func controlTextDidEndEditing(_ notification: Notification) {
             (notification.object as? SecretTextField)?.onFocusChange?(false)
+            AppKitTracerBridge.shared.noteSecretFieldFocus(false)
         }
 
         func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
@@ -305,7 +309,6 @@ struct SecureSecretField: View {
                 accessibilityIdentifier: accessibilityIdentifier,
                 onFocusChange: { focused = $0 }
             )
-            .accessibilityIdentifier(ifSet: accessibilityIdentifier)
             .frame(maxWidth: .infinity)
         }
         .onTapGesture { handle.focus() }

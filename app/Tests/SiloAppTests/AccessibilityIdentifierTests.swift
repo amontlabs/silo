@@ -9,7 +9,7 @@ import Testing
 @Suite struct AccessibilityIdentifierTests {
     @Test func everyIdentifierIsOneOfAKind() {
         let ids = SiloAccessibilityID.allStatic
-        #expect(ids.count == 27)
+        #expect(ids.count == 26)
         #expect(Set(ids).count == ids.count, "an identifier is listed twice")
     }
 

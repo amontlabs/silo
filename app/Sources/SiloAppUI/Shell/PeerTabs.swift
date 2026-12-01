@@ -271,7 +271,8 @@ struct PeerSwitcherLayer: View {
                     .frame(width: Self.width)
                     .siloFloatingPanel()
                     .accessibilityElement(children: .contain)
-                    .accessibilityIdentifier(SiloAccessibilityID.switcherLayer)
+                    .accessibilityIdentifier(SiloAccessibilityID.switcherList)
+                    .accessibilityLabel("Computers")
                     .offset(x: x, y: anchor.maxY + 6)
             }
         }
@@ -297,12 +298,15 @@ struct PeerSwitcherLayer: View {
         }
         .onKeyPress(.escape) {
             shell.showsSwitcher = false
+            AppKitTracerBridge.shared.noteEscape("panel.escape.switcher", fields: ["step": "close"])
             return .handled
         }
         .onAppear {
             cursor = peers.firstIndex { $0.id == store.activeComputerId }
             focused = true
+            AppKitTracerBridge.shared.noteSwitcherMounted(true)
         }
+        .onDisappear { AppKitTracerBridge.shared.noteSwitcherMounted(false) }
     }
 
     private func list(_ peers: [ComputerRow]) -> some View {

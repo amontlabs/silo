@@ -79,8 +79,8 @@ or other users can read. A refused file is reported as `writeFailed` in the trac
 keeps running.
 
 `kill -USR1 <pid>` appends the app's current state to the trace file. The app keeps running. The
-dump holds the windows, the responder chain, a summary of the view tree, what each registered
-dumper reports and the ring buffer.
+dump holds the main window and its first responder, a summary of its view tree, the shell's panels
+and the frames of the top bar's controls, the store, and the ring buffer.
 
 An invariant check that fails does not stop the app. It writes the failure to the trace, adds one
 to `failedChecks` and dumps the ring buffer. Each failure has one of these kinds:

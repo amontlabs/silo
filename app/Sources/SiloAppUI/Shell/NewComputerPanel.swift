@@ -48,7 +48,10 @@ struct NewComputerPanel: View {
     }
 
     var body: some View {
-        FloatingPanelLayer(width: Self.width, onDismiss: onClose, accessibilityIdentifier: SiloAccessibilityID.panelNewComputer) {
+        FloatingPanelLayer(
+            width: Self.width, onDismiss: onClose, accessibilityIdentifier: SiloAccessibilityID.panelNewComputer,
+            accessibilityTitle: "New computer"
+        ) {
             VStack(alignment: .leading, spacing: 0) {
                 PanelHeader(
                     title: "New computer", closeAccessibilityIdentifier: SiloAccessibilityID.panelNewComputerClose,
@@ -59,11 +62,13 @@ struct NewComputerPanel: View {
                 footer
             }
             .onKeyPress(.escape) {
-                onClose()
+                escape()
                 return .handled
             }
         }
-        .onExitCommand { onClose() }
+        .onExitCommand { escape() }
+        .onAppear { AppKitTracerBridge.shared.notePanelMounted(.newComputer, mounted: true) }
+        .onDisappear { AppKitTracerBridge.shared.notePanelMounted(.newComputer, mounted: false) }
         .onChange(of: store.projection?.computers.map(\.id)) { _, _ in
             openIfSetUp()
         }
@@ -134,6 +139,11 @@ struct NewComputerPanel: View {
     private var statusText: String {
         let unknown = store.pendingActions.first { $0.id == actionId }?.isUnknown ?? false
         return unknown ? "Outcome unknown until the engine's state shows it." : "Setting up…"
+    }
+
+    private func escape() {
+        AppKitTracerBridge.shared.noteEscape("panel.escape.newComputer", fields: ["step": "close"])
+        onClose()
     }
 
     private func create() {

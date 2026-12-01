@@ -61,6 +61,7 @@ struct MenuBarDeck: View {
         .background(palette.elevated)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(SiloAccessibilityID.menuBarDeck)
+        .accessibilityLabel("Silo")
     }
 
     private var connection: some View {

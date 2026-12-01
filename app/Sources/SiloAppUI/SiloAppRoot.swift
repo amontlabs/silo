@@ -35,8 +35,10 @@ enum AppearanceChoice: String, CaseIterable, Identifiable {
 public final class SiloAppDelegate: NSObject, NSApplicationDelegate {
     let store = SiloStore(
         clientFactory: { () throws(SiloError) -> any SiloClientProtocol in try LiveSiloClient.open() },
-        defaults: .standard)
+        defaults: .standard, tracer: AppTracer.shared)
     let shell = ShellState()
+    /// Drawn once for the life of the app, not each time the scenes are read.
+    let menuBarIcon = SiloIconRenderer.menuBarTemplateImage(side: 18)
     private var stopping = false
     private var replied = false
 
@@ -48,6 +50,9 @@ public final class SiloAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     public func applicationWillFinishLaunching(_ notification: Notification) {
+        // Before the window is made, so the tracer sees it land. Adds nothing unless SILO_TRACE
+        // turns tracing on.
+        AppKitTracerBridge.shared.install(shell: shell, store: store)
         // Silo has one window: no tab bar, and no tab commands in the menus.
         NSWindow.allowsAutomaticWindowTabbing = false
         let saved = UserDefaults.standard.string(forKey: AppearanceChoice.storageKey)
@@ -72,7 +77,10 @@ public final class SiloAppDelegate: NSObject, NSApplicationDelegate {
     /// returned, so no engine loop outlives it; or after two seconds, so a call stuck on a
     /// connection never holds the quit. A second Quit while it waits quits at once.
     public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard !stopping else { return .terminateNow }
+        guard !stopping else {
+            stopTracing()
+            return .terminateNow
+        }
         stopping = true
         let store = store
         Task { @MainActor [weak self] in
@@ -89,7 +97,14 @@ public final class SiloAppDelegate: NSObject, NSApplicationDelegate {
     private func replyOnce() {
         guard !replied else { return }
         replied = true
+        stopTracing()
         NSApp.reply(toApplicationShouldTerminate: true)
+    }
+
+    /// Writes the trace to disk and stops observing AppKit, before the app quits.
+    private func stopTracing() {
+        AppTracer.shared.flush()
+        AppKitTracerBridge.shared.uninstall()
     }
 }
 
@@ -98,8 +113,6 @@ public final class SiloAppDelegate: NSObject, NSApplicationDelegate {
 public struct SiloAppScenes: Scene {
     private let appDelegate: SiloAppDelegate
     @AppStorage(AppearanceChoice.storageKey) private var appearance: AppearanceChoice = .system
-
-    private let menuBarIcon = SiloIconRenderer.menuBarTemplateImage(side: 18)
 
     public init(delegate: SiloAppDelegate) {
         self.appDelegate = delegate
@@ -136,7 +149,7 @@ public struct SiloAppScenes: Scene {
         MenuBarExtra {
             MenuBarDeck(store: store, shell: shell)
         } label: {
-            MenuBarLabel(store: store, icon: menuBarIcon)
+            MenuBarLabel(store: store, icon: appDelegate.menuBarIcon)
         }
         .menuBarExtraStyle(.window)
     }

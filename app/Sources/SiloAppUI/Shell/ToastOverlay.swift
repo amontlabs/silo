@@ -30,6 +30,7 @@ struct ToastOverlay: View {
         .siloAnimation(Motion.select, value: items.map(\.id))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(SiloAccessibilityID.toastOverlay)
+        .accessibilityLabel("Notices")
     }
 }
 
