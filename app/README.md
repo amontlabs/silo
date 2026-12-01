@@ -18,6 +18,7 @@ and let an agent drive it.
 | `Tests/SiloClientTests` | Tests of the Swift client |
 | `Tests/SiloAppTests` | Tests of the store and the view models |
 | `Tests/SiloE2ETests` | Tests that run the app's client against a real engine program |
+| `Tests/SiloTestSupport` | Helpers the test targets share |
 
 ## Build and test
 
@@ -28,6 +29,20 @@ app/Scripts/bundle-app.sh debug
 This builds `app/.build/Silo.app`. It is signed ad hoc, and its bundle identifier is
 `com.silo.app`.
 
+On a fresh checkout, `swift test` needs the engine's library first:
+
+```sh
+app/Scripts/build-engine-lib.sh
+```
+
+`SiloE2ETests` also needs the mock engine, `silo-e2e-engine`:
+
+```sh
+(cd engine && zig build e2e-engine --prefix ../app/.zig-out)
+```
+
+Then:
+
 ```sh
 (cd app && swift test)
 (cd app && swift test --filter SiloAppTests)
@@ -37,26 +52,31 @@ The second command runs one test target.
 
 ## Tracing
 
-`AppTracer` records what the app does with its input, focus, panels and store. It is off by
-default. When `SILO_TRACE` is not set, it does no work at all.
+`AppTracer` records what the app does with its input, focus, panels and store. It is off, and
+does no work, until `SILO_TRACE` turns it on. `SILO_TRACE` takes one of these values:
 
-`SILO_TRACE` turns it on and takes one of these values:
+| Value | What it does |
+|---|---|
+| `debug`, `1`, `true`, `on` or `yes` | Keeps a ring buffer of recent events, runs the invariant checks and prints to standard error |
+| `full` or `all` | Does the same and also writes every event to the trace file as one JSON line |
+| `off`, `0`, `false`, `no` or `disabled` | Turns tracing off |
+| A comma-separated list of categories | Traces only those: `input`, `hitTest`, `focus`, `panel`, `store`, `invariants`. For example, `SILO_TRACE=focus,panel` |
 
-- `debug` keeps a ring buffer of recent events, runs the invariant checks and prints to standard
-  error.
-- `full` keeps the ring buffer, runs the invariant checks and writes every event to the trace
-  file as one JSON line.
-- A comma-separated list of categories traces only those: `input`, `hitTest`, `focus`, `panel`,
-  `store`, `invariants`. For example, `SILO_TRACE=focus,panel`.
+Any other value turns tracing off.
 
 These variables set where and how much it writes:
 
 | Variable | What it sets | Default |
 |---|---|---|
 | `SILO_TRACE_FILE` | The file for the JSON lines and the state dumps. Setting it alone does not turn tracing on | none |
-| `SILO_TRACE_MAX_EVENTS` | The most events written to the file. `0` or `none` removes the limit | `100000` |
-| `SILO_TRACE_MAX_BYTES` | The largest the file grows. `0` or `none` removes the limit | `67108864` (64 MiB) |
+| `SILO_TRACE_MAX_EVENTS` | The most events written, to the file and to standard error together. `0` or `none` removes the limit | `100000` |
+| `SILO_TRACE_MAX_BYTES` | The most bytes written, to the file and to standard error together. `0` or `none` removes the limit | `67108864` (64 MiB) |
 | `SILO_TRACE_RING` | How many recent events the ring buffer keeps, from `1` to `4096` | `64` |
+
+The app opens `SILO_TRACE_FILE` to append, with mode `0600`, and makes its missing folders with
+mode `0700`. It refuses a link, a named pipe, a file another user owns and a file that the group
+or other users can read. A refused file is reported as `writeFailed` in the trace, and the app
+keeps running.
 
 `kill -USR1 <pid>` appends the app's current state to the trace file. The app keeps running. The
 dump holds the windows, the responder chain, a summary of the view tree, what each registered
@@ -75,8 +95,11 @@ to `failedChecks` and dumps the ring buffer. Each failure has one of these kinds
 | `keyWindowLost` | The app's window stopped being the key window when it should not have |
 | `secretRedactionViolation` | A secret's value was about to reach the trace |
 
-The trace never holds a secret. What is typed in `SecureSecretField`, or in any
-`NSSecureTextField`, is written as `<redacted>`.
+The trace never holds a secret. While a `SecureSecretField` or an `NSSecureTextField` has the
+keyboard focus, `AppTracer` knows it through `setSecretFieldActive`. What is typed then is written
+as `<redacted>` in events, in failures and in state dumps. A value under a key that names a
+secret, such as `password` or `Secret-Value`, is always written as `<redacted>`, whatever its case
+or punctuation.
 
 ## Launching the app traced
 
@@ -85,8 +108,9 @@ app/Scripts/launch-traced.sh --build --engine mock --trace full
 ```
 
 This builds the app and `silo-e2e-engine`, starts the engine with a mock driver, then starts the
-app with `SILO_TRACE=full`. Both use a new data folder under `/private/tmp`, so the owner's
-computers are never touched. The script prints one `key=value` a line:
+app with `SILO_TRACE=full`. Both use a new data folder, so the owner's computers are never
+touched. The script makes that folder under `$ATELIER_TMP` when its path is short enough, else
+under `/private/tmp`. It prints one `key=value` a line:
 
 ```text
 app_pid=28320
@@ -100,16 +124,29 @@ app_log=/private/tmp/silo-traced-UDZWeN/app.log
 engine_log=/private/tmp/silo-traced-UDZWeN/engine.log
 dump_cmd=kill -USR1 28320
 stop_cmd=kill 28320 28315
+cleanup_cmd=rm -rf /private/tmp/silo-traced-UDZWeN
 ```
 
-The app and the engine keep running after the script exits. Run `stop_cmd` to stop them, then
-remove `run_dir`. With `--wait`, the script stays until the app exits and then stops the engine.
+The app and the engine keep running after the script exits. Run `stop_cmd` to stop them. Then
+run `cleanup_cmd`, which removes `run_dir` and nothing else. With `--wait`, the script stays
+until the app exits, stops the engine and exits with the app's status. It keeps `run_dir`, so
+the trace can still be read.
+
+The script starts `Silo.app/Contents/MacOS/Silo` itself, not through `open`, so the app keeps
+the environment and the pid the script gives it. Run it from a shell that may start desktop
+apps, such as an agent's shell in the `gui` role or the owner's terminal. A restricted shell
+cannot start it.
 
 `--engine local` starts the real `silo-engine` instead. With `--engine none`, the default, the
 app connects to an engine already running on its data folder, or waits for one. `--data <dir>`
-names the data folder. Its path must be short: `<dir>/run/engine.sock` fits in 103 bytes.
-`--live-data` uses the owner's own `~/Library/Application Support/Silo`. Pass it only when the
-owner asks. `app/Scripts/launch-traced.sh --help` lists every option.
+names the data folder. Its path must be short, whatever `--engine` is: `<dir>/run/engine.sock`
+fits in 103 bytes. An accented letter counts as two bytes.
+
+`--live-data` uses the owner's own data: `$SILO_DATA` when it is set, else
+`~/Library/Application Support/Silo`. Pass it only when the owner asks. The script refuses
+`--engine mock` on the owner's data, whether `--live-data` or `--data` names it.
+
+`app/Scripts/launch-traced.sh --help` lists every option.
 
 ## Driving the app with LCU
 
@@ -126,24 +163,41 @@ It asks for Touch ID or the login password. `lcu apps revoke com.silo.app` takes
 back.
 
 An agent always starts the app with `launch-traced.sh`, on its own data folder, or works on
-throwaway `e2e-*` computers. It never drives the owner's own computers.
+throwaway `e2e-*` computers. It never drives the owner's own computers unless the owner asks.
 
 LCU finds the app's controls by their accessibility identifiers:
 
 | Identifier | Control |
 |---|---|
+| `silo.topBar` | The top bar |
 | `silo.topBar.overview` | The top bar's overview button |
 | `silo.topBar.newComputer` | The top bar's new computer button |
 | `silo.topBar.secrets` | The top bar's secrets button |
 | `silo.topBar.jumpTo` | The top bar's jump to button |
 | `silo.topBar.connection` | The top bar's connection status |
+| `silo.topBar.others` | The top bar's button for the other computers |
+| `silo.topBar.switcher` | The top bar's computer switcher button |
+| `silo.topBar.tab.<id>` | The top bar's tab of the computer `<id>` |
 | `silo.panel.secrets` | The secrets panel |
 | `silo.panel.secrets.add` | The secrets panel's add button |
 | `silo.panel.secrets.close` | The secrets panel's close button |
+| `silo.panel.secrets.nameField` | The new secret's name field |
+| `silo.panel.secrets.valueField` | The new secret's value field |
+| `silo.panel.secrets.hostsField` | The new secret's hosts field |
+| `silo.panel.secrets.cancelAdd` | The button that cancels adding a secret |
+| `silo.panel.secrets.submitAdd` | The button that adds the secret |
 | `silo.panel.newComputer` | The new computer panel |
+| `silo.panel.newComputer.close` | The new computer panel's close button |
+| `silo.panel.newComputer.nameField` | The new computer's name field |
+| `silo.panel.newComputer.cancel` | The new computer panel's cancel button |
+| `silo.panel.newComputer.create` | The new computer panel's create button |
 | `silo.panel.jumpTo` | The jump to panel |
-| `silo.panel.backdrop` | The backdrop behind an open panel |
-| `silo.switcher.layer` | The layer of the computer switcher |
+| `silo.panel.jumpTo.field` | The jump to panel's search field |
+| `silo.switcher.list` | The list of the computer switcher |
+| `silo.toast.overlay` | The layer that shows toasts |
+| `silo.menuBar.deck` | The deck in the menu bar |
+
+The backdrop behind an open panel has no identifier: it is hidden from accessibility.
 
 ## Debugging the app's interface
 
