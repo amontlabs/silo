@@ -19,7 +19,7 @@ be used.
 | `workshop` | The commands, one line each. |
 | `workshop setup [--org <org>] [--site <url>] [--replace]` | Creates the App (below). |
 | `workshop store [--replace]` | Finishes a setup whose Keychain step failed, from `vercel.env`. |
-| `workshop doctor` | Where each credential comes from (never a value), whether the App is public and installed, its permissions (Issues write), whether the three labels the site sets exist, and any entries that several issues name. Exit 1 on a problem. |
+| `workshop doctor` | Where each credential comes from (never a value), whether the App is public and installed, its permissions (Issues write, and nothing beyond Metadata read: Contents write or any other is a problem), whether the three labels the site sets exist, and any entries that several issues name. Exit 1 on a problem. |
 | `workshop decline <issue> --why "…"` | Declines an open proposal (`workshop:suggestion` or `workshop:technical`): closes it with GitHub's own reason for closing, "not planned", and the reason as the bot's comment. Refuses an issue that is not an open proposal. A run stopped after the comment and run again posts no second comment. |
 
 `doctor` checks all three labels: `workshop:suggestion` (feature proposals), `workshop:technical`

@@ -12,7 +12,7 @@ import { join } from 'node:path';
 import { credentialsFile, stateDir } from './credentials.js';
 import { GitHub } from './client.js';
 import { Failure } from './errors.js';
-import { CREDENTIAL_NAMES } from './names.js';
+import { APP_PERMISSIONS, CREDENTIAL_NAMES } from './names.js';
 import { UsageError } from '../cli/args.js';
 
 export const vercelEnvPath = (home) => join(stateDir(home), 'vercel.env');
@@ -28,7 +28,7 @@ export function manifest({ site, redirectUrl }) {
     redirect_url: redirectUrl,
     callback_urls: [`${site}/api/workshop/callback`],
     public: true,
-    default_permissions: { issues: 'write', metadata: 'read' },
+    default_permissions: { ...APP_PERMISSIONS },
     default_events: [],
     request_oauth_on_install: false,
   };

@@ -591,6 +591,59 @@ export function ruledKeysDiffer(before, after) {
   return ['verdict', 'by', ...ENTRY_TEXT_KEYS].some((key) => JSON.stringify(a[key]) !== JSON.stringify(b[key]));
 }
 
+/** The keys of a statement that the owner's yes covers. The others (a word's `not`, a principle's `known_as` and `why`, a property's `kind`, `from`, `check` and `at`) are edited in the list. */
+const RULED_STATEMENT_KEYS = { word: ['word', 'means'], principle: ['says', 'asks'], property: ['says'] };
+
+/** A list's file relative to `plan/`: `words.json`, `principles.json`, `properties.json` or `<part>/properties.json`. */
+const LIST_FILE = /^(words|principles|(?:[^/]+\/)?properties)\.json$/;
+
+/**
+ * A statement of a list (`words`, `principles`, `properties` or `<part>/properties`) as the owner
+ * rules on it: its id and the text of the keys the owner's yes covers, or null when it is not one.
+ * Two versions of a statement hold the same ruled text when their `text`s are equal.
+ * @param {string} list @param {unknown} item @returns {{ id: string, text: string } | null}
+ */
+export function statementRuledText(list, item) {
+  const kind = listKind(list);
+  if (!kind || !isObject(item)) return null;
+  const id = statementId(kind, item);
+  if (!isText(id)) return null;
+  return { id, text: JSON.stringify(RULED_STATEMENT_KEYS[kind].map((key) => item[key] ?? null)) };
+}
+
+/**
+ * The statements of the lists, by id: the list, the item, its ruled text, and the taken entry
+ * whose `adds` holds it (undefined when none does, which the check of the tree reports).
+ * @param {Map<string, string>} files @param {Map<string, { file: string, value: any }>} entries
+ * @returns {Map<string, { list: string, item: any, text: string, holder?: string }>}
+ */
+function statementsOf(files, entries) {
+  const out = new Map();
+  for (const [name, text] of files) {
+    const list = LIST_FILE.exec(name)?.[1];
+    if (!list || isHidden(name)) continue;
+    let items;
+    try {
+      items = JSON.parse(text);
+    } catch {
+      continue;
+    }
+    if (!Array.isArray(items)) continue;
+    for (const item of items) {
+      const ruled = statementRuledText(list, item);
+      if (ruled && !out.has(ruled.id)) out.set(ruled.id, { list, item, text: ruled.text });
+    }
+  }
+  for (const [id, { value }] of entries) {
+    if (value.verdict !== 'take' || !Array.isArray(value.adds)) continue;
+    for (const sid of value.adds) if (out.get(sid) && out.get(sid).holder === undefined) out.get(sid).holder = id;
+  }
+  return out;
+}
+
+/** Two statements of `statementsOf` the owner's yes does not tell apart: the same list, ruled text and holder. */
+const sameStatement = (a, b) => a.list === b.list && a.text === b.text && a.holder === b.holder;
+
 /** @param {Map<string, string>} files @returns {Map<string, { file: string, value: any }>} the entries that parse, by id */
 function entriesOf(files) {
   const out = new Map();
@@ -622,12 +675,23 @@ function entriesOf(files) {
  * of that kind.
  * A verdict by the agents on an entry the owner ever ruled on is refused too: `ownerRuledBefore(id)`
  * says whether any commit of the merged history wrote the entry a verdict with no `by`. Null, a
- * history that is not whole (a shallow clone), refuses the verdict: it cannot be checked.
+ * history that is not whole (a shallow or partial clone), refuses the verdict: it cannot be checked.
+ * - an entry whose file is gone while it is decided: it has a verdict in the merged plan, in an
+ *   owner's take since the base (`ownerTakes`), or any commit of the history of HEAD or the base
+ *   gave it a verdict, the owner's or the agents' (`decidedIds`). A decided entry stays; its file
+ *   may move to another part.
+ * - a statement of the lists that is not as the owner's takes left it: the merged plan's statement,
+ *   unless an owner's take since the base (`ownerTakes`, parents first, each the plan before and
+ *   after it) added, changed, moved, gave to another entry or removed it, in which case as the
+ *   latest such take left it. What the owner's yes covers is compared: a word's `word` and
+ *   `means`, a principle's `says` and `asks`, a property's `says`, its list, and the entry whose
+ *   `adds` holds it.
  * @param {Map<string, string>} files the plan as it is @param {Map<string, string>} baseFiles the merged plan
- * @param {{ ruledByOwner?: (id: string, file: string, verdict?: string) => boolean, ownerRuledBefore?: (id: string) => boolean | null }} [options]
+ * @param {{ ruledByOwner?: (id: string, file: string, verdict?: string) => boolean, ownerRuledBefore?: (id: string) => boolean | null,
+ *   decidedIds?: Set<string> | null, ownerTakes?: { before: Map<string, string>, after: Map<string, string> }[] }} [options]
  * @returns {{ errors: Problem[] }}
  */
-export function checkChange(files, baseFiles, { ruledByOwner, ownerRuledBefore } = {}) {
+export function checkChange(files, baseFiles, { ruledByOwner, ownerRuledBefore, decidedIds, ownerTakes = [] } = {}) {
   /** @type {Problem[]} */
   const errors = [];
   const base = entriesOf(baseFiles);
@@ -669,6 +733,47 @@ export function checkChange(files, baseFiles, { ruledByOwner, ownerRuledBefore }
     for (const key of changed) {
       errors.push({ file, field: key, message: `"${id}" changed its ${key} while its verdict stayed ${shown(before.verdict)}`, fix: 'remove the verdict, so the owner rules on the new text, or undo the change' });
     }
+  }
+  if (!base.size) return { errors };
+  // A decided entry stays in the plan: its file may move to another part, never go.
+  const present = new Set([...files.keys()].filter((name) => !isHidden(name)).map((name) => ENTRY_FILE.exec(name)).filter((match) => match && match[4] === 'json').map((match) => match[3]));
+  /** @type {Map<string, string>} each decided entry, by id, and the file it was last seen in */
+  const decided = new Map();
+  for (const [id, { file, value }] of base) if (VERDICTS.includes(value.verdict)) decided.set(id, file);
+  for (const { after } of ownerTakes) for (const [id, { file, value }] of entriesOf(after)) if (VERDICTS.includes(value.verdict)) decided.set(id, file);
+  for (const id of decidedIds ?? []) if (!decided.has(id)) decided.set(id, base.get(id)?.file ?? 'plan/');
+  for (const [id, file] of decided) {
+    if (present.has(id)) continue;
+    errors.push({ file, field: '-', message: `"${id}" is decided, and its file is gone`, fix: `put the file back: a decided entry stays in the plan, and what it settled changes through a new decision that names ${id} in its replaces` });
+  }
+  // A statement is as the owner's takes left it: the merged plan's, then each take since the base, in order.
+  const was = statementsOf(baseFiles, base);
+  for (const { before, after } of ownerTakes) {
+    const from = statementsOf(before, entriesOf(before));
+    const to = statementsOf(after, entriesOf(after));
+    for (const id of new Set([...from.keys(), ...to.keys()])) {
+      const a = from.get(id);
+      const b = to.get(id);
+      if (a && b && sameStatement(a, b)) continue;
+      if (b) was.set(id, b);
+      else was.delete(id);
+    }
+  }
+  const now = statementsOf(files, entriesOf(files));
+  const listed = (list) => `plan/${list}.json`;
+  for (const [id, statement] of now) {
+    const before = was.get(id);
+    if (before && sameStatement(before, statement)) continue;
+    errors.push({
+      file: listed(statement.list),
+      field: id,
+      message: `"${id}" was ${before ? (before.list !== statement.list ? `moved from ${listed(before.list)}` : before.text !== statement.text ? 'changed' : `given to ${statement.holder ?? 'no entry'}`) : 'added'} by hand: it is not as the owner's takes left it`,
+      fix: "undo the edit: a statement is added, changed, moved or removed only by plan take of an entry that sets or removes it; a word's not, a principle's known_as and why, and a property's kind, from, check and at are edited in the list",
+    });
+  }
+  for (const [id, before] of was) {
+    if (now.has(id)) continue;
+    errors.push({ file: listed(before.list), field: id, message: `"${id}" was removed by hand: it is not as the owner's takes left it`, fix: 'put it back: a statement leaves its list only by plan take of an entry that removes it' });
   }
   return { errors };
 }

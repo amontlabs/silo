@@ -9,7 +9,7 @@ import { BYS } from '../model/names.js';
 import { PlanError, parsePlan } from '../read/index.js';
 import { drop, take, verdictSubject } from '../write/index.js';
 import { Refused, UsageError, parseArgs } from './args.js';
-import { baseFiles, existsIn, findRoot, git, planFiles, ownerRuledIn, ruledByOwner, uncommitted, unwatched } from './repo.js';
+import { baseFiles, existsIn, findRoot, git, planFiles, ownerRuledIn, ownerTakesSince, ruledByOwner, uncommitted, unwatched } from './repo.js';
 
 export const COMMANDS = [
   { name: '', usage: 'plan', what: 'What is next: the first entry with no verdict, the features being built, those ready to build, the features that wait and for what.' },
@@ -363,8 +363,10 @@ function check(ctx, argv) {
   const files = planFiles(root);
   const { errors, notes } = checkFiles(files, { exists: existsIn(root) });
   const base = baseFiles(root);
-  if (base) errors.push(...checkChange(files, base.files, { ruledByOwner: ruledByOwner(root, base.ref), ownerRuledBefore: ownerRuledIn(root, base.ref) }).errors);
-  else notes.push({ file: 'plan/', field: '-', message: 'no git base (origin/main or HEAD): entries changed under their verdict were not looked for', fix: 'run plan check in a git checkout' });
+  if (base) {
+    const ownerRuledBefore = ownerRuledIn(root, base.ref);
+    errors.push(...checkChange(files, base.files, { ruledByOwner: ruledByOwner(root, base.ref), ownerRuledBefore, decidedIds: ownerRuledBefore.decided(), ownerTakes: ownerTakesSince(root, base.ref) }).errors);
+  } else notes.push({ file: 'plan/', field: '-', message: 'no git base (origin/main or HEAD): entries changed under their verdict were not looked for', fix: 'run plan check in a git checkout' });
   if (flags.has('json')) ctx.out(JSON.stringify({ ok: errors.length === 0, errors, notes }, null, 2));
   else {
     for (const problem of errors) ctx.out(formatProblem(problem));
@@ -408,7 +410,7 @@ function verdict(ctx, argv, kind) {
   // The entry ruled on is left out: the verdict this commit records lifts the rule for it.
   if (base) {
     const owner = ruledByOwner(root, base.ref);
-    const changed = checkChange(files, base.files, { ruledByOwner: (other, file, kindOf) => other === id || owner(other, file, kindOf), ownerRuledBefore }).errors;
+    const changed = checkChange(files, base.files, { ruledByOwner: (other, file, kindOf) => other === id || owner(other, file, kindOf), ownerRuledBefore, decidedIds: ownerRuledBefore.decided(), ownerTakes: ownerTakesSince(root, base.ref) }).errors;
     if (changed.length) throw refusal(`the plan fails the check against ${base.ref} (${changed.length} error${changed.length === 1 ? '' : 's'}); plan check lists them`, changed);
   }
 

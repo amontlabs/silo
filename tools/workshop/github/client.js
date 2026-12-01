@@ -4,6 +4,7 @@
 // and path only, never a token or a response body; a request whose path holds a
 // secret names a step instead, and its errors never carry the path.
 import { appJwt } from './jwt.js';
+import { APP_PERMISSIONS } from './names.js';
 import { RateLimited, Unavailable } from './errors.js';
 
 const API_VERSION = '2022-11-28';
@@ -122,7 +123,7 @@ export class GitHub {
     const name = this.repo.split('/')[1];
     const { data: token } = await this.request('POST', `/app/installations/${installation.id}/access_tokens`, {
       auth: `Bearer ${jwt}`,
-      body: { repositories: [name], permissions: { issues: 'write', metadata: 'read' } },
+      body: { repositories: [name], permissions: { ...APP_PERMISSIONS } },
     });
     this.token = token.token;
     this.installation = installation;

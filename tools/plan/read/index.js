@@ -91,7 +91,8 @@ export function loadDir(dir) {
  * @returns {Map<string, string>}
  */
 export function loadRef(repo, ref, prefix = 'plan') {
-  const inRepo = (dir, args, input) => execFileSync('git', ['-C', dir, ...args], { input, stdio: ['pipe', 'pipe', 'pipe'], maxBuffer: 256 * 1024 * 1024 });
+  // Replace refs and grafts are not followed: the plan read is the one committed.
+  const inRepo = (dir, args, input) => execFileSync('git', ['-C', dir, ...args], { input, stdio: ['pipe', 'pipe', 'pipe'], maxBuffer: 256 * 1024 * 1024, env: { ...process.env, GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: '/dev/null' } });
   // Paths given to git are relative to the directory it runs in: run it at the top level, so any directory inside the repository works.
   const top = inRepo(repo, ['rev-parse', '--show-toplevel']).toString().trim();
   const git = (args, input) => inRepo(top, args, input);

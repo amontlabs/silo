@@ -4,7 +4,8 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname, join, resolve, sep } from 'node:path';
 import { ruledKeysDiffer } from '../check/index.js';
-import { ownerRuled, readSteps } from '../history/index.js';
+import { HISTORY_ENV, decidedVerdicts, ownerVerdicts, readVersions } from '../history/index.js';
+import { ID_PATTERN } from '../model/names.js';
 import { isHidden, loadDir, loadRef } from '../read/index.js';
 import { Refused } from './args.js';
 
@@ -41,7 +42,7 @@ const isLink = (path) => {
 /** @param {string} root @param {string[]} args @returns {string | null} git's output, or null when git fails. */
 export function git(root, args) {
   try {
-    return execFileSync('git', ['-C', root, ...args], { stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 64 * 1024 * 1024 }).toString();
+    return execFileSync('git', ['-C', root, ...args], { stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 64 * 1024 * 1024, env: { ...process.env, ...HISTORY_ENV } }).toString();
   } catch {
     return null;
   }
@@ -162,21 +163,53 @@ export function baseFiles(root) {
 
 /**
  * Whether the owner ever ruled on an entry: any commit reachable from HEAD or from the base `ref`
- * (the merged plan) wrote it a verdict with no `by`. The history is read once, on the first ask.
- * The answer is null, unknown, when the history is not whole: the repository is shallow, or HEAD
- * or the base cannot be read. A verdict by the agents is never written or accepted on that.
- * @param {string} root @param {string | undefined} ref the base @returns {(id: string) => boolean | null}
+ * (the merged plan), on the first-parent chain or on a branch merged into it, wrote it a verdict
+ * whose `by` is not `agents`. The history is read once, on the first ask. The answer is null,
+ * unknown, when the history is not whole: a shallow or partial clone, HEAD or the base that cannot
+ * be read, or git failing. A verdict by the agents is never written or accepted on that.
+ * `decided()` gives every entry that any of those commits gave a verdict, the owner's or the
+ * agents', or null on the same history: a decided entry stays in the plan.
+ * @param {string} root @param {string | undefined} ref the base
+ * @returns {((id: string) => boolean | null) & { decided: () => Set<string> | null }}
  */
 export const ownerRuledIn = (root, ref) => {
-  /** @type {Set<string> | undefined} */
+  /** @type {{ owner: Set<string>, decided: Set<string> } | null | undefined} */
   let ids;
-  /** @type {boolean | undefined} */
-  let whole;
-  return (id) => {
-    const names = [...new Set(['HEAD', ...(ref ? [ref] : [])])];
-    whole ??= git(root, ['rev-parse', '--is-shallow-repository'])?.trim() === 'false' && names.every((name) => git(root, ['rev-parse', '--verify', '--quiet', `${name}^{commit}`]) !== null);
-    if (!whole) return null;
-    ids ??= new Set(names.flatMap((name) => [...ownerRuled(readSteps(root, name).steps)]));
-    return ids.has(id);
+  const read = () => {
+    if (ids === undefined) {
+      const versions = readVersions(root, [...new Set(['HEAD', ...(ref ? [ref] : [])])]);
+      ids = versions === null ? null : { owner: ownerVerdicts(versions), decided: decidedVerdicts(versions) };
+    }
+    return ids;
   };
+  return Object.assign((/** @type {string} */ id) => {
+    const all = read();
+    return all === null ? null : all.owner.has(id);
+  }, { decided: () => read()?.decided ?? null });
 };
+
+/**
+ * The plan before and after each commit since the base `ref` named `Owner: take <id>`, on any
+ * merged branch, parents before children: what each of the owner's takes changed in the lists.
+ * "Before" is the commit's first parent; a root commit's is empty. A plan that cannot be read at
+ * one of them, or git failing, gives no take, so every change since the base reads as made by hand.
+ * @param {string} root @param {string} ref the base
+ * @returns {{ commit: string, before: Map<string, string>, after: Map<string, string> }[]}
+ */
+export function ownerTakesSince(root, ref) {
+  const log = git(root, ['log', '-z', '--reverse', '--topo-order', '--format=%H %P%x09%s', `${ref}..HEAD`]);
+  if (log === null) return [];
+  const takes = [];
+  for (const record of log.split('\0').filter(Boolean)) {
+    const tab = record.indexOf('\t');
+    const [commit, parent] = record.slice(0, tab).split(' ');
+    const subject = record.slice(tab + 1);
+    if (!subject.startsWith('Owner: take ') || !ID_PATTERN.test(subject.slice('Owner: take '.length))) continue;
+    try {
+      takes.push({ commit, before: parent ? loadRef(root, parent) : new Map(), after: loadRef(root, commit) });
+    } catch {
+      return [];
+    }
+  }
+  return takes;
+}

@@ -30,10 +30,10 @@ It commits only the files it changed, and deletes none.
 
 `--by` takes `agents` and nothing else; without it the verdict is the owner's, and a `by` the entry had (from an earlier agents' verdict) is removed. `plan take` of an entry the agents took, and `plan drop` of one they dropped, change only that: the owner's confirmation. A confirmed entry that was replaced stays "already taken". `--by agents` is refused on:
 
-- an entry the owner ruled on: any commit reachable from `HEAD` or the base (`origin/main`, else `HEAD`) wrote it a verdict with no `by`, so an edit that took the verdict away changes nothing. The message names the way: a new decision that names it in `replaces`;
+- an entry the owner ruled on: any commit reachable from `HEAD` or the base (`origin/main`, else `HEAD`), on the first-parent chain or on a branch merged into it, wrote it a verdict whose `by` is not `agents`, so an edit that took the verdict away changes nothing, before or after a merge. The message names the way: a new decision that names it in `replaces`;
 - an entry whose `sets` or `removes` (or `adds`) hold a principle, a property or a word, which are the owner's;
 - a feature: a feature is the owner's to decide, and `plan check` refuses an `Agents:` verdict on one;
-- a history that is not whole: the repository is shallow (`git rev-parse --is-shallow-repository`) or the history of `HEAD` or the base cannot be read. The message says the full history is needed (`git fetch --unshallow`); `plan check` refuses an `Agents:` verdict it cannot verify the same way. CI checks out with `fetch-depth: 0`. A verdict with no `by` behaves as before;
+- a history that is not whole: the repository is shallow (`git rev-parse --is-shallow-repository`) or a partial clone (an object of the history is missing: `--filter=blob:none` or `tree:0`), or the history of `HEAD` or the base cannot be read. Replace refs and grafts are not followed: the history read is the one committed. The message says the full history is needed (`git fetch --unshallow`); `plan check` refuses an `Agents:` verdict it cannot verify the same way. CI checks out with `fetch-depth: 0`. A verdict with no `by` behaves as before;
 - a verdict the owner wrote (no `by`) that the history does not know, such as one in a plan with no history.
 
 The pure `take` and `drop` need `ownerRuled(id)` in their options with `by: 'agents'`, and refuse without it. It answers true or false, or null when the history is not whole, which refuses too.
@@ -116,7 +116,19 @@ Each problem names the file, the field, what is wrong and the fix.
   - an entry whose verdict is `take` or `drop` and is not the one the merged plan holds for it
     (another verdict, none, or no such entry: a verdict typed in, or an entry copied from a decided
     one). A verdict taken away by hand passes, and so does a plan whose merged plan holds no entry
-    (the remote's old plan, until the first push).
+    (the remote's old plan, until the first push);
+  - an entry whose file is gone while it is decided: it has a verdict in the merged plan or in an
+    owner's take since the base, or any commit of the history of `HEAD` or the base, on any merged
+    branch, gave it a verdict, the owner's or the agents'. A decided entry stays in the plan. Its
+    file may move to another part;
+  - a statement of `words.json`, `principles.json` or a `properties.json` that is not as the
+    owner's takes left it. The check starts from the merged plan's statements. Then, for each
+    commit since the base named `Owner: take <id>`, on any merged branch, parents before children,
+    every statement that commit added, removed, moved to another list, changed in what the owner's
+    yes covers (a word's `word` and `means`, a principle's `says` and `asks`, a property's `says`),
+    or gave to another entry's `adds` takes the state it left it in, compared with its first
+    parent. The plan must hold the result. A word's `not`, a principle's `known_as` and `why`, and
+    a property's `kind`, `from`, `check` and `at` are edited in the list freely.
 
   Neither applies to an entry whose file holds what the owner ruled on. The evidence is the latest
   commit since the base, on any merged branch, named `Owner: take <id>` or `Owner: drop <id>`, or
@@ -145,7 +157,7 @@ replaced decision.
 | `read/` | Reads `plan/` from a directory or a git ref into one plan object. |
 | `check/` | `checkFiles(files, { exists })` for a tree, `checkChange(files, baseFiles)` against the merged plan, `formatProblem`. |
 | `write/` | `take(files, id)` and `drop(files, id)`: pure functions, files in and changed files out, and `verdictSubject`, the subject of the commit that records a verdict. The Workshop's Take and Drop call them as they are (`website/server/verdicts.mjs`). |
-| `history/` | `readSteps(root)` reads from git the commits that changed an entry, and `entryHistory(steps)` turns them into each entry's changes, and `ownerRuled(steps)` into the ids of the entries that held a verdict with no `by` in any step. `readSteps(root, ref)` reads the history as of `ref` (`HEAD` by default). None is a command. `entryHistory` and the names it uses import no `node:` module, so the site can use them. |
+| `history/` | `readSteps(root)` reads from git the commits that changed an entry, and `entryHistory(steps)` turns them into each entry's changes, and `ownerRuled(steps)` into the ids of the entries that held a verdict with no `by` in any step. `readSteps(root, ref)` reads the history as of `ref` (`HEAD` by default). `readVersions(root, refs)` reads every text an entry's file held in any commit reachable from `refs`, on merged branches too, or null when the history is not whole, `ownerVerdicts(versions)` the ids of the entries the owner ruled on, against which the agents' verdict is checked, and `decidedVerdicts(versions)` the ids of every entry ever decided, whose file must stay. None is a command. `entryHistory` and the names it uses import no `node:` module, so the site can use them. |
 | `cli/` | The command: arguments, the checkout, git. |
 | `bin/plan` | The entry point. |
 
