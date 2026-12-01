@@ -106,6 +106,9 @@ final class FakeEngine: @unchecked Sendable {
     /// read, but only once `releaseReads()` is called. A client's first `engine_status`, the
     /// session's own check when it connects, is never held.
     var holdReads = false
+    /// Reads of a computer's record answer what they read, but only once `releaseReads()` is
+    /// called.
+    var holdRecordReads = false
     private var readsReleased = 0
     /// `follow` hands out nothing while set: the follower lags while calls go ahead.
     var holdFollow = false
@@ -816,12 +819,12 @@ final class FakeEngine: @unchecked Sendable {
     /// engine was rebuilt while it waited lost its answer with the old engine: the library sends
     /// it again, finds the new history and latches, so it fails with `history_changed`, or with
     /// `outcome_unknown` when the engine may have written a file for it.
-    private func slowRead(_ client: FakeClient, writesFile: Bool) throws(SiloError) {
+    private func slowRead(_ client: FakeClient, writesFile: Bool, held: KeyPath<FakeEngine, Bool>) throws(SiloError) {
         let ticket = readsReleased
         let deadline = Date().addingTimeInterval(5)
         readsWaiting += 1
         cond.broadcast()
-        while holdReads && readsReleased == ticket && !client.closed {
+        while self[keyPath: held] && readsReleased == ticket && !client.closed {
             if !cond.wait(until: deadline) { break }
         }
         readsWaiting -= 1
@@ -841,7 +844,8 @@ final class FakeEngine: @unchecked Sendable {
     private(set) var readsWaiting = 0
 
     func read<T>(
-        _ client: FakeClient, slow: Bool = false, writesFile: Bool = false, _ body: (FakeEngine) throws(SiloError) -> T
+        _ client: FakeClient, slow: Bool = false, writesFile: Bool = false, heldBy: KeyPath<FakeEngine, Bool>? = nil,
+        _ body: (FakeEngine) throws(SiloError) -> T
     ) throws(SiloError) -> T {
         cond.lock()
         defer { cond.unlock() }
@@ -849,7 +853,9 @@ final class FakeEngine: @unchecked Sendable {
         try checkPinned(client)
         let answer = try body(self)
         // A slow read answers late with what it read when it was asked.
-        if slow { try slowRead(client, writesFile: writesFile) }
+        if slow { try slowRead(client, writesFile: writesFile, held: \.holdReads) }
+        // One held by its own switch answers late, as a slow read, only while that switch is on.
+        else if let heldBy, self[keyPath: heldBy] { try slowRead(client, writesFile: writesFile, held: heldBy) }
         return answer
     }
 
@@ -1029,7 +1035,7 @@ final class FakeClient: SiloClientProtocol, @unchecked Sendable {
     }
 
     func recordQuery(_ query: RecordQuery) throws(SiloError) -> [RecordLine] {
-        try engine.read(self) { e throws(SiloError) in
+        try engine.read(self, heldBy: query.computer == nil ? nil : \.holdRecordReads) { e throws(SiloError) in
             if query.computer == nil, e.failEngineRecord { throw .failed(.logDamaged, message: "log_damaged") }
             return e.recordLines(query.computer).filter { line in query.sinceNs.map { line.timeNs >= $0 } ?? true }
         }
