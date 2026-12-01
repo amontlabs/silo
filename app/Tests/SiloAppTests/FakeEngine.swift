@@ -109,12 +109,18 @@ final class FakeEngine: @unchecked Sendable {
     private var readsReleased = 0
     /// `follow` hands out nothing while set: the follower lags while calls go ahead.
     var holdFollow = false
-    /// The client's mutating calls wait, once carried out, until `releaseActions()`.
+    /// The client's mutating calls wait, once carried out, until `releaseActions()`: their
+    /// answer has not come back yet. Closing the client wakes such a call, which then fails
+    /// with `outcome_unknown`, as `silo_client_close` does to a call already sent.
     var holdActions = false
+    /// Held calls already have their answer, and only the thread that carries it back is late:
+    /// closing the client does not change it, and it comes at `releaseActions()`.
+    var lateAnswers = false
     private var actionsReleased = 0
     /// How many mutating calls are waiting.
     private(set) var actionsWaiting = 0
-    /// How many mutating calls of clients reached the engine, carried out or not.
+    /// How many mutating calls of clients came to the engine, counted as each comes, before it
+    /// is checked: calls refused with `history_changed` and the like count too.
     private(set) var clientCalls = 0
     /// The most whole inputs one `follow` hands out: a follower may take several to catch up.
     var inputsPerFollow = Int.max
@@ -243,9 +249,10 @@ final class FakeEngine: @unchecked Sendable {
         }
     }
 
-    /// Blocks until `n` mutating calls of clients reached the engine and the last of them
-    /// returned or waits, for at most `seconds`. A test on the main actor that calls it holds the
-    /// store still meanwhile. False when they did not come.
+    /// Blocks until `n` mutating calls of clients came to the engine, for at most `seconds`, and
+    /// returns once the last of them has returned or is held: a call holds the engine's lock from
+    /// when it is counted until then. A test on the main actor that calls it holds the store
+    /// still meanwhile. False when they did not come.
     func waitForClientCalls(_ n: Int, seconds: Double = 5) -> Bool {
         locked {
             let deadline = Date().addingTimeInterval(seconds)
@@ -437,6 +444,8 @@ final class FakeEngine: @unchecked Sendable {
             let history = state.history
             let deadline = Date().addingTimeInterval(5)
             while shownSeq < end, state.history == history, !client.closed, cond.wait(until: deadline) {}
+            // Closed before its answer came, as `silo_client_close` cancels a call already sent.
+            if client.closed { throw .failed(.outcomeUnknown, message: "outcome_unknown") }
             if lostToRebuild(client) { throw .failed(.outcomeUnknown, message: "outcome_unknown") }
         }
         if let client, holdActions {
@@ -444,8 +453,10 @@ final class FakeEngine: @unchecked Sendable {
             actionsWaiting += 1
             cond.broadcast()
             let deadline = Date().addingTimeInterval(5)
-            while holdActions, actionsReleased == ticket, cond.wait(until: deadline) {}
+            while holdActions, actionsReleased == ticket, lateAnswers || !client.closed, cond.wait(until: deadline) {}
             actionsWaiting -= 1
+            // Closed before its answer came, as `silo_client_close` cancels a call already sent.
+            if client.closed && !lateAnswers { throw .failed(.outcomeUnknown, message: "outcome_unknown") }
             // The engine was rebuilt while the call waited for its answer.
             if lostToRebuild(client) { throw .failed(.outcomeUnknown, message: "outcome_unknown") }
             // Armed while the call waited.
@@ -798,8 +809,8 @@ final class FakeEngine: @unchecked Sendable {
     // -----------------------------------------------------------------------------------------
 
     /// Waits while reads are held. Called with `cond` held. A read whose client is closed while
-    /// it waits fails with `handleClosed` and answers nothing, as a call of the library that
-    /// `close()` wakes does. One whose engine was rebuilt while it waited lost its answer with
+    /// it waits fails with `engine_unreachable` and answers nothing, as a read of the library
+    /// that `silo_client_close` wakes does. One whose engine was rebuilt while it waited lost its answer with
     /// the old engine: the library sends it again, finds the new history and latches, so it
     /// fails with `history_changed`, or with `outcome_unknown` when the engine may have written
     /// a file for it.
@@ -812,7 +823,7 @@ final class FakeEngine: @unchecked Sendable {
             if !cond.wait(until: deadline) { break }
         }
         readsWaiting -= 1
-        if client.closed { throw .failed(.handleClosed, message: "handle_closed") }
+        if client.closed { throw .failed(.engineUnreachable, message: "engine_unreachable") }
         if lostToRebuild(client) {
             throw writesFile
                 ? .failed(.outcomeUnknown, message: "outcome_unknown")

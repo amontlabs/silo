@@ -475,10 +475,14 @@ public final class SiloStore {
                 replaceConnection(active, reason: .outcomeUnknown)
             }
             resolvePending(whole: false, ticket: 0)
-        case .failure(let error):
-            // Refused: the engine changed nothing. A call that waited behind a close fails with
-            // `handleClosed` before it is sent, so it is refused too, and the connection that
+        case .failure(let error) where error.code == .handleClosed:
+            // The call waited behind the close of its connection, which the app closed to connect
+            // again: the library never sent it, and nothing was changed. The connection that
             // replaced the closed one stays.
+            removePending(id)
+            toasts.push(.warning, UserText.connectionReplacedForAction)
+        case .failure(let error):
+            // Refused: the engine changed nothing.
             removePending(id)
             toasts.push(.error, error.userMessage)
         }

@@ -664,7 +664,7 @@ extension SiloE2ETests {
                     #expect(!kept, "a read of the new engine was kept in the old history")
                     // The library refused the start before sending it: it resolved as not carried out,
                     // never as unknown.
-                    let refusals = [UserText.otherHistory, SiloErrorCode.handleClosed.userMessage]
+                    let refusals = [UserText.otherHistory, UserText.connectionReplacedForAction]
                     #expect(store.toasts.items.contains { refusals.contains($0.message) }, "\(store.toasts.items.map(\.message))")
 
                     // Neither touched the new history's computer of main's number.

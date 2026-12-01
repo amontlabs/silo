@@ -181,12 +181,14 @@ public final class EngineSessionController: Sendable {
 
     /// Closes connection `id` and connects again at once, if it is still the open one: a call
     /// that failed on a connection already replaced never closes its replacement. `reason` is
-    /// what the new connection shows as the reason it replaced this one.
+    /// what the new connection shows as the reason it replaced this one; asked twice, a new
+    /// history stays the reason, as it is the one the person needs to know.
     @discardableResult
     public func restartConnection(ifCurrent id: UInt64, reason: ResyncReason = .outcomeUnknown) -> Bool {
         let active: EngineConnection? = state.withLock { s in
             guard let a = s.active, a.id == id else { return nil }
-            s.restartRequested = (id, reason)
+            let newHistory = s.restartRequested?.id == id && s.restartRequested?.reason == .historyMismatch
+            s.restartRequested = (id, newHistory ? .historyMismatch : reason)
             s.wakeRequested = true
             return a
         }

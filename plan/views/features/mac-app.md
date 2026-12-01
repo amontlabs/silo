@@ -93,8 +93,11 @@ says `SILO_FOLLOW_RESYNC` with it, which is how the app sees the rebuild.
 - **Found while building the model:** results come back to the store in any order, because
   `perform` and `serve` are separate tasks. The status read's `history == snapshot.history` guard
   is not needed under the pin: without it the state space is the same and the store still shows
-  only the pinned history. An action queued behind a closed handle gets `SILO_HANDLE_CLOSED`,
-  which the store treats as an unknown outcome: it costs one extra reconnection.
+  only the pinned history. An action queued behind a closed handle gets `SILO_HANDLE_CLOSED`.
+  The model's store treated it as an unknown outcome, which cost one extra reconnection. The
+  library returns `SILO_HANDLE_CLOSED` only for a call it never sent, while a call already sent
+  that a close wakes fails with `SILO_OUTCOME_UNKNOWN`. So the app's store resolves
+  `SILO_HANDLE_CLOSED` as not carried out and keeps the connection that replaced the closed one.
 
 | TLA+ property or transition | Check |
 |---|---|

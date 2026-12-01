@@ -319,13 +319,17 @@ final class Harness {
     }
 
     /// An outcome that becomes unknown after a replacement connection was already open settles
-    /// only on a connection opened after it; one that becomes unknown while the engine is down
-    /// waits for the next connection.
+    /// only on a connection opened after it; one that becomes unknown while the engine is down,
+    /// as the crash closes the connection under the call, waits for the next connection.
     @Test func anOutcomeUnknownDuringReconnectionResolvesOnTheNewConnection() async throws {
         let h = Harness()
         try await h.start()
         let c = try await computer(h)
-        h.engine.locked { h.engine.holdActions = true }
+        // The answer, that the outcome is unknown, comes back only after the replacement is live.
+        h.engine.locked {
+            h.engine.holdActions = true
+            h.engine.lateAnswers = true
+        }
         let store = h.store
         let first = Task { @MainActor in await store.perform(.createCheckpoint(computer: c)) }
         try await h.eventually("call held") { h.engine.locked { h.engine.actionsWaiting } == 1 }
@@ -342,16 +346,16 @@ final class Harness {
         #expect(h.store.pendingActions.isEmpty)
         try await h.converge("after the late answer")
 
-        // The engine goes down while the call waits.
+        // The engine goes down while the call waits for its answer: the crash closes the
+        // connection, which wakes the call with an unknown outcome.
         h.engine.finishAll()
         try await h.converge("first checkpoint finished")
+        h.engine.locked { h.engine.lateAnswers = false }
         let second = Task { @MainActor in await store.perform(.createCheckpoint(computer: c)) }
         try await h.eventually("call held") { h.engine.locked { h.engine.actionsWaiting } == 1 }
         h.engine.crash()
-        try await h.eventually("disconnected") { h.disconnected }
-        h.engine.locked { h.engine.armOutcomeUnknown = true }
-        h.engine.releaseActions()
         _ = await second.value
+        try await h.eventually("disconnected") { h.disconnected }
         #expect(h.store.pendingActions.first?.isUnknown == true)
         h.engine.locked { h.engine.holdActions = false }
         h.engine.restart()
@@ -574,13 +578,15 @@ final class Harness {
         let old = h.store.session.activeConnectionId
         h.engine.locked { h.engine.holdFollow = true }
         h.engine.rebuild()
-        // A read answered by the new history would be kept under the old one here.
-        #expect(await h.store.loadRecordHead(computer: c) == false)
-        #expect(await h.store.loadEngineStatus() == false || h.store.projection?.history != oldHistory)
-        if h.store.projection?.history == oldHistory {
-            #expect(h.store.recordHeadByComputer[c]?.value?.hash.hasPrefix(oldHistory) == true)
-            #expect(h.store.engineStatus.value == nil)
-        }
+        // Both are asked in the old history, on the old handle, at once: an answer of the new
+        // history would be kept under the old one here.
+        let store = h.store
+        async let head = store.loadRecordHead(computer: c)
+        async let status = store.loadEngineStatus()
+        let (headKept, statusKept) = await (head, status)
+        #expect(!headKept, "a record head of the new history was kept")
+        #expect(!statusKept, "an engine status of the new history was kept")
+        #expect(h.store.engineStatus.value == nil)
         h.checkCaches()
         #expect(h.shownStates.contains(.resyncing(reason: .historyMismatch)))
         try await h.converge("new history, with the follow still held")
@@ -595,34 +601,43 @@ final class Harness {
     }
 
     /// CloseCore: an action that waited behind a close gets `handleClosed`, which the library
-    /// returns only for a call it never sent. It resolves at once as not carried out, and the
-    /// connection that replaced the closed one stays.
+    /// returns only for a call it never sent. The first action already has its answer when the
+    /// engine closes the session; the store replaces the connection, closing the handle the
+    /// second waits on, and the first's answer comes back only then. The second then meets the
+    /// closed handle: it resolves at once as not carried out, with a warning, and the connection
+    /// that replaced the closed one stays, with no state read again.
     @Test func anActionQueuedBehindAClosedHandleLeavesTheReplacementAlone() async throws {
         let h = Harness()
         try await h.start()
         let c = try await computer(h)
-        h.engine.locked { h.engine.holdActions = true }
+        h.engine.locked {
+            h.engine.holdActions = true
+            h.engine.lateAnswers = true
+        }
         let store = h.store
         let first = Task { @MainActor in await store.perform(.createCheckpoint(computer: c)) }
         try await h.eventually("first call held") { h.engine.locked { h.engine.actionsWaiting } == 1 }
         let second = Task { @MainActor in await store.perform(.start(computer: c)) }
         try await h.eventually("second asked") { h.store.pendingActions.count == 2 }
-        // The engine closes the session: the store replaces the connection, closing the handle
-        // the second action waits on.
         let old = h.store.session.activeConnectionId
+        let callsBefore = h.engine.locked { h.engine.carriedOut.count }
         h.engine.evictSessions()
         try await h.eventually("replaced") { h.store.isLiveOn(newerThan: old) }
         let replacement = h.store.session.activeConnectionId
         let marked = h.shownStates.count
+        h.engine.locked { h.engine.holdActions = false }
         h.engine.releaseActions()
-        _ = await first.value
+        let firstId = await first.value
         let secondId = await second.value
+        #expect(h.store.pendingActions.first { $0.id == firstId }?.waitingOp != nil, "the first action's answer was lost")
         #expect(!h.store.pendingActions.contains { $0.id == secondId }, "the action behind the close is still pending")
-        #expect(h.store.toasts.items.last?.message == SiloErrorCode.handleClosed.userMessage)
+        #expect(h.engine.locked { h.engine.carriedOut.count } == callsBefore, "the action behind the close was carried out")
+        #expect(h.store.toasts.items.last?.kind == .warning)
+        #expect(h.store.toasts.items.last?.message == UserText.connectionReplacedForAction)
         #expect(h.store.session.activeConnectionId == replacement, "the replacement was closed")
         #expect(h.store.connectionState == .live)
         #expect(!h.shownStates.dropFirst(marked).contains { if case .resyncing = $0 { true } else { false } })
-        h.engine.locked { h.engine.holdActions = false }
+        h.engine.locked { h.engine.lateAnswers = false }
         h.engine.finishAll()
         try await h.converge("after the close")
         try await h.eventually("nothing pending") { h.store.pendingActions.isEmpty }
