@@ -24,6 +24,10 @@
 //!   failed parse or read into 0, never turns its safety checks off, has no `TODO`, and never
 //!   builds an `Input`;
 //! - the loop, the recorder, the drivers and the client never compare tags;
+//! - the command (`src/command/`) never compares tags, not even through `std.meta.eql`, has no
+//!   `else` or `_` prong in a `switch`, never stops with a bare `unreachable` or `@panic`, and
+//!   never prints with `std.debug.print` or `std.log`: what it prints goes through the writers
+//!   it is given;
 //! - the loop and the recorder reach the disk and the clock only through the `sys.Sys` they are
 //!   given (`core-and-its-loop-simulated`): no free function of `sys` that calls the system, no
 //!   `std.c`, `std.posix` or `extern` function, no call of a function of theirs that takes no
@@ -75,6 +79,9 @@ pub const Rule = enum {
     direct_os_call,
     projection_mutation,
     commented_out_test,
+    /// `std.meta.eql`: a comparison that reads a union's or an enum's tag as an equality, and
+    /// forgets the cases added later, as `==` on a tag does.
+    meta_eql,
 };
 
 /// Where a file is, which decides the rules it is held to.
@@ -85,6 +92,8 @@ pub const Zone = enum {
     recorder,
     drivers,
     client,
+    /// `silo`, the command (`src/command/`).
+    command,
     receipts,
     io,
     /// `main_engine.zig` and `engine.zig`, the roots of the program and of the engine's module.
@@ -98,7 +107,7 @@ pub fn zoneOf(path: []const u8) Zone {
     const dirs = [_]struct { []const u8, Zone }{
         .{ "core/", .core },         .{ "protocol/", .protocol }, .{ "loop/", .loop },
         .{ "recorder/", .recorder }, .{ "drivers/", .drivers },   .{ "client/", .client },
-        .{ "receipts/", .receipts }, .{ "io/", .io },
+        .{ "command/", .command },   .{ "receipts/", .receipts }, .{ "io/", .io },
     };
     for (dirs) |d| {
         if (std.mem.startsWith(u8, path, d[0])) return d[1];
@@ -133,6 +142,10 @@ pub fn applies(zone: Zone, rule: Rule) bool {
         .loop, .recorder => shipped or rule == .tag_comparison or rule == .direct_os_call,
         .drivers => shipped or rule == .tag_comparison,
         .client => shipped or rule == .tag_comparison or rule == .projection_mutation,
+        .command => shipped or switch (rule) {
+            .tag_comparison, .meta_eql, .else_prong, .underscore_prong, .bare_unreachable, .panic, .print_or_log => true,
+            else => false,
+        },
         .receipts, .io, .program => shipped,
         .tests => false,
     };
@@ -148,6 +161,7 @@ fn plantedPath(zone: Zone) []const u8 {
         .recorder => "recorder/planted.zig",
         .drivers => "drivers/planted.zig",
         .client => "client/planted.zig",
+        .command => "command/planted.zig",
         .receipts => "receipts/planted.zig",
         .io => "io/planted.zig",
         .program => "planted.zig",
@@ -534,6 +548,12 @@ const Checker = struct {
                     std.mem.eql(u8, c.slice(tree.nodeData(lhs).node_and_token[1]), "debug"))
                 {
                     try c.report(.print_or_log, field);
+                }
+                // `std.meta.eql` or `meta.eql`, called or named: a tag compared as a value.
+                if (std.mem.eql(u8, name, "eql") and c.lastName(c.unwrap(lhs)) != null and
+                    std.mem.eql(u8, c.lastName(c.unwrap(lhs)).?, "meta"))
+                {
+                    try c.report(.meta_eql, field);
                 }
             },
             .fn_proto_simple, .fn_proto_multi, .fn_proto_one, .fn_proto => {
@@ -1312,10 +1332,11 @@ pub fn main(init: std.process.Init) !void {
     const report = try run(init.gpa, init.io, args[1], args[2], args[3]);
     const missing = rulesWithoutPlant(&report);
     const z = report.zone_files;
-    std.debug.print("source check: {d} files of src ({d} core, {d} protocol, {d} loop, {d} recorder, {d} drivers, {d} client, {d} receipts, {d} io, {d} program, {d} tests), {d} refused forms; {d} planted files, {d} missed; {d} rules without a planted file\n", .{
-        report.src_files, z.get(.core),        z.get(.protocol),     z.get(.loop),          z.get(.recorder),
-        z.get(.drivers),  z.get(.client),      z.get(.receipts),     z.get(.io),            z.get(.program),
-        z.get(.tests),    report.src_findings, report.planted_count, report.planted_missed, missing,
+    std.debug.print("source check: {d} files of src ({d} core, {d} protocol, {d} loop, {d} recorder, {d} drivers, {d} client, {d} command, {d} receipts, {d} io, {d} program, {d} tests), {d} refused forms; {d} planted files, {d} missed; {d} rules without a planted file\n", .{
+        report.src_files, z.get(.core),   z.get(.protocol),    z.get(.loop),         z.get(.recorder),
+        z.get(.drivers),  z.get(.client), z.get(.command),     z.get(.receipts),     z.get(.io),
+        z.get(.program),  z.get(.tests),  report.src_findings, report.planted_count, report.planted_missed,
+        missing,
     });
     const t = report.tests;
     std.debug.print("every check runs: {d} modules, {d} run their tests, {d} of them reaching none; {d} files hold tests, {d} that nothing runs; {d} skips not listed\n", .{
@@ -1519,6 +1540,16 @@ test "each place is held to its own list" {
     const in_core = rulesOf(core.items);
     try testing.expect(in_core.contains(.else_prong) and in_core.contains(.tag_comparison) and in_core.contains(.catch_wildcard));
     try testing.expect(!in_core.contains(.direct_os_call));
+    // The command: no tag comparison, no `else` prong, no failed parse as 0; it reaches the
+    // system freely, and a `catch` may name its failure without a `switch`.
+    var command = try findingsIn(.command, "command/x.zig", source);
+    defer command.deinit(testing.allocator);
+    const in_command = rulesOf(command.items);
+    try testing.expect(in_command.contains(.tag_comparison));
+    try testing.expect(in_command.contains(.else_prong));
+    try testing.expect(in_command.contains(.failure_as_zero));
+    try testing.expect(!in_command.contains(.direct_os_call));
+    try testing.expect(!in_command.contains(.catch_wildcard));
     // A file of tests only is held to none of them.
     var tests = try findingsIn(.tests, "core_test.zig", source);
     defer tests.deinit(testing.allocator);
