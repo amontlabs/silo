@@ -3,10 +3,15 @@ import SiloAppCore
 import SiloClient
 import SwiftUI
 
-/// A computer's checkpoints on one line, oldest at the left, the live end at the right.
+/// A computer's checkpoints on one line, oldest at the left, the live end at the right. The open
+/// receipt is an amber region on the line, edited in place:
 ///
-/// - A click on a checkpoint `#B` opens the receipt that ends at `#B`.
-/// - A Shift-click, or a drag from `#A` to `#B`, opens the receipt between them.
+/// - A click on a checkpoint `#B` opens the receipt that ends at `#B`; a Shift-click opens the
+///   receipt from the last node clicked to `#B`.
+/// - A drag along the line from anywhere outside the region sweeps out a new receipt, node to node.
+/// - A drag on either edge of the region moves that end; past the other end, the two swap.
+/// - A drag inside the region slides it whole, one checkpoint at a time, keeping its width.
+/// - A drag let go of far above or below the line changes nothing.
 /// - The mark below the line at the left of a fork is the checkpoint it was made from, on its
 ///   base computer.
 /// - `+` saves a checkpoint; `Live` goes back to the computer live.
@@ -16,10 +21,14 @@ struct CheckpointSpineView: View {
     let scope: ComputerScope
 
     @State private var hovered: SpineTarget?
+    /// The part of the open region under the pointer, when no drag is on.
+    @State private var hoverGrip: SpineGrip?
     /// The node last clicked without Shift, and the scope that click opened: a Shift-click
     /// stretches from it only while that scope is still the one shown.
     @State private var anchor: SpineAnchor?
     @State private var drag: SpineDrag?
+    /// The cursor this view last set, so it is put back to the arrow once and only once.
+    @State private var cursor: SpineCursor?
     @State private var showsPicker = false
     @State private var showsCreate = false
     @Environment(\.palette) private var palette
@@ -33,7 +42,9 @@ struct CheckpointSpineView: View {
             HStack(spacing: 4) {
                 track(checkpoints, minWidth: 96)
                 pickerButton(checkpoints)
-                SpineReadout(hovered: hovered, scope: scope, liveSince: checkpoints.last?.id, computer: computer, store: store)
+                SpineReadout(
+                    hovered: hovered, preview: drag.flatMap { $0.isOutside ? nil : $0.preview }, scope: scope, liveSince: checkpoints.last?.id,
+                    computer: computer, store: store)
                     // Its ideal width is fixed, so what it says on hover never changes which
                     // arrangement fits.
                     .frame(minWidth: 140, idealWidth: 140, maxWidth: 220, alignment: .leading)
@@ -61,6 +72,11 @@ struct CheckpointSpineView: View {
         }
         .onChange(of: scope) {
             if anchor?.scope != scope { anchor = nil }
+        }
+        .onDisappear {
+            drag = nil
+            hoverGrip = nil
+            pointCursor(nil)
         }
     }
 
@@ -98,20 +114,37 @@ struct CheckpointSpineView: View {
         }
     }
 
-    // MARK: Drawing
+    // MARK: Drawing and pointing
 
     private func canvas(checkpoints: [CheckpointRow], layout: SpineLayout) -> some View {
+        let line = SpineLine(layout: layout, checkpoints: checkpoints, base: computer.parentCheckpoint)
+        // The open receipt's region, when its end is on the line: only then can it be grabbed.
+        let open = line.region(of: scope).flatMap { line.isShown($0.end) ? $0 : nil }
+        let held = drag.flatMap { $0.isOutside ? nil : $0 }
+        // While a drag is on the line, the region shows what letting go would open; a drag taken
+        // off the line shows the receipt as it is.
+        let shown: ComputerScope = held.map { $0.preview.map(ComputerScope.receipt) ?? .live } ?? scope
         let picture = SpinePicture(
-            checkpoints: checkpoints, layout: layout, scope: scope, hovered: drag == nil ? hovered : nil,
-            drag: drag, isRunning: computer.state == .running, palette: palette, pixel: 1 / max(displayScale, 1))
+            line: line, shown: shown, hovered: drag == nil ? hovered : nil,
+            grip: held?.grip ?? (drag == nil ? hoverGrip : nil), isHeld: held != nil,
+            isRunning: computer.state == .running, palette: palette, pixel: 1 / max(displayScale, 1))
         return Canvas { context, size in
             picture.draw(in: &context, size: size)
         }
         .contentShape(Rectangle())
         .onContinuousHover { phase in
             switch phase {
-            case .active(let point): hovered = layout.target(at: point.x, checkpoints: checkpoints)
-            case .ended: hovered = nil
+            case .active(let point):
+                hovered = layout.target(at: point.x, checkpoints: checkpoints)
+                // A drag sets its own cursor until it ends.
+                guard drag == nil else { return }
+                let grip = line.grip(at: point.x, in: open)
+                if hoverGrip != grip { hoverGrip = grip }
+                pointCursor(grip.map(SpineCursor.init(hovering:)))
+            case .ended:
+                hovered = nil
+                hoverGrip = nil
+                if drag == nil { pointCursor(nil) }
             }
         }
         .onTapGesture { point in
@@ -119,22 +152,32 @@ struct CheckpointSpineView: View {
             activate(target, extending: NSEvent.modifierFlags.contains(.shift), checkpoints: checkpoints)
         }
         .gesture(
-            DragGesture(minimumDistance: 6)
+            DragGesture(minimumDistance: 4)
                 .onChanged { value in
-                    // Far above or below the line, the drag is let go of.
-                    guard abs(value.translation.height) <= SpineLayout.dragBand else {
-                        drag = nil
-                        return
-                    }
-                    guard let current = layout.target(at: value.location.x, checkpoints: checkpoints),
-                          let start = drag?.start ?? layout.target(at: value.startLocation.x, checkpoints: checkpoints)
+                    guard var next = drag ?? SpineDrag.begin(at: value.startLocation.x, on: line, open: open, scope: scope)
                     else { return }
-                    drag = SpineDrag(start: start, current: current)
+                    // Far above or below the line, the drag is let go of; back near it, it goes on.
+                    next.isOutside = abs(value.translation.height) > SpineLayout.dragBand
+                    if !next.isOutside, let position = line.nearest(value.location.x) {
+                        next.move(to: position, on: line, scope: scope)
+                    }
+                    if next != drag { drag = next }
+                    pointCursor(next.isOutside ? nil : next.cursor)
                 }
                 .onEnded { value in
-                    defer { drag = nil }
-                    guard abs(value.translation.height) <= SpineLayout.dragBand, let drag, drag.start != drag.current else { return }
-                    openSpan(drag.start, drag.current, checkpoints: checkpoints)
+                    let held = drag
+                    drag = nil
+                    var opened = scope
+                    if let held, abs(value.translation.height) <= SpineLayout.dragBand, let span = held.preview, scope != .receipt(span) {
+                        store.openReceipt(computer: computer.id, span: span)
+                        opened = .receipt(span)
+                    }
+                    // The pointer may have stopped over an edge or inside the new region.
+                    let inside = value.location.y >= 0 && value.location.y <= WorkspaceMetrics.barHeight
+                        && value.location.x >= 0 && value.location.x <= layout.width
+                    let region = line.region(of: opened).flatMap { line.isShown($0.end) ? $0 : nil }
+                    hoverGrip = inside ? line.grip(at: value.location.x, in: region) : nil
+                    pointCursor(hoverGrip.map(SpineCursor.init(hovering:)))
                 }
         )
         .accessibilityElement()
@@ -147,6 +190,18 @@ struct CheckpointSpineView: View {
             @unknown default: break
             }
         }
+    }
+
+    /// Shows `next` over the line, or the arrow for none. `set` replaces the cursor instead of
+    /// stacking it, so no path can leave one behind; it is set again on each move because AppKit
+    /// may put the arrow back as the pointer crosses other views.
+    private func pointCursor(_ next: SpineCursor?) {
+        if let next {
+            next.nsCursor.set()
+        } else if cursor != nil {
+            NSCursor.arrow.set()
+        }
+        if cursor != next { cursor = next }
     }
 
     // MARK: Controls
@@ -277,22 +332,118 @@ private struct SpineAnchor: Equatable {
     let scope: ComputerScope
 }
 
+/// The part of a region a pointer can take hold of.
+private enum SpineGrip: Equatable {
+    case start, end, body
+}
+
+private enum SpineCursor: Equatable {
+    case resize, openHand, closedHand
+
+    init(hovering grip: SpineGrip) {
+        self = grip == .body ? .openHand : .resize
+    }
+
+    @MainActor var nsCursor: NSCursor {
+        switch self {
+        case .resize: .columnResize
+        case .openHand: .openHand
+        case .closedHand: .closedHand
+        }
+    }
+}
+
+/// A stretch of the line between two positions of `SpineLine`, the older first. `start == end`
+/// is one checkpoint: the receipt that ends at it.
+private struct SpineRegion: Equatable {
+    var start: Int
+    var end: Int
+}
+
+/// A drag on the line, and the receipt letting go of it would open.
 private struct SpineDrag: Equatable {
-    let start: SpineTarget
-    let current: SpineTarget
+    enum Kind: Equatable {
+        /// A new region from `fixed` to the pointer.
+        case sweep(fixed: Int)
+        /// An edge of the open region moved, the other end staying at `fixed`.
+        case trim(fixed: Int)
+        /// The open region moved whole, from where the pointer first held it.
+        case slide(original: SpineRegion, from: Int)
+    }
+
+    let kind: Kind
+    var region: SpineRegion
+    /// The edge the pointer moves, or the body for a slide.
+    var grip: SpineGrip
+    var preview: ReceiptSpan?
+    var isOutside = false
+
+    var cursor: SpineCursor? {
+        switch kind {
+        case .sweep: nil
+        case .trim: .resize
+        case .slide: .closedHand
+        }
+    }
+
+    /// What a drag starting at `x` does: an edge of the open region trims it, its body slides it,
+    /// anywhere else sweeps out a new one.
+    static func begin(at x: CGFloat, on line: SpineLine, open: SpineRegion?, scope: ComputerScope) -> SpineDrag? {
+        if let open, let grip = line.grip(at: x, in: open) {
+            switch grip {
+            case .start:
+                return SpineDrag(kind: .trim(fixed: open.end), region: open, grip: .start, preview: line.span(of: open, scope: scope))
+            case .end:
+                // A start before the first checkpoint of a computer that is not a fork is where
+                // the computer began, which no receipt between two checkpoints can start from: the
+                // end moves from the first checkpoint instead.
+                let fixed = open.start == SpineLine.elsewhere ? open.start : max(open.start, line.lowest)
+                return SpineDrag(kind: .trim(fixed: fixed), region: open, grip: .end, preview: line.span(of: open, scope: scope))
+            case .body:
+                guard let from = line.nearest(x) else { return nil }
+                return SpineDrag(
+                    kind: .slide(original: open, from: from), region: open, grip: .body, preview: line.span(of: open, scope: scope))
+            }
+        }
+        guard !line.checkpoints.isEmpty, let from = line.nearest(x) else { return nil }
+        let region = SpineRegion(start: from, end: from)
+        return SpineDrag(kind: .sweep(fixed: from), region: region, grip: .end, preview: line.span(of: region, scope: scope))
+    }
+
+    mutating func move(to position: Int, on line: SpineLine, scope: ComputerScope) {
+        switch kind {
+        case .sweep(let fixed), .trim(let fixed):
+            region = SpineRegion(start: min(fixed, position), end: max(fixed, position))
+            grip = position < fixed ? .start : .end
+        case .slide(let original, let from):
+            guard let a = line.slot(of: from), let b = line.slot(of: position) else { return }
+            let width = original.end - original.start
+            // It stops at either end of the line rather than shrink.
+            let lowest = min(line.lowest, original.start)
+            let start = max(lowest, min(original.start + b - a, line.last - width))
+            region = SpineRegion(start: start, end: start + width)
+        }
+        preview = line.span(of: region, scope: scope)
+    }
 }
 
 /// Where each node sits. Nodes keep at least `minSpacing` apart: when they do not all fit, the
 /// oldest are left to the picker and a `+N` button takes a slot of its own at the left.
 private struct SpineLayout {
     static let padding: CGFloat = 8
-    static let maxSpacing: CGFloat = 28
-    static let minSpacing: CGFloat = 12
-    static let originSpacing: CGFloat = 22
-    /// The track that runs on past the last checkpoint toward the live end.
-    static let tail: CGFloat = 16
-    /// How far above or below the line a drag may end and still open a span.
-    static let dragBand: CGFloat = 36
+    static let maxSpacing: CGFloat = 32
+    static let minSpacing: CGFloat = 14
+    static let originSpacing: CGFloat = 24
+    /// The track that runs on past the last checkpoint toward the live end, with room for the
+    /// region's right edge.
+    static let tail: CGFloat = 18
+    /// How far above or below the line a drag may end and still open a receipt.
+    static let dragBand: CGFloat = 56
+    /// How far the region reaches past the nodes at its ends, and half its height.
+    static let bandInset: CGFloat = 6
+    static let bandHalfHeight: CGFloat = 9
+    /// How far from an edge of the region the pointer takes hold of it.
+    static let edgeReach: CGFloat = 6
 
     let width: CGFloat
     let count: Int
@@ -354,14 +505,126 @@ private struct SpineLayout {
     }
 }
 
-/// Draws the spine: the track, the receipt open as an amber band, one mark per checkpoint shaped
-/// by how it was taken, and for a fork the base computer's line below with its checkpoint.
-private struct SpinePicture {
-    let checkpoints: [CheckpointRow]
+/// The line's nodes in time order, as positions: the base checkpoint of a fork at `-1`, then the
+/// computer's checkpoints at `0, 1, …`. Without a base, `-1` is where the computer began, the
+/// start of the receipt ending at its first checkpoint. A position the line does not show sits at
+/// its left end.
+private struct SpineLine {
     let layout: SpineLayout
-    let scope: ComputerScope
+    let checkpoints: [CheckpointRow]
+    let base: UInt64?
+
+    /// A receipt's start that is on neither this computer nor its base checkpoint.
+    static let elsewhere = -2
+
+    /// The oldest position a receipt between two checkpoints can start from.
+    var lowest: Int { base == nil ? 0 : -1 }
+    var last: Int { checkpoints.count - 1 }
+
+    /// The positions the line shows, left to right.
+    var shown: [Int] {
+        (layout.originX == nil ? [] : [-1]) + Array(min(layout.firstShown, checkpoints.count)..<checkpoints.count)
+    }
+
+    func isShown(_ position: Int) -> Bool {
+        position == -1 ? layout.originX != nil : position >= layout.firstShown && position <= last
+    }
+
+    var leftEdgeX: CGFloat { layout.hiddenCount > 0 ? layout.startX - 2 : SpineLayout.padding }
+
+    func x(_ position: Int) -> CGFloat {
+        if position == -1, let originX = layout.originX { return originX }
+        return isShown(position) ? layout.x(position) : leftEdgeX
+    }
+
+    func id(_ position: Int) -> UInt64? {
+        if position == -1 { return base }
+        return checkpoints.indices.contains(position) ? checkpoints[position].id : nil
+    }
+
+    func position(of id: UInt64) -> Int? {
+        if let index = checkpoints.firstIndex(where: { $0.id == id }) { return index }
+        return id == base ? -1 : nil
+    }
+
+    /// The shown position nearest `x`, however far: a drag snaps to a node.
+    func nearest(_ x: CGFloat) -> Int? {
+        shown.min { abs(self.x($0) - x) < abs(self.x($1) - x) }
+    }
+
+    /// The place of `position` among the shown ones: a slide counts nodes passed.
+    func slot(of position: Int) -> Int? {
+        shown.firstIndex(of: position)
+    }
+
+    /// Where `scope`'s receipt sits on the line: a receipt ending at `#B` covers the work since
+    /// `#B`'s parent checkpoint, which after a restore is the checkpoint restored and not the one
+    /// taken just before `#B`.
+    func region(of scope: ComputerScope) -> SpineRegion? {
+        guard case .receipt(let span) = scope, let end = position(of: span.to), end >= 0 else { return nil }
+        guard let from = span.from else { return SpineRegion(start: parentStart(of: end), end: end) }
+        return SpineRegion(start: position(of: from) ?? Self.elsewhere, end: end)
+    }
+
+    /// Where the receipt ending at the checkpoint at `end` starts: at its parent, on this line or
+    /// the base checkpoint of a fork. Without a parent the work runs from where the computer
+    /// began, `-1`. A parent the line does not hold starts elsewhere.
+    private func parentStart(of end: Int) -> Int {
+        guard let parent = checkpoints[end].parent else { return -1 }
+        guard let start = position(of: parent), start < end else { return Self.elsewhere }
+        return start
+    }
+
+    /// The receipt `region` stands for. The open one when it has not moved, so a drag that ends
+    /// where it began changes nothing.
+    func span(of region: SpineRegion, scope: ComputerScope) -> ReceiptSpan? {
+        if case .receipt(let open) = scope, self.region(of: scope) == region { return open }
+        guard region.end >= 0, let to = id(region.end) else { return nil }
+        if region.start >= region.end { return ReceiptSpan(endingAt: to) }
+        if region.start == Self.elsewhere {
+            // The start the line cannot place is the open receipt's: its `from`, or the parent
+            // of the checkpoint it ends at.
+            guard case .receipt(let open) = scope,
+                  let from = open.from ?? checkpoints.first(where: { $0.id == open.to })?.parent else { return nil }
+            return ReceiptSpan(from: from, to: to)
+        }
+        guard let from = id(region.start) else { return nil }
+        return ReceiptSpan(from: from, to: to)
+    }
+
+    func band(_ region: SpineRegion, centerY: CGFloat) -> CGRect {
+        let left = x(region.start) - SpineLayout.bandInset
+        let right = x(region.end) + SpineLayout.bandInset
+        return CGRect(
+            x: left, y: centerY - SpineLayout.bandHalfHeight, width: max(0, right - left), height: 2 * SpineLayout.bandHalfHeight)
+    }
+
+    /// The part of `region` at `x`: its edges first, so the nodes at its ends trim it, then its
+    /// body. A start the line cannot place has no edge to hold and does not slide.
+    func grip(at x: CGFloat, in region: SpineRegion?) -> SpineGrip? {
+        guard let region, isShown(region.end) else { return nil }
+        let left = self.x(region.start) - SpineLayout.bandInset
+        let right = self.x(region.end) + SpineLayout.bandInset
+        let placed = region.start != Self.elsewhere
+        let toRight = abs(x - right)
+        let toLeft = abs(x - left)
+        if toRight <= SpineLayout.edgeReach, !placed || toRight <= toLeft { return .end }
+        if placed, toLeft <= SpineLayout.edgeReach { return .start }
+        if placed, x > left, x < right { return .body }
+        return nil
+    }
+}
+
+/// Draws the spine: a calm track, the receipt as an amber region with an edge to hold at each
+/// end, one mark per checkpoint shaped by how it was taken, and for a fork the base computer's line
+/// below with its checkpoint.
+private struct SpinePicture {
+    let line: SpineLine
+    /// The receipt to show: the open one, or what a drag would open.
+    let shown: ComputerScope
     let hovered: SpineTarget?
-    let drag: SpineDrag?
+    let grip: SpineGrip?
+    let isHeld: Bool
     let isRunning: Bool
     let palette: Palette
     let pixel: CGFloat
@@ -369,9 +632,12 @@ private struct SpinePicture {
     /// How far below the track the base computer's line runs.
     private static let originDrop: CGFloat = 7
 
+    private var layout: SpineLayout { line.layout }
+
     func draw(in context: inout GraphicsContext, size: CGSize) {
         let midY = (size.height / 2).rounded(.down)
         let centerY = midY + pixel / 2
+        let checkpoints = line.checkpoints
         let firstX = layout.originX.map { $0 + 10 } ?? (checkpoints.isEmpty ? layout.startX : layout.x(layout.firstShown))
         let endX = size.width - SpineLayout.padding
 
@@ -389,53 +655,56 @@ private struct SpinePicture {
             context.stroke(tail, with: .color(palette.line), style: StrokeStyle(lineWidth: 1, dash: [2, 3]))
         }
 
-        drawBand(in: &context, centerY: centerY)
+        let region = line.region(of: shown).flatMap { line.isShown($0.end) ? $0 : nil }
+        if let region { drawRegion(region, in: &context, centerY: centerY) }
 
-        if let originX = layout.originX, let origin = layout.origin {
-            drawOrigin(in: &context, x: originX, centerY: centerY, isStart: bandFrom == .origin(origin))
+        if let originX = layout.originX {
+            drawOrigin(in: &context, x: originX, centerY: centerY, isStart: region?.start == -1)
         }
-        for index in layout.firstShown..<checkpoints.count {
-            drawCheckpoint(checkpoints[index], x: layout.x(index), centerY: centerY, in: &context)
+        for index in line.shown where index >= 0 {
+            drawCheckpoint(checkpoints[index], at: index, x: layout.x(index), region: region, centerY: centerY, in: &context)
         }
 
-        if let drag, drag.start != drag.current, let a = xOf(drag.start), let b = xOf(drag.current) {
-            let rect = CGRect(x: min(a, b) - 6, y: centerY - 9, width: abs(b - a) + 12, height: 18)
-            let shape = Path(roundedRect: rect, cornerRadius: Metrics.Radius.badge, style: .continuous)
-            context.fill(shape, with: .color(palette.amberWash))
-            context.stroke(shape, with: .color(palette.amber), lineWidth: 1)
-        }
+        if let region { drawPlayhead(x: line.x(region.end), centerY: centerY, in: &context) }
     }
 
-    /// The node the open receipt starts from, when the spine shows it.
-    private var bandFrom: SpineTarget? {
-        guard case .receipt(let span) = scope else { return nil }
-        if let from = span.from {
-            if layout.origin == from { return .origin(from) }
-            return .checkpoint(from)
-        }
-        guard let index = checkpoints.firstIndex(where: { $0.id == span.to }) else { return nil }
-        if index > 0 { return .checkpoint(checkpoints[index - 1].id) }
-        return layout.origin.map { .origin($0) }
-    }
-
-    private func xOf(_ target: SpineTarget) -> CGFloat? {
-        switch target {
-        case .origin: return layout.originX
-        case .checkpoint(let id):
-            guard let index = checkpoints.firstIndex(where: { $0.id == id }), index >= layout.firstShown else { return nil }
-            return layout.x(index)
-        }
-    }
-
-    private func drawBand(in context: inout GraphicsContext, centerY: CGFloat) {
-        guard case .receipt(let span) = scope, let toX = xOf(.checkpoint(span.to)) else { return }
-        // A start the spine does not show (an older checkpoint, or one on another computer)
-        // runs the band to the left end of the track, after the `+N` slot when there is one.
-        let fromX = bandFrom.flatMap(xOf) ?? (layout.hiddenCount > 0 ? layout.startX - 2 : SpineLayout.padding)
-        let rect = CGRect(x: min(fromX, toX) - 6, y: centerY - 6, width: abs(toX - fromX) + 12, height: 12)
-        let shape = Path(roundedRect: rect, cornerRadius: 6, style: .continuous)
+    /// The region: a wash with a hairline edge, brighter while held, and a grip bar on each side.
+    private func drawRegion(_ region: SpineRegion, in context: inout GraphicsContext, centerY: CGFloat) {
+        let rect = line.band(region, centerY: centerY)
+        let shape = Path(roundedRect: rect, cornerRadius: Metrics.Radius.badge, style: .continuous)
         context.fill(shape, with: .color(palette.amberWash))
-        context.stroke(shape, with: .color(palette.amber), lineWidth: 1)
+        if grip == .body {
+            context.fill(shape, with: .color(palette.amber.opacity(isHeld ? 0.16 : 0.09)))
+        }
+        context.stroke(shape, with: .color(palette.amber.opacity(0.5)), lineWidth: 1)
+        if region.start != SpineLine.elsewhere {
+            drawHandle(x: rect.minX, centerY: centerY, isActive: grip == .start, in: &context)
+        }
+        drawHandle(x: rect.maxX, centerY: centerY, isActive: grip == .end, in: &context)
+    }
+
+    /// A rounded bar standing on an edge of the region, taller and with a halo when it is the one
+    /// under the pointer or held.
+    private func drawHandle(x: CGFloat, centerY: CGFloat, isActive: Bool, in context: inout GraphicsContext) {
+        if isActive {
+            let halo = CGRect(x: x - 5, y: centerY - 11, width: 10, height: 22)
+            context.fill(Path(roundedRect: halo, cornerRadius: 5, style: .continuous), with: .color(palette.amber.opacity(isHeld ? 0.3 : 0.2)))
+        }
+        let width: CGFloat = isActive ? 4 : 3
+        let height: CGFloat = isActive ? 18 : 12
+        let bar = CGRect(x: x - width / 2, y: centerY - height / 2, width: width, height: height)
+        context.fill(Path(roundedRect: bar, cornerRadius: width / 2, style: .continuous), with: .color(isActive ? palette.amber : palette.amber.opacity(0.8)))
+    }
+
+    /// A small amber cap above the region's last checkpoint: the receipt ends there.
+    private func drawPlayhead(x: CGFloat, centerY: CGFloat, in context: inout GraphicsContext) {
+        let tipY = centerY - SpineLayout.bandHalfHeight - 1
+        var cap = Path()
+        cap.move(to: CGPoint(x: x - 3.5, y: tipY - 4))
+        cap.addLine(to: CGPoint(x: x + 3.5, y: tipY - 4))
+        cap.addLine(to: CGPoint(x: x, y: tipY))
+        cap.closeSubpath()
+        context.fill(cap, with: .color(palette.amber))
     }
 
     /// The base computer's line, passing under the track, its checkpoint as a dot on it, and the
@@ -451,32 +720,28 @@ private struct SpinePicture {
         tick.addQuadCurve(to: CGPoint(x: x + 10, y: centerY), control: CGPoint(x: x + 8, y: y))
         context.stroke(tick, with: .color(palette.ink3), style: StrokeStyle(lineWidth: 1, lineCap: .round))
         // A fork with no checkpoint of its own opens nothing from here, so it shows no hover.
-        if case .origin = hovered, !checkpoints.isEmpty {
+        if case .origin = hovered, !line.checkpoints.isEmpty {
             context.fill(Path(ellipseIn: CGRect(x: x - 7, y: y - 7, width: 14, height: 14)), with: .color(palette.hover))
         }
-        let r: CGFloat = 2.75
+        let r: CGFloat = isStart ? 3.25 : 2.75
         let dot = Path(ellipseIn: CGRect(x: x - r, y: y - r, width: 2 * r, height: 2 * r))
         context.fill(dot, with: .color(isStart ? palette.ink : palette.ink2))
-        if isStart {
-            context.stroke(Path(ellipseIn: CGRect(x: x - r - 2.5, y: y - r - 2.5, width: 2 * r + 5, height: 2 * r + 5)), with: .color(palette.ink), lineWidth: 1)
-        }
     }
 
-    private func drawCheckpoint(_ row: CheckpointRow, x: CGFloat, centerY: CGFloat, in context: inout GraphicsContext) {
-        var isEnd = false
-        var isStart = false
-        if case .receipt(let span) = scope {
-            isEnd = span.to == row.id
-            isStart = bandFrom == .checkpoint(row.id)
-        }
+    private func drawCheckpoint(
+        _ row: CheckpointRow, at position: Int, x: CGFloat, region: SpineRegion?, centerY: CGFloat, in context: inout GraphicsContext
+    ) {
+        let isEnd = region?.end == position
+        let isInside = region.map { $0.start <= position && position <= $0.end } ?? false
         let isHovered = hovered == .checkpoint(row.id)
         if isHovered {
             context.fill(Path(ellipseIn: CGRect(x: x - 9, y: centerY - 9, width: 18, height: 18)), with: .color(palette.hover))
         }
-        let stroke = isEnd || isStart || isHovered ? palette.ink : palette.ink2
-        // The mark keeps its shape and fill, whichever end it is: an asked checkpoint is a
-        // hollow dot, a scheduled one a small solid dot, one saved before a restore or a drop a
-        // hollow square.
+        let stroke = isInside || isHovered ? palette.ink : palette.ink2
+        // The mark keeps its shape and fill wherever it is: an asked checkpoint is a hollow dot, a
+        // scheduled one a small solid dot, one saved before a restore or a drop a hollow square.
+        // Inside the region its hollow stays opaque, so the wash never shows through it, and the
+        // end of the receipt is drawn heavier rather than ringed.
         let shape: Path
         let radius: CGFloat
         var solid = false
@@ -493,24 +758,18 @@ private struct SpinePicture {
             shape = Path(CGRect(x: x - radius, y: centerY - radius, width: 2 * radius, height: 2 * radius))
         }
         context.fill(shape, with: .color(solid ? stroke : palette.plane))
-        context.stroke(shape, with: .color(stroke), lineWidth: 1.25)
-        // The ends of the open receipt carry a ring around the mark: solid at the end, thin at
-        // the start.
-        if isEnd || isStart {
-            let ring = radius + 3
-            context.stroke(
-                Path(ellipseIn: CGRect(x: x - ring, y: centerY - ring, width: 2 * ring, height: 2 * ring)),
-                with: .color(isEnd ? palette.ink : palette.ink2), lineWidth: isEnd ? 1.5 : 1)
-        }
+        context.stroke(shape, with: .color(stroke), lineWidth: isEnd ? 1.75 : 1.25)
     }
 }
 
 // MARK: - Readout
 
-/// A fixed slot beside the spine: what the pointer is over, or what live is. In a receipt it
-/// stays empty until a node is hovered: the strip under the bar names the receipt.
+/// A fixed slot beside the spine: the receipt a drag would open, what the pointer is over, or what
+/// live is. In a receipt it stays empty until a node is hovered: the strip under the bar names the
+/// receipt.
 private struct SpineReadout: View {
     let hovered: SpineTarget?
+    let preview: ReceiptSpan?
     let scope: ComputerScope
     /// The last checkpoint: live is the work since it.
     let liveSince: UInt64?
@@ -534,44 +793,58 @@ private struct SpineReadout: View {
 
     private func line(detail: Bool) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 5) {
-            switch hovered {
-            case .origin(let id):
-                Text("Fork from").foregroundStyle(palette.ink2).fixedSize()
-                if let parent = parentName {
-                    Text(parent).foregroundStyle(palette.ink).truncationMode(.tail)
-                }
-                Text(verbatim: "#\(id)")
+            if let preview {
+                Text(verbatim: preview.spanText)
                     .font(.siloMono(.small, weight: .medium))
-                    .foregroundStyle(palette.ink)
+                    .foregroundStyle(palette.amberText)
                     .fixedSize()
-                if detail, let row = WorkspaceScoping.checkpoint(id, store: store) {
+                if let row = WorkspaceScoping.checkpoint(preview.to, store: store), let name = row.label, !name.isEmpty {
+                    Text(name).foregroundStyle(palette.ink).truncationMode(.tail)
+                }
+            } else {
+                hoveredLine(detail: detail)
+            }
+        }
+    }
+
+    @ViewBuilder private func hoveredLine(detail: Bool) -> some View {
+        switch hovered {
+        case .origin(let id):
+            Text("Fork from").foregroundStyle(palette.ink2).fixedSize()
+            if let parent = parentName {
+                Text(parent).foregroundStyle(palette.ink).truncationMode(.tail)
+            }
+            Text(verbatim: "#\(id)")
+                .font(.siloMono(.small, weight: .medium))
+                .foregroundStyle(palette.ink)
+                .fixedSize()
+            if detail, let row = WorkspaceScoping.checkpoint(id, store: store) {
+                Text(WorkspaceFormat.day(ns: row.createdAtNs))
+                    .monospacedDigit()
+                    .foregroundStyle(palette.ink2)
+            }
+        case .checkpoint(let id):
+            Text(verbatim: "#\(id)")
+                .font(.siloMono(.small, weight: .medium))
+                .foregroundStyle(palette.ink)
+                .fixedSize()
+            if let row = WorkspaceScoping.checkpoint(id, store: store) {
+                if let name = row.label, !name.isEmpty {
+                    Text(name).foregroundStyle(palette.ink).truncationMode(.tail)
+                }
+                if detail {
+                    Text(row.trigger.workspaceTitle).foregroundStyle(palette.ink2)
                     Text(WorkspaceFormat.day(ns: row.createdAtNs))
                         .monospacedDigit()
                         .foregroundStyle(palette.ink2)
                 }
-            case .checkpoint(let id):
-                Text(verbatim: "#\(id)")
+            }
+        case nil:
+            if scope.isLive, let liveSince {
+                Text("Since").foregroundStyle(palette.ink2)
+                Text(verbatim: "#\(liveSince)")
                     .font(.siloMono(.small, weight: .medium))
-                    .foregroundStyle(palette.ink)
-                    .fixedSize()
-                if let row = WorkspaceScoping.checkpoint(id, store: store) {
-                    if let name = row.label, !name.isEmpty {
-                        Text(name).foregroundStyle(palette.ink).truncationMode(.tail)
-                    }
-                    if detail {
-                        Text(row.trigger.workspaceTitle).foregroundStyle(palette.ink2)
-                        Text(WorkspaceFormat.day(ns: row.createdAtNs))
-                            .monospacedDigit()
-                            .foregroundStyle(palette.ink2)
-                    }
-                }
-            case nil:
-                if scope.isLive, let liveSince {
-                    Text("Since").foregroundStyle(palette.ink2)
-                    Text(verbatim: "#\(liveSince)")
-                        .font(.siloMono(.small, weight: .medium))
-                        .foregroundStyle(palette.ink2)
-                }
+                    .foregroundStyle(palette.ink2)
             }
         }
     }

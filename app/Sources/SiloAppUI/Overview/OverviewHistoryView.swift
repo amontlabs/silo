@@ -8,8 +8,10 @@ import SwiftUI
 /// computers. An entry that can be taken back offers it on its row, and asks before it acts.
 struct OverviewHistoryView: View {
     let store: SiloStore
-    /// Only entries of this kind when set.
-    let category: HistoryCategory?
+    /// Only entries of these kinds, when any is picked.
+    let categories: Set<HistoryCategory>
+    /// Only entries of these computers, when any is picked.
+    let computers: Set<UInt64>
 
     /// Held here, not in the rows: a lazy list makes and drops rows as they scroll.
     @State private var reverts = HistoryRevertTracker()
@@ -17,12 +19,14 @@ struct OverviewHistoryView: View {
     @Environment(\.palette) private var palette
 
     var body: some View {
-        let all = store.visibleHistory
-        let entries = category.map { c in all.filter { $0.category == c } } ?? all
+        let entries = store.visibleHistory.filter { entry in
+            (categories.isEmpty || categories.contains(entry.category))
+                && (computers.isEmpty || entry.computer.map(computers.contains) == true)
+        }
 
         Group {
             if entries.isEmpty {
-                empty(filtered: category != nil || store.historyFilter != nil)
+                empty(filtered: !categories.isEmpty || !computers.isEmpty || store.historyFilter != nil)
             } else {
                 ScrollView(.vertical) {
                     LazyVStack(spacing: 0) {
@@ -32,6 +36,7 @@ struct OverviewHistoryView: View {
                     }
                     .padding(.bottom, 24)
                 }
+                .overviewHardTopEdge()
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -60,6 +65,20 @@ struct OverviewHistoryView: View {
         .font(.silo(.body))
         .foregroundStyle(palette.ink2)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+extension View {
+    /// On macOS 26 a scroll view softens what scrolls under its top edge. History's top edge is
+    /// the opaque bar and its hairline, where a soft edge reads as a blur over the first row, so
+    /// it is kept hard.
+    @ViewBuilder
+    func overviewHardTopEdge() -> some View {
+        if #available(macOS 26, *) {
+            scrollEdgeEffectStyle(.hard, for: .top)
+        } else {
+            self
+        }
     }
 }
 
@@ -279,7 +298,7 @@ private struct RevertButton: View {
             }
             .padding(12)
             .frame(width: 300)
-            .background(palette.elevated)
+            .overviewPopoverSurface()
         }
     }
 

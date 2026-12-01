@@ -28,7 +28,7 @@ public enum HistoryCategory: String, Hashable, Sendable, CaseIterable {
         case .fork: "Forks"
         case .restore: "Restores"
         case .boundary: "Network and secrets"
-        case .lifecycle: "Computers"
+        case .lifecycle: "Lifecycle"
         }
     }
 }

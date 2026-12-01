@@ -32,6 +32,7 @@ struct SecretsPanel: View {
     @FocusState private var panelFocused: Bool
 
     @Environment(\.palette) private var palette
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     private struct Awaiting: Equatable {
         let name: String
@@ -226,7 +227,13 @@ struct SecretsPanel: View {
             }
         }
         .padding(16)
-        .background(palette.plane)
+        // Over the panel's glass a light tint sets the form apart; an opaque plane would block it out.
+        .background(formOnGlass ? palette.hover : palette.plane)
+    }
+
+    private var formOnGlass: Bool {
+        if #available(macOS 26, *) { return !reduceTransparency }
+        return false
     }
 
     private func field<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
@@ -383,7 +390,7 @@ private struct SecretRowView: View {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text("Sent only to")
                     .font(.silo(.small))
-                    .foregroundStyle(palette.ink3)
+                    .foregroundStyle(palette.ink2)
                     .fixedSize()
                 FlowLayout(spacing: 4) {
                     ForEach(secret.hosts, id: \.self) { host in
@@ -435,7 +442,7 @@ private struct SecretRowView: View {
                 .truncationMode(.middle)
             Image(systemName: "arrow.right")
                 .font(.system(size: 9, weight: .medium))
-                .foregroundStyle(palette.ink3)
+                .foregroundStyle(palette.ink2)
                 .accessibilityHidden(true)
             Text(attachment.envVar)
                 .font(.siloMono(.small))
@@ -458,7 +465,7 @@ private struct SecretRowView: View {
         return HStack(alignment: .center, spacing: 8) {
             Text("Attach to")
                 .font(.silo(.small))
-                .foregroundStyle(palette.ink3)
+                .foregroundStyle(palette.ink2)
                 .fixedSize()
             // The computers wrap onto more lines rather than hide past the edge.
             FlowLayout(spacing: 4) {

@@ -13,7 +13,6 @@ enum WorkspaceMetrics {
     static let gutter: CGFloat = 16
     /// The bar under the workspace bar that holds a lens's own controls.
     static let subBarHeight: CGFloat = 36
-    static let inspectorHeight: CGFloat = 220
     static let popoverWidth: CGFloat = 280
     /// How often the live record is read again while a running computer is shown. Lines written
     /// from outside the engine (model calls, files, hosts) come with no event, so only a read
@@ -31,6 +30,9 @@ struct ComputerWorkspaceView: View {
     let computerId: UInt64
     let onOpenSecrets: () -> Void
 
+    /// The computer's settings sheet, which the bar, the computer's menu and the Network lens
+    /// all open.
+    @State private var showsSettings = false
     @Environment(\.palette) private var palette
 
     var body: some View {
@@ -38,12 +40,16 @@ struct ComputerWorkspaceView: View {
             if let computer = store.projection?.computer(computerId) {
                 let scope = store.scope(of: computerId)
                 VStack(spacing: 0) {
-                    WorkspaceBar(store: store, computer: computer, scope: scope, onOpenSecrets: onOpenSecrets)
+                    WorkspaceBar(
+                        store: store, computer: computer, scope: scope, showsSettings: showsSettings,
+                        onOpenSettings: { showsSettings = true }, onOpenSecrets: onOpenSecrets)
                     Hairline(color: palette.lineStrong)
                     if case .receipt(let span) = scope {
                         ReceiptStrip(store: store, computer: computer, span: span)
                     }
-                    WorkspaceLenses(store: store, computerId: computerId, scope: scope, lens: store.lens(of: computerId))
+                    WorkspaceLenses(
+                        store: store, computerId: computerId, scope: scope, lens: store.lens(of: computerId),
+                        onOpenSettings: { showsSettings = true })
                 }
                 // Each computer gets its own filters, selection and pickers.
                 .id(computerId)
@@ -52,6 +58,9 @@ struct ComputerWorkspaceView: View {
                     epoch: store.epoch, stopped: computer.state == .stopped
                 )) {
                     await followRecord(live: scope.isLive && computer.state != .stopped)
+                }
+                .sheet(isPresented: $showsSettings) {
+                    ComputerSettingsSheet(store: store, computer: computer) { showsSettings = false }
                 }
             } else {
                 VStack(spacing: 6) {
@@ -123,6 +132,7 @@ private struct WorkspaceLenses: View {
     let computerId: UInt64
     let scope: ComputerScope
     let lens: ComputerLens
+    let onOpenSettings: @MainActor () -> Void
 
     var body: some View {
         ZStack {
@@ -137,7 +147,7 @@ private struct WorkspaceLenses: View {
             case .diff:
                 DiffPaneView(store: store, computerId: computerId, scope: scope)
             case .network:
-                NetworkLensView(store: store, computerId: computerId, scope: scope)
+                NetworkLensView(store: store, computerId: computerId, scope: scope, onOpenSettings: onOpenSettings)
             case .traffic:
                 TrafficLensView(store: store, computerId: computerId, scope: scope)
             }
@@ -157,6 +167,8 @@ private struct WorkspaceBar: View {
     let store: SiloStore
     let computer: ComputerRow
     let scope: ComputerScope
+    let showsSettings: Bool
+    let onOpenSettings: @MainActor () -> Void
     let onOpenSecrets: () -> Void
 
     @Environment(\.palette) private var palette
@@ -181,9 +193,10 @@ private struct WorkspaceBar: View {
 
             HStack(spacing: 4) {
                 WorkspaceBusyPill(store: store, computer: computer)
-                NetworkModeMenu(store: store, computer: computer)
+                NetworkModeMenu(store: store, computer: computer, onOpenSettings: onOpenSettings)
+                IconButton(symbol: "slider.horizontal.3", title: "Computer settings", compact: true, isOn: showsSettings, action: onOpenSettings)
                 SshButton(store: store, computer: computer)
-                ComputerActionsButton(store: store, computer: computer, onOpenSecrets: onOpenSecrets)
+                ComputerActionsButton(store: store, computer: computer, onOpenSettings: onOpenSettings, onOpenSecrets: onOpenSecrets)
             }
             .fixedSize()
             .layoutPriority(2)
@@ -241,6 +254,7 @@ private struct WorkspaceBusyPill: View {
 private struct NetworkModeMenu: View {
     let store: SiloStore
     let computer: ComputerRow
+    let onOpenSettings: @MainActor () -> Void
 
     @State private var isOpen = false
     @State private var sending = WorkspaceSending()
@@ -273,7 +287,7 @@ private struct NetworkModeMenu: View {
         .accessibilityValue(computer.networkMode.title)
         .popover(isPresented: $isOpen, arrowEdge: .bottom) {
             WorkspacePopover(width: 248) {
-                SectionHeader("Network")
+                WorkspacePopoverHeader("Network")
                 ForEach(NetworkMode.allCases, id: \.self) { mode in
                     Button {
                         isOpen = false
@@ -302,6 +316,14 @@ private struct NetworkModeMenu: View {
                     .accessibilityAddTraits(mode == computer.networkMode ? .isSelected : [])
                     .disabled(isBusy)
                 }
+                WorkspaceMenuDivider()
+                Button {
+                    isOpen = false
+                    onOpenSettings()
+                } label: {
+                    WorkspaceMenuRowLabel(title: "All network settings…", symbol: "slider.horizontal.3", busy: false)
+                }
+                .workspaceMenuRow()
             }
         }
     }
@@ -335,7 +357,7 @@ private struct SshPopover: View {
     var body: some View {
         let state = store.sshInfoByComputer[computer.id]
         WorkspacePopover(width: 320) {
-            SectionHeader("SSH into \(computer.name)")
+            WorkspacePopoverHeader("SSH into \(computer.name)")
             if let info = state?.value {
                 HStack(spacing: 6) {
                     Text(info.sshCommand)
@@ -383,6 +405,7 @@ private struct SshPopover: View {
 private struct ComputerActionsButton: View {
     let store: SiloStore
     let computer: ComputerRow
+    let onOpenSettings: @MainActor () -> Void
     let onOpenSecrets: () -> Void
 
     @State private var isOpen = false
@@ -408,7 +431,7 @@ private struct ComputerActionsButton: View {
         .accessibilityValue(computer.state.title)
         .popover(isPresented: $isOpen, arrowEdge: .bottom) {
             WorkspacePopover(width: 232) {
-                SectionHeader(computer.name)
+                WorkspacePopoverHeader(computer.name)
                 lifecycleRow("Start", symbol: "play.fill", enabled: computer.state == .stopped, action: .start(computer: computer.id))
                 lifecycleRow("Stop", symbol: "stop.fill", enabled: [.running, .paused].contains(computer.state), action: .stop(computer: computer.id))
                 lifecycleRow("Pause", symbol: "pause.fill", enabled: computer.state == .running, action: .pause(computer: computer.id))
@@ -418,10 +441,16 @@ private struct ComputerActionsButton: View {
                     isOpen = false
                     showsFork = true
                 }
+                menuRow("Settings…", symbol: "slider.horizontal.3") {
+                    isOpen = false
+                    onOpenSettings()
+                }
                 menuRow("Secrets…", symbol: "key") {
                     isOpen = false
                     onOpenSecrets()
                 }
+                WorkspaceMenuDivider()
+                VerifyRecordRow(store: store, computerId: computer.id)
                 WorkspaceMenuDivider()
                 menuRow("Drop computer…", symbol: "trash", destructive: true) {
                     isOpen = false
@@ -458,6 +487,86 @@ private struct ComputerActionsButton: View {
     }
 }
 
+/// Checks the record's chain of hashes and reads its head, and says what the engine answered
+/// under the row. The menu stays open while it checks. The head hash is in the tooltip, not on
+/// screen.
+private struct VerifyRecordRow: View {
+    let store: SiloStore
+    let computerId: UInt64
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        let verify = store.recordVerifyByComputer[computerId]
+        let head = store.recordHeadByComputer[computerId]
+        let busy = verify?.isLoading == true || head?.isLoading == true
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                Task {
+                    async let checked = store.verifyRecord(computer: computerId)
+                    async let read = store.loadRecordHead(computer: computerId)
+                    _ = await (checked, read)
+                }
+            } label: {
+                WorkspaceMenuRowLabel(title: "Verify record", symbol: "checkmark.seal", busy: busy)
+            }
+            .workspaceMenuRow()
+            .disabled(busy)
+            if !busy {
+                status(verify: verify, head: head?.value)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func status(verify: LoadState<RecordVerify>?, head: RecordHead?) -> some View {
+        if let result = verify?.value {
+            if result.ok {
+                line(
+                    symbol: "checkmark.circle.fill", color: palette.emeraldText, textColor: palette.ink2,
+                    text: result.checkedLines == 1 ? "Intact · 1 line" : "Intact · \(result.checkedLines.formatted()) lines",
+                    help: "The record's chain of hashes is intact" + headText(head))
+            } else {
+                line(
+                    symbol: "xmark.octagon.fill", color: palette.crimsonText, textColor: palette.crimsonText,
+                    text: result.firstBadSeq.map { "Failed at seq \($0)" } ?? "Failed",
+                    help: "The record's chain of hashes is broken" + headText(head))
+            }
+        } else if let reason = verify?.unsupportedReason {
+            line(symbol: "info.circle", color: palette.ink2, textColor: palette.ink2, text: reason, help: reason)
+        } else if let error = verify?.error {
+            line(
+                symbol: "exclamationmark.triangle", color: palette.crimsonText, textColor: palette.crimsonText,
+                text: error.userMessage, help: error.userMessage)
+        }
+    }
+
+    private func headText(_ head: RecordHead?) -> String {
+        head.map { ". Head line \($0.seq): \($0.hash)" } ?? ""
+    }
+
+    /// One line under the row, its text lined up with the row's title.
+    private func line(symbol: String, color: Color, textColor: Color, text: String, help: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 5) {
+            Image(systemName: symbol)
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(color)
+                .accessibilityHidden(true)
+            Text(text)
+                .font(.silo(.small))
+                .monospacedDigit()
+                .foregroundStyle(textColor)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.leading, 28)
+        .padding(.trailing, 6)
+        .padding(.bottom, 4)
+        .help(help)
+        .accessibilityElement(children: .combine)
+    }
+}
+
 /// Asks which checkpoint a new computer starts from, and its name. It stays open, busy, until
 /// the engine's state shows the fork's end; a refusal shows as the store's notice.
 private struct ForkSheet: View {
@@ -471,16 +580,18 @@ private struct ForkSheet: View {
     @State private var sending = WorkspaceSending()
     @State private var refusal: String?
     @Environment(\.palette) private var palette
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
         let state = store.checkpointsByComputer[computer.id]
+        let headerColor: Color? = WorkspaceGlass.isOn(reduceTransparency: reduceTransparency) ? palette.ink2 : nil
         let checkpoints = Array(WorkspaceScoping.sortedCheckpoints(store: store, computer: computer.id).reversed())
         let valid = checkpoint.map { id in checkpoints.contains { $0.id == id } } ?? false
         VStack(alignment: .leading, spacing: 12) {
             Text(verbatim: "Fork \(computer.name)")
                 .font(.silo(.title, weight: .semibold))
                 .foregroundStyle(palette.ink)
-            SectionHeader("From checkpoint")
+            SectionHeader("From checkpoint", color: headerColor)
             if state?.value == nil {
                 if let reason = state?.unsupportedReason {
                     WorkspaceNotice(symbol: "info.circle", text: reason)
@@ -510,7 +621,7 @@ private struct ForkSheet: View {
                 }
                 .frame(maxHeight: 200)
             }
-            SectionHeader("New computer")
+            SectionHeader("New computer", color: headerColor)
             SiloTextField(placeholder: "Name", text: $name, focusOnAppear: true, onSubmit: fork)
             if let refusal {
                 WorkspaceNotice(symbol: "exclamationmark.triangle", text: refusal, tone: .alert)
@@ -525,7 +636,7 @@ private struct ForkSheet: View {
         }
         .padding(20)
         .frame(width: 380)
-        .background(palette.elevated)
+        .workspaceSheetSurface()
         .onAppear { checkpoint = initialCheckpoint ?? checkpoints.first?.id }
         .onWorkspaceSendEnd($sending, store: store, reached: { WorkspaceScoping.forkShown(store: store, name: trimmedName, checkpoint: checkpoint) }) { result in
             if result.succeeded { dismiss() } else { refusal = result.refusal }
@@ -577,7 +688,7 @@ private struct DropSheet: View {
         }
         .padding(20)
         .frame(width: 360)
-        .background(palette.elevated)
+        .workspaceSheetSurface()
         .onWorkspaceSendEnd($sending, store: store) { _ in
             if store.projection?.computer(computer.id) == nil { dismiss() } else { notDropped = true }
         }
@@ -754,7 +865,7 @@ private struct ReceiptStrip: View {
 
     private var exportMenu: some View {
         WorkspacePopover(width: 260) {
-            SectionHeader("Receipt \(span.spanText)")
+            WorkspacePopoverHeader("Receipt \(span.spanText)")
             Button("Copy Markdown") { showsExport = false; copy(.markdown) }
                 .workspaceMenuRow()
             Button("Copy JSONL") { showsExport = false; copy(.jsonl) }
@@ -931,7 +1042,7 @@ private struct ReceiptForkPopover: View {
 
     var body: some View {
         WorkspacePopover(width: WorkspaceMetrics.popoverWidth) {
-            SectionHeader("Fork from #\(checkpoint)")
+            WorkspacePopoverHeader("Fork from #\(checkpoint)")
             SiloTextField(placeholder: "New computer name", text: $name, compact: true, focusOnAppear: true, onSubmit: fork)
                 .padding(.horizontal, 6)
             if let refusal {
@@ -1494,20 +1605,97 @@ enum WorkspaceFormat {
 
 // MARK: - Controls of the workspace
 
-/// A popover of the workspace: a column of rows on the app's elevated surface.
+/// A popover of the workspace: a column of rows. On macOS 26 it sits on the system's Liquid
+/// Glass, which keeps the arrow and the body one piece; with Reduce Transparency, and before
+/// macOS 26, on the app's elevated surface.
 struct WorkspacePopover<Content: View>: View {
     var width: CGFloat = WorkspaceMetrics.popoverWidth
     @ViewBuilder var content: Content
 
     @Environment(\.palette) private var palette
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
+        let column = VStack(alignment: .leading, spacing: 2) {
             content
         }
-        .padding(6)
+        // Wide enough that nothing inside meets the popover's rounded corners.
+        .padding(8)
         .frame(width: width, alignment: .leading)
-        .presentationBackground(palette.elevated)
+        if WorkspaceGlass.isOn(reduceTransparency: reduceTransparency) {
+            column.environment(\.workspaceOnGlass, true)
+        } else {
+            column.presentationBackground(palette.elevated)
+        }
+    }
+}
+
+/// Whether workspace popovers and sheets sit on Liquid Glass: on macOS 26, unless the Mac asks
+/// for less transparency.
+enum WorkspaceGlass {
+    static func isOn(reduceTransparency: Bool) -> Bool {
+        if #available(macOS 26, *) { return !reduceTransparency }
+        return false
+    }
+}
+
+extension EnvironmentValues {
+    /// Set inside a workspace popover or sheet that sits on Liquid Glass. The third ink is too
+    /// faint on a backdrop that can be anything, so views under it take the second.
+    @Entry var workspaceOnGlass: Bool = false
+}
+
+extension View {
+    /// The surface of a workspace sheet: the system's on macOS 26, the app's elevated surface
+    /// with Reduce Transparency and before macOS 26.
+    func workspaceSheetSurface() -> some View {
+        modifier(WorkspaceSheetSurface())
+    }
+
+    /// On macOS 26, a hard top edge for a scroll view that runs under an opaque bar or hairline,
+    /// in place of the soft fade, which would blur rows into the bar.
+    @ViewBuilder
+    func workspaceHardScrollTop() -> some View {
+        if #available(macOS 26, *) {
+            scrollEdgeEffectStyle(.hard, for: .top)
+        } else {
+            self
+        }
+    }
+}
+
+private struct WorkspaceSheetSurface: ViewModifier {
+    @Environment(\.palette) private var palette
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if WorkspaceGlass.isOn(reduceTransparency: reduceTransparency) {
+            content.environment(\.workspaceOnGlass, true)
+        } else {
+            content.background(palette.elevated)
+        }
+    }
+}
+
+/// The title at the top of a workspace popover. It lines up with the text of the rows under it,
+/// stands clear of the popover's top corners, and a long name loses its middle, never its ends.
+struct WorkspacePopoverHeader: View {
+    let title: String
+
+    @Environment(\.palette) private var palette
+    @Environment(\.workspaceOnGlass) private var onGlass
+
+    init(_ title: String) {
+        self.title = title
+    }
+
+    var body: some View {
+        SectionHeader(title, color: onGlass ? palette.ink2 : nil)
+            .truncationMode(.middle)
+            .padding(.horizontal, 6)
+            .padding(.top, 4)
+            .padding(.bottom, 2)
     }
 }
 
@@ -1536,8 +1724,17 @@ private struct WorkspaceMenuRowBody: View {
     @Environment(\.isFocused) private var isFocused
     @Environment(\.palette) private var palette
 
+    /// On macOS 26 the corners follow the popover's own, so a row at the top or the bottom keeps
+    /// an even margin to the glass edge.
+    private var rowShape: AnyShape {
+        if #available(macOS 26, *) {
+            return AnyShape(ConcentricRectangle(corners: .concentric(minimum: .fixed(Metrics.Radius.control)), isUniform: true))
+        }
+        return AnyShape(RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous))
+    }
+
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous)
+        let shape = rowShape
         configuration.label
             .font(.silo(.body))
             .foregroundStyle(palette.ink)
@@ -1585,12 +1782,13 @@ struct WorkspaceCheckpointLine: View {
     var mark: String?
 
     @Environment(\.palette) private var palette
+    @Environment(\.workspaceOnGlass) private var onGlass
 
     var body: some View {
         HStack(spacing: 8) {
             Image(systemName: selected ? "largecircle.fill.circle" : "circle")
                 .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(selected ? palette.ink : palette.ink3)
+                .foregroundStyle(selected ? palette.ink : (onGlass ? palette.ink2 : palette.ink3))
                 .accessibilityHidden(true)
             Text(verbatim: "#\(row.id)")
                 .font(.siloMono(.body, weight: .medium))
@@ -1625,6 +1823,7 @@ struct WorkspaceNotice: View {
     var tone: Tone = .neutral
 
     @Environment(\.palette) private var palette
+    @Environment(\.workspaceOnGlass) private var onGlass
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -1643,7 +1842,7 @@ struct WorkspaceNotice: View {
 
     private var color: Color {
         switch tone {
-        case .neutral: palette.ink3
+        case .neutral: onGlass ? palette.ink2 : palette.ink3
         case .alert: palette.crimsonText
         case .attention: palette.amberText
         }
@@ -1690,6 +1889,45 @@ struct WorkspaceFactGrid: View {
                 }
             }
         }
+    }
+}
+
+/// A record line as stored, pretty-printed and colored as JSON. The colored lines are made once
+/// for each line and palette and kept, so a redraw of the view around it, such as a Copy button
+/// turning to Copied, never parses or colors the JSON again.
+struct WorkspaceRecordedJSON: View {
+    let line: RecordLine
+    var font: Font = .siloMono(.body)
+
+    @State private var cache = WorkspaceJSONCache()
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(cache.lines(of: line, palette: palette).enumerated()), id: \.offset) { _, text in
+                Text(text)
+                    .font(font)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+}
+
+/// The colored lines of the last record line shown. A class, so that filling it while the body
+/// is read changes no state of the view.
+final class WorkspaceJSONCache {
+    private var raw: String?
+    private var palette: Palette?
+    private var rendered: [AttributedString] = []
+
+    @MainActor
+    func lines(of line: RecordLine, palette: Palette) -> [AttributedString] {
+        if raw != line.raw || self.palette != palette {
+            rendered = WorkspaceRecordText.prettyLines(line).map { CodeSyntax.render($0, language: .json, palette: palette) }
+            raw = line.raw
+            self.palette = palette
+        }
+        return rendered
     }
 }
 

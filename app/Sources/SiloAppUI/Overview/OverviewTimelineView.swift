@@ -23,6 +23,7 @@ struct OverviewTimelineView: View {
     /// The width of the graph, measured, so the scene is placed for it.
     @State private var graphWidth: CGFloat = 0
     @State private var heads = TimelineHeadMemory()
+    @State private var sceneCache = TimelineSceneCache()
 
     @Environment(\.palette) private var palette
 
@@ -31,9 +32,15 @@ struct OverviewTimelineView: View {
             zeroState
         } else {
             let railWidth = width < TimelineLayout.wideFrom ? TimelineLayout.narrowRail : TimelineLayout.wideRail
-            let scene = TimelineScene(
-                store: store, gaps: gaps, heads: heads, onlyFlagged: onlyFlagged, flags: flags,
-                viewportWidth: graphWidth)
+            // Reading the key reads everything the scene is built from, so any change to it
+            // still reaches this view; the scene is built again only when the key differs.
+            let key = TimelineSceneCache.Key(
+                store: store, gaps: gaps, onlyFlagged: onlyFlagged, flags: flags, viewportWidth: graphWidth)
+            let scene = sceneCache.scene(for: key) {
+                TimelineScene(
+                    store: store, gaps: gaps, heads: heads, onlyFlagged: onlyFlagged, flags: flags,
+                    viewportWidth: graphWidth)
+            }
             // The scene is built here and nowhere below: what the pointer, the pick and the
             // scrolling change lives below, so none of it builds the scene again.
             TimelineBody(
@@ -174,6 +181,80 @@ final class TimelineViewport {
     var hovered: TimelineScene.Target?
 }
 
+/// The scene last built and what it was built from. The store changes for many reasons the
+/// timeline does not draw (a record read again, a notice, a pending action), and placing every
+/// checkpoint again on each would cost a frame; the scene is built again only when something it
+/// is placed from changes.
+@MainActor
+final class TimelineSceneCache {
+    /// Everything `TimelineScene.init` reads, and nothing more.
+    struct Key: Equatable {
+        struct Computer: Equatable {
+            let id: UInt64
+            let name: String
+            let state: ComputerState
+            let networkMode: NetworkMode
+            let lastCheckpoint: UInt64?
+            let parentComputer: UInt64?
+            let parentCheckpoint: UInt64?
+            /// The checkpoints read, nil while none are. A list read again unchanged keeps its
+            /// storage, so comparing it costs nothing.
+            let checkpoints: [CheckpointRow]?
+            /// The checkpoints could not be read, or the engine cannot read them yet.
+            let checkpointsFailed: Bool
+            let gaps: [Int64]
+        }
+
+        let history: String?
+        let live: Bool
+        let tabOrder: [UInt64]
+        /// Every computer, shown or not: a fork is drawn from the lane that holds the checkpoint
+        /// it was made from, up the line of the computers it came from.
+        let computers: [Computer]
+        /// The flagged computers, when only they are shown.
+        let flagged: Set<UInt64>?
+        let viewportWidth: CGFloat
+        /// The times on the axis say the day when it is not today.
+        let day: Date
+
+        @MainActor
+        init(store: SiloStore, gaps: OverviewGapIndex, onlyFlagged: Bool, flags: OverviewFlags, viewportWidth: CGFloat) {
+            let p = store.projection
+            history = p?.history
+            live = store.connectionState.isLive
+            tabOrder = store.peerTabOrder
+            computers = (p?.computers ?? []).map { row in
+                let state = store.checkpointsByComputer[row.id]
+                return Computer(
+                    id: row.id, name: row.name, state: row.state, networkMode: row.networkMode,
+                    lastCheckpoint: row.lastCheckpoint, parentComputer: row.parentComputer,
+                    parentCheckpoint: row.parentCheckpoint, checkpoints: state?.value,
+                    checkpointsFailed: state?.error != nil || state?.unsupportedReason != nil,
+                    gaps: gaps.gaps(row.id, in: store))
+            }
+            flagged = onlyFlagged ? Set(flags.reasons.keys) : nil
+            self.viewportWidth = viewportWidth
+            day = Calendar.current.startOfDay(for: .now)
+        }
+    }
+
+    /// Stamped on each scene built, so what is drawn from a scene can tell one build from the next.
+    private static var builds = 0
+
+    private var key: Key?
+    private var scene: TimelineScene?
+
+    func scene(for key: Key, build: () -> TimelineScene) -> TimelineScene {
+        if key == self.key, let scene { return scene }
+        var built = build()
+        Self.builds &+= 1
+        built.generation = Self.builds
+        self.key = key
+        scene = built
+        return built
+    }
+}
+
 // MARK: - Scene
 
 /// Everything the timeline draws, placed. The left column, the canvas and the hit test all read
@@ -288,6 +369,9 @@ struct TimelineScene: Equatable, Sendable {
     private(set) var height: CGFloat = 0
     /// Changes whenever a computer or a checkpoint shown, or a fork's tie, does.
     private(set) var signature = 0
+    /// Which build of `TimelineSceneCache` this scene is: it changes with every scene built, even
+    /// one whose places alone changed, so what holds indexes into `edges` is worked out again.
+    fileprivate(set) var generation = 0
     private var nodesByKey: [TimelineNodeKey: Node] = [:]
     private var edgeInto: [TimelineNodeKey: Int] = [:]
     private var connectorInto: [UInt64: Int] = [:]
@@ -1157,10 +1241,10 @@ private struct TimelineLaneCell: View {
 // MARK: - Graph
 
 /// What takes the pointer over the graph: hover, clicks, the card of the picked checkpoint, the
-/// pulsing end of a computer changing state. The canvas behind it draws the lines.
+/// pulsing end of a computer changing state. The canvas behind it draws the lines. Its body reads
+/// nothing of the viewport: the parts that follow the scrolling and the pointer are views of
+/// their own, so scrolling never builds it again.
 private struct TimelineGraph: View {
-    @FocusedValue(\.timelineCardHasFocus) private var cardHasFocus
-
     let store: SiloStore
     let scene: TimelineScene
     let viewport: TimelineViewport
@@ -1175,31 +1259,14 @@ private struct TimelineGraph: View {
     var body: some View {
         ScrollView(.horizontal) {
             ZStack(alignment: .topLeading) {
-                Color.clear
-                    .frame(width: scene.width, height: contentHeight)
-                    .contentShape(Rectangle())
-                    .onContinuousHover(coordinateSpace: .local) { phase in
-                        switch phase {
-                        case .active(let point):
-                            let target = scene.target(at: point)
-                            if target != viewport.hovered { viewport.hovered = target }
-                        case .ended:
-                            viewport.hovered = nil
-                        }
-                    }
-                    .onTapGesture(coordinateSpace: .local) { point in
-                        click(at: point)
-                    }
+                TimelineHitSurface(
+                    scene: scene, viewport: viewport, contentHeight: contentHeight, compare: compare,
+                    click: click(at:))
                 transitionMarks
-                card
-            }
-            // A card scrolled out of view gives up its name field or confirmation. The keys come
-            // back to the timeline only when the card held them, never from a panel on top.
-            .onChange(of: cardShows) { _, shows in
-                if !shows, cardStep != .actions {
-                    cardStep = .actions
-                    if cardHasFocus == true { focused.wrappedValue = true }
-                }
+                TimelineCardLayer(
+                    store: store, scene: scene, viewport: viewport, viewportWidth: viewportWidth,
+                    contentHeight: contentHeight, selection: $selection, compare: $compare, cardStep: $cardStep,
+                    focused: focused)
             }
             .frame(width: scene.width, height: contentHeight, alignment: .topLeading)
         }
@@ -1219,45 +1286,6 @@ private struct TimelineGraph: View {
                     }
                 }
             }
-        }
-    }
-
-    private var cardWidth: CGFloat {
-        min(392, max(viewportWidth - 16, 240))
-    }
-
-    /// The card of the picked checkpoint: under it, or over it near the bottom, kept inside
-    /// what shows. It follows the checkpoint sideways, and hides while the checkpoint is
-    /// scrolled out of view.
-    /// Whether the card of the picked checkpoint shows: its checkpoint is in view sideways, and
-    /// its row is within what shows of the timeline's height.
-    private var cardShows: Bool {
-        guard compare == nil, case .checkpoint(let key)? = selection, let node = scene.node(key) else { return false }
-        let left = viewport.x
-        let inHeight = viewport.height <= 0
-            || (node.point.y >= viewport.y - 20 && node.point.y <= viewport.y + viewport.height + 20)
-        return node.point.x >= left - 4 && node.point.x <= left + viewportWidth + 4 && inHeight
-    }
-
-    @ViewBuilder private var card: some View {
-        let left = viewport.x
-        if cardShows, case .checkpoint(let key)? = selection, let node = scene.node(key) {
-            let width = cardWidth
-            let low = left + width / 2 + 8
-            let high = left + viewportWidth - width / 2 - 8
-            let center = high >= low ? min(max(node.point.x, low), high) : left + viewportWidth / 2
-            let below = node.point.y + 14 + TimelineLayout.cardRoom <= contentHeight
-            Color.clear
-                .frame(width: 1, height: 1)
-                .overlay(alignment: below ? .top : .bottom) {
-                    TimelineCheckpointCard(
-                        store: store, node: node, selection: $selection, compare: $compare, step: $cardStep,
-                        focused: focused)
-                        .frame(width: width)
-                        .padding(below ? .top : .bottom, 14)
-                        .id(key)
-                }
-                .offset(x: center, y: node.point.y)
         }
     }
 
@@ -1308,6 +1336,116 @@ private struct TimelineGraph: View {
     }
 }
 
+/// The surface of the graph that takes hover and clicks. It reads what the pointer is on, so a
+/// change of it builds this view again and nothing else of the graph.
+private struct TimelineHitSurface: View {
+    let scene: TimelineScene
+    let viewport: TimelineViewport
+    let contentHeight: CGFloat
+    let compare: TimelineCompare?
+    let click: @MainActor (CGPoint) -> Void
+
+    var body: some View {
+        Color.clear
+            .frame(width: scene.width, height: contentHeight)
+            .contentShape(Rectangle())
+            .onContinuousHover(coordinateSpace: .local) { phase in
+                switch phase {
+                case .active(let point):
+                    let target = scene.target(at: point)
+                    if target != viewport.hovered { viewport.hovered = target }
+                case .ended:
+                    viewport.hovered = nil
+                }
+            }
+            .onTapGesture(coordinateSpace: .local) { point in
+                click(point)
+            }
+            // The pointing hand over what a click acts on, as over a link.
+            .pointerStyle(clickable ? .link : .default)
+    }
+
+    /// Whether a click acts on what the pointer is on: anything that lights, except while a
+    /// receipt is being picked, when only its first checkpoint and those it can end on answer.
+    private var clickable: Bool {
+        guard let hovered = viewport.hovered else { return false }
+        guard let compare else { return true }
+        guard case .node(let key) = hovered else { return false }
+        return key == compare.anchor || scene.span(compare.anchor, key) != nil
+    }
+}
+
+/// The card of the picked checkpoint: under it, or over it near the bottom, kept inside what
+/// shows. It follows the checkpoint sideways, and hides while the checkpoint is scrolled out of
+/// view. It reads where the graph is scrolled, so scrolling builds this view again and nothing
+/// else of the graph.
+private struct TimelineCardLayer: View {
+    @FocusedValue(\.timelineCardHasFocus) private var cardHasFocus
+
+    let store: SiloStore
+    let scene: TimelineScene
+    let viewport: TimelineViewport
+    let viewportWidth: CGFloat
+    let contentHeight: CGFloat
+    @Binding var selection: TimelineSelection?
+    @Binding var compare: TimelineCompare?
+    @Binding var cardStep: TimelineCardStep
+    var focused: FocusState<Bool>.Binding
+
+    var body: some View {
+        let shown = shownNode
+        ZStack(alignment: .topLeading) {
+            Color.clear.frame(width: 0, height: 0)
+            if let node = shown {
+                card(node)
+            }
+        }
+        // A card scrolled out of view gives up its name field or confirmation. The keys come
+        // back to the timeline only when the card held them, never from a panel on top.
+        .onChange(of: shown != nil) { _, shows in
+            if !shows, cardStep != .actions {
+                cardStep = .actions
+                if cardHasFocus == true { focused.wrappedValue = true }
+            }
+        }
+    }
+
+    private var cardWidth: CGFloat {
+        min(392, max(viewportWidth - 16, 240))
+    }
+
+    /// The picked checkpoint while its card shows: it is in view sideways, and its row is within
+    /// what shows of the timeline's height.
+    private var shownNode: TimelineScene.Node? {
+        guard compare == nil, case .checkpoint(let key)? = selection, let node = scene.node(key) else { return nil }
+        let left = viewport.x
+        let inHeight = viewport.height <= 0
+            || (node.point.y >= viewport.y - 20 && node.point.y <= viewport.y + viewport.height + 20)
+        let shows = node.point.x >= left - 4 && node.point.x <= left + viewportWidth + 4 && inHeight
+        return shows ? node : nil
+    }
+
+    private func card(_ node: TimelineScene.Node) -> some View {
+        let left = viewport.x
+        let width = cardWidth
+        let low = left + width / 2 + 8
+        let high = left + viewportWidth - width / 2 - 8
+        let center = high >= low ? min(max(node.point.x, low), high) : left + viewportWidth / 2
+        let below = node.point.y + 14 + TimelineLayout.cardRoom <= contentHeight
+        return Color.clear
+            .frame(width: 1, height: 1)
+            .overlay(alignment: below ? .top : .bottom) {
+                TimelineCheckpointCard(
+                    store: store, node: node, selection: $selection, compare: $compare, step: $cardStep,
+                    focused: focused)
+                    .frame(width: width)
+                    .padding(below ? .top : .bottom, 14)
+                    .id(node.key)
+            }
+            .offset(x: center, y: node.point.y)
+    }
+}
+
 // MARK: - Canvas
 
 /// What the pointer, the pick and a receipt being picked light.
@@ -1328,8 +1466,34 @@ struct TimelinePaintState: Equatable {
     }
 }
 
+/// The paint state last worked out and what it was worked out from. Following a receipt's trail
+/// walks the graph, so it is done once per change of what lights, never per frame drawn.
+@MainActor
+final class TimelinePaintCache {
+    struct Key: Equatable {
+        let generation: Int
+        let selection: TimelineSelection?
+        let compare: TimelineCompare?
+        let hovered: TimelineScene.Target?
+        let dimmed: Set<TimelineNodeKey>
+        let ring: Bool
+    }
+
+    private var key: Key?
+    private var state = TimelinePaintState()
+
+    func state(for key: Key, build: () -> TimelinePaintState) -> TimelinePaintState {
+        if key == self.key { return state }
+        state = build()
+        self.key = key
+        return state
+    }
+}
+
 /// The canvas behind the graph, as large as what shows and never larger: it draws the part of
-/// the timeline scrolled into view.
+/// the timeline scrolled into view. This view works out what lights and reads only what the
+/// pointer is on; the layer below it reads where the graph is scrolled, so scrolling draws again
+/// without working anything out.
 private struct TimelineCanvas: View {
     let scene: TimelineScene
     let viewport: TimelineViewport
@@ -1339,23 +1503,25 @@ private struct TimelineCanvas: View {
     let dimmed: Set<TimelineNodeKey>
     let focused: Bool
 
-    @Environment(\.palette) private var palette
+    @State private var cache = TimelinePaintCache()
 
     var body: some View {
-        let offset = CGPoint(x: viewport.x, y: viewport.y)
-        let painter = TimelinePainter(scene: scene, state: paintState(hovered: viewport.hovered), palette: palette)
-        Canvas(rendersAsynchronously: false) { context, size in
-            painter.draw(context, size: size, offset: offset)
-        }
-        .clipped()
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
+        let hovered = viewport.hovered
+        // The ring round the whole pane says only that Tab has reached the timeline: it shows
+        // while the keyboard moves focus and nothing is picked. A click never draws it, and once
+        // a checkpoint or a computer is picked its own mark shows where the keys act.
+        let ring = focused && selection == nil && KeyboardFocusTracker.shared.isKeyboardNavigating
+        let key = TimelinePaintCache.Key(
+            generation: scene.generation, selection: selection, compare: compare, hovered: hovered,
+            dimmed: dimmed, ring: ring)
+        let state = cache.state(for: key) { paintState(hovered: hovered, ring: ring) }
+        TimelineCanvasLayer(scene: scene, state: state, viewport: viewport)
     }
 
-    private func paintState(hovered: TimelineScene.Target?) -> TimelinePaintState {
+    private func paintState(hovered: TimelineScene.Target?, ring: Bool) -> TimelinePaintState {
         var state = TimelinePaintState()
         state.hovered = hovered
-        state.focused = focused
+        state.focused = ring
         switch selection {
         case .checkpoint(let key): state.selected = key
         case .lane(let id): state.selectedLane = id
@@ -1376,6 +1542,27 @@ private struct TimelineCanvas: View {
             state.dimmed = dimmed
         }
         return state
+    }
+}
+
+/// Draws the paint state it is given where the graph is scrolled. Kept as simple as a canvas
+/// can be: it runs on every frame of scrolling.
+private struct TimelineCanvasLayer: View {
+    let scene: TimelineScene
+    let state: TimelinePaintState
+    let viewport: TimelineViewport
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        let offset = CGPoint(x: viewport.x, y: viewport.y)
+        let painter = TimelinePainter(scene: scene, state: state, palette: palette)
+        Canvas(rendersAsynchronously: false) { context, size in
+            painter.draw(context, size: size, offset: offset)
+        }
+        .clipped()
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 }
 

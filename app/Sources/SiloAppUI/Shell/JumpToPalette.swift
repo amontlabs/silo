@@ -84,7 +84,7 @@ struct JumpToPalette: View {
             ZStack(alignment: .leading) {
                 if query.isEmpty {
                     Text("Jump to a computer, checkpoint or action")
-                        .foregroundStyle(palette.ink3)
+                        .foregroundStyle(palette.ink2)
                         .lineLimit(1)
                         .allowsHitTesting(false)
                         .accessibilityHidden(true)
@@ -367,7 +367,7 @@ private struct JumpRow: View {
             if let detail = item.detail {
                 Text(detail)
                     .font(.silo(.small))
-                    .foregroundStyle(palette.ink3)
+                    .foregroundStyle(palette.ink2)
                     .lineLimit(1)
             }
             Spacer(minLength: 8)

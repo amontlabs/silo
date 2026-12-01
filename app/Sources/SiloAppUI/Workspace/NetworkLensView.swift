@@ -2,60 +2,113 @@ import SiloAppCore
 import SiloClient
 import SwiftUI
 
-/// What crosses the computer's boundary, in two parts kept apart:
-/// - the hosts the record says the computer reached in the span shown, from its `host_reached`
-///   facts;
-/// - the computer's current boundary: its network mode, the hosts it may reach, the hosts it
-///   tried, and its ports. These are as the engine has them now, whatever span is shown.
+/// The hosts the record says the computer reached in the span shown, from its `host_reached`
+/// facts, each with what the computer's boundary says of it now. The boundary itself (network
+/// mode, allowed hosts, ports) is the computer's configuration, not something the record saw: it
+/// is set in `ComputerSettingsSheet`, which the lens opens.
 struct NetworkLensView: View {
     let store: SiloStore
     let computerId: UInt64
     let scope: ComputerScope
+    let onOpenSettings: @MainActor () -> Void
 
     @Environment(\.palette) private var palette
 
     var body: some View {
         Group {
-            if let computer = store.projection?.computer(computerId) {
+            if store.projection?.computer(computerId) != nil {
                 let span = WorkspaceScoping.span(store: store, computer: computerId, scope: scope)
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 20) {
-                        if scope.isLive {
-                            boundary(computer)
-                            ReachedSection(store: store, computerId: computerId, scope: scope, span: span)
-                        } else {
-                            ReachedSection(store: store, computerId: computerId, scope: scope, span: span)
-                            boundary(computer)
-                        }
-                    }
-                    .padding(.vertical, WorkspaceMetrics.gutter)
-                    .frame(maxWidth: 760, alignment: .leading)
-                    .frame(maxWidth: .infinity)
+                    ReachedSection(store: store, computerId: computerId, scope: scope, span: span, onOpenSettings: onOpenSettings)
+                        .padding(.vertical, WorkspaceMetrics.gutter)
+                        .frame(maxWidth: 760, alignment: .leading)
+                        .frame(maxWidth: .infinity)
                 }
+                .workspaceHardScrollTop()
             }
         }
         .background(palette.canvas)
+        // The allowed and denied lists mark each host reached with where it stands now.
         .task(id: WorkspaceReload(id: computerId, store: store)) {
             guard store.connectionState.isLive else { return }
             await store.loadHosts(computer: computerId)
         }
     }
+}
 
-    private func boundary(_ computer: ComputerRow) -> some View {
-        VStack(alignment: .leading, spacing: 16) {
+// MARK: - Computer settings
+
+/// The configuration of one computer, as the engine has it now whatever span the workspace
+/// shows: its network mode, the hosts it may reach, the hosts it tried, and its ports. The
+/// workspace bar, the computer's menu and the Network lens all open this one sheet, which is
+/// where the rest of a computer's configuration goes as it comes.
+struct ComputerSettingsSheet: View {
+    let store: SiloStore
+    let computer: ComputerRow
+    let onClose: @MainActor () -> Void
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        // The row as the engine has it now: the sheet stays open while the computer changes.
+        let row = store.projection?.computer(computer.id) ?? computer
+        VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Text("Current computer boundary")
+                Text(verbatim: "\(row.name) settings")
                     .font(.silo(.title, weight: .semibold))
                     .foregroundStyle(palette.ink)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
                 StatusBadge(text: "Now", tone: .positive, mono: false)
-                    .help("As the engine has it now, whatever span is shown")
+                    .help("As the engine has it now, whatever span the workspace shows")
+                Spacer(minLength: 8)
+                IconButton(symbol: "xmark", title: "Close", compact: true, action: onClose)
+                    .keyboardShortcut(.cancelAction)
             }
-            ModeSection(store: store, computer: computer)
-            AllowedHostsSection(store: store, computer: computer)
-            SeenHostsSection(store: store, computer: computer)
-            PortsSection(store: store, computer: computer)
+            .padding(.horizontal, 20)
+            .frame(height: 52)
+            Hairline()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    ComputerSettingsGroup(title: "Network", symbol: "network")
+                    ModeSection(store: store, computer: row)
+                    AllowedHostsSection(store: store, computer: row)
+                    SeenHostsSection(store: store, computer: row)
+                    PortsSection(store: store, computer: row)
+                }
+                .padding(20)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .workspaceHardScrollTop()
         }
-        .padding(.horizontal, WorkspaceMetrics.gutter)
+        .frame(width: 600, height: 560)
+        .workspaceSheetSurface()
+        .task(id: WorkspaceReload(id: computer.id, store: store)) {
+            guard store.connectionState.isLive else { return }
+            await store.loadHosts(computer: computer.id)
+        }
+    }
+}
+
+/// The title of one group of a computer's settings.
+private struct ComputerSettingsGroup: View {
+    let title: String
+    let symbol: String
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: symbol)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(palette.ink2)
+                .accessibilityHidden(true)
+            Text(title)
+                .font(.silo(.body, weight: .semibold))
+                .foregroundStyle(palette.ink)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isHeader)
     }
 }
 
@@ -95,14 +148,21 @@ private struct ReachedSection: View {
     let computerId: UInt64
     let scope: ComputerScope
     let span: WorkspaceSpan
+    let onOpenSettings: @MainActor () -> Void
 
     @Environment(\.palette) private var palette
 
     var body: some View {
         let reached = HostTally.of(span.receiptLines).sorted
+        let lists = store.hostsByComputer[computerId]?.value
+        let allowed = Set(lists?.allowed ?? store.projection?.computer(computerId)?.hosts ?? [])
+        let denied = Set(lists?.denied ?? [])
         VStack(alignment: .leading, spacing: 8) {
-            SectionHeader(scope.isLive ? "Hosts reached" : "Hosts reached in this receipt")
-                .padding(.horizontal, WorkspaceMetrics.gutter)
+            SectionHeader(title: scope.isLive ? "Hosts reached" : "Hosts reached in this receipt") {
+                ActionButton(title: "Computer settings…", symbol: "slider.horizontal.3", role: .ghost, size: .compact, action: onOpenSettings)
+                    .help("Network mode, allowed hosts and ports of this computer")
+            }
+            .padding(.horizontal, WorkspaceMetrics.gutter)
             WorkspaceSpanNotices(span: span)
             if WorkspaceRecordState.blocks(span) {
                 WorkspaceRecordState(store: store, computerId: computerId, span: span)
@@ -117,13 +177,19 @@ private struct ReachedSection: View {
             } else {
                 HostTable {
                     ForEach(reached, id: \.host) { item in
-                        HostRow(host: item.host, tally: item.entry, mark: .reached) { EmptyView() }
+                        let standing: HostStanding? = denied.contains(item.host) ? .denied : (allowed.contains(item.host) ? .allowed : nil)
+                        HostRow(host: item.host, tally: item.entry, mark: .reached, standing: standing) { EmptyView() }
                     }
                 }
                 .padding(.horizontal, WorkspaceMetrics.gutter)
             }
         }
     }
+}
+
+/// Where a host the record says was reached stands now, on the computer's current lists.
+private enum HostStanding {
+    case allowed, denied
 }
 
 private struct WorkspaceModeOption: Hashable, Identifiable {
@@ -139,11 +205,12 @@ private struct ModeSection: View {
 
     @State private var sending = WorkspaceSending()
     @Environment(\.palette) private var palette
+    @Environment(\.workspaceOnGlass) private var onGlass
 
     var body: some View {
         let busy = sending.isBusy(store) || WorkspaceActions.isPending(store, .setMode, computer: computer.id)
         VStack(alignment: .leading, spacing: 8) {
-            SectionHeader("Network mode")
+            SectionHeader("Network mode", color: onGlass ? palette.ink2 : nil)
             HStack(spacing: 10) {
                 // The control shows the engine's mode: a change shows once the engine made it.
                 SlidingControl(
@@ -178,12 +245,13 @@ private struct AllowedHostsSection: View {
     @State private var sending = WorkspaceSending()
     @State private var refusal: String?
     @Environment(\.palette) private var palette
+    @Environment(\.workspaceOnGlass) private var onGlass
 
     var body: some View {
         let lists = store.hostsByComputer[computer.id]
         let allowed = lists?.value?.allowed ?? computer.hosts
         VStack(alignment: .leading, spacing: 8) {
-            SectionHeader(title: "Allowed hosts") {
+            SectionHeader(title: "Allowed hosts", color: onGlass ? palette.ink2 : nil) {
                 if lists?.isLoading == true { BusySpinner(size: 10, color: palette.ink3) }
             }
             HStack(spacing: 6) {
@@ -272,13 +340,16 @@ private struct SeenHostsSection: View {
     let store: SiloStore
     let computer: ComputerRow
 
+    @Environment(\.palette) private var palette
+    @Environment(\.workspaceOnGlass) private var onGlass
+
     var body: some View {
         let lists = store.hostsByComputer[computer.id]
         let allowed = Set(lists?.value?.allowed ?? computer.hosts)
         let denied = lists?.value?.denied ?? []
         let seen = (lists?.value?.seen ?? []).filter { !allowed.contains($0) && !denied.contains($0) }
         VStack(alignment: .leading, spacing: 8) {
-            SectionHeader("Seen and denied")
+            SectionHeader("Seen and denied", color: onGlass ? palette.ink2 : nil)
             if let reason = lists?.unsupportedReason {
                 WorkspaceNotice(symbol: "info.circle", text: reason)
             } else if let error = lists?.error, lists?.value == nil {
@@ -332,6 +403,8 @@ private struct HostRow<Trailing: View>: View {
     let host: String
     let tally: HostTally.Entry?
     let mark: Mark
+    /// For a host reached: where it stands now on the computer's lists, when it is on one.
+    var standing: HostStanding? = nil
     @ViewBuilder var trailing: Trailing
 
     @Environment(\.palette) private var palette
@@ -353,7 +426,21 @@ private struct HostRow<Trailing: View>: View {
             switch mark {
             case .denied: StatusBadge(text: "Denied", tone: .alert, mono: false)
             case .seen: StatusBadge(text: "Seen", tone: .attention, mono: false)
-            case .allowed, .reached: EmptyView()
+            case .reached:
+                switch standing {
+                case .denied:
+                    StatusBadge(text: "Denied now", tone: .alert, mono: false)
+                        .help("On the denied list now")
+                case .allowed:
+                    Image(systemName: "checkmark.circle")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(palette.emeraldText)
+                        .help("On the allowed list now")
+                        .accessibilityLabel("Allowed now")
+                case nil:
+                    EmptyView()
+                }
+            case .allowed: EmptyView()
             }
             Spacer(minLength: 8)
             if let tally {
@@ -415,11 +502,13 @@ private struct PortsSection: View {
     @State private var kind: PortKindOption = PortKindOption(kind: .forward)
     @State private var sending = WorkspaceSending()
     @State private var refusal: String?
+    @Environment(\.palette) private var palette
+    @Environment(\.workspaceOnGlass) private var onGlass
 
     var body: some View {
         let ports = (store.projection?.ports ?? []).filter { $0.computer == computer.id }.sorted { $0.guestPort < $1.guestPort }
         VStack(alignment: .leading, spacing: 8) {
-            SectionHeader("Ports")
+            SectionHeader("Ports", color: onGlass ? palette.ink2 : nil)
             HStack(spacing: 6) {
                 SiloTextField(placeholder: "Port in the computer", text: $guestPort, compact: true, monospaced: true, onSubmit: open)
                     .frame(width: 168)
