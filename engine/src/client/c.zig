@@ -736,6 +736,8 @@ pub export fn silo_engine_snapshot(h: SiloClient, out: ?*SiloBuf) SiloStatus {
 pub export fn silo_engine_follow(h: SiloClient, timeout_ms: i32, out: ?*SiloFollow) SiloStatus {
     const o = out orelse return invalidArg("out is NULL");
     o.* = .{ .kind = follow_none, .history_hi = 0, .history_lo = 0, .seq = 0, .events = 0, .events_json = empty_buf };
+    // -1 waits for ever; a time below it is none a wait can have.
+    if (timeout_ms < -1) return invalidArg("timeout_ms is below -1");
     var st: SiloStatus = undefined;
     const e = acquire(h, &st) orelse return st;
     defer release(e);
@@ -761,6 +763,8 @@ pub export fn silo_engine_follow(h: SiloClient, timeout_ms: i32, out: ?*SiloFoll
             // connection that cannot be waited on broken and starts again from the whole state.
             _ = io.socket.pollReadable(wfd, timeout_ms) catch |err| switch (err) {
                 error.PollFailed => false,
+                // Refused above: nothing is waited for.
+                error.InvalidTimeout => false,
             };
         }
     }

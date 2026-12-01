@@ -39,8 +39,10 @@ pub const Error = error{
     VersionUnsupported,
     /// The engine sent something protocol v1 does not allow.
     ProtocolViolation,
-    /// The call was sent and the connection dropped every time before its reply came: it may or
-    /// may not have been carried out. Sending it again with the same number is safe.
+    /// The call was sent and may or may not have been carried out: the connection dropped every
+    /// time before its reply came, or the engine, when the call was sent again after a drop, had
+    /// evicted its session or taken a later number of it. Its number is used for no other call:
+    /// the next call goes in a new session.
     OutcomeUnknown,
     OutOfMemory,
     SocketPathTooLong,
@@ -63,7 +65,8 @@ pub fn Result(comptime T: type) type {
 
 pub const Options = struct {
     role: api.ClientRole = .command,
-    /// How many times a call is sent again after the connection drops.
+    /// How many times a call, a read or the register of a new session is sent again after the
+    /// connection drops, and how many times a connection that fails to open is tried again.
     retries: u32 = 50,
     retry_delay_ms: u32 = 100,
     io_timeout_ms: u32 = 30_000,
@@ -94,6 +97,18 @@ const Conn = struct {
         return c.cancelled;
     }
 
+    /// Waits `ms` before the next try to connect, and less once the connection is cancelled: a
+    /// client being closed waits for no engine. It sleeps in slices, and sees a cancel within one.
+    fn pause(c: *Conn, ms: u32) void {
+        const slice_ms = 5;
+        var waited: u32 = 0;
+        while (waited < ms and !c.isCancelled()) {
+            const slice = @min(slice_ms, ms - waited);
+            sys.sleepMs(slice);
+            waited += slice;
+        }
+    }
+
     /// Wakes whatever waits on the connection, from any thread, and keeps it from opening again.
     fn cancel(c: *Conn) void {
         c.fd_mutex.lock();
@@ -104,6 +119,9 @@ const Conn = struct {
 
     fn open(c: *Conn, path: []const u8, opts: Options) Error!void {
         c.close();
+        // A cancelled connection never reaches the engine again, not even to connect. A cancel
+        // that comes during the connect is seen below, under the lock.
+        if (c.isCancelled()) return error.EngineUnreachable;
         const fd = socket.connect(path) catch |err| switch (err) {
             error.SocketPathTooLong => return error.SocketPathTooLong,
             error.EngineUnreachable => return error.EngineUnreachable,
@@ -243,8 +261,11 @@ pub const Client = struct {
         return self.session_history;
     }
 
-    /// Opens a session on the connection, which is of the history the client opened on.
+    /// Opens a session on the connection, which is of the history the client opened on. A
+    /// connection whose register fails is closed: an answer may still come on it, and it is not
+    /// used again.
     fn register(self: *Client) Error!void {
+        errdefer self.conn.close();
         if (self.conn.history != self.session_history) return self.historyChanged();
         socket.sendRaw(self.conn.fd, self.conn.buf, .register, 0, 0, 0) catch |err| switch (err) {
             error.SendFailed => return error.EngineUnreachable,
@@ -281,7 +302,9 @@ pub const Client = struct {
                 error.EngineUnreachable => if (attempt >= self.opts.retries or self.conn.isCancelled()) return error.EngineUnreachable,
                 error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.OutOfMemory, error.SocketPathTooLong, error.Unauthenticated, error.HistoryChanged => return err,
             }
-            sys.sleepMs(self.opts.retry_delay_ms);
+            // A close on another thread ends the wait, and the client connects no more.
+            self.conn.pause(self.opts.retry_delay_ms);
+            if (self.conn.isCancelled()) return error.EngineUnreachable;
         }
         if (self.conn.history != self.session_history) return self.historyChanged();
     }
@@ -309,9 +332,12 @@ pub const Client = struct {
             return err;
         };
         // A session the engine evicted before it read this call: the call was not carried out,
-        // and is sent once in a new session. One that was sent before, and is sent again after
-        // a drop, may have been carried out before the eviction: it is not sent again.
-        if (self.last_sends == 1 and std.meta.eql(reply, api.Reply{ .refused = .session_evicted })) {
+        // and is sent once in a new session. The session is dead from here: a new session that
+        // fails to open leaves the next call to open one. A call that was sent before, and is
+        // sent again after a drop, may have been carried out before the eviction: it is not sent
+        // again.
+        if (self.last_sends == 1 and refusedWith(&reply, .session_evicted)) {
+            self.unresolved = true;
             try self.newSession();
             body = try self.encodeRequest(c);
             reply = self.send(body, self.next_number) catch |err| {
@@ -319,16 +345,53 @@ pub const Client = struct {
                 return err;
             };
         }
+        // A session the engine evicted, or of which it took a later number, is used no more,
+        // and the number goes to no other call. A call sent more than once may have been carried
+        // out when it was first sent, and the engine cannot give that first reply: the outcome is
+        // unknown, never a refusal.
+        if (refusedWith(&reply, .session_evicted) or refusedWith(&reply, .number_too_low)) {
+            self.unresolved = true;
+            if (self.last_sends > 1) return error.OutcomeUnknown;
+            return reply;
+        }
         if (self.number_taken) self.next_number += 1;
         return reply;
     }
 
+    /// Whether `reply` is the engine's refusal `code`. Read through a pointer, so no reply is
+    /// copied on the stack to be compared.
+    fn refusedWith(reply: *const api.Reply, code: api.ErrorCode) bool {
+        return switch (reply.*) {
+            .accepted => false,
+            .refused => |got| std.meta.eql(got, code),
+        };
+    }
+
     /// Opens a new session, on a new connection if the last one dropped: always in the history
-    /// the client opened on.
+    /// the client opened on. A connection that looks open may be one the engine closed while it
+    /// sat idle: its register fails, and is sent again on a new connection, as a call is after a
+    /// drop. A new connection to an engine of another history registers nothing, and is never
+    /// tried again.
     fn newSession(self: *Client) Error!void {
         if (self.history_changed) return error.HistoryChanged;
-        if (self.conn.fd < 0) try self.reconnect();
-        try self.register();
+        var attempt: u32 = 0;
+        while (true) : (attempt += 1) {
+            const was_open = self.conn.fd >= 0;
+            if (!was_open) try self.reconnect();
+            if (self.register()) |_| break else |err| switch (err) {
+                // `register` closed the connection: the next turn opens a new one, unless the
+                // client is being closed.
+                error.EngineUnreachable => if (attempt >= self.opts.retries or self.conn.isCancelled()) return err,
+                error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.OutOfMemory, error.SocketPathTooLong, error.Unauthenticated, error.HistoryChanged => return err,
+            }
+            // A connection left idle that the engine closed is opened again at once. A new one
+            // that drops too is an engine that welcomes and then fails: it is waited for, as a
+            // connect that fails is, and a close on another thread ends the wait.
+            if (attempt > 0 or !was_open) {
+                self.conn.pause(self.opts.retry_delay_ms);
+                if (self.conn.isCancelled()) return error.EngineUnreachable;
+            }
+        }
         self.unresolved = false;
     }
 
@@ -336,6 +399,10 @@ pub const Client = struct {
     /// connection, until its reply comes.
     pub fn send(self: *Client, body: []const u8, number: u64) Error!api.Reply {
         if (self.history_changed) return error.HistoryChanged;
+        // A send that fails may leave the rest of a frame, or a frame of no call, on the
+        // connection, where the next register, call or read would take it for its own: the
+        // connection goes.
+        errdefer self.conn.close();
         var attempt: u32 = 0;
         // The frame in the connection's buffer holds the call, maybe a secret's value: it is
         // wiped however the sending ends.
@@ -439,17 +506,23 @@ pub const Client = struct {
         };
     }
 
-    /// The whole state the clients see, as of the engine's last flushed input.
     /// A call whose outcome is unknown leaves its number unresolved: the next call goes in a
-    /// session of its own.
+    /// session of its own. Whatever the failure, once the request left whole, the engine may
+    /// have carried it out under that number.
     fn noteUnresolved(self: *Client, err: Error) void {
         switch (err) {
             error.OutcomeUnknown => self.unresolved = true,
-            // Any other failure leaves the number as it was.
-            error.EngineUnreachable, error.VersionUnsupported, error.ProtocolViolation, error.OutOfMemory, error.SocketPathTooLong, error.Unauthenticated, error.HistoryChanged => {},
+            // A failure before the request left leaves the number to the next call.
+            error.EngineUnreachable, error.VersionUnsupported, error.ProtocolViolation, error.OutOfMemory, error.SocketPathTooLong, error.Unauthenticated => {
+                if (self.last_sends > 0) self.unresolved = true;
+            },
+            // The request never left (`send` says `OutcomeUnknown` for one that did), and a client
+            // in another history sends nothing again.
+            error.HistoryChanged => {},
         }
     }
 
+    /// The whole state the clients see, as of the engine's last flushed input.
     pub fn snapshot(self: *Client) Error!Result(*Projection) {
         return snapshotOn(self.gpa, try self.read(&.{ .engine = .snapshot }));
     }
@@ -764,15 +837,16 @@ pub const Follower = struct {
         return error.ProtocolViolation;
     }
 
-    /// Waits up to `timeout_ms` for events, and applies every whole input that came.
-    pub fn poll(self: *Follower, timeout_ms: i32) Error!Update {
+    /// Waits up to `timeout_ms` for events, and applies every whole input that came. The time is
+    /// never negative: a wait for ever is the caller's own, on `waitFd`.
+    pub fn poll(self: *Follower, timeout_ms: u31) Error!Update {
         self.applied.clearRetainingCapacity();
         if (self.conn.fd < 0) {
             try self.conn.open(self.path(), self.opts);
             try self.resync();
             return .resynced;
         }
-        var wait = timeout_ms;
+        var wait: i32 = timeout_ms;
         while (self.applied.capacity - self.applied.items.len >= per_message_max) {
             // A wait on a connection that cannot be waited on finds it broken, as a read would:
             // the next `poll` starts again from the engine's whole state.
@@ -781,6 +855,8 @@ pub const Follower = struct {
                     self.conn.close();
                     break;
                 },
+                // A time of a `u31` is never below -1.
+                error.InvalidTimeout => break,
             };
             if (!readable) break;
             // After the first message, take only what is already there.
@@ -1018,8 +1094,9 @@ test "a data directory whose socket path is too long is refused by name" {
 /// An engine for the client's tests, on a socket of its own, one connection at a time. It checks
 /// sessions and the history of each request and read as the real engine does, and numbers its
 /// sessions from 1 again in each history, as a rebuilt engine does: a session id of one history
-/// names another session in the next. A test arms a fault for the next request or read, or drops
-/// the connection, evicts the sessions or rebuilds the engine between two calls.
+/// names another session in the next. A test arms a fault for the next request or read, or one
+/// for each of the next few, refuses the next registers, or drops the connection, evicts the
+/// sessions or rebuilds the engine between two calls.
 const RebuiltEngine = struct {
     const histories_max = 64;
     const sessions_max = 64;
@@ -1036,12 +1113,18 @@ const RebuiltEngine = struct {
         rebuild_after,
         /// Every session is evicted before the request is read.
         evict,
+        /// The request is not carried out, and its reply's header is one the protocol refuses,
+        /// sent with a whole frame as its body: a client that reads the header alone leaves that
+        /// frame on the connection.
+        malformed_reply,
     };
+
+    const faults_max = 4;
 
     fn rebuilds(fault: Fault) bool {
         return switch (fault) {
             .rebuild_before, .rebuild_after => true,
-            .none, .drop_before, .drop_after, .evict => false,
+            .none, .drop_before, .drop_after, .evict, .malformed_reply => false,
         };
     }
 
@@ -1053,6 +1136,10 @@ const RebuiltEngine = struct {
         registered: [histories_max]u32 = @splat(0),
         carried_out: [histories_max]u32 = @splat(0),
         answered: [histories_max]u32 = @splat(0),
+        /// Connections accepted, before any hello is read.
+        accepted: u32 = 0,
+        /// Registers answered by closing the connection.
+        registers_refused: u32 = 0,
 
         fn connectionsTotal(self: *const Counts) u64 {
             var n: u64 = 0;
@@ -1082,7 +1169,10 @@ const RebuiltEngine = struct {
     sessions_len: usize = 0,
     next_session: u64 = 1,
     next_op: u64 = 1,
-    fault: Fault = .none,
+    /// The faults of the next requests and reads, in order.
+    faults: [faults_max]Fault = @splat(.none),
+    /// How many of the next registers are answered by closing the connection.
+    refuse_registers: u32 = 0,
     counts: Counts = .{},
 
     fn historyId(n: u64) api.HistoryId {
@@ -1179,9 +1269,32 @@ const RebuiltEngine = struct {
     }
 
     fn arm(self: *RebuiltEngine, fault: Fault) void {
+        self.armEach(&.{fault});
+    }
+
+    /// Arms `faults[i]` for the request or read `i` after this one.
+    fn armEach(self: *RebuiltEngine, faults: []const Fault) void {
+        std.debug.assert(faults.len <= faults_max);
         self.mutex.lock();
         defer self.mutex.unlock();
-        self.fault = fault;
+        self.faults = @splat(.none);
+        @memcpy(self.faults[0..faults.len], faults);
+    }
+
+    /// Takes the fault of this request or read. Called with the mutex held.
+    fn takeFaultLocked(self: *RebuiltEngine) Fault {
+        const fault = self.faults[0];
+        std.mem.copyForwards(Fault, self.faults[0 .. faults_max - 1], self.faults[1..]);
+        self.faults[faults_max - 1] = .none;
+        return fault;
+    }
+
+    /// Answers the next `n` registers by closing the connection, as an engine that welcomes a
+    /// client and then fails does.
+    fn refuseRegisters(self: *RebuiltEngine, n: u32) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.refuse_registers = n;
     }
 
     /// Drops the connection between two calls, as an engine that stops and starts again does.
@@ -1241,6 +1354,7 @@ const RebuiltEngine = struct {
             const fd = (socket.acceptNext(self.listen_fd) catch return) orelse continue;
             socket.setTimeouts(fd, 5000);
             self.mutex.lock();
+            self.counts.accepted += 1;
             self.conn_fd = fd;
             self.mutex.unlock();
             self.serveConn(fd);
@@ -1286,6 +1400,12 @@ const RebuiltEngine = struct {
 
     fn onRegister(self: *RebuiltEngine, fd: sys.Fd) bool {
         self.mutex.lock();
+        if (self.refuse_registers > 0) {
+            self.refuse_registers -= 1;
+            self.counts.registers_refused += 1;
+            self.mutex.unlock();
+            return false;
+        }
         if (self.sessions_len == sessions_max) {
             self.mutex.unlock();
             return false;
@@ -1311,7 +1431,7 @@ const RebuiltEngine = struct {
                 return false;
             },
             .evict => self.sessions_len = 0,
-            .none, .drop_after, .rebuild_after => {},
+            .none, .drop_after, .rebuild_after, .malformed_reply => {},
         }
         return true;
     }
@@ -1323,7 +1443,7 @@ const RebuiltEngine = struct {
                 self.rebuildLocked();
                 return false;
             },
-            .none, .drop_before, .rebuild_before, .evict => {},
+            .none, .drop_before, .rebuild_before, .evict, .malformed_reply => {},
         }
         return true;
     }
@@ -1333,8 +1453,15 @@ const RebuiltEngine = struct {
         const session = msg.header.session;
         const number = msg.header.number;
         self.mutex.lock();
-        const fault = self.fault;
-        self.fault = .none;
+        const fault = self.takeFaultLocked();
+        switch (fault) {
+            .malformed_reply => {
+                const h = self.history;
+                self.mutex.unlock();
+                return self.sendMalformed(fd, historyId(h + 1));
+            },
+            .none, .drop_before, .drop_after, .rebuild_before, .rebuild_after, .evict => {},
+        }
         if (!self.faultBefore(fault)) {
             self.mutex.unlock();
             return false;
@@ -1367,8 +1494,7 @@ const RebuiltEngine = struct {
     fn onRead(self: *RebuiltEngine, fd: sys.Fd, msg: *const socket.Message) bool {
         socket.decodeBody(.read, msg, self.read) catch return false;
         self.mutex.lock();
-        const fault = self.fault;
-        self.fault = .none;
+        const fault = self.takeFaultLocked();
         if (!self.faultBefore(fault) or !self.faultAfter(fault)) {
             self.mutex.unlock();
             return false;
@@ -1393,6 +1519,34 @@ const RebuiltEngine = struct {
             },
             .computers, .network, .secrets, .checkpoints, .links, .ports, .record, .receipts => self.sendRead(fd, .{ .refused = .not_supported_in_mvp }),
         };
+    }
+
+    /// A header the protocol refuses, its reserved bytes not zero, whose body is a whole frame:
+    /// the answer to a status read, of history `h`. Read as a frame of its own, it answers the
+    /// next read with a history the engine is not in.
+    fn sendMalformed(self: *RebuiltEngine, fd: sys.Fd, h: api.HistoryId) bool {
+        self.reply.* = .{ .read = .{ .engine_status = .{
+            .version = api.version,
+            .history = h,
+            .event_seq = @fromBackingInt(0),
+            .recorder_acked_seq = @fromBackingInt(0),
+            .recorder_state = .running,
+            .computers_count = 0,
+        } } };
+        const inner = socket.encodeMessage(self.buf, .reply, 0, 0, self.reply);
+        const frame = self.encoded[0 .. api.header_size + inner.len];
+        @memcpy(frame[api.header_size..], inner);
+        api.encodeHeader(.{
+            .version = api.version,
+            .kind = .reply,
+            .body_size = @intCast(inner.len),
+            .body_crc = api.crc32c(inner),
+            .session = 0,
+            .number = 0,
+        }, frame[0..api.header_size]);
+        frame[api.header_size - 1] = 1;
+        socket.sendAll(fd, frame) catch return false;
+        return true;
     }
 
     fn sendRead(self: *RebuiltEngine, fd: sys.Fd, r: api.ReadReply) bool {
@@ -1591,9 +1745,11 @@ test "a read, a reply and a whole state are never answered from a rebuilt engine
 /// - a read answers only of that history, and `history()` names it;
 /// - a latched client fails every call and read at once and reaches the engine no more;
 /// - in an engine still of that history, every call and read succeeds, through drops and
-///   evictions; an accepted call was carried out once, a failed one at most once.
+///   evictions, but a call sent again after a drop into a session evicted since, whose outcome
+///   is unknown and whose number goes to no other call; an accepted call was carried out once,
+///   a failed one at most once.
 /// How often each way a step can end was seen, so a run shows it reached them.
-const Seen = struct { outcome_unknown: u32 = 0, history_changed: u32 = 0, evicted: u32 = 0, latched: u32 = 0, reopened: u32 = 0 };
+const Seen = struct { outcome_unknown: u32 = 0, history_changed: u32 = 0, resent_evicted: u32 = 0, latched: u32 = 0, reopened: u32 = 0 };
 
 fn randomPinning(seed: u64, steps: usize, seen: *Seen) !void {
     var fake: RebuiltEngine = .{};
@@ -1625,12 +1781,12 @@ fn randomPinning(seed: u64, steps: usize, seen: *Seen) !void {
         if (rnd.uintLessThan(u8, 3) == 0) fault = faults[rnd.uintLessThan(usize, faults.len)];
         if (RebuiltEngine.rebuilds(fault) and !fake.canRebuild()) fault = .none;
         var called = false;
-        var result: Error!Ended = .done;
+        var result: Error!void = {};
         switch (op) {
             .call => {
                 fake.arm(fault);
                 called = true;
-                result = endedOf(c.call(&start_one));
+                result = acceptedOf(c.call(&start_one));
             },
             .status => {
                 fake.arm(fault);
@@ -1665,12 +1821,8 @@ fn randomPinning(seed: u64, steps: usize, seen: *Seen) !void {
         }
         const carried = after.carried_out[opened] - before.carried_out[opened];
         const same_history = fake.currentHistory() == opened;
-        if (result) |ended| switch (ended) {
-            .done => try testing.expectEqual(@as(u32, if (called) 1 else 0), carried),
-            .evicted => {
-                seen.evicted += 1;
-                try testing.expect(called and same_history and carried == 0);
-            },
+        if (result) |_| {
+            try testing.expectEqual(@as(u32, if (called) 1 else 0), carried);
         } else |err| switch (err) {
             // Only a rebuild ends a call or a read of a client that retries, and latches it.
             error.HistoryChanged => {
@@ -1679,29 +1831,32 @@ fn randomPinning(seed: u64, steps: usize, seen: *Seen) !void {
                 try testing.expectEqual(@as(u32, 0), carried);
             },
             error.OutcomeUnknown => {
-                seen.outcome_unknown += 1;
-                try testing.expect(called and !same_history and c.history_changed);
-                try testing.expect(carried <= 1);
+                try testing.expect(called and carried <= 1);
+                if (same_history) {
+                    // Sent again after a drop, the call found its session evicted: the first
+                    // send may have been carried out before the eviction.
+                    seen.resent_evicted += 1;
+                    try testing.expect(c.unresolved and !c.history_changed);
+                } else {
+                    seen.outcome_unknown += 1;
+                    try testing.expect(c.history_changed);
+                }
             },
             error.EngineUnreachable, error.VersionUnsupported, error.ProtocolViolation, error.OutOfMemory, error.SocketPathTooLong, error.Unauthenticated => return err,
         }
     }
 }
 
-/// How a call or a read of the random test ended without failing.
-const Ended = enum { done, evicted };
-
-fn endedOf(got: Error!api.Reply) Error!Ended {
-    return switch (try got) {
-        .accepted => .done,
+/// A call of the random test that the engine accepted. It never refuses one: a call sent again
+/// into a session evicted since ends with `OutcomeUnknown`, never with the eviction.
+fn acceptedOf(got: Error!api.Reply) Error!void {
+    switch (try got) {
+        .accepted => {},
         .refused => |code| {
-            // A call sent again after a drop, in a session evicted since: it may have been
-            // carried out before the eviction, and is not sent a third time.
-            if (std.meta.eql(code, api.ErrorCode.session_evicted)) return .evicted;
             std.debug.print("refused: {t}\n", .{code});
             return error.ProtocolViolation;
         },
-    };
+    }
 }
 
 test "a client never carries out a call or reads in a history it was not opened on, random drops, evictions and rebuilds" {
@@ -1717,4 +1872,194 @@ test "a client never carries out a call or reads in a history it was not opened 
             return error.TestUnexpectedResult;
         }
     }
+}
+
+test "a close ends a call that waits to connect again to an engine that is gone, at once" {
+    var fake: RebuiltEngine = .{};
+    try fake.start();
+    var stopped = false;
+    defer if (!stopped) fake.stop();
+    // Each try to connect again is followed by a long wait: a close must not sit it out.
+    const c = try Client.open(testing.allocator, fake.data(), .{ .retries = 50, .retry_delay_ms = 10_000, .io_timeout_ms = 5000 });
+    defer c.close();
+    try expectAccepted(c.call(&start_one));
+    fake.stop();
+    stopped = true;
+    const Waiting = struct {
+        fn run(cl: *Client, got: *?Error) void {
+            _ = statusHistory(cl) catch |err| {
+                got.* = err;
+                return;
+            };
+        }
+    };
+    var got: ?Error = null;
+    const t = try std.Thread.spawn(.{}, Waiting.run, .{ c, &got });
+    // The read found the engine gone and waits to try again.
+    sys.sleepMs(200);
+    const t0 = try sys.tryAwakeNs();
+    c.cancel();
+    t.join();
+    const ms = (try sys.tryAwakeNs() - t0) / std.time.ns_per_ms;
+    try testing.expectEqual(@as(?Error, error.EngineUnreachable), got);
+    if (ms >= 1000) {
+        std.debug.print("a cancel took {d} ms to end the call\n", .{ms});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "a send that fails on a frame it cannot read closes the connection, and the next call or read opens a new one" {
+    const Next = enum { call, read };
+    for ([_]Next{ .call, .read }) |next| {
+        var fake: RebuiltEngine = .{};
+        try fake.start();
+        defer fake.stop();
+        const c = try fake.open(3);
+        defer c.close();
+        try expectAccepted(c.call(&start_one));
+        // The header is refused, and the frame sent as its body is left unread.
+        fake.arm(.malformed_reply);
+        try testing.expectError(error.ProtocolViolation, c.call(&start_one));
+        const closed = c.conn.fd < 0;
+        const before = fake.countsNow();
+        switch (next) {
+            .call => try expectAccepted(c.call(&start_one)),
+            .read => try testing.expectEqual(RebuiltEngine.historyId(1), try statusHistory(c)),
+        }
+        try testing.expect(closed);
+        try testing.expectEqual(before.connections[1] + 1, fake.countsNow().connections[1]);
+        const carried: u32 = switch (next) {
+            .call => 2,
+            .read => 1,
+        };
+        try testing.expectEqual(carried, fake.countsNow().carried_out[1]);
+    }
+}
+
+test "a call whose new session is evicted too is refused, and its number and session are not used again" {
+    var fake: RebuiltEngine = .{};
+    try fake.start();
+    defer fake.stop();
+    const c = try fake.open(3);
+    defer c.close();
+    try expectAccepted(c.call(&start_one));
+    fake.armEach(&.{ .evict, .evict });
+    const reply = try c.call(&start_one);
+    try testing.expect(Client.refusedWith(&reply, .session_evicted));
+    // Sent once in each session, carried out in neither.
+    try testing.expectEqual(@as(u32, 1), c.last_sends);
+    try testing.expect(c.unresolved);
+    try testing.expectEqual(@as(u64, 1), c.next_number);
+    try testing.expectEqual(@as(u32, 1), fake.countsNow().carried_out[1]);
+    try expectAccepted(c.call(&start_one));
+    try testing.expectEqual(@as(u32, 3), fake.countsNow().registered[1]);
+    try testing.expectEqual(@as(u32, 2), fake.countsNow().carried_out[1]);
+}
+
+test "a call sent again after a drop in the session that replaced an evicted one has an unknown outcome" {
+    var fake: RebuiltEngine = .{};
+    try fake.start();
+    defer fake.stop();
+    const c = try fake.open(3);
+    defer c.close();
+    try expectAccepted(c.call(&start_one));
+    // Evicted, sent in a new session and carried out, dropped before its reply, and sent again
+    // into a session evicted since.
+    fake.armEach(&.{ .evict, .drop_after, .evict });
+    try testing.expectError(error.OutcomeUnknown, c.call(&start_one));
+    try testing.expectEqual(@as(u32, 2), c.last_sends);
+    try testing.expect(c.unresolved);
+    try testing.expectEqual(@as(u32, 2), fake.countsNow().carried_out[1]);
+    try expectAccepted(c.call(&start_one));
+    try testing.expectEqual(@as(u32, 3), fake.countsNow().carried_out[1]);
+}
+
+test "a call whose session was evicted and whose new session failed to open leaves the next call a session of its own" {
+    var fake: RebuiltEngine = .{};
+    try fake.start();
+    defer fake.stop();
+    const c = try fake.open(0);
+    defer c.close();
+    try expectAccepted(c.call(&start_one));
+    fake.arm(.evict);
+    fake.refuseRegisters(1);
+    try testing.expectError(error.EngineUnreachable, c.call(&start_one));
+    try testing.expect(c.unresolved);
+    try expectAccepted(c.call(&start_one));
+    try testing.expectEqual(@as(u32, 2), fake.countsNow().registered[1]);
+    try testing.expectEqual(@as(u32, 2), fake.countsNow().carried_out[1]);
+}
+
+test "a new session on an engine that drops every register stops after its retries, waiting between them" {
+    var fake: RebuiltEngine = .{};
+    try fake.start();
+    defer fake.stop();
+    const retries = 3;
+    const delay_ms = 20;
+    const c = try Client.open(testing.allocator, fake.data(), .{ .retries = retries, .retry_delay_ms = delay_ms, .io_timeout_ms = 5000 });
+    defer c.close();
+    try expectAccepted(c.call(&start_one));
+    fake.arm(.evict);
+    fake.refuseRegisters(1000);
+    const t0 = try sys.tryAwakeNs();
+    try testing.expectError(error.EngineUnreachable, c.call(&start_one));
+    const ms = (try sys.tryAwakeNs() - t0) / std.time.ns_per_ms;
+    try testing.expectEqual(@as(u32, retries + 1), fake.countsNow().registers_refused);
+    try testing.expect(c.unresolved);
+    // The connection left open is tried again at once; each new one after it is waited for.
+    if (ms < (retries - 1) * delay_ms) {
+        std.debug.print("{d} registers sent again in {d} ms\n", .{ retries, ms });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "a close ends a new session that waits to register again, at once" {
+    var fake: RebuiltEngine = .{};
+    try fake.start();
+    defer fake.stop();
+    const c = try Client.open(testing.allocator, fake.data(), .{ .retries = 50, .retry_delay_ms = 10_000, .io_timeout_ms = 5000 });
+    defer c.close();
+    try expectAccepted(c.call(&start_one));
+    fake.arm(.evict);
+    fake.refuseRegisters(1000);
+    const Calling = struct {
+        fn run(cl: *Client, got: *?Error) void {
+            _ = cl.call(&start_one) catch |err| {
+                got.* = err;
+                return;
+            };
+        }
+    };
+    var got: ?Error = null;
+    const t = try std.Thread.spawn(.{}, Calling.run, .{ c, &got });
+    // The register on the open connection and the one on a new connection are dropped; the
+    // next waits.
+    var waited: u32 = 0;
+    while (fake.countsNow().registers_refused < 2 and waited < 5000) : (waited += 1) sys.sleepMs(1);
+    sys.sleepMs(50);
+    const t0 = try sys.tryAwakeNs();
+    c.cancel();
+    t.join();
+    const ms = (try sys.tryAwakeNs() - t0) / std.time.ns_per_ms;
+    try testing.expectEqual(@as(?Error, error.EngineUnreachable), got);
+    try testing.expectEqual(@as(u32, 2), fake.countsNow().registers_refused);
+    if (ms >= 1000) {
+        std.debug.print("a cancel took {d} ms to end the new session\n", .{ms});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "a cancelled client never connects again" {
+    var fake: RebuiltEngine = .{};
+    try fake.start();
+    defer fake.stop();
+    const c = try fake.open(3);
+    defer c.close();
+    try expectAccepted(c.call(&start_one));
+    c.cancel();
+    const before = fake.countsNow().accepted;
+    try testing.expectError(error.EngineUnreachable, statusHistory(c));
+    // Long enough for the engine to accept a connection the client made.
+    sys.sleepMs(100);
+    try testing.expectEqual(before, fake.countsNow().accepted);
 }

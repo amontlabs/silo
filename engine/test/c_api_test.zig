@@ -6,8 +6,12 @@
 //! - two clients follow a live engine in lockstep, through a resync;
 //! - a call sent again after the engine stopped mid-call is carried out once;
 //! - a receipt exports the same way from the C interface as the engine renders it;
-//! - `silo_secrets_add` wipes the caller's copy of the value, and leaves no copy of it on the
-//!   caller's stack;
+//! - `silo_secrets_add` wipes the caller's copy of the value, and leaves no 8 bytes of it in a
+//!   row on the caller's stack;
+//! - a call sent again after a drop never ends in a refusal it may not deserve, and a number that
+//!   left is never used for another call;
+//! - a follow given a time below -1 is an invalid argument, and a close ends a call that waits for
+//!   an engine that is gone at once;
 //! - a handle is pinned to the history it opened on: after a rebuild its calls and reads fail
 //!   with `SILO_HISTORY_CHANGED`, or `SILO_OUTCOME_UNKNOWN` for a call written before it, while a
 //!   follow resyncs into the new history;
@@ -19,6 +23,7 @@ const io = @import("io");
 const loop = @import("loop");
 const drivers = @import("drivers");
 const silo = @import("silo_client");
+const client_mod = @import("client");
 const h = @import("silo_client_h");
 const support = @import("support");
 
@@ -826,14 +831,19 @@ const scanned_stack = 384 * 1024;
 const SecretScan = struct {
     data: []const u8,
     name: []const u8,
-    /// Leaves a copy of the value on the stack after the call, as a call that forgot to wipe one
+    /// Leaves part of the value on the stack after the call, as a call that forgot to wipe it
     /// would: the search must find it.
-    plant: bool,
-    copies: usize = 0,
+    plant: Plant,
+    /// Where the stack holds 8 bytes of the value in a row: a whole copy, or a piece of one.
+    pieces: usize = 0,
     failed: ?anyerror = null,
 };
 
 const scanned_value = "tok_SCAN_7781_value";
+
+/// What a scan leaves of the value on the stack: nothing, a whole copy, or only 8 bytes of it
+/// in a row, as a register spilled with part of the value would.
+const Plant = enum { none, whole, piece };
 
 /// Leaves a copy of `value` in a frame that returns without wiping it.
 noinline fn leaveCopy(value: []const u8) void {
@@ -849,8 +859,13 @@ fn addThenScanThread(s: *SecretScan) void {
     };
 }
 
-/// Adds a secret, then counts the copies of its value on the stack below this frame, before
-/// any other call writes over them. A copy the call's own later frames wrote over is not seen.
+/// The fewest bytes of the value in a row the search counts as a piece of it.
+const piece_len = 8;
+
+/// Adds a secret, then counts the places on the stack below this frame that hold 8 bytes of its
+/// value in a row, before any other call writes over them: a register spilled with part of the
+/// value counts as much as a whole copy. A copy the call's own later frames wrote over is not
+/// seen.
 fn addThenScan(s: *SecretScan, top: usize) !void {
     var a: silo.SiloClient = 0;
     try expectOk(silo.silo_client_open(str(s.data), &a));
@@ -859,21 +874,28 @@ fn addThenScan(s: *SecretScan, top: usize) !void {
     const hosts = [_]silo.SiloStr{str("api.github.com")};
     var acc: silo.SiloAccepted = undefined;
     const st = lib("silo_secrets_add")(a, str(s.name), &hosts, hosts.len, &value, value.len, &acc);
-    if (s.plant) leaveCopy(scanned_value);
+    switch (s.plant) {
+        .none => {},
+        .whole => leaveCopy(scanned_value),
+        .piece => leaveCopy(scanned_value[5..][0..piece_len]),
+    }
     var here: u8 = 0;
     const low = top - scanned_stack;
     const stack: [*]const volatile u8 = @ptrFromInt(low);
     var i: usize = 0;
-    while (i + scanned_value.len <= @intFromPtr(&here) - low) : (i += 1) {
-        var j: usize = 0;
-        while (j < scanned_value.len and stack[i + j] == scanned_value[j]) j += 1;
-        if (j == scanned_value.len) s.copies += 1;
+    while (i + piece_len <= @intFromPtr(&here) - low) : (i += 1) {
+        const found = for (0..scanned_value.len - piece_len + 1) |at| {
+            var j: usize = 0;
+            while (j < piece_len and stack[i + j] == scanned_value[at + j]) j += 1;
+            if (j == piece_len) break true;
+        } else false;
+        if (found) s.pieces += 1;
     }
     try expectOk(st);
     try expectOk(silo.silo_buf_free(&acc.details_json));
 }
 
-test "silo_secrets_add leaves no copy of the value on the caller's stack" {
+test "silo_secrets_add leaves no 8 bytes of the value in a row on the caller's stack" {
     try begin();
     defer endChecked();
     var tmp = try support.TmpDir.make("c-secret-stack");
@@ -884,13 +906,24 @@ test "silo_secrets_add leaves no copy of the value on the caller's stack" {
     const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
-    for ([_]SecretScan{ .{ .data = tmp.path(), .name = "scanned", .plant = false }, .{ .data = tmp.path(), .name = "planted", .plant = true } }) |case| {
+    const cases = [_]SecretScan{
+        .{ .data = tmp.path(), .name = "scanned", .plant = .none },
+        .{ .data = tmp.path(), .name = "planted", .plant = .whole },
+        .{ .data = tmp.path(), .name = "piece", .plant = .piece },
+    };
+    for (cases) |case| {
         var s = case;
         const thread = try std.Thread.spawn(.{ .stack_size = app_thread_stack }, addThenScanThread, .{&s});
         thread.join();
         if (s.failed) |err| return err;
-        if (s.copies != @intFromBool(s.plant)) {
-            std.debug.print("{d} copies of the value on the stack, with one planted: {}\n", .{ s.copies, s.plant });
+        // A whole copy planted holds a piece of the value at each of its first bytes, and a
+        // piece planted alone is found as well.
+        const planted = switch (s.plant) {
+            .none => false,
+            .whole, .piece => true,
+        };
+        if ((s.pieces != 0) != planted) {
+            std.debug.print("{d} places on the stack hold {d} bytes of the value in a row, with {t} planted\n", .{ s.pieces, piece_len, s.plant });
             return error.TestUnexpectedResult;
         }
     }
@@ -1134,6 +1167,224 @@ test "the C interface is the app's: its calls and its follows say so" {
     // One hello for the calls, one for the follower.
     try testing.expect(roles.len >= 2);
     for (roles) |role| try testing.expectEqual(api.ClientRole.app, role);
+}
+
+test "AUDIT-C: a follow that waits less than -1 ms is an invalid argument, and the process lives" {
+    try begin();
+    defer endChecked();
+    var tmp = try support.TmpDir.make("c-timeout");
+    defer tmp.remove();
+    const fake = try support.FakeEngine.start(gpa, tmp.path(), @fromBackingInt(0xfa4e), &.{&.{}});
+    defer fake.stop();
+    var a: silo.SiloClient = 0;
+    try expectOk(silo.silo_client_open(str(tmp.path()), &a));
+    defer _ = silo.silo_client_close(a);
+    var f: silo.SiloFollow = undefined;
+    // The first follow makes the follower; the waits come after it.
+    try expectOk(silo.silo_engine_follow(a, 0, &f));
+    try expectOk(silo.silo_buf_free(&f.events_json));
+    for ([_]i32{ -2, -1000, std.math.minInt(i32) }) |timeout_ms| {
+        try expectCode(@backingInt(silo.Code.invalid_argument), silo.silo_engine_follow(a, timeout_ms, &f));
+        try testing.expectEqual(silo.follow_none, f.kind);
+        try testing.expect(f.events_json.ptr == null);
+    }
+    // The handle still follows.
+    try expectOk(silo.silo_engine_follow(a, 0, &f));
+    try expectOk(silo.silo_buf_free(&f.events_json));
+}
+
+test "AUDIT-M: a call sent again after a drop and answered session_evicted or number_too_low has an unknown outcome" {
+    for ([_]api.ErrorCode{ .session_evicted, .number_too_low }) |code| {
+        try begin();
+        defer endChecked();
+        var tmp = try support.TmpDir.make("c-retry-refused");
+        defer tmp.remove();
+        const fake = try support.FakeEngine.start(gpa, tmp.path(), @fromBackingInt(0xfa4e), &.{});
+        defer fake.stop();
+        // The first send is carried out, and the connection drops before its reply. When it is
+        // sent again the engine no longer knows the session, or took a later number since: it
+        // cannot give the first reply.
+        fake.answerRequests(&.{ .close, .{ .reply = .{ .refused = code } } });
+        var a: silo.SiloClient = 0;
+        try expectOk(silo.silo_client_open(str(tmp.path()), &a));
+        defer _ = silo.silo_client_close(a);
+        var acc: silo.SiloAccepted = undefined;
+        try expectCode(@backingInt(api.ErrorCode.outcome_unknown), silo.silo_computers_setup(a, str("main"), h.SILO_NETWORK_LIMITED, &acc));
+        // The number is never used for another call: the next goes in a session of its own.
+        try expectCode(@backingInt(api.ErrorCode.not_supported_in_mvp), silo.silo_computers_setup(a, str("other"), h.SILO_NETWORK_LIMITED, &acc));
+        var seen_buf: [16][2]u64 = undefined;
+        const seen = fake.requestsSeen(&seen_buf);
+        try testing.expectEqual(@as(usize, 3), seen.len);
+        try testing.expectEqualSlices(u64, &.{ 1, 1 }, &seen[1]);
+        try testing.expectEqualSlices(u64, &.{ 2, 1 }, &seen[2]);
+    }
+}
+
+test "AUDIT-N: a call whose reply does not read leaves its number to no other call" {
+    try begin();
+    defer endChecked();
+    var tmp = try support.TmpDir.make("c-garbled");
+    defer tmp.remove();
+    const fake = try support.FakeEngine.start(gpa, tmp.path(), @fromBackingInt(0xfa4e), &.{});
+    defer fake.stop();
+    // The engine took the call, and its reply does not read: the call may have been carried out.
+    fake.answerRequests(&.{.garbage});
+    var a: silo.SiloClient = 0;
+    try expectOk(silo.silo_client_open(str(tmp.path()), &a));
+    defer _ = silo.silo_client_close(a);
+    var acc: silo.SiloAccepted = undefined;
+    try expectCode(@backingInt(silo.Code.protocol_violation), silo.silo_computers_setup(a, str("main"), h.SILO_NETWORK_LIMITED, &acc));
+    try expectCode(@backingInt(api.ErrorCode.not_supported_in_mvp), silo.silo_network_allow_host(a, 1, str("pypi.org"), &acc));
+    var seen_buf: [16][2]u64 = undefined;
+    const seen = fake.requestsSeen(&seen_buf);
+    try testing.expectEqual(@as(usize, 2), seen.len);
+    try testing.expectEqualSlices(u64, &.{ 1, 1 }, &seen[0]);
+    // Not number 1 of session 1 again, which the engine would refuse as content_differs.
+    try testing.expectEqualSlices(u64, &.{ 2, 1 }, &seen[1]);
+}
+
+test "AUDIT-N: a call that runs out of memory once it was sent leaves the next call its own number" {
+    var tmp = try support.TmpDir.make("eng-oom-after-send");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
+    var failing: std.testing.FailingAllocator = .init(gpa, .{});
+    const cl = try client_mod.Client.open(failing.allocator(), tmp.path(), .{});
+    defer cl.close();
+    // Every allocation from here fails: none may come between the call leaving and its reply.
+    failing.fail_index = failing.alloc_index;
+    const setup: api.MutationCall = .{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } };
+    _ = cl.call(&setup) catch |err| switch (err) {
+        error.OutOfMemory => {},
+        else => return err,
+    };
+    failing.fail_index = std.math.maxInt(usize);
+    try support.waitIdle(tmp.path());
+    // The engine carried the setup out: an unrelated call is carried out too, never refused
+    // as a repeat of it.
+    const allow: api.MutationCall = .{ .network = .{ .allow_host = .{ .computer = @fromBackingInt(1), .host = try api.Host.init("pypi.org") } } };
+    const reply = try cl.call(&allow);
+    switch (reply) {
+        .accepted => {},
+        .refused => |code| {
+            std.debug.print("the next call was refused: {t}\n", .{code});
+            return error.TestUnexpectedResult;
+        },
+    }
+    stopped = true;
+    try r.stop(gpa);
+}
+
+test "a call after an unknown outcome opens its session on a new connection when the engine closed the one it had" {
+    try begin();
+    defer endChecked();
+    var tmp = try support.TmpDir.make("c-unknown-idle");
+    defer tmp.remove();
+    const fake = try support.FakeEngine.start(gpa, tmp.path(), @fromBackingInt(0xfa4e), &.{});
+    defer fake.stop();
+    // The first send is carried out and the connection drops before its reply. Sent again, the
+    // call finds its session evicted: its outcome is unknown, and its connection stays open.
+    fake.answerRequests(&.{ .close, .{ .reply = .{ .refused = .session_evicted } } });
+    var a: silo.SiloClient = 0;
+    try expectOk(silo.silo_client_open(str(tmp.path()), &a));
+    defer _ = silo.silo_client_close(a);
+    var acc: silo.SiloAccepted = undefined;
+    try expectCode(@backingInt(api.ErrorCode.outcome_unknown), silo.silo_computers_setup(a, str("main"), h.SILO_NETWORK_LIMITED, &acc));
+    // The engine closes that connection, idle since.
+    fake.closeConnections();
+    // Every call after it is answered: the first opens a session of its own on a new connection.
+    for (0..3) |_| try expectCode(@backingInt(api.ErrorCode.not_supported_in_mvp), silo.silo_computers_setup(a, str("other"), h.SILO_NETWORK_LIMITED, &acc));
+    var seen_buf: [16][2]u64 = undefined;
+    const seen = fake.requestsSeen(&seen_buf);
+    try testing.expectEqual(@as(usize, 5), seen.len);
+    for ([_][2]u64{ .{ 1, 1 }, .{ 1, 1 }, .{ 2, 1 }, .{ 2, 2 }, .{ 2, 3 } }, seen) |want, got| try testing.expectEqualSlices(u64, &want, &got);
+}
+
+fn closedIdle(e: *const loop.Engine) bool {
+    return @atomicLoad(u64, &e.stats.closed_idle, .acquire) >= 1;
+}
+
+test "a call whose session was evicted and whose connection was closed while idle is carried out in a new session" {
+    try begin();
+    defer endChecked();
+    var tmp = try support.TmpDir.make("c-evicted-idle");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .idle_timeout_ms = 300 });
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
+    var a: silo.SiloClient = 0;
+    try expectOk(silo.silo_client_open(str(tmp.path()), &a));
+    defer _ = silo.silo_client_close(a);
+    // As many clients as the engine keeps sessions, each opening one: the handle's session, used
+    // longest ago, is evicted.
+    for (0..engine.core.limits.sessions) |_| {
+        const other = try client_mod.Client.open(gpa, tmp.path(), .{});
+        other.close();
+    }
+    // The engine closes the handle's connection, idle too long.
+    try support.waitFor(10_000, r.engine, closedIdle);
+    // The call fails to leave on that connection, leaves on a new one, finds its session
+    // evicted, and is carried out in a session of its own.
+    var acc: silo.SiloAccepted = undefined;
+    try expectOk(silo.silo_computers_setup(a, str("main"), h.SILO_NETWORK_LIMITED, &acc));
+    try testing.expectEqual(@as(u64, 1), acc.computer);
+    try support.waitIdle(tmp.path());
+    try testing.expectEqual(@as(u16, 1), r.engine.state().computers.len);
+    stopped = true;
+    try r.stop(gpa);
+}
+
+/// A read on a handle whose engine is gone, which the client tries again and again.
+const RetryingRead = struct {
+    handle: silo.SiloClient,
+    status: silo.SiloStatus = undefined,
+
+    fn run(self: *RetryingRead) void {
+        var out: silo.SiloBuf = .{ .ptr = null, .len = 0 };
+        self.status = silo.silo_engine_status(self.handle, &out);
+        _ = silo.silo_buf_free(&out);
+    }
+};
+
+test "AUDIT-D: a close and a stop of the library end a call that waits for an engine that is gone, at once" {
+    try begin();
+    var tmp = try support.TmpDir.make("c-gone");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
+    var a: silo.SiloClient = 0;
+    try expectOk(silo.silo_client_open(str(tmp.path()), &a));
+    var b: silo.SiloClient = 0;
+    try expectOk(silo.silo_client_open(str(tmp.path()), &b));
+    try r.stop(gpa);
+
+    // The engine is gone: each read connects again, and again, for retries × retry_delay_ms.
+    var on_a: RetryingRead = .{ .handle = a };
+    const ta = try std.Thread.spawn(.{}, RetryingRead.run, .{&on_a});
+    sys.sleepMs(250);
+    var t0 = try sys.tryAwakeNs();
+    try expectOk(silo.silo_client_close(a));
+    ta.join();
+    const close_ms = (try sys.tryAwakeNs() - t0) / std.time.ns_per_ms;
+    try testing.expect(on_a.status.code != 0);
+    _ = silo.silo_buf_free(&on_a.status.message);
+
+    var on_b: RetryingRead = .{ .handle = b };
+    const tb = try std.Thread.spawn(.{}, RetryingRead.run, .{&on_b});
+    sys.sleepMs(250);
+    t0 = try sys.tryAwakeNs();
+    try expectCode(@backingInt(silo.Code.left_open), silo.silo_client_deinit());
+    const deinit_ms = (try sys.tryAwakeNs() - t0) / std.time.ns_per_ms;
+    tb.join();
+    silo.useAllocator(null);
+    try testing.expect(on_b.status.code != 0);
+    if (close_ms >= 1000 or deinit_ms >= 1000) {
+        std.debug.print("a close took {d} ms to end its call, a stop {d} ms\n", .{ close_ms, deinit_ms });
+        return error.TestUnexpectedResult;
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
