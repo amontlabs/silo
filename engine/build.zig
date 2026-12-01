@@ -1,4 +1,6 @@
 const std = @import("std");
+/// The package: its version is the one `silo --version` and `silo --llms` give.
+const package = @import("build.zig.zon");
 
 /// A module of the engine: the name it is imported by, its root, the modules it imports, and
 /// whether `zig build test` runs its tests (`every-check-runs`). The source check reads this
@@ -14,6 +16,8 @@ const Mod = struct {
     tested: bool = true,
     /// Whether it imports the C header as C reads it, as `silo_client_h`.
     header: bool = false,
+    /// Whether it imports the path of the `silo` program this build makes, as `silo_bin`.
+    silo_bin: bool = false,
     /// A step of its own that runs its tests, and what the step says.
     step: ?[]const u8 = null,
     about: []const u8 = "",
@@ -30,6 +34,8 @@ const modules = [_]Mod{
     .{ .name = "client", .root = "src/client/client.zig", .imports = &.{ "engine", "io" } },
     .{ .name = "silo_client", .root = "src/client/c.zig", .imports = &.{ "engine", "io", "client" } },
     .{ .name = "main_engine", .root = "src/main_engine.zig", .imports = &.{ "io", "loop", "drivers" } },
+    // `silo`, the command, on the client.
+    .{ .name = "command", .root = "src/command/command.zig", .imports = &.{ "engine", "io", "client" } },
     // The checks.
     .{ .name = "source_check", .root = "check/source_check.zig", .imports = &.{}, .libc = false },
     .{ .name = "sim", .root = "sim/sim.zig", .imports = &.{"engine"}, .libc = false },
@@ -42,11 +48,12 @@ const modules = [_]Mod{
     .{ .name = "test_engine", .root = "test/engine_test.zig", .imports = &suite_imports, .header = true, .step = "test-engine", .about = "The engine's loop: durability, replay, restart and the record" },
     .{ .name = "test_oom", .root = "test/oom_test.zig", .imports = &suite_imports, .step = "test-oom", .about = "Every allocation of every entry point that allocates, failed" },
     .{ .name = "test_fuzz", .root = "test/fuzz_test.zig", .imports = &suite_imports, .step = "test-fuzz", .about = "Every parser on its corpus, its limits and its round trips; with --fuzz, fuzzed" },
+    .{ .name = "test_command", .root = "test/command_test.zig", .imports = &suite_imports, .silo_bin = true, .step = "test-command", .about = "The silo command against a live engine: every group, its JSON lines, its exit codes and its secrets" },
     .{ .name = "e2e_engine", .root = "test/e2e_engine.zig", .imports = &.{ "engine", "io", "drivers", "recorder", "loop", "client", "support" }, .step = "test-e2e-engine", .about = "The test-only E2E engine harness: its command line, its commands and its lifecycle" },
 };
 
 /// What the suites of `test/` import: every module of the engine.
-const suite_imports = [_][]const u8{ "engine", "io", "drivers", "recorder", "receipts", "loop", "client", "silo_client", "support" };
+const suite_imports = [_][]const u8{ "engine", "io", "drivers", "recorder", "receipts", "loop", "client", "silo_client", "command", "support" };
 
 const LimitsProfile = enum { prod, tiny };
 
@@ -84,6 +91,14 @@ pub fn build(b: *std.Build) void {
     }).createModule();
 
     const made = makeModules(b, target, optimize, limits_profile, paths, header_mod);
+
+    // `silo`, the command, and its path for the suite that runs it as a program.
+    const silo_exe = b.addExecutable(.{ .name = "silo", .root_module = moduleOf(made, "command") });
+    const silo_bin = b.addOptions();
+    silo_bin.addOptionPath("path", silo_exe.getEmittedBin());
+    for (modules, made) |m, mod| {
+        if (m.silo_bin) mod.addOptions("silo_bin", silo_bin);
+    }
 
     // Tests: every module the table says runs its tests, each also a step of its own when it
     // has one.
@@ -148,6 +163,9 @@ pub fn build(b: *std.Build) void {
     const engine_exe = b.addExecutable(.{ .name = "silo-engine", .root_module = moduleOf(made, "main_engine") });
     b.installArtifact(engine_exe);
 
+    // `silo`, the command.
+    b.installArtifact(silo_exe);
+
     // `libsilo_client`, the client's C interface, and its header.
     const lib = b.addLibrary(.{ .linkage = .static, .name = "silo_client", .root_module = moduleOf(made, "silo_client") });
     lib.installHeader(b.path("include/silo_client.h"), "silo_client.h");
@@ -192,6 +210,11 @@ fn makeModules(
         }
         if (m.header) mod.addImport("silo_client_h", header);
         if (std.mem.eql(u8, m.name, "source_check")) mod.addOptions("paths", paths);
+        if (std.mem.eql(u8, m.name, "command")) {
+            const info = b.addOptions();
+            info.addOption([]const u8, "version", package.version);
+            mod.addOptions("build_info", info);
+        }
         made[i] = mod;
     }
     return made;

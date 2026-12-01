@@ -1,5 +1,5 @@
 //! The client of the engine (`engine-client`), in Zig: the app links it through its C interface
-//! and the `silo` command uses it as it is. It speaks protocol v1 on the engine's socket.
+//! and the `silo` command uses it as it is. It speaks protocol 2 on the engine's socket.
 //!
 //! A mutating call carries its session and the next number. When the connection drops before the
 //! reply, the client connects again and sends the same call with the same number: the engine,
@@ -24,7 +24,7 @@ const socket = io.socket;
 
 pub const Projection = core.projection.Projection;
 
-/// Reads a message's body, as `kind` expects. A body that does not read is one protocol v1
+/// Reads a message's body, as `kind` expects. A body that does not read is one protocol 2
 /// does not allow.
 fn decode(comptime kind: api.Kind, msg: *const socket.Message, out: *api.Body(kind)) error{ProtocolViolation}!void {
     socket.decodeBody(kind, msg, out) catch |err| switch (err) {
@@ -37,7 +37,7 @@ pub const Error = error{
     EngineUnreachable,
     /// The engine speaks no version this client speaks.
     VersionUnsupported,
-    /// The engine sent something protocol v1 does not allow.
+    /// The engine sent something protocol 2 does not allow.
     ProtocolViolation,
     /// The call was sent and may or may not have been carried out: the connection dropped every
     /// time before its reply came, or the engine, when the call was sent again after a drop, had
@@ -180,17 +180,168 @@ fn dataSocketPath(buf: *sys.PathBuf, data: []const u8) Error![]const u8 {
     return p;
 }
 
-pub const Client = struct {
+/// The reading half of a client: a connection to the engine, pinned to the history it opened on,
+/// that reads and never opens a session. A read takes none of the sessions the engine holds, so
+/// it evicts no caller's session and leaves no event in the engine's record. The `silo` command
+/// reads through one; a `Client` holds one for its own reads and the connection of its calls.
+pub const ReadClient = struct {
     gpa: std.mem.Allocator,
     opts: Options,
     path_buf: sys.PathBuf,
     path_len: usize,
     conn: Conn,
-    session: api.SessionId,
-    /// The history the client opened on, and its sessions belong to. Set by `open`, never changed.
-    session_history: api.HistoryId,
-    /// The engine was found in another history: every call and read fails with `HistoryChanged`.
+    /// The history the client opened on: the only one it ever reads in, and the one a `Client`'s
+    /// sessions belong to. Set by `connect`, never changed.
+    pinned: api.HistoryId,
+    /// The engine was found in another history: every read, and every call of the `Client` that
+    /// holds this, fails with `HistoryChanged`.
     history_changed: bool = false,
+
+    /// Connects to the engine whose data is at `data`, and opens no session.
+    pub fn open(gpa: std.mem.Allocator, data: []const u8, opts: Options) Error!*ReadClient {
+        const self = try gpa.create(ReadClient);
+        errdefer gpa.destroy(self);
+        try self.init(gpa, data, opts);
+        errdefer self.deinit();
+        try self.connect();
+        return self;
+    }
+
+    pub fn close(self: *ReadClient) void {
+        const gpa = self.gpa;
+        self.deinit();
+        gpa.destroy(self);
+    }
+
+    /// Sets the client up and holds its connection's buffer, without connecting.
+    fn init(self: *ReadClient, gpa: std.mem.Allocator, data: []const u8, opts: Options) Error!void {
+        self.gpa = gpa;
+        self.opts = opts;
+        self.history_changed = false;
+        self.pinned = @fromBackingInt(0);
+        self.path_len = (try dataSocketPath(&self.path_buf, data)).len;
+        self.conn = .{ .buf = try gpa.create(socket.FrameBuf) };
+    }
+
+    /// Connects, and pins the client to the history the engine welcomes it with.
+    fn connect(self: *ReadClient) Error!void {
+        try self.conn.open(self.path(), self.opts);
+        self.pinned = self.conn.history;
+    }
+
+    fn deinit(self: *ReadClient) void {
+        self.conn.close();
+        std.crypto.secureZero(u8, self.conn.buf);
+        self.gpa.destroy(self.conn.buf);
+    }
+
+    /// Wakes a read waiting on the engine in another thread, and keeps the client from
+    /// connecting again: for closing it while a read runs.
+    pub fn cancel(self: *ReadClient) void {
+        self.conn.cancel();
+    }
+
+    pub fn path(self: *const ReadClient) []const u8 {
+        return self.path_buf[0..self.path_len];
+    }
+
+    /// The history the client opened on: the only one it ever works in.
+    pub fn history(self: *const ReadClient) api.HistoryId {
+        return self.pinned;
+    }
+
+    /// Finds the engine in another history than the client's: the connection goes, and every
+    /// later read, and call of a `Client`, fails at once.
+    fn historyChanged(self: *ReadClient) Error {
+        self.conn.close();
+        self.history_changed = true;
+        return error.HistoryChanged;
+    }
+
+    /// Opens the connection again after it dropped. An engine rebuilt since, with a history of
+    /// its own, may name other rows by the same ids: the client works in it no more, and says so
+    /// with `HistoryChanged`.
+    fn reconnect(self: *ReadClient) Error!void {
+        var attempt: u32 = 0;
+        while (true) : (attempt += 1) {
+            if (self.conn.open(self.path(), self.opts)) |_| break else |err| switch (err) {
+                // A client cancelled by a close never connects again: it stops trying at once.
+                error.EngineUnreachable => if (attempt >= self.opts.retries or self.conn.isCancelled()) return error.EngineUnreachable,
+                error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.OutOfMemory, error.SocketPathTooLong, error.Unauthenticated, error.HistoryChanged => return err,
+            }
+            // A close on another thread ends the wait, and the client connects no more.
+            self.conn.pause(self.opts.retry_delay_ms);
+            if (self.conn.isCancelled()) return error.EngineUnreachable;
+        }
+        if (self.conn.history != self.pinned) return self.historyChanged();
+    }
+
+    /// Carries out a read. A read is sent again after a drop, but for an export the engine
+    /// writes to a file: whether it was written is then unknown, and the caller decides.
+    pub fn read(self: *ReadClient, c: *const api.ReadCall) Error!Answer {
+        if (self.history_changed) return error.HistoryChanged;
+        const writes_files = switch (c.*) {
+            .receipts => |r| switch (r) {
+                .@"export" => |e| e.dest_path != null,
+                .list, .get => false,
+            },
+            .engine, .computers, .network, .secrets, .checkpoints, .links, .ports, .record => false,
+        };
+        var sent = false;
+        var attempt: u32 = 0;
+        while (attempt <= self.opts.retries) : (attempt += 1) {
+            if (writes_files and sent) return error.OutcomeUnknown;
+            // A read in a rebuilt engine would answer about rows of another history than the
+            // one the caller's state is of: `reconnect` fails with `HistoryChanged` instead.
+            if (self.conn.fd < 0) try self.reconnect();
+            if (readOn(self.gpa, &self.conn, self.pinned, c, &sent)) |r| return r else |err| switch (err) {
+                error.EngineUnreachable => {
+                    self.conn.close();
+                    continue;
+                },
+                // A read given up part way leaves the rest of its answer on the connection,
+                // where the next read or call would take it for its own: the connection goes.
+                error.OutOfMemory, error.ProtocolViolation => {
+                    self.conn.close();
+                    return err;
+                },
+                error.VersionUnsupported, error.OutcomeUnknown, error.SocketPathTooLong, error.Unauthenticated, error.HistoryChanged => return err,
+            }
+        }
+        return error.EngineUnreachable;
+    }
+
+    /// A read answered with one reply, which the caller destroys.
+    pub fn readReply(self: *ReadClient, c: *const api.ReadCall) Error!*api.ReadReply {
+        return switch (try self.read(c)) {
+            .reply => |r| r,
+            .bytes => |b| {
+                self.gpa.free(b);
+                return error.ProtocolViolation;
+            },
+        };
+    }
+
+    /// The whole state the clients see, as of the engine's last flushed input.
+    pub fn snapshot(self: *ReadClient) Error!Result(*Projection) {
+        return snapshotOn(self.gpa, try self.read(&.{ .engine = .snapshot }));
+    }
+};
+
+// A read client carries out no call: it has no session, and offers nothing that would open one
+// or send a call in it. `@hasDecl` sees public declarations; the tests that count the sessions a
+// read client registers, none, see the rest.
+comptime {
+    if (@hasField(ReadClient, "session")) @compileError("a read client carries out no call");
+    for ([_][]const u8{ "call", "send", "encodeRequest", "register", "newSession" }) |name| {
+        if (@hasDecl(ReadClient, name)) @compileError("a read client carries out no call");
+    }
+}
+
+pub const Client = struct {
+    /// The reading half: the connection, the history the client opened on, and its latch.
+    reads: ReadClient,
+    session: api.SessionId,
     next_number: u64,
     /// Whether the last call's outcome is unknown: its number is not used again.
     unresolved: bool = false,
@@ -210,11 +361,8 @@ pub const Client = struct {
     pub fn open(gpa: std.mem.Allocator, data: []const u8, opts: Options) Error!*Client {
         const self = try gpa.create(Client);
         errdefer gpa.destroy(self);
-        self.gpa = gpa;
-        self.opts = opts;
-        self.path_len = (try dataSocketPath(&self.path_buf, data)).len;
-        self.conn = .{ .buf = try gpa.create(socket.FrameBuf) };
-        errdefer gpa.destroy(self.conn.buf);
+        try self.reads.init(gpa, data, opts);
+        errdefer self.reads.deinit();
         self.scratch = try gpa.create([api.body_size_max]u8);
         errdefer gpa.destroy(self.scratch);
         self.check = try gpa.create(Check);
@@ -225,53 +373,50 @@ pub const Client = struct {
         self.unresolved = false;
         self.last_sends = 0;
         self.number_taken = true;
-        self.history_changed = false;
-        try self.conn.open(self.path(), opts);
-        errdefer self.conn.close();
-        self.session_history = self.conn.history;
+        try self.reads.connect();
         try self.register();
         return self;
     }
 
     pub fn close(self: *Client) void {
-        self.conn.close();
+        const gpa = self.reads.gpa;
         std.crypto.secureZero(u8, self.scratch);
-        std.crypto.secureZero(u8, self.conn.buf);
         std.crypto.secureZero(u8, std.mem.asBytes(self.check));
         std.crypto.secureZero(u8, std.mem.asBytes(self.reply));
-        self.gpa.destroy(self.reply);
-        self.gpa.destroy(self.check);
-        self.gpa.destroy(self.scratch);
-        self.gpa.destroy(self.conn.buf);
-        self.gpa.destroy(self);
+        gpa.destroy(self.reply);
+        gpa.destroy(self.check);
+        gpa.destroy(self.scratch);
+        self.reads.deinit();
+        gpa.destroy(self);
     }
 
     /// Wakes a call waiting on the engine in another thread, and keeps the client from
     /// connecting again: for closing it while a call runs.
     pub fn cancel(self: *Client) void {
-        self.conn.cancel();
+        self.reads.cancel();
     }
 
     pub fn path(self: *const Client) []const u8 {
-        return self.path_buf[0..self.path_len];
+        return self.reads.path();
     }
 
     /// The history the client opened on: the only one it ever works in.
     pub fn history(self: *const Client) api.HistoryId {
-        return self.session_history;
+        return self.reads.history();
     }
 
     /// Opens a session on the connection, which is of the history the client opened on. A
     /// connection whose register fails is closed: an answer may still come on it, and it is not
     /// used again.
     fn register(self: *Client) Error!void {
-        errdefer self.conn.close();
-        if (self.conn.history != self.session_history) return self.historyChanged();
-        socket.sendRaw(self.conn.fd, self.conn.buf, .register, 0, 0, 0) catch |err| switch (err) {
+        const conn = &self.reads.conn;
+        errdefer conn.close();
+        if (conn.history != self.reads.pinned) return self.reads.historyChanged();
+        socket.sendRaw(conn.fd, conn.buf, .register, 0, 0, 0) catch |err| switch (err) {
             error.SendFailed => return error.EngineUnreachable,
         };
         var count: u64 = 0;
-        switch (socket.readFrame(self.conn.fd, self.conn.buf, &count)) {
+        switch (socket.readFrame(conn.fd, conn.buf, &count)) {
             .message => |msg| {
                 var r: api.Registered = undefined;
                 try decode(.registered, &msg, &r);
@@ -283,50 +428,43 @@ pub const Client = struct {
         }
     }
 
-    /// Finds the engine in another history than the client's: the connection goes, nothing is
-    /// registered there, and every later call and read fails at once.
-    fn historyChanged(self: *Client) Error {
-        self.conn.close();
-        self.history_changed = true;
-        return error.HistoryChanged;
-    }
-
-    /// Opens the connection again after it dropped, keeping the session. An engine rebuilt
-    /// since, with a history of its own, has no such session, and its ids may name other rows:
-    /// the client works in it no more, and says so with `HistoryChanged`.
-    fn reconnect(self: *Client) Error!void {
-        var attempt: u32 = 0;
-        while (true) : (attempt += 1) {
-            if (self.conn.open(self.path(), self.opts)) |_| break else |err| switch (err) {
-                // A client cancelled by a close never connects again: it stops trying at once.
-                error.EngineUnreachable => if (attempt >= self.opts.retries or self.conn.isCancelled()) return error.EngineUnreachable,
-                error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.OutOfMemory, error.SocketPathTooLong, error.Unauthenticated, error.HistoryChanged => return err,
-            }
-            // A close on another thread ends the wait, and the client connects no more.
-            self.conn.pause(self.opts.retry_delay_ms);
-            if (self.conn.isCancelled()) return error.EngineUnreachable;
-        }
-        if (self.conn.history != self.session_history) return self.historyChanged();
-    }
-
     /// Encodes `c` as the body of a request of this session: the call and the history the
     /// session belongs to. The engine refuses a session of another history, so a call sent
     /// again into a rebuilt engine is never carried out there.
     pub fn encodeRequest(self: *Client, c: *const api.MutationCall) Error![]u8 {
-        return encodeRequestInto(self.scratch, self.session_history, c);
+        defer scrubStack();
+        return encodeRequestInto(self.scratch, self.reads.pinned, c) catch |err| switch (err) {
+            // A request fits in a frame: the protocol checks it when compiling.
+            error.NoSpace => return error.ProtocolViolation,
+        };
+    }
+
+    /// The refusal the engine's validation gives `c`, found here without sending it and without
+    /// taking a number of the session: `invalid_input` or `invalid_host`. Null when validation
+    /// takes it. The encoded call, which can hold a secret's value, is wiped before it returns.
+    pub fn refusedBeforeSending(self: *Client, c: *const api.MutationCall) ?api.ErrorCode {
+        // Looking for the value in the name and the hosts leaves it on the stack too: the stack
+        // is wiped on every way out, a refusal found there included.
+        defer scrubStack();
+        if (secretInMeta(c)) return .invalid_input;
+        defer std.crypto.secureZero(u8, self.scratch);
+        const body = encodeRequestInto(self.scratch, self.reads.pinned, c) catch |err| switch (err) {
+            error.NoSpace => return .invalid_input,
+        };
+        // Validation reads the session and the number only to see that they are not zero.
+        return refusedLocally(body, 1, 1, self.check);
     }
 
     /// Carries out a mutating call. A call that validation refuses is refused here, before it is
     /// sent, so that it takes no number of the session.
     pub fn call(self: *Client, c: *const api.MutationCall) Error!api.Reply {
-        if (self.history_changed) return error.HistoryChanged;
-        if (secretInMeta(c)) return .{ .refused = .invalid_input };
+        if (self.reads.history_changed) return error.HistoryChanged;
+        if (self.refusedBeforeSending(c)) |code| return .{ .refused = code };
         // A number whose outcome is unknown is never used for another call: the next call goes
         // in a session of its own.
         if (self.unresolved) try self.newSession();
         var body = try self.encodeRequest(c);
         defer std.crypto.secureZero(u8, self.scratch);
-        if (refusedLocally(body, @backingInt(self.session), self.next_number, self.check)) |code| return .{ .refused = code };
         var reply = self.send(body, self.next_number) catch |err| {
             self.noteUnresolved(err);
             return err;
@@ -373,23 +511,24 @@ pub const Client = struct {
     /// drop. A new connection to an engine of another history registers nothing, and is never
     /// tried again.
     fn newSession(self: *Client) Error!void {
-        if (self.history_changed) return error.HistoryChanged;
+        if (self.reads.history_changed) return error.HistoryChanged;
+        const conn = &self.reads.conn;
         var attempt: u32 = 0;
         while (true) : (attempt += 1) {
-            const was_open = self.conn.fd >= 0;
-            if (!was_open) try self.reconnect();
+            const was_open = conn.fd >= 0;
+            if (!was_open) try self.reads.reconnect();
             if (self.register()) |_| break else |err| switch (err) {
                 // `register` closed the connection: the next turn opens a new one, unless the
                 // client is being closed.
-                error.EngineUnreachable => if (attempt >= self.opts.retries or self.conn.isCancelled()) return err,
+                error.EngineUnreachable => if (attempt >= self.reads.opts.retries or conn.isCancelled()) return err,
                 error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.OutOfMemory, error.SocketPathTooLong, error.Unauthenticated, error.HistoryChanged => return err,
             }
             // A connection left idle that the engine closed is opened again at once. A new one
             // that drops too is an engine that welcomes and then fails: it is waited for, as a
             // connect that fails is, and a close on another thread ends the wait.
             if (attempt > 0 or !was_open) {
-                self.conn.pause(self.opts.retry_delay_ms);
-                if (self.conn.isCancelled()) return error.EngineUnreachable;
+                conn.pause(self.reads.opts.retry_delay_ms);
+                if (conn.isCancelled()) return error.EngineUnreachable;
             }
         }
         self.unresolved = false;
@@ -398,18 +537,19 @@ pub const Client = struct {
     /// Sends the request `body` with `number`, and sends it again after every drop of the
     /// connection, until its reply comes.
     pub fn send(self: *Client, body: []const u8, number: u64) Error!api.Reply {
-        if (self.history_changed) return error.HistoryChanged;
+        if (self.reads.history_changed) return error.HistoryChanged;
+        const conn = &self.reads.conn;
         // A send that fails may leave the rest of a frame, or a frame of no call, on the
         // connection, where the next register, call or read would take it for its own: the
         // connection goes.
-        errdefer self.conn.close();
+        errdefer conn.close();
         var attempt: u32 = 0;
         // The frame in the connection's buffer holds the call, maybe a secret's value: it is
         // wiped however the sending ends.
-        defer std.crypto.secureZero(u8, self.conn.buf);
+        defer std.crypto.secureZero(u8, conn.buf);
         self.last_sends = 0;
-        while (attempt <= self.opts.retries) : (attempt += 1) {
-            if (self.conn.fd < 0) self.reconnect() catch |err| switch (err) {
+        while (attempt <= self.reads.opts.retries) : (attempt += 1) {
+            if (conn.fd < 0) self.reads.reconnect() catch |err| switch (err) {
                 error.EngineUnreachable => return error.OutcomeUnknown,
                 // The call is never carried out in the new history, where its ids may name other
                 // rows. Sent before, it may have been carried out in the old one before the
@@ -417,19 +557,19 @@ pub const Client = struct {
                 error.HistoryChanged => return if (self.last_sends > 0) error.OutcomeUnknown else error.HistoryChanged,
                 error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.OutOfMemory, error.SocketPathTooLong, error.Unauthenticated => |e| return e,
             };
-            @memcpy(self.conn.buf[api.header_size..][0..body.len], body);
+            @memcpy(conn.buf[api.header_size..][0..body.len], body);
             // A write that fails left at most part of the frame, which the engine never reads as
             // a request: only a whole frame written counts as sent.
-            socket.sendRaw(self.conn.fd, self.conn.buf, .request, @backingInt(self.session), number, body.len) catch |err| switch (err) {
+            socket.sendRaw(conn.fd, conn.buf, .request, @backingInt(self.session), number, body.len) catch |err| switch (err) {
                 error.SendFailed => {
-                    self.conn.close();
+                    conn.close();
                     continue;
                 },
             };
             self.last_sends += 1;
-            std.crypto.secureZero(u8, self.conn.buf[api.header_size..][0..body.len]);
+            std.crypto.secureZero(u8, conn.buf[api.header_size..][0..body.len]);
             var count: u64 = 0;
-            switch (socket.readFrame(self.conn.fd, self.conn.buf, &count)) {
+            switch (socket.readFrame(conn.fd, conn.buf, &count)) {
                 .message => |msg| switch (msg.header.kind) {
                     .reply => {
                         // The number 0 is a refusal made before the core: the number is not
@@ -451,7 +591,7 @@ pub const Client = struct {
                     .hello, .welcome, .register, .registered, .request, .read, .state, .follow, .events, .resync, .error_msg => return error.ProtocolViolation,
                 },
                 .closed, .bad => {
-                    self.conn.close();
+                    conn.close();
                     continue;
                 },
                 .refuse => return error.ProtocolViolation,
@@ -460,50 +600,14 @@ pub const Client = struct {
         return error.OutcomeUnknown;
     }
 
-    /// Carries out a read. A read is sent again after a drop, but for an export the engine
-    /// writes to a file: whether it was written is then unknown, and the caller decides.
+    /// Carries out a read, as `ReadClient.read` does, on the client's connection.
     pub fn read(self: *Client, c: *const api.ReadCall) Error!Answer {
-        if (self.history_changed) return error.HistoryChanged;
-        const writes_files = switch (c.*) {
-            .receipts => |r| switch (r) {
-                .@"export" => |e| e.dest_path != null,
-                .list, .get => false,
-            },
-            .engine, .computers, .network, .secrets, .checkpoints, .links, .ports, .record => false,
-        };
-        var sent = false;
-        var attempt: u32 = 0;
-        while (attempt <= self.opts.retries) : (attempt += 1) {
-            if (writes_files and sent) return error.OutcomeUnknown;
-            // A read in a rebuilt engine would answer about rows of another history than the
-            // one the caller's state is of: `reconnect` fails with `HistoryChanged` instead.
-            if (self.conn.fd < 0) try self.reconnect();
-            if (readOn(self.gpa, &self.conn, self.session_history, c, &sent)) |r| return r else |err| switch (err) {
-                error.EngineUnreachable => {
-                    self.conn.close();
-                    continue;
-                },
-                // A read given up part way leaves the rest of its answer on the connection,
-                // where the next read or call would take it for its own: the connection goes.
-                error.OutOfMemory, error.ProtocolViolation => {
-                    self.conn.close();
-                    return err;
-                },
-                error.VersionUnsupported, error.OutcomeUnknown, error.SocketPathTooLong, error.Unauthenticated, error.HistoryChanged => return err,
-            }
-        }
-        return error.EngineUnreachable;
+        return self.reads.read(c);
     }
 
     /// A read answered with one reply, which the caller destroys.
     pub fn readReply(self: *Client, c: *const api.ReadCall) Error!*api.ReadReply {
-        return switch (try self.read(c)) {
-            .reply => |r| r,
-            .bytes => |b| {
-                self.gpa.free(b);
-                return error.ProtocolViolation;
-            },
-        };
+        return self.reads.readReply(c);
     }
 
     /// A call whose outcome is unknown leaves its number unresolved: the next call goes in a
@@ -524,7 +628,7 @@ pub const Client = struct {
 
     /// The whole state the clients see, as of the engine's last flushed input.
     pub fn snapshot(self: *Client) Error!Result(*Projection) {
-        return snapshotOn(self.gpa, try self.read(&.{ .engine = .snapshot }));
+        return self.reads.snapshot();
     }
 };
 
@@ -566,8 +670,9 @@ fn snapshotOn(gpa: std.mem.Allocator, got: Answer) Error!Result(*Projection) {
 }
 
 /// Whether a `secrets.add` names its own value in its name or its hosts, or has no value: the
-/// engine refuses it, before its name and hosts are written down.
-fn secretInMeta(c: *const api.MutationCall) bool {
+/// engine refuses it, before its name and hosts are written down. Never inlined, so its frame
+/// lies below its caller's, where `scrubStack` writes.
+noinline fn secretInMeta(c: *const api.MutationCall) bool {
     switch (c.*) {
         .secrets => |*s| switch (s.*) {
             .add => |*a| {
@@ -588,7 +693,7 @@ fn secretInMeta(c: *const api.MutationCall) bool {
 /// Encodes an `api.Request` of `history` and `c` into `buf`, as `api.encode` writes one: its
 /// fields in order, each from where it is. The call, which can hold a secret's value, is never
 /// copied into a `Request` to be encoded.
-fn encodeRequestInto(buf: []u8, history: api.HistoryId, c: *const api.MutationCall) Error![]u8 {
+noinline fn encodeRequestInto(buf: []u8, history: api.HistoryId, c: *const api.MutationCall) api.EncodeError![]u8 {
     comptime {
         const fields = @typeInfo(api.Request).@"struct".field_names;
         if (fields.len != 2 or !std.mem.eql(u8, fields[0], "history") or !std.mem.eql(u8, fields[1], "call")) {
@@ -596,14 +701,22 @@ fn encodeRequestInto(buf: []u8, history: api.HistoryId, c: *const api.MutationCa
         }
     }
     var w: api.BufferWriter = .{ .buf = buf };
-    api.encode(&w, api.HistoryId, &history) catch |err| switch (err) {
-        // A request fits in a frame: the protocol checks it when compiling.
-        error.NoSpace => return error.ProtocolViolation,
-    };
-    api.encode(&w, api.MutationCall, c) catch |err| switch (err) {
-        error.NoSpace => return error.ProtocolViolation,
-    };
+    try api.encode(&w, api.HistoryId, &history);
+    try api.encode(&w, api.MutationCall, c);
     return w.written();
+}
+
+/// How many bytes of the stack `scrubStack` writes over: more than encoding and validating a call
+/// take.
+const scrub_size = 32 * 1024;
+
+/// Writes zeros over the stack below its caller's frame, where encoding or validating a call ran.
+/// Copying a secret's value into the encoding passes it through the stack in a debug build, and
+/// validating it computes its digest in frames of the standard library: both leave it there, and
+/// no later frame of the call is sure to write over it.
+noinline fn scrubStack() void {
+    var area: [scrub_size]u8 = undefined;
+    std.crypto.secureZero(u8, &area);
 }
 
 /// What validating a call before it is sent works in: its sealed body, and the call decoded.
@@ -613,7 +726,7 @@ const Check = struct {
 };
 
 /// The refusal the engine's validation gives the request `body`, found before sending it.
-fn refusedLocally(body: []const u8, session: u64, number: u64, check: *Check) ?api.ErrorCode {
+noinline fn refusedLocally(body: []const u8, session: u64, number: u64, check: *Check) ?api.ErrorCode {
     const header: api.Header = .{
         .version = api.version,
         .kind = .request,
@@ -724,6 +837,211 @@ fn readOn(gpa: std.mem.Allocator, conn: *Conn, history: api.HistoryId, c: *const
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Reads answered a page at a time
+// ---------------------------------------------------------------------------------------------
+
+/// The most pages one paged read takes. Each page is also held to be a step past the one
+/// before, so the pages end; this bounds an engine that would hand out pages for ever.
+pub const pages_max = 1 << 16;
+
+/// What a reply of the kind `tag` holds.
+pub fn PageOf(comptime tag: std.meta.Tag(api.ReadReply)) type {
+    switch (tag) {
+        .refused => @compileError("a refusal is no answer to a read"),
+        .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .secrets_list => {},
+        .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .record_query, .record_head => {},
+        .record_verify, .receipts_list, .receipts_get, .receipts_export => {},
+    }
+    return @FieldType(api.ReadReply, @tagName(tag));
+}
+
+/// A reply read as the answer `tag` names: that answer, the engine's refusal, or another answer,
+/// which answers no read that asked for `tag`.
+pub fn ReplyAs(comptime tag: std.meta.Tag(api.ReadReply)) type {
+    return union(enum) { answer: *PageOf(tag), refused: api.ErrorCode, other };
+}
+
+/// Reads the reply `r` as the answer `tag` names. Its case is read apart (`api.tagOf`), so a
+/// reply, up to a frame's body, is never copied onto the stack.
+pub fn replyAs(comptime tag: std.meta.Tag(api.ReadReply), r: *api.ReadReply) ReplyAs(tag) {
+    return switch (api.tagOf(api.ReadReply, r)) {
+        .refused => .{ .refused = api.caseOf(api.ReadReply, "refused", r).* },
+        inline .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .secrets_list => |got| if (comptime got == tag) .{ .answer = api.caseOf(api.ReadReply, @tagName(tag), r) } else .other,
+        inline .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .record_query, .record_head => |got| if (comptime got == tag) .{ .answer = api.caseOf(api.ReadReply, @tagName(tag), r) } else .other,
+        inline .record_verify, .receipts_list, .receipts_get, .receipts_export => |got| if (comptime got == tag) .{ .answer = api.caseOf(api.ReadReply, @tagName(tag), r) } else .other,
+    };
+}
+
+/// The number a page's `next` stands for, whichever kind of id or position it is.
+fn positionOf(next: anytype) u64 {
+    return switch (@typeInfo(@TypeOf(next))) {
+        .@"enum" => @backingInt(next),
+        .int => next,
+        .type, .void, .bool, .noreturn, .float, .pointer, .array, .@"struct", .comptime_float, .comptime_int => @compileError("a page's next is an id or a position"),
+        .undefined, .null, .optional, .error_union, .error_set, .@"union", .@"fn", .@"opaque", .frame => @compileError("a page's next is an id or a position"),
+        .@"anyframe", .vector, .enum_literal, .spirv => @compileError("a page's next is an id or a position"),
+    };
+}
+
+/// What a page of the kind `tag` gives as the place to go on from.
+fn NextOf(comptime tag: std.meta.Tag(api.ReadReply)) type {
+    return @typeInfo(@FieldType(PageOf(tag), "next")).optional.child;
+}
+
+/// The field of the read `c` that says which page comes next: null for the first.
+fn cursorOf(comptime tag: std.meta.Tag(api.ReadReply), c: *api.ReadCall) *?NextOf(tag) {
+    return switch (tag) {
+        .secrets_list => &c.secrets.list.after,
+        .checkpoints_list => &c.checkpoints.list.after,
+        .checkpoints_diff => &c.checkpoints.diff.after,
+        .links_list_pending => &c.links.list_pending.after,
+        .receipts_list => &c.receipts.list.after,
+        .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .ports_list => @compileError("not a read answered a page at a time: " ++ @tagName(tag)),
+        .record_query, .record_head, .record_verify, .receipts_get, .receipts_export, .refused => @compileError("not a read answered a page at a time: " ++ @tagName(tag)),
+    };
+}
+
+/// Every page of a read answered a page at a time, in order: `secrets.list`, `checkpoints.list`,
+/// `checkpoints.diff`, `links.list_pending` and `receipts.list`, from the first. Each page's
+/// `next` goes into the read of the page after, and must be a step past the one before. The C
+/// interface and the `silo` command both read pages through it, so they hand out the same rows.
+pub fn Pages(comptime tag: std.meta.Tag(api.ReadReply)) type {
+    return struct {
+        const Self = @This();
+        pub const Page = PageOf(tag);
+        pub const Row = @FieldType(Page, "rows").Item;
+
+        reads: *ReadClient,
+        call: api.ReadCall,
+        pages: usize = 0,
+        last: ?u64 = null,
+        ended: bool = false,
+        /// The reply that holds the page handed out last, on the heap: a page is up to a
+        /// frame's body.
+        reply: ?*api.ReadReply = null,
+
+        /// The pages of `first`, which asks for the first page: its cursor is null.
+        pub fn init(reads: *ReadClient, first: api.ReadCall) Self {
+            var self: Self = .{ .reads = reads, .call = first };
+            std.debug.assert(cursorOf(tag, &self.call).* == null);
+            return self;
+        }
+
+        pub fn deinit(self: *Self) void {
+            self.release();
+        }
+
+        fn release(self: *Self) void {
+            if (self.reply) |r| self.reads.gpa.destroy(r);
+            self.reply = null;
+        }
+
+        /// The next page, held until the next call or `deinit`; null after the last one. A
+        /// refusal of the engine ends the pages. A reply that is not a page of this read, a page
+        /// that does not move past the one before, or more than `pages_max` pages, is
+        /// `ProtocolViolation`.
+        pub fn next(self: *Self) Error!?Result(*const Page) {
+            self.release();
+            if (self.ended) return null;
+            if (self.pages == pages_max) return error.ProtocolViolation;
+            self.pages += 1;
+            const r = try self.reads.readReply(&self.call);
+            self.reply = r;
+            const page = switch (replyAs(tag, r)) {
+                .answer => |p| p,
+                .refused => |code| {
+                    self.ended = true;
+                    return .{ .refused = code };
+                },
+                .other => return error.ProtocolViolation,
+            };
+            if (page.next) |n| {
+                // A page that does not move past the one before would be asked for again for ever.
+                const position = positionOf(n);
+                if (self.last) |before| {
+                    if (position <= before) return error.ProtocolViolation;
+                }
+                self.last = position;
+                cursorOf(tag, &self.call).* = n;
+            } else self.ended = true;
+            return .{ .ok = page };
+        }
+    };
+}
+
+/// The lines of a record query, page after page, each page going on after the last line of the
+/// one before, until no line is left or the query's limit is reached. Each page is the lines as
+/// the engine stores them, each with its newline.
+pub const RecordPages = struct {
+    reads: *ReadClient,
+    call: api.ReadCall,
+    /// The limit the query was given: how many lines in all.
+    limit: ?u32,
+    lines: u64 = 0,
+    pages: usize = 0,
+    ended: bool = false,
+    /// The reply that holds the lines handed out last, on the heap.
+    reply: ?*api.ReadReply = null,
+
+    /// The pages of `query`, from the line after its `after_seq`.
+    pub fn init(reads: *ReadClient, query: api.RecordQuery) RecordPages {
+        return .{ .reads = reads, .call = .{ .record = .{ .query = query } }, .limit = query.limit };
+    }
+
+    pub fn deinit(self: *RecordPages) void {
+        self.release();
+    }
+
+    fn release(self: *RecordPages) void {
+        if (self.reply) |r| self.reads.gpa.destroy(r);
+        self.reply = null;
+    }
+
+    /// The next page's lines, held until the next call or `deinit`; null after the last page.
+    /// A query of no line is still asked of the engine: it still names a computer it does not
+    /// hold, or a record that does not read. A reply that is not a page of lines, a page that
+    /// does not go on past the line the query went on from, or more than `pages_max` pages, is
+    /// `ProtocolViolation`.
+    pub fn next(self: *RecordPages) Error!?Result([]const u8) {
+        self.release();
+        if (self.ended) return null;
+        if (self.pages == pages_max) return error.ProtocolViolation;
+        self.pages += 1;
+        const r = try self.reads.readReply(&self.call);
+        self.reply = r;
+        const page = switch (replyAs(.record_query, r)) {
+            .answer => |p| p,
+            .refused => |code| {
+                self.ended = true;
+                return .{ .refused = code };
+            },
+            .other => return error.ProtocolViolation,
+        };
+        const text = page.lines.slice();
+        self.lines += std.mem.count(u8, text, "\n");
+        const q = &self.call.record.query;
+        const n = page.next_seq orelse {
+            self.ended = true;
+            return .{ .ok = text };
+        };
+        if (self.limit) |lim| {
+            if (self.lines >= lim) {
+                self.ended = true;
+                return .{ .ok = text };
+            }
+        }
+        // A page that does not move past the line the query went on from would be asked for
+        // again for ever.
+        if (q.after_seq) |before| {
+            if (n <= before) return error.ProtocolViolation;
+        }
+        q.after_seq = n;
+        if (self.limit) |lim| q.limit = lim - @as(u32, @intCast(self.lines));
+        return .{ .ok = text };
+    }
+};
 
 // ---------------------------------------------------------------------------------------------
 // Following
@@ -1080,6 +1398,27 @@ test "a whole state that does not read, or does not hold together, is not taken"
     try testing.expectError(error.ProtocolViolation, snapshotOn(gpa, .{ .reply = other }));
 }
 
+test "a paged read's position is the number of its id, or itself" {
+    try testing.expectEqual(@as(u64, 9), positionOf(@as(api.CheckpointId, @fromBackingInt(9))));
+    try testing.expectEqual(@as(u64, 4), positionOf(@as(u32, 4)));
+}
+
+test "a reply is read as the answer asked for, the engine's refusal, or another answer" {
+    const r = try testing.allocator.create(api.ReadReply);
+    defer testing.allocator.destroy(r);
+    r.* = .{ .record_verify = .{ .ok = true, .checked_lines = 3, .first_bad_seq = null } };
+    switch (replyAs(.record_verify, r)) {
+        .answer => |v| try testing.expectEqual(@as(u64, 3), v.checked_lines),
+        .refused, .other => return error.TestUnexpectedResult,
+    }
+    try testing.expect(replyAs(.record_head, r) == .other);
+    r.* = .{ .refused = .unknown_computer };
+    switch (replyAs(.record_verify, r)) {
+        .refused => |code| try testing.expectEqual(api.ErrorCode.unknown_computer, code),
+        .answer, .other => return error.TestUnexpectedResult,
+    }
+}
+
 test "a data directory whose socket path is too long is refused by name" {
     var buf: sys.PathBuf = undefined;
     const long: [200]u8 = @splat('d');
@@ -1250,6 +1589,10 @@ const RebuiltEngine = struct {
 
     fn open(self: *const RebuiltEngine, retries: u32) Error!*Client {
         return Client.open(testing.allocator, self.data(), .{ .retries = retries, .retry_delay_ms = 1, .io_timeout_ms = 5000 });
+    }
+
+    fn openReader(self: *const RebuiltEngine, retries: u32) Error!*ReadClient {
+        return ReadClient.open(testing.allocator, self.data(), .{ .retries = retries, .retry_delay_ms = 1, .io_timeout_ms = 5000 });
     }
 
     fn currentHistory(self: *RebuiltEngine) u64 {
@@ -1588,8 +1931,8 @@ fn expectAccepted(got: Error!api.Reply) !void {
     }
 }
 
-/// The history an engine's status names, freed.
-fn statusHistory(c: *Client) Error!api.HistoryId {
+/// The history an engine's status names, freed, read by a `Client` or a `ReadClient`.
+fn statusHistory(c: anytype) Error!api.HistoryId {
     const r = try c.readReply(&.{ .engine = .status });
     defer testing.allocator.destroy(r);
     return switch (api.tagOf(api.ReadReply, r)) {
@@ -1600,8 +1943,8 @@ fn statusHistory(c: *Client) Error!api.HistoryId {
     };
 }
 
-/// The history the whole state names, freed.
-fn snapshotHistory(c: *Client) Error!api.HistoryId {
+/// The history the whole state names, freed, read by a `Client` or a `ReadClient`.
+fn snapshotHistory(c: anytype) Error!api.HistoryId {
     return switch (try c.snapshot()) {
         .ok => |whole| {
             defer testing.allocator.destroy(whole);
@@ -1613,7 +1956,7 @@ fn snapshotHistory(c: *Client) Error!api.HistoryId {
 
 /// Every call and read of a latched client fails at once, and none reaches the engine.
 fn expectLatched(fake: *RebuiltEngine, c: *Client, opened: u64) !void {
-    try testing.expect(c.history_changed);
+    try testing.expect(c.reads.history_changed);
     try testing.expectEqual(RebuiltEngine.historyId(opened), c.history());
     const before = fake.countsNow();
     try testing.expectError(error.HistoryChanged, c.call(&start_one));
@@ -1684,7 +2027,7 @@ test "a call not yet sent when the engine was rebuilt fails with HistoryChanged"
     try expectAccepted(c.call(&start_one));
     fake.arm(.drop_before);
     try testing.expectError(error.EngineUnreachable, statusHistory(c));
-    try testing.expect(!c.history_changed);
+    try testing.expect(!c.reads.history_changed);
     fake.rebuildNow();
     try testing.expectError(error.HistoryChanged, c.call(&start_one));
     try testing.expectEqual(@as(u32, 1), fake.countsNow().carried_out[1]);
@@ -1701,7 +2044,7 @@ test "a new session after an unknown outcome is never opened in a rebuilt engine
     try expectAccepted(c.call(&start_one));
     fake.arm(.drop_after);
     try testing.expectError(error.OutcomeUnknown, c.call(&start_one));
-    try testing.expect(c.unresolved and !c.history_changed);
+    try testing.expect(c.unresolved and !c.reads.history_changed);
     fake.rebuildNow();
     // The next call needs a session of its own: the engine it finds is of another history.
     try testing.expectError(error.HistoryChanged, c.call(&start_one));
@@ -1764,7 +2107,7 @@ fn randomPinning(seed: u64, steps: usize, seen: *Seen) !void {
     const faults = [_]RebuiltEngine.Fault{ .drop_before, .drop_after, .rebuild_before, .rebuild_after, .evict };
     for (0..steps) |step| {
         errdefer std.debug.print("seed {d}, step {d}, opened on {d}, engine in {d}\n", .{ seed, step, opened, fake.currentHistory() });
-        const latched = c.history_changed;
+        const latched = c.reads.history_changed;
         // A latched client is closed and opened again, as the app does, now and then.
         if (latched and rnd.uintLessThan(u8, 3) == 0) {
             c.close();
@@ -1827,7 +2170,7 @@ fn randomPinning(seed: u64, steps: usize, seen: *Seen) !void {
             // Only a rebuild ends a call or a read of a client that retries, and latches it.
             error.HistoryChanged => {
                 seen.history_changed += 1;
-                try testing.expect(!same_history and c.history_changed);
+                try testing.expect(!same_history and c.reads.history_changed);
                 try testing.expectEqual(@as(u32, 0), carried);
             },
             error.OutcomeUnknown => {
@@ -1836,10 +2179,10 @@ fn randomPinning(seed: u64, steps: usize, seen: *Seen) !void {
                     // Sent again after a drop, the call found its session evicted: the first
                     // send may have been carried out before the eviction.
                     seen.resent_evicted += 1;
-                    try testing.expect(c.unresolved and !c.history_changed);
+                    try testing.expect(c.unresolved and !c.reads.history_changed);
                 } else {
                     seen.outcome_unknown += 1;
-                    try testing.expect(c.history_changed);
+                    try testing.expect(c.reads.history_changed);
                 }
             },
             error.EngineUnreachable, error.VersionUnsupported, error.ProtocolViolation, error.OutOfMemory, error.SocketPathTooLong, error.Unauthenticated => return err,
@@ -1867,6 +2210,152 @@ test "a client never carries out a call or reads in a history it was not opened 
     for ([_]u64{ 1, 2, 3, 4, 5, 6, 7, random_seed }) |seed| try randomPinning(seed, 300, &seen);
     // Every way a step ends was reached.
     inline for (@typeInfo(Seen).@"struct".field_names) |name| {
+        if (@field(seen, name) == 0) {
+            std.debug.print("never seen: {s}\n", .{name});
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+/// Every read of a latched read client fails at once, and none reaches the engine.
+fn expectReadLatched(fake: *RebuiltEngine, r: *ReadClient, opened: u64) !void {
+    try testing.expect(r.history_changed);
+    try testing.expectEqual(RebuiltEngine.historyId(opened), r.history());
+    const before = fake.countsNow();
+    try testing.expectError(error.HistoryChanged, statusHistory(r));
+    try testing.expectError(error.HistoryChanged, snapshotHistory(r));
+    try testing.expectError(error.HistoryChanged, r.read(&.{ .computers = .list }));
+    try testing.expectEqualDeep(before, fake.countsNow());
+}
+
+/// No session was registered, in any history, since `since`.
+fn expectNoSession(fake: *RebuiltEngine, since: *const RebuiltEngine.Counts) !void {
+    const counts = fake.countsNow();
+    for (0..RebuiltEngine.histories_max) |h| {
+        const registered = counts.registered[h] - since.registered[h];
+        if (registered != 0) {
+            std.debug.print("history {d}: {d} sessions registered by reads\n", .{ h, registered });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "a read client opens no session, and is pinned to the history it opened on" {
+    var fake: RebuiltEngine = .{};
+    try fake.start();
+    defer fake.stop();
+    const r = try fake.openReader(3);
+    defer r.close();
+    try testing.expectEqual(RebuiltEngine.historyId(1), r.history());
+    try testing.expectEqual(RebuiltEngine.historyId(1), try statusHistory(r));
+    try testing.expectEqual(RebuiltEngine.historyId(1), try snapshotHistory(r));
+    // A drop is read through, in the same history.
+    fake.dropNow();
+    try testing.expectEqual(RebuiltEngine.historyId(1), try statusHistory(r));
+    try testing.expectEqual(@as(u32, 3), fake.countsNow().answered[1]);
+    try testing.expectEqual(@as(u32, 2), fake.countsNow().connections[1]);
+    fake.rebuildNow();
+    try testing.expectError(error.HistoryChanged, statusHistory(r));
+    try expectReadLatched(&fake, r, 1);
+    try expectOnlyIn(&fake, 1, &.{});
+    // A read client opened again reads in the new history.
+    const again = try fake.openReader(3);
+    defer again.close();
+    try testing.expectEqual(RebuiltEngine.historyId(2), try statusHistory(again));
+    try expectNoSession(&fake, &.{});
+}
+
+/// How often each way a read of the random test can end was seen.
+const ReadSeen = struct { through_drop: u32 = 0, history_changed: u32 = 0, latched: u32 = 0, reopened: u32 = 0 };
+
+/// One random history of reads, drops, evictions and rebuilds against `fake`, a read client
+/// checked after every step: nothing is registered in any history, nothing is read in a history
+/// but the one it opened on, a read in that history succeeds through drops and evictions, and a
+/// latched client reads no more.
+fn randomReads(seed: u64, steps: usize, seen: *ReadSeen) !void {
+    var fake: RebuiltEngine = .{};
+    try fake.start();
+    defer fake.stop();
+    var prng: std.Random.DefaultPrng = .init(seed);
+    const rnd = prng.random();
+    var r = try fake.openReader(3);
+    defer r.close();
+    var opened = fake.currentHistory();
+    var since = fake.countsNow();
+    const faults = [_]RebuiltEngine.Fault{ .drop_before, .drop_after, .rebuild_before, .rebuild_after, .evict };
+    for (0..steps) |step| {
+        errdefer std.debug.print("seed {d}, step {d}, opened on {d}, engine in {d}\n", .{ seed, step, opened, fake.currentHistory() });
+        const latched = r.history_changed;
+        if (latched and rnd.uintLessThan(u8, 3) == 0) {
+            r.close();
+            r = try fake.openReader(3);
+            opened = fake.currentHistory();
+            since = fake.countsNow();
+            seen.reopened += 1;
+            continue;
+        }
+        const before = fake.countsNow();
+        const Op = enum { status, snapshot, drop, evict, rebuild };
+        const op = rnd.enumValue(Op);
+        var fault: RebuiltEngine.Fault = .none;
+        if (rnd.uintLessThan(u8, 3) == 0) fault = faults[rnd.uintLessThan(usize, faults.len)];
+        if (RebuiltEngine.rebuilds(fault) and !fake.canRebuild()) fault = .none;
+        var result: Error!void = {};
+        switch (op) {
+            .status => {
+                fake.arm(fault);
+                if (statusHistory(r)) |h| {
+                    try testing.expectEqual(RebuiltEngine.historyId(opened), h);
+                } else |err| result = err;
+            },
+            .snapshot => {
+                fake.arm(fault);
+                if (snapshotHistory(r)) |h| {
+                    try testing.expectEqual(RebuiltEngine.historyId(opened), h);
+                } else |err| result = err;
+            },
+            .drop => fake.dropNow(),
+            .evict => fake.evictNow(),
+            .rebuild => if (fake.canRebuild()) fake.rebuildNow(),
+        }
+        fake.arm(.none);
+        errdefer std.debug.print("{t} with fault {t}: {any}\n", .{ op, fault, result });
+        try testing.expectEqual(RebuiltEngine.historyId(opened), r.history());
+        try expectOnlyIn(&fake, opened, &since);
+        try expectNoSession(&fake, &.{});
+        switch (op) {
+            .drop, .evict, .rebuild => continue,
+            .status, .snapshot => {},
+        }
+        if (latched) {
+            seen.latched += 1;
+            try testing.expectError(error.HistoryChanged, result);
+            try testing.expectEqualDeep(before, fake.countsNow());
+            continue;
+        }
+        if (result) |_| {
+            switch (fault) {
+                .drop_before, .drop_after => seen.through_drop += 1,
+                .none, .rebuild_before, .rebuild_after, .evict, .malformed_reply => {},
+            }
+        } else |err| switch (err) {
+            // Only a rebuild ends a read of a client that retries, and latches it.
+            error.HistoryChanged => {
+                seen.history_changed += 1;
+                try testing.expect(fake.currentHistory() != opened and r.history_changed);
+            },
+            error.EngineUnreachable, error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.OutOfMemory, error.SocketPathTooLong, error.Unauthenticated => return err,
+        }
+    }
+}
+
+test "a read client reads through drops, and never in a rebuilt engine, random drops and rebuilds" {
+    var seed_bytes: [8]u8 = undefined;
+    try sys.randomBytes(&seed_bytes);
+    const random_seed = std.mem.readInt(u64, &seed_bytes, .little);
+    var seen: ReadSeen = .{};
+    for ([_]u64{ 1, 2, 3, 4, random_seed }) |seed| try randomReads(seed, 300, &seen);
+    inline for (@typeInfo(ReadSeen).@"struct".field_names) |name| {
         if (@field(seen, name) == 0) {
             std.debug.print("never seen: {s}\n", .{name});
             return error.TestUnexpectedResult;
@@ -1920,7 +2409,7 @@ test "a send that fails on a frame it cannot read closes the connection, and the
         // The header is refused, and the frame sent as its body is left unread.
         fake.arm(.malformed_reply);
         try testing.expectError(error.ProtocolViolation, c.call(&start_one));
-        const closed = c.conn.fd < 0;
+        const closed = c.reads.conn.fd < 0;
         const before = fake.countsNow();
         switch (next) {
             .call => try expectAccepted(c.call(&start_one)),

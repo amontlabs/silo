@@ -12,6 +12,7 @@ const api = engine.api;
 const sys = io.sys;
 const json = io.json;
 const Client = client_mod.Client;
+const ReadClient = client_mod.ReadClient;
 const Follower = client_mod.Follower;
 
 pub const SiloStr = extern struct { ptr: ?[*]const u8, len: usize };
@@ -505,33 +506,11 @@ fn mutate(h: SiloClient, out: ?*SiloAccepted, c: *const api.MutationCall) SiloSt
     }
 }
 
-/// The version of the form of every JSON answer: the protocol's own. The record's lines keep the
-/// version of the record.
-const form_version: u16 = api.version;
-
-/// Writes a reply's value as one JSON object with its version first.
-fn writeVersioned(jw: *json.Stringify, comptime T: type, v: *const T) json.Error!void {
-    try jw.beginObject();
-    try jw.objectField("v");
-    try jw.write(form_version);
-    switch (@typeInfo(T)) {
-        .@"struct" => try json.writeFields(jw, T, v),
-        .@"union" => try json.writeUnionFields(jw, T, v),
-        .void, .bool, .int, .@"enum", .optional, .array, .pointer, .float => {
-            try jw.objectField("value");
-            try json.write(jw, T, v);
-        },
-        .type, .noreturn, .comptime_float, .comptime_int, .undefined, .null, .error_union, .error_set => @compileError("no reply holds a " ++ @typeName(T)),
-        .@"fn", .@"opaque", .frame, .@"anyframe", .vector, .enum_literal, .spirv => @compileError("no reply holds a " ++ @typeName(T)),
-    }
-    try jw.endObject();
-}
-
 fn jsonBuf(comptime T: type, v: *const T) error{OutOfMemory}!SiloBuf {
     var aw: std.Io.Writer.Allocating = .init(g.gpa);
     defer aw.deinit();
     var jw: json.Stringify = .{ .writer = &aw.writer };
-    writeVersioned(&jw, T, v) catch |err| switch (err) {
+    json.writeVersioned(&jw, T, v) catch |err| switch (err) {
         // The writer writes into memory: it fails only when there is none.
         error.WriteFailed => return error.OutOfMemory,
     };
@@ -579,83 +558,28 @@ fn replyOut(o: *SiloBuf, r: *api.ReadReply, comptime tag: std.meta.Tag(api.ReadR
     return handOut(o, @FieldType(api.ReadReply, @tagName(tag)), api.caseOf(api.ReadReply, @tagName(tag), r));
 }
 
-/// The most pages one paged read takes. Each page is also held to be a step past the one
-/// before, so the pages end; this bounds an engine that would hand out pages for ever.
-const pages_max = 1 << 16;
-
-/// The number a page's `next` stands for, whichever kind of id or position it is.
-fn positionOf(next: anytype) u64 {
-    return switch (@typeInfo(@TypeOf(next))) {
-        .@"enum" => @backingInt(next),
-        .int => next,
-        .type, .void, .bool, .noreturn, .float, .pointer, .array, .@"struct", .comptime_float, .comptime_int => @compileError("a page's next is an id or a position"),
-        .undefined, .null, .optional, .error_union, .error_set, .@"union", .@"fn", .@"opaque", .frame => @compileError("a page's next is an id or a position"),
-        .@"anyframe", .vector, .enum_literal, .spirv => @compileError("a page's next is an id or a position"),
-    };
-}
-
-/// What a paged read's reply holds: the page of the reply `tag` names, or the status that stops
-/// the read.
-fn Paged(comptime tag: std.meta.Tag(api.ReadReply)) type {
-    return union(enum) { page: *@FieldType(api.ReadReply, @tagName(tag)), stop: SiloStatus };
-}
-
-/// The page a paged read's reply holds, when the reply is the one `tag` names. The engine's
-/// refusal stops the read with its code, and any other reply with `protocol_violation`.
-fn pageOf(comptime tag: std.meta.Tag(api.ReadReply), r: *api.ReadReply) Paged(tag) {
-    return switch (api.tagOf(api.ReadReply, r)) {
-        .refused => .{ .stop = refused(api.caseOf(api.ReadReply, "refused", r).*) },
-        inline .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .secrets_list => |got| if (comptime got == tag) .{ .page = api.caseOf(api.ReadReply, @tagName(tag), r) } else violation(tag),
-        inline .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .record_query, .record_head => |got| if (comptime got == tag) .{ .page = api.caseOf(api.ReadReply, @tagName(tag), r) } else violation(tag),
-        inline .record_verify, .receipts_list, .receipts_get, .receipts_export => |got| if (comptime got == tag) .{ .page = api.caseOf(api.ReadReply, @tagName(tag), r) } else violation(tag),
-    };
-}
-
-/// A reply that is not the one a read asked for. Its message is made only here: a page that is
-/// the one asked for makes none.
-fn violation(comptime tag: std.meta.Tag(api.ReadReply)) Paged(tag) {
-    return .{ .stop = failCode(.protocol_violation, "protocol_violation") };
-}
-
 /// Writes every page of a paged read as `{"v":2,"rows":[...]}`. Returns the status to hand
 /// back when the engine or the protocol stops the read, null once every page is written.
-fn writeAllRows(client: *Client, jw: *json.Stringify, first: api.ReadCall, comptime tag: std.meta.Tag(api.ReadReply), comptime setAfter: anytype) json.Error!?SiloStatus {
-    const Page = @FieldType(api.ReadReply, @tagName(tag));
-    const Row = @FieldType(Page, "rows").Item;
+fn writeAllRows(reads: *ReadClient, jw: *json.Stringify, first: api.ReadCall, comptime tag: std.meta.Tag(api.ReadReply)) json.Error!?SiloStatus {
+    const P = client_mod.Pages(tag);
     try jw.beginObject();
     try jw.objectField("v");
-    try jw.write(form_version);
+    try jw.write(json.form_version);
     try jw.objectField("rows");
     try jw.beginArray();
-    var c = first;
-    var pages: usize = 0;
-    var last: ?u64 = null;
-    while (true) : (pages += 1) {
-        if (pages == pages_max) return failCode(.protocol_violation, "protocol_violation");
-        const r = client.readReply(&c) catch |err| return fromError(err);
-        defer g.gpa.destroy(r);
-        const page = switch (pageOf(tag, r)) {
-            .page => |p| p,
-            .stop => |status| return status,
-        };
-        for (page.rows.constSlice()) |*row| try json.write(jw, Row, row);
-        const next = page.next orelse break;
-        // A page that does not move past the one before would be asked for again for ever.
-        const position = positionOf(next);
-        if (last) |before| {
-            if (position <= before) return failCode(.protocol_violation, "protocol_violation");
-        }
-        last = position;
-        setAfter(&c, next);
-    }
+    var pages = P.init(reads, first);
+    defer pages.deinit();
+    while (pages.next() catch |err| return fromError(err)) |got| switch (got) {
+        .ok => |page| for (page.rows.constSlice()) |*row| try json.write(jw, P.Row, row),
+        .refused => |code| return refused(code),
+    };
     try jw.endArray();
     try jw.endObject();
     return null;
 }
 
-/// A paged read, every page of it, handed out as `{"v":2,"rows":[...]}`. `setAfter` puts the
-/// page's `next` into the call for the page after.
-fn readAllRows(h: SiloClient, out: ?*SiloBuf, first: api.ReadCall, comptime tag: std.meta.Tag(api.ReadReply), comptime setAfter: anytype) SiloStatus {
+/// A paged read, every page of it, handed out as `{"v":2,"rows":[...]}`.
+fn readAllRows(h: SiloClient, out: ?*SiloBuf, first: api.ReadCall, comptime tag: std.meta.Tag(api.ReadReply)) SiloStatus {
     const o = out orelse return invalidArg("out is NULL");
     o.* = empty_buf;
     var st: SiloStatus = undefined;
@@ -666,7 +590,7 @@ fn readAllRows(h: SiloClient, out: ?*SiloBuf, first: api.ReadCall, comptime tag:
     var aw: std.Io.Writer.Allocating = .init(g.gpa);
     defer aw.deinit();
     var jw: json.Stringify = .{ .writer = &aw.writer };
-    const stopped = writeAllRows(e.client, &jw, first, tag, setAfter) catch |err| switch (err) {
+    const stopped = writeAllRows(&e.client.reads, &jw, first, tag) catch |err| switch (err) {
         // The writer writes into memory: it fails only when there is none.
         error.WriteFailed => return noMemory(),
     };
@@ -820,7 +744,7 @@ pub export fn silo_engine_follow(h: SiloClient, timeout_ms: i32, out: ?*SiloFoll
 fn writeRecords(jw: *json.Stringify, records: []const api.EventRecord) json.Error!void {
     try jw.beginObject();
     try jw.objectField("v");
-    try jw.write(form_version);
+    try jw.write(json.form_version);
     try jw.objectField("events");
     try jw.beginArray();
     for (records) |*r| try json.write(jw, api.EventRecord, r);
@@ -951,11 +875,7 @@ pub export fn silo_secrets_add(
 }
 
 pub export fn silo_secrets_list(h: SiloClient, out: ?*SiloBuf) SiloStatus {
-    return readAllRows(h, out, .{ .secrets = .{ .list = .{ .after = null } } }, .secrets_list, struct {
-        fn set(c: *api.ReadCall, next: api.SecretId) void {
-            c.secrets.list.after = next;
-        }
-    }.set);
+    return readAllRows(h, out, .{ .secrets = .{ .list = .{ .after = null } } }, .secrets_list);
 }
 
 pub export fn silo_secrets_attach(h: SiloClient, secret: u64, computer: u64, env_var: SiloStr, out: ?*SiloAccepted) SiloStatus {
@@ -987,11 +907,7 @@ pub export fn silo_checkpoints_create(h: SiloClient, computer: u64, label: SiloS
 }
 
 pub export fn silo_checkpoints_list(h: SiloClient, computer: u64, out: ?*SiloBuf) SiloStatus {
-    return readAllRows(h, out, .{ .checkpoints = .{ .list = .{ .computer = idOf(api.ComputerId, computer), .after = null } } }, .checkpoints_list, struct {
-        fn set(c: *api.ReadCall, next: api.CheckpointId) void {
-            c.checkpoints.list.after = next;
-        }
-    }.set);
+    return readAllRows(h, out, .{ .checkpoints = .{ .list = .{ .computer = idOf(api.ComputerId, computer), .after = null } } }, .checkpoints_list);
 }
 
 pub export fn silo_checkpoints_restore(h: SiloClient, computer: u64, checkpoint: u64, out: ?*SiloAccepted) SiloStatus {
@@ -1006,21 +922,13 @@ pub export fn silo_checkpoints_fork(h: SiloClient, computer: u64, checkpoint: u6
 }
 
 pub export fn silo_checkpoints_diff(h: SiloClient, computer: u64, from: u64, to: u64, out: ?*SiloBuf) SiloStatus {
-    return readAllRows(h, out, .{ .checkpoints = .{ .diff = .{ .computer = idOf(api.ComputerId, computer), .from = idOf(api.CheckpointId, from), .to = idOf(api.CheckpointId, to), .after = null } } }, .checkpoints_diff, struct {
-        fn set(c: *api.ReadCall, next: u32) void {
-            c.checkpoints.diff.after = next;
-        }
-    }.set);
+    return readAllRows(h, out, .{ .checkpoints = .{ .diff = .{ .computer = idOf(api.ComputerId, computer), .from = idOf(api.CheckpointId, from), .to = idOf(api.CheckpointId, to), .after = null } } }, .checkpoints_diff);
 }
 
 // links ----------------------------------------------------------------------------------------
 
 pub export fn silo_links_list_pending(h: SiloClient, out: ?*SiloBuf) SiloStatus {
-    return readAllRows(h, out, .{ .links = .{ .list_pending = .{ .after = null } } }, .links_list_pending, struct {
-        fn set(c: *api.ReadCall, next: api.LinkId) void {
-            c.links.list_pending.after = next;
-        }
-    }.set);
+    return readAllRows(h, out, .{ .links = .{ .list_pending = .{ .after = null } } }, .links_list_pending);
 }
 
 pub export fn silo_links_approve(h: SiloClient, link: u64, out: ?*SiloAccepted) SiloStatus {
@@ -1077,7 +985,7 @@ pub export fn silo_record_query(h: SiloClient, computer: u64, since_ns: SiloOptI
     defer e.call_mutex.unlock();
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(g.gpa);
-    var c: api.ReadCall = .{ .record = .{ .query = .{
+    const query: api.RecordQuery = .{
         .computer = recordOf(computer),
         .since_ns = optI64(since_ns),
         .until_ns = optI64(until_ns),
@@ -1085,30 +993,15 @@ pub export fn silo_record_query(h: SiloClient, computer: u64, since_ns: SiloOptI
         .is = which,
         .limit = if (limit.present) limit.value else null,
         .after_seq = null,
-    } } };
-    var lines: u64 = 0;
-    var pages: usize = 0;
-    while (true) : (pages += 1) {
-        if (pages == pages_max) return failCode(.protocol_violation, "protocol_violation");
-        const r = e.client.readReply(&c) catch |err| return fromError(err);
-        defer g.gpa.destroy(r);
-        const page = switch (pageOf(.record_query, r)) {
-            .page => |p| p,
-            .stop => |status| return status,
-        };
-        text.appendSlice(g.gpa, page.lines.slice()) catch |err| switch (err) {
+    };
+    var pages = client_mod.RecordPages.init(&e.client.reads, query);
+    defer pages.deinit();
+    while (pages.next() catch |err| return fromError(err)) |got| switch (got) {
+        .ok => |lines| text.appendSlice(g.gpa, lines) catch |err| switch (err) {
             error.OutOfMemory => return noMemory(),
-        };
-        lines += std.mem.count(u8, page.lines.slice(), "\n");
-        const next = page.next_seq orelse break;
-        if (limit.present and lines >= limit.value) break;
-        // A page that does not move past the one before would be asked for again for ever.
-        if (c.record.query.after_seq) |before| {
-            if (next <= before) return failCode(.protocol_violation, "protocol_violation");
-        }
-        c.record.query.after_seq = next;
-        if (limit.present) c.record.query.limit = limit.value - @as(u32, @intCast(lines));
-    }
+        },
+        .refused => |code| return refused(code),
+    };
     return handOutText(o, text.items);
 }
 
@@ -1125,11 +1018,7 @@ pub export fn silo_record_verify(h: SiloClient, computer: u64, out: ?*SiloBuf) S
 // receipts -------------------------------------------------------------------------------------
 
 pub export fn silo_receipts_list(h: SiloClient, computer: u64, since_ns: SiloOptI64, until_ns: SiloOptI64, out: ?*SiloBuf) SiloStatus {
-    return readAllRows(h, out, .{ .receipts = .{ .list = .{ .computer = idOf(api.ComputerId, computer), .since_ns = optI64(since_ns), .until_ns = optI64(until_ns), .after = null } } }, .receipts_list, struct {
-        fn set(c: *api.ReadCall, next: api.ReceiptId) void {
-            c.receipts.list.after = next;
-        }
-    }.set);
+    return readAllRows(h, out, .{ .receipts = .{ .list = .{ .computer = idOf(api.ComputerId, computer), .since_ns = optI64(since_ns), .until_ns = optI64(until_ns), .after = null } } }, .receipts_list);
 }
 
 pub export fn silo_receipts_get(h: SiloClient, receipt: u64, out: ?*SiloBuf) SiloStatus {
@@ -1351,9 +1240,4 @@ test "a buffer freed with another length stays whole, and is freed once named ri
     try testing.expectEqual(@as(i32, 0), silo_buf_free(&buf).code);
     try testing.expectEqual(@as(usize, 0), liveBuffers());
     try endForTest();
-}
-
-test "a paged read's position is the number of its id, or itself" {
-    try testing.expectEqual(@as(u64, 9), positionOf(@as(api.CheckpointId, @fromBackingInt(9))));
-    try testing.expectEqual(@as(u64, 4), positionOf(@as(u32, 4)));
 }

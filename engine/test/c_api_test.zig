@@ -831,6 +831,10 @@ const scanned_stack = 384 * 1024;
 const SecretScan = struct {
     data: []const u8,
     name: []const u8,
+    host: []const u8 = "api.github.com",
+    /// The status the call ends with: 0 when it is carried out, else the refusal it gets before
+    /// it is sent.
+    code: i32 = 0,
     /// Leaves part of the value on the stack after the call, as a call that forgot to wipe it
     /// would: the search must find it.
     plant: Plant,
@@ -871,7 +875,7 @@ fn addThenScan(s: *SecretScan, top: usize) !void {
     try expectOk(silo.silo_client_open(str(s.data), &a));
     defer _ = silo.silo_client_close(a);
     var value = scanned_value.*;
-    const hosts = [_]silo.SiloStr{str("api.github.com")};
+    const hosts = [_]silo.SiloStr{str(s.host)};
     var acc: silo.SiloAccepted = undefined;
     const st = lib("silo_secrets_add")(a, str(s.name), &hosts, hosts.len, &value, value.len, &acc);
     switch (s.plant) {
@@ -891,6 +895,7 @@ fn addThenScan(s: *SecretScan, top: usize) !void {
         } else false;
         if (found) s.pieces += 1;
     }
+    if (s.code != 0) return expectCode(s.code, st);
     try expectOk(st);
     try expectOk(silo.silo_buf_free(&acc.details_json));
 }
@@ -910,6 +915,10 @@ test "silo_secrets_add leaves no 8 bytes of the value in a row on the caller's s
         .{ .data = tmp.path(), .name = "scanned", .plant = .none },
         .{ .data = tmp.path(), .name = "planted", .plant = .whole },
         .{ .data = tmp.path(), .name = "piece", .plant = .piece },
+        // Refused before it is sent, after the call was encoded and validated: a host the
+        // engine does not take. A plant is found there too.
+        .{ .data = tmp.path(), .name = "local", .host = "localhost", .code = @backingInt(api.ErrorCode.invalid_host), .plant = .none },
+        .{ .data = tmp.path(), .name = "local-planted", .host = "localhost", .code = @backingInt(api.ErrorCode.invalid_host), .plant = .whole },
     };
     for (cases) |case| {
         var s = case;
@@ -923,10 +932,83 @@ test "silo_secrets_add leaves no 8 bytes of the value in a row on the caller's s
             .whole, .piece => true,
         };
         if ((s.pieces != 0) != planted) {
-            std.debug.print("{d} places on the stack hold {d} bytes of the value in a row, with {t} planted\n", .{ s.pieces, piece_len, s.plant });
+            std.debug.print("{s}: {d} places on the stack hold {d} bytes of the value in a row, with {t} planted\n", .{ s.name, s.pieces, piece_len, s.plant });
             return error.TestUnexpectedResult;
         }
     }
+    stopped = true;
+    try r.stop(gpa);
+}
+
+const RefuseScan = struct {
+    client: *client_mod.Client,
+    call: *const api.MutationCall,
+    plant: Plant,
+    code: ?api.ErrorCode = null,
+    pieces: usize = 0,
+};
+
+fn refuseThenScanThread(s: *RefuseScan) void {
+    var first: u8 = 0;
+    refuseThenScan(s, @intFromPtr(&first));
+}
+
+/// Asks the client whether it refuses `s.call` before sending it, then counts the places on the
+/// stack below this frame that hold 8 bytes of the value in a row. The call is on the heap: a
+/// copy found on the stack is one checking it left there.
+fn refuseThenScan(s: *RefuseScan, top: usize) void {
+    s.code = s.client.refusedBeforeSending(s.call);
+    switch (s.plant) {
+        .none => {},
+        .whole => leaveCopy(scanned_value),
+        .piece => leaveCopy(scanned_value[5..][0..piece_len]),
+    }
+    var here: u8 = 0;
+    const low = top - scanned_stack;
+    const stack: [*]const volatile u8 = @ptrFromInt(low);
+    var i: usize = 0;
+    while (i + piece_len <= @intFromPtr(&here) - low) : (i += 1) {
+        const found = for (0..scanned_value.len - piece_len + 1) |at| {
+            var j: usize = 0;
+            while (j < piece_len and stack[i + j] == scanned_value[at + j]) j += 1;
+            if (j == piece_len) break true;
+        } else false;
+        if (found) s.pieces += 1;
+    }
+}
+
+test "a secrets.add refused before it is sent leaves no 8 bytes of the value in a row on the stack" {
+    var tmp = try support.TmpDir.make("c-secret-refused-stack");
+    defer tmp.remove();
+    const mock = try gpa.create(drivers.MockDriver);
+    defer gpa.destroy(mock);
+    mock.* = .{};
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
+    const cl = try client_mod.Client.open(gpa, tmp.path(), .{ .role = .app });
+    defer cl.close();
+    // On the heap, so that the only copies on the stack are those checking it made.
+    const c = try gpa.create(api.MutationCall);
+    defer gpa.destroy(c);
+    for ([_]struct { name: []const u8, host: []const u8, code: api.ErrorCode }{
+        // The name holds the value: refused before the call is encoded.
+        .{ .name = "named_" ++ scanned_value, .host = "api.github.com", .code = .invalid_input },
+        // A host the engine does not take: refused once the call is encoded and validated.
+        .{ .name = "local", .host = "localhost", .code = .invalid_host },
+    }) |case| for ([_]Plant{ .none, .whole }) |plant| {
+        c.* = .{ .secrets = .{ .add = .{ .name = try .init(case.name), .allowed_hosts = .{}, .value = try .init(scanned_value) } } };
+        defer std.crypto.secureZero(u8, std.mem.asBytes(c));
+        try api.caseOf(api.SecretsMutation, "add", api.caseOf(api.MutationCall, "secrets", c)).allowed_hosts.append(try .init(case.host));
+        var s: RefuseScan = .{ .client = cl, .call = c, .plant = plant };
+        const thread = try std.Thread.spawn(.{ .stack_size = app_thread_stack }, refuseThenScanThread, .{&s});
+        thread.join();
+        try testing.expectEqual(@as(?api.ErrorCode, case.code), s.code);
+        if ((s.pieces != 0) != (plant != .none)) {
+            std.debug.print("{s}: {d} places on the stack hold {d} bytes of the value in a row, with {t} planted\n", .{ case.name, s.pieces, piece_len, plant });
+            return error.TestUnexpectedResult;
+        }
+    };
     stopped = true;
     try r.stop(gpa);
 }

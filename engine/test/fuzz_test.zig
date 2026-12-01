@@ -5,11 +5,13 @@
 //! slots of the log, with their checksums made to hold again so the bytes behind them are read
 //! too, the record's segments, lines and head, a scope opened, verified and queried over them,
 //! its times, the receipts' lines and every form a receipt is written in from them, the names of
-//! the record's directories, the vault's redaction of any text, and the escaping of any text
+//! the record's directories, the vault's redaction of any text, the escaping of any text
 //! (`io/printable.zig` and the JSON encoder's strings), which never lets a control or an
-//! invisible character reach a terminal. Each target reads any bytes without a crash, a hang or a
-//! broken assertion, and what it reads whole it writes back the same. `zig build test` runs every
-//! target on its corpus; `zig build test-fuzz --fuzz` fuzzes them where the system supports it.
+//! invisible character reach a terminal, and the `silo` command's command line, the times it is
+//! given, a record line it writes for a person and a secret's value it reads from a descriptor.
+//! Each target reads any bytes without a crash, a hang or a broken assertion, and what it reads
+//! whole it writes back the same. `zig build test` runs every target on its corpus;
+//! `zig build test-fuzz --fuzz` fuzzes them where the system supports it.
 //! Tests planted with a broken parser, check or redaction show the targets catch it
 //! (`check-must-catch-a-fault`).
 //!
@@ -21,6 +23,8 @@ const io = @import("io");
 const recorder = @import("recorder");
 const receipts = @import("receipts");
 const loop = @import("loop");
+const command = @import("command");
+const support = @import("support");
 
 const api = engine.api;
 const core = engine.core;
@@ -937,6 +941,73 @@ test "AUDIT-A: no host taken is another spelling of an address, nor a local one"
     for (host_spellings) |h| try checkHost(core.input.validHost, h);
 }
 
+test "planted: a command line read without a parameter its action requires is caught" {
+    const forgets = struct {
+        fn parse(words: []const []const u8) command.parse.Request {
+            var req = command.parse.parse(words);
+            switch (req.what) {
+                .run => |*p| for (command.table.specOf(p.action).params, 0..) |param, i| {
+                    if (param.required) {
+                        p.slots[i].len = 0;
+                        break;
+                    }
+                },
+                else => {},
+            }
+            return req;
+        }
+    }.parse;
+    var buf: [4096]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&buf);
+    const words = [_][]const u8{ "computers", "get", "1" };
+    try testing.expectError(error.RequiredMissing, checkCommandLine(forgets, &words, &out));
+    try checkCommandLine(command.parse.parse, &words, &out);
+}
+
+test "planted: a bundle read without --dest-path is caught" {
+    const ignores = struct {
+        fn parse(words: []const []const u8) command.parse.Request {
+            var with: [16][]const u8 = undefined;
+            @memcpy(with[0..words.len], words);
+            with[words.len] = "--dest-path";
+            with[words.len + 1] = "/tmp/b";
+            var req = command.parse.parse(with[0 .. words.len + 2]);
+            switch (req.what) {
+                .run => |*p| for (command.table.specOf(p.action).params, 0..) |param, i| {
+                    if (std.mem.eql(u8, param.name, "dest_path")) p.slots[i].len = 0;
+                },
+                else => {},
+            }
+            return req;
+        }
+    }.parse;
+    var buf: [4096]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&buf);
+    const words = [_][]const u8{ "receipts", "export", "2", "--format", "bundle" };
+    try testing.expectError(error.NeedsMissing, checkCommandLine(ignores, &words, &out));
+    try checkCommandLine(command.parse.parse, &words, &out);
+}
+
+test "planted: a secret's value repeated in what a command line gets wrong is caught" {
+    const repeats = struct {
+        fn parse(words: []const []const u8) command.parse.Request {
+            var req = command.parse.parse(words);
+            switch (req.what) {
+                // The word given is said as a flag's name, which is said as it is.
+                .usage => |*u| u.problem = .{ .global_value = words[2] },
+                else => {},
+            }
+            return req;
+        }
+    }.parse;
+    var buf: [4096]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&buf);
+    const words = [_][]const u8{ "secrets", "add", "ghp_value", "--value-stdin" };
+    try testing.expectError(error.SecretValueRepeated, checkCommandLine(repeats, &words, &out));
+    out = .fixed(&buf);
+    try checkCommandLine(command.parse.parse, &words, &out);
+}
+
 test "planted: a host check that takes an address spelled in hex is caught" {
     // The check of before: a name is taken when its last label holds a letter, and `x` is one.
     const takesHex = struct {
@@ -1148,6 +1219,216 @@ test "fuzz: a scope opened, verified and queried over any segment and head" {
         try corpus.append(gpa, try e.toOwnedSlice(gpa));
     }
     try testing.fuzz({}, fuzzScope, .{ .corpus = corpus.items });
+}
+
+// ---------------------------------------------------------------------------------------------
+// The command
+// ---------------------------------------------------------------------------------------------
+
+/// The bytes, cut at each zero byte, as the words of a command line.
+fn wordsOf(bytes: []const u8, out: *[32][]const u8) []const []const u8 {
+    var n: usize = 0;
+    var it = std.mem.splitScalar(u8, bytes, 0);
+    while (it.next()) |w| {
+        if (n == out.len) break;
+        out[n] = w;
+        n += 1;
+    }
+    return out[0..n];
+}
+
+/// What every command line read must hold, whatever its words, read by `parseFn`. Returns what
+/// does not hold, by name.
+fn checkCommandLine(comptime parseFn: fn ([]const []const u8) command.parse.Request, words: []const []const u8, out: *std.Io.Writer) !void {
+    const req = parseFn(words);
+    switch (req.what) {
+        // Whatever is wrong is said, and a word that looks like a secret's value, given to
+        // `secrets add`, is never repeated.
+        .usage => |u| {
+            try command.help.writeProblem(out, &u);
+            if (u.scope.action) |a| if (command.table.specOf(a).takes_secret) {
+                for (words) |w| {
+                    if (std.mem.startsWith(u8, w, "ghp_") and w.len > 4 and std.mem.indexOf(u8, out.buffered(), w) != null) return error.SecretValueRepeated;
+                }
+            };
+            // A text the engine refuses carries the name the engine gives its rule.
+            switch (u.problem) {
+                .refused_value => |r| if (r.code != r.param.rule.refusal()) return error.RefusalMisnamed,
+                else => {},
+            }
+        },
+        .help => |scope| try command.help.writeHelp(out, scope),
+        // A command line that reads gives every parameter its action needs, one of its forms
+        // whole if it has forms, and what a word of a choice needs.
+        .run => |p| {
+            const s = command.table.specOf(p.action);
+            for (s.params, 0..) |param, i| {
+                if (param.required and p.slots[i].len == 0) return error.RequiredMissing;
+            }
+            var whole: usize = 0;
+            for (s.forms) |form| {
+                var all = true;
+                for (form) |name| {
+                    for (s.params, 0..) |param, i| {
+                        if (std.mem.eql(u8, param.name, name) and p.slots[i].len == 0) all = false;
+                    }
+                }
+                if (all) whole += 1;
+            }
+            if (s.forms.len > 0 and whole != 1) return error.NotOneFormWhole;
+            for (s.needs) |n| {
+                var chosen: ?[]const u8 = null;
+                var needed_given = false;
+                for (s.params, 0..) |param, i| {
+                    if (std.mem.eql(u8, param.name, n.choice)) {
+                        const ws = param.value.choice;
+                        chosen = if (p.slots[i].len > 0) ws[p.slots[i].values[0].word] else param.default;
+                    }
+                    if (std.mem.eql(u8, param.name, n.needs)) needed_given = p.slots[i].len > 0;
+                }
+                if (chosen != null and std.mem.eql(u8, chosen.?, n.word) and !needed_given) return error.NeedsMissing;
+            }
+        },
+        .version, .llms, .schema => {},
+    }
+}
+
+fn fuzzCommandLine(_: void, smith: *Smith) anyerror!void {
+    var buf: [512]u8 = undefined;
+    var words_buf: [32][]const u8 = undefined;
+    const words = wordsOf(bytesOf(smith, &buf, 0x5c01), &words_buf);
+    const out_buf = try gpa.alloc(u8, 1 << 16);
+    defer gpa.free(out_buf);
+    var out: std.Io.Writer = .fixed(out_buf);
+    try checkCommandLine(command.parse.parse, words, &out);
+}
+
+test "fuzz: the command line of silo" {
+    var corpus: std.ArrayList([]const u8) = .empty;
+    defer freeCorpus(&corpus);
+    for ([_][]const u8{
+        "computers\x00setup\x00main\x00limited",
+        "record\x00query\x003\x00--kind\x00file-change\x00--since=2026-11-30T09:00:00Z\x00--json",
+        "record\x00verify",
+        "receipts\x00export\x00--computer\x001\x00--from\x001\x00--to\x002\x00--format\x00bundle",
+        "receipts\x00export\x002\x00--format\x00bundle\x00--dest-path\x00/tmp/b",
+        "network\x00allow_host\x001\x00192.168.1.10\x00--json",
+        "secrets\x00add\x00ghp_name\x00--host\x00localhost\x00--value-stdin",
+        "network\x00allow_host\x001\x00127.0.0.1",
+        "secrets\x00add\x00gh\x00--host\x00api.github.com\x00ghp_value",
+        "secrets\x00add\x00gh\x00--value\x00ghp_value",
+        "receipts\x00get\x00--computer\x001\x00--from\x001\x00--to\x002",
+        "--schema\x00computers\x00setup",
+        "--\x00-x",
+    }) |line| try entry(&corpus, line);
+    try testing.fuzz({}, fuzzCommandLine, .{ .corpus = corpus.items });
+}
+
+fn fuzzCommandTime(_: void, smith: *Smith) anyerror!void {
+    var buf: [64]u8 = undefined;
+    const t = command.time.parse(bytesOf(smith, &buf, 0x5c02)) orelse return;
+    // A time read is an instant from 1970 on, and the form the record writes reads back to it.
+    try testing.expect(t >= 0);
+    var out: [30]u8 = undefined;
+    try testing.expectEqual(@as(?i64, t), command.time.parse(json.rfc3339(&out, t)));
+}
+
+test "fuzz: a time given to silo" {
+    var corpus: std.ArrayList([]const u8) = .empty;
+    defer freeCorpus(&corpus);
+    for ([_][]const u8{ "2026-11-30T09:00:00Z", "2025-11-28T19:20:41.123456789Z", "2025-11-28T20:20:41.1+01:00", "2262-04-11T23:47:16.854775807Z", "1970-01-01T00:00:00z" }) |t| try entry(&corpus, t);
+    try testing.fuzz({}, fuzzCommandTime, .{ .corpus = corpus.items });
+}
+
+fn fuzzRecordLineForAPerson(_: void, smith: *Smith) anyerror!void {
+    var buf: [2048]u8 = undefined;
+    const bytes = bytesOf(smith, &buf, 0x5c03);
+    const out_buf = try gpa.alloc(u8, 1 << 16);
+    defer gpa.free(out_buf);
+    var out: std.Io.Writer = .fixed(out_buf);
+    // A width the fuzzer picks: every row stays within it, and starts with what the line is.
+    const width = 40 + @as(usize, smith.value(u8));
+    try command.text.writeRecordLine(gpa, &out, bytes, width);
+    const printed = out.buffered();
+    var rows = std.mem.splitScalar(u8, std.mem.trimEnd(u8, printed, "\n"), '\n');
+    const mark = rows.peek().?[0..18];
+    while (rows.next()) |row| {
+        try testing.expect(std.mem.startsWith(u8, row, mark));
+        var cols: usize = 0;
+        var it: io.printable.Iterator = .{ .bytes = row };
+        while (it.next()) |item| cols += switch (item) {
+            .char => |c| io.printable.columnsOf(c.cp),
+            .byte => 1,
+        };
+        try testing.expect(cols <= width);
+    }
+    // Lines that end with their newline, with no control, no C1 and no invisible character.
+    try testing.expect(std.mem.endsWith(u8, printed, "\n"));
+    if (support.unsafeForTerminal(printed)) |at| {
+        std.debug.print("unsafe for a terminal at {d}: {s}\n", .{ at, printed });
+        return error.TestUnexpectedResult;
+    }
+    // A line is shown as a fact, or as a gap, only when it says it is a fact.
+    if (std.mem.startsWith(u8, printed, "fact ") or std.mem.startsWith(u8, printed, "gap ")) {
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, bytes, .{});
+        defer parsed.deinit();
+        try testing.expectEqualStrings("fact", parsed.value.object.get("is").?.string);
+    }
+}
+
+test "fuzz: a record line written for a person" {
+    var corpus: std.ArrayList([]const u8) = .empty;
+    defer freeCorpus(&corpus);
+    for ([_][]const u8{
+        "{\"v\":1,\"seq\":3,\"time\":\"2026-11-30T09:00:00.000000000Z\",\"is\":\"fact\",\"kind\":\"host_reached\",\"host\":\"pypi.org\"}",
+        "{\"v\":1,\"seq\":4,\"is\":\"report\",\"kind\":\"tool_call\",\"text\":\"\\u001b[31m\"}",
+        "{\"seq\":5,\"is\":\"fact\",\"kind\":\"gap\",\"lost\":{\"from\":1,\"to\":[2,3]}}",
+        "not json \x1b]0;x\x07",
+        "{\"seq\":6,\"is\":\"report\",\"kind\":\"tool_call\",\"text\":\"\\u202etcaf\\u202c \\u200b\\u2028 \\ufeff\"}",
+        "{\"seq\":7,\"is\":\"report\",\"kind\":\"tool_call\",\"text\":\"\xe2\x80\xae raw\"}",
+    }) |line| try entry(&corpus, line);
+    try testing.fuzz({}, fuzzRecordLineForAPerson, .{ .corpus = corpus.items });
+}
+
+/// `bytes` without the one newline that ends them, as a secret's value is read.
+fn withoutLastNewline(bytes: []const u8) []const u8 {
+    if (std.mem.endsWith(u8, bytes, "\r\n")) return bytes[0 .. bytes.len - 2];
+    if (std.mem.endsWith(u8, bytes, "\n")) return bytes[0 .. bytes.len - 1];
+    return bytes;
+}
+
+fn fuzzSecretValue(_: void, smith: *Smith) anyerror!void {
+    var buf: [command.secret_input.max + 64]u8 = undefined;
+    const bytes = bytesOf(smith, &buf, 0x5c04);
+    var fds: [2]sys.Fd = undefined;
+    if (std.c.pipe(&fds) != 0) return error.PipeFailed;
+    defer sys.close(fds[0]);
+    try sys.writeAll(fds[1], bytes);
+    sys.close(fds[1]);
+    var value: command.secret_input.Buffer = undefined;
+    defer std.crypto.secureZero(u8, &value);
+    var prompt_buf: [256]u8 = undefined;
+    var prompt: std.Io.Writer = .fixed(&prompt_buf);
+    const want = withoutLastNewline(bytes);
+    const got = command.secret_input.read(&value, .{ .fd = fds[0] }, &prompt, "gh") catch |err| switch (err) {
+        error.Empty => return testing.expectEqual(@as(usize, 0), want.len),
+        error.TooLong => return testing.expect(want.len > command.secret_input.max),
+        // A descriptor that is no terminal is read to its end: it is never one line too many.
+        error.MoreThanOneLine, error.Interrupted, error.Quit, error.NotATerminal, error.ReadFailed, error.WriteFailed => return err,
+    };
+    // The value is the bytes read, but the one newline that ends them, and nothing is asked.
+    try testing.expect(got.len <= command.secret_input.max);
+    try testing.expectEqualStrings(want, got);
+    try testing.expectEqual(@as(usize, 0), prompt.end);
+}
+
+test "fuzz: a secret's value read from a descriptor" {
+    var corpus: std.ArrayList([]const u8) = .empty;
+    defer freeCorpus(&corpus);
+    const longest: [command.secret_input.max]u8 = @splat('v');
+    const one_more: [command.secret_input.max + 1]u8 = @splat('v');
+    for ([_][]const u8{ "ghp_value", "ghp_value\n", "two\nlines\r\n", "", "\n", &longest, &one_more, longest ++ "\n", longest ++ "\r\n" }) |v| try entry(&corpus, v);
+    try testing.fuzz({}, fuzzSecretValue, .{ .corpus = corpus.items });
 }
 
 // ---------------------------------------------------------------------------------------------

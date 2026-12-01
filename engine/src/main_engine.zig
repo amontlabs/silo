@@ -6,7 +6,8 @@
 //! ```
 //!
 //! The data directory is `--data`, else `$SILO_DATA`, else `~/Library/Application Support/Silo`
-//! on a Mac and `$XDG_DATA_HOME/silo` or `~/.local/share/silo` on Linux. SIGTERM and SIGINT stop
+//! on a Mac and `$XDG_DATA_HOME/silo` or `~/.local/share/silo` on Linux; a variable set to nothing
+//! counts as not set (`io/default_data.zig`). SIGTERM and SIGINT stop
 //! it cleanly. It exits 0 after a clean stop, and otherwise prints the named failure and exits 1.
 
 const std = @import("std");
@@ -16,6 +17,7 @@ const loop = @import("loop");
 const drivers = @import("drivers");
 
 const sys = io.sys;
+const default_data = io.default_data;
 
 var running: ?*loop.Engine = null;
 
@@ -56,33 +58,6 @@ fn parseArgs(it: anytype) Args {
     return .{ .run = data };
 }
 
-/// Where the environment's variables are read: the process's own, or a test's.
-const Env = struct {
-    ctx: ?*const anyopaque = null,
-    get_fn: *const fn (ctx: ?*const anyopaque, name: [:0]const u8) ?[]const u8,
-
-    fn get(self: Env, name: [:0]const u8) ?[]const u8 {
-        return self.get_fn(self.ctx, name);
-    }
-
-    const process: Env = .{ .get_fn = processGet };
-
-    fn processGet(_: ?*const anyopaque, name: [:0]const u8) ?[]const u8 {
-        return sys.getenv(name);
-    }
-};
-
-/// The data directory when `--data` is not given: `$SILO_DATA`, else a directory under `$HOME`
-/// that depends on the system; none when neither is set. A path too long is a failure, never
-/// taken for none.
-fn defaultData(buf: *sys.PathBuf, env: Env, darwin: bool) error{NameTooLong}!?[]const u8 {
-    if (env.get("SILO_DATA")) |d| return try sys.pathZ(buf, "{s}", .{d});
-    const home = env.get("HOME") orelse return null;
-    if (darwin) return try sys.pathZ(buf, "{s}/Library/Application Support/Silo", .{home});
-    if (env.get("XDG_DATA_HOME")) |x| return try sys.pathZ(buf, "{s}/silo", .{x});
-    return try sys.pathZ(buf, "{s}/.local/share/silo", .{home});
-}
-
 /// Makes the process safe to hold secrets, before it holds any: it can write no core file.
 fn hardenProcess() error{LimitFailed}!void {
     try sys.disableCoreDumps();
@@ -109,7 +84,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         },
     };
     var data_buf: sys.PathBuf = undefined;
-    const found = if (given) |d| d else defaultData(&data_buf, Env.process, sys.is_darwin) catch |err| switch (err) {
+    const found = if (given) |d| d else default_data.defaultData(&data_buf, default_data.Env.process, sys.is_darwin) catch |err| switch (err) {
         error.NameTooLong => {
             say("silo-engine: the default data directory's path is too long: give --data", .{});
             return 2;
@@ -213,47 +188,6 @@ test "the arguments: --data and its directory, nothing, a missing directory, an 
     try testing.expectEqualDeep(Args{ .unknown = "--verbose" }, parsed(&.{"--verbose"}));
     try testing.expectEqualDeep(Args{ .unknown = "/d" }, parsed(&.{"/d"}));
     try testing.expectEqualDeep(Args{ .unknown = "-x" }, parsed(&.{ "--data", "/d", "-x" }));
-}
-
-/// An environment of a test: names and their values.
-const TestEnv = struct {
-    pairs: []const [2][]const u8,
-
-    fn env(self: *const TestEnv) Env {
-        return .{ .ctx = self, .get_fn = get };
-    }
-
-    fn get(ctx: ?*const anyopaque, name: [:0]const u8) ?[]const u8 {
-        const self: *const TestEnv = @ptrCast(@alignCast(ctx.?));
-        for (self.pairs) |p| {
-            if (std.mem.eql(u8, p[0], name)) return p[1];
-        }
-        return null;
-    }
-};
-
-fn expectDefault(want: ?[]const u8, pairs: []const [2][]const u8, darwin: bool) !void {
-    var buf: sys.PathBuf = undefined;
-    const e: TestEnv = .{ .pairs = pairs };
-    const got = try defaultData(&buf, e.env(), darwin);
-    if (want) |w| try testing.expectEqualStrings(w, got.?) else try testing.expectEqual(@as(?[]const u8, null), got);
-}
-
-test "the default data directory: SILO_DATA, then HOME by system, then XDG_DATA_HOME on Linux" {
-    for ([_]bool{ true, false }) |darwin| {
-        try expectDefault("/s", &.{ .{ "SILO_DATA", "/s" }, .{ "HOME", "/h" }, .{ "XDG_DATA_HOME", "/x" } }, darwin);
-        // No SILO_DATA and no HOME: none, and the program says so.
-        try expectDefault(null, &.{}, darwin);
-        try expectDefault(null, &.{.{ "XDG_DATA_HOME", "/x" }}, darwin);
-    }
-    try expectDefault("/h/Library/Application Support/Silo", &.{ .{ "HOME", "/h" }, .{ "XDG_DATA_HOME", "/x" } }, true);
-    try expectDefault("/x/silo", &.{ .{ "HOME", "/h" }, .{ "XDG_DATA_HOME", "/x" } }, false);
-    try expectDefault("/h/.local/share/silo", &.{.{ "HOME", "/h" }}, false);
-    // A path too long is a failure, never taken for no directory.
-    const long: [sys.path_max]u8 = @splat('a');
-    var buf: sys.PathBuf = undefined;
-    const e: TestEnv = .{ .pairs = &.{.{ "HOME", &long }} };
-    try testing.expectError(error.NameTooLong, defaultData(&buf, e.env(), true));
 }
 
 test "the engine's process can write no core file, nor raise its limit to write one" {

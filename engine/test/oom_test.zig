@@ -11,9 +11,14 @@
 //! the runtime (`loop/runtime.zig`) opened, given a call of every kind that allocates on its way
 //! to the disk (a computer, whose record opens its scope, a secret, a labelled checkpoint, whose
 //! label the record learns from its effect, a host), driver results, a URL a secret's value is
-//! taken out of, a tick, then stopped and opened again; the client and its C interface opened
-//! with no engine; a client's call, read of the whole state and read against a live engine,
-//! after which the same client must carry on as if nothing had failed. The server's answers to reads and exports are run so by a test of
+//! taken out of, a tick, then stopped and opened again; the client, its read client and its C
+//! interface opened with no engine; a client's call, read of the whole state and read against a
+//! live engine, after which the same client must carry on as if nothing had failed; and the
+//! `silo` command against a live engine: its reads of the status, the whole state, rows, pages,
+//! the record of a computer and the engine's own, a receipt and its exports, and a mutating call,
+//! each with nothing leaked, its JSON lines whole, the engine's events moved by what it carried
+//! out alone, never an unknown outcome, and the command run again unfailed after. The server's
+//! answers to reads and exports are run so by a test of
 //! `loop/server.zig`, which reaches them without a socket. What the server does with a socket is
 //! not run here.
 //!
@@ -31,6 +36,7 @@ const client_mod = @import("client");
 const silo = @import("silo_client");
 const drivers = @import("drivers");
 const support = @import("support");
+const command = @import("command");
 
 const api = engine.api;
 const core = engine.core;
@@ -407,11 +413,20 @@ fn clientWithNoEngine(gpa: std.mem.Allocator) !void {
     var tmp_buf: sys.PathBuf = undefined;
     const data = try sys.pathZ(&tmp_buf, "/tmp/silo-oom-none-{d}", .{std.c.getpid()});
     const c = client_mod.Client.open(gpa, data, .{ .retries = 0, .io_timeout_ms = 100 }) catch |err| switch (err) {
+        error.EngineUnreachable => null,
+        error.OutOfMemory => return error.OutOfMemory,
+        error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.SocketPathTooLong, error.Unauthenticated, error.HistoryChanged => return err,
+    };
+    if (c) |found| {
+        found.close();
+        return error.TestUnexpectedResult;
+    }
+    const r = client_mod.ReadClient.open(gpa, data, .{ .retries = 0, .io_timeout_ms = 100 }) catch |err| switch (err) {
         error.EngineUnreachable => return,
         error.OutOfMemory => return error.OutOfMemory,
         error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.SocketPathTooLong, error.Unauthenticated, error.HistoryChanged => return err,
     };
-    c.close();
+    r.close();
     return error.TestUnexpectedResult;
 }
 
@@ -533,6 +548,138 @@ test "a client against a live engine, every allocation failed, then carrying on"
         try clientSteps(c, failing.allocator(), computer, modes[(k + 1) % modes.len]);
         if (!failed) break;
     }
+    running = false;
+    try r.stop(gpa);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The command
+// ---------------------------------------------------------------------------------------------
+
+/// The number of the engine's last event, read without a session, so that reading it moves
+/// nothing.
+fn lastEvent(reads: *client_mod.ReadClient) !u64 {
+    const r = try reads.readReply(&.{ .engine = .status });
+    defer testing.allocator.destroy(r);
+    return switch (client_mod.replyAs(.engine_status, r)) {
+        .answer => |st| @backingInt(st.event_seq),
+        .refused, .other => error.TestUnexpectedResult,
+    };
+}
+
+/// Runs the command line `args` with `gpa`, its output written apart from it.
+fn runCommand(gpa: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer.Allocating) error{OutOfMemory}!?command.failure.Failure {
+    var err_buf: [4096]u8 = undefined;
+    var err: std.Io.Writer = .fixed(&err_buf);
+    const env: io.default_data.TestEnv = .{ .pairs = &.{} };
+    const world: command.World = .{ .gpa = gpa, .out = &out.writer, .err = &err, .env = env.env(), .stdin = -1, .cwd = "/tmp" };
+    const req = command.parse.parse(args);
+    return command.execute(&world, &req);
+}
+
+/// Each line of `text` is one JSON object with its version: the record's own for a line of the
+/// record, the form's for any other.
+fn expectWholeLines(text: []const u8, version: u16) !void {
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, line, .{});
+        defer parsed.deinit();
+        try testing.expectEqual(@as(i64, version), parsed.value.object.get("v").?.integer);
+    }
+}
+
+test "the command against a live engine, every allocation failed, then carrying on" {
+    const gpa = testing.allocator;
+    var tmp = try support.TmpDir.make("oom-command");
+    defer tmp.remove();
+    var out_dir = try support.TmpDir.make("oom-command-out");
+    defer out_dir.remove();
+    const mock = try gpa.create(drivers.MockDriver);
+    defer gpa.destroy(mock);
+    mock.* = .{};
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+    var running = true;
+    defer if (running) r.stop(gpa) catch |err| std.debug.panic("engine stop: {t}", .{err});
+    const d = tmp.path();
+    // A computer and two checkpoints of it: receipt 2 ends at the second.
+    for ([_][]const []const u8{
+        &.{ "--data", d, "computers", "setup", "main", "limited" },
+        &.{ "--data", d, "checkpoints", "create", "1", "--label", "before" },
+        &.{ "--data", d, "checkpoints", "create", "1" },
+    }) |args| {
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        try testing.expectEqual(@as(?command.failure.Failure, null), try runCommand(gpa, args, &out));
+        try support.waitIdle(d);
+    }
+    var dest_buf: sys.PathBuf = undefined;
+    const dest = try out_dir.sub(&dest_buf, "receipt.md");
+    const reads = try client_mod.ReadClient.open(gpa, d, .{});
+    defer reads.close();
+    const Case = struct { args: []const []const u8, json: ?u16 = null, mutates: bool = false };
+    const cases = [_]Case{
+        .{ .args = &.{ "engine", "status", "--json" }, .json = 2 },
+        .{ .args = &.{ "engine", "snapshot" } },
+        .{ .args = &.{ "computers", "list" } },
+        .{ .args = &.{ "checkpoints", "list", "1" } },
+        .{ .args = &.{ "record", "query", "1" } },
+        .{ .args = &.{ "record", "query", "--json" }, .json = 1 },
+        .{ .args = &.{ "receipts", "get", "2" } },
+        .{ .args = &.{ "receipts", "export", "2" } },
+        .{ .args = &.{ "receipts", "export", "2", "--dest-path", dest, "--json" }, .json = 2 },
+        .{ .args = &.{ "network", "allow_host", "1", "pypi.org", "--json" }, .json = 2, .mutates = true },
+    };
+    for (cases) |case| {
+        var full: std.ArrayList([]const u8) = .empty;
+        defer full.deinit(gpa);
+        try full.appendSlice(gpa, &.{ "--data", d });
+        try full.appendSlice(gpa, case.args);
+        var k: usize = 0;
+        while (true) : (k += 1) {
+            errdefer std.debug.print("silo {s} {s}, allocation {d} failed\n", .{ case.args[0], case.args[1], k });
+            var failing: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = k });
+            var out: std.Io.Writer.Allocating = .init(gpa);
+            defer out.deinit();
+            const before = try lastEvent(reads);
+            const got = runCommand(failing.allocator(), full.items, &out);
+            const moved = try lastEvent(reads) - before;
+            if (!failing.has_induced_failure) {
+                // Every allocation the command makes was failed in turn: this run failed none.
+                try testing.expectEqual(@as(?command.failure.Failure, null), try got);
+                if (case.json) |v| try expectWholeLines(out.written(), v);
+                break;
+            }
+            if (got) |failed| {
+                const f = failed orelse return error.TestUnexpectedResult;
+                switch (f) {
+                    .out_of_memory => {},
+                    // Never a call sent and its outcome unknown, nor any other failure.
+                    else => {
+                        std.debug.print("failed with {s}\n", .{command.failure.nameOf(f)});
+                        return error.TestUnexpectedResult;
+                    },
+                }
+            } else |err| switch (err) {
+                error.OutOfMemory => {},
+            }
+            // A read moves no event. A mutating call whose allocation failed was never sent:
+            // at most its session was opened.
+            if (case.mutates) try testing.expect(moved <= 1) else try testing.expectEqual(@as(u64, 0), moved);
+            // The same command, run again unfailed, does what it is asked.
+            var again: std.Io.Writer.Allocating = .init(gpa);
+            defer again.deinit();
+            const before_again = try lastEvent(reads);
+            try testing.expectEqual(@as(?command.failure.Failure, null), try runCommand(gpa, full.items, &again));
+            if (case.json) |v| try expectWholeLines(again.written(), v);
+            if (!case.mutates) try testing.expectEqual(before_again, try lastEvent(reads));
+        }
+    }
+    // And the engine answers as before.
+    var status: std.Io.Writer.Allocating = .init(gpa);
+    defer status.deinit();
+    try testing.expectEqual(@as(?command.failure.Failure, null), try runCommand(gpa, &.{ "--data", d, "engine", "status", "--json" }, &status));
+    try expectWholeLines(status.written(), 2);
     running = false;
     try r.stop(gpa);
 }

@@ -452,3 +452,33 @@ pub const FakeEngine = struct {
         }
     }
 };
+
+/// The characters that change how a terminal shows text without being seen: bidi controls,
+/// zero-width and other format characters, line and paragraph separators, and tags. Kept here,
+/// apart from the code that escapes them, so a test holds that code to a list of its own.
+pub fn invisible(cp: u21) bool {
+    return cp == 0xad or cp == 0x61c or cp == 0x180e or (cp >= 0x200b and cp <= 0x200f) or
+        (cp >= 0x2028 and cp <= 0x202e) or (cp >= 0x2060 and cp <= 0x206f) or cp == 0xfeff or
+        (cp >= 0xfff9 and cp <= 0xfffb) or (cp >= 0xe0000 and cp <= 0xe007f);
+}
+
+/// Where `out` holds what must not reach a terminal as it is: a control character but the
+/// newline, DEL, a C1 control, a byte that is not UTF-8, or an invisible character; null when
+/// it holds none.
+pub fn unsafeForTerminal(out: []const u8) ?usize {
+    var i: usize = 0;
+    while (i < out.len) {
+        const b = out[i];
+        if (b == '\n' or (b >= 0x20 and b < 0x7f)) {
+            i += 1;
+            continue;
+        }
+        if (b < 0x80) return i;
+        const len = std.unicode.utf8ByteSequenceLength(b) catch return i;
+        if (i + len > out.len) return i;
+        const cp = std.unicode.utf8Decode(out[i..][0..len]) catch return i;
+        if (cp < 0xa0 or invisible(cp)) return i;
+        i += len;
+    }
+    return null;
+}
