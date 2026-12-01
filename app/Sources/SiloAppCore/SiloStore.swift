@@ -31,7 +31,9 @@ public final class SiloStore {
     // -----------------------------------------------------------------------------------------
 
     public private(set) var connectionState: ConnectionState = .disconnected(lastError: nil)
-    public private(set) var epoch: UInt64 = 0
+    public private(set) var epoch: UInt64 = 0 {
+        didSet { tracer?.record(category: .store, name: "store.epoch", fields: ["epoch": String(epoch)]) }
+    }
     public private(set) var projection: SiloProjection?
     /// Actions asked for and not resolved, oldest first.
     public private(set) var pendingActions: [PendingAction] = []
@@ -69,8 +71,18 @@ public final class SiloStore {
     // -----------------------------------------------------------------------------------------
 
     public private(set) var toasts = ToastQueue()
-    public var activeView: ActiveView = .overview
-    public var overviewMode: OverviewMode = .timeline
+    public var activeView: ActiveView = .overview {
+        didSet {
+            guard activeView != oldValue else { return }
+            tracer?.record(category: .store, name: "store.activeView", fields: ["view": Self.traceName(activeView)])
+        }
+    }
+    public var overviewMode: OverviewMode = .timeline {
+        didSet {
+            guard overviewMode != oldValue else { return }
+            tracer?.record(category: .store, name: "store.overviewMode", fields: ["mode": overviewMode.rawValue])
+        }
+    }
     /// History shows only this computer's entries when set.
     public var historyFilter: UInt64?
     public private(set) var scopeByComputer: [UInt64: ComputerScope] = [:]
@@ -123,18 +135,27 @@ public final class SiloStore {
     /// the tests of the protocol.
     @ObservationIgnored var projectionObserver: ((SiloProjection) -> Void)?
     @ObservationIgnored var connectionObserver: ((ConnectionState) -> Void)?
+    /// Records the store's changes in category `store` when tracing is on. Its fields never
+    /// hold a secret's value: actions are named by their kind only.
+    @ObservationIgnored private let tracer: AppTracer?
 
     public init(
         clientFactory: @escaping EngineSessionController.ClientFactory,
         followTimeoutMs: Int32 = 1000,
         reconnectBackoff: ReconnectPolicy = .standard,
         defaults: UserDefaults? = nil,
-        peerTabOrderKey: String = "silo.peerTabOrder"
+        peerTabOrderKey: String = "silo.peerTabOrder",
+        tracer: AppTracer? = nil
     ) {
         session = EngineSessionController(
             clientFactory: clientFactory, followTimeoutMs: followTimeoutMs, reconnectBackoff: reconnectBackoff)
         self.defaults = defaults
         self.peerTabOrderKey = peerTabOrderKey
+        self.tracer = tracer
+        if let tracer, tracer.isEnabled {
+            // Held weakly: a store that is gone reports only that.
+            tracer.registerStateDumper(name: "store") { [weak self] in self?.traceState() ?? ["released": "true"] }
+        }
     }
 
     deinit {
@@ -174,11 +195,72 @@ public final class SiloStore {
     private func show(_ p: SiloProjection) {
         projection = p
         projectionObserver?(p)
+        tracer?.record(category: .store, name: "store.projection", fields: [
+            "history": String(p.history.prefix(8)), "seq": String(p.seq), "computers": String(p.computers.count),
+            "secrets": String(p.secrets.count), "pending": String(self.pendingActions.count),
+        ])
     }
 
     private func setConnection(_ s: ConnectionState) {
         connectionState = s
         connectionObserver?(s)
+        tracer?.record(category: .store, name: "store.connection", fields: Self.traceFields(s))
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Tracing
+    // -----------------------------------------------------------------------------------------
+
+    /// What a snapshot of the tracer shows of the store: counts and names, never a value.
+    private func traceState() -> [String: String] {
+        var state = Self.traceFields(connectionState)
+        state["epoch"] = String(epoch)
+        state["history"] = projection.map { String($0.history.prefix(8)) } ?? "none"
+        state["seq"] = projection.map { String($0.seq) } ?? "none"
+        state["computers"] = String(projection?.computers.count ?? 0)
+        state["secrets"] = String(projection?.secrets.count ?? 0)
+        state["pending"] = String(pendingActions.count)
+        state["activeView"] = Self.traceName(activeView)
+        state["overviewMode"] = overviewMode.rawValue
+        return state
+    }
+
+    private static func traceFields(_ s: ConnectionState) -> [String: String] {
+        switch s {
+        case .disconnected(let error):
+            var fields = ["state": "disconnected"]
+            if let error { fields["error"] = traceCode(error) }
+            return fields
+        case .syncing: return ["state": "syncing"]
+        case .live: return ["state": "live"]
+        case .resyncing(let reason): return ["state": "resyncing", "reason": "\(reason)"]
+        }
+    }
+
+    /// The name of an error's code, without the text it came with.
+    private static func traceCode(_ error: SiloError) -> String {
+        switch error {
+        case .failed(let code, _): "\(code)"
+        case .decodingFailed: "decodingFailed"
+        case .unsupportedVersion: "unsupportedVersion"
+        }
+    }
+
+    private static func traceName(_ view: ActiveView) -> String {
+        switch view {
+        case .overview: "overview"
+        case .computer(let id): "computer:\(id)"
+        }
+    }
+
+    private func traceAction(_ name: String, _ id: UInt64?, _ summary: ActionSummary, _ more: [String: String] = [:]) {
+        tracer?.record(category: .store, name: name, fields: {
+            var fields = more
+            fields["kind"] = summary.kind.rawValue
+            if let id { fields["action"] = String(id) }
+            if let c = summary.computer { fields["computer"] = String(c) }
+            return fields
+        }())
     }
 
     // -----------------------------------------------------------------------------------------
@@ -384,12 +466,14 @@ public final class SiloStore {
         // thread could be made or the connection was closed.
         defer { action.discard() }
         guard isLive, let c = connection, let p = projection else {
+            traceAction("store.action.unsent", nil, action.summary, ["reason": "notConnected"])
             toasts.push(.warning, UserText.notConnectedForAction)
             return nil
         }
         let id = nextActionId
         nextActionId += 1
         pendingActions.append(PendingAction(id: id, summary: action.summary, phase: .sending))
+        traceAction("store.action.start", id, action.summary)
         let history = p.history
         let client = c.client
         let controller = session
@@ -432,6 +516,13 @@ public final class SiloStore {
         connection: UInt64
     ) {
         guard let index = pendingActions.firstIndex(where: { $0.id == id }) else { return }
+        if tracer?.isEnabled == true {
+            let answer: [String: String] = switch result {
+            case .success(let a): ["answer": "accepted", "op": a.op.map { String($0) } ?? "none"]
+            case .failure(let e): ["answer": "failed", "error": Self.traceCode(e)]
+            }
+            traceAction("store.action.answer", id, pendingActions[index].summary, answer)
+        }
         // The history changed while the call was on its way: nothing of the old one is shown.
         guard projection?.history == history else {
             removePending(id)
@@ -506,6 +597,9 @@ public final class SiloStore {
     }
 
     private func removePending(_ id: UInt64) {
+        if tracer?.isEnabled == true, let action = pendingActions.first(where: { $0.id == id }) {
+            traceAction("store.action.resolved", id, action.summary)
+        }
         pendingActions.removeAll { $0.id == id }
     }
 
