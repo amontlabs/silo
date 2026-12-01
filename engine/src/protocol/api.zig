@@ -686,7 +686,11 @@ pub fn placeholder(secret: SecretId) Placeholder {
 /// tells nothing about the value without the key, which stays outside the engine's files.
 pub fn secretValueDigest(key: *const [32]u8, value: []const u8) [32]u8 {
     var out: [32]u8 = undefined;
-    std.crypto.auth.hmac.sha2.HmacSha256.create(&out, value, key);
+    var mac: std.crypto.auth.hmac.sha2.HmacSha256 = .init(key);
+    // The state holds the value's last bytes, all of a short one, and the key: wiped once done.
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&mac));
+    mac.update(value);
+    mac.final(&out);
     return out;
 }
 
@@ -1052,10 +1056,10 @@ pub fn encode(w: anytype, comptime T: type, value: *const T) EncodeError!void {
         },
         .@"union" => |u| {
             const Tag = u.tag_type.?;
-            const tag = std.meta.activeTag(value.*);
+            const tag = tagOf(T, value);
             try writeInt(w, @typeInfo(Tag).@"enum".tag_type, @backingInt(tag));
             inline for (u.field_names, u.field_types) |name, F| {
-                if (tag == @field(Tag, name)) try encode(w, F, &@field(value.*, name));
+                if (tag == @field(Tag, name)) try encode(w, F, constCaseOf(T, name, value));
             }
         },
         .type, .noreturn, .float, .pointer, .comptime_float, .comptime_int, .undefined, .null => unsupported(T),
@@ -1077,11 +1081,12 @@ pub fn decodeInto(comptime T: type, r: *Reader, out: *T) DecodeError!void {
         .optional => |o| switch (try r.int(u8)) {
             0 => out.* = null,
             1 => {
-                var inner: o.child = undefined;
-                // A decoded copy can hold a secret's value: it is wiped on every way out.
-                defer std.crypto.secureZero(u8, std.mem.asBytes(&inner));
-                try decodeInto(o.child, r, &inner);
-                out.* = inner;
+                // Decoded in place, never through a copy: a copy would take its size of the
+                // caller's stack, and could leave a secret's value behind on it.
+                out.* = @as(o.child, undefined);
+                // Part of a value that failed to decode can be part of a secret's value.
+                errdefer std.crypto.secureZero(u8, std.mem.asBytes(out));
+                try decodeInto(o.child, r, someOf(T, out));
             },
             2...255 => return error.InvalidTag,
         },
@@ -1099,13 +1104,14 @@ pub fn decodeInto(comptime T: type, r: *Reader, out: *T) DecodeError!void {
             const Tag = u.tag_type.?;
             const tag = std.enums.fromInt(Tag, try r.int(@typeInfo(Tag).@"enum".tag_type)) orelse
                 return error.InvalidTag;
+            // Part of a value that failed to decode can be part of a secret's value.
+            errdefer std.crypto.secureZero(u8, std.mem.asBytes(out));
             inline for (u.field_names, u.field_types) |name, F| {
                 if (tag == @field(Tag, name)) {
-                    var payload: F = undefined;
-                    // A decoded copy can hold a secret's value: it is wiped on every way out.
-                    defer std.crypto.secureZero(u8, std.mem.asBytes(&payload));
-                    try decodeInto(F, r, &payload);
-                    out.* = @unionInit(T, name, payload);
+                    // Decoded in place, never through a copy: a copy of each case would take
+                    // its size of the caller's stack, all of them at once in a debug build.
+                    out.* = @unionInit(T, name, undefined);
+                    try decodeInto(F, r, caseOf(T, name, out));
                 }
             }
         },
@@ -1115,8 +1121,36 @@ pub fn decodeInto(comptime T: type, r: *Reader, out: *T) DecodeError!void {
     }
 }
 
-/// Decodes a whole buffer as one `T`, refusing trailing bytes.
+// A debug build reads a union's case, or takes a pointer to its payload or to an optional's
+// value, by loading the whole union or optional onto the stack: up to a frame's body of it.
+// Done in a function of its own, never inlined, that copy is gone once the function returns,
+// so copies never add up along a chain of calls or across the cases of one function, and a
+// call fits the stack of a thread an app starts (512 KiB on macOS).
+
+/// The case `u` holds.
+pub noinline fn tagOf(comptime T: type, u: *const T) std.meta.Tag(T) {
+    return std.meta.activeTag(u.*);
+}
+
+/// The payload of the case `name` of `u`, which holds that case.
+pub noinline fn caseOf(comptime T: type, comptime name: []const u8, u: *T) *@FieldType(T, name) {
+    return &@field(u.*, name);
+}
+
+/// The payload of the case `name` of `u`, which holds that case.
+pub noinline fn constCaseOf(comptime T: type, comptime name: []const u8, u: *const T) *const @FieldType(T, name) {
+    return &@field(u.*, name);
+}
+
+/// The value `opt` holds; it holds one.
+noinline fn someOf(comptime T: type, opt: *T) *@typeInfo(T).optional.child {
+    return &opt.*.?;
+}
+
+/// Decodes a whole buffer as one `T`, refusing trailing bytes. On a refusal `out` is wiped: what
+/// was decoded of it can hold a secret's value.
 pub fn decodeAll(comptime T: type, bytes: []const u8, out: *T) DecodeError!void {
+    errdefer std.crypto.secureZero(u8, std.mem.asBytes(out));
     var r: Reader = .{ .bytes = bytes };
     try decodeInto(T, &r, out);
     try r.finish();
@@ -1239,6 +1273,34 @@ test "a call round-trips and unknown tags and trailing bytes are refused" {
     try testing.expectError(error.InvalidTag, decodeAll(MutationCall, bad_group[0..bytes.len], &back));
 
     try testing.expectError(error.Truncated, decodeAll(MutationCall, bytes[0 .. bytes.len - 1], &back));
+}
+
+test "a whole buffer refused for its trailing bytes leaves nothing of what it decoded" {
+    var hosts: SecretHosts = .{};
+    try hosts.append(try Host.init("api.github.com"));
+    const req: Request = .{ .history = @fromBackingInt(7), .call = .{ .secrets = .{ .add = .{
+        .name = try SecretName.init("github"),
+        .allowed_hosts = hosts,
+        .value = try SecretValue.init("ghp_TRAILING_value"),
+    } } } };
+    var buf: [1024]u8 = undefined;
+    const bytes = try encodeToBuffer(Request, &req, &buf);
+    buf[bytes.len] = 0;
+    var out: Request = undefined;
+    try testing.expectError(error.TrailingBytes, decodeAll(Request, buf[0 .. bytes.len + 1], &out));
+    try testing.expect(std.mem.allEqual(u8, std.mem.asBytes(&out), 0));
+    // A value cut short is wiped too, and decodes whole once it is.
+    try testing.expectError(error.Truncated, decodeAll(Request, bytes[0 .. bytes.len - 3], &out));
+    try testing.expect(std.mem.allEqual(u8, std.mem.asBytes(&out), 0));
+    try decodeAll(Request, bytes, &out);
+    try testing.expectEqualStrings("ghp_TRAILING_value", out.call.secrets.add.value.slice());
+}
+
+test "a secret's digest is its keyed HMAC-SHA256" {
+    const key: [32]u8 = @splat(9);
+    var expected: [32]u8 = undefined;
+    std.crypto.auth.hmac.sha2.HmacSha256.create(&expected, "ghp_value", &key);
+    try testing.expectEqualSlices(u8, &expected, &secretValueDigest(&key, "ghp_value"));
 }
 
 test "text longer than its bound is refused when read" {

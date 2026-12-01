@@ -46,8 +46,9 @@ zig_engine() {
   zig_present "$zig" || return 1
   # In order: the check of how test steps are counted, the header as C reads it, the build, the
   # source check (which also checks every test the tree holds runs), every test with the limits
-  # of a release and with the tiny ones, then the simulators of the core, at both limits, and of
-  # its loop.
+  # of a release and with the tiny ones, the C interface built for debugging (whose frames are
+  # the largest, and must fit the stack of a thread an app starts), then the simulators of the
+  # core, at both limits, and of its loop.
   zig_tests_selfcheck || return 1
   (
     cd "$ENGINE" &&
@@ -56,6 +57,7 @@ zig_engine() {
       "$zig" build check-source &&
       zig_tests "$zig" &&
       zig_tests "$zig" -Dlimits_profile=tiny &&
+      "$zig" build test-c-api -Doptimize=debug &&
       "$zig" build sim &&
       "$zig" build sim-tiny &&
       "$zig" build loop-sim

@@ -129,7 +129,8 @@ pub fn writeUnionFields(jw: *Stringify, comptime T: type, v: *const T) Error!voi
 pub fn writeUnionFieldsFiltered(jw: *Stringify, comptime T: type, v: *const T, filter: ?Filter) Error!void {
     const u = @typeInfo(T).@"union";
     const Tag = u.tag_type.?;
-    const tag = std.meta.activeTag(v.*);
+    // Read apart, so a large union is never copied onto the stack (`api.tagOf`).
+    const tag = api.tagOf(T, v);
     try jw.objectField("kind");
     try jw.write(@tagName(tag));
     inline for (u.field_names, u.field_types) |name, F| {
@@ -138,7 +139,7 @@ pub fn writeUnionFieldsFiltered(jw: *Stringify, comptime T: type, v: *const T, f
                 .void => {},
                 else => {
                     try jw.objectField("data");
-                    try writeFiltered(jw, F, &@field(v.*, name), filter);
+                    try writeFiltered(jw, F, api.constCaseOf(T, name, v), filter);
                 },
             }
         }

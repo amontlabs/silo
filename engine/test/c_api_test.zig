@@ -6,7 +6,8 @@
 //! - two clients follow a live engine in lockstep, through a resync;
 //! - a call sent again after the engine stopped mid-call is carried out once;
 //! - a receipt exports the same way from the C interface as the engine renders it;
-//! - `silo_secrets_add` wipes the caller's copy of the value.
+//! - `silo_secrets_add` wipes the caller's copy of the value, and leaves no copy of it on the
+//!   caller's stack.
 
 const std = @import("std");
 const engine = @import("engine");
@@ -460,6 +461,85 @@ fn seqOf(snapshot: []const u8) !u64 {
     return @intCast(parsed.value.object.get("seq").?.integer);
 }
 
+/// How far below a thread's first frame its stack is searched: well within the 512 KiB it is
+/// started with.
+const scanned_stack = 384 * 1024;
+
+const SecretScan = struct {
+    data: []const u8,
+    name: []const u8,
+    /// Leaves a copy of the value on the stack after the call, as a call that forgot to wipe one
+    /// would: the search must find it.
+    plant: bool,
+    copies: usize = 0,
+    failed: ?anyerror = null,
+};
+
+const scanned_value = "tok_SCAN_7781_value";
+
+/// Leaves a copy of `value` in a frame that returns without wiping it.
+noinline fn leaveCopy(value: []const u8) void {
+    var local: [64]u8 = undefined;
+    @memcpy(local[0..value.len], value);
+    std.mem.doNotOptimizeAway(&local);
+}
+
+fn addThenScanThread(s: *SecretScan) void {
+    var first: u8 = 0;
+    addThenScan(s, @intFromPtr(&first)) catch |err| {
+        s.failed = err;
+    };
+}
+
+/// Adds a secret, then counts the copies of its value on the stack below this frame, before
+/// any other call writes over them. A copy the call's own later frames wrote over is not seen.
+fn addThenScan(s: *SecretScan, top: usize) !void {
+    var a: silo.SiloClient = 0;
+    try expectOk(silo.silo_client_open(str(s.data), &a));
+    defer _ = silo.silo_client_close(a);
+    var value = scanned_value.*;
+    const hosts = [_]silo.SiloStr{str("api.github.com")};
+    var acc: silo.SiloAccepted = undefined;
+    const st = lib("silo_secrets_add")(a, str(s.name), &hosts, hosts.len, &value, value.len, &acc);
+    if (s.plant) leaveCopy(scanned_value);
+    var here: u8 = 0;
+    const low = top - scanned_stack;
+    const stack: [*]const volatile u8 = @ptrFromInt(low);
+    var i: usize = 0;
+    while (i + scanned_value.len <= @intFromPtr(&here) - low) : (i += 1) {
+        var j: usize = 0;
+        while (j < scanned_value.len and stack[i + j] == scanned_value[j]) j += 1;
+        if (j == scanned_value.len) s.copies += 1;
+    }
+    try expectOk(st);
+    try expectOk(silo.silo_buf_free(&acc.details_json));
+}
+
+test "silo_secrets_add leaves no copy of the value on the caller's stack" {
+    try begin();
+    defer endChecked();
+    var tmp = try support.TmpDir.make("c-secret-stack");
+    defer tmp.remove();
+    const mock = try gpa.create(drivers.MockDriver);
+    defer gpa.destroy(mock);
+    mock.* = .{};
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
+    for ([_]SecretScan{ .{ .data = tmp.path(), .name = "scanned", .plant = false }, .{ .data = tmp.path(), .name = "planted", .plant = true } }) |case| {
+        var s = case;
+        const thread = try std.Thread.spawn(.{ .stack_size = app_thread_stack }, addThenScanThread, .{&s});
+        thread.join();
+        if (s.failed) |err| return err;
+        if (s.copies != @intFromBool(s.plant)) {
+            std.debug.print("{d} copies of the value on the stack, with one planted: {}\n", .{ s.copies, s.plant });
+            return error.TestUnexpectedResult;
+        }
+    }
+    stopped = true;
+    try r.stop(gpa);
+}
+
 test "a follow after a snapshot hands out the next event, never one past it" {
     try begin();
     defer endChecked();
@@ -810,7 +890,11 @@ fn lib(comptime name: []const u8) *const @TypeOf(@field(silo, name)) {
         if (std.mem.eql(u8, known, name)) break i;
     } else @compileError("not an exported function: " ++ name);
     called[index] = true;
-    return &@field(silo, name);
+    // Read back through a volatile pointer, so each call goes to the exported function as the
+    // app's do, never inlined into the test, whose stack it then runs on.
+    var entry: *const @TypeOf(@field(silo, name)) = &@field(silo, name);
+    const through: *volatile *const @TypeOf(@field(silo, name)) = &entry;
+    return through.*;
 }
 
 /// Frees `out` through the library and fails unless the call that filled it was SILO_OK.
@@ -854,13 +938,45 @@ fn idOf(text: []const u8, row: usize) !u64 {
 }
 
 test "every exported function is called, and answers as the engine does" {
+    try everyFunction();
+}
+
+/// The stack of a thread Swift or GCD starts on macOS, from which the app calls the library.
+const app_thread_stack = 512 * 1024;
+
+fn everyFunctionOnThread(failed: *?anyerror) void {
+    everyFunction() catch |err| {
+        failed.* = err;
+    };
+}
+
+test "every exported function runs on a thread with the stack an app's thread has" {
+    // Half of it too, so a call that grows towards the bound is seen before it reaches it.
+    for ([_]usize{ app_thread_stack, app_thread_stack / 2 }) |stack_size| {
+        var failed: ?anyerror = null;
+        const thread = try std.Thread.spawn(.{ .stack_size = stack_size }, everyFunctionOnThread, .{&failed});
+        thread.join();
+        if (failed) |err| {
+            std.debug.print("on a stack of {d} bytes\n", .{stack_size});
+            return err;
+        }
+    }
+}
+
+/// Calls every exported function against a live engine, and holds each answer to the engine's.
+fn everyFunction() !void {
+    // Each run shows on its own that it called every function.
+    called = @splat(false);
     silo.useAllocator(gpa);
     try expectOk(lib("silo_client_init")());
     var stopped = false;
     defer if (!stopped) endChecked();
     var tmp = try support.TmpDir.make("c-all");
     defer tmp.remove();
-    var mock: drivers.MockDriver = .{};
+    // On the heap, so the stack a thread runs this on is the library's, not the mock's.
+    const mock = try gpa.create(drivers.MockDriver);
+    defer gpa.destroy(mock);
+    mock.* = .{};
     const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
     var engine_stopped = false;
     errdefer if (!engine_stopped) r.stop(gpa) catch {};
@@ -1143,6 +1259,18 @@ test "every exported function is called, and answers as the engine does" {
         const md = try takeText(lib("silo_receipts_export")(a, cp2, h.SILO_EXPORT_MARKDOWN, false, false, no_str, &out), &out);
         defer gpa.free(md);
         try testing.expect(std.mem.startsWith(u8, md, "# Receipt 2\n"));
+        // Written to a file by the engine, the answer names where.
+        var export_dir = try support.TmpDir.make("c-all-export");
+        defer export_dir.remove();
+        var dest_buf: sys.PathBuf = undefined;
+        const dest = try export_dir.sub(&dest_buf, "receipt.md");
+        const written = try takeText(lib("silo_receipts_export")(a, cp2, h.SILO_EXPORT_MARKDOWN, false, false, str(dest), &out), &out);
+        defer gpa.free(written);
+        try expectHolds(written, "\"kind\":\"written\",\"data\":\"");
+        try expectHolds(written, dest);
+        const file = try sys.readFileAlloc(gpa, dest, 1 << 20);
+        defer gpa.free(file);
+        try testing.expectEqualStrings(md, file);
     }
     try expectCode(@backingInt(api.ErrorCode.unknown_receipt), lib("silo_receipts_get")(a, 99, &out));
     try expectCode(@backingInt(api.ErrorCode.unknown_checkpoint), lib("silo_receipts_get_between")(a, main, 98, 99, &out));

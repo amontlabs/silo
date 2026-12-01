@@ -166,6 +166,12 @@ pub const Client = struct {
     /// Whether the engine took the last call's number: false for a refusal made before the core.
     number_taken: bool = true,
     scratch: *[api.body_size_max]u8,
+    /// Where a call is sealed to be validated before it is sent: off the stack, which is only
+    /// 512 KiB on a thread an app starts.
+    check: *Check,
+    /// Where the reply to a call is decoded. Held from the start, so a call the engine took
+    /// never fails for want of memory before its reply is read.
+    reply: *api.ReplyBody,
 
     /// Connects to the engine whose data is at `data`, and opens a session.
     pub fn open(gpa: std.mem.Allocator, data: []const u8, opts: Options) Error!*Client {
@@ -178,6 +184,10 @@ pub const Client = struct {
         errdefer gpa.destroy(self.conn.buf);
         self.scratch = try gpa.create([api.body_size_max]u8);
         errdefer gpa.destroy(self.scratch);
+        self.check = try gpa.create(Check);
+        errdefer gpa.destroy(self.check);
+        self.reply = try gpa.create(api.ReplyBody);
+        errdefer gpa.destroy(self.reply);
         self.next_number = 1;
         self.unresolved = false;
         self.last_sends = 0;
@@ -191,6 +201,10 @@ pub const Client = struct {
         self.conn.close();
         std.crypto.secureZero(u8, self.scratch);
         std.crypto.secureZero(u8, self.conn.buf);
+        std.crypto.secureZero(u8, std.mem.asBytes(self.check));
+        std.crypto.secureZero(u8, std.mem.asBytes(self.reply));
+        self.gpa.destroy(self.reply);
+        self.gpa.destroy(self.check);
         self.gpa.destroy(self.scratch);
         self.gpa.destroy(self.conn.buf);
         self.gpa.destroy(self);
@@ -254,13 +268,7 @@ pub const Client = struct {
     /// session belongs to. The engine refuses a session of another history, so a call sent
     /// again into a rebuilt engine is never carried out there.
     pub fn encodeRequest(self: *Client, c: *const api.MutationCall) Error![]u8 {
-        var req: api.Request = .{ .history = self.session_history, .call = c.* };
-        // The copy of the call can hold a secret's value.
-        defer std.crypto.secureZero(u8, std.mem.asBytes(&req));
-        return api.encodeToBuffer(api.Request, &req, self.scratch) catch |err| switch (err) {
-            // A request fits in a frame: the protocol checks it when compiling.
-            error.NoSpace => return error.ProtocolViolation,
-        };
+        return encodeRequestInto(self.scratch, self.session_history, c);
     }
 
     /// Carries out a mutating call. A call that validation refuses is refused here, before it is
@@ -272,7 +280,7 @@ pub const Client = struct {
         if (self.unresolved) try self.newSession();
         var body = try self.encodeRequest(c);
         defer std.crypto.secureZero(u8, self.scratch);
-        if (refusedLocally(body, @backingInt(self.session), self.next_number)) |code| return .{ .refused = code };
+        if (refusedLocally(body, @backingInt(self.session), self.next_number, self.check)) |code| return .{ .refused = code };
         var reply = self.send(body, self.next_number) catch |err| {
             self.noteUnresolved(err);
             return err;
@@ -337,11 +345,10 @@ pub const Client = struct {
                         // The number 0 is a refusal made before the core: the number is not
                         // taken, and the next call uses it.
                         if (msg.header.number != number and msg.header.number != 0) return error.ProtocolViolation;
-                        const r = try self.gpa.create(api.ReplyBody);
-                        defer self.gpa.destroy(r);
+                        const r = self.reply;
                         try decode(.reply, &msg, r);
-                        const reply = switch (r.*) {
-                            .call => |reply| reply,
+                        const reply = switch (api.tagOf(api.ReplyBody, r)) {
+                            .call => api.caseOf(api.ReplyBody, "call", r).*,
                             .read => return error.ProtocolViolation,
                         };
                         self.number_taken = msg.header.number != 0;
@@ -386,7 +393,13 @@ pub const Client = struct {
                     self.conn.close();
                     continue;
                 },
-                error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.OutOfMemory, error.SocketPathTooLong, error.Unauthenticated => return err,
+                // A read given up part way leaves the rest of its answer on the connection,
+                // where the next read or call would take it for its own: the connection goes.
+                error.OutOfMemory, error.ProtocolViolation => {
+                    self.conn.close();
+                    return err;
+                },
+                error.VersionUnsupported, error.OutcomeUnknown, error.SocketPathTooLong, error.Unauthenticated => return err,
             }
         }
         return error.EngineUnreachable;
@@ -436,8 +449,8 @@ pub const Answer = union(enum) {
 fn snapshotOn(gpa: std.mem.Allocator, got: Answer) Error!Result(*Projection) {
     defer got.deinit(gpa);
     switch (got) {
-        .reply => |r| return switch (r.*) {
-            .refused => |code| .{ .refused = code },
+        .reply => |r| return switch (api.tagOf(api.ReadReply, r)) {
+            .refused => .{ .refused = api.caseOf(api.ReadReply, "refused", r).* },
             // The whole state comes in `state` messages, never as the answer to another read.
             .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts => error.ProtocolViolation,
             .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list => error.ProtocolViolation,
@@ -476,8 +489,35 @@ fn secretInMeta(c: *const api.MutationCall) bool {
     }
 }
 
+/// Encodes an `api.Request` of `history` and `c` into `buf`, as `api.encode` writes one: its
+/// fields in order, each from where it is. The call, which can hold a secret's value, is never
+/// copied into a `Request` to be encoded.
+fn encodeRequestInto(buf: []u8, history: api.HistoryId, c: *const api.MutationCall) Error![]u8 {
+    comptime {
+        const fields = @typeInfo(api.Request).@"struct".field_names;
+        if (fields.len != 2 or !std.mem.eql(u8, fields[0], "history") or !std.mem.eql(u8, fields[1], "call")) {
+            @compileError("a request is its history, then its call");
+        }
+    }
+    var w: api.BufferWriter = .{ .buf = buf };
+    api.encode(&w, api.HistoryId, &history) catch |err| switch (err) {
+        // A request fits in a frame: the protocol checks it when compiling.
+        error.NoSpace => return error.ProtocolViolation,
+    };
+    api.encode(&w, api.MutationCall, c) catch |err| switch (err) {
+        error.NoSpace => return error.ProtocolViolation,
+    };
+    return w.written();
+}
+
+/// What validating a call before it is sent works in: its sealed body, and the call decoded.
+const Check = struct {
+    sealed: [api.body_size_max]u8,
+    request: api.Request,
+};
+
 /// The refusal the engine's validation gives the request `body`, found before sending it.
-fn refusedLocally(body: []const u8, session: u64, number: u64) ?api.ErrorCode {
+fn refusedLocally(body: []const u8, session: u64, number: u64, check: *Check) ?api.ErrorCode {
     const header: api.Header = .{
         .version = api.version,
         .kind = .request,
@@ -488,10 +528,9 @@ fn refusedLocally(body: []const u8, session: u64, number: u64) ?api.ErrorCode {
     };
     // Validation reads the call as the engine seals it; the key only changes the digest.
     const key: [32]u8 = @splat(0);
-    var sealed_buf: [api.body_size_max]u8 = undefined;
-    var scratch: api.Request = undefined;
-    defer std.crypto.secureZero(u8, &sealed_buf);
-    const sealed = api.seal(&key, header, body, &sealed_buf, &scratch) catch |err| switch (err) {
+    // `seal` wipes the decoded request; the sealed body is wiped here.
+    defer std.crypto.secureZero(u8, &check.sealed);
+    const sealed = api.seal(&key, header, body, &check.sealed, &check.request) catch |err| switch (err) {
         error.BodyTooLarge, error.BodySizeMismatch, error.CrcMismatch => return .invalid_input,
         error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return .invalid_input,
         error.NoSpace => return .invalid_input,
@@ -508,10 +547,13 @@ const answer_size_max: usize = 64 << 20;
 
 /// The part of an export's text a reply carries, when it carries one.
 fn exportPart(reply: *const api.ReadReply) ?*const api.Chunk {
-    return switch (reply.*) {
-        .receipts_export => |*e| switch (e.*) {
-            .text => |*chunk| chunk,
-            .written => null,
+    return switch (api.tagOf(api.ReadReply, reply)) {
+        .receipts_export => {
+            const e = api.constCaseOf(api.ReadReply, "receipts_export", reply);
+            return switch (api.tagOf(api.ExportResult, e)) {
+                .text => api.constCaseOf(api.ExportResult, "text", e),
+                .written => null,
+            };
         },
         .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts => null,
         .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list => null,
@@ -541,8 +583,8 @@ fn readOn(gpa: std.mem.Allocator, conn: *Conn, c: *const api.ReadCall) Error!Ans
                     const r = try gpa.create(api.ReplyBody);
                     defer gpa.destroy(r);
                     try decode(.reply, &msg, r);
-                    const rr = switch (r.*) {
-                        .read => |*rr| rr,
+                    const rr = switch (api.tagOf(api.ReplyBody, r)) {
+                        .read => api.caseOf(api.ReplyBody, "read", r),
                         .call => return error.ProtocolViolation,
                     };
                     // An export's text comes in parts, each a reply.
@@ -557,10 +599,12 @@ fn readOn(gpa: std.mem.Allocator, conn: *Conn, c: *const api.ReadCall) Error!Ans
                         continue;
                     }
                     if (index != 0) return error.ProtocolViolation;
-                    out.deinit(gpa);
                     // The reply is handed out as the `ReadReply` it holds, at the start of it.
                     const moved = try gpa.create(api.ReadReply);
-                    moved.* = rr.*;
+                    // Copied byte for byte: an assignment would go through the stack in a debug
+                    // build, and a reply is up to a frame's body.
+                    @memcpy(std.mem.asBytes(moved), std.mem.asBytes(rr));
+                    out.deinit(gpa);
                     return .{ .reply = moved };
                 },
                 .state => {
@@ -865,21 +909,44 @@ test "a secret whose name or host holds its value, or that has none, is refused 
     try testing.expect(!secretInMeta(&start));
 }
 
+/// `refusedLocally`, with what it works in.
+fn refusedHere(body: []const u8, session: u64, number: u64) !?api.ErrorCode {
+    const check = try testing.allocator.create(Check);
+    defer testing.allocator.destroy(check);
+    return refusedLocally(body, session, number, check);
+}
+
 test "a call the engine's validation refuses is refused here, and takes no number" {
     var buf: [1024]u8 = undefined;
     const history: api.HistoryId = @fromBackingInt(7);
     const local: api.Request = .{ .history = history, .call = .{ .network = .{ .allow_host = .{ .computer = @fromBackingInt(1), .host = try api.Host.init("127.0.0.1") } } } };
-    try testing.expectEqual(@as(?api.ErrorCode, .invalid_host), refusedLocally(try api.encodeToBuffer(api.Request, &local, &buf), 1, 1));
+    try testing.expectEqual(@as(?api.ErrorCode, .invalid_host), try refusedHere(try api.encodeToBuffer(api.Request, &local, &buf), 1, 1));
     const public: api.Request = .{ .history = history, .call = .{ .network = .{ .allow_host = .{ .computer = @fromBackingInt(1), .host = try api.Host.init("pypi.org") } } } };
     const body = try api.encodeToBuffer(api.Request, &public, &buf);
-    try testing.expectEqual(@as(?api.ErrorCode, null), refusedLocally(body, 1, 1));
+    try testing.expectEqual(@as(?api.ErrorCode, null), try refusedHere(body, 1, 1));
     // A request with no session or no number, and bytes that are no call.
-    try testing.expectEqual(@as(?api.ErrorCode, .invalid_input), refusedLocally(body, 0, 1));
-    try testing.expectEqual(@as(?api.ErrorCode, .invalid_input), refusedLocally(body, 1, 0));
-    try testing.expectEqual(@as(?api.ErrorCode, .invalid_input), refusedLocally("\xff\xff\xff", 1, 1));
+    try testing.expectEqual(@as(?api.ErrorCode, .invalid_input), try refusedHere(body, 0, 1));
+    try testing.expectEqual(@as(?api.ErrorCode, .invalid_input), try refusedHere(body, 1, 0));
+    try testing.expectEqual(@as(?api.ErrorCode, .invalid_input), try refusedHere("\xff\xff\xff", 1, 1));
     // A read sent as a request is no call either.
     const read: api.Read = .{ .history = history, .call = .{ .computers = .list } };
-    try testing.expectEqual(@as(?api.ErrorCode, .invalid_input), refusedLocally(try api.encodeToBuffer(api.Read, &read, &buf), 1, 1));
+    try testing.expectEqual(@as(?api.ErrorCode, .invalid_input), try refusedHere(try api.encodeToBuffer(api.Read, &read, &buf), 1, 1));
+}
+
+test "a request is encoded field by field as the codec encodes it whole" {
+    const history: api.HistoryId = @fromBackingInt(0x1234_5678_9abc_def0_1122_3344_5566_7788);
+    const calls = [_]api.MutationCall{
+        try addCall("github", "api.github.com", "ghp_value"),
+        .{ .computers = .{ .start = .{ .computer = @fromBackingInt(3) } } },
+        .{ .network = .{ .allow_host = .{ .computer = @fromBackingInt(1), .host = try api.Host.init("pypi.org") } } },
+    };
+    const buf = try testing.allocator.alloc(u8, 2 * api.body_size_max);
+    defer testing.allocator.free(buf);
+    for (&calls) |*c| {
+        const req: api.Request = .{ .history = history, .call = c.* };
+        const whole = try api.encodeToBuffer(api.Request, &req, buf[0..api.body_size_max]);
+        try testing.expectEqualSlices(u8, whole, try encodeRequestInto(buf[api.body_size_max..], history, c));
+    }
 }
 
 test "a whole state that does not read, or does not hold together, is not taken" {
