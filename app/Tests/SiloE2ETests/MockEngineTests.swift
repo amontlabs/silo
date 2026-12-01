@@ -15,7 +15,7 @@ extension SiloE2ETests {
             try await E2EEnvironment.run(.mock) { env in
                 let store = env.store
                 let main = try await env.setUp("e2e-main", mode: .limited)
-                #expect(env.computer(main)?.role == .main)
+                #expect(env.computer(main)?.parentComputer == nil && env.computer(main)?.parentCheckpoint == nil)
                 #expect(env.computer(main)?.networkMode == .limited)
 
                 try await env.act(.start(computer: main), "start") { env.computer(main)?.state == .running }
@@ -125,9 +125,8 @@ extension SiloE2ETests {
                     env.computer(named: "e2e-fork")?.state == .stopped
                 }
                 let fork = try #require(env.computer(named: "e2e-fork"))
-                #expect(fork.role == .fork)
+                #expect(fork.parentComputer == main)
                 #expect(fork.parentCheckpoint == cp1)
-                #expect(store.parentComputerId(for: fork) == main)
 
                 // Main goes back to the first checkpoint; History lists the restore, and its
                 // revert goes back to where main was.
@@ -160,8 +159,8 @@ extension SiloE2ETests {
                 #expect(diff.value == nil)
 
                 try await env.act(.drop(computer: fork.id), "drop the fork") { env.computer(fork.id) == nil }
-                try await env.actFails(.drop(computer: main), with: .cannotDropMain, "drop main")
-                #expect(env.computer(main) != nil)
+                // Computers are peers: the first one set up drops as any other does.
+                try await env.act(.drop(computer: main), "drop main") { env.computer(main) == nil }
                 #expect(store.pendingActions.isEmpty)
             }
         }
@@ -278,7 +277,7 @@ extension SiloE2ETests {
                     }
                 }
                 #expect(fromOutside.contains { $0.is == .report && $0.kind == .modelCall })
-                #expect(fromOutside.contains { $0.is == .report && $0.kind == .agentSummary })
+                #expect(fromOutside.contains { $0.is == .report && $0.kind == .other("agent_summary") })
 
                 // Receipts: what Silo saw between the checkpoints, never a report.
                 let query = ReceiptQueryKey(computer: main)
@@ -299,16 +298,14 @@ extension SiloE2ETests {
                     #expect(shownReceipt.verifiedFacts.contains { $0.factKind == .gap && $0.text.contains("e2e-gap-lost-lines") })
                     #expect(shownReceipt.verifiedFacts.contains { $0.factKind == .modelCall && $0.text.contains("e2e-model") })
                     facts = shownReceipt.verifiedFacts
-                    // The engine hands the agent's summary apart, and the app leaves it out.
-                    #expect(store.receiptDetailCache[key]?.value?.unverifiedSummary == "e2e-report-summary-claims", "\(key)")
                 }
 
-                // Markdown: every fact under Facts, the gap under its own heading, the reports only
-                // under Reports, and the agent's summary only under its own unverified heading.
+                // Markdown: every fact under Facts, the gap under its own heading, and every
+                // report, the agent's summary among them, only under Reports.
                 let receipt = summary.id
                 let markdown = try inline(await store.exportReceipt(receipt, format: .markdown))
                 let factsSection = try section(of: markdown, from: "\n## Facts\n", to: "\n## Reports (unverified)\n")
-                let reportsSection = try section(of: markdown, from: "\n## Reports (unverified)\n", to: "\n### Agent summary (unverified)\n")
+                let reportsSection = try section(of: markdown, from: "\n## Reports (unverified)\n", to: "\n## ")
                 for fact in facts {
                     if fact.factKind == .hostReached {
                         #expect(factsSection.contains("| api.example.com | 10 | 20 |"), "the host is not under Facts")
@@ -319,12 +316,10 @@ extension SiloE2ETests {
                 let gaps = try section(of: String(factsSection), from: "\n### Gaps in the record\n", to: "\n### ")
                 #expect(gaps.contains("e2e-gap-lost-lines"))
                 #expect(!factsSection.contains("e2e-report-"), "a report is under Facts")
-                for text in ["e2e-report-all-done", "e2e-report-fake-model"] {
+                for text in ["e2e-report-all-done", "e2e-report-fake-model", "e2e-report-summary-claims"] {
                     #expect(reportsSection.contains(text), "\(text) is not under Reports")
                 }
-                #expect(!reportsSection.contains("e2e-report-summary-claims"), "the agent's summary is listed among the reports")
-                let agentSummary = try section(of: markdown, from: "\n### Agent summary (unverified)\n", to: "\n## ")
-                #expect(agentSummary == "\n> e2e-report-summary-claims\n", "the agent's summary reads \(agentSummary.debugDescription)")
+                #expect(!markdown.contains("Agent summary"), "the agent's summary has a heading of its own")
                 #expect(markdown.components(separatedBy: "e2e-report-summary-claims").count == 3, "the summary is shown once and kept once in the record")
 
                 // Every file written is the text handed back.
@@ -357,6 +352,145 @@ extension SiloE2ETests {
                 #expect(jsonlLines.last?.contains(#""kind":"diffs""#) == true)
                 #expect(markdown.contains("\n## Record\n\n```jsonl\n" + bundleRecord + "```\n"))
                 #expect(env.errorToasts.isEmpty)
+            }
+        }
+
+        /// Computers are peers: several are set up, and a fork names the computer it was made
+        /// from. A receipt that starts on that computer and ends on the fork reads and exports as
+        /// the engine makes it, byte for byte, and the app cuts the same lines from the records it
+        /// holds. The computer forked from drops like any other, and the receipt stays.
+        @MainActor @Test func peersAndReceiptsAcrossAFork() async throws {
+            try await E2EEnvironment.run(.mock) { env in
+                let store = env.store
+                let base = try await env.setUp("e2e-base")
+                let peer = try await env.setUp("e2e-peer")
+                #expect(env.computer(base)?.parentComputer == nil && env.computer(peer)?.parentComputer == nil)
+                let peerCp = try await env.checkpoint(peer, label: "peer-only")
+
+                try await env.act(.start(computer: base), "start base") { env.computer(base)?.state == .running }
+                let cp0 = try await env.checkpoint(base, label: "base-start")
+                #expect(try env.command(#"record \#(base) fact file_change {"path":"/work/e2e-base.txt","bytes":4}"#) == "ok")
+                let cp1 = try await env.checkpoint(base, label: "base-fork-point")
+                #expect(try env.command(#"record \#(base) fact file_change {"path":"/work/e2e-base-after.txt","bytes":4}"#) == "ok")
+                let cpAfter = try await env.checkpoint(base, label: "base-after-fork")
+                try await env.act(.stop(computer: base), "stop base") { env.computer(base)?.state == .stopped }
+
+                try await env.act(.fork(computer: base, checkpoint: cp1, name: "e2e-fork"), "fork") {
+                    env.computer(named: "e2e-fork")?.state == .stopped
+                }
+                let fork = try #require(env.computer(named: "e2e-fork")).id
+                #expect(env.computer(fork)?.parentComputer == base)
+                #expect(env.computer(fork)?.parentCheckpoint == cp1)
+                try await env.act(.start(computer: fork), "start the fork") { env.computer(fork)?.state == .running }
+                #expect(try env.command(#"record \#(fork) fact file_change {"path":"/work/e2e-fork.txt","bytes":4}"#) == "ok")
+                let forkCp = try await env.checkpoint(fork, label: "fork-done")
+
+                // The receipt from base's #cp0 to the fork's checkpoint holds what base did before
+                // the fork point and what the fork did, and nothing base did after.
+                let span = ReceiptSpan(from: cp0, to: forkCp)
+                let key = ReceiptKey.between(computer: fork, from: cp0, to: forkCp)
+                #expect(await store.loadReceipt(key))
+                let shown = try #require(store.receiptPresentation(key))
+                let paths = shown.verifiedFacts.filter { $0.factKind == .fileChange }.map(\.text)
+                #expect(paths.contains { $0.contains("/work/e2e-base.txt") }, "\(paths)")
+                #expect(paths.contains { $0.contains("/work/e2e-fork.txt") }, "\(paths)")
+                #expect(!paths.contains { $0.contains("/work/e2e-base-after.txt") }, "\(paths)")
+
+                // Copy and Export give the engine's own bytes.
+                for format in [ExportFormat.markdown, .jsonl] {
+                    let fromApp = try inline(await store.exportReceiptBetween(computer: fork, from: cp0, to: forkCp, format: format))
+                    let fromEngine = try env.withOwnClient { client -> String in
+                        guard case .inlineText(let text) = try client.receiptsExportBetween(
+                            computer: fork, from: cp0, to: forkCp, format: format, includeRecord: true, includeDiffs: true,
+                            destPath: nil)
+                        else { throw E2EFailure("the engine wrote the export") }
+                        return text
+                    }
+                    #expect(fromApp == fromEngine, "\(format)")
+                    let path = env.folder.exports + "/span.\(format.rawValue)"
+                    try written(
+                        await store.exportReceiptBetween(computer: fork, from: cp0, to: forkCp, format: format, destPath: path), at: path)
+                    #expect(try Data(contentsOf: URL(fileURLWithPath: path)) == Data(fromApp.utf8), "\(format)")
+                }
+
+                // The app cuts the same lines from the records it holds: base's after #cp0 up to
+                // the fork point, then the fork's.
+                #expect(await store.loadRecords(computer: base, full: true))
+                #expect(await store.loadRecords(computer: fork, full: true))
+                guard case .cut(let cut) = ReceiptCut.of(span: span, computer: fork, store: store) else {
+                    throw E2EFailure("the app could not cut the receipt")
+                }
+                #expect(cut.segments.map(\.computer) == [base, fork])
+                let cutLines = cut.segments.flatMap { segment in
+                    (store.recordsByComputer[segment.computer]?.value?.lines ?? []).filter(segment.contains).map(\.raw)
+                }
+                let jsonl = try inline(await store.exportReceiptBetween(computer: fork, from: cp0, to: forkCp, format: .jsonl))
+                let jsonlLines = jsonl.split(separator: "\n", omittingEmptySubsequences: false).dropLast().map(String.init)
+                #expect(Array(jsonlLines.dropFirst().dropLast()) == cutLines)
+
+                // A checkpoint of a peer, or one base took after the fork, is on no way to the fork.
+                #expect(ReceiptCut.of(span: ReceiptSpan(from: peerCp, to: forkCp), computer: fork, store: store) == .notOnTheWay)
+                #expect(ReceiptCut.of(span: ReceiptSpan(from: cpAfter, to: forkCp), computer: fork, store: store) == .notOnTheWay)
+                for from in [peerCp, cpAfter] {
+                    let refused = ReceiptKey.between(computer: fork, from: from, to: forkCp)
+                    #expect(await store.loadReceipt(refused))
+                    #expect(store.receiptDetailCache[refused]?.error?.code == .unknownCheckpoint, "#\(from)")
+                }
+
+                // Base drops like any computer; the fork still names it, and the receipt stays.
+                try await env.act(.drop(computer: base), "drop base") { env.computer(base) == nil }
+                #expect(env.computer(fork)?.parentComputer == base)
+                let afterDrop = ReceiptKey.between(computer: fork, from: cp0, to: forkCp)
+                #expect(await store.loadReceipt(afterDrop))
+                #expect(store.receiptPresentation(afterDrop) == shown)
+                let markdownAfter = try inline(await store.exportReceiptBetween(computer: fork, from: cp0, to: forkCp, format: .markdown))
+                #expect(markdownAfter.contains("/work/e2e-base.txt"))
+                // The engine keeps the dropped base's record: read again, the app keeps it while
+                // the fork is there and cuts the same lines from it.
+                #expect(await store.loadRecords(computer: base, full: true))
+                #expect(ReceiptCut.origin(of: base, store: store) == .setUp)
+                guard case .cut(let after) = ReceiptCut.of(span: span, computer: fork, store: store) else {
+                    throw E2EFailure("the app could not cut the receipt across the dropped base")
+                }
+                #expect(after == cut)
+                _ = try await env.checkpoint(fork, label: "fork-later")
+                #expect(store.recordsByComputer[base]?.value != nil, "the dropped base's record was let go")
+                #expect(env.errorToasts.isEmpty)
+            }
+        }
+
+        /// A secret added before the app started is in History once the app starts again: the
+        /// engine's own record holds its events, and History is whole.
+        @MainActor @Test func historyHoldsWhatCameBeforeTheAppStarted() async throws {
+            try await E2EEnvironment.run(.mock) { env in
+                let main = try await env.setUp("e2e-main")
+                try await env.act(
+                    .addSecret(name: "e2e-early", allowedHosts: ["api.example.com"], value: SecretBytes(copying: Array("e2e-early-value".utf8))),
+                    "add a secret"
+                ) { env.store.projection?.secrets.contains { $0.name == "e2e-early" } == true }
+                await env.store.stop()
+
+                // The app starts again: a store that never saw the secret's events.
+                let store = env.newStore()
+                store.start()
+                do {
+                    try await env.waitUntil("the new store to be live") { store.connectionState == .live }
+                    try await env.waitUntil("History to be whole") { !store.historyIsPartial }
+                    #expect(store.engineRecord.value?.lines.isEmpty == false)
+                    #expect(store.historyEntries.contains { $0.title == "Added secret e2e-early" })
+                    #expect(store.historyEntries.contains { $0.computer == main && $0.category == .lifecycle })
+
+                    // Deleting it is read from the engine's own record as it happens.
+                    let secret = try #require(store.projection?.secrets.first { $0.name == "e2e-early" })
+                    #expect(await store.perform(.deleteSecret(secret: secret.id)) != nil)
+                    try await env.waitUntil("History to list the delete") {
+                        store.historyEntries.contains { $0.title == "Deleted secret e2e-early" } && !store.historyIsPartial
+                    }
+                } catch {
+                    await store.stop()
+                    throw error
+                }
+                await store.stop()
             }
         }
 

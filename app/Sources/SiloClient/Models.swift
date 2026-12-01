@@ -19,11 +19,6 @@ public enum NetworkMode: String, Codable, Sendable, CaseIterable {
     }
 }
 
-public enum ComputerRole: String, Codable, Sendable, CaseIterable {
-    case main
-    case fork
-}
-
 public enum ComputerState: String, Codable, Sendable, CaseIterable {
     case settingUp = "setting_up"
     case stopped
@@ -109,10 +104,12 @@ public enum OperationOutcome: Hashable, Sendable, Decodable {
 public struct ComputerRow: Hashable, Sendable, Decodable {
     public let id: UInt64
     public let name: String
-    public let role: ComputerRole
     public let state: ComputerState
     public let networkMode: NetworkMode
     public let lastCheckpoint: UInt64?
+    /// The computer this one was forked from and the checkpoint of it the fork was made from;
+    /// both nil for a computer set up from nothing. The source may have been dropped since.
+    public let parentComputer: UInt64?
     public let parentCheckpoint: UInt64?
     /// The operation that holds this computer, if any.
     public let op: UInt64?
@@ -193,11 +190,12 @@ public struct EngineStatus: Hashable, Sendable, Decodable {
 public struct ComputerSummary: Hashable, Sendable, Decodable {
     public let id: UInt64
     public let name: String
-    public let role: ComputerRole
     public let state: ComputerState
     public let networkMode: NetworkMode
     public let sshAlias: String
     public let lastCheckpoint: UInt64?
+    /// As `ComputerRow.parentComputer`.
+    public let parentComputer: UInt64?
     public let parentCheckpoint: UInt64?
     public let op: UInt64?
 }
@@ -286,12 +284,10 @@ public struct ReceiptFact: Hashable, Sendable, Decodable {
     public let text: String
 }
 
-/// A receipt: the facts Silo saw, kept apart from the agent's own summary, which is a report and
-/// unverified (`never-shown-as-a-fact`).
+/// A receipt: the facts Silo saw.
 public struct ReceiptDetail: Hashable, Sendable, Decodable {
     public let summary: ReceiptSummary
     public let facts: [ReceiptFact]
-    public let unverifiedSummary: String?
 }
 
 public enum ExportFormat: String, Sendable, CaseIterable {
@@ -308,13 +304,13 @@ public enum ExportFormat: String, Sendable, CaseIterable {
     }
 }
 
-/// What `silo_receipts_export` hands back: the export's text, or where the engine wrote it.
+/// What `silo_receipts_export` and `silo_receipts_export_between` hand back: the export's text, or where the engine wrote it.
 public enum ExportOutput: Hashable, Sendable {
     case inlineText(String)
     case written(path: String)
 
     /// Reads the answer of an export. Without a destination the answer is the export's own
-    /// text; with one it is `{"v":1,"kind":"written","data":"<path>"}`.
+    /// text; with one it is `{"v":2,"kind":"written","data":"<path>"}`.
     static func decode(_ data: Data, wroteToPath: Bool) throws(SiloError) -> ExportOutput {
         if !wroteToPath {
             guard let text = String(data: data, encoding: .utf8) else {

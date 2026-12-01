@@ -107,7 +107,7 @@ extension FFI {
             let client = try engine.connect()
 
             let status = try client.engineStatus()
-            #expect(status.version == 1)
+            #expect(status.version == 2)
             let snapshot = try client.snapshot()
             #expect(snapshot.history == status.history)
             // The history the follow names is the one the state is written with.
@@ -171,17 +171,15 @@ extension FFI {
             #expect(FFI.code { _ = try client.checkpointsCreate(computer: 999, label: "") } == .unknownComputer)
             #expect(FFI.code { _ = try client.checkpointsCreate(computer: 999, label: nil) } == .unknownComputer)
 
-            // From Swift's concurrency, without holding up its thread.
-            let fromTask = Found<EngineStatus>()
-            let taskDone = DispatchSemaphore(value: 0)
-            Task {
-                if let s = try? await LargeStack.runAsync({ () throws(SiloError) -> EngineStatus in try client.engineStatus() }) {
-                    fromTask.set(s)
-                }
-                taskDone.signal()
+            // From a queue of Dispatch, on its worker thread's stack.
+            let fromQueue = Found<EngineStatus>()
+            let queueDone = DispatchSemaphore(value: 0)
+            DispatchQueue.global(qos: .userInitiated).async {
+                if let s = try? client.engineStatus() { fromQueue.set(s) }
+                queueDone.signal()
             }
-            taskDone.wait()
-            #expect(fromTask.get()?.history == snapshot.history)
+            queueDone.wait()
+            #expect(fromQueue.get()?.history == snapshot.history)
 
             let deleted = try client.secretsDelete(secret: secret)
             let deleteOp = try #require(deleted.op)
@@ -200,8 +198,8 @@ extension FFI {
 
             _ = try client.snapshot()
 
-            // A read from a thread with the 512 KB stack of Swift's tasks and Dispatch's queues:
-            // the library needs more, and gets it on a thread of its own.
+            // A read from a thread with the 512 KiB stack of Swift's tasks and Dispatch's queues,
+            // which the library fits in.
             let small = Found<EngineStatus>()
             let ran = DispatchSemaphore(value: 0)
             let smallThread = Thread {

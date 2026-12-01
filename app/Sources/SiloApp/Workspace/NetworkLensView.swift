@@ -99,7 +99,7 @@ private struct ReachedSection: View {
     @Environment(\.palette) private var palette
 
     var body: some View {
-        let reached = HostTally.of(span.lines).sorted
+        let reached = HostTally.of(span.receiptLines).sorted
         VStack(alignment: .leading, spacing: 8) {
             SectionHeader(scope.isLive ? "Hosts reached" : "Hosts reached in this receipt")
                 .padding(.horizontal, WorkspaceMetrics.gutter)

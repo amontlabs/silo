@@ -6,8 +6,8 @@ import Testing
 @Suite struct ErrorCodeTests {
     @Test func everyCodeOfTheHeaderHasItsNumberAndName() {
         let header = headerErrorCodes()
-        #expect(header.count == 44)
-        #expect(SiloErrorCode.allCases.count == 44)
+        #expect(header.count == 42)
+        #expect(SiloErrorCode.allCases.count == 42)
         for (name, raw) in header {
             let code = SiloErrorCode(rawCode: raw)
             #expect(code.rawCode == raw, "\(name)")
@@ -16,15 +16,21 @@ import Testing
             if case .unknown = code { Issue.record("\(name) (\(raw)) has no case") }
         }
         // No two codes share a number or a name.
-        #expect(Set(SiloErrorCode.allCases.map(\.rawCode)).count == 44)
-        #expect(Set(SiloErrorCode.allCases.compactMap(\.engineName)).count == 44)
+        #expect(Set(SiloErrorCode.allCases.map(\.rawCode)).count == 42)
+        #expect(Set(SiloErrorCode.allCases.compactMap(\.engineName)).count == 42)
     }
 
     @Test func theEngineOwnsOneTo34AndTheClient1001To1010() {
         for code in SiloErrorCode.allCases {
             #expect(code.isEngineCode == (code.rawCode <= 34))
         }
-        #expect(SiloErrorCode.allCases.filter(\.isEngineCode).count == 34)
+        // 13 and 18 named failures of protocol v1 that v2 dropped: they name nothing, so no
+        // number ever names two failures.
+        #expect(SiloErrorCode.allCases.filter(\.isEngineCode).count == 32)
+        #expect(SiloErrorCode(rawCode: 13) == .unknown(13))
+        #expect(SiloErrorCode(rawCode: 18) == .unknown(18))
+        #expect(SiloErrorCode(engineName: "already_set_up") == nil)
+        #expect(SiloErrorCode(engineName: "cannot_drop_main") == nil)
     }
 
     @Test func aNumberThisBuildDoesNotNameIsKept() {
@@ -73,7 +79,7 @@ import Testing
             }
         }
         // Each code says something of its own.
-        #expect(Set(SiloErrorCode.allCases.map(\.userMessage)).count == 44)
+        #expect(Set(SiloErrorCode.allCases.map(\.userMessage)).count == 42)
     }
 
     @Test func anErrorDescribesItselfWithItsUserMessage() {

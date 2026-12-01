@@ -235,8 +235,11 @@ struct TimelineScene: Equatable, Sendable {
         /// Each checkpoint's parent, as the engine names it.
         let parents: [UInt64: UInt64]
         let parentCheckpoint: UInt64?
-        /// The computer it was forked from, when that computer's checkpoints are read and shown.
+        /// The lane a fork is drawn from: of the computer it was forked from, or of the one up its
+        /// line that took the checkpoint it was made from, when that is shown and read.
         let parentLane: UInt64?
+        /// Whether a line is drawn to it from the checkpoint it was made from.
+        let isConnected: Bool
         /// Where gaps in the record fall on the line.
         let gapXs: [CGFloat]
         /// Where a faint lead into the line starts, for a gap before its first checkpoint.
@@ -303,14 +306,6 @@ struct TimelineScene: Equatable, Sendable {
             .filter { !onlyFlagged || flags.reason($0.id) != nil }
         let shown = Set(rows.map(\.id))
 
-        // Which computers each checkpoint was read on, once, for every fork's parent.
-        var owners: [UInt64: [UInt64]] = [:]
-        for id in shown.sorted() {
-            for cp in Set((store.checkpointsByComputer[id]?.value ?? []).map(\.id)) {
-                owners[cp, default: []].append(id)
-            }
-        }
-
         struct Item {
             let row: ComputerRow
             let parentLane: UInt64?
@@ -321,7 +316,12 @@ struct TimelineScene: Equatable, Sendable {
         var items: [Item] = []
         for row in rows {
             let state = store.checkpointsByComputer[row.id]
-            let parentLane = row.parentCheckpoint.flatMap { owners[$0]?.first { $0 != row.id } }
+            // A fork is drawn from the lane that holds the checkpoint it was made from, walking up
+            // from the computer it was forked from.
+            let parentLane = ForkSource.lane(
+                parentComputer: row.parentComputer, parentCheckpoint: row.parentCheckpoint, of: row.id, shown: shown,
+                parentOf: { byId[$0]?.parentComputer },
+                holds: { lane, cp in store.checkpointsByComputer[lane]?.value?.contains { $0.id == cp } == true })
             var seen = Set<UInt64>()
             let list = (state?.value ?? [])
                 .filter { seen.insert($0.id).inserted }
@@ -510,7 +510,7 @@ struct TimelineScene: Equatable, Sendable {
                 id: row.id, index: index, name: row.name, state: row.state, networkMode: row.networkMode,
                 top: lanePlaced.top, height: lanePlaced.height, lineY: lineY, originX: originX, tailStartX: tailStart,
                 endX: endX, nodes: lanePlaced.nodes, parents: lanePlaced.parents, parentCheckpoint: row.parentCheckpoint,
-                parentLane: item.parentLane, gapXs: Array(Set(gapXs)).sorted(), leadInX: leadIn,
+                parentLane: item.parentLane, isConnected: connectorInto[row.id] != nil, gapXs: Array(Set(gapXs)).sorted(), leadInX: leadIn,
                 checkpointCount: Set((state?.value ?? []).map(\.id)).count,
                 checkpointsRead: state?.value != nil,
                 checkpointsLoading: live && state?.value == nil && state?.error == nil && state?.unsupportedReason == nil,
@@ -1096,9 +1096,10 @@ private struct TimelineLaneCell: View {
                 HStack(spacing: 6) {
                     NetworkModeBadge(mode: lane.networkMode, compact: true)
                     // The line drawn from the checkpoint a fork was made from says where it
-                    // came from; only a fork whose parent is not shown says it here.
-                    if let parent = lane.parentCheckpoint, lane.parentLane == nil {
-                        Text(verbatim: "from #\(parent)")
+                    // came from; a fork with no such line says it here.
+                    if let parent = lane.parentCheckpoint,
+                       let label = ForkSource.originLabel(parentCheckpoint: parent, connected: lane.isConnected) {
+                        Text(verbatim: label)
                             .font(.siloMono(.small))
                             .foregroundStyle(palette.ink2)
                             .lineLimit(1)

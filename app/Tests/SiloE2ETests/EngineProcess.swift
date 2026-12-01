@@ -410,14 +410,23 @@ final class E2EEnvironment {
     private init(kind: EngineKind, folder: E2EFolder) {
         self.kind = kind
         self.folder = folder
-        let data = folder.data
-        store = SiloStore(
+        store = Self.makeStore(data: folder.data)
+    }
+
+    private static func makeStore(data: String) -> SiloStore {
+        SiloStore(
             clientFactory: { () throws(SiloError) -> any SiloClientProtocol in
                 try LiveSiloClient.open(dataDirectory: data)
             },
             followTimeoutMs: 200,
             reconnectBackoff: ReconnectPolicy(initial: .milliseconds(50), maximum: .milliseconds(200)),
             defaults: nil)
+    }
+
+    /// Another store on the test's engine, not started, as the app has once it starts again.
+    /// The test stops it before it ends.
+    func newStore() -> SiloStore {
+        Self.makeStore(data: folder.data)
     }
 
     /// Runs `body` against a fresh engine of `kind` with a store following it live. Whatever

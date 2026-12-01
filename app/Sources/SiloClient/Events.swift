@@ -73,9 +73,10 @@ public enum SiloEvent: Hashable, Sendable, Decodable {
     public struct ComputerAdded: Hashable, Sendable, Decodable {
         public let computer: UInt64
         public let name: String
-        public let role: ComputerRole
         public let state: ComputerState
         public let networkMode: NetworkMode
+        /// As `ComputerRow.parentComputer`.
+        public let parentComputer: UInt64?
         public let parentCheckpoint: UInt64?
         public let op: UInt64?
     }
@@ -232,7 +233,7 @@ public struct FollowResult: Hashable, Sendable {
         let events: [EventRecord]
     }
 
-    /// `{"v":1,"events":[...]}`.
+    /// `{"v":2,"events":[...]}`.
     static func decodeEvents(_ data: Data) throws(SiloError) -> [EventRecord] {
         try SiloJSON.decode(Events.self, from: data).events
     }

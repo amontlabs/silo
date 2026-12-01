@@ -1,6 +1,7 @@
 import Foundation
 
 /// A named failure of `silo_client.h`: 1 to 34 are the engine's own, 1001 to 1010 the client's.
+/// 13 and 18 name nothing in protocol v2, so no number ever names two failures.
 public enum SiloErrorCode: Hashable, Sendable, CaseIterable {
     case engineUnreachable
     case versionUnsupported
@@ -14,12 +15,10 @@ public enum SiloErrorCode: Hashable, Sendable, CaseIterable {
     case recordBehind
     case outcomeUnknown
     case notAllowed
-    case alreadySetUp
     case diskTooSmall
     case unknownComputer
     case invalidState
     case operationUnderWay
-    case cannotDropMain
     case computerRunning
     case invalidHost
     case duplicateSecretName
@@ -70,12 +69,10 @@ public enum SiloErrorCode: Hashable, Sendable, CaseIterable {
         (.recordBehind, 10, "record_behind"),
         (.outcomeUnknown, 11, "outcome_unknown"),
         (.notAllowed, 12, "not_allowed"),
-        (.alreadySetUp, 13, "already_set_up"),
         (.diskTooSmall, 14, "disk_too_small"),
         (.unknownComputer, 15, "unknown_computer"),
         (.invalidState, 16, "invalid_state"),
         (.operationUnderWay, 17, "operation_under_way"),
-        (.cannotDropMain, 18, "cannot_drop_main"),
         (.computerRunning, 19, "computer_running"),
         (.invalidHost, 20, "invalid_host"),
         (.duplicateSecretName, 21, "duplicate_secret_name"),
@@ -151,12 +148,10 @@ public enum SiloErrorCode: Hashable, Sendable, CaseIterable {
         case .recordBehind: "The record has not caught up with the engine yet. Try again in a moment."
         case .outcomeUnknown: "The connection dropped before Silo's engine answered. Check the current state before trying again."
         case .notAllowed: "This action is not allowed from here."
-        case .alreadySetUp: "Silo already has its main computer. Fork it from a checkpoint to make another."
         case .diskTooSmall: "There is not enough disk space. Free some space, then try again."
         case .unknownComputer: "No computer matches this ID."
         case .invalidState: "The computer cannot do this in its current state. Wait for it to settle, then try again."
         case .operationUnderWay: "Another action is still running on this computer. Wait for it to finish, then try again."
-        case .cannotDropMain: "The main computer cannot be dropped."
         case .computerRunning: "Stop the computer first, then try again."
         case .invalidHost: "This host name is not valid. Use a name such as api.example.com."
         case .duplicateSecretName: "A secret with this name already exists. Choose another name."

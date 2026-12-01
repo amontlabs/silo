@@ -123,6 +123,11 @@ final class Harness {
                 }
             }
         }
+        for line in store.engineRecord.value?.lines ?? [] {
+            if case .engineEvent(_, let h) = line.source {
+                #expect(h == p.history, "line of the engine's own record from another history")
+            }
+        }
     }
 
     func stop() async {
@@ -697,10 +702,18 @@ final class Harness {
         #expect(await h.store.exportReceipt(1, format: .markdown, destPath: "r.md") == .failure(.pathNotAbsolute))
         #expect(await h.store.exportReceipt(1, format: .markdown, destPath: real.path + "/../r.md") == .failure(.pathGoesUp))
         #expect(h.store.toasts.items.last?.message == UserText.exportPathGoesUp)
+        // A span between two checkpoints goes through the same checks and the engine's own call.
+        #expect(await h.store.exportReceiptBetween(computer: 3, from: 1, to: 2, format: .markdown)
+            == .success(.inlineText("# Receipt #1 to #2 of computer 3\n")))
+        #expect(await h.store.exportReceiptBetween(computer: 3, from: 1, to: 2, format: .jsonl, destPath: link.path + "/s.jsonl")
+            == .success(.written(path: realPath + "/s.jsonl")))
+        #expect(await h.store.exportReceiptBetween(computer: 3, from: 1, to: 2, format: .markdown, destPath: "s.md")
+            == .failure(.pathNotAbsolute))
         // The engine has a new history the follower has not seen: receipt 1 is not this one's.
         h.engine.locked { h.engine.holdFollow = true }
         h.engine.rebuild()
         #expect(await h.store.exportReceipt(1, format: .markdown) == .failure(.otherHistory))
+        #expect(await h.store.exportReceiptBetween(computer: 3, from: 1, to: 2, format: .markdown) == .failure(.otherHistory))
         h.engine.releaseFollow()
         try await h.converge("new history")
 
@@ -763,7 +776,7 @@ final class Harness {
         await again.stop()
     }
 
-    @Test func aForksParentIsFoundOnceItsCheckpointsAreRead() async throws {
+    @Test func aForkNamesTheComputerItWasForkedFrom() async throws {
         let h = Harness()
         try await h.start()
         let c = try await computer(h)
@@ -774,8 +787,8 @@ final class Harness {
         guard let fork = h.store.projection?.computers.first(where: { $0.name == "try-bun" }) else {
             throw TimedOut(description: "no fork")
         }
-        // Checkpoints are read on their own once the checkpoint was taken.
-        try await h.eventually("lineage") { h.store.parentComputerId(for: fork) == c }
+        // The state names the computer a fork was made from, and the checkpoint of it.
+        #expect(fork.parentComputer == c && fork.parentCheckpoint == cp)
         #expect(h.store.openReceipt(computer: fork.id, span: ReceiptSpan(from: cp, to: cp)) == false)
         #expect(h.store.openReceipt(computer: fork.id, span: ReceiptSpan(endingAt: 0)) == false)
         #expect(h.store.openReceipt(computer: 999, span: ReceiptSpan(endingAt: cp)) == false)
@@ -784,6 +797,43 @@ final class Harness {
         #expect(h.store.scope(of: fork.id) == .receipt(ReceiptSpan(endingAt: cp, title: "another title")))
         h.store.returnToLive(computer: fork.id)
         #expect(h.store.scope(of: fork.id) == .live)
+        await h.stop()
+    }
+
+    /// A computer dropped after a fork was made from it: its record, read again, is kept while
+    /// the fork is there, names where it came from, and cuts a receipt that starts on it.
+    @Test func aDroppedAncestorsRecordIsKeptForReceiptsAcrossIt() async throws {
+        let h = Harness()
+        try await h.start()
+        let base = try await computer(h, "base")
+        let cp0 = try await checkpoint(h, base)
+        let cp1 = try await checkpoint(h, base)
+        h.engine.autoFinish = true
+        await h.store.perform(.fork(computer: base, checkpoint: cp1, name: "fork"))
+        try await h.converge("fork")
+        let fork = try #require(h.store.projection?.computers.first { $0.name == "fork" }).id
+        await h.store.perform(.drop(computer: base))
+        try await h.converge("base dropped")
+        #expect(h.store.projection?.computer(base) == nil)
+        h.engine.autoFinish = false
+        let forkCp = try await checkpoint(h, fork)
+
+        #expect(await h.store.loadRecords(computer: base, full: true))
+        #expect(await h.store.loadRecords(computer: fork, full: true))
+        #expect(ReceiptCut.origin(of: base, store: h.store) == .setUp)
+        #expect(ReceiptCut.origin(of: fork, store: h.store) == .fork(computer: base, checkpoint: cp1))
+        guard case .cut(let cut) = ReceiptCut.of(span: ReceiptSpan(from: cp0, to: forkCp), computer: fork, store: h.store) else {
+            throw TimedOut(description: "no cut across the dropped base")
+        }
+        #expect(cut.segments.map(\.computer) == [base, fork])
+
+        // Later states keep it while the fork is there.
+        _ = try await checkpoint(h, fork)
+        #expect(h.store.recordsByComputer[base]?.value != nil)
+        h.engine.autoFinish = true
+        await h.store.perform(.drop(computer: fork))
+        try await h.converge("fork dropped")
+        #expect(h.store.recordsByComputer[base] == nil && h.store.recordsByComputer[fork] == nil)
         await h.stop()
     }
 
@@ -838,18 +888,31 @@ final class Harness {
         await h.stop()
     }
 
-    /// A secret added before the app connected is in no record the app can read: History says
-    /// it may lack entries. One added while the app follows is explained.
+    /// A secret added before the app connected is in the engine's own record, which the app reads:
+    /// History lists it and is whole. When that record cannot be read, History says it may lack
+    /// entries. One added while the app follows is explained either way.
     @Test func historyIsPartialWhenTheStateHoldsWhatNoEventExplains() async throws {
-        let early = Harness()
-        early.engine.locked {
-            let s = early.engine.id()
-            early.engine.state.secrets.append(.init(id: s, name: "early", hosts: []))
-            early.engine.input([(.secretAdded, ["secret": s, "name": "early"])])
+        func early(failing: Bool) async throws -> Harness {
+            let h = Harness()
+            h.engine.locked {
+                h.engine.failEngineRecord = failing
+                let s = h.engine.id()
+                h.engine.state.secrets.append(.init(id: s, name: "early", hosts: []))
+                h.engine.input([(.secretAdded, ["secret": s, "name": "early"])])
+            }
+            try await h.start()
+            return h
         }
-        try await early.start()
-        #expect(early.store.historyIsPartial)
-        await early.stop()
+        let read = try await early(failing: false)
+        try await read.eventually("the engine's own record") { read.store.engineRecord.value != nil }
+        #expect(!read.store.historyIsPartial)
+        #expect(read.store.historyEntries.contains { $0.title == "Added secret early" })
+        await read.stop()
+
+        let unread = try await early(failing: true)
+        try await unread.eventually("the engine's own record to fail") { unread.store.engineRecord.error != nil }
+        #expect(unread.store.historyIsPartial)
+        await unread.stop()
 
         let followed = Harness()
         try await followed.start()

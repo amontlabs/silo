@@ -74,10 +74,9 @@ import Testing
         #expect(EpistemicClassifier.classify(recordLine: event) == .fact)
     }
 
-    /// A receipt shows what Silo saw: facts, and gaps where it saw nothing. An agent's summary
-    /// an older engine still sends is left out (`agent-summary-beside-receipt` was dropped).
+    /// A receipt shows what Silo saw: facts, and gaps where it saw nothing, and nothing beside
+    /// them (`agent-summary-beside-receipt` was dropped).
     @Test func aReceiptShowsOnlyWhatSiloSaw() {
-        let summary = "I fixed the login bug and ran the tests."
         let detail = Wire.decode(ReceiptDetail.self, [
             "summary": ["id": 1, "computer": 1, "from": 3, "to": 4, "started_ns": 1, "ended_ns": 2, "title": "Fix login"] as [String: Any],
             "facts": [
@@ -85,15 +84,11 @@ import Testing
                 ["kind": "file_change", "text": "wrote src/login.ts"],
                 ["kind": "gap", "text": "no line from 10:01 to 10:02"],
             ],
-            "unverified_summary": summary,
         ] as [String: Any])
         let presentation = ReceiptPresentation(detail: detail)
         #expect(presentation.verifiedFacts.map(\.kind) == [.fact, .fact, .gap])
         #expect(presentation.verifiedFacts.allSatisfy { $0.kind != .report && $0.kind != .opinion })
         #expect(presentation.verifiedFacts.last?.visual.badgeText == "RECORD GAP")
-        var shown = ""
-        dump(presentation, to: &shown)
-        #expect(!shown.contains(summary))
         #expect(Mirror(reflecting: presentation).children.map(\.label) == ["summary", "verifiedFacts"])
     }
 

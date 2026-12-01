@@ -71,15 +71,12 @@ struct ComputerWorkspaceView: View {
             guard store.connectionState.isLive else { return }
             // Hosts are read by the Network lens, which shows them.
             await store.loadCheckpoints(computer: computerId)
-            // A fork's base checkpoint bounds its first receipt. Which computer holds it is
-            // known only from the checkpoints read, so the others are read until one does.
-            guard let row = store.projection?.computer(computerId), row.parentCheckpoint != nil,
-                  store.parentComputerId(for: row) == nil
+            // A fork's base checkpoint bounds its first receipt: it is one of the checkpoints of
+            // the computer the fork was made from, while that computer is there.
+            guard let parent = store.projection?.computer(computerId)?.parentComputer,
+                  store.projection?.computer(parent) != nil, store.checkpointsByComputer[parent]?.value == nil
             else { return }
-            for other in store.projection?.computers ?? [] where other.id != computerId && store.checkpointsByComputer[other.id]?.value == nil {
-                await store.loadCheckpoints(computer: other.id)
-                if store.parentComputerId(for: row) != nil { break }
-            }
+            await store.loadCheckpoints(computer: parent)
         }
     }
 
@@ -610,12 +607,6 @@ private struct ReceiptStrip: View {
 
     private var key: ReceiptKey { WorkspaceScoping.receiptKey(computer: computer.id, span: span) }
 
-    /// The export holds only the receipt ending at `span.to`: true when that is not the span shown.
-    private var exportsLess: Bool {
-        guard let from = span.from else { return false }
-        return from != WorkspaceScoping.previousCheckpoint(before: span.to, store: store, computer: computer.id)
-    }
-
     var body: some View {
         let state = store.receiptDetailCache[key]
         let facts = state?.value.map { WorkspaceReceiptFacts(ReceiptPresentation(detail: $0)) }
@@ -651,6 +642,7 @@ private struct ReceiptStrip: View {
         .task(id: WorkspaceReload(id: key, store: store)) {
             guard store.connectionState.isLive else { return }
             await store.loadReceipt(key)
+            await WorkspaceScoping.loadRecordsOfCut(store: store, computer: computer.id, span: span)
         }
         .onChange(of: span) {
             showsRestore = false
@@ -711,7 +703,7 @@ private struct ReceiptStrip: View {
     }
 
     private func errorText(_ error: SiloError) -> String {
-        WorkspaceScoping.receiptErrorText(error, span: span, computer: computer)
+        WorkspaceScoping.receiptErrorText(error)
     }
 
     /// Fork and Restore act on the checkpoint the receipt ends at, so each names it.
@@ -731,12 +723,12 @@ private struct ReceiptStrip: View {
                     RestorePopover(store: store, computer: computer, checkpoint: span.to) { showsRestore = false }
                 }
             ActionButton(
-                title: copied ? "Copied" : (exportsLess ? "Copy #\(span.to)" : "Copy"), symbol: copied ? "checkmark" : nil,
+                title: copied ? "Copied" : "Copy", symbol: copied ? "checkmark" : nil,
                 role: .ghost, size: .compact, isBusy: copying
             ) {
                 copy(.markdown)
             }
-            .help(exportsLess ? "Copies the single receipt ending at #\(span.to) as Markdown" : "Copy as Markdown")
+            .help("Copy as Markdown")
             Button {
                 showsExport.toggle()
             } label: {
@@ -749,7 +741,7 @@ private struct ReceiptStrip: View {
             }
             .buttonStyle(ActionButtonStyle(role: .ghost, compact: true, isOn: showsExport))
             .focusEffectDisabled()
-            .help(exportNote ?? "Copy or save this receipt")
+            .help("Copy or save this receipt")
             .popover(isPresented: $showsExport, arrowEdge: .bottom) {
                 exportMenu
             }
@@ -760,22 +752,9 @@ private struct ReceiptStrip: View {
         }
     }
 
-    private var exportNote: String? {
-        guard exportsLess, let from = span.from else { return nil }
-        return "Exports only the single receipt ending at #\(span.to), not the full #\(from) → #\(span.to) span"
-    }
-
     private var exportMenu: some View {
         WorkspacePopover(width: 260) {
-            SectionHeader("Receipt ending at #\(span.to)", color: exportsLess ? palette.amberText : nil)
-            if let exportNote {
-                Text(exportNote)
-                    .font(.silo(.small))
-                    .foregroundStyle(palette.amberText)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 6)
-                    .padding(.bottom, 4)
-            }
+            SectionHeader("Receipt \(span.spanText)")
             Button("Copy Markdown") { showsExport = false; copy(.markdown) }
                 .workspaceMenuRow()
             Button("Copy JSONL") { showsExport = false; copy(.jsonl) }
@@ -790,14 +769,38 @@ private struct ReceiptStrip: View {
         }
     }
 
+    /// Exports the span shown: the receipt ending at `span.to`, or the span between two
+    /// checkpoints, which may start on a computer this one was forked from.
+    private static func export(
+        _ span: ReceiptSpan, computer: UInt64, store: SiloStore, format: ExportFormat, destPath: String?
+    ) async -> Result<ExportOutput, ExportFailure> {
+        if let from = span.from {
+            return await store.exportReceiptBetween(
+                computer: computer, from: from, to: span.to, format: format, includeRecord: true, includeDiffs: true,
+                destPath: destPath)
+        }
+        return await store.exportReceipt(span.to, format: format, includeRecord: true, includeDiffs: true, destPath: destPath)
+    }
+
+    /// The name a saved export is offered under.
+    static func exportFileName(_ span: ReceiptSpan, format: ExportFormat) -> String {
+        let base = span.from.map { "receipt-\($0)-\(span.to)" } ?? "receipt-\(span.to)"
+        switch format {
+        case .markdown: return "\(base).md"
+        case .jsonl: return "\(base).jsonl"
+        case .bundle: return base
+        }
+    }
+
     /// The engine's own text, so the app's copy and `silo receipts export` give the same bytes.
     private func copy(_ format: ExportFormat) {
         guard !copying else { return }
         copying = true
         let round = copyRound
-        let receipt = span.to
+        let span = span
+        let computer = computer.id
         Task {
-            let result = await store.exportReceipt(receipt, format: format, destPath: nil)
+            let result = await Self.export(span, computer: computer, store: store, format: format, destPath: nil)
             if case .success(.inlineText(let text)) = result {
                 WorkspacePasteboard.copy(text)
             }
@@ -815,21 +818,18 @@ private struct ReceiptStrip: View {
         let panel = NSSavePanel()
         panel.canCreateDirectories = true
         panel.isExtensionHidden = false
+        panel.nameFieldStringValue = Self.exportFileName(span, format: format)
         switch format {
-        case .markdown:
-            panel.nameFieldStringValue = "receipt-\(span.to).md"
-            panel.allowedContentTypes = [UTType(filenameExtension: "md") ?? .plainText]
-        case .jsonl:
-            panel.nameFieldStringValue = "receipt-\(span.to).jsonl"
-            panel.allowedContentTypes = [UTType(filenameExtension: "jsonl") ?? .json]
-        case .bundle:
-            panel.nameFieldStringValue = "receipt-\(span.to)"
+        case .markdown: panel.allowedContentTypes = [UTType(filenameExtension: "md") ?? .plainText]
+        case .jsonl: panel.allowedContentTypes = [UTType(filenameExtension: "jsonl") ?? .json]
+        case .bundle: break
         }
-        let receipt = span.to
+        let span = span
+        let computer = computer.id
         let store = store
         let write: @MainActor (URL) -> Void = { url in
             Task {
-                _ = await store.exportReceipt(receipt, format: format, includeRecord: true, includeDiffs: true, destPath: url.path)
+                _ = await Self.export(span, computer: computer, store: store, format: format, destPath: url.path)
             }
         }
         // A sheet on the window, which leaves the app's other windows usable.
@@ -1061,12 +1061,24 @@ struct WorkspaceWindow: Hashable, Sendable {
     /// False while the bounds of the receipt are not read yet: nothing is shown as in the
     /// receipt until they are.
     let isResolved: Bool
+    /// For a receipt that starts on a computer this one was forked from: the lines of each
+    /// computer on the way, oldest first, which come before this computer's own.
+    var ancestors: [ReceiptCut.Segment] = []
 
     static let live = WorkspaceWindow(afterSeq: nil, throughSeq: nil, bySeq: false, fromNs: nil, toNs: nil, isResolved: true)
     static let unresolved = WorkspaceWindow(afterSeq: nil, throughSeq: nil, bySeq: false, fromNs: nil, toNs: nil, isResolved: false)
 
     static func seq(after: UInt64?, through: UInt64) -> WorkspaceWindow {
         WorkspaceWindow(afterSeq: after, throughSeq: through, bySeq: true, fromNs: nil, toNs: nil, isResolved: true)
+    }
+
+    /// The window of a receipt cut from the records held: this computer's segment, and those
+    /// of the computers above it.
+    static func cut(_ cut: ReceiptCut) -> WorkspaceWindow? {
+        guard let own = cut.segments.last else { return nil }
+        var window = seq(after: own.afterSeq, through: own.throughSeq)
+        window.ancestors = Array(cut.segments.dropLast())
+        return window
     }
 
     static func time(from: Int64?, to: Int64) -> WorkspaceWindow {
@@ -1100,8 +1112,11 @@ struct WorkspaceWindow: Hashable, Sendable {
 /// is read, and whether Silo knows it misses something there.
 struct WorkspaceSpan {
     let window: WorkspaceWindow
-    /// The record lines in the window, oldest first.
+    /// This computer's record lines in the window, oldest first.
     let lines: [RecordLine]
+    /// Every line of the span, oldest first: for a receipt that starts on a computer this one
+    /// was forked from, the lines of each computer on the way, then this computer's.
+    let receiptLines: [RecordLine]
     let state: LoadState<RecordLog>?
     /// Lines of the span lie before the 10,000 the app holds.
     let isCut: Bool
@@ -1110,7 +1125,8 @@ struct WorkspaceSpan {
     let isConnected: Bool
     /// The receipt shown, when the lens shows one.
     let receiptKey: ReceiptKey?
-    /// The computers whose checkpoints bound the receipt: this one, and the base computer of a fork.
+    /// The computers whose checkpoints and records bound the receipt: this one, and those it was
+    /// forked from that are still there.
     let boundsComputers: [UInt64]
     /// While the bounds are not known: why, once nothing that could find them is being read.
     let boundsProblem: String?
@@ -1156,11 +1172,13 @@ enum WorkspaceScoping {
     }
 
     /// The bounds of a receipt: from the lines of its checkpoints when they are held, as the
-    /// engine cuts it; else from the engine's own times for it; else from its checkpoints' times.
+    /// engine cuts it, across the computers it was forked from; else from the engine's own times
+    /// for it; else from its checkpoints' times.
     static func window(store: SiloStore, computer: UInt64, scope: ComputerScope) -> WorkspaceWindow {
         guard case .receipt(let span) = scope else { return .live }
-        let log = store.recordsByComputer[computer]?.value
-        if let log, let window = seqWindow(log: log, span: span) { return window }
+        if case .cut(let cut) = ReceiptCut.of(span: span, computer: computer, store: store), let window = WorkspaceWindow.cut(cut) {
+            return window
+        }
         if let summary = store.receiptDetailCache[receiptKey(computer: computer, span: span)]?.value?.summary {
             return .time(from: summary.from == nil ? nil : summary.startedNs, to: summary.endedNs)
         }
@@ -1172,24 +1190,16 @@ enum WorkspaceScoping {
         return .time(from: from.createdAtNs, to: to.createdAtNs)
     }
 
-    /// The engine marks a receipt's ends by the `computer_checkpoint` facts of the record: the
-    /// receipt ending at `to` starts at the mark before the first mark of `to`; a receipt
-    /// between two checkpoints runs from the last mark of one to the last mark of the other.
-    private static func seqWindow(log: RecordLog, span: ReceiptSpan) -> WorkspaceWindow? {
-        var marks: [(checkpoint: UInt64, seq: UInt64)] = []
-        for line in log.lines where line.is == .fact && line.kind == .event(.computerCheckpoint) {
-            if let cp = line.fields["checkpoint"]?.uint64Value { marks.append((cp, line.seq)) }
+    /// Reads the records a receipt's cut needs and does not hold: those of the computers it was
+    /// forked from, for a span that starts on one of them, dropped ones too, whose records the
+    /// engine keeps. Each is asked for once: one that fails leaves the cut to the receipt's times.
+    static func loadRecordsOfCut(store: SiloStore, computer: UInt64, span: ReceiptSpan) async {
+        var asked = Set<UInt64>()
+        while store.connectionState.isLive,
+              case .needsRecord(let c) = ReceiptCut.of(span: span, computer: computer, store: store),
+              asked.insert(c).inserted {
+            await store.loadRecords(computer: c)
         }
-        if let from = span.from {
-            guard let f = marks.last(where: { $0.checkpoint == from }), let t = marks.last(where: { $0.checkpoint == span.to }),
-                  t.seq >= f.seq
-            else { return nil }
-            return .seq(after: f.seq, through: t.seq)
-        }
-        guard let index = marks.firstIndex(where: { $0.checkpoint == span.to }) else { return nil }
-        // With older lines cut, a first mark held may not be the record's first.
-        if index == 0 && log.isTruncated { return nil }
-        return .seq(after: index > 0 ? marks[index - 1].seq : nil, through: marks[index].seq)
     }
 
     /// `receiptShown`: the receipt strip is on screen and reads the receipt of `scope`. The Diff
@@ -1198,8 +1208,9 @@ enum WorkspaceScoping {
         let state = store.recordsByComputer[computer]
         let window = window(store: store, computer: computer, scope: scope)
         let all = state?.value?.lines ?? []
-        let lines = window.isLive ? all : all.filter(window.contains)
-        var gaps = lines.reduce(0) { $0 + (EpistemicClassifier.classify(recordLine: $1) == .gap ? 1 : 0) }
+        let own = window.isLive ? all : all.filter(window.contains)
+        let receiptLines = lines(store: store, computer: computer, window: window)
+        var gaps = receiptLines.reduce(0) { $0 + (EpistemicClassifier.classify(recordLine: $1) == .gap ? 1 : 0) }
         if case .receipt(let span) = scope,
            let presentation = store.receiptPresentation(receiptKey(computer: computer, span: span)) {
             // The receipt's gaps cover lines the app may not hold; the larger count stands.
@@ -1209,34 +1220,38 @@ enum WorkspaceScoping {
         if let log = state?.value, log.isTruncated, let first = log.lines.first {
             cut = window.isResolved && window.startsBefore(first)
         }
+        for segment in window.ancestors {
+            if let log = store.recordsByComputer[segment.computer]?.value, log.isTruncated, let first = log.lines.first,
+               (segment.afterSeq ?? 0) + 1 < first.seq {
+                cut = true
+            }
+        }
         var key: ReceiptKey?
         var boundsComputers = [computer]
         var problem: String?
         if case .receipt(let receiptSpan) = scope {
             let receiptKey = receiptKey(computer: computer, span: receiptSpan)
             key = receiptKey
-            let row = store.projection?.computer(computer)
-            if let row, let parent = store.parentComputerId(for: row) { boundsComputers.append(parent) }
+            boundsComputers += ReceiptCut.ancestors(of: computer, store: store).filter { store.projection?.computer($0) != nil }
             if !window.isResolved {
                 problem = boundsProblem(
-                    store: store, key: receiptKey, span: receiptSpan, computer: row, computers: boundsComputers, record: state,
-                    receiptShown: receiptShown)
+                    store: store, key: receiptKey, computers: boundsComputers, record: state, receiptShown: receiptShown)
             }
         }
         return WorkspaceSpan(
-            window: window, lines: lines, state: state, isCut: cut, gapCount: gaps, isConnected: store.connectionState.isLive,
+            window: window, lines: own, receiptLines: receiptLines, state: state, isCut: cut, gapCount: gaps,
+            isConnected: store.connectionState.isLive,
             receiptKey: key, boundsComputers: boundsComputers, boundsProblem: problem)
     }
 
     /// Why a receipt's bounds are not known, or nil while something that could give them is
     /// still being read: the receipt, the record, or the checkpoints of its computers.
     private static func boundsProblem(
-        store: SiloStore, key: ReceiptKey, span: ReceiptSpan, computer: ComputerRow?, computers: [UInt64],
-        record: LoadState<RecordLog>?, receiptShown: Bool
+        store: SiloStore, key: ReceiptKey, computers: [UInt64], record: LoadState<RecordLog>?, receiptShown: Bool
     ) -> String? {
         guard store.connectionState.isLive else { return store.connectionState.userMessage }
         let receipt = store.receiptDetailCache[key]
-        if let error = receipt?.error { return receiptErrorText(error, span: span, computer: computer) }
+        if let error = receipt?.error { return receiptErrorText(error) }
         if let reason = receipt?.unsupportedReason { return reason }
         // Not asked yet counts as being read only when the strip is there to ask for it. Only a
         // first read counts: one read again after an answer or a failure is the live poll, every
@@ -1244,6 +1259,7 @@ enum WorkspaceScoping {
         let reading = (receipt == nil && receiptShown) || receipt?.isLoading == true
             || record.map(Self.isFirstRead) == true
             || computers.contains { store.checkpointsByComputer[$0].map(Self.isFirstRead) == true }
+            || computers.contains { store.recordsByComputer[$0].map(Self.isFirstRead) == true }
         if reading { return nil }
         return "The bounds of this receipt are not known: Silo has not read the checkpoints it names."
     }
@@ -1253,21 +1269,27 @@ enum WorkspaceScoping {
         state.isLoading && state.value == nil && state.error == nil && state.unsupportedReason == nil
     }
 
-    /// What the engine's refusal of a receipt means. The engine builds a receipt from one
-    /// computer's record: a span that starts on the base computer of a fork names a checkpoint
-    /// that record does not hold.
-    static func receiptErrorText(_ error: SiloError, span: ReceiptSpan, computer: ComputerRow?) -> String {
-        if error.code == .unknownCheckpoint, let from = span.from, from == computer?.parentCheckpoint {
-            return "Silo cannot make a receipt that starts on the base computer's #\(from) yet."
-        }
-        return error.userMessage
+    /// "From <computer>" for a line of another computer's record than `shown`, as a receipt that
+    /// starts on a computer `shown` was forked from holds; nil for a line of `shown`'s own.
+    static func otherComputer(_ line: RecordLine, shown: UInt64, store: SiloStore) -> String? {
+        guard case .computer(let id) = line.computer, id != shown else { return nil }
+        return "From \(store.observedComputerNames[id] ?? "computer \(id)")"
     }
 
-    /// The record lines the window holds, oldest first.
+    /// What the engine's refusal of a receipt means.
+    static func receiptErrorText(_ error: SiloError) -> String {
+        error.userMessage
+    }
+
+    /// The record lines the window holds, oldest first: for a receipt that starts on a computer
+    /// this one was forked from, the lines of each computer on the way come first.
     static func lines(store: SiloStore, computer: UInt64, window: WorkspaceWindow) -> [RecordLine] {
         let all = store.recordsByComputer[computer]?.value?.lines ?? []
         if window.isLive { return all }
-        return all.filter(window.contains)
+        let above = window.ancestors.flatMap { segment in
+            (store.recordsByComputer[segment.computer]?.value?.lines ?? []).filter(segment.contains)
+        }
+        return above + all.filter(window.contains)
     }
 }
 

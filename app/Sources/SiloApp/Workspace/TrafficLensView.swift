@@ -10,12 +10,12 @@ struct TrafficLensView: View {
     let computerId: UInt64
     let scope: ComputerScope
 
-    @State private var selection: UInt64?
+    @State private var selection: RecordLineID?
     @Environment(\.palette) private var palette
 
     var body: some View {
         let span = WorkspaceScoping.span(store: store, computer: computerId, scope: scope)
-        let calls = span.lines
+        let calls = span.receiptLines
             .filter { $0.kind == .modelCall || $0.kind == .toolCall }
             .map(PresentedRecordLine.init)
         let selected = calls.first { $0.id == selection }
@@ -36,7 +36,8 @@ struct TrafficLensView: View {
                             .frame(width: 420)
                         Hairline(vertical: true)
                         if let selected {
-                            TrafficInspector(row: selected)
+                            TrafficInspector(
+                                row: selected, from: WorkspaceScoping.otherComputer(selected.line, shown: computerId, store: store))
                         } else {
                             Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
                         }
@@ -122,8 +123,8 @@ private enum TrafficText {
 
 private struct TrafficList: View {
     let groups: [TrafficGroup]
-    let selection: UInt64?
-    let select: (UInt64) -> Void
+    let selection: RecordLineID?
+    let select: (RecordLineID) -> Void
 
     @Environment(\.palette) private var palette
 
@@ -260,9 +261,12 @@ private struct TrafficRowBody: View {
 
 // MARK: - Inspector
 
-/// One call in full: its rail and kind, every scalar field it carries, and the line as stored.
+/// One call in full: its rail and kind, the computer whose record holds it when that is another
+/// than the one open, every scalar field it carries, and the line as stored.
 private struct TrafficInspector: View {
     let row: PresentedRecordLine
+    /// The computer the line is of, when it is not the one open.
+    let from: String?
 
     @State private var copied = false
     @Environment(\.palette) private var palette
@@ -282,6 +286,12 @@ private struct TrafficInspector: View {
                     .font(.silo(.small))
                     .foregroundStyle(palette.ink2)
                 WorkspaceKindBadge(spec: spec)
+                if let from {
+                    Text(from)
+                        .font(.silo(.small, weight: .medium))
+                        .foregroundStyle(palette.ink)
+                        .lineLimit(1)
+                }
                 Spacer(minLength: 8)
                 ActionButton(title: copied ? "Copied" : "Copy line", symbol: copied ? "checkmark" : "doc.on.doc", role: .ghost, size: .compact) {
                     WorkspacePasteboard.copy(row.line.raw)

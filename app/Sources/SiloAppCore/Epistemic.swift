@@ -62,13 +62,18 @@ public struct EpistemicVisualSpec: Hashable, Sendable {
 
 /// Sorts what the engine hands out into its kind.
 public enum EpistemicClassifier {
-    /// A line of the record: a gap, a report (anything a program inside told Silo, or an
-    /// agent's summary of itself), or a fact. Anything that is not plainly a fact is not one.
+    /// A line of the record: a gap, a report (anything a program inside told Silo, such as the
+    /// agent's summary of itself an older record may hold), or a fact. Anything that is not
+    /// plainly a fact is not one.
     public static func classify(recordLine line: RecordLine) -> EpistemicKind {
         if line.kind == .gap { return .gap }
-        if line.is == .report || line.kind == .report || line.kind == .agentSummary { return .report }
+        if line.is == .report || line.kind == .report || line.kind == agentSummaryOfOldRecords { return .report }
         return .fact
     }
+
+    /// The kind of an agent's summary of itself, which records of before protocol v2 may hold.
+    /// It is a report whatever its line says.
+    public static let agentSummaryOfOldRecords = RecordLineKind.other("agent_summary")
 
     /// A fact of a receipt: a gap, or something Silo saw.
     public static func classify(receiptFact fact: ReceiptFact) -> EpistemicKind {
@@ -88,8 +93,7 @@ public struct PresentedFact: Hashable, Sendable {
 /// A receipt as the app shows it: what Silo saw, each item a fact or a gap where it saw nothing.
 ///
 /// No summary by the agent is shown beside it: the owner dropped
-/// `agent-summary-beside-receipt`, since a receipt spans any two checkpoints. The engine's reply
-/// may still carry `unverified_summary`; it is left out here.
+/// `agent-summary-beside-receipt`, since a receipt spans any two checkpoints.
 public struct ReceiptPresentation: Hashable, Sendable {
     public let summary: ReceiptSummary
     /// Facts Silo saw, and gaps where it saw nothing. Never a report.
@@ -103,6 +107,18 @@ public struct ReceiptPresentation: Hashable, Sendable {
     }
 }
 
+/// A line of a record, named apart from the same number in another computer's record: a receipt
+/// that starts on a computer this one was forked from shows lines of both.
+public struct RecordLineID: Hashable, Sendable {
+    public let scope: RecordScope
+    public let seq: UInt64
+
+    public init(scope: RecordScope, seq: UInt64) {
+        self.scope = scope
+        self.seq = seq
+    }
+}
+
 /// One line of the record as the app shows it.
 public struct PresentedRecordLine: Hashable, Sendable, Identifiable {
     public let line: RecordLine
@@ -113,6 +129,6 @@ public struct PresentedRecordLine: Hashable, Sendable, Identifiable {
         kind = EpistemicClassifier.classify(recordLine: line)
     }
 
-    public var id: UInt64 { line.seq }
+    public var id: RecordLineID { RecordLineID(scope: line.computer, seq: line.seq) }
     public var visual: EpistemicVisualSpec { .of(kind) }
 }
