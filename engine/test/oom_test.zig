@@ -397,7 +397,7 @@ fn clientWithNoEngine(gpa: std.mem.Allocator) !void {
     const c = client_mod.Client.open(gpa, data, .{ .retries = 0, .io_timeout_ms = 100 }) catch |err| switch (err) {
         error.EngineUnreachable => return,
         error.OutOfMemory => return error.OutOfMemory,
-        error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.SocketPathTooLong, error.Unauthenticated => return err,
+        error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.SocketPathTooLong, error.Unauthenticated, error.HistoryChanged => return err,
     };
     c.close();
     return error.TestUnexpectedResult;

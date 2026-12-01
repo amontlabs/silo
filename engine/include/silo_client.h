@@ -22,8 +22,15 @@
  *   never holds up silo_engine_snapshot while it waits.
  * - silo_client_close and silo_client_deinit may be called while another thread is in a call:
  *   that call is woken and returns a failure, and the handle is freed when it has returned.
- *   silo_client_deinit returns once every such call has. A handle is never issued twice, even
- *   across silo_client_deinit and silo_client_init.
+ *   A call still waiting for its turn on the handle returns SILO_HANDLE_CLOSED without reaching
+ *   the engine. silo_client_deinit returns once every such call has. A handle is never issued
+ *   twice, even across silo_client_deinit and silo_client_init.
+ * - A handle is pinned to the history of the engine it opened on. Once the engine is rebuilt
+ *   with a new history, no call or read of the handle is carried out or answered in it: a call
+ *   already sent fails with SILO_OUTCOME_UNKNOWN, and every other call and read, then and after,
+ *   with SILO_HISTORY_CHANGED. The caller closes the handle and opens a new one, which works in
+ *   the new history. silo_engine_follow is not pinned: it says SILO_FOLLOW_RESYNC, with the new
+ *   history, so the caller sees the rebuild.
  * - Answers are UTF-8 JSON objects whose first field is "v", the version of their form. A list
  *   is {"v":2,"rows":[...]}, every page of it: the library pages through the engine's answer.
  *   silo_record_query answers with the stored record lines, one per line, each with its "v":
@@ -91,7 +98,9 @@ typedef enum SiloErrorCode {
     SILO_LEFT_OPEN = 1007,
     SILO_PROTOCOL_VIOLATION = 1008,
     SILO_INVALID_BUFFER = 1009,
-    SILO_SOCKET_PATH_TOO_LONG = 1010
+    SILO_SOCKET_PATH_TOO_LONG = 1010,
+    /* The engine was rebuilt with another history than the one the handle opened on. */
+    SILO_HISTORY_CHANGED = 1011
 } SiloErrorCode;
 
 /* Borrowed text: read during the call only. */

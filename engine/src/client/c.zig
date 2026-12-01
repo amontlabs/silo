@@ -55,6 +55,9 @@ pub const Code = enum(i32) {
     protocol_violation = 1008,
     invalid_buffer = 1009,
     socket_path_too_long = 1010,
+    /// The engine was rebuilt with another history than the one the handle opened on: the
+    /// handle is closed, and one opened again works in the new history.
+    history_changed = 1011,
 };
 
 pub const follow_none: i32 = 0;
@@ -182,7 +185,18 @@ fn fromError(err: CallError) SiloStatus {
         error.OutOfMemory => noMemory(),
         error.SocketPathTooLong => failCode(.socket_path_too_long, "socket_path_too_long"),
         error.HandleClosed => failCode(.handle_closed, "handle_closed"),
+        error.HistoryChanged => failCode(.history_changed, "history_changed"),
     };
+}
+
+/// Takes `e`'s call lock for a call. A call that waited for it behind a close fails here, before
+/// it reaches the client, whose connection the close cancelled. Unlocked by the caller.
+fn lockCall(e: *Entry) error{HandleClosed}!void {
+    e.call_mutex.lock();
+    if (@atomicLoad(bool, &e.closed, .acquire)) {
+        e.call_mutex.unlock();
+        return error.HandleClosed;
+    }
 }
 
 fn invalidArg(text: []const u8) SiloStatus {
@@ -464,7 +478,7 @@ fn mutate(h: SiloClient, out: ?*SiloAccepted, c: *const api.MutationCall) SiloSt
     var st: SiloStatus = undefined;
     const e = acquire(h, &st) orelse return st;
     defer release(e);
-    e.call_mutex.lock();
+    lockCall(e) catch |err| return fromError(err);
     defer e.call_mutex.unlock();
     const reply = e.client.call(c) catch |err| return fromError(err);
     switch (reply) {
@@ -538,7 +552,7 @@ fn readJson(h: SiloClient, out: ?*SiloBuf, c: *const api.ReadCall) SiloStatus {
     var st: SiloStatus = undefined;
     const e = acquire(h, &st) orelse return st;
     defer release(e);
-    e.call_mutex.lock();
+    lockCall(e) catch |err| return fromError(err);
     defer e.call_mutex.unlock();
     const r = e.client.readReply(c) catch |err| return fromError(err);
     defer g.gpa.destroy(r);
@@ -638,7 +652,7 @@ fn readAllRows(h: SiloClient, out: ?*SiloBuf, first: api.ReadCall, comptime tag:
     var st: SiloStatus = undefined;
     const e = acquire(h, &st) orelse return st;
     defer release(e);
-    e.call_mutex.lock();
+    lockCall(e) catch |err| return fromError(err);
     defer e.call_mutex.unlock();
     var aw: std.Io.Writer.Allocating = .init(g.gpa);
     defer aw.deinit();
@@ -699,6 +713,7 @@ pub export fn silo_engine_snapshot(h: SiloClient, out: ?*SiloBuf) SiloStatus {
     defer release(e);
     e.follow_mutex.lock();
     defer e.follow_mutex.unlock();
+    if (@atomicLoad(bool, &e.closed, .acquire)) return failCode(.handle_closed, "handle_closed");
     const got = followerOf(e) catch |err| return fromError(err);
     o.* = jsonBuf(client_mod.Projection, got.f.view()) catch |err| switch (err) {
         error.OutOfMemory => return noMemory(),
@@ -721,6 +736,10 @@ pub export fn silo_engine_follow(h: SiloClient, timeout_ms: i32, out: ?*SiloFoll
     // The wait for the engine runs without the follower's lock, so a snapshot, or a close on
     // another thread, is never held up by it.
     e.follow_mutex.lock();
+    if (@atomicLoad(bool, &e.closed, .acquire)) {
+        e.follow_mutex.unlock();
+        return failCode(.handle_closed, "handle_closed");
+    }
     const got = followerOf(e) catch |err| {
         e.follow_mutex.unlock();
         return fromError(err);
@@ -1041,7 +1060,7 @@ pub export fn silo_record_query(h: SiloClient, computer: u64, since_ns: SiloOptI
     const e = acquire(h, &st) orelse return st;
     defer release(e);
     const which = std.enums.fromInt(api.RecordIs, is) orelse return refused(.invalid_input);
-    e.call_mutex.lock();
+    lockCall(e) catch |err| return fromError(err);
     defer e.call_mutex.unlock();
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(g.gpa);
@@ -1136,7 +1155,7 @@ fn exportReceipt(h: SiloClient, target: api.ReceiptGet, format: i32, include_rec
     var st: SiloStatus = undefined;
     const e = acquire(h, &st) orelse return st;
     defer release(e);
-    e.call_mutex.lock();
+    lockCall(e) catch |err| return fromError(err);
     defer e.call_mutex.unlock();
     const c: api.ReadCall = .{ .receipts = .{ .@"export" = .{
         .target = target,
@@ -1200,6 +1219,7 @@ test "every failure of the client has its own code" {
         .{ .err = error.OutOfMemory, .code = @backingInt(Code.out_of_memory) },
         .{ .err = error.SocketPathTooLong, .code = @backingInt(Code.socket_path_too_long) },
         .{ .err = error.HandleClosed, .code = @backingInt(Code.handle_closed) },
+        .{ .err = error.HistoryChanged, .code = @backingInt(Code.history_changed) },
     };
     // Every failure a call can end with is one of the cases.
     try testing.expectEqual(@typeInfo(CallError).error_set.error_names.?.len, cases.len);

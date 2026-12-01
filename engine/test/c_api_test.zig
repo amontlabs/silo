@@ -7,7 +7,10 @@
 //! - a call sent again after the engine stopped mid-call is carried out once;
 //! - a receipt exports the same way from the C interface as the engine renders it;
 //! - `silo_secrets_add` wipes the caller's copy of the value, and leaves no copy of it on the
-//!   caller's stack.
+//!   caller's stack;
+//! - a handle is pinned to the history it opened on: after a rebuild its calls and reads fail
+//!   with `SILO_HISTORY_CHANGED`, while a follow resyncs into the new history;
+//! - a call queued behind a close returns `SILO_HANDLE_CLOSED` without reaching the engine.
 
 const std = @import("std");
 const engine = @import("engine");
@@ -264,13 +267,196 @@ test "two clients follow a live engine in lockstep, through a resync" {
     try testing.expect(resynced);
     const history: u128 = @backingInt(r.engine.state().history);
     try testing.expectEqual(@as(u64, @truncate(history)), f.history_lo);
-    // A's session belonged to the old history. Its first call finds the engine rebuilt, is not
-    // sent into the new history, and says its outcome is unknown; the next one runs.
+    // A is pinned to the old history. Its first call finds the engine rebuilt, is not sent into
+    // the new history, and says its outcome is unknown; the next fails at once. A handle opened
+    // again works in the new history.
     try expectCode(@backingInt(api.ErrorCode.outcome_unknown), silo.silo_computers_setup(a, str("main"), h.SILO_NETWORK_OPEN, &acc));
+    try expectCode(@backingInt(silo.Code.history_changed), silo.silo_computers_setup(a, str("main"), h.SILO_NETWORK_OPEN, &acc));
+    try expectOk(silo.silo_client_close(a));
+    try expectOk(silo.silo_client_open(str(tmp.path()), &a));
     try expectOk(silo.silo_computers_setup(a, str("main"), h.SILO_NETWORK_OPEN, &acc));
     try expectLockstep(a, b, r.engine, tmp.path());
     running = false;
     try r.stop(gpa);
+}
+
+/// Rebuilds the engine `r` runs from nothing: it starts again in a new history.
+fn rebuild(r: **support.Running, mock: *drivers.MockDriver, data: [:0]const u8) !void {
+    try r.*.stop(gpa);
+    support.removeTree(gpa, data);
+    try sys.mkdirPrivate(data);
+    r.* = try support.Running.start(gpa, .{ .data = data, .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+}
+
+/// Follows until a follow says `RESYNC` in `history`.
+fn followResyncInto(handle: silo.SiloClient, history: u128) !void {
+    var f: silo.SiloFollow = undefined;
+    var tries: u32 = 0;
+    while (tries < 200) : (tries += 1) {
+        try expectOk(silo.silo_engine_follow(handle, 50, &f));
+        try expectOk(silo.silo_buf_free(&f.events_json));
+        const in_history = f.history_hi == @as(u64, @intCast(history >> 64)) and f.history_lo == @as(u64, @truncate(history));
+        if (f.kind == silo.follow_resync and in_history) return;
+    }
+    std.debug.print("no resync into the new history\n", .{});
+    return error.TestUnexpectedResult;
+}
+
+/// A handle that mutated, one that only read and one that follows, through a rebuild: the first
+/// two never reach the new history, the third resyncs into it.
+fn pinnedThroughRebuild() !void {
+    try begin();
+    defer endChecked();
+    var tmp = try support.TmpDir.make("c-pinned");
+    defer tmp.remove();
+    // On the heap, so the stack a thread runs this on is the library's, not the mock's.
+    const mock = try gpa.create(drivers.MockDriver);
+    defer gpa.destroy(mock);
+    mock.* = .{};
+    var r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+    var running = true;
+    errdefer if (running) r.stop(gpa) catch {};
+    const history_changed: i32 = @backingInt(silo.Code.history_changed);
+    const none: silo.SiloOptI64 = .{ .present = false, .value = 0 };
+
+    var mutator: silo.SiloClient = 0;
+    var reader: silo.SiloClient = 0;
+    var follower: silo.SiloClient = 0;
+    try expectOk(silo.silo_client_open(str(tmp.path()), &mutator));
+    try expectOk(silo.silo_client_open(str(tmp.path()), &reader));
+    try expectOk(silo.silo_client_open(str(tmp.path()), &follower));
+    var acc: silo.SiloAccepted = undefined;
+    var out: silo.SiloBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(silo.silo_computers_setup(mutator, str("main"), h.SILO_NETWORK_LIMITED, &acc));
+    try testing.expectEqual(@as(u64, 1), acc.computer);
+    try support.waitIdle(tmp.path());
+    try expectOk(silo.silo_computers_list(reader, &out));
+    try expectOk(silo.silo_buf_free(&out));
+    const old_history: u128 = @backingInt(r.engine.state().history);
+    _ = try followTo(follower, old_history, r.engine.state().ring.last);
+
+    try rebuild(&r, mock, tmp.path());
+    const new_history: u128 = @backingInt(r.engine.state().history);
+    try testing.expect(new_history != old_history);
+
+    // The mutation sent on the old connection: its outcome is unknown. Then every call and read
+    // fails at once, even the second mutation, whose computer id 1 and session id 1 name rows
+    // of the new history.
+    try expectCode(@backingInt(api.ErrorCode.outcome_unknown), silo.silo_computers_setup(mutator, str("main"), h.SILO_NETWORK_OPEN, &acc));
+    try expectCode(history_changed, silo.silo_computers_start(mutator, 1, &acc));
+    try expectCode(history_changed, silo.silo_engine_status(mutator, &out));
+    // A read first: it fails, and so do the mutations after it.
+    try expectCode(history_changed, silo.silo_engine_status(reader, &out));
+    try expectCode(history_changed, silo.silo_computers_list(reader, &out));
+    try expectCode(history_changed, silo.silo_secrets_list(reader, &out));
+    try expectCode(history_changed, silo.silo_record_query(reader, 0, none, none, .{ .present = false, .value = 0 }, h.SILO_RECORD_ALL, .{ .present = false, .value = 0 }, &out));
+    try expectCode(history_changed, silo.silo_receipts_export(reader, 1, h.SILO_EXPORT_MARKDOWN, false, false, no_str, &out));
+    try expectCode(history_changed, silo.silo_computers_setup(reader, str("main"), h.SILO_NETWORK_OPEN, &acc));
+    try testing.expectEqual(@as(usize, 0), silo.liveBuffers());
+    // The follow is not pinned: it says the engine was rebuilt, with the new history.
+    try followResyncInto(follower, new_history);
+
+    // Nothing of the two pinned handles reached the new history: no session, no computer.
+    try testing.expectEqual(@as(usize, 0), r.engine.state().sessions.len);
+    try testing.expectEqual(@as(usize, 0), r.engine.state().computers.len);
+
+    // Closed and opened again, a handle works in the new history.
+    try expectOk(silo.silo_client_close(mutator));
+    try expectOk(silo.silo_client_close(reader));
+    try expectOk(silo.silo_client_open(str(tmp.path()), &mutator));
+    try expectOk(silo.silo_computers_setup(mutator, str("main"), h.SILO_NETWORK_OPEN, &acc));
+    try testing.expectEqual(@as(u64, 1), acc.computer);
+    try expectOk(silo.silo_client_close(mutator));
+    try expectOk(silo.silo_client_close(follower));
+    running = false;
+    try r.stop(gpa);
+}
+
+test "a handle is pinned to the history it opened on, and a follow resyncs into the new one" {
+    try pinnedThroughRebuild();
+}
+
+fn pinnedOnThread(failed: *?anyerror) void {
+    pinnedThroughRebuild() catch |err| {
+        failed.* = err;
+    };
+}
+
+test "a rebuild seen by a handle fits the stack an app's thread has" {
+    for ([_]usize{ app_thread_stack, app_thread_stack / 2 }) |stack_size| {
+        var failed: ?anyerror = null;
+        const thread = try std.Thread.spawn(.{ .stack_size = stack_size }, pinnedOnThread, .{&failed});
+        thread.join();
+        if (failed) |err| {
+            std.debug.print("on a stack of {d} bytes\n", .{stack_size});
+            return err;
+        }
+    }
+}
+
+const Queued = struct {
+    handle: silo.SiloClient,
+    status: silo.SiloStatus = undefined,
+    done: std.atomic.Value(bool) = .init(false),
+
+    fn setup(self: *Queued) void {
+        var acc: silo.SiloAccepted = undefined;
+        self.status = silo.silo_computers_setup(self.handle, str("main"), h.SILO_NETWORK_LIMITED, &acc);
+        self.finish();
+    }
+
+    fn start(self: *Queued) void {
+        var acc: silo.SiloAccepted = undefined;
+        self.status = silo.silo_computers_start(self.handle, 1, &acc);
+        self.finish();
+    }
+
+    fn finish(self: *Queued) void {
+        self.done.store(true, .release);
+    }
+
+    /// Whether the call returned within `ms`.
+    fn returnedWithin(self: *Queued, ms: u32) bool {
+        var waited: u32 = 0;
+        while (!self.done.load(.acquire)) : (waited += 5) {
+            if (waited >= ms) return false;
+            sys.sleepMs(5);
+        }
+        return true;
+    }
+};
+
+test "a call queued behind a close returns SILO_HANDLE_CLOSED without reaching the engine" {
+    try begin();
+    defer endChecked();
+    var tmp = try support.TmpDir.make("c-queued");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+    var a: silo.SiloClient = 0;
+    try expectOk(silo.silo_client_open(str(tmp.path()), &a));
+    // The engine is gone: the first call waits, holding the handle, for it to come back.
+    try r.stop(gpa);
+    var first: Queued = .{ .handle = a };
+    const t1 = try std.Thread.spawn(.{}, Queued.setup, .{&first});
+    sys.sleepMs(100);
+    var second: Queued = .{ .handle = a };
+    const t2 = try std.Thread.spawn(.{}, Queued.start, .{&second});
+    sys.sleepMs(100);
+    // Both are in their calls: the second waits for the first.
+    try testing.expect(!first.done.load(.acquire));
+    try testing.expect(!second.done.load(.acquire));
+    try expectOk(silo.silo_client_close(a));
+    // The first gives up at once, though its retries had seconds left.
+    const prompt = first.returnedWithin(1000);
+    t1.join();
+    t2.join();
+    if (!prompt) std.debug.print("the first call went on retrying after the close\n", .{});
+    try testing.expect(prompt);
+    try testing.expect(first.status.code != 0);
+    try expectOk(silo.silo_buf_free(&first.status.message));
+    // The second never reached the client: closed, not unreachable.
+    try expectCode(@backingInt(silo.Code.handle_closed), second.status);
 }
 
 const Pending = struct {
