@@ -11,7 +11,7 @@
 //! the runtime (`loop/runtime.zig`) opened, given a call of every kind that allocates on its way
 //! to the disk (a computer, whose record opens its scope, a secret, a labelled checkpoint, whose
 //! label the record learns from its effect, a host), driver results, a URL a secret's value is
-//! taken out of, a tick, then stopped and opened again; the client and its C interface opened
+//! taken out of, a tick, then stopped and opened again; the client, its read client and its C interface opened
 //! with no engine; a client's call, read of the whole state and read against a live engine,
 //! after which the same client must carry on as if nothing had failed. The server's answers to reads and exports are run so by a test of
 //! `loop/server.zig`, which reaches them without a socket. What the server does with a socket is
@@ -407,11 +407,20 @@ fn clientWithNoEngine(gpa: std.mem.Allocator) !void {
     var tmp_buf: sys.PathBuf = undefined;
     const data = try sys.pathZ(&tmp_buf, "/tmp/silo-oom-none-{d}", .{std.c.getpid()});
     const c = client_mod.Client.open(gpa, data, .{ .retries = 0, .io_timeout_ms = 100 }) catch |err| switch (err) {
+        error.EngineUnreachable => null,
+        error.OutOfMemory => return error.OutOfMemory,
+        error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.SocketPathTooLong, error.Unauthenticated, error.HistoryChanged => return err,
+    };
+    if (c) |found| {
+        found.close();
+        return error.TestUnexpectedResult;
+    }
+    const r = client_mod.ReadClient.open(gpa, data, .{ .retries = 0, .io_timeout_ms = 100 }) catch |err| switch (err) {
         error.EngineUnreachable => return,
         error.OutOfMemory => return error.OutOfMemory,
         error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.SocketPathTooLong, error.Unauthenticated, error.HistoryChanged => return err,
     };
-    c.close();
+    r.close();
     return error.TestUnexpectedResult;
 }
 

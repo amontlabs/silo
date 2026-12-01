@@ -176,6 +176,30 @@ pub fn writeUnionFieldsFiltered(jw: *Stringify, comptime T: type, v: *const T, f
     }
 }
 
+/// The version of the form of every JSON object the client writes, the C interface's answers
+/// and `silo --json`'s lines: the protocol's own. A record line keeps the record's version.
+pub const form_version: u16 = api.version;
+
+/// Writes `v` as one JSON object with its version first, `"v":2`: then a struct's fields, a
+/// union's `kind` and `data`, or any other value under `value`. The C interface hands out what
+/// it writes, and `silo --json` prints it, so the app and the command read the same objects.
+pub fn writeVersioned(jw: *Stringify, comptime T: type, v: *const T) Error!void {
+    try jw.beginObject();
+    try jw.objectField("v");
+    try jw.write(form_version);
+    switch (@typeInfo(T)) {
+        .@"struct" => try writeFields(jw, T, v),
+        .@"union" => try writeUnionFields(jw, T, v),
+        .void, .bool, .int, .@"enum", .optional, .array, .pointer, .float => {
+            try jw.objectField("value");
+            try write(jw, T, v);
+        },
+        .type, .noreturn, .comptime_float, .comptime_int, .undefined, .null, .error_union, .error_set => @compileError("no versioned object holds a " ++ @typeName(T)),
+        .@"fn", .@"opaque", .frame, .@"anyframe", .vector, .enum_literal, .spirv => @compileError("no versioned object holds a " ++ @typeName(T)),
+    }
+    try jw.endObject();
+}
+
 /// Encodes `v` as one JSON value into memory the caller frees.
 pub fn alloc(gpa: std.mem.Allocator, comptime T: type, v: *const T) error{OutOfMemory}![]u8 {
     var aw: std.Io.Writer.Allocating = .init(gpa);
