@@ -1441,7 +1441,7 @@ pub const Engine = struct {
             .bundle => if (dest == null) return self.refuse(.invalid_input),
             .markdown, .jsonl => {},
         }
-        if (dest) |d| if (self.unsafeDest(d, e.format)) |code| return self.refuse(code);
+        if (dest) |d| if (try self.unsafeDest(d, e.format)) |code| return self.refuse(code);
         var loaded: Loaded = .{};
         defer loaded.deinit(self.gpa);
         const found = switch (try self.resolveReceipt(arena, &loaded, e.target)) {
@@ -1480,8 +1480,11 @@ pub const Engine = struct {
 
     /// Why an export may not be written at `path`, or null when it may. The path is absolute,
     /// names no `.` or `..`, holds no zero byte, passes through no symbolic link, and is not in
-    /// the engine's data: an export never writes over the engine's own files.
-    fn unsafeDest(self: *const Engine, path: []const u8, format: api.ExportFormat) ?api.ErrorCode {
+    /// the engine's data: an export never writes over the engine's own files. A bundle takes the
+    /// place of an empty directory or of an earlier bundle, and never of a directory that holds
+    /// anything else, which the swap would hide and whose files named as a bundle's it would
+    /// remove.
+    fn unsafeDest(self: *const Engine, path: []const u8, format: api.ExportFormat) error{OutOfMemory}!?api.ErrorCode {
         if (path.len < 2 or path[0] != '/' or path[path.len - 1] == '/') return .invalid_input;
         if (std.mem.indexOfScalar(u8, path, 0) != null) return .invalid_input;
         var parts = std.mem.splitScalar(u8, path[1..], '/');
@@ -1529,6 +1532,7 @@ pub const Engine = struct {
                     for (data_ids[0..data_depth]) |d| {
                         if (info.sameFile(d)) return .not_allowed;
                     }
+                    if (try self.holdsMoreThanABundle(prefix)) return .not_allowed;
                 },
                 .file => if (at != path.len) return .invalid_input else switch (format) {
                     .bundle => return .invalid_input,
@@ -1538,7 +1542,38 @@ pub const Engine = struct {
         }
         return null;
     }
+
+    /// Whether the directory `dir` holds anything but the files of a bundle: another file, a
+    /// directory, a link. One that cannot be listed is taken to.
+    fn holdsMoreThanABundle(self: *const Engine, dir: [:0]const u8) error{OutOfMemory}!bool {
+        const names = self.ops.listDir(self.gpa, dir) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return true,
+        };
+        defer sys.freeNames(self.gpa, names);
+        for (names) |name| {
+            const known = for (bundle_files) |f| {
+                if (std.mem.eql(u8, f, name)) break true;
+            } else false;
+            if (!known) return true;
+            var buf: sys.PathBuf = undefined;
+            const p = sys.pathZ(&buf, "{s}/{s}", .{ dir, name }) catch |err| switch (err) {
+                error.NameTooLong => return true,
+            };
+            const info = self.ops.stat(p) catch |err| switch (err) {
+                error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return true,
+            };
+            switch (info.kind) {
+                .file => {},
+                .directory, .symlink, .socket, .other => return true,
+            }
+        }
+        return false;
+    }
 };
+
+/// The files a bundle may hold.
+const bundle_files = [_][]const u8{ "receipt.md", "record.jsonl", "diffs.json" };
 
 /// Writes one exported file, as the user who runs the engine; only that user may read it.
 fn writeExportFile(ops: *const sys.Sys, dir: []const u8, name: []const u8, text: []const u8) (sys.WriteError || error{NameTooLong})!void {
@@ -1579,7 +1614,7 @@ fn writeBundle(ops: *const sys.Sys, dest: []const u8, b: *const receipts.Bundle)
 
 /// Removes a directory of exported files the engine made, and the files in it.
 fn removeStaging(ops: *const sys.Sys, dir: [:0]const u8) void {
-    for ([_][]const u8{ "receipt.md", "record.jsonl", "diffs.json" }) |name| {
+    for (bundle_files) |name| {
         var buf: sys.PathBuf = undefined;
         const p = sys.pathZ(&buf, "{s}/{s}", .{ dir, name }) catch |err| switch (err) {
             error.NameTooLong => continue,
@@ -1918,6 +1953,9 @@ fn readsLife(gpa: std.mem.Allocator) !void {
         .{ .receipts = .{ .get = across } },
         .{ .receipts = .{ .@"export" = .{ .target = across, .format = .markdown, .include_record = true, .include_diffs = true, .dest_path = null } } },
         .{ .receipts = .{ .@"export" = .{ .target = across, .format = .jsonl, .include_record = true, .include_diffs = false, .dest_path = null } } },
+        // A bundle written, then written again over the earlier one, which is listed first.
+        .{ .receipts = .{ .@"export" = .{ .target = .{ .by_id = receipt }, .format = .bundle, .include_record = true, .include_diffs = true, .dest_path = try api.Path.init("/out") } } },
+        .{ .receipts = .{ .@"export" = .{ .target = across, .format = .bundle, .include_record = true, .include_diffs = false, .dest_path = try api.Path.init("/out") } } },
     };
     for (&reads) |*read_call| {
         switch (try e.answer(read_call)) {

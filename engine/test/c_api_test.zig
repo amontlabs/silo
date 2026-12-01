@@ -566,6 +566,7 @@ test "a receipt exports from the C interface as the engine renders it" {
     const main = acc.computer;
     try support.waitIdle(tmp.path());
     try expectOk(silo.silo_checkpoints_create(a, main, str("before"), &acc));
+    const first = acc.checkpoint;
     try support.waitIdle(tmp.path());
     try expectOk(silo.silo_network_allow_host(a, main, str("pypi.org"), &acc));
     try support.waitIdle(tmp.path());
@@ -643,6 +644,73 @@ test "a receipt exports from the C interface as the engine renders it" {
     for ([_][]const u8{ "record.jsonl", "diffs.json" }) |name| {
         _ = try sys.stat(try sys.pathZ(&file_buf, "{s}/{s}", .{ dest, name }));
     }
+
+    // A bundle takes the place of an empty directory or of an earlier bundle, never of a
+    // directory that holds anything else: the swap would hide it and remove its files named as a
+    // bundle's. Exported by receipt or between two checkpoints, the directory stays as it was.
+    const Kept = enum { file, directory, link };
+    const kept = [_]struct { name: []const u8, kind: Kept }{
+        .{ .name = "notes.txt", .kind = .file },
+        .{ .name = "sub", .kind = .directory },
+        .{ .name = "diffs.json", .kind = .directory },
+        .{ .name = "receipt.md", .kind = .link },
+    };
+    for (kept, 0..) |k, i| {
+        var name_buf: [32]u8 = undefined;
+        var held_buf: sys.PathBuf = undefined;
+        const held = try out_dir.sub(&held_buf, try std.fmt.bufPrint(&name_buf, "held-{d}", .{i}));
+        try sys.mkdirExclusive(held);
+        // A file of the user's beside what is kept, named as a bundle's.
+        try sys.writeFileAtomic(held, "record.jsonl", "mine\n");
+        var entry_buf: sys.PathBuf = undefined;
+        const entry = try sys.pathZ(&entry_buf, "{s}/{s}", .{ held, k.name });
+        switch (k.kind) {
+            .file => try sys.writeFileAtomic(held, k.name, "mine\n"),
+            .directory => try sys.mkdirExclusive(entry),
+            .link => try testing.expectEqual(@as(c_int, 0), std.c.symlink("record.jsonl", entry.ptr)),
+        }
+        try expectCode(@backingInt(api.ErrorCode.not_allowed), silo.silo_receipts_export(a, second, h.SILO_EXPORT_BUNDLE, true, true, str(held), &out));
+        try expectCode(@backingInt(api.ErrorCode.not_allowed), silo.silo_receipts_export_between(a, main, first, second, h.SILO_EXPORT_BUNDLE, true, true, str(held), &out));
+        const names = try sys.listDir(gpa, held);
+        defer sys.freeNames(gpa, names);
+        try testing.expectEqual(@as(usize, 2), names.len);
+        const mine = try sys.readFileAlloc(gpa, try sys.pathZ(&file_buf, "{s}/record.jsonl", .{held}), 1 << 10);
+        defer gpa.free(mine);
+        try testing.expectEqualStrings("mine\n", mine);
+        const info = try sys.stat(entry);
+        try testing.expectEqual(@as(sys.Info.Kind, switch (k.kind) {
+            .file => .file,
+            .directory => .directory,
+            .link => .symlink,
+        }), info.kind);
+    }
+    // Nothing staged beside them is left behind.
+    {
+        const names = try sys.listDir(gpa, out_dir.path());
+        defer sys.freeNames(gpa, names);
+        for (names) |n| try testing.expect(!std.mem.startsWith(u8, n, ".silo-export-"));
+    }
+    // An empty directory takes a bundle, by receipt and between two checkpoints.
+    for (0..2) |i| {
+        var name_buf: [32]u8 = undefined;
+        var empty_buf: sys.PathBuf = undefined;
+        const empty = try out_dir.sub(&empty_buf, try std.fmt.bufPrint(&name_buf, "empty-{d}", .{i}));
+        try sys.mkdirExclusive(empty);
+        if (i == 0) {
+            try expectOk(silo.silo_receipts_export(a, second, h.SILO_EXPORT_BUNDLE, false, false, str(empty), &out));
+        } else {
+            try expectOk(silo.silo_receipts_export_between(a, main, first, second, h.SILO_EXPORT_BUNDLE, false, false, str(empty), &out));
+        }
+        try expectOk(silo.silo_buf_free(&out));
+        _ = try sys.stat(try sys.pathZ(&file_buf, "{s}/receipt.md", .{empty}));
+    }
+    // A file or a link at the path is never written over by a bundle.
+    try sys.writeFileAtomic(out_dir.path(), "plain", "mine\n");
+    try expectCode(@backingInt(api.ErrorCode.invalid_input), silo.silo_receipts_export(a, second, h.SILO_EXPORT_BUNDLE, false, false, str(try out_dir.sub(&file_buf, "plain")), &out));
+    var link_buf: sys.PathBuf = undefined;
+    const link = try out_dir.sub(&link_buf, "link");
+    try testing.expectEqual(@as(c_int, 0), std.c.symlink(dest.ptr, link.ptr));
+    try expectCode(@backingInt(api.ErrorCode.not_allowed), silo.silo_receipts_export(a, second, h.SILO_EXPORT_BUNDLE, false, false, str(link), &out));
     try expectCode(@backingInt(api.ErrorCode.unknown_receipt), silo.silo_receipts_export(a, 99, h.SILO_EXPORT_MARKDOWN, false, false, no_str, &out));
     stopped = true;
     try r.stop(gpa);
