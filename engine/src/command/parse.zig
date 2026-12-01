@@ -514,6 +514,18 @@ pub fn parse(args: []const []const u8) Request {
                 problem = .{ .too_many = p };
                 continue;
             }
+            const distinct = switch (p.rule) {
+                .host => p.most > 1,
+                .any, .computer_name, .secret_name, .env_var, .label => false,
+            };
+            if (distinct) {
+                for (slot.values[0..slot.len]) |earlier| {
+                    if (std.mem.eql(u8, earlier.text, value.text)) {
+                        refusal = refusal orelse .{ .invalid = .invalid_input };
+                        break;
+                    }
+                }
+            }
             slot.values[slot.len] = value;
             slot.len += 1;
             continue;
@@ -787,6 +799,7 @@ test "a text the engine refuses carries the engine's name: invalid_host for a ho
     for ([_][]const []const u8{
         &.{ "computers", "setup", "Main", "open" },
         &.{ "secrets", "add", "bad name", "--host", "a.com", "--value-stdin" },
+        &.{ "secrets", "add", "gh", "--host", "a.com", "--host", "a.com", "--value-stdin" },
         &.{ "secrets", "attach", "1", "1", "lower" },
         &.{ "checkpoints", "create", "1", "--label", "tab\there" },
     }) |args| try testing.expectEqual(@as(?api.ErrorCode, .invalid_input), parse(args).what.usage.refusal());

@@ -39,8 +39,10 @@ pub const World = calls.World;
 /// `--json`.
 pub fn run(world: *const World, args: []const []const u8) u8 {
     const req = parse.parse(args);
-    var failed = execute(world, &req) catch |err| switch (err) {
+    var failed = executeRaw(world, &req) catch |err| switch (err) {
         error.OutOfMemory => @as(?Failure, .out_of_memory),
+        error.Interrupted => return 128 + @as(u8, @intCast(@backingInt(std.posix.SIG.INT))),
+        error.Quit => return 128 + @as(u8, @intCast(@backingInt(std.posix.SIG.QUIT))),
     };
     // What was printed goes out, every byte of it, before what went wrong is said.
     world.out.flush() catch |err| switch (err) {
@@ -54,6 +56,13 @@ pub fn run(world: *const World, args: []const []const u8) u8 {
 /// Carries out a command line read: null when it was done, else its failure. Running out of
 /// memory is the only error, so that a test can fail every allocation it makes.
 pub fn execute(world: *const World, req: *const parse.Request) error{OutOfMemory}!?Failure {
+    return executeRaw(world, req) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Interrupted, error.Quit => return .read_failed,
+    };
+}
+
+fn executeRaw(world: *const World, req: *const parse.Request) error{ OutOfMemory, Interrupted, Quit }!?Failure {
     const out = world.out;
     switch (req.what) {
         .help => |scope| help.writeHelp(out, scope) catch |err| switch (err) {
@@ -206,6 +215,13 @@ fn onSignal(sig: std.posix.SIG) callconv(.c) void {
     std.c._exit(128 + @as(c_int, @intCast(@backingInt(sig))));
 }
 
+/// SIGPIPE: restores a prompt's terminal and ends the command silently (141), even while
+/// `engine follow` runs.
+fn onPipe(_: std.posix.SIG) callconv(.c) void {
+    secret_input.restoreEcho();
+    std.c._exit(128 + @as(c_int, @intCast(@backingInt(std.posix.SIG.PIPE))));
+}
+
 /// Whether `--json` is among the process's arguments, read without allocating: for a failure
 /// said before the command line is read.
 fn jsonAsked(args: std.process.Args) bool {
@@ -217,11 +233,11 @@ fn jsonAsked(args: std.process.Args) bool {
     return false;
 }
 
-/// Says `f` on standard error before the command line is read, as one JSON line when `--json`
-/// is among the arguments, and gives its exit code.
-fn failEarly(err_w: *Writer, args: std.process.Args, f: Failure) u8 {
+/// Says `f` on standard error before the command line is read, as one JSON line when `json` is
+/// set, and gives its exit code.
+fn failEarlyLine(err_w: *Writer, json: bool, f: Failure) u8 {
     say: {
-        if (jsonAsked(args)) {
+        if (json) {
             jsonl.errorLine(err_w, failure.nameOf(f), failure.exitOf(f), failure.about(f)) catch break :say;
         } else {
             err_w.print("silo: {s}\n", .{failure.about(f)}) catch break :say;
@@ -231,20 +247,35 @@ fn failEarly(err_w: *Writer, args: std.process.Args, f: Failure) u8 {
     return @backingInt(failure.exitOf(f));
 }
 
+fn failEarly(err_w: *Writer, args: std.process.Args, f: Failure) u8 {
+    return failEarlyLine(err_w, jsonAsked(args), f);
+}
+
 pub fn main(init: std.process.Init.Minimal) u8 {
     // No core file, before anything is read: a secret's value is read into this process.
     const hardened = if (sys.disableCoreDumps()) |_| true else |err| switch (err) {
         error.LimitFailed => false,
     };
-    // A write to an output whose reader went away fails rather than raising SIGPIPE, which would
-    // end the process with the terminal's echo still off: the command puts the terminal back and
-    // says the write failed.
-    var ignore: std.posix.Sigaction = .{
-        .handler = .{ .handler = std.posix.SIG.IGN },
-        .mask = std.posix.sigemptyset(),
+    // Each of the five signals is held off while the handler of another runs: a second signal
+    // never cuts into the first one's putting the terminal back. SIGPIPE is among them so a
+    // closed pipe ends the command silently (141) after restoring a prompt's terminal; the
+    // engine's own socket uses SO_NOSIGPIPE / MSG_NOSIGNAL and never raises SIGPIPE.
+    const signals = [_]std.posix.SIG{ .INT, .TERM, .HUP, .QUIT };
+    var mask = std.posix.sigemptyset();
+    for (signals) |sig| std.posix.sigaddset(&mask, sig);
+    std.posix.sigaddset(&mask, .PIPE);
+    var act: std.posix.Sigaction = .{
+        .handler = .{ .handler = onSignal },
+        .mask = mask,
         .flags = 0,
     };
-    std.posix.sigaction(.PIPE, &ignore, null);
+    for (signals) |sig| std.posix.sigaction(sig, &act, null);
+    var pipe_act: std.posix.Sigaction = .{
+        .handler = .{ .handler = onPipe },
+        .mask = mask,
+        .flags = 0,
+    };
+    std.posix.sigaction(.PIPE, &pipe_act, null);
     // A standard descriptor left closed is opened on /dev/null, before anything else opens one:
     // else the engine's socket could take its number, and be read as standard input.
     for ([_]sys.Fd{ std.c.STDIN_FILENO, std.c.STDOUT_FILENO, std.c.STDERR_FILENO }) |fd| {
@@ -269,18 +300,6 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     var cwd_buf: [sys.path_max]u8 = undefined;
     const cwd: ?[]const u8 = if (std.c.getcwd(&cwd_buf, cwd_buf.len)) |p| std.mem.sliceTo(p, 0) else null;
 
-    // Each of the four signals is held off while the handler of another runs: a second signal
-    // never cuts into the first one's putting the terminal back.
-    const signals = [_]std.posix.SIG{ .INT, .TERM, .HUP, .QUIT };
-    var mask = std.posix.sigemptyset();
-    for (signals) |sig| std.posix.sigaddset(&mask, sig);
-    var act: std.posix.Sigaction = .{
-        .handler = .{ .handler = onSignal },
-        .mask = mask,
-        .flags = 0,
-    };
-    for (signals) |sig| std.posix.sigaction(sig, &act, null);
-
     const world: World = .{
         .gpa = gpa,
         .out = &out_w.interface,
@@ -294,6 +313,24 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         .width = if (sys.terminalColumns(std.c.STDOUT_FILENO)) |cols| @max(cols, text.width_min) else 100,
     };
     return run(&world, args.items);
+}
+
+test "early failures before argument parsing exit 2 in text and JSON" {
+    const testing = std.testing;
+    for ([_]Failure{ .core_dumps_on, .out_of_memory }) |f| {
+        var text_buf: [512]u8 = undefined;
+        var text_w: Writer = .fixed(&text_buf);
+        try testing.expectEqual(@as(u8, 2), failEarlyLine(&text_w, false, f));
+        try testing.expect(std.mem.startsWith(u8, text_w.buffered(), "silo: "));
+        try testing.expect(std.mem.indexOf(u8, text_w.buffered(), failure.about(f)) != null);
+
+        var json_buf: [512]u8 = undefined;
+        var json_w: Writer = .fixed(&json_buf);
+        try testing.expectEqual(@as(u8, 2), failEarlyLine(&json_w, true, f));
+        var want_buf: [128]u8 = undefined;
+        const want = try std.fmt.bufPrint(&want_buf, "\"error\":\"{s}\",\"exit\":2", .{failure.nameOf(f)});
+        try testing.expect(std.mem.indexOf(u8, json_w.buffered(), want) != null);
+    }
 }
 
 test {

@@ -940,6 +940,7 @@ test "secrets add reads the value from standard input, prints it nowhere and lea
         .{ .args = &.{ "secrets", "add", "bad name", "--host", "api.github.com", "--value-stdin", "--json" }, .code = .invalid_input },
         .{ .args = &.{ "secrets", "add", "github", "--host", "localhost", "--value-stdin", "--json" }, .code = .invalid_host },
         .{ .args = &.{ "secrets", "add", "github", "--host", "api.github.com", "--host", "10.0.0.1", "--value-stdin", "--json" }, .code = .invalid_host },
+        .{ .args = &.{ "secrets", "add", "github", "--host", "api.github.com", "--host", "api.github.com", "--value-stdin", "--json" }, .code = .invalid_input },
     }) |case| {
         var full: std.ArrayList([]const u8) = .empty;
         defer full.deinit(gpa);
@@ -1992,9 +1993,130 @@ test "a closed standard input is never the engine's socket, and --value-fd is ch
 // The secret's prompt on a terminal.
 
 extern "c" fn ioctl(fd: c_int, request: c_ulong, ...) c_int;
+extern "c" fn setsid() std.c.pid_t;
+extern "c" fn execv(path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) c_int;
 
 /// The request that asks how many bytes a terminal holds for its reader.
 const fionread: c_ulong = if (@import("builtin").os.tag == .linux) 0x541b else 0x4004667f;
+/// Makes a terminal the calling session's controlling terminal, so Ctrl-C and Ctrl-Z reach it as
+/// in a shell.
+const tiocsctty: c_ulong = if (@import("builtin").os.tag == .linux) 0x540e else 0x20007461;
+
+fn isigIsOff(fd: sys.Fd) bool {
+    var t: std.c.termios = undefined;
+    if (std.c.tcgetattr(fd, &t) != 0) return false;
+    return !t.lflag.ISIG;
+}
+
+/// A `silo` process run with a pty as its controlling terminal, as an interactive shell runs it:
+/// a session-leader holder owns the terminal and stays alive until `kill()` so macOS does not
+/// revoke the pty when `silo` exits before the test checks what was left on it.
+const CttyChild = struct {
+    leader: std.c.pid_t,
+    status_fd: sys.Fd,
+    hold_fd: sys.Fd,
+    reaped: bool = false,
+
+    fn spawn(pty: *const Pty, args: []const []const u8, out_fd: ?sys.Fd, err_fd: ?sys.Fd) !CttyChild {
+        const z_args = try gpa.alloc([:0]u8, args.len);
+        defer {
+            for (z_args) |z| gpa.free(z);
+            gpa.free(z_args);
+        }
+        const ptrs = try gpa.alloc(?[*:0]const u8, args.len + 1);
+        defer gpa.free(ptrs);
+        for (args, 0..) |a, i| {
+            const z = try gpa.allocSentinel(u8, a.len, 0);
+            @memcpy(z, a);
+            z_args[i] = z;
+            ptrs[i] = z_args[i].ptr;
+        }
+        ptrs[args.len] = null;
+        const devnull = std.c.open("/dev/null", .{ .ACCMODE = .RDWR });
+        if (devnull < 0) return error.OpenFailed;
+        defer sys.close(devnull);
+        var status_pipe: [2]sys.Fd = undefined;
+        if (std.c.pipe(&status_pipe) != 0) return error.PipeFailed;
+        var hold_pipe: [2]sys.Fd = undefined;
+        if (std.c.pipe(&hold_pipe) != 0) {
+            sys.close(status_pipe[0]);
+            sys.close(status_pipe[1]);
+            return error.PipeFailed;
+        }
+        const leader = std.c.fork();
+        if (leader < 0) {
+            sys.close(status_pipe[0]);
+            sys.close(status_pipe[1]);
+            sys.close(hold_pipe[0]);
+            sys.close(hold_pipe[1]);
+            return error.ForkFailed;
+        }
+        if (leader == 0) {
+            _ = std.c.close(status_pipe[0]);
+            _ = std.c.close(hold_pipe[1]);
+            _ = std.c.close(pty.master);
+            _ = setsid();
+            _ = ioctl(pty.terminal, tiocsctty, @as(c_int, 0));
+            const child = std.c.fork();
+            if (child < 0) std.c._exit(127);
+            if (child == 0) {
+                _ = std.c.close(status_pipe[1]);
+                _ = std.c.close(hold_pipe[0]);
+                _ = std.c.dup2(pty.terminal, std.c.STDIN_FILENO);
+                _ = std.c.dup2(out_fd orelse devnull, std.c.STDOUT_FILENO);
+                _ = std.c.dup2(err_fd orelse devnull, std.c.STDERR_FILENO);
+                _ = std.c.close(pty.terminal);
+                _ = std.c.close(devnull);
+                if (out_fd) |fd| _ = std.c.close(fd);
+                if (err_fd) |fd| _ = std.c.close(fd);
+                _ = execv(ptrs[0].?, @ptrCast(ptrs.ptr));
+                std.c._exit(127);
+            }
+            var st: c_int = 0;
+            _ = std.c.waitpid(child, &st, std.c.W.UNTRACED);
+            const raw: u32 = @bitCast(st);
+            const bytes: [4]u8 = @bitCast(raw);
+            _ = std.c.write(status_pipe[1], &bytes, bytes.len);
+            _ = std.c.close(status_pipe[1]);
+            // Keep the session alive until the parent closes `hold_fd` after inspecting the pty.
+            var one: [1]u8 = undefined;
+            _ = std.c.read(hold_pipe[0], &one, 1);
+            if (std.c.W.IFSTOPPED(raw)) {
+                _ = std.c.kill(child, .KILL);
+                _ = std.c.waitpid(child, &st, 0);
+            }
+            std.c._exit(0);
+        }
+        sys.close(status_pipe[1]);
+        sys.close(hold_pipe[0]);
+        return .{ .leader = leader, .status_fd = status_pipe[0], .hold_fd = hold_pipe[1] };
+    }
+
+    const Ended = union(enum) { exited: u8, signaled: std.c.SIG, stopped: std.c.SIG, timeout };
+
+    fn wait(self: *CttyChild, timeout_ms: u32) Ended {
+        const readable = io.socket.pollReadable(self.status_fd, @intCast(timeout_ms)) catch return .timeout;
+        if (!readable) return .timeout;
+        var bytes: [4]u8 = undefined;
+        const n = sys.readFull(self.status_fd, &bytes) catch return .timeout;
+        if (n != 4) return .timeout;
+        const st: u32 = @bitCast(bytes);
+        if (std.c.W.IFSTOPPED(st)) return .{ .stopped = std.c.W.STOPSIG(st) };
+        if (std.c.W.IFEXITED(st)) return .{ .exited = std.c.W.EXITSTATUS(st) };
+        return .{ .signaled = std.c.W.TERMSIG(st) };
+    }
+
+    fn kill(self: *CttyChild) void {
+        if (self.reaped) return;
+        sys.close(self.status_fd);
+        sys.close(self.hold_fd);
+        _ = std.c.kill(-self.leader, .KILL);
+        _ = std.c.kill(self.leader, .KILL);
+        var status: c_int = 0;
+        _ = std.c.waitpid(self.leader, &status, 0);
+        self.reaped = true;
+    }
+};
 
 const Pty = struct {
     master: sys.Fd,
@@ -2341,6 +2463,117 @@ test "a signal at the prompt puts the echo back and leaves nothing typed for the
         try testing.expectEqual(std.process.Child.Term{ .exited = 128 + @as(u8, @intCast(@backingInt(sig))) }, term);
         try testing.expect(!echoIsOff(pty.terminal));
         try testing.expectEqual(@as(usize, 0), try pty.leftForNextReader());
+        try testing.expectEqualStrings("\x1b[?2004h\x1b[?2004l", pty.shown());
+    }
+}
+
+test "a control byte pasted at the prompt does not end or stop silo, and leaves nothing for the shell" {
+    var e: WithReceipts = .{ .tmp = undefined };
+    try e.start("cmd-prompt-ctrl");
+    defer e.stop();
+    // Pasting Ctrl-C (0x03) or Ctrl-Z (0x1a) followed later by shell commands inside a bracketed
+    // paste must be refused as more than one line, with every byte drained unseen and none left
+    // for the shell.
+    for ([_]struct { first: []const u8, gap_ms: u32, second: []const u8 }{
+        .{ .first = "\x1b[200~tok\r\x03", .gap_ms = 80, .second = "echo PWNED\r\x1b[201~" },
+        .{ .first = "\x1b[200~tok\r\x1a", .gap_ms = 300, .second = "echo PWNED\r\x1b[201~" },
+        .{ .first = "\x1b[200~tok\x1c", .gap_ms = 80, .second = "echo PWNED\r\x1b[201~" },
+    }) |case| {
+        const pty = try Pty.open();
+        defer pty.close();
+        var child = try CttyChild.spawn(&pty, &.{ silo_bin.path, "--data", e.tmp.path(), "secrets", "add", "pasted", "--host", "api.github.com" }, null, null);
+        defer child.kill();
+        try pty.waitEchoOff();
+        try testing.expect(isigIsOff(pty.terminal));
+        try sys.writeAll(pty.master, case.first);
+        sys.sleepMs(case.gap_ms);
+        try sys.writeAll(pty.master, case.second);
+        const ended = child.wait(10_000);
+        try testing.expectEqual(CttyChild.Ended{ .exited = 2 }, ended);
+        try testing.expect(!echoIsOff(pty.terminal));
+        try testing.expect(!isigIsOff(pty.terminal));
+        try testing.expectEqual(@as(usize, 0), try pty.leftForNextReader());
+        try testing.expectEqualStrings("\x1b[?2004h\x1b[?2004l", pty.shown());
+    }
+    // Outside a paste, Ctrl-Z does not stop the prompt, so the echo never comes back early.
+    {
+        const pty = try Pty.open();
+        defer pty.close();
+        var child = try CttyChild.spawn(&pty, &.{ silo_bin.path, "--data", e.tmp.path(), "secrets", "add", "ctrlz", "--host", "api.github.com" }, null, null);
+        defer child.kill();
+        try pty.waitEchoOff();
+        try sys.writeAll(pty.master, "\x1a");
+        sys.sleepMs(100);
+        try testing.expect(echoIsOff(pty.terminal));
+        try sys.writeAll(pty.master, "ghp_AFTER_CTRLZ\r");
+        try testing.expectEqual(CttyChild.Ended{ .exited = 0 }, child.wait(10_000));
+        try testing.expect(!echoIsOff(pty.terminal));
+        try testing.expect(!isigIsOff(pty.terminal));
+        try testing.expectEqualStrings("\x1b[?2004h\x1b[?2004l", pty.shown());
+    }
+    // Outside a paste, Ctrl-C still cancels the prompt cleanly with 130, restoring the terminal.
+    {
+        const pty = try Pty.open();
+        defer pty.close();
+        var child = try CttyChild.spawn(&pty, &.{ silo_bin.path, "--data", e.tmp.path(), "secrets", "add", "ctrlc", "--host", "api.github.com" }, null, null);
+        defer child.kill();
+        try pty.waitEchoOff();
+        try sys.writeAll(pty.master, "ghp_PARTIAL\x03");
+        try testing.expectEqual(CttyChild.Ended{ .exited = 128 + @as(u8, @intCast(@backingInt(std.posix.SIG.INT))) }, child.wait(10_000));
+        try testing.expect(!echoIsOff(pty.terminal));
+        try testing.expect(!isigIsOff(pty.terminal));
+        try testing.expectEqual(@as(usize, 0), try pty.leftForNextReader());
+        try testing.expectEqualStrings("\x1b[?2004h\x1b[?2004l", pty.shown());
+    }
+}
+
+test "a closed output pipe ends silo with 141 and restores a prompt's terminal" {
+    // Piping long output into a reader that closes early ends silently with 141, nothing on stderr.
+    {
+        var out_pipe: [2]sys.Fd = undefined;
+        try testing.expectEqual(@as(c_int, 0), std.c.pipe(&out_pipe));
+        sys.close(out_pipe[0]);
+        defer sys.close(out_pipe[1]);
+        var err_pipe: [2]sys.Fd = undefined;
+        try testing.expectEqual(@as(c_int, 0), std.c.pipe(&err_pipe));
+        defer sys.close(err_pipe[0]);
+        var child = try std.process.spawn(testing.io, .{
+            .argv = &.{ silo_bin.path, "--schema" },
+            .stdin = .ignore,
+            .stdout = .{ .file = .{ .handle = out_pipe[1], .flags = .{ .nonblocking = false } } },
+            .stderr = .{ .file = .{ .handle = err_pipe[1], .flags = .{ .nonblocking = false } } },
+        });
+        defer child.kill(testing.io);
+        sys.close(err_pipe[1]);
+        const term = try child.wait(testing.io);
+        try testing.expectEqual(std.process.Child.Term{ .exited = 128 + @as(u8, @intCast(@backingInt(std.posix.SIG.PIPE))) }, term);
+        var err_buf: [256]u8 = undefined;
+        const n = try sys.readFull(err_pipe[0], &err_buf);
+        try testing.expectEqual(@as(usize, 0), n);
+    }
+    // A prompt written to a closed stderr pipe puts the echo and paste mode back before exiting 141.
+    {
+        var e: WithReceipts = .{ .tmp = undefined };
+        try e.start("cmd-prompt-pipe");
+        defer e.stop();
+        const pty = try Pty.open();
+        defer pty.close();
+        var err_pipe: [2]sys.Fd = undefined;
+        try testing.expectEqual(@as(c_int, 0), std.c.pipe(&err_pipe));
+        sys.close(err_pipe[0]);
+        defer sys.close(err_pipe[1]);
+        var child = try std.process.spawn(testing.io, .{
+            .argv = &.{ silo_bin.path, "--data", e.tmp.path(), "secrets", "add", "broken", "--host", "api.github.com" },
+            .stdin = .{ .file = .{ .handle = pty.terminal, .flags = .{ .nonblocking = false } } },
+            .stdout = .ignore,
+            .stderr = .{ .file = .{ .handle = err_pipe[1], .flags = .{ .nonblocking = false } } },
+        });
+        defer child.kill(testing.io);
+        const term = try child.wait(testing.io);
+        try testing.expectEqual(std.process.Child.Term{ .exited = 128 + @as(u8, @intCast(@backingInt(std.posix.SIG.PIPE))) }, term);
+        try testing.expect(!echoIsOff(pty.terminal));
+        try testing.expect(!isigIsOff(pty.terminal));
+        try testing.expectEqualStrings("\x1b[?2004h\x1b[?2004l", pty.shown());
     }
 }
 

@@ -26,6 +26,10 @@ pub const Error = error{
     TooLong,
     /// More than one line was typed or pasted at the prompt, where a value is one line.
     MoreThanOneLine,
+    /// The prompt was cancelled with Ctrl-C outside a paste.
+    Interrupted,
+    /// The prompt was cancelled with Ctrl-\ outside a paste.
+    Quit,
     /// The prompt needs a terminal, and standard input is none.
     NotATerminal,
     /// The descriptor could not be read, or its terminal could not be set.
@@ -143,7 +147,11 @@ const Line = struct {
         newline_in_paste,
         /// The line ended, and nothing came after it.
         ended,
-        /// Something came after the line ended: more than one line.
+        /// Ctrl-C came outside a paste, and nothing came after it.
+        interrupted,
+        /// Ctrl-\ came outside a paste, and nothing came after it.
+        quit,
+        /// Something came after the line ended, or a control byte came inside a paste.
         more,
     } = .typing,
     /// The newline in a paste was `\r`, which a `\n` may follow.
@@ -160,7 +168,7 @@ const Line = struct {
     fn open(self: *const Line) bool {
         return switch (self.phase) {
             .typing, .newline_in_paste => true,
-            .ended, .more => false,
+            .ended, .interrupted, .quit, .more => false,
         };
     }
 
@@ -179,7 +187,7 @@ const Line = struct {
             self.in_paste = false;
             switch (self.phase) {
                 .newline_in_paste => self.phase = .ended,
-                .typing, .ended, .more => {},
+                .typing, .ended, .interrupted, .quit, .more => {},
             }
             return;
         }
@@ -198,29 +206,48 @@ const Line = struct {
     fn typed(self: *Line, b: u8) void {
         switch (self.phase) {
             .more => {},
-            .ended => self.phase = .more,
+            .ended, .interrupted, .quit => self.phase = .more,
             .newline_in_paste => if (b == '\n' and self.after_cr) {
                 self.after_cr = false;
             } else {
                 self.phase = .more;
             },
             .typing => switch (b) {
-                // Enter, as the terminal sends it, and Ctrl-D: the line ends. Inside a paste it
-                // ends only if the paste ends next.
-                '\r', '\n', 0x04 => if (self.in_paste) {
+                // Enter, as the terminal sends it: the line ends. Inside a paste it ends only if
+                // the paste ends next.
+                '\r', '\n' => if (self.in_paste) {
                     self.phase = .newline_in_paste;
                     self.after_cr = b == '\r';
                 } else {
                     self.phase = .ended;
                 },
-                // Backspace takes back the last character, every byte of it.
-                0x7f, 0x08 => while (self.got > 0) {
+                // Ctrl-D ends a typed line; inside a paste it is refused.
+                0x04 => self.phase = if (self.in_paste) .more else .ended,
+                // With ISIG off, Ctrl-C and Ctrl-\ arrive as bytes: outside a paste they cancel
+                // once the terminal is quiet; inside a paste they keep draining so nothing after
+                // them reaches the shell.
+                0x03 => self.phase = if (self.in_paste) .more else .interrupted,
+                0x1c => self.phase = if (self.in_paste) .more else .quit,
+                // Ctrl-Z never stops the prompt (a resumed shell would turn echo back on); inside
+                // a paste it refuses and drains.
+                0x1a => if (self.in_paste) {
+                    self.phase = .more;
+                },
+                // Backspace takes back the last character when typed; inside a paste it refuses
+                // rather than silently editing what was pasted.
+                0x7f, 0x08 => if (self.in_paste) {
+                    self.phase = .more;
+                } else while (self.got > 0) {
                     self.got -= 1;
                     if (self.buf[self.got] & 0xc0 != 0x80) break;
                 },
-                // Ctrl-U takes back the whole line.
-                0x15 => self.got = 0,
-                0...0x03, 0x05...0x07, 0x09, 0x0b, 0x0c, 0x0e...0x14, 0x16...0x7e, 0x80...0xff => {
+                // Ctrl-U takes back the whole line when typed; inside a paste it refuses.
+                0x15 => if (self.in_paste) {
+                    self.phase = .more;
+                } else {
+                    self.got = 0;
+                },
+                0...0x02, 0x05...0x07, 0x09, 0x0b, 0x0c, 0x0e...0x14, 0x16...0x19, 0x1b, 0x1d...0x7e, 0x80...0xff => {
                     if (self.got == self.buf.len) {
                         self.too_long = true;
                         return;
@@ -239,19 +266,26 @@ const Line = struct {
 /// Ctrl-D ends it. The echo is off before the question is asked, and the terminal is put back,
 /// with what was typed and not read thrown away, however the read ends.
 ///
-/// A value is one line. The terminal is asked to mark a paste, so a paste of several lines is
-/// told from one line however it arrives; and after the line ends, what still comes is read with
-/// the echo off and thrown away, until the terminal is quiet, so no line of a paste is shown or
-/// left for the shell. Anything that came after the line refuses it.
+/// A value is one line. Terminal signals (`ISIG`, `IEXTEN`) and flow control (`IXON`) are off
+/// while the prompt reads, so a control byte in a paste cannot end or stop the process and leave
+/// the rest for the shell; Ctrl-C and Ctrl-\ outside a paste still cancel once the terminal is
+/// quiet. The terminal is asked to mark a paste, so a paste of several lines is told from one
+/// line however it arrives; and after the line ends, what still comes is read with the echo off
+/// and thrown away, until the terminal is quiet, so no line of a paste is shown or left for the
+/// shell. Anything that came after the line refuses it.
 fn readTyped(buf: *Buffer, fd: sys.Fd, prompt: *std.Io.Writer, name: []const u8) (Error || error{WriteFailed})!usize {
+    errdefer std.crypto.secureZero(u8, buf);
     var settings: c.termios = undefined;
     if (c.tcgetattr(fd, &settings) != 0) return error.ReadFailed;
     var quiet = settings;
     quiet.lflag.ECHO = false;
     quiet.lflag.ECHONL = false;
     quiet.lflag.ICANON = false;
-    // Enter arrives as `\r`, so a pasted `\r\n` stays one newline.
+    quiet.lflag.ISIG = false;
+    quiet.lflag.IEXTEN = false;
+    // Enter arrives as `\r`, so a pasted `\r\n` stays one newline; IXON off stops Ctrl-S wedging output.
     quiet.iflag.ICRNL = false;
+    quiet.iflag.IXON = false;
     quiet.cc[@backingInt(c.V.MIN)] = 1;
     quiet.cc[@backingInt(c.V.TIME)] = 0;
     // A signal from here on puts the terminal back: armed before the echo goes off, and disarmed
@@ -261,21 +295,25 @@ fn readTyped(buf: *Buffer, fd: sys.Fd, prompt: *std.Io.Writer, name: []const u8)
     var bracketed = false;
     defer {
         if (bracketed) {
-            restore_bracketed.store(false, .release);
             sys.writeAll(fd, bracketed_off) catch |err| switch (err) {
                 // It was written once, to turn the marks on: the terminal is put back anyway.
                 error.WriteFailed => {},
             };
+            restore_bracketed.store(false, .release);
         }
         _ = c.tcsetattr(fd, .FLUSH, &settings);
         restore_fd.store(-1, .release);
     }
     if (c.tcsetattr(fd, .FLUSH, &quiet) != 0) return error.ReadFailed;
-    // A terminal that cannot be written to is read without paste marks.
+    // Armed before the first write and cleared after the last, so a signal in either window still
+    // turns paste marking off (a second off sequence is harmless). A terminal that cannot be
+    // written to is read without paste marks.
+    restore_bracketed.store(true, .release);
     if (sys.writeAll(fd, bracketed_on)) |_| {
         bracketed = true;
-        restore_bracketed.store(true, .release);
-    } else |_| {}
+    } else |_| {
+        restore_bracketed.store(false, .release);
+    }
     // The name is escaped, as any text the command prints: the terminal is never sent a command.
     try prompt.writeAll("Value of the secret ");
     try io.printable.writeEscaped(prompt, name);
@@ -303,6 +341,8 @@ fn readTyped(buf: *Buffer, fd: sys.Fd, prompt: *std.Io.Writer, name: []const u8)
         .more => return error.MoreThanOneLine,
         // A paste whose end never came holds a newline and more.
         .newline_in_paste => return error.MoreThanOneLine,
+        .interrupted => return error.Interrupted,
+        .quit => return error.Quit,
         .typing, .ended => {},
     }
     if (line.too_long) return error.TooLong;
@@ -321,7 +361,7 @@ fn drain(fd: sys.Fd, line: *Line, chunk: []u8) void {
         const left_ms: u64 = drain_ms_max - spent_ms;
         const in_paste = line.in_paste or switch (line.phase) {
             .newline_in_paste => true,
-            .typing, .ended, .more => false,
+            .typing, .ended, .interrupted, .quit, .more => false,
         };
         const wait_ms: u64 = if (in_paste) left_ms else @min(quiet_ms, left_ms);
         const readable = io.socket.pollReadable(fd, @intCast(wait_ms)) catch return;
@@ -365,11 +405,23 @@ test "a line typed or pasted: paste marks are taken out, and one line only is a 
         .{ .bytes = "a\x1bb\r", .value = "a\x1bb" },
         .{ .bytes = "\x1b[20x\r", .value = "\x1b[20x" },
         .{ .bytes = "\x1b\x1b[200~k\x1b[201~\r", .value = "\x1bk" },
-        // More than one line, however it comes.
+        // More than one line, or control/edit bytes inside a paste.
         .{ .bytes = "one\rtwo", .value = null },
         .{ .bytes = "\x1b[200~one\ntwo\x1b[201~", .value = null },
         .{ .bytes = "\x1b[200~one\n\ntwo\x1b[201~", .value = null },
         .{ .bytes = "\x1b[200~key\x1b[201~\r\x1b[200~x\x1b[201~", .value = null },
+        .{ .bytes = "\x1b[200~tok\r\x03echo x\r\x1b[201~", .value = null },
+        .{ .bytes = "\x1b[200~tok\x03x\x1b[201~", .value = null },
+        .{ .bytes = "\x1b[200~tok\x1ax\x1b[201~", .value = null },
+        .{ .bytes = "\x1b[200~tok\x1cx\x1b[201~", .value = null },
+        .{ .bytes = "\x1b[200~tok\x04\x1b[201~", .value = null },
+        .{ .bytes = "\x1b[200~long\x15x\x1b[201~\r", .value = null },
+        .{ .bytes = "\x1b[200~ab\x7fc\x1b[201~\r", .value = null },
+        .{ .bytes = "\x1b[200~ab\x08c\x1b[201~\r", .value = null },
+        // Ctrl-C followed by more bytes (an unbracketed paste) keeps draining and refuses.
+        .{ .bytes = "tok\x03echo x\r", .value = null },
+        // Ctrl-Z outside a paste is ignored rather than stored or stopping the prompt.
+        .{ .bytes = "ab\x1acd\r", .value = "abcd" },
     }) |case| {
         const line = lineOf(&buf, case.bytes);
         if (case.value) |v| {
@@ -379,6 +431,12 @@ test "a line typed or pasted: paste marks are taken out, and one line only is a 
     }
     // A newline in a paste whose end has not come yet keeps the line open.
     try testing.expect(lineOf(&buf, "\x1b[200~one\n").open());
+    // Ctrl-C and Ctrl-\ outside a paste cancel the line cleanly when nothing follows.
+    try testing.expect(lineOf(&buf, "tok\x03").phase == .interrupted);
+    try testing.expect(lineOf(&buf, "tok\x1c").phase == .quit);
+    // A control byte inside a paste keeps `in_paste` set so drain waits for the paste end mark.
+    const mid = lineOf(&buf, "\x1b[200~tok\r\x03");
+    try testing.expect(mid.phase == .more and mid.in_paste);
 }
 
 test "a value read to its end, without the one newline that ends it" {

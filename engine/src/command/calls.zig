@@ -60,7 +60,7 @@ pub const World = struct {
 };
 
 /// Every way carrying out an action can fail before it has an answer to print.
-const RunError = client_mod.Error || Writer.Error;
+const RunError = client_mod.Error || Writer.Error || error{ Interrupted, Quit };
 
 /// The connections of one run, each opened when the action needs it: a read client for a read,
 /// a client with a session for a mutating call.
@@ -93,11 +93,13 @@ const Session = struct {
 
 /// Carries out the action `parsed` asks for on the engine whose data is at `data`. Null when it
 /// was done; else the failure, which the caller reports.
-pub fn run(world: *const World, data: []const u8, parsed: *const Parsed, json: bool) error{OutOfMemory}!?Failure {
+pub fn run(world: *const World, data: []const u8, parsed: *const Parsed, json: bool) error{ OutOfMemory, Interrupted, Quit }!?Failure {
     var s: Session = .{ .world = world, .data = data, .json = json };
     defer s.deinit();
     return act(&s, parsed) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.Interrupted => return error.Interrupted,
+        error.Quit => return error.Quit,
         error.WriteFailed => return .output_failed,
         error.EngineUnreachable, error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.SocketPathTooLong, error.Unauthenticated, error.HistoryChanged => |e| return failure.fromClient(e),
     };
@@ -466,6 +468,8 @@ fn secretsAdd(s: *Session, p: *const Parsed) RunError!?Failure {
         error.Empty => return .secret_value_empty,
         error.TooLong => return .secret_value_too_long,
         error.MoreThanOneLine => return .secret_value_lines,
+        error.Interrupted => return error.Interrupted,
+        error.Quit => return error.Quit,
         error.NotATerminal => return .not_a_terminal,
         error.ReadFailed => return .read_failed,
         error.WriteFailed => return error.WriteFailed,

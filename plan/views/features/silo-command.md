@@ -41,10 +41,12 @@ An agent's part, 1 December 2026. Built on `mvp-api-v2`, in `engine/src/command/
   `"error":"invalid_host","exit":1`, and a computer's name, a secret's name, an environment
   variable or a label the engine refuses gives `invalid_input`. Exit 2 is kept for a wrong
   command line, which is said first when a command line is wrong as well.
-- A value is typed at the prompt as one line. The prompt asks the terminal to mark a paste, and
-  after the line ends it reads what still comes, with the echo off, until the terminal is quiet
-  for 100 ms (2 s at most): a paste of several lines is refused, and none of its lines is shown
-  or left for the shell.
+- A value is typed at the prompt as one line. The prompt turns terminal signals (`ISIG`,
+  `IEXTEN`) and flow control (`IXON`) off and asks the terminal to mark a paste, and after the
+  line ends it reads what still comes, with the echo off, until the terminal is quiet for 100 ms
+  (2 s at most): a paste of several lines or control bytes is refused, and none of it is shown or
+  left for the shell. Ctrl-C and Ctrl-\ outside a paste still cancel once quiet, and Ctrl-Z does
+  not stop the prompt. `SIGPIPE` restores the terminal and ends the command silently (exit 141).
 - Each line `--json` prints carries `"v":2`, the protocol's version, as the C interface's answers
   do. `silo record query --json` prints the record's lines as the record stores them, each with
   its own `"v":1`, and the schema `--llms` gives a record line says `"v":1` too.

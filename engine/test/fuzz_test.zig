@@ -1414,7 +1414,7 @@ fn fuzzSecretValue(_: void, smith: *Smith) anyerror!void {
         error.Empty => return testing.expectEqual(@as(usize, 0), want.len),
         error.TooLong => return testing.expect(want.len > command.secret_input.max),
         // A descriptor that is no terminal is read to its end: it is never one line too many.
-        error.MoreThanOneLine, error.NotATerminal, error.ReadFailed, error.WriteFailed => return err,
+        error.MoreThanOneLine, error.Interrupted, error.Quit, error.NotATerminal, error.ReadFailed, error.WriteFailed => return err,
     };
     // The value is the bytes read, but the one newline that ends them, and nothing is asked.
     try testing.expect(got.len <= command.secret_input.max);
