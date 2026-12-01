@@ -164,14 +164,17 @@ fits in 103 bytes. An accented letter counts as two bytes.
 Agents drive `Silo.app` through LCU (`~/.local/share/lcu/current/bin/lcu`). They do it in the
 `gui` role, from `atelier agents`.
 
-LCU controls an app only once the owner allows it. The owner allows `Silo.app` once with:
+LCU controls an app only once the owner allows it. Once `app/.build/Silo.app` is built, the owner
+allows it once by passing the bundle path:
 
 ```sh
-~/.local/share/lcu/current/bin/lcu apps allow com.silo.app
+~/.local/share/lcu/current/bin/lcu apps allow app/.build/Silo.app
 ```
 
-It asks for Touch ID or the login password. `lcu apps revoke com.silo.app` takes the permission
-back.
+Pass the `.app` path rather than `com.silo.app`: LCU treats any argument ending in `.app` as a
+bundle path, so `com.silo.app` fails unless a folder with that name exists. The command reads
+`com.silo.app` from `Contents/Info.plist` and asks for Touch ID or the login password.
+`~/.local/share/lcu/current/bin/lcu apps revoke com.silo.app` takes the permission back.
 
 An agent always starts the app with `launch-traced.sh`, on its own data folder, or works on
 throwaway `e2e-*` computers. It never drives the owner's own computers unless the owner asks.
