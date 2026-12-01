@@ -1,19 +1,24 @@
 # Silo
 
-Silo provides isolated computers and untamperable, composable primitives for your agents. Run your usual agents and tools with full access on your machines, while truth, rules, secrets and recovery stay outside their reach.
+Computers for agents, built on deterministic primitives. Run your usual agents and tools with full access inside isolated macOS and Linux computers on your machines, while Silo sits outside their reach with predictable, untamperable control, truth, secrets and recovery.
 
 ## Why Silo exists
 
-Most agent tooling today is built upside down because it treats agents like semi-trusted teammates instead of tools.
+Agents are non-deterministic by nature, yet most agent tooling tries to control them either by asking another model to guess live or by placing rules and logs inside the same environment the agent controls.
 
 - Asking for approval on every command cripples what an agent is for.
-- Running auto-mode asks an uncertain model to police itself inside your own laptop, blocking normal work, burning tokens and still getting tricked next to your files and keys.
-- Reading logs, hooks or summaries produced inside the agent's environment means trusting a system the agent can alter, bypass or misreport.
-- Building guardrails, budgets or review checks on top of that builds on sand, because nothing underneath holds ground truth or a real boundary.
+- Running auto-mode asks an uncertain model to police itself inside your own laptop, making behavior unpredictable: blocking normal work, burning tokens and still getting tricked next to your files and keys.
+- Reading logs, hooks or summaries produced inside the agent's environment means relying on a system an agent with full access can alter, bypass or misreport.
+- Building guardrails, budgets or review checks upon any of that builds on sand, because nothing underneath holds ground truth or a real boundary.
 
-Silo flips the model. Treat every agent as an untrusted tool, give it full access inside its own macOS or Linux computer with your usual tools so it can work without friction, and move every guarantee strictly outside the network and virtual disk edges where nothing inside (not even `sudo`) can reach or alter it.
+| | Probabilistic (guesses) | Deterministic (exact rules and facts) |
+|---|---|---|
+| **Inside** (agent can reach or bypass) | Auto-mode classifiers, prompt instructions, self-summaries | In-guest hooks, local command allowlists |
+| **Outside** (agent cannot reach or alter) | External LLM judges watching logs | **Silo**: isolated computers with untamperable, deterministic primitives outside |
 
-The structural shift is the same one cryptographic primitives brought to systems that used to rely on self-reported trust. Instead of shipping one opinionated safety wrapper or asking you to trust what an agent claims, Silo provides the missing low-level primitives for isolation, untamperable observability and outside enforcement. You can verify what actually happened yourself, and you, your agents or the community can build extensions and guardrails upon primitives that actually hold.
+Silo flips the model. Treat every agent as an untrusted tool, give it full access inside its own macOS or Linux computer with your usual tools so it can work without friction, and put deterministic, predictable guarantees strictly outside the network and virtual disk edges where nothing inside (not even `sudo`) can reach or alter them.
+
+The structural shift is the same one cryptographic primitives brought to systems that used to rely on self-reported trust. Instead of shipping one opinionated safety wrapper or asking you to trust what an agent claims, Silo provides the missing low-level primitives for isolation, untamperable observability and deterministic outside control. You can verify what actually happened yourself, and you, your agents or the community can build extensions and guardrails upon primitives that actually hold.
 
 ## The primitives
 

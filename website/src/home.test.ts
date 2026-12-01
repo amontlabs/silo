@@ -15,9 +15,9 @@ const filmSources = [
   read('src/trilogy/films/architecture.ts'),
 ];
 
-const HEADLINE = 'Computers for agents, built on untamperable primitives.';
+const HEADLINE = 'Computers for agents, built on deterministic primitives.';
 const DESCRIPTION =
-  'Run your usual agents and tools with full access inside isolated macOS and Linux computers on your machines, with an immutable record, hard rules, secrets, and rewind outside.';
+  'Run your usual agents and tools with full access inside isolated macOS and Linux computers on your machines, with deterministic rules, an untamperable record, secrets, and rewind outside.';
 
 const parse = (source: string) => new DOMParser().parseFromString(source, 'text/html');
 const doc = parse(html);
@@ -36,7 +36,7 @@ describe('the home page', () => {
     expect(text('h1')).toEqual([HEADLINE]);
     expect(text('.pitch span')).toEqual([
       'Run your usual agents and tools with full access inside isolated macOS and Linux computers on your machines.',
-      'Silo sits outside as a composable base to verify runs and build upon, with an immutable record, hard rules, secrets kept off the computer, and rewind.',
+      'Silo sits outside their reach as a composable base to verify runs and build upon, with an untamperable record, exact rules, secrets kept off the computer, and rewind.',
     ]);
     expect(doc.querySelector('meta[name="description"]')?.getAttribute('content')).toBe(DESCRIPTION);
     expect(doc.querySelector('meta[property="og:description"]')?.getAttribute('content')).toBe(DESCRIPTION);
