@@ -284,11 +284,12 @@ test "a stalled peer, a follower that does not read and idle peers never hold up
     var tmp = try support.TmpDir.make("eng-slow");
     defer tmp.remove();
 
-    // A peer that stalls mid-frame is given a few seconds: longer than every call takes together,
-    // even on a disk other tests share, and far longer than one call. A caller it held up would
-    // wait the whole stall, past the third of it a call may take, and a loop it held up would
-    // see the peer let go before the calls end.
-    const stall_ms = 5_000;
+    // A peer that stalls mid-frame is given half a minute: every durable write may take seconds on
+    // a disk other tests share (F_FULLFSYNC on a busy APFS), so the stall must outlast all the
+    // calls together, and a call may take a third of it. A caller the peer held up would wait the
+    // whole stall, past that third, and a loop it held up would see the peer let go before the
+    // calls end.
+    const stall_ms = 30_000;
     const main = main: {
         const r = try support.Running.start(gpa, .{
             .data = tmp.path(),
