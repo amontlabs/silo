@@ -71,6 +71,17 @@ struct KeyFocusSink: View {
     }
 }
 
+/// How a panel or the list of computers comes and goes: it fades, and the copy that is going
+/// takes no clicks. The phase belongs to that one view, so a view that is fading out stays
+/// closed to clicks even when the same panel or another one opens before it has finished.
+struct PanelFade: Transition {
+    func body(content: Content, phase: TransitionPhase) -> some View {
+        content
+            .opacity(phase.isIdentity ? 1 : 0)
+            .allowsHitTesting(phase.isIdentity)
+    }
+}
+
 /// A dimmed backdrop with one panel on it. The panel hangs near the top of the window, so its
 /// top edge stays put while its height changes, and is never taller than three quarters of the
 /// window: a scroll view inside it gives up height first. A click on the backdrop closes it.

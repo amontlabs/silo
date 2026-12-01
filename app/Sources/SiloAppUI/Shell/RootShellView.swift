@@ -191,12 +191,17 @@ struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
         .background(palette.canvas)
         .coordinateSpace(name: ShellSpace.name)
         .overlay(alignment: .topLeading) {
+            // The layer that fades out stays in the tree for a moment. `PanelFade` makes that
+            // copy take no clicks from the moment the list closes, so the top bar answers at
+            // once, even if the list opens again while the old copy is still going.
             if shell.showsSwitcher {
                 PeerSwitcherLayer(store: store, shell: shell)
-                    .transition(.opacity)
+                    .transition(PanelFade())
             }
         }
         .overlay {
+            // The same for a panel: each one fades on its own, so its backdrop never catches a
+            // click while it fades out, whatever opens next.
             panelLayer
         }
         .overlay(alignment: .bottomTrailing) {
@@ -239,13 +244,13 @@ struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
         switch shell.panel {
         case .newComputer:
             NewComputerPanel(store: store) { shell.close() }
-                .transition(.opacity)
+                .transition(PanelFade())
         case .secrets:
             SecretsPanel(store: store) { shell.close() }
-                .transition(.opacity)
+                .transition(PanelFade())
         case .jumpTo:
             JumpToPalette(store: store, shell: shell)
-                .transition(.opacity)
+                .transition(PanelFade())
         case nil:
             EmptyView()
         }
