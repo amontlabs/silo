@@ -184,16 +184,19 @@ struct SecretsPanel: View {
             }
             .disabled(addBusy)
             HStack(spacing: 8) {
-                if !store.connectionState.isLive {
+                // An add whose outcome is unknown says so first: the add was sent, so asking to
+                // try again once connected would be wrong beside its spinning button.
+                if addBusy, store.pendingActions.first(where: { $0.id == addActionId })?.isUnknown ?? false {
+                    Text("Outcome unknown until the engine's state shows it.")
+                        .font(.silo(.small))
+                        .foregroundStyle(palette.ink2)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if !store.connectionState.isLive {
                     // Checked before anything is taken from the field, so the value typed stays.
                     Text(UserText.notConnectedForAction)
                         .font(.silo(.small))
                         .foregroundStyle(palette.ink2)
                         .fixedSize(horizontal: false, vertical: true)
-                } else if addBusy, store.pendingActions.first(where: { $0.id == addActionId })?.isUnknown ?? false {
-                    Text("Outcome unknown until the engine's state shows it.")
-                        .font(.silo(.small))
-                        .foregroundStyle(palette.ink2)
                 }
                 Spacer(minLength: 0)
                 ActionButton(title: "Cancel", size: .compact) { cancelAdd() }
@@ -432,16 +435,15 @@ private struct SecretRowView: View {
                 .font(.silo(.small))
                 .foregroundStyle(palette.ink3)
                 .fixedSize()
-            ScrollView(.horizontal) {
-                HStack(spacing: 4) {
-                    ForEach(free, id: \.id) { computer in
-                        FilterPill(title: computer.name, isSelected: attachTo == computer.id) {
-                            attachTo = attachTo == computer.id ? nil : computer.id
-                        }
+            // The computers wrap onto more lines rather than hide past the edge.
+            FlowLayout(spacing: 4) {
+                ForEach(free, id: \.id) { computer in
+                    FilterPill(title: computer.name, isSelected: attachTo == computer.id, truncates: true) {
+                        attachTo = attachTo == computer.id ? nil : computer.id
                     }
+                    .help(computer.name)
                 }
             }
-            .scrollIndicators(.never)
             .frame(maxWidth: .infinity, alignment: .leading)
             .disabled(attachBusy)
             SiloTextField(placeholder: "GITHUB_TOKEN", text: $envVar, compact: true, monospaced: true) {
@@ -600,7 +602,7 @@ struct FlowLayout: Layout {
         for row in arrange(width: bounds.width, subviews: subviews) {
             var x = bounds.minX
             for index in row.indices {
-                let size = subviews[index].sizeThatFits(.unspecified)
+                let size = Self.size(of: subviews[index], within: bounds.width)
                 subviews[index].place(
                     at: CGPoint(x: x, y: y + (row.height - size.height) / 2), anchor: .topLeading,
                     proposal: ProposedViewSize(size))
@@ -608,6 +610,15 @@ struct FlowLayout: Layout {
             }
             y += row.height + spacing
         }
+    }
+
+    /// A child's own size, no wider than the row: one wider than the row is offered the row's
+    /// width, and shortens its text if it can.
+    private static func size(of subview: LayoutSubview, within width: CGFloat) -> CGSize {
+        let ideal = subview.sizeThatFits(.unspecified)
+        guard width.isFinite, ideal.width > width else { return ideal }
+        let fitted = subview.sizeThatFits(ProposedViewSize(width: max(width, 0), height: ideal.height))
+        return CGSize(width: min(fitted.width, width), height: fitted.height)
     }
 
     private struct Row {
@@ -620,7 +631,7 @@ struct FlowLayout: Layout {
         var rows: [Row] = []
         var row = Row()
         for index in subviews.indices {
-            let size = subviews[index].sizeThatFits(.unspecified)
+            let size = Self.size(of: subviews[index], within: width)
             let needed = row.indices.isEmpty ? size.width : row.width + spacing + size.width
             if needed > width, !row.indices.isEmpty {
                 rows.append(row)

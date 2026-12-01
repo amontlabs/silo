@@ -103,9 +103,9 @@ struct SiloApp: App {
         // One window: the panels it shows are the app's, and a second window would show them twice.
         Window("Silo", id: SiloMainWindow.sceneID) {
             RootShellView(store: store, shell: shell) { onOpenNewComputer in
-                OverviewSlot(store: store, onOpenNewComputer: onOpenNewComputer)
+                OverviewContainerView(store: store, onOpenNewComputer: onOpenNewComputer)
             } workspace: { computerId, onOpenSecrets in
-                WorkspaceSlot(store: store, computerId: computerId, onOpenSecrets: onOpenSecrets)
+                ComputerWorkspaceView(store: store, computerId: computerId, onOpenSecrets: onOpenSecrets)
             }
             .frame(minWidth: 960, minHeight: 620)
         }
@@ -228,92 +228,5 @@ private struct SiloCommands: Commands {
             shell.open(panel)
             SiloMainWindow.bringForward(openWindow)
         }
-    }
-}
-
-// MARK: - Slots
-
-/// The Overview slot: every computer as a row that opens it, and a way to make one when there
-/// is none. The Timeline and History views take this place.
-private struct OverviewSlot: View {
-    let store: SiloStore
-    let onOpenNewComputer: () -> Void
-
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        let peers = store.peerComputers
-
-        VStack(alignment: .leading, spacing: 12) {
-            SectionHeader(store.overviewMode.title)
-            if peers.isEmpty {
-                HStack(spacing: 12) {
-                    Text("No computers yet.")
-                        .font(.silo(.body))
-                        .foregroundStyle(palette.ink2)
-                    ActionButton(title: "New computer", symbol: "plus", role: .primary) { onOpenNewComputer() }
-                }
-            } else {
-                VStack(spacing: 0) {
-                    ForEach(peers, id: \.id) { computer in
-                        ShellRow {
-                            store.openComputer(computer.id)
-                        } label: {
-                            HStack(spacing: 8) {
-                                ComputerStatusMark(state: computer.state, showsTitle: true)
-                                    .frame(width: 96, alignment: .leading)
-                                Text(computer.name)
-                                    .font(.silo(.body, weight: .medium))
-                                    .lineLimit(1)
-                                Spacer(minLength: 8)
-                                NetworkModeBadge(mode: computer.networkMode, compact: true)
-                            }
-                            .frame(height: Metrics.regularHeight)
-                        }
-                    }
-                }
-                .frame(maxWidth: 560)
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(24)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-    }
-}
-
-/// The workspace slot: the computer's name, state and network mode. The workspace with its
-/// lenses takes this place.
-private struct WorkspaceSlot: View {
-    let store: SiloStore
-    let computerId: UInt64
-    let onOpenSecrets: () -> Void
-
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            if let computer = store.projection?.computer(computerId) {
-                HStack(spacing: 10) {
-                    Text(computer.name)
-                        .font(.silo(.display, weight: .semibold))
-                        .foregroundStyle(palette.ink)
-                    ComputerStatusMark(state: computer.state, showsTitle: true)
-                    NetworkModeBadge(mode: computer.networkMode)
-                    Spacer(minLength: 8)
-                    ActionButton(title: "Secrets", symbol: "key.horizontal") { onOpenSecrets() }
-                }
-                if case .receipt(let span) = store.scope(of: computerId) {
-                    HStack(spacing: 8) {
-                        StatusBadge(text: "Receipt · \(span.spanText)", tone: .neutral, filled: true)
-                        ActionButton(title: "Return to Live", size: .compact) {
-                            store.returnToLive(computer: computerId)
-                        }
-                    }
-                }
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(24)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 }

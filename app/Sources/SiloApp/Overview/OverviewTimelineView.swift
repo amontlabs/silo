@@ -846,7 +846,9 @@ private struct TimelineBody: View {
                 } else if compare != nil {
                     compare = nil
                 } else if selection != nil {
+                    // The card goes, and with it any of its buttons that held the keys.
                     selection = nil
+                    focused = true
                 } else {
                     return .ignored
                 }
@@ -1156,6 +1158,8 @@ private struct TimelineLaneCell: View {
 /// What takes the pointer over the graph: hover, clicks, the card of the picked checkpoint, the
 /// pulsing end of a computer changing state. The canvas behind it draws the lines.
 private struct TimelineGraph: View {
+    @FocusedValue(\.timelineCardHasFocus) private var cardHasFocus
+
     let store: SiloStore
     let scene: TimelineScene
     let viewport: TimelineViewport
@@ -1188,10 +1192,13 @@ private struct TimelineGraph: View {
                 transitionMarks
                 card
             }
-            // A card scrolled out of view gives up its name field or confirmation, so the keys
-            // come back to the timeline.
+            // A card scrolled out of view gives up its name field or confirmation. The keys come
+            // back to the timeline only when the card held them, never from a panel on top.
             .onChange(of: cardShows) { _, shows in
-                if !shows, cardStep != .actions { cardStep = .actions }
+                if !shows, cardStep != .actions {
+                    cardStep = .actions
+                    if cardHasFocus == true { focused.wrappedValue = true }
+                }
             }
             .frame(width: scene.width, height: contentHeight, alignment: .topLeading)
         }
@@ -1720,6 +1727,9 @@ private struct TimelineCheckpointCard: View {
         }
         .padding(10)
         .siloFloatingPanel()
+        // Set while the keys are in the card, so the timeline knows to take them back when the
+        // card goes.
+        .focusedValue(\.timelineCardHasFocus, true)
         .siloAnimation(Motion.select, value: step)
     }
 
@@ -1946,5 +1956,17 @@ private struct TimelineCompareBar: View {
         .padding(.horizontal, OverviewLayout.gutter)
         .frame(height: OverviewLayout.barHeight)
         .background(palette.plane)
+    }
+}
+
+/// True while the keyboard focus is inside a checkpoint's card.
+private struct TimelineCardHasFocusKey: FocusedValueKey {
+    typealias Value = Bool
+}
+
+extension FocusedValues {
+    fileprivate var timelineCardHasFocus: Bool? {
+        get { self[TimelineCardHasFocusKey.self] }
+        set { self[TimelineCardHasFocusKey.self] = newValue }
     }
 }

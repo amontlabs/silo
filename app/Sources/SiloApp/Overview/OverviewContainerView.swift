@@ -311,8 +311,7 @@ struct OverviewAskRow: View {
     /// user part and no character a browser might read another way, and a host written as it
     /// reads, in ASCII letters, digits, dots and dashes, with no label in punycode. Otherwise
     /// only the link itself is shown, exactly as the engine holds it.
-    private var plainHost: String? {
-        let url = link.url
+    static func plainHost(of url: String) -> String? {
         guard !url.contains("\\"), !url.contains("@"), let parts = URLComponents(string: url),
               parts.user == nil, parts.password == nil,
               let scheme = parts.scheme?.lowercased(), scheme == "http" || scheme == "https",
@@ -325,7 +324,7 @@ struct OverviewAskRow: View {
 
     var body: some View {
         let live = store.connectionState.isLive
-        let host = plainHost
+        let host = Self.plainHost(of: link.url)
 
         HStack(spacing: 10) {
             Rectangle()
@@ -415,7 +414,12 @@ struct OverviewNoticeMark {
     }
 
     func failed(since store: SiloStore) -> Bool {
-        store.toasts.items.contains { $0.id > last && ($0.kind == .error || $0.kind == .warning) }
+        failure(since: store) != nil
+    }
+
+    /// The newest warning or error notice since the mark: why the call did not go through.
+    func failure(since store: SiloStore) -> String? {
+        store.toasts.items.last { $0.id > last && ($0.kind == .error || $0.kind == .warning) }?.message
     }
 }
 

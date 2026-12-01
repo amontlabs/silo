@@ -138,23 +138,33 @@ struct MenuBarDeck: View {
     }
 }
 
-/// A browser link a program inside a computer asks to open, with its two answers. The row is
-/// busy while its answer is pending, and stays until the engine's state drops the link.
+/// A browser link a program inside a computer asks to open, with its two answers. The answer
+/// given stays busy until the engine's state drops the link, its action is resolved, or the state
+/// is read again. A refused answer frees the row and says why under it, since the window that
+/// shows notices may be closed.
 private struct DeckLinkRow: View {
     let store: SiloStore
     let link: LinkRow
 
-    @State private var sending = false
-    @State private var actionId: UInt64?
-    @Environment(\.palette) private var palette
+    private enum Choice: Equatable { case open, deny }
 
-    private var busy: Bool {
-        sending || store.isPendingAction(actionId)
-    }
+    @State private var choice: Choice?
+    /// The call has returned and the row waits for the engine's state.
+    @State private var returned = false
+    /// The store's pending action the answer became, while it is pending.
+    @State private var actionId: UInt64?
+    @State private var mark: OverviewNoticeMark?
+    /// The action's outcome was unknown at some point: how it ended is read from the engine's
+    /// state, and no notice from that time says it was refused.
+    @State private var wentUnknown = false
+    /// Why the last answer did not go through.
+    @State private var refusal: String?
+    @Environment(\.palette) private var palette
 
     var body: some View {
         let computer = store.projection?.computer(link.computer)
-        let host = URL(string: link.url)?.host() ?? link.url
+        // The same check as Overview's, so a lookalike host is never shown as the host.
+        let host = OverviewAskRow.plainHost(of: link.url)
         let live = store.connectionState.isLive
 
         HStack(alignment: .top, spacing: 10) {
@@ -165,42 +175,115 @@ private struct DeckLinkRow: View {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
                     StatusBadge(text: computer?.name ?? "Computer \(link.computer)")
-                    Text(host)
-                        .font(.siloMono(.small, weight: .medium))
-                        .foregroundStyle(palette.ink)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
+                    if let host {
+                        Text(verbatim: host)
+                            .font(.siloMono(.small, weight: .medium))
+                            .foregroundStyle(palette.ink)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
                 }
-                Text(link.url)
+                Text(verbatim: link.url)
                     .font(.siloMono(.small))
-                    .foregroundStyle(palette.ink2)
+                    .foregroundStyle(host == nil ? palette.ink : palette.ink2)
                     .lineLimit(2)
                     .truncationMode(.middle)
                     .help(link.url)
+                if let refusal {
+                    Text(refusal)
+                        .font(.silo(.small))
+                        .foregroundStyle(palette.ink2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 HStack(spacing: 6) {
                     Spacer(minLength: 0)
-                    ActionButton(title: "Deny", size: .compact) { answer(.denyLink(link: link.id)) }
-                        .disabled(busy || !live)
-                    ActionButton(title: "Open in browser", role: .amber, size: .compact, isBusy: busy) {
-                        answer(.approveLink(link: link.id))
+                    ActionButton(title: "Deny", size: .compact, isBusy: choice == .deny) { answer(.deny) }
+                        .disabled(choice == .open || (choice == nil && !live))
+                    ActionButton(title: "Open in browser", role: .amber, size: .compact, isBusy: choice == .open) {
+                        answer(.open)
                     }
-                    .disabled(!busy && !live)
+                    .disabled(choice == .deny || (choice == nil && !live))
                 }
                 .padding(.top, 2)
             }
         }
         .fixedSize(horizontal: false, vertical: true)
         .accessibilityElement(children: .contain)
-    }
-
-    private func answer(_ action: UserAction) {
-        guard !busy, store.connectionState.isLive else { return }
-        sending = true
-        Task {
-            actionId = await store.perform(action)
-            sending = false
+        // The action the answer became is resolved, whatever its outcome: a link still there can
+        // be answered again, and a failure says why.
+        .onChange(of: store.pendingActions.map { PendingMark(id: $0.id, unknown: $0.isUnknown) }) { _, pending in
+            guard let id = actionId else { return }
+            if let still = pending.first(where: { $0.id == id }) {
+                if still.unknown { wentUnknown = true }
+                return
+            }
+            refusal = wentUnknown ? nil : mark?.failure(since: store)
+            clear()
+        }
+        // Another history: no answer given in the one before holds.
+        .onChange(of: store.projection?.history) {
+            refusal = nil
+            clear()
+        }
+        // The state was read again: an answer already returned with nothing pending holds no
+        // longer, and a refusal from before may no longer hold.
+        .onChange(of: store.epoch) {
+            refusal = nil
+            if returned, actionId == nil { clear() }
         }
     }
+
+    private func answer(_ given: Choice) {
+        guard choice == nil else { return }
+        refusal = nil
+        choice = given
+        let history = store.projection?.history
+        let start = OverviewNoticeMark(store)
+        mark = start
+        let linkId = link.id
+        Task {
+            let id = switch given {
+            case .open: await store.perform(.approveLink(link: linkId))
+            case .deny: await store.perform(.denyLink(link: linkId))
+            }
+            // Cleared meanwhile: nothing to keep. Of another history: the row is free again.
+            guard choice == given else { return }
+            guard store.projection?.history == history else {
+                refusal = nil
+                clear()
+                return
+            }
+            let pending = id.flatMap { id in store.pendingActions.contains { $0.id == id } ? id : nil }
+            let gone = !(store.projection?.links.contains { $0.id == linkId } ?? false)
+            if id == nil || (pending == nil && start.failed(since: store)) {
+                refusal = gone ? nil : start.failure(since: store)
+                clear()
+            } else if gone {
+                clear()
+            } else {
+                returned = true
+                actionId = pending
+                wentUnknown = pending.flatMap { id in store.pendingActions.first { $0.id == id }?.isUnknown } ?? false
+                // Notices from here on are about how the action ends, not about the call.
+                mark = OverviewNoticeMark(store)
+            }
+        }
+    }
+
+    private func clear() {
+        choice = nil
+        returned = false
+        actionId = nil
+        mark = nil
+        wentUnknown = false
+    }
+}
+
+/// A pending action as the row follows it: whether it is there, and whether its outcome is
+/// unknown.
+private struct PendingMark: Equatable {
+    let id: UInt64
+    let unknown: Bool
 }
 
 /// One computer in the menu bar panel: its state, its name, its network mode, the actions its

@@ -5,6 +5,10 @@
     "kind": "safety",
     "check": [
       "test"
+    ],
+    "at": [
+      "app/Tests/SiloAppTests/EpistemicTests.swift",
+      "app/Tests/SiloE2ETests/MockEngineTests.swift"
     ]
   }
 ]
