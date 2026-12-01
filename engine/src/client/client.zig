@@ -176,7 +176,7 @@ pub const Client = struct {
     next_number: u64,
     /// Whether the last call's outcome is unknown: its number is not used again.
     unresolved: bool = false,
-    /// How many times the last call was sent.
+    /// How many times the last call was written whole to the engine.
     last_sends: u32 = 0,
     /// Whether the engine took the last call's number: false for a refusal made before the core.
     number_taken: bool = true,
@@ -351,13 +351,15 @@ pub const Client = struct {
                 error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.OutOfMemory, error.SocketPathTooLong, error.Unauthenticated => |e| return e,
             };
             @memcpy(self.conn.buf[api.header_size..][0..body.len], body);
-            self.last_sends += 1;
+            // A write that fails left at most part of the frame, which the engine never reads as
+            // a request: only a whole frame written counts as sent.
             socket.sendRaw(self.conn.fd, self.conn.buf, .request, @backingInt(self.session), number, body.len) catch |err| switch (err) {
                 error.SendFailed => {
                     self.conn.close();
                     continue;
                 },
             };
+            self.last_sends += 1;
             std.crypto.secureZero(u8, self.conn.buf[api.header_size..][0..body.len]);
             var count: u64 = 0;
             switch (socket.readFrame(self.conn.fd, self.conn.buf, &count)) {
@@ -1183,8 +1185,21 @@ const RebuiltEngine = struct {
     /// Drops the connection between two calls, as an engine that stops and starts again does.
     fn dropNow(self: *RebuiltEngine) void {
         self.mutex.lock();
-        defer self.mutex.unlock();
         self.dropLocked();
+        self.mutex.unlock();
+        self.waitClosed();
+    }
+
+    /// Waits until the connection dropped is closed on the engine's side, so the client's next
+    /// write finds it closed, as it finds an engine that stopped.
+    fn waitClosed(self: *RebuiltEngine) void {
+        while (true) {
+            self.mutex.lock();
+            const open_fd = self.conn_fd;
+            self.mutex.unlock();
+            if (open_fd < 0) return;
+            sys.sleepMs(1);
+        }
     }
 
     fn evictNow(self: *RebuiltEngine) void {
@@ -1197,9 +1212,10 @@ const RebuiltEngine = struct {
     /// numbered from 1 again.
     fn rebuildNow(self: *RebuiltEngine) void {
         self.mutex.lock();
-        defer self.mutex.unlock();
         self.rebuildLocked();
         self.dropLocked();
+        self.mutex.unlock();
+        self.waitClosed();
     }
 
     fn dropLocked(self: *RebuiltEngine) void {
@@ -1482,6 +1498,22 @@ test "a call sent before the engine was rebuilt has an unknown outcome, and noth
         try expectLatched(&fake, c, 1);
         try expectOnlyIn(&fake, 1, &.{});
     }
+}
+
+test "a call on an idle connection to an engine rebuilt since is never written, and fails with HistoryChanged" {
+    var fake: RebuiltEngine = .{};
+    try fake.start();
+    defer fake.stop();
+    const c = try fake.open(3);
+    defer c.close();
+    try expectAccepted(c.call(&start_one));
+    // The connection is open on the client's side, closed on the engine's: the write fails,
+    // so the call never reached the engine.
+    fake.rebuildNow();
+    try testing.expectError(error.HistoryChanged, c.call(&start_one));
+    try testing.expectEqual(@as(u32, 1), fake.countsNow().carried_out[1]);
+    try expectLatched(&fake, c, 1);
+    try expectOnlyIn(&fake, 1, &.{});
 }
 
 test "a call not yet sent when the engine was rebuilt fails with HistoryChanged" {

@@ -55,8 +55,9 @@ pub const Code = enum(i32) {
     protocol_violation = 1008,
     invalid_buffer = 1009,
     socket_path_too_long = 1010,
-    /// The engine was rebuilt with another history than the one the handle opened on: the
-    /// handle is closed, and one opened again works in the new history.
+    /// The engine was rebuilt with another history than the one the handle opened on. The
+    /// handle stays open and fails every call but a follow or a snapshot: the caller closes it
+    /// with `silo_client_close` and opens a new one, which works in the new history.
     history_changed = 1011,
 };
 
@@ -102,6 +103,14 @@ var allocator_override: ?std.mem.Allocator = null;
 /// Makes the next `silo_client_init` use `a`, for tests that check every byte is freed.
 pub fn useAllocator(a: ?std.mem.Allocator) void {
     allocator_override = a;
+}
+
+/// How many calls hold the handle `h` now, for tests: 0 for a handle the table does not hold.
+pub fn callsIn(h: SiloClient) u32 {
+    g.mutex.lock();
+    defer g.mutex.unlock();
+    const e = g.handles.get(h) orelse return 0;
+    return e.refs;
 }
 
 /// Buffers handed out and not yet freed, for tests.
