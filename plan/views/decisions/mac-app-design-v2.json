@@ -1,0 +1,13 @@
+{
+  "asks": "What kind of Mac app is Silo, and how should it look and feel?",
+  "answer": "A two-level native Swift Mac app (views only, over `libsilo_client`) with a menu-bar companion and floating panels for Secrets and Jump to. Level 1 is Overview: a collapsible strip for live blocking asks only (disappearing when none wait) above two modes — Timeline (a shared branching timeline of all peer computers, their checkpoints, forks, pre-restore saves, activity and any flagged marks) and History (the chronological log of checkpoints, forks, restores and user-initiated control changes across all computers, filtered through one searchable combobox for categories and computers including dropped computers, persisted across navigation, with explicit revert and restore actions). Level 2 is a computer's workspace in one of two explicit modes: Live by default, or a non-live Receipt span (`#A → #B`, including from an ancestor checkpoint on a base computer to a fork; clicking a single checkpoint `#N` opens the receipt ending at `#N`, and the checkpoint spine lets you trim edges, slide the band or sweep a span directly, with Fork, Restore, Export and Return to Live in a distinct non-live strip). Both modes scope the same four unopinionated core lenses (Record, Diff, Network, Traffic) and offer Copy and Export for any receipt; installed extensions add visually distinct lenses beside them (such as the shipped Audit extension's indigo Audit lens). The Network lens shows only the hosts the record saw in the selected span, while a computer's live configuration (network mode, allowed hosts, seen and denied hosts, and ports) opens in a dedicated Computer settings sheet from the workspace bar, the computer actions menu or the Network lens. Manual record verification runs from the computer actions menu, keeping the Record sub-bar clear unless verification fails or cannot run. Floating panels, popovers, sheets and top-bar control islands use macOS 26 Liquid Glass with opaque fallbacks under Reduce Transparency, Increase Contrast or macOS 15, while records, timelines, diffs and epistemic rails stay opaque. Facts (solid rail), unverified reports (dotted rail, italic), opinions (indigo diamond rail) and gaps (amber rail) always look unmistakably different.",
+  "needs": [
+    "mac-app-language",
+    "first-screen-branching-timeline",
+    "kinds-look-different",
+    "mvp-api-v2"
+  ],
+  "replaces": [
+    "mac-app-design"
+  ]
+}
