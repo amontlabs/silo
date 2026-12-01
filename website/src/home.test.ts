@@ -17,7 +17,7 @@ const filmSources = [
 
 const HEADLINE = 'Computers for agents, built on deterministic primitives.';
 const DESCRIPTION =
-  'Run your usual agents and tools with full access inside isolated macOS and Linux computers on your machines, with deterministic rules, an untamperable record, secrets, and rewind outside.';
+  'Silo runs your usual agents and tools in isolated macOS and Linux computers, sitting outside their reach as a composable base.';
 
 const parse = (source: string) => new DOMParser().parseFromString(source, 'text/html');
 const doc = parse(html);
@@ -35,8 +35,7 @@ describe('the home page', () => {
   it('leads with the headline, pitch and metadata, and is titled Silo', () => {
     expect(text('h1')).toEqual([HEADLINE]);
     expect(text('.pitch span')).toEqual([
-      'Run your usual agents and tools with full access inside isolated macOS and Linux computers on your machines.',
-      'Silo sits outside their reach as a composable base to verify runs and build upon, with an untamperable record, exact rules, secrets kept off the computer, and rewind.',
+      'Silo runs your usual agents and tools in isolated macOS and Linux computers, sitting outside their reach as a composable base.',
     ]);
     expect(doc.querySelector('meta[name="description"]')?.getAttribute('content')).toBe(DESCRIPTION);
     expect(doc.querySelector('meta[property="og:description"]')?.getAttribute('content')).toBe(DESCRIPTION);
@@ -87,25 +86,27 @@ describe('the home page', () => {
     expect(doc.querySelector('main')?.textContent ?? '').not.toMatch(/\bjbd2\b|boundary TLS/i);
   });
 
-  it('presents the auto-mode shift, six feature cards, three explicit example extensions and deeper actions', () => {
-    expect(text('.cmp-label')).toEqual(['auto-mode on your laptop', 'silo on your Mac']);
+  it('presents the shift, four primitive cards, three explicit example extensions and closing actions', () => {
+    expect(text('.cmp-label')).toEqual(['today · inside the environment', 'silo · outside the computer']);
     expect(text('.feat-grid .card-tag')).toEqual([
-      'native & desktops',
+      'computers',
       'outside record',
-      'rules & precautions',
-      'secrets',
+      'boundary',
       'rewind & forks',
-      'recipes & sharing',
     ]);
-    expect(doc.querySelectorAll('.feat-grid > li.feat-card')).toHaveLength(6);
-    expect(doc.querySelectorAll('.feat-grid .diagram svg[aria-hidden="true"]')).toHaveLength(6);
+    expect(doc.querySelectorAll('.feat-grid > li.feat-card')).toHaveLength(4);
+    expect(doc.querySelectorAll('.feat-grid .diagram svg[aria-hidden="true"]')).toHaveLength(4);
 
-    expect(text('.ext-subhead')).toEqual(['Example extensions you can build on Silo']);
+    expect(text('.ext-subhead')).toEqual(['Example extensions built upon the primitives']);
     expect(text('.ext-grid .ext-badge')).toEqual(['example 01', 'example 02', 'example 03']);
-    expect(text('.ext-grid h3')).toEqual(['Auto-mode, inverted', 'Said vs. done', 'Deploy & transaction guard']);
+    expect(text('.ext-grid h3')).toEqual(['Auto-mode, inverted', 'Claims vs. facts', 'Deploy guard']);
     expect(doc.querySelectorAll('.ext-grid .diagram svg[aria-hidden="true"]')).toHaveLength(3);
 
-    expect(text('.deeper-grid h3')).toEqual(['Product overview', 'Technical overview', 'The Silo Workshop']);
+    expect(text('.closing-actions .button span')).toEqual([
+      'Open Workshop',
+      'Product overview (5:20)',
+      'Technical overview (5:08)',
+    ]);
   });
 
   it('has the shared header and footer navigation', () => {

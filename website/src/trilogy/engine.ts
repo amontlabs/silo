@@ -215,6 +215,8 @@ export class TrilogyEngine {
 
   private film: FilmModule | null = null;
   private built: BuiltScene[] = [];
+  private posterLayer: HTMLDivElement | null = null;
+  private showingPoster = false;
   private prewarmHandle = 0;
   private prewarmIsIdle = false;
   private currentCam = { x: 960, y: 540, z: 1 };
@@ -498,13 +500,15 @@ export class TrilogyEngine {
     }
   }
 
-  load(film: FilmModule, initialTime = film.previewTime) {
+  load(film: FilmModule, initialTime = film.previewTime, options: { showPoster?: boolean } = {}) {
     this.cancelPrewarm();
     this.film = film;
     this.theme = activeTheme();
     this.palette = this.readComputedPalette(this.theme);
     this.root.classList.toggle('is-blueprint', film.blueprint);
     this.stageEl.innerHTML = '';
+    this.posterLayer = null;
+    this.showingPoster = false;
 
     this.opCache = new WeakMap();
     this.tfCache = new WeakMap();
@@ -526,9 +530,26 @@ export class TrilogyEngine {
       return { meta, layer, camEl, update: null, visible: false };
     });
 
-    // Build only the initial active scene synchronously so film switching stays under 16ms;
-    // remaining scenes pre-warm one-by-one during idle time (or right before they enter).
-    this.renderAt(initialTime);
+    if (!this.exportMode && options.showPoster && film.poster) {
+      const layer = document.createElement('div');
+      layer.className = 'st-scene-layer is-active';
+      layer.dataset.scene = 'poster';
+      const camEl = document.createElement('div');
+      camEl.className = 'st-scene-cam';
+      layer.appendChild(camEl);
+      this.stageEl.appendChild(layer);
+      film.poster(camEl, this.api);
+      this.setOp(layer, 1);
+      this.setTf(layer, 'translate3d(0, 0, 0)');
+      this.posterLayer = layer;
+      this.showingPoster = true;
+      this.lastT = initialTime;
+      this.lastMotionT = initialTime;
+    } else {
+      // Build only the initial active scene synchronously so film switching stays under 16ms;
+      // remaining scenes pre-warm one-by-one during idle time (or right before they enter).
+      this.renderAt(initialTime);
+    }
     this.schedulePrewarm();
   }
 
@@ -540,13 +561,13 @@ export class TrilogyEngine {
     if (this.theme === mode) return;
     this.theme = mode;
     this.palette = this.readComputedPalette(mode);
-    if (this.film) this.renderAt(this.lastT, this.lastMotionT);
+    if (this.film && !this.showingPoster) this.renderAt(this.lastT, this.lastMotionT);
   }
 
   setReducedMotion(reduced: boolean) {
     if (this.reducedMotion === reduced) return;
     this.reducedMotion = reduced;
-    if (this.film) this.renderAt(this.lastT, this.lastMotionT);
+    if (this.film && !this.showingPoster) this.renderAt(this.lastT, this.lastMotionT);
   }
 
   setScale(scale: number) {
@@ -570,6 +591,11 @@ export class TrilogyEngine {
   renderAt(rawT: number, rawMotionT?: number) {
     const film = this.film;
     if (!film) return;
+    if (this.showingPoster && this.posterLayer) {
+      this.posterLayer.classList.remove('is-active');
+      this.setOp(this.posterLayer, 0);
+      this.showingPoster = false;
+    }
     const t = clamp(rawT, 0, film.timeline.totalDuration);
     const motionT = rawMotionT ?? t;
     this.lastT = t;

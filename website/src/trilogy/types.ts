@@ -119,9 +119,11 @@ export interface FilmModule {
   subtitles: SubtitleCue[];
   blueprint: boolean;
   xfade: number;
-  /** Timestamp shown as the live idle hero frame before playback starts. */
+  /** Timestamp shown as the live idle hero frame before playback starts (when no dedicated poster is provided). */
   previewTime: number;
   /** True only when the preview frame has continuous ambient motion (avoids pointless idle rAF loops). */
   idleAnimated: boolean;
+  /** Optional dedicated idle hero poster shown before playback starts (omitted in offline video exports). */
+  poster?: (root: HTMLElement, E: StageEngineApi) => void;
   scenes: Record<string, SceneBuilder>;
 }

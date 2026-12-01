@@ -197,6 +197,270 @@ export const teaserFilm: FilmModule = {
   xfade: 0.68,
   previewTime: 26.8,
   idleAnimated: false,
+  poster(root: HTMLElement, E: StageEngineApi) {
+    root.innerHTML = `
+      <div class="st-card-amber" style="position:absolute;left:56px;right:56px;top:38px;height:874px;border-radius:24px;padding:20px 26px 24px 26px;display:flex;flex-direction:column;gap:16px;">
+
+        <!-- Outer Silo frame header: visually owns both the isolated computers and the outside primitives -->
+        <div style="display:flex;align-items:center;gap:10px;padding:0 2px;">
+          ${E.SILO_MARK(26)}
+          <span style="font-size:22px;font-weight:600;letter-spacing:-0.02em;color:var(--st-ink);">Silo</span>
+        </div>
+
+        <div style="flex:1;min-height:0;display:grid;grid-template-columns:562px 96px 1fr;align-items:stretch;">
+
+          <!-- LEFT: Isolated computers inside Silo -->
+          <div style="border:2px dashed var(--st-line-hi);border-radius:18px;background:var(--st-svg-surface);padding:20px 22px;display:flex;flex-direction:column;gap:14px;">
+            <div style="display:flex;align-items:center;">
+              <span class="st-mono" style="font-size:19px;font-weight:500;letter-spacing:0.06em;color:var(--st-muted);">ISOLATED COMPUTERS</span>
+            </div>
+
+            <!-- macOS real desktop mini-card -->
+            <div class="st-card" style="flex:1.16;padding:16px 18px;display:flex;flex-direction:column;gap:12px;">
+              <div style="display:flex;align-items:center;justify-content:space-between;">
+                <div style="display:flex;align-items:center;gap:10px;">
+                  ${E.svgIcon('monitor', 22, 'var(--st-info)')}
+                  <span style="font-size:22px;font-weight:600;color:var(--st-ink);">macOS</span>
+                </div>
+                <span class="st-mono" style="font-size:19px;color:var(--st-muted);">desktop</span>
+              </div>
+              <div class="st-well" style="flex:1;position:relative;overflow:hidden;background:var(--st-svg-desktop-bg);padding:12px;display:grid;grid-template-columns:1.55fr 0.85fr;gap:12px;">
+                <div style="border-radius:10px;background:var(--st-surface);border:1.5px solid var(--st-line-hi);overflow:hidden;display:flex;flex-direction:column;">
+                  <div style="height:32px;padding:0 12px;background:var(--st-svg-window-head);border-bottom:1px solid var(--st-line);display:flex;align-items:center;gap:8px;">
+                    <span style="width:8px;height:8px;border-radius:50%;background:var(--st-svg-chrome-dot);"></span>
+                    <span style="width:8px;height:8px;border-radius:50%;background:var(--st-svg-chrome-dot);"></span>
+                    <span class="st-mono" style="font-size:19px;color:var(--st-muted);margin-left:4px;">localhost:3000</span>
+                  </div>
+                  <div style="padding:12px 14px;display:flex;flex-direction:column;gap:9px;flex:1;justify-content:center;">
+                    <div style="height:10px;width:78%;border-radius:5px;background:var(--st-svg-bar-track);"></div>
+                    <div style="height:10px;width:54%;border-radius:5px;background:var(--st-svg-bar-track);opacity:0.7;"></div>
+                    <div style="margin-top:4px;display:inline-flex;align-self:flex-start;padding:6px 14px;border-radius:8px;background:var(--st-ok-wash-strong);border:1.4px solid var(--st-ok-border);font-family:var(--mono);font-size:19px;color:var(--st-ok);">✓ E2E pass</div>
+                  </div>
+                </div>
+                <div style="border-radius:16px;background:var(--st-surface);border:1.8px solid var(--st-line-hi);padding:10px;display:flex;flex-direction:column;justify-content:space-between;align-items:center;">
+                  <span style="width:34px;height:4px;border-radius:99px;background:var(--st-svg-chrome-dot);"></span>
+                  <div style="width:100%;flex:1;margin:8px 0;border-radius:10px;background:linear-gradient(135deg,var(--st-accent-wash-strong),var(--st-info-wash-strong));border:1px solid var(--st-accent-border);display:flex;align-items:center;justify-content:center;">
+                    <span class="st-mono" style="font-size:19px;font-weight:500;color:var(--st-info);">iOS</span>
+                  </div>
+                  <span style="width:42px;height:4px;border-radius:99px;background:var(--st-svg-chrome-dot);"></span>
+                </div>
+                <svg width="26" height="26" viewBox="0 0 24 24" style="position:absolute;left:206px;top:132px;pointer-events:none;filter:var(--st-cursor-shadow);" aria-hidden="true">
+                  <path d="M5 3l14 9-6.5 1.5L9 20z" fill="var(--st-cursor-fill)" stroke="var(--st-cursor-stroke)" stroke-width="1.5"/>
+                </svg>
+              </div>
+            </div>
+
+            <!-- Linux terminal mini-card -->
+            <div class="st-card" style="flex:0.94;padding:16px 18px;display:flex;flex-direction:column;gap:12px;">
+              <div style="display:flex;align-items:center;justify-content:space-between;">
+                <div style="display:flex;align-items:center;gap:10px;">
+                  ${E.svgIcon('terminal', 22, 'var(--st-ok)')}
+                  <span style="font-size:22px;font-weight:600;color:var(--st-ink);">Linux</span>
+                </div>
+                <span class="st-mono" style="font-size:19px;color:var(--st-muted);">CLI · Docker</span>
+              </div>
+              <div class="st-well" style="flex:1;padding:14px 16px;font-family:var(--mono);font-size:19px;line-height:1.68;color:var(--st-code-ink);display:flex;flex-direction:column;justify-content:center;">
+                <div><span style="color:var(--st-ok);">$</span> npm test &amp;&amp; docker compose up</div>
+                <div style="color:var(--st-ok);">✓ 148 passed · :3000</div>
+                <div style="margin-top:4px;"><span style="color:var(--st-ok);">$</span> sudo apt install sqlite3</div>
+              </div>
+            </div>
+
+            <!-- Usual tools footer -->
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+              <span class="st-pill st-pill-muted" style="flex:1;justify-content:center;font-size:19px;padding:8px 12px;">Terminal</span>
+              <span class="st-pill st-pill-muted" style="flex:1;justify-content:center;font-size:19px;padding:8px 12px;">Editor</span>
+              <span class="st-pill st-pill-muted" style="flex:1;justify-content:center;font-size:19px;padding:8px 12px;">Your agents</span>
+            </div>
+          </div>
+
+          <!-- CENTER: The outside boundary spine -->
+          <div style="position:relative;display:flex;align-items:stretch;justify-content:center;">
+            <svg width="96" height="778" viewBox="0 0 96 778" style="width:96px;height:100%;overflow:visible;" aria-hidden="true">
+              <line x1="48" y1="6" x2="48" y2="772" stroke="var(--st-accent)" stroke-width="3.4" stroke-linecap="round"/>
+
+              <!-- Network edge crossing -->
+              <line x1="0" y1="210" x2="88" y2="210" stroke="var(--st-accent)" stroke-width="2.6"/>
+              <polyline points="78,201 90,210 78,219" fill="none" stroke="var(--st-accent)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+              <polygon points="48,201 57,210 48,219 39,210" fill="var(--st-accent)"/>
+              <rect x="16" y="164" width="64" height="30" rx="7" fill="var(--st-svg-bg)" stroke="var(--st-line)" stroke-width="1.2"/>
+              <text x="48" y="186" text-anchor="middle" fill="var(--st-muted)" font-family="IBM Plex Mono" font-size="19">wire</text>
+
+              <!-- Boundary pill -->
+              <rect x="6" y="314" width="84" height="44" rx="10" fill="var(--st-svg-amber)" stroke="var(--st-accent)" stroke-width="2"/>
+              <text x="48" y="343" text-anchor="middle" fill="var(--st-accent-hi)" font-family="IBM Plex Mono" font-size="19" font-weight="600">EDGE</text>
+
+              <!-- Disk edge crossing -->
+              <line x1="0" y1="464" x2="88" y2="464" stroke="var(--st-accent)" stroke-width="2.6"/>
+              <polyline points="78,455 90,464 78,473" fill="none" stroke="var(--st-accent)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+              <polygon points="48,455 57,464 48,473 39,464" fill="var(--st-accent)"/>
+              <rect x="16" y="418" width="64" height="30" rx="7" fill="var(--st-svg-bg)" stroke="var(--st-line)" stroke-width="1.2"/>
+              <text x="48" y="440" text-anchor="middle" fill="var(--st-muted)" font-family="IBM Plex Mono" font-size="19">disk</text>
+            </svg>
+          </div>
+
+          <!-- RIGHT: Deterministic primitives + Isolated extensions (outside the computers' reach) -->
+          <div style="display:flex;flex-direction:column;">
+
+            <!-- Deterministic primitives container -->
+            <div class="st-card" style="height:576px;border-color:var(--st-accent-border);padding:20px 24px;display:flex;flex-direction:column;gap:14px;">
+              <div style="display:flex;align-items:center;">
+                <span class="st-mono" style="font-size:19px;font-weight:600;letter-spacing:0.06em;color:var(--st-accent-hi);">OUTSIDE · DETERMINISTIC PRIMITIVES</span>
+              </div>
+
+              <div style="flex:1;display:grid;grid-template-columns:1fr 1fr;grid-template-rows:1fr 1fr;gap:14px;">
+
+                <!-- Primitive 1: Untamperable record -->
+                <div class="st-card-soft" style="padding:16px 18px;display:flex;flex-direction:column;gap:10px;">
+                  <div style="display:flex;align-items:center;gap:10px;">
+                    ${E.svgIcon('filetext', 21, 'var(--st-accent-hi)')}
+                    <span style="font-size:21px;font-weight:600;color:var(--st-ink);">Untamperable record</span>
+                  </div>
+                  <div style="flex:1;display:flex;flex-direction:column;justify-content:space-between;gap:7px;">
+                    <div class="st-well" style="padding:8px 13px;display:flex;align-items:center;justify-content:space-between;gap:10px;">
+                      <span class="st-mono" style="font-size:19px;color:var(--st-ink);">POST api.anthropic.com</span>
+                      <span class="st-pill st-pill-ok" style="font-size:19px;padding:4px 10px;">FACT</span>
+                    </div>
+                    <div class="st-well" style="padding:8px 13px;display:flex;align-items:center;justify-content:space-between;gap:10px;">
+                      <span class="st-mono" style="font-size:19px;color:var(--st-ink);">edit auth.ts · tests.ts</span>
+                      <span class="st-pill st-pill-ok" style="font-size:19px;padding:4px 10px;">FACT</span>
+                    </div>
+                    <div class="st-well" style="padding:8px 13px;border-style:dashed;display:flex;align-items:center;justify-content:space-between;gap:10px;">
+                      <span class="st-mono" style="font-size:19px;color:var(--st-muted);">"Only edited auth.ts"</span>
+                      <span class="st-pill st-pill-muted" style="font-size:19px;padding:4px 10px;">CLAIM</span>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Primitive 2: Exact rules -->
+                <div class="st-card-soft" style="padding:16px 18px;display:flex;flex-direction:column;gap:10px;">
+                  <div style="display:flex;align-items:center;gap:10px;">
+                    ${E.svgIcon('shield', 21, 'var(--st-ok)')}
+                    <span style="font-size:21px;font-weight:600;color:var(--st-ink);">Exact rules</span>
+                  </div>
+                  <div style="flex:1;display:flex;flex-direction:column;justify-content:space-between;gap:7px;">
+                    <div class="st-well" style="padding:8px 13px;display:flex;align-items:center;justify-content:space-between;gap:10px;">
+                      <span class="st-mono" style="font-size:19px;color:var(--st-ink);">api.github.com</span>
+                      <span class="st-pill st-pill-ok" style="font-size:19px;padding:4px 10px;">ALLOW</span>
+                    </div>
+                    <div class="st-well" style="padding:8px 13px;display:flex;align-items:center;justify-content:space-between;gap:10px;">
+                      <span class="st-mono" style="font-size:19px;color:var(--st-ink);">paste.rs</span>
+                      <span class="st-pill st-pill-bad" style="font-size:19px;padding:4px 10px;">DENY</span>
+                    </div>
+                    <div class="st-well" style="padding:8px 13px;display:flex;align-items:center;justify-content:space-between;gap:10px;">
+                      <span class="st-mono" style="font-size:19px;color:var(--st-ink);">deploy prod</span>
+                      <span class="st-pill st-pill-amber" style="font-size:19px;padding:4px 10px;">HOLD</span>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Primitive 3: Secrets off the computer -->
+                <div class="st-card-soft" style="padding:16px 18px;display:flex;flex-direction:column;gap:10px;">
+                  <div style="display:flex;align-items:center;gap:10px;">
+                    ${E.svgIcon('key', 21, 'var(--st-info)')}
+                    <span style="font-size:21px;font-weight:600;color:var(--st-ink);">Secrets off the computer</span>
+                  </div>
+                  <div style="flex:1;display:flex;align-items:center;justify-content:center;">
+                    <svg width="456" height="118" viewBox="0 0 456 118" style="width:100%;height:auto;" aria-hidden="true">
+                      <rect x="4" y="16" width="152" height="52" rx="10" fill="var(--st-svg-well)" stroke="var(--st-wire)" stroke-width="1.6" stroke-dasharray="6 4"/>
+                      <text x="80" y="49" text-anchor="middle" fill="var(--st-muted)" font-family="IBM Plex Mono" font-size="19">STRIPE_KEY</text>
+                      <text x="80" y="98" text-anchor="middle" fill="var(--st-muted)" font-family="IBM Plex Mono" font-size="19">placeholder</text>
+
+                      <line x1="156" y1="42" x2="188" y2="42" stroke="var(--st-wire)" stroke-width="2"/>
+                      <rect x="188" y="18" width="80" height="48" rx="10" fill="var(--st-svg-amber)" stroke="var(--st-accent)" stroke-width="1.8"/>
+                      <text x="228" y="49" text-anchor="middle" fill="var(--st-accent-hi)" font-family="IBM Plex Mono" font-size="19" font-weight="600">swap</text>
+                      <line x1="268" y1="42" x2="300" y2="42" stroke="var(--st-accent)" stroke-width="2.4"/>
+
+                      <rect x="300" y="16" width="152" height="52" rx="10" fill="var(--st-svg-amber)" stroke="var(--st-accent)" stroke-width="1.8"/>
+                      <text x="376" y="49" text-anchor="middle" fill="var(--st-accent-hi)" font-family="IBM Plex Mono" font-size="19" font-weight="500">sk_live_•••</text>
+                      <text x="376" y="98" text-anchor="middle" fill="var(--st-ink)" font-family="IBM Plex Mono" font-size="19">api.stripe.com</text>
+                    </svg>
+                  </div>
+                </div>
+
+                <!-- Primitive 4: Rewind & forks -->
+                <div class="st-card-soft" style="padding:16px 18px;display:flex;flex-direction:column;gap:10px;">
+                  <div style="display:flex;align-items:center;gap:10px;">
+                    ${E.svgIcon('branch', 21, 'var(--st-violet)')}
+                    <span style="font-size:21px;font-weight:600;color:var(--st-ink);">Rewind &amp; forks</span>
+                  </div>
+                  <div style="flex:1;display:flex;align-items:center;justify-content:center;">
+                    <svg width="456" height="118" viewBox="0 0 456 118" style="width:100%;height:auto;" aria-hidden="true">
+                      <line x1="56" y1="40" x2="380" y2="40" stroke="var(--st-line-hi)" stroke-width="2.6"/>
+                      <circle cx="56" cy="40" r="8" fill="var(--st-ink)"/>
+                      <text x="56" y="21" text-anchor="middle" fill="var(--st-muted)" font-family="IBM Plex Mono" font-size="19">cp-11</text>
+
+                      <circle cx="192" cy="40" r="10" fill="var(--st-accent)"/>
+                      <text x="192" y="21" text-anchor="middle" fill="var(--st-accent-hi)" font-family="IBM Plex Mono" font-size="19" font-weight="600">cp-12</text>
+
+                      <circle cx="380" cy="40" r="8" fill="var(--st-wire)"/>
+                      <text x="380" y="21" text-anchor="middle" fill="var(--st-muted)" font-family="IBM Plex Mono" font-size="19">broken</text>
+
+                      <!-- Rewind arc -->
+                      <path d="M368 56 C326 80 252 80 208 56" fill="none" stroke="var(--st-accent)" stroke-width="2.6" stroke-linecap="round"/>
+                      <polyline points="218,52 206,55 211,66" fill="none" stroke="var(--st-accent)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+                      <text x="292" y="96" text-anchor="middle" fill="var(--st-accent-hi)" font-family="IBM Plex Mono" font-size="19" font-weight="500">rewind</text>
+
+                      <!-- Fork branch -->
+                      <path d="M192 50 C192 84 172 95 134 95 L108 95" fill="none" stroke="var(--st-violet)" stroke-width="2.4" stroke-linecap="round"/>
+                      <rect x="20" y="74" width="90" height="38" rx="9" fill="var(--st-svg-violet)" stroke="var(--st-violet)" stroke-width="1.6"/>
+                      <text x="65" y="100" text-anchor="middle" fill="var(--st-violet)" font-family="IBM Plex Mono" font-size="19" font-weight="500">fork</text>
+                    </svg>
+                  </div>
+                </div>
+
+              </div>
+            </div>
+
+            <!-- Visual connector rails linking primitives down to composable extensions -->
+            <div style="height:38px;display:flex;align-items:center;justify-content:center;">
+              <svg width="1080" height="38" viewBox="0 0 1080 38" style="width:100%;height:38px;" aria-hidden="true">
+                <line x1="160" y1="0" x2="160" y2="38" stroke="var(--st-accent)" stroke-width="2.2"/>
+                <line x1="415" y1="0" x2="415" y2="38" stroke="var(--st-accent)" stroke-width="2.2"/>
+                <line x1="665" y1="0" x2="665" y2="38" stroke="var(--st-accent)" stroke-width="2.2"/>
+                <line x1="920" y1="0" x2="920" y2="38" stroke="var(--st-accent)" stroke-width="2.2"/>
+                <polygon points="160,13 166,19 160,25 154,19" fill="var(--st-accent)"/>
+                <polygon points="415,13 421,19 415,25 409,19" fill="var(--st-accent)"/>
+                <polygon points="665,13 671,19 665,25 659,19" fill="var(--st-accent)"/>
+                <polygon points="920,13 926,19 920,25 914,19" fill="var(--st-accent)"/>
+              </svg>
+            </div>
+
+            <!-- Composable extensions bar -->
+            <div class="st-card" style="height:164px;padding:20px 24px;display:flex;flex-direction:column;justify-content:space-between;">
+              <div style="display:flex;align-items:center;gap:10px;">
+                ${E.svgIcon('layers', 20, 'var(--st-accent-hi)')}
+                <span class="st-mono" style="font-size:19px;font-weight:600;letter-spacing:0.06em;color:var(--st-ink);">ISOLATED EXTENSIONS</span>
+              </div>
+
+              <div style="display:grid;grid-template-columns:1.06fr 0.98fr 1.18fr 0.98fr 0.80fr;gap:12px;">
+                <div class="st-well" style="padding:16px 14px;display:flex;align-items:center;justify-content:center;gap:9px;">
+                  <span style="width:9px;height:9px;border-radius:50%;background:var(--st-accent);flex-shrink:0;"></span>
+                  <span style="font-size:20px;font-weight:500;color:var(--st-ink);white-space:nowrap;">Claims vs. facts</span>
+                </div>
+                <div class="st-well" style="padding:16px 14px;display:flex;align-items:center;justify-content:center;gap:9px;">
+                  <span style="width:9px;height:9px;border-radius:50%;background:var(--st-ok);flex-shrink:0;"></span>
+                  <span style="font-size:20px;font-weight:500;color:var(--st-ink);white-space:nowrap;">Spend budgets</span>
+                </div>
+                <div class="st-well" style="padding:16px 14px;display:flex;align-items:center;justify-content:center;gap:9px;">
+                  <span style="width:9px;height:9px;border-radius:50%;background:var(--st-info);flex-shrink:0;"></span>
+                  <span style="font-size:20px;font-weight:500;color:var(--st-ink);white-space:nowrap;">Package-age gate</span>
+                </div>
+                <div class="st-well" style="padding:16px 14px;display:flex;align-items:center;justify-content:center;gap:9px;">
+                  <span style="width:9px;height:9px;border-radius:50%;background:var(--st-violet);flex-shrink:0;"></span>
+                  <span style="font-size:20px;font-weight:500;color:var(--st-ink);white-space:nowrap;">Deploy guard</span>
+                </div>
+                <div style="border-radius:10px;border:1.8px dashed var(--st-accent-border);background:var(--st-accent-wash);padding:16px 10px;display:flex;align-items:center;justify-content:center;text-align:center;">
+                  <span class="st-mono" style="font-size:19px;font-weight:600;color:var(--st-accent-hi);white-space:nowrap;">+ Your own</span>
+                </div>
+              </div>
+            </div>
+
+          </div>
+        </div>
+      </div>
+    `;
+  },
   scenes: {
     hook(root: HTMLElement, meta: SceneMeta, E: StageEngineApi) {
       const l0 = LS(meta, 0);

@@ -788,7 +788,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     renderChapterControls(mod);
     renderTranscript(mod);
     triggerCrossfade();
-    engine.load(mod, autoplay ? 0 : mod.previewTime);
+    engine.load(mod, autoplay ? 0 : mod.previewTime, { showPoster: !autoplay && Boolean(mod.poster) });
     updateScale();
     initialized = true;
 

@@ -208,7 +208,7 @@ try {
   {
     const { page, close } = await open([1440, 900]);
     for (const [id, expectedSrc, expectedScene] of [
-      ['teaser', '/audio/silo-teaser.m4a', 'computers'],
+      ['teaser', '/audio/silo-teaser.m4a', 'poster'],
       ['overview', '/audio/silo-overview.m4a', 'outside'],
       ['architecture', '/audio/silo-architecture.m4a', 'separation'],
     ]) {

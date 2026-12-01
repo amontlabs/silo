@@ -6,11 +6,6 @@
   letter-spacing: -0.016em;
   color: var(--ink);
 }
-.eyebrow {
-  font: 12px/1.4 var(--mono);
-  color: var(--accent-ink);
-  margin-bottom: 6px;
-}
 
 /* Workshop strip */
 .strip {
@@ -831,7 +826,7 @@
   text-wrap: balance;
 }
 
-/* Section 3: 6-card architectural feature grid (2 x 3) */
+/* Section 3: 4-card architectural primitive grid (2 x 2) + compact spec strip */
 .feat-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -877,6 +872,26 @@
   color: var(--muted);
   text-wrap: pretty;
 }
+.spec-strip {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  padding: 11px var(--gutter);
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+.spec-label {
+  font: 12px/1.4 var(--mono);
+  color: var(--accent-ink);
+  flex-shrink: 0;
+}
+.spec-text {
+  text-wrap: pretty;
+}
 
 /* Section 4: Extensible core & 3 explicit example extensions */
 .ext-subhead {
@@ -915,35 +930,23 @@
   color: var(--ink);
 }
 
-/* Section 5: Go deeper strip */
-.deeper-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 1px;
-  border-top: 1px solid var(--line);
-  background: var(--line);
-}
-.deeper-card {
+/* Section 5: Compact closing strip */
+.closing {
   display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  padding: 20px var(--gutter) 24px;
-  background: var(--paper);
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px 32px;
+  padding: 26px var(--gutter) 28px;
 }
-.deeper-tag {
-  font: 12px/1.4 var(--mono);
-  color: var(--accent-ink);
+.closing-copy {
+  max-width: 520px;
 }
-.deeper-card h3 {
-  margin-top: 6px;
-  font: 19px/1.3 var(--serif);
-  color: var(--ink);
-}
-.deeper-card .card-body {
-  margin-bottom: 16px;
-}
-.deeper-card .button {
-  margin-top: auto;
+.closing-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
 }
 
 /* Inline architectural schematics (pure theme CSS tokens) */
@@ -1137,9 +1140,12 @@
   .cmp-grid,
   .feat-grid,
   .ext-grid,
-  .deeper-grid,
   .notice {
     grid-template-columns: 1fr;
+  }
+  .closing {
+    flex-direction: column;
+    align-items: flex-start;
   }
   .notice {
     row-gap: 4px;
