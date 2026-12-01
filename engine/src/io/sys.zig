@@ -440,6 +440,47 @@ pub fn listDir(gpa: std.mem.Allocator, path: [:0]const u8) ListError![][]u8 {
     return names.toOwnedSlice(gpa);
 }
 
+/// Which of `names` the directory `path` holds, one bit each in their order, when it holds
+/// nothing else and each of them is a regular file; null when it holds anything else. The
+/// directory is opened without following a link, and each entry is looked at without following
+/// one. The read stops at the first entry that is not one of `names`, so a directory of any size
+/// costs at most `names.len + 1` entries read, and nothing is allocated.
+pub fn filesAmong(path: [:0]const u8, names: []const []const u8) OpenError!?u32 {
+    std.debug.assert(names.len <= 32);
+    const fd = try openDir(path);
+    const dir = c.fdopendir(fd) orelse {
+        close(fd);
+        return error.OpenFailed;
+    };
+    // `closedir` closes `fd` too.
+    defer _ = c.closedir(dir);
+    var held: u32 = 0;
+    while (true) {
+        // `readdir` returns null both at the end and on a failure; only errno tells them apart.
+        c._errno().* = 0;
+        const entry = c.readdir(dir) orelse {
+            if (c._errno().* != 0) return error.OpenFailed;
+            return held;
+        };
+        const name_z: [*:0]const u8 = @ptrCast(&entry.name);
+        const name = std.mem.sliceTo(name_z, 0);
+        if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+        const i = for (names, 0..) |n, i| {
+            if (std.mem.eql(u8, n, name)) break i;
+        } else return null;
+        const bit = @as(u32, 1) << @intCast(i);
+        if (held & bit != 0) return null;
+        var st: c.Stat = undefined;
+        const rc = c.fstatat(fd, name_z, &st, c.AT.SYMLINK_NOFOLLOW);
+        if (rc != 0) switch (errnoOf(rc)) {
+            .ACCES, .PERM => return error.AccessDenied,
+            else => return error.OpenFailed,
+        };
+        if (@as(u32, @intCast(st.mode)) & c.S.IFMT != c.S.IFREG) return null;
+        held |= bit;
+    }
+}
+
 pub fn freeNames(gpa: std.mem.Allocator, names: [][]u8) void {
     for (names) |n| gpa.free(n);
     gpa.free(names);
@@ -571,6 +612,7 @@ pub const Sys = struct {
         stat: *const fn (ctx: *anyopaque, path: [:0]const u8) OpenError!Info,
         fstat: *const fn (ctx: *anyopaque, fd: Fd) ReadError!Info,
         listDir: *const fn (ctx: *anyopaque, gpa: std.mem.Allocator, path: [:0]const u8) ListError![][]u8,
+        filesAmong: *const fn (ctx: *anyopaque, path: [:0]const u8, names: []const []const u8) OpenError!?u32,
         lockExclusive: *const fn (ctx: *anyopaque, fd: Fd) LockError!void,
         realpath: *const fn (ctx: *anyopaque, path: [:0]const u8, buf: *[path_max]u8) OpenError![]const u8,
         geteuid: *const fn (ctx: *anyopaque) Uid,
@@ -653,6 +695,10 @@ pub const Sys = struct {
 
     pub fn listDir(s: *const Sys, gpa: std.mem.Allocator, path: [:0]const u8) ListError![][]u8 {
         return s.vtable.listDir(s.ctx, gpa, path);
+    }
+
+    pub fn filesAmong(s: *const Sys, path: [:0]const u8, names: []const []const u8) OpenError!?u32 {
+        return s.vtable.filesAmong(s.ctx, path, names);
     }
 
     pub fn lockExclusive(s: *const Sys, fd: Fd) LockError!void {
@@ -760,6 +806,7 @@ const real_vtable: Sys.VTable = .{
     .stat = Real.stat,
     .fstat = Real.fstat,
     .listDir = Real.listDir,
+    .filesAmong = Real.filesAmong,
     .lockExclusive = Real.lockExclusive,
     .realpath = Real.realpath,
     .geteuid = Real.geteuid,
@@ -826,6 +873,9 @@ const Real = struct {
     }
     fn listDir(_: *anyopaque, gpa: std.mem.Allocator, path: [:0]const u8) ListError![][]u8 {
         return file.listDir(gpa, path);
+    }
+    fn filesAmong(_: *anyopaque, path: [:0]const u8, names: []const []const u8) OpenError!?u32 {
+        return file.filesAmong(path, names);
     }
     fn lockExclusive(_: *anyopaque, fd: Fd) LockError!void {
         return file.lockExclusive(fd);
@@ -894,6 +944,74 @@ test "a directory that cannot be read is neither missing nor empty" {
         error.WriteFailed => @panic("the test directory cannot be given back its mode"),
     };
     try std.testing.expectError(error.AccessDenied, listDir(std.testing.allocator, dir));
+}
+
+extern "c" fn mkfifo(path: [*:0]const u8, mode: c.mode_t) c_int;
+
+test "a directory read for named files stops at the first other entry and follows no link" {
+    const gpa = std.testing.allocator;
+    var dir_buf: PathBuf = undefined;
+    var bytes: [8]u8 = undefined;
+    try randomBytes(&bytes);
+    const dir = try pathZ(&dir_buf, "/tmp/silo-among-{x}", .{std.mem.readInt(u64, &bytes, .little)});
+    try mkdirPrivate(dir);
+    defer {
+        if (listDir(gpa, dir)) |left| {
+            defer freeNames(gpa, left);
+            for (left) |n| {
+                var p_buf: PathBuf = undefined;
+                const p = pathZ(&p_buf, "{s}/{s}", .{ dir, n }) catch continue;
+                if (c.unlink(p.ptr) != 0) _ = c.rmdir(p.ptr);
+            }
+        } else |_| {}
+        _ = c.rmdir(dir.ptr);
+    }
+    const names = [_][]const u8{ "receipt.md", "record.jsonl", "diffs.json" };
+    var p_buf: PathBuf = undefined;
+
+    try std.testing.expectEqual(@as(?u32, 0), try filesAmong(dir, &names));
+    try writeFileAtomic(dir, "record.jsonl", "x");
+    try std.testing.expectEqual(@as(?u32, 0b010), try filesAmong(dir, &names));
+    try writeFileAtomic(dir, "receipt.md", "x");
+    try std.testing.expectEqual(@as(?u32, 0b011), try filesAmong(dir, &names));
+
+    // Not a directory, not there, or reached through a link: never read.
+    try std.testing.expectError(error.AccessDenied, filesAmong(try pathZ(&p_buf, "{s}/receipt.md", .{dir}), &names));
+    try std.testing.expectError(error.NotFound, filesAmong(try pathZ(&p_buf, "{s}/none", .{dir}), &names));
+    var link_buf: PathBuf = undefined;
+    const link = try pathZ(&link_buf, "{s}-link", .{dir});
+    try std.testing.expectEqual(@as(c_int, 0), c.symlink(dir.ptr, link.ptr));
+    defer _ = c.unlink(link.ptr);
+    try std.testing.expectError(error.AccessDenied, filesAmong(link, &names));
+
+    // An entry of a named name that is not a regular file.
+    const third = try pathZ(&p_buf, "{s}/diffs.json", .{dir});
+    try std.testing.expectEqual(@as(c_int, 0), mkfifo(third.ptr, 0o600));
+    try std.testing.expectEqual(@as(?u32, null), try filesAmong(dir, &names));
+    try unlink(third);
+    try std.testing.expectEqual(@as(c_int, 0), c.symlink("receipt.md", third.ptr));
+    try std.testing.expectEqual(@as(?u32, null), try filesAmong(dir, &names));
+    try unlink(third);
+    try mkdirExclusive(third);
+    try std.testing.expectEqual(@as(?u32, null), try filesAmong(dir, &names));
+    try rmdir(third);
+    try std.testing.expectEqual(@as(?u32, 0b011), try filesAmong(dir, &names));
+
+    // A large directory of other files: the first of them ends the read, and the call takes no
+    // allocator, so it allocates nothing whatever the directory holds.
+    for (0..512) |i| {
+        const fd = try open(try pathZ(&p_buf, "{s}/n-{d}", .{ dir, i }), .create_exclusive);
+        close(fd);
+    }
+    try std.testing.expectEqual(@as(?u32, null), try filesAmong(dir, &names));
+
+    // Root reads every directory, whatever its mode.
+    if (geteuid() == 0) return;
+    try chmod(dir, 0);
+    defer chmod(dir, 0o700) catch |err| switch (err) {
+        error.WriteFailed => @panic("the test directory cannot be given back its mode"),
+    };
+    try std.testing.expectError(error.AccessDenied, filesAmong(dir, &names));
 }
 
 test "a size below zero is refused, never read as an empty file" {

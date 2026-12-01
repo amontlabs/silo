@@ -292,9 +292,12 @@ SiloStatus silo_record_verify(SiloClient client, uint64_t computer, SiloBuf *out
  * {"v":2,"kind":"written","data":"<dest_path>"}: a file for Markdown and JSON lines, a directory
  * for a bundle, which needs dest_path and holds receipt.md, record.jsonl with include_record, and
  * diffs.json ({"v":2,"diffs":[...]}) with include_diffs. A bundle is made beside dest_path and
- * put in place in one step. dest_path is absolute, passes through no symbolic link, names no "."
- * or "..", and is not inside the engine's data directory. An export written to a file is not sent again
- * after the connection drops: the call fails with SILO_OUTCOME_UNKNOWN. */
+ * put in place in one step. A directory already at dest_path is replaced only when it is empty
+ * or holds an earlier bundle: receipt.md, perhaps record.jsonl and diffs.json, each a regular
+ * file, and nothing else. Any other directory is left as it is and the call is refused with
+ * SILO_NOT_ALLOWED. dest_path is absolute, passes through no symbolic link, names no "." or
+ * "..", and is not inside the engine's data directory. An export written to a file is not sent
+ * again after the connection drops: the call fails with SILO_OUTCOME_UNKNOWN. */
 SiloStatus silo_receipts_list(SiloClient client, uint64_t computer, SiloOptI64 since_ns, SiloOptI64 until_ns, SiloBuf *out_json);
 SiloStatus silo_receipts_get(SiloClient client, uint64_t receipt, SiloBuf *out_json);
 SiloStatus silo_receipts_get_between(SiloClient client, uint64_t computer, uint64_t from, uint64_t to, SiloBuf *out_json);

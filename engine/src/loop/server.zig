@@ -1471,6 +1471,7 @@ pub const Engine = struct {
                 const b = try receipts.bundle(arena, r, e.include_record, e.include_diffs);
                 writeBundle(self.ops, dest.?, &b) catch |err| switch (err) {
                     error.WriteFailed, error.NameTooLong => return self.refuse(.write_failed),
+                    error.NotAllowed => return self.refuse(.not_allowed),
                 };
             },
         }
@@ -1480,7 +1481,10 @@ pub const Engine = struct {
 
     /// Why an export may not be written at `path`, or null when it may. The path is absolute,
     /// names no `.` or `..`, holds no zero byte, passes through no symbolic link, and is not in
-    /// the engine's data: an export never writes over the engine's own files.
+    /// the engine's data: an export never writes over the engine's own files. A bundle takes the
+    /// place of an empty directory or of an earlier bundle (`takesABundle`), and never of a
+    /// directory that holds anything else, which the swap would hide and whose files named as a
+    /// bundle's it would remove.
     fn unsafeDest(self: *const Engine, path: []const u8, format: api.ExportFormat) ?api.ErrorCode {
         if (path.len < 2 or path[0] != '/' or path[path.len - 1] == '/') return .invalid_input;
         if (std.mem.indexOfScalar(u8, path, 0) != null) return .invalid_input;
@@ -1529,6 +1533,7 @@ pub const Engine = struct {
                     for (data_ids[0..data_depth]) |d| {
                         if (info.sameFile(d)) return .not_allowed;
                     }
+                    if (!takesABundle(self.ops, prefix)) return .not_allowed;
                 },
                 .file => if (at != path.len) return .invalid_input else switch (format) {
                     .bundle => return .invalid_input,
@@ -1540,6 +1545,21 @@ pub const Engine = struct {
     }
 };
 
+/// The files a bundle may hold. Every bundle holds the first.
+const bundle_files = [_][]const u8{ "receipt.md", "record.jsonl", "diffs.json" };
+
+/// Whether a bundle may take the place of the directory `dir`: it is empty, or it holds an
+/// earlier bundle, `receipt.md` and perhaps the other files a bundle holds, each a regular file
+/// and nothing else. A directory reached through a link, or that cannot be read, never may. The
+/// read stops at the first entry that is not a bundle's, so a large directory costs little.
+fn takesABundle(ops: *const sys.Sys, dir: [:0]const u8) bool {
+    comptime std.debug.assert(std.mem.eql(u8, bundle_files[0], "receipt.md"));
+    const held = ops.filesAmong(dir, &bundle_files) catch |err| switch (err) {
+        error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return false,
+    } orelse return false;
+    return held == 0 or held & 1 != 0;
+}
+
 /// Writes one exported file, as the user who runs the engine; only that user may read it.
 fn writeExportFile(ops: *const sys.Sys, dir: []const u8, name: []const u8, text: []const u8) (sys.WriteError || error{NameTooLong})!void {
     var buf: sys.PathBuf = undefined;
@@ -1548,7 +1568,12 @@ fn writeExportFile(ops: *const sys.Sys, dir: []const u8, name: []const u8, text:
 
 /// Writes a bundle's files into a new directory beside `dest`, flushed, then puts it at `dest`
 /// in one rename or swap: a reader sees the old bundle or the new, never a mix of the two.
-fn writeBundle(ops: *const sys.Sys, dest: []const u8, b: *const receipts.Bundle) (sys.WriteError || error{NameTooLong})!void {
+///
+/// What the swap took from `dest` is checked again: something else may have come there since
+/// `unsafeDest` looked. Anything but an empty directory or an earlier bundle is swapped back to
+/// `dest` and the new bundle removed, as `NotAllowed`. Should that swap back fail, what was at
+/// `dest` stays beside it under the new directory's name and is never removed.
+fn writeBundle(ops: *const sys.Sys, dest: []const u8, b: *const receipts.Bundle) (sys.WriteError || error{ NameTooLong, NotAllowed })!void {
     const parent = std.fs.path.dirname(dest).?;
     var name_buf: [96]u8 = undefined;
     const staging_name = ops.uniqueName(&name_buf, ".silo-export-") catch |err| switch (err) {
@@ -1566,20 +1591,32 @@ fn writeBundle(ops: *const sys.Sys, dest: []const u8, b: *const receipts.Bundle)
     try ops.flushDir(staging);
     var dest_buf: sys.PathBuf = undefined;
     const dz = try sys.pathZ(&dest_buf, "{s}", .{dest});
+    var parent_buf: sys.PathBuf = undefined;
+    const pz = try sys.pathZ(&parent_buf, "{s}", .{parent});
     const how = try ops.renameOrSwap(staging, dz);
     placed = true;
-    var parent_buf: sys.PathBuf = undefined;
-    try ops.flushDir(try sys.pathZ(&parent_buf, "{s}", .{parent}));
     switch (how) {
-        .renamed => {},
-        // The old bundle is now where the new one was made.
-        .swapped => removeStaging(ops, staging),
+        .renamed => try ops.flushDir(pz),
+        .swapped => {
+            // What was at `dest` is now where the new bundle was made.
+            if (!takesABundle(ops, staging)) {
+                _ = try ops.renameOrSwap(staging, dz);
+                removeStaging(ops, staging);
+                try ops.flushDir(pz);
+                return error.NotAllowed;
+            }
+            // The old bundle is removed even when the flush fails, so that nothing is left
+            // beside `dest`.
+            const flushed = ops.flushDir(pz);
+            removeStaging(ops, staging);
+            try flushed;
+        },
     }
 }
 
 /// Removes a directory of exported files the engine made, and the files in it.
 fn removeStaging(ops: *const sys.Sys, dir: [:0]const u8) void {
-    for ([_][]const u8{ "receipt.md", "record.jsonl", "diffs.json" }) |name| {
+    for (bundle_files) |name| {
         var buf: sys.PathBuf = undefined;
         const p = sys.pathZ(&buf, "{s}/{s}", .{ dir, name }) catch |err| switch (err) {
             error.NameTooLong => continue,
@@ -1918,6 +1955,9 @@ fn readsLife(gpa: std.mem.Allocator) !void {
         .{ .receipts = .{ .get = across } },
         .{ .receipts = .{ .@"export" = .{ .target = across, .format = .markdown, .include_record = true, .include_diffs = true, .dest_path = null } } },
         .{ .receipts = .{ .@"export" = .{ .target = across, .format = .jsonl, .include_record = true, .include_diffs = false, .dest_path = null } } },
+        // A bundle written, then written again over the earlier one, which is listed first.
+        .{ .receipts = .{ .@"export" = .{ .target = .{ .by_id = receipt }, .format = .bundle, .include_record = true, .include_diffs = true, .dest_path = try api.Path.init("/out") } } },
+        .{ .receipts = .{ .@"export" = .{ .target = across, .format = .bundle, .include_record = true, .include_diffs = false, .dest_path = try api.Path.init("/out") } } },
     };
     for (&reads) |*read_call| {
         switch (try e.answer(read_call)) {
@@ -2257,4 +2297,53 @@ test "a lineage whose records do not agree is damage, and one written before par
 
 test "lineages read across records the test wrote, every allocation failed" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, lineageReads, .{});
+}
+
+/// Fails unless `dir` holds exactly `want`, by name in order.
+fn expectEntries(ops: *const sys.Sys, dir: [:0]const u8, want: []const []const u8) !void {
+    const names = try ops.listDir(std.testing.allocator, dir);
+    defer sys.freeNames(std.testing.allocator, names);
+    try std.testing.expectEqual(want.len, names.len);
+    for (names, want) |n, w| try std.testing.expectEqualStrings(w, n);
+}
+
+test "a bundle stays only in the place of an empty directory or of an earlier bundle" {
+    var sim: io.sim_sys.SimSys = .init(std.testing.allocator, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    var md = "new\n".*;
+    const b: receipts.Bundle = .{ .receipt_md = &md, .record_jsonl = null, .diffs_json = null };
+
+    // What came to the path after `unsafeDest` looked is swapped back as it was, and nothing
+    // staged is left beside it: a directory of the user's, and one that holds a file named as a
+    // bundle's but no receipt.
+    for ([_][]const u8{ "/a/out/notes.txt", "/b/out/record.jsonl" }) |mine| {
+        sim.writeDurable(mine, "mine\n");
+        const out = std.fs.path.dirname(mine).?;
+        var out_buf: sys.PathBuf = undefined;
+        const out_z = try sys.pathZ(&out_buf, "{s}", .{out});
+        try std.testing.expectError(error.NotAllowed, writeBundle(&ops, out, &b));
+        try std.testing.expectEqualStrings("mine\n", sim.contents(mine).?);
+        try expectEntries(&ops, out_z, &.{std.fs.path.basename(mine)});
+        var parent_buf: sys.PathBuf = undefined;
+        try expectEntries(&ops, try sys.pathZ(&parent_buf, "{s}", .{std.fs.path.dirname(out).?}), &.{"out"});
+    }
+
+    // An earlier bundle is replaced, and removed.
+    sim.writeDurable("/c/out/receipt.md", "old\n");
+    sim.writeDurable("/c/out/diffs.json", "old\n");
+    try writeBundle(&ops, "/c/out", &b);
+    try expectEntries(&ops, "/c/out", &.{"receipt.md"});
+    try std.testing.expectEqualStrings("new\n", sim.contents("/c/out/receipt.md").?);
+    try expectEntries(&ops, "/c", &.{"out"});
+
+    // The earlier bundle is removed even when the flush after the swap fails. The flushes of
+    // this write: the receipt's, the new directory's, then its parent's.
+    sim.writeDurable("/d/out/receipt.md", "old\n");
+    sim.fault = .{ .at = sim.op_calls.get(.flush_dir) + 3, .op = .flush_dir, .effect = .fail };
+    try std.testing.expectError(error.WriteFailed, writeBundle(&ops, "/d/out", &b));
+    try std.testing.expect(sim.struck);
+    try std.testing.expectEqualStrings("new\n", sim.contents("/d/out/receipt.md").?);
+    try expectEntries(&ops, "/d", &.{"out"});
+    try sim.expectNoLeaks();
 }

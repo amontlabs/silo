@@ -548,6 +548,15 @@ test "a call sent again after the engine stopped mid-call is carried out once" {
     try r.stop(gpa);
 }
 
+extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+
+/// Fails if a directory a bundle was made in is left beside `dir`'s entries.
+fn expectNothingStaged(dir: [:0]const u8) !void {
+    const names = try sys.listDir(gpa, dir);
+    defer sys.freeNames(gpa, names);
+    for (names) |n| try testing.expect(!std.mem.startsWith(u8, n, ".silo-export-"));
+}
+
 test "a receipt exports from the C interface as the engine renders it" {
     try begin();
     defer endChecked();
@@ -566,6 +575,7 @@ test "a receipt exports from the C interface as the engine renders it" {
     const main = acc.computer;
     try support.waitIdle(tmp.path());
     try expectOk(silo.silo_checkpoints_create(a, main, str("before"), &acc));
+    const first = acc.checkpoint;
     try support.waitIdle(tmp.path());
     try expectOk(silo.silo_network_allow_host(a, main, str("pypi.org"), &acc));
     try support.waitIdle(tmp.path());
@@ -643,6 +653,124 @@ test "a receipt exports from the C interface as the engine renders it" {
     for ([_][]const u8{ "record.jsonl", "diffs.json" }) |name| {
         _ = try sys.stat(try sys.pathZ(&file_buf, "{s}/{s}", .{ dest, name }));
     }
+
+    // A bundle takes the place of an empty directory or of an earlier bundle, never of a
+    // directory that holds anything else: the swap would hide it and remove its files named as a
+    // bundle's. Exported by receipt or between two checkpoints, the directory stays as it was.
+    const Kept = enum { file, directory, link };
+    const kept = [_]struct { name: []const u8, kind: Kept }{
+        .{ .name = "notes.txt", .kind = .file },
+        .{ .name = "sub", .kind = .directory },
+        .{ .name = "diffs.json", .kind = .directory },
+        .{ .name = "receipt.md", .kind = .link },
+    };
+    for (kept, 0..) |k, i| {
+        var name_buf: [32]u8 = undefined;
+        var held_buf: sys.PathBuf = undefined;
+        const held = try out_dir.sub(&held_buf, try std.fmt.bufPrint(&name_buf, "held-{d}", .{i}));
+        try sys.mkdirExclusive(held);
+        // A file of the user's beside what is kept, named as a bundle's.
+        try sys.writeFileAtomic(held, "record.jsonl", "mine\n");
+        var entry_buf: sys.PathBuf = undefined;
+        const entry = try sys.pathZ(&entry_buf, "{s}/{s}", .{ held, k.name });
+        switch (k.kind) {
+            .file => try sys.writeFileAtomic(held, k.name, "mine\n"),
+            .directory => try sys.mkdirExclusive(entry),
+            .link => try testing.expectEqual(@as(c_int, 0), std.c.symlink("record.jsonl", entry.ptr)),
+        }
+        try expectCode(@backingInt(api.ErrorCode.not_allowed), silo.silo_receipts_export(a, second, h.SILO_EXPORT_BUNDLE, true, true, str(held), &out));
+        try expectCode(@backingInt(api.ErrorCode.not_allowed), silo.silo_receipts_export_between(a, main, first, second, h.SILO_EXPORT_BUNDLE, true, true, str(held), &out));
+        const names = try sys.listDir(gpa, held);
+        defer sys.freeNames(gpa, names);
+        try testing.expectEqual(@as(usize, 2), names.len);
+        const mine = try sys.readFileAlloc(gpa, try sys.pathZ(&file_buf, "{s}/record.jsonl", .{held}), 1 << 10);
+        defer gpa.free(mine);
+        try testing.expectEqualStrings("mine\n", mine);
+        if (k.kind == .file) {
+            const notes = try sys.readFileAlloc(gpa, entry, 1 << 10);
+            defer gpa.free(notes);
+            try testing.expectEqualStrings("mine\n", notes);
+        }
+        const info = try sys.stat(entry);
+        try testing.expectEqual(@as(sys.Info.Kind, switch (k.kind) {
+            .file => .file,
+            .directory => .directory,
+            .link => .symlink,
+        }), info.kind);
+    }
+    try expectNothingStaged(out_dir.path());
+    // A directory that holds files named as a bundle's but no receipt.md, one that cannot be
+    // read, and one whose receipt.md is not a regular file are not earlier bundles.
+    {
+        var only_buf: sys.PathBuf = undefined;
+        const only = try out_dir.sub(&only_buf, "only-record");
+        try sys.mkdirExclusive(only);
+        try sys.writeFileAtomic(only, "record.jsonl", "mine\n");
+        try expectCode(@backingInt(api.ErrorCode.not_allowed), silo.silo_receipts_export(a, second, h.SILO_EXPORT_BUNDLE, true, true, str(only), &out));
+        const mine = try sys.readFileAlloc(gpa, try sys.pathZ(&file_buf, "{s}/record.jsonl", .{only}), 1 << 10);
+        defer gpa.free(mine);
+        try testing.expectEqualStrings("mine\n", mine);
+        const names = try sys.listDir(gpa, only);
+        defer sys.freeNames(gpa, names);
+        try testing.expectEqual(@as(usize, 1), names.len);
+    }
+    // Root reads every directory, whatever its mode.
+    if (sys.geteuid() != 0) {
+        var shut_buf: sys.PathBuf = undefined;
+        const shut = try out_dir.sub(&shut_buf, "unreadable");
+        try sys.mkdirExclusive(shut);
+        try sys.chmod(shut, 0);
+        defer sys.chmod(shut, 0o700) catch |err| switch (err) {
+            error.WriteFailed => @panic("the test directory cannot be given back its mode"),
+        };
+        try expectCode(@backingInt(api.ErrorCode.not_allowed), silo.silo_receipts_export(a, second, h.SILO_EXPORT_BUNDLE, false, false, str(shut), &out));
+    }
+    {
+        var fifo_dir_buf: sys.PathBuf = undefined;
+        const fifo_dir = try out_dir.sub(&fifo_dir_buf, "fifo");
+        try sys.mkdirExclusive(fifo_dir);
+        var fifo_buf: sys.PathBuf = undefined;
+        const fifo = try sys.pathZ(&fifo_buf, "{s}/receipt.md", .{fifo_dir});
+        try testing.expectEqual(@as(c_int, 0), mkfifo(fifo.ptr, 0o600));
+        try expectCode(@backingInt(api.ErrorCode.not_allowed), silo.silo_receipts_export(a, second, h.SILO_EXPORT_BUNDLE, false, false, str(fifo_dir), &out));
+        try testing.expectEqual(sys.Info.Kind.other, (try sys.stat(fifo)).kind);
+    }
+    try expectNothingStaged(out_dir.path());
+    // An empty directory takes a bundle, by receipt and between two checkpoints.
+    for (0..2) |i| {
+        var name_buf: [32]u8 = undefined;
+        var empty_buf: sys.PathBuf = undefined;
+        const empty = try out_dir.sub(&empty_buf, try std.fmt.bufPrint(&name_buf, "empty-{d}", .{i}));
+        try sys.mkdirExclusive(empty);
+        if (i == 0) {
+            try expectOk(silo.silo_receipts_export(a, second, h.SILO_EXPORT_BUNDLE, false, false, str(empty), &out));
+        } else {
+            try expectOk(silo.silo_receipts_export_between(a, main, first, second, h.SILO_EXPORT_BUNDLE, false, false, str(empty), &out));
+        }
+        try expectOk(silo.silo_buf_free(&out));
+        _ = try sys.stat(try sys.pathZ(&file_buf, "{s}/receipt.md", .{empty}));
+    }
+    try expectNothingStaged(out_dir.path());
+    // A file or a link at the path is never written over by a bundle.
+    try sys.writeFileAtomic(out_dir.path(), "plain", "mine\n");
+    var plain_buf: sys.PathBuf = undefined;
+    const plain = try out_dir.sub(&plain_buf, "plain");
+    try expectCode(@backingInt(api.ErrorCode.invalid_input), silo.silo_receipts_export(a, second, h.SILO_EXPORT_BUNDLE, false, false, str(plain), &out));
+    {
+        const mine = try sys.readFileAlloc(gpa, plain, 1 << 10);
+        defer gpa.free(mine);
+        try testing.expectEqualStrings("mine\n", mine);
+    }
+    var link_buf: sys.PathBuf = undefined;
+    const link = try out_dir.sub(&link_buf, "link");
+    try testing.expectEqual(@as(c_int, 0), std.c.symlink(dest.ptr, link.ptr));
+    try expectCode(@backingInt(api.ErrorCode.not_allowed), silo.silo_receipts_export(a, second, h.SILO_EXPORT_BUNDLE, false, false, str(link), &out));
+    try testing.expectEqual(sys.Info.Kind.symlink, (try sys.stat(link)).kind);
+    // The bundle the link points to keeps every file of its last export.
+    for ([_][]const u8{ "receipt.md", "record.jsonl", "diffs.json" }) |name| {
+        try testing.expectEqual(sys.Info.Kind.file, (try sys.stat(try sys.pathZ(&file_buf, "{s}/{s}", .{ dest, name }))).kind);
+    }
+    try expectNothingStaged(out_dir.path());
     try expectCode(@backingInt(api.ErrorCode.unknown_receipt), silo.silo_receipts_export(a, 99, h.SILO_EXPORT_MARKDOWN, false, false, no_str, &out));
     stopped = true;
     try r.stop(gpa);
