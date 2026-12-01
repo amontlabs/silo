@@ -146,6 +146,19 @@ import Testing
         ])
     }
 
+    /// A fork recorded by protocol v1 names its checkpoint and not its parent computer: it is
+    /// still said to be a fork (`old-records-stay-readable`).
+    @Test func aFirstVersionForkInTheRecordIsAFork() {
+        let legacy = Wire.recordLine(
+            seq: 1, history: Self.h, eventSeq: 1, computer: 4, timeNs: 1_764_000_000_000_000_000, kind: "computer_added",
+            fields: ["computer_id": 4, "name": "old", "role": "fork", "state": "setting_up", "network_mode": "open",
+                     "parent_checkpoint": 11, "op": NSNull()])
+        let entries = HistoryBuilder.build(
+            recordItems: HistoryBuilder.recordItems([legacy]), liveEvents: [],
+            projection: Wire.projection(FakeState(history: Self.h, seq: 1)), names: [:])
+        #expect(entries.map(\.title) == ["Forked old from checkpoint #11"])
+    }
+
     /// Lines of several computers' records come in the engine's order, whatever their clocks.
     @Test func recordsOfSeveralComputersFollowTheEnginesOrder() {
         func line(_ seq: UInt64, computer: UInt64, timeNs: Int64, _ kind: String, _ fields: [String: Any]) -> RecordLine {

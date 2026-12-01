@@ -208,7 +208,10 @@ public struct RecordLine: Hashable, Sendable {
         let wrapped: JSONValue = .object(["kind": .string(kind.rawValue), "data": .object(data)])
         do {
             let bytes = try JSONEncoder().encode(wrapped)
-            return try SiloJSON.decoder().decode(SiloEvent.self, from: bytes)
+            // A fork recorded by protocol v1 names its checkpoint only; it is still read.
+            let decoder = SiloJSON.decoder()
+            decoder.userInfo[ParentFields.firstVersionForks] = true
+            return try decoder.decode(SiloEvent.self, from: bytes)
         } catch {
             throw .decodingFailed("RecordLine \(seq) event: \(SiloJSON.describe(error))")
         }

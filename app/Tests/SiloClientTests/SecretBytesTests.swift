@@ -60,6 +60,26 @@ import Testing
         #expect(secret.isWiped)
     }
 
+    /// A secret wiped or handed on from inside its own write stays spent when the write returns:
+    /// the zeros, or bytes written after the wipe, are never taken for a secret.
+    @Test func aSecretSpentDuringItsWriteStaysSpent() {
+        for spend in [{ (s: SecretBytes) in s.wipe() }, { s in _ = try? s.consumeAndWipe { (_) throws(SiloError) -> Void in } }] {
+            let secret = SecretBytes(count: 4)
+            secret.withMutableBytes { bytes in
+                bytes.copyBytes(from: [1, 2, 3, 4])
+                spend(secret)
+                bytes.copyBytes(from: [5, 6, 7, 8])
+            }
+            #expect(secret.isWiped)
+            #expect(Self.allZero(secret))
+            var ran = false
+            #expect(throws: SiloError.failed(.invalidArgument, message: "secret was already wiped")) {
+                try secret.consumeAndWipe { (_) throws(SiloError) -> Void in ran = true }
+            }
+            #expect(!ran)
+        }
+    }
+
     /// Once handed on or wiped, a secret is spent: a later write gets no bytes and leaves it
     /// wiped.
     @Test func aSpentSecretCannotBeFilledAgain() throws {

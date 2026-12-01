@@ -65,8 +65,8 @@ public final class SecretBytes: @unchecked Sendable {
     /// Writes the bytes in place. The pointer is valid only inside `body`.
     ///
     /// The value is filled only once `body` returns, and only if it holds at least one byte. If
-    /// `body` throws, the bytes are wiped and the value is spent. A spent value is never written
-    /// again: `body` gets no bytes, and the value stays spent.
+    /// `body` throws, or spends the value itself, the bytes are wiped and the value is spent. A
+    /// spent value is never written again: `body` gets no bytes, and the value stays spent.
     public func withMutableBytes<R, E: Error>(_ body: (UnsafeMutableRawBufferPointer) throws(E) -> R) throws(E) -> R {
         lock.lock()
         defer { lock.unlock() }
@@ -75,7 +75,13 @@ public final class SecretBytes: @unchecked Sendable {
         }
         do throws(E) {
             let result = try body(storage)
-            if storage.count > 0 { phase = .filled }
+            // `body` may have spent the value itself, through `wipe()` or `consumeAndWipe`: it
+            // stays spent, and anything written after that is wiped.
+            if phase == .spent {
+                Self.zero(storage)
+            } else if storage.count > 0 {
+                phase = .filled
+            }
             return result
         } catch {
             Self.zero(storage)

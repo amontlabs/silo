@@ -219,8 +219,7 @@ public final class LiveSiloClient: SiloClientProtocol {
 
     public func secretsAdd(name: String, allowedHosts: [String], value: SecretBytes) throws(SiloError) -> SiloAcceptedResult {
         // The bytes are wiped on every way out: here when the handle is closed, else inside
-        // `consumeAndWipe`, under its lock, whatever the call does. Nothing wipes them after
-        // that lock is let go, when they may already hold another secret.
+        // `consumeAndWipe`, under its lock, whatever the call does.
         let raw: UInt64
         do {
             raw = try handle.openRaw()

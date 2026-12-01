@@ -96,6 +96,24 @@ func onSmallStack<T: Sendable>(_ body: @escaping @Sendable () -> T) -> T? {
         #expect(report.is == .report && report.kind == .report)
     }
 
+    /// A `computer_added` line of protocol v1 names a fork's checkpoint and never its parent
+    /// computer (`engine/src/loop/server.zig`, `originOf`). The record still reads it as a fork;
+    /// a live event with half a parent is still refused, and so is a record line naming the
+    /// parent computer without its checkpoint, or naming it as null, which the engine never wrote.
+    @Test func aFirstVersionForkNamesOnlyItsCheckpoint() throws {
+        let source = #"{"engine_event":3,"history":"\#(Self.history)"}"#
+        let base = #","computer_id":4,"name":"old","role":"fork","state":"setting_up","network_mode":"open","op":null"#
+        let legacy = try RecordLine.decode(line: Self.line(source: source, kind: "computer_added", fields: base + #","parent_checkpoint":11"#))
+        #expect(try legacy.engineEvent() == .computerAdded(.init(
+            computer: 4, name: "old", state: .settingUp, networkMode: .open, parentComputer: nil, parentCheckpoint: 11, op: nil)))
+        for parent in [#","parent_computer":1"#, #","parent_computer":1,"parent_checkpoint":null"#, #","parent_computer":null,"parent_checkpoint":11"#] {
+            let line = try RecordLine.decode(line: Self.line(source: source, kind: "computer_added", fields: base + parent))
+            #expect(throws: SiloError.self, "\(parent)") { try line.engineEvent() }
+        }
+        let live = #"{"seq":3,"ends_input":true,"event":{"kind":"computer_added","data":{"computer":4,"name":"old","state":"setting_up","network_mode":"open","parent_checkpoint":11,"op":null}}}"#
+        #expect(throws: SiloError.self) { try FollowResult.decodeEvents(Data(#"{"v":2,"events":[\#(live)]}"#.utf8)) }
+    }
+
     @Test func onlyAnEventsOwnKindFieldIsRenamedBack() throws {
         // `port_kind` on a line that is not `port_opening` is not taken for the event's kind.
         let started = try RecordLine.decode(line: Self.line(

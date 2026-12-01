@@ -137,13 +137,23 @@ extension ComputerRow {
 /// Reads `parent_computer` and `parent_checkpoint`. The engine writes both for a fork and neither
 /// for a computer set up from nothing (`engine/src/core/invariants.zig`): one without the other
 /// is refused, so no computer read names half a parent.
+///
+/// A decoder whose `userInfo` sets `firstVersionForks` also reads the `computer_added` lines a
+/// record kept from protocol v1, which name a fork's checkpoint and leave out `parent_computer`
+/// (`engine/src/loop/server.zig`, `originOf`). Only that shape is let through: a parent computer
+/// without its checkpoint, or one named as null beside a checkpoint, was never written.
 enum ParentFields {
     private enum Keys: String, CodingKey { case parentComputer, parentCheckpoint }
+
+    static let firstVersionForks = CodingUserInfoKey(rawValue: "silo.parentFields.firstVersionForks")!
 
     static func decode(_ decoder: any Decoder) throws -> (computer: UInt64?, checkpoint: UInt64?) {
         let c = try decoder.container(keyedBy: Keys.self)
         let computer = try c.decodeIfPresent(UInt64.self, forKey: .parentComputer)
         let checkpoint = try c.decodeIfPresent(UInt64.self, forKey: .parentCheckpoint)
+        if decoder.userInfo[firstVersionForks] as? Bool == true, checkpoint != nil, !c.contains(.parentComputer) {
+            return (nil, checkpoint)
+        }
         guard (computer == nil) == (checkpoint == nil) else {
             throw DecodingError.dataCorruptedError(
                 forKey: .parentCheckpoint, in: c, debugDescription: "parent computer and checkpoint differ in presence")
