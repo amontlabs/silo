@@ -346,15 +346,17 @@ final class AppKitTracerBridge {
         ])
     }
 
-    /// A click on a panel's backdrop. It is noted before the panel is asked to close, so a panel
-    /// is open for every real tap: one with none open landed on a backdrop that is still there
-    /// while it fades out or after it.
+    /// A click on a panel's backdrop. It is noted before the panel is asked to close, so the
+    /// tapped backdrop must belong to the open panel: a tap with none open, or for another panel
+    /// that is fading out after a switch, landed on a stale overlay.
     func noteBackdropTap(panel id: String?) {
         guard let tracer else { return }
+        let openPanel = shell?.panel
         tracer.record(category: .panel, name: "panel.backdropTap", fields: ["id": id ?? "none"])
+        let matchesOpen = openPanel != nil && id != nil && id == openPanel?.accessibilityIdentifier
         tracer.assert(
-            shell?.panel != nil, kind: .staleOverlayHit, "a click landed on a panel's backdrop with no panel open",
-            fields: ["id": id ?? "none", "trigger": "backdropTap"])
+            matchesOpen, kind: .staleOverlayHit, "a click landed on a backdrop that does not belong to the open panel",
+            fields: ["id": id ?? "none", "openPanel": openPanel?.traceName ?? "none", "trigger": "backdropTap"])
     }
 
     /// Where the top bar's control `id` is, in SwiftUI's global space; nil once it is gone.
@@ -930,6 +932,15 @@ extension ShellPanel {
         case .newComputer: "newComputer"
         case .secrets: "secrets"
         case .jumpTo: "jumpTo"
+        }
+    }
+
+    /// The accessibility identifier of the panel's view and backdrop.
+    var accessibilityIdentifier: String {
+        switch self {
+        case .newComputer: SiloAccessibilityID.panelNewComputer
+        case .secrets: SiloAccessibilityID.panelSecrets
+        case .jumpTo: SiloAccessibilityID.panelJumpTo
         }
     }
 }

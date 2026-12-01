@@ -404,6 +404,11 @@ private func sigusr1Disposition() -> Int {
         shell.panel = nil
         bridge.noteBackdropTap(panel: SiloAccessibilityID.panelSecrets)
         #expect(kinds(tracer) == [.staleOverlayHit])
+
+        // A tap on an outgoing panel's backdrop after another panel opened is also caught.
+        shell.panel = .jumpTo
+        bridge.noteBackdropTap(panel: SiloAccessibilityID.panelSecrets)
+        #expect(kinds(tracer) == [.staleOverlayHit, .staleOverlayHit])
         window.close()
     }
 

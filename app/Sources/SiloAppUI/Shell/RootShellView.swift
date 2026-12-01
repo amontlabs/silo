@@ -358,7 +358,7 @@ private struct OverviewPill: View {
                 Text("Overview")
                 if waiting > 0 {
                     StatusBadge(text: "\(waiting)", tone: .attention, filled: true)
-                        .transition(PanelFade())
+                        .transition(.opacity)
                 }
             }
         }
@@ -634,14 +634,14 @@ private struct ShellBanners: View {
         VStack(spacing: 0) {
             if store.projection != nil, !store.connectionState.isLive, !unknownSaysIt {
                 ConnectionBanner(store: store)
-                    .transition(PanelFade())
+                    .transition(.opacity)
             }
             if let first = unknown.first {
                 // While disconnected nothing is being read, so nothing turns.
                 ShellBanner(busy: !isDisconnected) {
                     Text(Self.unknownText(first, more: unknown.count - 1, store: store))
                 }
-                .transition(PanelFade())
+                .transition(.opacity)
             }
         }
         .siloAnimation(Motion.select, value: store.connectionState)
