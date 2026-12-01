@@ -279,6 +279,7 @@ func headerErrorCodes() -> [(name: String, raw: Int32)] {
         ("protocol_violation", SILO_PROTOCOL_VIOLATION),
         ("invalid_buffer", SILO_INVALID_BUFFER),
         ("socket_path_too_long", SILO_SOCKET_PATH_TOO_LONG),
+        ("history_changed", SILO_HISTORY_CHANGED),
     ]
     return codes.map { ($0.0, Int32($0.1.rawValue)) }
 }

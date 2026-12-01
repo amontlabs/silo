@@ -5,8 +5,10 @@ import Testing
 @testable import SiloAppCore
 
 // The protocol of the `## Protocol model` notes of `plan/views/features/mac-app.md`, checked on
-// the real store against `FakeEngine`. Each row of its table has a test below, and the seeded
-// model-based test runs every fault in random order, checking every row after every step.
+// the real store against `FakeEngine`: the store's model, and the model of one handle pinned to
+// the history it opened on (`ClientHistoryPinning`). Each row of their tables has a test below,
+// and the seeded model-based test runs every fault in random order, checking every row after
+// every step.
 
 struct TimedOut: Error, CustomStringConvertible {
     let description: String
@@ -82,6 +84,7 @@ final class Harness {
     /// on its way.
     func checkConverged() {
         #expect(violations.isEmpty, "\(violations)")
+        checkNoCrossHistoryMutation()
         let running = Set(engine.runningOps)
         for action in store.pendingActions {
             switch action.phase {
@@ -99,7 +102,14 @@ final class Harness {
         checkCaches()
     }
 
-    /// AuxCacheMatchesHistory: every read kept is of the history shown.
+    /// NoCrossHistoryMutation: no call of the store was carried out in another history than the
+    /// one its connection was opened in, the one the store showed when it was asked.
+    func checkNoCrossHistoryMutation() {
+        #expect(engine.crossHistoryCalls == 0, "a call was carried out in another history")
+    }
+
+    /// AuxCacheMatchesHistory and NoCrossHistoryReadCommit: every read kept is of the history
+    /// shown.
     func checkCaches() {
         guard let p = store.projection else { return }
         if let status = store.engineStatus.value {
@@ -110,10 +120,10 @@ final class Harness {
                 #expect(head.hash.hasPrefix(p.history), "record head of computer \(c) from another history")
             }
         }
-        let generation = engine.generation
         for (c, rows) in store.checkpointsByComputer {
             for row in rows.value ?? [] {
-                #expect(row.id >> 32 == generation, "checkpoint \(row.id) of computer \(c) from another history")
+                // A checkpoint's id holds the number of the history it was taken in.
+                #expect(Wire.historyHex(row.id >> 32) == p.history, "checkpoint \(row.id) of computer \(c) from another history")
             }
         }
         for (c, log) in store.recordsByComputer {
@@ -309,13 +319,17 @@ final class Harness {
     }
 
     /// An outcome that becomes unknown after a replacement connection was already open settles
-    /// only on a connection opened after it; one that becomes unknown while the engine is down
-    /// waits for the next connection.
+    /// only on a connection opened after it; one that becomes unknown while the engine is down,
+    /// as the crash closes the connection under the call, waits for the next connection.
     @Test func anOutcomeUnknownDuringReconnectionResolvesOnTheNewConnection() async throws {
         let h = Harness()
         try await h.start()
         let c = try await computer(h)
-        h.engine.locked { h.engine.holdActions = true }
+        // The answer, that the outcome is unknown, comes back only after the replacement is live.
+        h.engine.locked {
+            h.engine.holdActions = true
+            h.engine.lateAnswers = true
+        }
         let store = h.store
         let first = Task { @MainActor in await store.perform(.createCheckpoint(computer: c)) }
         try await h.eventually("call held") { h.engine.locked { h.engine.actionsWaiting } == 1 }
@@ -332,16 +346,16 @@ final class Harness {
         #expect(h.store.pendingActions.isEmpty)
         try await h.converge("after the late answer")
 
-        // The engine goes down while the call waits.
+        // The engine goes down while the call waits for its answer: the crash closes the
+        // connection, which wakes the call with an unknown outcome.
         h.engine.finishAll()
         try await h.converge("first checkpoint finished")
+        h.engine.locked { h.engine.lateAnswers = false }
         let second = Task { @MainActor in await store.perform(.createCheckpoint(computer: c)) }
         try await h.eventually("call held") { h.engine.locked { h.engine.actionsWaiting } == 1 }
         h.engine.crash()
-        try await h.eventually("disconnected") { h.disconnected }
-        h.engine.locked { h.engine.armOutcomeUnknown = true }
-        h.engine.releaseActions()
         _ = await second.value
+        try await h.eventually("disconnected") { h.disconnected }
         #expect(h.store.pendingActions.first?.isUnknown == true)
         h.engine.locked { h.engine.holdActions = false }
         h.engine.restart()
@@ -436,38 +450,197 @@ final class Harness {
     }
 
     /// After a rebuild that keeps computer numbers, while the follower still shows the old
-    /// history and the engine's other connection is already on the new one: dropping a
-    /// computer of the old history never drops the new history's computer of that number, and
-    /// no read of the new history is kept as the old one's.
+    /// history: dropping a computer of the old history never drops the new history's computer
+    /// of that number. The library refuses the call before sending it, so it resolves at once
+    /// as not carried out, and the store replaces the connection at once, though the follow it
+    /// would learn of the rebuild from is held.
     @Test func anActionOfTheOldHistoryNeverActsOnTheNewOne() async throws {
         let h = Harness()
         try await h.start()
         _ = try await computer(h, "a")
         let b = try await computer(h, "b")
         let oldHistory = h.store.projection?.history
-        // The read the store made on its own when `b` appeared has answered, so none is still on
-        // its way to change what is compared below.
-        try await h.eventually("checkpoints read") {
-            h.store.checkpointsByComputer[b]?.value != nil && h.store.checkpointsByComputer[b]?.isLoading == false
-        }
-        let readBefore = h.store.checkpointsByComputer[b]
+        let old = h.store.session.activeConnectionId
         h.engine.locked { h.engine.holdFollow = true }
         h.engine.rebuild()
         #expect(h.store.projection?.history == oldHistory)
-        // A read on the reader finds the new history; it is not kept.
-        #expect(await h.store.loadCheckpoints(computer: b) == false)
-        #expect(h.store.checkpointsByComputer[b] == readBefore)
-        // The drop is asked for in the old history: the session refuses it. Were it carried
-        // out, it would finish at once.
+        // Were the drop carried out, it would finish at once.
         h.engine.autoFinish = true
         await h.store.perform(.drop(computer: b))
         h.engine.autoFinish = false
         #expect(h.engine.currentState.computers.contains { $0.id == b }, "the new history's computer was dropped")
-        h.engine.releaseFollow()
-        try await h.converge("new history")
+        h.checkNoCrossHistoryMutation()
+        #expect(h.store.toasts.items.last?.message == UserText.otherHistory)
+        #expect(h.store.pendingActions.isEmpty || h.store.projection?.history != oldHistory)
+        #expect(h.shownStates.contains(.resyncing(reason: .historyMismatch)))
+        try await h.converge("new history, with the follow still held")
+        #expect(h.store.isLiveOn(newerThan: old))
         #expect(h.store.projection?.history != oldHistory)
         #expect(h.store.projection?.computer(b) != nil)
         #expect(h.store.pendingActions.isEmpty)
+        h.engine.releaseFollow()
+        try await h.converge("following again")
+        h.checkConverged()
+        await h.stop()
+    }
+
+    /// ClientHistoryPinning, its planted fault: two actions queued on one handle while the
+    /// engine is rebuilt with the same computer numbers. The first was sent before the rebuild
+    /// and its outcome is unknown; the second, on the same handle, reaches the library before
+    /// the store hears of the first, and is refused with `historyChanged`: it never acts on the
+    /// new history's computer of its number. The store connects again and converges, and both
+    /// actions resolve (`NoCrossHistoryMutation`, `ActionsEventuallyResolve`,
+    /// `EventuallyConverges`).
+    @Test func twoQueuedActionsRacingARebuildNeverActOnTheNewHistory() async throws {
+        let h = Harness()
+        try await h.start()
+        let race = try await queuedActionsAcrossARebuild(h)
+        #expect(race.secondReachedTheEngine)
+        let engine = h.engine.currentState
+        #expect(engine.computers.contains { $0.id == race.b }, "the second action dropped the new history's computer")
+        #expect(h.engine.locked { h.engine.carriedOut.count } == race.callsBefore + 1, "the second call was carried out")
+        h.checkNoCrossHistoryMutation()
+        // The calls alone make the store connect again: the follow is held.
+        #expect(h.shownStates.contains { $0 == .resyncing(reason: .outcomeUnknown) || $0 == .resyncing(reason: .historyMismatch) })
+        try await h.converge("new history, with the follow still held")
+        #expect(h.store.projection?.history != race.oldHistory)
+        #expect(h.store.projection?.computer(race.b) != nil)
+        #expect(h.store.pendingActions.isEmpty)
+        h.engine.releaseFollow()
+        try await h.converge("following again")
+        h.checkConverged()
+        await h.stop()
+    }
+
+    /// The same race against the library before pinning, which registered the handle again in
+    /// the new history: the second action then drops the new history's computer, and the check
+    /// above catches it.
+    @Test func theRaceCatchesALibraryThatIsNotPinned() async throws {
+        let h = Harness()
+        h.engine.unpinned = true
+        try await h.start()
+        let race = try await queuedActionsAcrossARebuild(h)
+        #expect(race.secondReachedTheEngine)
+        #expect(!h.engine.currentState.computers.contains { $0.id == race.b })
+        #expect(h.engine.crossHistoryCalls == 1)
+        h.engine.releaseFollow()
+        await h.stop()
+    }
+
+    struct QueuedRace {
+        let b: UInt64
+        let oldHistory: String?
+        let callsBefore: Int
+        let secondReachedTheEngine: Bool
+    }
+
+    /// Starts computer `a` and drops computer `b` on one handle; the start is carried out and
+    /// held, the engine is rebuilt with the follow held, then the start answers. The test holds
+    /// the main actor until the drop reached the engine, so the store has not closed the handle
+    /// yet: the drop meets the library exactly as the planted fault's trace has it.
+    func queuedActionsAcrossARebuild(_ h: Harness) async throws -> QueuedRace {
+        let a = try await computer(h, "a")
+        let b = try await computer(h, "b")
+        let oldHistory = h.store.projection?.history
+        let (callsBefore, reachedBefore) = h.engine.locked { (h.engine.carriedOut.count, h.engine.clientCalls) }
+        h.engine.locked { h.engine.holdActions = true }
+        let store = h.store
+        let first = Task { @MainActor in await store.perform(.start(computer: a)) }
+        try await h.eventually("first call held") { h.engine.locked { h.engine.actionsWaiting } == 1 }
+        // The drop is asked while the store still shows the old history, and waits behind.
+        let second = Task { @MainActor in await store.perform(.drop(computer: b)) }
+        try await h.eventually("second asked") { h.store.pendingActions.count == 2 }
+        try await Task.sleep(for: .milliseconds(20))
+        h.engine.locked {
+            h.engine.holdFollow = true
+            h.engine.autoFinish = true
+        }
+        h.engine.rebuild()
+        h.engine.locked { h.engine.holdActions = false }
+        h.engine.releaseActions()
+        let reached = h.engine.waitForClientCalls(reachedBefore + 2)
+        _ = await first.value
+        _ = await second.value
+        h.engine.locked { h.engine.autoFinish = false }
+        return QueuedRace(b: b, oldHistory: oldHistory, callsBefore: callsBefore, secondReachedTheEngine: reached)
+    }
+
+    /// NoCrossHistoryReadCommit: a read asked in the old history while the follower has not
+    /// seen the rebuild fails with `historyChanged`. Nothing of the new history is kept as the
+    /// old one's, and the store replaces the connection at once, though the follow is held.
+    @Test func aReadThatFindsANewHistoryIsDroppedAndReconnects() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await computer(h)
+        #expect(await h.store.loadRecordHead(computer: c))
+        let oldHistory = h.store.projection?.history ?? ""
+        #expect(h.store.recordHeadByComputer[c]?.value?.hash.hasPrefix(oldHistory) == true)
+        let old = h.store.session.activeConnectionId
+        h.engine.locked { h.engine.holdFollow = true }
+        h.engine.rebuild()
+        // Both are asked in the old history, on the old handle, at once: an answer of the new
+        // history would be kept under the old one here.
+        let store = h.store
+        async let head = store.loadRecordHead(computer: c)
+        async let status = store.loadEngineStatus()
+        let (headKept, statusKept) = await (head, status)
+        #expect(!headKept, "a record head of the new history was kept")
+        #expect(!statusKept, "an engine status of the new history was kept")
+        #expect(h.store.engineStatus.value == nil)
+        h.checkCaches()
+        #expect(h.shownStates.contains(.resyncing(reason: .historyMismatch)))
+        try await h.converge("new history, with the follow still held")
+        #expect(h.store.isLiveOn(newerThan: old))
+        #expect(h.store.recordHeadByComputer[c] == nil)
+        #expect(await h.store.loadRecordHead(computer: c))
+        #expect(h.store.recordHeadByComputer[c]?.value?.hash.hasPrefix(h.engine.history) == true)
+        h.engine.releaseFollow()
+        try await h.converge("following again")
+        h.checkConverged()
+        await h.stop()
+    }
+
+    /// CloseCore: an action that waited behind a close gets `handleClosed`, which the library
+    /// returns only for a call it never sent. The first action already has its answer when the
+    /// engine closes the session; the store replaces the connection, closing the handle the
+    /// second waits on, and the first's answer comes back only then. The second then meets the
+    /// closed handle: it resolves at once as not carried out, with a warning, and the connection
+    /// that replaced the closed one stays, with no state read again.
+    @Test func anActionQueuedBehindAClosedHandleLeavesTheReplacementAlone() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await computer(h)
+        h.engine.locked {
+            h.engine.holdActions = true
+            h.engine.lateAnswers = true
+        }
+        let store = h.store
+        let first = Task { @MainActor in await store.perform(.createCheckpoint(computer: c)) }
+        try await h.eventually("first call held") { h.engine.locked { h.engine.actionsWaiting } == 1 }
+        let second = Task { @MainActor in await store.perform(.start(computer: c)) }
+        try await h.eventually("second asked") { h.store.pendingActions.count == 2 }
+        let old = h.store.session.activeConnectionId
+        let callsBefore = h.engine.locked { h.engine.carriedOut.count }
+        h.engine.evictSessions()
+        try await h.eventually("replaced") { h.store.isLiveOn(newerThan: old) }
+        let replacement = h.store.session.activeConnectionId
+        let marked = h.shownStates.count
+        h.engine.locked { h.engine.holdActions = false }
+        h.engine.releaseActions()
+        let firstId = await first.value
+        let secondId = await second.value
+        #expect(h.store.pendingActions.first { $0.id == firstId }?.waitingOp != nil, "the first action's answer was lost")
+        #expect(!h.store.pendingActions.contains { $0.id == secondId }, "the action behind the close is still pending")
+        #expect(h.engine.locked { h.engine.carriedOut.count } == callsBefore, "the action behind the close was carried out")
+        #expect(h.store.toasts.items.last?.kind == .warning)
+        #expect(h.store.toasts.items.last?.message == UserText.connectionReplacedForAction)
+        #expect(h.store.session.activeConnectionId == replacement, "the replacement was closed")
+        #expect(h.store.connectionState == .live)
+        #expect(!h.shownStates.dropFirst(marked).contains { if case .resyncing = $0 { true } else { false } })
+        h.engine.locked { h.engine.lateAnswers = false }
+        h.engine.finishAll()
+        try await h.converge("after the close")
+        try await h.eventually("nothing pending") { h.store.pendingActions.isEmpty }
         h.checkConverged()
         await h.stop()
     }
@@ -609,8 +782,8 @@ final class Harness {
     }
 
     /// Actions queued behind one that fails because the engine was rebuilt never reach the new
-    /// history, though the library moved the handle there (`client.zig`); a secret's value
-    /// queued behind them is still wiped.
+    /// history: the handle is pinned to the old one (`client.zig`). A secret's value queued
+    /// behind them is still wiped.
     @Test func actionsQueuedBehindALostOneNeverReachTheNewHistory() async throws {
         let h = Harness()
         try await h.start()
@@ -710,16 +883,20 @@ final class Harness {
         #expect(await h.store.exportReceiptBetween(computer: 3, from: 1, to: 2, format: .markdown, destPath: "s.md")
             == .failure(.pathNotAbsolute))
         // The engine has a new history the follower has not seen: receipt 1 is not this one's.
+        // The export fails with `historyChanged`, and the store connects again at once.
         h.engine.locked { h.engine.holdFollow = true }
         h.engine.rebuild()
         #expect(await h.store.exportReceipt(1, format: .markdown) == .failure(.otherHistory))
+        try await h.converge("new history, with the follow still held")
+        h.engine.rebuild()
         #expect(await h.store.exportReceiptBetween(computer: 3, from: 1, to: 2, format: .markdown) == .failure(.otherHistory))
         h.engine.releaseFollow()
         try await h.converge("new history")
 
-        // The engine is rebuilt while a text export is made: the text is not kept. The follower
-        // is held, so the export's connection stays open and the export itself finds the new
-        // history; a follower that saw it first would close the connection under the export.
+        // The engine is rebuilt while a text export is made: its answer is lost with the old
+        // engine. The follower is held, so the export's connection stays open and the export
+        // itself finds the new history; a follower that saw it first would close the connection
+        // under the export.
         h.engine.locked {
             h.engine.holdReads = true
             h.engine.holdFollow = true
@@ -977,8 +1154,10 @@ final class Harness {
     /// (`AppShowsOnlyRealStates`, `NeverAheadOfEngine`), the store converges after each step
     /// (`EventuallyConverges`), no action waits on a finished or lost operation
     /// (`NoStuckCompletedOp`), unknown and refused actions resolve (`ClientMutationLost`,
-    /// `ClientMutationRefused`, `ActionsEventuallyResolve`), and no read of another history or
-    /// epoch is kept (`AuxCacheMatchesHistory`).
+    /// `ClientMutationRefused`, `ActionsEventuallyResolve`), no read of another history or
+    /// epoch is kept (`AuxCacheMatchesHistory`, `NoCrossHistoryReadCommit`), and no call is
+    /// carried out in another history than the one shown when it was asked
+    /// (`NoCrossHistoryMutation`).
     @Test(arguments: [UInt64(1), 2, 3, 4, 5, 6])
     func randomHistoriesKeepEveryRule(seed: UInt64) async throws {
         var rng = SplitMix64(seed: seed)
@@ -1014,7 +1193,7 @@ final class Harness {
         let p = h.engine.currentState
         let computers = p.computers.map(\.id)
         let anyComputer = computers.isEmpty ? nil : computers[Int(rng.next() % UInt64(computers.count))]
-        switch rng.next() % 17 {
+        switch rng.next() % 19 {
         case 0, 1, 2:
             guard let action = randomAction(p, anyComputer, &rng) else {
                 await h.store.perform(.setUpComputer(name: "c\(rng.next() % 1000)", networkMode: .limited))
@@ -1113,6 +1292,50 @@ final class Harness {
             h.engine.releaseReads()
             await reads.value
             return "slow-reads"
+        case 16:
+            // Two actions on one handle, the first sent and held when the engine is rebuilt.
+            guard let first = randomAction(p, anyComputer, &rng), let second = randomAction(p, anyComputer, &rng) else {
+                return "none"
+            }
+            h.engine.locked { h.engine.holdActions = true }
+            let store = h.store
+            let returned = Counter()
+            let calls = [
+                Task { @MainActor in _ = await store.perform(first); returned.count += 1 },
+                Task { @MainActor in _ = await store.perform(second); returned.count += 1 },
+            ]
+            try await h.eventually("an action held, or both returned") {
+                h.engine.locked { h.engine.actionsWaiting } == 1 || returned.count == 2
+            }
+            // Held, the follow cannot tell the store of the rebuild: the held call must.
+            let held = h.engine.locked { h.engine.actionsWaiting } == 1
+            let holdFollow = held && rng.next() % 2 == 0
+            h.engine.locked { h.engine.holdFollow = holdFollow }
+            h.engine.rebuild()
+            h.engine.locked { h.engine.holdActions = false }
+            h.engine.releaseActions()
+            for call in calls { await call.value }
+            h.checkNoCrossHistoryMutation()
+            if holdFollow {
+                // The store learns of the rebuild from the calls alone.
+                try await h.converge("after the calls found the rebuild")
+                h.engine.releaseFollow()
+            }
+            return "queued-across-rebuild"
+        case 17:
+            // A read is what finds the rebuild.
+            guard let c = anyComputer else { return "none" }
+            h.engine.locked { h.engine.holdFollow = true }
+            h.engine.rebuild()
+            switch rng.next() % 3 {
+            case 0: await h.store.loadRecordHead(computer: c)
+            case 1: await h.store.loadEngineStatus()
+            default: await h.store.loadRecords(computer: c)
+            }
+            h.checkCaches()
+            try await h.converge("after the read found the rebuild")
+            h.engine.releaseFollow()
+            return "read-finds-rebuild"
         default:
             guard let c = anyComputer else { return "none" }
             await h.store.loadCheckpoints(computer: c)
@@ -1152,6 +1375,11 @@ extension SiloStore {
     func isLiveOn(newerThan old: UInt64?) -> Bool {
         connectionState.isLive && (session.activeConnectionId ?? 0) > (old ?? 0)
     }
+}
+
+@MainActor
+final class Counter {
+    var count = 0
 }
 
 /// A small seeded generator, so a failing history can be run again.

@@ -1,7 +1,8 @@
 import Foundation
-import SiloAppCore
 import SiloClient
 import Testing
+
+@testable import SiloAppCore
 
 // ---------------------------------------------------------------------------------------------
 // The MVP's flows: `silo-e2e-engine`, the real loop and socket with a mock driver
@@ -593,6 +594,287 @@ extension SiloE2ETests {
                 try await env.act(.start(computer: rebuilt), "start e2e-rebuilt") { env.computer(rebuilt)?.state == .running }
             }
         }
+
+        /// One handle pinned to the history it opened on (`ClientHistoryPinning`), on the real
+        /// engine and library. The engine is rebuilt under a store whose follow is held, so the
+        /// store still shows the old history on its open handle, and the new history's first
+        /// computer reuses main's number. An action and a read asked in the old history meet the
+        /// new engine: neither is carried out or answered there (`NoCrossHistoryMutation`,
+        /// `NoCrossHistoryReadCommit`). The store connects again at once, keeps nothing of the old
+        /// history and converges to the new one (`EventuallyConverges`).
+        @MainActor @Test func aPinnedHandleNeverActsOnARebuiltEngine() async throws {
+            try await E2EEnvironment.run(.mock) { env in
+                let main = try await env.setUp("e2e-main")
+                let data = env.data
+                let gate = FollowGate()
+                let store = SiloStore(
+                    clientFactory: { () throws(SiloError) -> any SiloClientProtocol in
+                        GatedFollowClient(try LiveSiloClient.open(dataDirectory: data), gate: gate)
+                    },
+                    followTimeoutMs: 200,
+                    reconnectBackoff: ReconnectPolicy(initial: .milliseconds(50), maximum: .milliseconds(200)),
+                    defaults: nil)
+                var shown: [ConnectionState] = []
+                store.connectionObserver = { shown.append($0) }
+                store.start()
+                do {
+                    try await env.waitUntil("the second store to show main") {
+                        store.connectionState == .live && store.projection?.computer(main) != nil
+                    }
+                    let oldHistory = try #require(store.projection?.history)
+                    #expect(await store.loadRecordHead(computer: main))
+                    let firstConnection = store.session.activeConnectionId
+
+                    // The follow is held from here: the store cannot see the engine go.
+                    gate.hold()
+                    try await env.waitUntil("no follow on its way") { gate.idle }
+
+                    env.stopEngine()
+                    try env.folder.wipeData()
+                    let staging = try EngineProcess(.mock, dataDirectory: env.folder.staging)
+                    let made = Result { () throws -> (String, UInt64) in
+                        try env.withOwnClient(dataDirectory: env.folder.staging) { client -> (String, UInt64) in
+                            let accepted = try client.computersSetup(name: "e2e-rebuilt", networkMode: .limited)
+                            let id = try #require(accepted.computer)
+                            let until = Date().addingTimeInterval(10)
+                            while try client.computersGet(computer: id).state != .stopped {
+                                guard Date() < until else { throw E2EFailure("e2e-rebuilt was not set up") }
+                                usleep(20_000)
+                            }
+                            return (try client.snapshot().history, id)
+                        }
+                    }
+                    staging.terminate()
+                    let (newHistory, rebuilt) = try made.get()
+                    #expect(newHistory != oldHistory)
+                    #expect(rebuilt == main, "the new history's first computer has another number")
+                    try FileManager.default.moveItem(atPath: env.folder.staging, toPath: env.data)
+                    try env.startEngine()
+
+                    // The store still shows the old history, live, on its first handle.
+                    #expect(store.connectionState == .live)
+                    #expect(store.projection?.history == oldHistory)
+                    #expect(store.session.activeConnectionId == firstConnection)
+
+                    // Both are asked in the old history, on the old handle, at once.
+                    async let started = store.perform(.start(computer: main))
+                    async let read = store.loadRecordHead(computer: main)
+                    let (startId, kept) = await (started, read)
+                    #expect(startId != nil, "the start was not sent")
+                    #expect(!kept, "a read of the new engine was kept in the old history")
+                    // The library refused the start before sending it: it resolved as not carried out,
+                    // never as unknown.
+                    let refusals = [UserText.otherHistory, UserText.connectionReplacedForAction]
+                    #expect(store.toasts.items.contains { refusals.contains($0.message) }, "\(store.toasts.items.map(\.message))")
+
+                    // Neither touched the new history's computer of main's number.
+                    let engineNow = try env.withOwnClient { client in try client.snapshot() }
+                    #expect(engineNow.history == newHistory)
+                    #expect(engineNow.computer(main)?.state == .stopped, "the old history's start ran in the new one")
+                    #expect(engineNow.operations.isEmpty, "the old history's start ran in the new one")
+
+                    // The calls alone made the store connect again: the follow is still held.
+                    try await env.waitUntil("the second store to follow the new history with its follow held") {
+                        store.connectionState == .live && store.projection?.history == newHistory
+                    }
+                    #expect((store.session.activeConnectionId ?? 0) > (firstConnection ?? 0))
+                    #expect(shown.contains(.resyncing(reason: .historyMismatch)))
+                    #expect(store.pendingActions.isEmpty)
+                    #expect(store.observedComputerNames == [rebuilt: "e2e-rebuilt"])
+                    #expect(store.recordHeadByComputer[main] == nil, "a record head of the old history was kept")
+                    #expect(store.projection?.computer(rebuilt)?.state == .stopped)
+
+                    // Once it follows again, it acts in the new history as it did in the first.
+                    gate.release()
+                    #expect(await store.perform(.start(computer: rebuilt)) != nil)
+                    try await env.waitUntil("e2e-rebuilt to run, as the second store shows it") {
+                        store.projection?.computer(rebuilt)?.state == .running
+                    }
+                    #expect(try env.withOwnClient { try $0.snapshot().history } == newHistory)
+                } catch {
+                    await store.stop()
+                    throw error
+                }
+                await store.stop()
+            }
+        }
+    }
+}
+
+/// Holds every `follow` of the handles it gates: a held follow waits as one with nothing new
+/// would and never reaches the library, so the engine can go and come back unseen.
+final class FollowGate: @unchecked Sendable {
+    private let cond = NSCondition()
+    private var held = false
+    private var running = 0
+
+    func hold() {
+        cond.lock()
+        held = true
+        cond.unlock()
+    }
+
+    func release() {
+        cond.lock()
+        held = false
+        cond.broadcast()
+        cond.unlock()
+    }
+
+    /// No `follow` is in the library.
+    var idle: Bool {
+        cond.lock()
+        defer { cond.unlock() }
+        return running == 0
+    }
+
+    /// Whether a `follow` may go to the library now; if so, `leave()` is called once it returned.
+    func enter() -> Bool {
+        cond.lock()
+        defer { cond.unlock() }
+        if held { return false }
+        running += 1
+        return true
+    }
+
+    func leave() {
+        cond.lock()
+        running -= 1
+        cond.unlock()
+    }
+
+    /// Waits up to `ms` for a release or for `closed()` to hold.
+    func wait(ms: Int32, closed: () -> Bool) {
+        cond.lock()
+        defer { cond.unlock() }
+        let deadline = Date().addingTimeInterval(Double(max(ms, 0)) / 1000)
+        while held && !closed() {
+            if !cond.wait(until: min(deadline, Date().addingTimeInterval(0.01))) && Date() >= deadline { return }
+        }
+    }
+}
+
+/// A handle of the library whose `follow` a `FollowGate` can hold. Every other call goes to the
+/// handle as it is.
+final class GatedFollowClient: SiloClientProtocol, @unchecked Sendable {
+    private let inner: LiveSiloClient
+    private let gate: FollowGate
+    private let lock = NSLock()
+    /// Where the state handed out last was, for a held follow to say.
+    private var last: (history: HistoryId, seq: UInt64)?
+    private var isClosed = false
+
+    init(_ inner: LiveSiloClient, gate: FollowGate) {
+        self.inner = inner
+        self.gate = gate
+    }
+
+    private var closed: Bool { lock.withLock { isClosed } }
+
+    private func note(_ history: HistoryId, _ seq: UInt64) {
+        lock.withLock { last = (history, seq) }
+    }
+
+    func snapshot() throws(SiloError) -> SiloProjection {
+        let p = try inner.snapshot()
+        if let h = HistoryId(hex: p.history) { note(h, p.seq) }
+        return p
+    }
+
+    func follow(timeoutMs: Int32) throws(SiloError) -> FollowResult {
+        if gate.enter() {
+            defer { gate.leave() }
+            let r = try inner.follow(timeoutMs: timeoutMs)
+            note(r.history, r.seq)
+            return r
+        }
+        gate.wait(ms: timeoutMs) { closed }
+        if closed { throw .failed(.handleClosed, message: "handle_closed") }
+        guard let at = lock.withLock({ last }) else { return try inner.follow(timeoutMs: timeoutMs) }
+        return FollowResult(kind: .none, history: at.history, seq: at.seq)
+    }
+
+    func close() {
+        lock.withLock { isClosed = true }
+        inner.close()
+    }
+
+    func engineStatus() throws(SiloError) -> EngineStatus { try inner.engineStatus() }
+    func computersSetup(name: String, networkMode: NetworkMode) throws(SiloError) -> SiloAcceptedResult {
+        try inner.computersSetup(name: name, networkMode: networkMode)
+    }
+    func computersList() throws(SiloError) -> [ComputerSummary] { try inner.computersList() }
+    func computersGet(computer: UInt64) throws(SiloError) -> ComputerSummary { try inner.computersGet(computer: computer) }
+    func computersStart(computer: UInt64) throws(SiloError) -> SiloAcceptedResult { try inner.computersStart(computer: computer) }
+    func computersStop(computer: UInt64) throws(SiloError) -> SiloAcceptedResult { try inner.computersStop(computer: computer) }
+    func computersPause(computer: UInt64) throws(SiloError) -> SiloAcceptedResult { try inner.computersPause(computer: computer) }
+    func computersResume(computer: UInt64) throws(SiloError) -> SiloAcceptedResult { try inner.computersResume(computer: computer) }
+    func computersDrop(computer: UInt64) throws(SiloError) -> SiloAcceptedResult { try inner.computersDrop(computer: computer) }
+    func computersSshInfo(computer: UInt64) throws(SiloError) -> SshInfo { try inner.computersSshInfo(computer: computer) }
+    func networkSetMode(computer: UInt64, mode: NetworkMode) throws(SiloError) -> SiloAcceptedResult {
+        try inner.networkSetMode(computer: computer, mode: mode)
+    }
+    func networkAllowHost(computer: UInt64, host: String) throws(SiloError) -> SiloAcceptedResult {
+        try inner.networkAllowHost(computer: computer, host: host)
+    }
+    func networkRevokeHost(computer: UInt64, host: String) throws(SiloError) -> SiloAcceptedResult {
+        try inner.networkRevokeHost(computer: computer, host: host)
+    }
+    func networkListHosts(computer: UInt64) throws(SiloError) -> HostLists { try inner.networkListHosts(computer: computer) }
+    func secretsAdd(name: String, allowedHosts: [String], value: SecretBytes) throws(SiloError) -> SiloAcceptedResult {
+        try inner.secretsAdd(name: name, allowedHosts: allowedHosts, value: value)
+    }
+    func secretsList() throws(SiloError) -> [SecretSummary] { try inner.secretsList() }
+    func secretsAttach(secret: UInt64, computer: UInt64, envVar: String) throws(SiloError) -> SiloAcceptedResult {
+        try inner.secretsAttach(secret: secret, computer: computer, envVar: envVar)
+    }
+    func secretsDetach(secret: UInt64, computer: UInt64) throws(SiloError) -> SiloAcceptedResult {
+        try inner.secretsDetach(secret: secret, computer: computer)
+    }
+    func secretsDelete(secret: UInt64) throws(SiloError) -> SiloAcceptedResult { try inner.secretsDelete(secret: secret) }
+    func checkpointsCreate(computer: UInt64, label: String?) throws(SiloError) -> SiloAcceptedResult {
+        try inner.checkpointsCreate(computer: computer, label: label)
+    }
+    func checkpointsList(computer: UInt64) throws(SiloError) -> [CheckpointRow] { try inner.checkpointsList(computer: computer) }
+    func checkpointsRestore(computer: UInt64, checkpoint: UInt64) throws(SiloError) -> SiloAcceptedResult {
+        try inner.checkpointsRestore(computer: computer, checkpoint: checkpoint)
+    }
+    func checkpointsFork(computer: UInt64, checkpoint: UInt64, name: String) throws(SiloError) -> SiloAcceptedResult {
+        try inner.checkpointsFork(computer: computer, checkpoint: checkpoint, name: name)
+    }
+    func checkpointsDiff(computer: UInt64, from: UInt64, to: UInt64) throws(SiloError) -> [DiffRow] {
+        try inner.checkpointsDiff(computer: computer, from: from, to: to)
+    }
+    func linksListPending() throws(SiloError) -> [LinkRow] { try inner.linksListPending() }
+    func linksApprove(link: UInt64) throws(SiloError) -> SiloAcceptedResult { try inner.linksApprove(link: link) }
+    func linksDeny(link: UInt64) throws(SiloError) -> SiloAcceptedResult { try inner.linksDeny(link: link) }
+    func portsList(computer: UInt64?) throws(SiloError) -> [PortRow] { try inner.portsList(computer: computer) }
+    func portsOpen(computer: UInt64, guestPort: UInt16, kind: PortKind) throws(SiloError) -> SiloAcceptedResult {
+        try inner.portsOpen(computer: computer, guestPort: guestPort, kind: kind)
+    }
+    func portsClose(port: UInt64) throws(SiloError) -> SiloAcceptedResult { try inner.portsClose(port: port) }
+    func recordQuery(_ query: RecordQuery) throws(SiloError) -> [RecordLine] { try inner.recordQuery(query) }
+    func recordHead(computer: UInt64?) throws(SiloError) -> RecordHead { try inner.recordHead(computer: computer) }
+    func recordVerify(computer: UInt64?) throws(SiloError) -> RecordVerify { try inner.recordVerify(computer: computer) }
+    func receiptsList(computer: UInt64, sinceNs: Int64?, untilNs: Int64?) throws(SiloError) -> [ReceiptSummary] {
+        try inner.receiptsList(computer: computer, sinceNs: sinceNs, untilNs: untilNs)
+    }
+    func receiptsGet(receipt: UInt64) throws(SiloError) -> ReceiptDetail { try inner.receiptsGet(receipt: receipt) }
+    func receiptsGetBetween(computer: UInt64, from: UInt64, to: UInt64) throws(SiloError) -> ReceiptDetail {
+        try inner.receiptsGetBetween(computer: computer, from: from, to: to)
+    }
+    func receiptsExport(
+        receipt: UInt64, format: ExportFormat, includeRecord: Bool, includeDiffs: Bool, destPath: String?
+    ) throws(SiloError) -> ExportOutput {
+        try inner.receiptsExport(receipt: receipt, format: format, includeRecord: includeRecord, includeDiffs: includeDiffs, destPath: destPath)
+    }
+    func receiptsExportBetween(
+        computer: UInt64, from: UInt64, to: UInt64, format: ExportFormat, includeRecord: Bool, includeDiffs: Bool,
+        destPath: String?
+    ) throws(SiloError) -> ExportOutput {
+        try inner.receiptsExportBetween(
+            computer: computer, from: from, to: to, format: format, includeRecord: includeRecord, includeDiffs: includeDiffs,
+            destPath: destPath)
     }
 }
 
