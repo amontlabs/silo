@@ -335,17 +335,6 @@ fn lineFieldName(comptime name: []const u8, comptime T: type) []const u8 {
     return name;
 }
 
-/// Whether the event's own `computer` is written to its line. That of `link_resolved`,
-/// `port_state`, `port_closed` and `operation_finished` is not: their lines hold the fields
-/// version 1 of the record gives them (`old-records-stay-readable`), and the line's scope names
-/// the computer already.
-fn computerInLine(comptime tag: std.meta.Tag(api.Event)) bool {
-    return switch (tag) {
-        .link_resolved, .port_state, .port_closed, .operation_finished => false,
-        .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .port_opening, .operation_started => true,
-    };
-}
-
 /// An event's own fields, after `kind`, named as `lineFieldName` says, their string values
 /// through `filter`.
 pub fn writeEventFields(jw: *json.Stringify, event: *const api.Event, filter: ?json.Filter) json.Error!void {
@@ -358,7 +347,6 @@ pub fn writeEventFields(jw: *json.Stringify, event: *const api.Event, filter: ?j
             const payload = &@field(event.*, name);
             const s = @typeInfo(F).@"struct";
             inline for (s.field_names, s.field_types) |fname, FT| {
-                if (comptime std.mem.eql(u8, fname, "computer") and !computerInLine(@field(std.meta.Tag(api.Event), name))) continue;
                 try jw.objectField(comptime lineFieldName(fname, FT));
                 try json.writeFiltered(jw, FT, &@field(payload.*, fname), filter);
             }
@@ -437,12 +425,13 @@ test "a history's directory found after a stop is made durable before a line is 
     try sim.expectNoLeaks();
 }
 
-test "the line of an event that names its computer by another row holds the fields of version 1" {
+test "the line of an event names its computer, so the engine's own record holds it too" {
     const cases = [_]struct { event: api.Event, line: []const u8 }{
-        .{ .event = .{ .link_resolved = .{ .link = @fromBackingInt(3), .outcome = .approved, .computer = @fromBackingInt(1) } }, .line = "{\"link\":3,\"outcome\":\"approved\"}" },
-        .{ .event = .{ .port_state = .{ .port = @fromBackingInt(2), .state = .open, .computer = @fromBackingInt(1) } }, .line = "{\"port\":2,\"state\":\"open\"}" },
-        .{ .event = .{ .port_closed = .{ .port = @fromBackingInt(2), .computer = @fromBackingInt(1) } }, .line = "{\"port\":2}" },
-        .{ .event = .{ .operation_finished = .{ .op = @fromBackingInt(4), .outcome = .done, .computer = @fromBackingInt(1) } }, .line = "{\"op\":4,\"outcome\":{\"kind\":\"done\"}}" },
+        .{ .event = .{ .link_resolved = .{ .link = @fromBackingInt(3), .outcome = .approved, .computer = @fromBackingInt(1) } }, .line = "{\"link\":3,\"outcome\":\"approved\",\"computer_id\":1}" },
+        .{ .event = .{ .port_state = .{ .port = @fromBackingInt(2), .state = .open, .computer = @fromBackingInt(1) } }, .line = "{\"port\":2,\"state\":\"open\",\"computer_id\":1}" },
+        .{ .event = .{ .port_closed = .{ .port = @fromBackingInt(2), .computer = @fromBackingInt(1) } }, .line = "{\"port\":2,\"computer_id\":1}" },
+        .{ .event = .{ .operation_finished = .{ .op = @fromBackingInt(4), .outcome = .done, .computer = @fromBackingInt(1) } }, .line = "{\"op\":4,\"outcome\":{\"kind\":\"done\"},\"computer_id\":1}" },
+        .{ .event = .{ .operation_finished = .{ .op = @fromBackingInt(5), .outcome = .done, .computer = null } }, .line = "{\"op\":5,\"outcome\":{\"kind\":\"done\"},\"computer_id\":null}" },
         .{ .event = .{ .computer_checkpoint = .{ .computer = @fromBackingInt(1), .checkpoint = @fromBackingInt(2), .parent = null, .taken = true, .label = try api.Label.init("before") } }, .line = "{\"computer_id\":1,\"checkpoint\":2,\"parent\":null,\"taken\":true,\"label\":\"before\"}" },
     };
     for (&cases) |*c| {

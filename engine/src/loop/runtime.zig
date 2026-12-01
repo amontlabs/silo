@@ -462,7 +462,7 @@ fn countLines(c: *Caller, computer: api.ComputerId, needle: []const u8) !usize {
     return n;
 }
 
-test "B1: a checkpoint taken keeps its label when the engine stops between its slot and its lines" {
+test "a checkpoint taken keeps its label when the engine stops between its slot and its lines" {
     const c = try testing.allocator.create(Caller);
     defer testing.allocator.destroy(c);
     try c.open();
@@ -480,7 +480,7 @@ test "B1: a checkpoint taken keeps its label when the engine stops between its s
     }
 }
 
-test "B2: a checkpoint taken is told taken, in its computer's record, when its start left the ring before a stop" {
+test "a checkpoint taken is told taken, in its computer's record, when its start left the ring before a stop" {
     const c = try testing.allocator.create(Caller);
     defer testing.allocator.destroy(c);
     try c.open();

@@ -898,10 +898,6 @@ final class FakeEngine: @unchecked Sendable {
                 default: fields[k] = v
                 }
             }
-            if kind == .computerCheckpoint, let cp = data["checkpoint"] as? UInt64 {
-                let parent = data["parent"] as? UInt64
-                fields["taken"] = parent.map { cp > $0 } ?? true
-            }
             return Wire.recordLine(
                 seq: seq, history: state.history, eventSeq: seq, computer: c,
                 timeNs: 1_764_000_000_000_000_000 + Int64(seq) * 1_000_000, kind: kind.rawValue, fields: fields)

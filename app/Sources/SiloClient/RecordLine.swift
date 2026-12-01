@@ -197,10 +197,11 @@ public struct RecordLine: Hashable, Sendable {
             default: data[key] = value
             }
         }
-        // The lines of these four do not hold their computer: a computer's own scope names it.
+        // Lines written before these four named their computer do not hold it; in a computer's
+        // own scope, the scope names it.
         switch kind {
         case .linkResolved, .portState, .portClosed, .operationFinished:
-            if case .computer(let id) = computer { data["computer"] = .uint(id) }
+            if data["computer"] == nil, case .computer(let id) = computer { data["computer"] = .uint(id) }
         default: break
         }
         let wrapped: JSONValue = .object(["kind": .string(kind.rawValue), "data": .object(data)])

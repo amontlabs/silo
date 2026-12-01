@@ -44,13 +44,12 @@ public enum SiloEvent: Hashable, Sendable, Decodable {
     case secretDetached(secret: UInt64, computer: UInt64)
     case secretDeleted(secret: UInt64)
     case linkRequested(LinkRow)
-    /// `computer` in these four is the computer the link, port or operation is about. The engine
-    /// always sends it (null for an operation about no computer); an event read back from a line
-    /// of the engine's own record has none, as those lines do not hold it.
-    case linkResolved(link: UInt64, outcome: LinkOutcome, computer: UInt64?)
+    /// `computer` in these four is the computer the link, port or operation is about; only an
+    /// operation about no computer, such as deleting a secret, has none.
+    case linkResolved(link: UInt64, outcome: LinkOutcome, computer: UInt64)
     case portOpening(PortRow)
-    case portState(port: UInt64, state: PortState, computer: UInt64?)
-    case portClosed(port: UInt64, computer: UInt64?)
+    case portState(port: UInt64, state: PortState, computer: UInt64)
+    case portClosed(port: UInt64, computer: UInt64)
     case operationStarted(OperationStarted)
     case operationFinished(op: UInt64, outcome: OperationOutcome, computer: UInt64?)
 
@@ -141,9 +140,9 @@ public enum SiloEvent: Hashable, Sendable, Decodable {
     private struct SecretHost: Decodable { let secret: UInt64; let host: String }
     private struct Detach: Decodable { let secret: UInt64; let computer: UInt64 }
     private struct SecretRef: Decodable { let secret: UInt64 }
-    private struct LinkResolved: Decodable { let link: UInt64; let outcome: LinkOutcome; let computer: UInt64? }
-    private struct PortStateChanged: Decodable { let port: UInt64; let state: PortState; let computer: UInt64? }
-    private struct PortClosed: Decodable { let port: UInt64; let computer: UInt64? }
+    private struct LinkResolved: Decodable { let link: UInt64; let outcome: LinkOutcome; let computer: UInt64 }
+    private struct PortStateChanged: Decodable { let port: UInt64; let state: PortState; let computer: UInt64 }
+    private struct PortClosed: Decodable { let port: UInt64; let computer: UInt64 }
     private struct OperationFinished: Decodable { let op: UInt64; let outcome: OperationOutcome; let computer: UInt64? }
 
     /// `{"kind":"<case>","data":{...}}`.

@@ -869,8 +869,7 @@ public final class SiloStore {
     }
 
     /// The reads events make stale.
-    private func autoLoad(after events: [EventRecord], operationsBefore: [OperationRow]) {
-        var opComputer = Dictionary(operationsBefore.compactMap { op in op.computer.map { (op.id, $0) } }, uniquingKeysWith: { a, _ in a })
+    private func autoLoad(after events: [EventRecord]) {
         for record in events {
             switch record.event {
             case .computerAdded(let e):
@@ -883,10 +882,8 @@ public final class SiloStore {
             case .secretAdded, .secretDeleted:
                 // Only the engine's own record holds a secret's events.
                 autoLoad(.engineRecord)
-            case .operationStarted(let e):
-                if let c = e.computer { opComputer[e.op] = c }
-            case .operationFinished(let op, _, _):
-                if let c = opComputer[op], projection?.computer(c) != nil { autoLoad(.records(c)) }
+            case .operationFinished(_, _, let computer):
+                if let c = computer, projection?.computer(c) != nil { autoLoad(.records(c)) }
             default:
                 break
             }
@@ -898,9 +895,8 @@ public final class SiloStore {
     // -----------------------------------------------------------------------------------------
 
     private func rebuildHistory() {
-        // A computer's lines first: an event is kept once, from the first line that holds it,
-        // and a computer's line carries what the engine's own does not, such as a checkpoint's
-        // label.
+        // An event is kept once, from the first line that holds it: a computer's lines first,
+        // then the engine's own, which hold the same fields for the events of each computer.
         let items = recordItemsByComputer.keys.sorted().flatMap { recordItemsByComputer[$0] ?? [] } + engineRecordItems
         var complete = Set(recordItemsByComputer.keys)
         // The engine's own record holds every event: read whole, it holds every computer's.
@@ -1077,7 +1073,7 @@ extension SiloStore: EngineSessionDelegate {
         }
         show(snapshot)
         resolvePending(whole: false, ticket: 0)
-        autoLoad(after: fresh, operationsBefore: p.operations)
+        autoLoad(after: fresh)
         projectionChanged()
     }
 

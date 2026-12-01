@@ -199,6 +199,9 @@ pub const Options = struct {
 // The world: the machine, the process, the caller and the driver
 // ---------------------------------------------------------------------------------------------
 
+/// The port inside `main` a plain link's sign-in sends the browser back to.
+const callback_port: u16 = 3000;
+
 /// What a history does next.
 const Action = union(enum) {
     register,
@@ -208,8 +211,10 @@ const Action = union(enum) {
     drive: struct { fail_percent: u8 = 0, answer_percent: u8 = 100 },
     /// A program inside `main` asks to open a URL that holds the secrets' values in every form.
     link_requested,
-    /// A program inside `main` asks to open a URL that holds no secret's value.
+    /// A program inside `main` asks to open a URL that holds no secret's value, with the browser
+    /// sent back to `callback_port`: approving it opens that port.
     link_requested_plain,
+    /// The program behind the first port the engine holds says it is done with.
     port_finished,
     /// The awake clock moves on, and the engine reads it.
     tick: u64,
@@ -697,7 +702,7 @@ pub const World = struct {
             .drive => |d| try w.drive(p, d.fail_percent, d.answer_percent),
             .link_requested_plain => {
                 const main_id = computerNamed(p.state(), "main") orelse return;
-                try p.fromDriver(.{ .observation = .{ .link_requested = .{ .computer = main_id, .url = try api.Url.init("https://login.example.com/cb?x=1"), .callback_port = null } } }, Sink{ .w = w });
+                try p.fromDriver(.{ .observation = .{ .link_requested = .{ .computer = main_id, .url = try api.Url.init("https://login.example.com/cb?x=1"), .callback_port = callback_port } } }, Sink{ .w = w });
             },
             .link_requested => {
                 const main_id = computerNamed(p.state(), "main") orelse return;
@@ -991,7 +996,14 @@ const script = struct {
         return .{ .checkpoints = .{ .fork = .{ .computer = computerNamed(w.proc.?.state(), "main") orelse return null, .checkpoint = madeCheckpoint(w, 0) orelse return null, .name = api.ComputerName.init(secretValue(w, 1) orelse return null) catch return null } } };
     }
     fn openPort(w: *World) ?api.MutationCall {
-        return .{ .ports = .{ .open = .{ .computer = computerNamed(w.proc.?.state(), "main") orelse return null, .guest_port = 8080, .kind = .forward } } };
+        return callbackPort(w, 8080);
+    }
+    fn openSecondPort(w: *World) ?api.MutationCall {
+        return callbackPort(w, 8081);
+    }
+    /// A one-shot callback port: the only kind the engine opens in MVP.
+    fn callbackPort(w: *World, guest_port: u16) ?api.MutationCall {
+        return .{ .ports = .{ .open = .{ .computer = computerNamed(w.proc.?.state(), "main") orelse return null, .guest_port = guest_port, .kind = .oneshot_callback } } };
     }
     fn closePort(w: *World) ?api.MutationCall {
         const st = w.proc.?.state();
@@ -1074,6 +1086,8 @@ const scenario = [_]Action{
     .{ .drive = .{} },
     .{ .call = script.openPort },
     .{ .drive = .{} },
+    .{ .call = script.openSecondPort },
+    .{ .drive = .{} },
     .port_finished,
     .{ .call = script.closePort },
     .{ .drive = .{} },
@@ -1094,9 +1108,11 @@ const scenario = [_]Action{
     .save,
 };
 
-/// The history the run with stops is held to: every kind of event about a computer, a checkpoint
-/// made while another is asked for and a port opened, links answered and expired, and no text
-/// that holds a secret's value, which a stop takes out of the vault until it is given again.
+/// The history the run with stops is held to: a checkpoint made while another is asked for and a
+/// port opened; two ports open, one closed by what a program said and one by a call; a link
+/// approved, which opens its callback port, one denied and one expired; a restore, a fork and a
+/// drop; and no text that holds a secret's value, which a stop takes out of the vault until it is
+/// given again. `stop_kinds` names the events whose lines it must write.
 const stop_scenario = [_]Action{
     .register,
     .{ .call = script.setupMain },
@@ -1108,11 +1124,16 @@ const stop_scenario = [_]Action{
     .{ .call = script.checkpointSecond },
     .{ .call = script.openPort },
     .{ .drive = .{} },
+    .{ .call = script.openSecondPort },
+    .{ .drive = .{} },
     .port_finished,
     .{ .call = script.closePort },
     .{ .drive = .{} },
     .link_requested_plain,
     .{ .call = script.approveLink },
+    // The program says the callback port is done before the driver answers its opening: it
+    // closes once the answer comes.
+    .port_finished,
     .{ .drive = .{} },
     .link_requested_plain,
     .{ .call = random.denyLink },
@@ -1281,7 +1302,7 @@ fn plainCall(w: *World) ?api.MutationCall {
             .deny => random.denyLink(w),
         },
         .ports => switch (randomTag(api.PortsMutation, r)) {
-            .open => script.openPort(w),
+            .open => if (r.boolean()) script.openPort(w) else script.openSecondPort(w),
             .close => script.closePort(w),
         },
     };
@@ -1517,9 +1538,11 @@ pub fn differential(gpa: Allocator, seed: u64, steps: ?u64, planted: Planted, st
 /// Runs one history twice: as it is, then with the engine stopped, as by a crash, between the
 /// slot of every input and its record lines. Once each stop's next start caught the record up,
 /// every scope of the second run holds the lines of the first, in the same order, but for their
-/// times and the hashes that chain them. The history is the scripted one of stops, or `steps`
-/// random actions; the driver answers some effects and leaves others under way, so operations end
-/// after the events that started them left the ring.
+/// times and the hashes that chain them. The history is the scripted one of stops, which must
+/// write a line of each of `stop_kinds`, or `steps` random actions, which make no call that adds
+/// a secret; in those the driver answers some effects and leaves others under way. With the tiny
+/// limits the ring turns over in either, so some operations end after the events that started
+/// them left it; with the default ones it does not, and `runtime.zig` tests that case alone.
 pub fn stopsDifferential(gpa: Allocator, seed: u64, steps: ?u64, planted: Planted, stats: *Stats) !?Violation {
     var machines: [2]SimSys = .{ .init(gpa, .{ .seed = seed }), .init(gpa, .{ .seed = seed }) };
     defer for (&machines) |*m| m.deinit();
@@ -1562,6 +1585,7 @@ pub fn stopsDifferential(gpa: Allocator, seed: u64, steps: ?u64, planted: Plante
         v.detail_len = written.len;
         return v;
     }
+    var kinds_written: [stop_kinds.len]u64 = @splat(0);
     for (0..@max(clean.len, stopped.len)) |i| {
         const a: ?ScopeLines = if (i < clean.len) clean[i] else null;
         const b: ?ScopeLines = if (i < stopped.len) stopped[i] else null;
@@ -1584,10 +1608,23 @@ pub fn stopsDifferential(gpa: Allocator, seed: u64, steps: ?u64, planted: Plante
                 return v;
             }
             stats.lines_compared += 1;
+            inline for (stop_kinds, &kinds_written) |kind, *n| {
+                n.* += @intFromBool(std.mem.indexOf(u8, x, "\"is\":\"fact\",\"kind\":\"" ++ kind ++ "\"") != null);
+            }
         }
     }
+    if (steps == null) for (stop_kinds, kinds_written) |kind, n| {
+        if (n > 0) continue;
+        const written = std.fmt.bufPrint(&v.detail, "the scripted history of stops wrote no {s} line to compare", .{kind}) catch v.detail[0..];
+        v.detail_len = written.len;
+        return v;
+    };
     return null;
 }
+
+/// The events the scripted history of stops must write lines of: those whose lines a catch-up
+/// once wrote from what the process held rather than from the event alone.
+const stop_kinds = [_][]const u8{ "computer_checkpoint", "operation_finished", "link_resolved", "port_state", "port_closed" };
 
 /// The lines of one scope of the record, each without its time and the hash of the line before.
 const ScopeLines = struct { name: []const u8, lines: []const []const u8 };

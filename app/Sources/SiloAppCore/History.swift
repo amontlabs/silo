@@ -106,8 +106,6 @@ public enum HistoryBuilder {
         let time: Date?
         let timeNs: Int64?
         let scope: UInt64?
-        let taken: Bool?
-        let label: String?
         let kind: EpistemicKind
         let source: HistorySource
 
@@ -131,8 +129,7 @@ public enum HistoryBuilder {
             if case .computer(let id) = line.computer { scope = id }
             return Item(
                 event: event, eventSeq: eventSeq, history: history, time: line.time, timeNs: line.timeNs,
-                scope: scope, taken: line.taken, label: line.label,
-                kind: EpistemicClassifier.classify(recordLine: line), source: .record(lineSeq: line.seq))
+                scope: scope, kind: EpistemicClassifier.classify(recordLine: line), source: .record(lineSeq: line.seq))
         }
     }
 
@@ -156,7 +153,7 @@ public enum HistoryBuilder {
             for record in liveEvents {
                 let item = Item(
                     event: record.event, eventSeq: record.seq, history: current, time: nil, timeNs: nil,
-                    scope: nil, taken: nil, label: nil, kind: .fact, source: .liveEvent)
+                    scope: nil, kind: .fact, source: .liveEvent)
                 if seen.insert(item.key).inserted { mine.append(item) }
             }
         }
@@ -198,15 +195,6 @@ public enum HistoryBuilder {
         var secretNames: [UInt64: String] = [:]
         var modes: [UInt64: NetworkMode] = [:]
         var states: [UInt64: ComputerState] = [:]
-        /// The kind of operation holding each computer.
-        var holding: [UInt64: OperationKind] = [:]
-        var operationComputer: [UInt64: UInt64] = [:]
-        /// The highest checkpoint number seen: a checkpoint just taken has a higher one.
-        var maxCheckpoint: UInt64 = 0
-        /// Every checkpoint number seen.
-        var knownCheckpoints = Set<UInt64>()
-        /// The computers whose holding operation already moved them to a checkpoint.
-        var movedInOperation = Set<UInt64>()
         var portComputers: [UInt64: (computer: UInt64, guestPort: UInt16)] = [:]
 
         init(projection: SiloProjection?, names: [UInt64: String]) {
@@ -219,9 +207,6 @@ public enum HistoryBuilder {
         mutating func forget(except keep: Set<UInt64>) {
             states = states.filter { keep.contains($0.key) }
             modes = modes.filter { keep.contains($0.key) }
-            holding = holding.filter { keep.contains($0.key) }
-            operationComputer = operationComputer.filter { keep.contains($0.value) }
-            movedInOperation = movedInOperation.filter { keep.contains($0) }
         }
 
         func name(_ c: UInt64) -> String { names[c] ?? "computer \(c)" }
@@ -252,8 +237,6 @@ public enum HistoryBuilder {
                 modes[e.computer] = e.networkMode
                 states[e.computer] = e.state
                 if let cp = e.parentCheckpoint {
-                    maxCheckpoint = max(maxCheckpoint, cp)
-                    knownCheckpoints.insert(cp)
                     return make(.fork, e.computer, "Forked \(e.name) from checkpoint #\(cp)")
                 }
                 return make(.lifecycle, e.computer, "Set up \(e.name)")
@@ -274,45 +257,10 @@ public enum HistoryBuilder {
                 case (.stopping, .stopped): return make(.lifecycle, c, "Stopped \(name(c))")
                 default: return nil
                 }
-            case .operationStarted(let e):
-                if let c = e.computer {
-                    operationComputer[e.op] = c
-                    if e.holdsComputer {
-                        holding[c] = e.kind
-                        movedInOperation.remove(c)
-                    }
-                }
-                return nil
-            case .operationFinished(let op, _, _):
-                if let c = operationComputer.removeValue(forKey: op) {
-                    holding[c] = nil
-                    movedInOperation.remove(c)
-                }
-                return nil
             case .computerCheckpoint(let e):
-                let taken: Bool
-                if let flag = item.taken {
-                    taken = flag
-                } else if holding[e.computer] == .createCheckpoint {
-                    taken = true
-                } else if holding[e.computer] == .restoreCheckpoint {
-                    // A restore may first save the state it leaves, a checkpoint never seen,
-                    // then go back to one that exists: a checkpoint seen before, or the second
-                    // one of the operation, is the one gone back to.
-                    taken = !knownCheckpoints.contains(e.checkpoint) && !movedInOperation.contains(e.computer)
-                        && e.checkpoint > maxCheckpoint
-                } else {
-                    // No operation says: a checkpoint just taken has a number higher than any
-                    // before it; one gone back to has been seen, or is older.
-                    taken = e.checkpoint > maxCheckpoint && e.checkpoint > (e.parent ?? 0)
-                }
-                if holding[e.computer] != nil { movedInOperation.insert(e.computer) }
-                maxCheckpoint = max(maxCheckpoint, e.checkpoint, e.parent ?? 0)
-                knownCheckpoints.insert(e.checkpoint)
-                if let parent = e.parent { knownCheckpoints.insert(parent) }
                 let row = settled(e.computer)
-                if taken {
-                    let named = item.label.flatMap { $0.isEmpty ? nil : " (\($0))" } ?? ""
+                if e.taken {
+                    let named = e.label.flatMap { $0.isEmpty ? nil : " (\($0))" } ?? ""
                     let back = row.flatMap { $0.lastCheckpoint == e.checkpoint ? nil : revert(.restoreCheckpoint(computer: e.computer, checkpoint: e.checkpoint)) }
                     return make(.checkpoint, e.computer, "Checkpoint #\(e.checkpoint) of \(name(e.computer))\(named)", back)
                 }
@@ -347,19 +295,20 @@ public enum HistoryBuilder {
                     attached && present ? revert(.detachSecret(secret: row.secret, computer: row.computer)) : nil)
             case .secretDetached(let s, let c):
                 return make(.boundary, c, "Took secret \(secretName(s)) back from \(name(c))")
-            case .linkResolved(_, let outcome, _):
+            case .linkResolved(_, let outcome, let computer):
                 switch outcome {
-                case .approved: return make(.boundary, nil, "Approved a browser sign-in link")
-                case .denied: return make(.boundary, nil, "Denied a browser sign-in link")
+                case .approved: return make(.boundary, computer, "Approved a browser sign-in link")
+                case .denied: return make(.boundary, computer, "Denied a browser sign-in link")
                 case .expired: return nil
                 }
             case .portOpening(let row):
                 portComputers[row.id] = (row.computer, row.guestPort)
                 return make(.boundary, row.computer, "Opened port \(row.guestPort) of \(name(row.computer))")
-            case .portClosed(let p, _):
-                guard let port = portComputers[p] else { return make(.boundary, nil, "Closed a port") }
+            case .portClosed(let p, let computer):
+                guard let port = portComputers[p] else { return make(.boundary, computer, "Closed a port of \(name(computer))") }
                 return make(.boundary, port.computer, "Closed port \(port.guestPort) of \(name(port.computer))")
-            case .sessionRegistered, .sessionEvicted, .callRefused, .secretHost, .linkRequested, .portState:
+            case .sessionRegistered, .sessionEvicted, .callRefused, .secretHost, .linkRequested, .portState,
+                 .operationStarted, .operationFinished:
                 return nil
             }
         }

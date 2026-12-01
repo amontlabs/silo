@@ -43,9 +43,6 @@ Recommended: replace `mvp-api` with the settled v2 contract.
     follow the engine stream and are not pinned to one history; when `N` leaves the engine's ring or
     `history_id` changes, `follow` delivers `resync`, and Swift takes a fresh snapshot or closes and
     reopens the handle on a new history.
-  - Each v2 event carries what it means without the events before it: `computer_checkpoint`
-    carries `taken` and `label`, and `link_resolved`, `port_state`, `port_closed` and
-    `operation_finished` carry their `computer`.
 - **Command line (`silo <group> <action> [--json]`):** Links the same Zig client. Default output is
   plain text for a person; `--json` prints one versioned JSON object per line (`"v":2`). Exit codes
   are `0` done, `1` refused with named error, `2` wrong arguments, `3` engine unreachable.
@@ -102,6 +99,12 @@ in Zig, in the C interface (`silo_<group>_<action>`), in the Swift app and in
 - **Checkpoint ownership:** `core.State` checks only that a checkpoint id exists and is not being
   made or recently failed; per-computer lineage ownership stays in the driver's on-disk catalog so
   `core.State` remains small and bounded.
+- **Self-sufficient events:** Each v2 event carries what it means without the events before it:
+  `computer_checkpoint` carries `taken` and `label`, and `link_resolved`, `port_state`,
+  `port_closed` and `operation_finished` carry their `computer`. `label` is null for a checkpoint
+  asked for without one or gone back to, and `operation_finished.computer` is null for an
+  operation about no computer, such as `secrets.delete`. A record line holds its event's fields,
+  so the engine's own record names each event's computer too.
 - **Links and ports separation (`mechanism-not-use`):** `links` is the computer-to-Mac channel for
   asking your Mac's browser to open a URL (`BROWSER` / `xdg-open`). `ports` is the Mac-to-computer
   channel for exposing a computer's TCP port on your Mac. Approving a link that carries a loopback

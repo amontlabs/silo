@@ -180,6 +180,10 @@ func json(_ text: String) -> Data { Data(text.utf8) }
             #"{"kind":"computer_state"}"#,
             #"{"data":{"computer":1}}"#,
             #"{"kind":"call_refused","data":{"session":1,"number":2,"code":"invalid_handle"}}"#,
+            // A link's or a port's event that names no computer.
+            #"{"kind":"link_resolved","data":{"link":6,"outcome":"expired"}}"#,
+            #"{"kind":"port_state","data":{"port":7,"state":"closing"}}"#,
+            #"{"kind":"port_closed","data":{"port":7}}"#,
             #"[1,2]"#, "", "{", "null",
         ]
         for text in bad {
