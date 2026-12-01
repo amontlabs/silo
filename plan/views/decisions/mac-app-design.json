@@ -7,5 +7,6 @@
     "kinds-look-different",
     "mvp-api"
   ],
-  "verdict": "take"
+  "verdict": "take",
+  "replaced_by": "mac-app-design-v2"
 }
