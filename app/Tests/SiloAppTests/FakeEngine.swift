@@ -119,8 +119,8 @@ final class FakeEngine: @unchecked Sendable {
     private var actionsReleased = 0
     /// How many mutating calls are waiting.
     private(set) var actionsWaiting = 0
-    /// How many mutating calls of clients came to the engine, counted as each comes, before it
-    /// is checked: calls refused with `history_changed` and the like count too.
+    /// How many mutating call attempts entered `mutate`, counted before the handle is checked
+    /// (including attempts refused with `handle_closed` or `history_changed`).
     private(set) var clientCalls = 0
     /// The most whole inputs one `follow` hands out: a follower may take several to catch up.
     var inputsPerFollow = Int.max
@@ -809,11 +809,11 @@ final class FakeEngine: @unchecked Sendable {
     // -----------------------------------------------------------------------------------------
 
     /// Waits while reads are held. Called with `cond` held. A read whose client is closed while
-    /// it waits fails with `engine_unreachable` and answers nothing, as a read of the library
-    /// that `silo_client_close` wakes does. One whose engine was rebuilt while it waited lost its answer with
-    /// the old engine: the library sends it again, finds the new history and latches, so it
-    /// fails with `history_changed`, or with `outcome_unknown` when the engine may have written
-    /// a file for it.
+    /// it waits fails with `engine_unreachable` (or `outcome_unknown` when the engine may have
+    /// written a file for it), matching `client.zig` when `silo_client_close` wakes it. One whose
+    /// engine was rebuilt while it waited lost its answer with the old engine: the library sends
+    /// it again, finds the new history and latches, so it fails with `history_changed`, or with
+    /// `outcome_unknown` when the engine may have written a file for it.
     private func slowRead(_ client: FakeClient, writesFile: Bool) throws(SiloError) {
         let ticket = readsReleased
         let deadline = Date().addingTimeInterval(5)
@@ -823,7 +823,11 @@ final class FakeEngine: @unchecked Sendable {
             if !cond.wait(until: deadline) { break }
         }
         readsWaiting -= 1
-        if client.closed { throw .failed(.engineUnreachable, message: "engine_unreachable") }
+        if client.closed {
+            throw writesFile
+                ? .failed(.outcomeUnknown, message: "outcome_unknown")
+                : .failed(.engineUnreachable, message: "engine_unreachable")
+        }
         if lostToRebuild(client) {
             throw writesFile
                 ? .failed(.outcomeUnknown, message: "outcome_unknown")

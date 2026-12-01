@@ -263,16 +263,28 @@ public final class EngineSessionController: Sendable {
                 await deliver(run, box) { $0.sessionConnecting(reason: why) }
             }
 
-            let ending = await serve(connection, run, box, onLive: {
+            let served = await serve(connection, run, box, onLive: {
                 delay = reconnectBackoff.initial
             })
 
-            state.withLock { s in
+            // Resolve any restart reason under the same lock that retires `active`, so a
+            // concurrent `restartConnection` upgrading the reason to `.historyMismatch` cannot
+            // be lost between `serve` returning and the connection retiring.
+            let requestedReason: ResyncReason? = state.withLock { s in
                 if s.active?.id == connection.id { s.active = nil }
-                if s.restartRequested?.id == connection.id { s.restartRequested = nil }
+                if let r = s.restartRequested, r.id == connection.id {
+                    s.restartRequested = nil
+                    return r.reason
+                }
+                return nil
             }
             connection.client.close()
             guard isCurrent(run) else { break }
+            let ending: Ending = switch served {
+            case .stopped, .historyChanged: served
+            case .restartRequested, .failed:
+                requestedReason.map(Ending.restartRequested) ?? served
+            }
             switch ending {
             case .stopped:
                 return
@@ -295,15 +307,11 @@ public final class EngineSessionController: Sendable {
         }
     }
 
-    /// How a connection that failed with `error` ends: as the store asked, or, once the
-    /// handle's history is gone from the engine, by connecting again at once.
+    /// How a connection that failed with `error` ends: once the handle's history is gone from
+    /// the engine, by connecting again at once; any store-requested restart reason is resolved
+    /// atomically under the retirement lock in `run`.
     private func ending(_ error: SiloError, _ connection: EngineConnection) -> Ending {
-        let asked = state.withLock { s -> ResyncReason? in
-            guard let r = s.restartRequested, r.id == connection.id else { return nil }
-            return r.reason
-        }
-        if let asked { return .restartRequested(asked) }
-        return error.code == .historyChanged ? .historyChanged : .failed(error)
+        error.code == .historyChanged ? .historyChanged : .failed(error)
     }
 
     /// Reads the whole state, then follows, until the connection ends.
