@@ -7,7 +7,7 @@ only touched files in the repository.
 
 The options:
 
-- Build it in MVP (recommended). The receipt puts the outside record beside the agent's own summary:
+- Build it in MVP (recommended). The receipt holds the outside record:
   the model calls and tool calls read at the boundary, the files created, changed or deleted between
   checkpoints, the hosts reached and bytes sent, and any gap, shown in the Swift Mac app (`mac-app`)
   and in `silo`, with copy and export controls so you can hand a full receipt with its relevant

@@ -59,7 +59,7 @@ in Zig, in the C interface (`silo_<group>_<action>`), in the Swift app and in
 | | `snapshot` | read | -> full state at `{ history_id, event_seq }` | `engine_unreachable` |
 | | `follow` | stream | `{ history_id, after_seq }` -> numbered `Event` stream or `resync` | `version_unsupported` |
 | `computers` | `setup` | granting | `{ name, network_mode }` -> `{ computer_id, op_id }` | `invalid_input`, `disk_too_small` |
-| | `list`, `get` | read | `[computer_id]` -> `Computer` rows (`id`, `name`, `state`, `network_mode`, `ssh_alias`, `last_checkpoint_id`, `parent_computer_id`, `parent_checkpoint_id`) | `unknown_computer` |
+| | `list`, `get` | read | `[computer_id]` -> `Computer` rows (`id`, `name`, `state`, `network_mode`, `ssh_alias`, `last_checkpoint`, `parent_computer`, `parent_checkpoint`) | `unknown_computer` |
 | | `start`, `stop`, `pause`, `resume` | protective / control | `{ computer_id }` -> `{ op_id }` | `unknown_computer`, `invalid_state`, `operation_under_way` |
 | | `drop` | destructive | `{ computer_id }` -> `{ op_id }` | `unknown_computer`, `computer_running` |
 | | `ssh_info` | read | `{ computer_id }` -> `{ ssh_alias, user, config_installed, ssh_command }` | `unknown_computer` |
