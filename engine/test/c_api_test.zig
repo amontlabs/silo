@@ -120,7 +120,7 @@ test "every handle is checked on every call, and every buffer is freed once" {
     try expectOk(silo.silo_client_open(str(tmp.path()), &handle));
     var out: silo.SiloBuf = .{ .ptr = null, .len = 0 };
     try expectOk(silo.silo_engine_status(handle, &out));
-    try testing.expect(std.mem.indexOf(u8, bufText(&out), "\"version\":1") != null);
+    try testing.expect(std.mem.indexOf(u8, bufText(&out), "\"version\":2") != null);
 
     // A copy of a buffer freed already is refused, and so is the same struct freed twice.
     const copy = out;
@@ -364,7 +364,7 @@ test "a receipt exports from the C interface as the engine renders it" {
     try expectOk(silo.silo_buf_free(&out));
 
     try expectOk(silo.silo_receipts_export(a, second, h.SILO_EXPORT_JSONL, true, true, no_str, &out));
-    try testing.expect(std.mem.startsWith(u8, bufText(&out), "{\"v\":1,\"kind\":\"receipt\",\"receipt\":2,"));
+    try testing.expect(std.mem.startsWith(u8, bufText(&out), "{\"v\":2,\"kind\":\"receipt\",\"receipt\":2,"));
     try expectOk(silo.silo_buf_free(&out));
 
     // The engine writes exports outside its own data.
@@ -403,7 +403,7 @@ test "a receipt exports from the C interface as the engine renders it" {
     var diffs_buf: sys.PathBuf = undefined;
     const diffs = try sys.readFileAlloc(gpa, try sys.pathZ(&diffs_buf, "{s}/diffs.json", .{dest}), 1 << 20);
     defer gpa.free(diffs);
-    try testing.expect(std.mem.startsWith(u8, diffs, "{\"v\":1,\"diffs\":["));
+    try testing.expect(std.mem.startsWith(u8, diffs, "{\"v\":2,\"diffs\":["));
     try expectOk(silo.silo_receipts_export(a, second, h.SILO_EXPORT_BUNDLE, true, true, str(dest), &out));
     try expectOk(silo.silo_buf_free(&out));
     var file_buf: sys.PathBuf = undefined;
@@ -457,7 +457,7 @@ test "silo_secrets_add wipes the caller's copy of the value" {
 fn seqOf(snapshot: []const u8) !u64 {
     const parsed = try std.json.parseFromSlice(std.json.Value, gpa, snapshot, .{});
     defer parsed.deinit();
-    try testing.expectEqual(@as(i64, 1), parsed.value.object.get("v").?.integer);
+    try testing.expectEqual(@as(i64, api.version), parsed.value.object.get("v").?.integer);
     return @intCast(parsed.value.object.get("seq").?.integer);
 }
 
@@ -580,7 +580,7 @@ test "a follow after a snapshot hands out the next event, never one past it" {
                 // The first event handed out is the one right after the snapshot.
                 const parsed = try std.json.parseFromSlice(std.json.Value, gpa, bufText(&f.events_json), .{});
                 defer parsed.deinit();
-                try testing.expectEqual(@as(i64, 1), parsed.value.object.get("v").?.integer);
+                try testing.expectEqual(@as(i64, api.version), parsed.value.object.get("v").?.integer);
                 const first = parsed.value.object.get("events").?.array.items[0].object.get("seq").?.integer;
                 try testing.expectEqual(@as(i64, @intCast(n + 1)), first);
                 break;
@@ -996,7 +996,7 @@ fn everyFunction() !void {
     {
         const status = try takeText(lib("silo_engine_status")(a, &out), &out);
         defer gpa.free(status);
-        try expectHolds(status, "\"v\":1,\"version\":1,");
+        try expectHolds(status, "\"v\":2,\"version\":2,");
         try expectHolds(status, "\"computers_count\":0");
     }
 
@@ -1093,7 +1093,7 @@ fn everyFunction() !void {
     {
         const list = try takeText(lib("silo_secrets_list")(a, &out), &out);
         defer gpa.free(list);
-        try testing.expectEqualStrings("{\"v\":1,\"rows\":[]}", list);
+        try testing.expectEqualStrings("{\"v\":2,\"rows\":[]}", list);
     }
     try expectCode(@backingInt(api.ErrorCode.unknown_secret), lib("silo_secrets_delete")(a, secret, &acc));
 
@@ -1181,7 +1181,7 @@ fn everyFunction() !void {
         try expectHolds(of_main, "\"guest_port\":50946,\"host_port\":50946");
         const of_fork = try takeText(lib("silo_ports_list")(a, fork, &out), &out);
         defer gpa.free(of_fork);
-        try testing.expectEqualStrings("{\"v\":1,\"rows\":[]}", of_fork);
+        try testing.expectEqualStrings("{\"v\":2,\"rows\":[]}", of_fork);
         const of_all = try takeText(lib("silo_ports_list")(a, 0, &out), &out);
         defer gpa.free(of_all);
         try testing.expectEqualStrings(of_main, of_all);
@@ -1193,7 +1193,7 @@ fn everyFunction() !void {
     {
         const of_all = try takeText(lib("silo_ports_list")(a, 0, &out), &out);
         defer gpa.free(of_all);
-        try testing.expectEqualStrings("{\"v\":1,\"rows\":[]}", of_all);
+        try testing.expectEqualStrings("{\"v\":2,\"rows\":[]}", of_all);
     }
     try expectCode(@backingInt(api.ErrorCode.unknown_port), lib("silo_ports_close")(a, port, &acc));
 
@@ -1214,6 +1214,8 @@ fn everyFunction() !void {
         const lines = try takeText(lib("silo_record_query")(a, main, none, none, .{ .present = false, .value = 0 }, h.SILO_RECORD_ALL, .{ .present = true, .value = 5 }, &out), &out);
         defer gpa.free(lines);
         try testing.expectEqual(@as(usize, 5), std.mem.count(u8, lines, "\n"));
+        // Record lines keep the version of the record, whatever the protocol's.
+        try testing.expect(std.mem.startsWith(u8, lines, "{\"v\":1,\"seq\":1,"));
         try expectHolds(lines, "\"kind\":\"computer_added\"");
         const checkpoints = try takeText(lib("silo_record_query")(a, main, none, none, .{ .present = true, .value = h.SILO_RECORD_KIND_CONTROL }, h.SILO_RECORD_FACT, .{ .present = false, .value = 0 }, &out), &out);
         defer gpa.free(checkpoints);

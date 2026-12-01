@@ -395,7 +395,7 @@ test "a frame goes through a socket pair, and a bad one is refused" {
 
     const buf = try std.testing.allocator.create(FrameBuf);
     defer std.testing.allocator.destroy(buf);
-    const welcome: api.Welcome = .{ .version = 1, .history = @fromBackingInt(5), .last_event = @fromBackingInt(9) };
+    const welcome: api.Welcome = .{ .version = api.version, .history = @fromBackingInt(5), .last_event = @fromBackingInt(9) };
     try sendMessage(fds[0], buf, .welcome, 0, 0, &welcome);
     var count: u64 = 0;
     const got = readFrame(fds[1], buf, &count);

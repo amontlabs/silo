@@ -712,8 +712,10 @@ test "reads, bad hosts, bad numbers, bad lengths and versions are refused" {
     try testing.expectError(error.InvalidInput, input.validate(&.{ .frame = .{ .origin = .host, .header = header(.request, 1, 0, start_bytes), .sealed = start_bytes } }));
     try testing.expectError(error.InvalidInput, input.validate(&.{ .frame = .{ .origin = .host, .header = header(.request, 0, 1, start_bytes), .sealed = start_bytes } }));
     var raw: input.Raw = .{ .frame = .{ .origin = .host, .header = header(.request, 1, 1, start_bytes), .sealed = start_bytes } };
-    raw.frame.header.version = 2;
-    try testing.expectError(error.VersionUnsupported, input.validate(&raw));
+    for ([_]u16{ 1, 3 }) |other| {
+        raw.frame.header.version = other;
+        try testing.expectError(error.VersionUnsupported, input.validate(&raw));
+    }
     // A frame whose checksum fails never gets sealed.
     var bad_crc = header(.request, 1, 1, start_bytes);
     bad_crc.body_crc +%= 1;

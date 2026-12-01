@@ -72,8 +72,8 @@ pub const InvariantError = error{
     /// A counter, the clock or the number of the last input or event is lower than it was.
     WentBackwards,
     /// A computer names a source computer without the checkpoint it was forked from, or the
-    /// other way round, or names itself as its source: a computer set up from nothing names
-    /// neither, and a fork names both.
+    /// other way round, or names a source that is not older than itself: a computer set up from
+    /// nothing names neither, and a fork names both, and a computer that was there before it.
     ParentCheckpointWrong,
     /// An operation under way restores or forks a checkpoint that failed, or that another
     /// operation is still making.
@@ -437,10 +437,11 @@ fn hostsUnique(hosts: []const api.Host) InvariantError!void {
 fn checkComputers(computers: []const api.ComputerRow) InvariantError!void {
     for (computers, 0..) |*c, i| {
         // A computer set up from nothing names no source, and a fork names the computer and the
-        // checkpoint it was made from: never itself.
+        // checkpoint it was made from. Its source was made before it, so has an older id: no
+        // computer descends from itself, through any number of forks.
         if ((c.parent_computer == null) != (c.parent_checkpoint == null)) return error.ParentCheckpointWrong;
         if (c.parent_computer) |source| {
-            if (source == c.id) return error.ParentCheckpointWrong;
+            if (ids.raw(source) >= ids.raw(c.id)) return error.ParentCheckpointWrong;
         }
         for (computers[0..i]) |*earlier| {
             if (earlier.name.eql(&c.name)) return error.NameNotUnique;
@@ -495,7 +496,8 @@ fn checkFailedCheckpoints(state: *const State) InvariantError!void {
 fn held(c: *const api.ComputerRow, op: *const Operation) bool {
     return switch (op.work) {
         .setup => c.parent_computer == null and c.parent_checkpoint == null and settingUp(c.state),
-        .fork => c.parent_computer != null and c.parent_checkpoint != null and settingUp(c.state),
+        // The fork names the computer and the checkpoint its making reads.
+        .fork => |*w| settingUp(c.state) and c.parent_computer == w.source and c.parent_checkpoint == w.checkpoint,
         .control => |w| switch (moves.step(w.control, w.before)) {
             .moves => |m| c.state == m.during,
             .refused => false,
@@ -900,6 +902,9 @@ pub const Planted = enum {
     setup_with_a_parent,
     fork_of_itself,
     fork_of_a_computer_never_made,
+    two_forks_of_each_other,
+    fork_made_from_another_source,
+    fork_made_from_another_checkpoint,
     restore_of_a_failed_checkpoint,
     restore_of_a_checkpoint_being_made,
 };
@@ -927,7 +932,8 @@ pub fn caughtAs(fault: Planted) InvariantError {
         .ring_ends_inside_an_input => error.RingDamaged,
         .link_from_the_future => error.FromTheFuture,
         .counter_went_back => error.WentBackwards,
-        .fork_with_no_parent, .setup_with_a_parent, .fork_of_itself => error.ParentCheckpointWrong,
+        .fork_with_no_parent, .setup_with_a_parent, .fork_of_itself, .two_forks_of_each_other => error.ParentCheckpointWrong,
+        .fork_made_from_another_source, .fork_made_from_another_checkpoint => error.ComputerHeldWrongly,
         .restore_of_a_failed_checkpoint, .restore_of_a_checkpoint_being_made => error.CheckpointUnusable,
     };
 }
@@ -1081,6 +1087,12 @@ pub fn fixture(state: *State) void {
     fixtureEvent(&state.ring, 2, 2);
 }
 
+/// Puts `fork` back to being made, by `op`, which reads `source` at `checkpoint`.
+fn makeForkFrom(fork: *api.ComputerRow, op: *Operation, source: ids.ComputerId, checkpoint: ids.CheckpointId) void {
+    fork.state = .setting_up;
+    op.work = .{ .fork = .{ .source = source, .checkpoint = checkpoint, .fork = fork.id, .name = fork.name } };
+}
+
 /// Plants `fault` in a state `fixture` built.
 pub fn plant(state: *State, fault: Planted) void {
     const nowhere = ids.make(ids.ComputerId, 99);
@@ -1137,6 +1149,14 @@ pub fn plant(state: *State, fault: Planted) void {
         .setup_with_a_parent => computers[0].parent_checkpoint = computers[1].parent_checkpoint,
         .fork_of_itself => computers[2].parent_computer = computers[2].id,
         .fork_of_a_computer_never_made => computers[2].parent_computer = nowhere,
+        .two_forks_of_each_other => {
+            computers[1].parent_computer = computers[2].id;
+            computers[2].parent_computer = computers[1].id;
+        },
+        // The fork being started is being made instead, by an operation that reads another
+        // computer, or another checkpoint, than the ones its row names.
+        .fork_made_from_another_source => makeForkFrom(&computers[1], &operations[0], computers[2].id, computers[1].parent_checkpoint.?),
+        .fork_made_from_another_checkpoint => makeForkFrom(&computers[1], &operations[0], computers[1].parent_computer.?, ids.make(ids.CheckpointId, 3)),
         .restore_of_a_failed_checkpoint => {
             // The fork being started is being restored instead, to the checkpoint that failed.
             computers[1].state = .restoring;
@@ -1227,7 +1247,7 @@ test "what a client sees is held to the same: every violation planted in it is c
     base.fill(state);
     const view = try testing.allocator.create(Projection);
     defer testing.allocator.destroy(view);
-    const Fault = enum { id_zero, two_rows_with_one_id, attachment_of_no_computer, computer_names_no_operation, fork_of_itself, fork_with_no_parent, two_ports_on_one_host_port, held_computer_names_no_operation, held_computer_in_another_state, operation_on_a_computer_being_dropped };
+    const Fault = enum { id_zero, two_rows_with_one_id, attachment_of_no_computer, computer_names_no_operation, fork_of_itself, two_forks_of_each_other, fork_with_no_parent, two_ports_on_one_host_port, held_computer_names_no_operation, held_computer_in_another_state, operation_on_a_computer_being_dropped };
     for (std.enums.values(Fault)) |fault| {
         view.copyFrom(base);
         const expected: InvariantError = switch (fault) {
@@ -1249,6 +1269,11 @@ test "what a client sees is held to the same: every violation planted in it is c
             },
             .fork_of_itself => blk: {
                 view.computers.items[2].parent_computer = view.computers.items[2].id;
+                break :blk error.ParentCheckpointWrong;
+            },
+            .two_forks_of_each_other => blk: {
+                view.computers.items[1].parent_computer = view.computers.items[2].id;
+                view.computers.items[2].parent_computer = view.computers.items[1].id;
                 break :blk error.ParentCheckpointWrong;
             },
             .fork_with_no_parent => blk: {

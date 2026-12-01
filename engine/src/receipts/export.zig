@@ -13,7 +13,7 @@ const io = @import("io");
 const json = io.json;
 const Value = std.json.Value;
 
-pub const format_version: u16 = 1;
+pub const format_version: u16 = 2;
 
 pub const Format = enum { markdown, jsonl, bundle };
 
@@ -442,7 +442,7 @@ pub fn bundle(arena: std.mem.Allocator, r: *const Receipt, include_record: bool,
     return out;
 }
 
-/// `{"v":1,"diffs":[...]}`: the file changes of a receipt, with the version of their form.
+/// `{"v":2,"diffs":[...]}`: the file changes of a receipt, with the version of their form.
 fn writeDiffsObject(w: *std.Io.Writer, r: *const Receipt) std.Io.Writer.Error!void {
     var jw: json.Stringify = .{ .writer = w };
     try jw.beginObject();
@@ -465,35 +465,66 @@ fn isOutsideText(key: []const u8) bool {
     return false;
 }
 
-/// Whether the text a line took from outside holds text `holds` finds: the string values of the
-/// fields in `outside_text_fields`, at any depth. The engine's own words, and the fields every
-/// line carries, are never looked at, so a short value such as `fact` or `1` never refuses a
-/// clean receipt.
-pub fn anyString(lines: []const Line, ctx: anytype, comptime holds: fn (@TypeOf(ctx), []const u8) bool) bool {
-    for (lines) |*l| {
-        if (objectHolds(l.object, ctx, holds, 0)) return true;
+/// The fields every line carries, which the recorder writes itself.
+const envelope_fields = [_][]const u8{ "v", "seq", "prev", "time", "computer", "source", "is", "kind" };
+
+fn isEnvelope(key: []const u8) bool {
+    for (envelope_fields) |f| {
+        if (std.mem.eql(u8, key, f)) return true;
     }
     return false;
 }
 
-fn objectHolds(o: std.json.ObjectMap, ctx: anytype, comptime holds: fn (@TypeOf(ctx), []const u8) bool, depth: usize) bool {
+/// Whether a line was written of an event of the engine: a fact whose source is
+/// `engine_event`. Every other line, a report or a fact seen from outside, is text from outside
+/// the engine in every field but the envelope.
+fn fromEngine(l: *const Line) bool {
+    if (!l.is_fact) return false;
+    const source = l.object.get("source") orelse return false;
+    return switch (source) {
+        .object => |o| o.get("engine_event") != null,
+        .null, .bool, .integer, .float, .number_string, .string, .array => false,
+    };
+}
+
+/// Whether the text a line took from outside holds text `holds` finds. A line of an event of
+/// the engine is read in the fields of `outside_text_fields`, at any depth: its other strings
+/// are the engine's own words, so a short value such as `open` never refuses a clean receipt.
+/// Any other line, a report or a fact seen from outside, is read in every field but the
+/// envelope, whatever its name: a program inside a computer chooses its fields. The envelope is
+/// never read.
+pub fn anyString(lines: []const Line, ctx: anytype, comptime holds: fn (@TypeOf(ctx), []const u8) bool) bool {
+    for (lines) |*l| {
+        const every_field = !fromEngine(l);
+        var it = l.object.iterator();
+        while (it.next()) |e| {
+            if (isEnvelope(e.key_ptr.*)) continue;
+            const outside = every_field or isOutsideText(e.key_ptr.*);
+            if (valueHolds(e.value_ptr.*, outside, every_field, ctx, holds, 1)) return true;
+        }
+    }
+    return false;
+}
+
+fn objectHolds(o: std.json.ObjectMap, every_field: bool, ctx: anytype, comptime holds: fn (@TypeOf(ctx), []const u8) bool, depth: usize) bool {
     // Lines the engine wrote are shallow; a deeper one is refused rather than read further.
     if (depth > 32) return true;
     var it = o.iterator();
     while (it.next()) |e| {
-        if (valueHolds(e.value_ptr.*, isOutsideText(e.key_ptr.*), ctx, holds, depth + 1)) return true;
+        const outside = every_field or isOutsideText(e.key_ptr.*);
+        if (valueHolds(e.value_ptr.*, outside, every_field, ctx, holds, depth + 1)) return true;
     }
     return false;
 }
 
-fn valueHolds(v: Value, outside: bool, ctx: anytype, comptime holds: fn (@TypeOf(ctx), []const u8) bool, depth: usize) bool {
+fn valueHolds(v: Value, outside: bool, every_field: bool, ctx: anytype, comptime holds: fn (@TypeOf(ctx), []const u8) bool, depth: usize) bool {
     if (depth > 32) return true;
     return switch (v) {
         .string, .number_string => |s| outside and holds(ctx, s),
         .array => |a| for (a.items) |item| {
-            if (valueHolds(item, outside, ctx, holds, depth + 1)) break true;
+            if (valueHolds(item, outside, every_field, ctx, holds, depth + 1)) break true;
         } else false,
-        .object => |o| objectHolds(o, ctx, holds, depth + 1),
+        .object => |o| objectHolds(o, every_field, ctx, holds, depth + 1),
         .null, .bool, .integer, .float => false,
     };
 }
@@ -542,7 +573,7 @@ test "a receipt keeps facts apart from what programs said, whatever kind of repo
     const in_reports = parsed.object.get("reports").?.array.items;
     try std.testing.expectEqual(@as(usize, 1), in_reports.len);
     try std.testing.expectEqualStrings("agent_summary", in_reports[0].object.get("kind").?.string);
-    try std.testing.expect(std.mem.startsWith(u8, jl, "{\"v\":1,\"kind\":\"receipt\""));
+    try std.testing.expect(std.mem.startsWith(u8, jl, "{\"v\":2,\"kind\":\"receipt\""));
     // The same record gives the same bytes.
     try std.testing.expectEqualStrings(md, try render(arena, &r, .markdown, false, false));
 }
@@ -550,6 +581,48 @@ test "a receipt keeps facts apart from what programs said, whatever kind of repo
 /// A line of the record as the recorder writes it, with `fields` after the common ones.
 fn testLine(arena: std.mem.Allocator, seq: u64, time: []const u8, is: []const u8, kind: []const u8, fields: []const u8) error{OutOfMemory}![]const u8 {
     return std.fmt.allocPrint(arena, "{{\"v\":1,\"seq\":{d},\"prev\":\"00\",\"time\":\"{s}\",\"computer\":\"c1\",\"source\":{{\"outside\":\"test\"}},\"is\":\"{s}\",\"kind\":\"{s}\"{s}}}\n", .{ seq, time, is, kind, fields });
+}
+
+test "a secret in any field of a report or a fact seen from outside is found, and the engine's own words never are" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Probe = struct {
+        fn equals(needle: []const u8, text: []const u8) bool {
+            return std.mem.indexOf(u8, text, needle) != null;
+        }
+    };
+    const leaking = [_][]const u8{
+        // A report of the old kind `agent_summary`, and one of another kind, with the secret in
+        // a field no list names.
+        "{\"v\":1,\"seq\":1,\"prev\":\"00\",\"time\":\"2026-11-28T10:00:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"outside\":\"probe\"},\"is\":\"report\",\"kind\":\"agent_summary\",\"text\":\"done\",\"detail\":\"ghp_SECRET\"}\n",
+        "{\"v\":1,\"seq\":1,\"prev\":\"00\",\"time\":\"2026-11-28T10:00:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"outside\":\"probe\"},\"is\":\"report\",\"kind\":\"progress\",\"steps\":[{\"note\":\"ghp_SECRET\"}]}\n",
+        // A fact seen from outside, with the secret in a field no list names.
+        "{\"v\":1,\"seq\":1,\"prev\":\"00\",\"time\":\"2026-11-28T10:00:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"outside\":\"boundary\"},\"is\":\"fact\",\"kind\":\"host_reached\",\"host\":\"pypi.org\",\"via\":\"ghp_SECRET\"}\n",
+        // A line of an event of the engine, with the secret in a field that holds outside text.
+        "{\"v\":1,\"seq\":1,\"prev\":\"00\",\"time\":\"2026-11-28T10:00:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"engine_event\":3},\"is\":\"fact\",\"kind\":\"computer_added\",\"name\":\"ghp_SECRET\"}\n",
+    };
+    for (leaking) |text| {
+        const lines = try parseLines(arena, text);
+        if (!anyString(lines, @as([]const u8, "ghp_SECRET"), Probe.equals)) {
+            std.debug.print("not found in: {s}", .{text});
+            return error.TestUnexpectedResult;
+        }
+    }
+    // The engine's own words, and the envelope of every line, are never read: a value equal to
+    // one of them is not found in a clean record.
+    const clean =
+        \\{"v":1,"seq":1,"prev":"00","time":"2026-11-28T10:00:00.000000000Z","computer":"c1","source":{"engine_event":3},"is":"fact","kind":"network_mode","mode":"open","state":"stopped"}
+        \\{"v":1,"seq":2,"prev":"00","time":"2026-11-28T10:01:00.000000000Z","computer":"c1","source":{"outside":"probe"},"is":"report","kind":"progress","text":"half way"}
+        \\
+    ;
+    const lines = try parseLines(arena, clean);
+    for ([_][]const u8{ "open", "stopped", "fact", "report", "probe", "c1", "progress", "network_mode" }) |word| {
+        if (anyString(lines, word, Probe.equals)) {
+            std.debug.print("found in a clean record: {s}\n", .{word});
+            return error.TestUnexpectedResult;
+        }
+    }
 }
 
 test "a line whose time, kind of statement or checkpoint does not read is damage" {
@@ -681,7 +754,7 @@ test "the same record gives the same bytes, in every form" {
     const r = try receiptEndingAt("c1", lines, all, 2);
     const jl = try render(arena, &r, .jsonl, false, false);
     try std.testing.expectEqualStrings(
-        "{\"v\":1,\"kind\":\"receipt\",\"receipt\":2,\"computer\":\"c1\",\"from_checkpoint\":1,\"to_checkpoint\":2," ++
+        "{\"v\":2,\"kind\":\"receipt\",\"receipt\":2,\"computer\":\"c1\",\"from_checkpoint\":1,\"to_checkpoint\":2," ++
             "\"from_time\":\"2026-11-28T10:00:00.000000000Z\",\"to_time\":\"2026-11-28T10:04:00.000000000Z\"," ++
             "\"facts\":{\"model_calls\":[],\"tool_calls\":[],\"file_diffs\":[],\"gaps\":[],\"engine\":[" ++
             "{\"v\":1,\"seq\":5,\"prev\":\"00\",\"time\":\"2026-11-28T10:04:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"outside\":\"test\"},\"is\":\"fact\",\"kind\":\"computer_checkpoint\",\"checkpoint\":2}]," ++
@@ -701,5 +774,5 @@ test "the same record gives the same bytes, in every form" {
     const b2 = try bundle(arena, &r2, true, true);
     try std.testing.expectEqualStrings(b1.receipt_md, b2.receipt_md);
     try std.testing.expectEqualStrings(b1.record_jsonl.?, b2.record_jsonl.?);
-    try std.testing.expectEqualStrings("{\"v\":1,\"diffs\":[]}\n", b1.diffs_json.?);
+    try std.testing.expectEqualStrings("{\"v\":2,\"diffs\":[]}\n", b1.diffs_json.?);
 }

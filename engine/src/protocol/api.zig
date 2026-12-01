@@ -1,4 +1,4 @@
-//! The engine's protocol, version 1: the one definition of every message, call, reply, event and
+//! The engine's protocol, version 2: the one definition of every message, call, reply, event and
 //! named failure between the engine and its clients (`mvp-api`). The C interface and the `silo`
 //! command are derived from it.
 //!
@@ -27,9 +27,9 @@ pub const HistoryId = ids.HistoryId;
 pub const limits_profile = @import("build_options").limits_profile;
 
 /// The protocol version this definition describes.
-pub const version: u16 = 1;
+pub const version: u16 = 2;
 /// The versions a reader of this build accepts. Any other is refused with `version_unsupported`.
-pub const versions_read = [_]u16{1};
+pub const versions_read = [_]u16{2};
 
 // ---------------------------------------------------------------------------------------------
 // Framing
@@ -1214,7 +1214,7 @@ comptime {
 const testing = std.testing;
 
 test "a header round-trips and its reserved bytes must be zero" {
-    const h: Header = .{ .version = 1, .kind = .request, .body_size = 3, .body_crc = crc32c("abc"), .session = 7, .number = 9 };
+    const h: Header = .{ .version = version, .kind = .request, .body_size = 3, .body_crc = crc32c("abc"), .session = 7, .number = 9 };
     var bytes: [header_size]u8 = undefined;
     encodeHeader(h, &bytes);
     const back = try decodeHeader(&bytes);
@@ -1227,9 +1227,12 @@ test "a header round-trips and its reserved bytes must be zero" {
     try testing.expectError(error.ReservedNotZero, decodeHeader(&bad));
     try testing.expectEqual(FrameVerdict{ .refuse = .invalid_input }, headerVerdict(error.ReservedNotZero));
 
-    bad = bytes;
-    std.mem.writeInt(u16, bad[4..6], 2, .little);
-    try testing.expectError(error.VersionUnsupported, decodeHeader(&bad));
+    // Version 1, of before computers were peers, and a later one.
+    for ([_]u16{ 1, 3 }) |other| {
+        bad = bytes;
+        std.mem.writeInt(u16, bad[4..6], other, .little);
+        try testing.expectError(error.VersionUnsupported, decodeHeader(&bad));
+    }
     try testing.expectEqual(FrameVerdict{ .refuse = .version_unsupported }, headerVerdict(error.VersionUnsupported));
 
     bad = bytes;

@@ -1,5 +1,5 @@
 /*
- * silo_client.h: the C interface of Silo's engine client, protocol v1.
+ * silo_client.h: the C interface of Silo's engine client, protocol v2.
  *
  * The app links libsilo_client and calls these functions; the engine runs as its own program
  * and the client speaks to it on its Unix socket.
@@ -25,8 +25,9 @@
  *   silo_client_deinit returns once every such call has. A handle is never issued twice, even
  *   across silo_client_deinit and silo_client_init.
  * - Answers are UTF-8 JSON objects whose first field is "v", the version of their form. A list
- *   is {"v":1,"rows":[...]}, every page of it: the library pages through the engine's answer.
- *   silo_record_query answers with the stored record lines, one per line, each with its "v".
+ *   is {"v":2,"rows":[...]}, every page of it: the library pages through the engine's answer.
+ *   silo_record_query answers with the stored record lines, one per line, each with its "v":
+ *   the version of the record, 1, which records keep so that old ones stay readable.
  */
 
 #ifndef SILO_CLIENT_H
@@ -40,9 +41,9 @@
 extern "C" {
 #endif
 
-#define SILO_PROTOCOL_VERSION 1
+#define SILO_PROTOCOL_VERSION 2
 
-/* Named failures. 1 to 34 are the engine's own, with the numbers of protocol v1. 13 and 18 name
+/* Named failures. 1 to 34 are the engine's own, with the numbers of protocol v2. 13 and 18 name
    nothing, so no number ever names two failures. */
 typedef enum SiloErrorCode {
     SILO_OK = 0,
@@ -139,7 +140,7 @@ typedef struct SiloAccepted {
     uint64_t port;
     uint16_t host_port;
     /* For silo_secrets_add and silo_secrets_attach: what the engine holds of the secret (its
-     * name, its hosts, the placeholder a computer sees), as {"v":1,...}. Owned by the caller,
+     * name, its hosts, the placeholder a computer sees), as {"v":2,...}. Owned by the caller,
      * who frees it with silo_buf_free. {NULL, 0} for every other call. */
     SiloBuf details_json;
 } SiloAccepted;
@@ -207,11 +208,11 @@ SiloStatus silo_client_close(SiloClient client);
 
 /* engine */
 SiloStatus silo_engine_status(SiloClient client, SiloBuf *out_json);
-/* The whole state the client holds, as {"v":1,"history":...,"seq":...,...}. silo_engine_follow
+/* The whole state the client holds, as {"v":2,"history":...,"seq":...,...}. silo_engine_follow
  * then hands out every event after it, in order, or SILO_FOLLOW_RESYNC. */
 SiloStatus silo_engine_snapshot(SiloClient client, SiloBuf *out_json);
 /* Waits up to timeout_ms (-1: no limit) for the engine's next events, and applies them.
- * events_json is {"v":1,"events":[...]}. SILO_FOLLOW_RESYNC means the client's state is not the
+ * events_json is {"v":2,"events":[...]}. SILO_FOLLOW_RESYNC means the client's state is not the
  * one last handed out (the first follow before any snapshot, a rebuilt engine, events that
  * could not be handed out): read it again with silo_engine_snapshot. */
 SiloStatus silo_engine_follow(SiloClient client, int32_t timeout_ms, SiloFollow *out);
@@ -270,10 +271,10 @@ SiloStatus silo_record_verify(SiloClient client, uint64_t computer, SiloBuf *out
 /* receipts. A receipt is named by the checkpoint that ends it.
  *
  * silo_receipts_export: with an empty dest_path, out holds the exported Markdown or JSON lines.
- * With dest_path, the engine writes the export there and out is {"v":1,"kind":"written",
+ * With dest_path, the engine writes the export there and out is {"v":2,"kind":"written",
  * "data":"<dest_path>"}: a file for Markdown and JSON lines, a directory for a bundle, which
  * needs dest_path and holds receipt.md, record.jsonl with include_record, and diffs.json
- * ({"v":1,"diffs":[...]}) with include_diffs. A bundle is made beside dest_path and put in place
+ * ({"v":2,"diffs":[...]}) with include_diffs. A bundle is made beside dest_path and put in place
  * in one step. dest_path is absolute, passes through no symbolic link, names no "." or "..",
  * and is not inside the engine's data directory. An export written to a file is not sent again
  * after the connection drops: the call fails with SILO_OUTCOME_UNKNOWN. */

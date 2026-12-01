@@ -409,7 +409,7 @@ pub const Race = enum {
     full_links_push_the_oldest_out,
     /// A call was refused because no operation had room.
     no_room_for_an_operation,
-    /// A second computer was set up from nothing beside one that already was.
+    /// A computer was set up from nothing beside another set up from nothing.
     second_computer_set_up,
     /// A computer that a fork was made from was dropped, and the fork stays, naming it.
     source_dropped_while_its_fork_stays,
@@ -524,7 +524,14 @@ fn noteRaces(t: *const laws.Transition, races: *Races) void {
                 break :blk null;
             },
             .computers_setup => blk: {
-                if (reply.* == .accepted and before.computers.len > 0) met(races, .second_computer_set_up);
+                if (reply.* == .accepted) {
+                    for (before.computers.constSlice()) |*c| {
+                        if (c.parent_computer == null) {
+                            met(races, .second_computer_set_up);
+                            break;
+                        }
+                    }
+                }
                 break :blk null;
             },
             .computers_start, .computers_stop, .computers_pause, .computers_resume => null,
@@ -1040,10 +1047,11 @@ const Moves = struct {
         var hosts: api.SecretHosts = .{};
         hosts.appendAssumeCapacity(the_host);
         switch (kind) {
+            // A name no computer has, beside any other computer, and the name a computer has. The
+            // state is read without its names, so neither answer may hang on which text a name is.
             .computers_setup => {
-                try m.call(.host, .{ .computers_setup = .{ .name = text(api.ComputerName, "main"), .network_mode = .limited } });
-                // Beside a computer, another under a name of its own: every computer is a peer.
-                if (state.computers.len > 0) try m.call(.host, .{ .computers_setup = .{ .name = numbered(api.ComputerName, "c", state.next.computer), .network_mode = .limited } });
+                try m.call(.host, .{ .computers_setup = .{ .name = numbered(api.ComputerName, "c", state.next.computer), .network_mode = .limited } });
+                if (state.computers.len > 0) try m.call(.host, .{ .computers_setup = .{ .name = state.computers.items[0].name, .network_mode = .limited } });
             },
             .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop => {
                 if (kind == .computers_start) try m.call(.host, .{ .computers_start = .{ .computer = m.nowhere() } });

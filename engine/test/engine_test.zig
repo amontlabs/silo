@@ -247,7 +247,7 @@ const RawPeer = struct {
         io.socket.setTimeouts(fd, 5000);
         const self: RawPeer = .{ .fd = fd, .buf = try gpa.create(io.socket.FrameBuf) };
         var h: api.Hello = .{ .versions = .{}, .role = .command };
-        try h.versions.append(1);
+        try h.versions.append(api.version);
         try io.socket.sendMessage(fd, self.buf, .hello, 0, 0, &h);
         var n: u64 = 0;
         try testing.expectEqual(api.Kind.welcome, io.socket.readFrame(fd, self.buf, &n).message.header.kind);
@@ -309,7 +309,7 @@ test "a stalled peer, a follower that does not read and idle peers never hold up
         var stalled = try RawPeer.open(tmp.path());
         defer stalled.close();
         var half: [api.header_size]u8 = undefined;
-        api.encodeHeader(.{ .version = 1, .kind = .register, .body_size = 0, .body_crc = 0, .session = 0, .number = 0 }, &half);
+        api.encodeHeader(.{ .version = api.version, .kind = .register, .body_size = 0, .body_crc = 0, .session = 0, .number = 0 }, &half);
         try io.socket.sendAll(stalled.fd, half[0..32]);
         const stalled_at = try sys.tryAwakeNs();
 
@@ -363,7 +363,7 @@ test "a stalled peer, a follower that does not read and idle peers never hold up
         var stalled = try RawPeer.open(tmp.path());
         defer stalled.close();
         var half: [api.header_size]u8 = undefined;
-        api.encodeHeader(.{ .version = 1, .kind = .register, .body_size = 0, .body_crc = 0, .session = 0, .number = 0 }, &half);
+        api.encodeHeader(.{ .version = api.version, .kind = .register, .body_size = 0, .body_crc = 0, .session = 0, .number = 0 }, &half);
         try io.socket.sendAll(stalled.fd, half[0..32]);
         try support.waitFor(10_000, r.engine, closedBadFrames);
     }
