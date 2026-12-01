@@ -1358,7 +1358,8 @@ pub const Engine = struct {
 
     /// The computer `computer` was forked from at `checkpoint`, for a record whose line names
     /// only the checkpoint: the one the state names, or else the computer whose record took it.
-    /// A record that does not read is passed over: it is some other computer's.
+    /// A record that does not read is passed over; if it was the real parent, no other record
+    /// took `checkpoint`, so the scan still ends with `log_damaged`.
     fn legacyParent(self: *Engine, computer: api.ComputerId, checkpoint: u64) error{OutOfMemory}!OriginRead {
         const st = self.rt.store.state;
         if (indexOf(&st.computers, computer)) |i| {
@@ -2222,8 +2223,9 @@ fn lineageReads(gpa: std.mem.Allocator) !void {
     // forked from `fork` at 1, which `fork` holds from `main`.
     try writeRecord(e, 59, &.{ .{ "parent_computer", int(4) }, .{ "parent_checkpoint", int(1) } }, 109);
     try writeRecord(e, 60, &.{ .{ "parent_computer", int(2) }, .{ "parent_checkpoint", int(1) } }, 110);
-    // Forked from `fork` at 4, which `fork` neither took nor holds: it was forked at 2.
-    try writeRecord(e, 62, &.{ .{ "parent_computer", int(2) }, .{ "parent_checkpoint", int(4) } }, 112);
+    // Forked from `fork` at 5, which `main` took after `fork` was forked at 2: `fork` does not
+    // hold 5, so walking past `fork` must refuse rather than reaching `main`'s 5.
+    try writeRecord(e, 62, &.{ .{ "parent_computer", int(2) }, .{ "parent_checkpoint", int(5) } }, 112);
     // Set up, not forked: no earlier checkpoint is in its past.
     try writeRecord(e, 61, &.{ .{ "parent_computer", .null }, .{ "parent_checkpoint", .null } }, 111);
 
