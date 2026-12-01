@@ -51,6 +51,7 @@ pub const Op = enum {
     stat,
     fstat,
     list_dir,
+    files_among,
     lock,
     realpath,
     wall_clock,
@@ -934,6 +935,7 @@ pub const SimSys = struct {
         .stat = stat,
         .fstat = fstat,
         .listDir = listDir,
+        .filesAmong = filesAmong,
         .lockExclusive = lockExclusive,
         .realpath = realpath,
         .geteuid = geteuid,
@@ -1218,6 +1220,27 @@ pub const SimSys = struct {
         return names;
     }
 
+    fn filesAmong(ctx: *anyopaque, path: [:0]const u8, names: []const []const u8) sys.OpenError!?u32 {
+        std.debug.assert(names.len <= 32);
+        const self = of(ctx);
+        const plan = self.enter(.files_among);
+        if (plan == .refuse) return error.OpenFailed;
+        if (self.after(plan)) return error.OpenFailed;
+        const n = self.resolve(path) orelse return error.NotFound;
+        const node = &self.nodes.items[n];
+        if (node.kind != .directory) return error.AccessDenied;
+        if (!self.allows(n, false)) return error.AccessDenied;
+        var held: u32 = 0;
+        for (node.entries.keys(), node.entries.values()) |name, child| {
+            const i = for (names, 0..) |want, i| {
+                if (std.mem.eql(u8, want, name)) break i;
+            } else return null;
+            if (self.nodes.items[child].kind != .file) return null;
+            held |= @as(u32, 1) << @intCast(i);
+        }
+        return held;
+    }
+
     fn lockExclusive(ctx: *anyopaque, fd: Fd) sys.LockError!void {
         const self = of(ctx);
         const plan = self.enter(.lock);
@@ -1495,6 +1518,9 @@ test "locks, modes, owners, clocks and entropy" {
     try testing.expectEqualSlices(u8, &x, &y);
     try testing.expectError(error.NotFound, s.listDir(testing.allocator, "/nowhere"));
     try testing.expectError(error.AccessDenied, s.listDir(testing.allocator, "/d/lock"));
+    const among = [_][]const u8{ "a", "b" };
+    try testing.expectError(error.NotFound, s.filesAmong("/nowhere", &among));
+    try testing.expectError(error.AccessDenied, s.filesAmong("/d/lock", &among));
     try sim.expectNoLeaks();
 }
 
@@ -1710,4 +1736,25 @@ test "the write hook sees every write, whether it is refused, cut short or made"
     // Nothing a test does to the machine itself is shown.
     sim.writeDurable("/d/g", "durable");
     try testing.expectEqual(@as(u64, 3), seen.writes);
+}
+
+test "a directory read for named files sees which of them it holds, and null for anything else" {
+    var sim: SimSys = .init(testing.allocator, .{});
+    defer sim.deinit();
+    const s = sim.ops();
+    const names = [_][]const u8{ "a", "b" };
+    sim.mkdirDurable("/d");
+    try testing.expectEqual(@as(?u32, 0), try s.filesAmong("/d", &names));
+    sim.writeDurable("/d/b", "x");
+    try testing.expectEqual(@as(?u32, 0b10), try s.filesAmong("/d", &names));
+    sim.mkdirDurable("/d/a");
+    try testing.expectEqual(@as(?u32, null), try s.filesAmong("/d", &names));
+    sim.mkdirDurable("/e");
+    sim.writeDurable("/e/a", "x");
+    sim.writeDurable("/e/other", "x");
+    try testing.expectEqual(@as(?u32, null), try s.filesAmong("/e", &names));
+    try testing.expectError(error.AccessDenied, s.filesAmong("/e/a", &names));
+    sim.fault = .{ .at = sim.op_calls.get(.files_among) + 1, .op = .files_among, .effect = .fail };
+    try testing.expectError(error.OpenFailed, s.filesAmong("/d", &names));
+    try sim.expectNoLeaks();
 }

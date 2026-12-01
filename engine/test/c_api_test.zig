@@ -548,6 +548,15 @@ test "a call sent again after the engine stopped mid-call is carried out once" {
     try r.stop(gpa);
 }
 
+extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+
+/// Fails if a directory a bundle was made in is left beside `dir`'s entries.
+fn expectNothingStaged(dir: [:0]const u8) !void {
+    const names = try sys.listDir(gpa, dir);
+    defer sys.freeNames(gpa, names);
+    for (names) |n| try testing.expect(!std.mem.startsWith(u8, n, ".silo-export-"));
+}
+
 test "a receipt exports from the C interface as the engine renders it" {
     try begin();
     defer endChecked();
@@ -677,6 +686,11 @@ test "a receipt exports from the C interface as the engine renders it" {
         const mine = try sys.readFileAlloc(gpa, try sys.pathZ(&file_buf, "{s}/record.jsonl", .{held}), 1 << 10);
         defer gpa.free(mine);
         try testing.expectEqualStrings("mine\n", mine);
+        if (k.kind == .file) {
+            const notes = try sys.readFileAlloc(gpa, entry, 1 << 10);
+            defer gpa.free(notes);
+            try testing.expectEqualStrings("mine\n", notes);
+        }
         const info = try sys.stat(entry);
         try testing.expectEqual(@as(sys.Info.Kind, switch (k.kind) {
             .file => .file,
@@ -684,12 +698,44 @@ test "a receipt exports from the C interface as the engine renders it" {
             .link => .symlink,
         }), info.kind);
     }
-    // Nothing staged beside them is left behind.
+    try expectNothingStaged(out_dir.path());
+    // A directory that holds files named as a bundle's but no receipt.md, one that cannot be
+    // read, and one whose receipt.md is not a regular file are not earlier bundles.
     {
-        const names = try sys.listDir(gpa, out_dir.path());
+        var only_buf: sys.PathBuf = undefined;
+        const only = try out_dir.sub(&only_buf, "only-record");
+        try sys.mkdirExclusive(only);
+        try sys.writeFileAtomic(only, "record.jsonl", "mine\n");
+        try expectCode(@backingInt(api.ErrorCode.not_allowed), silo.silo_receipts_export(a, second, h.SILO_EXPORT_BUNDLE, true, true, str(only), &out));
+        const mine = try sys.readFileAlloc(gpa, try sys.pathZ(&file_buf, "{s}/record.jsonl", .{only}), 1 << 10);
+        defer gpa.free(mine);
+        try testing.expectEqualStrings("mine\n", mine);
+        const names = try sys.listDir(gpa, only);
         defer sys.freeNames(gpa, names);
-        for (names) |n| try testing.expect(!std.mem.startsWith(u8, n, ".silo-export-"));
+        try testing.expectEqual(@as(usize, 1), names.len);
     }
+    // Root reads every directory, whatever its mode.
+    if (sys.geteuid() != 0) {
+        var shut_buf: sys.PathBuf = undefined;
+        const shut = try out_dir.sub(&shut_buf, "unreadable");
+        try sys.mkdirExclusive(shut);
+        try sys.chmod(shut, 0);
+        defer sys.chmod(shut, 0o700) catch |err| switch (err) {
+            error.WriteFailed => @panic("the test directory cannot be given back its mode"),
+        };
+        try expectCode(@backingInt(api.ErrorCode.not_allowed), silo.silo_receipts_export(a, second, h.SILO_EXPORT_BUNDLE, false, false, str(shut), &out));
+    }
+    {
+        var fifo_dir_buf: sys.PathBuf = undefined;
+        const fifo_dir = try out_dir.sub(&fifo_dir_buf, "fifo");
+        try sys.mkdirExclusive(fifo_dir);
+        var fifo_buf: sys.PathBuf = undefined;
+        const fifo = try sys.pathZ(&fifo_buf, "{s}/receipt.md", .{fifo_dir});
+        try testing.expectEqual(@as(c_int, 0), mkfifo(fifo.ptr, 0o600));
+        try expectCode(@backingInt(api.ErrorCode.not_allowed), silo.silo_receipts_export(a, second, h.SILO_EXPORT_BUNDLE, false, false, str(fifo_dir), &out));
+        try testing.expectEqual(sys.Info.Kind.other, (try sys.stat(fifo)).kind);
+    }
+    try expectNothingStaged(out_dir.path());
     // An empty directory takes a bundle, by receipt and between two checkpoints.
     for (0..2) |i| {
         var name_buf: [32]u8 = undefined;
@@ -704,13 +750,27 @@ test "a receipt exports from the C interface as the engine renders it" {
         try expectOk(silo.silo_buf_free(&out));
         _ = try sys.stat(try sys.pathZ(&file_buf, "{s}/receipt.md", .{empty}));
     }
+    try expectNothingStaged(out_dir.path());
     // A file or a link at the path is never written over by a bundle.
     try sys.writeFileAtomic(out_dir.path(), "plain", "mine\n");
-    try expectCode(@backingInt(api.ErrorCode.invalid_input), silo.silo_receipts_export(a, second, h.SILO_EXPORT_BUNDLE, false, false, str(try out_dir.sub(&file_buf, "plain")), &out));
+    var plain_buf: sys.PathBuf = undefined;
+    const plain = try out_dir.sub(&plain_buf, "plain");
+    try expectCode(@backingInt(api.ErrorCode.invalid_input), silo.silo_receipts_export(a, second, h.SILO_EXPORT_BUNDLE, false, false, str(plain), &out));
+    {
+        const mine = try sys.readFileAlloc(gpa, plain, 1 << 10);
+        defer gpa.free(mine);
+        try testing.expectEqualStrings("mine\n", mine);
+    }
     var link_buf: sys.PathBuf = undefined;
     const link = try out_dir.sub(&link_buf, "link");
     try testing.expectEqual(@as(c_int, 0), std.c.symlink(dest.ptr, link.ptr));
     try expectCode(@backingInt(api.ErrorCode.not_allowed), silo.silo_receipts_export(a, second, h.SILO_EXPORT_BUNDLE, false, false, str(link), &out));
+    try testing.expectEqual(sys.Info.Kind.symlink, (try sys.stat(link)).kind);
+    // The bundle the link points to keeps every file of its last export.
+    for ([_][]const u8{ "receipt.md", "record.jsonl", "diffs.json" }) |name| {
+        try testing.expectEqual(sys.Info.Kind.file, (try sys.stat(try sys.pathZ(&file_buf, "{s}/{s}", .{ dest, name }))).kind);
+    }
+    try expectNothingStaged(out_dir.path());
     try expectCode(@backingInt(api.ErrorCode.unknown_receipt), silo.silo_receipts_export(a, 99, h.SILO_EXPORT_MARKDOWN, false, false, no_str, &out));
     stopped = true;
     try r.stop(gpa);
