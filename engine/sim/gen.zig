@@ -403,7 +403,7 @@ fn arbitraryText(comptime T: type, r: std.Random) T {
         .url => text(T, url),
         .path => numbered(T, "/tmp/silo-", r.uintLessThan(u32, 4)),
         .secret_value => numbered(T, "value-", r.int(u32)),
-        .placeholder, .ssh_alias, .ssh_user, .ssh_command, .record_lines, .receipt_title, .fact, .agent_summary, .chunk => text(T, "x"),
+        .placeholder, .ssh_alias, .ssh_user, .ssh_command, .record_lines, .receipt_title, .fact, .chunk => text(T, "x"),
     };
 }
 

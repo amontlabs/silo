@@ -952,8 +952,8 @@ pub fn World(comptime core_fault: core.Planted) type {
                     if (w.plants(.malformed_input_refused_as_another)) code.* = switch (code.*) {
                         .invalid_input => .invalid_host,
                         .engine_unreachable, .version_unsupported, .unauthenticated, .session_evicted, .number_too_low, .content_differs => .invalid_input,
-                        .source_full, .table_full, .record_behind, .outcome_unknown, .not_allowed, .already_set_up, .disk_too_small => .invalid_input,
-                        .unknown_computer, .invalid_state, .operation_under_way, .cannot_drop_main, .computer_running, .invalid_host => .invalid_input,
+                        .source_full, .table_full, .record_behind, .outcome_unknown, .not_allowed, .disk_too_small => .invalid_input,
+                        .unknown_computer, .invalid_state, .operation_under_way, .computer_running, .invalid_host => .invalid_input,
                         .duplicate_secret_name, .empty_hosts, .unknown_secret, .unknown_checkpoint, .unknown_link, .port_busy => .invalid_input,
                         .expired, .unknown_port, .not_supported_in_mvp, .unknown_receipt, .write_failed, .state_damaged => .invalid_input,
                         .log_damaged, .driver_failed => .invalid_input,

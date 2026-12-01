@@ -26,7 +26,7 @@ pub const SiloAccepted = extern struct {
     port: u64,
     host_port: u16,
     /// For `secrets.add` and `secrets.attach`: what the engine holds of the secret, as
-    /// `{"v":1,...}`, owned by the caller; `{NULL, 0}` for the other calls.
+    /// `{"v":2,...}`, owned by the caller; `{NULL, 0}` for the other calls.
     details_json: SiloBuf,
 };
 pub const SiloClient = u64;
@@ -482,11 +482,15 @@ fn mutate(h: SiloClient, out: ?*SiloAccepted, c: *const api.MutationCall) SiloSt
     }
 }
 
+/// The version of the form of every JSON answer: the protocol's own. The record's lines keep the
+/// version of the record.
+const form_version: u16 = api.version;
+
 /// Writes a reply's value as one JSON object with its version first.
 fn writeVersioned(jw: *json.Stringify, comptime T: type, v: *const T) json.Error!void {
     try jw.beginObject();
     try jw.objectField("v");
-    try jw.write(@as(u16, 1));
+    try jw.write(form_version);
     switch (@typeInfo(T)) {
         .@"struct" => try json.writeFields(jw, T, v),
         .@"union" => try json.writeUnionFields(jw, T, v),
@@ -590,14 +594,14 @@ fn violation(comptime tag: std.meta.Tag(api.ReadReply)) Paged(tag) {
     return .{ .stop = failCode(.protocol_violation, "protocol_violation") };
 }
 
-/// Writes every page of a paged read as `{"v":1,"rows":[...]}`. Returns the status to hand
+/// Writes every page of a paged read as `{"v":2,"rows":[...]}`. Returns the status to hand
 /// back when the engine or the protocol stops the read, null once every page is written.
 fn writeAllRows(client: *Client, jw: *json.Stringify, first: api.ReadCall, comptime tag: std.meta.Tag(api.ReadReply), comptime setAfter: anytype) json.Error!?SiloStatus {
     const Page = @FieldType(api.ReadReply, @tagName(tag));
     const Row = @FieldType(Page, "rows").Item;
     try jw.beginObject();
     try jw.objectField("v");
-    try jw.write(@as(u16, 1));
+    try jw.write(form_version);
     try jw.objectField("rows");
     try jw.beginArray();
     var c = first;
@@ -626,7 +630,7 @@ fn writeAllRows(client: *Client, jw: *json.Stringify, first: api.ReadCall, compt
     return null;
 }
 
-/// A paged read, every page of it, handed out as `{"v":1,"rows":[...]}`. `setAfter` puts the
+/// A paged read, every page of it, handed out as `{"v":2,"rows":[...]}`. `setAfter` puts the
 /// page's `next` into the call for the page after.
 fn readAllRows(h: SiloClient, out: ?*SiloBuf, first: api.ReadCall, comptime tag: std.meta.Tag(api.ReadReply), comptime setAfter: anytype) SiloStatus {
     const o = out orelse return invalidArg("out is NULL");
@@ -780,11 +784,11 @@ pub export fn silo_engine_follow(h: SiloClient, timeout_ms: i32, out: ?*SiloFoll
     return ok();
 }
 
-/// `{"v":1,"events":[...]}`.
+/// `{"v":2,"events":[...]}`.
 fn writeRecords(jw: *json.Stringify, records: []const api.EventRecord) json.Error!void {
     try jw.beginObject();
     try jw.objectField("v");
-    try jw.write(@as(u16, 1));
+    try jw.write(form_version);
     try jw.objectField("events");
     try jw.beginArray();
     for (records) |*r| try json.write(jw, api.EventRecord, r);
@@ -1281,7 +1285,7 @@ test "an accepted reply fills the fields its call names, and no other" {
     const details = detailsOf(&cases[3].accepted);
     var buf = try jsonBuf(Details, &details);
     try testing.expectEqualStrings(
-        "{\"v\":1,\"op\":null,\"computer\":null,\"secret\":3,\"checkpoint\":null,\"link\":null,\"port\":null,\"host_port\":null,\"secret_name\":\"github\",\"allowed_hosts\":[\"api.github.com\"],\"placeholder\":null}",
+        "{\"v\":2,\"op\":null,\"computer\":null,\"secret\":3,\"checkpoint\":null,\"link\":null,\"port\":null,\"host_port\":null,\"secret_name\":\"github\",\"allowed_hosts\":[\"api.github.com\"],\"placeholder\":null}",
         buf.ptr.?[0..buf.len],
     );
     try testing.expectEqual(@as(i32, 0), silo_buf_free(&buf).code);

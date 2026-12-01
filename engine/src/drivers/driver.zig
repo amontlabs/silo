@@ -170,8 +170,9 @@ pub const LocalDriver = struct {
 };
 
 /// A driver for tests: it completes every effect, at once or when the test says. With `faults`
-/// it answers as a real driver may: some effects fail, and a checkpoint it never made cannot be
-/// restored or forked.
+/// it answers as a real driver may: some effects fail, and a computer is restored or forked only
+/// from a checkpoint it made of that computer, or of a computer it descends from, up to the
+/// checkpoint its fork was made from.
 pub const MockDriver = struct {
     mutex: sys.Mutex = .{},
     mode: Mode = .complete,
@@ -180,14 +181,19 @@ pub const MockDriver = struct {
     issued: u64 = 0,
     sink: ?*Sink = null,
     faults: ?Faults = null,
-    /// The checkpoints it made, which stand for the catalog on disk.
-    made: [made_max]u64 = undefined,
+    /// The checkpoints it made, each of the computer it was taken of, and the forks it made, each
+    /// with what it was made from: they stand for the catalog on disk.
+    made: [made_max]Made = undefined,
     made_len: usize = 0,
+    forks: [made_max]Fork = undefined,
+    forks_len: usize = 0,
     /// Effects it answered with a failure.
     failed: u64 = 0,
 
     pub const Mode = enum { complete, hold };
     pub const made_max = 4096;
+    pub const Made = struct { checkpoint: core.ids.CheckpointId, computer: core.ids.ComputerId };
+    pub const Fork = struct { fork: core.ids.ComputerId, source: core.ids.ComputerId, checkpoint: core.ids.CheckpointId };
 
     /// How often an effect fails, out of 100, from a seed.
     pub const Faults = struct {
@@ -212,25 +218,60 @@ pub const MockDriver = struct {
         if (sink == null) self.held_len = 0;
     }
 
-    fn madeCheckpoint(self: *const MockDriver, checkpoint: core.ids.CheckpointId) bool {
-        return std.mem.indexOfScalar(u64, self.made[0..self.made_len], @backingInt(checkpoint)) != null;
+    /// The computer `checkpoint` was taken of, when the driver made it.
+    fn ownerOf(self: *const MockDriver, checkpoint: core.ids.CheckpointId) ?core.ids.ComputerId {
+        for (self.made[0..self.made_len]) |m| {
+            if (m.checkpoint == checkpoint) return m.computer;
+        }
+        return null;
     }
 
-    /// What the driver answers to `effect`. Asked again about a checkpoint it made, it answers
-    /// the same: a driver treats an effect it has seen as the same request.
+    fn forkOf(self: *const MockDriver, computer: core.ids.ComputerId) ?Fork {
+        for (self.forks[0..self.forks_len]) |f| {
+            if (f.fork == computer) return f;
+        }
+        return null;
+    }
+
+    /// Whether `computer` holds `checkpoint` on disk: one taken of it, or one its source held
+    /// when the fork was made. Checkpoints are numbered in the order they are taken, so its
+    /// source's holds up to the one the fork was made from, and no later one.
+    fn holds(self: *const MockDriver, computer: core.ids.ComputerId, checkpoint: core.ids.CheckpointId) bool {
+        const owner = self.ownerOf(checkpoint) orelse return false;
+        var at = computer;
+        var last: ?u64 = null;
+        // A fork is made after its source, so the walk ends within one step per fork.
+        for (0..self.forks_len + 1) |_| {
+            if (owner == at) return if (last) |l| @backingInt(checkpoint) <= l else true;
+            const f = self.forkOf(at) orelse return false;
+            at = f.source;
+            last = @min(last orelse @backingInt(f.checkpoint), @backingInt(f.checkpoint));
+        }
+        return false;
+    }
+
+    /// What the driver answers to `effect`. Asked again about a checkpoint or a fork it made, it
+    /// answers the same: a driver treats an effect it has seen as the same request.
     fn answer(self: *MockDriver, effect: *const core.Effect) core.effects.DriverOutcome {
         const faults = if (self.faults) |*f| f else return .ok;
         const random = faults.prng.random();
         switch (effect.*) {
             .create_checkpoint => |*e| {
-                if (self.madeCheckpoint(e.checkpoint)) return .ok;
+                if (self.ownerOf(e.checkpoint) != null) return .ok;
                 if (self.made_len == made_max or random.uintLessThan(u8, 100) < faults.percent) return .{ .failed = .disk_too_small };
-                self.made[self.made_len] = @backingInt(e.checkpoint);
+                self.made[self.made_len] = .{ .checkpoint = e.checkpoint, .computer = e.computer };
                 self.made_len += 1;
                 return .ok;
             },
-            .restore_checkpoint => |e| if (!self.madeCheckpoint(e.checkpoint)) return .{ .failed = .unknown_checkpoint },
-            .fork_computer => |*e| if (!self.madeCheckpoint(e.checkpoint)) return .{ .failed = .unknown_checkpoint },
+            .restore_checkpoint => |e| if (!self.holds(e.computer, e.checkpoint)) return .{ .failed = .unknown_checkpoint },
+            .fork_computer => |*e| {
+                if (self.forkOf(e.fork) != null) return .ok;
+                if (!self.holds(e.source, e.checkpoint)) return .{ .failed = .unknown_checkpoint };
+                if (self.forks_len == made_max or random.uintLessThan(u8, 100) < faults.percent) return .{ .failed = .disk_too_small };
+                self.forks[self.forks_len] = .{ .fork = e.fork, .source = e.source, .checkpoint = e.checkpoint };
+                self.forks_len += 1;
+                return .ok;
+            },
             .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer => {},
             .update_network_mode, .allow_host, .revoke_host, .attach_secret, .detach_secret, .delete_secret => {},
             .open_link, .open_link_and_callback, .open_port, .close_port => {},
@@ -388,6 +429,57 @@ test "a mock driver with faults fails some effects, and never restores a checkpo
         }
     }
     try std.testing.expectEqual(@as(u64, 2), failing.failed);
+}
+
+test "a mock driver with faults restores or forks a computer only from a checkpoint it holds" {
+    const sink = try std.testing.allocator.create(Sink);
+    defer std.testing.allocator.destroy(sink);
+    sink.* = .{};
+    var mock: MockDriver = .{ .faults = .init(1, 0) };
+    const d = mock.driver();
+    var next: u64 = 0;
+    const Ask = struct {
+        fn outcome(dr: Driver, sk: *Sink, id: *u64, effect: core.Effect) core.effects.DriverOutcome {
+            id.* += 1;
+            const row: EffectRow = .{ .id = @fromBackingInt(id.*), .op = @fromBackingInt(id.*), .effect = effect };
+            dr.issue(&row, sk);
+            return sk.take().?.driver.outcome;
+        }
+    };
+    const ok: core.effects.DriverOutcome = .ok;
+    const unknown: core.effects.DriverOutcome = .{ .failed = .unknown_checkpoint };
+    const c = struct {
+        fn id(n: u64) core.ids.ComputerId {
+            return @fromBackingInt(n);
+        }
+        fn cp(n: u64) core.ids.CheckpointId {
+            return @fromBackingInt(n);
+        }
+    };
+    const name = try engine.api.ComputerName.init("f");
+    // Computers 1 and 2 are peers, each set up from nothing: checkpoints 1 and 3 are of 1, 2 of 2.
+    for ([_][2]u64{ .{ 1, 1 }, .{ 2, 2 }, .{ 1, 3 } }) |made| {
+        try std.testing.expectEqual(ok, Ask.outcome(d, sink, &next, .{ .create_checkpoint = .{ .computer = c.id(made[0]), .checkpoint = c.cp(made[1]), .label = null } }));
+    }
+    // A computer goes back to its own checkpoint, never to a peer's.
+    try std.testing.expectEqual(ok, Ask.outcome(d, sink, &next, .{ .restore_checkpoint = .{ .computer = c.id(1), .checkpoint = c.cp(1) } }));
+    try std.testing.expectEqual(unknown, Ask.outcome(d, sink, &next, .{ .restore_checkpoint = .{ .computer = c.id(1), .checkpoint = c.cp(2) } }));
+    try std.testing.expectEqual(unknown, Ask.outcome(d, sink, &next, .{ .restore_checkpoint = .{ .computer = c.id(2), .checkpoint = c.cp(1) } }));
+    // A fork is made of a computer from its own checkpoint, never from a peer's.
+    try std.testing.expectEqual(unknown, Ask.outcome(d, sink, &next, .{ .fork_computer = .{ .source = c.id(2), .checkpoint = c.cp(1), .fork = c.id(3), .name = name } }));
+    try std.testing.expectEqual(ok, Ask.outcome(d, sink, &next, .{ .fork_computer = .{ .source = c.id(1), .checkpoint = c.cp(1), .fork = c.id(4), .name = name } }));
+    // Computer 4, a fork of 1 at checkpoint 1, holds 1, and its own 4; not 3, which 1 took after
+    // the fork, nor 2, of a peer.
+    try std.testing.expectEqual(ok, Ask.outcome(d, sink, &next, .{ .create_checkpoint = .{ .computer = c.id(4), .checkpoint = c.cp(4), .label = null } }));
+    try std.testing.expectEqual(ok, Ask.outcome(d, sink, &next, .{ .restore_checkpoint = .{ .computer = c.id(4), .checkpoint = c.cp(1) } }));
+    try std.testing.expectEqual(ok, Ask.outcome(d, sink, &next, .{ .restore_checkpoint = .{ .computer = c.id(4), .checkpoint = c.cp(4) } }));
+    try std.testing.expectEqual(unknown, Ask.outcome(d, sink, &next, .{ .restore_checkpoint = .{ .computer = c.id(4), .checkpoint = c.cp(3) } }));
+    try std.testing.expectEqual(unknown, Ask.outcome(d, sink, &next, .{ .restore_checkpoint = .{ .computer = c.id(4), .checkpoint = c.cp(2) } }));
+    // A fork of the fork, from its source's checkpoint, holds what its source held.
+    try std.testing.expectEqual(ok, Ask.outcome(d, sink, &next, .{ .fork_computer = .{ .source = c.id(4), .checkpoint = c.cp(1), .fork = c.id(5), .name = name } }));
+    try std.testing.expectEqual(ok, Ask.outcome(d, sink, &next, .{ .restore_checkpoint = .{ .computer = c.id(5), .checkpoint = c.cp(1) } }));
+    try std.testing.expectEqual(unknown, Ask.outcome(d, sink, &next, .{ .restore_checkpoint = .{ .computer = c.id(5), .checkpoint = c.cp(4) } }));
+    try std.testing.expectEqual(unknown, Ask.outcome(d, sink, &next, .{ .fork_computer = .{ .source = c.id(5), .checkpoint = c.cp(3), .fork = c.id(6), .name = name } }));
 }
 
 test "results and observations leave the sink in the order they came" {

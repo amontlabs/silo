@@ -53,7 +53,7 @@ const Raw = struct {
 
     fn hello(self: *Raw) !void {
         var h: api.Hello = .{ .versions = .{}, .role = .command };
-        try h.versions.append(1);
+        try h.versions.append(api.version);
         try socket.sendMessage(self.fd, self.buf, .hello, 0, 0, &h);
         try testing.expectEqual(api.Kind.welcome, (try self.next()).?);
     }
@@ -103,7 +103,7 @@ test "a peer of another user is closed before one byte of it is read" {
     // The peer speaks first, a whole hello, before the engine looks at it. The engine may close
     // the connection before the bytes are sent; that too is a refusal.
     var h: api.Hello = .{ .versions = .{}, .role = .command };
-    try h.versions.append(1);
+    try h.versions.append(api.version);
     socket.sendMessage(raw.fd, raw.buf, .hello, 0, 0, &h) catch |err| switch (err) {
         error.SendFailed => {},
     };
@@ -136,7 +136,7 @@ test "a frame that claims another origin is refused, and a socket of computers r
         // the reserved part of the header, which must be zero.
         const body = "";
         var header: [api.header_size]u8 = undefined;
-        api.encodeHeader(.{ .version = 1, .kind = .register, .body_size = 0, .body_crc = api.crc32c(body), .session = 0, .number = 0 }, &header);
+        api.encodeHeader(.{ .version = api.version, .kind = .register, .body_size = 0, .body_crc = api.crc32c(body), .session = 0, .number = 0 }, &header);
         header[32] = @backingInt(api.CallerOrigin.computer);
         try socket.sendAll(raw.fd, &header);
         try testing.expectEqual(@as(?api.ErrorCode, .invalid_input), try raw.errorThenClose());
@@ -162,7 +162,7 @@ test "a frame that claims another origin is refused, and a socket of computers r
             const len: usize = switch (kind) {
                 .hello => blk: {
                     var h: api.Hello = .{ .versions = .{}, .role = .command };
-                    try h.versions.append(1);
+                    try h.versions.append(api.version);
                     break :blk (try api.encodeToBuffer(api.Hello, &h, raw.buf[api.header_size..])).len;
                 },
                 .request => blk: {
@@ -208,16 +208,17 @@ test "the client checks the engine's user before it sends a byte" {
     try r.stop(gpa);
 }
 
-const Malformed = enum { bad_magic, bad_version, bad_crc, oversized, reserved_not_zero, unknown_kind, short_body };
+const Malformed = enum { bad_magic, old_version, later_version, bad_crc, oversized, reserved_not_zero, unknown_kind, short_body };
 
 fn sendMalformed(raw: *Raw, which: Malformed) !void {
     const body = "\x02\x01";
     var header: [api.header_size]u8 = undefined;
-    api.encodeHeader(.{ .version = 1, .kind = .read, .body_size = body.len, .body_crc = api.crc32c(body), .session = 0, .number = 0 }, &header);
+    api.encodeHeader(.{ .version = api.version, .kind = .read, .body_size = body.len, .body_crc = api.crc32c(body), .session = 0, .number = 0 }, &header);
     var send_body: []const u8 = body;
     switch (which) {
         .bad_magic => header[0] = 'X',
-        .bad_version => std.mem.writeInt(u16, header[4..6], 2, .little),
+        .old_version => std.mem.writeInt(u16, header[4..6], 1, .little),
+        .later_version => std.mem.writeInt(u16, header[4..6], 3, .little),
         .bad_crc => header[12] ^= 0xff,
         .oversized => std.mem.writeInt(u32, header[8..12], api.body_size_max + 1, .little),
         .reserved_not_zero => header[63] = 1,
@@ -227,6 +228,26 @@ fn sendMalformed(raw: *Raw, which: Malformed) !void {
     try socket.sendAll(raw.fd, &header);
     socket.sendAll(raw.fd, send_body) catch {};
     if (which == .short_body) _ = std.c.shutdown(raw.fd, std.c.SHUT.WR);
+}
+
+test "a hello that offers only another version of the protocol is refused by name" {
+    var tmp = try support.TmpDir.make("auth-hello");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .io_timeout_ms = 500 });
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
+    // Version 1, of before computers were peers, and a later one.
+    for ([_]u16{ 1, 3 }) |other| {
+        var raw = try Raw.open(tmp.path());
+        defer raw.close();
+        var h: api.Hello = .{ .versions = .{}, .role = .command };
+        try h.versions.append(other);
+        try socket.sendMessage(raw.fd, raw.buf, .hello, 0, 0, &h);
+        try testing.expectEqual(@as(?api.ErrorCode, .version_unsupported), try raw.errorThenClose());
+    }
+    stopped = true;
+    try r.stop(gpa);
 }
 
 test "a malformed frame closes the connection and never reaches the core" {
@@ -249,7 +270,7 @@ test "a malformed frame closes the connection and never reaches the core" {
             try sendMalformed(&raw, which);
             const code = try raw.errorThenClose();
             const expected: ?api.ErrorCode = switch (which) {
-                .bad_version => .version_unsupported,
+                .old_version, .later_version => .version_unsupported,
                 .reserved_not_zero => .invalid_input,
                 .bad_magic, .bad_crc, .oversized, .unknown_kind, .short_body => null,
             };
@@ -499,7 +520,7 @@ test "random peers and frames: only an authenticated, well-formed call changes t
                 var raw = try Raw.open(tmp.path());
                 defer raw.close();
                 var h: api.Hello = .{ .versions = .{}, .role = .command };
-                try h.versions.append(1);
+                try h.versions.append(api.version);
                 socket.sendMessage(raw.fd, raw.buf, .hello, 0, 0, &h) catch |err| switch (err) {
                     error.SendFailed => {},
                 };
@@ -511,7 +532,7 @@ test "random peers and frames: only an authenticated, well-formed call changes t
                 defer raw.close();
                 try raw.hello();
                 var header: [api.header_size]u8 = undefined;
-                api.encodeHeader(.{ .version = 1, .kind = .register, .body_size = 0, .body_crc = api.crc32c(""), .session = 0, .number = 0 }, &header);
+                api.encodeHeader(.{ .version = api.version, .kind = .register, .body_size = 0, .body_crc = api.crc32c(""), .session = 0, .number = 0 }, &header);
                 header[rng.uintLessThan(usize, header.len)] ^= @as(u8, 1) << rng.int(u3);
                 try socket.sendAll(raw.fd, &header);
                 try drain(&raw);

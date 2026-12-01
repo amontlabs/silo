@@ -134,7 +134,7 @@ pub const Coverage = struct {
     /// Operations that ended, by what they did and how their driver answered.
     works: std.EnumArray(std.meta.Tag(core.Work), std.EnumArray(moves.Outcome, u64)) = .initFill(.initFill(0)),
     failures: std.EnumArray(core.effects.DriverFailure, u64) = .initFill(0),
-    cells: std.EnumArray(moves.Control, std.EnumArray(api.Role, std.EnumArray(api.ComputerState, std.EnumArray(laws.Met, u64)))) = .initFill(.initFill(.initFill(.initFill(0)))),
+    cells: std.EnumArray(moves.Control, std.EnumArray(laws.Origin, std.EnumArray(api.ComputerState, std.EnumArray(laws.Met, u64)))) = .initFill(.initFill(.initFill(.initFill(0)))),
     stress: std.EnumArray(Stress, u64) = .initFill(0),
     faults: std.EnumArray(actions.Fault, u64) = .initFill(0),
     reads: [reads.count]u64 = @splat(0),
@@ -191,8 +191,8 @@ pub const Coverage = struct {
                                     cov.fault(.table_full);
                                 },
                                 .engine_unreachable, .version_unsupported, .unauthenticated, .invalid_input, .session_evicted, .number_too_low => {},
-                                .content_differs, .source_full, .record_behind, .outcome_unknown, .not_allowed, .already_set_up => {},
-                                .disk_too_small, .unknown_computer, .invalid_state, .operation_under_way, .cannot_drop_main => {},
+                                .content_differs, .source_full, .record_behind, .outcome_unknown, .not_allowed => {},
+                                .disk_too_small, .unknown_computer, .invalid_state, .operation_under_way => {},
                                 .computer_running, .invalid_host, .duplicate_secret_name, .empty_hosts, .unknown_secret => {},
                                 .unknown_checkpoint, .unknown_link, .port_busy, .expired, .unknown_port, .not_supported_in_mvp => {},
                                 .unknown_receipt, .write_failed, .state_damaged, .log_damaged, .driver_failed => {},
@@ -211,7 +211,7 @@ pub const Coverage = struct {
             }
         }
         for (t.out.effects.constSlice()) |*row| cov.effects.getPtr(std.meta.activeTag(row.effect)).* += 1;
-        if (laws.cellMet(t)) |cell| cov.cells.getPtr(cell.control).getPtr(cell.role).getPtr(cell.state).getPtr(cell.met).* += 1;
+        if (laws.cellMet(t)) |cell| cov.cells.getPtr(cell.control).getPtr(cell.origin).getPtr(cell.state).getPtr(cell.met).* += 1;
 
         const ended: ?*const core.Operation = switch (t.input.*) {
             .driver => |d| blk: {
@@ -470,20 +470,20 @@ pub fn bucketAt(cov: *Coverage, family: Family, i: usize) ?Bucket {
         .failures => return plain(family, &cov.failures, i),
         .cells => {
             const controls = std.enums.values(moves.Control);
-            const roles = std.enums.values(api.Role);
+            const origins = std.enums.values(laws.Origin);
             const states = std.enums.values(api.ComputerState);
             const mets = std.enums.values(laws.Met);
-            if (i >= controls.len * roles.len * states.len * mets.len) return null;
+            if (i >= controls.len * origins.len * states.len * mets.len) return null;
             const cell: laws.Cell = .{
-                .control = controls[i / (roles.len * states.len * mets.len)],
-                .role = roles[i / (states.len * mets.len) % roles.len],
+                .control = controls[i / (origins.len * states.len * mets.len)],
+                .origin = origins[i / (states.len * mets.len) % origins.len],
                 .state = states[i / mets.len % states.len],
                 .met = mets[i % mets.len],
             };
             return .{
                 .family = family,
-                .name = .of("{s} of a {s} that is {s}: {s}", .{ @tagName(cell.control), @tagName(cell.role), @tagName(cell.state), @tagName(cell.met) }),
-                .hits = cov.cells.getPtr(cell.control).getPtr(cell.role).getPtr(cell.state).getPtr(cell.met),
+                .name = .of("{s} of a computer {s} that is {s}: {s}", .{ @tagName(cell.control), @tagName(cell.origin), @tagName(cell.state), @tagName(cell.met) }),
+                .hits = cov.cells.getPtr(cell.control).getPtr(cell.origin).getPtr(cell.state).getPtr(cell.met),
                 .tracked = laws.cellCanBeMet(cell),
             };
         },
@@ -555,7 +555,7 @@ test "the gate fails on one bucket no history met, and names it" {
         .{ .hits = cov.effects.getPtr(.open_link_and_callback), .name = "open_link_and_callback" },
         .{ .hits = cov.works.getPtr(.restore).getPtr(.failed), .name = "restore failed" },
         .{ .hits = cov.failures.getPtr(.port_busy), .name = "port_busy" },
-        .{ .hits = cov.cells.getPtr(.drop).getPtr(.main).getPtr(.pausing).getPtr(.refused), .name = "drop of a main that is pausing: refused" },
+        .{ .hits = cov.cells.getPtr(.drop).getPtr(.set_up).getPtr(.running).getPtr(.refused), .name = "drop of a computer set_up that is running: refused" },
         .{ .hits = cov.stress.getPtr(.checkpoint_after_restore), .name = "checkpoint_after_restore" },
         .{ .hits = cov.faults.getPtr(.write_torn), .name = "write_torn" },
         .{ .hits = &cov.reads[reads.count - 1], .name = reads.names[reads.count - 1] },
@@ -578,16 +578,16 @@ test "a bucket no history can meet is not tracked" {
     // A failure the core never refuses a call with, and a cell the core never reads.
     cov.refused.getPtr(.engine_unreachable).* = 0;
     cov.failed.getPtr(.table_full).* = 0;
-    cov.cells.getPtr(.start).getPtr(.fork).getPtr(.setting_up).getPtr(.refused).* = 0;
-    cov.cells.getPtr(.start).getPtr(.fork).getPtr(.stopped).getPtr(.refused).* = 0;
+    cov.cells.getPtr(.start).getPtr(.forked).getPtr(.setting_up).getPtr(.refused).* = 0;
+    cov.cells.getPtr(.start).getPtr(.forked).getPtr(.stopped).getPtr(.refused).* = 0;
     try testing.expectEqual(@as(usize, 0), cov.holes().count);
-    // 47 cells of the table can be met: every control of a settled computer, both ways when it
-    // moves, and the drop of main in every state it can be in, being set up among them. Main is
-    // never being dropped.
-    try testing.expectEqual(@as(usize, 47), cov.trackedIn(.cells));
-    try testing.expect(laws.cellCanBeMet(.{ .control = .drop, .role = .main, .state = .setting_up, .met = .refused }));
-    try testing.expect(!laws.cellCanBeMet(.{ .control = .drop, .role = .main, .state = .dropping, .met = .refused }));
-    try testing.expect(!laws.cellCanBeMet(.{ .control = .drop, .role = .fork, .state = .setting_up, .met = .refused }));
+    // 42 cells of the table can be met: every control of a settled computer, set up or forked,
+    // both ways when it moves. A computer being made or dropped, or held by an operation, is
+    // refused before the table is read.
+    try testing.expectEqual(@as(usize, 42), cov.trackedIn(.cells));
+    try testing.expect(laws.cellCanBeMet(.{ .control = .drop, .origin = .set_up, .state = .stopped, .met = .done }));
+    try testing.expect(!laws.cellCanBeMet(.{ .control = .drop, .origin = .set_up, .state = .setting_up, .met = .refused }));
+    try testing.expect(!laws.cellCanBeMet(.{ .control = .drop, .origin = .forked, .state = .dropping, .met = .refused }));
 }
 
 test "two runs add up" {

@@ -1,6 +1,6 @@
 //! How a computer moves between its states (`engine-states-and-failures`). One table says, for
-//! each control, each role and each state a computer can be in, whether the call is refused or
-//! where the computer goes: while the driver works, and once it is done. A driver that fails
+//! each control and each state a computer can be in, whether the call is refused or where the
+//! computer goes: while the driver works, and once it is done. A driver that fails
 //! sends the computer back to the state it was in. The core starts and ends every control from
 //! this table and from nothing else.
 
@@ -33,18 +33,16 @@ pub const Moving = struct {
     done: End,
 };
 
-/// What a control does to a computer of one role in one state.
+/// What a control does to a computer in one state.
 pub const Step = union(enum) {
     refused: api.ErrorCode,
     moves: Moving,
 };
 
 const States = std.EnumArray(api.ComputerState, Step);
-const Roles = std.EnumArray(api.Role, States);
 
 const invalid: Step = .{ .refused = .invalid_state };
 const still_running: Step = .{ .refused = .computer_running };
-const main_stays: Step = .{ .refused = .cannot_drop_main };
 
 fn to(during: api.ComputerState, done: api.ComputerState) Step {
     return .{ .moves = .{ .during = during, .done = .{ .state = done } } };
@@ -102,22 +100,8 @@ const @"resume": States = .init(.{
     .restoring = invalid,
 });
 
-/// Main is never dropped, whatever it is doing.
-const drop_main: States = .init(.{
-    .setting_up = main_stays,
-    .stopped = main_stays,
-    .starting = main_stays,
-    .running = main_stays,
-    .stopping = main_stays,
-    .pausing = main_stays,
-    .paused = main_stays,
-    .resuming = main_stays,
-    .dropping = main_stays,
-    .restoring = main_stays,
-});
-
-/// A fork is dropped only once it is stopped.
-const drop_fork: States = .init(.{
+/// Every computer is a peer, set up or forked: any of them is dropped, once it is stopped.
+const drop: States = .init(.{
     .setting_up = invalid,
     .stopped = .{ .moves = .{ .during = .dropping, .done = .removed } },
     .starting = invalid,
@@ -130,66 +114,33 @@ const drop_fork: States = .init(.{
     .restoring = invalid,
 });
 
-/// Every control, for every role, in every state. A control, a role or a state added to the
-/// protocol does not compile until it has its cells here.
-pub const table: std.EnumArray(Control, Roles) = .init(.{
-    .start = .init(.{ .main = start, .fork = start }),
-    .stop = .init(.{ .main = stop, .fork = stop }),
-    .pause = .init(.{ .main = pause, .fork = pause }),
-    .@"resume" = .init(.{ .main = @"resume", .fork = @"resume" }),
-    .drop = .init(.{ .main = drop_main, .fork = drop_fork }),
+/// Every control, in every state. A control or a state added to the protocol does not compile
+/// until it has its cells here.
+pub const table: std.EnumArray(Control, States) = .init(.{
+    .start = start,
+    .stop = stop,
+    .pause = pause,
+    .@"resume" = @"resume",
+    .drop = drop,
 });
 
-/// What `control` does to a computer of `role` in `state`.
-pub fn step(control: Control, role: api.Role, state: api.ComputerState) Step {
-    return table.get(control).get(role).get(state);
+/// What `control` does to a computer in `state`.
+pub fn step(control: Control, state: api.ComputerState) Step {
+    return table.get(control).get(state);
 }
 
 /// Where a computer that `control` took from `before` is, once its driver answered with
 /// `outcome`. A driver that failed changed nothing: the computer is in `before` again. The
 /// control was started from the table, so `before` is a state it moves a computer from.
-pub fn end(control: Control, role: api.Role, before: api.ComputerState, outcome: Outcome) End {
+pub fn end(control: Control, before: api.ComputerState, outcome: Outcome) End {
     return switch (outcome) {
         .failed => .{ .state = before },
-        .done => switch (step(control, role, before)) {
+        .done => switch (step(control, before)) {
             .moves => |m| m.done,
             // A control that is refused starts no operation, so none ends.
             .refused => .{ .state = before },
         },
     };
-}
-
-/// The refusal `control` gets for `role` in every state, when it gets one: it holds whatever
-/// the computer is doing, so it is told before anything about what is under way.
-pub fn refusedInEveryState(control: Control, role: api.Role) ?api.ErrorCode {
-    return always.get(control).get(role);
-}
-
-const always: std.EnumArray(Control, std.EnumArray(api.Role, ?api.ErrorCode)) = blk: {
-    var out: std.EnumArray(Control, std.EnumArray(api.Role, ?api.ErrorCode)) = .initFill(.initFill(null));
-    for (std.enums.values(Control)) |control| {
-        for (std.enums.values(api.Role)) |role| {
-            out.getPtr(control).set(role, sameRefusal(table.get(control).get(role)));
-        }
-    }
-    break :blk out;
-};
-
-/// The refusal every state of `states` gives, if they all give the same one.
-fn sameRefusal(states: States) ?api.ErrorCode {
-    var same: ?api.ErrorCode = null;
-    for (std.enums.values(api.ComputerState), 0..) |state, i| {
-        const code = switch (states.get(state)) {
-            .refused => |c| c,
-            .moves => return null,
-        };
-        if (i > 0) {
-            const first = same orelse return null;
-            if (first != code) return null;
-        }
-        same = code;
-    }
-    return same;
 }
 
 /// Whether a computer is being made or being dropped. It does not exist yet, or is going: no
@@ -212,24 +163,19 @@ pub fn settled(state: api.ComputerState) bool {
 
 test "the table moves a computer only from a settled state, to a state it then stays in" {
     for (std.enums.values(Control)) |control| {
-        for (std.enums.values(api.Role)) |role| {
-            for (std.enums.values(api.ComputerState)) |state| {
-                switch (step(control, role, state)) {
-                    .refused => try std.testing.expectEqual(End{ .state = state }, end(control, role, state, .done)),
-                    .moves => |m| {
-                        try std.testing.expect(settled(state));
-                        try std.testing.expect(!settled(m.during));
-                        switch (m.done) {
-                            .state => |s| try std.testing.expect(settled(s)),
-                            .removed => try std.testing.expect(beingMadeOrDropped(m.during)),
-                        }
-                    },
-                }
-                try std.testing.expectEqual(End{ .state = state }, end(control, role, state, .failed));
+        for (std.enums.values(api.ComputerState)) |state| {
+            switch (step(control, state)) {
+                .refused => try std.testing.expectEqual(End{ .state = state }, end(control, state, .done)),
+                .moves => |m| {
+                    try std.testing.expect(settled(state));
+                    try std.testing.expect(!settled(m.during));
+                    switch (m.done) {
+                        .state => |s| try std.testing.expect(settled(s)),
+                        .removed => try std.testing.expect(beingMadeOrDropped(m.during)),
+                    }
+                },
             }
+            try std.testing.expectEqual(End{ .state = state }, end(control, state, .failed));
         }
     }
-    try std.testing.expectEqual(@as(?api.ErrorCode, .cannot_drop_main), refusedInEveryState(.drop, .main));
-    try std.testing.expectEqual(@as(?api.ErrorCode, null), refusedInEveryState(.drop, .fork));
-    try std.testing.expectEqual(@as(?api.ErrorCode, null), refusedInEveryState(.start, .main));
 }

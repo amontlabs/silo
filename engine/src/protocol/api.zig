@@ -1,4 +1,4 @@
-//! The engine's protocol, version 1: the one definition of every message, call, reply, event and
+//! The engine's protocol, version 2: the one definition of every message, call, reply, event and
 //! named failure between the engine and its clients (`mvp-api`). The C interface and the `silo`
 //! command are derived from it.
 //!
@@ -27,9 +27,9 @@ pub const HistoryId = ids.HistoryId;
 pub const limits_profile = @import("build_options").limits_profile;
 
 /// The protocol version this definition describes.
-pub const version: u16 = 1;
+pub const version: u16 = 2;
 /// The versions a reader of this build accepts. Any other is refused with `version_unsupported`.
-pub const versions_read = [_]u16{1};
+pub const versions_read = [_]u16{2};
 
 // ---------------------------------------------------------------------------------------------
 // Framing
@@ -154,6 +154,7 @@ pub const CallerOrigin = enum(u8) {
 // Named failures
 // ---------------------------------------------------------------------------------------------
 
+/// A number never names two failures: 13 and 18 name nothing.
 pub const ErrorCode = enum(u16) {
     engine_unreachable = 1,
     version_unsupported = 2,
@@ -167,12 +168,10 @@ pub const ErrorCode = enum(u16) {
     record_behind = 10,
     outcome_unknown = 11,
     not_allowed = 12,
-    already_set_up = 13,
     disk_too_small = 14,
     unknown_computer = 15,
     invalid_state = 16,
     operation_under_way = 17,
-    cannot_drop_main = 18,
     computer_running = 19,
     invalid_host = 20,
     duplicate_secret_name = 21,
@@ -213,7 +212,6 @@ pub const TextKind = enum {
     record_lines,
     receipt_title,
     fact,
-    agent_summary,
     chunk,
 };
 
@@ -350,7 +348,6 @@ pub const SshCommand = Text(256, .ssh_command);
 pub const RecordText = Text(60000, .record_lines);
 pub const ReceiptTitle = Text(128, .receipt_title);
 pub const FactText = Text(512, .fact);
-pub const AgentSummary = Text(8192, .agent_summary);
 /// One part of an answer sent in several messages: the whole state, or an export's text.
 pub const ChunkBytes = Text(60000, .chunk);
 pub const secret_hosts_max = 8;
@@ -361,7 +358,6 @@ pub const SecretHosts = List(Host, secret_hosts_max);
 // ---------------------------------------------------------------------------------------------
 
 pub const NetworkMode = enum(u8) { open = 1, limited = 2, closed = 3 };
-pub const Role = enum(u8) { main = 1, fork = 2 };
 pub const ComputerState = enum(u8) {
     setting_up = 1,
     stopped = 2,
@@ -406,10 +402,12 @@ pub const ExportFormat = enum(u8) { markdown = 1, jsonl = 2, bundle = 3 };
 pub const ComputerRow = struct {
     id: ComputerId,
     name: ComputerName,
-    role: Role,
     state: ComputerState,
     network_mode: NetworkMode,
     last_checkpoint: ?CheckpointId,
+    /// The computer this one was forked from and the checkpoint of it the fork was made from; both
+    /// null for a computer set up from nothing. The source may be dropped since.
+    parent_computer: ?ComputerId,
     parent_checkpoint: ?CheckpointId,
     /// The operation that holds this computer, if any.
     op: ?OperationId,
@@ -767,9 +765,9 @@ pub const CallRefused = struct { session: SessionId, number: u64, code: ErrorCod
 pub const ComputerAdded = struct {
     computer: ComputerId,
     name: ComputerName,
-    role: Role,
     state: ComputerState,
     network_mode: NetworkMode,
+    parent_computer: ?ComputerId,
     parent_checkpoint: ?CheckpointId,
     op: ?OperationId,
 };
@@ -845,11 +843,11 @@ pub const EngineStatus = struct {
 pub const ComputerSummary = struct {
     id: ComputerId,
     name: ComputerName,
-    role: Role,
     state: ComputerState,
     network_mode: NetworkMode,
     ssh_alias: SshAlias,
     last_checkpoint: ?CheckpointId,
+    parent_computer: ?ComputerId,
     parent_checkpoint: ?CheckpointId,
     op: ?OperationId,
 };
@@ -903,11 +901,10 @@ pub const ReceiptSummary = struct {
 pub const ReceiptList = struct { rows: List(ReceiptSummary, 128), next: ?ReceiptId };
 pub const FactKind = enum(u8) { model_call = 1, tool_call = 2, file_change = 3, host_reached = 4, gap = 5 };
 pub const Fact = struct { kind: FactKind, text: FactText };
-/// A receipt: the facts Silo saw, kept apart from the agent's own summary, which is unverified.
+/// A receipt: the facts Silo saw.
 pub const Receipt = struct {
     summary: ReceiptSummary,
     facts: List(Fact, 64),
-    unverified_summary: ?AgentSummary,
 };
 pub const Chunk = struct { index: u16, count: u16, bytes: ChunkBytes };
 pub const ExportResult = union(enum(u8)) { text: Chunk = 1, written: Path = 2 };
@@ -1217,7 +1214,7 @@ comptime {
 const testing = std.testing;
 
 test "a header round-trips and its reserved bytes must be zero" {
-    const h: Header = .{ .version = 1, .kind = .request, .body_size = 3, .body_crc = crc32c("abc"), .session = 7, .number = 9 };
+    const h: Header = .{ .version = version, .kind = .request, .body_size = 3, .body_crc = crc32c("abc"), .session = 7, .number = 9 };
     var bytes: [header_size]u8 = undefined;
     encodeHeader(h, &bytes);
     const back = try decodeHeader(&bytes);
@@ -1230,9 +1227,12 @@ test "a header round-trips and its reserved bytes must be zero" {
     try testing.expectError(error.ReservedNotZero, decodeHeader(&bad));
     try testing.expectEqual(FrameVerdict{ .refuse = .invalid_input }, headerVerdict(error.ReservedNotZero));
 
-    bad = bytes;
-    std.mem.writeInt(u16, bad[4..6], 2, .little);
-    try testing.expectError(error.VersionUnsupported, decodeHeader(&bad));
+    // Version 1, of before computers were peers, and a later one.
+    for ([_]u16{ 1, 3 }) |other| {
+        bad = bytes;
+        std.mem.writeInt(u16, bad[4..6], other, .little);
+        try testing.expectError(error.VersionUnsupported, decodeHeader(&bad));
+    }
     try testing.expectEqual(FrameVerdict{ .refuse = .version_unsupported }, headerVerdict(error.VersionUnsupported));
 
     bad = bytes;

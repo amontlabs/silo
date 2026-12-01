@@ -164,7 +164,7 @@ test "fuzz: the messages of the protocol, and the sealing of a call" {
     const read: api.Read = .{ .history = @fromBackingInt(9), .call = .{ .computers = .{ .list = {} } } };
     try entry(&corpus, try api.encodeToBuffer(api.Read, &read, m.out));
     var hello: api.Hello = .{ .versions = .{}, .role = .app };
-    try hello.versions.append(1);
+    try hello.versions.append(api.version);
     try entry(&corpus, try api.encodeToBuffer(api.Hello, &hello, m.out));
     const follow: api.Follow = .{ .history = @fromBackingInt(9), .after = @fromBackingInt(41) };
     try entry(&corpus, try api.encodeToBuffer(api.Follow, &follow, m.out));
