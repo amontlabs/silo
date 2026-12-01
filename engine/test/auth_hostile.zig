@@ -86,7 +86,7 @@ const Raw = struct {
 };
 
 fn refusedOne(e: *loop.Engine) bool {
-    return @atomicLoad(u64, &e.stats.refused_peers, .acquire) == 1;
+    return e.stats.load(.refused_peers) == 1;
 }
 
 test "a peer of another user is closed before one byte of it is read" {
@@ -112,12 +112,12 @@ test "a peer of another user is closed before one byte of it is read" {
 
     stopped = true;
     const e = r.engine;
-    const stats = e.stats;
+    const stats = e.stats.snapshot();
     const last_input = e.state().last_input;
     try r.stop(gpa);
-    try testing.expectEqual(@as(u64, 1), stats.refused_peers);
-    try testing.expectEqual(@as(u64, 0), stats.accepted);
-    try testing.expectEqual(@as(u64, 0), stats.bytes_read);
+    try testing.expectEqual(@as(u64, 1), stats.get(.refused_peers));
+    try testing.expectEqual(@as(u64, 0), stats.get(.accepted));
+    try testing.expectEqual(@as(u64, 0), stats.get(.bytes_read));
     try testing.expectEqual(@as(u64, 0), last_input);
 }
 
@@ -186,7 +186,7 @@ test "a frame that claims another origin is refused, and a socket of computers r
         }
         try testing.expectEqual(before, r.engine.state().ring.last);
         try testing.expectEqual(@as(u16, 0), r.engine.state().computers.len);
-        try testing.expectEqual(@as(u64, 0), r.engine.stats.bytes_read);
+        try testing.expectEqual(@as(u64, 0), r.engine.stats.load(.bytes_read));
         stopped = true;
         try r.stop(gpa);
     }

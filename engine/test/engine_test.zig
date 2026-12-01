@@ -276,7 +276,7 @@ fn hostCall(computer: api.ComputerId, i: usize) !api.MutationCall {
 }
 
 fn closedBadFrames(e: *const loop.Engine) bool {
-    return @atomicLoad(u64, &e.stats.closed_bad_frames, .acquire) >= 1;
+    return e.stats.load(.closed_bad_frames) >= 1;
 }
 
 test "a stalled peer, a follower that does not read and idle peers never hold up a caller" {
@@ -335,14 +335,14 @@ test "a stalled peer, a follower that does not read and idle peers never hold up
             std.debug.print("the slowest call took {d} ms, all of them {d} ms, of a stall of {d} ms\n", .{ worst / std.time.ns_per_ms, calls_took / std.time.ns_per_ms, stall_ms });
             return err;
         };
-        try testing.expectEqual(@as(u64, 0), @atomicLoad(u64, &r.engine.stats.closed_bad_frames, .acquire));
+        try testing.expectEqual(@as(u64, 0), r.engine.stats.load(.closed_bad_frames));
         // The follower that does not read is let go once its queue is full, and the caller is
         // still answered as fast.
-        while (@atomicLoad(u64, &r.engine.stats.closed_slow, .acquire) == 0 and i < 400) : (i += 1) {
+        while (r.engine.stats.load(.closed_slow) == 0 and i < 400) : (i += 1) {
             const call = try hostCall(made, i);
             worst = @max(worst, try timeCall(cl, &call));
         }
-        try testing.expect(@atomicLoad(u64, &r.engine.stats.closed_slow, .acquire) >= 1);
+        try testing.expect(r.engine.stats.load(.closed_slow) >= 1);
         try testing.expect(worst < stall_ms / 3 * std.time.ns_per_ms);
         stopped = true;
         try r.stop(gpa);
@@ -376,6 +376,44 @@ test "a stalled peer, a follower that does not read and idle peers never hold up
         defer late.close();
         _ = try accepted(try late.call(&.{ .network = .{ .allow_host = .{ .computer = main, .host = try api.Host.init("8.8.8.8") } } }));
     }
+    stopped = true;
+    try r.stop(gpa);
+}
+
+fn closedFollowers(e: *const loop.Engine) bool {
+    return e.stats.load(.closed_followers) >= loop.conns_max - loop.followers_max;
+}
+
+test "AUDIT-K: followers that would fill every connection never keep a caller out" {
+    var mock: drivers.MockDriver = .{};
+    var tmp = try support.TmpDir.make("eng-followers");
+    defer tmp.remove();
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
+    // An event to hand each follower, so that each shows its follow was taken.
+    try support.waitIdle(tmp.path());
+    const st = r.engine.state();
+    const f: api.Follow = .{ .history = st.history, .after = @fromBackingInt(@backingInt(st.lastEvent()) - 1) };
+    var followers: [loop.conns_max]RawPeer = undefined;
+    var opened: usize = 0;
+    defer for (followers[0..opened]) |*p| p.close();
+    while (opened < loop.conns_max) : (opened += 1) {
+        followers[opened] = try RawPeer.open(tmp.path());
+        try io.socket.sendMessage(followers[opened].fd, followers[opened].buf, .follow, 0, 0, &f);
+        var n: u64 = 0;
+        try testing.expectEqual(api.Kind.events, io.socket.readFrame(followers[opened].fd, followers[opened].buf, &n).message.header.kind);
+    }
+    // A caller, with no try again: it is let in at once.
+    const late = client_mod.Client.open(gpa, tmp.path(), .{ .retries = 0 }) catch |err| {
+        std.debug.print("a caller after {d} followers: {t}\n", .{ loop.conns_max, err });
+        return err;
+    };
+    defer late.close();
+    const status = try late.readReply(&.{ .engine = .status });
+    gpa.destroy(status);
+    // The followers that followed first made room for the last.
+    try support.waitFor(10_000, r.engine, closedFollowers);
     stopped = true;
     try r.stop(gpa);
 }
@@ -923,10 +961,10 @@ test "a connection that cannot be taken pauses taking them, and the loop waits r
     low.cur = @intCast(lowest);
     try testing.expectEqual(@as(c_int, 0), std.c.setrlimit(.NOFILE, &low));
     const connected = std.c.connect(peer, @ptrCast(&addr), @sizeOf(std.c.sockaddr.un));
-    const turns_before = @atomicLoad(u64, &r.engine.stats.turns, .acquire);
+    const turns_before = r.engine.stats.load(.turns);
     sys.sleepMs(300);
-    const turns = @atomicLoad(u64, &r.engine.stats.turns, .acquire) - turns_before;
-    const failed = @atomicLoad(u64, &r.engine.stats.accepts_failed, .acquire);
+    const turns = r.engine.stats.load(.turns) - turns_before;
+    const failed = r.engine.stats.load(.accepts_failed);
     try testing.expectEqual(@as(c_int, 0), std.c.setrlimit(.NOFILE, &saved));
     try testing.expectEqual(@as(c_int, 0), connected);
     try testing.expect(failed >= 1);

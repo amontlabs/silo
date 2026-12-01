@@ -83,7 +83,18 @@ fn defaultData(buf: *sys.PathBuf, env: Env, darwin: bool) error{NameTooLong}!?[]
     return try sys.pathZ(buf, "{s}/.local/share/silo", .{home});
 }
 
+/// Makes the process safe to hold secrets, before it holds any: it can write no core file.
+fn hardenProcess() error{LimitFailed}!void {
+    try sys.disableCoreDumps();
+}
+
 pub fn main(init: std.process.Init.Minimal) u8 {
+    hardenProcess() catch |err| switch (err) {
+        error.LimitFailed => {
+            say("silo-engine: core dumps could not be turned off", .{});
+            return 1;
+        },
+    };
     var it = init.args.iterate();
     _ = it.next();
     const given = switch (parseArgs(&it)) {
@@ -243,6 +254,27 @@ test "the default data directory: SILO_DATA, then HOME by system, then XDG_DATA_
     var buf: sys.PathBuf = undefined;
     const e: TestEnv = .{ .pairs = &.{.{ "HOME", &long }} };
     try testing.expectError(error.NameTooLong, defaultData(&buf, e.env(), true));
+}
+
+test "the engine's process can write no core file, nor raise its limit to write one" {
+    try hardenProcess();
+    var limit: std.c.rlimit = undefined;
+    try testing.expectEqual(@as(c_int, 0), std.c.getrlimit(.CORE, &limit));
+    if (limit.cur != 0 or limit.max != 0) {
+        std.debug.print("a core file of up to {d} bytes, and a limit raised up to {d}\n", .{ limit.cur, limit.max });
+        return error.TestUnexpectedResult;
+    }
+    // On Linux a core pattern that pipes the core to a program ignores the limit: the process
+    // must not be dumpable.
+    if (builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        const dumpable = linux.prctl(@backingInt(linux.PR.GET_DUMPABLE), 0, 0, 0, 0);
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(dumpable));
+        if (dumpable != 0) {
+            std.debug.print("the process is dumpable: {d}\n", .{dumpable});
+            return error.TestUnexpectedResult;
+        }
+    }
 }
 
 test "every failure the engine stops with has a name of its own" {
