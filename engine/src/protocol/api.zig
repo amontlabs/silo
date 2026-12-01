@@ -686,7 +686,11 @@ pub fn placeholder(secret: SecretId) Placeholder {
 /// tells nothing about the value without the key, which stays outside the engine's files.
 pub fn secretValueDigest(key: *const [32]u8, value: []const u8) [32]u8 {
     var out: [32]u8 = undefined;
-    std.crypto.auth.hmac.sha2.HmacSha256.create(&out, value, key);
+    var mac: std.crypto.auth.hmac.sha2.HmacSha256 = .init(key);
+    // The state holds the value's last bytes, all of a short one, and the key: wiped once done.
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&mac));
+    mac.update(value);
+    mac.final(&out);
     return out;
 }
 
@@ -1143,11 +1147,10 @@ noinline fn someOf(comptime T: type, opt: *T) *@typeInfo(T).optional.child {
     return &opt.*.?;
 }
 
-/// Decodes a whole buffer as one `T`, refusing trailing bytes. What the value does not use (the
-/// items past a list's length, the rest of a union past its case) is zero: the same bytes always
-/// decode to the same value, byte for byte, and nothing `out` held before stays in it.
+/// Decodes a whole buffer as one `T`, refusing trailing bytes. On a refusal `out` is wiped: what
+/// was decoded of it can hold a secret's value.
 pub fn decodeAll(comptime T: type, bytes: []const u8, out: *T) DecodeError!void {
-    @memset(std.mem.asBytes(out), 0);
+    errdefer std.crypto.secureZero(u8, std.mem.asBytes(out));
     var r: Reader = .{ .bytes = bytes };
     try decodeInto(T, &r, out);
     try r.finish();
@@ -1270,6 +1273,34 @@ test "a call round-trips and unknown tags and trailing bytes are refused" {
     try testing.expectError(error.InvalidTag, decodeAll(MutationCall, bad_group[0..bytes.len], &back));
 
     try testing.expectError(error.Truncated, decodeAll(MutationCall, bytes[0 .. bytes.len - 1], &back));
+}
+
+test "a whole buffer refused for its trailing bytes leaves nothing of what it decoded" {
+    var hosts: SecretHosts = .{};
+    try hosts.append(try Host.init("api.github.com"));
+    const req: Request = .{ .history = @fromBackingInt(7), .call = .{ .secrets = .{ .add = .{
+        .name = try SecretName.init("github"),
+        .allowed_hosts = hosts,
+        .value = try SecretValue.init("ghp_TRAILING_value"),
+    } } } };
+    var buf: [1024]u8 = undefined;
+    const bytes = try encodeToBuffer(Request, &req, &buf);
+    buf[bytes.len] = 0;
+    var out: Request = undefined;
+    try testing.expectError(error.TrailingBytes, decodeAll(Request, buf[0 .. bytes.len + 1], &out));
+    try testing.expect(std.mem.allEqual(u8, std.mem.asBytes(&out), 0));
+    // A value cut short is wiped too, and decodes whole once it is.
+    try testing.expectError(error.Truncated, decodeAll(Request, bytes[0 .. bytes.len - 3], &out));
+    try testing.expect(std.mem.allEqual(u8, std.mem.asBytes(&out), 0));
+    try decodeAll(Request, bytes, &out);
+    try testing.expectEqualStrings("ghp_TRAILING_value", out.call.secrets.add.value.slice());
+}
+
+test "a secret's digest is its keyed HMAC-SHA256" {
+    const key: [32]u8 = @splat(9);
+    var expected: [32]u8 = undefined;
+    std.crypto.auth.hmac.sha2.HmacSha256.create(&expected, "ghp_value", &key);
+    try testing.expectEqualSlices(u8, &expected, &secretValueDigest(&key, "ghp_value"));
 }
 
 test "text longer than its bound is refused when read" {

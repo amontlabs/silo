@@ -879,16 +879,12 @@ pub export fn silo_secrets_add(
     value_len: usize,
     out: ?*SiloAccepted,
 ) SiloStatus {
-    // The caller's copy of the value is wiped first, whatever happens next.
-    var secret: api.SecretValue = .{};
-    defer std.crypto.secureZero(u8, std.mem.asBytes(&secret));
-    if (value) |v| {
-        const bytes = v[0..value_len];
-        defer std.crypto.secureZero(u8, bytes);
-        secret = api.SecretValue.init(bytes) catch |err| switch (err) {
-            error.TooLong => return refused(.invalid_input),
-        };
-    } else if (value_len != 0) return invalidArg("value");
+    // The caller's copy of the value is wiped, whatever happens.
+    var none: [0]u8 = .{};
+    const given: []u8 = if (value) |v| v[0..value_len] else &none;
+    defer std.crypto.secureZero(u8, given);
+    if (value == null and value_len != 0) return invalidArg("value");
+    if (given.len > api.SecretValue.capacity) return refused(.invalid_input);
 
     const n = api.SecretName.init(strOf(name) orelse return invalidArg("name")) catch |err| switch (err) {
         error.TooLong => return refused(.invalid_input),
@@ -904,8 +900,13 @@ pub export fn silo_secrets_add(
             };
         }
     }
-    var c: api.MutationCall = .{ .secrets = .{ .add = .{ .name = n, .allowed_hosts = hosts, .value = secret } } };
+    var c: api.MutationCall = .{ .secrets = .{ .add = .{ .name = n, .allowed_hosts = hosts, .value = .{} } } };
     defer std.crypto.secureZero(u8, std.mem.asBytes(&c));
+    // The value goes from the caller's bytes straight into the call, which is wiped: no other
+    // copy of it is made on the way.
+    const slot = &api.caseOf(api.SecretsMutation, "add", api.caseOf(api.MutationCall, "secrets", &c)).value;
+    @memcpy(slot.bytes[0..given.len], given);
+    slot.len = @intCast(given.len);
     return mutate(h, out, &c);
 }
 

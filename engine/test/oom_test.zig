@@ -12,7 +12,8 @@
 //! to the disk (a computer, whose record opens its scope, a secret, a labelled checkpoint, whose
 //! label the record learns from its effect, a host), driver results, a URL a secret's value is
 //! taken out of, a tick, then stopped and opened again; the client and its C interface opened
-//! with no engine. The server's answers to reads and exports are run so by a test of
+//! with no engine; a client's call, read of the whole state and read against a live engine,
+//! after which the same client must carry on as if nothing had failed. The server's answers to reads and exports are run so by a test of
 //! `loop/server.zig`, which reaches them without a socket. What the server does with a socket is
 //! not run here.
 //!
@@ -28,6 +29,8 @@ const receipts = @import("receipts");
 const loop = @import("loop");
 const client_mod = @import("client");
 const silo = @import("silo_client");
+const drivers = @import("drivers");
+const support = @import("support");
 
 const api = engine.api;
 const core = engine.core;
@@ -432,6 +435,94 @@ fn cInterfaceWithNoEngine(gpa: std.mem.Allocator) !void {
 
 test "the C interface's open with no engine, every allocation failed" {
     try testing.checkAllAllocationFailures(testing.allocator, cInterfaceWithNoEngine, .{});
+}
+
+/// A call, a read of the whole state and a read, each answered as it should be.
+fn clientSteps(c: *client_mod.Client, gpa: std.mem.Allocator, computer: api.ComputerId, mode: api.NetworkMode) !void {
+    const set: api.MutationCall = .{ .network = .{ .set_mode = .{ .computer = computer, .mode = mode } } };
+    switch (try c.call(&set)) {
+        .accepted => {},
+        .refused => |code| {
+            std.debug.print("set_mode refused: {s}\n", .{@tagName(code)});
+            return error.TestUnexpectedResult;
+        },
+    }
+    switch (try c.snapshot()) {
+        .ok => |whole| gpa.destroy(whole),
+        .refused => |code| {
+            std.debug.print("snapshot refused: {s}\n", .{@tagName(code)});
+            return error.TestUnexpectedResult;
+        },
+    }
+    const list = try c.readReply(&.{ .computers = .list });
+    defer gpa.destroy(list);
+    try testing.expectEqual(std.meta.Tag(api.ReadReply).computers_list, api.tagOf(api.ReadReply, list));
+}
+
+test "a client against a live engine, every allocation failed, then carrying on" {
+    const gpa = testing.allocator;
+    var tmp = try support.TmpDir.make("oom-client");
+    defer tmp.remove();
+    const mock = try gpa.create(drivers.MockDriver);
+    defer gpa.destroy(mock);
+    mock.* = .{};
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
+    var running = true;
+    defer if (running) r.stop(gpa) catch |err| std.debug.panic("engine stop: {t}", .{err});
+    const computer = blk: {
+        const c = try client_mod.Client.open(gpa, tmp.path(), .{});
+        defer c.close();
+        const setup: api.MutationCall = .{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } };
+        const id = (try c.call(&setup)).accepted.computer.computer;
+        // Secrets with long hosts, so the whole state comes in more than one message, and a
+        // read of it can be cut short with the rest of it still on the connection.
+        const secrets = @min(core.limits.secrets, 40);
+        for (0..secrets) |i| {
+            var hosts: api.SecretHosts = .{};
+            for (0..api.secret_hosts_max) |j| {
+                var host_buf: [api.Host.capacity]u8 = undefined;
+                const label: [60]u8 = @splat('a' + @as(u8, @intCast(j)));
+                try hosts.append(try api.Host.init(try std.fmt.bufPrint(&host_buf, "s{d}{s}.{s}.{s}.example.com", .{ i, label, label, label })));
+            }
+            var name_buf: [16]u8 = undefined;
+            var value_buf: [24]u8 = undefined;
+            const add: api.MutationCall = .{ .secrets = .{ .add = .{
+                .name = try api.SecretName.init(try std.fmt.bufPrint(&name_buf, "secret{d}", .{i})),
+                .allowed_hosts = hosts,
+                .value = try api.SecretValue.init(try std.fmt.bufPrint(&value_buf, "tok_{d}_value", .{i})),
+            } } };
+            _ = (try c.call(&add)).accepted.secret;
+        }
+        if (core.limits.secrets >= 40) {
+            const whole = try c.read(&.{ .engine = .snapshot });
+            defer whole.deinit(gpa);
+            try testing.expect(whole.bytes.len > api.ChunkBytes.capacity);
+        }
+        break :blk id;
+    };
+    const modes = [_]api.NetworkMode{ .open, .closed, .limited };
+    var k: usize = 0;
+    while (true) : (k += 1) {
+        var failing: std.testing.FailingAllocator = .init(gpa, .{});
+        const c = try client_mod.Client.open(failing.allocator(), tmp.path(), .{ .retry_delay_ms = 10, .io_timeout_ms = 5000 });
+        defer c.close();
+        // Allocation `k` from here on fails, whichever of the three it is in.
+        failing.fail_index = failing.alloc_index + k;
+        try support.waitIdle(tmp.path());
+        clientSteps(c, failing.allocator(), computer, modes[k % modes.len]) catch |err| switch (err) {
+            error.OutOfMemory => {},
+            else => return err,
+        };
+        const failed = failing.has_induced_failure;
+        failing.fail_index = std.math.maxInt(usize);
+        // The same client carries on: a call that took a number is never sent again as another
+        // call, and a read cut short leaves nothing for the next one to read.
+        try support.waitIdle(tmp.path());
+        try clientSteps(c, failing.allocator(), computer, modes[(k + 1) % modes.len]);
+        if (!failed) break;
+    }
+    running = false;
+    try r.stop(gpa);
 }
 
 // ---------------------------------------------------------------------------------------------
