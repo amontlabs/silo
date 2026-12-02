@@ -398,7 +398,9 @@ run_tlc() {
 }
 
 selfcheck() {
-  local tmp_base
+  local tmp_base self
+  # This script by an absolute path, so the cases that rerun it still find it after a `cd`.
+  self=$(cd "$(dirname "$0")" && pwd)/$(basename "$0") || die "cannot resolve the path of $0"
   tmp_base=${ATELIER_TMP:-/tmp}
   WORKDIR=$(mktemp -d "${tmp_base}/silo-tlc-selfcheck.XXXXXX") || die "cannot create temp dir"
   local workdir="$WORKDIR"
@@ -423,13 +425,13 @@ SPECIFICATION Spec
 INVARIANT TypeOK
 PROPERTY Liveness
 EOF
-  "$0" "$workdir/Clean.tla" >/dev/null 2>&1 || die "selfcheck: clean spec failed"
+  "$self" "$workdir/Clean.tla" >/dev/null 2>&1 || die "selfcheck: clean spec failed"
 
   # refused_by_gate SPEC MESSAGE [TLC-OPTION...]: TLC passes SPEC and the gate refuses it with MESSAGE.
   refused_by_gate() {
     local spec=$1 message=$2
     shift 2
-    if "$0" "$@" "$workdir/$spec.tla" >/dev/null 2>"$workdir/$spec.err"; then
+    if "$self" "$@" "$workdir/$spec.tla" >/dev/null 2>"$workdir/$spec.err"; then
       die "selfcheck: $spec was not refused"
     fi
     grep -q -e "$message" "$workdir/$spec.err" || die "selfcheck: $spec was refused, but not by the gate ($message): $(tail -n 3 "$workdir/$spec.err")"
@@ -440,7 +442,7 @@ EOF
   caught_by_tlc() {
     local spec=$1 message=$2
     shift 2
-    if "$0" "$@" "$workdir/$spec.tla" >"$workdir/$spec.out" 2>&1; then
+    if "$self" "$@" "$workdir/$spec.tla" >"$workdir/$spec.out" 2>&1; then
       die "selfcheck: planted fault in $spec was not caught"
     fi
     grep -q -e "$message" "$workdir/$spec.out" || die "selfcheck: $spec failed, but TLC did not print ($message): $(tail -n 3 "$workdir/$spec.out")"
@@ -605,7 +607,7 @@ EOF
   refused_up_front() {
     local name=$1 message=$2
     shift 2
-    if "$0" "$@" >"$workdir/$name.out" 2>"$workdir/$name.err"; then
+    if "$self" "$@" >"$workdir/$name.out" 2>"$workdir/$name.err"; then
       die "selfcheck: $name was not refused"
     fi
     grep -q -e "$message" "$workdir/$name.err" || die "selfcheck: $name was refused, but not for ($message): $(tail -n 3 "$workdir/$name.err")"
@@ -683,9 +685,9 @@ EOF
   TLC_JAVA_OPTS="-Dtlc2.TLC.stopAfter=1" refused_up_front java-opts-d 'takes only JVM heap/stack size flags' "$workdir/Clean.tla"
   TLC_JAVA_OPTS="-XX:VMOptionsFile=$workdir/opts" refused_up_front java-opts-xx 'takes only JVM heap/stack size flags' "$workdir/Clean.tla"
   JDK_JAVA_OPTIONS="-XX:+NonExistentSiloTestFlag" JAVA_TOOL_OPTIONS="-XX:+NonExistentSiloTestFlag" _JAVA_OPTIONS="-XX:+NonExistentSiloTestFlag" \
-    "$0" "$workdir/Clean.tla" >/dev/null 2>&1 \
+    "$self" "$workdir/Clean.tla" >/dev/null 2>&1 \
     || die "selfcheck: ambient JVM option variables were not cleared before starting Java"
-  if TLC_JAVA_OPTS="-Xmx1k" "$0" --fault-run "$workdir/Clean.tla" >"$workdir/xmx1k.out" 2>"$workdir/xmx1k.err"; then
+  if TLC_JAVA_OPTS="-Xmx1k" "$self" --fault-run "$workdir/Clean.tla" >"$workdir/xmx1k.out" 2>"$workdir/xmx1k.err"; then
     die "selfcheck: TLC_JAVA_OPTS=-Xmx1k was accepted by JVM (flag did not reach java)"
   fi
   grep -qE 'Too small|heap|Error' "$workdir/xmx1k.out" "$workdir/xmx1k.err" \
@@ -693,13 +695,13 @@ EOF
 
   # 11. A diagnostic run with --fault-run: deadlock checking off, no PROPERTY and a dead action are
   # all let through, and TLC_JAVA_OPTS bounds the heap.
-  TLC_JAVA_OPTS="-Xmx512m" "$0" --fault-run -deadlock -config "$workdir/NoProperty.cfg" "$workdir/Dead.tla" \
+  TLC_JAVA_OPTS="-Xmx512m" "$self" --fault-run -deadlock -config "$workdir/NoProperty.cfg" "$workdir/Dead.tla" \
     >"$workdir/fault-run.out" 2>"$workdir/fault-run.err" \
     || die "selfcheck: --fault-run did not let a diagnostic run through: $(tail -n 3 "$workdir/fault-run.err")"
   grep -q 'does not count as a trial.s pass' "$workdir/fault-run.err" || die "selfcheck: --fault-run did not say the run does not count"
 
   # 12. -h prints TLC usage cleanly under bash 3.2 set -u (empty tlc_args).
-  "$0" -h >"$workdir/help.out" 2>"$workdir/help.err" || true
+  "$self" -h >"$workdir/help.out" 2>"$workdir/help.err" || true
   ! grep -q 'unbound variable' "$workdir/help.err" || die "selfcheck: -h hit unbound variable under set -u"
   grep -q 'SYNOPSIS' "$workdir/help.out" || die "selfcheck: -h did not print TLC usage"
 
@@ -718,8 +720,15 @@ EOF
     || die "selfcheck: the large coverage block is not larger than 100 KB"
   (gate "$workdir/big-coverage.log" "$workdir/big-coverage.cfg") 2>"$workdir/big-coverage.err" \
     || die "selfcheck: the gate refused a coverage block larger than a pipe buffer: $(tail -n 3 "$workdir/big-coverage.err")"
+  # The same large block, with an action named in the .cfg that it does not hold: still refused.
+  printf '%s\n' '\* ACTIONS: Top, Gone, Bottom' >"$workdir/big-coverage-missing.cfg"
+  if (gate "$workdir/big-coverage.log" "$workdir/big-coverage-missing.cfg") 2>"$workdir/big-coverage-missing.err"; then
+    die "selfcheck: the gate let through an action missing from a coverage block larger than a pipe buffer"
+  fi
+  grep -q 'not in TLC.s coverage report.*: Gone$' "$workdir/big-coverage-missing.err" \
+    || die "selfcheck: the gate refused the large block, but not for the missing action Gone: $(tail -n 3 "$workdir/big-coverage-missing.err")"
 
-  echo "tlc selfcheck: ok (clean passed; unnamed actions, dead action, action never instantiated, dead action through INSTANCE, safety violation, safety violation under -continue and livelock caught, also under --fault-run; -deadlock, -simulate, -dfid, CHECK_DEADLOCK, no/string/bare INVARIANT, no PROPERTY, decoy -metadir/-dump/-config/rel-config/extra-positional, and unsafe JVM flags refused; ambient JVM env vars cleared; TLC_JAVA_OPTS forwarded; --fault-run diagnostic and -h verified; a coverage block larger than a pipe buffer read whole)"
+  echo "tlc selfcheck: ok (clean passed; unnamed actions, dead action, action never instantiated, dead action through INSTANCE, safety violation, safety violation under -continue and livelock caught, also under --fault-run; -deadlock, -simulate, -dfid, CHECK_DEADLOCK, no/string/bare INVARIANT, no PROPERTY, decoy -metadir/-dump/-config/rel-config/extra-positional, and unsafe JVM flags refused; ambient JVM env vars cleared; TLC_JAVA_OPTS forwarded; --fault-run diagnostic and -h verified; a coverage block larger than a pipe buffer read whole, and an action missing from it refused)"
 }
 
 if [ "${1:-}" = "--selfcheck" ]; then
