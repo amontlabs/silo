@@ -39,7 +39,8 @@ const spring = (x: number, damp = 0.88, freq = 1.15) => {
   if (x <= 0) return 0;
   if (x >= 1) return 1;
   const decay = Math.exp(-7.5 * damp * x);
-  return clamp(1 - decay * Math.cos(Math.PI * 2 * freq * x), 0, 1.035) * (1 - Math.pow(1 - x, 6)) + Math.pow(x, 6);
+  const s = clamp(1 - decay * Math.cos(Math.PI * 2 * freq * x), 0, 1.035);
+  return lerp(s, 1, Math.pow(x, 6));
 };
 
 const P = (t: number, s: number, d: number, fn: (x: number) => number = easeOutQuint) => fn(inv(t, s, s + d));
