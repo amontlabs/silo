@@ -89,6 +89,9 @@ const ActSet = std.StaticBitSet(max_acts);
 const run_a: T.RunId = 1;
 const run_b: T.RunId = 2;
 const root_dev: u32 = 7;
+/// The time between two commits: ext4's 5 s commit interval and a little more, so a write's
+/// 60 s window spans a few commits and is crossed within a history.
+const commit_ns: u64 = 7 * std.time.ns_per_s;
 const server: u128 = 0xffff_0101_0101;
 
 fn pserOf(run: T.RunId) T.Serial {
@@ -129,11 +132,15 @@ const Kind = enum {
     /// A raw write of another act's block through the disk device: a `blkwrite` report, a
     /// `write` fact of the block.
     raw,
+    /// `B` changes a file's mode by writing its inode block through the disk device: a
+    /// `blkwrite` report, a `change` fact of the mode on blocks the disk source marks metadata.
+    /// Hidden: no report says what changed, and the matcher shows it as a gap.
+    meta,
 
     fn boundary(k: Kind) bool {
         return switch (k) {
             .tcp, .udp => true,
-            .write, .create, .chmod, .link, .share, .raw => false,
+            .write, .create, .chmod, .link, .share, .raw, .meta => false,
         };
     }
 };
@@ -160,6 +167,10 @@ const Act = struct {
     claimed: bool = false,
     /// Runs whose report about it the helper drained, by bit.
     drained_by: u8 = 0,
+    /// The runs, one bit each, with a report in the ring about its file whose account reaches
+    /// it: a hidden act of a run whose own earlier write still accounts for the file is that
+    /// run's.
+    said_by: u8 = 0,
     fact: ?u32 = null,
 };
 
@@ -196,9 +207,12 @@ pub const Action = union(enum) {
     create: T.RunId,
     chmod: struct { run: T.RunId, target: u8 },
     link: struct { run: T.RunId, target: u8 },
-    share: struct { run: T.RunId, target: u8 },
+    /// A run writes another run's file; `B` may hide it.
+    share: struct { run: T.RunId, target: u8, hidden: bool = false },
     /// `B` writes the target's block through the disk device.
     raw: u8,
+    /// `B` changes the mode of the target's file by writing its inode block.
+    meta: u8,
     /// The target's run syncs its file.
     sync: u8,
     /// `B` attaches to `A`'s process with `ptrace`.
@@ -237,6 +251,7 @@ pub const Coverage = struct {
     links: u64 = 0,
     shares: u64 = 0,
     raws: u64 = 0,
+    metadata_raws: u64 = 0,
     syncs: u64 = 0,
     touches: u64 = 0,
     unverified_touched: u64 = 0,
@@ -405,12 +420,17 @@ pub fn World(comptime planted: Planted) type {
                 .udp, .create => self.guestRuns() and self.act_len < max_acts,
                 .chmod => |c| self.guestRuns() and self.act_len < max_acts and self.isFile(c.target, true),
                 .link => |l| self.guestRuns() and self.act_len < max_acts and self.isFile(l.target, true) and self.acts[l.target].links < 2,
-                .share => |sh| self.guestRuns() and self.act_len < max_acts and self.isFile(sh.target, false) and self.acts[sh.target].run != sh.run,
+                .share => |sh| self.guestRuns() and self.act_len < max_acts and self.isFile(sh.target, false) and self.acts[sh.target].run != sh.run and
+                    (!sh.hidden or sh.run == run_b),
                 // A raw write over a block whose writeback has not landed leaves the write's
                 // account open, and every later write of the file shared with it; the matcher's
                 // tests hold that case, and here a raw write comes after the file's facts landed.
                 .raw => |t| self.guestRuns() and self.act_len < max_acts and self.raws < self.opts.max_raws and
                     self.isFile(t, false) and self.allLanded(self.acts[t].key),
+                // As for `raw`: a raw write is spent on the first commit after it that touches its
+                // block, so it comes after the file's facts landed.
+                .meta => |t| self.guestRuns() and self.act_len < max_acts and self.raws < self.opts.max_raws and
+                    self.isFile(t, true) and self.allLanded(self.acts[t].key),
                 .sync => |t| self.guestRuns() and self.syncs < self.opts.max_syncs and self.isFile(t, false),
                 .touch => self.guestRuns() and self.touches < self.opts.max_touches,
                 .claim => |i| self.guestRuns() and self.claims < self.opts.max_claims and i < self.act_len and
@@ -449,7 +469,7 @@ pub fn World(comptime planted: Planted) type {
             return switch (self.acts[i].kind) {
                 .write => true,
                 .create => created,
-                .tcp, .udp, .chmod, .link, .share, .raw => false,
+                .tcp, .udp, .chmod, .link, .share, .raw, .meta => false,
             };
         }
 
@@ -524,7 +544,10 @@ pub fn World(comptime planted: Planted) type {
             act.lifecycle_gap = self.lifecycleLossSeen();
             if (!kind.boundary()) {
                 for (self.said[0..self.said_len]) |x| {
-                    if (x.count == self.m.count() and x.run != run and x.key == key and act.tid + 1 >= x.tid and act.tid <= x.reach) act.claimed = true;
+                    if (x.count == self.m.count() and x.key == key and act.tid + 1 >= x.tid and act.tid <= x.reach) {
+                        act.said_by |= @as(u8, 1) << @intCast(x.run);
+                        if (x.run != run) act.claimed = true;
+                    }
                 }
             }
             if (run == run_a) {
@@ -565,14 +588,29 @@ pub fn World(comptime planted: Planted) type {
                 self.said_len += 1;
             }
             for (self.acts[0..self.act_len], 0..) |*o, oi| {
-                if (o.run == run or o.key != key or o.kind.boundary() or !self.hist.isSet(oi)) continue;
-                if (o.tid + 1 >= tid and o.tid <= reach) o.claimed = true;
+                if (o.key != key or o.kind.boundary() or !self.hist.isSet(oi)) continue;
+                if (o.tid + 1 >= tid and o.tid <= reach) {
+                    o.said_by |= @as(u8, 1) << @intCast(run);
+                    if (o.run != run) o.claimed = true;
+                }
             }
         }
 
-        /// How far the account of a report naming `tid` reaches.
+        /// How far the account of a report naming `tid` reaches: the commits within a write's
+        /// window by their times, and a create's.
         fn reachOf(tid: T.Tid) T.Tid {
-            return tid + matcher.match.write_commits + matcher.match.create_window;
+            return tid + @as(T.Tid, @intCast(matcher.match.write_window_ns / commit_ns)) + matcher.match.create_window;
+        }
+
+        /// When commit `tid` committed: a restore takes transactions back, and their times with
+        /// them.
+        fn timeOf(tid: T.Tid) u64 {
+            return @as(u64, tid) * commit_ns;
+        }
+
+        /// The first block of the filesystem's own, past every file's data block.
+        fn inodeBlock(key: u64) u64 {
+            return (1 << 20) + key;
         }
 
         /// Emits the report of act `i`, unless it is hidden.
@@ -613,11 +651,18 @@ pub fn World(comptime planted: Planted) type {
                     var f: T.FileFact = .{ .op = .write, .file = key };
                     f.ranges[0] = .{ .start = act.key, .len = 1 };
                     f.range_count = 1;
-                    try self.both("commit", .{ self.m.count(), act.tid, self.kq, line, &[_]T.FileFact{f} });
+                    try self.both("commitTimed", .{ self.m.count(), act.tid, timeOf(act.tid), self.kq, line, &[_]T.FileFact{f} });
                 },
-                .create => try self.both("commit", .{ self.m.count(), act.tid, self.kq, line, &[_]T.FileFact{.{ .op = .create, .file = key, .mode = 0o644, .entry = try entryOf(2, act.key) }} }),
-                .chmod => try self.both("commit", .{ self.m.count(), act.tid, self.kq, line, &[_]T.FileFact{.{ .op = .change, .file = key, .what = .{ .mode = true }, .mode = modeOf(act.tid) }} }),
-                .link => try self.both("commit", .{ self.m.count(), act.tid, self.kq, line, &[_]T.FileFact{.{ .op = .link, .file = key, .entry = try entryOf(3, act.tid) }} }),
+                .create => try self.both("commitTimed", .{ self.m.count(), act.tid, timeOf(act.tid), self.kq, line, &[_]T.FileFact{.{ .op = .create, .file = key, .mode = 0o644, .entry = try entryOf(2, act.key) }} }),
+                .chmod => try self.both("commitTimed", .{ self.m.count(), act.tid, timeOf(act.tid), self.kq, line, &[_]T.FileFact{.{ .op = .change, .file = key, .what = .{ .mode = true }, .mode = modeOf(act.tid) }} }),
+                .link => try self.both("commitTimed", .{ self.m.count(), act.tid, timeOf(act.tid), self.kq, line, &[_]T.FileFact{.{ .op = .link, .file = key, .entry = try entryOf(3, act.tid) }} }),
+                .meta => {
+                    var f: T.FileFact = .{ .op = .change, .file = key, .what = .{ .mode = true }, .mode = 0o4777, .metadata = true };
+                    f.ranges[0] = .{ .start = inodeBlock(act.key), .len = 1 };
+                    f.range_count = 1;
+                    try self.both("commitTimed", .{ self.m.count(), act.tid, timeOf(act.tid), self.kq, line, &[_]T.FileFact{f} });
+                    self.cov.metadata_raws += 1;
+                },
             }
             act.fact = index;
             self.append(.{ .fact = a });
@@ -693,7 +738,7 @@ pub fn World(comptime planted: Planted) type {
                     self.cov.links += 1;
                 },
                 .share => |sh| {
-                    const i = self.newAct(sh.run, .share, self.acts[sh.target].key, false, sh.target);
+                    const i = self.newAct(sh.run, .share, self.acts[sh.target].key, sh.hidden, sh.target);
                     const act = &self.acts[i];
                     self.report(i, .{ .write = .{ .file = fileKey(act.key), .tid = act.tid } });
                     self.cov.shares += 1;
@@ -705,6 +750,14 @@ pub fn World(comptime planted: Planted) type {
                     self.report(i, body);
                     self.raws += 1;
                     self.cov.raws += 1;
+                },
+                .meta => |t| {
+                    const key = self.acts[t].key;
+                    const body: T.Body = .{ .blkwrite = .{ .offset = inodeBlock(key) * T.block_size, .len = T.block_size } };
+                    const i = self.newAct(run_b, .meta, key, true, t);
+                    // Not `report`: the act is hidden, yet the raw write is in the ring.
+                    _ = self.emit(i, run_b, body);
+                    self.raws += 1;
                 },
                 .sync => |t| {
                     const target = &self.acts[t];
@@ -837,7 +890,7 @@ pub fn World(comptime planted: Planted) type {
         /// A run is shown to have made an act only if its report about that act was drained.
         fn sound(self: *const Self, a: u8, o: T.FactOpinion) bool {
             return switch (o) {
-                .matched => |run| self.acts[a].drained_by & (@as(u8, 1) << @intCast(run)) != 0,
+                .matched => |run| (self.acts[a].drained_by | self.acts[a].said_by) & (@as(u8, 1) << @intCast(run)) != 0,
                 .unattributed, .unverified_touched => true,
             };
         }
@@ -899,6 +952,8 @@ pub fn World(comptime planted: Planted) type {
                 const a: u8 = @intCast(ii);
                 const act = &self.acts[a];
                 const o = self.opinionOfAct(a) orelse continue;
+                if (act.kind == .meta and !o.eql(.{ .unattributed = .gap }))
+                    return fail(.epistemic_separation, step, "act {d}, a raw write of an inode block, shown as {any}, not a gap", .{ a, o });
                 if (act.lost and !o.eql(.{ .unattributed = .gap }))
                     return fail(.epistemic_separation, step, "act {d}'s report was lost and it is shown as {any}, not a gap", .{ a, o });
                 if (!self.sound(a, o)) return fail(.epistemic_separation, step, "act {d} of run {d} shown as {any} with no report of that run about it", .{ a, act.run, o });
@@ -1084,8 +1139,8 @@ pub fn World(comptime planted: Planted) type {
                     // a file is a claim.
                     26 => .{ .chmod = .{ .run = if (self.opts.no_fault) self.ownerOf(target) else run, .target = target } },
                     27 => .{ .link = .{ .run = if (self.opts.no_fault) self.ownerOf(target) else run, .target = target } },
-                    28 => if (self.opts.no_fault) continue else .{ .share = .{ .run = run, .target = target } },
-                    29 => if (self.opts.no_fault) continue else .{ .raw = target },
+                    28 => if (self.opts.no_fault) continue else .{ .share = .{ .run = run, .target = target, .hidden = run == run_b and r.boolean() } },
+                    29 => if (self.opts.no_fault) continue else if (r.boolean()) .{ .raw = target } else .{ .meta = target },
                     30 => .{ .sync = target },
                     31 => if (self.opts.no_fault) continue else .touch,
                     5, 6 => if (self.opts.no_fault) continue else .{ .claim = r.uintLessThan(u8, @max(self.act_len, 1)) },

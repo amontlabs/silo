@@ -885,7 +885,12 @@ pub fn MatcherOf(comptime planted: Planted) type {
                     else => {},
                 }
             }
-            const first = lo orelse return self.opinions.setReport(j, .{ .none = .nothing_to_compare });
+            const first = lo orelse {
+                // Every write it settles is one a fact already accounts for: their data landed,
+                // so the sync is matched when it is the first sync of the file after one of them.
+                const verdict: ReportOpinion = if (self.syncCoversAccounted(r, key, head)) .matched else .{ .none = .nothing_to_compare };
+                return self.opinions.setReport(j, verdict);
+            };
             var shown = false;
             for (self.facts[0..self.fact_len], 0..) |*g, gi| {
                 if (g.count != r.count) continue;
@@ -908,6 +913,31 @@ pub fn MatcherOf(comptime planted: Planted) type {
                     else => {},
                 }
             }
+        }
+
+        /// Whether sync `r` is the first sync of `key` after a write a fact accounts for,
+        /// reported below `head`.
+        fn syncCoversAccounted(self: *const Self, r: *const Report, key: FileKey, head: Number) bool {
+            for (self.reports[0..self.report_len], 0..) |*w, ww| {
+                if (w.count != r.count or w.n >= head or !self.accounted[ww]) continue;
+                switch (w.body) {
+                    .write => |x| if (!x.file.eql(key)) continue,
+                    else => continue,
+                }
+                var earlier = false;
+                for (self.reports[0..self.report_len]) |*s| {
+                    if (s.count != r.count or s.n >= r.n) continue;
+                    switch (s.body) {
+                        .sync => |y| if (y.file.eql(key) and y.head > w.n) {
+                            earlier = true;
+                            break;
+                        },
+                        else => {},
+                    }
+                }
+                if (!earlier) return true;
+            }
+            return false;
         }
 
         /// The device's report of a packet: matched when the boundary saw it; a mismatch when the

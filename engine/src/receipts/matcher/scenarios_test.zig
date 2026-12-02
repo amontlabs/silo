@@ -912,3 +912,29 @@ test "a raw write over a file's newly allocated data blocks is the raw writer's,
     const c20 = try w.commit(20, &.{f});
     try w.expect(c20, .{ .matched = run_b });
 }
+
+/// A writes tx 9 and syncs; commit 9 lands the data. `decide` runs after each commit, or once.
+fn plainFsync(once: bool) !struct { write: types.ReportOpinion, sync: types.ReportOpinion } {
+    var w = try W.init();
+    defer w.deinit();
+    const c = w.m.count();
+    try w.rep(100, write(notes, 9));
+    const wr = w.m.report_len - 1;
+    try w.rep(100, .{ .sync = .{ .file = notes, .next_tid = 10, .head = w.n } });
+    const sy = w.m.report_len - 1;
+    try w.m.commit(c, 9, w.n, 0, &.{wfact(notes, 5000)});
+    try w.m.delivered(c, 9);
+    if (!once) _ = try w.m.decide();
+    try w.m.commit(c, 10, w.n, 1, &.{});
+    try w.m.delivered(c, 10);
+    _ = try w.m.decide();
+    return .{ .write = w.m.opinions.ofReport(wr) orelse return error.TestUnexpectedResult, .sync = w.m.opinions.ofReport(sy) orelse return error.TestUnexpectedResult };
+}
+
+test "a sync whose write a fact accounts for is matched, like the write" {
+    for ([_]bool{ false, true }) |once| {
+        const got = try plainFsync(once);
+        try testing.expectEqual(types.ReportOpinion.matched, got.write);
+        try testing.expectEqual(types.ReportOpinion.matched, got.sync);
+    }
+}
