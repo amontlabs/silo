@@ -538,9 +538,9 @@ final class AppKitTracerBridge {
             let status = ShellState.responderStatus(view, in: window, requireVisibleChild: requireVisibleChild)
             if !status.isLive {
                 let responderWindow = view.window
-                tracer.assert(
-                    false, kind: .orphanedFirstResponder,
-                    "the keyboard focus is on a view that is hidden, detached, or in a closed child window",
+                tracer.fail(
+                    kind: .orphanedFirstResponder,
+                    message: "the keyboard focus is on a view that is hidden, detached, or in a closed child window",
                     fields: [
                         "trigger": trigger, "firstResponder": Self.describeResponder(view),
                         "sameWindow": String(responderWindow === window),
