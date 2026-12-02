@@ -4,5 +4,6 @@
   "needs": [
     "network-modes-v2",
     "ending-the-encrypted-connection-v2"
-  ]
+  ],
+  "verdict": "take"
 }
