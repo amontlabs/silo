@@ -15,12 +15,15 @@
 //!   of every computer verifies whole, against the head its writer last wrote;
 //! - no descriptor the stopped process opened stays open;
 //! - no write the process makes holds a secret's value the process was given, in any form a
-//!   vault looks for, even one a later write covers or a later cut takes away.
-//!
-//! After a restart the vault is empty until a secret's value is given again (`secret-values`):
-//! text that enters then is kept as it came, even when it holds a value the engine was given
-//! before the restart. The check of writes holds the process to the values it was given since it
-//! started, and a test shows the boundary.
+//!   vault looks for, even one a later write covers or a later cut takes away: while its secret
+//!   exists, after it is deleted, after a restart and in another history (`secret-values-v2`);
+//! - every secret of the state has its value back in the vault, from the simulated Keychain the
+//!   machine keeps across stops, and it is the value that secret was added with, across an
+//!   `engine/` lost and put back (`SiloBoundaryV2`);
+//! - every line of a source's count the recorder acknowledged is in the record
+//!   (`SiloRecordCounts`);
+//! - every checkpoint names the one its computer stood on as its parent, and the receipt cut
+//!   along those parents is the same at every later start (`ReceiptLineage`).
 //!
 //! The same history is run with two values of each secret: no byte of either is anywhere on the
 //! machine, and the record is the same byte for byte (`secret-values`): the value changes
@@ -54,6 +57,9 @@ const SimSys = sim_sys.SimSys;
 const Runtime = loop.runtime.Runtime;
 const Answer = loop.runtime.Answer;
 const Allocator = std.mem.Allocator;
+const keychain = io.keychain;
+const receipts = @import("receipts");
+const secret_vault = loop.secret_vault;
 
 pub const Property = enum {
     opens_after_every_stop,
@@ -69,6 +75,19 @@ pub const Property = enum {
     /// A stop between an input's slot and its record lines changes no line of the record but its
     /// time, once the next start caught the record up.
     record_independent_of_stops,
+    /// After every start, every secret of the state has its value in the vault, from the
+    /// Keychain, before any word of a driver is applied (`VaultRefills`, `VaultGate`).
+    vault_refills,
+    /// The value the vault holds for a secret is the one it was added with, in its own history,
+    /// across a lost `engine/` and one put back (`SwapOwnValue`, `KcUnique`, `DigestCheck`).
+    value_is_its_own,
+    /// Every line of a source's count the recorder acknowledged is in the record after every
+    /// stop (`SiloRecordCounts`: `AckImpliesDurable`, `LinesDurableIfNoFault`).
+    acked_lines_durable,
+    /// Every checkpoint taken names as its parent the checkpoint its computer last took or went
+    /// back to, and the receipt that ends at it, cut along those parents, is the same at every
+    /// later start (`ReceiptLineage`: `CausalSpanExact`, `EndingAtExact`, `CrossForkMonotonic`).
+    receipts_follow_lineage,
 };
 
 pub const Violation = struct {
@@ -108,6 +127,19 @@ pub const Planted = enum {
     /// A catch-up of the record writes each checkpoint's line without its label. It is planted in
     /// the recorder the process opens.
     unlabelled_catch_up,
+    /// Each process is given a Keychain of its own, empty, that it loses when it stops: the
+    /// vault held only in memory.
+    memory_only_vault,
+    /// After every stop, the Keychain items of the history's two secrets are swapped, each with
+    /// a digest made with the history's seal key: item names that repeat and no check of the
+    /// digest, together.
+    values_swapped,
+    /// The recorder acknowledges a source's lines before they are durable. It is planted in the
+    /// counts the process opens.
+    ack_before_flush,
+    /// After every start a checkpoint's line is written to `main`'s record naming a parent that
+    /// is not the checkpoint `main` stands on.
+    parent_rewritten,
 };
 
 /// The fault planted for each property: every property has one, and each fault is planted for
@@ -123,6 +155,10 @@ pub const plants: std.EnumArray(Property, Planted) = .init(.{
     .secret_never_written = .vault_not_told,
     .record_independent_of_secret = .label_from_value,
     .record_independent_of_stops = .unlabelled_catch_up,
+    .vault_refills = .memory_only_vault,
+    .value_is_its_own = .values_swapped,
+    .acked_lines_durable = .ack_before_flush,
+    .receipts_follow_lineage = .parent_rewritten,
 });
 
 comptime {
@@ -159,6 +195,15 @@ pub const Stats = struct {
     stops_before_expiry: u64 = 0,
     /// Lines of the record held to those of a run with no stop.
     lines_compared: u64 = 0,
+    /// Values found back in the vault after a start, each checked to be its secret's own.
+    values_refilled: u64 = 0,
+    /// Lines of a source the recorder acknowledged, and found in the record after a start.
+    acked_lines_checked: u64 = 0,
+    /// Receipts cut along their checkpoints' parents and compared with their first cut.
+    receipts_compared: u64 = 0,
+    /// Times `engine/` was lost, and put back.
+    engines_lost: u64 = 0,
+    engines_put_back: u64 = 0,
 };
 
 const data_path = "/data";
@@ -224,10 +269,28 @@ const Action = union(enum) {
     /// The wall clock is set, forward or back, as by the user or the network.
     wall: i64,
     save,
+    /// The boundary of `main` writes its next line through a count of its own, and the
+    /// recorder answers once it is durable.
+    source_line,
+    /// A program inside `main` asks to open a URL that holds every value the world ever gave,
+    /// whether a secret of this history holds it or not.
+    link_requested_any,
+    /// The process stops, and `engine/` is lost: moved aside, as a backup would keep it. The
+    /// next start makes a new history.
+    lose_engine,
+    /// The process stops, and the `engine/` moved aside is put back in place of the new one.
+    put_back,
 };
 
 /// Builds a call from the state as it is; null when what it needs is not there.
 const CallFn = *const fn (w: *World) ?api.MutationCall;
+
+const Owner = struct { history: api.HistoryId, id: api.SecretId, value: usize };
+const ReceiptKey = struct { history: u128, computer: u64, checkpoint: u64 };
+
+/// The source the world plays: the boundary of `main`, one process across the engine's restarts.
+const src_origin: recorder.counts.Origin = .{ .outside_fact = .boundary };
+const src_process: u64 = 7;
 
 const Failed = error{Stopped};
 
@@ -263,13 +326,26 @@ pub const World = struct {
     /// largest secret id before the call: a call that adds no secret gives no value.
     adding: ?usize = null,
     secret_before: u64 = 0,
-    /// Which values the running process was given, by `value_names`: a write holding one while
-    /// a secret that holds it exists is a leak. A stop empties the vault, and this with it.
+    /// Which values the process was given, by `value_names`, in any history and across stops:
+    /// a write holding one is a leak, while its secret exists and after it is deleted, as its
+    /// tombstone, and in a history that never had it, as an orphan (`secret-values-v2`).
     given: [value_names.len]bool = @splat(false),
-    /// The secrets the running process took with each value, under any name: the value is a
-    /// secret while one of them exists.
-    holders: [value_names.len][core.limits.secrets]api.SecretId = undefined,
-    holders_len: [value_names.len]usize = @splat(0),
+    /// The value each secret was added with, by its history and number.
+    owners: std.ArrayList(Owner) = .empty,
+    /// The Keychain, kept across stops as the Mac's is.
+    kc: keychain.Memory,
+    kc_iface: keychain.Keychain = undefined,
+    /// The boundary of `main`, as a source of the recorder: the count it writes in, the last
+    /// number it sent and the last number the recorder acknowledged. It says hello again after
+    /// every start of the engine.
+    src_count: ?u64 = null,
+    src_sent: u64 = 0,
+    src_acked: u64 = 0,
+    src_hello_owed: bool = true,
+    /// A hash of each receipt the first time it was cut, by history, computer and checkpoint.
+    receipts_seen: std.AutoHashMapUnmanaged(ReceiptKey, u64) = .empty,
+    /// The driver's catalog of the history moved aside by `lose_engine`.
+    made_aside: std.AutoHashMapUnmanaged(u64, void) = .empty,
     /// Every form of each value the vault looks for.
     forms: [value_names.len][]const []u8,
 
@@ -290,6 +366,7 @@ pub const World = struct {
             .rng = .init(opts.seed ^ 0x5eed_10_0b),
             .body = try gpa.create([api.body_size_max]u8),
             .forms = undefined,
+            .kc = .init(gpa),
         };
         errdefer gpa.destroy(w.body);
         w.forms[0] = try forms(gpa, opts.values.first);
@@ -302,7 +379,7 @@ pub const World = struct {
                 w.lying.flushDir = noFlushDir;
             },
             .write_refused => w.lying.pwriteAll = refusedWrite,
-            .none, .layout_damaged, .state_broken, .input_not_recorded, .record_damaged, .descriptor_leaked, .vault_not_told, .label_from_value, .unlabelled_catch_up => {},
+            .none, .layout_damaged, .state_broken, .input_not_recorded, .record_damaged, .descriptor_leaked, .vault_not_told, .label_from_value, .unlabelled_catch_up, .memory_only_vault, .values_swapped, .ack_before_flush, .parent_rewritten => {},
         }
         return w;
     }
@@ -320,6 +397,10 @@ pub const World = struct {
         w.machine.write_hook = null;
         w.digests.deinit(w.gpa);
         w.made.deinit(w.gpa);
+        w.made_aside.deinit(w.gpa);
+        w.owners.deinit(w.gpa);
+        w.receipts_seen.deinit(w.gpa);
+        w.kc.deinit();
         for (w.forms) |f| freeForms(w.gpa, f);
         w.gpa.destroy(w.body);
     }
@@ -339,26 +420,21 @@ pub const World = struct {
     }
 
     /// The process was given value `i` with the secret `id`, which `st` holds: the value is to
-    /// be kept out of every write while that secret, or another that holds it, exists.
+    /// be kept out of every write from now on, and is the one the vault holds for `id`.
     fn holdValue(w: *World, st: *const core.State, i: usize, id: api.SecretId) void {
         w.given[i] = true;
-        // Only the secrets the state still holds are kept, so there is always room.
-        var kept: usize = 0;
-        for (w.holders[i][0..w.holders_len[i]]) |h| {
-            if (h == id or !holdsSecret(st, h)) continue;
-            w.holders[i][kept] = h;
-            kept += 1;
-        }
-        w.holders[i][kept] = id;
-        w.holders_len[i] = kept + 1;
+        for (w.owners.items) |o| if (o.history == st.history and o.id == id) return;
+        w.owners.append(w.gpa, .{ .history = st.history, .id = id, .value = i }) catch @panic("out of memory");
     }
 
-    /// Whether a secret the process took with value `i` still exists.
-    fn heldBySecret(w: *const World, st: *const core.State, i: usize) bool {
-        for (w.holders[i][0..w.holders_len[i]]) |h| {
-            if (holdsSecret(st, h)) return true;
-        }
-        return false;
+    /// The value `id` of history `h` was added with, by `value_names`.
+    fn ownerOf(w: *const World, h: api.HistoryId, id: api.SecretId) ?usize {
+        for (w.owners.items) |o| if (o.history == h and o.id == id) return o.value;
+        return null;
+    }
+
+    fn valueOf(w: *const World, i: usize) []const u8 {
+        return if (i == 0) w.opts.values.first else w.opts.values.second;
     }
 
     /// Every write the process asks the machine for: none may hold a value it was given, while
@@ -366,8 +442,9 @@ pub const World = struct {
     fn seeWrite(ctx: *anyopaque, bytes: []const u8) void {
         const w: *World = @ptrCast(@alignCast(ctx));
         const p = w.proc orelse return;
-        for (value_names, w.given, w.forms, 0..) |name, given, value_forms, i| {
-            if (!given or !w.heldBySecret(p.state(), i)) continue;
+        _ = p;
+        for (value_names, w.given, w.forms) |name, given, value_forms| {
+            if (!given) continue;
             w.stats.bytes_scanned += bytes.len;
             for (value_forms) |form| {
                 if (std.mem.indexOf(u8, bytes, form) != null) {
@@ -386,9 +463,14 @@ pub const World = struct {
         errdefer w.gpa.destroy(p);
         const unlabelled = switch (w.opts.planted) {
             .unlabelled_catch_up => true,
-            .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .descriptor_leaked, .vault_not_told, .label_from_value => false,
+            .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .descriptor_leaked, .vault_not_told, .label_from_value, .memory_only_vault, .values_swapped, .ack_before_flush, .parent_rewritten => false,
         };
-        try p.open(w.gpa, &w.ops, .{ .data = data_path, .save_every = w.opts.save_every, .segment_size_max = w.opts.segment_size_max, .unlabelled_catch_up = unlabelled });
+        w.kc_iface = w.kc.keychain();
+        const kc: ?*const keychain.Keychain = switch (w.opts.planted) {
+            .memory_only_vault => null,
+            .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .descriptor_leaked, .vault_not_told, .label_from_value, .unlabelled_catch_up, .values_swapped, .ack_before_flush, .parent_rewritten => &w.kc_iface,
+        };
+        try p.open(w.gpa, &w.ops, .{ .data = data_path, .save_every = w.opts.save_every, .segment_size_max = w.opts.segment_size_max, .unlabelled_catch_up = unlabelled, .keychain = kc });
         return p;
     }
 
@@ -400,9 +482,8 @@ pub const World = struct {
             .crash => p.close(.crash),
         }
         w.gpa.destroy(p);
-        // The vault is wiped with the process.
-        w.given = @splat(false);
-        w.holders_len = @splat(0);
+        // The source says hello to the next process.
+        w.src_hello_owed = true;
     }
 
     /// Starts the process, after a stop or for the first time, and checks what it found. A
@@ -502,6 +583,179 @@ pub const World = struct {
             w.fail(.record_catches_up, "the record holds event {d}, the ring {d}", .{ p.recording.engine_scope.last_engine_event, st.ring.last });
         }
         w.verifyRecord(p);
+        w.checkVault(p);
+        w.checkAckedLines(p);
+        w.checkLineage(p);
+    }
+
+    /// Every secret of the state has its value back, and it is its own.
+    fn checkVault(w: *World, p: *Runtime) void {
+        const st = p.state();
+        for (st.secrets.constSlice()) |*sec| {
+            const i = w.ownerOf(st.history, sec.id) orelse continue;
+            const got = p.vault.value(sec.id) orelse {
+                w.fail(.vault_refills, "secret {d} has no value after a start", .{@backingInt(sec.id)});
+                return;
+            };
+            if (!std.mem.eql(u8, got, w.valueOf(i))) {
+                w.fail(.value_is_its_own, "secret {d} holds the value of {s}, added with that of {s}", .{ @backingInt(sec.id), value_names[1 - i], value_names[i] });
+                return;
+            }
+            w.stats.values_refilled += 1;
+        }
+    }
+
+    /// The lines of `computer`'s record in this history, read through the machine.
+    fn scopeLines(w: *World, arena: Allocator, h: api.HistoryId, computer: u64) ![]receipts.Line {
+        var buf: sys.PathBuf = undefined;
+        const dir = try sys.pathZ(&buf, "{s}/record/h{x:0>32}/c{d}", .{ data_path, @backingInt(h), computer });
+        if (!w.machine.exists(dir)) return &.{};
+        var out: std.ArrayList(u8) = .empty;
+        const ops = w.machine.ops();
+        _ = try recorder.queryWithSys(arena, &ops, dir, computer, .{}, &out);
+        return receipts.parseLines(arena, out.items);
+    }
+
+    /// Every number the recorder acknowledged to the source is a line of its count in `main`'s
+    /// record.
+    fn checkAckedLines(w: *World, p: *Runtime) void {
+        const count = w.src_count orelse return;
+        if (w.src_acked == 0) return;
+        const main_id = computerNamed(p.state(), "main") orelse return;
+        var arena_state: std.heap.ArenaAllocator = .init(w.gpa);
+        defer arena_state.deinit();
+        const lines = w.scopeLines(arena_state.allocator(), p.state().history, @backingInt(main_id)) catch |err| {
+            w.fail(.acked_lines_durable, "the record of main does not read: {t}", .{err});
+            return;
+        };
+        var held: std.DynamicBitSetUnmanaged = std.DynamicBitSetUnmanaged.initEmpty(arena_state.allocator(), w.src_acked + 1) catch @panic("out of memory");
+        for (lines) |*l| {
+            const c = switch (l.object.get("count") orelse continue) {
+                .object => |o| o,
+                else => continue,
+            };
+            if (receipts.intField(c, "id") != count) continue;
+            const n = receipts.intField(c, "n") orelse continue;
+            if (n <= w.src_acked) held.set(n);
+        }
+        var n: u64 = 1;
+        while (n <= w.src_acked) : (n += 1) {
+            if (!held.isSet(n)) {
+                w.fail(.acked_lines_durable, "line {d} of count {d} was acknowledged and is not in the record", .{ n, count });
+                return;
+            }
+            w.stats.acked_lines_checked += 1;
+        }
+    }
+
+    /// In every computer's record: each checkpoint taken names the one its computer stood on,
+    /// and each receipt cut along the parents is the one first cut.
+    fn checkLineage(w: *World, p: *Runtime) void {
+        const st = p.state();
+        var arena_state: std.heap.ArenaAllocator = .init(w.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var id: u64 = 1;
+        while (id < st.next.computer) : (id += 1) {
+            _ = arena_state.reset(.retain_capacity);
+            const lines = w.scopeLines(arena, st.history, id) catch |err| {
+                w.fail(.receipts_follow_lineage, "the record of computer {d} does not read: {t}", .{ id, err });
+                return;
+            };
+            var head: ?u64 = null;
+            for (lines) |*l| {
+                if (!l.is_fact or !std.mem.eql(u8, l.kind, "computer_checkpoint")) continue;
+                const cp = receipts.intField(l.object, "checkpoint") orelse continue;
+                const taken = if (l.object.get("taken")) |v| v == .bool and v.bool else false;
+                if (!taken) {
+                    head = cp;
+                    continue;
+                }
+                if (head) |h| if (l.object.get("parent")) |v| {
+                    const named: ?u64 = switch (v) {
+                        .integer => |n| @intCast(n),
+                        else => null,
+                    };
+                    if (named != h) {
+                        w.fail(.receipts_follow_lineage, "checkpoint {d} of computer {d} names {?d} as its parent, and the computer stood on {d}", .{ cp, id, named, h });
+                        return;
+                    }
+                };
+                head = cp;
+            }
+            const causal = receipts.causalMarks(arena, lines) catch {
+                w.fail(.receipts_follow_lineage, "the checkpoints of computer {d} do not read", .{id});
+                return;
+            };
+            var name_buf: [24]u8 = undefined;
+            const name = recorder.scopeName(&name_buf, id);
+            for (causal) |c| {
+                const r = receipts.receiptAlong(arena, name, lines, causal, null, c.mark.checkpoint) catch |err| {
+                    w.fail(.receipts_follow_lineage, "the receipt ending at checkpoint {d} of computer {d}: {t}", .{ c.mark.checkpoint, id, err });
+                    return;
+                };
+                // `EndingAtExact`: it ends with the checkpoint's own line.
+                if (r.lines.len == 0 or r.lines[r.lines.len - 1].object.get("checkpoint") == null or receipts.intField(r.lines[r.lines.len - 1].object, "checkpoint") != c.mark.checkpoint) {
+                    w.fail(.receipts_follow_lineage, "the receipt ending at checkpoint {d} does not end with its line", .{c.mark.checkpoint});
+                    return;
+                }
+                const md = receipts.render(arena, &r, .markdown, true, false) catch @panic("out of memory");
+                const hash = std.hash.Wyhash.hash(0, md);
+                const key: ReceiptKey = .{ .history = @backingInt(st.history), .computer = id, .checkpoint = c.mark.checkpoint };
+                const got = w.receipts_seen.getOrPut(w.gpa, key) catch @panic("out of memory");
+                if (got.found_existing and got.value_ptr.* != hash) {
+                    w.fail(.receipts_follow_lineage, "the receipt ending at checkpoint {d} of computer {d} changed", .{ c.mark.checkpoint, id });
+                    return;
+                }
+                got.value_ptr.* = hash;
+                w.stats.receipts_compared += 1;
+            }
+        }
+    }
+
+    /// The plant `values_swapped`: every live item is made to hold the other value, with a
+    /// digest made with the history's seal key, as an item a new history wrote under the same
+    /// name would.
+    fn swapValues(w: *World) void {
+        const key_bytes = w.machine.contents(data_path ++ "/engine/seal.key") orelse return;
+        if (key_bytes.len != 32) return;
+        const key: [32]u8 = key_bytes[0..32].*;
+        const items = w.kc.keychain().list(w.gpa) catch return;
+        defer keychain.freeItems(w.gpa, items);
+        for (items) |it| {
+            const item = secret_vault.decodeItem(it.data) orelse continue;
+            switch (item.kind) {
+                .live => {},
+                .tombstone => continue,
+            }
+            const vi = valueIndex(w.opts.values, item.value) orelse continue;
+            var buf: [secret_vault.item_max]u8 = undefined;
+            const v = w.valueOf(1 - vi);
+            const digest = api.secretValueDigest(&key, v);
+            w.kc.keychain().put(it.account, secret_vault.encodeItem(&buf, .live, &digest, v)) catch return;
+        }
+    }
+
+    /// The plant `parent_rewritten`: a checkpoint's line in `main`'s record that names a parent
+    /// `main` never stood on.
+    fn writeWrongParent(w: *World, p: *Runtime) void {
+        const main_id = computerNamed(p.state(), "main") orelse return;
+        const scope = p.recording.scopeFor(@backingInt(main_id)) catch return;
+        const Fields = struct {
+            pub fn writeFields(_: @This(), jw: *io.json.Stringify) io.json.Error!void {
+                try jw.objectField("computer_id");
+                try jw.write(@as(u64, 1));
+                try jw.objectField("checkpoint");
+                try jw.write(@as(u64, 9_999));
+                try jw.objectField("parent");
+                try jw.write(@as(u64, 4_242));
+                try jw.objectField("taken");
+                try jw.write(true);
+            }
+        };
+        const now = w.ops.wallNs() catch return;
+        scope.append(@max(now, scope.last_time_ns orelse now), "computer_checkpoint", .{ .outside_fact = .recorder }, Fields{}) catch return;
+        scope.commit() catch return;
     }
 
     fn resetModel(w: *World, st: *const core.State) void {
@@ -548,7 +802,8 @@ pub const World = struct {
     fn plantAfterStop(w: *World) void {
         switch (w.opts.planted) {
             .layout_damaged => w.machine.writeDurable(data_path ++ "/LAYOUT", "silo-data 9\n"),
-            .none, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .descriptor_leaked, .vault_not_told, .label_from_value, .unlabelled_catch_up => {},
+            .values_swapped => w.swapValues(),
+            .none, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .descriptor_leaked, .vault_not_told, .label_from_value, .unlabelled_catch_up, .memory_only_vault, .ack_before_flush, .parent_rewritten => {},
         }
     }
 
@@ -579,7 +834,8 @@ pub const World = struct {
                 w.machine.writeDurable(path, changed);
             },
             .descriptor_leaked => _ = w.ops.open(data_path ++ "/LAYOUT", .read) catch return,
-            .none, .layout_damaged, .write_refused, .nothing_flushed, .vault_not_told, .label_from_value, .unlabelled_catch_up => {},
+            .parent_rewritten => w.writeWrongParent(p),
+            .none, .layout_damaged, .write_refused, .nothing_flushed, .vault_not_told, .label_from_value, .unlabelled_catch_up, .memory_only_vault, .values_swapped, .ack_before_flush => {},
         }
     }
 
@@ -633,7 +889,7 @@ pub const World = struct {
         switch (w.opts.planted) {
             // The vault forgets every value an input gave it.
             .vault_not_told => for (p.state().secrets.constSlice()) |*s| p.vault.remove(s.id),
-            .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .descriptor_leaked, .label_from_value, .unlabelled_catch_up => {},
+            .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .descriptor_leaked, .label_from_value, .unlabelled_catch_up, .memory_only_vault, .values_swapped, .ack_before_flush, .parent_rewritten => {},
         }
         if (w.acked < p.state().last_input) w.stats.inputs_acked += 1;
         w.acked = p.state().last_input;
@@ -769,7 +1025,101 @@ pub const World = struct {
                 try p.store.saveNow();
                 w.stats.saves += 1;
             },
+            .source_line => try w.sourceLine(p),
+            .link_requested_any => {
+                const main_id = computerNamed(p.state(), "main") orelse return;
+                var url_buf: [1024]u8 = undefined;
+                const url = std.fmt.bufPrint(&url_buf, "https://login.example.com/cb?a={s}&b={s}", .{ w.opts.values.first, w.opts.values.second }) catch return;
+                try p.fromDriver(.{ .observation = .{ .link_requested = .{ .computer = main_id, .url = try api.Url.init(url), .callback_port = null } } }, Sink{ .w = w });
+            },
+            // Done by `run`, with the process stopped.
+            .lose_engine, .put_back => {},
         }
+    }
+
+    /// The boundary of `main` says hello when it owes one, then writes its next line; the
+    /// recorder answers what it made durable.
+    fn sourceLine(w: *World, p: *Runtime) !void {
+        const main_id = computerNamed(p.state(), "main") orelse return;
+        const sc = try p.recording.countsFor(@backingInt(main_id));
+        switch (w.opts.planted) {
+            .ack_before_flush => sc.counts.planted = .answer_before_flush,
+            .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .descriptor_leaked, .vault_not_told, .label_from_value, .unlabelled_catch_up, .memory_only_vault, .values_swapped, .parent_rewritten => {},
+        }
+        const now = try w.ops.awakeNs();
+        var replies_buf: [recorder.counts.replies_max]recorder.counts.Reply = undefined;
+        if (w.src_hello_owed or w.src_count == null) {
+            try sc.counts.hello(src_origin, src_process, 1, w.src_count, now);
+            var replies: recorder.counts.Replies = .initBuffer(&replies_buf);
+            try sc.counts.flush(&replies);
+            w.takeReplies(replies.items);
+            w.src_hello_owed = false;
+        }
+        const count = w.src_count orelse return;
+        const n = w.src_sent + 1;
+        var fields_buf: [64]u8 = undefined;
+        const fields = std.fmt.bufPrint(&fields_buf, "{{\"host\":\"src.example\",\"nth\":{d}}}", .{n}) catch return;
+        try sc.counts.line(src_origin, count, n, "host_reached", fields, now);
+        w.src_sent = n;
+        var replies: recorder.counts.Replies = .initBuffer(&replies_buf);
+        try sc.counts.flush(&replies);
+        w.takeReplies(replies.items);
+    }
+
+    /// What the recorder answers the source: a count to write in and the last number it holds,
+    /// from which the source sends again; numbers it may forget.
+    fn takeReplies(w: *World, replies: []const recorder.counts.Reply) void {
+        for (replies) |r| switch (r.what) {
+            .welcome => |wl| {
+                if (w.src_count == wl.count and wl.last_held < w.src_acked) {
+                    w.fail(.acked_lines_durable, "the recorder holds {d} of count {d}, and acknowledged {d}", .{ wl.last_held, wl.count, w.src_acked });
+                }
+                if (w.src_count != wl.count) w.src_acked = 0;
+                w.src_count = wl.count;
+                w.src_sent = wl.last_held;
+            },
+            .ack => |a| if (w.src_count == a.count) {
+                w.src_acked = @max(w.src_acked, a.last);
+            },
+            .ended => {},
+            .stale => {
+                w.src_count = null;
+                w.src_sent = 0;
+                w.src_acked = 0;
+            },
+        };
+    }
+
+    /// `engine/` is lost, or put back: the process stops first, and the model starts over with
+    /// the history the next start finds.
+    fn moveEngine(w: *World, action: Action) void {
+        w.stopClean();
+        switch (action) {
+            .lose_engine => {
+                if (w.machine.exists(data_path ++ "/engine-aside")) w.machine.removeDurable(data_path ++ "/engine-aside");
+                w.machine.moveDurable(data_path ++ "/engine", data_path ++ "/engine-aside");
+                std.mem.swap(std.AutoHashMapUnmanaged(u64, void), &w.made, &w.made_aside);
+                w.made.clearRetainingCapacity();
+                w.stats.engines_lost += 1;
+            },
+            .put_back => {
+                if (!w.machine.exists(data_path ++ "/engine-aside")) return;
+                w.machine.removeDurable(data_path ++ "/engine");
+                w.machine.moveDurable(data_path ++ "/engine-aside", data_path ++ "/engine");
+                std.mem.swap(std.AutoHashMapUnmanaged(u64, void), &w.made, &w.made_aside);
+                w.stats.engines_put_back += 1;
+            },
+            .register, .call, .drive, .link_requested, .link_requested_escaped, .link_requested_plain, .port_finished, .tick, .wall, .save, .source_line, .link_requested_any => {},
+        }
+        w.history = null;
+        w.acked = 0;
+        w.applied = 0;
+        w.digests.clearRetainingCapacity();
+        w.session = null;
+        w.next_number = 1;
+        w.src_count = null;
+        w.src_sent = 0;
+        w.src_acked = 0;
     }
 
     /// Does `action`, starting the process first when it is stopped. A fault that stops it
@@ -778,6 +1128,16 @@ pub const World = struct {
     pub fn run(w: *World, action: Action) Failed!void {
         w.step += 1;
         w.stats.actions += 1;
+        switch (action) {
+            .lose_engine, .put_back => {
+                if (w.proc == null) _ = try w.ensureStarted();
+                w.moveEngine(action);
+                _ = try w.ensureStarted();
+                if (w.violation != null) return error.Stopped;
+                return;
+            },
+            .register, .call, .drive, .link_requested, .link_requested_escaped, .link_requested_plain, .port_finished, .tick, .wall, .save, .source_line, .link_requested_any => {},
+        }
         // A call is made once: after a stop it is sent again as it was, with the same number.
         var made: ?api.MutationCall = null;
         var is_made = false;
@@ -796,7 +1156,7 @@ pub const World = struct {
                     }
                     break :blk if (made) |c| w.call(p, c) else {};
                 },
-                .register, .drive, .link_requested, .link_requested_escaped, .link_requested_plain, .port_finished, .tick, .wall, .save => w.act(p, action),
+                .register, .drive, .link_requested, .link_requested_escaped, .link_requested_plain, .port_finished, .tick, .wall, .save, .source_line, .link_requested_any, .lose_engine, .put_back => w.act(p, action),
             };
             done catch |err| {
                 if (stops and err == error.Crashed) {
@@ -815,7 +1175,7 @@ pub const World = struct {
                             w.session = started.state().next.session - 1;
                             w.next_number = 1;
                         },
-                        .link_requested, .link_requested_escaped, .link_requested_plain, .port_finished, .tick, .call, .drive, .wall, .save => {},
+                        .link_requested, .link_requested_escaped, .link_requested_plain, .port_finished, .tick, .call, .drive, .wall, .save, .source_line, .link_requested_any, .lose_engine, .put_back => {},
                     }
                     return;
                 }
@@ -841,9 +1201,9 @@ pub const World = struct {
     fn stopsBeforeLines(w: *const World, action: Action) bool {
         return switch (action) {
             .call => w.session != null,
-            .register, .drive, .link_requested, .link_requested_escaped, .link_requested_plain, .port_finished, .tick => true,
-            // Neither is an input.
-            .wall, .save => false,
+            .register, .drive, .link_requested, .link_requested_escaped, .link_requested_plain, .port_finished, .tick, .link_requested_any => true,
+            // None is an input.
+            .wall, .save, .source_line, .lose_engine, .put_back => false,
         };
     }
 
@@ -854,7 +1214,7 @@ pub const World = struct {
     fn repeatsAfterStop(action: Action) bool {
         return switch (action) {
             .call, .drive => true,
-            .register, .link_requested, .link_requested_escaped, .link_requested_plain, .port_finished, .tick, .wall, .save => false,
+            .register, .link_requested, .link_requested_escaped, .link_requested_plain, .port_finished, .tick, .wall, .save, .source_line, .link_requested_any, .lose_engine, .put_back => false,
         };
     }
 
@@ -863,9 +1223,9 @@ pub const World = struct {
         w.stats.stops_before_lines += 1;
         switch (action) {
             .register => w.stats.stops_before_register += 1,
-            .link_requested, .link_requested_escaped, .link_requested_plain, .port_finished => w.stats.stops_before_observation += 1,
+            .link_requested, .link_requested_escaped, .link_requested_plain, .port_finished, .link_requested_any => w.stats.stops_before_observation += 1,
             .tick => w.stats.stops_before_expiry += @intFromBool(expiredLink(p)),
-            .call, .drive, .wall, .save => {},
+            .call, .drive, .wall, .save, .source_line, .lose_engine, .put_back => {},
         }
     }
 
@@ -991,6 +1351,18 @@ const script = struct {
         hosts.append(text(api.Host, "registry.npmjs.org")) catch return null;
         return .{ .secrets = .{ .add = .{ .name = text(api.SecretName, value_names[1]), .allowed_hosts = hosts, .value = text(api.SecretValue, w.opts.values.second) } } };
     }
+    /// The first secret's name with the second value, and the second's with the first: what a
+    /// new history after a lost `engine/` may hold under the same numbers.
+    fn addFirstSwapped(w: *World) ?api.MutationCall {
+        var hosts: api.SecretHosts = .{};
+        hosts.append(text(api.Host, "api.github.com")) catch return null;
+        return .{ .secrets = .{ .add = .{ .name = text(api.SecretName, value_names[0]), .allowed_hosts = hosts, .value = text(api.SecretValue, w.opts.values.second) } } };
+    }
+    fn addSecondSwapped(w: *World) ?api.MutationCall {
+        var hosts: api.SecretHosts = .{};
+        hosts.append(text(api.Host, "registry.npmjs.org")) catch return null;
+        return .{ .secrets = .{ .add = .{ .name = text(api.SecretName, value_names[1]), .allowed_hosts = hosts, .value = text(api.SecretValue, w.opts.values.first) } } };
+    }
     fn attachFirst(w: *World) ?api.MutationCall {
         const st = w.proc.?.state();
         return .{ .secrets = .{ .attach = .{ .secret = secretNamed(st, value_names[0]) orelse return null, .computer = computerNamed(st, "main") orelse return null, .env_var = text(api.EnvVar, "GITHUB_TOKEN") } } };
@@ -1011,7 +1383,7 @@ const script = struct {
                 const hex = std.fmt.bytesToHex(digest[0..8].*, .lower);
                 return checkpoint(w, &hex);
             },
-            .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .descriptor_leaked, .vault_not_told, .unlabelled_catch_up => {},
+            .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .descriptor_leaked, .vault_not_told, .unlabelled_catch_up, .memory_only_vault, .values_swapped, .ack_before_flush, .parent_rewritten => {},
         }
         return checkpoint(w, "first");
     }
@@ -1126,6 +1498,8 @@ const scenario = [_]Action{
     .register,
     .{ .call = script.setupMain },
     .{ .drive = .{} },
+    .source_line,
+    .source_line,
     .{ .call = script.addFirst },
     .{ .call = script.addSecond },
     .{ .call = script.addSecretInHost },
@@ -1146,6 +1520,7 @@ const scenario = [_]Action{
     .save,
     .{ .call = script.checkpointPlain },
     .{ .drive = .{} },
+    .source_line,
     .{ .call = script.forkSecretName },
     .{ .call = script.forkSecond },
     .{ .drive = .{} },
@@ -1215,6 +1590,57 @@ const stop_scenario = [_]Action{
     .{ .call = script.dropFork },
     .{ .drive = .{} },
 };
+
+/// A history whose `engine/` is lost and put back (`SiloBoundaryV2`): two secrets added; the
+/// state lost, as a Mac restored without `engine/` would leave it; a new history in which a
+/// program asks to open a URL holding both values before any secret holds them, then the same
+/// names are added with each other's values, under the same numbers; then the first `engine/`
+/// put back. Every secret only ever gets its own value, and no value is ever written.
+const rebuild_scenario = [_]Action{
+    .register,
+    .{ .call = script.setupMain },
+    .{ .drive = .{} },
+    .{ .call = script.addFirst },
+    .{ .call = script.addSecond },
+    .link_requested,
+    .{ .call = script.checkpointFirst },
+    .{ .drive = .{} },
+    .lose_engine,
+    .register,
+    .{ .call = script.setupMain },
+    .{ .drive = .{} },
+    .link_requested_any,
+    .{ .call = script.addFirstSwapped },
+    .{ .call = script.addSecondSwapped },
+    .link_requested_any,
+    .put_back,
+    .link_requested_any,
+    .{ .call = script.deleteSecond },
+    .{ .drive = .{} },
+    .link_requested_any,
+    .lose_engine,
+    .put_back,
+    .link_requested_any,
+};
+
+/// The boundary of `main` writes lines, and nothing else is written after them.
+const source_scenario = [_]Action{ .register, .{ .call = script.setupMain }, .{ .drive = .{} }, .source_line, .source_line };
+
+/// Runs `actions` on a fresh machine, then stops it as `end` says and checks the next start.
+pub fn runActions(gpa: Allocator, opts: Options, actions: []const Action, fault: ?sim_sys.Fault, end: ?sim_sys.Crash, stats: *Stats) !?Violation {
+    var machine: SimSys = .init(gpa, .{ .seed = opts.seed });
+    defer machine.deinit();
+    var w: World = try .init(gpa, &machine, opts);
+    defer w.deinit();
+    w.watch();
+    machine.fault = fault;
+    for (actions) |action| w.run(action) catch break;
+    w.finish(end);
+    if (w.violation == null) machine.expectNoLeaks() catch |err| w.fail(.descriptors_closed, "{t} at the end", .{err});
+    add(stats, &w.stats);
+    stats.runs += 1;
+    return w.violation;
+}
 
 /// Runs the scripted history on a fresh machine, with a fault, then stops the machine as `end`
 /// says and checks what the next start finds. A fault that struck no call of the history is
@@ -1434,8 +1860,10 @@ pub fn runRandom(gpa: Allocator, opts: Options, steps: u64, stats: *Stats) !?Vio
         else if (roll < 920)
             // The wall clock set anywhere from 1970 to 2100.
             .{ .wall = @intCast(r.uintLessThan(u64, 4_102_444_800) * std.time.ns_per_s) }
-        else if (roll < 940)
+        else if (roll < 930)
             .save
+        else if (roll < 940)
+            .source_line
         else blk: {
             if (roll < 970) {
                 // A fault on one of the next calls.
@@ -1779,7 +2207,9 @@ pub fn runPlanted(gpa: Allocator, property: Property, stats: *Stats) !?Violation
         .unlabelled_catch_up => stopsDifferential(gpa, 1, null, planted, stats),
         // A descriptor left open shows when the process stops without a crash.
         .descriptor_leaked => runScenario(gpa, .{ .seed = 1, .planted = planted }, null, null, stats),
-        .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .vault_not_told => runScenario(gpa, .{ .seed = 1, .planted = planted }, null, .lose_all, stats),
+        // The machine stops right after the source's lines, before any input flushes them.
+        .ack_before_flush => runActions(gpa, .{ .seed = 1, .planted = planted }, &source_scenario, null, .lose_all, stats),
+        .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .vault_not_told, .memory_only_vault, .values_swapped, .parent_rewritten => runScenario(gpa, .{ .seed = 1, .planted = planted }, null, .lose_all, stats),
     };
 }
 
@@ -1829,6 +2259,11 @@ pub fn main(init: std.process.Init) !void {
             failed = true;
         }
     }
+    if (!failed) if (try runActions(gpa, .{ .seed = first }, &rebuild_scenario, null, .lose_all, &stats)) |v| {
+        std.debug.print("the history whose engine/ is lost and put back: {t}: {s}\n", .{ v.property, v.text() });
+        failed = true;
+    };
+    std.debug.print("loop-sim: {d} values refilled, {d} acknowledged lines checked, {d} receipts compared, {d} engine/ lost and {d} put back\n", .{ stats.values_refilled, stats.acked_lines_checked, stats.receipts_compared, stats.engines_lost, stats.engines_put_back });
     std.debug.print("loop-sim: {d} runs, {d} faults struck, {d} actions, {d} inputs acknowledged, {d} starts, {d} stops by a fault, {d} crashes, {d} warm restarts, {d} saves, {d} segments rotated, {d} scopes verified, {d} calls refused, {d} values redacted, {d} wall jumps, {d} record files compared, {d} bytes scanned for secrets, {d} stops before lines ({d} of registers, {d} of programs' words, {d} of ticks that expired a link), {d} lines compared after them\n", .{
         stats.runs,            stats.faults_struck,      stats.actions,               stats.inputs_acked,             stats.starts,
         stats.stops_by_fault,  stats.crashes,            stats.warm_restarts,         stats.saves,                    stats.segments_rotated,
@@ -1935,11 +2370,10 @@ test "every check catches the fault planted for it, and no other check does firs
     }
 }
 
-test "after a restart the vault is empty: a URL with a value it was given before goes in as it came" {
+test "after a restart the vault holds every value again, from the Keychain: a URL with a value given before is taken out" {
     // Before the restart, every form of both values is taken out of the URL. After it, the
-    // vault holds no value until one is given again: the same URL enters the state as it came,
-    // and is written so. This is the boundary `secret-values` draws, and the check of writes
-    // holds the process to the values it was given since it started, so it reports nothing.
+    // vault holds both again before any word of a driver is applied, and the same URL enters
+    // the state with no value in it (`SecretNeverRecorded`, `VaultRefills`).
     var machine: SimSys = .init(testing.allocator, .{ .seed = 1 });
     defer machine.deinit();
     var w: World = try .init(testing.allocator, &machine, .{ .seed = 1 });
@@ -1947,18 +2381,80 @@ test "after a restart the vault is empty: a URL with a value it was given before
     w.watch();
     for ([_]Action{ .register, .{ .call = script.setupMain }, .{ .drive = .{} }, .{ .call = script.addFirst }, .{ .call = script.addSecond }, .link_requested }) |a| try w.run(a);
     try expectNone(w.violation);
-    {
-        const st = w.proc.?.state();
-        try testing.expectEqual(@as(usize, 1), st.links.len);
-        for (w.forms) |fs| for (fs) |f| try testing.expect(std.mem.indexOf(u8, st.links.items[0].url.slice(), f) == null);
-        try testing.expectEqual(@as(usize, 2), w.proc.?.vault.count());
-    }
+    try testing.expectEqual(@as(usize, 2), w.proc.?.vault.count());
     w.crash(.lose_all);
     try w.run(.link_requested);
     try expectNone(w.violation);
     const st = w.proc.?.state();
-    try testing.expectEqual(@as(usize, 0), w.proc.?.vault.count());
+    try testing.expectEqual(@as(usize, 2), w.proc.?.vault.count());
     try testing.expectEqual(@as(usize, 2), st.links.len);
-    try testing.expect(std.mem.indexOf(u8, st.links.items[1].url.slice(), values_a.first) != null);
-    try testing.expect(std.mem.indexOf(u8, st.links.items[1].url.slice(), values_a.second) != null);
+    for (st.links.constSlice()) |*l| for (w.forms) |fs| for (fs) |f| try testing.expect(std.mem.indexOf(u8, l.url.slice(), f) == null);
+}
+
+test "an engine/ lost and put back: each secret only ever gets its own value, and no value is written in either history" {
+    var stats: Stats = .{};
+    try expectNone(try runActions(testing.allocator, .{ .seed = 1 }, &rebuild_scenario, null, .lose_all, &stats));
+    try testing.expectEqual(@as(u64, 2), stats.engines_lost);
+    try testing.expectEqual(@as(u64, 2), stats.engines_put_back);
+    try testing.expect(stats.values_refilled > 0);
+    // The same with a crash at every seventh call of it.
+    var k: u64 = 1;
+    while (k < 400) : (k += 7) {
+        const found = runActions(testing.allocator, .{ .seed = k }, &rebuild_scenario, .{ .at = k, .effect = .crash }, .lose_all, &stats) catch |err| switch (err) {
+            else => return err,
+        };
+        try expectNone(found);
+    }
+}
+
+test "the scripted history acknowledges a source's lines and cuts receipts along their parents, and holds" {
+    var stats: Stats = .{};
+    try expectNone(try runScenario(testing.allocator, .{ .seed = 3 }, null, .lose_all, &stats));
+    try testing.expect(stats.acked_lines_checked > 0);
+    try testing.expect(stats.receipts_compared > 0);
+}
+
+test "a bundle replaces only an empty directory or an earlier bundle, whatever mix of files the place holds" {
+    const names = [_][]const u8{ loop.bundle_marker, "receipt.md", "record.jsonl", "diffs.json", "notes.txt" };
+    var md = "new\n".*;
+    const b: receipts.Bundle = .{ .receipt_md = &md, .record_jsonl = null, .diffs_json = null };
+    // Every set of files the place can hold, and no place at all.
+    var set: u32 = 0;
+    while (set <= 1 << names.len) : (set += 1) {
+        var sim: SimSys = .init(testing.allocator, .{ .seed = set });
+        defer sim.deinit();
+        const ops = sim.ops();
+        sim.mkdirDurable("/out");
+        const absent = set == 1 << names.len;
+        if (!absent) {
+            sim.mkdirDurable("/out/place");
+            for (names, 0..) |n, i| if (set & (@as(u32, 1) << @intCast(i)) != 0) {
+                var buf: [64]u8 = undefined;
+                sim.writeDurable(try std.fmt.bufPrint(&buf, "/out/place/{s}", .{n}), "mine\n");
+            };
+        }
+        const has = struct {
+            fn bit(s_: u32, i: u5) bool {
+                return s_ & (@as(u32, 1) << i) != 0;
+            }
+        }.bit;
+        const takes = absent or set == 0 or (!has(set, 4) and has(set, 0) and has(set, 1));
+        if (loop.writeBundle(&ops, "/out/place", &b)) |_| {
+            try testing.expect(takes);
+            try testing.expectEqualStrings("new\n", sim.contents("/out/place/receipt.md").?);
+            try testing.expectEqualStrings(loop.bundle_marker_text, sim.contents("/out/place/" ++ loop.bundle_marker).?);
+            try testing.expect(!sim.exists("/out/place/notes.txt"));
+        } else |err| {
+            try testing.expectEqual(error.NotAllowed, err);
+            try testing.expect(!takes);
+            for (names, 0..) |n, i| if (has(set, @intCast(i))) {
+                var buf: [64]u8 = undefined;
+                try testing.expectEqualStrings("mine\n", sim.contents(try std.fmt.bufPrint(&buf, "/out/place/{s}", .{n})).?);
+            };
+        }
+        // Nothing staged is left beside the place.
+        const listed = try ops.listDir(testing.allocator, "/out");
+        defer sys.freeNames(testing.allocator, listed);
+        try testing.expectEqual(@as(usize, 1), listed.len);
+    }
 }

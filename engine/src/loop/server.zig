@@ -1871,7 +1871,7 @@ fn writeExportFile(ops: *const sys.Sys, dir: []const u8, name: []const u8, text:
 /// `unsafeDest` looked. Anything but an empty directory or an earlier bundle is swapped back to
 /// `dest` and the new bundle removed, as `NotAllowed`. Should that swap back fail, what was at
 /// `dest` stays beside it under the new directory's name and is never removed.
-fn writeBundle(ops: *const sys.Sys, dest: []const u8, b: *const receipts.Bundle) (sys.WriteError || error{ NameTooLong, NotAllowed })!void {
+pub fn writeBundle(ops: *const sys.Sys, dest: []const u8, b: *const receipts.Bundle) (sys.WriteError || error{ NameTooLong, NotAllowed })!void {
     const parent = std.fs.path.dirname(dest).?;
     var name_buf: [96]u8 = undefined;
     const staging_name = ops.uniqueName(&name_buf, ".silo-export-") catch |err| switch (err) {
