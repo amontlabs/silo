@@ -299,7 +299,9 @@ gate() {
   for name in "${names[@]}"; do
     if ! [[ $name =~ ^[A-Za-z0-9_]+(![A-Za-z0-9_]+)*$ ]]; then
       bad+=("$name")
-    elif ! printf '%s\n' "$block" | grep -qE "^<$name line [0-9]+, col [0-9]+ to line [0-9]+, col [0-9]+ of module [^>]+>: [0-9]+:[0-9]+\$"; then
+    # A here-string, not a pipe: under pipefail, `grep -q` exiting at its first match would leave
+    # the writer of a block larger than the pipe buffer killed by SIGPIPE, and the action missing.
+    elif ! grep -qE "^<$name line [0-9]+, col [0-9]+ to line [0-9]+, col [0-9]+ of module [^>]+>: [0-9]+:[0-9]+\$" <<<"$block"; then
       missing+=("$name")
     fi
   done
@@ -701,7 +703,23 @@ EOF
   ! grep -q 'unbound variable' "$workdir/help.err" || die "selfcheck: -h hit unbound variable under set -u"
   grep -q 'SYNOPSIS' "$workdir/help.out" || die "selfcheck: -h did not print TLC usage"
 
-  echo "tlc selfcheck: ok (clean passed; unnamed actions, dead action, action never instantiated, dead action through INSTANCE, safety violation, safety violation under -continue and livelock caught, also under --fault-run; -deadlock, -simulate, -dfid, CHECK_DEADLOCK, no/string/bare INVARIANT, no PROPERTY, decoy -metadir/-dump/-config/rel-config/extra-positional, and unsafe JVM flags refused; ambient JVM env vars cleared; TLC_JAVA_OPTS forwarded; --fault-run diagnostic and -h verified)"
+  # 13. A coverage block larger than a pipe buffer (64 KB on macOS), with an action on its first
+  # line: the gate still finds every action. Searching the block through a pipe into `grep -q`
+  # under pipefail fails here, as grep exits at the first match and the writer gets SIGPIPE.
+  {
+    echo 'The coverage statistics at 2026-01-01 00:00:00'
+    echo '<Top line 1, col 1 to line 1, col 20 of module Big>: 3:5'
+    awk 'BEGIN { for (i = 0; i < 2000; i++) printf "  |line %d, col 3 to line %d, col 40 of module Big: %d\n", i, i, i }'
+    echo '<Bottom line 9, col 1 to line 9, col 20 of module Big>: 2:4'
+    echo 'End of statistics.'
+  } >"$workdir/big-coverage.log"
+  printf '%s\n' '\* ACTIONS: Top, Bottom' >"$workdir/big-coverage.cfg"
+  [ "$(coverage_block "$workdir/big-coverage.log" | wc -c)" -gt 102400 ] \
+    || die "selfcheck: the large coverage block is not larger than 100 KB"
+  (gate "$workdir/big-coverage.log" "$workdir/big-coverage.cfg") 2>"$workdir/big-coverage.err" \
+    || die "selfcheck: the gate refused a coverage block larger than a pipe buffer: $(tail -n 3 "$workdir/big-coverage.err")"
+
+  echo "tlc selfcheck: ok (clean passed; unnamed actions, dead action, action never instantiated, dead action through INSTANCE, safety violation, safety violation under -continue and livelock caught, also under --fault-run; -deadlock, -simulate, -dfid, CHECK_DEADLOCK, no/string/bare INVARIANT, no PROPERTY, decoy -metadir/-dump/-config/rel-config/extra-positional, and unsafe JVM flags refused; ambient JVM env vars cleared; TLC_JAVA_OPTS forwarded; --fault-run diagnostic and -h verified; a coverage block larger than a pipe buffer read whole)"
 }
 
 if [ "${1:-}" = "--selfcheck" ]; then
