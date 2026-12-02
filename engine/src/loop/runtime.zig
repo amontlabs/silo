@@ -217,12 +217,12 @@ pub const Runtime = struct {
         };
         defer keychain.freeItems(rt.gpa, items);
         const st = rt.store.state;
+        const history: u128 = @backingInt(st.history);
         for (items) |it| {
             const item = secret_vault.decodeItem(it.data) orelse continue;
             if (item.value.len == 0) continue;
-            const acc = secret_vault.parseAccount(it.account);
-            const ours = if (acc) |a| a.history == @backingInt(st.history) else false;
-            const id: ?api.SecretId = if (ours) acc.?.id else null;
+            // An item of this history names a secret of it; any other is a lost history's.
+            const id: ?api.SecretId = if (secret_vault.parseAccount(it.account)) |a| (if (a.history == history) a.id else null) else null;
             if (id) |own| if (rowOf(st, own)) {
                 const own_value = std.crypto.timing_safe.eql([32]u8, item.digest, api.secretValueDigest(&rt.seal_key, item.value));
                 if (own_value and !rt.vault.has(own)) {
@@ -349,11 +349,13 @@ pub const Runtime = struct {
                 };
                 if (present) return rt.refuse(.invalid_input, sink);
             }
-            // Room in the vault for the value, before the call can be durable.
+            // Room in the vault for the value, before the call can be durable; given back
+            // once the call is done if the value did not take it.
             try rt.vault.reserve();
         }
         // The item of the secret the call would add, before its slot is flushed (`KcFirst`):
         // the core numbers it with the state's next secret number.
+        defer if (secret_value != null) rt.vault.trim();
         const first_id: ?api.SecretId = if (secret_value != null and inputs.isFreshRequest(rt.store.state, &in)) @fromBackingInt(rt.store.state.next.secret) else null;
         if (first_id) |id| rt.keepFirst(id, secret_value.?) catch |err| switch (err) {
             error.Locked, error.Unavailable => return rt.refuse(.write_failed, sink),
@@ -883,13 +885,15 @@ test "once the engine runs, writing an input's record lines allocates nothing, a
     failing.fail_index = failing.alloc_index;
     const before = c.rt.recording.engine_scope.head().?.seq;
     const main_before = c.rt.recording.existingScope(@backingInt(main)).?.head().?.seq;
-    for (0..4) |_| {
+    // As many as leave the caller's own session in place: one more would evict it.
+    const registers = @min(4, core.limits.sessions - 1);
+    for (0..registers) |_| {
         try c.rt.call(.host, Caller.header(.register, 0, 0, ""), "", c.sink());
         try testing.expect(c.answered.? == .registered);
     }
     _ = try c.accepted(.{ .network = .{ .allow_host = .{ .computer = main, .host = try api.Host.init("pypi.org") } } });
     try testing.expect(!c.rt.record_behind);
-    try testing.expectEqual(before + 5, c.rt.recording.engine_scope.head().?.seq);
+    try testing.expectEqual(before + registers + 1, c.rt.recording.engine_scope.head().?.seq);
     try testing.expectEqual(main_before + 1, c.rt.recording.existingScope(@backingInt(main)).?.head().?.seq);
     try testing.expectEqual(c.rt.state().ring.last, c.rt.recording.engine_scope.last_engine_event);
 

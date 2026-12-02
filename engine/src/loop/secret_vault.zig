@@ -90,6 +90,19 @@ pub const Vault = struct {
         try self.addEntry();
     }
 
+    /// Frees the entries past the vault's first `limits.secrets` that hold no value: a room
+    /// `reserve` made for an add that did not happen. It allocates nothing.
+    pub fn trim(self: *Vault) void {
+        var i = self.entries.items.len;
+        while (i > limits.secrets) {
+            i -= 1;
+            const e = self.entries.items[i];
+            if (e.used) continue;
+            _ = self.entries.swapRemove(i);
+            self.gpa.destroy(e);
+        }
+    }
+
     fn free(self: *Vault) ?*Entry {
         for (self.entries.items) |e| if (!e.used) return e;
         return null;
@@ -146,8 +159,18 @@ pub const Vault = struct {
 
     /// The secret `id` was deleted: its value is never handed out again, and stays searched for
     /// as a tombstone until it is erased (`secret-values-v2`).
+    /// A value another entry already holds is searched for once: the tombstone is not kept twice,
+    /// so a value added and deleted again and again holds one entry.
     pub fn bury(self: *Vault, id: api.SecretId) void {
-        if (self.find(id)) |e| e.kind = .tombstone;
+        const e = self.find(id) orelse return;
+        for (self.entries.items) |other| {
+            if (other == e or !other.used) continue;
+            if (std.mem.eql(u8, other.bytes[0..other.len], e.bytes[0..e.len])) {
+                wipe(e);
+                return;
+            }
+        }
+        e.kind = .tombstone;
     }
 
     /// Wipes every value kept for `id`, live or a tombstone.
@@ -699,4 +722,18 @@ test "a Keychain item and its account read back as written, and anything else is
     for ([_][]const u8{ "", "h1:s1", "x00000000000000000000000000000abc:s12", "h00000000000000000000000000000abc:s0", "h00000000000000000000000000000abc:sx" }) |t| {
         try std.testing.expect(parseAccount(t) == null);
     }
+}
+
+test "a value added and deleted again and again is searched for in one entry" {
+    var v = try Vault.init(std.testing.allocator);
+    defer v.deinit();
+    for (1..limits.secrets + 3) |i| {
+        try v.reserve();
+        try v.put(@fromBackingInt(i), "same-value-every-time");
+        v.bury(@fromBackingInt(i));
+        v.trim();
+    }
+    try std.testing.expectEqual(@as(usize, 1), v.searched());
+    try std.testing.expectEqual(@as(usize, limits.secrets), v.entries.items.len);
+    try std.testing.expect(v.appearsIn("x same-value-every-time y"));
 }

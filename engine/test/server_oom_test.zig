@@ -498,6 +498,11 @@ const Rig = struct {
     /// The engine's blocks with one connection of the test's and no other: reads on it, each
     /// answered after the turn before it, put every connection that was closed before behind
     /// the engine, its buffers freed. The connection holds the same blocks each time.
+    /// The entries of the engine's secret vault, read while the engine waits on its socket.
+    fn vaultEntries(rig: *Rig) usize {
+        return rig.running.?.engine.rt.vault.entries.items.len;
+    }
+
     fn measure(rig: *Rig) !usize {
         var p, _ = try rig.helloed();
         defer p.close();
@@ -1141,6 +1146,7 @@ fn sweep(rig: *Rig, step: Step, mode: Mode) !void {
         try warm(rig, step);
         try rig.waitNoConnection();
         const live_before = try rig.measure();
+        const entries_before = rig.vaultEntries();
         const stats_before = rig.stats().snapshot();
         var out: Outcome = .{};
         try runStep(rig, step, at, mode, &out);
@@ -1161,7 +1167,11 @@ fn sweep(rig: *Rig, step: Step, mode: Mode) !void {
             if (closed_for_memory < out.unanswered) rig.find("uncounted_close", "{d} connection(s) closed with no answer, {d} counted as closed for memory", .{ out.unanswered, closed_for_memory });
             try rig.waitNoConnection();
             const live = try rig.measure();
-            if (!keepsMemory(step) and live != live_before) rig.find("memory_kept", "with the step's connections gone, the engine holds {d} blocks, {d} before", .{ live, live_before });
+            // A deleted secret's value stays in the vault as a tombstone until it is revoked
+            // (`secret-values-v2`): once those fill the vault's first entries, an add takes a new
+            // one, and keeps it. Nothing else is kept.
+            const kept_by_vault = rig.vaultEntries() - entries_before;
+            if (!keepsMemory(step) and live != live_before + kept_by_vault) rig.find("memory_kept", "with the step's connections gone, the engine holds {d} blocks, {d} before and {d} new in the vault", .{ live, live_before, kept_by_vault });
         }
         if (out.retry) |call| {
             // Its reply did not come: sent again with its number, it is answered as accepted.

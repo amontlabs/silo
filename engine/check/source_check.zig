@@ -1903,6 +1903,8 @@ fn rulesWithoutPlant(report: *const Report) usize {
 /// Tests skipped on purpose: each file that can skip one, and why.
 const skips_on_purpose = [_]struct { path: []const u8, reason: []const u8 }{
     .{ .path = "test/record_version_test.zig", .reason = "writes the fixture of an old record only when SILO_WRITE_RECORD_FIXTURE names where" },
+    .{ .path = "src/io/macos.zig", .reason = "opens Security and CoreFoundation, which only a Mac has" },
+    .{ .path = "src/io/peer_auth.zig", .reason = "reads a peer's audit token and code signature, which only a Mac gives" },
 };
 
 /// The directories of the engine that hold its code and its checks, under the engine's directory.
