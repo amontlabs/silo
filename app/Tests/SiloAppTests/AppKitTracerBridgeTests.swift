@@ -34,7 +34,7 @@ private func offScreenWindow() -> NSWindow {
 }
 
 /// A view that takes the keyboard, and can be made to look hidden, detached or inside another
-/// window (as an AppKit popover's view is when its child window shares `firstResponder`).
+/// window (as an open popover's view is when macOS exposes it on the parent's `firstResponder`).
 private final class PlantedResponder: NSView {
     var plantedHidden = false
     var plantedDetached = false
@@ -404,47 +404,110 @@ private func sigusr1Disposition() -> Int {
 
     @Test func aVisibleChildPopoverResponderIsAllowedWhileClosedDetachedOrUnrelatedOnesAreCaught() {
         let shell = ShellState()
-        let (bridge, tracer, _, window) = setUp(shell)
-        bridge.windowIsShown = { _ in true }
+        let lines = Lines()
+        let tracer = fullTracer(lines)
+        let bridge = AppKitTracerBridge()
+        bridge.bind(shell: shell, store: nil, tracer: tracer)
+        let window = PlantedWindow(
+            contentRect: NSRect(x: -20_000, y: -20_000, width: 400, height: 300), styleMask: [.titled, .closable],
+            backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+        window.plantedVisible = true
 
         let responder = PlantedResponder(frame: NSRect(x: 0, y: 0, width: 50, height: 20))
         window.contentView?.addSubview(responder)
-        #expect(window.makeFirstResponder(responder))
+        func plantResponder(in targetWindow: NSWindow) {
+            responder.plantedWindow = nil
+            #expect(window.makeFirstResponder(responder))
+            #expect(window.firstResponder === responder)
+            responder.plantedWindow = targetWindow
+        }
 
         let popoverWindow = PlantedWindow(
             contentRect: NSRect(x: -20_000, y: -20_000, width: 200, height: 100), styleMask: [.borderless],
             backing: .buffered, defer: false)
         popoverWindow.isReleasedWhenClosed = false
         window.addChildWindow(popoverWindow, ordered: .above)
-        responder.plantedWindow = popoverWindow
+        plantResponder(in: popoverWindow)
 
-        // Live visible child window (an open NSPopover): valid, and releaseOrphanedResponder
-        // does not steal focus out of it.
+        // Live visible child window: allowed by tracer, and neither release helper steals focus.
         bridge.checkInvariantsNow(window: window, trigger: "firstResponder")
         #expect(tracer.failures.isEmpty)
         ShellState.releaseOrphanedResponder(in: window)
         #expect(window.firstResponder === responder)
+        ShellState.releaseDismissedPanelFocus(in: window)
+        #expect(window.firstResponder === responder)
 
-        // Hidden child window while the main window is shown on screen: caught as orphaned.
-        popoverWindow.plantedVisible = false
+        // Hidden view inside a visible child window: caught and released.
+        responder.plantedHidden = true
         bridge.checkInvariantsNow(window: window, trigger: "firstResponder")
         #expect(kinds(tracer) == [.orphanedFirstResponder])
+        ShellState.releaseOrphanedResponder(in: window)
+        #expect(window.firstResponder === window.contentView || window.firstResponder === window)
+        responder.plantedHidden = false
 
-        // Detached child window (popover closed): caught as orphaned.
-        popoverWindow.plantedVisible = true
-        window.removeChildWindow(popoverWindow)
+        // Hidden child window while the main window is visible: caught and released by both helpers.
+        plantResponder(in: popoverWindow)
+        popoverWindow.plantedVisible = false
         bridge.checkInvariantsNow(window: window, trigger: "firstResponder")
         #expect(kinds(tracer) == [.orphanedFirstResponder, .orphanedFirstResponder])
+        let hiddenChildEvent = tracer.capturedEvents.last { $0.name == "invariant.fail" }
+        #expect(hiddenChildEvent?.fields["responderWindowIsChild"] == "true")
+        #expect(hiddenChildEvent?.fields["responderWindowVisible"] == "false")
+        #expect(hiddenChildEvent?.fields["requireVisibleChild"] == "true")
+        ShellState.releaseOrphanedResponder(in: window)
+        #expect(window.firstResponder === window.contentView || window.firstResponder === window)
+        plantResponder(in: popoverWindow)
+        ShellState.releaseDismissedPanelFocus(in: window)
+        #expect(window.firstResponder === window.contentView || window.firstResponder === window)
 
-        // Unrelated window: caught as orphaned, and releaseOrphanedResponder clears it.
-        let otherWindow = offScreenWindow()
-        responder.plantedWindow = otherWindow
+        // Grandchild window under a hidden intermediate child window: caught and released.
+        let nestedPopover = PlantedWindow(
+            contentRect: NSRect(x: -20_000, y: -20_000, width: 120, height: 80), styleMask: [.borderless],
+            backing: .buffered, defer: false)
+        nestedPopover.isReleasedWhenClosed = false
+        popoverWindow.addChildWindow(nestedPopover, ordered: .above)
+        popoverWindow.plantedVisible = true
+        plantResponder(in: nestedPopover)
         bridge.checkInvariantsNow(window: window, trigger: "firstResponder")
-        #expect(kinds(tracer) == [.orphanedFirstResponder, .orphanedFirstResponder, .orphanedFirstResponder])
+        #expect(tracer.failures.count == 2)
+        ShellState.releaseOrphanedResponder(in: window)
+        #expect(window.firstResponder === responder)
+        popoverWindow.plantedVisible = false
+        bridge.checkInvariantsNow(window: window, trigger: "firstResponder")
+        #expect(tracer.failures.count == 3)
+        ShellState.releaseOrphanedResponder(in: window)
+        #expect(window.firstResponder === window.contentView || window.firstResponder === window)
+        popoverWindow.removeChildWindow(nestedPopover)
+
+        // Detached child window (popover closed): caught and released.
+        popoverWindow.plantedVisible = true
+        plantResponder(in: popoverWindow)
+        window.removeChildWindow(popoverWindow)
+        bridge.checkInvariantsNow(window: window, trigger: "firstResponder")
+        #expect(tracer.failures.count == 4)
         ShellState.releaseOrphanedResponder(in: window)
         #expect(window.firstResponder === window.contentView || window.firstResponder === window)
 
+        // Unrelated window: caught and released.
+        let otherWindow = offScreenWindow()
+        plantResponder(in: otherWindow)
+        bridge.checkInvariantsNow(window: window, trigger: "firstResponder")
+        #expect(tracer.failures.count == 5)
+        ShellState.releaseOrphanedResponder(in: window)
+        #expect(window.firstResponder === window.contentView || window.firstResponder === window)
+
+        // Closing a panel still releases focus from an in-window text field.
+        let field = NSTextField(frame: NSRect(x: 10, y: 10, width: 120, height: 22))
+        window.contentView?.addSubview(field)
+        #expect(window.makeFirstResponder(field))
+        ShellState.releaseDismissedPanelFocus(in: window)
+        #expect(window.firstResponder === window.contentView || window.firstResponder === window)
+        #expect(kinds(tracer) == Array(repeating: .orphanedFirstResponder, count: 5))
+
         responder.plantedWindow = nil
+        nestedPopover.close()
         otherWindow.close()
         popoverWindow.close()
         window.close()
