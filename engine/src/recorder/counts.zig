@@ -121,6 +121,9 @@ pub const frame_size_max = segment.line_size_max / 2;
 pub const kind_size_max = 64;
 /// How deep a line's fields may nest.
 pub const fields_depth_max = 8;
+/// The most values the fields of one line hold, counted as they are read: what a frame may hold,
+/// whatever memory there is.
+pub const fields_values_max = 16384;
 
 pub const DecodeError = error{Malformed};
 
@@ -393,8 +396,25 @@ pub fn Counts(comptime Log: type) type {
             if (!kindReads(kind)) return self.violate(origin, .bad_frame);
             self.fields_fba.reset();
             const fields = readFields(self.fields_fba.allocator(), fields_text) orelse return self.violate(origin, .bad_frame);
+            // A name the filter would change holds a secret's value: written changed, it could be
+            // the same as another name, and the line would not read.
+            if (@hasDecl(Log, "namesPass") and !self.log.namesPass(&fields)) return self.violate(origin, .bad_frame);
             try self.fillTo(o, n - 1);
-            try self.log.write(.{ .line = .{ .count = count, .n = n, .origin = origin, .kind = kind, .fields = &fields } });
+            self.log.write(.{ .line = .{ .count = count, .n = n, .origin = origin, .kind = kind, .fields = &fields } }) catch |err| {
+                // A line the filter made longer than a line may be is a gap of one: the source
+                // goes on, and the number is accounted for.
+                if (comptime hasError(Log.Error, "LineTooLong")) switch (err) {
+                    error.LineTooLong => {
+                        try self.log.write(.{ .gap = .{ .count = count, .first = n, .missing = 1 } });
+                        o.held = n;
+                        o.quiet_since_ns = now_ns;
+                        o.silent = false;
+                        return;
+                    },
+                    else => return err,
+                };
+                return err;
+            };
             o.held = n;
             o.quiet_since_ns = now_ns;
             o.silent = false;
@@ -532,6 +552,11 @@ pub fn Counts(comptime Log: type) type {
     };
 }
 
+fn hasError(comptime E: type, comptime name: []const u8) bool {
+    for (@typeInfo(E).error_set.error_names.?) |e| if (std.mem.eql(u8, e, name)) return true;
+    return false;
+}
+
 /// The faults the exhaustive test plants, one at a time: each must fail it.
 pub const Planted = enum {
     /// Answers without making durable first (`AckImpliesDurable`).
@@ -558,6 +583,7 @@ pub const Recovered = union(enum) {
 /// A line's fields, read from a frame: a JSON object of at most `fields_depth_max` levels, with
 /// no field every line carries and no number that does not fit in 64 bits; null otherwise.
 fn readFields(gpa: std.mem.Allocator, text: []const u8) ?std.json.ObjectMap {
+    if (!valuesWithin(text, fields_values_max)) return null;
     const v = std.json.parseFromSliceLeaky(std.json.Value, gpa, text, .{ .duplicate_field_behavior = .@"error", .parse_numbers = true }) catch |err| switch (err) {
         error.OutOfMemory => return null,
         else => return null,
@@ -573,12 +599,41 @@ fn readFields(gpa: std.mem.Allocator, text: []const u8) ?std.json.ObjectMap {
     return o;
 }
 
+/// Whether `text` holds at most `max` values, names of fields among them, counted by a scan that
+/// allocates nothing but its few bytes of depth: a frame of many small values is refused by its
+/// count, never by the memory its reading would take.
+fn valuesWithin(text: []const u8, max: usize) bool {
+    var depth_buf: [256]u8 = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&depth_buf);
+    var scanner: std.json.Scanner = .initCompleteInput(fba.allocator(), text);
+    defer scanner.deinit();
+    var n: usize = 0;
+    while (true) {
+        const token = scanner.next() catch return false;
+        switch (token) {
+            .end_of_document => return true,
+            .object_begin, .array_begin, .true, .false, .null, .number, .allocated_number, .string, .allocated_string => {
+                n += 1;
+                if (n > max) return false;
+            },
+            else => {},
+        }
+    }
+}
+
+/// A whole number of 64 bits that JSON's reader gives as text: past what a signed one holds.
+fn bigUint(s: []const u8) ?u64 {
+    return std.fmt.parseInt(u64, s, 10) catch |err| switch (err) {
+        error.Overflow, error.InvalidCharacter => null,
+    };
+}
+
 fn valueReads(v: std.json.Value, depth: usize) bool {
     if (depth > fields_depth_max) return false;
     return switch (v) {
         .null, .bool, .integer, .string => true,
         .float => |f| std.math.isFinite(f),
-        .number_string => false,
+        .number_string => |s| bigUint(s) != null,
         .array => |a| for (a.items) |item| {
             if (!valueReads(item, depth + 1)) break false;
         } else true,
@@ -616,6 +671,12 @@ pub const ScopeLog = struct {
 
     pub fn flush(self: *ScopeLog) Error!void {
         try self.scope.commit();
+    }
+
+    /// Whether the filter leaves every name of `fields`, at any depth, as it is.
+    pub fn namesPass(self: *const ScopeLog, fields: *const std.json.ObjectMap) bool {
+        const f = self.filter orelse return true;
+        return namesPassIn(f, .{ .object = fields.* });
     }
 
     /// Reads back what the scope's lines say about counts, for `Counts.recover`.
@@ -684,10 +745,12 @@ fn recoveredOf(arena: std.mem.Allocator, bytes: []const u8) recorder.QueryError!
     return .{ .held = .{ .count = id, .last = n } };
 }
 
+/// A number of 64 bits a line holds: JSON's reader gives one past 2^63 as text.
 fn uintOf(v: ?std.json.Value) ?u64 {
     return switch (v orelse return null) {
         .integer => |i| std.math.cast(u64, i),
-        .null, .bool, .float, .number_string, .string, .array, .object => null,
+        .number_string => |s| bigUint(s),
+        .null, .bool, .float, .string, .array, .object => null,
     };
 }
 
@@ -751,6 +814,29 @@ const EntryFields = struct {
     }
 };
 
+fn namesPassIn(f: json.Filter, v: std.json.Value) bool {
+    switch (v) {
+        .array => |a| for (a.items) |item| if (!namesPassIn(f, item)) return false,
+        .object => |o| {
+            var it = o.iterator();
+            while (it.next()) |kv| {
+                const changed = f.filter_fn(f.ctx, f.gpa, kv.key_ptr.*) catch |err| switch (err) {
+                    // Not known to pass: refused.
+                    error.OutOfMemory => return false,
+                };
+                if (changed) |c| {
+                    std.crypto.secureZero(u8, c);
+                    f.gpa.free(c);
+                    return false;
+                }
+                if (!namesPassIn(f, kv.value_ptr.*)) return false;
+            }
+        },
+        .null, .bool, .integer, .float, .number_string, .string => {},
+    }
+    return true;
+}
+
 /// Writes the name of a source's field, through `filter` as its strings are.
 fn writeKey(jw: *json.Stringify, key: []const u8, filter: ?json.Filter) json.Error!void {
     var owned: ?[]u8 = null;
@@ -786,8 +872,8 @@ fn writeValue(jw: *json.Stringify, v: std.json.Value, filter: ?json.Filter) json
         .bool => |b| try jw.write(b),
         .integer => |i| try jw.write(i),
         .float => |f| try jw.write(f),
-        // `readFields` refused it.
-        .number_string => try jw.write(null),
+        // `readFields` took it only as a whole number of 64 bits.
+        .number_string => |s| try jw.write(bigUint(s) orelse return error.WriteFailed),
         .string => |s| try json.writeString(jw, s, filter),
         .array => |a| {
             try jw.beginArray();
@@ -1207,12 +1293,19 @@ const Explorer = struct {
                 if (s.alive and o.process == s.process) return false;
                 try n.counts.died(test_origin);
             },
-            // The recorder crashes, keeping what was durable and any of what followed, and
+            // The recorder crashes, keeping what was durable and then none, all, or each strict
+            // part of what followed: a crash between the writes of one action (a count lost and
+            // the next opened, a gap and the line after it, a gap and the end) among them. It
             // starts again from its log.
-            18, 19 => {
+            18, 19, 23, 24, 25, 26 => {
                 if (n.crashes >= 1) return false;
-                const keep = if (i == 18) n.log.durable else n.log.len;
+                const keep = switch (i) {
+                    18 => n.log.durable,
+                    19 => n.log.len,
+                    else => n.log.durable + (i - 22),
+                };
                 if (i == 19 and keep == n.log.durable) return false;
+                if (i >= 23 and keep >= n.log.len) return false;
                 n.crashes += 1;
                 n.log.len = keep;
                 n.log.durable = keep;
@@ -1413,7 +1506,8 @@ test "SiloRecordCounts: the exhaustive test catches each fault planted in the re
             std.debug.print("the planted fault {t} was not caught\n", .{planted});
             return error.TestUnexpectedResult;
         } else |err| switch (err) {
-            error.TestUnexpectedResult, error.TestExpectedEqual, error.LogFull => {},
+            // A log that fills is the bounds of the test, never a fault caught.
+            error.TestUnexpectedResult, error.TestExpectedEqual => {},
             else => return err,
         }
     }
@@ -1646,7 +1740,7 @@ test "counts on a scope: hostile frames never write a number twice, and every li
     try testing.expectEqual(recorder.Outcome.intact, (try scope.verify()).outcome);
 }
 
-test "counts on a scope: a source's text passes through the filter, its names among them" {
+test "counts on a scope: a source's text passes through the filter, and a name that holds a secret's value is refused" {
     var sim: SimSys = .init(testing.allocator, .{});
     defer sim.deinit();
     sim.mkdirDurable("/rec");
@@ -1664,7 +1758,10 @@ test "counts on a scope: a source's text passes through the filter, its names am
     var c = Counts(ScopeLog).init(&log, &fields, 5);
     const origin: Origin = .{ .outside_fact = .boundary };
     try c.hello(origin, 1, 1, null, 0);
-    try c.line(origin, 1, 1, "host_reached", "{\"host\":\"hunter2.example\",\"hunter2\":[\"x hunter2\",{\"k\":\"hunter2\"}],\"bytes\":3}", 1);
+    try c.line(origin, 1, 1, "host_reached", "{\"host\":\"hunter2.example\",\"list\":[\"x hunter2\",{\"k\":\"hunter2\"}],\"bytes\":3}", 1);
+    try testing.expectEqual(@as(u64, 0), c.violations);
+    try c.line(origin, 1, 2, "host_reached", "{\"hunter2\":1}", 2);
+    try testing.expectEqual(@as(u64, 1), c.violations);
     var buf: [replies_max]Reply = undefined;
     var replies: Replies = .initBuffer(&buf);
     try c.flush(&replies);
@@ -1675,4 +1772,155 @@ test "counts on a scope: a source's text passes through the filter, its names am
     try testing.expect(std.mem.indexOf(u8, out.items, "\"host\":\"silo-secret-1.example\"") != null);
     try testing.expect(std.mem.indexOf(u8, out.items, "\"bytes\":3") != null);
     try testing.expect(std.mem.indexOf(u8, out.items, "\"source\":{\"outside\":\"boundary\"},\"is\":\"fact\"") != null);
+}
+
+/// A scope of the simulated machine at `/rec/c1`, with its counts, the filter `filter` on every
+/// string a source sends.
+const Bench = struct {
+    sim: SimSys,
+    ops: sys.Sys = undefined,
+    scope: recorder.Scope = undefined,
+    log: ScopeLog = undefined,
+    fields: [8 * frame_size_max]u8 = undefined,
+    c: Counts(ScopeLog) = undefined,
+
+    fn open(b: *Bench, filter: ?json.Filter) !void {
+        b.ops = b.sim.ops();
+        b.scope = try recorder.Scope.openWithSys(testing.allocator, &b.ops, "/rec/c1", 1);
+        b.log = .{ .scope = &b.scope, .filter = filter };
+        b.c = Counts(ScopeLog).init(&b.log, &b.fields, 1000);
+        try b.log.recover(testing.allocator, &b.c);
+    }
+
+    fn close(b: *Bench) void {
+        b.scope.close();
+    }
+
+    fn flush(b: *Bench) ![]const Reply {
+        const S = struct {
+            var buf: [replies_max]Reply = undefined;
+        };
+        var replies: Replies = .initBuffer(&S.buf);
+        try b.c.flush(&replies);
+        return replies.items;
+    }
+
+    /// Every stored line, each read as JSON with no field twice.
+    fn expectLinesRead(b: *Bench) !usize {
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(testing.allocator);
+        _ = try recorder.queryWithSys(testing.allocator, &b.ops, "/rec/c1", 1, .{}, &out);
+        var it = std.mem.splitScalar(u8, out.items, '\n');
+        var n: usize = 0;
+        while (it.next()) |l| {
+            if (l.len == 0) continue;
+            const v = try std.json.parseFromSlice(std.json.Value, testing.allocator, l, .{ .duplicate_field_behavior = .@"error" });
+            v.deinit();
+            n += 1;
+        }
+        try testing.expectEqual(recorder.Outcome.intact, (try b.scope.verify()).outcome);
+        return n;
+    }
+};
+
+test "counts on a scope: numbers past 2^63 are taken up again after a start, so a count is never opened twice" {
+    const b = try testing.allocator.create(Bench);
+    defer testing.allocator.destroy(b);
+    b.* = .{ .sim = .init(testing.allocator, .{}) };
+    defer b.sim.deinit();
+    b.sim.mkdirDurable("/rec");
+    try b.open(null);
+    const origin: Origin = .{ .outside_fact = .boundary };
+    const process: u64 = 0x8000_0000_0000_0007;
+    const last: u64 = (1 << 63) + 5;
+    try b.c.hello(origin, process, 1, null, 0);
+    try b.c.line(origin, 1, 1, "host_reached", "{\"host\":\"a.example\"}", 1);
+    try b.c.heartbeat(origin, 1, last, 2);
+    _ = try b.flush();
+    b.close();
+    // A start: the count is open again, at its last number, for the same process.
+    try b.open(null);
+    defer b.close();
+    const o = b.c.openOf(origin) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u64, 1), o.count);
+    try testing.expectEqual(process, o.process);
+    try testing.expectEqual(last, o.held);
+    try testing.expectEqual(@as(u64, 2), b.c.next_count);
+    // The source takes it up: welcomed at its last number, and a number in the gap is no line.
+    try b.c.hello(origin, process, 1, 1, 3);
+    const replies = try b.flush();
+    try testing.expectEqual(last, replies[0].what.welcome.last_held);
+    try b.c.line(origin, 1, 7, "host_reached", "{}", 4);
+    try testing.expectEqual(@as(u64, 1), b.c.violations);
+}
+
+test "counts on a scope: a field whose name holds a secret's value is refused, and the record stays readable" {
+    const b = try testing.allocator.create(Bench);
+    defer testing.allocator.destroy(b);
+    b.* = .{ .sim = .init(testing.allocator, .{}) };
+    defer b.sim.deinit();
+    b.sim.mkdirDurable("/rec");
+    const Hide = struct {
+        fn filter(_: *const anyopaque, gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]u8 {
+            if (std.mem.indexOf(u8, text, "hunter2") == null) return null;
+            return try std.mem.replaceOwned(u8, gpa, text, "hunter2", "silo-secret-1");
+        }
+    };
+    try b.open(.{ .ctx = &b.scope, .filter_fn = Hide.filter, .gpa = testing.allocator });
+    defer b.close();
+    const origin: Origin = .{ .outside_fact = .boundary };
+    try b.c.hello(origin, 1, 1, null, 0);
+    // Once filtered, the two names would be the same.
+    try b.c.line(origin, 1, 1, "tool_call", "{\"Bearer hunter2\":1,\"Bearer silo-secret-1\":2}", 1);
+    try b.c.line(origin, 1, 2, "tool_call", "{\"a\":{\"x hunter2\":1}}", 1);
+    _ = try b.flush();
+    try testing.expectEqual(@as(u64, 1), b.c.violations);
+    try testing.expect(try b.expectLinesRead() >= 1);
+}
+
+test "counts on a scope: a number past 2^63 is a number, too many values are refused, and a line the filter grows past a line's size is a gap of one" {
+    const b = try testing.allocator.create(Bench);
+    defer testing.allocator.destroy(b);
+    b.* = .{ .sim = .init(testing.allocator, .{}) };
+    defer b.sim.deinit();
+    b.sim.mkdirDurable("/rec");
+    const Grow = struct {
+        fn filter(_: *const anyopaque, gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]u8 {
+            if (std.mem.indexOf(u8, text, "ab") == null) return null;
+            return try std.mem.replaceOwned(u8, gpa, text, "ab", "silo-secret-9");
+        }
+    };
+    try b.open(.{ .ctx = &b.scope, .filter_fn = Grow.filter, .gpa = testing.allocator });
+    defer b.close();
+    const origin: Origin = .{ .inside_report = .probe };
+    try b.c.hello(origin, 1, 1, null, 0);
+    _ = try b.flush();
+    try b.c.line(origin, 1, 1, "tool_call", "{\"inode\":18446744073709551615,\"list\":[9223372036854775808]}", 1);
+    try testing.expectEqual(@as(u64, 0), b.c.violations);
+    // A string that the filter makes longer than a line may be.
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(testing.allocator);
+    try text.appendSlice(testing.allocator, "{\"t\":\"");
+    for (0..(frame_size_max - 64) / 2) |_| try text.appendSlice(testing.allocator, "ab");
+    try text.appendSlice(testing.allocator, "\"}");
+    try b.c.line(origin, 1, 2, "tool_call", text.items, 2);
+    try b.c.line(origin, 1, 3, "tool_call", "{\"t\":\"after\"}", 3);
+    const replies = try b.flush();
+    try testing.expectEqual(@as(u64, 3), replies[replies.len - 1].what.ack.last);
+    try testing.expectEqual(@as(u64, 0), b.c.violations);
+    // Values past the bound: refused as a frame, whatever memory there is.
+    text.clearRetainingCapacity();
+    try text.appendSlice(testing.allocator, "{\"v\":[");
+    for (0..fields_values_max) |i| try text.appendSlice(testing.allocator, if (i == 0) "0" else ",0");
+    try text.appendSlice(testing.allocator, "]}");
+    try b.c.line(origin, 1, 4, "tool_call", text.items, 4);
+    try testing.expectEqual(@as(u64, 1), b.c.violations);
+    _ = try b.flush();
+    const lines = try b.expectLinesRead();
+    try testing.expect(lines >= 4);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    _ = try recorder.queryWithSys(testing.allocator, &b.ops, "/rec/c1", 1, .{}, &out);
+    try testing.expect(std.mem.indexOf(u8, out.items, "\"inode\":18446744073709551615") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items, "\"first\":2,\"missing\":1") != null);
 }
