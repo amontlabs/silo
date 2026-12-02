@@ -78,3 +78,11 @@ checker, this shipped extension adds an `Audit` lens to any receipt or computer 
 running both built-in audit aspects (said vs. done, intent and subagent prompt drift, silent edits
 and sealed-reasoning spikes, boundary and persistence risks) and user-prompted audits over Silo's
 differentiated facts, unverified reports, diffs, network records and model transcript.
+
+## Constraint drift across compaction (2 December 2026)
+
+An agent's part, 2 December 2026, agreed with polarzero. In a long conversation, an agent program
+compacts earlier messages to fit its context window, and an instruction or limit given earlier can
+drop out of the summary. Because Silo records each model call at the boundary, the Audit extension
+can compare the instructions sent in earlier model calls with what the agent sends after
+compaction, and record an opinion when a constraint disappears or is broken afterward.

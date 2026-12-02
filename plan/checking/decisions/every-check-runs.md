@@ -38,3 +38,26 @@ whoever builds it.
   exists; generated outputs are verified before use, written to disjoint places, and removable by
   one step.
   ([source](https://github.com/evmts/guillotine-mini/blob/edafd394bc0aa48a9691b037da36b6f36525121a/build.zig.md?plain=1#L25))
+
+## Checking that every `at` file actually runs (2 December 2026)
+
+An agent's part, 2 December 2026, agreed with polarzero. `plan check` verifies that every path
+named in a property's `at` exists as a regular file in the repository, and
+`engine/check/source_check.zig` verifies that every `.zig` file holding a test under `engine/` is
+reached by `engine/build.zig`. Nothing yet verifies the link between the two. A property's `at`
+could name an existing file that `tools/ci/check.sh` never runs, such as a file with no tests or an
+unwired script.
+
+Once more properties carry `at` paths, close that gap with a deterministic check in
+`tools/ci/check.sh` (or `plan check`):
+
+- Collect every path in `at` across `plan/**/properties.json`.
+- Check that each path belongs to a target `tools/ci/check.sh` runs (a tested root or reachable
+  test file in `engine/build.zig`, `engine/sim/sim.zig`, `engine/check/source_check.zig`, a test
+  target under `app/Tests/`, or a test suite run by `check.sh tests`).
+- Fail if any `at` path falls outside those targets.
+
+Separate from that failing check, comparing `git diff --name-only` against the set of `at` paths is
+a deterministic way to flag for reviewers whenever a branch edits a file that checks a property.
+Mapping arbitrary source files back to properties is left out, because it would depend on manual
+annotations or path guesses.
