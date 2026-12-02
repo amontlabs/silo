@@ -91,7 +91,7 @@ pub fn refused(state: *const core.State, vault: *const Vault, in: *const input.I
     return false;
 }
 
-fn isFreshRequest(state: *const core.State, in: *const input.Input) bool {
+pub fn isFreshRequest(state: *const core.State, in: *const input.Input) bool {
     const r = switch (in.body) {
         .request => |*req| req,
         .register, .driver, .clock, .observation => return false,

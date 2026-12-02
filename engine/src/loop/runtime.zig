@@ -195,6 +195,16 @@ pub const Runtime = struct {
         if (is_request and inputs.refused(rt.store.state, &rt.vault, &in, frame.sealed, secret_value)) {
             return rt.refuse(.invalid_input, sink);
         }
+        if (secret_value) |value| {
+            if (inputs.isFreshRequest(rt.store.state, &in)) {
+                const present = rt.recording.holdsValue(value) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.Damaged, error.ReadFailed, error.NameTooLong => return rt.refuse(.log_damaged, sink),
+                    error.VersionUnsupported => return rt.refuse(.version_unsupported, sink),
+                };
+                if (present) return rt.refuse(.invalid_input, sink);
+            }
+        }
         try rt.applyInput(&in, secret_value, sink);
         const core_answer = rt.outputs.answer orelse return;
         switch (core_answer) {
@@ -726,4 +736,22 @@ test "a checkpoint's line names, for each count of its computer's sources, the l
     defer out.deinit(testing.allocator);
     _ = try c.rt.recording.engine_scope.query(testing.allocator, .{}, &out);
     try testing.expect(std.mem.indexOf(u8, out.items, "source_counts") == null);
+}
+
+test "a secret value present only in a stored record is refused" {
+    const c = try testing.allocator.create(Caller);
+    defer testing.allocator.destroy(c);
+    try c.open();
+    defer c.close();
+    const fields = struct {
+        pub fn writeFields(_: @This(), jw: *io.json.Stringify) io.json.Error!void {
+            try jw.objectField("text");
+            try jw.write("an old observation naming example-record-value");
+        }
+    };
+    const scope = &c.rt.recording.engine_scope;
+    try scope.append(1_800_000_000_000_000_000, "test_observation", .{ .outside_fact = .boundary }, fields{});
+    try scope.commit();
+    try c.expectRefused(try addSecret("archived", &.{"api.example.com"}, "example-record-value"));
+    try testing.expectEqual(@as(usize, 0), c.rt.vault.count());
 }

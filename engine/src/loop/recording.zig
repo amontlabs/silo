@@ -16,6 +16,7 @@ const std = @import("std");
 const engine = @import("engine");
 const io = @import("io");
 const recorder = @import("recorder");
+const receipts = @import("receipts");
 const datadir = @import("datadir.zig");
 const secret_vault = @import("secret_vault.zig");
 
@@ -150,6 +151,37 @@ pub const Recording = struct {
         self.computers.deinit(self.gpa);
         self.used.deinit(self.gpa);
     }
+
+    /// Checks the stored text using the same rules as a record read. The scope walker reads
+    /// one checked block at a time and the visitor keeps only one parsed line.
+    pub fn holdsValue(self: *const Recording, value: []const u8) recorder.QueryError!bool {
+        var forms: secret_vault.Forms = undefined;
+        forms.fill(value);
+        defer forms.wipe();
+        var scan: ValueScan = .{ .forms = &forms, .arena = .init(self.gpa) };
+        defer scan.arena.deinit();
+        try self.engine_scope.walk(self.gpa, 1, .{}, &scan, ValueScan.visit);
+        if (scan.found) return true;
+        for (self.computers.values()) |scope| {
+            try scope.walk(self.gpa, 1, .{}, &scan, ValueScan.visit);
+            if (scan.found) return true;
+        }
+        return false;
+    }
+
+    const ValueScan = struct {
+        forms: *const secret_vault.Forms,
+        arena: std.heap.ArenaAllocator,
+        found: bool = false,
+
+        fn visit(scan: *ValueScan, line: *const recorder.Line) recorder.QueryError!bool {
+            _ = scan.arena.reset(.retain_capacity);
+            const parsed = try receipts.parseLines(scan.arena.allocator(), line.bytes);
+            if (parsed.len != 1) return error.Damaged;
+            scan.found = receipts.anyString(parsed, scan.forms, secret_vault.Forms.foundIn);
+            return !scan.found;
+        }
+    };
 
     fn filterText(ctx: *const anyopaque, gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]u8 {
         const vault: *const secret_vault.Vault = @ptrCast(@alignCast(ctx));
