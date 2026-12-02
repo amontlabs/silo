@@ -722,9 +722,10 @@ pub const Observer = struct {
             self.gap(.{ .reason = .journal, .block = self.jmap[0] });
             return false;
         }
-        // An empty log holds nothing in flight: every block kept is of a transaction gone.
-        if (s.start == 0) self.dropRange(null);
         if (self.fresh) {
+            // Before the first transaction, the log may begin at the sequence or one past it, as
+            // a clean mount begins; any other sequence replaces the one expected, and says so.
+            if (s.sequence != self.next_seq and s.sequence != self.next_seq +% 1) self.gap(.{ .reason = .resync, .commit = s.sequence });
             if (s.start != 0) {
                 self.dropRange(s.start);
                 self.next_start = s.start;
@@ -733,12 +734,16 @@ pub const Observer = struct {
             return true;
         }
         // Its sequence is the oldest transaction not yet written in place, or the next one when
-        // the log is empty: one past the next to apply means transactions committed unseen.
+        // the log is empty. Not past the next to apply, it changes nothing: the blocks kept are of
+        // the transaction in flight, which the kernel writes before it says so here.
         if (!seqBefore(self.next_seq, s.sequence)) return false;
+        // Past it: transactions committed unseen. What is kept is of them, and the log is
+        // followed again from what the superblock says.
         self.skipping = false;
         if (s.start != 0) {
             self.resyncAt(s.start, s.sequence);
         } else {
+            self.dropRange(null);
             self.gap(.{ .reason = .resync, .commit = s.sequence });
             self.next_seq = s.sequence;
             self.stalled = false;
@@ -898,7 +903,11 @@ pub const Observer = struct {
         // A block with a committed copy is the checkpoint writing it, whatever table holds it:
         // the copy is let go once the disk holds the same bytes.
         if (self.shadow_at.get(b)) |s| {
-            if (!std.mem.eql(u8, &self.shadows[s].data, data)) self.gap(.{ .reason = .metadata_outside_journal, .block = b });
+            // Bytes no commit holds: the committed copy stays, for every later read of the block.
+            if (!std.mem.eql(u8, &self.shadows[s].data, data)) {
+                self.gap(.{ .reason = .metadata_outside_journal, .block = b });
+                return;
+            }
             self.dropShadow(b);
             return;
         }
@@ -1534,7 +1543,8 @@ test "a rewritten journal superblock says where the log goes on" {
     try j.commit(r.logical, r.disk, &.{ image.inodeBlock(11), image.root_block }, &r.touched, testing.allocator);
     r.feed(&obs, &.{});
     try testing.expectEqual(@as(usize, 1), r.facts(.create));
-    try testing.expectEqual(@as(usize, 0), r.rec.gaps());
+    // The superblock moved the sequence from the one read at the start: said, and followed.
+    try testing.expectEqual(@as(usize, 1), r.gapsOf(.resync));
     try j.checkpoint(r.logical, r.disk, &.{ image.inodeBlock(11), image.root_block }, &r.touched, testing.allocator);
     r.feed(&obs, &.{});
     // Transactions the observer never saw: the superblock says the log went on at 100.
@@ -1543,7 +1553,7 @@ test "a rewritten journal superblock says where the log goes on" {
     try j.commit(r.logical, r.disk, &.{ image.inodeBlock(12), image.root_block }, &r.touched, testing.allocator);
     r.feed(&obs, &.{});
     try testing.expectEqual(@as(usize, 2), r.facts(.create));
-    try testing.expectEqual(@as(usize, 1), r.gapsOf(.resync));
+    try testing.expectEqual(@as(usize, 2), r.gapsOf(.resync));
 }
 
 /// A disk whose journal is `len` blocks at block 64, and data blocks after it.
@@ -1775,4 +1785,64 @@ test "known runs never overlap, a newer claim takes the blocks, and the oldest f
 
 test {
     _ = @import("observer_fuzz_test.zig");
+}
+
+test "an in-place write that differs from the committed copy is a gap, and the copy stays" {
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    var j: image.Journal = .{};
+    try r.makeFile(11, "a", 30);
+    try j.commit(r.logical, r.disk, &.{ image.inodeBlock(11), image.root_block }, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    // Root inside writes the directory block in place with a name no commit holds.
+    var forged = r.logical[image.root_block * block_size ..][0..block_size].*;
+    try image.addEntry(&forged, 0, 12, "forged", 1);
+    @memcpy(r.disk[image.root_block * block_size ..][0..block_size], &forged);
+    obs.written(image.root_block, &forged);
+    try testing.expectEqual(@as(usize, 1), r.gapsOf(.metadata_outside_journal));
+    // The next commit is read against the committed copy: one name made, none removed.
+    r.rec.events.clearRetainingCapacity();
+    try r.makeFile(13, "b", 31);
+    try j.commit(r.logical, r.disk, &.{ image.inodeBlock(13), image.root_block }, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    try testing.expectEqual(@as(usize, 1), r.facts(.create));
+    try testing.expectEqual(@as(usize, 0), r.facts(.unlink));
+}
+
+test "a journal superblock written while a transaction is in flight keeps its blocks" {
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    var j: image.Journal = .{};
+    try r.makeFile(11, "a", 30);
+    try j.commit(r.logical, r.disk, &.{ image.inodeBlock(11), image.root_block }, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    try j.checkpoint(r.logical, r.disk, &.{ image.inodeBlock(11), image.root_block }, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    // The next transaction's blocks land, then the superblock says the log is empty, then the
+    // commit block lands.
+    try r.makeFile(12, "b", 31);
+    try j.commit(r.logical, r.disk, &.{ image.inodeBlock(12), image.root_block }, &r.touched, testing.allocator);
+    const commit_block = r.touched.items[r.touched.items.len - 1];
+    r.feed(&obs, &.{ commit_block, image.journal_block });
+    var jsb = r.disk[image.journal_block * block_size ..][0..block_size].*;
+    std.mem.writeInt(u32, jsb[0x1C..0x20], 0, .big);
+    obs.written(image.journal_block, &jsb);
+    obs.written(commit_block, r.disk[commit_block * block_size ..][0..block_size]);
+    try testing.expectEqual(@as(usize, 2), r.facts(.create));
+    try testing.expectEqual(@as(usize, 0), r.rec.gaps());
+}
+
+test "a journal superblock that moves the next sequence of a fresh log is a gap" {
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    var jsb = r.disk[image.journal_block * block_size ..][0..block_size].*;
+    std.mem.writeInt(u32, jsb[0x18..0x1C], 500, .big);
+    obs.written(image.journal_block, &jsb);
+    try testing.expectEqual(@as(usize, 1), r.gapsOf(.resync));
 }
