@@ -17,6 +17,10 @@ const Entry = struct {
     id: api.SecretId,
     len: u16,
     bytes: [api.SecretValue.capacity]u8,
+    /// The forms of the value the vault looks for, made once when the value is kept: a text is
+    /// read for them without encoding every value again for each text. Written only while the
+    /// entry is used, and wiped with the value.
+    forms: Forms,
 };
 
 pub const Vault = struct {
@@ -39,6 +43,7 @@ pub const Vault = struct {
     }
 
     fn wipe(e: *Entry) void {
+        if (e.used) e.forms.wipe();
         std.crypto.secureZero(u8, &e.bytes);
         e.len = 0;
         e.used = false;
@@ -66,6 +71,7 @@ pub const Vault = struct {
                 e.id = id;
                 @memcpy(e.bytes[0..bytes.len], bytes);
                 e.len = @intCast(bytes.len);
+                e.forms.fill(e.bytes[0..bytes.len]);
                 return;
             }
         }
@@ -94,12 +100,7 @@ pub const Vault = struct {
     pub fn appearsIn(self: *const Vault, text: []const u8) bool {
         for (self.entries) |*e| {
             if (!e.used or e.len == 0) continue;
-            var forms: Forms = undefined;
-            forms.fill(e.bytes[0..e.len]);
-            defer forms.wipe();
-            for (forms.slices()) |form| {
-                if (form.len > 0 and std.mem.indexOf(u8, text, form) != null) return true;
-            }
+            if (e.forms.foundIn(text)) return true;
         }
         return false;
     }
@@ -121,10 +122,7 @@ pub const Vault = struct {
         }
         for (self.entries) |*e| {
             if (!e.used or e.len == 0) continue;
-            var forms: Forms = undefined;
-            forms.fill(e.bytes[0..e.len]);
-            defer forms.wipe();
-            for (forms.slices()) |form| {
+            for (e.forms.slices()) |form| {
                 if (form.len == 0 or std.mem.indexOf(u8, text, form) == null) continue;
                 const copy = try gpa.dupe(u8, form);
                 present.append(gpa, .{ .form = copy, .id = e.id }) catch |err| {
@@ -240,9 +238,11 @@ pub const Forms = struct {
         return false;
     }
 
+    /// Wipes what `fill` wrote, and only that: the rest of each buffer never held a byte of a
+    /// value, and wiping all 46 KiB of it would cost far more than the search it served.
     pub fn wipe(f: *Forms) void {
-        std.crypto.secureZero(u8, &f.json_buf);
-        for (&f.b64_bufs) |*buf| std.crypto.secureZero(u8, buf);
+        std.crypto.secureZero(u8, f.json_buf[0..f.json_len]);
+        for (&f.b64_bufs, f.b64_lens) |*buf, len| std.crypto.secureZero(u8, buf[0..len]);
     }
 };
 
