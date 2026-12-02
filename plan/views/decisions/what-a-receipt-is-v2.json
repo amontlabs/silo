@@ -4,11 +4,8 @@
   "replaces": [
     "what-a-receipt-is"
   ],
-  "sets": [
-    {
-      "in": "words",
-      "word": "receipt",
-      "means": "The unopinionated account of what happened from an ancestor checkpoint to a descendant checkpoint on the same computer or a fork, made from the record and checkpoint diffs."
-    }
-  ]
+  "adds": [
+    "receipt"
+  ],
+  "verdict": "take"
 }
