@@ -56,6 +56,11 @@ pub const Recording = struct {
     /// While a secret of the state has no value in the vault, the lines of computers' sources
     /// are refused (`VaultGate`). The runtime sets it after every start and every input.
     gated: bool = false,
+    /// The cutoffs of each computer's sources taken when an operation that takes a checkpoint
+    /// started, for the checkpoint's line: its moment is then, not when its line is written.
+    /// Held in place, so writing a line allocates nothing; kept across a catch-up for want of
+    /// memory, lost with the process.
+    pending_cuts: [limits.computers]PendingCut = @splat(.{}),
 
     pub const Options = struct {
         /// A segment is closed and the next one begun past this size: small, for a test that
@@ -358,12 +363,20 @@ pub const Recording = struct {
                     // written again after a stop names none: the counts then hold lines written
                     // after the moment, and a receipt cuts by the line's place.
                     var cut_buf: [recorder.counts.origins_max]recorder.counts.Cutoff = undefined;
-                    const is_checkpoint = switch (event.*) {
-                        .computer_checkpoint => true,
-                        .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped, .network_mode, .host_allowed, .host_revoked, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished => false,
+                    const cutoffs: []const recorder.counts.Cutoff = switch (event.*) {
+                        .computer_checkpoint => self.takePendingCut(c, &cut_buf) orelse
+                            if (!catching_up) (if (self.counts.get(c)) |sc| sc.counts.cutoffs(&cut_buf) else &.{}) else &.{},
+                        .operation_started => |e| blk: {
+                            // An operation that takes a checkpoint: its moment is now.
+                            if (!catching_up) switch (e.kind) {
+                                .create_checkpoint, .restore_checkpoint, .drop => self.holdPendingCut(c),
+                                .setup, .start, .stop, .pause, .@"resume", .set_mode, .allow_host, .revoke_host => {},
+                                .attach_secret, .detach_secret, .delete_secret, .fork, .open_link, .open_port, .close_port => {},
+                            };
+                            break :blk &.{};
+                        },
+                        .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped, .network_mode, .host_allowed, .host_revoked, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .operation_finished => &.{},
                     };
-                    const counted = if (is_checkpoint and !catching_up) self.counts.get(c) else null;
-                    const cutoffs: []const recorder.counts.Cutoff = if (counted) |sc| sc.counts.cutoffs(&cut_buf) else &.{};
                     try self.writeEventCut(scope, wall_ns, seq, event, cutoffs);
                     try addTouched(&touched, scope);
                 }
@@ -408,6 +421,33 @@ pub const Recording = struct {
             }
             (oldest orelse return).closeFd();
         }
+    }
+
+    /// Keeps the cutoffs of `computer`'s sources now, for its next checkpoint's line.
+    fn holdPendingCut(self: *Recording, computer: u64) void {
+        const sc = self.counts.get(computer) orelse return;
+        var slot: ?*PendingCut = null;
+        for (&self.pending_cuts) |*p| {
+            if (p.computer == computer) {
+                slot = p;
+                break;
+            }
+            if (slot == null and p.computer == 0) slot = p;
+        }
+        const p = slot orelse return;
+        p.computer = computer;
+        p.len = sc.counts.cutoffs(&p.cuts).len;
+    }
+
+    /// The cutoffs kept for `computer`'s checkpoint, copied into `buf`, and given up.
+    fn takePendingCut(self: *Recording, computer: u64, buf: *[recorder.counts.origins_max]recorder.counts.Cutoff) ?[]const recorder.counts.Cutoff {
+        for (&self.pending_cuts) |*p| if (p.computer == computer) {
+            @memcpy(buf[0..p.len], p.cuts[0..p.len]);
+            const n = p.len;
+            p.* = .{};
+            return buf[0..n];
+        };
+        return null;
     }
 
     fn addTouched(list: *std.ArrayList(*recorder.Scope), s: *recorder.Scope) error{OutOfMemory}!void {
@@ -519,6 +559,12 @@ pub const Recording = struct {
             error.OutOfMemory => return error.OutOfMemory,
         };
     }
+};
+
+const PendingCut = struct {
+    computer: u64 = 0,
+    cuts: [recorder.counts.origins_max]recorder.counts.Cutoff = undefined,
+    len: usize = 0,
 };
 
 /// The counts of the sources of one computer's scope, with the log they write through and the

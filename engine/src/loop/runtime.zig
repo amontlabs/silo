@@ -1276,3 +1276,22 @@ test "a line of the record that does not read is searched as it is stored: a val
     }
     _ = try c.accepted(try addSecret("other", &.{"api.example.com"}, "never-stored-value"));
 }
+
+test "a checkpoint's cutoffs are taken when its operation starts: a line written while it is taken is after it" {
+    const c = try testing.allocator.create(Caller);
+    defer testing.allocator.destroy(c);
+    try c.open();
+    defer c.close();
+    const main = try setupMain(c);
+    const counts = try c.rt.recording.countsFor(@backingInt(main));
+    const origin: recorder.counts.Origin = .{ .outside_fact = .boundary };
+    try counts.counts.hello(origin, 9, 1, null, 0);
+    try counts.counts.line(origin, 1, 1, "host_reached", "{\"host\":\"pypi.org\"}", 1);
+    try counts.counts.line(origin, 1, 2, "host_reached", "{\"host\":\"pypi.org\"}", 2);
+    _ = try c.accepted(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+    // Written after the operation started, before the driver says the checkpoint is taken.
+    try counts.counts.line(origin, 1, 3, "host_reached", "{\"host\":\"pypi.org\"}", 3);
+    try c.drive();
+    try testing.expectEqual(@as(usize, 1), try countLines(c, main, "\"source_counts\":[{\"count\":1,\"last\":2}]"));
+    try testing.expectEqual(@as(usize, 0), try countLines(c, main, "\"source_counts\":[{\"count\":1,\"last\":3}]"));
+}

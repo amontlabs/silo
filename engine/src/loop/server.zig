@@ -1490,8 +1490,12 @@ pub const Engine = struct {
                 .refused => |code| return .{ .refused = code },
                 .ok => |l| l,
             };
+            const from_cuts: receipts.Cutoffs = if (previous) |pv| switch (try self.lineAt(arena, loaded, p, pv.at)) {
+                .refused => |code| return .{ .refused = code },
+                .ok => |l| .of(l),
+            } else .{};
             const last = if (pieces.items.len > 0) &pieces.items[pieces.items.len - 1] else null;
-            if (receipts.Cutoffs.of(end_line).len > 0) {
+            if (receipts.cutByNumbers(&from_cuts, &.of(end_line))) {
                 const before_previous = if (previous) |pv| (if (p.parentOfTaken(pv)) |pp| pp.at.seq else 0) else 0;
                 try pieces.append(arena, .{ .p = p.*, .after = after, .upto = end.at.seq, .cut = .{
                     .look_after = @max(before_previous, end.restored_at -| 1),
@@ -3917,4 +3921,53 @@ test "the engine cuts a source's lines at the numbers a checkpoint names, as the
     }
     const two = try receiptFor(e, arena, &loaded, .{ .by_id = @fromBackingInt(702) });
     for (two.lines) |*l| if (receipts.strField(l.object, "host")) |h| try std.testing.expectEqualStrings("a.example", h);
+}
+
+test "the engine cuts a count that closes between two checkpoints as the receipts module does: no line falls between the receipts" {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    _ = try openForReads(e, gpa, &ops);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+    const scope = try e.rt.recording.scopeFor(71);
+    const t: i64 = 1_800_000_000_000_000_000;
+    const boundary: recorder.Source = .{ .outside_fact = .boundary };
+    const rec: recorder.Source = .{ .outside_fact = .recorder };
+    try scope.append(t, "computer_checkpoint", rec, RawFields{ .text = "checkpoint=711;parent=null;taken=true;source_counts=[{\"count\":1,\"last\":0}]" });
+    try scope.append(t, "host_reached", boundary, RawFields{ .text = "host=\"a.example\";count={\"id\":1,\"n\":1}" });
+    try scope.append(t, "host_reached", boundary, RawFields{ .text = "host=\"b.example\";count={\"id\":1,\"n\":2}" });
+    try scope.append(t, "computer_checkpoint", rec, RawFields{ .text = "checkpoint=712;parent=711;taken=true;source_counts=[{\"count\":1,\"last\":1}]" });
+    try scope.append(t, "mark", rec, RawFields{ .text = "mark=\"count_end\";count={\"id\":1,\"n\":2}" });
+    try scope.append(t, "computer_checkpoint", rec, RawFields{ .text = "checkpoint=713;parent=712;taken=true" });
+    try scope.commit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var loaded: Engine.Loaded = .{};
+    defer loaded.deinit(gpa);
+    var out: std.ArrayList(u8) = .empty;
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try sys.pathZ(&dir_buf, "{s}/c71", .{e.rt.recording.rootZ()});
+    _ = try recorder.queryWithSys(arena, &ops, dir, 71, .{}, &out);
+    const whole = try receipts.parseLines(arena, out.items);
+    const all = try receipts.causalMarks(arena, whole);
+    var hosts: usize = 0;
+    for ([_][2]?u64{ .{ null, 712 }, .{ null, 713 }, .{ 711, 713 } }) |span| {
+        const want = try receipts.receiptAlong(arena, "c71", whole, all, span[0], span[1].?);
+        const got = try receiptFor(e, arena, &loaded, if (span[0]) |f| spanOf(71, f, span[1].?) else .{ .by_id = @fromBackingInt(span[1].?) });
+        try std.testing.expectEqual(want.lines.len, got.lines.len);
+        for (want.lines, got.lines) |w, g| try std.testing.expectEqualStrings(w.raw, g.raw);
+        if (span[0] == null) for (got.lines) |*l| {
+            hosts += @intFromBool(receipts.strField(l.object, "host") != null);
+        };
+    }
+    // Each line a source wrote is in one receipt of the two.
+    try std.testing.expectEqual(@as(usize, 2), hosts);
 }

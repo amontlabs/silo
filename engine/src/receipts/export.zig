@@ -252,14 +252,25 @@ pub fn countedOf(l: *const Line) ?Counted {
 /// in it (`receipts-of-work`: the cut at a checkpoint holds for every source, at the moment). A
 /// line of a count the checkpoint names a cutoff for belongs by its number: at most the cutoff,
 /// and past the cutoff the stretch's first checkpoint names for that count, if it names one,
-/// else past `after_seq`. Every other line belongs by its place: past `after_seq`.
+/// else past `after_seq`. A line of a count the first checkpoint names and the last does not,
+/// which closed between them, belongs when it is past the first's cutoff, wherever it is. Every
+/// other line belongs by its place: past `after_seq`.
 pub fn inStretch(l: *const Line, after_seq: u64, from_cuts: *const Cutoffs, end_cuts: *const Cutoffs) bool {
-    if (countedOf(l)) |c| if (end_cuts.get(c.count)) |last| {
-        if (c.n > last) return false;
-        if (from_cuts.get(c.count)) |before| return c.n > before;
-        return l.seq > after_seq;
-    };
+    if (countedOf(l)) |c| {
+        const before = from_cuts.get(c.count);
+        if (end_cuts.get(c.count)) |last| {
+            if (c.n > last) return false;
+            if (before) |b| return c.n > b;
+            return l.seq > after_seq;
+        }
+        if (before) |b| return c.n > b;
+    }
     return l.seq > after_seq;
+}
+
+/// Whether a stretch is cut by numbers: either of its checkpoints names a cutoff.
+pub fn cutByNumbers(from_cuts: *const Cutoffs, end_cuts: *const Cutoffs) bool {
+    return from_cuts.len > 0 or end_cuts.len > 0;
 }
 
 /// A checkpoint the record shows taken, read as the engine's receipts read it: the parent its
@@ -330,7 +341,8 @@ pub fn receiptAlong(arena: std.mem.Allocator, computer: []const u8, lines: []con
         const after_previous: usize = if (previous) |p| p.mark.index + 1 else 0;
         const first = @max(after_previous, at.restored_at orelse 0);
         const end_cuts: Cutoffs = .of(&lines[at.mark.index]);
-        if (end_cuts.len == 0) {
+        const from_cuts: Cutoffs = if (previous) |p| .of(&lines[p.mark.index]) else .{};
+        if (!cutByNumbers(&from_cuts, &end_cuts)) {
             try stretches.append(arena, lines[first .. at.mark.index + 1]);
             count += at.mark.index + 1 - first;
         } else {
@@ -338,7 +350,6 @@ pub fn receiptAlong(arena: std.mem.Allocator, computer: []const u8, lines: []con
             // restore, may belong here by their numbers.
             const before_previous: usize = if (previous) |p| (if (p.parent) |pp| (if (causalOf(all, pp)) |q| q.mark.index + 1 else 0) else 0) else 0;
             const window_first = @max(before_previous, at.restored_at orelse 0);
-            const from_cuts: Cutoffs = if (previous) |p| .of(&lines[p.mark.index]) else .{};
             const after_seq: u64 = if (first == 0) 0 else lines[first - 1].seq;
             var kept: std.ArrayList(Line) = .empty;
             for (lines[window_first .. at.mark.index + 1]) |*l| {
@@ -1507,4 +1518,34 @@ test "a receipt cuts a source's lines at the numbers its checkpoints name, not a
     const both = try receiptAlong(arena, "c1", lines, all, 1, 3);
     try std.testing.expectEqualStrings("abc", try hosts.of(arena, &both));
     try std.testing.expectEqual(@as(usize, 6), both.lines.len);
+}
+
+test "a count that closes between two checkpoints loses no line between their receipts" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Line 3, the boundary's second, is after checkpoint 2's moment and before its line; the
+    // count then ends, and checkpoint 3 names no cutoff of it.
+    const rows = [_]struct { kind: []const u8, fields: []const u8 }{
+        .{ .kind = "computer_checkpoint", .fields = ",\"checkpoint\":1,\"parent\":null,\"taken\":true,\"source_counts\":[{\"count\":1,\"last\":0}]" },
+        .{ .kind = "host_reached", .fields = ",\"host\":\"a.example\",\"count\":{\"id\":1,\"n\":1}" },
+        .{ .kind = "host_reached", .fields = ",\"host\":\"b.example\",\"count\":{\"id\":1,\"n\":2}" },
+        .{ .kind = "computer_checkpoint", .fields = ",\"checkpoint\":2,\"parent\":1,\"taken\":true,\"source_counts\":[{\"count\":1,\"last\":1}]" },
+        .{ .kind = "mark", .fields = ",\"mark\":\"count_end\",\"count\":{\"id\":1,\"n\":2}" },
+        .{ .kind = "computer_checkpoint", .fields = ",\"checkpoint\":3,\"parent\":2,\"taken\":true" },
+    };
+    var text: std.ArrayList(u8) = .empty;
+    for (rows, 1..) |r, seq| try text.appendSlice(arena, try testLine(arena, seq, "2026-11-28T10:00:00.000000000Z", "fact", r.kind, r.fields));
+    const lines = try parseLines(arena, text.items);
+    const all = try causalMarks(arena, lines);
+    const hosts = struct {
+        fn of(a: std.mem.Allocator, r: *const Receipt) ![]const u8 {
+            var out: std.ArrayList(u8) = .empty;
+            for (r.lines) |*l| if (strField(l.object, "host")) |h| try out.appendSlice(a, h[0..1]);
+            return out.items;
+        }
+    };
+    try std.testing.expectEqualStrings("a", try hosts.of(arena, &try receiptAlong(arena, "c1", lines, all, null, 2)));
+    try std.testing.expectEqualStrings("b", try hosts.of(arena, &try receiptAlong(arena, "c1", lines, all, null, 3)));
+    try std.testing.expectEqualStrings("ab", try hosts.of(arena, &try receiptAlong(arena, "c1", lines, all, 1, 3)));
 }
