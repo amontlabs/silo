@@ -8,5 +8,6 @@
   ],
   "replaces": [
     "matching-reports-to-facts"
-  ]
+  ],
+  "verdict": "take"
 }
