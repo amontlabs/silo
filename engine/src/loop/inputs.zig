@@ -383,9 +383,12 @@ pub fn followAndRecord(
 
 /// A repeat of a `secrets.add` answered with its first reply, after a restart emptied the vault:
 /// its digest, made with the same key, shows it carries the same value, which goes back in the
-/// vault while the secret still exists. A secret deleted since stays deleted. A value the vault
-/// cannot keep is one the engine could not take out of what it writes: it stops rather than
-/// carry on without it.
+/// vault while the secret still exists. A secret deleted since stays deleted. A value that text
+/// the state took since the restart already holds stays out, as a new `secrets.add` of it is
+/// refused: the secret is as after a restart before it is added again, and nothing the engine
+/// hands out from the state, an event a follower replays or a row of a read, holds a value the
+/// vault holds. A value the vault cannot keep is one the engine could not take out of what it
+/// writes: it stops rather than carry on without it.
 pub fn keepRepeatedValue(state: *const core.State, vault: *Vault, reply: api.Reply, secret_value: ?[]const u8) error{WriteFailed}!void {
     const v = secret_value orelse return;
     switch (reply) {
@@ -394,7 +397,7 @@ pub fn keepRepeatedValue(state: *const core.State, vault: *Vault, reply: api.Rep
                 const exists = for (state.secrets.constSlice()) |*s| {
                     if (s.id == added.secret) break true;
                 } else false;
-                if (exists and !vault.has(added.secret)) vault.put(added.secret, v) catch |err| switch (err) {
+                if (exists and !vault.has(added.secret) and !stateHoldsValue(state, v)) vault.put(added.secret, v) catch |err| switch (err) {
                     error.Full, error.TooLong => return error.WriteFailed,
                 };
             },

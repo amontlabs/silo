@@ -3165,3 +3165,169 @@ test "a checkpoint's label that holds a secret's value is refused by the lists, 
         };
     }
 }
+
+/// The first end of a pair of local sockets as a ready connection `c`; the second, which it
+/// returns, is the peer's. Neither end waits.
+fn connOf(c: *Conn, fds: [2]sys.Fd) !sys.Fd {
+    c.* = .{ .fd = fds[0], .ready = true };
+    try socket.setNonBlocking(fds[0]);
+    try socket.setNonBlocking(fds[1]);
+    return fds[1];
+}
+
+/// Every byte `e` sent `c`, read on `peer`: what `c` still holds waiting is sent as the peer
+/// reads, until nothing is left or the connection is closed. The caller frees it.
+fn sentTo(e: *Engine, c: *Conn, peer: sys.Fd) ![]u8 {
+    const gpa = std.testing.allocator;
+    var got: std.ArrayList(u8) = .empty;
+    errdefer got.deinit(gpa);
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const n = try socket.recvSome(peer, &buf) orelse 0;
+        if (n > 0) {
+            try got.appendSlice(gpa, buf[0..n]);
+            continue;
+        }
+        if (!c.live() or c.pending() == 0) break;
+        e.flushOut(c);
+    }
+    return got.toOwnedSlice(gpa);
+}
+
+/// What `e` sends a peer that reads `call`, as `read` gets it from the socket.
+fn readFrom(e: *Engine, c: *Conn, peer: sys.Fd, call: api.ReadCall) ![]u8 {
+    const body = try std.testing.allocator.create([api.body_size_max]u8);
+    defer std.testing.allocator.destroy(body);
+    const request: api.Read = .{ .history = e.rt.state().history, .call = call };
+    const bytes = try api.encodeToBuffer(api.Read, &request, body);
+    const msg: socket.Message = .{ .header = HostCalls.header(.read, 0, 1, bytes), .body = bytes };
+    e.read(c, &msg);
+    return sentTo(e, c, peer);
+}
+
+/// Sends `call` as request `number` of `session`, and returns what the runtime answers.
+fn sendCall(e: *Engine, session: u64, number: u64, call: api.MutationCall) !runtime.Answer {
+    const body = try std.testing.allocator.create([api.body_size_max]u8);
+    defer std.testing.allocator.destroy(body);
+    const request: api.Request = .{ .history = e.rt.state().history, .call = call };
+    const bytes = try api.encodeToBuffer(api.Request, &request, body);
+    var sink: TestSink = .{};
+    try e.rt.call(.host, HostCalls.header(.request, session, number, bytes), bytes, &sink);
+    return sink.answered.?;
+}
+
+test "no event a follower replays and no read's answer holds a value the vault holds, when text held the value before the vault did" {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    var adder = try openForReads(e, gpa, &ops);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+    e.stats = .{};
+    e.conns = @splat(.{});
+    e.out_buf = try gpa.create(socket.FrameBuf);
+    defer gpa.destroy(e.out_buf);
+    e.batch = try gpa.create(core.events.Batch);
+    defer gpa.destroy(e.batch);
+    e.read_request = try gpa.create(api.Read);
+    defer gpa.destroy(e.read_request);
+    e.chunk = try gpa.create(api.StateChunk);
+    defer gpa.destroy(e.chunk);
+    e.projection = try gpa.create(core.projection.Projection);
+    defer gpa.destroy(e.projection);
+    defer for (&e.conns) |*c| e.closeConn(c);
+
+    const value = "tok-9f3a2b7c11d04e";
+    const earlier = "tok-earlier-5e0d2c";
+    const main: api.ComputerId = @fromBackingInt(1);
+    var hosts: api.SecretHosts = .{};
+    try hosts.append(try api.Host.init("api.github.com"));
+    const addOf = struct {
+        fn f(name: []const u8, v: []const u8, h: api.SecretHosts) !api.MutationCall {
+            return .{ .secrets = .{ .add = .{ .name = try api.SecretName.init(name), .allowed_hosts = h, .value = try api.SecretValue.init(v) } } };
+        }
+    }.f;
+    try adder.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+    const first = @backingInt(e.rt.state().lastEvent());
+    // A checkpoint's label holds a value, then a secrets.add of it: refused, as text the state
+    // holds, the label's event in the ring among it, already holds the value.
+    try adder.run(.{ .checkpoints = .{ .create = .{ .computer = main, .label = try api.Label.init("deploy " ++ earlier) } } });
+    const refused_add = try sendCall(e, adder.session, adder.number, try addOf("early", earlier, hosts));
+    try std.testing.expect(refused_add == .refused and refused_add.refused == .invalid_input);
+    const add = try addOf("token", value, hosts);
+    const add_number = adder.number;
+    try adder.run(add);
+    try std.testing.expectEqual(@as(usize, 1), e.rt.vault.count());
+
+    // The engine stops and starts again: the vault, held only in memory, starts empty, and
+    // another client of the host writes the value into a checkpoint's label, a computer's name
+    // and a host, which the vault holds no value to refuse.
+    e.dropIndexes();
+    e.rt.close(.clean);
+    try e.rt.open(gpa, &ops, .{ .data = "/data", .segment_size_max = 700 });
+    try std.testing.expectEqual(@as(usize, 0), e.rt.vault.count());
+    var other = try openSession(e);
+    try other.run(.{ .checkpoints = .{ .create = .{ .computer = main, .label = try api.Label.init("deploy " ++ value) } } });
+    try other.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init(value), .network_mode = .limited } } });
+    try other.run(.{ .network = .{ .allow_host = .{ .computer = main, .host = try api.Host.init(value ++ ".example.com") } } });
+    const named: api.ComputerId = for (e.rt.state().computers.constSlice()) |*row| {
+        if (std.mem.eql(u8, row.name.slice(), value)) break row.id;
+    } else return error.TestUnexpectedResult;
+    // The first client, never answered as far as it knows, sends its secrets.add again: it gets
+    // its first reply, and the value stays out of the vault, as a new secrets.add of it is
+    // refused.
+    const again = try sendCall(e, adder.session, add_number, add);
+    try std.testing.expect(again == .reply and again.reply == .accepted);
+    const fresh = try sendCall(e, other.session, other.number, try addOf("token-again", value, hosts));
+    try std.testing.expect(fresh == .refused and fresh.refused == .invalid_input);
+
+    // A follower from before both labels replays every event since, the labels' among them.
+    var leaks: usize = 0;
+    {
+        const c = &e.conns[0];
+        var fds: [2]sys.Fd = undefined;
+        try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+        const peer = try connOf(c, fds);
+        defer sys.close(peer);
+        defer e.closeConn(c);
+        try followFrom(e, c, .{ .history = e.rt.state().history, .after = @fromBackingInt(first) });
+        const sent = try sentTo(e, c, peer);
+        defer gpa.free(sent);
+        try std.testing.expect(c.live() and c.follow != null);
+        try std.testing.expect(std.mem.indexOf(u8, sent, "deploy ") != null);
+        if (e.rt.vault.appearsIn(sent)) {
+            std.debug.print("a follower from event {d} is sent a value the vault holds\n", .{first});
+            leaks += 1;
+        }
+    }
+    // Every read that answers from the state's rows, or from the labels of the record.
+    const reads = [_]api.ReadCall{
+        .{ .engine = .snapshot },
+        .{ .computers = .list },
+        .{ .computers = .{ .get = .{ .computer = named } } },
+        .{ .network = .{ .list_hosts = .{ .computer = main } } },
+        .{ .checkpoints = .{ .list = .{ .computer = main, .after = null } } },
+        .{ .secrets = .{ .list = .{ .after = null } } },
+    };
+    for (reads) |call| {
+        const c = &e.conns[1];
+        var fds: [2]sys.Fd = undefined;
+        try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+        const peer = try connOf(c, fds);
+        defer sys.close(peer);
+        defer e.closeConn(c);
+        const sent = try readFrom(e, c, peer, call);
+        defer gpa.free(sent);
+        if (e.rt.vault.appearsIn(sent)) {
+            std.debug.print("{any} is answered with a value the vault holds\n", .{call});
+            leaks += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), leaks);
+}
