@@ -4,16 +4,8 @@
   "replaces": [
     "kinds-of-action"
   ],
-  "sets": [
-    {
-      "in": "rules/properties",
-      "id": "every-action-has-a-kind",
-      "says": "Every action Silo can take is filed as granting, destructive or protective.",
-      "kind": "safety",
-      "from": "kind-before-design",
-      "check": [
-        "types"
-      ]
-    }
-  ]
+  "adds": [
+    "every-action-has-a-kind"
+  ],
+  "verdict": "take"
 }
