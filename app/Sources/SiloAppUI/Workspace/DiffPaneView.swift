@@ -749,18 +749,24 @@ struct LiveDiffPick: Equatable {
     }
 
     /// `to` set to `id`. When `from` would no longer come before it, `from` goes back to
-    /// following `to`. Picking the end already shown changes nothing.
+    /// following `to`. Picking the newest checkpoint returns `to` to following the newest, and
+    /// picking the end already shown changes nothing.
     func picking(to id: UInt64, in order: Order) -> LiveDiffPick {
         guard let shown = resolved(in: order), id != shown.to, Self.toChoices(in: order).contains(id) else { return self }
         let keepsFrom = LiveDiffPair(from: shown.from, to: id, in: order) != nil
-        return LiveDiffPick(from: keepsFrom ? from : nil, to: id)
+        let nextTo: UInt64? = id == order.ids.last ? nil : id
+        return LiveDiffPick(from: keepsFrom ? from : nil, to: nextTo)
     }
 
-    /// These picks with every end no longer in `order` dropped, so it follows the checkpoints
-    /// again.
+    /// These picks with every end no longer valid in `order` dropped (missing, `to` with none
+    /// before it, or `from` no longer before `to`), so it follows the checkpoints again.
     func reconciled(with order: Order) -> LiveDiffPick {
-        LiveDiffPick(
-            from: from.flatMap { order.index(of: $0) == nil ? nil : $0 },
-            to: to.flatMap { order.index(of: $0) == nil ? nil : $0 })
+        let nextTo = to.flatMap { id in order.index(of: id).flatMap { $0 > 0 ? id : nil } }
+        let toIndex = nextTo.flatMap { order.index(of: $0) } ?? (order.ids.count >= 2 ? order.ids.count - 1 : nil)
+        let nextFrom = from.flatMap { id -> UInt64? in
+            guard let fromIndex = order.index(of: id), let toIndex, fromIndex < toIndex else { return nil }
+            return id
+        }
+        return LiveDiffPick(from: nextFrom, to: nextTo)
     }
 }

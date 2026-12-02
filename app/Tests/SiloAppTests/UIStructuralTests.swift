@@ -161,6 +161,24 @@ struct LiveDiffPairTests {
         let pick = LiveDiffPick().picking(to: 8, in: Self.order)
         let grown = LiveDiffPair.Order(base: nil, checkpoints: [3, 5, 8, 13, 21])
         #expect(pick.resolved(in: grown) == LiveDiffPair(from: 5, to: 8, in: grown))
+        // Picking the newest checkpoint returns To to following the newest again.
+        let unpinned = pick.picking(to: 13, in: Self.order)
+        #expect(unpinned == LiveDiffPick(from: nil, to: nil))
+        #expect(unpinned.resolved(in: grown) == LiveDiffPair(from: 13, to: 21, in: grown))
+    }
+
+    /// A picked From that stops coming before To is dropped on reconcile, so it cannot reappear
+    /// when a later checkpoint arrives.
+    @Test func reconcilingDropsAFromNoLongerBeforeTo() {
+        let picked = LiveDiffPick().picking(from: 8, in: Self.order)
+        let shrunk = LiveDiffPair.Order(base: nil, checkpoints: [3, 5, 8])
+        let reconciled = picked.reconciled(with: shrunk)
+        #expect(reconciled == LiveDiffPick(from: nil, to: nil))
+        let grown = LiveDiffPair.Order(base: nil, checkpoints: [3, 5, 8, 21])
+        #expect(reconciled.resolved(in: grown) == LiveDiffPair(from: 8, to: 21, in: grown))
+        // And after reconciling, explicitly keeping From #5 is honored instead of resurrecting #8.
+        let rePicked = reconciled.picking(from: 3, in: shrunk)
+        #expect(rePicked.resolved(in: grown) == LiveDiffPair(from: 3, to: 21, in: grown))
     }
 
     /// Picking the value already shown pins nothing.

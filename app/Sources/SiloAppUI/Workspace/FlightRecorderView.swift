@@ -581,7 +581,7 @@ private struct RecordStaleBand: View {
                 Text(error.userMessage)
                     .font(.silo(.small))
                     .foregroundStyle(palette.ink2)
-                    .lineLimit(2...3)
+                    .lineLimit(3)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 8)
                 if canRetry {
