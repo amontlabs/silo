@@ -88,9 +88,13 @@ pub fn writeRows(w: *Writer, first: []const u8, next: []const u8, content: []con
     try w.writeAll("\n");
 }
 
-/// Whether a field of nanoseconds is a time of the wall clock, printed as RFC 3339; the awake
-/// clock's are printed as they are.
-fn isWallClock(comptime name: []const u8) bool {
+/// Whether a field `name` of type `F` holds a time of the wall clock in nanoseconds since 1970:
+/// an `i64`, or an optional one, named `X_ns`. Such a time is printed as RFC 3339 in a table,
+/// and with `--json` has its RFC 3339 text beside it (`jsonl.timeTextField`): both ask here. A
+/// time on the clock that counts only while the Mac is awake names no instant and is printed as
+/// it is.
+pub fn isWallClock(comptime name: []const u8, comptime F: type) bool {
+    if (F != i64 and F != ?i64) return false;
     return std.mem.endsWith(u8, name, "_ns") and std.mem.indexOf(u8, name, "awake") == null;
 }
 
@@ -119,7 +123,7 @@ pub fn writeValue(w: *Writer, comptime T: type, v: *const T, comptime name: []co
     switch (@typeInfo(T)) {
         .void => try w.writeAll("-"),
         .bool => try w.writeAll(if (v.*) "yes" else "no"),
-        .int => if (comptime isWallClock(name)) try writeTime(w, @intCast(v.*)) else try w.print("{d}", .{v.*}),
+        .int => if (comptime isWallClock(name, T)) try writeTime(w, v.*) else try w.print("{d}", .{v.*}),
         .@"enum" => |e| switch (e.mode) {
             .nonexhaustive => try w.print("{d}", .{@backingInt(v.*)}),
             .exhaustive => try w.writeAll(@tagName(v.*)),

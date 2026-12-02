@@ -57,8 +57,10 @@ import Testing
         }
         #expect(order == ["1", "?2", "?", "3", "?", "4", "?", "5"])
         // Its bytes show as escapes, never as what they would do on screen.
-        #expect(log.unreadable[2].escapedText == #"\u{1b}[2Jnot json"#)
+        #expect(log.unreadable[2].escapedPrefix(maxCharacters: 100).text == #"\u{1b}[2Jnot json"#)
         #expect(log.unreadable[3].raw == "\u{FFFD}\u{FFFD}")
+        // Two bytes that are not UTF-8 are held as two U+FFFD, six bytes: counted as six.
+        #expect(log.unreadable[3].byteCount == 6)
         // It is shown as its own kind: never a fact, a report or a gap.
         for u in log.unreadable {
             let shown = PresentedUnreadableLine(u, scope: .computer(1))
@@ -67,6 +69,46 @@ import Testing
             #expect(shown.visual.badgeText == "UNREADABLE LINE")
         }
         #expect(log.byteCount == entries.reduce(0) { $0 + $1.byteCount })
+    }
+
+    /// Bytes that are not UTF-8 grow to the three bytes of U+FFFD each when held: the bound
+    /// counts what is held, so a megabyte of them cannot hold three.
+    @Test func bytesThatAreNotUTF8CountAsTheyAreHeld() {
+        let bad = Data(repeating: 0xFF, count: 1_000)
+        let entries = RecordLine.decodeEntries(bad)
+        guard case .unreadable(let u)? = entries.first, entries.count == 1 else {
+            Issue.record("not one unreadable line")
+            return
+        }
+        #expect(u.raw.utf8.count == 3_000)
+        #expect(u.byteCount == 3_000)
+        #expect(RecordLog(entries: entries).byteCount == 3_000)
+    }
+
+    /// Every character `engine/src/io/printable.zig` does not show as itself is escaped.
+    @Test func invisibleAndTurningCharactersAreEscaped() {
+        let cases: [(String, String)] = [
+            ("a\u{2028}b", #"a\u{2028}b"#), ("a\u{2029}b", #"a\u{2029}b"#), ("a\u{61C}b", #"a\u{61c}b"#),
+            ("a\u{AD}b", #"a\u{ad}b"#), ("a\u{2060}b", #"a\u{2060}b"#), ("a\u{E0041}b", #"a\u{e0041}b"#),
+            ("a\u{FE0F}b", #"a\u{fe0f}b"#), ("a\u{202E}b", #"a\u{202e}b"#), ("a\u{7F}\u{85}b", #"a\u{7f}\u{85}b"#),
+            ("tab\there\\", #"tab\there\\"#), ("café ✓", "café ✓"),
+        ]
+        for (raw, shown) in cases {
+            let u = Self.unreadable(1, text: raw)
+            #expect(u.escapedPrefix(maxCharacters: 100).text == shown, "\(shown)")
+        }
+    }
+
+    /// A large line shows only its start, worked out once, and says how much is left out.
+    @Test func aLargeUnreadableLineShowsItsStart() {
+        let u = Self.unreadable(1, text: String(repeating: "x", count: 1_048_576))
+        let shown = PresentedUnreadableLine(u, scope: .computer(1))
+        #expect(shown.text.count < PresentedUnreadableLine.shownCharacters + 40)
+        #expect(shown.text.hasSuffix("… (\((1_048_576 - PresentedUnreadableLine.shownCharacters).formatted()) more bytes)"))
+        #expect(shown.spokenText.count < PresentedUnreadableLine.spokenCharacters + 40)
+        // An escape is never cut in half.
+        let escapes = Self.unreadable(1, text: String(repeating: "\u{1}", count: 100))
+        #expect(escapes.escapedPrefix(maxCharacters: 13).text == #"\u{1}\u{1}"#)
     }
 
     @Test func anUnreadableLineReadAgainReplacesItself() {

@@ -62,6 +62,10 @@ public protocol SiloClientProtocol: Sendable {
     // A nil computer reads the engine's own record, which holds every event.
     /// Every line the query answers, a line this build cannot read kept in its place.
     func recordEntries(_ query: RecordQuery) throws(SiloError) -> [RecordEntry]
+    /// The same lines, handed to `onPage` page by page as the engine answers them, so a caller
+    /// that keeps only what it needs never holds the whole record. A failure after some pages
+    /// is thrown: the pages handed out before it belong to no whole answer.
+    func recordEntries(_ query: RecordQuery, onPage: ([RecordEntry]) -> Void) throws(SiloError)
     func recordHead(computer: UInt64?) throws(SiloError) -> RecordHead
     func recordVerify(computer: UInt64?) throws(SiloError) -> RecordVerify
 
@@ -101,6 +105,11 @@ public enum SiloPaths {
 }
 
 extension SiloClientProtocol {
+    /// One page holding every line, for a client that does not read in pages.
+    public func recordEntries(_ query: RecordQuery, onPage: ([RecordEntry]) -> Void) throws(SiloError) {
+        onPage(try recordEntries(query))
+    }
+
     /// The lines the query answers; fails at the first line this build cannot read.
     public func recordQuery(_ query: RecordQuery) throws(SiloError) -> [RecordLine] {
         var lines: [RecordLine] = []

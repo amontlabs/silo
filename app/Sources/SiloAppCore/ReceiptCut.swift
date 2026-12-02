@@ -79,13 +79,16 @@ public struct ReceiptCut: Hashable, Sendable {
         guard let toIndex = marks.firstIndex(where: { $0.checkpoint == span.to }) else { return .unknown }
         let toMark = marks[toIndex]
         guard let from = span.from else {
-            // With older lines cut, a first mark held may not be the record's first; a line the
-            // app cannot read before the last mark may be a mark itself.
+            // With older lines cut, a first mark held may not be the record's first. A line the
+            // app cannot read between the mark before and this one may be a mark itself, which
+            // the receipt would start at; one before the mark before cannot change where it starts.
             if toIndex == 0 && target.isTruncated { return .unknown }
-            if target.unreadable.contains(where: { $0.position < RecordPosition(seq: toMark.seq, sub: 0) }) {
+            let after = toIndex > 0 ? marks[toIndex - 1].seq : nil
+            let start = after.map { RecordPosition(seq: $0, sub: 0) }
+            let end = RecordPosition(seq: toMark.seq, sub: 0)
+            if target.unreadable.contains(where: { u in (start.map { u.position > $0 } ?? true) && u.position < end }) {
                 return .unknown
             }
-            let after = toIndex > 0 ? marks[toIndex - 1].seq : nil
             return .cut(ReceiptCut(segments: [Segment(computer: computer, afterSeq: after, throughSeq: toMark.seq)]))
         }
         if let f = marks.first(where: { $0.checkpoint == from }) {

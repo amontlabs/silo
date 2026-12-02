@@ -137,6 +137,13 @@ extension FFI {
                 #expect(try line.engineEvent() != nil)
             }
             #expect(try client.recordQuery(RecordQuery(computer: computer, limit: 1)).count == 1)
+            // Page by page, the same lines, from the line after the one the read goes on after.
+            var paged: [RecordEntry] = []
+            try client.recordEntries(RecordQuery(computer: computer)) { paged += $0 }
+            #expect(paged == lines.map(RecordEntry.line))
+            var pagedAfter: [RecordEntry] = []
+            try client.recordEntries(RecordQuery(computer: computer, afterSeq: lines.first?.seq)) { pagedAfter += $0 }
+            #expect(pagedAfter == lines.dropFirst().map(RecordEntry.line))
             // After a line, the lines past it by seq; after 0, every line; after the last, none.
             let firstSeq = try #require(lines.first?.seq)
             let lastSeq = try #require(lines.last?.seq)

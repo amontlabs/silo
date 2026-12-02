@@ -140,6 +140,16 @@ final class FakeEngine: @unchecked Sendable {
     /// The record line of the event of this number does not decode: a read of a computer's
     /// record hands it out as text the client cannot read, between the lines around it.
     var unreadableRecordLineAt: UInt64?
+    /// The same, in the engine's own record.
+    var unreadableEngineRecordLineAt: UInt64?
+    /// Reads of every computer's own record fail.
+    var failComputerRecords = false
+    /// A record read page by page hands out this many lines a page; nil is one page.
+    var recordPageLines: Int?
+    /// A record read page by page fails after handing out this many pages.
+    var failRecordAfterPages: Int?
+    /// How many pages each record read page by page handed out, in order.
+    var recordPagesServed: [Int] = []
     /// Operations end as soon as they start.
     var autoFinish = false
     /// A planted fault: the library before pinning, which registered a client again in a
@@ -1191,16 +1201,33 @@ final class FakeClient: SiloClientProtocol, @unchecked Sendable {
             heldBy: query.computer == nil ? nil : \.holdRecordReads
         ) { e throws(SiloError) in
             if query.computer == nil, e.failEngineRecord { throw .failed(.logDamaged, message: "log_damaged") }
+            if query.computer != nil, e.failComputerRecords { throw .failed(.logDamaged, message: "log_damaged") }
             let lines = e.recordLines(query.computer).filter { line in
                 (query.afterSeq.map { line.seq > $0 } ?? true) && (query.sinceNs.map { line.timeNs >= $0 } ?? true)
             }
             e.recordAnswers[key, default: []].append(lines.map(\.seq))
             // The answer goes through the client's own reading of the text the engine hands out.
-            let bad = query.computer == nil ? nil : e.unreadableRecordLineAt
+            let bad = query.computer == nil ? e.unreadableEngineRecordLineAt : e.unreadableRecordLineAt
             let text = lines.map { line in
                 line.seq == bad ? #"{"v":1,"seq":\#(line.seq),"time":"not a time"}"# : line.raw
             }.joined(separator: "\n")
             return RecordLine.decodeEntries(Data(text.utf8), after: query.afterSeq)
+        }
+    }
+    func recordEntries(_ query: RecordQuery, onPage: ([RecordEntry]) -> Void) throws(SiloError) {
+        let entries = try recordEntries(query)
+        let (size, failAfter) = engine.locked { (engine.recordPageLines, engine.failRecordAfterPages) }
+        guard let size, size > 0 else {
+            onPage(entries)
+            engine.locked { engine.recordPagesServed.append(1) }
+            return
+        }
+        var served = 0
+        defer { engine.locked { engine.recordPagesServed.append(served) } }
+        for start in stride(from: 0, to: entries.count, by: size) {
+            if let failAfter, served == failAfter { throw .failed(.logDamaged, message: "log_damaged") }
+            onPage(Array(entries[start..<min(start + size, entries.count)]))
+            served += 1
         }
     }
     func recordHead(computer: UInt64?) throws(SiloError) -> RecordHead {

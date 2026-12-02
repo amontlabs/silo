@@ -82,6 +82,39 @@ import Testing
         #expect(Self.cut(ReceiptSpan(endingAt: 10), of: 2, logs: logs, origins: origins) == .needsRecord(2))
     }
 
+    /// A line the app cannot read may be a checkpoint it took: only one between the mark before
+    /// and the receipt's last can move where the receipt starts.
+    @Test func anUnreadableLineMattersOnlyBetweenTheMarksAroundTheStart() {
+        var a = Builder(1)
+        a.added()
+        while a.lastSeq < 99 { a.work() }
+        a.taken(10)
+        while a.lastSeq < 199 { a.work() }
+        a.taken(11)
+        #expect(a.lines[99].seq == 100 && a.lines[199].seq == 200)
+        func log(unreadableAt bad: UInt64) -> RecordLog {
+            RecordLog(entries: a.lines.map { line in
+                line.seq == bad
+                    ? .unreadable(UnreadableRecordLine(seq: bad, after: nil, raw: "{}", reason: "RecordLine: no prev"))
+                    : .line(line)
+            })
+        }
+        let origins: [UInt64: ReceiptCut.Origin] = [1: .setUp]
+        let early = [UInt64(1): log(unreadableAt: 3)]
+        // Before #10's line: the receipt that ends at #11 still starts at #10.
+        #expect(Self.cut(ReceiptSpan(endingAt: 11), of: 1, logs: early, origins: origins)
+            == .cut(ReceiptCut(segments: [.init(computer: 1, afterSeq: 100, throughSeq: 200)])))
+        // It may be a checkpoint before #10, where the receipt that ends at #10 would start.
+        #expect(Self.cut(ReceiptSpan(endingAt: 10), of: 1, logs: early, origins: origins) == .unknown)
+        // Between #10 and #11: the receipt that ends at #11 may start at it.
+        #expect(Self.cut(ReceiptSpan(endingAt: 11), of: 1, logs: [1: log(unreadableAt: 150)], origins: origins) == .unknown)
+        // After #11: it changes neither.
+        a.work()
+        let late = [UInt64(1): log(unreadableAt: 201)]
+        #expect(Self.cut(ReceiptSpan(endingAt: 11), of: 1, logs: late, origins: origins)
+            == .cut(ReceiptCut(segments: [.init(computer: 1, afterSeq: 100, throughSeq: 200)])))
+    }
+
     /// Base takes #10 and #11, then #12 after the fork; the fork, made at #11, takes #20. A
     /// grandchild made at the fork's #20 takes #30.
     static func lineage() -> (logs: [UInt64: RecordLog], origins: [UInt64: ReceiptCut.Origin], seqs: [String: UInt64]) {

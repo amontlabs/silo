@@ -1069,15 +1069,7 @@ pub export fn silo_record_query(h: SiloClient, computer: u64, since_ns: SiloOptI
     defer e.call_mutex.unlock();
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(g.gpa);
-    const query: api.RecordQuery = .{
-        .computer = recordOf(computer),
-        .since_ns = optI64(since_ns),
-        .until_ns = optI64(until_ns),
-        .kinds = if (kinds.present) kinds.value else null,
-        .is = which,
-        .limit = if (limit.present) limit.value else null,
-        .after_seq = if (after_seq.present) after_seq.value else null,
-    };
+    const query = recordQueryOf(computer, since_ns, until_ns, kinds, which, limit, after_seq);
     var pages = client_mod.RecordPages.init(&e.client.reads, query);
     defer pages.deinit();
     while (pages.next() catch |err| return fromError(err)) |got| switch (got) {
@@ -1087,6 +1079,45 @@ pub export fn silo_record_query(h: SiloClient, computer: u64, since_ns: SiloOptI
         .refused => |code| return refused(code),
     };
     return handOutText(o, text.items);
+}
+
+fn recordQueryOf(computer: u64, since_ns: SiloOptI64, until_ns: SiloOptI64, kinds: SiloOptU64, which: api.RecordIs, limit: SiloOptU32, after_seq: SiloOptU64) api.RecordQuery {
+    return .{
+        .computer = recordOf(computer),
+        .since_ns = optI64(since_ns),
+        .until_ns = optI64(until_ns),
+        .kinds = if (kinds.present) kinds.value else null,
+        .is = which,
+        .limit = if (limit.present) limit.value else null,
+        .after_seq = if (after_seq.present) after_seq.value else null,
+    };
+}
+
+/// What `silo_record_query_pages` hands each page to: the page's lines, borrowed for the call
+/// only, and the caller's `ctx`.
+pub const SiloRecordPageFn = *const fn (lines: [*c]const u8, len: usize, ctx: ?*anyopaque) callconv(.c) void;
+
+/// `silo_record_query`, page by page: each page of lines the engine answers is handed to
+/// `on_page` as it comes, and dropped before the next is read, so a caller that keeps only what
+/// it needs holds one page at a time, never the whole record. A page that holds no line is not
+/// handed out. A failure after some pages ends the read with its status: the pages handed out
+/// before it are part of no whole answer. `on_page` runs while the call holds the handle: it
+/// must not call the library with the same handle.
+pub export fn silo_record_query_pages(h: SiloClient, computer: u64, since_ns: SiloOptI64, until_ns: SiloOptI64, kinds: SiloOptU64, is: i32, limit: SiloOptU32, after_seq: SiloOptU64, on_page: ?SiloRecordPageFn, ctx: ?*anyopaque) SiloStatus {
+    const call_page = on_page orelse return invalidArg("on_page is NULL");
+    var st: SiloStatus = undefined;
+    const e = acquire(h, &st) orelse return st;
+    defer release(e);
+    const which = std.enums.fromInt(api.RecordIs, is) orelse return refused(.invalid_input);
+    lockCall(e) catch |err| return fromError(err);
+    defer e.call_mutex.unlock();
+    var pages = client_mod.RecordPages.init(&e.client.reads, recordQueryOf(computer, since_ns, until_ns, kinds, which, limit, after_seq));
+    defer pages.deinit();
+    while (pages.next() catch |err| return fromError(err)) |got| switch (got) {
+        .ok => |lines| if (lines.len > 0) call_page(lines.ptr, lines.len, ctx),
+        .refused => |code| return refused(code),
+    };
+    return ok();
 }
 
 pub export fn silo_record_head(h: SiloClient, computer: u64, out: ?*SiloBuf) SiloStatus {

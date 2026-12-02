@@ -1471,16 +1471,9 @@ enum WorkspaceScoping {
             gaps = max(gaps, facts.gapCount)
             leftOut = facts.leftOut
         }
-        var cut = false
-        if let log = state?.value, log.isTruncated, let first = log.lines.first {
-            cut = window.isResolved && window.startsBefore(first)
-        }
-        for segment in window.ancestors {
-            if let log = store.recordsByComputer[segment.computer]?.value, log.isTruncated, let first = log.lines.first,
-               (segment.afterSeq ?? 0) + 1 < first.seq {
-                cut = true
-            }
-        }
+        let cut = isCut(
+            own: state?.value, window: window,
+            ancestors: window.ancestors.map { ($0, store.recordsByComputer[$0.computer]?.value) })
         var key: ReceiptKey?
         var boundsComputers = [computer]
         var problem: String?
@@ -1518,6 +1511,24 @@ enum WorkspaceScoping {
             ? own.unreadable(after: window.afterSeq, through: window.throughSeq)
             : own.unreadable(fromNs: window.fromNs, toNs: window.toNs)
         return above + shown(mine, computer)
+    }
+
+    /// Whether lines of the window may lie before the oldest line held, in this computer's
+    /// record or in that of a computer on the way. A record cut to its bounds that holds no line
+    /// the app can read, as when one line past 64 MiB took the place of all, may miss any line.
+    static func isCut(
+        own: RecordLog?, window: WorkspaceWindow, ancestors: [(segment: ReceiptCut.Segment, log: RecordLog?)]
+    ) -> Bool {
+        if let log = own, log.isTruncated, window.isResolved {
+            guard let first = log.lines.first else { return true }
+            if window.startsBefore(first) { return true }
+        }
+        for (segment, log) in ancestors {
+            guard let log, log.isTruncated else { continue }
+            guard let first = log.lines.first else { return true }
+            if (segment.afterSeq ?? 0) + 1 < first.seq { return true }
+        }
+        return false
     }
 
     /// Why a receipt's bounds are not known, or nil while something that could give them is
@@ -1674,15 +1685,11 @@ struct UnreadableLinesNotice: View {
                             .foregroundStyle(palette.ink)
                             .lineLimit(6)
                             .textSelection(.enabled)
-                        Text(line.line.reason)
-                            .font(.silo(.small))
-                            .foregroundStyle(palette.ink3)
-                            .lineLimit(2)
                     }
                     .padding(.leading, EpistemicRailGeometry.width + 8)
                     .padding(.vertical, 4)
                     .accessibilityElement(children: .combine)
-                    .accessibilityLabel(spec.accessibilityText("\(line.place), \(line.text)"))
+                    .accessibilityLabel(spec.accessibilityText("\(line.place), \(line.spokenText)"))
                 }
             }
         }

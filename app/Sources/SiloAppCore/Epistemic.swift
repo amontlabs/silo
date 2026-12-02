@@ -166,10 +166,25 @@ public struct RecordLineID: Hashable, Sendable {
 public struct PresentedUnreadableLine: Hashable, Sendable, Identifiable {
     public let scope: RecordScope
     public let line: UnreadableRecordLine
+    /// The start of the line, escaped, worked out once: what the notice shows of it.
+    public let text: String
+    /// The shorter start VoiceOver reads.
+    public let spokenText: String
+
+    /// How much of a line is shown, and read aloud.
+    public static let shownCharacters = 2_000
+    public static let spokenCharacters = 200
 
     public init(_ line: UnreadableRecordLine, scope: RecordScope) {
         self.scope = scope
         self.line = line
+        text = Self.preview(line, Self.shownCharacters)
+        spokenText = Self.preview(line, Self.spokenCharacters)
+    }
+
+    private static func preview(_ line: UnreadableRecordLine, _ max: Int) -> String {
+        let (start, more) = line.escapedPrefix(maxCharacters: max)
+        return more > 0 ? "\(start)… (\(more.formatted()) more bytes)" : start
     }
 
     /// Always `unreadable`: never a fact, a report, an opinion or a gap.
@@ -185,9 +200,6 @@ public struct PresentedUnreadableLine: Hashable, Sendable, Identifiable {
         if let after = line.after { return "After line \(after)" }
         return "At the start of the record"
     }
-
-    /// The line's bytes, escaped so that none can pass for something else.
-    public var text: String { line.escapedText }
 }
 
 /// A line of a record this app cannot read, named apart from those of other records.

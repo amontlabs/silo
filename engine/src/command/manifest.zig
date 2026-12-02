@@ -751,6 +751,8 @@ pub fn writeManifest(w: *Writer) Error!void {
         "A read opens no session of the engine's: any number of reads takes none from the app or another caller.",
         "A secret's value is never an argument: secrets add reads it at a prompt that does not show it, or from --value-stdin or --value-fd, and never prints it.",
         "A call returns once the engine has accepted it: an operation it starts ends later, and engine follow shows when.",
+        "With --json, a field X_ns that holds a time of the wall clock in nanoseconds since 1970 is followed by a field X, the same time as RFC 3339 text in UTC with nine digits of fraction, or null when X_ns is null. A reader that takes numbers as doubles, as jq and JavaScript do, loses the last digits of X_ns past 2^53: X keeps them. A time on the awake clock has no such field.",
+        "engine follow, stopped by a signal, exits 0 when every line it printed is whole, and 4 (cut_line) when a reader that did not read held it in a write: what it printed may then end inside a line, which a program that reads the lines drops.",
     }) |c| try jw.write(c);
     try jw.endArray();
     try jw.objectField("flags");
@@ -838,6 +840,14 @@ test "the manifest is one JSON object that names every action, flag, output and 
     try testing.expectEqual(std.enums.values(Action).len, actions);
     try testing.expectEqual(@as(usize, std.enums.values(table.Exit).len), root.get("exit_codes").?.array.items.len);
     try testing.expectEqual(@as(usize, 5), root.get("exit_codes").?.array.items.len);
+    // The conventions say how a time is printed with --json, and what exit 4 of follow means.
+    var says_time = false;
+    var says_cut = false;
+    for (root.get("conventions").?.array.items) |c| {
+        if (std.mem.indexOf(u8, c.string, "RFC 3339") != null and std.mem.indexOf(u8, c.string, "X_ns") != null) says_time = true;
+        if (std.mem.indexOf(u8, c.string, "4 (cut_line)") != null) says_cut = true;
+    }
+    try testing.expect(says_time and says_cut);
     // Each refusal of the engine is listed with the exit code it gives.
     for (std.enums.values(api.ErrorCode)) |code| {
         for (root.get("errors").?.array.items) |e| {

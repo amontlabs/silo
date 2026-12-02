@@ -266,9 +266,9 @@ public struct RecordLog: Equatable, Sendable {
     /// The bytes of lines held, as stored: a few lines of a megabyte each must not hold the app's
     /// memory where 10,000 short ones would not.
     public static let byteCapacity = 64 * 1024 * 1024
-    /// What the app holds of a record, said to the person: "the newest 10,000 lines, up to 64 MB".
+    /// What the app holds of a record, said to the person: "the newest 10,000 lines, up to 64 MiB".
     public static var limitText: String {
-        "the newest \(capacity.formatted()) lines, up to \(byteCapacity / (1024 * 1024)) MB"
+        "the newest \(capacity.formatted()) lines, up to \(byteCapacity / (1024 * 1024)) MiB"
     }
 
     /// The lines read, oldest first.

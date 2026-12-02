@@ -1632,6 +1632,21 @@ test "a record query after a line hands out the lines past it, whatever the wall
     const middle = long_lines[long_lines.len / 3].seq;
     const rest = try linesAfter(long, middle);
     try testing.expect(rest.len > api.RecordText.capacity);
+    // Page by page: the pages, put together, are the same lines, and there is more than one.
+    {
+        var pages: Pages = .{};
+        defer pages.deinit();
+        try expectOk(silo.silo_record_query_pages(a, 1, none, none, all_kinds, h.SILO_RECORD_ALL, no_limit, from_start, Pages.on, &pages));
+        try testing.expect(pages.count > 1);
+        try testing.expect(pages.each_ends_a_line);
+        try testing.expectEqualStrings(long, pages.text.items);
+    }
+    {
+        var pages: Pages = .{};
+        defer pages.deinit();
+        try expectOk(silo.silo_record_query_pages(a, 1, none, none, all_kinds, h.SILO_RECORD_ALL, no_limit, .{ .present = true, .value = middle }, Pages.on, &pages));
+        try testing.expectEqualStrings(rest, pages.text.items);
+    }
     {
         const after = try takeText(silo.silo_record_query(a, 1, none, none, all_kinds, h.SILO_RECORD_ALL, no_limit, .{ .present = true, .value = middle }, &out), &out);
         defer gpa.free(after);
@@ -2117,18 +2132,18 @@ test "W2B-5: a call woken by silo_client_deinit returns a status whose message i
 
 /// Every function the library exports, as the header declares them.
 const exported = [_][]const u8{
-    "silo_client_init",             "silo_client_deinit",    "silo_buf_free",             "silo_client_open",
-    "silo_client_close",            "silo_engine_status",    "silo_engine_snapshot",      "silo_engine_follow",
-    "silo_computers_setup",         "silo_computers_list",   "silo_computers_get",        "silo_computers_start",
-    "silo_computers_stop",          "silo_computers_pause",  "silo_computers_resume",     "silo_computers_drop",
-    "silo_computers_ssh_info",      "silo_network_set_mode", "silo_network_allow_host",   "silo_network_revoke_host",
-    "silo_network_list_hosts",      "silo_secrets_add",      "silo_secrets_list",         "silo_secrets_attach",
-    "silo_secrets_detach",          "silo_secrets_delete",   "silo_checkpoints_create",   "silo_checkpoints_list",
-    "silo_checkpoints_restore",     "silo_checkpoints_fork", "silo_checkpoints_diff",     "silo_links_list_pending",
-    "silo_links_approve",           "silo_links_deny",       "silo_ports_list",           "silo_ports_open",
-    "silo_ports_close",             "silo_record_query",     "silo_record_head",          "silo_record_verify",
-    "silo_receipts_list",           "silo_receipts_get",     "silo_receipts_get_between", "silo_receipts_export",
-    "silo_receipts_export_between",
+    "silo_client_init",         "silo_client_deinit",           "silo_buf_free",           "silo_client_open",
+    "silo_client_close",        "silo_engine_status",           "silo_engine_snapshot",    "silo_engine_follow",
+    "silo_computers_setup",     "silo_computers_list",          "silo_computers_get",      "silo_computers_start",
+    "silo_computers_stop",      "silo_computers_pause",         "silo_computers_resume",   "silo_computers_drop",
+    "silo_computers_ssh_info",  "silo_network_set_mode",        "silo_network_allow_host", "silo_network_revoke_host",
+    "silo_network_list_hosts",  "silo_secrets_add",             "silo_secrets_list",       "silo_secrets_attach",
+    "silo_secrets_detach",      "silo_secrets_delete",          "silo_checkpoints_create", "silo_checkpoints_list",
+    "silo_checkpoints_restore", "silo_checkpoints_fork",        "silo_checkpoints_diff",   "silo_links_list_pending",
+    "silo_links_approve",       "silo_links_deny",              "silo_ports_list",         "silo_ports_open",
+    "silo_ports_close",         "silo_record_query",            "silo_record_query_pages", "silo_record_head",
+    "silo_record_verify",       "silo_receipts_list",           "silo_receipts_get",       "silo_receipts_get_between",
+    "silo_receipts_export",     "silo_receipts_export_between",
 };
 
 fn isExported(comptime name: []const u8) bool {
@@ -2153,7 +2168,7 @@ test "the library exports the functions the header declares, and no other" {
             if (std.mem.startsWith(u8, name, "silo_") and !isExported(name)) @compileError("the header declares a function the library does not export: " ++ name);
         }
     }
-    try testing.expectEqual(@as(usize, 45), exported.len);
+    try testing.expectEqual(@as(usize, 46), exported.len);
 }
 
 /// Whether the library's type `Z` and the header's type `C` are the same to C: integers of one
@@ -2188,6 +2203,18 @@ fn sameToC(comptime Z: type, comptime C: type) bool {
             },
             else => false,
         },
+        // A callback the caller passes, such as `SiloRecordPageFn`.
+        .@"fn" => |zf| switch (@typeInfo(C)) {
+            .@"fn" => |cf| blk: {
+                if (zf.param_types.len != cf.param_types.len or zf.attrs.varargs or cf.attrs.varargs) break :blk false;
+                if (!std.meta.eql(zf.attrs.@"callconv", cf.attrs.@"callconv")) break :blk false;
+                for (zf.param_types, cf.param_types) |zt, ct| {
+                    if (!sameToC(zt.?, ct.?)) break :blk false;
+                }
+                break :blk sameToC(zf.return_type.?, cf.return_type.?);
+            },
+            else => false,
+        },
         else => false,
     };
 }
@@ -2213,6 +2240,8 @@ test "every function the library exports has the type the header declares" {
     try testing.expect(comptime !sameToC(i32, u32));
     try testing.expect(comptime !sameToC(*silo.SiloBuf, [*c]const h.SiloBuf));
     try testing.expect(comptime !sameToC(silo.SiloOptI64, h.SiloOptU64));
+    try testing.expect(comptime sameToC(silo.SiloRecordPageFn, h.SiloRecordPageFn));
+    try testing.expect(comptime !sameToC(*const fn ([*c]const u8, u32, ?*anyopaque) callconv(.c) void, h.SiloRecordPageFn));
 }
 
 /// Which exported functions the test below called.
@@ -2232,6 +2261,58 @@ fn lib(comptime name: []const u8) *const @TypeOf(@field(silo, name)) {
 }
 
 /// Frees `out` through the library and fails unless the call that filled it was SILO_OK.
+/// What `silo_record_query_pages` handed out: every page's lines, put together.
+const Pages = struct {
+    text: std.ArrayList(u8) = .empty,
+    count: usize = 0,
+    each_ends_a_line: bool = true,
+
+    fn on(lines: [*c]const u8, len: usize, ctx: ?*anyopaque) callconv(.c) void {
+        const self: *Pages = @ptrCast(@alignCast(ctx.?));
+        self.count += 1;
+        if (len == 0 or lines[len - 1] != '\n') self.each_ends_a_line = false;
+        self.text.appendSlice(gpa, lines[0..len]) catch @panic("out of memory in a test");
+    }
+
+    fn deinit(self: *Pages) void {
+        self.text.deinit(gpa);
+    }
+};
+
+test "silo_record_query_pages refuses no callback, and a refused query hands out no page" {
+    try begin();
+    defer endChecked();
+    var tmp = try support.TmpDir.make("c-pages");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
+    var a: silo.SiloClient = 0;
+    try expectOk(silo.silo_client_open(str(tmp.path()), &a));
+    defer _ = silo.silo_client_close(a);
+    const none: silo.SiloOptI64 = .{ .present = false, .value = 0 };
+    const all_kinds: silo.SiloOptU64 = .{ .present = false, .value = 0 };
+    const no_limit: silo.SiloOptU32 = .{ .present = false, .value = 0 };
+    const from_start: silo.SiloOptU64 = .{ .present = false, .value = 0 };
+    var pages: Pages = .{};
+    defer pages.deinit();
+    try expectCode(@backingInt(silo.Code.invalid_argument), silo.silo_record_query_pages(a, 0, none, none, all_kinds, h.SILO_RECORD_ALL, no_limit, from_start, null, &pages));
+    try expectCode(@backingInt(api.ErrorCode.unknown_computer), silo.silo_record_query_pages(a, 99, none, none, all_kinds, h.SILO_RECORD_ALL, no_limit, from_start, Pages.on, &pages));
+    try expectCode(@backingInt(silo.Code.invalid_handle), silo.silo_record_query_pages(a + 100, 0, none, none, all_kinds, h.SILO_RECORD_ALL, no_limit, from_start, Pages.on, &pages));
+    try expectCode(@backingInt(api.ErrorCode.invalid_input), silo.silo_record_query_pages(a, 0, none, none, all_kinds, 99, no_limit, from_start, Pages.on, &pages));
+    try testing.expectEqual(@as(usize, 0), pages.count);
+    // The engine's own record, read whole: one page, a line per event.
+    try expectOk(silo.silo_record_query_pages(a, 0, none, none, all_kinds, h.SILO_RECORD_ALL, no_limit, from_start, Pages.on, &pages));
+    try testing.expect(pages.count >= 1 and pages.each_ends_a_line);
+    // A limit of 0 is no line, and no page is handed out.
+    const before = pages.count;
+    try expectOk(silo.silo_record_query_pages(a, 0, none, none, all_kinds, h.SILO_RECORD_ALL, .{ .present = true, .value = 0 }, from_start, Pages.on, &pages));
+    try testing.expectEqual(before, pages.count);
+    stopped = true;
+    try r.stop(gpa);
+}
+
 fn takeText(st: silo.SiloStatus, out: *silo.SiloBuf) ![]u8 {
     try expectOk(st);
     defer _ = lib("silo_buf_free")(out);
@@ -2581,6 +2662,11 @@ fn everyFunction() !void {
         try testing.expectEqualStrings("", no_line);
         try expectCode(unknown_computer, lib("silo_record_query")(a, 99, none, none, .{ .present = false, .value = 0 }, h.SILO_RECORD_ALL, .{ .present = true, .value = 0 }, .{ .present = false, .value = 0 }, &out));
         try expectCode(@backingInt(api.ErrorCode.invalid_input), lib("silo_record_query")(a, main, none, none, .{ .present = false, .value = 0 }, 99, .{ .present = false, .value = 0 }, .{ .present = false, .value = 0 }, &out));
+        // Page by page, the same lines.
+        var pages: Pages = .{};
+        defer pages.deinit();
+        try expectOk(lib("silo_record_query_pages")(a, main, none, none, .{ .present = false, .value = 0 }, h.SILO_RECORD_ALL, .{ .present = true, .value = 5 }, .{ .present = false, .value = 0 }, Pages.on, &pages));
+        try testing.expectEqualStrings(lines, pages.text.items);
     }
     {
         const head = try takeText(lib("silo_record_head")(a, main, &out), &out);

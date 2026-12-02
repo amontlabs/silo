@@ -46,8 +46,7 @@ pub fn line(w: *Writer, comptime T: type, v: *const T) Error!void {
 /// 1970: `created_at` beside `created_at_ns`. null for any other field, and for a time on the
 /// clock that counts only while the Mac is awake, which names no instant.
 pub fn timeTextField(comptime name: []const u8, comptime F: type) ?[]const u8 {
-    if (F != i64 and F != ?i64) return null;
-    if (!std.mem.endsWith(u8, name, "_ns") or std.mem.indexOf(u8, name, "awake") != null) return null;
+    if (!text_mod.isWallClock(name, F)) return null;
     return name[0 .. name.len - "_ns".len];
 }
 
