@@ -9,13 +9,16 @@ whatever it drained. Each ring now takes at most silo_rate records (100,000
 by default, 0 for no bound) in each window of 2^30 ns. Past it, records are
 dropped as when the ring is full, so the gap's place and count are exact;
 drops_rate and the per-CPU over_rate counters say how many were dropped
-for the rate.
+for the rate. The shared window only moves forward: a producer that read
+the clock and was held up while another CPU moved to the next window is
+charged to that later window, so it cannot set the window back and hand it
+a fresh budget.
 ---
- security/silo/silo.c | 67 ++++++++++++++++++++++++++++++++++++--------
- 1 file changed, 56 insertions(+), 11 deletions(-)
+ security/silo/silo.c | 78 +++++++++++++++++++++++++++++++++++++-------
+ 1 file changed, 67 insertions(+), 11 deletions(-)
 
 diff --git a/security/silo/silo.c b/security/silo/silo.c
-index 2d34c71..367fd19 100644
+index 2d34c71..924e6e3 100644
 --- a/security/silo/silo.c
 +++ b/security/silo/silo.c
 @@ -9,8 +9,8 @@
@@ -89,32 +92,43 @@ index 2d34c71..367fd19 100644
  static __always_inline struct silo_task *silo_task(const struct task_struct *t)
  {
  	return t->security ? t->security + silo_blob_sizes.lbs_task : NULL;
-@@ -362,6 +379,24 @@ static bool silo_reserve(atomic64_t *head, u64 tail, u64 size, u32 n, bool refus
+@@ -362,6 +379,35 @@ static bool silo_reserve(atomic64_t *head, u64 tail, u64 size, u32 n, bool refus
  	}
  }
  
 +/*
 + * Takes @n records from a budget of @limit a window, whose state is @state, in window @window.
-+ * False when they do not fit: nothing is taken.
++ * False when they do not fit: nothing is taken. The state's window only moves forward: a
++ * producer whose @window is behind it (it read the clock, then was held up while another CPU
++ * moved to a later window) is charged to the state's window, so it can never set the state back
++ * and hand a window whose budget is spent a fresh one.
 + */
 +static bool silo_rate_take(atomic64_t *state, u32 window, u32 n, u32 limit)
 +{
 +	s64 old = atomic64_read(state), new;
-+	u32 used;
++	u32 cur, used;
++	bool fits;
 +
 +	do {
-+		used = (u32)((u64)old >> 32) == window ? (u32)old : 0;
-+		if (n > limit - min(used, limit))
++		cur = (u32)((u64)old >> 32);
++		used = (u32)old;
++		if ((s32)(window - cur) > 0) {
++			cur = window;
++			used = 0;
++		}
++		fits = n <= limit - min(used, limit);
++		/* A refused take still moves the state to a later window, with nothing taken. */
++		new = (s64)((u64)cur << 32 | (fits ? used + n : used));
++		if (new == old)
 +			return false;
-+		new = (s64)((u64)window << 32 | (used + n));
 +	} while (!atomic64_try_cmpxchg(state, &old, new));
-+	return true;
++	return fits;
 +}
 +
  /* The sequence number a ring's next record will have. */
  static __always_inline u32 silo_head_seq(unsigned int ring)
  {
-@@ -379,12 +414,21 @@ static void silo_emit_text(unsigned int ring, struct silo_rec *r, const u8 *text
+@@ -379,12 +425,21 @@ static void silo_emit_text(unsigned int ring, struct silo_rec *r, const u8 *text
  	struct silo_stat *st;
  	struct silo_res res;
  
@@ -138,7 +152,7 @@ index 2d34c71..367fd19 100644
  		atomic64_add(1 + n, &rc->drops_total);
  		goto out;
  	}
-@@ -961,6 +1005,7 @@ static int __init silo_ring_init(void)
+@@ -961,6 +1016,7 @@ static int __init silo_ring_init(void)
  	ctl->argv_max = silo_argv_max;
  	ctl->names = silo_names;
  	ctl->rawblk = silo_rawblk;
@@ -146,7 +160,7 @@ index 2d34c71..367fd19 100644
  	ctl->data_off[SILO_RING_PROC] = SILO_DATA_OFF;
  	ctl->nslots[SILO_RING_PROC] = n0;
  	ctl->data_off[SILO_RING_FILE] = SILO_DATA_OFF + n0 * rec;
-@@ -977,9 +1022,9 @@ static int __init silo_ring_init(void)
+@@ -977,9 +1033,9 @@ static int __init silo_ring_init(void)
  
  	smp_store_release(&ctl->magic, SILO_MAGIC);
  	static_branch_enable(&silo_ring_on);

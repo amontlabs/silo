@@ -9,6 +9,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -224,6 +225,65 @@ func TestTunnelDefaultRouteRefuses(t *testing.T) {
 	t.Logf("egress: default route by utun9 -> dial: %v; CheckRoute: %v", err, CheckRoute(netip.MustParseAddr("192.0.2.1")))
 	if !errors.Is(err, ErrTunnelDefault) {
 		t.Fatalf("dial through a tunnel default was not refused: %v", err)
+	}
+}
+
+// pingSocket opens an unprivileged ICMP socket as gvproxy's ping forwarder does (x/net/icmp's
+// ListenPacket("udp4")) and gives it to control, as the forwarder gives it EgressControl.
+func pingSocket(t *testing.T, control func(string, string, syscall.RawConn) error) (int, error) {
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_DGRAM, syscall.IPPROTO_ICMP)
+	if err != nil {
+		t.Skipf("no unprivileged ICMP socket: %v", err)
+	}
+	f := os.NewFile(uintptr(fd), "ping")
+	c, err := net.FilePacketConn(f)
+	f.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	raw, err := c.(syscall.Conn).SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var bound int
+	cerr := raw.Control(func(s uintptr) { bound = int(s) })
+	if cerr != nil {
+		t.Fatal(cerr)
+	}
+	return bound, control("udp4", "", raw)
+}
+
+// A ping's socket is bound to the default route's interface as a dial's is, so the kernel sends
+// the ping by it whatever route a VPN adds after any check of the routing table; and it is refused
+// when that interface is a tunnel. The default route is stood in by lo0, then by a tunnel, so the
+// test does not depend on this Mac's routes; binding sends nothing.
+func TestPingSocketBindsToTheDefaultRoute(t *testing.T) {
+	lo, err := net.InterfaceByName("lo0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	real := DefaultInterface
+	t.Cleanup(func() { DefaultInterface = real })
+	DefaultInterface = func(bool) (*net.Interface, error) { return lo, nil }
+	fd, err := pingSocket(t, BindToDefault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := syscall.GetsockoptInt(fd, syscall.IPPROTO_IP, syscall.IP_BOUND_IF)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("egress: ping socket bound to interface %d; default route by lo0 (%d)", got, lo.Index)
+	if got != lo.Index {
+		t.Fatalf("the ping socket is bound to interface %d, not the default route's lo0", got)
+	}
+
+	DefaultInterface = func(bool) (*net.Interface, error) {
+		return &net.Interface{Index: 99, Name: "utun9", Flags: net.FlagUp | net.FlagPointToPoint}, nil
+	}
+	if _, err := pingSocket(t, BindToDefault); !errors.Is(err, ErrTunnelDefault) {
+		t.Fatalf("a ping socket was bound with a tunnel as the default route: %v", err)
 	}
 }
 

@@ -2,10 +2,10 @@
 // so that no route a VPN adds (often to public networks) carries a computer's traffic, and so that
 // nothing is sent at all when the default route itself is a tunnel.
 //
-// Two ways, both here: BindToDefault binds each socket to the default route's interface
-// (IP_BOUND_IF, IPV6_BOUND_IF), which the kernel then enforces on every packet; RouteInterface asks
-// the routing table which interface one destination would leave by, for a check before a send that
-// takes no socket option (unprivileged ICMP).
+// Two ways, both here: BindToDefault binds each socket, the unprivileged ICMP ones included, to the
+// default route's interface (IP_BOUND_IF, IPV6_BOUND_IF), which the kernel then enforces on every
+// packet; RouteInterface asks the routing table which interface one destination would leave by, for
+// CheckRoute, which refuses a send early. Only the binding holds against a route added later.
 package egress
 
 import (
@@ -145,7 +145,8 @@ func BindToDefault(network, _ string, c syscall.RawConn) error {
 }
 
 // CheckRoute refuses dst when the routing table would send it by any interface other than the
-// default route's: for sends that cannot be bound. It reads the table at the moment it is called.
+// default route's. It reads the table at the moment it is called, so a route added after it is not
+// seen: the socket that sends must be bound with BindToDefault as well.
 func CheckRoute(dst netip.Addr) error {
 	def, err := DefaultInterface(!dst.Unmap().Is4())
 	if err != nil {

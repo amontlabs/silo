@@ -8,22 +8,27 @@ The deny list read the Mac's interface addresses and never its routes, so
 a split-tunnel VPN's routes to public ranges carried the computer's
 traffic. Outbound UDP and TCP sockets are now bound to the interface of
 the default route (IP_BOUND_IF / IPV6_BOUND_IF), and a dial is refused
-when that route is a tunnel. A ping, which takes no socket option, is
-refused unless the routing table sends it by the default interface.
+when that route is a tunnel. A ping's socket is bound the same way before
+anything is sent on it, so a route a VPN adds after a check of the
+routing table cannot carry it; a ping the table would send by another
+interface is also refused before a socket is opened for it.
 ---
- cmd/gvproxy/config.go            |   1 +
- cmd/gvproxy/config_test.go       |   1 +
- pkg/outbound/egress_darwin.go    | 165 +++++++++++++++++++++++++++++++
- pkg/outbound/egress_other.go     |  13 +++
- pkg/services/forwarder/filter.go |  10 ++
- pkg/services/forwarder/icmp.go   |  13 +++
- pkg/services/forwarder/tcp.go    |   3 +-
- pkg/services/forwarder/udp.go    |   3 +-
- pkg/types/configuration.go       |   5 +
- pkg/virtualnetwork/services.go   |   3 +
- 10 files changed, 215 insertions(+), 2 deletions(-)
+ cmd/gvproxy/config.go                      |   1 +
+ cmd/gvproxy/config_test.go                 |   1 +
+ pkg/outbound/egress_darwin.go              | 166 +++++++++++++++++++++
+ pkg/outbound/egress_other.go               |  13 ++
+ pkg/services/forwarder/filter.go           |  11 ++
+ pkg/services/forwarder/icmp.go             |  13 ++
+ pkg/services/forwarder/icmp_egress_test.go |  41 +++++
+ pkg/services/forwarder/icmp_packet_unix.go |  29 ++++
+ pkg/services/forwarder/tcp.go              |   3 +-
+ pkg/services/forwarder/udp.go              |   3 +-
+ pkg/types/configuration.go                 |   5 +
+ pkg/virtualnetwork/services.go             |   3 +
+ 12 files changed, 287 insertions(+), 2 deletions(-)
  create mode 100644 pkg/outbound/egress_darwin.go
  create mode 100644 pkg/outbound/egress_other.go
+ create mode 100644 pkg/services/forwarder/icmp_egress_test.go
 
 diff --git a/cmd/gvproxy/config.go b/cmd/gvproxy/config.go
 index 46fff5ec..f1bba4ed 100644
@@ -51,18 +56,18 @@ index 8a723b71..2813cfa0 100644
  	var cnf GvproxyConfig
 diff --git a/pkg/outbound/egress_darwin.go b/pkg/outbound/egress_darwin.go
 new file mode 100644
-index 00000000..427c6376
+index 00000000..3b951596
 --- /dev/null
 +++ b/pkg/outbound/egress_darwin.go
-@@ -0,0 +1,165 @@
+@@ -0,0 +1,166 @@
 +// The egress rule of a sealed network: it leaves the Mac by the interface of its default route only,
 +// so that no route a VPN adds (often to public networks) carries a computer's traffic, and so that
 +// nothing is sent at all when the default route itself is a tunnel.
 +//
-+// Two ways, both here: BindToDefault binds each socket to the default route's interface
-+// (IP_BOUND_IF, IPV6_BOUND_IF), which the kernel then enforces on every packet; RouteInterface asks
-+// the routing table which interface one destination would leave by, for a check before a send that
-+// takes no socket option (unprivileged ICMP).
++// Two ways, both here: BindToDefault binds each socket, the unprivileged ICMP ones included, to the
++// default route's interface (IP_BOUND_IF, IPV6_BOUND_IF), which the kernel then enforces on every
++// packet; RouteInterface asks the routing table which interface one destination would leave by, for
++// CheckRoute, which refuses a send early. Only the binding holds against a route added later.
 +package outbound
 +
 +import (
@@ -202,7 +207,8 @@ index 00000000..427c6376
 +}
 +
 +// CheckRoute refuses dst when the routing table would send it by any interface other than the
-+// default route's: for sends that cannot be bound. It reads the table at the moment it is called.
++// default route's. It reads the table at the moment it is called, so a route added after it is not
++// seen: the socket that sends must be bound with BindToDefault as well.
 +func CheckRoute(dst netip.Addr) error {
 +	def, err := DefaultInterface(!dst.Unmap().Is4())
 +	if err != nil {
@@ -240,10 +246,10 @@ index 00000000..3717555c
 +
 +func CheckRoute(netip.Addr) error { return nil }
 diff --git a/pkg/services/forwarder/filter.go b/pkg/services/forwarder/filter.go
-index e3022fa5..e7e5fed2 100644
+index e3022fa5..34380a23 100644
 --- a/pkg/services/forwarder/filter.go
 +++ b/pkg/services/forwarder/filter.go
-@@ -2,11 +2,21 @@ package forwarder
+@@ -2,11 +2,22 @@ package forwarder
  
  import (
  	"net/netip"
@@ -253,10 +259,11 @@ index e3022fa5..e7e5fed2 100644
  	"gvisor.dev/gvisor/pkg/tcpip"
  )
  
-+// EgressControl, when set, is the Control function of every socket the forwarders dial on the
-+// host, and EgressCheck refuses a ping the host would send by the wrong route: gvproxy sets both
-+// for -sealed, so that the host's traffic for the guest leaves by the default route's interface
-+// only, never by a route a VPN added.
++// EgressControl, when set, is the Control function of every socket the forwarders open on the
++// host, the pings' included, and EgressCheck refuses a ping the routing table would send by
++// another route before a socket is opened for it: gvproxy sets both for -sealed, so that the
++// host's traffic for the guest leaves by the default route's interface only, never by a route a
++// VPN added. The binding is what holds: the table can change between the check and the send.
 +var (
 +	EgressControl func(network, address string, c syscall.RawConn) error
 +	EgressCheck   func(netip.Addr) error
@@ -296,6 +303,109 @@ index 6ba29629..4653a088 100644
  		pkt := r.Packet()
  		if pkt == nil {
  			log.Warningf("Dropping ICMP packet from VM (no packet data)")
+diff --git a/pkg/services/forwarder/icmp_egress_test.go b/pkg/services/forwarder/icmp_egress_test.go
+new file mode 100644
+index 00000000..d0f94668
+--- /dev/null
++++ b/pkg/services/forwarder/icmp_egress_test.go
+@@ -0,0 +1,41 @@
++//go:build !windows
++
++package forwarder
++
++import (
++	"errors"
++	"syscall"
++	"testing"
++)
++
++// Under -sealed every socket the host opens for the guest gets EgressControl, the ping's too: a
++// check of the routing table before an unbound send would let a route a VPN adds between the
++// check and the send carry the ping.
++func TestPingSocketTakesEgressControl(t *testing.T) {
++	real := EgressControl
++	t.Cleanup(func() { EgressControl = real })
++
++	var network string
++	var fd uintptr
++	EgressControl = func(n, _ string, c syscall.RawConn) error {
++		network = n
++		return c.Control(func(f uintptr) { fd = f })
++	}
++	conn, err := createICMPConnection()
++	if err != nil {
++		t.Skipf("no unprivileged ICMP socket here: %v", err)
++	}
++	conn.Close()
++	if network != "udp4" || fd == 0 {
++		t.Fatalf("the ping socket was opened without EgressControl (network %q)", network)
++	}
++
++	refused := errors.New("the default route leaves by a tunnel")
++	EgressControl = func(string, string, syscall.RawConn) error { return refused }
++	if conn, err := createICMPConnection(); !errors.Is(err, refused) {
++		if conn != nil {
++			conn.Close()
++		}
++		t.Fatalf("a ping socket EgressControl refused was used: %v", err)
++	}
++}
+diff --git a/pkg/services/forwarder/icmp_packet_unix.go b/pkg/services/forwarder/icmp_packet_unix.go
+index 1ce28ec5..95a37e44 100644
+--- a/pkg/services/forwarder/icmp_packet_unix.go
++++ b/pkg/services/forwarder/icmp_packet_unix.go
+@@ -3,8 +3,11 @@
+ package forwarder
+ 
+ import (
++	"errors"
++	"fmt"
+ 	"net"
+ 	"runtime"
++	"syscall"
+ 	"time"
+ 
+ 	log "github.com/sirupsen/logrus"
+@@ -18,6 +21,13 @@ func createICMPConnection() (*netIcmp.PacketConn, error) {
+ 		log.Debugf("Failed to create ICMP connection: %v", err)
+ 		return nil, err
+ 	}
++	if EgressControl != nil {
++		if err := controlPingSocket(conn); err != nil {
++			conn.Close()
++			log.Debugf("ping socket refused: %v", err)
++			return nil, err
++		}
++	}
+ 
+ 	// Set read deadline
+ 	if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+@@ -29,6 +39,25 @@ func createICMPConnection() (*netIcmp.PacketConn, error) {
+ 	return conn, nil
+ }
+ 
++// controlPingSocket gives the ping socket EgressControl, as the forwarders' dials get it, before
++// anything is sent on it: under -sealed the kernel then sends the ping by the default route's
++// interface whatever route a VPN adds, even one added after any check of the routing table.
++func controlPingSocket(conn *netIcmp.PacketConn) error {
++	p4 := conn.IPv4PacketConn()
++	if p4 == nil {
++		return errors.New("the ping socket is not IPv4")
++	}
++	sc, ok := p4.PacketConn.(syscall.Conn)
++	if !ok {
++		return fmt.Errorf("the ping socket %T has no descriptor", p4.PacketConn)
++	}
++	raw, err := sc.SyscallConn()
++	if err != nil {
++		return err
++	}
++	return EgressControl("udp4", "", raw)
++}
++
+ // createDestinationAddr creates a destination address for Unix unprivileged sockets.
+ func createDestinationAddr(dstIP net.IP) net.Addr {
+ 	// Linux/macOS use net.UDPAddr for unprivileged sockets
 diff --git a/pkg/services/forwarder/tcp.go b/pkg/services/forwarder/tcp.go
 index 35c5696b..ec64d6e9 100644
 --- a/pkg/services/forwarder/tcp.go

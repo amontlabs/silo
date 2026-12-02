@@ -50,13 +50,14 @@ to 0022 fix what `research/2026-12-01-vm-kernel-patches-exploit-audit` and
 
 `-sealed` is `-no-gateway-api -no-host-loopback -outbound-deny private,host,host-networks`, plus:
 
-- **Out by the default route only.** Every UDP and TCP socket gvproxy opens on the Mac is bound to
-  the interface of the Mac's default route (`IP_BOUND_IF`, `IPV6_BOUND_IF`), looked up at each
-  dial, so a route a VPN added never carries the computer's traffic. When the default route is a
-  tunnel (`utun`, `ipsec`, `ppp`, `gpd`, `tun`, `tap`, or any point-to-point interface: a
-  full-tunnel VPN), nothing is dialled. A ping, which takes no socket option, is sent only when
-  the routing table sends it by the default route's interface. Binding does not change what the
-  Mac delivers to itself (`127.0.0.1`, its own addresses): the deny list covers those.
+- **Out by the default route only.** Every UDP, TCP and ping socket gvproxy opens on the Mac is
+  bound to the interface of the Mac's default route (`IP_BOUND_IF`, `IPV6_BOUND_IF`), looked up
+  when the socket is opened, so a route a VPN added, before or after, never carries the
+  computer's traffic. When the default route is a tunnel (`utun`, `ipsec`, `ppp`, `gpd`, `tun`,
+  `tap`, or any point-to-point interface: a full-tunnel VPN), nothing is sent. A ping the routing
+  table would send by another interface is also refused before its socket is opened. Binding does
+  not change what the Mac delivers to itself (`127.0.0.1`, its own addresses): the deny list
+  covers those.
 - **Silo's resolver only.** It refuses to start without `-dns-upstream`: a resolver the embedder
   names, or `none`. The Mac's resolver would send `.local` names to the local network, a VPN's
   domains to the VPN's resolver and PTR queries to the router.

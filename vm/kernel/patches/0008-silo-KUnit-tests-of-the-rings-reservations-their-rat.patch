@@ -7,13 +7,14 @@ Subject: [PATCH 7/7] silo: KUnit tests of the rings' reservations, their rate
 Model-based tests of silo_reserve() on rings whose sequence numbers cross
 2^32 (each reservation takes the next number, exactly the drops before it
 and the host's last generation), of the drop count's limit and a tail past
-head, of silo_rate_take() over moving windows, and of the serial limit.
+head, of silo_rate_take() over moving windows, late producers among them, and of
+the serial limit.
 ---
  security/silo/.kunitconfig |   6 ++
- security/silo/Kconfig      |  33 ++++++---
+ security/silo/Kconfig      |  33 ++++---
  security/silo/silo.c       |   4 +
- security/silo/silo_test.c  | 146 +++++++++++++++++++++++++++++++++++++
- 4 files changed, 179 insertions(+), 10 deletions(-)
+ security/silo/silo_test.c  | 178 +++++++++++++++++++++++++++++++++++++
+ 4 files changed, 211 insertions(+), 10 deletions(-)
  create mode 100644 security/silo/.kunitconfig
  create mode 100644 security/silo/silo_test.c
 
@@ -73,10 +74,10 @@ index bc14b74..f546629 100644
  
  	  If unsure, say N.
 diff --git a/security/silo/silo.c b/security/silo/silo.c
-index 2832a86..e958039 100644
+index 21b3a1a..2bbd738 100644
 --- a/security/silo/silo.c
 +++ b/security/silo/silo.c
-@@ -1130,3 +1130,7 @@ static int __init silo_ring_init(void)
+@@ -1141,3 +1141,7 @@ static int __init silo_ring_init(void)
  	return 0;
  }
  core_initcall(silo_ring_init);
@@ -86,10 +87,10 @@ index 2832a86..e958039 100644
 +#endif
 diff --git a/security/silo/silo_test.c b/security/silo/silo_test.c
 new file mode 100644
-index 0000000..d504e05
+index 0000000..b107a34
 --- /dev/null
 +++ b/security/silo/silo_test.c
-@@ -0,0 +1,146 @@
+@@ -0,0 +1,178 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * KUnit tests of the rings' reservations, their rate and the process serials. Included at the
@@ -183,8 +184,10 @@ index 0000000..d504e05
 +}
 +
 +/*
-+ * Random takes in windows that move forward, against a model: a take succeeds exactly when it
-+ * fits in what is left of its window, and a window never gives more than the limit.
++ * Random takes in windows that move forward, some made by producers whose window is behind the
++ * state's, against a model: a take succeeds exactly when it fits in what is left of the latest
++ * window, a late producer is charged to that window, and a window never gives more than the
++ * limit.
 + */
 +static void silo_test_rate_model(struct kunit *test)
 +{
@@ -193,24 +196,53 @@ index 0000000..d504e05
 +
 +	prandom_seed_state(&rnd, 0x7a7e);
 +	for (round = 0; round < 100; round++) {
-+		u32 limit = 1 + silo_test_rand(&rnd, 20), window = silo_test_rand(&rnd, 4), used = 0;
-+		atomic64_t state = ATOMIC64_INIT(0);
++		u32 limit = 1 + silo_test_rand(&rnd, 20), window = 4 + silo_test_rand(&rnd, 4), used = 0;
++		atomic64_t state = ATOMIC64_INIT((s64)((u64)window << 32));
 +
 +		for (step = 0; step < 300; step++) {
-+			u32 n = 1 + silo_test_rand(&rnd, 6);
++			u32 n = 1 + silo_test_rand(&rnd, 6), at = window;
 +			bool fits;
 +
 +			if (silo_test_rand(&rnd, 10) == 0) {
 +				window += 1 + silo_test_rand(&rnd, 3);
++				at = window;
 +				used = 0;
++			} else if (silo_test_rand(&rnd, 4) == 0) {
++				at = window - 1 - silo_test_rand(&rnd, 3);
 +			}
 +			fits = used + n <= limit;
-+			KUNIT_ASSERT_EQ(test, silo_rate_take(&state, window, n, limit), fits);
++			KUNIT_ASSERT_EQ(test, silo_rate_take(&state, at, n, limit), fits);
 +			if (fits)
 +				used += n;
 +			KUNIT_ASSERT_LE(test, used, limit);
++			KUNIT_ASSERT_EQ(test, (u64)atomic64_read(&state), (u64)window << 32 | used);
 +		}
 +	}
++}
++
++/*
++ * One CPU reads the clock in window N and is held up; another moves the state to window N + 1
++ * and spends its budget. The late take is charged to N + 1 and refused, and leaves the state on
++ * N + 1 with its budget spent instead of setting it back to N with a fresh one.
++ */
++static void silo_test_rate_late_window(struct kunit *test)
++{
++	atomic64_t state = ATOMIC64_INIT(0);
++
++	KUNIT_ASSERT_TRUE(test, silo_rate_take(&state, 7, 3, 4));
++	KUNIT_ASSERT_TRUE(test, silo_rate_take(&state, 8, 4, 4));
++	KUNIT_EXPECT_FALSE(test, silo_rate_take(&state, 7, 1, 4));
++	KUNIT_EXPECT_EQ(test, (u64)atomic64_read(&state), 8ULL << 32 | 4);
++	KUNIT_EXPECT_FALSE(test, silo_rate_take(&state, 8, 1, 4));
++	KUNIT_ASSERT_TRUE(test, silo_rate_take(&state, 9, 1, 4));
++	/* A late take that fits is charged to the latest window. */
++	KUNIT_EXPECT_TRUE(test, silo_rate_take(&state, 8, 2, 4));
++	KUNIT_EXPECT_EQ(test, (u64)atomic64_read(&state), 9ULL << 32 | 3);
++	/* Windows are compared across the wrap of their 32-bit number. */
++	atomic64_set(&state, (s64)((u64)U32_MAX << 32 | 4));
++	KUNIT_EXPECT_FALSE(test, silo_rate_take(&state, U32_MAX - 1, 1, 4));
++	KUNIT_EXPECT_TRUE(test, silo_rate_take(&state, 0, 1, 4));
++	KUNIT_EXPECT_EQ(test, (u64)atomic64_read(&state), 1ULL);
 +}
 +
 +static void silo_test_serials(struct kunit *test)
@@ -226,6 +258,7 @@ index 0000000..d504e05
 +	KUNIT_CASE(silo_test_reserve_model),
 +	KUNIT_CASE(silo_test_reserve_limits),
 +	KUNIT_CASE(silo_test_rate_model),
++	KUNIT_CASE(silo_test_rate_late_window),
 +	KUNIT_CASE(silo_test_serials),
 +	{}
 +};

@@ -53,9 +53,10 @@ that carries out pauses, never waits for a Mac client that stopped reading
 (`ssh computer 'cat /dev/zero' | sleep 600`).
 
 **A pause that timed out does not happen later** (0022). `pause_wait` and `resume_wait` send one
-request; the event loop carries it out only if it takes it before its caller gives up. On a
-timeout, the caller withdraws it and gets an error. If the event loop already took it, its result
-is waited for one more timeout, since it will happen.
+request whose state is under a lock: `Pending`, then `Cancelled` if the caller's timeout comes
+first (the event loop then skips it), or `Executing` then `Done` if the event loop takes it first.
+Once taken, the caller waits for its outcome to the end, past its timeout: a pause under way
+cannot be called back, so an error saying it timed out always means the VM was not changed.
 
 **A half-closed connection ends** (0020). After the Mac side's end of stream, the guest may still
 answer, so the connection stays open. Its socket stays polled, edge-triggered for room, for the
@@ -78,8 +79,10 @@ Each rule above has a test in the series:
   is reset; a Mac close after its end of stream ends the connection.
 - `macos::epoll::tests`: a removed write filter reports nothing; an edge-triggered write filter
   reports room once, then the peer's close.
-- `vmm::waited_ctl_tests`: exactly one of the event loop and the caller wins a request; a
-  withdrawn request never runs; a request being carried out reports its result.
+- `vmm::waited_ctl_tests`: exactly one of the event loop and the caller's timeout wins a request;
+  a withdrawn request never runs; a request the event loop took, then was held up on past the
+  timeout, is waited for and nothing changes the VM after the call returns; a failed or abandoned
+  request reports an error.
 - `muxer::guest_warning_tests`: a guest connecting 1,000 times to a Mac port is refused each time,
   with at most 21 warnings logged.
 - `block::worker` and `fdt` tests for 0016 and 0017, `log_budget` and console tests for 0018.
