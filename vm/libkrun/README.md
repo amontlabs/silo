@@ -8,7 +8,7 @@ here.
 ## Base
 
 - `libkrun` at `715c1c9857576c7a1e2057abcaf4a782ba527f97` (main, 2026-11-23),
-- then `patches/0001` to `0022` with `git am`, in order.
+- then `patches/0001` to `0023` with `git am`, in order.
 
 `./verify-patches.sh --test` does exactly that in a temporary clone and runs the tests of
 `krun-utils`, `krun-devices` (features `blk,net`) and `libkrun` (features `blk,net`). `--keep DIR`
@@ -40,8 +40,9 @@ leaves the patched tree in `DIR` for a build.
 | 0020 | vsock: a send to a host socket never blocks the device thread; a half-closed host connection ends at the host's close |
 | 0021 | vsock: the warnings a guest causes are logged within a budget |
 | 0022 | A waited pause or resume that timed out is withdrawn and never happens later |
+| 0023 | On macOS each vCPU has 1 s to answer a pause or resume, as on Linux |
 
-0001 to 0015 are the series as first built; 0016 to 0022 harden it.
+0001 to 0015 are the series as first built; 0016 to 0023 harden it.
 
 ## What the hardening holds
 
@@ -57,6 +58,13 @@ request whose state is under a lock: `Pending`, then `Cancelled` if the caller's
 first (the event loop then skips it), or `Executing` then `Done` if the event loop takes it first.
 Once taken, the caller waits for its outcome to the end, past its timeout: a pause under way
 cannot be called back, so an error saying it timed out always means the VM was not changed.
+
+**A pause or resume under way ends** (0023). That end is bounded on both systems: each vCPU has
+one second to answer. On macOS, a pause a vCPU does not answer in time is undone (every vCPU
+asked is resumed, its vtimer unchanged so the vCPUs stay in step) and its error says the VM was
+left running. A resume cannot be undone: its error says the late vCPUs run again when they answer.
+Each vCPU handle counts the answers it still owes, so a late answer is never read as the answer
+to the next pause or resume.
 
 **A half-closed connection ends** (0020). After the Mac side's end of stream, the guest may still
 answer, so the connection stays open. Its socket stays polled, edge-triggered for room, for the
@@ -83,6 +91,8 @@ Each rule above has a test in the series:
   a withdrawn request never runs; a request the event loop took, then was held up on past the
   timeout, is waited for and nothing changes the VM after the call returns; a failed or abandoned
   request reports an error.
+- `macos::vstate::tests`: a late Paused and Resumed are dropped before the next answer is read,
+  and a late Paused is not taken for a resume's answer; a vCPU's exit is never dropped.
 - `muxer::guest_warning_tests`: a guest connecting 1,000 times to a Mac port is refused each time,
   with at most 21 warnings logged.
 - `block::worker` and `fdt` tests for 0016 and 0017, `log_budget` and console tests for 0018.
