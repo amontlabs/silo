@@ -68,15 +68,19 @@ pub fn scrub(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, tokens: []c
     var dr: DiskReader = .{ .s = s, .h = h, .blocks = blocks };
     var b0: ext4.Block = undefined;
     try s.preadExact(h, &b0, 0);
+    var first = try ext4.Geo.parse(gpa, b0[1024..2048], dr.reader());
+    if (first.blocks_count > blocks or first.journal_ino == 0) {
+        first.deinit(gpa);
+        if (first.blocks_count > blocks) return error.Unreadable;
+    } else {
+        defer first.deinit(gpa);
+        try replay(gpa, s, h, &first, &dr);
+    }
+    // The geometry as the replay left it: the replay may have rewritten the descriptors.
+    try s.preadExact(h, &b0, 0);
     var geo = try ext4.Geo.parse(gpa, b0[1024..2048], dr.reader());
     defer geo.deinit(gpa);
     if (geo.blocks_count > blocks) return error.Unreadable;
-    if (geo.journal_ino != 0) {
-        try replay(gpa, s, h, &geo, &dr);
-        geo.deinit(gpa);
-        try s.preadExact(h, &b0, 0);
-        geo = try ext4.Geo.parse(gpa, b0[1024..2048], dr.reader());
-    }
     var fs = try files.Fs.init(gpa, s, h, &geo, dr.reader(), b0[1024..2048]);
     defer fs.deinit();
     try fs.removeSecrets();
@@ -504,4 +508,43 @@ test "the scrub empties the blocks of files on the orphan list" {
     std.mem.writeInt(u32, d[1024 + 0xE8 ..][0..4], 27, .little);
     const out = try scrubbed(&sim, d, &.{"SILOTOKEN-"});
     try testing.expect(std.mem.indexOf(u8, out, "orphansecret") == null);
+}
+
+test "a journal that replays a broken superblock fails the scrub, and frees what it held once" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    const disk = try testImage();
+    defer testing.allocator.free(disk);
+    const logical = try testing.allocator.dupe(u8, disk);
+    defer testing.allocator.free(logical);
+    // The journal holds block 0 with its superblock's magic gone.
+    @memset(logical[1024 + 56 ..][0..2], 0);
+    var touched: std.ArrayList(u64) = .empty;
+    defer touched.deinit(testing.allocator);
+    var j: image.Journal = .{};
+    try j.commit(logical, disk, &.{0}, &touched, testing.allocator);
+    try testing.expectError(error.NotExt4, scrubbed(&sim, disk, &.{"SILOTOKEN-"}));
+}
+
+test "an orphan list that loops or names no inode fails the scrub" {
+    for ([_]u32{ 27, 9999 }) |next| {
+        var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+        defer sim.deinit();
+        const d = try testImage();
+        defer testing.allocator.free(d);
+        image.writeInode(d, 27, 0x8180, 20, 0, 56, 1, 1);
+        image.setInodeUsed(d, 27, true);
+        std.mem.writeInt(u32, d[(image.itable_block * block_size) + 26 * image.inode_size + 20 ..][0..4], next, .little);
+        std.mem.writeInt(u32, d[1024 + 0xE8 ..][0..4], 27, .little);
+        try testing.expectError(error.Orphans, scrubbed(&sim, d, &.{"SILOTOKEN-"}));
+    }
+}
+
+test "a filesystem with an orphan file the scrub does not read is refused" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    const d = try testImage();
+    defer testing.allocator.free(d);
+    std.mem.writeInt(u32, d[1024 + 0x64 ..][0..4], ext4.le32(d[1024..2048], 0x64) | 0x10000, .little);
+    try testing.expectError(error.Feature, scrubbed(&sim, d, &.{"SILOTOKEN-"}));
 }

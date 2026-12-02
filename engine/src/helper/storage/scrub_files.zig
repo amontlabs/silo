@@ -34,7 +34,12 @@ const homes_max = 1024;
 const orphans_max = 65536;
 pub const root_ino = 2;
 
-pub const Error = io_mod.Error || ext4.Error || error{ OutOfMemory, TooMany };
+pub const Error = io_mod.Error || ext4.Error || error{
+    OutOfMemory,
+    TooMany,
+    /// The orphan list loops, names no inode, or is longer than any filesystem's.
+    Orphans,
+};
 
 /// The login files of the agents Silo knows, under a home.
 const login_files = [_][]const []const u8{
@@ -257,10 +262,14 @@ pub const Fs = struct {
     /// Punches the blocks of the files on the orphan list: all of a file with no name left,
     /// those past the end of a file being truncated.
     pub fn emptyOrphans(self: *Fs, last_orphan: u32) Error!void {
+        var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        defer seen.deinit(self.gpa);
         var ino = last_orphan;
         var raw: Block = undefined;
         for (0..orphans_max) |_| {
-            if (ino == 0 or ino > self.geo.inodes_count) return;
+            if (ino == 0) return;
+            if (ino > self.geo.inodes_count) return error.Orphans;
+            if ((try seen.getOrPut(self.gpa, ino)).found_existing) return error.Orphans;
             const f = try self.load(ino, &raw);
             const from = if (f.inode.links == 0) 0 else f.inode.size / block_size + @intFromBool(f.inode.size % block_size != 0);
             switch (f.inode.kind()) {
@@ -270,6 +279,7 @@ pub const Fs = struct {
             // An orphan's next is kept in its deletion time.
             ino = f.inode.dtime;
         }
+        return error.Orphans;
     }
 
     /// Reads every regular file in the order of its blocks and overwrites each token whose

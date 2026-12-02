@@ -57,9 +57,10 @@ pub const incompat_csum_seed = 0x2000;
 /// The incompatible features the reader follows; any other bit could move what it reads.
 pub const incompat_read: u32 = incompat_filetype | incompat_recover | incompat_extents | incompat_64bit | incompat_flex_bg | incompat_csum_seed;
 /// The read-only features it follows: sparse_super, large_file, huge_file, gdt_csum, dir_nlink,
-/// extra_isize, metadata_csum, orphan_present. bigalloc (0x200) counts extents in clusters and
-/// is refused, as is any bit not named here.
-pub const ro_read: u32 = 0x1 | 0x2 | 0x8 | 0x10 | 0x20 | 0x40 | 0x400 | 0x10000;
+/// extra_isize, metadata_csum. bigalloc (0x200) counts extents in clusters and is refused, as is
+/// orphan_present (0x10000): the orphan file's entries are not read, and a fork's scrub must
+/// reach every orphan. Any bit not named here is refused.
+pub const ro_read: u32 = 0x1 | 0x2 | 0x8 | 0x10 | 0x20 | 0x40 | 0x400;
 
 /// Group flags.
 pub const bg_inode_uninit = 0x1;
