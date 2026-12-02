@@ -13,10 +13,10 @@ pub const Record = struct {
     fd: c.fd_t,
     gpa: std.mem.Allocator,
     computer: []const u8,
-    /// The values of every secret this helper holds: those of the policy in force, and, while a
-    /// newer one is being applied, those of the one before, which connections still hold.
+    /// The values of every secret this helper holds: those of the policy in force, and those of
+    /// each older policy a connection still holds.
     values: ?*const redact.Set = null,
-    values_before: ?*const redact.Set = null,
+    values_older: []const *const redact.Set = &.{},
     mutex: c.pthread_mutex_t = .{},
     lines: u64 = 0,
     /// Lines in which the last search found a value.
@@ -39,14 +39,8 @@ pub const Record = struct {
         _ = c.pthread_mutex_lock(&r.mutex);
         defer _ = c.pthread_mutex_unlock(&r.mutex);
         var found = false;
-        for ([_]?*const redact.Set{ r.values, r.values_before }) |maybe| {
-            const set = maybe orelse continue;
-            var removals: redact.Removals = .{};
-            // The line as it is, and as a reader of the record decodes it: `esc` writes a `"` or
-            // a `\\` in a value in two bytes, which no run of the value as it is matches.
-            escaped.redactAll(r.gpa, set, text, &removals, .{}) catch return;
-            if (removals.count() > 0) found = true;
-        }
+        if (r.values) |set| found = (r.scrub(set, text) catch return) or found;
+        for (r.values_older) |set| found = (r.scrub(set, text) catch return) or found;
         if (found) r.scrubbed += 1;
         r.lines += 1;
         var done: usize = 0;
@@ -57,13 +51,22 @@ pub const Record = struct {
         }
     }
 
+    /// Replaces in `text` every value of `set`, as it is and as a reader of the record decodes
+    /// it: `esc` writes a `"` or a `\\` in a value in two bytes, which no run of the value as it
+    /// is matches. Returns whether it found one.
+    fn scrub(r: *Record, set: *const redact.Set, text: []u8) error{OutOfMemory}!bool {
+        var removals: redact.Removals = .{};
+        try escaped.redactAll(r.gpa, set, text, &removals, .{});
+        return removals.count() > 0;
+    }
+
     /// Changes the sets of values every line is searched for. Once it returns, no line is
-    /// searched with the sets it replaced, and they may be freed.
-    pub fn setValues(r: *Record, values: ?*const redact.Set, before: ?*const redact.Set) void {
+    /// searched with the sets it replaced, nor reads `older` it replaced, and they may be freed.
+    pub fn setValues(r: *Record, values: ?*const redact.Set, older: []const *const redact.Set) void {
         _ = c.pthread_mutex_lock(&r.mutex);
         defer _ = c.pthread_mutex_unlock(&r.mutex);
         r.values = values;
-        r.values_before = before;
+        r.values_older = older;
     }
 };
 

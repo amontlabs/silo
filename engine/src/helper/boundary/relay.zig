@@ -77,6 +77,9 @@ pub const Applied = struct {
     /// Every value of this policy, for the record's last search.
     values: ?match.Set = null,
     refs: std.atomic.Value(usize) = .init(1),
+    /// Guards `host_sets` against `wipeDetached`, which may run while a connection this policy
+    /// still decides looks up its host's search.
+    sets_mutex: c.pthread_mutex_t = .{},
 
     pub const InitError = error{ OutOfMemory, BadSecrets };
 
@@ -200,6 +203,8 @@ pub const Applied = struct {
     }
 
     fn setFor(self: *Applied, host: []const u8) ?*const HostSet {
+        _ = c.pthread_mutex_lock(&self.sets_mutex);
+        defer _ = c.pthread_mutex_unlock(&self.sets_mutex);
         for (self.host_sets) |*hs| {
             if (hs.live and std.ascii.eqlIgnoreCase(hs.host, host)) return hs;
         }
@@ -219,6 +224,8 @@ pub const Applied = struct {
                 if (policy.gives(next, host, held)) break true;
             } else false;
             if (kept) continue;
+            _ = c.pthread_mutex_lock(&self.sets_mutex);
+            defer _ = c.pthread_mutex_unlock(&self.sets_mutex);
             for (self.host_sets) |*hs| {
                 if (!hs.live) continue;
                 const holds_it = for (hs.names) |n| {
@@ -245,19 +252,24 @@ pub const Policies = struct {
     registry: policy.Registry,
     /// The policy in force: the one `registry` decides by.
     current: *Applied,
-    /// A policy whose cut connections had not all left when the last apply gave up: the record
-    /// still searches with its values.
-    lingering: ?*Applied = null,
+    /// Older policies a connection still holds: those whose cut connections had not all left
+    /// when an apply gave up, and the one being replaced while an apply waits. The record
+    /// searches with their values until the last connection holding each has left.
+    lingering: std.ArrayList(*Applied) = .empty,
+    /// The sets of values of `lingering`, as the record was last handed them.
+    older: []*const match.Set = &.{},
     applying: c.pthread_mutex_t = .{},
 
     pub fn init(gpa: std.mem.Allocator, record: *rec.Record, first: *Applied) Policies {
-        record.setValues(first.valuesSet(), null);
+        record.setValues(first.valuesSet(), &.{});
         return .{ .gpa = gpa, .record = record, .registry = policy.Registry.init(&first.cfg), .current = first };
     }
 
     pub fn deinit(self: *Policies) void {
-        self.record.setValues(null, null);
-        if (self.lingering) |l| l.release();
+        self.record.setValues(null, &.{});
+        self.gpa.free(self.older);
+        for (self.lingering.items) |l| l.release();
+        self.lingering.deinit(self.gpa);
         self.current.release();
     }
 
@@ -272,23 +284,84 @@ pub const Policies = struct {
         _ = c.pthread_mutex_lock(&self.applying);
         defer _ = c.pthread_mutex_unlock(&self.applying);
         const next = try Applied.create(self.gpa, next_cfg);
+        // Everything the apply needs is taken before anything changes: past `begin`, it cannot
+        // fail but by its connections not leaving in time.
+        const first_list = self.gpa.alloc(*const match.Set, self.lingering.items.len + 1) catch {
+            next.release();
+            return error.OutOfMemory;
+        };
+        const second_list = self.gpa.alloc(*const match.Set, self.lingering.items.len + 1) catch {
+            self.gpa.free(first_list);
+            next.release();
+            return error.OutOfMemory;
+        };
+        self.lingering.ensureUnusedCapacity(self.gpa, 1) catch {
+            self.gpa.free(first_list);
+            self.gpa.free(second_list);
+            next.release();
+            return error.OutOfMemory;
+        };
         _ = self.registry.begin(&next.cfg) catch |err| {
+            self.gpa.free(first_list);
+            self.gpa.free(second_list);
             next.release();
             return err;
         };
         const before = self.current;
         self.current = next;
-        // Connections cut by `next` may still write lines while they end: both searched.
-        self.record.setValues(next.valuesSet(), before.valuesSet());
-        if (self.lingering) |l| l.release();
-        self.lingering = null;
+        // Connections cut by `next` may still write lines while they end: searched with the
+        // values they hold.
+        self.lingering.appendAssumeCapacity(before);
+        self.publish(first_list);
         self.registry.wait(timeout_ms) catch |err| {
-            self.lingering = before;
+            self.gpa.free(second_list);
             return err;
         };
-        self.record.setValues(next.valuesSet(), null);
+        // Every connection `next` cut has left: those still holding `before` hold only values
+        // `next` gives them unchanged, which the record searches with `next`'s.
+        for (self.lingering.items, 0..) |l, i| {
+            if (l != before) continue;
+            _ = self.lingering.swapRemove(i);
+            break;
+        }
+        self.publish(second_list);
         before.wipeDetached(&next.cfg);
         before.release();
+    }
+
+    /// Lets go of every older policy no connection holds any more.
+    pub fn sweep(self: *Policies) error{OutOfMemory}!void {
+        _ = c.pthread_mutex_lock(&self.applying);
+        defer _ = c.pthread_mutex_unlock(&self.applying);
+        self.publish(try self.gpa.alloc(*const match.Set, self.lingering.items.len));
+    }
+
+    /// Lets go of the older policies only this holds, and hands the record the values of the
+    /// policy in force and of every older one still held, in `list`, which it takes over and
+    /// which has room for one per older policy.
+    fn publish(self: *Policies, list: []*const match.Set) void {
+        // Decided once: those kept first, those only this holds after. A policy no longer in
+        // force gains no connection, so once only this holds it, none ever will again.
+        const items = self.lingering.items;
+        var kept: usize = 0;
+        for (items, 0..) |l, i| {
+            if (l.refs.load(.acquire) == 1) continue;
+            std.mem.swap(*Applied, &items[kept], &items[i]);
+            kept += 1;
+        }
+        var n: usize = 0;
+        for (items[0..kept]) |l| {
+            if (l.valuesSet()) |v| {
+                list[n] = v;
+                n += 1;
+            }
+        }
+        self.record.setValues(self.current.valuesSet(), list[0..n]);
+        self.gpa.free(self.older);
+        self.older = list;
+        // Only now that the record no longer reads them.
+        for (items[kept..]) |l| l.release();
+        self.lingering.shrinkRetainingCapacity(kept);
     }
 };
 
@@ -2451,4 +2524,33 @@ test "a credential of the program's own on a host that is no model host goes on,
         try testing.expect(std.mem.find(u8, lines, "\"kind\":\"foreign-credential\",\"place\":\"authorization\"") != null);
         try testing.expect(std.mem.find(u8, lines, "ghp_FOREIGN") == null);
     }
+}
+
+test "every older policy a connection still holds is searched in the record until it leaves" {
+    // A, then B and C each applied while A's cut connection has not left: both give up, and a
+    // line that connection writes is still searched for A's values.
+    const h = try Harness.create(
+        \\{"computer":"c1","epoch":1,"mode":"limited","read":["api.example.com"],"roots":"r","secrets":[
+    ++ secret_k ++ "]}", null);
+    defer h.destroy();
+    const t = try TestConn.open(h, "api.example.com");
+    var hb: [4096]u8 = undefined;
+    var pb: [4096]u8 = undefined;
+    _ = try t.once(request_k, &hb, &pb);
+    // Its sockets out of the registry's reach, so a cut does not end it.
+    const reg = &h.shared.policies.registry;
+    reg.detach(&t.conn.entry, client_slot);
+    reg.detach(&t.conn.entry, upstream_slot);
+    try testing.expectError(error.TimedOut, h.apply(
+        \\{"computer":"c1","epoch":2,"mode":"limited","read":["api.example.com"],"roots":"r","secrets":[]}
+    , 50));
+    try testing.expectError(error.TimedOut, h.apply(
+        \\{"computer":"c1","epoch":3,"mode":"limited","read":["api.example.com"],"roots":"r","secrets":[]}
+    , 50));
+    h.record.write("\"kind\":\"test\",\"echo\":\"{s}\"", .{"VAL-k-0123456789abcdef"});
+    try testing.expect(std.mem.find(u8, try h.lines(), "VAL-k") == null);
+    // Once it has left, A is let go.
+    t.close();
+    try h.shared.policies.sweep();
+    try testing.expectEqual(@as(usize, 0), h.shared.policies.lingering.items.len);
 }
