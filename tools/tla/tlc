@@ -182,6 +182,16 @@ config_of() {
     config="${spec%.tla}.cfg"
   else
     config="${config%.cfg}.cfg"
+    # When SPEC is an absolute path, TLC 2.19 sets its working directory to dirname(SPEC) and
+    # resolves a relative -config against that directory rather than the caller's cwd.
+    case "$spec" in
+      /*)
+        case "$config" in
+          /*) ;;
+          *) config="$(dirname "$spec")/$config" ;;
+        esac
+        ;;
+    esac
   fi
   printf '%s\n' "$config"
 }
@@ -659,6 +669,12 @@ EOF
   cp "$workdir/NoProperty.cfg" "$workdir/NoExtCfg.cfg"
   refused_up_front decoy-config-noext 'names no PROPERTY' -config "$workdir/NoExtCfg" "$workdir/Clean.tla"
   refused_up_front extra-positional 'more than one positional argument' "$workdir/Clean.tla" "$workdir/DecoyTarget.tla"
+  # Relative -config with an absolute spec resolves inside the spec's directory, never cwd.
+  mkdir -p "$workdir/dirA" "$workdir/dirB"
+  cp "$workdir/Clean.tla" "$workdir/dirA/Clean.tla"
+  cp "$workdir/NoProperty.cfg" "$workdir/dirA/Rel.cfg"
+  cp "$workdir/Clean.cfg" "$workdir/dirB/Rel.cfg"
+  (cd "$workdir/dirB" && refused_up_front rel-config-abs-spec 'names no PROPERTY' -config Rel.cfg "$workdir/dirA/Clean.tla") || exit $?
 
   # 10. JVM flags other than heap/stack size (-Xmx*, -Xms*, -Xss*) are refused, ambient JVM env
   # vars are cleared before starting Java, and valid TLC_JAVA_OPTS actually reach the JVM.
@@ -685,7 +701,7 @@ EOF
   ! grep -q 'unbound variable' "$workdir/help.err" || die "selfcheck: -h hit unbound variable under set -u"
   grep -q 'SYNOPSIS' "$workdir/help.out" || die "selfcheck: -h did not print TLC usage"
 
-  echo "tlc selfcheck: ok (clean passed; unnamed actions, dead action, action never instantiated, dead action through INSTANCE, safety violation, safety violation under -continue and livelock caught, also under --fault-run; -deadlock, -simulate, -dfid, CHECK_DEADLOCK, no/string/bare INVARIANT, no PROPERTY, decoy -metadir .tla, and unsafe JVM flags refused; ambient JVM env vars cleared; TLC_JAVA_OPTS forwarded; --fault-run diagnostic and -h verified)"
+  echo "tlc selfcheck: ok (clean passed; unnamed actions, dead action, action never instantiated, dead action through INSTANCE, safety violation, safety violation under -continue and livelock caught, also under --fault-run; -deadlock, -simulate, -dfid, CHECK_DEADLOCK, no/string/bare INVARIANT, no PROPERTY, decoy -metadir/-dump/-config/rel-config/extra-positional, and unsafe JVM flags refused; ambient JVM env vars cleared; TLC_JAVA_OPTS forwarded; --fault-run diagnostic and -h verified)"
 }
 
 if [ "${1:-}" = "--selfcheck" ]; then
