@@ -1,0 +1,7 @@
+{
+  "asks": "What does a fork store of its parent's disk?",
+  "answer": "A fork of a computer's current running disk is a zero-copy block-sharing clone (APFS clone on a Mac, reflink on Btrfs/XFS, or qcow2 layer on ext4) and stores only what changes afterwards. A fork from an older checkpoint clones the disk and materializes the checkpoint deltas back to that checkpoint, so its upfront space is bounded by the deltas rewritten since that checkpoint. What a fork still shares is not freed when the computer it came from is dropped, and Disk shows each computer's own bytes apart from shared bytes. Because a write to a shared block on a full APFS volume fails only at flush (`ENOSPC`), the helper checks every guest flush, propagates flush `ENOSPC` back to the guest, and immediately pauses the computer and raises an alert rather than silencing the error or flushing every single guest write.",
+  "replaces": [
+    "fork-shares-disk-blocks"
+  ]
+}

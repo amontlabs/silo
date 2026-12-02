@@ -1,0 +1,8 @@
+{
+  "asks": "What rule governs a computer asking to open a link in your Mac's browser?",
+  "answer": "Opening a link in your Mac's browser is the computer's eighth channel, governed by its own boundary rule. Only `https` URLs to a public host are accepted; a closed computer opens no link. The approval ask shows the host, the decoded query string and its byte length. A `oneshot_callback` port is opened only when the link itself carries a loopback `redirect_uri`; the engine parses that port directly from the URL (never trusting a separate field from the computer) and refuses any port below 1024. Links whose decoded URL holds a secret value are dropped without entering state or the record.",
+  "needs": [
+    "mvp-api-v3",
+    "login-handling"
+  ]
+}

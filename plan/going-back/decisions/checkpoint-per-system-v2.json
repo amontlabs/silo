@@ -1,0 +1,10 @@
+{
+  "asks": "What is a checkpoint made of on each system?",
+  "answer": "A checkpoint is taken from outside the computer. Where Silo carries the disk writes (libkrun's virtio-blk write hook on Linux with one write in flight per disk, and NBD on macOS once proven), it takes copy-before-write delta checkpoints without cloning the live disk while running. A checkpoint's moment is a pointer swap between hook calls under the moment lock, copying any in-flight write's old bytes into the new delta; a checkpoint counts as taken and is shown only once `disk.raw` finishes an `F_FULLFSYNC` after its moment. Before releasing first-touch guest writes to blocks not yet copied into the open delta, the hook copies up to 16 blocks and their CRC32C index entries into the open delta (created strictly with `O_EXCL`) and issues one batched `F_FULLFSYNC` on the delta and index before letting those guest writes touch `disk.raw` (`F_BARRIERFSYNC` replaces `F_FULLFSYNC` only if physical power-cut Test C3 proves cross-file barrier ordering on APFS). Live guest flushes run in `sync = full` (`F_FULLFSYNC`). On startup, the helper flushes open deltas before booting the guest. The open checkpoint reserves space for its copies; if space runs out, the hook fails the guest write, marks nothing copied, pauses the computer, raises an alert, and leaves every existing checkpoint intact. Restores save a `before_restore` checkpoint first, apply verified CRC32C deltas onto a clone while stopped, flush, and swap with a durable effect marker. Where Silo does not carry writes, checkpoints fall back to block-sharing clones (`fork-shares-disk-blocks-v2`).",
+  "needs": [
+    "fork-shares-disk-blocks-v2"
+  ],
+  "replaces": [
+    "checkpoint-per-system"
+  ]
+}

@@ -1,0 +1,17 @@
+{
+  "asks": "What is the API contract between the engine, the Swift Mac app and the `silo` command in MVP?",
+  "answer": "One versioned definition in Zig (protocol and JSON version 2, advancing to version 3 for the C JSON `name` field; stored record lines keep version 1 with version 2 adding typed `inside` sources while v1 stays readable) drives all three surfaces of MVP: the host Unix socket (`run/engine.sock`, authenticated with nonce-challenged `LOCAL_PEERTOKEN` per `who-can-call-the-engine-v2`, binary-framed with magic, version, CRC-32C, session and request number), the C interface (`libsilo_client`) linked into the views-only Swift Mac app (opaque checked handles pinned to the engine history they opened on, explicit buffer ownership, per-call error structs, initial state snapshot and numbered event stream with `resync`), and the `silo` command on your Mac (plain text and versioned `--json` lines that emit RFC 3339 timestamps alongside nanosecond integers). Nine concept-named groups cover every MVP mechanism: `engine` (`status`, `snapshot`, `follow`), `computers` (`setup`, `list`, `get`, `start`, `stop`, `pause`, `resume`, `drop`, `ssh_info`), `network` (`set_mode`, `allow_host`, `revoke_host`, `list_hosts`), `secrets` (`add`, `list`, `attach`, `detach`, `delete`), `checkpoints` (`create`, `list`, `restore`, `fork`, `diff`), `links` (`list_pending`, `approve`, `deny`), `ports` (`list`, `open`, `close`), `record` (`query` with `after_seq`, `head`, `verify` — per computer or engine-wide when omitted / `0` in C) and `receipts` (`list`, `get`, `export` — along causal checkpoint ancestry across restores and forks; sibling spans are refused while `checkpoints.diff` compares any two). Every record line is capped strictly below page size at write time; paged reads check lines against engine-held hashes while `record.verify` and startup check full integrity. `computers.drop` takes a `before_drop` checkpoint first, and `checkpoints.restore` takes a `before_restore` checkpoint first. When approving a link with a loopback `redirect_uri`, Silo first binds the `oneshot_callback` port on `127.0.0.1` and `[::1]` (`IPV6_V6ONLY`, `SO_REUSEADDR`, never `SO_REUSEPORT`, all or nothing), opens the browser only once bound, atomically forwards at most one request matching the `redirect_uri` path and `state` without recording its query or code, answers every other request without forwarding, and holds the port until its time limit or the computer stops or restores. A peer that half-closes between frames still receives owed answers; a full engine refuses the newcomer (`engine_unreachable`) rather than closing a busy peer. Every mutating call is idempotent by caller session and request number, every refusal carries a named error, and `secrets.add` carries secret bytes only on the host call and never writes them into state, events, the log, the record, a receipt or an export. `receipts.export` runs in Zig so the Swift app and `silo receipts export` produce identical bytes (marking export bundles with `.silo-bundle`), keeping facts apart from unverified reports and program accounts. In MVP every caller runs on your Mac; the `computer` caller scope stays reserved until after MVP.",
+  "needs": [
+    "mvp-scope",
+    "engine-client",
+    "mac-app-language",
+    "silo-command-reads-the-app",
+    "one-name-per-concept",
+    "computers-are-peers",
+    "who-can-call-the-engine-v2",
+    "record-queried-with-ordinary-tools"
+  ],
+  "replaces": [
+    "mvp-api-v2"
+  ]
+}

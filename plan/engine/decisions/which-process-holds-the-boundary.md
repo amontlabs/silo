@@ -10,7 +10,7 @@ Silo is built, so agents may take it once the entries it needs are taken (`owner
 
 - The engine holds it. It costs the core touching the network, and one crash cuts every computer.
 - One boundary process for all computers. It costs every computer's secrets in one process.
-- Check: a secret is planted, and its value is searched for in the memory and the saved files of the engine and the recorder. None is found.
+- Check: a secret is planted, and its value is searched for in the saved files of the engine and the recorder, plus traces, logs and events (and engine RAM is wiped on delete and shutdown). None is found.
 
 ## Audit notes (December 2026)
 

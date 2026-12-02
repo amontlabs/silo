@@ -1,0 +1,12 @@
+{
+  "asks": "Which means give the processes and live inside events of a Linux computer?",
+  "answer": "Silo compiles a small observer directly into its locked-down Linux 6.12 kernel (`CONFIG_BLK_DEV_WRITE_MOUNTED=n` on a whole-disk root filesystem, module loading/kexec/`/dev/mem`/`/dev/port` disabled, observer and device-tree ring unbindable even by root). Tracepoints (`sched_process_fork`, `_exec`, `_exit`), VFS/page-write hooks (`fsnotify_*`, `do_page_mkwrite`), and built-in LSM hooks (mappings, `O_TMPFILE`, `connect`, `ptrace` attaches and remote memory writes, UDP first-send source port) write 64-byte records into a shared-memory ring outside guest RAM drained by `silo-helper`. Process serials use a 64-bit monotonic counter (never wrapping in 32 bits; if a record slot cannot carry a serial past `2^32 - 1`, it emits no serial and records a `gap` in the creator chain so serials are never reused). Each record carries exact keys (inode, generation, device, ext4 `i_sync_tid`) for matching against outside disk facts. Under a flood, the ring drops events and records an exact `gap` rather than slowing the computer. Everything from this ring remains a **report** (`source: \"kernel:<computer>\"`), never a fact. KASAN/KCSAN gating on Linux KVM remains before shipping.",
+  "needs": [
+    "record-speed-cost",
+    "linux-vm-engine",
+    "file-changes-from-outside-v2"
+  ],
+  "replaces": [
+    "processes-from-inside-linux"
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "asks": "Who can call the engine?",
+  "answer": "Every call to the engine is authenticated and carries where it comes from, taken from the transport and never from the call body. On macOS, the engine reads the peer audit token (`LOCAL_PEERTOKEN`) before sending a random nonce, requires the call to echo that nonce, and accepts the call only when the token read again after the call is byte-identical (defeating post-send `exec` and early-exit spoofing). Every control record line records the caller path and signing identity as a fact. Once a Developer ID certificate and hardened runtime (without `get-task-allow` or DYLD entitlements) are provisioned, the engine checks the peer against Silo's code requirement; development and ad-hoc builds record `ad_hoc` honestly and never claim hardened verification. An unauthenticated call is refused before any handler runs. A call from inside a computer is scoped to that computer and can grant it nothing more. Gating granting and destructive CLI calls behind Touch ID or `Silo.app` confirmation stays in `agents-may-do-and-who-answers` after MVP.",
+  "needs": [
+    "engine-client",
+    "engine-own-program",
+    "what-an-agent-inside-may-do"
+  ],
+  "replaces": [
+    "who-can-call-the-engine"
+  ],
+  "sets": [
+    {
+      "in": "engine/properties",
+      "id": "every-call-authenticated",
+      "says": "Every call to the engine is authenticated and carries where it comes from.",
+      "kind": "safety",
+      "check": [
+        "hostile test"
+      ],
+      "at": [
+        "engine/test/auth_hostile.zig"
+      ]
+    }
+  ]
+}

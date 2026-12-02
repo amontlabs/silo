@@ -38,3 +38,9 @@ user's turns, the system prompt and the tool results are that program's account,
 them as written by it." A receipt then keeps "Sent by the program inside" apart from "Answered by
 the provider". It changes what you see, so it is polarzero's to rule, with `what-traffic-gives` and
 `what-a-receipt-holds`.
+
+## Protocol model
+
+An agent's part, 2 December 2026. No trial: none of the four triggers of `guides/engineering.md`
+applies. Turning requests and replies into lines is a function of one process's bytes, with no
+durable step. The lines reach the record by `record-of-a-computer`'s protocol.

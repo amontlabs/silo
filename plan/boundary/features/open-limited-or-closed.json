@@ -3,8 +3,10 @@
   "what": "Each computer's network is open, limited to a list of hosts, or closed, and you open or close it in one step. Even when it is open, a computer cannot reach your Mac, your local network, your VPN or cloud metadata. The boundary records each host reached, denied attempts and bytes sent as facts, and nothing done inside the computer changes these settings.",
   "needs": [
     "computers-linux-main-on-a-mac",
-    "network-stack",
-    "network-modes",
+    "network-stack-v2",
+    "network-modes-v2",
+    "tools-the-provider-runs",
+    "foreign-credential-on-a-secret-host",
     "network-policy-by-the-user",
     "full-access-inside",
     "rules-inside-are-no-boundary",

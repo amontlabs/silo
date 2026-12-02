@@ -1,6 +1,6 @@
 {
   "name": "Forks",
-  "what": "You fork a computer, or one of its checkpoints, into a copy-on-write clone that lives its own life while the computer it came from loses nothing. The fork gets a new identity with its scheduled jobs off and no copied logins or secrets unless you say so, and never gets wider reach than its parent has.",
+  "what": "You fork a computer, or one of its checkpoints, into a copy-on-write clone that lives its own life while the computer it came from loses nothing. The fork gets a new identity with scheduled jobs off, never carries rotating subscription logins (its ext4 journal is replayed, freed blocks are punched, and accidental token copies in transcripts are scrubbed before boot), gets only the boundary-held secrets you attach, and never gets wider network reach than its parent has.",
   "needs": [
     "computers-linux-main-on-a-mac",
     "checkpoints-taken-on-their-own",
@@ -8,8 +8,8 @@
     "when-a-fork-is-made",
     "whole-computer-grain",
     "login-handling",
-    "fork-shares-disk-blocks",
-    "checkpoint-per-system"
+    "fork-shares-disk-blocks-v2",
+    "checkpoint-per-system-v2"
   ],
   "keeps": [
     "grant-needs-a-fact-or-you"
@@ -17,6 +17,5 @@
   "suggest": {
     "verdict": "take",
     "why": "A fork is how an agent tries something risky without touching its source computer, which `the-shape` names as one of the reasons for Silo."
-  },
-  "verdict": "take"
+  }
 }

@@ -1,0 +1,7 @@
+{
+  "asks": "How does the boundary read encrypted model traffic?",
+  "answer": "The boundary ends the encrypted connection to each host Silo reads: a model provider's host, a registry host a rule names, a host that gets a secret, and a host a rule asks to read. It knows the host by the name the program gives in the handshake, and each request on that connection must name the same host: one that names another gets no secret and is refused. Each computer gets its own short-lived certificate authority whose private key stays strictly in that computer's helper and never enters any computer; the computer trusts only its own authority's certificate. Silo verifies the upstream host certificate against Silo's own trust store, never the computer's, using explicit tested TLS versions and cipher settings. Every other connection passes encrypted and unread. Nothing reaches a read host unread: HTTP/3 over UDP is refused so the program falls back to TCP, and a WebSocket upgrade on a read host is inspected frame by frame (reassembling fragments across control frames, refusing masked server frames, RSV2/RSV3 and unsolicited `101`). Silo decodes `permessage-deflate` in place (bounded against decompression bombs, holding compressed bytes until decoded and searched) rather than stripping `Sec-WebSocket-Extensions`, and refuses unknown WebSocket extensions. Handshake failures on either side fail the connection and record the host and failure as facts.",
+  "replaces": [
+    "ending-the-encrypted-connection"
+  ]
+}

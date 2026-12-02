@@ -1,0 +1,18 @@
+{
+  "asks": "What carries a computer's network at the boundary?",
+  "answer": "Silo's network stack, on Linux and on macOS computers. Never Apple's NAT, which cannot apply a rule or hold a secret at the boundary. Every packet of a computer goes through the stack; if the stack stops, the computer has no network and nothing goes around it. Where the stack uses gvproxy, it is a patched copy based on upstream `main` with the short-frame fix (#781) plus Silo's patches: nothing inside a computer reaches the stack's own API, the Mac's loopback, the Mac's own addresses, or a private or link-local address that no rule names; the vfkit socket connects once, stream and hand-off sockets use bounded buffers, gVisor's `TIME_WAIT` is set to 1 s, and the link runs at MTU 65520. On libkrun, the helper holds a sized datagram `socketpair` and hands one end to gvproxy (`fd://` patch). gvproxy ends with its helper, and whenever the helper restarts gvproxy it starts it with the computer's current policy mode and epoch. Outbound sockets bind to the Mac's default-route interface so traffic never leaks onto split-tunnel VPN routes; when the Mac's default route itself is a VPN tunnel, Silo refuses to open the computer's network and says why rather than routing through the VPN. DNS, when enabled, is answered exclusively by Silo's boundary resolver (public names only; `-sealed` refuses to start without it). UDP ports, DNS queries, ping sockets and concurrent hand-off sockets are capped per computer as a bounded share of the Mac's resources.",
+  "replaces": [
+    "network-stack"
+  ],
+  "sets": [
+    {
+      "in": "engine/properties",
+      "id": "nothing-inside-reaches-the-stack",
+      "says": "Nothing inside a computer reaches a control API of the network stack, or any gateway port Silo did not open for it (only DNS on port 53 when enabled).",
+      "kind": "safety",
+      "check": [
+        "hostile test"
+      ]
+    }
+  ]
+}

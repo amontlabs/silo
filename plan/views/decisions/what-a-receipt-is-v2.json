@@ -1,0 +1,14 @@
+{
+  "asks": "What is a receipt?",
+  "answer": "A receipt is the core, unopinionated account of what happened along a causal checkpoint path: from an ancestor checkpoint to a descendant checkpoint on the same computer (across restores, keeping each restore marker line) or on a fork derived from it. Spans between checkpoints not on one ancestral path (such as sibling branches after a restore) are refused, while `checkpoints.diff` still compares any two checkpoints. Both `checkpoints.restore` (`before_restore`) and `computers.drop` (`before_drop`) take a checkpoint first so every stretch of work is receiptable. Each checkpoint line records the last sequence number of every active source before its moment, and the engine performs the exact per-source cut. Silo builds receipts strictly from the append-only record and checkpoint diffs, separating outside facts, the agent program's unverified request account, and unverified inside reports (`processes-in-the-record`), showing every gap and never filling one in. In the app, selecting a causal span scopes Record, Diff, Network and Traffic to that receipt with identical Zig-generated Copy and Export bytes; extensions can build on any receipt.",
+  "replaces": [
+    "what-a-receipt-is"
+  ],
+  "sets": [
+    {
+      "in": "words",
+      "word": "receipt",
+      "means": "The unopinionated account of what happened from an ancestor checkpoint to a descendant checkpoint on the same computer or a fork, made from the record and checkpoint diffs."
+    }
+  ]
+}

@@ -1,6 +1,6 @@
 {
   "name": "Restore",
-  "what": "You put a computer back to one of its checkpoints, and Silo first saves where you were. The disk and the agents' conversations go back to the same moment, so an agent program can take its conversation up again there. Any computer can be restored, and everything running in it goes back.",
+  "what": "You put a computer back to one of its checkpoints, and Silo first saves where you were (`before_restore`). The disk and the agents' conversations go back to the same moment while current known rotating login files are preserved across the restore so active sign-ins are not revoked, and a new kernel report count opens after draining the ring. Any computer can be restored, and everything running in it goes back.",
   "needs": [
     "checkpoints-taken-on-their-own",
     "restore-main",
@@ -12,6 +12,5 @@
   "suggest": {
     "verdict": "take",
     "why": "Putting a computer back to a checkpoint is the plain way back when an agent breaks the machine, and saving first makes the restore itself undoable."
-  },
-  "verdict": "take"
+  }
 }

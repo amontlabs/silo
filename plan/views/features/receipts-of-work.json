@@ -1,6 +1,6 @@
 {
   "name": "Receipts",
-  "what": "Request a core, unopinionated receipt between any two checkpoints of a computer, or between an ancestor checkpoint on a base computer and a checkpoint on a fork derived from it: the file diff between checkpoints, the model calls, conversation lineage and tool calls read at the boundary, the hosts reached, bytes sent and dropped packets, and any gap in the record. Unverified reports from inside (`processes-in-the-record`) are kept apart and clearly marked unverified. In the Swift Mac app, selecting a checkpoint span scopes Record, Diff, Network and Traffic to that receipt (with Copy and Export in Markdown, JSONL or a bundle, with no secret values), and `silo` prints and exports the same bytes. Extensions can build on any receipt — for example, adding promptable audits.",
+  "what": "Request a core, unopinionated receipt along any causal checkpoint path—from an ancestor checkpoint to a descendant on the same computer (across restores, keeping restore markers) or on a fork derived from it: the file diff between checkpoints, the model-call wire facts and provider replies, the hosts reached, bytes sent and dropped packets, and any gap in the record, cut per source by the engine at each checkpoint. The agent program's request contents (user turns, system prompt, tool results) and inside reports (`processes-in-the-record`) are kept apart from facts and clearly marked unverified. Both restore and drop take a checkpoint first. In the Swift Mac app, selecting a causal checkpoint span scopes Record, Diff, Network and Traffic to that receipt (with Copy and Export in Markdown, JSONL or a `.silo-bundle`-marked bundle, with no secret values), and `silo` prints and exports the same bytes. Extensions can build on any receipt.",
   "needs": [
     "silo-command",
     "mac-app",
@@ -11,7 +11,7 @@
     "checkpoints-taken-on-their-own",
     "restore-to-a-checkpoint",
     "forking-a-computer",
-    "what-a-receipt-is",
+    "what-a-receipt-is-v2",
     "kinds-look-different",
     "mac-app-language"
   ],
@@ -22,6 +22,5 @@
   "suggest": {
     "verdict": "take",
     "why": "Every checkpoint span — including from an ancestor checkpoint to a fork — produces one unopinionated, exportable core record and diff that people, agents and extensions can read."
-  },
-  "verdict": "take"
+  }
 }

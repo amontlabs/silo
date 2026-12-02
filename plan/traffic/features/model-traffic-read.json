@@ -4,9 +4,11 @@
   "needs": [
     "open-limited-or-closed",
     "agent-programs-reach-every-computer",
-    "network-stack",
+    "network-stack-v2",
     "adapters-follow-formats",
-    "ending-the-encrypted-connection"
+    "ending-the-encrypted-connection-v2",
+    "tools-the-provider-runs",
+    "foreign-credential-on-a-secret-host"
   ],
   "keeps": [
     "no-silent-change-to-traffic"

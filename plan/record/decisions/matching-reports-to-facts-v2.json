@@ -1,0 +1,12 @@
+{
+  "asks": "How is a report matched to a fact, and a process to a run?",
+  "answer": "A report is compared with a fact only by exact keys, never by nearness in time, path or host name, and only once the fact source passes the point where the fact must appear. Every restore and every fork opens a new kernel report count epoch after draining the paused guest's ring, so reused inodes or serials across a restore can never cross-match. Every outside fact stays in a third state, `\"not matched yet\"`, until the kernel ring drains past that fact's mark, then receives exactly one opinion written once beside the record (`matched`, `mismatch`, or unattributed with reason). A kernel gap accounts for an unattributed fact only when the gap falls inside that fact's count window (from the preceding checkpoint/restore/mark to the fact's mark). Name/attribute reports are folded per ext4 transaction (`i_sync_tid`); buffered/mmap content writes match at the first commit landing that file's data that is not wholly a kernel-reported raw write (handling overlayfs copy-up), and mismatch only if a reported returning sync passed without disk change. Raw writes to metadata blocks emit a `gap`. Connections match after IP reassembly by computer, boundary addresses/ports, TCP initial sequence number (handling Docker NAT) and kernel-reported UDP first-send source port; only device-egress reports can mismatch. Runs follow original fork creators; `ptrace` attaches and remote memory writes are reported and taint subsequent facts as unverified. Facts are attributed to a run (unverified) only when matched reports from processes of that run alone account for them, and are never divided across runs.",
+  "needs": [
+    "file-changes-from-outside-v2",
+    "processes-from-inside-linux-v2",
+    "sources-number-their-lines"
+  ],
+  "replaces": [
+    "matching-reports-to-facts"
+  ]
+}

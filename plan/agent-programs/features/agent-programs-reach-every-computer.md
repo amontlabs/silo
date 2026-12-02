@@ -42,3 +42,11 @@ check `silo proxy` makes have to hold against it.
 - **Who else can say yes.** The yes to the SSH include file grants every computer to come, as
   designed. Any program of your Mac user can run `silo`, so who else can answer a later ask is the
   question of `who-can-call-the-engine` (its audit notes).
+
+## Protocol model
+
+An agent's part, 2 December 2026. No trial: none of the four triggers of `guides/engineering.md`
+applies. The SSH entries file is the flushed list of computers written whole by one rename, at each
+change and at each start. `silo proxy` makes one check per connection and keeps no state. A
+connection that races a stop or a drop is a cell of `core/moves.zig`. This holds as long as the
+entries file is written atomically and computer entry names are never reused across histories (A3).

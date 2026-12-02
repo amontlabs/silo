@@ -64,3 +64,10 @@ An agent's part, 2 December 2026, from `research/2026-12-01-boundary-parsers-exp
   The threat model proposes, for MVP: a limited computer's request that turns on a tool the
   provider runs is refused, and so is a request to a model host that carries a credential other than
   this computer's placeholder or its known sign-in. polarzero's to rule.
+
+## Protocol model
+
+An agent's part, 2 December 2026. No trial: none of the four triggers of `guides/engineering.md`
+applies. The boundary reads and forwards each connection inside one process, as a parser. It holds
+no call and keeps no state a crash must recover. The policy it applies is `open-limited-or-closed`'s
+protocol.
