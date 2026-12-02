@@ -1,0 +1,97 @@
+From 95964e6ae7a4c1e3236d43d3c9f1ee72886d3345 Mon Sep 17 00:00:00 2001
+From: Silo research <research@silo.invalid>
+Date: Mon, 30 Nov 2026 23:33:49 +0100
+Subject: [PATCH 07/15] vmm: read a raw external kernel and its initrd straight
+ into guest memory
+
+load_external_kernel read a raw kernel and the initrd each into a heap buffer,
+copied it into guest memory and freed it. On macOS, malloc keeps freed large
+blocks in its cache, dirty and charged to the process: an Ubuntu 26.04 guest's
+kernel and initrd left 156.5 MiB in MALLOC_LARGE for as long as the VM ran,
+which nothing gave back (malloc_zone_pressure_relief returned 0 bytes).
+
+Read each file with read(2) directly into the guest's pages
+(read_exact_volatile_from); a file that does not fit in guest memory is now an
+error instead of a panic. Other kernel formats, which must be decompressed,
+are unchanged. Measured after booting the same guest twice each: the helper's
+phys_footprint went from 1,362-1,392 MiB to 1,195-1,217 MiB, and vmmap shows no
+MALLOC_LARGE region.
+---
+ src/libkrun/Cargo.toml         |  2 ++
+ src/libkrun/src/vmm/builder.rs | 33 ++++++++++++++++++++++++++-------
+ 2 files changed, 28 insertions(+), 7 deletions(-)
+
+diff --git a/src/libkrun/Cargo.toml b/src/libkrun/Cargo.toml
+index 14e8baca..20dd7153 100644
+--- a/src/libkrun/Cargo.toml
++++ b/src/libkrun/Cargo.toml
+@@ -59,6 +59,8 @@ zstd = "0.14.3"
+ 
+ [target.'cfg(unix)'.dependencies]
+ linux-loader = { version = "0.14.0", features = ["bzimage", "elf", "pe"] }
++# read(2) from a file straight into guest memory (the external kernel and initrd)
++vm-memory = { version = "0.18.0", default-features = false, features = ["backend-mmap", "rawfd"] }
+ nix = { version = "0.30.1", features = ["fs", "term"] }
+ 
+ [target.'cfg(target_os = "macos")'.dependencies]
+diff --git a/src/libkrun/src/vmm/builder.rs b/src/libkrun/src/vmm/builder.rs
+index 8794a811..afcecc16 100644
+--- a/src/libkrun/src/vmm/builder.rs
++++ b/src/libkrun/src/vmm/builder.rs
+@@ -1641,6 +1641,24 @@ pub fn build_microvm(
+     Ok(vmm)
+ }
+ 
++/// Reads the whole file at `path` into guest memory at `addr` with read(2) straight into the
++/// guest's pages, and returns its length. Reading it into a buffer first and copying would leave
++/// that buffer's pages charged to this process after it is freed: macOS's malloc keeps freed
++/// large blocks, still dirty, in its cache (156 MiB for Ubuntu's kernel and initrd).
++#[cfg(not(target_os = "windows"))]
++fn read_file_into_guest(
++    guest_mem: &GuestMemoryMmap,
++    path: &std::path::Path,
++    addr: GuestAddress,
++) -> io::Result<usize> {
++    let mut file = File::open(path)?;
++    let len = usize::try_from(file.metadata()?.len()).map_err(io::Error::other)?;
++    guest_mem
++        .read_exact_volatile_from(addr, &mut file, len)
++        .map_err(io::Error::other)?;
++    Ok(len)
++}
++
+ #[cfg(not(target_os = "windows"))]
+ fn load_external_kernel(
+     guest_mem: &GuestMemoryMmap,
+@@ -1658,9 +1676,8 @@ fn load_external_kernel(
+         KernelFormat::Raw => unreachable!(),
+         #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+         KernelFormat::Raw => {
+-            let data: Vec<u8> = std::fs::read(external_kernel.path.clone())
++            read_file_into_guest(guest_mem, &external_kernel.path, GuestAddress(0x8000_0000))
+                 .map_err(StartMicrovmError::RawOpenKernel)?;
+-            guest_mem.write(&data, GuestAddress(0x8000_0000)).unwrap();
+             GuestAddress(0x8000_0000)
+         }
+         #[cfg(target_arch = "x86_64")]
+@@ -1781,13 +1798,15 @@ fn load_external_kernel(
+     debug!("load_external_kernel: 0x{:x}", entry_addr.0);
+ 
+     let initrd_config = if let Some(initramfs_path) = &external_kernel.initramfs_path {
+-        let data = std::fs::read(initramfs_path).map_err(StartMicrovmError::InitrdRead)?;
+-        guest_mem
+-            .write(&data, GuestAddress(arch_mem_info.initrd_addr))
+-            .unwrap();
++        let size = read_file_into_guest(
++            guest_mem,
++            initramfs_path,
++            GuestAddress(arch_mem_info.initrd_addr),
++        )
++        .map_err(StartMicrovmError::InitrdRead)?;
+         Some(InitrdConfig {
+             address: GuestAddress(arch_mem_info.initrd_addr),
+-            size: data.len(),
++            size,
+         })
+     } else {
+         None

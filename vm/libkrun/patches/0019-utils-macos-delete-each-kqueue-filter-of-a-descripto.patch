@@ -1,0 +1,132 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Silo <silo@localhost>
+Date: Wed, 2 Dec 2026 20:01:36 +0100
+Subject: [PATCH 19/22] utils/macos: delete each kqueue filter of a descriptor
+ on its own
+
+Epoll::ctl(Delete) sent EV_DELETE for EVFILT_READ and EVFILT_WRITE in one
+kevent() call with no room for events. kevent() then stops at the first
+change that fails and applies none after it, and deleting a filter that
+is not registered fails with ENOENT. A descriptor registered for OUT only
+kept its EVFILT_WRITE after the delete, and, being writable, fired OUT for
+nobody on every wait from then on.
+
+Each filter is now deleted by its own call, so a missing one does not stop
+the other.
+---
+ src/utils/src/macos/epoll.rs | 96 +++++++++++++++++++-----------------
+ 1 file changed, 52 insertions(+), 44 deletions(-)
+
+diff --git a/src/utils/src/macos/epoll.rs b/src/utils/src/macos/epoll.rs
+index cae27154..7033893d 100644
+--- a/src/utils/src/macos/epoll.rs
++++ b/src/utils/src/macos/epoll.rs
+@@ -226,51 +226,32 @@ impl Epoll {
+                 assert_eq!(ret, 0);
+             }
+             ControlOperation::Delete => {
+-                let mut kevs: Vec<Kevent> = Vec::new();
+-                if eset.bits() == 0 {
+-                    debug!("remove fd in and out: {fd}");
+-                    kevs.push(Kevent::new(
+-                        fd as usize,
+-                        libc::EVFILT_READ,
+-                        libc::EV_DELETE,
+-                        event.u64,
+-                    ));
+-                    kevs.push(Kevent::new(
+-                        fd as usize,
+-                        libc::EVFILT_WRITE,
+-                        libc::EV_DELETE,
+-                        event.u64,
+-                    ));
+-                } else {
+-                    if eset.contains(EventSet::IN) {
+-                        debug!("remove fd in: {fd}");
+-                        kevs.push(Kevent::new(
+-                            fd as usize,
+-                            libc::EVFILT_READ,
+-                            libc::EV_DELETE,
+-                            event.u64,
+-                        ));
+-                    }
+-                    if eset.contains(EventSet::OUT) {
+-                        debug!("remove fd out: {fd}");
+-                        kevs.push(Kevent::new(
+-                            fd as usize,
+-                            libc::EVFILT_WRITE,
+-                            libc::EV_DELETE,
+-                            event.u64,
+-                        ));
+-                    }
++                // One kevent() call per filter: with no room for events, kevent() stops at the
++                // first change that fails and applies none after it. Deleting a filter that is
++                // not registered fails (ENOENT), so a batch of READ then WRITE left a WRITE-only
++                // registration in place, and the socket kept firing OUT for nobody.
++                let mut filters = Vec::new();
++                if eset.bits() == 0 || eset.contains(EventSet::IN) {
++                    debug!("remove fd in: {fd}");
++                    filters.push(libc::EVFILT_READ);
++                }
++                if eset.bits() == 0 || eset.contains(EventSet::OUT) {
++                    debug!("remove fd out: {fd}");
++                    filters.push(libc::EVFILT_WRITE);
++                }
++                for filter in filters {
++                    let kev = Kevent::new(fd as usize, filter, libc::EV_DELETE, event.u64);
++                    let _ = unsafe {
++                        libc::kevent(
++                            self.queue,
++                            &kev as *const Kevent as *const libc::kevent,
++                            1,
++                            ptr::null_mut(),
++                            0,
++                            ptr::null(),
++                        )
++                    };
+                 }
+-                let _ = unsafe {
+-                    libc::kevent(
+-                        self.queue,
+-                        kevs.as_ptr() as *const libc::kevent,
+-                        kevs.len() as i32,
+-                        ptr::null_mut(),
+-                        0,
+-                        ptr::null(),
+-                    )
+-                };
+             }
+         }
+         Ok(())
+@@ -481,4 +462,31 @@ mod tests {
+         assert_eq!(ready_events[0].data(), event_fd_1.as_raw_fd() as u64);
+         assert_eq!(ready_events[0].events(), EventSet::IN.bits());
+     }
++
++    /// Removing every filter of a socket that is registered for OUT only removes that filter:
++    /// the next registration, for IN only, sees no OUT event.
++    #[test]
++    fn delete_removes_a_write_only_registration() {
++        let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
++        let fd = a.as_raw_fd();
++        let epoll = Epoll::new().unwrap();
++        epoll
++            .ctl(
++                ControlOperation::Add,
++                fd,
++                &EpollEvent::new(EventSet::OUT, 1),
++            )
++            .unwrap();
++        epoll
++            .ctl(ControlOperation::Delete, fd, &EpollEvent::default())
++            .unwrap();
++        epoll
++            .ctl(ControlOperation::Add, fd, &EpollEvent::new(EventSet::IN, 2))
++            .unwrap();
++        let mut epoll = epoll;
++        let mut ready = vec![EpollEvent::default(); 4];
++        // Nothing to read, and no OUT registration left: wait() times out empty.
++        let n = epoll.wait(4, 0, &mut ready[..]).unwrap();
++        assert_eq!(n, 0, "an OUT registration outlived its deletion");
++    }
+ }

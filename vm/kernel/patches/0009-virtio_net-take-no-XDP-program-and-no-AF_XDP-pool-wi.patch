@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Silo <silo@localhost>
+Date: Wed, 2 Dec 2026 20:22:06 +0100
+Subject: [PATCH] virtio_net: take no XDP program and no AF_XDP pool with
+ Silo's reports
+
+The boundary's device reports the first packet of each connection in
+start_xmit(). A native XDP program's XDP_TX or XDP_REDIRECT into the
+device, and an AF_XDP socket bound to it, send packets that never pass
+there. With CONFIG_SECURITY_SILO the device refuses both; ndo_xdp_xmit
+already refuses frames when the device has no XDP program. Generic XDP
+still runs, and what it sends passes start_xmit().
+---
+ drivers/net/virtio_net.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/drivers/net/virtio_net.c b/drivers/net/virtio_net.c
+index a91dcdd..02e647c 100644
+--- a/drivers/net/virtio_net.c
++++ b/drivers/net/virtio_net.c
+@@ -5912,6 +5912,15 @@ err:
+ 
+ static int virtnet_xdp(struct net_device *dev, struct netdev_bpf *xdp)
+ {
++	/*
++	 * An XDP program's XDP_TX and XDP_REDIRECT, and an AF_XDP socket, send packets that never
++	 * pass start_xmit(), where the boundary's device reports the first packet of each
++	 * connection: with Silo's reports, the device takes neither. Generic XDP still runs, and
++	 * what it sends passes start_xmit().
++	 */
++	if (IS_ENABLED(CONFIG_SECURITY_SILO))
++		return -EOPNOTSUPP;
++
+ 	switch (xdp->command) {
+ 	case XDP_SETUP_PROG:
+ 		return virtnet_xdp_set(dev, xdp->prog, xdp->extack);

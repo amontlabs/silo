@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Silo <silo@localhost>
+Date: Wed, 2 Dec 2026 19:57:10 +0100
+Subject: [PATCH 17/22] fdt: give the guest kernel a kaslr-seed and an rng-seed
+
+/chosen carried no kaslr-seed, so an arm64 kernel booted without KASLR
+("KASLR disabled due to lack of seed") and every computer ran the same
+Image at the same addresses: an exploit written against it needed no
+address leak. Each boot now writes a fresh random kaslr-seed and 64
+bytes of rng-seed, which also feeds the kernel's entropy pool before any
+device does.
+---
+ src/devices/src/fdt/aarch64.rs | 57 ++++++++++++++++++++++++++++++++++
+ 1 file changed, 57 insertions(+)
+
+diff --git a/src/devices/src/fdt/aarch64.rs b/src/devices/src/fdt/aarch64.rs
+index 845ab999..8633a9bb 100644
+--- a/src/devices/src/fdt/aarch64.rs
++++ b/src/devices/src/fdt/aarch64.rs
+@@ -209,6 +209,18 @@ fn create_chosen_node<T: DeviceInfoForFDT + Clone + Debug>(
+     let chosen_node = fdt.begin_node("chosen")?;
+     fdt.property_string("bootargs", cmdline)?;
+ 
++    // Seeds for the guest kernel: without kaslr-seed an arm64 kernel loads at the same address
++    // on every boot ("KASLR disabled due to lack of seed"), and rng-seed feeds its entropy pool
++    // before any device does.
++    {
++        use rand::RngExt;
++        let mut rng = rand::rng();
++        fdt.property_u64("kaslr-seed", rng.random::<u64>())?;
++        let mut seed = [0u8; 64];
++        rng.fill(&mut seed[..]);
++        fdt.property("rng-seed", &seed)?;
++    }
++
+     // If we have a legacy serial device, tell the guest this is the default console.
+     // Clever guests will still switch to a better console (like virtio-console) if
+     // it becomes available later, and this gives us a good fallback.
+@@ -454,3 +466,48 @@ fn create_devices_node<T: DeviceInfoForFDT + Clone + Debug>(
+ 
+     Ok(())
+ }
++
++#[cfg(test)]
++mod chosen_seed_tests {
++    use super::*;
++
++    #[derive(Clone, Debug)]
++    struct NoDevice;
++
++    impl DeviceInfoForFDT for NoDevice {
++        fn addr(&self) -> u64 {
++            0
++        }
++        fn irq(&self) -> u32 {
++            0
++        }
++        fn length(&self) -> u64 {
++            0
++        }
++    }
++
++    fn chosen_blob() -> Vec<u8> {
++        let mut fdt = FdtWriter::new().unwrap();
++        let root = fdt.begin_node("").unwrap();
++        let devices: HashMap<(DeviceType, String), NoDevice> = HashMap::new();
++        create_chosen_node(&mut fdt, "console=hvc0", &None, &devices).unwrap();
++        fdt.end_node(root).unwrap();
++        fdt.finish().unwrap()
++    }
++
++    fn contains(hay: &[u8], needle: &[u8]) -> bool {
++        hay.windows(needle.len()).any(|w| w == needle)
++    }
++
++    /// Every boot's device tree carries a KASLR seed and an RNG seed, and they differ from one
++    /// boot to the next.
++    #[test]
++    fn chosen_carries_fresh_seeds() {
++        let (a, b) = (chosen_blob(), chosen_blob());
++        for blob in [&a, &b] {
++            assert!(contains(blob, b"kaslr-seed\0"));
++            assert!(contains(blob, b"rng-seed\0"));
++        }
++        assert_ne!(a, b);
++    }
++}

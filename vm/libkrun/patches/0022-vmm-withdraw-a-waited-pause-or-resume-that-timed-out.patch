@@ -1,0 +1,356 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Silo <silo@localhost>
+Date: Wed, 2 Dec 2026 20:09:38 +0100
+Subject: [PATCH 22/22] vmm: withdraw a waited pause or resume that timed out
+
+pause_wait and resume_wait queued the request and waited for an Ack behind
+it. On a timeout the request stayed queued, and the VM paused or resumed
+later, after its caller was told it failed.
+
+A waited request is now one message with a state under a lock: Pending,
+then either Cancelled (the caller's timeout came first; the event loop
+skips it and it never happens) or Executing then Done (the event loop took
+it first). Once taken, the caller waits for its outcome to the end, past
+its timeout: a pause or resume under way cannot be called back, and a
+timeout returned before it ended would be followed by the change. So an
+error that says the request timed out always means the VM was not changed.
+If the event loop stops while carrying a request out, its caller gets an
+error rather than waiting forever.
+---
+ src/libkrun/src/api/vmm_builder.rs |  30 ++--
+ src/libkrun/src/vmm/mod.rs         | 244 ++++++++++++++++++++++++++++-
+ src/libkrun/src/vmm/tests.rs       |   2 +-
+ 3 files changed, 256 insertions(+), 20 deletions(-)
+
+diff --git a/src/libkrun/src/api/vmm_builder.rs b/src/libkrun/src/api/vmm_builder.rs
+index 072c7b7..dff09b7 100644
+--- a/src/libkrun/src/api/vmm_builder.rs
++++ b/src/libkrun/src/api/vmm_builder.rs
+@@ -317,31 +317,35 @@ impl VmmHandle {
+     /// [`VmmHandle::pause`] only queues the request; this one waits until the event loop has
+     /// carried it out, so that what follows (a copy of the disk, for example) runs with no vCPU
+     /// executing. Devices' worker threads are not stopped: a request the guest queued before
+-    /// the pause can still complete.
++    /// the pause can still complete. A pause the event loop has not started within `timeout_ms`
++    /// is withdrawn and never happens; one it has started is waited for until it ends, so an
++    /// error never comes before a pause that still happens.
+     pub fn pause_wait(&self, timeout_ms: u32) -> Result<(), VmmError> {
+-        self.pause()?;
+-        self.ack(timeout_ms)
++        self.ctl_wait(false, timeout_ms)
+     }
+ 
+-    /// Resume the VM and return once every vCPU runs again, or fail after `timeout_ms`.
++    /// Resume the VM and return once every vCPU runs again, or fail after `timeout_ms`. A
++    /// resume that times out is withdrawn as a pause is.
+     pub fn resume_wait(&self, timeout_ms: u32) -> Result<(), VmmError> {
+-        self.resume()?;
+-        self.ack(timeout_ms)
++        self.ctl_wait(true, timeout_ms)
+     }
+ 
+-    fn ack(&self, timeout_ms: u32) -> Result<(), VmmError> {
++    fn ctl_wait(&self, resume: bool, timeout_ms: u32) -> Result<(), VmmError> {
+         #[cfg(any(target_os = "macos", target_os = "linux"))]
+         {
+-            let (tx, rx) = crossbeam_channel::bounded(1);
++            if !self.pause_supported {
++                return Err(VmmError::FeatureDisabled());
++            }
++            let req = crate::vmm::WaitedCtl::new(resume);
+             self.vm_ctl_tx
+-                .send(VmCtl::Ack(tx))
+-                .map_err(|e| VmmError::Internal(format!("ack: {e}")))?;
+-            rx.recv_timeout(std::time::Duration::from_millis(timeout_ms.into()))
+-                .map_err(|e| VmmError::Internal(format!("ack: {e}")))
++                .send(VmCtl::Waited(req.clone()))
++                .map_err(|e| VmmError::Internal(format!("vm control: {e}")))?;
++            req.wait(std::time::Duration::from_millis(timeout_ms.into()))
++                .map_err(VmmError::Internal)
+         }
+         #[cfg(target_os = "windows")]
+         {
+-            let _ = timeout_ms;
++            let _ = (resume, timeout_ms);
+             Err(VmmError::FeatureDisabled())
+         }
+     }
+diff --git a/src/libkrun/src/vmm/mod.rs b/src/libkrun/src/vmm/mod.rs
+index d2ae24b..1dc1009 100644
+--- a/src/libkrun/src/vmm/mod.rs
++++ b/src/libkrun/src/vmm/mod.rs
+@@ -229,8 +229,124 @@ enum VcpuRunState {
+ pub enum VmCtl {
+     Pause,
+     Resume,
+-    /// Answered once every request queued before it has been carried out.
+-    Ack(Sender<()>),
++    /// A pause or a resume whose caller waits for its result, and withdraws it on a timeout.
++    Waited(Arc<WaitedCtl>),
++}
++
++/// A pause or a resume a caller waits for. Its state moves `Pending` to `Cancelled` (the caller
++/// gave up first: it never happens) or `Pending` to `Executing` to `Done` (the event loop took it
++/// first: the caller waits for its outcome, however long carrying it out takes). Both moves are
++/// made under one lock, so a caller told the request timed out knows it never changes the VM.
++#[derive(Debug)]
++pub struct WaitedCtl {
++    resume: bool,
++    state: Mutex<WaitedState>,
++    changed: std::sync::Condvar,
++}
++
++#[derive(Debug)]
++enum WaitedState {
++    Pending,
++    Cancelled,
++    Executing,
++    Done(std::result::Result<(), String>),
++}
++
++/// The event loop's hold on a request it took: it records the outcome, and records a failure if
++/// it is dropped without one, so its caller is never left waiting on a request nobody carries
++/// out.
++struct WaitedRun<'a> {
++    req: &'a WaitedCtl,
++    finished: bool,
++}
++
++impl WaitedRun<'_> {
++    fn finish(mut self, result: std::result::Result<(), String>) {
++        self.req.set_done(result);
++        self.finished = true;
++    }
++}
++
++impl Drop for WaitedRun<'_> {
++    fn drop(&mut self) {
++        if !self.finished {
++            self.req
++                .set_done(Err("the event loop stopped while carrying it out".into()));
++        }
++    }
++}
++
++impl WaitedCtl {
++    /// A request to pause, or to resume when `resume` is true.
++    pub fn new(resume: bool) -> Arc<Self> {
++        Arc::new(WaitedCtl {
++            resume,
++            state: Mutex::new(WaitedState::Pending),
++            changed: std::sync::Condvar::new(),
++        })
++    }
++
++    fn lock(&self) -> std::sync::MutexGuard<'_, WaitedState> {
++        self.state.lock().unwrap_or_else(|e| e.into_inner())
++    }
++
++    /// The event loop's side, called right before it pauses or resumes: `Some` when it is to
++    /// carry the request out, `None` when the caller already gave up and nothing is to happen.
++    fn start(&self) -> Option<WaitedRun<'_>> {
++        let mut state = self.lock();
++        match *state {
++            WaitedState::Pending => {
++                *state = WaitedState::Executing;
++                Some(WaitedRun {
++                    req: self,
++                    finished: false,
++                })
++            }
++            _ => None,
++        }
++    }
++
++    fn set_done(&self, result: std::result::Result<(), String>) {
++        *self.lock() = WaitedState::Done(result);
++        self.changed.notify_all();
++    }
++
++    /// Waits for the request's outcome. If the event loop has not taken it within `timeout`, it
++    /// is cancelled and the error says it will not happen. Once the event loop has taken it, it
++    /// is waited for to the end, past `timeout`: a pause or resume already under way cannot be
++    /// called back, and an error returned before it ends would be followed by the change.
++    pub fn wait(&self, timeout: std::time::Duration) -> std::result::Result<(), String> {
++        let what = if self.resume { "resume" } else { "pause" };
++        let deadline = std::time::Instant::now() + timeout;
++        let mut state = self.lock();
++        loop {
++            match &*state {
++                WaitedState::Done(result) => {
++                    return result.clone().map_err(|e| format!("{what}: {e}"));
++                }
++                WaitedState::Cancelled => {
++                    return Err(format!(
++                        "{what}: timed out and withdrawn; it will not happen"
++                    ));
++                }
++                WaitedState::Executing => {
++                    state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
++                }
++                WaitedState::Pending => {
++                    let now = std::time::Instant::now();
++                    if now >= deadline {
++                        *state = WaitedState::Cancelled;
++                        continue;
++                    }
++                    state = self
++                        .changed
++                        .wait_timeout(state, deadline - now)
++                        .unwrap_or_else(|e| e.into_inner())
++                        .0;
++                }
++            }
++        }
++    }
+ }
+ 
+ impl Vmm {
+@@ -619,10 +735,18 @@ impl Subscriber for Vmm {
+                 let res = match req {
+                     VmCtl::Pause => self.pause(),
+                     VmCtl::Resume => self.resume(),
+-                    VmCtl::Ack(ref tx) => {
+-                        let _ = tx.send(());
+-                        Ok(())
+-                    }
++                    VmCtl::Waited(ref req) => match req.start() {
++                        Some(run) => {
++                            let res = if req.resume {
++                                self.resume()
++                            } else {
++                                self.pause()
++                            };
++                            run.finish(res.clone());
++                            res
++                        }
++                        None => Ok(()),
++                    },
+                 };
+                 if let Err(e) = res {
+                     error!("vm {req:?} failed: {e}");
+@@ -683,3 +807,111 @@ impl Subscriber for Vmm {
+         list
+     }
+ }
++
++#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
++mod waited_ctl_tests {
++    use super::WaitedCtl;
++    use std::sync::Arc;
++    use std::sync::atomic::{AtomicU32, Ordering};
++    use std::thread;
++    use std::time::{Duration, Instant};
++
++    /// Random orders of the event loop starting and the caller's timeout: exactly one wins,
++    /// and a withdrawn request is never started.
++    #[test]
++    fn exactly_one_of_start_and_timeout_wins() {
++        for _ in 0..2000 {
++            let req = WaitedCtl::new(false);
++            let other = req.clone();
++            let starter =
++                thread::spawn(move || other.start().map(|run| run.finish(Ok(()))).is_some());
++            let withdrawn = match req.wait(Duration::ZERO) {
++                Ok(()) => false,
++                Err(e) => {
++                    assert!(e.contains("withdrawn"), "{e}");
++                    true
++                }
++            };
++            let started = starter.join().unwrap();
++            assert!(
++                started != withdrawn,
++                "started={started} withdrawn={withdrawn}"
++            );
++            assert!(req.start().is_none(), "started after the outcome was known");
++        }
++    }
++
++    /// A request the event loop reaches only after the caller's timeout is never carried out,
++    /// and the caller is told so within its timeout.
++    #[test]
++    fn a_timed_out_request_never_happens_later() {
++        let req = WaitedCtl::new(false);
++        let loop_side = req.clone();
++        let event_loop = thread::spawn(move || {
++            thread::sleep(Duration::from_millis(150));
++            loop_side.start().is_some()
++        });
++        let start = Instant::now();
++        let r = req.wait(Duration::from_millis(50));
++        assert!(start.elapsed() < Duration::from_millis(140));
++        assert!(r.unwrap_err().contains("withdrawn"));
++        assert!(
++            !event_loop.join().unwrap(),
++            "the event loop carried out a withdrawn pause"
++        );
++    }
++
++    /// The event loop takes the request, then is held up past the caller's timeout before it
++    /// pauses. The caller must not return a timeout and then see the VM pause: it waits for the
++    /// pause, and once it returns nothing changes the VM any more.
++    #[test]
++    fn a_request_taken_before_the_timeout_is_waited_for_to_the_end() {
++        let req = WaitedCtl::new(false);
++        let pauses = Arc::new(AtomicU32::new(0));
++        let loop_side = req.clone();
++        let loop_pauses = pauses.clone();
++        let (taken_tx, taken_rx) = crossbeam_channel::bounded(1);
++        let event_loop = thread::spawn(move || {
++            let run = loop_side.start().expect("the request was pending");
++            taken_tx.send(()).unwrap();
++            // Descheduled between taking the request and pausing, longer than the timeout.
++            thread::sleep(Duration::from_millis(200));
++            loop_pauses.fetch_add(1, Ordering::SeqCst);
++            run.finish(Ok(()));
++        });
++        taken_rx.recv().unwrap();
++        let r = req.wait(Duration::from_millis(50));
++        let pauses_when_returned = pauses.load(Ordering::SeqCst);
++        event_loop.join().unwrap();
++        assert_eq!(r, Ok(()));
++        assert_eq!(
++            pauses_when_returned, 1,
++            "returned before the pause happened"
++        );
++        assert_eq!(
++            pauses.load(Ordering::SeqCst),
++            1,
++            "the VM changed after the call returned"
++        );
++    }
++
++    /// The event loop's failure reaches the caller, and so does an event loop that stops while
++    /// carrying a request out.
++    #[test]
++    fn a_failed_or_abandoned_request_reports_an_error() {
++        let req = WaitedCtl::new(true);
++        req.start().unwrap().finish(Err("vcpu response".into()));
++        assert_eq!(
++            req.wait(Duration::from_millis(10)),
++            Err("resume: vcpu response".into())
++        );
++
++        let req = WaitedCtl::new(false);
++        drop(req.start().unwrap());
++        assert!(
++            req.wait(Duration::from_millis(10))
++                .unwrap_err()
++                .contains("stopped")
++        );
++    }
++}
+diff --git a/src/libkrun/src/vmm/tests.rs b/src/libkrun/src/vmm/tests.rs
+index c09666d..a50c725 100644
+--- a/src/libkrun/src/vmm/tests.rs
++++ b/src/libkrun/src/vmm/tests.rs
+@@ -91,7 +91,7 @@ fn check_terminal_responses(test_name: &str, control: VmCtl) {
+     match control {
+         VmCtl::Pause => vmm.pause().unwrap(),
+         VmCtl::Resume => vmm.resume().unwrap(),
+-        VmCtl::Ack(_) => unreachable!("only pause and resume reach the vCPUs"),
++        VmCtl::Waited(_) => unreachable!("only pause and resume reach the vCPUs"),
+     }
+     panic!("VM control returned after a terminal vCPU response");
+ }

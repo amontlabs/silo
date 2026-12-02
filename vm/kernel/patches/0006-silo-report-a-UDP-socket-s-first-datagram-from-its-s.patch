@@ -1,0 +1,150 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Silo <silo@localhost>
+Date: Wed, 2 Dec 2026 20:19:42 +0100
+Subject: [PATCH 5/7] silo: report a UDP socket's first datagram from its
+ source port
+
+The boundary sees UDP flows by their source port, and the only UDP report
+was the driver's, with no process. udp_sendmsg() now reports, once the
+socket's source port is bound, the first datagram from that port: the
+process, the port and the address it went to. Later datagrams from the same
+port are not reported.
+---
+ include/linux/silo.h | 10 ++++++++++
+ net/ipv4/udp.c       |  2 ++
+ security/silo/silo.c | 32 +++++++++++++++++++++++++++++++-
+ 3 files changed, 43 insertions(+), 1 deletion(-)
+
+diff --git a/include/linux/silo.h b/include/linux/silo.h
+index d223028..5bba9a3 100644
+--- a/include/linux/silo.h
++++ b/include/linux/silo.h
+@@ -45,6 +45,7 @@ enum silo_kind {
+ 	SILO_EGRESS = 19,	/* the boundary's network device accepted a first packet */
+ 	SILO_BLKWRITE = 20,	/* a block device was written, discarded or zeroed by a process */
+ 	SILO_RAWSOCK = 21,	/* a raw or packet socket was created */
++	SILO_UDP_SEND = 22,	/* a UDP socket sent its first datagram from its source port */
+ 	/* either ring: 48 bytes of the text of the record before it */
+ 	SILO_PIECE = 31,
+ };
+@@ -94,6 +95,7 @@ u64 __silo_sync_begin(struct inode *inode);
+ void __silo_sync_end(struct inode *inode, int datasync, u64 head);
+ void __silo_cgroup_move(struct task_struct *task, struct cgroup *from, struct cgroup *to);
+ void __silo_tcp_syn(struct sock *sk, u32 isn);
++void __silo_udp_send(struct sock *sk, __be32 daddr, __be16 dport);
+ bool __silo_pkt_parse(struct sk_buff *skb, struct silo_pkt *p);
+ void __silo_pkt_emit(const struct silo_pkt *p, struct net_device *dev);
+ void __silo_blk_change(struct block_device *bdev, loff_t pos, u64 len, unsigned int op);
+@@ -189,6 +191,13 @@ static __always_inline void silo_tcp_syn(struct sock *sk, u32 isn)
+ 		__silo_tcp_syn(sk, isn);
+ }
+ 
++/* Each UDP send, once its source port is bound: the first from that port is reported. */
++static __always_inline void silo_udp_send(struct sock *sk, __be32 daddr, __be16 dport)
++{
++	if (static_branch_likely(&silo_ring_on))
++		__silo_udp_send(sk, daddr, dport);
++}
++
+ /*
+  * Called by the boundary's network driver on each packet before the device takes it: true for
+  * the first packet of a connection, which silo_pkt_emit() then reports once the device took it.
+@@ -232,6 +241,7 @@ static inline void silo_sync_end(struct inode *inode, int datasync, u64 head) {}
+ static inline void silo_cgroup_move(struct task_struct *task, struct cgroup *from,
+ 				    struct cgroup *to) {}
+ static inline void silo_tcp_syn(struct sock *sk, u32 isn) {}
++static inline void silo_udp_send(struct sock *sk, __be32 daddr, __be16 dport) {}
+ static inline bool silo_pkt_parse(struct sk_buff *skb, struct silo_pkt *p) { return false; }
+ static inline void silo_pkt_emit(const struct silo_pkt *p, struct net_device *dev) {}
+ static inline void silo_blk_change(struct block_device *bdev, loff_t pos, u64 len,
+diff --git a/net/ipv4/udp.c b/net/ipv4/udp.c
+index 22eee4f..cbe08a7 100644
+--- a/net/ipv4/udp.c
++++ b/net/ipv4/udp.c
+@@ -76,6 +76,7 @@
+ 
+ #include <linux/bpf-cgroup.h>
+ #include <linux/uaccess.h>
++#include <linux/silo.h>
+ #include <asm/ioctls.h>
+ #include <linux/memblock.h>
+ #include <linux/highmem.h>
+@@ -1198,6 +1199,7 @@ int udp_sendmsg(struct sock *sk, struct msghdr *msg, size_t len)
+ 		 */
+ 		connected = 1;
+ 	}
++	silo_udp_send(sk, daddr, dport);
+ 
+ 	ipcm_init_sk(&ipc, inet);
+ 	ipc.gso_size = READ_ONCE(up->gso_size);
+diff --git a/security/silo/silo.c b/security/silo/silo.c
+index 6304271..daf3db5 100644
+--- a/security/silo/silo.c
++++ b/security/silo/silo.c
+@@ -69,6 +69,8 @@
+  *                                       offset                                                silo_blk_op)
+  *   rawsock       the task              0               protocol     0           netns        family << 16 0
+  *                                                                                             | type
++ *   udp_send      the task              saddr |         sport |      0           netns        0            0
++ *                                       daddr << 32     dport << 16
+  *
+  * Addresses keep their network byte order in memory; ports are in host order. pser is a process
+  * serial number given at fork, never reused within a boot: the creator chain (pser of a fork's
+@@ -84,7 +86,7 @@
+  * Hooks: where the sched_process_fork, _exec and _exit tracepoints fire (direct calls, so no
+  * tracing needs to be built in); the LSM's task_alloc for the serial numbers; cgroup_migrate_execute() for cgroup moves; the VFS notification points after each
+  * namespace change, write and attribute change (include/linux/fsnotify.h); do_page_mkwrite();
+- * vfs_fsync_range(); tcp_connect(); the boundary's driver (virtio_net's start_xmit()); the block
++ * vfs_fsync_range(); tcp_connect(); udp_sendmsg(); the boundary's driver (virtio_net's start_xmit()); the block
+  * devices' write_iter, discard, secure erase and zero-out ioctls, io_uring discard command and
+  * fallocate; and the LSM hooks for writable shared mappings, O_TMPFILE, connect and the creation
+  * of raw and packet sockets.
+@@ -236,6 +238,11 @@ struct silo_task {
+ 	} last[SILO_LAST];
+ };
+ 
++/* The source port of a socket's first UDP datagram reported, + 1; 0 before any. */
++struct silo_sock {
++	u32 udp_sport;
++};
++
+ struct silo_inode {
+ 	atomic_t sync;	/* fsyncs begun on this inode: a write after one is reported again */
+ 	u32 pad;
+@@ -269,6 +276,7 @@ static DEFINE_PER_CPU(u8 [SILO_ARGV_MAX], silo_argv_buf);
+ static struct lsm_blob_sizes silo_blob_sizes __ro_after_init = {
+ 	.lbs_task = sizeof(struct silo_task),
+ 	.lbs_inode = sizeof(struct silo_inode),
++	.lbs_sock = sizeof(struct silo_sock),
+ };
+ 
+ static int __init silo_coalesce_setup(char *str)
+@@ -660,6 +668,28 @@ void __silo_tcp_syn(struct sock *sk, u32 isn)
+ 	silo_emit(SILO_RING_FILE, &r);
+ }
+ 
++/*
++ * A UDP socket's first datagram from its source port, with the address it went to: the boundary
++ * sees UDP flows by their source port, and this names the process that owns it. Later datagrams
++ * from the same port are not reported; one from a port the socket was bound to again is.
++ */
++void __silo_udp_send(struct sock *sk, __be32 daddr, __be16 dport)
++{
++	struct silo_sock *ss = sk->sk_security ? sk->sk_security + silo_blob_sizes.lbs_sock : NULL;
++	const struct inet_sock *inet = inet_sk(sk);
++	u32 sport = ntohs(inet->inet_sport);
++	struct silo_rec r = { .kind = SILO_UDP_SEND };
++
++	if (!ss || !sport || READ_ONCE(ss->udp_sport) == sport + 1)
++		return;
++	WRITE_ONCE(ss->udp_sport, sport + 1);
++	silo_actor(&r);
++	r.dev = sock_net(sk)->ns.inum;
++	r.gen = sport | (u32)ntohs(dport) << 16;
++	r.ino = (u64)(__force u32)inet->inet_saddr | (u64)(__force u32)daddr << 32;
++	silo_emit(SILO_RING_FILE, &r);
++}
++
+ /*
+  * The UDP flows each CPU's boundary device saw last, by a hash of their addresses and ports: a
+  * UDP packet is a flow's first, and reported, when its hash is not in its slot. A long flow keeps

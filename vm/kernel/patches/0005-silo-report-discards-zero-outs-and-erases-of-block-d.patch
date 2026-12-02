@@ -1,0 +1,230 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Silo <silo@localhost>
+Date: Wed, 2 Dec 2026 20:19:20 +0100
+Subject: [PATCH 4/7] silo: report discards, zero-outs and erases of block
+ devices, and raw sockets
+
+Only write_iter of a block device was reported: BLKDISCARD, BLKSECDISCARD,
+BLKZEROOUT, io_uring's discard command and fallocate's zero range and punch
+hole changed a disk with no report. Each is now a blkwrite report, with how
+in aux32, once the request is checked and before it is carried out.
+
+A raw or packet socket sends packets that neither connect nor tcp_connect()
+sees. Its creation by a process is now reported, so the host can tie the
+boundary's reports of such packets to the processes that could send them.
+---
+ block/fops.c         |  2 ++
+ block/ioctl.c        |  5 +++++
+ include/linux/silo.h | 27 +++++++++++++++++++++++----
+ security/silo/silo.c | 38 +++++++++++++++++++++++++++++++++-----
+ 4 files changed, 63 insertions(+), 9 deletions(-)
+
+diff --git a/block/fops.c b/block/fops.c
+index 8b037e8..a8143bc 100644
+--- a/block/fops.c
++++ b/block/fops.c
+@@ -850,6 +850,7 @@ static long blkdev_fallocate(struct file *file, int mode, loff_t start,
+ 	switch (mode) {
+ 	case FALLOC_FL_ZERO_RANGE:
+ 	case FALLOC_FL_ZERO_RANGE | FALLOC_FL_KEEP_SIZE:
++		silo_blk_change(bdev, start, len, SILO_BLK_ZERO);
+ 		error = truncate_bdev_range(bdev, file_to_blk_mode(file), start, end);
+ 		if (error)
+ 			goto fail;
+@@ -859,6 +860,7 @@ static long blkdev_fallocate(struct file *file, int mode, loff_t start,
+ 					     BLKDEV_ZERO_NOUNMAP);
+ 		break;
+ 	case FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE:
++		silo_blk_change(bdev, start, len, SILO_BLK_PUNCH);
+ 		error = truncate_bdev_range(bdev, file_to_blk_mode(file), start, end);
+ 		if (error)
+ 			goto fail;
+diff --git a/block/ioctl.c b/block/ioctl.c
+index f801bdd..45208e0 100644
+--- a/block/ioctl.c
++++ b/block/ioctl.c
+@@ -9,6 +9,7 @@
+ #include <linux/backing-dev.h>
+ #include <linux/fs.h>
+ #include <linux/blktrace_api.h>
++#include <linux/silo.h>
+ #include <linux/pr.h>
+ #include <linux/uaccess.h>
+ #include <linux/pagemap.h>
+@@ -140,6 +141,7 @@ static int blk_ioctl_discard(struct block_device *bdev, blk_mode_t mode,
+ 	err = blk_validate_byte_range(bdev, start, len);
+ 	if (err)
+ 		return err;
++	silo_blk_change(bdev, start, len, SILO_BLK_DISCARD);
+ 
+ 	inode_lock(bdev->bd_mapping->host);
+ 	filemap_invalidate_lock(bdev->bd_mapping);
+@@ -199,6 +201,7 @@ static int blk_ioctl_secure_erase(struct block_device *bdev, blk_mode_t mode,
+ 	if (check_add_overflow(start, len, &end) ||
+ 	    end > bdev_nr_bytes(bdev))
+ 		return -EINVAL;
++	silo_blk_change(bdev, start, len, SILO_BLK_SECURE_ERASE);
+ 
+ 	inode_lock(bdev->bd_mapping->host);
+ 	filemap_invalidate_lock(bdev->bd_mapping);
+@@ -237,6 +240,7 @@ static int blk_ioctl_zeroout(struct block_device *bdev, blk_mode_t mode,
+ 		return -EINVAL;
+ 	if (end < start)
+ 		return -EINVAL;
++	silo_blk_change(bdev, start, len, SILO_BLK_ZERO);
+ 
+ 	/* Invalidate the page cache, including dirty pages */
+ 	inode_lock(bdev->bd_mapping->host);
+@@ -805,6 +809,7 @@ static int blkdev_cmd_discard(struct io_uring_cmd *cmd,
+ 	err = blk_validate_byte_range(bdev, start, len);
+ 	if (err)
+ 		return err;
++	silo_blk_change(bdev, start, len, SILO_BLK_DISCARD);
+ 
+ 	err = filemap_invalidate_pages(bdev->bd_mapping, start,
+ 					start + len - 1, nowait);
+diff --git a/include/linux/silo.h b/include/linux/silo.h
+index 9414b91..d223028 100644
+--- a/include/linux/silo.h
++++ b/include/linux/silo.h
+@@ -43,7 +43,8 @@ enum silo_kind {
+ 	SILO_SYNC = 17,		/* fsync or fdatasync of a file returned with success */
+ 	SILO_TCP_SYN = 18,	/* a socket sent the first packet of a TCP connection */
+ 	SILO_EGRESS = 19,	/* the boundary's network device accepted a first packet */
+-	SILO_BLKWRITE = 20,	/* a block device was written through a file descriptor */
++	SILO_BLKWRITE = 20,	/* a block device was written, discarded or zeroed by a process */
++	SILO_RAWSOCK = 21,	/* a raw or packet socket was created */
+ 	/* either ring: 48 bytes of the text of the record before it */
+ 	SILO_PIECE = 31,
+ };
+@@ -58,6 +59,15 @@ enum silo_kind {
+ #define SILO_F_DROPS_MORE 0x80	/* any kind: at least the drops it carries were dropped before it */
+ #define SILO_PIECES_SHIFT 8	/* flags bits 8 to 15: how many pieces follow the record */
+ 
++/* blkwrite's aux32: how the block device was changed. */
++enum silo_blk_op {
++	SILO_BLK_WRITE = 0,		/* write() and the like */
++	SILO_BLK_DISCARD = 1,		/* BLKDISCARD, io_uring's discard command */
++	SILO_BLK_SECURE_ERASE = 2,	/* BLKSECDISCARD */
++	SILO_BLK_ZERO = 3,		/* BLKZEROOUT, fallocate(FALLOC_FL_ZERO_RANGE) */
++	SILO_BLK_PUNCH = 4,		/* fallocate(FALLOC_FL_PUNCH_HOLE) */
++};
++
+ /* What the boundary's driver keeps of a packet before handing it to the device. */
+ struct silo_pkt {
+ 	u8 v6;
+@@ -86,7 +96,7 @@ void __silo_cgroup_move(struct task_struct *task, struct cgroup *from, struct cg
+ void __silo_tcp_syn(struct sock *sk, u32 isn);
+ bool __silo_pkt_parse(struct sk_buff *skb, struct silo_pkt *p);
+ void __silo_pkt_emit(const struct silo_pkt *p, struct net_device *dev);
+-void __silo_blk_write(struct block_device *bdev, loff_t pos, size_t len);
++void __silo_blk_change(struct block_device *bdev, loff_t pos, u64 len, unsigned int op);
+ void __silo_fork(struct task_struct *parent, struct task_struct *child);
+ void __silo_exec(struct task_struct *p, pid_t old_pid, struct linux_binprm *bprm);
+ void __silo_exit(struct task_struct *p);
+@@ -195,10 +205,17 @@ static __always_inline void silo_pkt_emit(const struct silo_pkt *p, struct net_d
+ 	__silo_pkt_emit(p, dev);
+ }
+ 
+-static __always_inline void silo_blk_write(struct block_device *bdev, loff_t pos, size_t len)
++/* A process changed @len bytes of a block device at @pos, by @op (enum silo_blk_op). */
++static __always_inline void silo_blk_change(struct block_device *bdev, loff_t pos, u64 len,
++					    unsigned int op)
+ {
+ 	if (static_branch_likely(&silo_ring_on) && len)
+-		__silo_blk_write(bdev, pos, len);
++		__silo_blk_change(bdev, pos, len, op);
++}
++
++static __always_inline void silo_blk_write(struct block_device *bdev, loff_t pos, size_t len)
++{
++	silo_blk_change(bdev, pos, len, SILO_BLK_WRITE);
+ }
+ #else
+ static inline void silo_inode(unsigned int kind, struct inode *inode, struct inode *dir,
+@@ -217,6 +234,8 @@ static inline void silo_cgroup_move(struct task_struct *task, struct cgroup *fro
+ static inline void silo_tcp_syn(struct sock *sk, u32 isn) {}
+ static inline bool silo_pkt_parse(struct sk_buff *skb, struct silo_pkt *p) { return false; }
+ static inline void silo_pkt_emit(const struct silo_pkt *p, struct net_device *dev) {}
++static inline void silo_blk_change(struct block_device *bdev, loff_t pos, u64 len,
++				   unsigned int op) {}
+ static inline void silo_blk_write(struct block_device *bdev, loff_t pos, size_t len) {}
+ static inline void silo_fork(struct task_struct *parent, struct task_struct *child) {}
+ static inline void silo_exec(struct task_struct *p, pid_t old_pid, struct linux_binprm *bprm) {}
+diff --git a/security/silo/silo.c b/security/silo/silo.c
+index 367fd19..6304271 100644
+--- a/security/silo/silo.c
++++ b/security/silo/silo.c
+@@ -65,8 +65,10 @@
+  *   egress        0                     as tcp_syn      as tcp_syn   ISN or 0    ifindex      protocol     UDP: the
+  *                                                                                                          original
+  *                                                                                                          saddr | sport
+- *   blkwrite      the task              disk byte       0            0           block dev    0            length
+- *                                       offset
++ *   blkwrite      the task              disk byte       0            0           block dev    how (enum    length
++ *                                       offset                                                silo_blk_op)
++ *   rawsock       the task              0               protocol     0           netns        family << 16 0
++ *                                                                                             | type
+  *
+  * Addresses keep their network byte order in memory; ports are in host order. pser is a process
+  * serial number given at fork, never reused within a boot: the creator chain (pser of a fork's
+@@ -83,7 +85,9 @@
+  * tracing needs to be built in); the LSM's task_alloc for the serial numbers; cgroup_migrate_execute() for cgroup moves; the VFS notification points after each
+  * namespace change, write and attribute change (include/linux/fsnotify.h); do_page_mkwrite();
+  * vfs_fsync_range(); tcp_connect(); the boundary's driver (virtio_net's start_xmit()); the block
+- * devices' write_iter; and the LSM hooks for writable shared mappings, O_TMPFILE and connect.
++ * devices' write_iter, discard, secure erase and zero-out ioctls, io_uring discard command and
++ * fallocate; and the LSM hooks for writable shared mappings, O_TMPFILE, connect and the creation
++ * of raw and packet sockets.
+  */
+ 
+ #include <linux/atomic.h>
+@@ -769,9 +773,9 @@ void __silo_pkt_emit(const struct silo_pkt *p, struct net_device *dev)
+ 	silo_emit(SILO_RING_FILE, &r);
+ }
+ 
+-void __silo_blk_write(struct block_device *bdev, loff_t pos, size_t len)
++void __silo_blk_change(struct block_device *bdev, loff_t pos, u64 len, unsigned int op)
+ {
+-	struct silo_rec r = { .kind = SILO_BLKWRITE, .aux = len };
++	struct silo_rec r = { .kind = SILO_BLKWRITE, .aux = len, .aux32 = op };
+ 
+ 	if (!silo_rawblk)
+ 		return;
+@@ -929,12 +933,36 @@ static int silo_socket_connect(struct socket *sock, struct sockaddr *address, in
+ 	return 0;
+ }
+ 
++/*
++ * A raw or packet socket sends packets no connect or tcp_connect() sees, a SYN among them: its
++ * creation is reported, so the host can tie the boundary's reports of such packets to the
++ * processes that could send them.
++ */
++static int silo_socket_post_create(struct socket *sock, int family, int type, int protocol,
++				   int kern)
++{
++	struct silo_rec r = { .kind = SILO_RAWSOCK, .gen = protocol };
++
++	if (!static_branch_likely(&silo_ring_on) || kern)
++		return 0;
++	if (family != AF_PACKET &&
++	    !((family == AF_INET || family == AF_INET6) && type == SOCK_RAW))
++		return 0;
++	silo_actor(&r);
++	r.aux32 = (u32)family << 16 | (u16)type;
++	if (sock->sk)
++		r.dev = sock_net(sock->sk)->ns.inum;
++	silo_emit(SILO_RING_FILE, &r);
++	return 0;
++}
++
+ static struct security_hook_list silo_hooks[] __ro_after_init = {
+ 	LSM_HOOK_INIT(task_alloc, silo_task_alloc),
+ 	LSM_HOOK_INIT(mmap_file, silo_mmap_file),
+ 	LSM_HOOK_INIT(file_mprotect, silo_file_mprotect),
+ 	LSM_HOOK_INIT(inode_post_create_tmpfile, silo_inode_post_create_tmpfile),
+ 	LSM_HOOK_INIT(socket_connect, silo_socket_connect),
++	LSM_HOOK_INIT(socket_post_create, silo_socket_post_create),
+ };
+ 
+ static const struct lsm_id silo_lsmid = {

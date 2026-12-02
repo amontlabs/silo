@@ -1,0 +1,113 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Silo <silo@localhost>
+Date: Wed, 2 Dec 2026 19:47:34 +0100
+Subject: [PATCH 21/22] forwarder: release a ping's packet on every path that
+ drops it
+
+The ICMP forwarder returned without DecRef when the dial filter refused a
+ping, when its transport header was too short, and when it was not an echo
+request. The garbage collector frees such a packet, but its buffer never
+goes back to the pool.
+---
+ pkg/services/forwarder/icmp.go           |  5 ++
+ pkg/services/forwarder/icmp_refs_test.go | 61 ++++++++++++++++++++++++
+ 2 files changed, 66 insertions(+)
+ create mode 100644 pkg/services/forwarder/icmp_refs_test.go
+
+diff --git a/pkg/services/forwarder/icmp.go b/pkg/services/forwarder/icmp.go
+index f88e3ac4..e5e04776 100644
+--- a/pkg/services/forwarder/icmp.go
++++ b/pkg/services/forwarder/icmp.go
+@@ -45,6 +45,9 @@ func ICMP(s *stack.Stack, nat map[tcpip.Address]tcpip.Address, natLock *sync.Mut
+ 		if filter != nil {
+ 			if err := filter(dialRequest("icmp", r.ID().LocalAddress, localAddress, 0)); err != nil {
+ 				log.Debugf("dial filter refused icmp %s: %v", localAddress, err)
++				if pkt := r.Packet(); pkt != nil {
++					pkt.DecRef()
++				}
+ 				return
+ 			}
+ 		}
+@@ -71,6 +74,7 @@ func ICMP(s *stack.Stack, nat map[tcpip.Address]tcpip.Address, natLock *sync.Mut
+ 		transportHeader := pkt.TransportHeader().Slice()
+ 		if len(transportHeader) < header.ICMPv4MinimumSize {
+ 			log.Warningf("Dropping ICMP packet from VM (packet too short)")
++			pkt.DecRef()
+ 			return
+ 		}
+ 
+@@ -78,6 +82,7 @@ func ICMP(s *stack.Stack, nat map[tcpip.Address]tcpip.Address, natLock *sync.Mut
+ 		if icmpHeader.Type() != header.ICMPv4Echo {
+ 			// Not a PING, drop it
+ 			log.Warningf("Dropping ICMP packet from VM (type %d, not Echo Request)", icmpHeader.Type())
++			pkt.DecRef()
+ 			return
+ 		}
+ 
+diff --git a/pkg/services/forwarder/icmp_refs_test.go b/pkg/services/forwarder/icmp_refs_test.go
+new file mode 100644
+index 00000000..e9f32edf
+--- /dev/null
++++ b/pkg/services/forwarder/icmp_refs_test.go
+@@ -0,0 +1,61 @@
++package forwarder
++
++import (
++	"errors"
++	"sync"
++	"testing"
++
++	"github.com/containers/gvisor-tap-vsock/pkg/types"
++	"gvisor.dev/gvisor/pkg/tcpip"
++	"gvisor.dev/gvisor/pkg/tcpip/header"
++	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
++	"gvisor.dev/gvisor/pkg/tcpip/stack"
++	"gvisor.dev/gvisor/pkg/tcpip/transport/icmp"
++)
++
++// Every packet the ICMP forwarder takes and does not forward is given back to the buffer pool:
++// after HandlePacket, the packet holds as many references as before it.
++func TestICMPDropsReleaseThePacket(t *testing.T) {
++	s := stack.New(stack.Options{
++		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
++		TransportProtocols: []stack.TransportProtocolFactory{icmp.NewProtocol4},
++	})
++	defer s.Close()
++	guest := tcpip.AddrFrom4([4]byte{192, 168, 127, 2})
++	server := tcpip.AddrFrom4([4]byte{203, 0, 113, 7})
++	refuse := func(types.DialRequest) error { return errors.New("refused") }
++
++	cases := []struct {
++		name   string
++		filter func(types.DialRequest) error
++		icmpT  header.ICMPv4Type
++		thl    int
++	}{
++		{"refused by the dial filter", refuse, header.ICMPv4Echo, header.ICMPv4MinimumSize},
++		{"not an echo request", nil, header.ICMPv4Timestamp, header.ICMPv4MinimumSize},
++		{"transport header too short", nil, header.ICMPv4Echo, 4},
++	}
++	for _, c := range cases {
++		pkt := echoRequest(guest, server, 1, 1)
++		if _, ok := pkt.NetworkHeader().Consume(header.IPv4MinimumSize); !ok {
++			t.Fatal("network header")
++		}
++		h, ok := pkt.TransportHeader().Consume(c.thl)
++		if !ok {
++			t.Fatal("transport header")
++		}
++		if c.thl >= header.ICMPv4MinimumSize {
++			header.ICMPv4(h).SetType(c.icmpT)
++		}
++		pkt.NetworkPacketInfo.LocalAddressTemporary = true
++		before := pkt.ReadRefs()
++		f := ICMP(s, map[tcpip.Address]tcpip.Address{}, &sync.Mutex{}, false, c.filter)
++		if !f.HandlePacket(stack.TransportEndpointID{LocalAddress: server, RemoteAddress: guest}, pkt) {
++			t.Fatalf("%s: packet not taken", c.name)
++		}
++		if after := pkt.ReadRefs(); after != before {
++			t.Errorf("%s: %d references before, %d after", c.name, before, after)
++		}
++		pkt.DecRef()
++	}
++}

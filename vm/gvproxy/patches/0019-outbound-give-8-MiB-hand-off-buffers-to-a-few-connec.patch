@@ -1,0 +1,281 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Silo <silo@localhost>
+Date: Wed, 2 Dec 2026 19:46:09 +0100
+Subject: [PATCH 19/22] outbound: give 8 MiB hand-off buffers to a few
+ connections only
+
+Every handed-off connection asked 8 MiB send and receive buffers. A guest
+that sends into connections whose far end stops reading fills them, and
+with no bound on connections it could pin as much of the Mac's socket
+memory as it opened connections for. Now at most -handoff-large-buffers
+connections at once (4 by default, 64 MiB in all) get 8 MiB, the others
+64 KiB; a connection gives its slot back when it is closed. With
+-max-tcp-relays this bounds what one computer's hand-off can hold.
+---
+ cmd/gvproxy/config.go          |  3 ++
+ cmd/gvproxy/config_test.go     |  3 +-
+ pkg/outbound/handoff.go        | 50 ++++++++++++++++++++++++--
+ pkg/outbound/handoff_test.go   | 65 ++++++++++++++++++++++++++++++++++
+ pkg/transport/buffers.go       | 10 ++++--
+ pkg/types/configuration.go     |  5 +++
+ pkg/virtualnetwork/services.go |  1 +
+ 7 files changed, 131 insertions(+), 6 deletions(-)
+
+diff --git a/cmd/gvproxy/config.go b/cmd/gvproxy/config.go
+index 78a65fff..f36d81ca 100644
+--- a/cmd/gvproxy/config.go
++++ b/cmd/gvproxy/config.go
+@@ -62,6 +62,7 @@ type GvproxyArgs struct {
+ 	maxPings           int
+ 	maxDNSLookups      int
+ 	maxTCPRelays       int
++	handoffLarge       int
+ 	closed             bool
+ }
+ 
+@@ -169,6 +170,7 @@ func GvproxyArgParse(flagSet *flag.FlagSet, args *GvproxyArgs, argv []string) (*
+ 	flagSet.IntVar(&args.maxPings, "max-pings", 0, "Most pings of the guest waiting for a reply at once (default 64)")
+ 	flagSet.IntVar(&args.maxDNSLookups, "max-dns-lookups", 0, "Most DNS queries waiting on the upstream at once; more are answered SERVFAIL (default 128)")
+ 	flagSet.IntVar(&args.maxTCPRelays, "max-tcp-relays", 0, "Most TCP connections of the guest relayed or handed off at once; more are reset (default 1024)")
++	flagSet.IntVar(&args.handoffLarge, "handoff-large-buffers", 0, "Most handed-off connections with 8 MiB socket buffers at once; the others get 64 KiB (default 4)")
+ 	flagSet.BoolVar(&args.sealed, "sealed", false, "Shorthand: -no-gateway-api -no-host-loopback -outbound-deny private,host,host-networks")
+ 	flagSet.BoolVar(&args.closed, "closed", false, "Shorthand: -sealed, -outbound-deny all and -dns-upstream none. Forwards into the guest still work")
+ 	if err := flagSet.Parse(argv); err != nil {
+@@ -310,6 +312,7 @@ func GvproxyConfigure(config *GvproxyConfig, args *GvproxyArgs, version string)
+ 		{"max-pings", args.maxPings, &config.Stack.MaxPingsInFlight},
+ 		{"max-dns-lookups", args.maxDNSLookups, &config.Stack.MaxDNSLookups},
+ 		{"max-tcp-relays", args.maxTCPRelays, &config.Stack.MaxTCPRelays},
++		{"handoff-large-buffers", args.handoffLarge, &config.Stack.HandoffLargeBuffers},
+ 	} {
+ 		if m.n < 0 {
+ 			return config, fmt.Errorf("-%s: %d is negative", m.name, m.n)
+diff --git a/cmd/gvproxy/config_test.go b/cmd/gvproxy/config_test.go
+index 8ed7c21a..169659d1 100644
+--- a/cmd/gvproxy/config_test.go
++++ b/cmd/gvproxy/config_test.go
+@@ -969,7 +969,7 @@ func TestMaxFlags(t *testing.T) {
+ 	var cnf GvproxyConfig
+ 	var args GvproxyArgs
+ 	_, err := GvproxyArgParse(flag.NewFlagSet(os.Args[0], flag.ContinueOnError), &args,
+-		[]string{"-max-udp-flows", "256", "-max-pings", "16", "-max-dns-lookups", "32", "-max-tcp-relays", "100"})
++		[]string{"-max-udp-flows", "256", "-max-pings", "16", "-max-dns-lookups", "32", "-max-tcp-relays", "100", "-handoff-large-buffers", "2"})
+ 	require.NoError(t, err)
+ 	_, err = GvproxyConfigure(&cnf, &args, "testing")
+ 	require.NoError(t, err)
+@@ -977,6 +977,7 @@ func TestMaxFlags(t *testing.T) {
+ 	assert.Equal(t, 16, cnf.Stack.MaxPingsInFlight)
+ 	assert.Equal(t, 32, cnf.Stack.MaxDNSLookups)
+ 	assert.Equal(t, 100, cnf.Stack.MaxTCPRelays)
++	assert.Equal(t, 2, cnf.Stack.HandoffLargeBuffers)
+ 
+ 	var cnf2 GvproxyConfig
+ 	var args2 GvproxyArgs
+diff --git a/pkg/outbound/handoff.go b/pkg/outbound/handoff.go
+index 3a75c880..9cf5e95c 100644
+--- a/pkg/outbound/handoff.go
++++ b/pkg/outbound/handoff.go
+@@ -7,8 +7,10 @@ import (
+ 	"fmt"
+ 	"net"
+ 	"net/netip"
++	"sync"
+ 	"time"
+ 
++	"github.com/containers/gvisor-tap-vsock/pkg/limit"
+ 	"github.com/containers/gvisor-tap-vsock/pkg/transport"
+ 	"github.com/containers/gvisor-tap-vsock/pkg/types"
+ )
+@@ -37,6 +39,50 @@ func ProxyHeaderV2(src, dst netip.AddrPort) []byte {
+ 	return append(h, addrs...)
+ }
+ 
++// HandoffLargeBufferSize and HandoffSmallBufferSize are the send and receive buffers of a
++// handed-off connection. macOS's 8 KiB default bounds each one: 6.7 Gbit/s out of the computer
++// with it, 29.1 with 8 MiB on both ends. But a guest that sends into a connection whose far end
++// stops reading fills both, and with 8 MiB each a few hundred connections pin gigabytes of the
++// host's socket memory. So only HandoffLargeBuffers' maximum of connections at once get the
++// large size, and the others the small one.
++const (
++	HandoffLargeBufferSize = transport.StreamBufferSize
++	HandoffSmallBufferSize = 64 << 10
++
++	// DefaultHandoffLargeBuffers is the default of HandoffLargeBuffers' maximum: 64 MiB of
++	// buffers at most, sent and received.
++	DefaultHandoffLargeBuffers = 4
++)
++
++// HandoffLargeBuffers counts the handed-off connections that hold large buffers.
++var HandoffLargeBuffers = limit.New(DefaultHandoffLargeBuffers)
++
++// largeBufferConn gives its large-buffer slot back when it is closed.
++type largeBufferConn struct {
++	*net.UnixConn
++	once sync.Once
++}
++
++func (c *largeBufferConn) Close() error {
++	c.once.Do(HandoffLargeBuffers.Release)
++	return c.UnixConn.Close()
++}
++
++// sizeHandoffBuffers gives conn large buffers while HandoffLargeBuffers allows, and small ones
++// otherwise. The listener sizes its own end.
++func sizeHandoffBuffers(conn net.Conn) net.Conn {
++	uc, ok := conn.(*net.UnixConn)
++	if !ok {
++		return conn
++	}
++	if HandoffLargeBuffers.Take() {
++		transport.SetStreamBuffersTo(uc, HandoffLargeBufferSize)
++		return &largeBufferConn{UnixConn: uc}
++	}
++	transport.SetStreamBuffersTo(uc, HandoffSmallBufferSize)
++	return uc
++}
++
+ // Handoff returns a dialer, for types.Configuration.DialTCP, that opens no
+ // connection to the destination. It connects to the unix socket at path and
+ // writes a PROXY protocol v2 header with the guest's address and the
+@@ -49,9 +95,7 @@ func Handoff(path string) func(context.Context, netip.AddrPort, types.DialReques
+ 		if err != nil {
+ 			return nil, err
+ 		}
+-		// macOS's 8 KiB default bounds each handed-off connection: 6.7 Gbit/s out of the
+-		// computer with it, 29.1 with 8 MiB on both ends. The listener sizes its own end.
+-		transport.SetStreamBuffers(conn)
++		conn = sizeHandoffBuffers(conn)
+ 		if deadline, ok := ctx.Deadline(); ok {
+ 			_ = conn.SetWriteDeadline(deadline)
+ 		}
+diff --git a/pkg/outbound/handoff_test.go b/pkg/outbound/handoff_test.go
+index 3abe59cc..48ed0972 100644
+--- a/pkg/outbound/handoff_test.go
++++ b/pkg/outbound/handoff_test.go
+@@ -6,6 +6,7 @@ import (
+ 	"net"
+ 	"net/netip"
+ 	"path/filepath"
++	"syscall"
+ 	"time"
+ 
+ 	"github.com/containers/gvisor-tap-vsock/pkg/types"
+@@ -99,4 +100,68 @@ var _ = ginkgo.Describe("Handoff", func() {
+ 			gomega.Expect(HandoffFilter(r)).To(gomega.MatchError(ErrHandoffTCPOnly))
+ 		}
+ 	})
++
++	ginkgo.It("gives large buffers to at most HandoffLargeBuffers connections at once", func() {
++		old := HandoffLargeBuffers.Max()
++		HandoffLargeBuffers.SetMax(2)
++		defer HandoffLargeBuffers.SetMax(old)
++		path := filepath.Join(ginkgo.GinkgoT().TempDir(), "handoff.sock")
++		ln, err := net.Listen("unix", path)
++		gomega.Expect(err).ToNot(gomega.HaveOccurred())
++		defer ln.Close()
++		go func() {
++			for {
++				c, err := ln.Accept()
++				if err != nil {
++					return
++				}
++				defer c.Close()
++			}
++		}()
++		sndbuf := func(c net.Conn) int {
++			var uc *net.UnixConn
++			switch v := c.(type) {
++			case *largeBufferConn:
++				uc = v.UnixConn
++			case *net.UnixConn:
++				uc = v
++			}
++			raw, err := uc.SyscallConn()
++			gomega.Expect(err).ToNot(gomega.HaveOccurred())
++			var n int
++			gomega.Expect(raw.Control(func(fd uintptr) {
++				n, err = syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF)
++			})).To(gomega.Succeed())
++			gomega.Expect(err).ToNot(gomega.HaveOccurred())
++			return n
++		}
++		dial := func() net.Conn {
++			conn, err := Handoff(path)(context.Background(), source, req)
++			gomega.Expect(err).ToNot(gomega.HaveOccurred())
++			return conn
++		}
++		var conns []net.Conn
++		large := 0
++		for i := 0; i < 6; i++ {
++			c := dial()
++			conns = append(conns, c)
++			if sndbuf(c) > HandoffSmallBufferSize {
++				large++
++			}
++		}
++		gomega.Expect(large).To(gomega.Equal(2))
++		gomega.Expect(HandoffLargeBuffers.Used()).To(gomega.Equal(2))
++
++		// Closing a large one, even twice, frees exactly one slot.
++		gomega.Expect(conns[0].Close()).To(gomega.Succeed())
++		_ = conns[0].Close()
++		gomega.Expect(HandoffLargeBuffers.Used()).To(gomega.Equal(1))
++		c := dial()
++		conns = append(conns, c)
++		gomega.Expect(sndbuf(c)).To(gomega.BeNumerically(">", HandoffSmallBufferSize))
++		for _, c := range conns[1:] {
++			c.Close()
++		}
++		gomega.Expect(HandoffLargeBuffers.Used()).To(gomega.Equal(0))
++	})
+ })
+diff --git a/pkg/transport/buffers.go b/pkg/transport/buffers.go
+index cd96b87b..dbee5a87 100644
+--- a/pkg/transport/buffers.go
++++ b/pkg/transport/buffers.go
+@@ -11,10 +11,16 @@ const StreamBufferSize = 8 << 20
+ // SetStreamBuffers gives a unix stream connection StreamBufferSize buffers. Other connections,
+ // and a size the system refuses, are left as they are.
+ func SetStreamBuffers(conn net.Conn) {
++	SetStreamBuffersTo(conn, StreamBufferSize)
++}
++
++// SetStreamBuffersTo gives a unix stream connection send and receive buffers of size bytes.
++// Other connections, and a size the system refuses, are left as they are.
++func SetStreamBuffersTo(conn net.Conn, size int) {
+ 	uc, ok := conn.(*net.UnixConn)
+ 	if !ok {
+ 		return
+ 	}
+-	_ = uc.SetWriteBuffer(StreamBufferSize)
+-	_ = uc.SetReadBuffer(StreamBufferSize)
++	_ = uc.SetWriteBuffer(size)
++	_ = uc.SetReadBuffer(size)
+ }
+diff --git a/pkg/types/configuration.go b/pkg/types/configuration.go
+index 184541bd..05e976ac 100644
+--- a/pkg/types/configuration.go
++++ b/pkg/types/configuration.go
+@@ -106,6 +106,11 @@ type Configuration struct {
+ 	MaxDNSLookups    int `yaml:"maxDNSLookups,omitempty"`
+ 	MaxTCPRelays     int `yaml:"maxTCPRelays,omitempty"`
+ 
++	// HandoffLargeBuffers is how many handed-off connections at once get
++	// 8 MiB socket buffers; the others get 64 KiB. Zero keeps the default.
++	// See outbound.HandoffLargeBuffers.
++	HandoffLargeBuffers int `yaml:"handoffLargeBuffers,omitempty"`
++
+ 	// DialFilter, when set, is consulted before every connection the
+ 	// forwarders open for the guest. A non-nil error refuses it: TCP answers
+ 	// the guest with a reset, UDP and ICMP are dropped.
+diff --git a/pkg/virtualnetwork/services.go b/pkg/virtualnetwork/services.go
+index c3bc5892..0a0efe99 100644
+--- a/pkg/virtualnetwork/services.go
++++ b/pkg/virtualnetwork/services.go
+@@ -40,6 +40,7 @@ func addServices(configuration *types.Configuration, s *stack.Stack, ipPool *tap
+ 	setMax(forwarder.PingsInFlight, configuration.MaxPingsInFlight)
+ 	setMax(forwarder.TCPRelays, configuration.MaxTCPRelays)
+ 	setMax(dns.Lookups, configuration.MaxDNSLookups)
++	setMax(outbound.HandoffLargeBuffers, configuration.HandoffLargeBuffers)
+ 	if configuration.EgressDefaultRouteOnly {
+ 		forwarder.EgressControl, forwarder.EgressCheck = outbound.BindToDefault, outbound.CheckRoute
+ 	}

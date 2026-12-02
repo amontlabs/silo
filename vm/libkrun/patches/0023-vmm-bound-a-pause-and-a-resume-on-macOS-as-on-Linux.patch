@@ -1,0 +1,375 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Silo <silo@localhost>
+Date: Wed, 2 Dec 2026 20:53:59 +0100
+Subject: [PATCH 23/23] vmm: bound a pause and a resume on macOS as on Linux
+
+On macOS, Vmm::pause and Vmm::resume waited for each vCPU's answer with
+no bound, so a vCPU stuck in a device handler held pause_wait and
+resume_wait, which wait for a pause or resume the event loop started,
+forever. Each vCPU now has VCPU_RESPONSE_TIMEOUT (1 s), as on Linux.
+
+A pause a vCPU does not answer in time is undone: every vCPU asked to
+pause is resumed without advancing its vtimer, so the vCPUs' counters stay
+in step, and the error says the VM was left running. A resume cannot be
+undone: its error says so, and the VM counts as running.
+
+The vCPUs answer on one channel each, so a late answer would be read as
+the answer to the next pause or resume. Each handle counts the answers it
+still owes and drops them before reading the next one.
+---
+ src/libkrun/src/api/vmm_builder.rs  |   8 +-
+ src/libkrun/src/vmm/macos/vstate.rs |  86 +++++++++++++++++-
+ src/libkrun/src/vmm/mod.rs          | 130 ++++++++++++++++++++++------
+ 3 files changed, 191 insertions(+), 33 deletions(-)
+
+diff --git a/src/libkrun/src/api/vmm_builder.rs b/src/libkrun/src/api/vmm_builder.rs
+index dff09b7..39fe471 100644
+--- a/src/libkrun/src/api/vmm_builder.rs
++++ b/src/libkrun/src/api/vmm_builder.rs
+@@ -319,13 +319,17 @@ impl VmmHandle {
+     /// executing. Devices' worker threads are not stopped: a request the guest queued before
+     /// the pause can still complete. A pause the event loop has not started within `timeout_ms`
+     /// is withdrawn and never happens; one it has started is waited for until it ends, so an
+-    /// error never comes before a pause that still happens.
++    /// error never comes before a pause that still happens. Once started, it ends within about a
++    /// second for each vCPU: a vCPU that does not answer in a second makes the pause fail and be
++    /// undone, leaving the VM running.
+     pub fn pause_wait(&self, timeout_ms: u32) -> Result<(), VmmError> {
+         self.ctl_wait(false, timeout_ms)
+     }
+ 
+     /// Resume the VM and return once every vCPU runs again, or fail after `timeout_ms`. A
+-    /// resume that times out is withdrawn as a pause is.
++    /// resume the event loop has not started in time is withdrawn as a pause is. Once started, it
++    /// ends within about a second for each vCPU; a vCPU that does not answer in time makes it
++    /// fail, and that vCPU still runs again when it answers.
+     pub fn resume_wait(&self, timeout_ms: u32) -> Result<(), VmmError> {
+         self.ctl_wait(true, timeout_ms)
+     }
+diff --git a/src/libkrun/src/vmm/macos/vstate.rs b/src/libkrun/src/vmm/macos/vstate.rs
+index d5d9a64..111dbff 100644
+--- a/src/libkrun/src/vmm/macos/vstate.rs
++++ b/src/libkrun/src/vmm/macos/vstate.rs
+@@ -12,14 +12,15 @@ use std::io;
+ use std::ops::Range;
+ use std::result;
+ use std::sync::Arc;
++use std::sync::atomic::{AtomicU32, Ordering};
+ use std::thread;
+-use std::time::Duration;
++use std::time::{Duration, Instant};
+ 
+ use super::super::{FC_EXIT_CODE_GENERIC_ERROR, FC_EXIT_CODE_OK};
+ use crate::vmm::vmm_config::machine_config::CpuFeaturesTemplate;
+ 
+ use arch::ArchMemoryInfo;
+-use crossbeam_channel::{Receiver, Sender, after, select, unbounded};
++use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, after, select, unbounded};
+ use devices::legacy::VcpuList;
+ use hvf::{HvfVcpu, HvfVm, VcpuExit, Vcpus};
+ use utils::eventfd::EventFd;
+@@ -728,6 +729,8 @@ pub struct VcpuHandle {
+     event_sender: Sender<VcpuEvent>,
+     response_receiver: Receiver<VcpuResponse>,
+     hvf_id: u64,
++    /// Answers to pauses and resumes this vCPU still owes from waits that ended without them.
++    owed: AtomicU32,
+ }
+ 
+ impl VcpuHandle {
+@@ -741,6 +744,7 @@ impl VcpuHandle {
+             event_sender,
+             response_receiver,
+             hvf_id,
++            owed: AtomicU32::new(0),
+         }
+     }
+ 
+@@ -759,6 +763,33 @@ impl VcpuHandle {
+     pub fn response_receiver(&self) -> &Receiver<VcpuResponse> {
+         &self.response_receiver
+     }
++
++    /// The answer to the pause or resume last sent, waited for up to `timeout`. The answers the
++    /// vCPU still owes from earlier waits that timed out come first on the channel: they are
++    /// taken and dropped, so a late answer is never read as the answer to a later event. On a
++    /// timeout the awaited answer is owed in turn.
++    pub fn answer(&self, timeout: Duration) -> result::Result<VcpuResponse, RecvTimeoutError> {
++        let deadline = Instant::now() + timeout;
++        loop {
++            match self.response_receiver.recv_deadline(deadline) {
++                Ok(VcpuResponse::Paused | VcpuResponse::Resumed)
++                    if self.owed.load(Ordering::Acquire) > 0 =>
++                {
++                    self.owed.fetch_sub(1, Ordering::AcqRel);
++                }
++                Err(RecvTimeoutError::Timeout) => {
++                    self.owed.fetch_add(1, Ordering::AcqRel);
++                    return Err(RecvTimeoutError::Timeout);
++                }
++                other => return other,
++            }
++        }
++    }
++
++    /// Records that the vCPU will answer an event sent to it whose answer nobody waits for.
++    pub fn owe(&self) {
++        self.owed.fetch_add(1, Ordering::AcqRel);
++    }
+ }
+ 
+ enum VcpuEmulation {
+@@ -773,8 +804,6 @@ enum VcpuEmulation {
+ 
+ #[cfg(test)]
+ mod tests {
+-    #[cfg(target_arch = "x86_64")]
+-    use crossbeam_channel::RecvTimeoutError;
+     use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+     #[cfg(target_arch = "x86_64")]
+     use std::time::Duration;
+@@ -1162,4 +1191,53 @@ mod tests {
+             Err(RecvTimeoutError::Timeout)
+         );
+     }
++
++    fn test_handle() -> (VcpuHandle, Sender<VcpuResponse>) {
++        let (event_sender, _events) = unbounded();
++        let (responses, response_receiver) = unbounded();
++        let handle = VcpuHandle::new(event_sender, response_receiver, 0, thread::spawn(|| {}));
++        (handle, responses)
++    }
++
++    /// A pause whose answer did not come in time, undone by a resume nobody waits for: the
++    /// vCPU's late Paused and Resumed are not read as the answer to the next pause.
++    #[test]
++    fn a_late_answer_is_not_read_as_a_later_one() {
++        let (h, responses) = test_handle();
++        let t = Duration::from_millis(20);
++        assert_eq!(h.answer(t), Err(RecvTimeoutError::Timeout));
++        h.owe();
++        responses.send(VcpuResponse::Paused).unwrap();
++        responses.send(VcpuResponse::Resumed).unwrap();
++        // The next pause's own answer: the late ones before it are dropped, and nothing is
++        // left on the channel once it is read.
++        responses.send(VcpuResponse::Paused).unwrap();
++        assert_eq!(h.answer(t), Ok(VcpuResponse::Paused));
++        assert!(h.response_receiver().is_empty());
++    }
++
++    /// A resume that waits while a late Paused arrives does not take it for its answer.
++    #[test]
++    fn a_late_pause_is_not_read_as_a_resume() {
++        let (h, responses) = test_handle();
++        h.owe();
++        responses.send(VcpuResponse::Paused).unwrap();
++        responses.send(VcpuResponse::Resumed).unwrap();
++        assert_eq!(
++            h.answer(Duration::from_millis(20)),
++            Ok(VcpuResponse::Resumed)
++        );
++    }
++
++    /// A vCPU that exits answers at once, whatever it still owes.
++    #[test]
++    fn an_exit_is_never_dropped() {
++        let (h, responses) = test_handle();
++        h.owe();
++        responses.send(VcpuResponse::Exited(3)).unwrap();
++        assert_eq!(
++            h.answer(Duration::from_millis(20)),
++            Ok(VcpuResponse::Exited(3))
++        );
++    }
+ }
+diff --git a/src/libkrun/src/vmm/mod.rs b/src/libkrun/src/vmm/mod.rs
+index 1dc1009..5481b46 100644
+--- a/src/libkrun/src/vmm/mod.rs
++++ b/src/libkrun/src/vmm/mod.rs
+@@ -46,7 +46,6 @@ use std::io;
+ use std::os::unix::io::AsRawFd;
+ use std::sync::atomic::{AtomicI32, Ordering};
+ use std::sync::{Arc, Mutex};
+-#[cfg(any(target_os = "linux", target_os = "windows"))]
+ use std::time::Duration;
+ #[cfg(target_os = "windows")]
+ use utils::windows::AsRawFd;
+@@ -211,7 +210,8 @@ pub struct Vmm {
+     pub(crate) paused_counter: Option<u64>,
+ }
+ 
+-#[cfg(target_os = "linux")]
++/// How long each vCPU has to answer a pause or a resume.
++#[cfg(any(target_os = "linux", target_os = "macos"))]
+ const VCPU_RESPONSE_TIMEOUT: Duration = Duration::from_secs(1);
+ 
+ #[cfg(target_os = "linux")]
+@@ -314,7 +314,9 @@ impl WaitedCtl {
+     /// Waits for the request's outcome. If the event loop has not taken it within `timeout`, it
+     /// is cancelled and the error says it will not happen. Once the event loop has taken it, it
+     /// is waited for to the end, past `timeout`: a pause or resume already under way cannot be
+-    /// called back, and an error returned before it ends would be followed by the change.
++    /// called back, and an error returned before it ends would be followed by the change. That
++    /// end is bounded: [`Vmm::pause`] and [`Vmm::resume`] give each vCPU
++    /// `VCPU_RESPONSE_TIMEOUT` to answer, and their error says what state the VM is left in.
+     pub fn wait(&self, timeout: std::time::Duration) -> std::result::Result<(), String> {
+         let what = if self.resume { "resume" } else { "pause" };
+         let deadline = std::time::Instant::now() + timeout;
+@@ -411,28 +413,68 @@ impl Vmm {
+     /// Freeze every vCPU at an instruction boundary. Reversible via [`Vmm::resume`];
+     /// the guest's virtual counter is held so timers don't fire en masse on wake.
+     /// Idempotent: pausing an already-paused VM is a no-op.
++    ///
++    /// Each vCPU has `VCPU_RESPONSE_TIMEOUT` to answer. When one does not, the pause is undone:
++    /// every vCPU asked to pause is resumed, without advancing its vtimer so that the vCPUs'
++    /// counters stay in step, and the error says the VM was left running. A vCPU that answers
++    /// late pauses, then resumes at once.
+     #[cfg(target_os = "macos")]
+     pub fn pause(&mut self) -> std::result::Result<(), String> {
+         use crate::vmm::vstate::{VcpuEvent, VcpuResponse};
+         if self.paused {
+             return Ok(());
+         }
++        let n = self.vcpus_handles.len();
++        let mut failure = None;
++        let mut sent = 0;
+         for h in &self.vcpus_handles {
+-            h.send_event(VcpuEvent::Pause)
+-                .map_err(|e| format!("vcpu pause event: {e:?}"))?;
+-            hvf::vcpu_request_exit(h.hvf_id()).map_err(|e| format!("vcpu_request_exit: {e:?}"))?;
++            if let Err(e) = h.send_event(VcpuEvent::Pause) {
++                failure = Some(format!("vcpu pause event: {e:?}"));
++                break;
++            }
++            sent += 1;
++            if let Err(e) = hvf::vcpu_request_exit(h.hvf_id()) {
++                failure = Some(format!("vcpu_request_exit: {e:?}"));
++                break;
++            }
+         }
+-        for h in &self.vcpus_handles {
+-            match h.response_receiver().recv() {
+-                Ok(VcpuResponse::Paused) => {}
+-                Ok(VcpuResponse::Reset) => {
+-                    self.stop_guest(self.reset_exit_code.unwrap_or(FC_EXIT_CODE_OK));
++        // The vCPUs whose answer was taken, or counted as owed by `answer`.
++        let mut settled = 0;
++        if failure.is_none() {
++            for i in 0..n {
++                let answer = self.vcpus_handles[i].answer(VCPU_RESPONSE_TIMEOUT);
++                settled = i + 1;
++                match answer {
++                    Ok(VcpuResponse::Paused) => {}
++                    Ok(VcpuResponse::Reset) => {
++                        self.stop_guest(self.reset_exit_code.unwrap_or(FC_EXIT_CODE_OK));
++                    }
++                    Ok(VcpuResponse::Exited(code)) => self.stop_guest(code),
++                    Ok(other) => {
++                        failure = Some(format!("vcpu {i}: unexpected response: {other:?}"));
++                        break;
++                    }
++                    Err(e) => {
++                        failure = Some(format!(
++                            "vcpu {i} did not pause within {VCPU_RESPONSE_TIMEOUT:?}: {e}"
++                        ));
++                        break;
++                    }
+                 }
+-                Ok(VcpuResponse::Exited(code)) => self.stop_guest(code),
+-                Ok(other) => return Err(format!("unexpected vcpu response: {other:?}")),
+-                Err(e) => return Err(format!("vcpu response: {e:?}")),
+             }
+         }
++        if let Some(e) = failure {
++            let asked = &self.vcpus_handles[..sent];
++            for h in asked.iter().skip(settled) {
++                h.owe();
++            }
++            for h in asked {
++                if h.send_event(VcpuEvent::Resume(0)).is_ok() {
++                    h.owe();
++                }
++            }
++            return Err(format!("{e}; the VM was left running"));
++        }
+         self.paused_at = unsafe { hvf::mach_absolute_time() };
+         self.paused = true;
+         Ok(())
+@@ -441,30 +483,64 @@ impl Vmm {
+     /// Wake every vCPU previously frozen by [`Vmm::pause`], advancing the vtimer
+     /// offset by the time spent paused. Idempotent: resuming a running VM is a
+     /// no-op.
++    ///
++    /// Each vCPU has `VCPU_RESPONSE_TIMEOUT` to answer. A resume cannot be undone: when a vCPU
++    /// does not answer in time, the error says so, and the VM counts as running, since every
++    /// vCPU asked to resume runs again once it answers.
+     #[cfg(target_os = "macos")]
+     pub fn resume(&mut self) -> std::result::Result<(), String> {
+         use crate::vmm::vstate::{VcpuEvent, VcpuResponse};
+         if !self.paused {
+             return Ok(());
+         }
++        let n = self.vcpus_handles.len();
+         let paused_ticks = unsafe { hvf::mach_absolute_time() }.saturating_sub(self.paused_at);
++        let mut failure = None;
++        let mut sent = 0;
+         for h in &self.vcpus_handles {
+-            h.send_event(VcpuEvent::Resume(paused_ticks))
+-                .map_err(|e| format!("vcpu resume event: {e:?}"))?;
+-        }
+-        for h in &self.vcpus_handles {
+-            match h.response_receiver().recv() {
+-                Ok(VcpuResponse::Resumed) => {}
+-                Ok(VcpuResponse::Reset) => {
+-                    self.stop_guest(self.reset_exit_code.unwrap_or(FC_EXIT_CODE_OK));
++            if let Err(e) = h.send_event(VcpuEvent::Resume(paused_ticks)) {
++                failure = Some(format!("vcpu resume event: {e:?}"));
++                break;
++            }
++            sent += 1;
++        }
++        let mut settled = 0;
++        if failure.is_none() {
++            for i in 0..n {
++                let answer = self.vcpus_handles[i].answer(VCPU_RESPONSE_TIMEOUT);
++                settled = i + 1;
++                match answer {
++                    Ok(VcpuResponse::Resumed) => {}
++                    Ok(VcpuResponse::Reset) => {
++                        self.stop_guest(self.reset_exit_code.unwrap_or(FC_EXIT_CODE_OK));
++                    }
++                    Ok(VcpuResponse::Exited(code)) => self.stop_guest(code),
++                    Ok(other) => {
++                        failure = Some(format!("vcpu {i}: unexpected response: {other:?}"));
++                        break;
++                    }
++                    Err(e) => {
++                        failure = Some(format!(
++                            "vcpu {i} did not resume within {VCPU_RESPONSE_TIMEOUT:?}: {e}"
++                        ));
++                        break;
++                    }
+                 }
+-                Ok(VcpuResponse::Exited(code)) => self.stop_guest(code),
+-                Ok(other) => return Err(format!("unexpected vcpu response: {other:?}")),
+-                Err(e) => return Err(format!("vcpu response: {e:?}")),
+             }
+         }
+-        self.paused = false;
+-        Ok(())
++        for h in self.vcpus_handles[..sent].iter().skip(settled) {
++            h.owe();
++        }
++        if sent > 0 {
++            self.paused = false;
++        }
++        match failure {
++            None => Ok(()),
++            Some(e) if sent > 0 => Err(format!(
++                "{e}; the VM runs again as each vCPU asked to resume answers"
++            )),
++            Some(e) => Err(e),
++        }
+     }
+ 
+     #[cfg(target_os = "linux")]

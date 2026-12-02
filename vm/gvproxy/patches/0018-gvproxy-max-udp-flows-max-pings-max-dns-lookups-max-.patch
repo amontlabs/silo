@@ -1,0 +1,806 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Silo <silo@localhost>
+Date: Wed, 2 Dec 2026 19:45:24 +0100
+Subject: [PATCH 18/22] gvproxy: -max-udp-flows, -max-pings, -max-dns-lookups,
+ -max-tcp-relays
+
+One gvproxy serves one computer, and every computer on a Mac shares its
+16,384 ephemeral ports and its socket memory: a bound per gvproxy lets 16
+computers take every port. Each bound is now a flag the embedder sets to
+this computer's share of one budget per Mac, with the former constants as
+defaults (1,024 UDP flows, 64 pings, 128 lookups).
+
+TCP connections relayed or handed off had no bound at all: each holds a
+host socket and its buffers until it ends. Past -max-tcp-relays (1,024 by
+default), a new connection is reset before anything is opened on the host.
+A host connection is now also closed when the guest side's endpoint cannot
+be created.
+---
+ cmd/gvproxy/config.go                 |  25 ++++
+ cmd/gvproxy/config_test.go            |  22 +++
+ pkg/limit/limit.go                    |  44 ++++++
+ pkg/limit/limit_test.go               |  72 +++++++++
+ pkg/services/dns/dns.go               |  20 +--
+ pkg/services/dns/limits_test.go       |  84 +++++++++++
+ pkg/services/forwarder/icmp.go        |  20 +--
+ pkg/services/forwarder/limits_test.go | 204 ++++++++++++++++++++++++++
+ pkg/services/forwarder/tcp.go         |  16 ++
+ pkg/services/forwarder/udp.go         |  24 +--
+ pkg/types/configuration.go            |  11 ++
+ pkg/virtualnetwork/services.go        |  12 ++
+ 12 files changed, 522 insertions(+), 32 deletions(-)
+ create mode 100644 pkg/limit/limit.go
+ create mode 100644 pkg/limit/limit_test.go
+ create mode 100644 pkg/services/dns/limits_test.go
+ create mode 100644 pkg/services/forwarder/limits_test.go
+
+diff --git a/cmd/gvproxy/config.go b/cmd/gvproxy/config.go
+index f1bba4ed..78a65fff 100644
+--- a/cmd/gvproxy/config.go
++++ b/cmd/gvproxy/config.go
+@@ -58,6 +58,10 @@ type GvproxyArgs struct {
+ 	outboundDeny       arrayFlags
+ 	outboundHandoff    string
+ 	sealed             bool
++	maxUDPFlows        int
++	maxPings           int
++	maxDNSLookups      int
++	maxTCPRelays       int
+ 	closed             bool
+ }
+ 
+@@ -161,6 +165,10 @@ func GvproxyArgParse(flagSet *flag.FlagSet, args *GvproxyArgs, argv []string) (*
+ 	flagSet.Var(&args.dnsUpstream, "dns-upstream", "DNS server (ip:port) asked for names outside gvproxy's own zones, instead of the host's resolver; repeatable. \"none\" refuses those names")
+ 	flagSet.Var(&args.outboundDeny, "outbound-deny", "Destinations no outbound TCP, UDP or ICMP of the guest may reach: an address, a CIDR, private, host, host-networks or all; repeatable or separated by commas")
+ 	flagSet.StringVar(&args.outboundHandoff, "outbound-handoff", "", "Unix socket path: hand every outbound TCP connection of the guest to it after a PROXY protocol v2 header, dial nothing, drop outbound UDP and ICMP")
++	flagSet.IntVar(&args.maxUDPFlows, "max-udp-flows", 0, "Most UDP flows of the guest holding a host socket at once; this computer's share of the host's ephemeral ports (default 1024)")
++	flagSet.IntVar(&args.maxPings, "max-pings", 0, "Most pings of the guest waiting for a reply at once (default 64)")
++	flagSet.IntVar(&args.maxDNSLookups, "max-dns-lookups", 0, "Most DNS queries waiting on the upstream at once; more are answered SERVFAIL (default 128)")
++	flagSet.IntVar(&args.maxTCPRelays, "max-tcp-relays", 0, "Most TCP connections of the guest relayed or handed off at once; more are reset (default 1024)")
+ 	flagSet.BoolVar(&args.sealed, "sealed", false, "Shorthand: -no-gateway-api -no-host-loopback -outbound-deny private,host,host-networks")
+ 	flagSet.BoolVar(&args.closed, "closed", false, "Shorthand: -sealed, -outbound-deny all and -dns-upstream none. Forwards into the guest still work")
+ 	if err := flagSet.Parse(argv); err != nil {
+@@ -293,6 +301,23 @@ func GvproxyConfigure(config *GvproxyConfig, args *GvproxyArgs, version string)
+ 	if args.noHostLoopback {
+ 		config.NoHostLoopback = true
+ 	}
++	for _, m := range []struct {
++		name string
++		n    int
++		dst  *int
++	}{
++		{"max-udp-flows", args.maxUDPFlows, &config.Stack.MaxUDPFlows},
++		{"max-pings", args.maxPings, &config.Stack.MaxPingsInFlight},
++		{"max-dns-lookups", args.maxDNSLookups, &config.Stack.MaxDNSLookups},
++		{"max-tcp-relays", args.maxTCPRelays, &config.Stack.MaxTCPRelays},
++	} {
++		if m.n < 0 {
++			return config, fmt.Errorf("-%s: %d is negative", m.name, m.n)
++		}
++		if m.n > 0 {
++			*m.dst = m.n
++		}
++	}
+ 	config.Stack.OutboundDeny = append(config.Stack.OutboundDeny, args.outboundDeny...)
+ 	if args.outboundHandoff != "" {
+ 		config.Stack.OutboundHandoff = args.outboundHandoff
+diff --git a/cmd/gvproxy/config_test.go b/cmd/gvproxy/config_test.go
+index 2813cfa0..8ed7c21a 100644
+--- a/cmd/gvproxy/config_test.go
++++ b/cmd/gvproxy/config_test.go
+@@ -963,3 +963,25 @@ func TestSealedAndClosed(t *testing.T) {
+ 	assert.Contains(t, closed.Stack.OutboundDeny, "all")
+ 	assert.Equal(t, []string{"none"}, closed.Stack.DNSUpstream)
+ }
++
++func TestMaxFlags(t *testing.T) {
++	t.Parallel()
++	var cnf GvproxyConfig
++	var args GvproxyArgs
++	_, err := GvproxyArgParse(flag.NewFlagSet(os.Args[0], flag.ContinueOnError), &args,
++		[]string{"-max-udp-flows", "256", "-max-pings", "16", "-max-dns-lookups", "32", "-max-tcp-relays", "100"})
++	require.NoError(t, err)
++	_, err = GvproxyConfigure(&cnf, &args, "testing")
++	require.NoError(t, err)
++	assert.Equal(t, 256, cnf.Stack.MaxUDPFlows)
++	assert.Equal(t, 16, cnf.Stack.MaxPingsInFlight)
++	assert.Equal(t, 32, cnf.Stack.MaxDNSLookups)
++	assert.Equal(t, 100, cnf.Stack.MaxTCPRelays)
++
++	var cnf2 GvproxyConfig
++	var args2 GvproxyArgs
++	_, err = GvproxyArgParse(flag.NewFlagSet(os.Args[0], flag.ContinueOnError), &args2, []string{"-max-udp-flows", "-1"})
++	require.NoError(t, err)
++	_, err = GvproxyConfigure(&cnf2, &args2, "testing")
++	require.Error(t, err)
++}
+diff --git a/pkg/limit/limit.go b/pkg/limit/limit.go
+new file mode 100644
+index 00000000..562241cf
+--- /dev/null
++++ b/pkg/limit/limit.go
+@@ -0,0 +1,44 @@
++// Package limit counts what the guest holds on the host of one kind (UDP
++// flows, pings in flight, DNS lookups, TCP relays) and refuses past a
++// maximum. One gvproxy serves one computer, so each maximum is that
++// computer's share of what the host can give all of them: the embedder sets
++// it with gvproxy's -max-* flags.
++package limit
++
++import "sync/atomic"
++
++// Limit is a count with a maximum.
++type Limit struct {
++	max  atomic.Int64
++	used atomic.Int64
++}
++
++// New returns a Limit with maximum n.
++func New(n int) *Limit {
++	l := &Limit{}
++	l.SetMax(n)
++	return l
++}
++
++// SetMax changes the maximum. What is already held stays held; a lower
++// maximum refuses new takes until the count is below it.
++func (l *Limit) SetMax(n int) { l.max.Store(int64(n)) }
++
++// Max is the maximum.
++func (l *Limit) Max() int { return int(l.max.Load()) }
++
++// Take counts one more holder, or reports false and counts nothing when the
++// maximum is reached.
++func (l *Limit) Take() bool {
++	if l.used.Add(1) > l.max.Load() {
++		l.used.Add(-1)
++		return false
++	}
++	return true
++}
++
++// Release gives back what one successful Take counted.
++func (l *Limit) Release() { l.used.Add(-1) }
++
++// Used is the count of holders now.
++func (l *Limit) Used() int { return int(l.used.Load()) }
+diff --git a/pkg/limit/limit_test.go b/pkg/limit/limit_test.go
+new file mode 100644
+index 00000000..38490ba8
+--- /dev/null
++++ b/pkg/limit/limit_test.go
+@@ -0,0 +1,72 @@
++package limit
++
++import (
++	"math/rand"
++	"sync"
++	"testing"
++)
++
++// Random sequences of Take, Release and SetMax against a plain counter: after every step the
++// count equals the model's, and a Take succeeds exactly when the model is below its maximum.
++func TestLimitAgainstModel(t *testing.T) {
++	r := rand.New(rand.NewSource(1))
++	for seq := 0; seq < 200; seq++ {
++		maxN := r.Intn(8)
++		l, used := New(maxN), 0
++		for step := 0; step < 500; step++ {
++			switch op := r.Intn(10); {
++			case op < 5:
++				want := used < maxN
++				if got := l.Take(); got != want {
++					t.Fatalf("seq %d step %d: Take = %v with %d of %d used", seq, step, got, used, maxN)
++				}
++				if want {
++					used++
++				}
++			case op < 9:
++				if used > 0 {
++					l.Release()
++					used--
++				}
++			default:
++				maxN = r.Intn(8)
++				l.SetMax(maxN)
++			}
++			if l.Used() != used {
++				t.Fatalf("seq %d step %d: Used = %d, model %d", seq, step, l.Used(), used)
++			}
++		}
++	}
++}
++
++// Many goroutines taking at once never hold more than the maximum.
++func TestLimitConcurrentTakes(t *testing.T) {
++	l := New(10)
++	var wg sync.WaitGroup
++	var mu sync.Mutex
++	held, peak := 0, 0
++	for i := 0; i < 64; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			for j := 0; j < 1000; j++ {
++				if l.Take() {
++					mu.Lock()
++					held++
++					if held > peak {
++						peak = held
++					}
++					mu.Unlock()
++					mu.Lock()
++					held--
++					mu.Unlock()
++					l.Release()
++				}
++			}
++		}()
++	}
++	wg.Wait()
++	if peak > 10 || l.Used() != 0 {
++		t.Fatalf("peak %d, used at end %d", peak, l.Used())
++	}
++}
+diff --git a/pkg/services/dns/dns.go b/pkg/services/dns/dns.go
+index 59d68857..f7f4accd 100644
+--- a/pkg/services/dns/dns.go
++++ b/pkg/services/dns/dns.go
+@@ -14,6 +14,7 @@ import (
+ 	"sync/atomic"
+ 
+ 	"github.com/containers/gvisor-tap-vsock/pkg/apilog"
++	"github.com/containers/gvisor-tap-vsock/pkg/limit"
+ 	"github.com/containers/gvisor-tap-vsock/pkg/types"
+ 	"github.com/miekg/dns"
+ 	log "github.com/sirupsen/logrus"
+@@ -46,23 +47,22 @@ type dnsHandler struct {
+ 	refuseUpstream bool
+ }
+ 
+-// MaxUpstreamLookups bounds the queries being answered at once. Each may wait
+-// on the upstream, holding a host socket for every query Go's resolver sends
+-// (A and AAAA together), for its whole timeout: past the bound, a query is
+-// answered SERVFAIL at once.
+-const MaxUpstreamLookups = 128
++// DefaultMaxUpstreamLookups is the default of Lookups' maximum.
++const DefaultMaxUpstreamLookups = 128
+ 
+-var lookupSlots = make(chan struct{}, MaxUpstreamLookups)
++// Lookups bounds the queries being answered at once. Each may wait on the upstream resolver for
++// its whole timeout and holds a goroutine and host sockets meanwhile (Go's resolver opens one per
++// query it sends, A and AAAA apart). A query past the bound is answered SERVFAIL at once.
++var Lookups = limit.New(DefaultMaxUpstreamLookups)
+ 
+ func (h *dnsHandler) handle(w dns.ResponseWriter, r *dns.Msg, responseMessageSize int) {
+ 	m := new(dns.Msg)
+ 	m.SetReply(r)
+ 	m.RecursionAvailable = true
+-	select {
+-	case lookupSlots <- struct{}{}:
++	if Lookups.Take() {
+ 		h.addAnswers(m)
+-		<-lookupSlots
+-	default:
++		Lookups.Release()
++	} else {
+ 		m.Rcode = dns.RcodeServerFailure
+ 	}
+ 	edns0 := r.IsEdns0()
+diff --git a/pkg/services/dns/limits_test.go b/pkg/services/dns/limits_test.go
+new file mode 100644
+index 00000000..37bd168a
+--- /dev/null
++++ b/pkg/services/dns/limits_test.go
+@@ -0,0 +1,84 @@
++package dns
++
++// With -dns-upstream, every name no zone holds is looked up at the upstream through Go's
++// resolver, which opens a host UDP socket per query it sends, and the DNS library serves every
++// datagram in a goroutine of its own. The upstream here is a socket on 127.0.0.1 that never
++// answers.
++
++import (
++	"fmt"
++	"net"
++	"os"
++	"testing"
++	"time"
++
++	"github.com/miekg/dns"
++)
++
++func openFDs(t *testing.T) int {
++	// Readdirnames, not ReadDir: on macOS the entries of /dev/fd cannot all be stat'ed.
++	f, err := os.Open("/dev/fd")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer f.Close()
++	names, err := f.Readdirnames(-1)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return len(names)
++}
++
++// 500 queries for names no zone holds, sent without waiting for answers: at most Lookups'
++// maximum wait on the upstream at once, each with its A and AAAA queries.
++func TestLookupsBounded(t *testing.T) {
++	hole, err := net.ListenPacket("udp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer hole.Close()
++	go func() {
++		b := make([]byte, 2048)
++		for {
++			if _, _, err := hole.ReadFrom(b); err != nil {
++				return
++			}
++		}
++	}()
++	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	s, err := NewWithUpstreamServers(pc, ln, nil, []string{hole.LocalAddr().String()})
++	if err != nil {
++		t.Fatal(err)
++	}
++	go func() { _ = s.Serve() }()
++	defer pc.Close()
++	defer ln.Close()
++	c, err := net.Dial("udp", pc.LocalAddr().String())
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer c.Close()
++	time.Sleep(200 * time.Millisecond)
++	before := openFDs(t)
++	for i := 0; i < 500; i++ {
++		m := new(dns.Msg)
++		m.SetQuestion(fmt.Sprintf("n%d.example.com.", i), dns.TypeA)
++		b, _ := m.Pack()
++		if _, err := c.Write(b); err != nil {
++			t.Fatal(err)
++		}
++	}
++	time.Sleep(1500 * time.Millisecond)
++	held := openFDs(t) - before
++	t.Logf("dns: 500 queries to an upstream that never answers -> +%d host fds, %d lookups", held, Lookups.Used())
++	if held > 2*Lookups.Max()+16 || Lookups.Used() > Lookups.Max() {
++		t.Fatalf("the guest's DNS queries hold %d host sockets, bound %d lookups", held, Lookups.Max())
++	}
++}
+diff --git a/pkg/services/forwarder/icmp.go b/pkg/services/forwarder/icmp.go
+index 4653a088..f88e3ac4 100644
+--- a/pkg/services/forwarder/icmp.go
++++ b/pkg/services/forwarder/icmp.go
+@@ -4,6 +4,7 @@ import (
+ 	"net/netip"
+ 	"sync"
+ 
++	"github.com/containers/gvisor-tap-vsock/pkg/limit"
+ 	"github.com/containers/gvisor-tap-vsock/pkg/types"
+ 	log "github.com/sirupsen/logrus"
+ 	"gvisor.dev/gvisor/pkg/tcpip"
+@@ -16,10 +17,12 @@ type Forwarder struct {
+ 	stack   *stack.Stack
+ }
+ 
+-// MaxPingsInFlight bounds the guest's pings waiting for a reply on the host.
+-const MaxPingsInFlight = 64
++// DefaultMaxPingsInFlight is the default of PingsInFlight's maximum.
++const DefaultMaxPingsInFlight = 64
+ 
+-var pingSlots = make(chan struct{}, MaxPingsInFlight)
++// PingsInFlight bounds the guest's pings waiting for a reply on the host. Each holds a host ICMP
++// socket and a goroutine until its reply or 5 s.
++var PingsInFlight = limit.New(DefaultMaxPingsInFlight)
+ 
+ func ICMP(s *stack.Stack, nat map[tcpip.Address]tcpip.Address, natLock *sync.Mutex, ec2MetadataAccess bool, filter func(types.DialRequest) error) *Forwarder {
+ 	return NewForwarder(s, func(r *ICMPForwarderRequest) {
+@@ -79,17 +82,14 @@ func ICMP(s *stack.Stack, nat map[tcpip.Address]tcpip.Address, natLock *sync.Mut
+ 		}
+ 
+ 		// This is a PING request - forward it using unprivileged ICMP sockets.
+-		// Each holds a host socket and a goroutine until its reply or 5 s: past
+-		// MaxPingsInFlight, a ping is dropped as a lost packet.
+-		select {
+-		case pingSlots <- struct{}{}:
+-		default:
+-			log.Debugf("ping to %s dropped: %d pings already in flight", localAddress, MaxPingsInFlight)
++		// Past PingsInFlight, a ping is dropped as a lost packet.
++		if !PingsInFlight.Take() {
++			log.Debugf("ping to %s dropped: %d pings already in flight", localAddress, PingsInFlight.Max())
+ 			pkt.DecRef()
+ 			return
+ 		}
+ 		go func() {
+-			defer func() { <-pingSlots }()
++			defer PingsInFlight.Release()
+ 			handlePingRequest(s, r, localAddress, icmpHeader, pkt)
+ 		}()
+ 	})
+diff --git a/pkg/services/forwarder/limits_test.go b/pkg/services/forwarder/limits_test.go
+new file mode 100644
+index 00000000..a90c42cb
+--- /dev/null
++++ b/pkg/services/forwarder/limits_test.go
+@@ -0,0 +1,204 @@
++package forwarder
++
++// Each test drives a forwarder through a gVisor stack built as gvproxy's virtual network builds
++// it, and checks one bound on what the guest holds on the host. The guest sends to the host's
++// address, which the NAT here turns into 127.0.0.2: macOS routes it to lo0 and drops it, so no
++// packet leaves the machine and nothing answers.
++
++import (
++	"context"
++	"net"
++	"net/netip"
++	"os"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/containers/gvisor-tap-vsock/pkg/types"
++	"gvisor.dev/gvisor/pkg/buffer"
++	"gvisor.dev/gvisor/pkg/tcpip"
++	"gvisor.dev/gvisor/pkg/tcpip/checksum"
++	"gvisor.dev/gvisor/pkg/tcpip/header"
++	"gvisor.dev/gvisor/pkg/tcpip/link/loopback"
++	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
++	"gvisor.dev/gvisor/pkg/tcpip/stack"
++	"gvisor.dev/gvisor/pkg/tcpip/transport/icmp"
++	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
++	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
++)
++
++var (
++	limGuest   = tcpip.AddrFrom4([4]byte{192, 168, 127, 2})
++	limGateway = tcpip.AddrFrom4([4]byte{192, 168, 127, 1})
++	limHost    = tcpip.AddrFrom4([4]byte{192, 168, 127, 254})
++	limNowhere = tcpip.AddrFrom4([4]byte{127, 0, 0, 2})
++	limServer  = tcpip.AddrFrom4([4]byte{203, 0, 113, 7})
++)
++
++func openFDs(t *testing.T) int {
++	// Readdirnames, not ReadDir: on macOS the entries of /dev/fd cannot all be stat'ed.
++	f, err := os.Open("/dev/fd")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer f.Close()
++	names, err := f.Readdirnames(-1)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return len(names)
++}
++
++// limStack is gvproxy's stack in small: the gateway's address, spoofing and promiscuous mode and
++// a default route. install sets the transport handlers.
++func limStack(t *testing.T, install func(s *stack.Stack)) *captureEndpoint {
++	s := stack.New(stack.Options{
++		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
++		TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol, icmp.NewProtocol4, tcp.NewProtocol},
++	})
++	t.Cleanup(s.Close)
++	ep := &captureEndpoint{written: make(chan *stack.PacketBuffer, 1<<16)}
++	ep.Init(loopback.New(), ep)
++	if err := s.CreateNIC(1, ep); err != nil {
++		t.Fatal(err)
++	}
++	if err := s.AddProtocolAddress(1, tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: limGateway.WithPrefix()}, stack.AddressProperties{}); err != nil {
++		t.Fatal(err)
++	}
++	s.SetSpoofing(1, true)
++	s.SetPromiscuousMode(1, true)
++	s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: 1}})
++	install(s)
++	return ep
++}
++
++func udpDatagram(src, dst tcpip.Address, sport, dport uint16, payload []byte) *stack.PacketBuffer {
++	size := header.IPv4MinimumSize + header.UDPMinimumSize + len(payload)
++	buf := make([]byte, size)
++	ip := header.IPv4(buf)
++	ip.Encode(&header.IPv4Fields{TotalLength: uint16(size), TTL: 64, Protocol: uint8(header.UDPProtocolNumber), SrcAddr: src, DstAddr: dst})
++	ip.SetChecksum(^ip.CalculateChecksum())
++	u := header.UDP(ip.Payload())
++	u.Encode(&header.UDPFields{SrcPort: sport, DstPort: dport, Length: uint16(header.UDPMinimumSize + len(payload))})
++	copy(u.Payload(), payload)
++	xsum := header.PseudoHeaderChecksum(header.UDPProtocolNumber, src, dst, uint16(len(u)))
++	u.SetChecksum(^u.CalculateChecksum(checksum.Checksum(payload, xsum)))
++	return stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(buf)})
++}
++
++// tcpSYNPacket is an IPv4 packet holding a SYN from the guest to dst:443.
++func tcpSYNPacket(src, dst tcpip.Address, sport uint16) []byte {
++	b := make([]byte, header.IPv4MinimumSize+header.TCPMinimumSize)
++	ip := header.IPv4(b)
++	ip.Encode(&header.IPv4Fields{TotalLength: uint16(len(b)), TTL: 64, Protocol: uint8(header.TCPProtocolNumber), SrcAddr: src, DstAddr: dst})
++	ip.SetChecksum(^ip.CalculateChecksum())
++	h := header.TCP(b[header.IPv4MinimumSize:])
++	h.Encode(&header.TCPFields{SrcPort: sport, DstPort: 443, SeqNum: 0x11223344, DataOffset: header.TCPMinimumSize, Flags: header.TCPFlagSyn, WindowSize: 65535})
++	xsum := header.PseudoHeaderChecksum(header.TCPProtocolNumber, src, dst, header.TCPMinimumSize)
++	h.SetChecksum(^checksum.Checksum(h, xsum))
++	return b
++}
++
++// drained waits, after the test's stack is closed, until l counts no holder, so that the next
++// test starts from an empty count.
++func drained(t *testing.T, l interface{ Used() int }, within time.Duration) {
++	t.Cleanup(func() {
++		deadline := time.Now().Add(within)
++		for l.Used() > 0 && time.Now().Before(deadline) {
++			time.Sleep(50 * time.Millisecond)
++		}
++		if n := l.Used(); n > 0 {
++			t.Errorf("%d holders still counted %s after the test", n, within)
++		}
++	})
++}
++
++func withMax(t *testing.T, l interface {
++	Max() int
++	SetMax(int)
++}, n int) {
++	old := l.Max()
++	l.SetMax(n)
++	t.Cleanup(func() { l.SetMax(old) })
++}
++
++// One datagram from each of 1,100 source ports: each new flow would hold a host UDP socket, and
++// with it one of the host's ephemeral ports, for 90 s. At most UDPFlows' maximum are held.
++func TestUDPFlowsBounded(t *testing.T) {
++	drained(t, UDPFlows, 5*time.Second)
++	ep := limStack(t, func(s *stack.Stack) {
++		nat := map[tcpip.Address]tcpip.Address{limHost: limNowhere}
++		s.SetTransportProtocolHandler(udp.ProtocolNumber, UDP(s, nat, &sync.Mutex{}, false, nil).HandlePacket)
++	})
++	before := openFDs(t)
++	for i := 0; i < 1100; i++ {
++		ep.DeliverNetworkPacket(ipv4.ProtocolNumber, udpDatagram(limGuest, limHost, uint16(20000+i), 9, []byte("x")))
++	}
++	time.Sleep(1500 * time.Millisecond)
++	held := openFDs(t) - before
++	t.Logf("udp: 1100 guest flows -> +%d host fds, %d flows counted", held, UDPFlows.Used())
++	if held > UDPFlows.Max()+16 || UDPFlows.Used() > UDPFlows.Max() {
++		t.Fatalf("the guest holds %d host sockets for UDP, bound %d", held, UDPFlows.Max())
++	}
++}
++
++// 600 pings nobody answers: each would hold a goroutine and a host ICMP socket for 5 s.
++func TestPingsBounded(t *testing.T) {
++	if c, err := createICMPConnection(); err != nil {
++		t.Skip("no ICMP socket: ", err)
++	} else {
++		c.Close()
++	}
++	drained(t, PingsInFlight, 7*time.Second)
++	ep := limStack(t, func(s *stack.Stack) {
++		nat := map[tcpip.Address]tcpip.Address{limHost: limNowhere}
++		s.SetTransportProtocolHandler(icmp.ProtocolNumber4, ICMP(s, nat, &sync.Mutex{}, false, nil).HandlePacket)
++	})
++	before := openFDs(t)
++	for i := 0; i < 600; i++ {
++		ep.DeliverNetworkPacket(ipv4.ProtocolNumber, echoRequest(limGuest, limHost, uint16(i), 1))
++	}
++	time.Sleep(1 * time.Second)
++	held := openFDs(t) - before
++	t.Logf("icmp: 600 unanswered pings -> +%d host fds, %d in flight", held, PingsInFlight.Used())
++	if held > PingsInFlight.Max()+16 || PingsInFlight.Used() > PingsInFlight.Max() {
++		t.Fatalf("the guest holds %d host ICMP sockets, bound %d", held, PingsInFlight.Max())
++	}
++}
++
++// Twenty SYNs to twenty ports while every connection stays open: only TCPRelays' maximum reach
++// the dialer, the others are reset before any host socket is opened.
++func TestTCPRelaysBounded(t *testing.T) {
++	withMax(t, TCPRelays, 3)
++	drained(t, TCPRelays, 5*time.Second)
++	var dials atomic.Int32
++	var mu sync.Mutex
++	var held []net.Conn
++	t.Cleanup(func() {
++		mu.Lock()
++		defer mu.Unlock()
++		for _, c := range held {
++			c.Close()
++		}
++	})
++	dial := func(_ context.Context, _ netip.AddrPort, _ types.DialRequest) (net.Conn, error) {
++		dials.Add(1)
++		a, b := net.Pipe()
++		mu.Lock()
++		held = append(held, b)
++		mu.Unlock()
++		return a, nil
++	}
++	ep := limStack(t, func(s *stack.Stack) {
++		s.SetTransportProtocolHandler(tcp.ProtocolNumber, TCP(s, map[tcpip.Address]tcpip.Address{}, &sync.Mutex{}, false, 0, time.Second, nil, dial).HandlePacket)
++	})
++	for i := 0; i < 20; i++ {
++		ep.DeliverNetworkPacket(ipv4.ProtocolNumber, stack.NewPacketBuffer(stack.PacketBufferOptions{
++			Payload: buffer.MakeWithData(tcpSYNPacket(limGuest, limServer, uint16(41000+i)))}))
++	}
++	time.Sleep(500 * time.Millisecond)
++	if n := dials.Load(); n != 3 {
++		t.Fatalf("%d connections reached the dialer, bound 3", n)
++	}
++}
+diff --git a/pkg/services/forwarder/tcp.go b/pkg/services/forwarder/tcp.go
+index ec64d6e9..1583a101 100644
+--- a/pkg/services/forwarder/tcp.go
++++ b/pkg/services/forwarder/tcp.go
+@@ -8,6 +8,7 @@ import (
+ 	"sync"
+ 	"time"
+ 
++	"github.com/containers/gvisor-tap-vsock/pkg/limit"
+ 	"github.com/containers/gvisor-tap-vsock/pkg/types"
+ 	"github.com/inetaf/tcpproxy"
+ 	log "github.com/sirupsen/logrus"
+@@ -18,6 +19,14 @@ import (
+ 	"gvisor.dev/gvisor/pkg/waiter"
+ )
+ 
++// DefaultMaxTCPRelays is the default of TCPRelays' maximum.
++const DefaultMaxTCPRelays = 1024
++
++// TCPRelays bounds the guest's TCP connections that hold a host connection at once, from the
++// dial to the end of the relay. Each holds a host socket and its buffers, two goroutines, and,
++// with a hand-off, the hand-off listener's end. A connection beyond the bound is reset.
++var TCPRelays = limit.New(DefaultMaxTCPRelays)
++
+ const (
+ 	linkLocalSubnet = "169.254.0.0/16"
+ 
+@@ -54,6 +63,12 @@ func TCP(s *stack.Stack, nat map[tcpip.Address]tcpip.Address, natLock *sync.Mute
+ 				return
+ 			}
+ 		}
++		if !TCPRelays.Take() {
++			log.Debugf("tcp %s reset: %d connections already relayed", address, TCPRelays.Max())
++			r.Complete(true)
++			return
++		}
++		defer TCPRelays.Release()
+ 		var outbound net.Conn
+ 		var err error
+ 		if dial != nil {
+@@ -76,6 +91,7 @@ func TCP(s *stack.Stack, nat map[tcpip.Address]tcpip.Address, natLock *sync.Mute
+ 		ep, tcpErr := r.CreateEndpoint(&wq)
+ 		r.Complete(false)
+ 		if tcpErr != nil {
++			outbound.Close()
+ 			if _, ok := tcpErr.(*tcpip.ErrConnectionRefused); ok {
+ 				// transient error
+ 				log.Debugf("r.CreateEndpoint() = %v", tcpErr)
+diff --git a/pkg/services/forwarder/udp.go b/pkg/services/forwarder/udp.go
+index 08d4d712..bc666c2d 100644
+--- a/pkg/services/forwarder/udp.go
++++ b/pkg/services/forwarder/udp.go
+@@ -4,8 +4,8 @@ import (
+ 	"net"
+ 	"strconv"
+ 	"sync"
+-	"sync/atomic"
+ 
++	"github.com/containers/gvisor-tap-vsock/pkg/limit"
+ 	"github.com/containers/gvisor-tap-vsock/pkg/types"
+ 	log "github.com/sirupsen/logrus"
+ 	"gvisor.dev/gvisor/pkg/tcpip"
+@@ -16,13 +16,14 @@ import (
+ 	"gvisor.dev/gvisor/pkg/waiter"
+ )
+ 
+-// MaxUDPFlows bounds the guest's UDP flows that hold a host socket at once. Each flow holds a
+-// host UDP socket, and with it one of the host's ephemeral ports, plus two goroutines and two
+-// 64 KiB buffers, until it has been idle for UDPConnTrackTimeout. A flow beyond the bound is
+-// dropped, as a lost datagram.
+-const MaxUDPFlows = 1024
++// DefaultMaxUDPFlows is the default of UDPFlows' maximum.
++const DefaultMaxUDPFlows = 1024
+ 
+-var udpFlows atomic.Int64
++// UDPFlows bounds the guest's UDP flows that hold a host socket at once. Each flow holds a host
++// UDP socket, and with it one of the host's ephemeral ports, plus two goroutines and two 64 KiB
++// buffers, until it has been idle for UDPConnTrackTimeout. A flow beyond the bound is dropped, as
++// a lost datagram.
++var UDPFlows = limit.New(DefaultMaxUDPFlows)
+ 
+ func UDP(s *stack.Stack, nat map[tcpip.Address]tcpip.Address, natLock *sync.Mutex, ec2MetadataAccess bool, filter func(types.DialRequest) error) *udp.Forwarder {
+ 	return udp.NewForwarder(s, func(r *udp.ForwarderRequest) bool {
+@@ -46,15 +47,14 @@ func UDP(s *stack.Stack, nat map[tcpip.Address]tcpip.Address, natLock *sync.Mute
+ 			}
+ 		}
+ 
+-		if udpFlows.Add(1) > MaxUDPFlows {
+-			udpFlows.Add(-1)
+-			log.Debugf("udp %s dropped: %d flows already hold a host socket", address, MaxUDPFlows)
++		if !UDPFlows.Take() {
++			log.Debugf("udp %s dropped: %d flows already hold a host socket", address, UDPFlows.Max())
+ 			return true
+ 		}
+ 		var wq waiter.Queue
+ 		ep, tcpErr := r.CreateEndpoint(&wq)
+ 		if tcpErr != nil {
+-			udpFlows.Add(-1)
++			UDPFlows.Release()
+ 			if _, ok := tcpErr.(*tcpip.ErrConnectionRefused); ok {
+ 				// transient error
+ 				log.Debugf("r.CreateEndpoint() = %v", tcpErr)
+@@ -70,7 +70,7 @@ func UDP(s *stack.Stack, nat map[tcpip.Address]tcpip.Address, natLock *sync.Mute
+ 		})
+ 		go func() {
+ 			p.Run()
+-			defer udpFlows.Add(-1)
++			defer UDPFlows.Release()
+ 
+ 			// note that at this point packets that are sent to the current forwarder session
+ 			// will be dropped. We will start processing the packets again when we get a new
+diff --git a/pkg/types/configuration.go b/pkg/types/configuration.go
+index ed7a5d15..184541bd 100644
+--- a/pkg/types/configuration.go
++++ b/pkg/types/configuration.go
+@@ -95,6 +95,17 @@ type Configuration struct {
+ 	// route a VPN added, and sends nothing when that interface is a tunnel.
+ 	EgressDefaultRouteOnly bool `yaml:"egressDefaultRouteOnly,omitempty"`
+ 
++	// MaxUDPFlows, MaxPingsInFlight, MaxDNSLookups and MaxTCPRelays bound
++	// what the guest holds on the host at once: UDP flows with a host
++	// socket, pings waiting for a reply, DNS queries waiting on the upstream,
++	// and TCP connections relayed or handed off. Zero keeps the package's
++	// default. Every computer on a host shares the host's ephemeral ports and
++	// socket memory, so the embedder gives each gvproxy its share.
++	MaxUDPFlows      int `yaml:"maxUDPFlows,omitempty"`
++	MaxPingsInFlight int `yaml:"maxPingsInFlight,omitempty"`
++	MaxDNSLookups    int `yaml:"maxDNSLookups,omitempty"`
++	MaxTCPRelays     int `yaml:"maxTCPRelays,omitempty"`
++
+ 	// DialFilter, when set, is consulted before every connection the
+ 	// forwarders open for the guest. A non-nil error refuses it: TCP answers
+ 	// the guest with a reset, UDP and ICMP are dropped.
+diff --git a/pkg/virtualnetwork/services.go b/pkg/virtualnetwork/services.go
+index 48ffb572..c3bc5892 100644
+--- a/pkg/virtualnetwork/services.go
++++ b/pkg/virtualnetwork/services.go
+@@ -8,6 +8,7 @@ import (
+ 	"sync"
+ 	"time"
+ 
++	"github.com/containers/gvisor-tap-vsock/pkg/limit"
+ 	"github.com/containers/gvisor-tap-vsock/pkg/outbound"
+ 	"github.com/containers/gvisor-tap-vsock/pkg/services/dhcp"
+ 	"github.com/containers/gvisor-tap-vsock/pkg/services/dns"
+@@ -35,6 +36,10 @@ func addServices(configuration *types.Configuration, s *stack.Stack, ipPool *tap
+ 		}
+ 		deny = list.Filter
+ 	}
++	setMax(forwarder.UDPFlows, configuration.MaxUDPFlows)
++	setMax(forwarder.PingsInFlight, configuration.MaxPingsInFlight)
++	setMax(forwarder.TCPRelays, configuration.MaxTCPRelays)
++	setMax(dns.Lookups, configuration.MaxDNSLookups)
+ 	if configuration.EgressDefaultRouteOnly {
+ 		forwarder.EgressControl, forwarder.EgressCheck = outbound.BindToDefault, outbound.CheckRoute
+ 	}
+@@ -146,3 +151,10 @@ func gatewayFilter(configuration *types.Configuration) func(types.DialRequest) e
+ 		return nil
+ 	}
+ }
++
++// setMax sets l's maximum to n, or keeps the default when n is zero.
++func setMax(l *limit.Limit, n int) {
++	if n > 0 {
++		l.SetMax(n)
++	}
++}

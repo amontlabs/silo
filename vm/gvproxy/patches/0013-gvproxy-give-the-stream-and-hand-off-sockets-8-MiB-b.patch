@@ -1,0 +1,86 @@
+From 1bf6f9d2d7f8ea09866f3411987599551396d35d Mon Sep 17 00:00:00 2001
+From: Silo research <research@silo.invalid>
+Date: Mon, 30 Nov 2026 23:23:48 +0100
+Subject: [PATCH 13/14] gvproxy: give the stream and hand-off sockets 8 MiB
+ buffers
+
+macOS gives a unix stream socket 8 KiB send and receive buffers
+(net.local.stream.sendspace), and the sender's buffer bounds what is in flight.
+On an Apple silicon Mac with libkrun, one TCP stream into the computer over
+-listen-qemu carried 5.8 Gbit/s at MTU 65,520 with gvproxy's 8 KiB, and 14.5
+with 8 MiB; out of the computer through the hand-off socket it carried 6.7
+Gbit/s, and 29.1 with 8 MiB on both ends.
+
+Ask for 8 MiB (kern.ipc.maxsockbuf on macOS) on the accepted -listen-qemu
+connection and on each hand-off connection gvproxy dials. A size the system
+refuses leaves the socket as it was.
+---
+ cmd/gvproxy/main.go      |  4 ++++
+ pkg/outbound/handoff.go  |  4 ++++
+ pkg/transport/buffers.go | 20 ++++++++++++++++++++
+ 3 files changed, 28 insertions(+)
+ create mode 100644 pkg/transport/buffers.go
+
+diff --git a/cmd/gvproxy/main.go b/cmd/gvproxy/main.go
+index efb5c134..3fad1c05 100644
+--- a/cmd/gvproxy/main.go
++++ b/cmd/gvproxy/main.go
+@@ -249,6 +249,10 @@ func run(ctx context.Context, g *errgroup.Group, config *GvproxyConfig) error {
+ 				notificationSender.Send(types.NotificationMessage{NotificationType: types.HypervisorError})
+ 				return fmt.Errorf("qemu accept error: %w", err)
+ 			}
++			// macOS gives a unix stream socket 8 KiB buffers (net.local.stream.sendspace), and
++			// gvproxy's send buffer bounds what is in flight toward the computer: 5.8 Gbit/s at
++			// MTU 65,520 with it, 14.5 with 8 MiB.
++			transport.SetStreamBuffers(conn)
+ 			return vn.AcceptQemu(ctx, conn)
+ 		})
+ 	}
+diff --git a/pkg/outbound/handoff.go b/pkg/outbound/handoff.go
+index c12d54d3..3a75c880 100644
+--- a/pkg/outbound/handoff.go
++++ b/pkg/outbound/handoff.go
+@@ -9,6 +9,7 @@ import (
+ 	"net/netip"
+ 	"time"
+ 
++	"github.com/containers/gvisor-tap-vsock/pkg/transport"
+ 	"github.com/containers/gvisor-tap-vsock/pkg/types"
+ )
+ 
+@@ -48,6 +49,9 @@ func Handoff(path string) func(context.Context, netip.AddrPort, types.DialReques
+ 		if err != nil {
+ 			return nil, err
+ 		}
++		// macOS's 8 KiB default bounds each handed-off connection: 6.7 Gbit/s out of the
++		// computer with it, 29.1 with 8 MiB on both ends. The listener sizes its own end.
++		transport.SetStreamBuffers(conn)
+ 		if deadline, ok := ctx.Deadline(); ok {
+ 			_ = conn.SetWriteDeadline(deadline)
+ 		}
+diff --git a/pkg/transport/buffers.go b/pkg/transport/buffers.go
+new file mode 100644
+index 00000000..cd96b87b
+--- /dev/null
++++ b/pkg/transport/buffers.go
+@@ -0,0 +1,20 @@
++package transport
++
++import "net"
++
++// StreamBufferSize is the send and receive buffer gvproxy asks for on the unix stream sockets
++// that carry a computer's traffic: macOS gives such a socket 8 KiB (net.local.stream.sendspace),
++// which caps a stream far below what the rest of the path carries, and allows 8 MiB
++// (kern.ipc.maxsockbuf).
++const StreamBufferSize = 8 << 20
++
++// SetStreamBuffers gives a unix stream connection StreamBufferSize buffers. Other connections,
++// and a size the system refuses, are left as they are.
++func SetStreamBuffers(conn net.Conn) {
++	uc, ok := conn.(*net.UnixConn)
++	if !ok {
++		return
++	}
++	_ = uc.SetWriteBuffer(StreamBufferSize)
++	_ = uc.SetReadBuffer(StreamBufferSize)
++}

@@ -1,0 +1,324 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Silo <silo@localhost>
+Date: Wed, 2 Dec 2026 19:58:02 +0100
+Subject: [PATCH 18/22] console: escape control characters and bound what a
+ guest's console logs
+
+The guest's console text reached the host's log as it came, escape
+sequences included, at error level and without limit. Wherever the log
+is shown in a terminal, the terminal runs those sequences (OSC 52 writes
+the clipboard), and a guest writing to /dev/hvc0 in a loop grows the log
+without bound.
+
+Control characters are now written as escapes before a line is logged,
+and each console has a log budget: 1 MiB at once, regaining 16 KiB a
+second. A line over the budget is not logged; the next line logged is
+preceded by one line counting what was left out. The budget is a
+LogBudget, a token bucket of bytes other devices can use for what a
+guest makes them log.
+---
+ src/devices/src/lib.rs                        |   1 +
+ src/devices/src/log_budget.rs                 | 134 ++++++++++++++++++
+ src/devices/src/virtio/console/port_io/mod.rs | 102 ++++++++++++-
+ 3 files changed, 232 insertions(+), 5 deletions(-)
+ create mode 100644 src/devices/src/log_budget.rs
+
+diff --git a/src/devices/src/lib.rs b/src/devices/src/lib.rs
+index 548b9fae..338e1565 100644
+--- a/src/devices/src/lib.rs
++++ b/src/devices/src/lib.rs
+@@ -18,6 +18,7 @@ pub mod display;
+ #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+ pub mod fdt;
+ pub mod legacy;
++pub mod log_budget;
+ pub mod pci;
+ pub mod virtio;
+ #[cfg(windows)]
+diff --git a/src/devices/src/log_budget.rs b/src/devices/src/log_budget.rs
+new file mode 100644
+index 00000000..8b43f15f
+--- /dev/null
++++ b/src/devices/src/log_budget.rs
+@@ -0,0 +1,134 @@
++//! A budget for what a guest can make the host log.
++//!
++//! The guest decides how often a device logs a line on its behalf (a console line, a refused
++//! connection). Without a bound, a guest writing in a loop grows the host's logs without limit.
++//! A `LogBudget` is a token bucket of bytes: it starts full, refills at a steady rate, and refuses
++//! what does not fit. The caller logs what it refuses as one summary line once the budget allows
++//! again.
++
++use std::time::Instant;
++
++pub struct LogBudget {
++    capacity: u64,
++    per_second: u64,
++    tokens: u64,
++    last: Instant,
++    dropped_lines: u64,
++    dropped_bytes: u64,
++}
++
++/// What `take` decided: whether to log the line, and the lines and bytes refused since the last
++/// line that was logged, to report before it.
++#[derive(Debug, PartialEq, Eq)]
++pub struct Take {
++    pub log: bool,
++    pub dropped_lines: u64,
++    pub dropped_bytes: u64,
++}
++
++impl LogBudget {
++    /// A budget of `capacity` bytes that refills at `per_second` bytes a second.
++    pub fn new(capacity: u64, per_second: u64, now: Instant) -> Self {
++        Self {
++            capacity,
++            per_second,
++            tokens: capacity,
++            last: now,
++            dropped_lines: 0,
++            dropped_bytes: 0,
++        }
++    }
++
++    /// Asks for `bytes` at `now`. A line is charged at least one byte, so empty lines count too.
++    pub fn take(&mut self, bytes: u64, now: Instant) -> Take {
++        let elapsed = now.saturating_duration_since(self.last);
++        let refill = (elapsed.as_millis() as u64).saturating_mul(self.per_second) / 1000;
++        if refill > 0 {
++            self.tokens = self.capacity.min(self.tokens.saturating_add(refill));
++            self.last = now;
++        }
++        let cost = bytes.max(1);
++        if cost > self.tokens {
++            self.dropped_lines += 1;
++            self.dropped_bytes = self.dropped_bytes.saturating_add(bytes);
++            return Take {
++                log: false,
++                dropped_lines: 0,
++                dropped_bytes: 0,
++            };
++        }
++        self.tokens -= cost;
++        let t = Take {
++            log: true,
++            dropped_lines: self.dropped_lines,
++            dropped_bytes: self.dropped_bytes,
++        };
++        self.dropped_lines = 0;
++        self.dropped_bytes = 0;
++        t
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::time::Duration;
++
++    /// Random sequences of takes and waits against a model that counts tokens in whole bytes:
++    /// what is logged never exceeds the capacity plus what the elapsed time refilled, and every
++    /// refused line is reported before the next logged one.
++    #[test]
++    fn never_logs_more_than_the_budget_and_reports_every_refusal() {
++        let mut seed = 0x2545_f491_4f6c_dd1du64;
++        let mut next = move || {
++            seed ^= seed << 13;
++            seed ^= seed >> 7;
++            seed ^= seed << 17;
++            seed
++        };
++        for _ in 0..200 {
++            let t0 = Instant::now();
++            let (cap, rate) = (1 + next() % 4096, next() % 2048);
++            let mut b = LogBudget::new(cap, rate, t0);
++            let (mut now, mut logged, mut refused, mut reported) = (t0, 0u64, 0u64, 0u64);
++            for _ in 0..500 {
++                if next() % 4 == 0 {
++                    now += Duration::from_millis(next() % 300);
++                }
++                let n = next() % 600;
++                let t = b.take(n, now);
++                if t.log {
++                    logged += n.max(1);
++                    reported += t.dropped_lines;
++                } else {
++                    refused += 1;
++                }
++                let elapsed_ms = now.duration_since(t0).as_millis() as u64;
++                assert!(logged <= cap + elapsed_ms * rate / 1000);
++            }
++            let last = b.take(0, now + Duration::from_secs(3600));
++            if last.log {
++                reported += last.dropped_lines;
++                assert_eq!(reported, refused);
++            }
++        }
++    }
++
++    #[test]
++    fn refills_after_a_pause() {
++        let t0 = Instant::now();
++        let mut b = LogBudget::new(100, 10, t0);
++        assert!(b.take(100, t0).log);
++        assert!(!b.take(5, t0).log);
++        assert!(!b.take(5, t0 + Duration::from_millis(400)).log);
++        let t = b.take(5, t0 + Duration::from_secs(1));
++        assert_eq!(
++            t,
++            Take {
++                log: true,
++                dropped_lines: 2,
++                dropped_bytes: 10
++            }
++        );
++    }
++}
+diff --git a/src/devices/src/virtio/console/port_io/mod.rs b/src/devices/src/virtio/console/port_io/mod.rs
+index 41c7135f..8ae94025 100644
+--- a/src/devices/src/virtio/console/port_io/mod.rs
++++ b/src/devices/src/virtio/console/port_io/mod.rs
+@@ -1,5 +1,7 @@
++use crate::log_budget::LogBudget;
+ use log::Level;
+ use std::io;
++use std::time::Instant;
+ use utils::eventfd::EventFd;
+ use vm_memory::{VolatileSlice, WriteVolatile};
+ 
+@@ -50,22 +52,74 @@ impl PortTerminalProperties for PortTerminalPropertiesFixed {
+     }
+ }
+ 
+-#[derive(Default)]
++/// The guest's console text as a log line: control characters, escape sequences among them, are
++/// written as escapes, so that what the guest prints cannot drive the terminal that shows the log.
++fn printable(bytes: &[u8]) -> String {
++    String::from_utf8_lossy(bytes)
++        .chars()
++        .flat_map(|c| {
++            let keep = !c.is_control() || c == '\t';
++            keep.then_some(c)
++                .into_iter()
++                .map(String::from)
++                .chain((!keep).then(|| c.escape_default().to_string()))
++        })
++        .collect()
++}
++
+ pub struct PortOutputLog {
+     buf: Vec<u8>,
++    budget: LogBudget,
++    /// Bytes of console text logged, for tests.
++    logged: u64,
++}
++
++impl Default for PortOutputLog {
++    fn default() -> Self {
++        Self {
++            buf: Vec::new(),
++            budget: LogBudget::new(
++                Self::LOG_BUDGET_BYTES,
++                Self::LOG_REFILL_BYTES_PER_SECOND,
++                Instant::now(),
++            ),
++            logged: 0,
++        }
++    }
+ }
+ 
+ impl PortOutputLog {
+     const FORCE_FLUSH_TRESHOLD: usize = 512;
+     const LOG_TARGET: &'static str = "init_or_kernel";
++    /// The console text one computer may put in the host's log at once: a whole boot's kernel
++    /// and init messages fit, a loop writing to the console does not.
++    const LOG_BUDGET_BYTES: u64 = 1 << 20;
++    /// What that budget regains each second.
++    const LOG_REFILL_BYTES_PER_SECOND: u64 = 16 << 10;
+ 
+     fn new() -> Self {
+         Self::default()
+     }
+ 
++    /// Logs one line of console text if the budget allows, after a line counting what was
++    /// refused since the last one logged.
++    fn log_line(&mut self, prefix: &str, line: &[u8]) {
++        let t = self.budget.take(line.len() as u64, Instant::now());
++        if !t.log {
++            return;
++        }
++        if t.dropped_lines > 0 {
++            log::log!(target: PortOutputLog::LOG_TARGET, Level::Error,
++                "[{} lines, {} bytes of console output not logged: over the console's log budget]",
++                t.dropped_lines, t.dropped_bytes);
++        }
++        log::log!(target: PortOutputLog::LOG_TARGET, Level::Error, "{}{}", prefix, printable(line));
++        self.logged += line.len() as u64;
++    }
++
+     fn force_flush(&mut self) {
+-        log::log!(target: PortOutputLog::LOG_TARGET, Level::Error, "[missing newline]{}", String::from_utf8_lossy(&self.buf));
+-        self.buf.clear();
++        let buf = std::mem::take(&mut self.buf);
++        self.log_line("[missing newline]", &buf);
+     }
+ }
+ 
+@@ -74,12 +128,14 @@ impl PortOutput for PortOutputLog {
+         self.buf.write_volatile(buf).map_err(io::Error::other)?;
+ 
+         let mut start = 0;
+-        for (i, ch) in self.buf.iter().cloned().enumerate() {
++        let pending = std::mem::take(&mut self.buf);
++        for (i, ch) in pending.iter().cloned().enumerate() {
+             if ch == b'\n' {
+-                log::log!(target: PortOutputLog::LOG_TARGET, Level::Error, "{}", String::from_utf8_lossy(&self.buf[start..i]));
++                self.log_line("", &pending[start..i]);
+                 start = i + 1;
+             }
+         }
++        self.buf = pending;
+         self.buf.drain(0..start);
+         // Make sure to not grow the internal buffer forever!
+         if self.buf.len() > PortOutputLog::FORCE_FLUSH_TRESHOLD {
+@@ -104,3 +160,39 @@ impl Default for PortInputEmpty {
+         Self::new()
+     }
+ }
++
++#[cfg(test)]
++mod printable_tests {
++    use super::{PortOutput, PortOutputLog};
++    use vm_memory::VolatileSlice;
++
++    /// A guest that floods the console gets at most the budget into the log, however much it
++    /// writes.
++    #[test]
++    fn a_console_flood_is_bounded_by_the_budget() {
++        let mut out = PortOutputLog::new();
++        let mut line = vec![b'x'; 1023];
++        line.push(b'\n');
++        for _ in 0..10_000 {
++            let mut copy = line.clone();
++            let slice = unsafe { VolatileSlice::new(copy.as_mut_ptr(), copy.len()) };
++            out.write_volatile(&slice).unwrap();
++        }
++        // 10 MiB written; at most the budget plus what a second or so of refill allows.
++        assert!(
++            out.logged
++                <= PortOutputLog::LOG_BUDGET_BYTES + 4 * PortOutputLog::LOG_REFILL_BYTES_PER_SECOND
++        );
++        assert!(out.logged >= PortOutputLog::LOG_BUDGET_BYTES - 1024);
++    }
++
++    #[test]
++    fn escape_sequences_are_not_passed_to_the_log() {
++        let line = super::printable(b"ok \x1b]52;c;cm0gLXJmIH4=\x07 \x1b[2J done\tend");
++        assert!(!line.contains('\x1b') && !line.contains('\x07'));
++        assert_eq!(
++            line,
++            "ok \\u{1b}]52;c;cm0gLXJmIH4=\\u{7} \\u{1b}[2J done\tend"
++        );
++    }
++}

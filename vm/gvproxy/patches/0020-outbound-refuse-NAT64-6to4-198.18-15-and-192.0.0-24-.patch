@@ -1,0 +1,207 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Silo <silo@localhost>
+Date: Wed, 2 Dec 2026 19:47:06 +0100
+Subject: [PATCH 20/22] outbound: refuse NAT64, 6to4, 198.18/15 and 192.0.0/24
+ in every mode; close deny list gaps
+
+Some destinations reach something other than the public address they
+seem to name: NAT64 (64:ff9b::/96, 64:ff9b:1::/48) and 6to4 (2002::/16)
+embed any IPv4 address, private ones included; 198.18.0.0/15 is where
+proxy apps on the Mac answer for the names they intercept; 192.0.0.0/24
+holds the NAT64 discovery addresses. They are refused for every
+computer, before and after NAT, whatever its mode.
+
+An IPv4-mapped CIDR such as ::ffff:10.0.0.0/104 kept its length after
+being unmapped, became invalid and denied nothing. It now names the IPv4
+network it stands for, and one shorter than /96 is refused.
+
+When the Mac's addresses could not be read the first time, host and
+host-networks denied nothing until a read succeeded. They now deny every
+address until the first read.
+---
+ pkg/outbound/deny.go           | 56 ++++++++++++++++++++++++++++++----
+ pkg/outbound/deny_test.go      | 54 ++++++++++++++++++++++++++++++++
+ pkg/virtualnetwork/services.go |  2 +-
+ 3 files changed, 105 insertions(+), 7 deletions(-)
+
+diff --git a/pkg/outbound/deny.go b/pkg/outbound/deny.go
+index b25da2bd..f247ea47 100644
+--- a/pkg/outbound/deny.go
++++ b/pkg/outbound/deny.go
+@@ -35,6 +35,36 @@ var privatePrefixes = []netip.Prefix{
+ 	netip.MustParsePrefix("ff00::/8"),
+ }
+ 
++// alwaysDenied are the destinations refused in every mode, whatever the deny list says. Each
++// reaches something other than the public address it seems to name:
++//   - 64:ff9b::/96 and 64:ff9b:1::/48 are NAT64 prefixes: a NAT64 gateway turns them into any
++//     IPv4 address, private ones included, which no IPv4 check sees;
++//   - 2002::/16 is 6to4, which embeds an IPv4 address the same way;
++//   - 198.18.0.0/15 is where proxy and VPN apps on the host answer for the names they intercept
++//     ("fake IP" DNS), and benchmark networks;
++//   - 192.0.0.0/24 holds 192.0.0.170 and 192.0.0.171, the names a host resolves to find its NAT64
++//     prefix, and other addresses the IETF assigns to special uses.
++var alwaysDenied = []netip.Prefix{
++	netip.MustParsePrefix("64:ff9b::/96"),
++	netip.MustParsePrefix("64:ff9b:1::/48"),
++	netip.MustParsePrefix("2002::/16"),
++	netip.MustParsePrefix("198.18.0.0/15"),
++	netip.MustParsePrefix("192.0.0.0/24"),
++}
++
++// AlwaysDenied refuses a request whose destination, before or after NAT translation, is one that
++// no mode may reach (see alwaysDenied). gvproxy chains it before every other dial filter.
++func AlwaysDenied(req types.DialRequest) error {
++	for _, a := range []netip.Addr{req.DialAddress.Addr().Unmap(), req.Destination.Addr().Unmap()} {
++		for _, p := range alwaysDenied {
++			if p.Contains(a) {
++				return fmt.Errorf("%s is in %s, which no computer may reach", a, p)
++			}
++		}
++	}
++	return nil
++}
++
+ // hostAddrTTL bounds how stale the host's own addresses may be. They change
+ // when the host joins a network; reading them costs a system call.
+ const hostAddrTTL = time.Second
+@@ -97,7 +127,15 @@ func parsePrefix(s string) (netip.Prefix, error) {
+ 		if err != nil {
+ 			return netip.Prefix{}, err
+ 		}
+-		return netip.PrefixFrom(p.Addr().Unmap(), p.Bits()).Masked(), nil
++		if p.Addr().Is4In6() {
++			// ::ffff:a.b.c.d/n names the IPv4 network a.b.c.d/(n-96). Shorter than /96 it would
++			// also cover IPv6 addresses that are not IPv4-mapped, which no IPv4 network can say.
++			if p.Bits() < 96 {
++				return netip.Prefix{}, fmt.Errorf("%s: an IPv4-mapped CIDR needs at least 96 bits", s)
++			}
++			return netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96).Masked(), nil
++		}
++		return p.Masked(), nil
+ 	}
+ 	a, err := netip.ParseAddr(s)
+ 	if err != nil {
+@@ -116,7 +154,12 @@ func (d *DenyList) Contains(a netip.Addr) bool {
+ 		}
+ 	}
+ 	if d.host || d.hostNetworks {
+-		for _, p := range d.readHostAddrs() {
++		addrs, known := d.readHostAddrs()
++		if !known {
++			// Until the host's addresses have been read once, any address may be one of them.
++			return true
++		}
++		for _, p := range addrs {
+ 			if d.host && p.Addr() == a {
+ 				return true
+ 			}
+@@ -137,17 +180,18 @@ func (d *DenyList) Filter(req types.DialRequest) error {
+ 	return nil
+ }
+ 
+-func (d *DenyList) readHostAddrs() []netip.Prefix {
++// readHostAddrs returns the host's addresses and networks, and whether they were ever read.
++func (d *DenyList) readHostAddrs() ([]netip.Prefix, bool) {
+ 	d.mu.Lock()
+ 	defer d.mu.Unlock()
+ 	if d.hostAddrs != nil && time.Since(d.readAt) < hostAddrTTL {
+-		return d.hostAddrs
++		return d.hostAddrs, true
+ 	}
+ 	addrs, err := d.interfaceAddrs()
+ 	if err != nil {
+ 		// Keep the last addresses read rather than allow everything.
+ 		log.Warnf("outbound deny: cannot read the host's addresses: %v", err)
+-		return d.hostAddrs
++		return d.hostAddrs, d.hostAddrs != nil
+ 	}
+ 	list := []netip.Prefix{}
+ 	for _, a := range addrs {
+@@ -167,7 +211,7 @@ func (d *DenyList) readHostAddrs() []netip.Prefix {
+ 		list = append(list, netip.PrefixFrom(ip, ones))
+ 	}
+ 	d.hostAddrs, d.readAt = list, time.Now()
+-	return list
++	return list, true
+ }
+ 
+ // Chain returns a dial filter that asks each non-nil filter in turn and
+diff --git a/pkg/outbound/deny_test.go b/pkg/outbound/deny_test.go
+index 4b508aca..c1b11d4e 100644
+--- a/pkg/outbound/deny_test.go
++++ b/pkg/outbound/deny_test.go
+@@ -98,6 +98,60 @@ var _ = ginkgo.Describe("outbound deny list", func() {
+ 		gomega.Expect(d.Contains(netip.MustParseAddr("198.51.100.1"))).To(gomega.BeTrue())
+ 	})
+ 
++	ginkgo.It("denies everything until the host's addresses are read once", func() {
++		for _, entry := range []string{"host", "host-networks"} {
++			d := parse(entry)
++			d.interfaceAddrs = func() ([]net.Addr, error) { return nil, errors.New("no interfaces") }
++			gomega.Expect(d.Contains(netip.MustParseAddr("203.0.113.10"))).To(gomega.BeTrue(), entry)
++			d.interfaceAddrs = fakeHost
++			gomega.Expect(d.Contains(netip.MustParseAddr("203.0.113.10"))).To(gomega.BeFalse(), entry)
++		}
++	})
++
++	ginkgo.It("reads an IPv4-mapped CIDR as the IPv4 network it names", func() {
++		d := parse("::ffff:10.0.0.0/104")
++		gomega.Expect(d.Contains(netip.MustParseAddr("10.1.2.3"))).To(gomega.BeTrue())
++		gomega.Expect(d.Contains(netip.MustParseAddr("::ffff:10.1.2.3"))).To(gomega.BeTrue())
++		gomega.Expect(d.Contains(netip.MustParseAddr("11.0.0.1"))).To(gomega.BeFalse())
++		_, err := ParseDenyList([]string{"::ffff:0.0.0.0/80"})
++		gomega.Expect(err).To(gomega.HaveOccurred())
++	})
++
++	ginkgo.DescribeTable("always denied, in every mode",
++		func(dial string, denied bool) {
++			req := types.DialRequest{
++				Network:     "tcp",
++				Destination: netip.MustParseAddrPort(dial),
++				DialAddress: netip.MustParseAddrPort(dial),
++			}
++			if denied {
++				gomega.Expect(AlwaysDenied(req)).To(gomega.HaveOccurred())
++			} else {
++				gomega.Expect(AlwaysDenied(req)).To(gomega.Succeed())
++			}
++		},
++		ginkgo.Entry("NAT64 well-known prefix", "[64:ff9b::a00:1]:443", true),
++		ginkgo.Entry("NAT64 local-use prefix", "[64:ff9b:1::1]:443", true),
++		ginkgo.Entry("6to4", "[2002:c000:201::1]:443", true),
++		ginkgo.Entry("fake-IP DNS of proxy apps", "198.18.0.1:443", true),
++		ginkgo.Entry("benchmark network, upper half", "198.19.255.254:443", true),
++		ginkgo.Entry("NAT64 discovery", "192.0.0.170:443", true),
++		ginkgo.Entry("NAT64 discovery, second", "192.0.0.171:443", true),
++		ginkgo.Entry("IPv4-mapped form", "[::ffff:198.18.0.1]:443", true),
++		ginkgo.Entry("the internet", "203.0.113.10:443", false),
++		ginkgo.Entry("the internet over IPv6", "[2001:db8::1]:443", false),
++		ginkgo.Entry("next to 198.18/15", "198.20.0.1:443", false),
++	)
++
++	ginkgo.It("always denies by the destination too, before NAT", func() {
++		req := types.DialRequest{
++			Network:     "tcp",
++			Destination: netip.MustParseAddrPort("198.18.0.1:443"),
++			DialAddress: netip.MustParseAddrPort("203.0.113.10:443"),
++		}
++		gomega.Expect(AlwaysDenied(req)).To(gomega.HaveOccurred())
++	})
++
+ 	ginkgo.It("all denies everything", func() {
+ 		d := parse("all")
+ 		for _, ip := range []string{"8.8.8.8", "203.0.113.10", "2001:db8::1", "10.0.0.1"} {
+diff --git a/pkg/virtualnetwork/services.go b/pkg/virtualnetwork/services.go
+index 0a0efe99..ddd9b181 100644
+--- a/pkg/virtualnetwork/services.go
++++ b/pkg/virtualnetwork/services.go
+@@ -44,7 +44,7 @@ func addServices(configuration *types.Configuration, s *stack.Stack, ipPool *tap
+ 	if configuration.EgressDefaultRouteOnly {
+ 		forwarder.EgressControl, forwarder.EgressCheck = outbound.BindToDefault, outbound.CheckRoute
+ 	}
+-	dialFilter := outbound.Chain(gatewayFilter(configuration), deny, configuration.DialFilter)
++	dialFilter := outbound.Chain(outbound.AlwaysDenied, gatewayFilter(configuration), deny, configuration.DialFilter)
+ 	dialTCP := configuration.DialTCP
+ 	if configuration.OutboundHandoff != "" {
+ 		if dialTCP != nil {
