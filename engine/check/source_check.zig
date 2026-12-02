@@ -735,10 +735,15 @@ const Checker = struct {
     }
 
     /// Whether `node` is the part `kind` of `std`: `std.debug`, `@field(std, "debug")`, or a name
-    /// given to it. A field access whose last name is the part's (`x.debug`) is read as it too.
+    /// given to it. For a part `std` names (`debug`, `log`, `math`, `meta`), a name whose last part
+    /// is the part's (`x.debug`) is read as it too; the other kinds are known only by their names.
     fn namesPart(c: *const Checker, node: Ast.Node.Index, kind: Alias.Kind) bool {
         const n = c.unwrap(node);
-        if (c.lastName(n)) |last| if (std.mem.eql(u8, last, @tagName(kind))) return true;
+        const std_name = switch (kind) {
+            .debug, .log, .math, .meta => true,
+            .std, .io_file, .part, .this, .import => false,
+        };
+        if (std_name) if (c.lastName(n)) |last| if (std.mem.eql(u8, last, @tagName(kind))) return true;
         return c.tree.nodeTag(n) == .identifier and c.aliasAt(c.tree.nodeMainToken(n), kind);
     }
 
@@ -1621,7 +1626,9 @@ pub fn collectUnionFields(gpa: std.mem.Allocator, source: [:0]const u8, union_na
     defer tree.deinit(gpa);
     for (tree.rootDecls()) |decl| {
         const var_decl = tree.fullVarDecl(decl) orelse continue;
-        if (!std.mem.eql(u8, tree.tokenSlice(var_decl.ast.mut_token + 1), union_name)) continue;
+        const decl_name = try identName(gpa, tree.tokenSlice(var_decl.ast.mut_token + 1));
+        defer gpa.free(decl_name);
+        if (!std.mem.eql(u8, decl_name, union_name)) continue;
         const init = var_decl.ast.init_node.unwrap() orelse continue;
         var buf: [2]Ast.Node.Index = undefined;
         const container = tree.fullContainerDecl(&buf, init) orelse continue;
@@ -2008,19 +2015,23 @@ const core_module_maker = "engineModule";
 
 /// The problems of the function that makes the module of the core: none when it is there, names
 /// no import, and gives the module no options but `build_options`.
-fn coreMakerProblems(tree: *const Ast, say: bool) usize {
+fn coreMakerProblems(gpa: std.mem.Allocator, tree: *const Ast, say: bool) error{OutOfMemory}!usize {
     for (tree.rootDecls()) |decl| {
         if (tree.nodeTag(decl) != .fn_decl) continue;
         var buf: [1]Ast.Node.Index = undefined;
         const proto = tree.fullFnProto(&buf, tree.nodeData(decl).node_and_node[0]) orelse continue;
         const name_token = proto.name_token orelse continue;
-        if (!std.mem.eql(u8, tree.tokenSlice(name_token), core_module_maker)) continue;
+        const fn_name = try identName(gpa, tree.tokenSlice(name_token));
+        defer gpa.free(fn_name);
+        if (!std.mem.eql(u8, fn_name, core_module_maker)) continue;
         const body = tree.nodeData(decl).node_and_node[1];
         var problems: usize = 0;
         var t = tree.firstToken(body);
         while (t <= tree.lastToken(body)) : (t += 1) {
             if (tree.tokenTag(t) != .identifier) continue;
-            const word = tree.tokenSlice(t);
+            // The name, with `@"..."` undone: `@"add\x49mport"` is `addImport`.
+            const word = try identName(gpa, tree.tokenSlice(t));
+            defer gpa.free(word);
             const imports = std.mem.indexOf(u8, word, "Import") != null or std.mem.eql(u8, word, "imports");
             // `b.addOptions()` makes the options; `mod.addOptions(name, ...)` gives them to the
             // module under a name, which may be only `build_options`.
@@ -2201,7 +2212,7 @@ pub fn checkTree(gpa: std.mem.Allocator, files: *const Files, say: bool) !TreeRe
         if (say) std.debug.print("build.zig: module {s} must be listed and import no module: `.imports = &.{{}}`\n", .{core_module});
         report.build_problems += 1;
     }
-    report.build_problems += coreMakerProblems(&build_tree, say);
+    report.build_problems += try coreMakerProblems(gpa, &build_tree, say);
 
     var reached: std.StringHashMapUnmanaged(void) = .empty;
     defer reached.deinit(gpa);
@@ -2746,6 +2757,31 @@ test "valid Zig close to a name for std passes" {
     for (nested.items) |f| std.debug.print("unexpected: {s} at {d}\n", .{ @tagName(f.rule), f.line });
     try testing.expectEqual(@as(usize, 0), nested.items.len);
 
+    // A local named `io_file` is no name for `std.Io.File`.
+    var local = try findingsIn(.helper, "helper/x.zig",
+        \\const std = @import("std");
+        \\fn f(io_file: Sink) void {
+        \\    io_file.stderr();
+        \\}
+        \\
+    );
+    defer local.deinit(testing.allocator);
+    for (local.items) |f| std.debug.print("unexpected: {s} at {d}\n", .{ @tagName(f.rule), f.line });
+    try testing.expectEqual(@as(usize, 0), local.items.len);
+
+    // Written `@"..."`, a union `Event` is `Event`: what changes a client's view by hand is found.
+    var event = try findingsIn(.client, "client/x.zig",
+        \\const @"Ev\x65nt" = union(enum) { ready: u8 };
+        \\fn f(e: Event) void {
+        \\    switch (e) {
+        \\        .ready => {},
+        \\    }
+        \\}
+        \\
+    );
+    defer event.deinit(testing.allocator);
+    try testing.expect(rulesOf(event.items).contains(.projection_mutation));
+
     // Written `@"..."`, escapes and all, a name is the same name, both ways. `zig fmt`, which
     // `check-source` runs, writes these without quotes, so they are tested here and not planted.
     const Case = struct { rule: Rule, source: [:0]const u8 };
@@ -2883,6 +2919,7 @@ test "the module of the core and the protocol imports no module" {
     // options, or is gone.
     for ([_][:0]const u8{
         "    mod.addImport(\"recorder\", recorder);\n",
+        "    mod.@\"add\\x49mport\"(\"recorder\", recorder);\n",
         "    mod.addOptions(\"paths\", paths);\n",
         "    _ = b.createModule(.{ .root_source_file = b.path(\"x.zig\"), .imports = &.{} });\n",
     }) |line| {
