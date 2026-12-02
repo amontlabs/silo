@@ -20,3 +20,8 @@ An agent's part, 2 December 2026, from `research/2026-12-02-traffic-denial-login
   posix_spawn '/bin/bash'`, which tells it nothing. Proposed: a hook never decides or enforces; with
   your yes, a hook the vendor documents may give the model the precaution's reason; the probe
   enforces either way. This changes what the model reads, so it is polarzero's to rule.
+
+## polarzero's words, 2 December 2026
+
+polarzero confirmed the decision (`plan take no-hook-for-a-denial`) and rejected using an agent
+program's own hook here: staying out of agent-harness specifics is one of the main points of Silo.
