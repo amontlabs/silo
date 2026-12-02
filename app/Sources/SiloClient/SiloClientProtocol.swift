@@ -60,7 +60,8 @@ public protocol SiloClientProtocol: Sendable {
 
     // record
     // A nil computer reads the engine's own record, which holds every event.
-    func recordQuery(_ query: RecordQuery) throws(SiloError) -> [RecordLine]
+    /// Every line the query answers, a line this build cannot read kept in its place.
+    func recordEntries(_ query: RecordQuery) throws(SiloError) -> [RecordEntry]
     func recordHead(computer: UInt64?) throws(SiloError) -> RecordHead
     func recordVerify(computer: UInt64?) throws(SiloError) -> RecordVerify
 
@@ -96,5 +97,19 @@ public enum SiloPaths {
         if let data = environment["SILO_DATA"], !data.isEmpty { return data }
         let home = environment["HOME"].flatMap { $0.isEmpty ? nil : $0 } ?? NSHomeDirectory()
         return (home as NSString).appendingPathComponent("Library/Application Support/Silo")
+    }
+}
+
+extension SiloClientProtocol {
+    /// The lines the query answers; fails at the first line this build cannot read.
+    public func recordQuery(_ query: RecordQuery) throws(SiloError) -> [RecordLine] {
+        var lines: [RecordLine] = []
+        for entry in try recordEntries(query) {
+            switch entry {
+            case .line(let line): lines.append(line)
+            case .unreadable(let u): throw .decodingFailed(u.reason)
+            }
+        }
+        return lines
     }
 }

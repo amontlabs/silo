@@ -11,6 +11,9 @@ public enum EpistemicKind: String, Hashable, Sendable, CaseIterable {
     case opinion
     /// Facts or reports that were lost, or that a source could not see, recorded as missing.
     case gap
+    /// A line of the record this app cannot read. Nothing in it is known: it is neither a fact,
+    /// a report, an opinion nor a gap, and it is shown as its bytes.
+    case unreadable
 }
 
 /// The rail drawn beside an item, one per kind (`mac-app-design`).
@@ -19,6 +22,8 @@ public enum RailStyle: String, Hashable, Sendable, CaseIterable {
     case dotted
     case diamond
     case amberGap
+    /// Two thin lines with nothing between them: a line whose content the app cannot show.
+    case hollow
 }
 
 /// How an item of one kind looks. The views draw from this and nothing else, and
@@ -51,6 +56,10 @@ public struct EpistemicVisualSpec: Hashable, Sendable {
             EpistemicVisualSpec(
                 kind: .gap, railStyle: .amberGap, usesItalicText: false, badgeText: "RECORD GAP",
                 accessibilityPrefix: "Gap in the record", isVerifiedFact: false)
+        case .unreadable:
+            EpistemicVisualSpec(
+                kind: .unreadable, railStyle: .hollow, usesItalicText: false, badgeText: "UNREADABLE LINE",
+                accessibilityPrefix: "A line this app cannot read", isVerifiedFact: false)
         }
     }
 
@@ -150,6 +159,41 @@ public struct RecordLineID: Hashable, Sendable {
         self.scope = scope
         self.seq = seq
     }
+}
+
+/// A line of a record this app cannot read, as the app shows it: its number when it names one,
+/// and its bytes, escaped.
+public struct PresentedUnreadableLine: Hashable, Sendable, Identifiable {
+    public let scope: RecordScope
+    public let line: UnreadableRecordLine
+
+    public init(_ line: UnreadableRecordLine, scope: RecordScope) {
+        self.scope = scope
+        self.line = line
+    }
+
+    /// Always `unreadable`: never a fact, a report, an opinion or a gap.
+    public var kind: EpistemicKind { .unreadable }
+    public var visual: EpistemicVisualSpec { .of(kind) }
+    public var id: UnreadableLineID { UnreadableLineID(scope: scope, position: line.position) }
+
+    public static let title = "A line this app cannot read"
+
+    /// "Line 12", or where a line that names no number stands.
+    public var place: String {
+        if let seq = line.seq { return "Line \(seq)" }
+        if let after = line.after { return "After line \(after)" }
+        return "At the start of the record"
+    }
+
+    /// The line's bytes, escaped so that none can pass for something else.
+    public var text: String { line.escapedText }
+}
+
+/// A line of a record this app cannot read, named apart from those of other records.
+public struct UnreadableLineID: Hashable, Sendable {
+    public let scope: RecordScope
+    public let position: RecordPosition
 }
 
 /// One line of the record as the app shows it.

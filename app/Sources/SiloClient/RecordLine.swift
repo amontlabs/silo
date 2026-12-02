@@ -289,6 +289,174 @@ public struct RecordLine: Hashable, Sendable {
     }
 }
 
+/// A line of the record this build cannot read: text that is not a whole line of version 1, or
+/// not UTF-8. It is kept beside the lines read, in its place, and never read as a fact, a report
+/// or a gap: nothing in it is known but its bytes.
+public struct UnreadableRecordLine: Hashable, Sendable {
+    /// The line's own number, when the line is a JSON object that still names one. Nothing else
+    /// is taken from it.
+    public let seq: UInt64?
+    /// The number of the line read before it in the same answer, or the one the read went on
+    /// after; nil at the start of the record. It places a line that names no number of its own.
+    public let after: UInt64?
+    /// Which line with no number of its own this is among those after the same line: 0 for the
+    /// first. 0 for a line that names a number.
+    public let ordinal: Int
+    /// The line as stored, its bytes that are not UTF-8 replaced by U+FFFD.
+    public let raw: String
+    /// The line's size as stored, in bytes.
+    public let byteCount: Int
+    /// Why it could not be read.
+    public let reason: String
+
+    public init(seq: UInt64?, after: UInt64?, ordinal: Int = 0, raw: String, byteCount: Int? = nil, reason: String) {
+        self.seq = seq
+        self.after = after
+        self.ordinal = seq == nil ? ordinal : 0
+        self.raw = raw
+        self.byteCount = byteCount ?? raw.utf8.count
+        self.reason = reason
+    }
+
+    /// Where the line stands in its record: at its own number, or just after the line it follows.
+    public var position: RecordPosition {
+        if let seq { return RecordPosition(seq: seq, sub: 0) }
+        return RecordPosition(seq: after, sub: 1 + ordinal)
+    }
+
+    /// The line as text that shows every byte: control characters, backslashes and the marks that
+    /// turn or hide text are written as escapes, so nothing in it can pass for something else on screen.
+    public var escapedText: String {
+        var out = ""
+        out.reserveCapacity(raw.utf8.count)
+        for scalar in raw.unicodeScalars {
+            switch scalar {
+            case "\\": out += "\\\\"
+            case "\n": out += "\\n"
+            case "\r": out += "\\r"
+            case "\t": out += "\\t"
+            default:
+                let v = scalar.value
+                // C0 and C1 controls, DEL, and the marks that turn text around or hide in it.
+                if v < 0x20 || (0x7F...0x9F).contains(v) || (0x200B...0x200F).contains(v)
+                    || (0x202A...0x202E).contains(v) || (0x2066...0x2069).contains(v) || v == 0xFEFF {
+                    out += "\\u{\(String(v, radix: 16))}"
+                } else {
+                    out.unicodeScalars.append(scalar)
+                }
+            }
+        }
+        return out
+    }
+}
+
+/// Where an entry stands in its record, oldest first: a line at its number, then the lines with
+/// no number of their own that came after it, in the order read. A nil `seq` is the record's
+/// start.
+public struct RecordPosition: Hashable, Sendable, Comparable {
+    public let seq: UInt64?
+    public let sub: Int
+
+    public init(seq: UInt64?, sub: Int) {
+        self.seq = seq
+        self.sub = sub
+    }
+
+    public static func < (a: RecordPosition, b: RecordPosition) -> Bool {
+        switch (a.seq, b.seq) {
+        case (nil, nil): a.sub < b.sub
+        case (nil, _): true
+        case (_, nil): false
+        case (let x?, let y?): x != y ? x < y : a.sub < b.sub
+        }
+    }
+}
+
+/// One line `silo_record_query` handed out: read, or kept as the line this build cannot read.
+public enum RecordEntry: Hashable, Sendable {
+    case line(RecordLine)
+    case unreadable(UnreadableRecordLine)
+
+    public var position: RecordPosition {
+        switch self {
+        case .line(let l): RecordPosition(seq: l.seq, sub: 0)
+        case .unreadable(let u): u.position
+        }
+    }
+
+    /// The bytes the line takes as stored.
+    public var byteCount: Int {
+        switch self {
+        case .line(let l): l.raw.utf8.count
+        case .unreadable(let u): u.byteCount
+        }
+    }
+
+    /// The line number the entry names, for a read that goes on after it.
+    public var seq: UInt64? {
+        switch self {
+        case .line(let l): l.seq
+        case .unreadable(let u): u.seq
+        }
+    }
+}
+
+extension RecordLine {
+    /// Reads the lines `silo_record_query` hands out, one per line, empty lines skipped. A line
+    /// that cannot be read is kept, as an `UnreadableRecordLine` in its place, and the lines
+    /// before and after it are still read. `after` is the number the read went on after.
+    public static func decodeEntries(_ data: Data, after: UInt64? = nil) -> [RecordEntry] {
+        var entries: [RecordEntry] = []
+        var last = after
+        var ordinal = 0
+        for bytes in data.split(separator: 0x0A, omittingEmptySubsequences: true) {
+            let lineData = Data(bytes)
+            let reason: String
+            if let text = String(data: lineData, encoding: .utf8) {
+                do {
+                    let line = try decode(line: text)
+                    entries.append(.line(line))
+                    last = line.seq
+                    ordinal = 0
+                    continue
+                } catch {
+                    reason = Self.describe(error)
+                }
+            } else {
+                reason = "the line is not UTF-8"
+            }
+            let seq = Self.seqOfUnreadable(lineData)
+            entries.append(.unreadable(UnreadableRecordLine(
+                seq: seq, after: last, ordinal: ordinal, raw: String(decoding: lineData, as: UTF8.self),
+                byteCount: lineData.count, reason: reason)))
+            if let seq {
+                last = seq
+                ordinal = 0
+            } else {
+                ordinal += 1
+            }
+        }
+        return entries
+    }
+
+    /// The number a line this build cannot read still names: its top-level `seq`, when the line
+    /// is a JSON object of bounded depth.
+    private static func seqOfUnreadable(_ data: Data) -> UInt64? {
+        guard (try? SiloJSON.checkDepth(data)) != nil,
+              let object = try? JSONDecoder().decode([String: JSONValue].self, from: data)
+        else { return nil }
+        return object["seq"]?.uint64Value
+    }
+
+    private static func describe(_ error: SiloError) -> String {
+        switch error {
+        case .decodingFailed(let what): what
+        case .unsupportedVersion(let v): "RecordLine: version \(v), which this app does not read"
+        default: "\(error)"
+        }
+    }
+}
+
 /// Reads a time as the engine writes it (`2026-11-28T10:01:00.000000000Z`): exactly that form, a
 /// real instant of the UTC calendar from 1970 to the last nanosecond an `Int64` holds. Anything
 /// else is nil.

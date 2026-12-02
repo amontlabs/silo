@@ -1186,9 +1186,10 @@ public final class SiloStore {
         let calls = c.calls
         spawn {
             let answer = await calls.submit(.read) { () throws(SiloError) -> RecordRead in
-                let lines = try client.recordQuery(query)
+                // A line the app cannot read is kept in its place; the lines around it are read.
+                let entries = try client.recordEntries(query)
                 var log = base ?? RecordLog()
-                let merged = log.merge(lines)
+                let merged = log.merge(entries: entries)
                 // Compared byte for byte off the main actor with the lines held when the read
                 // started, which are still those held when it is kept. A read from those lines
                 // compares only the lines it brought; a whole read compares every line, each
@@ -1587,14 +1588,15 @@ public final class SiloStore {
     }
 
     /// Whether History may lack entries: the engine's own record or a computer's is not read, is
-    /// being read, could not be read or was cut to its limit; events went by that the store does
+    /// being read, could not be read, holds a line the app cannot read, or was cut to its
+    /// limit; events went by that the store does
     /// not hold; or the shown state holds what no event read explains.
     public var historyIsPartial: Bool {
         guard let p = projection else { return true }
         if liveEventsSkipped || historyLacksEvents { return true }
         func partial(_ state: LoadState<RecordLog>?) -> Bool {
             guard let state, let log = state.value else { return true }
-            return state.isLoading || state.error != nil || state.unsupportedReason != nil || log.isTruncated
+            return state.isLoading || state.error != nil || state.unsupportedReason != nil || log.mayLackLines
         }
         if partial(engineRecord) { return true }
         return p.computers.contains { partial(recordsByComputer[$0.id]) }

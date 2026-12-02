@@ -259,16 +259,46 @@ public struct LRUCache<Key: Hashable & Sendable, Value: Sendable & Equatable>: E
 }
 
 /// The lines of one computer's record the app holds: sorted by `seq`, each `seq` once, at most
-/// `capacity` of them (the newest).
+/// `capacity` of them and at most `byteCapacity` bytes of them (the newest). Lines this build
+/// cannot read are held in their place beside them, and count toward both bounds.
 public struct RecordLog: Equatable, Sendable {
     public static let capacity = 10_000
+    /// The bytes of lines held, as stored: a few lines of a megabyte each must not hold the app's
+    /// memory where 10,000 short ones would not.
+    public static let byteCapacity = 64 * 1024 * 1024
+    /// What the app holds of a record, said to the person: "the newest 10,000 lines, up to 64 MB".
+    public static var limitText: String {
+        "the newest \(capacity.formatted()) lines, up to \(byteCapacity / (1024 * 1024)) MB"
+    }
 
+    /// The lines read, oldest first.
     public private(set) var lines: [RecordLine] = []
-    /// Lines were left out to stay within `capacity`.
+    /// The lines this build cannot read, oldest first. None of them is a fact, a report or a gap.
+    public private(set) var unreadable: [UnreadableRecordLine] = []
+    /// Lines were left out to stay within `capacity` and `byteCapacity`.
     public private(set) var isTruncated = false
+    /// The bytes of every line held, as stored, kept as lines come and go.
+    public private(set) var byteCount = 0
+    /// The highest seq read: a read that goes on from here asks for the lines past it. It stays
+    /// when the line itself was left out to stay within the bounds.
+    public private(set) var lastSeq: UInt64?
 
     public init(lines: [RecordLine] = []) {
         merge(lines)
+    }
+
+    public init(entries: [RecordEntry]) {
+        merge(entries: entries)
+    }
+
+    /// Whether lines of the record may be missing from `lines`: older ones were left out, or a
+    /// line held could not be read.
+    public var mayLackLines: Bool { isTruncated || !unreadable.isEmpty }
+
+    /// Every line held, read or not, oldest first.
+    public var entries: [RecordEntry] {
+        guard !unreadable.isEmpty else { return lines.map(RecordEntry.line) }
+        return (lines.map(RecordEntry.line) + unreadable.map(RecordEntry.unreadable)).sorted { $0.position < $1.position }
     }
 
     /// Whether this log and `other` hold the same lines byte for byte, including the truncation
@@ -277,8 +307,13 @@ public struct RecordLog: Equatable, Sendable {
     /// line is decoded from its bytes alone (`RecordLine.decode(line:)`), so the same bytes are
     /// the same line.
     public func sameBytes(as other: RecordLog?) -> Bool {
-        guard let other, isTruncated == other.isTruncated, lines.count == other.lines.count else {
+        guard let other, isTruncated == other.isTruncated, lines.count == other.lines.count,
+              unreadable.count == other.unreadable.count
+        else {
             return false
+        }
+        for (a, b) in zip(unreadable, other.unreadable) {
+            if a.position != b.position || !Self.sameBytes(a.raw, b.raw) { return false }
         }
         let sameStorage = lines.withUnsafeBufferPointer { a in
             other.lines.withUnsafeBufferPointer { b in a.baseAddress == b.baseAddress }
@@ -306,33 +341,92 @@ public struct RecordLog: Equatable, Sendable {
         return x.elementsEqual(y)
     }
 
-    /// Adds `new`; a line already held is replaced by the newer read of it. Returns whether the
-    /// lines held changed: a line was added, or one held was read again with other bytes. Only
-    /// the lines of `new` are compared, so a read that brings one line costs one line, however
-    /// many the log holds.
     @discardableResult
     public mutating func merge(_ new: [RecordLine]) -> Bool {
+        merge(entries: new.map(RecordEntry.line))
+    }
+
+    /// Adds `new`; a line already held is replaced by the newer read of it, whether or not
+    /// either read could be read. Returns whether the lines held changed: a line was added, or
+    /// one held was read again with other bytes. Only the lines of `new` are compared, so a read
+    /// that brings one line costs one line, however many the log holds.
+    @discardableResult
+    public mutating func merge(entries new: [RecordEntry]) -> Bool {
         guard !new.isEmpty else { return false }
-        var bySeq: [UInt64: RecordLine] = Dictionary(lines.map { ($0.seq, $0) }, uniquingKeysWith: { _, b in b })
+        var held: [RecordPosition: RecordEntry] = [:]
+        held.reserveCapacity(lines.count + unreadable.count + new.count)
+        for line in lines { held[RecordPosition(seq: line.seq, sub: 0)] = .line(line) }
+        for u in unreadable { held[u.position] = .unreadable(u) }
         var changed = false
-        for line in new {
-            if let held = bySeq.updateValue(line, forKey: line.seq) {
-                if !changed, !Self.sameBytes(held.raw, line.raw) { changed = true }
+        var bytes = byteCount
+        for entry in new {
+            if let seq = entry.seq { lastSeq = max(lastSeq ?? seq, seq) }
+            bytes += entry.byteCount
+            if let before = held.updateValue(entry, forKey: entry.position) {
+                bytes -= before.byteCount
+                if !changed, !Self.sameEntry(before, entry) { changed = true }
             } else {
                 changed = true
             }
         }
-        var merged = bySeq.values.sorted { $0.seq < $1.seq }
-        if merged.count > Self.capacity {
-            merged.removeFirst(merged.count - Self.capacity)
+        var merged = held.values.sorted { $0.position < $1.position }
+        // The oldest lines go first, until both bounds hold.
+        var drop = max(merged.count - Self.capacity, 0)
+        for entry in merged.prefix(drop) { bytes -= entry.byteCount }
+        while drop < merged.count, bytes > Self.byteCapacity {
+            bytes -= merged[drop].byteCount
+            drop += 1
+        }
+        if drop > 0 {
+            merged.removeFirst(drop)
             isTruncated = true
         }
-        lines = merged
+        byteCount = bytes
+        lines = []
+        unreadable = []
+        lines.reserveCapacity(merged.count)
+        for entry in merged {
+            switch entry {
+            case .line(let line): lines.append(line)
+            case .unreadable(let u): unreadable.append(u)
+            }
+        }
         return changed
     }
 
-    /// The seq of the last line held: a read that goes on from here asks for the lines past it.
-    public var lastSeq: UInt64? { lines.last?.seq }
+    /// The lines held that the app cannot read and that may lie after line `after` (nil: from
+    /// the start) up to and with line `through` (nil: to the end). One that names no number lies
+    /// just after the line it follows.
+    public func unreadable(after: UInt64?, through: UInt64?) -> [UnreadableRecordLine] {
+        unreadable.filter { u in
+            if let seq = u.seq {
+                return (after.map { seq > $0 } ?? true) && (through.map { seq <= $0 } ?? true)
+            }
+            guard let follows = u.after else { return after == nil }
+            return (after.map { follows >= $0 } ?? true) && (through.map { follows < $0 } ?? true)
+        }
+    }
+
+    /// The lines held that the app cannot read and that may lie after `fromNs` up to and with
+    /// `toNs`. Such a line has no time the app can read: it is left out only when a line read
+    /// after it is at or before `fromNs`, or one read before it is past `toNs`.
+    public func unreadable(fromNs: Int64?, toNs: Int64?) -> [UnreadableRecordLine] {
+        unreadable.filter { u in
+            let p = u.position
+            let at = lines.partitionPoint { RecordPosition(seq: $0.seq, sub: 0) < p }
+            if let fromNs, at < lines.count, lines[at].timeNs <= fromNs { return false }
+            if let toNs, at > 0, lines[at - 1].timeNs > toNs { return false }
+            return true
+        }
+    }
+
+    private static func sameEntry(_ a: RecordEntry, _ b: RecordEntry) -> Bool {
+        switch (a, b) {
+        case (.line(let x), .line(let y)): sameBytes(x.raw, y.raw)
+        case (.unreadable(let x), .unreadable(let y)): sameBytes(x.raw, y.raw)
+        default: false
+        }
+    }
 }
 
 /// How each operation of one history ended, as `follow` said: the most recent `capacity`.
@@ -388,5 +482,19 @@ public struct DiffKey: Hashable, Sendable {
         self.computer = computer
         self.from = from
         self.to = to
+    }
+}
+
+extension Array {
+    /// The index of the first element for which `isBefore` is false, in an array where every
+    /// element for which it is true comes first.
+    func partitionPoint(_ isBefore: (Element) -> Bool) -> Int {
+        var low = 0
+        var high = count
+        while low < high {
+            let mid = (low + high) / 2
+            if isBefore(self[mid]) { low = mid + 1 } else { high = mid }
+        }
+        return low
     }
 }

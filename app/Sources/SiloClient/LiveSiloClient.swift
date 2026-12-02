@@ -326,7 +326,7 @@ public final class LiveSiloClient: SiloClientProtocol {
     // record
     // -----------------------------------------------------------------------------------------
 
-    public func recordQuery(_ query: RecordQuery) throws(SiloError) -> [RecordLine] {
+    public func recordEntries(_ query: RecordQuery) throws(SiloError) -> [RecordEntry] {
         let kinds = SiloOptU64(present: query.kindBits != nil, value: query.kindBits ?? 0)
         let limit = SiloOptU32(present: query.limit != nil, value: query.limit ?? 0)
         let afterSeq = SiloOptU64(present: query.afterSeq != nil, value: query.afterSeq ?? 0)
@@ -335,7 +335,7 @@ public final class LiveSiloClient: SiloClientProtocol {
                 $0, query.computer ?? 0, optI64(query.sinceNs), optI64(query.untilNs), kinds,
                 query.filter.rawCode, limit, afterSeq, $1)
         }
-        return try RecordLine.decodeLines(data)
+        return RecordLine.decodeEntries(data, after: query.afterSeq)
     }
 
     public func recordHead(computer: UInt64?) throws(SiloError) -> RecordHead {

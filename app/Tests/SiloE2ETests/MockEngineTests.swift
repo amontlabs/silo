@@ -914,7 +914,7 @@ final class GatedFollowClient: SiloClientProtocol, @unchecked Sendable {
         try inner.portsOpen(computer: computer, guestPort: guestPort, kind: kind)
     }
     func portsClose(port: UInt64) throws(SiloError) -> SiloAcceptedResult { try inner.portsClose(port: port) }
-    func recordQuery(_ query: RecordQuery) throws(SiloError) -> [RecordLine] { try inner.recordQuery(query) }
+    func recordEntries(_ query: RecordQuery) throws(SiloError) -> [RecordEntry] { try inner.recordEntries(query) }
     func recordHead(computer: UInt64?) throws(SiloError) -> RecordHead { try inner.recordHead(computer: computer) }
     func recordVerify(computer: UInt64?) throws(SiloError) -> RecordVerify { try inner.recordVerify(computer: computer) }
     func receiptsList(computer: UInt64, sinceNs: Int64?, untilNs: Int64?) throws(SiloError) -> [ReceiptSummary] {

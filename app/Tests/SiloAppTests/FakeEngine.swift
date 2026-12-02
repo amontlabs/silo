@@ -138,8 +138,7 @@ final class FakeEngine: @unchecked Sendable {
     /// `checkpoints_list` answers with text the client cannot decode.
     var unreadableCheckpoints = false
     /// The record line of the event of this number does not decode: a read of a computer's
-    /// record that holds it fails whole, as `RecordLine.decodeLines` fails at the first line it
-    /// cannot read.
+    /// record hands it out as text the client cannot read, between the lines around it.
     var unreadableRecordLineAt: UInt64?
     /// Operations end as soon as they start.
     var autoFinish = false
@@ -1185,7 +1184,7 @@ final class FakeClient: SiloClientProtocol, @unchecked Sendable {
         try engine.mutate(self) { e throws(SiloError) in try e.closePort(port) }
     }
 
-    func recordQuery(_ query: RecordQuery) throws(SiloError) -> [RecordLine] {
+    func recordEntries(_ query: RecordQuery) throws(SiloError) -> [RecordEntry] {
         let key = query.computer.map { "records:\($0)" } ?? "engineRecord"
         return try engine.read(
             self, key: key, afterSeq: .some(query.afterSeq),
@@ -1196,10 +1195,12 @@ final class FakeClient: SiloClientProtocol, @unchecked Sendable {
                 (query.afterSeq.map { line.seq > $0 } ?? true) && (query.sinceNs.map { line.timeNs >= $0 } ?? true)
             }
             e.recordAnswers[key, default: []].append(lines.map(\.seq))
-            if query.computer != nil, let bad = e.unreadableRecordLineAt, lines.contains(where: { $0.seq == bad }) {
-                throw .decodingFailed("RecordLine: Number 1e400 is not representable in Swift.")
-            }
-            return lines
+            // The answer goes through the client's own reading of the text the engine hands out.
+            let bad = query.computer == nil ? nil : e.unreadableRecordLineAt
+            let text = lines.map { line in
+                line.seq == bad ? #"{"v":1,"seq":\#(line.seq),"time":"not a time"}"# : line.raw
+            }.joined(separator: "\n")
+            return RecordLine.decodeEntries(Data(text.utf8), after: query.afterSeq)
         }
     }
     func recordHead(computer: UInt64?) throws(SiloError) -> RecordHead {
