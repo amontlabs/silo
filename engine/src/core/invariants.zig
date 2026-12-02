@@ -355,7 +355,7 @@ fn Walker(comptime Root: type, comptime rules: []const Rule) type {
                 .@"union" => |u| {
                     const tag = std.meta.activeTag(value.*);
                     inline for (u.field_names, u.field_types) |name, F| {
-                        if (tag == @field(u.tag_type.?, name)) try self.walk(F, path ++ "." ++ name, &@field(value.*, name));
+                        if (tag == @field(checked.present(u.tag_type), name)) try self.walk(F, path ++ "." ++ name, &@field(value.*, name));
                     }
                 },
                 .type, .noreturn, .float, .pointer, .comptime_float, .comptime_int, .undefined, .null => comptime noRuleFor(T, path),
@@ -1155,8 +1155,8 @@ pub fn plant(state: *State, fault: Planted) void {
         },
         // The fork being started is being made instead, by an operation that reads another
         // computer, or another checkpoint, than the ones its row names.
-        .fork_made_from_another_source => makeForkFrom(&computers[1], &operations[0], computers[2].id, computers[1].parent_checkpoint.?),
-        .fork_made_from_another_checkpoint => makeForkFrom(&computers[1], &operations[0], computers[1].parent_computer.?, ids.make(ids.CheckpointId, 3)),
+        .fork_made_from_another_source => makeForkFrom(&computers[1], &operations[0], computers[2].id, checked.present(computers[1].parent_checkpoint)),
+        .fork_made_from_another_checkpoint => makeForkFrom(&computers[1], &operations[0], checked.present(computers[1].parent_computer), ids.make(ids.CheckpointId, 3)),
         .restore_of_a_failed_checkpoint => {
             // The fork being started is being restored instead, to the checkpoint that failed.
             computers[1].state = .restoring;

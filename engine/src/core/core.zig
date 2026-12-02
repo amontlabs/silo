@@ -129,9 +129,7 @@ fn accept(accepted: api.Accepted) api.Reply {
 /// The row an operation, a link or a port names. Nothing removes a row while something of the
 /// state still names it, and `invariants.zig` holds every state to that: the row is there.
 fn rowOf(list: anytype, id: anytype) *@TypeOf(list.*).Item {
-    const index = state_mod.indexOf(list, id);
-    std.debug.assert(index != null);
-    return &list.items[index.?];
+    return &list.items[checked.present(state_mod.indexOf(list, id))];
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -843,9 +841,7 @@ fn setComputerState(ctx: *Ctx, id: ids.ComputerId, to: api.ComputerState) Error!
 /// Removes a computer and every row that belongs to it.
 fn removeComputer(ctx: *Ctx, id: ids.ComputerId) Error!void {
     const state = ctx.state;
-    const index = state_mod.indexOf(&state.computers, id);
-    std.debug.assert(index != null);
-    state.computers.orderedRemove(index.?);
+    state.computers.orderedRemove(checked.present(state_mod.indexOf(&state.computers, id)));
     removeWhere(&state.attachments, id);
     removeWhere(&state.links, id);
     removeWhere(&state.ports, id);
@@ -865,10 +861,9 @@ fn removeWhere(list: anytype, computer: ids.ComputerId) void {
 }
 
 fn removePort(ctx: *Ctx, id: ids.PortId) Error!void {
-    const index = state_mod.indexOf(&ctx.state.ports, id);
-    std.debug.assert(index != null);
-    const computer = ctx.state.ports.items[index.?].computer;
-    ctx.state.ports.orderedRemove(index.?);
+    const index = checked.present(state_mod.indexOf(&ctx.state.ports, id));
+    const computer = ctx.state.ports.items[index].computer;
+    ctx.state.ports.orderedRemove(index);
     try emit(ctx, .{ .port_closed = .{ .port = id, .computer = computer } });
 }
 
@@ -944,9 +939,7 @@ fn finish(ctx: *Ctx, work: *const Work, outcome: moves.Outcome) Error!void {
         .revoke_host => |*w| switch (outcome) {
             .done => {
                 const c = rowOf(&state.computers, w.computer);
-                const index = hostIndex(c, &w.host);
-                std.debug.assert(index != null);
-                c.hosts.orderedRemove(index.?);
+                c.hosts.orderedRemove(checked.present(hostIndex(c, &w.host)));
                 try emit(ctx, .{ .host_revoked = w.* });
             },
             .failed => {},
@@ -962,18 +955,14 @@ fn finish(ctx: *Ctx, work: *const Work, outcome: moves.Outcome) Error!void {
         },
         .detach_secret => |w| switch (outcome) {
             .done => {
-                const index = state_mod.indexOfAttachment(state, w.secret, w.computer);
-                std.debug.assert(index != null);
-                state.attachments.orderedRemove(index.?);
+                state.attachments.orderedRemove(checked.present(state_mod.indexOfAttachment(state, w.secret, w.computer)));
                 try emit(ctx, .{ .secret_detached = w });
             },
             .failed => {},
         },
         .delete_secret => |w| switch (outcome) {
             .done => {
-                const index = state_mod.indexOf(&state.secrets, w.secret);
-                std.debug.assert(index != null);
-                state.secrets.orderedRemove(index.?);
+                state.secrets.orderedRemove(checked.present(state_mod.indexOf(&state.secrets, w.secret)));
                 var a: usize = 0;
                 while (a < state.attachments.len) {
                     if (state.attachments.items[a].secret == w.secret) {
@@ -1052,9 +1041,7 @@ fn observation(ctx: *Ctx, o: *const input.Observation) Error!void {
                 // closes.
                 .opening, .closing => {
                     // A port that is opening or closing has the operation that does it.
-                    const found = portFinished(state, ref.port);
-                    std.debug.assert(found != null);
-                    const finished: *bool = found.?;
+                    const finished: *bool = checked.present(portFinished(state, ref.port));
                     if (finished.*) return;
                     finished.* = true;
                     ctx.out.changed = true;
