@@ -1,0 +1,44 @@
+diff --git a/app/Tests/SiloClientTests/Wave3FFIAuditTests.swift b/app/Tests/SiloClientTests/Wave3FFIAuditTests.swift
+index 1e8bcc9cd..49ad6b2bf 100644
+--- a/app/Tests/SiloClientTests/Wave3FFIAuditTests.swift
++++ b/app/Tests/SiloClientTests/Wave3FFIAuditTests.swift
+@@ -382,6 +382,39 @@ extension FFI {
+             FFI.stopClean()
+         }
+ 
++        /// A snapshot whose follower is still connecting, to an engine that took the connection
++        /// and does not answer it, is woken by `close()` as every other call is. The header
++        /// promises that a close wakes a call under way; the session loop closes its handle to
++        /// connect again and to stop, and waits for the call to return.
++        @Test func aCloseWakesASnapshotWhoseFollowerIsConnecting() throws {
++            try FFI.startFresh()
++            // The client's own connection is answered; every later one, the follower's, is
++            // taken and never answered.
++            let engine = try HostileEngine { kind, n in
++                if n >= 2 { return .send([]) }
++                return handshake(kind) ?? .close
++            }
++            defer { engine.stop() }
++            let client = LiveSiloClient(handle: try SiloClientHandle.open(dataDirectory: engine.dataDirectory))
++            let ended = DispatchSemaphore(value: 0)
++            let returnedAt = Found<Date>()
++            Thread.detachNewThread {
++                _ = try? client.snapshot()
++                returnedAt.set(Date())
++                ended.signal()
++            }
++            let until = Date().addingTimeInterval(5)
++            while engine.connections < 2, Date() < until { usleep(10_000) }
++            #expect(engine.connections >= 2, "the follower never connected")
++            usleep(200_000)
++            let closedAt = Date()
++            client.close()
++            _ = ended.wait(timeout: .now() + 40)
++            let waited = (returnedAt.get() ?? Date()).timeIntervalSince(closedAt)
++            #expect(waited < 1, "the snapshot returned \(waited) s after its handle was closed")
++            FFI.stopClean()
++        }
++
+         // -------------------------------------------------------------------------------------
+         // Many threads on a real engine
+         // -------------------------------------------------------------------------------------
