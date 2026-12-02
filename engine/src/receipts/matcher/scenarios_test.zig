@@ -96,6 +96,16 @@ fn World(comptime planted: match.Planted) type {
             return first;
         }
 
+        /// A commit the disk source read the time of, in nanoseconds of the guest's clock.
+        fn commitAt(self: *Self, tid: types.Tid, time: u64, facts: []const FileFact) !u32 {
+            const first = self.m.fact_len;
+            try self.m.commitTimed(self.m.count(), tid, time, self.n, self.line, facts);
+            try self.m.delivered(self.m.count(), tid);
+            self.line += facts.len;
+            _ = try self.m.decide();
+            return first;
+        }
+
         fn conn(self: *Self, c: types.Connection) !u32 {
             const first = self.m.fact_len;
             try self.m.connection(self.m.count(), self.n, self.line, c);
@@ -346,8 +356,10 @@ test "a restore opens a new count: a report of one side never matches a fact of 
     const hidden = try w.commit(6, &.{wfact(notes, 5000)});
     try w.expect(hidden, .{ .unattributed = .no_report });
     // The restore takes the kernel's numbers and the file keys back; A writes the same key.
-    try testing.expectError(error.RingNotDrained, w.m.restore(moment, w.n + 1));
-    _ = try w.m.restore(moment, w.n);
+    try testing.expectError(error.RingNotDrained, w.m.restore(moment, w.n + 1, 6));
+    // The paused guest committed transaction 7, which the disk source has not delivered.
+    try testing.expectError(error.DiskNotDelivered, w.m.restore(moment, w.n, 7));
+    _ = try w.m.restore(moment, w.n, 6);
     w.n = moment.kernel;
     try w.rep(100, write(notes, 5));
     const again = try w.commit(5, &.{wfact(notes, 5000)});
@@ -364,7 +376,7 @@ test "one count across a restore frames the innocent run (planted)" {
     // B's hidden write; its fact is delivered but not yet decided when the restore comes.
     try w.m.commit(w.m.count(), 6, w.n + 1, 0, &.{wfact(notes, 5000)});
     try w.m.delivered(w.m.count(), 6);
-    _ = try w.m.restore(moment, w.n);
+    _ = try w.m.restore(moment, w.n, 6);
     w.n = moment.kernel;
     try w.rep(100, write(notes, 6));
     _ = try w.m.decide();
@@ -533,12 +545,38 @@ test "65 reports of one fact: the 65th, of another run, still makes it several r
     try w.expect(c10, .{ .unattributed = .several_runs });
 }
 
-test "a write's account ends past its window: the data's first landing 9 commits later is no report" {
+test "with no commit times, a write's account ends past its commits: a first landing 65 commits later is no report" {
     var w = try W.init();
     defer w.deinit();
     try w.rep(100, write(notes, 10));
-    const c19 = try w.commit(10 + 9, &.{wfact(notes, 5000)});
-    try w.expect(c19, .{ .unattributed = .no_report });
+    const c75 = try w.commit(10 + match.write_commits + 1, &.{wfact(notes, 5000)});
+    try w.expect(c75, .{ .unattributed = .no_report });
+}
+
+const second: u64 = std.time.ns_per_s;
+
+test "a write's account is bounded by time: 20 fsync commits in 5 s still leave A's writeback A's" {
+    var w = try W.init();
+    defer w.deinit();
+    const other: FileKey = .{ .dev = root_dev, .ino = 3000, .gen = 1 };
+    try w.rep(100, write(notes, 10));
+    _ = try w.commitAt(10, 100 * second, &.{.{ .op = .change, .file = notes, .what = .{ .mtime = true }, .mode = 0o644 }});
+    var t: types.Tid = 11;
+    while (t <= 30) : (t += 1) {
+        try w.rep(200, write(other, t));
+        _ = try w.commitAt(t, 100 * second + (t - 10) * second / 4, &.{wfact(other, 7000 + t)});
+    }
+    const c31 = try w.commitAt(31, 105 * second, &.{wfact(notes, 5000)});
+    try w.expect(c31, .{ .matched = run_a });
+}
+
+test "a write's account is bounded by time: a first landing 90 s later is no report" {
+    var w = try W.init();
+    defer w.deinit();
+    try w.rep(100, write(notes, 10));
+    _ = try w.commitAt(10, 100 * second, &.{.{ .op = .change, .file = notes, .what = .{ .mtime = true }, .mode = 0o644 }});
+    const c12 = try w.commitAt(12, 190 * second, &.{wfact(notes, 5000)});
+    try w.expect(c12, .{ .unattributed = .no_report });
 }
 
 test "a create's account of its data's landing is bounded: B's hidden write 35 commits later is not A's" {
@@ -684,7 +722,7 @@ test "a raw write to a metadata block is a gap, not a hidden act" {
     var w = try W.init();
     defer w.deinit();
     try w.rep(200, raw(300));
-    var f: FileFact = .{ .op = .change, .file = notes, .what = .{ .mode = true }, .mode = 0o777, .size = 8192 };
+    var f: FileFact = .{ .op = .change, .file = notes, .what = .{ .mode = true }, .mode = 0o777, .size = 8192, .metadata = true };
     f.ranges[0] = .{ .start = 300, .len = 1 };
     f.range_count = 1;
     const c20 = try w.commit(20, &.{f});
@@ -782,4 +820,95 @@ test "a write reaches back one transaction for a change of time or size, never f
     try w.rep(200, write(notes, 9));
     const c8 = try w.commit(8, &.{.{ .op = .change, .file = notes, .what = .{ .mode = true }, .mode = 0o600 }});
     try w.expect(c8, .{ .matched = run_a });
+}
+
+/// B writes tx 9 and syncs; A's write of tx 2 landed in commit 2. Every commit is delivered and
+/// the ring drained before one `decide`, or `decide` runs after each commit.
+fn syncAgainstMatched(once: bool) !struct { sync: types.ReportOpinion, late: types.ReportOpinion } {
+    var w = try W.init();
+    defer w.deinit();
+    const c = w.m.count();
+    try w.rep(100, write(notes, 2));
+    try w.m.commit(c, 2, w.n, 0, &.{wfact(notes, 5000)});
+    try w.m.delivered(c, 2);
+    if (!once) _ = try w.m.decide();
+    try w.rep(200, write(notes, 9));
+    const late = w.m.report_len - 1;
+    try w.rep(200, .{ .sync = .{ .file = notes, .next_tid = 10, .head = w.n } });
+    const sy = w.m.report_len - 1;
+    try w.m.commit(c, 9, w.n, 1, &.{});
+    try w.m.commit(c, 10, w.n, 1, &.{});
+    try w.m.delivered(c, 10);
+    _ = try w.m.decide();
+    return .{ .sync = w.m.opinions.ofReport(sy) orelse return error.TestUnexpectedResult, .late = w.m.opinions.ofReport(late) orelse return error.TestUnexpectedResult };
+}
+
+test "a sync decided in one pass is held against the writes it settles, never an accounted one" {
+    const step = try syncAgainstMatched(false);
+    const once = try syncAgainstMatched(true);
+    try testing.expectEqual(types.ReportOpinion.mismatch, step.sync);
+    try testing.expectEqual(types.ReportOpinion.mismatch, once.sync);
+    try testing.expectEqual(types.ReportOpinion.mismatch, once.late);
+}
+
+/// B writes tx 9 and syncs; A's raw write covers the block of commit 9, still in the ring when
+/// the disk delivers commit 10. `decide` runs before the ring drains, or only after.
+fn syncBeforeRawDrains(early: bool) !types.ReportOpinion {
+    var w = try W.init();
+    defer w.deinit();
+    const c = w.m.count();
+    try w.rep(200, write(notes, 9));
+    const raw_n = w.n;
+    w.n += 1;
+    try w.m.report(.{ .count = c, .n = w.n, .pser = 200, .body = .{ .sync = .{ .file = notes, .next_tid = 10, .head = w.n } } });
+    const sy = w.m.report_len - 1;
+    w.n += 1;
+    try w.m.commit(c, 9, w.n, 0, &.{wfact(notes, 5000)});
+    try w.m.commit(c, 10, w.n, 1, &.{});
+    try w.m.delivered(c, 10);
+    if (early) _ = try w.m.decide();
+    try w.m.report(.{ .count = c, .n = raw_n, .pser = 100, .body = raw(5000) });
+    try w.m.drained(c, w.n);
+    _ = try w.m.decide();
+    return w.m.opinions.ofReport(sy) orelse error.TestUnexpectedResult;
+}
+
+test "a sync waits for every fact up to its commit to be decided" {
+    const early = try syncBeforeRawDrains(true);
+    const late = try syncBeforeRawDrains(false);
+    try testing.expectEqual(types.ReportOpinion.mismatch, late);
+    try testing.expectEqual(late, early);
+}
+
+test "a write never reaches back one transaction for a change that allocates blocks" {
+    var w = try W.init();
+    defer w.deinit();
+    try w.rep(100, write(notes, 2));
+    const c1 = try w.commit(1, &.{.{ .op = .change, .file = notes, .what = .{ .size = true, .blocks = true }, .mode = 0o644, .size = 8192 }});
+    try w.expect(c1, .{ .unattributed = .no_report });
+}
+
+test "unlinking a second hard link keeps a write's account open while the file has a name" {
+    var w = try W.init();
+    defer w.deinit();
+    try w.m.names.knownAtStart(notes, try entry(2, "notes"));
+    try w.rep(100, .{ .name = .{ .op = .link, .file = notes, .tid = 5, .entry = try entry(3, "alias") } });
+    _ = try w.commit(5, &.{.{ .op = .link, .file = notes, .entry = try entry(3, "alias") }});
+    try w.rep(100, write(notes, 10));
+    _ = try w.commit(10, &.{.{ .op = .change, .file = notes, .what = .{ .mtime = true }, .mode = 0o644 }});
+    try w.rep(100, .{ .name = .{ .op = .unlink, .file = notes, .tid = 11, .entry = try entry(3, "alias") } });
+    _ = try w.commit(11, &.{.{ .op = .unlink, .file = notes, .entry = try entry(3, "alias") }});
+    const c13 = try w.commit(13, &.{wfact(notes, 5000)});
+    try w.expect(c13, .{ .matched = run_a });
+}
+
+test "a raw write over a file's newly allocated data blocks is the raw writer's, not a gap" {
+    var w = try W.init();
+    defer w.deinit();
+    try w.rep(200, raw(6000));
+    var f: FileFact = .{ .op = .change, .file = notes, .what = .{ .size = true, .blocks = true }, .mode = 0o644, .size = 8192 };
+    f.ranges[0] = .{ .start = 6000, .len = 1 };
+    f.range_count = 1;
+    const c20 = try w.commit(20, &.{f});
+    try w.expect(c20, .{ .matched = run_b });
 }

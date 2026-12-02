@@ -206,6 +206,9 @@ pub const FileFact = struct {
     old: ?Entry = null,
     ranges: [limits.ranges_per_fact]Blocks = @splat(.{ .start = 0, .len = 0 }),
     range_count: u8 = 0,
+    /// Its blocks are the filesystem's own (inodes, directories, extent trees), not data: the
+    /// disk source says so. A change of a file's blocks names the data blocks it allocated.
+    metadata: bool = false,
 
     pub fn blocks(self: *const FileFact) []const Blocks {
         return self.ranges[0..self.range_count];
@@ -228,13 +231,9 @@ pub const FileFact = struct {
         };
     }
 
-    /// Whether its blocks are the filesystem's own (inodes, directories, extents) rather than a
-    /// file's data: a fact of names or attributes that names the blocks it changed.
+    /// Whether the blocks it names are the filesystem's own rather than a file's data.
     pub fn isMetadata(self: *const FileFact) bool {
-        return self.range_count > 0 and switch (self.op) {
-            .create, .change, .link, .unlink, .rename => true,
-            .write, .unowned => false,
-        };
+        return self.metadata and self.range_count > 0;
     }
 
     /// Whether it lands the file's data: a write in place, or a change of its blocks.

@@ -48,6 +48,9 @@ pub const Law = enum {
     append_only,
     opinions_final,
     receipts_stable,
+    /// Once the faults stop, every opinion, of a fact or a report, is the one a twin given the
+    /// same inputs reaches deciding only then.
+    opinions_timeless,
     // Liveness, within their number once the faults stop.
     all_matched,
     attributed_if_no_fault,
@@ -258,6 +261,9 @@ pub fn World(comptime planted: Planted) type {
         const M = matcher.MatcherOf(planted);
 
         m: *M,
+        /// A twin fed every input of `m` that decides only once the faults stop: an opinion,
+        /// of a fact or of a report, never depends on when `decide` runs.
+        once: *M,
         opts: Options,
         up: bool = true,
         // Guest state a restore takes back: file keys, transactions, the kernel's next number.
@@ -320,28 +326,40 @@ pub fn World(comptime planted: Planted) type {
             errdefer gpa.destroy(self);
             const m = try gpa.create(M);
             errdefer gpa.destroy(m);
-            self.* = .{ .m = m, .opts = opts };
+            const once = try gpa.create(M);
+            errdefer gpa.destroy(once);
+            self.* = .{ .m = m, .once = once, .opts = opts };
             try self.m.init(root_dev, 0);
+            try self.once.init(root_dev, 0);
             self.rec[0] = .add;
             // The helper puts a value in each run's launch; the launches are reported first.
-            try self.m.procs.launch(run_a, "A", "value-of-a");
-            try self.m.procs.launch(run_b, "B", "value-of-b");
+            for ([_]*M{ self.m, self.once }) |x| {
+                try x.procs.launch(run_a, "A", "value-of-a");
+                try x.procs.launch(run_b, "B", "value-of-b");
+            }
             try self.launch(100, "/usr/local/bin/silo-run\x00--token\x00value-of-a\x00A\x00sh\x00");
             try self.launch(200, "/usr/local/bin/silo-run\x00--token\x00value-of-b\x00B\x00sh\x00");
-            try self.m.drained(self.m.count(), self.kq);
+            try self.both("drained", .{ self.m.count(), self.kq });
             self.window_lo = self.kq;
             return self;
         }
 
         pub fn deinit(self: *Self, gpa: std.mem.Allocator) void {
+            gpa.destroy(self.once);
             gpa.destroy(self.m);
             gpa.destroy(self);
         }
 
+        /// Gives `m` and its twin the same input.
+        fn both(self: *Self, comptime name: []const u8, args: anytype) !void {
+            _ = try @call(.auto, @field(M, name), .{self.m} ++ args);
+            _ = try @call(.auto, @field(M, name), .{self.once} ++ args);
+        }
+
         fn launch(self: *Self, pser: T.Serial, argv: []const u8) !void {
-            try self.m.report(.{ .count = self.m.count(), .n = self.kq, .pser = 1, .body = .{ .fork = .{ .child = pser } } });
+            try self.both("report", .{T.Report{ .count = self.m.count(), .n = self.kq, .pser = 1, .body = .{ .fork = .{ .child = pser } } }});
             self.kq += 1;
-            try self.m.report(.{ .count = self.m.count(), .n = self.kq, .pser = pser, .body = .{ .exec = .{ .argv = try .of(argv) } } });
+            try self.both("report", .{T.Report{ .count = self.m.count(), .n = self.kq, .pser = pser, .body = .{ .exec = .{ .argv = try .of(argv) } } }});
             self.kq += 1;
         }
 
@@ -466,16 +484,16 @@ pub fn World(comptime planted: Planted) type {
         /// counted, how far the ring is drained, and how far the disk source delivered.
         fn helper(self: *Self) !void {
             while (self.losses_told < self.loss_len) : (self.losses_told += 1) {
-                try self.m.lost(self.loss_counts[self.losses_told], self.loss_rings[self.losses_told], self.losses[self.losses_told], 1);
+                try self.both("lost", .{ self.loss_counts[self.losses_told], self.loss_rings[self.losses_told], self.losses[self.losses_told], 1 });
             }
             const through = if (self.ring_len > 0) self.ring[0].n else self.kq;
-            try self.m.drained(self.m.count(), through);
+            try self.both("drained", .{ self.m.count(), through });
             // The disk source and the comparer have delivered every commit below the oldest one
             // still in flight or lost.
             var next = self.tx;
             for (self.inflight[0..self.inflight_len]) |a| next = @min(next, self.acts[a].tid);
             for (self.lostf[0..self.lostf_len]) |a| next = @min(next, self.acts[a].tid);
-            try self.m.delivered(self.m.count(), next - 1);
+            try self.both("delivered", .{ self.m.count(), next - 1 });
         }
 
         fn fileKey(key: u64) T.FileKey {
@@ -554,7 +572,7 @@ pub fn World(comptime planted: Planted) type {
 
         /// How far the account of a report naming `tid` reaches.
         fn reachOf(tid: T.Tid) T.Tid {
-            return tid + matcher.match.write_window + matcher.match.create_window;
+            return tid + matcher.match.write_commits + matcher.match.create_window;
         }
 
         /// Emits the report of act `i`, unless it is hidden.
@@ -579,27 +597,27 @@ pub fn World(comptime planted: Planted) type {
             const key = fileKey(act.key);
             switch (act.kind) {
                 .tcp => {
-                    try self.m.connection(self.m.count(), self.kq, line, .{
+                    try self.both("connection", .{ self.m.count(), self.kq, line, T.Connection{
                         .proto = .tcp,
                         .flow = .{ .dst = server, .dport = 443 },
                         .isn = @intCast(act.key),
                         .boundary_n = act.boundary_n,
-                    });
+                    } });
                     self.cov.net_facts += 1;
                 },
                 .udp => {
-                    try self.m.connection(self.m.count(), self.kq, line, .{ .proto = .udp, .flow = udpFlow(act.key), .boundary_n = act.boundary_n });
+                    try self.both("connection", .{ self.m.count(), self.kq, line, T.Connection{ .proto = .udp, .flow = udpFlow(act.key), .boundary_n = act.boundary_n } });
                     self.cov.udp_facts += 1;
                 },
                 .write, .share, .raw => {
                     var f: T.FileFact = .{ .op = .write, .file = key };
                     f.ranges[0] = .{ .start = act.key, .len = 1 };
                     f.range_count = 1;
-                    try self.m.commit(self.m.count(), act.tid, self.kq, line, &.{f});
+                    try self.both("commit", .{ self.m.count(), act.tid, self.kq, line, &[_]T.FileFact{f} });
                 },
-                .create => try self.m.commit(self.m.count(), act.tid, self.kq, line, &.{.{ .op = .create, .file = key, .mode = 0o644, .entry = try entryOf(2, act.key) }}),
-                .chmod => try self.m.commit(self.m.count(), act.tid, self.kq, line, &.{.{ .op = .change, .file = key, .what = .{ .mode = true }, .mode = modeOf(act.tid) }}),
-                .link => try self.m.commit(self.m.count(), act.tid, self.kq, line, &.{.{ .op = .link, .file = key, .entry = try entryOf(3, act.tid) }}),
+                .create => try self.both("commit", .{ self.m.count(), act.tid, self.kq, line, &[_]T.FileFact{.{ .op = .create, .file = key, .mode = 0o644, .entry = try entryOf(2, act.key) }} }),
+                .chmod => try self.both("commit", .{ self.m.count(), act.tid, self.kq, line, &[_]T.FileFact{.{ .op = .change, .file = key, .what = .{ .mode = true }, .mode = modeOf(act.tid) }} }),
+                .link => try self.both("commit", .{ self.m.count(), act.tid, self.kq, line, &[_]T.FileFact{.{ .op = .link, .file = key, .entry = try entryOf(3, act.tid) }} }),
             }
             act.fact = index;
             self.append(.{ .fact = a });
@@ -626,7 +644,7 @@ pub fn World(comptime planted: Planted) type {
             self.cps[c].taken_line = self.rec_len;
             self.append(.{ .cp = .{ .cp = c, .taken = true } });
             self.at = c;
-            try self.m.checkpoint(self.cps[c].moment);
+            try self.both("checkpoint", .{self.cps[c].moment});
         }
 
         fn popFront(list: []u8, len: *u32) u8 {
@@ -725,7 +743,7 @@ pub fn World(comptime planted: Planted) type {
                     const it = self.ring[0];
                     std.mem.copyForwards(Item, self.ring[0 .. self.ring_len - 1], self.ring[1..self.ring_len]);
                     self.ring_len -= 1;
-                    try self.m.report(.{ .count = self.m.count(), .n = it.n, .pser = pserOf(it.run), .body = it.body });
+                    try self.both("report", .{T.Report{ .count = self.m.count(), .n = it.n, .pser = pserOf(it.run), .body = it.body }});
                     if (it.act) |i| self.acts[i].drained_by |= @as(u8, 1) << @intCast(it.run);
                     try self.helper();
                 },
@@ -753,7 +771,8 @@ pub fn World(comptime planted: Planted) type {
                 .restore_commit => {
                     const t = self.op.restore.to;
                     const cp = &self.cps[t];
-                    _ = try self.m.restore(cp.moment, self.kq);
+                    // The paused guest's last transaction, which the helper saw delivered.
+                    try self.both("restore", .{ cp.moment, self.kq, self.tx - 1 });
                     self.hist = cp.hist;
                     self.gk = cp.gk;
                     self.kq = cp.kq;
@@ -992,6 +1011,7 @@ pub fn World(comptime planted: Planted) type {
                 used += 1;
                 if (self.check()) |v| return v;
             }
+            if (try self.timeless()) |v| return v;
             if (self.op != .none) return fail(.ops_finish, self.step, "an operation still under way {d} steps after the faults stopped", .{bound});
             for (0..self.act_len) |ii| {
                 const a: u8 = @intCast(ii);
@@ -1019,6 +1039,26 @@ pub fn World(comptime planted: Planted) type {
                     },
                     .unverified_touched => self.cov.unverified_touched += 1,
                 }
+            }
+            return null;
+        }
+
+        /// `OpinionsTimeless`: `m`, which decided as it went, and the twin, which never did,
+        /// each decide once more, then hold the same opinions.
+        fn timeless(self: *Self) !?Violation {
+            _ = try self.m.decide();
+            _ = try self.once.decide();
+            const m = self.m;
+            for (0..m.fact_len) |i| {
+                const a = m.opinions.ofFact(@intCast(i));
+                const b = self.once.opinions.ofFact(@intCast(i));
+                const same = if (a) |x| (if (b) |y| x.eql(y) else false) else b == null;
+                if (!same) return fail(.opinions_timeless, self.step, "fact {d} is {any} deciding as it went, {any} deciding once", .{ i, a, b });
+            }
+            for (0..m.report_len) |j| {
+                const a = m.opinions.ofReport(@intCast(j));
+                const b = self.once.opinions.ofReport(@intCast(j));
+                if (!std.meta.eql(a, b)) return fail(.opinions_timeless, self.step, "report {d} ({t}) is {any} deciding as it went, {any} deciding once", .{ j, m.reports[j].body, a, b });
             }
             return null;
         }

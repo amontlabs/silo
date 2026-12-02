@@ -6,10 +6,10 @@
 //! - Keys are exact, never nearness in time, path or host name. A report matches a fact only in
 //!   its own count: a restore and a fork take the guest's file keys and kernel numbers back, and
 //!   open a new count once the paused guest's ring is drained.
-//! - A fact is not matched yet until the ring is drained past its mark, since a report of it may
-//!   still be in the ring, and the disk source has delivered every commit up to its own, since
-//!   the comparer gives back late what a crash lost. Then one opinion is written, once, in the
-//!   record's order. What a decision reads (names, a file's state, the first landing of its data,
+//! - A fact is not matched yet until the disk source has delivered every commit up to its own,
+//!   since the comparer gives back late what a crash lost, and the ring is drained past its mark
+//!   and the marks of every fact of those commits, since a report of them may still be in the
+//!   ring. Then one opinion is written, once, in the record's order. What a decision reads (names, a file's state, the first landing of its data,
 //!   the first commit after a raw write) is read in commit order, whatever order facts came in.
 //! - A fact's gap window runs from the kernel number at the moment of the last checkpoint or
 //!   restore it comes after, never at that checkpoint's line, to its mark; it reaches back to the
@@ -20,16 +20,19 @@
 //! - Name reports account for the facts of names in their transaction; attribute reports for
 //!   the changes of mode or size in theirs. Both are folded per transaction and held against the
 //!   names and the state the disk shows after it.
-//! - A write report accounts for its file's changes of time or size in its own transaction and
-//!   the one before, and for the file's content up to the first commit, from its transaction on and within
-//!   `write_window` commits, that lands the file's data and is not wholly a raw write; a truncate
-//!   or an unlink of the file ends that account.
+//! - A write report accounts for its file's changes of time, size or blocks in its own
+//!   transaction, for its changes of time or size alone in the one before, and for the file's
+//!   content up to the first commit, from its transaction on, that lands the file's data and is
+//!   not wholly a raw write: within `write_window_ns` of its transaction's commit, or up to the
+//!   transaction a sync of the file after it made commit, and never past it. A truncate to zero,
+//!   or an unlink of the file's last name, ends that account.
 //! - A file's creating report accounts for the first landing of its data within
 //!   `create_window` commits, so overlayfs copy-up, which writes a file's data with no write
 //!   report, is its creator's. A hard link creates no data.
 //! - A raw write accounts for the `write` facts whose blocks it touches and the unowned blocks it
 //!   covers in the first commit after it that touches them, and for no later one. A raw write
-//!   to the filesystem's own blocks makes that fact a gap.
+//!   to the filesystem's own blocks (a fact the disk source marks `metadata`) makes that fact a
+//!   gap.
 //! - TCP joins the boundary's line to the socket's SYN by initial sequence number and remote
 //!   address and port; UDP to the socket's first send by source port, the original one before
 //!   Docker's translation when the device report carries it.
@@ -66,11 +69,17 @@ pub const Error = types.Error || error{
     /// A restore or a fork asked for a new count while the paused guest's ring still held
     /// reports of the old one.
     RingNotDrained,
+    /// A restore or a fork asked for a new count before the disk source delivered every commit
+    /// the paused guest made in the old one.
+    DiskNotDelivered,
 };
 
-/// How many commits after a write's transaction its data can first land: ext4 writes dirty data
-/// back within 30 s, six commits of 5 s, and a little more under load.
-pub const write_window: Tid = 8;
+/// How long after a write's transaction committed its data can first land: twice Linux's 30 s
+/// `dirty_expire_centisecs`. A time, not a count of commits: another run's frequent syncs
+/// (SQLite, Postgres) make dozens of commits within it.
+pub const write_window_ns: u64 = 60 * std.time.ns_per_s;
+/// The same bound in commits, for commits whose time the disk source did not read.
+pub const write_commits: Tid = 64;
 /// How many commits after a file's creation the first landing of its data is its creator's.
 pub const create_window: Tid = 2;
 
@@ -89,8 +98,9 @@ pub const Planted = enum {
     smear_onto_latest_run,
 };
 
-/// A commit the disk source delivered, with the helper's mark.
-const CommitSeen = struct { count: Count, commit: Tid, mark: Number };
+/// A commit the disk source delivered, with the helper's mark and the time its commit block
+/// holds, on the guest's clock, when the disk source read it.
+const CommitSeen = struct { count: Count, commit: Tid, mark: Number, time: ?u64 };
 
 /// What the helper saw at one time: how far the ring was drained and the boundary's number.
 pub const Mark = struct { count: Count, drained: Number, boundary: u64 };
@@ -214,11 +224,21 @@ pub fn MatcherOf(comptime planted: Planted) type {
         /// One commit of the disk source, every fact of it, with the helper's mark. `first_line`
         /// is the record line of its first fact; the others follow.
         pub fn commit(self: *Self, c: Count, tid: Tid, mark_n: Number, first_line: u64, facts: []const FileFact) Error!void {
+            return self.addCommit(c, tid, null, mark_n, first_line, facts);
+        }
+
+        /// The same, with the time of the commit, in nanoseconds of the guest's clock: a write's
+        /// account of its data is bounded by it.
+        pub fn commitTimed(self: *Self, c: Count, tid: Tid, time: u64, mark_n: Number, first_line: u64, facts: []const FileFact) Error!void {
+            return self.addCommit(c, tid, time, mark_n, first_line, facts);
+        }
+
+        fn addCommit(self: *Self, c: Count, tid: Tid, time: ?u64, mark_n: Number, first_line: u64, facts: []const FileFact) Error!void {
             const info = try self.counts.info(c);
             if (self.commit_len == limits.commits) return error.TooMany;
             if (self.fact_len + facts.len > limits.facts) return error.TooMany;
             try self.names.apply(c, tid, facts);
-            self.commits[self.commit_len] = .{ .count = c, .commit = tid, .mark = mark_n };
+            self.commits[self.commit_len] = .{ .count = c, .commit = tid, .mark = mark_n, .time = time };
             self.commit_len += 1;
             for (facts, 0..) |f, i| {
                 self.facts[self.fact_len] = .{
@@ -257,13 +277,16 @@ pub fn MatcherOf(comptime planted: Planted) type {
         }
 
         /// A restore to the checkpoint whose moment is `to`, or a fork from it: a new count,
-        /// once the paused guest's ring is drained up to `ring_head`, the kernel's next number.
+        /// once the paused guest's ring is drained up to `ring_head`, the kernel's next number,
+        /// and the disk source delivered every commit up to `disk_head`, the paused guest's last.
+        /// The old count's open reports then get their last opinion from what it holds.
         /// The restored guest starts from the checkpoint's disk and memory: no dirty page of the
         /// count it leaves survives into the new one, so no write report of the old count can
         /// land there, and the new count's facts are matched only with its own reports.
-        pub fn restore(self: *Self, to: Moment, ring_head: Number) Error!Count {
+        pub fn restore(self: *Self, to: Moment, ring_head: Number, disk_head: Tid) Error!Count {
             const info = try self.counts.infoConst(self.current);
             if (info.drained < ring_head) return error.RingNotDrained;
+            if (info.delivered < disk_head) return error.DiskNotDelivered;
             self.unsettled = true;
             if (planted == .one_count_across_restore) return self.current;
             self.current = try self.counts.open(to.count, to.kernel, to.commit);
@@ -286,13 +309,12 @@ pub fn MatcherOf(comptime planted: Planted) type {
             while (self.opinions.decided_facts < self.fact_len) {
                 const i = self.opinions.decided_facts;
                 const f = &self.facts[i];
-                const drained_past = planted == .opinion_before_drain or try self.counts.drainedPast(f.count, f.mark);
-                // The disk source passed the point where every fact the decision reads must be.
-                const disk_past = switch (f.body) {
-                    .file => |x| (try self.counts.infoConst(f.count)).delivered >= x.commit,
-                    .connection => true,
-                };
-                if (!drained_past or !disk_past) break;
+                const ready = planted == .opinion_before_drain or try self.counts.drainedPast(f.count, f.mark);
+                if (!ready) break;
+                switch (f.body) {
+                    .file => |x| if (!try self.commitsReady(f.count, x.commit)) break,
+                    .connection => {},
+                }
                 const opinion = try self.decideFact(i);
                 try self.opinions.setFact(i, opinion);
                 self.opinions.decided_facts += 1;
@@ -301,6 +323,36 @@ pub fn MatcherOf(comptime planted: Planted) type {
             if (n > 0) self.unsettled = true;
             try self.settleReports();
             return n;
+        }
+
+        /// Whether a decision about commit `upto` of count `c` can read every commit up to it:
+        /// the disk source delivered them, and the ring is drained past the mark of each of their
+        /// facts, so what reads them (a file's names, its first landing, a raw write's commit)
+        /// reads the same whenever it runs.
+        fn commitsReady(self: *const Self, c: Count, upto: Tid) Error!bool {
+            if ((try self.counts.infoConst(c)).delivered < upto) return false;
+            if (planted == .opinion_before_drain) return true;
+            for (self.commits[0..self.commit_len]) |s| {
+                if (s.count != c or s.commit > upto) continue;
+                if (!try self.counts.drainedPast(c, s.mark)) return false;
+            }
+            return true;
+        }
+
+        /// The time of commit `tid` of count `c`, when the disk source read it.
+        fn timeOf(self: *const Self, c: Count, tid: Tid) ?u64 {
+            const s = self.commitSeen(c, tid) orelse return null;
+            return s.time;
+        }
+
+        /// Whether a landing in commit `c` is within a write's reach from its transaction `tid`
+        /// with no sync to bound it: by the commits' times, or by `write_commits` without them.
+        fn inWriteReach(self: *const Self, cnt: Count, tid: Tid, c: Tid, c_time: ?u64) bool {
+            if (c < tid) return false;
+            if (c_time) |tc| {
+                if (self.timeOf(cnt, tid)) |tw| return tc -| tw <= write_window_ns;
+            }
+            return c - tid <= write_commits;
         }
 
         /// The one opinion of fact `i`. Records what later facts and the reports' opinions need:
@@ -388,6 +440,7 @@ pub fn MatcherOf(comptime planted: Planted) type {
                 .create, .write, .unowned, .link, .unlink, .rename => false,
             };
             var folds: FoldCache = .{};
+            const c_time = self.timeOf(f.count, c);
             for (self.reports[0..self.report_len], 0..) |*r, jj| {
                 if (!inWindow(r, f)) continue;
                 const j: u32 = @intCast(jj);
@@ -398,7 +451,7 @@ pub fn MatcherOf(comptime planted: Planted) type {
                         if (nm.tid == c and is_name) {
                             if (try folds.get(self, f.count, key, nm.tid, f.mark) == .matched) self.account(sum, j);
                         } else if (creates(nm.op) and data and nm.tid <= c and c <= nm.tid + create_window) {
-                            if (self.landed(i, key, nm.tid) and try folds.get(self, f.count, key, nm.tid, f.mark) == .matched) self.account(sum, j);
+                            if (try self.landed(i, key, nm.tid) and try folds.get(self, f.count, key, nm.tid, f.mark) == .matched) self.account(sum, j);
                         }
                     },
                     .setattr => |sa| {
@@ -410,19 +463,23 @@ pub fn MatcherOf(comptime planted: Planted) type {
                         const key = ff.file orelse continue;
                         if (!w.file.eql(key) or raw_only) continue;
                         // Data lands at a writeback from the write's transaction on, never before,
-                        // and only its first landing is the write's: within the window, or up to
-                        // the transaction a sync of the file made commit.
-                        const in_reach = c <= w.tid + write_window or self.settledBySync(f, r, key, w.tid, c);
-                        if (data and w.tid <= c and in_reach and self.landed(i, key, w.tid)) {
-                            self.account(sum, j);
-                            continue;
+                        // and only its first landing is the write's: up to the transaction a sync
+                        // of the file after it made commit, and without one within the window.
+                        if (data and w.tid <= c) {
+                            const in_reach = if (self.syncReach(f, r, key)) |next| c <= next else self.inWriteReach(f.count, w.tid, c, c_time);
+                            if (in_reach and try self.landed(i, key, w.tid)) {
+                                self.account(sum, j);
+                                continue;
+                            }
                         }
                         // One `write(2)` can change the time in one transaction and the size in
                         // the next: the report names the last, and accounts for a change of time
-                        // or size in the one before. Its data never lands before it.
+                        // or size alone in the one before. Its data, and blocks allocated for it,
+                        // never land before it.
                         const near = switch (ff.op) {
-                            .change => !ff.isTruncate() and (ff.what.size or ff.what.mtime or ff.what.blocks) and
-                                (c == w.tid or c + 1 == w.tid),
+                            .change => !ff.isTruncate() and
+                                ((c == w.tid and (ff.what.size or ff.what.mtime or ff.what.blocks)) or
+                                    (c + 1 == w.tid and !ff.what.blocks and (ff.what.size or ff.what.mtime))),
                             .write => c == w.tid,
                             .create, .unowned, .link, .unlink, .rename => false,
                         };
@@ -472,25 +529,27 @@ pub fn MatcherOf(comptime planted: Planted) type {
             return true;
         }
 
-        /// Whether a sync of the file, reported after the write and before the fact's mark,
-        /// settles the write against the fact at commit `c`: from the write's transaction's one
-        /// before to the transaction that committed after the sync.
-        fn settledBySync(self: *const Self, f: *const Fact, w: *const Report, key: FileKey, tid: Tid, c: Tid) bool {
-            if (c + 1 < tid) return false;
+        /// The transaction a sync of the file, reported after write `w` and before the fact's
+        /// mark, made commit: the write's data is on the disk by then, so the write's account
+        /// reaches that far and no further. The earliest, when several did.
+        fn syncReach(self: *const Self, f: *const Fact, w: *const Report, key: FileKey) ?Tid {
+            var reach: ?Tid = null;
             for (self.reports[0..self.report_len]) |*s| {
                 if (!inWindow(s, f)) continue;
                 switch (s.body) {
-                    .sync => |y| if (y.file.eql(key) and y.head > w.n and c <= y.next_tid) return true,
+                    .sync => |y| if (y.file.eql(key) and y.head > w.n) {
+                        if (reach == null or y.next_tid < reach.?) reach = y.next_tid;
+                    },
                     else => {},
                 }
             }
-            return false;
+            return reach;
         }
 
         /// Whether no commit of `key` from transaction `tid` to the fact `i`'s commit, before it,
-        /// landed the file's data (not wholly a raw write), cut it to nothing or unlinked it:
-        /// the account of a write or a creation in `tid` still reaches fact `i`.
-        fn landed(self: *const Self, i: u32, key: FileKey, tid: Tid) bool {
+        /// landed the file's data (not wholly a raw write), cut it to nothing or unlinked its
+        /// last name: the account of a write or a creation in `tid` still reaches fact `i`.
+        fn landed(self: *const Self, i: u32, key: FileKey, tid: Tid) Error!bool {
             const f = &self.facts[i];
             const c = switch (f.body) {
                 .file => |x| x.commit,
@@ -510,7 +569,8 @@ pub fn MatcherOf(comptime planted: Planted) type {
                 if (gf.commit < tid or gf.commit >= c) continue;
                 if (gf.fact.isTruncate()) return false;
                 switch (gf.fact.op) {
-                    .unlink => return false,
+                    // A hard link's name removed leaves the file, and the write, in place.
+                    .unlink => if ((try self.names.at(&self.counts, f.count, key, gf.commit)).len == 0) return false,
                     .create, .change, .write, .unowned, .link, .rename => {},
                 }
                 if (gf.fact.landsData() and !self.rawOnlyOf(@intCast(gi))) return false;
@@ -788,20 +848,36 @@ pub fn MatcherOf(comptime planted: Planted) type {
             };
         }
 
-        /// A sync that returned: once the disk passed the transaction that committed after it,
-        /// matched if the file's content changed since the transaction of the writes it settles
-        /// (those before it with no opinion yet), else a mismatch for it and for each of them.
+        /// A sync that returned: once every fact that can account for a write it settles is
+        /// decided, matched if the file's content changed since the transaction of the writes it
+        /// settles (those before it that no fact accounts for and with no opinion yet), else a
+        /// mismatch for it and for each of them.
         fn settleSync(self: *Self, j: u32, r: *const Report, key: FileKey, next_tid: Tid, head: Number) Error!void {
             if (key.dev != self.root_dev) return self.opinions.setReport(j, .{ .none = .not_read_from_outside });
+            const closed = self.finished or r.count != self.current;
             const info = try self.counts.infoConst(r.count);
             if (info.delivered < next_tid) {
-                if (self.finished or r.count != self.current) return self.opinions.setReport(j, .{ .none = .not_committed });
+                if (closed) return self.opinions.setReport(j, .{ .none = .not_committed });
                 return;
+            }
+            // A fact of a commit up to `next_tid`, or one whose mark the sync is not below (the
+            // sync cannot bound what it does not see), may still account for a write it
+            // settles. A fact delivered from now on has a mark past the sync's.
+            for (self.facts[self.opinions.decided_facts..self.fact_len]) |*g| {
+                if (g.count != r.count) continue;
+                const gf = switch (g.body) {
+                    .file => |x| x,
+                    .connection => continue,
+                };
+                if (gf.commit <= next_tid or g.mark <= r.n) {
+                    if (closed) return self.opinions.setReport(j, .{ .none = .kernel_gap });
+                    return;
+                }
             }
             var lo: ?Tid = null;
             for (self.reports[0..self.report_len], 0..) |*w, ww| {
                 if (w.count != r.count or w.n >= head) continue;
-                if (self.opinions.ofReport(@intCast(ww)) != null) continue;
+                if (self.accounted[ww] or self.opinions.ofReport(@intCast(ww)) != null) continue;
                 switch (w.body) {
                     .write => |x| if (x.file.eql(key)) {
                         if (lo == null or x.tid < lo.?) lo = x.tid;
@@ -819,15 +895,14 @@ pub fn MatcherOf(comptime planted: Planted) type {
                 };
                 const gk = gf.fact.file orelse continue;
                 if (!gk.eql(key) or gf.commit + 1 < first or gf.commit > next_tid) continue;
-                const raw = self.rawOnlyOf(@intCast(gi));
-                if (gf.fact.isContent() and !raw) shown = true;
+                if (gf.fact.isContent() and !self.raw_only[gi]) shown = true;
             }
             const verdict: ReportOpinion = if (shown) .matched else .mismatch;
             try self.opinions.setReport(j, verdict);
             for (self.reports[0..self.report_len], 0..) |*w, ww| {
                 if (w.count != r.count or w.n >= head) continue;
                 switch (w.body) {
-                    .write => |x| if (x.file.eql(key) and self.opinions.ofReport(@intCast(ww)) == null) {
+                    .write => |x| if (x.file.eql(key) and !self.accounted[ww] and self.opinions.ofReport(@intCast(ww)) == null) {
                         try self.opinions.setReport(@intCast(ww), verdict);
                     },
                     else => {},
