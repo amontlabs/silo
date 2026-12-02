@@ -21,6 +21,7 @@ const secret_vault = @import("secret_vault.zig");
 
 const api = engine.api;
 const core = engine.core;
+const limits = core.limits;
 const sys = io.sys;
 const json = io.json;
 
@@ -45,6 +46,9 @@ pub const Recording = struct {
     segment_size_max: u64 = recorder.segment_size_max_default,
     /// `Options.unlabelled_catch_up`.
     unlabelled_catch_up: bool = false,
+    /// The buffers every scope makes its lines in, made at the start: writing an input's lines
+    /// to a scope that is open allocates nothing.
+    scratch: *recorder.Scratch,
 
     pub const Options = struct {
         /// A segment is closed and the next one begun past this size: small, for a test that
@@ -78,6 +82,7 @@ pub const Recording = struct {
             .root = undefined,
             .root_len = 0,
             .engine_scope = undefined,
+            .scratch = undefined,
             .segment_size_max = opts.segment_size_max,
             .unlabelled_catch_up = opts.unlabelled_catch_up,
         };
@@ -99,10 +104,17 @@ pub const Recording = struct {
         if (!found) try ops.mkdirPrivate(self.rootZ());
         var rbuf: sys.PathBuf = undefined;
         try datadir.flushNewDir(ops, try dir.sub(&rbuf, "record"), self.rootZ(), !found);
+        self.scratch = try recorder.Scratch.init(gpa);
+        errdefer self.scratch.deinit();
         var buf: sys.PathBuf = undefined;
         self.engine_scope = try recorder.Scope.openWithSys(gpa, ops, try sys.pathZ(&buf, "{s}/engine", .{self.rootZ()}), 0);
         self.engine_scope.segment_size_max = self.segment_size_max;
-        errdefer self.close();
+        self.engine_scope.scratch = self.scratch;
+        errdefer self.closeScopes();
+        // Room for every computer the state can hold, so that writing to their scopes
+        // allocates nothing.
+        try self.computers.ensureTotalCapacity(gpa, limits.computers);
+        try self.used.ensureTotalCapacity(gpa, limits.computers);
         const names = ops.listDir(gpa, self.rootZ()) catch |err| switch (err) {
             error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
             error.NameTooLong => return error.NameTooLong,
@@ -120,6 +132,11 @@ pub const Recording = struct {
     }
 
     pub fn close(self: *Recording) void {
+        self.closeScopes();
+        self.scratch.deinit();
+    }
+
+    fn closeScopes(self: *Recording) void {
         self.engine_scope.close();
         for (self.computers.values()) |s| {
             s.close();
@@ -137,7 +154,7 @@ pub const Recording = struct {
 
     /// The filter every string value of a line passes through.
     pub fn filter(self: *const Recording) json.Filter {
-        return .{ .ctx = self.vault, .filter_fn = filterText, .gpa = self.gpa };
+        return .{ .ctx = self.vault, .filter_fn = filterText, .gpa = self.scratch.allocator() };
     }
 
     pub fn scopeFor(self: *Recording, computer: u64) OpenError!*recorder.Scope {
@@ -148,6 +165,7 @@ pub const Recording = struct {
         errdefer self.gpa.destroy(scope);
         scope.* = try recorder.Scope.openWithSys(self.gpa, self.dir.ops, p, computer);
         scope.segment_size_max = self.segment_size_max;
+        scope.scratch = self.scratch;
         errdefer scope.close();
         try self.computers.put(self.gpa, computer, scope);
         return scope;
@@ -207,10 +225,11 @@ pub const Recording = struct {
         const first = range.first;
         const last = range.last;
         self.tick += 1;
-        var touched: std.ArrayList(*recorder.Scope) = .empty;
-        defer touched.deinit(self.gpa);
-        var dropped: std.ArrayList(u64) = .empty;
-        defer dropped.deinit(self.gpa);
+        // An input touches the engine's scope and at most one computer's for each of its events.
+        var touched_buf: [limits.events_per_input_max + 1]*recorder.Scope = undefined;
+        var touched: std.ArrayList(*recorder.Scope) = .initBuffer(&touched_buf);
+        var dropped_buf: [limits.events_per_input_max]u64 = undefined;
+        var dropped: std.ArrayList(u64) = .initBuffer(&dropped_buf);
         var unlabelled_buf: api.Event = undefined;
         var seq = first;
         while (seq <= last) : (seq += 1) {
@@ -222,15 +241,17 @@ pub const Recording = struct {
                 try self.used.put(self.gpa, c, self.tick);
                 if (!catching_up or scope.last_engine_event < seq) {
                     try self.writeEvent(scope, wall_ns, seq, event);
-                    try addTouched(self.gpa, &touched, scope);
+                    try addTouched(&touched, scope);
                 }
             }
             if (!catching_up or self.engine_scope.last_engine_event < seq) {
                 try self.writeEvent(&self.engine_scope, wall_ns, seq, event);
-                try addTouched(self.gpa, &touched, &self.engine_scope);
+                try addTouched(&touched, &self.engine_scope);
             }
             switch (event.*) {
-                .computer_dropped => |e| try dropped.append(self.gpa, @backingInt(e.computer)),
+                .computer_dropped => |e| dropped.appendBounded(@backingInt(e.computer)) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                },
                 .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished => {},
             }
         }
@@ -265,9 +286,11 @@ pub const Recording = struct {
         }
     }
 
-    fn addTouched(gpa: std.mem.Allocator, list: *std.ArrayList(*recorder.Scope), s: *recorder.Scope) error{OutOfMemory}!void {
+    fn addTouched(list: *std.ArrayList(*recorder.Scope), s: *recorder.Scope) error{OutOfMemory}!void {
         for (list.items) |t| if (t == s) return;
-        try list.append(gpa, s);
+        list.appendBounded(s) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+        };
     }
 
     fn writeEvent(self: *Recording, scope: *recorder.Scope, wall_ns: i64, seq: u64, event: *const api.Event) WriteError!void {

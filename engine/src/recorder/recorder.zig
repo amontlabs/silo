@@ -140,9 +140,7 @@ pub const Scope = struct {
     size: u64 = 0,
     next_seq: u64 = 1,
     prev: [32]u8 = zero_hash,
-    /// The last line written, for whoever needs to know where the record stopped.
-    last_line: ?[]u8 = null,
-    /// The time of `last_line`, as it was written and as every reader checks it.
+    /// The time of the last line written, as it was written and as every reader checks it.
     last_time_ns: ?i64 = null,
     /// The number of the last engine event a line of this scope holds, 0 for none. A report
     /// written after it does not move it.
@@ -150,6 +148,13 @@ pub const Scope = struct {
     dirty: bool = false,
     /// Where the scope's lines are, in order: every line is in exactly one block.
     blocks: std.ArrayList(Block) = .empty,
+    /// The buffers a line is made in. With them a line's write allocates nothing: the engine
+    /// keeps one for all its scopes, made at its start (`Scratch`). Without them each line is
+    /// made in memory taken for it, as a tool or a test that writes a scope does.
+    scratch: ?*Scratch = null,
+    /// Times the room for one more block could not be made after a line: the next lines go on in
+    /// the last block, past `block_size`, and the segment is not closed until there is room.
+    blocks_unreserved: u64 = 0,
 
     pub fn dirZ(self: *const Scope) [:0]const u8 {
         return self.dir[0..self.dir_len :0];
@@ -194,13 +199,13 @@ pub const Scope = struct {
         };
         errdefer scope.close();
         try scope.recover();
+        // Room for the next blocks is made at the start, so that no line written allocates.
+        try scope.blocks.ensureUnusedCapacity(gpa, blocks_reserve);
         return scope;
     }
 
     pub fn close(self: *Scope) void {
         self.closeFd();
-        if (self.last_line) |l| self.gpa.free(l);
-        self.last_line = null;
         self.blocks.deinit(self.gpa);
         self.blocks = .empty;
     }
@@ -240,9 +245,7 @@ pub const Scope = struct {
         var chain: Chain = .{ .computer = self.computer };
         var arena: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena.deinit();
-        var last_line: ?[]u8 = null;
         var last_time_ns: ?i64 = null;
-        errdefer if (last_line) |l| self.gpa.free(l);
         // Where the segment read last ends: a segment begun after it and never finished is
         // removed, and the next line goes on at this end, never over its header.
         var prev_end: u64 = 0;
@@ -296,9 +299,6 @@ pub const Scope = struct {
                         good_end = l.offset + segment.frame_header_size + l.bytes.len;
                         last_line_segment = n;
                         if (chain.lines == committed) committed_segment = n;
-                        const copy = try self.gpa.dupe(u8, l.bytes);
-                        if (last_line) |old| self.gpa.free(old);
-                        last_line = copy;
                     },
                     .end => break :walk null,
                     // A frame that does not read is where the cut goes, whatever bytes follow it:
@@ -336,9 +336,7 @@ pub const Scope = struct {
         self.prev = chain.prev;
         self.head_segment = last_line_segment;
         self.last_engine_event = chain.last_engine_event;
-        self.last_line = last_line;
         self.last_time_ns = last_time_ns;
-        last_line = null;
         // Lines past the head, or a segment begun after the head's, were written by a run that
         // stopped before its next head: a flush of theirs may have failed and dropped them, the
         // segment's bytes or its entry (`fail_dropping`), while the system's cache still shows
@@ -424,23 +422,39 @@ pub const Scope = struct {
         self.size = segment.header_size;
     }
 
-    /// Appends one line. It is durable once `commit` returns.
+    /// Appends one line. It is durable once `commit` returns. Whether it is a fact or a report
+    /// comes from `source` alone.
     ///
     /// `fields` writes the line's own fields after the ones every line carries, through
     /// `writeFields(self, *json.Stringify)`. It writes text it does not trust through a filter
-    /// that takes out a secret's value: only string values, so the line's JSON stays whole.
+    /// that takes out a secret's value: only string values, so the line's JSON stays whole. With
+    /// `scratch` the line is made in its buffers and nothing is allocated: a filter that takes
+    /// memory takes it from `Scratch.allocator`, and a line that does not fit is `LineTooLong`.
     pub fn append(self: *Scope, time_ns: i64, kind: []const u8, source: Source, fields: anytype) AppendError!void {
         const is = source.is();
-        var aw: std.Io.Writer.Allocating = .init(self.gpa);
-        defer {
-            std.crypto.secureZero(u8, aw.writer.buffer);
-            aw.deinit();
+        if (self.scratch) |sc| {
+            sc.reset();
+            var w: std.Io.Writer = .fixed(sc.line);
+            defer sc.wipe(w.end);
+            var jw: json.Stringify = .{ .writer = &w };
+            // A line that does not fit in the buffer, or whose filtered text does not fit in
+            // the scratch, is longer than a line may be.
+            writeLine(&jw, self, time_ns, is, kind, source, fields) catch |err| switch (err) {
+                error.WriteFailed => return error.LineTooLong,
+            };
+            try self.appendLine(w.buffered(), @max(time_ns, 0), kindIndex(isReport(is), kind));
+        } else {
+            var aw: std.Io.Writer.Allocating = .init(self.gpa);
+            defer {
+                std.crypto.secureZero(u8, aw.writer.buffer);
+                aw.deinit();
+            }
+            var jw: json.Stringify = .{ .writer = &aw.writer };
+            writeLine(&jw, self, time_ns, is, kind, source, fields) catch |err| switch (err) {
+                error.WriteFailed => return error.OutOfMemory,
+            };
+            try self.appendLine(aw.written(), @max(time_ns, 0), kindIndex(isReport(is), kind));
         }
-        var jw: json.Stringify = .{ .writer = &aw.writer };
-        writeLine(&jw, self, time_ns, is, kind, source, fields) catch |err| switch (err) {
-            error.WriteFailed => return error.OutOfMemory,
-        };
-        try self.appendLine(aw.written(), @max(time_ns, 0), kindIndex(isReport(is), kind));
         // The time as the line holds it: `json.rfc3339` writes one before 1970 as 1970.
         self.last_time_ns = @max(time_ns, 0);
         switch (source) {
@@ -449,14 +463,16 @@ pub const Scope = struct {
         }
     }
 
+    /// Writes one line's frame. It allocates nothing: the room for a block more is made after a
+    /// line, never before it, and a line with no room goes on in the last block.
     fn appendLine(self: *Scope, line: []const u8, time_ns: i64, kind: KindIndex) AppendError!void {
         if (line.len > segment.line_size_max) return error.LineTooLong;
-        const copy = try self.gpa.dupe(u8, line);
-        errdefer self.gpa.free(copy);
-        // Room to note the line is made before it is written: a line written is always noted.
-        try self.blocks.ensureUnusedCapacity(self.gpa, 1);
         const frame_len = segment.frame_header_size + line.len;
-        if (self.segment == 0 or (self.size > segment.header_size and self.size + frame_len > self.segment_size_max)) {
+        const room = self.blocks.capacity > self.blocks.items.len;
+        const full = self.size > segment.header_size and self.size + frame_len > self.segment_size_max;
+        if (self.segment == 0 or (full and room)) {
+            // The first segment's first line always has room: it is made when the scope opens.
+            std.debug.assert(room);
             try self.beginSegment();
         } else {
             self.openSegment() catch |err| switch (err) {
@@ -472,9 +488,17 @@ pub const Scope = struct {
         self.prev = segment.lineHash(line);
         self.head_segment = self.segment;
         self.next_seq += 1;
-        if (self.last_line) |l| self.gpa.free(l);
-        self.last_line = copy;
         self.dirty = true;
+        self.reserveBlocks();
+    }
+
+    /// Makes room for the next blocks once the last one is used, many at a time so that this is
+    /// rare. A failure is counted and the lines go on without it (`appendLine`).
+    fn reserveBlocks(self: *Scope) void {
+        if (self.blocks.capacity > self.blocks.items.len) return;
+        self.blocks.ensureUnusedCapacity(self.gpa, blocks_reserve) catch |err| switch (err) {
+            error.OutOfMemory => self.blocks_unreserved += 1,
+        };
     }
 
     /// Flushes the lines appended since the last commit, then writes the scope's `head`.
@@ -509,7 +533,8 @@ pub const Scope = struct {
         const bit = kindBit(kind);
         if (self.blocks.items.len > 0) {
             const last = &self.blocks.items[self.blocks.items.len - 1];
-            if (last.segment == n and last.len < block_size) {
+            const room = self.blocks.capacity > self.blocks.items.len;
+            if (last.segment == n and (last.len < block_size or !room)) {
                 std.debug.assert(last.offset + last.len == offset);
                 std.debug.assert(last.seq + last.lines == seq);
                 last.len += frame_len;
@@ -700,6 +725,58 @@ pub const Block = struct {
 };
 
 pub const block_size = 64 << 10;
+/// Blocks a scope makes room for at a time: 64 MiB of lines.
+const blocks_reserve = 1024;
+
+/// The buffers a line is made in, made once (`Scope.scratch`): the line itself, and the memory a
+/// filter takes for the text it changes. One is enough for every scope of one writer, which
+/// writes one line at a time.
+pub const Scratch = struct {
+    gpa: std.mem.Allocator,
+    line: []u8,
+    filter_bytes: []u8,
+    fba: std.heap.FixedBufferAllocator,
+
+    /// A secret's value taken out of a string can make it longer, by its placeholder: room for
+    /// a line of strings each that much longer.
+    const filter_size = 4 * segment.line_size_max;
+
+    pub fn init(gpa: std.mem.Allocator) error{OutOfMemory}!*Scratch {
+        const sc = try gpa.create(Scratch);
+        errdefer gpa.destroy(sc);
+        const line = try gpa.alloc(u8, segment.line_size_max + 1);
+        errdefer gpa.free(line);
+        const filter_bytes = try gpa.alloc(u8, filter_size);
+        sc.* = .{ .gpa = gpa, .line = line, .filter_bytes = filter_bytes, .fba = .init(filter_bytes) };
+        return sc;
+    }
+
+    pub fn deinit(sc: *Scratch) void {
+        sc.wipe(sc.line.len);
+        const gpa = sc.gpa;
+        gpa.free(sc.line);
+        gpa.free(sc.filter_bytes);
+        gpa.destroy(sc);
+    }
+
+    /// The memory a filter takes the text it changes from, for one line: given back when the
+    /// next line begins.
+    pub fn allocator(sc: *Scratch) std.mem.Allocator {
+        return sc.fba.allocator();
+    }
+
+    fn reset(sc: *Scratch) void {
+        sc.fba.reset();
+    }
+
+    /// Wipes what the last line left: text that may have held a secret's value before the
+    /// filter took it out.
+    fn wipe(sc: *Scratch, line_used: usize) void {
+        std.crypto.secureZero(u8, sc.line[0..line_used]);
+        std.crypto.secureZero(u8, sc.filter_bytes[0..sc.fba.end_index]);
+        sc.fba.reset();
+    }
+};
 
 /// Where a line of a scope is, and its hash: what `Scope.readLine` reads it again with.
 pub const Located = struct {

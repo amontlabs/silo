@@ -75,6 +75,10 @@ pub const Runtime = struct {
     /// was last taken: a pending link due to expire.
     clock_due: ?u64 = null,
     crash_after_flushes: ?u64,
+    /// An input's record lines could not be written for want of memory, after the input was
+    /// durable: the record catches up from the ring, from the last event each scope holds,
+    /// before the next input is taken. The ring holds two inputs' events, so nothing is lost.
+    record_behind: bool = false,
     stats: Stats = .{},
 
     pub const Stats = struct {
@@ -87,6 +91,8 @@ pub const Runtime = struct {
         /// no memory to do it, or a URL too long once it was.
         dropped: u64 = 0,
         saves: u64 = 0,
+        /// Inputs whose record lines were written late, by a catch-up, for want of memory.
+        record_caught_up: u64 = 0,
     };
 
     /// Opens the data directory, loads and replays the state, and catches the record up. The
@@ -96,6 +102,7 @@ pub const Runtime = struct {
         rt.ops = ops;
         rt.clock_due = null;
         rt.crash_after_flushes = opts.crash_after_flushes;
+        rt.record_behind = false;
         rt.stats = .{};
         rt.dir = try datadir.openWithSys(ops, opts.data);
         errdefer rt.dir.release();
@@ -244,6 +251,7 @@ pub const Runtime = struct {
     /// record lines are written, so they are written with it known.
     fn applyInput(rt: *Runtime, in: *const input.Input, secret_value: ?[]const u8, sink: anytype) InputError!void {
         const st = rt.store.state;
+        try rt.catchUpRecord();
         core.apply(st, in, rt.outputs) catch |err| switch (err) {
             error.CountersExhausted => return error.CountersExhausted,
         };
@@ -262,7 +270,25 @@ pub const Runtime = struct {
         if (rt.crash_after_flushes) |n| {
             if (rt.stats.inputs_flushed >= n) return error.Crashed;
         }
-        try inputs.followAndRecord(st, &rt.vault, &rt.recording, rt.outputs.events, secret_value, wall_ns);
+        inputs.followAndRecord(st, &rt.vault, &rt.recording, rt.outputs.events, secret_value, wall_ns) catch |err| switch (err) {
+            // The input is durable and its events are in the ring: its lines are written by the
+            // catch-up before the next input, rather than the engine stopping.
+            error.OutOfMemory => rt.record_behind = true,
+            error.WriteFailed => return error.WriteFailed,
+        };
+    }
+
+    /// Writes the lines a want of memory kept from the record, from the ring. A second want of
+    /// memory stops the engine, as the ring would otherwise drop events the record never held.
+    fn catchUpRecord(rt: *Runtime) InputError!void {
+        if (!rt.record_behind) return;
+        rt.recording.catchUp(rt.store.state, rt.store.last_wall_ns) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.WriteFailed, error.Damaged, error.VersionUnsupported, error.ReadFailed, error.NameTooLong => return error.WriteFailed,
+            error.RecordAheadOfEngine, error.RecordLinesLost => return error.WriteFailed,
+        };
+        rt.record_behind = false;
+        rt.stats.record_caught_up += 1;
     }
 
     /// Once an input is durable and its caller answered: its events and effects, and a save when
@@ -293,12 +319,17 @@ const Caller = struct {
     body: [api.body_size_max]u8 = undefined,
 
     fn open(c: *Caller) !void {
+        return c.openWith(testing.allocator);
+    }
+
+    /// `open`, with the runtime's memory taken from `gpa`.
+    fn openWith(c: *Caller, gpa: std.mem.Allocator) !void {
         c.session = 0;
         c.number = 1;
         c.answered = null;
         c.sim = .init(testing.allocator, .{});
         c.ops = c.sim.ops();
-        try c.rt.open(testing.allocator, &c.ops, .{ .data = "/data" });
+        try c.rt.open(gpa, &c.ops, .{ .data = "/data" });
         try c.rt.call(.host, header(.register, 0, 0, ""), "", c.sink());
         c.session = @backingInt(c.answered.?.registered);
     }
@@ -632,4 +663,40 @@ test "W4C-2: a runtime whose data directory was moved or removed stops at its ne
         }
     }
     try testing.expectEqual(@as(usize, 0), ran_on);
+}
+
+test "once the engine runs, writing an input's record lines allocates nothing, and a want of memory there is caught up before the next input" {
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{});
+    var c: Caller = undefined;
+    try c.openWith(failing.allocator());
+    defer c.close();
+    _ = try c.accepted(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+    try c.drive();
+    const main: api.ComputerId = c.rt.state().computers.constSlice()[0].id;
+    // From here on, every allocation fails: registers, which write the engine's scope, and
+    // calls about a computer whose scope is open, write their lines all the same.
+    failing.fail_index = failing.alloc_index;
+    const before = c.rt.recording.engine_scope.head().?.seq;
+    const main_before = c.rt.recording.existingScope(@backingInt(main)).?.head().?.seq;
+    for (0..4) |_| {
+        try c.rt.call(.host, Caller.header(.register, 0, 0, ""), "", c.sink());
+        try testing.expect(c.answered.? == .registered);
+    }
+    _ = try c.accepted(.{ .network = .{ .allow_host = .{ .computer = main, .host = try api.Host.init("pypi.org") } } });
+    try testing.expect(!c.rt.record_behind);
+    try testing.expectEqual(before + 5, c.rt.recording.engine_scope.head().?.seq);
+    try testing.expectEqual(main_before + 1, c.rt.recording.existingScope(@backingInt(main)).?.head().?.seq);
+    try testing.expectEqual(c.rt.state().ring.last, c.rt.recording.engine_scope.last_engine_event);
+
+    // A new computer's scope is made when its first line is written, which takes memory: with
+    // none, the input stays durable and answered, and the next input finds the record caught
+    // up first, whole.
+    _ = try c.accepted(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("second"), .network_mode = .limited } } });
+    try testing.expect(c.rt.record_behind);
+    failing.fail_index = std.math.maxInt(usize);
+    try c.rt.call(.host, Caller.header(.register, 0, 0, ""), "", c.sink());
+    try testing.expect(!c.rt.record_behind);
+    try testing.expectEqual(@as(u64, 1), c.rt.stats.record_caught_up);
+    try testing.expectEqual(c.rt.state().ring.last, c.rt.recording.engine_scope.last_engine_event);
+    try testing.expectEqual(recorder.Outcome.intact, (try c.rt.recording.engine_scope.verify()).outcome);
 }
