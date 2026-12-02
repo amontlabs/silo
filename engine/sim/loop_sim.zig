@@ -2469,19 +2469,23 @@ test "a bundle replaces only an empty directory or an earlier bundle, whatever m
     const names = [_][]const u8{ loop.bundle_marker, "receipt.md", "record.jsonl", "diffs.json", "notes.txt" };
     var md = "new\n".*;
     const b: receipts.Bundle = .{ .receipt_md = &md, .record_jsonl = null, .diffs_json = null };
-    // Every set of files the place can hold, and no place at all.
+    // Every set of files the place can hold, its marker Silo's text or another, and no place
+    // at all.
     var set: u32 = 0;
-    while (set <= 1 << names.len) : (set += 1) {
+    while (set <= 1 << (names.len + 1)) : (set += 1) {
         var sim: SimSys = .init(testing.allocator, .{ .seed = set });
         defer sim.deinit();
         const ops = sim.ops();
         sim.mkdirDurable("/out");
-        const absent = set == 1 << names.len;
+        const absent = set == 1 << (names.len + 1);
+        // The last bit: the marker holds what Silo writes in it.
+        const silo_marker = set & (1 << names.len) != 0;
         if (!absent) {
             sim.mkdirDurable("/out/place");
             for (names, 0..) |n, i| if (set & (@as(u32, 1) << @intCast(i)) != 0) {
                 var buf: [64]u8 = undefined;
-                sim.writeDurable(try std.fmt.bufPrint(&buf, "/out/place/{s}", .{n}), "mine\n");
+                const held_text = if (i == 0 and silo_marker) loop.bundle_marker_text else "mine\n";
+                sim.writeDurable(try std.fmt.bufPrint(&buf, "/out/place/{s}", .{n}), held_text);
             };
         }
         const has = struct {
@@ -2489,7 +2493,8 @@ test "a bundle replaces only an empty directory or an earlier bundle, whatever m
                 return s_ & (@as(u32, 1) << i) != 0;
             }
         }.bit;
-        const takes = absent or set == 0 or (!has(set, 4) and has(set, 0) and has(set, 1));
+        const files = set & ((1 << names.len) - 1);
+        const takes = absent or files == 0 or (!has(set, 4) and has(set, 0) and silo_marker and has(set, 1));
         if (loop.writeBundle(&ops, "/out/place", &b)) |_| {
             try testing.expect(takes);
             try testing.expectEqualStrings("new\n", sim.contents("/out/place/receipt.md").?);
@@ -2500,7 +2505,8 @@ test "a bundle replaces only an empty directory or an earlier bundle, whatever m
             try testing.expect(!takes);
             for (names, 0..) |n, i| if (has(set, @intCast(i))) {
                 var buf: [64]u8 = undefined;
-                try testing.expectEqualStrings("mine\n", sim.contents(try std.fmt.bufPrint(&buf, "/out/place/{s}", .{n})).?);
+                const held_text = if (i == 0 and silo_marker) loop.bundle_marker_text else "mine\n";
+                try testing.expectEqualStrings(held_text, sim.contents(try std.fmt.bufPrint(&buf, "/out/place/{s}", .{n})).?);
             };
         }
         // Nothing staged is left beside the place.

@@ -1936,8 +1936,8 @@ pub const bundle_marker = ".silo-bundle";
 pub const bundle_marker_text = "silo receipt bundle 1\n";
 
 /// Whether a bundle may take the place of the directory `dir`: it is empty, or it holds an
-/// earlier bundle, `.silo-bundle`, `receipt.md` and perhaps the other files a bundle holds, each
-/// a regular file and nothing else. A directory of the user's that holds `receipt.md`,
+/// earlier bundle, `.silo-bundle` holding what Silo writes in it, `receipt.md` and perhaps the
+/// other files a bundle holds, each a regular file and nothing else. A directory of the user's that holds `receipt.md`,
 /// `record.jsonl` or `diffs.json` and no marker never may: it is not Silo's to replace. Nor may a
 /// directory reached through a link, or that cannot be read. The read stops at the first entry
 /// that is not a bundle's, so a large directory costs little.
@@ -1946,7 +1946,17 @@ fn takesABundle(ops: *const sys.Sys, dir: [:0]const u8) bool {
     const held = ops.filesAmong(dir, &bundle_files) catch |err| switch (err) {
         error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return false,
     } orelse return false;
-    return held == 0 or held & 0b11 == 0b11;
+    if (held == 0) return true;
+    if (held & 0b11 != 0b11) return false;
+    // The marker holds what Silo writes in it: a file of the user's that bears its name is no
+    // marker.
+    var buf: sys.PathBuf = undefined;
+    const path = sys.pathZ(&buf, "{s}/{s}", .{ dir, bundle_marker }) catch return false;
+    const fd = ops.open(path, .read) catch return false;
+    defer ops.close(fd);
+    var text: [bundle_marker_text.len + 1]u8 = undefined;
+    const n = ops.readFull(fd, &text) catch return false;
+    return std.mem.eql(u8, text[0..n], bundle_marker_text);
 }
 
 /// Writes a bundle's files into a new directory beside `dest`, flushed, then puts it at `dest`
