@@ -66,4 +66,5 @@ test {
     _ = @import("test/wave5f_test.zig");
     _ = @import("test/relay_fuzz.zig");
     _ = @import("test/guard_fuzz.zig");
+    _ = @import("test/hex_and_braces_test.zig");
 }

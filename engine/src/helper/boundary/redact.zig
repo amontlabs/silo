@@ -79,7 +79,7 @@ pub const Redactor = struct {
     /// The same search over two readers' views of the content (`escaped.zig`): one reader's, and
     /// a second one's that reads an escape again inside the first's view. A value written with
     /// escapes is replaced by `*` over every byte it was written with, escapes included.
-    views: [2]View,
+    views: [view_count]View,
     /// The last content bytes before the piece being searched, as they came: to tell whether a
     /// value's public prefix stood before a removal (`match.Set.publicBefore`).
     recent: [32]u8 = undefined,
@@ -106,6 +106,11 @@ pub const Redactor = struct {
 
     const ViewByte = struct { from: u64, to: u64, escaped: bool };
 
+    /// The readers whose views are searched: one reader's, a second that reads an escape again
+    /// inside the first's view, and a reader of hex.
+    const view_count = 3;
+    const view_options = [view_count]unescape.Options{ .{}, .{ .nest = true }, .{ .hex = true } };
+
     /// One reader's view of the content and its search.
     const View = struct {
         un: unescape.Unescaper,
@@ -116,8 +121,8 @@ pub const Redactor = struct {
         batch: [512]u8 = undefined,
         len: usize = 0,
 
-        fn init(set: *const Set, verifiers: []match.Verifier, map: []ViewByte, nest: bool) View {
-            return .{ .un = .{ .opts = .{ .nest = nest } }, .vm = match.Matcher.init(set, verifiers), .map = map };
+        fn init(set: *const Set, verifiers: []match.Verifier, map: []ViewByte, opts: unescape.Options) View {
+            return .{ .un = .{ .opts = opts }, .vm = match.Matcher.init(set, verifiers), .map = map };
         }
 
         fn wipe(v: *View) void {
@@ -165,15 +170,17 @@ pub const Redactor = struct {
         errdefer gpa.free(buf);
         const extents = try gpa.alloc(Extent, hold + 2);
         errdefer gpa.free(extents);
-        const verifiers = try gpa.alloc(match.Verifier, 3 * set.forms.len);
+        const n = set.forms.len;
+        const verifiers = try gpa.alloc(match.Verifier, (1 + view_count) * n);
         errdefer gpa.free(verifiers);
         const map_len = std.math.ceilPowerOfTwoAssert(usize, set.holdMax() + 600);
-        const maps = try gpa.alloc(ViewByte, 2 * map_len);
-        const n = set.forms.len;
+        const maps = try gpa.alloc(ViewByte, view_count * map_len);
+        var views: [view_count]View = undefined;
+        for (&views, view_options, 0..) |*v, opts, k| v.* = View.init(set, verifiers[(1 + k) * n ..][0..n], maps[k * map_len ..][0..map_len], opts);
         return .{
             .set = set,
             .m = match.Matcher.init(set, verifiers[0..n]),
-            .views = .{ View.init(set, verifiers[n .. 2 * n], maps[0..map_len], false), View.init(set, verifiers[2 * n ..], maps[map_len..], true) },
+            .views = views,
             .buf = buf,
             .extents = extents,
         };
@@ -189,8 +196,8 @@ pub const Redactor = struct {
         for (&r.views) |*v| v.wipe();
         gpa.free(r.buf);
         gpa.free(r.extents);
-        gpa.free(r.m.verifiers.ptr[0 .. 3 * r.set.forms.len]);
-        gpa.free(r.views[0].map.ptr[0 .. 2 * r.views[0].map.len]);
+        gpa.free(r.m.verifiers.ptr[0 .. (1 + view_count) * r.set.forms.len]);
+        gpa.free(r.views[0].map.ptr[0 .. view_count * r.views[0].map.len]);
         r.* = undefined;
     }
 
@@ -198,9 +205,9 @@ pub const Redactor = struct {
     pub fn reset(r: *Redactor) void {
         std.crypto.secureZero(u8, r.buf[0..r.len]);
         r.m = match.Matcher.init(r.set, r.m.verifiers);
-        for (&r.views, [2]bool{ false, true }) |*v, nest| {
+        for (&r.views, view_options) |*v, opts| {
             v.wipe();
-            v.* = View.init(r.set, v.vm.verifiers, v.map, nest);
+            v.* = View.init(r.set, v.vm.verifiers, v.map, opts);
         }
         r.recent_len = 0;
         r.len = 0;

@@ -10,6 +10,11 @@ pub const Options = struct {
     /// Whether an escape whose byte starts another escape is read again with what follows it
     /// (`Unescaper.escapeAt`): the view of a second reader, searched besides the first's.
     nest: bool = false,
+    /// The view of a reader of hex: each run of hex digits, in either case, read two digits to a
+    /// byte from its first digit, and nothing else decoded (`secret-values-v2`: a value echoed
+    /// in hex, whatever the case of its digits). A digit left alone before a byte that is no
+    /// digit is a byte of the view as it is.
+    hex: bool = false,
 };
 
 /// Turns text into its view as it arrives. `out.view(byte, from, to, escaped)` gets each byte of
@@ -39,6 +44,7 @@ pub const Unescaper = struct {
     pub const text_per_byte = buf_len + dropped_max;
 
     pub fn feed(u: *Unescaper, bytes: []const u8, out: anytype) void {
+        if (u.opts.hex) return u.feedHex(bytes, out);
         var i: usize = 0;
         while (i < bytes.len) {
             if (u.len == 0 and !u.line_start) {
@@ -94,7 +100,37 @@ pub const Unescaper = struct {
 
     /// The text ended: what is pending is what it is.
     pub fn finish(u: *Unescaper, out: anytype) void {
+        if (u.opts.hex) {
+            if (u.len > 0) u.emitRaw(out);
+            return;
+        }
         u.resolve(out, true);
+    }
+
+    /// `feed` for the view of hex. `buf[0]` holds a digit waiting for the one after it.
+    fn feedHex(u: *Unescaper, bytes: []const u8, out: anytype) void {
+        var i: usize = 0;
+        while (i < bytes.len) {
+            if (u.len == 0) {
+                var n: usize = 0;
+                while (i + n < bytes.len and !std.ascii.isHex(bytes[i + n])) n += 1;
+                if (n > 0) {
+                    u.emitRun(bytes[i..][0..n], out);
+                    i += n;
+                    continue;
+                }
+                u.buf[0] = bytes[i];
+                u.len = 1;
+                i += 1;
+                continue;
+            }
+            if (hexByte(u.buf[0], bytes[i])) |v| {
+                out.view(v, u.start, u.start + 2, true);
+                u.len = 0;
+                u.start += 2;
+                i += 1;
+            } else u.emitRaw(out);
+        }
     }
 
     pub fn pending(u: *const Unescaper) bool {
@@ -272,6 +308,24 @@ pub const Unescaper = struct {
                         return decoded1(hexByte(b[2], b[3]) orelse return .raw, 4);
                     },
                     'u' => {
+                        // JavaScript's `\u{1F600}`: one to six digits between braces.
+                        if (b.len < 3) return .more;
+                        if (b[2] == '{') {
+                            var cp: u32 = 0;
+                            var k: usize = 3;
+                            while (k < b.len and k < 10) : (k += 1) {
+                                if (b[k] == '}') {
+                                    if (k == 3 or cp > 0x10FFFF) return .raw;
+                                    const point: u21 = @intCast(cp);
+                                    const used: u8 = @intCast(k + 1);
+                                    if ((point == '\n' or point == '\r') and lines) return .{ .drop = .{ .n = used, .newline = point == '\n' } };
+                                    return utf8(point, used) orelse .raw;
+                                }
+                                const d = std.fmt.charToDigit(b[k], 16) catch return .raw;
+                                cp = cp * 16 + d;
+                            }
+                            return if (k == 10) .raw else .more;
+                        }
                         if (b.len < 6) return .more;
                         const hi = hexByte(b[2], b[3]) orelse return .raw;
                         const lo = hexByte(b[4], b[5]) orelse return .raw;

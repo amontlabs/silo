@@ -249,6 +249,9 @@ pub fn redactAll(gpa: std.mem.Allocator, set: *const match.Set, text: []u8, remo
     var two = opts;
     two.nest = true;
     try redactWhole(gpa, set, text, removals, two);
+    var hex = opts;
+    hex.hex = true;
+    try redactWhole(gpa, set, text, removals, hex);
     try redact.redactWhole(gpa, set, text, removals);
 }
 
