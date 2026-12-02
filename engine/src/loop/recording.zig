@@ -49,6 +49,9 @@ pub const Recording = struct {
     /// The buffers every scope makes its lines in, made at the start: writing an input's lines
     /// to a scope that is open allocates nothing.
     scratch: *recorder.Scratch,
+    /// The counts of the sources that number their lines into a computer's scope, made when the
+    /// first of them says hello (`countsFor`).
+    counts: std.AutoArrayHashMapUnmanaged(u64, *ScopeCounts) = .empty,
 
     pub const Options = struct {
         /// A segment is closed and the next one begun past this size: small, for a test that
@@ -137,6 +140,8 @@ pub const Recording = struct {
     }
 
     fn closeScopes(self: *Recording) void {
+        for (self.counts.values()) |c| c.destroy(self.gpa);
+        self.counts.deinit(self.gpa);
         self.engine_scope.close();
         for (self.computers.values()) |s| {
             s.close();
@@ -169,6 +174,20 @@ pub const Recording = struct {
         errdefer scope.close();
         try self.computers.put(self.gpa, computer, scope);
         return scope;
+    }
+
+    /// The counts of the sources of `computer`'s scope, taken up from its lines the first time
+    /// (`recorder.counts`). A source's frames go to it, and so do its notices: its hello, its
+    /// death and the awake time that passes.
+    pub fn countsFor(self: *Recording, computer: u64) (OpenError || recorder.QueryError)!*ScopeCounts {
+        if (self.counts.get(computer)) |c| return c;
+        const scope = try self.scopeFor(computer);
+        try self.counts.ensureUnusedCapacity(self.gpa, 1);
+        const c = try ScopeCounts.create(self.gpa, scope, self.filter());
+        errdefer c.destroy(self.gpa);
+        try c.log.recover(self.gpa, &c.counts);
+        self.counts.putAssumeCapacity(computer, c);
+        return c;
     }
 
     /// The scope of a computer whose record exists in this history, without making one.
@@ -240,7 +259,18 @@ pub const Recording = struct {
                 const scope = try self.scopeFor(c);
                 try self.used.put(self.gpa, c, self.tick);
                 if (!catching_up or scope.last_engine_event < seq) {
-                    try self.writeEvent(scope, wall_ns, seq, event);
+                    // A checkpoint's line names, for each count of its computer's sources, the
+                    // last line before its moment: a receipt cuts each source there. A line
+                    // written again after a stop names none: the counts then hold lines written
+                    // after the moment, and a receipt cuts by the line's place.
+                    var cut_buf: [recorder.counts.origins_max]recorder.counts.Cutoff = undefined;
+                    const is_checkpoint = switch (event.*) {
+                        .computer_checkpoint => true,
+                        .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped, .network_mode, .host_allowed, .host_revoked, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished => false,
+                    };
+                    const counted = if (is_checkpoint and !catching_up) self.counts.get(c) else null;
+                    const cutoffs: []const recorder.counts.Cutoff = if (counted) |sc| sc.counts.cutoffs(&cut_buf) else &.{};
+                    try self.writeEventCut(scope, wall_ns, seq, event, cutoffs);
                     try addTouched(&touched, scope);
                 }
             }
@@ -294,21 +324,65 @@ pub const Recording = struct {
     }
 
     fn writeEvent(self: *Recording, scope: *recorder.Scope, wall_ns: i64, seq: u64, event: *const api.Event) WriteError!void {
+        return self.writeEventCut(scope, wall_ns, seq, event, &.{});
+    }
+
+    fn writeEventCut(self: *Recording, scope: *recorder.Scope, wall_ns: i64, seq: u64, event: *const api.Event, cutoffs: []const recorder.counts.Cutoff) WriteError!void {
         const Fields = struct {
             event: *const api.Event,
             filter: json.Filter,
+            cutoffs: []const recorder.counts.Cutoff,
 
             pub fn writeFields(f: @This(), jw: *json.Stringify) json.Error!void {
                 try writeEventFields(jw, f.event, f.filter);
+                if (f.cutoffs.len == 0) return;
+                try jw.objectField("source_counts");
+                try jw.beginArray();
+                for (f.cutoffs) |cut| {
+                    try jw.beginObject();
+                    try jw.objectField("count");
+                    try jw.write(cut.count);
+                    try jw.objectField("last");
+                    try jw.write(cut.last);
+                    try jw.endObject();
+                }
+                try jw.endArray();
             }
         };
         scope.append(wall_ns, @tagName(std.meta.activeTag(event.*)), .{ .engine_event = .{ .seq = seq, .history = self.history } }, Fields{
             .event = event,
             .filter = self.filter(),
+            .cutoffs = cutoffs,
         }) catch |err| switch (err) {
             error.WriteFailed, error.LineTooLong => return error.WriteFailed,
             error.OutOfMemory => return error.OutOfMemory,
         };
+    }
+};
+
+/// The counts of the sources of one computer's scope, with the log they write through and the
+/// buffer a line's fields are read into.
+pub const ScopeCounts = struct {
+    log: recorder.counts.ScopeLog,
+    counts: recorder.counts.Counts(recorder.counts.ScopeLog),
+    fields: []u8,
+
+    /// A source with nothing to say heartbeats more often than this: past it, a silence.
+    pub const silence_after_ns: u64 = 60 * std.time.ns_per_s;
+
+    fn create(gpa: std.mem.Allocator, scope: *recorder.Scope, filter: json.Filter) error{OutOfMemory}!*ScopeCounts {
+        const c = try gpa.create(ScopeCounts);
+        errdefer gpa.destroy(c);
+        // A line's fields, read into values: several times the frame's size.
+        c.fields = try gpa.alloc(u8, 8 * recorder.counts.frame_size_max);
+        c.log = .{ .scope = scope, .filter = filter };
+        c.counts = .init(&c.log, c.fields, silence_after_ns);
+        return c;
+    }
+
+    fn destroy(c: *ScopeCounts, gpa: std.mem.Allocator) void {
+        gpa.free(c.fields);
+        gpa.destroy(c);
     }
 };
 

@@ -20,6 +20,7 @@ const engine = @import("engine");
 const io = @import("io");
 
 pub const segment = @import("segment.zig");
+pub const counts = @import("counts.zig");
 
 const sys = io.sys;
 const json = io.json;
@@ -42,9 +43,9 @@ pub const Source = union(enum) {
     inside_report: Inside,
 
     /// Who sees from outside the computer.
-    pub const Outside = enum { boundary, disk_tap, comparer, recorder };
+    pub const Outside = enum(u8) { boundary, disk_tap, comparer, recorder };
     /// Who reports from inside the computer.
-    pub const Inside = enum { kernel_ring, probe, cli_report };
+    pub const Inside = enum(u8) { kernel_ring, probe, cli_report };
 
     /// Whether a line from this source is a fact or a report.
     pub fn is(source: Source) Is {
@@ -1279,6 +1280,7 @@ const SimSys = io.sim_sys.SimSys;
 
 test {
     _ = segment;
+    _ = counts;
 }
 
 const t0: i64 = 1_764_288_000_000_000_000;

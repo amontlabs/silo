@@ -700,3 +700,30 @@ test "once the engine runs, writing an input's record lines allocates nothing, a
     try testing.expectEqual(c.rt.state().ring.last, c.rt.recording.engine_scope.last_engine_event);
     try testing.expectEqual(recorder.Outcome.intact, (try c.rt.recording.engine_scope.verify()).outcome);
 }
+
+test "a checkpoint's line names, for each count of its computer's sources, the last line before its moment" {
+    const c = try testing.allocator.create(Caller);
+    defer testing.allocator.destroy(c);
+    try c.open();
+    defer c.close();
+    const main = (try c.accepted(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } })).computer.computer;
+    try c.drive();
+    const counts = try c.rt.recording.countsFor(@backingInt(main));
+    const origin: recorder.counts.Origin = .{ .outside_fact = .boundary };
+    try counts.counts.hello(origin, 9, 1, null, 0);
+    try counts.counts.line(origin, 1, 1, "host_reached", "{\"host\":\"pypi.org\"}", 1);
+    try counts.counts.line(origin, 1, 2, "host_reached", "{\"host\":\"pypi.org\"}", 2);
+    _ = try c.accepted(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+    // The checkpoint is taken when its driver says so.
+    try c.drive();
+    // A line after the moment is not before it.
+    try counts.counts.line(origin, 1, 3, "host_reached", "{\"host\":\"pypi.org\"}", 3);
+    _ = try c.accepted(.{ .network = .{ .allow_host = .{ .computer = main, .host = try api.Host.init("pypi.org") } } });
+    try testing.expectEqual(@as(usize, 1), try countLines(c, main, "\"source_counts\":[{\"count\":1,\"last\":2}]"));
+    try testing.expectEqual(@as(usize, 0), try countLines(c, main, "\"source_counts\":[{\"count\":1,\"last\":3}]"));
+    // The engine's own scope holds no source's count.
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    _ = try c.rt.recording.engine_scope.query(testing.allocator, .{}, &out);
+    try testing.expect(std.mem.indexOf(u8, out.items, "source_counts") == null);
+}
