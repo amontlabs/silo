@@ -7,6 +7,7 @@
 #
 # Defaults: deadlock checking on, -cleanup, -difftrace, -coverage 1, -workers auto,
 # sandbox-safe temp dir ($ATELIER_TMP or /tmp), and a zero-dead-actions gate on passing runs.
+# A run in which TLC reported an error fails even when TLC exits 0, as it does under -continue.
 #
 # The gate needs the spec's actions named in its .cfg (SPEC.cfg, or the file given to -config), on a
 # line TLC reads as a comment:
@@ -223,6 +224,14 @@ run_tlc() {
     return "$status"
   fi
 
+  # Under -continue, TLC goes on past a violated invariant, prints it and exits 0. TLC starts each
+  # error it reports with "Error: "; a spec's own Print and PrintT output is quoted, so no line it
+  # prints starts so.
+  if grep -q '^Error: ' "$log"; then
+    echo "tlc: TLC reported an error and still exited 0, as it does under -continue after a violated invariant; the run does not pass" >&2
+    return 1
+  fi
+
   if [ "$allow_dead" -eq 0 ] && [ "$has_help" -eq 0 ]; then
     gate "$log" "$(config_of "${args[@]}")" || return 1
   fi
@@ -408,7 +417,7 @@ EOF
     die "selfcheck: planted livelock cycle was not caught"
   fi
 
-  echo "tlc selfcheck: ok (clean passed; unnamed actions, dead action, action never instantiated, dead action through INSTANCE, safety violation and livelock caught)"
+  echo "tlc selfcheck: ok (clean passed; unnamed actions, dead action, action never instantiated, dead action through INSTANCE, safety violation, safety violation under -continue and livelock caught)"
 }
 
 if [ "${1:-}" = "--selfcheck" ]; then

@@ -21,9 +21,9 @@ of `website/scripts/fake-github.mjs`.
 
 | Severity | Id | Where | What | Status |
 |---|---|---|---|---|
-| Medium | T1 | `tools/tla/tlc` | A trial whose invariant is violated passes when TLC runs with `-continue` | Shown failing; fixed in the next commit |
-| Low | C1 | `tools/ci/check.sh` | A Node test marked `expectFailure` that fails counts as passed | Shown failing; fixed in the next commit |
-| Low | C2 | `tools/ci/check.sh` | A Vitest test marked `it.fails` that fails counts as passed | Shown failing; fixed in the next commit |
+| Medium | T1 | `tools/tla/tlc` | A trial whose invariant is violated passes when TLC runs with `-continue` | Fixed |
+| Low | C1 | `tools/ci/check.sh` | A Node test marked `expectFailure` that fails counts as passed | Fixed |
+| Low | C2 | `tools/ci/check.sh` | A Vitest test marked `it.fails` that fails counts as passed | Fixed |
 | Low | C3 | `tools/ci/check.sh` | A committed `.npmrc` can filter tests out of a suite without a trace | Not fixed: plan challenge 1 |
 | Low | S1 | `website/server/snapshot.mjs` | Comments on pull requests and other issues push older Workshop comments off the page | Not fixed: plan challenge 2 |
 
@@ -54,6 +54,15 @@ Reproducer: case 6b of `tools/tla/tlc --selfcheck`. On the audited tree it fails
 tlc: selfcheck: Continued was not refused
 ```
 
+Fix: after TLC exits 0, the wrapper fails the run when TLC's output has a line that starts with
+`Error: `. TLC starts every error it reports so. A spec cannot print such a line itself: `Print` and
+`PrintT` quote every string they print. The check runs before the dead-action gate, so
+`--allow-dead-actions` does not skip it. The same run now ends:
+
+```
+tlc: TLC reported an error and still exited 0, as it does under -continue after a violated invariant; the run does not pass
+```
+
 ### C1 and C2: an expected failure counts as a pass
 
 Node 26's `test(name, { expectFailure: true }, fn)` and Vitest's `it.fails(name, fn)` pass when the
@@ -74,6 +83,11 @@ Reproducers: two cases added to `node_tests_selfcheck`. On the audited tree they
 check.sh: a suite with a failure its test expected was taken
 check.sh: a vitest run with a failure its test expected was taken
 ```
+
+Fix: `node_tests_runs` gives each run a sixth number, its expected failures: the lines node marks
+`# EXPECTED FAILURE` after a test's time, and the `N expected fail` of vitest's summary.
+`node_tests_verdict` refuses a run with any, as the Swift verdict refuses a known issue. The
+repository has no test marked either way today.
 
 ### C3: a committed `.npmrc` filters tests out
 
@@ -192,6 +206,28 @@ in full. Apart from S1, no attack found anything. The ones that could be run are
 | Caches (`snapshot.mjs`) | A user's answer cached publicly | `state` and `issue` read no cookie and set none: the same answer with and without a session, `public` only when it is 200 |
 | Memory | Maps that grow with requests | Every map is bounded: 10,000 keys, 100 unlabelled proposals, 500 patches, one opening per plan entry |
 | CI (`ci.yml`) | Fork pull requests, unpinned actions, cache poisoning | `pull_request` only (no secrets), `contents: read`, actions pinned to commit hashes, `persist-credentials: false`, lychee and Zig checked against SHA-256, npm's cache is per branch |
+
+## Results after the fixes
+
+| Command | Result |
+|---|---|
+| `tools/tla/tlc --selfcheck` | ok: clean passed; unnamed actions, dead action, action never instantiated, dead action through `INSTANCE`, safety violation, safety violation under `-continue` and livelock caught |
+| `tools/ci/check.sh tests` | all checks passed. website: node 173 tests, 169 passed, 3 skipped (no films in `films/`), 1 todo (W3's sign-in test); vitest 74 tests, 74 passed. `tools/plan`: 198 passed. `tools/workshop`: 31 passed |
+| `npm --prefix website run typecheck`, `npm --prefix website run build` | exit 0, exit 0 |
+| `tools/plan/bin/plan check` | exit 1, with the one known error on `no-hook-for-a-denial`, which waits for polarzero's ruling |
+
+`check.sh tests` runs `node_tests_selfcheck` first, then the three suites. The suites hold the tests
+this audit added: 6 in `website/scripts/workshop-counter.test.mjs`, 11 in
+`website/src/workshop/hostile-text.test.tsx` and 6 in `tools/plan/test/governance-counter.test.js`.
+
+## What was not verified
+
+- The shell changes on Linux. The `awk` added to `node_tests_runs` uses only what the existing
+  lines use, but it ran on the Mac only.
+- The whole of `tools/ci/check.sh`: its `engine`, `app` and `links` parts did not run.
+- A Vitest test with a `retry` option. It may count a test that fails and then passes as passed,
+  which the repository's rules call a fix item; whether the summary shows it was not tried.
+- Anything on the deployed site or the real GitHub, including which headers Vercel adds.
 
 ## Plan challenges
 

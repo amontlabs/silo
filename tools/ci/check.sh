@@ -33,41 +33,48 @@ strip_colors() {
 }
 
 # node_tests_runs LOG: one line per run of node --test or vitest in LOG, from the summary each
-# prints last: `<runner> <tests> <passed> <cancelled> <skipped and todo>`.
+# prints last: `<runner> <tests> <passed> <cancelled> <skipped and todo> <expected failures>`.
+# An expected failure is a test that threw and passes because it is marked so (node's
+# `expectFailure`, vitest's `it.fails`): node marks each one `# EXPECTED FAILURE` after its time,
+# and vitest counts them in its summary.
 node_tests_runs() {
   strip_colors "$1" | awk '
+    /^ *✔ .* \([0-9.]+m?s\) # EXPECTED FAILURE$/ { expected += 1; next }
     /^ℹ tests [0-9]+$/ { tests = $3; pass = 0; cancelled = 0; left = 0; on = 1; next }
     on && /^ℹ pass [0-9]+$/ { pass = $3; next }
     on && /^ℹ cancelled [0-9]+$/ { cancelled = $3; next }
     on && /^ℹ skipped [0-9]+$/ { left += $3; next }
-    on && /^ℹ todo [0-9]+$/ { left += $3; print "node", tests, pass, cancelled, left; on = 0; next }
-    /^ +Tests +no tests$/ { print "vitest", 0, 0, 0, 0; next }
+    on && /^ℹ todo [0-9]+$/ { left += $3; print "node", tests, pass, cancelled, left, expected + 0; on = 0; expected = 0; next }
+    /^ +Tests +no tests$/ { print "vitest", 0, 0, 0, 0, 0; next }
     /^ +Tests +.* \([0-9]+\)$/ {
-      total = $NF; gsub(/[()]/, "", total); passed = 0; left = 0
+      total = $NF; gsub(/[()]/, "", total); passed = 0; left = 0; failing = 0
       if (match($0, /[0-9]+ passed/)) passed = substr($0, RSTART, RLENGTH - 7) + 0
       if (match($0, /[0-9]+ skipped/)) left += substr($0, RSTART, RLENGTH - 8) + 0
       if (match($0, /[0-9]+ todo/)) left += substr($0, RSTART, RLENGTH - 5) + 0
-      print "vitest", total, passed, 0, left; next
+      if (match($0, /[0-9]+ expected fail/)) failing = substr($0, RSTART, RLENGTH - 14) + 0
+      print "vitest", total, passed, 0, left, failing; next
     }
   '
 }
 
 # node_tests_verdict LOG RUNS: fails unless LOG holds RUNS runs of node --test or vitest, each of
-# which ran tests, passed at least one and cancelled none, and no test file of node --test held no
-# test (`every-check-runs`). node --test exits 0 with no test file, and with only skipped and todo
-# tests, and it reports a file that holds no test as one passing test named by its path. A test
-# skipped or left todo beside tests that ran is the suite's own, with its reason; the count says it.
+# which ran tests, passed at least one, cancelled none and had no expected failure, and no test
+# file of node --test held no test (`every-check-runs`). node --test exits 0 with no test file,
+# and with only skipped and todo tests, and it reports a file that holds no test as one passing
+# test named by its path. A test skipped or left todo beside tests that ran is the suite's own,
+# with its reason; the count says it. An expected failure is a red test counted as passed, so it is
+# refused, as a known issue is in the Swift verdict.
 node_tests_verdict() {
   local log=$1 expected=$2 runs count bad empty
   runs=$(node_tests_runs "$log")
   count=$(printf '%s' "$runs" | grep -c .)
-  bad=$(printf '%s\n' "$runs" | awk 'NF == 5 && ($2 == 0 || $3 == 0 || $4 != 0)')
+  bad=$(printf '%s\n' "$runs" | awk 'NF == 6 && ($2 == 0 || $3 == 0 || $4 != 0 || $6 != 0)')
   empty=$(strip_colors "$log" | grep -E '^✔ [^ ]+\.test\.[cm]?[jt]sx? \([0-9.]+m?s\)$')
   if [ "$count" -ne "$expected" ]; then
     echo "$count test runs reported a summary, $expected expected" >&2
     return 1
   elif [ -n "$bad" ]; then
-    echo "a run ran no test, passed none or cancelled some (runner, tests, passed, cancelled, skipped and todo):" >&2
+    echo "a run ran no test, passed none, cancelled some or had a failure its test expected (runner, tests, passed, cancelled, skipped and todo, expected failures):" >&2
     printf '%s\n' "$bad" >&2
     return 1
   elif [ -n "$empty" ]; then
@@ -81,9 +88,10 @@ node_tests_verdict() {
 # node_tests_selfcheck: the verdict on the Node suites catches what it must
 # (`check-must-catch-a-fault`). It runs node --test on small suites, and takes one whose test
 # passed beside a skipped and a todo test, in color too. It refuses one with no test file, one with
-# a file that holds no test, one with only skipped and todo tests, one with a cancelled test, and a
-# log that lacks a run. It takes vitest's summary of a run that passed tests, and refuses one whose
-# tests were all skipped or todo and one that found none. The vitest lines are those vitest 5 prints.
+# a file that holds no test, one with only skipped and todo tests, one with a cancelled test, one
+# with a failure its test expected, and a log that lacks a run. It takes vitest's summary of a run
+# that passed tests, and refuses one whose tests were all skipped or todo, one that found none and
+# one with an expected failure. The vitest lines are those vitest 5 prints.
 node_tests_selfcheck() {
   local dir status=0 head="import { test } from 'node:test';"
   dir=$(mktemp -d "${TMPDIR:-/tmp}/silo-node-selfcheck.XXXXXX") || return 1
