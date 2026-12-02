@@ -18,6 +18,7 @@ const parse = @import("parse.zig");
 const failure = @import("failure.zig");
 const help = @import("help.zig");
 const text = @import("text.zig");
+const jsonl = @import("jsonl.zig");
 
 const api = engine.api;
 const json = io.json;
@@ -42,6 +43,25 @@ fn hexString(jw: *Stringify, digits: usize) Error!void {
     try jw.write(std.fmt.bufPrint(&buf, "^[0-9a-f]{{{d}}}$", .{digits}) catch |err| switch (err) {
         error.NoSpaceLeft => return error.WriteFailed,
     });
+    try jw.endObject();
+}
+
+/// The RFC 3339 text `silo --json` prints beside a time in nanoseconds (`jsonl.timeTextField`),
+/// or null beside a time that is not there.
+fn timeTextSchema(jw: *Stringify, nullable: bool) Error!void {
+    try jw.beginObject();
+    if (nullable) {
+        try jw.objectField("type");
+        try jw.beginArray();
+        try jw.write("string");
+        try jw.write("null");
+        try jw.endArray();
+    } else {
+        try jw.objectField("type");
+        try jw.write("string");
+    }
+    try jw.objectField("format");
+    try jw.write("date-time");
     try jw.endObject();
 }
 
@@ -255,12 +275,19 @@ pub fn writeTypeSchema(jw: *Stringify, comptime T: type, comptime versioned: boo
             inline for (st.field_names, st.field_types) |name, F| {
                 try jw.objectField(name);
                 try writeSchemaOf(jw, F);
+                if (comptime jsonl.timeTextField(name, F)) |text_name| {
+                    try jw.objectField(text_name);
+                    try timeTextSchema(jw, F != i64);
+                }
             }
             try jw.endObject();
             try jw.objectField("required");
             try jw.beginArray();
             if (versioned) try jw.write("v");
-            inline for (st.field_names) |name| try jw.write(name);
+            inline for (st.field_names, st.field_types) |name, F| {
+                try jw.write(name);
+                if (comptime jsonl.timeTextField(name, F)) |text_name| try jw.write(text_name);
+            }
             try jw.endArray();
             try jw.objectField("additionalProperties");
             try jw.write(false);
@@ -809,7 +836,8 @@ test "the manifest is one JSON object that names every action, flag, output and 
         }
     }
     try testing.expectEqual(std.enums.values(Action).len, actions);
-    try testing.expectEqual(@as(usize, 4), root.get("exit_codes").?.array.items.len);
+    try testing.expectEqual(@as(usize, std.enums.values(table.Exit).len), root.get("exit_codes").?.array.items.len);
+    try testing.expectEqual(@as(usize, 5), root.get("exit_codes").?.array.items.len);
     // Each refusal of the engine is listed with the exit code it gives.
     for (std.enums.values(api.ErrorCode)) |code| {
         for (root.get("errors").?.array.items) |e| {

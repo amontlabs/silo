@@ -11,7 +11,8 @@
 //! variable set to nothing counts as not set. It exits 0 when done; 1 when the call is refused
 //! with a named error, by the engine or before it is sent when the engine's validation refuses
 //! its input whatever its state, or a check failed; 2 on wrong arguments or another failure; 3
-//! when no engine answers. The root of the `command` module, and of the program `silo`.
+//! when no engine answers; 4 when `engine follow`, stopped by a signal, may end inside a line it
+//! was printing. The root of the `command` module, and of the program `silo`.
 
 const std = @import("std");
 const io = @import("io");
@@ -168,6 +169,8 @@ pub const FdWriter = struct {
     interface: Writer,
     /// Whether what was written so far ends inside a line.
     mid_line: bool = false,
+    /// Whether this is standard output, whose cut line `onAlarm` reports in its exit code.
+    is_out: bool = false,
 
     pub fn init(fd: sys.Fd, buffer: []u8) FdWriter {
         return .{ .fd = fd, .interface = .{ .vtable = &.{ .drain = drain }, .buffer = buffer } };
@@ -200,16 +203,23 @@ pub const FdWriter = struct {
             if (std.mem.indexOfScalar(u8, rest, '\n')) |end| rest = rest[0 .. end + 1];
         }
         if (rest.len == 0) return;
+        // While the write is held, the output ends inside a line: `onAlarm` may end the process
+        // there.
+        if (self.is_out) out_line_open.store(true, .release);
         sys.writeAll(self.fd, rest) catch |err| switch (err) {
             error.WriteFailed => return error.WriteFailed,
         };
         self.mid_line = rest[rest.len - 1] != '\n';
+        if (self.is_out) out_line_open.store(self.mid_line, .release);
     }
 };
 
 /// Set by a signal while `engine follow` runs, which then stops.
 var stop: std.atomic.Value(bool) = .init(false);
 var following: std.atomic.Value(bool) = .init(false);
+/// Whether standard output may end inside a line: a write of it is held, or what was written
+/// ends inside one.
+var out_line_open: std.atomic.Value(bool) = .init(false);
 /// The connection `engine follow` waits on, shut by a signal to wake it at once.
 var follow_fd: std.atomic.Value(sys.Fd) = .init(-1);
 /// How long `engine follow` may take to end after a signal: to finish the line it was printing,
@@ -219,8 +229,8 @@ const stop_grace_s = 1;
 /// SIGINT, SIGTERM, SIGHUP and SIGQUIT. A prompt that changed the terminal puts it back first,
 /// throwing away what was typed: no part of a secret's value is left for the shell. `engine
 /// follow` then finishes the line it was printing and stops at its next look, with 0, and
-/// `onAlarm` ends it after `stop_grace_s` if anything holds it; anything else ends at once, as
-/// the signal would end it.
+/// `onAlarm` ends it after `stop_grace_s` if anything holds it, with 4 when that may cut a line;
+/// anything else ends at once, as the signal would end it.
 fn onSignal(sig: std.posix.SIG) callconv(.c) void {
     secret_input.restoreEcho();
     if (following.load(.acquire)) {
@@ -233,10 +243,18 @@ fn onSignal(sig: std.posix.SIG) callconv(.c) void {
 }
 
 /// SIGALRM, armed only by a signal that stopped `engine follow`: what still holds it, a write to a
-/// reader that does not read, ends here, with 0 as a stop does.
+/// reader that does not read, ends here. With 0 as a stop does when every line printed is
+/// whole; with `cut_line` (4) when the output may end inside a line, so a program that reads
+/// the lines knows to drop a last one with no newline. A held write may have sent any part of
+/// its bytes, so one under way counts as a cut line.
 fn onAlarm(_: std.posix.SIG) callconv(.c) void {
     secret_input.restoreEcho();
-    std.c._exit(0);
+    std.c._exit(alarmExit(out_line_open.load(.acquire)));
+}
+
+/// The exit code of `engine follow` ended by `onAlarm`.
+fn alarmExit(line_open: bool) c_int {
+    return @backingInt(if (line_open) table.Exit.cut_line else table.Exit.done);
 }
 
 /// SIGPIPE: restores a prompt's terminal and ends the command silently (141), even while
@@ -319,6 +337,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     var err_w: FdWriter = .init(std.c.STDERR_FILENO, &err_buf);
     var out_buf: [16384]u8 = undefined;
     var out_w: FdWriter = .init(std.c.STDOUT_FILENO, &out_buf);
+    out_w.is_out = true;
 
     var args: std.ArrayList([]const u8) = .empty;
     defer args.deinit(gpa);
@@ -345,6 +364,11 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         .width = if (sys.terminalColumns(std.c.STDOUT_FILENO)) |cols| @max(cols, text.width_min) else 100,
     };
     return run(&world, args.items);
+}
+
+test "engine follow ended while its output is inside a line exits 4, else 0" {
+    try std.testing.expectEqual(@as(c_int, 4), alarmExit(true));
+    try std.testing.expectEqual(@as(c_int, 0), alarmExit(false));
 }
 
 test "early failures before argument parsing exit 2 in text and JSON" {

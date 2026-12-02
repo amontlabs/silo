@@ -473,6 +473,16 @@ fn refusedUnsent(live: *const Live, group: []const u8, name: []const u8, args: [
     try expectHolds(ran.err, try std.fmt.bufPrint(&buf, "\"error\":\"{s}\",\"exit\":1", .{@tagName(code)}));
 }
 
+/// Ruling 2.11: a time in nanoseconds, `X_ns`, is printed with its RFC 3339 text beside it, `X`,
+/// which names the same nanosecond: a reader that takes the number as a double loses its last
+/// digits, and the text keeps them.
+fn expectTimeText(o: ObjectMap, comptime name: []const u8) !void {
+    const ns = int(o, name ++ "_ns");
+    var buf: [30]u8 = undefined;
+    try testing.expectEqualStrings(io.json.rfc3339(&buf, ns), str(o, name));
+    try testing.expectEqual(@as(?i64, ns), io.json.parseRfc3339(str(o, name)));
+}
+
 fn int(o: ObjectMap, name: []const u8) i64 {
     return o.get(name).?.integer;
 }
@@ -642,6 +652,7 @@ test "every action of the nine groups, as JSON lines and as text, with its exit 
     try testing.expectEqual(@as(usize, 3), checkpoints.len);
     try testing.expectEqualStrings("first", str(checkpoints[0], "label"));
     try testing.expectEqual(cp1, int(checkpoints[2], "parent"));
+    for (checkpoints) |row| try expectTimeText(row, "created_at");
     try expectHolds(try live.text("checkpoints", "list", &.{m}), "first");
     const forked = try live.one("checkpoints", "fork", &.{ m, num(&b2, cp2), "fork" });
     const fork = int(dataOf(forked), "computer");
@@ -743,6 +754,7 @@ test "every action of the nine groups, as JSON lines and as text, with its exit 
     const head = try live.one("record", "head", &.{m});
     try testing.expect(int(head, "seq") > 10);
     try testing.expectEqual(@as(usize, 64), str(head, "hash").len);
+    try expectTimeText(head, "time");
     const verified = try live.one("record", "verify", &.{m});
     try testing.expect(verified.get("ok").?.bool);
     try live.refused("record", "head", &.{"99"}, .unknown_computer);
@@ -762,10 +774,16 @@ test "every action of the nine groups, as JSON lines and as text, with its exit 
     try badArgument(&live, "record", "verify", &.{"0"}, "0");
 
     // receipts: each is named by the checkpoint that ends it.
-    try testing.expectEqual(@as(usize, 3), (try live.lines("receipts", "list", &.{m})).len);
+    const receipt_rows = try live.lines("receipts", "list", &.{m});
+    try testing.expectEqual(@as(usize, 3), receipt_rows.len);
+    for (receipt_rows) |row| {
+        try expectTimeText(row, "started");
+        try expectTimeText(row, "ended");
+    }
     try testing.expectEqual(@as(usize, 0), (try live.lines("receipts", "list", &.{ m, "--since", "2262-01-01T00:00:00Z" })).len);
     const receipt = try live.one("receipts", "get", &.{num(&b2, cp2)});
     try testing.expectEqual(cp2, int(receipt.get("summary").?.object, "id"));
+    try expectTimeText(receipt.get("summary").?.object, "started");
     try testing.expectEqual(@as(i64, 0), int(receipt, "omitted_facts"));
     const between = try live.one("receipts", "get", &.{ "--computer", m, "--from", num(&b2, cp1), "--to", num(&b3, cp3) });
     try testing.expectEqual(cp3, int(between.get("summary").?.object, "to"));
@@ -2659,7 +2677,9 @@ test "a signal stops engine follow at once, with 0, after it printed the state" 
 // What goes away under the command: a reader that stops reading, the engine, the terminal
 // ---------------------------------------------------------------------------------------------
 
-test "CLI-AUDIT-1: a signal stops engine follow while nothing reads what it prints" {
+// Ruling 2.33: a follow that a reader holds in a write may end inside a line it was printing,
+// and says so with exit 4, never with the 0 of a follow whose every line is whole.
+test "CLI-AUDIT-1: a signal stops engine follow while nothing reads what it prints, and its exit says the line is cut" {
     var tmp = try support.TmpDir.make("cmd-follow-stalled");
     defer tmp.remove();
     // Far more events than a pipe and the command's own buffer hold once printed: each changes
@@ -2696,7 +2716,7 @@ test "CLI-AUDIT-1: a signal stops engine follow while nothing reads what it prin
         return error.TestUnexpectedResult;
     }
     const term = try child.wait(testing.io);
-    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 4 }, term);
 }
 
 test "CLI-AUDIT-2: a call the engine was gone for before it could be written was never sent, and says so" {
