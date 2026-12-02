@@ -96,6 +96,9 @@ pub const Stats = struct {
     /// Results of effects the engine answers itself that the sink had no place for. It keeps
     /// one for every operation under way, so this stays 0.
     results_refused: Count = .init(0),
+    /// Newcomers refused with `engine_unreachable`: every place was taken by a connection
+    /// owed answers, sending a frame or following, none of which is closed to make room.
+    refused_full: Count = .init(0),
     /// Connections that could not be taken: the process had no descriptor left, or `accept`
     /// failed. Each pauses taking connections for `accept_pause_ms`.
     accepts_failed: Count = .init(0),
@@ -458,7 +461,15 @@ pub const Engine = struct {
             },
         };
         const slot = self.freeSlot() orelse {
+            // Every place is busy: the newcomer is told the engine cannot take it, and its
+            // client tries again, rather than a busy peer losing what it is owed.
             self.gpa.destroy(in);
+            self.stats.add(.refused_full, 1);
+            const body: api.ErrorMsg = .{ .code = .engine_unreachable };
+            const bytes = socket.encodeMessage(self.out_buf, .error_msg, 0, 0, &body);
+            _ = socket.sendSome(fd, bytes) catch |err| switch (err) {
+                error.SendFailed => 0,
+            };
             socket.close(fd);
             return;
         };
@@ -467,22 +478,17 @@ pub const Engine = struct {
     }
 
     /// A free connection, or one closed to make room: idle connections never keep a caller out.
-    /// A follower, and a connection in the middle of a frame, is never closed for it. Of the
-    /// others, the one whose close loses least goes, and among those alike the one active least
-    /// recently.
+    /// Only a connection that loses nothing by its close goes, the one active least recently:
+    /// never a follower, one in the middle of a frame, one owed answers, or one whose peer ended
+    /// its side and is owed answers (`mvp-api-v3`). With none, there is no room.
     fn freeSlot(self: *Engine) ?*Conn {
         var idlest: ?*Conn = null;
-        var idlest_loss: u2 = 0;
         for (&self.conns) |*c| {
             if (!c.live()) return c;
             if (c.follow != null or c.frame_started_ns != null) continue;
-            const loss = lossOfClosing(c);
-            if (idlest) |best| {
-                if (loss > idlest_loss) continue;
-                if (loss == idlest_loss and c.last_active_ns >= best.last_active_ns) continue;
-            }
+            if (lossOfClosing(c) > 0) continue;
+            if (idlest) |best| if (c.last_active_ns >= best.last_active_ns) continue;
             idlest = c;
-            idlest_loss = loss;
         }
         const c = idlest orelse return null;
         self.stats.add(.closed_idle, 1);
@@ -1778,19 +1784,26 @@ pub const Engine = struct {
     }
 };
 
-/// The files a bundle may hold. Every bundle holds the first.
-const bundle_files = [_][]const u8{ "receipt.md", "record.jsonl", "diffs.json" };
+/// The files a bundle may hold. Every bundle holds the first two: `.silo-bundle`, a file only
+/// Silo writes, which tells a bundle apart from a directory of the user's that holds files of the
+/// same names, and `receipt.md`.
+const bundle_files = [_][]const u8{ bundle_marker, "receipt.md", "record.jsonl", "diffs.json" };
+pub const bundle_marker = ".silo-bundle";
+/// What the marker holds: what wrote the bundle, and the version of its form.
+pub const bundle_marker_text = "silo receipt bundle 1\n";
 
 /// Whether a bundle may take the place of the directory `dir`: it is empty, or it holds an
-/// earlier bundle, `receipt.md` and perhaps the other files a bundle holds, each a regular file
-/// and nothing else. A directory reached through a link, or that cannot be read, never may. The
-/// read stops at the first entry that is not a bundle's, so a large directory costs little.
+/// earlier bundle, `.silo-bundle`, `receipt.md` and perhaps the other files a bundle holds, each
+/// a regular file and nothing else. A directory of the user's that holds `receipt.md`,
+/// `record.jsonl` or `diffs.json` and no marker never may: it is not Silo's to replace. Nor may a
+/// directory reached through a link, or that cannot be read. The read stops at the first entry
+/// that is not a bundle's, so a large directory costs little.
 fn takesABundle(ops: *const sys.Sys, dir: [:0]const u8) bool {
-    comptime std.debug.assert(std.mem.eql(u8, bundle_files[0], "receipt.md"));
+    comptime std.debug.assert(std.mem.eql(u8, bundle_files[0], bundle_marker) and std.mem.eql(u8, bundle_files[1], "receipt.md"));
     const held = ops.filesAmong(dir, &bundle_files) catch |err| switch (err) {
         error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return false,
     } orelse return false;
-    return held == 0 or held & 1 != 0;
+    return held == 0 or held & 0b11 == 0b11;
 }
 
 /// Writes one exported file, as the user who runs the engine; only that user may read it.
@@ -1818,6 +1831,7 @@ fn writeBundle(ops: *const sys.Sys, dest: []const u8, b: *const receipts.Bundle)
     try ops.mkdirExclusive(staging);
     var placed = false;
     defer if (!placed) removeStaging(ops, staging);
+    try ops.writeFileAtomic(staging, bundle_marker, bundle_marker_text);
     try ops.writeFileAtomic(staging, "receipt.md", b.receipt_md);
     if (b.record_jsonl) |t| try ops.writeFileAtomic(staging, "record.jsonl", t);
     if (b.diffs_json) |t| try ops.writeFileAtomic(staging, "diffs.json", t);
@@ -2385,6 +2399,69 @@ test "a follower that takes its events is active, and one that stopped reading i
     try std.testing.expect(e.conns[followers_max].live());
 }
 
+test "a full engine refuses a newcomer with engine_unreachable, and never closes a peer it owes answers to make room" {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    e.gpa = gpa;
+    e.ops = &ops;
+    e.opts = .{ .data = "/data", .driver = undefined, .ops = &ops };
+    e.stats = .{};
+    e.conns = @splat(.{});
+    e.accept_paused_until = null;
+    e.now_ns = 0;
+    e.out_buf = try gpa.create(socket.FrameBuf);
+    defer gpa.destroy(e.out_buf);
+    var peers: [conns_max]sys.Fd = @splat(-1);
+    defer for (peers) |fd| if (fd >= 0) sys.close(fd);
+    defer for (&e.conns) |*c| e.closeConn(c);
+    // Every place is taken by a connection owed an answer; one in three's peer ended its side.
+    for (&e.conns, &peers, 1..) |*c, *peer, at| {
+        var fds: [2]sys.Fd = undefined;
+        try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+        peer.* = try connOf(c, fds);
+        c.last_active_ns = at;
+        c.draining = at % 3 == 0;
+        try c.out.appendSlice(gpa, "owed");
+    }
+    const newcomer = blk: {
+        var fds: [2]sys.Fd = undefined;
+        try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+        try e.acceptOne(fds[0]);
+        break :blk fds[1];
+    };
+    defer sys.close(newcomer);
+    // The newcomer is told, then closed; every peer owed an answer is still there.
+    var want_buf: socket.FrameBuf = undefined;
+    const body: api.ErrorMsg = .{ .code = .engine_unreachable };
+    const want = socket.encodeMessage(&want_buf, .error_msg, 0, 0, &body);
+    var got: [256]u8 = undefined;
+    var n: usize = 0;
+    while (true) {
+        const k = std.c.read(newcomer, got[n..].ptr, got.len - n);
+        if (k <= 0) break;
+        n += @intCast(k);
+    }
+    try std.testing.expectEqualSlices(u8, want, got[0..n]);
+    for (&e.conns) |*c| try std.testing.expect(c.live() and c.pending() == 4);
+    try std.testing.expectEqual(@as(u64, 1), e.stats.load(.refused_full));
+    try std.testing.expectEqual(@as(u64, 0), e.stats.load(.closed_idle));
+    // A connection owed nothing is closed to make room, and the next newcomer is taken.
+    e.conns[4].out.clearRetainingCapacity();
+    {
+        var fds: [2]sys.Fd = undefined;
+        try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+        defer sys.close(fds[1]);
+        try e.acceptOne(fds[0]);
+    }
+    try std.testing.expectEqual(@as(u64, 1), e.stats.load(.closed_idle));
+    try std.testing.expectEqual(@as(u64, 1), e.stats.load(.accepted));
+    try std.testing.expectEqual(@as(u64, 1), e.stats.load(.refused_full));
+}
+
 /// A follow for `c` from `f`, as it arrives from its peer.
 fn followFrom(e: *Engine, c: *Conn, f: api.Follow) !void {
     var body_buf: [256]u8 = undefined;
@@ -2796,7 +2873,7 @@ fn expectEntries(ops: *const sys.Sys, dir: [:0]const u8, want: []const []const u
     for (names, want) |n, w| try std.testing.expectEqualStrings(w, n);
 }
 
-test "a bundle stays only in the place of an empty directory or of an earlier bundle" {
+test "a bundle stays only in the place of an empty directory or of an earlier bundle, which its marker tells apart" {
     var sim: io.sim_sys.SimSys = .init(std.testing.allocator, .{});
     defer sim.deinit();
     const ops = sim.ops();
@@ -2804,32 +2881,42 @@ test "a bundle stays only in the place of an empty directory or of an earlier bu
     const b: receipts.Bundle = .{ .receipt_md = &md, .record_jsonl = null, .diffs_json = null };
 
     // What came to the path after `unsafeDest` looked is swapped back as it was, and nothing
-    // staged is left beside it: a directory of the user's, and one that holds a file named as a
-    // bundle's but no receipt.
-    for ([_][]const u8{ "/a/out/notes.txt", "/b/out/record.jsonl" }) |mine| {
+    // staged is left beside it: a directory of the user's, one that holds a file named as a
+    // bundle's but no receipt, and ones that hold every file a bundle holds but no marker.
+    for ([_][]const u8{ "/a/out/notes.txt", "/b/out/record.jsonl", "/e/out/receipt.md", "/f/out/diffs.json" }) |mine| {
+        if (std.mem.eql(u8, mine, "/f/out/diffs.json")) {
+            sim.writeDurable("/f/out/receipt.md", "my notes\n");
+            sim.writeDurable("/f/out/record.jsonl", "mine\n");
+        }
         sim.writeDurable(mine, "mine\n");
         const out = std.fs.path.dirname(mine).?;
         var out_buf: sys.PathBuf = undefined;
         const out_z = try sys.pathZ(&out_buf, "{s}", .{out});
         try std.testing.expectError(error.NotAllowed, writeBundle(&ops, out, &b));
         try std.testing.expectEqualStrings("mine\n", sim.contents(mine).?);
-        try expectEntries(&ops, out_z, &.{std.fs.path.basename(mine)});
+        if (std.mem.eql(u8, mine, "/f/out/diffs.json")) {
+            try std.testing.expectEqualStrings("my notes\n", sim.contents("/f/out/receipt.md").?);
+            try expectEntries(&ops, out_z, &.{ "diffs.json", "receipt.md", "record.jsonl" });
+        } else try expectEntries(&ops, out_z, &.{std.fs.path.basename(mine)});
         var parent_buf: sys.PathBuf = undefined;
         try expectEntries(&ops, try sys.pathZ(&parent_buf, "{s}", .{std.fs.path.dirname(out).?}), &.{"out"});
     }
 
-    // An earlier bundle is replaced, and removed.
+    // An earlier bundle is replaced, and removed; the new one carries its marker.
+    sim.writeDurable("/c/out/" ++ bundle_marker, bundle_marker_text);
     sim.writeDurable("/c/out/receipt.md", "old\n");
     sim.writeDurable("/c/out/diffs.json", "old\n");
     try writeBundle(&ops, "/c/out", &b);
-    try expectEntries(&ops, "/c/out", &.{"receipt.md"});
+    try expectEntries(&ops, "/c/out", &.{ bundle_marker, "receipt.md" });
     try std.testing.expectEqualStrings("new\n", sim.contents("/c/out/receipt.md").?);
+    try std.testing.expectEqualStrings(bundle_marker_text, sim.contents("/c/out/" ++ bundle_marker).?);
     try expectEntries(&ops, "/c", &.{"out"});
 
     // The earlier bundle is removed even when the flush after the swap fails. The flushes of
-    // this write: the receipt's, the new directory's, then its parent's.
+    // this write: the marker's, the receipt's, the new directory's, then its parent's.
+    sim.writeDurable("/d/out/" ++ bundle_marker, bundle_marker_text);
     sim.writeDurable("/d/out/receipt.md", "old\n");
-    sim.fault = .{ .at = sim.op_calls.get(.flush_dir) + 3, .op = .flush_dir, .effect = .fail };
+    sim.fault = .{ .at = sim.op_calls.get(.flush_dir) + 4, .op = .flush_dir, .effect = .fail };
     try std.testing.expectError(error.WriteFailed, writeBundle(&ops, "/d/out", &b));
     try std.testing.expect(sim.struck);
     try std.testing.expectEqualStrings("new\n", sim.contents("/d/out/receipt.md").?);
