@@ -256,11 +256,13 @@ struct FlightRecorderView: View {
             }
         }
         .background(palette.canvas)
-        // Clear a selected line on the first Escape; with nothing selected, hand Escape to the
-        // shell so it can close an overlay or return from a receipt to Live.
+        // Clear a selected line first, then any search filter; with neither active, hand Escape to
+        // the shell so it can close an overlay or return from a receipt to Live.
         .onExitCommand {
             if selection != nil {
                 selection = nil
+            } else if !search.isEmpty {
+                search = ""
             } else {
                 shellEscape()
             }
@@ -1154,7 +1156,7 @@ final class RecorderTableView: NSTableView {
     }
 
     override func cancelOperation(_ sender: Any?) {
-        if selectedRow >= 0 {
+        if isInteractive, selectedRow >= 0 {
             deselectAll(nil)
         } else {
             onEscape?()

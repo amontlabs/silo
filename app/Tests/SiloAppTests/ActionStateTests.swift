@@ -40,9 +40,14 @@ import Testing
         #expect(UserAction.setUpComputer(name: "a", networkMode: .open).key != UserAction.setUpComputer(name: "b", networkMode: .open).key)
     }
 
-    /// `kinds-of-action`: stop, restore and drop are destructive, and nothing else the app asks.
-    @Test func onlyStopRestoreAndDropAreDestructive() {
-        #expect(Set(UserAction.Kind.allCases.filter(\.isDestructive)) == [.stop, .restoreCheckpoint, .drop])
+    /// `kinds-of-action-v2`: stop, restore, drop and delete secret, and nothing else, are
+    /// destructive, and each says what it ends before it is confirmed.
+    @Test func onlyStopRestoreDropAndDeleteSecretAreDestructive() {
+        let destructive = Set(UserAction.Kind.allCases.filter(\.isDestructive))
+        #expect(destructive == [.stop, .restoreCheckpoint, .drop, .deleteSecret])
+        for kind in UserAction.Kind.allCases {
+            #expect((kind.consequence != nil) == kind.isDestructive, "\(kind)")
+        }
     }
 
     @Test func everyKindHasItsOwnTitleAndProgressText() {

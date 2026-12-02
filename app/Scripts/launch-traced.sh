@@ -370,7 +370,7 @@ if [[ -n "$engine_exe" ]]; then
   if [[ $wait_app -eq 1 ]]; then
     env -u SILO_DATA "$engine_exe" --data "$data_dir" </dev/null >"$engine_log" 2>&1 &
   else
-    /usr/bin/perl -MPOSIX=setsid -e 'POSIX::setsid(); $SIG{HUP} = "IGNORE"; delete $ENV{SILO_DATA}; exec @ARGV or die "exec $ARGV[0]: $!\n"' -- \
+    /usr/bin/perl -MPOSIX=setsid -e 'POSIX::setsid(); $SIG{HUP} = "IGNORE"; delete $ENV{SILO_DATA}; exec { $ARGV[0] } @ARGV or die "exec $ARGV[0]: $!\n"' -- \
       "$engine_exe" --data "$data_dir" </dev/null >"$engine_log" 2>&1 &
   fi
   engine_pid=$!
@@ -401,7 +401,7 @@ if [[ $wait_app -eq 1 ]]; then
     "$app_exe" </dev/null >"$app_log" 2>&1 &
 else
   SILO_DATA="$data_dir" SILO_TRACE="$trace_mode" SILO_TRACE_FILE="$trace_file" \
-    /usr/bin/perl -MPOSIX=setsid -e 'POSIX::setsid(); $SIG{HUP} = "IGNORE"; exec @ARGV or die "exec $ARGV[0]: $!\n"' -- \
+    /usr/bin/perl -MPOSIX=setsid -e 'POSIX::setsid(); $SIG{HUP} = "IGNORE"; exec { $ARGV[0] } @ARGV or die "exec $ARGV[0]: $!\n"' -- \
     "$app_exe" </dev/null >"$app_log" 2>&1 &
 fi
 app_pid=$!

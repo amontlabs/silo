@@ -1,3 +1,4 @@
+import AppKit
 import SiloClient
 import Testing
 
@@ -189,14 +190,35 @@ struct ShellStateTests {
         await h.stop()
     }
 
-    /// Stop, restore, drop and delete secret, and nothing else, are destructive, and each says
-    /// what it ends before it is confirmed.
-    @Test func onlyStopRestoreDropAndDeleteSecretAreDestructive() {
-        let destructive = Set(UserAction.Kind.allCases.filter(\.isDestructive))
-        #expect(destructive == [.stop, .restoreCheckpoint, .drop, .deleteSecret])
-        for kind in UserAction.Kind.allCases {
-            #expect((kind.consequence != nil) == kind.isDestructive, "\(kind)")
+    /// Escape on `RecorderTableView` clears a visible selection first; with nothing selected (or
+    /// while hidden behind another lens), it hands Escape to the shell.
+    @Test func recorderTableEscapeClearsVisibleSelectionThenCallsShell() {
+        final class OneRowSource: NSObject, NSTableViewDataSource {
+            func numberOfRows(in tableView: NSTableView) -> Int { 1 }
         }
+        let source = OneRowSource()
+        let table = RecorderTableView()
+        table.addTableColumn(NSTableColumn(identifier: NSUserInterfaceItemIdentifier("record")))
+        table.allowsEmptySelection = true
+        table.dataSource = source
+        table.reloadData()
+
+        var escapes = 0
+        table.onEscape = { escapes += 1 }
+
+        table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+        table.cancelOperation(nil)
+        #expect(table.selectedRow == -1)
+        #expect(escapes == 0)
+
+        table.cancelOperation(nil)
+        #expect(escapes == 1)
+
+        table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+        table.isInteractive = false
+        table.cancelOperation(nil)
+        #expect(table.selectedRow == 0)
+        #expect(escapes == 2)
     }
 
     /// A Stop picked in Jump to or the menu bar waits for its confirmation only while
