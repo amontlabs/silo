@@ -94,8 +94,9 @@ public struct ReceiptCut: Hashable, Sendable {
         var segments = [Segment(computer: computer, afterSeq: nil, throughSeq: toMark.seq)]
         var child = computer
         var walked: Set<UInt64> = [computer]
-        // The checkpoint the child was forked at when its parent took no checkpoint of it: the
-        // parent was then forked at that checkpoint too.
+        // The checkpoint the child was forked at when its parent did not take it: the parent
+        // holds it from a computer above it, which it was forked from at that checkpoint or a
+        // later one, since checkpoints are numbered in the order they are taken.
         var through: UInt64?
         while true {
             let parentId: UInt64
@@ -108,13 +109,15 @@ public struct ReceiptCut: Hashable, Sendable {
                 parentId = c
                 forkPoint = cp
             }
-            if let cp = through, forkPoint != cp { return .notOnTheWay }
+            // The checkpoint the child holds, which this parent took or holds in turn.
+            if let cp = through, cp > forkPoint { return .notOnTheWay }
+            let held = through ?? forkPoint
             guard walked.insert(parentId).inserted else { return .unknown }
             guard let parent = log(parentId) else { return .needsRecord(parentId) }
             let parentMarks = takenMarks(parent)
             let fromMark = parentMarks.first { $0.checkpoint == from }
-            if let forkMark = parentMarks.first(where: { $0.checkpoint == forkPoint }) {
-                if forkPoint == from { break }
+            if let forkMark = parentMarks.first(where: { $0.checkpoint == held }) {
+                if held == from { break }
                 if let f = fromMark {
                     // Taken after the fork: the fork never had what came after it.
                     guard f.seq <= forkMark.seq else { return .notOnTheWay }
@@ -128,7 +131,7 @@ public struct ReceiptCut: Hashable, Sendable {
                 if parent.isTruncated { return .unknown }
                 // None of the parent's lines is on the way, and a checkpoint it took is after.
                 if fromMark != nil { return .notOnTheWay }
-                through = forkPoint
+                through = held
             }
             child = parentId
         }

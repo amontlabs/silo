@@ -80,6 +80,21 @@ public enum UserAction: Sendable {
     func discard() {
         if case .addSecret(_, _, let value) = self { value.wipe() }
     }
+
+    /// Whether the action names something of the engine by its number: a computer, a secret, a
+    /// checkpoint, a link or a port. Numbers belong to one history: a rebuilt engine numbers
+    /// from 1 again, so the same number names another thing there. Setting up a computer and
+    /// adding a secret name only what they make. Every case is named here, so a new one is
+    /// classed when it is added.
+    public var namesByNumber: Bool {
+        switch self {
+        case .setUpComputer, .addSecret:
+            false
+        case .start, .stop, .pause, .resume, .drop, .setNetworkMode, .allowHost, .revokeHost, .attachSecret, .detachSecret,
+             .deleteSecret, .createCheckpoint, .restoreCheckpoint, .fork, .approveLink, .denyLink, .openPort, .closePort:
+            true
+        }
+    }
 }
 
 /// What a pending action is, for the views: never a secret's value.

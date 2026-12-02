@@ -62,12 +62,16 @@ public struct EpistemicVisualSpec: Hashable, Sendable {
 
 /// Sorts what the engine hands out into its kind.
 public enum EpistemicClassifier {
-    /// A line of the record: a gap, a report (anything a program inside told Silo, such as the
-    /// agent's summary of itself an older record may hold), or a fact. Anything that is not
+    /// A line of the record: a report (anything a program inside told Silo, such as the agent's
+    /// summary of itself an older record may hold), a gap, or a fact. Anything that is not
     /// plainly a fact is not one.
+    ///
+    /// Who said it comes before the kind it names, as in the recorder (`recorder.zig`,
+    /// `kindIndex`): a report that names the kind `gap` is a report. A gap is the recorder's own
+    /// word that lines are missing, and a program inside never speaks in it.
     public static func classify(recordLine line: RecordLine) -> EpistemicKind {
-        if line.kind == .gap { return .gap }
         if line.is == .report || line.kind == .report || line.kind == agentSummaryOfOldRecords { return .report }
+        if line.kind == .gap { return .gap }
         return .fact
     }
 

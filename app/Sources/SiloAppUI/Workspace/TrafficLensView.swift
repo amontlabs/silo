@@ -202,7 +202,7 @@ private struct TrafficRow: View {
         let alert = row.kind != .opinion && WorkspaceRecordText.isAlert(row.line)
         HStack(spacing: 8) {
             EpistemicRail(kind: row.kind, alert: alert)
-            Text(WorkspaceRecordText.tag(row.line))
+            Text(RecordLineTag.of(row.line))
                 .font(.silo(.caption, weight: .medium))
                 .foregroundStyle(palette.ink2)
                 .frame(width: 36, alignment: .leading)
@@ -234,7 +234,7 @@ private struct TrafficRow: View {
         .padding(.horizontal, WorkspaceMetrics.gutter)
         .frame(height: Metrics.rowHeight)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(spec.accessibilityText("\(WorkspaceRecordText.tag(row.line)), \(TrafficText.title(row.line))"))
+        .accessibilityLabel(spec.accessibilityText("\(RecordLineTag.of(row.line)), \(TrafficText.title(row.line))"))
     }
 }
 

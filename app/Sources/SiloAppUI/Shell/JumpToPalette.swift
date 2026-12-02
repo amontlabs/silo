@@ -301,12 +301,15 @@ struct JumpToPalette: View {
         let store = store
         let shell = shell
         let id = computer.id
+        // The history the palette lists these in: an action picked after the engine was rebuilt
+        // is not sent in the new one.
+        let history = store.projection?.history
         var out: [JumpItem] = []
 
         func add(_ key: String, _ title: String, _ symbol: String, _ action: UserAction) {
             out.append(JumpItem(id: "action-\(key)-\(id)", title: title, detail: computer.name, symbol: symbol) {
                 shell.close(.jumpTo)
-                Task { await store.perform(action) }
+                Task { await store.perform(action, history: history) }
             })
         }
 

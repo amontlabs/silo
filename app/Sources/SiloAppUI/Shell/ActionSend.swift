@@ -145,8 +145,10 @@ enum ActionSend<Asked: Equatable>: Equatable {
 extension ActionSend {
     /// Sends the action `make` builds, if the form is not busy. `make` runs only once the send
     /// started, so a value it takes leaves its field only to be sent; it returns nil to send
-    /// nothing. Returns the task that hands the action's id back, for a form that stops following
-    /// it when it goes.
+    /// nothing. The action is sent in the history shown at the click, the one the form was
+    /// drawn in: one that reaches the store after the engine was rebuilt is not sent in the new
+    /// history (`SiloStore.perform`). Returns the task that hands the action's id back, for a
+    /// form that stops following it when it goes.
     @MainActor @discardableResult
     static func run(
         _ asked: Asked, store: SiloStore, state: Binding<Self>, next: ActionSummary?,
@@ -159,8 +161,9 @@ extension ActionSend {
             state.wrappedValue = .idle
             return nil
         }
+        let history = store.projection?.history
         return Task { @MainActor in
-            let id = await store.perform(action)
+            let id = await store.perform(action, history: history)
             guard !Task.isCancelled else { return }
             state.wrappedValue.storeAnswered(token: token, id: id)
         }

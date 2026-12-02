@@ -472,9 +472,12 @@ private struct ComputerActionsButton: View {
 
     private func lifecycleRow(_ title: String, symbol: String, enabled: Bool, action: UserAction) -> some View {
         let busy = WorkspaceActions.isPending(store, action.summary.kind, computer: computer.id)
+        // The history the menu is drawn in: a click that reaches the store after the engine was
+        // rebuilt is not sent in the new history.
+        let history = store.projection?.history
         return Button {
             isOpen = false
-            Task { await store.perform(action) }
+            Task { await store.perform(action, history: history) }
         } label: {
             WorkspaceMenuRowLabel(title: title, symbol: symbol, busy: busy)
         }
@@ -876,9 +879,11 @@ private struct ReceiptStrip: View {
         return nil
     }
 
-    /// Fork and Restore act on the checkpoint the receipt ends at, so each names it.
+    /// Fork and Restore act on the checkpoint the receipt ends at, so each names it. Copy and
+    /// Export carry the history the strip is drawn in.
     private var actions: some View {
-        HStack(spacing: 2) {
+        let shownIn = store.projection?.history
+        return HStack(spacing: 2) {
             ActionButton(title: "Fork #\(span.to)", role: .ghost, size: .compact) { showsFork.toggle() }
                 .help("New computer from checkpoint #\(span.to)")
                 .popover(isPresented: $showsFork, arrowEdge: .bottom) {
@@ -896,7 +901,7 @@ private struct ReceiptStrip: View {
                 title: copy.showsCopied(.markdown) ? "Copied" : "Copy", symbol: copy.showsCopied(.markdown) ? "checkmark" : nil,
                 role: .ghost, size: .compact, isBusy: copy.isCopying(.markdown)
             ) {
-                startCopy(.markdown)
+                startCopy(.markdown, shownIn: shownIn)
             }
             .disabled(copy.isCopying && !copy.isCopying(.markdown))
             .help("Copy as Markdown")
@@ -932,39 +937,42 @@ private struct ReceiptStrip: View {
     }
 
     private var exportMenu: some View {
-        WorkspacePopover(width: 260) {
+        let shownIn = store.projection?.history
+        return WorkspacePopover(width: 260) {
             WorkspacePopoverHeader("Receipt \(span.spanText)")
-            Button("Copy Markdown") { showsExport = false; startCopy(.markdown) }
+            Button("Copy Markdown") { showsExport = false; startCopy(.markdown, shownIn: shownIn) }
                 .workspaceMenuRow()
                 .disabled(copy.isCopying)
-            Button("Copy JSONL") { showsExport = false; startCopy(.jsonl) }
+            Button("Copy JSONL") { showsExport = false; startCopy(.jsonl, shownIn: shownIn) }
                 .workspaceMenuRow()
                 .disabled(copy.isCopying)
             WorkspaceMenuDivider()
             // One file at a time: these wait until the file being written is done.
-            Button("Markdown file…") { showsExport = false; save(.markdown) }
+            Button("Markdown file…") { showsExport = false; save(.markdown, shownIn: shownIn) }
                 .workspaceMenuRow()
                 .disabled(export.isBusy)
-            Button("JSONL file…") { showsExport = false; save(.jsonl) }
+            Button("JSONL file…") { showsExport = false; save(.jsonl, shownIn: shownIn) }
                 .workspaceMenuRow()
                 .disabled(export.isBusy)
-            Button("Receipt bundle folder…") { showsExport = false; save(.bundle) }
+            Button("Receipt bundle folder…") { showsExport = false; save(.bundle, shownIn: shownIn) }
                 .workspaceMenuRow()
                 .disabled(export.isBusy)
         }
     }
 
     /// Exports the span shown: the receipt ending at `span.to`, or the span between two
-    /// checkpoints, which may start on a computer this one was forked from.
+    /// checkpoints, which may start on a computer this one was forked from. `history` is the one
+    /// the span was shown in: the store refuses the export once it shows another.
     private static func export(
-        _ span: ReceiptSpan, computer: UInt64, store: SiloStore, format: ExportFormat, destPath: String?
+        _ span: ReceiptSpan, computer: UInt64, store: SiloStore, format: ExportFormat, destPath: String?, history: String?
     ) async -> Result<ExportOutput, ExportFailure> {
         if let from = span.from {
             return await store.exportReceiptBetween(
                 computer: computer, from: from, to: span.to, format: format, includeRecord: true, includeDiffs: true,
-                destPath: destPath)
+                destPath: destPath, history: history)
         }
-        return await store.exportReceipt(span.to, format: format, includeRecord: true, includeDiffs: true, destPath: destPath)
+        return await store.exportReceipt(
+            span.to, format: format, includeRecord: true, includeDiffs: true, destPath: destPath, history: history)
     }
 
     /// The name a saved export is offered under.
@@ -980,13 +988,13 @@ private struct ReceiptStrip: View {
     /// The engine's own text, so the app's copy and `silo receipts export` give the same bytes.
     /// The clipboard is written only if this copy is still the one under way once the export
     /// ends: never for a receipt the strip no longer shows.
-    private func startCopy(_ format: ExportFormat) {
+    private func startCopy(_ format: ExportFormat, shownIn history: String?) {
         let key = key
         guard let round = copy.begin(key, format: format) else { return }
         let span = span
         let computer = computer.id
         copyTask = Task {
-            let result = await Self.export(span, computer: computer, store: store, format: format, destPath: nil)
+            let result = await Self.export(span, computer: computer, store: store, format: format, destPath: nil, history: history)
             let text: String? = if case .success(.inlineText(let text)) = result { text } else { nil }
             guard copy.deliver(text, key: key, round: round, cancelled: Task.isCancelled, write: WorkspacePasteboard.copy)
             else { return }
@@ -1006,8 +1014,10 @@ private struct ReceiptStrip: View {
     }
 
     /// Asks where to save the receipt, then has the engine write it there. Nothing starts while
-    /// another export is being chosen or written.
-    private func save(_ format: ExportFormat) {
+    /// another export is being chosen or written. The panel stays open for as long as the owner
+    /// likes: the engine may have another history by the time it closes, and the export is then
+    /// dropped here, or refused by the store if the history changes while it is written.
+    private func save(_ format: ExportFormat, shownIn history: String?) {
         let key = key
         guard let round = export.choose(key) else { return }
         let panel = NSSavePanel()
@@ -1022,14 +1032,14 @@ private struct ReceiptStrip: View {
         let span = span
         let computer = computer.id
         let store = store
-        let expectedHistory = store.projection?.history
         let chosen: @MainActor (URL?) -> Void = { url in
             guard let url else {
                 export.dismiss(round: round)
                 return
             }
-            // Never export a checkpoint id into a different engine history.
-            guard let expectedHistory, store.projection?.history == expectedHistory else {
+            // Never export a checkpoint id into a different engine history: `history` is the one
+            // the menu was drawn in, which the receipt's numbers are of.
+            guard let history, store.projection?.history == history else {
                 export.dismiss(round: round)
                 return
             }
@@ -1037,7 +1047,7 @@ private struct ReceiptStrip: View {
             // the file the person just chose; the round only tracks this strip's busy mark.
             let tracksStrip = export.begin(key, round: round)
             Task {
-                _ = await Self.export(span, computer: computer, store: store, format: format, destPath: url.path)
+                _ = await Self.export(span, computer: computer, store: store, format: format, destPath: url.path, history: history)
                 if tracksStrip { export.finish(key, round: round) }
             }
         }

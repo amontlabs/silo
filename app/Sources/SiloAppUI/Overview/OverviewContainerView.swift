@@ -95,7 +95,7 @@ final class OverviewGapIndex {
         guard let lines = store.recordsByComputer[computer]?.value?.lines else { return [] }
         let key = Key(count: lines.count, first: lines.first?.seq, last: lines.last?.seq)
         if let hit = cache[computer], hit.key == key { return hit.times }
-        let times = lines.filter { $0.kind == .gap }.map(\.timeNs)
+        let times = lines.filter { EpistemicClassifier.classify(recordLine: $0) == .gap }.map(\.timeNs)
         cache[computer] = (key, times)
         return times
     }
@@ -239,8 +239,8 @@ private struct OverviewAsksStrip: View {
         let mark = OverviewNoticeMark(store)
         Task {
             let id = switch choice {
-            case .open: await store.perform(.approveLink(link: link))
-            case .deny: await store.perform(.denyLink(link: link))
+            case .open: await store.perform(.approveLink(link: link), history: history)
+            case .deny: await store.perform(.denyLink(link: link), history: history)
             }
             // Cleared meanwhile, or of another history: nothing to keep.
             guard store.projection?.history == history, answers[link] != nil else { return }
@@ -274,24 +274,9 @@ struct OverviewAskRow: View {
         store.projection?.computer(link.computer)?.name ?? "Computer #\(link.computer)"
     }
 
-    /// The host the link leads to, only when the link names it plainly: http or https, with no
-    /// user part and no character a browser might read another way, and a host written as it
-    /// reads, in ASCII letters, digits, dots and dashes, with no label in punycode. Otherwise
-    /// only the link itself is shown, exactly as the engine holds it.
-    static func plainHost(of url: String) -> String? {
-        guard !url.contains("\\"), !url.contains("@"), let parts = URLComponents(string: url),
-              parts.user == nil, parts.password == nil,
-              let scheme = parts.scheme?.lowercased(), scheme == "http" || scheme == "https",
-              let host = parts.percentEncodedHost, !host.isEmpty,
-              host.unicodeScalars.allSatisfy({ $0.isASCII && ($0.properties.isAlphabetic || ("0"..."9").contains($0) || $0 == "." || $0 == "-") }),
-              !host.split(separator: ".").contains(where: { $0.lowercased().hasPrefix("xn--") })
-        else { return nil }
-        return host
-    }
-
     var body: some View {
         let live = store.connectionState.isLive
-        let host = Self.plainHost(of: link.url)
+        let host = LinkHost.plain(of: link.url)
 
         HStack(spacing: 10) {
             Rectangle()

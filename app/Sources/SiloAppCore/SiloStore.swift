@@ -423,6 +423,9 @@ public final class SiloStore {
         for computer in snapshot.computers {
             refresh(.checkpoints(computer.id))
             refresh(.records(computer.id))
+            // The events that changed its hosts may be among those not delivered one by one:
+            // a list a view asked for is read again with the state.
+            if hostsByComputer[computer.id] != nil { refresh(.hosts(computer.id)) }
         }
         refresh(.engineRecord)
     }
@@ -620,11 +623,21 @@ public final class SiloStore {
     /// Sends `action` to the engine and returns once the engine answered the call, with the
     /// pending action's id (nil when it was not sent). The shown state does not change here:
     /// the action is pending until the engine's state shows its end.
+    ///
+    /// `history` is the history the view that asked for it was drawn in. The connection is the
+    /// one of the history shown when the action is sent, so an action that names something by
+    /// its number (`UserAction.namesByNumber`) is sent only while the store shows that history:
+    /// in another, the same number names another thing. Every view passes it.
     @discardableResult
-    public func perform(_ action: UserAction) async -> UInt64? {
+    public func perform(_ action: UserAction, history shownIn: String? = nil) async -> UInt64? {
         // A secret's value is wiped whatever happens: sent, refused, or never sent because no
         // thread could be made or the connection was closed.
         defer { action.discard() }
+        if action.namesByNumber, let shownIn, shownIn != projection?.history {
+            traceAction("store.action.unsent", nil, action.summary, ["reason": "otherHistory"])
+            toasts.push(.warning, UserText.otherHistory)
+            return nil
+        }
         guard case .live(let c) = phase, let p = projection else {
             traceAction("store.action.unsent", nil, action.summary, ["reason": "notConnected"])
             toasts.push(.warning, UserText.notConnectedForAction)
@@ -663,7 +676,7 @@ public final class SiloStore {
             toasts.push(.warning, UserText.otherHistory)
             return nil
         }
-        return await perform(revert.action)
+        return await perform(revert.action, history: revert.history)
     }
 
     private struct CallAnswer: Sendable {
@@ -1192,34 +1205,45 @@ public final class SiloStore {
     }
 
     /// Exports a receipt of the history shown. With `destPath`, the engine writes it there; the
-    /// path is checked and its folder's links resolved off the main actor first.
+    /// path is checked and its folder's links resolved off the main actor first. `history` names
+    /// the history the receipt was shown in: once the store shows another, whose receipt of the
+    /// same number is another, the export is refused with `otherHistory`. A caller that keeps a
+    /// receipt's numbers past the moment it read them, as a Save panel does, passes it.
     public func exportReceipt(
         _ receipt: UInt64, format: ExportFormat, includeRecord: Bool = true, includeDiffs: Bool = true,
-        destPath: String? = nil
+        destPath: String? = nil, history: String? = nil
     ) async -> Result<ExportOutput, ExportFailure> {
         await tracked {
-            await self.exportNow(.receipt(receipt), format, includeRecord, includeDiffs, destPath)
+            await self.exportNow(.receipt(receipt), format, includeRecord, includeDiffs, destPath, history)
         }
     }
 
     /// Exports the span from checkpoint `from` to checkpoint `to` of `computer`, as
-    /// `exportReceipt` exports one receipt. `from` may be a checkpoint of a computer `computer`
-    /// was forked from.
+    /// `exportReceipt` exports one receipt, `history` included. `from` may be a checkpoint of a
+    /// computer `computer` was forked from.
     public func exportReceiptBetween(
         computer: UInt64, from: UInt64, to: UInt64, format: ExportFormat, includeRecord: Bool = true,
-        includeDiffs: Bool = true, destPath: String? = nil
+        includeDiffs: Bool = true, destPath: String? = nil, history: String? = nil
     ) async -> Result<ExportOutput, ExportFailure> {
         await tracked {
-            await self.exportNow(.between(computer: computer, from: from, to: to), format, includeRecord, includeDiffs, destPath)
+            await self.exportNow(
+                .between(computer: computer, from: from, to: to), format, includeRecord, includeDiffs, destPath, history)
         }
     }
 
     private func exportNow(
-        _ target: ExportTarget, _ format: ExportFormat, _ includeRecord: Bool, _ includeDiffs: Bool, _ destPath: String?
+        _ target: ExportTarget, _ format: ExportFormat, _ includeRecord: Bool, _ includeDiffs: Bool, _ destPath: String?,
+        _ shownIn: String?
     ) async -> Result<ExportOutput, ExportFailure> {
         guard case .live(let c) = phase, let history = projection?.history else {
             toasts.push(.warning, ExportFailure.notConnected.userMessage)
             return .failure(.notConnected)
+        }
+        // The connection is pinned to the history shown now, so it would export that history's
+        // receipt of the same number.
+        if let shownIn, shownIn != history {
+            toasts.push(.error, ExportFailure.otherHistory.userMessage)
+            return .failure(.otherHistory)
         }
         let client = c.client
         let answer = await c.calls.submit(.read) { () throws(SiloError) -> ExportAnswer in

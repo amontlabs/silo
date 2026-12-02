@@ -173,7 +173,7 @@ private struct DeckLinkRow: View {
     var body: some View {
         let computer = store.projection?.computer(link.computer)
         // The same check as Overview's, so a lookalike host is never shown as the host.
-        let host = OverviewAskRow.plainHost(of: link.url)
+        let host = LinkHost.plain(of: link.url)
         let live = store.connectionState.isLive
 
         HStack(alignment: .top, spacing: 10) {
@@ -252,8 +252,8 @@ private struct DeckLinkRow: View {
         let linkId = link.id
         Task {
             let id = switch given {
-            case .open: await store.perform(.approveLink(link: linkId))
-            case .deny: await store.perform(.denyLink(link: linkId))
+            case .open: await store.perform(.approveLink(link: linkId), history: history)
+            case .deny: await store.perform(.denyLink(link: linkId), history: history)
             }
             // Cleared meanwhile: nothing to keep. Of another history: the row is free again.
             guard choice == given else { return }
@@ -347,7 +347,8 @@ private struct DeckComputerRow: View {
     private func action(_ symbol: String, _ title: String, _ make: @escaping @MainActor () -> UserAction) -> some View {
         IconButton(symbol: symbol, title: "\(title) \(computer.name)", compact: true) {
             let action = make()
-            Task { await store.perform(action) }
+            let history = store.projection?.history
+            Task { await store.perform(action, history: history) }
         }
     }
 }

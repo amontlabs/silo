@@ -197,6 +197,39 @@ import Testing
         #expect(Self.cut(ReceiptSpan(from: 10, to: 30), of: 3, logs: logs, origins: other) == .notOnTheWay)
     }
 
+    /// A fork made at a checkpoint its source holds from its own source, older than the one its
+    /// source was forked at: the engine cuts it through the computer that took the checkpoint
+    /// (`receiptAcross`, the `inherit` computer of `engine/src/loop/server.zig`'s tests).
+    @Test func aForkAtAnOlderInheritedCheckpointIsCutAsTheEngineCutsIt() {
+        var base = Builder(1)
+        base.added()
+        base.taken(10)
+        base.work()
+        base.taken(11)
+        let base11 = base.lastSeq
+        base.work()
+        base.taken(12)
+        var middle = Builder(2)
+        middle.added(parentComputer: 1, parentCheckpoint: 12)
+        middle.work()
+        var last = Builder(3)
+        last.added(parentComputer: 2, parentCheckpoint: 11)
+        last.work()
+        last.taken(30)
+        let logs: [UInt64: RecordLog] = [1: base.log, 2: middle.log, 3: last.log]
+        let origins: [UInt64: ReceiptCut.Origin] = [1: .setUp, 2: .fork(computer: 1, checkpoint: 12), 3: .fork(computer: 2, checkpoint: 11)]
+        #expect(Self.cut(ReceiptSpan(from: 10, to: 30), of: 3, logs: logs, origins: origins)
+            == .cut(ReceiptCut(segments: [
+                .init(computer: 1, afterSeq: 2, throughSeq: base11),
+                .init(computer: 3, afterSeq: nil, throughSeq: last.lastSeq),
+            ])))
+        // From the checkpoint itself: only the last computer's lines.
+        #expect(Self.cut(ReceiptSpan(from: 11, to: 30), of: 3, logs: logs, origins: origins)
+            == .cut(ReceiptCut(segments: [.init(computer: 3, afterSeq: nil, throughSeq: last.lastSeq)])))
+        // Taken of the base after 11, the checkpoint the way down leaves it at.
+        #expect(Self.cut(ReceiptSpan(from: 12, to: 30), of: 3, logs: logs, origins: origins) == .notOnTheWay)
+    }
+
     @Test func aComputersOriginIsReadFromItsStateOrItsRecord() {
         #expect(ReceiptCut.origin(parentComputer: nil, parentCheckpoint: nil) == .setUp)
         #expect(ReceiptCut.origin(parentComputer: 1, parentCheckpoint: 11) == .fork(computer: 1, checkpoint: 11))

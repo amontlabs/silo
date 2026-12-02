@@ -46,7 +46,7 @@ import Testing
     }
 
     /// A line is a fact only when the recorder says it is one and it is neither a gap nor a
-    /// report of any kind.
+    /// report of any kind. A report stays a report whatever kind it names, `gap` too.
     @Test func recordLinesAreClassifiedByWhatTheRecorderSays() {
         let kinds = ["model_call", "tool_call", "file_change", "host_reached", "control", "gap", "report", "agent_summary", "something_new"]
         var seq: UInt64 = 1
@@ -57,11 +57,11 @@ import Testing
                 let got = EpistemicClassifier.classify(recordLine: line)
                 let presented = PresentedRecordLine(line)
                 #expect(presented.kind == got)
-                if kind == "gap" {
-                    #expect(got == .gap)
-                } else if isText == "report" || kind == "report" || kind == "agent_summary" {
+                if isText == "report" || kind == "report" || kind == "agent_summary" {
                     #expect(got == .report, "\(kind) is \(isText) shown as \(got)")
                     #expect(!presented.visual.isVerifiedFact)
+                } else if kind == "gap" {
+                    #expect(got == .gap)
                 } else {
                     #expect(got == .fact)
                 }

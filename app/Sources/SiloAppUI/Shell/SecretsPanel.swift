@@ -434,7 +434,10 @@ private struct SecretRowView: View {
     let onToggleDelete: @MainActor () -> Void
     let onCancelDelete: @MainActor () -> Void
 
-    @State private var attachTo: UInt64?
+    /// The computer picked to attach the secret to. The row stays across a new history whose
+    /// secret has the same number, and its pick would name another computer there: it is read
+    /// only in the history it was made in.
+    @State private var attachTo = HistoryPick<UInt64>()
     @State private var envVar = ""
     @State private var attaching = false
     @State private var attachActionId: UInt64?
@@ -461,6 +464,8 @@ private struct SecretRowView: View {
     var body: some View {
         let attached = Set(attachments.map(\.computer))
         let free = store.peerComputers.filter { !attached.contains($0.id) }
+        // The history this row is drawn in: what it picks and sends names things of it only.
+        let history = store.projection?.history
 
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
@@ -496,17 +501,17 @@ private struct SecretRowView: View {
             if !attachments.isEmpty {
                 VStack(alignment: .leading, spacing: 2) {
                     ForEach(attachments, id: \.computer) { attachment in
-                        attachmentRow(attachment)
+                        attachmentRow(attachment, history: history)
                     }
                 }
             }
 
             if !free.isEmpty {
-                attachRow(free)
+                attachRow(free, history: history)
             }
 
             if isConfirmingDelete {
-                deleteConfirmation
+                deleteConfirmation(history: history)
                     .transition(.opacity)
             }
         }
@@ -515,14 +520,14 @@ private struct SecretRowView: View {
         .siloAnimation(Motion.select, value: isConfirmingDelete)
         .onChange(of: free.map(\.id)) { _, ids in
             // The picked computer is no longer free: the engine's state now shows it attached.
-            if let attachTo, !ids.contains(attachTo) {
-                self.attachTo = nil
+            if let picked = attachTo.value(in: history), !ids.contains(picked) {
+                attachTo.set(nil, in: history)
                 envVar = ""
             }
         }
     }
 
-    private func attachmentRow(_ attachment: AttachmentRow) -> some View {
+    private func attachmentRow(_ attachment: AttachmentRow, history: String?) -> some View {
         let computer = store.projection?.computer(attachment.computer)
 
         return HStack(spacing: 8) {
@@ -545,7 +550,7 @@ private struct SecretRowView: View {
                 .textSelection(.enabled)
             Spacer(minLength: 8)
             ActionButton(title: "Detach", size: .compact, isBusy: detachBusy(attachment.computer)) {
-                detach(computer: attachment.computer)
+                detach(computer: attachment.computer, history: history)
             }
             .disabled(!live && !detachBusy(attachment.computer))
         }
@@ -553,8 +558,9 @@ private struct SecretRowView: View {
         .accessibilityElement(children: .contain)
     }
 
-    private func attachRow(_ free: [ComputerRow]) -> some View {
+    private func attachRow(_ free: [ComputerRow], history: String?) -> some View {
         let env = envVar.trimmingCharacters(in: .whitespacesAndNewlines)
+        let picked = attachTo.value(in: history)
 
         return HStack(alignment: .center, spacing: 8) {
             Text("Attach to")
@@ -564,8 +570,8 @@ private struct SecretRowView: View {
             // The computers wrap onto more lines rather than hide past the edge.
             FlowLayout(spacing: 4) {
                 ForEach(free, id: \.id) { computer in
-                    FilterPill(title: computer.name, isSelected: attachTo == computer.id, truncates: true) {
-                        attachTo = attachTo == computer.id ? nil : computer.id
+                    FilterPill(title: computer.name, isSelected: picked == computer.id, truncates: true) {
+                        attachTo.set(picked == computer.id ? nil : computer.id, in: history)
                     }
                     .help(computer.name)
                 }
@@ -573,16 +579,16 @@ private struct SecretRowView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .disabled(attachBusy)
             SiloTextField(placeholder: "GITHUB_TOKEN", text: $envVar, compact: true, monospaced: true) {
-                attach()
+                attach(history: history)
             }
             .frame(width: 150)
             .disabled(attachBusy)
-            ActionButton(title: "Attach", size: .compact, isBusy: attachBusy) { attach() }
-                .disabled(!attachBusy && (attachTo == nil || env.isEmpty || !live))
+            ActionButton(title: "Attach", size: .compact, isBusy: attachBusy) { attach(history: history) }
+                .disabled(!attachBusy && (picked == nil || env.isEmpty || !live))
         }
     }
 
-    private var deleteConfirmation: some View {
+    private func deleteConfirmation(history: String?) -> some View {
         let shape = RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous)
 
         return HStack(spacing: 8) {
@@ -594,7 +600,7 @@ private struct SecretRowView: View {
             ActionButton(title: "Cancel", size: .compact) { onCancelDelete() }
                 .keyboardShortcut(isConfirmingDelete ? .cancelAction : nil)
                 .disabled(deleteBusy)
-            ActionButton(title: "Delete", role: .destructive, size: .compact, isBusy: deleteBusy) { delete() }
+            ActionButton(title: "Delete", role: .destructive, size: .compact, isBusy: deleteBusy) { delete(history: history) }
                 .disabled(!deleteBusy && !live)
         }
         .padding(.horizontal, 10)
@@ -604,13 +610,14 @@ private struct SecretRowView: View {
 
     // MARK: Actions
 
-    private func attach() {
+    /// Attaches the secret to the computer picked in `history`, the one the form was drawn in.
+    private func attach(history: String?) {
         let env = envVar.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard live, let computer = attachTo, !env.isEmpty, !attachBusy else { return }
+        guard live, let computer = attachTo.value(in: history), !env.isEmpty, !attachBusy else { return }
         attaching = true
         let secretId = secret.id
         Task {
-            attachActionId = await store.perform(.attachSecret(secret: secretId, computer: computer, envVar: env))
+            attachActionId = await store.perform(.attachSecret(secret: secretId, computer: computer, envVar: env), history: history)
             attaching = false
             // The form keeps what was typed until the engine's state shows the attachment.
             if store.projection?.attachments.contains(where: { $0.secret == secretId && $0.computer == computer }) ?? false {
@@ -619,22 +626,22 @@ private struct SecretRowView: View {
         }
     }
 
-    private func detach(computer: UInt64) {
+    private func detach(computer: UInt64, history: String?) {
         guard live, !detachBusy(computer) else { return }
         detaching.insert(computer)
         let secretId = secret.id
         Task {
-            detachActionIds[computer] = await store.perform(.detachSecret(secret: secretId, computer: computer))
+            detachActionIds[computer] = await store.perform(.detachSecret(secret: secretId, computer: computer), history: history)
             detaching.remove(computer)
         }
     }
 
-    private func delete() {
+    private func delete(history: String?) {
         guard live, !deleteBusy else { return }
         deleting = true
         let secretId = secret.id
         Task {
-            deleteActionId = await store.perform(.deleteSecret(secret: secretId))
+            deleteActionId = await store.perform(.deleteSecret(secret: secretId), history: history)
             deleting = false
         }
     }

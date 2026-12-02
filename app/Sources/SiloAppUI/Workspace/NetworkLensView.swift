@@ -327,10 +327,10 @@ private struct AllowedHostsSection: View {
 
     private var trimmed: String { newHost.trimmingCharacters(in: .whitespacesAndNewlines) }
 
-    /// Whether the engine's state shows `host` allowed.
+    /// Whether the engine's state shows `host` allowed: the computer's row in the state shown,
+    /// never a list read earlier, which may still hold a host the engine has since revoked.
     private func isAllowed(_ host: String) -> Bool {
-        (store.hostsByComputer[computer.id]?.value?.allowed ?? []).contains(host)
-            || (store.projection?.computer(computer.id)?.hosts ?? []).contains(host)
+        (store.projection?.computer(computer.id)?.hosts ?? []).contains(host)
     }
 
     private func allow() {

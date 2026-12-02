@@ -847,8 +847,11 @@ private struct TimelineBody: View {
     let graphWidth: CGFloat
     let setGraphWidth: (CGFloat) -> Void
 
-    @State private var selection: TimelineSelection?
-    @State private var compare: TimelineCompare?
+    /// The pick and the receipt being picked, each kept with the history it was made in: a new
+    /// history numbers its computers and checkpoints from 1 again, so a pick of the one before
+    /// is read as none, even where the numbers match.
+    @State private var picked = HistoryPick<TimelineSelection>()
+    @State private var comparing = HistoryPick<TimelineCompare>()
     /// What the card of the picked checkpoint shows. While it asks for a name or a
     /// confirmation, the keys belong to it.
     @State private var cardStep = TimelineCardStep.actions
@@ -864,12 +867,32 @@ private struct TimelineBody: View {
 
     private var contentHeight: CGFloat { max(scene.height, viewport.height) }
 
+    private var history: String? { store.projection?.history }
+
+    private var selection: TimelineSelection? {
+        get { picked.value(in: history) }
+        nonmutating set { picked.set(newValue, in: history) }
+    }
+
+    private var compare: TimelineCompare? {
+        get { comparing.value(in: history) }
+        nonmutating set { comparing.set(newValue, in: history) }
+    }
+
+    private var selectionBinding: Binding<TimelineSelection?> {
+        Binding(get: { selection }, set: { selection = $0 })
+    }
+
+    private var compareBinding: Binding<TimelineCompare?> {
+        Binding(get: { compare }, set: { compare = $0 })
+    }
+
     var body: some View {
         let contentHeight = contentHeight
 
         VStack(spacing: 0) {
             if compare != nil {
-                TimelineCompareBar(scene: scene, compare: $compare, open: openCompare)
+                TimelineCompareBar(scene: scene, compare: compareBinding, open: openCompare)
                 Hairline()
             }
             HStack(spacing: 0) {
@@ -891,7 +914,7 @@ private struct TimelineBody: View {
                         .frame(height: contentHeight)
                     TimelineGraph(
                         store: store, scene: scene, viewport: viewport, viewportWidth: graphWidth,
-                        contentHeight: contentHeight, selection: $selection, compare: $compare,
+                        contentHeight: contentHeight, selection: selectionBinding, compare: compareBinding,
                         cardStep: $cardStep, position: $horizontal, focused: $focused)
                         .frame(maxWidth: .infinity)
                         .frame(height: contentHeight)
@@ -1396,8 +1419,8 @@ private struct TimelineCardLayer: View {
         let shown = shownNode
         ZStack(alignment: .topLeading) {
             Color.clear.frame(width: 0, height: 0)
-            if let node = shown {
-                card(node)
+            if let node = shown, let history = store.projection?.history {
+                card(node, history: history)
             }
         }
         // A card scrolled out of view gives up its name field or confirmation. The keys come
@@ -1425,7 +1448,9 @@ private struct TimelineCardLayer: View {
         return shows ? node : nil
     }
 
-    private func card(_ node: TimelineScene.Node) -> some View {
+    /// The card of `node`, picked in `history`: a card of another history is another card, with
+    /// nothing typed in it.
+    private func card(_ node: TimelineScene.Node, history: String) -> some View {
         let left = viewport.x
         let width = cardWidth
         let low = left + width / 2 + 8
@@ -1436,11 +1461,11 @@ private struct TimelineCardLayer: View {
             .frame(width: 1, height: 1)
             .overlay(alignment: below ? .top : .bottom) {
                 TimelineCheckpointCard(
-                    store: store, node: node, selection: $selection, compare: $compare, step: $cardStep,
-                    focused: focused)
+                    store: store, node: node, history: history, selection: $selection, compare: $compare,
+                    step: $cardStep, focused: focused)
                     .frame(width: width)
                     .padding(below ? .top : .bottom, 14)
-                    .id(node.key)
+                    .id(TimelineCardIdentity(history: history, key: node.key))
             }
             .offset(x: center, y: node.point.y)
     }
@@ -1930,10 +1955,18 @@ private struct TimelinePainter {
 
 // MARK: - Checkpoint card
 
+/// Which card shows: one checkpoint, in one history.
+private struct TimelineCardIdentity: Hashable {
+    let history: String
+    let key: TimelineNodeKey
+}
+
 /// The card of a picked checkpoint: what it is, and what can be done from it.
 private struct TimelineCheckpointCard: View {
     let store: SiloStore
     let node: TimelineScene.Node
+    /// The history the checkpoint was picked in, the only one a fork or a restore is sent in.
+    let history: String
     @Binding var selection: TimelineSelection?
     @Binding var compare: TimelineCompare?
     @Binding var step: TimelineCardStep
@@ -2088,10 +2121,10 @@ private struct TimelineCheckpointCard: View {
         let name = trimmedName
         guard !busy, !name.isEmpty else { return }
         busy = true
-        let (c, cp, key) = (computer, node.checkpoint, node.key)
+        let (c, cp, key, history) = (computer, node.checkpoint, node.key, history)
         let mark = OverviewNoticeMark(store)
         Task {
-            let id = await store.perform(.fork(computer: c, checkpoint: cp, name: name))
+            let id = await store.perform(.fork(computer: c, checkpoint: cp, name: name), history: history)
             busy = false
             finish(key, accepted: accepted(id, since: mark))
         }
@@ -2124,10 +2157,10 @@ private struct TimelineCheckpointCard: View {
     private func runRestore() {
         guard !busy else { return }
         busy = true
-        let (c, cp, key) = (computer, node.checkpoint, node.key)
+        let (c, cp, key, history) = (computer, node.checkpoint, node.key, history)
         let mark = OverviewNoticeMark(store)
         Task {
-            let id = await store.perform(.restoreCheckpoint(computer: c, checkpoint: cp))
+            let id = await store.perform(.restoreCheckpoint(computer: c, checkpoint: cp), history: history)
             busy = false
             finish(key, accepted: accepted(id, since: mark))
         }

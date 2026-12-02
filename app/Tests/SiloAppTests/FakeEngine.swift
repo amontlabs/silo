@@ -135,6 +135,12 @@ final class FakeEngine: @unchecked Sendable {
     private var shownSeq: UInt64 = 0
     /// Reads of the engine's own record fail.
     var failEngineRecord = false
+    /// `checkpoints_list` answers with text the client cannot decode.
+    var unreadableCheckpoints = false
+    /// The record line of the event of this number does not decode: a read of a computer's
+    /// record that holds it fails whole, as `RecordLine.decodeLines` fails at the first line it
+    /// cannot read.
+    var unreadableRecordLineAt: UInt64?
     /// Operations end as soon as they start.
     var autoFinish = false
     /// A planted fault: the library before pinning, which registered a client again in a
@@ -1095,7 +1101,10 @@ final class FakeClient: SiloClientProtocol, @unchecked Sendable {
         try engine.mutate(self) { e throws(SiloError) in try e.createCheckpoint(computer) }
     }
     func checkpointsList(computer: UInt64) throws(SiloError) -> [CheckpointRow] {
-        try engine.read(self, key: "checkpoints:\(computer)", slow: true) { $0.checkpointRows(computer) }
+        try engine.read(self, key: "checkpoints:\(computer)", slow: true) { e throws(SiloError) in
+            if e.unreadableCheckpoints { throw .decodingFailed("Rows<CheckpointRow>: type mismatch at rows.0.trigger") }
+            return e.checkpointRows(computer)
+        }
     }
     func checkpointsRestore(computer: UInt64, checkpoint: UInt64) throws(SiloError) -> SiloAcceptedResult {
         try engine.mutate(self) { e throws(SiloError) in try e.restore(computer, checkpoint) }
@@ -1134,6 +1143,9 @@ final class FakeClient: SiloClientProtocol, @unchecked Sendable {
                 (query.afterSeq.map { line.seq > $0 } ?? true) && (query.sinceNs.map { line.timeNs >= $0 } ?? true)
             }
             e.recordAnswers[key, default: []].append(lines.map(\.seq))
+            if query.computer != nil, let bad = e.unreadableRecordLineAt, lines.contains(where: { $0.seq == bad }) {
+                throw .decodingFailed("RecordLine: Number 1e400 is not representable in Swift.")
+            }
             return lines
         }
     }

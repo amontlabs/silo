@@ -99,20 +99,6 @@ enum WorkspaceRecordText {
     /// Fields that say most about a line, shown first and without their name.
     static let leadKeys = ["path", "host", "model", "provider", "tool", "name", "status", "state", "mode", "text", "message", "reason"]
 
-    static func tag(_ line: RecordLine) -> String {
-        switch line.kind {
-        case .event: "Engine"
-        case .modelCall: "Model"
-        case .toolCall: "Tool"
-        case .fileChange: "File"
-        case .hostReached: "Host"
-        case .control: "Control"
-        case .gap: "Gap"
-        case .report: "Report"
-        case .other(let name): line.kind == EpistemicClassifier.agentSummaryOfOldRecords ? "Report" : name
-        }
-    }
-
     static func summary(_ line: RecordLine) -> String {
         var parts: [String] = []
         switch line.kind {
@@ -135,7 +121,8 @@ enum WorkspaceRecordText {
                 parts.append("\(key)=\(text)")
             }
         }
-        if parts.isEmpty, line.kind == .gap { parts.append("Lines missing from the record") }
+        // Silo's own words, for the recorder's gap only: never beside what a program inside said.
+        if parts.isEmpty, EpistemicClassifier.classify(recordLine: line) == .gap { parts.append("Lines missing from the record") }
         return clip(parts.joined(separator: "  "), 600)
     }
 
@@ -438,7 +425,7 @@ struct RecorderModel: Sendable {
         nonisolated init(_ row: PresentedRecordLine) {
             let line = row.line
             let spec = row.visual
-            let tag = WorkspaceRecordText.tag(line)
+            let tag = RecordLineTag.of(line)
             let summary = WorkspaceRecordText.summary(line)
             self.row = row
             clock = RecorderModel.clock(ns: line.timeNs)
