@@ -258,23 +258,21 @@ struct OverviewAskRow: View {
                     .truncationMode(.middle)
                     .layoutPriority(1)
             }
-            Group {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(verbatim: link.url)
+                    .font(.siloMono(.small))
+                    .foregroundStyle(host == nil ? palette.ink : palette.ink2)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .textSelection(.enabled)
+                    .help(link.url)
                 if let problem = answer.problem {
-                    // Why the last answer was not done, in place of the link it was about.
+                    // Why the last answer was not done, under the link it was about.
                     Text(problem)
                         .font(.silo(.small))
                         .foregroundStyle(palette.crimsonText)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .help(problem)
-                } else {
-                    Text(verbatim: link.url)
-                        .font(.siloMono(.small))
-                        .foregroundStyle(host == nil ? palette.ink : palette.ink2)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .textSelection(.enabled)
-                        .help(link.url)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             .frame(minWidth: 40, maxWidth: .infinity, alignment: .leading)
@@ -297,7 +295,8 @@ struct OverviewAskRow: View {
             .disabled(answer.isDisabled(live: live))
         }
         .padding(.horizontal, OverviewLayout.gutter)
-        .frame(height: OverviewLayout.askRowHeight)
+        // Taller only while a refusal is said under the link.
+        .frame(minHeight: OverviewLayout.askRowHeight)
         .background(hovering ? palette.hover : .clear)
         .onHover { hovering = $0 }
         .siloAnimation(Motion.hover, value: hovering)

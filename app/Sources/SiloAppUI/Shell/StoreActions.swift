@@ -27,20 +27,6 @@ enum SentAction: Equatable {
         return false
     }
 
-    /// The engine took the call: it waits for its operation or for the state that holds it,
-    /// or it is done.
-    var wasTaken: Bool {
-        switch self {
-        case .underWay(let action):
-            switch action.phase {
-            case .waitingOp, .waitingState: true
-            case .sending, .unknownOutcome: false
-            }
-        case .ended(let end): end.text == nil
-        case .notStarted: false
-        }
-    }
-
     /// What the form says under its buttons: why the action was not done, or that its outcome
     /// is not known yet. Nil while it is on its way, and once it is done.
     var text: String? {
@@ -60,7 +46,18 @@ extension NotStarted {
         case .notConnected: UserText.notConnectedForAction
         case .otherHistory: UserText.otherHistory
         case .alreadyUnderWay: nil
+        case .secretValueInUse: UserText.secretValueInUse
         }
+    }
+}
+
+extension Optional where Wrapped == Submission {
+    /// Records what a form's submit did. A second activation that found the form's own action
+    /// under way, before the form was drawn busy, leaves that action recorded: the form goes on
+    /// following it.
+    mutating func record(_ new: Submission) {
+        if case .started(let own)? = self, new == .notStarted(.alreadyUnderWay(own)) { return }
+        self = new
     }
 }
 
@@ -97,13 +94,18 @@ extension SiloStore {
     }
 }
 
-/// A destructive action picked in a list, Jump to or the menu bar, that waits there for the
-/// person to confirm it.
-struct DestructiveConfirmation: Equatable {
+/// A destructive action asked for, that waits for the person to confirm it: in Jump to or the
+/// menu bar's row, or in the workspace's sheet or popover. What it acts on and the history it
+/// was asked in are taken when it is asked, so a confirmation is sent in that history only.
+struct DestructiveConfirmation: Equatable, Identifiable {
     let kind: UserAction.Kind
     let computer: UInt64
     /// The history the list showed when it was picked.
     let history: String?
+    /// The checkpoint a restore goes back to.
+    var checkpoint: UInt64?
+
+    var id: String { "\(kind.rawValue)-\(computer)-\(checkpoint ?? 0)-\(history ?? "")" }
 
     /// The action, for a kind that acts on the computer alone: nil for any other, which no list
     /// offers.
@@ -111,16 +113,25 @@ struct DestructiveConfirmation: Equatable {
         switch kind {
         case .stop: .stop(computer: computer)
         case .drop: .drop(computer: computer)
+        case .restoreCheckpoint: checkpoint.map { .restoreCheckpoint(computer: computer, checkpoint: $0) }
         default: nil
         }
     }
 
-    /// Whether it may still be confirmed: the history it was picked in is shown, the computer
-    /// is there and not held, and its state still offers the action.
+    /// Sends the action confirmed, in the history it was asked in: in another, the store sends
+    /// nothing.
+    @MainActor @discardableResult
+    func send(in store: SiloStore) -> Submission {
+        guard let action else { return .notStarted(.otherHistory) }
+        return store.submit(action, history: history)
+    }
+
+    /// Whether it may still be confirmed: the engine is connected, the history it was asked in
+    /// is shown, the computer is there and not held, and its state still offers the action.
     @MainActor
     func holds(in store: SiloStore) -> Bool {
-        guard action != nil, store.projection?.history == history, let row = store.projection?.computer(computer),
-              !store.computerIsHeld(computer)
+        guard action != nil, store.connectionState.isLive, store.projection?.history == history,
+              let row = store.projection?.computer(computer), !store.computerIsHeld(computer)
         else { return false }
         switch kind {
         case .stop: return row.state == .running || row.state == .paused

@@ -119,12 +119,13 @@ struct JumpToPalette: View {
                     .onSubmit {
                         if let asking { confirm(asking) } else { run(picked) }
                     }
+                    // The list is hidden behind a confirmation: the arrows move nothing there.
                     .onKeyPress(.downArrow) {
-                        move(1, in: items, from: picked)
+                        if confirming == nil { move(1, in: items, from: picked) }
                         return .handled
                     }
                     .onKeyPress(.upArrow) {
-                        move(-1, in: items, from: picked)
+                        if confirming == nil { move(-1, in: items, from: picked) }
                         return .handled
                     }
                     .onKeyPress(.escape) {
@@ -403,9 +404,9 @@ struct JumpToPalette: View {
     /// Sends the destructive action confirmed, if it still holds, and closes the palette.
     private func confirm(_ asking: DestructiveConfirmation) {
         confirming = nil
-        guard asking.holds(in: store), let action = asking.action else { return }
+        guard asking.holds(in: store) else { return }
         shell.close(.jumpTo)
-        store.submit(action, history: asking.history)
+        asking.send(in: store)
     }
 
     private func move(_ step: Int, in items: [JumpItem], from id: String?) {

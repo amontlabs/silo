@@ -190,7 +190,7 @@ private struct DeckLinkRow: View {
                 if let problem = answer.problem {
                     Text(problem)
                         .font(.silo(.small))
-                        .foregroundStyle(palette.ink2)
+                        .foregroundStyle(palette.crimsonText)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 HStack(spacing: 6) {
@@ -246,7 +246,7 @@ private struct DeckComputerRow: View {
                 if busy {
                     EngineBusyMark(connected: store.connectionState.isConnected, size: 10, color: palette.ink2)
                         .frame(width: Metrics.compactHeight, height: Metrics.compactHeight)
-                        .help(computer.state.title)
+                        .help(store.actions[.computer(id)]?.kind.progressText ?? computer.state.title)
                 } else if store.connectionState.isLive, asking == nil {
                     switch computer.state {
                     case .stopped:
@@ -266,6 +266,14 @@ private struct DeckComputerRow: View {
             .frame(height: Metrics.regularHeight)
             if let asking {
                 confirmation(asking)
+            } else if let problem = store.lastProblem(.computer(id)) {
+                // Why the last change of its state was not done: the window that shows notices
+                // may be closed.
+                Text(problem)
+                    .font(.silo(.small))
+                    .foregroundStyle(palette.crimsonText)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.bottom, 4)
             }
         }
         // A confirmation goes once the computer can no longer take it: it changed state, is
@@ -294,10 +302,11 @@ private struct DeckComputerRow: View {
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 4)
             ActionButton(title: "Cancel", size: .compact) { confirming = nil }
+                .keyboardShortcut(.cancelAction)
             ActionButton(title: asking.kind.title, role: .destructive, size: .compact) {
                 confirming = nil
-                guard let action = asking.action else { return }
-                store.submit(action, history: asking.history)
+                guard asking.holds(in: store) else { return }
+                asking.send(in: store)
             }
         }
         .padding(.bottom, 4)

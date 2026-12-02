@@ -113,8 +113,11 @@ struct SecretsPanel: View {
         .onChange(of: store.sent(mine)?.isDone == true) { _, done in
             if done { cancelAdd() }
         }
+        // An edit of the form clears what it said of the add before.
         .onChange(of: newName) { if !sendingOwn { mine = nil } }
         .onChange(of: hosts) { if !sendingOwn { mine = nil } }
+        .onChange(of: hostDraft) { if !sendingOwn { mine = nil } }
+        .onChange(of: secretHandle.characterCount) { if !sendingOwn { mine = nil } }
         .siloAnimation(Motion.select, value: mode.isAdding)
     }
 
@@ -321,7 +324,7 @@ struct SecretsPanel: View {
         guard store.blocked(.newSecret(name: name)) == nil, !sendingOwn, !name.isEmpty, !hosts.isEmpty,
               !secretHandle.isEmpty, let value = secretHandle.takeSecretBytesAndClear()
         else { return }
-        mine = store.submit(.addSecret(name: name, allowedHosts: hosts, value: value), history: store.projection?.history)
+        mine.record(store.submit(.addSecret(name: name, allowedHosts: hosts, value: value), history: store.projection?.history))
     }
 }
 

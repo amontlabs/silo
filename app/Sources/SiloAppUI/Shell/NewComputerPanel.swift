@@ -27,6 +27,8 @@ struct NewComputerPanel: View {
     @State private var choice = NetworkChoice(mode: .limited)
     /// The setup this panel sent, until the form is edited again or the panel closes.
     @State private var mine: Submission?
+    /// The name and the history the setup was asked with.
+    @State private var asked: (name: String, history: String?)?
 
     @Environment(\.palette) private var palette
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -156,22 +158,37 @@ struct NewComputerPanel: View {
     /// opened since.
     private func close() {
         mine = nil
+        asked = nil
         onClose()
     }
 
     private func create() {
         let name = trimmedName
         guard !busy, !name.isEmpty else { return }
-        mine = store.submit(.setUpComputer(name: name, networkMode: choice.mode), history: store.projection?.history)
+        let history = store.projection?.history
+        asked = (name, history)
+        mine.record(store.submit(.setUpComputer(name: name, networkMode: choice.mode), history: history))
     }
 
-    /// Closes the panel and opens the computer the done setup made, by the number the engine
-    /// gave it. Done means the state shown holds it.
+    /// The computer to open once the setup named `name`, asked in `history`, is done: the one
+    /// the engine said it made, or, when its answer named none, the one of that name. None in
+    /// another history, where the same number names another computer.
+    static func computerToOpen(
+        after accepted: SiloAcceptedResult, name: String, askedIn history: String?, store: SiloStore
+    ) -> UInt64? {
+        guard let p = store.projection, p.history == history else { return nil }
+        if let made = accepted.computer { return p.computer(made) != nil ? made : nil }
+        return p.computers.first { $0.name == name }?.id
+    }
+
+    /// Closes the panel once the setup is done, and opens the computer it made when it is
+    /// known. Done means the state shown holds it.
     private func openMade() {
         guard case .started(let id)? = mine, case .ended(let ended)? = store.actions[id],
-              case .done(let accepted) = ended.end, let made = accepted.computer
+              case .done(let accepted) = ended.end
         else { return }
+        let made = asked.flatMap { Self.computerToOpen(after: accepted, name: $0.name, askedIn: $0.history, store: store) }
         close()
-        store.openComputer(made)
+        if let made { store.openComputer(made) }
     }
 }

@@ -127,6 +127,9 @@ public enum NotStarted: Equatable, Sendable {
     case otherHistory
     /// Action `ActionID` is under way on the same key.
     case alreadyUnderWay(ActionID)
+    /// The secret's value passed is held by the queued call of action `ActionID`, on another
+    /// key, which sends it and then wipes it.
+    case secretValueInUse(ActionID)
 }
 
 /// What `submit` did.
@@ -207,6 +210,14 @@ public struct ActionStates: Equatable, Sendable {
             lastEndOrder.removeFirst(dropped.count)
         }
         return ended
+    }
+
+    /// Forgets how the last action ended on each key `gone` names.
+    mutating func forgetLastEnds(where gone: (ActionKey) -> Bool) {
+        let keys = lastEndOrder.filter(gone)
+        guard !keys.isEmpty else { return }
+        for key in keys { lastEnds[key] = nil }
+        lastEndOrder.removeAll { lastEnds[$0] == nil }
     }
 
     private mutating func forgetLastEnd(_ key: ActionKey) {

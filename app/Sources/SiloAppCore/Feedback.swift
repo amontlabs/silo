@@ -67,6 +67,8 @@ public enum UserText {
     public static let connectionReplacedForAction = "The connection changed before this action was sent. Nothing was changed."
     /// An action ended without the app knowing whether the engine carried it out.
     public static let unknownActionOutcome = "The app could not tell whether this was done. The state shown is the engine's."
+    /// A secret's value is already on its way with another secret.
+    public static let secretValueInUse = "This value is already being sent with another secret. Nothing was changed."
     public static let exportWritten = "Receipt exported."
     public static let exportCopied = "Receipt copied."
     public static let exportPathNotAbsolute = "Choose a full path for the export, starting with /."
@@ -94,6 +96,7 @@ public enum UserText {
     public static var all: [String] {
         [
             notConnected, notConnectedForAction, otherHistory, connectionReplacedForAction, unknownActionOutcome,
+            secretValueInUse,
             exportWritten, exportCopied,
             exportPathNotAbsolute, exportPathGoesUp, exportFolderMissing, exportFileIsLink,
             placeholderReady(name: "github"), placeholderReady(name: nil),

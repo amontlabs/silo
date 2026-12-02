@@ -231,7 +231,9 @@ public final class SiloStore {
     /// The action whose queued call holds each secret's value: one at most, whatever its key,
     /// as a call wipes the value once it returned. An action that passes the same
     /// `SecretBytes` while another holds it is not started, and leaves the value to that call.
-    @ObservationIgnored private var secretOwners: [ObjectIdentifier: ActionID] = [:]
+    /// The entry keeps the value alive until it is removed, so its address, the key, is never
+    /// given to another value meanwhile; the call wiped it already.
+    @ObservationIgnored private var secretOwners: [ObjectIdentifier: (owner: ActionID, value: SecretBytes)] = [:]
     /// History's builds: how many were asked for, the newest asked for that landed, the one
     /// running, and a number a new history raises, so a build of the history before lands nothing.
     @ObservationIgnored private var historyAsked: UInt64 = 0
@@ -440,9 +442,10 @@ public final class SiloStore {
     private func commitWhole(_ snapshot: SiloProjection, on c: EngineConnection) {
         if projection?.history != snapshot.history {
             wipeHistory(for: snapshot.history)
-        } else if let p = projection, snapshot.seq > p.seq {
+        } else if let p = projection {
             // The events between the two states were not delivered one by one.
-            liveEventsSkipped = true
+            if snapshot.seq > p.seq { liveEventsSkipped = true }
+            forgetLastEnds(changedFrom: p, to: snapshot)
         }
         show(snapshot)
         setPhase(.live(c))
@@ -456,6 +459,42 @@ public final class SiloStore {
             if hostsByComputer[computer.id] != nil { refresh(.hosts(computer.id)) }
         }
         refresh(.engineRecord)
+    }
+
+    /// Forgets how the last action ended on each key whose thing `next` changed from `previous`,
+    /// in the same history: what the end said may no longer hold. Runs before the actions are
+    /// settled on `next`, so an end `next` itself writes stays.
+    private func forgetLastEnds(changedFrom previous: SiloProjection, to next: SiloProjection) {
+        func attached(_ p: SiloProjection, _ s: UInt64, _ c: UInt64) -> Bool {
+            p.attachments.contains { $0.secret == s && $0.computer == c }
+        }
+        func portOpen(_ p: SiloProjection, _ c: UInt64, _ guest: UInt16) -> Bool {
+            p.ports.contains { $0.computer == c && $0.guestPort == guest }
+        }
+        actions.forgetLastEnds { key in
+            switch key {
+            case .computer(let c):
+                previous.computer(c)?.state != next.computer(c)?.state
+            case .networkMode(let c):
+                previous.computer(c)?.networkMode != next.computer(c)?.networkMode
+            case .host(let c, let host):
+                previous.computer(c)?.hosts.contains(host) != next.computer(c)?.hosts.contains(host)
+            case .attachment(let s, let c):
+                attached(previous, s, c) != attached(next, s, c)
+            case .secret(let s):
+                previous.secrets.contains { $0.id == s } != next.secrets.contains { $0.id == s }
+            case .link(let l):
+                previous.links.contains { $0.id == l } != next.links.contains { $0.id == l }
+            case .port(let p):
+                previous.ports.contains { $0.id == p } != next.ports.contains { $0.id == p }
+            case .newPort(let c, let guest):
+                !portOpen(previous, c, guest) && portOpen(next, c, guest)
+            case .newComputer(let name):
+                !previous.computers.contains { $0.name == name } && next.computers.contains { $0.name == name }
+            case .newSecret(let name):
+                !previous.secrets.contains { $0.name == name } && next.secrets.contains { $0.name == name }
+            }
+        }
     }
 
     /// Takes how operations ended from `events` of the history shown.
@@ -676,10 +715,10 @@ public final class SiloStore {
             traceAction("store.action.unsent", nil, kind, key, ["reason": "alreadyUnderWay"])
             return .notStarted(.alreadyUnderWay(existing.id))
         }
-        if let secret, let owner = secretOwners[secret] {
+        if let secret, let held = secretOwners[secret] {
             // Another action's queued call holds this value, and wipes it once it returned.
             traceAction("store.action.unsent", nil, kind, key, ["reason": "secretHeld"])
-            return .notStarted(.alreadyUnderWay(owner))
+            return .notStarted(.secretValueInUse(held.owner))
         }
         lastActionId += 1
         let id = ActionID(value: lastActionId)
@@ -698,7 +737,7 @@ public final class SiloStore {
             return ActionAnswer(accepted: accepted, reaching: reaching)
         }
         queued = true
-        if let secret { secretOwners[secret] = id }
+        if let secret, let value = action.secretValue { secretOwners[secret] = (id, value) }
         let connection = c.id
         spawn {
             let answer = await call.value
@@ -1684,6 +1723,7 @@ extension SiloStore: EngineSessionDelegate {
             liveEvents.removeFirst(liveEvents.count - Self.liveEventsCapacity)
             liveEventsSkipped = true
         }
+        forgetLastEnds(changedFrom: p, to: snapshot)
         show(snapshot)
         settleActions()
         refresh(after: fresh)
@@ -1692,11 +1732,9 @@ extension SiloStore: EngineSessionDelegate {
 
     /// The state read again on the same connection: its reads go on (`M5`), and how the
     /// operations of the events `follow` delivered ended is kept, though the events are not
-    /// shown one by one. Whether the engine said `whole` settles no action: such a state may
-    /// stop short of an acceptance, so an action ends only on its event number.
-    func sessionResynced(
-        connection id: UInt64, snapshot: SiloProjection, whole: Bool, events: [EventRecord]
-    ) {
+    /// shown one by one. Such a state may stop short of an acceptance, so an action ends only on
+    /// its event number.
+    func sessionResynced(connection id: UInt64, snapshot: SiloProjection, events: [EventRecord]) {
         guard let c = phase.connection, c.id == id, let p = projection, snapshot.history == p.history,
               snapshot.seq >= p.seq
         else { return }

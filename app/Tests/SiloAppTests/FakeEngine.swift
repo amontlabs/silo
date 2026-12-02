@@ -380,6 +380,11 @@ final class FakeEngine: @unchecked Sendable {
                 closesQueued -= 1
                 return
             }
+            if client.closed {
+                // Closed already, by a close or by eviction: nothing to wait for.
+                clients.removeAll { $0 === client }
+                return
+            }
             client.closing = true
             defer { client.closing = false }
             if holdNextClose {

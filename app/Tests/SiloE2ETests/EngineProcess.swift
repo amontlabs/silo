@@ -564,8 +564,8 @@ final class E2EEnvironment {
     // Actions
     // -----------------------------------------------------------------------------------------
 
-    /// Sends `action` and waits until it resolved and `settled` holds. It must not raise an error
-    /// notice.
+    /// Sends `action` and waits until it ended and `settled` holds. It must end done, and raise
+    /// no error notice.
     func act(
         _ action: UserAction, _ what: String, sourceLocation: SourceLocation = #_sourceLocation,
         until settled: () -> Bool = { true }
@@ -575,7 +575,11 @@ final class E2EEnvironment {
             throw E2EFailure("\(what) was not sent (\(sourceLocation.fileName):\(sourceLocation.line))")
         }
         try await waitUntil(what, sourceLocation: sourceLocation) {
-            !store.actions.underWay.contains { $0.id == id } && settled()
+            if case .ended? = store.actions[id] { return settled() }
+            return false
+        }
+        if case .ended(let ended)? = store.actions[id], case .done = ended.end {} else {
+            Issue.record("\(what) ended \(String(describing: store.actions[id]))", sourceLocation: sourceLocation)
         }
         let newErrors = store.toasts.items.filter { $0.kind == .error && !toastIdsBefore.contains($0.id) }
         #expect(newErrors.isEmpty, "\(what) raised \(newErrors.map(\.message))", sourceLocation: sourceLocation)

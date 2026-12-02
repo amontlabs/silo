@@ -254,6 +254,7 @@ private struct ModeSection: View {
                         }),
                     title: { $0.mode.title }
                 )
+                .disabled(!store.connectionState.isLive)
                 .accessibilityLabel("Network mode")
                 if busy { BusySpinner(size: 11, color: palette.ink2) }
                 Text(computer.networkMode.summary)
@@ -334,7 +335,7 @@ private struct AllowedHostsSection: View {
 
     private func allow() {
         guard !busy, !trimmed.isEmpty else { return }
-        mine = store.submit(.allowHost(computer: computer.id, host: trimmed), history: store.projection?.history)
+        mine.record(store.submit(.allowHost(computer: computer.id, host: trimmed), history: store.projection?.history))
     }
 }
 
@@ -591,12 +592,15 @@ private struct PortsSection: View {
         // a refusal it keeps the number.
         .onChange(of: sent?.isDone == true) { _, done in
             guard done, case .started(let id)? = mine, case .ended(let ended)? = store.actions[id],
-                  case .newPort(_, let sentPort) = ended.key
+                  case .newPort(let c, let sentPort) = ended.key
             else { return }
-            if port == sentPort { guestPort = "" }
+            // The field still holds the port and kind that were opened.
+            let opened = store.projection?.ports.first { $0.computer == c && $0.guestPort == sentPort }
+            if port == sentPort, opened?.kind == kind.kind { guestPort = "" }
             mine = nil
         }
         .onChange(of: guestPort) { if store.sent(mine)?.isBusy != true { mine = nil } }
+        .onChange(of: kind) { if store.sent(mine)?.isBusy != true { mine = nil } }
     }
 
     private var port: UInt16? {
@@ -611,8 +615,8 @@ private struct PortsSection: View {
 
     private func open() {
         guard !busy, let port else { return }
-        mine = store.submit(
-            .openPort(computer: computer.id, guestPort: port, kind: kind.kind), history: store.projection?.history)
+        mine.record(store.submit(
+            .openPort(computer: computer.id, guestPort: port, kind: kind.kind), history: store.projection?.history))
     }
 }
 

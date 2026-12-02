@@ -52,7 +52,7 @@ import Testing
         #expect(kinds.allSatisfy { !$0.title.isEmpty && !$0.progressText.isEmpty })
         #expect(UserAction.Kind.createCheckpoint.title == "Take checkpoint")
         #expect(UserAction.Kind.attachSecret.title == "Attach secret" && UserAction.Kind.detachSecret.title == "Detach secret")
-        #expect(UserAction.Kind.approveLink.title == "Approve link" && UserAction.Kind.denyLink.title == "Deny link")
+        #expect(UserAction.Kind.approveLink.title == "Open link in browser" && UserAction.Kind.denyLink.title == "Deny link")
     }
 
     @Test func anEndSaysWhyInTheStoresWords() {

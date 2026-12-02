@@ -129,7 +129,7 @@ struct ShellStateTests {
         return c
     }
 
-    /// Audit H2: Overview's row and the menu bar's row of one link read one answer from the
+    /// Overview's row and the menu bar's row of one link read one answer from the
     /// store, so both show it under way, and both say why the last one was not done once it
     /// ends. Neither keeps it: a row drawn again reads the same.
     @Test func everyViewOfALinkShowsTheSameAnswer() async throws {
@@ -163,7 +163,7 @@ struct ShellStateTests {
         await h.stop()
     }
 
-    /// Follow-up 2: a secret's attach, detach and delete are busy for as long as the store holds
+    /// A secret's attach, detach and delete are busy for as long as the store holds
     /// them under way, on the keys the rows read, whatever row or panel sent them.
     @Test func aSecretRowReadsItsBusyStateFromTheStore() async throws {
         let h = Harness()
@@ -189,7 +189,7 @@ struct ShellStateTests {
         await h.stop()
     }
 
-    /// Audit H1: stop, restore and drop, and nothing else, are destructive, and each says what
+    /// Stop, restore and drop, and nothing else, are destructive, and each says what
     /// it ends before it is confirmed.
     @Test func onlyStopRestoreAndDropAreDestructive() {
         let destructive = Set(UserAction.Kind.allCases.filter(\.isDestructive))
@@ -199,7 +199,7 @@ struct ShellStateTests {
         }
     }
 
-    /// Audit H1: a Stop picked in Jump to or the menu bar waits for its confirmation only while
+    /// A Stop picked in Jump to or the menu bar waits for its confirmation only while
     /// it can still be sent as it was asked: in the history it was picked in, while the computer
     /// is there, not held, and running or paused.
     @Test func aConfirmationHoldsOnlyWhileItsActionCanBeSentAsAsked() async throws {
@@ -236,7 +236,7 @@ struct ShellStateTests {
         await h.stop()
     }
 
-    /// Audit H4: what a form says of its own action is the store's end: an unknown outcome is
+    /// What a form says of its own action is the store's end: an unknown outcome is
     /// said to be unknown, never that the action was not done; a refusal says why; nothing is
     /// said of one done.
     @Test func aFormSaysTheEndTheStoreHolds() async throws {
@@ -266,18 +266,19 @@ struct ShellStateTests {
         let stop = h.store.submit(.stop(computer: c))
         let stopId = try started(stop)
         #expect(h.store.sent(stop)?.isBusy == true)
-        #expect(h.store.sent(stop)?.wasTaken == false, "taken before the engine answered")
         h.engine.locked { h.engine.holdActions = false }
         h.engine.releaseActions()
         _ = try await answered(h, stopId)
-        #expect(h.store.sent(stop)?.wasTaken == true)
+        // Accepted and waiting for its operation: busy, not done, nothing to say yet.
+        #expect(h.store.sent(stop)?.isBusy == true)
+        #expect(h.store.sent(stop)?.isDone == false)
         #expect(h.store.sent(stop)?.text == nil)
         h.engine.finishAll()
         try await h.eventually("stopped") { h.store.sent(stop)?.isDone == true }
         await h.stop()
     }
 
-    /// Audit M8: why the last change of a host, the mode or a port was not done is said beside
+    /// Why the last change of a host, the mode or a port was not done is said beside
     /// its control, read from the store, and only while no other change of it is under way.
     @Test func aRefusalInTheSettingsSheetIsSaidBesideItsControl() async throws {
         let h = Harness()
@@ -297,6 +298,86 @@ struct ShellStateTests {
         h.engine.releaseActions()
         _ = try await answered(h, changed)
         #expect(h.store.lastProblem(.networkMode(computer: c)) == nil, "a change under way or done says no problem")
+        await h.stop()
+    }
+
+    /// A Stop, Drop or Restore asked in one history is sent in that history only.
+    /// After a rebuild whose computer and checkpoint have the same numbers, confirming it
+    /// sends nothing.
+    @Test func aWorkspaceConfirmationIsSentOnlyInTheHistoryItWasAskedIn() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await runningComputer(h)
+        h.engine.autoFinish = true
+        await h.store.submitAnswered(.createCheckpoint(computer: c))
+        try await h.eventually("checkpoint") { h.store.projection?.computer(c)?.lastCheckpoint != nil && h.store.actions.isEmpty }
+        let cp = try #require(h.store.projection?.computer(c)?.lastCheckpoint)
+        let asked = h.store.projection?.history
+        let confirmations = [
+            DestructiveConfirmation(kind: .stop, computer: c, history: asked),
+            DestructiveConfirmation(kind: .drop, computer: c, history: asked),
+            DestructiveConfirmation(kind: .restoreCheckpoint, computer: c, history: asked, checkpoint: cp),
+        ]
+        h.engine.autoFinish = false
+        h.engine.rebuild()
+        try await h.eventually("new history") { h.store.projection?.history != asked && h.converged }
+        #expect(h.store.projection?.computer(c) != nil, "the new history has no computer \(c)")
+        let calls = h.engine.locked { h.engine.clientCalls }
+        for confirmation in confirmations {
+            #expect(!confirmation.holds(in: h.store))
+            #expect(confirmation.send(in: h.store) == .notStarted(.otherHistory), "\(confirmation.kind)")
+        }
+        #expect(h.engine.locked { h.engine.clientCalls } == calls, "a confirmation of the history before reached the engine")
+        await h.stop()
+    }
+
+    /// A confirmation does not hold while the engine is not connected, so its button
+    /// is off instead of sending into nothing.
+    @Test func aConfirmationNeedsALiveConnection() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await runningComputer(h)
+        let stop = DestructiveConfirmation(kind: .stop, computer: c, history: h.store.projection?.history)
+        #expect(stop.holds(in: h.store))
+        h.engine.crash()
+        try await h.eventually("disconnected") { h.disconnected }
+        #expect(!stop.holds(in: h.store))
+        h.engine.restart()
+        await h.stop()
+    }
+
+    /// A second activation of a form that finds its own action under way leaves that
+    /// action recorded, so the form still follows it.
+    @Test func aSecondActivationKeepsTheFormsOwnAction() {
+        let own = ActionID(value: 7)
+        var mine: Submission? = .started(own)
+        mine.record(.notStarted(.alreadyUnderWay(own)))
+        #expect(mine == .started(own))
+        var other: Submission?
+        other.record(.notStarted(.alreadyUnderWay(own)))
+        #expect(other == .notStarted(.alreadyUnderWay(own)))
+        other.record(.started(ActionID(value: 8)))
+        #expect(other == .started(ActionID(value: 8)))
+    }
+
+    /// A secret's value held by another key's call is said as such.
+    @Test func aSecretValueInUseIsSaid() {
+        #expect(SentAction.notStarted(.secretValueInUse(ActionID(value: 1))).text != nil)
+        #expect(SentAction.notStarted(.alreadyUnderWay(ActionID(value: 1))).text == nil)
+    }
+
+    /// The new computer panel opens the computer the engine said it made, in the
+    /// history it was asked in only, and finds it by its name when the answer names none.
+    @Test func theNewComputerPanelOpensOnlyWhatItMadeInItsHistory() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await runningComputer(h)
+        let history = h.store.projection?.history
+        let named = SiloAcceptedResult(op: nil, computer: c)
+        #expect(NewComputerPanel.computerToOpen(after: named, name: "dev-box", askedIn: history, store: h.store) == c)
+        #expect(NewComputerPanel.computerToOpen(after: named, name: "dev-box", askedIn: "another", store: h.store) == nil)
+        #expect(NewComputerPanel.computerToOpen(after: SiloAcceptedResult(), name: "dev-box", askedIn: history, store: h.store) == c)
+        #expect(NewComputerPanel.computerToOpen(after: SiloAcceptedResult(), name: "nowhere", askedIn: history, store: h.store) == nil)
         await h.stop()
     }
 

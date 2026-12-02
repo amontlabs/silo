@@ -941,7 +941,7 @@ final class Harness {
         let gate = try await gated(h, "status")
         let value = SecretBytes(copying: Array("shared-value".utf8))
         let first = try started(h.store.submit(.addSecret(name: "github", allowedHosts: ["a.example"], value: value)))
-        #expect(h.store.submit(.addSecret(name: "gitlab", allowedHosts: ["a.example"], value: value)) == .notStarted(.alreadyUnderWay(first)))
+        #expect(h.store.submit(.addSecret(name: "gitlab", allowedHosts: ["a.example"], value: value)) == .notStarted(.secretValueInUse(first)))
         #expect(h.store.blocked(.newSecret(name: "gitlab")) == nil, "the other name's key was taken")
         #expect(!value.isWiped, "the value of the queued call was wiped")
         h.engine.locked { h.engine.gateReads = false }
@@ -984,6 +984,46 @@ final class Harness {
         let messages = h.store.toasts.items.map(\.message)
         #expect(!messages.contains { $0.hasSuffix("The app is reading the current state again.") }, "\(messages)")
         #expect(messages.filter { $0 == UserText.unknownActionOutcome }.count == 1, "\(messages)")
+        await h.stop()
+    }
+
+    /// How the last action on a key ended is forgotten once the state shown changes what the key
+    /// names: a refusal of a host, said beside it, goes once another client allowed it. A key
+    /// whose thing did not change keeps its end.
+    @Test func aLastEndGoesOnceTheStateChangesWhatItsKeyNames() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await computer(h)
+        // Another client's allow of a host runs: the app's allow of another host is refused.
+        _ = try h.engine.mutate(nil) { e throws(SiloError) in try e.allowHost(c, "a.example") }
+        try await h.converge("the other allow running")
+        let refused = try started(h.store.submit(.allowHost(computer: c, host: "b.example")))
+        let port = try started(h.store.submit(.closePort(port: 9_999)))
+        try await h.eventually("refused") { endOf(h, refused) != nil && endOf(h, port) != nil }
+        #expect(endOf(h, refused)?.refusedCode == .operationUnderWay)
+        let hostKey = ActionKey.host(computer: c, host: "b.example")
+        #expect(h.store.actions.lastEnd(hostKey) != nil)
+
+        // Another host is allowed: the refusal of b.example still stands.
+        h.engine.finishAll()
+        try await h.converge("a.example allowed")
+        #expect(h.store.actions.lastEnd(hostKey) != nil, "an end was forgotten for a change of another host")
+
+        // b.example is allowed by another client: its refusal no longer says anything true.
+        _ = try h.engine.mutate(nil) { e throws(SiloError) in try e.allowHost(c, "b.example") }
+        h.engine.finishAll()
+        try await h.converge("b.example allowed")
+        #expect(h.store.actions.lastEnd(hostKey) == nil, "a refusal outlived the change it was about")
+        #expect(h.store.actions.lastEnd(.port(9_999)) != nil, "an unrelated end was forgotten")
+
+        // An action that ends on the state that changes its thing keeps that end.
+        h.engine.autoFinish = true
+        h.engine.locked { h.engine.armOutcomeUnknown = true }
+        let lost = try started(h.store.submit(.setNetworkMode(computer: c, mode: .limited)))
+        try await h.eventually("ended") { endOf(h, lost) != nil }
+        try await h.converge("the mode changed")
+        #expect(endOf(h, lost) == .unknown)
+        #expect(h.store.actions.lastEnd(.networkMode(computer: c))?.end == .unknown)
         await h.stop()
     }
 
@@ -1048,7 +1088,7 @@ final class Harness {
         #expect(reaching == short.seq + 1)
         let connection = try #require(h.store.session.activeConnectionId)
         h.store.sessionResynced(
-            connection: connection, snapshot: short, whole: true, events: [])
+            connection: connection, snapshot: short, events: [])
         #expect(h.store.connectionState == .live)
         #expect(underWayOf(h, denied)?.phase == .waitingState(accepted: SiloAcceptedResult(link: link), reaching: reaching))
         h.engine.releaseFollow()
@@ -1411,17 +1451,17 @@ final class Harness {
         older.seq = 1
         older.computers = []
         let stale = Wire.projection(older)
-        h.store.sessionResynced(connection: id, snapshot: stale, whole: true, events: [])
+        h.store.sessionResynced(connection: id, snapshot: stale, events: [])
         #expect(h.store.projection == shown)
         var newer = h.engine.currentState
         newer.seq += 50
-        h.store.sessionResynced(connection: id + 7, snapshot: Wire.projection(newer), whole: true, events: [])
+        h.store.sessionResynced(connection: id + 7, snapshot: Wire.projection(newer), events: [])
         let batch = try #require(EventBatch([Wire.record(newer.seq, ends: true, .sessionRegistered, ["session": 99])]))
         h.store.sessionFollowed(connection: id + 7, events: batch, snapshot: Wire.projection(newer))
         #expect(h.store.projection == shown)
         var other = h.engine.currentState
         other.history = Wire.historyHex(99)
-        h.store.sessionResynced(connection: id, snapshot: Wire.projection(other), whole: true, events: [])
+        h.store.sessionResynced(connection: id, snapshot: Wire.projection(other), events: [])
         #expect(h.store.projection == shown)
         #expect(h.violations.isEmpty)
         await h.stop()

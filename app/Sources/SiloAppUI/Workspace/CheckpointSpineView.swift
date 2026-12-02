@@ -1178,7 +1178,7 @@ private struct CreateCheckpointPopover: View {
     private func create() {
         guard !busy, !store.computerIsHeld(computer.id) else { return }
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        mine = store.submit(
-            .createCheckpoint(computer: computer.id, name: trimmed.isEmpty ? nil : trimmed), history: store.projection?.history)
+        mine.record(store.submit(
+            .createCheckpoint(computer: computer.id, name: trimmed.isEmpty ? nil : trimmed), history: store.projection?.history))
     }
 }

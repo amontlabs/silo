@@ -2005,10 +2005,10 @@ private struct TimelineCheckpointCard: View {
         // card goes.
         .focusedValue(\.timelineCardHasFocus, true)
         .siloAnimation(Motion.select, value: step)
-        // The card closes once the engine took the call, and only if the checkpoint is still
-        // the one picked; what the call does shows on the timeline as the engine's state does.
-        .onChange(of: store.sent(mine)?.wasTaken == true) { _, taken in
-            guard taken, selection == .checkpoint(node.key) else { return }
+        // The card closes once its fork or restore is done, and only if the checkpoint is still
+        // the one picked; a failure of its operation is said in the card.
+        .onChange(of: store.sent(mine)?.isDone == true) { _, done in
+            guard done, selection == .checkpoint(node.key) else { return }
             selection = nil
             focused.wrappedValue = true
         }
@@ -2016,9 +2016,15 @@ private struct TimelineCheckpointCard: View {
         .onChange(of: forkName) { if !busy { mine = nil } }
     }
 
-    /// The card's own call is on its way to the engine.
+    /// The card's own call is under way, or, for the step shown, the same fork or a restore of
+    /// this computer sent from a card that has closed since.
     private var busy: Bool {
-        store.sent(mine)?.isBusy == true && store.sent(mine)?.wasTaken != true
+        if store.sent(mine)?.isBusy == true { return true }
+        switch step {
+        case .fork: return store.actions[.newComputer(name: trimmedName)] != nil
+        case .restore: return store.underWay(.computer(computer), kind: .restoreCheckpoint) != nil
+        case .actions: return false
+        }
     }
 
     /// Why the card's call was not done, said in the card.
@@ -2153,7 +2159,7 @@ private struct TimelineCheckpointCard: View {
     private func submitFork() {
         let name = trimmedName
         guard !busy, !name.isEmpty else { return }
-        mine = store.submit(.fork(computer: computer, checkpoint: node.checkpoint, name: name), history: history)
+        mine.record(store.submit(.fork(computer: computer, checkpoint: node.checkpoint, name: name), history: history))
     }
 
     private var restore: some View {
@@ -2179,7 +2185,7 @@ private struct TimelineCheckpointCard: View {
                 .keyboardShortcut(.cancelAction)
                 ActionButton(title: "Restore", role: kind.isDestructive ? .destructive : .primary, size: .compact, isBusy: busy) {
                     guard !busy else { return }
-                    mine = store.submit(.restoreCheckpoint(computer: computer, checkpoint: node.checkpoint), history: history)
+                    mine.record(store.submit(.restoreCheckpoint(computer: computer, checkpoint: node.checkpoint), history: history))
                 }
                 .disabled(!store.connectionState.isLive || (!busy && store.computerIsHeld(computer)))
             }

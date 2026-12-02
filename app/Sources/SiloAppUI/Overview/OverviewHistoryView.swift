@@ -251,6 +251,8 @@ private struct RevertButton: View {
     var body: some View {
         let kind = revert.action.kind
         let busy = store.actions[revert.action.key] != nil
+        // A restore, like every change of the computer's state, waits while the computer is held.
+        let held: Bool = if case .computer(let c) = revert.action.key { store.computerIsHeld(c) } else { false }
         let sent = store.sent(mine)
         ActionButton(title: revert.title, role: .secondary, size: .compact, isBusy: busy) {
             mine = nil
@@ -282,20 +284,19 @@ private struct RevertButton: View {
                     }
                     .keyboardShortcut(.cancelAction)
                     ActionButton(title: revert.title, role: kind.isDestructive ? .destructive : .primary, size: .compact, isBusy: busy) {
-                        guard !busy else { return }
-                        mine = store.submitRevert(revert)
+                        guard !busy, !held else { return }
+                        mine.record(store.submitRevert(revert))
                     }
-                    .disabled(!store.connectionState.isLive && !busy)
+                    .disabled(!busy && (!store.connectionState.isLive || held))
                 }
             }
             .padding(12)
             .frame(width: 300)
             .overviewPopoverSurface()
         }
-        // The popover closes once the engine took the revert; anything else leaves it open and
-        // says why.
-        .onChange(of: sent?.wasTaken == true) { _, taken in
-            if taken { confirming = false }
+        // The popover closes once the revert is done; anything else leaves it open and says why.
+        .onChange(of: sent?.isDone == true) { _, done in
+            if done { confirming = false }
         }
     }
 
