@@ -112,6 +112,83 @@ says `SILO_FOLLOW_RESYNC` with it, which is how the app sees the rebuild.
 | `UserPerform`, `SResMut*`, `AuxStart`, `SResReadCommit`, `LivePinned` (one handle, no `PoisonFlag`, the app closes the handle on `SILO_HISTORY_CHANGED`) | `app/Tests/SiloAppTests/StoreStateMachineTests.swift`, `app/Tests/SiloE2ETests/`, with the app change that removes the `reader` handle |
 | `ActionsEventuallyResolve`, `EventuallyConverges` with `SILO_HISTORY_CHANGED` | `app/Tests/SiloAppTests/StoreStateMachineTests.swift`, `app/Tests/SiloE2ETests/` |
 
+### One action under way per key, and an acceptance that waits for its state (2 December 2026)
+
+Checked 2 December 2026 on Apple Silicon, macOS 26.5 (`tools/tla/tlc`, TLC 2.19), in the untracked
+folder `tla-trial/` of a throwaway worktree, never merged. The question: can the store own every
+action, with at most one under way per `ActionKey`, a `submit` that checks and records in one
+piece, and an end `done` that is written only once the state shown holds the acceptance, also for
+a call the engine accepts with no operation?
+
+The model has the engine (one thread: durable, then the reply, then the events), each handle's
+pinned call connection and its follower, the session loop and its hand-over to the main actor,
+each connection's `CallQueue` worker, the store, an external caller and the driver. An action is
+`set` (accepted with no operation, or `unchanged`) or `run` (accepted with an operation).
+
+- **State space:** 49,058,869 states generated, 10,885,298 distinct, depth 41, with deadlock and
+  liveness checking on and zero dead actions (the least fired, `ReqVanish`, 23,442 times). Bounds:
+  2 keys, 2 actions, 2 histories, 4 connections, 1 fault (an engine crash followed by a restart or
+  a rebuild, a drop of the call connection, a ring eviction, or a `RESYNC` that read nothing
+  again), 1 external call on the key of the first action.
+- **A second run, with two faults:** 1 key, 2 actions, 2 faults, 1 external call, 5 connections.
+  29,589,831 states generated, 8,460,022 distinct, depth 43, every property holds. `RepLost` never
+  fires there, because it needs two calls on one connection, so that run is not the final one.
+- **What TLC found, and the rule that fixed it:**
+  1. *An action with an operation never ends, 13 states. Today's code has it.* The operation
+     starts and ends, the follower is told to resync, and the store shows that whole state before
+     `callReturned` runs. The operation is not running, its events were never handed over, and
+     `highestObservedOpId` is still below it, so `waitingOp` waits for ever. Fix: the queued job
+     reads `engineStatus().eventSeq` after every accepted reply, and a `waitingOp` whose operation
+     is not running once `projection.seq >= reaching` ends `unknown`.
+  2. *An accepted call with no operation never ends, 20 states.* The reply is read, the engine
+     crashes, the read of the event number fails. The session replaces the connection by itself,
+     and the store shows the new connection's state before `callReturned` runs. The call's
+     connection is no longer the open one, so nothing is replaced and no later whole state comes.
+     Fix: an action with no event number takes `projection.seq` as its number as soon as the store
+     is live on a connection opened after the one its call went on, in `callReturned` too.
+  3. *`done` written before the state shows the acceptance, 17 states.* The rule "or a whole state
+     read after `acceptTicket`" trusts `SILO_FOLLOW_RESYNC`. `silo_engine_follow` also says
+     `RESYNC` when it applied events and had no memory to hand them out, and the state then read
+     is the follower's own, not one read again. It can stop one event short of the acceptance.
+     Fix: an action that read its event number ends only on `projection.seq >= reaching`.
+  4. *The same `RESYNC` makes today's `waitingOp` say `unknown` for an operation still running,
+     15 states.* Fixed by the rule of finding 1, which uses no ticket.
+  5. *Endless reconnection, 29 states*, in a draft that replaced the connection for as long as an
+     action had no event number: an operation still running kept it so. Fixed by the rule of
+     finding 2: the first state that surely holds the acceptance gives the action its number.
+- **The ticket, for the record.** With a rule built on `acceptTicket`, `ticket > acceptTicket` is
+  the exact comparison: `>=` writes `done` on a state read before the acceptance, in 11 states.
+  That rule also needs the ticket of the whole state shown and a second replacement, and it
+  passes (675,621 distinct states at 2 keys, 1 fault). The rule kept uses no ticket. It rests on
+  one fact of the library: a call returns an acceptance only when its reply was read before its
+  handle was closed. With a library that broke this, TLC breaks `DoneMeansShown` in 22 states.
+- **Planted faults caught:** ending an acceptance with no operation at its reply breaks
+  `DoneMeansShown` in 10 states. Not replacing the connection when the event number could not be
+  read breaks `EveryActionEnds` in 15 states. Letting any whole state end such an action breaks
+  `DoneMeansShown` in 16 states, on a state read before the acceptance. Checking the key before a
+  suspension instead of inside `submit` breaks `OneCallPerKey` in 8 states. Keeping what is under
+  way across a rebuild breaks `DoneMeansShown` in 17 states, and `EveryKeyFrees` in 23 when only
+  that property is checked.
+- **Not in the model:** `start` and `stop`, the other reads, and a call the engine carries out
+  after the app was told its outcome is unknown, which is one more external call.
+
+| TLA+ property or transition | Check |
+|---|---|
+| `OneCallPerKey`, `NotStartedSendsNothing` (`Submit`, `SubmitRefusedNotLive`, `SubmitRefusedUnderWay`) | `app/Tests/SiloAppTests/StoreStateMachineTests.swift`: two submits of one key in one main-actor turn start one call; a submit while not live, or of a key under way, sends nothing and says why |
+| `NoGapAfterAccept`, `EndIsFinal` | `StoreStateMachineTests.swift`: from `submit` to its end an action is in `underWay`; an end written is never rewritten, across a new history too |
+| `DoneMeansShown` (`LibStatusRead`, `CallReturned`, `DeliverFollowed`, `DeliverLive`) | `StoreStateMachineTests.swift`: an acceptance with no operation, and `unchanged`, ends `done` only once `projection.seq >= reaching`, with the reply before the events and after them |
+| `EndsAreTrue` | `StoreStateMachineTests.swift`, one case per answer: an engine refusal, `handleClosed` and `historyChanged` end `refused`; an operation that failed ends `failed`; `done` only after an acceptance |
+| `UnknownIsEarned`, finding 1 (`RingEvict`, `FollowResync`, `DeliverResynced`) | `StoreStateMachineTests.swift`: an operation that started and ended inside a whole state shown before the answer ends `unknown`, and fails on today's code first; an operation still running is never said to have ended |
+| Finding 2 (`EngineCrash`, `LibGiveUp`, `SessEnd`, `SessOpen`) | `StoreStateMachineTests.swift`: the event number could not be read and the connection was already replaced: the action ends on the newer connection's state, shown before or after the answer |
+| Finding 3 (`FollowFalseResync`) | `StoreStateMachineTests.swift`: `sessionResynced(whole: true)` with a state one event short of `reaching` ends nothing |
+| `EveryActionEnds`, `EveryKeyFrees` with no event number (`LibStatusRead` on a closed handle, `LibReconnect` on a rebuilt engine) | `StoreStateMachineTests.swift`: the store replaces the call's connection when it is still the open one, and never a newer one |
+| `EngineRebuild`, `NoCrossHistoryMutation`, `Pinned` | `StoreStateMachineTests.swift`: a new history ends every action under way `unknown` and empties `underWay`; `engine/src/client/client.zig` pinning tests, as in the section above |
+| `LibCancelled`, `RepLost`, `ReqVanish`, `ConnDrop`, `LibGiveUp` (`SILO_OUTCOME_UNKNOWN`, `unknownOutcome(lostAfter:)`) | `StoreStateMachineTests.swift`; `app/Tests/SiloClientTests/` |
+| `Take` behind a close (`SILO_HANDLE_CLOSED`, the newer connection stays) | `engine/test/c_api_test.zig`: "a call queued behind a close returns SILO_HANDLE_CLOSED without reaching the engine"; `StoreStateMachineTests.swift` |
+| The fact the kept rule rests on (`CloseLeak` off) | `engine/test/c_api_test.zig`, to write: a call whose request the engine reads after its handle was closed returns `SILO_OUTCOME_UNKNOWN`, never an acceptance |
+| `ExternalFlip`, `ExternalStartOp` (`unchanged`, `operation_under_way`, a row changed back) | `StoreStateMachineTests.swift`; `app/Tests/SiloE2ETests/` |
+| `AppShowsOnlyRealStates`, `ProjectionOnlyFromEngine`, `EventuallyConverges` | `StoreStateMachineTests.swift`, `app/Tests/SiloE2ETests/`, as today |
+
 ## Audit notes (December 2026)
 
 An agent's part, 2 December 2026, from `research/2026-12-01-mac-app-adversarial-audit`,
