@@ -1383,6 +1383,8 @@ fn checkCommandLine(comptime parseFn: fn ([]const []const u8) command.parse.Requ
             }
         },
         .version, .llms, .schema => {},
+        // `silo proxy`: the id is a computer's, never zero.
+        .proxy => |computer| if (computer == 0) return error.RequiredMissing,
     }
 }
 

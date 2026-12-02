@@ -34,8 +34,10 @@ const modules = [_]Mod{
     .{ .name = "client", .root = "src/client/client.zig", .imports = &.{ "engine", "io" } },
     .{ .name = "silo_client", .root = "src/client/c.zig", .imports = &.{ "engine", "io", "client" } },
     .{ .name = "main_engine", .root = "src/main_engine.zig", .imports = &.{ "io", "loop", "drivers" } },
+    // How a Mac reaches a computer over SSH: the managed entries, the include line, and the check `silo proxy` makes.
+    .{ .name = "ssh", .root = "src/ssh/ssh.zig", .imports = &.{"io"}, .step = "test-ssh", .about = "SSH access: the entries file, the include line, the proxy's check of ssh -G, descriptor passing and the relay" },
     // `silo`, the command, on the client.
-    .{ .name = "command", .root = "src/command/command.zig", .imports = &.{ "engine", "io", "client" } },
+    .{ .name = "command", .root = "src/command/command.zig", .imports = &.{ "engine", "io", "client", "ssh" } },
     // The helper's decoders of model calls: no libc, no system, no other module.
     .{ .name = "decoders", .root = "src/helper/decoders/decoders.zig", .imports = &.{}, .libc = false, .step = "test-decoders", .about = "The decoders of model calls: their facts, the program's account, the tools the provider runs, and their fuzz targets" },
     // The checks.
