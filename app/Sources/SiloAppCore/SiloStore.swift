@@ -486,13 +486,13 @@ public final class SiloStore {
             case .link(let l):
                 previous.links.contains { $0.id == l } != next.links.contains { $0.id == l }
             case .port(let p):
-                previous.ports.contains { $0.id == p } != next.ports.contains { $0.id == p }
+                previous.ports.first { $0.id == p } != next.ports.first { $0.id == p }
             case .newPort(let c, let guest):
-                !portOpen(previous, c, guest) && portOpen(next, c, guest)
+                portOpen(previous, c, guest) != portOpen(next, c, guest)
             case .newComputer(let name):
-                !previous.computers.contains { $0.name == name } && next.computers.contains { $0.name == name }
+                previous.computers.contains { $0.name == name } != next.computers.contains { $0.name == name }
             case .newSecret(let name):
-                !previous.secrets.contains { $0.name == name } && next.secrets.contains { $0.name == name }
+                previous.secrets.contains { $0.name == name } != next.secrets.contains { $0.name == name }
             }
         }
     }

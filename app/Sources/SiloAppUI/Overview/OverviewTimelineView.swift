@@ -1980,10 +1980,20 @@ private struct TimelineCheckpointCard: View {
     var focused: FocusState<Bool>.Binding
 
     @State private var forkName = ""
-    /// The fork or the restore this card sent, until it is edited again or goes back.
-    @State private var mine: Submission?
+    /// The fork or the restore this card sent, kept per step so cancelling out of one never
+    /// shows its spinner or failure in the other.
+    @State private var forkMine: Submission?
+    @State private var restoreMine: Submission?
 
     @Environment(\.palette) private var palette
+
+    private var activeMine: Submission? {
+        switch step {
+        case .fork: forkMine
+        case .restore: restoreMine
+        case .actions: nil
+        }
+    }
 
     private var computer: UInt64 { node.key.lane }
     private var computerName: String {
@@ -2005,21 +2015,24 @@ private struct TimelineCheckpointCard: View {
         // card goes.
         .focusedValue(\.timelineCardHasFocus, true)
         .siloAnimation(Motion.select, value: step)
-        // The card closes once its fork or restore is done, and only if the checkpoint is still
-        // the one picked; a failure of its operation is said in the card.
-        .onChange(of: store.sent(mine)?.isDone == true) { _, done in
+        // The card closes once the shown step's fork or restore is done, and only if the
+        // checkpoint is still the one picked; a failure of its operation is said in the card.
+        .onChange(of: store.sent(activeMine)?.isDone == true) { _, done in
             guard done, selection == .checkpoint(node.key) else { return }
             selection = nil
             focused.wrappedValue = true
         }
-        .onChange(of: step) { if !busy { mine = nil } }
-        .onChange(of: forkName) { if !busy { mine = nil } }
+        .onChange(of: step) {
+            if store.sent(forkMine)?.isBusy != true { forkMine = nil }
+            if store.sent(restoreMine)?.isBusy != true { restoreMine = nil }
+        }
+        .onChange(of: forkName) { forkMine = nil }
     }
 
-    /// The card's own call is under way, or, for the step shown, the same fork or a restore of
+    /// The card's own call for the step shown is under way, or the same fork or a restore of
     /// this computer sent from a card that has closed since.
     private var busy: Bool {
-        if store.sent(mine)?.isBusy == true { return true }
+        if store.sent(activeMine)?.isBusy == true { return true }
         switch step {
         case .fork: return store.actions[.newComputer(name: trimmedName)] != nil
         case .restore: return store.underWay(.computer(computer), kind: .restoreCheckpoint) != nil
@@ -2027,9 +2040,9 @@ private struct TimelineCheckpointCard: View {
         }
     }
 
-    /// Why the card's call was not done, said in the card.
+    /// Why the shown step's call was not done, said in the card.
     @ViewBuilder private var problem: some View {
-        if let text = store.sent(mine)?.text {
+        if let text = store.sent(activeMine)?.text {
             Text(text)
                 .font(.silo(.small))
                 .foregroundStyle(palette.crimsonText)
@@ -2159,7 +2172,7 @@ private struct TimelineCheckpointCard: View {
     private func submitFork() {
         let name = trimmedName
         guard !busy, !name.isEmpty else { return }
-        mine.record(store.submit(.fork(computer: computer, checkpoint: node.checkpoint, name: name), history: history))
+        forkMine.record(store.submit(.fork(computer: computer, checkpoint: node.checkpoint, name: name), history: history))
     }
 
     private var restore: some View {
@@ -2185,7 +2198,7 @@ private struct TimelineCheckpointCard: View {
                 .keyboardShortcut(.cancelAction)
                 ActionButton(title: "Restore", role: kind.isDestructive ? .destructive : .primary, size: .compact, isBusy: busy) {
                     guard !busy else { return }
-                    mine.record(store.submit(.restoreCheckpoint(computer: computer, checkpoint: node.checkpoint), history: history))
+                    restoreMine.record(store.submit(.restoreCheckpoint(computer: computer, checkpoint: node.checkpoint), history: history))
                 }
                 .disabled(!store.connectionState.isLive || (!busy && store.computerIsHeld(computer)))
             }

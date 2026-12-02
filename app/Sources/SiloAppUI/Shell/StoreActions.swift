@@ -92,6 +92,18 @@ extension SiloStore {
         guard let action = actions[key], action.kind == kind else { return nil }
         return action
     }
+
+    /// What holds `computer` right now, in words: the engine's operation (including one started
+    /// by another client), an action this app sent, or the computer's own state.
+    func computerBusyTitle(_ computer: ComputerRow) -> String {
+        if let op = computer.op, let kind = projection?.operation(op)?.kind {
+            return kind.workspaceBusyTitle
+        }
+        if let action = actions[.computer(computer.id)] {
+            return action.isUnknown ? "Outcome unknown" : action.kind.progressText
+        }
+        return computer.state.title
+    }
 }
 
 /// A destructive action asked for, that waits for the person to confirm it: in Jump to or the

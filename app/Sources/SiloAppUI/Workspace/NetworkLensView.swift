@@ -323,7 +323,7 @@ private struct AllowedHostsSection: View {
             if trimmed == host { newHost = "" }
             mine = nil
         }
-        .onChange(of: newHost) { if store.sent(mine)?.isBusy != true { mine = nil } }
+        .onChange(of: newHost) { mine = nil }
     }
 
     private var trimmed: String { newHost.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -599,8 +599,8 @@ private struct PortsSection: View {
             if port == sentPort, opened?.kind == kind.kind { guestPort = "" }
             mine = nil
         }
-        .onChange(of: guestPort) { if store.sent(mine)?.isBusy != true { mine = nil } }
-        .onChange(of: kind) { if store.sent(mine)?.isBusy != true { mine = nil } }
+        .onChange(of: guestPort) { mine = nil }
+        .onChange(of: kind) { mine = nil }
     }
 
     private var port: UInt16? {

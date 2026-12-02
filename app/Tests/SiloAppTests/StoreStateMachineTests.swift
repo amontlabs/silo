@@ -1016,6 +1016,26 @@ final class Harness {
         #expect(h.store.actions.lastEnd(hostKey) == nil, "a refusal outlived the change it was about")
         #expect(h.store.actions.lastEnd(.port(9_999)) != nil, "an unrelated end was forgotten")
 
+        // A port refusal while opening goes once that port finishes opening, and a port_busy
+        // refusal on openPort goes once the blocking port is closed.
+        h.engine.autoFinish = false
+        let open = try h.engine.mutate(nil) { e throws(SiloError) in try e.openPort(c, 8080, .forward) }
+        let portId = try #require(open.port)
+        try await h.converge("port opening")
+        let closeWhileOpening = try started(h.store.submit(.closePort(port: portId)))
+        let openBusy = try started(h.store.submit(.openPort(computer: c, guestPort: 8080, kind: .forward)))
+        try await h.eventually("port refusals") { endOf(h, closeWhileOpening) != nil && endOf(h, openBusy) != nil }
+        #expect(h.store.actions.lastEnd(.port(portId)) != nil)
+        #expect(h.store.actions.lastEnd(.newPort(computer: c, guestPort: 8080)) != nil)
+        h.engine.finishAll()
+        try await h.converge("port open")
+        #expect(h.store.actions.lastEnd(.port(portId)) == nil, "port refusal outlived port becoming open")
+        #expect(h.store.actions.lastEnd(.newPort(computer: c, guestPort: 8080)) != nil)
+        _ = try h.engine.mutate(nil) { e throws(SiloError) in try e.closePort(portId) }
+        h.engine.finishAll()
+        try await h.converge("port closed")
+        #expect(h.store.actions.lastEnd(.newPort(computer: c, guestPort: 8080)) == nil, "openPort refusal outlived port removal")
+
         // An action that ends on the state that changes its thing keeps that end.
         h.engine.autoFinish = true
         h.engine.locked { h.engine.armOutcomeUnknown = true }

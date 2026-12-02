@@ -375,8 +375,7 @@ final class FakeEngine: @unchecked Sendable {
             if client.closing {
                 closesQueued += 1
                 cond.broadcast()
-                let deadline = Date().addingTimeInterval(5)
-                while client.closing, cond.wait(until: deadline) {}
+                while client.closing { cond.wait() }
                 closesQueued -= 1
                 return
             }

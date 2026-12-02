@@ -251,13 +251,7 @@ private struct WorkspaceBusyPill: View {
 
     private var title: String? {
         guard store.computerIsHeld(computer.id) else { return nil }
-        if let op = computer.op {
-            return store.projection?.operation(op)?.kind.workspaceBusyTitle ?? computer.state.title
-        }
-        if let action = store.actions[.computer(computer.id)] {
-            return action.isUnknown ? "Outcome unknown" : action.kind.progressText
-        }
-        return computer.state.title
+        return store.computerBusyTitle(computer)
     }
 }
 

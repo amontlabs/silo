@@ -246,7 +246,7 @@ private struct DeckComputerRow: View {
                 if busy {
                     EngineBusyMark(connected: store.connectionState.isConnected, size: 10, color: palette.ink2)
                         .frame(width: Metrics.compactHeight, height: Metrics.compactHeight)
-                        .help(store.actions[.computer(id)]?.kind.progressText ?? computer.state.title)
+                        .help(store.computerBusyTitle(computer))
                 } else if store.connectionState.isLive, asking == nil {
                     switch computer.state {
                     case .stopped:
