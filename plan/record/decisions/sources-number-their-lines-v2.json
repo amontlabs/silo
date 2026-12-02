@@ -9,5 +9,6 @@
   ],
   "replaces": [
     "sources-number-their-lines"
-  ]
+  ],
+  "verdict": "take"
 }
