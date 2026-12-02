@@ -307,8 +307,8 @@ struct PeerSwitcherLayer: View {
             return .handled
         }
         // A computer added or dropped while the list is open leaves the cursor on the computer
-        // it was on.
-        .onChange(of: ids) { previous, ids in cursor = cursor?.reconciled(with: ids, previous: previous) }
+        // it was on; when that computer is dropped, no row is picked.
+        .onChange(of: ids) { _, ids in cursor = cursor?.reconciled(with: ids) }
         .onAppear {
             cursor = store.activeComputerId.flatMap { ids.contains($0) ? .computer($0) : nil }
             focused = true
@@ -414,19 +414,10 @@ enum SwitcherCursor: Equatable {
         return rows[min(max(index + delta, 0), rows.count - 1)]
     }
 
-    func move(delta: Int, in ids: [UInt64]) -> SwitcherCursor {
-        Self.move(self, delta: delta, in: ids)
-    }
-
-    /// This cursor once the list went from `previous` to `ids`. It stays on its computer while that
-    /// computer is listed. When it was dropped, it goes to the first computer that came after it
-    /// and is still listed, else to the last before it, else to the row that makes one.
-    func reconciled(with ids: [UInt64], previous: [UInt64]) -> SwitcherCursor {
+    /// This cursor once the list shows `ids`: on its computer while that computer is listed,
+    /// and `nil` once it was dropped, so Return opens nothing the person did not pick.
+    func reconciled(with ids: [UInt64]) -> SwitcherCursor? {
         guard case .computer(let id) = self, !ids.contains(id) else { return self }
-        let kept = Set(ids)
-        guard let index = previous.firstIndex(of: id) else { return ids.first.map(SwitcherCursor.computer) ?? .newComputer }
-        if let after = previous[(index + 1)...].first(where: kept.contains) { return .computer(after) }
-        if let before = previous[..<index].last(where: kept.contains) { return .computer(before) }
-        return .newComputer
+        return nil
     }
 }

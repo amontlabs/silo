@@ -11,8 +11,9 @@ struct DiffPaneView: View {
     let computerId: UInt64
     let scope: ComputerScope
 
-    /// The pair picked in Live. `nil` until one is picked, and then the latest two are compared.
-    @State private var livePick: LiveDiffPair?
+    /// The ends picked in Live. An end not picked follows the checkpoints: `to` the newest,
+    /// `from` the one before `to`.
+    @State private var livePick = LiveDiffPick()
     @State private var selectedPath: String?
     @Environment(\.palette) private var palette
 
@@ -36,7 +37,7 @@ struct DiffPaneView: View {
             await store.loadDiff(key)
         }
         .onChange(of: key) { selectedPath = nil }
-        .onChange(of: order) { _, order in livePick = livePick?.reconciled(with: order) }
+        .onChange(of: order) { _, order in livePick = livePick.reconciled(with: order) }
     }
 
     // MARK: Which checkpoints
@@ -63,7 +64,7 @@ struct DiffPaneView: View {
             guard let from = span.from ?? WorkspaceScoping.previousCheckpoint(before: span.to, store: store, computer: computerId) else { return nil }
             return (from, span.to)
         case .live:
-            guard let pair = LiveDiffPair.shown(picked: livePick, in: order) else { return nil }
+            guard let pair = livePick.resolved(in: order) else { return nil }
             return (pair.from, pair.to)
         }
     }
@@ -248,7 +249,7 @@ private struct DiffHeader: View {
     let rows: [CheckpointRow]
     let pair: (from: UInt64, to: UInt64)?
     let diffRows: [DiffRow]?
-    @Binding var livePick: LiveDiffPair?
+    @Binding var livePick: LiveDiffPick
 
     @Environment(\.palette) private var palette
 
@@ -265,12 +266,12 @@ private struct DiffHeader: View {
                         .foregroundStyle(palette.ink)
                 }
             case .live:
-                let shown = LiveDiffPair.shown(picked: livePick, in: order)
+                let shown = livePick.resolved(in: order)
                 DiffCheckpointPicker(
                     title: "From", value: shown?.from, checkpoints: rows,
-                    choices: shown.map { Set($0.fromChoices(in: order)) } ?? []
+                    choices: Set(shown?.fromChoices(in: order) ?? [])
                 ) { from in
-                    livePick = shown.flatMap { LiveDiffPair(from: from, to: $0.to, in: order) } ?? livePick
+                    livePick = livePick.picking(from: from, in: order)
                 }
                 Image(systemName: "arrow.right")
                     .font(.system(size: 9, weight: .semibold))
@@ -278,9 +279,9 @@ private struct DiffHeader: View {
                     .accessibilityHidden(true)
                 DiffCheckpointPicker(
                     title: "To", value: shown?.to, checkpoints: rows.filter { $0.id != order.base },
-                    choices: shown.map { Set($0.toChoices(in: order)) } ?? []
+                    choices: shown == nil ? [] : Set(LiveDiffPick.toChoices(in: order))
                 ) { to in
-                    livePick = shown.flatMap { LiveDiffPair(from: $0.from, to: to, in: order) } ?? livePick
+                    livePick = livePick.picking(to: to, in: order)
                 }
             }
             Spacer(minLength: 8)
@@ -293,8 +294,7 @@ private struct DiffHeader: View {
     }
 }
 
-/// One end of the Live pair. A checkpoint that would put `from` at or after `to` is listed but
-/// cannot be picked.
+/// One end of the Live pair. A checkpoint that end cannot take is listed but cannot be picked.
 private struct DiffCheckpointPicker: View {
     let title: String
     let value: UInt64?
@@ -706,25 +706,9 @@ struct LiveDiffPair: Equatable {
         self.to = to
     }
 
-    /// The last checkpoint and the one before it, the pair Live shows until one is picked.
+    /// The last checkpoint and the one before it, the pair Live shows until an end is picked.
     static func latest(in order: Order) -> LiveDiffPair? {
-        let ids = order.ids
-        guard ids.count >= 2 else { return nil }
-        return LiveDiffPair(from: ids[ids.count - 2], to: ids[ids.count - 1], in: order)
-    }
-
-    /// The pair Live shows: the one picked, kept valid in `order`, or else the latest.
-    static func shown(picked: LiveDiffPair?, in order: Order) -> LiveDiffPair? {
-        picked?.reconciled(with: order) ?? latest(in: order)
-    }
-
-    /// This pair in a new order. It stays as it is while both ends exist in that order. When
-    /// `from` is gone, or no longer comes before `to`, `from` becomes the checkpoint just before
-    /// `to`. When `to` is gone, it is `nil`, and Live goes back to the latest pair.
-    func reconciled(with order: Order) -> LiveDiffPair? {
-        if let same = LiveDiffPair(from: from, to: to, in: order) { return same }
-        guard let toIndex = order.index(of: to), toIndex > 0 else { return nil }
-        return LiveDiffPair(from: order.ids[toIndex - 1], to: to, in: order)
+        LiveDiffPick().resolved(in: order)
     }
 
     /// What `from` can move to: every checkpoint before `to`.
@@ -732,10 +716,51 @@ struct LiveDiffPair: Equatable {
         guard let toIndex = order.index(of: to) else { return [] }
         return Array(order.ids[..<toIndex])
     }
+}
 
-    /// What `to` can move to: every checkpoint after `from`.
-    func toChoices(in order: Order) -> [UInt64] {
-        guard let fromIndex = order.index(of: from) else { return [] }
-        return Array(order.ids[(fromIndex + 1)...])
+/// The ends of the Live diff the person picked. An end left `nil` follows the checkpoints: `to`
+/// is the newest, so a new checkpoint moves it, and `from` is the one just before `to`.
+struct LiveDiffPick: Equatable {
+    var from: UInt64?
+    var to: UInt64?
+
+    /// The pair these picks show in `order`, always with `from` before `to`; `nil` only when
+    /// `order` holds fewer than two checkpoints. A picked `to` that is gone follows the newest
+    /// again, and a picked `from` that is gone or not before `to` becomes the one just before it.
+    func resolved(in order: Order) -> LiveDiffPair? {
+        let ids = order.ids
+        guard ids.count >= 2 else { return nil }
+        let toIndex = to.flatMap { order.index(of: $0) }.flatMap { $0 > 0 ? $0 : nil } ?? ids.count - 1
+        let fromIndex = from.flatMap { order.index(of: $0) }.flatMap { $0 < toIndex ? $0 : nil } ?? toIndex - 1
+        return LiveDiffPair(from: ids[fromIndex], to: ids[toIndex], in: order)
+    }
+
+    typealias Order = LiveDiffPair.Order
+
+    /// What `to` can be: every checkpoint with one before it.
+    static func toChoices(in order: Order) -> [UInt64] {
+        Array(order.ids.dropFirst())
+    }
+
+    /// `from` set to `id`. Picking the end already shown, or one not before `to`, changes nothing.
+    func picking(from id: UInt64, in order: Order) -> LiveDiffPick {
+        guard let shown = resolved(in: order), id != shown.from, shown.fromChoices(in: order).contains(id) else { return self }
+        return LiveDiffPick(from: id, to: to)
+    }
+
+    /// `to` set to `id`. When `from` would no longer come before it, `from` goes back to
+    /// following `to`. Picking the end already shown changes nothing.
+    func picking(to id: UInt64, in order: Order) -> LiveDiffPick {
+        guard let shown = resolved(in: order), id != shown.to, Self.toChoices(in: order).contains(id) else { return self }
+        let keepsFrom = LiveDiffPair(from: shown.from, to: id, in: order) != nil
+        return LiveDiffPick(from: keepsFrom ? from : nil, to: id)
+    }
+
+    /// These picks with every end no longer in `order` dropped, so it follows the checkpoints
+    /// again.
+    func reconciled(with order: Order) -> LiveDiffPick {
+        LiveDiffPick(
+            from: from.flatMap { order.index(of: $0) == nil ? nil : $0 },
+            to: to.flatMap { order.index(of: $0) == nil ? nil : $0 })
     }
 }

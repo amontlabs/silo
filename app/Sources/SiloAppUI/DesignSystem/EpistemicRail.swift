@@ -37,13 +37,16 @@ enum EpistemicRailGeometry {
     /// The diamond of an opinion, corner to corner, and the stroke it is drawn with.
     static let diamondSize: CGFloat = 6
     static let diamondStroke: CGFloat = 1.25
-    /// The line above and below the diamond, its share of the rail's color, and the clear space
-    /// it leaves around the diamond.
+    /// The line above and below the diamond, and the clear space it leaves around the diamond.
     static let stemWidth: CGFloat = 1
-    static let stemOpacity: Double = 0.35
     static let stemGap: CGFloat = 2.5
 
-    /// The clear break in the middle of a gap's rail.
+    /// The stem's share of the rail's color: faint beside the diamond, and stronger under
+    /// Increase Contrast so it still reads.
+    static func stemOpacity(highContrast: Bool) -> Double { highContrast ? 0.7 : 0.35 }
+
+    /// The clear break in the middle of a gap's rail. A short rail breaks for a third of its
+    /// height, so each piece stays longer than a report's dot.
     static let gapBreak: CGFloat = 8
 
     /// What to draw for one rail: rectangles to fill in the rail's color, stems to fill at
@@ -73,11 +76,10 @@ enum EpistemicRailGeometry {
     }
 
     /// The rail of a gap: a line broken in its middle, as the record is. Its two pieces run to
-    /// both ends, so it never reads as the solid line of a fact, whatever the colors. A rail too
-    /// short to hold the break keeps one dot at each end and still never closes.
+    /// both ends, so it never reads as the solid line of a fact, whatever the colors.
     static func gapRects(height: CGFloat) -> [CGRect] {
         let x = (width - lineWidth) / 2
-        let piece = max((height - gapBreak) / 2, min(dotSize, height / 3))
+        let piece = (height - min(gapBreak, height / 3)) / 2
         guard piece > 0 else { return [] }
         return [
             CGRect(x: x, y: 0, width: lineWidth, height: piece),
@@ -129,7 +131,7 @@ enum EpistemicRailGeometry {
     }
 
     /// Draws one rail into the current AppKit graphics context, for cells that are not SwiftUI.
-    static func draw(_ style: RailStyle, color: NSColor, in bounds: NSRect) {
+    static func draw(_ style: RailStyle, color: NSColor, stemOpacity: Double, in bounds: NSRect) {
         let shapes = shapes(style, height: bounds.height)
         color.setFill()
         for rect in shapes.fills { NSBezierPath(rect: rect.offsetBy(dx: bounds.minX, dy: bounds.minY)).fill() }
@@ -157,11 +159,12 @@ struct EpistemicRail: View {
     var body: some View {
         let spec = EpistemicVisualSpec.of(kind)
         let color = palette.railSwatch(kind, alert: alert).color
+        let stemOpacity = EpistemicRailGeometry.stemOpacity(highContrast: palette.highContrast)
         Canvas { context, size in
             let shapes = EpistemicRailGeometry.shapes(spec.railStyle, height: size.height)
             for rect in shapes.fills { context.fill(Path(rect), with: .color(color)) }
             for rect in shapes.stems {
-                context.fill(Path(rect), with: .color(color.opacity(EpistemicRailGeometry.stemOpacity)))
+                context.fill(Path(rect), with: .color(color.opacity(stemOpacity)))
             }
             if let diamond = shapes.diamond {
                 context.stroke(

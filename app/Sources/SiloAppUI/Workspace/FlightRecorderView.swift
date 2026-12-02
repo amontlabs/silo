@@ -237,7 +237,7 @@ struct FlightRecorderView: View {
             RecorderSubBar(store: store, computerId: computerId, pill: $pill, search: $search, counts: model.counts, state: span.state)
             Hairline()
             if log != nil, let error = span.state?.error {
-                RecordStaleBand(error: error) {
+                RecordStaleBand(error: error, isReading: span.state?.isLoading == true, canRetry: span.isConnected) {
                     Task { await store.loadRecords(computer: computerId, full: true) }
                 }
             }
@@ -555,9 +555,13 @@ struct RecorderModel: Sendable {
 // MARK: Sub-bar
 
 /// The band under the sub-bar when reading the record again failed and the lines kept are from
-/// the last read that worked: it says so, gives the error, and offers to read again.
+/// the last read that worked: it says so, gives the error in full, and offers to read again
+/// while the engine is connected.
 private struct RecordStaleBand: View {
     let error: SiloError
+    /// A read is under way, so Try again waits for it.
+    let isReading: Bool
+    let canRetry: Bool
     let retry: @MainActor () -> Void
 
     @Environment(\.palette) private var palette
@@ -577,12 +581,15 @@ private struct RecordStaleBand: View {
                 Text(error.userMessage)
                     .font(.silo(.small))
                     .foregroundStyle(palette.ink2)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                    .lineLimit(2...3)
+                    .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 8)
-                ActionButton(title: "Try again", role: .secondary, size: .compact, action: retry)
+                if canRetry {
+                    ActionButton(title: "Try again", role: .secondary, size: .compact, isBusy: isReading, action: retry)
+                }
             }
             .padding(.horizontal, WorkspaceMetrics.gutter)
+            .padding(.vertical, 4)
             .frame(minHeight: Metrics.rowHeight + 4)
             .background(palette.crimsonWash)
             Hairline()
@@ -1375,7 +1382,9 @@ private final class RecorderCellView: NSView {
 
     func configure(_ item: RecorderModel.DisplayRow, palette: Palette) {
         let kind = item.kind
-        rail.set(style: item.railStyle, color: palette.railSwatch(kind, alert: item.isAlert).nsColor, tip: item.railTip)
+        rail.set(
+            style: item.railStyle, color: palette.railSwatch(kind, alert: item.isAlert).nsColor,
+            stemOpacity: EpistemicRailGeometry.stemOpacity(highContrast: palette.highContrast), tip: item.railTip)
 
         timeField.stringValue = item.clock
         timeField.textColor = palette.nsInk2
@@ -1457,22 +1466,24 @@ private final class RecorderTextField: NSTextField {
 private final class RecorderRailView: NSView {
     private var style: RailStyle?
     private var color: NSColor = .clear
+    private var stemOpacity: Double = 0
 
     override var isFlipped: Bool { true }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
-    func set(style: RailStyle, color: NSColor, tip: String) {
-        guard style != self.style || color != self.color else { return }
+    func set(style: RailStyle, color: NSColor, stemOpacity: Double, tip: String) {
+        guard style != self.style || color != self.color || stemOpacity != self.stemOpacity else { return }
         self.style = style
         self.color = color
+        self.stemOpacity = stemOpacity
         toolTip = tip
         needsDisplay = true
     }
 
     override func draw(_ dirtyRect: NSRect) {
         guard let style else { return }
-        EpistemicRailGeometry.draw(style, color: color, in: bounds)
+        EpistemicRailGeometry.draw(style, color: color, stemOpacity: stemOpacity, in: bounds)
     }
 }
 

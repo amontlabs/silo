@@ -1,5 +1,6 @@
 import CoreGraphics
 import SiloAppCore
+import SwiftUI
 import Testing
 
 @testable import SiloAppUI
@@ -62,6 +63,27 @@ struct EpistemicRailGeometryTests {
         #expect(opinion.stems.count == 2)
     }
 
+    /// On a short rail each piece of a gap stays longer than a report's dot, so the two never
+    /// look alike.
+    @Test(arguments: [10, 12, 16, 24, 48] as [CGFloat])
+    func aGapsPiecesOutgrowAReportsDots(height: CGFloat) {
+        let gap = EpistemicRailGeometry.shapes(.gap, height: height)
+        #expect(gap.fills.count == 2)
+        #expect(gap.fills.allSatisfy { $0.height > EpistemicRailGeometry.dotSize })
+        #expect(gap != EpistemicRailGeometry.shapes(.fact, height: height))
+        #expect(gap != EpistemicRailGeometry.shapes(.report, height: height))
+    }
+
+    /// Under Increase Contrast an opinion's diamond is solid indigo and its stem stronger.
+    @Test func anOpinionReadsUnderIncreaseContrast() {
+        for scheme in [ColorScheme.light, .dark] {
+            let strong = Palette(scheme: scheme, highContrast: true)
+            #expect(strong.railSwatch(.opinion).alpha == 1)
+            #expect(strong.railSwatch(.opinion).hex == Palette(scheme: scheme).swatch(.opinion).hex)
+        }
+        #expect(EpistemicRailGeometry.stemOpacity(highContrast: true) > EpistemicRailGeometry.stemOpacity(highContrast: false))
+    }
+
     @Test func everyRailStaysInItsColumn() {
         for kind in [EpistemicKind.fact, .report, .opinion, .gap] {
             for height in Self.heights {
@@ -90,11 +112,11 @@ struct LiveDiffPairTests {
         #expect(LiveDiffPair(from: 3, to: 99, in: Self.order) == nil)
     }
 
-    @Test func theLatestTwoByDefault() {
+    @Test func theLatestTwoUntilAnEndIsPicked() {
         #expect(LiveDiffPair.latest(in: Self.order) == LiveDiffPair(from: 8, to: 13, in: Self.order))
-        #expect(LiveDiffPair.latest(in: .init(base: nil, checkpoints: [3])) == nil)
-        #expect(LiveDiffPair.latest(in: .init(base: nil, checkpoints: [])) == nil)
-        #expect(LiveDiffPair.shown(picked: nil, in: Self.order) == LiveDiffPair.latest(in: Self.order))
+        #expect(LiveDiffPick().resolved(in: Self.order) == LiveDiffPair.latest(in: Self.order))
+        #expect(LiveDiffPick().resolved(in: .init(base: nil, checkpoints: [3])) == nil)
+        #expect(LiveDiffPick().resolved(in: .init(base: nil, checkpoints: [])) == nil)
     }
 
     /// A fork's first checkpoint is compared with the one it was forked from, which can only be
@@ -103,71 +125,82 @@ struct LiveDiffPairTests {
         let fork = LiveDiffPair.Order(base: 2, checkpoints: [7])
         #expect(LiveDiffPair.latest(in: fork) == LiveDiffPair(from: 2, to: 7, in: fork))
         #expect(LiveDiffPair(from: 7, to: 2, in: fork) == nil)
-        let pair = LiveDiffPair(from: 2, to: 7, in: fork)
-        #expect(pair?.toChoices(in: fork) == [7])
-        #expect(pair?.fromChoices(in: fork) == [2])
+        #expect(LiveDiffPick.toChoices(in: fork) == [7])
+        #expect(LiveDiffPick(from: nil, to: 2).resolved(in: fork) == LiveDiffPair(from: 2, to: 7, in: fork))
     }
 
-    @Test func thePickersOfferOnlyValidEnds() throws {
-        let pair = try #require(LiveDiffPair(from: 5, to: 8, in: Self.order))
-        #expect(pair.fromChoices(in: Self.order) == [3, 5])
-        #expect(pair.toChoices(in: Self.order) == [8, 13])
-        for from in pair.fromChoices(in: Self.order) {
-            #expect(LiveDiffPair(from: from, to: pair.to, in: Self.order) != nil)
-        }
-        for to in pair.toChoices(in: Self.order) {
-            #expect(LiveDiffPair(from: pair.from, to: to, in: Self.order) != nil)
-        }
+    /// From the default pair `#8 → #13`, To can go back to `#5` straight away, and From slides
+    /// to `#3`, the one before it.
+    @Test func toCanPickAnOlderCheckpointAndFromSlidesBeforeIt() {
+        #expect(LiveDiffPick.toChoices(in: Self.order) == [5, 8, 13])
+        let pick = LiveDiffPick().picking(to: 5, in: Self.order)
+        #expect(pick.resolved(in: Self.order) == LiveDiffPair(from: 3, to: 5, in: Self.order))
+        let pinnedFrom = LiveDiffPick(from: 8, to: nil).picking(to: 5, in: Self.order)
+        #expect(pinnedFrom.resolved(in: Self.order) == LiveDiffPair(from: 3, to: 5, in: Self.order))
+        let keptFrom = LiveDiffPick(from: 3, to: nil).picking(to: 8, in: Self.order)
+        #expect(keptFrom.resolved(in: Self.order) == LiveDiffPair(from: 3, to: 8, in: Self.order))
     }
 
-    @Test func aPairKeepsItsEndsWhileTheyExist() throws {
-        let pair = try #require(LiveDiffPair(from: 3, to: 8, in: Self.order))
-        let added = LiveDiffPair.Order(base: nil, checkpoints: [3, 4, 5, 8, 13, 21])
-        #expect(pair.reconciled(with: added) == pair)
-        let otherDropped = LiveDiffPair.Order(base: nil, checkpoints: [3, 8])
-        #expect(pair.reconciled(with: otherDropped) == pair)
+    @Test func fromOffersOnlyCheckpointsBeforeTo() throws {
+        let shown = try #require(LiveDiffPick(from: nil, to: 8).resolved(in: Self.order))
+        #expect(shown.fromChoices(in: Self.order) == [3, 5])
+        let pick = LiveDiffPick(from: nil, to: 8)
+        #expect(pick.picking(from: 13, in: Self.order) == pick)
+        #expect(pick.picking(from: 8, in: Self.order) == pick)
     }
 
-    @Test func aDroppedFromBecomesTheOneBeforeTo() throws {
-        let pair = try #require(LiveDiffPair(from: 3, to: 8, in: Self.order))
-        let dropped = LiveDiffPair.Order(base: nil, checkpoints: [5, 8, 13])
-        #expect(pair.reconciled(with: dropped) == LiveDiffPair(from: 5, to: 8, in: dropped))
-        let alone = LiveDiffPair.Order(base: nil, checkpoints: [8, 13])
-        #expect(pair.reconciled(with: alone) == nil)
-        #expect(LiveDiffPair.shown(picked: pair, in: alone) == LiveDiffPair(from: 8, to: 13, in: alone))
+    /// Picking only From leaves To on the newest, so a new checkpoint moves it.
+    @Test func aNewCheckpointMovesAToThatWasNotPicked() {
+        let pick = LiveDiffPick().picking(from: 3, in: Self.order)
+        #expect(pick == LiveDiffPick(from: 3, to: nil))
+        let grown = LiveDiffPair.Order(base: nil, checkpoints: [3, 5, 8, 13, 21])
+        #expect(pick.resolved(in: grown) == LiveDiffPair(from: 3, to: 21, in: grown))
     }
 
-    @Test func aDroppedToGoesBackToTheLatest() throws {
-        let pair = try #require(LiveDiffPair(from: 3, to: 8, in: Self.order))
-        let dropped = LiveDiffPair.Order(base: nil, checkpoints: [3, 5, 13])
-        #expect(pair.reconciled(with: dropped) == nil)
-        #expect(LiveDiffPair.shown(picked: pair, in: dropped) == LiveDiffPair(from: 5, to: 13, in: dropped))
+    @Test func aNewCheckpointLeavesAPickedTo() {
+        let pick = LiveDiffPick().picking(to: 8, in: Self.order)
+        let grown = LiveDiffPair.Order(base: nil, checkpoints: [3, 5, 8, 13, 21])
+        #expect(pick.resolved(in: grown) == LiveDiffPair(from: 5, to: 8, in: grown))
     }
 
-    @Test func aReorderedPairIsRepairedNeverReversed() throws {
-        let pair = try #require(LiveDiffPair(from: 3, to: 8, in: Self.order))
+    /// Picking the value already shown pins nothing.
+    @Test func pickingTheShownEndChangesNothing() {
+        #expect(LiveDiffPick().picking(from: 8, in: Self.order) == LiveDiffPick())
+        #expect(LiveDiffPick().picking(to: 13, in: Self.order) == LiveDiffPick())
+    }
+
+    @Test func droppedEndsFollowTheCheckpointsAgain() {
+        let pick = LiveDiffPick(from: 3, to: 8)
+        let fromDropped = LiveDiffPair.Order(base: nil, checkpoints: [5, 8, 13])
+        #expect(pick.resolved(in: fromDropped) == LiveDiffPair(from: 5, to: 8, in: fromDropped))
+        #expect(pick.reconciled(with: fromDropped) == LiveDiffPick(from: nil, to: 8))
+        let toDropped = LiveDiffPair.Order(base: nil, checkpoints: [3, 5, 13])
+        #expect(pick.resolved(in: toDropped) == LiveDiffPair(from: 3, to: 13, in: toDropped))
+        #expect(pick.reconciled(with: toDropped) == LiveDiffPick(from: 3, to: nil))
         let reordered = LiveDiffPair.Order(base: nil, checkpoints: [5, 8, 3, 13])
-        #expect(pair.reconciled(with: reordered) == LiveDiffPair(from: 5, to: 8, in: reordered))
+        #expect(pick.resolved(in: reordered) == LiveDiffPair(from: 5, to: 8, in: reordered))
         let toFirst = LiveDiffPair.Order(base: nil, checkpoints: [8, 3, 5, 13])
-        #expect(pair.reconciled(with: toFirst) == nil)
-        #expect(LiveDiffPair.shown(picked: pair, in: toFirst) == LiveDiffPair(from: 5, to: 13, in: toFirst))
+        #expect(pick.resolved(in: toFirst) == LiveDiffPair(from: 3, to: 13, in: toFirst))
     }
 
-    /// Every pair any change of the checkpoints can leave is one the order allows.
-    @Test func noChangeLeavesAnInvalidPair() {
+    /// Every pick, in any order of checkpoints, shows a pair the order allows or none when it
+    /// holds fewer than two.
+    @Test func noPickResolvesToAnInvalidPair() {
         let orders: [[UInt64]] = [[], [1], [1, 2], [2, 1], [1, 2, 3], [3, 2, 1], [1, 3], [2, 3, 4], [4]]
-        for before in orders {
-            let old = LiveDiffPair.Order(base: nil, checkpoints: before)
-            for from in before {
-                for to in before {
-                    guard let pair = LiveDiffPair(from: from, to: to, in: old) else { continue }
-                    for after in orders {
-                        let new = LiveDiffPair.Order(base: nil, checkpoints: after)
-                        if let shown = LiveDiffPair.shown(picked: pair, in: new) {
-                            let fromIndex = new.index(of: shown.from)
-                            let toIndex = new.index(of: shown.to)
-                            #expect(fromIndex != nil && toIndex != nil)
-                            #expect((fromIndex ?? 0) < (toIndex ?? 0))
+        let ends: [UInt64?] = [nil, 1, 2, 3, 4, 9]
+        for ids in orders {
+            let order = LiveDiffPair.Order(base: nil, checkpoints: ids)
+            for from in ends {
+                for to in ends {
+                    let pick = LiveDiffPick(from: from, to: to)
+                    let shown = pick.resolved(in: order)
+                    #expect((shown == nil) == (ids.count < 2))
+                    if let shown {
+                        #expect(LiveDiffPair(from: shown.from, to: shown.to, in: order) == shown)
+                    }
+                    for id in ids {
+                        for picked in [pick.picking(from: id, in: order), pick.picking(to: id, in: order)] {
+                            #expect((picked.resolved(in: order) == nil) == (ids.count < 2))
                         }
                     }
                 }
@@ -197,35 +230,38 @@ struct SwitcherCursorTests {
             seen.append(cursor!)
         }
         #expect(seen == [.computer(10), .computer(20), .computer(30), .newComputer, .newComputer])
-        #expect(SwitcherCursor.computer(10).move(delta: -1, in: Self.ids) == .computer(10))
-        #expect(SwitcherCursor.newComputer.move(delta: -1, in: Self.ids) == .computer(30))
+        #expect(SwitcherCursor.move(.computer(10), delta: -1, in: Self.ids) == .computer(10))
+        #expect(SwitcherCursor.move(.newComputer, delta: -1, in: Self.ids) == .computer(30))
         #expect(SwitcherCursor.move(nil, delta: -1, in: Self.ids) == .newComputer)
     }
 
     @Test func withNoComputerOnlyNewComputerIsThere() {
         #expect(SwitcherCursor.move(nil, delta: 1, in: []) == .newComputer)
-        #expect(SwitcherCursor.newComputer.move(delta: -1, in: []) == .newComputer)
+        #expect(SwitcherCursor.move(.newComputer, delta: -1, in: []) == .newComputer)
     }
 
     /// A computer added or dropped above the one picked leaves the cursor on the one picked,
     /// where an index would have slid onto its neighbor.
     @Test func aChangeAboveKeepsTheComputerPicked() {
         let cursor = SwitcherCursor.computer(20)
-        #expect(cursor.reconciled(with: [5, 10, 20, 30], previous: Self.ids) == .computer(20))
-        #expect(cursor.reconciled(with: [20, 30], previous: Self.ids) == .computer(20))
-        #expect(cursor.reconciled(with: [30, 20, 10], previous: Self.ids) == .computer(20))
-        #expect(SwitcherCursor.newComputer.reconciled(with: [5], previous: Self.ids) == .newComputer)
+        #expect(cursor.reconciled(with: [5, 10, 20, 30]) == .computer(20))
+        #expect(cursor.reconciled(with: [20, 30]) == .computer(20))
+        #expect(cursor.reconciled(with: [30, 20, 10]) == .computer(20))
+        #expect(SwitcherCursor.newComputer.reconciled(with: [5]) == .newComputer)
     }
 
-    @Test func droppingThePickedComputerFallsToItsNeighbor() {
-        #expect(SwitcherCursor.computer(20).reconciled(with: [10, 30], previous: Self.ids) == .computer(30))
-        #expect(SwitcherCursor.computer(30).reconciled(with: [10, 20], previous: Self.ids) == .computer(20))
-        #expect(SwitcherCursor.computer(20).reconciled(with: [10], previous: Self.ids) == .computer(10))
-        #expect(SwitcherCursor.computer(20).reconciled(with: [], previous: Self.ids) == .newComputer)
+    /// When the computer picked is dropped no row is picked, so Return opens nothing, and the
+    /// arrows start again from the ends.
+    @Test func droppingThePickedComputerClearsTheCursor() {
+        let cursor = SwitcherCursor.computer(20).reconciled(with: [10, 30])
+        #expect(cursor == nil)
+        #expect(SwitcherCursor.move(cursor, delta: 1, in: [10, 30]) == .computer(10))
+        #expect(SwitcherCursor.move(cursor, delta: -1, in: [10, 30]) == .newComputer)
+        #expect(SwitcherCursor.computer(20).reconciled(with: []) == nil)
     }
 
     @Test func aStaleCursorMovesFromTheEnds() {
-        #expect(SwitcherCursor.computer(99).move(delta: 1, in: Self.ids) == .computer(10))
-        #expect(SwitcherCursor.computer(99).move(delta: -1, in: Self.ids) == .newComputer)
+        #expect(SwitcherCursor.move(.computer(99), delta: 1, in: Self.ids) == .computer(10))
+        #expect(SwitcherCursor.move(.computer(99), delta: -1, in: Self.ids) == .newComputer)
     }
 }
