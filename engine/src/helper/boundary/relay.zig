@@ -972,15 +972,16 @@ fn percentDecoded(text: []const u8, buf: []u8) ?[]const u8 {
     return buf[0..n];
 }
 
-/// The password of `Authorization: Basic <base64 of user:password>`, in `buf`.
-fn basicPassword(scheme: []const u8, token: []const u8, buf: []u8) ?[]const u8 {
-    if (!std.ascii.eqlIgnoreCase(scheme, "basic")) return null;
+const Basic = struct { user: []const u8, password: []const u8 };
+
+/// The user and password of `Authorization: Basic <base64 of user:password>`, in `buf`.
+fn basicOf(token: []const u8, buf: []u8) ?Basic {
     const dec = std.base64.standard.Decoder;
     const len = dec.calcSizeForSlice(token) catch return null;
     if (len > buf.len) return null;
     dec.decode(buf[0..len], token) catch return null;
     const colon = std.mem.findScalar(u8, buf[0..len], ':') orelse return null;
-    return buf[colon + 1 .. len];
+    return .{ .user = buf[0..colon], .password = buf[colon + 1 .. len] };
 }
 
 fn untilClose(kind: http1.BodyKind) bool {
@@ -1528,7 +1529,8 @@ const Exchange = struct {
             const name = h.name.of(head);
             for (credential_headers) |c_name| {
                 if (!headerNameIs(name, c_name)) continue;
-                if (!self.ownCredential(h.value.of(head))) return c_name;
+                const where: CredentialAt = if (std.mem.endsWith(u8, c_name, "authorization")) .authorization else .whole;
+                if (!self.ownCredential(h.value.of(head), where)) return c_name;
             }
             if (headerNameIs(name, "cookie")) {
                 // Some readers split cookies on `,` as well as `;`: each piece is one.
@@ -1541,7 +1543,7 @@ const Exchange = struct {
                         if (std.mem.eql(u8, std.mem.trim(u8, cookie[0..eq], " \t"), b)) break true;
                     } else false;
                     if (benign) continue;
-                    if (!self.ownCredential(cookie[@min(eq + 1, cookie.len)..])) return "cookie";
+                    if (!self.ownCredential(cookie[@min(eq + 1, cookie.len)..], .whole)) return "cookie";
                 }
             }
         }
@@ -1557,27 +1559,56 @@ const Exchange = struct {
                 if (!std.ascii.eqlIgnoreCase(name, p_name)) continue;
                 var value_buf: [512]u8 = undefined;
                 const value = percentDecoded(param[@min(eq + 1, param.len)..], &value_buf) orelse return "query";
-                if (!self.ownCredential(value)) return "query";
+                if (!self.ownCredential(value, .whole)) return "query";
             }
         }
         return null;
     }
 
-    fn ownCredential(self: *Exchange, value: []const u8) bool {
+    /// Where a credential sits: in `Authorization`, after a scheme, or alone, as a whole value.
+    const CredentialAt = enum { authorization, whole };
+
+    /// Schemes of `Authorization` that name no one: what follows is the whole credential.
+    const bare_schemes = [_][]const u8{ "bearer", "token", "apikey", "api-key", "bot", "oauth" };
+    /// Users of Basic that are no secret: a credential in the password goes with them.
+    const basic_users = [_][]const u8{ "", "x-access-token", "oauth2", "token", "api", "user" };
+
+    /// Whether `value` is exactly this computer's: a placeholder of a secret this connection may
+    /// swap here, alone, or in `Authorization` after a scheme that names no one, or as Basic's
+    /// password with a user that is no secret; or a token of one of its subscription sign-ins.
+    fn ownCredential(self: *Exchange, value: []const u8, where: CredentialAt) bool {
         const host = self.conn.host;
         const trimmed = std.mem.trim(u8, value, " \t");
-        // The value whole, or the token after a scheme (`Bearer <token>`), or the password of
-        // Basic: exactly a placeholder, never one among other bytes.
-        const sp = std.mem.findScalar(u8, trimmed, ' ');
-        const token = if (sp) |i| std.mem.trimStart(u8, trimmed[i + 1 ..], " ") else trimmed;
+        var token: ?[]const u8 = null;
         var basic_buf: [512]u8 = undefined;
-        const password: ?[]const u8 = if (sp) |i| basicPassword(trimmed[0..i], token, &basic_buf) else null;
         defer std.crypto.secureZero(u8, &basic_buf);
+        var basic: ?Basic = null;
+        switch (where) {
+            .whole => {},
+            .authorization => if (std.mem.findScalar(u8, trimmed, ' ')) |sp| {
+                const scheme = trimmed[0..sp];
+                const rest = trimmed[sp + 1 ..];
+                // One token after one space: anything more is not a credential of one piece.
+                if (std.mem.findAny(u8, rest, " \t") == null) {
+                    for (bare_schemes) |b| {
+                        if (std.ascii.eqlIgnoreCase(scheme, b)) token = rest;
+                    }
+                    if (std.ascii.eqlIgnoreCase(scheme, "basic")) basic = basicOf(rest, &basic_buf);
+                }
+            },
+        }
         for (self.secrets) |s| {
             if (!self.applied.cfg.holds(s) or !config.Config.inList(s.hosts, host)) continue;
-            if (std.mem.eql(u8, trimmed, s.placeholder) or std.mem.eql(u8, token, s.placeholder)) return true;
-            if (password) |p| {
-                if (std.mem.eql(u8, p, s.placeholder)) return true;
+            if (std.mem.eql(u8, trimmed, s.placeholder)) return true;
+            if (token) |t| {
+                if (std.mem.eql(u8, t, s.placeholder)) return true;
+            }
+            if (basic) |b| {
+                if (!std.mem.eql(u8, b.password, s.placeholder)) continue;
+                for (basic_users) |u| {
+                    if (std.mem.eql(u8, b.user, u)) return true;
+                }
+                if (std.mem.eql(u8, b.user, s.placeholder)) return true;
             }
         }
         const d = self.conn.shared.decoders orelse return false;
@@ -2464,6 +2495,16 @@ test "a limited computer sends a model host no credential but its own" {
         .{ .request = modelGet("cookie: __cf_bm=abc, sessionKey=foreign-cookie-xyz\r\n"), .sent = false },
         .{ .request = modelGet("cookie: a=PH-ant-0123456789abcd, sessionKey=foreign-cookie-xyz\r\n"), .sent = false },
         .{ .request = modelGet("x_api_key: foreign-token-xyz\r\n"), .sent = false },
+        // A placeholder after other bytes is only the program's own on Authorization, after a
+        // scheme that names no one.
+        .{ .request = modelGet("x-api-key: sk-ant-api03-ATTACKER PH-ant-0123456789abcd\r\n"), .sent = false },
+        .{ .request = modelGet("cookie: sessionKey=sk-ant-sid01-ATTACKER PH-ant-0123456789abcd\r\n"), .sent = false },
+        .{ .request = modelGet("authorization: Basic c2stQVRUQUNLRVI6UEgtYW50LTAxMjM0NTY3ODlhYmNk\r\n"), .sent = false },
+        .{ .request = modelGet("authorization: sk-ant-api03-ATTACKER PH-ant-0123456789abcd\r\n"), .sent = false },
+        .{ .request = modelGet("authorization: Bearer  extra PH-ant-0123456789abcd\r\n"), .sent = false },
+        .{ .request = modelGet("authorization: Bearer PH-ant-0123456789abcd\r\n"), .sent = true },
+        .{ .request = modelGet("authorization: Basic OlBILWFudC0wMTIzNDU2Nzg5YWJjZA==\r\n"), .sent = true },
+        .{ .request = modelGet("authorization: Basic eC1hY2Nlc3MtdG9rZW46UEgtYW50LTAxMjM0NTY3ODlhYmNk\r\n"), .sent = true },
         // A placeholder among other bytes is not the placeholder.
         .{ .request = modelGet("authorization: Bearer foreign-PH-ant-0123456789abcd\r\n"), .sent = false },
         .{ .request = modelGet("x-api-key: PH-ant-0123456789abcd\r\n"), .sent = true },

@@ -108,8 +108,8 @@ pub const Redactor = struct {
 
     /// The readers whose views are searched: one reader's, a second that reads an escape again
     /// inside the first's view, and a reader of hex.
-    const view_count = 3;
-    const view_options = [view_count]unescape.Options{ .{}, .{ .nest = true }, .{ .hex = true } };
+    const view_count = 4;
+    const view_options = [view_count]unescape.Options{ .{}, .{ .nest = true }, .{ .hex = true }, .{ .hex = true, .hex_odd = true } };
 
     /// One reader's view of the content and its search.
     const View = struct {

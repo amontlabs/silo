@@ -39,10 +39,24 @@ fn braces() [value.len * 6]u8 {
     return out;
 }
 
-fn echoes() [4][]const u8 {
+/// The value written `\u{0000073}…`: zeros before the digits, as JavaScript allows any number.
+fn zeroBraces() [value.len * 11]u8 {
+    var out: [value.len * 11]u8 = undefined;
+    for (value, 0..) |ch, i| {
+        _ = std.fmt.bufPrint(out[i * 11 ..][0..11], "\\u{{00000{x:0>2}}}", .{ch}) catch return out;
+    }
+    return out;
+}
+
+fn echoes() [7][]const u8 {
     const S = struct {
         const lower = hexOf(.lower, value);
         const upper = hexOf(.upper, value);
+        // An odd number of hex digits before the value's: its pairs start one digit in.
+        const odd = "f" ++ hexOf(.lower, value);
+        const odd3 = "abc" ++ hexOf(.upper, value);
+        const even = "ab" ++ hexOf(.lower, value);
+        var zeros: [value.len * 11]u8 = undefined;
         var mixed: [2 * value.len]u8 = undefined;
         comptime {
             std.debug.assert(!std.mem.eql(u8, &lower, &upper));
@@ -51,7 +65,8 @@ fn echoes() [4][]const u8 {
     };
     S.mixed = mixedHex();
     S.brace = braces();
-    return .{ &S.lower, &S.upper, &S.mixed, &S.brace };
+    S.zeros = zeroBraces();
+    return .{ &S.lower, &S.upper, &S.mixed, &S.brace, S.odd, S.odd3, &S.zeros };
 }
 
 fn setOf(mode: match.Mode) !match.Set {

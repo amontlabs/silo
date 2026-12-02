@@ -15,6 +15,9 @@ pub const Options = struct {
     /// in hex, whatever the case of its digits). A digit left alone before a byte that is no
     /// digit is a byte of the view as it is.
     hex: bool = false,
+    /// With `hex`: each run read from its second digit, its first a byte as it is, so a value
+    /// whose hex starts an odd number of digits into the run is read too.
+    hex_odd: bool = false,
 };
 
 /// Turns text into its view as it arrives. `out.view(byte, from, to, escaped)` gets each byte of
@@ -34,6 +37,8 @@ pub const Unescaper = struct {
     dropped_run: u32 = 0,
     /// The text ended: no byte comes after `buf`.
     final: bool = false,
+    /// The view of hex is inside a run of hex digits.
+    in_run: bool = false,
 
     pub const dropped_max = 16;
     /// The most bytes of text one byte of the view is read from: an escape read again inside the
@@ -116,9 +121,19 @@ pub const Unescaper = struct {
                 while (i + n < bytes.len and !std.ascii.isHex(bytes[i + n])) n += 1;
                 if (n > 0) {
                     u.emitRun(bytes[i..][0..n], out);
+                    u.in_run = false;
                     i += n;
                     continue;
                 }
+                if (u.opts.hex_odd and !u.in_run) {
+                    // The run's first digit, as it is: the pairs start after it.
+                    u.in_run = true;
+                    out.view(bytes[i], u.start, u.start + 1, false);
+                    u.start += 1;
+                    i += 1;
+                    continue;
+                }
+                u.in_run = true;
                 u.buf[0] = bytes[i];
                 u.len = 1;
                 i += 1;
@@ -311,9 +326,12 @@ pub const Unescaper = struct {
                         // JavaScript's `\u{1F600}`: one to six digits between braces.
                         if (b.len < 3) return .more;
                         if (b[2] == '{') {
+                            // Any number of zeros before the digits, as JavaScript reads it, as
+                            // far as one escape is held (`buf_len`); then at most six digits.
                             var cp: u32 = 0;
+                            var digits: usize = 0;
                             var k: usize = 3;
-                            while (k < b.len and k < 10) : (k += 1) {
+                            while (k < b.len) : (k += 1) {
                                 if (b[k] == '}') {
                                     if (k == 3 or cp > 0x10FFFF) return .raw;
                                     const point: u21 = @intCast(cp);
@@ -322,9 +340,11 @@ pub const Unescaper = struct {
                                     return utf8(point, used) orelse .raw;
                                 }
                                 const d = std.fmt.charToDigit(b[k], 16) catch return .raw;
+                                if (digits > 0 or d != 0) digits += 1;
+                                if (digits > 6) return .raw;
                                 cp = cp * 16 + d;
                             }
-                            return if (k == 10) .raw else .more;
+                            return if (k + 1 >= buf_len) .raw else .more;
                         }
                         if (b.len < 6) return .more;
                         const hi = hexByte(b[2], b[3]) orelse return .raw;

@@ -42,6 +42,8 @@ pub const Guard = struct {
     esc2: escaped.Detector,
     /// The decoded copy as a reader of hex reads it: a value echoed in hex, in either case.
     hex: escaped.Detector,
+    /// The same, its pairs read one digit later.
+    hex_odd: escaped.Detector,
     scratch: []u8,
     cut: Cut = .none,
 
@@ -60,8 +62,10 @@ pub const Guard = struct {
         errdefer esc2.deinit(gpa);
         var hex = try escaped.Detector.init(gpa, set, .{ .hex = true });
         errdefer hex.deinit(gpa);
+        var hex_odd = try escaped.Detector.init(gpa, set, .{ .hex = true, .hex_odd = true });
+        errdefer hex_odd.deinit(gpa);
         const scratch = try gpa.alloc(u8, scratch_len);
-        return .{ .dec = dec, .det = det, .raw = raw, .esc = esc, .esc2 = esc2, .hex = hex, .scratch = scratch };
+        return .{ .dec = dec, .det = det, .raw = raw, .esc = esc, .esc2 = esc2, .hex = hex, .hex_odd = hex_odd, .scratch = scratch };
     }
 
     pub fn deinit(g: *Guard, gpa: std.mem.Allocator) void {
@@ -72,6 +76,7 @@ pub const Guard = struct {
         g.esc.deinit(gpa);
         g.esc2.deinit(gpa);
         g.hex.deinit(gpa);
+        g.hex_odd.deinit(gpa);
         g.det.deinit(gpa);
         g.dec.deinit();
         g.* = undefined;
@@ -89,7 +94,7 @@ pub const Guard = struct {
 
     pub fn content(g: *Guard, bytes: []const u8, sink: anytype) void {
         if (g.isCut()) return;
-        var tee: Tee(@TypeOf(sink)) = .{ .det = &g.det, .esc = &g.esc, .esc2 = &g.esc2, .hex = &g.hex, .sink = sink };
+        var tee: Tee(@TypeOf(sink)) = .{ .det = &g.det, .esc = &g.esc, .esc2 = &g.esc2, .hex = &g.hex, .hex_odd = &g.hex_odd, .sink = sink };
         g.dec.feed(bytes, g.scratch, &tee) catch |err| {
             g.cut = switch (err) {
                 error.TooLarge => .too_large,
@@ -98,7 +103,7 @@ pub const Guard = struct {
             return;
         };
         g.raw.feed(bytes);
-        if (g.det.found.count() > 0 or g.esc.foundAny() or g.esc2.foundAny() or g.hex.foundAny() or g.raw.found.count() > 0) g.cut = .value_found;
+        if (g.det.found.count() > 0 or g.esc.foundAny() or g.esc2.foundAny() or g.hex.foundAny() or g.hex_odd.foundAny() or g.raw.found.count() > 0) g.cut = .value_found;
     }
 
     fn Tee(comptime Sink: type) type {
@@ -107,12 +112,14 @@ pub const Guard = struct {
             esc: *escaped.Detector,
             esc2: *escaped.Detector,
             hex: *escaped.Detector,
+            hex_odd: *escaped.Detector,
             sink: Sink,
             pub fn plain(t: *@This(), bytes: []const u8) void {
                 t.det.feed(bytes);
                 t.esc.feed(bytes);
                 t.esc2.feed(bytes);
                 t.hex.feed(bytes);
+                t.hex_odd.feed(bytes);
                 t.sink.plain(bytes);
             }
         };
@@ -120,7 +127,7 @@ pub const Guard = struct {
 
     pub fn verdict(g: *const Guard) Verdict {
         if (g.isCut()) return .cut;
-        return if (g.det.pending() or g.raw.pending() or g.esc.pending() or g.esc2.pending() or g.hex.pending()) .hold else .forward;
+        return if (g.det.pending() or g.raw.pending() or g.esc.pending() or g.esc2.pending() or g.hex.pending() or g.hex_odd.pending()) .hold else .forward;
     }
 
     /// The reply's content ended. What was held goes on, unless the reply is cut. A coded stream
@@ -132,7 +139,8 @@ pub const Guard = struct {
             g.esc.finish();
             g.esc2.finish();
             g.hex.finish();
-            if (g.esc.foundAny() or g.esc2.foundAny() or g.hex.foundAny()) g.cut = .value_found;
+            g.hex_odd.finish();
+            if (g.esc.foundAny() or g.esc2.foundAny() or g.hex.foundAny() or g.hex_odd.foundAny()) g.cut = .value_found;
         }
         if (!g.isCut() and !g.dec.atEnd()) g.cut = .not_decodable;
         return if (g.isCut()) .cut else .forward;
