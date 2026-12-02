@@ -2,6 +2,7 @@
 - Nothing is built without a feature the owner took (`"verdict": "take"` in its file). A trial is not built: it is never merged.
 - Never write `verdict` by hand: `plan take` and `plan drop` do, on the owner's word. For an entry about how Silo is built, agents use `--by agents`, as `owners-part-on-engine` allows: the entry promises nothing, changes nothing the user sees or pays, sets no principle, property or word, a second agent in the role `judge` agrees with it on its own, and a check can show it holds. Agents never write a verdict on an entry the owner ruled; they add a decision that replaces it.
 - Make a bug visible before fixing it: a test or a trace shows it failing first. No fix from a guess.
+- Separate what you observed from the cause you infer (mark any untested cause unverified), and never call a bug or regression fixed until the failing check or measurement passes after the change.
 - For macOS app UI issues, run the built app with `SILO_TRACE` (`app/README.md`) and drive it through the `gui` role (LCU), never with synthetic in-process AppKit harnesses or `.o`-linked `swiftc` scripts; if LCU is unavailable or the issue does not appear after 2-3 tries, stop and hand the owner the `app/Scripts/launch-traced.sh` command to capture a trace on screen.
 - A failure you call already there is shown by the same test failing on the tree without your change.
 - A credential found in anything you read: stop, tell the owner, and copy it nowhere.

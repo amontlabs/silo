@@ -48,6 +48,7 @@ Discussing:
 Trials, for a question that building or measuring answers:
 - One agent builds or measures the smallest thing that answers it, on a branch `trial/<id>` that is never merged.
 - What it found goes in the entry's notes under "Found": the date, the machine, the numbers, what was not checked. Then the branch and its worktree are deleted.
+- Give raw counts (`k/N`) and before/after values (`a -> b`) on the same baseline alongside any percentage or multiplier; report regressions and unrun cases beside gains, never extrapolate a passing subset to failing ones, and never discount a measured regression with an unbuilt fix.
 - A trial decides nothing. It may change the answer the entry proposes; the owner still says yes or no.
 - Trials run in parallel and never wait for the owner.
 
