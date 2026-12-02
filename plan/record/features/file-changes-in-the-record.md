@@ -70,3 +70,20 @@ fits, as `<deep INODE>/…`; a file with no path from the root is named by its i
 
 **Every range is named.** A fact of blocks no file owns names every range. Today it names at most 16,
 and the others reach the matcher as nothing.
+
+## Protocol model
+
+Checked in `receipts-of-work`'s trial (spec `ReceiptLineage`, 2 December 2026): disk facts lag
+behind writes, a crash loses those in flight, the comparer gives them back after a `gap`, the disk
+source delivers in commit order, and a checkpoint's line goes where its moment is in the disk
+stream (facts of writes after the moment wait for the line). 287,021 distinct states, depth 20,
+zero dead actions. Planted faults caught: no flush barrier (`EndingAtExact`, 4 states: a
+checkpoint's disk holds a write its receipt does not); the barrier for everything in flight, not
+at the moment (6 states); a drop with no checkpoint first (`DroppedFullyReceipted`, 5 states).
+
+| TLA+ | Kind | Zig check that will enforce it |
+|---|---|---|
+| `FactsFromWrites` (facts only from writes that reached that disk, each once) | safety | `loop-sim` with the disk source |
+| `FactsLand` | liveness | `laws.zig`, with its number: every write's fact lands, or the comparer's, after a gap |
+| `EmitFact` in commit order, `Reconcile` after `Restart`'s gap | steps | `loop-sim`: the tap's stream struck at every call, then the comparer |
+| `HeldBackW` (a fact after the moment waits for the line) | step | `invariants.zig`: the disk source's number at the moment named by the checkpoint line |

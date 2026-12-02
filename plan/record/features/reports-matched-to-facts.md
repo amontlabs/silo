@@ -78,3 +78,43 @@ below it gave the expected verdict on all 12 synthetic runs. Before its port int
 - **Network facts.** A connection fact that arrives after a checkpoint's line, or whose report the
   ring lost, is placed by the boundary's own number at the checkpoint's moment; otherwise an honest
   connection is called "no report", the sign of a hidden act (TLC, 10 states).
+
+## Protocol model
+
+An agent's trial, 2 December 2026, on polarzero's Mac (16 cores, 64 GB), TLC 1.7.4 through
+`tools/tla/tlc -workers 4` (deadlock checking on; dead-action gate passed). Spec `MatcherRing`:
+Wave 3C's, merged with Wave 4H's network acts (a source port a restore takes back, facts from the
+boundary, the boundary in the barrier) and its progress properties; a checkpoint is now taken at a
+moment the guest runs past, and a fact's gap window starts at the kernel number at the moment of
+the last checkpoint, not at its line. Runs `R1` and a hostile `R2` (hides acts, claims `R1`'s
+files, floods the ring); a ring of one; restore with a save, ring drained and a new count; crash.
+Bounds: 2 acts, 2 checkpoints, 1 restore, 1 crash, 1 claim.
+
+352,042 distinct states (726,474 generated), graph depth 19, 2 min 29 s. Zero dead actions (16).
+Invariants `BooksBalance`, `EpistemicSeparation`, `HonestAttributed`, `HonestExact`,
+`InnocentNotFramed`; properties `AppendOnly`, `OpinionsFinal`, `ReceiptsStable`, `AllMatched`,
+`AttributedIfNoFault`, `OpsFinish`.
+
+Planted faults caught:
+- The window starting at the kernel number at the line (as Wave 3C's model had it):
+  `EpistemicSeparation`, 9 states. The moment at kernel number 0; `R1` writes a file (its report
+  fills the ring) and opens a connection (its report lost: gap at 1); the line is written at 2;
+  the connection's fact lands after the line, its window starts at 2 and misses the gap, and `R1`'s open
+  act is called "no report", the sign of a hidden one. With the window at the moment it is "gap".
+  This settles Wave 4H's unchecked item.
+- One count across a restore: `HonestAttributed`, 13 states.
+- An opinion before the ring drained: `EpistemicSeparation`, 4 states.
+- An unattributed act smeared onto the latest run: `EpistemicSeparation`, 6 states.
+
+| TLA+ | Kind | Zig check that will enforce it |
+|---|---|---|
+| `EpistemicSeparation` | safety | `matcher-sim` (new, `engine/sim/matcher_sim.zig`): the kernel ring as a bounded source, the disk source, the boundary and the comparer; a law per clause, each with a `Planted` fault |
+| `HonestAttributed`, `HonestExact` | safety | `matcher-sim`, honest runs, no gap in the window |
+| `InnocentNotFramed` | safety | `matcher-sim`, planted: one count across a restore |
+| `BooksBalance` (per run, unattributed, not matched yet) | safety | `matcher-sim` receipt law |
+| `AppendOnly`, `OpinionsFinal`, `ReceiptsStable` | step | `matcher-sim`; `loop-sim`'s record verification |
+| `AllMatched`, `AttributedIfNoFault` | liveness | `laws.zig`, with their numbers |
+| `OpsFinish` | liveness | `laws.zig`, `explore.zig` |
+| `Write` hidden, `Claim`, `Emit` with a full ring | hostile, fault | `matcher-sim` hostile source; ring capacity a parameter |
+| `CpMoment` (window start = kernel number at the moment), `RestoreSave`, `RestoreCommit` (drain, new count) | steps | `moves.zig`, `invariants.zig`, `explore.zig` |
+| `Crash`, `Restart`, `Reconcile` | fault | `matcher-sim` and `loop-sim`: crashes at every call |

@@ -79,3 +79,46 @@ and `research/2026-12-01-plan-and-threat-model-audit`. `books-balance` is kept b
 - **What a receipt files under Facts.** A request's content is the agent program's account
   (the audit notes of `model-calls-in-the-record`), and what Silo cannot see is listed in
   `what-silo-cannot-see`, which the threat model proposes this feature should need.
+
+## Protocol model
+
+An agent's trial, 2 December 2026, on polarzero's Mac (16 cores, 64 GB), TLC 1.7.4 through
+`tools/tla/tlc -workers 4` (deadlock checking on; dead-action gate passed). Spec `ReceiptLineage`:
+Wave 3C's, merged with Wave 4H's network facts (the boundary in the barrier), the checkpoint at
+its moment (the guest runs past it; facts of acts after it wait for the line), its progress
+properties, and a drop that takes a checkpoint first (`before_drop`). Computers `C1`, `C2`;
+checkpoints, restore with a save first, fork, drop, a crash between any two steps; disk facts lost
+in a crash and given back by the comparer; network facts kept by the boundary. Bounds: 2 writes,
+1 network event, 3 checkpoints, 1 restore, 1 fork, 1 drop, 1 crash.
+
+287,021 distinct states (608,836 generated), graph depth 20, 16 min 50 s; at 1 write, 38,366
+distinct, depth 18. Zero dead actions (19). Invariants `BooksBalance`, `CausalSpanExact`,
+`EndingAtExact`, `NoSilentDrop`, `DroppedFullyReceipted`, `FactsFromWrites`, `NetInItsStretch`,
+`NetNotAcrossRestore`; properties `AppendOnly`, `CrossForkMonotonic`, `FactsLand`, `NetLands`,
+`OpsFinish`, `CpSucceeds`, `ForkSucceeds`, `RestoreSucceeds`, `DropSucceeds`.
+
+Planted faults caught (each one rule off):
+- The cut by line position, as `receiptAcross` builds it: `CausalSpanExact`, 9 states (`#1`; a
+  restore saves `#2` and goes back to `#1`; a drop saves `#3`; the receipt `#2`→`#3` is served).
+- No save before a restore: `NoSilentDrop`, 8 states.
+- No flush barrier: `EndingAtExact`, 4 states.
+- The boundary not in the barrier: `NetInItsStretch`, 5 states.
+- The barrier for everything in flight, not at the moment: `NetInItsStretch`, 6 states (a host
+  reached after the moment lands before the line).
+- A drop with no checkpoint first: `DroppedFullyReceipted`, 5 states (a write's fact after the
+  last checkpoint of a dropped computer is in no receipt that ends at a checkpoint).
+
+No new counterexample came from the merge: the merged protocol passed as first written.
+
+| TLA+ | Kind | Zig check that will enforce it |
+|---|---|---|
+| `BooksBalance` | safety | `loop-sim` receipt law: for every span from an ancestor, the file facts are the difference of the simulated contents |
+| `CausalSpanExact`, `EndingAtExact` | safety | `loop-sim`; the engine tests in `research/2026-12-01-books-balance-receipts-tla-audit/repro/` |
+| `NoSilentDrop`, `DroppedFullyReceipted` | safety | `loop-sim`: every line in one receipt ending at a checkpoint; `moves.zig`: a restore and a drop take a save first |
+| `NetInItsStretch`, `NetNotAcrossRestore` | safety | `loop-sim` with the boundary as a numbered source: each network fact cut by the boundary's number at the moment |
+| `FactsFromWrites` | safety | `loop-sim` |
+| `AppendOnly`, `CrossForkMonotonic` | step | `loop-sim`'s record verification; a receipt's bytes unchanged after its base is dropped or goes back |
+| `FactsLand`, `NetLands`, `OpsFinish` | liveness | `laws.zig` with their numbers; `explore.zig` |
+| `CpSucceeds`, `ForkSucceeds`, `RestoreSucceeds`, `DropSucceeds` | liveness | `laws.zig`: with no fault, an operation begun succeeds, with a `Planted` helper that fails every one |
+| `Crash`, `Restart`, `Reconcile` | fault | `loop-sim`: crashes at every call |
+| `CpMoment`, `CpCommit`, `RestoreSave`, `DropSaveCp` behind the barrier | steps | `moves.zig`, `invariants.zig`: the line waits for each source's number at the moment |

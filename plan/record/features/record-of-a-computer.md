@@ -55,3 +55,55 @@ An agent's part, 2 December 2026.
   The engine checks every answer and every event it hands out for the values it holds, whenever the
   text was written. The two lists that missed it are fixed; the follower and snapshot paths are not
   tested yet. (`research/2026-12-02-wave5a-engine-index-counter-audit`)
+
+## Protocol model
+
+An agent's trial, 2 December 2026, on polarzero's Mac (16 cores, 64 GB), TLC 1.7.4 through
+`tools/tla/tlc -workers 4` (deadlock checking on; dead-action gate passed). Spec `SiloRecordCounts`
+(`sources-number-their-lines-v2`): one outside source and the recorder. The source numbers its lines
+in a count the recorder gives, keeps each until acknowledged, drops under a flood so the number
+shows, sends its last number when it has nothing new, ends its count with its final number, and
+crashes and restarts. The recorder writes to a tail in memory, flushes it to a durable log,
+acknowledges and answers a hello only from the durable log, writes exact gaps, unknown-size gaps,
+silences (an explicit timer) and open and end marks, notices the source's death, and crashes and
+restarts from its log. The link loses, repeats and reorders frames and breaks. Bounds: 2 lines,
+1 fault (loss, repeat, reorder, flood or source crash), 1 recorder crash, 1 connection break.
+
+372,614 distinct states (1,170,433 generated), graph depth 37, 6 min 55 s. Zero dead actions
+(30). Invariants `NoDuplicateSeq`, `AckImpliesDurable`, `NoSilentLoss`, `RestartNeverConfuses`,
+`SilenceSettles`; properties `LogAppendOnly`, `EveryBufferedEventuallyAccounted` (L1),
+`LinesDurableIfNoFault`, `SilenceEventuallySettled` (L2), `DeadCountsClose` (L3).
+
+Planted faults caught:
+- Acknowledge on receipt, before the flush: `AckImpliesDurable` in 8 states (the answer for line
+  1 is on the link while line 1 is only in memory); with the weaker "the recorder still holds every
+  acknowledged number", 10 states: the source takes the answer and drops line 1, the recorder
+  crashes, line 1 is gone.
+- The source resumes from its own next number, not from the recorder's last held + 1 (no fault
+  allowed, a recorder crash and a break only): liveness broken by a 22-state lasso; lines 1 and 2
+  are never resent and the source reconnects for ever.
+- A silence taken as final: with no fault, each quiet interval ends the count with an unknown-size
+  gap and a new count (25 states, out of count ids).
+
+Counterexamples found during design, and the rules they added:
+- A hello arriving again before its answer (a break, or a recorder crash after the open mark was
+  durable) closed the count just opened with an unknown-size gap and opened another: a gap with no
+  loss (`LinesDurableIfNoFault`, 25 states, no fault). Rule: the open mark names the source process
+  that asked; the same process asking again while the open count holds nothing gets that count
+  back.
+- Every flush sent an acknowledgement, and repeated ones filled the link. Rule: a flush
+  acknowledges only what it added (a higher last number, or the end).
+
+| TLA+ | Kind | Zig check that will enforce it |
+|---|---|---|
+| `NoDuplicateSeq` | safety | `recorder`: bounded exhaustive test over send, drop, repeat, reorder, restart, heartbeat, end and death at every recorder crash point (`engine/src/recorder/recorder.zig`) |
+| `AckImpliesDurable` | safety | `recorder` crash tests: an acknowledgement only after the head is durable; `loop-sim` (`engine/sim/loop_sim.zig`) once the helper channel is in the simulated runtime |
+| `NoSilentLoss` (each number 1..last a line or exact gap, an unclean end an unknown gap, a clean end at the last number produced) | safety | `recorder` exhaustive test; `laws.zig` law on the record |
+| `RestartNeverConfuses` (ids opened once; a restarted source takes only a fresh count) | safety | `recorder` exhaustive test; `fuzz_test.zig` hostile frames (stale count, forged numbers) |
+| `SilenceSettles` | safety | `recorder` exhaustive test |
+| `LogAppendOnly` | step | `recorder`'s verification of the chain, as today |
+| `EveryBufferedEventuallyAccounted` (L1) | liveness | `laws.zig`, with its number: once faults stop, every number produced is a line or in a gap within N steps |
+| `LinesDurableIfNoFault` | liveness | `loop-sim`: with recorder crashes and breaks only, no gap and every line acknowledged |
+| `SilenceEventuallySettled` (L2), `DeadCountsClose` (L3) | liveness | `laws.zig`, with their numbers |
+| `RecCrash`, `RecRestart`, `SrcCrash`, `SrcRestart`, `NoticeDeath` | fault | `recorder` crash points; `loop-sim` crashes at every call |
+| `LoseToR/S`, `RepeatToR/S`, `SwapToR/S`, `Disconnect`, `SrcTimeout` | fault | `recorder` exhaustive test; `fuzz_test.zig`; Linux live ring-overflow test for `Flood` |

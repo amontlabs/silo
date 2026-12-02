@@ -47,3 +47,18 @@ An agent's part, 2 December 2026, from `research/2026-12-01-vm-kernel-patches-ex
 - Nothing bounds how much a computer makes the Mac record. Reports get a budget per computer.
 - Whether a line is a fact or a report is fixed by its source in the code too
   (`record-of-a-computer`'s audit notes).
+
+## Protocol model
+
+Checked in `reports-matched-to-facts`'s trial (spec `MatcherRing`, 2 December 2026): the reports a
+process makes carry its run and are counted per boot and per restore (a restore opens a new count
+once the ring is drained); a report the full ring drops still takes a number, so the gap shows.
+352,042 distinct states, depth 19, zero dead actions. Planted faults caught: one count across a
+restore (`HonestAttributed`, 13 states); an opinion before the ring drained (4 states). The walk
+up fork creators to a run's launch is not modeled: each act carries its run.
+
+| TLA+ | Kind | Zig check that will enforce it |
+|---|---|---|
+| `Emit` (a dropped report still takes a number), `gaps` exact | fault | `matcher-sim`: ring capacity a parameter; Linux live ring-overflow test |
+| `RestoreCommit` (new count after the ring is drained) | step | `moves.zig`, `matcher-sim` planted one-count fault |
+| `HonestAttributed` | safety | `matcher-sim` |
