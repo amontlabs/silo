@@ -9,6 +9,7 @@ const std = @import("std");
 
 pub const io = @import("io.zig");
 pub const crc = @import("crc.zig");
+pub const csum = @import("csum.zig");
 pub const index = @import("index.zig");
 pub const chain = @import("chain.zig");
 pub const delta = @import("delta.zig");
@@ -18,6 +19,7 @@ pub const ext4 = @import("ext4.zig");
 pub const jbd2 = @import("jbd2.zig");
 pub const image = @import("image.zig");
 pub const scrub = @import("scrub.zig");
+pub const scrub_files = @import("scrub_files.zig");
 pub const fork = @import("fork.zig");
 pub const observer = @import("observer.zig");
 
@@ -44,6 +46,7 @@ pub fn startup(gpa: std.mem.Allocator, s: io.StorageIo, planted: Planted, known:
 test {
     _ = io;
     _ = crc;
+    _ = csum;
     _ = index;
     _ = chain;
     _ = delta;
@@ -53,6 +56,7 @@ test {
     _ = jbd2;
     _ = image;
     _ = scrub;
+    _ = scrub_files;
     _ = fork;
     _ = observer;
     _ = @import("fuzz_test.zig");

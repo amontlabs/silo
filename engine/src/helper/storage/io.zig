@@ -315,13 +315,11 @@ pub const PosixStorageIo = struct {
         if (is_darwin) {
             // F_ALLOCATEALL from the end of the file (F_PEOFPOSMODE).
             var st: Fstore = .{ .flags = 4, .posmode = 3, .offset = 0, .length = n, .bytesalloc = 0 };
-            const rc = c.fcntl(fdOf(h), c.F.PREALLOCATE, &st);
-            if (rc == -1) return errorOf(c.errno(rc));
-            return;
+            return again(c.fcntl, .{ fdOf(h), c.F.PREALLOCATE, &st });
         }
         const end = c.lseek(fdOf(h), 0, c.SEEK.END);
         if (end < 0) return error.Failed;
-        if (fallocate(fdOf(h), linux_keep_size, end, n) != 0) return errorOf(c.errno(@as(c_int, -1)));
+        return again(fallocate, .{ fdOf(h), linux_keep_size, end, n });
     }
 
     fn punch(_: *anyopaque, h: Handle, off: u64, len: u64) Error!void {
@@ -331,13 +329,29 @@ pub const PosixStorageIo = struct {
         const n = std.math.cast(c.off_t, len) orelse return error.Failed;
         if (is_darwin) {
             var ph: Punchhole = .{ .flags = 0, .reserved = 0, .offset = at, .length = n };
-            const rc = c.fcntl(fdOf(h), c.F.PUNCHHOLE, &ph);
-            if (rc == -1) return errorOf(c.errno(rc));
-            return;
+            return again(c.fcntl, .{ fdOf(h), c.F.PUNCHHOLE, &ph });
         }
-        if (fallocate(fdOf(h), linux_keep_size | linux_punch_hole, at, n) != 0) return errorOf(c.errno(@as(c_int, -1)));
+        return again(fallocate, .{ fdOf(h), linux_keep_size | linux_punch_hole, at, n });
     }
 
+    /// The most times a call cut short by a signal is made again.
+    const intr_max = 1000;
+
+    /// Calls `f` with `args`, again while a signal cuts it short.
+    fn again(comptime f: anytype, args: anytype) Error!void {
+        for (0..intr_max) |_| {
+            const rc = @call(.auto, f, args);
+            if (rc >= 0) return;
+            switch (c.errno(rc)) {
+                .INTR => continue,
+                else => |e| return errorOf(e),
+            }
+        }
+        return error.Failed;
+    }
+
+    extern "c" fn fdopendir(fd: c.fd_t) ?*c.DIR;
+    extern "c" fn rewinddir(d: *c.DIR) void;
     extern "c" fn fallocate(fd: c.fd_t, mode: c_int, offset: c.off_t, len: c.off_t) c_int;
     extern "c" fn clonefileat(src_dirfd: c.fd_t, src: [*:0]const u8, dst_dirfd: c.fd_t, dst: [*:0]const u8, flags: u32) c_int;
 
@@ -357,15 +371,13 @@ pub const PosixStorageIo = struct {
         const self = of(p);
         var a: [name_max + 1]u8 = undefined;
         var b: [name_max + 1]u8 = undefined;
-        const rc = c.renameat(self.dir_fd, try nameZ(&a, from), self.dir_fd, try nameZ(&b, to));
-        if (rc != 0) return errorOf(c.errno(rc));
+        return again(c.renameat, .{ self.dir_fd, try nameZ(&a, from), self.dir_fd, try nameZ(&b, to) });
     }
 
     fn unlink(p: *anyopaque, name: []const u8) Error!void {
         const self = of(p);
         var a: [name_max + 1]u8 = undefined;
-        const rc = c.unlinkat(self.dir_fd, try nameZ(&a, name), 0);
-        if (rc != 0) return errorOf(c.errno(rc));
+        return again(c.unlinkat, .{ self.dir_fd, try nameZ(&a, name), @as(u32, 0) });
     }
 
     fn clone(p: *anyopaque, from: []const u8, to: []const u8) Error!void {
@@ -376,9 +388,7 @@ pub const PosixStorageIo = struct {
         const zb = try nameZ(&b, to);
         if (is_darwin) {
             // CLONE_NOFOLLOW.
-            const rc = clonefileat(self.dir_fd, za, self.dir_fd, zb, 1);
-            if (rc != 0) return errorOf(c.errno(rc));
-            return;
+            return again(clonefileat, .{ self.dir_fd, za, self.dir_fd, zb, @as(u32, 1) });
         }
         // Elsewhere, a copy: the tests' machines only.
         const src = try open(p, from);
@@ -399,7 +409,8 @@ pub const PosixStorageIo = struct {
     fn exists(p: *anyopaque, name: []const u8) Error!bool {
         const self = of(p);
         var a: [name_max + 1]u8 = undefined;
-        const rc = c.faccessat(self.dir_fd, try nameZ(&a, name), c.F_OK, 0);
+        // A link is the name itself, never what it points at.
+        const rc = c.faccessat(self.dir_fd, try nameZ(&a, name), c.F_OK, c.AT.SYMLINK_NOFOLLOW);
         if (rc == 0) return true;
         return switch (c.errno(rc)) {
             .NOENT => false,
@@ -409,8 +420,16 @@ pub const PosixStorageIo = struct {
 
     fn list(p: *anyopaque, out: *Names) Error!void {
         const self = of(p);
-        const d = c.opendir(self.dir[0..self.dir_len :0]) orelse return error.Failed;
+        // The folder opened at the start, never its path again: a path can be made to lead
+        // elsewhere since.
+        const fd = c.dup(self.dir_fd);
+        if (fd < 0) return error.Failed;
+        const d = fdopendir(fd) orelse {
+            _ = c.close(fd);
+            return error.Failed;
+        };
         defer _ = c.closedir(d);
+        rewinddir(d);
         // One entry per name of the folder, and at most the names a listing holds and two more.
         for (0..names_max + 3) |_| {
             const e = c.readdir(d) orelse return;

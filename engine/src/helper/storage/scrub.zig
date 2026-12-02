@@ -1,23 +1,31 @@
 //! The login scrub of a fork's disk (`KScrub`, `ForkDiskClean`, `SiloLoginIsolation`'s
-//! `PunchFree` and `ScrubCopies`). On the fork's own file, after every delta is laid over its
-//! clone and before its flush:
+//! `RemoveFile`, `PunchFree` and `ScrubCopies`). On the fork's own file, after every delta is laid
+//! over its clone and before its flush:
 //!
-//! 1. the journal's committed transactions are replayed in place, revokes honored, and the
-//!    journal marked empty, so the bitmaps read are the filesystem's own;
-//! 2. the journal's blocks are punched: they may hold copies of any metadata block;
-//! 3. every block a group's bitmap marks free is punched: an earlier version of a login file,
+//! 1. the journal's committed transactions are replayed in place, revokes honored, the journal
+//!    marked empty and the filesystem marked as needing no recovery, each superblock's checksum
+//!    written again, so the bitmaps read are the filesystem's own and the fork mounts;
+//! 2. every block of the journal inode is punched: they may hold copies of any metadata block;
+//! 3. main's private SSH host keys and its agents' login files are removed, and the blocks of
+//!    files on the orphan list punched (`scrub_files.zig`);
+//! 4. every block a group's bitmap marks free is punched: an earlier version of a login file,
 //!    written new and renamed over, stays in freed blocks;
-//! 4. every copy of a known program's token, found by its prefix and the token characters
-//!    after it, is overwritten with zeros, wherever it lies: a login file, a transcript.
+//! 5. every copy of a known program's token, found by its prefix and the token characters after
+//!    it, and every PEM private key, is overwritten with zeros wherever it lies; then every
+//!    regular file is read in the order of its own blocks, for tokens split across two blocks
+//!    that are not next to each other on the disk.
 //!
-//! A group whose blocks were never initialized (`BLOCK_UNINIT`) never held a file's block and is
-//! left as it is. Everything read is the guest's: a filesystem the reader refuses fails the scrub,
-//! and the fork is never made.
+//! A group whose blocks were never initialized (`BLOCK_UNINIT`) never held a file's block on a
+//! main the guest did not forge; a guest that sets the flag over blocks holding data keeps them
+//! from the punch, and step 5 still overwrites the tokens and keys in them. Everything read is
+//! the guest's: a filesystem the reader refuses fails the scrub, and the fork is never made.
 
 const std = @import("std");
 const io_mod = @import("io.zig");
 const ext4 = @import("ext4.zig");
 const jbd2 = @import("jbd2.zig");
+const meta_csum = @import("csum.zig");
+const files = @import("scrub_files.zig");
 
 const StorageIo = io_mod.StorageIo;
 const block_size = ext4.block_size;
@@ -26,10 +34,14 @@ const block_size = ext4.block_size;
 pub const token_span_max = 512;
 /// The longest prefix of a token.
 pub const prefix_max = 64;
+/// The longest PEM private key overwritten.
+pub const pem_max = 16384;
 /// The most journal extents followed.
 const journal_extents_max = 64;
+/// The most revoke records a journal replay keeps.
+const revokes_max = 1 << 20;
 
-pub const Error = io_mod.Error || ext4.Error || error{ OutOfMemory, Journal };
+pub const Error = files.Error || error{Journal};
 
 const DiskReader = struct {
     s: StorageIo,
@@ -47,11 +59,6 @@ const DiskReader = struct {
     }
 };
 
-/// Whether `c` can be part of a token after its prefix.
-fn tokenChar(c: u8) bool {
-    return std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '.';
-}
-
 pub fn scrub(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, tokens: []const []const u8) Error!void {
     for (tokens) |t| if (t.len == 0 or t.len > prefix_max) return error.Journal;
     const size = try s.size(h);
@@ -68,8 +75,13 @@ pub fn scrub(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, tokens: []c
         try s.preadExact(h, &b0, 0);
         geo = try ext4.Geo.parse(gpa, b0[1024..2048], dr.reader());
     }
+    var fs = try files.Fs.init(gpa, s, h, &geo, dr.reader(), b0[1024..2048]);
+    defer fs.deinit();
+    try fs.removeSecrets();
+    try fs.emptyOrphans(ext4.le32(b0[1024..2048], 0xE8));
     try punchFree(s, h, &geo);
-    try overwriteTokens(s, h, size, tokens);
+    try overwriteTokens(gpa, s, h, size, tokens);
+    if (tokens.len > 0) try fs.splitTokens(tokens, prefix_max + token_span_max);
 }
 
 const Journal = struct {
@@ -90,7 +102,14 @@ const Journal = struct {
     }
 };
 
-fn replay(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, geo: *const ext4.Geo, dr: *DiskReader) Error!void {
+/// Whether transaction `a` comes before `b`, as jbd2 compares its wrapping sequence numbers.
+fn seqBefore(a: u32, b: u32) bool {
+    const d: i32 = @bitCast(a -% b);
+    return d < 0;
+}
+
+/// The filesystem blocks of the journal inode, in order.
+fn journalMap(gpa: std.mem.Allocator, geo: *const ext4.Geo, dr: *DiskReader) Error![]u64 {
     const loc = try geo.inodeLoc(geo.journal_ino);
     var ib: ext4.Block = undefined;
     try dr.reader().get(loc.block, &ib);
@@ -105,7 +124,6 @@ fn replay(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, geo: *const ex
     }
     if (total == 0 or total > jbd2.journal_max) return error.Journal;
     const map = try gpa.alloc(u64, @intCast(total));
-    defer gpa.free(map);
     var at: usize = 0;
     for (exts[0..got.extents]) |e| {
         for (0..e.len) |k| {
@@ -113,69 +131,93 @@ fn replay(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, geo: *const ex
             at += 1;
         }
     }
+    return map;
+}
+
+fn replay(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, geo: *const ext4.Geo, dr: *DiskReader) Error!void {
+    const map = try journalMap(gpa, geo, dr);
+    defer gpa.free(map);
     var jsb: ext4.Block = undefined;
     try dr.reader().get(map[0], &jsb);
     const sup = jbd2.Super.parse(&jsb) orelse return error.Journal;
     if (sup.maxlen > map.len) return error.Journal;
-    const bytes = try gpa.alloc(u8, @as(usize, sup.maxlen) * block_size);
-    defer gpa.free(bytes);
-    for (0..sup.maxlen) |p| try dr.reader().get(map[p], bytes[p * block_size ..][0..block_size]);
-    var j: Journal = .{ .sup = sup, .map = map[0..sup.maxlen], .bytes = bytes };
     if (sup.start != 0) {
-        var revoked: std.ArrayList(struct { block: u64, seq: u32 }) = .empty;
-        defer revoked.deinit(gpa);
-        const t = try gpa.create(jbd2.Txn);
-        defer gpa.destroy(t);
-        // Pass one: the revokes, and where the log ends.
-        var pos = sup.start;
-        var seq = sup.sequence;
-        var count: u32 = 0;
-        for (0..sup.maxlen) |_| {
-            switch (jbd2.parseTxn(&sup, j.source(), pos, seq, t)) {
-                .done => {},
-                .missing, .not_here, .bad => break,
-            }
-            for (t.revokeSlice()) |r| try revoked.append(gpa, .{ .block = r, .seq = seq });
-            count += 1;
-            pos = t.end;
-            seq +%= 1;
-        }
-        // Pass two: each block in place, unless a revoke of its transaction or a later one
-        // names it.
-        pos = sup.start;
-        seq = sup.sequence;
-        var data: jbd2.Block = undefined;
-        for (0..count) |_| {
-            switch (jbd2.parseTxn(&sup, j.source(), pos, seq, t)) {
-                .done => {},
-                .missing, .not_here, .bad => return error.Journal,
-            }
-            tags: for (t.tagSlice()) |tag| {
-                for (revoked.items) |r| {
-                    if (r.block == tag.fs_block and r.seq >= seq) continue :tags;
-                }
-                if (!geo.within(tag.fs_block, 1)) return error.Journal;
-                const copy = Journal.get(&j, tag.pos) orelse return error.Journal;
-                jbd2.Txn.dataOf(tag, copy, &data);
-                try s.pwrite(h, &data, tag.fs_block * block_size);
-            }
-            pos = t.end;
-            seq +%= 1;
-        }
+        const bytes = try gpa.alloc(u8, @as(usize, sup.maxlen) * block_size);
+        defer gpa.free(bytes);
+        for (0..sup.maxlen) |p| try dr.reader().get(map[p], bytes[p * block_size ..][0..block_size]);
+        var j: Journal = .{ .sup = sup, .map = map[0..sup.maxlen], .bytes = bytes };
+        const next = try replayLog(gpa, s, h, geo, &j);
         // The journal is empty, and the filesystem needs no recovery.
-        std.mem.writeInt(u32, jsb[0x18..0x1C], seq, .big);
+        std.mem.writeInt(u32, jsb[0x18..0x1C], next, .big);
         std.mem.writeInt(u32, jsb[0x1C..0x20], 0, .big);
+        if (sup.checksummed()) meta_csum.sealJournalSuper(jsb[0..1024]);
         try s.pwrite(h, &jsb, map[0] * block_size);
         var sb: [1024]u8 = undefined;
         try s.preadExact(h, &sb, 1024);
         const incompat = ext4.le32(&sb, 0x60) & ~@as(u32, ext4.incompat_recover);
         std.mem.writeInt(u32, sb[0x60..0x64], incompat, .little);
+        if (meta_csum.metadataCsum(&sb)) meta_csum.sealSuper(&sb);
         try s.pwrite(h, &sb, 1024);
     }
-    // Every block of the journal but its superblock.
+    // Every block of the journal inode but its superblock, past `maxlen` too.
+    try punchRuns(s, h, map[1..]);
+}
+
+/// Replays every committed transaction in place; returns the sequence after the last.
+fn replayLog(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, geo: *const ext4.Geo, j: *Journal) Error!u32 {
+    const sup = j.sup;
+    // The newest transaction that revokes each block.
+    var revoked: std.AutoHashMapUnmanaged(u64, u32) = .empty;
+    defer revoked.deinit(gpa);
+    const t = try gpa.create(jbd2.Txn);
+    defer gpa.destroy(t);
+    // Pass one: the revokes, and where the log ends.
+    var pos = sup.start;
+    var seq = sup.sequence;
+    var count: u32 = 0;
+    for (0..sup.maxlen) |_| {
+        switch (jbd2.parseTxn(&sup, j.source(), pos, seq, t)) {
+            .done => {},
+            .missing, .not_here, .bad => break,
+        }
+        for (t.revokeSlice()) |r| {
+            if (revoked.count() >= revokes_max) return error.Journal;
+            const slot = try revoked.getOrPut(gpa, r);
+            if (!slot.found_existing or seqBefore(slot.value_ptr.*, seq)) slot.value_ptr.* = seq;
+        }
+        count += 1;
+        pos = t.end;
+        seq +%= 1;
+    }
+    // Pass two: each block in place, unless a revoke of its transaction or a later one names it.
+    pos = sup.start;
+    seq = sup.sequence;
+    var data: jbd2.Block = undefined;
+    for (0..count) |_| {
+        switch (jbd2.parseTxn(&sup, j.source(), pos, seq, t)) {
+            .done => {},
+            .missing, .not_here, .bad => return error.Journal,
+        }
+        for (t.tagSlice()) |tag| {
+            if (revoked.get(tag.fs_block)) |r| {
+                if (!seqBefore(r, seq)) continue;
+            }
+            if (!geo.within(tag.fs_block, 1)) return error.Journal;
+            const copy = Journal.get(j, tag.pos) orelse return error.Journal;
+            jbd2.Txn.dataOf(tag, copy, &data);
+            try s.pwrite(h, &data, tag.fs_block * block_size);
+        }
+        pos = t.end;
+        seq +%= 1;
+    }
+    return seq;
+}
+
+/// Punches the blocks `blocks`, a run of neighbours at a time.
+fn punchRuns(s: StorageIo, h: io_mod.Handle, blocks: []const u64) Error!void {
     var run_start: u64 = 0;
     var run_len: u64 = 0;
-    for (j.map[1..]) |b| {
+    for (blocks) |b| {
         if (run_len > 0 and b == run_start + run_len) {
             run_len += 1;
             continue;
@@ -214,28 +256,56 @@ fn punchFree(s: StorageIo, h: io_mod.Handle, geo: *const ext4.Geo) Error!void {
     }
 }
 
-fn overwriteTokens(s: StorageIo, h: io_mod.Handle, size: u64, tokens: []const []const u8) Error!void {
-    if (tokens.len == 0) return;
+/// Whether `c` can be part of a PEM block: base64, its padding, line ends and the marker lines.
+fn pemChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or switch (c) {
+        '+', '/', '=', '\n', '\r', ' ', '-', ':', ',' => true,
+        else => false,
+    };
+}
+
+/// Overwrites the token or key that starts at `i` in `window`; returns where it ends.
+fn overwriteAt(window: []u8, i: usize, len: usize, max: usize, comptime keep: fn (u8) bool) usize {
+    var end = i + len;
+    while (end < window.len and end - i < max and keep(window[end])) end += 1;
+    @memset(window[i..end], 0);
+    return end;
+}
+
+fn overwriteTokens(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, size: u64, tokens: []const []const u8) Error!void {
     const chunk = 16 * block_size;
-    var buf: [chunk + prefix_max + token_span_max]u8 = undefined;
+    const buf = try gpa.alloc(u8, chunk + pem_max);
+    defer gpa.free(buf);
+    const begin = "-----BEGIN ";
     var at: u64 = 0;
     while (at < size) : (at += chunk) {
-        const got = try s.pread(h, &buf, at);
+        const got = try s.pread(h, buf, at);
         const window = buf[0..got];
         var changed = false;
-        // A token is found where it starts: in this chunk, read whole with what follows.
+        // A token or key is found where it starts: in this chunk, read whole with what follows.
         const starts = @min(got, chunk);
         for (tokens) |t| {
             var from: usize = 0;
             while (from < starts) {
                 const i = std.mem.indexOfPos(u8, window, from, t) orelse break;
                 if (i >= starts) break;
-                var end = i + t.len;
-                while (end < window.len and end - i < t.len + token_span_max and tokenChar(window[end])) end += 1;
-                @memset(window[i..end], 0);
+                from = overwriteAt(window, i, t.len, t.len + token_span_max, files.tokenChar);
                 changed = true;
-                from = end;
             }
+        }
+        var from: usize = 0;
+        while (from < starts) {
+            const i = std.mem.indexOfPos(u8, window, from, begin) orelse break;
+            if (i >= starts) break;
+            // A key's first line names it: "-----BEGIN ... PRIVATE KEY-----".
+            const line_end = std.mem.indexOfScalarPos(u8, window, i, '\n') orelse window.len;
+            const line = window[i..@min(line_end, i + 80)];
+            if (std.mem.indexOf(u8, line, "PRIVATE KEY-----") == null) {
+                from = i + begin.len;
+                continue;
+            }
+            from = overwriteAt(window, i, begin.len, pem_max, pemChar);
+            changed = true;
         }
         if (changed) try s.pwrite(h, window, at);
     }
@@ -288,4 +358,115 @@ test "the scrub replays the journal, punches free blocks and overwrites tokens" 
     try testing.expect(!image.blockUsed(out, 31));
     try testing.expect(std.mem.allEqual(u8, out[31 * block_size ..][0..block_size], 0));
     try testing.expect(image.Journal.super(out).?.start == 0);
+}
+
+
+fn testImage() ![]u8 {
+    const disk = try testing.allocator.alloc(u8, 64 * block_size);
+    try image.format(disk, true);
+    return disk;
+}
+
+/// Runs the scrub over `disk` on a simulated machine; returns the scrubbed bytes.
+fn scrubbed(sim: *io_mod.SimStorageIo, disk: []const u8, toks: []const []const u8) ![]const u8 {
+    const s = sim.storage();
+    const h = try s.create("fork.tmp", true);
+    defer s.close(h);
+    try s.pwrite(h, disk, 0);
+    try scrub(testing.allocator, s, h, toks);
+    return sim.contents("fork.tmp").?;
+}
+
+test "the scrub keeps the superblocks' checksums whole" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    const disk = try testImage();
+    defer testing.allocator.free(disk);
+    image.sealChecksums(disk);
+    const logical = try testing.allocator.dupe(u8, disk);
+    defer testing.allocator.free(logical);
+    image.setBlockUsed(logical, 40, true);
+    var touched: std.ArrayList(u64) = .empty;
+    defer touched.deinit(testing.allocator);
+    var j: image.Journal = .{};
+    try j.commit(logical, disk, &.{image.bbitmap_block}, &touched, testing.allocator);
+    // The guest's ext4 seals what it writes: a journal that needs recovery.
+    const sb = disk[1024..2048];
+    std.mem.writeInt(u32, sb[0x60..0x64], ext4.le32(sb, 0x60) | ext4.incompat_recover, .little);
+    meta_csum.sealSuper(sb);
+    meta_csum.sealJournalSuper(disk[image.journal_block * block_size ..][0..1024]);
+    const out = try scrubbed(&sim, disk, &.{"SILOTOKEN-"});
+    try testing.expect(ext4.le32(out[1024..2048], 0x60) & ext4.incompat_recover == 0);
+    try testing.expect(meta_csum.superOk(out[1024..2048]));
+    try testing.expect(meta_csum.journalSuperOk(out[image.journal_block * block_size ..][0..1024]));
+}
+
+test "the scrub removes main's host keys, its agents' login files and private keys anywhere" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    const d = try testImage();
+    defer testing.allocator.free(d);
+    const root = image.root_block;
+    try image.makeDir(d, 13, 40, image.root_ino, root, "etc");
+    try image.makeDir(d, 14, 41, 13, 40, "ssh");
+    const pem = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXk+/AAA=\n-----END OPENSSH PRIVATE KEY-----\n";
+    try image.makeFile(d, 15, 42, 41, "ssh_host_ed25519_key", pem);
+    try image.makeFile(d, 16, 43, 41, "ssh_host_ed25519_key.pub", "ssh-ed25519 AAAApublic host");
+    try image.makeDir(d, 17, 44, image.root_ino, root, "root");
+    try image.makeDir(d, 18, 45, 17, 44, ".claude");
+    try image.makeFile(d, 19, 46, 45, ".credentials.json", "{\"t\":\"credsecret-claude\"}");
+    try image.makeFile(d, 20, 47, 44, ".claude.json", "{\"k\":\"claudejsonsecret\"}");
+    try image.makeDir(d, 21, 48, image.root_ino, root, "home");
+    try image.makeDir(d, 22, 49, 21, 48, "ana");
+    try image.makeDir(d, 23, 50, 22, 49, ".codex");
+    try image.makeFile(d, 24, 51, 50, "auth.json", "{\"k\":\"codexsecret\"}");
+    // A transcript quoting a private key.
+    try image.makeFile(d, 25, 52, root, "notes.txt", "said: -----BEGIN RSA PRIVATE KEY-----\nTUlJRXBRSUJBQUtD+/=\n-----END RSA PRIVATE KEY----- ok");
+    const out = try scrubbed(&sim, d, &.{"SILOTOKEN-"});
+    for ([_][]const u8{ "b3BlbnNzaC1rZXk", "credsecret", "claudejsonsecret", "codexsecret", "TUlJRXBRSUJBQUtD", "BEGIN RSA PRIVATE" }) |secret| {
+        if (std.mem.indexOf(u8, out, secret) != null) {
+            std.debug.print("still there: {s}\n", .{secret});
+            return error.TestUnexpectedResult;
+        }
+    }
+    try testing.expect(std.mem.indexOf(u8, out, "ssh-ed25519 AAAApublic host") != null);
+    var it: ext4.Dirents = .{ .block = out[41 * block_size ..][0..block_size] };
+    var names: usize = 0;
+    while (try it.next()) |e| {
+        try testing.expect(!std.mem.eql(u8, e.name, "ssh_host_ed25519_key"));
+        names += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), names);
+}
+
+test "the scrub finds a token split across a file's blocks that are not next to each other" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    const d = try testImage();
+    defer testing.allocator.free(d);
+    image.writeInodeExtents(d, 26, 0x8180, 2 * block_size, 1, &.{ .{ 53, 1 }, .{ 55, 1 } }, 1);
+    image.setInodeUsed(d, 26, true);
+    for ([_]u64{ 53, 54, 55 }) |b| image.setBlockUsed(d, b, true);
+    try image.addEntry(d, image.root_block, 26, "chat.log", 1);
+    @memcpy(d[54 * block_size - 7 ..][0..7], "SILOTOK");
+    @memcpy(d[55 * block_size ..][0..15], "EN-v1fragsecret");
+    @memset(d[54 * block_size ..][0..block_size], 'x');
+    const out = try scrubbed(&sim, d, &.{"SILOTOKEN-"});
+    try testing.expect(std.mem.indexOf(u8, out, "fragsecret") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "SILOTOK") == null);
+}
+
+test "the scrub empties the blocks of files on the orphan list" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    const d = try testImage();
+    defer testing.allocator.free(d);
+    // A login file renamed over while a program held it open: no name, blocks still in use.
+    image.writeInode(d, 27, 0x8180, 20, 0, 56, 1, 1);
+    image.setInodeUsed(d, 27, true);
+    image.setBlockUsed(d, 56, true);
+    @memcpy(d[56 * block_size ..][0..20], "{\"r\":\"orphansecret\"}");
+    std.mem.writeInt(u32, d[1024 + 0xE8 ..][0..4], 27, .little);
+    const out = try scrubbed(&sim, d, &.{"SILOTOKEN-"});
+    try testing.expect(std.mem.indexOf(u8, out, "orphansecret") == null);
 }

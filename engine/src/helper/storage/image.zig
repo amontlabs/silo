@@ -18,6 +18,7 @@
 const std = @import("std");
 const ext4 = @import("ext4.zig");
 const jbd2 = @import("jbd2.zig");
+const meta_csum = @import("csum.zig");
 
 pub const block_size = ext4.block_size;
 pub const sb_block = 0;
@@ -307,6 +308,66 @@ pub const Journal = struct {
         self.start = 0;
     }
 };
+
+/// Writes inode `ino` with up to four extents, each `{ physical start, length }` in logical
+/// order from block 0.
+pub fn writeInodeExtents(img: []u8, ino: u32, mode: u16, size: u64, links: u16, exts: []const [2]u64, gen: u32) void {
+    writeInode(img, ino, mode, size, links, 0, 0, gen);
+    const off = (ino - 1) * inode_size;
+    const h = img[itable_block * block_size + off + 40 ..][0..60];
+    put16(h, 2, @intCast(exts.len));
+    var lblk: u32 = 0;
+    for (exts, 0..) |e, i| {
+        const o = 12 + 12 * i;
+        put32(h, o, lblk);
+        put16(h, o + 4, @intCast(e[1]));
+        put16(h, o + 6, @truncate(e[0] >> 32));
+        put32(h, o + 8, @truncate(e[0]));
+        lblk += @intCast(e[1]);
+    }
+}
+
+/// Makes directory `ino` in block `b`, named `name` in directory block `parent_block` of
+/// inode `parent`, with its "." and "..".
+pub fn makeDir(img: []u8, ino: u32, b: u64, parent: u32, parent_block: u64, name: []const u8) Error!void {
+    writeInode(img, ino, 0x41ED, block_size, 2, b, 1, 1);
+    setInodeUsed(img, ino, true);
+    setBlockUsed(img, b, true);
+    const d = block(img, b);
+    @memset(d, 0);
+    put32(d, 0, ino);
+    put16(d, 4, 12);
+    d[6] = 1;
+    d[7] = 2;
+    d[8] = '.';
+    put32(d, 12, parent);
+    put16(d, 16, block_size - 12);
+    d[18] = 2;
+    d[19] = 2;
+    d[20] = '.';
+    d[21] = '.';
+    try addEntry(img, parent_block, ino, name, 2);
+}
+
+/// Makes regular file `ino` named `name` in directory block `dir`, its bytes `content` in
+/// block `b`.
+pub fn makeFile(img: []u8, ino: u32, b: u64, dir: u64, name: []const u8, content: []const u8) Error!void {
+    writeInode(img, ino, 0x8180, content.len, 1, b, 1, 1);
+    setInodeUsed(img, ino, true);
+    setBlockUsed(img, b, true);
+    @memset(block(img, b), 0);
+    @memcpy(block(img, b)[0..content.len], content);
+    try addEntry(img, dir, ino, name, 1);
+}
+
+/// Turns on `metadata_csum` and writes the superblock's and the journal superblock's
+/// checksums.
+pub fn sealChecksums(img: []u8) void {
+    const sb = img[1024..2048];
+    put32(sb, 0x64, std.mem.readInt(u32, sb[0x64..0x68], .little) | meta_csum.ro_metadata_csum);
+    meta_csum.sealSuper(sb);
+    meta_csum.sealJournalSuper(block(img, journal_block)[0..1024]);
+}
 
 const testing = std.testing;
 
