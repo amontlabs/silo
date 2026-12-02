@@ -199,7 +199,8 @@ pub const Runtime = struct {
             if (inputs.isFreshRequest(rt.store.state, &in)) {
                 const present = rt.recording.holdsValue(value) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    error.Damaged, error.ReadFailed, error.NameTooLong => return rt.refuse(.log_damaged, sink),
+                    error.ReadFailed => return error.ReadFailed,
+                    error.Damaged, error.NameTooLong => return rt.refuse(.log_damaged, sink),
                     error.VersionUnsupported => return rt.refuse(.version_unsupported, sink),
                 };
                 if (present) return rt.refuse(.invalid_input, sink);
