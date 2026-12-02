@@ -400,7 +400,8 @@ run_tlc() {
 selfcheck() {
   local tmp_base self
   # This script by an absolute path, so the cases that rerun it still find it after a `cd`.
-  self=$(cd "$(dirname "$0")" && pwd)/$(basename "$0") || die "cannot resolve the path of $0"
+  # CDPATH is cleared so `cd` prints nothing and only `pwd` gives the directory.
+  self=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/$(basename -- "$0") || die "cannot resolve the path of $0"
   tmp_base=${ATELIER_TMP:-/tmp}
   WORKDIR=$(mktemp -d "${tmp_base}/silo-tlc-selfcheck.XXXXXX") || die "cannot create temp dir"
   local workdir="$WORKDIR"
