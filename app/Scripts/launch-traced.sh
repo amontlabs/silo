@@ -35,8 +35,9 @@ usage: app/Scripts/launch-traced.sh [options]
                         with the app's status; run_dir is kept
   -h, --help            this text
 
-It prints app_pid, engine_pid, bundle_id, run_dir, data_dir, trace_mode, trace_file, app_log,
-engine_log, dump_cmd (not with --trace off), stop_cmd and cleanup_cmd, one key=value a line.
+It prints app_pid, engine_pid, bundle_id, app_bundle, run_dir, data_dir, trace_mode, trace_file,
+app_log, engine_log, dump_cmd (not with --trace off), stop_cmd and cleanup_cmd, one key=value a
+line.
 run_dir is a new folder under $ATELIER_TMP, or /private/tmp when that path is long or in the
 owner's data; it holds the logs, the trace by default and the data unless --data or --live-data
 names other data.
@@ -363,8 +364,15 @@ if [[ -n "$engine_exe" ]]; then
   # The log exists before the engine starts, so the first look at it never misses the file.
   : >"$engine_log"
   # Standard input is empty and the mock engine runs without --exit-on-eof, so it keeps running
-  # after this script exits, until a signal.
-  env -u SILO_DATA "$engine_exe" --data "$data_dir" </dev/null >"$engine_log" 2>&1 &
+  # after this script exits, until a signal. Without --wait, put it in its own session and ignore
+  # SIGHUP so a command runner that cleans up its process group when this script exits leaves the
+  # engine running for LCU. `exec` replaces perl in place, keeping `$!` as the engine's own pid.
+  if [[ $wait_app -eq 1 ]]; then
+    env -u SILO_DATA "$engine_exe" --data "$data_dir" </dev/null >"$engine_log" 2>&1 &
+  else
+    /usr/bin/perl -MPOSIX=setsid -e 'POSIX::setsid(); $SIG{HUP} = "IGNORE"; delete $ENV{SILO_DATA}; exec { $ARGV[0] } @ARGV or die "exec $ARGV[0]: $!\n"' -- \
+      "$engine_exe" --data "$data_dir" </dev/null >"$engine_log" 2>&1 &
+  fi
   engine_pid=$!
   ready=0
   for _ in $(seq 1 $((engine_ready_seconds * 10))); do
@@ -388,8 +396,14 @@ if [[ -n "$engine_exe" ]]; then
 fi
 
 app_log="$run_dir/app.log"
-env SILO_DATA="$data_dir" SILO_TRACE="$trace_mode" SILO_TRACE_FILE="$trace_file" \
-  "$app_exe" </dev/null >"$app_log" 2>&1 &
+if [[ $wait_app -eq 1 ]]; then
+  env SILO_DATA="$data_dir" SILO_TRACE="$trace_mode" SILO_TRACE_FILE="$trace_file" \
+    "$app_exe" </dev/null >"$app_log" 2>&1 &
+else
+  SILO_DATA="$data_dir" SILO_TRACE="$trace_mode" SILO_TRACE_FILE="$trace_file" \
+    /usr/bin/perl -MPOSIX=setsid -e 'POSIX::setsid(); $SIG{HUP} = "IGNORE"; exec { $ARGV[0] } @ARGV or die "exec $ARGV[0]: $!\n"' -- \
+    "$app_exe" </dev/null >"$app_log" 2>&1 &
+fi
 app_pid=$!
 
 # An app that stops at once, for a missing library or a bad mode, is reported here and not
@@ -407,6 +421,7 @@ if [[ -n "$engine_pid" ]]; then stop_cmd="$stop_cmd $engine_pid"; fi
 echo "app_pid=$app_pid"
 if [[ -n "$engine_pid" ]]; then echo "engine_pid=$engine_pid"; fi
 echo "bundle_id=$bundle_id"
+echo "app_bundle=$bundle"
 echo "run_dir=$run_dir"
 echo "data_dir=$data_dir"
 echo "trace_mode=$trace_mode"

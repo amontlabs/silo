@@ -127,6 +127,7 @@ outside the owner's data, else under `/private/tmp`. It prints one `key=value` a
 app_pid=28320
 engine_pid=28315
 bundle_id=com.silo.app
+app_bundle=/path/to/repo/app/.build/Silo.app
 run_dir=/private/tmp/silo-traced-UDZWeN
 data_dir=/private/tmp/silo-traced-UDZWeN/d
 trace_mode=full
@@ -189,6 +190,12 @@ bundle path, so `com.silo.app` fails unless a folder with that name exists. The 
 
 An agent always starts the app with `launch-traced.sh`, on its own data folder, or works on
 throwaway `e2e-*` computers. It never drives the owner's own computers unless the owner asks.
+
+To connect from LCU, pass the `app_bundle` path that `launch-traced.sh` printed
+(`cua.getApp(app_bundle)`). Several worktrees can hold a built `Silo.app` with `com.silo.app`,
+making the bundle identifier ambiguous. Before calling `cua.getApp(app_bundle)`, check that
+`app_pid` (and `engine_pid`, if printed) is still running. Otherwise LCU starts an untraced copy
+against the default data folder.
 
 LCU finds the app's controls by their accessibility identifiers:
 

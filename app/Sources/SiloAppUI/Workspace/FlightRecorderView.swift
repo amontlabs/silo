@@ -204,6 +204,7 @@ struct FlightRecorderView: View {
     /// The height while the edge is being dragged.
     @State private var dragHeight: CGFloat?
     @Environment(\.palette) private var palette
+    @Environment(\.shellEscape) private var shellEscape
 
     var body: some View {
         let span = WorkspaceScoping.span(store: store, computer: computerId, scope: scope)
@@ -229,7 +230,7 @@ struct FlightRecorderView: View {
                     ZStack {
                         RecorderTable(
                             rows: model.rows, version: model.version, context: model.key?.context, selection: $selection,
-                            palette: palette, isActive: isActive)
+                            palette: palette, isActive: isActive, onEscape: shellEscape)
                         placeholder(span: span, isCurrent: isCurrent)
                     }
                     if let selection, let row = model.row(selection) {
@@ -255,7 +256,17 @@ struct FlightRecorderView: View {
             }
         }
         .background(palette.canvas)
-        .onExitCommand { selection = nil }
+        // Clear a selected line first, then any search filter; with neither active, hand Escape to
+        // the shell so it can close an overlay or return from a receipt to Live.
+        .onExitCommand {
+            if selection != nil {
+                selection = nil
+            } else if !search.isEmpty {
+                search = ""
+            } else {
+                shellEscape()
+            }
+        }
         // A drag of the inspector's edge belongs to the line it was opened for.
         .onChange(of: selection) { dragHeight = nil }
         .task(id: key) {
@@ -787,6 +798,7 @@ private struct RecorderTable: NSViewRepresentable {
     @Binding var selection: RecordLineID?
     let palette: Palette
     let isActive: Bool
+    let onEscape: @MainActor @Sendable () -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(selection: $selection)
@@ -794,6 +806,7 @@ private struct RecorderTable: NSViewRepresentable {
 
     func makeNSView(context: Context) -> NSScrollView {
         let table = RecorderTableView()
+        table.onEscape = onEscape
         table.style = .plain
         table.headerView = nil
         table.rowSizeStyle = .custom
@@ -835,6 +848,7 @@ private struct RecorderTable: NSViewRepresentable {
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         context.coordinator.selection = $selection
+        (scroll.documentView as? RecorderTableView)?.onEscape = onEscape
         context.coordinator.update(
             rows: rows, version: version, context: self.context, selected: selection, palette: palette, isActive: isActive)
     }
@@ -1129,11 +1143,23 @@ final class RecorderTableView: NSTableView {
         isFocused && !hasSelection && isKeyboardNavigating
     }
 
+    /// Called when Escape is pressed with no row selected: hands Escape to the shell so it can
+    /// close an overlay or leave a receipt for Live.
+    var onEscape: (@MainActor @Sendable () -> Void)?
+
     override func keyDown(with event: NSEvent) {
-        if event.keyCode == Self.escapeKeyCode, selectedRow >= 0 {
-            deselectAll(nil)
+        if event.keyCode == Self.escapeKeyCode {
+            cancelOperation(self)
         } else {
             super.keyDown(with: event)
+        }
+    }
+
+    override func cancelOperation(_ sender: Any?) {
+        if isInteractive, selectedRow >= 0 {
+            deselectAll(nil)
+        } else {
+            onEscape?()
         }
     }
 
