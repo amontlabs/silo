@@ -11,7 +11,8 @@ import SwiftUI
 /// - A drag along the line from anywhere outside the region sweeps out a new receipt, node to node.
 /// - A drag on either edge of the region moves that end; past the other end, the two swap.
 /// - A drag inside the region slides it whole, one checkpoint at a time, keeping its width.
-/// - A drag let go of far above or below the line changes nothing.
+/// - A drag let go of far above or below the line changes nothing, and so does one cancelled by
+///   Escape or by the checkpoints changing under it.
 /// - The mark below the line at the left of a fork is the checkpoint it was made from, on its
 ///   base computer.
 /// - `+` saves a checkpoint; `Live` goes back to the computer live.
@@ -27,6 +28,8 @@ struct CheckpointSpineView: View {
     /// stretches from it only while that scope is still the one shown.
     @State private var anchor: SpineAnchor?
     @State private var drag: SpineDrag?
+    /// Watches for Escape while a drag is on.
+    @State private var escapeMonitor = SpineEscapeMonitor()
     /// The cursor this view last set, so it is put back to the arrow once and only once.
     @State private var cursor: SpineCursor?
     @State private var showsPicker = false
@@ -43,7 +46,7 @@ struct CheckpointSpineView: View {
                 track(checkpoints, minWidth: 96)
                 pickerButton(checkpoints)
                 SpineReadout(
-                    hovered: hovered, preview: drag.flatMap { $0.isOutside ? nil : $0.preview }, scope: scope, liveSince: checkpoints.last?.id,
+                    hovered: hovered, preview: drag.flatMap { $0.isHeld ? $0.preview : nil }, scope: scope, liveSince: checkpoints.last?.id,
                     computer: computer, store: store)
                     // Its ideal width is fixed, so what it says on hover never changes which
                     // arrangement fits.
@@ -75,6 +78,7 @@ struct CheckpointSpineView: View {
         }
         .onDisappear {
             drag = nil
+            escapeMonitor.stop()
             hoverGrip = nil
             pointCursor(nil)
         }
@@ -120,7 +124,7 @@ struct CheckpointSpineView: View {
         let line = SpineLine(layout: layout, checkpoints: checkpoints, base: computer.parentCheckpoint)
         // The open receipt's region, when its end is on the line: only then can it be grabbed.
         let open = line.region(of: scope).flatMap { line.isShown($0.end) ? $0 : nil }
-        let held = drag.flatMap { $0.isOutside ? nil : $0 }
+        let held = drag.flatMap { $0.isHeld ? $0 : nil }
         let shown = SpineDrag.shown(held, scope: scope)
         let picture = SpinePicture(
             line: line, shown: shown, hovered: drag == nil ? hovered : nil,
@@ -152,21 +156,27 @@ struct CheckpointSpineView: View {
         .gesture(
             DragGesture(minimumDistance: 4)
                 .onChanged { value in
+                    // A cancelled drag stays cancelled until the pointer is let go of.
+                    if drag?.isCancelled == true { return }
                     guard var next = drag ?? SpineDrag.begin(at: value.startLocation.x, on: line, open: open, scope: scope)
                     else { return }
+                    if drag == nil { escapeMonitor.start { cancelDrag() } }
                     // Far above or below the line, the drag is let go of; back near it, it goes on.
                     next.isOutside = abs(value.translation.height) > SpineLayout.dragBand
                     if !next.isOutside, let position = line.nearest(value.location.x) {
                         next.move(to: position, on: line, scope: scope)
+                    } else {
+                        next.follow(line)
                     }
                     if next != drag { drag = next }
-                    pointCursor(next.isOutside ? nil : next.cursor)
+                    pointCursor(next.isHeld ? next.cursor : nil)
                 }
                 .onEnded { value in
                     let held = drag
                     drag = nil
+                    escapeMonitor.stop()
                     var opened = scope
-                    if let held, abs(value.translation.height) <= SpineLayout.dragBand, let span = held.preview, scope != .receipt(span) {
+                    if let span = held?.opening(on: line, offBy: value.translation.height, scope: scope) {
                         store.openReceipt(computer: computer.id, span: span)
                         opened = .receipt(span)
                     }
@@ -178,6 +188,11 @@ struct CheckpointSpineView: View {
                     pointCursor(hoverGrip.map(SpineCursor.init(hovering:)))
                 }
         )
+        // Checkpoints taken, gone or shown differently mid-drag: its positions now name other
+        // checkpoints, so it opens nothing.
+        .onChange(of: line.signature) { _, signature in
+            if let held = drag, held.takenOn != signature, !held.isCancelled { cancelDrag() }
+        }
         .accessibilityElement()
         .accessibilityLabel("Checkpoints")
         .accessibilityValue(accessibilityValue)
@@ -188,6 +203,16 @@ struct CheckpointSpineView: View {
             @unknown default: break
             }
         }
+    }
+
+    /// Lets go of the drag under way: the line shows the receipt open again, and letting go of
+    /// the pointer opens nothing. False when no drag was left to cancel.
+    @discardableResult
+    private func cancelDrag() -> Bool {
+        guard let held = drag, !held.isCancelled else { return false }
+        drag?.cancel()
+        pointCursor(nil)
+        return true
     }
 
     /// Shows `next` over the line, or the arrow for none. `set` replaces the cursor instead of
@@ -351,6 +376,30 @@ enum SpineCursor: Equatable {
     }
 }
 
+/// Calls its handler on Escape from `start` to `stop`: the line takes no focus, so it cannot
+/// hear the key itself while a drag is on. The key goes no further only when the handler used
+/// it, so a monitor left behind by a gesture that never ended does not take Escape from the
+/// window.
+@MainActor
+final class SpineEscapeMonitor {
+    private var monitor: Any?
+
+    func start(_ onEscape: @escaping @MainActor () -> Bool) {
+        stop()
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            guard SpineDrag.cancels(keyCode: event.keyCode) else { return event }
+            // A local monitor runs on the main thread, where AppKit delivers events.
+            let used = MainActor.assumeIsolated { onEscape() }
+            return used ? nil : event
+        }
+    }
+
+    func stop() {
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        monitor = nil
+    }
+}
+
 /// A stretch of the line between two positions of `SpineLine`, the older first. `start == end`
 /// is one checkpoint: the receipt that ends at it.
 struct SpineRegion: Equatable {
@@ -359,6 +408,10 @@ struct SpineRegion: Equatable {
 }
 
 /// A drag on the line, and the receipt letting go of it would open.
+///
+/// Its positions name checkpoints only on the line it was taken on, which `takenOn` records: once
+/// the checkpoints, the base or the nodes shown change, the same position names another
+/// checkpoint, so the drag is cancelled and letting go opens nothing. Escape cancels it too.
 struct SpineDrag: Equatable {
     enum Kind: Equatable {
         /// A new region from `fixed` to the pointer.
@@ -371,11 +424,42 @@ struct SpineDrag: Equatable {
     }
 
     let kind: Kind
+    /// The line the drag was taken on.
+    let takenOn: SpineLine.Signature
     var region: SpineRegion
     /// The edge the pointer moves, or the body for a slide.
     var grip: SpineGrip
     var preview: ReceiptSpan?
     var isOutside = false
+    /// Escape was pressed or the line changed: the rest of the gesture shows and opens nothing.
+    private(set) var isCancelled = false
+
+    /// Whether the line shows what letting go would open: the drag is near the line and not
+    /// cancelled.
+    var isHeld: Bool { !isOutside && !isCancelled }
+
+    /// Escape, by its key code.
+    static func cancels(keyCode: UInt16) -> Bool { keyCode == 53 }
+
+    mutating func cancel() {
+        isCancelled = true
+        preview = nil
+    }
+
+    /// Cancels the drag when `line` is not the line it was taken on.
+    mutating func follow(_ line: SpineLine) {
+        if line.signature != takenOn { cancel() }
+    }
+
+    /// The receipt letting go opens, `offBy` above or below the line, while `line` is drawn and
+    /// `scope` shown: nil when the drag was cancelled, the line changed, it ends far from the
+    /// line, or it would open the receipt already open.
+    func opening(on line: SpineLine, offBy: CGFloat, scope: ComputerScope) -> ReceiptSpan? {
+        guard !isCancelled, line.signature == takenOn, abs(offBy) <= SpineLayout.dragBand,
+              let span = preview, scope != .receipt(span)
+        else { return nil }
+        return span
+    }
 
     var cursor: SpineCursor? {
         switch kind {
@@ -398,25 +482,29 @@ struct SpineDrag: Equatable {
         if let open, let grip = line.grip(at: x, in: open) {
             switch grip {
             case .start:
-                return SpineDrag(kind: .trim(fixed: open.end, original: open, held: .start), region: open, grip: .start, preview: line.span(of: open, scope: scope))
+                return SpineDrag(kind: .trim(fixed: open.end, original: open, held: .start), takenOn: line.signature, region: open, grip: .start, preview: line.span(of: open, scope: scope))
             case .end:
                 // A start before the first checkpoint of a computer that is not a fork is where
                 // the computer began, which no receipt between two checkpoints can start from: the
                 // end moves from the first checkpoint instead.
                 let fixed = open.start == SpineLine.elsewhere ? open.start : max(open.start, line.lowest)
-                return SpineDrag(kind: .trim(fixed: fixed, original: open, held: .end), region: open, grip: .end, preview: line.span(of: open, scope: scope))
+                return SpineDrag(kind: .trim(fixed: fixed, original: open, held: .end), takenOn: line.signature, region: open, grip: .end, preview: line.span(of: open, scope: scope))
             case .body:
                 guard let from = line.nearest(x) else { return nil }
                 return SpineDrag(
-                    kind: .slide(original: open, from: from), region: open, grip: .body, preview: line.span(of: open, scope: scope))
+                    kind: .slide(original: open, from: from), takenOn: line.signature, region: open, grip: .body,
+                    preview: line.span(of: open, scope: scope))
             }
         }
         guard !line.checkpoints.isEmpty, let from = line.nearest(x) else { return nil }
         let region = SpineRegion(start: from, end: from)
-        return SpineDrag(kind: .sweep(fixed: from), region: region, grip: .end, preview: line.span(of: region, scope: scope))
+        return SpineDrag(
+            kind: .sweep(fixed: from), takenOn: line.signature, region: region, grip: .end, preview: line.span(of: region, scope: scope))
     }
 
     mutating func move(to position: Int, on line: SpineLine, scope: ComputerScope) {
+        follow(line)
+        guard !isCancelled else { return }
         switch kind {
         case .sweep(let fixed):
             region = SpineRegion(start: min(fixed, position), end: max(fixed, position))
@@ -550,6 +638,20 @@ struct SpineLine {
 
     /// A receipt's start that is on neither this computer nor its base checkpoint.
     static let elsewhere = -2
+
+    /// What positions on the line stand for: the checkpoints in order, the base, and the nodes
+    /// shown. Two lines with the same signature give each position the same checkpoint and
+    /// the same place among those shown.
+    struct Signature: Equatable {
+        let checkpoints: [UInt64]
+        let base: UInt64?
+        let firstShown: Int
+        let showsOrigin: Bool
+    }
+
+    var signature: Signature {
+        Signature(checkpoints: checkpoints.map(\.id), base: base, firstShown: layout.firstShown, showsOrigin: layout.originX != nil)
+    }
 
     /// The oldest position a receipt between two checkpoints can start from.
     var lowest: Int { base == nil ? 0 : -1 }

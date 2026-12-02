@@ -3,9 +3,9 @@ import SiloClient
 import SwiftUI
 
 /// The hosts the record says the computer reached in the span shown, from its `host_reached`
-/// facts, each with what the computer's boundary says of it now. The boundary itself (network
-/// mode, allowed hosts, ports) is the computer's configuration, not something the record saw: it
-/// is set in `ComputerSettingsSheet`, which the lens opens.
+/// facts, and nothing else. The boundary itself (network mode, allowed hosts, the hosts it saw
+/// and denied, ports) is the computer's configuration, not something the record saw: it is shown
+/// and set in `ComputerSettingsSheet`, which the lens opens and which reads the host lists.
 struct NetworkLensView: View {
     let store: SiloStore
     let computerId: UInt64
@@ -28,15 +28,46 @@ struct NetworkLensView: View {
             }
         }
         .background(palette.canvas)
-        // The allowed and denied lists mark each host reached with where it stands now.
-        .task(id: WorkspaceReload(id: computerId, store: store)) {
-            guard store.connectionState.isLive else { return }
-            await store.loadHosts(computer: computerId)
-        }
     }
 }
 
 // MARK: - Computer settings
+
+/// How current the settings followed with the engine's state are, by the connection: the engine's
+/// now while it is followed, being read while the app connects or reads it again, and what was
+/// last read while it is not connected.
+enum SettingsFreshness: Equatable {
+    case now, reading, offline
+
+    init(_ connection: ConnectionState) {
+        self = switch connection {
+        case .live: .now
+        case .syncing, .resyncing: .reading
+        case .disconnected: .offline
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .now: "Now"
+        case .reading: "Reading"
+        case .offline: "Offline"
+        }
+    }
+
+    var tone: StatusBadge.Tone {
+        self == .now ? .positive : .neutral
+    }
+
+    /// What the badge speaks for: not the seen and denied hosts, read on their own.
+    var help: String {
+        switch self {
+        case .now: "Mode, allowed hosts and ports now"
+        case .reading: "Reading the engine's state again"
+        case .offline: "Last read from the engine"
+        }
+    }
+}
 
 /// The configuration of one computer, as the engine has it now whatever span the workspace
 /// shows: its network mode, the hosts it may reach, the hosts it tried, and its ports. The
@@ -59,15 +90,11 @@ struct ComputerSettingsSheet: View {
                     .foregroundStyle(palette.ink)
                     .lineLimit(1)
                     .truncationMode(.middle)
-                // What the sheet holds is the engine's now only while the engine is connected;
-                // otherwise it is what was last read.
-                if store.connectionState.isLive {
-                    StatusBadge(text: "Now", tone: .positive, mono: false)
-                        .help("As the engine has it now")
-                } else {
-                    StatusBadge(text: "Offline", tone: .neutral, mono: false)
-                        .help("Last read from the engine")
-                }
+                // The mode, the allowed hosts and the ports are the engine's state as it is
+                // followed; the seen and denied hosts are a read of their own and say so there.
+                let freshness = SettingsFreshness(store.connectionState)
+                StatusBadge(text: freshness.title, tone: freshness.tone, mono: false)
+                    .help(freshness.help)
                 Spacer(minLength: 8)
                 IconButton(symbol: "xmark", title: "Close", compact: true, action: onClose)
                     .keyboardShortcut(.cancelAction)
@@ -365,7 +392,18 @@ private struct SeenHostsSection: View {
         let denied = (lists?.value?.denied ?? []).filter { !allowed.contains($0) }
         let seen = (lists?.value?.seen ?? []).filter { !allowed.contains($0) && !denied.contains($0) }
         VStack(alignment: .leading, spacing: 8) {
-            SectionHeader("Seen and denied", color: onGlass ? palette.ink2 : nil)
+            // Read when the sheet opens and when the lists change, not as each host is tried:
+            // it is read again here, never shown as the engine's now.
+            SectionHeader(title: "Seen and denied", color: onGlass ? palette.ink2 : nil) {
+                if lists?.isLoading == true {
+                    BusySpinner(size: 10, color: onGlass ? palette.ink2 : palette.ink3)
+                } else if lists?.value != nil, lists?.error == nil {
+                    IconButton(symbol: "arrow.clockwise", title: "Read again", compact: true) {
+                        Task { await store.loadHosts(computer: computer.id) }
+                    }
+                    .disabled(!store.connectionState.isLive)
+                }
+            }
             // A read that failed is said, even over the lists an older read left: those may no
             // longer stand.
             if let error = lists?.error {

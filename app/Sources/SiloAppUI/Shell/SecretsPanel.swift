@@ -18,7 +18,8 @@ struct SecretsPanel: View {
     let onClose: @MainActor () -> Void
 
     @State private var secretHandle = SecretInputHandle()
-    @State private var adding = false
+    /// The add form or one delete's confirmation, never both.
+    @State private var mode = SecretsInlineMode.none
     @State private var newName = ""
     @State private var hostDraft = ""
     @State private var hosts: [String] = []
@@ -26,8 +27,6 @@ struct SecretsPanel: View {
     @State private var add = ActionSend<Awaiting>.idle
     /// The call on its way, cancelled when the form is cancelled or the panel goes.
     @State private var addTask: Task<Void, Never>?
-    /// The secret whose delete waits for a confirmation. One at a time.
-    @State private var confirmingDelete: UInt64?
     @State private var listHeight: CGFloat = 0
     @FocusState private var panelFocused: Bool
 
@@ -74,17 +73,17 @@ struct SecretsPanel: View {
         ) {
             VStack(alignment: .leading, spacing: 0) {
                 PanelHeader(
-                    title: "Secrets", closesOnEscape: confirmingDelete == nil && !adding,
+                    title: "Secrets", closesOnEscape: mode == .none,
                     closeAccessibilityIdentifier: SiloAccessibilityID.panelSecretsClose, onClose: close
                 ) {
-                    IconButton(symbol: "plus", title: "Add secret", isOn: adding) {
-                        if adding { cancelAdd() } else { startAdd() }
+                    IconButton(symbol: "plus", title: "Add secret", isOn: mode.isAdding) {
+                        if mode.isAdding { cancelAdd() } else { startAdd() }
                     }
                     .disabled(store.projection == nil)
                     .accessibilityIdentifier(SiloAccessibilityID.panelSecretsAdd)
                 }
                 Hairline()
-                if adding {
+                if mode.isAdding {
                     addForm
                     Hairline()
                 }
@@ -116,19 +115,17 @@ struct SecretsPanel: View {
         }
         .onChange(of: store.projection?.secrets) { _, _ in
             finishAddIfShown()
-            if let id = confirmingDelete, !(store.projection?.secrets.contains { $0.id == id } ?? false) {
-                confirmingDelete = nil
-            }
+            mode.keepOnly(secrets: Set(store.projection?.secrets.map(\.id) ?? []))
         }
         .onChange(of: store.projection?.history) { _, _ in
-            confirmingDelete = nil
+            mode.historyChanged()
         }
         // A refusal is the store's notice, and leaves the form open with the name and hosts
         // typed; the value left its field when it was sent.
         .onActionEnd($add, store: store, reached: isShown) { end, _ in
             if end == .succeeded { cancelAdd() }
         }
-        .siloAnimation(Motion.select, value: adding)
+        .siloAnimation(Motion.select, value: mode.isAdding)
     }
 
     // MARK: Parts
@@ -149,13 +146,15 @@ struct SecretsPanel: View {
             .padding(.horizontal, 16)
             .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
         } else if secrets.isEmpty {
-            if !adding { emptyState }
+            if !mode.isAdding { emptyState }
         } else {
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     ForEach(Array(secrets.enumerated()), id: \.element.id) { index, secret in
                         if index > 0 { Hairline().padding(.horizontal, 16) }
-                        SecretRowView(store: store, secret: secret, confirmingDelete: $confirmingDelete)
+                        SecretRowView(
+                            store: store, secret: secret, isConfirmingDelete: mode.confirmingDelete == secret.id,
+                            onToggleDelete: { toggleDelete(secret.id) }, onCancelDelete: { mode.cancelDelete(of: secret.id) })
                     }
                 }
                 .onGeometryChange(for: CGFloat.self) { proxy in
@@ -232,7 +231,7 @@ struct SecretsPanel: View {
                 }
                 Spacer(minLength: 0)
                 ActionButton(title: "Cancel", size: .compact) { cancelAdd() }
-                    .keyboardShortcut(confirmingDelete == nil ? .cancelAction : nil)
+                    .keyboardShortcut(.cancelAction)
                     .accessibilityIdentifier(SiloAccessibilityID.panelSecretsCancelAdd)
                 ActionButton(title: "Add secret", role: .primary, size: .compact, isBusy: addBusy) {
                     addSecret()
@@ -262,34 +261,42 @@ struct SecretsPanel: View {
 
     // MARK: Actions
 
-    /// Escape closes what is on top: a delete waiting for its confirmation, then the add form,
-    /// then the panel.
+    /// Escape closes what is open, a delete waiting for its confirmation or the add form, then
+    /// the panel.
     private func handleEscape() {
-        let step: String
-        if confirmingDelete != nil {
-            step = "cancelDelete"
-            confirmingDelete = nil
-        } else if adding {
-            step = "cancelAdd"
-            cancelAdd()
-        } else {
-            step = "close"
-            close()
+        let step = mode.escape()
+        switch step {
+        case .cancelDelete: break
+        case .cancelAdd: clearAddForm()
+        case .close: close()
         }
-        AppKitTracerBridge.shared.noteEscape("panel.escape.secrets", fields: ["step": step])
+        AppKitTracerBridge.shared.noteEscape("panel.escape.secrets", fields: ["step": step.rawValue])
     }
 
+    /// Opens the add form, which closes a delete's confirmation.
     private func startAdd() {
-        adding = true
+        mode = .adding
         AppTracer.shared.record(category: .panel, name: "panel.secrets.startAdd")
+    }
+
+    private func cancelAdd() {
+        mode.closeAdd()
+        clearAddForm()
+    }
+
+    /// Asks to confirm the delete of secret `id`, or stops asking. The add form closes, and what
+    /// was typed in it is wiped.
+    private func toggleDelete(_ id: UInt64) {
+        let wasAdding = mode.isAdding
+        mode.toggleDelete(id)
+        if wasAdding { clearAddForm() }
     }
 
     /// Empties the form. A secret already sent stays pending in the store; the form no longer
     /// follows it, and a new form with the same name is busy until it ends.
-    private func cancelAdd() {
+    private func clearAddForm() {
         stopFollowingAdd()
         secretHandle.clear()
-        adding = false
         newName = ""
         hostDraft = ""
         hosts = []
@@ -354,12 +361,78 @@ struct SecretsPanel: View {
     }
 }
 
+// MARK: - What shows inline
+
+/// What the Secrets panel shows inline, one at a time: nothing, the form to add a secret, or the
+/// confirmation of one secret's delete. Opening one closes the other.
+enum SecretsInlineMode: Equatable {
+    case none
+    case adding
+    case confirmingDelete(UInt64)
+
+    /// What Escape did, as the trace names it.
+    enum EscapeStep: String {
+        case cancelDelete, cancelAdd, close
+    }
+
+    var isAdding: Bool { self == .adding }
+
+    /// The secret whose delete waits for a confirmation.
+    var confirmingDelete: UInt64? {
+        if case .confirmingDelete(let id) = self { return id }
+        return nil
+    }
+
+    mutating func toggleAdd() {
+        self = isAdding ? .none : .adding
+    }
+
+    mutating func closeAdd() {
+        if isAdding { self = .none }
+    }
+
+    mutating func toggleDelete(_ id: UInt64) {
+        self = confirmingDelete == id ? .none : .confirmingDelete(id)
+    }
+
+    mutating func cancelDelete(of id: UInt64) {
+        if confirmingDelete == id { self = .none }
+    }
+
+    /// Closes what is open; with nothing open, Escape closes the panel.
+    mutating func escape() -> EscapeStep {
+        switch self {
+        case .confirmingDelete:
+            self = .none
+            return .cancelDelete
+        case .adding:
+            self = .none
+            return .cancelAdd
+        case .none:
+            return .close
+        }
+    }
+
+    /// A confirmation goes with its secret.
+    mutating func keepOnly(secrets: Set<UInt64>) {
+        if let id = confirmingDelete, !secrets.contains(id) { self = .none }
+    }
+
+    /// A confirmation asked in another history is for a secret that may no longer be the same.
+    mutating func historyChanged() {
+        if confirmingDelete != nil { self = .none }
+    }
+}
+
 // MARK: - One secret
 
 private struct SecretRowView: View {
     let store: SiloStore
     let secret: SecretRow
-    @Binding var confirmingDelete: UInt64?
+    /// Whether this secret's delete waits for a confirmation.
+    let isConfirmingDelete: Bool
+    let onToggleDelete: @MainActor () -> Void
+    let onCancelDelete: @MainActor () -> Void
 
     @State private var attachTo: UInt64?
     @State private var envVar = ""
@@ -380,7 +453,6 @@ private struct SecretRowView: View {
     private var live: Bool { store.connectionState.isLive }
     private var attachBusy: Bool { attaching || store.isPendingAction(attachActionId) }
     private var deleteBusy: Bool { deleting || store.isPendingAction(deleteActionId) }
-    private var isConfirmingDelete: Bool { confirmingDelete == secret.id }
 
     private func detachBusy(_ computer: UInt64) -> Bool {
         detaching.contains(computer) || store.isPendingAction(detachActionIds[computer])
@@ -404,7 +476,7 @@ private struct SecretRowView: View {
                 Spacer(minLength: 8)
                 PlaceholderButton(placeholder: "silo-secret-\(secret.id)")
                 IconButton(symbol: "trash", title: "Delete secret", compact: true, isOn: isConfirmingDelete) {
-                    confirmingDelete = isConfirmingDelete ? nil : secret.id
+                    onToggleDelete()
                 }
                 .disabled(deleteBusy || !live)
             }
@@ -519,7 +591,7 @@ private struct SecretRowView: View {
                 .foregroundStyle(palette.crimsonText)
                 .lineLimit(2)
             Spacer(minLength: 8)
-            ActionButton(title: "Cancel", size: .compact) { confirmingDelete = nil }
+            ActionButton(title: "Cancel", size: .compact) { onCancelDelete() }
                 .keyboardShortcut(isConfirmingDelete ? .cancelAction : nil)
                 .disabled(deleteBusy)
             ActionButton(title: "Delete", role: .destructive, size: .compact, isBusy: deleteBusy) { delete() }

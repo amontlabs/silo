@@ -43,28 +43,46 @@ struct OverviewHistoryView: View {
         .background(palette.canvas)
     }
 
-    /// Nothing to list: the records are still being read, the filters leave nothing, or there
-    /// is nothing yet.
+    /// Nothing to list: the records are still being read, the filters leave nothing, records are
+    /// missing, or there is nothing yet.
     @ViewBuilder private func empty(filtered: Bool) -> some View {
         let reading = store.connectionState.isLive && (store.projection?.computers ?? []).contains { c in
             let state = store.recordsByComputer[c.id]
             return state?.value == nil && state?.error == nil && state?.unsupportedReason == nil
         }
+        let state = HistoryEmptyState(reading: reading, filtered: filtered, partial: store.historyIsPartial)
         Group {
-            if reading {
+            if state == .reading {
                 HStack(spacing: 8) {
                     BusySpinner(size: 12, color: palette.ink2)
-                    Text("Reading history…")
+                    Text(state.text)
                 }
-            } else if filtered {
-                Text("No entries match these filters.")
             } else {
-                Text("No history entries yet.")
+                Text(state.text)
             }
         }
         .font(.silo(.body))
         .foregroundStyle(palette.ink2)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+/// What History says when it lists nothing. It says there is nothing only when nothing can be
+/// missing: while a record is not read, failed or was cut, it says so instead.
+enum HistoryEmptyState: Equatable {
+    case reading, noMatch, partial, none
+
+    init(reading: Bool, filtered: Bool, partial: Bool) {
+        self = if reading { .reading } else if filtered { .noMatch } else if partial { .partial } else { .none }
+    }
+
+    var text: String {
+        switch self {
+        case .reading: "Reading history…"
+        case .noMatch: "No entries match these filters."
+        case .partial: "No entries read. History may be incomplete."
+        case .none: "No history entries yet."
+        }
     }
 }
 
@@ -86,7 +104,7 @@ extension View {
 
 private enum HistoryLayout {
     static let rowHeight: CGFloat = 36
-    static let railWidth: CGFloat = 6
+    static let railWidth = EpistemicRailGeometry.width
     static let timeWidth: CGFloat = 72
     static let categoryWidth: CGFloat = 132
     static let computerWidth: CGFloat = 124
@@ -109,10 +127,8 @@ private struct HistoryRow: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            HistoryRail(style: spec.railStyle)
-                .frame(width: HistoryLayout.railWidth)
+            EpistemicRail(kind: entry.kind)
                 .frame(maxHeight: .infinity)
-                .help(spec.accessibilityPrefix)
 
             Text(verbatim: timeText)
                 .font(.siloMono(.small))
@@ -208,46 +224,6 @@ private struct HistoryRow: View {
         } else {
             Color.clear.frame(height: 1)
         }
-    }
-}
-
-/// The rail beside an entry, drawn from its kind's `RailStyle` and nothing else: a solid line for
-/// a fact, a dotted one for a report, a column of indigo diamonds for an opinion and an amber
-/// line for a gap.
-private struct HistoryRail: View {
-    let style: RailStyle
-
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        Canvas { context, size in
-            let x = size.width / 2
-            switch style {
-            case .solid:
-                context.fill(Path(CGRect(x: x - 1, y: 4, width: 2, height: size.height - 8)), with: .color(palette.factRail))
-            case .dotted:
-                var y: CGFloat = 5
-                while y < size.height - 4 {
-                    context.fill(Path(ellipseIn: CGRect(x: x - 1, y: y - 1, width: 2, height: 2)), with: .color(palette.reportRail))
-                    y += 4
-                }
-            case .diamond:
-                var y: CGFloat = 7
-                while y < size.height - 4 {
-                    var d = Path()
-                    d.move(to: CGPoint(x: x, y: y - 3))
-                    d.addLine(to: CGPoint(x: x + 3, y: y))
-                    d.addLine(to: CGPoint(x: x, y: y + 3))
-                    d.addLine(to: CGPoint(x: x - 3, y: y))
-                    d.closeSubpath()
-                    context.fill(d, with: .color(palette.opinionRail))
-                    y += 8
-                }
-            case .amberGap:
-                context.fill(Path(CGRect(x: x - 1.5, y: 4, width: 3, height: size.height - 8)), with: .color(palette.amber))
-            }
-        }
-        .accessibilityHidden(true)
     }
 }
 

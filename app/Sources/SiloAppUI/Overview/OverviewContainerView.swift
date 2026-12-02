@@ -33,19 +33,17 @@ struct OverviewContainerView: View {
                 historyCategories: $store.historyCategories, historyComputers: $store.historyComputers,
                 onOpenNewComputer: onOpenNewComputer)
             Hairline()
+            // Shown only once the engine's first state is in: before it, the window shows the wait
+            // for the engine instead of Overview.
             Group {
-                if store.projection == nil {
-                    OverviewConnectionState(store: store)
-                } else {
-                    switch store.overviewMode {
-                    case .timeline:
-                        OverviewTimelineView(
-                            store: store, flags: flags, gaps: gaps, onlyFlagged: flaggedOnly && !flags.isEmpty,
-                            onOpenNewComputer: onOpenNewComputer)
-                    case .history:
-                        OverviewHistoryView(
-                            store: store, categories: store.historyCategories, computers: store.historyComputers)
-                    }
+                switch store.overviewMode {
+                case .timeline:
+                    OverviewTimelineView(
+                        store: store, flags: flags, gaps: gaps, onlyFlagged: flaggedOnly && !flags.isEmpty,
+                        onOpenNewComputer: onOpenNewComputer)
+                case .history:
+                    OverviewHistoryView(
+                        store: store, categories: store.historyCategories, computers: store.historyComputers)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -133,46 +131,6 @@ struct OverviewFlags: Equatable {
     var count: Int { reasons.count }
 
     func reason(_ computer: UInt64) -> String? { reasons[computer] }
-}
-
-// MARK: - Not connected
-
-/// What Overview shows before the engine's first state lands.
-struct OverviewConnectionState: View {
-    let store: SiloStore
-
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        VStack(spacing: 12) {
-            switch store.connectionState {
-            case .disconnected(let error):
-                ConnectionDot(connection: .disconnected)
-                Text("Silo's engine is not connected")
-                    .font(.silo(.title, weight: .semibold))
-                    .foregroundStyle(palette.ink)
-                if let error {
-                    Text(verbatim: error.userMessage)
-                        .font(.silo(.small))
-                        .foregroundStyle(palette.ink2)
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: 360)
-                }
-                ActionButton(title: "Reconnect now", symbol: "arrow.clockwise", role: .secondary, size: .compact) {
-                    store.reconnectNow()
-                }
-            case .syncing, .live, .resyncing:
-                HStack(spacing: 8) {
-                    BusySpinner(size: 12, color: palette.ink2)
-                    Text("Connecting to Silo's engine…")
-                        .font(.silo(.body))
-                        .foregroundStyle(palette.ink2)
-                }
-            }
-        }
-        .padding(OverviewLayout.gutter)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
 }
 
 // MARK: - Asks

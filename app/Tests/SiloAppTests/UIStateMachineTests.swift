@@ -299,16 +299,16 @@ struct ReceiptCopyTests {
 
     @Test func aCopyOfTheReceiptShownIsWritten() throws {
         var copy = ReceiptCopy()
-        let roundBegun = copy.begin(first)
+        let roundBegun = copy.begin(first, format: .markdown)
         let round = try #require(roundBegun)
         #expect(copy.isCopying)
-        let again = copy.begin(first)
+        let again = copy.begin(first, format: .markdown)
         #expect(again == nil)
         var written: [String] = []
         let wrote = copy.deliver("text", key: first, round: round, cancelled: false) { written.append($0) }
         #expect(wrote)
         #expect(written == ["text"])
-        #expect(copy.showsCopied)
+        #expect(copy.showsCopied(.markdown))
         copy.settle(round: round)
         #expect(copy.phase == .idle)
     }
@@ -316,27 +316,27 @@ struct ReceiptCopyTests {
     /// The strip moved to another receipt, and copied it, before the first export ended.
     @Test func aStaleCopyNeverWritesTheClipboard() throws {
         var copy = ReceiptCopy()
-        let oldBegun = copy.begin(first)
+        let oldBegun = copy.begin(first, format: .markdown)
         let old = try #require(oldBegun)
         copy.reset()
-        let newBegun = copy.begin(second)
+        let newBegun = copy.begin(second, format: .markdown)
         let new = try #require(newBegun)
         var written: [String] = []
         let wroteOld = copy.deliver("old text", key: first, round: old, cancelled: false) { written.append($0) }
         #expect(!wroteOld)
         #expect(written.isEmpty)
-        #expect(copy.phase == .copying(second, round: new))
+        #expect(copy.phase == .copying(second, format: .markdown, round: new))
         let wroteNew = copy.deliver("new text", key: second, round: new, cancelled: false) { written.append($0) }
         #expect(wroteNew)
         #expect(written == ["new text"])
         // The old copy's "Copied" mark does not clear the new one's.
         copy.settle(round: old)
-        #expect(copy.showsCopied)
+        #expect(copy.showsCopied(.markdown))
     }
 
     @Test func aCancelledOrFailedCopyWritesNothing() throws {
         var copy = ReceiptCopy()
-        let roundBegun = copy.begin(first)
+        let roundBegun = copy.begin(first, format: .markdown)
         let round = try #require(roundBegun)
         var written: [String] = []
         let wroteCancelled = copy.deliver("text", key: first, round: round, cancelled: true) { written.append($0) }
