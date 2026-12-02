@@ -20,7 +20,8 @@ let package = Package(
         .executable(name: "SiloApp", targets: ["SiloApp"]),
     ],
     targets: [
-        // The C interface of the engine's client, `engine/include/silo_client.h`, as a module.
+        // The C interface of the engine's client as a module: the header installed in
+        // `app/.zig-out/include` with the archive, so the two are always of one build.
         .target(name: "CSiloClient"),
         .target(
             name: "SiloClient",

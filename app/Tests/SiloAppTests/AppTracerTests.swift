@@ -684,6 +684,22 @@ func fileTracer(_ path: String, maxEvents: Int? = TracerConfig.defaultMaxEvents,
         #expect(try String(contentsOfFile: target, encoding: .utf8) == "keep")
     }
 
+    /// A hard link is a second name for a file that may be anywhere: in a folder others can
+    /// write to, such as `/private/tmp`, it can name one of the user's own private files.
+    @Test func aHardLinkIsRefusedAndTheFileItNamesLeftAlone() throws {
+        let folder = try scratchFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let target = folder.appendingPathComponent("private-file").path
+        #expect(FileManager.default.createFile(atPath: target, contents: Data("keep".utf8), attributes: [.posixPermissions: 0o600]))
+        let link = folder.appendingPathComponent("trace.jsonl").path
+        #expect(Darwin.link(target, link) == 0)
+        let t = fileTracer(link)
+        t.standardError = { _ in }
+        t.record(category: .store, name: "x")
+        #expect(t.truncated && t.truncationReason == .writeFailed && t.capturedCount == 0)
+        #expect(try String(contentsOfFile: target, encoding: .utf8) == "keep")
+    }
+
     @Test func aPipeIsRefusedWithoutWaiting() throws {
         let folder = try scratchFolder()
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -860,6 +876,34 @@ func fileTracer(_ path: String, maxEvents: Int? = TracerConfig.defaultMaxEvents,
         ]
         let kept = ["secretName", "secretId", "secretCount", "secrets", "secretFieldActive", "secret_name", "keyName",
                     "keyCode", "modifiers", "computer", "kind"]
+        var fields: [String: String] = [:]
+        for k in redacted + kept { fields[k] = "v-\(k)" }
+        let out = TraceRedaction.sanitizeFields(fields)
+        for k in redacted { #expect(out[k] == TraceRedaction.redactedToken, "\(k)") }
+        for k in kept { #expect(out[k] == "v-\(k)", "\(k)") }
+    }
+
+    /// Any character that is neither a letter nor a digit separates words in a name, so a
+    /// colon, a slash or a plus hides no secret name.
+    @Test func namesAreComparedWithoutAnyPunctuation() {
+        let redacted = ["api:key", "pass/word", "private+key", "pass|phrase", "api·key", "API@KEY", "pass\u{200B}word"]
+        let kept = ["key:name", "secret:name", "key/code"]
+        var fields: [String: String] = [:]
+        for k in redacted + kept { fields[k] = "v-\(k)" }
+        let out = TraceRedaction.sanitizeFields(fields)
+        for k in redacted { #expect(out[k] == TraceRedaction.redactedToken, "\(k)") }
+        for k in kept { #expect(out[k] == "v-\(k)", "\(k)") }
+    }
+
+    /// A secret's name written in another form of the same letters (full width, mathematical,
+    /// a long s) or in letters of another script that look like Latin ones hides no secret, and
+    /// a bearer credential is a secret by its name alone.
+    @Test func namesInLookalikeLettersAndBearerNamesAreRedacted() {
+        let redacted = [
+            "ｐａｓｓｗｏｒｄ", "𝐩𝐚𝐬𝐬𝐰𝐨𝐫𝐝", "paſſword", "p\u{0430}ssword", "t\u{03BF}ken", "ＡＰＩ＿ＫＥＹ",
+            "bearer", "Bearer-Token", "proxyBearer", "secretValue", "authToken", "cookie", "credential", "privateKey",
+        ]
+        let kept = ["keyName", "secretName", "secretCount", "computer", "host", "a11yId", "bytes_in"]
         var fields: [String: String] = [:]
         for k in redacted + kept { fields[k] = "v-\(k)" }
         let out = TraceRedaction.sanitizeFields(fields)

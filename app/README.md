@@ -74,9 +74,9 @@ These variables set where and how much it writes:
 | `SILO_TRACE_RING` | How many recent events the ring buffer keeps, from `1` to `4096` | `64` |
 
 The app opens `SILO_TRACE_FILE` to append, with mode `0600`, and makes its missing folders with
-mode `0700`. It refuses a link, a named pipe, a file another user owns and a file that the group
-or other users can read. A refused file is reported as `writeFailed` in the trace, and the app
-keeps running.
+mode `0700`. It refuses a link, symbolic or hard, a named pipe, a file another user owns and a
+file that the group or other users can read. A refused file is reported as `writeFailed` in the
+trace, and the app keeps running.
 
 `kill -USR1 <pid>` writes the app's current state, and the app keeps running. This works only
 while `SILO_TRACE` turns tracing on. With tracing off, the app does not handle `SIGUSR1`, and the
@@ -120,8 +120,8 @@ app/Scripts/launch-traced.sh --build --engine mock --trace full
 
 This builds the app and `silo-e2e-engine`, starts the engine with a mock driver, then starts the
 app with `SILO_TRACE=full`. Both use a new data folder, so the owner's computers are never
-touched. The script makes that folder under `$ATELIER_TMP` when its path is short enough, else
-under `/private/tmp`. It prints one `key=value` a line:
+touched. The script makes that folder under `$ATELIER_TMP` when its path is short enough and
+outside the owner's data, else under `/private/tmp`. It prints one `key=value` a line:
 
 ```text
 app_pid=28320
@@ -151,11 +151,22 @@ cannot start it.
 `--engine local` starts the real `silo-engine` instead. With `--engine none`, the default, the
 app connects to an engine already running on its data folder, or waits for one. `--data <dir>`
 names the data folder. Its path must be short, whatever `--engine` is: `<dir>/run/engine.sock`
-fits in 103 bytes. An accented letter counts as two bytes.
+fits in 103 bytes. An accented letter counts as two bytes. `--data` may not name the owner's
+data or a folder in it, with any engine, nor a symbolic link to a folder that does not exist,
+nor a folder whose `run` or `run/engine.sock` is a symbolic link. `--trace-file` may not name a
+file in the owner's data, even with `--live-data`.
 
 `--live-data` uses the owner's own data: `$SILO_DATA` when it is set, else
-`~/Library/Application Support/Silo`. Pass it only when the owner asks. The script refuses
-`--engine mock` on the owner's data, whether `--live-data` or `--data` names it.
+`~/Library/Application Support/Silo`. It is the only way to the owner's data. Pass it only when
+the owner asks. The script refuses `--engine mock` with `--live-data`.
+
+The script finds the owner's data as the disk does, even before the folder exists: through a
+link, a name in another case or another Unicode form, or `/System/Volumes/Data`. It guards the
+folder under the home the system knows for the user as well as the one under `$HOME`, which may
+name another folder.
+
+`--trace` takes the values of `SILO_TRACE` above, and the script refuses any other word. With
+`--trace off`, the script prints no `dump_cmd`: `SIGUSR1` ends an app that does not trace.
 
 `app/Scripts/launch-traced.sh --help` lists every option.
 

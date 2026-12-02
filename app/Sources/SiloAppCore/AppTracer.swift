@@ -379,8 +379,8 @@ public struct TraceRingBuffer: Sendable {
 // ---------------------------------------------------------------------------------------------
 
 /// Clears secrets out of an event's fields before the tracer keeps them anywhere. Field names
-/// are compared in lowercase without `_`, `-`, `.` or spaces, so `api-key`, `API_KEY` and
-/// `apiKey` are one name.
+/// are compared in their compatibility form, in lowercase, with only their letters and digits,
+/// so `api-key`, `API_KEY`, `api:key`, `ＡＰＩ＿ＫＥＹ` and `apiKey` are one name.
 public enum TraceRedaction {
     public static let redactedToken = "<redacted>"
 
@@ -388,6 +388,7 @@ public enum TraceRedaction {
     static let sensitiveParts = [
         "secretvalue", "password", "passwd", "passphrase", "token", "authorization", "cookie", "credential",
         "privatekey", "apikey", "rawchars", "typedtext", "pasteboard", "paste", "stringvalue", "keystroke",
+        "bearer",
     ]
     /// A name holding `secret` may hold a secret, except these, which only say which secret or
     /// how many.
@@ -409,16 +410,23 @@ public enum TraceRedaction {
 
     static func isSensitive(_ key: String, secretFieldActive: Bool) -> Bool {
         let k = normalized(key)
+        // The app names its fields in ASCII. A letter that is still outside ASCII once folded,
+        // such as a Cyrillic `а` in `pаssword`, may stand for a Latin one, so the name is not
+        // compared but redacted.
+        if !k.unicodeScalars.allSatisfy(\.isASCII) { return true }
         if sensitiveParts.contains(where: { k.contains($0) }) { return true }
         if k.contains("secret"), !structuralSecretNames.contains(k) { return true }
         return secretFieldActive && typedParts.contains(where: { k.contains($0) })
     }
 
-    /// `key` in lowercase without `_`, `-`, `.` or white space.
+    /// `key` in its compatibility form (NFKC), in lowercase, with only its letters and digits:
+    /// full-width and mathematical letters and a long `ſ` become the ASCII letters they stand
+    /// for, and any other character, a colon, a slash or an invisible space as much as `_`, only
+    /// separates words.
     static func normalized(_ key: String) -> String {
         var out = String.UnicodeScalarView()
-        for scalar in key.lowercased().unicodeScalars {
-            if scalar == "_" || scalar == "-" || scalar == "." || scalar.properties.isWhitespace { continue }
+        for scalar in key.precomposedStringWithCompatibilityMapping.lowercased().unicodeScalars
+        where scalar.properties.isAlphabetic || scalar.properties.generalCategory == .decimalNumber {
             out.append(scalar)
         }
         return String(out)
@@ -619,9 +627,9 @@ public final class AppTracer {
 
     /// Opens the file on its first use: its missing folders are made readable by this user
     /// only, and it is opened to add to, never through a link, without waiting on a pipe. Only
-    /// a regular file of this user that no one else may read or write is kept; anything else
-    /// fails, and the capture is cut. An existing file is added to, and its size counts against
-    /// `maxBytes`.
+    /// a regular file of this user that no one else may read or write, with no other name, is
+    /// kept; anything else fails, and the capture is cut. An existing file is added to, and its
+    /// size counts against `maxBytes`.
     private func openFileIfNeeded() -> Bool {
         if fileDescriptor >= 0 { return true }
         guard !fileFailed, let path = config.outputPath else { return false }
@@ -639,7 +647,11 @@ public final class AppTracer {
             return false
         }
         var st = stat()
-        guard fstat(fd, &st) == 0, st.st_mode & S_IFMT == S_IFREG, st.st_uid == geteuid(), st.st_mode & 0o077 == 0 else {
+        // One link only: a hard link made in a folder others can write to may name any file of
+        // this user's that its maker can reach by path.
+        guard fstat(fd, &st) == 0, st.st_mode & S_IFMT == S_IFREG, st.st_uid == geteuid(), st.st_mode & 0o077 == 0,
+              st.st_nlink == 1
+        else {
             close(fd)
             fileFailed = true
             return false

@@ -21,11 +21,13 @@ usage: app/Scripts/launch-traced.sh [options]
 
   --trace <mode>        SILO_TRACE: debug, full, off, or categories such as input,focus,store
                         (default: full)
-  --trace-file <path>   SILO_TRACE_FILE, made absolute (default: <run_dir>/trace.jsonl)
-  --data <dir>          SILO_DATA, kept short so <dir>/run/engine.sock fits in 103 bytes
+  --trace-file <path>   SILO_TRACE_FILE, made absolute, and never in the owner's data
+                        (default: <run_dir>/trace.jsonl)
+  --data <dir>          SILO_DATA, kept short so <dir>/run/engine.sock fits in 103 bytes, never
+                        the owner's data, and with no link at run or run/engine.sock
                         (default: a new folder <run_dir>/d)
-  --live-data           the owner's own data: $SILO_DATA when set, else
-                        ~/Library/Application Support/Silo
+  --live-data           the owner's own data, only when the owner asks: $SILO_DATA when set,
+                        else ~/Library/Application Support/Silo
   --engine <kind>       none (default), mock (silo-e2e-engine) or local (silo-engine)
   --build               run app/Scripts/bundle-app.sh debug first, and build the mock engine
                         when --engine mock
@@ -34,10 +36,11 @@ usage: app/Scripts/launch-traced.sh [options]
   -h, --help            this text
 
 It prints app_pid, engine_pid, bundle_id, run_dir, data_dir, trace_mode, trace_file, app_log,
-engine_log, dump_cmd, stop_cmd and cleanup_cmd, one key=value a line. run_dir is a new folder
-under $ATELIER_TMP, or /private/tmp when that path is long; it holds the logs, the trace by
-default and the data unless --data or --live-data names other data. cleanup_cmd removes run_dir
-and nothing else.
+engine_log, dump_cmd (not with --trace off), stop_cmd and cleanup_cmd, one key=value a line.
+run_dir is a new folder under $ATELIER_TMP, or /private/tmp when that path is long or in the
+owner's data; it holds the logs, the trace by default and the data unless --data or --live-data
+names other data.
+cleanup_cmd removes run_dir and nothing else.
 EOF
 }
 
@@ -89,9 +92,26 @@ case "$engine" in
   none | mock | local) ;;
   *) fail "--engine is none, mock or local, not $engine" ;;
 esac
-# The mode is parsed by the app; this only refuses what cannot be a mode or a list of categories.
+# The values SILO_TRACE takes, as AppTracer reads them (TracerConfig.fromEnvironment). The app
+# turns tracing off for any other word, and an app that does not trace is ended by the SIGUSR1
+# of dump_cmd: so a word the app does not know is refused, and dump_cmd is printed only while the
+# app traces.
+trace_off_modes=" 0 off false no disabled "
+trace_on_modes=" 1 on true yes debug full all "
+trace_categories=" input hittest focus panel store invariants all "
 [[ "$trace_mode" =~ ^[A-Za-z0-9]+(,[A-Za-z0-9]+)*$ ]] ||
   fail "--trace takes debug, full, off or comma-separated categories, not $trace_mode"
+trace_word="$(printf '%s' "$trace_mode" | LC_ALL=C tr 'A-Z' 'a-z')"
+tracing=1
+if [[ "$trace_off_modes" == *" $trace_word "* ]]; then
+  tracing=0
+elif [[ "$trace_on_modes" != *" $trace_word "* ]]; then
+  IFS=, read -r -a trace_tokens <<<"$trace_word"
+  for token in "${trace_tokens[@]}"; do
+    [[ "$trace_categories" == *" $token "* ]] ||
+      fail "--trace takes debug, full, off or comma-separated categories (input, hitTest, focus, panel, store, invariants), not $trace_mode"
+  done
+fi
 if [[ $live_data -eq 1 && -n "$data_dir" ]]; then fail "--live-data and --data name two data directories: give one"; fi
 
 # An absolute path, relative ones taken from the directory the script was started in.
@@ -126,17 +146,52 @@ resolved() {
 live_dir="$(resolved "${SILO_DATA:-$HOME/Library/Application Support/Silo}")"
 # The default folder is the owner's even when $SILO_DATA points elsewhere.
 home_live_dir="$(resolved "$HOME/Library/Application Support/Silo")"
+# The default folder under the home the system knows for this user, which the owner's own
+# engine uses even when $HOME here names another folder. Tilde expansion reads it from the
+# user database.
+owners_dirs=("$live_dir" "$home_live_dir")
+user_name="$(id -un)"
+if [[ "$user_name" =~ ^[A-Za-z0-9._-]+$ ]]; then
+  user_home="$(eval "printf '%s' ~$user_name")"
+  if [[ "$user_home" == /* ]]; then owners_dirs+=("$(resolved "$user_home/Library/Application Support/Silo")"); fi
+fi
 
-# True when $1 is $2 or lies under it, by path or, for folders that exist, as the same folder:
-# a name typed in another case reaches the same folder on the Mac's disk.
+# $1 as APFS compares names by default: without case, and in one Unicode normalization, so
+# `ÉTÉ` and `été`, or `é` in one code point and in two, are one name. ASCII needs only tr; any
+# other text goes through perl, and fails when perl cannot fold it. Perl folds by the Unicode it
+# was built with (13 for perl 5.34), and APFS by a newer one: a letter perl does not know, such
+# as the Glagolitic `Ⱟ` of Unicode 14, may have a case APFS folds, so it cannot be folded here.
+folded() {
+  if [[ -z "$(printf '%s' "$1" | LC_ALL=C tr -d '\001-\177')" ]]; then
+    printf '%s' "$1" | LC_ALL=C tr 'A-Z' 'a-z'
+    return 0
+  fi
+  /usr/bin/perl -CSA -MUnicode::Normalize -Mfeature=fc \
+    -e 'exit 1 if $ARGV[0] =~ /\p{Unassigned}/; print NFD(fc(NFD($ARGV[0])))' -- "$1" 2>/dev/null
+}
+
+# True when $1 is $2 or lies under it, as the Mac's disk finds them, whether $2 exists yet or
+# not. The deepest folder of $2 that exists is found by its identity, so a link, a name typed in
+# another case or the firmlink /System/Volumes/Data reaches it. The names of $2 below it do not
+# exist yet: they are compared as APFS compares names by default (folded). A name that cannot
+# be folded counts as the same, so the guard refuses rather than lets through.
 within() {
-  local path="$1" top="$2" top_id
+  local path="$1" top="$2" anchor tail="" anchor_id below=""
   if [[ "$path" == "$top" || "$path" == "$top/"* ]]; then return 0; fi
-  [[ -e "$top" ]] || return 1
-  top_id="$(stat -f '%d:%i' -- "$top")"
+  anchor="$top"
+  while [[ ! -e "$anchor" ]]; do
+    tail="/$(basename -- "$anchor")$tail"
+    anchor="$(dirname -- "$anchor")"
+  done
+  anchor_id="$(stat -f '%d:%i' -- "$anchor")"
+  tail="$(folded "$tail")" || return 0
   while :; do
-    if [[ -e "$path" && "$(stat -f '%d:%i' -- "$path")" == "$top_id" ]]; then return 0; fi
+    if [[ -e "$path" && "$(stat -f '%d:%i' -- "$path")" == "$anchor_id" ]]; then
+      below="$(folded "$below")" || return 0
+      if [[ -z "$tail" || "$below" == "$tail" || "$below" == "$tail/"* ]]; then return 0; fi
+    fi
     [[ "$path" == "/" ]] && return 1
+    below="/$(basename -- "$path")$below"
     path="$(dirname -- "$path")"
   done
 }
@@ -154,26 +209,49 @@ elif [[ -n "$data_dir" ]]; then
     parent="$(dirname -- "$(absolute "$given")")"
     [[ -d "$parent" ]] || fail "--data $given: its parent $parent does not exist"
     data_dir="$(cd -- "$parent" && pwd -P)/$(basename -- "$given")"
+    # A link to nothing: the folder it names, the owner's data among others, may be made later,
+    # and the app would then reach it.
+    [[ ! -L "$data_dir" ]] ||
+      fail "--data $given is a symbolic link to $(readlink -- "$data_dir"), which does not exist: give a folder, or a new name"
   fi
 fi
 
-# The mock engine completes every effect without a real computer: it must never run on the
-# owner's data, named by --live-data or by --data.
-if [[ "$engine" == "mock" ]]; then
-  if [[ $live_data -eq 1 ]]; then fail "--engine mock never runs on --live-data"; fi
-  for owners in "$live_dir" "$home_live_dir"; do
-    if [[ -n "$data_dir" ]] && within "$data_dir" "$owners"; then
-      fail "--engine mock never runs on the owner's data, and --data $data_dir is in $owners"
+# The owner's data is reached only through --live-data, which an agent passes only when the
+# owner asks: --data inside it would connect the app to the owner's engine and computers. The
+# mock engine completes every effect without a real computer, so it never runs on the owner's
+# data at all.
+if [[ "$engine" == "mock" && $live_data -eq 1 ]]; then fail "--engine mock never runs on --live-data"; fi
+if [[ $live_data -eq 0 && -n "$data_dir" ]]; then
+  for owners in "${owners_dirs[@]}"; do
+    if within "$data_dir" "$owners"; then
+      if [[ "$engine" == "mock" ]]; then
+        fail "--engine mock never runs on the owner's data, and --data $data_dir is in $owners"
+      fi
+      fail "--data $data_dir is in the owner's data $owners: pass --live-data instead, and only when the owner asks"
     fi
   done
+  # The engine makes <data>/run and its socket itself, never as links, and refuses a linked run
+  # folder. A link there would lead the app, which connects to <data>/run/engine.sock, to the
+  # socket of another engine, the owner's among them.
+  for made in "$data_dir/run" "$data_dir/run/engine.sock"; do
+    [[ ! -L "$made" ]] ||
+      fail "--data $data_dir holds a symbolic link at ${made#"$data_dir/"}, to $(readlink -- "$made"): give a folder the engine made, or a new one"
+  done
 fi
+
+# The length of $1 in bytes, whatever the locale: an accented letter counts as two.
+byte_length() {
+  local text="$1"
+  local LC_ALL=C
+  echo "${#text}"
+}
 
 # The app connects to <data>/run/engine.sock whatever --engine is, so the path must fit. macOS
 # counts it in bytes, so it is measured in bytes and not in characters.
 check_socket() {
   local socket="$1$socket_name"
-  local LC_ALL=C
-  local length=${#socket}
+  local length
+  length="$(byte_length "$socket")"
   if [[ $length -gt $socket_path_max ]]; then
     fail "the engine's socket $socket would be $length bytes, longer than $socket_path_max: give a shorter --data"
   fi
@@ -216,23 +294,36 @@ case "$engine" in
 esac
 
 # A trace file given relative is taken from where the script was started, and its folder is
-# made private, as the app makes it. Its own name is not resolved: the app refuses a link.
+# made private, as the app makes it. Its own name is not resolved: the app refuses a link. It is
+# never in the owner's data, even with --live-data: making its folder there would make the
+# owner's data folder before the engine does, and the trace has no place among the engine's
+# files.
 if [[ -n "$trace_file" ]]; then
   trace_file="$(absolute "$trace_file")"
+  for owners in "${owners_dirs[@]}"; do
+    if within "$(resolved "$trace_file")" "$owners"; then
+      fail "--trace-file $trace_file is in the owner's data $owners: give a path outside it"
+    fi
+  done
   trace_parent="$(dirname -- "$trace_file")"
   (umask 077 && mkdir -p -- "$trace_parent") || fail "--trace-file: cannot make $trace_parent"
   trace_file="$(cd -- "$trace_parent" && pwd -P)/$(basename -- "$trace_file")"
 fi
 
 # The run's folder holds the trace, the logs and, by default, the data. It is made in
-# $ATELIER_TMP when that path is short, else in /private/tmp, and its links are resolved, so the
-# socket path stays short and the engine is never handed a link such as /tmp. It is kept when
-# the script exits, with or without --wait, so its trace and logs can be read; cleanup_cmd
-# removes it.
+# $ATELIER_TMP when that path is short and not in the owner's data, else in /private/tmp, and its
+# links are resolved, so the socket path stays short and the engine is never handed a link such
+# as /tmp. It is kept when the script exits, with or without --wait, so its trace and logs can be
+# read; cleanup_cmd removes it.
 base="/private/tmp"
 if [[ -n "${ATELIER_TMP:-}" && -d "$ATELIER_TMP" ]]; then
   atelier_tmp="$(cd -- "$ATELIER_TMP" && pwd -P)"
-  if [[ ${#atelier_tmp} -lt 64 ]]; then base="$atelier_tmp"; fi
+  # The run's folder holds the default data and the trace, which never go in the owner's data.
+  in_owners=0
+  for owners in "${owners_dirs[@]}"; do
+    if within "$atelier_tmp" "$owners"; then in_owners=1; fi
+  done
+  if [[ $in_owners -eq 0 && $(byte_length "$atelier_tmp") -lt 64 ]]; then base="$atelier_tmp"; fi
 fi
 run_dir="$(mktemp -d "$base/silo-traced-XXXXXX")"
 run_dir="$(cd -- "$run_dir" && pwd -P)"
@@ -322,7 +413,7 @@ echo "trace_mode=$trace_mode"
 echo "trace_file=$trace_file"
 echo "app_log=$app_log"
 if [[ -n "$engine_log" ]]; then echo "engine_log=$engine_log"; fi
-echo "dump_cmd=kill -USR1 $app_pid"
+if [[ $tracing -eq 1 ]]; then echo "dump_cmd=kill -USR1 $app_pid"; fi
 echo "stop_cmd=$stop_cmd"
 # run_dir is always a folder this script made; the data is in it only when it is <run_dir>/d.
 printf 'cleanup_cmd=rm -rf %q\n' "$run_dir"
