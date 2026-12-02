@@ -77,12 +77,41 @@ func onSmallStack<T: Sendable>(_ body: @escaping @Sendable () -> T) -> T? {
         let outside = try RecordLine.decode(line: Self.line(source: #"{"outside":"probe"}"#, kind: "computer_state", fields: #","computer_id":2,"state":"running""#))
         #expect(outside.kind == .other("computer_state"))
         #expect(try outside.engineEvent() == nil)
-        // Nor is a report, whatever its source says.
-        let report = try RecordLine.decode(line: Self.line(source: #"{"engine_event":3,"history":"\#(Self.history)"}"#, is: "report", kind: "computer_state", fields: #","computer_id":2,"state":"running""#))
-        #expect(report.kind == .event(.computerState))
-        #expect(try report.engineEvent() == nil)
         let fact = try RecordLine.decode(line: Self.line(source: #"{"engine_event":3,"history":"\#(Self.history)"}"#, kind: "computer_state", fields: #","computer_id":2,"state":"running""#))
         #expect(try fact.engineEvent() == .computerState(computer: 2, state: .running))
+    }
+
+    /// The recorder writes every engine event as a fact: a line that says an engine event is a
+    /// report is refused, so no line read is both.
+    @Test func anEngineEventIsAlwaysAFact() throws {
+        let source = #"{"engine_event":3,"history":"\#(Self.history)"}"#
+        #expect(throws: SiloError.decodingFailed("RecordLine: an engine event that is a report")) {
+            try RecordLine.decode(line: Self.line(source: source, is: "report", kind: "computer_state", fields: #","computer_id":2,"state":"running""#))
+        }
+        #expect(throws: SiloError.self) {
+            try RecordLine.decode(line: Self.line(source: #"{"engine_event":3}"#, is: "report", kind: "report"))
+        }
+        // From outside, a report stays a report.
+        let report = try RecordLine.decode(line: Self.line(source: #"{"outside":"probe"}"#, is: "report", kind: "report"))
+        #expect(report.is == .report && report.kind == .report)
+    }
+
+    /// A `computer_added` line of protocol v1 names a fork's checkpoint and never its parent
+    /// computer (`engine/src/loop/server.zig`, `originOf`). The record still reads it as a fork;
+    /// a live event with half a parent is still refused, and so is a record line naming the
+    /// parent computer without its checkpoint, or naming it as null, which the engine never wrote.
+    @Test func aFirstVersionForkNamesOnlyItsCheckpoint() throws {
+        let source = #"{"engine_event":3,"history":"\#(Self.history)"}"#
+        let base = #","computer_id":4,"name":"old","role":"fork","state":"setting_up","network_mode":"open","op":null"#
+        let legacy = try RecordLine.decode(line: Self.line(source: source, kind: "computer_added", fields: base + #","parent_checkpoint":11"#))
+        #expect(try legacy.engineEvent() == .computerAdded(.init(
+            computer: 4, name: "old", state: .settingUp, networkMode: .open, parentComputer: nil, parentCheckpoint: 11, op: nil)))
+        for parent in [#","parent_computer":1"#, #","parent_computer":1,"parent_checkpoint":null"#, #","parent_computer":null,"parent_checkpoint":11"#] {
+            let line = try RecordLine.decode(line: Self.line(source: source, kind: "computer_added", fields: base + parent))
+            #expect(throws: SiloError.self, "\(parent)") { try line.engineEvent() }
+        }
+        let live = #"{"seq":3,"ends_input":true,"event":{"kind":"computer_added","data":{"computer":4,"name":"old","state":"setting_up","network_mode":"open","parent_checkpoint":11,"op":null}}}"#
+        #expect(throws: SiloError.self) { try FollowResult.decodeEvents(Data(#"{"v":2,"events":[\#(live)]}"#.utf8)) }
     }
 
     @Test func onlyAnEventsOwnKindFieldIsRenamedBack() throws {

@@ -33,8 +33,11 @@ public final class LiveSiloClient: SiloClientProtocol {
 
     /// A read: its JSON, its buffer freed whatever the status.
     private func read(_ call: (UInt64, UnsafeMutablePointer<SiloBuf>) -> SiloStatus) throws(SiloError) -> Data {
-        let raw = try handle.openRaw()
-        return try SiloLibrary.withActiveCall { () throws(SiloError) -> Data in
+        try read(raw: handle.openRaw(), call)
+    }
+
+    private func read(raw: UInt64, _ call: (UInt64, UnsafeMutablePointer<SiloBuf>) -> SiloStatus) throws(SiloError) -> Data {
+        try SiloLibrary.withActiveCall { () throws(SiloError) -> Data in
             var out = emptyBuf
             let status = call(raw, &out)
             SiloLibrary.afterCall()
@@ -107,8 +110,9 @@ public final class LiveSiloClient: SiloClientProtocol {
         guard timeoutMs >= -1 else { throw .failed(.invalidArgument, message: "timeoutMs must be >= -1") }
         // A batch the library applied and this client could not hand out whole: the caller
         // reads the whole state again before anything else.
-        if let owed = handle.pendingResync {
-            return FollowResult(kind: .resync, history: owed.history, seq: owed.seq)
+        let pending = handle.pendingResync
+        if pending.owed {
+            return .resync(at: pending.at)
         }
         let (out, events) = try SiloLibrary.withActiveCall { () throws(SiloError) -> (SiloFollow, Data) in
             var out = SiloFollow()
@@ -127,19 +131,24 @@ public final class LiveSiloClient: SiloClientProtocol {
     /// cannot read whole, or a kind it does not know, the library has already moved its state
     /// past them: the next `follow` says `resync`, until a `snapshot` succeeds.
     func interpretFollow(kind: Int32, history: HistoryId, seq: UInt64, announced: UInt32, eventsJSON: Data) throws(SiloError) -> FollowResult {
-        handle.noteFollow(history: history, seq: seq)
+        let at = FollowPosition(history: history, seq: seq)
+        handle.noteFollow(at)
         switch kind {
         case Int32(SILO_FOLLOW_NONE.rawValue):
-            return FollowResult(kind: .none, history: history, seq: seq)
+            return .none(at: at)
         case Int32(SILO_FOLLOW_RESYNC.rawValue):
-            return FollowResult(kind: .resync, history: history, seq: seq)
+            return .resync(at: at)
         case Int32(SILO_FOLLOW_EVENTS.rawValue):
             do throws(SiloError) {
                 let events = try FollowResult.decodeEvents(eventsJSON)
                 guard events.count == Int(announced) else {
                     throw .decodingFailed("SiloFollow: \(events.count) events where \(announced) were announced")
                 }
-                return FollowResult(kind: .events, history: history, seq: seq, events: events)
+                // The library hands out events only when some were applied.
+                guard let batch = EventBatch(events) else {
+                    throw .decodingFailed("SiloFollow: events announced with none handed out")
+                }
+                return .events(at: at, batch)
             } catch {
                 handle.markOwesResync()
                 throw error
@@ -216,8 +225,7 @@ public final class LiveSiloClient: SiloClientProtocol {
 
     public func secretsAdd(name: String, allowedHosts: [String], value: SecretBytes) throws(SiloError) -> SiloAcceptedResult {
         // The bytes are wiped on every way out: here when the handle is closed, else inside
-        // `consumeAndWipe`, under its lock, whatever the call does. Nothing wipes them after
-        // that lock is let go, when they may already hold another secret.
+        // `consumeAndWipe`, under its lock, whatever the call does.
         let raw: UInt64
         do {
             raw = try handle.openRaw()
@@ -358,25 +366,33 @@ public final class LiveSiloClient: SiloClientProtocol {
     public func receiptsExport(
         receipt: UInt64, format: ExportFormat, includeRecord: Bool, includeDiffs: Bool, destPath: String?
     ) throws(SiloError) -> ExportOutput {
-        let dest = destPath ?? ""
-        let data = try read { h, out in
-            withSiloStr(dest) {
-                silo_receipts_export(h, receipt, format.rawCode, includeRecord, includeDiffs, $0, out)
-            }
+        try export(destPath) { h, dest, out in
+            silo_receipts_export(h, receipt, format.rawCode, includeRecord, includeDiffs, dest, out)
         }
-        return try ExportOutput.decode(data, wroteToPath: !dest.isEmpty)
     }
 
     public func receiptsExportBetween(
         computer: UInt64, from: UInt64, to: UInt64, format: ExportFormat, includeRecord: Bool, includeDiffs: Bool,
         destPath: String?
     ) throws(SiloError) -> ExportOutput {
-        let dest = destPath ?? ""
-        let data = try read { h, out in
-            withSiloStr(dest) {
-                silo_receipts_export_between(h, computer, from, to, format.rawCode, includeRecord, includeDiffs, $0, out)
-            }
+        try export(destPath) { h, dest, out in
+            silo_receipts_export_between(h, computer, from, to, format.rawCode, includeRecord, includeDiffs, dest, out)
         }
-        return try ExportOutput.decode(data, wroteToPath: !dest.isEmpty)
+    }
+
+    /// An export, to `destPath` or, when it is nil, back as text. The library reads a path of no
+    /// bytes as no destination, so an empty `destPath` is refused here rather than sent: an
+    /// export asked for a file never comes back as text. A closed handle is reported first.
+    private func export(
+        _ destPath: String?, _ call: (UInt64, SiloStr, UnsafeMutablePointer<SiloBuf>) -> SiloStatus
+    ) throws(SiloError) -> ExportOutput {
+        let raw = try handle.openRaw()
+        guard let destPath else {
+            let data = try read(raw: raw) { h, out in call(h, SiloStr(ptr: nil, len: 0), out) }
+            return try ExportOutput.decode(data, wroteToPath: false)
+        }
+        guard !destPath.isEmpty else { throw .failed(.invalidArgument, message: "destPath is empty") }
+        let data = try read(raw: raw) { h, out in withSiloStr(destPath) { call(h, $0, out) } }
+        return try ExportOutput.decode(data, wroteToPath: true)
     }
 }

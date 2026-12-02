@@ -211,31 +211,50 @@ public struct EventRecord: Hashable, Sendable, Decodable {
     public let event: SiloEvent
 }
 
-public enum FollowKind: Hashable, Sendable {
-    /// Nothing new before the time ran out.
-    case none
-    /// Whole inputs' events were applied; `events` lists them.
-    case events
-    /// The client's state is not the one last handed out: read it again with `snapshot()`.
-    case resync
-}
-
-/// What one `follow` found, and the history and event number the client's state is now at.
-public struct FollowResult: Hashable, Sendable {
-    public let kind: FollowKind
+/// Where the client's state is: the history and the number of the last event applied.
+public struct FollowPosition: Hashable, Sendable {
     public let history: HistoryId
     public let seq: UInt64
-    public let events: [EventRecord]
 
-    public init(kind: FollowKind, history: HistoryId, seq: UInt64, events: [EventRecord] = []) {
-        self.kind = kind
+    public init(history: HistoryId, seq: UInt64) {
         self.history = history
         self.seq = seq
-        self.events = events
     }
 
     /// The history as `SiloProjection.history` writes it.
     public var historyHex: String { history.hex }
+}
+
+/// The events one `follow` handed out, in order: never empty, so an empty batch cannot be
+/// written down.
+public struct EventBatch: Hashable, Sendable {
+    public let records: [EventRecord]
+
+    /// Nil for no event.
+    public init?(_ records: [EventRecord]) {
+        guard !records.isEmpty else { return nil }
+        self.records = records
+    }
+}
+
+/// What one `follow` found.
+public enum FollowResult: Hashable, Sendable {
+    /// Nothing new before the time ran out; the state is still at `at`.
+    case none(at: FollowPosition)
+    /// Whole inputs' events were applied, and the state is now at `at`.
+    case events(at: FollowPosition, EventBatch)
+    /// The client's state is not the one last handed out: read it again with `snapshot()`.
+    /// `at` is where the library says the state is, or nil when no `follow` reached the
+    /// library yet, so no position is made up.
+    case resync(at: FollowPosition?)
+
+    /// Where the state is, when this result says.
+    public var position: FollowPosition? {
+        switch self {
+        case .none(let at), .events(let at, _): at
+        case .resync(let at): at
+        }
+    }
 
     private struct Events: Decodable {
         let events: [EventRecord]
@@ -244,5 +263,21 @@ public struct FollowResult: Hashable, Sendable {
     /// `{"v":2,"events":[...]}`.
     static func decodeEvents(_ data: Data) throws(SiloError) -> [EventRecord] {
         try SiloJSON.decode(Events.self, from: data).events
+    }
+}
+
+extension SiloEvent.ComputerAdded {
+    private enum Keys: String, CodingKey { case computer, name, state, networkMode, op }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: Keys.self)
+        computer = try c.decode(UInt64.self, forKey: .computer)
+        name = try c.decode(String.self, forKey: .name)
+        state = try c.decode(ComputerState.self, forKey: .state)
+        networkMode = try c.decode(NetworkMode.self, forKey: .networkMode)
+        let parent = try ParentFields.decode(decoder)
+        parentComputer = parent.computer
+        parentCheckpoint = parent.checkpoint
+        op = try c.decodeIfPresent(UInt64.self, forKey: .op)
     }
 }

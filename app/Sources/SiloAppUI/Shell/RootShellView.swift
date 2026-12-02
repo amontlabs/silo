@@ -12,37 +12,76 @@ enum ShellPanel: Hashable, Sendable {
     case jumpTo
 }
 
-/// What the window shows over its stage: a panel, or the list of every computer. The menu
-/// commands, the menu bar panel and the window share one, so each can open a panel.
+/// What floats over the stage: nothing, the list of every computer, or one panel. One value
+/// holds it, so a panel and the list can never show together.
+enum ShellOverlay: Equatable, Sendable {
+    case none
+    /// The list of every computer, hung under the top bar's overflow pill.
+    case switcher
+    case panel(ShellPanel)
+}
+
+/// What the window shows over its stage. The menu commands, the menu bar panel and the window
+/// share one, so each can open a panel. Every change goes through one of its methods, each
+/// traced.
 @MainActor @Observable
 final class ShellState {
-    var panel: ShellPanel?
-    /// The list of every computer, hung under the top bar's overflow pill.
-    var showsSwitcher = false
+    private(set) var overlay: ShellOverlay = .none
     /// Where the overflow pill is, in the shell's coordinate space.
     var switcherAnchor: CGRect = .zero
 
+    /// The panel that shows, if one does.
+    var panel: ShellPanel? {
+        if case .panel(let panel) = overlay { return panel }
+        return nil
+    }
+
+    /// Whether the list of every computer shows.
+    var showsSwitcher: Bool { overlay == .switcher }
+
+    /// Shows `panel`, in place of whatever showed.
     func open(_ panel: ShellPanel) {
-        let before = (self.panel, showsSwitcher)
-        showsSwitcher = false
-        self.panel = panel
-        if before.0 != nil, before.0 != panel { Self.releaseDismissedPanelFocus() }
-        AppKitTracerBridge.shared.noteShellChanged("shell.open", before: before, shell: self)
+        set(.panel(panel), "shell.open")
     }
 
+    /// Shows `panel`, or closes it when it is the one that shows.
     func toggle(_ panel: ShellPanel) {
-        let before = (self.panel, showsSwitcher)
-        showsSwitcher = false
-        self.panel = self.panel == panel ? nil : panel
-        if before.0 != nil, self.panel != before.0 { Self.releaseDismissedPanelFocus() }
-        AppKitTracerBridge.shared.noteShellChanged("shell.toggle", before: before, shell: self)
+        set(self.panel == panel ? .none : .panel(panel), "shell.toggle")
     }
 
+    /// Shows the list of every computer, in place of whatever showed.
+    func openSwitcher() {
+        set(.switcher, "shell.openSwitcher")
+    }
+
+    /// Shows the list of every computer, or closes it when it shows.
+    func toggleSwitcher() {
+        set(showsSwitcher ? .none : .switcher, "shell.toggleSwitcher")
+    }
+
+    /// Closes whatever shows: a panel or the list.
     func close() {
-        let before = (panel, showsSwitcher)
-        panel = nil
-        if before.0 != nil { Self.releaseDismissedPanelFocus() }
-        AppKitTracerBridge.shared.noteShellChanged("shell.close", before: before, shell: self)
+        set(.none, "shell.close")
+    }
+
+    /// Closes `panel` if it is the one that shows, and nothing else: a panel that closes itself
+    /// late never closes another that opened since.
+    func close(_ panel: ShellPanel) {
+        guard self.panel == panel else { return }
+        set(.none, "shell.closePanel")
+    }
+
+    /// Closes the list of every computer if it shows, and nothing else.
+    func closeSwitcher() {
+        guard showsSwitcher else { return }
+        set(.none, "shell.closeSwitcher")
+    }
+
+    private func set(_ next: ShellOverlay, _ name: String) {
+        let before = overlay
+        overlay = next
+        if case .panel(let was) = before, next != .panel(was) { Self.releaseDismissedPanelFocus() }
+        AppKitTracerBridge.shared.noteShellChanged(name, before: before, shell: self)
     }
 
     /// Moves keyboard focus off a text field or hidden/detached responder when a modal panel closes
@@ -120,12 +159,6 @@ extension SiloStore {
         }
     }
 
-    /// Opens Overview, in `mode` when one is given.
-    func showOverview(_ mode: OverviewMode? = nil) {
-        if let mode { overviewMode = mode }
-        activeView = .overview
-    }
-
     /// Whether the pending action `id` has not resolved: on its way, waiting for its operation,
     /// or with an outcome that is not known yet.
     func isPendingAction(_ id: UInt64?) -> Bool {
@@ -176,12 +209,10 @@ extension ActionSummary.Kind {
 /// The stage is one of two slots: Overview, or the workspace of the computer the window shows.
 struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
     let store: SiloStore
-    private let shellOverride: ShellState?
+    let shell: ShellState
     private let overview: (_ onOpenNewComputer: @escaping () -> Void) -> OverviewContent
     private let workspace: (_ computerId: UInt64, _ onOpenSecrets: @escaping () -> Void) -> WorkspaceContent
 
-    /// Made only when no shell state is passed in.
-    @State private var ownShell: ShellState?
     @State private var isFullScreen = false
     /// Where the traffic lights end, as the window reports it.
     @State private var leadingChromeInset = TopBar.defaultLeadingInset
@@ -189,26 +220,17 @@ struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
 
     init(
         store: SiloStore,
-        shell: ShellState? = nil,
+        shell: ShellState,
         @ViewBuilder overview: @escaping (_ onOpenNewComputer: @escaping () -> Void) -> OverviewContent,
         @ViewBuilder workspace: @escaping (_ computerId: UInt64, _ onOpenSecrets: @escaping () -> Void) -> WorkspaceContent
     ) {
         self.store = store
-        self.shellOverride = shell
-        _ownShell = State(initialValue: shell == nil ? ShellState() : nil)
+        self.shell = shell
         self.overview = overview
         self.workspace = workspace
     }
 
-    private var shell: ShellState {
-        if let shellOverride { return shellOverride }
-        if let ownShell { return ownShell }
-        return ShellState()
-    }
-
     var body: some View {
-        let shell = shell
-
         VStack(spacing: 0) {
             TopBar(store: store, shell: shell, isFullScreen: isFullScreen, leadingChromeInset: leadingChromeInset)
             Hairline()
@@ -278,13 +300,12 @@ struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
 
     @ViewBuilder
     private var panelLayer: some View {
-        let shell = shell
         switch shell.panel {
         case .newComputer:
-            NewComputerPanel(store: store) { shell.close() }
+            NewComputerPanel(store: store) { shell.close(.newComputer) }
                 .transition(PanelFade())
         case .secrets:
-            SecretsPanel(store: store) { shell.close() }
+            SecretsPanel(store: store) { shell.close(.secrets) }
                 .transition(PanelFade())
         case .jumpTo:
             JumpToPalette(store: store, shell: shell)
@@ -297,17 +318,14 @@ struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
     /// Escape closes what is on top, one thing per press: a panel, the list of computers, then
     /// the receipt the open computer is scoped to.
     private func handleEscape() {
-        let shell = shell
-        let before = shell.panel?.traceName ?? (shell.showsSwitcher ? "switcher" : "none")
-        if shell.panel != nil {
+        let before = shell.overlay
+        if before != .none {
             shell.close()
-        } else if shell.showsSwitcher {
-            shell.showsSwitcher = false
         } else if let id = store.activeComputerId, !store.scope(of: id).isLive {
             store.returnToLive(computer: id)
         }
         AppKitTracerBridge.shared.noteEscape("panel.escape", fields: [
-            "before": before, "after": shell.panel?.traceName ?? (shell.showsSwitcher ? "switcher" : "none"),
+            "before": before.traceName, "after": shell.overlay.traceName,
         ])
     }
 }
@@ -424,7 +442,7 @@ private struct OverviewPill: View {
         let waiting = store.projection?.links.count ?? 0
 
         Button {
-            shell.showsSwitcher = false
+            shell.closeSwitcher()
             store.showOverview()
         } label: {
             HStack(spacing: 6) {

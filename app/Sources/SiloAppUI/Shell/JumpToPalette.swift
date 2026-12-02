@@ -213,7 +213,7 @@ struct JumpToPalette: View {
                 id: "overview-\(mode.rawValue)", title: "Overview: \(mode.title)",
                 symbol: mode == .timeline ? "point.3.connected.trianglepath.dotted" : "clock.arrow.circlepath"
             ) {
-                shell.close()
+                shell.close(.jumpTo)
                 store.showOverview(mode)
             })
         }
@@ -228,7 +228,7 @@ struct JumpToPalette: View {
                 symbol: "desktopcomputer",
                 trailing: .computer(computer.state, computer.networkMode)
             ) {
-                shell.close()
+                shell.close(.jumpTo)
                 store.openComputer(computer.id)
             })
         }
@@ -240,7 +240,7 @@ struct JumpToPalette: View {
                     id: "checkpoint-\(computer.id)-\(checkpoint.id)", title: "#\(checkpoint.id)\(name)",
                     detail: "Receipt on \(computer.name)", symbol: "smallcircle.filled.circle", searchOnly: true
                 ) {
-                    shell.close()
+                    shell.close(.jumpTo)
                     store.openReceipt(computer: computer.id, span: ReceiptSpan(endingAt: checkpoint.id))
                 })
             }
@@ -254,7 +254,7 @@ struct JumpToPalette: View {
         })
         if !store.connectionState.isLive {
             out.append(JumpItem(id: "reconnect", title: "Reconnect now", symbol: "arrow.clockwise", trailing: .shortcut("⌘R")) {
-                shell.close()
+                shell.close(.jumpTo)
                 store.reconnectNow()
             })
         }
@@ -273,7 +273,7 @@ struct JumpToPalette: View {
 
         func add(_ key: String, _ title: String, _ symbol: String, _ action: UserAction) {
             out.append(JumpItem(id: "action-\(key)-\(id)", title: title, detail: computer.name, symbol: symbol) {
-                shell.close()
+                shell.close(.jumpTo)
                 Task { await store.perform(action) }
             })
         }
@@ -311,7 +311,7 @@ struct JumpToPalette: View {
     }
 
     private func close() {
-        shell.close()
+        shell.close(.jumpTo)
     }
 
     private func escape() {

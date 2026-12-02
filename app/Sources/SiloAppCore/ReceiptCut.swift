@@ -142,18 +142,49 @@ public struct ReceiptCut: Hashable, Sendable {
         if let row = store.projection?.computer(computer) {
             return origin(parentComputer: row.parentComputer, parentCheckpoint: row.parentCheckpoint)
         }
-        return origin(record: store.recordsByComputer[computer]?.value)
+        return origin(record: store.recordsByComputer[computer]?.value, of: computer)
     }
 
-    /// Where a computer came from, as the `computer_added` line of its record says. A line
-    /// written before lines named the parent computer says nothing of it.
-    static func origin(record: RecordLog?) -> Origin {
-        guard let added = record?.lines.first(where: { $0.is == .fact && $0.kind == .event(.computerAdded) }),
-              let parent = added.fields["parent_computer"], let checkpoint = added.fields["parent_checkpoint"]
+    /// Where `computer` came from, as the `computer_added` line of its record says, read by its
+    /// two parent fields alone, as the engine's `originOf` reads them
+    /// (`engine/src/loop/server.zig`). Where the engine turns to something else, the app holds
+    /// nothing it could turn to, so where the computer came from is not known: a line that names
+    /// neither field sends the engine to its state, which no longer holds the computer when the
+    /// app reads its record, and a fork recorded by protocol v1, which names its checkpoint and
+    /// not the computer it was forked from, sends it to the other records. A parent named in
+    /// part, one that is the computer itself, or one that is not a number is damage.
+    static func origin(record: RecordLog?, of computer: UInt64) -> Origin {
+        guard let added = record?.lines.first(where: { $0.is == .fact && $0.kind.rawValue == "computer_added" }),
+              let parent = ParentField(added.fields["parent_computer"]),
+              let checkpoint = ParentField(added.fields["parent_checkpoint"])
         else { return .unknown }
-        if parent == .null && checkpoint == .null { return .setUp }
-        guard let pc = parent.uint64Value, let cp = checkpoint.uint64Value else { return .unknown }
-        return .fork(computer: pc, checkpoint: cp)
+        switch (checkpoint, parent) {
+        case (.none, .absent), (.none, .none):
+            return .setUp
+        case (.id(let cp), .id(let pc)):
+            return pc == computer ? .unknown : .fork(computer: pc, checkpoint: cp)
+        case (.absent, _), (.none, .id), (.id, .none), (.id, .absent):
+            return .unknown
+        }
+    }
+
+    /// A parent field of a `computer_added` line, as the engine's `idField` reads it.
+    private enum ParentField {
+        case absent
+        case none
+        case id(UInt64)
+
+        /// Nil for damage: anything but null or a number above zero that fits a signed 64-bit
+        /// integer, as the engine reads JSON numbers.
+        init?(_ value: JSONValue?) {
+            switch value {
+            case nil: self = .absent
+            case .null?: self = .none
+            case .int(let n)? where n > 0: self = .id(UInt64(n))
+            case .uint(let n)? where n > 0 && n <= UInt64(Int64.max): self = .id(n)
+            default: return nil
+            }
+        }
     }
 
     static func origin(parentComputer: UInt64?, parentCheckpoint: UInt64?) -> Origin {

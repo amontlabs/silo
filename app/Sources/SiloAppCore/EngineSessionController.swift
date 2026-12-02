@@ -33,6 +33,9 @@ public struct EngineConnection: Sendable {
     /// Goes up with each connection, never repeats.
     public let id: UInt64
     let client: any SiloClientProtocol
+    /// The store's calls of this handle, one at a time, actions first. The session's own
+    /// `snapshot` and `follow` are not in it.
+    let calls = CallQueue()
 }
 
 /// What the session tells the store. Every call comes on the main actor, in order.
@@ -44,11 +47,14 @@ protocol EngineSessionDelegate: AnyObject {
     /// that returned before it was read.
     func sessionLive(_ connection: EngineConnection, snapshot: SiloProjection, ticket: UInt64)
     /// `follow` delivered whole inputs, and `snapshot` is the state they lead to.
-    func sessionFollowed(connection: UInt64, result: FollowResult, snapshot: SiloProjection)
+    func sessionFollowed(connection: UInt64, events: EventBatch, snapshot: SiloProjection)
     /// The state was read again on the same connection, in the same history. `whole` is true
     /// when the engine handed out its whole state again (`SILO_FOLLOW_RESYNC`), which then
-    /// holds everything that happened before `ticket`.
-    func sessionResynced(connection: UInt64, snapshot: SiloProjection, whole: Bool, ticket: UInt64)
+    /// holds everything that happened before `ticket`. `events` are those `follow` delivered
+    /// that the state read does not match one for one: none after a `SILO_FOLLOW_RESYNC`.
+    /// They still say how operations ended.
+    func sessionResynced(
+        connection: UInt64, snapshot: SiloProjection, whole: Bool, ticket: UInt64, events: [EventRecord])
     /// The connection could not be made, or ended with `error`.
     func sessionDisconnected(_ error: SiloError?)
 }
@@ -157,6 +163,9 @@ public final class EngineSessionController: Sendable {
             s.active = nil
             s.waiter = nil
             s.timer = nil
+            // Nothing asked of the run that ended carries over to the next.
+            s.wakeRequested = false
+            s.restartRequested = nil
             return taken
         }
         for loop in retiring { loop.cancel() }
@@ -166,9 +175,12 @@ public final class EngineSessionController: Sendable {
         return retiring
     }
 
-    /// Connects again now, without waiting out the rest of a backoff.
+    /// Connects again now, without waiting out the rest of a backoff. While a connection is
+    /// open it does nothing: a wake kept until then would skip the backoff after a later
+    /// failure.
     public func reconnectNow() {
-        let (waiter, timer) = state.withLock { s in
+        let (waiter, timer) = state.withLock { s -> (CheckedContinuation<Void, Never>?, Task<Void, Never>?) in
+            guard s.active == nil, s.loop != nil else { return (nil, nil) }
             s.wakeRequested = true
             let taken = (s.waiter?.continuation, s.timer)
             s.waiter = nil
@@ -218,11 +230,21 @@ public final class EngineSessionController: Sendable {
         }
     }
 
+    /// How `serve` ended a connection.
     private enum Ending {
         case failed(SiloError)
         case historyChanged
-        case restartRequested(ResyncReason)
         case stopped
+    }
+
+    /// What the loop does once a connection ended.
+    private enum Next {
+        /// Connect again at once, showing `reason` as why the connection was replaced.
+        case replace(ResyncReason)
+        /// The connection failed: tell the store, then connect again, after a backoff unless
+        /// the session was evicted.
+        case reconnect(after: SiloError)
+        case stop
     }
 
     private func run(_ run: UInt64, _ box: DelegateBox) async {
@@ -280,21 +302,19 @@ public final class EngineSessionController: Sendable {
             }
             connection.client.close()
             guard isCurrent(run) else { break }
-            let ending: Ending = switch served {
-            case .stopped, .historyChanged: served
-            case .restartRequested, .failed:
-                requestedReason.map(Ending.restartRequested) ?? served
+            let next: Next = switch served {
+            case .stopped: .stop
+            case .historyChanged: .replace(.historyMismatch)
+            // A connection the store asked to replace fails once it is closed: it is replaced.
+            case .failed(let error): requestedReason.map(Next.replace) ?? .reconnect(after: error)
             }
-            switch ending {
-            case .stopped:
+            switch next {
+            case .stop:
                 return
-            case .historyChanged:
-                reason = .historyMismatch
-                replacing = true
-            case .restartRequested(let why):
+            case .replace(let why):
                 reason = why
                 replacing = true
-            case .failed(let error):
+            case .reconnect(let error):
                 reason = error.code == .sessionEvicted ? .sessionEvicted : .reconnected
                 replacing = false
                 await deliver(run, box) { $0.sessionDisconnected(error) }
@@ -310,7 +330,7 @@ public final class EngineSessionController: Sendable {
     /// How a connection that failed with `error` ends: once the handle's history is gone from
     /// the engine, by connecting again at once; any store-requested restart reason is resolved
     /// atomically under the retirement lock in `run`.
-    private func ending(_ error: SiloError, _ connection: EngineConnection) -> Ending {
+    private func ending(_ error: SiloError) -> Ending {
         error.code == .historyChanged ? .historyChanged : .failed(error)
     }
 
@@ -324,7 +344,7 @@ public final class EngineSessionController: Sendable {
             (try client.snapshot(), try client.engineStatus())
         }
         guard case .success(let (snapshot, status)) = first else {
-            if case .failure(let error) = first { return ending(error, connection) }
+            if case .failure(let error) = first { return ending(error) }
             return .stopped
         }
         guard isCurrent(run) else { return .stopped }
@@ -346,31 +366,36 @@ public final class EngineSessionController: Sendable {
             guard isCurrent(run) else { return .stopped }
             let result: FollowResult
             switch followed {
-            case .failure(let error): return ending(error, connection)
+            case .failure(let error): return ending(error)
             case .success(let r): result = r
             }
-            if result.historyHex != history { return .historyChanged }
-            switch result.kind {
+            // A resync before any follow reached the library says no history: the state read
+            // next says which it is.
+            if let at = result.position, at.historyHex != history { return .historyChanged }
+            let delivered: EventBatch?
+            switch result {
             case .none:
                 continue
-            case .events, .resync:
-                let read = await offMain { () throws(SiloError) -> SiloProjection in try client.snapshot() }
-                guard isCurrent(run) else { return .stopped }
-                let state: SiloProjection
-                switch read {
-                case .failure(let error): return ending(error, connection)
-                case .success(let s): state = s
+            case .events(_, let batch): delivered = batch
+            case .resync: delivered = nil
+            }
+            let read = await offMain { () throws(SiloError) -> SiloProjection in try client.snapshot() }
+            guard isCurrent(run) else { return .stopped }
+            let state: SiloProjection
+            switch read {
+            case .failure(let error): return ending(error)
+            case .success(let s): state = s
+            }
+            if state.history != history { return .historyChanged }
+            if let delivered, state.seq == result.position?.seq {
+                await deliver(run, box) {
+                    $0.sessionFollowed(connection: connection.id, events: delivered, snapshot: state)
                 }
-                if state.history != history { return .historyChanged }
-                if result.kind == .events && state.seq == result.seq {
-                    await deliver(run, box) {
-                        $0.sessionFollowed(connection: connection.id, result: result, snapshot: state)
-                    }
-                } else {
-                    let whole = result.kind == .resync
-                    await deliver(run, box) {
-                        $0.sessionResynced(connection: connection.id, snapshot: state, whole: whole, ticket: ticket)
-                    }
+            } else {
+                let whole = delivered == nil
+                let events = delivered?.records ?? []
+                await deliver(run, box) {
+                    $0.sessionResynced(connection: connection.id, snapshot: state, whole: whole, ticket: ticket, events: events)
                 }
             }
         }

@@ -80,11 +80,12 @@ struct WindowChrome: NSViewRepresentable {
                 name: NSWindow.didExitFullScreenNotification, object: window)
 
             // The view can land in its window in the middle of a SwiftUI update, where state
-            // must not change.
-            let fullScreen = inFullScreen
+            // must not change. Full screen is read when the report runs, so one entered or left
+            // in between is reported as it is.
             Task { @MainActor [weak self] in
-                self?.onFullScreenChange?(fullScreen)
-                self?.reportLeadingInset()
+                guard let self else { return }
+                onFullScreenChange?(inFullScreen)
+                reportLeadingInset()
             }
         }
 

@@ -181,9 +181,9 @@ import Testing
             #expect(FFI.code { _ = try client.secretsAdd(name: "github", allowedHosts: ["api.github.com"], value: value) } == .handleClosed)
             #expect(SecretBytesTests.allZero(value))
             let stopped = LiveSiloClient(handle: .wrapping(raw: .max))
-            value.withMutableBytes { $0.copyBytes(from: Array("ghp_secret".utf8)) }
-            #expect(FFI.code { _ = try stopped.secretsAdd(name: "github", allowedHosts: ["api.github.com"], value: value) } == .notInitialized)
-            #expect(SecretBytesTests.allZero(value))
+            let next = SecretBytes(copying: Array("ghp_secret".utf8))
+            #expect(FFI.code { _ = try stopped.secretsAdd(name: "github", allowedHosts: ["api.github.com"], value: next) } == .notInitialized)
+            #expect(SecretBytesTests.allZero(next))
         }
 
         /// Random sequences of starts, stops, opens and every call, against a model of what the
@@ -221,7 +221,8 @@ import Testing
                 case 5:
                     let value = SecretBytes(copying: (0..<Int(rng.next() % 64)).map { _ in UInt8(truncatingIfNeeded: rng.next()) })
                     let client = LiveSiloClient(handle: .wrapping(raw: rng.next() | (1 << 63)))
-                    expected = started ? .invalidHandle : .notInitialized
+                    // No bytes are no secret: refused before the library is reached.
+                    expected = value.count == 0 ? .invalidArgument : started ? .invalidHandle : .notInitialized
                     actual = FFI.code { _ = try client.secretsAdd(name: "s", allowedHosts: ["a.example"], value: value) }
                     #expect(SecretBytesTests.allZero(value), "step \(step)")
                 default:

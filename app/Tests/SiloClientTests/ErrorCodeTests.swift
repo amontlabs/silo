@@ -27,20 +27,40 @@ import Testing
         // 13 and 18 named failures of protocol v1 that v2 dropped: they name nothing, so no
         // number ever names two failures.
         #expect(SiloErrorCode.allCases.filter(\.isEngineCode).count == 32)
-        #expect(SiloErrorCode(rawCode: 13) == .unknown(13))
-        #expect(SiloErrorCode(rawCode: 18) == .unknown(18))
+        #expect(Self.unnamed(SiloErrorCode(rawCode: 13)) == 13)
+        #expect(Self.unnamed(SiloErrorCode(rawCode: 18)) == 18)
         #expect(SiloErrorCode(engineName: "already_set_up") == nil)
         #expect(SiloErrorCode(engineName: "cannot_drop_main") == nil)
     }
 
+    /// The number of an `unknown` code, or nil for a named one.
+    static func unnamed(_ code: SiloErrorCode) -> Int32? {
+        if case .unknown(let unknown) = code { return unknown.rawCode }
+        return nil
+    }
+
     @Test func aNumberThisBuildDoesNotNameIsKept() {
-        #expect(SiloErrorCode(rawCode: 0) == .unknown(0))
-        #expect(SiloErrorCode(rawCode: 35) == .unknown(35))
-        #expect(SiloErrorCode(rawCode: 1012) == .unknown(1012))
-        #expect(SiloErrorCode.unknown(77).rawCode == 77)
-        #expect(SiloErrorCode.unknown(77).engineName == nil)
+        #expect(Self.unnamed(SiloErrorCode(rawCode: 0)) == 0)
+        #expect(Self.unnamed(SiloErrorCode(rawCode: 35)) == 35)
+        #expect(Self.unnamed(SiloErrorCode(rawCode: 1012)) == 1012)
+        let unknown = SiloErrorCode(rawCode: 77)
+        #expect(unknown.rawCode == 77)
+        #expect(unknown.engineName == nil)
         #expect(SiloErrorCode(engineName: "no_such_code") == nil)
-        #expect(SiloErrorCode.unknown(77).userMessage == "Silo failed with code 77.")
+        #expect(unknown.userMessage == "Silo failed with code 77.")
+    }
+
+    /// Each number has one code: a number this build names is always its own case, and `unknown`
+    /// holds only the numbers it does not name. `unknown` cannot be written outside
+    /// `init(rawCode:)`, so `.unknown(1)` beside `.engineUnreachable` does not compile.
+    @Test func everyNumberHasExactlyOneCode() {
+        let named = Set(SiloErrorCode.table.map(\.raw))
+        for raw in Array(Int32(-2)...1100) + [.min, .max] {
+            let code = SiloErrorCode(rawCode: raw)
+            #expect(code.rawCode == raw)
+            #expect(SiloErrorCode(rawCode: code.rawCode) == code)
+            #expect((Self.unnamed(code) == nil) == named.contains(raw), "\(raw)")
+        }
     }
 
     /// Words `guides/writing.md` and `plan/words.json` say not to write.

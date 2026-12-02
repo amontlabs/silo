@@ -41,7 +41,7 @@ import Testing
         let shell = ShellState()
         #expect(shell.panel == nil)
 
-        shell.showsSwitcher = true
+        shell.openSwitcher()
         shell.open(.secrets)
         #expect(shell.panel == .secrets)
         #expect(!shell.showsSwitcher)
@@ -51,7 +51,7 @@ import Testing
         shell.toggle(.jumpTo)
         #expect(shell.panel == nil)
 
-        shell.showsSwitcher = true
+        shell.openSwitcher()
         shell.toggle(.newComputer)
         #expect(shell.panel == .newComputer)
         #expect(!shell.showsSwitcher)

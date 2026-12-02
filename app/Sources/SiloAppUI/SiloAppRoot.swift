@@ -29,6 +29,42 @@ enum AppearanceChoice: String, CaseIterable, Identifiable {
     static let storageKey = "silo.appearance"
 }
 
+/// Where a quit is: the app runs, waits for the store to close its connection, or has told AppKit
+/// to quit. It only moves forward.
+enum TerminationPhase: Equatable, Sendable {
+    case running
+    /// A quit was asked and waits for the store, at most `SiloAppDelegate.stopLimit`.
+    case stopping
+    /// AppKit was told to quit.
+    case replied
+
+    /// What a Quit does.
+    enum QuitStep: Equatable, Sendable {
+        /// The first Quit: wait for the store to close its connection.
+        case waitForStore
+        /// A Quit while one already waits or was answered: quit at once.
+        case quitNow
+    }
+
+    /// A Quit was asked. One that quits at once has answered AppKit, so no reply follows it.
+    mutating func askToQuit() -> QuitStep {
+        guard self == .running else {
+            self = .replied
+            return .quitNow
+        }
+        self = .stopping
+        return .waitForStore
+    }
+
+    /// The store closed, or the wait ran out: true only the first time while stopping, so AppKit
+    /// is answered once.
+    mutating func reply() -> Bool {
+        guard self == .stopping else { return false }
+        self = .replied
+        return true
+    }
+}
+
 /// Owns the store for the life of the process: it connects once the app has launched and
 /// closes the connection, waiting for every call in flight, before the app quits.
 @MainActor
@@ -39,8 +75,7 @@ public final class SiloAppDelegate: NSObject, NSApplicationDelegate {
     let shell = ShellState()
     /// Drawn once for the life of the app, not each time the scenes are read.
     let menuBarIcon = SiloIconRenderer.menuBarTemplateImage(side: 18)
-    private var stopping = false
-    private var replied = false
+    private var termination = TerminationPhase.running
 
     /// The longest a quit waits for the store to close its connection.
     private static let stopLimit: Duration = .seconds(2)
@@ -77,11 +112,10 @@ public final class SiloAppDelegate: NSObject, NSApplicationDelegate {
     /// returned, so no engine loop outlives it; or after two seconds, so a call stuck on a
     /// connection never holds the quit. A second Quit while it waits quits at once.
     public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard !stopping else {
+        guard termination.askToQuit() == .waitForStore else {
             stopTracing()
             return .terminateNow
         }
-        stopping = true
         let store = store
         Task { @MainActor [weak self] in
             await store.stop()
@@ -95,8 +129,7 @@ public final class SiloAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func replyOnce() {
-        guard !replied else { return }
-        replied = true
+        guard termination.reply() else { return }
         stopTracing()
         NSApp.reply(toApplicationShouldTerminate: true)
     }
@@ -239,6 +272,7 @@ private struct SiloCommands: Commands {
         return KeyboardShortcut(KeyEquivalent(Character("\(digit)")), modifiers: .command)
     }
 
+    /// Closes whatever floats over the stage, a panel or the list of computers, then goes.
     private func go(_ navigate: @MainActor () -> Void) {
         shell.close()
         navigate()
@@ -248,7 +282,7 @@ private struct SiloCommands: Commands {
     /// Shows `panel` over the window. Asked again while it shows in a visible window, it closes.
     private func show(_ panel: ShellPanel) {
         if shell.panel == panel, SiloMainWindow.current?.isVisible == true {
-            shell.close()
+            shell.close(panel)
         } else {
             shell.open(panel)
             SiloMainWindow.bringForward(openWindow)

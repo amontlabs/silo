@@ -302,10 +302,11 @@ final class AppKitTracerBridge {
     // -----------------------------------------------------------------------------------------
 
     /// The shell's panel or list changed: `name` says how, `before` what showed.
-    func noteShellChanged(_ name: String, before: (panel: ShellPanel?, showsSwitcher: Bool), shell: ShellState) {
+    func noteShellChanged(_ name: String, before: ShellOverlay, shell: ShellState) {
         guard let tracer else { return }
+        let panelBefore: String = if case .panel(let panel) = before { panel.traceName } else { "none" }
         tracer.record(category: .panel, name: name, fields: [
-            "panelBefore": before.panel?.traceName ?? "none", "switcherBefore": String(before.showsSwitcher),
+            "panelBefore": panelBefore, "switcherBefore": String(before == .switcher),
             "panel": shell.panel?.traceName ?? "none", "showsSwitcher": String(shell.showsSwitcher),
         ])
         lastShellChange = .now
@@ -941,6 +942,17 @@ extension ShellPanel {
         case .newComputer: SiloAccessibilityID.panelNewComputer
         case .secrets: SiloAccessibilityID.panelSecrets
         case .jumpTo: SiloAccessibilityID.panelJumpTo
+        }
+    }
+}
+
+extension ShellOverlay {
+    /// What floats over the stage, in a trace: a panel's name, "switcher" or "none".
+    var traceName: String {
+        switch self {
+        case .none: "none"
+        case .switcher: "switcher"
+        case .panel(let panel): panel.traceName
         }
     }
 }

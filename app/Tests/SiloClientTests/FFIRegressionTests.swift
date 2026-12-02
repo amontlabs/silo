@@ -138,6 +138,29 @@ extension FFI {
             FFI.stopClean()
         }
 
+        /// An empty destination is no path: refused, rather than read as "no destination", and
+        /// never sent. A closed handle is still reported first.
+        @Test func anEmptyExportPathIsRefusedWithoutReachingTheLibrary() throws {
+            try FFI.startFresh()
+            let client = LiveSiloClient(handle: .wrapping(raw: .max))
+            let calls = Counter()
+            let refused = SiloError.failed(.invalidArgument, message: "destPath is empty")
+            withAfterCallHook({ calls.add() }) {
+                #expect(throws: refused) {
+                    try client.receiptsExport(receipt: 1, format: .markdown, includeRecord: false, includeDiffs: false, destPath: "")
+                }
+                #expect(throws: refused) {
+                    try client.receiptsExportBetween(computer: 1, from: 1, to: 2, format: .jsonl, includeRecord: false, includeDiffs: false, destPath: "")
+                }
+            }
+            #expect(calls.value == 0)
+            // No destination at all still reaches the library.
+            #expect(FFI.code { _ = try client.receiptsExport(receipt: 1, format: .markdown, includeRecord: false, includeDiffs: false, destPath: nil) } == .invalidHandle)
+            client.close()
+            #expect(FFI.code { _ = try client.receiptsExport(receipt: 1, format: .markdown, includeRecord: false, includeDiffs: false, destPath: "") } == .handleClosed)
+            FFI.stopClean()
+        }
+
         /// A secret already wiped is never sent as zeros.
         @Test func aWipedSecretIsRefusedWithoutReachingTheLibrary() throws {
             try FFI.startFresh()
@@ -154,10 +177,12 @@ extension FFI {
                     try client.secretsAdd(name: "s", allowedHosts: ["a.example"], value: value)
                 }
                 #expect(calls.value == 1)
-                // Filled again, it is a secret again.
-                value.withMutableBytes { $0.copyBytes(from: Array("ghp_next".utf8)) }
-                #expect(FFI.code { _ = try client.secretsAdd(name: "s", allowedHosts: ["a.example"], value: value) } == .invalidHandle)
-                #expect(calls.value == 2)
+                // It is spent: a write gets no bytes, and it is still refused.
+                #expect(value.withMutableBytes { $0.count } == 0)
+                #expect(throws: SiloError.failed(.invalidArgument, message: "secret was already wiped")) {
+                    try client.secretsAdd(name: "s", allowedHosts: ["a.example"], value: value)
+                }
+                #expect(calls.value == 1)
             }
             client.close()
             FFI.stopClean()
@@ -171,15 +196,19 @@ extension FFI {
             let history = HistoryId(hi: 1, lo: 2)
             let one = Data(#"{"v":2,"events":[{"seq":5,"ends_input":true,"event":{"kind":"port_closed","data":{"port":1,"computer":1}}}]}"#.utf8)
             let read = try client.interpretFollow(kind: 1, history: history, seq: 5, announced: 1, eventsJSON: one)
-            #expect(read.kind == .events && read.events.count == 1)
-            #expect(try client.interpretFollow(kind: 0, history: history, seq: 5, announced: 0, eventsJSON: Data()).kind == .none)
-            #expect(try client.interpretFollow(kind: 2, history: history, seq: 5, announced: 0, eventsJSON: Data()).kind == .resync)
+            let at = FollowPosition(history: history, seq: 5)
+            guard case .events(at, let batch) = read else { throw SiloError.decodingFailed("not events: \(read)") }
+            #expect(batch.records.count == 1 && batch.records.last?.seq == 5)
+            #expect(try client.interpretFollow(kind: 0, history: history, seq: 5, announced: 0, eventsJSON: Data()) == .none(at: at))
+            #expect(try client.interpretFollow(kind: 2, history: history, seq: 5, announced: 0, eventsJSON: Data()) == .resync(at: at))
 
             let broken: [(Int32, UInt32, Data)] = [
                 (1, 2, one),
                 (1, 0, one),
                 (1, 1, Data("{".utf8)),
                 (1, 1, Data(#"{"v":1,"events":[]}"#.utf8)),
+                // Events announced with none handed out: a batch is never empty.
+                (1, 0, Data(#"{"v":2,"events":[]}"#.utf8)),
                 // A port's closing that names no computer.
                 (1, 1, Data(#"{"v":2,"events":[{"seq":6,"ends_input":true,"event":{"kind":"port_closed","data":{"port":1}}}]}"#.utf8)),
                 (7, 0, Data()),
@@ -193,7 +222,7 @@ extension FFI {
                 withAfterCallHook({ calls.add() }) {
                     for _ in 0..<2 {
                         let next = try? client.follow(timeoutMs: -1)
-                        #expect(next == FollowResult(kind: .resync, history: history, seq: 6))
+                        #expect(next == .resync(at: FollowPosition(history: history, seq: 6)))
                     }
                 }
             }
@@ -289,11 +318,22 @@ extension FFI {
             _ = try client.interpretFollow(kind: 0, history: history, seq: 9, announced: 0, eventsJSON: Data())
             let before = client.handle.resyncGeneration()
             #expect(throws: SiloError.self) { try client.finishSnapshot(Data("{".utf8), generationBefore: before) }
-            #expect(try client.follow(timeoutMs: -1) == FollowResult(kind: .resync, history: history, seq: 9))
+            #expect(try client.follow(timeoutMs: -1) == .resync(at: FollowPosition(history: history, seq: 9)))
             // A snapshot read whole clears it.
             let good = try fixture("snapshot_empty.json")
             _ = try client.finishSnapshot(good, generationBefore: client.handle.resyncGeneration())
             #expect(FFI.code { _ = try client.follow(timeoutMs: 0) } == .invalidHandle)
+            client.close()
+            FFI.stopClean()
+        }
+
+        /// A resync owed before any follow reached the library names no position: it never
+        /// makes up a history of zeros.
+        @Test func aResyncOwedBeforeAnyFollowNamesNoPosition() throws {
+            try FFI.startFresh()
+            let client = LiveSiloClient(handle: .wrapping(raw: .max))
+            #expect(throws: SiloError.self) { try client.finishSnapshot(Data("{".utf8), generationBefore: client.handle.resyncGeneration()) }
+            #expect(try client.follow(timeoutMs: -1) == .resync(at: nil))
             client.close()
             FFI.stopClean()
         }
@@ -309,7 +349,7 @@ extension FFI {
                 try client.interpretFollow(kind: 1, history: HistoryId(hi: 5, lo: 6), seq: 2, announced: 3, eventsJSON: Data(#"{"v":1,"events":[]}"#.utf8))
             }
             _ = try client.finishSnapshot(good, generationBefore: before)
-            #expect(try client.follow(timeoutMs: -1).kind == .resync)
+            #expect(try client.follow(timeoutMs: -1) == .resync(at: FollowPosition(history: HistoryId(hi: 5, lo: 6), seq: 2)))
             // The next snapshot, begun after the loss, clears it.
             _ = try client.finishSnapshot(good, generationBefore: client.handle.resyncGeneration())
             #expect(FFI.code { _ = try client.follow(timeoutMs: 0) } == .invalidHandle)
@@ -317,15 +357,16 @@ extension FFI {
             FFI.stopClean()
         }
 
-        /// Bytes written into a secret the moment its call let go of them are the caller's:
-        /// nothing wipes them after the call's own wipe.
-        @Test func aSecretRefilledAfterItsCallIsNotWiped() throws {
+        /// A write that waits on a secret while its call holds it finds it spent once the call
+        /// lets go: it gets no bytes, and the secret stays wiped.
+        @Test func aWriteWaitingOnASecretsCallFindsItSpent() throws {
             try FFI.startFresh()
             let client = LiveSiloClient(handle: .wrapping(raw: .max))
             let value = SecretBytes(copying: Array("first".utf8))
             let reached = DispatchSemaphore(value: 0)
             let release = DispatchSemaphore(value: 0)
             let refilled = DispatchSemaphore(value: 0)
+            let offered = Found<Int>()
             let calls = Counter()
             withAfterCallHook({
                 calls.add()
@@ -339,17 +380,18 @@ extension FFI {
                     callDone.signal()
                 }.start()
                 reached.wait()
-                // Waits on the secret's lock, which the call holds, then writes at once.
+                // Waits on the secret's lock, which the call holds, then tries to write at once.
                 Thread {
-                    value.withMutableBytes { $0.copyBytes(from: Array("again".utf8)) }
+                    offered.set(value.withMutableBytes { $0.count })
                     refilled.signal()
                 }.start()
                 release.signal()
                 #expect(callDone.wait(timeout: .now() + 5) == .success)
                 #expect(refilled.wait(timeout: .now() + 5) == .success)
             }
-            #expect(!value.isWiped)
-            #expect(value.withUnsafeBytes { Array($0) } == Array("again".utf8))
+            #expect(offered.get() == 0)
+            #expect(value.isWiped)
+            #expect(SecretBytesTests.allZero(value))
             client.close()
             FFI.stopClean()
         }
@@ -361,7 +403,7 @@ extension FFI {
             #expect(unfilled.isWiped)
             let calls = Counter()
             withAfterCallHook({ calls.add() }) {
-                #expect(throws: SiloError.failed(.invalidArgument, message: "secret was already wiped")) {
+                #expect(throws: SiloError.failed(.invalidArgument, message: "secret was never filled")) {
                     try client.secretsAdd(name: "s", allowedHosts: ["a.example"], value: unfilled)
                 }
             }

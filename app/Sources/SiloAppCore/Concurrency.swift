@@ -1,5 +1,6 @@
 import Dispatch
 import SiloClient
+import Synchronization
 
 /// The queue every call of the engine runs on. A call blocks its thread until the engine
 /// answers, so it never runs on the main actor or on a thread of Swift's cooperative pool, which
@@ -16,44 +17,104 @@ private func onClientIO<T: Sendable>(_ work: @Sendable @escaping () throws(SiloE
     }
 }
 
-/// Lets at most `limit` calls run at once; the others wait their turn, first come first served.
-/// This bounds how many worker threads the calls of the engine hold at once.
-actor AsyncLimiter {
-    let limit: Int
-    private var running = 0
-    private var waiters: [CheckedContinuation<Void, Never>] = []
-
-    init(limit: Int) {
-        self.limit = max(limit, 1)
+/// The calls of one connection, one at a time, in a fixed order: every action asked before any
+/// read still waiting, and within each kind first come first served.
+///
+/// The library carries out one call of a handle at a time (`call_mutex` in `c.zig`), so calls
+/// sent to it at once would only wait on its lock, each holding a thread, in an order the lock
+/// does not keep. Here they wait in this queue instead, and one thread at a time carries them
+/// out: an action the person asked for never waits behind reads asked before it, only behind
+/// the call already being carried out.
+public final class CallQueue: Sendable {
+    /// Which kind a call is: an action goes before every read waiting.
+    public enum Kind: Sendable {
+        case action
+        case read
     }
 
-    private func acquire() async {
-        if running < limit {
-            running += 1
-            return
+    private typealias Job = @Sendable () -> Void
+
+    private struct Waiting: ~Copyable {
+        /// A thread is carrying out the calls.
+        var busy = false
+        var actions: [Job] = []
+        var reads: [Job] = []
+        /// The next action and read in `actions` and `reads`; those before were taken.
+        var nextAction = 0
+        var nextRead = 0
+
+        mutating func take() -> Job? {
+            if nextAction < actions.count {
+                defer { nextAction += 1; trim() }
+                return actions[nextAction]
+            }
+            if nextRead < reads.count {
+                defer { nextRead += 1; trim() }
+                return reads[nextRead]
+            }
+            busy = false
+            return nil
         }
-        await withCheckedContinuation { waiters.append($0) }
-    }
 
-    private func release() {
-        if waiters.isEmpty {
-            running -= 1
-        } else {
-            waiters.removeFirst().resume()
+        /// Drops the jobs taken once the queue is empty, so it never grows with the calls made.
+        private mutating func trim() {
+            if nextAction == actions.count {
+                actions.removeAll(keepingCapacity: true)
+                nextAction = 0
+            }
+            if nextRead == reads.count {
+                reads.removeAll(keepingCapacity: true)
+                nextRead = 0
+            }
         }
     }
 
-    /// Runs `work` off the caller's thread once a place is free.
-    func run<T: Sendable>(_ work: @Sendable @escaping () throws(SiloError) -> T) async -> Result<T, SiloError> {
-        await acquire()
-        let result = await onClientIO(work)
-        release()
-        return result
+    private let waiting = Mutex(Waiting())
+
+    public init() {}
+
+    /// How many calls wait for their turn, not counting the one being carried out.
+    var waitingCount: Int {
+        waiting.withLock { ($0.actions.count - $0.nextAction) + ($0.reads.count - $0.nextRead) }
+    }
+
+    /// Carries out `work` off the caller's thread once every call before it in the queue's
+    /// order is done, and returns what it returned. The call joins the queue before this
+    /// suspends, so calls asked one after the other on one actor keep their order.
+    public func submit<T: Sendable>(
+        _ kind: Kind, isolation: isolated (any Actor)? = #isolation,
+        _ work: @Sendable @escaping () throws(SiloError) -> T
+    ) async -> Result<T, SiloError> {
+        await withCheckedContinuation(isolation: isolation) { continuation in
+            enqueue(kind) {
+                continuation.resume(returning: Result { () throws(SiloError) -> T in try work() })
+            }
+        }
+    }
+
+    private func enqueue(_ kind: Kind, _ job: @escaping Job) {
+        let first = waiting.withLock { w -> Bool in
+            switch kind {
+            case .action: w.actions.append(job)
+            case .read: w.reads.append(job)
+            }
+            guard !w.busy else { return false }
+            w.busy = true
+            return true
+        }
+        if first { clientIO.async { self.drain() } }
+    }
+
+    /// Carries out the calls in order until none is left.
+    private func drain() {
+        while let job = waiting.withLock({ $0.take() }) {
+            job()
+        }
     }
 }
 
-/// Runs one call of the engine off the caller's thread, without a limit: for the loop that
-/// follows the engine, which makes one call at a time.
+/// Runs one call of the engine off the caller's thread, outside any connection's queue: for the
+/// session, which opens a connection and follows it one call at a time.
 func offMain<T: Sendable>(_ work: @Sendable @escaping () throws(SiloError) -> T) async -> Result<T, SiloError> {
     await onClientIO(work)
 }

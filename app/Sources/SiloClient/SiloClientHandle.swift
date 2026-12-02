@@ -23,9 +23,9 @@ public final class SiloClientHandle: @unchecked Sendable {
     /// mark, so a snapshot clears only a mark made before it began.
     private var owesResync = false
     private var resyncMarks: UInt64 = 0
-    /// Where the last `follow` found the state, for a `resync` that does not reach the library.
-    private var lastHistory = HistoryId(hi: 0, lo: 0)
-    private var lastSeq: UInt64 = 0
+    /// Where the last `follow` found the state, for a `resync` that does not reach the library:
+    /// nil until a `follow` reached it.
+    private var lastPosition: FollowPosition?
 
     private init(raw: UInt64) {
         state = .open(raw)
@@ -115,18 +115,18 @@ public final class SiloClientHandle: @unchecked Sendable {
     // What `follow` owes the caller
     // -----------------------------------------------------------------------------------------
 
-    /// Whether the next `follow` must say `resync`, and where the state last was.
-    var pendingResync: (history: HistoryId, seq: UInt64)? {
+    /// Whether the next `follow` must say `resync`. `at` is where the state last was, if a
+    /// `follow` ever said.
+    var pendingResync: (owed: Bool, at: FollowPosition?) {
         cond.lock()
         defer { cond.unlock() }
-        return owesResync ? (lastHistory, lastSeq) : nil
+        return (owesResync, lastPosition)
     }
 
-    func noteFollow(history: HistoryId, seq: UInt64) {
+    func noteFollow(_ position: FollowPosition) {
         cond.lock()
         defer { cond.unlock() }
-        lastHistory = history
-        lastSeq = seq
+        lastPosition = position
     }
 
     /// The caller does not hold the library's state: the next `follow` says `resync`.

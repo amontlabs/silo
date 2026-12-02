@@ -257,11 +257,11 @@ private struct NetworkModeMenu: View {
     let onOpenSettings: @MainActor () -> Void
 
     @State private var isOpen = false
-    @State private var sending = WorkspaceSending()
+    @State private var sending = ActionSend<NetworkMode>.idle
     @Environment(\.palette) private var palette
 
     private var isBusy: Bool {
-        sending.isBusy(store) || WorkspaceActions.isPending(store, .setMode, computer: computer.id)
+        sending.isBusy(pending: store.pendingActions) || WorkspaceActions.isPending(store, .setMode, computer: computer.id)
     }
 
     var body: some View {
@@ -292,7 +292,8 @@ private struct NetworkModeMenu: View {
                     Button {
                         isOpen = false
                         guard mode != computer.networkMode else { return }
-                        WorkspaceSending.run(.setNetworkMode(computer: computer.id, mode: mode), store: store, state: $sending)
+                        guard !isBusy else { return }
+                        ActionSend.run(.setNetworkMode(computer: computer.id, mode: mode), asked: mode, store: store, state: $sending)
                     } label: {
                         HStack(spacing: 8) {
                             Image(systemName: mode.symbol)
@@ -326,6 +327,9 @@ private struct NetworkModeMenu: View {
                 .workspaceMenuRow()
             }
         }
+        // The badge shows the engine's mode, and a refusal is the store's notice: the end only
+        // frees the menu.
+        .onActionEnd($sending, store: store) { _, _ in }
     }
 }
 
@@ -601,7 +605,7 @@ private struct ForkSheet: View {
 
     @State private var checkpoint: UInt64?
     @State private var name = ""
-    @State private var sending = WorkspaceSending()
+    @State private var sending = ActionSend<WorkspaceForkAsked>.idle
     @State private var refusal: String?
     @Environment(\.palette) private var palette
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -644,9 +648,11 @@ private struct ForkSheet: View {
                     }
                 }
                 .frame(maxHeight: 200)
+                .disabled(sendingOwn)
             }
             SectionHeader("New computer", color: headerColor)
             SiloTextField(placeholder: "Name", text: $name, focusOnAppear: true, onSubmit: fork)
+                .disabled(sendingOwn)
             if let refusal {
                 WorkspaceNotice(symbol: "exclamationmark.triangle", text: refusal, tone: .alert)
             }
@@ -654,7 +660,7 @@ private struct ForkSheet: View {
                 Spacer()
                 ActionButton(title: "Cancel", role: .ghost) { dismiss() }
                     .keyboardShortcut(.cancelAction)
-                ActionButton(title: "Fork", role: .primary, isBusy: sending.isBusy(store), action: fork)
+                ActionButton(title: "Fork", role: .primary, isBusy: busy, action: fork)
                     .disabled(!valid || trimmedName.isEmpty)
             }
         }
@@ -662,21 +668,30 @@ private struct ForkSheet: View {
         .frame(width: 380)
         .workspaceSheetSurface()
         .onAppear { checkpoint = initialCheckpoint ?? checkpoints.first?.id }
-        .onWorkspaceSendEnd($sending, store: store, reached: { WorkspaceScoping.forkShown(store: store, name: trimmedName, checkpoint: checkpoint) }) { result in
-            if result.succeeded { dismiss() } else { refusal = result.refusal }
+        .onActionEnd($sending, store: store, reached: { $0.isShown(store: store) }) { end, _ in
+            if end == .succeeded { dismiss() } else { refusal = end.text }
         }
     }
 
     private var trimmedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
 
+    /// This sheet's own fork waits: what it asked stays as it was sent.
+    private var sendingOwn: Bool { sending.isBusy(pending: store.pendingActions) }
+
+    /// Busy too while a fork of the same name waits, sent from a sheet that has closed since.
+    private var busy: Bool {
+        sending.isBusy(pending: store.pendingActions, next: WorkspaceForkAsked.summary(computer: computer.id, name: trimmedName))
+    }
+
     private func fork() {
-        guard let checkpoint, !trimmedName.isEmpty, !sending.isBusy(store),
+        guard let checkpoint, !trimmedName.isEmpty,
               WorkspaceScoping.sortedCheckpoints(store: store, computer: computer.id).contains(where: { $0.id == checkpoint })
         else { return }
         refusal = nil
-        WorkspaceSending.run(.fork(computer: computer.id, checkpoint: checkpoint, name: trimmedName), store: store, state: $sending) {
-            WorkspaceScoping.forkShown(store: store, name: trimmedName, checkpoint: checkpoint)
-        }
+        ActionSend.run(
+            .fork(computer: computer.id, checkpoint: checkpoint, name: trimmedName),
+            asked: WorkspaceForkAsked(checkpoint: checkpoint, name: trimmedName), store: store, state: $sending,
+            reached: { $0.isShown(store: store) })
     }
 }
 
@@ -687,7 +702,7 @@ private struct DropSheet: View {
     let computer: ComputerRow
     let dismiss: () -> Void
 
-    @State private var sending = WorkspaceSending()
+    @State private var sending = ActionSend<UInt64>.idle
     @State private var notDropped = false
     @Environment(\.palette) private var palette
 
@@ -704,17 +719,22 @@ private struct DropSheet: View {
                 Spacer()
                 ActionButton(title: "Cancel", role: .ghost) { dismiss() }
                     .keyboardShortcut(.cancelAction)
-                ActionButton(title: "Drop", role: .destructive, isBusy: sending.isBusy(store)) {
+                ActionButton(
+                    title: "Drop", role: .destructive,
+                    isBusy: sending.isBusy(pending: store.pendingActions, next: UserAction.drop(computer: computer.id).summary)
+                ) {
                     notDropped = false
-                    WorkspaceSending.run(.drop(computer: computer.id), store: store, state: $sending)
+                    ActionSend.run(
+                        .drop(computer: computer.id), asked: computer.id, store: store, state: $sending,
+                        reached: { store.projection?.computer($0) == nil })
                 }
             }
         }
         .padding(20)
         .frame(width: 360)
         .workspaceSheetSurface()
-        .onWorkspaceSendEnd($sending, store: store) { _ in
-            if store.projection?.computer(computer.id) == nil { dismiss() } else { notDropped = true }
+        .onActionEnd($sending, store: store, reached: { store.projection?.computer($0) == nil }) { end, _ in
+            if end == .succeeded { dismiss() } else { notDropped = true }
         }
     }
 }
@@ -734,10 +754,9 @@ private struct ReceiptStrip: View {
     @State private var showsFork = false
     @State private var showsRestore = false
     @State private var showsExport = false
-    @State private var copying = false
-    @State private var copied = false
-    /// Goes up when the span changes, so a copy that ends after it leaves the new span alone.
-    @State private var copyRound = 0
+    @State private var copy = ReceiptCopy()
+    /// The copy under way, cancelled when the strip moves to another receipt or goes away.
+    @State private var copyTask: Task<Void, Never>?
     @Environment(\.palette) private var palette
 
     private var key: ReceiptKey { WorkspaceScoping.receiptKey(computer: computer.id, span: span) }
@@ -782,10 +801,9 @@ private struct ReceiptStrip: View {
         .onChange(of: span) {
             showsRestore = false
             showsFork = false
-            copying = false
-            copied = false
-            copyRound += 1
         }
+        .onChange(of: key) { stopCopy() }
+        .onDisappear { stopCopy() }
     }
 
     @ViewBuilder
@@ -858,10 +876,10 @@ private struct ReceiptStrip: View {
                     RestorePopover(store: store, computer: computer, checkpoint: span.to) { showsRestore = false }
                 }
             ActionButton(
-                title: copied ? "Copied" : "Copy", symbol: copied ? "checkmark" : nil,
-                role: .ghost, size: .compact, isBusy: copying
+                title: copy.showsCopied ? "Copied" : "Copy", symbol: copy.showsCopied ? "checkmark" : nil,
+                role: .ghost, size: .compact, isBusy: copy.isCopying
             ) {
-                copy(.markdown)
+                startCopy(.markdown)
             }
             .help("Copy as Markdown")
             Button {
@@ -890,9 +908,9 @@ private struct ReceiptStrip: View {
     private var exportMenu: some View {
         WorkspacePopover(width: 260) {
             WorkspacePopoverHeader("Receipt \(span.spanText)")
-            Button("Copy Markdown") { showsExport = false; copy(.markdown) }
+            Button("Copy Markdown") { showsExport = false; startCopy(.markdown) }
                 .workspaceMenuRow()
-            Button("Copy JSONL") { showsExport = false; copy(.jsonl) }
+            Button("Copy JSONL") { showsExport = false; startCopy(.jsonl) }
                 .workspaceMenuRow()
             WorkspaceMenuDivider()
             Button("Markdown file…") { showsExport = false; save(.markdown) }
@@ -928,25 +946,27 @@ private struct ReceiptStrip: View {
     }
 
     /// The engine's own text, so the app's copy and `silo receipts export` give the same bytes.
-    private func copy(_ format: ExportFormat) {
-        guard !copying else { return }
-        copying = true
-        let round = copyRound
+    /// The clipboard is written only if this copy is still the one under way once the export
+    /// ends: never for a receipt the strip no longer shows.
+    private func startCopy(_ format: ExportFormat) {
+        let key = key
+        guard let round = copy.begin(key) else { return }
         let span = span
         let computer = computer.id
-        Task {
+        copyTask = Task {
             let result = await Self.export(span, computer: computer, store: store, format: format, destPath: nil)
-            if case .success(.inlineText(let text)) = result {
-                WorkspacePasteboard.copy(text)
-            }
-            guard round == copyRound else { return }
-            copying = false
-            if case .success(.inlineText) = result {
-                copied = true
-                try? await Task.sleep(for: .seconds(1.6))
-                if round == copyRound { copied = false }
-            }
+            let text: String? = if case .success(.inlineText(let text)) = result { text } else { nil }
+            guard copy.deliver(text, key: key, round: round, cancelled: Task.isCancelled, write: WorkspacePasteboard.copy)
+            else { return }
+            try? await Task.sleep(for: .seconds(1.6))
+            copy.settle(round: round)
         }
+    }
+
+    private func stopCopy() {
+        copyTask?.cancel()
+        copyTask = nil
+        copy.reset()
     }
 
     private func save(_ format: ExportFormat) {
@@ -1061,13 +1081,14 @@ private struct ReceiptForkPopover: View {
     let dismiss: () -> Void
 
     @State private var name = ""
-    @State private var sending = WorkspaceSending()
+    @State private var sending = ActionSend<WorkspaceForkAsked>.idle
     @State private var refusal: String?
 
     var body: some View {
         WorkspacePopover(width: WorkspaceMetrics.popoverWidth) {
             WorkspacePopoverHeader("Fork from #\(checkpoint)")
             SiloTextField(placeholder: "New computer name", text: $name, compact: true, focusOnAppear: true, onSubmit: fork)
+                .disabled(sending.isBusy(pending: store.pendingActions))
                 .padding(.horizontal, 6)
             if let refusal {
                 WorkspaceNotice(symbol: "exclamationmark.triangle", text: refusal, tone: .alert)
@@ -1076,24 +1097,29 @@ private struct ReceiptForkPopover: View {
                 Spacer()
                 ActionButton(title: "Cancel", role: .ghost, size: .compact) { dismiss() }
                     .keyboardShortcut(.cancelAction)
-                ActionButton(title: "Fork", role: .primary, size: .compact, isBusy: sending.isBusy(store), action: fork)
+                ActionButton(
+                    title: "Fork", role: .primary, size: .compact,
+                    isBusy: sending.isBusy(
+                        pending: store.pendingActions, next: WorkspaceForkAsked.summary(computer: computer.id, name: trimmed)),
+                    action: fork)
                     .disabled(trimmed.isEmpty)
             }
             .padding(6)
         }
-        .onWorkspaceSendEnd($sending, store: store, reached: { WorkspaceScoping.forkShown(store: store, name: trimmed, checkpoint: checkpoint) }) { result in
-            if result.succeeded { dismiss() } else { refusal = result.refusal }
+        .onActionEnd($sending, store: store, reached: { $0.isShown(store: store) }) { end, _ in
+            if end == .succeeded { dismiss() } else { refusal = end.text }
         }
     }
 
     private var trimmed: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     private func fork() {
-        guard !trimmed.isEmpty, !sending.isBusy(store) else { return }
+        guard !trimmed.isEmpty else { return }
         refusal = nil
-        WorkspaceSending.run(.fork(computer: computer.id, checkpoint: checkpoint, name: trimmed), store: store, state: $sending) {
-            WorkspaceScoping.forkShown(store: store, name: trimmed, checkpoint: checkpoint)
-        }
+        ActionSend.run(
+            .fork(computer: computer.id, checkpoint: checkpoint, name: trimmed),
+            asked: WorkspaceForkAsked(checkpoint: checkpoint, name: trimmed), store: store, state: $sending,
+            reached: { $0.isShown(store: store) })
     }
 }
 
@@ -1103,12 +1129,13 @@ private struct RestorePopover: View {
     let checkpoint: UInt64
     let dismiss: () -> Void
 
-    @State private var sending = WorkspaceSending()
+    @State private var sending = ActionSend<UInt64>.idle
     @State private var refusal: String?
     @Environment(\.palette) private var palette
 
     var body: some View {
         let row = WorkspaceScoping.checkpoint(checkpoint, store: store)
+        let action = UserAction.restoreCheckpoint(computer: computer.id, checkpoint: checkpoint)
         WorkspacePopover(width: WorkspaceMetrics.popoverWidth) {
             VStack(alignment: .leading, spacing: 4) {
                 Text(verbatim: "Restore \(computer.name) to #\(checkpoint)?")
@@ -1130,18 +1157,26 @@ private struct RestorePopover: View {
                 Spacer()
                 ActionButton(title: "Cancel", role: .ghost, size: .compact) { dismiss() }
                     .keyboardShortcut(.cancelAction)
-                ActionButton(title: "Restore", role: .primary, size: .compact, isBusy: sending.isBusy(store)) {
+                ActionButton(
+                    title: "Restore", role: .primary, size: .compact,
+                    isBusy: sending.isBusy(pending: store.pendingActions, next: action.summary)
+                ) {
                     refusal = nil
-                    WorkspaceSending.run(.restoreCheckpoint(computer: computer.id, checkpoint: checkpoint), store: store, state: $sending) {
-                        store.projection?.computer(computer.id)?.lastCheckpoint == checkpoint
-                    }
+                    ActionSend.run(action, asked: checkpoint, store: store, state: $sending, reached: restored)
                 }
             }
             .padding(6)
         }
-        .onWorkspaceSendEnd($sending, store: store, reached: { store.projection?.computer(computer.id)?.lastCheckpoint == checkpoint }) { result in
-            if result.succeeded { dismiss() } else { refusal = result.refusal }
+        .onActionEnd($sending, store: store, reached: restored) { end, _ in
+            if end == .succeeded { dismiss() } else { refusal = end.text }
         }
+    }
+}
+
+extension RestorePopover {
+    /// Whether the engine's state shows the computer restored to `checkpoint`.
+    private func restored(_ checkpoint: UInt64) -> Bool {
+        store.projection?.computer(computer.id)?.lastCheckpoint == checkpoint
     }
 }
 
@@ -1298,7 +1333,7 @@ enum WorkspaceScoping {
     /// engine keeps. Each is asked for once: one that fails leaves the cut to the receipt's times.
     static func loadRecordsOfCut(store: SiloStore, computer: UInt64, span: ReceiptSpan) async {
         var asked = Set<UInt64>()
-        while store.connectionState.isLive,
+        while !Task.isCancelled, store.connectionState.isLive,
               case .needsRecord(let c) = ReceiptCut.of(span: span, computer: computer, store: store),
               asked.insert(c).inserted {
             await store.loadRecords(computer: c)
@@ -1502,83 +1537,20 @@ struct WorkspaceRecordState: View {
 
 // MARK: - Actions
 
-/// An action sent from a view. It is busy from the click until the engine's state shows the
-/// action's end: while the call is on its way, while its operation runs, and while its outcome
-/// is unknown. A refusal is the store's notice to show.
-struct WorkspaceSending: Equatable {
-    var isSending = false
-    /// The pending action the store made for it.
-    var id: UInt64?
-    /// The newest notice of the store when the action was sent: a notice after it may be the
-    /// engine's refusal of this action.
-    var noticesBefore: UInt64 = 0
-    /// The state the action is for was already shown when it was sent: showing it after says
-    /// nothing of the action.
-    var wasReached = false
-    /// Why the action was not sent at all.
-    var unsent: String?
+/// A fork as it was asked: the checkpoint and the new computer's name.
+struct WorkspaceForkAsked: Equatable {
+    let checkpoint: UInt64
+    let name: String
 
-    @MainActor
-    func isBusy(_ store: SiloStore) -> Bool {
-        if isSending { return true }
-        guard let id else { return false }
-        return store.pendingActions.contains { $0.id == id }
+    /// A fork of `computer` named `name`, as a pending action shows it.
+    static func summary(computer: UInt64, name: String) -> ActionSummary {
+        ActionSummary(kind: .fork, computer: computer, subject: name)
     }
 
-    /// The text of the newest warning or error the store showed since the action was sent.
+    /// Whether the engine's state holds the computer this fork makes.
     @MainActor
-    func notice(_ store: SiloStore) -> String? {
-        store.toasts.items.last { $0.id > noticesBefore && ($0.kind == .error || $0.kind == .warning) }?.message
-    }
-
-    /// Sends `action`. `reached` is the same check the form's `onWorkspaceSendEnd` makes.
-    @MainActor
-    static func run(
-        _ action: UserAction, store: SiloStore, state: Binding<WorkspaceSending>, reached: @MainActor () -> Bool = { false }
-    ) {
-        let before = store.toasts.items.map(\.id).max() ?? 0
-        let wasReached = reached()
-        state.wrappedValue = WorkspaceSending(isSending: true, id: nil, noticesBefore: before, wasReached: wasReached)
-        Task { @MainActor in
-            let id = await store.perform(action)
-            state.wrappedValue = WorkspaceSending(
-                isSending: false, id: id, noticesBefore: before, wasReached: wasReached,
-                unsent: id == nil ? UserText.notConnectedForAction : nil)
-        }
-    }
-}
-
-/// How an action sent from a form ended, as far as the view can tell.
-struct WorkspaceSendResult {
-    /// The state the action was for is shown, or no notice of a refusal came: the form may
-    /// close and its fields may be cleared.
-    let succeeded: Bool
-    /// The store's notice, shown in the form that stays open.
-    let refusal: String?
-}
-
-extension View {
-    /// Runs `ended` once the action sent through `state` is no longer pending. `reached` says
-    /// whether the engine's state now shows what the action was for; when it does not and a
-    /// warning or error came meanwhile, the action did not succeed.
-    func onWorkspaceSendEnd(
-        _ state: Binding<WorkspaceSending>, store: SiloStore, reached: @escaping @MainActor () -> Bool = { false },
-        ended: @escaping @MainActor (WorkspaceSendResult) -> Void
-    ) -> some View {
-        onChange(of: state.wrappedValue.isBusy(store)) { _, busy in
-            guard !busy else { return }
-            if let unsent = state.wrappedValue.unsent {
-                state.wrappedValue.unsent = nil
-                ended(WorkspaceSendResult(succeeded: false, refusal: unsent))
-                return
-            }
-            guard state.wrappedValue.id != nil else { return }
-            let notice = state.wrappedValue.notice(store)
-            let wasReached = state.wrappedValue.wasReached
-            state.wrappedValue.id = nil
-            let succeeded = (!wasReached && reached()) || notice == nil
-            ended(WorkspaceSendResult(succeeded: succeeded, refusal: succeeded ? nil : notice))
-        }
+    func isShown(store: SiloStore) -> Bool {
+        WorkspaceScoping.forkShown(store: store, name: name, checkpoint: checkpoint)
     }
 }
 

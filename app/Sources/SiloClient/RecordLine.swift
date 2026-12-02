@@ -146,7 +146,8 @@ public enum RecordSource: Hashable, Sendable {
     case outside(String)
 }
 
-/// One stored line of the record, as `engine/src/recorder/recorder.zig` writes it.
+/// One stored line of the record, as `engine/src/recorder/recorder.zig` writes it. A line whose
+/// source is an engine event is a fact, and only such a line names an engine event's kind.
 public struct RecordLine: Hashable, Sendable {
     /// The version every stored line is written with. It is the record's own, not the
     /// protocol's: lines keep it so that old records stay readable (`old-records-stay-readable`).
@@ -184,7 +185,9 @@ public struct RecordLine: Hashable, Sendable {
 
     /// The engine event a fact of source `engine_event` records, read back from its fields.
     /// nil for any other line. Fails for a line that does not carry every field of its event,
-    /// as the lines of the first version do not.
+    /// as the lines of the first version do not, with one exception: a `computer_added` line of a
+    /// fork recorded by protocol v1, which names `parent_checkpoint` and no `parent_computer`, is
+    /// read, with no parent computer.
     public func engineEvent() throws(SiloError) -> SiloEvent? {
         guard self.is == .fact, case .engineEvent = source, case .event(let kind) = kind else { return nil }
         var data: [String: JSONValue] = [:]
@@ -207,7 +210,10 @@ public struct RecordLine: Hashable, Sendable {
         let wrapped: JSONValue = .object(["kind": .string(kind.rawValue), "data": .object(data)])
         do {
             let bytes = try JSONEncoder().encode(wrapped)
-            return try SiloJSON.decoder().decode(SiloEvent.self, from: bytes)
+            // A fork recorded by protocol v1 names its checkpoint only; it is still read.
+            let decoder = SiloJSON.decoder()
+            decoder.userInfo[ParentFields.firstVersionForks] = true
+            return try decoder.decode(SiloEvent.self, from: bytes)
         } catch {
             throw .decodingFailed("RecordLine \(seq) event: \(SiloJSON.describe(error))")
         }
@@ -252,12 +258,15 @@ public struct RecordLine: Hashable, Sendable {
         guard let isText = object["is"]?.stringValue, let isValue = RecordLineIs(rawValue: isText) else {
             throw fail("no is")
         }
+        let fromEngine = if case .engineEvent = source { true } else { false }
+        // The recorder writes every engine event as a fact.
+        guard !fromEngine || isValue == .fact else { throw fail("an engine event that is a report") }
         guard let kindText = object["kind"]?.stringValue else { throw fail("no kind") }
         return RecordLine(
             v: Int(vNumber), seq: seq, prev: prev,
             time: Date(timeIntervalSince1970: TimeInterval(timeNs) / 1_000_000_000),
             timeString: timeString, timeNs: timeNs, computer: scope, source: source, is: isValue,
-            kind: RecordLineKind(rawValue: kindText, fromEngine: { if case .engineEvent = source { true } else { false } }()),
+            kind: RecordLineKind(rawValue: kindText, fromEngine: fromEngine),
             fields: object.filter { !commonKeys.contains($0.key) },
             raw: line)
     }

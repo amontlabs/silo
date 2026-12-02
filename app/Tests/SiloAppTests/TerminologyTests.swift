@@ -61,7 +61,7 @@ import Testing
     @MainActor
     static func userFacingTexts() -> [String] {
         var texts: [String] = []
-        texts += SiloErrorCode.allCases.map(\.userMessage) + [SiloErrorCode.unknown(77).userMessage]
+        texts += SiloErrorCode.allCases.map(\.userMessage) + [SiloErrorCode(rawCode: 77).userMessage]
         texts += [SiloError.decodingFailed("x").userMessage, SiloError.unsupportedVersion(9).userMessage]
         texts += ResyncReason.allCases.map(\.userMessage)
         texts += [ConnectionState.syncing, .live, .disconnected(lastError: nil)].map(\.userMessage)
