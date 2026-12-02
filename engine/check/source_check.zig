@@ -293,6 +293,37 @@ const real_machine_calls = [_][2][]const u8{
 const server_file = "loop/server.zig";
 
 /// A name a file gives to `std`, to one of its parts, to itself or to a file it imports.
+const Quoted = std.AutoHashMapUnmanaged(Ast.TokenIndex, []const u8);
+
+/// The name of an identifier, with `@"..."` undone, owned by `gpa`. An identifier the compiler
+/// would refuse keeps its text.
+fn identName(gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]u8 {
+    if (text.len < 3 or !std.mem.startsWith(u8, text, "@\"")) return gpa.dupe(u8, text);
+    return std.zig.string_literal.parseAlloc(gpa, text[1..]) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidLiteral => return gpa.dupe(u8, text),
+    };
+}
+
+/// Fills `quoted` with the name of every identifier of `tree` written `@"..."`.
+fn collectQuoted(gpa: std.mem.Allocator, tree: *const Ast, quoted: *Quoted) error{OutOfMemory}!void {
+    for (0..tree.tokens.len) |i| {
+        const token: Ast.TokenIndex = @intCast(i);
+        if (tree.tokenTag(token) != .identifier) continue;
+        const text = tree.tokenSlice(token);
+        if (!std.mem.startsWith(u8, text, "@\"")) continue;
+        const name = try identName(gpa, text);
+        errdefer gpa.free(name);
+        try quoted.put(gpa, token, name);
+    }
+}
+
+fn freeQuoted(gpa: std.mem.Allocator, quoted: *Quoted) void {
+    var it = quoted.valueIterator();
+    while (it.next()) |name| gpa.free(name.*);
+    quoted.deinit(gpa);
+}
+
 const Alias = struct {
     name: []const u8,
     kind: Kind,
@@ -302,12 +333,35 @@ const Alias = struct {
     /// What the name is bound to.
     init: Ast.Node.Index,
 
-    const Kind = enum { std, debug, log, math, meta, this, file };
+    const Kind = enum {
+        std,
+        debug,
+        log,
+        math,
+        meta,
+        /// `std.Io.File` or `std.fs.File`, whose `stderr` is standard error.
+        io_file,
+        /// Any other part of `std`: `std.mem`, `std.mem.eql`.
+        part,
+        this,
+        /// An `@import` of a file or a module.
+        import,
+    };
+
+    /// The kinds that name `std` or something in it.
+    fn inStd(kind: Kind) bool {
+        return switch (kind) {
+            .std, .debug, .log, .math, .meta, .io_file, .part => true,
+            .this, .import => false,
+        };
+    }
 };
 
 const Checker = struct {
     tree: *const Ast,
     gpa: std.mem.Allocator,
+    /// The names of the identifiers written `@"..."`, by token.
+    quoted: *const Quoted,
     findings: *std.ArrayList(Finding),
     zone: Zone,
     /// The file's path under `src/core/` in the core, under `src/` elsewhere.
@@ -362,7 +416,9 @@ const Checker = struct {
         return false;
     }
 
+    /// The text of `token`; for an identifier, its name, with `@"..."` undone: `@"std"` is `std`.
     fn slice(c: *const Checker, token: Ast.TokenIndex) []const u8 {
+        if (c.tree.tokenTag(token) == .identifier) if (c.quoted.get(token)) |name| return name;
         return c.tree.tokenSlice(token);
     }
 
@@ -626,7 +682,7 @@ const Checker = struct {
             .builtin_call_two, .builtin_call_two_comma => {
                 const builtin = c.slice(tree.nodeMainToken(n));
                 if (std.mem.eql(u8, builtin, "@This")) return .this;
-                if (std.mem.eql(u8, builtin, "@import")) return .file;
+                if (std.mem.eql(u8, builtin, "@import")) return .import;
                 const access = c.fieldBuiltin(n) orelse return null;
                 return c.stdPart(access[0], access[1]);
             },
@@ -634,18 +690,21 @@ const Checker = struct {
         }
     }
 
-    /// The kind of `lhs.name` when `lhs` is `std` and `name` one of its parts an alias tracks.
+    /// The kind of `lhs.name` when `lhs` is `std` or something in it: one of the parts of `std`
+    /// an alias tracks, `File`, or any other part.
     fn stdPart(c: *const Checker, lhs: Ast.Node.Index, name: []const u8) ?Alias.Kind {
-        if (!c.isStd(lhs)) return null;
-        for ([_]Alias.Kind{ .debug, .log, .math, .meta }) |kind| {
+        if (!c.rootedInStd(lhs)) return null;
+        if (c.isStd(lhs)) for ([_]Alias.Kind{ .debug, .log, .math, .meta }) |kind| {
             if (std.mem.eql(u8, name, @tagName(kind))) return kind;
-        }
-        return null;
+        };
+        if (std.mem.eql(u8, name, "File")) return .io_file;
+        return .part;
     }
 
-    /// The tokens a name declared at `name_token` is seen in: the function or test that declares
-    /// it, or the whole file. Zig refuses a name that shadows another, so a name in one function
-    /// is never another's.
+    /// The tokens a name declared at `name_token` is seen in: the block or the container that
+    /// declares it, or the whole file. A use outside that range is of another name; inside it,
+    /// Zig refuses a parameter, a capture or a constant that shadows the name, so every use there
+    /// is of it.
     fn scopeOf(c: *const Checker, name_token: Ast.TokenIndex) [2]Ast.TokenIndex {
         const tree = c.tree;
         var best: [2]Ast.TokenIndex = .{ 0, @intCast(tree.tokens.len - 1) };
@@ -653,7 +712,11 @@ const Checker = struct {
             const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
             if (node == .root) continue;
             const range: [2]Ast.TokenIndex = switch (tree.nodeTag(node)) {
-                .fn_decl, .test_decl => .{ tree.firstToken(node), tree.lastToken(node) },
+                .block_two, .block_two_semicolon, .block, .block_semicolon => .{ tree.firstToken(node), tree.lastToken(node) },
+                .container_decl, .container_decl_trailing, .container_decl_two, .container_decl_two_trailing => .{ tree.firstToken(node), tree.lastToken(node) },
+                .container_decl_arg, .container_decl_arg_trailing => .{ tree.firstToken(node), tree.lastToken(node) },
+                .tagged_union, .tagged_union_trailing, .tagged_union_two, .tagged_union_two_trailing => .{ tree.firstToken(node), tree.lastToken(node) },
+                .tagged_union_enum_tag, .tagged_union_enum_tag_trailing => .{ tree.firstToken(node), tree.lastToken(node) },
                 else => continue,
             };
             if (name_token < range[0] or name_token > range[1]) continue;
@@ -705,7 +768,7 @@ const Checker = struct {
                     if (c.aliasAt(token, .this)) return true;
                     const name = c.slice(token);
                     const alias = for (c.aliases.items) |a| {
-                        if (a.kind == .file and token >= a.first and token <= a.last and std.mem.eql(u8, a.name, name)) break a;
+                        if (a.kind == .import and token >= a.first and token <= a.last and std.mem.eql(u8, a.name, name)) break a;
                     } else return false;
                     n = alias.init;
                 },
@@ -743,8 +806,8 @@ const Checker = struct {
             switch (tree.nodeTag(n)) {
                 .identifier => {
                     const token = tree.nodeMainToken(n);
-                    for ([_]Alias.Kind{ .debug, .log, .math, .meta }) |kind| {
-                        if (c.aliasAt(token, kind)) return true;
+                    for (std.enums.values(Alias.Kind)) |kind| {
+                        if (Alias.inStd(kind) and c.aliasAt(token, kind)) return true;
                     }
                     return false;
                 },
@@ -1127,7 +1190,8 @@ const Checker = struct {
         if (c.namesPart(lhs, .log) and !c.isStd(lhs)) try c.report(.print_or_log, at);
         // Standard error as a file or a locked writer: `std.Io.File.stderr()`, `std.fs.File.stderr()`,
         // `io.lockStderr(...)` and its kin.
-        const stderr_file = std.mem.eql(u8, name, "stderr") and if (c.lastName(c.unwrap(lhs))) |owner| std.mem.eql(u8, owner, "File") else false;
+        const file = if (c.lastName(c.unwrap(lhs))) |owner| std.mem.eql(u8, owner, "File") else false;
+        const stderr_file = std.mem.eql(u8, name, "stderr") and (file or c.namesPart(lhs, .io_file));
         if (stderr_file or std.ascii.findIgnoreCase(name, "lockStderr") != null) try c.report(.print_or_log, at);
         // `std.math.shl`, and `std.math.shr`, which shifts left when its count is below 0: shifts
         // that drop the bits shifted out.
@@ -1146,7 +1210,7 @@ const Checker = struct {
         const names_std = std.mem.eql(u8, name, "std") or for (c.aliases.items) |a| {
             if (a.kind == .std and std.mem.eql(u8, a.name, name)) break true;
         } else false;
-        if (names_std) try c.report(.std_unlisted, at);
+        if (names_std and try c.namesSelf(lhs)) try c.report(.std_unlisted, at);
     }
 
     /// The functions of `std.mem` that compare a text with another, whole or in part.
@@ -1539,7 +1603,7 @@ pub fn collectEnums(gpa: std.mem.Allocator, source: [:0]const u8, names: *Names)
         };
         if (!is_enum) continue;
         // The names are kept past the tree: copy them.
-        const name = try gpa.dupe(u8, tree.tokenSlice(decl.ast.mut_token + 1));
+        const name = try identName(gpa, tree.tokenSlice(decl.ast.mut_token + 1));
         const entry = try names.getOrPut(gpa, name);
         if (entry.found_existing) gpa.free(name);
     }
@@ -1563,7 +1627,7 @@ pub fn collectUnionFields(gpa: std.mem.Allocator, source: [:0]const u8, union_na
         const container = tree.fullContainerDecl(&buf, init) orelse continue;
         for (container.ast.members) |member| {
             const field = tree.fullContainerField(member) orelse continue;
-            const name = try gpa.dupe(u8, tree.tokenSlice(field.ast.main_token));
+            const name = try identName(gpa, tree.tokenSlice(field.ast.main_token));
             const entry = try names.getOrPut(gpa, name);
             if (entry.found_existing) gpa.free(name);
         }
@@ -1622,9 +1686,13 @@ pub fn checkSourceWith(
     var own_enums: Names = .empty;
     defer freeNames(gpa, &own_enums);
     try collectEnums(gpa, source, &own_enums);
+    var quoted: Quoted = .empty;
+    defer freeQuoted(gpa, &quoted);
+    try collectQuoted(gpa, &tree, &quoted);
     var c: Checker = .{
         .tree = &tree,
         .gpa = gpa,
+        .quoted = &quoted,
         .findings = findings,
         .zone = zone,
         .path = path,
@@ -1934,6 +2002,41 @@ const Module = struct {
 /// reaches the recorder, the loop, the receipts, the system or the drivers by a module's name
 /// (`lines-bypass-the-core`).
 const core_module = "engine";
+/// The function of `build.zig` that makes `core_module`, whatever its row lists: it may give the
+/// module the build's options, and no import.
+const core_module_maker = "engineModule";
+
+/// The problems of the function that makes the module of the core: none when it is there, names
+/// no import, and gives the module no options but `build_options`.
+fn coreMakerProblems(tree: *const Ast, say: bool) usize {
+    for (tree.rootDecls()) |decl| {
+        if (tree.nodeTag(decl) != .fn_decl) continue;
+        var buf: [1]Ast.Node.Index = undefined;
+        const proto = tree.fullFnProto(&buf, tree.nodeData(decl).node_and_node[0]) orelse continue;
+        const name_token = proto.name_token orelse continue;
+        if (!std.mem.eql(u8, tree.tokenSlice(name_token), core_module_maker)) continue;
+        const body = tree.nodeData(decl).node_and_node[1];
+        var problems: usize = 0;
+        var t = tree.firstToken(body);
+        while (t <= tree.lastToken(body)) : (t += 1) {
+            if (tree.tokenTag(t) != .identifier) continue;
+            const word = tree.tokenSlice(t);
+            const imports = std.mem.indexOf(u8, word, "Import") != null or std.mem.eql(u8, word, "imports");
+            // `b.addOptions()` makes the options; `mod.addOptions(name, ...)` gives them to the
+            // module under a name, which may be only `build_options`.
+            const options = std.mem.eql(u8, word, "addOptions") and t + 2 <= tree.lastToken(body) and
+                tree.tokenTag(t + 2) != .r_paren and
+                !(tree.tokenTag(t + 2) == .string_literal and std.mem.eql(u8, tree.tokenSlice(t + 2), "\"build_options\""));
+            if (imports or options) {
+                problems += 1;
+                if (say) std.debug.print("build.zig: {s} gives the module {s} something to import: {s}\n", .{ core_module_maker, core_module, word });
+            }
+        }
+        return problems;
+    }
+    if (say) std.debug.print("build.zig: no function {s} makes the module {s}\n", .{ core_module_maker, core_module });
+    return 1;
+}
 
 /// The modules `build.zig` lists in `const modules = [_]Mod{ ... }`: each one's name, root, and
 /// whether its tests run (`.tested = false` says they do not). Names and roots point into `tree`.
@@ -2098,6 +2201,7 @@ pub fn checkTree(gpa: std.mem.Allocator, files: *const Files, say: bool) !TreeRe
         if (say) std.debug.print("build.zig: module {s} must be listed and import no module: `.imports = &.{{}}`\n", .{core_module});
         report.build_problems += 1;
     }
+    report.build_problems += coreMakerProblems(&build_tree, say);
 
     var reached: std.StringHashMapUnmanaged(void) = .empty;
     defer reached.deinit(gpa);
@@ -2596,6 +2700,71 @@ test "the core and the protocol reach only the listed parts of std" {
     try testing.expectEqual(@as(usize, 0), loop.items.len);
 }
 
+test "valid Zig close to a name for std passes" {
+    // A field named as the file's name for `std`, on a value that is not the file.
+    var field = try findingsIn(.core, "planted.zig",
+        \\const s = @import("std");
+        \\const Pair = struct { s: u8 };
+        \\fn f(p: Pair) bool {
+        \\    return p.s == 1 and s.mem.eql(u8, "a", "a");
+        \\}
+        \\
+    );
+    defer field.deinit(testing.allocator);
+    for (field.items) |f| std.debug.print("unexpected: {s} at {d}\n", .{ @tagName(f.rule), f.line });
+    try testing.expectEqual(@as(usize, 0), field.items.len);
+
+    // A name for `std.debug` in one branch is not the same name in the other.
+    var branch = try findingsIn(.helper, "helper/x.zig",
+        \\const std = @import("std");
+        \\fn f(ok: bool, p: Printer) void {
+        \\    if (ok) {
+        \\        const d = std.debug;
+        \\        d.assert(true);
+        \\    } else {
+        \\        const d = p;
+        \\        d.print("x", .{});
+        \\    }
+        \\}
+        \\
+    );
+    defer branch.deinit(testing.allocator);
+    for (branch.items) |f| std.debug.print("unexpected: {s} at {d}\n", .{ @tagName(f.rule), f.line });
+    try testing.expectEqual(@as(usize, 0), branch.items.len);
+
+    // A container's name for `std` is not a parameter of the same name outside it.
+    var nested = try findingsIn(.loop, "loop/x.zig",
+        \\const S = struct {
+        \\    const loop = @import("std");
+        \\};
+        \\fn f(loop: Runner) void {
+        \\    loop.posix.run();
+        \\}
+        \\
+    );
+    defer nested.deinit(testing.allocator);
+    for (nested.items) |f| std.debug.print("unexpected: {s} at {d}\n", .{ @tagName(f.rule), f.line });
+    try testing.expectEqual(@as(usize, 0), nested.items.len);
+
+    // Written `@"..."`, escapes and all, a name is the same name, both ways. `zig fmt`, which
+    // `check-source` runs, writes these without quotes, so they are tested here and not planted.
+    const Case = struct { rule: Rule, source: [:0]const u8 };
+    for ([_]Case{
+        .{ .rule = .std_unlisted, .source = "const @\"s\" = @import(\"std\");\nconst J = s.json;\n" },
+        .{ .rule = .std_unlisted, .source = "const s = @import(\"std\");\nconst J = @\"s\".json;\n" },
+        .{ .rule = .std_unlisted, .source = "const std = @import(\"std\");\nconst J = std.@\"js\\x6fn\";\n" },
+        .{ .rule = .unchecked_shift, .source = "const std = @import(\"std\");\nconst M = std.@\"math\";\nfn f(x: u64, n: i8) u64 {\n    return M.shr(u64, x, n);\n}\n" },
+        .{ .rule = .meta_eql, .source = "const std = @import(\"std\");\nconst M = std.@\"meta\";\nfn f(a: u8) bool {\n    return M.eql(a, 1);\n}\n" },
+    }) |case| {
+        var quoted = try findingsIn(.core, "planted.zig", case.source);
+        defer quoted.deinit(testing.allocator);
+        testing.expect(rulesOf(quoted.items).contains(case.rule)) catch |err| {
+            std.debug.print("not refused for {s}:\n{s}\n", .{ @tagName(case.rule), case.source });
+            return err;
+        };
+    }
+}
+
 test "the core takes an optional as present and shifts at run time only in checked.zig" {
     const source =
         \\pub fn f(at: ?usize, x: *u64, n: u6) u64 {
@@ -2701,11 +2870,38 @@ test "the module of the core and the protocol imports no module" {
         \\    .{ .name = "engine", .root = "src/engine.zig", .imports = &.{"recorder"} },
         \\    .{ .name = "suite", .root = "test/suite.zig", .imports = &.{"engine"} },
         \\};
+        \\fn engineModule(b: *Build) *Module {
+        \\    return b.createModule(.{ .root_source_file = b.path("src/engine.zig") });
+        \\}
         \\
     , 0);
     const report = try checkTree(gpa, &files, false);
     try testing.expectEqual(@as(usize, 1), report.build_problems);
     try testing.expect(report.failed());
+
+    // The row lists no import, and the function that makes the module adds one, or other
+    // options, or is gone.
+    for ([_][:0]const u8{
+        "    mod.addImport(\"recorder\", recorder);\n",
+        "    mod.addOptions(\"paths\", paths);\n",
+        "    _ = b.createModule(.{ .root_source_file = b.path(\"x.zig\"), .imports = &.{} });\n",
+    }) |line| {
+        gpa.free(files.sources.items[0]);
+        files.sources.items[0] = try std.fmt.allocPrintSentinel(gpa,
+            \\const modules = [_]Mod{{
+            \\    .{{ .name = "engine", .root = "src/engine.zig", .imports = &.{{}} }},
+            \\}};
+            \\fn engineModule(b: *Build) *Module {{
+            \\    const mod = b.createModule(.{{ .root_source_file = b.path("src/engine.zig") }});
+            \\{s}    return mod;
+            \\}}
+            \\
+        , .{line}, 0);
+        try testing.expectEqual(@as(usize, 1), (try checkTree(gpa, &files, false)).build_problems);
+    }
+    gpa.free(files.sources.items[0]);
+    files.sources.items[0] = try gpa.dupeSentinel(u8, "const modules = [_]Mod{\n    .{ .name = \"engine\", .root = \"src/engine.zig\", .imports = &.{} },\n};\n", 0);
+    try testing.expectEqual(@as(usize, 1), (try checkTree(gpa, &files, false)).build_problems);
 }
 
 test "each place is held to its own list" {
@@ -2807,6 +3003,11 @@ fn smallTree(files: *Files, extra: []const [2][]const u8) !void {
         \\    .{ .name = "support", .root = "test/support.zig", .imports = &.{}, .tested = false },
         \\    .{ .name = "suite", .root = "test/suite.zig", .imports = &.{ "engine", "support" } },
         \\};
+        \\fn engineModule(b: *Build) *Module {
+        \\    const mod = b.createModule(.{ .root_source_file = b.path("src/engine.zig") });
+        \\    mod.addOptions("build_options", b.addOptions());
+        \\    return mod;
+        \\}
         \\
     );
     try files.add(gpa, "src/engine.zig",
