@@ -17,7 +17,6 @@ const drivers = @import("drivers");
 const client_mod = @import("client");
 const support = @import("support");
 const recorder = @import("recorder");
-const receipts = @import("receipts");
 
 const api = engine.api;
 const sys = io.sys;
@@ -325,27 +324,6 @@ fn accepted(reply: api.Reply) !api.Accepted {
     };
 }
 
-fn holdsDigit(d: *const [1]u8, text: []const u8) bool {
-    return std.mem.indexOf(u8, text, d) != null;
-}
-
-/// A digit that no text of the engine's record holds.
-fn digitNoTextHolds(data: []const u8, history: api.HistoryId) ![1]u8 {
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var buf: sys.PathBuf = undefined;
-    const dir = try sys.pathZ(&buf, "{s}/record/h{x:0>32}/engine", .{ data, @backingInt(history) });
-    var out: std.ArrayList(u8) = .empty;
-    _ = try recorder.query(arena, dir, 0, .{}, &out);
-    const lines = try receipts.parseLines(arena, out.items);
-    for ("123456789") |c| {
-        const d: [1]u8 = .{c};
-        if (!receipts.anyString(lines, &d, holdsDigit)) return d;
-    }
-    return error.TestUnexpectedResult;
-}
-
 test "a secret's value is in no file, snapshot, event, record line or export" {
     var tmp = try support.TmpDir.make("auth-canary");
     defer tmp.remove();
@@ -371,15 +349,21 @@ test "a secret's value is in no file, snapshot, event, record line or export" {
     _ = try accepted(try cl.call(&.{ .secrets = .{ .attach = .{ .secret = secret, .computer = main, .env_var = try api.EnvVar.init("GITHUB_TOKEN") } } }));
     try support.waitIdle(tmp.path());
     // Short values, such as a digit or a word of the record's own, are taken out of text from
-    // outside and never out of a line's keys, numbers, words or hashes. The digit is one no text
-    // of the record holds yet, as the path of the program that called: `secrets.add` refuses a
-    // value the record already holds (`secret-values-v2`).
-    const digit = try digitNoTextHolds(tmp.path(), r.engine.state().history);
-    for ([_][2][]const u8{ .{ "digit", &digit }, .{ "word", "fact" } }) |sv| {
-        var h2: api.SecretHosts = .{};
-        try h2.append(try api.Host.init("pypi.org"));
-        _ = try accepted(try cl.call(&.{ .secrets = .{ .add = .{ .name = try api.SecretName.init(sv[0]), .allowed_hosts = h2, .value = try api.SecretValue.init(sv[1]) } } }));
-    }
+    // outside and never out of a line's keys, numbers, words or hashes. The digit is the first
+    // the engine takes: `secrets.add` refuses a value text of the record already holds
+    // (`secret-values-v2`), and the path of the program that called, which the record holds,
+    // holds digits that change with every build.
+    var h2: api.SecretHosts = .{};
+    try h2.append(try api.Host.init("pypi.org"));
+    const digit_taken = for ("123456789") |d| {
+        const one: [1]u8 = .{d};
+        switch (try cl.call(&.{ .secrets = .{ .add = .{ .name = try api.SecretName.init("digit"), .allowed_hosts = h2, .value = try api.SecretValue.init(&one) } } })) {
+            .accepted => break true,
+            .refused => |code| try testing.expectEqual(api.ErrorCode.invalid_input, code),
+        }
+    } else false;
+    try testing.expect(digit_taken);
+    _ = try accepted(try cl.call(&.{ .secrets = .{ .add = .{ .name = try api.SecretName.init("word"), .allowed_hosts = h2, .value = try api.SecretValue.init("fact") } } }));
     // A program inside asks to open a link holding the canary: the URL enters the state with
     // the secret's placeholder in its place.
     try mock.observe(.{ .link_requested = .{ .computer = main, .url = try api.Url.init("https://example.com/cb?token=" ++ canary), .callback_port = null } });

@@ -710,5 +710,30 @@ test "a page of a long record, its checkpoints and a receipt cost the engine a f
             failed = true;
         }
     }
+    // An export of nearly the whole record, to a file and as a bundle: written as it is read,
+    // it holds a part of its span, never the 6.5 MiB of it, nor the 22 times that a span read
+    // whole costs.
+    var out_dir = try support.TmpDir.make("reads-cost-out");
+    defer out_dir.remove();
+    for ([_]api.ExportFormat{ .markdown, .jsonl, .bundle }) |format| {
+        var dest_buf: sys.PathBuf = undefined;
+        const dest = try out_dir.sub(&dest_buf, @tagName(format));
+        const base = counting.mark();
+        const got = try reads.readReply(&.{ .receipts = .{ .@"export" = .{ .target = .{ .between = .{ .computer = id, .from = @fromBackingInt(1), .to = @fromBackingInt(1176) } }, .format = format, .include_record = true, .include_diffs = true, .dest_path = try api.Path.init(dest) } } });
+        defer reads.gpa.destroy(got);
+        switch (client.replyAs(.receipts_export, got)) {
+            .answer => {},
+            .refused => |code| {
+                std.debug.print("export {t} refused {t}\n", .{ format, code });
+                return error.TestUnexpectedResult;
+            },
+            .other => return error.TestUnexpectedResult,
+        }
+        const peak = counting.peakSince(base);
+        if (peak > 4 << 20) {
+            std.debug.print("the export as {t}: the engine held {d} bytes at once, more than {d}\n", .{ format, peak, @as(usize, 4 << 20) });
+            failed = true;
+        }
+    }
     try testing.expect(!failed);
 }

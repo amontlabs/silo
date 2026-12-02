@@ -123,8 +123,34 @@ pub const Receipt = struct {
     /// `from_time` and `to_time`, read.
     from_time_ns: ?i64,
     to_time_ns: i64,
-    /// The lines after `from_checkpoint`, up to and with `to_checkpoint`.
+    /// The lines after `from_checkpoint`, up to and with `to_checkpoint`; none when they are
+    /// handed to a writer by a source of their own, a line at a time.
     lines: []const Line,
+};
+
+/// A source of a receipt's lines, oldest first, as a writer reads them, as many times as it
+/// needs: `rewind()` starts again, `next()` hands out the next line, valid until the next call,
+/// and `scratch()` is memory for what a writer makes of that line, valid as long. `SliceSource`
+/// hands out lines held in memory; the engine's export reads them from the record, a few blocks
+/// at a time, so that an export holds a part of its span, never all of it.
+pub const SliceSource = struct {
+    lines: []const Line,
+    arena: std.mem.Allocator,
+    at: usize = 0,
+
+    pub fn rewind(src: *SliceSource) void {
+        src.at = 0;
+    }
+
+    pub fn next(src: *SliceSource) error{}!?*const Line {
+        if (src.at == src.lines.len) return null;
+        src.at += 1;
+        return &src.lines[src.at - 1];
+    }
+
+    pub fn scratch(src: *SliceSource) std.mem.Allocator {
+        return src.arena;
+    }
 };
 
 pub const BoundsError = error{ UnknownCheckpoint, UnknownReceipt };
@@ -171,6 +197,69 @@ pub fn receiptBetween(computer: []const u8, lines: []const Line, all: []const Ma
         .to_time_ns = t.time_ns,
         .lines = lines[f.index + 1 .. t.index + 1],
     };
+}
+
+/// The most counts a checkpoint's line names a cutoff for: one per source, and more than there
+/// are sources.
+pub const cutoffs_max = 16;
+
+/// For one count of a source, the number of the last line before a checkpoint's moment.
+pub const Cutoff = struct { count: u64, last: u64 };
+
+/// The cutoffs a checkpoint's line names in `source_counts`, if any.
+pub const Cutoffs = struct {
+    items: [cutoffs_max]Cutoff = undefined,
+    len: usize = 0,
+
+    pub fn of(l: *const Line) Cutoffs {
+        var out: Cutoffs = .{};
+        const v = l.object.get("source_counts") orelse return out;
+        const arr = switch (v) {
+            .array => |a| a,
+            else => return out,
+        };
+        for (arr.items) |item| {
+            if (out.len == cutoffs_max) break;
+            const o = switch (item) {
+                .object => |o| o,
+                else => continue,
+            };
+            out.items[out.len] = .{ .count = intField(o, "count") orelse continue, .last = intField(o, "last") orelse continue };
+            out.len += 1;
+        }
+        return out;
+    }
+
+    pub fn get(c: *const Cutoffs, count: u64) ?u64 {
+        for (c.items[0..c.len]) |cut| if (cut.count == count) return cut.last;
+        return null;
+    }
+};
+
+/// The count and number of a line a source numbered: `"count":{"id":...,"n":...}`.
+pub const Counted = struct { count: u64, n: u64 };
+
+pub fn countedOf(l: *const Line) ?Counted {
+    const v = l.object.get("count") orelse return null;
+    const o = switch (v) {
+        .object => |o| o,
+        else => return null,
+    };
+    return .{ .count = intField(o, "id") orelse return null, .n = intField(o, "n") orelse return null };
+}
+
+/// Whether `l`, read in a stretch that ends at a checkpoint whose line names `end_cuts`, belongs
+/// in it (`receipts-of-work`: the cut at a checkpoint holds for every source, at the moment). A
+/// line of a count the checkpoint names a cutoff for belongs by its number: at most the cutoff,
+/// and past the cutoff the stretch's first checkpoint names for that count, if it names one,
+/// else past `after_seq`. Every other line belongs by its place: past `after_seq`.
+pub fn inStretch(l: *const Line, after_seq: u64, from_cuts: *const Cutoffs, end_cuts: *const Cutoffs) bool {
+    if (countedOf(l)) |c| if (end_cuts.get(c.count)) |last| {
+        if (c.n > last) return false;
+        if (from_cuts.get(c.count)) |before| return c.n > before;
+        return l.seq > after_seq;
+    };
+    return l.seq > after_seq;
 }
 
 /// A checkpoint the record shows taken, read as the engine's receipts read it: the parent its
@@ -240,8 +329,24 @@ pub fn receiptAlong(arena: std.mem.Allocator, computer: []const u8, lines: []con
         if (start_at) |s| if (previous == null or previous.?.mark.index < s) return error.UnknownCheckpoint;
         const after_previous: usize = if (previous) |p| p.mark.index + 1 else 0;
         const first = @max(after_previous, at.restored_at orelse 0);
-        try stretches.append(arena, lines[first .. at.mark.index + 1]);
-        count += at.mark.index + 1 - first;
+        const end_cuts: Cutoffs = .of(&lines[at.mark.index]);
+        if (end_cuts.len == 0) {
+            try stretches.append(arena, lines[first .. at.mark.index + 1]);
+            count += at.mark.index + 1 - first;
+        } else {
+            // Lines of the stretch before, back to its own first line and never across a
+            // restore, may belong here by their numbers.
+            const before_previous: usize = if (previous) |p| (if (p.parent) |pp| (if (causalOf(all, pp)) |q| q.mark.index + 1 else 0) else 0) else 0;
+            const window_first = @max(before_previous, at.restored_at orelse 0);
+            const from_cuts: Cutoffs = if (previous) |p| .of(&lines[p.mark.index]) else .{};
+            const after_seq: u64 = if (first == 0) 0 else lines[first - 1].seq;
+            var kept: std.ArrayList(Line) = .empty;
+            for (lines[window_first .. at.mark.index + 1]) |*l| {
+                if (inStretch(l, after_seq, &from_cuts, &end_cuts)) try kept.append(arena, l.*);
+            }
+            try stretches.append(arena, kept.items);
+            count += kept.items.len;
+        }
         at = previous orelse break;
     }
     const out = try arena.alloc(Line, count);
@@ -282,22 +387,24 @@ const HostTotal = struct { host: []const u8, bytes_out: u64, bytes_in: u64 };
 /// The bytes each host was sent and sent back, in the order the hosts were first reached. Each
 /// host is found by its name in a map: a receipt of many hosts costs its lines, never its lines
 /// times its hosts.
-fn hostTotals(arena: std.mem.Allocator, r: *const Receipt) error{OutOfMemory}![]HostTotal {
+/// A host's name is kept from `arena`: the line it came on may not outlive the next.
+fn hostTotals(arena: std.mem.Allocator, src: anytype) ![]HostTotal {
     var out: std.ArrayList(HostTotal) = .empty;
     var at: std.StringHashMapUnmanaged(usize) = .empty;
-    for (r.lines) |*l| {
+    src.rewind();
+    while (try src.next()) |l| {
         if (!l.is_fact or sectionOf(l.kind) != .hosts) continue;
         const host = strField(l.object, "host") orelse continue;
         const bo = intField(l.object, "bytes_out") orelse 0;
         const bi = intField(l.object, "bytes_in") orelse 0;
-        const found = try at.getOrPut(arena, host);
-        if (found.found_existing) {
-            const t = &out.items[found.value_ptr.*];
+        if (at.get(host)) |i| {
+            const t = &out.items[i];
             t.bytes_out +|= bo;
             t.bytes_in +|= bi;
         } else {
-            found.value_ptr.* = out.items.len;
-            try out.append(arena, .{ .host = host, .bytes_out = bo, .bytes_in = bi });
+            const kept = try arena.dupe(u8, host);
+            try at.put(arena, kept, out.items.len);
+            try out.append(arena, .{ .host = kept, .bytes_out = bo, .bytes_in = bi });
         }
     }
     return out.toOwnedSlice(arena);
@@ -327,9 +434,10 @@ fn writeValueJson(w: *std.Io.Writer, arena: std.mem.Allocator, v: Value) (std.Io
     try printable.writeSafeJson(w, aw.written());
 }
 
-fn writeSection(jw: *json.Stringify, r: *const Receipt, section: Section) json.Error!void {
+fn writeSection(jw: *json.Stringify, src: anytype, section: Section) !void {
     try jw.beginArray();
-    for (r.lines) |*l| {
+    src.rewind();
+    while (try src.next()) |l| {
         if (l.is_fact and sectionOf(l.kind) == section) try writeRawLine(jw, l.raw);
     }
     try jw.endArray();
@@ -337,6 +445,12 @@ fn writeSection(jw: *json.Stringify, r: *const Receipt, section: Section) json.E
 
 /// The receipt as one JSON object.
 pub fn writeReceiptJson(arena: std.mem.Allocator, jw: *json.Stringify, r: *const Receipt) (json.Error || error{OutOfMemory})!void {
+    var src: SliceSource = .{ .lines = r.lines, .arena = arena };
+    return writeReceiptJsonFrom(arena, jw, r, &src);
+}
+
+/// The receipt as one JSON object, its lines from `src`.
+pub fn writeReceiptJsonFrom(arena: std.mem.Allocator, jw: *json.Stringify, r: *const Receipt, src: anytype) !void {
     try jw.beginObject();
     try jw.objectField("v");
     try jw.write(format_version);
@@ -358,11 +472,11 @@ pub fn writeReceiptJson(arena: std.mem.Allocator, jw: *json.Stringify, r: *const
     try jw.beginObject();
     inline for (.{ .model_calls, .tool_calls, .file_diffs, .gaps, .engine }) |s| {
         try jw.objectField(@tagName(s));
-        try writeSection(jw, r, s);
+        try writeSection(jw, src, s);
     }
     try jw.objectField("hosts");
     try jw.beginArray();
-    for (try hostTotals(arena, r)) |t| {
+    for (try hostTotals(arena, src)) |t| {
         try jw.beginObject();
         try jw.objectField("host");
         try writeText(jw, t.host);
@@ -376,7 +490,8 @@ pub fn writeReceiptJson(arena: std.mem.Allocator, jw: *json.Stringify, r: *const
     try jw.endObject();
     try jw.objectField("reports");
     try jw.beginArray();
-    for (r.lines) |*l| {
+    src.rewind();
+    while (try src.next()) |l| {
         if (!l.is_fact) try writeRawLine(jw, l.raw);
     }
     try jw.endArray();
@@ -552,12 +667,13 @@ fn writeFencedJson(w: *std.Io.Writer, line: []const u8) std.Io.Writer.Error!void
     };
 }
 
-fn writeMdSection(w: *std.Io.Writer, arena: std.mem.Allocator, r: *const Receipt, title: []const u8, section: Section) (std.Io.Writer.Error || error{OutOfMemory})!void {
+fn writeMdSection(w: *std.Io.Writer, src: anytype, title: []const u8, section: Section) !void {
     try w.print("\n### {s}\n\n", .{title});
     var any = false;
-    for (r.lines) |*l| {
+    src.rewind();
+    while (try src.next()) |l| {
         if (!l.is_fact or sectionOf(l.kind) != section) continue;
-        try writeFactMd(w, arena, l);
+        try writeFactMd(w, src.scratch(), l);
         any = true;
     }
     if (!any) try w.writeAll("None.\n");
@@ -565,6 +681,12 @@ fn writeMdSection(w: *std.Io.Writer, arena: std.mem.Allocator, r: *const Receipt
 
 /// The receipt as Markdown.
 pub fn writeMarkdown(w: *std.Io.Writer, arena: std.mem.Allocator, r: *const Receipt, include_record: bool, include_diffs: bool) (std.Io.Writer.Error || error{OutOfMemory})!void {
+    var src: SliceSource = .{ .lines = r.lines, .arena = arena };
+    return writeMarkdownFrom(w, arena, r, &src, include_record, include_diffs);
+}
+
+/// The receipt as Markdown, its lines from `src`, read once for each part of it.
+pub fn writeMarkdownFrom(w: *std.Io.Writer, arena: std.mem.Allocator, r: *const Receipt, src: anytype, include_record: bool, include_diffs: bool) !void {
     try w.print("# Receipt {d}\n\n", .{r.id});
     try w.print("- Format: v{d}\n", .{format_version});
     // A computer's name is chosen by whoever named it: code, so no `[`, `#`, `*` or `<` of it is
@@ -584,11 +706,11 @@ pub fn writeMarkdown(w: *std.Io.Writer, arena: std.mem.Allocator, r: *const Rece
     try w.writeAll("\n");
 
     try w.writeAll("\n## Facts\n\nSeen by Silo from outside the computer.\n");
-    try writeMdSection(w, arena, r, "Model calls", .model_calls);
-    try writeMdSection(w, arena, r, "Tool calls", .tool_calls);
-    try writeMdSection(w, arena, r, "File changes", .file_diffs);
+    try writeMdSection(w, src, "Model calls", .model_calls);
+    try writeMdSection(w, src, "Tool calls", .tool_calls);
+    try writeMdSection(w, src, "File changes", .file_diffs);
     try w.writeAll("\n### Hosts\n\n");
-    const totals = try hostTotals(arena, r);
+    const totals = try hostTotals(arena, src);
     if (totals.len == 0) {
         try w.writeAll("None.\n");
     } else {
@@ -599,14 +721,15 @@ pub fn writeMarkdown(w: *std.Io.Writer, arena: std.mem.Allocator, r: *const Rece
             try w.print(" | {d} | {d} |\n", .{ t.bytes_out, t.bytes_in });
         }
     }
-    try writeMdSection(w, arena, r, "Gaps in the record", .gaps);
-    try writeMdSection(w, arena, r, "Changes made by Silo", .engine);
+    try writeMdSection(w, src, "Gaps in the record", .gaps);
+    try writeMdSection(w, src, "Changes made by Silo", .engine);
 
     try w.writeAll("\n## Reports (unverified)\n\nWhat programs inside the computer said about themselves. Silo has not checked them.\n\n");
     var any = false;
-    for (r.lines) |*l| {
+    src.rewind();
+    while (try src.next()) |l| {
         if (l.is_fact) continue;
-        try writeFactMd(w, arena, l);
+        try writeFactMd(w, src.scratch(), l);
         any = true;
     }
     if (!any) try w.writeAll("None.\n");
@@ -615,7 +738,8 @@ pub fn writeMarkdown(w: *std.Io.Writer, arena: std.mem.Allocator, r: *const Rece
         // The file changes' lines, as one JSON array.
         try w.writeAll("\n## Diffs\n\n```json\n[");
         var first = true;
-        for (r.lines) |*l| {
+        src.rewind();
+        while (try src.next()) |l| {
             if (!l.is_fact or sectionOf(l.kind) != .file_diffs) continue;
             if (!first) try w.writeByte(',');
             first = false;
@@ -625,7 +749,8 @@ pub fn writeMarkdown(w: *std.Io.Writer, arena: std.mem.Allocator, r: *const Rece
     }
     if (include_record) {
         try w.writeAll("\n## Record\n\n```jsonl\n");
-        for (r.lines) |*l| {
+        src.rewind();
+        while (try src.next()) |l| {
             try writeFencedJson(w, l.raw);
             try w.writeByte('\n');
         }
@@ -636,15 +761,16 @@ pub fn writeMarkdown(w: *std.Io.Writer, arena: std.mem.Allocator, r: *const Rece
 /// The receipt as JSON lines: the receipt, then with `include_record` each line of its record,
 /// then with `include_diffs` its file changes.
 pub fn writeJsonl(w: *std.Io.Writer, arena: std.mem.Allocator, r: *const Receipt, include_record: bool, include_diffs: bool) (std.Io.Writer.Error || error{OutOfMemory})!void {
+    var src: SliceSource = .{ .lines = r.lines, .arena = arena };
+    return writeJsonlFrom(w, arena, r, &src, include_record, include_diffs);
+}
+
+/// The receipt as JSON lines, its lines from `src`.
+pub fn writeJsonlFrom(w: *std.Io.Writer, arena: std.mem.Allocator, r: *const Receipt, src: anytype, include_record: bool, include_diffs: bool) !void {
     var jw: json.Stringify = .{ .writer = w };
-    try writeReceiptJson(arena, &jw, r);
+    try writeReceiptJsonFrom(arena, &jw, r, src);
     try w.writeAll("\n");
-    if (include_record) {
-        for (r.lines) |*l| {
-            try printable.writeSafeJson(w, l.raw);
-            try w.writeAll("\n");
-        }
-    }
+    if (include_record) try writeRecordFrom(w, src);
     if (include_diffs) {
         var dj: json.Stringify = .{ .writer = w };
         try dj.beginObject();
@@ -653,10 +779,31 @@ pub fn writeJsonl(w: *std.Io.Writer, arena: std.mem.Allocator, r: *const Receipt
         try dj.objectField("kind");
         try dj.write("diffs");
         try dj.objectField("diffs");
-        try writeSection(&dj, r, .file_diffs);
+        try writeSection(&dj, src, .file_diffs);
         try dj.endObject();
         try w.writeAll("\n");
     }
+}
+
+/// A bundle's `record.jsonl`: each line of the receipt's record.
+pub fn writeRecordFrom(w: *std.Io.Writer, src: anytype) !void {
+    src.rewind();
+    while (try src.next()) |l| {
+        try printable.writeSafeJson(w, l.raw);
+        try w.writeAll("\n");
+    }
+}
+
+/// A bundle's `diffs.json`: `{"v":2,"diffs":[...]}` and a newline.
+pub fn writeDiffsFrom(w: *std.Io.Writer, src: anytype) !void {
+    var jw: json.Stringify = .{ .writer = w };
+    try jw.beginObject();
+    try jw.objectField("v");
+    try jw.write(format_version);
+    try jw.objectField("diffs");
+    try writeSection(&jw, src, .file_diffs);
+    try jw.endObject();
+    try w.writeAll("\n");
 }
 
 pub const Bundle = struct {
@@ -675,32 +822,18 @@ pub fn bundle(arena: std.mem.Allocator, r: *const Receipt, include_record: bool,
         error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
     };
     var out: Bundle = .{ .receipt_md = md.written(), .record_jsonl = null, .diffs_json = null };
+    var src: SliceSource = .{ .lines = r.lines, .arena = arena };
     if (include_record) {
         var rec: std.Io.Writer.Allocating = .init(arena);
-        for (r.lines) |*l| {
-            printable.writeSafeJson(&rec.writer, l.raw) catch return error.OutOfMemory;
-            rec.writer.writeAll("\n") catch return error.OutOfMemory;
-        }
+        writeRecordFrom(&rec.writer, &src) catch return error.OutOfMemory;
         out.record_jsonl = rec.written();
     }
     if (include_diffs) {
         var diffs: std.Io.Writer.Allocating = .init(arena);
-        writeDiffsObject(&diffs.writer, r) catch return error.OutOfMemory;
-        diffs.writer.writeAll("\n") catch return error.OutOfMemory;
+        writeDiffsFrom(&diffs.writer, &src) catch return error.OutOfMemory;
         out.diffs_json = diffs.written();
     }
     return out;
-}
-
-/// `{"v":2,"diffs":[...]}`: the file changes of a receipt, with the version of their form.
-fn writeDiffsObject(w: *std.Io.Writer, r: *const Receipt) std.Io.Writer.Error!void {
-    var jw: json.Stringify = .{ .writer = w };
-    try jw.beginObject();
-    try jw.objectField("v");
-    try jw.write(format_version);
-    try jw.objectField("diffs");
-    try writeSection(&jw, r, .file_diffs);
-    try jw.endObject();
 }
 
 /// The fields whose text comes from outside the engine: a caller, a program inside a computer,
@@ -1337,4 +1470,41 @@ test "a kind is shown in a code span that no backtick of it ends" {
         try writeCode(&w, case[0], .inline_text);
         try std.testing.expectEqualStrings(case[1], w.buffered());
     }
+}
+
+test "a receipt cuts a source's lines at the numbers its checkpoints name, not at their place" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Line 3, the boundary's second, is written after checkpoint 2's moment and before its line:
+    // checkpoint 2 names 1 as the boundary's last line before it.
+    const rows = [_]struct { kind: []const u8, fields: []const u8 }{
+        .{ .kind = "computer_checkpoint", .fields = ",\"checkpoint\":1,\"parent\":null,\"taken\":true,\"source_counts\":[{\"count\":1,\"last\":0}]" },
+        .{ .kind = "host_reached", .fields = ",\"host\":\"a.example\",\"count\":{\"id\":1,\"n\":1}" },
+        .{ .kind = "host_reached", .fields = ",\"host\":\"b.example\",\"count\":{\"id\":1,\"n\":2}" },
+        .{ .kind = "tool_call", .fields = ",\"text\":\"before 2\"" },
+        .{ .kind = "computer_checkpoint", .fields = ",\"checkpoint\":2,\"parent\":1,\"taken\":true,\"source_counts\":[{\"count\":1,\"last\":1}]" },
+        .{ .kind = "host_reached", .fields = ",\"host\":\"c.example\",\"count\":{\"id\":1,\"n\":3}" },
+        .{ .kind = "computer_checkpoint", .fields = ",\"checkpoint\":3,\"parent\":2,\"taken\":true,\"source_counts\":[{\"count\":1,\"last\":3}]" },
+    };
+    var text: std.ArrayList(u8) = .empty;
+    for (rows, 1..) |r, seq| try text.appendSlice(arena, try testLine(arena, seq, "2026-11-28T10:00:00.000000000Z", "fact", r.kind, r.fields));
+    const lines = try parseLines(arena, text.items);
+    const all = try causalMarks(arena, lines);
+    const hosts = struct {
+        fn of(a: std.mem.Allocator, r: *const Receipt) ![]const u8 {
+            var out: std.ArrayList(u8) = .empty;
+            for (r.lines) |*l| if (strField(l.object, "host")) |h| try out.appendSlice(a, h[0..1]);
+            return out.items;
+        }
+    };
+    const two = try receiptAlong(arena, "c1", lines, all, null, 2);
+    try std.testing.expectEqualStrings("a", try hosts.of(arena, &two));
+    try std.testing.expectEqual(@as(usize, 3), two.lines.len);
+    const three = try receiptAlong(arena, "c1", lines, all, null, 3);
+    try std.testing.expectEqualStrings("bc", try hosts.of(arena, &three));
+    // From 1 to 3: each line once.
+    const both = try receiptAlong(arena, "c1", lines, all, 1, 3);
+    try std.testing.expectEqualStrings("abc", try hosts.of(arena, &both));
+    try std.testing.expectEqual(@as(usize, 6), both.lines.len);
 }
