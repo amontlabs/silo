@@ -333,12 +333,16 @@ public struct UnreadableRecordLine: Hashable, Sendable {
         self.raw = raw
         self.byteCount = max(byteCount ?? 0, raw.utf8.count)
         self.reason = reason
-        let stored = bytes.map(Array.init) ?? Array(raw.utf8)
-        shownText = Self.preview(stored, Self.shownCharacters)
-        spokenText = Self.preview(stored, Self.spokenCharacters)
+        if let bytes {
+            shownText = Self.preview(bytes, Self.shownCharacters)
+            spokenText = Self.preview(bytes, Self.spokenCharacters)
+        } else {
+            shownText = Self.preview(raw.utf8, Self.shownCharacters)
+            spokenText = Self.preview(raw.utf8, Self.spokenCharacters)
+        }
     }
 
-    private static func preview(_ bytes: [UInt8], _ max: Int) -> String {
+    private static func preview(_ bytes: some Collection<UInt8>, _ max: Int) -> String {
         let (start, more) = escapedPrefix(of: bytes, maxCharacters: max)
         return more > 0 ? "\(start)… (\(more.formatted()) more bytes)" : start
     }
@@ -355,16 +359,17 @@ public struct UnreadableRecordLine: Hashable, Sendable {
     /// as `engine/src/io/printable.zig` shows text, so nothing in the line can pass for
     /// something else on screen. Only the start is read: a line of a megabyte costs what it shows.
     public func escapedPrefix(maxCharacters: Int) -> (text: String, moreBytes: Int) {
-        Self.escapedPrefix(of: Array(raw.utf8), maxCharacters: maxCharacters)
+        Self.escapedPrefix(of: raw.utf8, maxCharacters: maxCharacters)
     }
 
     /// `escapedPrefix` of the bytes of a line as stored: a byte that is not UTF-8 is written
     /// `\xNN`, as `engine/src/io/printable.zig` writes it, and the bytes left out are those of the
     /// line as stored.
-    public static func escapedPrefix(of bytes: [UInt8], maxCharacters: Int) -> (text: String, moreBytes: Int) {
+    public static func escapedPrefix(of bytes: some Collection<UInt8>, maxCharacters: Int) -> (text: String, moreBytes: Int) {
         var out = ""
         var shown = 0
         var used = 0
+        var at = bytes.startIndex
         var parser = Unicode.UTF8.ForwardParser()
         var input = bytes.makeIterator()
         reading: while true {
@@ -375,7 +380,7 @@ public struct UnreadableRecordLine: Hashable, Sendable {
                 break reading
             case .error(let n):
                 // One escape for each byte the parser could not read.
-                piece = bytes[used..<used + n].map { "\\x\(String($0, radix: 16).leftPadded(to: 2))" }.joined()
+                piece = bytes[at..<bytes.index(at, offsetBy: n)].map { "\\x\(String($0, radix: 16).leftPadded(to: 2))" }.joined()
                 length = n
             case .valid(let encoded):
                 let scalar = Unicode.UTF8.decode(encoded)
@@ -393,6 +398,7 @@ public struct UnreadableRecordLine: Hashable, Sendable {
             out += piece
             shown += piece.count
             used += length
+            at = bytes.index(at, offsetBy: length)
         }
         return (out, bytes.count - used)
     }
