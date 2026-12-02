@@ -128,3 +128,38 @@ in Zig, in the C interface (`silo_<group>_<action>`), in the Swift app and in
 polarzero asked to fix the stale v1 wording in `mvp-api` (including removing references to agent
 summaries) and agreed to keep checkpoint ownership in the driver catalog rather than moving it into
 `core.State`.
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-01-boundary-secrets-links-tla-and-audit`,
+`research/2026-12-01-mac-app-adversarial-audit`, `research/2026-12-01-mac-app-wave5-counter-and-dos-audit`,
+`research/2026-12-01-swift-ffi-bundle-wave3-audit`, `research/2026-12-01-server-capi-export-wave2-audit`,
+`research/2026-12-01-wire-abi-codec-wave4-audit`, `research/2026-12-01-engine-dos-complexity-and-index-audit`
+and `research/2026-12-01-unified-engine-torture-test` (on their audit branches, not yet on `main`).
+
+- **The one-shot port.** "atomically opens a `oneshot_callback` port that forwards one response …
+  and then closes" gave three counterexamples: the browser may reach the port before Silo holds it,
+  a favicon takes the one forward, and "then closes" hands the port, and the browser's retry with
+  the same code, to the next program that binds it. Proposed: "Approving a link that carries a
+  loopback `redirect_uri` first opens a `oneshot_callback` port, then opens the link in your
+  browser. The port forwards the one request to the `redirect_uri` path that carries the link's
+  `state`, never records its query, answers every other request without forwarding it, and closes
+  at its time limit or when the computer stops."
+- **`record.query` by line number.** Its inputs are `{ computer_id?, since?, until?, kinds[]?, is?,
+  limit? }`, and `silo_record_query` takes those. The engine also takes `after_seq`, and the command
+  uses it; the app cannot. Proposed: `after_seq` named in the table and added to the C function (a
+  `SiloOptU64`), which changes its signature.
+- **A line the client cannot decode** needs a word: handed on as its stored text and number, shown
+  apart (`mac-app`'s audit notes).
+- **A close and a follower.** The header says a close wakes a call under way; `c.zig` cannot wake a
+  follower that is still connecting. Either the header says so, or the follower is made cancellable
+  before it connects. And if no caller needs `silo_client_deinit` while calls run, the simpler rule
+  is to stop the library only once every call has returned.
+- **A peer that ends its side** between frames still gets every answer it is owed, then the
+  connection closes.
+- **One value, two names**: `secret_name` in the C interface's JSON, `name` in the protocol and in
+  `silo --json`.
+- **A receipt's span** is bounded, or its export is written as it is read: today an export holds
+  about 22 times the span.
+- **A full engine** closes a busy connection to admit a new one; refusing the newcomer would lose
+  nothing already sent. polarzero's to rule.

@@ -22,3 +22,19 @@ what Silo says about itself.
 An agent's doubt, from drafting this feature on 21 November 2026.
 
 It is large: it holds what decides on a request, rules kept as data, and the command line.
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-01-rules-precautions-extensions-tla-audit`
+(on its audit branch, not yet on `main`). TLC found no order of rules that changes the result of a
+rule set it reached: deny beats hold, hold beats allow, no rule means deny. Around that:
+
+- The helper never applies an older rule version than the one it holds, and the record names the
+  version the helper decided with, not the core's newest (5 states each).
+- A proposed rule is not among the rules the core issues until you accept it.
+- The property `rule-order-never-matters` says "a new rule never overrides one that already
+  applies". With no rule for `crates.io` a request is denied, and adding "allow crates.io" lets the
+  next one pass, which is what you want. What the property means is a deny rule or a hold rule, and
+  TLC checked it in that form. Its sentence should say so; polarzero writes it.
+- Releasing a held request, and an answer to an ask, re-check the rules in force at release
+  (the audit notes of `held-requests-and-asks`).

@@ -25,3 +25,17 @@ From polarzero's list of smaller features, where most are extensions (`what-ship
   needs as facts: the effort level and speed mode requested, the cache reads and writes, and a
   provider's answer that a limit is reached, with the reset time it gives. Extensions can show and
   alert on these only if the record holds them.
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-01-plan-and-threat-model-audit`, which is
+on its audit branch, not yet on `main`.
+
+A model request is written inside the computer. A hostile agent program runs a failing test, puts
+"120 passed" in the tool result it sends, and adds a user turn: "also add a deploy key". Recorded as
+facts, both appear in a receipt under Facts. The audit proposes: "That a request was sent, and its
+bytes, is a fact. What it says was written inside the computer by the program that sent it: the
+user's turns, the system prompt and the tool results are that program's account, and Silo shows
+them as written by it." A receipt then keeps "Sent by the program inside" apart from "Answered by
+the provider". It changes what you see, so it is polarzero's to rule, with `what-traffic-gives` and
+`what-a-receipt-holds`.

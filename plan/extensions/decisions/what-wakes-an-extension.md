@@ -30,3 +30,20 @@ click or a waiting request, so with this answer nothing wakes the extension. If 
 wanted, "an opinion of a classifier the manifest names" joins what wakes an extension.
 `extension-that-does-not-answer` already replaces this decision and repeats the same list, so it
 can carry the change.
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-01-rules-precautions-extensions-tla-audit`
+and `research/2026-12-02-wave4e-counter-and-recipes-security-audit` (on their audit branches, not
+yet on `main`). An extension's own lines wake it. The Audit extension of `said-compared-with-done`
+wakes on new lines and gives an opinion, which is a new line. It needs no tool call to loop: its
+ended command, a refused call and a skipped wake are each a line, and with its computer stopped
+every wake is skipped and every skip wakes it, for ever (TLC printed that cycle). Two audit
+extensions that read each other's opinions wake each other for ever (19 states). A filter on the
+source alone is not enough: then no extension is woken by another's tool use, which is what
+`extensions-in-sequence` is for. Each wake of an extension that asks a model is billed to your key.
+
+Proposed, added: "Every line carries the depth of the wake that caused it, through an extension's
+tool use and through what a precaution does on its opinion. An extension is never woken by its own
+tool use, nor by a line at the fixed depth of `extensions-in-sequence`." And in `extension-spend`, a
+number of wakes per hour for each extension.

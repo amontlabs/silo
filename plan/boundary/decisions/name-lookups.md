@@ -53,3 +53,22 @@ Agents' research of 24 November 2026, from the products' own documentation.
   earliest sign of a host seen for the first time (`first-seen-host`).
 - Cloud metadata and your device stay out of reach whatever a lookup returns
   (`device-out-of-reach`): an answer that points at a private address does not open it.
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-01-boundary-wave3-hardening`,
+`research/2026-12-01-vm-kernel-patches-exploit-audit` and
+`research/2026-12-01-boundary-parsers-exploit-audit` (on their audit branches, not yet on `main`).
+Three cases the answer does not settle:
+
+- **A proxy in fake-IP mode.** Surge, ClashX and similar tools answer every lookup on the Mac with
+  an address in `198.18.0.0/15`. If Silo asks the Mac's resolver, the private-address rule refuses
+  every name for these users; if it asks an upstream of its own, their proxy is bypassed. Which
+  upstream Silo asks is polarzero's to rule.
+- **The Mac's resolver reaches the local network.** A reverse lookup of a home address, sent to the
+  network stack's resolver, was answered by the home router. Proposed: "DNS, when enabled, is
+  answered by Silo's resolver, which answers public names only", and the sealed network stack cannot
+  start without it.
+- **The address Silo finds itself.** The boundary resolves names itself, and that address never
+  passes the network stack's rule. Proposed: "Every connection Silo opens on a computer's behalf, by
+  address or by name, is held to the same rule."

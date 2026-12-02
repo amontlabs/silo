@@ -22,3 +22,16 @@ missed refusal, so the last word is yours.
 This would replace `what-wakes-an-extension` and keeps the rest of it word for word. What a
 precaution does with the answer "unsure" stays in `precaution-on-unsure`. The audit's finding is in
 the notes of `what-wakes-an-extension`.
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-01-rules-precautions-extensions-tla-audit`
+and `research/2026-12-01-plan-and-threat-model-audit` (on their audit branches, not yet on `main`).
+The choice of "left to the rules" when an extension does not answer in time is the author's, and a
+hostile computer chooses when it happens: TLC forwarded a request no opinion was given about in four
+ways. Proposed: such a wait always holds the request for you; the text and the cases are in the
+notes of `classifier-wait-limit`.
+
+A second case: the extension's own lines wake it. Its opinion, its ended command, a refused call and
+a skipped wake are each a line, and with its computer stopped every wake is skipped and every skip
+wakes it, for ever. The rule against it is proposed in the notes of `what-wakes-an-extension`.

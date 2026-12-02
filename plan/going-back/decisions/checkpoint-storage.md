@@ -59,3 +59,19 @@ What it needs: the files encrypted with a key in the Mac's Keychain, since anyon
 can read it; and the Timeline showing those checkpoints as out of reach while the disk is not
 connected. A cloud store works the same way, at about 1.2 Mbit/s of upload for 2 GiB an hour
 compressed.
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from
+`research/2026-12-02-boundary-and-storage-wave5-counter-audit` and
+`research/2026-12-01-checkpoints-durability-tla-and-audit` (on their audit branches, not yet on
+`main`). "Removed whole or not at all" has a case at creation too. When the folder flush of a new
+delta fails with `ENOSPC`, its files stay and the moment never happened, and the same request sent
+again is answered as a checkpoint that holds nothing. Proposed: "A delta that exists and is not the
+open one belongs to a checkpoint that failed: it is removed, and the request is made again."
+
+The property `checkpoint-never-changes` lists only a hostile test as its check, while its failures
+in the trials came from power cuts and crashes. Add the store simulator and the power-off test to
+its checks. A CRC32C per copied block catches torn writes at hardware speed, which answers part of
+the question whether a checkpoint should carry a hash of its blocks; a SHA-256 against rot can come
+later.

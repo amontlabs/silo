@@ -69,3 +69,34 @@ request and spent once.
 Claude Code 2.1.332 blocks a model's `sleep 50; git push`, and asks it to use its Monitor tool
 instead. A retry sent at once joins the open ask and waits there, so the late yes does not depend
 on the agent waiting well.
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-01-rules-precautions-extensions-tla-audit`,
+`research/2026-12-02-wave4e-counter-and-recipes-security-audit` and
+`research/2026-12-01-plan-and-threat-model-audit` (on their audit branches, not yet on `main`). Five
+cases the answer must settle before it is built, each checked with TLC:
+
+- **A rule written while a request is held.** At 23:00 an agent's `git push --force` to main is
+  held. You add a rule that denies pushes to main, then answer yes on your phone. Proposed: "Your
+  yes, a late yes or a precaution's 'let it go on' lets a request pass only if no deny rule in force
+  when it is released matches it."
+- **Once, across a crash.** The helper forwards a charge on your yes and crashes before the engine
+  hears the yes was spent. The program sends the charge again and the engine sends the yes again:
+  two charges from one yes. Proposed: "The helper writes that a yes is spent, and keeps it across
+  its restarts, before it forwards the request. It confirms a yes when it spends it, and the engine
+  sends a yes again until it is confirmed."
+- **The next copy means the next copy.** You tap yes after a deny refused the push. The yes is kept,
+  and on Friday, after you removed the deny, another push passes on it without asking. Proposed: "A
+  yes given after the hold ended is used by the next copy of the same request, whatever decides that
+  copy. A yes that a deny rule refuses when it arrives is used up."
+- **A late yes under a precaution.** The next copy waits for the precaution again, is held for you
+  again, and you get a second ask for a charge you allowed. Proposed: "When a precaution would hold
+  the next copy for you, a late yes for it lets it pass, unless a deny rule matches it."
+- **What the same request is.** You allow a held charge of 40.00 after its hold ended; the agent
+  sends one of 9,900.00 with the same client request id, and it passes. Proposed: "The same request
+  has the same computer, host, method, path and body hash. A client's request id only links copies
+  that also have that hash." TLC holds it on every state; see `asks-for-a-burst`.
+
+A restore and a fork each touch the list of spent yeses too; see `what-a-restore-leaves` and
+`what-a-fork-is-given`.

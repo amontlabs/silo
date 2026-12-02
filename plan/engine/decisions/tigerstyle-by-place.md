@@ -41,3 +41,22 @@ maintainer.
 
 polarzero agreed to keep fixed in-memory tables in the core for live control state while keeping
 growing catalogs such as checkpoints and record segments in bounded on-disk storage.
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from
+`research/2026-12-01-server-socket-oom-and-cross-stack-audit`,
+`research/2026-12-01-engine-crypto-sim-sourcecheck-audit` and
+`research/2026-12-01-engine-unified-hardening-and-counter-4a-4c` (on their audit branches, not yet
+on `main`). Three points:
+
+- With the recorder allowed to allocate under a cap, one failed allocation while writing an input's
+  record line stops the engine for every client, against `inputs-never-stop-the-engine`. Proposed:
+  the record's buffers and per-computer tables are sized at start, as the core's are.
+- The source check lets through `x.?`, which is `x orelse unreachable` written short, and `<<` on
+  runtime values, which drops high bits as `*%` would. Either the rule says why they differ from
+  `unreachable` and `*%`, or the check refuses them outside `checked.zig`.
+- The check lists what the core may not reach in `std`, and each audit found more ways round it: 66
+  planted files, then 84, 97 and 100. `@field(std, "deb" ++ "ug")` passed all of the first 97.
+  Proposed: a list of the parts of `std` the core may use (`mem`, `math`, `meta`, `crypto` and a few
+  more), with every other access refused, and so every access whose name the check cannot read.

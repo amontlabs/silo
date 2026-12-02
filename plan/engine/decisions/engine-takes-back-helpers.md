@@ -56,3 +56,18 @@ on polarzero's M4 Max (live Ubuntu 26.04 VM on libkrun behind gvproxy):
   bidirectional HMAC-SHA256 over fresh nonces in **0.53–4.93 ms** median, while rejecting
   unauthenticated peers and wrong-key engines. Linux host survival remains to verify before
   `linux-server-host`.
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-01-linux-vm-hostile-design-and-tla` and
+`research/2026-12-01-linux-vm-tla-counter-audit` (on their audit branches, not yet on `main`). A
+socket path proves nothing: in a soak run, a second helper removed the path of a helper still
+running and took it. Proposed in place of the socket as the proof: "Each helper holds a lock on its
+computer for as long as it lives. A computer whose lock is free has no helper. The engine ends a
+helper by its launchd job, never by its pid."
+
+The answer's "a helper the engine cannot reach counts as not observed, never as stopped" is right,
+and should stay against any rule that ends a helper at a passed deadline: a Mac short of memory
+answers late once, and you would lose a running computer. The engine ends a helper only when the
+computer is wanted gone. The whole protocol, with a case for each rule, is in the notes of
+`computers-linux-main-on-a-mac`.

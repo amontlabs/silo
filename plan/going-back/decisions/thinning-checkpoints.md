@@ -151,3 +151,24 @@ Proposed: the limit counts the whole part (see `low-disk`'s notes), and over it 
 automatic checkpoints go first, then the oldest computer in the bin. Everything above a 50 GiB
 floor instead of half of the free space kept 24.3 days on 1 TB against 10.3, at the cost of a
 Mac that always shows 50 GB free.
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-01-storage-parsers-wave3-hardening`,
+`research/2026-12-01-punchhole-thinning-and-wave3c-counter-tla`,
+`research/2026-12-01-checkpoints-durability-tla-and-audit`,
+`research/2026-12-01-macos-security-and-apfs-live-probes` and
+`research/2026-12-02-boundary-and-storage-wave5-counter-audit` (on their audit branches, not yet on
+`main`). Removing a checkpoint in the middle by merging its delta into the one before needs free
+space up to the size of both deltas, so it fails on a full disk. The case: a restore at 09:00 keeps
+its save, the older checkpoints go one by one, and at 15:00 the disk is at 2 GB, every checkpoint
+left is in the middle, and each removal fails with `ENOSPC`. Proposed: a checkpoint is removed by
+punching out the blocks of its delta that no kept checkpoint reads (`F_PUNCHHOLE`). That needs no
+free space, writes no new data, renames nothing and can be done again after a crash. A TLA+ trial
+checked it with six rules, listed in the notes of `thinning-old-checkpoints`.
+
+"Frees the space that only it held" then holds, with one limit measured on APFS: a punch frees
+nothing for blocks a fork or a restore's clone still shares, so Disk counts them as freed only when
+nothing else holds them. With a merge or a punch, thinning a day of hourly checkpoints to one frees
+only the copies of blocks rewritten in more than one of those hours; the plan's simulations of reach
+should count that.

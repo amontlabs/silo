@@ -39,3 +39,12 @@ Silo is built, so agents may take it once the entries it needs are taken (`owner
 - Count in the core. It costs every connection fact passing through the core.
 - Check: with the recorder stopped, rules still decide and counts still advance.
 - Found by the judge: the answer does not say where a count survives a restart of the helper, or where a count that covers several computers lives. A lost count of a budget is a price you pay, so that part is polarzero's.
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-01-rules-precautions-extensions-tla-audit`
+and `research/2026-12-02-wave4e-counter-and-recipes-security-audit` (on their audit branches, not
+yet on `main`). Part of the question left here, where a helper's state survives the helper's
+restart, is answered by the TLA+ trial of holds: the list of spent yeses must survive it, as the
+rule version does (notes of `hold-sentence`), and must sit outside everything a checkpoint holds
+(notes of `what-a-restore-leaves`).

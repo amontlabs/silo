@@ -87,3 +87,11 @@ from `research/2026-11-25-persistence`, check-weakening edits, post-test edits a
 disk that were never mentioned in the agent's reply), and dropped proxy-bypass packets from
 `cardend` (`network-place`). All judgements and cross-checks against claims stay in the Audit
 extension layer (`agent-summary-checked`, `said-compared-with-done`).
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-01-plan-and-threat-model-audit` (on its
+audit branch, not yet on `main`). The parts of a model request (your words as the program passed
+them on, the system prompt, the tool results) are the program's account, not facts; the case and the
+proposed text are in the notes of `what-traffic-gives`. A receipt should not file them under facts.
+polarzero's to rule.

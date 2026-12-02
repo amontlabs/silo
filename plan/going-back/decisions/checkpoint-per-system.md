@@ -250,3 +250,27 @@ libkrun up to 279,464 pieces).
   - Sealing the closed delta file with `F_FULLFSYNC` off the block thread took 12–83 ms (up to
     0.7 s) and correlated with some >50 ms hook copies; `F_BARRIERFSYNC` or batched sealing is worth
     trying when building the checkpoint driver.
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-01-checkpoints-durability-tla-and-audit` and
+`research/2026-12-01-macos-security-and-apfs-live-probes` (on their audit branches, not yet on
+`main`). The build rules are in `checkpoints-taken-on-their-own`'s audit notes. Three sentences of the
+answer need changing, which is polarzero's:
+
+- "A checkpoint's moment is a pointer swap between two hook calls (under 1 µs)." The swap is, but a
+  checkpoint holds only once `disk.raw` is flushed after it; without that, a power cut takes the
+  guest's last writes before the moment out of it. Proposed: "The checkpoint counts as taken once
+  `disk.raw` is flushed after its moment; until then it is not shown." That is 4 ms to a few seconds
+  after the ask.
+- "the hook copies the block's old bytes into the open checkpoint's delta file": the copy and its
+  index entry must reach the drive before the guest's write. Proposed: "The hook copies the old
+  bytes of up to 16 blocks and their index entries, puts one barrier on the delta and the index,
+  then lets those guest writes through."
+- "If the copy fails, as on a full disk, no checkpoint is made": with deltas, the copy that fails is
+  a later one, after the checkpoint is made. Proposed: "The open checkpoint holds space set aside for
+  its copies. When that runs out, the guest's write fails, the engine pauses the computer and alerts,
+  and no checkpoint changes." How much to set aside is the question of `space-the-engine-keeps`.
+- "what a program had not yet written to the disk is not in it, as after a power cut" assumes the
+  live disk is consistent after a power cut. libkrun's flush is `fsync(2)`, which does not order the
+  drive's writes on macOS; `F_BARRIERFSYNC` per guest flush is to be measured.

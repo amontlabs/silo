@@ -35,3 +35,14 @@ build](../../../research/2026-11-24-first-build-specs/README.md). The spec of st
 computer first, then saves, so the save holds what the agents wrote up to the stop, and keeps that
 save until you remove it, as #352 (file 07) and #354 propose. Under the answer as written, thinning
 can remove the save two hours later, while it is the only copy of the work the restore left.
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-01-checkpoints-durability-tla-and-audit`
+and `research/2026-12-01-books-balance-receipts-tla-audit` (on their audit branches, not yet on
+`main`). With checkpoints kept as deltas, the save is a moment like any other, and it holds the disk
+as it was before the restore only once the blocks the restore changes are copied into its delta and
+flushed before the swap: TLC lost the save in 16 states without it. It also costs space: the changed
+blocks are held twice, in the save's delta and in the restored disk, until the old disk file is
+deleted. The save is more than a way to undo: with the receipt rules proposed in
+`what-a-receipt-is`, it is what keeps every line in exactly one receipt that ends at a checkpoint.

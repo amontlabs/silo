@@ -88,3 +88,37 @@ at event 69.
 | Dropped connections, evictions and rebuilds, at random, against a read client | `engine/src/client/client.zig`: "a read client reads through drops, and never in a rebuilt engine, random drops and rebuilds" |
 | `NoCrossHistoryMutation`: a call is carried out only in the history its client opened on | `engine/src/client/client.zig`: "a client never carries out a call or reads in a history it was not opened on, random drops, evictions and rebuilds" |
 | An engine rebuilt while the command runs: `history_changed`, exit 2 | `engine/src/command/failure.zig`: "every refusal of the engine exits with 1, but those that never reached it or whose outcome is unknown" |
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-01-plan-and-threat-model-audit`,
+`research/2026-12-01-macos-security-and-apfs-live-probes`,
+`research/2026-12-01-wire-abi-codec-wave4-audit`, `research/2026-12-01-cli-and-engine-hardening-audit`,
+`research/2026-12-01-server-capi-export-wave2-audit` and `research/2026-12-01-unified-engine-torture-test`.
+The reports are on their audit branches, not yet on `main`. The command is built; these are what
+its next changes have to handle.
+
+- **Any program of your Mac user is "you".** A compromised editor's remote server, or an agent
+  program on your Mac, runs `silo links approve 7` and `silo network set-mode c1 open`. The command
+  files both as granting, and the engine takes both as yours. No signature check can tell `silo`
+  run by you from `silo` run by an agent: it is the same signed file. The threat model proposes that
+  a call that grants or destroys is answered only in the app or with Touch ID, and from any other
+  program is a request for your answer (`who-can-call-the-engine`, `agents-may-do-and-who-answers`).
+  polarzero's to rule.
+- **A repeated call in a new session runs twice.** Each `silo` command opens its own client, so
+  `silo checkpoints restore` run again after a timeout restores twice, and saves first twice.
+- **Numbers past 2^53** lose precision in `jq` 1.6 and in every JavaScript reader
+  (`record-of-a-computer`'s audit notes).
+- **One value, two names.** An accepted call's details name the secret `secret_name` in the C
+  interface and `name` in the protocol and in `silo --json`. `mvp-api-v2` should say which a program
+  reads, or both become `name` at the next version of the C interface's JSON.
+- **`engine follow` after a signal** exits 0 even when it could not finish its last line for a
+  reader that stopped reading. A distinct exit code for "stopped with a line cut" would let a script
+  tell.
+- **Under a full engine.** With 156 peers, the engine closed 277,223 connections in 120 seconds, and
+  31 healthy calls failed: 26 with `EngineUnreachable` and 5 with `OutcomeUnknown`. Closing a busy
+  connection loses work already sent; refusing the newcomer loses nothing, and
+  `engine_unreachable` (exit 3) is safe to retry where `outcome_unknown` (exit 2) is not. Which the
+  engine does is polarzero's to rule.
+- **Export** replaces a directory it takes for an earlier bundle by its file names
+  (`receipts-of-work`'s audit notes).

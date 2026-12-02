@@ -35,3 +35,17 @@ maintainer.
 - An accepted call is carried out or fails with a reason (`accepted-call-never-forgotten`). An
   input replayed after a restart could stop the engine again, so the one that stopped it is set
   aside, and fails with that reason.
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-01-server-socket-oom-and-cross-stack-audit`
+(on its audit branch, not yet on `main`). As built, the answer does not hold. `tigerstyle-by-place`
+lets the recorder allocate under a cap, and when one allocation of a few hundred bytes fails while
+the app registers a session, the engine writes the session's line, gets `OutOfMemory` and exits.
+Every caller and follower is dropped and every computer's effects wait; one failed allocation in a
+`register` was enough 3 times out of 4. Nothing was lost: at each of 183 such stops the engine
+started again and carried the call out once. Proposed: "Writing an input's record lines allocates
+nothing once the engine runs: the record's buffers and per-computer tables are sized at start, as
+the core's are." The other way: the record catches up from the last event it acknowledged
+(`events-until-the-recorder`), so a failed write does not stop the loop. What restarts the engine
+after `out_of_memory` on a Mac was not checked, and decides whether this costs seconds or a session.

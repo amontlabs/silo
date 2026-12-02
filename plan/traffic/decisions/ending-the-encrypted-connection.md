@@ -216,3 +216,19 @@ The program's ClientHello names its TLS client well enough to tell programs apar
 Codex, curl, Python, Go, git and Node each had their own, Claude Code and Codex two each. A
 fingerprint names a TLS library build, not a program, so Silo learns the name from the
 User-Agent of a connection that worked.
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-01-boundary-parsers-exploit-audit` and
+`research/2026-12-01-boundary-wave3-hardening` (on their audit branches, not yet on `main`).
+
+- "Nothing reaches a host Silo reads unread": a WebSocket upgrade turns a read connection into a
+  tunnel nobody reads. The decision says whether an upgrade on a read host is read frame by frame or
+  refused. Reading frames of a host a value went to means either decoding `permessage-deflate` (raw
+  deflate with its context kept across messages) or dropping the program's
+  `Sec-WebSocket-Extensions` offer, which changes the request beyond the placeholder; cutting every
+  compressed message breaks Python's `websockets` and Node's `ws`.
+- One authority signs any name: its certificate has no `nameConstraints` (`src/mint.zig`), so whoever
+  takes its key from the helper presents any name to every computer that trusts it. Constraining it
+  to the hosts Silo reads needs a new authority each time the list grows; a short life and one
+  authority per computer may be the better trade. The plan says which.

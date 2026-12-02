@@ -27,3 +27,20 @@ contradictions and cleaned up; then the plan tool records an entry taken by agen
 Workshop shows it as decided by agents; then the entries that meet the bar are taken, and only
 the opinionated ones go to polarzero.
 
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-01-tools-governance-ci-keychain-audit` and
+`research/2026-12-01-governance-workshop-wave3-counter-audit` (on their audit branches, not yet on
+`main`). Three ways past polarzero's part remain after the governance fixes:
+
+- **A commit subject anyone can type.** An agent commits `Owner: take agents-decide` with a decision
+  that sets a principle, and the merge gate passes. Proposed: polarzero signs verdict commits with
+  an SSH key kept on the Mac behind Touch ID, the repository holds an `allowed_signers` file, and
+  the check takes as evidence only a commit whose signature verifies.
+- **A copy under a new id.** A copy of an owner-ruled entry's text under a new id, taken `--by
+  agents`, passes, and only review catches it. Proposed: an agents' decision may not share its
+  `asks` with an entry polarzero ruled on, and the judge names the closest owner-ruled entry.
+- **A base that lags.** The merge gate's base is `origin/main`, which can lag `main` by many
+  commits; every rule that compares with the base must protect what happened between the base and
+  `HEAD`. Proposed: the orchestrator pushes `main` before each merge gate, or `plan check` takes as
+  its base the newest commit of `main` it can read.

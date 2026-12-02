@@ -435,3 +435,21 @@ computer's own virtual disk was measured against native Mac APFS instead.
      to 2,048-byte datagram send buffer), and do not use libkrun's `unixstream` transport (an empty
      frame from guest root panics its network thread).
 - **Still to verify:** Linux-host KVM run before `linux-server-host`.
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-01-vm-kernel-patches-exploit-audit`,
+`research/2026-12-01-vm-kernel-wave2-counter-audit` and
+`research/2026-12-01-linux-vm-hostile-design-and-tla` (on their audit branches, not yet on `main`).
+The list of Silo's libkrun patches gains three changes:
+
+- Patch `0003` copies each written piece once into a bounce buffer of at most 1 MiB, instead of
+  reading the guest's buffer again after the write. Root rewrote the buffer in between and made the
+  hook record bytes not on the disk in 192 of 300 writes; the same code sized a host buffer at
+  64 MiB for a computer with 1 MiB of memory.
+- A device-tree seed (`kaslr-seed`, `rng-seed`), so the kernel gets KASLR.
+- A timeout for half-closed connections in patch `0013`.
+
+The notes should also say that the vsock freeze, where one SSH client that stops reading freezes
+libkrun's event loop, stalls `pause_wait` too, and that a pause that times out in patch `0004` stays
+queued and lands later.

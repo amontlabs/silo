@@ -29,3 +29,16 @@ No answer is put forward. How the agent's work there reaches the user is
 
 - An agent that starts with no app connected has nobody to hand it a login. It needs a sign-in
   done inside the computer, or an API key.
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-02-traffic-denial-login-ssh-tla-audit` (on
+its audit branch, not yet on `main`). Four gaps, from a model of the `silo` command inside a
+computer:
+
+- Count every computer an agent made, running or stopped, and its disk, against a limit.
+- Say that the `silo` command inside a computer acts only on its own computer and the ones it made.
+- Name the network mode in "never has more than".
+- The command is a way between computers: add it to `channel-list`. `mvp-api-v2` defines three
+  surfaces, all on the Mac, so this needs a fourth, inside every computer, defined before it is
+  built.

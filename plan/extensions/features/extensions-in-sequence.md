@@ -43,3 +43,12 @@ third tier above: your own agent program, in its own computer, with read access 
 Silo ships the recipe, the instructions and the commands. It is not Silo's own agent and it does
 not run beside the app. It gives opinions and answers your questions. It pauses nothing itself: a
 precaution you set does.
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-02-wave4e-counter-and-recipes-security-audit`
+(on its audit branch, not yet on `main`). A filter that keeps every extension from being woken by
+another's tool use forbids this feature. A depth carried by every line allows it: an extension is
+woken by another's opinion only below the fixed depth this feature sets. One outside line can still
+cause 3^D wakes through D levels, so each extension also has a number of wakes per hour
+(the audit notes of `extension-that-protects`).

@@ -56,3 +56,14 @@ and machines that can be rebuilt exactly." The answer is a proposal built on the
 - The product that showed Nix to its users and left it is Railway. That it left for that reason is
   the researchers' reading, not checked directly.
 - The findings are kept outside this repository.
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from
+`research/2026-12-02-wave4e-counter-and-recipes-security-audit` (on its audit branch, not yet on
+`main`). An agent in main adds a piece to the repository's recipe whose Nix reads
+`~/.ssh/id_ed25519`, and asks for a test. If the recipe is built on the Mac, as
+`claude-code-fetched-by-recipe` says, the key is read. Proposed, added: "Silo builds a recipe inside
+a computer made for the build, with no secret, nothing of your Mac, and a network that reaches only
+the sources the recipe pins. Nix is evaluated in pure mode. A private source is fetched by the
+computer the recipe makes, at run time."

@@ -65,3 +65,13 @@ whoever builds it.
   and test that the local one never does. Reading the record or the engine's state never asks a
   computer; asking one is a separate, named effect.
   ([source](https://github.com/evmts/guillotine-mini/blob/edafd394bc0aa48a9691b037da36b6f36525121a/client/blockchain/chain.zig#L72))
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-01-sys-simsys-driver-wave4-audit` (on its
+audit branch, not yet on `main`). An observation that changes the state cannot be refused. The
+driver refuses one when its 64 places are full, on the ground that a program inside may ask again.
+That holds for a link a program asked for. It does not hold for the driver's own report that a
+one-shot callback port ended: no program sends it again, and the port stays open in the state.
+Proposed: an observation that changes the state gets a place kept for it, as a result has one per
+operation; ports are bounded, so this is one place per port.

@@ -49,3 +49,15 @@ on polarzero's M4 Max:
 - **Preallocated overwrites need new space whenever cloned:** Overwriting a 256 MiB preallocated
   file moved 0% of blocks unshared, but moved **100% of blocks** (taking 256 MiB of new free space)
   while an APFS clone shared it, confirming the need for the engine's reserve file.
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-01-checkpoints-durability-tla-and-audit`,
+`research/2026-12-01-macos-security-and-apfs-live-probes` and
+`research/2026-12-01-punchhole-thinning-and-wave3c-counter-tla` (on their audit branches, not yet on
+`main`). Measured on APFS: on a full volume, a write to a block a clone shares, and the
+`F_FULLFSYNC` that commits a checkpoint, can both fail with `ENOSPC` at the flush after the write
+itself returned success. Both count as failures. After a punch frees space on a strictly full
+volume, the first write that needed a block failed in every run, so the engine retries an `ENOSPC`
+once after it punches. With checkpoints kept as deltas, the open checkpoint also needs space set
+aside for the copies of blocks the guest writes after its moment; see the notes of `low-disk`.

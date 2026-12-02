@@ -24,3 +24,10 @@ sign-in, over the WebSocket. With the feature off, as Codex ships it, no request
 **What A sets in main:** `[features] executed_tool_call_metadata = true` in `~/.codex/config.toml`,
 written with the rest of main's set-up (`main-set-up-for-agents`). Whether OpenAI's real API
 accepts the field from a client that turned it on was not tried: no key here.
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-02-traffic-denial-login-ssh-tla-audit` (on
+its audit branch, not yet on `main`). The answer reads Codex's report as "what Codex says ran". That
+report is written by the program a model drives. Proposed, added: it is compared with the processes
+and writes of the kernel ring, and a difference goes to `account-mismatch-precaution`.

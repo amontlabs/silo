@@ -30,3 +30,22 @@ polarzero clarified that a receipt is fundamentally a way to use checkpoints: re
 unopinionated core diff and record between any two checkpoints of a computer, or from an ancestor
 checkpoint of a base computer to a checkpoint of a forked computer. Extensions then extend those
 receipts with promptable audits over the differentiated log of facts, reports and model transcript.
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-01-books-balance-receipts-tla-audit` and
+`research/2026-12-01-punchhole-thinning-and-wave3c-counter-tla` (on their audit branches, not yet on
+`main`). The build requirements are in `receipts-of-work`'s audit notes.
+
+- "between any two checkpoints of a computer": after a restore, two checkpoints of one computer can
+  sit on two branches, `#2` saved before the restore and `#3` taken after going back to `#1`.
+  Nothing happened between them; there is a diff. Proposed: "a receipt runs from a checkpoint to
+  one it leads to by the parents checkpoint lines name, on one computer or across forks, and any
+  other span is refused as a sibling fork's is (`unknown_checkpoint`)". The Timeline already knows
+  which pairs those are.
+- The cut at a checkpoint must hold for every source at its moment, not only the disk: a checkpoint
+  line names, for each source's count, the number of the last line before its moment, and a receipt
+  cuts each source there.
+- With the save of `restore-saves-first`, every line is in exactly one receipt ending at a
+  checkpoint, except a dropped computer's last stretch. The audit proposes that a drop takes a
+  checkpoint first.

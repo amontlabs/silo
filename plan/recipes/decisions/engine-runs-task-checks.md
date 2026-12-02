@@ -23,3 +23,12 @@ no hand in can do that.
 
 A proposal. Beside it, the design record has a line marked Notes: "checks that decide are
 defined outside the fork and run by the engine".
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from
+`research/2026-12-02-wave4e-counter-and-recipes-security-audit` (on its audit branch, not yet on
+`main`). An agent's commit adds `runner = "true"` to `.cargo/config.toml` and leaves the tests
+alone; Silo's own `cargo test` passes. Proposed, added: "The check computer is made from the recipe
+Silo stores for the repository. A commit that changes the recipe is checked only after your yes to
+the new one. The receipt names every changed file the check's command reads for its configuration."

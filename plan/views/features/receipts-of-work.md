@@ -43,3 +43,40 @@ polarzero clarified that a receipt is requested between any two checkpoints of a
 an ancestor checkpoint on a base computer to a checkpoint on a fork derived from it, staying core
 and unopinionated and scoping `Record`, `Diff`, `Network` and `Traffic` in the app, while the
 shipped Audit extension adds promptable audits as an `Audit` lens on top.
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-01-books-balance-receipts-tla-audit`,
+`research/2026-12-01-punchhole-thinning-and-wave3c-counter-tla`,
+`research/2026-12-01-engine-dos-complexity-and-index-audit`,
+`research/2026-12-01-cli-and-engine-hardening-audit`, `research/2026-12-01-mac-app-adversarial-audit`
+and `research/2026-12-01-plan-and-threat-model-audit`. The reports are on their audit branches, not
+yet on `main`. `books-balance` is kept by this feature, and TLA+ trials of it found:
+
+- **The cut at a checkpoint holds for every source, at the moment.** Waiting for the disk source
+  before writing a checkpoint's line leaves out the boundary (5 and 10 states) and the guest's
+  writes between the moment and the line (6 states). A checkpoint line names, for each source's
+  count, the number of the last line that belongs before its moment, and a receipt cuts each
+  source's lines at those numbers, not at the line's place in the record. The disk source numbers
+  the moment exactly. How the boundary's number at the moment is taken is to find out; pausing the
+  vCPUs across the swap and reading it then is one way.
+- **A receipt spans a checkpoint and one it leads to.** After a restore, two checkpoints of one
+  computer can sit on two branches, and nothing happened "between" them. A receipt runs from a
+  checkpoint to one it leads to by the parents the checkpoint lines name, on one computer or across
+  forks, and any other span is refused as a sibling fork's is (`unknown_checkpoint`). A diff still
+  compares any two. This is a change to `what-a-receipt-is`, so polarzero rules on it.
+- **A receipt that crosses a restore shows it.** Bytes sent, hosts reached and model calls made on
+  the branch a restore left are not undone. The receipt that crosses the restore keeps the line
+  "went back to `#1` from `#2`", so a reader sees a branch was left and can open it.
+- **A dropped computer's last stretch.** Lines after its last checkpoint are in no receipt. The
+  audit proposes that a drop takes a checkpoint first, as a restore does; the other way is a
+  receipt that ends at the drop.
+- **The engine cuts, the app does not.** The app's `ReceiptCut` is a second copy of the server's
+  `receiptAcross`. A receipt comes with the line numbers that bound it in each record.
+- **Export.** An export of a large span holds about 22 times the span's size: the span is bounded,
+  or the export is written as it is read. `receipts export` replaces a directory that holds only
+  `receipt.md`, `record.jsonl` and `diffs.json`, so a folder of your notes named `receipt.md` is
+  replaced without a word. A file only Silo writes, such as `.silo-bundle`, tells them apart.
+- **What a receipt files under Facts.** A request's content is the agent program's account
+  (the audit notes of `model-calls-in-the-record`), and what Silo cannot see is listed in
+  `what-silo-cannot-see`, which the threat model proposes this feature should need.

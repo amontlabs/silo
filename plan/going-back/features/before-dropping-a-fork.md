@@ -15,3 +15,12 @@ The options:
   its time in the bin ends.
 
 Recommended: build it. A drop is one click, and the one file nobody remembered is the usual loss.
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-01-books-balance-receipts-tla-audit` (on
+its audit branch, not yet on `main`). A dropped computer's last stretch, the lines after its last
+checkpoint, is in no receipt: `before_drop` is in the API and nothing takes it. With `books-balance`
+kept by `receipts-of-work`, either the drop takes a checkpoint first, as a restore does, or the list
+of receipts offers one that ends at the drop. Proposed: the checkpoint first, so one rule covers
+both destructive operations.

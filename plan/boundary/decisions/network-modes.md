@@ -117,3 +117,25 @@ are in the project files, `research/2026-11-24-install-hosts`.
 An agent's part, 27 November 2026. These reports bear on this entry, and its notes did not point to them. The answer is unchanged.
 
 - `research/2026-11-25-gvproxy-upstream/` (#430): its settings `closed`, `explicit` and `boundary` give the three modes with upstream gvproxy's flags, once upstream's pull request 750 is merged. Its fix for connections to the gateway's own address is needed for "never your local network" whenever the deny list does not hold `private`.
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-01-boundary-secrets-links-tla-and-audit`,
+`research/2026-12-01-boundary-parsers-exploit-audit`, `research/2026-12-01-linux-vm-hostile-design-and-tla`
+and `research/2026-12-02-engine-dir-flock-and-linux-ci` (on their audit branches, not yet on
+`main`). The build requirements are in `open-limited-or-closed`'s audit notes.
+
+- "Opening or closing is one step" does not say when the step is in force. The built core reports
+  it in force on any "done" of the driver, and leaves the computer wider when the driver fails.
+  Proposed: "A narrowing is in force from your call: Silo shows it once the computer's helper and
+  network stack apply it, and if they cannot, the computer has no network until they do."
+- "Closing cuts the connections already open": nothing in the protocol does it yet; applying a
+  policy cuts every connection it no longer allows before the helper acknowledges it.
+- The boundary resolves names itself in a limited computer; the prototype does it in an open one
+  too, and the address it finds never passes gvproxy's private-address rule. Proposed: "every
+  connection Silo opens on a computer's behalf, by address or by name, is held to the same rule".
+- "limited to a list of hosts" holds for hosts the boundary reads. For a host passed unread, the
+  list limits the name in the ClientHello, and a CDN behind it can serve any of its sites. Proposed:
+  keep refusing ECH, and say that a host on a shared front opens the front, or read such hosts.
+- A bare address is refused in a limited computer, yet `network.allow_host 1.2.3.4` is accepted.
+  Either the list refuses an address, or this decision says what a listed address allows.

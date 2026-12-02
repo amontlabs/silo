@@ -111,3 +111,45 @@ says `SILO_FOLLOW_RESYNC` with it, which is how the app sees the rebuild.
 | The C interface fits an app's thread | `engine/test/c_api_test.zig`: "a rebuild seen by a handle fits the stack an app's thread has" (512 KiB and 256 KiB) |
 | `UserPerform`, `SResMut*`, `AuxStart`, `SResReadCommit`, `LivePinned` (one handle, no `PoisonFlag`, the app closes the handle on `SILO_HISTORY_CHANGED`) | `app/Tests/SiloAppTests/StoreStateMachineTests.swift`, `app/Tests/SiloE2ETests/`, with the app change that removes the `reader` handle |
 | `ActionsEventuallyResolve`, `EventuallyConverges` with `SILO_HISTORY_CHANGED` | `app/Tests/SiloAppTests/StoreStateMachineTests.swift`, `app/Tests/SiloE2ETests/` |
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-01-mac-app-adversarial-audit`,
+`research/2026-12-01-mac-app-wave2-deep-audit`, `research/2026-12-01-swift-ffi-bundle-wave3-audit`,
+`research/2026-12-01-mac-app-wave5-counter-and-dos-audit`,
+`research/2026-12-01-apptracer-and-liquid-glass-audit` and
+`research/2026-12-01-macos-security-and-apfs-live-probes`. The reports are on their audit branches,
+not yet on `main`. The app is built; these are what its next changes have to handle. Three of them
+are tests kept in the app's suite as known issues, which fail the day the bug is gone.
+
+- **Reading the record by line number** (the test
+  `auditA_aRecordReadAfterTheClockWasSetBackHoldsEveryLine`, marked as a known issue).
+  `silo_record_query` takes no `after_seq`, though the engine's query and `silo record query --after` do. The app can ask only "since this
+  time", and a line's time is the Mac's clock, which goes back when it is changed or corrected:
+  the app then misses lines and nothing tells it. The same input bounds the first read: today it
+  gathers up to 65,536 pages before Swift sees any, and with 200,000 lines keeping the newest 10,000
+  costs 9 s and 630 MB. The fix is one more input on the C function, which changes its signature.
+- **A line the app cannot read** (the test
+  `wave2H_aRecordWithOneUnreadableLineStillShowsTheLinesAfterIt`, marked as a known issue). It must not be dropped silently, which makes a
+  gap Silo did not record, nor shown as a gap, which is the recorder's word. The audit proposes that
+  the client hands it on as its stored text and number, and the app shows it apart from facts,
+  reports, opinions and gaps, as "a line this app cannot read". polarzero's to rule.
+- **A close that cannot wake a follower that connects** (the test
+  `wave3_2_aCloseWakesASnapshotWhoseFollowerIsConnecting`, marked as a known issue). The C header says a
+  close wakes a call under way; `c.zig` cannot wake a follower that is still connecting. Either the
+  header says so, or the follower is made cancellable before it connects.
+- **Memory is bounded by lines, not bytes.** `RecordLog.capacity` keeps 10,000 lines per computer,
+  and a line can be 1 MiB: 10,000 lines of 32 KB hold 942 MB and peak at 1.6 GB when read. The
+  audit proposes a bound in bytes too, such as 64 MiB, shown in the Record lens as the line cap is.
+  polarzero's to rule.
+- **The app holds no copy of the engine's rules.** `EpistemicClassifier.classify(recordLine:)`
+  repeats the recorder's `kindIndex`, and `ReceiptCut` the server's `receiptAcross`; the first copy
+  once differed. The engine says each line's kind and each receipt's bounds.
+- **An action carries its history.** A `UserAction` is made with the history it was asked in, so
+  the store cannot send it into another.
+- **`app-shows-only-real-states` checks the Swift store too.** Its `at` names only the Zig simulator.
+  `StoreStateMachineTests` is added, and checks after each convergence that every read the store
+  holds agrees with the state shown.
+- **Traces carry no secret.** See `secrets-held-outside`'s audit notes.
+- **Signing.** The app is signed ad hoc today, so its identity is a CDHash that changes with every
+  build, and the engine cannot check who calls it (`who-can-call-the-engine`'s audit notes).

@@ -255,3 +255,31 @@ dissect.apfs's test disks and Apple's open-source lzfse:
 
 Not checked: a Mac, Apple's `libcompression`, and whether root in main can write a crafted
 compressed file with SIP on.
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-01-vm-kernel-wave2-counter-audit`,
+`research/2026-12-01-vm-kernel-patches-exploit-audit`, `research/2026-12-01-linux-vm-hostile-design-and-tla`,
+`research/2026-12-01-storage-parsers-wave3-hardening` and
+`research/2026-12-02-boundary-and-storage-wave5-counter-audit` (on their audit branches, not yet on
+`main`). The build requirements are in `file-changes-in-the-record`'s audit notes.
+
+- "each checksum-verified jbd2 commit" is a fact only if root cannot write the journal. Root can,
+  through `/dev/vda`, and can read the checksum seed: a forged commit at the journal's head became
+  facts and the kernel's own commit was dropped with no gap, on Linux 7.0. With the root filesystem
+  on the whole disk, `CONFIG_BLK_DEV_WRITE_MOUNTED=n` and the tap's two gap checks, the tap reads
+  what reached the disk. Until all are in, its lines are reports. Proposed to add: "a journal block
+  of a transaction already applied, or a metadata block written outside the journal with bytes no
+  commit gave it, is a gap".
+- Many guests' journals have no checksum (made before e2fsprogs 1.43, or with `^metadata_csum`).
+  Proposed: "A journal without checksums is read the same way; its facts say that no checksum was
+  checked." The other answer is a gap and checkpoint comparisons for such a computer, which takes
+  commit grain away from it.
+- A directory 5,000 levels deep is legal, and an export that lists every path in full grows with the
+  square of its depth. Proposed: "A fact names a file's path from the root, up to 4,096 bytes; past
+  that, from the deepest directory whose path fits, as `<deep INODE>/…`; a file with no path from
+  the root is named by its inode."
+- `parsers-fuzzed-and-compared` (after MVP) asks that a parser of a format another program reads
+  refuse any input that program could read differently. This decision does not need it: a directory
+  whose hashed index and linear entries disagree reads one way to the computer's kernel and another
+  to Silo's reader (`research/2026-12-01-plan-and-threat-model-audit`).

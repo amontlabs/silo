@@ -590,3 +590,23 @@ placeholder's shape. Claude Code 2.1.332 does not: it sends `x-api-key` for `ANT
 ## Settled in the consolidation (27 November 2026)
 
 Settled, 27 November 2026, in the consolidation: the answer keeps one placeholder per secret and per computer and the swap at the boundary whichever way requests reach it, as #395 and #417 found. It does not take #417's refusal of a placeholder sent elsewhere. A placeholder carries no secret, so sending it elsewhere harms nothing, and refusing a request is a precaution's to do, not the core's (polarzero's reading of 23 November in `denied-tool-call-mechanism`). The swap happens only for the computer the placeholder belongs to, which closes the case #395 found; a placeholder seen elsewhere is forwarded and recorded. A precaution may still deny it.
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-01-boundary-secrets-links-tla-and-audit`,
+`research/2026-12-01-boundary-oauth-tla-counter-audit` and
+`research/2026-12-01-plan-and-threat-model-audit` (on their audit branches, not yet on `main`).
+
+- The built placeholder is `silo-secret-<id>`, the same in every computer (`protocol/api.zig`),
+  while the answer says each secret has its own placeholder in each computer. With one per
+  computer, a fork breaks: its disk holds the parent's placeholder in every `.env`,
+  `~/.config/gh/hosts.yml` or MCP config, and once the secret is attached to the fork its helper
+  swaps only the fork's own, so `gh` in the fork gets 401. With one per secret, the record cannot
+  say which computer a placeholder seen in another host's body was copied from. Proposed in its
+  place: a computer's helper also swaps the placeholders of the computers it was forked from, for
+  the secrets attached to it, and the record notes which computer sent the request; or one
+  placeholder per secret, with the helper swapping only for computers the secret is attached to.
+  polarzero's to rule.
+- A request whose framing reads two ways can carry the placeholder in a header the boundary reads
+  as one request and the host as two. The refusal of such requests is in `forwarded-byte-for-byte`,
+  which is after MVP and not in this decision's needs.

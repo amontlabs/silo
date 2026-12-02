@@ -24,3 +24,22 @@ of them.
 An agent's doubt, from drafting this feature on 21 November 2026.
 
 It may say again what `precaution-on-a-waiting-call` says about a request that waits for a classifier.
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-01-engine-dos-complexity-and-index-audit`,
+`research/2026-12-01-unified-engine-torture-test` and
+`research/2026-12-01-server-socket-oom-and-cross-stack-audit`. The reports are on their audit
+branches, not yet on `main`.
+
+- **Reads are the nearer problem.** The loop bounds frames per turn, not work: 16 reads from each of
+  64 connections can run in one turn. Before the record's index, 16 `checkpoints.list` sent at once
+  on a record of 80,000 lines held the engine's thread for about 4.7 s; with it, 16 exports of the
+  whole record still hold it for about 11 s. A read costs what it hands out, not what the record
+  holds, and the loop shares its time between connections by work done.
+- **A full engine.** With nearly every connection busy, the engine closes a busy connection to admit
+  a new one, which loses work already sent (`silo-command`'s audit notes). Refusing the newcomer
+  loses nothing; its cost is that 64 connections that stay busy keep callers out for up to 10
+  minutes. polarzero's to rule.
+- **Memory.** One failed allocation while an input's record line is written stops the engine
+  (`record-of-a-computer`'s audit notes).
