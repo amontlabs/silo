@@ -89,8 +89,8 @@ final class ShellState {
     static func releaseDismissedPanelFocus(in window: NSWindow? = SiloMainWindow.current) {
         guard let window, let responder = window.firstResponder as? NSView,
               responder !== window.contentView,
-              responder is NSTextView || responder is NSTextField
-                  || responder.window !== window || responder.isHiddenOrHasHiddenAncestor
+              (responder.window === window && (responder is NSTextView || responder is NSTextField))
+                  || !Self.isResponderLive(responder, in: window, requireVisibleChild: window.isVisible)
         else { return }
         if !window.makeFirstResponder(window.contentView) {
             window.makeFirstResponder(nil)
@@ -102,11 +102,28 @@ final class ShellState {
     static func releaseOrphanedResponder(in window: NSWindow? = SiloMainWindow.current) {
         guard let window, let responder = window.firstResponder as? NSView,
               responder !== window.contentView,
-              responder.window !== window || responder.isHiddenOrHasHiddenAncestor
+              !Self.isResponderLive(responder, in: window, requireVisibleChild: window.isVisible)
         else { return }
         if !window.makeFirstResponder(window.contentView) {
             window.makeFirstResponder(nil)
         }
+    }
+
+    /// Whether `view` is visible and lives inside `window` or a child window attached to it (such
+    /// as an open `NSPopover`, whose `_NSPopoverWindow` shares `firstResponder` with its parent).
+    /// When `requireVisibleChild` is true, a child window that is no longer visible counts as
+    /// orphaned too.
+    static func isResponderLive(_ view: NSView, in window: NSWindow, requireVisibleChild: Bool) -> Bool {
+        guard !view.isHiddenOrHasHiddenAncestor, let responderWindow = view.window else { return false }
+        if responderWindow === window { return true }
+        var ancestor = responderWindow.parent
+        while let current = ancestor {
+            if current === window {
+                return !requireVisibleChild || responderWindow.isVisible
+            }
+            ancestor = current.parent
+        }
+        return false
     }
 }
 

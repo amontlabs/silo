@@ -531,12 +531,28 @@ final class AppKitTracerBridge {
         guard let tracer, tracer.config.enableValidation else { return }
         let settles = trigger.hasSuffix("settle")
 
-        // The keyboard is on a view the person can see, in this window.
+        // The keyboard is on a view the person can see, in this window or in a live child window
+        // attached to it (such as an open popover sharing `firstResponder` with its parent).
         if let view = window.firstResponder as? NSView {
+            let responderWindow = view.window
+            var isChildWindow = false
+            var ancestor = responderWindow?.parent
+            while let current = ancestor {
+                if current === window { isChildWindow = true; break }
+                ancestor = current.parent
+            }
+            let live = ShellState.isResponderLive(view, in: window, requireVisibleChild: windowIsShown(window))
             tracer.assert(
-                view.window === window && !view.isHiddenOrHasHiddenAncestor, kind: .orphanedFirstResponder,
+                live, kind: .orphanedFirstResponder,
                 "the keyboard focus is on a view that is hidden or out of its window",
-                fields: ["trigger": trigger, "firstResponder": Self.describeResponder(view)])
+                fields: [
+                    "trigger": trigger, "firstResponder": Self.describeResponder(view),
+                    "sameWindow": String(responderWindow === window),
+                    "responderWindow": responderWindow.map { Self.className(of: $0) } ?? "none",
+                    "responderWindowIsChild": String(isChildWindow),
+                    "responderWindowVisible": String(responderWindow?.isVisible ?? false),
+                    "hidden": String(view.isHiddenOrHasHiddenAncestor),
+                ])
         }
 
         guard let shell else { return }
