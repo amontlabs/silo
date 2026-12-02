@@ -585,12 +585,12 @@ pub const SimStorageIo = struct {
         if (self.crashed) return error.Crashed;
         if (self.quiet) return .none;
         self.calls += 1;
-        self.op_calls[@intFromEnum(op)] += 1;
-        const have: usize = @intFromEnum(op);
+        self.op_calls[@backingInt(op)] += 1;
+        const have: usize = @backingInt(op);
         for ([_]?Fault{ self.fault, self.fault2 }) |maybe| {
             const f = maybe orelse continue;
             const n = if (f.op) |o| blk: {
-                const want: usize = @intFromEnum(o);
+                const want: usize = @backingInt(o);
                 if (want != have) continue;
                 break :blk self.op_calls[have];
             } else self.calls;
@@ -1104,7 +1104,7 @@ test "a dropping flush loses the dirty pages for good, and a short write keeps a
     sim.restart();
     try std.testing.expectEqualStrings("", sim.contents("a").?);
     const g = try s.open("a");
-    sim.fault = .{ .at = sim.op_calls[@intFromEnum(Op.write)] + 1, .op = .write, .effect = .short_write };
+    sim.fault = .{ .at = sim.op_calls[@backingInt(Op.write)] + 1, .op = .write, .effect = .short_write };
     try std.testing.expectError(error.NoSpace, s.pwrite(g, "0123456789", 0));
     try std.testing.expect(sim.contents("a").?.len <= 10);
 }

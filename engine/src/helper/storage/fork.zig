@@ -198,7 +198,7 @@ test "a fork that fails after its rename leaves no made disk" {
     var job = try Job.start(&store, .{ .checkpoint = 1 }, 9, &.{"SILOTOKEN-"});
     for (0..4) |_| try job.advance(&store);
     // The rename lands; the folder flush after it fails.
-    sim.fault = .{ .at = sim.op_calls[@intFromEnum(io_mod.Op.sync_dir)] + 1, .op = .sync_dir, .effect = .no_space };
+    sim.fault = .{ .at = sim.op_calls[@backingInt(io_mod.Op.sync_dir)] + 1, .op = .sync_dir, .effect = .no_space };
     try testing.expectError(error.NoSpace, job.advance(&store));
     var rb: [io_mod.name_max]u8 = undefined;
     try testing.expect(sim.contents(chain_mod.fork_raw(&rb, 9)) == null);

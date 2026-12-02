@@ -722,7 +722,7 @@ test "batches that fail again and again do not grow the index past what a read a
     defer testing.allocator.free(one);
     for (0..100) |i| {
         _ = try store.submit(i, .write, 0, block_size);
-        sim.fault = .{ .at = sim.op_calls[@intFromEnum(io_mod.Op.fullsync)] + 1, .op = .fullsync, .effect = .no_space };
+        sim.fault = .{ .at = sim.op_calls[@backingInt(io_mod.Op.fullsync)] + 1, .op = .fullsync, .effect = .no_space };
         try testing.expectError(error.NoSpace, store.flushBatch());
         store.forget(i);
         store.unpause();
@@ -744,7 +744,7 @@ test "after a flush of the disk drops its pages, no moment is taken until the he
     try store.flushBatch();
     try store.land(1, &@as([block_size]u8, @splat(0x77)));
     try store.moment(2);
-    sim.fault = .{ .at = sim.op_calls[@intFromEnum(io_mod.Op.fullsync)] + 1, .op = .fullsync, .effect = .fail_dropping };
+    sim.fault = .{ .at = sim.op_calls[@backingInt(io_mod.Op.fullsync)] + 1, .op = .fullsync, .effect = .fail_dropping };
     try testing.expectError(error.NoSpace, store.flushDisk());
     store.unpause();
     try testing.expectEqual(@as(usize, 0), (try store.flushDisk()).len);

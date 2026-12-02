@@ -360,7 +360,6 @@ test "the scrub replays the journal, punches free blocks and overwrites tokens" 
     try testing.expect(image.Journal.super(out).?.start == 0);
 }
 
-
 fn testImage() ![]u8 {
     const disk = try testing.allocator.alloc(u8, 64 * block_size);
     try image.format(disk, true);

@@ -155,6 +155,14 @@ pub fn recover(s: StorageIo) io_mod.Error!?u64 {
     return null;
 }
 
+/// Whether the restore with save `save` finished its swap: the engine's question after a start
+/// that found no marker, since a restore that finished removed its own.
+pub fn finished(s: StorageIo, save: u64) io_mod.Error!bool {
+    var nb: [io_mod.name_max]u8 = undefined;
+    if (try markedSave(s) != null) return false;
+    return s.exists(chain_mod.base_name(&nb, save));
+}
+
 /// The save a whole marker names, or null when there is none or it is torn.
 fn markedSave(s: StorageIo) io_mod.Error!?u64 {
     const m = s.open(chain_mod.restore_marker) catch |err| switch (err) {

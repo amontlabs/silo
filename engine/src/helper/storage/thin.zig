@@ -188,7 +188,7 @@ test "a drop run again after a full volume flushes what it merged before removin
     try store.moment(3);
     _ = try store.flushDisk();
     // The merge's first flush fails, then the drop runs again and the power goes.
-    sim.fault = .{ .at = sim.op_calls[@intFromEnum(io_mod.Op.fullsync)] + 1, .op = .fullsync, .effect = .no_space };
+    sim.fault = .{ .at = sim.op_calls[@backingInt(io_mod.Op.fullsync)] + 1, .op = .fullsync, .effect = .no_space };
     try testing.expectError(error.NoSpace, drop(&store, 2));
     try drop(&store, 2);
     store.deinit();
@@ -214,7 +214,7 @@ test "a drop run again after a flush that dropped its pages appends its blocks a
     try writeBlock(&store, 2, 1, 0xA2);
     try store.moment(3);
     _ = try store.flushDisk();
-    sim.fault = .{ .at = sim.op_calls[@intFromEnum(io_mod.Op.fullsync)] + 1, .op = .fullsync, .effect = .fail_dropping };
+    sim.fault = .{ .at = sim.op_calls[@backingInt(io_mod.Op.fullsync)] + 1, .op = .fullsync, .effect = .fail_dropping };
     try testing.expectError(error.NoSpace, drop(&store, 2));
     try drop(&store, 2);
     store.deinit();
