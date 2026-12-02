@@ -89,8 +89,9 @@ pub const Stats = struct {
     closed_idle: Count = .init(0),
     /// Followers closed to make room for a newer one, past `followers_max`.
     closed_followers: Count = .init(0),
-    /// Connections closed because the engine had no memory to answer them: a read, or bytes to
-    /// send. Their clients send the read again, or follow again.
+    /// Connections closed because the engine had no memory for them: their frames, when it took
+    /// them, a read's answer, or bytes to send. Their clients connect again, send the read
+    /// again, or follow again.
     closed_out_of_memory: Count = .init(0),
     /// Results of effects the engine answers itself that the sink had no place for. It keeps
     /// one for every operation under way, so this stays 0.
@@ -446,16 +447,20 @@ pub const Engine = struct {
         // A clock that cannot be read stops the loop: the connection it was taking goes with it.
         errdefer socket.close(fd);
         const now = try self.awake();
-        const slot = self.freeSlot() orelse {
-            socket.close(fd);
-            return;
-        };
+        // Its frames' buffer before its place: a connection the engine has no memory for closes
+        // no idle one to make room.
         const in = self.gpa.create(socket.FrameBuf) catch |err| switch (err) {
             // No memory for its frames: the connection is closed, and its caller tries again.
             error.OutOfMemory => {
+                self.stats.add(.closed_out_of_memory, 1);
                 socket.close(fd);
                 return;
             },
+        };
+        const slot = self.freeSlot() orelse {
+            self.gpa.destroy(in);
+            socket.close(fd);
+            return;
         };
         slot.* = .{ .fd = fd, .in = in, .last_active_ns = now };
         self.stats.add(.accepted, 1);

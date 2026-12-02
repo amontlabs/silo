@@ -48,6 +48,7 @@ const modules = [_]Mod{
     .{ .name = "test_c_api", .root = "test/c_api_test.zig", .imports = &suite_imports, .header = true, .step = "test-c-api", .about = "The C interface: handles, buffers, leaks and clients in lockstep" },
     .{ .name = "test_engine", .root = "test/engine_test.zig", .imports = &suite_imports, .header = true, .step = "test-engine", .about = "The engine's loop: durability, replay, restart and the record" },
     .{ .name = "test_oom", .root = "test/oom_test.zig", .imports = &suite_imports, .step = "test-oom", .about = "Every allocation of every entry point that allocates, failed" },
+    .{ .name = "test_server_oom", .root = "test/server_oom_test.zig", .imports = &suite_imports, .step = "test-server-oom", .about = "The server on its socket: every allocation of every step it takes, failed" },
     .{ .name = "test_fuzz", .root = "test/fuzz_test.zig", .imports = &suite_imports, .step = "test-fuzz", .about = "Every parser on its corpus, its limits and its round trips; with --fuzz, fuzzed" },
     .{ .name = "test_command", .root = "test/command_test.zig", .imports = &suite_imports, .silo_bin = true, .step = "test-command", .about = "The silo command against a live engine: every group, its JSON lines, its exit codes and its secrets" },
     .{ .name = "test_persistence", .root = "test/persistence_test.zig", .imports = &suite_imports, .step = "test-persistence", .about = "Secrets, the record and the data directory in the cases the simulators do not generate" },

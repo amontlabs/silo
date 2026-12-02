@@ -20,8 +20,8 @@
 //! each with nothing leaked, its JSON lines whole, the engine's events moved by what it carried
 //! out alone, never an unknown outcome, and the command run again unfailed after. The server's
 //! answers to reads and exports are run so by a test of
-//! `loop/server.zig`, which reaches them without a socket. What the server does with a socket is
-//! not run here.
+//! `loop/server.zig`, which reaches them without a socket; the server on its socket, by
+//! `test/server_oom_test.zig`.
 //!
 //! The core, the protocol's codec and the saved formats allocate nothing: they read into and
 //! write from buffers given to them. They are reached here through the store and the record,

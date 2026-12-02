@@ -211,7 +211,9 @@ any merged branch.
     given, as it is, JSON-escaped or in base64 of either alphabet with or without padding, and
     that the record is the same byte for byte whatever the values;
   - `test/oom_test.zig` fails in turn every allocation of the entry points its first comment
-    names, and a test of `loop/server.zig` does the same for its answers to reads and exports;
+    names, a test of `loop/server.zig` does the same for its answers to reads and exports, and
+    `test/server_oom_test.zig` for the server on its socket, each step's allocations failed one
+    at a time and from one on;
     `test/fuzz_test.zig` fuzzes the parsers and the redaction its first comment names, and runs
     each on its corpus in every `zig build test`;
   - `zig build check-source` holds each file of `src/` to the rules of its directory, and fails
