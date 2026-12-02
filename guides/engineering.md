@@ -55,8 +55,11 @@ UI views, CLI formatting and parsers do not use TLA+.
 
 ### What the trial must pass
 
-Run `tools/tla/tlc SPEC.tla` (never pass `-deadlock` or `--allow-dead-actions` on the final run).
-A trial counts only when every item below holds:
+Run `tools/tla/tlc SPEC.tla`. The final run passes none of `-deadlock`, `-simulate`, `-dfid`,
+`--allow-dead-actions` or `--fault-run`, and its `.cfg` does not set `CHECK_DEADLOCK FALSE`.
+`tools/tla/tlc` refuses `-deadlock`, `-simulate`, `-dfid` and `CHECK_DEADLOCK` unless
+`--fault-run` is passed. `--fault-run` is only for a planted-fault or diagnostic run, and such a
+run never counts. A trial counts only when every item below holds:
 
 1. **Implicit state is explicit.** In-flight messages, pending timers, unflushed writes and stale
    peer views are explicit state variables. No cross-process jump is modeled as one atomic step.
@@ -64,21 +67,35 @@ A trial counts only when every item below holds:
    message drop, repeat or reorder are explicit transitions.
 3. **Safety, temporal liveness and deadlocks pass.** At least one safety invariant and one
    temporal liveness property (under fairness) pass TLC with deadlock checking on.
+   `tools/tla/tlc` refuses a `.cfg` with no `INVARIANT` or no `PROPERTY`.
 4. **Zero dead actions.** The `.cfg` names every action of the next-state relation, read from
    the spec, on a line `\* ACTIONS: A B C`. `tools/tla/tlc` checks TLC's `-coverage 1` report and
    fails when any action fired zero times, or when an action named there is not in the report:
    TLC leaves out an action it never instantiated, such as one under `\E` over an empty set. TLC
    also gives an `INSTANCE` one line, named after one of its actions (`S!Step`), so the trial
-   defines its actions in the spec or in a module it `EXTENDS`.
+   defines its actions in the spec or in a module it `EXTENDS`. Two more rules keep every action
+   in the report under its own name:
+   - TLC reports an action written `\E m \in msgs : Deliver(m)` in `Next`, over a state variable,
+     as `<Next ...>`. Name it, `DeliverAny == \E m \in msgs : Deliver(m)`, and put `DeliverAny` in
+     `Next`.
+   - When the names take more than one line, every line begins with `\* ACTIONS:`.
 5. **One planted fault is caught.** Break a guard or invariant on purpose once and confirm TLC
-   prints a counterexample trace (`check-must-catch-a-fault`).
+   prints a counterexample trace (`check-must-catch-a-fault`). Run it with `--fault-run` when the
+   fault leaves an action dead or needs a check turned off.
+6. **A no-fault progress witness.** A liveness property can pass a protocol that lets nothing
+   through: a refused request ends as surely as a forwarded one. So a temporal property states
+   that with no fault, the operation succeeds, such as `SignInCompletesIfNoFault`. When weak
+   fairness on a clock or a time limit would end every run before the operation finishes, and so
+   hide a failure, leave time unforced and state what must happen from the moment the limit
+   passed. Then plant a fault on the fault-free path, so that the operation succeeds only after a
+   fault, or fails with none, and confirm TLC catches it.
 
 ### Handoff before deleting the trial branch
 
 Write a `## Protocol model` section in the entry's notes before deleting the trial branch:
 
 - date, machine, distinct states explored, graph depth, zero dead actions confirmed and the
-  planted fault TLC caught;
+  planted faults TLC caught;
 - every counterexample TLC found during design and how the protocol changed to fix it;
 - a mapping table with one row per TLA+ safety invariant, temporal liveness property and
   crash/fault transition naming the Zig check (`moves.zig`, `invariants.zig`, `laws.zig`,
