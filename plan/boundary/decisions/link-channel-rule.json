@@ -4,5 +4,6 @@
   "needs": [
     "mvp-api-v3",
     "login-handling"
-  ]
+  ],
+  "verdict": "take"
 }
