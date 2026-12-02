@@ -4,15 +4,8 @@
   "replaces": [
     "network-stack"
   ],
-  "sets": [
-    {
-      "in": "engine/properties",
-      "id": "nothing-inside-reaches-the-stack",
-      "says": "Nothing inside a computer reaches a control API of the network stack, or any gateway port Silo did not open for it (only DNS on port 53 when enabled).",
-      "kind": "safety",
-      "check": [
-        "hostile test"
-      ]
-    }
-  ]
+  "adds": [
+    "nothing-inside-reaches-the-stack"
+  ],
+  "verdict": "take"
 }
