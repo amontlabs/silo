@@ -122,13 +122,11 @@ An agent's part, 2 December 2026, from `research/2026-12-01-mac-app-adversarial-
 not yet on `main`. The app is built; these are what its next changes have to handle. Three of them
 are tests kept in the app's suite as known issues, which fail the day the bug is gone.
 
-- **Reading the record by line number** (the test
-  `auditA_aRecordReadAfterTheClockWasSetBackHoldsEveryLine`, marked as a known issue).
-  `silo_record_query` takes no `after_seq`, though the engine's query and `silo record query --after` do. The app can ask only "since this
-  time", and a line's time is the Mac's clock, which goes back when it is changed or corrected:
-  the app then misses lines and nothing tells it. The same input bounds the first read: today it
-  gathers up to 65,536 pages before Swift sees any, and with 200,000 lines keeping the newest 10,000
-  costs 9 s and 630 MB. The fix is one more input on the C function, which changes its signature.
+- **Reading the record by line number** (originally `auditA_aRecordReadAfterTheClockWasSetBackHoldsEveryLine`).
+  `silo_record_query` now takes `after_seq` on `main` (`1d33f4754`), closing the clock-step-back
+  skip. The first read can still use `after_seq` to bound initial paging rather than gathering up to
+  65,536 pages before Swift sees any (with 200,000 lines, keeping the newest 10,000 cost 9 s and
+  630 MB).
 - **A line the app cannot read** (the test
   `wave2H_aRecordWithOneUnreadableLineStillShowsTheLinesAfterIt`, marked as a known issue). It must not be dropped silently, which makes a
   gap Silo did not record, nor shown as a gap, which is the recorder's word. The audit proposes that

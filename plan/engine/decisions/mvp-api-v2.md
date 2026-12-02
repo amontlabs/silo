@@ -145,10 +145,8 @@ and `research/2026-12-01-unified-engine-torture-test` (on their audit branches, 
   browser. The port forwards the one request to the `redirect_uri` path that carries the link's
   `state`, never records its query, answers every other request without forwarding it, and closes
   at its time limit or when the computer stops."
-- **`record.query` by line number.** Its inputs are `{ computer_id?, since?, until?, kinds[]?, is?,
-  limit? }`, and `silo_record_query` takes those. The engine also takes `after_seq`, and the command
-  uses it; the app cannot. Proposed: `after_seq` named in the table and added to the C function (a
-  `SiloOptU64`), which changes its signature.
+- **`record.query` by line number.** `after_seq` is now on `silo_record_query` (`1d33f4754`); add
+  it to the operations table above when `mvp-api-v2` is next revised.
 - **A line the client cannot decode** needs a word: handed on as its stored text and number, shown
   apart (`mac-app`'s audit notes).
 - **A close and a follower.** The header says a close wakes a call under way; `c.zig` cannot wake a
