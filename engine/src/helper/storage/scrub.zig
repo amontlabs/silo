@@ -82,8 +82,9 @@ pub fn scrub(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, tokens: []c
     if (geo.blocks_count > blocks) return error.Unreadable;
     var fs = try files.Fs.init(gpa, s, h, &geo, dr.reader(), b0[1024..2048]);
     defer fs.deinit();
+    // The orphan list first: the removals put more files on it.
+    try fs.emptyOrphans();
     try fs.removeSecrets();
-    try fs.emptyOrphans(ext4.le32(b0[1024..2048], 0xE8));
     try fs.fileOrderPass(tokens);
     try punchFree(s, h, &geo);
     try overwriteTokens(gpa, s, h, size, tokens);
@@ -544,4 +545,86 @@ test "a private key across a file's blocks goes, and the text after it stays" {
     try testing.expect(std.mem.indexOf(u8, out, "keybodyone") == null);
     try testing.expect(std.mem.indexOf(u8, out, "keybodytwo") == null);
     try testing.expect(std.mem.indexOf(u8, out, "KEEP THIS TEXT") != null);
+}
+
+/// Gives directory block `b` of directory `dir` the tail that holds its checksum.
+fn addDirTail(d: []u8, b: u64) void {
+    const blk = d[b * block_size ..][0..block_size];
+    var at: usize = 0;
+    // The last record gives up the block's last 12 bytes.
+    for (0..block_size / 8) |_| {
+        const rec = std.mem.readInt(u16, blk[at + 4 ..][0..2], .little);
+        if (at + rec == block_size) {
+            std.mem.writeInt(u16, blk[at + 4 ..][0..2], rec - 12, .little);
+            break;
+        }
+        at += rec;
+    }
+    const t = blk[block_size - 12 ..];
+    @memset(t, 0);
+    std.mem.writeInt(u16, t[4..6], 12, .little);
+    t[7] = 0xDE;
+}
+
+fn inodeBytes(d: []u8, ino: u32) []u8 {
+    return d[image.itable_block * block_size + (ino - 1) * image.inode_size ..][0..image.inode_size];
+}
+
+test "secrets are removed as ext4 removes files, and every checksum holds" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    const d = try testImage();
+    defer testing.allocator.free(d);
+    const root = image.root_block;
+    try image.makeDir(d, 13, 40, image.root_ino, root, "etc");
+    try image.makeDir(d, 14, 41, 13, 40, "ssh");
+    try image.makeFile(d, 15, 42, 41, "ssh_host_rsa_key", "hostkeysecret");
+    try image.makeDir(d, 17, 44, image.root_ino, root, "root");
+    try image.makeDir(d, 18, 45, 17, 44, ".codex");
+    try image.makeFile(d, 19, 46, 45, "auth.json", "codexsecret");
+    try image.makeFile(d, 20, 47, 44, ".claude.json", "claudesecret");
+    // A second name of the same file, which stays as an empty file.
+    try image.addEntry(d, root, 20, "backup.json", 1);
+    std.mem.writeInt(u16, inodeBytes(d, 20)[26..28], 2, .little);
+    image.sealChecksums(d);
+    const sb = d[1024..2048];
+    const seed = meta_csum.seed(sb);
+    for ([_]u64{ 41, 44, 45 }) |b| addDirTail(d, b);
+    const dirs = [_]struct { b: u64, ino: u32 }{ .{ .b = 41, .ino = 14 }, .{ .b = 44, .ino = 17 }, .{ .b = 45, .ino = 18 } };
+    for (dirs) |x| meta_csum.sealDirBlock(meta_csum.inodeSeed(seed, x.ino, 1), d[x.b * block_size ..][0..block_size]);
+    for (1..30) |i| meta_csum.sealInode(seed, @intCast(i), inodeBytes(d, @intCast(i)));
+    meta_csum.sealSuper(sb);
+
+    const out = try testing.allocator.dupe(u8, try scrubbed(&sim, d, &.{"SILOTOKEN-"}));
+    defer testing.allocator.free(out);
+    for ([_][]const u8{ "hostkeysecret", "codexsecret", "claudesecret" }) |secret| {
+        try testing.expect(std.mem.indexOf(u8, out, secret) == null);
+    }
+    const osb = out[1024..2048];
+    try testing.expect(meta_csum.superOk(osb));
+    for (dirs) |x| try testing.expect(meta_csum.dirBlockOk(meta_csum.inodeSeed(seed, x.ino, 1), out[x.b * block_size ..][0..block_size]));
+    for (1..30) |i| try testing.expect(meta_csum.inodeOk(seed, @intCast(i), inodeBytes(out, @intCast(i))));
+    // Each removed file is on the orphan list with no size: the fork's kernel deletes the two
+    // with no name left and empties the one that keeps its second name.
+    var on_list: [3]u32 = undefined;
+    var n: usize = 0;
+    var ino = ext4.le32(osb, 0xE8);
+    while (ino != 0 and n < on_list.len) : (n += 1) {
+        on_list[n] = ino;
+        const b = inodeBytes(out, ino);
+        try testing.expectEqual(@as(u32, 0), ext4.le32(b, 4));
+        ino = ext4.le32(b, 20);
+    }
+    try testing.expectEqual(@as(u32, 0), ino);
+    std.mem.sort(u32, on_list[0..n], {}, std.sort.asc(u32));
+    try testing.expectEqualSlices(u32, &.{ 15, 19, 20 }, on_list[0..n]);
+    try testing.expectEqual(@as(u16, 0), std.mem.readInt(u16, inodeBytes(out, 15)[26..28], .little));
+    try testing.expectEqual(@as(u16, 1), std.mem.readInt(u16, inodeBytes(out, 20)[26..28], .little));
+    // The names are gone from their blocks; the second name stays.
+    var it: ext4.Dirents = .{ .block = out[44 * block_size ..][0..block_size] };
+    while (try it.next()) |e| try testing.expect(!std.mem.eql(u8, e.name, ".claude.json"));
+    var it2: ext4.Dirents = .{ .block = out[root * block_size ..][0..block_size] };
+    var kept = false;
+    while (try it2.next()) |e| kept = kept or std.mem.eql(u8, e.name, "backup.json");
+    try testing.expect(kept);
 }

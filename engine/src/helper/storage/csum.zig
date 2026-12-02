@@ -93,6 +93,11 @@ pub fn sealDirBlock(dir_seed: u32, block: []u8) void {
     std.mem.writeInt(u32, block[n + 8 ..][0..4], crc.raw(dir_seed, block[0..n]), .little);
 }
 
+pub fn dirBlockOk(dir_seed: u32, block: []const u8) bool {
+    const n = block.len - 12;
+    return le32(block, n + 8) == crc.raw(dir_seed, block[0..n]);
+}
+
 /// Writes the jbd2 superblock's checksum, at 0xFC, over its 1024 bytes with the field zero.
 pub fn sealJournalSuper(jsb: []u8) void {
     std.mem.writeInt(u32, jsb[0xFC..0x100], 0, .big);

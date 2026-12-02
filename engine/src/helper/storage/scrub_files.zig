@@ -1,11 +1,11 @@
 //! The parts of a fork's scrub that read ext4's files (`scrub.zig`):
 //!
 //! - main's private SSH host keys (`/etc/ssh/ssh_host_*_key`) and the login files of the agents
-//!   Silo knows, under `/root` and every `/home/*`, are removed: their blocks punched, their name
-//!   dropped, their inode left with no link and no size. The fork makes its own host keys and
-//!   signs in on its own (`fork-identity`, `SiloLoginIsolation`'s `RemoveFile`). The inode keeps
-//!   its blocks marked used until `fsck`, which frees them: the bitmaps and their checksums are
-//!   not rewritten;
+//!   Silo knows, under `/root` and every `/home/*`, are removed as ext4 removes a file: their
+//!   blocks punched, their name dropped, one link fewer, no size, and the inode on the orphan
+//!   list, every checksum written again. The fork's kernel deletes them at mount, or empties a
+//!   file another hard link still names. The fork makes its own host keys and signs in on its
+//!   own (`fork-identity`, `SiloLoginIsolation`'s `RemoveFile`);
 //! - the files on the orphan list, open after their last name went, have their blocks punched;
 //!   a file being truncated has those past its end punched. The list stays: the fork's kernel
 //!   finishes the deletions at mount and frees the blocks;
@@ -59,6 +59,10 @@ pub const Fs = struct {
     sums: bool,
     seed: u32,
     exts: []ext4.Extent,
+    /// The superblock as the scrub leaves it: the orphan list grows as files are removed.
+    sb: [1024]u8,
+    /// The inodes on the orphan list.
+    orphans: std.AutoHashMapUnmanaged(u32, void) = .empty,
 
     pub fn init(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, geo: *const ext4.Geo, reader: ext4.Reader, sb: []const u8) Error!Fs {
         return .{
@@ -70,11 +74,27 @@ pub const Fs = struct {
             .sums = meta_csum.metadataCsum(sb),
             .seed = meta_csum.seed(sb),
             .exts = try gpa.alloc(ext4.Extent, file_extents_max),
+            .sb = sb[0..1024].*,
         };
     }
 
     pub fn deinit(self: *Fs) void {
         self.gpa.free(self.exts);
+        self.orphans.deinit(self.gpa);
+    }
+
+    fn lastOrphan(self: *const Fs) u32 {
+        return ext4.le32(&self.sb, 0xE8);
+    }
+
+    /// Puts `ino` at the head of the orphan list, its next in its deletion time, and writes the
+    /// superblock with its checksum.
+    fn addOrphan(self: *Fs, ino: u32, inode: []u8) Error!void {
+        std.mem.writeInt(u32, inode[20..24], self.lastOrphan(), .little);
+        std.mem.writeInt(u32, self.sb[0xE8..0xEC], ino, .little);
+        if (self.sums) meta_csum.sealSuper(&self.sb);
+        try self.s.pwrite(self.h, &self.sb, 1024);
+        try self.orphans.put(self.gpa, ino, {});
     }
 
     const Loaded = struct { inode: ext4.Inode, block: u64, off: usize };
@@ -152,8 +172,11 @@ pub const Fs = struct {
         }
     }
 
-    /// Removes file `ino`, named `name` in directory `dir`: its blocks punched, its name dropped,
-    /// its inode left with no link and no size.
+    /// Removes the name `name` of file `ino` in directory `dir` as ext4 removes a file: its blocks
+    /// punched, its size 0, one link fewer, and the inode on the orphan list. The fork's kernel
+    /// finishes at mount: it deletes an inode with no link left, and truncates one that keeps
+    /// another name, which reads as an empty file. Inode, directory block and superblock keep
+    /// their checksums.
     fn remove(self: *Fs, dir: u32, ino: u32, name: []const u8) Error!void {
         var raw: Block = undefined;
         const f = try self.load(ino, &raw);
@@ -163,16 +186,19 @@ pub const Fs = struct {
         }
         try self.punchFrom(&f.inode, 0);
         try self.dropName(dir, ino, name);
+        // The block may have been rewritten by the name's removal: read it again.
+        try self.reader.get(f.block, &raw);
         const b = raw[f.off..][0..self.geo.inode_size];
-        std.mem.writeInt(u16, b[26..28], 0, .little);
+        const links = std.mem.readInt(u16, b[26..28], .little);
+        std.mem.writeInt(u16, b[26..28], if (links > 0) links - 1 else 0, .little);
         std.mem.writeInt(u32, b[4..8], 0, .little);
         std.mem.writeInt(u32, b[108..112], 0, .little);
-        std.mem.writeInt(u32, b[20..24], 1, .little);
+        if (!self.orphans.contains(ino)) try self.addOrphan(ino, b);
         if (self.sums) meta_csum.sealInode(self.seed, ino, b);
         try self.s.pwrite(self.h, &raw, f.block * block_size);
     }
 
-    /// Clears the entry `name` of `ino` in directory `dir`: an entry with inode 0 is unused.
+    /// Removes the entry `name` of `ino` from directory `dir`.
     fn dropName(self: *Fs, dir: u32, ino: u32, name: []const u8) Error!void {
         const Find = struct {
             name: []const u8,
@@ -189,18 +215,30 @@ pub const Fs = struct {
         const b = f.block orelse return;
         var block: Block = undefined;
         try self.reader.get(b, &block);
-        var it: ext4.Dirents = .{ .block = &block };
-        while (true) {
-            const at = it.at;
-            const e = (try it.next()) orelse return;
-            if (e.ino != ino or !std.mem.eql(u8, e.name, name)) continue;
-            // The entry starts at or after `at`: the iterator skips unused ones before it.
-            const start = @intFromPtr(e.name.ptr) - @intFromPtr(&block) - 8;
-            if (start < at) return error.Dirent;
-            std.mem.writeInt(u32, block[start..][0..4], 0, .little);
-            @memset(block[start + 8 ..][0..e.name.len], 0);
-            break;
-        }
+        // The record goes to the one before it, as ext4 deletes; the first of a block is marked
+        // unused with inode 0.
+        var at: usize = 0;
+        var prev: ?usize = null;
+        const removed = for (0..block_size / 8) |_| {
+            if (at + 8 > block_size) break false;
+            const rec = std.mem.readInt(u16, block[at + 4 ..][0..2], .little);
+            const nl = block[at + 6];
+            if (rec < 8 or at + rec > block_size or 8 + @as(usize, nl) > rec) return error.Dirent;
+            if (ext4.le32(&block, at) == ino and std.mem.eql(u8, block[at + 8 ..][0..nl], name)) {
+                if (prev) |p| {
+                    const prec = std.mem.readInt(u16, block[p + 4 ..][0..2], .little);
+                    std.mem.writeInt(u16, block[p + 4 ..][0..2], prec + rec, .little);
+                    @memset(block[at..][0 .. 8 + @as(usize, nl)], 0);
+                } else {
+                    std.mem.writeInt(u32, block[at..][0..4], 0, .little);
+                    @memset(block[at + 8 ..][0..nl], 0);
+                }
+                break true;
+            }
+            prev = at;
+            at += rec;
+        } else false;
+        if (!removed) return;
         if (self.sums and meta_csum.hasDirTail(&block)) {
             var raw: Block = undefined;
             const d = try self.load(dir, &raw);
@@ -261,10 +299,9 @@ pub const Fs = struct {
 
     /// Punches the blocks of the files on the orphan list: all of a file with no name left,
     /// those past the end of a file being truncated.
-    pub fn emptyOrphans(self: *Fs, last_orphan: u32) Error!void {
-        var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
-        defer seen.deinit(self.gpa);
-        var ino = last_orphan;
+    pub fn emptyOrphans(self: *Fs) Error!void {
+        const seen = &self.orphans;
+        var ino = self.lastOrphan();
         var raw: Block = undefined;
         for (0..orphans_max) |_| {
             if (ino == 0) return;
