@@ -89,3 +89,54 @@ or a name from the code, and a test in the real app types a known value into the
 **Placeholders.** `secret-placeholder` gives each secret its own placeholder in each computer; the
 built engine uses `silo-secret-<id>` in every computer. The two cost different things in a fork
 (`forking-a-computer`'s audit notes). polarzero rules on which.
+
+## Protocol model
+
+An agent's part, 2 December 2026, on polarzero's M4 Max (16 cores, 64 GB, macOS 26.5), with
+`tools/tla/tlc -workers 4` (TLC 2.19, `tla2tools.jar` 1.7.4, OpenJDK 25.0.1 from Homebrew), deadlock
+checking on, no `-deadlock`, `-simulate`, `-dfid` or `--allow-dead-actions` on the final run. The
+spec is the counter-audit's `SiloBoundaryV2` (`research/2026-12-01-boundary-oauth-tla-counter-audit/`):
+two computers sharing secrets, one Keychain, `secrets.add` as three durable steps a crash can fall
+between, a Keychain that locks and loses items, and `engine/` lost (ids from 1 again) and put back.
+The only change: `GLink`'s guard (the value is one you typed) moved inside `GLink`, so TLC's
+coverage names it. The configuration lists the 30 actions on `\* ACTIONS:` lines. No `.tla` or
+`.cfg` file is in the repository.
+
+- **The final run.** `BFinalB.cfg`: one computer, two secrets, a history lost and put back, one
+  fault, every rule (`KcFirst`, `KcUnique`, `DigestCheck`, `Tombstone`, `OrphanSearch`,
+  `HoldLinks`, `AskValue`, `VaultGate`), eight invariants and five temporal properties
+  (`LinksWritten`, `LinksNotLostIfNoFault`, `VaultCompletes`, `SwapsResume`, `Converges`):
+  16,383,482 states generated, 2,571,146 distinct, graph depth 33, no error, in 38 min 29 s. The
+  same numbers as the counter-audit's run.
+- **Zero dead actions.** Each of the 30 actions besides `Init` fired. `HSwap` and `Rest` fire only
+  into states already found (`HSwap` changes only the history variable `bad`, which stays empty).
+- **Planted faults, each caught.**
+  - `DigestCheck` and `KcUnique` off: `SwapOwnValue` in 17 states. History 1's secret 1 is added;
+    `engine/` is lost; history 2's secret 1 is added and its Keychain write replaces item `1`;
+    `engine/` is put back; the engine loads the item; the secret is attached and sent; the helper
+    swaps history 2's value for history 1's secret. With every invariant checked, TLC stops first
+    at `NeverRecorded`, 15 states (rule 3 off alone, the counter-audit's row).
+  - Progress, an engine that drops every link while no fault has happened (`MaxAdds = 1`):
+    `LinksNotLostIfNoFault` in 8 states, then a loop.
+- **Not run here.** `BSafetyAsym.cfg` (two computers sharing one secret, symmetry): 501,115,461
+  states generated in the counter-audit's run, too long for four workers on a shared machine. Its
+  result stands from that report: no error, 51,323,906 distinct, depth 42, zero dead actions.
+
+**Counterexamples found while designing.** None new: the spec passed as printed. The counter-audit's
+counterexamples (K1 to K6) and the rule each led to stand.
+
+| TLA+ | Kind | Zig check that will enforce it |
+|---|---|---|
+| `NeverRecorded` | safety | `zig build loop-sim`: `secret_never_written` in `sim/loop_sim.zig`, held across restarts, deletes and a rebuild (`sim/actions.zig`'s lost `engine/`), with a Keychain in `io.sim_sys` that keeps items across a rebuild |
+| `SwapOwnValue` | safety | `loop/secret_vault.zig` unit test: a value whose digest is not the row's is refused at load; `zig build loop-sim`: a rebuild, an add, a put-back, then every value the world's helper is handed matches the world's `given` |
+| `NoUnauthorizedSecretSwap`, `ValueWiped`, `HelperNotBehind`, `ToldIsLeased` | safety | `zig build helper-sim`: Wave 2D's laws, per computer, with two computers sharing a secret |
+| `NoLinkDropped` | safety | `zig build loop-sim`: no `link_requested` is counted dropped; `zig build helper-sim`: the helper keeps a link until the engine takes it |
+| `TypeOK` | safety | `core/invariants.zig` `checkState`, under `zig build sim` |
+| `LinksNotLostIfNoFault`, `LinksWritten` | liveness | `zig build helper-sim`: law `a_link_is_written` in `sim/laws.zig`; planted fault: an engine that writes links only after a fault |
+| `VaultCompletes`, `SwapsResume` | liveness | `zig build loop-sim`: after every restart every secret's value is back before the first word of a driver is applied, unless the simulated Keychain lost the item, and then once the simulated user answers the prompt |
+| `Converges` | liveness | `zig build helper-sim`: `policy_converges`, with two computers |
+| `UAdd`, `AddKc`, `AddKcRefused`, `AddLog`, `AddDone`, `ECrash`, `ERestart` | fault | `zig build loop-sim`: crash points between the Keychain write, the slot flush and `followAndRecord` |
+| `ELoseState`, `EPutBack` | fault | `zig build loop-sim`: `sim/actions.zig`'s rebuild with the Keychain kept, and a put-back of an earlier `engine/` copy |
+| `KcLock`, `KcUnlock`, `KcDelete`, `ELoadAll` | environment | A Keychain in `io.sim_sys` that refuses for a while and loses an item, under `zig build loop-sim` |
+| `HCrash`, `HRestart`, `HRecvDup`, `HLink`, `GLink`, `HSwap` | fault, guest | `zig build helper-sim`: actions of `sim/actions.zig` in the helper world |
+| `UAttach`, `UDetach`, `UDelete`, `USetValue` | input | `sim/gen.zig`'s random calls, under `zig build sim` and `zig build loop-sim` |

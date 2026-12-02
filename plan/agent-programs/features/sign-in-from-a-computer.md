@@ -130,3 +130,52 @@ observation that changes the state gets a place kept for it, one per port.
 your yes makes your browser send it. The threat model proposes: a link is the eighth channel of
 `channel-list`; only `https` to a public host; the ask shows the host and the decoded query, with
 its length; a closed computer opens no link. polarzero's to rule.
+
+## Protocol model
+
+An agent's part, 2 December 2026, on polarzero's M4 Max (16 cores, 64 GB, macOS 26.5), with
+`tools/tla/tlc -workers 4` (TLC 2.19, `tla2tools.jar` 1.7.4, OpenJDK 25.0.1 from Homebrew), deadlock
+checking on, no `-deadlock`, `-simulate`, `-dfid` or `--allow-dead-actions` on the final run. The
+spec is the counter-audit's `SiloSignInV2`: link L and its one-shot callback port P, the two
+addresses `localhost` names, another program that binds one of them and may leave, another
+computer's one-shot port on the same port, a restore of the running computer, and time that need not
+pass. The only change: the six `\E` over a message set are named actions (`ERecv`, `LoseToE`,
+`LoseToH`, `HRecvStop`, `HRecvRestore`, `HRecv`), so TLC's coverage names each one. The
+configuration lists the 37 actions on `\* ACTIONS:` lines. No `.tla` or `.cfg` file is in the
+repository.
+
+- **The final run.** `SignInFinal.cfg`: two runs of the computer, one restore, one fault, every rule
+  (`BindFirst`, `StopCloses`, `FinBare`, `PortTTL`, `BindOnce`, `Linger`, `Match`, `AtomicTake`,
+  `BothFamilies`, `RestoreCloses`, `RetryBind`), eight invariants and three temporal properties
+  (`LinkResolvesOnceDue`, `PortsEndOnceDue`, `SignInCompletesIfNoFault`): 40,492,471 states
+  generated, 4,855,445 distinct, graph depth 44, no error, in 56 min 10 s. The same numbers as the
+  counter-audit's run.
+- **Zero dead actions.** Each of the 37 actions besides `Init` fired. `Rest` fires only into states
+  already found.
+- **Planted faults, each caught.**
+  - `AtomicTake` off: `OneShotMeansAtMostOne` in 10 states. You approve; the helper binds P; your
+    browser sends the callback and a retry of it; the listener accepts both before either takes the
+    port, and both are forwarded into the computer.
+  - Progress, a helper that fails every bind while no fault has happened (one run, no restore):
+    `SignInCompletesIfNoFault` in 8 states, then a loop of resent opens that fail.
+
+**Counterexamples found while designing.** None new: the spec passed as printed. Wave 2D's and the
+counter-audit's counterexamples (L1 to L4) and the rule each led to stand.
+
+| TLA+ | Kind | Zig check that will enforce it |
+|---|---|---|
+| `OneShotMeansAtMostOne` | safety | Listener unit test: two requests accepted together, one forward; `zig build sim`: `core/moves.zig`'s table, a port spent once; `zig build helper-sim`: law `ports_belong_to_the_guest_that_asked` across a stop and a restore |
+| `OneShotTakesTheCallback` | safety | Listener unit test: a favicon, a probe, a wrong path or a wrong `state` gets 404 and takes nothing |
+| `NoStaleListener`, `NoListenerAfterStop` | safety | `zig build sim`: `core/moves.zig`'s table, a stop or a restore resolves the computer's pending links and ends its one-shot ports; `core/invariants.zig`: no open port row for a stopped computer; `zig build helper-sim`: law `ports_belong_to_the_guest_that_asked` |
+| `CodeOnlyToGuest` | safety | Mac kit test: a program binds `[::1]:P` before and after the approval; the open fails or the callback reaches the computer; `zig build helper-sim`: the helper binds every address of `localhost` or none |
+| `CodeStaysInItsComputer` | safety | Listener unit test with a callback whose `state` is another link's |
+| `NoCodeInRecord` | safety | `zig build loop-sim`: `port_finished` holds the port and nothing of the request; no byte of a query enters the record |
+| `TypeOK` | safety | `core/invariants.zig` `checkState`, under `zig build sim` |
+| `SignInCompletesIfNoFault` | liveness | `zig build helper-sim`: law `a_fault_free_sign_in_completes` in `sim/laws.zig`; planted fault: a helper that binds only after a fault |
+| `LinkResolvesOnceDue`, `PortsEndOnceDue` | liveness | `zig build sim`: laws `links_resolve_once_their_time_passed` and `ports_end_once_their_time_passed` in `sim/laws.zig` |
+| `ECrash`, `ERestart` | fault | `zig build loop-sim`: a crash at every call the runtime makes |
+| `LoseToH`, `LoseToE`, `EResend`, `EResendStop`, `EResendRestore` | fault | `zig build helper-sim`: the transport between the world's engine and helper drops and repeats; `zig build loop-sim`: a full driver queue refuses an observation |
+| `HStart`, `HExit`, `HRecv`, `HRecvStop`, `HRecvRestore`, `HFin`, `HUnbind` | helper | `zig build helper-sim`: actions of `sim/actions.zig` in the helper world |
+| `BCallback`, `BExtra`, `LAccept`, `LFwd`, `LRefuse`, `LMiss`, `LNone` | browser, listener | Listener unit tests; `zig build helper-sim`: the browser's callback, its retry and a favicon as world actions |
+| `OBind`, `OLeave`, `SibBind`, `SibFree` | environment | Mac kit tests with a program that binds one address of the port, and two computers on one port |
+| `UApprove`, `UDeny`, `UStop`, `UStart`, `UDrop`, `URestore`, `EStopped`, `EPortExpire`, `EExpire`, `Tick` | input, time | `sim/gen.zig`'s random calls (`checkpoints.restore` of a running computer while a link is pending among them) and the simulated clock, under `zig build sim` |
