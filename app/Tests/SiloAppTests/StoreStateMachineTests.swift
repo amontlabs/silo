@@ -798,7 +798,7 @@ final class Harness {
         try await h.start()
         try await drainReads(h)
         let store = h.store
-        let old = try #require(h.store.session.activeConnectionId)
+        let engine = h.engine
         // A read held on the old connection keeps an action queued behind it.
         h.engine.locked { h.engine.gateReads = true }
         let read = Task { @MainActor in await store.loadEngineStatus() }
@@ -812,6 +812,16 @@ final class Harness {
         }
         try await h.eventually("the retiring close held") { h.engine.locked { h.engine.closesWaiting } == 1 }
         h.engine.locked { h.engine.holdFollow = true }
+        let connectsBefore = h.engine.locked { h.engine.connects }
+        // `stop()` closes the same handle on the main actor, and that close waits for the held
+        // one: the close is released from off the main actor, once it waits.
+        let release = Task.detached { () -> Int in
+            let deadline = Date().addingTimeInterval(5)
+            while engine.locked({ engine.closesQueued }) == 0, Date() < deadline { usleep(1_000) }
+            let connects = engine.locked { engine.connects }
+            engine.releaseClose()
+            return connects
+        }
         let stopping: Task<Void, Never>
         if #available(macOS 26, *) {
             stopping = Task.immediate { @MainActor in await store.stop() }
@@ -820,41 +830,41 @@ final class Harness {
             try await h.eventually("stopping") { h.disconnected }
         }
         h.store.start()
-        try await h.eventually("live on a new connection") { h.store.isLiveOn(newerThan: old) }
-        let shownWithout = try #require(h.store.projection)
-        #expect(!shownWithout.secrets.contains { $0.name == "github" })
-        // The queued action now reaches the old handle; its answer is held, then the old
-        // handle's close goes on, and the answer comes back.
-        h.engine.locked {
-            h.engine.holdActions = true
-            h.engine.lateAnswers = true
-        }
+        try await h.eventually("live on a new connection") { h.store.connectionState == .live && h.engine.locked { h.engine.connects } > connectsBefore }
+        #expect(await release.value == connectsBefore, "a connection opened before the retiring handle closed")
         h.engine.releaseRead(gate.id)
-        try await h.eventually("the action carried out or refused") {
-            h.engine.locked { h.engine.actionsWaiting } == 1 || endOf(h, added) != nil
-        }
-        h.engine.releaseClose()
-        try await h.eventually("the old handle closed") { h.engine.locked { h.engine.closesWaiting } == 0 }
-        h.engine.releaseActions()
         try await h.eventually("the action ended") { endOf(h, added) != nil }
-        // DoneMeansShown: done only once the state shown holds the secret.
-        if case .done = endOf(h, added) {
-            #expect(h.store.projection?.secrets.contains { $0.name == "github" } == true,
-                    "done on a state read before the call was carried out")
-        }
         // The old handle was closed before the new connection opened: the queued call met the
         // closed handle and never reached the engine.
         #expect(endOf(h, added)?.refusedCode == .handleClosed)
         #expect(!h.engine.currentState.secrets.contains { $0.name == "github" })
-        h.engine.locked {
-            h.engine.holdActions = false
-            h.engine.lateAnswers = false
-            h.engine.gateReads = false
-        }
+        h.engine.locked { h.engine.gateReads = false }
         h.engine.releaseFollow()
         _ = await read.value
         await stopping.value
         try await h.converge("following again")
+        await h.stop()
+    }
+
+    /// The same rule when `EngineSessionController.stop()` is called off the main actor and a
+    /// `start()` comes while its close of the handle is held: the new run opens no connection
+    /// before that close ended.
+    @Test func aDirectStopRacingAStartOpensNoConnectionBeforeTheCloseEnds() async throws {
+        let h = Harness()
+        try await h.start()
+        let session = h.store.session
+        let connectsBefore = h.engine.locked { h.engine.connects }
+        h.engine.locked { h.engine.holdNextClose = true }
+        let stopping = Task.detached { await session.stop() }
+        try await h.eventually("the close held") { h.engine.locked { h.engine.closesWaiting } == 1 }
+        h.store.start()
+        // Long enough for a run that does not wait to open its connection many times over.
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(h.engine.locked { h.engine.connects } == connectsBefore, "a connection opened before the old handle closed")
+        h.engine.releaseClose()
+        await stopping.value
+        try await h.converge("live on the new connection")
+        #expect(h.engine.locked { h.engine.connects } == connectsBefore + 1)
         await h.stop()
     }
 
@@ -914,6 +924,65 @@ final class Harness {
         #expect(h.engine.locked { h.engine.secretValuesReceived } == ["shared-value"])
         #expect(value.isWiped)
         _ = await read.value
+        await h.stop()
+    }
+
+    /// A secret's value is held by one queued call at most, whatever the key: a second action
+    /// that passes the same `SecretBytes` under another name is not started, and leaves the
+    /// value to the first, which sends it whole and then wipes it.
+    @Test func aSecretValueQueuedUnderOneNameIsNotSentUnderAnother() async throws {
+        let h = Harness()
+        try await h.start()
+        try await drainReads(h)
+        let store = h.store
+        h.engine.locked { h.engine.gateReads = true }
+        let read = Task { @MainActor in await store.loadEngineStatus() }
+        let gate = try await gated(h, "status")
+        let value = SecretBytes(copying: Array("shared-value".utf8))
+        let first = try started(h.store.submit(.addSecret(name: "github", allowedHosts: ["a.example"], value: value)))
+        #expect(h.store.submit(.addSecret(name: "gitlab", allowedHosts: ["a.example"], value: value)) == .notStarted(.alreadyUnderWay(first)))
+        #expect(h.store.blocked(.newSecret(name: "gitlab")) == nil, "the other name's key was taken")
+        #expect(!value.isWiped, "the value of the queued call was wiped")
+        h.engine.locked { h.engine.gateReads = false }
+        h.engine.releaseRead(gate.id)
+        try await h.eventually("ended") { endOf(h, first) != nil }
+        #expect(h.engine.locked { h.engine.secretValuesReceived } == ["shared-value"])
+        #expect(value.isWiped)
+        _ = await read.value
+        await h.stop()
+    }
+
+    /// A new history forgets how the last action of every key ended even when nothing is under
+    /// way: the same key names another thing in it.
+    @Test func aNewHistoryForgetsLastEndsWhenNoActionIsUnderWay() async throws {
+        let h = Harness()
+        try await h.start()
+        let added = try started(
+            h.store.submit(.addSecret(name: "github", allowedHosts: [], value: SecretBytes(copying: [1]))))
+        try await h.eventually("ended") { endOf(h, added) != nil }
+        #expect(endOf(h, added)?.refusedCode == .emptyHosts)
+        #expect(h.store.actions.isEmpty)
+        #expect(h.store.actions.lastEnd(.newSecret(name: "github")) != nil)
+        h.engine.rebuild()
+        try await h.eventually("the new history shown") { h.store.projection?.history == h.engine.currentState.history }
+        #expect(h.store.actions.lastEnd(.newSecret(name: "github")) == nil, "an end of the old history is kept in the new one")
+        await h.stop()
+    }
+
+    /// A call whose answer `stop()` loses ends `unknown` with one notice that says so, never
+    /// one that says the app reads the state again: the session is stopped and reads nothing.
+    @Test func aCallLostToAStopPromisesNoRead() async throws {
+        let h = Harness()
+        try await h.start()
+        h.engine.locked { h.engine.holdActions = true }
+        let lost = try started(
+            h.store.submit(.addSecret(name: "github", allowedHosts: ["a.example"], value: SecretBytes(copying: [1]))))
+        try await h.eventually("call held") { h.engine.locked { h.engine.actionsWaiting } == 1 }
+        await h.store.stop()
+        #expect(endOf(h, lost) == .unknown)
+        let messages = h.store.toasts.items.map(\.message)
+        #expect(!messages.contains { $0.hasSuffix("The app is reading the current state again.") }, "\(messages)")
+        #expect(messages.filter { $0 == UserText.unknownActionOutcome }.count == 1, "\(messages)")
         await h.stop()
     }
 

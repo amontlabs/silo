@@ -166,6 +166,10 @@ final class FakeEngine: @unchecked Sendable {
     private var closesReleased = 0
     /// How many closes are held.
     private(set) var closesWaiting = 0
+    /// How many closes wait for another close of the same client to finish.
+    private(set) var closesQueued = 0
+    /// How many clients were opened.
+    private(set) var connects = 0
     /// The value each `secrets.add` of a client was handed, in order; nil for one already wiped.
     private(set) var secretValuesReceived: [String?] = []
     /// Every call of a client that reached the engine, in order: a read's key, or "action".
@@ -353,6 +357,7 @@ final class FakeEngine: @unchecked Sendable {
         defer { cond.unlock() }
         guard up else { throw .failed(.engineUnreachable, message: "engine_unreachable") }
         let client = FakeClient(engine: self, session: id(), history: state.history)
+        connects += 1
         clients.append(client)
         input([(.sessionRegistered, ["session": client.session])])
         // Opening fills the follower with the whole state.
@@ -363,8 +368,20 @@ final class FakeEngine: @unchecked Sendable {
 
     var openClients: Int { locked { clients.filter { !$0.closed }.count } }
 
+    /// Closes `client` once. A close while another of the same client runs waits for it, as
+    /// `SiloClientHandle.close()` does.
     func close(_ client: FakeClient) {
         locked {
+            if client.closing {
+                closesQueued += 1
+                cond.broadcast()
+                let deadline = Date().addingTimeInterval(5)
+                while client.closing, cond.wait(until: deadline) {}
+                closesQueued -= 1
+                return
+            }
+            client.closing = true
+            defer { client.closing = false }
             if holdNextClose {
                 holdNextClose = false
                 let ticket = closesReleased
@@ -1042,6 +1059,8 @@ final class FakeClient: SiloClientProtocol, @unchecked Sendable {
     let session: UInt64
     // Guarded by `engine.cond`.
     var closed = false
+    /// A close of the client is running.
+    var closing = false
     var evicted = false
     /// The history the client was opened in: its calls and reads are carried out only in it.
     let openedHistory: String

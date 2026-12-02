@@ -132,7 +132,9 @@ public final class EngineSessionController: Sendable {
         state.withLock { $0.nextConnectionId }
     }
 
-    /// Starts the loop. Calling it while it runs does nothing.
+    /// Starts the loop. Calling it while it runs does nothing. The new loop opens its first
+    /// connection only once every loop stopped before it has ended, and so closed its handle: a
+    /// `stop()` off the main actor may still be closing the old handle when this runs.
     @MainActor
     func start(delegate: EngineSessionDelegate) {
         state.withLock { s in
@@ -140,7 +142,9 @@ public final class EngineSessionController: Sendable {
             s.runId += 1
             let run = s.runId
             let box = DelegateBox(delegate)
+            let prior = Array(s.retiring.values)
             s.loop = Task.detached { [self] in
+                for old in prior { await old.value }
                 await self.run(run, box)
                 self.state.withLock { _ = $0.retiring.removeValue(forKey: run) }
             }
@@ -291,11 +295,11 @@ public final class EngineSessionController: Sendable {
                 delay = reconnectBackoff.initial
             })
 
-            // The handle is closed while it is still `active`, so it is closed before any newer
-            // connection opens: one opened by this loop comes after this line, and one opened
-            // by a new run comes after a `shutDown` that either finds it here and closes it, or
-            // finds it already closed. The store's actions rest on it: an acceptance read on
-            // this handle came before its close, so the next connection's state holds it.
+            // The handle is closed before any newer connection opens: one opened by this loop
+            // comes after this line, and a new run opens its first only once this loop ended.
+            // A close `shutDown` made of the same handle is still running when this one is
+            // called waits for it. The store's actions rest on it: an acceptance read on this
+            // handle came before its close, so the next connection's state holds it.
             connection.client.close()
             // Resolve any restart reason under the same lock that retires `active`, so a
             // concurrent `restartConnection` upgrading the reason to `.historyMismatch` cannot

@@ -228,10 +228,10 @@ public final class SiloStore {
     @ObservationIgnored private var readWaiters: [ReadNumber: [CheckedContinuation<Bool, Never>]] = [:]
     /// The last `ActionID` given. It only goes up, for the life of the store.
     @ObservationIgnored private var lastActionId: UInt64 = 0
-    /// How many queued calls hold each secret's value. A caller that passes the same
-    /// `SecretBytes` to an action not started while another holds it in the queue leaves it to
-    /// that call, which wipes it once it returned.
-    @ObservationIgnored private var secretsQueued: [ObjectIdentifier: Int] = [:]
+    /// The action whose queued call holds each secret's value: one at most, whatever its key,
+    /// as a call wipes the value once it returned. An action that passes the same
+    /// `SecretBytes` while another holds it is not started, and leaves the value to that call.
+    @ObservationIgnored private var secretOwners: [ObjectIdentifier: ActionID] = [:]
     // TEMP-COMPAT: remove in Stage 2 UI migration. What `pendingActions` shows of each action
     // under way, and the task that takes each call's answer, which `perform` waits for.
     @ObservationIgnored private var summaries: [ActionID: ActionSummary] = [:]
@@ -664,7 +664,7 @@ public final class SiloStore {
         // value.
         let secret = action.secretValue.map(ObjectIdentifier.init)
         var queued = false
-        defer { if !queued, secret.flatMap({ secretsQueued[$0] }) == nil { action.discard() } }
+        defer { if !queued, secret.flatMap({ secretOwners[$0] }) == nil { action.discard() } }
         if action.namesByNumber, let shownIn, shownIn != projection?.history {
             traceAction("store.action.unsent", nil, kind, key, ["reason": "otherHistory"])
             toasts.push(.warning, UserText.otherHistory)
@@ -678,6 +678,11 @@ public final class SiloStore {
         if let existing = actions[key] {
             traceAction("store.action.unsent", nil, kind, key, ["reason": "alreadyUnderWay"])
             return .notStarted(.alreadyUnderWay(existing.id))
+        }
+        if let secret, let owner = secretOwners[secret] {
+            // Another action's queued call holds this value, and wipes it once it returned.
+            traceAction("store.action.unsent", nil, kind, key, ["reason": "secretHeld"])
+            return .notStarted(.alreadyUnderWay(owner))
         }
         lastActionId += 1
         let id = ActionID(value: lastActionId)
@@ -697,20 +702,16 @@ public final class SiloStore {
             return ActionAnswer(accepted: accepted, reaching: reaching)
         }
         queued = true
-        if let secret { secretsQueued[secret, default: 0] += 1 }
+        if let secret { secretOwners[secret] = id }
         let connection = c.id
         callTasks[id] = spawn {
             let answer = await call.value
             self.callTasks[id] = nil
-            if let secret { self.secretLeftQueue(secret) }
+            // The call wiped the value: it is no one's now.
+            if let secret { self.secretOwners[secret] = nil }
             self.callReturned(id, answer, connection: connection)
         }
         return .started(id)
-    }
-
-    /// A queued call that held secret value `secret` returned, and wiped it.
-    private func secretLeftQueue(_ secret: ObjectIdentifier) {
-        if let n = secretsQueued[secret], n > 1 { secretsQueued[secret] = n - 1 } else { secretsQueued[secret] = nil }
     }
 
     /// Sends a revert from History, only if the engine still has the history it was offered in.
@@ -819,6 +820,12 @@ public final class SiloStore {
             end(id, .refused(error))
             replaceConnection(connection, reason: .historyMismatch)
         case .failure(let error) where Self.outcomeIsUnknown(error):
+            guard session.isRunning else {
+                // The session stopped, its close lost the answer: no state of it will say what
+                // happened, and nothing is read again. The action ends here, told once.
+                end(id, .unknown)
+                break
+            }
             // Only the state of a connection opened after this answer can say what happened: one
             // already open, even a replacement, may have read its state before the call landed.
             let lostAfter = max(connection, session.highestConnectionId)
@@ -884,7 +891,7 @@ public final class SiloStore {
     /// Ends every action under way `unknown`, oldest first: in a new history, or once the store
     /// stopped. One notice says so, for all of them.
     private func endEveryAction(newHistory: Bool) {
-        guard !actions.isEmpty else { return }
+        // A new history forgets every key's last end even when nothing is under way.
         let phases = Dictionary(uniqueKeysWithValues: actions.underWay.map { ($0.id, $0.phase) })
         let ended = newHistory ? actions.newHistory() : actions.endAll(.unknown)
         var untold = false
