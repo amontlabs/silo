@@ -66,7 +66,6 @@ const Tally = struct { runs: u64 = 0, with_value: u64 = 0, raw: u64 = 0, decoded
 
 const words = [_][]const u8{ "{\"type\":\"message\",", "\"content\":[", "\"text\":\"", "data: ", "\n\n", "\"id\":\"msg_01", "\"usage\":{\"input_tokens\":12}", "lorem ipsum dolor sit amet ", "0123456789", "\\u0041", "]}" };
 
-
 fn fuzz(runs: u64, seed: u64, fixed: bool) ![codings.len]Tally {
     var prng = std.Random.DefaultPrng.init(seed);
     const r = prng.random();

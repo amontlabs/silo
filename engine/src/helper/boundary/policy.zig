@@ -87,7 +87,10 @@ pub fn decide(p: *const Config, ask: Ask) Decision {
         .closed => return .{ .refuse = "network-closed" },
         .open => {
             if (ask.no_name or ask.name_is_address) return .pass;
-            if (p.isRead(ask.host)) return .read;
+            if (p.isRead(ask.host)) {
+                if (ask.ech) return .{ .refuse = "encrypted-server-name" };
+                return .read;
+            }
             return .pass;
         },
         .limited => {
@@ -390,6 +393,7 @@ test "an open computer passes addresses and reads its read hosts; a closed one r
     try testing.expect(decide(&open, .{ .host = "", .name_is_address = true }).same(.pass));
     try testing.expect(decide(&open, .{ .host = "example.com", .ech = true }).same(.pass));
     try testing.expect(decide(&open, .{ .host = "registry.npmjs.org" }).same(.read));
+    try testing.expectEqualStrings("encrypted-server-name", decide(&open, .{ .host = "registry.npmjs.org", .ech = true }).refuse);
     var closed = try parsePolicy(
         \\{"computer":"c1","epoch":2,"mode":"closed","roots":"r"}
     );

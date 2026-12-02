@@ -17,6 +17,7 @@ const c = std.c;
 const net = @import("net.zig");
 const tls = @import("tls.zig");
 const config = @import("config.zig");
+const policy = @import("policy.zig");
 const mint = @import("mint.zig");
 const clienthello = @import("clienthello.zig");
 const http1 = @import("http1.zig");
@@ -225,10 +226,11 @@ fn readHandoff(fd: net.Fd) ?net.Address {
         if (n == 0) return null;
         got += n;
     }
-    // TCP over IPv4: two addresses, then two ports.
-    if (head[13] != 0x11 or len < 12) return null;
-    // The address stays in the byte order of the network, as sockets take it.
-    return .{ .ip = @bitCast(body[4..8].*), .port = std.mem.readInt(u16, body[10..12], .big) };
+    return switch (head[13]) {
+        0x11 => if (len >= 12) .{ .ip = @bitCast(body[4..8].*), .port = std.mem.readInt(u16, body[10..12], .big) } else null,
+        0x21 => if (len >= 36) .{ .ip6 = body[16..32].*, .port = std.mem.readInt(u16, body[34..36], .big) } else null,
+        else => null,
+    };
 }
 
 /// Reads `CONNECT host:port`, answers it, and returns the name and the port it gave.
@@ -305,9 +307,12 @@ const Connection = struct {
 
     fn run(self: *Connection) void {
         const cfg = self.shared.cfg;
-        if (cfg.mode == .closed) {
-            self.refuse("network-closed", clienthello.alert_access_denied, null);
-            return;
+        switch (cfg.mode) {
+            .closed => {
+                self.refuse("network-closed", clienthello.alert_access_denied, null);
+                return;
+            },
+            .open, .limited => {},
         }
         // The first TLS record, looked at and left in the socket.
         var peek_buf: [5 + clienthello.record_max]u8 = undefined;
@@ -352,54 +357,56 @@ const Connection = struct {
         };
 
         const name = hello.server_name orelse "";
-        if (name.len == 0 or hello.name_is_address or !mint.isHostName(name)) {
-            // No name to decide by. A limited computer reaches hosts by name only.
-            self.host = "";
-            if (cfg.mode == .limited or self.asked == null) {
-                self.refuse(if (name.len == 0) "no-server-name" else "address-as-server-name", clienthello.alert_unrecognized_name, &hello);
-                return;
-            }
-            self.pass(self.asked.?, &hello);
-            return;
-        }
-        self.host = std.ascii.lowerString(&self.host_buf, name);
+        const valid_name = !hello.name_is_address and mint.isHostName(name);
+        if (valid_name) self.host = std.ascii.lowerString(&self.host_buf, name);
         if (self.named) |n| {
-            if (!std.ascii.eqlIgnoreCase(n, self.host)) {
+            if (!valid_name or !std.ascii.eqlIgnoreCase(n, self.host)) {
                 self.refuse("name-differs-from-proxy-request", clienthello.alert_access_denied, &hello);
                 return;
             }
         }
-        if (cfg.mode == .limited and !config.Config.inList(cfg.allow, self.host) and !cfg.isRead(self.host)) {
-            self.refuse("host-not-on-the-list", clienthello.alert_access_denied, &hello);
-            return;
+        const decision = policy.decide(cfg, .{
+            .host = self.host,
+            .no_name = name.len == 0,
+            .name_is_address = name.len != 0 and !valid_name,
+            .ech = hello.has_ech,
+        });
+        switch (decision) {
+            .refuse => |why| {
+                self.refuse(why, clienthello.alert_access_denied, &hello);
+                return;
+            },
+            .read, .pass => {},
         }
-        // The address is the one the boundary finds for the name, whatever the computer asked for,
-        // on the port it asked for. The name is looked up once, the answer checked, and that
-        // address is the one connected to: an answer that changes between two lookups gains
-        // nothing.
+
         var host_z: [255]u8 = undefined;
         @memcpy(host_z[0..self.host.len], self.host);
         host_z[self.host.len] = 0;
-        const named = cfg.addressOf(self.host);
-        const address = named orelse net.resolve(host_z[0..self.host.len :0], self.port) orelse {
-            self.refuse("name-not-found", clienthello.alert_unrecognized_name, &hello);
-            return;
+        const host = host_z[0..self.host.len :0];
+        const requested = switch (cfg.mode) {
+            .open => self.asked,
+            .limited, .closed => null,
         };
-        // A name is held to the rule the network stack holds an address to: what a rule names is
-        // reached, and nothing else on the Mac or on its networks (`device-out-of-reach`).
-        if (named == null and !net.isPublic(address)) {
-            self.refuse("name-is-a-private-address", clienthello.alert_access_denied, &hello);
-            return;
-        }
-        if (!cfg.isRead(self.host)) {
-            if (hello.has_ech and cfg.mode == .limited) {
-                self.refuse("encrypted-server-name", clienthello.alert_access_denied, &hello);
+        const address = requested orelse cfg.addressOf(self.host) orelse switch (net.resolve(host, self.port, net.isPublic)) {
+            .found => |address| address,
+            .refused => {
+                self.refuse("name-is-a-private-address", clienthello.alert_access_denied, &hello);
                 return;
-            }
-            self.pass(address, &hello);
+            },
+            .not_found => {
+                self.refuse("name-not-found", clienthello.alert_unrecognized_name, &hello);
+                return;
+            },
+        };
+        if (!net.isPublic(address)) {
+            self.refuse("destination-is-a-private-address", clienthello.alert_access_denied, &hello);
             return;
         }
-        self.endTls(address, &hello, host_z[0..self.host.len :0]);
+        switch (decision) {
+            .pass => self.pass(address, &hello),
+            .read => self.endTls(address, &hello, host),
+            .refuse => |why| self.refuse(why, clienthello.alert_access_denied, &hello),
+        }
     }
 
     /// Passes the connection unread: the bytes go both ways as they come.

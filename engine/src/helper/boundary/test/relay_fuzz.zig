@@ -91,7 +91,6 @@ const Tally = struct {
 
 const words = [_][]const u8{ "{\"type\":\"message\",", "\"content\":[", "\"text\":\"", "data: ", "\n\n", "\"id\":\"msg_01", "\"usage\":{\"input_tokens\":12}", "lorem ipsum dolor sit amet ", "0123456789", "\\u0041", "%2F", "&amp;", "]}" };
 
-
 /// The value as a writer that escapes some of its bytes writes it.
 fn escape(out: *std.ArrayList(u8), value: []const u8, how: u8) !void {
     for (value) |b| {
