@@ -150,7 +150,9 @@ each connection's `CallQueue` worker, the store, an external caller and the driv
      read after `acceptTicket`" trusts `SILO_FOLLOW_RESYNC`. `silo_engine_follow` also says
      `RESYNC` when it applied events and had no memory to hand them out, and the state then read
      is the follower's own, not one read again. It can stop one event short of the acceptance.
-     Fix: an action that read its event number ends only on `projection.seq >= reaching`.
+     Fix: an action that read its event number ends only on `projection.seq >= reaching`, or,
+     for one with an operation, on the `operationFinished` of it that `follow` already handed
+     over.
   4. *The same `RESYNC` makes today's `waitingOp` say `unknown` for an operation still running,
      15 states.* Fixed by the rule of finding 1, which uses no ticket.
   5. *Endless reconnection, 29 states*, in a draft that replaced the connection for as long as an

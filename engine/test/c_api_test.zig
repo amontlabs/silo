@@ -728,7 +728,24 @@ fn heldCallClosed(read_late: bool) !void {
     var a: silo.SiloClient = 0;
     try expectOk(silo.silo_client_open(str(tmp.path()), &a));
     var call: Queued = .{ .handle = a };
-    const t = try std.Thread.spawn(.{}, Queued.start, .{&call});
+    var caller: ?std.Thread = null;
+    var spawned = false;
+    var closed = false;
+    var status_freed = false;
+    // Every way out closes the handle, which wakes the call, lets the engine go, joins both
+    // threads and frees the call's status, before anything they point to goes.
+    defer {
+        if (!closed) _ = silo.silo_client_close(a);
+        if (!joined) {
+            engine_at.released.store(true, .release);
+            engine_at.thread.join();
+            joined = true;
+        }
+        if (caller) |th| th.join();
+        if (spawned and !status_freed) _ = silo.silo_buf_free(&call.status.message);
+    }
+    caller = try std.Thread.spawn(.{}, Queued.start, .{&call});
+    spawned = true;
     var tries: u32 = 0;
     while (!engine_at.holding.load(.acquire)) : (tries += 1) {
         if (tries > 5000) return error.Timeout;
@@ -736,16 +753,18 @@ fn heldCallClosed(read_late: bool) !void {
     }
     try testing.expect(!call.done.load(.acquire));
     try expectOk(silo.silo_client_close(a));
+    closed = true;
     engine_at.released.store(true, .release);
     engine_at.thread.join();
     joined = true;
-    t.join();
+    caller.?.join();
+    caller = null;
     try testing.expect(engine_at.replied.load(.acquire));
     if (call.status.code != @backingInt(api.ErrorCode.outcome_unknown)) {
         std.debug.print("a call closed while the engine held it ended with {d} ({s}), not SILO_OUTCOME_UNKNOWN\n", .{ call.status.code, bufText(&call.status.message) });
-        _ = silo.silo_buf_free(&call.status.message);
         return error.TestUnexpectedResult;
     }
+    status_freed = true;
     try expectOk(silo.silo_buf_free(&call.status.message));
     try testing.expectEqual(@as(usize, 0), silo.liveBuffers());
     // The closed handle connected nowhere again.

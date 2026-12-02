@@ -159,6 +159,15 @@ final class FakeEngine: @unchecked Sendable {
     private var nextGateId: UInt64 = 1
     /// The next read of each key fails with its error, once, after any gate.
     var failNextRead: [String: SiloError] = [:]
+    /// The next `follow` of any client fails with this error, once, leaving the client open.
+    var failNextFollow: SiloError?
+    /// The next close of a client waits, before the client is closed, until `releaseClose()`.
+    var holdNextClose = false
+    private var closesReleased = 0
+    /// How many closes are held.
+    private(set) var closesWaiting = 0
+    /// The value each `secrets.add` of a client was handed, in order; nil for one already wiped.
+    private(set) var secretValuesReceived: [String?] = []
     /// Every call of a client that reached the engine, in order: a read's key, or "action".
     private(set) var callOrder: [String] = []
 
@@ -321,6 +330,13 @@ final class FakeEngine: @unchecked Sendable {
         }
     }
 
+    func releaseClose() {
+        locked {
+            closesReleased += 1
+            cond.broadcast()
+        }
+    }
+
     func releaseFollow() {
         locked {
             holdFollow = false
@@ -349,6 +365,15 @@ final class FakeEngine: @unchecked Sendable {
 
     func close(_ client: FakeClient) {
         locked {
+            if holdNextClose {
+                holdNextClose = false
+                let ticket = closesReleased
+                closesWaiting += 1
+                cond.broadcast()
+                let deadline = Date().addingTimeInterval(5)
+                while closesReleased == ticket, cond.wait(until: deadline) {}
+                closesWaiting -= 1
+            }
             client.closed = true
             clients.removeAll { $0 === client }
             cond.broadcast()
@@ -408,6 +433,10 @@ final class FakeEngine: @unchecked Sendable {
         let deadline = Date().addingTimeInterval(Double(max(timeoutMs, 0)) / 1000)
         while true {
             try check(client)
+            if let failure = failNextFollow {
+                failNextFollow = nil
+                throw failure
+            }
             if holdFollow {
                 if !cond.wait(until: deadline) {
                     return .none(at: FollowPosition(history: Wire.historyId(client.cursorHistory), seq: client.cursorSeq))
@@ -689,6 +718,7 @@ final class FakeEngine: @unchecked Sendable {
 
     func addSecret(_ name: String, _ hosts: [String], _ value: SecretBytes) throws(SiloError) -> SiloAcceptedResult {
         defer { value.wipe() }
+        secretValuesReceived.append(value.isWiped ? nil : value.withUnsafeBytes { String(decoding: $0, as: UTF8.self) })
         guard !hosts.isEmpty else { throw .failed(.emptyHosts, message: "") }
         guard !state.secrets.contains(where: { $0.name == name }) else { throw .failed(.duplicateSecretName, message: "") }
         let s = id()

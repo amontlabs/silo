@@ -137,7 +137,7 @@ public enum Submission: Equatable, Sendable {
 
 /// Every action under way, at most one per key, and the most recent ends.
 public struct ActionStates: Equatable, Sendable {
-    /// How many ends are kept by id.
+    /// How many ends are kept by id, and how many keys keep their last end.
     public static let endCapacity = 256
 
     private var byKey: [ActionKey: ActionUnderWay] = [:]
@@ -146,6 +146,8 @@ public struct ActionStates: Equatable, Sendable {
     /// Oldest first.
     private var endOrder: [ActionID] = []
     private var lastEnds: [ActionKey: ActionEnded] = [:]
+    /// The keys of `lastEnds`, the one that ended longest ago first.
+    private var lastEndOrder: [ActionKey] = []
 
     public init() {}
 
@@ -173,7 +175,7 @@ public struct ActionStates: Equatable, Sendable {
         guard byKey[action.key] == nil, keyOf[action.id] == nil, ends[action.id] == nil else { return false }
         byKey[action.key] = action
         keyOf[action.id] = action.key
-        lastEnds[action.key] = nil
+        forgetLastEnd(action.key)
         return true
     }
 
@@ -196,16 +198,35 @@ public struct ActionStates: Equatable, Sendable {
             for old in dropped { ends[old] = nil }
             endOrder.removeFirst(dropped.count)
         }
+        forgetLastEnd(key)
         lastEnds[key] = ended
+        lastEndOrder.append(key)
+        if lastEndOrder.count > Self.endCapacity {
+            let dropped = lastEndOrder.prefix(lastEndOrder.count - Self.endCapacity)
+            for old in dropped { lastEnds[old] = nil }
+            lastEndOrder.removeFirst(dropped.count)
+        }
         return ended
+    }
+
+    private mutating func forgetLastEnd(_ key: ActionKey) {
+        guard lastEnds.removeValue(forKey: key) != nil else { return }
+        lastEndOrder.removeAll { $0 == key }
+    }
+
+    /// Ends every action under way as `end`, oldest first, and returns their ends.
+    @discardableResult
+    mutating func endAll(_ end: ActionEnd) -> [ActionEnded] {
+        underWay.compactMap { self.end($0.id, end) }
     }
 
     /// A new history: every action under way ends `unknown`, oldest first, and the last end of
     /// each key is forgotten, as its numbers name other things now. Ends stay known by id.
     @discardableResult
     mutating func newHistory() -> [ActionEnded] {
-        let ended = underWay.compactMap { end($0.id, .unknown) }
+        let ended = endAll(.unknown)
         lastEnds = [:]
+        lastEndOrder = []
         return ended
     }
 }

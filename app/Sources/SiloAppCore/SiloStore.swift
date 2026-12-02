@@ -228,6 +228,10 @@ public final class SiloStore {
     @ObservationIgnored private var readWaiters: [ReadNumber: [CheckedContinuation<Bool, Never>]] = [:]
     /// The last `ActionID` given. It only goes up, for the life of the store.
     @ObservationIgnored private var lastActionId: UInt64 = 0
+    /// How many queued calls hold each secret's value. A caller that passes the same
+    /// `SecretBytes` to an action not started while another holds it in the queue leaves it to
+    /// that call, which wipes it once it returned.
+    @ObservationIgnored private var secretsQueued: [ObjectIdentifier: Int] = [:]
     // TEMP-COMPAT: remove in Stage 2 UI migration. What `pendingActions` shows of each action
     // under way, and the task that takes each call's answer, which `perform` waits for.
     @ObservationIgnored private var summaries: [ActionID: ActionSummary] = [:]
@@ -297,6 +301,9 @@ public final class SiloStore {
             tasks[id] = nil
             guard lifecycle == mine else { return }
         }
+        // Every call of the run that stopped has answered, and no state of it will come: what
+        // is still under way can no longer be told.
+        endEveryAction(newHistory: false)
         while let build = historyBuild {
             await build.value
             guard lifecycle == mine else { return }
@@ -549,7 +556,7 @@ public final class SiloStore {
         abandonAll()
         // An action under way in the old history never ends there: its outcome is not known.
         // The keys of the old history name other things in the new one.
-        for ended in actions.newHistory() { actionEnded(ended) }
+        endEveryAction(newHistory: true)
         checkpointsByComputer = [:]
         recordsByComputer = [:]
         recordVersionByComputer = [:]
@@ -653,9 +660,11 @@ public final class SiloStore {
         let kind = action.kind
         let key = action.key
         // A secret's value is wiped on every way out: here when nothing is sent, and by the
-        // call's job once its call returned when it is.
+        // call's job once its call returned when it is, or when a queued call holds the same
+        // value.
+        let secret = action.secretValue.map(ObjectIdentifier.init)
         var queued = false
-        defer { if !queued { action.discard() } }
+        defer { if !queued, secret.flatMap({ secretsQueued[$0] }) == nil { action.discard() } }
         if action.namesByNumber, let shownIn, shownIn != projection?.history {
             traceAction("store.action.unsent", nil, kind, key, ["reason": "otherHistory"])
             toasts.push(.warning, UserText.otherHistory)
@@ -688,13 +697,20 @@ public final class SiloStore {
             return ActionAnswer(accepted: accepted, reaching: reaching)
         }
         queued = true
+        if let secret { secretsQueued[secret, default: 0] += 1 }
         let connection = c.id
         callTasks[id] = spawn {
             let answer = await call.value
             self.callTasks[id] = nil
+            if let secret { self.secretLeftQueue(secret) }
             self.callReturned(id, answer, connection: connection)
         }
         return .started(id)
+    }
+
+    /// A queued call that held secret value `secret` returned, and wiped it.
+    private func secretLeftQueue(_ secret: ObjectIdentifier) {
+        if let n = secretsQueued[secret], n > 1 { secretsQueued[secret] = n - 1 } else { secretsQueued[secret] = nil }
     }
 
     /// Sends a revert from History, only if the engine still has the history it was offered in.
@@ -861,18 +877,35 @@ public final class SiloStore {
 
     /// Ends action `id` as `end`, if it is under way.
     private func end(_ id: ActionID, _ end: ActionEnd) {
-        guard let ended = actions.end(id, end) else { return }
-        actionEnded(ended)
+        guard case .underWay(let action) = actions[id], let ended = actions.end(id, end) else { return }
+        if actionEnded(ended, from: action.phase) { toasts.push(.warning, UserText.unknownActionOutcome) }
     }
 
-    /// What the person is told of an end: a secret's placeholder once the state shown holds it,
-    /// or why it was not done. An unknown outcome was said when it became unknown.
-    private func actionEnded(_ ended: ActionEnded) {
+    /// Ends every action under way `unknown`, oldest first: in a new history, or once the store
+    /// stopped. One notice says so, for all of them.
+    private func endEveryAction(newHistory: Bool) {
+        guard !actions.isEmpty else { return }
+        let phases = Dictionary(uniqueKeysWithValues: actions.underWay.map { ($0.id, $0.phase) })
+        let ended = newHistory ? actions.newHistory() : actions.endAll(.unknown)
+        var untold = false
+        for e in ended {
+            if let phase = phases[e.id], actionEnded(e, from: phase) { untold = true }
+        }
+        if untold { toasts.push(.warning, UserText.unknownActionOutcome) }
+    }
+
+    /// What the person is told of an end that came from `phase`: a secret's placeholder once
+    /// the state shown holds what the action made, or why it was not done. Returns true for an
+    /// unknown end the person was not told of yet, which the caller says: one whose outcome
+    /// became unknown was told then (`UserText.outcomeUnknown`).
+    private func actionEnded(_ ended: ActionEnded, from phase: ActionPhase) -> Bool {
         summaries[ended.id] = nil
         traceAction("store.action.end", ended.id, ended.kind, ended.key, ["end": Self.traceName(ended.end)])
         switch ended.end {
         case .done(let accepted):
-            if let details = accepted.secretDetails, let placeholder = details.placeholder {
+            if let details = accepted.secretDetails, let placeholder = details.placeholder,
+               shows(madeBy: ended.kind, accepted)
+            {
                 toasts.push(
                     .success, UserText.placeholderReady(name: details.secretName),
                     detail: ToastItem.CopyableDetail(title: "Placeholder", text: placeholder))
@@ -883,8 +916,20 @@ public final class SiloStore {
         case .failed(let code):
             toasts.push(.error, ended.end.text ?? UserText.operationFailed(code))
         case .unknown:
-            break
+            if case .unknownOutcome = phase { return false }
+            return true
         }
+        return false
+    }
+
+    /// Whether the state shown still holds the secret, or the attachment, an accepted call
+    /// made: another client may have deleted or detached it before the state showed the call.
+    private func shows(madeBy kind: UserAction.Kind, _ accepted: SiloAcceptedResult) -> Bool {
+        guard let p = projection, let secret = accepted.secret else { return false }
+        if kind == .attachSecret {
+            return p.attachments.contains { $0.secret == secret && $0.computer == accepted.computer }
+        }
+        return p.secrets.contains { $0.id == secret }
     }
 
     private static func traceName(_ end: ActionEnd) -> String {

@@ -138,6 +138,12 @@ public enum UserAction: Sendable {
         }
     }
 
+    /// The secret's value the action holds, if any.
+    var secretValue: SecretBytes? {
+        if case .addSecret(_, _, let value) = self { return value }
+        return nil
+    }
+
     /// Wipes a secret's value the action holds: once its call returned, or when it is not sent.
     func discard() {
         if case .addSecret(_, _, let value) = self { value.wipe() }

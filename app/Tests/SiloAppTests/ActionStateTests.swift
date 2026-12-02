@@ -134,6 +134,28 @@ import Testing
         #expect(kept.end == .done(SiloAcceptedResult()))
     }
 
+    /// The last end is kept for the `endCapacity` keys that ended most recently.
+    @Test func theLastEndsOfTheMostRecentKeysAreKept() {
+        var states = ActionStates()
+        let count = ActionStates.endCapacity + 10
+        for n in 1...count {
+            states.start(action(UInt64(n), .link(UInt64(n)), .denyLink))
+            states.end(ActionID(value: UInt64(n)), .done(SiloAcceptedResult()))
+        }
+        // Key 11 ends again: it is the most recent now.
+        states.start(action(UInt64(count + 1), .link(11), .denyLink))
+        states.end(ActionID(value: UInt64(count + 1)), .unknown)
+        states.start(action(UInt64(count + 2), .port(1), .closePort))
+        states.end(ActionID(value: UInt64(count + 2)), .unknown)
+        #expect(states.lastEnd(.link(10)) == nil)
+        #expect(states.lastEnd(.link(12)) == nil)
+        #expect(states.lastEnd(.link(11))?.end == .unknown)
+        #expect(states.lastEnd(.link(13))?.end == .done(SiloAcceptedResult()))
+        #expect(states.lastEnd(.port(1)) != nil)
+        let kept = (1...count).filter { states.lastEnd(.link(UInt64($0))) != nil }.count + (states.lastEnd(.port(1)) == nil ? 0 : 1)
+        #expect(kept == ActionStates.endCapacity)
+    }
+
     @Test func underWayIsOldestFirst() {
         var states = ActionStates()
         states.start(action(5, .port(1), .closePort))

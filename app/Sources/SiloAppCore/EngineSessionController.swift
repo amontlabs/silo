@@ -291,6 +291,12 @@ public final class EngineSessionController: Sendable {
                 delay = reconnectBackoff.initial
             })
 
+            // The handle is closed while it is still `active`, so it is closed before any newer
+            // connection opens: one opened by this loop comes after this line, and one opened
+            // by a new run comes after a `shutDown` that either finds it here and closes it, or
+            // finds it already closed. The store's actions rest on it: an acceptance read on
+            // this handle came before its close, so the next connection's state holds it.
+            connection.client.close()
             // Resolve any restart reason under the same lock that retires `active`, so a
             // concurrent `restartConnection` upgrading the reason to `.historyMismatch` cannot
             // be lost between `serve` returning and the connection retiring.
@@ -302,7 +308,6 @@ public final class EngineSessionController: Sendable {
                 }
                 return nil
             }
-            connection.client.close()
             guard isCurrent(run) else { break }
             let next: Next = switch served {
             case .stopped: .stop
