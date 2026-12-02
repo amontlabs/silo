@@ -136,7 +136,16 @@ pub const Store = struct {
         const newest_delta = chain.newestDelta();
         for (chain.deltaIds()) |id| {
             var nb: [io_mod.name_max]u8 = undefined;
-            const data = try s.open(chain_mod.data_name(&nb, id));
+            // An index whose data the drive never named belongs to a moment whose folder flush
+            // never finished: no copy of it let a write through.
+            const data = s.open(chain_mod.data_name(&nb, id)) catch |err| switch (err) {
+                error.NotFound => {
+                    try s.unlink(chain_mod.idx_name(&nb, id));
+                    removed = true;
+                    continue;
+                },
+                error.NoSpace, error.AlreadyExists, error.Failed, error.Crashed => return err,
+            };
             defer s.close(data);
             const idx = try s.open(chain_mod.idx_name(&nb, id));
             defer s.close(idx);
@@ -453,23 +462,30 @@ pub const Store = struct {
         self.moments[self.moment_count] = id;
         self.moment_count += 1;
         // The changes in flight land after the moment: their blocks' bytes at the moment go
-        // into the new delta, and each waits for that copy.
+        // into the new delta, and each waits for the batch that copies them. Every one waits
+        // before any copy, so a copy that fails fails them all through `failBatch`: the
+        // checkpoint still holds the disk at its moment, since none of them lands.
         for (&self.reqs) |*r| {
             const req = if (r.*) |*q| q else continue;
             switch (req.state) {
                 .failed => continue,
-                .waiting, .released => {},
+                .waiting, .released => {
+                    req.state = .waiting;
+                    req.needs = self.batch;
+                },
             }
-            // A copy that fails fails the change through `failBatch`; the checkpoint still holds
-            // the disk at its moment, since the change never lands.
+        }
+        for (&self.reqs) |*r| {
+            const req = if (r.*) |*q| q else continue;
+            switch (req.state) {
+                .failed, .released => continue,
+                .waiting => {},
+            }
             const needs = self.copyRange(req.first, req.last) catch |err| switch (err) {
                 error.Crashed => return err,
                 else => continue,
             };
-            if (needs > self.flushed) {
-                req.needs = needs;
-                req.state = .waiting;
-            }
+            if (needs != 0) req.needs = needs;
         }
     }
 
@@ -544,7 +560,7 @@ test "a full volume fails the change, marks nothing copied and pauses" {
     defer store.deinit();
     try store.moment(1);
     _ = try store.flushDisk();
-    sim.fault = .{ .at = sim.op_calls[@intFromEnum(io_mod.Op.fullsync)] + 1, .op = .fullsync, .effect = .no_space };
+    sim.fault = .{ .at = sim.op_calls[@backingInt(io_mod.Op.fullsync)] + 1, .op = .fullsync, .effect = .no_space };
     try testing.expectEqual(State.waiting, try store.submit(1, .write, 0, block_size));
     try testing.expectError(error.NoSpace, store.flushBatch());
     try testing.expectEqual(State.failed, try store.state(1));

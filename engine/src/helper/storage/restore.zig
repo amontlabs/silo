@@ -30,6 +30,9 @@ const StorageIo = io_mod.StorageIo;
 pub const Error = delta.Error || error{
     /// The save is not the store's newest taken checkpoint.
     NoSave,
+    /// The restore committed and its swap stopped part way: `finish` ends it, and the computer
+    /// does not start before.
+    Unfinished,
 };
 
 const marker_magic: u32 = 0x5253_5452; // "RTSR"
@@ -62,11 +65,27 @@ pub fn run(store: *delta.Store, target: u64, save: u64) Error!void {
         abandon(s) catch |e| return e;
         return err;
     };
-    try commit(s, save);
-    // The live disk is a new file, and its segment has no delta yet.
+    commit(s, save) catch |err| switch (err) {
+        error.Crashed => return err,
+        error.NoSpace, error.NotFound, error.AlreadyExists, error.Failed => return error.Unfinished,
+    };
+    reopen(store) catch |err| switch (err) {
+        error.Crashed => return err,
+        else => return error.Unfinished,
+    };
+}
+
+/// Ends a restore that committed and stopped part way, as a start does.
+pub fn finish(store: *delta.Store) Error!void {
+    _ = try recover(store.s);
+    try reopen(store);
+}
+
+/// The live disk is a new file, and its segment has no delta yet.
+fn reopen(store: *delta.Store) Error!void {
     store.closeOpen();
-    s.close(store.disk);
-    store.disk = try s.open(chain_mod.disk_name);
+    store.s.close(store.disk);
+    store.disk = try store.s.open(chain_mod.disk_name);
 }
 
 /// Steps 1 to 3: everything up to the commit.

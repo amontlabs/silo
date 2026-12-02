@@ -34,54 +34,123 @@ pub const Source = union(enum) {
     fork: u64,
 };
 
-/// Makes fork `id` from `source`, scrubbed of `tokens`.
-pub fn make(store: *delta.Store, source: Source, id: u64, tokens: []const []const u8) Error!void {
-    const s = store.s;
-    var tb: [io_mod.name_max]u8 = undefined;
-    var rb: [io_mod.name_max]u8 = undefined;
-    const tmp = chain_mod.fork_tmp(&tb, id);
-    const raw = chain_mod.fork_raw(&rb, id);
-    if (try s.exists(raw)) return error.Made;
-    try s.unlinkIfThere(tmp);
-    build(store, source, tmp, tokens) catch |err| {
-        s.unlinkIfThere(tmp) catch |e| return e;
-        return err;
-    };
-    try s.rename(tmp, raw);
-    try s.syncDir();
-}
+/// The steps of a fork, in order. The planted `scrub_before_apply` swaps apply and scrub.
+pub const Step = enum { clone, apply, scrub, sync, rename, made };
 
-fn build(store: *delta.Store, source: Source, tmp: []const u8, tokens: []const []const u8) Error!void {
+/// A fork being made, one step at a time: the engine may do other work between two steps, and
+/// a crash may strike at any of them.
+pub const Job = struct {
+    id: u64,
+    source: Source,
+    tokens: []const []const u8,
+    step: Step = .clone,
+
+    /// Starts fork `id` from `source`, scrubbed of `tokens`.
+    pub fn start(store: *delta.Store, source: Source, id: u64, tokens: []const []const u8) Error!Job {
+        const s = store.s;
+        var tb: [io_mod.name_max]u8 = undefined;
+        var rb: [io_mod.name_max]u8 = undefined;
+        if (try s.exists(chain_mod.fork_raw(&rb, id))) return error.Made;
+        try s.unlinkIfThere(chain_mod.fork_tmp(&tb, id));
+        return .{ .id = id, .source = source, .tokens = tokens };
+    }
+
+    pub fn isMade(self: *const Job) bool {
+        return switch (self.step) {
+            .made => true,
+            .clone, .apply, .scrub, .sync, .rename => false,
+        };
+    }
+
+    /// Runs the next step. A step that fails removes the fork's file: the job is over.
+    pub fn advance(self: *Job, store: *delta.Store) Error!void {
+        self.runStep(store) catch |err| {
+            self.abandon(store) catch |e| return e;
+            return err;
+        };
+    }
+
+    fn runStep(self: *Job, store: *delta.Store) Error!void {
+        const s = store.s;
+        var tb: [io_mod.name_max]u8 = undefined;
+        const tmp = chain_mod.fork_tmp(&tb, self.id);
+        const scrub_first = store.planted.scrub_before_apply;
+        switch (self.step) {
+            .clone => {
+                try clone(store, self.source, tmp);
+                self.step = if (scrub_first) .scrub else .apply;
+            },
+            .apply => {
+                switch (self.source) {
+                    .checkpoint => |k| {
+                        const chain = try chain_mod.Chain.load(s);
+                        const h = try s.open(tmp);
+                        defer s.close(h);
+                        var done = try std.DynamicBitSetUnmanaged.initEmpty(store.gpa, @intCast(store.disk_blocks));
+                        defer done.deinit(store.gpa);
+                        _ = try chain_mod.apply(s, chain.sourceOf(k).deltas, store.disk_blocks, &done, .{ .file = h }, store.planted.skip_crc);
+                    },
+                    .fork => {},
+                }
+                self.step = if (scrub_first) .sync else .scrub;
+            },
+            .scrub => {
+                if (!store.planted.no_scrub) {
+                    const h = try s.open(tmp);
+                    defer s.close(h);
+                    try scrub_mod.scrub(store.gpa, s, h, self.tokens);
+                }
+                self.step = if (scrub_first) .apply else .sync;
+            },
+            .sync => {
+                const h = try s.open(tmp);
+                defer s.close(h);
+                try s.fullsync(h);
+                self.step = .rename;
+            },
+            .rename => {
+                var rb: [io_mod.name_max]u8 = undefined;
+                try s.rename(tmp, chain_mod.fork_raw(&rb, self.id));
+                try s.syncDir();
+                self.step = .made;
+            },
+            .made => {},
+        }
+    }
+
+    /// Removes what the fork made so far.
+    pub fn abandon(self: *Job, store: *delta.Store) io_mod.Error!void {
+        var tb: [io_mod.name_max]u8 = undefined;
+        try store.s.unlinkIfThere(chain_mod.fork_tmp(&tb, self.id));
+        self.step = .clone;
+    }
+};
+
+fn clone(store: *delta.Store, source: Source, tmp: []const u8) Error!void {
     const s = store.s;
     var nb: [io_mod.name_max]u8 = undefined;
-    var deltas: []const u64 = &.{};
-    var chain: chain_mod.Chain = undefined;
     switch (source) {
         .checkpoint => |k| {
-            chain = try chain_mod.Chain.load(s);
+            const chain = try chain_mod.Chain.load(s);
             const src = chain.sourceOf(k);
-            deltas = src.deltas;
             try s.clone(if (src.base) |b| chain_mod.base_name(&nb, b) else chain_mod.disk_name, tmp);
         },
         .fork => |p| {
-            const parent = chain_mod.fork_raw(&nb, p);
-            if (try s.exists(parent)) {
-                try s.clone(parent, tmp);
-            } else if (store.planted.grandchild_from_unmade) {
-                var pb: [io_mod.name_max]u8 = undefined;
-                try s.clone(chain_mod.fork_tmp(&pb, p), tmp);
-            } else return error.ParentNotMade;
+            if (try s.exists(chain_mod.fork_raw(&nb, p))) return s.clone(chain_mod.fork_raw(&nb, p), tmp);
+            if (!store.planted.grandchild_from_unmade) return error.ParentNotMade;
+            var pb: [io_mod.name_max]u8 = undefined;
+            try s.clone(chain_mod.fork_tmp(&pb, p), tmp);
         },
     }
-    const h = try s.open(tmp);
-    defer s.close(h);
-    const scrub_first = store.planted.scrub_before_apply;
-    if (scrub_first and !store.planted.no_scrub) try scrub_mod.scrub(store.gpa, s, h, tokens);
-    var done = try std.DynamicBitSetUnmanaged.initEmpty(store.gpa, @intCast(store.disk_blocks));
-    defer done.deinit(store.gpa);
-    _ = try chain_mod.apply(s, deltas, store.disk_blocks, &done, .{ .file = h }, store.planted.skip_crc);
-    if (!scrub_first and !store.planted.no_scrub) try scrub_mod.scrub(store.gpa, s, h, tokens);
-    try s.fullsync(h);
+}
+
+/// Makes fork `id` from `source`, scrubbed of `tokens`, every step at once.
+pub fn make(store: *delta.Store, source: Source, id: u64, tokens: []const []const u8) Error!void {
+    var job = try Job.start(store, source, id, tokens);
+    for (0..std.enums.values(Step).len) |_| {
+        if (job.isMade()) return;
+        try job.advance(store);
+    }
 }
 
 /// Removes the forks a crash left half made.

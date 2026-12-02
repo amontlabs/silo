@@ -478,6 +478,8 @@ pub const SimStorageIo = struct {
     crashed: bool = false,
     /// Whether the fault struck.
     struck: bool = false,
+    /// Calls not counted and never struck: a check reading the machine.
+    quiet: bool = false,
 
     /// The largest file the machine holds.
     pub const file_max = 64 << 20;
@@ -549,10 +551,16 @@ pub const SimStorageIo = struct {
     /// Counts the call and strikes it when the fault says so.
     fn enter(self: *SimStorageIo, op: Op) Error!void {
         if (self.crashed) return error.Crashed;
+        if (self.quiet) return;
         self.calls += 1;
-        self.op_calls[@intFromEnum(op)] += 1;
+        self.op_calls[@backingInt(op)] += 1;
         const f = self.fault orelse return;
-        const n = if (f.op) |o| (if (@intFromEnum(o) == @intFromEnum(op)) self.op_calls[@intFromEnum(op)] else return) else self.calls;
+        const have: usize = @backingInt(op);
+        const n = if (f.op) |o| blk: {
+            const want: usize = @backingInt(o);
+            if (want != have) return;
+            break :blk self.op_calls[have];
+        } else self.calls;
         if (n != f.at) return;
         self.struck = true;
         switch (f.effect) {
@@ -907,6 +915,16 @@ pub const SimStorageIo = struct {
         };
     }
 
+    /// A file at `name` with `bytes`, already on the drive, as a disk made long ago. Not counted.
+    pub fn writeDurable(self: *SimStorageIo, name: []const u8, bytes: []const u8) Error!void {
+        const n = try Name.of(name);
+        const f = try self.newFile();
+        self.files.items[f].cur.appendSlice(self.gpa, bytes) catch return oom();
+        self.files.items[f].dur.appendSlice(self.gpa, bytes) catch return oom();
+        try self.setIn(&self.entries, n, f);
+        try self.setIn(&self.durable, n, f);
+    }
+
     /// The bytes of `name` as a read sees them, or null. Not counted.
     pub fn contents(self: *const SimStorageIo, name: []const u8) ?[]const u8 {
         const i = find(self.entries.items, name) orelse return null;
@@ -974,7 +992,6 @@ test "every crash mode keeps the drive's bytes" {
 }
 
 test "the Mac's calls in a folder" {
-    if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.SkipZigTest;
     var path_buf: [path_max]u8 = undefined;
     const base = std.mem.sliceTo(c.getenv("TMPDIR") orelse "/tmp", 0);
     const path = try std.fmt.bufPrint(&path_buf, "{s}/silo-storage-io-{d}", .{ std.mem.trimEnd(u8, base, "/"), c.getpid() });
