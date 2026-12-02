@@ -16,7 +16,8 @@ Three findings are not fixed in the app:
   is the owner's decision.
 - **W3-2**, `close()` does not wake a snapshot whose follower is still connecting. The fix is in
   the engine's client library on `chore/unify-engine-hardening` (`d06b90227`). Its test is
-  [`w3-2-test-for-engine-v2.patch`](w3-2-test-for-engine-v2.patch), and passes there.
+  [`w3-2-test-for-engine-v2.patch`](w3-2-test-for-engine-v2.patch), and passes there. `main` has
+  taken the fix since (`d47c38118`), and the test is in `app/Tests`.
 
 `app/Tests` holds no `withKnownIssue`, and no test is skipped. No type, invariant or test of
 `bcbdd258f` was weakened: [What changed in `bcbdd258f`'s own code](#what-changed-in-bcbdd258fs-own-code)
@@ -73,7 +74,7 @@ Report on `audit/swift-ffi-bundle-wave3`.
 | # | Fault | On `bcbdd258f` | On this branch | Shown by |
 |---|---|---|---|---|
 | W3-1 | An action asked in one history is sent in the next. A rebuilt engine numbers from 1 again, so the same number names another computer, link or secret | Reproduces: without the history, the end-to-end test sends the approval of a link the owner never saw (5 issues) | `SiloStore.perform(_:history:)` refuses an action that names a number once the store shows another history (`UserAction.namesByNumber`). Every view passes the history it drew the action in | `wave3_1_anActionAskedInAHistoryBeforeIsNotSentInTheNextOne`, the five tests of `HistoryPinningTests` |
-| W3-2 | `close()` does not wake a snapshot whose follower is still connecting | Reproduces: the snapshot returns 29.8 s after the close | Not fixed in the app: see [W3-2](#w3-2-the-engines-fix) | `w3-2-test-for-engine-v2.patch` |
+| W3-2 | `close()` does not wake a snapshot whose follower is still connecting | Reproduces: the snapshot returns 29.8 s after the close | Not fixed in the app: see [W3-2](#w3-2-the-engines-fix) | `aCloseWakesASnapshotWhoseFollowerIsConnecting`, from `w3-2-test-for-engine-v2.patch` |
 | W3-3 | `csilo_client.h` included the engine's source header, not the header built with the archive the app links | Reproduces: an `#error` added to `engine/include/silo_client.h` stops the app's build (exit 1) | It includes `app/.zig-out/include/silo_client.h` | The same `#error`: the build passes (exit 0). Checked by hand; the header was restored |
 
 Wave 3F's live FFI, own-memory and end-to-end tests are added too (`Wave3FFIAuditTests`,
@@ -157,9 +158,7 @@ closes the client 0.2 s after the follower connects, and expects the snapshot to
 |---|---|
 | This branch, with the patch | Fails: the snapshot returns 29.8 s after the close |
 | This branch merged with `d06b90227`, with the patch | Passes: the whole test, its own 0.2 s wait included, takes 0.231 s. All 354 tests in 62 suites pass, no `withKnownIssue`, and `swift_tests_verdict` passes |
-
-To apply it, run `git apply research/2026-12-02-mac-app-hardening-v2/w3-2-test-for-engine-v2.patch`
-once `chore/unify-engine-hardening` is on the branch.
+| `main` at `d47c38118`, which holds the fix, with the test in `app/Tests` | Passes: the whole test takes 0.231 s, in each of two runs. All 396 tests in 69 suites pass, no `withKnownIssue`, and `swift_tests_verdict` passes |
 
 ## What changed in `bcbdd258f`'s own code
 
