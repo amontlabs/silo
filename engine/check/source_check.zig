@@ -18,6 +18,9 @@
 //!     `@addWithOverflow` and its kin, the saturating `+|`, `-|`, `*|`, `<<|` and
 //!     `std.math.lossyCast`, and bytes read as another type (`std.mem.bytesAsValue` and its kin,
 //!     an `extern` or `packed` union), outside `checked.zig`;
+//!   - `x.?`, `<<` on a value known only at run time, `<<=` and `std.math.shl`, outside
+//!     `checked.zig`: an optional taken as present goes through `checked.present`, and the bits a
+//!     shift drops are never lost unseen. `1 << 4`, two numbers written out, is a constant;
 //!   - `orelse return;`, alone or in a block, which leaves a function as if a row it looked for
 //!     were not needed, and the same written as an `if`: `if (x == null) return;`, or
 //!     `if (find(...)) |row|` with no `else` as the last statement of a function. A missing row
@@ -25,10 +28,18 @@
 //!   - a print or a log;
 //!   - the parts of `std` that reach the disk, the network, the clock, threads, the process,
 //!     the heap or a library opened by hand, and machine code (`asm`);
+//!   - any part of `std` not on `std_allowed`, a name of `std` the check cannot read
+//!     (`@field(std, "deb" ++ "ug")`), and `std` anywhere but on the left of a field access or of
+//!     `@field`, or bound to a constant: handed to a function, its parts pass unseen.
+//!     `std.testing` is named only by a constant no code but the tests names;
 //!   - `TODO` and `FIXME`;
 //!   - an `@import` of anything but `std`, a file of the core, or the protocol;
+//!   - an `@import` of what writes record lines (the recorder, the loop, the receipts, the
+//!     engine's module): facts and reports do not pass through the core
+//!     (`lines-bypass-the-core`);
 //!   - building an `Input`, or holding one that can be changed, anywhere but in `input.zig`;
-//! - the protocol (`src/protocol/`) holds the core's rules for states, failures and stops;
+//! - the protocol (`src/protocol/`) holds the core's rules for states, failures and stops, and its
+//!   rules for `std` and for what writes record lines: the core imports it;
 //! - every other file never swallows a failure (`catch {}`, an empty `else |err|`, `catch
 //!   unreachable`), never turns a failed parse or read into 0, even in a `switch` on its failure,
 //!   never turns its safety checks off, has no `TODO`, and never builds an `Input`;
@@ -46,7 +57,10 @@
 //!   and by those functions, each one `return` of its twin that takes a machine, never to call
 //!   it; `sys` never under another name, and no `@extern`; the loop's sockets go through
 //!   `io/socket`, and only `server.zig` holds the pipe that wakes its wait;
-//! - the client changes what a client shows only through `core.projection.Follower`.
+//! - the client changes what a client shows only through `core.projection.Follower`;
+//! - the helper (`src/helper/`) never compares tags, not even through `std.meta.eql`, never stops
+//!   with a bare `unreachable` or `@panic`, and never prints with `std.debug.print` or `std.log`,
+//!   which could carry a secret: what it writes goes through the writers it is given.
 //!
 //! `std` is `std` under any name a file gives it, and `@field(std, "posix")` is `std.posix`.
 //! A tag is a tag in every file that compares one, whether the core, the protocol or the file
@@ -97,6 +111,17 @@ pub const Rule = enum {
     /// `std.meta.eql`: a comparison that reads a union's or an enum's tag as an equality, and
     /// forgets the cases added later, as `==` on a tag does.
     meta_eql,
+    /// A part of `std` that is not on `std_allowed`, a name of `std` the check cannot read
+    /// (`@field(std, "deb" ++ "ug")`), or `std` handed on where the check cannot follow it.
+    std_unlisted,
+    /// `x.?`: an optional taken as present with nothing said of why it is.
+    unchecked_unwrap,
+    /// `<<` on a value known only at run time, `<<=` and `std.math.shl`: the bits shifted out are
+    /// lost with no failure.
+    unchecked_shift,
+    /// An `@import` of the recorder, the loop, the receipts or the engine's module: what writes
+    /// record lines, which never pass through the core (`lines-bypass-the-core`).
+    record_line_import,
 };
 
 /// Where a file is, which decides the rules it is held to.
@@ -111,6 +136,8 @@ pub const Zone = enum {
     command,
     receipts,
     io,
+    /// The helper (`src/helper/`), which runs in the computer.
+    helper,
     /// `main_engine.zig` and `engine.zig`, the roots of the program and of the engine's module.
     program,
     /// A file that holds only tests.
@@ -123,6 +150,7 @@ pub fn zoneOf(path: []const u8) Zone {
         .{ "core/", .core },         .{ "protocol/", .protocol }, .{ "loop/", .loop },
         .{ "recorder/", .recorder }, .{ "drivers/", .drivers },   .{ "client/", .client },
         .{ "command/", .command },   .{ "receipts/", .receipts }, .{ "io/", .io },
+        .{ "helper/", .helper },
     };
     for (dirs) |d| {
         if (std.mem.startsWith(u8, path, d[0])) return d[1];
@@ -151,7 +179,7 @@ pub fn applies(zone: Zone, rule: Rule) bool {
         },
         .protocol => shipped or switch (rule) {
             .else_prong, .underscore_prong, .tag_comparison, .catch_wildcard, .bare_unreachable, .panic => true,
-            .print_or_log, .io_import, .inferred_error_set => true,
+            .print_or_log, .io_import, .inferred_error_set, .std_unlisted, .record_line_import => true,
             else => false,
         },
         .loop, .recorder => shipped or rule == .tag_comparison or rule == .direct_os_call,
@@ -159,6 +187,12 @@ pub fn applies(zone: Zone, rule: Rule) bool {
         .client => shipped or rule == .tag_comparison or rule == .projection_mutation,
         .command => shipped or switch (rule) {
             .tag_comparison, .meta_eql, .else_prong, .underscore_prong, .bare_unreachable, .panic, .print_or_log => true,
+            else => false,
+        },
+        // The helper prints nothing that could carry a secret: what it writes goes through the
+        // writers it is given.
+        .helper => shipped or switch (rule) {
+            .tag_comparison, .meta_eql, .bare_unreachable, .panic, .print_or_log => true,
             else => false,
         },
         .receipts, .io, .program => shipped,
@@ -179,6 +213,7 @@ fn plantedPath(zone: Zone) []const u8 {
         .command => "command/planted.zig",
         .receipts => "receipts/planted.zig",
         .io => "io/planted.zig",
+        .helper => "helper/planted.zig",
         .program => "planted.zig",
         .tests => "core_test.zig",
     };
@@ -196,6 +231,25 @@ const checked_file = "checked.zig";
 const input_file = "input.zig";
 /// The protocol, the one file outside the core it may import, relative to `src/core/`.
 const protocol_file = "../protocol/api.zig";
+/// The parts of `std` the core and the protocol may name, each whole or, where it holds more than
+/// data, only through the members listed: `std.debug` only for `assert`, `std.crypto` only for
+/// its hashes, its authenticators and `secureZero`. Every other part is refused, so a part added
+/// to `std` later is refused until it is listed here.
+const std_allowed = [_]struct { name: []const u8, members: []const []const u8 }{
+    .{ .name = "mem", .members = &.{} },
+    .{ .name = "math", .members = &.{} },
+    .{ .name = "meta", .members = &.{} },
+    .{ .name = "enums", .members = &.{} },
+    .{ .name = "ascii", .members = &.{} },
+    .{ .name = "fmt", .members = &.{} },
+    .{ .name = "hash", .members = &.{} },
+    .{ .name = "EnumArray", .members = &.{} },
+    .{ .name = "debug", .members = &.{"assert"} },
+    .{ .name = "crypto", .members = &.{ "hash", "auth", "secureZero" } },
+};
+/// What a file of the core or the protocol may import that writes record lines, by a module's
+/// name or a part of a path: never (`lines-bypass-the-core`).
+const record_emitters = [_][]const u8{ "recorder", "recording", "loop", "receipts", "engine" };
 /// The parts of `std` the core never reaches: disk, network, clock, threads, process, heap.
 const io_parts = [_][]const u8{ "Io", "fs", "net", "Thread", "os", "posix", "heap", "process", "time", "c", "Progress", "Random", "Build", "http", "child_process", "DynLib", "dynamic_library", "options", "Options" };
 /// The parts of `std` that call the system, which the loop and the recorder reach only through a
@@ -246,6 +300,9 @@ const Checker = struct {
     /// Other names this file gives `std`: `const zstd = @import("std");`. Each is read as `std`,
     /// so a part of `std` reached under another name is still seen.
     std_names: Names = .empty,
+    /// The nodes where `std` may stand: the left of a field access or of `@field`, and what a
+    /// constant is bound to. Anywhere else, `std` is handed on where the check cannot follow it.
+    std_positions: std.AutoHashMapUnmanaged(Ast.Node.Index, void) = .empty,
     /// The kinds of `api.Event`, which only `core.projection` applies.
     event_kinds: *const Names,
     /// Names bound to an `Input` in this file: constants made by `validate` or `fromLog`, and
@@ -493,6 +550,68 @@ const Checker = struct {
                 found = true;
             }
         }
+        for (0..tree.nodes.len) |i| {
+            const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
+            switch (tree.nodeTag(node)) {
+                .field_access => try c.std_positions.put(c.gpa, c.unwrap(tree.nodeData(node).node_and_token[0]), {}),
+                .global_var_decl, .local_var_decl, .simple_var_decl, .aligned_var_decl => {
+                    const init = tree.fullVarDecl(node).?.ast.init_node.unwrap() orelse continue;
+                    try c.std_positions.put(c.gpa, c.unwrap(init), {});
+                },
+                .builtin_call_two, .builtin_call_two_comma => {
+                    if (!std.mem.eql(u8, c.slice(tree.nodeMainToken(node)), "@field")) continue;
+                    var buf: [2]Ast.Node.Index = undefined;
+                    const params = tree.builtinCallParams(&buf, node).?;
+                    if (params.len == 2) try c.std_positions.put(c.gpa, c.unwrap(params[0]), {});
+                },
+                else => {},
+            }
+        }
+    }
+
+    /// Whether the part `name` of `std`, at `at` and ending at `end`, is on `std_allowed`; or is
+    /// `std.testing` bound to a constant that only tests name.
+    fn stdPartAllowed(c: *const Checker, name: []const u8, at: Ast.TokenIndex, end: Ast.TokenIndex) bool {
+        for (std_allowed) |part| {
+            if (!std.mem.eql(u8, name, part.name)) continue;
+            return part.members.len == 0 or c.nextFieldIsOneOf(end, part.members);
+        }
+        return std.mem.eql(u8, name, "testing") and c.onlyTestsName(at);
+    }
+
+    /// Whether the part of `std` at `at` is what a top-level constant is bound to, and no code
+    /// but the tests names that constant.
+    fn onlyTestsName(c: *const Checker, at: Ast.TokenIndex) bool {
+        const tree = c.tree;
+        for (tree.rootDecls()) |decl| {
+            const var_decl = tree.fullVarDecl(decl) orelse continue;
+            const init = c.unwrap(var_decl.ast.init_node.unwrap() orelse continue);
+            if (at < tree.firstToken(init) or at > tree.lastToken(init)) continue;
+            if (tree.nodeTag(init) != .field_access or tree.nodeData(init).node_and_token[1] != at) return false;
+            const name_token = var_decl.ast.mut_token + 1;
+            const name = c.slice(name_token);
+            for (0..tree.tokens.len) |i| {
+                const t: Ast.TokenIndex = @intCast(i);
+                if (t >= tree.firstToken(decl) and t <= tree.lastToken(decl)) continue;
+                if (tree.tokenTag(t) != .identifier or !std.mem.eql(u8, c.slice(t), name)) continue;
+                if (!c.inTest(t)) return false;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    /// Whether `target`, an `@import` as the compiler reads it, is or reaches what writes record
+    /// lines: a module of `record_emitters` by its name, or a path with a part of that name.
+    fn importsRecordEmitter(target: []const u8) bool {
+        var it = std.mem.splitScalar(u8, target, '/');
+        while (it.next()) |part| {
+            const stem = if (std.mem.endsWith(u8, part, ".zig")) part[0 .. part.len - ".zig".len] else part;
+            for (record_emitters) |emitter| {
+                if (std.mem.eql(u8, stem, emitter)) return true;
+            }
+        }
+        return false;
     }
 
     /// Whether `node` reads a tag: `.running`, `State.running` where `State` is an enum, tagged
@@ -665,6 +784,14 @@ const Checker = struct {
                 try c.checkIfMissing(node);
             },
             .unreachable_literal => try c.report(.bare_unreachable, main_token),
+            .unwrap_optional => if (!c.may_cast) try c.report(.unchecked_unwrap, main_token),
+            // A shift of two numbers written out is a constant the compiler checks.
+            .shl => if (!c.may_cast) {
+                const lhs, const rhs = tree.nodeData(node).node_and_node;
+                const constant = tree.nodeTag(c.unwrap(lhs)) == .number_literal and tree.nodeTag(c.unwrap(rhs)) == .number_literal;
+                if (!constant) try c.report(.unchecked_shift, main_token);
+            },
+            .identifier => if (c.isStd(node) and !c.std_positions.contains(node)) try c.report(.std_unlisted, main_token),
             .add_wrap, .sub_wrap, .mul_wrap, .assign_add_wrap, .assign_sub_wrap, .assign_mul_wrap, .negation_wrap => {
                 if (!c.may_cast) try c.report(.wrapping_arithmetic, main_token);
             },
@@ -715,6 +842,7 @@ const Checker = struct {
             },
             .global_var_decl, .local_var_decl, .simple_var_decl, .aligned_var_decl => try c.checkVarDecl(node),
             .assign, .assign_mul, .assign_div, .assign_mod, .assign_add, .assign_sub, .assign_shl, .assign_shr, .assign_bit_and, .assign_bit_xor, .assign_bit_or => {
+                if (tree.nodeTag(node) == .assign_shl and !c.may_cast) try c.report(.unchecked_shift, main_token);
                 if (c.may_build_input) return;
                 const target = tree.nodeData(node).node_and_node[0];
                 if (c.rootName(target)) |root| {
@@ -778,6 +906,7 @@ const Checker = struct {
     /// a further field such as `std.fs.path` follows.
     fn checkField(c: *Checker, lhs: Ast.Node.Index, name: []const u8, at: Ast.TokenIndex, end: Ast.TokenIndex) !void {
         if (c.isStd(lhs)) {
+            if (!c.stdPartAllowed(name, at, end)) try c.report(.std_unlisted, at);
             if (std.mem.eql(u8, name, "log")) try c.report(.print_or_log, at);
             // `std.options.logFn` is what `std.log` calls, and `std.Options.debug_io` writes to
             // standard error.
@@ -812,6 +941,10 @@ const Checker = struct {
             // hands out a writer, and the dumps of a stack or of bytes.
             if (std.mem.eql(u8, name, "print") or std.mem.startsWith(u8, name, "lockStd") or std.mem.startsWith(u8, name, "dump")) try c.report(.print_or_log, at);
             if (std.mem.startsWith(u8, name, "panic")) try c.report(.panic, at);
+        };
+        // `std.math.shl`: a shift that drops the bits shifted out.
+        if (std.mem.eql(u8, name, "shl") and !c.may_cast) if (c.lastName(c.unwrap(lhs))) |owner| if (std.mem.eql(u8, owner, "math")) {
+            try c.report(.unchecked_shift, at);
         };
         // `std.math.lossyCast`: a cast that saturates.
         if (std.mem.eql(u8, name, "lossyCast") and !c.may_cast) if (c.lastName(c.unwrap(lhs))) |owner| if (std.mem.eql(u8, owner, "math")) {
@@ -1023,6 +1156,7 @@ const Checker = struct {
                 if (c.isStd(lhs) or c.namesSys(lhs) or debug) {
                     for ([_]Rule{ .print_or_log, .io_import, .direct_os_call }) |rule| try c.report(rule, main_token);
                 }
+                if (c.isStd(lhs) or debug) try c.report(.std_unlisted, main_token);
             }
         }
         if (std.mem.eql(u8, name, "@embedFile") or std.mem.eql(u8, name, "@cImport")) {
@@ -1038,7 +1172,11 @@ const Checker = struct {
             error.InvalidLiteral => return c.report(.foreign_import, main_token),
         };
         defer c.gpa.free(target);
-        if (std.mem.eql(u8, target, "std")) return;
+        if (importsRecordEmitter(target)) try c.report(.record_line_import, main_token);
+        if (std.mem.eql(u8, target, "std")) {
+            if (!c.std_positions.contains(node)) try c.report(.std_unlisted, main_token);
+            return;
+        }
         if (!try allowedImport(c.gpa, c.path, target)) try c.report(.foreign_import, main_token);
     }
 
@@ -1244,6 +1382,7 @@ pub fn checkSourceWith(
     defer c.tag_consts.deinit(gpa);
     defer c.input_types.deinit(gpa);
     defer c.std_names.deinit(gpa);
+    defer c.std_positions.deinit(gpa);
     for (tree.rootDecls()) |decl| {
         switch (tree.nodeTag(decl)) {
             .test_decl => try c.tests.append(gpa, .{ tree.firstToken(decl), tree.lastToken(decl) }),
@@ -1741,11 +1880,11 @@ pub fn main(init: std.process.Init) !void {
     const report = try run(init.gpa, init.io, args[1], args[2], args[3]);
     const missing = rulesWithoutPlant(&report);
     const z = report.zone_files;
-    std.debug.print("source check: {d} files of src ({d} core, {d} protocol, {d} loop, {d} recorder, {d} drivers, {d} client, {d} command, {d} receipts, {d} io, {d} program, {d} tests), {d} refused forms; {d} planted files, {d} missed; {d} rules without a planted file\n", .{
-        report.src_files, z.get(.core),   z.get(.protocol),    z.get(.loop),         z.get(.recorder),
-        z.get(.drivers),  z.get(.client), z.get(.command),     z.get(.receipts),     z.get(.io),
-        z.get(.program),  z.get(.tests),  report.src_findings, report.planted_count, report.planted_missed,
-        missing,
+    std.debug.print("source check: {d} files of src ({d} core, {d} protocol, {d} loop, {d} recorder, {d} drivers, {d} client, {d} command, {d} receipts, {d} io, {d} helper, {d} program, {d} tests), {d} refused forms; {d} planted files, {d} missed; {d} rules without a planted file\n", .{
+        report.src_files,      z.get(.core),    z.get(.protocol), z.get(.loop),        z.get(.recorder),
+        z.get(.drivers),       z.get(.client),  z.get(.command),  z.get(.receipts),    z.get(.io),
+        z.get(.helper),        z.get(.program), z.get(.tests),    report.src_findings, report.planted_count,
+        report.planted_missed, missing,
     });
     const t = report.tests;
     std.debug.print("every check runs: {d} modules, {d} run their tests, {d} of them reaching none; {d} files hold tests, {d} that nothing runs; {d} skips not listed; {d} tests inside a container; {d} links\n", .{
@@ -1772,7 +1911,8 @@ fn findingsOf(path: []const u8, source: [:0]const u8) !std.ArrayList(Finding) {
 test "the tree passes, every planted file is refused for its rule in every zone, and every test runs" {
     const report = try run(testing.allocator, testing.io, paths.src_dir, paths.engine_dir, paths.planted_dir);
     try testing.expect(report.src_files > 0);
-    for (std.enums.values(Zone)) |zone| try testing.expect(report.zone_files.get(zone) > 0);
+    // The helper has no file in the tree yet: its list is proved by the planted files alone.
+    for (std.enums.values(Zone)) |zone| if (zone != .helper) try testing.expect(report.zone_files.get(zone) > 0);
     try testing.expectEqual(@as(usize, 0), report.src_findings);
     try testing.expectEqual(@as(usize, 0), report.planted_missed);
     try testing.expectEqual(@as(usize, 0), rulesWithoutPlant(&report));
@@ -2013,6 +2153,7 @@ fn rulesOf(findings: []const Finding) std.EnumSet(Rule) {
 }
 
 test "an assignment through an optional is read, never a stop of the check" {
+    // The `.?` is refused, and nothing else: the `Input` beside it is not taken as changed.
     var findings = try findingsOf("core.zig",
         \\const Row = struct { y: u8 };
         \\fn f(x: ?*Row, in: *const Input) void {
@@ -2022,7 +2163,152 @@ test "an assignment through an optional is read, never a stop of the check" {
         \\
     );
     defer findings.deinit(testing.allocator);
-    try testing.expectEqual(@as(usize, 0), findings.items.len);
+    try testing.expectEqual(@as(usize, 1), findings.items.len);
+    try testing.expectEqual(Rule.unchecked_unwrap, findings.items[0].rule);
+}
+
+test "the helper is held to its list" {
+    const source =
+        \\const std = @import("std");
+        \\const State = enum { a, b };
+        \\fn f(s: State, x: error{A}!u8) u8 {
+        \\    std.debug.print("{d}", .{x catch unreachable});
+        \\    std.log.info("x", .{});
+        \\    if (s == .a) @panic("a");
+        \\    if (std.meta.eql(s, .b)) unreachable;
+        \\    _ = std.posix.getpid();
+        \\    return switch (s) {
+        \\        else => 1,
+        \\    };
+        \\}
+        \\
+    ;
+    var findings = try findingsIn(.helper, "helper/x.zig", source);
+    defer findings.deinit(testing.allocator);
+    const found = rulesOf(findings.items);
+    for ([_]Rule{ .print_or_log, .tag_comparison, .panic, .meta_eql, .bare_unreachable, .catch_unreachable }) |rule| {
+        testing.expect(found.contains(rule)) catch |err| {
+            std.debug.print("the helper let through {s}\n", .{@tagName(rule)});
+            return err;
+        };
+    }
+    // The helper may reach the system, and an `else` prong is the core's rule.
+    try testing.expect(!found.contains(.direct_os_call) and !found.contains(.io_import) and !found.contains(.else_prong));
+    try testing.expectEqual(Zone.helper, zoneOf("helper/agent.zig"));
+}
+
+test "the core and the protocol reach only the listed parts of std" {
+    const allowed =
+        \\const std = @import("std");
+        \\const zstd = std;
+        \\const mem = std.mem;
+        \\const Sha256 = std.crypto.hash.sha2.Sha256;
+        \\const testing = std.testing;
+        \\fn f(a: []const u8, b: []const u8, x: *u64) bool {
+        \\    std.debug.assert(a.len < std.math.maxInt(u32));
+        \\    zstd.crypto.secureZero(u8, std.mem.asBytes(x));
+        \\    _ = @field(std, "fmt").bufPrint;
+        \\    _ = std.ascii.isDigit(a[0]) and std.enums.values(enum { a }).len == 1;
+        \\    return mem.eql(u8, a, b) and @field(std, "debug").assert == std.debug.assert;
+        \\}
+        \\test "only tests name testing" {
+        \\    try testing.expect(true);
+        \\}
+        \\
+    ;
+    for ([_]Zone{ .core, .protocol }) |zone| {
+        var findings = try findingsIn(zone, plantedPath(zone), allowed);
+        defer findings.deinit(testing.allocator);
+        for (findings.items) |f| std.debug.print("unexpected in {s}: {s} at {d}\n", .{ @tagName(zone), @tagName(f.rule), f.line });
+        try testing.expectEqual(@as(usize, 0), findings.items.len);
+    }
+
+    // Each line is one way to reach past the list.
+    const refused = [_][:0]const u8{
+        "const std = @import(\"std\");\nconst J = std.json.Value;\n",
+        "const std = @import(\"std\");\nconst d = std.debug;\n",
+        "const std = @import(\"std\");\nconst p = std.debug.print;\n",
+        "const std = @import(\"std\");\nconst T = std.crypto.tls;\n",
+        "const std = @import(\"std\");\nconst P = @field(std, \"deb\" ++ \"ug\");\n",
+        "const std = @import(\"std\");\nconst S = @TypeOf(std);\n",
+        "const std = @import(\"std\");\nconst S = .{std};\n",
+        "const zstd = @import(\"std\");\nconst again = zstd;\nconst J = again.json;\n",
+        "const J = @import(\"std\").json;\n",
+        "const S = @TypeOf(@import(\"std\"));\n",
+        "const std = @import(\"std\");\nconst t = std.testing;\nfn f() void {\n    _ = t.allocator;\n}\n",
+    };
+    for (refused) |source| {
+        for ([_]Zone{ .core, .protocol }) |zone| {
+            var findings = try findingsIn(zone, plantedPath(zone), source);
+            defer findings.deinit(testing.allocator);
+            testing.expect(rulesOf(findings.items).contains(.std_unlisted)) catch |err| {
+                std.debug.print("not refused in {s}:\n{s}\n", .{ @tagName(zone), source });
+                return err;
+            };
+        }
+    }
+
+    // Elsewhere, `std` is held only to the rules of the place.
+    var loop = try findingsIn(.loop, "loop/x.zig", refused[0]);
+    defer loop.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), loop.items.len);
+}
+
+test "the core takes an optional as present and shifts at run time only in checked.zig" {
+    const source =
+        \\pub fn f(at: ?usize, x: *u64, n: u6) u64 {
+        \\    x.* <<= 1;
+        \\    return (@as(u64, at.?) << n) + (1 << 4) + std.math.shl(u64, 1, n);
+        \\}
+        \\const std = @import("std");
+        \\
+    ;
+    var core = try findingsOf("core.zig", source);
+    defer core.deinit(testing.allocator);
+    var unwraps: usize = 0;
+    var shifts: usize = 0;
+    for (core.items) |f| switch (f.rule) {
+        .unchecked_unwrap => unwraps += 1,
+        .unchecked_shift => shifts += 1,
+        else => {},
+    };
+    // `<<=`, `<<` on a value, and `std.math.shl`; `1 << 4` is a constant.
+    try testing.expectEqual(@as(usize, 1), unwraps);
+    try testing.expectEqual(@as(usize, 3), shifts);
+
+    var in_checked = try findingsOf("checked.zig", source);
+    defer in_checked.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), in_checked.items.len);
+
+    // The rules are the core's alone.
+    for ([_]Zone{ .protocol, .loop, .helper, .command }) |zone| {
+        var other = try findingsIn(zone, plantedPath(zone), source);
+        defer other.deinit(testing.allocator);
+        const found = rulesOf(other.items);
+        try testing.expect(!found.contains(.unchecked_unwrap) and !found.contains(.unchecked_shift));
+    }
+}
+
+test "the core and the protocol never import what writes record lines" {
+    try testing.expect(Checker.importsRecordEmitter("recorder"));
+    try testing.expect(Checker.importsRecordEmitter("engine"));
+    try testing.expect(Checker.importsRecordEmitter("../recorder/segment.zig"));
+    try testing.expect(Checker.importsRecordEmitter("../../loop/recording.zig"));
+    try testing.expect(Checker.importsRecordEmitter("../receipts/export.zig"));
+    try testing.expect(!Checker.importsRecordEmitter("ids.zig"));
+    try testing.expect(!Checker.importsRecordEmitter("../protocol/api.zig"));
+    try testing.expect(!Checker.importsRecordEmitter("build_options"));
+
+    const source = "const recorder = @import(\"recorder\");\n";
+    for ([_]Zone{ .core, .protocol }) |zone| {
+        var findings = try findingsIn(zone, plantedPath(zone), source);
+        defer findings.deinit(testing.allocator);
+        try testing.expect(rulesOf(findings.items).contains(.record_line_import));
+    }
+    // The loop writes record lines: importing the recorder is its work.
+    var loop = try findingsIn(.loop, "loop/x.zig", source);
+    defer loop.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), loop.items.len);
 }
 
 test "each place is held to its own list" {

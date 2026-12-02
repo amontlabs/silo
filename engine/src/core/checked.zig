@@ -1,4 +1,5 @@
-//! The one file of the core allowed to narrow an integer or to wrap. Everything else calls these.
+//! The one file of the core allowed to narrow an integer, to wrap or to take an optional as
+//! present. Everything else calls these.
 
 const std = @import("std");
 
@@ -28,6 +29,13 @@ pub fn narrow(comptime T: type, value: anytype) Overflow!T {
     return std.math.cast(T, value) orelse error.Overflow;
 }
 
+/// The value `value` holds, which the caller knows is there: a null breaks that assumption and
+/// stops, as `std.debug.assert` stops.
+pub fn present(value: anytype) @typeInfo(@TypeOf(value)).optional.child {
+    std.debug.assert(value != null);
+    return value.?;
+}
+
 /// The slot of `seq` in a ring of `capacity` slots. The result is always below `capacity`, so it
 /// fits in `usize`.
 pub fn ringSlot(seq: u64, comptime capacity: u64) usize {
@@ -45,4 +53,5 @@ test "narrow refuses what does not fit" {
     try std.testing.expectEqual(@as(u64, 7), addClamped(3, 4));
     try std.testing.expectEqual(@as(u64, 0), subClamped(3, 4));
     try std.testing.expectEqual(@as(u64, 1), subClamped(4, 3));
+    try std.testing.expectEqual(@as(u8, 7), present(@as(?u8, 7)));
 }
