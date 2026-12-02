@@ -239,6 +239,7 @@
         "link-channel-rule",
         "network-modes",
         "network-modes-v2",
+        "network-modes-v3",
         "which-process-holds-the-boundary",
         "guarantees-outside-the-computer",
         "ending-the-encrypted-connection",
