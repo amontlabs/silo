@@ -53,6 +53,9 @@ pub const Recording = struct {
     /// The counts of the sources that number their lines into a computer's scope, made when the
     /// first of them says hello (`countsFor`).
     counts: std.AutoArrayHashMapUnmanaged(u64, *ScopeCounts) = .empty,
+    /// While a secret of the state has no value in the vault, the lines of computers' sources
+    /// are refused (`VaultGate`). The runtime sets it after every start and every input.
+    gated: bool = false,
 
     pub const Options = struct {
         /// A segment is closed and the next one begun past this size: small, for a test that
@@ -215,7 +218,7 @@ pub const Recording = struct {
         if (self.counts.get(computer)) |c| return c;
         const scope = try self.scopeFor(computer);
         try self.counts.ensureUnusedCapacity(self.gpa, 1);
-        const c = try ScopeCounts.create(self.gpa, scope, self.filter());
+        const c = try ScopeCounts.create(self.gpa, scope, self.filter(), &self.gated);
         errdefer c.destroy(self.gpa);
         try c.log.recover(self.gpa, &c.counts);
         self.counts.putAssumeCapacity(computer, c);
@@ -469,12 +472,12 @@ pub const ScopeCounts = struct {
     /// A source with nothing to say heartbeats more often than this: past it, a silence.
     pub const silence_after_ns: u64 = 60 * std.time.ns_per_s;
 
-    fn create(gpa: std.mem.Allocator, scope: *recorder.Scope, filter: json.Filter) error{OutOfMemory}!*ScopeCounts {
+    fn create(gpa: std.mem.Allocator, scope: *recorder.Scope, filter: json.Filter, gate: *const bool) error{OutOfMemory}!*ScopeCounts {
         const c = try gpa.create(ScopeCounts);
         errdefer gpa.destroy(c);
         // A line's fields, read into values: several times the frame's size.
         c.fields = try gpa.alloc(u8, 8 * recorder.counts.frame_size_max);
-        c.log = .{ .scope = scope, .filter = filter };
+        c.log = .{ .scope = scope, .filter = filter, .gate = gate };
         c.counts = .init(&c.log, c.fields, silence_after_ns);
         return c;
     }

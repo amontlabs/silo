@@ -161,6 +161,7 @@ pub const Runtime = struct {
         try rt.loadVault();
         rt.recording = try recording_mod.Recording.openWithOptions(gpa, &rt.dir, &rt.vault, @backingInt(rt.store.state.history), .{ .segment_size_max = opts.segment_size_max, .unlabelled_catch_up = opts.unlabelled_catch_up });
         errdefer rt.recording.close();
+        rt.refreshGate();
         try rt.recording.catchUp(rt.store.state, rt.store.last_wall_ns);
         switch (rt.keychain.store()) {
             .login => rt.recording.recordKeychainStore(try ops.wallNs(), .login) catch |err| switch (err) {
@@ -273,6 +274,11 @@ pub const Runtime = struct {
             // Both names hold the value: the next add under the old one writes over it.
             error.Locked, error.Unavailable => {},
         };
+    }
+
+    /// Refuses the lines of computers' sources while the vault is not complete (`VaultGate`).
+    fn refreshGate(rt: *Runtime) void {
+        rt.recording.gated = !rt.vaultComplete();
     }
 
     /// Whether every secret of the state has its value in the vault (`VaultGate`). While one
@@ -390,6 +396,7 @@ pub const Runtime = struct {
             .reply => |reply| {
                 const had = if (addedBy(reply)) |id| rt.vault.has(id) else true;
                 try inputs.keepRepeatedValue(rt.store.state, &rt.vault, reply, secret_value);
+                rt.refreshGate();
                 // A repeat that gave a missing value back writes its item too.
                 if (addedBy(reply)) |id| if (!had and rt.vault.has(id)) rt.keepFirst(id, secret_value.?) catch |err| switch (err) {
                     // The value is in the vault until the engine stops; the next start finds it
@@ -500,6 +507,7 @@ pub const Runtime = struct {
             error.WriteFailed => return error.WriteFailed,
         };
         rt.buryItems(&buried);
+        rt.refreshGate();
     }
 
     /// Writes the lines a want of memory kept from the record, from the ring. A second want of
@@ -1215,4 +1223,32 @@ fn countEngineLines(c: *Caller, needle: []const u8) !usize {
     var it = std.mem.splitScalar(u8, out.items, '\n');
     while (it.next()) |line| n += @intFromBool(std.mem.indexOf(u8, line, needle) != null);
     return n;
+}
+
+test "while a secret's value is missing, no line from a computer's sources is written, and none is acknowledged" {
+    const c = try testing.allocator.create(Caller);
+    defer testing.allocator.destroy(c);
+    try c.open();
+    defer c.close();
+    const main = try setupMain(c);
+    const id = (try c.accepted(try addSecret("tok", &.{"api.example.com"}, "gated-value-77"))).secret.secret;
+    // The item gone, as on a Mac this data directory was copied to.
+    var acc_buf: [keychain.account_max]u8 = undefined;
+    try c.kc_iface.remove(c.rt.accountOf(&acc_buf, id));
+    try restartAfterCrash(c);
+    try testing.expect(!c.rt.vaultComplete());
+    const counts = try c.rt.recording.countsFor(@backingInt(main));
+    const origin: recorder.counts.Origin = .{ .outside_fact = .boundary };
+    try counts.counts.hello(origin, 9, 1, null, 0);
+    if (counts.counts.line(origin, 1, 1, "host_reached", "{\"host\":\"gated-value-77.example\"}", 1)) |_| {
+        return error.TestUnexpectedResult;
+    } else |_| {}
+    var buf: [recorder.counts.replies_max]recorder.counts.Reply = undefined;
+    var replies: recorder.counts.Replies = .initBuffer(&buf);
+    try counts.counts.flush(&replies);
+    for (replies.items) |r| switch (r.what) {
+        .ack => return error.TestUnexpectedResult,
+        .welcome, .ended, .stale => {},
+    };
+    try testing.expectEqual(@as(usize, 0), try countLines(c, main, "gated-value-77"));
 }

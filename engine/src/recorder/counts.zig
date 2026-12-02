@@ -652,10 +652,19 @@ fn valueReads(v: std.json.Value, depth: usize) bool {
 pub const ScopeLog = struct {
     scope: *recorder.Scope,
     filter: ?json.Filter,
+    /// While true, no line of a source is written (`VaultGate`): a secret's value is missing, so
+    /// the filter does not know all it must take out. The line is refused, never acknowledged,
+    /// and the source sends it again.
+    gate: ?*const bool = null,
 
-    pub const Error = recorder.AppendError || error{ClockFailed};
+    /// `VaultIncomplete`: the line was refused by `gate`.
+    pub const Error = recorder.AppendError || error{ ClockFailed, VaultIncomplete };
 
     pub fn write(self: *ScopeLog, e: Entry) Error!void {
+        switch (e) {
+            .line => if (self.gate) |g| if (g.*) return error.VaultIncomplete,
+            .open, .end, .gap, .lost, .silence => {},
+        }
         const now = try self.scope.ops.wallNs();
         // A scope's lines never go back in time, even when the wall clock does.
         const time_ns = @max(now, self.scope.last_time_ns orelse now);
