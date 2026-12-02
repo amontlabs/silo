@@ -247,9 +247,10 @@ pub const Moment = struct {
     /// The kernel's next number when the line was written: later than `kernel` while the guest
     /// ran on. Never a window's start.
     kernel_at_line: Number,
-    /// The last commit the disk source had delivered at the moment.
+    /// The last transaction the guest began before the moment. A fact of a later commit comes
+    /// after the moment, though the disk source may deliver a fact of an earlier one after it.
     commit: Tid,
-    /// The boundary's last number at the moment.
+    /// The boundary's last number at the moment: the boundary sees a packet as it passes.
     boundary: u64,
 };
 
