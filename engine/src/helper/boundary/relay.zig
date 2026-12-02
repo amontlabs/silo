@@ -849,6 +849,54 @@ fn tunnelFrames(client: *net.Stream, upstream: *net.Stream, up: ?*Tap, down: ?*T
     return null;
 }
 
+/// Whether a header's name is `want`, lower case, with `_` read as `-`.
+fn headerNameIs(name: []const u8, want: []const u8) bool {
+    if (name.len != want.len) return false;
+    for (name, want) |a, b| {
+        const folded = if (a == '_') '-' else std.ascii.toLower(a);
+        if (folded != b) return false;
+    }
+    return true;
+}
+
+/// `text` with its `%XX` escapes decoded, in `buf`. Null when it does not fit.
+fn percentDecoded(text: []const u8, buf: []u8) ?[]const u8 {
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) : (n += 1) {
+        if (n == buf.len) return null;
+        if (text[i] == '%' and i + 2 < text.len) {
+            const hi = std.fmt.charToDigit(text[i + 1], 16) catch {
+                buf[n] = text[i];
+                i += 1;
+                continue;
+            };
+            const lo = std.fmt.charToDigit(text[i + 2], 16) catch {
+                buf[n] = text[i];
+                i += 1;
+                continue;
+            };
+            buf[n] = hi * 16 + lo;
+            i += 3;
+        } else {
+            buf[n] = text[i];
+            i += 1;
+        }
+    }
+    return buf[0..n];
+}
+
+/// The password of `Authorization: Basic <base64 of user:password>`, in `buf`.
+fn basicPassword(scheme: []const u8, token: []const u8, buf: []u8) ?[]const u8 {
+    if (!std.ascii.eqlIgnoreCase(scheme, "basic")) return null;
+    const dec = std.base64.standard.Decoder;
+    const len = dec.calcSizeForSlice(token) catch return null;
+    if (len > buf.len) return null;
+    dec.decode(buf[0..len], token) catch return null;
+    const colon = std.mem.findScalar(u8, buf[0..len], ':') orelse return null;
+    return buf[colon + 1 .. len];
+}
+
 fn untilClose(kind: http1.BodyKind) bool {
     return switch (kind) {
         .until_close => true,
@@ -1095,16 +1143,17 @@ const Exchange = struct {
             .limited => config.Config.inList(self.applied.cfg.model_hosts, self.conn.host),
             .open, .closed => false,
         };
-        if (config.Config.inList(self.applied.cfg.model_hosts, self.conn.host)) {
-            if (self.foreignCredential(head, &request)) |place| {
-                var place_buf: [80]u8 = undefined;
-                if (read_first) {
-                    self.note("\"request-refused\",\"why\":\"foreign-credential\",\"place\":\"{s}\"", .{rec.esc(&place_buf, place)});
-                    self.answer("403 Forbidden", "a limited computer sends a model host no credential but its own");
-                    return false;
-                }
-                self.note("\"foreign-credential\",\"place\":\"{s}\"", .{rec.esc(&place_buf, place)});
+        // A credential of the program's own is noted on every host Silo reads
+        // (`foreign-credential-on-a-secret-host`), and refused only on a limited computer's
+        // model host.
+        if (self.foreignCredential(head, &request)) |place| {
+            var place_buf: [80]u8 = undefined;
+            if (read_first) {
+                self.note("\"request-refused\",\"why\":\"foreign-credential\",\"place\":\"{s}\"", .{rec.esc(&place_buf, place)});
+                self.answer("403 Forbidden", "a limited computer sends a model host no credential but its own");
+                return false;
             }
+            self.note("\"foreign-credential\",\"place\":\"{s}\"", .{rec.esc(&place_buf, place)});
         }
         if (read_first and request.fields.upgrade_websocket) {
             // Its messages would go on before they are read.
@@ -1376,46 +1425,53 @@ const Exchange = struct {
         return end;
     }
 
-    /// The headers and query parameters a credential sits in, whatever its format.
+    /// The headers and query parameters a credential sits in, whatever its format. A header's
+    /// name is compared with `_` read as `-`, as some servers read it.
     const credential_headers = [_][]const u8{ "authorization", "proxy-authorization", "x-api-key", "api-key", "x-goog-api-key" };
     const credential_params = [_][]const u8{ "key", "api_key", "apikey", "access_token", "token" };
     /// Cookies a host behind Cloudflare sets for bot management, which every program sends back:
     /// they sign nobody in.
     const benign_cookies = [_][]const u8{ "__cf_bm", "cf_clearance" };
 
-    /// Where the request carries a credential that is not this computer's: not a placeholder
-    /// of a secret this connection may swap here, and not a token of a subscription sign-in of
-    /// this computer on this host, which is known by its account since its token is renewed.
-    /// Null when it carries none.
+    /// Where the request carries a credential that is not this computer's: not exactly a
+    /// placeholder of a secret this connection may swap here, and not a token of a subscription
+    /// sign-in of this computer on this host, which is known by its account since its token is
+    /// renewed. Null when it carries none.
     fn foreignCredential(self: *Exchange, head: []const u8, request: *const http1.Request) ?[]const u8 {
         for (request.headers()) |h| {
             const name = h.name.of(head);
             for (credential_headers) |c_name| {
-                if (!std.ascii.eqlIgnoreCase(name, c_name)) continue;
-                if (!self.ownCredential(h.value.of(head))) return name;
+                if (!headerNameIs(name, c_name)) continue;
+                if (!self.ownCredential(h.value.of(head))) return c_name;
             }
-            if (std.ascii.eqlIgnoreCase(name, "cookie")) {
-                var cookies = std.mem.splitScalar(u8, h.value.of(head), ';');
+            if (headerNameIs(name, "cookie")) {
+                // Some readers split cookies on `,` as well as `;`: each piece is one.
+                var cookies = std.mem.tokenizeAny(u8, h.value.of(head), ";,");
                 while (cookies.next()) |pair| {
                     const cookie = std.mem.trim(u8, pair, " \t");
                     if (cookie.len == 0) continue;
                     const eq = std.mem.findScalar(u8, cookie, '=') orelse cookie.len;
                     const benign = for (benign_cookies) |b| {
-                        if (std.mem.eql(u8, cookie[0..eq], b)) break true;
+                        if (std.mem.eql(u8, std.mem.trim(u8, cookie[0..eq], " \t"), b)) break true;
                     } else false;
                     if (benign) continue;
                     if (!self.ownCredential(cookie[@min(eq + 1, cookie.len)..])) return "cookie";
                 }
             }
         }
-        const path = request.path.of(head);
-        const q = std.mem.findScalar(u8, path, '?') orelse return null;
-        var params = std.mem.splitScalar(u8, path[q + 1 ..], '&');
+        const query = if (request.query) |q| q.of(head) else return null;
+        var params = std.mem.tokenizeAny(u8, query, "&;");
         while (params.next()) |param| {
-            const eq = std.mem.findScalar(u8, param, '=') orelse continue;
+            const eq = std.mem.findScalar(u8, param, '=') orelse param.len;
+            var name_buf: [64]u8 = undefined;
+            // A name written with escapes is the name it decodes to; one too long to be a
+            // credential's is none of them.
+            const name = percentDecoded(param[0..eq], &name_buf) orelse continue;
             for (credential_params) |p_name| {
-                if (!std.ascii.eqlIgnoreCase(param[0..eq], p_name)) continue;
-                if (!self.ownCredential(param[eq + 1 ..])) return "query";
+                if (!std.ascii.eqlIgnoreCase(name, p_name)) continue;
+                var value_buf: [512]u8 = undefined;
+                const value = percentDecoded(param[@min(eq + 1, param.len)..], &value_buf) orelse return "query";
+                if (!self.ownCredential(value)) return "query";
             }
         }
         return null;
@@ -1423,12 +1479,23 @@ const Exchange = struct {
 
     fn ownCredential(self: *Exchange, value: []const u8) bool {
         const host = self.conn.host;
+        const trimmed = std.mem.trim(u8, value, " \t");
+        // The value whole, or the token after a scheme (`Bearer <token>`), or the password of
+        // Basic: exactly a placeholder, never one among other bytes.
+        const sp = std.mem.findScalar(u8, trimmed, ' ');
+        const token = if (sp) |i| std.mem.trimStart(u8, trimmed[i + 1 ..], " ") else trimmed;
+        var basic_buf: [512]u8 = undefined;
+        const password: ?[]const u8 = if (sp) |i| basicPassword(trimmed[0..i], token, &basic_buf) else null;
+        defer std.crypto.secureZero(u8, &basic_buf);
         for (self.secrets) |s| {
             if (!self.applied.cfg.holds(s) or !config.Config.inList(s.hosts, host)) continue;
-            if (std.mem.find(u8, value, s.placeholder) != null) return true;
+            if (std.mem.eql(u8, trimmed, s.placeholder) or std.mem.eql(u8, token, s.placeholder)) return true;
+            if (password) |p| {
+                if (std.mem.eql(u8, p, s.placeholder)) return true;
+            }
         }
         const d = self.conn.shared.decoders orelse return false;
-        const account = d.accountOf(host, value) orelse return false;
+        const account = d.accountOf(host, trimmed) orelse return false;
         for (self.applied.cfg.subscriptions) |sub| {
             if (std.ascii.eqlIgnoreCase(sub.host, host) and std.mem.eql(u8, sub.account, account)) return true;
         }
@@ -2294,6 +2361,14 @@ test "a limited computer sends a model host no credential but its own" {
         .{ .request = modelGet("authorization: Bearer foreign-token-xyz\r\n"), .sent = false },
         .{ .request = modelGet("authorization: Bearer acct-7.renewed\r\n"), .sent = false },
         .{ .request = modelGet("cookie: session=foreign-cookie-xyz\r\n"), .sent = false },
+        // A key in the query, as Gemini takes one, and the forms that would hide one.
+        .{ .request = "GET /v1beta/models/gemini-x:generateContent?alt=sse&key=AIzaFOREIGN HTTP/1.1\r\nHost: api.anthropic.com\r\n\r\n", .sent = false },
+        .{ .request = "GET /v1/models?%6Bey=AIzaFOREIGN HTTP/1.1\r\nHost: api.anthropic.com\r\n\r\n", .sent = false },
+        .{ .request = modelGet("cookie: __cf_bm=abc, sessionKey=foreign-cookie-xyz\r\n"), .sent = false },
+        .{ .request = modelGet("cookie: a=PH-ant-0123456789abcd, sessionKey=foreign-cookie-xyz\r\n"), .sent = false },
+        .{ .request = modelGet("x_api_key: foreign-token-xyz\r\n"), .sent = false },
+        // A placeholder among other bytes is not the placeholder.
+        .{ .request = modelGet("authorization: Bearer foreign-PH-ant-0123456789abcd\r\n"), .sent = false },
         .{ .request = modelGet("x-api-key: PH-ant-0123456789abcd\r\n"), .sent = true },
         // The subscription of this computer, known by its account through each renewal.
         .{ .request = modelGet("authorization: Bearer acct-42.first\r\n"), .sent = true },
@@ -2311,8 +2386,10 @@ test "a limited computer sends a model host no credential but its own" {
     const lines = try h.lines();
     try testing.expect(std.mem.find(u8, lines, "\"why\":\"foreign-credential\",\"place\":\"authorization\"") != null);
     try testing.expect(std.mem.find(u8, lines, "\"why\":\"foreign-credential\",\"place\":\"cookie\"") != null);
+    try testing.expect(std.mem.find(u8, lines, "\"why\":\"foreign-credential\",\"place\":\"query\"") != null);
+    try testing.expect(std.mem.find(u8, lines, "\"why\":\"foreign-credential\",\"place\":\"x-api-key\"") != null);
     // The record names where a credential was, never its bytes.
-    for ([_][]const u8{ "foreign-token-xyz", "foreign-cookie-xyz", "acct-7", "acct-42", "VAL-ant" }) |bytes| {
+    for ([_][]const u8{ "foreign-token-xyz", "foreign-cookie-xyz", "acct-7", "acct-42", "VAL-ant", "AIzaFOREIGN" }) |bytes| {
         try testing.expect(std.mem.find(u8, lines, bytes) == null);
     }
 }
@@ -2330,4 +2407,37 @@ test "an open computer's foreign credential on a model host goes on, and is reco
     const lines = try h.lines();
     try testing.expect(std.mem.find(u8, lines, "\"kind\":\"foreign-credential\",\"place\":\"authorization\"") != null);
     try testing.expect(std.mem.find(u8, lines, "foreign-token-xyz") == null);
+}
+
+test "an open computer's key in the query of a model call goes on, and is recorded" {
+    const h = try Harness.create(modelPolicy("open"), FakeDecoders.decoders());
+    defer h.destroy();
+    var hb: [4096]u8 = undefined;
+    var pb: [4096]u8 = undefined;
+    const t = try TestConn.open(h, "api.anthropic.com");
+    defer t.close();
+    const got = try t.once("GET /v1beta/models/gemini-x:generateContent?key=AIzaFOREIGN HTTP/1.1\r\nHost: api.anthropic.com\r\n\r\n", &hb, &pb);
+    try testing.expect(got.host.len > 0);
+    const lines = try h.lines();
+    try testing.expect(std.mem.find(u8, lines, "\"kind\":\"foreign-credential\",\"place\":\"query\"") != null);
+    try testing.expect(std.mem.find(u8, lines, "AIzaFOREIGN") == null);
+}
+
+test "a credential of the program's own on a host that is no model host goes on, and is recorded" {
+    for ([_][]const u8{ "limited", "open" }) |mode| {
+        const text = try std.fmt.allocPrint(testing.allocator, "{{\"computer\":\"c1\",\"epoch\":1,\"mode\":\"{s}\",\"read\":[\"api.github.com\"],\"roots\":\"r\"}}", .{mode});
+        defer testing.allocator.free(text);
+        const h = try Harness.create(text, null);
+        defer h.destroy();
+        var hb: [4096]u8 = undefined;
+        var pb: [4096]u8 = undefined;
+        const t = try TestConn.open(h, "api.github.com");
+        defer t.close();
+        const got = try t.once("GET /user HTTP/1.1\r\nHost: api.github.com\r\nAuthorization: Bearer ghp_FOREIGN\r\n\r\n", &hb, &pb);
+        try testing.expect(std.mem.find(u8, got.host, "Bearer ghp_FOREIGN") != null);
+        try testing.expect(std.mem.endsWith(u8, got.program, "ok"));
+        const lines = try h.lines();
+        try testing.expect(std.mem.find(u8, lines, "\"kind\":\"foreign-credential\",\"place\":\"authorization\"") != null);
+        try testing.expect(std.mem.find(u8, lines, "ghp_FOREIGN") == null);
+    }
 }
