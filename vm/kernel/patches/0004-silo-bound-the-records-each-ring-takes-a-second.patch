@@ -1,0 +1,161 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Silo <silo@localhost>
+Date: Wed, 2 Dec 2026 20:18:48 +0100
+Subject: [PATCH 3/7] silo: bound the records each ring takes a second
+
+Nothing bounded how many records the guest makes: a flood of file changes
+by an ordinary user wrote 1.77 million records a second, and the host kept
+whatever it drained. Each ring now takes at most silo_rate records (100,000
+by default, 0 for no bound) in each window of 2^30 ns. Past it, records are
+dropped as when the ring is full, so the gap's place and count are exact;
+drops_rate and the per-CPU over_rate counters say how many were dropped
+for the rate.
+---
+ security/silo/silo.c | 67 ++++++++++++++++++++++++++++++++++++--------
+ 1 file changed, 56 insertions(+), 11 deletions(-)
+
+diff --git a/security/silo/silo.c b/security/silo/silo.c
+index 2d34c71..367fd19 100644
+--- a/security/silo/silo.c
++++ b/security/silo/silo.c
+@@ -9,8 +9,8 @@
+  *   0       control (struct silo_ctl): magic "SILORNG3", version, record size, ring count, the
+  *           counter blocks' count and size, the coalescing mode, the boot's epoch and the
+  *           monotonic clock at that moment, the limits on text, each ring's data offset and
+- *           slot count; at 512 and 1024 each ring's head, drop counters and tail (written by the
+- *           host only), each on a cache line of its own
++ *           slot count, the rate; at 512 and 1024 each ring's head, drop counters and tail
++ *           (written by the host only), each on a cache line of its own
+  *   4096    64 blocks of 512 bytes of counters, one per CPU (CPU number modulo 64)
+  *   65536   ring 0, the process ring: the largest power of two of 64-byte records that fits in a
+  *           quarter of what follows the header; then ring 1, the file and socket ring: the
+@@ -144,8 +144,8 @@
+ struct silo_ring_ctl {
+ 	atomic64_t head;		/* sequence number | drops << 32 | generation << 56 */
+ 	u8 pad0[120];
+-	atomic64_t drops_total;		/* records lost because the ring was full */
+-	u64 unused;
++	atomic64_t drops_total;		/* records lost because the ring was full or past its rate */
++	atomic64_t drops_rate;		/* those lost because the ring was past its rate */
+ 	u8 pad1[112];
+ 	u64 tail;			/* written by the host only */
+ 	u8 pad2[248];
+@@ -166,7 +166,8 @@ struct silo_ctl {
+ 	u64 data_off[SILO_RINGS];
+ 	u64 nslots[SILO_RINGS];
+ 	u32 rawblk;			/* whether raw block writes are reported */
+-	u8 pad[512 - 92];
++	u32 rate;			/* records a ring takes in a window of 2^30 ns; 0: no bound */
++	u8 pad[512 - 96];
+ 	struct silo_ring_ctl ring[SILO_RINGS];
+ };
+ 
+@@ -177,7 +178,8 @@ struct silo_stat {
+ 	atomic64_t max_fill[SILO_RINGS]; /* the most slots in use a producer on this CPU saw */
+ 	atomic64_t argv_cut;		/* execs whose arguments were cut */
+ 	atomic64_t argv_fault;		/* execs whose arguments could not be read */
+-	u64 pad[25];
++	atomic64_t over_rate[SILO_RINGS]; /* records dropped on this CPU past the ring's rate */
++	u64 pad[23];
+ };
+ 
+ struct silo_rec {
+@@ -246,6 +248,15 @@ static unsigned int silo_coalesce __ro_after_init = 1;
+ static unsigned int silo_argv_max __ro_after_init = 1024;
+ static bool silo_names __ro_after_init = true;
+ static bool silo_rawblk __ro_after_init = true;
++/*
++ * Records each ring takes in a window of 2^30 ns (about a second); past them the window's records
++ * are dropped as when the ring is full, so the host sees exactly where. The guest decides how
++ * much it does, and root in it can produce records far faster than the host should keep them:
++ * this bounds what the host drains, before its own budget for the computer.
++ */
++static unsigned int silo_rate __ro_after_init = 100000;
++/* Per ring: the current window's number << 32 | the records taken in it. */
++static atomic64_t silo_rate_state[SILO_RINGS];
+ /* Serials given so far: counted in 64 bits, so the count itself never wraps within a boot. */
+ static atomic64_t silo_serial = ATOMIC64_INIT(0);
+ /* Text built before it is written: an exec's arguments, a rename's two names. */
+@@ -283,6 +294,12 @@ static int __init silo_rawblk_setup(char *str)
+ }
+ __setup("silo_rawblk=", silo_rawblk_setup);
+ 
++static int __init silo_rate_setup(char *str)
++{
++	return kstrtouint(str, 0, &silo_rate) == 0;
++}
++__setup("silo_rate=", silo_rate_setup);
++
+ static __always_inline struct silo_task *silo_task(const struct task_struct *t)
+ {
+ 	return t->security ? t->security + silo_blob_sizes.lbs_task : NULL;
+@@ -362,6 +379,24 @@ static bool silo_reserve(atomic64_t *head, u64 tail, u64 size, u32 n, bool refus
+ 	}
+ }
+ 
++/*
++ * Takes @n records from a budget of @limit a window, whose state is @state, in window @window.
++ * False when they do not fit: nothing is taken.
++ */
++static bool silo_rate_take(atomic64_t *state, u32 window, u32 n, u32 limit)
++{
++	s64 old = atomic64_read(state), new;
++	u32 used;
++
++	do {
++		used = (u32)((u64)old >> 32) == window ? (u32)old : 0;
++		if (n > limit - min(used, limit))
++			return false;
++		new = (s64)((u64)window << 32 | (used + n));
++	} while (!atomic64_try_cmpxchg(state, &old, new));
++	return true;
++}
++
+ /* The sequence number a ring's next record will have. */
+ static __always_inline u32 silo_head_seq(unsigned int ring)
+ {
+@@ -379,12 +414,21 @@ static void silo_emit_text(unsigned int ring, struct silo_rec *r, const u8 *text
+ 	struct silo_stat *st;
+ 	struct silo_res res;
+ 
++	bool over;
++
+ 	r->flags |= n << SILO_PIECES_SHIFT;
+ 	preempt_disable_notrace();
+ 	st = silo_stat();
+-	if (!silo_reserve(&rc->head, READ_ONCE(rc->tail), silo_mask[ring] + 1, 1 + n, false,
++	over = silo_rate && !silo_rate_take(&silo_rate_state[ring],
++					    (u32)(ktime_get_mono_fast_ns() >> 30), 1 + n, silo_rate);
++	if (!silo_reserve(&rc->head, READ_ONCE(rc->tail), silo_mask[ring] + 1, 1 + n, over,
+ 			  &res)) {
+-		atomic64_add(1 + n, &st->full[ring]);
++		if (over) {
++			atomic64_add(1 + n, &st->over_rate[ring]);
++			atomic64_add(1 + n, &rc->drops_rate);
++		} else {
++			atomic64_add(1 + n, &st->full[ring]);
++		}
+ 		atomic64_add(1 + n, &rc->drops_total);
+ 		goto out;
+ 	}
+@@ -961,6 +1005,7 @@ static int __init silo_ring_init(void)
+ 	ctl->argv_max = silo_argv_max;
+ 	ctl->names = silo_names;
+ 	ctl->rawblk = silo_rawblk;
++	ctl->rate = silo_rate;
+ 	ctl->data_off[SILO_RING_PROC] = SILO_DATA_OFF;
+ 	ctl->nslots[SILO_RING_PROC] = n0;
+ 	ctl->data_off[SILO_RING_FILE] = SILO_DATA_OFF + n0 * rec;
+@@ -977,9 +1022,9 @@ static int __init silo_ring_init(void)
+ 
+ 	smp_store_release(&ctl->magic, SILO_MAGIC);
+ 	static_branch_enable(&silo_ring_on);
+-	pr_info("silo: reporting into rings of %llu and %llu records at %pa, coalescing %u, arguments %u bytes%s%s\n",
+-		n0, n1, &res.start, silo_coalesce, silo_argv_max, silo_names ? ", names" : "",
+-		silo_rawblk ? ", raw block writes" : "");
++	pr_info("silo: reporting into rings of %llu and %llu records at %pa, coalescing %u, arguments %u bytes, %u records a ring a window%s%s\n",
++		n0, n1, &res.start, silo_coalesce, silo_argv_max, silo_rate,
++		silo_names ? ", names" : "", silo_rawblk ? ", raw block writes" : "");
+ 	return 0;
+ }
+ core_initcall(silo_ring_init);

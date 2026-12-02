@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Silo <silo@localhost>
+Date: Wed, 2 Dec 2026 20:17:52 +0100
+Subject: [PATCH 1/7] silo: count process serials in 64 bits and never give one
+ twice
+
+The serial counter was 32 bits, so after 2^32 processes a serial was given
+again, and a process of one run could take the serial of another run's
+launch. The counter is now 64 bits. Records still carry 32 bits: a process
+past 2^32 - 1 gets 0, no serial, which the host reads as a gap in the chain
+of creators.
+---
+ security/silo/silo.c | 19 ++++++++++++++++---
+ 1 file changed, 16 insertions(+), 3 deletions(-)
+
+diff --git a/security/silo/silo.c b/security/silo/silo.c
+index 28f87e7..b4653a4 100644
+--- a/security/silo/silo.c
++++ b/security/silo/silo.c
+@@ -58,7 +58,9 @@
+  * Addresses keep their network byte order in memory; ports are in host order. pser is a process
+  * serial number given at fork, never reused within a boot: the creator chain (pser of a fork's
+  * creator) is how the host finds which run a process belongs to, whatever reparenting or cgroup
+- * moves happen later. A piece (struct silo_piece): commit, kind 31, flags (index | bytes << 8),
++ * moves happen later. Serials start at 1; a process created after the 2^32 - 1st of the boot
++ * gets 0, no serial, and so do the processes it creates as their creator's: the host reads 0 as
++ * a gap in the chain of creators. A piece (struct silo_piece): commit, kind 31, flags (index | bytes << 8),
+  * drops 0, then 48 bytes of text. The text of create, link, unlink and rename_over is the
+  * entry's name; of rename, the new name, a NUL, the old name, a NUL and the old directory's
+  * inode number (8 bytes); of exec, the arguments as the program's stack holds them. mmap_shared's
+@@ -231,7 +233,8 @@ static unsigned int silo_coalesce __ro_after_init = 1;
+ static unsigned int silo_argv_max __ro_after_init = 1024;
+ static bool silo_names __ro_after_init = true;
+ static bool silo_rawblk __ro_after_init = true;
+-static atomic_t silo_serial = ATOMIC_INIT(0);
++/* Serials given so far: counted in 64 bits, so the count itself never wraps within a boot. */
++static atomic64_t silo_serial = ATOMIC64_INIT(0);
+ /* Text built before it is written: an exec's arguments, a rename's two names. */
+ static DEFINE_PER_CPU(u8 [SILO_ARGV_MAX], silo_argv_buf);
+ 
+@@ -735,6 +738,16 @@ void __silo_exit(struct task_struct *p)
+ 	silo_emit(SILO_RING_PROC, &r);
+ }
+ 
++/*
++ * The serial a record carries for the @n-th process of the boot. Records carry 32 bits: past
++ * them a process gets 0, no serial, which the host reads as a gap in the chain of creators and
++ * never as another process, so a serial is never given twice.
++ */
++static __always_inline u32 silo_serial_of(s64 n)
++{
++	return n > 0 && n <= U32_MAX ? (u32)n : 0;
++}
++
+ /*
+  * Each process gets a serial number when it is created, and remembers the serial number of the
+  * process that created it; a thread takes its process's. The blob is zeroed when allocated.
+@@ -749,7 +762,7 @@ static int silo_task_alloc(struct task_struct *task, unsigned long clone_flags)
+ 		t->pser = c ? c->pser : 0;
+ 		t->cpser = c ? c->cpser : 0;
+ 	} else {
+-		t->pser = atomic_inc_return(&silo_serial);
++		t->pser = silo_serial_of(atomic64_inc_return(&silo_serial));
+ 		t->cpser = c ? c->pser : 0;
+ 	}
+ 	return 0;

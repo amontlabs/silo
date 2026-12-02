@@ -1,0 +1,243 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Silo <silo@localhost>
+Date: Wed, 2 Dec 2026 20:20:12 +0100
+Subject: [PATCH 6/7] silo: report the start of a trace and writes into another
+ process's memory
+
+A process that traces another, or writes into its memory, can make it do
+what it likes with no report naming the writer. A successful PTRACE_ATTACH,
+PTRACE_SEIZE or PTRACE_TRACEME is now reported with tracer and tracee, and
+so is each process_vm_writev() and write to /proc/PID/mem that wrote bytes,
+with the writer, the target and how many bytes.
+---
+ fs/proc/base.c         |  9 ++++++++
+ include/linux/silo.h   | 36 +++++++++++++++++++++++++++++++
+ kernel/ptrace.c        |  3 +++
+ mm/process_vm_access.c |  3 +++
+ security/silo/silo.c   | 48 ++++++++++++++++++++++++++++++++++++++++--
+ 5 files changed, 97 insertions(+), 2 deletions(-)
+
+diff --git a/fs/proc/base.c b/fs/proc/base.c
+index 427fb5a..a1e9d8c 100644
+--- a/fs/proc/base.c
++++ b/fs/proc/base.c
+@@ -101,6 +101,7 @@
+ #include <trace/events/oom.h>
+ #include "internal.h"
+ #include "fd.h"
++#include <linux/silo.h>
+ 
+ #include "../../lib/kstrtox.h"
+ 
+@@ -928,6 +929,14 @@ static ssize_t mem_rw(struct file *file, char __user *buf,
+ 	*ppos = addr;
+ 
+ 	mmput(mm);
++	if (write && copied > 0) {
++		struct task_struct *task = get_proc_task(file_inode(file));
++
++		if (task) {
++			silo_mem_write(task, copied, SILO_MEM_PROC);
++			put_task_struct(task);
++		}
++	}
+ free:
+ 	free_page((unsigned long) page);
+ 	return copied;
+diff --git a/include/linux/silo.h b/include/linux/silo.h
+index 5bba9a3..63ac400 100644
+--- a/include/linux/silo.h
++++ b/include/linux/silo.h
+@@ -46,6 +46,9 @@ enum silo_kind {
+ 	SILO_BLKWRITE = 20,	/* a block device was written, discarded or zeroed by a process */
+ 	SILO_RAWSOCK = 21,	/* a raw or packet socket was created */
+ 	SILO_UDP_SEND = 22,	/* a UDP socket sent its first datagram from its source port */
++	/* ring 0 */
++	SILO_PTRACE = 23,	/* a process began tracing another */
++	SILO_MEMWRITE = 24,	/* a process wrote another's memory */
+ 	/* either ring: 48 bytes of the text of the record before it */
+ 	SILO_PIECE = 31,
+ };
+@@ -69,6 +72,19 @@ enum silo_blk_op {
+ 	SILO_BLK_PUNCH = 4,		/* fallocate(FALLOC_FL_PUNCH_HOLE) */
+ };
+ 
++/* ptrace's aux32: how the tracing began. */
++enum silo_trace_how {
++	SILO_TRACE_ATTACH = 1,		/* PTRACE_ATTACH */
++	SILO_TRACE_SEIZE = 2,		/* PTRACE_SEIZE */
++	SILO_TRACE_ME = 3,		/* PTRACE_TRACEME: the tracee asked its parent to trace it */
++};
++
++/* memwrite's aux32: how the memory was written. */
++enum silo_mem_how {
++	SILO_MEM_VM_WRITEV = 1,		/* process_vm_writev() */
++	SILO_MEM_PROC = 2,		/* a write to /proc/PID/mem */
++};
++
+ /* What the boundary's driver keeps of a packet before handing it to the device. */
+ struct silo_pkt {
+ 	u8 v6;
+@@ -102,6 +118,23 @@ void __silo_blk_change(struct block_device *bdev, loff_t pos, u64 len, unsigned
+ void __silo_fork(struct task_struct *parent, struct task_struct *child);
+ void __silo_exec(struct task_struct *p, pid_t old_pid, struct linux_binprm *bprm);
+ void __silo_exit(struct task_struct *p);
++void __silo_ptrace(struct task_struct *tracer, struct task_struct *tracee, unsigned int how);
++void __silo_mem_write(struct task_struct *target, u64 len, unsigned int how);
++
++/* Once the tracing has begun. */
++static __always_inline void silo_ptrace(struct task_struct *tracer, struct task_struct *tracee,
++					unsigned int how)
++{
++	if (static_branch_likely(&silo_ring_on))
++		__silo_ptrace(tracer, tracee, how);
++}
++
++/* Once @len bytes of @target's memory were written by the current task. */
++static __always_inline void silo_mem_write(struct task_struct *target, u64 len, unsigned int how)
++{
++	if (static_branch_likely(&silo_ring_on) && len)
++		__silo_mem_write(target, len, how);
++}
+ 
+ /*
+  * Process starts, execs and exits: called where the sched_process_fork, _exec and _exit
+@@ -250,6 +283,9 @@ static inline void silo_blk_write(struct block_device *bdev, loff_t pos, size_t
+ static inline void silo_fork(struct task_struct *parent, struct task_struct *child) {}
+ static inline void silo_exec(struct task_struct *p, pid_t old_pid, struct linux_binprm *bprm) {}
+ static inline void silo_exit(struct task_struct *p) {}
++static inline void silo_ptrace(struct task_struct *tracer, struct task_struct *tracee,
++			       unsigned int how) {}
++static inline void silo_mem_write(struct task_struct *target, u64 len, unsigned int how) {}
+ #endif
+ 
+ #if defined(CONFIG_SECURITY_SILO) && IS_BUILTIN(CONFIG_EXT4_FS)
+diff --git a/kernel/ptrace.c b/kernel/ptrace.c
+index 2fe09bb..ca8bed6 100644
+--- a/kernel/ptrace.c
++++ b/kernel/ptrace.c
+@@ -33,6 +33,7 @@
+ #include <linux/sched/signal.h>
+ #include <linux/minmax.h>
+ #include <linux/syscall_user_dispatch.h>
++#include <linux/silo.h>
+ 
+ #include <asm/syscall.h>	/* for syscall_get_* */
+ 
+@@ -484,6 +485,7 @@ static int ptrace_attach(struct task_struct *task, long request,
+ 	 */
+ 	wait_on_bit(&task->jobctl, JOBCTL_TRAPPING_BIT, TASK_KILLABLE);
+ 	proc_ptrace_connector(task, PTRACE_ATTACH);
++	silo_ptrace(current, task, seize ? SILO_TRACE_SEIZE : SILO_TRACE_ATTACH);
+ 
+ 	return 0;
+ }
+@@ -510,6 +512,7 @@ static int ptrace_traceme(void)
+ 		if (!ret && !(current->real_parent->flags & PF_EXITING)) {
+ 			current->ptrace = PT_PTRACED;
+ 			ptrace_link(current, current->real_parent);
++			silo_ptrace(current->real_parent, current, SILO_TRACE_ME);
+ 		}
+ 	}
+ 	write_unlock_irq(&tasklist_lock);
+diff --git a/mm/process_vm_access.c b/mm/process_vm_access.c
+index 656d3e8..1bdb571 100644
+--- a/mm/process_vm_access.c
++++ b/mm/process_vm_access.c
+@@ -14,6 +14,7 @@
+ #include <linux/ptrace.h>
+ #include <linux/slab.h>
+ #include <linux/syscalls.h>
++#include <linux/silo.h>
+ 
+ /**
+  * process_vm_rw_pages - read/write pages from task specified
+@@ -225,6 +226,8 @@ static ssize_t process_vm_rw_core(pid_t pid, struct iov_iter *iter,
+ 	   we return the error code */
+ 	if (total_len)
+ 		rc = total_len;
++	if (vm_write)
++		silo_mem_write(task, total_len, SILO_MEM_VM_WRITEV);
+ 
+ 	mmput(mm);
+ 
+diff --git a/security/silo/silo.c b/security/silo/silo.c
+index daf3db5..2832a86 100644
+--- a/security/silo/silo.c
++++ b/security/silo/silo.c
+@@ -16,7 +16,8 @@
+  *           quarter of what follows the header; then ring 1, the file and socket ring: the
+  *           largest power of two of records that fits in the rest
+  *
+- * Ring 0 holds process starts, execs with their arguments, exits and cgroup moves; ring 1 holds
++ * Ring 0 holds process starts, execs with their arguments, exits, cgroup moves, the start of a
++ * trace and a write into another process's memory; ring 1 holds
+  * file changes, syncs, connects, packets and raw block writes. Each ring numbers its records on
+  * its own, so a flood of file changes that fills ring 1 costs ring 0 nothing, and a process's
+  * line of creators stays whole.
+@@ -50,6 +51,11 @@
+  *                                                                                                          length << 32
+  *   exit          the task              start time      tgid         0           0            exit code    0
+  *   cgroup        moved task            from cgroup     moved tgid   mover pser  mover pid    0            to cgroup
++ *   ptrace        the tracer            tracee's start  tracee tgid  tracee      tracee pid   how (enum    0
++ *                                       time                         pser                     silo_trace_
++ *                                                                                             how)
++ *   memwrite      the writer            target's start  target tgid  target      target pid   how (enum    bytes
++ *                                       time                         pser                     silo_mem_how) written
+  *   file kinds    the task              ino             gen          jbd2 tid    dev          nlink after  directory ino
+  *   setattr       the task              ino             gen          jbd2 tid    dev          ia_valid     mode | size
+  *                                                                                                          << 16
+@@ -84,7 +90,8 @@
+  * aux32 is the protection, setattr's the attributes changed.
+  *
+  * Hooks: where the sched_process_fork, _exec and _exit tracepoints fire (direct calls, so no
+- * tracing needs to be built in); the LSM's task_alloc for the serial numbers; cgroup_migrate_execute() for cgroup moves; the VFS notification points after each
++ * tracing needs to be built in); a successful ptrace attach, seize or traceme; process_vm_writev()
++ * and writes to /proc/PID/mem; the LSM's task_alloc for the serial numbers; cgroup_migrate_execute() for cgroup moves; the VFS notification points after each
+  * namespace change, write and attribute change (include/linux/fsnotify.h); do_page_mkwrite();
+  * vfs_fsync_range(); tcp_connect(); udp_sendmsg(); the boundary's driver (virtio_net's start_xmit()); the block
+  * devices' write_iter, discard, secure erase and zero-out ioctls, io_uring discard command and
+@@ -881,6 +888,43 @@ void __silo_exit(struct task_struct *p)
+ 	silo_emit(SILO_RING_PROC, &r);
+ }
+ 
++/*
++ * A process began tracing another: from then on it can change the tracee's memory and registers
++ * with no further report, so the host treats what the tracee does as done by the tracer too.
++ */
++void __silo_ptrace(struct task_struct *tracer, struct task_struct *tracee, unsigned int how)
++{
++	struct silo_rec r = {
++		.kind = SILO_PTRACE,
++		.pid = tracer->pid,
++		.pser = silo_pser(tracer),
++		.ino = tracee->start_time,
++		.gen = tracee->tgid,
++		.tid = silo_pser(tracee),
++		.dev = tracee->pid,
++		.aux32 = how,
++	};
++
++	silo_emit(SILO_RING_PROC, &r);
++}
++
++/* The current task wrote @len bytes into @target's memory. */
++void __silo_mem_write(struct task_struct *target, u64 len, unsigned int how)
++{
++	struct silo_rec r = {
++		.kind = SILO_MEMWRITE,
++		.ino = target->start_time,
++		.gen = target->tgid,
++		.tid = silo_pser(target),
++		.dev = target->pid,
++		.aux32 = how,
++		.aux = len,
++	};
++
++	silo_actor(&r);
++	silo_emit(SILO_RING_PROC, &r);
++}
++
+ /*
+  * The serial a record carries for the @n-th process of the boot. Records carry 32 bits: past
+  * them a process gets 0, no serial, which the host reads as a gap in the chain of creators and

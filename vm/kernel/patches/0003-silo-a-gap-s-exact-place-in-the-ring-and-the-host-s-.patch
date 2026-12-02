@@ -1,0 +1,270 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Silo <silo@localhost>
+Date: Wed, 2 Dec 2026 20:18:28 +0100
+Subject: [PATCH 2/7] silo: a gap's exact place in the ring, and the host's
+ generation on each record
+
+A producer that found a ring full added to a drop counter that the next
+record written took, and that record could have reserved its slot before
+the drops: a gap's count was exact, its place was not.
+
+Each ring's head is now one word holding the next sequence number (32
+bits), the records dropped since the last reservation (24 bits) and a
+generation (8 bits). A drop adds to head's count with the same
+compare-and-exchange a reservation uses, and a reservation takes the count
+with it, so the record that follows a gap carries exactly the records
+dropped before it. A count at its limit sets SILO_F_DROPS_MORE.
+
+The generation is the host's: it changes it while no vCPU runs, when it
+restores or forks the computer, and each record carries the generation its
+reservation saw. The format is version 3.
+---
+ include/linux/silo.h |   1 +
+ security/silo/silo.c | 138 ++++++++++++++++++++++++++++++++-----------
+ 2 files changed, 103 insertions(+), 36 deletions(-)
+
+diff --git a/include/linux/silo.h b/include/linux/silo.h
+index d6b3e3e..9414b91 100644
+--- a/include/linux/silo.h
++++ b/include/linux/silo.h
+@@ -55,6 +55,7 @@ enum silo_kind {
+ #define SILO_F_DATASYNC	0x10	/* sync: fdatasync */
+ #define SILO_F_V6	0x20	/* connect, tcp_syn, egress: IPv6 */
+ #define SILO_F_UDP	0x40	/* egress: UDP, the first packet of a flow this CPU saw */
++#define SILO_F_DROPS_MORE 0x80	/* any kind: at least the drops it carries were dropped before it */
+ #define SILO_PIECES_SHIFT 8	/* flags bits 8 to 15: how many pieces follow the record */
+ 
+ /* What the boundary's driver keeps of a packet before handing it to the device. */
+diff --git a/security/silo/silo.c b/security/silo/silo.c
+index b4653a4..2d34c71 100644
+--- a/security/silo/silo.c
++++ b/security/silo/silo.c
+@@ -6,7 +6,7 @@
+  * The host gives one region as a "silo,ring" device tree node whose memory lies outside guest
+  * RAM. Its layout, which the host reads (all little endian):
+  *
+- *   0       control (struct silo_ctl): magic "SILORNG2", version, record size, ring count, the
++ *   0       control (struct silo_ctl): magic "SILORNG3", version, record size, ring count, the
+  *           counter blocks' count and size, the coalescing mode, the boot's epoch and the
+  *           monotonic clock at that moment, the limits on text, each ring's data offset and
+  *           slot count; at 512 and 1024 each ring's head, drop counters and tail (written by the
+@@ -21,13 +21,24 @@
+  * its own, so a flood of file changes that fills ring 1 costs ring 0 nothing, and a process's
+  * line of creators stays whole.
+  *
+- * A producer reserves sequence numbers s to s + n by moving head from s to s + n + 1 when the
+- * ring has room for n + 1 records, writes them into slots s to s + n modulo the count, then
+- * stores each one's sequence number + 1 into its first word with release semantics. The host
+- * reads slot tail while that word is tail + 1, then moves tail. A record with text (an exec's
+- * arguments, an entry's name) is followed by its pieces within the same reservation, so a record
+- * and its pieces are written or dropped together. When a ring is full its records are dropped,
+- * its drop counters grow, and the next record written in it carries how many were dropped.
++ * Each ring's head is one 64-bit word: bits 0-31 the next sequence number, bits 32-55 the records
++ * dropped since the last reservation, bits 56-63 the generation. A producer reserves sequence
++ * numbers s to s + n by one compare-and-exchange of head, from s to s + n + 1 with no drops,
++ * when the ring has room for n + 1 records; it writes them into slots s to s + n modulo the
++ * count, then stores each one's sequence number + 1 (a 32-bit sequence number, so 1 to 2^32)
++ * into its first word with release semantics. The host reads slot tail while that word is
++ * (tail modulo 2^32) + 1, then moves tail. A record with text (an exec's arguments, an entry's
++ * name) is followed by its pieces within the same reservation, so a record and its pieces are
++ * written or dropped together.
++ *
++ * When a ring is full its records are dropped: the same compare-and-exchange adds them to
++ * head's drop count, so the record that reserves next takes exactly the records dropped just
++ * before it, in sequence order, and carries them in its drops field. The count stops at
++ * 2^24 - 1: a record that carries it has SILO_F_DROPS_MORE, and drops_total has the exact total.
++ *
++ * The generation is the host's: it changes it, while no vCPU runs, when it restores or forks the
++ * computer, and every record reserved afterwards carries the new one in bits 24-31 of its drops
++ * field, since it came with the reservation itself.
+  *
+  * A record (struct silo_rec): commit, kind, flags, drops, ts (CLOCK_MONOTONIC), pid and pser,
+  * then five fields whose meaning depends on the kind:
+@@ -42,8 +53,10 @@
+  *   file kinds    the task              ino             gen          jbd2 tid    dev          nlink after  directory ino
+  *   setattr       the task              ino             gen          jbd2 tid    dev          ia_valid     mode | size
+  *                                                                                                          << 16
+- *   sync          the task              ino             gen          i_sync_tid  dev          next tid     ring 1 head
+- *                                                                                                          at the start
++ *   sync          the task              ino             gen          i_sync_tid  dev          next tid     ring 1 head's
++ *                                                                                                          sequence
++ *                                                                                                          number at
++ *                                                                                                          the start
+  *   connect       the task              address         netns        0           type         family << 16 v6: address
+  *                                                                                             | port       bytes 8-15
+  *   tcp_syn       the task              v4: saddr |     sport |      ISN         netns        0            v6: daddr
+@@ -117,8 +130,8 @@
+ #endif
+ #include <uapi/linux/lsm.h>
+ 
+-#define SILO_MAGIC	0x32474e524f4c4953ULL	/* "SILORNG2" */
+-#define SILO_VERSION	2
++#define SILO_MAGIC	0x33474e524f4c4953ULL	/* "SILORNG3" */
++#define SILO_VERSION	3
+ #define SILO_RINGS	2
+ #define SILO_RING_PROC	0
+ #define SILO_RING_FILE	1
+@@ -129,10 +142,10 @@
+ #define SILO_ARGV_MAX	(31 * SILO_PIECE_BYTES)
+ 
+ struct silo_ring_ctl {
+-	atomic64_t head;		/* next sequence number to reserve */
++	atomic64_t head;		/* sequence number | drops << 32 | generation << 56 */
+ 	u8 pad0[120];
+ 	atomic64_t drops_total;		/* records lost because the ring was full */
+-	atomic64_t drops_pending;	/* lost since the last record that carried them */
++	u64 unused;
+ 	u8 pad1[112];
+ 	u64 tail;			/* written by the host only */
+ 	u8 pad2[248];
+@@ -171,7 +184,7 @@ struct silo_rec {
+ 	u64 commit;	/* sequence number + 1, written last */
+ 	u16 kind;
+ 	u16 flags;
+-	u32 drops;	/* records of this ring dropped just before this one */
++	u32 drops;	/* records of this ring dropped just before this one | generation << 24 */
+ 	u64 ts;		/* CLOCK_MONOTONIC, ns */
+ 	u32 pid;	/* the acting thread, in the initial pid namespace */
+ 	u32 pser;	/* its process's serial number */
+@@ -292,7 +305,7 @@ static __always_inline struct silo_stat *silo_stat(void)
+ 	return &silo_stats[raw_smp_processor_id() & (SILO_STAT_CPUS - 1)];
+ }
+ 
+-static __always_inline void silo_put(unsigned int ring, s64 seq, const void *rec)
++static __always_inline void silo_put(unsigned int ring, u32 seq, const void *rec)
+ {
+ 	u8 *slot = silo_slots[ring] + (seq & silo_mask[ring]) * sizeof(struct silo_rec);
+ 
+@@ -300,6 +313,61 @@ static __always_inline void silo_put(unsigned int ring, s64 seq, const void *rec
+ 	smp_store_release((u64 *)slot, (u64)seq + 1);
+ }
+ 
++#define SILO_SEQ_MASK	0xffffffffULL
++#define SILO_DROPS_SHIFT 32
++#define SILO_DROPS_MAX	0xffffffULL
++#define SILO_GEN_SHIFT	56
++
++/* What a reservation took with it: its first sequence number, the drops before it, the generation. */
++struct silo_res {
++	u32 seq;
++	u32 drops;
++	u32 gen;
++	u32 fill;
++};
++
++/*
++ * Reserves @n records in a ring of @size slots whose head word is @head and whose host has read
++ * up to @tail, or, when @refuse is set or the ring has no room for them, counts them as dropped
++ * in head itself, right where they would have been. True when reserved.
++ */
++static bool silo_reserve(atomic64_t *head, u64 tail, u64 size, u32 n, bool refuse,
++			 struct silo_res *res)
++{
++	s64 old = atomic64_read(head), new;
++
++	for (;;) {
++		u32 seq = old & SILO_SEQ_MASK;
++		u64 drops = ((u64)old >> SILO_DROPS_SHIFT) & SILO_DROPS_MAX;
++		/* Modulo 2^32: a tail the host moved past head reads as a full ring. */
++		u32 fill = seq - (u32)tail;
++
++		if (refuse || fill > size || n > size - fill) {
++			u64 more = min_t(u64, drops + n, SILO_DROPS_MAX);
++
++			new = (old & ~(s64)(SILO_DROPS_MAX << SILO_DROPS_SHIFT)) |
++			      (s64)(more << SILO_DROPS_SHIFT);
++			if (new == old || atomic64_try_cmpxchg(head, &old, new))
++				return false;
++			continue;
++		}
++		new = (old & (s64)(0xffULL << SILO_GEN_SHIFT)) | (u32)(seq + n);
++		if (atomic64_try_cmpxchg(head, &old, new)) {
++			res->seq = seq;
++			res->drops = drops;
++			res->gen = (u64)old >> SILO_GEN_SHIFT;
++			res->fill = fill + n;
++			return true;
++		}
++	}
++}
++
++/* The sequence number a ring's next record will have. */
++static __always_inline u32 silo_head_seq(unsigned int ring)
++{
++	return atomic64_read(&silo_ctl->ring[ring].head) & SILO_SEQ_MASK;
++}
++
+ /*
+  * Writes @r and @len bytes of @text after it in pieces into ring @ring, or counts all of them as
+  * dropped. Never waits.
+@@ -308,35 +376,32 @@ static void silo_emit_text(unsigned int ring, struct silo_rec *r, const u8 *text
+ {
+ 	struct silo_ring_ctl *rc = &silo_ctl->ring[ring];
+ 	u32 n = DIV_ROUND_UP(len, SILO_PIECE_BYTES), i;
+-	s64 head, fill, size = (s64)silo_mask[ring] + 1;
+ 	struct silo_stat *st;
++	struct silo_res res;
+ 
+ 	r->flags |= n << SILO_PIECES_SHIFT;
+ 	preempt_disable_notrace();
+ 	st = silo_stat();
+-	head = atomic64_read(&rc->head);
+-	do {
+-		fill = head - (s64)READ_ONCE(rc->tail);
+-		if (unlikely(fill < 0 || fill + 1 + n > size)) {
+-			atomic64_add(1 + n, &st->full[ring]);
+-			atomic64_add(1 + n, &rc->drops_total);
+-			atomic64_add(1 + n, &rc->drops_pending);
+-			goto out;
+-		}
+-	} while (!atomic64_try_cmpxchg(&rc->head, &head, head + 1 + n));
+-	if (fill + 1 + n > atomic64_read(&st->max_fill[ring]))
+-		atomic64_set(&st->max_fill[ring], fill + 1 + n);
+-	if (unlikely(atomic64_read(&rc->drops_pending)))
+-		r->drops = atomic64_xchg(&rc->drops_pending, 0);
++	if (!silo_reserve(&rc->head, READ_ONCE(rc->tail), silo_mask[ring] + 1, 1 + n, false,
++			  &res)) {
++		atomic64_add(1 + n, &st->full[ring]);
++		atomic64_add(1 + n, &rc->drops_total);
++		goto out;
++	}
++	if (res.fill > atomic64_read(&st->max_fill[ring]))
++		atomic64_set(&st->max_fill[ring], res.fill);
++	r->drops = res.drops | res.gen << 24;
++	if (unlikely(res.drops == SILO_DROPS_MAX))
++		r->flags |= SILO_F_DROPS_MORE;
+ 	r->ts = ktime_get_mono_fast_ns();
+-	silo_put(ring, head, r);
++	silo_put(ring, res.seq, r);
+ 	for (i = 0; i < n; i++) {
+ 		struct silo_piece p = { .kind = SILO_PIECE };
+ 		u32 take = min_t(u32, SILO_PIECE_BYTES, len - i * SILO_PIECE_BYTES);
+ 
+ 		p.flags = i | take << 8;
+ 		memcpy(p.text, text + i * SILO_PIECE_BYTES, take);
+-		silo_put(ring, head + 1 + i, &p);
++		silo_put(ring, res.seq + 1 + i, &p);
+ 	}
+ 	atomic64_inc(&st->emitted[r->kind & 31]);
+ out:
+@@ -492,7 +557,7 @@ u64 __silo_sync_begin(struct inode *inode)
+ 		WRITE_ONCE(si->last[0], 0);
+ 		WRITE_ONCE(si->last[1], 0);
+ 	}
+-	return atomic64_read(&silo_ctl->ring[SILO_RING_FILE].head);
++	return silo_head_seq(SILO_RING_FILE);
+ }
+ 
+ void __silo_sync_end(struct inode *inode, int datasync, u64 head)
+@@ -880,8 +945,9 @@ static int __init silo_ring_init(void)
+ 		return -ENOMEM;
+ 	}
+ 	data = size - SILO_DATA_OFF;
+-	n0 = rounddown_pow_of_two(data / 4 / rec);
+-	n1 = rounddown_pow_of_two((data - n0 * rec) / rec);
++	/* Sequence numbers are 32 bits: a ring holds at most 2^31 records. */
++	n0 = rounddown_pow_of_two(min_t(u64, data / 4 / rec, 1ULL << 31));
++	n1 = rounddown_pow_of_two(min_t(u64, (data - n0 * rec) / rec, 1ULL << 31));
+ 	ctl = base;
+ 	WRITE_ONCE(ctl->magic, 0);
+ 	smp_wmb();
