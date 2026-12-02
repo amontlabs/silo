@@ -4,5 +4,6 @@
   "replaces": [
     "network-modes"
   ],
-  "verdict": "take"
+  "verdict": "take",
+  "replaced_by": "network-modes-v3"
 }
