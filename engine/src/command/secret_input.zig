@@ -32,7 +32,8 @@ pub const Error = error{
     Quit,
     /// The prompt needs a terminal, and standard input is none.
     NotATerminal,
-    /// The descriptor could not be read, or its terminal could not be set.
+    /// The descriptor could not be read, or its terminal could not be set, or the terminal went
+    /// away before the line ended.
     ReadFailed,
 };
 
@@ -343,7 +344,10 @@ fn readTyped(buf: *Buffer, fd: sys.Fd, prompt: *std.Io.Writer, name: []const u8)
         .newline_in_paste => return error.MoreThanOneLine,
         .interrupted => return error.Interrupted,
         .quit => return error.Quit,
-        .typing, .ended => {},
+        // The terminal went away before the line ended: what was typed so far is no value
+        // anyone confirmed.
+        .typing => return error.ReadFailed,
+        .ended => {},
     }
     if (line.too_long) return error.TooLong;
     return line.got;

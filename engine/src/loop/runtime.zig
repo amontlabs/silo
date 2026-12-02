@@ -42,7 +42,7 @@ pub const Options = struct {
     unlabelled_catch_up: bool = false,
 };
 
-pub const OpenError = store_mod.OpenError || recorder.OpenError || error{ OutOfMemory, RecordAheadOfEngine };
+pub const OpenError = store_mod.OpenError || recorder.OpenError || error{ OutOfMemory, RecordAheadOfEngine, RecordLinesLost };
 pub const InputError = error{ WriteFailed, CountersExhausted, OutOfMemory, Crashed };
 
 /// What a caller is told.
@@ -97,6 +97,8 @@ pub const Runtime = struct {
         rt.stats = .{};
         rt.dir = try datadir.openWithSys(ops, opts.data);
         errdefer rt.dir.release();
+        // With the lock held, before anything there is read or written again.
+        try datadir.removeNewFiles(&rt.dir, gpa);
         rt.seal_key = try datadir.loadSealKey(&rt.dir);
         errdefer std.crypto.secureZero(u8, &rt.seal_key);
         rt.store = try store_mod.Store.open(gpa, &rt.dir, opts.save_every);
@@ -504,4 +506,42 @@ test "a checkpoint taken is told taken, in its computer's record, when its start
         std.debug.print("main's record holds {d} checkpoint taken and {d} operations finished, of 1 and 2\n", .{ got[0], got[1] });
         return error.TestUnexpectedResult;
     }
+}
+
+test "a stop between a file written whole and its rename leaves no copy once the engine started again, the seal key's among them" {
+    const c = try testing.allocator.create(Caller);
+    defer testing.allocator.destroy(c);
+    try c.open();
+    defer c.close();
+    const main = (try c.accepted(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } })).computer.computer;
+    try c.drive();
+    // Every start writes the seal key again, beside it, then renames it into place. The machine
+    // stops before that rename, keeping every change: the copy is on disk under its own name.
+    c.rt.close(.clean);
+    c.sim.fault = .{ .at = c.sim.op_calls.get(.rename) + 1, .op = .rename, .effect = .torn };
+    try testing.expectError(error.WriteFailed, c.rt.open(testing.allocator, &c.ops, .{ .data = "/data" }));
+    try testing.expect(c.sim.struck);
+    c.sim.restart();
+    try c.rt.open(testing.allocator, &c.ops, .{ .data = "/data" });
+    // Every input with lines writes its scopes' `head` the same way: the machine stops before
+    // the rename of one.
+    c.sim.fault = .{ .at = c.sim.op_calls.get(.rename) + 1, .op = .rename, .effect = .torn };
+    try testing.expectError(error.WriteFailed, c.send(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } }));
+    try testing.expect(c.sim.struck);
+    c.rt.close(.crash);
+    c.sim.restart();
+    try c.rt.open(testing.allocator, &c.ops, .{ .data = "/data" });
+    const files = try c.sim.files(testing.allocator);
+    defer {
+        for (files) |f| testing.allocator.free(f.path);
+        testing.allocator.free(files);
+    }
+    var left: usize = 0;
+    for (files) |f| {
+        if (!std.mem.startsWith(u8, std.fs.path.basenamePosix(f.path), ".new-")) continue;
+        left += 1;
+        const what = if (std.mem.eql(u8, f.bytes, &c.rt.seal_key)) "a copy of the seal key" else "a copy";
+        std.debug.print("\n{s} is left, {d} bytes: {s}\n", .{ f.path, f.bytes.len, what });
+    }
+    try testing.expectEqual(@as(usize, 0), left);
 }

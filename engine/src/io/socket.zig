@@ -190,6 +190,19 @@ pub fn recvSome(fd: Fd, buf: []u8) RecvError!?usize {
     }
 }
 
+/// How many bytes wait on `fd` to be read: 0 when none, or when it cannot be told.
+pub fn bytesWaiting(fd: Fd) usize {
+    var n: c_int = 0;
+    if (ioctl(fd, fionread, &n) != 0 or n < 0) return 0;
+    return @intCast(n);
+}
+
+/// `FIONREAD`, which Zig's `std` names for Linux and not for macOS, where it is
+/// `_IOR('f', 127, int)`.
+const fionread: c_ulong = if (sys.is_darwin) 0x4004667f else std.os.linux.T.FIONREAD;
+
+extern "c" fn ioctl(fd: Fd, request: c_ulong, ...) c_int;
+
 /// Sends what the socket takes now, without waiting; returns the bytes sent.
 pub fn sendSome(fd: Fd, bytes: []const u8) SendError!usize {
     const flags: u32 = if (builtin.os.tag == .linux) std.os.linux.MSG.NOSIGNAL else 0;
@@ -254,6 +267,10 @@ pub const poll_out: i16 = c.POLL.OUT;
 /// A read would not wait, as `pollReadable` says: bytes, a peer that closed, or an error the
 /// read returns.
 pub const poll_readable: i16 = c.POLL.IN | c.POLL.HUP | c.POLL.ERR;
+/// The peer takes nothing more: the connection is closed both ways.
+pub const poll_hup: i16 = c.POLL.HUP;
+/// The socket holds an error.
+pub const poll_err: i16 = c.POLL.ERR;
 
 /// Waits until one of `fds` is ready, or for `timeout_ms`, and returns how many are. A wait a
 /// signal cut short has none ready: every `revents` is 0, and the caller waits again on its next

@@ -705,6 +705,30 @@ test "AUDIT-A: an address written in hex, in octal or in fewer parts is refused 
     }
 }
 
+test "CLI-AUDIT-4: a name of one label and an address no one reaches from the internet are refused as a host" {
+    // A name of one label is found by the Mac's own search domains and hosts file, never by a
+    // public resolver: `ip6-localhost` and `ip6-loopback` are loopback in a Linux hosts file,
+    // `broadcasthost` is 255.255.255.255 in the Mac's, and a Mac's own name is one label.
+    // The addresses are those IANA's special-purpose registry says are not reachable from the
+    // internet, beyond the ranges refused already: IETF protocol assignments, the three
+    // documentation ranges, and the benchmarking range, which proxies on a Mac use for the
+    // addresses they make up.
+    for ([_][]const u8{
+        "ip6-localhost", "ip6-loopback", "broadcasthost",  "router",       "polarzero-mbp",
+        "192.0.0.8",     "192.0.2.1",    "198.18.0.1",     "198.19.255.1", "198.51.100.7",
+        "203.0.113.9",   "192.0.0.170",  "198.18.255.255",
+    }) |host| {
+        if (input.validHost(host)) {
+            std.debug.print("taken as a host: {s}\n", .{host});
+            return error.TestUnexpectedResult;
+        }
+    }
+    // Their neighbours are public.
+    for ([_][]const u8{ "192.0.1.1", "192.0.3.1", "198.17.255.1", "198.20.0.1", "198.51.99.1", "203.0.112.1", "203.0.114.1", "a.b" }) |host| {
+        try testing.expect(input.validHost(host));
+    }
+}
+
 test "names, variables, labels and urls" {
     try testing.expect(input.validComputerName("main"));
     try testing.expect(!input.validComputerName("Main"));

@@ -52,8 +52,11 @@ pub fn close(fd: Fd) void {
 
 pub const OpenMode = enum { read, write_create, write_existing, read_write_create, read_write_new, create_exclusive, append_create };
 
+/// Opens the regular file at `path`. Anything else there, a FIFO, a device, a socket or a
+/// directory, is `AccessDenied`, and never waited on: it is opened without waiting, which a
+/// regular file ignores, and looked at before it is handed out.
 pub fn open(path: [:0]const u8, mode: OpenMode) OpenError!Fd {
-    var flags: c.O = .{ .CLOEXEC = true, .NOFOLLOW = true };
+    var flags: c.O = .{ .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = true };
     switch (mode) {
         .read => flags.ACCMODE = .RDONLY,
         .write_create => {
@@ -85,7 +88,7 @@ pub fn open(path: [:0]const u8, mode: OpenMode) OpenError!Fd {
     }
     while (true) {
         const rc = c.open(path.ptr, flags, @as(c.mode_t, 0o600));
-        if (rc >= 0) return rc;
+        if (rc >= 0) return regularFile(rc);
         switch (errnoOf(rc)) {
             .INTR => continue,
             .NOENT => return error.NotFound,
@@ -95,6 +98,19 @@ pub fn open(path: [:0]const u8, mode: OpenMode) OpenError!Fd {
             else => return error.OpenFailed,
         }
     }
+}
+
+/// `fd` when it is a regular file, set to wait again as a file opened plainly does; else it is
+/// closed and refused.
+fn regularFile(fd: Fd) OpenError!Fd {
+    errdefer close(fd);
+    var st: c.Stat = undefined;
+    if (c.fstat(fd, &st) != 0) return error.OpenFailed;
+    if (@as(u32, @intCast(st.mode)) & c.S.IFMT != c.S.IFREG) return error.AccessDenied;
+    const fl = c.fcntl(fd, c.F.GETFL);
+    if (fl < 0) return error.OpenFailed;
+    if (c.fcntl(fd, c.F.SETFL, fl & ~@as(c_int, @bitCast(c.O{ .NONBLOCK = true }))) < 0) return error.OpenFailed;
+    return fd;
 }
 
 pub fn openDir(path: [:0]const u8) OpenError!Fd {
@@ -157,6 +173,28 @@ pub fn readFull(fd: Fd, buf: []u8) ReadError!usize {
 /// Whether `fd` is an open file descriptor of the process.
 pub fn isOpen(fd: Fd) bool {
     return fd >= 0 and c.fcntl(fd, c.F.GETFD) != -1;
+}
+
+/// Opens `/dev/null` on each of descriptors 0, 1 and 2 that is closed. A process started with
+/// one of them closed would otherwise hand its number to the next file it opens, and what it
+/// writes to standard output or error would be written into that file.
+pub fn openStandardFds() error{OpenFailed}!void {
+    for ([_]Fd{ c.STDIN_FILENO, c.STDOUT_FILENO, c.STDERR_FILENO }) |want| {
+        if (isOpen(want)) continue;
+        while (true) {
+            // The lowest free number: `want`, since every lower one is open.
+            const rc = c.open("/dev/null", .{ .ACCMODE = .RDWR });
+            if (rc == want) break;
+            if (rc >= 0) {
+                close(rc);
+                return error.OpenFailed;
+            }
+            switch (errnoOf(rc)) {
+                .INTR => continue,
+                else => return error.OpenFailed,
+            }
+        }
+    }
 }
 
 /// The columns of the terminal `fd` is, or null when it is none.
@@ -800,7 +838,7 @@ pub const Sys = struct {
         var tmp_buf: PathBuf = undefined;
         var dst_buf: PathBuf = undefined;
         // A file of no name of its own is not written.
-        const tmp_name = s.uniqueName(&name_buf, ".new-") catch |err| switch (err) {
+        const tmp_name = s.uniqueName(&name_buf, new_file_prefix) catch |err| switch (err) {
             error.EntropyFailed => return error.WriteFailed,
             error.NameTooLong => return error.NameTooLong,
         };
@@ -823,7 +861,37 @@ pub const Sys = struct {
         try s.rename(tmp, dst);
         try s.flushDir(dir);
     }
+
+    /// Removes from `dir` every new file `writeFileAtomic` wrote there and a stop left before its
+    /// rename. Nothing reads one, and it holds a copy of what was to replace its target: the seal
+    /// key, the log or a segment. Only the one process that writes in `dir` calls it, before it
+    /// writes there, so no rename of its own is under way. The removals are not flushed: one a
+    /// crash undoes is removed by the next start.
+    pub fn removeNewFiles(s: *const Sys, gpa: std.mem.Allocator, dir: [:0]const u8) (ListError || WriteError)!void {
+        const names = try s.listDir(gpa, dir);
+        defer freeNames(gpa, names);
+        for (names) |name| {
+            if (!isNewFileName(name)) continue;
+            var buf: PathBuf = undefined;
+            try s.unlink(try pathZ(&buf, "{s}/{s}", .{ dir, name }));
+        }
+    }
 };
+
+/// The start of the name of the new file `Sys.writeFileAtomic` writes beside its target.
+const new_file_prefix = ".new-";
+
+/// Whether `name` is one `Sys.writeFileAtomic` gives a new file: the prefix, then the 64 random
+/// bits of `Sys.uniqueName` in lower-case hex.
+fn isNewFileName(name: []const u8) bool {
+    if (!std.mem.startsWith(u8, name, new_file_prefix)) return false;
+    const hex = name[new_file_prefix.len..];
+    if (hex.len == 0 or hex.len > 16) return false;
+    for (hex) |ch| {
+        if (std.mem.indexOfScalar(u8, "0123456789abcdef", ch) == null) return false;
+    }
+    return true;
+}
 
 /// The machine itself, through libc.
 pub const real: Sys = .{ .ctx = &real_ctx, .vtable = &real_vtable };

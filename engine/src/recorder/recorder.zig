@@ -150,6 +150,14 @@ pub const Scope = struct {
         const parent = std.fs.path.dirname(dz) orelse ".";
         var pbuf: sys.PathBuf = undefined;
         try flushNewDir(ops, try sys.pathZ(&pbuf, "{s}", .{parent}), dz, !found);
+        // A new `head` or segment a stop left before its rename is never read: it goes before
+        // the scope is read, or it stays for good, a copy of what it was to replace.
+        ops.removeNewFiles(gpa, dz) catch |err| switch (err) {
+            error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
+            error.NameTooLong => return error.NameTooLong,
+            error.OutOfMemory => return error.OutOfMemory,
+            error.WriteFailed => return error.WriteFailed,
+        };
         errdefer scope.close();
         try scope.recover();
         return scope;

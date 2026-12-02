@@ -211,6 +211,9 @@ const Action = union(enum) {
     drive: struct { fail_percent: u8 = 0, answer_percent: u8 = 100 },
     /// A program inside `main` asks to open a URL that holds the secrets' values in every form.
     link_requested,
+    /// A program inside `main` asks to open a URL that holds the first secret's value
+    /// percent-encoded, as a library that puts it in a query writes it.
+    link_requested_escaped,
     /// A program inside `main` asks to open a URL that holds no secret's value, with the browser
     /// sent back to `callback_port`: approving it opens that port.
     link_requested_plain,
@@ -256,13 +259,17 @@ pub const World = struct {
     applied: u64 = 0,
     /// The answer to the call in flight.
     answered: ?Answer = null,
-    /// The value the `secrets.add` in flight carries, an index into `value_names`, and whether
-    /// its secret existed before the call: a call that does not add it gives no value.
+    /// The value the `secrets.add` in flight carries, an index into `value_names`, and the
+    /// largest secret id before the call: a call that adds no secret gives no value.
     adding: ?usize = null,
-    existed: bool = false,
+    secret_before: u64 = 0,
     /// Which values the running process was given, by `value_names`: a write holding one while
-    /// its secret exists is a leak. A stop empties the vault, and this with it.
+    /// a secret that holds it exists is a leak. A stop empties the vault, and this with it.
     given: [value_names.len]bool = @splat(false),
+    /// The secrets the running process took with each value, under any name: the value is a
+    /// secret while one of them exists.
+    holders: [value_names.len][core.limits.secrets]api.SecretId = undefined,
+    holders_len: [value_names.len]usize = @splat(0),
     /// Every form of each value the vault looks for.
     forms: [value_names.len][]const []u8,
 
@@ -331,13 +338,36 @@ pub const World = struct {
         w.violation = v;
     }
 
+    /// The process was given value `i` with the secret `id`, which `st` holds: the value is to
+    /// be kept out of every write while that secret, or another that holds it, exists.
+    fn holdValue(w: *World, st: *const core.State, i: usize, id: api.SecretId) void {
+        w.given[i] = true;
+        // Only the secrets the state still holds are kept, so there is always room.
+        var kept: usize = 0;
+        for (w.holders[i][0..w.holders_len[i]]) |h| {
+            if (h == id or !holdsSecret(st, h)) continue;
+            w.holders[i][kept] = h;
+            kept += 1;
+        }
+        w.holders[i][kept] = id;
+        w.holders_len[i] = kept + 1;
+    }
+
+    /// Whether a secret the process took with value `i` still exists.
+    fn heldBySecret(w: *const World, st: *const core.State, i: usize) bool {
+        for (w.holders[i][0..w.holders_len[i]]) |h| {
+            if (holdsSecret(st, h)) return true;
+        }
+        return false;
+    }
+
     /// Every write the process asks the machine for: none may hold a value it was given, while
-    /// the secret it was given for exists.
+    /// a secret it was given for exists.
     fn seeWrite(ctx: *anyopaque, bytes: []const u8) void {
         const w: *World = @ptrCast(@alignCast(ctx));
         const p = w.proc orelse return;
-        for (value_names, w.given, w.forms) |name, given, value_forms| {
-            if (!given or secretNamed(p.state(), name) == null) continue;
+        for (value_names, w.given, w.forms, 0..) |name, given, value_forms, i| {
+            if (!given or !w.heldBySecret(p.state(), i)) continue;
             w.stats.bytes_scanned += bytes.len;
             for (value_forms) |form| {
                 if (std.mem.indexOf(u8, bytes, form) != null) {
@@ -372,6 +402,7 @@ pub const World = struct {
         w.gpa.destroy(p);
         // The vault is wiped with the process.
         w.given = @splat(false);
+        w.holders_len = @splat(0);
     }
 
     /// Starts the process, after a stop or for the first time, and checks what it found. A
@@ -564,10 +595,10 @@ pub const World = struct {
         pub fn applied(s: Sink, st: *const core.State) void {
             const w = s.w;
             w.learn(st);
-            // From the moment the core took a secret, its value is the process's to keep out
-            // of every write.
-            if (w.adding) |i| if (!w.existed and secretNamed(st, value_names[i]) != null) {
-                w.given[i] = true;
+            // From the moment the core took a secret, under any name, its value is the
+            // process's to keep out of every write.
+            if (w.adding) |i| for (st.secrets.constSlice()) |*sec| {
+                if (@backingInt(sec.id) > w.secret_before) w.holdValue(st, i, sec.id);
             };
         }
 
@@ -581,8 +612,8 @@ pub const World = struct {
                     .refused => w.stats.calls_refused += 1,
                     // A repeat answered with its first reply gives the value again.
                     .accepted => |acc| switch (acc) {
-                        .secret => if (w.adding) |i| {
-                            w.given[i] = true;
+                        .secret => |added| if (w.adding) |i| {
+                            if (w.proc) |p| w.holdValue(p.state(), i, added.secret);
                         },
                         .unchanged, .op, .computer, .attachment, .checkpoint, .link, .link_callback, .link_denied, .port => {},
                     },
@@ -641,7 +672,8 @@ pub const World = struct {
             .computers, .network, .checkpoints, .links, .ports => null,
         };
         defer w.adding = null;
-        w.existed = if (w.adding) |i| secretNamed(p.state(), value_names[i]) != null else false;
+        w.secret_before = 0;
+        for (p.state().secrets.constSlice()) |*sec| w.secret_before = @max(w.secret_before, @backingInt(sec.id));
         try p.call(.host, header(.request, session, w.next_number, body), body, Sink{ .w = w });
         switch (w.answered orelse return error.NotAnswered) {
             .refused => {},
@@ -710,6 +742,17 @@ pub const World = struct {
                 const url = linkUrl(w, &url_buf) catch return;
                 try p.fromDriver(.{ .observation = .{ .link_requested = .{ .computer = main_id, .url = try api.Url.init(url), .callback_port = null } } }, Sink{ .w = w });
             },
+            .link_requested_escaped => {
+                const main_id = computerNamed(p.state(), "main") orelse return;
+                var url_buf: [1024]u8 = undefined;
+                var out: std.Io.Writer = .fixed(&url_buf);
+                out.writeAll("https://login.example.com/cb?x=1") catch return;
+                if (secretValue(w, 0)) |first| {
+                    out.writeAll("&p=") catch return;
+                    percentEncode(first, &out) catch return;
+                }
+                try p.fromDriver(.{ .observation = .{ .link_requested = .{ .computer = main_id, .url = try api.Url.init(out.buffered()), .callback_port = null } } }, Sink{ .w = w });
+            },
             .port_finished => for (p.state().ports.constSlice()) |*port| {
                 try p.fromDriver(.{ .observation = .{ .port_finished = .{ .port = port.id } } }, Sink{ .w = w });
                 break;
@@ -753,7 +796,7 @@ pub const World = struct {
                     }
                     break :blk if (made) |c| w.call(p, c) else {};
                 },
-                .register, .drive, .link_requested, .link_requested_plain, .port_finished, .tick, .wall, .save => w.act(p, action),
+                .register, .drive, .link_requested, .link_requested_escaped, .link_requested_plain, .port_finished, .tick, .wall, .save => w.act(p, action),
             };
             done catch |err| {
                 if (stops and err == error.Crashed) {
@@ -772,7 +815,7 @@ pub const World = struct {
                             w.session = started.state().next.session - 1;
                             w.next_number = 1;
                         },
-                        .link_requested, .link_requested_plain, .port_finished, .tick, .call, .drive, .wall, .save => {},
+                        .link_requested, .link_requested_escaped, .link_requested_plain, .port_finished, .tick, .call, .drive, .wall, .save => {},
                     }
                     return;
                 }
@@ -798,7 +841,7 @@ pub const World = struct {
     fn stopsBeforeLines(w: *const World, action: Action) bool {
         return switch (action) {
             .call => w.session != null,
-            .register, .drive, .link_requested, .link_requested_plain, .port_finished, .tick => true,
+            .register, .drive, .link_requested, .link_requested_escaped, .link_requested_plain, .port_finished, .tick => true,
             // Neither is an input.
             .wall, .save => false,
         };
@@ -811,7 +854,7 @@ pub const World = struct {
     fn repeatsAfterStop(action: Action) bool {
         return switch (action) {
             .call, .drive => true,
-            .register, .link_requested, .link_requested_plain, .port_finished, .tick, .wall, .save => false,
+            .register, .link_requested, .link_requested_escaped, .link_requested_plain, .port_finished, .tick, .wall, .save => false,
         };
     }
 
@@ -820,7 +863,7 @@ pub const World = struct {
         w.stats.stops_before_lines += 1;
         switch (action) {
             .register => w.stats.stops_before_register += 1,
-            .link_requested, .link_requested_plain, .port_finished => w.stats.stops_before_observation += 1,
+            .link_requested, .link_requested_escaped, .link_requested_plain, .port_finished => w.stats.stops_before_observation += 1,
             .tick => w.stats.stops_before_expiry += @intFromBool(expiredLink(p)),
             .call, .drive, .wall, .save => {},
         }
@@ -876,6 +919,13 @@ fn computerNamed(st: *const core.State, name: []const u8) ?api.ComputerId {
     return null;
 }
 
+fn holdsSecret(st: *const core.State, id: api.SecretId) bool {
+    for (st.secrets.constSlice()) |*s| {
+        if (s.id == id) return true;
+    }
+    return false;
+}
+
 fn secretNamed(st: *const core.State, name: []const u8) ?api.SecretId {
     for (st.secrets.constSlice()) |*s| {
         if (std.mem.eql(u8, s.name.slice(), name)) return s.id;
@@ -898,7 +948,9 @@ fn secretValue(w: *World, i: usize) ?[]const u8 {
 }
 
 /// A URL that holds the values of the secrets the state holds: as they are, in base64 of both
-/// alphabets, JSON-escaped, and the second starting inside the first.
+/// alphabets, padded and not, JSON-escaped, and the second starting inside the first. The first
+/// value's base64 differs between the alphabets, and its unpadded forms stand alone, so each form
+/// the vault looks for is the only one that finds its part of the URL.
 fn linkUrl(w: *World, buf: []u8) error{NoSpaceLeft}![]const u8 {
     const values = w.opts.values;
     var out: std.Io.Writer = .fixed(buf);
@@ -906,7 +958,8 @@ fn linkUrl(w: *World, buf: []u8) error{NoSpaceLeft}![]const u8 {
     if (secretValue(w, 0)) |first| {
         var std_buf: [64]u8 = undefined;
         var url_buf: [64]u8 = undefined;
-        out.print("&code={s}&s={s}&t={s}&j=", .{ first, std.base64.standard.Encoder.encode(&std_buf, first), std.base64.url_safe_no_pad.Encoder.encode(&url_buf, first) }) catch return error.NoSpaceLeft;
+        out.print("&code={s}&s={s}&t={s}", .{ first, std.base64.standard.Encoder.encode(&std_buf, first), std.base64.url_safe_no_pad.Encoder.encode(&url_buf, first) }) catch return error.NoSpaceLeft;
+        out.print("&u={s}&w={s}&j=", .{ std.base64.standard_no_pad.Encoder.encode(&std_buf, first), std.base64.url_safe.Encoder.encode(&url_buf, first) }) catch return error.NoSpaceLeft;
         std.json.Stringify.encodeJsonStringChars(first, .{}, &out) catch return error.NoSpaceLeft;
     }
     if (secretValue(w, 1)) |second| {
@@ -1039,6 +1092,17 @@ const script = struct {
         hosts.append(api.Host.init(host) catch return null) catch return null;
         return .{ .secrets = .{ .add = .{ .name = text(api.SecretName, "leaky"), .allowed_hosts = hosts, .value = text(api.SecretValue, w.opts.values.second) } } };
     }
+    /// A secret whose name holds its own value in base64, URL-safe and unpadded, which a secret's
+    /// name may hold: refused before the core sees it, as a name holding the value as it is.
+    fn addNamedByOwnBase64(w: *World) ?api.MutationCall {
+        var hosts: api.SecretHosts = .{};
+        hosts.append(text(api.Host, "example.com")) catch return null;
+        var buf: [api.SecretName.capacity]u8 = undefined;
+        const value = w.opts.values.second;
+        if (std.base64.url_safe_no_pad.Encoder.calcSize(value.len) > buf.len) return null;
+        const name = std.base64.url_safe_no_pad.Encoder.encode(&buf, value);
+        return .{ .secrets = .{ .add = .{ .name = api.SecretName.init(name) catch return null, .allowed_hosts = hosts, .value = text(api.SecretValue, value) } } };
+    }
     /// A secret whose name holds another secret's value: refused by the vault's check.
     fn addNamedLikeSecond(w: *World) ?api.MutationCall {
         var hosts: api.SecretHosts = .{};
@@ -1065,6 +1129,7 @@ const scenario = [_]Action{
     .{ .call = script.addFirst },
     .{ .call = script.addSecond },
     .{ .call = script.addSecretInHost },
+    .{ .call = script.addNamedByOwnBase64 },
     .{ .call = script.addNamedLikeSecond },
     .{ .call = script.attachFirst },
     .{ .drive = .{} },
@@ -1092,6 +1157,7 @@ const scenario = [_]Action{
     .{ .call = script.closePort },
     .{ .drive = .{} },
     .link_requested,
+    .link_requested_escaped,
     .{ .call = script.approveLink },
     .{ .drive = .{} },
     .{ .call = script.setupSecretName },
@@ -1185,7 +1251,8 @@ pub fn cleanCalls(gpa: Allocator, opts: Options) !u64 {
     var w: World = try .init(gpa, &machine, opts);
     defer w.deinit();
     w.watch();
-    for (scenario) |action| try w.run(action);
+    // A violation stops the history; it is said below, by its property.
+    for (scenario) |action| w.run(action) catch break;
     if (w.violation) |v| {
         std.debug.print("the history with no fault breaks {t}: {s}\n", .{ v.property, v.text() });
         return error.TestUnexpectedResult;
@@ -1243,10 +1310,11 @@ fn randomCall(w: *World) ?api.MutationCall {
             .revoke_host => if (r.boolean()) random.revokeHost(w) else script.revokeSecretHost(w),
         },
         .secrets => switch (randomTag(api.SecretsMutation, r)) {
-            .add => switch (r.uintLessThan(u8, 4)) {
+            .add => switch (r.uintLessThan(u8, 5)) {
                 0 => script.addFirst(w),
                 1 => script.addSecond(w),
                 2 => script.addSecretInHost(w),
+                3 => script.addNamedByOwnBase64(w),
                 else => script.addNamedLikeSecond(w),
             },
             .attach => script.attachFirst(w),
@@ -1355,8 +1423,10 @@ pub fn runRandom(gpa: Allocator, opts: Options, steps: u64, stats: *Stats) !?Vio
             .{ .call = randomCall }
         else if (roll < 780)
             .{ .drive = .{ .fail_percent = 20 } }
-        else if (roll < 820)
+        else if (roll < 810)
             .link_requested
+        else if (roll < 820)
+            .link_requested_escaped
         else if (roll < 840)
             .port_finished
         else if (roll < 900)
@@ -1391,8 +1461,20 @@ pub fn runRandom(gpa: Allocator, opts: Options, steps: u64, stats: *Stats) !?Vio
 // Secrets: never written, and the record the same whatever their value
 // ---------------------------------------------------------------------------------------------
 
-/// Every form of `value` the vault looks for: as it is, as JSON writes it in a string, and in
-/// base64, standard and URL-safe, with padding and without.
+/// `value` as a URL's query holds it: every byte but a letter, a digit, `-`, `.`, `_` and `~` as
+/// `%` and two uppercase hex digits.
+fn percentEncode(value: []const u8, out: *std.Io.Writer) std.Io.Writer.Error!void {
+    for (value) |c| {
+        if (std.ascii.isAlphanumeric(c) or c == '-' or c == '.' or c == '_' or c == '~') {
+            try out.writeByte(c);
+        } else {
+            try out.print("%{X:0>2}", .{c});
+        }
+    }
+}
+
+/// Every form of `value` the vault looks for: as it is, as JSON writes it in a string, in
+/// base64, standard and URL-safe, with padding and without, and percent-encoded.
 fn forms(gpa: Allocator, value: []const u8) ![]const []u8 {
     var out: std.ArrayList([]u8) = .empty;
     errdefer {
@@ -1409,6 +1491,10 @@ fn forms(gpa: Allocator, value: []const u8) ![]const []u8 {
         _ = codec.Encoder.encode(buf, value);
         try out.append(gpa, buf);
     }
+    var pw: std.Io.Writer.Allocating = .init(gpa);
+    defer pw.deinit();
+    try percentEncode(value, &pw.writer);
+    try out.append(gpa, try gpa.dupe(u8, pw.written()));
     return out.toOwnedSlice(gpa);
 }
 

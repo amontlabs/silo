@@ -112,7 +112,9 @@ pub const Driver = struct {
     /// Effects this driver failed because the helper that carries them out does not exist yet.
     unavailable: ?*const u64 = null,
     /// Gives the driver the engine's sink when the engine starts, and takes it back, with null,
-    /// before the engine stops: a driver that answers later never holds a sink that is gone.
+    /// before the engine stops: a driver that answers later never holds a sink that is gone. The
+    /// call with null returns only once no call of the driver into the sink is under way, for
+    /// the engine frees the sink right after it.
     attach_fn: ?*const fn (ctx: *anyopaque, sink: ?*Sink) void = null,
 
     pub fn issue(self: Driver, row: *const EffectRow, sink: *Sink) void {
@@ -324,10 +326,11 @@ pub const MockDriver = struct {
 
     /// Reports what a program inside a computer did, as a driver would.
     pub fn observe(self: *MockDriver, observation: Observation) error{ Full, NoSink }!void {
+        // Held until the observation is in the sink: `attach(null)` waits for it, so the engine
+        // frees its sink with nothing left to come.
         self.mutex.lock();
-        const sink = self.sink;
-        self.mutex.unlock();
-        try (sink orelse return error.NoSink).observe(observation);
+        defer self.mutex.unlock();
+        try (self.sink orelse return error.NoSink).observe(observation);
     }
 };
 
@@ -480,6 +483,41 @@ test "a mock driver with faults restores or forks a computer only from a checkpo
     try std.testing.expectEqual(ok, Ask.outcome(d, sink, &next, .{ .restore_checkpoint = .{ .computer = c.id(5), .checkpoint = c.cp(1) } }));
     try std.testing.expectEqual(unknown, Ask.outcome(d, sink, &next, .{ .restore_checkpoint = .{ .computer = c.id(5), .checkpoint = c.cp(4) } }));
     try std.testing.expectEqual(unknown, Ask.outcome(d, sink, &next, .{ .fork_computer = .{ .source = c.id(5), .checkpoint = c.cp(3), .fork = c.id(6), .name = name } }));
+}
+
+test "a mock driver's observation under way holds up the engine taking its sink back" {
+    const sink = try std.testing.allocator.create(Sink);
+    defer std.testing.allocator.destroy(sink);
+    sink.* = .{};
+    var mock: MockDriver = .{};
+    mock.driver().attach(sink);
+    const Threads = struct {
+        fn observe(m: *MockDriver) void {
+            m.observe(.{ .port_finished = .{ .port = @fromBackingInt(1) } }) catch |err| switch (err) {
+                error.Full, error.NoSink => {},
+            };
+        }
+        fn detach(m: *MockDriver, done: *std.atomic.Value(bool)) void {
+            m.driver().attach(null);
+            done.store(true, .release);
+        }
+    };
+    // The sink is busy: the observation waits for it, on the driver's thread.
+    sink.mutex.lock();
+    const observer = try std.Thread.spawn(.{}, Threads.observe, .{&mock});
+    sys.sleepMs(100);
+    // The engine stops: once `attach(null)` returns, it frees the sink.
+    var detached: std.atomic.Value(bool) = .init(false);
+    const detacher = try std.Thread.spawn(.{}, Threads.detach, .{ &mock, &detached });
+    sys.sleepMs(100);
+    const returned_first = detached.load(.acquire);
+    sink.mutex.unlock();
+    observer.join();
+    detacher.join();
+    if (returned_first) {
+        std.debug.print("the sink was taken back while an observation was still to be put in it\n", .{});
+        return error.TestUnexpectedResult;
+    }
 }
 
 test "results and observations leave the sink in the order they came" {

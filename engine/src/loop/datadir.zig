@@ -167,6 +167,21 @@ pub fn openWithSys(ops: *const sys.Sys, root: []const u8) StartError!DataDir {
     return dir;
 }
 
+/// Removes the new files a stop left in the data directory and in `engine/` before their rename:
+/// a copy of the layout, of the log, or of the seal key, which no reader looks for and nothing
+/// else removes. Called with the lock held, before anything there is read or written.
+pub fn removeNewFiles(dir: *const DataDir, gpa: std.mem.Allocator) (StartError || error{OutOfMemory})!void {
+    var buf: sys.PathBuf = undefined;
+    for ([_][:0]const u8{ dir.rootZ(), try dir.sub(&buf, "engine") }) |p| {
+        dir.ops.removeNewFiles(gpa, p) catch |err| switch (err) {
+            error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
+            error.NameTooLong => return error.NameTooLong,
+            error.OutOfMemory => return error.OutOfMemory,
+            error.WriteFailed => return error.WriteFailed,
+        };
+    }
+}
+
 /// Fails unless the open file belongs to this user and nobody else may use it.
 pub fn checkPrivateFile(fd: sys.Fd) StartError!void {
     return checkPrivateFileWithSys(&sys.real, fd);

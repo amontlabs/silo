@@ -140,6 +140,9 @@ const Conn = struct {
     /// Bytes waiting to be sent, from `out_pos`.
     out: std.ArrayList(u8) = .empty,
     out_pos: usize = 0,
+    /// The peer ended its side between two frames while answers were still waiting: nothing more
+    /// is read, what is waiting is sent, and then the connection is closed.
+    draining: bool = false,
 
     fn live(c: *const Conn) bool {
         return c.fd >= 0;
@@ -310,7 +313,8 @@ pub const Engine = struct {
             if (self.accept_paused_until) |until| wait_ns = @min(wait_ns, until -| now);
             for (&self.conns, 0..) |*c, i| {
                 if (!c.live()) continue;
-                const events: i16 = if (c.pending() > 0) socket.poll_in | socket.poll_out else socket.poll_in;
+                // A peer that ended its side is readable for ever: only what it is owed is sent.
+                const events: i16 = if (c.draining) socket.poll_out else if (c.pending() > 0) socket.poll_in | socket.poll_out else socket.poll_in;
                 fds[n] = .{ .fd = c.fd, .events = events, .revents = 0 };
                 owners[n] = i;
                 n += 1;
@@ -333,6 +337,12 @@ pub const Engine = struct {
                 if (!c.live()) continue;
                 if (pfd.revents & socket.poll_out != 0) self.flushOut(c);
                 if (!c.live()) continue;
+                if (c.draining) {
+                    // Nothing more is read of it. A peer gone both ways, or a socket in error,
+                    // takes nothing more either.
+                    if (pfd.revents & (socket.poll_hup | socket.poll_err) != 0) self.closeConn(c);
+                    continue;
+                }
                 if (pfd.revents & socket.poll_readable != 0) try self.onReadable(c);
             }
         }
@@ -342,6 +352,8 @@ pub const Engine = struct {
     /// connection that neither calls nor follows.
     fn deadlineOf(self: *const Engine, c: *const Conn) u64 {
         if (c.frame_started_ns) |t| return t + ms(self.opts.io_timeout_ms);
+        // A peer that ended its side and takes nothing more of what it is owed is gone.
+        if (c.draining) return c.last_active_ns + ms(self.opts.io_timeout_ms);
         if (c.follow != null) return std.math.maxInt(u64);
         return c.last_active_ns + ms(self.opts.idle_timeout_ms);
     }
@@ -426,19 +438,38 @@ pub const Engine = struct {
         self.stats.add(.accepted, 1);
     }
 
-    /// A free connection, or the one idle longest that neither follows nor is mid-frame, closed
-    /// to make room: idle connections never keep a caller out.
+    /// A free connection, or one closed to make room: idle connections never keep a caller out.
+    /// A follower, and a connection in the middle of a frame, is never closed for it. Of the
+    /// others, the one whose close loses least goes, and among those alike the one active least
+    /// recently.
     fn freeSlot(self: *Engine) ?*Conn {
         var idlest: ?*Conn = null;
+        var idlest_loss: u2 = 0;
         for (&self.conns) |*c| {
             if (!c.live()) return c;
             if (c.follow != null or c.frame_started_ns != null) continue;
-            if (idlest == null or c.last_active_ns < idlest.?.last_active_ns) idlest = c;
+            const loss = lossOfClosing(c);
+            if (idlest) |best| {
+                if (loss > idlest_loss) continue;
+                if (loss == idlest_loss and c.last_active_ns >= best.last_active_ns) continue;
+            }
+            idlest = c;
+            idlest_loss = loss;
         }
         const c = idlest orelse return null;
         self.stats.add(.closed_idle, 1);
         self.closeConn(c);
         return c;
+    }
+
+    /// What closing `c` loses. 0: it is owed nothing and nothing from its peer waits to be read.
+    /// 1: it is owed answers, or frames from its peer wait to be read: a client asks for them
+    /// again. 2: its peer ended its side and is still owed answers: it cannot ask again, and a
+    /// peer that stops taking them is closed by its own deadline.
+    fn lossOfClosing(c: *const Conn) u2 {
+        if (c.draining) return 2;
+        if (c.pending() > 0 or socket.bytesWaiting(c.fd) > 0) return 1;
+        return 0;
     }
 
     fn closeConn(self: *Engine, c: *Conn) void {
@@ -486,6 +517,8 @@ pub const Engine = struct {
         if (c.pending() == 0) {
             c.out.clearRetainingCapacity();
             c.out_pos = 0;
+            // A peer that ended its side has had all it was owed.
+            if (c.draining) self.closeConn(c);
         } else if (c.out_pos >= 4096 or c.out_pos * 2 >= c.out.items.len) {
             // What was sent is dropped from the front, so a follower that always has bytes
             // waiting holds only those, never everything it was ever sent.
@@ -523,9 +556,17 @@ pub const Engine = struct {
             };
             const n = got orelse return;
             if (n == 0) {
-                // The peer closed: between frames that is a goodbye, mid-frame a frame cut short.
-                if (c.in_len > 0) self.stats.add(.closed_bad_frames, 1);
+                // The peer ended its side: mid-frame a frame cut short; between frames a goodbye,
+                // after which it still reads what it is owed, as a script that sends its frames
+                // and ends what it writes does. It follows no more.
+                const mid_frame = c.in_len > 0;
+                if (mid_frame) self.stats.add(.closed_bad_frames, 1);
                 self.wipeFrame(c);
+                if (!mid_frame and c.pending() > 0) {
+                    c.draining = true;
+                    c.follow = null;
+                    return;
+                }
                 return self.closeConn(c);
             }
             self.stats.add(.bytes_read, n);

@@ -83,11 +83,6 @@ pub const Vault = struct {
         return e.bytes[0..e.len];
     }
 
-    /// Whether `text` holds the value of a secret, as it is.
-    pub fn holdsValue(secret: []const u8, text: []const u8) bool {
-        return secret.len > 0 and std.mem.indexOf(u8, text, secret) != null;
-    }
-
     pub fn count(self: *const Vault) usize {
         var n: usize = 0;
         for (self.entries) |*e| n += @intFromBool(e.used);
@@ -255,10 +250,19 @@ test "a value in base64 of every alphabet, padded or not, is found and redacted"
     var v = try Vault.init(std.testing.allocator);
     defer v.deinit();
     const id: api.SecretId = @fromBackingInt(2);
-    // 20 bytes: base64 pads them, and the URL-safe alphabet differs from the standard one.
-    const value = "TOPSECRET_ALPHA_99?>";
+    // 13 bytes: base64 pads them, and their base64 holds `+` and `/`, which the URL-safe alphabet
+    // writes `-` and `_`. So the four forms differ, and a text that holds one unpadded holds no
+    // other form: each is found by its own.
+    const value = "\xfb\xefTOPSECRET?>";
     try v.put(id, value);
-    inline for (.{ std.base64.standard, std.base64.standard_no_pad, std.base64.url_safe, std.base64.url_safe_no_pad }) |codec| {
+    const codecs = .{ std.base64.standard, std.base64.standard_no_pad, std.base64.url_safe, std.base64.url_safe_no_pad };
+    var all: [4][32]u8 = undefined;
+    var lens: [4]usize = undefined;
+    inline for (codecs, 0..) |codec, i| lens[i] = codec.Encoder.encode(&all[i], value).len;
+    for (0..4) |i| for (0..i) |j| try std.testing.expect(!std.mem.eql(u8, all[i][0..lens[i]], all[j][0..lens[j]]));
+    try std.testing.expect(std.mem.indexOf(u8, all[2][0..lens[2]], all[1][0..lens[1]]) == null);
+    try std.testing.expect(std.mem.indexOf(u8, all[0][0..lens[0]], all[3][0..lens[3]]) == null);
+    inline for (codecs) |codec| {
         var buf: [64]u8 = undefined;
         const encoded = codec.Encoder.encode(&buf, value);
         var text_buf: [128]u8 = undefined;

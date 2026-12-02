@@ -814,24 +814,25 @@ fn operationOfEffect(state: *const State, effect: ids.EffectId) ?usize {
 
 fn driverResult(ctx: *Ctx, r: effects.DriverResult) Error!void {
     const state = ctx.state;
-    // A result for an effect no longer under way, or for another operation, changes nothing: a
-    // driver may answer twice, or answer an engine that has since started again.
-    const found = operationOfEffect(state, r.effect);
-    if (found == null) return;
-    const i = found.?;
-    if (state.operations.items[i].id != r.op) return;
-    const op = state.operations.items[i];
-    state.operations.orderedRemove(i);
-    if (op.holds()) |id| rowOf(&state.computers, id).op = null;
-    const outcome: api.OperationOutcome = switch (r.outcome) {
-        .ok => .done,
-        .failed => |f| .{ .failed = f.code() },
-    };
-    try finish(ctx, &op.work, switch (r.outcome) {
-        .ok => .done,
-        .failed => .failed,
-    });
-    try emit(ctx, .{ .operation_finished = .{ .op = op.id, .outcome = outcome, .computer = op.computer() } });
+    if (operationOfEffect(state, r.effect)) |i| {
+        // A result for another operation than the one under way changes nothing.
+        if (state.operations.items[i].id != r.op) return;
+        const op = state.operations.items[i];
+        state.operations.orderedRemove(i);
+        if (op.holds()) |id| rowOf(&state.computers, id).op = null;
+        const outcome: api.OperationOutcome = switch (r.outcome) {
+            .ok => .done,
+            .failed => |f| .{ .failed = f.code() },
+        };
+        try finish(ctx, &op.work, switch (r.outcome) {
+            .ok => .done,
+            .failed => .failed,
+        });
+        try emit(ctx, .{ .operation_finished = .{ .op = op.id, .outcome = outcome, .computer = op.computer() } });
+    } else {
+        // A result for an effect no longer under way changes nothing: a driver may answer
+        // twice, or answer an engine that has since started again.
+    }
 }
 
 fn setComputerState(ctx: *Ctx, id: ids.ComputerId, to: api.ComputerState) Error!void {
@@ -1019,9 +1020,7 @@ fn portOpened(ctx: *Ctx, port: ids.PortId, port_finished: bool, outcome: moves.O
 fn observation(ctx: *Ctx, o: *const input.Observation) Error!void {
     const state = ctx.state;
     switch (o.*) {
-        .link_requested => |*l| {
-            // What a driver saw of a computer the engine no longer holds changes nothing.
-            if (state_mod.indexOf(&state.computers, l.computer) == null) return;
+        .link_requested => |*l| if (state_mod.indexOf(&state.computers, l.computer) != null) {
             if (state.links.isFull()) {
                 // The oldest pending link makes room, and says so.
                 const oldest = state.links.items[0].id;
@@ -1038,12 +1037,11 @@ fn observation(ctx: *Ctx, o: *const input.Observation) Error!void {
             };
             state.links.appendAssumeCapacity(row);
             try emit(ctx, .{ .link_requested = row });
+        } else {
+            // What a driver saw of a computer the engine no longer holds changes nothing.
         },
-        .port_finished => |ref| {
-            // What a driver saw of a port the engine no longer holds changes nothing.
-            const index = state_mod.indexOf(&state.ports, ref.port);
-            if (index == null) return;
-            const p = &state.ports.items[index.?];
+        .port_finished => |ref| if (state_mod.indexOf(&state.ports, ref.port)) |index| {
+            const p = &state.ports.items[index];
             switch (p.kind) {
                 .oneshot_callback => {},
                 .forward => return,
@@ -1062,6 +1060,8 @@ fn observation(ctx: *Ctx, o: *const input.Observation) Error!void {
                     ctx.out.changed = true;
                 },
             }
+        } else {
+            // What a driver saw of a port the engine no longer holds changes nothing.
         },
     }
 }

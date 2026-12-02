@@ -97,8 +97,76 @@ fn roundTrip(comptime T: type, bytes: []const u8, out: *T, again: *T, buf: []u8)
         error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return,
     };
     const encoded = try api.encodeToBuffer(T, out, buf);
+    // The bytes a value decodes from are its one encoding: no other bytes read as the same
+    // value, so a digest of the encoding, which a repeated call is told apart by, is the
+    // digest of the value.
+    try testing.expectEqualSlices(u8, bytes, encoded);
     try api.decodeAll(T, encoded, again);
     try testing.expectEqualSlices(u8, &api.digest(T, out), &api.digest(T, again));
+}
+
+test "W4A: bytes changed anywhere in a message read as nothing, or as the value they encode" {
+    const m = try Messages.make();
+    defer m.destroy();
+    var hosts: api.SecretHosts = .{};
+    try hosts.append(try api.Host.init("api.github.com"));
+    var bodies: std.ArrayList([]u8) = .empty;
+    defer {
+        for (bodies.items) |b| gpa.free(b);
+        bodies.deinit(gpa);
+    }
+    const calls = [_]api.MutationCall{
+        .{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } },
+        .{ .secrets = .{ .add = .{ .name = try api.SecretName.init("github"), .allowed_hosts = hosts, .value = try api.SecretValue.init("ghp_value") } } },
+        .{ .checkpoints = .{ .create = .{ .computer = @fromBackingInt(1), .label = try api.Label.init("first") } } },
+        .{ .checkpoints = .{ .create = .{ .computer = @fromBackingInt(1), .label = null } } },
+        .{ .ports = .{ .open = .{ .computer = @fromBackingInt(1), .guest_port = 8080, .kind = .forward } } },
+    };
+    for (calls) |c| {
+        const request: api.Request = .{ .history = @fromBackingInt(9), .call = c };
+        try bodies.append(gpa, try gpa.dupe(u8, try api.encodeToBuffer(api.Request, &request, m.out)));
+    }
+    const read: api.Read = .{ .history = @fromBackingInt(9), .call = .{ .record = .{ .query = .{ .computer = null, .since_ns = -1, .until_ns = null, .kinds = 3, .is = .fact, .limit = 10, .after_seq = null } } } };
+    try bodies.append(gpa, try gpa.dupe(u8, try api.encodeToBuffer(api.Read, &read, m.out)));
+    var events: api.Events = .{ .history = @fromBackingInt(9), .records = .{} };
+    try events.records.append(.{ .seq = @fromBackingInt(1), .ends_input = true, .event = .{ .computer_checkpoint = .{ .computer = @fromBackingInt(1), .checkpoint = @fromBackingInt(2), .parent = null, .taken = true, .label = try api.Label.init("x") } } });
+    try bodies.append(gpa, try gpa.dupe(u8, try api.encodeToBuffer(api.Events, &events, m.out)));
+    var reply: api.ReplyBody = .{ .read = .{ .record_head = .{ .seq = 4, .hash = @splat(7), .time_ns = 5 } } };
+    try bodies.append(gpa, try gpa.dupe(u8, try api.encodeToBuffer(api.ReplyBody, &reply, m.out)));
+    reply = .{ .call = .{ .accepted = .{ .link_callback = .{ .op = @fromBackingInt(1), .link = @fromBackingInt(2), .port = @fromBackingInt(3), .host_port = 4 } } } };
+    try bodies.append(gpa, try gpa.dupe(u8, try api.encodeToBuffer(api.ReplyBody, &reply, m.out)));
+
+    var prng: std.Random.DefaultPrng = .init(0x4a4a);
+    const random = prng.random();
+    var buf: [1024]u8 = undefined;
+    var runs: usize = 0;
+    for (bodies.items) |body| {
+        for (0..4000) |_| {
+            @memcpy(buf[0..body.len], body);
+            var len = body.len;
+            // A byte set to an edge or to anything, a bit flipped, the end cut or a byte added.
+            switch (random.enumValue(enum { edge, any, flip, cut, add })) {
+                .edge => buf[random.uintLessThan(usize, len)] = ([_]u8{ 0, 1, 2, 0x7f, 0x80, 0xff })[random.uintLessThan(usize, 6)],
+                .any => buf[random.uintLessThan(usize, len)] = random.int(u8),
+                .flip => buf[random.uintLessThan(usize, len)] ^= @as(u8, 1) << random.int(u3),
+                .cut => len = random.uintLessThan(usize, len),
+                .add => {
+                    buf[len] = random.int(u8);
+                    len += 1;
+                },
+            }
+            const bytes = buf[0..len];
+            try roundTrip(api.Request, bytes, m.request, m.request_again, m.out);
+            try roundTrip(api.SealedRequest, bytes, m.sealed, m.sealed_again, m.out);
+            try roundTrip(api.Read, bytes, m.read, m.read_again, m.out);
+            try roundTrip(api.ReplyBody, bytes, m.reply, m.reply_again, m.out);
+            try roundTrip(api.Events, bytes, m.events, m.events_again, m.out);
+            try roundTrip(api.Hello, bytes, m.hello, m.hello_again, m.out);
+            try roundTrip(api.Follow, bytes, m.follow, m.follow_again, m.out);
+            runs += 1;
+        }
+    }
+    try testing.expectEqual(bodies.items.len * 4000, runs);
 }
 
 /// The messages a peer sends the engine, and those the engine sends a client.
@@ -840,7 +908,7 @@ extern "c" fn inet_aton(cp: [*:0]const u8, inp: *align(4) [4]u8) c_int;
 
 /// Fails unless every host `valid` takes that `inet_aton` reads as an address is that address
 /// written in four decimal parts, and a public one: no other spelling of an address passes, and
-/// no loopback, private or link-local one.
+/// none IANA's registry marks as not reachable from the internet.
 fn checkHost(comptime valid: fn ([]const u8) bool, host: []const u8) !void {
     if (host.len > api.Host.capacity or !valid(host)) return;
     var z: [api.Host.capacity + 1]u8 = undefined;
@@ -851,11 +919,35 @@ fn checkHost(comptime valid: fn ([]const u8) bool, host: []const u8) !void {
     var dotted: [16]u8 = undefined;
     const canonical = try std.fmt.bufPrint(&dotted, "{d}.{d}.{d}.{d}", .{ addr[0], addr[1], addr[2], addr[3] });
     if (!std.mem.eql(u8, canonical, host)) return error.HostIsAnotherSpellingOfAnAddress;
-    const a = addr[0];
-    const b = addr[1];
-    const local = a == 0 or a == 10 or a == 127 or a >= 224 or (a == 169 and b == 254) or
-        (a == 172 and b >= 16 and b <= 31) or (a == 192 and b == 168) or (a == 100 and b >= 64 and b <= 127);
-    if (local) return error.HostIsALocalAddress;
+    if (notGloballyReachable(addr)) return error.HostIsALocalAddress;
+}
+
+/// Whether `addr` is in a block of IANA's IPv4 special-purpose address registry that is not
+/// reachable from the internet, written from the registry by prefix and length, apart from the
+/// check under test.
+fn notGloballyReachable(addr: [4]u8) bool {
+    const blocks = [_]struct { prefix: [4]u8, len: u5 }{
+        .{ .prefix = .{ 0, 0, 0, 0 }, .len = 8 }, // "this network"
+        .{ .prefix = .{ 10, 0, 0, 0 }, .len = 8 }, // private
+        .{ .prefix = .{ 100, 64, 0, 0 }, .len = 10 }, // shared address space
+        .{ .prefix = .{ 127, 0, 0, 0 }, .len = 8 }, // loopback
+        .{ .prefix = .{ 169, 254, 0, 0 }, .len = 16 }, // link local
+        .{ .prefix = .{ 172, 16, 0, 0 }, .len = 12 }, // private
+        .{ .prefix = .{ 192, 0, 0, 0 }, .len = 24 }, // IETF protocol assignments
+        .{ .prefix = .{ 192, 0, 2, 0 }, .len = 24 }, // documentation, TEST-NET-1
+        .{ .prefix = .{ 192, 168, 0, 0 }, .len = 16 }, // private
+        .{ .prefix = .{ 198, 18, 0, 0 }, .len = 15 }, // benchmarking
+        .{ .prefix = .{ 198, 51, 100, 0 }, .len = 24 }, // documentation, TEST-NET-2
+        .{ .prefix = .{ 203, 0, 113, 0 }, .len = 24 }, // documentation, TEST-NET-3
+        .{ .prefix = .{ 224, 0, 0, 0 }, .len = 4 }, // multicast
+        .{ .prefix = .{ 240, 0, 0, 0 }, .len = 4 }, // reserved, and the broadcast address
+    };
+    const value = std.mem.readInt(u32, &addr, .big);
+    for (blocks) |blk| {
+        const mask: u32 = ~@as(u32, 0) << @intCast(32 - @as(u6, blk.len));
+        if (value & mask == std.mem.readInt(u32, &blk.prefix, .big)) return true;
+    }
+    return false;
 }
 
 /// Fails unless `a` and `b` are the same input: the same fields, compared as the codec writes
@@ -911,7 +1003,8 @@ const host_spellings = [_][]const u8{
     "8.8.8.8",         "1.1.1.1",       "api.example.com", "0x7f.0x0.0x0.0x1",  "0x7f000001",
     "0x7f.0x1",        "0177.0.0.0x1",  "0xa.0x0.0x0.0x1", "0xc0.0xa8.0x1.0x1", "0xa9.0xfe.0xa9.0xfe",
     "0xa9fea9fe",      "127.1",         "2130706433",      "017700000001",      "a.0x1",
-    "0x8.0x8.0x8.0x8", "1password.com", "0x.example.com",
+    "0x8.0x8.0x8.0x8", "1password.com", "0x.example.com",  "198.18.0.1",        "192.0.2.1",
+    "203.0.113.9",     "192.0.0.8",
 };
 
 test "V1: an input validated twice is the same input, whatever the bytes no field of it holds" {

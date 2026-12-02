@@ -1758,3 +1758,24 @@ test "a directory read for named files sees which of them it holds, and null for
     try testing.expectError(error.OpenFailed, s.filesAmong("/d", &names));
     try sim.expectNoLeaks();
 }
+
+test "the new files writeFileAtomic left before their rename are removed, and nothing else" {
+    var sim: SimSys = .init(testing.allocator, .{});
+    defer sim.deinit();
+    sim.mkdirDurable("/d");
+    const s = sim.ops();
+    // What a stop before the rename leaves.
+    sim.fault = .{ .at = 1, .op = .rename, .effect = .torn };
+    try testing.expectError(error.WriteFailed, s.writeFileAtomic("/d", "f", "hello"));
+    sim.restart();
+    const kept = [_][]const u8{ "/d/f.new-1f", "/d/.new-", "/d/.new-1F", "/d/.new-xyz", "/d/.new-0123456789abcdef0", "/d/head" };
+    for (kept) |p| sim.writeDurable(p, "x");
+    try s.removeNewFiles(testing.allocator, "/d");
+    const files = try sim.files(testing.allocator);
+    defer {
+        for (files) |f| testing.allocator.free(f.path);
+        testing.allocator.free(files);
+    }
+    try testing.expectEqual(kept.len, files.len);
+    for (kept) |p| try testing.expect(sim.exists(p));
+}

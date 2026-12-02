@@ -23,8 +23,9 @@
  * - silo_client_close and silo_client_deinit may be called while another thread is in a call:
  *   that call is woken and returns a failure, and the handle is freed when it has returned.
  *   A call still waiting for its turn on the handle returns SILO_HANDLE_CLOSED without reaching
- *   the engine. silo_client_deinit returns once every such call has. A handle is never issued
- *   twice, even across silo_client_deinit and silo_client_init.
+ *   the engine. silo_client_deinit returns once every such call has. A call it woke returns its
+ *   failure with no message: the library frees every buffer it holds as it stops. A handle is
+ *   never issued twice, even across silo_client_deinit and silo_client_init.
  * - A handle's calls and reads are pinned to the history of the engine it opened on. Once the
  *   engine is rebuilt with a new history, none of them is carried out or answered in it: a call
  *   already written to the engine fails with SILO_OUTCOME_UNKNOWN, and every other call and
@@ -36,7 +37,8 @@
  *   once more in a new session when the engine had evicted its session before reading it. It
  *   fails with SILO_OUTCOME_UNKNOWN when it may or may not have been carried out: the connection
  *   dropped every time, or the engine, when the call was sent again after a drop, had evicted
- *   its session or taken a later number of it. The next call then goes in a new session.
+ *   its session or taken a later number of it, or what then answered at its socket was another
+ *   version, another user or broke the protocol. The next call then goes in a new session.
  * - Answers are UTF-8 JSON objects whose first field is "v", the version of their form. A list
  *   is {"v":2,"rows":[...]}, every page of it: the library pages through the engine's answer.
  *   silo_record_query answers with the stored record lines, one per line, each with its "v":

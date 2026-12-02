@@ -166,6 +166,8 @@ fn report(world: *const World, json: bool, f: Failure) Writer.Error!void {
 pub const FdWriter = struct {
     fd: sys.Fd,
     interface: Writer,
+    /// Whether what was written so far ends inside a line.
+    mid_line: bool = false,
 
     pub fn init(fd: sys.Fd, buffer: []u8) FdWriter {
         return .{ .fd = fd, .interface = .{ .vtable = &.{ .drain = drain }, .buffer = buffer } };
@@ -173,25 +175,35 @@ pub const FdWriter = struct {
 
     fn drain(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
         const self: *FdWriter = @alignCast(@fieldParentPtr("interface", w));
-        try put(self.fd, w.buffer[0..w.end]);
+        try self.put(w.buffer[0..w.end]);
         w.end = 0;
         var n: usize = 0;
         for (data[0 .. data.len - 1]) |bytes| {
-            try put(self.fd, bytes);
+            try self.put(bytes);
             n += bytes.len;
         }
         const pattern = data[data.len - 1];
         for (0..splat) |_| {
-            try put(self.fd, pattern);
+            try self.put(pattern);
             n += pattern.len;
         }
         return n;
     }
 
-    fn put(fd: sys.Fd, bytes: []const u8) Writer.Error!void {
-        sys.writeAll(fd, bytes) catch |err| switch (err) {
+    /// Writes `bytes`. Once a signal asked `engine follow` to stop, only the rest of a line
+    /// already begun is written, so a program that reads the lines never gets half of one; a
+    /// reader that does not read holds that write until `onAlarm` ends the process.
+    fn put(self: *FdWriter, bytes: []const u8) Writer.Error!void {
+        var rest = bytes;
+        if (stop.load(.acquire)) {
+            if (!self.mid_line) return;
+            if (std.mem.indexOfScalar(u8, rest, '\n')) |end| rest = rest[0 .. end + 1];
+        }
+        if (rest.len == 0) return;
+        sys.writeAll(self.fd, rest) catch |err| switch (err) {
             error.WriteFailed => return error.WriteFailed,
         };
+        self.mid_line = rest[rest.len - 1] != '\n';
     }
 };
 
@@ -200,19 +212,31 @@ var stop: std.atomic.Value(bool) = .init(false);
 var following: std.atomic.Value(bool) = .init(false);
 /// The connection `engine follow` waits on, shut by a signal to wake it at once.
 var follow_fd: std.atomic.Value(sys.Fd) = .init(-1);
+/// How long `engine follow` may take to end after a signal: to finish the line it was printing,
+/// and to look at `stop`. A reader that does not read would hold it in its write for ever.
+const stop_grace_s = 1;
 
 /// SIGINT, SIGTERM, SIGHUP and SIGQUIT. A prompt that changed the terminal puts it back first,
 /// throwing away what was typed: no part of a secret's value is left for the shell. `engine
-/// follow` then stops, and anything else ends at once, as the signal would end it.
+/// follow` then finishes the line it was printing and stops at its next look, with 0, and
+/// `onAlarm` ends it after `stop_grace_s` if anything holds it; anything else ends at once, as
+/// the signal would end it.
 fn onSignal(sig: std.posix.SIG) callconv(.c) void {
     secret_input.restoreEcho();
     if (following.load(.acquire)) {
-        stop.store(true, .release);
+        if (!stop.swap(true, .acq_rel)) _ = std.c.alarm(stop_grace_s);
         const fd = follow_fd.load(.acquire);
         if (fd >= 0) _ = std.c.shutdown(fd, std.c.SHUT.RDWR);
         return;
     }
     std.c._exit(128 + @as(c_int, @intCast(@backingInt(sig))));
+}
+
+/// SIGALRM, armed only by a signal that stopped `engine follow`: what still holds it, a write to a
+/// reader that does not read, ends here, with 0 as a stop does.
+fn onAlarm(_: std.posix.SIG) callconv(.c) void {
+    secret_input.restoreEcho();
+    std.c._exit(0);
 }
 
 /// SIGPIPE: restores a prompt's terminal and ends the command silently (141), even while
@@ -256,14 +280,16 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     const hardened = if (sys.disableCoreDumps()) |_| true else |err| switch (err) {
         error.LimitFailed => false,
     };
-    // Each of the five signals is held off while the handler of another runs: a second signal
+    // Each of the six signals is held off while the handler of another runs: a second signal
     // never cuts into the first one's putting the terminal back. SIGPIPE is among them so a
     // closed pipe ends the command silently (141) after restoring a prompt's terminal; the
-    // engine's own socket uses SO_NOSIGPIPE / MSG_NOSIGNAL and never raises SIGPIPE.
+    // engine's own socket uses SO_NOSIGPIPE / MSG_NOSIGNAL and never raises SIGPIPE. SIGALRM is
+    // armed only once a signal stopped `engine follow`.
     const signals = [_]std.posix.SIG{ .INT, .TERM, .HUP, .QUIT };
     var mask = std.posix.sigemptyset();
     for (signals) |sig| std.posix.sigaddset(&mask, sig);
     std.posix.sigaddset(&mask, .PIPE);
+    std.posix.sigaddset(&mask, .ALRM);
     var act: std.posix.Sigaction = .{
         .handler = .{ .handler = onSignal },
         .mask = mask,
@@ -276,6 +302,12 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         .flags = 0,
     };
     std.posix.sigaction(.PIPE, &pipe_act, null);
+    var alarm_act: std.posix.Sigaction = .{
+        .handler = .{ .handler = onAlarm },
+        .mask = mask,
+        .flags = 0,
+    };
+    std.posix.sigaction(.ALRM, &alarm_act, null);
     // A standard descriptor left closed is opened on /dev/null, before anything else opens one:
     // else the engine's socket could take its number, and be read as standard input.
     for ([_]sys.Fd{ std.c.STDIN_FILENO, std.c.STDOUT_FILENO, std.c.STDERR_FILENO }) |fd| {

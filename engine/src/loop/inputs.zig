@@ -42,8 +42,10 @@ pub fn seal(
     return .{ .ok = .{ .frame = .{ .origin = origin, .header = header, .sealed = sealed.body }, .secret_value = sealed.secret_value } };
 }
 
-/// The refusal of a `secrets.add` whose value is empty, or whose name or hosts hold its value. A
-/// client checks the same before it sends, so a refusal here is for a client that did not.
+/// The refusal of a `secrets.add` whose value is empty, or whose name or hosts hold its value in
+/// any form the vault looks for: a name may hold the value's URL-safe base64, which the vault
+/// does not know yet when the name enters the state and the log. A client checks the value as it
+/// is before it sends, so a refusal here is for a client that did not, or for another form.
 fn guardSecrets(sealed: api.Sealed) ?api.ErrorCode {
     const value = sealed.secret_value orelse return null;
     if (value.len == 0) return .invalid_input;
@@ -55,9 +57,12 @@ fn guardSecrets(sealed: api.Sealed) ?api.ErrorCode {
     switch (req.call) {
         .secrets => |s| switch (s) {
             .add => |*a| {
-                if (Vault.holdsValue(value, a.name.slice())) return .invalid_input;
+                var forms: secret_vault.Forms = undefined;
+                forms.fill(value);
+                defer forms.wipe();
+                if (forms.foundIn(a.name.slice())) return .invalid_input;
                 for (a.allowed_hosts.constSlice()) |*h| {
-                    if (Vault.holdsValue(value, h.slice())) return .invalid_input;
+                    if (forms.foundIn(h.slice())) return .invalid_input;
                 }
             },
             .attach, .detach, .delete => {},
@@ -244,33 +249,88 @@ pub const Taken = enum { keep, redacted, drop };
 
 /// Replaces a secret's value in a URL a program inside asked to open by the secret's placeholder,
 /// before it enters the state, the log or an event: the URL is text the program chose. The
-/// observation is dropped when there is no memory to take the value out, or when the URL with its
-/// placeholders is longer than `api.Url.capacity`; a dropped observation's URL is wiped, so the
-/// value is left in no byte of it.
+/// observation is dropped when there is no memory to take the value out, when the URL with its
+/// placeholders is longer than `api.Url.capacity`, or when the URL with its `%XX` escapes undone
+/// still holds a value: a library that puts a value in a query escapes the bytes a URL reserves,
+/// and a browser undoes them. A dropped observation's URL is wiped, so the value is left in no
+/// byte of it.
 pub fn redactObservation(gpa: std.mem.Allocator, vault: *const Vault, raw: *input.Raw) Taken {
     switch (raw.*) {
         .observation => |*o| switch (o.*) {
-            .link_requested => |*l| if (l.url.checkedSlice()) |text| if (vault.appearsIn(text)) {
-                const redacted = vault.redact(gpa, text) catch |err| switch (err) {
-                    error.OutOfMemory => return wipeAndDrop(&l.url),
-                };
-                defer {
-                    std.crypto.secureZero(u8, redacted);
-                    gpa.free(redacted);
+            .link_requested => |*l| if (l.url.checkedSlice()) |text| {
+                var taken: Taken = .keep;
+                if (vault.appearsIn(text)) {
+                    const redacted = vault.redact(gpa, text) catch |err| switch (err) {
+                        error.OutOfMemory => return wipeAndDrop(&l.url),
+                    };
+                    defer {
+                        std.crypto.secureZero(u8, redacted);
+                        gpa.free(redacted);
+                    }
+                    // A placeholder is longer than some values: a URL that no longer fits a link
+                    // is dropped whole, never cut, which would end it inside a placeholder and
+                    // send the browser where the program never asked.
+                    l.url = api.Url.init(redacted) catch |err| switch (err) {
+                        error.TooLong => return wipeAndDrop(&l.url),
+                    };
+                    taken = .redacted;
                 }
-                // A placeholder is longer than some values: a URL that no longer fits a link is
-                // dropped whole, never cut, which would end it inside a placeholder and send the
-                // browser where the program never asked.
-                l.url = api.Url.init(redacted) catch |err| switch (err) {
-                    error.TooLong => return wipeAndDrop(&l.url),
-                };
-                return .redacted;
+                if (escapedHoldsValue(vault, l.url.slice())) return wipeAndDrop(&l.url);
+                return taken;
             },
             .port_finished => {},
         },
         .frame, .driver, .clock => {},
     }
     return .keep;
+}
+
+/// How many times a URL's escapes are undone: a URL nested in a query is escaped once more for
+/// each level, `/` written `%2F`, then `%252F`, and each page it passes through undoes one.
+const escape_levels_max = 4;
+
+/// Whether `url` with its `%XX` escapes undone, once or again up to `escape_levels_max` times,
+/// and with `+` read as a space too, as a query is read, holds a value the vault holds. Each
+/// decoded copy is wiped.
+fn escapedHoldsValue(vault: *const Vault, url: []const u8) bool {
+    if (std.mem.indexOfAny(u8, url, "%+") == null) return false;
+    var bufs: [2][api.Url.capacity]u8 = undefined;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&bufs));
+    for ([_]bool{ false, true }) |plus_is_space| {
+        var text = url;
+        for (0..escape_levels_max) |level| {
+            const decoded = percentDecode(text, &bufs[level % 2], plus_is_space);
+            if (std.mem.eql(u8, decoded, text)) break;
+            if (vault.appearsIn(decoded)) return true;
+            text = decoded;
+        }
+    }
+    return false;
+}
+
+/// `url` with each `%` and two hex digits, of either case, as the byte they name, into `out`,
+/// which is as long as any URL. A `%` not followed by two hex digits stays as it is.
+fn percentDecode(url: []const u8, out: *[api.Url.capacity]u8, plus_is_space: bool) []const u8 {
+    var o: usize = 0;
+    var i: usize = 0;
+    while (i < url.len and o < out.len) : (o += 1) {
+        if (url[i] == '%' and i + 2 < url.len) {
+            const hi = std.fmt.charToDigit(url[i + 1], 16) catch |err| switch (err) {
+                error.InvalidCharacter => null,
+            };
+            const lo = std.fmt.charToDigit(url[i + 2], 16) catch |err| switch (err) {
+                error.InvalidCharacter => null,
+            };
+            if (hi != null and lo != null) {
+                out[o] = hi.? * 16 + lo.?;
+                i += 3;
+                continue;
+            }
+        }
+        out[o] = if (plus_is_space and url[i] == '+') ' ' else url[i];
+        i += 1;
+    }
+    return out[0..o];
 }
 
 /// Zeroes every byte of a URL that held a secret's value, and drops the observation it came in.
