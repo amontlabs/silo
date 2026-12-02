@@ -239,7 +239,10 @@ pub const Journal = struct {
         const per_desc = (block_size - 12 - 4) / tag_bytes;
         if (fs_blocks.len == 0 or fs_blocks.len > per_desc) return error.JournalFull;
         const need: u32 = @intCast(fs_blocks.len + 2);
-        if (self.head + need > j.maxlen) return error.JournalFull;
+        // The log goes round: what is not yet written in place must not be overwritten.
+        const span = j.maxlen - j.first;
+        const used = if (self.start == 0) 0 else (self.head + span - self.start) % span;
+        if (used + need >= span) return error.JournalFull;
         if (self.start == 0) {
             self.start = self.head;
             const js = block(disk, journal_block);
@@ -248,6 +251,7 @@ pub const Journal = struct {
             try touched.append(gpa, journal_block);
         }
         const desc_pos = self.head;
+        var pos = desc_pos;
         var desc: [block_size]u8 = @splat(0);
         putBe32(&desc, 0, jbd2.magic);
         putBe32(&desc, 4, jbd2.block_descriptor);
@@ -269,14 +273,14 @@ pub const Journal = struct {
             } else {
                 std.mem.writeInt(u16, desc[o + 6 ..][0..2], @truncate(flags), .big);
             }
-            const pos = desc_pos + 1 + @as(u32, @intCast(i));
+            pos = j.next(pos);
             block(disk, posBlock(pos)).* = data;
             try touched.append(gpa, posBlock(pos));
         }
         j.seal(jbd2.block_descriptor, &desc);
         block(disk, posBlock(desc_pos)).* = desc;
         try touched.append(gpa, posBlock(desc_pos));
-        const commit_pos = desc_pos + need - 1;
+        const commit_pos = j.next(pos);
         var c: [block_size]u8 = @splat(0);
         putBe32(&c, 0, jbd2.magic);
         putBe32(&c, 4, jbd2.block_commit);
@@ -285,7 +289,7 @@ pub const Journal = struct {
         j.seal(jbd2.block_commit, &c);
         block(disk, posBlock(commit_pos)).* = c;
         try touched.append(gpa, posBlock(commit_pos));
-        self.head += need;
+        self.head = j.next(commit_pos);
         self.seq += 1;
     }
 
@@ -301,7 +305,6 @@ pub const Journal = struct {
         putBe32(js, 0x1C, 0);
         try touched.append(gpa, journal_block);
         self.start = 0;
-        self.head = 1;
     }
 };
 

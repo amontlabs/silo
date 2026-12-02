@@ -485,7 +485,12 @@ pub const Store = struct {
                 error.Crashed => return err,
                 else => continue,
             };
-            if (needs != 0) req.needs = needs;
+            // A batch filled during the copy was flushed and released the change: its later
+            // blocks are in a newer batch, which it waits for.
+            if (needs > self.flushed) {
+                req.needs = needs;
+                req.state = .waiting;
+            }
         }
     }
 

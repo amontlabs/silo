@@ -19,6 +19,7 @@ pub const jbd2 = @import("jbd2.zig");
 pub const image = @import("image.zig");
 pub const scrub = @import("scrub.zig");
 pub const fork = @import("fork.zig");
+pub const observer = @import("observer.zig");
 
 pub const Store = delta.Store;
 pub const Planted = delta.Planted;
@@ -47,4 +48,6 @@ test {
     _ = image;
     _ = scrub;
     _ = fork;
+    _ = observer;
+    _ = @import("fuzz_test.zig");
 }
