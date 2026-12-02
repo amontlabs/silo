@@ -70,7 +70,7 @@ private struct ToastCard: View {
     private static let lifetime: Duration = .seconds(6)
 
     private var goesOnItsOwn: Bool {
-        (item.kind == .info || item.kind == .success) && item.detail == nil && item.action == nil
+        (item.kind == .info || item.kind == .success) && item.detail == nil
     }
 
     var body: some View {
@@ -88,12 +88,6 @@ private struct ToastCard: View {
                     .textSelection(.enabled)
                 if let detail = item.detail {
                     detailRow(detail)
-                }
-                if let action = item.action {
-                    ActionButton(title: action.title, size: .compact) {
-                        store.dismissToast(item.id)
-                        Task { await store.performRevert(action) }
-                    }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)

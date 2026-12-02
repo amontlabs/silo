@@ -147,27 +147,14 @@ struct MenuBarDeck: View {
     }
 }
 
-/// A browser link a program inside a computer asks to open, with its two answers. The answer
-/// given stays busy until the engine's state drops the link, its action is resolved, or the state
-/// is read again. A refused answer frees the row and says why under it, since the window that
-/// shows notices may be closed.
+/// A browser link a program inside a computer asks to open, with its two answers. It reads the
+/// answer from the store, as Overview's row does: both show the same answer under way, and why
+/// the last one was not done is said under it, since the window that shows notices may be
+/// closed.
 private struct DeckLinkRow: View {
     let store: SiloStore
     let link: LinkRow
 
-    private enum Choice: Equatable { case open, deny }
-
-    @State private var choice: Choice?
-    /// The call has returned and the row waits for the engine's state.
-    @State private var returned = false
-    /// The store's pending action the answer became, while it is pending.
-    @State private var actionId: UInt64?
-    @State private var mark: OverviewNoticeMark?
-    /// The action's outcome was unknown at some point: how it ended is read from the engine's
-    /// state, and no notice from that time says it was refused.
-    @State private var wentUnknown = false
-    /// Why the last answer did not go through.
-    @State private var refusal: String?
     @Environment(\.palette) private var palette
 
     var body: some View {
@@ -175,6 +162,8 @@ private struct DeckLinkRow: View {
         // The same check as Overview's, so a lookalike host is never shown as the host.
         let host = LinkHost.plain(of: link.url)
         let live = store.connectionState.isLive
+        let answer = LinkAnswer(store: store, link: link.id)
+        let history = store.projection?.history
 
         HStack(alignment: .top, spacing: 10) {
             Rectangle()
@@ -198,157 +187,128 @@ private struct DeckLinkRow: View {
                     .lineLimit(2)
                     .truncationMode(.middle)
                     .help(link.url)
-                if let refusal {
-                    Text(refusal)
+                if let problem = answer.problem {
+                    Text(problem)
                         .font(.silo(.small))
-                        .foregroundStyle(palette.ink2)
+                        .foregroundStyle(palette.crimsonText)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 HStack(spacing: 6) {
                     Spacer(minLength: 0)
-                    ActionButton(title: "Deny", size: .compact, isBusy: choice == .deny) { answer(.deny) }
-                        .disabled(choice == .open || (choice == nil && !live))
-                    ActionButton(title: "Open in browser", role: .amber, size: .compact, isBusy: choice == .open) {
-                        answer(.open)
+                    ActionButton(title: "Deny", size: .compact, isBusy: answer.underWay == .denyLink) {
+                        store.submit(.denyLink(link: link.id), history: history)
                     }
-                    .disabled(choice == .deny || (choice == nil && !live))
+                    .disabled(answer.isDisabled(live: live))
+                    ActionButton(title: "Open in browser", role: .amber, size: .compact, isBusy: answer.underWay == .approveLink) {
+                        store.submit(.approveLink(link: link.id), history: history)
+                    }
+                    .disabled(answer.isDisabled(live: live))
                 }
                 .padding(.top, 2)
             }
         }
         .fixedSize(horizontal: false, vertical: true)
         .accessibilityElement(children: .contain)
-        // The action the answer became is resolved, whatever its outcome: a link still there can
-        // be answered again, and a failure says why.
-        .onChange(of: store.pendingActions.map { PendingMark(id: $0.id, unknown: $0.isUnknown) }) { _, pending in
-            guard let id = actionId else { return }
-            if let still = pending.first(where: { $0.id == id }) {
-                if still.unknown { wentUnknown = true }
-                return
-            }
-            refusal = wentUnknown ? nil : mark?.failure(since: store)
-            clear()
-        }
-        // Another history: no answer given in the one before holds.
-        .onChange(of: store.projection?.history) {
-            refusal = nil
-            clear()
-        }
-        // The state was read again: an answer already returned with nothing pending holds no
-        // longer, and a refusal from before may no longer hold.
-        .onChange(of: store.epoch) {
-            refusal = nil
-            if returned, actionId == nil { clear() }
-        }
     }
-
-    private func answer(_ given: Choice) {
-        guard choice == nil else { return }
-        refusal = nil
-        choice = given
-        let history = store.projection?.history
-        let start = OverviewNoticeMark(store)
-        mark = start
-        let linkId = link.id
-        Task {
-            let id = switch given {
-            case .open: await store.perform(.approveLink(link: linkId), history: history)
-            case .deny: await store.perform(.denyLink(link: linkId), history: history)
-            }
-            // Cleared meanwhile: nothing to keep. Of another history: the row is free again.
-            guard choice == given else { return }
-            guard store.projection?.history == history else {
-                refusal = nil
-                clear()
-                return
-            }
-            let pending = id.flatMap { id in store.pendingActions.contains { $0.id == id } ? id : nil }
-            let gone = !(store.projection?.links.contains { $0.id == linkId } ?? false)
-            if id == nil || (pending == nil && start.failed(since: store)) {
-                refusal = gone ? nil : start.failure(since: store)
-                clear()
-            } else if gone {
-                clear()
-            } else {
-                returned = true
-                actionId = pending
-                wentUnknown = pending.flatMap { id in store.pendingActions.first { $0.id == id }?.isUnknown } ?? false
-                // Notices from here on are about how the action ends, not about the call.
-                mark = OverviewNoticeMark(store)
-            }
-        }
-    }
-
-    private func clear() {
-        choice = nil
-        returned = false
-        actionId = nil
-        mark = nil
-        wentUnknown = false
-    }
-}
-
-/// A pending action as the row follows it: whether it is there, and whether its outcome is
-/// unknown.
-private struct PendingMark: Equatable {
-    let id: UInt64
-    let unknown: Bool
 }
 
 /// One computer in the menu bar panel: its state, its name, its network mode, the actions its
-/// state allows while the engine is connected, and a button that shows it in the window.
+/// state allows while the engine is connected, and a button that shows it in the window. A
+/// destructive action asks in the row before anything is sent.
 private struct DeckComputerRow: View {
     let store: SiloStore
     let computer: ComputerRow
     let open: @MainActor () -> Void
 
+    /// The destructive action that waits for a confirmation in this row.
+    @State private var confirming: DestructiveConfirmation?
     @Environment(\.palette) private var palette
 
     var body: some View {
         let id = computer.id
-        let busy = computer.state.isTransitional || store.lifecycleIsPending(computer: id)
+        let busy = store.computerIsHeld(id)
+        let asking = confirming.flatMap { $0.holds(in: store) ? $0 : nil }
 
-        HStack(spacing: 2) {
-            HStack(spacing: 8) {
-                ComputerStatusMark(state: computer.state)
-                Text(computer.name)
-                    .font(.silo(.body, weight: .medium))
-                    .foregroundStyle(palette.ink)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                if !store.pendingLinks(computer: id).isEmpty { WaitingDot() }
-            }
-            Spacer(minLength: 8)
-            NetworkModeBadge(mode: computer.networkMode, compact: true)
-                .padding(.trailing, 4)
-            if busy {
-                EngineBusyMark(connected: store.connectionState.isConnected, size: 10, color: palette.ink2)
-                    .frame(width: Metrics.compactHeight, height: Metrics.compactHeight)
-                    .help(computer.state.title)
-            } else if store.connectionState.isLive {
-                switch computer.state {
-                case .stopped:
-                    action("play", "Start") { .start(computer: id) }
-                case .running:
-                    action("pause", "Pause") { .pause(computer: id) }
-                    action("stop", "Stop") { .stop(computer: id) }
-                case .paused:
-                    action("play", "Resume") { .resume(computer: id) }
-                    action("stop", "Stop") { .stop(computer: id) }
-                case .settingUp, .starting, .stopping, .pausing, .resuming, .dropping, .restoring:
-                    EmptyView()
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 2) {
+                HStack(spacing: 8) {
+                    ComputerStatusMark(state: computer.state)
+                    Text(computer.name)
+                        .font(.silo(.body, weight: .medium))
+                        .foregroundStyle(palette.ink)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if !store.pendingLinks(computer: id).isEmpty { WaitingDot() }
                 }
+                Spacer(minLength: 8)
+                NetworkModeBadge(mode: computer.networkMode, compact: true)
+                    .padding(.trailing, 4)
+                if busy {
+                    EngineBusyMark(connected: store.connectionState.isConnected, size: 10, color: palette.ink2)
+                        .frame(width: Metrics.compactHeight, height: Metrics.compactHeight)
+                        .help(store.computerBusyTitle(computer))
+                } else if store.connectionState.isLive, asking == nil {
+                    switch computer.state {
+                    case .stopped:
+                        action("play", .start(computer: id))
+                    case .running:
+                        action("pause", .pause(computer: id))
+                        action("stop", .stop(computer: id))
+                    case .paused:
+                        action("play", .resume(computer: id))
+                        action("stop", .stop(computer: id))
+                    case .settingUp, .starting, .stopping, .pausing, .resuming, .dropping, .restoring:
+                        EmptyView()
+                    }
+                }
+                IconButton(symbol: "macwindow", title: "Open in window", compact: true) { open() }
             }
-            IconButton(symbol: "macwindow", title: "Open in window", compact: true) { open() }
+            .frame(height: Metrics.regularHeight)
+            if let asking {
+                confirmation(asking)
+            } else if let problem = store.lastProblem(.computer(id)) {
+                // Why the last change of its state was not done: the window that shows notices
+                // may be closed.
+                Text(problem)
+                    .font(.silo(.small))
+                    .foregroundStyle(palette.crimsonText)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.bottom, 4)
+            }
         }
-        .frame(height: Metrics.regularHeight)
+        // A confirmation goes once the computer can no longer take it: it changed state, is
+        // held, or the engine has another history.
+        .onChange(of: asking == nil) { _, gone in
+            if gone { confirming = nil }
+        }
     }
 
-    private func action(_ symbol: String, _ title: String, _ make: @escaping @MainActor () -> UserAction) -> some View {
-        IconButton(symbol: symbol, title: "\(title) \(computer.name)", compact: true) {
-            let action = make()
-            let history = store.projection?.history
-            Task { await store.perform(action, history: history) }
+    private func action(_ symbol: String, _ action: UserAction) -> some View {
+        let history = store.projection?.history
+        return IconButton(symbol: symbol, title: "\(action.kind.title) \(computer.name)", compact: true) {
+            if action.kind.isDestructive {
+                confirming = DestructiveConfirmation(kind: action.kind, computer: computer.id, history: history)
+            } else {
+                store.submit(action, history: history)
+            }
         }
+    }
+
+    private func confirmation(_ asking: DestructiveConfirmation) -> some View {
+        HStack(spacing: 6) {
+            Text(asking.kind.consequence ?? "\(asking.kind.title) \(computer.name)?")
+                .font(.silo(.small))
+                .foregroundStyle(palette.crimsonText)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            ActionButton(title: "Cancel", size: .compact) { confirming = nil }
+                .keyboardShortcut(.cancelAction)
+            ActionButton(title: asking.kind.title, role: .destructive, size: .compact) {
+                confirming = nil
+                guard asking.holds(in: store) else { return }
+                asking.send(in: store)
+            }
+        }
+        .padding(.bottom, 4)
     }
 }

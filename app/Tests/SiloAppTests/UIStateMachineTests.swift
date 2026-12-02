@@ -5,9 +5,9 @@ import Testing
 @testable import SiloAppUI
 
 // The states of the app's views that must never be held: a panel and the list of computers
-// showing together, a panel closing another, an action's end read from another action's
-// notice or from the form as it was edited since, a copy written for a receipt no longer shown,
-// and a quit answered twice.
+// showing together, a panel closing another, two views of one action showing it differently, a
+// destructive action sent without its confirmation, a copy written for a receipt no longer
+// shown, and a quit answered twice.
 
 // ---------------------------------------------------------------------------------------------
 // The shell
@@ -112,180 +112,284 @@ struct ShellStateTests {
 }
 
 // ---------------------------------------------------------------------------------------------
-// An action sent from a form
+// Actions, as the views read them from the store
 // ---------------------------------------------------------------------------------------------
 
 @MainActor
-struct ActionSendTests {
-    typealias Send = ActionSend<String>
-
-    private func pending(_ id: UInt64, _ summary: ActionSummary = ActionSummary(kind: .start, computer: 1)) -> PendingAction {
-        PendingAction(id: id, summary: summary, phase: .sending)
+@Suite(.serialized) struct StoreActionViewTests {
+    /// Sets up and starts one computer through the store.
+    func runningComputer(_ h: Harness, _ name: String = "dev-box") async throws -> UInt64 {
+        h.engine.autoFinish = true
+        await h.store.submitAnswered(.setUpComputer(name: name, networkMode: .open))
+        try await h.converge("setup of \(name)")
+        let c = try #require(h.store.projection?.computers.first { $0.name == name }?.id)
+        await h.store.submitAnswered(.start(computer: c))
+        try await h.eventually("\(name) running") { h.store.projection?.computer(c)?.state == .running && h.store.actions.isEmpty }
+        h.engine.autoFinish = false
+        return c
     }
 
-    private func end(
-        _ send: Send, pending: [PendingAction] = [], outcome: ActionOutcome?, reached: (String) -> Bool = { _ in false }
-    ) -> ActionEnd? {
-        send.end(pending: pending, outcome: { _ in outcome }, reached: reached)
-    }
-
-    @Test func itEndsAsTheStoreSaysForItsOwnId() {
-        let send = Send.pending(id: 7, "web", wasReached: false)
-        let refusal = SiloError.failed(.invalidInput, message: "invalid_input")
-        #expect(end(send, pending: [pending(7)], outcome: .pending) == nil)
-        #expect(end(send, pending: [pending(7)], outcome: .unknown) == nil)
-        #expect(end(send, outcome: .succeeded) == .succeeded)
-        #expect(end(send, outcome: .failed(refusal)) == .refused(refusal))
-        #expect(end(send, outcome: .unknown) == .unknown)
-        #expect(end(send, outcome: nil) == .unknown)
-        // The state settles an outcome the store cannot tell, unless it showed it already.
-        #expect(end(send, outcome: .unknown, reached: { _ in true }) == .succeeded)
-        #expect(end(.pending(id: 7, "web", wasReached: true), outcome: .unknown, reached: { _ in true }) == .unknown)
-        #expect(end(.unsent, outcome: nil) == .notSent)
-        #expect(end(.idle, outcome: .succeeded) == nil)
-        #expect(end(.sending(SendToken.next(), "web", wasReached: false), outcome: .succeeded) == nil)
-    }
-
-    /// Another action of the store, waiting or ended, says nothing of this one.
-    @Test func anotherActionNeverEndsIt() {
-        let send = Send.pending(id: 7, "web", wasReached: false)
-        let ids: [UInt64: ActionOutcome] = [7: .succeeded, 8: .failed(.failed(.invalidInput, message: "x"))]
-        #expect(send.end(pending: [pending(8)], outcome: { ids[$0] }, reached: { _ in false }) == .succeeded)
-        #expect(send.isBusy(pending: [pending(8)]) == false)
-    }
-
-    /// What is checked against the state is what was sent, never the form as edited since.
-    @Test func theStateIsCheckedAgainstWhatWasSent() throws {
-        var send = Send.idle
-        let tokenBegan = send.begin("web", wasReached: false, pending: [], next: nil)
-        let token = try #require(tokenBegan)
-        send.storeAnswered(token: token, id: 7)
-        var checked: [String] = []
-        let ended = send.end(pending: [], outcome: { _ in .unknown }, reached: { checked.append($0); return $0 == "web" })
-        #expect(checked == ["web"])
-        #expect(ended == .succeeded)
-    }
-
-    @Test func itIsBusyFromTheClickUntilTheStoreNoLongerHoldsIt() throws {
-        var send = Send.idle
-        #expect(!send.isBusy(pending: []))
-        let tokenBegan = send.begin("web", wasReached: false, pending: [], next: nil)
-        let token = try #require(tokenBegan)
-        #expect(send.isBusy(pending: []))
-        // A second click while it is on its way sends nothing.
-        let againOnItsWay = send.begin("other", wasReached: false, pending: [], next: nil)
-        #expect(againOnItsWay == nil)
-        #expect(send.asked == "web")
-        send.storeAnswered(token: token, id: 7)
-        #expect(send == .pending(id: 7, "web", wasReached: false))
-        #expect(send.isBusy(pending: [pending(7)]))
-        let againPending = send.begin("other", wasReached: false, pending: [pending(7)], next: nil)
-        #expect(againPending == nil)
-        #expect(!send.isBusy(pending: []))
-    }
-
-    /// A form reopened while the action it would send waits is busy, and sends nothing.
-    @Test func theSameActionWaitingFromAClosedFormMakesItBusy() {
-        let setup = ActionSummary(kind: .setup, computer: nil, subject: "web")
-        let other = ActionSummary(kind: .setup, computer: nil, subject: "db")
-        var send = Send.idle
-        #expect(send.isBusy(pending: [pending(3, setup)], next: setup))
-        let same = send.begin("web", wasReached: false, pending: [pending(3, setup)], next: setup)
-        #expect(same == nil)
-        #expect(send == .idle)
-        #expect(!send.isBusy(pending: [pending(3, setup)], next: other))
-        let another = send.begin("db", wasReached: false, pending: [pending(3, setup)], next: other)
-        #expect(another != nil)
-    }
-
-    /// A form cancelled while its call was on its way takes no id when the call returns.
-    @Test func aFormResetMeanwhileIgnoresTheLateAnswer() throws {
-        var send = Send.idle
-        let tokenBegan = send.begin("web", wasReached: false, pending: [], next: nil)
-        let token = try #require(tokenBegan)
-        send = .idle
-        send.storeAnswered(token: token, id: 7)
-        #expect(send == .idle)
-        #expect(send.id == nil)
-        let unsentToken = SendToken.next()
-        var unsent = Send.sending(unsentToken, "web", wasReached: false)
-        unsent.storeAnswered(token: unsentToken, id: nil)
-        #expect(unsent == .unsent)
-    }
-
-    /// Closing one port waits on that port only: another port's Close stays free and sends,
-    /// while a second close of the same port is busy and sends nothing.
-    @Test func closingOnePortLeavesAnotherFreeToClose() {
-        let closeA = UserAction.closePort(port: 1).summary
-        let closeB = UserAction.closePort(port: 2).summary
-        let waiting = [pending(3, closeA)]
-        var rowB = ActionSend<UInt64>.idle
-        #expect(!rowB.isBusy(pending: waiting, next: closeB))
-        let sentB = rowB.begin(2, wasReached: false, pending: waiting, next: closeB)
-        #expect(sentB != nil)
-        var rowA = ActionSend<UInt64>.idle
-        #expect(rowA.isBusy(pending: waiting, next: closeA))
-        let sentA = rowA.begin(1, wasReached: false, pending: waiting, next: closeA)
-        #expect(sentA == nil)
-        #expect(rowA == .idle)
-    }
-
-    /// A form says what the store's notice says when the connection changed or the engine
-    /// started a new history before its action was sent: nothing was changed.
-    @Test func aRefusalBeforeSendingReadsAsTheStoresNotice() {
-        let closed = SiloError.failed(.handleClosed, message: "handle_closed")
-        let otherHistory = SiloError.failed(.historyChanged, message: "history_changed")
-        #expect(ActionEnd.refused(closed).text == UserText.connectionReplacedForAction)
-        #expect(ActionEnd.refused(otherHistory).text == UserText.otherHistory)
-        let refusal = SiloError.failed(.invalidInput, message: "invalid_input")
-        #expect(ActionEnd.refused(refusal).text == refusal.userMessage)
-    }
-
-    /// A call of a send the form reset never answers a send begun since: its id is not taken.
-    @Test func aLateAnswerOfAResetSendNeverAttachesToANewerOne() throws {
-        var send = Send.idle
-        let staleBegan = send.begin("web", wasReached: false, pending: [], next: nil)
-        let stale = try #require(staleBegan)
-        send = .idle
-        let freshBegan = send.begin("db", wasReached: false, pending: [], next: nil)
-        let fresh = try #require(freshBegan)
-        #expect(fresh != stale)
-        send.storeAnswered(token: stale, id: 7)
-        #expect(send.id == nil, "the answer of the reset send was taken by the newer one")
-        #expect(send.asked == "db")
-        send.storeAnswered(token: fresh, id: 8)
-        #expect(send == .pending(id: 8, "db", wasReached: false))
-    }
-
-    /// On the real store: an action that succeeds while another is refused, with its notice,
-    /// ends as succeeded, and the refused one as refused.
-    @Test func onTheStoreTheEndIsTheActionsOwn() async throws {
+    /// Overview's row and the menu bar's row of one link read one answer from the
+    /// store, so both show it under way, and both say why the last one was not done once it
+    /// ends. Neither keeps it: a row drawn again reads the same.
+    @Test func everyViewOfALinkShowsTheSameAnswer() async throws {
         let h = Harness()
         try await h.start()
-        h.engine.autoFinish = true
-        await h.store.perform(.setUpComputer(name: "web", networkMode: .open))
-        try await h.converge("setup")
-        let c = try #require(h.store.projection?.computers.first { $0.name == "web" }?.id)
+        let c = try await runningComputer(h)
+        let link = try #require(h.engine.requestLink(c))
+        try await h.converge("link asked")
+        #expect(LinkAnswer(store: h.store, link: link) == LinkAnswer(store: h.store, link: link))
+        #expect(LinkAnswer(store: h.store, link: link).underWay == nil)
 
-        var started = Send.idle
-        let startTokenBegan = started.begin("start", wasReached: false, pending: h.store.pendingActions, next: nil)
-        let startToken = try #require(startTokenBegan)
-        started.storeAnswered(token: startToken, id: await h.store.perform(.start(computer: c)))
-        var refused = Send.idle
-        let refusalTokenBegan = refused.begin("missing", wasReached: false, pending: h.store.pendingActions, next: nil)
-        let refusalToken = try #require(refusalTokenBegan)
-        refused.storeAnswered(token: refusalToken, id: await h.store.perform(.start(computer: 9_999)))
-        try await h.converge("both answered")
-        #expect(h.store.toasts.items.contains { $0.kind == .error })
+        h.engine.locked { h.engine.holdActions = true }
+        _ = try started(h.store.submit(.approveLink(link: link)))
+        let overview = LinkAnswer(store: h.store, link: link)
+        let menuBar = LinkAnswer(store: h.store, link: link)
+        #expect(overview == menuBar)
+        #expect(overview.underWay == .approveLink)
+        #expect(overview.isDisabled(live: true), "a second answer could be sent")
+        #expect(h.store.submit(.denyLink(link: link)) == .notStarted(.alreadyUnderWay(h.store.actions[.link(link)]!.id)))
+        h.engine.locked { h.engine.holdActions = false }
+        h.engine.releaseActions()
 
-        let outcome = { (id: UInt64) in h.store.actionOutcome(for: id) }
-        #expect(started.end(pending: h.store.pendingActions, outcome: outcome, reached: { _ in false }) == .succeeded)
-        guard case .refused = refused.end(pending: h.store.pendingActions, outcome: outcome, reached: { _ in false }) else {
-            Issue.record("the start of a computer that is not there did not end refused")
-            await h.stop()
-            return
-        }
+        let missing: UInt64 = 9_999
+        let refused = try started(h.store.submit(.denyLink(link: missing)))
+        try await h.eventually("refused") { endOf(h, refused) != nil }
+        let answer = LinkAnswer(store: h.store, link: missing)
+        #expect(answer.underWay == nil)
+        #expect(answer.problem == endOf(h, refused)?.text)
+        #expect(answer.problem != nil)
+        #expect(!answer.isDisabled(live: true))
         await h.stop()
+    }
+
+    /// A secret's attach, detach and delete are busy for as long as the store holds
+    /// them under way, on the keys the rows read, whatever row or panel sent them.
+    @Test func aSecretRowReadsItsBusyStateFromTheStore() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await runningComputer(h)
+        await h.store.submitAnswered(.addSecret(name: "github", allowedHosts: ["a.example"], value: SecretBytes(copying: [1])))
+        try await h.converge("secret added")
+        let s = try #require(h.store.projection?.secrets.first { $0.name == "github" }?.id)
+
+        h.engine.locked { h.engine.holdActions = true }
+        let attach = try started(h.store.submit(.attachSecret(secret: s, computer: c, envVar: "TOKEN")))
+        #expect(h.store.underWay(.attachment(secret: s, computer: c), kind: .attachSecret)?.id == attach)
+        #expect(h.store.underWay(.attachment(secret: s, computer: c), kind: .detachSecret) == nil)
+        let delete = try started(h.store.submit(.deleteSecret(secret: s)))
+        #expect(h.store.actions[.secret(s)]?.id == delete)
+        // A second attach from a row drawn again finds the first under way.
+        #expect(h.store.blocked(.attachment(secret: s, computer: c)) == .alreadyUnderWay(attach))
+        h.engine.autoFinish = true
+        h.engine.locked { h.engine.holdActions = false }
+        h.engine.releaseActions()
+        try await h.eventually("both ended") { endOf(h, attach) != nil && endOf(h, delete) != nil }
+        #expect(h.store.actions[.attachment(secret: s, computer: c)] == nil)
+        await h.stop()
+    }
+
+    /// Stop, restore and drop, and nothing else, are destructive, and each says what
+    /// it ends before it is confirmed.
+    @Test func onlyStopRestoreAndDropAreDestructive() {
+        let destructive = Set(UserAction.Kind.allCases.filter(\.isDestructive))
+        #expect(destructive == [.stop, .restoreCheckpoint, .drop])
+        for kind in UserAction.Kind.allCases {
+            #expect((kind.consequence != nil) == kind.isDestructive, "\(kind)")
+        }
+    }
+
+    /// A Stop picked in Jump to or the menu bar waits for its confirmation only while
+    /// it can still be sent as it was asked: in the history it was picked in, while the computer
+    /// is there, not held, and running or paused.
+    @Test func aConfirmationHoldsOnlyWhileItsActionCanBeSentAsAsked() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await runningComputer(h)
+        let history = h.store.projection?.history
+        let stop = DestructiveConfirmation(kind: .stop, computer: c, history: history)
+        #expect(stop.holds(in: h.store))
+        #expect(stop.action.map { $0.key == .computer(c) && $0.kind == .stop } == true)
+        #expect(!DestructiveConfirmation(kind: .stop, computer: c, history: "another").holds(in: h.store))
+        #expect(!DestructiveConfirmation(kind: .stop, computer: 9_999, history: history).holds(in: h.store))
+        #expect(DestructiveConfirmation(kind: .start, computer: c, history: history).action == nil)
+        #expect(!DestructiveConfirmation(kind: .start, computer: c, history: history).holds(in: h.store))
+
+        // Held by a pause under way: the confirmation goes.
+        h.engine.locked { h.engine.holdActions = true }
+        let pause = try started(h.store.submit(.pause(computer: c)))
+        #expect(!stop.holds(in: h.store))
+        h.engine.locked { h.engine.holdActions = false }
+        h.engine.releaseActions()
+        _ = try await answered(h, pause)
+        h.engine.finishAll()
+        try await h.eventually("paused") { h.store.projection?.computer(c)?.state == .paused && h.store.actions.isEmpty }
+        #expect(stop.holds(in: h.store), "a paused computer can be stopped")
+
+        // Stopped: nothing to stop.
+        h.engine.autoFinish = true
+        await h.store.submitAnswered(.resume(computer: c))
+        try await h.eventually("running") { h.store.projection?.computer(c)?.state == .running && h.store.actions.isEmpty }
+        await h.store.submitAnswered(.stop(computer: c))
+        try await h.eventually("stopped") { h.store.projection?.computer(c)?.state == .stopped && h.store.actions.isEmpty }
+        #expect(!stop.holds(in: h.store))
+        await h.stop()
+    }
+
+    /// What a form says of its own action is the store's end: an unknown outcome is
+    /// said to be unknown, never that the action was not done; a refusal says why; nothing is
+    /// said of one done.
+    @Test func aFormSaysTheEndTheStoreHolds() async throws {
+        let refusal = SiloError.failed(.unknownComputer, message: "unknown_computer")
+        #expect(SentAction.ended(.unknown).text == UserText.unknownActionOutcome)
+        #expect(SentAction.ended(.refused(refusal)).text == refusal.userMessage)
+        #expect(SentAction.ended(.failed(.driverFailed)).text == UserText.operationFailed(.driverFailed))
+        #expect(SentAction.ended(.done(SiloAcceptedResult(link: 1))).text == nil)
+        #expect(SentAction.ended(.done(SiloAcceptedResult(link: 1))).isDone)
+        #expect(SentAction.notStarted(.notConnected).text == UserText.notConnectedForAction)
+        #expect(SentAction.notStarted(.otherHistory).text == UserText.otherHistory)
+        #expect(SentAction.notStarted(.alreadyUnderWay(ActionID(value: 1))).text == nil)
+        for end in [ActionEnd.unknown, .refused(refusal), .failed(.driverFailed)] {
+            #expect(SentAction.ended(end).text?.contains("not dropped") == false)
+        }
+
+        let h = Harness()
+        try await h.start()
+        let c = try await runningComputer(h)
+        let refusedDrop = h.store.submit(.drop(computer: 9_999))
+        let id = try started(refusedDrop)
+        try await h.eventually("refused") { endOf(h, id) != nil }
+        #expect(h.store.sent(refusedDrop) == .ended(.refused(refusal)))
+        #expect(h.store.sent(nil) == nil)
+
+        h.engine.locked { h.engine.holdActions = true }
+        let stop = h.store.submit(.stop(computer: c))
+        let stopId = try started(stop)
+        #expect(h.store.sent(stop)?.isBusy == true)
+        h.engine.locked { h.engine.holdActions = false }
+        h.engine.releaseActions()
+        _ = try await answered(h, stopId)
+        // Accepted and waiting for its operation: busy, not done, nothing to say yet.
+        #expect(h.store.sent(stop)?.isBusy == true)
+        #expect(h.store.sent(stop)?.isDone == false)
+        #expect(h.store.sent(stop)?.text == nil)
+        h.engine.finishAll()
+        try await h.eventually("stopped") { h.store.sent(stop)?.isDone == true }
+        await h.stop()
+    }
+
+    /// Why the last change of a host, the mode or a port was not done is said beside
+    /// its control, read from the store, and only while no other change of it is under way.
+    @Test func aRefusalInTheSettingsSheetIsSaidBesideItsControl() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await runningComputer(h)
+        let port = try started(h.store.submit(.closePort(port: 9_999)))
+        let mode = try started(h.store.submit(.setNetworkMode(computer: 9_999, mode: .limited)))
+        try await h.eventually("refused") { endOf(h, port) != nil && endOf(h, mode) != nil }
+        #expect(h.store.lastProblem(.port(9_999)) == endOf(h, port)?.text)
+        #expect(h.store.lastProblem(.port(9_999)) != nil)
+        #expect(h.store.lastProblem(.networkMode(computer: 9_999)) == endOf(h, mode)?.text)
+
+        h.engine.locked { h.engine.holdActions = true }
+        let changed = try started(h.store.submit(.setNetworkMode(computer: c, mode: .limited)))
+        #expect(h.store.lastProblem(.networkMode(computer: c)) == nil)
+        h.engine.locked { h.engine.holdActions = false }
+        h.engine.releaseActions()
+        _ = try await answered(h, changed)
+        #expect(h.store.lastProblem(.networkMode(computer: c)) == nil, "a change under way or done says no problem")
+        await h.stop()
+    }
+
+    /// A Stop, Drop or Restore asked in one history is sent in that history only.
+    /// After a rebuild whose computer and checkpoint have the same numbers, confirming it
+    /// sends nothing.
+    @Test func aWorkspaceConfirmationIsSentOnlyInTheHistoryItWasAskedIn() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await runningComputer(h)
+        h.engine.autoFinish = true
+        await h.store.submitAnswered(.createCheckpoint(computer: c))
+        try await h.eventually("checkpoint") { h.store.projection?.computer(c)?.lastCheckpoint != nil && h.store.actions.isEmpty }
+        let cp = try #require(h.store.projection?.computer(c)?.lastCheckpoint)
+        let asked = h.store.projection?.history
+        let confirmations = [
+            DestructiveConfirmation(kind: .stop, computer: c, history: asked),
+            DestructiveConfirmation(kind: .drop, computer: c, history: asked),
+            DestructiveConfirmation(kind: .restoreCheckpoint, computer: c, history: asked, checkpoint: cp),
+        ]
+        h.engine.autoFinish = false
+        h.engine.rebuild()
+        try await h.eventually("new history") { h.store.projection?.history != asked && h.converged }
+        #expect(h.store.projection?.computer(c) != nil, "the new history has no computer \(c)")
+        let calls = h.engine.locked { h.engine.clientCalls }
+        for confirmation in confirmations {
+            #expect(!confirmation.holds(in: h.store))
+            #expect(confirmation.send(in: h.store) == .notStarted(.otherHistory), "\(confirmation.kind)")
+        }
+        #expect(h.engine.locked { h.engine.clientCalls } == calls, "a confirmation of the history before reached the engine")
+        await h.stop()
+    }
+
+    /// A confirmation does not hold while the engine is not connected, so its button
+    /// is off instead of sending into nothing.
+    @Test func aConfirmationNeedsALiveConnection() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await runningComputer(h)
+        let stop = DestructiveConfirmation(kind: .stop, computer: c, history: h.store.projection?.history)
+        #expect(stop.holds(in: h.store))
+        h.engine.crash()
+        try await h.eventually("disconnected") { h.disconnected }
+        #expect(!stop.holds(in: h.store))
+        h.engine.restart()
+        await h.stop()
+    }
+
+    /// A second activation of a form that finds its own action under way leaves that
+    /// action recorded, so the form still follows it.
+    @Test func aSecondActivationKeepsTheFormsOwnAction() {
+        let own = ActionID(value: 7)
+        var mine: Submission? = .started(own)
+        mine.record(.notStarted(.alreadyUnderWay(own)))
+        #expect(mine == .started(own))
+        var other: Submission?
+        other.record(.notStarted(.alreadyUnderWay(own)))
+        #expect(other == .notStarted(.alreadyUnderWay(own)))
+        other.record(.started(ActionID(value: 8)))
+        #expect(other == .started(ActionID(value: 8)))
+    }
+
+    /// A secret's value held by another key's call is said as such.
+    @Test func aSecretValueInUseIsSaid() {
+        #expect(SentAction.notStarted(.secretValueInUse(ActionID(value: 1))).text != nil)
+        #expect(SentAction.notStarted(.alreadyUnderWay(ActionID(value: 1))).text == nil)
+    }
+
+    /// The new computer panel opens the computer the engine said it made, in the
+    /// history it was asked in only, and finds it by its name when the answer names none.
+    @Test func theNewComputerPanelOpensOnlyWhatItMadeInItsHistory() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await runningComputer(h)
+        let history = h.store.projection?.history
+        let named = SiloAcceptedResult(op: nil, computer: c)
+        #expect(NewComputerPanel.computerToOpen(after: named, name: "dev-box", askedIn: history, store: h.store) == c)
+        #expect(NewComputerPanel.computerToOpen(after: named, name: "dev-box", askedIn: "another", store: h.store) == nil)
+        #expect(NewComputerPanel.computerToOpen(after: SiloAcceptedResult(), name: "dev-box", askedIn: history, store: h.store) == c)
+        #expect(NewComputerPanel.computerToOpen(after: SiloAcceptedResult(), name: "nowhere", askedIn: history, store: h.store) == nil)
+        await h.stop()
+    }
+
+    func started(_ submission: Submission) throws -> ActionID {
+        guard case .started(let id) = submission else { throw TimedOut(description: "not started: \(submission)") }
+        return id
+    }
+
+    /// Waits until the engine answered the call of action `id`.
+    func answered(_ h: Harness, _ id: ActionID) async throws -> ActionID {
+        try await h.eventually("answered") { underWayOf(h, id).map { $0.phase != .sending } ?? true }
+        return id
     }
 }
 

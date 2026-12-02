@@ -30,9 +30,9 @@ struct ComputerWorkspaceView: View {
     let computerId: UInt64
     let onOpenSecrets: () -> Void
 
-    /// The computer's settings sheet, which the bar, the computer's menu and the Network lens
-    /// all open.
-    @State private var showsSettings = false
+    /// The computer the settings sheet is open for, which the bar, the computer's menu and the
+    /// Network lens all open: the sheet shows that computer only.
+    @State private var settingsFor: ComputerSettingsTarget?
     @Environment(\.palette) private var palette
 
     var body: some View {
@@ -41,15 +41,15 @@ struct ComputerWorkspaceView: View {
                 let scope = store.scope(of: computerId)
                 VStack(spacing: 0) {
                     WorkspaceBar(
-                        store: store, computer: computer, scope: scope, showsSettings: showsSettings,
-                        onOpenSettings: { showsSettings = true }, onOpenSecrets: onOpenSecrets)
+                        store: store, computer: computer, scope: scope, showsSettings: settingsFor != nil,
+                        onOpenSettings: openSettings, onOpenSecrets: onOpenSecrets)
                     Hairline(color: palette.lineStrong)
                     if case .receipt(let span) = scope {
                         ReceiptStrip(store: store, computer: computer, span: span)
                     }
                     WorkspaceLenses(
                         store: store, computerId: computerId, scope: scope, lens: store.lens(of: computerId),
-                        onOpenSettings: { showsSettings = true })
+                        onOpenSettings: openSettings)
                 }
                 // Each computer gets its own filters, selection and pickers.
                 .id(computerId)
@@ -59,8 +59,10 @@ struct ComputerWorkspaceView: View {
                 )) {
                     await followRecord(live: scope.isLive && computer.state != .stopped)
                 }
-                .sheet(isPresented: $showsSettings) {
-                    ComputerSettingsSheet(store: store, computer: computer) { showsSettings = false }
+                .sheet(item: $settingsFor) { target in
+                    if let shown = store.projection?.computer(target.computerId) {
+                        ComputerSettingsSheet(store: store, computer: shown) { settingsFor = nil }
+                    }
                 }
             } else {
                 VStack(spacing: 6) {
@@ -89,6 +91,10 @@ struct ComputerWorkspaceView: View {
         }
     }
 
+    private func openSettings() {
+        settingsFor = ComputerSettingsTarget(computerId: computerId)
+    }
+
     private struct RecordFollow: Hashable {
         let computer: UInt64
         let isLive: Bool
@@ -108,6 +114,12 @@ struct ComputerWorkspaceView: View {
             try? await Task.sleep(for: WorkspaceMetrics.recordRefresh)
         } while !Task.isCancelled && store.connectionState.isLive
     }
+}
+
+/// The computer a settings sheet was opened for.
+struct ComputerSettingsTarget: Identifiable, Hashable {
+    let computerId: UInt64
+    var id: UInt64 { computerId }
 }
 
 /// What a one-shot read is keyed on: the thing read, and the connection it is read on. A read
@@ -207,8 +219,9 @@ private struct WorkspaceBar: View {
     }
 }
 
-/// Says that an operation or an action of this computer is under way. It goes when the engine's
-/// state shows the end, never before.
+/// Says that the computer is held: an operation or an action of it is under way, or it is
+/// between two states. It goes when the engine's state shows the end, never before. Changes of
+/// its hosts or ports do not hold it.
 private struct WorkspaceBusyPill: View {
     let store: SiloStore
     let computer: ComputerRow
@@ -237,13 +250,8 @@ private struct WorkspaceBusyPill: View {
     }
 
     private var title: String? {
-        if let op = computer.op {
-            return store.projection?.operation(op)?.kind.workspaceBusyTitle ?? "Working"
-        }
-        if let pending = store.pendingActions.last(where: { $0.summary.computer == computer.id }) {
-            return pending.isUnknown ? "Checking" : pending.summary.kind.workspaceBusyTitle
-        }
-        return nil
+        guard store.computerIsHeld(computer.id) else { return nil }
+        return store.computerBusyTitle(computer)
     }
 }
 
@@ -257,14 +265,16 @@ private struct NetworkModeMenu: View {
     let onOpenSettings: @MainActor () -> Void
 
     @State private var isOpen = false
-    @State private var sending = ActionSend<NetworkMode>.idle
     @Environment(\.palette) private var palette
 
     private var isBusy: Bool {
-        sending.isBusy(pending: store.pendingActions) || WorkspaceActions.isPending(store, .setMode, computer: computer.id)
+        store.actions[.networkMode(computer: computer.id)] != nil
     }
 
     var body: some View {
+        // The history the menu is drawn in: a pick that reaches the store after the engine was
+        // rebuilt is not sent in the new history.
+        let history = store.projection?.history
         Button {
             isOpen.toggle()
         } label: {
@@ -293,7 +303,7 @@ private struct NetworkModeMenu: View {
                         isOpen = false
                         guard mode != computer.networkMode else { return }
                         guard !isBusy else { return }
-                        ActionSend.run(.setNetworkMode(computer: computer.id, mode: mode), asked: mode, store: store, state: $sending)
+                        store.submit(.setNetworkMode(computer: computer.id, mode: mode), history: history)
                     } label: {
                         HStack(spacing: 8) {
                             Image(systemName: mode.symbol)
@@ -327,9 +337,6 @@ private struct NetworkModeMenu: View {
                 .workspaceMenuRow()
             }
         }
-        // The badge shows the engine's mode, and a refusal is the store's notice: the end only
-        // frees the menu.
-        .onActionEnd($sending, store: store) { _, _ in }
     }
 }
 
@@ -414,7 +421,8 @@ private struct ComputerActionsButton: View {
 
     @State private var isOpen = false
     @State private var showsFork = false
-    @State private var showsDrop = false
+    /// The Stop or the Drop asked for, waiting for its confirmation in a sheet.
+    @State private var confirming: DestructiveConfirmation?
     @Environment(\.palette) private var palette
 
     var body: some View {
@@ -437,7 +445,10 @@ private struct ComputerActionsButton: View {
             WorkspacePopover(width: 232) {
                 WorkspacePopoverHeader(computer.name)
                 lifecycleRow("Start", symbol: "play.fill", enabled: computer.state == .stopped, action: .start(computer: computer.id))
-                lifecycleRow("Stop", symbol: "stop.fill", enabled: [.running, .paused].contains(computer.state), action: .stop(computer: computer.id))
+                // Stop ends what runs in the computer: it asks first.
+                lifecycleRow("Stop…", symbol: "stop.fill", enabled: [.running, .paused].contains(computer.state), action: .stop(computer: computer.id)) {
+                    ask(.stop)
+                }
                 lifecycleRow("Pause", symbol: "pause.fill", enabled: computer.state == .running, action: .pause(computer: computer.id))
                 lifecycleRow("Resume", symbol: "playpause.fill", enabled: computer.state == .paused, action: .resume(computer: computer.id))
                 WorkspaceMenuDivider()
@@ -458,31 +469,44 @@ private struct ComputerActionsButton: View {
                 WorkspaceMenuDivider()
                 menuRow("Drop computer…", symbol: "trash", destructive: true) {
                     isOpen = false
-                    showsDrop = true
+                    ask(.drop)
                 }
             }
         }
         .sheet(isPresented: $showsFork) {
             ForkSheet(store: store, computer: computer, initialCheckpoint: computer.lastCheckpoint) { showsFork = false }
         }
-        .sheet(isPresented: $showsDrop) {
-            DropSheet(store: store, computer: computer) { showsDrop = false }
+        .sheet(item: $confirming) { asked in
+            ConfirmComputerActionSheet(store: store, name: computer.name, confirmation: asked) { confirming = nil }
         }
     }
 
-    private func lifecycleRow(_ title: String, symbol: String, enabled: Bool, action: UserAction) -> some View {
-        let busy = WorkspaceActions.isPending(store, action.summary.kind, computer: computer.id)
+    /// Asks to confirm `kind` on this computer, as the menu shows it now: in this history only.
+    private func ask(_ kind: UserAction.Kind) {
+        confirming = DestructiveConfirmation(kind: kind, computer: computer.id, history: store.projection?.history)
+    }
+
+    /// A change of the computer's state. A destructive one runs `confirm`, which asks before
+    /// anything is sent; any other is sent at once.
+    private func lifecycleRow(
+        _ title: String, symbol: String, enabled: Bool, action: UserAction, confirm: (() -> Void)? = nil
+    ) -> some View {
+        let busy = store.underWay(.computer(computer.id), kind: action.kind) != nil
         // The history the menu is drawn in: a click that reaches the store after the engine was
         // rebuilt is not sent in the new history.
         let history = store.projection?.history
         return Button {
             isOpen = false
-            Task { await store.perform(action, history: history) }
+            if let confirm {
+                confirm()
+            } else {
+                store.submit(action, history: history)
+            }
         } label: {
             WorkspaceMenuRowLabel(title: title, symbol: symbol, busy: busy)
         }
         .workspaceMenuRow()
-        .disabled(!enabled || busy || computer.op != nil)
+        .disabled(!enabled || store.computerIsHeld(computer.id))
     }
 
     private func menuRow(_ title: String, symbol: String, destructive: Bool = false, action: @escaping () -> Void) -> some View {
@@ -599,7 +623,7 @@ private struct VerifyRecordRow: View {
 }
 
 /// Asks which checkpoint a new computer starts from, and its name. It stays open, busy, until
-/// the engine's state shows the fork's end; a refusal shows as the store's notice.
+/// the fork is done; a refusal, a failure or an unknown outcome is said in the sheet.
 private struct ForkSheet: View {
     let store: SiloStore
     let computer: ComputerRow
@@ -608,8 +632,8 @@ private struct ForkSheet: View {
 
     @State private var checkpoint: UInt64?
     @State private var name = ""
-    @State private var sending = ActionSend<WorkspaceForkAsked>.idle
-    @State private var refusal: String?
+    /// The fork this sheet sent, until the name is edited again.
+    @State private var mine: Submission?
     @Environment(\.palette) private var palette
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
@@ -618,6 +642,7 @@ private struct ForkSheet: View {
         let headerColor: Color? = WorkspaceGlass.isOn(reduceTransparency: reduceTransparency, highContrast: palette.highContrast) ? palette.ink2 : nil
         let checkpoints = Array(WorkspaceScoping.sortedCheckpoints(store: store, computer: computer.id).reversed())
         let valid = checkpoint.map { id in checkpoints.contains { $0.id == id } } ?? false
+        let sent = store.sent(mine)
         VStack(alignment: .leading, spacing: 12) {
             Text(verbatim: "Fork \(computer.name)")
                 .font(.silo(.title, weight: .semibold))
@@ -651,93 +676,106 @@ private struct ForkSheet: View {
                     }
                 }
                 .frame(maxHeight: 200)
-                .disabled(sendingOwn)
+                .disabled(sent?.isBusy == true)
             }
             SectionHeader("New computer", color: headerColor)
             SiloTextField(placeholder: "Name", text: $name, focusOnAppear: true, onSubmit: fork)
-                .disabled(sendingOwn)
-            if let refusal {
-                WorkspaceNotice(symbol: "exclamationmark.triangle", text: refusal, tone: .alert)
+                .disabled(sent?.isBusy == true)
+            if let text = sent?.text {
+                WorkspaceNotice(symbol: "exclamationmark.triangle", text: text, tone: .alert)
+            } else if sent == nil, !store.connectionState.isLive {
+                WorkspaceNotice(symbol: "bolt.horizontal", text: store.connectionState.userMessage)
             }
             HStack(spacing: 8) {
                 Spacer()
                 ActionButton(title: "Cancel", role: .ghost) { dismiss() }
                     .keyboardShortcut(.cancelAction)
                 ActionButton(title: "Fork", role: .primary, isBusy: busy, action: fork)
-                    .disabled(!valid || trimmedName.isEmpty)
+                    .disabled(!valid || trimmedName.isEmpty || !store.connectionState.isLive)
             }
         }
         .padding(20)
         .frame(width: 380)
         .workspaceSheetSurface()
         .onAppear { checkpoint = initialCheckpoint ?? checkpoints.first?.id }
-        .onActionEnd($sending, store: store, reached: { $0.isShown(store: store) }) { end, _ in
-            if end == .succeeded { dismiss() } else { refusal = end.text }
+        .onChange(of: sent?.isDone == true) { _, done in
+            if done { dismiss() }
         }
+        .onChange(of: name) { if store.sent(mine)?.isBusy != true { mine = nil } }
+        .onChange(of: checkpoint) { if store.sent(mine)?.isBusy != true { mine = nil } }
     }
 
     private var trimmedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
 
-    /// This sheet's own fork waits: what it asked stays as it was sent.
-    private var sendingOwn: Bool { sending.isBusy(pending: store.pendingActions) }
-
-    /// Busy too while a fork of the same name waits, sent from a sheet that has closed since.
+    /// Busy while this sheet's fork is under way, or a fork of the same name sent from a sheet
+    /// that has closed since.
     private var busy: Bool {
-        sending.isBusy(pending: store.pendingActions, next: WorkspaceForkAsked.summary(computer: computer.id, name: trimmedName))
+        store.sent(mine)?.isBusy == true || store.actions[.newComputer(name: trimmedName)] != nil
     }
 
     private func fork() {
-        guard let checkpoint, !trimmedName.isEmpty,
+        guard !busy, let checkpoint, !trimmedName.isEmpty,
               WorkspaceScoping.sortedCheckpoints(store: store, computer: computer.id).contains(where: { $0.id == checkpoint })
         else { return }
-        refusal = nil
-        ActionSend.run(
-            .fork(computer: computer.id, checkpoint: checkpoint, name: trimmedName),
-            asked: WorkspaceForkAsked(checkpoint: checkpoint, name: trimmedName), store: store, state: $sending,
-            reached: { $0.isShown(store: store) })
+        mine.record(store.submit(
+            .fork(computer: computer.id, checkpoint: checkpoint, name: trimmedName), history: store.projection?.history))
     }
 }
 
-/// Asks before a computer is dropped. It stays open, busy, until the engine's state shows the
-/// drop's end, and says so when the computer is still there after it.
-private struct DropSheet: View {
+/// Asks before a destructive change of a computer is sent, Stop or Drop, and says what it ends.
+/// It sends the change only as it was asked, in the history it was asked in, while it can still
+/// be sent. It stays open, busy, until the action is done; a refusal, a failure or an unknown
+/// outcome is said in the sheet, never as an outcome the app cannot know.
+private struct ConfirmComputerActionSheet: View {
     let store: SiloStore
-    let computer: ComputerRow
+    /// The computer's name when the sheet was opened.
+    let name: String
+    let confirmation: DestructiveConfirmation
     let dismiss: () -> Void
 
-    @State private var sending = ActionSend<UInt64>.idle
-    @State private var notDropped = false
+    /// The action this sheet sent.
+    @State private var mine: Submission?
     @Environment(\.palette) private var palette
 
     var body: some View {
+        let kind = confirmation.kind
+        let sent = store.sent(mine)
+        let busy = sent?.isBusy == true || store.underWay(.computer(confirmation.computer), kind: kind) != nil
+        let holds = confirmation.holds(in: store)
         VStack(alignment: .leading, spacing: 12) {
-            Text(verbatim: "Drop \(computer.name)? This cannot be undone.")
+            Text(verbatim: "\(kind.title) \(name)?")
                 .font(.silo(.title, weight: .semibold))
                 .foregroundStyle(palette.ink)
                 .fixedSize(horizontal: false, vertical: true)
-            if notDropped {
-                WorkspaceNotice(symbol: "exclamationmark.triangle", text: "\(computer.name) was not dropped.", tone: .alert)
+            if let consequence = kind.consequence {
+                Text(consequence)
+                    .font(.silo(.body))
+                    .foregroundStyle(palette.ink2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let text = sent?.text {
+                WorkspaceNotice(symbol: "exclamationmark.triangle", text: text, tone: .alert)
+            } else if !busy, !store.connectionState.isLive {
+                WorkspaceNotice(symbol: "bolt.horizontal", text: store.connectionState.userMessage)
+            } else if !busy, store.projection?.history != confirmation.history {
+                WorkspaceNotice(symbol: "exclamationmark.triangle", text: UserText.otherHistory, tone: .alert)
             }
             HStack(spacing: 8) {
                 Spacer()
                 ActionButton(title: "Cancel", role: .ghost) { dismiss() }
                     .keyboardShortcut(.cancelAction)
-                ActionButton(
-                    title: "Drop", role: .destructive,
-                    isBusy: sending.isBusy(pending: store.pendingActions, next: UserAction.drop(computer: computer.id).summary)
-                ) {
-                    notDropped = false
-                    ActionSend.run(
-                        .drop(computer: computer.id), asked: computer.id, store: store, state: $sending,
-                        reached: { store.projection?.computer($0) == nil })
+                ActionButton(title: kind.title, role: kind.isDestructive ? .destructive : .primary, isBusy: busy) {
+                    guard !busy, confirmation.holds(in: store) else { return }
+                    mine.record(confirmation.send(in: store))
                 }
+                .disabled(!busy && !holds)
             }
         }
         .padding(20)
         .frame(width: 360)
         .workspaceSheetSurface()
-        .onActionEnd($sending, store: store, reached: { store.projection?.computer($0) == nil }) { end, _ in
-            if end == .succeeded { dismiss() } else { notDropped = true }
+        .onChange(of: sent?.isDone == true) { _, done in
+            if done { dismiss() }
         }
     }
 }
@@ -755,7 +793,9 @@ private struct ReceiptStrip: View {
 
     @State private var showsFacts = false
     @State private var showsFork = false
-    @State private var showsRestore = false
+    /// The restore asked for, waiting for its confirmation: of the checkpoint the receipt ends
+    /// at, in the history the strip was drawn in.
+    @State private var restoring: DestructiveConfirmation?
     @State private var showsExport = false
     @State private var copy = ReceiptCopy()
     /// The copy under way, cancelled when the strip moves to another receipt or goes away.
@@ -811,7 +851,7 @@ private struct ReceiptStrip: View {
             await WorkspaceScoping.loadRecordsOfCut(store: store, computer: computer.id, span: span)
         }
         .onChange(of: span) {
-            showsRestore = false
+            restoring = nil
             showsFork = false
         }
         .onChange(of: key) { stopCopyAndExport() }
@@ -891,11 +931,16 @@ private struct ReceiptStrip: View {
                 }
             ActionButton(
                 title: "Restore #\(span.to)", role: .ghost, size: .compact,
-                isBusy: WorkspaceActions.isPending(store, .restoreCheckpoint, computer: computer.id)
-            ) { showsRestore.toggle() }
+                isBusy: store.underWay(.computer(computer.id), kind: .restoreCheckpoint) != nil
+            ) {
+                restoring = restoring == nil
+                    ? DestructiveConfirmation(
+                        kind: .restoreCheckpoint, computer: computer.id, history: shownIn, checkpoint: span.to)
+                    : nil
+            }
                 .help("Restore \(computer.name) to checkpoint #\(span.to)")
-                .popover(isPresented: $showsRestore, arrowEdge: .bottom) {
-                    RestorePopover(store: store, computer: computer, checkpoint: span.to) { showsRestore = false }
+                .popover(item: $restoring, arrowEdge: .bottom) { asked in
+                    RestorePopover(store: store, name: computer.name, confirmation: asked) { restoring = nil }
                 }
             ActionButton(
                 title: copy.showsCopied(.markdown) ? "Copied" : "Copy", symbol: copy.showsCopied(.markdown) ? "checkmark" : nil,
@@ -1146,64 +1191,70 @@ private struct ReceiptForkPopover: View {
     let dismiss: () -> Void
 
     @State private var name = ""
-    @State private var sending = ActionSend<WorkspaceForkAsked>.idle
-    @State private var refusal: String?
+    /// The fork this popover sent, until the name is edited again.
+    @State private var mine: Submission?
 
     var body: some View {
+        let sent = store.sent(mine)
         WorkspacePopover(width: WorkspaceMetrics.popoverWidth) {
             WorkspacePopoverHeader("Fork from #\(checkpoint)")
             SiloTextField(placeholder: "New computer name", text: $name, compact: true, focusOnAppear: true, onSubmit: fork)
-                .disabled(sending.isBusy(pending: store.pendingActions))
+                .disabled(sent?.isBusy == true)
                 .padding(.horizontal, 6)
-            if let refusal {
-                WorkspaceNotice(symbol: "exclamationmark.triangle", text: refusal, tone: .alert)
+            if let text = sent?.text {
+                WorkspaceNotice(symbol: "exclamationmark.triangle", text: text, tone: .alert)
+            } else if sent == nil, !store.connectionState.isLive {
+                WorkspaceNotice(symbol: "bolt.horizontal", text: store.connectionState.userMessage)
             }
             HStack(spacing: 6) {
                 Spacer()
                 ActionButton(title: "Cancel", role: .ghost, size: .compact) { dismiss() }
                     .keyboardShortcut(.cancelAction)
-                ActionButton(
-                    title: "Fork", role: .primary, size: .compact,
-                    isBusy: sending.isBusy(
-                        pending: store.pendingActions, next: WorkspaceForkAsked.summary(computer: computer.id, name: trimmed)),
-                    action: fork)
-                    .disabled(trimmed.isEmpty)
+                ActionButton(title: "Fork", role: .primary, size: .compact, isBusy: busy, action: fork)
+                    .disabled(trimmed.isEmpty || !store.connectionState.isLive)
             }
             .padding(6)
         }
-        .onActionEnd($sending, store: store, reached: { $0.isShown(store: store) }) { end, _ in
-            if end == .succeeded { dismiss() } else { refusal = end.text }
+        .onChange(of: sent?.isDone == true) { _, done in
+            if done { dismiss() }
         }
+        .onChange(of: name) { if store.sent(mine)?.isBusy != true { mine = nil } }
     }
 
     private var trimmed: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
 
+    private var busy: Bool {
+        store.sent(mine)?.isBusy == true || store.actions[.newComputer(name: trimmed)] != nil
+    }
+
     private func fork() {
-        guard !trimmed.isEmpty else { return }
-        refusal = nil
-        ActionSend.run(
-            .fork(computer: computer.id, checkpoint: checkpoint, name: trimmed),
-            asked: WorkspaceForkAsked(checkpoint: checkpoint, name: trimmed), store: store, state: $sending,
-            reached: { $0.isShown(store: store) })
+        guard !busy, !trimmed.isEmpty else { return }
+        mine.record(store.submit(.fork(computer: computer.id, checkpoint: checkpoint, name: trimmed), history: store.projection?.history))
     }
 }
 
+/// Asks before a restore is sent, as it was asked: the checkpoint and the history it was asked
+/// in. It stays open, busy, until the restore is done.
 private struct RestorePopover: View {
     let store: SiloStore
-    let computer: ComputerRow
-    let checkpoint: UInt64
+    let name: String
+    let confirmation: DestructiveConfirmation
     let dismiss: () -> Void
 
-    @State private var sending = ActionSend<UInt64>.idle
-    @State private var refusal: String?
+    /// The restore this popover sent.
+    @State private var mine: Submission?
     @Environment(\.palette) private var palette
 
     var body: some View {
+        let checkpoint = confirmation.checkpoint ?? 0
         let row = WorkspaceScoping.checkpoint(checkpoint, store: store)
-        let action = UserAction.restoreCheckpoint(computer: computer.id, checkpoint: checkpoint)
+        let kind = confirmation.kind
+        let sent = store.sent(mine)
+        let busy = sent?.isBusy == true || store.underWay(.computer(confirmation.computer), kind: kind) != nil
+        let holds = confirmation.holds(in: store)
         WorkspacePopover(width: WorkspaceMetrics.popoverWidth) {
             VStack(alignment: .leading, spacing: 4) {
-                Text(verbatim: "Restore \(computer.name) to #\(checkpoint)?")
+                Text(verbatim: "Restore \(name) to #\(checkpoint)?")
                     .font(.silo(.body, weight: .medium))
                     .foregroundStyle(palette.ink)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1213,35 +1264,36 @@ private struct RestorePopover: View {
                         .foregroundStyle(palette.ink2)
                         .lineLimit(1)
                 }
+                if let consequence = kind.consequence {
+                    Text(consequence)
+                        .font(.silo(.small))
+                        .foregroundStyle(palette.ink2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             .padding(6)
-            if let refusal {
-                WorkspaceNotice(symbol: "exclamationmark.triangle", text: refusal, tone: .alert)
+            if let text = sent?.text {
+                WorkspaceNotice(symbol: "exclamationmark.triangle", text: text, tone: .alert)
+            } else if !busy, !store.connectionState.isLive {
+                WorkspaceNotice(symbol: "bolt.horizontal", text: store.connectionState.userMessage)
+            } else if !busy, store.projection?.history != confirmation.history {
+                WorkspaceNotice(symbol: "exclamationmark.triangle", text: UserText.otherHistory, tone: .alert)
             }
             HStack(spacing: 6) {
                 Spacer()
                 ActionButton(title: "Cancel", role: .ghost, size: .compact) { dismiss() }
                     .keyboardShortcut(.cancelAction)
-                ActionButton(
-                    title: "Restore", role: .primary, size: .compact,
-                    isBusy: sending.isBusy(pending: store.pendingActions, next: action.summary)
-                ) {
-                    refusal = nil
-                    ActionSend.run(action, asked: checkpoint, store: store, state: $sending, reached: restored)
+                ActionButton(title: "Restore", role: kind.isDestructive ? .destructive : .primary, size: .compact, isBusy: busy) {
+                    guard !busy, confirmation.holds(in: store) else { return }
+                    mine.record(confirmation.send(in: store))
                 }
+                .disabled(!busy && !holds)
             }
             .padding(6)
         }
-        .onActionEnd($sending, store: store, reached: restored) { end, _ in
-            if end == .succeeded { dismiss() } else { refusal = end.text }
+        .onChange(of: sent?.isDone == true) { _, done in
+            if done { dismiss() }
         }
-    }
-}
-
-extension RestorePopover {
-    /// Whether the engine's state shows the computer restored to `checkpoint`.
-    private func restored(_ checkpoint: UInt64) -> Bool {
-        store.projection?.computer(computer.id)?.lastCheckpoint == checkpoint
     }
 }
 
@@ -1351,11 +1403,6 @@ enum WorkspaceScoping {
     /// A computer's checkpoints, oldest first.
     static func sortedCheckpoints(store: SiloStore, computer: UInt64) -> [CheckpointRow] {
         (store.checkpointsByComputer[computer]?.value ?? []).sorted { ($0.createdAtNs, $0.id) < ($1.createdAtNs, $1.id) }
-    }
-
-    /// Whether the state shown holds a fork named `name` made from `checkpoint`.
-    static func forkShown(store: SiloStore, name: String, checkpoint: UInt64?) -> Bool {
-        store.projection?.computers.contains { $0.name == name && $0.parentCheckpoint == checkpoint } ?? false
     }
 
     /// A checkpoint of any computer read, such as the base checkpoint of a fork.
@@ -1601,33 +1648,6 @@ struct WorkspaceRecordState: View {
 }
 
 // MARK: - Actions
-
-/// A fork as it was asked: the checkpoint and the new computer's name.
-struct WorkspaceForkAsked: Equatable {
-    let checkpoint: UInt64
-    let name: String
-
-    /// A fork of `computer` named `name`, as a pending action shows it.
-    static func summary(computer: UInt64, name: String) -> ActionSummary {
-        ActionSummary(kind: .fork, computer: computer, subject: name)
-    }
-
-    /// Whether the engine's state holds the computer this fork makes.
-    @MainActor
-    func isShown(store: SiloStore) -> Bool {
-        WorkspaceScoping.forkShown(store: store, name: name, checkpoint: checkpoint)
-    }
-}
-
-@MainActor
-enum WorkspaceActions {
-    /// Whether an action of this kind for this computer waits for the engine.
-    static func isPending(_ store: SiloStore, _ kind: ActionSummary.Kind, computer: UInt64, subject: String? = nil) -> Bool {
-        store.pendingActions.contains {
-            $0.summary.kind == kind && $0.summary.computer == computer && (subject == nil || $0.summary.subject == subject)
-        }
-    }
-}
 
 @MainActor
 enum WorkspacePasteboard {
@@ -2033,43 +2053,16 @@ extension OperationKind {
         case .pause: "Pausing"
         case .resume: "Resuming"
         case .drop: "Dropping"
-        case .setMode: "Changing network"
+        case .setMode: "Changing network mode"
         case .allowHost: "Allowing host"
         case .revokeHost: "Revoking host"
-        case .attachSecret: "Giving secret"
-        case .detachSecret: "Taking secret back"
+        case .attachSecret: "Attaching secret"
+        case .detachSecret: "Detaching secret"
         case .deleteSecret: "Deleting secret"
-        case .createCheckpoint: "Saving checkpoint"
-        case .restoreCheckpoint: "Restoring"
+        case .createCheckpoint: "Taking checkpoint"
+        case .restoreCheckpoint: "Restoring checkpoint"
         case .fork: "Forking"
         case .openLink: "Opening link"
-        case .openPort: "Opening port"
-        case .closePort: "Closing port"
-        }
-    }
-}
-
-extension ActionSummary.Kind {
-    var workspaceBusyTitle: String {
-        switch self {
-        case .setup: "Setting up"
-        case .start: "Starting"
-        case .stop: "Stopping"
-        case .pause: "Pausing"
-        case .resume: "Resuming"
-        case .drop: "Dropping"
-        case .setMode: "Changing network"
-        case .allowHost: "Allowing host"
-        case .revokeHost: "Revoking host"
-        case .addSecret: "Adding secret"
-        case .attachSecret: "Giving secret"
-        case .detachSecret: "Taking secret back"
-        case .deleteSecret: "Deleting secret"
-        case .createCheckpoint: "Saving checkpoint"
-        case .restoreCheckpoint: "Restoring"
-        case .fork: "Forking"
-        case .approveLink: "Approving link"
-        case .denyLink: "Denying link"
         case .openPort: "Opening port"
         case .closePort: "Closing port"
         }

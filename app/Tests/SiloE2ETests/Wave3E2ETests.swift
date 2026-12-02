@@ -76,8 +76,8 @@ extension SiloE2ETests {
                 let newLink = try #require(try env.projection.links.first)
                 #expect(newLink.id == link, "the new history's link has another number")
 
-                let approved = await store.perform(.approveLink(link: link), history: drawnIn)
-                let dropped = await store.perform(.drop(computer: main), history: drawnIn)
+                let approved = await store.submitAnswered(.approveLink(link: link), history: drawnIn)
+                let dropped = await store.submitAnswered(.drop(computer: main), history: drawnIn)
                 #expect(approved == nil, "an approval given in the history before was sent in the new one")
                 #expect(dropped == nil, "a drop asked in the history before was sent in the new one")
                 #expect(store.toasts.items.contains { $0.message == UserText.otherHistory }, "\(store.toasts.items.map(\.message))")
@@ -91,7 +91,7 @@ extension SiloE2ETests {
 
                 // The same calls, asked in the history shown, are sent.
                 try await env.act(.denyLink(link: newLink.id), "deny the new link") { store.projection?.links.isEmpty == true }
-                #expect(await store.perform(.stop(computer: rebuilt), history: newHistory) != nil)
+                #expect(await store.submitAnswered(.stop(computer: rebuilt), history: newHistory) != nil)
             }
         }
 
@@ -132,8 +132,8 @@ extension SiloE2ETests {
                             if let cp = store.projection?.computer(c)?.lastCheckpoint {
                                 _ = await store.exportReceipt(cp, format: .jsonl)
                             }
-                        case 4: _ = await store.perform(.createCheckpoint(computer: c, name: "w\(rounds)"), history: history)
-                        default: _ = await store.perform(.allowHost(computer: c, host: "h\(rounds).example.com"), history: history)
+                        case 4: _ = await store.submitAnswered(.createCheckpoint(computer: c, name: "w\(rounds)"), history: history)
+                        default: _ = await store.submitAnswered(.allowHost(computer: c, host: "h\(rounds).example.com"), history: history)
                         }
                         await Task.yield()
                     }
@@ -161,7 +161,7 @@ extension SiloE2ETests {
                 await worker.value
                 #expect(work.rounds > 20, "the worker barely ran: \(work.rounds) rounds")
 
-                try await env.waitUntil("every action to resolve") { store.pendingActions.isEmpty }
+                try await env.waitUntil("every action to resolve") { store.actions.isEmpty }
                 let engineState = try env.withOwnClient { try $0.snapshot() }
                 try await env.waitUntil("the store to show the engine's state") {
                     store.projection?.history == engineState.history && store.projection?.seq ?? 0 >= engineState.seq
@@ -208,9 +208,9 @@ extension SiloE2ETests {
                         return copiesInOwnMemory(of: UnsafeRawBufferPointer(needle), excluding: extra + [UnsafeRawBufferPointer(needle)])
                     }
                     #expect(copies(excluding: []) == 1, "the search did not find the value where it is")
-                    let id = await store.perform(.addSecret(name: name, allowedHosts: ["api.example.com"], value: value))
+                    let id = await store.submitAnswered(.addSecret(name: name, allowedHosts: ["api.example.com"], value: value))
                     #expect(id != nil)
-                    try await env.waitUntil("the add to resolve") { !store.pendingActions.contains { $0.id == id } }
+                    try await env.waitUntil("the add to resolve") { !store.actions.underWay.contains { $0.id == id } }
                     #expect(value.isWiped)
                     #expect(copies(excluding: [held]) == 0, "a copy of the value is left in the process (call \(n))")
                 }

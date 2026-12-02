@@ -24,29 +24,65 @@ public enum UserAction: Sendable {
     case openPort(computer: UInt64, guestPort: UInt16, kind: PortKind)
     case closePort(port: UInt64)
 
-    /// What the action is, without any value it carries: what a pending action keeps.
-    public var summary: ActionSummary {
+    /// Which action it is, without any value it carries.
+    public enum Kind: String, Hashable, Sendable, CaseIterable {
+        case setUpComputer, start, stop, pause, resume, drop
+        case setNetworkMode, allowHost, revokeHost
+        case addSecret, attachSecret, detachSecret, deleteSecret
+        case createCheckpoint, restoreCheckpoint, fork
+        case approveLink, denyLink, openPort, closePort
+    }
+
+    public var kind: Kind {
         switch self {
-        case .setUpComputer(let name, _): ActionSummary(kind: .setup, computer: nil, subject: name)
-        case .start(let c): ActionSummary(kind: .start, computer: c)
-        case .stop(let c): ActionSummary(kind: .stop, computer: c)
-        case .pause(let c): ActionSummary(kind: .pause, computer: c)
-        case .resume(let c): ActionSummary(kind: .resume, computer: c)
-        case .drop(let c): ActionSummary(kind: .drop, computer: c)
-        case .setNetworkMode(let c, let mode): ActionSummary(kind: .setMode, computer: c, subject: mode.rawValue)
-        case .allowHost(let c, let host): ActionSummary(kind: .allowHost, computer: c, subject: host)
-        case .revokeHost(let c, let host): ActionSummary(kind: .revokeHost, computer: c, subject: host)
-        case .addSecret(let name, _, _): ActionSummary(kind: .addSecret, computer: nil, subject: name)
-        case .attachSecret(_, let c, let env): ActionSummary(kind: .attachSecret, computer: c, subject: env)
-        case .detachSecret(_, let c): ActionSummary(kind: .detachSecret, computer: c)
-        case .deleteSecret: ActionSummary(kind: .deleteSecret, computer: nil)
-        case .createCheckpoint(let c, _): ActionSummary(kind: .createCheckpoint, computer: c)
-        case .restoreCheckpoint(let c, let cp): ActionSummary(kind: .restoreCheckpoint, computer: c, subject: "#\(cp)")
-        case .fork(let c, _, let name): ActionSummary(kind: .fork, computer: c, subject: name)
-        case .approveLink: ActionSummary(kind: .approveLink, computer: nil)
-        case .denyLink: ActionSummary(kind: .denyLink, computer: nil)
-        case .openPort(let c, let port, _): ActionSummary(kind: .openPort, computer: c, subject: "\(port)")
-        case .closePort(let p): ActionSummary(kind: .closePort, computer: nil, subject: "#\(p)")
+        case .setUpComputer: .setUpComputer
+        case .start: .start
+        case .stop: .stop
+        case .pause: .pause
+        case .resume: .resume
+        case .drop: .drop
+        case .setNetworkMode: .setNetworkMode
+        case .allowHost: .allowHost
+        case .revokeHost: .revokeHost
+        case .addSecret: .addSecret
+        case .attachSecret: .attachSecret
+        case .detachSecret: .detachSecret
+        case .deleteSecret: .deleteSecret
+        case .createCheckpoint: .createCheckpoint
+        case .restoreCheckpoint: .restoreCheckpoint
+        case .fork: .fork
+        case .approveLink: .approveLink
+        case .denyLink: .denyLink
+        case .openPort: .openPort
+        case .closePort: .closePort
+        }
+    }
+
+    /// What the action acts on: one action at a time per key.
+    public var key: ActionKey {
+        switch self {
+        case .start(let c), .stop(let c), .pause(let c), .resume(let c), .drop(let c):
+            .computer(c)
+        case .createCheckpoint(let c, _), .restoreCheckpoint(let c, _):
+            .computer(c)
+        case .setUpComputer(let name, _), .fork(_, _, let name):
+            .newComputer(name: name)
+        case .setNetworkMode(let c, _):
+            .networkMode(computer: c)
+        case .allowHost(let c, let host), .revokeHost(let c, let host):
+            .host(computer: c, host: host)
+        case .addSecret(let name, _, _):
+            .newSecret(name: name)
+        case .attachSecret(let s, let c, _), .detachSecret(let s, let c):
+            .attachment(secret: s, computer: c)
+        case .deleteSecret(let s):
+            .secret(s)
+        case .approveLink(let l), .denyLink(let l):
+            .link(l)
+        case .openPort(let c, let port, _):
+            .newPort(computer: c, guestPort: port)
+        case .closePort(let p):
+            .port(p)
         }
     }
 
@@ -76,7 +112,13 @@ public enum UserAction: Sendable {
         }
     }
 
-    /// Wipes a secret's value the action holds, for an action that is never sent.
+    /// The secret's value the action holds, if any.
+    var secretValue: SecretBytes? {
+        if case .addSecret(_, _, let value) = self { return value }
+        return nil
+    }
+
+    /// Wipes a secret's value the action holds: once its call returned, or when it is not sent.
     func discard() {
         if case .addSecret(_, _, let value) = self { value.wipe() }
     }
@@ -97,54 +139,80 @@ public enum UserAction: Sendable {
     }
 }
 
-/// What a pending action is, for the views: never a secret's value.
-public struct ActionSummary: Hashable, Sendable {
-    public enum Kind: String, Hashable, Sendable, CaseIterable {
-        case setup, start, stop, pause, resume, drop
-        case setMode, allowHost, revokeHost
-        case addSecret, attachSecret, detachSecret, deleteSecret
-        case createCheckpoint, restoreCheckpoint, fork
-        case approveLink, denyLink, openPort, closePort
+extension UserAction.Kind {
+    /// Whether it ends or erases something that cannot be undone (`kinds-of-action`).
+    public var isDestructive: Bool {
+        switch self {
+        case .stop, .restoreCheckpoint, .drop:
+            true
+        case .setUpComputer, .start, .pause, .resume, .setNetworkMode, .allowHost, .revokeHost, .addSecret, .attachSecret,
+             .detachSecret, .deleteSecret, .createCheckpoint, .fork, .approveLink, .denyLink, .openPort, .closePort:
+            false
+        }
     }
 
-    public let kind: Kind
-    public let computer: UInt64?
-    /// A name, host or number the action is about.
-    public let subject: String?
-
-    public init(kind: Kind, computer: UInt64?, subject: String? = nil) {
-        self.kind = kind
-        self.computer = computer
-        self.subject = subject
-    }
-}
-
-/// An action the person asked for that has not resolved. The shown state never changes for it:
-/// only the engine's events change it (`app-shows-only-real-states`).
-public struct PendingAction: Hashable, Sendable, Identifiable {
-    public enum Phase: Hashable, Sendable {
-        /// The call is on its way to the engine.
-        case sending
-        /// The engine accepted it and started operation `op`. It resolves when `follow` says the
-        /// op finished, when a later state shows it is no longer running, or when the engine
-        /// read its whole state again after `acceptTicket` without it.
-        case waitingOp(UInt64, acceptTicket: UInt64)
-        /// The call failed in a way that leaves its outcome unknown. `connection` is the last
-        /// connection opened when it did; it resolves once a later connection is live.
-        case unknownOutcome(connection: UInt64)
+    /// What a destructive action ends or erases, said before the person confirms it: nil for
+    /// one that is not destructive.
+    public var consequence: String? {
+        switch self {
+        case .stop: "Programs running in it end, and work held only in memory is lost."
+        case .restoreCheckpoint: "Programs running in it end, and its disk goes back to the checkpoint."
+        case .drop: "This cannot be undone."
+        case .setUpComputer, .start, .pause, .resume, .setNetworkMode, .allowHost, .revokeHost, .addSecret, .attachSecret,
+             .detachSecret, .deleteSecret, .createCheckpoint, .fork, .approveLink, .denyLink, .openPort, .closePort:
+            nil
+        }
     }
 
-    public let id: UInt64
-    public let summary: ActionSummary
-    public var phase: Phase
-
-    public var isUnknown: Bool {
-        if case .unknownOutcome = phase { return true }
-        return false
+    /// The action in a few words, as a person asks for it.
+    public var title: String {
+        switch self {
+        case .setUpComputer: "Set up computer"
+        case .start: "Start"
+        case .stop: "Stop"
+        case .pause: "Pause"
+        case .resume: "Resume"
+        case .drop: "Drop"
+        case .setNetworkMode: "Change network mode"
+        case .allowHost: "Allow host"
+        case .revokeHost: "Revoke host"
+        case .addSecret: "Add secret"
+        case .attachSecret: "Attach secret"
+        case .detachSecret: "Detach secret"
+        case .deleteSecret: "Delete secret"
+        case .createCheckpoint: "Take checkpoint"
+        case .restoreCheckpoint: "Restore checkpoint"
+        case .fork: "Fork"
+        case .approveLink: "Open link in browser"
+        case .denyLink: "Deny link"
+        case .openPort: "Open port"
+        case .closePort: "Close port"
+        }
     }
 
-    public var waitingOp: UInt64? {
-        if case .waitingOp(let op, _) = phase { return op }
-        return nil
+    /// The action while it is under way.
+    public var progressText: String {
+        switch self {
+        case .setUpComputer: "Setting up computer"
+        case .start: "Starting"
+        case .stop: "Stopping"
+        case .pause: "Pausing"
+        case .resume: "Resuming"
+        case .drop: "Dropping"
+        case .setNetworkMode: "Changing network mode"
+        case .allowHost: "Allowing host"
+        case .revokeHost: "Revoking host"
+        case .addSecret: "Adding secret"
+        case .attachSecret: "Attaching secret"
+        case .detachSecret: "Detaching secret"
+        case .deleteSecret: "Deleting secret"
+        case .createCheckpoint: "Taking checkpoint"
+        case .restoreCheckpoint: "Restoring checkpoint"
+        case .fork: "Forking"
+        case .approveLink: "Opening link in browser"
+        case .denyLink: "Denying link"
+        case .openPort: "Opening port"
+        case .closePort: "Closing port"
+        }
     }
 }

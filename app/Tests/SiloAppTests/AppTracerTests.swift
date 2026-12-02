@@ -571,9 +571,9 @@ func scratchFolder() throws -> URL {
         try await until("live") { store.connectionState == .live && store.projection == engine.currentProjection }
 
         let value = SecretBytes(copying: Array(planted.utf8))
-        await store.perform(.addSecret(name: "github", allowedHosts: ["api.github.com"], value: value))
+        await store.submitAnswered(.addSecret(name: "github", allowedHosts: ["api.github.com"], value: value))
         #expect(value.isWiped)
-        await store.perform(.setUpComputer(name: "dev-box", networkMode: .open))
+        await store.submitAnswered(.setUpComputer(name: "dev-box", networkMode: .open))
         try await until("computer") { store.projection?.computers.isEmpty == false }
         store.overviewMode = .history
         if let c = store.projection?.computers.first?.id { store.openComputer(c) }
@@ -588,7 +588,7 @@ func scratchFolder() throws -> URL {
         }
         #expect(tracer.capturedEvents.allSatisfy { $0.category == "store" })
         let starts = tracer.capturedEvents.filter { $0.name == "store.action.start" }
-        #expect(starts.map { $0.fields["kind"] } == ["addSecret", "setup"])
+        #expect(starts.map { $0.fields["kind"] } == ["addSecret", "setUpComputer"])
         let states = tracer.capturedEvents.filter { $0.name == "store.connection" }.compactMap { $0.fields["state"] }
         #expect(states.contains("live") && states.last == "disconnected")
         // The snapshot has the store's state.

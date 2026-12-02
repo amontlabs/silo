@@ -143,13 +143,13 @@ import Testing
         let secret = "hunter2-value-never-shown"
         let value = SecretBytes(copying: Array(secret.utf8))
         h.engine.autoFinish = true
-        await h.store.perform(.setUpComputer(name: "dev-box", networkMode: .open))
-        await h.store.perform(.addSecret(name: "github", allowedHosts: ["api.github.com"], value: value))
+        await h.store.submitAnswered(.setUpComputer(name: "dev-box", networkMode: .open))
+        await h.store.submitAnswered(.addSecret(name: "github", allowedHosts: ["api.github.com"], value: value))
         try await h.converge("secret added")
         guard let c = h.store.projection?.computers.first?.id, let s = h.store.projection?.secrets.first?.id else {
             throw TimedOut(description: "no rows")
         }
-        await h.store.perform(.attachSecret(secret: s, computer: c, envVar: "GITHUB_TOKEN"))
+        await h.store.submitAnswered(.attachSecret(secret: s, computer: c, envVar: "GITHUB_TOKEN"))
         try await h.converge("attached")
         await h.store.loadRecords(computer: c)
         await h.store.loadCheckpoints(computer: c)
@@ -164,7 +164,7 @@ import Testing
         var everything = ""
         dump(h.store.projection, to: &everything)
         dump(h.store.toasts, to: &everything)
-        dump(h.store.pendingActions, to: &everything)
+        dump(h.store.actions.underWay, to: &everything)
         dump(h.store.historyEntries, to: &everything)
         dump(h.store.recordsByComputer, to: &everything)
         dump(h.store.checkpointsByComputer, to: &everything)
@@ -178,7 +178,7 @@ import Testing
         dump(UserAction.addSecret(name: "n", allowedHosts: [], value: SecretBytes(copying: Array(secret.utf8))), to: &everything)
         #expect(!everything.contains(secret))
         #expect(everything.contains("silo-secret-"), "the placeholder can be copied")
-        #expect(UserAction.addSecret(name: "n", allowedHosts: [], value: value).summary.subject == "n")
+        #expect(UserAction.addSecret(name: "n", allowedHosts: [], value: value).key == .newSecret(name: "n"))
         await h.stop()
     }
 }

@@ -19,11 +19,16 @@ private struct JumpItem: Identifiable {
     var trailing: Trailing = .none
     /// Offered only once the person types: there can be many.
     var searchOnly = false
+    /// A destructive action: picking it asks for a confirmation in the palette instead of
+    /// running `run`.
+    var confirm: DestructiveConfirmation?
     let run: @MainActor () -> Void
 }
 
 /// Jump to (⌘K): a field over everything the app can open or do, matched as the person types.
-/// The arrow keys move through the list, Return runs the picked row, Escape closes.
+/// The arrow keys move through the list, Return runs the picked row, Escape closes. A
+/// destructive action asks first, in the palette: Return or its button confirms, Escape goes
+/// back to the list.
 struct JumpToPalette: View {
     let store: SiloStore
     let shell: ShellState
@@ -34,6 +39,8 @@ struct JumpToPalette: View {
     /// Where the pointer last was. A row is picked only when the pointer itself moves, not when
     /// the list scrolls under it.
     @State private var pointer: CGPoint?
+    /// The destructive action picked, waiting for its confirmation.
+    @State private var confirming: DestructiveConfirmation?
     @FocusState private var fieldFocused: Bool
 
     @Environment(\.palette) private var palette
@@ -54,8 +61,17 @@ struct JumpToPalette: View {
             VStack(spacing: 0) {
                 field(items, picked: picked)
                 Hairline()
-                results(items, picked: picked)
+                if let asking {
+                    confirmation(asking)
+                } else {
+                    results(items, picked: picked)
+                }
             }
+        }
+        // A confirmation goes once it no longer holds: the window shows another computer, the
+        // computer is held or changed state, or the engine has another history.
+        .onChange(of: asking == nil) { _, gone in
+            if gone { confirming = nil }
         }
         .onAppear {
             fieldFocused = true
@@ -66,7 +82,10 @@ struct JumpToPalette: View {
             ShellState.releaseOrphanedResponder()
             AppKitTracerBridge.shared.notePanelMounted(.jumpTo, mounted: false)
         }
-        .onChange(of: query) { _, _ in pickedId = nil }
+        .onChange(of: query) { _, _ in
+            pickedId = nil
+            confirming = nil
+        }
         .onExitCommand { escape() }
     }
 
@@ -97,13 +116,16 @@ struct JumpToPalette: View {
                     .foregroundStyle(palette.ink)
                     .tint(palette.ink)
                     .focused($fieldFocused)
-                    .onSubmit { run(picked) }
+                    .onSubmit {
+                        if let asking { confirm(asking) } else { run(picked) }
+                    }
+                    // The list is hidden behind a confirmation: the arrows move nothing there.
                     .onKeyPress(.downArrow) {
-                        move(1, in: items, from: picked)
+                        if confirming == nil { move(1, in: items, from: picked) }
                         return .handled
                     }
                     .onKeyPress(.upArrow) {
-                        move(-1, in: items, from: picked)
+                        if confirming == nil { move(-1, in: items, from: picked) }
                         return .handled
                     }
                     .onKeyPress(.escape) {
@@ -118,6 +140,37 @@ struct JumpToPalette: View {
         }
         .padding(.horizontal, 16)
         .frame(height: 48)
+    }
+
+    /// The destructive action picked, while it still holds.
+    private var asking: DestructiveConfirmation? {
+        guard let confirming, store.activeComputerId == confirming.computer, confirming.holds(in: store) else { return nil }
+        return confirming
+    }
+
+    private func confirmation(_ asking: DestructiveConfirmation) -> some View {
+        let name = store.projection?.computer(asking.computer)?.name ?? "computer #\(asking.computer)"
+        return VStack(alignment: .leading, spacing: 10) {
+            Text(verbatim: "\(asking.kind.title) \(name)?")
+                .font(.silo(.body, weight: .semibold))
+                .foregroundStyle(palette.ink)
+            if let consequence = asking.kind.consequence {
+                Text(consequence)
+                    .font(.silo(.small))
+                    .foregroundStyle(palette.ink2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack(spacing: 8) {
+                Spacer(minLength: 0)
+                ActionButton(title: "Cancel", size: .compact) {
+                    confirming = nil
+                    fieldFocused = true
+                }
+                ActionButton(title: asking.kind.title, role: .destructive, size: .compact) { confirm(asking) }
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     @ViewBuilder
@@ -137,7 +190,7 @@ struct JumpToPalette: View {
                     LazyVStack(spacing: 0) {
                         ForEach(items) { item in
                             ShellRow(highlighted: item.id == picked) {
-                                item.run()
+                                pick(item)
                             } label: {
                                 JumpRow(item: item)
                                     .frame(height: Self.rowHeight)
@@ -294,10 +347,9 @@ struct JumpToPalette: View {
     }
 
     /// What can be done to `computer` in the state the engine shows it in, and nothing else:
-    /// none while the engine is not connected, no change of state while one is pending, and no
-    /// checkpoint while one is being taken.
+    /// none while the engine is not connected, and none while the computer is held.
     private func actions(on computer: ComputerRow) -> [JumpItem] {
-        guard store.connectionState.isLive else { return [] }
+        guard store.connectionState.isLive, !store.computerIsHeld(computer.id) else { return [] }
         let store = store
         let shell = shell
         let id = computer.id
@@ -306,26 +358,27 @@ struct JumpToPalette: View {
         let history = store.projection?.history
         var out: [JumpItem] = []
 
-        func add(_ key: String, _ title: String, _ symbol: String, _ action: UserAction) {
-            out.append(JumpItem(id: "action-\(key)-\(id)", title: title, detail: computer.name, symbol: symbol) {
+        func add(_ key: String, _ symbol: String, _ action: UserAction) {
+            let confirm = action.kind.isDestructive
+                ? DestructiveConfirmation(kind: action.kind, computer: id, history: history) : nil
+            out.append(JumpItem(
+                id: "action-\(key)-\(id)", title: action.kind.title, detail: computer.name, symbol: symbol, confirm: confirm
+            ) {
                 shell.close(.jumpTo)
-                Task { await store.perform(action, history: history) }
+                store.submit(action, history: history)
             })
         }
 
-        if !computer.state.isTransitional, !store.isPending(.createCheckpoint, computer: id) {
-            add("checkpoint", "Take checkpoint", "plus.circle", .createCheckpoint(computer: id))
-        }
-        guard !store.lifecycleIsPending(computer: id) else { return out }
+        add("checkpoint", "plus.circle", .createCheckpoint(computer: id))
         switch computer.state {
         case .stopped:
-            add("start", "Start", "play", .start(computer: id))
+            add("start", "play", .start(computer: id))
         case .running:
-            add("pause", "Pause", "pause", .pause(computer: id))
-            add("stop", "Stop", "stop", .stop(computer: id))
+            add("pause", "pause", .pause(computer: id))
+            add("stop", "stop", .stop(computer: id))
         case .paused:
-            add("resume", "Resume", "play", .resume(computer: id))
-            add("stop", "Stop", "stop", .stop(computer: id))
+            add("resume", "play", .resume(computer: id))
+            add("stop", "stop", .stop(computer: id))
         case .settingUp, .starting, .stopping, .pausing, .resuming, .dropping, .restoring:
             break
         }
@@ -336,7 +389,24 @@ struct JumpToPalette: View {
 
     private func run(_ id: String?) {
         guard let id, let item = matches.first(where: { $0.id == id }) else { return }
-        item.run()
+        pick(item)
+    }
+
+    /// Runs `item`, or asks to confirm it first when it is destructive.
+    private func pick(_ item: JumpItem) {
+        if let confirm = item.confirm {
+            confirming = confirm
+        } else {
+            item.run()
+        }
+    }
+
+    /// Sends the destructive action confirmed, if it still holds, and closes the palette.
+    private func confirm(_ asking: DestructiveConfirmation) {
+        confirming = nil
+        guard asking.holds(in: store) else { return }
+        shell.close(.jumpTo)
+        asking.send(in: store)
     }
 
     private func move(_ step: Int, in items: [JumpItem], from id: String?) {
@@ -349,7 +419,14 @@ struct JumpToPalette: View {
         shell.close(.jumpTo)
     }
 
+    /// Escape goes back from a confirmation to the list, and closes the palette otherwise.
     private func escape() {
+        if confirming != nil {
+            confirming = nil
+            fieldFocused = true
+            AppKitTracerBridge.shared.noteEscape("panel.escape.jumpTo", fields: ["step": "cancelConfirm"])
+            return
+        }
         AppKitTracerBridge.shared.noteEscape("panel.escape.jumpTo", fields: ["step": "close"])
         close()
     }
@@ -372,16 +449,6 @@ struct JumpToPalette: View {
         for computer in store.peerComputers where store.checkpointsByComputer[computer.id] == nil {
             Task { await store.loadCheckpoints(computer: computer.id) }
         }
-    }
-}
-
-extension SiloStore {
-    /// The kinds of action that move a computer from one state to another.
-    static let lifecycleKinds: Set<ActionSummary.Kind> = [.start, .stop, .pause, .resume, .drop, .restoreCheckpoint]
-
-    /// Whether an action that moves `computer` from one state to another is pending.
-    func lifecycleIsPending(computer id: UInt64) -> Bool {
-        pendingActions.contains { $0.summary.computer == id && Self.lifecycleKinds.contains($0.summary.kind) }
     }
 }
 

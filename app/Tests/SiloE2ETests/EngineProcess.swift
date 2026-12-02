@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Observation
 import Testing
 
 @testable import SiloAppCore
@@ -524,7 +525,7 @@ final class E2EEnvironment {
                 throw E2EFailure(
                     "timed out after \(timeout) waiting for \(what) (\(sourceLocation.fileName):\(sourceLocation.line)); "
                         + "connection \(store.connectionState), computers \(p?.computers.map { "\($0.name)=\($0.state.rawValue)" } ?? []), "
-                        + "pending \(store.pendingActions.map(\.summary.kind.rawValue)), toasts \(store.toasts.items.map(\.message))")
+                        + "pending \(store.actions.underWay.map(\.kind.rawValue)), toasts \(store.toasts.items.map(\.message))")
             }
             try await Task.sleep(for: .milliseconds(20))
         }
@@ -563,18 +564,22 @@ final class E2EEnvironment {
     // Actions
     // -----------------------------------------------------------------------------------------
 
-    /// Sends `action` and waits until it resolved and `settled` holds. It must not raise an error
-    /// notice.
+    /// Sends `action` and waits until it ended and `settled` holds. It must end done, and raise
+    /// no error notice.
     func act(
         _ action: UserAction, _ what: String, sourceLocation: SourceLocation = #_sourceLocation,
         until settled: () -> Bool = { true }
     ) async throws {
         let toastIdsBefore = Set(store.toasts.items.map(\.id))
-        guard let id = await store.perform(action) else {
+        guard let id = await store.submitAnswered(action) else {
             throw E2EFailure("\(what) was not sent (\(sourceLocation.fileName):\(sourceLocation.line))")
         }
         try await waitUntil(what, sourceLocation: sourceLocation) {
-            !store.pendingActions.contains { $0.id == id } && settled()
+            if case .ended? = store.actions[id] { return settled() }
+            return false
+        }
+        if case .ended(let ended)? = store.actions[id], case .done = ended.end {} else {
+            Issue.record("\(what) ended \(String(describing: store.actions[id]))", sourceLocation: sourceLocation)
         }
         let newErrors = store.toasts.items.filter { $0.kind == .error && !toastIdsBefore.contains($0.id) }
         #expect(newErrors.isEmpty, "\(what) raised \(newErrors.map(\.message))", sourceLocation: sourceLocation)
@@ -587,11 +592,11 @@ final class E2EEnvironment {
         sourceLocation: SourceLocation = #_sourceLocation
     ) async throws {
         let before = Set(store.toasts.items.map(\.id))
-        guard let id = await store.perform(action) else {
+        guard let id = await store.submitAnswered(action) else {
             throw E2EFailure("\(what) was not sent (\(sourceLocation.fileName):\(sourceLocation.line))")
         }
         try await waitUntil("\(what) to fail with \(code)", sourceLocation: sourceLocation) {
-            !store.pendingActions.contains { $0.id == id }
+            !store.actions.underWay.contains { $0.id == id }
                 && store.toasts.items.contains { $0.kind == .error && !before.contains($0.id) && $0.message == code.userMessage }
         }
     }
@@ -621,5 +626,33 @@ final class E2EEnvironment {
         #expect(row.trigger == .asked)
         #expect(self.computer(computer)?.lastCheckpoint == row.id)
         return row.id
+    }
+}
+
+extension SiloStore {
+    /// `submit`, then waits until the engine answered the call, or the action ended without its
+    /// answer: for a test that needs the call taken before it goes on. Nil when it was not
+    /// started.
+    @discardableResult
+    func submitAnswered(_ action: UserAction, history: String? = nil) async -> ActionID? {
+        await answered(submit(action, history: history))
+    }
+
+    /// `submitRevert`, then waits as `submitAnswered` does.
+    @discardableResult
+    func submitRevertAnswered(_ revert: HistoryRevertAction) async -> ActionID? {
+        await answered(submitRevert(revert))
+    }
+
+    private func answered(_ submission: Submission) async -> ActionID? {
+        guard case .started(let id) = submission else { return nil }
+        // Woken by each change of `actions`, so the call's answer is seen in the turn after the
+        // one that took it, before the session can do anything more.
+        while case .underWay(let action)? = actions[id], action.phase == .sending {
+            await withCheckedContinuation { (woken: CheckedContinuation<Void, Never>) in
+                withObservationTracking { _ = self.actions } onChange: { woken.resume() }
+            }
+        }
+        return id
     }
 }

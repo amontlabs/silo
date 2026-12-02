@@ -107,9 +107,13 @@ enum ReadKey: Hashable, Sendable {
 ///   shown: no action or read of it is carried out or answered in another
 ///   (`NoCrossHistoryMutation`, `NoCrossHistoryReadCommit`). One that fails with
 ///   `historyChanged` replaces the connection at once.
-/// - An action resolves when the engine says how it ended, when a later state shows it ended,
-///   or once a new connection is live after its outcome became unknown (`NoStuckCompletedOp`,
-///   `ActionsEventuallyResolve`).
+/// - Actions follow the protocol checked in `One action under way per key` in `mac-app`. At
+///   most one action is under way per `ActionKey`, and `submit` checks the key, records the
+///   action and puts its call in the connection's queue in one main-actor turn
+///   (`OneCallPerKey`). An accepted call ends `done` only once the state shown is at the event
+///   number the engine had right after it (`DoneMeansShown`), or as `follow` says its operation
+///   ended; an end once written is never written again (`EndIsFinal`), and every action ends
+///   (`EveryActionEnds`).
 ///
 /// Every call of the engine runs off the main actor, one at a time per connection, actions
 /// before reads (`CallQueue`).
@@ -128,15 +132,10 @@ public final class SiloStore {
         didSet { tracer?.record(category: .store, name: "store.epoch", fields: ["epoch": String(epoch)]) }
     }
     public private(set) var projection: SiloProjection?
-    /// Actions asked for and not resolved, oldest first.
-    public private(set) var pendingActions: [PendingAction] = []
-    /// How each action sent ended, by the id `perform` returned.
-    public private(set) var actionOutcomes = ActionOutcomes()
+    /// Every action under way, at most one per key, and how the most recent ones ended.
+    public private(set) var actions = ActionStates()
     /// How each operation of this history ended, as `follow` said.
     public private(set) var completedOpsInHistory = CompletedOps()
-    /// The highest operation number seen in this history. Operations are numbered in the order
-    /// the engine starts them, so one numbered at most this and not running has ended.
-    public private(set) var highestObservedOpId: UInt64 = 0
 
     // -----------------------------------------------------------------------------------------
     // Reads of this history
@@ -227,7 +226,14 @@ public final class SiloStore {
     /// Who waits on each read asked: told whether its answer was kept once it is, or at once
     /// when the read is dropped.
     @ObservationIgnored private var readWaiters: [ReadNumber: [CheckedContinuation<Bool, Never>]] = [:]
-    @ObservationIgnored private var nextActionId: UInt64 = 1
+    /// The last `ActionID` given. It only goes up, for the life of the store.
+    @ObservationIgnored private var lastActionId: UInt64 = 0
+    /// The action whose queued call holds each secret's value: one at most, whatever its key,
+    /// as a call wipes the value once it returned. An action that passes the same
+    /// `SecretBytes` while another holds it is not started, and leaves the value to that call.
+    /// The entry keeps the value alive until it is removed, so its address, the key, is never
+    /// given to another value meanwhile; the call wiped it already.
+    @ObservationIgnored private var secretOwners: [ObjectIdentifier: (owner: ActionID, value: SecretBytes)] = [:]
     /// History's builds: how many were asked for, the newest asked for that landed, the one
     /// running, and a number a new history raises, so a build of the history before lands nothing.
     @ObservationIgnored private var historyAsked: UInt64 = 0
@@ -293,6 +299,9 @@ public final class SiloStore {
             tasks[id] = nil
             guard lifecycle == mine else { return }
         }
+        // Every call of the run that stopped has answered, and no state of it will come: what
+        // is still under way can no longer be told.
+        endEveryAction(newHistory: false)
         while let build = historyBuild {
             await build.value
             guard lifecycle == mine else { return }
@@ -314,7 +323,7 @@ public final class SiloStore {
         projectionObserver?(p)
         tracer?.record(category: .store, name: "store.projection", fields: [
             "history": String(p.history.prefix(8)), "seq": String(p.seq), "computers": String(p.computers.count),
-            "secrets": String(p.secrets.count), "pending": String(self.pendingActions.count),
+            "secrets": String(p.secrets.count), "pending": String(self.actions.underWay.count),
         ])
     }
 
@@ -337,7 +346,7 @@ public final class SiloStore {
         state["seq"] = projection.map { String($0.seq) } ?? "none"
         state["computers"] = String(projection?.computers.count ?? 0)
         state["secrets"] = String(projection?.secrets.count ?? 0)
-        state["pending"] = String(pendingActions.count)
+        state["pending"] = String(actions.underWay.count)
         state["activeView"] = Self.traceName(activeView)
         state["overviewMode"] = overviewMode.rawValue
         return state
@@ -371,15 +380,17 @@ public final class SiloStore {
         }
     }
 
-    /// `more` is built only when the store's events are traced.
+    /// `more` is built only when the store's events are traced. An action is named by its kind
+    /// and the computer its key names, never by a value it carries.
     private func traceAction(
-        _ name: String, _ id: UInt64?, _ summary: ActionSummary, _ more: @autoclosure () -> [String: String] = [:]
+        _ name: String, _ id: ActionID?, _ kind: UserAction.Kind, _ key: ActionKey,
+        _ more: @autoclosure () -> [String: String] = [:]
     ) {
         tracer?.record(category: .store, name: name, fields: {
             var fields = more()
-            fields["kind"] = summary.kind.rawValue
-            if let id { fields["action"] = String(id) }
-            if let c = summary.computer { fields["computer"] = String(c) }
+            fields["kind"] = kind.rawValue
+            if let id { fields["action"] = String(id.value) }
+            if let c = key.computer { fields["computer"] = String(c) }
             return fields
         }())
     }
@@ -397,14 +408,16 @@ public final class SiloStore {
         return value
     }
 
-    /// Starts `op` in a task the store waits for in `stop()`.
-    private func spawn(_ op: @escaping @MainActor () async -> Void) {
+    /// Starts `op` in a task the store waits for in `stop()`, and returns the task.
+    @discardableResult
+    private func spawn(_ op: @escaping @MainActor () async -> Void) -> Task<Void, Never> {
         let task = Task { @MainActor in await op() }
         let id = register(task)
         Task { @MainActor [weak self] in
             await task.value
             self?.tasks[id] = nil
         }
+        return task
     }
 
     private func register<T: Sendable>(_ task: Task<T, Never>) -> UInt64 {
@@ -426,17 +439,17 @@ public final class SiloStore {
 
     /// A state that replaces the one shown, on connection `c`: a connection's first, or one
     /// read again.
-    private func commitWhole(_ snapshot: SiloProjection, whole: Bool, ticket: UInt64, on c: EngineConnection) {
+    private func commitWhole(_ snapshot: SiloProjection, on c: EngineConnection) {
         if projection?.history != snapshot.history {
             wipeHistory(for: snapshot.history)
-        } else if let p = projection, snapshot.seq > p.seq {
+        } else if let p = projection {
             // The events between the two states were not delivered one by one.
-            liveEventsSkipped = true
+            if snapshot.seq > p.seq { liveEventsSkipped = true }
+            forgetLastEnds(changedFrom: p, to: snapshot)
         }
-        highestObservedOpId = max(highestObservedOpId, snapshot.operations.map(\.id).max() ?? 0)
         show(snapshot)
         setPhase(.live(c))
-        resolvePending(whole: whole, ticket: ticket)
+        settleActions()
         projectionChanged()
         for computer in snapshot.computers {
             refresh(.checkpoints(computer.id))
@@ -448,41 +461,53 @@ public final class SiloStore {
         refresh(.engineRecord)
     }
 
-    /// Takes how operations ended from `events` of the history shown.
-    private func noteOperations(_ events: [EventRecord]) {
-        for record in events {
-            switch record.event {
-            case .operationStarted(let e):
-                highestObservedOpId = max(highestObservedOpId, e.op)
-            case .operationFinished(let op, let outcome, _):
-                highestObservedOpId = max(highestObservedOpId, op)
-                completedOpsInHistory.record(op, outcome)
-            case .sessionRegistered, .sessionEvicted, .callRefused, .computerAdded, .computerState, .computerDropped,
-                 .computerCheckpoint, .networkMode, .hostAllowed, .hostRevoked, .secretAdded, .secretHost,
-                 .secretAttached, .secretDetached, .secretDeleted, .linkRequested, .linkResolved, .portOpening,
-                 .portState, .portClosed:
-                break
+    /// Forgets how the last action ended on each key whose thing `next` changed from `previous`,
+    /// in the same history: what the end said may no longer hold. Runs before the actions are
+    /// settled on `next`, so an end `next` itself writes stays.
+    private func forgetLastEnds(changedFrom previous: SiloProjection, to next: SiloProjection) {
+        func attached(_ p: SiloProjection, _ s: UInt64, _ c: UInt64) -> Bool {
+            p.attachments.contains { $0.secret == s && $0.computer == c }
+        }
+        func portOpen(_ p: SiloProjection, _ c: UInt64, _ guest: UInt16) -> Bool {
+            p.ports.contains { $0.computer == c && $0.guestPort == guest }
+        }
+        actions.forgetLastEnds { key in
+            switch key {
+            case .computer(let c):
+                previous.computer(c)?.state != next.computer(c)?.state
+            case .networkMode(let c):
+                previous.computer(c)?.networkMode != next.computer(c)?.networkMode
+            case .host(let c, let host):
+                previous.computer(c)?.hosts.contains(host) != next.computer(c)?.hosts.contains(host)
+            case .attachment(let s, let c):
+                attached(previous, s, c) != attached(next, s, c)
+            case .secret(let s):
+                previous.secrets.contains { $0.id == s } != next.secrets.contains { $0.id == s }
+            case .link(let l):
+                previous.links.contains { $0.id == l } != next.links.contains { $0.id == l }
+            case .port(let p):
+                previous.ports.first { $0.id == p } != next.ports.first { $0.id == p }
+            case .newPort(let c, let guest):
+                portOpen(previous, c, guest) != portOpen(next, c, guest)
+            case .newComputer(let name):
+                previous.computers.contains { $0.name == name } != next.computers.contains { $0.name == name }
+            case .newSecret(let name):
+                previous.secrets.contains { $0.name == name } != next.secrets.contains { $0.name == name }
             }
         }
     }
 
-    /// Resolves what the state shown now settles.
-    private func resolvePending(whole: Bool, ticket: UInt64) {
-        guard let p = projection else { return }
-        let running = Set(p.operations.map(\.id))
-        for action in pendingActions {
-            switch action.phase {
-            case .sending:
+    /// Takes how operations ended from `events` of the history shown.
+    private func noteOperations(_ events: [EventRecord]) {
+        for record in events {
+            switch record.event {
+            case .operationFinished(let op, let outcome, _):
+                completedOpsInHistory.record(op, outcome)
+            case .operationStarted, .sessionRegistered, .sessionEvicted, .callRefused, .computerAdded, .computerState,
+                 .computerDropped, .computerCheckpoint, .networkMode, .hostAllowed, .hostRevoked, .secretAdded,
+                 .secretHost, .secretAttached, .secretDetached, .secretDeleted, .linkRequested, .linkResolved,
+                 .portOpening, .portState, .portClosed:
                 break
-            case .waitingOp(let op, let acceptTicket):
-                if let outcome = completedOpsInHistory[op] {
-                    resolveFinished(action.id, outcome: outcome)
-                } else if !running.contains(op), highestObservedOpId >= op || (whole && ticket > acceptTicket) {
-                    // It ended, in events the store was not handed one by one: how is not known.
-                    resolve(action.id, .unknown)
-                }
-            case .unknownOutcome(let lost):
-                if case .live(let c) = phase, c.id > lost { resolve(action.id, .unknown) }
             }
         }
     }
@@ -564,11 +589,9 @@ public final class SiloStore {
     /// A new history: nothing read in the old one holds in it, and no read of it goes on.
     private func wipeHistory(for history: String) {
         abandonAll()
-        // An action of the old history that had not resolved never will: its outcome is not
-        // known. Outcomes of the old history go.
-        let unresolved = actionOutcomes.pending
-        actionOutcomes = ActionOutcomes()
-        for id in unresolved { actionOutcomes.record(id, .unknown) }
+        // An action under way in the old history never ends there: its outcome is not known.
+        // The keys of the old history name other things in the new one.
+        endEveryAction(newHistory: true)
         checkpointsByComputer = [:]
         recordsByComputer = [:]
         recordVersionByComputer = [:]
@@ -581,12 +604,10 @@ public final class SiloStore {
         receiptDetailCache.removeAll()
         diffCache.removeAll()
         completedOpsInHistory = CompletedOps()
-        highestObservedOpId = 0
         observedComputerNames = [:]
         historyComputerNames = [:]
         historyEntries = []
         historyGeneration += 1
-        pendingActions = []
         liveEvents = []
         liveEventsSkipped = false
         historyLacksEvents = false
@@ -633,144 +654,273 @@ public final class SiloStore {
     // Actions
     // -----------------------------------------------------------------------------------------
 
-    /// How the action `id` that `perform` returned ended, as far as the store knows: nil for an
-    /// id it never returned, or one too old to be kept.
-    public func actionOutcome(for id: UInt64) -> ActionOutcome? {
-        actionOutcomes[id]
+    /// Why `submit` would send nothing on `key` now: no connection is live, or an action is
+    /// under way on it. Nil when it would send.
+    public func blocked(_ key: ActionKey) -> NotStarted? {
+        guard case .live = phase, projection != nil else { return .notConnected }
+        if let existing = actions[key] { return .alreadyUnderWay(existing.id) }
+        return nil
     }
 
-    /// Sends `action` to the engine and returns once the engine answered the call, with the
-    /// pending action's id (nil when it was not sent). The shown state does not change here:
-    /// the action is pending until the engine's state shows its end.
+    /// Whether computer `id` is held: an action is under way on it, an operation holds it, or
+    /// it is between two states.
+    public func computerIsHeld(_ id: UInt64) -> Bool {
+        if actions[.computer(id)] != nil { return true }
+        guard let computer = projection?.computer(id) else { return false }
+        return computer.op != nil || Self.isBetweenStates(computer.state)
+    }
+
+    private static func isBetweenStates(_ state: ComputerState) -> Bool {
+        switch state {
+        case .settingUp, .starting, .stopping, .pausing, .resuming, .dropping, .restoring: true
+        case .running, .paused, .stopped: false
+        }
+    }
+
+    /// Sends `action` to the engine, or says why it sends nothing. In one main-actor turn, with
+    /// no suspension, it checks that a connection is live and that no action is under way on
+    /// the action's key, records the action as under way and puts its call in the connection's
+    /// queue: two submits of one key in one turn start one call. The state shown does not
+    /// change here: the action is under way until the state shows its end.
     ///
     /// `history` is the history the view that asked for it was drawn in. The connection is the
-    /// one of the history shown when the action is sent, so an action that names something by
-    /// its number (`UserAction.namesByNumber`) is sent only while the store shows that history:
-    /// in another, the same number names another thing. Every view passes it.
+    /// one of the history shown, so an action that names something by its number
+    /// (`UserAction.namesByNumber`) is sent only while the store shows that history: in another,
+    /// the same number names another thing.
+    ///
+    /// When it sends nothing because no connection is live, or because of the history, it says
+    /// so in a notice; an action under way on the key, or a secret's value another queued call
+    /// holds, is the views' to show.
     @discardableResult
-    public func perform(_ action: UserAction, history shownIn: String? = nil) async -> UInt64? {
-        // A secret's value is wiped whatever happens: sent, refused, or never sent because no
-        // thread could be made or the connection was closed.
-        defer { action.discard() }
+    public func submit(_ action: UserAction, history shownIn: String? = nil) -> Submission {
+        let kind = action.kind
+        let key = action.key
+        // A secret's value is wiped on every way out: here when nothing is sent, and by the
+        // call's job once its call returned when it is, or when a queued call holds the same
+        // value.
+        let secret = action.secretValue.map(ObjectIdentifier.init)
+        var queued = false
+        defer { if !queued, secret.flatMap({ secretOwners[$0] }) == nil { action.discard() } }
         if action.namesByNumber, let shownIn, shownIn != projection?.history {
-            traceAction("store.action.unsent", nil, action.summary, ["reason": "otherHistory"])
+            traceAction("store.action.unsent", nil, kind, key, ["reason": "otherHistory"])
             toasts.push(.warning, UserText.otherHistory)
-            return nil
+            return .notStarted(.otherHistory)
         }
-        guard case .live(let c) = phase, let p = projection else {
-            traceAction("store.action.unsent", nil, action.summary, ["reason": "notConnected"])
+        guard case .live(let c) = phase, projection != nil else {
+            traceAction("store.action.unsent", nil, kind, key, ["reason": "notConnected"])
             toasts.push(.warning, UserText.notConnectedForAction)
-            return nil
+            return .notStarted(.notConnected)
         }
-        let id = nextActionId
-        nextActionId += 1
-        pendingActions.append(PendingAction(id: id, summary: action.summary, phase: .sending))
-        actionOutcomes.record(id, .pending)
-        traceAction("store.action.start", id, action.summary)
-        let history = p.history
+        if let existing = actions[key] {
+            traceAction("store.action.unsent", nil, kind, key, ["reason": "alreadyUnderWay"])
+            return .notStarted(.alreadyUnderWay(existing.id))
+        }
+        if let secret, let held = secretOwners[secret] {
+            // Another action's queued call holds this value, and wipes it once it returned.
+            traceAction("store.action.unsent", nil, kind, key, ["reason": "secretHeld"])
+            return .notStarted(.secretValueInUse(held.owner))
+        }
+        lastActionId += 1
+        let id = ActionID(value: lastActionId)
+        actions.start(ActionUnderWay(id: id, key: key, kind: kind, connectionId: c.id, phase: .sending))
+        traceAction("store.action.start", id, kind, key)
         let client = c.client
-        let controller = session
-        let calls = c.calls
-        let answer = await tracked {
-            await calls.submit(.action) { () throws(SiloError) -> CallAnswer in
-                // Actions run one at a time on the connection's handle, before any read waiting.
-                // Once the engine has another history than the one the handle opened on, the
-                // library carries out no call of it there: each fails with `historyChanged`, or
-                // `outcomeUnknown` when it was already sent.
-                let result = Result { () throws(SiloError) -> SiloAcceptedResult in try action.call(on: client) }
-                return CallAnswer(result: result, ticket: controller.currentTicket)
-            }
+        let call = c.calls.enqueue(.action) { () throws(SiloError) -> ActionAnswer in
+            defer { action.discard() }
+            // Once the engine has another history than the one the handle opened on, the library
+            // carries out no call of it there: each fails with `historyChanged`, or
+            // `outcomeUnknown` when it was already sent.
+            let accepted = try action.call(on: client)
+            // The engine's event number right after the acceptance, on the same handle: a state
+            // at it or later holds what the call did. Nil when it cannot be read.
+            let reaching = (try? client.engineStatus())?.eventSeq
+            return ActionAnswer(accepted: accepted, reaching: reaching)
         }
-        switch answer {
-        case .success(let a): callReturned(id, a.result, ticket: a.ticket, history: history, connection: c.id)
-        case .failure(let e): callReturned(id, .failure(e), ticket: 0, history: history, connection: c.id)
+        queued = true
+        if let secret, let value = action.secretValue { secretOwners[secret] = (id, value) }
+        let connection = c.id
+        spawn {
+            let answer = await call.value
+            // The call wiped the value: it is no one's now.
+            if let secret { self.secretOwners[secret] = nil }
+            self.callReturned(id, answer, connection: connection)
         }
-        return id
+        return .started(id)
     }
 
     /// Sends a revert from History, only if the engine still has the history it was offered in.
     @discardableResult
-    public func performRevert(_ revert: HistoryRevertAction) async -> UInt64? {
+    public func submitRevert(_ revert: HistoryRevertAction) -> Submission {
         guard projection?.history == revert.history else {
+            traceAction("store.action.unsent", nil, revert.action.kind, revert.action.key, ["reason": "otherHistory"])
             toasts.push(.warning, UserText.otherHistory)
-            return nil
+            return .notStarted(.otherHistory)
         }
-        return await perform(revert.action, history: revert.history)
+        return submit(revert.action, history: revert.history)
     }
 
-    private struct CallAnswer: Sendable {
-        let result: Result<SiloAcceptedResult, SiloError>
-        /// The session's ticket right after the call returned.
-        let ticket: UInt64
+    private struct ActionAnswer: Sendable {
+        let accepted: SiloAcceptedResult
+        /// The engine's event number read right after the acceptance; nil when it could not be.
+        let reaching: UInt64?
     }
 
-    private func callReturned(
-        _ id: UInt64, _ result: Result<SiloAcceptedResult, SiloError>, ticket: UInt64, history: String,
-        connection: UInt64
-    ) {
-        guard let index = pendingActions.firstIndex(where: { $0.id == id }) else { return }
+    /// The call of action `id`, sent on connection `connection`, returned `answer`.
+    private func callReturned(_ id: ActionID, _ answer: Result<ActionAnswer, SiloError>, connection: UInt64) {
+        // An action no longer under way ended without its answer, in a new history: dropped.
+        guard case .underWay(let action) = actions[id], action.phase == .sending else { return }
         if tracer?.isEnabled == true {
-            let answer: [String: String] = switch result {
-            case .success(let a): ["answer": "accepted", "op": a.op.map { String($0) } ?? "none"]
+            let fields: [String: String] = switch answer {
+            case .success(let a): [
+                "answer": "accepted", "op": a.accepted.op.map { String($0) } ?? "none",
+                "reaching": a.reaching.map { String($0) } ?? "none",
+            ]
             case .failure(let e): ["answer": "failed", "error": Self.traceCode(e)]
             }
-            traceAction("store.action.answer", id, pendingActions[index].summary, answer)
+            traceAction("store.action.answer", id, action.kind, action.key, fields)
         }
-        // The history changed while the call was on its way: nothing of the old one is shown.
-        guard projection?.history == history else {
-            resolve(id, .unknown)
-            return
-        }
-        switch result {
-        case .success(let accepted):
-            if let details = accepted.secretDetails, let placeholder = details.placeholder {
-                toasts.push(
-                    .success, UserText.placeholderReady(name: details.secretName),
-                    detail: ToastItem.CopyableDetail(title: "Placeholder", text: placeholder))
-            }
-            guard let op = accepted.op, !accepted.isUnchanged else {
-                resolve(id, .succeeded)
-                return
-            }
-            let running = projection?.operations.contains { $0.id == op } ?? false
-            if let outcome = completedOpsInHistory[op] {
-                // `follow` delivered the end before the call returned.
-                resolveFinished(id, outcome: outcome)
-            } else if !running && highestObservedOpId >= op {
-                // It ended, in events the store was not handed one by one: how is not known.
-                resolve(id, .unknown)
+        switch answer {
+        case .success(let a):
+            let accepted = a.accepted
+            if let op = accepted.op, !accepted.isUnchanged {
+                actions.move(id, to: .waitingOp(op, accepted: accepted, reaching: a.reaching))
             } else {
-                // Running, or not yet in the state shown: the state may be one step behind the
-                // engine's answer.
-                pendingActions[index].phase = .waitingOp(op, acceptTicket: ticket)
+                actions.move(id, to: .waitingState(accepted: accepted, reaching: a.reaching))
             }
+            // With no event number, only the state of a connection opened after this one surely
+            // holds the acceptance: this one is replaced while it is still the open one. A newer
+            // one is never replaced: its state gives the number (`settleActions`).
+            if a.reaching == nil { replaceConnection(connection, reason: .reconnected) }
         case .failure(let error) where error.code == .historyChanged:
             // The library refused the call before sending it: the engine has a new history, and
             // nothing was changed. The connection is of the old one: it is replaced at once.
-            resolve(id, .failed(error))
-            toasts.push(.warning, UserText.otherHistory)
+            end(id, .refused(error))
             replaceConnection(connection, reason: .historyMismatch)
         case .failure(let error) where Self.outcomeIsUnknown(error):
+            guard session.isRunning else {
+                // The session stopped, its close lost the answer: no state of it will say what
+                // happened, and nothing is read again. The action ends here, told once.
+                end(id, .unknown)
+                break
+            }
             // Only the state of a connection opened after this answer can say what happened: one
             // already open, even a replacement, may have read its state before the call landed.
             let lostAfter = max(connection, session.highestConnectionId)
-            pendingActions[index].phase = .unknownOutcome(connection: lostAfter)
-            actionOutcomes.record(id, .unknown)
+            actions.move(id, to: .unknownOutcome(lostAfter: lostAfter))
             toasts.push(.warning, UserText.outcomeUnknown(error))
             if let active = session.activeConnectionId, active <= lostAfter {
                 replaceConnection(active, reason: .outcomeUnknown)
             }
-            resolvePending(whole: false, ticket: 0)
-        case .failure(let error) where error.code == .handleClosed:
-            // The call waited behind the close of its connection, which the app closed to connect
-            // again: the library never sent it, and nothing was changed. The connection that
-            // replaced the closed one stays.
-            resolve(id, .failed(error))
-            toasts.push(.warning, UserText.connectionReplacedForAction)
         case .failure(let error):
-            // Refused: the engine changed nothing.
-            resolve(id, .failed(error))
-            toasts.push(.error, error.userMessage)
+            // Refused, by the engine or by the library before anything was sent: nothing was
+            // changed. A call that waited behind the close of its connection gets
+            // `handleClosed`: the connection that replaced the closed one stays.
+            end(id, .refused(error))
+        }
+        settleActions()
+    }
+
+    /// Ends what the state shown now settles, and gives an event number to an action accepted
+    /// without one once a connection opened after its call's is live. Runs after every state
+    /// shown and every call's answer.
+    private func settleActions() {
+        guard !actions.isEmpty else { return }
+        let live: UInt64? = if case .live(let c) = phase { c.id } else { nil }
+        let seq = projection?.seq
+        let running = Set(projection?.operations.map(\.id) ?? [])
+        for action in actions.underWay {
+            // The state of a connection opened after the call's holds its acceptance: the
+            // library accepts a call only for a reply read before its handle was closed, and the
+            // session closes a connection before it opens the next.
+            let fromLater = live.map { $0 > action.connectionId } == true ? seq : nil
+            switch action.phase {
+            case .sending:
+                break
+            case .unknownOutcome(let lostAfter):
+                if let live, live > lostAfter { end(action.id, .unknown) }
+            case .waitingState(let accepted, let reaching):
+                guard let r = reaching ?? fromLater else { continue }
+                if reaching == nil { actions.move(action.id, to: .waitingState(accepted: accepted, reaching: r)) }
+                if let seq, seq >= r { end(action.id, .done(accepted)) }
+            case .waitingOp(let op, let accepted, let reaching):
+                if let outcome = completedOpsInHistory[op] {
+                    switch outcome {
+                    case .done: end(action.id, .done(accepted))
+                    case .failed(let code): end(action.id, .failed(code))
+                    }
+                    continue
+                }
+                guard let r = reaching ?? fromLater else { continue }
+                if reaching == nil { actions.move(action.id, to: .waitingOp(op, accepted: accepted, reaching: r)) }
+                // Not running in a state that holds its start: it ended, in events the store was
+                // not handed one by one. How is not known.
+                if let seq, seq >= r, !running.contains(op) { end(action.id, .unknown) }
+            }
+        }
+    }
+
+    /// Ends action `id` as `end`, if it is under way.
+    private func end(_ id: ActionID, _ end: ActionEnd) {
+        guard case .underWay(let action) = actions[id], let ended = actions.end(id, end) else { return }
+        if actionEnded(ended, from: action.phase) { toasts.push(.warning, UserText.unknownActionOutcome) }
+    }
+
+    /// Ends every action under way `unknown`, oldest first: in a new history, or once the store
+    /// stopped. One notice says so, for all of them.
+    private func endEveryAction(newHistory: Bool) {
+        // A new history forgets every key's last end even when nothing is under way.
+        let phases = Dictionary(uniqueKeysWithValues: actions.underWay.map { ($0.id, $0.phase) })
+        let ended = newHistory ? actions.newHistory() : actions.endAll(.unknown)
+        var untold = false
+        for e in ended {
+            if let phase = phases[e.id], actionEnded(e, from: phase) { untold = true }
+        }
+        if untold { toasts.push(.warning, UserText.unknownActionOutcome) }
+    }
+
+    /// What the person is told of an end that came from `phase`: a secret's placeholder once
+    /// the state shown holds what the action made, or why it was not done. Returns true for an
+    /// unknown end the person was not told of yet, which the caller says: one whose outcome
+    /// became unknown was told then (`UserText.outcomeUnknown`).
+    private func actionEnded(_ ended: ActionEnded, from phase: ActionPhase) -> Bool {
+        traceAction("store.action.end", ended.id, ended.kind, ended.key, ["end": Self.traceName(ended.end)])
+        switch ended.end {
+        case .done(let accepted):
+            if let details = accepted.secretDetails, let placeholder = details.placeholder,
+               shows(madeBy: ended.kind, accepted)
+            {
+                toasts.push(
+                    .success, UserText.placeholderReady(name: details.secretName),
+                    detail: ToastItem.CopyableDetail(title: "Placeholder", text: placeholder))
+            }
+        case .refused(let error):
+            let notSent = error.code == .handleClosed || error.code == .historyChanged
+            toasts.push(notSent ? .warning : .error, ended.end.text ?? error.userMessage)
+        case .failed(let code):
+            toasts.push(.error, ended.end.text ?? UserText.operationFailed(code))
+        case .unknown:
+            if case .unknownOutcome = phase { return false }
+            return true
+        }
+        return false
+    }
+
+    /// Whether the state shown still holds the secret, or the attachment, an accepted call
+    /// made: another client may have deleted or detached it before the state showed the call.
+    private func shows(madeBy kind: UserAction.Kind, _ accepted: SiloAcceptedResult) -> Bool {
+        guard let p = projection, let secret = accepted.secret else { return false }
+        if kind == .attachSecret {
+            return p.attachments.contains { $0.secret == secret && $0.computer == accepted.computer }
+        }
+        return p.secrets.contains { $0.id == secret }
+    }
+
+    private static func traceName(_ end: ActionEnd) -> String {
+        switch end {
+        case .done: "done"
+        case .refused: "refused"
+        case .failed: "failed"
+        case .unknown: "unknown"
         }
     }
 
@@ -781,26 +931,6 @@ public final class SiloStore {
         epoch += 1
         setPhase(.resyncing(nil, reason: reason))
         abandonAll()
-    }
-
-    private func resolveFinished(_ id: UInt64, outcome: OperationOutcome) {
-        switch outcome {
-        case .done:
-            resolve(id, .succeeded)
-        case .failed(let code):
-            resolve(id, .failed(.failed(code, message: code.engineName ?? "")))
-            toasts.push(.error, UserText.operationFailed(code))
-        }
-    }
-
-    /// The action `id` resolved: it is no longer pending, and ended as `outcome` says. One whose
-    /// outcome became unknown stays unknown.
-    private func resolve(_ id: UInt64, _ outcome: ActionOutcome) {
-        if tracer?.isEnabled == true, let action = pendingActions.first(where: { $0.id == id }) {
-            traceAction("store.action.resolved", id, action.summary)
-        }
-        pendingActions.removeAll { $0.id == id }
-        if actionOutcomes[id] != .unknown { actionOutcomes.record(id, outcome) }
     }
 
     /// Whether the call may have been carried out though its answer did not say so: the
@@ -1575,11 +1705,11 @@ extension SiloStore: EngineSessionDelegate {
         abandonAll()
     }
 
-    func sessionLive(_ connection: EngineConnection, snapshot: SiloProjection, ticket: UInt64) {
+    func sessionLive(_ connection: EngineConnection, snapshot: SiloProjection) {
         // Reads of any other connection are dropped before this one is shown.
         if phase.connection?.id != connection.id { abandonAll() }
         epoch += 1
-        commitWhole(snapshot, whole: true, ticket: ticket, on: connection)
+        commitWhole(snapshot, on: connection)
     }
 
     func sessionFollowed(connection id: UInt64, events: EventBatch, snapshot: SiloProjection) {
@@ -1588,31 +1718,30 @@ extension SiloStore: EngineSessionDelegate {
         else { return }
         let fresh = events.records.filter { $0.seq > p.seq }
         noteOperations(fresh)
-        highestObservedOpId = max(highestObservedOpId, snapshot.operations.map(\.id).max() ?? 0)
         liveEvents.append(contentsOf: fresh)
         if liveEvents.count > Self.liveEventsCapacity {
             liveEvents.removeFirst(liveEvents.count - Self.liveEventsCapacity)
             liveEventsSkipped = true
         }
+        forgetLastEnds(changedFrom: p, to: snapshot)
         show(snapshot)
-        resolvePending(whole: false, ticket: 0)
+        settleActions()
         refresh(after: fresh)
         projectionChanged()
     }
 
     /// The state read again on the same connection: its reads go on (`M5`), and how the
     /// operations of the events `follow` delivered ended is kept, though the events are not
-    /// shown one by one.
-    func sessionResynced(
-        connection id: UInt64, snapshot: SiloProjection, whole: Bool, ticket: UInt64, events: [EventRecord]
-    ) {
+    /// shown one by one. Such a state may stop short of an acceptance, so an action ends only on
+    /// its event number.
+    func sessionResynced(connection id: UInt64, snapshot: SiloProjection, events: [EventRecord]) {
         guard let c = phase.connection, c.id == id, let p = projection, snapshot.history == p.history,
               snapshot.seq >= p.seq
         else { return }
         epoch += 1
         setPhase(.resyncing(c, reason: .followResync))
         noteOperations(events.filter { $0.seq > p.seq })
-        commitWhole(snapshot, whole: whole, ticket: ticket, on: c)
+        commitWhole(snapshot, on: c)
     }
 
     func sessionDisconnected(_ error: SiloError?) {

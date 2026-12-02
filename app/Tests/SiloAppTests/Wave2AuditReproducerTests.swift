@@ -13,7 +13,7 @@ import Testing
     /// Sets up one stopped computer through the store.
     func computer(_ h: Harness, _ name: String = "dev-box") async throws -> UInt64 {
         h.engine.autoFinish = true
-        await h.store.perform(.setUpComputer(name: name, networkMode: .open))
+        await h.store.submitAnswered(.setUpComputer(name: name, networkMode: .open))
         h.engine.autoFinish = false
         try await h.converge("setup of \(name)")
         guard let c = h.store.projection?.computers.first(where: { $0.name == name })?.id else {
@@ -25,7 +25,7 @@ import Testing
     /// Runs `action` and waits until the store shows the state it leads to.
     func run(_ h: Harness, _ action: UserAction, _ what: String) async throws {
         h.engine.autoFinish = true
-        await h.store.perform(action)
+        await h.store.submitAnswered(action)
         h.engine.autoFinish = false
         try await h.converge(what)
     }

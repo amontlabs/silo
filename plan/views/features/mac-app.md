@@ -150,7 +150,9 @@ each connection's `CallQueue` worker, the store, an external caller and the driv
      read after `acceptTicket`" trusts `SILO_FOLLOW_RESYNC`. `silo_engine_follow` also says
      `RESYNC` when it applied events and had no memory to hand them out, and the state then read
      is the follower's own, not one read again. It can stop one event short of the acceptance.
-     Fix: an action that read its event number ends only on `projection.seq >= reaching`.
+     Fix: an action that read its event number ends only on `projection.seq >= reaching`, or,
+     for one with an operation, on the `operationFinished` of it that `follow` already handed
+     over.
   4. *The same `RESYNC` makes today's `waitingOp` say `unknown` for an operation still running,
      15 states.* Fixed by the rule of finding 1, which uses no ticket.
   5. *Endless reconnection, 29 states*, in a draft that replaced the connection for as long as an
@@ -185,7 +187,7 @@ each connection's `CallQueue` worker, the store, an external caller and the driv
 | `EngineRebuild`, `NoCrossHistoryMutation`, `Pinned` | `StoreStateMachineTests.swift`: a new history ends every action under way `unknown` and empties `underWay`; `engine/src/client/client.zig` pinning tests, as in the section above |
 | `LibCancelled`, `RepLost`, `ReqVanish`, `ConnDrop`, `LibGiveUp` (`SILO_OUTCOME_UNKNOWN`, `unknownOutcome(lostAfter:)`) | `StoreStateMachineTests.swift`; `app/Tests/SiloClientTests/` |
 | `Take` behind a close (`SILO_HANDLE_CLOSED`, the newer connection stays) | `engine/test/c_api_test.zig`: "a call queued behind a close returns SILO_HANDLE_CLOSED without reaching the engine"; `StoreStateMachineTests.swift` |
-| The fact the kept rule rests on (`CloseLeak` off) | `engine/test/c_api_test.zig`, to write: a call whose request the engine reads after its handle was closed returns `SILO_OUTCOME_UNKNOWN`, never an acceptance |
+| The fact the kept rule rests on (`CloseLeak` off) | `engine/test/c_api_test.zig`: "a call whose request the engine reads after its handle was closed returns SILO_OUTCOME_UNKNOWN, never an acceptance", and the same for a call whose acceptance the engine writes after the close |
 | `ExternalFlip`, `ExternalStartOp` (`unchanged`, `operation_under_way`, a row changed back) | `StoreStateMachineTests.swift`; `app/Tests/SiloE2ETests/` |
 | `AppShowsOnlyRealStates`, `ProjectionOnlyFromEngine`, `EventuallyConverges` | `StoreStateMachineTests.swift`, `app/Tests/SiloE2ETests/`, as today |
 

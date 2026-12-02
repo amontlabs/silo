@@ -11,7 +11,7 @@ import Testing
 @Suite(.serialized) struct HistoryFilterTests {
     func setUp(_ h: Harness, _ name: String) async throws -> UInt64 {
         h.engine.autoFinish = true
-        await h.store.perform(.setUpComputer(name: name, networkMode: .open))
+        await h.store.submitAnswered(.setUpComputer(name: name, networkMode: .open))
         try await h.converge("setup of \(name)")
         guard let c = h.store.projection?.computers.first(where: { $0.name == name })?.id else {
             throw TimedOut(description: "no computer \(name)")
@@ -45,7 +45,7 @@ import Testing
         try await first.start()
         let gone = try await setUp(first, "old-box")
         let kept = try await setUp(first, "dev-box")
-        await first.store.perform(.drop(computer: gone))
+        await first.store.submitAnswered(.drop(computer: gone))
         try await first.eventually("dropped") { first.store.projection?.computer(gone) == nil }
         await first.stop()
 

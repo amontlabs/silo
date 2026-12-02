@@ -43,18 +43,18 @@ public struct EngineConnection: Sendable {
 protocol EngineSessionDelegate: AnyObject {
     /// A connection is being made. `reason` is why, when it replaces one that worked.
     func sessionConnecting(reason: ResyncReason?)
-    /// A connection is open and its whole state read. `ticket` orders it after every call
-    /// that returned before it was read.
-    func sessionLive(_ connection: EngineConnection, snapshot: SiloProjection, ticket: UInt64)
+    /// A connection is open and its whole state read.
+    func sessionLive(_ connection: EngineConnection, snapshot: SiloProjection)
     /// `follow` delivered whole inputs, and `snapshot` is the state they lead to.
     func sessionFollowed(connection: UInt64, events: EventBatch, snapshot: SiloProjection)
-    /// The state was read again on the same connection, in the same history. `whole` is true
-    /// when the engine handed out its whole state again (`SILO_FOLLOW_RESYNC`), which then
-    /// holds everything that happened before `ticket`. `events` are those `follow` delivered
-    /// that the state read does not match one for one: none after a `SILO_FOLLOW_RESYNC`.
-    /// They still say how operations ended.
-    func sessionResynced(
-        connection: UInt64, snapshot: SiloProjection, whole: Bool, ticket: UInt64, events: [EventRecord])
+    /// The state was read again on the same connection, in the same history: after `follow`
+    /// answered `SILO_FOLLOW_RESYNC`, or delivered events the state read does not match one for
+    /// one. Even after a `SILO_FOLLOW_RESYNC` the state is not one read again from the engine:
+    /// `follow` also says it when it applied events and had no memory to hand them out, and the
+    /// state then read is the follower's own, which may stop short of what happened before the
+    /// follow. `events` are those `follow` delivered: none after a `SILO_FOLLOW_RESYNC`. They
+    /// still say how operations ended.
+    func sessionResynced(connection: UInt64, snapshot: SiloProjection, events: [EventRecord])
     /// The connection could not be made, or ended with `error`.
     func sessionDisconnected(_ error: SiloError?)
 }
@@ -95,8 +95,6 @@ public final class EngineSessionController: Sendable {
     }
 
     private let state = Mutex(State())
-    /// Goes up before each `follow` and each first read of a connection.
-    private let tickets = Atomic<UInt64>(0)
 
     public init(
         clientFactory: @escaping ClientFactory, followTimeoutMs: Int32 = 1000,
@@ -105,15 +103,6 @@ public final class EngineSessionController: Sendable {
         self.clientFactory = clientFactory
         self.followTimeoutMs = followTimeoutMs
         self.reconnectBackoff = reconnectBackoff
-    }
-
-    /// The ticket now. A state read with a greater ticket was read after this was taken.
-    public var currentTicket: UInt64 {
-        tickets.load(ordering: .sequentiallyConsistent)
-    }
-
-    private func nextTicket() -> UInt64 {
-        tickets.wrappingAdd(1, ordering: .sequentiallyConsistent).newValue
     }
 
     public var isRunning: Bool {
@@ -130,7 +119,9 @@ public final class EngineSessionController: Sendable {
         state.withLock { $0.nextConnectionId }
     }
 
-    /// Starts the loop. Calling it while it runs does nothing.
+    /// Starts the loop. Calling it while it runs does nothing. The new loop opens its first
+    /// connection only once every loop stopped before it has ended, and so closed its handle: a
+    /// `stop()` off the main actor may still be closing the old handle when this runs.
     @MainActor
     func start(delegate: EngineSessionDelegate) {
         state.withLock { s in
@@ -138,7 +129,9 @@ public final class EngineSessionController: Sendable {
             s.runId += 1
             let run = s.runId
             let box = DelegateBox(delegate)
+            let prior = Array(s.retiring.values)
             s.loop = Task.detached { [self] in
+                for old in prior { await old.value }
                 await self.run(run, box)
                 self.state.withLock { _ = $0.retiring.removeValue(forKey: run) }
             }
@@ -146,19 +139,42 @@ public final class EngineSessionController: Sendable {
     }
 
     /// Ends the loop and closes the connection. Returns once every loop stopped so far, by this
-    /// call or an earlier one, has ended.
+    /// call or an earlier one, has ended. The run ends on the main actor, where the delegate is
+    /// called: a call already checked as of the current run is never made after it. The handle
+    /// is closed off the main actor.
     public func stop() async {
-        for loop in shutDown() { await loop.value }
+        let taken = await MainActor.run { self.takeForShutDown() }
+        cancel(taken)
+        taken.active?.client.close()
+        taken.waiter?.resume()
+        for loop in taken.retiring { await loop.value }
     }
 
     /// Ends the loop and closes the connection at once, without waiting, and returns every loop
     /// still ending. A `start` after it starts a new loop, which the old one never touches.
     @discardableResult
     func shutDown() -> [Task<Void, Never>] {
-        let (retiring, active, waiter, timer) = state.withLock { s in
+        let taken = takeForShutDown()
+        cancel(taken)
+        taken.active?.client.close()
+        taken.waiter?.resume()
+        return taken.retiring
+    }
+
+    private struct Shutdown: Sendable {
+        let retiring: [Task<Void, Never>]
+        let active: EngineConnection?
+        let waiter: CheckedContinuation<Void, Never>?
+        let timer: Task<Void, Never>?
+    }
+
+    /// Ends the run: nothing of it is current any more, and nothing asked of it carries over.
+    private func takeForShutDown() -> Shutdown {
+        state.withLock { s in
             if let loop = s.loop { s.retiring[s.runId] = loop }
             s.runId += 1
-            let taken = (Array(s.retiring.values), s.active, s.waiter?.continuation, s.timer)
+            let taken = Shutdown(
+                retiring: Array(s.retiring.values), active: s.active, waiter: s.waiter?.continuation, timer: s.timer)
             s.loop = nil
             s.active = nil
             s.waiter = nil
@@ -168,11 +184,12 @@ public final class EngineSessionController: Sendable {
             s.restartRequested = nil
             return taken
         }
-        for loop in retiring { loop.cancel() }
-        timer?.cancel()
-        active?.client.close()
-        waiter?.resume()
-        return retiring
+    }
+
+    /// Cancels the loops and the timer of the run that ended.
+    private func cancel(_ taken: Shutdown) {
+        for loop in taken.retiring { loop.cancel() }
+        taken.timer?.cancel()
     }
 
     /// Connects again now, without waiting out the rest of a backoff. While a connection is
@@ -289,6 +306,12 @@ public final class EngineSessionController: Sendable {
                 delay = reconnectBackoff.initial
             })
 
+            // The handle is closed before any newer connection opens: one opened by this loop
+            // comes after this line, and a new run opens its first only once this loop ended.
+            // A close `shutDown` made of the same handle is still running when this one is
+            // called waits for it. The store's actions rest on it: an acceptance read on this
+            // handle came before its close, so the next connection's state holds it.
+            connection.client.close()
             // Resolve any restart reason under the same lock that retires `active`, so a
             // concurrent `restartConnection` upgrading the reason to `.historyMismatch` cannot
             // be lost between `serve` returning and the connection retiring.
@@ -300,7 +323,6 @@ public final class EngineSessionController: Sendable {
                 }
                 return nil
             }
-            connection.client.close()
             guard isCurrent(run) else { break }
             let next: Next = switch served {
             case .stopped: .stop
@@ -339,7 +361,6 @@ public final class EngineSessionController: Sendable {
         _ connection: EngineConnection, _ run: UInt64, _ box: DelegateBox, onLive: () -> Void
     ) async -> Ending {
         let client = connection.client
-        let firstTicket = nextTicket()
         let first = await offMain { () throws(SiloError) -> (SiloProjection, EngineStatus) in
             (try client.snapshot(), try client.engineStatus())
         }
@@ -356,12 +377,11 @@ public final class EngineSessionController: Sendable {
         let history = snapshot.history
         onLive()
         state.withLock { $0.wakeRequested = false }
-        await deliver(run, box) { $0.sessionLive(connection, snapshot: snapshot, ticket: firstTicket) }
+        await deliver(run, box) { $0.sessionLive(connection, snapshot: snapshot) }
 
         let timeout = followTimeoutMs
         while true {
             guard isCurrent(run) else { return .stopped }
-            let ticket = nextTicket()
             let followed = await offMain { () throws(SiloError) -> FollowResult in try client.follow(timeoutMs: timeout) }
             guard isCurrent(run) else { return .stopped }
             let result: FollowResult
@@ -392,10 +412,9 @@ public final class EngineSessionController: Sendable {
                     $0.sessionFollowed(connection: connection.id, events: delivered, snapshot: state)
                 }
             } else {
-                let whole = delivered == nil
                 let events = delivered?.records ?? []
                 await deliver(run, box) {
-                    $0.sessionResynced(connection: connection.id, snapshot: state, whole: whole, ticket: ticket, events: events)
+                    $0.sessionResynced(connection: connection.id, snapshot: state, events: events)
                 }
             }
         }

@@ -65,6 +65,10 @@ public enum UserText {
     public static let notConnectedForAction = "Silo's engine is not connected. Try again once the app is connected."
     public static let otherHistory = "Silo's engine started a new history since this was shown. Nothing was changed."
     public static let connectionReplacedForAction = "The connection changed before this action was sent. Nothing was changed."
+    /// An action ended without the app knowing whether the engine carried it out.
+    public static let unknownActionOutcome = "The app could not tell whether this was done. The state shown is the engine's."
+    /// A secret's value is already on its way with another secret.
+    public static let secretValueInUse = "This value is already being sent with another secret. Nothing was changed."
     public static let exportWritten = "Receipt exported."
     public static let exportCopied = "Receipt copied."
     public static let exportPathNotAbsolute = "Choose a full path for the export, starting with /."
@@ -91,7 +95,9 @@ public enum UserText {
     /// Every fixed text above, with a sample of each one that takes a value.
     public static var all: [String] {
         [
-            notConnected, notConnectedForAction, otherHistory, connectionReplacedForAction, exportWritten, exportCopied,
+            notConnected, notConnectedForAction, otherHistory, connectionReplacedForAction, unknownActionOutcome,
+            secretValueInUse,
+            exportWritten, exportCopied,
             exportPathNotAbsolute, exportPathGoesUp, exportFolderMissing, exportFileIsLink,
             placeholderReady(name: "github"), placeholderReady(name: nil),
             outcomeUnknown(.failed(.outcomeUnknown, message: "outcome_unknown")),
@@ -119,8 +125,6 @@ public struct ToastItem: Hashable, Sendable, Identifiable {
     public let kind: Kind
     public let message: String
     public let detail: CopyableDetail?
-    /// What a button on the notice does, if it has one.
-    public let action: HistoryRevertAction?
 }
 
 /// The notices shown, newest last, at most `capacity`.
@@ -133,13 +137,10 @@ public struct ToastQueue: Equatable, Sendable {
     public init() {}
 
     @discardableResult
-    public mutating func push(
-        _ kind: ToastItem.Kind, _ message: String, detail: ToastItem.CopyableDetail? = nil,
-        action: HistoryRevertAction? = nil
-    ) -> UInt64 {
+    public mutating func push(_ kind: ToastItem.Kind, _ message: String, detail: ToastItem.CopyableDetail? = nil) -> UInt64 {
         let id = nextId
         nextId += 1
-        items.append(ToastItem(id: id, kind: kind, message: message, detail: detail, action: action))
+        items.append(ToastItem(id: id, kind: kind, message: message, detail: detail))
         if items.count > Self.capacity { items.removeFirst(items.count - Self.capacity) }
         return id
     }
