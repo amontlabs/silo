@@ -95,6 +95,8 @@ final class FakeEngine: @unchecked Sendable {
     private(set) var checkpoints: [UInt64: [Checkpoint]] = [:]
     /// Extra record lines injected by tests, keyed by computer id.
     var extraRecordLines: [UInt64: [RecordLine]] = [:]
+    /// The seqs of the lines each record read handed out, in order, by the read's key.
+    var recordAnswers: [String: [[UInt64]]] = [:]
     private var callNumber: UInt64 = 0
     private var clock: Int64 = 1_764_000_000_000_000_000
 
@@ -158,8 +160,8 @@ final class FakeEngine: @unchecked Sendable {
     struct ReadCall: Hashable {
         let session: UInt64
         let key: String
-        /// For a record read: from when, nil for the whole record.
-        let sinceNs: Int64??
+        /// For a record read: the line it goes on after, nil for the whole record.
+        let afterSeq: UInt64??
     }
 
     /// The key of a client's first `engine_status`, the session's own check when it connects.
@@ -923,14 +925,14 @@ final class FakeEngine: @unchecked Sendable {
     }
 
     func read<T>(
-        _ client: FakeClient, key: String, sinceNs: Int64?? = nil, slow: Bool = false, writesFile: Bool = false,
+        _ client: FakeClient, key: String, afterSeq: UInt64?? = nil, slow: Bool = false, writesFile: Bool = false,
         heldBy: KeyPath<FakeEngine, Bool>? = nil, _ body: (FakeEngine) throws(SiloError) -> T
     ) throws(SiloError) -> T {
         cond.lock()
         defer { cond.unlock() }
         // Never answered from a history the client was not opened in.
         try checkPinned(client)
-        readLog.append(ReadCall(session: client.session, key: key, sinceNs: sinceNs))
+        readLog.append(ReadCall(session: client.session, key: key, afterSeq: afterSeq))
         callOrder.append(key)
         cond.broadcast()
         let failure = failNextRead.removeValue(forKey: key)
@@ -1122,12 +1124,17 @@ final class FakeClient: SiloClientProtocol, @unchecked Sendable {
     }
 
     func recordQuery(_ query: RecordQuery) throws(SiloError) -> [RecordLine] {
-        try engine.read(
-            self, key: query.computer.map { "records:\($0)" } ?? "engineRecord", sinceNs: .some(query.sinceNs),
+        let key = query.computer.map { "records:\($0)" } ?? "engineRecord"
+        return try engine.read(
+            self, key: key, afterSeq: .some(query.afterSeq),
             heldBy: query.computer == nil ? nil : \.holdRecordReads
         ) { e throws(SiloError) in
             if query.computer == nil, e.failEngineRecord { throw .failed(.logDamaged, message: "log_damaged") }
-            return e.recordLines(query.computer).filter { line in query.sinceNs.map { line.timeNs >= $0 } ?? true }
+            let lines = e.recordLines(query.computer).filter { line in
+                (query.afterSeq.map { line.seq > $0 } ?? true) && (query.sinceNs.map { line.timeNs >= $0 } ?? true)
+            }
+            e.recordAnswers[key, default: []].append(lines.map(\.seq))
+            return lines
         }
     }
     func recordHead(computer: UInt64?) throws(SiloError) -> RecordHead {

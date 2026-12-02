@@ -1099,9 +1099,10 @@ final class Harness {
         #expect(second > first, "new lines give a new version")
 
         // Replacing a held line at the same seq with canonically equivalent Unicode (different
-        // UTF-8 bytes) still bumps the version so caches rebuild with the new bytes.
+        // UTF-8 bytes) still bumps the version so caches rebuild with the new bytes. A read that
+        // goes on after the last line held does not read that line again, so a whole read does.
         let replacedSeq: UInt64 = 9001
-        let replacedNs: Int64 = (store.recordsByComputer[c]?.value?.lastTimeNs ?? 1_764_000_000_000_000_000) + 1_000_000
+        let replacedNs: Int64 = (store.recordsByComputer[c]?.value?.lines.last?.timeNs ?? 1_764_000_000_000_000_000) + 1_000_000
         let historyHex = h.engine.history
         let composedLine = Wire.recordLine(
             seq: replacedSeq, history: historyHex, eventSeq: replacedSeq, computer: c,
@@ -1120,7 +1121,7 @@ final class Harness {
         h.engine.locked {
             h.engine.extraRecordLines[c] = (h.engine.extraRecordLines[c] ?? []).filter { $0.seq != replacedSeq } + [decomposedLine]
         }
-        #expect(await store.loadRecords(computer: c))
+        #expect(await store.loadRecords(computer: c, full: true))
         let fourth = store.recordVersion(of: c)
         #expect(fourth > third, "a re-read changing only UTF-8 encoding gives a new version")
         let storedRaw = store.recordsByComputer[c]?.value?.lines.first { $0.seq == replacedSeq }?.raw
@@ -1368,6 +1369,44 @@ final class Harness {
         await h.stop()
     }
 
+    /// A read of a record goes on after the last line held, by its seq. The Mac's wall clock
+    /// can step back, so a line written after it can hold an older time than the last line
+    /// held: the read still brings it, and does not bring the last line held again. A whole
+    /// read brings every line.
+    @Test func aRecordReadGoesOnAfterTheLastLineHeldWhateverItsTime() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await computer(h)
+        try await drainReads(h)
+        let store = h.store
+        let key = "records:\(c)"
+        func lastAnswer() -> [UInt64]? { h.engine.locked { h.engine.recordAnswers[key]?.last } }
+        #expect(await store.loadRecords(computer: c))
+        let held = try #require(store.recordsByComputer[c]?.value?.lines)
+        let last = try #require(held.last)
+        // Two lines written once the clock stepped back an hour: older than the last one held.
+        let history = h.engine.history
+        let stepped = [UInt64(9001), 9002].map { seq in
+            Wire.recordLine(
+                seq: seq, history: history, eventSeq: seq, computer: c,
+                timeNs: last.timeNs - 3_600_000_000_000 + Int64(seq), kind: "model_request", fields: ["model": "m"])
+        }
+        h.engine.locked { h.engine.extraRecordLines[c, default: []].append(contentsOf: stepped) }
+
+        #expect(await store.loadRecords(computer: c))
+        let lines = store.recordsByComputer[c]?.value?.lines.map(\.seq) ?? []
+        #expect(lines == held.map(\.seq) + [9001, 9002], "the lines past the last one held are all there")
+        #expect(lastAnswer() == [9001, 9002], "only the lines past the last one held were read")
+
+        #expect(await store.loadRecords(computer: c))
+        #expect(lastAnswer() == [], "a read that brings nothing new reads no line")
+
+        #expect(await store.loadRecords(computer: c, full: true))
+        #expect(lastAnswer() == lines, "a whole read reads every line")
+        #expect(store.recordsByComputer[c]?.value?.lines.map(\.seq) == lines)
+        await h.stop()
+    }
+
     /// FullReadNeverUndone: a whole read of a record asked while a read of it runs is not
     /// undone by a part read asked after it. Three asks make two reads, the second whole.
     @Test func aWholeRecordReadIsNeverUndoneByAPartOne() async throws {
@@ -1393,8 +1432,8 @@ final class Harness {
         #expect(wholeKept && partKept)
         let reads = Array(h.engine.reads(of: key).dropFirst(readsBefore))
         #expect(reads.count == 2, "\(reads)")
-        #expect(reads.first?.sinceNs != .some(nil), "the first read was asked as a part read")
-        #expect(reads.last?.sinceNs == .some(nil), "the whole read asked was undone")
+        #expect(reads.first?.afterSeq != .some(nil), "the first read was asked as a part read")
+        #expect(reads.last?.afterSeq == .some(nil), "the whole read asked was undone")
         #expect(h.store.recordsByComputer[c]?.value?.lines.count == h.engine.locked { h.engine.recordLines(c).count })
         h.engine.locked { h.engine.gateReads = false }
         try await drainReads(h)

@@ -1007,15 +1007,16 @@ public final class SiloStore {
         }
     }
 
-    /// Reads a record, the engine's own when `computer` is nil, from the lines held now: those
-    /// the read before kept, since only one read of an entry is under way at a time. A whole
-    /// read starts from nothing.
+    /// Reads a record, the engine's own when `computer` is nil, past the lines held now: those
+    /// the read before kept, since only one read of an entry is under way at a time. It goes on
+    /// after the last line held by its seq, never by its time, which a wall clock that stepped
+    /// back would put after lines still to read. A whole read starts from nothing.
     private func carryRecord(_ computer: UInt64?, _ n: ReadNumber, full: Bool, on c: EngineConnection) {
         let key: ReadKey = computer.map { .records($0) } ?? .engineRecord
         let slot = recordSlot(computer)
         let before = slot.get()?.value
         let base = full ? nil : before
-        let query = RecordQuery(computer: computer, sinceNs: base?.lastTimeNs)
+        let query = RecordQuery(computer: computer, afterSeq: base?.lastSeq)
         let client = c.client
         let calls = c.calls
         spawn {

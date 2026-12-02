@@ -355,7 +355,7 @@ fn pinnedThroughRebuild() !void {
     try expectCode(history_changed, silo.silo_engine_status(reader, &out));
     try expectCode(history_changed, silo.silo_computers_list(reader, &out));
     try expectCode(history_changed, silo.silo_secrets_list(reader, &out));
-    try expectCode(history_changed, silo.silo_record_query(reader, 0, none, none, .{ .present = false, .value = 0 }, h.SILO_RECORD_ALL, .{ .present = false, .value = 0 }, &out));
+    try expectCode(history_changed, silo.silo_record_query(reader, 0, none, none, .{ .present = false, .value = 0 }, h.SILO_RECORD_ALL, .{ .present = false, .value = 0 }, .{ .present = false, .value = 0 }, &out));
     try expectCode(history_changed, silo.silo_receipts_export(reader, 1, h.SILO_EXPORT_MARKDOWN, false, false, no_str, &out));
     try expectCode(history_changed, silo.silo_computers_setup(reader, str("main"), h.SILO_NETWORK_OPEN, &acc));
     try testing.expectEqual(@as(usize, 0), silo.liveBuffers());
@@ -1160,18 +1160,18 @@ test "the record's kinds and limits, and the details of a secret" {
 
     const none: silo.SiloOptI64 = .{ .present = false, .value = 0 };
     var out: silo.SiloBuf = .{ .ptr = null, .len = 0 };
-    try expectOk(silo.silo_record_query(a, 1, none, none, .{ .present = false, .value = 0 }, h.SILO_RECORD_ALL, .{ .present = true, .value = 0 }, &out));
+    try expectOk(silo.silo_record_query(a, 1, none, none, .{ .present = false, .value = 0 }, h.SILO_RECORD_ALL, .{ .present = true, .value = 0 }, .{ .present = false, .value = 0 }, &out));
     try testing.expectEqual(@as(usize, 0), out.len);
     try expectOk(silo.silo_buf_free(&out));
-    try expectOk(silo.silo_record_query(a, 1, none, none, .{ .present = true, .value = h.SILO_RECORD_KIND_CONTROL }, h.SILO_RECORD_FACT, .{ .present = true, .value = 2 }, &out));
+    try expectOk(silo.silo_record_query(a, 1, none, none, .{ .present = true, .value = h.SILO_RECORD_KIND_CONTROL }, h.SILO_RECORD_FACT, .{ .present = true, .value = 2 }, .{ .present = false, .value = 0 }, &out));
     try testing.expectEqual(@as(usize, 2), std.mem.count(u8, bufText(&out), "\n"));
     try expectOk(silo.silo_buf_free(&out));
-    try expectOk(silo.silo_record_query(a, 1, none, none, .{ .present = true, .value = h.SILO_RECORD_KIND_REPORT }, h.SILO_RECORD_ALL, .{ .present = false, .value = 0 }, &out));
+    try expectOk(silo.silo_record_query(a, 1, none, none, .{ .present = true, .value = h.SILO_RECORD_KIND_REPORT }, h.SILO_RECORD_ALL, .{ .present = false, .value = 0 }, .{ .present = false, .value = 0 }, &out));
     try testing.expectEqual(@as(usize, 0), out.len);
     try expectOk(silo.silo_buf_free(&out));
     try expectCode(@backingInt(api.ErrorCode.unknown_computer), silo.silo_ports_list(a, 99, &out));
     // The handle is checked before anything else, even for a query of no line.
-    try expectCode(@backingInt(silo.Code.invalid_handle), silo.silo_record_query(a + 100, 1, none, none, .{ .present = false, .value = 0 }, h.SILO_RECORD_ALL, .{ .present = true, .value = 0 }, &out));
+    try expectCode(@backingInt(silo.Code.invalid_handle), silo.silo_record_query(a + 100, 1, none, none, .{ .present = false, .value = 0 }, h.SILO_RECORD_ALL, .{ .present = true, .value = 0 }, .{ .present = false, .value = 0 }, &out));
     stopped = true;
     try r.stop(gpa);
 }
@@ -1191,7 +1191,180 @@ test "a query of no line still names an unknown computer" {
     const none: silo.SiloOptI64 = .{ .present = false, .value = 0 };
     var out: silo.SiloBuf = .{ .ptr = null, .len = 0 };
     defer _ = silo.silo_buf_free(&out);
-    try expectCode(@backingInt(api.ErrorCode.unknown_computer), silo.silo_record_query(a, 99, none, none, .{ .present = false, .value = 0 }, h.SILO_RECORD_ALL, .{ .present = true, .value = 0 }, &out));
+    try expectCode(@backingInt(api.ErrorCode.unknown_computer), silo.silo_record_query(a, 99, none, none, .{ .present = false, .value = 0 }, h.SILO_RECORD_ALL, .{ .present = true, .value = 0 }, .{ .present = false, .value = 0 }, &out));
+    stopped = true;
+    try r.stop(gpa);
+}
+
+/// The engine's wall clock in the test below, which the test sets back as macOS can.
+var stepped_wall_ns: std.atomic.Value(i64) = .init(0);
+
+fn steppedWallNs(_: *anyopaque) sys.ClockError!i64 {
+    return stepped_wall_ns.load(.acquire);
+}
+
+/// The seq and the time of one line a record query handed out.
+const SeqTime = struct { seq: u64, time_ns: i64 };
+
+/// The seq and the time of each line of `lines`, in order.
+fn seqTimes(lines: []const u8) ![]SeqTime {
+    var all: std.ArrayList(SeqTime) = .empty;
+    errdefer all.deinit(gpa);
+    var it = std.mem.splitScalar(u8, lines, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        const parsed = try std.json.parseFromSlice(struct { seq: u64, time: []const u8 }, gpa, line, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        const time_ns = io.json.parseRfc3339(parsed.value.time) orelse return error.TestUnexpectedResult;
+        try all.append(gpa, .{ .seq = parsed.value.seq, .time_ns = time_ns });
+    }
+    return all.toOwnedSlice(gpa);
+}
+
+/// The lines of `lines` after the one whose seq is `after`, as they are.
+fn linesAfter(lines: []const u8, after: u64) ![]const u8 {
+    var at: usize = 0;
+    while (at < lines.len) {
+        const stop = std.mem.indexOfScalarPos(u8, lines, at, '\n') orelse return error.TestUnexpectedResult;
+        const one = try seqTimes(lines[at .. stop + 1]);
+        defer gpa.free(one);
+        if (one[0].seq > after) return lines[at..];
+        at = stop + 1;
+    }
+    return lines[lines.len..];
+}
+
+test "a record query after a line hands out the lines past it, whatever the wall clock did" {
+    try begin();
+    defer endChecked();
+    var tmp = try support.TmpDir.make("c-after-seq");
+    defer tmp.remove();
+    const t0: i64 = 1_800_000_000_000_000_000;
+    stepped_wall_ns.store(t0, .release);
+    var vtable = sys.real.vtable.*;
+    vtable.wallNs = steppedWallNs;
+    const ops: sys.Sys = .{ .ctx = sys.real.ctx, .vtable = &vtable };
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .ops = &ops });
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
+    var a: silo.SiloClient = 0;
+    try expectOk(silo.silo_client_open(str(tmp.path()), &a));
+    defer _ = silo.silo_client_close(a);
+    var acc: silo.SiloAccepted = undefined;
+    try expectOk(silo.silo_computers_setup(a, str("main"), h.SILO_NETWORK_LIMITED, &acc));
+    try support.waitIdle(tmp.path());
+
+    const none: silo.SiloOptI64 = .{ .present = false, .value = 0 };
+    const all_kinds: silo.SiloOptU64 = .{ .present = false, .value = 0 };
+    const no_limit: silo.SiloOptU32 = .{ .present = false, .value = 0 };
+    const from_start: silo.SiloOptU64 = .{ .present = false, .value = 0 };
+    var out: silo.SiloBuf = .{ .ptr = null, .len = 0 };
+    defer _ = silo.silo_buf_free(&out);
+
+    const held = try takeText(silo.silo_record_query(a, 1, none, none, all_kinds, h.SILO_RECORD_ALL, no_limit, from_start, &out), &out);
+    defer gpa.free(held);
+    const held_lines = try seqTimes(held);
+    defer gpa.free(held_lines);
+    try testing.expect(held_lines.len > 0);
+    const last_held = held_lines[held_lines.len - 1];
+
+    // The wall clock steps back an hour; the lines written next are older than the last one held.
+    stepped_wall_ns.store(t0 - 3_600 * std.time.ns_per_s, .release);
+    try expectOk(silo.silo_ports_open(a, 1, 8080, h.SILO_PORT_ONESHOT_CALLBACK, &acc));
+    try support.waitIdle(tmp.path());
+    try expectOk(silo.silo_ports_close(a, acc.port, &acc));
+    try support.waitIdle(tmp.path());
+
+    const whole = try takeText(silo.silo_record_query(a, 1, none, none, all_kinds, h.SILO_RECORD_ALL, no_limit, from_start, &out), &out);
+    defer gpa.free(whole);
+    const whole_lines = try seqTimes(whole);
+    defer gpa.free(whole_lines);
+    try testing.expect(whole_lines.len > held_lines.len);
+    const head = whole_lines[whole_lines.len - 1].seq;
+
+    // From the last line's time, the new lines are not there: their times are before it.
+    {
+        const since = try takeText(silo.silo_record_query(a, 1, .{ .present = true, .value = last_held.time_ns }, none, all_kinds, h.SILO_RECORD_ALL, no_limit, from_start, &out), &out);
+        defer gpa.free(since);
+        const since_lines = try seqTimes(since);
+        defer gpa.free(since_lines);
+        for (since_lines) |l| try testing.expect(l.seq <= last_held.seq);
+    }
+    // After the last line's seq, they all are, in order, though older than the line before them.
+    {
+        const after = try takeText(silo.silo_record_query(a, 1, none, none, all_kinds, h.SILO_RECORD_ALL, no_limit, .{ .present = true, .value = last_held.seq }, &out), &out);
+        defer gpa.free(after);
+        try testing.expectEqualStrings(try linesAfter(whole, last_held.seq), after);
+        const after_lines = try seqTimes(after);
+        defer gpa.free(after_lines);
+        try testing.expectEqual(whole_lines.len - held_lines.len, after_lines.len);
+        for (after_lines, 1..) |l, i| {
+            try testing.expectEqual(last_held.seq + i, l.seq);
+            try testing.expect(l.time_ns < last_held.time_ns);
+        }
+    }
+    // After 0 is the whole record.
+    {
+        const after = try takeText(silo.silo_record_query(a, 1, none, none, all_kinds, h.SILO_RECORD_ALL, no_limit, .{ .present = true, .value = 0 }, &out), &out);
+        defer gpa.free(after);
+        try testing.expectEqualStrings(whole, after);
+    }
+    // After the head, or past it, is no line, and no failure.
+    inline for (.{ 0, 1, 1000 }) |past| {
+        const after = try takeText(silo.silo_record_query(a, 1, none, none, all_kinds, h.SILO_RECORD_ALL, no_limit, .{ .present = true, .value = head + past }, &out), &out);
+        defer gpa.free(after);
+        try testing.expectEqualStrings("", after);
+    }
+    // With a limit, the first lines past it.
+    {
+        const after = try takeText(silo.silo_record_query(a, 1, none, none, all_kinds, h.SILO_RECORD_ALL, .{ .present = true, .value = 1 }, .{ .present = true, .value = last_held.seq }, &out), &out);
+        defer gpa.free(after);
+        const after_lines = try seqTimes(after);
+        defer gpa.free(after_lines);
+        try testing.expectEqual(@as(usize, 1), after_lines.len);
+        try testing.expectEqual(last_held.seq + 1, after_lines[0].seq);
+    }
+    // With a time too: only the lines that pass both.
+    {
+        const after = try takeText(silo.silo_record_query(a, 1, .{ .present = true, .value = t0 }, none, all_kinds, h.SILO_RECORD_ALL, no_limit, .{ .present = true, .value = 0 }, &out), &out);
+        defer gpa.free(after);
+        try testing.expectEqualStrings(held, after);
+    }
+
+    // A record of several pages, read from a line in the middle, with and without a limit.
+    var opened: usize = 0;
+    while (true) : (opened += 1) {
+        try testing.expect(opened < 5_000);
+        if (opened % 50 == 0) {
+            const text = try takeText(silo.silo_record_query(a, 1, none, none, all_kinds, h.SILO_RECORD_ALL, no_limit, from_start, &out), &out);
+            defer gpa.free(text);
+            if (text.len > 3 * @as(usize, api.RecordText.capacity)) break;
+        }
+        try expectOk(silo.silo_ports_open(a, 1, 8080, h.SILO_PORT_ONESHOT_CALLBACK, &acc));
+        try expectOk(silo.silo_ports_close(a, acc.port, &acc));
+    }
+    try support.waitIdle(tmp.path());
+    const long = try takeText(silo.silo_record_query(a, 1, none, none, all_kinds, h.SILO_RECORD_ALL, no_limit, from_start, &out), &out);
+    defer gpa.free(long);
+    const long_lines = try seqTimes(long);
+    defer gpa.free(long_lines);
+    const middle = long_lines[long_lines.len / 3].seq;
+    const rest = try linesAfter(long, middle);
+    try testing.expect(rest.len > api.RecordText.capacity);
+    {
+        const after = try takeText(silo.silo_record_query(a, 1, none, none, all_kinds, h.SILO_RECORD_ALL, no_limit, .{ .present = true, .value = middle }, &out), &out);
+        defer gpa.free(after);
+        try testing.expectEqualStrings(rest, after);
+    }
+    {
+        const rest_lines = std.mem.count(u8, rest, "\n");
+        const limit: u32 = @intCast(rest_lines - 1);
+        const after = try takeText(silo.silo_record_query(a, 1, none, none, all_kinds, h.SILO_RECORD_ALL, .{ .present = true, .value = limit }, .{ .present = true, .value = middle }, &out), &out);
+        defer gpa.free(after);
+        const last_start = std.mem.lastIndexOfScalar(u8, rest[0 .. rest.len - 1], '\n').? + 1;
+        try testing.expectEqualStrings(rest[0..last_start], after);
+    }
     stopped = true;
     try r.stop(gpa);
 }
@@ -1913,23 +2086,23 @@ fn everyFunction() !void {
 
     // record
     {
-        const lines = try takeText(lib("silo_record_query")(a, main, none, none, .{ .present = false, .value = 0 }, h.SILO_RECORD_ALL, .{ .present = true, .value = 5 }, &out), &out);
+        const lines = try takeText(lib("silo_record_query")(a, main, none, none, .{ .present = false, .value = 0 }, h.SILO_RECORD_ALL, .{ .present = true, .value = 5 }, .{ .present = false, .value = 0 }, &out), &out);
         defer gpa.free(lines);
         try testing.expectEqual(@as(usize, 5), std.mem.count(u8, lines, "\n"));
         // Record lines keep the version of the record, whatever the protocol's.
         try testing.expect(std.mem.startsWith(u8, lines, "{\"v\":1,\"seq\":1,"));
         try expectHolds(lines, "\"kind\":\"computer_added\"");
-        const checkpoints = try takeText(lib("silo_record_query")(a, main, none, none, .{ .present = true, .value = h.SILO_RECORD_KIND_CONTROL }, h.SILO_RECORD_FACT, .{ .present = false, .value = 0 }, &out), &out);
+        const checkpoints = try takeText(lib("silo_record_query")(a, main, none, none, .{ .present = true, .value = h.SILO_RECORD_KIND_CONTROL }, h.SILO_RECORD_FACT, .{ .present = false, .value = 0 }, .{ .present = false, .value = 0 }, &out), &out);
         defer gpa.free(checkpoints);
         // A checkpoint's line names the checkpoint its computer was at before.
         try expectHolds(checkpoints, "\"kind\":\"computer_checkpoint\"");
         try expectHolds(checkpoints, "\"checkpoint\":3,\"parent\":1,\"taken\":true");
         // A query of no line, or of an unknown computer, is the engine's to answer.
-        const no_line = try takeText(lib("silo_record_query")(a, main, none, none, .{ .present = false, .value = 0 }, h.SILO_RECORD_ALL, .{ .present = true, .value = 0 }, &out), &out);
+        const no_line = try takeText(lib("silo_record_query")(a, main, none, none, .{ .present = false, .value = 0 }, h.SILO_RECORD_ALL, .{ .present = true, .value = 0 }, .{ .present = false, .value = 0 }, &out), &out);
         defer gpa.free(no_line);
         try testing.expectEqualStrings("", no_line);
-        try expectCode(unknown_computer, lib("silo_record_query")(a, 99, none, none, .{ .present = false, .value = 0 }, h.SILO_RECORD_ALL, .{ .present = true, .value = 0 }, &out));
-        try expectCode(@backingInt(api.ErrorCode.invalid_input), lib("silo_record_query")(a, main, none, none, .{ .present = false, .value = 0 }, 99, .{ .present = false, .value = 0 }, &out));
+        try expectCode(unknown_computer, lib("silo_record_query")(a, 99, none, none, .{ .present = false, .value = 0 }, h.SILO_RECORD_ALL, .{ .present = true, .value = 0 }, .{ .present = false, .value = 0 }, &out));
+        try expectCode(@backingInt(api.ErrorCode.invalid_input), lib("silo_record_query")(a, main, none, none, .{ .present = false, .value = 0 }, 99, .{ .present = false, .value = 0 }, .{ .present = false, .value = 0 }, &out));
     }
     {
         const head = try takeText(lib("silo_record_head")(a, main, &out), &out);
@@ -1948,7 +2121,7 @@ fn everyFunction() !void {
     try expectCode(unknown_computer, lib("silo_record_verify")(a, 99, &out));
     // Computer 0: the engine's own record, which holds the events of every computer.
     {
-        const lines = try takeText(lib("silo_record_query")(a, 0, none, none, .{ .present = false, .value = 0 }, h.SILO_RECORD_ALL, .{ .present = false, .value = 0 }, &out), &out);
+        const lines = try takeText(lib("silo_record_query")(a, 0, none, none, .{ .present = false, .value = 0 }, h.SILO_RECORD_ALL, .{ .present = false, .value = 0 }, .{ .present = false, .value = 0 }, &out), &out);
         defer gpa.free(lines);
         try expectHolds(lines, "\"computer\":\"engine\"");
         try expectHolds(lines, "\"kind\":\"computer_dropped\"");
