@@ -20,6 +20,14 @@ pub const Form = forms.Form;
 
 pub const Mode = enum { runs, whole };
 
+/// Whether only whole values are matched.
+pub fn isWhole(mode: Mode) bool {
+    return switch (mode) {
+        .whole => true,
+        .runs => false,
+    };
+}
+
 pub const SecretIn = struct {
     /// The bytes looked for: the value, or the part of it that nothing in the computer knows.
     value: []const u8,
@@ -92,7 +100,7 @@ pub const Set = struct {
         // One window length for the whole set: the one asked for, or the shortest form if that
         // is shorter.
         const w = std.math.clamp(@min(options.window, shortest), scan.window_min, scan.window_max);
-        if (options.mode == .whole) {
+        if (isWhole(options.mode)) {
             for (all) |f| {
                 if (std.mem.findPos(u8, f.text, 1, f.text[0..w]) != null) return error.ValueRepeatsItself;
             }
@@ -103,8 +111,9 @@ pub const Set = struct {
         }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.TooManyWindows => return error.TooManyWindows,
-            // Every form is at least `window_min` long and `w` is no longer than the shortest.
-            error.WindowOutOfRange, error.PatternShorterThanWindow => unreachable,
+            // Every form is at least `window_min` long and `w` is no longer than the shortest:
+            // a table that says otherwise is refused as one with too many windows.
+            error.WindowOutOfRange, error.PatternShorterThanWindow => return error.TooManyWindows,
         };
         const publics = gpa.alloc([]const u8, secrets.len) catch |err| {
             var t = table;
@@ -119,7 +128,11 @@ pub const Set = struct {
     /// starts at `at`, given what the text holds before it.
     pub fn publicBefore(s: *const Set, form: u32, offset: u32, at: u64, byteAt: anytype) u32 {
         const f = s.forms[form];
-        if (offset != 0 or f.kind != .raw) return 0;
+        if (offset != 0) return 0;
+        switch (f.kind) {
+            .raw => {},
+            else => return 0,
+        }
         const p = s.publics[f.secret];
         if (p.len == 0 or at < p.len) return 0;
         for (p, 0..) |b, i| {
@@ -235,7 +248,7 @@ pub const Matcher = struct {
         }
         m.trail_len = 0;
 
-        if (set.mode == .whole) {
+        if (isWhole(set.mode)) {
             for (m.verifiers, 0..) |*v, fi| {
                 if (!v.active) continue;
                 const text = set.forms[fi].text;
@@ -293,7 +306,7 @@ pub const Matcher = struct {
                 const w: usize = set.w;
                 const end = on.origin + end_index;
                 const start = end + 1 - w;
-                if (set.mode == .runs) {
+                if (!isWhole(set.mode)) {
                     // The base64 character before a core that starts here, unless a match
                     // already replaced it.
                     var each: u32 = first + 1;

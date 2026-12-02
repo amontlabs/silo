@@ -100,8 +100,11 @@ const testing = std.testing;
 
 const Collect = struct {
     out: std.ArrayList(u8) = .empty,
+    failed: bool = false,
     pub fn plain(c: *Collect, bytes: []const u8) void {
-        c.out.appendSlice(testing.allocator, bytes) catch @panic("OOM");
+        c.out.appendSlice(testing.allocator, bytes) catch |err| switch (err) {
+            error.OutOfMemory => c.failed = true,
+        };
     }
 };
 

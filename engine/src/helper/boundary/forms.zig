@@ -195,31 +195,22 @@ pub fn build(gpa: std.mem.Allocator, secret: u32, value: []const u8, mask: []con
             var form: Form = .{ .secret = secret, .kind = kinds[alphabet][a], .text = text, .mask = mask_core };
             // Before the core: with one byte before the value, the character holds the value's
             // first four bits; with two, its first two.
-            switch (a) {
-                0 => {},
-                1 => {
-                    form.lead_bits = 4;
-                    form.lead_val = @intCast(mask[0] >> 4);
-                },
-                2 => {
-                    form.lead_bits = 2;
-                    form.lead_val = @intCast(mask[0] >> 6);
-                },
-                else => unreachable,
+            if (a == 1) {
+                form.lead_bits = 4;
+                form.lead_val = @intCast(mask[0] >> 4);
+            } else if (a == 2) {
+                form.lead_bits = 2;
+                form.lead_val = @intCast(mask[0] >> 6);
             }
             // After the core: what is left of the value's last byte, in the character's high bits.
             const last = mask[mask.len - 1];
-            switch ((a + value.len) % 3) {
-                0 => {},
-                1 => {
-                    form.trail_bits = 2;
-                    form.trail_val = @as(u6, @intCast(last & 0x03)) << 4;
-                },
-                2 => {
-                    form.trail_bits = 4;
-                    form.trail_val = @as(u6, @intCast(last & 0x0f)) << 2;
-                },
-                else => unreachable,
+            const trail = (a + value.len) % 3;
+            if (trail == 1) {
+                form.trail_bits = 2;
+                form.trail_val = @as(u6, @intCast(last & 0x03)) << 4;
+            } else if (trail == 2) {
+                form.trail_bits = 4;
+                form.trail_val = @as(u6, @intCast(last & 0x0f)) << 2;
             }
             list[i] = form;
             i += 1;

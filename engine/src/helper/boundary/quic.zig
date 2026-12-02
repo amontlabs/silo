@@ -305,8 +305,11 @@ pub const seeds = [_][]const u8{
 const testing = std.testing;
 
 fn hex(comptime text: []const u8) [text.len / 2]u8 {
-    var out: [text.len / 2]u8 = undefined;
-    _ = std.fmt.hexToBytes(&out, text) catch unreachable;
+    const out = comptime blk: {
+        var bytes: [text.len / 2]u8 = undefined;
+        for (&bytes, 0..) |*b, i| b.* = std.fmt.parseInt(u8, text[2 * i ..][0..2], 16) catch @compileError("not hex: " ++ text);
+        break :blk bytes;
+    };
     return out;
 }
 

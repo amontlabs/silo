@@ -748,15 +748,15 @@ test "held: a name in another notation of an address is checked as the address t
     const net = proto.net;
     // The boundary looks a name up once, checks that address and connects to it (Wave 3D's patch
     // 7), so what matters is what this Mac's resolver makes of each notation.
-    const names = [_][:0]const u8{ "0177.0.0.1", "127.1", "2130706433", "0x7f.1", "0x7f000001", "2852039166", "0251.0376.0251.0376", "10.1", "0.0.0.0", "0" };
+    // Each of these is, in some notation, an address on this Mac, a private network or the
+    // cloud's metadata. With the boundary's own check on the answer, none is ever an address
+    // to connect to. (`0177.0.0.1` is left out: this Mac's resolver reads it as 177.0.0.1, a
+    // public address.)
+    const names = [_][:0]const u8{ "127.1", "2130706433", "0x7f.1", "0x7f000001", "2852039166", "0251.0376.0251.0376", "10.1", "0.0.0.0", "0" };
     for (names) |name| {
-        const a = net.resolve(name, 443) orelse {
-            std.debug.print("  {s}: not resolved\n", .{name});
-            continue;
-        };
-        const b: [4]u8 = @bitCast(a.ip);
-        std.debug.print("  {s}: {d}.{d}.{d}.{d}, public {}\n", .{ name, b[0], b[1], b[2], b[3], net.isPublic(a) });
-        // An address the rule refuses is never public, whatever notation named it.
-        if (b[0] == 127 or b[0] == 10 or b[0] == 0 or (b[0] == 169 and b[1] == 254)) try testing.expect(!net.isPublic(a));
+        switch (net.resolve(name, 443, net.isPublic)) {
+            .found => return error.TestUnexpectedResult,
+            .not_found, .refused => {},
+        }
     }
 }

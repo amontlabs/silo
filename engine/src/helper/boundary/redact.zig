@@ -94,6 +94,9 @@ pub const Redactor = struct {
     n_ext: usize = 0,
     finished: bool = false,
     removals: Removals = .{},
+    /// A byte the matcher named was no longer held. `holdFrom` holds every byte a match can
+    /// reach, so this does not happen; if it did, the reply is cut.
+    lost: bool = false,
 
     pub const Error = error{
         /// More is held back than the buffer takes: the reply's framing is made to hold content
@@ -204,6 +207,7 @@ pub const Redactor = struct {
         r.n_ext = 0;
         r.finished = false;
         r.removals = .{};
+        r.lost = false;
     }
 
     /// Takes bytes of framing: they are forwarded as they are, after everything before them.
@@ -238,6 +242,7 @@ pub const Redactor = struct {
             r.flushView(v);
         }
         r.release();
+        if (r.lost) return error.HeldTooMuch;
         // What the next piece's search may look back at.
         const keep_old = @min(r.recent_len, r.recent.len -| bytes.len);
         std.mem.copyForwards(u8, r.recent[0..keep_old], r.recent[r.recent_len - keep_old .. r.recent_len]);
@@ -347,7 +352,10 @@ pub const Redactor = struct {
         const f = &r.set.forms[form];
         for (0..len) |i| {
             // A byte the matcher names is always held: `holdFrom` said so before it was let go.
-            const p = r.locate(at + i) orelse unreachable;
+            const p = r.locate(at + i) orelse {
+                r.lost = true;
+                continue;
+            };
             p.* = f.mask[offset + i];
         }
         const public = r.set.publicBefore(form, offset, at, r);

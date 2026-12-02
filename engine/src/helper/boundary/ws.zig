@@ -148,7 +148,10 @@ pub const Reader = struct {
                 if (r.in_message) return error.BadSequence;
                 r.control = false;
                 r.in_message = true;
-                r.text = opcode == .text;
+                r.text = switch (opcode) {
+                    .text => true,
+                    else => false,
+                };
                 r.compressed = rsv1;
             },
             .continuation => {
@@ -307,12 +310,18 @@ pub fn writeFrame(out: *std.ArrayList(u8), gpa: std.mem.Allocator, opcode: Opcod
 const Collect = struct {
     out: std.ArrayList(u8) = .empty,
 
+    failed: bool = false,
+
     pub fn message(c: *Collect, bytes: []const u8, info: Reader.Info) void {
         _ = info;
-        c.out.appendSlice(testing.allocator, bytes) catch @panic("OOM");
+        c.out.appendSlice(testing.allocator, bytes) catch |err| switch (err) {
+            error.OutOfMemory => c.failed = true,
+        };
     }
     pub fn messageEnd(c: *Collect, info: Reader.Info) void {
-        c.out.appendSlice(testing.allocator, if (info.compressed) "|z|" else if (info.text) "|t|" else "|b|") catch @panic("OOM");
+        c.out.appendSlice(testing.allocator, if (info.compressed) "|z|" else if (info.text) "|t|" else "|b|") catch |err| switch (err) {
+            error.OutOfMemory => c.failed = true,
+        };
     }
 };
 

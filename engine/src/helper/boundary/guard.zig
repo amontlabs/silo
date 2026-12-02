@@ -74,8 +74,16 @@ pub const Guard = struct {
 
     /// Takes the next bytes of the reply's content, as the host sent them. What they decode to
     /// goes to `sink.plain(bytes)`, for whoever reads the reply's content.
+    /// Whether the reply is cut, for whatever reason.
+    pub fn isCut(g: *const Guard) bool {
+        return switch (g.cut) {
+            .none => false,
+            else => true,
+        };
+    }
+
     pub fn content(g: *Guard, bytes: []const u8, sink: anytype) void {
-        if (g.cut != .none) return;
+        if (g.isCut()) return;
         var tee: Tee(@TypeOf(sink)) = .{ .det = &g.det, .esc = &g.esc, .esc2 = &g.esc2, .sink = sink };
         g.dec.feed(bytes, g.scratch, &tee) catch |err| {
             g.cut = switch (err) {
@@ -104,7 +112,7 @@ pub const Guard = struct {
     }
 
     pub fn verdict(g: *const Guard) Verdict {
-        if (g.cut != .none) return .cut;
+        if (g.isCut()) return .cut;
         return if (g.det.pending() or g.raw.pending() or g.esc.pending() or g.esc2.pending()) .hold else .forward;
     }
 
@@ -113,13 +121,13 @@ pub const Guard = struct {
     /// decoded, so they were never searched (a zstd block cut short gives nothing, and its
     /// literals may hold a value as it is).
     pub fn finish(g: *Guard) Verdict {
-        if (g.cut == .none) {
+        if (!g.isCut()) {
             g.esc.finish();
             g.esc2.finish();
             if (g.esc.foundAny() or g.esc2.foundAny()) g.cut = .value_found;
         }
-        if (g.cut == .none and !g.dec.atEnd()) g.cut = .not_decodable;
-        return if (g.cut != .none) .cut else .forward;
+        if (!g.isCut() and !g.dec.atEnd()) g.cut = .not_decodable;
+        return if (g.isCut()) .cut else .forward;
     }
 };
 
@@ -150,7 +158,10 @@ pub const Relay = struct {
     };
 
     pub fn init(gpa: std.mem.Allocator, set: *const redact.Set, coding: decode.Coding, limit: u64, held_max: usize) (decode.Error || error{OutOfMemory})!Relay {
-        return .{ .g = try Guard.init(gpa, set, coding, limit), .walker = if (coding == .zstd) .{} else null, .held_max = held_max };
+        return .{ .g = try Guard.init(gpa, set, coding, limit), .walker = switch (coding) {
+            .zstd => .{},
+            else => null,
+        }, .held_max = held_max };
     }
 
     pub fn deinit(r: *Relay, gpa: std.mem.Allocator) void {
@@ -168,12 +179,12 @@ pub const Relay = struct {
             r.g.content(bytes, sink);
             if (r.walker) |*w| w.feed(bytes);
             const wire_at = r.wire_base + r.held.items.len;
-            const last = if (r.marks.items.len > 0) &r.marks.items[r.marks.items.len - 1] else null;
-            if (last != null and last.?.wire_at + last.?.len == wire_at) {
-                last.?.len += bytes.len;
-            } else {
-                try r.marks.append(gpa, .{ .wire_at = wire_at, .content_at = r.content_total, .len = bytes.len });
+            const last: ?*Mark = if (r.marks.items.len > 0) &r.marks.items[r.marks.items.len - 1] else null;
+            const joins = if (last) |m| m.wire_at + m.len == wire_at else false;
+            if (last) |m| {
+                if (joins) m.len += bytes.len;
             }
+            if (!joins) try r.marks.append(gpa, .{ .wire_at = wire_at, .content_at = r.content_total, .len = bytes.len });
             r.content_total += bytes.len;
         }
         try r.held.appendSlice(gpa, bytes);
@@ -191,7 +202,7 @@ pub const Relay = struct {
         if (r.walker) |w| {
             if (body_done) {
                 // The decoder said the stream ended; the frame's own framing must say the same.
-                if (w.broken or w.state != .magic or w.got != 0) {
+                if (!w.atFrameStart()) {
                     r.g.cut = .not_decodable;
                     return .{ .cut = .not_decodable };
                 }
@@ -266,7 +277,10 @@ fn through(set: *const redact.Set, coding: decode.Coding, coded: []const u8, rnd
             .cut => return .{ .forwarded = forwarded, .cut = g.cut },
         }
     }
-    if (g.finish() == .forward) forwarded = coded.len;
+    switch (g.finish()) {
+        .forward => forwarded = coded.len,
+        .hold, .cut => {},
+    }
     return .{ .forwarded = forwarded, .cut = g.cut };
 }
 

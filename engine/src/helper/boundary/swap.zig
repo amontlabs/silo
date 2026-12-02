@@ -138,7 +138,11 @@ pub fn validate(secrets: []const Secret) ConfigError!void {
             }
         }
         for (a.places) |place| {
-            if (place == .cookie) {
+            const is_cookie = switch (place) {
+                .cookie => true,
+                else => false,
+            };
+            if (is_cookie) {
                 for (a.value) |c| {
                     switch (c) {
                         0x21, 0x23...0x2b, 0x2d...0x3a, 0x3c...0x5b, 0x5d...0x7e => {},

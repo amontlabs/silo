@@ -104,7 +104,7 @@ pub const Shared = struct {
             .placeholders = null,
             .values = null,
         };
-        self.leaf_key_len = mint.privateKeyDer(self.leaf_key, &self.leaf_key_der).len;
+        self.leaf_key_len = (mint.privateKeyDer(self.leaf_key, &self.leaf_key_der) catch return error.KeyFailed).len;
         try self.buildSets();
         if (self.values) |*v| record.values = v;
         return self;
@@ -392,7 +392,7 @@ const Connection = struct {
             return;
         }
         if (!cfg.isRead(self.host)) {
-            if (hello.has_ech and cfg.mode == .limited and cfg.ech == .refuse) {
+            if (hello.has_ech and cfg.mode == .limited) {
                 self.refuse("encrypted-server-name", clienthello.alert_access_denied, &hello);
                 return;
             }

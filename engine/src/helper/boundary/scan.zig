@@ -56,7 +56,7 @@ pub const Table = struct {
         errdefer gpa.free(slots);
         @memset(slots, 0);
         // About 32 bits per window, so a random position passes the filter about once in 32.
-        const filter_bits = std.math.ceilPowerOfTwo(usize, std.math.clamp(count * 32, 1 << 12, 1 << 24)) catch unreachable;
+        const filter_bits = std.math.ceilPowerOfTwo(usize, std.math.clamp(count * 32, 1 << 12, 1 << 24)) catch return error.TooManyWindows;
         const filter = try gpa.alloc(u64, filter_bits / 64);
         errdefer gpa.free(filter);
         @memset(filter, 0);
@@ -163,10 +163,15 @@ const testing = std.testing;
 const Collect = struct {
     ends: std.ArrayList(usize) = .empty,
     grams: std.ArrayList(u32) = .empty,
+    failed: bool = false,
 
     fn hit(c: *Collect, end: usize, gram: u32) void {
-        c.ends.append(testing.allocator, end) catch @panic("OOM");
-        c.grams.append(testing.allocator, gram) catch @panic("OOM");
+        c.ends.append(testing.allocator, end) catch |err| switch (err) {
+            error.OutOfMemory => c.failed = true,
+        };
+        c.grams.append(testing.allocator, gram) catch |err| switch (err) {
+            error.OutOfMemory => c.failed = true,
+        };
     }
 
     fn deinit(c: *Collect) void {

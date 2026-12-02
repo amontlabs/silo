@@ -67,7 +67,10 @@ pub const Decoder = struct {
     limit: u64,
 
     pub fn init(coding: Coding, limit: u64) Error!Decoder {
-        var self: Decoder = .{ .coding = coding, .limit = limit, .sniffed = coding != .deflate };
+        var self: Decoder = .{ .coding = coding, .limit = limit, .sniffed = switch (coding) {
+            .deflate => false,
+            else => true,
+        } };
         switch (coding) {
             .gzip => try self.open(.gzip),
             .zstd => try self.open(.zstd),
@@ -106,7 +109,7 @@ pub const Decoder = struct {
             // pair a multiple of 31, which is checked by zlib itself.
             try self.open(if (input[0] & 0x0f == 8 and input[0] >> 4 <= 7) .zlib else .raw_deflate);
         }
-        const d = self.d.?;
+        const d = self.d orelse return error.BadCoding;
         while (true) {
             var used: usize = 0;
             var made: usize = 0;
@@ -138,8 +141,11 @@ const testing = std.testing;
 
 const Collect = struct {
     out: std.ArrayList(u8) = .empty,
+    failed: bool = false,
     pub fn plain(c: *Collect, bytes: []const u8) void {
-        c.out.appendSlice(testing.allocator, bytes) catch @panic("OOM");
+        c.out.appendSlice(testing.allocator, bytes) catch |err| switch (err) {
+            error.OutOfMemory => c.failed = true,
+        };
     }
 };
 
@@ -156,8 +162,9 @@ fn decodeAll(coding: Coding, coded: []const u8, rnd: std.Random, limit: u64, out
         try dec.feed(coded[at..][0..n], &scratch, &c);
         at += n;
     }
+    if (c.failed) return error.OutOfMemory;
     out.clearRetainingCapacity();
-    out.appendSlice(testing.allocator, c.out.items) catch @panic("OOM");
+    try out.appendSlice(testing.allocator, c.out.items);
     return dec.atEnd();
 }
 

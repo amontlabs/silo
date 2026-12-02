@@ -349,7 +349,10 @@ test "the streaming view finds an escaped value in pieces of any size, and holds
 
 const Collect = struct {
     out: std.ArrayList(u8) = .empty,
+    failed: bool = false,
     pub fn view(c: *Collect, b: u8, _: u64, _: u64, _: bool) void {
-        c.out.append(testing.allocator, b) catch @panic("OOM");
+        c.out.append(testing.allocator, b) catch |err| switch (err) {
+            error.OutOfMemory => c.failed = true,
+        };
     }
 };

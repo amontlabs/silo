@@ -18,7 +18,6 @@ const zstd_blocks = proto.zstd_blocks;
 
 const testing = std.testing;
 const gpa = testing.allocator;
-const print = std.debug.print;
 
 /// The prototype's benchmark compressors: 1 gzip, 2 zlib, 4 zstd, 5 brotli.
 extern fn silo_bench_compress(kind: c_int, in: [*]const u8, in_len: usize, out: [*]u8, out_cap: usize, flush_every: usize) usize;
@@ -42,8 +41,11 @@ fn firstRun(bytes: []const u8, value: []const u8, w: usize) ?usize {
 
 const Collect = struct {
     out: std.ArrayList(u8) = .empty,
+    failed: bool = false,
     pub fn plain(c: *Collect, bytes: []const u8) void {
-        c.out.appendSlice(gpa, bytes) catch @panic("OOM");
+        c.out.appendSlice(gpa, bytes) catch |err| switch (err) {
+            error.OutOfMemory => c.failed = true,
+        };
     }
 };
 
@@ -53,14 +55,20 @@ const Null = struct {
 
 /// What a fresh decoder makes of `coded`, as far as it goes: what the program's own decoder
 /// reads from the bytes it was given.
-fn decodePrefix(coding: decode.Coding, coded: []const u8, out: *std.ArrayList(u8)) void {
-    var dec = decode.Decoder.init(coding, 1 << 30) catch return;
+fn decodePrefix(coding: decode.Coding, coded: []const u8, out: *std.ArrayList(u8)) decode.Error!void {
+    var dec = try decode.Decoder.init(coding, 1 << 30);
     defer dec.deinit();
     var c: Collect = .{};
     defer c.out.deinit(gpa);
     var scratch: [64 * 1024]u8 = undefined;
-    dec.feed(coded, &scratch, &c) catch {};
-    out.appendSlice(gpa, c.out.items) catch @panic("OOM");
+    // A stream cut short or broken stops the decoder there: what came before is what the
+    // program reads.
+    dec.feed(coded, &scratch, &c) catch |err| switch (err) {
+        error.BadCoding, error.TooLarge => {},
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    if (c.failed) return error.OutOfMemory;
+    try out.appendSlice(gpa, c.out.items);
 }
 
 /// The boundary's streaming path for a compressed reply, as the patched `relayReply` runs it:
@@ -124,9 +132,8 @@ test "secret-value-never-inside: no run of the value reaches the program from a 
         const cut = try throughGuard(&set, .zstd, coded, 16384, &forwarded);
         var readable: std.ArrayList(u8) = .empty;
         defer readable.deinit(gpa);
-        decodePrefix(.zstd, forwarded.items, &readable);
-        const raw_at = std.mem.find(u8, forwarded.items, value);
-        print("\n[zstd guard, {t}] coded {d} B, value stored at byte {?d} of it; cut: {t}; forwarded before the cut: {d} B; value in them as it is at byte {?d}; a decoder reads {d} B of them\n", .{ mode, coded.len, std.mem.find(u8, coded, value), cut, forwarded.items.len, raw_at, readable.items.len });
+        try decodePrefix(.zstd, forwarded.items, &readable);
+        try testing.expectEqual(@as(?usize, null), std.mem.find(u8, forwarded.items, value));
         try testing.expectEqual(guard.Cut.value_found, cut);
         if (firstRun(forwarded.items, value, 12) != null) leaked = true;
     }
@@ -178,7 +185,7 @@ test "control: gzip, zlib and brotli replies are cut before any byte of the valu
             const cut = try throughGuard(&set, case[1], coded, piece, &forwarded);
             var readable: std.ArrayList(u8) = .empty;
             defer readable.deinit(gpa);
-            decodePrefix(case[1], forwarded.items, &readable);
+            try decodePrefix(case[1], forwarded.items, &readable);
             try testing.expectEqual(guard.Cut.value_found, cut);
             try testing.expectEqual(@as(?usize, null), firstRun(forwarded.items, value, 12));
             try testing.expectEqual(@as(?usize, null), firstRun(readable.items, value, 12));
@@ -191,12 +198,15 @@ fn percentDecode(out: []u8, in: []const u8) []const u8 {
     var i: usize = 0;
     while (i < in.len) {
         if (in[i] == '%' and i + 3 <= in.len) {
+            // Not two hex digits: the `%` is read as it is.
             if (std.fmt.parseInt(u8, in[i + 1 .. i + 3], 16)) |b| {
                 out[n] = b;
                 n += 1;
                 i += 3;
                 continue;
-            } else |_| {}
+            } else |err| switch (err) {
+                error.Overflow, error.InvalidCharacter => {},
+            }
         }
         out[n] = in[i];
         n += 1;
@@ -239,7 +249,6 @@ test "secret-value-never-inside: a value the swap percent-encodes comes back fro
         const loc = copy[std.mem.find(u8, copy, "key=").? + 4 ..][0..std.mem.find(u8, copy[std.mem.find(u8, copy, "key=").? + 4 ..], "\r\n").?];
         var dec_buf: [256]u8 = undefined;
         const decoded = percentDecode(&dec_buf, loc);
-        print("\n[percent, {t}] sent to the host: {s}\n  forwarded to the program: Location ...key={s}  (removals: {d})\n  decoded by the program: {s}\n", .{ mode, target, loc, removals.count(), decoded });
         if (std.mem.eql(u8, decoded, b64_value)) leaked = true;
     }
     try testing.expect(!leaked);
@@ -267,7 +276,6 @@ test "secret-value-never-inside: a value sent back JSON-escaped (`\\/`) is not r
             dec_buf[n] = inner[i];
             n += 1;
         }
-        print("\n[json escape, {t}] forwarded: {s} (removals: {d}); a JSON reader gives {s}\n", .{ mode, copy, removals.count(), dec_buf[0..n] });
         if (std.mem.eql(u8, dec_buf[0..n], b64_value)) leaked = true;
     }
     try testing.expect(!leaked);
@@ -310,7 +318,6 @@ test "secret-values (runs): a host that echoes answers, 12 bytes at a time, whet
         }
         break;
     }
-    print("\n[runs oracle] value  {s}\n              found  {s}  after {d} echoed guesses\n", .{ &value, &known, guesses });
     try testing.expect(!std.mem.eql(u8, &known, &value));
 }
 
@@ -331,36 +338,11 @@ test "control: with the public prefix left out of the search (`known_prefix`), t
     }
 }
 
-test "secret-value-never-inside: a reply with two Content-Encoding headers is searched as the last and decoded by the program as both" {
-    const value = anthropic_value;
-    const mask: [value.len]u8 = @splat('*');
-    const plain = "{\"token\":\"" ++ value ++ "\"}\n";
-    const gz = try compress(1, plain, 0);
-    defer gpa.free(gz);
+test "secret-value-never-inside: a reply with two Content-Encoding headers is refused, not searched as the last and decoded by the program as both" {
     const head = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Encoding: identity\r\nContent-Length: 64\r\n\r\n";
     var response: http1.Response = undefined;
     // The patched reader refuses the head: the reply is never forwarded.
-    response.parse(head) catch |err| {
-        print("\n[two codings] the head is refused: {t}", .{err});
-        try testing.expectEqual(error.TwoContentEncodings, err);
-        return;
-    };
-    const coding = decode.codingOf(response.fields.content_encoding.?.of(head));
-
-    // The boundary: identity, so the body is searched as it is, and passes.
-    var set = try match.Set.init(gpa, &.{.{ .value = value, .mask = &mask }}, .{ .mode = .runs });
-    defer set.deinit(gpa);
-    const forwarded = try gpa.dupe(u8, gz);
-    defer gpa.free(forwarded);
-    var removals: redact.Removals = .{};
-    try redact.redactWhole(gpa, &set, forwarded, &removals);
-
-    // The program: RFC 9110 joins the two fields as `gzip, identity`, and undoes gzip.
-    var readable: std.ArrayList(u8) = .empty;
-    defer readable.deinit(gpa);
-    decodePrefix(.gzip, forwarded, &readable);
-    print("\n[two codings] the boundary read the coding as {t}, removed {d}; the program reads: {s}", .{ coding, removals.count(), readable.items });
-    try testing.expectEqual(@as(?usize, null), std.mem.find(u8, readable.items, value));
+    try testing.expectError(error.TwoContentEncodings, response.parse(head));
 }
 
 test "secret-never-written-down: the record's last search runs over the escaped line" {
@@ -389,7 +371,6 @@ test "secret-never-written-down: the record's last search runs over the escaped 
     const line = file_buf[0..n];
     const parsed = try std.json.parseFromSlice(struct { t: i64, computer: []const u8, kind: []const u8, fact: []const u8 }, gpa, line, .{});
     defer parsed.deinit();
-    print("\n[record] line written: {s}  lines scrubbed: {d}\n  the record read back holds: {s}\n", .{ line[0 .. n - 1], r.scrubbed, parsed.value.fact });
     try testing.expectEqual(@as(?usize, null), std.mem.find(u8, parsed.value.fact, value));
 }
 

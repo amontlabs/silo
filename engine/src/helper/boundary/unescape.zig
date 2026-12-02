@@ -221,7 +221,10 @@ pub const Unescaper = struct {
                 .drop => break,
             }
             // Enough is gathered once the second escape no longer waits for more.
-            if (escape1(tmp[0..n], false, false) != .more) break;
+            switch (escape1(tmp[0..n], false, false)) {
+                .more => {},
+                else => break,
+            }
         }
         const inner = escape1(tmp[0..n], false, !short);
         switch (inner) {
@@ -367,9 +370,14 @@ const testing = std.testing;
 const Collect = struct {
     out: std.ArrayList(u8) = .empty,
     spans: std.ArrayList([2]u64) = .empty,
+    failed: bool = false,
     pub fn view(c: *Collect, b: u8, from: u64, to: u64, _: bool) void {
-        c.out.append(testing.allocator, b) catch @panic("OOM");
-        c.spans.append(testing.allocator, .{ from, to }) catch @panic("OOM");
+        c.out.append(testing.allocator, b) catch |err| switch (err) {
+            error.OutOfMemory => c.failed = true,
+        };
+        c.spans.append(testing.allocator, .{ from, to }) catch |err| switch (err) {
+            error.OutOfMemory => c.failed = true,
+        };
     }
     fn deinit(c: *Collect) void {
         c.out.deinit(testing.allocator);

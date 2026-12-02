@@ -460,7 +460,10 @@ pub const Body = struct {
     }
 
     pub fn done(b: *const Body) bool {
-        return b.state == .done;
+        return switch (b.state) {
+            .done => true,
+            else => false,
+        };
     }
 
     /// The next segment at the start of `in`. `in` is not empty unless the body is done.

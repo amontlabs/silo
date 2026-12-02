@@ -69,7 +69,8 @@ pub const Walker = struct {
                         .header_rest => w.toBlocks(),
                         .block_body => w.blockDone(),
                         .checksum, .skip_body => w.toMagic(),
-                        else => unreachable,
+                        // Not the states of this prong: a walker that gets here is broken.
+                        .magic, .descriptor, .block_header, .skip_size => w.broken = true,
                     }
                 },
             }
@@ -108,8 +109,18 @@ pub const Walker = struct {
                 w.state = .skip_body;
                 if (w.need == 0) w.toMagic();
             },
-            else => unreachable,
+            // Not a field gathered byte by byte: a walker that gets here is broken.
+            .descriptor, .header_rest, .block_body, .checksum, .skip_body => w.broken = true,
         }
+    }
+
+    /// Whether the stream stands between two frames, whole: what a stream that ended must do.
+    pub fn atFrameStart(w: *const Walker) bool {
+        if (w.broken or w.got != 0) return false;
+        return switch (w.state) {
+            .magic => true,
+            else => false,
+        };
     }
 
     fn toBlocks(w: *Walker) void {

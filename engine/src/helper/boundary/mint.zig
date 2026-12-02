@@ -116,14 +116,14 @@ const Der = struct {
         const ds = epoch.getDaySeconds();
         var buf: [16]u8 = undefined;
         if (ymd.year < 2050) {
-            const text = std.fmt.bufPrint(&buf, "{d:0>2}{d:0>2}{d:0>2}{d:0>2}{d:0>2}{d:0>2}Z", .{
+            const text = try std.fmt.bufPrint(&buf, "{d:0>2}{d:0>2}{d:0>2}{d:0>2}{d:0>2}{d:0>2}Z", .{
                 ymd.year % 100, md.month.numeric(), md.day_index + 1, ds.getHoursIntoDay(), ds.getMinutesIntoHour(), ds.getSecondsIntoMinute(),
-            }) catch unreachable;
+            });
             return d.tlv(Tag.utc_time, &.{text});
         }
-        const text = std.fmt.bufPrint(&buf, "{d:0>4}{d:0>2}{d:0>2}{d:0>2}{d:0>2}{d:0>2}Z", .{
+        const text = try std.fmt.bufPrint(&buf, "{d:0>4}{d:0>2}{d:0>2}{d:0>2}{d:0>2}{d:0>2}Z", .{
             ymd.year, md.month.numeric(), md.day_index + 1, ds.getHoursIntoDay(), ds.getMinutesIntoHour(), ds.getSecondsIntoMinute(),
-        }) catch unreachable;
+        });
         return d.tlv(Tag.generalized_time, &.{text});
     }
 
@@ -289,7 +289,7 @@ fn makeLeaf(d: Der, authority: *const Authority, leaf: Ecdsa.PublicKey, host: []
 }
 
 /// A private key in PKCS#8, the form every TLS library reads. The caller wipes `out` after use.
-pub fn privateKeyDer(key: KeyPair, out: *[160]u8) []u8 {
+pub fn privateKeyDer(key: KeyPair, out: *[160]u8) ![]u8 {
     var arena_buf: [1024]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&arena_buf);
     defer std.crypto.secureZero(u8, &arena_buf);
@@ -297,16 +297,17 @@ pub fn privateKeyDer(key: KeyPair, out: *[160]u8) []u8 {
     const secret = key.secret_key.toBytes();
     const point = key.public_key.toUncompressedSec1();
     // The key itself, as SEC 1 writes it, with its public key beside it.
-    const ec = d.seq(&.{
+    const ec = try d.seq(&.{
         &.{ Tag.integer, 1, 1 },
-        d.octets(&secret) catch unreachable,
-        d.tlv(0xa1, &.{d.bitString(0, &point) catch unreachable}) catch unreachable,
-    }) catch unreachable;
-    const der = d.seq(&.{
+        try d.octets(&secret),
+        try d.tlv(0xa1, &.{try d.bitString(0, &point)}),
+    });
+    const der = try d.seq(&.{
         &.{ Tag.integer, 1, 0 },
-        d.seq(&.{ d.oid(&oid_ec_public_key) catch unreachable, d.oid(&oid_prime256v1) catch unreachable }) catch unreachable,
-        d.octets(ec) catch unreachable,
-    }) catch unreachable;
+        try d.seq(&.{ try d.oid(&oid_ec_public_key), try d.oid(&oid_prime256v1) }),
+        try d.octets(ec),
+    });
+    if (der.len > out.len) return error.NoSpaceLeft;
     @memcpy(out[0..der.len], der);
     return out[0..der.len];
 }
@@ -388,7 +389,7 @@ test "PEM and the private key's form" {
     const gpa = testing.allocator;
     const key = try KeyPair.generateDeterministic(@splat(3));
     var buf: [160]u8 = undefined;
-    const der = privateKeyDer(key, &buf);
+    const der = try privateKeyDer(key, &buf);
     try testing.expectEqual(@as(u8, 0x30), der[0]);
     const text = try pem(gpa, "PRIVATE KEY", der);
     defer gpa.free(text);

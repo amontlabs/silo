@@ -33,6 +33,7 @@ pub const tls = @import("tls.zig");
 pub const escaped = @import("escaped.zig");
 pub const unescape = @import("unescape.zig");
 pub const model = @import("model.zig");
+pub const policy = @import("policy.zig");
 pub const relay = @import("relay.zig");
 
 test {
@@ -57,6 +58,7 @@ test {
     _ = escaped;
     _ = unescape;
     _ = model;
+    _ = policy;
     _ = relay;
     _ = @import("fuzz_test.zig");
     _ = @import("test/track5_ported_test.zig");

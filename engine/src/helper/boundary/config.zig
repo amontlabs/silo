@@ -1,9 +1,14 @@
-//! What the prototype's boundary is told when it starts: the computer it serves, the computer's
-//! network setting, the hosts whose encrypted connections it ends, where it reaches each host,
-//! the one file of roots it checks hosts against, and the computer's secrets.
+//! What the boundary is told: the computer it serves, the computer's network setting, the hosts
+//! whose encrypted connections it ends, where it reaches each host, the one file of roots it
+//! checks hosts against, and the computer's secrets.
 //!
-//! It is a JSON file. A secret's places are written as short texts: `header:x-api-key`,
+//! It is JSON. A secret's places are written as short texts: `header:x-api-key`,
 //! `authorization:Bearer`, `basic-password`, `query:key`, `cookie:sid`, `path-segment`.
+//!
+//! The network setting and the attached secrets are the computer's policy, numbered by `epoch`
+//! (`network-modes-v2`): the boundary is started with one, and handed each newer one as a whole
+//! configuration of its own (`policy.zig`). Every string is copied into the configuration's own
+//! memory, and the values of secrets are wiped when it is freed.
 
 const std = @import("std");
 const swap = @import("swap.zig");
@@ -12,12 +17,15 @@ const net = @import("net.zig");
 
 pub const NetworkMode = enum { open, limited, closed };
 
-/// What is done with a connection that is passed unread and carries the encrypted-name
-/// extension, in a limited computer.
-pub const EchPolicy = enum { refuse, pass };
+/// A subscription sign-in of this computer on a model host: a credential of that account is the
+/// computer's own (`foreign-credential-on-a-secret-host`).
+pub const Subscription = struct { host: []const u8, account: []const u8 };
 
 const File = struct {
     computer: []const u8,
+    /// The policy's number: each change the engine makes to the computer's network setting or
+    /// attached secrets has a higher one.
+    epoch: u64 = 0,
     mode: NetworkMode = .open,
     allow: []const []const u8 = &.{},
     read: []const []const u8 = &.{},
@@ -34,9 +42,9 @@ const File = struct {
         /// How many leading bytes of the value are known to anyone, such as the 13 bytes every Anthropic API key starts with.
         known_prefix: usize = 0,
     } = &.{},
+    subscriptions: []const Subscription = &.{},
     removal: match.Mode = .runs,
     window: usize = 12,
-    ech: EchPolicy = .refuse,
     /// A compressed reply with a length up to this is held whole and searched before any of it
     /// goes on, so a value in it is replaced and the reply is not cut.
     hold_whole_max: usize = 1024 * 1024,
@@ -48,6 +56,7 @@ pub const Resolve = struct { host: []const u8, address: net.Address };
 pub const Config = struct {
     arena: std.heap.ArenaAllocator,
     computer: []const u8,
+    epoch: u64,
     mode: NetworkMode,
     allow: []const []const u8,
     read: []const []const u8,
@@ -56,14 +65,21 @@ pub const Config = struct {
     roots: [:0]const u8,
     secrets: []const swap.Secret,
     known_prefix: []const usize,
+    subscriptions: []const Subscription,
     removal: match.Mode,
     window: usize,
-    ech: EchPolicy,
     hold_whole_max: usize,
     tls13_only_inside: bool,
 
+    /// Frees the configuration, with every secret's value wiped first.
     pub fn deinit(self: *Config) void {
+        for (self.secrets) |s| std.crypto.secureZero(u8, @constCast(s.value));
         self.arena.deinit();
+    }
+
+    /// Whether the secret is this computer's, with a value it holds.
+    pub fn holds(self: *const Config, s: swap.Secret) bool {
+        return s.value.len > 0 and std.mem.eql(u8, s.computer, self.computer);
     }
 
     pub fn inList(list: []const []const u8, host: []const u8) bool {
@@ -76,7 +92,7 @@ pub const Config = struct {
     /// Whether a secret of this computer may go to `host`: such a host is always read.
     pub fn hostGetsSecret(self: *const Config, host: []const u8) bool {
         for (self.secrets) |s| {
-            if (s.value.len == 0 or !std.mem.eql(u8, s.computer, self.computer)) continue;
+            if (!self.holds(s)) continue;
             if (inList(s.hosts, host)) return true;
         }
         return false;
@@ -114,7 +130,8 @@ pub fn parse(gpa: std.mem.Allocator, text: []const u8) Error!Config {
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
     const a = arena.allocator();
-    const file = std.json.parseFromSliceLeaky(File, a, text, .{ .ignore_unknown_fields = false }) catch |err| switch (err) {
+    // Every string copied: a value never stays in the caller's text, which the caller wipes.
+    const file = std.json.parseFromSliceLeaky(File, a, text, .{ .ignore_unknown_fields = false, .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.BadConfig,
     };
@@ -136,6 +153,7 @@ pub fn parse(gpa: std.mem.Allocator, text: []const u8) Error!Config {
     return .{
         .arena = arena,
         .computer = file.computer,
+        .epoch = file.epoch,
         .mode = file.mode,
         .allow = file.allow,
         .read = file.read,
@@ -144,9 +162,9 @@ pub fn parse(gpa: std.mem.Allocator, text: []const u8) Error!Config {
         .roots = roots,
         .secrets = secrets,
         .known_prefix = known,
+        .subscriptions = file.subscriptions,
         .removal = file.removal,
         .window = file.window,
-        .ech = file.ech,
         .hold_whole_max = file.hold_whole_max,
         .tls13_only_inside = file.tls13_only_inside,
     };
