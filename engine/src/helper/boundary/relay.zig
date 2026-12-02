@@ -214,7 +214,7 @@ pub const Applied = struct {
         const gpa = self.gpa;
         for (self.cfg.secrets) |s| {
             if (!self.cfg.holds(s)) continue;
-            const held: policy.Held = .{ .name = s.name, .digest = policy.digestOf(s.value) };
+            const held: policy.Held = .{ .name = s.name, .digest = policy.digestOf(s) };
             const kept = for (s.hosts) |host| {
                 if (policy.gives(next, host, held)) break true;
             } else false;
@@ -2189,6 +2189,12 @@ const TestConn = struct {
 const secret_k =
     \\{"name":"k","computer":"c1","placeholder":"PH-k-0123456789abcdef","value":"VAL-k-0123456789abcdef","hosts":["api.example.com"],"places":["header:x-api-key"]}
 ;
+const secret_k_query_only =
+    \\{"name":"k","computer":"c1","placeholder":"PH-k-0123456789abcdef","value":"VAL-k-0123456789abcdef","hosts":["api.example.com"],"places":["query:key"]}
+;
+const secret_k_rotated =
+    \\{"name":"k","computer":"c1","placeholder":"PH-k-rotated-0123456","value":"VAL-k-0123456789abcdef","hosts":["api.example.com"],"places":["header:x-api-key"]}
+;
 const secret_k_elsewhere =
     \\{"name":"k","computer":"c1","placeholder":"PH-k-0123456789abcdef","value":"VAL-k-0123456789abcdef","hosts":["other.example.com"],"places":["header:x-api-key"]}
 ;
@@ -2204,6 +2210,11 @@ test "a narrowing cuts every live connection it no longer allows before it is ac
         ++ secret_k ++ "]}",
         \\{"computer":"c1","epoch":2,"mode":"limited","read":["api.example.com"],"roots":"r","secrets":[]}
         ,
+        // The place it swaps in taken away; its placeholder rotated.
+        \\{"computer":"c1","epoch":2,"mode":"limited","read":["api.example.com"],"roots":"r","secrets":[
+        ++ secret_k_query_only ++ "]}",
+        \\{"computer":"c1","epoch":2,"mode":"limited","read":["api.example.com"],"roots":"r","secrets":[
+        ++ secret_k_rotated ++ "]}",
     };
     for (nexts) |next| {
         const h = try Harness.create(

@@ -107,16 +107,37 @@ pub fn decide(p: *const Config, ask: Ask) Decision {
     }
 }
 
-/// A secret a connection holds the value of: its name, and a digest of its value, to tell
-/// whether a newer policy still gives the connection the same value.
+/// A secret a connection holds the value of: its name, and a digest of what it swaps by, to
+/// tell whether a newer policy still gives the connection the same.
 pub const Held = struct {
     name: []const u8,
     digest: [32]u8,
 };
 
-pub fn digestOf(value: []const u8) [32]u8 {
+/// A digest of what a connection swaps a secret by: its value, its placeholder and the places
+/// it may be swapped in. A newer policy that changes any of them, a place taken away or a
+/// placeholder rotated, no longer gives a connection what it holds, and cuts it.
+pub fn digestOf(s: swap.Secret) [32]u8 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    const part = struct {
+        fn f(hh: *std.crypto.hash.sha2.Sha256, bytes: []const u8) void {
+            var len: [8]u8 = undefined;
+            std.mem.writeInt(u64, &len, bytes.len, .little);
+            hh.update(&len);
+            hh.update(bytes);
+        }
+    }.f;
+    part(&h, s.value);
+    part(&h, s.placeholder);
+    for (s.places) |place| {
+        part(&h, @tagName(place));
+        part(&h, switch (place) {
+            .header, .authorization, .query, .cookie => |arg| arg,
+            .basic_password, .path_segment => "",
+        });
+    }
     var d: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(value, &d, .{});
+    h.final(&d);
     return d;
 }
 
@@ -125,7 +146,7 @@ pub fn gives(p: *const Config, host: []const u8, held: Held) bool {
     for (p.secrets) |s| {
         if (!p.holds(s) or !std.mem.eql(u8, s.name, held.name)) continue;
         if (!Config.inList(s.hosts, host)) return false;
-        return std.mem.eql(u8, &digestOf(s.value), &held.digest);
+        return std.mem.eql(u8, &digestOf(s), &held.digest);
     }
     return false;
 }
@@ -256,7 +277,7 @@ pub const Registry = struct {
                     }
                     const name = e.held_names[e.held_len][0..s.name.len];
                     @memcpy(name, s.name);
-                    e.held[e.held_len] = .{ .name = name, .digest = digestOf(s.value) };
+                    e.held[e.held_len] = .{ .name = name, .digest = digestOf(s) };
                     e.held_len += 1;
                 }
             },
@@ -464,7 +485,7 @@ const Model = struct {
             var found = false;
             for (p.secrets) |s| {
                 if (!std.mem.eql(u8, s.name, h.name) or !p.holds(s)) continue;
-                found = Config.inList(s.hosts, e.ask.host) and std.mem.eql(u8, &digestOf(s.value), &h.digest);
+                found = Config.inList(s.hosts, e.ask.host) and std.mem.eql(u8, &digestOf(s), &h.digest);
             }
             if (!found) return false;
         }
