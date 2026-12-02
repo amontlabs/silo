@@ -84,13 +84,15 @@ final class ShellState {
         AppKitTracerBridge.shared.noteShellChanged(name, before: before, shell: self)
     }
 
-    /// Moves keyboard focus off a text field or hidden/detached responder when a modal panel closes
-    /// or changes, so AppKit never leaves `firstResponder` stranded on a dismissing field editor.
+    /// Moves keyboard focus off an in-window text field or a non-live responder when a modal panel
+    /// closes or changes, so AppKit never leaves `firstResponder` stranded on a dismissing field
+    /// editor while leaving an open child popover outside the panel intact.
     static func releaseDismissedPanelFocus(in window: NSWindow? = SiloMainWindow.current) {
         guard let window, let responder = window.firstResponder as? NSView,
-              responder !== window.contentView,
-              responder is NSTextView || responder is NSTextField
-                  || responder.window !== window || responder.isHiddenOrHasHiddenAncestor
+              responder !== window.contentView
+        else { return }
+        let inWindowText = responder.window === window && (responder is NSTextView || responder is NSTextField)
+        guard inWindowText || !Self.responderStatus(responder, in: window, requireVisibleChild: window.isVisible).isLive
         else { return }
         if !window.makeFirstResponder(window.contentView) {
             window.makeFirstResponder(nil)
@@ -102,11 +104,47 @@ final class ShellState {
     static func releaseOrphanedResponder(in window: NSWindow? = SiloMainWindow.current) {
         guard let window, let responder = window.firstResponder as? NSView,
               responder !== window.contentView,
-              responder.window !== window || responder.isHiddenOrHasHiddenAncestor
+              !Self.responderStatus(responder, in: window, requireVisibleChild: window.isVisible).isLive
         else { return }
         if !window.makeFirstResponder(window.contentView) {
             window.makeFirstResponder(nil)
         }
+    }
+
+    /// Where `firstResponder` lives relative to `window`.
+    struct ResponderStatus {
+        let isLive: Bool
+        let isChildWindow: Bool
+        let allChildWindowsVisible: Bool
+    }
+
+    /// Checks whether `view` is visible and belongs to `window` or a chain of attached child
+    /// windows (such as an open `NSPopover`'s `_NSPopoverWindow`, whose focused view macOS exposes
+    /// on the parent window's `firstResponder`). Sheets attach via `sheetParent`, not `parent`, so
+    /// they are excluded. When `requireVisibleChild` is true (i.e. `window` itself is shown; a
+    /// miniaturised window hides its children too), every child window on the chain to `window`
+    /// must be visible.
+    static func responderStatus(_ view: NSView, in window: NSWindow, requireVisibleChild: Bool) -> ResponderStatus {
+        guard let responderWindow = view.window else {
+            return ResponderStatus(isLive: false, isChildWindow: false, allChildWindowsVisible: false)
+        }
+        let hidden = view.isHiddenOrHasHiddenAncestor
+        if responderWindow === window {
+            return ResponderStatus(isLive: !hidden, isChildWindow: false, allChildWindowsVisible: true)
+        }
+        var current: NSWindow? = responderWindow
+        var allVisible = true
+        var hops = 0
+        while let w = current, hops < 32 {
+            if w === window {
+                let live = !hidden && (!requireVisibleChild || allVisible)
+                return ResponderStatus(isLive: live, isChildWindow: true, allChildWindowsVisible: allVisible)
+            }
+            if !w.isVisible { allVisible = false }
+            current = w.parent
+            hops += 1
+        }
+        return ResponderStatus(isLive: false, isChildWindow: false, allChildWindowsVisible: false)
     }
 }
 
