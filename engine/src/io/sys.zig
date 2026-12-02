@@ -15,6 +15,7 @@ const builtin = @import("builtin");
 const c = std.c;
 /// This file, so that the functions of `real` can call the free functions they share names with.
 const file = @This();
+const peer_auth = @import("peer_auth.zig");
 
 pub const Fd = c.fd_t;
 pub const Uid = c.uid_t;
@@ -795,7 +796,18 @@ pub const Sys = struct {
         wallNs: *const fn (ctx: *anyopaque) ClockError!i64,
         awakeNs: *const fn (ctx: *anyopaque) ClockError!u64,
         randomBytes: *const fn (ctx: *anyopaque, buf: []u8) EntropyError!void,
+        /// Fills its last argument with who the peer of a Unix socket is (`peer_auth`). A machine
+        /// that cannot tell leaves it unknown.
+        peerIdentity: *const fn (ctx: *anyopaque, fd: Fd, out: *peer_auth.Identity) void = unknownPeer,
     };
+
+    fn unknownPeer(_: *anyopaque, _: Fd, out: *peer_auth.Identity) void {
+        out.* = .{};
+    }
+
+    pub fn peerIdentity(s: *const Sys, fd: Fd, out: *peer_auth.Identity) void {
+        s.vtable.peerIdentity(s.ctx, fd, out);
+    }
 
     pub fn open(s: *const Sys, path: [:0]const u8, mode: OpenMode) OpenError!Fd {
         return s.vtable.open(s.ctx, path, mode);
@@ -1019,10 +1031,14 @@ const real_vtable: Sys.VTable = .{
     .wallNs = Real.wallNs,
     .awakeNs = Real.awakeNs,
     .randomBytes = Real.randomBytes,
+    .peerIdentity = Real.peerIdentity,
 };
 
 /// The free functions of this file, as the table takes them.
 const Real = struct {
+    fn peerIdentity(_: *anyopaque, fd: Fd, out: *peer_auth.Identity) void {
+        peer_auth.identify(fd, out);
+    }
     fn open(_: *anyopaque, path: [:0]const u8, mode: OpenMode) OpenError!Fd {
         return file.open(path, mode);
     }

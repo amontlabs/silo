@@ -355,6 +355,47 @@ pub const Recording = struct {
         };
     }
 
+    /// Writes, in the engine's record, who the peer of a connection is, as the kernel and its
+    /// code say (`who-can-call-the-engine-v2`): a fact the recorder sees outside every computer.
+    /// It is written when the connection first registers or calls, and becomes durable with the
+    /// lines of the input that follows.
+    pub fn recordCaller(self: *Recording, wall_ns: i64, session: u64, id: *const io.peer_auth.Identity) WriteError!void {
+        const Fields = struct {
+            id: *const io.peer_auth.Identity,
+            session: u64,
+            text_filter: json.Filter,
+
+            fn opt(jw: *json.Stringify, text: ?[]const u8, through: json.Filter) json.Error!void {
+                if (text) |t| try json.writeString(jw, t, through) else try jw.write(null);
+            }
+
+            pub fn writeFields(f: @This(), jw: *json.Stringify) json.Error!void {
+                try jw.objectField("session");
+                try jw.write(f.session);
+                try jw.objectField("caller_known");
+                try jw.write(f.id.known);
+                try jw.objectField("pid");
+                try jw.write(f.id.pid);
+                try jw.objectField("path");
+                try opt(jw, f.id.path(), f.text_filter);
+                try jw.objectField("signing");
+                try jw.write(f.id.signing.name());
+                try jw.objectField("identifier");
+                try opt(jw, f.id.identifier(), f.text_filter);
+                try jw.objectField("team_id");
+                try opt(jw, f.id.team(), f.text_filter);
+                try jw.objectField("signature_valid");
+                try jw.write(f.id.valid);
+            }
+        };
+        const scope = &self.engine_scope;
+        const time_ns = @max(wall_ns, scope.last_time_ns orelse wall_ns);
+        scope.append(time_ns, "caller", .{ .outside_fact = .recorder }, Fields{ .id = id, .session = session, .text_filter = self.filter() }) catch |err| switch (err) {
+            error.WriteFailed, error.LineTooLong => return error.WriteFailed,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+    }
+
     fn writeEvent(self: *Recording, scope: *recorder.Scope, wall_ns: i64, seq: u64, event: *const api.Event) WriteError!void {
         return self.writeEventCut(scope, wall_ns, seq, event, &.{});
     }

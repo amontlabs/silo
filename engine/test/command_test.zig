@@ -769,8 +769,20 @@ test "every action of the nine groups, as JSON lines and as text, with its exit 
     // the schema of a record line as a computer's are.
     const engine_lines = try live.lines("record", "query", &.{});
     try testing.expect(engine_lines.len > five.len);
-    // Its first line is the session the first call opened, which no computer's record holds.
-    try testing.expectEqualStrings("session_registered", str((try live.lines("record", "query", &.{ "--kind", "control", "--limit", "1" }))[0], "kind"));
+    // Its first lines are who made the first call, as the kernel and its code say
+    // (`who-can-call-the-engine-v2`), then the session it opened, which no computer's record
+    // holds.
+    const first_two = try live.lines("record", "query", &.{ "--kind", "control", "--limit", "2" });
+    try testing.expectEqualStrings("caller", str(first_two[0], "kind"));
+    // A program this build made: signed ad hoc by the linker, or not at all, never with a team.
+    if (sys.is_darwin) {
+        try testing.expect(first_two[0].get("caller_known").?.bool);
+        try testing.expect(str(first_two[0], "path").len > 0);
+        const signing = str(first_two[0], "signing");
+        try testing.expect(std.mem.eql(u8, signing, "ad_hoc") or std.mem.eql(u8, signing, "unsigned"));
+        try testing.expect(first_two[0].get("team_id").? == .null);
+    }
+    try testing.expectEqualStrings("session_registered", str(first_two[1], "kind"));
     _ = try live.lines("record", "query", &.{m});
     try testing.expect(int(try live.one("record", "head", &.{}), "seq") >= int(head, "seq"));
     try testing.expect((try live.one("record", "verify", &.{})).get("ok").?.bool);

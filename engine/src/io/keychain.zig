@@ -186,107 +186,22 @@ var system_ctx: u8 = 0;
 
 const system_vtable: Keychain.VTable = .{ .put = System.put, .remove = System.remove, .list = System.list };
 
-const CFTypeRef = ?*const anyopaque;
-const CFIndex = isize;
-const OSStatus = i32;
+const macos = @import("macos.zig");
+const CFTypeRef = macos.CFTypeRef;
+const OSStatus = macos.OSStatus;
+const Frameworks = macos.Frameworks;
 
 const errSecSuccess: OSStatus = 0;
 const errSecItemNotFound: OSStatus = -25300;
 const errSecDuplicateItem: OSStatus = -25299;
 const errSecInteractionNotAllowed: OSStatus = -25308;
 const errSecMissingEntitlement: OSStatus = -34018;
-const kCFStringEncodingUTF8: u32 = 0x08000100;
-
-/// Security.framework and CoreFoundation, opened at run time: the engine links neither, and a
-/// build off a Mac needs neither.
-pub const Frameworks = struct {
-    cf: std.DynLib,
-    sec: std.DynLib,
-
-    CFRelease: *const fn (CFTypeRef) callconv(.c) void,
-    CFDictionaryCreate: *const fn (CFTypeRef, [*]const CFTypeRef, [*]const CFTypeRef, CFIndex, *const anyopaque, *const anyopaque) callconv(.c) CFTypeRef,
-    CFDictionaryGetValue: *const fn (CFTypeRef, CFTypeRef) callconv(.c) CFTypeRef,
-    CFStringCreateWithBytes: *const fn (CFTypeRef, [*]const u8, CFIndex, u32, u8) callconv(.c) CFTypeRef,
-    CFStringGetCString: *const fn (CFTypeRef, [*]u8, CFIndex, u32) callconv(.c) u8,
-    CFDataCreate: *const fn (CFTypeRef, [*]const u8, CFIndex) callconv(.c) CFTypeRef,
-    CFDataGetLength: *const fn (CFTypeRef) callconv(.c) CFIndex,
-    CFDataGetBytePtr: *const fn (CFTypeRef) callconv(.c) ?[*]const u8,
-    CFArrayGetCount: *const fn (CFTypeRef) callconv(.c) CFIndex,
-    CFArrayGetValueAtIndex: *const fn (CFTypeRef, CFIndex) callconv(.c) CFTypeRef,
-    CFGetTypeID: *const fn (CFTypeRef) callconv(.c) usize,
-    CFArrayGetTypeID: *const fn () callconv(.c) usize,
-    CFDictionaryGetTypeID: *const fn () callconv(.c) usize,
-    CFDataGetTypeID: *const fn () callconv(.c) usize,
-    CFStringGetTypeID: *const fn () callconv(.c) usize,
-    kCFTypeDictionaryKeyCallBacks: *const anyopaque,
-    kCFTypeDictionaryValueCallBacks: *const anyopaque,
-    kCFBooleanTrue: *const CFTypeRef,
-
-    SecItemAdd: *const fn (CFTypeRef, ?*CFTypeRef) callconv(.c) OSStatus,
-    SecItemUpdate: *const fn (CFTypeRef, CFTypeRef) callconv(.c) OSStatus,
-    SecItemDelete: *const fn (CFTypeRef) callconv(.c) OSStatus,
-    SecItemCopyMatching: *const fn (CFTypeRef, *CFTypeRef) callconv(.c) OSStatus,
-    kSecClass: *const CFTypeRef,
-    kSecClassGenericPassword: *const CFTypeRef,
-    kSecAttrService: *const CFTypeRef,
-    kSecAttrAccount: *const CFTypeRef,
-    kSecValueData: *const CFTypeRef,
-    kSecAttrAccessible: *const CFTypeRef,
-    kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly: *const CFTypeRef,
-    kSecUseDataProtectionKeychain: *const CFTypeRef,
-    kSecMatchLimit: *const CFTypeRef,
-    kSecMatchLimitAll: *const CFTypeRef,
-    kSecMatchLimitOne: *const CFTypeRef,
-    kSecReturnAttributes: *const CFTypeRef,
-    kSecReturnData: *const CFTypeRef,
-
-    /// Opens both frameworks and finds every function and constant used. Nothing is asked of
-    /// the Keychain: a test may call it.
-    pub fn open() error{Unavailable}!Frameworks {
-        if (!sys.is_darwin) return error.Unavailable;
-        var f: Frameworks = undefined;
-        f.cf = std.DynLib.open("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation") catch |err| switch (err) {
-            else => return error.Unavailable,
-        };
-        errdefer f.cf.close();
-        f.sec = std.DynLib.open("/System/Library/Frameworks/Security.framework/Security") catch |err| switch (err) {
-            else => return error.Unavailable,
-        };
-        errdefer f.sec.close();
-        const info = @typeInfo(Frameworks).@"struct";
-        inline for (info.field_names, info.field_types) |name, T| {
-            if (comptime (std.mem.eql(u8, name, "cf") or std.mem.eql(u8, name, "sec"))) continue;
-            const lib = if (comptime (std.mem.startsWith(u8, name, "kCF") or std.mem.startsWith(u8, name, "CF"))) &f.cf else &f.sec;
-            @field(f, name) = lib.lookup(T, name) orelse return error.Unavailable;
-        }
-        return f;
-    }
-
-    pub fn close(f: *Frameworks) void {
-        f.sec.close();
-        f.cf.close();
-    }
-
-    fn string(f: *const Frameworks, text: []const u8) error{Unavailable}!CFTypeRef {
-        return f.CFStringCreateWithBytes(null, text.ptr, @intCast(text.len), kCFStringEncodingUTF8, 0) orelse error.Unavailable;
-    }
-
-    fn data(f: *const Frameworks, bytes: []const u8) error{Unavailable}!CFTypeRef {
-        return f.CFDataCreate(null, bytes.ptr, @intCast(bytes.len)) orelse error.Unavailable;
-    }
-
-    fn dict(f: *const Frameworks, keys: []const CFTypeRef, values: []const CFTypeRef) error{Unavailable}!CFTypeRef {
-        return f.CFDictionaryCreate(null, keys.ptr, values.ptr, @intCast(keys.len), f.kCFTypeDictionaryKeyCallBacks, f.kCFTypeDictionaryValueCallBacks) orelse error.Unavailable;
-    }
-};
 
 fn statusError(status: OSStatus) Error {
     return if (status == errSecInteractionNotAllowed) error.Locked else error.Unavailable;
 }
 
 const System = struct {
-    /// The frameworks, opened once by the engine's one thread that calls the Keychain.
-    var opened: ?Frameworks = null;
     /// Whether items go to the data protection Keychain. A program signed without the
     /// entitlement it asks for, as a development build signed ad hoc, is refused there
     /// (`errSecMissingEntitlement`): its items go to the login Keychain instead, from then on.
@@ -317,8 +232,7 @@ const System = struct {
     }
 
     fn frameworks() Error!*const Frameworks {
-        if (opened == null) opened = try Frameworks.open();
-        return &opened.?;
+        return macos.frameworks();
     }
 
     /// The query that names the items of Silo's in the data protection Keychain: the item
@@ -427,7 +341,7 @@ const System = struct {
             if (acc == null or f.CFGetTypeID(acc) != f.CFStringGetTypeID()) continue;
             var name_buf: [account_max + 1]u8 = undefined;
             // An account longer than Silo makes is not Silo's.
-            if (f.CFStringGetCString(acc, &name_buf, name_buf.len, kCFStringEncodingUTF8) == 0) continue;
+            if (f.CFStringGetCString(acc, &name_buf, name_buf.len, macos.kCFStringEncodingUTF8) == 0) continue;
             const name = std.mem.sliceTo(&name_buf, 0);
             const one = try query(f, acc, svc, &.{ f.kSecMatchLimit.*, f.kSecReturnData.* }, &.{ f.kSecMatchLimitOne.*, f.kCFBooleanTrue.* });
             defer f.CFRelease(one);
@@ -477,14 +391,6 @@ test "the Keychain in memory keeps, replaces, removes and lists items, and its p
     m.refuse_writes = true;
     try testing.expectError(error.Unavailable, k.put("c", "x"));
     try testing.expectError(error.Unavailable, k.put("", "x"));
-}
-
-test "on a Mac the frameworks open and every function and constant is found; nothing is asked of the Keychain" {
-    if (!sys.is_darwin) return error.SkipZigTest;
-    var f = try Frameworks.open();
-    defer f.close();
-    const s = try f.string(service);
-    f.CFRelease(s);
 }
 
 test "the account and data limits hold for every Keychain" {

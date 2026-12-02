@@ -17,6 +17,7 @@ const drivers = @import("drivers");
 const client_mod = @import("client");
 const support = @import("support");
 const recorder = @import("recorder");
+const receipts = @import("receipts");
 
 const api = engine.api;
 const sys = io.sys;
@@ -324,6 +325,27 @@ fn accepted(reply: api.Reply) !api.Accepted {
     };
 }
 
+fn holdsDigit(d: *const [1]u8, text: []const u8) bool {
+    return std.mem.indexOf(u8, text, d) != null;
+}
+
+/// A digit that no text of the engine's record holds.
+fn digitNoTextHolds(data: []const u8, history: api.HistoryId) ![1]u8 {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var buf: sys.PathBuf = undefined;
+    const dir = try sys.pathZ(&buf, "{s}/record/h{x:0>32}/engine", .{ data, @backingInt(history) });
+    var out: std.ArrayList(u8) = .empty;
+    _ = try recorder.query(arena, dir, 0, .{}, &out);
+    const lines = try receipts.parseLines(arena, out.items);
+    for ("123456789") |c| {
+        const d: [1]u8 = .{c};
+        if (!receipts.anyString(lines, &d, holdsDigit)) return d;
+    }
+    return error.TestUnexpectedResult;
+}
+
 test "a secret's value is in no file, snapshot, event, record line or export" {
     var tmp = try support.TmpDir.make("auth-canary");
     defer tmp.remove();
@@ -349,8 +371,11 @@ test "a secret's value is in no file, snapshot, event, record line or export" {
     _ = try accepted(try cl.call(&.{ .secrets = .{ .attach = .{ .secret = secret, .computer = main, .env_var = try api.EnvVar.init("GITHUB_TOKEN") } } }));
     try support.waitIdle(tmp.path());
     // Short values, such as a digit or a word of the record's own, are taken out of text from
-    // outside and never out of a line's keys, numbers, words or hashes.
-    for ([_][2][]const u8{ .{ "digit", "1" }, .{ "word", "fact" } }) |sv| {
+    // outside and never out of a line's keys, numbers, words or hashes. The digit is one no text
+    // of the record holds yet, as the path of the program that called: `secrets.add` refuses a
+    // value the record already holds (`secret-values-v2`).
+    const digit = try digitNoTextHolds(tmp.path(), r.engine.state().history);
+    for ([_][2][]const u8{ .{ "digit", &digit }, .{ "word", "fact" } }) |sv| {
         var h2: api.SecretHosts = .{};
         try h2.append(try api.Host.init("pypi.org"));
         _ = try accepted(try cl.call(&.{ .secrets = .{ .add = .{ .name = try api.SecretName.init(sv[0]), .allowed_hosts = h2, .value = try api.SecretValue.init(sv[1]) } } }));

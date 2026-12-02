@@ -10,6 +10,8 @@ pub const sim_sys = @import("sim_sys.zig");
 pub const default_data = @import("default_data.zig");
 pub const printable = @import("printable.zig");
 pub const keychain = @import("keychain.zig");
+pub const macos = @import("macos.zig");
+pub const peer_auth = @import("peer_auth.zig");
 
 test {
     _ = sys;
@@ -19,4 +21,6 @@ test {
     _ = default_data;
     _ = printable;
     _ = keychain;
+    _ = macos;
+    _ = peer_auth;
 }

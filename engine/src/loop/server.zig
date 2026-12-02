@@ -152,6 +152,10 @@ const Conn = struct {
     /// The peer ended its side between two frames while answers were still waiting: nothing more
     /// is read, what is waiting is sent, and then the connection is closed.
     draining: bool = false,
+    /// Who the peer is, read from the kernel when the connection was taken, and whether the
+    /// engine's record says so yet.
+    caller: io.peer_auth.Identity = .{},
+    caller_recorded: bool = false,
 
     fn live(c: *const Conn) bool {
         return c.fd >= 0;
@@ -478,6 +482,7 @@ pub const Engine = struct {
             return;
         };
         slot.* = .{ .fd = fd, .in = in, .last_active_ns = now };
+        self.ops.peerIdentity(fd, &slot.caller);
         self.stats.add(.accepted, 1);
     }
 
@@ -685,6 +690,22 @@ pub const Engine = struct {
     /// A register or a mutating request: the runtime seals, validates, guards and applies it,
     /// and answers the caller only once it is durable.
     fn call(self: *Engine, c: *Conn, msg: *const socket.Message) RunError!void {
+        // Who calls is in the record before the first input of the connection is.
+        if (!c.caller_recorded) {
+            const wall = self.ops.wallNs() catch |err| switch (err) {
+                error.ClockFailed => return error.ClockFailed,
+            };
+            self.rt.recording.recordCaller(wall, msg.header.session, &c.caller) catch |err| switch (err) {
+                error.WriteFailed => return error.WriteFailed,
+                // No memory to write who calls: the call is not taken, and its client tries
+                // again.
+                error.OutOfMemory => {
+                    self.stats.add(.closed_out_of_memory, 1);
+                    return self.closeConn(c);
+                },
+            };
+            c.caller_recorded = true;
+        }
         try self.rt.call(self.opts.origin, msg.header, msg.body, CallSink{ .engine = self, .c = c, .msg = msg });
     }
 
