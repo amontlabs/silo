@@ -25,8 +25,7 @@ Recommended: permanent checks in Zig, plus mandatory throwaway TLA+ trials befor
 An agent's part, 2 December 2026, from `research/2026-12-01-linux-vm-tla-counter-audit`,
 `research/2026-12-01-boundary-oauth-tla-counter-audit`,
 `research/2026-12-01-tools-governance-ci-keychain-audit` and
-`research/2026-12-01-governance-workshop-wave3-counter-audit` (on their audit branches, not yet on
-`main`). Four gaps in what a trial must pass, each found on a real trial:
+`research/2026-12-01-governance-workshop-wave3-counter-audit`. Four gaps in what a trial must pass, each found on a real trial:
 
 - "Every operation ends" passed for a protocol that fails every start. Add a second liveness
   property: with no fault, the operation succeeds.

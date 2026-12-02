@@ -34,8 +34,7 @@ receipts with promptable audits over the differentiated log of facts, reports an
 ## Audit notes (December 2026)
 
 An agent's part, 2 December 2026, from `research/2026-12-01-books-balance-receipts-tla-audit` and
-`research/2026-12-01-punchhole-thinning-and-wave3c-counter-tla` (on their audit branches, not yet on
-`main`). The build requirements are in `receipts-of-work`'s audit notes.
+`research/2026-12-01-punchhole-thinning-and-wave3c-counter-tla`. The build requirements are in `receipts-of-work`'s audit notes.
 
 - "between any two checkpoints of a computer": after a restore, two checkpoints of one computer can
   sit on two branches, `#2` saved before the restore and `#3` taken after going back to `#1`.

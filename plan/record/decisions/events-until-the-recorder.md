@@ -42,8 +42,7 @@ Silo is built, so agents may take it once the entries it needs are taken (`owner
 
 ## Audit notes (December 2026)
 
-An agent's part, 2 December 2026, from `research/2026-12-01-server-socket-oom-and-cross-stack-audit`
-(on its audit branch, not yet on `main`). This answer is one way to keep
+An agent's part, 2 December 2026, from `research/2026-12-01-server-socket-oom-and-cross-stack-audit`. This answer is one way to keep
 `inputs-never-stop-the-engine`: when writing an input's record line fails for memory, the record
 catches up later from the last event it acknowledged, and the loop goes on. As built, one failed
 allocation while writing a record line stops the engine for every client.

@@ -27,8 +27,7 @@ feature `importing-an-extension`.
 
 ## Audit notes (December 2026)
 
-An agent's part, 2 December 2026, from `research/2026-12-01-rules-precautions-extensions-tla-audit`
-(on its audit branch, not yet on `main`). An extension can act between its wakes. On its first wake,
+An agent's part, 2 December 2026, from `research/2026-12-01-rules-precautions-extensions-tla-audit`. An extension can act between its wakes. On its first wake,
 its command starts a loop in its computer that calls `protect: pause` on main every minute. Each
 call comes from the extension's computer over its channel, which is all this answer checks, so each
 is taken, and what you see of its wakes is not what makes it act (TLC). Proposed, added: "The engine

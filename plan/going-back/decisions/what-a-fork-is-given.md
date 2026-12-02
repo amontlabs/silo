@@ -29,8 +29,7 @@ finding is in the notes of `code-leaves-through-git`.
 ## Audit notes (December 2026)
 
 An agent's part, 2 December 2026, from
-`research/2026-12-02-wave4e-counter-and-recipes-security-audit` (on its audit branch, not yet on
-`main`). main holds your late yes for a push. You fork main to try something. Both main's agent and
+`research/2026-12-02-wave4e-counter-and-recipes-security-audit`. main holds your late yes for a push. You fork main to try something. Both main's agent and
 the fork's copy of it send the push, and both are forwarded (TLC, 8 states). "A fork never has more
 than its parent" does not forbid it, since a copy of a yes is not more. Proposed, added: "A fork
 starts with no ask, no answer and no late yes of its parent; a request from the fork is asked about

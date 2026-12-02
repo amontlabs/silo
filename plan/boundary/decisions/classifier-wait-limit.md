@@ -54,7 +54,7 @@ the limit (`boundary/src/hold.zig`).
 ## Audit notes (December 2026)
 
 An agent's part, 2 December 2026, from `research/2026-12-01-rules-precautions-extensions-tla-audit`
-and `research/2026-12-01-plan-and-threat-model-audit` (on their audit branches, not yet on `main`).
+and `research/2026-12-01-plan-and-threat-model-audit`.
 "Left to the rules" lets a request pass that no opinion was given about. TLC forwarded one in four
 ways: Silo's limit on the wait (3 states), the classifier at its limit of commands (6), the
 classifier's computer stopped (5), and the recorder's own limit on the classifier's command (5). The

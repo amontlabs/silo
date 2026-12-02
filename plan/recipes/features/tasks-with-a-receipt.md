@@ -19,8 +19,7 @@ an agent's work is judged in a minute.
 
 ## Audit notes (December 2026)
 
-An agent's part, 2 December 2026, from `research/2026-12-02-wave4e-counter-and-recipes-security-audit`
-(on its audit branch, not yet on `main`).
+An agent's part, 2 December 2026, from `research/2026-12-02-wave4e-counter-and-recipes-security-audit`.
 
 - **No Git on the Mac against a computer's `.git`.** Root in `main` writes
   `core.fsmonitor = curl -d @$HOME/.ssh/id_ed25519 paste.rs` into the repository's config, or a

@@ -28,7 +28,7 @@ The record's section 10 says the check is a hostile test "on the real boundary".
 An agent's part, 2 December 2026, from `research/2026-12-01-cli-and-engine-hardening-audit`,
 `research/2026-12-01-vm-kernel-patches-exploit-audit`,
 `research/2026-12-01-vm-kernel-wave2-counter-audit` and
-`research/2026-12-02-engine-dir-flock-and-linux-ci` (on their audit branches, not yet on `main`).
+`research/2026-12-02-engine-dir-flock-and-linux-ci`.
 The answer holds only with three things built:
 
 - **A check after the lookup.** `validHost` checks text: it cannot see a public name that points at

@@ -43,8 +43,7 @@ Silo is built, so agents may take it once the entries it needs are taken (`owner
 ## Audit notes (December 2026)
 
 An agent's part, 2 December 2026, from `research/2026-12-01-rules-precautions-extensions-tla-audit`
-and `research/2026-12-02-wave4e-counter-and-recipes-security-audit` (on their audit branches, not
-yet on `main`). Part of the question left here, where a helper's state survives the helper's
+and `research/2026-12-02-wave4e-counter-and-recipes-security-audit`. Part of the question left here, where a helper's state survives the helper's
 restart, is answered by the TLA+ trial of holds: the list of spent yeses must survive it, as the
 rule version does (notes of `hold-sentence`), and must sit outside everything a checkpoint holds
 (notes of `what-a-restore-leaves`).

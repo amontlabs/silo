@@ -68,8 +68,7 @@ whoever builds it.
 
 ## Audit notes (December 2026)
 
-An agent's part, 2 December 2026, from `research/2026-12-01-sys-simsys-driver-wave4-audit` (on its
-audit branch, not yet on `main`). An observation that changes the state cannot be refused. The
+An agent's part, 2 December 2026, from `research/2026-12-01-sys-simsys-driver-wave4-audit`. An observation that changes the state cannot be refused. The
 driver refuses one when its 64 places are full, on the ground that a program inside may ask again.
 That holds for a link a program asked for. It does not hold for the driver's own report that a
 one-shot callback port ended: no program sends it again, and the port stays open in the state.

@@ -80,8 +80,7 @@ volume. Loads are inputs, not measurements.
 
 An agent's part, 2 December 2026, from `research/2026-12-01-macos-security-and-apfs-live-probes`,
 `research/2026-12-01-punchhole-thinning-and-wave3c-counter-tla` and
-`research/2026-12-01-checkpoints-durability-tla-and-audit` (on their audit branches, not yet on
-`main`). Three cases measured on APFS that "writes in a computer fail as on a full disk" leaves out:
+`research/2026-12-01-checkpoints-durability-tla-and-audit`. Three cases measured on APFS that "writes in a computer fail as on a full disk" leaves out:
 
 - A fork's disk is a clone. On a full volume, its write to a block it still shares with its parent
   returns success, and the error comes at the flush, which ext4 takes as an I/O error of its

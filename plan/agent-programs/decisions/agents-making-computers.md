@@ -32,8 +32,7 @@ No answer is put forward. How the agent's work there reaches the user is
 
 ## Audit notes (December 2026)
 
-An agent's part, 2 December 2026, from `research/2026-12-02-traffic-denial-login-ssh-tla-audit` (on
-its audit branch, not yet on `main`). Four gaps, from a model of the `silo` command inside a
+An agent's part, 2 December 2026, from `research/2026-12-02-traffic-denial-login-ssh-tla-audit`. Four gaps, from a model of the `silo` command inside a
 computer:
 
 - Count every computer an agent made, running or stopped, and its disk, against a limit.

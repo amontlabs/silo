@@ -54,8 +54,7 @@ on polarzero's M4 Max:
 
 An agent's part, 2 December 2026, from `research/2026-12-01-checkpoints-durability-tla-and-audit`,
 `research/2026-12-01-macos-security-and-apfs-live-probes` and
-`research/2026-12-01-punchhole-thinning-and-wave3c-counter-tla` (on their audit branches, not yet on
-`main`). Measured on APFS: on a full volume, a write to a block a clone shares, and the
+`research/2026-12-01-punchhole-thinning-and-wave3c-counter-tla`. Measured on APFS: on a full volume, a write to a block a clone shares, and the
 `F_FULLFSYNC` that commits a checkpoint, can both fail with `ENOSPC` at the flush after the write
 itself returned success. Both count as failures. After a punch frees space on a strictly full
 volume, the first write that needed a block failed in every run, so the engine retries an `ENOSPC`

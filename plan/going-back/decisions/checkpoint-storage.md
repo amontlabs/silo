@@ -64,8 +64,7 @@ compressed.
 
 An agent's part, 2 December 2026, from
 `research/2026-12-02-boundary-and-storage-wave5-counter-audit` and
-`research/2026-12-01-checkpoints-durability-tla-and-audit` (on their audit branches, not yet on
-`main`). "Removed whole or not at all" has a case at creation too. When the folder flush of a new
+`research/2026-12-01-checkpoints-durability-tla-and-audit`. "Removed whole or not at all" has a case at creation too. When the folder flush of a new
 delta fails with `ENOSPC`, its files stay and the moment never happened, and the same request sent
 again is answered as a checkpoint that holds nothing. Proposed: "A delta that exists and is not the
 open one belongs to a checkpoint that failed: it is removed, and the request is made again."

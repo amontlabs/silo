@@ -58,7 +58,7 @@ Agents' research of 24 November 2026, from the products' own documentation.
 
 An agent's part, 2 December 2026, from `research/2026-12-01-boundary-wave3-hardening`,
 `research/2026-12-01-vm-kernel-patches-exploit-audit` and
-`research/2026-12-01-boundary-parsers-exploit-audit` (on their audit branches, not yet on `main`).
+`research/2026-12-01-boundary-parsers-exploit-audit`.
 Three cases the answer does not settle:
 
 - **A proxy in fake-IP mode.** Surge, ClashX and similar tools answer every lookup on the Mac with

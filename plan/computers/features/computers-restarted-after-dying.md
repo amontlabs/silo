@@ -18,7 +18,7 @@ Recommended: build it. Main is meant to last, and it should outlast a crash.
 ## Audit notes (December 2026)
 
 An agent's part, 2 December 2026, from `research/2026-12-01-linux-vm-hostile-design-and-tla` and
-`research/2026-12-01-linux-vm-tla-counter-audit` (on their audit branches).
+`research/2026-12-01-linux-vm-tla-counter-audit`.
 
 - The core cannot hear yet that a computer stopped by itself; that observation is built with
   `computers-linux-main-on-a-mac` (its audit notes).

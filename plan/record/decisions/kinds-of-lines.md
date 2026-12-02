@@ -101,8 +101,7 @@ holds the fixed kinds and its verifier refuses any other.
 
 An agent's part, 2 December 2026, from `research/2026-12-01-plan-and-threat-model-audit`,
 `research/2026-12-01-engine-wave3-counter-and-integration`, `research/2026-12-01-mac-app-wave2-deep-audit`
-and `research/2026-12-01-rules-precautions-extensions-tla-audit` (on their audit branches, not yet
-on `main`). "Fixed by its source and never by its kind" holds in the plan only. The recorder's
+and `research/2026-12-01-rules-precautions-extensions-tla-audit`. "Fixed by its source and never by its kind" holds in the plan only. The recorder's
 `append` takes `is` from its caller; the engine, the command and the app all read `is`; the property
 `report-never-stored-as-fact` is checked by `types`, and the type allows it. Proposed: three kinds of
 source in the type (an engine event, something outside the computer, something inside it), `append`

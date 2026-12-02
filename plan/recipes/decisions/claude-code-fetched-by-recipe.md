@@ -28,7 +28,6 @@ for the design record of 18 and 19 November 2026).
 ## Audit notes (December 2026)
 
 An agent's part, 2 December 2026, from
-`research/2026-12-02-wave4e-counter-and-recipes-security-audit` (on its audit branch, not yet on
-`main`). With recipes built inside a computer made for the build (notes of `nix-under-recipes`),
+`research/2026-12-02-wave4e-counter-and-recipes-security-audit`. With recipes built inside a computer made for the build (notes of `nix-under-recipes`),
 "When Silo builds the recipe on the Mac" should read "When Silo builds the recipe": a recipe built
 on the Mac runs, as you, Nix that an agent in main may have written.

@@ -20,7 +20,6 @@ same function is the next step.
 
 ## Audit notes (December 2026)
 
-An agent's part, 2 December 2026, from `research/2026-12-01-vm-kernel-patches-exploit-audit` (on its
-audit branch, not yet on `main`). Patch `0003` passed its tests and still read guest memory twice,
+An agent's part, 2 December 2026, from `research/2026-12-01-vm-kernel-patches-exploit-audit`. Patch `0003` passed its tests and still read guest memory twice,
 so root rewrote the buffer between the write and the hook's read. The review should also ask: is any
 guest buffer read more than once, and is any host allocation sized by a value the guest sets?

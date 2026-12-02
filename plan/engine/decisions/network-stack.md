@@ -382,8 +382,7 @@ loopback services, Wi-Fi/Ethernet, direct link and Tailscale).
 
 An agent's part, 2 December 2026, from `research/2026-12-01-linux-vm-hostile-design-and-tla`,
 `research/2026-12-01-vm-kernel-patches-exploit-audit`, `research/2026-12-01-vm-kernel-wave2-counter-audit`
-and `research/2026-12-01-boundary-parsers-exploit-audit` (on their audit branches, not yet on
-`main`). The build requirements are in `computers-linux-main-on-a-mac`'s audit notes.
+and `research/2026-12-01-boundary-parsers-exploit-audit`. The build requirements are in `computers-linux-main-on-a-mac`'s audit notes.
 
 - "a stack restart restores the computer's network" must also restore the mode: a gvproxy started
   again with its first arguments reopens a closed computer. Proposed: "gvproxy ends with its

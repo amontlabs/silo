@@ -65,8 +65,7 @@ also pins,".
 
 ## Audit notes (December 2026)
 
-An agent's part, 2 December 2026, from `research/2026-12-01-vm-kernel-wave2-counter-audit` (on its
-audit branch, not yet on `main`). With the root filesystem on `/dev/vda1`,
+An agent's part, 2 December 2026, from `research/2026-12-01-vm-kernel-wave2-counter-audit`. With the root filesystem on `/dev/vda1`,
 `CONFIG_BLK_DEV_WRITE_MOUNTED=n` still leaves `/dev/vda` writable, and in a run root wrote through
 it a journal transaction that the journal tap took for the kernel's. The image should put the root
 filesystem on the whole disk, or keep partition 1 alone as the computer's disk, with that option set

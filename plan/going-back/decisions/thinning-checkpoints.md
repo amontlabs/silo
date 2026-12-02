@@ -158,8 +158,7 @@ An agent's part, 2 December 2026, from `research/2026-12-01-storage-parsers-wave
 `research/2026-12-01-punchhole-thinning-and-wave3c-counter-tla`,
 `research/2026-12-01-checkpoints-durability-tla-and-audit`,
 `research/2026-12-01-macos-security-and-apfs-live-probes` and
-`research/2026-12-02-boundary-and-storage-wave5-counter-audit` (on their audit branches, not yet on
-`main`). Removing a checkpoint in the middle by merging its delta into the one before needs free
+`research/2026-12-02-boundary-and-storage-wave5-counter-audit`. Removing a checkpoint in the middle by merging its delta into the one before needs free
 space up to the size of both deltas, so it fails on a full disk. The case: a restore at 09:00 keeps
 its save, the older checkpoints go one by one, and at 15:00 the disk is at 2 GB, every checkpoint
 left is in the middle, and each removal fails with `ENOSPC`. Proposed: a checkpoint is removed by

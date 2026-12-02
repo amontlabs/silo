@@ -28,7 +28,7 @@ It rests on `logins`, which is open. It may be too early to be a feature.
 ## Audit notes (December 2026)
 
 An agent's part, 2 December 2026. A TLA+ trial of logins in forks and restores
-(`research/2026-12-02-traffic-denial-login-ssh-tla-audit`, on its audit branch, not yet on `main`)
+(`research/2026-12-02-traffic-denial-login-ssh-tla-audit`)
 found that a login leaves through the disk's bytes, not only its files:
 
 - A login file removed from a fork's copy stays in its freed blocks, and each renewal that rewrote

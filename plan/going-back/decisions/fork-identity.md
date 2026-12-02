@@ -91,8 +91,7 @@ the same install image should get a password of its own at its first start.
 ## Audit notes (December 2026)
 
 An agent's part, 2 December 2026, from
-`research/2026-12-02-wave4e-counter-and-recipes-security-audit` (on its audit branch, not yet on
-`main`). The same holds for computers made from one recipe: two task computers made from it start
+`research/2026-12-02-wave4e-counter-and-recipes-security-audit`. The same holds for computers made from one recipe: two task computers made from it start
 with the same `machine-id` and SSH host keys. The disk Silo keeps for a recipe holds no machine
 identifier, host keys or random seed, and each computer made from it gets its own, as a fork does
 (notes of `made-from-a-recipe`).

@@ -47,7 +47,7 @@ Agents' research of 24 November 2026.
 ## Audit notes (December 2026)
 
 An agent's part, 2 December 2026, from `research/2026-12-02-traffic-denial-login-ssh-tla-audit` and
-`research/2026-12-01-plan-and-threat-model-audit` (on their audit branches, not yet on `main`). Two
+`research/2026-12-01-plan-and-threat-model-audit`. Two
 cases:
 
 - In an open computer, a web fetch the provider ran had run before its block reached the boundary.

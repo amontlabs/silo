@@ -127,8 +127,7 @@ Each is a field for the program's data file (`agent-program-data-file`).
 
 ## Audit notes (December 2026)
 
-An agent's part, 2 December 2026, from `research/2026-12-02-traffic-denial-login-ssh-tla-audit` (on
-its audit branch, not yet on `main`). Two parts of the answer fail in a TLA+ model of logins:
+An agent's part, 2 December 2026, from `research/2026-12-02-traffic-denial-login-ssh-tla-audit`. Two parts of the answer fail in a TLA+ model of logins:
 
 - "Made without the sign-ins" has to mean the bytes, not the file. Zeroing the file leaves earlier
   versions in the free blocks of the copy, and an earlier refresh token used in the fork revokes

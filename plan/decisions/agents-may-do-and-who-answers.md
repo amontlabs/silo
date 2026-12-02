@@ -23,8 +23,7 @@ Recommended: the app or Touch ID. It is polarzero's call, because it adds a prom
 ## Audit notes (December 2026)
 
 An agent's part, 2 December 2026, from `research/2026-12-01-plan-and-threat-model-audit` and
-`research/2026-12-01-macos-security-and-apfs-live-probes` (on their audit branches, not yet on
-`main`). A compromised VS Code remote, or an agent running on your Mac, runs `silo links approve 7`
+`research/2026-12-01-macos-security-and-apfs-live-probes`. A compromised VS Code remote, or an agent running on your Mac, runs `silo links approve 7`
 and `silo network set-mode c1 open`. The command files both as granting, and the engine takes both
 as yours: it authenticates by Unix user only and records no program. This answer says "never by a
 command", is not taken, and the built `silo` command answers links. No check of a signature can tell

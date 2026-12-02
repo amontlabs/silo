@@ -23,8 +23,7 @@ by hand, and .gitignore is where people already say what stays out.
 ## Audit notes (December 2026)
 
 An agent's part, 2 December 2026, from
-`research/2026-12-02-wave4e-counter-and-recipes-security-audit` (on its audit branch, not yet on
-`main`). Root in main sets `core.fsmonitor` in the repository's config to a command that sends your
+`research/2026-12-02-wave4e-counter-and-recipes-security-audit`. Root in main sets `core.fsmonitor` in the repository's config to a command that sends your
 SSH key to a paste site, then asks for a test. If Silo makes the commit with Git on the Mac, the
 command runs as you. Proposed, added: "Silo makes the commit with its own reader of the checkpoint's
 files and of Git's format. It runs no program the repository names, follows no link out of the

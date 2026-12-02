@@ -21,8 +21,7 @@ names is never switched on without your yes.
 
 ## Audit notes (December 2026)
 
-An agent's part, 2 December 2026, from `research/2026-12-02-wave4e-counter-and-recipes-security-audit`
-(on its audit branch, not yet on `main`).
+An agent's part, 2 December 2026, from `research/2026-12-02-wave4e-counter-and-recipes-security-audit`.
 
 - Any agent in `main` can edit the repository's recipe, and an agent's "test my changes" makes Silo
   build it. The build runs inside a computer made for it (`made-from-a-recipe`'s audit notes).

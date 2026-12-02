@@ -122,8 +122,7 @@ An agent's part, 27 November 2026. These reports bear on this entry, and its not
 
 An agent's part, 2 December 2026, from `research/2026-12-01-boundary-secrets-links-tla-and-audit`,
 `research/2026-12-01-boundary-parsers-exploit-audit`, `research/2026-12-01-linux-vm-hostile-design-and-tla`
-and `research/2026-12-02-engine-dir-flock-and-linux-ci` (on their audit branches, not yet on
-`main`). The build requirements are in `open-limited-or-closed`'s audit notes.
+and `research/2026-12-02-engine-dir-flock-and-linux-ci`. The build requirements are in `open-limited-or-closed`'s audit notes.
 
 - "Opening or closing is one step" does not say when the step is in force. The built core reports
   it in force on any "done" of the driver, and leaves the computer wider when the driver fails.

@@ -19,8 +19,7 @@ have a reason to doubt, and nothing else depends on it.
 
 ## Audit notes (December 2026)
 
-An agent's part, 2 December 2026, from `research/2026-12-02-traffic-denial-login-ssh-tla-audit` (on
-its audit branch, not yet on `main`). A program's own account, such as Codex's report of what a
+An agent's part, 2 December 2026, from `research/2026-12-02-traffic-denial-login-ssh-tla-audit`. A program's own account, such as Codex's report of what a
 script ran (`code-mode-calls-reported`), is written by a program a model drives, and a model can make
 it misreport a call (TLC, 9 states). It is compared with the processes and writes of the kernel
 ring (`processes-in-the-record`), and a difference goes to `account-mismatch-precaution`.

@@ -20,8 +20,7 @@ record of what happened must not be rewound.
 
 An agent's part, 2 December 2026, from
 `research/2026-12-02-wave4e-counter-and-recipes-security-audit` and
-`research/2026-12-02-traffic-denial-login-ssh-tla-audit` (on their audit branches, not yet on
-`main`). Two things the computer's helper or disk holds must stay as they are now:
+`research/2026-12-02-traffic-denial-login-ssh-tla-audit`. Two things the computer's helper or disk holds must stay as they are now:
 
 - **Asks and answers.** At 15:00 an agent's charge is held and you say yes; the helper forwards it.
   At 15:00:01 you restore main to 14:59. The restore puts back the helper's record from before the

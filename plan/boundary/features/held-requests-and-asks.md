@@ -30,8 +30,7 @@ It is large: it needs 15 decisions. Cutting it would leave a hold with no limit,
 An agent's part, 2 December 2026. A TLA+ trial of rules, holds and answers
 (`research/2026-12-01-rules-precautions-extensions-tla-audit`) and a counter-trial
 (`research/2026-12-02-wave4e-counter-and-recipes-security-audit`) found that deciding one request
-from a set of rules holds, and that what travels around it does not yet. The reports are on their
-audit branches, not yet on `main`. TLC prints a counterexample with any of these off:
+from a set of rules holds, and that what travels around it does not yet. TLC prints a counterexample with any of these off:
 
 1. A yes, a copy joined to it and a late yes match on computer, host, method, path and body hash. A
    client's request id only links copies that already have the same hash. Case: you allow a held

@@ -47,8 +47,7 @@ growing catalogs such as checkpoints and record segments in bounded on-disk stor
 An agent's part, 2 December 2026, from
 `research/2026-12-01-server-socket-oom-and-cross-stack-audit`,
 `research/2026-12-01-engine-crypto-sim-sourcecheck-audit` and
-`research/2026-12-01-engine-unified-hardening-and-counter-4a-4c` (on their audit branches, not yet
-on `main`). Three points:
+`research/2026-12-01-engine-unified-hardening-and-counter-4a-4c`. Three points:
 
 - With the recorder allowed to allocate under a cap, one failed allocation while writing an input's
   record line stops the engine for every client, against `inputs-never-stop-the-engine`. Proposed:

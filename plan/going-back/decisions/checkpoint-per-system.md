@@ -254,8 +254,7 @@ libkrun up to 279,464 pieces).
 ## Audit notes (December 2026)
 
 An agent's part, 2 December 2026, from `research/2026-12-01-checkpoints-durability-tla-and-audit` and
-`research/2026-12-01-macos-security-and-apfs-live-probes` (on their audit branches, not yet on
-`main`). The build rules are in `checkpoints-taken-on-their-own`'s audit notes. Three sentences of the
+`research/2026-12-01-macos-security-and-apfs-live-probes`. The build rules are in `checkpoints-taken-on-their-own`'s audit notes. Three sentences of the
 answer need changing, which is polarzero's:
 
 - "A checkpoint's moment is a pointer swap between two hook calls (under 1 µs)." The swap is, but a

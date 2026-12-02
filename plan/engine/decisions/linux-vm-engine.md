@@ -440,7 +440,7 @@ computer's own virtual disk was measured against native Mac APFS instead.
 
 An agent's part, 2 December 2026, from `research/2026-12-01-vm-kernel-patches-exploit-audit`,
 `research/2026-12-01-vm-kernel-wave2-counter-audit` and
-`research/2026-12-01-linux-vm-hostile-design-and-tla` (on their audit branches, not yet on `main`).
+`research/2026-12-01-linux-vm-hostile-design-and-tla`.
 The list of Silo's libkrun patches gains three changes:
 
 - Patch `0003` copies each written piece once into a bounce buffer of at most 1 MiB, instead of

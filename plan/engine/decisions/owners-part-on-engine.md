@@ -30,8 +30,7 @@ the opinionated ones go to polarzero.
 ## Audit notes (December 2026)
 
 An agent's part, 2 December 2026, from `research/2026-12-01-tools-governance-ci-keychain-audit` and
-`research/2026-12-01-governance-workshop-wave3-counter-audit` (on their audit branches, not yet on
-`main`). Three ways past polarzero's part remain after the governance fixes:
+`research/2026-12-01-governance-workshop-wave3-counter-audit`. Three ways past polarzero's part remain after the governance fixes:
 
 - **A commit subject anyone can type.** An agent commits `Owner: take agents-decide` with a decision
   that sets a principle, and the merge gate passes. Proposed: polarzero signs verdict commits with

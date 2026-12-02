@@ -90,7 +90,7 @@ compaction, and record an opinion when a constraint disappears or is broken afte
 ## Audit notes (December 2026)
 
 An agent's part, 2 December 2026, from `research/2026-12-01-rules-precautions-extensions-tla-audit`
-and `research/2026-12-01-plan-and-threat-model-audit` (on their audit branches, not yet on `main`).
+and `research/2026-12-01-plan-and-threat-model-audit`.
 The Audit extension wakes on new lines of the record and gives an opinion on them. Its opinion tool's
 use is itself a line, so without the filter in the audit notes of `extension-that-protects` it wakes
 itself for ever, and each wake is a model call billed to your key. The computer it watches also

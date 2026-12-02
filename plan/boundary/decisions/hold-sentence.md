@@ -74,7 +74,7 @@ on the agent waiting well.
 
 An agent's part, 2 December 2026, from `research/2026-12-01-rules-precautions-extensions-tla-audit`,
 `research/2026-12-02-wave4e-counter-and-recipes-security-audit` and
-`research/2026-12-01-plan-and-threat-model-audit` (on their audit branches, not yet on `main`). Five
+`research/2026-12-01-plan-and-threat-model-audit`. Five
 cases the answer must settle before it is built, each checked with TLC:
 
 - **A rule written while a request is held.** At 23:00 an agent's `git push --force` to main is

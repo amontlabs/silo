@@ -39,8 +39,7 @@ can remove the save two hours later, while it is the only copy of the work the r
 ## Audit notes (December 2026)
 
 An agent's part, 2 December 2026, from `research/2026-12-01-checkpoints-durability-tla-and-audit`
-and `research/2026-12-01-books-balance-receipts-tla-audit` (on their audit branches, not yet on
-`main`). With checkpoints kept as deltas, the save is a moment like any other, and it holds the disk
+and `research/2026-12-01-books-balance-receipts-tla-audit`. With checkpoints kept as deltas, the save is a moment like any other, and it holds the disk
 as it was before the restore only once the blocks the restore changes are copied into its delta and
 flushed before the swap: TLC lost the save in 16 states without it. It also costs space: the changed
 blocks are held twice, in the save's delta and in the restored disk, until the old disk file is

@@ -94,8 +94,7 @@ at event 69.
 An agent's part, 2 December 2026, from `research/2026-12-01-plan-and-threat-model-audit`,
 `research/2026-12-01-macos-security-and-apfs-live-probes`,
 `research/2026-12-01-wire-abi-codec-wave4-audit`, `research/2026-12-01-cli-and-engine-hardening-audit`,
-`research/2026-12-01-server-capi-export-wave2-audit` and `research/2026-12-01-unified-engine-torture-test`.
-The reports are on their audit branches, not yet on `main`. The command is built; these are what
+`research/2026-12-01-server-capi-export-wave2-audit` and `research/2026-12-01-unified-engine-torture-test`. The command is built; these are what
 its next changes have to handle.
 
 - **Any program of your Mac user is "you".** A compromised editor's remote server, or an agent

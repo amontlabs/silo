@@ -92,7 +92,6 @@ polarzero's Mac, found what follows (`research/2026-12-01-boundary-secrets-links
 `research/2026-12-01-boundary-oauth-tla-counter-audit`,
 `research/2026-12-01-macos-security-and-apfs-live-probes`,
 `research/2026-12-01-sys-simsys-driver-wave4-audit`, `research/2026-12-01-plan-and-threat-model-audit`).
-The reports are on their audit branches, not yet on `main`.
 
 **The listener on your Mac.**
 

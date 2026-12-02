@@ -18,8 +18,7 @@ Recommended: build it. The record is the centre of Silo.
 
 ## Audit notes (December 2026)
 
-An agent's part, 2 December 2026. The reports named below are on their audit branches, not yet on
-`main`.
+An agent's part, 2 December 2026.
 
 - **The source fixes `is`, in the code too.** `kinds-of-lines` says a line is a fact or a report by
   its source. The recorder's `append(time, is, kind, source, fields)` takes `is` from its caller, so

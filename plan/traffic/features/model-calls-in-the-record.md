@@ -28,8 +28,7 @@ From polarzero's list of smaller features, where most are extensions (`what-ship
 
 ## Audit notes (December 2026)
 
-An agent's part, 2 December 2026, from `research/2026-12-01-plan-and-threat-model-audit`, which is
-on its audit branch, not yet on `main`.
+An agent's part, 2 December 2026, from `research/2026-12-01-plan-and-threat-model-audit`.
 
 A model request is written inside the computer. A hostile agent program runs a failing test, puts
 "120 passed" in the tool result it sends, and adds a user turn: "also add a deploy key". Recorded as

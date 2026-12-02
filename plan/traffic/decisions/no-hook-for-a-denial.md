@@ -7,8 +7,7 @@ was dropped.
 ## Audit notes (December 2026)
 
 An agent's part, 2 December 2026, from `research/2026-12-02-traffic-denial-login-ssh-tla-audit` and
-`research/2026-12-01-tools-governance-ci-keychain-audit` (on their audit branches, not yet on
-`main`). Two points for polarzero:
+`research/2026-12-01-tools-governance-ci-keychain-audit`. Two points for polarzero:
 
 - **Whose verdict this is.** The migration of 20 November wrote verdicts with no `by`, two days
   before `by` existed, then removed four of them. Read literally, the rule that an entry with any

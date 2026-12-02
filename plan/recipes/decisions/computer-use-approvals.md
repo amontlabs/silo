@@ -38,6 +38,5 @@ That was not checked against those images, and it says nothing about the current
 ## Audit notes (December 2026)
 
 An agent's part, 2 December 2026, from
-`research/2026-12-02-wave4e-counter-and-recipes-security-audit` (on its audit branch, not yet on
-`main`). Added to the trial's questions: "No step of the recipe runs while System Integrity
+`research/2026-12-02-wave4e-counter-and-recipes-security-audit`. Added to the trial's questions: "No step of the recipe runs while System Integrity
 Protection is off, and each approval is bound to its app's code requirement."

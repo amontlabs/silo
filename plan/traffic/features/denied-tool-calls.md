@@ -22,7 +22,7 @@ by a network rule on GitHub, not at the tool call.
 
 An agent's part, 2 December 2026. A TLA+ trial of the denial window, the time from a precaution's
 denial of a tool call until the request that carries the call's result is forwarded
-(`research/2026-12-02-traffic-denial-login-ssh-tla-audit`, on its audit branch, not yet on `main`),
+(`research/2026-12-02-traffic-denial-login-ssh-tla-audit`),
 found that the mechanism of `denied-tool-call-mechanism` lets a denied call run, or tears an allowed
 one, in each of these cases. With the requirements below, TLC found no error.
 

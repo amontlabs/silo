@@ -261,8 +261,7 @@ compressed file with SIP on.
 An agent's part, 2 December 2026, from `research/2026-12-01-vm-kernel-wave2-counter-audit`,
 `research/2026-12-01-vm-kernel-patches-exploit-audit`, `research/2026-12-01-linux-vm-hostile-design-and-tla`,
 `research/2026-12-01-storage-parsers-wave3-hardening` and
-`research/2026-12-02-boundary-and-storage-wave5-counter-audit` (on their audit branches, not yet on
-`main`). The build requirements are in `file-changes-in-the-record`'s audit notes.
+`research/2026-12-02-boundary-and-storage-wave5-counter-audit`. The build requirements are in `file-changes-in-the-record`'s audit notes.
 
 - "each checksum-verified jbd2 commit" is a fact only if root cannot write the journal. Root can,
   through `/dev/vda`, and can read the checksum seed: a forged commit at the journal's head became

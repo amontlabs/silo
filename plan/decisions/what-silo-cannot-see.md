@@ -56,8 +56,7 @@ bad, which belongs to extensions and is never written as a fact. Which guesses s
 
 ## Audit notes (December 2026)
 
-An agent's part, 2 December 2026, from `research/2026-12-01-plan-and-threat-model-audit` (on its
-audit branch, not yet on `main`). The answer says "What Silo saw from outside is a fact" and then
+An agent's part, 2 December 2026, from `research/2026-12-01-plan-and-threat-model-audit`. The answer says "What Silo saw from outside is a fact" and then
 lists only what Silo did not see. The larger gap is what Silo saw and cannot vouch for: a request
 crosses the boundary, so it is a fact that it was sent, but every word in it was written inside. The
 list also leaves out what you typed over SSH, data hidden in traffic Silo reads, whose account

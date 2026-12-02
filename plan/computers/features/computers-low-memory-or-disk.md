@@ -21,8 +21,7 @@ Recommended: build it. The meters are facts Silo reads from outside, so it can a
 An agent's part, 2 December 2026, from `research/2026-12-01-macos-security-and-apfs-live-probes`,
 `research/2026-12-01-punchhole-thinning-and-wave3c-counter-tla`,
 `research/2026-12-01-checkpoints-durability-tla-and-audit` and
-`research/2026-12-01-plan-and-threat-model-audit`. The reports are on their audit branches, not yet
-on `main`.
+`research/2026-12-01-plan-and-threat-model-audit`.
 
 - On a full APFS volume, a write to a block that a fork's disk, a checkpoint or a local snapshot
   still shares is accepted by `pwrite` and fails with `ENOSPC` at the flush, while reads show the

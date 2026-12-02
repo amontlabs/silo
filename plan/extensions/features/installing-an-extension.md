@@ -28,8 +28,7 @@ Whether this is brought forward to be built with installing: the question is put
 
 ## Audit notes (December 2026)
 
-An agent's part, 2 December 2026, from `research/2026-12-01-rules-precautions-extensions-tla-audit`
-(on its audit branch, not yet on `main`).
+An agent's part, 2 December 2026, from `research/2026-12-01-rules-precautions-extensions-tla-audit`.
 
 A tool call takes effect only if nothing granted to the extension changed since the engine accepted
 it; otherwise it is refused, and the refusal is a fact. Case: you take `protect` back from a guard

@@ -167,7 +167,7 @@ reply, with no ids, cannot be told apart this way; that was not tried.
 ## Audit notes (December 2026)
 
 An agent's part, 2 December 2026, from `research/2026-12-02-traffic-denial-login-ssh-tla-audit` and
-`research/2026-12-01-plan-and-threat-model-audit` (on their audit branches, not yet on `main`).
+`research/2026-12-01-plan-and-threat-model-audit`.
 Cases the answer leaves open, from a TLA+ trial of the window in which a denied call is kept back:
 
 - **When the window ends.** In Google's format a result is matched by tool name, so any request with

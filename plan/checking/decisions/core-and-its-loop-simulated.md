@@ -30,8 +30,7 @@ The judge noted that "the loop that feeds it" left ambiguous whether the recorde
 
 ## Audit notes (December 2026)
 
-An agent's part, 2 December 2026, from `research/2026-12-01-sys-simsys-driver-wave4-audit` (on its
-audit branch, not yet on `main`). The simulated machine stops at the process. Four bugs of that
+An agent's part, 2 December 2026, from `research/2026-12-01-sys-simsys-driver-wave4-audit`. The simulated machine stops at the process. Four bugs of that
 audit sit at the edge it does not model: the descriptors a process starts with, a second process, a
 signal, the kind of file at a path. One made the engine refuse its own data after one failed write,
 and no simulator could show it, because the simulated system hands out descriptors from 3. Proposed,

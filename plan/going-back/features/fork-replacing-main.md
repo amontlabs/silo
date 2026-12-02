@@ -35,8 +35,7 @@ their spend and their links, and main's own go with the old main kept aside.
 
 ## Audit notes (December 2026)
 
-An agent's part, 2 December 2026, from `research/2026-12-02-traffic-denial-login-ssh-tla-audit` (on
-its audit branch, not yet on `main`). When the fork takes main's name, the SSH alias `main` means
+An agent's part, 2 December 2026, from `research/2026-12-02-traffic-denial-login-ssh-tla-audit`. When the fork takes main's name, the SSH alias `main` means
 another computer. In the same step, Silo closes any shared SSH connection for the alias, and rewrites
 the entry with the new computer's key and `known_hosts`. Otherwise a shared connection keyed by the
 alias still reaches the old main.

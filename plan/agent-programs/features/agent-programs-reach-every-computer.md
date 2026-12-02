@@ -19,8 +19,7 @@ work on another machine reads these settings.
 ## Audit notes (December 2026)
 
 An agent's part, 2 December 2026, from `research/2026-12-02-traffic-denial-login-ssh-tla-audit`,
-which builds on `research/2026-12-01-ssh-channels-and-plan-audit`. It is on its audit branch, not
-yet on `main`. An agent with sudo controls the computer's `sshd`, so the entry Silo writes and the
+which builds on `research/2026-12-01-ssh-channels-and-plan-audit`. An agent with sudo controls the computer's `sshd`, so the entry Silo writes and the
 check `silo proxy` makes have to hold against it.
 
 - **No password prompt.** The agent can refuse Silo's key and ask for keyboard-interactive sign-in

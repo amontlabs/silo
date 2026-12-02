@@ -34,8 +34,7 @@ can carry the change.
 ## Audit notes (December 2026)
 
 An agent's part, 2 December 2026, from `research/2026-12-01-rules-precautions-extensions-tla-audit`
-and `research/2026-12-02-wave4e-counter-and-recipes-security-audit` (on their audit branches, not
-yet on `main`). An extension's own lines wake it. The Audit extension of `said-compared-with-done`
+and `research/2026-12-02-wave4e-counter-and-recipes-security-audit`. An extension's own lines wake it. The Audit extension of `said-compared-with-done`
 wakes on new lines and gives an opinion, which is a new line. It needs no tool call to loop: its
 ended command, a refused call and a skipped wake are each a line, and with its computer stopped
 every wake is skipped and every skip wakes it, for ever (TLC printed that cycle). Two audit

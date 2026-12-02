@@ -220,7 +220,7 @@ User-Agent of a connection that worked.
 ## Audit notes (December 2026)
 
 An agent's part, 2 December 2026, from `research/2026-12-01-boundary-parsers-exploit-audit` and
-`research/2026-12-01-boundary-wave3-hardening` (on their audit branches, not yet on `main`).
+`research/2026-12-01-boundary-wave3-hardening`.
 
 - "Nothing reaches a host Silo reads unread": a WebSocket upgrade turns a read connection into a
   tunnel nobody reads. The decision says whether an upgrade on a read host is read frame by frame or

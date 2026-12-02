@@ -49,8 +49,7 @@ only it needs, and the 3 whose answer changes, have second opinions in the specs
 ## Audit notes (December 2026)
 
 An agent's part, 2 December 2026, from the audits of 1 and 2 December 2026. They checked this
-feature with TLA+ trials and attacked its prototypes as root inside the computer. Their reports are
-still on their audit branches, not on `main`; each is named by its folder under `research/`. What
+feature with TLA+ trials and attacked its prototypes as root inside the computer. Each report is named by its folder under `research/`. What
 follows has to be built in, or the computer breaks a property the plan already holds.
 
 **The engine, the helper and gvproxy.** Two TLA+ trials

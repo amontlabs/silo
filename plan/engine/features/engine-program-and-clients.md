@@ -26,8 +26,7 @@ It is large: it needs 16 decisions. Most of the engine's decisions say how the e
 ## Audit notes (December 2026)
 
 An agent's part, 2 December 2026. The engine is built; these are what the audits of 1 and 2 December
-2026 found in it, and what its next changes have to keep. The reports named below are on their
-audit branches, not yet on `main`.
+2026 found in it, and what its next changes have to keep.
 
 - **Who is calling.** The engine checks the peer's Unix user only, and records no program. On a
   Mac, a Unix socket's audit token (`LOCAL_PEERTOKEN`) belongs to whichever process last used the

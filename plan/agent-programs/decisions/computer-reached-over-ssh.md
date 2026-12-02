@@ -27,8 +27,7 @@ terminal over SSH has no link back, so an editor's link is a choice you make kno
 
 ## Audit notes (December 2026)
 
-An agent's part, 2 December 2026, from `research/2026-12-02-traffic-denial-login-ssh-tla-audit` (on
-its audit branch, not yet on `main`). An agent with sudo controls the computer's `sshd`. The entry
+An agent's part, 2 December 2026, from `research/2026-12-02-traffic-denial-login-ssh-tla-audit`. An agent with sudo controls the computer's `sshd`. The entry
 Silo writes refuses password and keyboard-interactive sign-in, so the agent cannot show your
 terminal a prompt of its own such as "Silo: enter your Mac password to reconnect". The proxy check
 that the 1 December report proposes in place of `ClearAllForwardings` also refuses shared

@@ -27,8 +27,7 @@ It needs `nix-store-shared`, which is open.
 
 ## Audit notes (December 2026)
 
-An agent's part, 2 December 2026, from `research/2026-12-02-wave4e-counter-and-recipes-security-audit`
-(on its audit branch, not yet on `main`).
+An agent's part, 2 December 2026, from `research/2026-12-02-wave4e-counter-and-recipes-security-audit`.
 
 - **A recipe is built inside a computer, never on the Mac.** No entry says where a recipe is built,
   and `claude-code-fetched-by-recipe` says "on the Mac". A recipe's build runs other people's code:

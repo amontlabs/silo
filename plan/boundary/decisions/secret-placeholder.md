@@ -595,7 +595,7 @@ Settled, 27 November 2026, in the consolidation: the answer keeps one placeholde
 
 An agent's part, 2 December 2026, from `research/2026-12-01-boundary-secrets-links-tla-and-audit`,
 `research/2026-12-01-boundary-oauth-tla-counter-audit` and
-`research/2026-12-01-plan-and-threat-model-audit` (on their audit branches, not yet on `main`).
+`research/2026-12-01-plan-and-threat-model-audit`.
 
 - The built placeholder is `silo-secret-<id>`, the same in every computer (`protocol/api.zig`),
   while the answer says each secret has its own placeholder in each computer. With one per

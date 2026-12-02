@@ -60,8 +60,7 @@ and machines that can be rebuilt exactly." The answer is a proposal built on the
 ## Audit notes (December 2026)
 
 An agent's part, 2 December 2026, from
-`research/2026-12-02-wave4e-counter-and-recipes-security-audit` (on its audit branch, not yet on
-`main`). An agent in main adds a piece to the repository's recipe whose Nix reads
+`research/2026-12-02-wave4e-counter-and-recipes-security-audit`. An agent in main adds a piece to the repository's recipe whose Nix reads
 `~/.ssh/id_ed25519`, and asks for a test. If the recipe is built on the Mac, as
 `claude-code-fetched-by-recipe` says, the key is read. Proposed, added: "Silo builds a recipe inside
 a computer made for the build, with no secret, nothing of your Mac, and a network that reaches only

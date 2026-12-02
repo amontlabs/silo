@@ -27,8 +27,7 @@ is worth keeping the content for the hosts an installed extension reads.
 ## Audit notes (December 2026)
 
 An agent's part, 2 December 2026, from
-`research/2026-12-02-wave4e-counter-and-recipes-security-audit` (on its audit branch, not yet on
-`main`). main signs in by OAuth, and the token endpoint's reply holds a token, which the computer
+`research/2026-12-02-wave4e-counter-and-recipes-security-audit`. main signs in by OAuth, and the token endpoint's reply holds a token, which the computer
 gets as a placeholder. An extension that reads that host is handed the reply, and nothing says which
 one. Proposed: "The extension gets the reply as the computer got it, with placeholders in place of
 secrets."

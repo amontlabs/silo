@@ -22,8 +22,7 @@ An agent's part, 2 December 2026, from `research/2026-12-01-punchhole-thinning-a
 `research/2026-12-01-storage-parsers-wave3-hardening`,
 `research/2026-12-01-checkpoints-durability-tla-and-audit`,
 `research/2026-12-01-macos-security-and-apfs-live-probes` and
-`research/2026-12-01-plan-and-threat-model-audit`. The reports are on their audit branches, not yet
-on `main`.
+`research/2026-12-01-plan-and-threat-model-audit`.
 
 **Remove a checkpoint by punching holes, not by merging deltas.** A merge writes a merged file of two
 deltas and renames it in, so it needs free space up to both deltas' size. It fails with `ENOSPC`

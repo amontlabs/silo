@@ -32,8 +32,7 @@ From polarzero's list of smaller features, where most are extensions (`what-ship
 
 An agent's part, 2 December 2026, from `research/2026-12-01-vm-kernel-patches-exploit-audit`,
 `research/2026-12-01-vm-kernel-wave2-counter-audit` and
-`research/2026-12-01-plan-and-threat-model-audit`. The reports are on their audit branches, not yet
-on `main`.
+`research/2026-12-01-plan-and-threat-model-audit`.
 
 - Process serials are 32 bits, and wrap after 12 hours at 100,000 forks a second, though
   `processes-from-inside-linux` says they are never reused within a boot. They become a 64-bit

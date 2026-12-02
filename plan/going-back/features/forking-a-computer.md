@@ -30,8 +30,7 @@ An agent's part, 2 December 2026, from `research/2026-12-01-checkpoints-durabili
 `research/2026-12-01-macos-security-and-apfs-live-probes`,
 `research/2026-12-01-punchhole-thinning-and-wave3c-counter-tla`,
 `research/2026-12-02-traffic-denial-login-ssh-tla-audit` and
-`research/2026-12-01-boundary-oauth-tla-counter-audit`. The reports are on their audit branches, not
-yet on `main`.
+`research/2026-12-01-boundary-oauth-tla-counter-audit`.
 
 - The fork's clone is taken by the helper under its moment lock, reads the deltas up to the one open
   at that clone, and is flushed before the fork is recorded as made (TLC).

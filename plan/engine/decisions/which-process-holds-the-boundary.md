@@ -14,8 +14,7 @@ Silo is built, so agents may take it once the entries it needs are taken (`owner
 
 ## Audit notes (December 2026)
 
-An agent's part, 2 December 2026, from `research/2026-12-01-boundary-secrets-links-tla-and-audit`
-(on its audit branch, not yet on `main`). Its check reads "a secret is planted, and its value is
+An agent's part, 2 December 2026, from `research/2026-12-01-boundary-secrets-links-tla-and-audit`. Its check reads "a secret is planted, and its value is
 searched for in the memory and the saved files of the engine and the recorder. None is found." The
 built engine holds every value in its memory, for redaction and for handing to the driver, so the
 check fails by design. This is polarzero's to rule: either the check changes to "in the saved files

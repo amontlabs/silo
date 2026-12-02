@@ -47,8 +47,7 @@ in the list, not that the list stays short.
 ## Audit notes (December 2026)
 
 An agent's part, 2 December 2026, from `research/2026-12-01-plan-and-threat-model-audit` and
-`research/2026-12-02-traffic-denial-login-ssh-tla-audit` (on their audit branches, not yet on
-`main`). Two ways out are missing from the list:
+`research/2026-12-02-traffic-denial-login-ssh-tla-audit`. Two ways out are missing from the list:
 
 - **Links.** A closed computer asks to open `http://192.168.1.1/apply.cgi?…`, or a URL carrying 1 KB
   of a private file in its query; with your yes, your browser makes the request. The built check

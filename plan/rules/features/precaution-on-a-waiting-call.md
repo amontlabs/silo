@@ -42,8 +42,7 @@ precaution's, never a rule's (`rule-on-a-tool-calls-text`), so this feature now 
 An agent's part, 2 December 2026, from `research/2026-12-01-rules-precautions-extensions-tla-audit`,
 `research/2026-12-02-wave4e-counter-and-recipes-security-audit`,
 `research/2026-12-02-traffic-denial-login-ssh-tla-audit` and
-`research/2026-12-01-plan-and-threat-model-audit`. The reports are on their audit branches, not yet
-on `main`.
+`research/2026-12-01-plan-and-threat-model-audit`.
 
 - **A wait that ends with no opinion holds the request for you, or denies it.** It is never left to
   the rules, whatever ended it: Silo's limit on the wait, the classifier at its limit of commands,

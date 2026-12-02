@@ -34,7 +34,7 @@ maintainer.
 ## Audit notes (December 2026)
 
 An agent's part, 2 December 2026, from `research/2026-12-01-macos-security-and-apfs-live-probes` and
-`research/2026-12-01-plan-and-threat-model-audit` (on their audit branches, not yet on `main`). The
+`research/2026-12-01-plan-and-threat-model-audit`. The
 answer leaves "how the app and the command line prove who they are" to find out, and the property
 `every-call-authenticated` shows as validated. Measured on polarzero's Mac:
 

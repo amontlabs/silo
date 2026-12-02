@@ -23,8 +23,7 @@ extension can only deny, hold or pause, a wrong answer costs time and never open
 ## Audit notes (December 2026)
 
 An agent's part, 2 December 2026, from `research/2026-12-01-rules-precautions-extensions-tla-audit`
-and `research/2026-12-02-wave4e-counter-and-recipes-security-audit` (on their audit branches, not
-yet on `main`).
+and `research/2026-12-02-wave4e-counter-and-recipes-security-audit`.
 
 - **No extension wakes itself.** Its tool use is a fact in the record, so a new line that wakes it
   again (TLC, 10 states). So do the lines the engine writes about it: a refused call, an ended

@@ -24,8 +24,7 @@ An agent's part, 2 December 2026, from `research/2026-12-01-boundary-secrets-lin
 `research/2026-12-01-boundary-parsers-exploit-audit`, `research/2026-12-01-boundary-wave3-hardening`,
 `research/2026-12-01-linux-vm-hostile-design-and-tla`, `research/2026-12-01-cli-and-engine-hardening-audit`,
 `research/2026-12-02-engine-dir-flock-and-linux-ci` and
-`research/2026-12-01-plan-and-threat-model-audit`. The reports are on their audit branches, not yet
-on `main`.
+`research/2026-12-01-plan-and-threat-model-audit`.
 
 **The policy, checked with TLC.**
 

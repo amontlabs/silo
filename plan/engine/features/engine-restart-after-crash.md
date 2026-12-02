@@ -33,7 +33,7 @@ whoever builds it.
 
 An agent's part, 2 December 2026. The TLA+ trials of
 `research/2026-12-01-linux-vm-hostile-design-and-tla` and
-`research/2026-12-01-linux-vm-tla-counter-audit` (on their audit branches) checked how a restarted
+`research/2026-12-01-linux-vm-tla-counter-audit` checked how a restarted
 engine takes back its helpers. Their rules are in `computers-linux-main-on-a-mac`'s audit notes,
 where they have to be built first. Two of them matter most here:
 

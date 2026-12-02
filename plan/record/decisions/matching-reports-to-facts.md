@@ -118,8 +118,7 @@ The files a fork's runs wrote after the fork matched as they did in main.
 
 An agent's part, 2 December 2026, from `research/2026-12-01-vm-kernel-patches-exploit-audit`,
 `research/2026-12-01-vm-kernel-wave2-counter-audit`, `research/2026-12-01-books-balance-receipts-tla-audit`
-and `research/2026-12-01-punchhole-thinning-and-wave3c-counter-tla` (on their audit branches, not yet
-on `main`). The build requirements are in the audit notes of `reports-matched-to-facts`. Wording changes
+and `research/2026-12-01-punchhole-thinning-and-wave3c-counter-tla`. The build requirements are in the audit notes of `reports-matched-to-facts`. Wording changes
 proposed for polarzero:
 
 - "a content write is matched when the disk shows that file's content change" does not say which

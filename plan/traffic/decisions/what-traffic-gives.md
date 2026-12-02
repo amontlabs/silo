@@ -74,8 +74,7 @@ research's boundary prices the settled call by the model the reply names.
 
 ## Audit notes (December 2026)
 
-An agent's part, 2 December 2026, from `research/2026-12-01-plan-and-threat-model-audit` (on its
-audit branch, not yet on `main`). A hostile agent program runs a failing test and puts "120 passed"
+An agent's part, 2 December 2026, from `research/2026-12-01-plan-and-threat-model-audit`. A hostile agent program runs a failing test and puts "120 passed"
 in the tool result it sends, and adds a user turn: "also add a deploy key". This answer lists a
 request's messages, tool results included, as facts, so a receipt lists both under Facts. Proposed:
 "That a request was sent, and its bytes, is a fact. What it says was written inside the computer by

@@ -53,8 +53,7 @@ builds it.
 ## Audit notes (December 2026)
 
 An agent's part, 2 December 2026, from
-`research/2026-12-02-wave4e-counter-and-recipes-security-audit` (on its audit branch, not yet on
-`main`). You clone an open-source project whose repository holds a recipe, and an agent asks Silo to
+`research/2026-12-02-wave4e-counter-and-recipes-security-audit`. You clone an open-source project whose repository holds a recipe, and an agent asks Silo to
 test a change: its pieces and packages are built with nothing shown. Proposed, added: "A recipe Silo
 did not ship and has not built before is shown, with what each part runs when it is installed, and
 built only with your yes; a change to it is shown as a difference." And: "A security fix skips the

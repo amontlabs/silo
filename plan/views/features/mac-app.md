@@ -195,8 +195,7 @@ An agent's part, 2 December 2026, from `research/2026-12-01-mac-app-adversarial-
 `research/2026-12-01-mac-app-wave2-deep-audit`, `research/2026-12-01-swift-ffi-bundle-wave3-audit`,
 `research/2026-12-01-mac-app-wave5-counter-and-dos-audit`,
 `research/2026-12-01-apptracer-and-liquid-glass-audit` and
-`research/2026-12-01-macos-security-and-apfs-live-probes`. The reports are on their audit branches,
-not yet on `main`. The app is built; these are what its next changes have to handle. Three of them
+`research/2026-12-01-macos-security-and-apfs-live-probes`. The app is built; these are what its next changes have to handle. Three of them
 are tests kept in the app's suite as known issues, which fail the day the bug is gone.
 
 - **Reading the record by line number** (originally `auditA_aRecordReadAfterTheClockWasSetBackHoldsEveryLine`).

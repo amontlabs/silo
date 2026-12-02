@@ -25,8 +25,7 @@ It is large: it holds what decides on a request, rules kept as data, and the com
 
 ## Audit notes (December 2026)
 
-An agent's part, 2 December 2026, from `research/2026-12-01-rules-precautions-extensions-tla-audit`
-(on its audit branch, not yet on `main`). TLC found no order of rules that changes the result of a
+An agent's part, 2 December 2026, from `research/2026-12-01-rules-precautions-extensions-tla-audit`. TLC found no order of rules that changes the result of a
 rule set it reached: deny beats hold, hold beats allow, no rule means deny. Around that:
 
 - The helper never applies an older rule version than the one it holds, and the record names the

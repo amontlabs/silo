@@ -25,7 +25,7 @@ An agent's part, 2 December 2026. A TLA+ trial of the delta design, with power c
 full volume (`research/2026-12-01-checkpoints-durability-tla-and-audit`), live probes on
 polarzero's Mac (`research/2026-12-01-macos-security-and-apfs-live-probes`) and a second attack on
 the patched `delta.rs` (`research/2026-12-02-boundary-and-storage-wave5-counter-audit`) found the
-rules below. The reports are on their audit branches, not yet on `main`. TLC breaks a checkpoint
+rules below. TLC breaks a checkpoint
 with any of the first eight switched off.
 
 1. A copy of a block's old bytes, and its index entry, reach the drive before the guest's write to

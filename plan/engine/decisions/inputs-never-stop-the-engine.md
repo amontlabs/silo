@@ -38,8 +38,7 @@ maintainer.
 
 ## Audit notes (December 2026)
 
-An agent's part, 2 December 2026, from `research/2026-12-01-server-socket-oom-and-cross-stack-audit`
-(on its audit branch, not yet on `main`). As built, the answer does not hold. `tigerstyle-by-place`
+An agent's part, 2 December 2026, from `research/2026-12-01-server-socket-oom-and-cross-stack-audit`. As built, the answer does not hold. `tigerstyle-by-place`
 lets the recorder allocate under a cap, and when one allocation of a few hundred bytes fails while
 the app registers a session, the engine writes the session's line, gets `OutOfMemory` and exits.
 Every caller and follower is dropped and every computer's effects wait; one failed allocation in a

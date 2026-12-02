@@ -31,8 +31,7 @@ Part of the question:
 
 ## Audit notes (December 2026)
 
-An agent's part, 2 December 2026, from `research/2026-12-02-traffic-denial-login-ssh-tla-audit` (on
-its audit branch, not yet on `main`). When the fork takes main's name, Silo's SSH entry for that
+An agent's part, 2 December 2026, from `research/2026-12-02-traffic-denial-login-ssh-tla-audit`. When the fork takes main's name, Silo's SSH entry for that
 name has to move to the fork's key and `known_hosts` in the same step, and any shared connection for
 the name be closed. Otherwise `ssh main` reaches the old main, or a connection still open to it,
 after the swap.

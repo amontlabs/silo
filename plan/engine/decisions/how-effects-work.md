@@ -58,7 +58,7 @@ The answer's last sentence was added on 22 November 2026, from these lessons.
 ## Audit notes (December 2026)
 
 An agent's part, 2 December 2026, from `research/2026-12-01-linux-vm-tla-counter-audit` and
-`research/2026-12-01-boundary-oauth-tla-counter-audit` (on their audit branches, not yet on `main`).
+`research/2026-12-01-boundary-oauth-tla-counter-audit`.
 "Ids are never reused" holds within one history only: `State.init` restarts every counter. Anything
 named after an id outside the engine's own history folder then collides after a new history, or
 after an older backup is put back. Keychain items are named outside the engine too, and in a trial a

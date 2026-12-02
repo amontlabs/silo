@@ -30,8 +30,7 @@ In the plan's notes, as an idea for later: "Export in a standard format is an id
 
 An agent's part, 2 December 2026, from `research/2026-12-01-wire-abi-codec-wave4-audit`,
 `research/2026-12-01-cli-and-engine-hardening-audit` and
-`research/2026-12-01-engine-dos-complexity-and-index-audit` (on their audit branches, not yet on
-`main`). Three things the answer leaves unsaid, for polarzero:
+`research/2026-12-01-engine-dos-complexity-and-index-audit`. Three things the answer leaves unsaid, for polarzero:
 
 - Every time in nanoseconds is past 2^53, as far as a double holds an integer exactly. `jq` 1.6
   prints `1764357641123456800` for a checkpoint created at `…789`; `jq` 1.7.1 prints it right and

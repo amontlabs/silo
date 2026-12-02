@@ -135,7 +135,7 @@ An agent's part, 2 December 2026, from `research/2026-12-01-boundary-secrets-lin
 `research/2026-12-01-mac-app-adversarial-audit`, `research/2026-12-01-mac-app-wave5-counter-and-dos-audit`,
 `research/2026-12-01-swift-ffi-bundle-wave3-audit`, `research/2026-12-01-server-capi-export-wave2-audit`,
 `research/2026-12-01-wire-abi-codec-wave4-audit`, `research/2026-12-01-engine-dos-complexity-and-index-audit`
-and `research/2026-12-01-unified-engine-torture-test` (on their audit branches, not yet on `main`).
+and `research/2026-12-01-unified-engine-torture-test`.
 
 - **The one-shot port.** "atomically opens a `oneshot_callback` port that forwards one response …
   and then closes" gave three counterexamples: the browser may reach the port before Silo holds it,

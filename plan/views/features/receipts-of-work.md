@@ -50,8 +50,7 @@ An agent's part, 2 December 2026, from `research/2026-12-01-books-balance-receip
 `research/2026-12-01-punchhole-thinning-and-wave3c-counter-tla`,
 `research/2026-12-01-engine-dos-complexity-and-index-audit`,
 `research/2026-12-01-cli-and-engine-hardening-audit`, `research/2026-12-01-mac-app-adversarial-audit`
-and `research/2026-12-01-plan-and-threat-model-audit`. The reports are on their audit branches, not
-yet on `main`. `books-balance` is kept by this feature, and TLA+ trials of it found:
+and `research/2026-12-01-plan-and-threat-model-audit`. `books-balance` is kept by this feature, and TLA+ trials of it found:
 
 - **The cut at a checkpoint holds for every source, at the moment.** Waiting for the disk source
   before writing a checkpoint's line leaves out the boundary (5 and 10 states) and the guest's

@@ -32,8 +32,7 @@ polarzero's direction on `sources-number-their-lines`.
 ## Audit notes (December 2026)
 
 An agent's part, 2 December 2026, from `research/2026-12-01-engine-crypto-sim-sourcecheck-audit` and
-`research/2026-12-01-engine-wave3-counter-and-integration` (on their audit branches, not yet on
-`main`). The answer covers sources that lose facts, not the engine's own record. A start that finds
+`research/2026-12-01-engine-wave3-counter-and-integration`. The answer covers sources that lose facts, not the engine's own record. A start that finds
 record lines lost now stops with `record_lines_lost`, as it does with `record_ahead_of_engine`. That
 protects the record, but leaves you, after deleting a scope to free space, with an engine that does
 not start. A gap line, written once and then carried on from, or another named way to go on, is

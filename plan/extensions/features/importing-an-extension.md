@@ -49,8 +49,7 @@ builds it.
 
 An agent's part, 2 December 2026, from `research/2026-12-01-rules-precautions-extensions-tla-audit`,
 `research/2026-12-02-wave4e-counter-and-recipes-security-audit` and
-`research/2026-12-01-plan-and-threat-model-audit`. The reports are on their audit branches, not yet
-on `main`. A TLA+ trial of importing, installing, waking and taking back an extension found:
+`research/2026-12-01-plan-and-threat-model-audit`. A TLA+ trial of importing, installing, waking and taking back an extension found:
 
 - **Importing switches nothing on**, and a manifest names only tools that read, show or protect:
   nothing else is dispatched. Both are in the plan, and TLC prints a counterexample without them.

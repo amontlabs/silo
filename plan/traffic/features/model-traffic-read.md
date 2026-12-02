@@ -42,8 +42,7 @@ that way; if polarzero takes both, this feature should need it.
 
 An agent's part, 2 December 2026, from `research/2026-12-01-boundary-parsers-exploit-audit`,
 `research/2026-12-01-boundary-wave3-hardening` and
-`research/2026-12-01-plan-and-threat-model-audit`. The reports are on their audit branches, not yet
-on `main`.
+`research/2026-12-01-plan-and-threat-model-audit`.
 
 - **A call the boundary cannot read.** One lone UTF-16 surrogate half in a request removed every
   fact of that call. The patched parser reads it as the provider does (U+FFFD) and the line says so.

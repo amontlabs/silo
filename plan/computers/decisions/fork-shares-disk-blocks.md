@@ -132,8 +132,7 @@ on polarzero's M4 Max:
 
 An agent's part, 2 December 2026, from `research/2026-12-01-checkpoints-durability-tla-and-audit`,
 `research/2026-12-01-macos-security-and-apfs-live-probes` and
-`research/2026-12-01-punchhole-thinning-and-wave3c-counter-tla` (on their audit branches, not yet on
-`main`).
+`research/2026-12-01-punchhole-thinning-and-wave3c-counter-tla`.
 
 - "stores only what changes afterwards" is true of a fork of the running disk. A fork of a
   checkpoint is a clone of `disk.raw` with the newer deltas laid over it, so on creation it holds

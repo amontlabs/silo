@@ -9,8 +9,7 @@ to the sentence before.
 
 ## Audit notes (December 2026)
 
-An agent's part, 2 December 2026, from `research/2026-12-01-rules-precautions-extensions-tla-audit`
-(on its audit branch, not yet on `main`). One case no entry settles: you remove the rule that holds
+An agent's part, 2 December 2026, from `research/2026-12-01-rules-precautions-extensions-tla-audit`. One case no entry settles: you remove the rule that holds
 pushes while an ask about a push is open, no other rule matches pushes, and then you say yes. The
 model lets the push pass, as this entry's note reads: your yes beats "no rule", and only a deny rule
 beats your yes. This is polarzero's to rule. Recommended: the yes passes, since it is the grant

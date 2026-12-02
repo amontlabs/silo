@@ -135,8 +135,7 @@ An agent's part, 2 December 2026, from `research/2026-12-01-boundary-parsers-exp
 `research/2026-12-01-engine-wave3-counter-and-integration`,
 `research/2026-12-01-boundary-secrets-links-tla-and-audit`,
 `research/2026-12-01-cli-and-engine-hardening-audit`, `research/2026-12-01-engine-crypto-sim-sourcecheck-audit`
-and `research/2026-12-02-wave5a-engine-index-counter-audit` (on their audit branches, not yet on
-`main`). Each sentence below of the taken answer let a value through in a test; the build
+and `research/2026-12-02-wave5a-engine-index-counter-audit`. Each sentence below of the taken answer let a value through in a test; the build
 requirements are in `secrets-held-outside`'s audit notes. The proposed text is for polarzero:
 
 - "as it is, as base64, or as a run of 12 or more of its characters": the swap's own percent

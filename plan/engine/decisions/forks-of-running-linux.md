@@ -37,7 +37,6 @@ Read in source only, not run.
 
 ## Audit notes (December 2026)
 
-An agent's part, 2 December 2026, from `research/2026-12-02-traffic-denial-login-ssh-tla-audit` (on
-its audit branch, not yet on `main`). A memory fork copies the tokens a program holds in memory,
+An agent's part, 2 December 2026, from `research/2026-12-02-traffic-denial-login-ssh-tla-audit`. A memory fork copies the tokens a program holds in memory,
 which no rule about the disk reaches. Before it is built, this entry should say what such a fork
 does with a login, or `fork-and-sign-in` holds only for forks that boot cold.
