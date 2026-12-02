@@ -247,7 +247,7 @@ test "every change lands only after its copies, across batches, discards and mom
         var sim = io_mod.SimStorageIo.init(gpa, seed);
         defer sim.deinit();
         try delta.testDisk(&sim, blocks);
-        var store = try delta.Store.init(gpa, sim.storage(), .{});
+        var store = try delta.Store.init(gpa, sim.storage(), .{}, .{});
         defer store.deinit();
         // The model: the disk the guest sees, and each taken checkpoint's image.
         var model: [blocks * bs]u8 = undefined;

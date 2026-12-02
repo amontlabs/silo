@@ -26,8 +26,10 @@ pub const Handle = struct { id: u32 };
 
 /// The longest name of a file in the folder.
 pub const name_max = 64;
-/// The most names a listing of the folder holds; a folder with more is refused.
-pub const names_max = 512;
+/// The most names a listing of the folder holds; a folder with more is refused. It holds the
+/// two files of each of the 256 deltas a chain reads, as many bases, the disk, a restore's two
+/// files and forks.
+pub const names_max = 1024;
 
 pub const Name = struct {
     buf: [name_max]u8 = @splat(0),
@@ -452,7 +454,16 @@ pub const Effect = enum {
     no_space,
     /// The machine stops before the call, as the crash says.
     crash,
+    /// A write puts a first part of its bytes in the page cache, then fails with `NoSpace`. Any
+    /// other call fails as `no_space`.
+    short_write,
+    /// A flush fails with `NoSpace` and drops the file's dirty pages: reads still see them, and
+    /// no later flush puts them on the drive. Any other call fails as `no_space`.
+    fail_dropping,
 };
+
+/// What a call that a fault struck does, beyond failing.
+const Special = enum { none, short_write, fail_dropping };
 
 pub const Fault = struct {
     /// The call it strikes, counted from 1 among the calls of `op`, or among every call.
@@ -475,8 +486,10 @@ pub const SimStorageIo = struct {
     calls: u64 = 0,
     op_calls: [std.enums.values(Op).len]u64 = @splat(0),
     fault: ?Fault = null,
+    /// A second fault, for histories struck twice: a full volume, then a power cut.
+    fault2: ?Fault = null,
     crashed: bool = false,
-    /// Whether the fault struck.
+    /// Whether a fault struck.
     struck: bool = false,
     /// Calls not counted and never struck: a check reading the machine.
     quiet: bool = false,
@@ -549,27 +562,38 @@ pub const SimStorageIo = struct {
     }
 
     /// Counts the call and strikes it when the fault says so.
-    fn enter(self: *SimStorageIo, op: Op) Error!void {
+    fn enter(self: *SimStorageIo, op: Op) Error!Special {
         if (self.crashed) return error.Crashed;
-        if (self.quiet) return;
+        if (self.quiet) return .none;
         self.calls += 1;
-        self.op_calls[@backingInt(op)] += 1;
-        const f = self.fault orelse return;
-        const have: usize = @backingInt(op);
-        const n = if (f.op) |o| blk: {
-            const want: usize = @backingInt(o);
-            if (want != have) return;
-            break :blk self.op_calls[have];
-        } else self.calls;
-        if (n != f.at) return;
-        self.struck = true;
-        switch (f.effect) {
-            .no_space => return error.NoSpace,
-            .crash => {
-                self.crashAs(f.crash);
-                return error.Crashed;
-            },
+        self.op_calls[@intFromEnum(op)] += 1;
+        const have: usize = @intFromEnum(op);
+        for ([_]?Fault{ self.fault, self.fault2 }) |maybe| {
+            const f = maybe orelse continue;
+            const n = if (f.op) |o| blk: {
+                const want: usize = @intFromEnum(o);
+                if (want != have) continue;
+                break :blk self.op_calls[have];
+            } else self.calls;
+            if (n != f.at) continue;
+            self.struck = true;
+            switch (f.effect) {
+                .no_space => return error.NoSpace,
+                .crash => {
+                    self.crashAs(f.crash);
+                    return error.Crashed;
+                },
+                .short_write => return switch (op) {
+                    .write => .short_write,
+                    else => error.NoSpace,
+                },
+                .fail_dropping => return switch (op) {
+                    .fullsync => .fail_dropping,
+                    else => error.NoSpace,
+                },
+            }
         }
+        return .none;
     }
 
     // --- The folder.
@@ -621,7 +645,7 @@ pub const SimStorageIo = struct {
 
     fn simCreate(p: *anyopaque, name: []const u8, exclusive: bool) Error!Handle {
         const self = ofPtr(p);
-        try self.enter(.create);
+        _ = try self.enter(.create);
         const n = try Name.of(name);
         if (find(self.entries.items, name)) |i| {
             if (exclusive) return error.AlreadyExists;
@@ -634,7 +658,7 @@ pub const SimStorageIo = struct {
 
     fn simOpen(p: *anyopaque, name: []const u8) Error!Handle {
         const self = ofPtr(p);
-        try self.enter(.open);
+        _ = try self.enter(.open);
         const i = find(self.entries.items, name) orelse return error.NotFound;
         return self.handleFor(self.entries.items[i].file);
     }
@@ -658,19 +682,27 @@ pub const SimStorageIo = struct {
 
     fn simPwrite(p: *anyopaque, h: Handle, bytes: []const u8, off: u64) Error!void {
         const self = ofPtr(p);
-        try self.enter(.write);
+        const special = try self.enter(.write);
         const f = try self.fileOf(h);
-        try self.writeInto(&self.files.items[f].cur, bytes, off);
-        const copy = self.gpa.dupe(u8, bytes) catch return oom();
+        const n = switch (special) {
+            .short_write => self.prng.random().uintLessThan(usize, bytes.len + 1),
+            .none, .fail_dropping => bytes.len,
+        };
+        try self.writeInto(&self.files.items[f].cur, bytes[0..n], off);
+        const copy = self.gpa.dupe(u8, bytes[0..n]) catch return oom();
         self.pending.append(self.gpa, .{ .write = .{ .file = f, .off = off, .bytes = copy } }) catch {
             self.gpa.free(copy);
             return oom();
         };
+        switch (special) {
+            .short_write => return error.NoSpace,
+            .none, .fail_dropping => {},
+        }
     }
 
     fn simPread(p: *anyopaque, h: Handle, buf: []u8, off: u64) Error!usize {
         const self = ofPtr(p);
-        try self.enter(.read);
+        _ = try self.enter(.read);
         const f = try self.fileOf(h);
         const data = self.files.items[f].cur.items;
         if (off >= data.len) return 0;
@@ -681,19 +713,23 @@ pub const SimStorageIo = struct {
 
     fn simSize(p: *anyopaque, h: Handle) Error!u64 {
         const self = ofPtr(p);
-        try self.enter(.size);
+        _ = try self.enter(.size);
         return self.files.items[try self.fileOf(h)].cur.items.len;
     }
 
     fn simFullsync(p: *anyopaque, h: Handle) Error!void {
         const self = ofPtr(p);
-        try self.enter(.fullsync);
+        const special = try self.enter(.fullsync);
         const f = try self.fileOf(h);
+        const dropping = switch (special) {
+            .fail_dropping => true,
+            .none, .short_write => false,
+        };
         var i: usize = 0;
         while (i < self.pending.items.len) {
             switch (self.pending.items[i]) {
                 .write => |w| if (w.file == f) {
-                    try self.writeInto(&self.files.items[f].dur, w.bytes, w.off);
+                    if (!dropping) try self.writeInto(&self.files.items[f].dur, w.bytes, w.off);
                     self.gpa.free(w.bytes);
                     _ = self.pending.orderedRemove(i);
                     continue;
@@ -702,18 +738,19 @@ pub const SimStorageIo = struct {
             }
             i += 1;
         }
+        if (dropping) return error.NoSpace;
     }
 
     fn simReserve(p: *anyopaque, h: Handle, len: u64) Error!void {
         const self = ofPtr(p);
-        try self.enter(.reserve);
+        _ = try self.enter(.reserve);
         _ = try self.fileOf(h);
         if (len > file_max) return error.NoSpace;
     }
 
     fn simPunch(p: *anyopaque, h: Handle, off: u64, len: u64) Error!void {
         const self = ofPtr(p);
-        try self.enter(.punch);
+        _ = try self.enter(.punch);
         if (off % 4096 != 0 or len % 4096 != 0) return error.Failed;
         const f = try self.fileOf(h);
         const have: u64 = self.files.items[f].cur.items.len;
@@ -730,7 +767,7 @@ pub const SimStorageIo = struct {
 
     fn simSyncDir(p: *anyopaque) Error!void {
         const self = ofPtr(p);
-        try self.enter(.sync_dir);
+        _ = try self.enter(.sync_dir);
         var i: usize = 0;
         while (i < self.pending.items.len) {
             switch (self.pending.items[i]) {
@@ -747,7 +784,7 @@ pub const SimStorageIo = struct {
 
     fn simRename(p: *anyopaque, from: []const u8, to: []const u8) Error!void {
         const self = ofPtr(p);
-        try self.enter(.rename);
+        _ = try self.enter(.rename);
         const i = find(self.entries.items, from) orelse return error.NotFound;
         const f = self.entries.items[i].file;
         const to_name = try Name.of(to);
@@ -759,14 +796,14 @@ pub const SimStorageIo = struct {
 
     fn simUnlink(p: *anyopaque, name: []const u8) Error!void {
         const self = ofPtr(p);
-        try self.enter(.unlink);
+        _ = try self.enter(.unlink);
         if (find(self.entries.items, name) == null) return error.NotFound;
         try self.setEntry(try Name.of(name), null);
     }
 
     fn simClone(p: *anyopaque, from: []const u8, to: []const u8) Error!void {
         const self = ofPtr(p);
-        try self.enter(.clone);
+        _ = try self.enter(.clone);
         const i = find(self.entries.items, from) orelse return error.NotFound;
         if (find(self.entries.items, to) != null) return error.AlreadyExists;
         const src = self.entries.items[i].file;
@@ -786,13 +823,13 @@ pub const SimStorageIo = struct {
 
     fn simExists(p: *anyopaque, name: []const u8) Error!bool {
         const self = ofPtr(p);
-        try self.enter(.exists);
+        _ = try self.enter(.exists);
         return find(self.entries.items, name) != null;
     }
 
     fn simList(p: *anyopaque, out: *Names) Error!void {
         const self = ofPtr(p);
-        try self.enter(.list);
+        _ = try self.enter(.list);
         for (self.entries.items) |e| try out.add(e.name.slice());
     }
 
@@ -886,6 +923,7 @@ pub const SimStorageIo = struct {
     pub fn restart(self: *SimStorageIo) void {
         self.crashed = false;
         self.fault = null;
+        self.fault2 = null;
     }
 
     /// The page cache writes one change of a file out on its own (`WbLive` for `disk.raw`,
@@ -1029,4 +1067,25 @@ test "the Mac's calls in a folder" {
     try std.testing.expectEqual(@as(usize, 2), names.len);
     try s.unlink("fork2.raw");
     try std.testing.expectError(error.NotFound, s.unlink("fork2.raw"));
+}
+
+test "a dropping flush loses the dirty pages for good, and a short write keeps a part" {
+    const gpa = std.testing.allocator;
+    var sim = SimStorageIo.init(gpa, 5);
+    defer sim.deinit();
+    const s = sim.storage();
+    const h = try s.create("a", true);
+    try s.syncDir();
+    try s.pwrite(h, "dirty", 0);
+    sim.fault = .{ .at = 1, .op = .fullsync, .effect = .fail_dropping };
+    try std.testing.expectError(error.NoSpace, s.fullsync(h));
+    try std.testing.expectEqualStrings("dirty", sim.contents("a").?);
+    try s.fullsync(h);
+    sim.crashAs(.lose_all);
+    sim.restart();
+    try std.testing.expectEqualStrings("", sim.contents("a").?);
+    const g = try s.open("a");
+    sim.fault = .{ .at = sim.op_calls[@intFromEnum(Op.write)] + 1, .op = .write, .effect = .short_write };
+    try std.testing.expectError(error.NoSpace, s.pwrite(g, "0123456789", 0));
+    try std.testing.expect(sim.contents("a").?.len <= 10);
 }

@@ -118,10 +118,18 @@ pub const Job = struct {
         }
     }
 
-    /// Removes what the fork made so far.
+    /// Removes what the fork made so far: its file, and its made name when the step that
+    /// failed is the rename, which may have landed before the folder flush failed.
     pub fn abandon(self: *Job, store: *delta.Store) io_mod.Error!void {
         var tb: [io_mod.name_max]u8 = undefined;
         try store.s.unlinkIfThere(chain_mod.fork_tmp(&tb, self.id));
+        switch (self.step) {
+            .rename => {
+                try store.s.unlinkIfThere(chain_mod.fork_raw(&tb, self.id));
+                try store.s.syncDir();
+            },
+            .clone, .apply, .scrub, .sync, .made => {},
+        }
         self.step = .clone;
     }
 };
@@ -153,15 +161,59 @@ pub fn make(store: *delta.Store, source: Source, id: u64, tokens: []const []cons
     }
 }
 
-/// Removes the forks a crash left half made.
-pub fn cleanup(s: StorageIo) io_mod.Error!void {
+/// Removes the forks a crash left half made, and the disks of forks the engine never recorded
+/// made: a fork renamed before a crash or a failed folder flush is not one.
+pub fn cleanup(s: StorageIo, made: []const u64) io_mod.Error!void {
     var names: io_mod.Names = .{};
     try s.list(&names);
     var removed = false;
     for (names.slice()) |*n| {
-        if (chain_mod.idOf(n.slice(), "fork-", ".tmp") == null) continue;
+        const half = chain_mod.idOf(n.slice(), "fork-", ".tmp") != null;
+        const unrecorded = if (chain_mod.idOf(n.slice(), "fork-", ".raw")) |id| std.mem.indexOfScalar(u64, made, id) == null else false;
+        if (!half and !unrecorded) continue;
         try s.unlink(n.slice());
         removed = true;
     }
     if (removed) try s.syncDir();
+}
+
+const testing = std.testing;
+const image = @import("image.zig");
+
+fn testFolder(sim: *io_mod.SimStorageIo) !void {
+    const disk = try testing.allocator.alloc(u8, 40 * image.block_size);
+    defer testing.allocator.free(disk);
+    try image.format(disk, true);
+    try sim.writeDurable(chain_mod.disk_name, disk);
+}
+
+test "a fork that fails after its rename leaves no made disk" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    try testFolder(&sim);
+    var store = try delta.Store.init(testing.allocator, sim.storage(), .{}, .{});
+    defer store.deinit();
+    try store.moment(1);
+    _ = try store.flushDisk();
+    var job = try Job.start(&store, .{ .checkpoint = 1 }, 9, &.{"SILOTOKEN-"});
+    for (0..4) |_| try job.advance(&store);
+    // The rename lands; the folder flush after it fails.
+    sim.fault = .{ .at = sim.op_calls[@intFromEnum(io_mod.Op.sync_dir)] + 1, .op = .sync_dir, .effect = .no_space };
+    try testing.expectError(error.NoSpace, job.advance(&store));
+    var rb: [io_mod.name_max]u8 = undefined;
+    try testing.expect(sim.contents(chain_mod.fork_raw(&rb, 9)) == null);
+}
+
+test "a start removes the disks of forks the engine never recorded made" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    try testFolder(&sim);
+    var rb: [io_mod.name_max]u8 = undefined;
+    try sim.writeDurable(chain_mod.fork_raw(&rb, 3), "made");
+    try sim.writeDurable(chain_mod.fork_raw(&rb, 4), "not recorded");
+    try sim.writeDurable(chain_mod.fork_tmp(&rb, 5), "half");
+    try cleanup(sim.storage(), &.{3});
+    try testing.expect(sim.contents(chain_mod.fork_raw(&rb, 3)) != null);
+    try testing.expect(sim.contents(chain_mod.fork_raw(&rb, 4)) == null);
+    try testing.expect(sim.contents(chain_mod.fork_tmp(&rb, 5)) == null);
 }

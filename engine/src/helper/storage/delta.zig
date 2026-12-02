@@ -65,6 +65,21 @@ pub const Error = chain_mod.ChainError || error{
     OutOfRange,
     /// The computer runs: a restore or a fork's source needs it stopped.
     Running,
+    /// A flush of `disk.raw` failed: the drive may never hold what reads see, so no moment is
+    /// made until the helper starts again on what the drive holds.
+    DiskUnsure,
+};
+
+/// What the engine's catalog says that the store's start needs.
+pub const Known = struct {
+    /// The checkpoints taken and not dropped.
+    kept: []const u64 = &.{},
+    /// The forks recorded made.
+    forks_made: []const u64 = &.{},
+
+    pub fn keeps(self: Known, id: u64) bool {
+        return std.mem.indexOfScalar(u64, self.kept, id) != null;
+    }
 };
 
 pub const Kind = enum { write, write_zeroes, discard };
@@ -92,6 +107,10 @@ const Open = struct {
     /// Copied into the batch, not yet flushed.
     unflushed: std.DynamicBitSetUnmanaged,
     batch_blocks: u32 = 0,
+    /// Where the batch's data and entries begin: a batch that fails is written over by the
+    /// next, so failures never grow the delta.
+    batch_data_off: u64 = 0,
+    batch_idx_off: u64 = 0,
 };
 
 pub const Store = struct {
@@ -112,15 +131,22 @@ pub const Store = struct {
     /// The newest id of a delta or a base: a moment must be newer.
     newest: u64 = 0,
     paused: bool = false,
+    disk_unsure: bool = false,
     /// The deltas made, laid over and removed since the store opened: what a crash test reads.
     copies: u64 = 0,
 
-    /// Opens the store of the folder after a start or a crash: removes data with no index and
-    /// empty deltas that are not the newest, flushes every delta before the guest starts
-    /// (`HRestart`), and reopens the newest delta of the last segment as the open one, its copies
-    /// read back from the entries that read whole. A restore's marker and a fork's leftovers are
-    /// settled first by `storage.startup`.
-    pub fn init(gpa: std.mem.Allocator, s: StorageIo, planted: Planted) Error!Store {
+    /// Opens the store of the folder after a start or a crash: removes data with no index, an
+    /// index with no data, and every empty delta of a checkpoint the engine does not keep; flushes
+    /// every delta before the guest starts (`HRestart`); and reopens the newest delta of the last
+    /// segment as the open one, its copies read back from the entries that read whole. A
+    /// restore's marker and a fork's leftovers are settled first by `storage.startup`.
+    ///
+    /// An empty delta of a kept checkpoint stays: a drop of the next checkpoint merges into it,
+    /// and laying the next one's blocks over an older delta would change this checkpoint. An empty
+    /// delta of a moment never taken goes, newest or not: no block changed in its time, so the
+    /// older delta reopened holds the same bytes for every block it is yet to copy, and the moment
+    /// can be made again.
+    pub fn init(gpa: std.mem.Allocator, s: StorageIo, planted: Planted, known: Known) Error!Store {
         const disk = try s.open(chain_mod.disk_name);
         errdefer s.close(disk);
         const disk_len = try s.size(disk);
@@ -133,7 +159,6 @@ pub const Store = struct {
         var done = try std.DynamicBitSetUnmanaged.initEmpty(gpa, @intCast(disk_blocks));
         defer done.deinit(gpa);
         var removed = false;
-        const newest_delta = chain.newestDelta();
         for (chain.deltaIds()) |id| {
             var nb: [io_mod.name_max]u8 = undefined;
             // An index whose data the drive never named belongs to a moment whose folder flush
@@ -151,9 +176,9 @@ pub const Store = struct {
             defer s.close(idx);
             try s.fullsync(data);
             try s.fullsync(idx);
-            const whole = try chain_mod.applyOne(s, idx, data, disk_blocks, &done, .none, planted.skip_crc);
+            const whole = try chain_mod.applyOne(s, idx, data, disk_blocks, &done, .none, planted.skip_crc, null);
             done.unsetAll();
-            if (whole == 0 and id != newest_delta) {
+            if (whole == 0 and !known.keeps(id)) {
                 try s.unlink(chain_mod.idx_name(&nb, id));
                 try s.unlink(chain_mod.data_name(&nb, id));
                 removed = true;
@@ -199,7 +224,7 @@ pub const Store = struct {
         errdefer copied.deinit(self.gpa);
         var unflushed = try std.DynamicBitSetUnmanaged.initEmpty(self.gpa, @intCast(self.disk_blocks));
         errdefer unflushed.deinit(self.gpa);
-        _ = try chain_mod.applyOne(self.s, idx, data, self.disk_blocks, &copied, .none, self.planted.skip_crc);
+        _ = try chain_mod.applyOne(self.s, idx, data, self.disk_blocks, &copied, .none, self.planted.skip_crc, null);
         const data_len = try self.s.size(data);
         const idx_len = try self.s.size(idx);
         self.open = .{
@@ -211,6 +236,10 @@ pub const Store = struct {
             .copied = copied,
             .unflushed = unflushed,
         };
+        if (self.open) |*o| {
+            o.batch_data_off = o.data_off;
+            o.batch_idx_off = o.idx_off;
+        }
     }
 
     pub fn closeOpen(self: *Store) void {
@@ -345,6 +374,8 @@ pub const Store = struct {
         }
         o.unflushed.unsetAll();
         o.batch_blocks = 0;
+        o.batch_data_off = o.data_off;
+        o.batch_idx_off = o.idx_off;
         self.flushed = self.batch;
         self.batch += 1;
         for (&self.reqs) |*r| {
@@ -375,6 +406,10 @@ pub const Store = struct {
             while (it.next()) |b| o.copied.unset(b);
             o.unflushed.unsetAll();
             o.batch_blocks = 0;
+            // An entry of the failed batch that reaches the drive later names data the next
+            // batch writes over: its CRC no longer matches, and a read skips it.
+            o.data_off = o.batch_data_off;
+            o.idx_off = o.batch_idx_off;
         }
         for (&self.reqs) |*r| {
             if (r.*) |*req| switch (req.state) {
@@ -428,8 +463,12 @@ pub const Store = struct {
     /// one; the old bytes of every change in flight are copied into it and the change waits for
     /// its batch. The checkpoint is taken at the next `flushDisk`.
     pub fn moment(self: *Store, id: u64) Error!void {
+        if (self.disk_unsure) return error.DiskUnsure;
         if (id <= self.newest) return error.Stale;
         if (self.moment_count == moments_max) return error.TooMany;
+        // A chain reads at most `deltas_max` deltas: one more would keep the store from opening.
+        const chain = try chain_mod.Chain.load(self.s);
+        if (chain.delta_count >= chain_mod.deltas_max) return error.TooMany;
         try self.flushBatch();
         var nb: [io_mod.name_max]u8 = undefined;
         var nb2: [io_mod.name_max]u8 = undefined;
@@ -504,7 +543,11 @@ pub const Store = struct {
     /// (`sync = full`). Returns the moments it takes. A flush that fails pauses the computer.
     pub fn flushDisk(self: *Store) Error![]const u64 {
         self.s.fullsync(self.disk) catch |err| {
+            // A failed flush may drop the pages it was to write, and no later flush writes
+            // them: a moment waiting on it is never taken.
             self.paused = true;
+            self.disk_unsure = true;
+            self.moment_count = 0;
             return err;
         };
         const n = self.moment_count;
@@ -534,7 +577,7 @@ test "a checkpoint holds the disk at its moment, through a batch and its flush" 
     var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
     defer sim.deinit();
     try testDisk(&sim, 8);
-    var store = try Store.init(testing.allocator, sim.storage(), .{});
+    var store = try Store.init(testing.allocator, sim.storage(), .{}, .{});
     defer store.deinit();
     const before = try testing.allocator.dupe(u8, sim.contents(chain_mod.disk_name).?);
     defer testing.allocator.free(before);
@@ -561,7 +604,7 @@ test "a full volume fails the change, marks nothing copied and pauses" {
     var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
     defer sim.deinit();
     try testDisk(&sim, 4);
-    var store = try Store.init(testing.allocator, sim.storage(), .{});
+    var store = try Store.init(testing.allocator, sim.storage(), .{}, .{});
     defer store.deinit();
     try store.moment(1);
     _ = try store.flushDisk();
@@ -580,7 +623,7 @@ test "moments only move forward, and a moment copies the change in flight" {
     var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
     defer sim.deinit();
     try testDisk(&sim, 4);
-    var store = try Store.init(testing.allocator, sim.storage(), .{});
+    var store = try Store.init(testing.allocator, sim.storage(), .{}, .{});
     defer store.deinit();
     try store.moment(2);
     try testing.expectError(error.Stale, store.moment(2));
@@ -605,7 +648,7 @@ test "a store reopened after a crash keeps its copies and removes empty links" {
     defer sim.deinit();
     try testDisk(&sim, 4);
     {
-        var store = try Store.init(testing.allocator, sim.storage(), .{});
+        var store = try Store.init(testing.allocator, sim.storage(), .{}, .{});
         defer store.deinit();
         try store.moment(1);
         try store.moment(2);
@@ -616,10 +659,94 @@ test "a store reopened after a crash keeps its copies and removes empty links" {
         sim.crashAs(.lose_all);
     }
     sim.restart();
-    var store = try Store.init(testing.allocator, sim.storage(), .{});
+    var store = try Store.init(testing.allocator, sim.storage(), .{}, .{});
     defer store.deinit();
     try testing.expectEqual(@as(?u64, 2), store.openId());
     var nb: [io_mod.name_max]u8 = undefined;
     try testing.expect(!try sim.storage().exists(chain_mod.idx_name(&nb, 1)));
     try testing.expectEqual(State.released, try store.submit(9, .write, 0, block_size));
+}
+
+test "a moment never taken leaves no delta that blocks it being made again" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    try testDisk(&sim, 4);
+    {
+        var store = try Store.init(testing.allocator, sim.storage(), .{}, .{});
+        defer store.deinit();
+        try store.moment(1);
+        _ = try store.flushDisk();
+        // Moment 2 is made, and the helper dies before the flush that would take it.
+        try store.moment(2);
+    }
+    sim.crashAs(.lose_all);
+    sim.restart();
+    var store = try Store.init(testing.allocator, sim.storage(), .{}, .{ .kept = &.{1} });
+    defer store.deinit();
+    try store.moment(2);
+    try testing.expectEqualSlices(u64, &.{2}, try store.flushDisk());
+}
+
+test "moments stop cleanly at the most deltas a chain reads, and the store opens again" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    try testDisk(&sim, 2);
+    var kept: std.ArrayList(u64) = .empty;
+    defer kept.deinit(testing.allocator);
+    {
+        var store = try Store.init(testing.allocator, sim.storage(), .{}, .{});
+        defer store.deinit();
+        for (1..chain_mod.deltas_max + 8) |id| {
+            store.moment(id) catch |err| switch (err) {
+                error.TooMany => continue,
+                else => return err,
+            };
+            _ = try store.flushDisk();
+            try kept.append(testing.allocator, id);
+        }
+    }
+    try testing.expectEqual(@as(usize, chain_mod.deltas_max), kept.items.len);
+    var store = try Store.init(testing.allocator, sim.storage(), .{}, .{ .kept = kept.items });
+    store.deinit();
+}
+
+test "batches that fail again and again do not grow the index past what a read accepts" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    try testDisk(&sim, 2);
+    var store = try Store.init(testing.allocator, sim.storage(), .{}, .{});
+    defer store.deinit();
+    try store.moment(1);
+    _ = try store.flushDisk();
+    const one = try testing.allocator.dupe(u8, sim.contents(chain_mod.disk_name).?);
+    defer testing.allocator.free(one);
+    for (0..100) |i| {
+        _ = try store.submit(i, .write, 0, block_size);
+        sim.fault = .{ .at = sim.op_calls[@intFromEnum(io_mod.Op.fullsync)] + 1, .op = .fullsync, .effect = .no_space };
+        try testing.expectError(error.NoSpace, store.flushBatch());
+        store.forget(i);
+        store.unpause();
+    }
+    const image = try chain_mod.readImage(testing.allocator, sim.storage(), 1, 2, false);
+    defer testing.allocator.free(image);
+    try testing.expectEqualSlices(u8, one, image);
+}
+
+test "after a flush of the disk drops its pages, no moment is taken until the helper starts again" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    try testDisk(&sim, 4);
+    var store = try Store.init(testing.allocator, sim.storage(), .{}, .{});
+    defer store.deinit();
+    try store.moment(1);
+    _ = try store.flushDisk();
+    _ = try store.submit(1, .write, 0, block_size);
+    try store.flushBatch();
+    try store.land(1, &@as([block_size]u8, @splat(0x77)));
+    try store.moment(2);
+    sim.fault = .{ .at = sim.op_calls[@intFromEnum(io_mod.Op.fullsync)] + 1, .op = .fullsync, .effect = .fail_dropping };
+    try testing.expectError(error.NoSpace, store.flushDisk());
+    store.unpause();
+    try testing.expectEqual(@as(usize, 0), (try store.flushDisk()).len);
+    try testing.expectError(error.DiskUnsure, store.moment(3));
 }

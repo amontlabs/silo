@@ -26,13 +26,19 @@ pub const Planted = delta.Planted;
 
 pub const StartupError = delta.Error;
 
+pub const Started = struct {
+    store: Store,
+    /// The save of a committed restore the start finished: the live disk is its target.
+    restored: ?u64,
+};
+
 /// The helper starts, or starts again after a crash, before the guest: a restore's marker
-/// decides its swap, half-made forks are removed, and the store opens its chain and flushes it
-/// (`HRestart`, `RRecover`, `KRecover`).
-pub fn startup(gpa: std.mem.Allocator, s: io.StorageIo, planted: Planted) StartupError!Store {
-    _ = try restore.recover(s);
-    try fork.cleanup(s);
-    return Store.init(gpa, s, planted);
+/// decides its swap, forks not recorded made are removed, and the store opens its chain and
+/// flushes it (`HRestart`, `RRecover`, `KRecover`). `known` is what the engine's catalog says.
+pub fn startup(gpa: std.mem.Allocator, s: io.StorageIo, planted: Planted, known: delta.Known) StartupError!Started {
+    const restored = try restore.recover(s);
+    try fork.cleanup(s, known.forks_made);
+    return .{ .store = try Store.init(gpa, s, planted, known), .restored = restored };
 }
 
 test {

@@ -40,18 +40,31 @@ pub fn drop(store: *delta.Store, id: u64) Error!void {
         if (d == id) found = true;
         if (d < id) older = d;
     }
-    if (!found) return;
+    // Removed already by a drop that stopped after its unlink: its folder flush is made again.
+    var nb: [io_mod.name_max]u8 = undefined;
+    if (!found) {
+        try s.unlinkIfThere(chain_mod.data_name(&nb, id));
+        return s.syncDir();
+    }
     // A base between the older delta and j ends the older one's segment: it reads its own base.
     if (older) |o| {
         for (chain.baseIds()) |b| {
             if (b >= o and b < id) older = null;
         }
     }
-    var nb: [io_mod.name_max]u8 = undefined;
     if (older) |o| try mergeInto(store, o, id);
     try s.unlink(chain_mod.idx_name(&nb, id));
     try s.unlinkIfThere(chain_mod.data_name(&nb, id));
     try s.syncDir();
+}
+
+/// The batch number a merge of checkpoint `id` gives the entries it appends. A merge run again
+/// after a failed flush appends them once more: the flush may have dropped the pages that held
+/// them, and no later flush writes those. The older entry wins a read when it reached the drive;
+/// when it did not, its CRC fails and the new one is read. The store's own batches count from 1
+/// and never reach the top bit.
+fn mergeTag(id: u64) u32 {
+    return 0x8000_0000 | @as(u32, @truncate(id & 0x7FFF_FFFF));
 }
 
 fn mergeInto(store: *delta.Store, older: u64, id: u64) Error!void {
@@ -63,23 +76,27 @@ fn mergeInto(store: *delta.Store, older: u64, id: u64) Error!void {
     defer s.close(oidx);
     var done = try std.DynamicBitSetUnmanaged.initEmpty(store.gpa, @intCast(store.disk_blocks));
     defer done.deinit(store.gpa);
-    _ = try chain_mod.applyOne(s, oidx, odata, store.disk_blocks, &done, .none, store.planted.skip_crc);
+    _ = try chain_mod.applyOne(s, oidx, odata, store.disk_blocks, &done, .none, store.planted.skip_crc, mergeTag(id));
     var append: chain_mod.Append = .{
         .data = odata,
         .idx = oidx,
         .data_off = std.mem.alignForward(u64, try s.size(odata), index.block_size),
         .idx_off = std.mem.alignForward(u64, try s.size(oidx), index.entry_size),
-        .batch = 0,
+        .batch = mergeTag(id),
     };
     const jdata = s.open(chain_mod.data_name(&nb, id)) catch |err| switch (err) {
-        error.NotFound => return,
+        error.NotFound => {
+            try s.fullsync(odata);
+            return s.fullsync(oidx);
+        },
         error.NoSpace, error.AlreadyExists, error.Failed, error.Crashed => return err,
     };
     defer s.close(jdata);
     const jidx = try s.open(chain_mod.idx_name(&nb, id));
     defer s.close(jidx);
-    const added = try chain_mod.applyOne(s, jidx, jdata, store.disk_blocks, &done, .{ .append = &append }, store.planted.skip_crc);
-    if (added == 0) return;
+    _ = try chain_mod.applyOne(s, jidx, jdata, store.disk_blocks, &done, .{ .append = &append }, store.planted.skip_crc, null);
+    // Always: a drop run again finds the blocks an earlier run appended, which the page cache may
+    // hold alone.
     try s.fullsync(odata);
     try s.fullsync(oidx);
 }
@@ -90,7 +107,7 @@ test "a dropped checkpoint's blocks stay readable from the older one" {
     var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
     defer sim.deinit();
     try delta.testDisk(&sim, 4);
-    var store = try delta.Store.init(testing.allocator, sim.storage(), .{});
+    var store = try delta.Store.init(testing.allocator, sim.storage(), .{}, .{});
     defer store.deinit();
     const bs = index.block_size;
     try store.moment(1);
@@ -114,4 +131,96 @@ test "a dropped checkpoint's blocks stay readable from the older one" {
     try drop(&store, 1);
     var nb: [io_mod.name_max]u8 = undefined;
     try testing.expect(!try sim.storage().exists(chain_mod.idx_name(&nb, 1)));
+}
+
+/// Lands a write of `fill` to block `b` through the store's hook.
+fn writeBlock(store: *delta.Store, id: u64, b: u64, fill: u8) !void {
+    const bs = index.block_size;
+    _ = try store.submit(id, .write, b * bs, bs);
+    try store.flushBatch();
+    try store.land(id, &@as([bs]u8, @splat(fill)));
+}
+
+test "a drop after a restart keeps a checkpoint whose delta is empty" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    try delta.testDisk(&sim, 4);
+    var two: []u8 = undefined;
+    {
+        var store = try delta.Store.init(testing.allocator, sim.storage(), .{}, .{});
+        defer store.deinit();
+        try store.moment(1);
+        _ = try store.flushDisk();
+        try writeBlock(&store, 1, 0, 0xA1);
+        try store.moment(2);
+        _ = try store.flushDisk();
+        two = try testing.allocator.dupe(u8, sim.contents(chain_mod.disk_name).?);
+        // No write between checkpoints 2 and 3: delta 2 stays empty.
+        try store.moment(3);
+        _ = try store.flushDisk();
+        try writeBlock(&store, 2, 1, 0xA3);
+        _ = try store.flushDisk();
+    }
+    defer testing.allocator.free(two);
+    var store = try delta.Store.init(testing.allocator, sim.storage(), .{}, .{ .kept = &.{ 1, 2, 3 } });
+    defer store.deinit();
+    try store.moment(4);
+    _ = try store.flushDisk();
+    try drop(&store, 3);
+    const image = try chain_mod.readImage(testing.allocator, sim.storage(), 2, 4, false);
+    defer testing.allocator.free(image);
+    try testing.expectEqualSlices(u8, two, image);
+}
+
+test "a drop run again after a full volume flushes what it merged before removing" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    try delta.testDisk(&sim, 4);
+    var store = try delta.Store.init(testing.allocator, sim.storage(), .{}, .{});
+    try store.moment(1);
+    _ = try store.flushDisk();
+    const one = try testing.allocator.dupe(u8, sim.contents(chain_mod.disk_name).?);
+    defer testing.allocator.free(one);
+    try writeBlock(&store, 1, 0, 0xA1);
+    try store.moment(2);
+    _ = try store.flushDisk();
+    try writeBlock(&store, 2, 1, 0xA2);
+    try store.moment(3);
+    _ = try store.flushDisk();
+    // The merge's first flush fails, then the drop runs again and the power goes.
+    sim.fault = .{ .at = sim.op_calls[@intFromEnum(io_mod.Op.fullsync)] + 1, .op = .fullsync, .effect = .no_space };
+    try testing.expectError(error.NoSpace, drop(&store, 2));
+    try drop(&store, 2);
+    store.deinit();
+    sim.crashAs(.lose_all);
+    sim.restart();
+    const image = try chain_mod.readImage(testing.allocator, sim.storage(), 1, 4, false);
+    defer testing.allocator.free(image);
+    try testing.expectEqualSlices(u8, one, image);
+}
+
+test "a drop run again after a flush that dropped its pages appends its blocks again" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    try delta.testDisk(&sim, 4);
+    var store = try delta.Store.init(testing.allocator, sim.storage(), .{}, .{});
+    try store.moment(1);
+    _ = try store.flushDisk();
+    const one = try testing.allocator.dupe(u8, sim.contents(chain_mod.disk_name).?);
+    defer testing.allocator.free(one);
+    try writeBlock(&store, 1, 0, 0xA1);
+    try store.moment(2);
+    _ = try store.flushDisk();
+    try writeBlock(&store, 2, 1, 0xA2);
+    try store.moment(3);
+    _ = try store.flushDisk();
+    sim.fault = .{ .at = sim.op_calls[@intFromEnum(io_mod.Op.fullsync)] + 1, .op = .fullsync, .effect = .fail_dropping };
+    try testing.expectError(error.NoSpace, drop(&store, 2));
+    try drop(&store, 2);
+    store.deinit();
+    sim.crashAs(.lose_all);
+    sim.restart();
+    const image = try chain_mod.readImage(testing.allocator, sim.storage(), 1, 4, false);
+    defer testing.allocator.free(image);
+    try testing.expectEqualSlices(u8, one, image);
 }

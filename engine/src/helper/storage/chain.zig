@@ -217,7 +217,7 @@ pub fn apply(
             error.NoSpace, error.AlreadyExists, error.Failed, error.Crashed => return err,
         };
         defer s.close(data);
-        written += try applyOne(s, idx, data, disk_blocks, done, sink, trust);
+        written += try applyOne(s, idx, data, disk_blocks, done, sink, trust, null);
     }
     return written;
 }
@@ -230,6 +230,9 @@ pub fn applyOne(
     done: *std.DynamicBitSetUnmanaged,
     sink: Sink,
     trust: bool,
+    /// Entries of this batch count as absent: a merge's own appends, which a merge run again
+    /// writes once more.
+    skip_batch: ?u32,
 ) ChainError!u64 {
     const idx_len = try s.size(idx);
     const data_len = try s.size(data);
@@ -245,6 +248,9 @@ pub fn applyOne(
         for (0..n) |i| {
             const raw = chunk[i * index.entry_size ..][0..index.entry_size];
             const e = index.Entry.decode(raw, trust) orelse continue;
+            if (skip_batch) |sb| {
+                if (e.batch == sb) continue;
+            }
             if (e.block >= disk_blocks) continue;
             if (done.isSet(@intCast(e.block))) continue;
             if (e.off == index.zero) {

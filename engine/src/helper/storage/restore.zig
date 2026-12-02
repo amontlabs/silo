@@ -59,16 +59,19 @@ pub fn run(store: *delta.Store, target: u64, save: u64) Error!void {
     if (store.inFlight() != 0) return error.Running;
     if (store.openId() != save or store.moment_count != 0 or target > save) return error.NoSave;
     try store.flushBatch();
+    // A committed restore left unfinished is ended first, never written over by another.
+    if (try markedSave(s) != null) return error.Unfinished;
     try s.unlinkIfThere(chain_mod.restore_marker);
     try s.unlinkIfThere(chain_mod.restore_tmp);
     prepare(store, target, save) catch |err| {
         abandon(s) catch |e| return e;
         return err;
     };
-    commit(s, save) catch |err| switch (err) {
+    const swapped = commit(s, save) catch |err| switch (err) {
         error.Crashed => return err,
         error.NoSpace, error.NotFound, error.AlreadyExists, error.Failed => return error.Unfinished,
     };
+    if (!swapped) return error.Damaged;
     reopen(store) catch |err| switch (err) {
         error.Crashed => return err,
         else => return error.Unfinished,
@@ -116,12 +119,20 @@ fn abandon(s: StorageIo) io_mod.Error!void {
     try s.syncDir();
 }
 
-/// Step 4, from wherever a crash left it.
-fn commit(s: StorageIo, save: u64) io_mod.Error!void {
+/// Step 4, from wherever a crash left it. Returns whether the restored disk is live. With
+/// neither `restore.tmp` nor the base, the marker is not the restore's: the old disk was never
+/// moved, and the restore is abandoned.
+fn commit(s: StorageIo, save: u64) io_mod.Error!bool {
     var nb: [io_mod.name_max]u8 = undefined;
     const base = chain_mod.base_name(&nb, save);
-    if (try s.exists(chain_mod.restore_tmp)) {
-        if (!try s.exists(base)) {
+    const tmp = try s.exists(chain_mod.restore_tmp);
+    const moved = try s.exists(base);
+    if (!tmp and !moved) {
+        try abandon(s);
+        return false;
+    }
+    if (tmp) {
+        if (!moved) {
             try s.rename(chain_mod.disk_name, base);
             try s.syncDir();
         }
@@ -130,27 +141,30 @@ fn commit(s: StorageIo, save: u64) io_mod.Error!void {
     }
     try s.unlink(chain_mod.restore_marker);
     try s.syncDir();
+    return true;
 }
 
 /// After a start or a crash, before the store opens: finishes a committed restore, or removes
 /// one that did not commit. Returns the save of a restore it finished.
 pub fn recover(s: StorageIo) io_mod.Error!?u64 {
-    const there = try s.exists(chain_mod.restore_marker);
-    if (!there) {
-        if (try s.exists(chain_mod.restore_tmp)) try abandon(s);
+    if (try markedSave(s)) |id| {
+        if (try commit(s, id)) return id;
         return null;
     }
-    const m = try s.open(chain_mod.restore_marker);
-    var bytes: [marker_size]u8 = @splat(0);
-    const got = s.pread(m, &bytes, 0);
-    s.close(m);
-    const save = if ((try got) == marker_size) decodeMarker(&bytes) else null;
-    if (save) |id| {
-        try commit(s, id);
-        return id;
-    }
-    try abandon(s);
+    if ((try s.exists(chain_mod.restore_marker)) or (try s.exists(chain_mod.restore_tmp))) try abandon(s);
     return null;
+}
+
+/// The save a whole marker names, or null when there is none or it is torn.
+fn markedSave(s: StorageIo) io_mod.Error!?u64 {
+    const m = s.open(chain_mod.restore_marker) catch |err| switch (err) {
+        error.NotFound => return null,
+        error.NoSpace, error.AlreadyExists, error.Failed, error.Crashed => return err,
+    };
+    defer s.close(m);
+    var bytes: [marker_size]u8 = @splat(0);
+    if (try s.pread(m, &bytes, 0) != marker_size) return null;
+    return decodeMarker(&bytes);
 }
 
 const testing = std.testing;
@@ -159,7 +173,7 @@ test "a restore lays the checkpoint over the disk and keeps the save" {
     var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
     defer sim.deinit();
     try delta.testDisk(&sim, 4);
-    var store = try delta.Store.init(testing.allocator, sim.storage(), .{});
+    var store = try delta.Store.init(testing.allocator, sim.storage(), .{}, .{});
     defer store.deinit();
     const bs = index.block_size;
     try store.moment(1);
@@ -195,7 +209,7 @@ test "a crash at every call of a restore leaves the save or the target, never ha
         var sim = io_mod.SimStorageIo.init(testing.allocator, call);
         defer sim.deinit();
         try delta.testDisk(&sim, 4);
-        var store = try delta.Store.init(testing.allocator, sim.storage(), .{});
+        var store = try delta.Store.init(testing.allocator, sim.storage(), .{}, .{});
         try store.moment(1);
         _ = try store.flushDisk();
         const one = try testing.allocator.dupe(u8, sim.contents(chain_mod.disk_name).?);
@@ -222,4 +236,32 @@ test "a crash at every call of a restore leaves the save or the target, never ha
         defer testing.allocator.free(saved);
         try testing.expectEqualSlices(u8, two, saved);
     } else return error.TestUnexpectedResult;
+}
+
+test "a marker with neither the restored disk nor the base is no finished restore" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    try delta.testDisk(&sim, 4);
+    const before = try testing.allocator.dupe(u8, sim.contents(chain_mod.disk_name).?);
+    defer testing.allocator.free(before);
+    try sim.writeDurable(chain_mod.restore_marker, &encodeMarker(7));
+    try testing.expectEqual(@as(?u64, null), try recover(sim.storage()));
+    try testing.expect(sim.contents(chain_mod.restore_marker) == null);
+    try testing.expectEqualSlices(u8, before, sim.contents(chain_mod.disk_name).?);
+}
+
+test "a restore does not start over a committed one left unfinished" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    try delta.testDisk(&sim, 4);
+    var store = try delta.Store.init(testing.allocator, sim.storage(), .{}, .{});
+    defer store.deinit();
+    try store.moment(1);
+    _ = try store.flushDisk();
+    try store.moment(2);
+    _ = try store.flushDisk();
+    try sim.writeDurable(chain_mod.restore_marker, &encodeMarker(2));
+    try sim.writeDurable(chain_mod.restore_tmp, sim.contents(chain_mod.disk_name).?);
+    try testing.expectError(error.Unfinished, run(&store, 1, 2));
+    try testing.expect(sim.contents(chain_mod.restore_marker) != null);
 }
