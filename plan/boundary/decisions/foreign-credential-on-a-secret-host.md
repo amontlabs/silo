@@ -50,3 +50,12 @@ named `foreign-credential-refused`. polarzero asked the agent to choose where dr
 to pick the choice that is predictable. The answer is now the first option above, so that the three
 entries about a credential sent where it was not meant to go say one thing. The two other options
 stay above for polarzero to weigh.
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-01-plan-and-threat-model-audit` (on its
+audit branch, not yet on `main`). A computer limited to a model host uploads a file to the
+provider's Files API with a key of its own. The data then goes to an account that is not yours,
+through a host the limit allows. Proposed for MVP: a request to a model host that carries a
+credential other than this computer's placeholder or its known sign-in is refused, and this entry
+joins the needs of `open-limited-or-closed` and `model-traffic-read`.

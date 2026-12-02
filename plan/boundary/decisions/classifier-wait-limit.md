@@ -50,3 +50,16 @@ keeping the 2 s wait for its opinion and the hold's 90 s, each with its own time
 `on_no_opinion` set to deny or leave to the rules. The detector decided in 0.1 ms (p50) and
 0.5 ms (p99) on 6,188 requests in two minutes; a unit test ends a precaution that never answers at
 the limit (`boundary/src/hold.zig`).
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-01-rules-precautions-extensions-tla-audit`
+and `research/2026-12-01-plan-and-threat-model-audit` (on their audit branches, not yet on `main`).
+"Left to the rules" lets a request pass that no opinion was given about. TLC forwarded one in four
+ways: Silo's limit on the wait (3 states), the classifier at its limit of commands (6), the
+classifier's computer stopped (5), and the recorder's own limit on the classifier's command (5). The
+program inside chooses the second by sending two requests at once, or a tool call of 200 KB. With
+"hold for you" or "deny" the property holds on every state, and "hold for you" also keeps the
+request passable on your yes. Proposed: "A wait for a precaution that ends without its answer, for
+any reason, holds the request for you. It is never left to the rules. Each such end is a fact, and
+three in a row raise an alert." The same holds for `extension-that-does-not-answer`.

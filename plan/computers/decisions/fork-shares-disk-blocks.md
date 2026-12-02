@@ -127,3 +127,19 @@ on polarzero's M4 Max:
   also held back flushes. That confirms using copy-before-write `delta` for frequent checkpoints
   (`checkpoint-per-system`), keeping `clonefile` for occasional forks and stopped restores (4–6 ms
   with the computer stopped).
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-01-checkpoints-durability-tla-and-audit`,
+`research/2026-12-01-macos-security-and-apfs-live-probes` and
+`research/2026-12-01-punchhole-thinning-and-wave3c-counter-tla` (on their audit branches, not yet on
+`main`).
+
+- "stores only what changes afterwards" is true of a fork of the running disk. A fork of a
+  checkpoint is a clone of `disk.raw` with the newer deltas laid over it, so on creation it holds
+  every block changed since that checkpoint.
+- On a full volume, a fork's write to a block it still shares with its parent returns success and
+  fails at the flush, and `disk.raw`'s own writes after a fork do the same. The plan says that the
+  helper flushes before it answers a guest's write on a fork, or reports the guest's next flush as
+  failed and pauses the computer; and that a failed flush, including the one that commits a
+  checkpoint, counts as a failure (`forking-a-computer`'s audit notes).

@@ -113,3 +113,33 @@ runs. What the probe must report for it to work: Codex is a static binary that c
 `openat`; Claude Code writes through `/proc/self/fd/N/...`; git makes files with `link`. A probe
 that watched `openat` alone missed all of those, and their file facts showed as unattributed.
 The files a fork's runs wrote after the fork matched as they did in main.
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-01-vm-kernel-patches-exploit-audit`,
+`research/2026-12-01-vm-kernel-wave2-counter-audit`, `research/2026-12-01-books-balance-receipts-tla-audit`
+and `research/2026-12-01-punchhole-thinning-and-wave3c-counter-tla` (on their audit branches, not yet
+on `main`). The build requirements are in the audit notes of `reports-matched-to-facts`. Wording changes
+proposed for polarzero:
+
+- "a content write is matched when the disk shows that file's content change" does not say which
+  change; a raw write months later was put down to the run that last wrote the file. Proposed:
+  "…at the first commit that lands the file's data and is not wholly a raw write the kernel
+  reported".
+- The UDP rule cannot tell two flows to one server apart. Proposed: the kernel reports a UDP socket's
+  first send with its source port, and UDP is joined by it.
+- "kernel count epoch" does not say when it changes. Proposed: every restore and fork opens a new
+  count, after the paused guest's ring is drained.
+- Two buckets are one short. Proposed: "not matched yet" until the ring is drained past the fact's
+  mark, then one opinion written once.
+- "a kernel gap" does not say which facts it reaches, nor forbid calling a fact a gap otherwise.
+  Proposed: "A gap reaches the facts whose window, from the last checkpoint or restore line to the
+  fact's mark, holds it. A fact is unattributed because of a kernel gap only when that gap sits in
+  its window."
+- The hostile suite lists raw `/dev/vda` writes to metadata blocks with no expected outcome; today
+  the outcome is nothing, and it should be a gap. Its benchmark check ("zero facts `unattributed: no
+  report`") fails on Docker without a rule for overlayfs copy-up.
+- Attribution assumes a process acts for itself. Root in run B can attach to a process of run A with
+  `ptrace` or write its memory, and every report then names A. Proposed: the kernel reports `ptrace`
+  attaches and remote memory writes, and the matcher calls a touched process's later facts
+  unverified. Not tested.

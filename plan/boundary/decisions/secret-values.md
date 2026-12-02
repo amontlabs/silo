@@ -127,3 +127,44 @@ whole value in 733 and part of it in 30. To keep the property:
 
 This also answers "how replies are searched without slowing them", for the record. The same lookup
 fits the boundary's search of a host's replies.
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-01-boundary-parsers-exploit-audit`,
+`research/2026-12-01-boundary-wave3-hardening`, `research/2026-12-02-boundary-and-storage-wave5-counter-audit`,
+`research/2026-12-01-engine-wave3-counter-and-integration`,
+`research/2026-12-01-boundary-secrets-links-tla-and-audit`,
+`research/2026-12-01-cli-and-engine-hardening-audit`, `research/2026-12-01-engine-crypto-sim-sourcecheck-audit`
+and `research/2026-12-02-wave5a-engine-index-counter-audit` (on their audit branches, not yet on
+`main`). Each sentence below of the taken answer let a value through in a test; the build
+requirements are in `secrets-held-outside`'s audit notes. The proposed text is for polarzero:
+
+- "as it is, as base64, or as a run of 12 or more of its characters": the swap's own percent
+  encoding came back unsearched, and so did JSON, JavaScript and HTML escapes, event-stream lines,
+  UTF-16, and a value written by two readers (JSON inside a URL's query, JSON inside a JSON
+  string). Proposed: "in every form one or two readers of the reply decode to the value (percent,
+  JSON, JavaScript and HTML escapes as their standards read them, event-stream lines, UTF-16); a
+  value written three times over is not caught, as one reversed or hashed is not". It costs a
+  second view of the reply, about 1.4 times the time on text dense with escapes. The run of 12 gave
+  back a 53-byte key in 1,143 echoes.
+- "as base64": the commonest place is HTTP Basic credentials, where the value follows `user:` inside
+  one base64 text; a search for the value's own base64 misses it two times in three. Whether "as
+  base64" covers it (three offsets searched) is to say, and so is hex.
+- "in headers and in bodies": the prototype searched no 1xx head, no stream after a `101` and no
+  trailer. Proposed: "in every byte the host sends after a request that carried the value".
+- "A compressed reply whose bytes already sent would hold the value is cut": a zstd decoder does not
+  know until its block is whole; a coding that stops before the body ends, and bytes a decoder
+  skips, leaked. Proposed: "a compressed reply is searched as it came and as it decodes, no
+  compressed byte is sent before what it decodes to was searched, and one whose coding does not end
+  where its body ends is cut".
+- "never writes it to the record": the engine's own simulator promises only values given since the
+  process started, a deleted secret's value is no longer searched for, and text written before its
+  value became a secret (a checkpoint label) is handed out unchecked. Proposed: "The engine never
+  hands out a secret's value it holds, in any answer or event, whenever the text holding it was
+  written", with values kept in the Keychain and searched until you say a deleted one is revoked. A
+  value already in the record when it is added is refused at `secrets.add`, or the line is handed
+  out with the placeholder in its place; the second changes what `record-queried-with-ordinary-tools`
+  hands out.
+- The engine's own redaction of links does not take the run of 12, and drops a link whose decoded
+  URL holds a value. The decision says which forms the engine takes out of what a program sends, and
+  whether such a link is dropped or redacted.

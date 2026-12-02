@@ -25,3 +25,12 @@ agree.
 ## Notes
 
 The standard model: what is accepted at install is what is enforced.
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-01-rules-precautions-extensions-tla-audit`
+(on its audit branch, not yet on `main`). You take `protect` back from a guard because it paused
+main twice. A `pause` the engine accepted a moment before runs after you took the tool back (TLC).
+The same race comes with an upgrade to a version that does not name the tool, and with removing the
+extension. Proposed, added: "A tool call takes effect only if nothing granted to the extension
+changed since the engine accepted it; otherwise it is refused, and the refusal is a fact."

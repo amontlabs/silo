@@ -27,3 +27,14 @@ An agent's part, 29 November 2026.
 A second agent, as `judge`, reviewed this entry under `owners-part-on-engine` and agreed it qualifies for `--by agents` and belongs in `mvp` right after `engine-program-and-clients`: `core-simulator` was agent-taken, this entry sets no word, principle or property and changes nothing user-visible, and a check can show it holds (planted faults in the loop and recorder must be caught, and the source check refuses direct OS calls in `src/loop/` and `src/recorder/`).
 
 The judge noted that "the loop that feeds it" left ambiguous whether the recorder's storage sits inside the simulated disk and clock interface, even though recovery, flush, torn-rotation and deleted-scope bugs happened across both `loop/` and `recorder/`. The answer includes the recorder's storage so that the whole persistence and recovery boundary is simulated deterministically from the start of MVP.
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-01-sys-simsys-driver-wave4-audit` (on its
+audit branch, not yet on `main`). The simulated machine stops at the process. Four bugs of that
+audit sit at the edge it does not model: the descriptors a process starts with, a second process, a
+signal, the kind of file at a path. One made the engine refuse its own data after one failed write,
+and no simulator could show it, because the simulated system hands out descriptors from 3. Proposed,
+added: a check that runs the built `silo-engine` as a process under hostile launches, with standard
+descriptors closed, a second engine with the lock file removed, a FIFO in place of each file, and
+SIGTERM at each step of start.

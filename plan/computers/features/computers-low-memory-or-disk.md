@@ -15,3 +15,23 @@ The options:
   the middle of a write.
 
 Recommended: build it. The meters are facts Silo reads from outside, so it can act on them exactly.
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-01-macos-security-and-apfs-live-probes`,
+`research/2026-12-01-punchhole-thinning-and-wave3c-counter-tla`,
+`research/2026-12-01-checkpoints-durability-tla-and-audit` and
+`research/2026-12-01-plan-and-threat-model-audit`. The reports are on their audit branches, not yet
+on `main`.
+
+- On a full APFS volume, a write to a block that a fork's disk, a checkpoint or a local snapshot
+  still shares is accepted by `pwrite` and fails with `ENOSPC` at the flush, while reads show the
+  new bytes. A computer that writes then learns of the failure at its next flush, which ext4 treats
+  as an I/O error of its journal. "Writes in a computer fail as on a full disk" holds only if the
+  helper checks each flush and pauses the computer on the first failure.
+- The `F_FULLFSYNC` that commits a checkpoint can fail with `ENOSPC` too, and counts as a failed
+  checkpoint.
+- Removing checkpoints under a local snapshot frees nothing until macOS deletes the snapshot
+  (the audit notes of `thinning-old-checkpoints`).
+- One computer can fill the volume and make the low-disk rule pause every computer. The threat
+  model proposes that low disk pauses the computer that grows first. polarzero's to rule.

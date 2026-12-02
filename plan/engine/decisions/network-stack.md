@@ -377,3 +377,28 @@ loopback services, Wi-Fi/Ethernet, direct link and Tailscale).
   mode the boundary enforces its own per-computer dial limit without stalling gvproxy.
 - **Still to verify:** `VZFileHandleNetworkDeviceAttachment` large MTU and restart behavior on
   Apple's framework for macOS computers (Mac kit tests 36 and 42).
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-01-linux-vm-hostile-design-and-tla`,
+`research/2026-12-01-vm-kernel-patches-exploit-audit`, `research/2026-12-01-vm-kernel-wave2-counter-audit`
+and `research/2026-12-01-boundary-parsers-exploit-audit` (on their audit branches, not yet on
+`main`). The build requirements are in `computers-linux-main-on-a-mac`'s audit notes.
+
+- "a stack restart restores the computer's network" must also restore the mode: a gvproxy started
+  again with its first arguments reopens a closed computer. Proposed: "gvproxy ends with its
+  helper, and the helper starts it again with the mode the computer has now."
+- The private-address rule is a list of addresses, and a VPN's networks are routes: a split-tunnel
+  VPN's ranges were reachable. Proposed: "an open network leaves the Mac only through the interface
+  of its default route, never through a tunnel's routes", and when the default route is a VPN, Silo
+  says the network cannot be opened without going through it. Binding does not cover the Mac's own
+  addresses and loopback, so the `private` and `host` deny lists stay.
+- "only DNS on port 53 when enabled" reached the home router, mDNS and the VPN's resolver through
+  the Mac's resolver. Proposed: "DNS when enabled is answered by Silo's resolver, which answers
+  public names only", and `-sealed` does not start without it.
+- What one computer may hold of the Mac's ports and sockets is not said; the UDP bound written so far
+  is per computer, so 16 computers can take the Mac's 16,384 ports. Proposed: shares of one budget
+  per Mac.
+- The rule lives in gvproxy, and the boundary's own connections never pass gvproxy: in an open
+  computer the boundary connected to the Mac's loopback on port 443. The same rule holds for every
+  connection the boundary opens (the audit notes of `network-modes`).

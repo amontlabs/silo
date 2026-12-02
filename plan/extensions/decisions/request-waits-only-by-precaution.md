@@ -18,3 +18,12 @@ The options:
 
 Recommended: promise it. Installing an extension that only reads should never slow your agents, and
 a promise with a check is how Silo keeps that true as it changes.
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-01-rules-precautions-extensions-tla-audit`
+and `research/2026-12-02-wave4e-counter-and-recipes-security-audit` (on their audit branches, not
+yet on `main`). You remove a guard while a push waits for its opinion, and its "deny" arrives after.
+No entry says what it does. Proposed, added: "An opinion that arrives after you removed its
+precaution does nothing; the request is left to the rules." A precaution removed and replaced at
+once is a second case, proposed in the notes of `synchronous-precaution-path`.

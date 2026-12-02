@@ -86,3 +86,13 @@ compacts earlier messages to fit its context window, and an instruction or limit
 drop out of the summary. Because Silo records each model call at the boundary, the Audit extension
 can compare the instructions sent in earlier model calls with what the agent sends after
 compaction, and record an opinion when a constraint disappears or is broken afterward.
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-01-rules-precautions-extensions-tla-audit`
+and `research/2026-12-01-plan-and-threat-model-audit` (on their audit branches, not yet on `main`).
+The Audit extension wakes on new lines of the record and gives an opinion on them. Its opinion tool's
+use is itself a line, so without the filter in the audit notes of `extension-that-protects` it wakes
+itself for ever, and each wake is a model call billed to your key. The computer it watches also
+writes the lines that wake it, so a hostile computer can run up that bill by writing files: the
+extension starts with a budget of wakes.

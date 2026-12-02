@@ -19,3 +19,25 @@ The options:
 
 Recommended: build it. A push about to leave is where a judgement is worth the wait, and since an
 extension can only deny, hold or pause, a wrong answer costs time and never opens anything.
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-01-rules-precautions-extensions-tla-audit`
+and `research/2026-12-02-wave4e-counter-and-recipes-security-audit` (on their audit branches, not
+yet on `main`).
+
+- **No extension wakes itself.** Its tool use is a fact in the record, so a new line that wakes it
+  again (TLC, 10 states). So do the lines the engine writes about it: a refused call, an ended
+  command, a skipped wake. With its computer stopped, each skipped wake writes a line that wakes it,
+  for ever, with no call at all.
+- **Two extensions do not wake each other for ever.** Filtering by source either loops (A's tool use
+  wakes B and B's wakes A, 19 states) or forbids `extensions-in-sequence`, and still loops through
+  the line a precaution writes on A's opinion (11 states). Every line carries the depth of the wake
+  that caused it, through an extension's tool use and through what a precaution does on its opinion.
+  An extension is never woken by its own tool use, nor by a line at the fixed depth of
+  `extensions-in-sequence`.
+- **The reply an extension reads is the one the computer got**, with placeholders in place of
+  secrets. Case: `main` signs in by OAuth, and an extension that reads that host would otherwise be
+  handed the token endpoint's reply with the token in it.
+- The waits and the late yes under a precaution are in `precaution-on-a-waiting-call`'s audit
+  notes.

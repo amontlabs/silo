@@ -19,3 +19,23 @@ Recommended: permanent checks in Zig, plus mandatory throwaway TLA+ trials befor
 - `model-tool` and `model-of-access-first` stay in force: there is still no permanent second model of access or of the core, and no CI check runs TLC.
 - `tools/tla/tlc` runs TLC from a pinned `tla2tools.jar` (v1.7.4) with deadlock checking on, `-coverage 1` enforced against zero-transition (dead) actions, and a sandbox-safe temporary directory.
 - On 29 November 2026 polarzero agreed to this direction in conversation and took the entry on the text above.
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-01-linux-vm-tla-counter-audit`,
+`research/2026-12-01-boundary-oauth-tla-counter-audit`,
+`research/2026-12-01-tools-governance-ci-keychain-audit` and
+`research/2026-12-01-governance-workshop-wave3-counter-audit` (on their audit branches, not yet on
+`main`). Four gaps in what a trial must pass, each found on a real trial:
+
+- "Every operation ends" passed for a protocol that fails every start. Add a second liveness
+  property: with no fault, the operation succeeds.
+- With weak fairness on the clock, any "completes if no fault" property passes, since every fair run
+  reaches the time limit first. State what must happen once a limit passed, from that moment.
+- A planted fault for a liveness property must act only after a fault. The zero-dead-action gate
+  does not catch a mutant that acts only then.
+- TLC cannot show an action it never instantiated, so "zero dead actions" claims more than it can
+  show. Either each trial's `.cfg` lists its actions in a comment `tools/tla/tlc` reads, and the
+  gate fails on one listed and absent, or the promise becomes "every action TLC instantiated fired".
+
+These belong in `guides/engineering.md`, under "What the trial must pass".

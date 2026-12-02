@@ -45,3 +45,113 @@ build in place of a macOS computer, and `computers-main-on-a-mac` comes after th
 An agent's part, 25 November 2026. It counts 96 open decisions with the first build's other
 features, against 87 for the macOS computer with the record of model traffic (#373). The 10 that
 only it needs, and the 3 whose answer changes, have second opinions in the specs' `decisions.md`.
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from the audits of 1 and 2 December 2026. They checked this
+feature with TLA+ trials and attacked its prototypes as root inside the computer. Their reports are
+still on their audit branches, not on `main`; each is named by its folder under `research/`. What
+follows has to be built in, or the computer breaks a property the plan already holds.
+
+**The engine, the helper and gvproxy.** Two TLA+ trials
+(`research/2026-12-01-linux-vm-hostile-design-and-tla`, `research/2026-12-01-linux-vm-tla-counter-audit`)
+checked how the engine starts, stops and takes back helpers across crashes, lost messages, a guest
+that reboots itself and a reused pid. TLC prints a counterexample with any of these rules switched
+off.
+
+1. Each helper holds a lock on its computer for as long as it lives. A free lock is the only proof
+   that a helper is gone: never a pid, a socket path, or `launchctl bootout` returning. Case: a
+   helper dies, its pid goes to another program, a deadline fires, and the engine kills that
+   program.
+2. A helper reads the computer's lease under that lock and exits unless the lease names it. A helper
+   still waiting for the lock reads the lease meanwhile and exits once it no longer names it. Case: a
+   start is given up while its helper waits for the lock, and the helper then boots a computer the
+   engine records as stopped.
+3. Commands and statuses carry the effect number, and an older one changes nothing. Case: a command
+   sent before a mode change reaches a helper that booted with the new mode and puts the old one back.
+4. A change of network mode ends only on a status that shows it, or on proof that the helper is
+   gone. Case: "closed" is acknowledged while the network is still open.
+5. A restore's disk swap commits with the effect that asked for it. Case: the engine crashes after
+   the swap and before its flush, restarts, and swaps again over a disk the restarted computer wrote.
+6. gvproxy ends with its helper. A helper that starts gvproxy again gives it the mode the computer
+   has now. Case: gvproxy restarted with its first arguments reopens a closed computer.
+7. A drop ends only once no gvproxy is left and `launchctl print` no longer finds the computer's
+   job. The files of a dropped computer are removed only after "dropping" is flushed.
+8. A client is told only what is flushed.
+9. A passed deadline kills only a helper whose virtual machine is wanted gone: a stop, a drop, a
+   restore before its swap, or a start being given up. Otherwise the operation fails and the
+   computer is shown as not observed. A resend never moves a deadline. Case: a Mac short of memory
+   answers late once, and you lose a running computer. The first trial's law
+   `a_passed_deadline_ends_the_helper` has to follow this rule.
+10. To give up a start, the engine writes and flushes the lease's fence (`run = false` with the
+    start's effect) before it reads the lock.
+11. A computer's folder, lease, lock, socket, SSH key and launchd label are named so that no history
+    ever repeats them: a random 64-bit id per computer, or a start that lists launchd's Silo jobs
+    and the folders and raises the id counter past every id it finds. Case: after the engine loses
+    its record, the next computer gets id 1 again and writes its lease and disk under a helper that
+    still runs. Today `State.init` restarts every counter.
+12. A start's deadline begins once `launchctl bootstrap` returns. The lease names a new generation,
+    flushed, before launchd is asked to start it.
+13. Each helper is a launchd job, one label per computer, with `RunAtLoad`, no `KeepAlive`, and
+    `AbandonProcessGroup` left false, so that launchd ends gvproxy with it. gvproxy stays in the
+    helper's process group (no `setsid`). The first build's specs set `AbandonProcessGroup true` on
+    the engine's and the recorder's jobs; helper jobs must not copy that.
+
+The trials also add a positive liveness property (with no fault, a start succeeds), which the first
+trial's own properties missed, and map each property to a new law of `engine/sim/laws.zig`.
+
+**A computer that stops by itself.** The core has no input for it: `engine/src/core/input.zig` has
+two observations, neither about a computer, and `engine/src/core/moves.zig` moves a computer only on
+a call. After `sudo reboot` inside, libkrun ends in 2 s and the app keeps showing a running computer,
+which `app-shows-only-real-states` forbids. The observation, and its cell in `moves.zig` for every
+state, belong in this feature, whatever `computer-stops-by-itself` later decides about starting it
+again.
+
+**A pause that lands late.** A pause that times out stays queued (libkrun patch `0004`) and lands
+after the engine has moved the computer back to running. One SSH client that stops reading freezes
+vsock and libkrun's event loop, so pause and stop time out. Test: `ssh computer 'cat /dev/zero' |
+sleep 600`, then pause, resume and stop; each answers within its deadline.
+
+**The disk the journal tap reads** (`research/2026-12-01-vm-kernel-patches-exploit-audit`,
+`research/2026-12-01-vm-kernel-wave2-counter-audit`).
+
+- libkrun patch `0003` gives the write hook a write's bytes by reading the guest's buffer a second
+  time, after the write. A guest thread that rewrote the buffer in between made the hook record bytes
+  that are not on the disk in 192 of 300 writes. The same code sized a host buffer by descriptors
+  that all point at the same guest pages: 64 MiB for a computer with 1 MiB of memory. The fix copies
+  each piece once into a bounce buffer of at most 1 MiB (21 of 21 tests).
+- The root filesystem goes on the whole disk, and Silo's kernel sets
+  `CONFIG_BLK_DEV_WRITE_MOUNTED=n`. Shown on Linux 7.0: with root on `/dev/vda1`, the option refuses
+  writes there and accepts the same bytes through `/dev/vda` or a loop device over it. With the
+  filesystem on the whole disk, it refuses both.
+- The kernel gets `kaslr-seed` and `rng-seed` in the device tree. Today it boots without KASLR.
+
+**The network stack.**
+
+- `-sealed` lets traffic leave only through the interface of the Mac's default route, and refuses
+  to open the network when that route is a tunnel. Today its deny list reads the Mac's interface
+  addresses and never its routes, so the ranges a split-tunnel VPN routes are reachable; shown on a
+  real `utun0` route. Silo's boundary binds its own sockets the same way.
+- `-sealed` requires Silo's own resolver. Today it asks the Mac's: `.local` names go out as
+  multicast on your network, a VPN's domains to the VPN's resolver, and PTR lookups to your router.
+- What one computer holds of the Mac is bounded, as shares of one budget per Mac: UDP flows (1,024
+  in the patch), pings in flight (64), name lookups (128), TCP relays and hand-off buffers. Today any
+  process in the computer holds one host UDP socket per flow for 90 s, with no limit, and a Mac has
+  16,384 such ports.
+- Connection facts are written after IP reassembly. A SYN cut after 8 bytes of TCP header left no
+  fact while gvproxy reassembled it and dialled. Until the hand-off writes those facts, the relay
+  drops any IPv4 fragment it cannot read whole.
+- `64:ff9b::/96` (NAT64), `198.18.0.0/15` (where proxy tools on the Mac answer), `192.0.0.170` and
+  6to4 addresses are refused in every mode.
+- The helper spawns gvproxy with `POSIX_SPAWN_CLOEXEC_DEFAULT` and its own environment, and ignores
+  SIGPIPE. Today gvproxy inherits every descriptor the helper has open.
+
+**What the computer makes the Mac write.** The console log, the reports and libkrun's warnings each
+get a budget, and the console's escape sequences are removed before they reach a log. Today root can
+flood `/dev/hvc0` with no size limit.
+
+**Before it ships.** Section 4 of `research/2026-12-01-linux-vm-hostile-design-and-tla` lists 19
+hostile tests, each with what it checks and when it passes: the engine, the helper and gvproxy killed
+at each step, `sudo reboot` inside, a reused pid, the Mac powered off during writes with 10
+checkpoints kept, `O_DIRECT` writes racing their buffer, a console flood, a mode change racing kills,
+and a disk that fills while other computers write.

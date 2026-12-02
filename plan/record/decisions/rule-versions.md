@@ -20,3 +20,12 @@ rule text decided.
 
 "Driver" and "core" are the engine's words, set by `engine-shape` in the part `engine`. The record
 names no check for this sentence: `simulator` is put forward here.
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-01-rules-precautions-extensions-tla-audit`
+(on its audit branch, not yet on `main`). You add a deny rule, then say yes to a held push. The new
+version goes from the core to the helper; your yes goes from the app through the engine. When the
+yes arrives first, the helper releases the push under the old rules (TLC). Proposed, added: "An
+answer to an ask names the rule version in force when you gave it. A driver applies it only once it
+holds that version."

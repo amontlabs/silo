@@ -54,3 +54,14 @@ The answer's last sentence was added on 22 November 2026, from these lessons.
   its guards. No second path writes directly. Every effect leaves the core through one function,
   where its id, kind and once-only key are checked.
   ([source](https://github.com/evmts/guillotine-mini/blob/edafd394bc0aa48a9691b037da36b6f36525121a/BUG_HUNT_REPORT.md?plain=1#L300))
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-01-linux-vm-tla-counter-audit` and
+`research/2026-12-01-boundary-oauth-tla-counter-audit` (on their audit branches, not yet on `main`).
+"Ids are never reused" holds within one history only: `State.init` restarts every counter. Anything
+named after an id outside the engine's own history folder then collides after a new history, or
+after an older backup is put back. Keychain items are named outside the engine too, and in a trial a
+repeated item name sent one secret's value to another secret's host. Proposed: "Ids are never reused
+within a history. A name outside the engine (a file, a socket, a launchd job, a Keychain item) uses
+an id that no history repeats."

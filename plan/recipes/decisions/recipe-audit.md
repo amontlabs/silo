@@ -49,3 +49,13 @@ builds it.
   path segments. Refuse two paths that differ only in case, which collide on macOS APFS, and cap
   file count, directory depth, single-file size and total size before unpacking.
   ([source](https://github.com/wevm/uphill/blob/57c8cd9d0ad89cb33647abd8ae2ab9c3f1c7355b/crates/engine/src/pack.rs#L783))
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from
+`research/2026-12-02-wave4e-counter-and-recipes-security-audit` (on its audit branch, not yet on
+`main`). You clone an open-source project whose repository holds a recipe, and an agent asks Silo to
+test a change: its pieces and packages are built with nothing shown. Proposed, added: "A recipe Silo
+did not ship and has not built before is shown, with what each part runs when it is installed, and
+built only with your yes; a change to it is shown as a difference." And: "A security fix skips the
+wait only when an advisory from someone other than the publisher names it."

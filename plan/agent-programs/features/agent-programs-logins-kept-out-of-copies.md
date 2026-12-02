@@ -24,3 +24,28 @@ least.
 An agent's doubt, from drafting this feature on 21 November 2026.
 
 It rests on `logins`, which is open. It may be too early to be a feature.
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026. A TLA+ trial of logins in forks and restores
+(`research/2026-12-02-traffic-denial-login-ssh-tla-audit`, on its audit branch, not yet on `main`)
+found that a login leaves through the disk's bytes, not only its files:
+
+- A login file removed from a fork's copy stays in its freed blocks, and each renewal that rewrote
+  it left an earlier refresh token there. A replaced refresh token used from the fork makes the
+  provider revoke the whole login, which is how OAuth's reuse detection works: `main` is signed out
+  though nothing in it changed (TLC, 5 and 7 states). After replaying the journal of the fork's
+  copy, Silo punches every block ext4 marks free, and keeps `inline_data` and `data=journal` off in
+  its images.
+- A transcript that holds `cat ~/.codex/auth.json` carries the token into the fork with the
+  conversation. Copies of a token of a program Silo knows are overwritten, found by their form.
+- A login that rotates is never carried into a fork: whichever computer renews second uses a
+  replaced token, and both are signed out. The notes of `fork-and-sign-in` measured this with Codex
+  0.172.0 and Claude Code 2.1.331. Carrying is offered only where the boundary holds the login, as
+  for an API key or an MCP sign-in.
+- A restore takes the login back to a replaced token (`restore-to-a-checkpoint`'s audit notes).
+- A fork made from memory copies the tokens a program holds in memory, which no disk rule reaches
+  (`forks-of-running-linux`).
+- "By accident" is the scope this feature can promise: an agent that copies
+  `~/.claude/.credentials.json` to `/var/tmp/x` on purpose carries it into every fork
+  (`research/2026-12-01-plan-and-threat-model-audit`).

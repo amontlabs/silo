@@ -33,3 +33,14 @@ The answer above is (a). Under each, whatever was running in it is gone. Whether
 again with it is part of the question.
 
 polarzero asked that it be decided with the whole design.
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-01-linux-vm-hostile-design-and-tla` and
+`research/2026-12-01-linux-vm-tla-counter-audit` (on their audit branches, not yet on `main`). A
+start the engine makes on its own must be refused once any call has moved the computer since the
+stop, or a drop you made meanwhile races it. The stop must also be the guest's or the helper's,
+never the engine's own end of a helper it could not reach, which would be shown to you as a computer
+that stopped by itself. The built core has no input for this stop at all: after `sudo reboot`
+inside, the app shows a running computer that is not. The observation, and its moves for every
+state, belong in `computers-linux-main-on-a-mac`.

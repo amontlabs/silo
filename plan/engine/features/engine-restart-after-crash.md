@@ -28,3 +28,19 @@ whoever builds it.
   to test that the engine stops and restarts from saved state. Guillotine forks each test but waits
   without a deadline, so one hang blocks the whole run.
   ([source](https://github.com/evmts/guillotine/blob/dbdf61bd7902c726cdfb4cf80d60ed0e02da5663/specs/CLAUDE.md?plain=1#L84))
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026. The TLA+ trials of
+`research/2026-12-01-linux-vm-hostile-design-and-tla` and
+`research/2026-12-01-linux-vm-tla-counter-audit` (on their audit branches) checked how a restarted
+engine takes back its helpers. Their rules are in `computers-linux-main-on-a-mac`'s audit notes,
+where they have to be built first. Two of them matter most here:
+
+- A helper the engine cannot reach counts as not observed, never as stopped, and is killed only when
+  its virtual machine is wanted gone. Killing on any passed deadline loses a running computer to one
+  late answer.
+- A restarted engine, or one put back from an older backup, never hands out a name a running helper
+  holds: at start it lists launchd's Silo jobs and the computers' folders, keeps any it has no row
+  for running, tells you, and never uses those names again. The same holds for Keychain items
+  (`secrets-held-outside`'s audit notes).

@@ -163,3 +163,28 @@ spike, matching by id, never saw the result: the probe stayed armed, and the all
 the denied one failed too. Matching a result by the call's name when the call had no id fixed it.
 When the model gives an id, Gemini CLI sends it back unchanged. Two calls to the same tool in one
 reply, with no ids, cannot be told apart this way; that was not tried.
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-02-traffic-denial-login-ssh-tla-audit` and
+`research/2026-12-01-plan-and-threat-model-audit` (on their audit branches, not yet on `main`).
+Cases the answer leaves open, from a TLA+ trial of the window in which a denied call is kept back:
+
+- **When the window ends.** In Google's format a result is matched by tool name, so any request with
+  an earlier result of that tool ends it. A dropped reply leaves a window no result ends, and a
+  restart forgets every window. Add: a window ends only on the request that continues the
+  conversation at that reply, from the process that received it, or on a resend at the turn before;
+  windows are written before the probe is armed and synced to the probe at start; the probe holds a
+  set of windows; every disarm is answered before anything is passed on; every call of a reply is
+  held until each is decided; a resend of a withheld request gets a final error; and the hold stays
+  under the program's idle timeout.
+- **What the probe stops.** It applies to every process the program started, so `npm install`,
+  started by an allowed call just before another call's denial, has its writes refused halfway.
+  Write: the program's own process and what it starts after the arm; a process already running, and
+  what it starts, run on. Input to a running process (a shell session, `write_stdin`) is a call the
+  probe cannot make fail, and an allowed call of the same program that starts in a window fails too;
+  both should be said.
+- **What it promises.** The deny rests on a program inside the computer: root can answer "ready"
+  from a probe it replaced and run the call. Proposed in the threat audit: "Denying a tool call
+  tells an honest agent program. It does not stop a hostile one: what stops it is a rule on the
+  request the call would make." The ask and the precaution say so.

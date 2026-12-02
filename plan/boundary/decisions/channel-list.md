@@ -43,3 +43,18 @@ in the list, not that the list stays short.
   one model server on your Mac, through the boundary, that lets through only calls that run or list
   a model. It is a question for `program-that-cannot-be-read`, and it touches
   `nothing-shared-from-your-device`.
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-01-plan-and-threat-model-audit` and
+`research/2026-12-02-traffic-denial-login-ssh-tla-audit` (on their audit branches, not yet on
+`main`). Two ways out are missing from the list:
+
+- **Links.** A closed computer asks to open `http://192.168.1.1/apply.cgi?…`, or a URL carrying 1 KB
+  of a private file in its query; with your yes, your browser makes the request. The built check
+  accepts any `http` or `https` URL, loopback and private addresses included. Proposed: a link is
+  the eighth channel, with its own rule: only `https` to a public host; the ask shows the host and
+  the decoded query, with its length; a closed computer opens no link; a callback port is opened
+  only for a `redirect_uri` to loopback in the link itself.
+- **The `silo` command inside a computer**, by which an agent makes forks and fresh computers, is a
+  way between computers (notes of `agents-making-computers`).

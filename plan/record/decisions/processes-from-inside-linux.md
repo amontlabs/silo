@@ -152,3 +152,18 @@ through a call to the helper is measured against the same target; it cannot be s
 inside without a kernel exploit, and where it meets the target it replaces the probe for starts and
 exits." The case: an agent with root stops the probe, then deletes a folder; the record has a
 silent source and file facts with no process behind them.
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-01-vm-kernel-patches-exploit-audit` and
+`research/2026-12-01-vm-kernel-wave2-counter-audit` (on their audit branches, not yet on `main`).
+
+- Process serials "never reused within a boot" hold for 2^32 processes: 12 hours at 100,000 forks a
+  second. Proposed: "a 64-bit count; a process past 2^32 - 1 gets no serial, and its chain of
+  creators shows a gap".
+- The notes say raw block writes are "caught by the outside virtio-blk write hook rather than
+  `CONFIG_BLK_DEV_WRITE_MOUNTED=n`". The hook sees every raw write, but the tap cannot tell root's
+  journal or metadata blocks from jbd2's: a rename by a directory block rewritten in place left no
+  fact. Proposed: set the option, and boot from a filesystem on the whole disk, since the option
+  leaves `/dev/vda` writable when the root is `/dev/vda1` (shown on Linux 7.0). `computer-image`
+  then keeps one filesystem as the computer's disk.

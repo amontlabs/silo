@@ -27,3 +27,24 @@ From polarzero's list of smaller features, where most are extensions (`what-ship
   the tree of processes it started and the memory and CPU each used over time. The command and
   parent are here, and so is the use over time, sampled. Without it these can only be guesses, and
   extensions that others write cannot build them.
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-01-vm-kernel-patches-exploit-audit`,
+`research/2026-12-01-vm-kernel-wave2-counter-audit` and
+`research/2026-12-01-plan-and-threat-model-audit`. The reports are on their audit branches, not yet
+on `main`.
+
+- Process serials are 32 bits, and wrap after 12 hours at 100,000 forks a second, though
+  `processes-from-inside-linux` says they are never reused within a boot. They become a 64-bit
+  count. A process past the limit gets no serial, and its chain of creators shows a gap.
+- A process chooses its own name and arguments (`exec -a "npm test"`). The app shows a command line
+  as what the process said, never as the name of what ran.
+- One run's process can act through another run's. Root attaches with `ptrace`, writes its memory
+  with `process_vm_writev` or `/proc/PID/mem`, or writes a page of a shared mapping that is already
+  dirty, which takes no fault and makes no report. Every report then names the other run. The audit
+  proposes that the kernel report `ptrace` attaches and remote memory writes, and that the matcher
+  call a touched process's later facts unverified. Not tested.
+- Nothing bounds how much a computer makes the Mac record. Reports get a budget per computer.
+- Whether a line is a fact or a report is fixed by its source in the code too
+  (`record-of-a-computer`'s audit notes).

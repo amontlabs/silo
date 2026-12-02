@@ -25,3 +25,14 @@ Set aside for later by polarzero. What installing grants is put forward in
 
 Whether this is brought forward to be built with installing: the question is put to polarzero in
 `importing-an-extension`, under "The choice".
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-01-rules-precautions-extensions-tla-audit`
+(on its audit branch, not yet on `main`).
+
+A tool call takes effect only if nothing granted to the extension changed since the engine accepted
+it; otherwise it is refused, and the refusal is a fact. Case: you take `protect` back from a guard
+because it paused `main` twice, and a `pause` the engine accepted a moment before runs after you
+took the tool back (TLC, 9 states). The same race comes with an upgrade to a version that does not
+name the tool, and with removing the extension.

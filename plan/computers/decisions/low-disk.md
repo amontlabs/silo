@@ -75,3 +75,26 @@ volume. Loads are inputs, not measurements.
   file of 4 GiB: when the volume fills from any app, Silo deletes it, pauses, and records the gap
   and the alert into the space it freed. Free space under the pause level can be taken by another
   app; only the reserve is space Silo knows is there.
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-01-macos-security-and-apfs-live-probes`,
+`research/2026-12-01-punchhole-thinning-and-wave3c-counter-tla` and
+`research/2026-12-01-checkpoints-durability-tla-and-audit` (on their audit branches, not yet on
+`main`). Three cases measured on APFS that "writes in a computer fail as on a full disk" leaves out:
+
+- A fork's disk is a clone. On a full volume, its write to a block it still shares with its parent
+  returns success, and the error comes at the flush, which ext4 takes as an I/O error of its
+  journal. The helper flushes before it answers a guest's write on a fork, or it reports the guest's
+  next flush as failed and pauses the computer.
+- With a local Time Machine snapshot, recording that a checkpoint is removed is itself such an
+  overwrite, so on a full disk the removal the alert asks for cannot be recorded until macOS deletes
+  the snapshot. Proposed: "On a full disk with a local snapshot, removing checkpoints waits until
+  macOS deletes the snapshot, and Disk says so."
+- With checkpoints kept as deltas, the copy that fails is a later one, after the checkpoint is made.
+  Proposed: "The open checkpoint holds space set aside for its copies. When that runs out, the
+  guest's write fails, the engine pauses the computer and alerts, and no checkpoint changes." How
+  much to set aside is the question of `space-the-engine-keeps`.
+
+The threat audit adds a case for polarzero: one computer fills the volume and the second level
+pauses every computer. Proposed there: low disk pauses first the computer that grows.

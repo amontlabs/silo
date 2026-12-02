@@ -96,3 +96,16 @@ prototype broke its chain with two writers, the engine and `silo putback`. In th
 recorder is the only writer: a put-back is an engine operation, so its control fact reaches the
 recorder as an engine event, like every other. No lock and no second count are needed. The format
 holds the fixed kinds and its verifier refuses any other.
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-01-plan-and-threat-model-audit`,
+`research/2026-12-01-engine-wave3-counter-and-integration`, `research/2026-12-01-mac-app-wave2-deep-audit`
+and `research/2026-12-01-rules-precautions-extensions-tla-audit` (on their audit branches, not yet
+on `main`). "Fixed by its source and never by its kind" holds in the plan only. The recorder's
+`append` takes `is` from its caller; the engine, the command and the app all read `is`; the property
+`report-never-stored-as-fact` is checked by `types`, and the type allows it. Proposed: three kinds of
+source in the type (an engine event, something outside the computer, something inside it), `append`
+takes the source and derives `is`, and the line format gets `"inside"` for the third kind under a new
+version, while the old record keeps its version. A TLA+ trial of extensions found the same rule
+needed for opinions: whether a line is a fact or an opinion is fixed by who writes it.

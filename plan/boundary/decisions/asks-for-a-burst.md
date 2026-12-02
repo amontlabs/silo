@@ -60,3 +60,12 @@ exactly the version it showed; a line held after that version went to the next a
 says. `pip download` put its own version check (`/simple/pip/`) in the same ask as the package it
 was asked for: an ask can list requests nobody thinks of, so the line should say which program
 sent it.
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-01-rules-precautions-extensions-tla-audit`
+and `research/2026-12-01-plan-and-threat-model-audit` (on their audit branches, not yet on `main`).
+With "or one that carries the same request id", TLC's 6-state trace forwards body `b2` on your yes
+to body `b1`; a hostile program chooses the id. With the body's hash in the key, and the request id
+only joining copies of equal keys, the property holds on every state. The text proposed is in the
+notes of `hold-sentence`.

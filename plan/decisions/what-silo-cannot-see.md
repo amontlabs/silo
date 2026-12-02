@@ -53,3 +53,19 @@ An agent's part. The answer now says the split. Fact: seen from outside, by the 
 by something inside, kept by the core and marked. Opinion: a guess about intent or about good and
 bad, which belongs to extensions and is never written as a fact. Which guesses ship with Silo is
 `first-extensions-that-ship`.
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-01-plan-and-threat-model-audit` (on its
+audit branch, not yet on `main`). The answer says "What Silo saw from outside is a fact" and then
+lists only what Silo did not see. The larger gap is what Silo saw and cannot vouch for: a request
+crosses the boundary, so it is a fact that it was sent, but every word in it was written inside. The
+list also leaves out what you typed over SSH, data hidden in traffic Silo reads, whose account
+receives data on an allowed host, a model that runs inside the computer, files inside an encrypted
+volume or a disk image, and signals between computers through the Mac's shared processor, memory and
+disk. A program inside chooses when it writes to the disk, so it chooses how fine the disk's grain
+is. Which run did a thing, and whether you or an agent did it, are opinions computed from reports.
+The audit writes a full answer in the plan's voice for polarzero to take or drop, with a property to
+set with it: `blind-spots-are-said`, "Where Silo shows a stretch of the record, it says which of the
+things it cannot see apply to that stretch." This entry should also need the entries whose limits it
+lists, and `receipts-of-work` should need it.

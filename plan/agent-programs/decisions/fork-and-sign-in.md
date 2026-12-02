@@ -124,3 +124,20 @@ An agent's part, 24 November 2026, from the research in `research/2026-11-24-age
 - **LM Studio** keeps its hub sign-in under `~/.lmstudio/credentials`.
 
 Each is a field for the program's data file (`agent-program-data-file`).
+
+## Audit notes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-02-traffic-denial-login-ssh-tla-audit` (on
+its audit branch, not yet on `main`). Two parts of the answer fail in a TLA+ model of logins:
+
+- "Made without the sign-ins" has to mean the bytes, not the file. Zeroing the file leaves earlier
+  versions in the free blocks of the copy, and an earlier refresh token used in the fork revokes
+  main's login. Proposed: every free block of the fork's copy is punched, and copies are scrubbed by
+  their form.
+- "Unless you, or a rule you set, let it carry one": for a login that rotates, a carried copy signs
+  one of the two computers out, as this entry's own notes show. Proposed: offer the carry only where
+  the boundary holds the login, as for an API key or an MCP sign-in under `secret-placeholder`;
+  otherwise the fork signs in on its own.
+
+A fork of a running computer also copies the tokens a program holds in memory; see
+`forks-of-running-linux`.
