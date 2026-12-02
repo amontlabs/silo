@@ -56,8 +56,8 @@ UI views, CLI formatting and parsers do not use TLA+.
 ### What the trial must pass
 
 Run `tools/tla/tlc SPEC.tla`. The final run passes none of `-deadlock`, `-simulate`, `-dfid`,
-`--allow-dead-actions` or `--fault-run`, and its `.cfg` does not set `CHECK_DEADLOCK FALSE`.
-`tools/tla/tlc` refuses `-deadlock`, `-simulate`, `-dfid` and `CHECK_DEADLOCK` unless
+`--allow-dead-actions` or `--fault-run`, and its `.cfg` does not set `CHECK_DEADLOCK`.
+`tools/tla/tlc` refuses `-deadlock`, `-simulate`, `-dfid` and any `CHECK_DEADLOCK` line unless
 `--fault-run` is passed. `--fault-run` is only for a planted-fault or diagnostic run, and such a
 run never counts. A trial counts only when every item below holds:
 

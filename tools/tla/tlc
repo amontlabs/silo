@@ -15,9 +15,10 @@
 # --fault-run is for a planted-fault or diagnostic run: it lifts those refusals and the
 # zero-dead-actions gate, and such a run never counts as a pass.
 #
-# TLC_JAVA_OPTS adds JVM flags before -cp, split on spaces, such as -Xmx8G to bound the heap of
-# trials run side by side. Only flags that start with -X are taken: a -D system property can change
-# how TLC checks.
+# TLC_JAVA_OPTS adds JVM heap/stack size flags before -cp, split on spaces, such as -Xmx8G to bound
+# the heap of trials run side by side. Only -Xmx*, -Xms* and -Xss* are accepted (never -D, -XX or
+# -Xbootclasspath), and ambient JAVA_TOOL_OPTIONS, JDK_JAVA_OPTIONS and _JAVA_OPTIONS are unset so
+# nothing outside the command can change how TLC checks.
 #
 # The gate needs the spec's actions named in its .cfg (SPEC.cfg, or the file given to -config), on a
 # line TLC reads as a comment:
@@ -126,18 +127,58 @@ declared_actions() {
 }
 
 # config_of ARG...: the .cfg TLC reads for these arguments: the one -config names, else the spec's
-# own: the last argument that ends in .tla, or the last argument, with .tla replaced by .cfg.
+# own: the first positional argument (skipping TLC options and their values), with .tla replaced by
+# .cfg. Skipping option values prevents a flag like `-metadir Decoy.tla` or `-userFile Decoy.tla`
+# from redirecting the gate to a decoy .cfg while TLC still checks the real spec.
 config_of() {
-  local config="" prev="" spec="" last=""
-  for arg in "$@"; do
-    [ "$prev" = "-config" ] && config=$arg
-    case "$arg" in *.tla) spec=$arg ;; esac
-    prev=$arg
-    last=$arg
+  local config="" spec="" arg
+  while [ $# -gt 0 ]; do
+    arg=$1
+    shift
+    case "$arg" in
+      -config)
+        if [ $# -gt 0 ]; then config=$1; shift; fi
+        ;;
+      -aril|-checkpoint|-coverage|-depth|-dfid|-fp|-fpbits|-fpmem|-maxSetSize|-metadir|-recover|-seed|-userFile|-workers|-lncheck|-loadTrace|-checkpointWait)
+        if [ $# -gt 0 ]; then shift; fi
+        ;;
+      -dumpTrace)
+        # -dumpTrace <format> <file>
+        if [ $# -gt 0 ]; then shift; fi
+        if [ $# -gt 0 ]; then shift; fi
+        ;;
+      -dump)
+        # -dump [dot [actionlabels,colorize,snapshot]] <file>
+        if [ $# -gt 0 ] && [ "$1" = "dot" ]; then
+          shift
+          if [ $# -gt 0 ]; then
+            case "$1" in
+              *actionlabels*|*colorize*|*snapshot*) shift ;;
+            esac
+          fi
+        fi
+        if [ $# -gt 0 ]; then shift; fi
+        ;;
+      -generateSpecTE)
+        if [ $# -gt 0 ] && [ "$1" = "nomonolith" ]; then shift; fi
+        ;;
+      -simulate)
+        if [ $# -gt 0 ]; then
+          case "$1" in
+            file=*|num=*|stats=*) shift ;;
+          esac
+        fi
+        ;;
+      -*) ;;
+      *)
+        if [ -z "$spec" ]; then
+          spec=$arg
+        fi
+        ;;
+    esac
   done
   if [ -z "$config" ]; then
-    config="${spec:-$last}"
-    config="${config%.tla}.cfg"
+    config="${spec%.tla}.cfg"
   elif [ ! -e "$config" ] && [ -e "$config.cfg" ]; then
     config="$config.cfg"
   fi
@@ -173,7 +214,7 @@ cfg_sections() {
     }
     my %keyword = map { $_ => 1 } qw(CONSTANT CONSTANTS INIT NEXT SPECIFICATION INVARIANT INVARIANTS
       PROPERTY PROPERTIES SYMMETRY VIEW CONSTRAINT CONSTRAINTS ACTION_CONSTRAINT ACTION_CONSTRAINTS
-      CHECK_DEADLOCK POSTCONDITION ALIAS);
+      CHECK_DEADLOCK POSTCONDITION ALIAS TYPE TYPE_CONSTRAINT);
     my @t = split /\s+/, $out;
     for my $k (0 .. $#t) {
       my $next = $k < $#t ? $t[$k + 1] : "";
@@ -204,9 +245,9 @@ refuse_unsound_run() {
   elif ! sections=$(cfg_sections "$cfg"); then
     problems+=("$cfg cannot be read, so its INVARIANT and PROPERTY cannot be checked")
   else
-    grep -qx CHECK_DEADLOCK <<<"$sections" && problems+=("$cfg sets CHECK_DEADLOCK; deadlock checking stays on")
+    grep -qx CHECK_DEADLOCK <<<"$sections" && problems+=("$cfg sets CHECK_DEADLOCK; any CHECK_DEADLOCK line is refused so deadlock checking stays on")
     grep -qx INVARIANT <<<"$sections" || problems+=("$cfg names no INVARIANT, so no safety property is checked")
-    grep -qx PROPERTY <<<"$sections" || problems+=("$cfg names no PROPERTY, so no temporal liveness property is checked")
+    grep -qx PROPERTY <<<"$sections" || problems+=("$cfg names no PROPERTY (a trial must check at least one temporal liveness property)")
   fi
   if [ "${#problems[@]}" -gt 0 ]; then
     echo "tlc: refused, this run cannot count as a trial's pass:" >&2
@@ -274,7 +315,7 @@ run_tlc() {
       -workers) has_workers=1; args+=("$1"); shift ;;
       -cleanup) has_cleanup=1; args+=("$1"); shift ;;
       -difftrace) has_difftrace=1; args+=("$1"); shift ;;
-      -h) has_help=1; args+=("$1"); shift ;;
+      -h|-help) has_help=1; args+=("$1"); shift ;;
       *) args+=("$1"); shift ;;
     esac
   done
@@ -290,11 +331,13 @@ run_tlc() {
   local java_opts=() opt
   read -r -a java_opts <<<"${TLC_JAVA_OPTS:-}"
   for opt in ${java_opts[@]+"${java_opts[@]}"}; do
-    case "$opt" in
-      -X*) ;;
-      *) die "TLC_JAVA_OPTS takes only JVM flags that start with -X, such as -Xmx8G; got $opt" ;;
-    esac
+    if ! [[ $opt =~ ^-(Xmx|Xms|Xss)[0-9]+[kmgKMG]?$ ]]; then
+      die "TLC_JAVA_OPTS takes only JVM heap/stack size flags (-Xmx*, -Xms*, -Xss*), such as -Xmx8G; got $opt"
+    fi
   done
+
+  # Clear ambient JVM option variables so nothing outside the command can inject -D or -XX flags.
+  unset JAVA_TOOL_OPTIONS JDK_JAVA_OPTIONS _JAVA_OPTIONS
 
   local java_bin jar_path tmp_base
   java_bin=$(find_java) || exit $?
@@ -313,7 +356,7 @@ run_tlc() {
 
   local log="$WORKDIR/out.log"
   "$java_bin" -XX:+UseParallelGC ${java_opts[@]+"${java_opts[@]}"} "-Djava.io.tmpdir=$WORKDIR" \
-    -cp "$jar_path" tlc2.TLC "${tlc_args[@]}" "${args[@]}" 2>&1 | tee "$log"
+    -cp "$jar_path" tlc2.TLC ${tlc_args[@]+"${tlc_args[@]}"} "${args[@]}" 2>&1 | tee "$log"
   local status=${PIPESTATUS[0]}
 
   if [ "$fault_run" -eq 1 ]; then
@@ -554,12 +597,13 @@ EOF
   }
 
   # 8. Runs that cannot show the trial holds, on the clean spec, refused before TLC starts.
+  # `-simulate num=1` bounds simulation so a regression fails fast rather than hanging.
   refused_up_front deadlock-flag '-deadlock turns deadlock checking off' -deadlock "$workdir/Clean.tla"
-  refused_up_front simulate-flag '-simulate checks random behaviours' -simulate "$workdir/Clean.tla"
+  refused_up_front simulate-flag '-simulate checks random behaviours' -simulate num=1 "$workdir/Clean.tla"
   refused_up_front dfid-flag '-dfid checks states only to a bounded depth' -dfid 5 "$workdir/Clean.tla"
 
-  # 9. Configurations that turn deadlock checking off or check no safety or no liveness. The
-  # INVARIANT and PROPERTY that TLC would skip as comments do not count.
+  # 9. Configurations that turn deadlock checking off or omit INVARIANT or PROPERTY. INVARIANT and
+  # PROPERTY inside comments or quoted strings, or a bare INVARIANT with no name, do not count.
   cat >"$workdir/NoDeadlockCheck.cfg" <<'EOF'
 SPECIFICATION Spec
 \* ACTIONS: Inc, Reset
@@ -576,6 +620,20 @@ SPECIFICATION Spec
 PROPERTY Liveness
 EOF
   refused_up_front no-invariant 'names no INVARIANT' -config "$workdir/NoInvariant.cfg" "$workdir/Clean.tla"
+  cat >"$workdir/StringInvariant.cfg" <<'EOF'
+SPECIFICATION Spec
+\* ACTIONS: Inc, Reset
+CONSTANT S = "INVARIANT TypeOK"
+PROPERTY Liveness
+EOF
+  refused_up_front string-invariant 'names no INVARIANT' -config "$workdir/StringInvariant.cfg" "$workdir/Clean.tla"
+  cat >"$workdir/BareInvariant.cfg" <<'EOF'
+SPECIFICATION Spec
+\* ACTIONS: Inc, Reset
+INVARIANT
+PROPERTY Liveness
+EOF
+  refused_up_front bare-invariant 'names no INVARIANT' -config "$workdir/BareInvariant.cfg" "$workdir/Clean.tla"
   cat >"$workdir/NoProperty.cfg" <<'EOF'
 SPECIFICATION Spec
 \* ACTIONS: Inc, Reset
@@ -584,8 +642,25 @@ INVARIANT TypeOK
 EOF
   refused_up_front no-property 'names no PROPERTY' -config "$workdir/NoProperty.cfg" "$workdir/Clean.tla"
 
-  # 10. JVM flags other than -X ones, which could change how TLC checks, are refused.
-  TLC_JAVA_OPTS="-Dtlc2.TLC.stopAfter=1" refused_up_front java-opts 'takes only JVM flags that start with -X' "$workdir/Clean.tla"
+  # 9b. Decoy .tla passed as an option value (-metadir Decoy.tla) must not redirect config_of away
+  # from the real spec's .cfg.
+  cp "$workdir/Clean.tla" "$workdir/DecoyTarget.tla"
+  sed -i.orig 's/MODULE Clean/MODULE DecoyTarget/' "$workdir/DecoyTarget.tla"
+  cp "$workdir/NoProperty.cfg" "$workdir/DecoyTarget.cfg"
+  refused_up_front decoy-metadir 'names no PROPERTY' "$workdir/DecoyTarget.tla" -metadir "$workdir/Clean.tla"
+
+  # 10. JVM flags other than heap/stack size (-Xmx*, -Xms*, -Xss*) are refused, ambient JVM env
+  # vars are cleared before starting Java, and valid TLC_JAVA_OPTS actually reach the JVM.
+  TLC_JAVA_OPTS="-Dtlc2.TLC.stopAfter=1" refused_up_front java-opts-d 'takes only JVM heap/stack size flags' "$workdir/Clean.tla"
+  TLC_JAVA_OPTS="-XX:VMOptionsFile=$workdir/opts" refused_up_front java-opts-xx 'takes only JVM heap/stack size flags' "$workdir/Clean.tla"
+  JDK_JAVA_OPTIONS="-XX:+NonExistentSiloTestFlag" JAVA_TOOL_OPTIONS="-XX:+NonExistentSiloTestFlag" _JAVA_OPTIONS="-XX:+NonExistentSiloTestFlag" \
+    "$0" "$workdir/Clean.tla" >/dev/null 2>&1 \
+    || die "selfcheck: ambient JVM option variables were not cleared before starting Java"
+  if TLC_JAVA_OPTS="-Xmx1k" "$0" --fault-run "$workdir/Clean.tla" >"$workdir/xmx1k.out" 2>"$workdir/xmx1k.err"; then
+    die "selfcheck: TLC_JAVA_OPTS=-Xmx1k was accepted by JVM (flag did not reach java)"
+  fi
+  grep -qE 'Too small|heap|Error' "$workdir/xmx1k.out" "$workdir/xmx1k.err" \
+    || die "selfcheck: TLC_JAVA_OPTS=-Xmx1k failed without a JVM heap error"
 
   # 11. A diagnostic run with --fault-run: deadlock checking off, no PROPERTY and a dead action are
   # all let through, and TLC_JAVA_OPTS bounds the heap.
@@ -594,7 +669,12 @@ EOF
     || die "selfcheck: --fault-run did not let a diagnostic run through: $(tail -n 3 "$workdir/fault-run.err")"
   grep -q 'does not count as a trial.s pass' "$workdir/fault-run.err" || die "selfcheck: --fault-run did not say the run does not count"
 
-  echo "tlc selfcheck: ok (clean passed; unnamed actions, dead action, action never instantiated, dead action through INSTANCE, safety violation, safety violation under -continue and livelock caught, also under --fault-run; -deadlock, -simulate, -dfid, CHECK_DEADLOCK, no INVARIANT, no PROPERTY and a -D JVM flag refused; a --fault-run diagnostic let through)"
+  # 12. -h prints TLC usage cleanly under bash 3.2 set -u (empty tlc_args).
+  "$0" -h >"$workdir/help.out" 2>"$workdir/help.err" || true
+  ! grep -q 'unbound variable' "$workdir/help.err" || die "selfcheck: -h hit unbound variable under set -u"
+  grep -q 'SYNOPSIS' "$workdir/help.out" || die "selfcheck: -h did not print TLC usage"
+
+  echo "tlc selfcheck: ok (clean passed; unnamed actions, dead action, action never instantiated, dead action through INSTANCE, safety violation, safety violation under -continue and livelock caught, also under --fault-run; -deadlock, -simulate, -dfid, CHECK_DEADLOCK, no/string/bare INVARIANT, no PROPERTY, decoy -metadir .tla, and unsafe JVM flags refused; ambient JVM env vars cleared; TLC_JAVA_OPTS forwarded; --fault-run diagnostic and -h verified)"
 }
 
 if [ "${1:-}" = "--selfcheck" ]; then
