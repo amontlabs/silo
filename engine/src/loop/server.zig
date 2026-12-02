@@ -1447,7 +1447,7 @@ pub const Engine = struct {
     }
 
     fn receiptOfSpan(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, p: *const Indexed, from: ?receipt_index.Taken, to: receipt_index.Taken, computer: api.ComputerId, wanted: LinesWanted) error{OutOfMemory}!Resolution {
-        const pieces = switch (try self.causalPieces(arena, loaded, p, from, to)) {
+        const pieces = switch (try self.causalPieces(arena, p, from, to)) {
             .refused => |code| return .{ .refused = code },
             .ok => |pieces| pieces,
         };
@@ -1475,7 +1475,7 @@ pub const Engine = struct {
     /// The stretches of `p`'s record on the path from `from` to `to`, oldest first. A restore
     /// begins a new stretch at the line that says so, which names both the checkpoint left and
     /// the one gone back to.
-    fn causalPieces(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, p: *const Indexed, from: ?receipt_index.Taken, to: receipt_index.Taken) error{OutOfMemory}!PiecesRead {
+    fn causalPieces(self: *Engine, arena: std.mem.Allocator, p: *const Indexed, from: ?receipt_index.Taken, to: receipt_index.Taken) error{OutOfMemory}!PiecesRead {
         var pieces: std.ArrayList(Piece) = .empty;
         const start_seq = if (from) |f| f.at.seq else 0;
         var end = to;
@@ -1486,16 +1486,18 @@ pub const Engine = struct {
             if (previous_seq >= end.at.seq) return .{ .refused = .log_damaged };
             if (previous_seq < start_seq) return .{ .refused = .unknown_checkpoint };
             const after = @max(previous_seq, end.restored_at -| 1);
-            const end_line = switch (try self.lineAt(arena, loaded, p, end.at)) {
+            // The cutoffs of both checkpoints, each line read once and let go: a span of many
+            // checkpoints holds none of their lines.
+            const end_cuts = switch (try self.cutsAt(p, end.at)) {
                 .refused => |code| return .{ .refused = code },
-                .ok => |l| l,
+                .ok => |cuts| cuts,
             };
-            const from_cuts: receipts.Cutoffs = if (previous) |pv| switch (try self.lineAt(arena, loaded, p, pv.at)) {
+            const from_cuts: receipts.Cutoffs = if (previous) |pv| switch (try self.cutsAt(p, pv.at)) {
                 .refused => |code| return .{ .refused = code },
-                .ok => |l| .of(l),
+                .ok => |cuts| cuts,
             } else .{};
             const last = if (pieces.items.len > 0) &pieces.items[pieces.items.len - 1] else null;
-            if (receipts.cutByNumbers(&from_cuts, &.of(end_line))) {
+            if (receipts.cutByNumbers(&from_cuts, &end_cuts)) {
                 const before_previous = if (previous) |pv| (if (p.parentOfTaken(pv)) |pp| pp.at.seq else 0) else 0;
                 try pieces.append(arena, .{ .p = p.*, .after = after, .upto = end.at.seq, .cut = .{
                     .look_after = @max(before_previous, end.restored_at -| 1),
@@ -1512,6 +1514,28 @@ pub const Engine = struct {
         }
         std.mem.reverse(Piece, pieces.items);
         return .{ .ok = pieces.items };
+    }
+
+    const CutsRead = union(enum) { ok: receipts.Cutoffs, refused: api.ErrorCode };
+
+    /// The cutoffs the checkpoint line `at` of `p`'s record names, its text read, checked and
+    /// let go.
+    fn cutsAt(self: *Engine, p: *const Indexed, at: recorder.Located) error{OutOfMemory}!CutsRead {
+        const scope = p.scope orelse return .{ .refused = .log_damaged };
+        const text = scope.readLine(self.gpa, at) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.Damaged, error.ReadFailed, error.NameTooLong => .{ .refused = .log_damaged },
+            error.VersionUnsupported => .{ .refused = .version_unsupported },
+        };
+        defer self.gpa.free(text);
+        var scratch: std.heap.ArenaAllocator = .init(self.gpa);
+        defer scratch.deinit();
+        const lines = receipts.parseLines(scratch.allocator(), text) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Damaged => return .{ .refused = .log_damaged },
+        };
+        if (lines.len != 1) return .{ .refused = .log_damaged };
+        return .{ .ok = .of(&lines[0]) };
     }
 
     /// Every line `pieces` hold, read and kept: for `receipts.get`, whose answer holds its first
@@ -1667,7 +1691,7 @@ pub const Engine = struct {
         while (i > 0) {
             i -= 1;
             const part = &parts.items[i];
-            const part_pieces = switch (try self.causalPieces(arena, loaded, &part.p, part.from, part.to)) {
+            const part_pieces = switch (try self.causalPieces(arena, &part.p, part.from, part.to)) {
                 .refused => |code| return .{ .refused = code },
                 .ok => |pp| pp,
             };
