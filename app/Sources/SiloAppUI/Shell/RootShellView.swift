@@ -227,6 +227,7 @@ struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
         }
         .ignoresSafeArea(.container, edges: .top)
         .background(WindowChrome(isFullScreen: $isFullScreen, leadingChromeInset: $leadingChromeInset))
+        .environment(\.shellEscape, handleEscape)
         .onExitCommand { handleEscape() }
         // Watches the keyboard from the window's first moment, so its first Tab shows the ring.
         .onAppear { KeyboardFocusTracker.shared.install() }
@@ -287,6 +288,19 @@ struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
         AppKitTracerBridge.shared.noteEscape("panel.escape", fields: [
             "before": before.traceName, "after": shell.overlay.traceName,
         ])
+    }
+}
+
+private struct ShellEscapeKey: EnvironmentKey {
+    static let defaultValue: @MainActor @Sendable () -> Void = {}
+}
+
+extension EnvironmentValues {
+    /// Escape that nothing inside the stage claimed: closes the top overlay, or returns a
+    /// receipt to Live.
+    var shellEscape: @MainActor @Sendable () -> Void {
+        get { self[ShellEscapeKey.self] }
+        set { self[ShellEscapeKey.self] = newValue }
     }
 }
 

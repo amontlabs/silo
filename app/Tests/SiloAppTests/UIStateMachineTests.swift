@@ -189,11 +189,11 @@ struct ShellStateTests {
         await h.stop()
     }
 
-    /// Stop, restore and drop, and nothing else, are destructive, and each says what
-    /// it ends before it is confirmed.
-    @Test func onlyStopRestoreAndDropAreDestructive() {
+    /// Stop, restore, drop and delete secret, and nothing else, are destructive, and each says
+    /// what it ends before it is confirmed.
+    @Test func onlyStopRestoreDropAndDeleteSecretAreDestructive() {
         let destructive = Set(UserAction.Kind.allCases.filter(\.isDestructive))
-        #expect(destructive == [.stop, .restoreCheckpoint, .drop])
+        #expect(destructive == [.stop, .restoreCheckpoint, .drop, .deleteSecret])
         for kind in UserAction.Kind.allCases {
             #expect((kind.consequence != nil) == kind.isDestructive, "\(kind)")
         }

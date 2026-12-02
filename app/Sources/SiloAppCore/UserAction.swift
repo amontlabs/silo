@@ -140,13 +140,13 @@ public enum UserAction: Sendable {
 }
 
 extension UserAction.Kind {
-    /// Whether it ends or erases something that cannot be undone (`kinds-of-action`).
+    /// Whether it ends or erases something that cannot be undone (`kinds-of-action-v2`).
     public var isDestructive: Bool {
         switch self {
-        case .stop, .restoreCheckpoint, .drop:
+        case .stop, .restoreCheckpoint, .drop, .deleteSecret:
             true
         case .setUpComputer, .start, .pause, .resume, .setNetworkMode, .allowHost, .revokeHost, .addSecret, .attachSecret,
-             .detachSecret, .deleteSecret, .createCheckpoint, .fork, .approveLink, .denyLink, .openPort, .closePort:
+             .detachSecret, .createCheckpoint, .fork, .approveLink, .denyLink, .openPort, .closePort:
             false
         }
     }
@@ -157,9 +157,9 @@ extension UserAction.Kind {
         switch self {
         case .stop: "Programs running in it end, and work held only in memory is lost."
         case .restoreCheckpoint: "Programs running in it end, and its disk goes back to the checkpoint."
-        case .drop: "This cannot be undone."
+        case .drop, .deleteSecret: "This cannot be undone."
         case .setUpComputer, .start, .pause, .resume, .setNetworkMode, .allowHost, .revokeHost, .addSecret, .attachSecret,
-             .detachSecret, .deleteSecret, .createCheckpoint, .fork, .approveLink, .denyLink, .openPort, .closePort:
+             .detachSecret, .createCheckpoint, .fork, .approveLink, .denyLink, .openPort, .closePort:
             nil
         }
     }

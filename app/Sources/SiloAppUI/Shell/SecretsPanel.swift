@@ -573,10 +573,12 @@ private struct SecretRowView: View {
     }
 
     private func deleteConfirmation(history: String?) -> some View {
+        let kind = UserAction.Kind.deleteSecret
         let shape = RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous)
+        let suffix = kind.consequence.map { " \($0)" } ?? ""
 
         return HStack(spacing: 8) {
-            Text("Delete secret \(Text(secret.name).font(.siloMono(.small, weight: .semibold)))? This cannot be undone.")
+            Text("Delete secret \(Text(secret.name).font(.siloMono(.small, weight: .semibold)))?\(suffix)")
                 .font(.silo(.small))
                 .foregroundStyle(palette.crimsonText)
                 .lineLimit(2)
@@ -584,7 +586,9 @@ private struct SecretRowView: View {
             ActionButton(title: "Cancel", size: .compact) { onCancelDelete() }
                 .keyboardShortcut(isConfirmingDelete ? .cancelAction : nil)
                 .disabled(deleteBusy)
-            ActionButton(title: "Delete", role: .destructive, size: .compact, isBusy: deleteBusy) { delete(history: history) }
+            ActionButton(
+                title: "Delete", role: kind.isDestructive ? .destructive : .primary, size: .compact, isBusy: deleteBusy
+            ) { delete(history: history) }
                 .disabled(!deleteBusy && !live)
         }
         .padding(.horizontal, 10)
