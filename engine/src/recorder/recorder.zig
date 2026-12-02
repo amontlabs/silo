@@ -30,12 +30,38 @@ pub const segment_size_max_default: u64 = 64 << 20;
 
 pub const Is = enum { fact, report };
 
-/// Where a line comes from.
+/// Where a line comes from (`kinds-of-lines`). The source alone says whether the line is a fact or
+/// a report: the caller never says it, so no caller can write a fact whose source is a program
+/// inside the computer.
 pub const Source = union(enum) {
-    /// An event of the engine, by its number in its history.
+    /// An event of the engine, by its number in its history: a fact.
     engine_event: struct { seq: u64, history: u128 },
-    /// Something outside the engine, by name: a driver, a probe.
-    outside: []const u8,
+    /// Something Silo sees from outside the computer: a fact.
+    outside_fact: Outside,
+    /// Something a program inside the computer told Silo: a report, never a fact.
+    inside_report: Inside,
+
+    /// Who sees from outside the computer.
+    pub const Outside = enum { boundary, disk_tap, comparer, recorder };
+    /// Who reports from inside the computer.
+    pub const Inside = enum { kernel_ring, probe, cli_report };
+
+    /// Whether a line from this source is a fact or a report.
+    pub fn is(source: Source) Is {
+        return switch (source) {
+            .engine_event, .outside_fact => .fact,
+            .inside_report => .report,
+        };
+    }
+
+    /// The version of line the source is written in: version 2 adds sources inside the computer,
+    /// `{"inside":...}`, and every other line stays version 1, as it was.
+    pub fn lineVersion(source: Source) u16 {
+        return switch (source) {
+            .engine_event, .outside_fact => 1,
+            .inside_report => 2,
+        };
+    }
 };
 
 pub const Head = struct {
@@ -403,7 +429,8 @@ pub const Scope = struct {
     /// `fields` writes the line's own fields after the ones every line carries, through
     /// `writeFields(self, *json.Stringify)`. It writes text it does not trust through a filter
     /// that takes out a secret's value: only string values, so the line's JSON stays whole.
-    pub fn append(self: *Scope, time_ns: i64, is: Is, kind: []const u8, source: Source, fields: anytype) AppendError!void {
+    pub fn append(self: *Scope, time_ns: i64, kind: []const u8, source: Source, fields: anytype) AppendError!void {
+        const is = source.is();
         var aw: std.Io.Writer.Allocating = .init(self.gpa);
         defer {
             std.crypto.secureZero(u8, aw.writer.buffer);
@@ -418,7 +445,7 @@ pub const Scope = struct {
         self.last_time_ns = @max(time_ns, 0);
         switch (source) {
             .engine_event => |e| self.last_engine_event = e.seq,
-            .outside => {},
+            .outside_fact, .inside_report => {},
         }
     }
 
@@ -809,7 +836,7 @@ fn lineHashAt(gpa: std.mem.Allocator, ops: *const sys.Sys, dir: [:0]const u8, co
 fn writeLine(jw: *json.Stringify, scope: *const Scope, time_ns: i64, is: Is, kind: []const u8, source: Source, fields: anytype) json.Error!void {
     try jw.beginObject();
     try jw.objectField("v");
-    try jw.write(@as(u16, 1));
+    try jw.write(source.lineVersion());
     try jw.objectField("seq");
     try jw.write(scope.next_seq);
     try jw.objectField("prev");
@@ -830,9 +857,13 @@ fn writeLine(jw: *json.Stringify, scope: *const Scope, time_ns: i64, is: Is, kin
             try jw.objectField("history");
             try json.writeHistory(jw, @fromBackingInt(e.history));
         },
-        .outside => |name| {
+        .outside_fact => |who| {
             try jw.objectField("outside");
-            try jw.write(name);
+            try jw.write(@tagName(who));
+        },
+        .inside_report => |who| {
+            try jw.objectField("inside");
+            try jw.write(@tagName(who));
         },
     }
     try jw.endObject();
@@ -1175,6 +1206,14 @@ test {
 
 const t0: i64 = 1_764_288_000_000_000_000;
 
+/// A source that writes lines that are `is`.
+fn sourceOf(is: Is) Source {
+    return switch (is) {
+        .fact => .{ .outside_fact = .recorder },
+        .report => .{ .inside_report = .probe },
+    };
+}
+
 /// A line's own field: its number, so a reader can tell each line apart.
 const Numbered = struct {
     n: u64,
@@ -1224,7 +1263,7 @@ const Writer = struct {
         var made: u64 = 0;
         while (scope.next_seq <= lines_total) {
             const n = scope.next_seq;
-            try scope.append(t0 + @as(i64, @intCast(n)), .fact, "gap", .{ .outside = "test" }, Numbered{ .n = n });
+            try scope.append(t0 + @as(i64, @intCast(n)), "gap", .{ .outside_fact = .recorder }, Numbered{ .n = n });
             if (n % 2 == 0) {
                 try scope.commit();
                 w.committed = n;
@@ -1461,7 +1500,7 @@ test "zeros past the head are a tail cut short, and zeros at or before it are da
     {
         var scope = try Scope.openWithSys(gpa, &ops, "/rec/c1", 1);
         defer scope.close();
-        for (1..5) |n| try scope.append(t0 + @as(i64, @intCast(n)), .fact, "gap", .{ .outside = "test" }, Numbered{ .n = n });
+        for (1..5) |n| try scope.append(t0 + @as(i64, @intCast(n)), "gap", .{ .outside_fact = .recorder }, Numbered{ .n = n });
         try scope.commit();
     }
     const committed = try gpa.dupe(u8, sim.contents(seg).?);
@@ -1488,7 +1527,7 @@ test "zeros past the head are a tail cut short, and zeros at or before it are da
         defer scope.close();
         try testing.expectEqual(@as(u64, 4), scope.head().?.seq);
         try testing.expectEqualSlices(u8, committed, sim.contents(seg).?);
-        try scope.append(t0 + 5, .fact, "gap", .{ .outside = "test" }, Numbered{ .n = 5 });
+        try scope.append(t0 + 5, "gap", .{ .outside_fact = .recorder }, Numbered{ .n = 5 });
         try scope.commit();
     }
     try expectLines(&ops, "/rec/c1", 5);
@@ -1543,7 +1582,7 @@ fn writePadded(scope: *Scope, from: u64, to: u64, r: std.Random, odd: ?u64) !voi
         const time = t0 + (@as(i64, @intCast(n)) - back) * std.time.ns_per_s;
         const is: Is = if (n % 7 == 0) .report else .fact;
         const mark: u8 = if (odd != null and odd.? == n) 'y' else 'x';
-        try scope.append(time, is, kinds[n % kinds.len], .{ .outside = "test" }, Padded{ .n = n, .len = r.uintLessThan(usize, 400), .mark = mark });
+        try scope.append(time, kinds[n % kinds.len], sourceOf(is), Padded{ .n = n, .len = r.uintLessThan(usize, 400), .mark = mark });
         if (n % 1000 == 0) try scope.commit();
     }
     try scope.commit();
@@ -1771,7 +1810,7 @@ test "lines longer than a block, up to the longest a line may be, read from the 
         for (0..3) |round| for (sizes, 0..) |len, i| {
             const n = scope.next_seq;
             const is: Is = if (n % 5 == 0) .report else .fact;
-            try scope.append(t0 + @as(i64, @intCast(n)) * std.time.ns_per_s, is, "tool_call", .{ .outside = "test" }, Long{ .n = n, .text = text[0..len] });
+            try scope.append(t0 + @as(i64, @intCast(n)) * std.time.ns_per_s, "tool_call", sourceOf(is), Long{ .n = n, .text = text[0..len] });
             if ((round + i) % 4 == 0) try scope.commit();
         };
         try scope.commit();
@@ -1872,7 +1911,7 @@ test "after a failure or a crash at any call, the blocks a start makes, and the 
         // across a segment's end.
         for (0..4) |_| {
             const n = scope.next_seq;
-            try scope.append(t0 + @as(i64, @intCast(n)), .fact, "gap", .{ .outside = "test" }, Numbered{ .n = n });
+            try scope.append(t0 + @as(i64, @intCast(n)), "gap", .{ .outside_fact = .recorder }, Numbered{ .n = n });
         }
         try scope.commit();
         expectBlocksWhole(&scope) catch |err| {
@@ -1885,4 +1924,54 @@ test "after a failure or a crash at any call, the blocks a start makes, and the 
         runs += 1;
     };
     try testing.expectEqual(total * std.enums.values(io.sim_sys.Effect).len, runs);
+}
+
+test "the source alone makes a line a fact or a report, and a source inside the computer is written as one" {
+    var sim: SimSys = .init(testing.allocator, .{});
+    defer sim.deinit();
+    sim.mkdirDurable("/rec");
+    const ops = sim.ops();
+    var scope = try Scope.openWithSys(testing.allocator, &ops, "/rec/c1", 1);
+    defer scope.close();
+    const sources = [_]Source{
+        .{ .engine_event = .{ .seq = 1, .history = 7 } },
+        .{ .outside_fact = .boundary },
+        .{ .outside_fact = .disk_tap },
+        .{ .outside_fact = .comparer },
+        .{ .outside_fact = .recorder },
+        .{ .inside_report = .kernel_ring },
+        .{ .inside_report = .probe },
+        .{ .inside_report = .cli_report },
+    };
+    for (sources, 1..) |source, n| try scope.append(t0 + @as(i64, @intCast(n)), "tool_call", source, Numbered{ .n = n });
+    try scope.commit();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    _ = try queryWithSys(testing.allocator, &ops, "/rec/c1", 1, .{}, &out);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var it = std.mem.splitScalar(u8, out.items, '\n');
+    for (sources) |source| {
+        const l = it.next().?;
+        const lh = try segment.parseLineHead(arena.allocator(), l);
+        try testing.expectEqualStrings(@tagName(source.is()), lh.is);
+        try testing.expectEqual(source.lineVersion(), lh.v);
+        switch (source) {
+            .engine_event => try testing.expect(lh.source.engine_event != null),
+            .outside_fact => |who| {
+                try testing.expectEqualStrings(@tagName(who), lh.source.outside.?);
+                try testing.expect(lh.source.inside == null);
+            },
+            .inside_report => |who| {
+                // A program inside is never named as outside the computer.
+                try testing.expectEqualStrings(@tagName(who), lh.source.inside.?);
+                try testing.expect(lh.source.outside == null);
+            },
+        }
+    }
+    // A query for facts hands out no line from inside, and one for reports only those.
+    out.clearRetainingCapacity();
+    const facts = try queryWithSys(testing.allocator, &ops, "/rec/c1", 1, .{ .is = .fact }, &out);
+    try testing.expectEqual(@as(u64, 5), facts.lines);
+    try testing.expect(std.mem.indexOf(u8, out.items, "\"inside\"") == null);
 }

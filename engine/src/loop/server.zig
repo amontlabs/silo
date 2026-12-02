@@ -2693,8 +2693,8 @@ const TestFields = struct {
 fn writeRecord(e: *Engine, computer: u64, added: ?[]const struct { []const u8, std.json.Value }, taken: u64) !void {
     const scope = try e.rt.recording.scopeFor(computer);
     const time_ns: i64 = 1_800_000_000_000_000_000;
-    if (added) |fields| try scope.append(time_ns, .fact, "computer_added", .{ .outside = "test" }, TestFields{ .fields = fields });
-    try scope.append(time_ns, .fact, "computer_checkpoint", .{ .outside = "test" }, TestFields{ .fields = &.{
+    if (added) |fields| try scope.append(time_ns, "computer_added", .{ .outside_fact = .recorder }, TestFields{ .fields = fields });
+    try scope.append(time_ns, "computer_checkpoint", .{ .outside_fact = .recorder }, TestFields{ .fields = &.{
         .{ "checkpoint", .{ .integer = @intCast(taken) } },
         .{ "taken", .{ .bool = true } },
     } });
@@ -2743,7 +2743,7 @@ fn lineageReads(gpa: std.mem.Allocator) !void {
     // that took 114.
     {
         const scope = try e.rt.recording.scopeFor(63);
-        try scope.append(1_800_000_000_000_000_000, .fact, "computer_checkpoint", .{ .outside = "test" }, TestFields{ .fields = &.{} });
+        try scope.append(1_800_000_000_000_000_000, "computer_checkpoint", .{ .outside_fact = .recorder }, TestFields{ .fields = &.{} });
         try scope.commit();
     }
     try writeRecord(e, 64, null, 114);

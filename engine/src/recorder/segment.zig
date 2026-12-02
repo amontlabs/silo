@@ -25,8 +25,9 @@ pub const magic = "SILOREC\x00".*;
 pub const header_size = 128;
 pub const format_version: u16 = 1;
 pub const formats_read = [_]u16{1};
-/// Lines a reader of this build understands.
-pub const line_versions_read = [_]u16{1};
+/// Lines a reader of this build understands: version 2 adds a source inside the computer,
+/// `"source":{"inside":...}`, and is otherwise version 1.
+pub const line_versions_read = [_]u16{ 1, 2 };
 pub const compression_none: u8 = 0;
 pub const frame_header_size = 8;
 /// The longest line. Longer content is stored by reference.
@@ -112,6 +113,7 @@ pub const LineSource = struct {
     engine_event: ?u64 = null,
     history: ?[]const u8 = null,
     outside: ?[]const u8 = null,
+    inside: ?[]const u8 = null,
 };
 
 pub const LineHead = struct {

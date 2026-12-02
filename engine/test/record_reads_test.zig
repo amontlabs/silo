@@ -86,12 +86,12 @@ fn writeLines(dir: [:0]const u8, computer: u64, first: u64, count: u64, cp_base:
             const parent: Spec.Parent = if (n / 17 == 2) .not_written else if (n / 17 == 1) .none else .{ .id = id - 1 };
             var label_buf: [32]u8 = undefined;
             const label: ?[]const u8 = if (n % 3 == 0) null else try std.fmt.bufPrint(&label_buf, "label {d}", .{id});
-            try scope.append(time, .fact, "computer_checkpoint", .{ .outside = "test" }, Spec{ .is = .fact, .kind = "computer_checkpoint", .checkpoint = .{ .id = id, .parent = parent, .taken = n % 85 != 0, .label = label } });
+            try scope.append(time, "computer_checkpoint", .{ .outside_fact = .recorder }, Spec{ .is = .fact, .kind = "computer_checkpoint", .checkpoint = .{ .id = id, .parent = parent, .taken = n % 85 != 0, .label = label } });
         } else if (n % 7 == 0) {
-            try scope.append(time, .report, "agent_summary", .{ .outside = "probe" }, Spec{ .is = .report, .kind = "agent_summary", .text = text });
+            try scope.append(time, "agent_summary", .{ .inside_report = .probe }, Spec{ .is = .report, .kind = "agent_summary", .text = text });
         } else {
             const kind = kinds[n % kinds.len];
-            try scope.append(time, .fact, kind, .{ .outside = "boundary" }, Spec{ .is = .fact, .kind = kind, .text = text });
+            try scope.append(time, kind, .{ .outside_fact = .boundary }, Spec{ .is = .fact, .kind = kind, .text = text });
         }
         // A commit flushes, which takes long on a Mac: one every 5,000 lines.
         if (n % 5000 == 0) try scope.commit();
@@ -542,10 +542,10 @@ test "a checkpoint's label that holds a secret's value added after it is refused
         var label_buf: [63]u8 = undefined;
         for (1..4) |id| {
             const at = t0 + @as(i64, @intCast(id)) * 2 * std.time.ns_per_s;
-            try scope.append(at, .fact, "tool_call", .{ .outside = "boundary" }, Spec{ .is = .fact, .kind = "tool_call", .text = "a tool was called" });
+            try scope.append(at, "tool_call", .{ .outside_fact = .boundary }, Spec{ .is = .fact, .kind = "tool_call", .text = "a tool was called" });
             const label = if (id == 2) try std.fmt.bufPrint(&label_buf, "deploy {s}", .{value}) else try std.fmt.bufPrint(&label_buf, "label {d}", .{id});
             const parent: Spec.Parent = if (id == 1) .none else .{ .id = id - 1 };
-            try scope.append(at + 1, .fact, "computer_checkpoint", .{ .outside = "test" }, Spec{ .is = .fact, .kind = "computer_checkpoint", .checkpoint = .{ .id = id, .parent = parent, .taken = true, .label = label } });
+            try scope.append(at + 1, "computer_checkpoint", .{ .outside_fact = .recorder }, Spec{ .is = .fact, .kind = "computer_checkpoint", .checkpoint = .{ .id = id, .parent = parent, .taken = true, .label = label } });
         }
         try scope.commit();
     }

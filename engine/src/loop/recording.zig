@@ -279,7 +279,7 @@ pub const Recording = struct {
                 try writeEventFields(jw, f.event, f.filter);
             }
         };
-        scope.append(wall_ns, .fact, @tagName(std.meta.activeTag(event.*)), .{ .engine_event = .{ .seq = seq, .history = self.history } }, Fields{
+        scope.append(wall_ns, @tagName(std.meta.activeTag(event.*)), .{ .engine_event = .{ .seq = seq, .history = self.history } }, Fields{
             .event = event,
             .filter = self.filter(),
         }) catch |err| switch (err) {
@@ -433,7 +433,7 @@ test "a history's directory found after a stop is made durable before a line is 
         defer dir.release();
         var rec = try Recording.open(testing.allocator, &dir, &vault, test_history);
         defer rec.close();
-        try rec.engine_scope.append(1_764_288_000_000_000_000, .fact, "note", .{ .outside = "test" }, Note{ .n = 1 });
+        try rec.engine_scope.append(1_764_288_000_000_000_000, "note", .{ .outside_fact = .recorder }, Note{ .n = 1 });
         try rec.engine_scope.commit();
     }
     // The machine stops: what was committed is there after it.

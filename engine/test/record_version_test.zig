@@ -156,7 +156,7 @@ test "a segment begun and cut short is removed, and the next line follows the on
         var scope = try recorder.Scope.open(gpa, dir, fixture_computer);
         defer scope.close();
         try testing.expectError(error.NotFound, sys.stat(seg2));
-        try scope.append(1_764_288_100_000_000_000, .fact, "gap", .{ .outside = "test" }, NoFields{});
+        try scope.append(1_764_288_100_000_000_000, "gap", .{ .outside_fact = .recorder }, NoFields{});
         try scope.commit();
         const report = try recorder.verify(gpa, dir, fixture_computer);
         try testing.expectEqual(recorder.Outcome.intact, report.outcome);
@@ -178,10 +178,10 @@ test "write the fixture" {
     var scope = try recorder.Scope.open(gpa, dir, fixture_computer);
     defer scope.close();
     const t0: i64 = 1_764_288_000_000_000_000;
-    try scope.append(t0, .fact, "computer_added", .{ .engine_event = .{ .seq = 4, .history = 1 } }, FixtureLine{ .fields = &.{ .{ "name", "main" }, .{ "role", "main" } } });
-    try scope.append(t0 + 1_000_000_000, .fact, "network", .{ .outside = "boundary" }, FixtureLine{ .fields = &.{.{ "host", "pypi.org" }} });
-    try scope.append(t0 + 2_000_000_000, .report, "agent_summary", .{ .outside = "probe" }, FixtureLine{ .fields = &.{.{ "text", "Fixed the tests." }} });
-    try scope.append(t0 + 3_000_000_000, .fact, "computer_checkpoint", .{ .engine_event = .{ .seq = 9, .history = 1 } }, FixtureLine{ .fields = &.{.{ "label", "one" }} });
+    try scope.append(t0, "computer_added", .{ .engine_event = .{ .seq = 4, .history = 1 } }, FixtureLine{ .fields = &.{ .{ "name", "main" }, .{ "role", "main" } } });
+    try scope.append(t0 + 1_000_000_000, "network", .{ .outside_fact = .boundary }, FixtureLine{ .fields = &.{.{ "host", "pypi.org" }} });
+    try scope.append(t0 + 2_000_000_000, "agent_summary", .{ .inside_report = .probe }, FixtureLine{ .fields = &.{.{ "text", "Fixed the tests." }} });
+    try scope.append(t0 + 3_000_000_000, "computer_checkpoint", .{ .engine_event = .{ .seq = 9, .history = 1 } }, FixtureLine{ .fields = &.{.{ "label", "one" }} });
     try scope.commit();
 }
 
@@ -290,14 +290,14 @@ test "a format this build does not read is refused by name" {
         defer gpa.free(bytes);
         try testing.expectEqualSlices(u8, copy, bytes);
     }
-    // A line of version 2 in a segment of format 1.
+    // A line of version 3 in a segment of format 1.
     {
-        var tmp = try support.TmpDir.make("record-line-v2");
+        var tmp = try support.TmpDir.make("record-line-v3");
         defer tmp.remove();
         var bytes: std.ArrayList(u8) = .empty;
         defer bytes.deinit(gpa);
         try bytes.appendSlice(gpa, fixture);
-        const line = "{\"v\":2,\"seq\":5}";
+        const line = "{\"v\":3,\"seq\":5}";
         var fh: [segment.frame_header_size]u8 = undefined;
         segment.encodeFrameHeader(line, &fh);
         try bytes.appendSlice(gpa, &fh);
@@ -333,7 +333,7 @@ test "a frame cut short by a stop is dropped on start, and no committed line wit
     try testing.expectEqualSlices(u8, fixture, back);
 
     // The next line follows the last committed one.
-    try scope.append(1_764_000_000_000_000_000, .fact, "gap", .{ .outside = "test" }, NoFields{});
+    try scope.append(1_764_000_000_000_000_000, "gap", .{ .outside_fact = .recorder }, NoFields{});
     try scope.commit();
     const report = try recorder.verify(gpa, dir, fixture_computer);
     try testing.expectEqual(recorder.Outcome.intact, report.outcome);
@@ -375,7 +375,7 @@ test "uncommitted line in segment 1 followed by empty valid segment 2 header rec
     try testing.expectEqual(recorder.Outcome.intact, (try recorder.verify(gpa, dir, fixture_computer)).outcome);
 
     // Next append writes into segment 2 and advances head.segment to 2.
-    try scope.append(1_764_000_000_000_000_000, .fact, "gap", .{ .outside = "test" }, NoFields{});
+    try scope.append(1_764_000_000_000_000_000, "gap", .{ .outside_fact = .recorder }, NoFields{});
     try scope.commit();
     const head2 = (try recorder.readHeadFile(gpa, dir)).?;
     try testing.expectEqual(@as(u32, 2), head2.segment);
@@ -485,7 +485,7 @@ test "a failure or a crash at any call while lines are added after an old record
             // Small enough that the added lines begin new segments.
             scope.segment_size_max = fixture.len + 300;
             while (scope.next_seq <= fixture_lines + added) {
-                try scope.append(1_764_288_100_000_000_000, .fact, "gap", .{ .outside = "test" }, NoFields{});
+                try scope.append(1_764_288_100_000_000_000, "gap", .{ .outside_fact = .recorder }, NoFields{});
                 try scope.commit();
                 a.committed = scope.next_seq - 1;
             }

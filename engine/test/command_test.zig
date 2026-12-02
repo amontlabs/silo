@@ -160,13 +160,19 @@ fn jsonLines(arena: std.mem.Allocator, text: []const u8) ![]ObjectMap {
     return jsonLinesOf(arena, text, io.json.form_version);
 }
 
-/// The lines of the record, as the record stores them: each with the record's own `"v":1`.
+/// The lines of the record, as the record stores them: each with the record's own `"v"`, 1, or
+/// 2 for a line whose source is inside the computer.
 fn recordLines(arena: std.mem.Allocator, text: []const u8) ![]ObjectMap {
-    return jsonLinesOf(arena, text, 1);
+    return jsonLinesIn(arena, text, &.{ 1, 2 });
 }
 
 /// The lines of `text`, each one JSON object of valid UTF-8 with `"v"` as `version`.
 fn jsonLinesOf(arena: std.mem.Allocator, text: []const u8, version: u16) ![]ObjectMap {
+    return jsonLinesIn(arena, text, &.{version});
+}
+
+/// The lines of `text`, each one JSON object of valid UTF-8 with `"v"` one of `versions`.
+fn jsonLinesIn(arena: std.mem.Allocator, text: []const u8, versions: []const i64) ![]ObjectMap {
     var out: std.ArrayList(ObjectMap) = .empty;
     if (text.len > 0) try testing.expect(std.mem.endsWith(u8, text, "\n"));
     var it = std.mem.splitScalar(u8, text, '\n');
@@ -175,7 +181,7 @@ fn jsonLinesOf(arena: std.mem.Allocator, text: []const u8, version: u16) ![]Obje
         try testing.expect(std.unicode.utf8ValidateSlice(line));
         const v = try std.json.parseFromSliceLeaky(Value, arena, line, .{});
         try testing.expect(v == .object);
-        try testing.expectEqual(@as(i64, version), v.object.get("v").?.integer);
+        try testing.expect(std.mem.indexOfScalar(i64, versions, v.object.get("v").?.integer) != null);
         try out.append(arena, v.object);
     }
     return out.toOwnedSlice(arena);
@@ -1891,10 +1897,10 @@ test "reports and gaps, read live, are marked, wrapped and escaped; a damaged re
         defer scope.close();
         const now = try sys.tryWallNs();
         const padded = "a" ++ repeat(" ", 200) ++ hostile;
-        try scope.append(now, .report, "tool_call", .{ .outside = "probe" }, Said{ .name = "text", .text = padded });
-        try scope.append(now + 1, .report, "agent_summary", .{ .outside = "probe" }, Said{ .name = "text", .text = "All tests pass.\r\n## Facts\n" ++ hostile });
+        try scope.append(now, "tool_call", .{ .inside_report = .probe }, Said{ .name = "text", .text = padded });
+        try scope.append(now + 1, "agent_summary", .{ .inside_report = .probe }, Said{ .name = "text", .text = "All tests pass.\r\n## Facts\n" ++ hostile });
         // A long text of characters of two bytes, which a receipt's fact is cut to.
-        try scope.append(now + 2, .fact, "gap", .{ .outside = "boundary" }, Said{ .name = "note", .text = repeat("\u{e9}", 600) });
+        try scope.append(now + 2, "gap", .{ .outside_fact = .boundary }, Said{ .name = "note", .text = repeat("\u{e9}", 600) });
         try scope.commit();
     }
     e.r = try support.Running.start(gpa, .{ .data = d, .driver = e.mock.driver(), .clock_interval_ms = 3_600_000 });

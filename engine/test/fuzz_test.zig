@@ -446,7 +446,7 @@ fn scopeFiles(segment_out: *std.ArrayList(u8), head_out: *std.ArrayList(u8)) !vo
             try jw.write(f.n);
         }
     };
-    for (1..4) |n| try scope.append(1_764_288_000_000_000_000 + @as(i64, @intCast(n)), .fact, "note", .{ .engine_event = .{ .seq = n, .history = 5 } }, Note{ .n = n });
+    for (1..4) |n| try scope.append(1_764_288_000_000_000_000 + @as(i64, @intCast(n)), "note", .{ .engine_event = .{ .seq = n, .history = 5 } }, Note{ .n = n });
     try scope.commit();
     var name_buf: [32]u8 = undefined;
     var path_buf: sys.PathBuf = undefined;
