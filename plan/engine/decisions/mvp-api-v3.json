@@ -13,5 +13,6 @@
   ],
   "replaces": [
     "mvp-api-v2"
-  ]
+  ],
+  "verdict": "take"
 }
