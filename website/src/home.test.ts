@@ -73,7 +73,7 @@ describe('the home page', () => {
     const audio = doc.querySelector<HTMLAudioElement>('[data-stage-audio]')!;
     expect(audio.getAttribute('src')).toBe(VIDEOS.teaser.audioSrc);
     expect(text('[data-video-tab] .reel-name')).toEqual(['First sight', 'Product overview', 'Technical overview']);
-    expect(text('[data-video-tab] .reel-time')).toEqual(['1:30', '2:57', '5:08']);
+    expect(text('[data-video-tab] .reel-time')).toEqual(['1:31', '2:52', '3:47']);
   });
 
   it('keeps domain policy like spend budgets and package age in the extensions band, not the core rules card', () => {
@@ -104,8 +104,8 @@ describe('the home page', () => {
 
     expect(text('.closing-actions .button span')).toEqual([
       'Open Workshop',
-      'Product overview (2:57)',
-      'Technical overview (5:08)',
+      'Product overview (2:52)',
+      'Technical overview (3:47)',
     ]);
   });
 
@@ -245,8 +245,8 @@ describe('live trilogy stage', () => {
     expect(stage.classList.contains('is-playing')).toBe(true);
     expect(playSpy).toHaveBeenCalledTimes(1);
 
-    controller.seek(10.0);
-    expect(sub.textContent).toBe('edit its own checks, or leak your secret keys.');
+    controller.seek(8.5);
+    expect(sub.textContent).toBe('Even deterministic hooks break when the agent holds the keys to its own rules.');
     expect(sub.classList.contains('is-visible')).toBe(true);
 
     ccBtn.click();
@@ -271,7 +271,7 @@ describe('live trilogy stage', () => {
     expect(items.length).toBe(7);
     items[3].click();
     expect(chapterMenu.hidden).toBe(true);
-    expect(document.querySelector('[data-stage-scrub]')?.getAttribute('aria-valuetext')).toContain('Placeholders, rules and holds');
+    expect(document.querySelector('[data-stage-scrub]')?.getAttribute('aria-valuetext')).toContain('Placeholders and deterministic rules');
 
     // Slider PageDown/PageUp jumps chapters cleanly
     const scrub = document.querySelector<HTMLElement>('[data-stage-scrub]')!;
