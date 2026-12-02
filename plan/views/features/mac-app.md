@@ -201,23 +201,22 @@ An agent's part, 2 December 2026, from `research/2026-12-01-mac-app-adversarial-
 are tests kept in the app's suite as known issues, which fail the day the bug is gone.
 
 - **Reading the record by line number** (originally `auditA_aRecordReadAfterTheClockWasSetBackHoldsEveryLine`).
-  `silo_record_query` now takes `after_seq` on `main` (`1d33f4754`), closing the clock-step-back
-  skip. The first read can still use `after_seq` to bound initial paging rather than gathering up to
-  65,536 pages before Swift sees any (with 200,000 lines, keeping the newest 10,000 cost 9 s and
-  630 MB).
-- **A line the app cannot read** (the test
-  `wave2H_aRecordWithOneUnreadableLineStillShowsTheLinesAfterIt`, marked as a known issue). It must not be dropped silently, which makes a
-  gap Silo did not record, nor shown as a gap, which is the recorder's word. The audit proposes that
-  the client hands it on as its stored text and number, and the app shows it apart from facts,
-  reports, opinions and gaps, as "a line this app cannot read". polarzero's to rule.
+  Resolved on `main` (`1d33f4754` and `0e5f808e3`): `silo_record_query` takes `after_seq`, and the
+  app streams records page-by-page through `silo_record_query_pages` directly into the bounded
+  `RecordLog` so peak read memory stays bounded to ~64 MiB + 1 page.
+- **A line the app cannot read.** Resolved on `main` (`0e5f808e3`): an undecodable line no longer
+  fails the whole record read. It is preserved in place as an `unreadable` entry (never a fact,
+  report, opinion, or gap), displayed as "A line this app cannot read" with safe escaping matching
+  `printable.zig`, and marks the record incomplete (`mayLackLines`) so History never offers a
+  misleading revert across an unreadable event.
 - **A close that cannot wake a follower that connects** (the test
   `wave3_2_aCloseWakesASnapshotWhoseFollowerIsConnecting`, marked as a known issue). The C header says a
   close wakes a call under way; `c.zig` cannot wake a follower that is still connecting. Either the
   header says so, or the follower is made cancellable before it connects.
-- **Memory is bounded by lines, not bytes.** `RecordLog.capacity` keeps 10,000 lines per computer,
-  and a line can be 1 MiB: 10,000 lines of 32 KB hold 942 MB and peak at 1.6 GB when read. The
-  audit proposes a bound in bytes too, such as 64 MiB, shown in the Record lens as the line cap is.
-  polarzero's to rule.
+- **Memory is bounded by lines and bytes.** Resolved on `main` (`0e5f808e3`): `RecordLog` enforces
+  both the 10,000-line bound and a 64 MiB byte cap per computer (counting stored UTF-8 bytes after
+  replacement), shown in the Record lens and across all workspace lenses even when no readable line
+  remains.
 - **The app holds no copy of the engine's rules.** `EpistemicClassifier.classify(recordLine:)`
   repeats the recorder's `kindIndex`, and `ReceiptCut` the server's `receiptAcross`; the first copy
   once differed. The engine says each line's kind and each receipt's bounds.

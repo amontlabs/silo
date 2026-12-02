@@ -32,9 +32,13 @@ An agent's part, 1 December 2026. Built on `mvp-api-v2`, in `engine/src/command/
   the state opens one. A script that runs `silo computers list` in a loop takes none of the
   sessions the engine holds (64, or 4 with the tiny limits), so it never evicts the app's.
 - The exit codes are 0 when done, 1 when the call was refused with a named error or a check
-  failed (`record verify` found a damaged line), 2 on wrong arguments or a failure on the way, and
-  3 when no engine answers. An engine rebuilt with a new history while the command ran is a
-  failure on the way: `history_changed`, exit 2.
+  failed (`record verify` found a damaged line), 2 on wrong arguments or a failure on the way, 3
+  when no engine answers, and 4 (`cut_line`) when `engine follow` stops with stdout ending mid-line
+  or held. An engine rebuilt with a new history while the command ran is a failure on the way:
+  `history_changed`, exit 2.
+- Every wall-clock timestamp field (`*_ns`, excluding monotonic `awake` fields) in `--json` output
+  is accompanied by a companion RFC 3339 text field (same name without `_ns`), matching the `--llms`
+  schema and conventions so `jq` and JavaScript readers do not lose precision past 2^53.
 - An input the engine's validation refuses whatever its state is refused with the engine's own
   name and exit 1, as `mvp-api-v2` lists it, even though `silo` finds it before it connects and
   before it asks for a secret's value: `silo network allow_host 1 192.168.1.10 --json` prints
@@ -107,13 +111,13 @@ its next changes have to handle.
 - **A repeated call in a new session runs twice.** Each `silo` command opens its own client, so
   `silo checkpoints restore` run again after a timeout restores twice, and saves first twice.
 - **Numbers past 2^53** lose precision in `jq` 1.6 and in every JavaScript reader
-  (`record-of-a-computer`'s audit notes).
+  (`record-of-a-computer`'s audit notes). Resolved on `main` (`0e5f808e3`): `--json` prints a
+  companion RFC 3339 text field alongside every wall-clock `*_ns` field, documented in `--llms`.
 - **One value, two names.** An accepted call's details name the secret `secret_name` in the C
   interface and `name` in the protocol and in `silo --json`. `mvp-api-v2` should say which a program
   reads, or both become `name` at the next version of the C interface's JSON.
-- **`engine follow` after a signal** exits 0 even when it could not finish its last line for a
-  reader that stopped reading. A distinct exit code for "stopped with a line cut" would let a script
-  tell.
+- **`engine follow` after a signal.** Resolved on `main` (`0e5f808e3`): `engine follow` exits 4
+  (`cut_line`) when stdout ends mid-line or a write is held, and exits 0 only on a clean stop/EOF.
 - **Under a full engine.** With 156 peers, the engine closed 277,223 connections in 120 seconds, and
   31 healthy calls failed: 26 with `EngineUnreachable` and 5 with `OutcomeUnknown`. Closing a busy
   connection loses work already sent; refusing the newcomer loses nothing, and

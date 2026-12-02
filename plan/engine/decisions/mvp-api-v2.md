@@ -147,8 +147,8 @@ and `research/2026-12-01-unified-engine-torture-test`.
   at its time limit or when the computer stops."
 - **`record.query` by line number.** `after_seq` is now on `silo_record_query` (`1d33f4754`); add
   it to the operations table above when `mvp-api-v2` is next revised.
-- **A line the client cannot decode** needs a word: handed on as its stored text and number, shown
-  apart (`mac-app`'s audit notes).
+- **A line the client cannot decode:** replaced by `mvp-api-v3` and shipped on `main` (`0e5f808e3`),
+  handed on in place as its stored text and number, shown apart (`mac-app`'s audit notes).
 - **A close and a follower.** The header says a close wakes a call under way; `c.zig` cannot wake a
   follower that is still connecting. Either the header says so, or the follower is made cancellable
   before it connects. And if no caller needs `silo_client_deinit` while calls run, the simpler rule
