@@ -161,6 +161,8 @@ fn failureName(err: Failure) []const u8 {
         error.OpenFailed => "open_failed",
         error.WaitFailed => "wait_failed",
         error.Crashed => "crashed",
+        // The data directory was moved or removed while the engine ran.
+        error.DataDirectoryGone => "data_directory_gone",
     };
 }
 

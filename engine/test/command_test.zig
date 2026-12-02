@@ -1024,8 +1024,8 @@ extern "c" fn unlockpt(fd: c_int) c_int;
 extern "c" fn ptsname(fd: c_int) ?[*:0]u8;
 
 fn echoIsOff(fd: sys.Fd) bool {
-    var t: std.c.termios = undefined;
-    if (std.c.tcgetattr(fd, &t) != 0) return false;
+    var t: sys.Termios = undefined;
+    if (sys.tcgetattr(fd, &t) != 0) return false;
     return !t.lflag.ECHO;
 }
 
@@ -2047,8 +2047,8 @@ const fionread: c_ulong = if (@import("builtin").os.tag == .linux) 0x541b else 0
 const tiocsctty: c_ulong = if (@import("builtin").os.tag == .linux) 0x540e else 0x20007461;
 
 fn isigIsOff(fd: sys.Fd) bool {
-    var t: std.c.termios = undefined;
-    if (std.c.tcgetattr(fd, &t) != 0) return false;
+    var t: sys.Termios = undefined;
+    if (sys.tcgetattr(fd, &t) != 0) return false;
     return !t.lflag.ISIG;
 }
 
@@ -2236,12 +2236,12 @@ const Pty = struct {
 
     /// What the terminal would hand its next reader, a shell that reads a key at a time.
     fn leftForNextReader(self: *const Pty) !usize {
-        var t: std.c.termios = undefined;
-        if (std.c.tcgetattr(self.terminal, &t) != 0) return error.NoPty;
+        var t: sys.Termios = undefined;
+        if (sys.tcgetattr(self.terminal, &t) != 0) return error.NoPty;
         var raw = t;
         raw.lflag.ICANON = false;
-        _ = std.c.tcsetattr(self.terminal, .NOW, &raw);
-        defer _ = std.c.tcsetattr(self.terminal, .NOW, &t);
+        _ = sys.tcsetattr(self.terminal, .NOW, &raw);
+        defer _ = sys.tcsetattr(self.terminal, .NOW, &t);
         var n: c_int = 0;
         if (ioctl(self.terminal, fionread, &n) != 0) return error.NoPty;
         return @intCast(n);

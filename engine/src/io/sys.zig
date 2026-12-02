@@ -104,9 +104,10 @@ pub fn open(path: [:0]const u8, mode: OpenMode) OpenError!Fd {
 /// closed and refused.
 fn regularFile(fd: Fd) OpenError!Fd {
     errdefer close(fd);
-    var st: c.Stat = undefined;
-    if (c.fstat(fd, &st) != 0) return error.OpenFailed;
-    if (@as(u32, @intCast(st.mode)) & c.S.IFMT != c.S.IFREG) return error.AccessDenied;
+    const st = statAt(fd, null) catch |err| switch (err) {
+        error.NotFound, error.AccessDenied, error.NameTooLong, error.StatFailed => return error.OpenFailed,
+    };
+    if (st.mode & c.S.IFMT != c.S.IFREG) return error.AccessDenied;
     const fl = c.fcntl(fd, c.F.GETFL);
     if (fl < 0) return error.OpenFailed;
     if (c.fcntl(fd, c.F.SETFL, fl & ~@as(c_int, @bitCast(c.O{ .NONBLOCK = true }))) < 0) return error.OpenFailed;
@@ -308,46 +309,111 @@ pub const Info = struct {
     }
 };
 
+/// What the system says of a file, before it is read as an `Info`. It comes from libc's
+/// `struct stat` where Zig's `std.c` declares one, and from `statx` on Linux, where `std.c`
+/// declares neither `struct stat` nor `fstat` and `fstatat`: glibc's `struct stat` differs by
+/// architecture, and `statx` is the same on all of them.
+const Stat = struct {
+    dev: u64,
+    ino: u64,
+    uid: Uid,
+    mode: u32,
+    /// As the system gave it: `struct stat` holds a signed size.
+    size: i128,
+    mtime_ns: i128,
+};
+
 /// The size of a file is never negative: a stat that says so is refused, never read as empty.
-fn infoOf(st: *const c.Stat) error{BadSize}!Info {
-    const mode: u32 = @intCast(st.mode);
-    const kind: Info.Kind = switch (mode & c.S.IFMT) {
+fn infoOf(st: Stat) error{BadSize}!Info {
+    const kind: Info.Kind = switch (st.mode & c.S.IFMT) {
         c.S.IFREG => .file,
         c.S.IFDIR => .directory,
         c.S.IFSOCK => .socket,
         c.S.IFLNK => .symlink,
         else => .other,
     };
+    return .{
+        .dev = st.dev,
+        .ino = st.ino,
+        .uid = st.uid,
+        .mode = st.mode & 0o7777,
+        .size = std.math.cast(u64, st.size) orelse return error.BadSize,
+        .kind = kind,
+        .mtime_ns = st.mtime_ns,
+    };
+}
+
+const StatError = error{ NotFound, AccessDenied, NameTooLong, StatFailed };
+
+fn statError(e: c.E) StatError {
+    return switch (e) {
+        .NOENT, .NOTDIR => error.NotFound,
+        .ACCES, .PERM => error.AccessDenied,
+        .NAMETOOLONG => error.NameTooLong,
+        else => error.StatFailed,
+    };
+}
+
+/// The file `path` names under the directory `dir`, without following a link at its end; the
+/// file `dir` is open on when `path` is null.
+fn statAt(dir: Fd, path: ?[*:0]const u8) StatError!Stat {
+    if (builtin.os.tag == .linux) return statxAt(dir, path);
+    var st: c.Stat = undefined;
+    const rc = if (path) |p| c.fstatat(dir, p, &st, c.AT.SYMLINK_NOFOLLOW) else c.fstat(dir, &st);
+    if (rc != 0) return statError(errnoOf(rc));
     const m = st.mtime();
     return .{
         .dev = @intCast(@as(i128, st.dev) & 0xffff_ffff_ffff_ffff),
         .ino = @intCast(st.ino),
         .uid = st.uid,
-        .mode = mode & 0o7777,
-        .size = std.math.cast(u64, st.size) orelse return error.BadSize,
-        .kind = kind,
+        .mode = @intCast(st.mode),
+        .size = st.size,
         .mtime_ns = @as(i128, m.sec) * std.time.ns_per_s + m.nsec,
     };
 }
 
-pub fn stat(path: [:0]const u8) OpenError!Info {
-    var st: c.Stat = undefined;
-    const rc = c.fstatat(c.AT.FDCWD, path.ptr, &st, c.AT.SYMLINK_NOFOLLOW);
-    if (rc != 0) switch (errnoOf(rc)) {
-        .NOENT, .NOTDIR => return error.NotFound,
-        .ACCES, .PERM => return error.AccessDenied,
-        .NAMETOOLONG => return error.NameTooLong,
-        else => return error.OpenFailed,
+/// `statAt` on Linux, through the `statx` system call.
+fn statxAt(dir: Fd, path: ?[*:0]const u8) StatError!Stat {
+    const linux = std.os.linux;
+    const want: linux.STATX = .{ .TYPE = true, .MODE = true, .UID = true, .INO = true, .SIZE = true, .MTIME = true };
+    const flags: u32 = if (path == null) linux.AT.SYMLINK_NOFOLLOW | linux.AT.EMPTY_PATH else linux.AT.SYMLINK_NOFOLLOW;
+    var stx: linux.Statx = undefined;
+    const rc = linux.statx(dir, path orelse "", flags, want, &stx);
+    switch (linux.errno(rc)) {
+        .SUCCESS => {},
+        else => |e| return statError(e),
+    }
+    // A file system may leave out a field it was asked for: one left out is never read as 0.
+    const got = stx.mask;
+    if (!(got.TYPE and got.MODE and got.UID and got.INO and got.SIZE and got.MTIME)) return error.StatFailed;
+    return .{
+        // Major and minor together name the device: `Info` only compares it.
+        .dev = (@as(u64, stx.dev_major) << 32) | stx.dev_minor,
+        .ino = stx.ino,
+        .uid = stx.uid,
+        .mode = stx.mode,
+        .size = stx.size,
+        .mtime_ns = @as(i128, stx.mtime.sec) * std.time.ns_per_s + stx.mtime.nsec,
     };
-    return infoOf(&st) catch |err| switch (err) {
+}
+
+pub fn stat(path: [:0]const u8) OpenError!Info {
+    const st = statAt(c.AT.FDCWD, path.ptr) catch |err| switch (err) {
+        error.NotFound => return error.NotFound,
+        error.AccessDenied => return error.AccessDenied,
+        error.NameTooLong => return error.NameTooLong,
+        error.StatFailed => return error.OpenFailed,
+    };
+    return infoOf(st) catch |err| switch (err) {
         error.BadSize => error.OpenFailed,
     };
 }
 
 pub fn fstat(fd: Fd) ReadError!Info {
-    var st: c.Stat = undefined;
-    if (c.fstat(fd, &st) != 0) return error.ReadFailed;
-    return infoOf(&st) catch |err| switch (err) {
+    const st = statAt(fd, null) catch |err| switch (err) {
+        error.NotFound, error.AccessDenied, error.NameTooLong, error.StatFailed => return error.ReadFailed,
+    };
+    return infoOf(st) catch |err| switch (err) {
         error.BadSize => error.ReadFailed,
     };
 }
@@ -536,13 +602,11 @@ pub fn filesAmong(path: [:0]const u8, names: []const []const u8) OpenError!?u32 
         } else return null;
         const bit = @as(u32, 1) << @intCast(i);
         if (held & bit != 0) return null;
-        var st: c.Stat = undefined;
-        const rc = c.fstatat(fd, name_z, &st, c.AT.SYMLINK_NOFOLLOW);
-        if (rc != 0) switch (errnoOf(rc)) {
-            .ACCES, .PERM => return error.AccessDenied,
-            else => return error.OpenFailed,
+        const st = statAt(fd, name_z) catch |err| switch (err) {
+            error.AccessDenied => return error.AccessDenied,
+            error.NotFound, error.NameTooLong, error.StatFailed => return error.OpenFailed,
         };
-        if (@as(u32, @intCast(st.mode)) & c.S.IFMT != c.S.IFREG) return null;
+        if (st.mode & c.S.IFMT != c.S.IFREG) return null;
         held |= bit;
     }
 }
@@ -567,19 +631,49 @@ pub fn tryAwakeNs() ClockError!u64 {
     return std.math.cast(u64, @as(i128, ts.sec) * std.time.ns_per_s + ts.nsec) orelse error.ClockFailed;
 }
 
-/// Fills `buf` with random bytes from the system. `getentropy` fails only on a kernel without it,
-/// which leaves the engine no way to make an id or a key: a failure, by name.
+/// Fills `buf` with random bytes from the system. On Linux it is the `getrandom` system call,
+/// which waits until the kernel's pool is ready and fails only on a kernel without it: that
+/// leaves the engine no way to make an id or a key, a failure, by name. Zig's `std.c` declares
+/// glibc's `getentropy` on no Linux but Android.
 pub fn randomBytes(buf: []u8) EntropyError!void {
     if (is_darwin) {
         c.arc4random_buf(buf.ptr, buf.len);
     } else {
+        const linux = std.os.linux;
         var done: usize = 0;
         while (done < buf.len) {
-            const n = @min(buf.len - done, 256);
-            if (c.getentropy(buf[done..].ptr, n) != 0) return error.EntropyFailed;
-            done += n;
+            const rc = linux.getrandom(buf[done..].ptr, buf.len - done, 0);
+            switch (linux.errno(rc)) {
+                .SUCCESS => {},
+                .INTR => continue,
+                else => return error.EntropyFailed,
+            }
+            if (rc == 0) return error.EntropyFailed;
+            done += rc;
         }
     }
+}
+
+/// A terminal's settings. On Linux it is the kernel's layout, the one Zig's `std.c.termios` has
+/// there: 19 control characters, where glibc's own `struct termios` has 32.
+pub const Termios = c.termios;
+
+/// Reads the settings of the terminal `fd` into `t`: 0, or -1 when `fd` is no terminal or the call
+/// fails. On Linux it is the kernel's call: glibc's `tcgetattr` writes its own 60-byte layout,
+/// past the end of the 44 bytes of `Termios`.
+pub fn tcgetattr(fd: Fd, t: *Termios) c_int {
+    if (is_darwin) return c.tcgetattr(fd, t);
+    const linux = std.os.linux;
+    return if (linux.errno(linux.tcgetattr(fd, t)) == .SUCCESS) 0 else -1;
+}
+
+/// Sets the terminal `fd` to `t`, at the moment `when` names: 0, or -1 when the call fails. It
+/// makes one system call, so a signal handler may call it. On Linux it is the kernel's call, which
+/// reads the layout of `Termios`; glibc's would read 16 bytes past its end.
+pub fn tcsetattr(fd: Fd, when: c.TCSA, t: *const Termios) c_int {
+    if (is_darwin) return c.tcsetattr(fd, when, t);
+    const linux = std.os.linux;
+    return if (linux.errno(linux.tcsetattr(fd, when, t)) == .SUCCESS) 0 else -1;
 }
 
 /// Turns core dumps off for the rest of the process: an abort never writes its memory, the
@@ -1127,12 +1221,114 @@ test "a directory read for named files stops at the first other entry and follow
 }
 
 test "a size below zero is refused, never read as an empty file" {
-    var st = std.mem.zeroes(c.Stat);
-    st.mode = c.S.IFREG | 0o600;
-    st.size = -1;
-    try std.testing.expectError(error.BadSize, infoOf(&st));
+    var st: Stat = .{ .dev = 1, .ino = 2, .uid = 501, .mode = c.S.IFREG | 0o600, .size = -1, .mtime_ns = 0 };
+    try std.testing.expectError(error.BadSize, infoOf(st));
     st.size = 7;
-    try std.testing.expectEqual(@as(u64, 7), (try infoOf(&st)).size);
+    try std.testing.expectEqual(@as(u64, 7), (try infoOf(st)).size);
+}
+
+test "a file, a directory and a link read the same through a path and through a descriptor" {
+    var dir_buf: PathBuf = undefined;
+    var bytes: [8]u8 = undefined;
+    try randomBytes(&bytes);
+    const dir = try pathZ(&dir_buf, "/tmp/silo-stat-{x}", .{std.mem.readInt(u64, &bytes, .little)});
+    try mkdirPrivate(dir);
+    defer _ = c.rmdir(dir.ptr);
+    try writeFileAtomic(dir, "f", "hello");
+    var f_buf: PathBuf = undefined;
+    const f = try pathZ(&f_buf, "{s}/f", .{dir});
+    defer unlink(f) catch |err| switch (err) {
+        error.WriteFailed => @panic("the test file cannot be removed"),
+    };
+    var l_buf: PathBuf = undefined;
+    const l = try pathZ(&l_buf, "{s}/l", .{dir});
+    try std.testing.expectEqual(@as(c_int, 0), c.symlink("f", l.ptr));
+    defer unlink(l) catch |err| switch (err) {
+        error.WriteFailed => @panic("the test link cannot be removed"),
+    };
+
+    const by_path = try stat(f);
+    try std.testing.expectEqual(Info.Kind.file, by_path.kind);
+    try std.testing.expectEqual(@as(u64, 5), by_path.size);
+    try std.testing.expectEqual(@as(u32, 0o600), by_path.mode);
+    try std.testing.expectEqual(geteuid(), by_path.uid);
+    const fd = try open(f, .read);
+    defer close(fd);
+    const by_fd = try fstat(fd);
+    try std.testing.expect(by_fd.sameFile(by_path));
+    try std.testing.expectEqual(by_path.mtime_ns, by_fd.mtime_ns);
+
+    const d = try stat(dir);
+    try std.testing.expectEqual(Info.Kind.directory, d.kind);
+    try std.testing.expect(!d.sameFile(by_path));
+    const dfd = try openDir(dir);
+    defer close(dfd);
+    try std.testing.expect((try fstat(dfd)).sameFile(d));
+    // A link is read as itself, never followed.
+    const link = try stat(l);
+    try std.testing.expectEqual(Info.Kind.symlink, link.kind);
+    try std.testing.expect(!link.sameFile(by_path));
+    var gone_buf: PathBuf = undefined;
+    try std.testing.expectError(error.NotFound, stat(try pathZ(&gone_buf, "{s}/none", .{dir})));
+    try std.testing.expectError(error.NotFound, stat(try pathZ(&gone_buf, "{s}/f/none", .{dir})));
+}
+
+test "random bytes fill the whole buffer, of any size, and differ between two calls" {
+    var a: [1000]u8 = @splat(0);
+    var b: [1000]u8 = @splat(0);
+    try randomBytes(&a);
+    try randomBytes(&b);
+    try std.testing.expect(!std.mem.eql(u8, &a, &b));
+    // The last bytes are written too: a run of 64 zeros at the end would be a buffer cut short.
+    try std.testing.expect(!std.mem.allEqual(u8, a[a.len - 64 ..], 0));
+    try std.testing.expect(!std.mem.allEqual(u8, b[b.len - 64 ..], 0));
+}
+
+test "a directory is locked once, through any descriptor of it, and released when its holder closes" {
+    var dir_buf: PathBuf = undefined;
+    var bytes: [8]u8 = undefined;
+    try randomBytes(&bytes);
+    const dir = try pathZ(&dir_buf, "/tmp/silo-dirlock-{x}", .{std.mem.readInt(u64, &bytes, .little)});
+    try mkdirPrivate(dir);
+    defer _ = c.rmdir(dir.ptr);
+    const a = try openDir(dir);
+    const b = try openDir(dir);
+    defer close(b);
+    try lockExclusive(a);
+    try std.testing.expectError(error.AlreadyLocked, lockExclusive(b));
+    close(a);
+    try lockExclusive(b);
+}
+
+test "a terminal's settings are read into the bytes of Termios and none past them, and written as they are" {
+    const pty = struct {
+        extern "c" fn posix_openpt(flags: c_int) c_int;
+        extern "c" fn grantpt(fd: c_int) c_int;
+        extern "c" fn unlockpt(fd: c_int) c_int;
+        extern "c" fn ptsname(fd: c_int) ?[*:0]u8;
+    };
+    const flags: u32 = @bitCast(c.O{ .ACCMODE = .RDWR, .NOCTTY = true });
+    const master = pty.posix_openpt(@bitCast(flags));
+    try std.testing.expect(master >= 0);
+    defer close(master);
+    try std.testing.expect(pty.grantpt(master) == 0 and pty.unlockpt(master) == 0);
+    const terminal = c.open(pty.ptsname(master).?, .{ .ACCMODE = .RDWR, .NOCTTY = true });
+    try std.testing.expect(terminal >= 0);
+    defer close(terminal);
+    const Guarded = extern struct { t: Termios, after: [64]u8 };
+    var g: Guarded = .{ .t = undefined, .after = @splat(0xa5) };
+    try std.testing.expectEqual(@as(c_int, 0), tcgetattr(terminal, &g.t));
+    try std.testing.expectEqualSlices(u8, &@as([64]u8, @splat(0xa5)), &g.after);
+    const was = g.t.lflag.ECHO;
+    var changed = g.t;
+    changed.lflag.ECHO = !was;
+    try std.testing.expectEqual(@as(c_int, 0), tcsetattr(terminal, .NOW, &changed));
+    var read: Termios = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), tcgetattr(terminal, &read));
+    try std.testing.expectEqual(!was, read.lflag.ECHO);
+    try std.testing.expectEqual(@as(c_int, 0), tcsetattr(terminal, .NOW, &g.t));
+    try std.testing.expectEqual(@as(c_int, 0), tcgetattr(terminal, &read));
+    try std.testing.expectEqual(was, read.lflag.ECHO);
 }
 
 test "a descriptor that cannot be set not to wait is a failure, never left as it is" {

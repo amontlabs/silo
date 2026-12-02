@@ -21,6 +21,7 @@
 //!   `silo_client_deinit` returns a status whose message is still there to read.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const engine = @import("engine");
 const io = @import("io");
 const loop = @import("loop");
@@ -515,7 +516,7 @@ fn pinnedOnThread(failed: *?anyerror) void {
 test "a rebuild seen by a handle fits the stack an app's thread has" {
     for ([_]usize{ app_thread_stack, app_thread_stack / 2 }) |stack_size| {
         var failed: ?anyerror = null;
-        const thread = try std.Thread.spawn(.{ .stack_size = stack_size }, pinnedOnThread, .{&failed});
+        const thread = try spawnWithStack(stack_size, pinnedOnThread, .{&failed});
         thread.join();
         if (failed) |err| {
             std.debug.print("on a stack of {d} bytes\n", .{stack_size});
@@ -1046,7 +1047,7 @@ test "silo_secrets_add leaves no 8 bytes of the value in a row on the caller's s
     };
     for (cases) |case| {
         var s = case;
-        const thread = try std.Thread.spawn(.{ .stack_size = app_thread_stack }, addThenScanThread, .{&s});
+        const thread = try spawnWithStack(app_thread_stack, addThenScanThread, .{&s});
         thread.join();
         if (s.failed) |err| return err;
         // A whole copy planted holds a piece of the value at each of its first bytes, and a
@@ -1125,7 +1126,7 @@ test "a secrets.add refused before it is sent leaves no 8 bytes of the value in 
         defer std.crypto.secureZero(u8, std.mem.asBytes(c));
         try api.caseOf(api.SecretsMutation, "add", api.caseOf(api.MutationCall, "secrets", c)).allowed_hosts.append(try .init(case.host));
         var s: RefuseScan = .{ .client = cl, .call = c, .plant = plant };
-        const thread = try std.Thread.spawn(.{ .stack_size = app_thread_stack }, refuseThenScanThread, .{&s});
+        const thread = try spawnWithStack(app_thread_stack, refuseThenScanThread, .{&s});
         thread.join();
         try testing.expectEqual(@as(?api.ErrorCode, case.code), s.code);
         if ((s.pieces != 0) != (plant != .none)) {
@@ -2131,6 +2132,15 @@ test "every exported function is called, and answers as the engine does" {
 /// The stack of a thread Swift or GCD starts on macOS, from which the app calls the library.
 const app_thread_stack = 512 * 1024;
 
+/// Starts `f` on a thread whose code has `usable` bytes of stack. glibc carves a thread's static
+/// thread-local storage out of the stack it is given, and among it is the 256 KiB signal stack of
+/// Zig's standard library (`std.options.signal_stack_size`); macOS keeps thread-local storage
+/// apart from the stack.
+fn spawnWithStack(usable: usize, comptime f: anytype, args: anytype) !std.Thread {
+    const tls: usize = if (builtin.os.tag == .linux) @intCast(std.options.signal_stack_size orelse 0) else 0;
+    return std.Thread.spawn(.{ .stack_size = usable + tls }, f, args);
+}
+
 fn everyFunctionOnThread(failed: *?anyerror) void {
     everyFunction() catch |err| {
         failed.* = err;
@@ -2141,7 +2151,7 @@ test "every exported function runs on a thread with the stack an app's thread ha
     // Half of it too, so a call that grows towards the bound is seen before it reaches it.
     for ([_]usize{ app_thread_stack, app_thread_stack / 2 }) |stack_size| {
         var failed: ?anyerror = null;
-        const thread = try std.Thread.spawn(.{ .stack_size = stack_size }, everyFunctionOnThread, .{&failed});
+        const thread = try spawnWithStack(stack_size, everyFunctionOnThread, .{&failed});
         thread.join();
         if (failed) |err| {
             std.debug.print("on a stack of {d} bytes\n", .{stack_size});

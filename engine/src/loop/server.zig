@@ -74,7 +74,7 @@ pub const Options = struct {
 };
 
 pub const StartError = runtime.OpenError || error{ ListenFailed, OutOfMemory, OpenFailed };
-pub const RunError = error{ WriteFailed, CountersExhausted, OutOfMemory, Crashed, WaitFailed, ClockFailed };
+pub const RunError = error{ WriteFailed, CountersExhausted, OutOfMemory, Crashed, WaitFailed, ClockFailed, DataDirectoryGone, ReadFailed };
 
 /// The loop's counts. The loop alone writes them, and a test reads them from another thread
 /// while the loop runs: each is an atomic value, so a plain read of one does not compile.
@@ -240,9 +240,15 @@ pub const Engine = struct {
         const sock = self.rt.dir.socketPath(&sock_buf) catch |err| switch (err) {
             error.NameTooLong => @as(?[:0]const u8, null),
         };
-        // A socket file left behind is removed by the next start; failing here loses nothing.
-        if (sock) |p| socket.removeSocketFile(p) catch |err| switch (err) {
-            error.WriteFailed => {},
+        // A socket file left behind is removed by the next start; failing here loses nothing. It
+        // is removed by path, so only while the data directory is still in place: once that was
+        // moved or removed, the path may hold another engine's socket.
+        if (sock) |p| if (self.rt.dir.checkInPlace()) |_| {
+            socket.removeSocketFile(p) catch |err| switch (err) {
+                error.WriteFailed => {},
+            };
+        } else |err| switch (err) {
+            error.DataDirectoryGone, error.ReadFailed => {},
         };
         socket.close(self.listen_fd);
         std.crypto.secureZero(u8, self.out_buf);
