@@ -309,14 +309,38 @@ public struct UnreadableRecordLine: Hashable, Sendable {
     public let byteCount: Int
     /// Why it could not be read, for a log; never shown to a person as it is.
     public let reason: String
+    /// The start of the line, escaped, as the app shows it: at most `shownCharacters`, then how
+    /// many bytes of the line it leaves out. Worked out once, when the line is read, so showing
+    /// it costs nothing however often a view asks.
+    public let shownText: String
+    /// The shorter start VoiceOver reads: at most `spokenCharacters`.
+    public let spokenText: String
 
-    public init(seq: UInt64?, after: UInt64?, ordinal: Int = 0, raw: String, byteCount: Int? = nil, reason: String) {
+    /// How much of a line is shown, and read aloud.
+    public static let shownCharacters = 2_000
+    public static let spokenCharacters = 200
+
+    /// `bytes` is the line as stored, which the previews are read from, so that a byte that is
+    /// not UTF-8 shows as itself and the bytes left out are counted as stored; without it, the
+    /// bytes of `raw`.
+    public init(
+        seq: UInt64?, after: UInt64?, ordinal: Int = 0, raw: String, byteCount: Int? = nil, reason: String,
+        bytes: Data? = nil
+    ) {
         self.seq = seq
         self.after = after
         self.ordinal = seq == nil ? ordinal : 0
         self.raw = raw
         self.byteCount = max(byteCount ?? 0, raw.utf8.count)
         self.reason = reason
+        let stored = bytes.map(Array.init) ?? Array(raw.utf8)
+        shownText = Self.preview(stored, Self.shownCharacters)
+        spokenText = Self.preview(stored, Self.spokenCharacters)
+    }
+
+    private static func preview(_ bytes: [UInt8], _ max: Int) -> String {
+        let (start, more) = escapedPrefix(of: bytes, maxCharacters: max)
+        return more > 0 ? "\(start)… (\(more.formatted()) more bytes)" : start
     }
 
     /// Where the line stands in its record: at its own number, or just after the line it follows.
@@ -331,29 +355,46 @@ public struct UnreadableRecordLine: Hashable, Sendable {
     /// as `engine/src/io/printable.zig` shows text, so nothing in the line can pass for
     /// something else on screen. Only the start is read: a line of a megabyte costs what it shows.
     public func escapedPrefix(maxCharacters: Int) -> (text: String, moreBytes: Int) {
+        Self.escapedPrefix(of: Array(raw.utf8), maxCharacters: maxCharacters)
+    }
+
+    /// `escapedPrefix` of the bytes of a line as stored: a byte that is not UTF-8 is written
+    /// `\xNN`, as `engine/src/io/printable.zig` writes it, and the bytes left out are those of the
+    /// line as stored.
+    public static func escapedPrefix(of bytes: [UInt8], maxCharacters: Int) -> (text: String, moreBytes: Int) {
         var out = ""
         var shown = 0
         var used = 0
-        for scalar in raw.unicodeScalars {
+        var parser = Unicode.UTF8.ForwardParser()
+        var input = bytes.makeIterator()
+        reading: while true {
             let piece: String
-            switch scalar {
-            case "\\": piece = "\\\\"
-            case "\n": piece = "\\n"
-            case "\r": piece = "\\r"
-            case "\t": piece = "\\t"
-            default:
-                if Self.isShown(scalar.value) {
-                    piece = String(scalar)
-                } else {
-                    piece = "\\u{\(String(scalar.value, radix: 16))}"
+            let length: Int
+            switch parser.parseScalar(from: &input) {
+            case .emptyInput:
+                break reading
+            case .error(let n):
+                // One escape for each byte the parser could not read.
+                piece = bytes[used..<used + n].map { "\\x\(String($0, radix: 16).leftPadded(to: 2))" }.joined()
+                length = n
+            case .valid(let encoded):
+                let scalar = Unicode.UTF8.decode(encoded)
+                length = encoded.count
+                switch scalar {
+                case "\\": piece = "\\\\"
+                case "\n": piece = "\\n"
+                case "\r": piece = "\\r"
+                case "\t": piece = "\\t"
+                default:
+                    piece = isShown(scalar.value) ? String(scalar) : "\\u{\(String(scalar.value, radix: 16))}"
                 }
             }
             if shown + piece.count > maxCharacters { break }
             out += piece
             shown += piece.count
-            used += scalar.utf8.count
+            used += length
         }
-        return (out, raw.utf8.count - used)
+        return (out, bytes.count - used)
     }
 
     /// Whether a character is shown as itself: printable ASCII, or one past the C1 controls
@@ -489,7 +530,7 @@ public struct RecordEntryDecoder: Sendable {
             let seq = RecordLine.seqOfUnreadable(lineData)
             entries.append(.unreadable(UnreadableRecordLine(
                 seq: seq, after: last, ordinal: ordinal, raw: String(decoding: lineData, as: UTF8.self),
-                byteCount: lineData.count, reason: reason)))
+                byteCount: lineData.count, reason: reason, bytes: lineData)))
             if let seq {
                 last = seq
                 ordinal = 0
@@ -564,4 +605,10 @@ private func parseDecimal(_ text: Substring) -> UInt64? {
     guard !bytes.isEmpty, bytes.count == 1 || bytes[0] != UInt8(ascii: "0") else { return nil }
     guard bytes.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }) else { return nil }
     return UInt64(String(decoding: bytes, as: UTF8.self))
+}
+
+private extension String {
+    func leftPadded(to width: Int) -> String {
+        count >= width ? self : String(repeating: "0", count: width - count) + self
+    }
 }

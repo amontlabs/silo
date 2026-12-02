@@ -82,6 +82,10 @@ import Testing
         }
         #expect(u.raw.utf8.count == 3_000)
         #expect(u.byteCount == 3_000)
+        // Shown as the bytes they are, and the bytes left out counted as stored: 1,000, not 3,000.
+        #expect(u.shownText.hasPrefix(#"\xff\xff"#))
+        let shownBytes = UnreadableRecordLine.shownCharacters / 4
+        #expect(u.shownText.hasSuffix("… (\((1_000 - shownBytes).formatted()) more bytes)"))
         #expect(RecordLog(entries: entries).byteCount == 3_000)
     }
 
@@ -103,9 +107,9 @@ import Testing
     @Test func aLargeUnreadableLineShowsItsStart() {
         let u = Self.unreadable(1, text: String(repeating: "x", count: 1_048_576))
         let shown = PresentedUnreadableLine(u, scope: .computer(1))
-        #expect(shown.text.count < PresentedUnreadableLine.shownCharacters + 40)
-        #expect(shown.text.hasSuffix("… (\((1_048_576 - PresentedUnreadableLine.shownCharacters).formatted()) more bytes)"))
-        #expect(shown.spokenText.count < PresentedUnreadableLine.spokenCharacters + 40)
+        #expect(shown.text.count < UnreadableRecordLine.shownCharacters + 40)
+        #expect(shown.text.hasSuffix("… (\((1_048_576 - UnreadableRecordLine.shownCharacters).formatted()) more bytes)"))
+        #expect(shown.spokenText.count < UnreadableRecordLine.spokenCharacters + 40)
         // An escape is never cut in half.
         let escapes = Self.unreadable(1, text: String(repeating: "\u{1}", count: 100))
         #expect(escapes.escapedPrefix(maxCharacters: 13).text == #"\u{1}\u{1}"#)

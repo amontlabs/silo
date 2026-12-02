@@ -166,26 +166,17 @@ public struct RecordLineID: Hashable, Sendable {
 public struct PresentedUnreadableLine: Hashable, Sendable, Identifiable {
     public let scope: RecordScope
     public let line: UnreadableRecordLine
-    /// The start of the line, escaped, worked out once: what the notice shows of it.
-    public let text: String
-    /// The shorter start VoiceOver reads.
-    public let spokenText: String
-
-    /// How much of a line is shown, and read aloud.
-    public static let shownCharacters = 2_000
-    public static let spokenCharacters = 200
 
     public init(_ line: UnreadableRecordLine, scope: RecordScope) {
         self.scope = scope
         self.line = line
-        text = Self.preview(line, Self.shownCharacters)
-        spokenText = Self.preview(line, Self.spokenCharacters)
     }
 
-    private static func preview(_ line: UnreadableRecordLine, _ max: Int) -> String {
-        let (start, more) = line.escapedPrefix(maxCharacters: max)
-        return more > 0 ? "\(start)… (\(more.formatted()) more bytes)" : start
-    }
+    /// The start of the line, escaped, worked out when the line was read: what the notice
+    /// shows of it.
+    public var text: String { line.shownText }
+    /// The shorter start VoiceOver reads.
+    public var spokenText: String { line.spokenText }
 
     /// Always `unreadable`: never a fact, a report, an opinion or a gap.
     public var kind: EpistemicKind { .unreadable }
