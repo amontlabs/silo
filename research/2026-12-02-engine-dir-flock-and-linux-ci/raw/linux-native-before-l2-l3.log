@@ -1,0 +1,113 @@
+# Native x86_64 Linux (Ubuntu 26.04, glibc 2.43, Zig 0.17.1), on the tree of the commit that fixed L-1 and W4C-2, before L-2 and L-3.
+# zig build test --summary all -Drerun=true; the first lines of each failure.
+Build Summary: 47/50 steps succeeded (2 failed); 451/462 tests passed (1 skipped, 10 crashed)
+error: 'c_api_test.test.a rebuild seen by a handle fits the stack an app's thread has' terminated with signal ABRT with stderr:
+       thread 3253022 panic: reached unreachable code
+       zig/lib/std/heap.zig:327:44: 0x114c44a in spawn__func_3682 (test)
+                   .raw, .posix_memalign => c.free(memory.ptr),
+                                                  ^
+       zig/lib/compiler/test_runner.zig:143:68: 0x1123b3d in mainServer (test)
+                       const status: TestResults.Status = if (test_fn.func()) |v| s: {
+                                                                          ^
+       zig/lib/compiler/test_runner.zig:72:26: 0x1123257 in main (test)
+error: 'c_api_test.test.silo_secrets_add leaves no 8 bytes of the value in a row on the caller's stack' terminated with signal ABRT with stderr:
+       Segmentation fault at address 0x7e54790e3000
+       test/c_api_test.zig:893:43: 0x113ef09 in addThenScan (test)
+                   while (j < piece_len and stack[i + j] == scanned_value[at + j]) j += 1;
+                                                 ^
+       ./nptl/pthread_create.c:454:8: 0x7e5479ca3db9 in start_thread (pthread_create.c)
+       ../sysdeps/unix/sysv/linux/x86_64/clone3.S:78: 0x7e5479d3758b in __GI___clone3 (../sysdeps/unix/sysv/linux/x86_64/clone3.S)
+error: 'c_api_test.test.a secrets.add refused before it is sent leaves no 8 bytes of the value in a row on the stack' terminated with signal ABRT with stderr:
+       Segmentation fault at address 0x7ada338c2e32
+       test/c_api_test.zig:973:43: 0x113ddb9 in refuseThenScan (test)
+                   while (j < piece_len and stack[i + j] == scanned_value[at + j]) j += 1;
+                                                 ^
+       ./nptl/pthread_create.c:454:8: 0x7ada344a3db9 in start_thread (pthread_create.c)
+       ../sysdeps/unix/sysv/linux/x86_64/clone3.S:78: 0x7ada3453758b in __GI___clone3 (../sysdeps/unix/sysv/linux/x86_64/clone3.S)
+error: 'c_api_test.test.every exported function runs on a thread with the stack an app's thread has' terminated with signal ABRT with stderr:
+       thread 3265173 panic: reached unreachable code
+       zig/lib/std/heap.zig:327:44: 0x103e1ca in spawn__func_3 (test)
+                   .raw, .posix_memalign => c.free(memory.ptr),
+                                                  ^
+       zig/lib/compiler/test_runner.zig:143:68: 0x1123b3d in mainServer (test)
+                       const status: TestResults.Status = if (test_fn.func()) |v| s: {
+                                                                          ^
+       zig/lib/compiler/test_runner.zig:72:26: 0x1123257 in main (test)
+error: 'command_test.test.with no engine, nobody is asked for a secret's value' terminated with signal ABRT with stderr:
+       Illegal instruction at address 0x11c6a14
+       std/debug/no_panic.zig:10:5: 0x11c6a14 in call (compiler_rt)
+       test/command_test.zig:1000:5: 0x11ac1d6 in test.with no engine, nobody is asked for a secret's value (test)
+           try testing.expect(!echoIsOff(pty.terminal));
+           ^
+       zig/lib/compiler/test_runner.zig:143:68: 0x116276d in mainServer (test)
+                       const status: TestResults.Status = if (test_fn.func()) |v| s: {
+                                                                          ^
+error: 'command_test.test.the prompt turns the echo off before it asks, takes 4096 bytes, edits, and refuses more than one line' terminated with signal ABRT with stderr:
+       Illegal instruction at address 0x11c6a14
+       std/debug/no_panic.zig:10:5: 0x11c6a14 in call (compiler_rt)
+       zig/lib/std/Io/Writer.zig:156:20: 0x1178540 in drain (test)
+           return w.buffer[0..w.end];
+                          ^
+       zig/lib/std/Io/Writer.zig:394:39: 0x1059b6d in defaultFlush (test)
+           while (w.end != 0) _ = try drainFn(w, &.{""}, 1);
+                                             ^
+error: 'command_test.test.a line pasted at the prompt between paste marks is the value' terminated with signal ABRT with stderr:
+       Illegal instruction at address 0x11c6a14
+       std/debug/no_panic.zig:10:5: 0x11c6a14 in call (compiler_rt)
+       zig/lib/std/Thread.zig:751:41: 0x117706f in entryFn (test)
+                       const args_ptr: *Args = @ptrCast(@alignCast(raw_arg));
+                                               ^
+       ./nptl/pthread_create.c:454:8: 0x758f59ca3db9 in start_thread (pthread_create.c)
+       ../sysdeps/unix/sysv/linux/x86_64/clone3.S:78: 0x758f59d3758b in __GI___clone3 (../sysdeps/unix/sysv/linux/x86_64/clone3.S)
+error: 'command_test.test.a paste of 47 lines at the prompt is refused, and every byte of it read unseen' terminated with signal ABRT with stderr:
+       Illegal instruction at address 0x11c6a14
+       std/debug/no_panic.zig:10:5: 0x11c6a14 in call (compiler_rt)
+       zig/lib/std/Thread.zig:751:41: 0x117706f in entryFn (test)
+                       const args_ptr: *Args = @ptrCast(@alignCast(raw_arg));
+                                               ^
+       ./nptl/pthread_create.c:454:8: 0x7db5bf0a3db9 in start_thread (pthread_create.c)
+       ../sysdeps/unix/sysv/linux/x86_64/clone3.S:78: 0x7db5bf13758b in __GI___clone3 (../sysdeps/unix/sysv/linux/x86_64/clone3.S)
+error: 'command_test.test.lines pasted between paste marks and arriving apart are refused, and none of them left' terminated with signal ABRT with stderr:
+       Illegal instruction at address 0x11c6a14
+       std/debug/no_panic.zig:10:5: 0x11c6a14 in call (compiler_rt)
+       zig/lib/std/Thread.zig:751:41: 0x117706f in entryFn (test)
+                       const args_ptr: *Args = @ptrCast(@alignCast(raw_arg));
+                                               ^
+       ./nptl/pthread_create.c:454:8: 0x7db0da4a3db9 in start_thread (pthread_create.c)
+       ../sysdeps/unix/sysv/linux/x86_64/clone3.S:78: 0x7db0da53758b in __GI___clone3 (../sysdeps/unix/sysv/linux/x86_64/clone3.S)
+error: 'command_test.test.a control byte pasted at the prompt does not end or stop silo, and leaves nothing for the shell' terminated with signal ABRT with stderr:
+       Illegal instruction at address 0x11c6a14
+       std/debug/no_panic.zig:10:5: 0x11c6a14 in call (compiler_rt)
+       test/command_test.zig:2472:16: 0x1174b74 in test.a control byte pasted at the prompt does not end or stop silo, and leaves nothing for the shell (test)
+           try e.start("cmd-prompt-ctrl");
+                      ^
+       zig/lib/compiler/test_runner.zig:143:68: 0x116276d in mainServer (test)
+                       const status: TestResults.Status = if (test_fn.func()) |v| s: {
+                                                                          ^
+
+# zig build test-c-api -Doptimize=debug
+Build Summary: 4/6 steps succeeded (1 failed); 25/29 tests passed (4 crashed)
+error: 'c_api_test.test.a rebuild seen by a handle fits the stack an app's thread has' terminated with signal ABRT with stderr:
+error: 'c_api_test.test.silo_secrets_add leaves no 8 bytes of the value in a row on the caller's stack' terminated with signal ABRT with stderr:
+error: 'c_api_test.test.a secrets.add refused before it is sent leaves no 8 bytes of the value in a row on the stack' terminated with signal ABRT with stderr:
+error: 'c_api_test.test.every exported function runs on a thread with the stack an app's thread has' terminated with signal ABRT with stderr:
+
+# zig build test-filter for the new terminal test, with glibc tcgetattr and tcsetattr put back
+error: 'sys.test.a terminal's settings are read into the bytes of Termios and none past them, and written as they are' failed:
+       slices differ. first difference occurs at index 0 (0x0)
+       
+       ============ expected this output: =============  len: 64 (0x40)
+       
+       A5 A5 A5 A5 A5 A5 A5 A5  A5 A5 A5 A5 A5 A5 A5 A5  ................
+       A5 A5 A5 A5 A5 A5 A5 A5  A5 A5 A5 A5 A5 A5 A5 A5  ................
+       A5 A5 A5 A5 A5 A5 A5 A5  A5 A5 A5 A5 A5 A5 A5 A5  ................
+       A5 A5 A5 A5 A5 A5 A5 A5  A5 A5 A5 A5 A5 A5 A5 A5  ................
+       
+       ============= instead found this: ==============  len: 64 (0x40)
+       
+       00 00 00 00 00 00 00 00  00 96 00 00 00 96 00 00  ................
+       A5 A5 A5 A5 A5 A5 A5 A5  A5 A5 A5 A5 A5 A5 A5 A5  ................
+       A5 A5 A5 A5 A5 A5 A5 A5  A5 A5 A5 A5 A5 A5 A5 A5  ................
+       A5 A5 A5 A5 A5 A5 A5 A5  A5 A5 A5 A5 A5 A5 A5 A5  ................
+       
+       ================================================

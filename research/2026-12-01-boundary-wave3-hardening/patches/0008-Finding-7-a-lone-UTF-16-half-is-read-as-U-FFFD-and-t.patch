@@ -1,0 +1,145 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wave3d <wave3d@localhost>
+Date: Tue, 1 Dec 2026 23:11:26 +0100
+Subject: [PATCH 08/14] Finding 7: a lone UTF-16 half is read as U+FFFD and the
+ call read on; what the request side cannot read is recorded
+
+---
+ src/boundary.zig |  6 ++++-
+ src/json.zig     | 67 ++++++++++++++++++++++++++++++++++++++++--------
+ 2 files changed, 62 insertions(+), 11 deletions(-)
+
+diff --git a/research/2026-11-30-boundary-tls-parsers-secrets/src/boundary.zig b/research/2026-11-30-boundary-tls-parsers-secrets/src/boundary.zig
+index 7e799ee..1709b56 100644
+--- a/research/2026-11-30-boundary-tls-parsers-secrets/src/boundary.zig
++++ b/research/2026-11-30-boundary-tls-parsers-secrets/src/boundary.zig
+@@ -829,7 +829,11 @@ const Exchange = struct {
+         var rest = self.cbuf[head_len..self.clen];
+         var body = http1.Body.init(request.body);
+         const early_reply = try self.relayRequestBody(&body, &rest, request_coding, request_reader);
+-        if (request_reader) |rb| rb.finish();
++        if (request_reader) |rb| {
++            rb.finish();
++            // What could not be read of the request is said, as it is for a reply.
++            if (rb.unread > 0) self.note("\"model\",\"side\":\"request\",\"documents\":{d},\"not_read\":{d}", .{ rb.documents, rb.unread });
++        }
+         // What is left belongs to the next request.
+         std.mem.copyForwards(u8, self.cbuf[0..rest.len], rest);
+         self.clen = rest.len;
+diff --git a/research/2026-11-30-boundary-tls-parsers-secrets/src/json.zig b/research/2026-11-30-boundary-tls-parsers-secrets/src/json.zig
+index 0d107c8..7d0bfbf 100644
+--- a/research/2026-11-30-boundary-tls-parsers-secrets/src/json.zig
++++ b/research/2026-11-30-boundary-tls-parsers-secrets/src/json.zig
+@@ -83,6 +83,8 @@ pub const Tokenizer = struct {
+     hex_value: u16 = 0,
+     /// A high surrogate waiting for its low one.
+     high: u16 = 0,
++    /// UTF-16 halves found alone, each read as U+FFFD.
++    lone_halves: u32 = 0,
+     number: [number_max]u8 = undefined,
+     number_len: u8 = 0,
+     number_state: NumberState = .start,
+@@ -300,31 +302,56 @@ pub const Tokenizer = struct {
+                     t.hex_count += 1;
+                     if (t.hex_count < 4) continue;
+                     const unit = t.hex_value;
+-                    if (t.high != 0) {
+-                        // The second half of a pair, or not: a half alone is not a character.
+-                        if (unit < 0xDC00 or unit > 0xDFFF) return t.fail(error.Syntax);
++                    if (t.high != 0 and unit >= 0xDC00 and unit <= 0xDFFF) {
+                         const cp: u21 = 0x10000 + ((@as(u21, t.high) - 0xD800) << 10) + (unit - 0xDC00);
+                         t.high = 0;
+                         t.emitCodepoint(sink, cp);
+                         t.state = .string;
+-                    } else if (unit >= 0xD800 and unit <= 0xDBFF) {
++                        continue;
++                    }
++                    // A half alone is not a character. The readers a provider runs (Python's,
++                    // JavaScript's) take it and read on, so this one does too: it stands for
++                    // U+FFFD, and the rest of the document is read (`model-traffic-read`).
++                    if (t.high != 0) {
++                        t.high = 0;
++                        t.lone_halves += 1;
++                        t.emitCodepoint(sink, 0xFFFD);
++                    }
++                    if (unit >= 0xD800 and unit <= 0xDBFF) {
+                         t.high = unit;
+                         t.state = .surrogate_backslash;
+                     } else if (unit >= 0xDC00 and unit <= 0xDFFF) {
+-                        return t.fail(error.Syntax);
++                        t.lone_halves += 1;
++                        t.emitCodepoint(sink, 0xFFFD);
++                        t.state = .string;
+                     } else {
+                         t.emitCodepoint(sink, unit);
+                         t.state = .string;
+                     }
+                 },
+                 .surrogate_backslash => {
++                    if (c != '\\') {
++                        // A high half alone, then the string goes on: read as U+FFFD.
++                        t.high = 0;
++                        t.lone_halves += 1;
++                        t.emitCodepoint(sink, 0xFFFD);
++                        t.state = .string;
++                        continue;
++                    }
+                     i += 1;
+-                    if (c != '\\') return t.fail(error.Syntax);
+                     t.state = .surrogate_u;
+                 },
+                 .surrogate_u => {
++                    if (c != 'u') {
++                        // A high half alone, then another escape: read as U+FFFD, and the escape
++                        // is read from its letter.
++                        t.high = 0;
++                        t.lone_halves += 1;
++                        t.emitCodepoint(sink, 0xFFFD);
++                        t.state = .string_escape;
++                        continue;
++                    }
+                     i += 1;
+-                    if (c != 'u') return t.fail(error.Syntax);
+                     t.hex_count = 0;
+                     t.hex_value = 0;
+                     t.state = .string_unicode;
+@@ -529,9 +556,9 @@ test "what is not JSON is refused, and a document cut short is not complete" {
+     var out: std.ArrayList(u8) = .empty;
+     defer out.deinit(testing.allocator);
+     const bad = [_][]const u8{
+-        "{",           "}",        "[1,]",         "{\"a\":}", "{\"a\" 1}", "{a:1}",       "[1 2]",       "01",  "-",     "1.",
+-        "1e",          "+1",       "\"a",          "\"\\x\"",  "\"\\u12\"", "\"\\ud800\"", "\"\\udc00\"", "tru", "nulll", "[1]]",
+-        "{\"a\":1}{}", "\"a\nb\"", "\"\\ud83dx\"", "",         "  ",        "[\"a\",]",    "{\"a\":1,}",  "1 2", "nan",   "'a'",
++        "{",  "}",  "[1,]",     "{\"a\":}",   "{\"a\" 1}", "{a:1}", "[1 2]", "01",   "-",           "1.",
++        "1e", "+1", "\"a",      "\"\\x\"",    "\"\\u12\"", "tru",   "nulll", "[1]]", "{\"a\":1}{}", "\"a\nb\"",
++        "",   "  ", "[\"a\",]", "{\"a\":1,}", "1 2",       "nan",   "'a'",
+     };
+     for (bad) |doc| {
+         try testing.expectError(error.Syntax, traceOf(testing.allocator, doc, null, 0, &out));
+@@ -543,6 +570,26 @@ test "what is not JSON is refused, and a document cut short is not complete" {
+     try testing.expectEqualStrings("#-0.5 ", out.items);
+ }
+ 
++test "a UTF-16 half alone is read as U+FFFD, and the document is read on" {
++    var out: std.ArrayList(u8) = .empty;
++    defer out.deinit(testing.allocator);
++    const cases = [_]struct { []const u8, usize }{
++        .{ "\"\\ud800\"", 1 },
++        .{ "\"\\udc00\"", 1 },
++        .{ "\"\\ud83dx\"", 1 },
++        .{ "\"\\ud800\\ud800\\udc00\"", 1 },
++        .{ "\"\\ud800\\n\"", 1 },
++        .{ "{\"system\":\"\\ud800\",\"model\":\"m\"}", 1 },
++    };
++    for (cases) |case| {
++        try traceOf(testing.allocator, case[0], null, 0, &out);
++        try testing.expect(std.mem.find(u8, out.items, "\xef\xbf\xbd") != null);
++    }
++    // The key after the half is read.
++    try traceOf(testing.allocator, "{\"system\":\"\\ud800\",\"model\":\"m\"}", null, 0, &out);
++    try testing.expect(std.mem.find(u8, out.items, "model") != null);
++}
++
+ test "nesting past the limit and a number past its length are refused by name" {
+     var out: std.ArrayList(u8) = .empty;
+     defer out.deinit(testing.allocator);

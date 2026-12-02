@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wave3d <wave3d@localhost>
+Date: Tue, 1 Dec 2026 23:57:48 +0100
+Subject: [PATCH 10/14] Finding 5: in runs, the prefix a placeholder shares
+ with its value is left out of the search
+
+---
+ src/boundary.zig |  6 ++++--
+ src/swap.zig     | 19 +++++++++++++++++++
+ 2 files changed, 23 insertions(+), 2 deletions(-)
+
+diff --git a/research/2026-11-30-boundary-tls-parsers-secrets/src/boundary.zig b/research/2026-11-30-boundary-tls-parsers-secrets/src/boundary.zig
+index 52c9997..2410dc6 100644
+--- a/research/2026-11-30-boundary-tls-parsers-secrets/src/boundary.zig
++++ b/research/2026-11-30-boundary-tls-parsers-secrets/src/boundary.zig
+@@ -140,8 +140,10 @@ pub const Shared = struct {
+                     if (other.value.len == 0 or !std.mem.eql(u8, other.computer, cfg.computer)) continue;
+                     if (!config.Config.inList(other.hosts, host)) continue;
+                     // The part nothing in the computer knows: after the prefix the secret's
+-                    // kind makes public, when the configuration names one.
+-                    const other_from = @min(cfg.known_prefix[oi], other.value.len);
++                    // kind makes public. In `runs`, at least after what its placeholder shares
++                    // with it, since a run that starts in the public part answers guesses; in
++                    // `whole` only the whole value matches, and no guess is answered.
++                    const other_from = if (cfg.removal == .runs) swap.knownPrefix(other, cfg.known_prefix[oi]) else @min(cfg.known_prefix[oi], other.value.len);
+                     try ins.append(a, .{ .value = other.value[other_from..], .mask = try maskFor(a, other, other_from) });
+                     try names.append(gpa, other.name);
+                 }
+diff --git a/research/2026-11-30-boundary-tls-parsers-secrets/src/swap.zig b/research/2026-11-30-boundary-tls-parsers-secrets/src/swap.zig
+index 2671ac2..af07a4b 100644
+--- a/research/2026-11-30-boundary-tls-parsers-secrets/src/swap.zig
++++ b/research/2026-11-30-boundary-tls-parsers-secrets/src/swap.zig
+@@ -191,6 +191,25 @@ const Scratch = struct {
+     }
+ };
+ 
++/// How much of a secret's value the computer already holds: the prefix the configuration names
++/// (`known_prefix`), and at least what its placeholder, shaped like the value, shares with it.
++/// A search for runs of the value leaves it out: a host that sends back what it is sent would
++/// otherwise answer, 12 bytes at a time, whether a guess that starts with it is in the value.
++pub fn knownPrefix(secret: Secret, configured: usize) usize {
++    var shared: usize = 0;
++    const n = @min(secret.placeholder.len, secret.value.len);
++    while (shared < n and secret.placeholder[shared] == secret.value[shared]) shared += 1;
++    return @min(@max(configured, shared), secret.value.len);
++}
++
++test "a placeholder shaped like its value gives away its public prefix, and no more" {
++    const s: Secret = .{ .name = "a", .computer = "c1", .placeholder = "sk-ant-" ++ "api03-PLACEHOLDERxxxxxxxxxxxxxxxxxxxxxxxx", .value = "sk-ant-" ++ "api03-R3alV4lueR3alV4lueR3alV4lueR3alV4l", .hosts = &.{}, .places = &.{} };
++    try std.testing.expectEqual(@as(usize, 13), knownPrefix(s, 0));
++    try std.testing.expectEqual(@as(usize, 20), knownPrefix(s, 20));
++    const opaque_ph: Secret = .{ .name = "b", .computer = "c1", .placeholder = "silo-secret-7", .value = "ghp" ++ "_0a1B2c3D4e5F6g7H8i9J0k", .hosts = &.{}, .places = &.{} };
++    try std.testing.expectEqual(@as(usize, 0), knownPrefix(opaque_ph, 0));
++}
++
+ fn isUnreserved(c: u8) bool {
+     return switch (c) {
+         'A'...'Z', 'a'...'z', '0'...'9', '-', '.', '_', '~' => true,

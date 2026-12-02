@@ -1,0 +1,16 @@
+# this Mac (macOS 26.5), 1 December 2026: go test ./egress/ -run W2 -v -count=1; go test ./egress/ -run XXX -bench W2 -benchtime 2000x
+# Only UDP connect() and RTM_GET: nothing is sent, nothing of the Mac is changed; addresses are not printed.
+W2 egress: default route by RTM_GET: en10 (tunnel=false); route -n get default: en10
+--- PASS: TestW2DefaultInterfaceIsRouteGetDefault
+W2 egress: to 127.0.0.1 unbound -> source from lo0; bound to en10 -> source from lo0 (connect error: <nil>)
+--- PASS: TestW2BindingLeavesLocalDeliveryAlone
+W2 egress: an address routed by utun0: unbound -> source from utun0; bound to en10 -> source from en10 (connect error: <nil>)
+W2 egress: CheckRoute refuses it: the address would leave by utun0, not by the default route's en10
+--- PASS: TestW2BindingAvoidsATunnelRoute
+W2 egress: net.Dialer{Control: false} to an address routed by utun0 -> source from utun0
+W2 egress: net.Dialer{Control: true} to an address routed by utun0 -> source from en10
+--- PASS: TestW2DialerBindsToTheDefaultRoute
+W2 egress: default route by utun9 -> dial: dial udp4 192.0.2.1:9: the default route leaves by a tunnel: utun9; CheckRoute: the default route leaves by a tunnel: utun9
+--- PASS: TestW2TunnelDefaultRouteRefuses
+ok  	wave2/sealed/egress
+BenchmarkW2RouteInterface-16    	    2000	     11688 ns/op

@@ -1,0 +1,23 @@
+target        runs        seconds   runs a second
+removal          300000       69.8         4300
+mint             300000       27.5        10906
+total 600000 runs, seed 20261203: no failure, no leak
+       69.77 real        91.50 user         0.31 sys
+             3473408  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+                 393  page reclaims
+                   0  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   0  voluntary context switches
+               61342  involuntary context switches
+       1435281581985  instructions retired
+        346874427739  cycles elapsed
+             2523520  peak memory footprint
+exit 0

@@ -1,0 +1,59 @@
+diff --git a/app/Sources/SiloAppUI/Overview/OverviewTimelineView.swift b/app/Sources/SiloAppUI/Overview/OverviewTimelineView.swift
+index a86eaab94..072754290 100644
+--- a/app/Sources/SiloAppUI/Overview/OverviewTimelineView.swift
++++ b/app/Sources/SiloAppUI/Overview/OverviewTimelineView.swift
+@@ -760,7 +760,7 @@ struct TimelineAxis {
+             ticks = times.first.map { [TimelineScene.Tick(x: left, text: Self.text(for: $0, after: nil))] } ?? []
+             return
+         }
+-        let stretches = zip(times, times.dropFirst()).map { Double($1 - $0) / 1_000_000_000 }
++        let stretches = zip(times, times.dropFirst()).map { Self.span($0, $1) / 1_000_000_000 }
+         let counted = stretches.map { CGFloat(min(max($0, 0), TimelineLayout.longestCountedStretch)) }
+         let total = counted.reduce(0, +)
+         let spare = max(right - left - TimelineLayout.minStep * CGFloat(steps), 0)
+@@ -798,10 +798,17 @@ struct TimelineAxis {
+             if times[mid] <= ns { low = mid } else { high = mid }
+         }
+         guard times[high] > times[low] else { return positions[low] }
+-        let part = CGFloat(Double(ns - times[low]) / Double(times[high] - times[low]))
++        let part = CGFloat(Self.span(times[low], ns) / Self.span(times[low], times[high]))
+         return positions[low] + (positions[high] - positions[low]) * part
+     }
+ 
++    /// `to - from` in nanoseconds. Two times an engine sends may lie further apart than an
++    /// `Int64` holds, about 292 years: such a difference is taken in `Double`, which never traps.
++    static func span(_ from: Int64, _ to: Int64) -> Double {
++        let (difference, overflow) = to.subtractingReportingOverflow(from)
++        return overflow ? Double(to) - Double(from) : Double(difference)
++    }
++
+     /// `14:05`, or `Nov 30` when the day changed since the tick before.
+     static func text(for ns: Int64, after previous: Int64?) -> String {
+         let date = TimelineTime.date(ns)
+diff --git a/app/Tests/SiloAppTests/TimelineAxisTests.swift b/app/Tests/SiloAppTests/TimelineAxisTests.swift
+new file mode 100644
+index 000000000..3904f35b5
+--- /dev/null
++++ b/app/Tests/SiloAppTests/TimelineAxisTests.swift
+@@ -0,0 +1,21 @@
++import Foundation
++import Testing
++
++@testable import SiloAppUI
++
++/// The time axis of Overview's timeline, from checkpoint times as the engine sends them.
++@Suite struct TimelineAxisTests {
++    /// Two checkpoint times more than an `Int64` of nanoseconds apart, about 292 years, as a
++    /// corrupt engine can send them: the axis places both, in order, and a moment between them
++    /// between them, without trapping.
++    @Test func timesFurtherApartThanAnInt64HoldsArePlaced() {
++        let times: [Int64] = [-6_000_000_000_000_000_000, 6_000_000_000_000_000_000]
++        let axis = TimelineAxis(times: times, viewportWidth: 800)
++        #expect(axis.positions.count == 2)
++        #expect(axis.positions[0] < axis.positions[1])
++        let middle = axis.x(0, endX: axis.width)
++        #expect(middle > axis.positions[0] && middle < axis.positions[1])
++        #expect(TimelineAxis.span(Int64.min, Int64.max) > 0)
++        #expect(TimelineAxis.span(1_000, 3_000) == 2_000)
++    }
++}

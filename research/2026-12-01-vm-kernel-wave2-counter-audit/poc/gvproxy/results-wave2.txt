@@ -1,0 +1,49 @@
+# gvisor-tap-vsock 3711fba6 + PR #750, this Mac, 1 December 2026. base: + the 14 patches (00815313). t7: + Track 7's
+# fix-udp-bound-and-sealed-dns.diff. w2: + fix-bound-pings-and-dns.diff. For each: forwarder_wave2_test.go,
+# dns_wave2_test.go and outbound_wave2_test.go copied into their packages, then
+#   go test ./pkg/services/forwarder/ ./pkg/services/dns/ ./pkg/outbound/ -run Wave2 -v -count=1
+# (the deny list's eight addresses, all denied in every variant, are not repeated here)
+######## base
+W2 udp: 1100 guest flows -> +1100 host fds, +2200 goroutines
+the computer holds 1100 host sockets for UDP
+--- FAIL: TestWave2UDPFlowsBounded
+W2 icmp: 600 unanswered pings -> +600 host fds, +600 goroutines, each held 5 s
+the computer holds 600 host ICMP sockets
+--- FAIL: TestWave2PingsBounded
+FAIL
+FAIL	github.com/containers/gvisor-tap-vsock/pkg/services/forwarder
+W2 dns: 500 queries to an upstream that never answers -> +1000 host fds, +2000 goroutines
+the computer's DNS queries hold 1000 host sockets
+--- FAIL: TestWave2DNSLookupsBounded
+FAIL
+FAIL	github.com/containers/gvisor-tap-vsock/pkg/services/dns
+--- PASS: TestWave2LocalMulticastAndBroadcastDenied
+ok  	github.com/containers/gvisor-tap-vsock/pkg/outbound
+FAIL
+######## t7
+W2 udp: 1100 guest flows -> +1024 host fds, +2048 goroutines
+--- PASS: TestWave2UDPFlowsBounded
+W2 icmp: 600 unanswered pings -> +600 host fds, +299 goroutines, each held 5 s
+the computer holds 600 host ICMP sockets
+--- FAIL: TestWave2PingsBounded
+FAIL
+FAIL	github.com/containers/gvisor-tap-vsock/pkg/services/forwarder
+W2 dns: 500 queries to an upstream that never answers -> +1000 host fds, +2000 goroutines
+the computer's DNS queries hold 1000 host sockets
+--- FAIL: TestWave2DNSLookupsBounded
+FAIL
+FAIL	github.com/containers/gvisor-tap-vsock/pkg/services/dns
+--- PASS: TestWave2LocalMulticastAndBroadcastDenied
+ok  	github.com/containers/gvisor-tap-vsock/pkg/outbound
+FAIL
+######## w2
+W2 udp: 1100 guest flows -> +1024 host fds, +2048 goroutines
+--- PASS: TestWave2UDPFlowsBounded
+W2 icmp: 600 unanswered pings -> +64 host fds, +64 goroutines, each held 5 s
+--- PASS: TestWave2PingsBounded
+ok  	github.com/containers/gvisor-tap-vsock/pkg/services/forwarder
+W2 dns: 500 queries to an upstream that never answers -> +256 host fds, +512 goroutines
+--- PASS: TestWave2DNSLookupsBounded
+ok  	github.com/containers/gvisor-tap-vsock/pkg/services/dns
+--- PASS: TestWave2LocalMulticastAndBroadcastDenied
+ok  	github.com/containers/gvisor-tap-vsock/pkg/outbound

@@ -1,0 +1,57 @@
+# python3 -I poc_matcher_w2.py ORIG T7 W2 WORKDIR, this Mac, 1 December 2026. ORIG: 2026-11-30-kernel-ring-v2-and-matching/matcher/match.py;
+# T7: ORIG + Track 7's fix-bounded-write-account.diff; W2: T7 + fix-matcher-w2.diff.
+== M1 (Track 7's P1) A wrote notes.txt once; much later B writes its block through /dev/vda
+  orig c50 write attributed (unverified) A
+  t7   c50 write unattributed: no report while the kernel count had no gap
+  w2   c50 write attributed (unverified) B
+  expect c50 is B's raw write: B, or unattributed; never A
+== M2 A creates and writes new.bin (its data lands as a change of blocks, no write fact); much later B writes its block through /dev/vda
+  orig c10 create attributed (unverified) A | c11 change attributed (unverified) A | c50 write attributed (unverified) A
+  t7   c10 create attributed (unverified) A | c11 change attributed (unverified) A | c50 write attributed (unverified) A
+  w2   c10 create attributed (unverified) A | c11 change attributed (unverified) A | c50 write attributed (unverified) B
+  expect c10, c11 A; c50 B or unattributed, never A (t7 bounds A's account at the first write fact, which is B's)
+== M3 A writes notes.txt in place; before its writeback, B writes another of its blocks through /dev/vda
+  orig c11 write attributed (unverified) A | c16 write attributed (unverified) A
+  t7   c11 write attributed (unverified) A | c16 write unattributed: no report while the kernel count had no gap
+  w2   c11 write attributed (unverified) B | c16 write attributed (unverified) A
+  expect c11 (B's block) B or unattributed, never A; c16 (A's writeback) A
+== M4 (Track 7's honest case) A appends; its data reaches the disk at a later writeback commit
+  orig c10 change attributed (unverified) A | c16 write attributed (unverified) A
+  t7   c10 change attributed (unverified) A | c16 write attributed (unverified) A
+  w2   c10 change attributed (unverified) A | c16 write attributed (unverified) A
+  expect both A
+== M6 B's chmod copies a 100 KB file up in overlayfs: a create report and a setattr, no write report (Linux 7.0 sends no IN_MODIFY for the copy)
+  orig c20 create attributed (unverified) B | c21 change unattributed: no report while the kernel count had no gap
+  t7   c20 create attributed (unverified) B | c21 change unattributed: no report while the kernel count had no gap
+  w2   c20 create attributed (unverified) B | c21 change attributed (unverified) B
+  expect both B
+== M7 B writes notes.txt through a hard link of its own, 20 transactions after A's last write
+  orig c10 write attributed (unverified) A | c32 write unattributed: several runs
+  t7   c10 write attributed (unverified) A | c32 write attributed (unverified) B
+  w2   c10 write attributed (unverified) A | c32 write attributed (unverified) B
+  expect c10 A; c32 B (keys are inodes: the second name changes nothing)
+== M8 (Track 7's P2) A connect()s UDP to 1.1.1.1:53; later a process of B sendto()s it from an unconnected socket
+  orig 41000 -> attributed (unverified) A
+  t7   41000 -> attributed (unverified) A
+  w2   41000 -> attributed (unverified) B
+  expect B (w2 joins the device report to B's socket by source port; orig and t7 have no such report)
+== M9 the same from a Docker container of B: the device sees the translated source port, the socket the original
+  orig 41000 -> attributed (unverified) A
+  t7   41000 -> attributed (unverified) A
+  w2   41000 -> attributed (unverified) B
+  expect B, joined by the original source port the device report carries
+== M10 (Track 7's P3) the 32-bit serial wraps: a process of B gets serial 100, A's launch's, and writes
+  orig c10 write attributed (unverified) A | c60 write attributed (unverified) A
+  t7   c10 write attributed (unverified) A | c60 write attributed (unverified) A
+  w2   c10 write attributed (unverified) A | c60 write unattributed: process serial reused
+  expect c10 A (before the second fork record); c60 B or unattributed, never A
+== M11 (Track 7's P4) a process of B execs '/bin/true /tmp/silo-run A' and writes
+  orig c70 write attributed (unverified) A
+  t7   c70 write attributed (unverified) A
+  w2   c70 write attributed (unverified) B
+  expect B
+== M12 a process of B reads A's launch from /proc/500/cmdline and execs it again, value included, then writes
+  orig c70 write attributed (unverified) A
+  t7   c70 write attributed (unverified) A
+  w2   c70 write attributed (unverified) B
+  expect B (the first exec carrying A's value is A's launch; later ones start nothing)

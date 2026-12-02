@@ -1,0 +1,271 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wave3d <wave3d@localhost>
+Date: Tue, 1 Dec 2026 22:58:02 +0100
+Subject: [PATCH 02/14] Finding 1, refined: a coded stream that stops mid-frame
+ is cut; the streaming loop moves into guard.Relay
+
+---
+ src/boundary.zig |  78 +++++++++--------------------
+ src/guard.zig    | 126 ++++++++++++++++++++++++++++++++++++++++++++++-
+ 2 files changed, 148 insertions(+), 56 deletions(-)
+
+diff --git a/research/2026-11-30-boundary-tls-parsers-secrets/src/boundary.zig b/research/2026-11-30-boundary-tls-parsers-secrets/src/boundary.zig
+index cd8827e..65a51e2 100644
+--- a/research/2026-11-30-boundary-tls-parsers-secrets/src/boundary.zig
++++ b/research/2026-11-30-boundary-tls-parsers-secrets/src/boundary.zig
+@@ -30,7 +30,6 @@ const call = @import("call.zig");
+ const facts = @import("facts.zig");
+ const ws = @import("ws.zig");
+ const rec = @import("record.zig");
+-const zstd_blocks = @import("zstd_blocks.zig");
+ 
+ const handshake_ms = 10_000;
+ const connect_ms = 10_000;
+@@ -1019,62 +1018,37 @@ const Exchange = struct {
+         // A compressed reply that streams: its bytes go on as they came, behind a decoded copy
+         // that is searched. A value found cuts it.
+         try client.writeAll(head, idle_ms);
+-        var g = guard.Guard.init(self.gpa, &hs.set, coding, reply_decode_max) catch return self.cut("out-of-memory");
+-        defer g.deinit(self.gpa);
+-        // zstd decodes a compressed block only once all of it came. The content after the end
+-        // of the last whole block waits: its bytes were not searched yet.
+-        var blocks: zstd_blocks.Walker = .{};
+-        // The held wire bytes, and for each, whether it is content: to forward up to a content offset.
+-        var held_content: std.ArrayList(bool) = .empty;
+-        defer held_content.deinit(self.gpa);
+-        var content_sent: u64 = 0;
+-        var held: std.ArrayList(u8) = .empty;
+-        defer {
+-            std.crypto.secureZero(u8, held.items);
+-            held.deinit(self.gpa);
+-        }
+-        while (!body.done()) {
+-            if (rest.len == 0) {
++        var relay = guard.Relay.init(self.gpa, &hs.set, coding, reply_decode_max, held_max) catch return self.cut("out-of-memory");
++        defer relay.deinit(self.gpa);
++        while (true) {
++            var ended = body.done();
++            if (!ended and rest.len == 0) {
+                 const n = try upstream.read(self.ubuf[0..read_max], idle_ms);
+                 if (n == 0) {
+-                    if (kind == .until_close) break;
+-                    return error.Cut;
++                    if (kind != .until_close) return error.Cut;
++                    ended = true;
++                } else {
++                    rest = self.ubuf[0..n];
+                 }
+-                rest = self.ubuf[0..n];
+             }
+             // One piece as it came from the host, framing and content.
+-            var piece_len: usize = 0;
+-            while (piece_len < rest.len and !body.done()) {
+-                const seg = body.next(rest[piece_len..]) catch |err| return self.cut(http1.refusalName(err));
+-                const bytes = rest[piece_len..][0..seg.len];
+-                if (seg.kind == .content) {
+-                    g.content(bytes, &to_body);
+-                    if (coding == .zstd) blocks.feed(bytes);
+-                }
+-                held.appendSlice(self.gpa, bytes) catch return self.cut("out-of-memory");
+-                held_content.appendNTimes(self.gpa, seg.kind == .content, seg.len) catch return self.cut("out-of-memory");
+-                piece_len += seg.len;
++            while (rest.len > 0 and !body.done()) {
++                const seg = body.next(rest) catch |err| return self.cut(http1.refusalName(err));
++                relay.take(self.gpa, rest[0..seg.len], seg.kind == .content, &to_body) catch return self.cut("out-of-memory");
++                rest = rest[seg.len..];
+             }
+-            rest = rest[piece_len..];
+-            switch (if (body.done()) g.finish() else g.verdict()) {
+-                .forward => {
+-                    // Everything once the body ended; before, up to the last whole zstd block.
+-                    const upto = if (coding == .zstd and !body.done()) blocks.settled else std.math.maxInt(u64);
+-                    var go: usize = 0;
+-                    var content = content_sent;
+-                    while (go < held.items.len and (!held_content.items[go] or content < upto)) : (go += 1) {
+-                        if (held_content.items[go]) content += 1;
++            ended = ended or body.done();
++            switch (relay.decide(ended)) {
++                .send => |n| {
++                    if (n > 0) {
++                        try client.writeAll(relay.heldBytes()[0..n], idle_ms);
++                        relay.sent(n);
+                     }
+-                    try client.writeAll(held.items[0..go], idle_ms);
+-                    std.crypto.secureZero(u8, held.items[0..go]);
+-                    held.replaceRangeAssumeCapacity(0, go, &.{});
+-                    held_content.replaceRangeAssumeCapacity(0, go, &.{});
+-                    content_sent = content;
+                 },
+-                .hold => if (held.items.len > held_max) return self.cut("held-too-much"),
+-                .cut => {
+-                    self.noteRemovals(&g.det.found, "body");
+-                    return self.cut(switch (g.cut) {
++                .held_too_much => return self.cut("held-too-much"),
++                .cut => |why| {
++                    self.noteRemovals(&relay.g.det.found, "body");
++                    return self.cut(switch (why) {
+                         .value_found => "value-in-a-compressed-reply",
+                         .not_decodable => "not-what-its-coding-says",
+                         .too_large => "unpacks-past-the-limit",
+@@ -1082,12 +1056,8 @@ const Exchange = struct {
+                     });
+                 },
+             }
++            if (ended) break;
+         }
+-        if (g.finish() == .cut) {
+-            self.noteRemovals(&g.det.found, "body");
+-            return self.cut("value-in-a-compressed-reply");
+-        }
+-        try client.writeAll(held.items, idle_ms);
+         return kind != .until_close and !response.fields.connection_close;
+     }
+ 
+diff --git a/research/2026-11-30-boundary-tls-parsers-secrets/src/guard.zig b/research/2026-11-30-boundary-tls-parsers-secrets/src/guard.zig
+index d335ded..6fb66ae 100644
+--- a/research/2026-11-30-boundary-tls-parsers-secrets/src/guard.zig
++++ b/research/2026-11-30-boundary-tls-parsers-secrets/src/guard.zig
+@@ -12,6 +12,7 @@
+ const std = @import("std");
+ const decode = @import("decode.zig");
+ const redact = @import("redact.zig");
++const zstd_blocks = @import("zstd_blocks.zig");
+ 
+ pub const Verdict = enum {
+     /// Everything given so far may be forwarded.
+@@ -81,12 +82,133 @@ pub const Guard = struct {
+         return if (g.det.pending()) .hold else .forward;
+     }
+ 
+-    /// The reply's content ended. What was held goes on, unless the reply is cut.
+-    pub fn finish(g: *const Guard) Verdict {
++    /// The reply's content ended. What was held goes on, unless the reply is cut. A coded stream
++    /// that stops before its end is cut: its last bytes were taken by the decoder and never
++    /// decoded, so they were never searched (a zstd block cut short gives nothing, and its
++    /// literals may hold a value as it is).
++    pub fn finish(g: *Guard) Verdict {
++        if (g.cut == .none and !g.dec.atEnd()) g.cut = .not_decodable;
+         return if (g.cut != .none) .cut else .forward;
+     }
+ };
+ 
++/// The boundary's loop for a compressed reply that streams: the bytes of the body as they came,
++/// framing and content, held until what they decode to was searched, and forwarded up to where
++/// the guard and the coding's own framing allow.
++pub const Relay = struct {
++    g: Guard,
++    /// zstd decodes a compressed block only once all of it came: the content after the end of
++    /// the last whole block waits.
++    walker: ?zstd_blocks.Walker,
++    /// The wire bytes not forwarded yet, framing and content, in order.
++    held: std.ArrayList(u8) = .empty,
++    /// Where each held run of content starts, in the wire and in the content.
++    marks: std.ArrayList(Mark) = .empty,
++    /// Wire offset of `held[0]`, and how much content was taken in all.
++    wire_base: u64 = 0,
++    content_total: u64 = 0,
++    held_max: usize,
++
++    const Mark = struct { wire_at: u64, content_at: u64, len: u64 };
++
++    pub const Decision = union(enum) {
++        /// The first `n` held bytes may go now.
++        send: usize,
++        cut: Cut,
++        held_too_much,
++    };
++
++    pub fn init(gpa: std.mem.Allocator, set: *const redact.Set, coding: decode.Coding, limit: u64, held_max: usize) (decode.Error || error{OutOfMemory})!Relay {
++        return .{ .g = try Guard.init(gpa, set, coding, limit), .walker = if (coding == .zstd) .{} else null, .held_max = held_max };
++    }
++
++    pub fn deinit(r: *Relay, gpa: std.mem.Allocator) void {
++        std.crypto.secureZero(u8, r.held.items);
++        r.held.deinit(gpa);
++        r.marks.deinit(gpa);
++        r.g.deinit(gpa);
++    }
++
++    /// Takes the next bytes of the body as the host sent them. Content goes to the guard, and
++    /// what it decodes to to `sink.plain`.
++    pub fn take(r: *Relay, gpa: std.mem.Allocator, bytes: []const u8, is_content: bool, sink: anytype) error{OutOfMemory}!void {
++        if (bytes.len == 0) return;
++        if (is_content) {
++            r.g.content(bytes, sink);
++            if (r.walker) |*w| w.feed(bytes);
++            const wire_at = r.wire_base + r.held.items.len;
++            const last = if (r.marks.items.len > 0) &r.marks.items[r.marks.items.len - 1] else null;
++            if (last != null and last.?.wire_at + last.?.len == wire_at) {
++                last.?.len += bytes.len;
++            } else {
++                try r.marks.append(gpa, .{ .wire_at = wire_at, .content_at = r.content_total, .len = bytes.len });
++            }
++            r.content_total += bytes.len;
++        }
++        try r.held.appendSlice(gpa, bytes);
++    }
++
++    /// What may go now. `body_done`: the body ended, and nothing more comes.
++    pub fn decide(r: *Relay, body_done: bool) Decision {
++        const v = if (body_done) r.g.finish() else r.g.verdict();
++        switch (v) {
++            .cut => return .{ .cut = r.g.cut },
++            .hold => return if (r.held.items.len > r.held_max) .held_too_much else .{ .send = 0 },
++            .forward => {},
++        }
++        var upto = r.content_total;
++        if (r.walker) |w| {
++            if (body_done) {
++                // The decoder said the stream ended; the frame's own framing must say the same.
++                if (w.broken or w.state != .magic or w.got != 0) {
++                    r.g.cut = .not_decodable;
++                    return .{ .cut = .not_decodable };
++                }
++            } else {
++                upto = @min(upto, w.settled);
++            }
++        }
++        // The wire up to the first content byte past `upto`: framing after the last content that
++        // may go goes with it.
++        var wire_end = r.wire_base + r.held.items.len;
++        for (r.marks.items) |m| {
++            if (m.content_at + m.len <= upto) continue;
++            wire_end = if (upto <= m.content_at) m.wire_at else m.wire_at + (upto - m.content_at);
++            break;
++        }
++        const n: usize = @intCast(wire_end - r.wire_base);
++        if (n == 0 and r.held.items.len > r.held_max) return .held_too_much;
++        return .{ .send = n };
++    }
++
++    /// The first `n` held bytes were forwarded.
++    pub fn sent(r: *Relay, n: usize) void {
++        if (n == 0) return;
++        std.crypto.secureZero(u8, r.held.items[0..n]);
++        r.held.replaceRangeAssumeCapacity(0, n, &.{});
++        r.wire_base += n;
++        var drop: usize = 0;
++        for (r.marks.items) |*m| {
++            if (m.wire_at + m.len <= r.wire_base) {
++                drop += 1;
++                continue;
++            }
++            if (m.wire_at < r.wire_base) {
++                const k = r.wire_base - m.wire_at;
++                m.wire_at += k;
++                m.content_at += k;
++                m.len -= k;
++            }
++            break;
++        }
++        if (drop > 0) r.marks.replaceRangeAssumeCapacity(0, drop, &.{});
++    }
++
++    pub fn heldBytes(r: *const Relay) []const u8 {
++        return r.held.items;
++    }
++};
++
+ const testing = std.testing;
+ const stored = @import("stored.zig");
+ const match = @import("match.zig");

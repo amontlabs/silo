@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wave3d <wave3d@localhost>
+Date: Tue, 1 Dec 2026 22:59:58 +0100
+Subject: [PATCH 04/14] Finding 6: a reply held whole decodes to at most 16
+ MiB; past it, the held bytes stream through the guard; the held wire is wiped
+
+---
+ src/boundary.zig | 48 +++++++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 45 insertions(+), 3 deletions(-)
+
+diff --git a/research/2026-11-30-boundary-tls-parsers-secrets/src/boundary.zig b/research/2026-11-30-boundary-tls-parsers-secrets/src/boundary.zig
+index 42b111c..a3fa526 100644
+--- a/research/2026-11-30-boundary-tls-parsers-secrets/src/boundary.zig
++++ b/research/2026-11-30-boundary-tls-parsers-secrets/src/boundary.zig
+@@ -41,6 +41,9 @@ const request_decode_max = 256 * 1024 * 1024;
+ const reply_decode_max = 1024 * 1024 * 1024;
+ /// How much of a compressed reply may be held while its end could start a value.
+ const held_max = 1024 * 1024;
++/// What a reply held whole may decode to. Past it the reply goes through the streaming guard,
++/// which decodes into 64 KiB at a time: a few kilobytes held whole must not cost gigabytes.
++const held_decode_max = 16 * 1024 * 1024;
+ 
+ const HostSet = struct {
+     host: []const u8,
+@@ -1083,7 +1086,11 @@ const Exchange = struct {
+         const hs = self.host_set.?;
+         const gpa = self.gpa;
+         const wire = gpa.alloc(u8, @intCast(length)) catch return self.cut("out-of-memory");
+-        defer gpa.free(wire);
++        defer {
++            // The host's bytes as they came: they may hold a value it sent back.
++            std.crypto.secureZero(u8, wire);
++            gpa.free(wire);
++        }
+         var have: usize = 0;
+         while (have < wire.len) {
+             if (rest.len == 0) {
+@@ -1102,9 +1109,15 @@ const Exchange = struct {
+             plain_list.deinit(gpa);
+         }
+         var sink: Plain = .{ .list = &plain_list, .gpa = gpa };
+-        var dec = decode.Decoder.init(coding, reply_decode_max) catch return self.cut("out-of-memory");
++        var dec = decode.Decoder.init(coding, held_decode_max) catch return self.cut("out-of-memory");
+         defer dec.deinit();
+-        dec.feed(wire, self.dscratch, &sink) catch |err| return self.cut(if (err == error.TooLarge) "unpacks-past-the-limit" else "not-what-its-coding-says");
++        dec.feed(wire, self.dscratch, &sink) catch |err| {
++            if (err != error.TooLarge) return self.cut("not-what-its-coding-says");
++            // Too large to hold decoded: searched as a reply that streams, from the bytes held.
++            std.crypto.secureZero(u8, plain_list.items);
++            plain_list.clearAndFree(gpa);
++            return self.relayHeldStreaming(response, head, wire, coding, to_body);
++        };
+         if (sink.failed) return self.cut("out-of-memory");
+         if (!dec.atEnd()) return self.cut("not-what-its-coding-says");
+ 
+@@ -1144,6 +1157,35 @@ const Exchange = struct {
+         return keep;
+     }
+ 
++    /// A reply held whole whose decoded body is too large to hold: the bytes held go through
++    /// the streaming guard, which keeps at most 64 KiB of what they decode to.
++    fn relayHeldStreaming(self: *Exchange, response: *const http1.Response, head: []u8, wire: []const u8, coding: decode.Coding, to_body: *ToBody) OneError!bool {
++        const client = &self.conn.client;
++        const hs = self.host_set.?;
++        var relay = guard.Relay.init(self.gpa, &hs.set, coding, reply_decode_max, held_max) catch return self.cut("out-of-memory");
++        defer relay.deinit(self.gpa);
++        relay.take(self.gpa, wire, true, to_body) catch return self.cut("out-of-memory");
++        switch (relay.decide(true)) {
++            .send => |n| {
++                try client.writeAll(head, idle_ms);
++                try client.writeAll(relay.heldBytes()[0..n], idle_ms);
++                relay.sent(n);
++            },
++            .held_too_much => return self.cut("held-too-much"),
++            .cut => |why| {
++                self.noteRemovals(&relay.g.det.found, "body");
++                self.noteRemovals(&relay.g.raw.found, "body-as-sent");
++                return self.cut(switch (why) {
++                    .value_found => "value-in-a-compressed-reply",
++                    .not_decodable => "not-what-its-coding-says",
++                    .too_large => "unpacks-past-the-limit",
++                    .none => unreachable,
++                });
++            },
++        }
++        return !response.fields.connection_close;
++    }
++
+     /// After `101 Switching Protocols`: the connection is a WebSocket. Its frames pass as they
+     /// come, and on a model host each text message is read as a document of the format.
+     fn relayUpgraded(self: *Exchange, route: ?call.Route, head_len: usize) OneError!void {

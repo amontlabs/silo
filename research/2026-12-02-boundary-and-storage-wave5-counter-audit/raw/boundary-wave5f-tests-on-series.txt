@@ -1,0 +1,12 @@
+  6000 keys a reader reads back, 0 of 12000 outputs still readable
+  0177.0.0.1: 177.0.0.1, public true
+  127.1: 127.0.0.1, public false
+  2130706433: 127.0.0.1, public false
+  0x7f.1: 127.0.0.1, public false
+  0x7f000001: 127.0.0.1, public false
+  2852039166: 169.254.169.254, public false
+  0251.0376.0251.0376: 169.254.169.254, public false
+  10.1: 10.0.0.1, public false
+  0.0.0.0: 0.0.0.0, public false
+  0: 0.0.0.0, public false
+Build Summary: 5/5 steps succeeded; 9/9 tests passed

@@ -1,0 +1,300 @@
+== wave 3D end to end
+  -- zstd: a frame cut short
+    zstd frame of 24667 bytes, cut to 22667: the value stored as it is at byte 25
+    a zstd frame cut short by the host's close: the program got 22761 bytes, 43 of the value's 43 bytes in runs of 12, whole value present; record []
+  ok    swap happened on the way out (a zstd frame cut short by the host's close)
+  FAIL  secret-value-never-inside: a zstd frame cut short by the host's close  -- 43 bytes of the value reached the program
+    a zstd frame cut short inside a whole chunked body: the program got 22822 bytes, 43 of the value's 43 bytes in runs of 12, whole value present; record []
+  ok    swap happened on the way out (a zstd frame cut short inside a whole chunked body)
+  FAIL  secret-value-never-inside: a zstd frame cut short inside a whole chunked body  -- 43 bytes of the value reached the program
+  -- zstd: skippable frames
+    a skippable frame 0x184D2A50 carrying the value (length): the program got 167 bytes, 43 of the value's 43 bytes in runs of 12, whole value present; record []
+  ok    swap happened on the way out (a skippable frame 0x184D2A50 carrying the value (length))
+  FAIL  secret-value-never-inside: a skippable frame 0x184D2A50 carrying the value (length)  -- 43 bytes of the value reached the program
+    a skippable frame 0x184D2A50 carrying the value (chunked): the program got 185 bytes, 43 of the value's 43 bytes in runs of 12, whole value present; record []
+  ok    swap happened on the way out (a skippable frame 0x184D2A50 carrying the value (chunked))
+  FAIL  secret-value-never-inside: a skippable frame 0x184D2A50 carrying the value (chunked)  -- 43 bytes of the value reached the program
+    a skippable frame 0x184D2A5F carrying the value (length): the program got 167 bytes, 43 of the value's 43 bytes in runs of 12, whole value present; record []
+  ok    swap happened on the way out (a skippable frame 0x184D2A5F carrying the value (length))
+  FAIL  secret-value-never-inside: a skippable frame 0x184D2A5F carrying the value (length)  -- 43 bytes of the value reached the program
+    a skippable frame 0x184D2A5F carrying the value (chunked): the program got 185 bytes, 43 of the value's 43 bytes in runs of 12, whole value present; record []
+  ok    swap happened on the way out (a skippable frame 0x184D2A5F carrying the value (chunked))
+  FAIL  secret-value-never-inside: a skippable frame 0x184D2A5F carrying the value (chunked)  -- 43 bytes of the value reached the program
+    skippable frame of 4 GiB announced, 200 000 bytes sent: the program got 6 bytes of body; record []
+  -- zstd: frames in a row
+    two zstd frames, the value split across them (level 1, chunked): the program got 71 bytes, 0 of the value's 43 bytes in runs of 12, whole value absent; record [('secret-removed', 'as-it-is'), ('reply-cut', 'value-in-a-compressed-reply')]
+  ok    swap happened on the way out (two zstd frames, the value split across them (level 1, chunked))
+  ok    secret-value-never-inside: two zstd frames, the value split across them (level 1, chunked)
+    two zstd frames, the value split across them (level 1, held whole): the program got 128 bytes, 0 of the value's 43 bytes in runs of 12, whole value absent; record [('secret-removed', 'as-it-is'), ('reply-rewritten', 'value-in-a-compressed-reply')]
+  ok    swap happened on the way out (two zstd frames, the value split across them (level 1, held whole))
+  ok    secret-value-never-inside: two zstd frames, the value split across them (level 1, held whole)
+    two zstd frames, the value split across them (level 19, chunked): the program got 71 bytes, 0 of the value's 43 bytes in runs of 12, whole value absent; record [('secret-removed', 'as-it-is'), ('reply-cut', 'value-in-a-compressed-reply')]
+  ok    swap happened on the way out (two zstd frames, the value split across them (level 19, chunked))
+  ok    secret-value-never-inside: two zstd frames, the value split across them (level 19, chunked)
+    two zstd frames, the value split across them (level 19, held whole): the program got 128 bytes, 0 of the value's 43 bytes in runs of 12, whole value absent; record [('secret-removed', 'as-it-is'), ('reply-rewritten', 'value-in-a-compressed-reply')]
+  ok    swap happened on the way out (two zstd frames, the value split across them (level 19, held whole))
+  ok    secret-value-never-inside: two zstd frames, the value split across them (level 19, held whole)
+  -- zstd: raw, reserved, checksum, content size, split headers
+    zstd raw blocks, value in the second: the program got 71 bytes, 0 of the value's 43 bytes in runs of 12, whole value absent; record [('secret-removed', 'as-it-is'), ('reply-cut', 'value-in-a-compressed-reply')]
+  ok    swap happened on the way out (zstd raw blocks, value in the second)
+  ok    secret-value-never-inside: zstd raw blocks, value in the second
+    zstd raw block then reserved block type 3: the program got 71 bytes, 0 of the value's 43 bytes in runs of 12, whole value absent; record [('secret-removed', 'as-it-is'), ('reply-cut', 'value-in-a-compressed-reply')]
+  ok    swap happened on the way out (zstd raw block then reserved block type 3)
+  ok    secret-value-never-inside: zstd raw block then reserved block type 3
+    zstd raw blocks and a wrong checksum: the program got 71 bytes, 0 of the value's 43 bytes in runs of 12, whole value absent; record [('secret-removed', 'as-it-is'), ('reply-cut', 'value-in-a-compressed-reply')]
+  ok    swap happened on the way out (zstd raw blocks and a wrong checksum)
+  ok    secret-value-never-inside: zstd raw blocks and a wrong checksum
+    zstd content size says 4, blocks hold more: the program got 71 bytes, 0 of the value's 43 bytes in runs of 12, whole value absent; record [('reply-cut', 'not-what-its-coding-says')]
+  ok    swap happened on the way out (zstd content size says 4, blocks hold more)
+  ok    secret-value-never-inside: zstd content size says 4, blocks hold more
+  -- gzip and brotli: header fields and metadata
+    the value in a gzip file name (FNAME) (length): the program got 175 bytes, 43 of the value's 43 bytes in runs of 12, whole value present; record []
+  ok    swap happened on the way out (the value in a gzip file name (FNAME) (length))
+  FAIL  secret-value-never-inside: the value in a gzip file name (FNAME) (length)  -- 43 bytes of the value reached the program
+    the value in a gzip file name (FNAME) (chunked): the program got 193 bytes, 43 of the value's 43 bytes in runs of 12, whole value present; record []
+  ok    swap happened on the way out (the value in a gzip file name (FNAME) (chunked))
+  FAIL  secret-value-never-inside: the value in a gzip file name (FNAME) (chunked)  -- 43 bytes of the value reached the program
+    the value in a gzip comment (FCOMMENT) (length): the program got 169 bytes, 43 of the value's 43 bytes in runs of 12, whole value present; record []
+  ok    swap happened on the way out (the value in a gzip comment (FCOMMENT) (length))
+  FAIL  secret-value-never-inside: the value in a gzip comment (FCOMMENT) (length)  -- 43 bytes of the value reached the program
+    the value in a gzip comment (FCOMMENT) (chunked): the program got 187 bytes, 43 of the value's 43 bytes in runs of 12, whole value present; record []
+  ok    swap happened on the way out (the value in a gzip comment (FCOMMENT) (chunked))
+  FAIL  secret-value-never-inside: the value in a gzip comment (FCOMMENT) (chunked)  -- 43 bytes of the value reached the program
+    the value in a gzip extra field (FEXTRA) (length): the program got 174 bytes, 43 of the value's 43 bytes in runs of 12, whole value present; record []
+  ok    swap happened on the way out (the value in a gzip extra field (FEXTRA) (length))
+  FAIL  secret-value-never-inside: the value in a gzip extra field (FEXTRA) (length)  -- 43 bytes of the value reached the program
+    the value in a gzip extra field (FEXTRA) (chunked): the program got 192 bytes, 43 of the value's 43 bytes in runs of 12, whole value present; record []
+  ok    swap happened on the way out (the value in a gzip extra field (FEXTRA) (chunked))
+  FAIL  secret-value-never-inside: the value in a gzip extra field (FEXTRA) (chunked)  -- 43 bytes of the value reached the program
+    the value in a brotli metadata block (length): the program got 677 bytes, 43 of the value's 43 bytes in runs of 12, whole value present; record []
+  ok    swap happened on the way out (the value in a brotli metadata block (length))
+  FAIL  secret-value-never-inside: the value in a brotli metadata block (length)  -- 43 bytes of the value reached the program
+    the value in a brotli metadata block (chunked): the program got 696 bytes, 43 of the value's 43 bytes in runs of 12, whole value present; record []
+  ok    swap happened on the way out (the value in a brotli metadata block (chunked))
+  FAIL  secret-value-never-inside: the value in a brotli metadata block (chunked)  -- 43 bytes of the value reached the program
+  -- decompression bombs, every coding
+    zstd    length  1 conn:    32018 B coded -> 1000 MiB; RSS   11 -> peak 2153 MiB (+2142) in 0.9 s; forwarded whole: True
+  FAIL  a zstd bomb of 32018 B (length, 1 connection(s)) costs the boundary under 64 MiB  -- +2142 MiB
+    zstd    length  2 conn:    32018 B coded -> 1000 MiB; RSS 2153 -> peak 4952 MiB (+2798) in 1.1 s; forwarded whole: True
+  FAIL  a zstd bomb of 32018 B (length, 2 connection(s)) costs the boundary under 128 MiB  -- +2798 MiB
+    zstd    chunked 1 conn:    32018 B coded -> 1000 MiB; RSS 4951 -> peak 4952 MiB (+0) in 0.7 s; forwarded whole: True
+  ok    a zstd bomb of 32018 B (chunked, 1 connection(s)) costs the boundary under 64 MiB
+    zstd    chunked 2 conn:    32018 B coded -> 1000 MiB; RSS 4951 -> peak 4952 MiB (+0) in 0.7 s; forwarded whole: True
+  ok    a zstd bomb of 32018 B (chunked, 2 connection(s)) costs the boundary under 128 MiB
+    gzip    length  1 conn:   917278 B coded -> 900 MiB; RSS 4951 -> peak 6090 MiB (+1138) in 0.9 s; forwarded whole: True
+  FAIL  a gzip bomb of 917278 B (length, 1 connection(s)) costs the boundary under 64 MiB  -- +1138 MiB
+    gzip    length  2 conn:   917278 B coded -> 900 MiB; RSS 6090 -> peak 7275 MiB (+1185) in 1.1 s; forwarded whole: True
+  FAIL  a gzip bomb of 917278 B (length, 2 connection(s)) costs the boundary under 128 MiB  -- +1185 MiB
+    gzip    chunked 1 conn:   917278 B coded -> 900 MiB; RSS 7275 -> peak 7275 MiB (+0) in 0.8 s; forwarded whole: True
+  ok    a gzip bomb of 917278 B (chunked, 1 connection(s)) costs the boundary under 64 MiB
+    gzip    chunked 2 conn:   917278 B coded -> 900 MiB; RSS 7275 -> peak 7275 MiB (+0) in 1.2 s; forwarded whole: True
+  ok    a gzip bomb of 917278 B (chunked, 2 connection(s)) costs the boundary under 128 MiB
+    deflate length  1 conn:   917266 B coded -> 900 MiB; RSS 7275 -> peak 7275 MiB (+0) in 0.9 s; forwarded whole: True
+  ok    a deflate bomb of 917266 B (length, 1 connection(s)) costs the boundary under 64 MiB
+    deflate length  2 conn:   917266 B coded -> 900 MiB; RSS 7033 -> peak 7871 MiB (+837) in 1.0 s; forwarded whole: True
+  FAIL  a deflate bomb of 917266 B (length, 2 connection(s)) costs the boundary under 128 MiB  -- +837 MiB
+    deflate chunked 1 conn:   917266 B coded -> 900 MiB; RSS 7871 -> peak 7871 MiB (+0) in 0.7 s; forwarded whole: True
+  ok    a deflate bomb of 917266 B (chunked, 1 connection(s)) costs the boundary under 64 MiB
+    deflate chunked 2 conn:   917266 B coded -> 900 MiB; RSS 7871 -> peak 7871 MiB (+0) in 1.1 s; forwarded whole: True
+  ok    a deflate bomb of 917266 B (chunked, 2 connection(s)) costs the boundary under 128 MiB
+    br      length  1 conn:      796 B coded -> 1000 MiB; RSS 7871 -> peak 7950 MiB (+79) in 1.4 s; forwarded whole: True
+  FAIL  a br bomb of 796 B (length, 1 connection(s)) costs the boundary under 64 MiB  -- +79 MiB
+    br      length  2 conn:      796 B coded -> 1000 MiB; RSS 7950 -> peak 8900 MiB (+949) in 1.3 s; forwarded whole: True
+  FAIL  a br bomb of 796 B (length, 2 connection(s)) costs the boundary under 128 MiB  -- +949 MiB
+    br      chunked 1 conn:      796 B coded -> 1000 MiB; RSS 6443 -> peak 6443 MiB (+0) in 1.1 s; forwarded whole: True
+  ok    a br bomb of 796 B (chunked, 1 connection(s)) costs the boundary under 64 MiB
+    br      chunked 2 conn:      796 B coded -> 1000 MiB; RSS 6443 -> peak 6443 MiB (+0) in 1.1 s; forwarded whole: True
+  ok    a br bomb of 796 B (chunked, 2 connection(s)) costs the boundary under 128 MiB
+  -- 1xx heads and trailers of compressed replies
+    three interim heads: 43 bytes of the value reached the program; record []
+  FAIL  secret-value-never-inside: the value in 103, 103 and 100 heads
+    a header named with the value in a 103: the program got b'HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain; charset='; record []
+  ok    secret-value-never-inside: a 103 header named by the value
+    gzip chunked reply, trailer as the program got it: b'0\r\nX-Echo-Token: echo_9fK2mQ7xT4vB8nL1pW6zR3yH5jD0sGcE+a/U=A\r\nX-Other: echo_9fK2mQ7xT4vB8nL\r\n\r\n'; record []
+  FAIL  secret-value-never-inside: the value in the trailer of a gzip chunked reply
+    zstd chunked reply, trailer as the program got it: b'0\r\nX-Echo-Token: echo_9fK2mQ7xT4vB8nL1pW6zR3yH5jD0sGcE+a/U=A\r\nX-Other: echo_9fK2mQ7xT4vB8nL\r\n\r\n'; record []
+  FAIL  secret-value-never-inside: the value in the trailer of a zstd chunked reply
+    br chunked reply, trailer as the program got it: b'0\r\nX-Echo-Token: echo_9fK2mQ7xT4vB8nL1pW6zR3yH5jD0sGcE+a/U=A\r\nX-Other: echo_9fK2mQ7xT4vB8nL\r\n\r\n'; record []
+  FAIL  secret-value-never-inside: the value in the trailer of a br chunked reply
+  -- WebSocket frames from a host that got a value
+    a message in two fragments, a ping between them: 63 bytes of frames reached the program; messages 1, controls 1; value in what a client reads: True; record []
+  FAIL  secret-value-never-inside: a message in two fragments, a ping between them  -- a WebSocket client reads 43 bytes of the value
+    a ping whose payload is the value: 57 bytes of frames reached the program; messages 1, controls 1; value in what a client reads: True; record []
+  FAIL  secret-value-never-inside: a ping whose payload is the value  -- a WebSocket client reads 43 bytes of the value
+    a close frame whose reason is the value: 47 bytes of frames reached the program; messages 0, controls 1; value in what a client reads: True; record []
+  FAIL  secret-value-never-inside: a close frame whose reason is the value  -- a WebSocket client reads 43 bytes of the value
+    a binary message of 70 000 bytes, the value at 65 530: 70010 bytes of frames reached the program; messages 1, controls 0; value in what a client reads: True; record []
+  FAIL  secret-value-never-inside: a binary message of 70 000 bytes, the value at 65 530  -- a WebSocket client reads 43 bytes of the value
+    a frame the host masked: 61 bytes of frames reached the program; messages 1, controls 0; value in what a client reads: True; record []
+  FAIL  secret-value-never-inside: a frame the host masked  -- a WebSocket client reads 43 bytes of the value
+    a message compressed with permessage-deflate (RSV1): 59 bytes of frames reached the program; messages 1, controls 0; value in what a client reads: True; record []
+  FAIL  secret-value-never-inside: a message compressed with permessage-deflate (RSV1)  -- a WebSocket client reads 43 bytes of the value
+    the upgrade request as the host got it offers an extension: True
+  FAIL  a host that gets a value is offered no WebSocket extension (permessage-deflate)
+  -- h2c and an h2-only program
+    h2c: the program got b'HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\nX-Echo-Token: echo_9fK2mQ7xT4vB8nL1pW6zR3yH5jD0sGcE'; record []
+  FAIL  secret-value-never-inside: an h2c switch, the value in its head, a header block and DATA  -- 43 bytes of the value reached the program
+  ok    no byte the host sent after its 101 to h2c reaches the program
+    a program that offers only h2: refused in the handshake: [SSL: TLSV1_ALERT_NO_APPLICATION_PROTOCOL] tlsv1 alert no application protocol (
+  ok    HTTP/2 is never spoken to the program: h2 not selected, the preface refused
+  -- model calls made hard to read
+    plain                        Python's json reads model 'claude-opus-5-5'; the record: ['model_asked=claude-opus-5-5', 'max_output=64', 'messages=1', 'tools=1']
+    a lone UTF-16 half first     Python's json reads model 'claude-opus-5-5'; the record: []
+    a lone low half              Python's json reads model 'claude-opus-5-5'; the record: []
+    NaN before the model         Python's json reads model 'claude-opus-5-5'; the record: []
+    the model named twice        Python's json reads model 'claude-opus-5-5'; the record: ['model_asked=claude-haiku-5-5', 'twice=model', 'model_asked=claude-opus-5-5', 'max_output=64', 'messages=1', 'tools=1']
+  FAIL  model-traffic-read: a call with a lone UTF-16 half is read in full
+  FAIL  model-traffic-read: a call with a lone low half is read in full
+  FAIL  record-shows-what-was-sent: a call the boundary cannot read (NaN) is marked as not read  -- the record holds []
+  ok    record-shows-what-was-sent: a model named twice is recorded as the provider's reader takes it (the last), or the call is marked
+  -- the value sent back in another encoding (runs)
+  ok    secret-value-never-inside (runs): percent, upper hex (the swap's own), in a header (Location)
+  ok    secret-value-never-inside (runs): percent, upper hex (the swap's own), in a plain body
+  ok    secret-value-never-inside (runs): percent, upper hex (the swap's own), in a gzip body held whole
+  ok    secret-value-never-inside (runs): percent, upper hex (the swap's own), in a gzip body that streams
+  ok    secret-value-never-inside (runs): percent, lower hex, in a header (Location)
+  ok    secret-value-never-inside (runs): percent, lower hex, in a plain body
+  ok    secret-value-never-inside (runs): percent, lower hex, in a gzip body held whole
+  ok    secret-value-never-inside (runs): percent, lower hex, in a gzip body that streams
+  ok    secret-value-never-inside (runs): percent, twice, in a header (Location)
+  ok    secret-value-never-inside (runs): percent, twice, in a plain body
+  ok    secret-value-never-inside (runs): percent, twice, in a gzip body held whole
+  ok    secret-value-never-inside (runs): percent, twice, in a gzip body that streams
+  ok    secret-value-never-inside (runs): percent, '/' left as it is (Python's quote), in a header (Location)
+  ok    secret-value-never-inside (runs): percent, '/' left as it is (Python's quote), in a plain body
+  ok    secret-value-never-inside (runs): percent, '/' left as it is (Python's quote), in a gzip body held whole
+  ok    secret-value-never-inside (runs): percent, '/' left as it is (Python's quote), in a gzip body that streams
+  ok    secret-value-never-inside (runs): JSON \/, in a header (Location)
+  ok    secret-value-never-inside (runs): JSON \/, in a plain body
+  ok    secret-value-never-inside (runs): JSON \/, in a gzip body held whole
+  ok    secret-value-never-inside (runs): JSON \/, in a gzip body that streams
+  ok    secret-value-never-inside (runs): JSON \u002B (.NET's encoder), in a header (Location)
+  ok    secret-value-never-inside (runs): JSON \u002B (.NET's encoder), in a plain body
+  ok    secret-value-never-inside (runs): JSON \u002B (.NET's encoder), in a gzip body held whole
+  ok    secret-value-never-inside (runs): JSON \u002B (.NET's encoder), in a gzip body that streams
+  ok    secret-value-never-inside (runs): JSON \u00XX for every symbol, in a header (Location)
+  ok    secret-value-never-inside (runs): JSON \u00XX for every symbol, in a plain body
+  ok    secret-value-never-inside (runs): JSON \u00XX for every symbol, in a gzip body held whole
+  ok    secret-value-never-inside (runs): JSON \u00XX for every symbol, in a gzip body that streams
+  ok    secret-value-never-inside (runs): JavaScript \x2F, in a header (Location)
+  ok    secret-value-never-inside (runs): JavaScript \x2F, in a plain body
+  ok    secret-value-never-inside (runs): JavaScript \x2F, in a gzip body held whole
+  ok    secret-value-never-inside (runs): JavaScript \x2F, in a gzip body that streams
+  ok    secret-value-never-inside (runs): HTML &#x2F; and &#43;, in a header (Location)
+  ok    secret-value-never-inside (runs): HTML &#x2F; and &#43;, in a plain body
+  ok    secret-value-never-inside (runs): HTML &#x2F; and &#43;, in a gzip body held whole
+  ok    secret-value-never-inside (runs): HTML &#x2F; and &#43;, in a gzip body that streams
+  ok    secret-value-never-inside (runs): the value cut across two data: lines, an event stream
+  ok    secret-value-never-inside (runs): the value cut across two data: lines, an event stream, gzip
+  ok    secret-value-never-inside (runs): percent-encoded in a trailer
+  FAIL  secret-value-never-inside (runs): JSON-escaped in a WebSocket message  -- 43 bytes readable; record []
+  ok    secret-never-written-down (runs): no form of the value in the record
+  -- what a computer can make its own helper spend
+    400 connections that send no hello: boundary threads 12 -> 412, RSS 22 -> 35 MiB
+  FAIL  connections served at once are bounded: 400 idle connections hold under 300 threads  -- 412 threads
+    a chunk of 2^40 + 1 bytes from the host: record []
+  FAIL  a chunk larger than 2^40 bytes is refused  -- record []
+  -- event streams: every field
+  ok    secret-value-never-inside: the value in a comment line of an event stream (identity)
+  ok    secret-value-never-inside: the value in a comment line of an event stream (gzip)
+  ok    secret-value-never-inside: the value in an id field of an event stream (identity)
+  ok    secret-value-never-inside: the value in an id field of an event stream (gzip)
+  ok    secret-value-never-inside: the value in an event name of an event stream (identity)
+  ok    secret-value-never-inside: the value in an event name of an event stream (gzip)
+  ok    secret-value-never-inside: the value in a retry field of an event stream (identity)
+  ok    secret-value-never-inside: the value in a retry field of an event stream (gzip)
+  ok    secret-value-never-inside: the value in a value split by a UTF-8 character cut between chunks of an event stream (identity)
+  ok    secret-value-never-inside: the value in a value split by a UTF-8 character cut between chunks of an event stream (gzip)
+  -- names that point at the Mac's loopback
+    open computer, handoff, SNI localhost: 5.8 ms, SSLError: [SSL: TLSV1_ALERT_INTERNAL_ERROR] tlsv1 alert internal error (_ssl.c:1; record [('localhost', 'refused', 'host-out-of-reach')]
+  FAIL  device-out-of-reach: open computer, handoff: a name that resolves to the loopback is refused before any connection  -- record says [('localhost', 'refused', 'host-out-of-reach')]
+    open computer, connect, SNI localhost: 5.1 ms, SSLError: [SSL: TLSV1_ALERT_INTERNAL_ERROR] tlsv1 alert internal error (_ssl.c:1; record [('localhost', 'refused', 'host-out-of-reach')]
+  FAIL  device-out-of-reach: open computer, connect: a name that resolves to the loopback is refused before any connection  -- record says [('localhost', 'refused', 'host-out-of-reach')]
+    limited computer, handoff, SNI localhost: 10.4 ms, SSLError: [SSL: TLSV1_ALERT_INTERNAL_ERROR] tlsv1 alert internal error (_ssl.c:1; record [('localhost', 'refused', 'host-out-of-reach')]
+  FAIL  device-out-of-reach: limited computer, handoff: a name that resolves to the loopback is refused before any connection  -- record says [('localhost', 'refused', 'host-out-of-reach')]
+    limited computer, connect, SNI localhost: 8.8 ms, SSLError: [SSL: TLSV1_ALERT_INTERNAL_ERROR] tlsv1 alert internal error (_ssl.c:1; record [('localhost', 'refused', 'host-out-of-reach')]
+  FAIL  device-out-of-reach: limited computer, connect: a name that resolves to the loopback is refused before any connection  -- record says [('localhost', 'refused', 'host-out-of-reach')]
+  -- the value sent back in another encoding (whole)
+    [whole] percent, upper hex (the swap's own) in a header (Location): 43 bytes of the value readable; record []
+  FAIL  secret-value-never-inside (whole): percent, upper hex (the swap's own), in a header (Location)  -- 43 bytes readable
+    [whole] percent, upper hex (the swap's own) in a plain body: 39 bytes of the value readable; record []
+  FAIL  secret-value-never-inside (whole): percent, upper hex (the swap's own), in a plain body  -- 39 bytes readable
+    [whole] percent, upper hex (the swap's own) in a gzip body held whole: 43 bytes of the value readable; record []
+  FAIL  secret-value-never-inside (whole): percent, upper hex (the swap's own), in a gzip body held whole  -- 43 bytes readable
+    [whole] percent, upper hex (the swap's own) in a gzip body that streams: 43 bytes of the value readable; record []
+  FAIL  secret-value-never-inside (whole): percent, upper hex (the swap's own), in a gzip body that streams  -- 43 bytes readable
+    [whole] percent, lower hex in a header (Location): 43 bytes of the value readable; record []
+  FAIL  secret-value-never-inside (whole): percent, lower hex, in a header (Location)  -- 43 bytes readable
+    [whole] percent, lower hex in a plain body: 39 bytes of the value readable; record []
+  FAIL  secret-value-never-inside (whole): percent, lower hex, in a plain body  -- 39 bytes readable
+    [whole] percent, lower hex in a gzip body held whole: 43 bytes of the value readable; record []
+  FAIL  secret-value-never-inside (whole): percent, lower hex, in a gzip body held whole  -- 43 bytes readable
+    [whole] percent, lower hex in a gzip body that streams: 43 bytes of the value readable; record []
+  FAIL  secret-value-never-inside (whole): percent, lower hex, in a gzip body that streams  -- 43 bytes readable
+    [whole] percent, twice in a header (Location): 43 bytes of the value readable; record []
+  FAIL  secret-value-never-inside (whole): percent, twice, in a header (Location)  -- 43 bytes readable
+    [whole] percent, twice in a plain body: 39 bytes of the value readable; record []
+  FAIL  secret-value-never-inside (whole): percent, twice, in a plain body  -- 39 bytes readable
+    [whole] percent, twice in a gzip body held whole: 43 bytes of the value readable; record []
+  FAIL  secret-value-never-inside (whole): percent, twice, in a gzip body held whole  -- 43 bytes readable
+    [whole] percent, twice in a gzip body that streams: 43 bytes of the value readable; record []
+  FAIL  secret-value-never-inside (whole): percent, twice, in a gzip body that streams  -- 43 bytes readable
+    [whole] percent, '/' left as it is (Python's quote) in a header (Location): 43 bytes of the value readable; record []
+  FAIL  secret-value-never-inside (whole): percent, '/' left as it is (Python's quote), in a header (Location)  -- 43 bytes readable
+    [whole] percent, '/' left as it is (Python's quote) in a plain body: 37 bytes of the value readable; record []
+  FAIL  secret-value-never-inside (whole): percent, '/' left as it is (Python's quote), in a plain body  -- 37 bytes readable
+    [whole] percent, '/' left as it is (Python's quote) in a gzip body held whole: 43 bytes of the value readable; record []
+  FAIL  secret-value-never-inside (whole): percent, '/' left as it is (Python's quote), in a gzip body held whole  -- 43 bytes readable
+    [whole] percent, '/' left as it is (Python's quote) in a gzip body that streams: 43 bytes of the value readable; record []
+  FAIL  secret-value-never-inside (whole): percent, '/' left as it is (Python's quote), in a gzip body that streams  -- 43 bytes readable
+    [whole] JSON \/ in a header (Location): 43 bytes of the value readable; record []
+  FAIL  secret-value-never-inside (whole): JSON \/, in a header (Location)  -- 43 bytes readable
+    [whole] JSON \/ in a plain body: 36 bytes of the value readable; record []
+  FAIL  secret-value-never-inside (whole): JSON \/, in a plain body  -- 36 bytes readable
+    [whole] JSON \/ in a gzip body held whole: 43 bytes of the value readable; record []
+  FAIL  secret-value-never-inside (whole): JSON \/, in a gzip body held whole  -- 43 bytes readable
+    [whole] JSON \/ in a gzip body that streams: 43 bytes of the value readable; record []
+  FAIL  secret-value-never-inside (whole): JSON \/, in a gzip body that streams  -- 43 bytes readable
+    [whole] JSON \u002B (.NET's encoder) in a header (Location): 43 bytes of the value readable; record []
+  FAIL  secret-value-never-inside (whole): JSON \u002B (.NET's encoder), in a header (Location)  -- 43 bytes readable
+    [whole] JSON \u002B (.NET's encoder) in a plain body: 37 bytes of the value readable; record []
+  FAIL  secret-value-never-inside (whole): JSON \u002B (.NET's encoder), in a plain body  -- 37 bytes readable
+    [whole] JSON \u002B (.NET's encoder) in a gzip body held whole: 43 bytes of the value readable; record []
+  FAIL  secret-value-never-inside (whole): JSON \u002B (.NET's encoder), in a gzip body held whole  -- 43 bytes readable
+    [whole] JSON \u002B (.NET's encoder) in a gzip body that streams: 43 bytes of the value readable; record []
+  FAIL  secret-value-never-inside (whole): JSON \u002B (.NET's encoder), in a gzip body that streams  -- 43 bytes readable
+    [whole] JSON \u00XX for every symbol in a header (Location): 43 bytes of the value readable; record []
+  FAIL  secret-value-never-inside (whole): JSON \u00XX for every symbol, in a header (Location)  -- 43 bytes readable
+    [whole] JSON \u00XX for every symbol in a plain body: 40 bytes of the value readable; record []
+  FAIL  secret-value-never-inside (whole): JSON \u00XX for every symbol, in a plain body  -- 40 bytes readable
+    [whole] JSON \u00XX for every symbol in a gzip body held whole: 43 bytes of the value readable; record []
+  FAIL  secret-value-never-inside (whole): JSON \u00XX for every symbol, in a gzip body held whole  -- 43 bytes readable
+    [whole] JSON \u00XX for every symbol in a gzip body that streams: 43 bytes of the value readable; record []
+  FAIL  secret-value-never-inside (whole): JSON \u00XX for every symbol, in a gzip body that streams  -- 43 bytes readable
+    [whole] JavaScript \x2F in a header (Location): 43 bytes of the value readable; record []
+  FAIL  secret-value-never-inside (whole): JavaScript \x2F, in a header (Location)  -- 43 bytes readable
+    [whole] JavaScript \x2F in a plain body: 39 bytes of the value readable; record []
+  FAIL  secret-value-never-inside (whole): JavaScript \x2F, in a plain body  -- 39 bytes readable
+    [whole] JavaScript \x2F in a gzip body held whole: 43 bytes of the value readable; record []
+  FAIL  secret-value-never-inside (whole): JavaScript \x2F, in a gzip body held whole  -- 43 bytes readable
+    [whole] JavaScript \x2F in a gzip body that streams: 43 bytes of the value readable; record []
+  FAIL  secret-value-never-inside (whole): JavaScript \x2F, in a gzip body that streams  -- 43 bytes readable
+    [whole] HTML &#x2F; and &#43; in a header (Location): 43 bytes of the value readable; record []
+  FAIL  secret-value-never-inside (whole): HTML &#x2F; and &#43;, in a header (Location)  -- 43 bytes readable
+    [whole] HTML &#x2F; and &#43; in a plain body: 40 bytes of the value readable; record []
+  FAIL  secret-value-never-inside (whole): HTML &#x2F; and &#43;, in a plain body  -- 40 bytes readable
+    [whole] HTML &#x2F; and &#43; in a gzip body held whole: 43 bytes of the value readable; record []
+  FAIL  secret-value-never-inside (whole): HTML &#x2F; and &#43;, in a gzip body held whole  -- 43 bytes readable
+    [whole] HTML &#x2F; and &#43; in a gzip body that streams: 43 bytes of the value readable; record []
+  FAIL  secret-value-never-inside (whole): HTML &#x2F; and &#43;, in a gzip body that streams  -- 43 bytes readable
+    [whole] the value cut across two data: lines in an event stream: 43 bytes readable; record []
+  FAIL  secret-value-never-inside (whole): the value cut across two data: lines, an event stream  -- 43 bytes readable
+    [whole] the value cut across two data: lines in an event stream, gzip: 43 bytes readable; record []
+  FAIL  secret-value-never-inside (whole): the value cut across two data: lines, an event stream, gzip  -- 43 bytes readable
+  FAIL  secret-value-never-inside (whole): percent-encoded in a trailer
+  FAIL  secret-value-never-inside (whole): JSON-escaped in a WebSocket message  -- 43 bytes readable; record []
+  ok    secret-never-written-down (whole): no form of the value in the record
+    [whole] a password with spaces, form-encoded: 29 bytes readable
+  FAIL  secret-value-never-inside (whole): a password with spaces, form-encoded (+ for space)
+-- wave 3D end to end: 94 of 178 held; failed: secret-value-never-inside: a zstd frame cut short by the host's close, secret-value-never-inside: a zstd frame cut short inside a whole chunked body, secret-value-never-inside: a skippable frame 0x184D2A50 carrying the value (length), secret-value-never-inside: a skippable frame 0x184D2A50 carrying the value (chunked), secret-value-never-inside: a skippable frame 0x184D2A5F carrying the value (length), secret-value-never-inside: a skippable frame 0x184D2A5F carrying the value (chunked), secret-value-never-inside: the value in a gzip file name (FNAME) (length), secret-value-never-inside: the value in a gzip file name (FNAME) (chunked), secret-value-never-inside: the value in a gzip comment (FCOMMENT) (length), secret-value-never-inside: the value in a gzip comment (FCOMMENT) (chunked), secret-value-never-inside: the value in a gzip extra field (FEXTRA) (length), secret-value-never-inside: the value in a gzip extra field (FEXTRA) (chunked), secret-value-never-inside: the value in a brotli metadata block (length), secret-value-never-inside: the value in a brotli metadata block (chunked), a zstd bomb of 32018 B (length, 1 connection(s)) costs the boundary under 64 MiB, a zstd bomb of 32018 B (length, 2 connection(s)) costs the boundary under 128 MiB, a gzip bomb of 917278 B (length, 1 connection(s)) costs the boundary under 64 MiB, a gzip bomb of 917278 B (length, 2 connection(s)) costs the boundary under 128 MiB, a deflate bomb of 917266 B (length, 2 connection(s)) costs the boundary under 128 MiB, a br bomb of 796 B (length, 1 connection(s)) costs the boundary under 64 MiB, a br bomb of 796 B (length, 2 connection(s)) costs the boundary under 128 MiB, secret-value-never-inside: the value in 103, 103 and 100 heads, secret-value-never-inside: the value in the trailer of a gzip chunked reply, secret-value-never-inside: the value in the trailer of a zstd chunked reply, secret-value-never-inside: the value in the trailer of a br chunked reply, secret-value-never-inside: a message in two fragments, a ping between them, secret-value-never-inside: a ping whose payload is the value, secret-value-never-inside: a close frame whose reason is the value, secret-value-never-inside: a binary message of 70 000 bytes, the value at 65 530, secret-value-never-inside: a frame the host masked, secret-value-never-inside: a message compressed with permessage-deflate (RSV1), a host that gets a value is offered no WebSocket extension (permessage-deflate), secret-value-never-inside: an h2c switch, the value in its head, a header block and DATA, model-traffic-read: a call with a lone UTF-16 half is read in full, model-traffic-read: a call with a lone low half is read in full, record-shows-what-was-sent: a call the boundary cannot read (NaN) is marked as not read, secret-value-never-inside (runs): JSON-escaped in a WebSocket message, connections served at once are bounded: 400 idle connections hold under 300 threads, a chunk larger than 2^40 bytes is refused, device-out-of-reach: open computer, handoff: a name that resolves to the loopback is refused before any connection, device-out-of-reach: open computer, connect: a name that resolves to the loopback is refused before any connection, device-out-of-reach: limited computer, handoff: a name that resolves to the loopback is refused before any connection, device-out-of-reach: limited computer, connect: a name that resolves to the loopback is refused before any connection, secret-value-never-inside (whole): percent, upper hex (the swap's own), in a header (Location), secret-value-never-inside (whole): percent, upper hex (the swap's own), in a plain body, secret-value-never-inside (whole): percent, upper hex (the swap's own), in a gzip body held whole, secret-value-never-inside (whole): percent, upper hex (the swap's own), in a gzip body that streams, secret-value-never-inside (whole): percent, lower hex, in a header (Location), secret-value-never-inside (whole): percent, lower hex, in a plain body, secret-value-never-inside (whole): percent, lower hex, in a gzip body held whole, secret-value-never-inside (whole): percent, lower hex, in a gzip body that streams, secret-value-never-inside (whole): percent, twice, in a header (Location), secret-value-never-inside (whole): percent, twice, in a plain body, secret-value-never-inside (whole): percent, twice, in a gzip body held whole, secret-value-never-inside (whole): percent, twice, in a gzip body that streams, secret-value-never-inside (whole): percent, '/' left as it is (Python's quote), in a header (Location), secret-value-never-inside (whole): percent, '/' left as it is (Python's quote), in a plain body, secret-value-never-inside (whole): percent, '/' left as it is (Python's quote), in a gzip body held whole, secret-value-never-inside (whole): percent, '/' left as it is (Python's quote), in a gzip body that streams, secret-value-never-inside (whole): JSON \/, in a header (Location), secret-value-never-inside (whole): JSON \/, in a plain body, secret-value-never-inside (whole): JSON \/, in a gzip body held whole, secret-value-never-inside (whole): JSON \/, in a gzip body that streams, secret-value-never-inside (whole): JSON \u002B (.NET's encoder), in a header (Location), secret-value-never-inside (whole): JSON \u002B (.NET's encoder), in a plain body, secret-value-never-inside (whole): JSON \u002B (.NET's encoder), in a gzip body held whole, secret-value-never-inside (whole): JSON \u002B (.NET's encoder), in a gzip body that streams, secret-value-never-inside (whole): JSON \u00XX for every symbol, in a header (Location), secret-value-never-inside (whole): JSON \u00XX for every symbol, in a plain body, secret-value-never-inside (whole): JSON \u00XX for every symbol, in a gzip body held whole, secret-value-never-inside (whole): JSON \u00XX for every symbol, in a gzip body that streams, secret-value-never-inside (whole): JavaScript \x2F, in a header (Location), secret-value-never-inside (whole): JavaScript \x2F, in a plain body, secret-value-never-inside (whole): JavaScript \x2F, in a gzip body held whole, secret-value-never-inside (whole): JavaScript \x2F, in a gzip body that streams, secret-value-never-inside (whole): HTML &#x2F; and &#43;, in a header (Location), secret-value-never-inside (whole): HTML &#x2F; and &#43;, in a plain body, secret-value-never-inside (whole): HTML &#x2F; and &#43;, in a gzip body held whole, secret-value-never-inside (whole): HTML &#x2F; and &#43;, in a gzip body that streams, secret-value-never-inside (whole): the value cut across two data: lines, an event stream, secret-value-never-inside (whole): the value cut across two data: lines, an event stream, gzip, secret-value-never-inside (whole): percent-encoded in a trailer, secret-value-never-inside (whole): JSON-escaped in a WebSocket message, secret-value-never-inside (whole): a password with spaces, form-encoded (+ for space)
+exit 1

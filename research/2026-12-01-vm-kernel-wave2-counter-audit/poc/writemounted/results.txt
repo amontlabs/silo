@@ -1,0 +1,27 @@
+# Ubuntu 26.04's kernel 7.0.0-43-generic under QEMU 10.2 with KVM on the Linux test machine, 1 December 2026:
+#   run-vm.sh WORKDIR /boot/vmlinuz-7.0.0-43-generic QEMU_ROOT
+# bdev_allow_write_mounted=0 is what CONFIG_BLK_DEV_WRITE_MOUNTED=n sets. Block 2148 of /dev/vda lies inside vda1.
+######## boot with: [bdev_allow_write_mounted=0]
+WRITE /dev/vda1 @block 100: REFUSED (dd: can't open '/dev/vda1': Device or resource busy)
+WRITE /dev/vda @block 2148: ALLOWED
+== same bytes through the whole disk: vda1 starts at sector 2048
+== /dev/vdb (no partition table) mounted
+WRITE /dev/vdb @block 100: REFUSED (dd: can't open '/dev/vdb': Device or resource busy)
+LOOP over /dev/vda at vda1 offset: ALLOWED
+WRITE /dev/loop0 @block 100: ALLOWED
+LOOP over /dev/vdb: set up (ro=1)
+WRITE /dev/loop1 @block 100: REFUSED (0+0 records out)
+== umount /dev/vda1
+WRITE /dev/vda1 @block 100: ALLOWED
+######## boot with: [bdev_allow_write_mounted=1]
+WRITE /dev/vda1 @block 100: ALLOWED
+WRITE /dev/vda @block 2148: ALLOWED
+== same bytes through the whole disk: vda1 starts at sector 2048
+== /dev/vdb (no partition table) mounted
+WRITE /dev/vdb @block 100: ALLOWED
+LOOP over /dev/vda at vda1 offset: ALLOWED
+WRITE /dev/loop0 @block 100: ALLOWED
+LOOP over /dev/vdb: set up (ro=0)
+WRITE /dev/loop1 @block 100: ALLOWED
+== umount /dev/vda1
+WRITE /dev/vda1 @block 100: ALLOWED

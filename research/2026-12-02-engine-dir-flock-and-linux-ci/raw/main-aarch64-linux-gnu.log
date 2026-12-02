@@ -1,0 +1,26 @@
+install
++- install silo-engine
+   +- compile exe silo-engine safe aarch64-linux-gnu 4 errors
+src/io/sys.zig:297:17: error: type 'void' not a function
+    const rc = c.fstatat(c.AT.FDCWD, path.ptr, &st, c.AT.SYMLINK_NOFOLLOW);
+               ~^~~~~~~~
+referenced by:
+    stat: src/io/sys.zig:913:25
+    real_vtable: src/io/sys.zig:850:11
+    7 reference(s) hidden; use '-freference-trace=9' to see all references
+src/io/sys.zig:311:10: error: type 'void' not a function
+    if (c.fstat(fd, &st) != 0) return error.ReadFailed;
+        ~^~~~~~
+src/io/sys.zig:502:21: error: type 'void' not a function
+        const rc = c.fstatat(fd, name_z, &st, c.AT.SYMLINK_NOFOLLOW);
+                   ~^~~~~~~~
+src/io/sys.zig:541:18: error: type 'void' not a function
+            if (c.getentropy(buf[done..].ptr, n) != 0) return error.EntropyFailed;
+                ~^~~~~~~~~~~
+error: 4 compilation errors
+
+Build Summary: 6/9 steps succeeded (1 failed)
+install transitive failure
++- install silo-engine transitive failure
+   +- compile exe silo-engine safe aarch64-linux-gnu 4 errors
+

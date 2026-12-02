@@ -1,0 +1,16 @@
+=== Data volume
+  holes of       4 KiB,   contiguous:  8192 calls,     63.5 us per call,   520.0 ms in all,    4.8 ms flush after; allocated left 0 KiB
+  holes of       4 KiB, every other:  4096 calls,     43.6 us per call,   178.4 ms in all,    5.4 ms flush after; allocated left 16384 KiB
+  holes of      64 KiB,   contiguous:   512 calls,    139.9 us per call,    71.6 ms in all,    4.4 ms flush after; allocated left 0 KiB
+  holes of      64 KiB, every other:   256 calls,    120.1 us per call,    30.7 ms in all,    7.7 ms flush after; allocated left 16384 KiB
+  holes of    1024 KiB,   contiguous:    32 calls,    131.5 us per call,     4.2 ms in all,    4.0 ms flush after; allocated left 0 KiB
+  holes of    1024 KiB, every other:    16 calls,    306.8 us per call,     4.9 ms in all,    8.1 ms flush after; allocated left 16384 KiB
+  holes of   32768 KiB,   contiguous:     1 calls,    803.3 us per call,     0.8 ms in all,    7.2 ms flush after; allocated left 0 KiB
+=== RAM disk
+  holes of       4 KiB,   contiguous:  4096 calls,      6.3 us per call,    25.7 ms in all,    0.3 ms flush after; allocated left 0 KiB
+  holes of       4 KiB, every other:  2048 calls,     11.4 us per call,    23.4 ms in all,    2.7 ms flush after; allocated left 8192 KiB
+  holes of      64 KiB,   contiguous:   256 calls,     28.0 us per call,     7.2 ms in all,    0.2 ms flush after; allocated left 0 KiB
+  holes of      64 KiB, every other:   128 calls,     47.4 us per call,     6.1 ms in all,    1.2 ms flush after; allocated left 8192 KiB
+  holes of    1024 KiB,   contiguous:    16 calls,    311.1 us per call,     5.0 ms in all,    0.4 ms flush after; allocated left 0 KiB
+  holes of    1024 KiB, every other:     8 calls,    195.0 us per call,     1.6 ms in all,    0.9 ms flush after; allocated left 8192 KiB
+  holes of   16384 KiB,   contiguous:     1 calls,    269.4 us per call,     0.3 ms in all,    0.0 ms flush after; allocated left 0 KiB

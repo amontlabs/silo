@@ -1,0 +1,5 @@
+record: 50 scopes of 2000 lines in 10 segments each
+
+engine start 1                                    532.7 ms      18.25 MiB  last segment kept
+engine start 2                                    638.7 ms      18.25 MiB  last segment kept
+engine start 3                                   1215.2 ms      18.25 MiB  last segment kept

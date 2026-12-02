@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wave3d <wave3d@localhost>
+Date: Wed, 2 Dec 2026 00:51:15 +0100
+Subject: [PATCH] Fuzz targets: the json target accepts the second difference
+ kept on purpose, a UTF-16 half alone read as U+FFFD (found by fuzz-soak, seed
+ 20261203, run 361)
+
+---
+ src/fuzz_targets.zig | 19 ++++++++++++++++---
+ 1 file changed, 16 insertions(+), 3 deletions(-)
+
+diff --git a/research/2026-11-30-boundary-tls-parsers-secrets/src/fuzz_targets.zig b/research/2026-11-30-boundary-tls-parsers-secrets/src/fuzz_targets.zig
+index f764242..0635b22 100644
+--- a/research/2026-11-30-boundary-tls-parsers-secrets/src/fuzz_targets.zig
++++ b/research/2026-11-30-boundary-tls-parsers-secrets/src/fuzz_targets.zig
+@@ -111,15 +111,28 @@ fn targetJson(_: void, smith: *Smith) anyerror!void {
+     if (mine == null and std_ok) {
+         try std.testing.expectEqualStrings(theirs.items, whole.items);
+     } else if (mine == null and !std_ok) {
+-        // The one difference kept on purpose: bytes that are not UTF-8 pass here as they are,
+-        // as they do for the hosts whose readers replace them, and are refused by the scanner.
+-        try std.testing.expect(!std.unicode.utf8ValidateSlice(in.data));
++        // The two differences kept on purpose, both read the way the hosts' readers read them,
++        // and refused by the scanner: bytes that are not UTF-8 pass here as they are, and a
++        // UTF-16 half alone is read as U+FFFD.
++        try std.testing.expect(!std.unicode.utf8ValidateSlice(in.data) or hasSurrogateEscape(in.data));
+     } else if (mine != null and std_ok) {
+         // The scanner has no limit of depth or of a number's length; this tokenizer has both.
+         try std.testing.expect(mine.? == error.TooDeep or mine.? == error.NumberTooLong);
+     }
+ }
+ 
++/// Whether `data` holds a `\u` escape of a UTF-16 half (`\uD800` to `\uDFFF`, either case).
++fn hasSurrogateEscape(data: []const u8) bool {
++    var i: usize = 0;
++    while (std.mem.findPos(u8, data, i, "\\u")) |at| : (i = at + 1) {
++        if (at + 4 > data.len) return false;
++        const a = std.ascii.toLower(data[at + 2]);
++        const b = std.ascii.toLower(data[at + 3]);
++        if (a == 'd' and ((b >= '8' and b <= '9') or (b >= 'a' and b <= 'f'))) return true;
++    }
++    return false;
++}
++
+ // ---------------------------------------------------------------------------------------------
+ // The four formats
+ // ---------------------------------------------------------------------------------------------

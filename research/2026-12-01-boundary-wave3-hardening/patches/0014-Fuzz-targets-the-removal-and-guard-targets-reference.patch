@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wave3d <wave3d@localhost>
+Date: Wed, 2 Dec 2026 00:07:53 +0100
+Subject: [PATCH 14/14] Fuzz targets: the removal and guard targets' references
+ know the searches of the view and of the coded bytes
+
+---
+ src/fuzz_targets.zig | 41 +++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 41 insertions(+)
+
+diff --git a/research/2026-11-30-boundary-tls-parsers-secrets/src/fuzz_targets.zig b/research/2026-11-30-boundary-tls-parsers-secrets/src/fuzz_targets.zig
+index 0127bb7..f764242 100644
+--- a/research/2026-11-30-boundary-tls-parsers-secrets/src/fuzz_targets.zig
++++ b/research/2026-11-30-boundary-tls-parsers-secrets/src/fuzz_targets.zig
+@@ -29,6 +29,7 @@ const forms = @import("forms.zig");
+ const decode = @import("decode.zig");
+ const stored = @import("stored.zig");
+ const guard = @import("guard.zig");
++const escaped = @import("escaped.zig");
+ const clienthello = @import("clienthello.zig");
+ const quic = @import("quic.zig");
+ const mint = @import("mint.zig");
+@@ -503,7 +504,14 @@ fn targetRemoval(_: void, smith: *Smith) anyerror!void {
+             }
+         },
+     }
++    // Where a reader's view of the content holds a match with an escape in it: those bytes may
++    // be written `*` (`escaped.zig`).
++    const esc_copy = try gpa.dupe(u8, content.items);
++    defer gpa.free(esc_copy);
++    var esc_removals: redact.Removals = .{};
++    try escaped.redactWhole(gpa, &set, esc_copy, &esc_removals, .{});
+     for (content.items, out_content.items, covered, 0..) |original, o, c, i| {
++        if (o == '*' and esc_copy[i] == '*' and original != '*') continue;
+         if (c) {
+             // A covered byte is replaced by the mask's byte for its place in a match that covers
+             // it. Several matches may cover it, each with a byte of its own.
+@@ -549,6 +557,18 @@ fn targetRemoval(_: void, smith: *Smith) anyerror!void {
+             return error.ValueLeft;
+         }
+     }
++    // Nor as a reader decodes it: no match with an escape in it is left, unless it holds a byte
++    // that was replaced.
++    const out_copy = try gpa.dupe(u8, out_content.items);
++    defer gpa.free(out_copy);
++    var left: redact.Removals = .{};
++    try escaped.redactWhole(gpa, &set, out_copy, &left, .{});
++    for (left.slice()) |rm| {
++        const span = content.items[@intCast(rm.at)..][0..rm.len];
++        if (!std.mem.eql(u8, span, out_content.items[@intCast(rm.at)..][0..rm.len])) continue;
++        std.debug.print("an escaped match is left as it came at {d}: {s}\n", .{ rm.at, span });
++        return error.ValueLeft;
++    }
+ }
+ 
+ /// Takes decoded bytes and drops them.
+@@ -626,6 +646,27 @@ fn targetGuard(_: void, smith: *Smith) anyerror!void {
+         }
+         if (first != null) break;
+     }
++    // The guard also searches the content as a reader decodes it, and the coded bytes as they
++    // are: a match there is cut too, though no plain match stands in the content.
++    var esc_hit = false;
++    {
++        var d = try escaped.Detector.init(gpa, &set, .{});
++        defer d.deinit(gpa);
++        d.feed(content.items);
++        d.finish();
++        esc_hit = d.foundAny();
++    }
++    var coded_hit = false;
++    {
++        var d = try redact.Detector.init(gpa, &set);
++        defer d.deinit(gpa);
++        d.feed(coded);
++        coded_hit = d.found.count() > 0;
++    }
++    if (first == null and (esc_hit or coded_hit)) {
++        try std.testing.expect(cut);
++        return;
++    }
+     if (first) |i| {
+         try std.testing.expect(cut);
+         // Not a byte of the match went on: the bytes forwarded end before it in the coded reply.

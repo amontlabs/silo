@@ -1,0 +1,192 @@
+diff --git a/app/Sources/SiloAppCore/LoadState.swift b/app/Sources/SiloAppCore/LoadState.swift
+index c85890eb1..87a5e1152 100644
+--- a/app/Sources/SiloAppCore/LoadState.swift
++++ b/app/Sources/SiloAppCore/LoadState.swift
+@@ -1,3 +1,4 @@
++import Darwin
+ import SiloClient
+ import Synchronization
+ 
+@@ -153,7 +154,8 @@ public struct RecordLog: Equatable, Sendable {
+ 
+     /// Whether this log and `other` hold the same lines byte for byte, including the truncation
+     /// flag. Swift's `String ==` treats canonically equivalent Unicode sequences as equal; this
+-    /// compares raw UTF-8 bytes so a re-read that changes only encoding counts as a change.
++    /// compares raw UTF-8 bytes so a re-read that changes only encoding counts as a change. A
++    /// line is read from its bytes alone, so the same bytes are the same line.
+     public func sameBytes(as other: RecordLog?) -> Bool {
+         guard let other, isTruncated == other.isTruncated, lines.count == other.lines.count else {
+             return false
+@@ -163,22 +165,50 @@ public struct RecordLog: Equatable, Sendable {
+         }
+         if sameStorage { return true }
+         for (a, b) in zip(lines, other.lines) {
+-            if a != b || !a.raw.utf8.elementsEqual(b.raw.utf8) { return false }
++            if a.seq != b.seq || !Self.sameBytes(a.raw, b.raw) { return false }
+         }
+         return true
+     }
+ 
+-    /// Adds `new`; a line already held is replaced by the newer read of it.
+-    public mutating func merge(_ new: [RecordLine]) {
+-        guard !new.isEmpty else { return }
++    /// Whether two texts are the same bytes. Text that shares its storage, as a line kept from
++    /// one read to the next does, is the same at once; other text is compared with `memcmp`, not
++    /// one byte at a time, so comparing every line held stays cheap however long the lines are.
++    public static func sameBytes(_ a: String, _ b: String) -> Bool {
++        let (x, y) = (a.utf8, b.utf8)
++        guard x.count == y.count else { return false }
++        guard !x.isEmpty else { return true }
++        let compared = x.withContiguousStorageIfAvailable { p in
++            y.withContiguousStorageIfAvailable { q in
++                p.baseAddress == q.baseAddress || memcmp(p.baseAddress!, q.baseAddress!, p.count) == 0
++            }
++        }
++        if let compared, let compared { return compared }
++        return x.elementsEqual(y)
++    }
++
++    /// Adds `new`; a line already held is replaced by the newer read of it. Returns whether the
++    /// lines held changed: a line was added, or one held was read again with other bytes. Only
++    /// the lines of `new` are compared, so a read that brings one line costs one line, however
++    /// many the log holds.
++    @discardableResult
++    public mutating func merge(_ new: [RecordLine]) -> Bool {
++        guard !new.isEmpty else { return false }
+         var bySeq: [UInt64: RecordLine] = Dictionary(lines.map { ($0.seq, $0) }, uniquingKeysWith: { _, b in b })
+-        for line in new { bySeq[line.seq] = line }
++        var changed = false
++        for line in new {
++            if let held = bySeq.updateValue(line, forKey: line.seq) {
++                if !changed, !Self.sameBytes(held.raw, line.raw) { changed = true }
++            } else {
++                changed = true
++            }
++        }
+         var merged = bySeq.values.sorted { $0.seq < $1.seq }
+         if merged.count > Self.capacity {
+             merged.removeFirst(merged.count - Self.capacity)
+             isTruncated = true
+         }
+         lines = merged
++        return changed
+     }
+ 
+     public var lastTimeNs: Int64? { lines.last?.timeNs }
+diff --git a/app/Sources/SiloAppCore/SiloStore.swift b/app/Sources/SiloAppCore/SiloStore.swift
+index c9aed342c..f944aac2e 100644
+--- a/app/Sources/SiloAppCore/SiloStore.swift
++++ b/app/Sources/SiloAppCore/SiloStore.swift
+@@ -798,10 +798,10 @@ public final class SiloStore {
+             { client throws(SiloError) -> RecordRead in
+                 let lines = try client.recordQuery(query)
+                 var log = held ?? RecordLog()
+-                log.merge(lines)
+-                // Compared byte-for-byte off the main actor; an empty answer keeps the same
+-                // storage buffer, which compares in O(1).
+-                return RecordRead(log: log, items: HistoryBuilder.recordItems(log.lines), changed: !log.sameBytes(as: held))
++                // Only the lines read are compared with those held, byte for byte: the others
++                // are the ones held.
++                let changed = log.merge(lines) || held == nil
++                return RecordRead(log: log, items: HistoryBuilder.recordItems(log.lines), changed: changed)
+             },
+             begin: {
+                 recordReadsAsked[key] = number
+diff --git a/app/Sources/SiloAppUI/Workspace/FlightRecorderView.swift b/app/Sources/SiloAppUI/Workspace/FlightRecorderView.swift
+index 939326560..78fbe39d3 100644
+--- a/app/Sources/SiloAppUI/Workspace/FlightRecorderView.swift
++++ b/app/Sources/SiloAppUI/Workspace/FlightRecorderView.swift
+@@ -576,7 +576,7 @@ struct RecorderModel: Sendable {
+     /// an accent is written (`é` as one character, or `e` and a combining accent) as equal; a
+     /// line whose bytes changed must still be worked out again.
+     nonisolated static func sameBytes(_ lhs: String, _ rhs: String) -> Bool {
+-        lhs.utf8.elementsEqual(rhs.utf8)
++        RecordLog.sameBytes(lhs, rhs)
+     }
+ 
+     /// Where a line goes among `rows`: its own index, else that of the first later line of
+diff --git a/app/Tests/SiloAppTests/RecordBytesTests.swift b/app/Tests/SiloAppTests/RecordBytesTests.swift
+new file mode 100644
+index 000000000..675270996
+--- /dev/null
++++ b/app/Tests/SiloAppTests/RecordBytesTests.swift
+@@ -0,0 +1,79 @@
++import Foundation
++import SiloClient
++import Testing
++
++@testable import SiloAppCore
++
++/// How the app tells whether a record read changed what it holds: by the bytes of the lines read,
++/// never by the whole log, and never by `String ==`.
++@Suite struct RecordBytesTests {
++    static func line(_ seq: UInt64, _ text: String) -> RecordLine {
++        let raw = "{\"v\":1,\"seq\":\(seq),\"prev\":\"\(String(repeating: "0", count: 64))\",\"time\":\"2026-12-01T00:00:0\(seq % 10).000000000Z\",\"computer\":\"c1\",\"source\":{\"outside\":\"probe\"},\"is\":\"report\",\"kind\":\"report\",\"text\":\"\(text)\"}"
++        return try! RecordLine.decode(line: raw)
++    }
++
++    @Test func aReadOfTheSameBytesChangesNothing() {
++        var log = RecordLog(lines: (1...5).map { Self.line($0, "line \($0)") })
++        var changed: Bool
++        changed = log.merge([Self.line(5, "line 5")])
++        #expect(!changed, "the last line read again, byte for byte")
++        changed = log.merge([])
++        #expect(!changed)
++        #expect(log.lines.count == 5)
++    }
++
++    @Test func aNewLineOrOtherBytesAreAChange() {
++        var log = RecordLog(lines: (1...5).map { Self.line($0, "line \($0)") })
++        var changed: Bool
++        changed = log.merge([Self.line(5, "line 5"), Self.line(6, "line 6")])
++        #expect(changed)
++        changed = log.merge([Self.line(6, "other")])
++        #expect(changed)
++        #expect(log.lines.last?.raw.contains("other") == true)
++        // The same text written another way: `String ==` takes it as equal, the bytes differ.
++        var accents = RecordLog(lines: [Self.line(1, "caf\u{E9}")])
++        changed = accents.merge([Self.line(1, "cafe\u{301}")])
++        #expect(changed)
++        #expect(accents.lines[0].raw.utf8.elementsEqual(Self.line(1, "cafe\u{301}").raw.utf8))
++    }
++
++    @Test func aLogFullAndReadAgainIsAChangeOnlyWhenALineCame() {
++        var log = RecordLog(lines: (1...UInt64(RecordLog.capacity)).map { Self.line($0, "x") })
++        var changed: Bool
++        changed = log.merge([Self.line(UInt64(RecordLog.capacity), "x")])
++        #expect(!changed)
++        #expect(!log.isTruncated)
++        changed = log.merge([Self.line(UInt64(RecordLog.capacity) + 1, "x")])
++        #expect(changed)
++        #expect(log.isTruncated && log.lines.count == RecordLog.capacity)
++    }
++
++    @Test func textsAreComparedByTheirBytes() {
++        let long = String(repeating: "abc", count: 20_000)
++        let copy = String(decoding: Array(long.utf8), as: UTF8.self)
++        #expect(RecordLog.sameBytes(long, long), "one storage")
++        #expect(RecordLog.sameBytes(long, copy), "two storages, the same bytes")
++        #expect(!RecordLog.sameBytes(long, long + "d"))
++        #expect(!RecordLog.sameBytes(long, String(long.dropLast()) + "d"))
++        #expect(RecordLog.sameBytes("", ""))
++        #expect(RecordLog.sameBytes("short", "short"))
++        #expect(!RecordLog.sameBytes("caf\u{E9}", "cafe\u{301}"))
++        // Text bridged from Foundation may hold no contiguous UTF-8.
++        let bridged = NSString(string: "caf\u{E9} " + long) as String
++        #expect(RecordLog.sameBytes(bridged, "caf\u{E9} " + long))
++        #expect(!RecordLog.sameBytes(bridged, "cafe\u{301} " + long))
++    }
++
++    /// A log read again holds the lines it held: the comparison with the log before is the same
++    /// as before, byte for byte.
++    @Test func wholeLogsCompareByTheirLinesBytes() {
++        let held = RecordLog(lines: (1...50).map { Self.line($0, "line \($0)") })
++        var again = held
++        again.merge([Self.line(50, "line 50")])
++        #expect(again.sameBytes(as: held))
++        var changed = held
++        changed.merge([Self.line(10, "caf\u{E9}")])
++        #expect(!changed.sameBytes(as: held))
++        #expect(!held.sameBytes(as: nil))
++    }
++}

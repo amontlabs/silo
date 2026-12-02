@@ -1,0 +1,24 @@
+relay-fuzz: 200000 runs, seed 20261203, 423.8 s, 472 runs/s, 4843.2 MB of coded replies
+  gzip     runs   50001  with a value   39073 (escaped   6265, stepped over   6163, cut short   6302)  value forwarded as it is    0  readable    0  not cut    0  clean reply cut    0
+  deflate  runs   49880  with a value   37386 (escaped   6267, stepped over      0, cut short   6233)  value forwarded as it is    0  readable    0  not cut    0  clean reply cut    0
+  zstd     runs   49972  with a value   39023 (escaped   6309, stepped over   6322, cut short   6201)  value forwarded as it is    0  readable    0  not cut    0  clean reply cut    0
+  br       runs   50147  with a value   37579 (escaped   6226, stepped over      0, cut short   6366)  value forwarded as it is    0  readable    0  not cut    0  clean reply cut    0
+      424.03 real       416.32 user         0.86 sys
+            16564224  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+                2935  page reclaims
+                   0  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   0  voluntary context switches
+              132974  involuntary context switches
+       8149655679399  instructions retired
+       1597417276201  cycles elapsed
+            14942616  peak memory footprint
+exit 0

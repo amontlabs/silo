@@ -1,0 +1,22 @@
+target        runs        seconds   runs a second
+json            5000000        5.4       928393
+total 5000000 runs, seed 20261203: no failure, no leak
+        5.69 real         4.79 user         0.01 sys
+             2260992  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+                 317  page reclaims
+                   0  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   1  voluntary context switches
+                2042  involuntary context switches
+         83072831916  instructions retired
+         18536628745  cycles elapsed
+             1605968  peak memory footprint
+exit 0

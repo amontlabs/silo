@@ -1,0 +1,159 @@
+diff --git a/engine/src/io/socket.zig b/engine/src/io/socket.zig
+index 79e33f054..1653bc600 100644
+--- a/engine/src/io/socket.zig
++++ b/engine/src/io/socket.zig
+@@ -190,6 +190,19 @@ pub fn recvSome(fd: Fd, buf: []u8) RecvError!?usize {
+     }
+ }
+ 
++/// How many bytes wait on `fd` to be read: 0 when none, or when it cannot be told.
++pub fn bytesWaiting(fd: Fd) usize {
++    var n: c_int = 0;
++    if (ioctl(fd, fionread, &n) != 0 or n < 0) return 0;
++    return @intCast(n);
++}
++
++/// `FIONREAD`, which Zig's `std` names for Linux and not for macOS, where it is
++/// `_IOR('f', 127, int)`.
++const fionread: c_ulong = if (sys.is_darwin) 0x4004667f else std.os.linux.T.FIONREAD;
++
++extern "c" fn ioctl(fd: Fd, request: c_ulong, ...) c_int;
++
+ /// Sends what the socket takes now, without waiting; returns the bytes sent.
+ pub fn sendSome(fd: Fd, bytes: []const u8) SendError!usize {
+     const flags: u32 = if (builtin.os.tag == .linux) std.os.linux.MSG.NOSIGNAL else 0;
+diff --git a/engine/src/loop/server.zig b/engine/src/loop/server.zig
+index fea746b41..57c404897 100644
+--- a/engine/src/loop/server.zig
++++ b/engine/src/loop/server.zig
+@@ -438,14 +438,23 @@ pub const Engine = struct {
+         self.stats.add(.accepted, 1);
+     }
+ 
+-    /// A free connection, or the one idle longest that neither follows nor is mid-frame, closed
+-    /// to make room: idle connections never keep a caller out.
++    /// A free connection, or one closed to make room: idle connections never keep a caller out.
++    /// A follower, and a connection in the middle of a frame, is never closed for it. Of the
++    /// others, the one whose close loses least goes, and among those alike the one active least
++    /// recently.
+     fn freeSlot(self: *Engine) ?*Conn {
+         var idlest: ?*Conn = null;
++        var idlest_loss: u2 = 0;
+         for (&self.conns) |*c| {
+             if (!c.live()) return c;
+             if (c.follow != null or c.frame_started_ns != null) continue;
+-            if (idlest == null or c.last_active_ns < idlest.?.last_active_ns) idlest = c;
++            const loss = lossOfClosing(c);
++            if (idlest) |best| {
++                if (loss > idlest_loss) continue;
++                if (loss == idlest_loss and c.last_active_ns >= best.last_active_ns) continue;
++            }
++            idlest = c;
++            idlest_loss = loss;
+         }
+         const c = idlest orelse return null;
+         self.stats.add(.closed_idle, 1);
+@@ -453,6 +462,16 @@ pub const Engine = struct {
+         return c;
+     }
+ 
++    /// What closing `c` loses. 0: it is owed nothing and nothing from its peer waits to be read.
++    /// 1: it is owed answers, or frames from its peer wait to be read: a client asks for them
++    /// again. 2: its peer ended its side and is still owed answers: it cannot ask again, and a
++    /// peer that stops taking them is closed by its own deadline.
++    fn lossOfClosing(c: *const Conn) u2 {
++        if (c.draining) return 2;
++        if (c.pending() > 0 or socket.bytesWaiting(c.fd) > 0) return 1;
++        return 0;
++    }
++
+     fn closeConn(self: *Engine, c: *Conn) void {
+         if (c.fd >= 0) {
+             socket.close(c.fd);
+diff --git a/engine/test/auth_hostile.zig b/engine/test/auth_hostile.zig
+index 0697b38f9..cebcf8e47 100644
+--- a/engine/test/auth_hostile.zig
++++ b/engine/test/auth_hostile.zig
+@@ -618,3 +618,82 @@ test "W2B-4: a peer that shuts its side for writing still gets every answer the
+         return error.TestUnexpectedResult;
+     }
+ }
++
++test "W5C-1: a peer that shut its side and is still owed answers is not closed to make room while idle connections are open" {
++    try owedPeerKept(.shut);
++}
++
++test "W5C-1: a peer owed answers it has not read yet is not closed to make room while idle connections are open" {
++    try owedPeerKept(.open);
++}
++
++/// A script sends reads whose answers fill more than a socket's buffer, shuts its side for
++/// writing or not, and reads nothing yet. Every other place is then taken by a connection that
++/// said hello and is owed nothing, each active after the script's last answer left, and one more
++/// caller comes: the engine closes a connection to make room for it, and it is never the
++/// script's.
++fn owedPeerKept(side: enum { shut, open }) !void {
++    var tmp = try support.TmpDir.make("auth-owed-room");
++    defer tmp.remove();
++    var mock: drivers.MockDriver = .{};
++    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
++    var stopped = false;
++    errdefer if (!stopped) r.stop(gpa) catch {};
++    var script = try Raw.open(tmp.path());
++    defer script.close();
++    try script.hello();
++    const history = r.engine.state().history;
++    const fb = try gpa.create(socket.FrameBuf);
++    defer gpa.destroy(fb);
++    var frames: std.ArrayList(u8) = .empty;
++    defer frames.deinit(gpa);
++    const reads = 2000;
++    const status: api.Read = .{ .history = history, .call = .{ .engine = .status } };
++    for (0..reads) |i| try frames.appendSlice(gpa, socket.encodeMessage(fb, .read, 0, i + 1, &status));
++    const hello_bytes = r.engine.stats.load(.bytes_read);
++    try socket.sendAll(script.fd, frames.items);
++    switch (side) {
++        .shut => try testing.expectEqual(@as(c_int, 0), std.c.shutdown(script.fd, std.c.SHUT.WR)),
++        .open => {},
++    }
++    // The engine has read every frame, and the end of the script's side when it shut it.
++    var waited: u32 = 0;
++    while (r.engine.stats.load(.bytes_read) < hello_bytes + frames.items.len) : (waited += 5) {
++        if (waited > 10_000) return error.Timeout;
++        sys.sleepMs(5);
++    }
++    sys.sleepMs(100);
++    var idle: [loop.conns_max - 1]Raw = undefined;
++    var opened: usize = 0;
++    defer for (idle[0..opened]) |*x| x.close();
++    while (opened < idle.len) : (opened += 1) {
++        idle[opened] = try Raw.open(tmp.path());
++        idle[opened].hello() catch |err| {
++            opened += 1;
++            return err;
++        };
++    }
++    var extra = try Raw.open(tmp.path());
++    defer extra.close();
++    try extra.hello();
++
++    var answered: usize = 0;
++    var n: u64 = 0;
++    while (answered < reads) {
++        switch (socket.readFrame(script.fd, script.buf, &n)) {
++            .message => |m| {
++                if (m.header.kind != .reply) return error.TestUnexpectedResult;
++                answered += 1;
++            },
++            .closed, .bad, .refuse => break,
++        }
++    }
++    const closed_idle = r.engine.stats.load(.closed_idle);
++    stopped = true;
++    try r.stop(gpa);
++    try testing.expectEqual(@as(u64, 1), closed_idle);
++    if (answered != reads) {
++        std.debug.print("{d} of {d} reads answered: the engine closed the script ({t}) to make room, with {d} connections owed nothing open\n", .{ answered, reads, side, loop.conns_max - 1 });
++        return error.TestUnexpectedResult;
++    }
++}

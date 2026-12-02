@@ -1,0 +1,7 @@
+rm-lock: engine 2 refused: silo-engine: engine_already_running
+rm-socket: engine 2 refused: silo-engine: engine_already_running
+rm-lock-and-socket: engine 2 refused: silo-engine: engine_already_running
+rm-rf-engine: engine 2 refused: silo-engine: engine_already_running
+mv-engine: engine 2 refused: silo-engine: engine_already_running
+mv-data: engine 2 RUNS; engine 1 stopped by itself (1): silo-engine: data_directory_gone; engine 2's socket is there
+rm-rf-data: engine 2 RUNS; engine 1 stopped by itself (1): silo-engine: data_directory_gone; engine 2's socket is there

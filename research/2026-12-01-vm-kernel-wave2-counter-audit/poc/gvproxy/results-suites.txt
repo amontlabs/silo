@@ -1,0 +1,8 @@
+# The packages' own tests on w2 + fix-gvproxy-sealed-default-route.diff (all four diffs applied):
+#   go test ./pkg/services/forwarder/ ./pkg/services/dns/ ./pkg/outbound/ ./cmd/gvproxy/ ./pkg/virtualnetwork/ -count=1
+# GOOS=linux go build ./pkg/... ./cmd/gvproxy/ also builds (egress_other.go).
+ok  	github.com/containers/gvisor-tap-vsock/pkg/services/forwarder
+ok  	github.com/containers/gvisor-tap-vsock/pkg/services/dns
+ok  	github.com/containers/gvisor-tap-vsock/pkg/outbound
+ok  	github.com/containers/gvisor-tap-vsock/cmd/gvproxy
+ok  	github.com/containers/gvisor-tap-vsock/pkg/virtualnetwork

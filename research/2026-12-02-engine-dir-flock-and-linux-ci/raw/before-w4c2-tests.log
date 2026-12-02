@@ -1,0 +1,115 @@
+test
++- run test 2 pass, 2 fail (4 total)
+error: 'datadir.test.W4C-2: a second engine is refused whatever is removed or moved inside the data directory' failed:
+       remove_lock_file: a second engine took the data directory
+       remove_engine_dir: a second engine took the data directory
+       move_engine_dir: a second engine took the data directory
+       expected 0, found 3
+error: 'runtime.test.W4C-2: a runtime whose data directory was moved or removed stops at its next tick or input, and writes nothing there after' failed:
+       moved: the call failed with WriteFailed
+       moved: the runtime went on after its data directory left its path
+       removed: the call failed with WriteFailed
+       removed: the runtime went on after its data directory left its path
+       replaced: the call failed with WriteFailed
+       replaced: the first runtime wrote under the path it no longer owns
+       replaced: the runtime went on after its data directory left its path
+       expected 0, found 3
+
+test
++- run test 0 pass, 2 fail (2 total)
+error: 'engine_test.test.W4C-2: a second engine is refused whatever is removed or moved inside the data directory' failed:
+       remove_lock_file: a second engine started on the same data
+       remove_lock_file_and_socket: a second engine started on the same data
+       remove_engine_dir: a second engine started on the same data
+       move_engine_dir: a second engine started on the same data
+       expected 0, found 4
+error: 'engine_test.test.W4C-2: an engine whose data directory is moved or removed stops by name, and leaves the path to whoever is there' failed:
+       moved: the engine returned by itself: false, with no failure
+       removed: the engine returned by itself: false, with no failure
+       replaced: the engine returned by itself: false, with no failure
+       replaced: the second engine's socket is gone: NotFound
+
+Build Summary: 47/50 steps succeeded (2 failed); 8/12 tests passed (4 failed)
+test transitive failure
++- run test 2 pass (2 total) 1s MaxRSS:1M
+|  +- compile test safe native success 8s MaxRSS:363M
+|     +- options cached
++- run test 1 pass (1 total) 416ms MaxRSS:1M
+|  +- compile test safe native success 10s MaxRSS:362M
+|     +- options (reused)
++- run test success 1s MaxRSS:1M
+|  +- compile test safe native success 8s MaxRSS:356M
+|     +- options (reused)
++- run test 1 pass (1 total) 226ms MaxRSS:1M
+|  +- compile test safe native success 6s MaxRSS:358M
+|     +- options (reused)
++- run test success 1s MaxRSS:1M
+|  +- compile test safe native success 8s MaxRSS:359M
+|     +- options (reused)
++- run test 2 pass, 2 fail (4 total)
+|  +- compile test safe native success 15s MaxRSS:594M
+|     +- options (reused)
++- run test success 1s MaxRSS:1M
+|  +- compile test safe native success 7s MaxRSS:359M
+|     +- options (reused)
++- run test success 228ms MaxRSS:1M
+|  +- compile test safe native success 10s MaxRSS:476M
+|     +- options (reused)
++- run test success 1s MaxRSS:1M
+|  +- compile test safe native success 8s MaxRSS:356M
+|     +- options (reused)
++- run test 1 pass (1 total) 739ms MaxRSS:1M
+|  +- compile test safe native success 7s MaxRSS:362M
+|     +- options cached
+|     +- options (reused)
++- run test success 422ms MaxRSS:1M
+|  +- compile test safe native success 7s MaxRSS:359M
+|     +- options success
++- run test 1 pass (1 total) 2s MaxRSS:1M
+|  +- compile test safe native success 8s MaxRSS:363M
+|     +- options (reused)
++- run test success 600ms MaxRSS:1M
+|  +- compile test safe native success 7s MaxRSS:361M
+|     +- options (reused)
++- run test success 1s MaxRSS:1M
+|  +- compile test safe native success 7s MaxRSS:363M
+|     +- translate-c success 437ms MaxRSS:31M
+|     +- options (reused)
+|     +- options (reused)
++- run test success 217ms MaxRSS:1M
+|  +- compile test safe native success 7s MaxRSS:360M
+|     +- translate-c (reused)
+|     +- options (reused)
+|     +- options (reused)
++- run test success 229ms MaxRSS:1M
+|  +- compile test safe native success 7s MaxRSS:364M
+|     +- translate-c (reused)
+|     +- options (reused)
+|     +- options (reused)
++- run test 0 pass, 2 fail (2 total)
+|  +- compile test safe native success 17s MaxRSS:633M
+|     +- translate-c (reused)
+|     +- options (reused)
+|     +- options (reused)
++- run test success 335ms MaxRSS:1M
+|  +- compile test safe native success 9s MaxRSS:365M
+|     +- options (reused)
+|     +- options (reused)
++- run test success 228ms MaxRSS:1M
+|  +- compile test safe native success 7s MaxRSS:362M
+|     +- options (reused)
+|     +- options (reused)
++- run test success 235ms MaxRSS:1M
+|  +- compile test safe native success 9s MaxRSS:361M
+|     +- options success
+|     |  +- compile exe silo safe native success 16s MaxRSS:612M
+|     |     +- options (reused)
+|     |     +- options (reused)
+|     +- options (reused)
+|     +- options (reused)
++- run test success 913ms MaxRSS:1M
+|  +- compile test safe native success 7s MaxRSS:363M
+|     +- options (reused)
++- compile exe silo-e2e-engine safe native success 17s MaxRSS:615M
+   +- options (reused)
+

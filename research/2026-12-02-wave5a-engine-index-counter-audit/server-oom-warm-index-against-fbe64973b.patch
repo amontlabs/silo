@@ -1,0 +1,54 @@
+diff --git a/engine/test/server_oom_test.zig b/engine/test/server_oom_test.zig
+index 0322a2d5a..4fd501682 100644
+--- a/engine/test/server_oom_test.zig
++++ b/engine/test/server_oom_test.zig
+@@ -23,7 +23,8 @@
+ //! - a follower that stays has every event, in order;
+ //! - with memory back, a new client is taken, reads the whole state and changes it;
+ //! - once the step's connections are gone, the engine holds the memory and the descriptors it held
+-//!   before the step; once stopped, none.
++//!   before the step, measured once the step's read was answered with memory: the index of a
++//!   record a read makes is kept for good (`loop/receipt_index.zig`); once stopped, none.
+ //!
+ //! `SILO_OOM_TALLY=1` prints how many allocations each step made, and what each failure did.
+ 
+@@ -754,6 +755,22 @@ fn reference(rig: *Rig, call: api.ReadCall) !Answer {
+     return a;
+ }
+ 
++/// Answers the read of `step`, if it has one, with memory: what the engine keeps of a record
++/// once a read needed it, the index of each computer's record, is then held before the step is
++/// measured, and only what a failed read left behind shows after it.
++fn warm(rig: *Rig, step: Step) !void {
++    const call: api.ReadCall = switch (step) {
++        .read => |call| call,
++        .half_closed => half_closed_read,
++        .hello, .full_house, .register, .call, .driver_result, .follow_all, .fan_out, .gone_before_answer, .not_reading => return,
++    };
++    var a = try reference(rig, call);
++    a.deinit();
++}
++
++/// The read a peer sends before it closes its side.
++const half_closed_read: api.ReadCall = .{ .checkpoints = .{ .list = .{ .computer = Rig.main, .after = null } } };
++
+ fn runStep(rig: *Rig, step: Step, at: usize, mode: Mode, out: *Outcome) !void {
+     const arm = struct {
+         fn f(r: *Rig, i: usize, m: Mode) void {
+@@ -1018,7 +1035,7 @@ fn runStep(rig: *Rig, step: Step, at: usize, mode: Mode, out: *Outcome) !void {
+             }
+         },
+         .half_closed => {
+-            const call: api.ReadCall = .{ .checkpoints = .{ .list = .{ .computer = Rig.main, .after = null } } };
++            const call = half_closed_read;
+             var want = try reference(rig, call);
+             defer want.deinit();
+             var p, _ = try rig.helloed();
+@@ -1116,6 +1133,7 @@ fn sweep(rig: *Rig, step: Step, mode: Mode) !void {
+         rig.step = name;
+         rig.step_mode = mode;
+         rig.step_at = at;
++        try warm(rig, step);
+         try rig.waitNoConnection();
+         const live_before = try rig.measure();
+         const stats_before = rig.stats().snapshot();

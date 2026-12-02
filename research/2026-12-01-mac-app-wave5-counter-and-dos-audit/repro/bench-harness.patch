@@ -1,0 +1,569 @@
+diff --git a/app/Tests/SiloAppTests/FakeEngine.swift b/app/Tests/SiloAppTests/FakeEngine.swift
+index d1d732f44..84a702d52 100644
+--- a/app/Tests/SiloAppTests/FakeEngine.swift
++++ b/app/Tests/SiloAppTests/FakeEngine.swift
+@@ -157,6 +157,10 @@ final class FakeEngine: @unchecked Sendable {
+ 
+     private func key(_ p: FakeState) -> String { "\(p.history):\(p.seq)" }
+ 
++    /// Wave 5E scratch: sets a computer's checkpoint list as a hostile or corrupt engine would.
++    /// Called with `cond` held, inside `locked`.
++    func seedCheckpoints(_ c: UInt64, _ list: [Checkpoint]) { checkpoints[c] = list }
++
+     func id() -> UInt64 {
+         defer { nextId += 1 }
+         return nextId
+diff --git a/app/Tests/SiloAppTests/Wave5EBenchTests.swift b/app/Tests/SiloAppTests/Wave5EBenchTests.swift
+new file mode 100644
+index 000000000..23c907512
+--- /dev/null
++++ b/app/Tests/SiloAppTests/Wave5EBenchTests.swift
+@@ -0,0 +1,548 @@
++import Darwin
++import Foundation
++import SiloClient
++import Testing
++
++@testable import SiloAppCore
++@testable import SiloAppUI
++
++// Wave 5E scratch benchmarks: the Mac app's data paths against large and hostile inputs. Each
++// test runs only with WAVE5E_BENCH=1, one per process (`swift test --filter`), and prints one
++// `WAVE5E <case> <json>` line with wall times in milliseconds and the process's peak resident
++// size (getrusage ru_maxrss) before and after the work.
++
++enum Bench {
++    static var enabled: Bool { ProcessInfo.processInfo.environment["WAVE5E_BENCH"] == "1" }
++
++    static func peakMB() -> Double {
++        var r = rusage()
++        getrusage(RUSAGE_SELF, &r)
++        return Double(r.ru_maxrss) / 1_048_576
++    }
++
++    /// The process's footprint now, as Activity Monitor counts memory.
++    static func footprintMB() -> Double {
++        var info = task_vm_info_data_t()
++        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
++        let kr = withUnsafeMutablePointer(to: &info) {
++            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count) }
++        }
++        return kr == KERN_SUCCESS ? Double(info.phys_footprint) / 1_048_576 : -1
++    }
++
++    /// Bytes malloc holds in use now, in every zone: what is live, not what was freed.
++    static func heapMB() -> Double {
++        var stats = malloc_statistics_t()
++        malloc_zone_statistics(nil, &stats)
++        return Double(stats.size_in_use) / 1_048_576
++    }
++
++    static func ms(_ body: () throws -> Void) rethrows -> Double {
++        let start = DispatchTime.now().uptimeNanoseconds
++        try body()
++        return Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
++    }
++
++    static func ms(_ body: () async throws -> Void) async rethrows -> Double {
++        let start = DispatchTime.now().uptimeNanoseconds
++        try await body()
++        return Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
++    }
++
++    static func report(_ name: String, _ values: KeyValuePairs<String, Any>) {
++        var parts: [String] = []
++        for (k, v) in values {
++            if let d = v as? Double { parts.append("\"\(k)\":\(String(format: "%.2f", d))") } else { parts.append("\"\(k)\":\"\(v)\"") }
++        }
++        let config: String
++        #if DEBUG
++        config = "debug"
++        #else
++        config = "release"
++        #endif
++        print("WAVE5E \(name) {\"config\":\"\(config)\",\(parts.joined(separator: ","))}")
++        fflush(stdout)
++    }
++
++    static let zeros = String(repeating: "0", count: 64)
++    static let history = Wire.historyHex(1)
++
++    /// `2026-12-01T…Z`, `i` milliseconds after midnight.
++    static func time(_ i: Int) -> String {
++        let sec = i / 1000
++        let frac = (i % 1000) * 1_000_000
++        return String(format: "2026-12-01T%02d:%02d:%02d.%09dZ", (sec / 3600) % 24, (sec % 3600) / 60, sec % 60, frac)
++    }
++
++    /// A report line a program inside a computer could make the recorder write.
++    static func reportLine(_ seq: Int, computer: UInt64 = 1, payload: String) -> String {
++        "{\"v\":1,\"seq\":\(seq),\"prev\":\"\(zeros)\",\"time\":\"\(time(seq))\",\"computer\":\"c\(computer)\",\"source\":{\"outside\":\"probe\"},\"is\":\"report\",\"kind\":\"report\",\"text\":\"\(payload)\"}"
++    }
++
++    /// An engine event line: a computer's state.
++    static func eventLine(_ seq: Int, computer: UInt64 = 1) -> String {
++        "{\"v\":1,\"seq\":\(seq),\"prev\":\"\(zeros)\",\"time\":\"\(time(seq))\",\"computer\":\"c\(computer)\",\"source\":{\"engine_event\":\(seq),\"history\":\"\(history)\"},\"is\":\"fact\",\"kind\":\"computer_state\",\"computer_id\":\(computer),\"state\":\"\(seq % 2 == 0 ? "running" : "stopped")\"}"
++    }
++
++    /// A taken checkpoint's line.
++    static func checkpointLine(_ seq: Int, computer: UInt64, checkpoint: UInt64) -> String {
++        "{\"v\":1,\"seq\":\(seq),\"prev\":\"\(zeros)\",\"time\":\"\(time(seq))\",\"computer\":\"c\(computer)\",\"source\":{\"engine_event\":\(seq),\"history\":\"\(history)\"},\"is\":\"fact\",\"kind\":\"computer_checkpoint\",\"computer_id\":\(computer),\"checkpoint\":\(checkpoint),\"taken\":true,\"parent\":null,\"label\":null,\"trigger\":\"asked\"}"
++    }
++
++    static func payload(bytes: Int) -> String {
++        // Letters with JSON escapes, quotes and a combining accent mixed in.
++        let unit = "abc\\\"def\\\\ghi\\u0301 [{(<"
++        var s = ""
++        s.reserveCapacity(bytes)
++        while s.utf8.count < bytes { s += unit }
++        return s
++    }
++
++    static func data(_ lines: [String]) -> Data {
++        Data(lines.joined(separator: "\n").utf8)
++    }
++}
++
++@Suite(.serialized)
++struct Wave5EBench {
++    // MARK: Record ingest (off the main actor in the app)
++
++    /// One read of a record of `count` lines of about `bytes` each, as `recordsNow` does it:
++    /// decode every line, merge into the log (kept at 10,000), the history items of every line
++    /// kept, and the byte comparison.
++    static func ingest(_ name: String, count: Int, bytes: Int) {
++        let payload = Bench.payload(bytes: bytes)
++        // The bytes `silo_record_query` hands over, built line by line so the generator's own
++        // peak is the data and little more.
++        var data = Data()
++        data.reserveCapacity(count * (bytes + 300))
++        for i in 1...count {
++            data.append(contentsOf: Bench.reportLine(i, payload: payload).utf8)
++            data.append(0x0A)
++        }
++        let dataMB = Double(data.count) / 1_048_576
++        let before = Bench.peakMB()
++        let footprintBefore = Bench.footprintMB()
++        let heapBefore = Bench.heapMB()
++        var log = RecordLog()
++        var decode = 0.0, merge = 0.0, itemsMs = 0.0, compare = 0.0, pollMs = 0.0, bytewise = 0.0
++        var items = 0
++        do {
++            var lines: [RecordLine] = []
++            decode = Bench.ms { lines = try! RecordLine.decodeLines(data) }
++            merge = Bench.ms { log.merge(lines) }
++            itemsMs = Bench.ms { items = HistoryBuilder.recordItems(log.lines).count }
++            let held = log
++            var other = log
++            // The poll's merge of the last line read again. With patch 5e-3 it also says whether
++            // anything changed, comparing that line only.
++            pollMs = Bench.ms { other.merge(Array(log.lines.suffix(1))) }
++            compare = Bench.ms { _ = other.sameBytes(as: held) }
++            bytewise = Bench.ms {
++                _ = zip(other.lines, held.lines).allSatisfy { $0 == $1 && $0.raw.utf8.elementsEqual($1.raw.utf8) }
++            }
++        }
++        data = Data()
++        let peak = Bench.peakMB()
++        Bench.report(name, [
++            "lines": Double(count), "lineBytes": Double(bytes + 230), "dataMB": dataMB,
++            "decodeMs": decode, "mergeMs": merge, "itemsMs": itemsMs, "sameBytesMs": compare,
++            "pollMergeMs": pollMs, "bytewiseCompareMs(branch)": bytewise,
++            "kept": Double(log.lines.count), "items": Double(items),
++            "peakBeforeDecodeMB": before, "peakAfterMB": peak, "decodePeakOverDataMB": peak - before,
++            "heldAfterMB(footprint)": Bench.footprintMB() - footprintBefore + dataMB,
++            "heldLogMB(heapInUse)": Bench.heapMB() - heapBefore + dataMB,
++        ])
++        withExtendedLifetime(log) {}
++    }
++
++    @Test func ingest50kSmall() { guard Bench.enabled else { return }; Self.ingest("ingest-50k-small", count: 50_000, bytes: 200) }
++    @Test func ingest1kOf32k() { guard Bench.enabled else { return }; Self.ingest("ingest-1k-32KB", count: 1_000, bytes: 32 * 1024) }
++    @Test func ingest10kOf32k() { guard Bench.enabled else { return }; Self.ingest("ingest-10k-32KB", count: 10_000, bytes: 32 * 1024) }
++    @Test func ingest200kSmall() { guard Bench.enabled else { return }; Self.ingest("ingest-200k-small", count: 200_000, bytes: 200) }
++    @Test func ingest20kOf32k() { guard Bench.enabled else { return }; Self.ingest("ingest-20k-32KB", count: 20_000, bytes: 32 * 1024) }
++
++    /// The two-second poll on a held log of 10,000 lines: one new line comes, and the read
++    /// merges, works out every item again and compares.
++    @Test func poll10k() {
++        guard Bench.enabled else { return }
++        for (label, make) in [("events", { (i: Int) in Bench.eventLine(i) }), ("reports", { (i: Int) in Bench.reportLine(i, payload: "x") })] {
++            let held = RecordLog(lines: try! RecordLine.decodeLines(Bench.data((1...10_000).map(make))))
++            let fresh = try! RecordLine.decodeLines(Bench.data([make(10_000), make(10_001)]))
++            var runs: [Double] = []
++            for _ in 0..<5 {
++                runs.append(Bench.ms {
++                    var log = held
++                    log.merge(fresh)
++                    let items = HistoryBuilder.recordItems(log.lines)
++                    _ = log.sameBytes(as: held)
++                    precondition(items.count >= 0)
++                })
++            }
++            Bench.report("poll-10k-\(label)", ["medianMs": runs.sorted()[2], "maxMs": runs.max()!, "peakMB": Bench.peakMB()])
++        }
++    }
++
++    // MARK: History (main actor in the app)
++
++    @Test @MainActor func historyBuild() {
++        guard Bench.enabled else { return }
++        for count in [10_000, 50_000] {
++            let lines = try! RecordLine.decodeLines(Bench.data((1...count).map { Bench.eventLine($0, computer: UInt64($0 % 50) + 1) }))
++            var items: [HistoryBuilder.Item] = []
++            let itemsMs = Bench.ms { items = HistoryBuilder.recordItems(lines) }
++            var entries: [HistoryEntry] = []
++            let buildMs = Bench.ms {
++                entries = HistoryBuilder.build(recordItems: items, liveEvents: [], projection: nil, names: [:])
++            }
++            Bench.report("history-build-\(count)", [
++                "itemsMs(offMain)": itemsMs, "buildMs(main)": buildMs, "entries": Double(entries.count), "peakMB": Bench.peakMB(),
++            ])
++        }
++    }
++
++    // MARK: Record lens (off the main actor, per keystroke after 120 ms)
++
++    @Test func recorderModel() async {
++        guard Bench.enabled else { return }
++        for (label, bytes) in [("200B", 200), ("32KB", 32 * 1024)] {
++            let payload = Bench.payload(bytes: bytes)
++            let lines = try! RecordLine.decodeLines(Bench.data((1...10_000).map { Bench.reportLine($0, payload: payload) }))
++            func key(_ search: String) -> RecorderKey {
++                RecorderKey(
++                    count: lines.count, firstSeq: lines.first?.seq, lastSeq: lines.last?.seq, shown: lines.count,
++                    versions: [1], epoch: 1, window: .live, pill: .all, search: search)
++            }
++            var first: RecorderModel?
++            let initial = await Bench.ms { first = await RecorderModel.build(lines: lines, key: key(""), version: 1) }
++            let reuse = await Bench.ms { _ = await RecorderModel.build(lines: lines, key: key(""), version: 2, reusing: first!.built) }
++            let search = await Bench.ms { _ = await RecorderModel.build(lines: lines, key: key("zzzq"), version: 3, reusing: first!.built) }
++            // One more line, as the two-second poll brings: the table's coordinator checks, on the
++            // main actor, whether the new rows only add to the old ones.
++            let extra = try! RecordLine.decodeLines(Bench.data([Bench.reportLine(10_001, payload: payload)]))
++            let more = await RecorderModel.build(lines: lines + extra, key: key(""), version: 4, reusing: first!.built)!
++            var appended = false
++            let isAppendMs = Bench.ms { appended = RecorderModel.isAppend(old: first!.rows, new: more.rows) }
++            // The same check as the branch wrote it, one byte at a time, for comparison.
++            let bytewiseMs = Bench.ms {
++                _ = first!.rows.indices.allSatisfy { more.rows[$0].id == first!.rows[$0].id && more.rows[$0].line.raw.utf8.elementsEqual(first!.rows[$0].line.raw.utf8) }
++            }
++            Bench.report("recorder-model-10k-\(label)", [
++                "initialMs": initial, "reuseMs": reuse, "searchMissMs": search,
++                "isAppendMs(mainActorInApp)": isAppendMs, "isAppend": appended ? 1.0 : 0.0, "bytewiseIsAppendMs": bytewiseMs,
++                "peakMB": Bench.peakMB(),
++            ])
++        }
++    }
++
++    // MARK: CodeSyntax and the record's text
++
++    @Test func codeSyntax() {
++        guard Bench.enabled else { return }
++        let n = 16 * 1024
++        let cases: [(String, String, CodeLanguage)] = [
++            ("quotes-ts", String(repeating: "\"", count: n), .typescript),
++            ("backslash-quote-json", String(repeating: "\"\\", count: n / 2), .json),
++            ("open-quote-backslashes", "\"" + String(repeating: "\\", count: n - 1), .json),
++            ("json-strings-then-spaces", String(repeating: "\"a\"        ", count: n / 12), .json),
++            ("brackets", String(repeating: "[{(", count: n / 3), .typescript),
++            ("combining-marks", "a" + String(repeating: "\u{0301}", count: n / 2 - 1), .typescript),
++            ("one-identifier", String(repeating: "a", count: n), .zig),
++            ("numbers", String(repeating: "1", count: n), .typescript),
++            ("comment-slashes", String(repeating: "/", count: n), .typescript),
++            ("command-flags", String(repeating: "-a ", count: n / 3), .command),
++            ("config-hashes", String(repeating: "# ", count: n / 2), .config),
++            ("64KB-plain-path", String(repeating: "\"x", count: 32 * 1024), .typescript),
++        ]
++        for (label, line, language) in cases {
++            var count = 0
++            let tokensMs = Bench.ms { count = CodeSyntax.tokens(line, language: language).count }
++            let characters = line.count
++            let emphasis = characters > 20 ? 10..<(characters - 10) : 0..<characters
++            let emphasisMs = Bench.ms {
++                _ = CodeSyntax.segments(line, language: language, emphasis: emphasis)
++            }
++            Bench.report("codesyntax-\(label)", [
++                "bytes": Double(line.utf8.count), "tokens": Double(count), "tokensMs": tokensMs, "segmentsEmphasisMs": emphasisMs,
++            ])
++        }
++        // A 10,000-line file, each line highlighted once.
++        let file = (0..<10_000).map { "const value\($0) = compute(\"text \\\"\($0)\\\"\", [1, 2, 3]) // note \($0)" }
++        let fileMs = Bench.ms { for line in file { _ = CodeSyntax.tokens(line, language: .typescript) } }
++        Bench.report("codesyntax-10k-lines", ["ms": fileMs, "peakMB": Bench.peakMB()])
++    }
++
++    @Test func recordText() {
++        guard Bench.enabled else { return }
++        let zalgo = "a" + String(repeating: "\\u0301", count: 32 * 1024 / 6)
++        let line = try! RecordLine.decode(line: Bench.reportLine(1, payload: zalgo))
++        var summary = ""
++        let summaryMs = Bench.ms { summary = WorkspaceRecordText.summary(line) }
++        let prettyMs = Bench.ms { _ = WorkspaceRecordText.prettyLines(line) }
++        let widthMs = Bench.ms { _ = WorkspaceRecordText.width(of: [summary], advance: 7) }
++        Bench.report("record-text-combining-32KB", [
++            "summaryMs": summaryMs, "summaryScalars": Double(summary.unicodeScalars.count),
++            "summaryCharacters": Double(summary.count), "prettyMs": prettyMs, "widthMs": widthMs,
++        ])
++        let nested = String(repeating: "[", count: 400) + String(repeating: "]", count: 400)
++        let deep = "{\"v\":1,\"seq\":1,\"prev\":\"\(Bench.zeros)\",\"time\":\"\(Bench.time(1))\",\"computer\":\"c1\",\"source\":{\"outside\":\"probe\"},\"is\":\"report\",\"kind\":\"report\",\"data\":\(nested)}"
++        let decoded = Result { () throws(SiloError) -> RecordLine in try RecordLine.decode(line: deep) }
++        Bench.report("record-deep-nesting-400", ["decoded": "\(decoded.map { _ in "yes" })"])
++    }
++
++    // MARK: ReceiptCut over a deep chain (main actor, every render of a receipt)
++
++    @Test func receiptCutChain() {
++        guard Bench.enabled else { return }
++        let depth: UInt64 = 50
++        let perLog = 10_000
++        var logs: [UInt64: RecordLog] = [:]
++        var origins: [UInt64: ReceiptCut.Origin] = [:]
++        // C1 takes checkpoint 1; each Ck (k > 1) is forked from C(k-1) at checkpoint k-1 and takes k.
++        for c in 1...depth {
++            var raw: [String] = []
++            for i in 1...perLog {
++                if i == perLog / 2 { raw.append(Bench.checkpointLine(i, computer: c, checkpoint: c)) } else { raw.append(Bench.eventLine(i, computer: c)) }
++            }
++            logs[c] = RecordLog(lines: try! RecordLine.decodeLines(Bench.data(raw)))
++            origins[c] = c == 1 ? .setUp : .fork(computer: c - 1, checkpoint: c - 1)
++        }
++        let span = ReceiptSpan(from: 1, to: depth)
++        var outcome: ReceiptCut.Outcome?
++        var runs: [Double] = []
++        for _ in 0..<5 {
++            runs.append(Bench.ms { outcome = ReceiptCut.of(span: span, computer: depth, log: { logs[$0] }, origin: { origins[$0] ?? .unknown }) })
++        }
++        var segments = 0
++        if case .cut(let cut)? = outcome { segments = cut.segments.count }
++        // A cycle of origins from a corrupt engine: the walk must end.
++        var cyclic = origins
++        cyclic[1] = .fork(computer: depth, checkpoint: depth)
++        var cycleOutcome = ""
++        let cycleMs = Bench.ms {
++            cycleOutcome = "\(ReceiptCut.of(span: ReceiptSpan(from: 999, to: depth), computer: depth, log: { logs[$0] }, origin: { cyclic[$0] ?? .unknown }))"
++        }
++        Bench.report("receiptcut-chain-50x10k", [
++            "medianMs": runs.sorted()[2], "segments": Double(segments), "cycleOutcome": cycleOutcome, "cycleMs": cycleMs,
++        ])
++    }
++
++    // MARK: Timeline axis and scene
++
++    /// Two checkpoint times more than 292 years apart, which a corrupt or hostile engine can
++    /// send: the axis subtracts them as Int64.
++    @Test func timelineAxisWideTimes() {
++        guard ProcessInfo.processInfo.environment["WAVE5E_AXIS"] == "1" else { return }
++        let axis = TimelineAxis(times: [-6_000_000_000_000_000_000, 6_000_000_000_000_000_000], viewportWidth: 800)
++        Bench.report("timeline-axis-wide", ["positions": "\(axis.positions)"])
++    }
++
++    @Test @MainActor func timelineScene() async throws {
++        guard Bench.enabled else { return }
++        let suite = "wave5e-bench-\(UUID().uuidString)"
++        let defaults = UserDefaults(suiteName: suite)!
++        defer { defaults.removePersistentDomain(forName: suite) }
++        let engine = FakeEngine()
++        // 500 computers: ten chains of 50 forks each (C1 → C2 → … → C50), four checkpoints each,
++        // 2,000 checkpoints in all.
++        var nextCheckpoint: UInt64 = 1
++        var lastOf: [UInt64: UInt64] = [:]
++        engine.locked {
++            for chain in 0..<10 {
++                for depth in 0..<50 {
++                    let id = UInt64(chain * 50 + depth + 1)
++                    let parent: UInt64? = depth == 0 ? nil : id - 1
++                    var row = FakeState.Computer(id: id, name: "c\(id)", state: .running, networkMode: .open)
++                    row.parentComputer = parent
++                    row.parentCheckpoint = parent.flatMap { lastOf[$0] }
++                    engine.state.computers.append(row)
++                    var list: [FakeEngine.Checkpoint] = []
++                    var previous = row.parentCheckpoint
++                    for _ in 0..<4 {
++                        list.append(.init(id: nextCheckpoint, parent: previous, createdAtNs: 1_764_000_000_000_000_000 + Int64(nextCheckpoint) * 1_000_000_000))
++                        previous = nextCheckpoint
++                        nextCheckpoint += 1
++                    }
++                    lastOf[id] = previous
++                    engine.state.computers[engine.state.computers.count - 1].lastCheckpoint = previous
++                    engine.seedCheckpoints(id, list)
++                }
++            }
++        }
++        let h = Harness(engine: engine, defaults: defaults)
++        try await h.start()
++        try await h.eventually("checkpoints read", timeout: .seconds(60)) {
++            h.store.projection!.computers.allSatisfy { h.store.checkpointsByComputer[$0.id]?.value?.count == 4 }
++        }
++        let gaps = OverviewGapIndex()
++        let heads = TimelineHeadMemory()
++        let flags = OverviewFlags(store: h.store, gaps: gaps)
++        var scene: TimelineScene?
++        var runs: [Double] = []
++        for _ in 0..<3 {
++            runs.append(Bench.ms { scene = TimelineScene(store: h.store, gaps: gaps, heads: heads, onlyFlagged: false, flags: flags, viewportWidth: 1200) })
++        }
++        let ancestorsMs = Bench.ms { for c in 1...500 { _ = ReceiptCut.ancestors(of: UInt64(c), store: h.store) } }
++        Bench.report("timeline-scene-500x2000-depth50", [
++            "sceneMs(main)": runs.sorted()[1], "lanes": Double(scene?.lanes.count ?? 0), "ancestorsAll500Ms(main)": ancestorsMs,
++            "peakMB": Bench.peakMB(),
++        ])
++        await h.store.stop()
++    }
++
++    /// Cyclic parents from a corrupt engine: a computer forked from itself, two forked from
++    /// each other, and checkpoints that are each other's parent.
++    @Test @MainActor func timelineCycles() async throws {
++        guard Bench.enabled else { return }
++        let suite = "wave5e-bench-\(UUID().uuidString)"
++        let defaults = UserDefaults(suiteName: suite)!
++        defer { defaults.removePersistentDomain(forName: suite) }
++        let engine = FakeEngine()
++        engine.locked {
++            var a = FakeState.Computer(id: 1, name: "a", state: .running, networkMode: .open)
++            a.parentComputer = 2
++            a.parentCheckpoint = 20
++            a.lastCheckpoint = 10
++            var b = FakeState.Computer(id: 2, name: "b", state: .running, networkMode: .open)
++            b.parentComputer = 1
++            b.parentCheckpoint = 10
++            b.lastCheckpoint = 20
++            var selfFork = FakeState.Computer(id: 3, name: "self", state: .running, networkMode: .open)
++            selfFork.parentComputer = 3
++            selfFork.parentCheckpoint = 30
++            selfFork.lastCheckpoint = 30
++            engine.state.computers = [a, b, selfFork]
++            engine.seedCheckpoints(1, [.init(id: 10, parent: 11, createdAtNs: 1), .init(id: 11, parent: 10, createdAtNs: 2)])
++            engine.seedCheckpoints(2, [.init(id: 20, parent: 21, createdAtNs: 3), .init(id: 21, parent: 20, createdAtNs: 4), .init(id: 22, parent: 22, createdAtNs: 5)])
++            engine.seedCheckpoints(3, [.init(id: 30, parent: 30, createdAtNs: 6)])
++        }
++        let h = Harness(engine: engine, defaults: defaults)
++        try await h.start()
++        try await h.eventually("checkpoints read") { [1, 2, 3].allSatisfy { h.store.checkpointsByComputer[UInt64($0)]?.value != nil } }
++        let gaps = OverviewGapIndex()
++        var lanes = 0
++        let sceneMs = Bench.ms {
++            lanes = TimelineScene(store: h.store, gaps: gaps, heads: TimelineHeadMemory(), onlyFlagged: false, flags: OverviewFlags(store: h.store, gaps: gaps), viewportWidth: 800).lanes.count
++        }
++        var ancestors: [[UInt64]] = []
++        let ancestorsMs = Bench.ms { ancestors = [1, 2, 3].map { ReceiptCut.ancestors(of: UInt64($0), store: h.store) } }
++        let cut = ReceiptCut.of(span: ReceiptSpan(from: 99, to: 10), computer: 1, store: h.store)
++        Bench.report("timeline-cycles", [
++            "sceneMs": sceneMs, "lanes": Double(lanes), "ancestorsMs": ancestorsMs, "ancestors": "\(ancestors)", "cut": "\(cut)",
++        ])
++        await h.store.stop()
++    }
++
++    // MARK: Many computers: every record read rebuilds History over all of them, on the main actor
++
++    @Test @MainActor func storeManyComputers() async throws {
++        guard Bench.enabled else { return }
++        let suite = "wave5e-bench-\(UUID().uuidString)"
++        let defaults = UserDefaults(suiteName: suite)!
++        defer { defaults.removePersistentDomain(forName: suite) }
++        let engine = FakeEngine()
++        let computers = Int(ProcessInfo.processInfo.environment["WAVE5E_COMPUTERS"] ?? "50") ?? 50
++        let perComputer = 10_000
++        engine.locked {
++            for c in 1...computers {
++                let id = UInt64(c)
++                engine.state.computers.append(FakeState.Computer(id: id, name: "c\(id)", state: .running, networkMode: .open))
++                // computer_state events of this computer, numbered apart from every other's.
++                let base = (c - 1) * perComputer
++                let raw = (1...perComputer).map { i -> String in
++                    let seq = base + i
++                    return "{\"v\":1,\"seq\":\(i),\"prev\":\"\(Bench.zeros)\",\"time\":\"\(Bench.time(i))\",\"computer\":\"c\(id)\",\"source\":{\"engine_event\":\(seq),\"history\":\"\(Bench.history)\"},\"is\":\"fact\",\"kind\":\"computer_state\",\"computer_id\":\(id),\"state\":\"\(i % 2 == 0 ? "running" : "stopped")\"}"
++                }
++                engine.extraRecordLines[id] = try! RecordLine.decodeLines(Bench.data(raw))
++            }
++        }
++        let h = Harness(engine: engine, defaults: defaults)
++        var longest: Double = 0
++        var stalled: Double = 0
++        var last = DispatchTime.now().uptimeNanoseconds
++        let ticker = Task { @MainActor in
++            while !Task.isCancelled {
++                let now = DispatchTime.now().uptimeNanoseconds
++                let gap = Double(now - last) / 1_000_000
++                longest = max(longest, gap)
++                if gap > 50 { stalled += gap }
++                last = now
++                try? await Task.sleep(for: .milliseconds(1))
++            }
++        }
++        let t0 = DispatchTime.now().uptimeNanoseconds
++        try await h.start()
++        try await h.eventually("every record read", timeout: .seconds(600)) {
++            h.store.projection!.computers.allSatisfy { h.store.recordsByComputer[$0.id]?.value?.lines.count == perComputer }
++        }
++        let total = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000
++        let syncLongest = longest
++        let syncStalled = stalled
++        // Steady state: one engine event at a time, each followed, each rebuilding History.
++        var perEvent: [Double] = []
++        for i in 0..<5 {
++            try await Task.sleep(for: .milliseconds(300))
++            longest = 0
++            engine.locked {
++                let state: ComputerState = i % 2 == 0 ? .stopped : .running
++                engine.state.computers[0].state = state
++                engine.input([(.computerState, ["computer": UInt64(1), "state": state.rawValue])])
++            }
++            try await h.converge("event \(i) followed", timeout: .seconds(60))
++            try await Task.sleep(for: .milliseconds(300))
++            perEvent.append(longest)
++        }
++        ticker.cancel()
++        Bench.report("store-\(computers)-computers-x10k-events", [
++            "firstSyncMs": total, "longestMainStallMs": syncLongest, "mainStalledOver50msTotalMs": syncStalled,
++            "perEventLongestStallMedianMs": perEvent.sorted()[2], "perEventLongestStallMaxMs": perEvent.max()!,
++            "peakMB": Bench.peakMB(),
++        ])
++        await h.store.stop()
++    }
++
++    // MARK: The store's whole first read of a big record, through FakeEngine
++
++    @Test @MainActor func storeFirstRead() async throws {
++        guard Bench.enabled else { return }
++        let suite = "wave5e-bench-\(UUID().uuidString)"
++        let defaults = UserDefaults(suiteName: suite)!
++        defer { defaults.removePersistentDomain(forName: suite) }
++        let engine = FakeEngine()
++        let lines = try RecordLine.decodeLines(Bench.data((1...50_000).map { Bench.eventLine($0) }))
++        engine.locked {
++            engine.state.computers = [FakeState.Computer(id: 1, name: "one", state: .running, networkMode: .open)]
++            engine.extraRecordLines[1] = lines
++        }
++        let h = Harness(engine: engine, defaults: defaults)
++        // The longest the main actor went without running a tick of 1 ms, while the store reads.
++        var longest: Double = 0
++        var last = DispatchTime.now().uptimeNanoseconds
++        let ticker = Task { @MainActor in
++            while !Task.isCancelled {
++                let now = DispatchTime.now().uptimeNanoseconds
++                longest = max(longest, Double(now - last) / 1_000_000)
++                last = now
++                try? await Task.sleep(for: .milliseconds(1))
++            }
++        }
++        let t0 = DispatchTime.now().uptimeNanoseconds
++        try await h.start()
++        try await h.eventually("record read", timeout: .seconds(120)) { h.store.recordsByComputer[1]?.value?.lines.count == 10_000 }
++        let total = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000
++        // The two-second poll: one more line.
++        let more = try RecordLine.decodeLines(Bench.data([Bench.eventLine(50_001)]))
++        engine.locked { engine.extraRecordLines[1]! += more }
++        longest = 0
++        let t1 = DispatchTime.now().uptimeNanoseconds
++        _ = await h.store.loadRecords(computer: 1)
++        let poll = Double(DispatchTime.now().uptimeNanoseconds - t1) / 1_000_000
++        let pollLongest = longest
++        ticker.cancel()
++        Bench.report("store-first-read-50k-events", [
++            "firstReadMs": total, "pollMs": poll, "longestMainStallDuringPollMs": pollLongest,
++            "historyEntries": Double(h.store.historyEntries.count), "peakMB": Bench.peakMB(),
++        ])
++        await h.store.stop()
++    }
++}

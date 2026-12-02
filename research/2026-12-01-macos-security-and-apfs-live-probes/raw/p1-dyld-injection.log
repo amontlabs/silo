@@ -1,0 +1,64 @@
+ready
+conn 0: msg="app: list computers"
+  A getpeereid        uid=501 gid=20
+  B LOCAL_PEERPID     pid=67800 path=/private/tmp/silo-wave5d/p1/fakeapp_plain
+  B' SecCode by pid   identifier=dev.silo.app
+  C LOCAL_PEERTOKEN   ok pid=67800 pidversion=12552706; csops_audittoken: ok status=0x22000201 cdhash=466a03cd807164ee
+  D SecCode by token  identifier=dev.silo.app team=- cdhash=466a03cd807164ee flags=0x2 status=0x22000201
+  V requirement       SATISFIED (0)
+conn 1: msg="INJECTED: network set-mode c1 open"
+  A getpeereid        uid=501 gid=20
+  B LOCAL_PEERPID     pid=67801 path=/private/tmp/silo-wave5d/p1/fakeapp_plain
+  B' SecCode by pid   identifier=dev.silo.app
+  C LOCAL_PEERTOKEN   ok pid=67801 pidversion=12552708; csops_audittoken: ok status=0x22000201 cdhash=466a03cd807164ee
+  D SecCode by token  identifier=dev.silo.app team=- cdhash=466a03cd807164ee flags=0x2 status=0x22000201
+  V requirement       SATISFIED (0)
+conn 2: msg="app: list computers"
+  A getpeereid        uid=501 gid=20
+  B LOCAL_PEERPID     pid=67801 path=/private/tmp/silo-wave5d/p1/fakeapp_plain
+  B' SecCode by pid   identifier=dev.silo.app
+  C LOCAL_PEERTOKEN   ok pid=67801 pidversion=12552708; csops_audittoken: ok status=0x22000201 cdhash=466a03cd807164ee
+  D SecCode by token  identifier=dev.silo.app team=- cdhash=466a03cd807164ee flags=0x2 status=0x22000201
+  V requirement       SATISFIED (0)
+conn 3: msg="app: list computers"
+  A getpeereid        uid=501 gid=20
+  B LOCAL_PEERPID     pid=67802 path=/private/tmp/silo-wave5d/p1/fakeapp_hard
+  B' SecCode by pid   identifier=dev.silo.app
+  C LOCAL_PEERTOKEN   ok pid=67802 pidversion=12552710; csops_audittoken: ok status=0x22011311 cdhash=2d1bfedb7aa79a86
+  D SecCode by token  identifier=dev.silo.app team=- cdhash=2d1bfedb7aa79a86 flags=0x10002 status=0x22011311
+  V requirement       SATISFIED (0)
+conn 4: msg="app: list computers"
+  A getpeereid        uid=501 gid=20
+  B LOCAL_PEERPID     pid=67812 path=/private/tmp/silo-wave5d/p1/fakeapp_harddyld
+  B' SecCode by pid   identifier=dev.silo.app
+  C LOCAL_PEERTOKEN   ok pid=67812 pidversion=12552730; csops_audittoken: ok status=0x22011311 cdhash=b7652171a75cbbd5
+  D SecCode by token  identifier=dev.silo.app team=- cdhash=b7652171a75cbbd5 flags=0x10002 status=0x22011311
+  V requirement       SATISFIED (0)
+conn 5: msg="INJECTED: network set-mode c1 open"
+  A getpeereid        uid=501 gid=20
+  B LOCAL_PEERPID     pid=67813 path=/private/tmp/silo-wave5d/p1/fakeapp_harddyldlv
+  B' SecCode by pid   identifier=dev.silo.app
+  C LOCAL_PEERTOKEN   ok pid=67813 pidversion=12552732; csops_audittoken: ok status=0x22010301 cdhash=09ec090e15d4f4f3
+  D SecCode by token  identifier=dev.silo.app team=- cdhash=09ec090e15d4f4f3 flags=0x10002 status=0x22010301
+  V requirement       SATISFIED (0)
+conn 6: msg="app: list computers"
+  A getpeereid        uid=501 gid=20
+  B LOCAL_PEERPID     pid=67813 path=/private/tmp/silo-wave5d/p1/fakeapp_harddyldlv
+  B' SecCode by pid   identifier=dev.silo.app
+  C LOCAL_PEERTOKEN   ok pid=67813 pidversion=12552732; csops_audittoken: ok status=0x22010301 cdhash=09ec090e15d4f4f3
+  D SecCode by token  identifier=dev.silo.app team=- cdhash=09ec090e15d4f4f3 flags=0x10002 status=0x22010301
+  V requirement       SATISFIED (0)
+conn 7: msg="spoof: links approve 7"
+  A getpeereid        uid=501 gid=20
+  B LOCAL_PEERPID     pid=67814 path=/private/tmp/silo-wave5d/p1/attacker_spoof
+  B' SecCode by pid   identifier=dev.silo.app
+  C LOCAL_PEERTOKEN   ok pid=67814 pidversion=12552734; csops_audittoken: ok status=0x22000201 cdhash=46ef2df958e5d13a
+  D SecCode by token  identifier=dev.silo.app team=- cdhash=46ef2df958e5d13a flags=0x2 status=0x22000201
+  V requirement       SATISFIED (0)
+conn 8: msg="filler"
+  A getpeereid        uid=501 gid=20
+  B LOCAL_PEERPID     pid=67826 path=/usr/bin/nc
+  B' SecCode by pid   identifier=com.apple.nc
+  C LOCAL_PEERTOKEN   ok pid=67826 pidversion=12552758; csops_audittoken: ok status=0x26015b11 cdhash=2f15068433114916
+  D SecCode by token  identifier=com.apple.nc team=- cdhash=2f15068433114916 flags=0x0 status=0x26015b11
+  V requirement       not satisfied (-67050)

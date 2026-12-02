@@ -1,0 +1,778 @@
+diff --git a/engine/check/planted/direct_os_call-asm.zig b/engine/check/planted/direct_os_call-asm.zig
+new file mode 100644
+index 000000000..cc1adb6e4
+--- /dev/null
++++ b/engine/check/planted/direct_os_call-asm.zig
+@@ -0,0 +1,8 @@
++//! Planted: the loop calling the system itself, in assembly: `getpid` on an arm64 Mac.
++
++pub fn pid() usize {
++    return asm volatile ("svc #0x80"
++        : [ret] "={x0}" (-> usize),
++        : [number] "{x16}" (@as(usize, 20)),
++        : .{ .memory = true });
++}
+diff --git a/engine/check/planted/direct_os_call-dynlib.zig b/engine/check/planted/direct_os_call-dynlib.zig
+new file mode 100644
+index 000000000..c3e870f15
+--- /dev/null
++++ b/engine/check/planted/direct_os_call-dynlib.zig
+@@ -0,0 +1,12 @@
++//! Planted: the loop calling libc's `unlink` through a library it opens itself.
++
++const std = @import("std");
++
++pub fn remove(path: [:0]const u8) bool {
++    var lib = std.DynLib.open("/usr/lib/libSystem.B.dylib") catch |err| switch (err) {
++        else => return false,
++    };
++    defer lib.close();
++    const unlink = lib.lookup(*const fn ([*:0]const u8) callconv(.c) c_int, "unlink") orelse return false;
++    return unlink(path.ptr) == 0;
++}
+diff --git a/engine/check/planted/direct_os_call-field_builtin.zig b/engine/check/planted/direct_os_call-field_builtin.zig
+new file mode 100644
+index 000000000..7f3feb838
+--- /dev/null
++++ b/engine/check/planted/direct_os_call-field_builtin.zig
+@@ -0,0 +1,10 @@
++//! Planted: the loop reaching `std.posix` through `@field`, which no field access names.
++
++const std = @import("std");
++
++pub fn remove(path: [:0]const u8) bool {
++    @field(std, "posix").unlink(path) catch |err| switch (err) {
++        else => return false,
++    };
++    return true;
++}
+diff --git a/engine/check/planted/direct_os_call-std_renamed.zig b/engine/check/planted/direct_os_call-std_renamed.zig
+new file mode 100644
+index 000000000..615cfa4a4
+--- /dev/null
++++ b/engine/check/planted/direct_os_call-std_renamed.zig
+@@ -0,0 +1,10 @@
++//! Planted: the loop removing a file through `std.posix`, with `std` under another name.
++
++const zstd = @import("std");
++
++pub fn remove(path: [:0]const u8) bool {
++    zstd.posix.unlink(path) catch |err| switch (err) {
++        else => return false,
++    };
++    return true;
++}
+diff --git a/engine/check/planted/io_import-field_builtin.zig b/engine/check/planted/io_import-field_builtin.zig
+new file mode 100644
+index 000000000..659438017
+--- /dev/null
++++ b/engine/check/planted/io_import-field_builtin.zig
+@@ -0,0 +1,7 @@
++//! Planted: the core asking the heap for memory through `@field`, which no field access names.
++
++const std = @import("std");
++
++pub fn make() error{OutOfMemory}![]u8 {
++    return @field(std, "heap").page_allocator.alloc(u8, 16);
++}
+diff --git a/engine/check/planted/io_import-std_renamed.zig b/engine/check/planted/io_import-std_renamed.zig
+new file mode 100644
+index 000000000..6146ed184
+--- /dev/null
++++ b/engine/check/planted/io_import-std_renamed.zig
+@@ -0,0 +1,7 @@
++//! Planted: the core starting a thread, with `std` under another name.
++
++const zstd = @import("std");
++
++pub fn spawn(f: fn () void) error{ SystemResources, ThreadQuotaExceeded, LockedMemoryLimitExceeded, OutOfMemory, Unexpected }!zstd.Thread {
++    return zstd.Thread.spawn(.{}, f, .{});
++}
+diff --git a/engine/check/planted/panic-extra.zig b/engine/check/planted/panic-extra.zig
+new file mode 100644
+index 000000000..57ad530d9
+--- /dev/null
++++ b/engine/check/planted/panic-extra.zig
+@@ -0,0 +1,8 @@
++//! Planted: a stop with no named failure, through `std.debug.panicExtra`.
++
++const std = @import("std");
++
++pub fn half(x: u8) u8 {
++    if (x % 2 != 0) std.debug.panicExtra(null, "odd: {d}", .{x});
++    return x / 2;
++}
+diff --git a/engine/check/planted/print_or_log-std_renamed.zig b/engine/check/planted/print_or_log-std_renamed.zig
+new file mode 100644
+index 000000000..9b4622c7f
+--- /dev/null
++++ b/engine/check/planted/print_or_log-std_renamed.zig
+@@ -0,0 +1,7 @@
++//! Planted: the core logging, with `std` under another name.
++
++const zstd = @import("std");
++
++pub fn note(x: u64) void {
++    zstd.log.info("x = {d}", .{x});
++}
+diff --git a/engine/check/planted/silent_orelse_return-if_capture.zig b/engine/check/planted/silent_orelse_return-if_capture.zig
+new file mode 100644
+index 000000000..4728d28e8
+--- /dev/null
++++ b/engine/check/planted/silent_orelse_return-if_capture.zig
+@@ -0,0 +1,17 @@
++//! Planted: a row looked for and missing taken for nothing to do, by an `if` that unwraps it
++//! and has no `else`.
++
++const Row = struct { id: u64, running: bool };
++
++fn find(rows: []Row, id: u64) ?*Row {
++    for (rows) |*r| {
++        if (r.id == id) return r;
++    }
++    return null;
++}
++
++pub fn stop(rows: []Row, id: u64) void {
++    if (find(rows, id)) |row| {
++        row.running = false;
++    }
++}
+diff --git a/engine/check/planted/silent_orelse_return-if_null.zig b/engine/check/planted/silent_orelse_return-if_null.zig
+new file mode 100644
+index 000000000..50beda69e
+--- /dev/null
++++ b/engine/check/planted/silent_orelse_return-if_null.zig
+@@ -0,0 +1,17 @@
++//! Planted: a row looked for and missing taken for nothing to do, by a comparison with `null`
++//! before the row is unwrapped: `orelse return;` written another way.
++
++const Row = struct { id: u64, running: bool };
++
++fn find(rows: []Row, id: u64) ?usize {
++    for (rows, 0..) |r, i| {
++        if (r.id == id) return i;
++    }
++    return null;
++}
++
++pub fn stop(rows: []Row, id: u64) void {
++    const found = find(rows, id);
++    if (found == null) return;
++    rows[found.?].running = false;
++}
+diff --git a/engine/check/planted/tag_comparison-tag_name.zig b/engine/check/planted/tag_comparison-tag_name.zig
+new file mode 100644
+index 000000000..815748202
+--- /dev/null
++++ b/engine/check/planted/tag_comparison-tag_name.zig
+@@ -0,0 +1,9 @@
++//! Planted: a tag compared by its name, which forgets the cases added later as `==` does.
++
++const std = @import("std");
++
++const State = enum { running, stopped };
++
++pub fn isRunning(s: State) bool {
++    return std.mem.eql(u8, @tagName(s), "running");
++}
+diff --git a/engine/check/planted/unchecked_cast-bytes_as_value.zig b/engine/check/planted/unchecked_cast-bytes_as_value.zig
+new file mode 100644
+index 000000000..bff7c7c06
+--- /dev/null
++++ b/engine/check/planted/unchecked_cast-bytes_as_value.zig
+@@ -0,0 +1,7 @@
++//! Planted: a value's bytes read as another type, a `@ptrCast` with no builtin.
++
++const std = @import("std");
++
++pub fn bits(x: *const f32) u32 {
++    return std.mem.bytesAsValue(u32, std.mem.asBytes(x)).*;
++}
+diff --git a/engine/check/planted/unchecked_cast-union.zig b/engine/check/planted/unchecked_cast-union.zig
+new file mode 100644
+index 000000000..9e81fa854
+--- /dev/null
++++ b/engine/check/planted/unchecked_cast-union.zig
+@@ -0,0 +1,9 @@
++//! Planted: a value's bits read as another type through an extern union, a `@bitCast` with no
++//! builtin.
++
++const Bits = extern union { float: f32, int: u32 };
++
++pub fn bits(x: f32) u32 {
++    const b: Bits = .{ .float = x };
++    return b.int;
++}
+diff --git a/engine/check/source_check.zig b/engine/check/source_check.zig
+index cf330e3a0..1bf2b82ce 100644
+--- a/engine/check/source_check.zig
++++ b/engine/check/source_check.zig
+@@ -5,22 +5,26 @@
+ //! - the core (`src/core/`) refuses the ways of writing the compiler lets through:
+ //!   - an `else` or `_` prong in a `switch`: a state or a failure is read by a `switch` that
+ //!     names every case;
+-//!   - comparing a value with an enum tag (`== .running`, `== State.running`), which forgets the
+-//!     cases added later;
++//!   - comparing a value with an enum tag (`== .running`, `== State.running`), or a tag's name
++//!     with a name written out (`eql(u8, @tagName(s), "running")`), which forgets the cases added
++//!     later;
+ //!   - `catch unreachable`, and any `catch`, or `else` of an `if` on a failure, that does not name
+ //!     its failure and `switch` on it;
+ //!   - a function whose failures are inferred (`!T`), or `anyerror`, rather than a set it names;
+-//!   - a bare `unreachable`, `@panic`, `std.debug.panic`, `@trap`, `@breakpoint` and
+-//!     `@setRuntimeSafety`: every stop is a defined stop;
++//!   - a bare `unreachable`, `@panic`, `std.debug.panic` and its kin (`panicExtra`), `@trap`,
++//!     `@breakpoint` and `@setRuntimeSafety`: every stop is a defined stop;
+ //!   - `@truncate`, `@ptrCast`, `@bitCast`, `@intCast` and the other casts nothing checks
+ //!     (`@constCast`, `@ptrFromInt`, `@alignCast`, ...), `+%`, `-%`, `*%`, the wrapped result of
+ //!     `@addWithOverflow` and its kin, the saturating `+|`, `-|`, `*|`, `<<|` and
+-//!     `std.math.lossyCast`, outside `checked.zig`;
++//!     `std.math.lossyCast`, and bytes read as another type (`std.mem.bytesAsValue` and its kin,
++//!     an `extern` or `packed` union), outside `checked.zig`;
+ //!   - `orelse return;`, alone or in a block, which leaves a function as if a row it looked for
+-//!     were not needed;
++//!     were not needed, and the same written as an `if`: `if (x == null) return;`, or
++//!     `if (find(...)) |row|` with no `else` as the last statement of a function. A missing row
++//!     that is right says so in an `else` of its own;
+ //!   - a print or a log;
+-//!   - the parts of `std` that reach the disk, the network, the clock, threads, the process or
+-//!     the heap;
++//!   - the parts of `std` that reach the disk, the network, the clock, threads, the process,
++//!     the heap or a library opened by hand, and machine code (`asm`);
+ //!   - `TODO` and `FIXME`;
+ //!   - an `@import` of anything but `std`, a file of the core, or the protocol;
+ //!   - building an `Input`, or holding one that can be changed, anywhere but in `input.zig`;
+@@ -35,15 +39,16 @@
+ //!   it is given;
+ //! - the loop and the recorder reach the disk and the clock only through the `sys.Sys` they are
+ //!   given (`core-and-its-loop-simulated`): no free function of `sys` that calls the system, no
+-//!   `std.c`, `std.posix` or `extern` function, no call of a function of theirs that takes no
+-//!   machine (`datadir.open`, `Scope.open`, `recorder.verify`, `recorder.query`,
+-//!   `recorder.readHeadFile`, `datadir.checkPrivateFile`), which the suites alone call; the real
+-//!   machine, `sys.real`, named only as the default of the server's options and by those
+-//!   functions, each one `return` of its twin that takes a machine, never to call it; `sys` never
+-//!   under another name, and no `@extern`; the loop's sockets go through `io/socket`, and only
+-//!   `server.zig` holds the pipe that wakes its wait;
++//!   `std.c`, `std.posix`, `std.DynLib` or `extern` function, no `asm`, no call of a function of
++//!   theirs that takes no machine (`datadir.open`, `Scope.open`, `recorder.verify`,
++//!   `recorder.query`, `recorder.readHeadFile`, `datadir.checkPrivateFile`), which the suites
++//!   alone call; the real machine, `sys.real`, named only as the default of the server's options
++//!   and by those functions, each one `return` of its twin that takes a machine, never to call
++//!   it; `sys` never under another name, and no `@extern`; the loop's sockets go through
++//!   `io/socket`, and only `server.zig` holds the pipe that wakes its wait;
+ //! - the client changes what a client shows only through `core.projection.Follower`.
+ //!
++//! `std` is `std` under any name a file gives it, and `@field(std, "posix")` is `std.posix`.
+ //! A tag is a tag in every file that compares one, whether the core, the protocol or the file
+ //! itself declares its enum, and a constant that holds a tag is one. A commented-out test is
+ //! refused everywhere. Test blocks are not read: they are not part of what ships. A `.zig` file of
+@@ -191,11 +196,11 @@ const input_file = "input.zig";
+ /// The protocol, the one file outside the core it may import, relative to `src/core/`.
+ const protocol_file = "../protocol/api.zig";
+ /// The parts of `std` the core never reaches: disk, network, clock, threads, process, heap.
+-const io_parts = [_][]const u8{ "Io", "fs", "net", "Thread", "os", "posix", "heap", "process", "time", "c", "Progress", "Random", "Build", "http", "child_process" };
++const io_parts = [_][]const u8{ "Io", "fs", "net", "Thread", "os", "posix", "heap", "process", "time", "c", "Progress", "Random", "Build", "http", "child_process", "DynLib", "dynamic_library" };
+ /// The parts of `std` that call the system, which the loop and the recorder reach only through a
+-/// `sys.Sys`. `std.fs` is refused but for `std.fs.path`, and `std.Io` but for its writers and
+-/// readers in memory.
+-const os_parts = [_][]const u8{ "c", "posix", "os", "process", "Thread", "net", "http", "child_process", "Progress" };
++/// `sys.Sys`: a library opened by hand among them, whose functions are the system's. `std.fs` is
++/// refused but for `std.fs.path`, and `std.Io` but for its writers and readers in memory.
++const os_parts = [_][]const u8{ "c", "posix", "os", "process", "Thread", "net", "http", "child_process", "Progress", "DynLib", "dynamic_library" };
+ const io_in_memory = [_][]const u8{ "Writer", "Reader", "Limit" };
+ /// What the loop and the recorder may name of `sys`: its types, the interface, and the functions
+ /// that only make a path or free a list. The machine itself, `sys.real`, only the server names,
+@@ -235,6 +240,9 @@ const Checker = struct {
+     tag_consts: Names = .empty,
+     /// Other names this file gives the type `Input`: `const In = input.Input;`.
+     input_types: Names = .empty,
++    /// Other names this file gives `std`: `const zstd = @import("std");`. Each is read as `std`,
++    /// so a part of `std` reached under another name is still seen.
++    std_names: Names = .empty,
+     /// The kinds of `api.Event`, which only `core.projection` applies.
+     event_kinds: *const Names,
+     /// Names bound to an `Input` in this file: constants made by `validate` or `fromLog`, and
+@@ -370,15 +378,33 @@ const Checker = struct {
+         return false;
+     }
+ 
+-    /// The last name of an identifier or a field access.
++    /// The last name of an identifier, a field access, or `@field` with a name written out.
+     fn lastName(c: *const Checker, node: Ast.Node.Index) ?[]const u8 {
+         return switch (c.tree.nodeTag(node)) {
+             .identifier => c.slice(c.tree.nodeMainToken(node)),
+             .field_access => c.slice(c.tree.nodeData(node).node_and_token[1]),
++            .builtin_call_two, .builtin_call_two_comma => (c.fieldBuiltin(node) orelse return null)[1],
+             else => null,
+         };
+     }
+ 
++    /// `@field(lhs, "name")`, as the field access it is: its left side and the name, when the
++    /// name is a string literal with no escape. Null for anything else.
++    fn fieldBuiltin(c: *const Checker, node: Ast.Node.Index) ?struct { Ast.Node.Index, []const u8 } {
++        const tree = c.tree;
++        switch (tree.nodeTag(node)) {
++            .builtin_call_two, .builtin_call_two_comma => {},
++            else => return null,
++        }
++        if (!std.mem.eql(u8, c.slice(tree.nodeMainToken(node)), "@field")) return null;
++        var buf: [2]Ast.Node.Index = undefined;
++        const params = tree.builtinCallParams(&buf, node).?;
++        if (params.len != 2 or tree.nodeTag(params[1]) != .string_literal) return null;
++        const literal = c.slice(tree.nodeMainToken(params[1]));
++        if (literal.len < 2 or std.mem.indexOfScalar(u8, literal, '\\') != null) return null;
++        return .{ params[0], literal[1 .. literal.len - 1] };
++    }
++
+     /// Whether `node` names a type `Input` or `ValidatedInput`, bare or through a field access.
+     fn namesInput(c: *const Checker, node: Ast.Node.Index) bool {
+         const name = c.lastName(node) orelse return false;
+@@ -401,6 +427,25 @@ const Checker = struct {
+             if (tree.tokenTag(decl.ast.mut_token) == .keyword_const and c.isTagValue(init)) try c.tag_consts.put(c.gpa, name, {});
+             if (!c.may_build_input and c.namesInput(init)) try c.input_types.put(c.gpa, name, {});
+         }
++        // `std` under another name, and a name given to that name, to any depth: read again until
++        // no new name is found.
++        var found = true;
++        while (found) {
++            found = false;
++            for (0..tree.nodes.len) |i| {
++                const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
++                switch (tree.nodeTag(node)) {
++                    .global_var_decl, .local_var_decl, .simple_var_decl, .aligned_var_decl => {},
++                    else => continue,
++                }
++                const decl = tree.fullVarDecl(node).?;
++                const init = decl.ast.init_node.unwrap() orelse continue;
++                const name = c.slice(decl.ast.mut_token + 1);
++                if (std.mem.eql(u8, name, "std") or c.std_names.contains(name) or !c.isStd(init)) continue;
++                try c.std_names.put(c.gpa, name, {});
++                found = true;
++            }
++        }
+     }
+ 
+     /// Whether `node` reads a tag: `.running`, `State.running` where `State` is an enum, tagged
+@@ -453,11 +498,13 @@ const Checker = struct {
+         }
+     }
+ 
+-    /// Whether `node` is `std`, by its name or as `@import("std")`.
++    /// Whether `node` is `std`, by its name, by another name this file gives it, or as
++    /// `@import("std")`.
+     fn isStd(c: *const Checker, node: Ast.Node.Index) bool {
+         const tree = c.tree;
+         const n = c.unwrap(node);
+         if (c.isIdentifier(n, "std")) return true;
++        if (tree.nodeTag(n) == .identifier and c.std_names.contains(c.slice(tree.nodeMainToken(n)))) return true;
+         switch (tree.nodeTag(n)) {
+             .builtin_call_two, .builtin_call_two_comma => {},
+             else => return false,
+@@ -559,7 +606,10 @@ const Checker = struct {
+                 if (c.isTag(lhs) or c.isTag(rhs)) try c.report(.tag_comparison, main_token);
+             },
+             .@"catch" => try c.checkCatch(node),
+-            .@"if", .if_simple => try c.checkIfElse(node),
++            .@"if", .if_simple => {
++                try c.checkIfElse(node);
++                try c.checkIfMissing(node);
++            },
+             .unreachable_literal => try c.report(.bare_unreachable, main_token),
+             .add_wrap, .sub_wrap, .mul_wrap, .assign_add_wrap, .assign_sub_wrap, .assign_mul_wrap, .negation_wrap => {
+                 if (!c.may_cast) try c.report(.wrapping_arithmetic, main_token);
+@@ -572,47 +622,20 @@ const Checker = struct {
+                     raw_name[2 .. raw_name.len - 1]
+                 else
+                     raw_name;
+-                if (c.isStd(lhs)) {
+-                    if (std.mem.eql(u8, name, "log")) try c.report(.print_or_log, field);
+-                    for (io_parts) |part| {
+-                        if (std.mem.eql(u8, name, part)) try c.report(.io_import, field);
+-                    }
+-                    for (os_parts) |part| {
+-                        if (std.mem.eql(u8, name, part)) try c.report(.direct_os_call, field);
+-                    }
+-                    if (std.mem.eql(u8, name, "fs") and !c.nextFieldIsOneOf(field, &.{"path"})) try c.report(.direct_os_call, field);
+-                    if (std.mem.eql(u8, name, "Io") and !c.nextFieldIsOneOf(field, &io_in_memory)) try c.report(.direct_os_call, field);
+-                }
+-                if (c.namesSys(lhs)) {
+-                    const allowed = for (sys_allowed) |a| {
+-                        if (std.mem.eql(u8, name, a)) break true;
+-                    } else if (std.mem.eql(u8, name, "real"))
+-                        c.isDefaultMachine(field) or c.inRealMachineTwin(field)
+-                    else
+-                        std.mem.eql(u8, name, "Wake") and std.mem.eql(u8, c.path, server_file);
+-                    if (!allowed) try c.report(.direct_os_call, field);
+-                }
+-                for (real_machine_calls) |call| {
+-                    if (!std.mem.eql(u8, name, call[1])) continue;
+-                    const owner = c.lastName(c.unwrap(lhs)) orelse continue;
+-                    if (std.mem.eql(u8, owner, call[0])) try c.report(.direct_os_call, field);
+-                }
+-                // `std.debug.print`, or `debug.print` through a name given to `std.debug`; and
+-                // `std.debug.panic` the same way.
+-                if (c.lastName(c.unwrap(lhs))) |owner| if (std.mem.eql(u8, owner, "debug")) {
+-                    if (std.mem.eql(u8, name, "print")) try c.report(.print_or_log, field);
+-                    if (std.mem.eql(u8, name, "panic")) try c.report(.panic, field);
+-                };
+-                // `std.math.lossyCast`: a cast that saturates.
+-                if (std.mem.eql(u8, name, "lossyCast") and !c.may_cast) if (c.lastName(c.unwrap(lhs))) |owner| if (std.mem.eql(u8, owner, "math")) {
+-                    try c.report(.saturating_arithmetic, field);
+-                };
+-                // `std.meta.eql` or `meta.eql`, called or named: a tag compared as a value.
+-                if (std.mem.eql(u8, name, "eql") and c.lastName(c.unwrap(lhs)) != null and
+-                    std.mem.eql(u8, c.lastName(c.unwrap(lhs)).?, "meta"))
+-                {
+-                    try c.report(.meta_eql, field);
+-                }
++                try c.checkField(lhs, name, field, field);
++            },
++            // Machine code written in place calls the system with no function named.
++            .asm_simple, .@"asm" => {
++                try c.report(.direct_os_call, main_token);
++                try c.report(.io_import, main_token);
++            },
++            // An extern or packed union reads the bits of one field as another: a `@bitCast`
++            // with no builtin.
++            .container_decl, .container_decl_trailing, .container_decl_two, .container_decl_two_trailing, .container_decl_arg, .container_decl_arg_trailing => {
++                if (c.may_cast or tree.tokenTag(main_token) != .keyword_union) return;
++                var buf: [2]Ast.Node.Index = undefined;
++                const decl = tree.fullContainerDecl(&buf, node).?;
++                if (decl.layout_token) |layout| try c.report(.unchecked_cast, layout);
+             },
+             .fn_proto_simple, .fn_proto_multi, .fn_proto_one, .fn_proto => {
+                 var buf: [1]Ast.Node.Index = undefined;
+@@ -661,6 +684,24 @@ const Checker = struct {
+                 for ([_][]const u8{ "apply", "fill", "copyFrom" }) |changes| {
+                     if (std.mem.eql(u8, callee, changes) and tree.nodeTag(call.ast.fn_expr) == .field_access) try c.report(.projection_mutation, main_token);
+                 }
++                // A tag's name compared with one name written out, `eql(u8, @tagName(s),
++                // "running")`: `s == .running` spelled as text, which forgets the cases added
++                // later as `==` does. A name compared with another text, to find the case it
++                // names, is a lookup, and stays.
++                if ((std.mem.eql(u8, callee, "eql") or std.mem.eql(u8, callee, "eqlIgnoreCase")) and !c.inComptime(main_token)) {
++                    var tag_name = false;
++                    var literal = false;
++                    for (call.ast.params) |param| {
++                        if (c.isTagName(param)) tag_name = true;
++                        if (tree.nodeTag(c.unwrap(param)) == .string_literal) literal = true;
++                    }
++                    if (tag_name and literal) try c.report(.tag_comparison, main_token);
++                }
++                // Bytes read as a value of another type: a `@ptrCast` or a `@bitCast` with no
++                // builtin.
++                if (!c.may_cast) for ([_][]const u8{ "bytesAsValue", "bytesAsSlice", "bytesToValue" }) |reads| {
++                    if (std.mem.eql(u8, callee, reads)) try c.report(.unchecked_cast, main_token);
++                };
+                 if (c.may_build_input) return;
+                 // A value of a type made of zeros or of bytes, never validated.
+                 const makes_value = for ([_][]const u8{ "zeroes", "zeroInit", "bytesToValue", "bytesAsValue" }) |m| {
+@@ -675,6 +716,64 @@ const Checker = struct {
+         }
+     }
+ 
++    /// The field `name` of `lhs`: a field access, or `@field` with the name written out, which is
++    /// the same access. `at` is where it is reported, `end` the last token of the access, which
++    /// a further field such as `std.fs.path` follows.
++    fn checkField(c: *Checker, lhs: Ast.Node.Index, name: []const u8, at: Ast.TokenIndex, end: Ast.TokenIndex) !void {
++        if (c.isStd(lhs)) {
++            if (std.mem.eql(u8, name, "log")) try c.report(.print_or_log, at);
++            for (io_parts) |part| {
++                if (std.mem.eql(u8, name, part)) try c.report(.io_import, at);
++            }
++            for (os_parts) |part| {
++                if (std.mem.eql(u8, name, part)) try c.report(.direct_os_call, at);
++            }
++            if (std.mem.eql(u8, name, "fs") and !c.nextFieldIsOneOf(end, &.{"path"})) try c.report(.direct_os_call, at);
++            if (std.mem.eql(u8, name, "Io") and !c.nextFieldIsOneOf(end, &io_in_memory)) try c.report(.direct_os_call, at);
++        }
++        if (c.namesSys(lhs)) {
++            const allowed = for (sys_allowed) |a| {
++                if (std.mem.eql(u8, name, a)) break true;
++            } else if (std.mem.eql(u8, name, "real"))
++                c.isDefaultMachine(end) or c.inRealMachineTwin(end)
++            else
++                std.mem.eql(u8, name, "Wake") and std.mem.eql(u8, c.path, server_file);
++            if (!allowed) try c.report(.direct_os_call, at);
++        }
++        for (real_machine_calls) |call| {
++            if (!std.mem.eql(u8, name, call[1])) continue;
++            const owner = c.lastName(c.unwrap(lhs)) orelse continue;
++            if (std.mem.eql(u8, owner, call[0])) try c.report(.direct_os_call, at);
++        }
++        // `std.debug.print`, or `debug.print` through a name given to `std.debug`; and every stop
++        // of `std.debug` the same way: `panic`, `panicExtra` and their kin.
++        if (c.lastName(c.unwrap(lhs))) |owner| if (std.mem.eql(u8, owner, "debug")) {
++            if (std.mem.eql(u8, name, "print")) try c.report(.print_or_log, at);
++            if (std.mem.startsWith(u8, name, "panic")) try c.report(.panic, at);
++        };
++        // `std.math.lossyCast`: a cast that saturates.
++        if (std.mem.eql(u8, name, "lossyCast") and !c.may_cast) if (c.lastName(c.unwrap(lhs))) |owner| if (std.mem.eql(u8, owner, "math")) {
++            try c.report(.saturating_arithmetic, at);
++        };
++        // `std.meta.eql` or `meta.eql`, called or named: a tag compared as a value.
++        if (std.mem.eql(u8, name, "eql") and c.lastName(c.unwrap(lhs)) != null and
++            std.mem.eql(u8, c.lastName(c.unwrap(lhs)).?, "meta"))
++        {
++            try c.report(.meta_eql, at);
++        }
++    }
++
++    /// Whether `node` is `@tagName` or `@errorName`: a tag's name as text.
++    fn isTagName(c: *const Checker, node: Ast.Node.Index) bool {
++        const n = c.unwrap(node);
++        switch (c.tree.nodeTag(n)) {
++            .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {},
++            else => return false,
++        }
++        const name = c.slice(c.tree.nodeMainToken(n));
++        return std.mem.eql(u8, name, "@tagName") or std.mem.eql(u8, name, "@errorName");
++    }
++
+     /// A `catch` names its failure and is a `switch` on that name.
+     fn checkCatch(c: *Checker, node: Ast.Node.Index) !void {
+         const tree = c.tree;
+@@ -706,6 +805,41 @@ const Checker = struct {
+         if (!c.isIdentifier(sw.ast.condition, c.slice(error_token))) return c.report(.catch_wildcard, error_token);
+     }
+ 
++    /// Whether `node` is the last statement of a function's body: what follows it is the
++    /// function's end.
++    fn endsFunction(c: *const Checker, node: Ast.Node.Index) bool {
++        const tree = c.tree;
++        for (0..tree.nodes.len) |i| {
++            const decl: Ast.Node.Index = @fromBackingInt(@intCast(i));
++            if (decl == .root or tree.nodeTag(decl) != .fn_decl) continue;
++            const body = tree.nodeData(decl).node_and_node[1];
++            var buf: [2]Ast.Node.Index = undefined;
++            const statements = tree.blockStatements(&buf, body) orelse continue;
++            if (statements.len > 0 and statements[statements.len - 1] == node) return true;
++        }
++        return false;
++    }
++
++    /// `orelse return;` written as an `if`: `if (x == null) return;`, which leaves the function
++    /// when a row looked for is missing as if it were not needed; and `if (find(...)) |row|`
++    /// with no `else` as the last statement of a function, which leaves it the same way. A
++    /// missing row that is right says so, in an `else` of its own.
++    fn checkIfMissing(c: *Checker, node: Ast.Node.Index) !void {
++        const tree = c.tree;
++        const full = tree.fullIf(node).?;
++        if (full.error_token != null or full.ast.else_expr != .none) return;
++        const cond = c.unwrap(full.ast.cond_expr);
++        if (full.payload_token == null) {
++            if (tree.nodeTag(cond) != .equal_equal) return;
++            const lhs, const rhs = tree.nodeData(cond).node_and_node;
++            if (!c.isIdentifier(c.unwrap(lhs), "null") and !c.isIdentifier(c.unwrap(rhs), "null")) return;
++            if (c.isBareReturn(full.ast.then_expr)) try c.report(.silent_orelse_return, full.ast.if_token);
++            return;
++        }
++        var buf: [1]Ast.Node.Index = undefined;
++        if (tree.fullCall(&buf, cond) != null and c.endsFunction(node)) try c.report(.silent_orelse_return, full.ast.if_token);
++    }
++
+     /// Whether `node` is `return;`, alone or as the one statement of a block.
+     fn isBareReturn(c: *const Checker, node: Ast.Node.Index) bool {
+         const tree = c.tree;
+@@ -783,6 +917,8 @@ const Checker = struct {
+             if (std.mem.eql(u8, name, w) and !c.may_cast) return c.report(.wrapping_arithmetic, main_token);
+         }
+         if (std.mem.eql(u8, name, "@cImport") or std.mem.eql(u8, name, "@extern")) try c.report(.direct_os_call, main_token);
++        // `@field(std, "posix")` is `std.posix`: held to what the field access is held to.
++        if (c.fieldBuiltin(node)) |access| try c.checkField(access[0], access[1], main_token, c.tree.lastToken(node));
+         if (std.mem.eql(u8, name, "@embedFile") or std.mem.eql(u8, name, "@cImport")) {
+             return c.report(.foreign_import, main_token);
+         }
+@@ -1001,6 +1137,7 @@ pub fn checkSourceWith(
+     defer c.inputs.deinit(gpa);
+     defer c.tag_consts.deinit(gpa);
+     defer c.input_types.deinit(gpa);
++    defer c.std_names.deinit(gpa);
+     for (tree.rootDecls()) |decl| {
+         switch (tree.nodeTag(decl)) {
+             .test_decl => try c.tests.append(gpa, .{ tree.firstToken(decl), tree.lastToken(decl) }),
+@@ -1575,6 +1712,98 @@ test "words in comments and strings are not code, and allowed forms pass" {
+     try testing.expectEqual(@as(usize, 0), findings.items.len);
+ }
+ 
++test "the forms close to a refused one, and not refused, pass" {
++    var findings = try findingsOf("state.zig",
++        \\const std = @import("std");
++        \\const zstd = std;
++        \\const Row = struct { id: u64, on: bool };
++        \\const E = enum { a, b };
++        \\fn find(rows: []Row, id: u64) ?*Row {
++        \\    for (rows) |*r| {
++        \\        if (r.id == id) return r;
++        \\    }
++        \\    return null;
++        \\}
++        \\// A missing row said in an `else`, and a row looked for with more to do after it.
++        \\fn stop(rows: []Row, id: u64) void {
++        \\    if (find(rows, id)) |row| {
++        \\        row.on = false;
++        \\    } else {
++        \\        // Gone since: nothing to stop.
++        \\    }
++        \\}
++        \\fn mark(rows: []Row, id: u64) u8 {
++        \\    if (find(rows, id)) |row| row.on = true;
++        \\    return 1;
++        \\}
++        \\// A missing row that is a failure, and a value compared with null to say so.
++        \\fn need(rows: []Row, id: u64) error{Missing}!void {
++        \\    if (find(rows, id) == null) return error.Missing;
++        \\}
++        \\fn present(rows: []Row, id: u64) bool {
++        \\    return find(rows, id) != null;
++        \\}
++        \\// A name looked up among the tags is no comparison with one of them.
++        \\fn named(name: []const u8) ?E {
++        \\    inline for (@typeInfo(E).@"enum".field_names) |field| {
++        \\        if (std.mem.eql(u8, name, field)) return @field(E, field);
++        \\    }
++        \\    return null;
++        \\}
++        \\fn same(a: E, name: []const u8) bool {
++        \\    return std.mem.eql(u8, @tagName(a), name);
++        \\}
++        \\// Bytes wiped, and a check that stops on a broken assumption.
++        \\fn wipe(x: *u64) void {
++        \\    std.crypto.secureZero(u8, std.mem.asBytes(x));
++        \\    zstd.debug.assert(x.* == 0);
++        \\}
++        \\const Plain = union { a: u8, b: u16 };
++        \\const Pair = extern struct { a: u32, b: u32 };
++        \\
++    );
++    defer findings.deinit(testing.allocator);
++    for (findings.items) |f| std.debug.print("unexpected: {s} at {d}\n", .{ @tagName(f.rule), f.line });
++    try testing.expectEqual(@as(usize, 0), findings.items.len);
++}
++
++test "std under another name, and a part of it through @field, are std" {
++    var findings = try findingsIn(.loop, "loop/x.zig",
++        \\const zstd = @import("std");
++        \\const again = zstd;
++        \\fn f(path: [:0]const u8) void {
++        \\    again.posix.unlink(path) catch |err| switch (err) {
++        \\        else => {},
++        \\    };
++        \\    _ = @field(again, "Thread");
++        \\    @field(zstd, "debug").print("x", .{});
++        \\}
++        \\
++    );
++    defer findings.deinit(testing.allocator);
++    var direct: usize = 0;
++    for (findings.items) |f| {
++        if (f.rule == .direct_os_call) direct += 1;
++    }
++    // `posix` and `Thread`; `debug.print` is a rule of the core, the protocol and the command.
++    try testing.expectEqual(@as(usize, 2), direct);
++
++    // What only makes a path or writes to memory, under any name of std and through `@field`.
++    var allowed = try findingsIn(.loop, "loop/x.zig",
++        \\const zstd = @import("std");
++        \\fn parts(buf: []u8) void {
++        \\    _ = zstd.fs.path.basename("a/b");
++        \\    _ = @field(zstd, "fs").path.basename("a/b");
++        \\    var w: zstd.Io.Writer = .fixed(buf);
++        \\    _ = &w;
++        \\}
++        \\
++    );
++    defer allowed.deinit(testing.allocator);
++    for (allowed.items) |f| std.debug.print("unexpected: {s} at {d}\n", .{ @tagName(f.rule), f.line });
++    try testing.expectEqual(@as(usize, 0), allowed.items.len);
++}
++
+ test "a comparison with a constant is not a tag comparison" {
+     var findings = try findingsOf("core.zig",
+         \\const Limits = struct {
+diff --git a/engine/src/core/core.zig b/engine/src/core/core.zig
+index 5deb1fde6..c0d1d403d 100644
+--- a/engine/src/core/core.zig
++++ b/engine/src/core/core.zig
+@@ -814,24 +814,25 @@ fn operationOfEffect(state: *const State, effect: ids.EffectId) ?usize {
+ 
+ fn driverResult(ctx: *Ctx, r: effects.DriverResult) Error!void {
+     const state = ctx.state;
+-    // A result for an effect no longer under way, or for another operation, changes nothing: a
+-    // driver may answer twice, or answer an engine that has since started again.
+-    const found = operationOfEffect(state, r.effect);
+-    if (found == null) return;
+-    const i = found.?;
+-    if (state.operations.items[i].id != r.op) return;
+-    const op = state.operations.items[i];
+-    state.operations.orderedRemove(i);
+-    if (op.holds()) |id| rowOf(&state.computers, id).op = null;
+-    const outcome: api.OperationOutcome = switch (r.outcome) {
+-        .ok => .done,
+-        .failed => |f| .{ .failed = f.code() },
+-    };
+-    try finish(ctx, &op.work, switch (r.outcome) {
+-        .ok => .done,
+-        .failed => .failed,
+-    });
+-    try emit(ctx, .{ .operation_finished = .{ .op = op.id, .outcome = outcome, .computer = op.computer() } });
++    if (operationOfEffect(state, r.effect)) |i| {
++        // A result for another operation than the one under way changes nothing.
++        if (state.operations.items[i].id != r.op) return;
++        const op = state.operations.items[i];
++        state.operations.orderedRemove(i);
++        if (op.holds()) |id| rowOf(&state.computers, id).op = null;
++        const outcome: api.OperationOutcome = switch (r.outcome) {
++            .ok => .done,
++            .failed => |f| .{ .failed = f.code() },
++        };
++        try finish(ctx, &op.work, switch (r.outcome) {
++            .ok => .done,
++            .failed => .failed,
++        });
++        try emit(ctx, .{ .operation_finished = .{ .op = op.id, .outcome = outcome, .computer = op.computer() } });
++    } else {
++        // A result for an effect no longer under way changes nothing: a driver may answer
++        // twice, or answer an engine that has since started again.
++    }
+ }
+ 
+ fn setComputerState(ctx: *Ctx, id: ids.ComputerId, to: api.ComputerState) Error!void {
+@@ -1019,9 +1020,7 @@ fn portOpened(ctx: *Ctx, port: ids.PortId, port_finished: bool, outcome: moves.O
+ fn observation(ctx: *Ctx, o: *const input.Observation) Error!void {
+     const state = ctx.state;
+     switch (o.*) {
+-        .link_requested => |*l| {
+-            // What a driver saw of a computer the engine no longer holds changes nothing.
+-            if (state_mod.indexOf(&state.computers, l.computer) == null) return;
++        .link_requested => |*l| if (state_mod.indexOf(&state.computers, l.computer) != null) {
+             if (state.links.isFull()) {
+                 // The oldest pending link makes room, and says so.
+                 const oldest = state.links.items[0].id;
+@@ -1038,12 +1037,11 @@ fn observation(ctx: *Ctx, o: *const input.Observation) Error!void {
+             };
+             state.links.appendAssumeCapacity(row);
+             try emit(ctx, .{ .link_requested = row });
++        } else {
++            // What a driver saw of a computer the engine no longer holds changes nothing.
+         },
+-        .port_finished => |ref| {
+-            // What a driver saw of a port the engine no longer holds changes nothing.
+-            const index = state_mod.indexOf(&state.ports, ref.port);
+-            if (index == null) return;
+-            const p = &state.ports.items[index.?];
++        .port_finished => |ref| if (state_mod.indexOf(&state.ports, ref.port)) |index| {
++            const p = &state.ports.items[index];
+             switch (p.kind) {
+                 .oneshot_callback => {},
+                 .forward => return,
+@@ -1062,6 +1060,8 @@ fn observation(ctx: *Ctx, o: *const input.Observation) Error!void {
+                     ctx.out.changed = true;
+                 },
+             }
++        } else {
++            // What a driver saw of a port the engine no longer holds changes nothing.
+         },
+     }
+ }

@@ -1,0 +1,13 @@
+ready
+conn 0: msg="fire: approve link 7"
+  A getpeereid        uid=501 gid=20
+  B LOCAL_PEERPID     pid=0 path=(no process: errno 3)
+  B' SecCode by pid   identifier=(error 100003)
+  C LOCAL_PEERTOKEN   FAILED pid=1 pidversion=16777216; csops_audittoken: No such process status=0x00000000 cdhash=0000000000000000
+  D SecCode by token  ERROR -67065
+conn 1: msg="exec: network set-mode open"
+  A getpeereid        uid=501 gid=20
+  B LOCAL_PEERPID     pid=63595 path=/bin/sleep
+  B' SecCode by pid   identifier=com.apple.sleep
+  C LOCAL_PEERTOKEN   ok pid=63595 pidversion=12545932; csops_audittoken: ok status=0x26011b11 cdhash=2064f1b246cddd7e
+  D SecCode by token  identifier=com.apple.sleep team=- cdhash=2064f1b246cddd7e flags=0x0 status=0x26011b11

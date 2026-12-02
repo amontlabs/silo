@@ -1,0 +1,22 @@
+[0/1] Planning build
+Test Suite 'All tests' started at 2026-12-01 21:13:07.997.
+Test Suite 'LibPackageTests.xctest' started at 2026-12-01 21:13:07.999.
+Test Suite 'XTests' started at 2026-12-01 21:13:07.999.
+Test Case '-[LibTests.XTests testExpected]' started.
+XCTExpectFailure: matcher accepted Assertion Failure at XCTests.swift:4: XCTAssertEqual failed: ("1") is not equal to ("2")
+XCTests.swift:4: Expected failure in -[LibTests.XTests testExpected]: XCTAssertEqual failed: ("1") is not equal to ("2")Reason: (known bug)
+Test Case '-[LibTests.XTests testExpected]' passed (0.921 seconds).
+Test Case '-[LibTests.XTests testPlain]' started.
+Test Case '-[LibTests.XTests testPlain]' passed (0.001 seconds).
+Test Suite 'XTests' passed at 2026-12-01 21:13:08.920.
+	 Executed 2 tests, with 0 failures (0 unexpected) in 0.921 (0.922) seconds
+Test Suite 'LibPackageTests.xctest' passed at 2026-12-01 21:13:08.920.
+	 Executed 2 tests, with 0 failures (0 unexpected) in 0.921 (0.922) seconds
+Test Suite 'All tests' passed at 2026-12-01 21:13:08.921.
+	 Executed 2 tests, with 0 failures (0 unexpected) in 0.921 (0.923) seconds
+◇ Test run started.
+↳ Testing Library Version: 1902
+↳ Target Platform: arm64e-apple-macos14.0
+◇ Test plain() started.
+✔ Test plain() passed after 0.001 seconds.
+✔ Test run with 1 test in 0 suites passed after 0.001 seconds.

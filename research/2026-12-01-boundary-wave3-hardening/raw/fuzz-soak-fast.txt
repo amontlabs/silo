@@ -1,0 +1,32 @@
+FAILED json at run 361: TestUnexpectedResult; the input is in soak-json.bin
+target        runs        seconds   runs a second
+json                  0        0.0            0  FAILED
+formats         5000000       20.6       242216
+events          5000000        9.1       546875
+frames          5000000        7.7       646727
+request         5000000       15.2       329291
+reply           5000000        7.3       681444
+decoders        5000000       11.3       440836
+clienthello     5000000        4.2      1178315
+quic            5000000        3.4      1450796
+config          5000000        9.6       519992
+total 45000000 runs, seed 20261203: a target FAILED, no leak
+       20.88 real        65.48 user         0.21 sys
+            22953984  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+                1604  page reclaims
+                   0  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   4  voluntary context switches
+               43030  involuntary context switches
+        843324196705  instructions retired
+        244466253547  cycles elapsed
+            21955112  peak memory footprint
+exit 1

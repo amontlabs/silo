@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wave5f <wave5f@localhost>
+Date: Wed, 2 Dec 2026 02:04:57 +0100
+Subject: [PATCH 18/20] Finding W5F-B1, UTF-16: zero bytes are dropped in the
+ reader's view, so a value in a reply written in UTF-16 or UTF-32 is found
+
+---
+ src/escaped.zig  |  1 +
+ src/unescape.zig | 20 ++++++++++++++++++++
+ 2 files changed, 21 insertions(+)
+
+diff --git a/research/2026-11-30-boundary-tls-parsers-secrets/src/escaped.zig b/research/2026-11-30-boundary-tls-parsers-secrets/src/escaped.zig
+index 2d86ae5..be81751 100644
+--- a/research/2026-11-30-boundary-tls-parsers-secrets/src/escaped.zig
++++ b/research/2026-11-30-boundary-tls-parsers-secrets/src/escaped.zig
+@@ -21,6 +21,7 @@
+ //! `\n` or `%2F` in it, written once, reads back whole in the first view only. HTML references
+ //! are read as the HTML standard reads them: any number of digits, `;` optional after a number,
+ //! and the standard's names for ASCII punctuation (`&sol;`, `&plus;`, `&equals;` and others).
++//! Zero bytes are dropped, so text in UTF-16 or UTF-32 reads as its ASCII.
+ //!
+ //! `+` is not read as a space: base64 values hold `+`. A value with a space is searched with its
+ //! spaces written `+` as one more form (`forms.zig`).
+diff --git a/research/2026-11-30-boundary-tls-parsers-secrets/src/unescape.zig b/research/2026-11-30-boundary-tls-parsers-secrets/src/unescape.zig
+index db53a1c..ed4304a 100644
+--- a/research/2026-11-30-boundary-tls-parsers-secrets/src/unescape.zig
++++ b/research/2026-11-30-boundary-tls-parsers-secrets/src/unescape.zig
+@@ -192,6 +192,9 @@ pub const Unescaper = struct {
+     /// One escape at the start of `b`, as a single reader reads it.
+     fn escape1(b: []const u8, lines: bool, final: bool) Step {
+         switch (b[0]) {
++            // Text in UTF-16 or UTF-32 holds ASCII as its byte and zeros: dropped, the view reads
++            // it as a reader told its charset does. No text a person writes holds a zero byte.
++            0 => return .{ .drop = .{ .n = 1, .newline = false } },
+             '\r', '\n' => if (lines) return .{ .drop = .{ .n = 1, .newline = b[0] == '\n' } },
+             '%' => {
+                 if (b.len < 3) return .more;
+@@ -391,3 +394,20 @@ test "without nest the view is one reader's: a value with an escape's letters in
+     viewOf(text, 1, &two);
+     try testing.expect(std.mem.find(u8, two.out.items, "ab\\ncd%2F") == null);
+ }
++
++test "text in UTF-16 or UTF-32 reads as its ASCII in the view" {
++    const cases = [_]struct { []const u8, []const u8 }{
++        .{ "\xff\xfek\x00e\x00y\x00=\x00a\x00/\x00b\x00", "\xff\xfekey=a/b" },
++        // An escape written in UTF-16 is not read: its bytes are not next to each other.
++        .{ "\x00k\x00e\x00y\x00%\x002\x00F", "key%2F" },
++        .{ "k\x00\x00\x00e\x00\x00\x00y\x00\x00\x00", "key" },
++    };
++    for (cases) |case| {
++        for ([_]usize{ 1, 3, 64 }) |piece| {
++            var c: Collect = .{};
++            defer c.deinit();
++            viewOf(case[0], piece, &c);
++            try testing.expectEqualStrings(case[1], c.out.items);
++        }
++    }
++}

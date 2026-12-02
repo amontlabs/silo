@@ -1,0 +1,24 @@
+# libkrun 715c1c98 + the 15 patches of 2026-11-30-vsock-soak-and-patches (f99deeb4), this Mac (macOS 26.5,
+# Apple silicon), 1 December 2026. For each variant: wave2_poc.rs appended to worker.rs, then
+#   cargo test -p krun-devices --features blk,net block::worker -- --nocapture --test-threads=1
+# f99deeb4: the series as written. readback: + Track 7's fix-report-written.diff. bounce: + fix-bounce-buffer.diff.
+# 21 tests per variant: the series' 18 of block::worker and the 3 of wave2_poc.rs.
+
+######## variant f99deeb4
+W2 aliasing: 67108864 bytes reported for a 64 MiB request, largest piece 67108864 bytes
+thread 'virtio::block::worker::wave2_poc::w2_hook_buffer_is_bounded_with_aliased_descriptors' panicked
+W2 double fetch: 291 of 300 writes gave the hook bytes that are not on the disk
+thread 'virtio::block::worker::wave2_poc::w2_hook_bytes_are_on_disk_while_the_guest_rewrites_its_buffer' panicked
+W2 second writer: 0 of 300 writes gave the hook bytes another write put there
+test result: FAILED. 19 passed; 2 failed; 0 ignored; 0 measured; 144 filtered out; finished in 10.98s
+######## variant readback
+W2 aliasing: 67108864 bytes reported for a 64 MiB request, largest piece 1048576 bytes
+W2 double fetch: 0 of 300 writes gave the hook bytes that are not on the disk
+W2 second writer: 45 of 300 writes gave the hook bytes another write put there
+thread 'virtio::block::worker::wave2_poc::w2_hook_bytes_are_the_requests_with_a_second_writer' panicked
+test result: FAILED. 20 passed; 1 failed; 0 ignored; 0 measured; 144 filtered out; finished in 5.55s
+######## variant bounce
+W2 aliasing: 67108864 bytes reported for a 64 MiB request, largest piece 1048576 bytes
+W2 double fetch: 0 of 300 writes gave the hook bytes that are not on the disk
+W2 second writer: 0 of 300 writes gave the hook bytes another write put there
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 144 filtered out; finished in 13.17s

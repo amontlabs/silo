@@ -1,0 +1,30 @@
+ready
+A getpeereid                                 n=1000  p50=    1.9 us  p95=    3.4 us  p99=   10.8 us  max=    32.9 us
+B LOCAL_PEERPID + proc_pidpath               n=1000  p50=    5.0 us  p95=   10.5 us  p99=   18.2 us  max=   141.0 us
+C LOCAL_PEERTOKEN + csops_audittoken x2      n=1000  p50=    2.5 us  p95=    3.9 us  p99=   11.2 us  max=    98.9 us
+D SecCodeCopyGuest(audit) + SigningInfo      n=1000  p50=  251.8 us  p95=  416.7 us  p99=  666.5 us  max=  2001.0 us
+V SecCodeCheckValidity(requirement)          n=1000  p50=   44.3 us  p95=   65.7 us  p99=  134.2 us  max=   456.9 us
+total A..V per connection                    n=1000  p50=  304.4 us  p95=  501.5 us  p99=  722.4 us  max=  2043.3 us
+lookup failures: csops_audittoken=0 SecCode=0 of 1000
+ready
+A getpeereid                                 n=200  p50=    3.2 us  p95=   12.2 us  p99=   15.8 us  max=    17.2 us
+B LOCAL_PEERPID + proc_pidpath               n=200  p50=    9.0 us  p95=   14.3 us  p99=   22.8 us  max=    23.2 us
+C LOCAL_PEERTOKEN + csops_audittoken x2      n=200  p50=    3.9 us  p95=    4.8 us  p99=   18.4 us  max=    29.4 us
+D SecCodeCopyGuest(audit) + SigningInfo      n=200  p50= 2015.4 us  p95= 3416.6 us  p99= 5431.0 us  max=  5826.8 us
+V SecCodeCheckValidity(requirement)          n=200  p50=   43.8 us  p95=   71.2 us  p99=  176.0 us  max=   178.4 us
+total A..V per connection                    n=200  p50= 2076.5 us  p95= 3481.1 us  p99= 5501.9 us  max=  5871.5 us
+lookup failures: csops_audittoken=0 SecCode=0 of 200
+ready
+A getpeereid                                 n=200  p50=    2.9 us  p95=    5.6 us  p99=   15.7 us  max=    97.1 us
+B LOCAL_PEERPID + proc_pidpath               n=200  p50=    9.0 us  p95=   15.3 us  p99=   46.5 us  max=    52.0 us
+C LOCAL_PEERTOKEN + csops_audittoken x2      n=200  p50=    4.0 us  p95=    5.1 us  p99=   15.3 us  max=    88.5 us
+D SecCodeCopyGuest(audit) + SigningInfo      n=200  p50=  363.7 us  p95=  565.5 us  p99= 2195.2 us  max=  2440.1 us
+V SecCodeCheckValidity(requirement)          n=200  p50=   38.5 us  p95=   74.4 us  p99=  120.8 us  max=   121.1 us
+total A..V per connection                    n=200  p50=  439.5 us  p95=  637.8 us  p99= 2279.5 us  max=  2543.3 us
+lookup failures: csops_audittoken=0 SecCode=0 of 200
+ready
+A getpeereid                                 n=200  p50=    4.4 us  p95=    5.4 us  p99=   15.4 us  max=    70.8 us
+B LOCAL_PEERPID + proc_pidpath               n=200  p50=    4.3 us  p95=    6.2 us  p99=   36.6 us  max=    42.4 us
+C LOCAL_PEERTOKEN + csops_audittoken x2      n=200  p50=    1.4 us  p95=    1.9 us  p99=   11.5 us  max=    17.8 us
+total A..V per connection                    n=200  p50=   77.5 us  p95=  134.5 us  p99=  225.6 us  max=  1687.5 us
+lookup failures: csops_audittoken=199 SecCode=200 of 200

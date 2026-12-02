@@ -1,0 +1,70 @@
+diff --git a/pkg/services/dns/dns.go b/pkg/services/dns/dns.go
+index 125208c5..59d68857 100644
+--- a/pkg/services/dns/dns.go
++++ b/pkg/services/dns/dns.go
+@@ -46,11 +46,25 @@ type dnsHandler struct {
+ 	refuseUpstream bool
+ }
+ 
++// MaxUpstreamLookups bounds the queries being answered at once. Each may wait
++// on the upstream, holding a host socket for every query Go's resolver sends
++// (A and AAAA together), for its whole timeout: past the bound, a query is
++// answered SERVFAIL at once.
++const MaxUpstreamLookups = 128
++
++var lookupSlots = make(chan struct{}, MaxUpstreamLookups)
++
+ func (h *dnsHandler) handle(w dns.ResponseWriter, r *dns.Msg, responseMessageSize int) {
+ 	m := new(dns.Msg)
+ 	m.SetReply(r)
+ 	m.RecursionAvailable = true
+-	h.addAnswers(m)
++	select {
++	case lookupSlots <- struct{}{}:
++		h.addAnswers(m)
++		<-lookupSlots
++	default:
++		m.Rcode = dns.RcodeServerFailure
++	}
+ 	edns0 := r.IsEdns0()
+ 	if edns0 != nil {
+ 		responseMessageSize = int(edns0.UDPSize())
+diff --git a/pkg/services/forwarder/icmp.go b/pkg/services/forwarder/icmp.go
+index 99130103..6ba29629 100644
+--- a/pkg/services/forwarder/icmp.go
++++ b/pkg/services/forwarder/icmp.go
+@@ -15,6 +15,11 @@ type Forwarder struct {
+ 	stack   *stack.Stack
+ }
+ 
++// MaxPingsInFlight bounds the guest's pings waiting for a reply on the host.
++const MaxPingsInFlight = 64
++
++var pingSlots = make(chan struct{}, MaxPingsInFlight)
++
+ func ICMP(s *stack.Stack, nat map[tcpip.Address]tcpip.Address, natLock *sync.Mutex, ec2MetadataAccess bool, filter func(types.DialRequest) error) *Forwarder {
+ 	return NewForwarder(s, func(r *ICMPForwarderRequest) {
+ 		localAddress := r.ID().LocalAddress
+@@ -60,8 +65,20 @@ func ICMP(s *stack.Stack, nat map[tcpip.Address]tcpip.Address, natLock *sync.Mut
+ 			return
+ 		}
+ 
+-		// This is a PING request - forward it using unprivileged ICMP sockets
+-		go handlePingRequest(s, r, localAddress, icmpHeader, pkt)
++		// This is a PING request - forward it using unprivileged ICMP sockets.
++		// Each holds a host socket and a goroutine until its reply or 5 s: past
++		// MaxPingsInFlight, a ping is dropped as a lost packet.
++		select {
++		case pingSlots <- struct{}{}:
++		default:
++			log.Debugf("ping to %s dropped: %d pings already in flight", localAddress, MaxPingsInFlight)
++			pkt.DecRef()
++			return
++		}
++		go func() {
++			defer func() { <-pingSlots }()
++			handlePingRequest(s, r, localAddress, icmpHeader, pkt)
++		}()
+ 	})
+ }
+ 

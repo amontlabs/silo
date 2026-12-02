@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wave3d <wave3d@localhost>
+Date: Tue, 1 Dec 2026 22:59:20 +0100
+Subject: [PATCH 03/14] Net-new: search the coded bytes as they came too (gzip
+ header fields, zstd skippable frames, brotli metadata)
+
+---
+ src/boundary.zig | 13 ++++++++++++-
+ src/guard.zig    | 17 +++++++++++++++--
+ 2 files changed, 27 insertions(+), 3 deletions(-)
+
+diff --git a/research/2026-11-30-boundary-tls-parsers-secrets/src/boundary.zig b/research/2026-11-30-boundary-tls-parsers-secrets/src/boundary.zig
+index 65a51e2..42b111c 100644
+--- a/research/2026-11-30-boundary-tls-parsers-secrets/src/boundary.zig
++++ b/research/2026-11-30-boundary-tls-parsers-secrets/src/boundary.zig
+@@ -1048,6 +1048,7 @@ const Exchange = struct {
+                 .held_too_much => return self.cut("held-too-much"),
+                 .cut => |why| {
+                     self.noteRemovals(&relay.g.det.found, "body");
++                    self.noteRemovals(&relay.g.raw.found, "body-as-sent");
+                     return self.cut(switch (why) {
+                         .value_found => "value-in-a-compressed-reply",
+                         .not_decodable => "not-what-its-coding-says",
+@@ -1110,13 +1111,23 @@ const Exchange = struct {
+         var removals: redact.Removals = .{};
+         redact.redactWhole(gpa, &hs.set, plain_list.items, &removals) catch return self.cut("out-of-memory");
+         to_body.plain(plain_list.items);
++        // The bytes as they came are searched too: what the decoder stepped over reaches the
++        // program as it is. Written again from the decoded body, they are gone.
++        var wire_found: redact.Removals = .{};
++        {
++            var det = redact.Detector.init(gpa, &hs.set) catch return self.cut("out-of-memory");
++            defer det.deinit(gpa);
++            det.feed(wire);
++            wire_found = det.found;
++        }
+         const keep = !response.fields.connection_close;
+-        if (removals.count() == 0) {
++        if (removals.count() == 0 and wire_found.count() == 0) {
+             try client.writeAll(head, idle_ms);
+             try client.writeAll(wire, idle_ms);
+             return keep;
+         }
+         self.noteRemovals(&removals, "body");
++        self.noteRemovals(&wire_found, "body-as-sent");
+         const again = stored.encode(gpa, coding, plain_list.items) catch return self.cut("out-of-memory");
+         defer gpa.free(again);
+         // The head, with the new length in place of the old.
+diff --git a/research/2026-11-30-boundary-tls-parsers-secrets/src/guard.zig b/research/2026-11-30-boundary-tls-parsers-secrets/src/guard.zig
+index 6fb66ae..4192e42 100644
+--- a/research/2026-11-30-boundary-tls-parsers-secrets/src/guard.zig
++++ b/research/2026-11-30-boundary-tls-parsers-secrets/src/guard.zig
+@@ -28,6 +28,11 @@ pub const Cut = enum { none, value_found, not_decodable, too_large };
+ pub const Guard = struct {
+     dec: decode.Decoder,
+     det: redact.Detector,
++    /// The same search over the bytes as they came, before decoding. A coding carries bytes its
++    /// decoder steps over (a gzip name, comment or extra field, a zstd skippable frame, brotli
++    /// metadata) and bytes it stores as they are (a zstd raw block or raw literals). A program
++    /// reads them all; none of them reaches `det`.
++    raw: redact.Detector,
+     scratch: []u8,
+     cut: Cut = .none,
+ 
+@@ -38,14 +43,17 @@ pub const Guard = struct {
+         errdefer dec.deinit();
+         var det = try redact.Detector.init(gpa, set);
+         errdefer det.deinit(gpa);
++        var raw = try redact.Detector.init(gpa, set);
++        errdefer raw.deinit(gpa);
+         const scratch = try gpa.alloc(u8, scratch_len);
+-        return .{ .dec = dec, .det = det, .scratch = scratch };
++        return .{ .dec = dec, .det = det, .raw = raw, .scratch = scratch };
+     }
+ 
+     pub fn deinit(g: *Guard, gpa: std.mem.Allocator) void {
+         // The decoded copy may hold a value.
+         std.crypto.secureZero(u8, g.scratch);
+         gpa.free(g.scratch);
++        g.raw.deinit(gpa);
+         g.det.deinit(gpa);
+         g.dec.deinit();
+         g.* = undefined;
+@@ -55,6 +63,11 @@ pub const Guard = struct {
+     /// goes to `sink.plain(bytes)`, for whoever reads the reply's content.
+     pub fn content(g: *Guard, bytes: []const u8, sink: anytype) void {
+         if (g.cut != .none) return;
++        g.raw.feed(bytes);
++        if (g.raw.found.count() > 0) {
++            g.cut = .value_found;
++            return;
++        }
+         var tee: Tee(@TypeOf(sink)) = .{ .det = &g.det, .sink = sink };
+         g.dec.feed(bytes, g.scratch, &tee) catch |err| {
+             g.cut = switch (err) {
+@@ -79,7 +92,7 @@ pub const Guard = struct {
+ 
+     pub fn verdict(g: *const Guard) Verdict {
+         if (g.cut != .none) return .cut;
+-        return if (g.det.pending()) .hold else .forward;
++        return if (g.det.pending() or g.raw.pending()) .hold else .forward;
+     }
+ 
+     /// The reply's content ended. What was held goes on, unless the reply is cut. A coded stream

@@ -1,0 +1,59 @@
+diff --git a/app/Tests/SiloAppTests/ReceiptCutTests.swift b/app/Tests/SiloAppTests/ReceiptCutTests.swift
+index 1859374b8..60402b74b 100644
+--- a/app/Tests/SiloAppTests/ReceiptCutTests.swift
++++ b/app/Tests/SiloAppTests/ReceiptCutTests.swift
+@@ -218,3 +218,54 @@ import Testing
+         #expect(ReceiptCut.origin(record: RecordLog()) == .unknown)
+     }
+ }
++
++extension ReceiptCutTests.Builder {
++    /// A checkpoint taken, its line naming its parent as the engine writes it.
++    mutating func taken(_ cp: UInt64, parent: UInt64?) {
++        add("computer_checkpoint", ["checkpoint": cp, "parent": Wire.null(parent), "taken": true])
++    }
++
++    /// A checkpoint gone back to, its line naming where the computer was.
++    mutating func wentBack(_ cp: UInt64, from parent: UInt64) {
++        add("computer_checkpoint", ["checkpoint": cp, "parent": parent, "taken": false])
++    }
++}
++
++/// Main takes #1, works, is saved as #2 before a restore, goes back to #1, works, takes #3: #3's
++/// line names #1 as its parent, and the work before the restore is on no way to #3.
++@Suite struct ReceiptCutAcrossRestoreTests {
++    static func record() -> (logs: [UInt64: RecordLog], origins: [UInt64: ReceiptCut.Origin]) {
++        var a = ReceiptCutTests.Builder(1)
++        a.added()
++        a.taken(1, parent: nil)     // seq 2
++        a.work()                    // seq 3: the branch the restore leaves
++        a.taken(2, parent: 1)       // seq 4: saved before the restore
++        a.wentBack(1, from: 2)      // seq 5
++        a.work()                    // seq 6
++        a.taken(3, parent: 1)       // seq 7
++        return ([1: a.log], [1: .setUp])
++    }
++
++    static func holdsBranchLeft(_ outcome: ReceiptCut.Outcome) -> Bool {
++        guard case .cut(let cut) = outcome else { return false }
++        let log = record().logs[1]!
++        return log.lines.filter { $0.seq == 3 || $0.seq == 4 }.contains { line in cut.segments.contains { $0.contains(line) } }
++    }
++
++    @Test func theReceiptAClickOnACheckpointOpensHoldsNothingOfTheBranchLeft() {
++        let (logs, origins) = Self.record()
++        let outcome = ReceiptCutTests.cut(ReceiptSpan(endingAt: 3), of: 1, logs: logs, origins: origins)
++        #expect(!Self.holdsBranchLeft(outcome), "\(outcome)")
++    }
++
++    @Test func aReceiptFromTheCheckpointGoneBackToHoldsNothingOfTheBranchLeft() {
++        let (logs, origins) = Self.record()
++        let outcome = ReceiptCutTests.cut(ReceiptSpan(from: 1, to: 3), of: 1, logs: logs, origins: origins)
++        #expect(!Self.holdsBranchLeft(outcome), "\(outcome)")
++    }
++
++    @Test func noReceiptRunsFromACheckpointNotOnTheWay() {
++        let (logs, origins) = Self.record()
++        #expect(ReceiptCutTests.cut(ReceiptSpan(from: 2, to: 3), of: 1, logs: logs, origins: origins) == .notOnTheWay)
++    }
++}

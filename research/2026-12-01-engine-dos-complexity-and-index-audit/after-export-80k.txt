@@ -1,0 +1,4 @@
+render markdown, 1 hosts                           25.3 ms       0.00 MiB  
+render jsonl, 1 hosts                              23.2 ms       0.00 MiB  
+render markdown, 80000 hosts                       41.8 ms       8.68 MiB  
+render jsonl, 80000 hosts                          39.9 ms      11.94 MiB  

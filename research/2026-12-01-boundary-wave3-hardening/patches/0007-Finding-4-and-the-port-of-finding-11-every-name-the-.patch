@@ -1,0 +1,219 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wave3d <wave3d@localhost>
+Date: Tue, 1 Dec 2026 23:08:43 +0100
+Subject: [PATCH 07/14] Finding 4 and the port of finding 11: every name the
+ boundary resolves is held to the private-address rule, looked up once and
+ connected to as checked; the asked port is kept
+
+---
+ src/boundary.zig | 30 +++++++++++++----
+ src/core.zig     |  2 ++
+ src/net.zig      | 86 ++++++++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 111 insertions(+), 7 deletions(-)
+
+diff --git a/research/2026-11-30-boundary-tls-parsers-secrets/src/boundary.zig b/research/2026-11-30-boundary-tls-parsers-secrets/src/boundary.zig
+index 9f25893..7e799ee 100644
+--- a/research/2026-11-30-boundary-tls-parsers-secrets/src/boundary.zig
++++ b/research/2026-11-30-boundary-tls-parsers-secrets/src/boundary.zig
+@@ -213,8 +213,8 @@ fn readHandoff(fd: net.Fd) ?net.Address {
+     return .{ .ip = @bitCast(body[4..8].*), .port = std.mem.readInt(u16, body[10..12], .big) };
+ }
+ 
+-/// Reads `CONNECT host:port`, answers it, and returns the name it gave.
+-fn readConnect(fd: net.Fd, name_buf: []u8) ?[]const u8 {
++/// Reads `CONNECT host:port`, answers it, and returns the name and the port it gave.
++fn readConnect(fd: net.Fd, name_buf: []u8, port: *u16) ?[]const u8 {
+     var s: net.Stream = .{ .fd = fd };
+     var buf: [4096]u8 = undefined;
+     var got: usize = 0;
+@@ -232,6 +232,8 @@ fn readConnect(fd: net.Fd, name_buf: []u8) ?[]const u8 {
+     if (!std.mem.eql(u8, method, "CONNECT")) return null;
+     const colon = std.mem.findScalarLast(u8, target, ':') orelse return null;
+     if (colon > name_buf.len) return null;
++    port.* = std.fmt.parseInt(u16, target[colon + 1 ..], 10) catch return null;
++    if (port.* == 0) return null;
+     s.writeAll("HTTP/1.1 200 Connection established\r\n\r\n", handshake_ms) catch return null;
+     @memcpy(name_buf[0..colon], target[0..colon]);
+     return name_buf[0..colon];
+@@ -241,17 +243,19 @@ pub fn serve(shared: *Shared, fd: net.Fd, way: Way) void {
+     var name_buf: [256]u8 = undefined;
+     var asked: ?net.Address = null;
+     var named: ?[]const u8 = null;
++    var port: u16 = 443;
+     switch (way) {
+         .handoff => asked = readHandoff(fd) orelse {
+             net.close(fd);
+             return;
+         },
+-        .connect => named = readConnect(fd, &name_buf) orelse {
++        .connect => named = readConnect(fd, &name_buf, &port) orelse {
+             net.close(fd);
+             return;
+         },
+     }
+-    var conn: Connection = .{ .shared = shared, .id = shared.next_id.fetchAdd(1, .monotonic), .client = .{ .fd = fd }, .asked = asked, .named = named };
++    if (asked) |a| port = a.port;
++    var conn: Connection = .{ .shared = shared, .id = shared.next_id.fetchAdd(1, .monotonic), .client = .{ .fd = fd }, .asked = asked, .named = named, .port = port };
+     conn.run();
+ }
+ 
+@@ -262,6 +266,8 @@ const Connection = struct {
+     upstream: net.Stream = .{ .fd = -1 },
+     asked: ?net.Address,
+     named: ?[]const u8,
++    /// The port the computer asked for, by the network stack or by `CONNECT`: the port reached.
++    port: u16,
+     host_buf: [254]u8 = undefined,
+     host: []const u8 = "",
+ 
+@@ -345,14 +351,24 @@ const Connection = struct {
+             self.refuse("host-not-on-the-list", clienthello.alert_access_denied, &hello);
+             return;
+         }
+-        // The address is the one the boundary finds for the name, whatever the computer asked for.
++        // The address is the one the boundary finds for the name, whatever the computer asked for,
++        // on the port it asked for. The name is looked up once, the answer checked, and that
++        // address is the one connected to: an answer that changes between two lookups gains
++        // nothing.
+         var host_z: [255]u8 = undefined;
+         @memcpy(host_z[0..self.host.len], self.host);
+         host_z[self.host.len] = 0;
+-        const address = cfg.addressOf(self.host) orelse net.resolve(host_z[0..self.host.len :0], 443) orelse {
++        const named = cfg.addressOf(self.host);
++        const address = named orelse net.resolve(host_z[0..self.host.len :0], self.port) orelse {
+             self.refuse("name-not-found", clienthello.alert_unrecognized_name, &hello);
+             return;
+         };
++        // A name is held to the rule the network stack holds an address to: what a rule names is
++        // reached, and nothing else on the Mac or on its networks (`device-out-of-reach`).
++        if (named == null and !net.isPublic(address)) {
++            self.refuse("name-is-a-private-address", clienthello.alert_access_denied, &hello);
++            return;
++        }
+         if (!cfg.isRead(self.host)) {
+             if (hello.has_ech and cfg.mode == .limited and cfg.ech == .refuse) {
+                 self.refuse("encrypted-server-name", clienthello.alert_access_denied, &hello);
+@@ -756,7 +772,7 @@ const Exchange = struct {
+         self.requests += 1;
+         const head = self.cbuf[0..head_len];
+         var request: http1.Request = undefined;
+-        request.parse(head, self.conn.host, 443) catch |err| {
++        request.parse(head, self.conn.host, self.conn.port) catch |err| {
+             self.note("\"request-refused\",\"why\":\"{s}\"", .{http1.refusalName(err)});
+             self.answer("400 Bad Request", http1.refusalName(err));
+             return false;
+diff --git a/research/2026-11-30-boundary-tls-parsers-secrets/src/core.zig b/research/2026-11-30-boundary-tls-parsers-secrets/src/core.zig
+index 6f815c5..4eb5aa5 100644
+--- a/research/2026-11-30-boundary-tls-parsers-secrets/src/core.zig
++++ b/research/2026-11-30-boundary-tls-parsers-secrets/src/core.zig
+@@ -25,6 +25,7 @@ pub const record = @import("record.zig");
+ pub const config = @import("config.zig");
+ pub const quic = @import("quic.zig");
+ pub const zstd_blocks = @import("zstd_blocks.zig");
++pub const net = @import("net.zig");
+ 
+ test {
+     _ = forms;
+@@ -52,4 +53,5 @@ test {
+     _ = config;
+     _ = quic;
+     _ = zstd_blocks;
++    _ = net;
+ }
+diff --git a/research/2026-11-30-boundary-tls-parsers-secrets/src/net.zig b/research/2026-11-30-boundary-tls-parsers-secrets/src/net.zig
+index 26dca68..4a752c0 100644
+--- a/research/2026-11-30-boundary-tls-parsers-secrets/src/net.zig
++++ b/research/2026-11-30-boundary-tls-parsers-secrets/src/net.zig
+@@ -76,6 +76,92 @@ pub const Address = struct {
+     }
+ };
+ 
++/// Whether a computer may reach `a` by a name it gives: not this Mac, and not a network set aside
++/// for private, shared, link-local, documentation, benchmarking, multicast or future use
++/// (RFC 6890 and IANA's special-purpose registry). A name whose answer is such an address does
++/// not open it (`device-out-of-reach`); only a rule that names the host does.
++pub fn isPublic(a: Address) bool {
++    return isPublicV4(std.mem.bigToNative(u32, a.ip));
++}
++
++fn isPublicV4(ip: u32) bool {
++    const nets = [_]struct { u32, u6 }{
++        .{ 0x00000000, 8 }, // "this network"
++        .{ 0x0A000000, 8 }, // private
++        .{ 0x64400000, 10 }, // shared address space (carrier-grade NAT)
++        .{ 0x7F000000, 8 }, // loopback
++        .{ 0xA9FE0000, 16 }, // link-local, cloud metadata
++        .{ 0xAC100000, 12 }, // private
++        .{ 0xC0000000, 24 }, // IETF protocol assignments
++        .{ 0xC0000200, 24 }, // documentation
++        .{ 0xC0586300, 24 }, // 6to4 relay
++        .{ 0xC0A80000, 16 }, // private
++        .{ 0xC6120000, 15 }, // benchmarking
++        .{ 0xC6336400, 24 }, // documentation
++        .{ 0xCB007100, 24 }, // documentation
++        .{ 0xE0000000, 4 }, // multicast
++        .{ 0xF0000000, 4 }, // reserved, and the broadcast address
++    };
++    for (nets) |n| {
++        if ((ip ^ n[0]) >> @intCast(32 - @as(u6, n[1])) == 0) return false;
++    }
++    return true;
++}
++
++/// The same rule for an IPv6 address, in network byte order. The boundary resolves IPv4 only
++/// today; this is the rule its IPv6 must keep. An address that carries an IPv4 one (mapped,
++/// NAT64, 6to4) is held to the IPv4 rule for the address it carries.
++pub fn isPublic6(a: [16]u8) bool {
++    const hi = std.mem.readInt(u128, &a, .big);
++    const v4: u32 = @truncate(hi);
++    // ::/128, ::1/128, and ::/96 (IPv4-compatible, deprecated).
++    if (hi >> 32 == 0) return false;
++    // ::ffff:0:0/96, IPv4-mapped.
++    if (hi >> 32 == 0xffff) return isPublicV4(v4);
++    // 64:ff9b::/96, NAT64: the address it reaches is the IPv4 one it carries.
++    if (hi >> 32 == 0x0064ff9b_00000000_00000000) return isPublicV4(v4);
++    // 2002::/16, 6to4: the IPv4 address is in bits 16 to 48.
++    if (hi >> 112 == 0x2002) return isPublicV4(@truncate(hi >> 80));
++    const nets = [_]struct { u128, u7 }{
++        .{ 0x0064ff9b_0001_0000_0000_0000_0000_0000, 48 }, // NAT64 for local use
++        .{ 0x0100_0000_0000_0000_0000_0000_0000_0000, 64 }, // discard
++        .{ 0x2001_0000_0000_0000_0000_0000_0000_0000, 23 }, // IETF protocol assignments, Teredo
++        .{ 0x2001_0db8_0000_0000_0000_0000_0000_0000, 32 }, // documentation
++        .{ 0x3fff_0000_0000_0000_0000_0000_0000_0000, 20 }, // documentation
++        .{ 0x5f00_0000_0000_0000_0000_0000_0000_0000, 16 }, // segment routing
++        .{ 0xfc00_0000_0000_0000_0000_0000_0000_0000, 7 }, // unique local
++        .{ 0xfe80_0000_0000_0000_0000_0000_0000_0000, 10 }, // link-local
++        .{ 0xfec0_0000_0000_0000_0000_0000_0000_0000, 10 }, // site-local, deprecated
++        .{ 0xff00_0000_0000_0000_0000_0000_0000_0000, 8 }, // multicast
++    };
++    for (nets) |n| {
++        if ((hi ^ n[0]) >> @intCast(128 - @as(u8, n[1])) == 0) return false;
++    }
++    return true;
++}
++
++test "addresses a name may not open" {
++    const t = std.testing;
++    for ([_][]const u8{ "127.0.0.1:443", "10.1.2.3:443", "100.64.0.1:443", "100.127.255.254:443", "169.254.169.254:80", "172.16.0.1:443", "172.31.255.255:443", "192.168.1.10:443", "198.18.0.1:443", "198.19.255.255:443", "0.0.0.0:443", "224.0.0.1:443", "255.255.255.255:443", "192.0.2.1:443", "203.0.113.9:443" }) |text| {
++        try t.expect(!isPublic(Address.parse(text).?));
++    }
++    for ([_][]const u8{ "1.1.1.1:443", "100.63.255.255:443", "100.128.0.0:443", "172.32.0.1:443", "198.17.255.255:443", "198.20.0.0:443", "160.79.104.10:443" }) |text| {
++        try t.expect(isPublic(Address.parse(text).?));
++    }
++    const v6 = struct {
++        fn of(text: []const u8) [16]u8 {
++            const a = std.Io.net.Ip6Address.parse(text, 0) catch unreachable;
++            return a.bytes;
++        }
++    };
++    for ([_][]const u8{ "::1", "::", "::ffff:127.0.0.1", "::ffff:10.0.0.1", "64:ff9b::7f00:1", "64:ff9b::a9fe:a9fe", "64:ff9b:1::1", "fc00::1", "fd12:3456::1", "fe80::1", "ff02::1", "2001:db8::1", "2002:c0a8:0101::1", "2001::1" }) |text| {
++        try t.expect(!isPublic6(v6.of(text)));
++    }
++    for ([_][]const u8{ "2606:4700::1111", "64:ff9b::101:101", "::ffff:1.1.1.1", "2a00:1450::1" }) |text| {
++        try t.expect(isPublic6(v6.of(text)));
++    }
++}
++
+ pub fn listenTcp(address: Address) !Fd {
+     const fd = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
+     if (fd < 0) return error.ListenFailed;

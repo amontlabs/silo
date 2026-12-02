@@ -1,0 +1,120 @@
+
+== Silo holds P with S0 127.0.0.1 only, no option
+attacker     option     attacker bind            127.0.0.1  [::1]     
+127.0.0.1    none       fails: Address already in use -          -         
+127.0.0.1    REUSEADDR  fails: Address already in use -          -         
+127.0.0.1    REUSEPORT  fails: Address already in use -          -         
+127.0.0.1    ADDR+PORT  fails: Address already in use -          -         
+[::1]        none       BOUND                    SILO       ATTACKER  
+[::1]        REUSEADDR  BOUND                    SILO       ATTACKER  
+[::1]        REUSEPORT  BOUND                    SILO       ATTACKER  
+[::1]        ADDR+PORT  BOUND                    SILO       ATTACKER  
+0.0.0.0      none       fails: Address already in use -          -         
+0.0.0.0      REUSEADDR  BOUND                    SILO       refused   
+0.0.0.0      REUSEPORT  BOUND                    SILO       refused   
+0.0.0.0      ADDR+PORT  BOUND                    SILO       refused   
+[::] v6only  none       BOUND                    SILO       ATTACKER  
+[::] v6only  REUSEADDR  BOUND                    SILO       ATTACKER  
+[::] v6only  REUSEPORT  BOUND                    SILO       ATTACKER  
+[::] v6only  ADDR+PORT  BOUND                    SILO       ATTACKER  
+[::] dual    none       fails: Address already in use -          -         
+[::] dual    REUSEADDR  BOUND                    SILO       ATTACKER  
+[::] dual    REUSEPORT  BOUND                    SILO       ATTACKER  
+[::] dual    ADDR+PORT  BOUND                    SILO       ATTACKER  
+-> 14 of 20 attacker binds succeeded; 11 reached a callback
+
+== Silo holds P with S1 both, no option
+attacker     option     attacker bind            127.0.0.1  [::1]     
+127.0.0.1    none       fails: Address already in use -          -         
+127.0.0.1    REUSEADDR  fails: Address already in use -          -         
+127.0.0.1    REUSEPORT  fails: Address already in use -          -         
+127.0.0.1    ADDR+PORT  fails: Address already in use -          -         
+[::1]        none       fails: Address already in use -          -         
+[::1]        REUSEADDR  fails: Address already in use -          -         
+[::1]        REUSEPORT  fails: Address already in use -          -         
+[::1]        ADDR+PORT  fails: Address already in use -          -         
+0.0.0.0      none       fails: Address already in use -          -         
+0.0.0.0      REUSEADDR  BOUND                    SILO       SILO      
+0.0.0.0      REUSEPORT  BOUND                    SILO       SILO      
+0.0.0.0      ADDR+PORT  BOUND                    SILO       SILO      
+[::] v6only  none       fails: Address already in use -          -         
+[::] v6only  REUSEADDR  BOUND                    SILO       SILO      
+[::] v6only  REUSEPORT  BOUND                    SILO       SILO      
+[::] v6only  ADDR+PORT  BOUND                    SILO       SILO      
+[::] dual    none       fails: Address already in use -          -         
+[::] dual    REUSEADDR  BOUND                    SILO       SILO      
+[::] dual    REUSEPORT  BOUND                    SILO       SILO      
+[::] dual    ADDR+PORT  BOUND                    SILO       SILO      
+-> 9 of 20 attacker binds succeeded; 0 reached a callback
+
+== Silo holds P with S2 both, SO_REUSEADDR
+attacker     option     attacker bind            127.0.0.1  [::1]     
+127.0.0.1    none       fails: Address already in use -          -         
+127.0.0.1    REUSEADDR  fails: Address already in use -          -         
+127.0.0.1    REUSEPORT  fails: Address already in use -          -         
+127.0.0.1    ADDR+PORT  fails: Address already in use -          -         
+[::1]        none       fails: Address already in use -          -         
+[::1]        REUSEADDR  fails: Address already in use -          -         
+[::1]        REUSEPORT  fails: Address already in use -          -         
+[::1]        ADDR+PORT  fails: Address already in use -          -         
+0.0.0.0      none       fails: Address already in use -          -         
+0.0.0.0      REUSEADDR  BOUND                    SILO       SILO      
+0.0.0.0      REUSEPORT  BOUND                    SILO       SILO      
+0.0.0.0      ADDR+PORT  BOUND                    SILO       SILO      
+[::] v6only  none       fails: Address already in use -          -         
+[::] v6only  REUSEADDR  BOUND                    SILO       SILO      
+[::] v6only  REUSEPORT  BOUND                    SILO       SILO      
+[::] v6only  ADDR+PORT  BOUND                    SILO       SILO      
+[::] dual    none       fails: Address already in use -          -         
+[::] dual    REUSEADDR  BOUND                    SILO       SILO      
+[::] dual    REUSEPORT  BOUND                    SILO       SILO      
+[::] dual    ADDR+PORT  BOUND                    SILO       SILO      
+-> 9 of 20 attacker binds succeeded; 0 reached a callback
+
+== Silo holds P with S3 both, SO_REUSEPORT
+attacker     option     attacker bind            127.0.0.1  [::1]     
+127.0.0.1    none       fails: Address already in use -          -         
+127.0.0.1    REUSEADDR  fails: Address already in use -          -         
+127.0.0.1    REUSEPORT  BOUND                    ATTACKER   SILO      
+127.0.0.1    ADDR+PORT  BOUND                    ATTACKER   SILO      
+[::1]        none       fails: Address already in use -          -         
+[::1]        REUSEADDR  fails: Address already in use -          -         
+[::1]        REUSEPORT  BOUND                    SILO       ATTACKER  
+[::1]        ADDR+PORT  BOUND                    SILO       ATTACKER  
+0.0.0.0      none       fails: Address already in use -          -         
+0.0.0.0      REUSEADDR  BOUND                    SILO       SILO      
+0.0.0.0      REUSEPORT  BOUND                    SILO       SILO      
+0.0.0.0      ADDR+PORT  BOUND                    SILO       SILO      
+[::] v6only  none       fails: Address already in use -          -         
+[::] v6only  REUSEADDR  BOUND                    SILO       SILO      
+[::] v6only  REUSEPORT  BOUND                    SILO       SILO      
+[::] v6only  ADDR+PORT  BOUND                    SILO       SILO      
+[::] dual    none       fails: Address already in use -          -         
+[::] dual    REUSEADDR  BOUND                    SILO       SILO      
+[::] dual    REUSEPORT  BOUND                    SILO       SILO      
+[::] dual    ADDR+PORT  BOUND                    SILO       SILO      
+-> 13 of 20 attacker binds succeeded; 4 reached a callback
+
+== Silo holds P with S4 both, REUSEADDR+REUSEPORT
+attacker     option     attacker bind            127.0.0.1  [::1]     
+127.0.0.1    none       fails: Address already in use -          -         
+127.0.0.1    REUSEADDR  fails: Address already in use -          -         
+127.0.0.1    REUSEPORT  BOUND                    ATTACKER   SILO      
+127.0.0.1    ADDR+PORT  BOUND                    ATTACKER   SILO      
+[::1]        none       fails: Address already in use -          -         
+[::1]        REUSEADDR  fails: Address already in use -          -         
+[::1]        REUSEPORT  BOUND                    SILO       ATTACKER  
+[::1]        ADDR+PORT  BOUND                    SILO       ATTACKER  
+0.0.0.0      none       fails: Address already in use -          -         
+0.0.0.0      REUSEADDR  BOUND                    SILO       SILO      
+0.0.0.0      REUSEPORT  BOUND                    SILO       SILO      
+0.0.0.0      ADDR+PORT  BOUND                    SILO       SILO      
+[::] v6only  none       fails: Address already in use -          -         
+[::] v6only  REUSEADDR  BOUND                    SILO       SILO      
+[::] v6only  REUSEPORT  BOUND                    SILO       SILO      
+[::] v6only  ADDR+PORT  BOUND                    SILO       SILO      
+[::] dual    none       fails: Address already in use -          -         
+[::] dual    REUSEADDR  BOUND                    SILO       SILO      
+[::] dual    REUSEPORT  BOUND                    SILO       SILO      
+[::] dual    ADDR+PORT  BOUND                    SILO       SILO      
+-> 13 of 20 attacker binds succeeded; 4 reached a callback

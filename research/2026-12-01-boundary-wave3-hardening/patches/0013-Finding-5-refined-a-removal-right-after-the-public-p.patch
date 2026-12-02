@@ -1,0 +1,162 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wave3d <wave3d@localhost>
+Date: Wed, 2 Dec 2026 00:06:12 +0100
+Subject: [PATCH 13/14] Finding 5, refined: a removal right after the public
+ prefix a placeholder shares with its value is recorded with that prefix, as
+ the whole value
+
+---
+ src/boundary.zig |  2 +-
+ src/match.zig    | 28 +++++++++++++++++++++++++++-
+ src/redact.zig   | 37 +++++++++++++++++++++++++++++++++++--
+ 3 files changed, 63 insertions(+), 4 deletions(-)
+
+diff --git a/research/2026-11-30-boundary-tls-parsers-secrets/src/boundary.zig b/research/2026-11-30-boundary-tls-parsers-secrets/src/boundary.zig
+index 8da97b1..79275cf 100644
+--- a/research/2026-11-30-boundary-tls-parsers-secrets/src/boundary.zig
++++ b/research/2026-11-30-boundary-tls-parsers-secrets/src/boundary.zig
+@@ -148,7 +148,7 @@ pub const Shared = struct {
+                     // with it, since a run that starts in the public part answers guesses; in
+                     // `whole` only the whole value matches, and no guess is answered.
+                     const other_from = if (cfg.removal == .runs) swap.knownPrefix(other, cfg.known_prefix[oi]) else @min(cfg.known_prefix[oi], other.value.len);
+-                    try ins.append(a, .{ .value = other.value[other_from..], .mask = try maskFor(a, other, other_from) });
++                    try ins.append(a, .{ .value = other.value[other_from..], .mask = try maskFor(a, other, other_from), .public = other.value[0..other_from] });
+                     try names.append(gpa, other.name);
+                 }
+                 const set = match.Set.init(gpa, ins.items, .{ .mode = cfg.removal, .window = cfg.window }) catch return error.BadSecrets;
+diff --git a/research/2026-11-30-boundary-tls-parsers-secrets/src/match.zig b/research/2026-11-30-boundary-tls-parsers-secrets/src/match.zig
+index 62cbde6..5a0a880 100644
+--- a/research/2026-11-30-boundary-tls-parsers-secrets/src/match.zig
++++ b/research/2026-11-30-boundary-tls-parsers-secrets/src/match.zig
+@@ -25,6 +25,9 @@ pub const SecretIn = struct {
+     value: []const u8,
+     /// What replaces them, byte for byte.
+     mask: []const u8,
++    /// The value's public prefix left out of `value`, when it is: a removal that starts right
++    /// after it, with it in the text, is recorded with it, as the whole value. At most 32 bytes.
++    public: []const u8 = "",
+ };
+ 
+ pub const Options = struct {
+@@ -41,6 +44,8 @@ pub const Set = struct {
+     table: scan.Table,
+     /// The longest form.
+     longest: usize,
++    /// Each secret's public prefix, as `SecretIn.public` gives it.
++    publics: [][]const u8 = &.{},
+ 
+     pub const Error = error{
+         OutOfMemory,
+@@ -101,10 +106,31 @@ pub const Set = struct {
+             // Every form is at least `window_min` long and `w` is no longer than the shortest.
+             error.WindowOutOfRange, error.PatternShorterThanWindow => unreachable,
+         };
+-        return .{ .mode = options.mode, .w = @intCast(w), .builts = builts, .forms = all, .table = table, .longest = longest };
++        const publics = gpa.alloc([]const u8, secrets.len) catch |err| {
++            var t = table;
++            t.deinit(gpa);
++            return err;
++        };
++        for (secrets, publics) |sec, *p| p.* = if (sec.public.len <= 32) sec.public else "";
++        return .{ .mode = options.mode, .w = @intCast(w), .builts = builts, .forms = all, .table = table, .longest = longest, .publics = publics };
++    }
++
++    /// The length of the public prefix to record with a removal of `form` at `offset` that
++    /// starts at `at`, given what the text holds before it.
++    pub fn publicBefore(s: *const Set, form: u32, offset: u32, at: u64, byteAt: anytype) u32 {
++        const f = s.forms[form];
++        if (offset != 0 or f.kind != .raw) return 0;
++        const p = s.publics[f.secret];
++        if (p.len == 0 or at < p.len) return 0;
++        for (p, 0..) |b, i| {
++            const got = byteAt.byteAt(at - p.len + i) orelse return 0;
++            if (got != b) return 0;
++        }
++        return @intCast(p.len);
+     }
+ 
+     pub fn deinit(s: *Set, gpa: std.mem.Allocator) void {
++        gpa.free(s.publics);
+         s.table.deinit(gpa);
+         gpa.free(s.forms);
+         for (s.builts) |*b| b.deinit(gpa);
+diff --git a/research/2026-11-30-boundary-tls-parsers-secrets/src/redact.zig b/research/2026-11-30-boundary-tls-parsers-secrets/src/redact.zig
+index d7f8620..9ad7807 100644
+--- a/research/2026-11-30-boundary-tls-parsers-secrets/src/redact.zig
++++ b/research/2026-11-30-boundary-tls-parsers-secrets/src/redact.zig
+@@ -85,6 +85,13 @@ pub const Redactor = struct {
+     view_total: u64 = 0,
+     view_batch: [512]u8 = undefined,
+     view_len: usize = 0,
++    /// The last content bytes before the piece being searched, as they came: to tell whether a
++    /// value's public prefix stood before a removal (`match.Set.publicBefore`).
++    recent: [32]u8 = undefined,
++    recent_len: usize = 0,
++    /// The piece being searched, and where it starts in the content.
++    piece: []const u8 = &.{},
++    piece_at: u64 = 0,
+     /// The bytes not handed on yet, framing and content, in the order they came.
+     buf: []u8,
+     len: usize = 0,
+@@ -145,6 +152,7 @@ pub const Redactor = struct {
+         r.un = .{ .opts = .{} };
+         r.view_total = 0;
+         r.view_len = 0;
++        r.recent_len = 0;
+         r.len = 0;
+         r.n_ext = 0;
+         r.finished = false;
+@@ -174,10 +182,30 @@ pub const Redactor = struct {
+             r.n_ext += 1;
+         }
+         // The search reads the bytes as they came; the changes go to the copy in `buf`.
++        r.piece = bytes;
++        r.piece_at = at;
+         r.m.feed(bytes, r);
+         r.un.feed(bytes, r);
+         r.flushView();
+         r.release();
++        // What the next piece's search may look back at.
++        const keep_old = @min(r.recent_len, r.recent.len -| bytes.len);
++        std.mem.copyForwards(u8, r.recent[0..keep_old], r.recent[r.recent_len - keep_old .. r.recent_len]);
++        const take = @min(bytes.len, r.recent.len - keep_old);
++        @memcpy(r.recent[keep_old..][0..take], bytes[bytes.len - take ..]);
++        r.recent_len = keep_old + take;
++        r.piece = &.{};
++    }
++
++    /// The content byte at `q` as it came, when the current piece or the bytes before it hold it.
++    pub fn byteAt(r: *const Redactor, q: u64) ?u8 {
++        if (q >= r.piece_at) {
++            const i = q - r.piece_at;
++            return if (i < r.piece.len) r.piece[@intCast(i)] else null;
++        }
++        const back = r.piece_at - q;
++        if (back > r.recent_len) return null;
++        return r.recent[r.recent_len - @as(usize, @intCast(back))];
+     }
+ 
+     /// Nothing more comes: everything held is final.
+@@ -275,7 +303,8 @@ pub const Redactor = struct {
+             const p = r.locate(at + i) orelse unreachable;
+             p.* = f.mask[offset + i];
+         }
+-        r.removals.note(f.secret, f.kind, at, len);
++        const public = r.set.publicBefore(form, offset, at, r);
++        r.removals.note(f.secret, f.kind, at - public, len + public);
+     }
+ 
+     pub fn lead(r: *Redactor, at: u64, form: u32) void {
+@@ -381,7 +410,11 @@ const InPlace = struct {
+     pub fn mask(p: *InPlace, at: u64, form: u32, offset: u32, len: u32) void {
+         const f = &p.set.forms[form];
+         @memcpy(p.text[@intCast(at)..][0..len], f.mask[offset..][0..len]);
+-        p.removals.note(f.secret, f.kind, at, len);
++        const public = p.set.publicBefore(form, offset, at, p);
++        p.removals.note(f.secret, f.kind, at - public, len + public);
++    }
++    pub fn byteAt(p: *const InPlace, q: u64) ?u8 {
++        return if (q < p.text.len) p.text[@intCast(q)] else null;
+     }
+     pub fn lead(p: *InPlace, at: u64, form: u32) void {
+         if (forms.fixLead(&p.set.forms[form], p.text[@intCast(at)])) |c| p.text[@intCast(at)] = c;

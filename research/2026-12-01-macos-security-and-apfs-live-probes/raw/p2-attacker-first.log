@@ -1,0 +1,92 @@
+
+== Attacker binds P first; then Silo opens with S1 both, no option
+attacker     option     Silo open                  127.0.0.1  [::1]      port left free
+127.0.0.1    none       refused: Address already in use -          -          yes
+127.0.0.1    REUSEADDR  refused: Address already in use -          -          yes
+127.0.0.1    REUSEPORT  refused: Address already in use -          -          yes
+127.0.0.1    ADDR+PORT  refused: Address already in use -          -          yes
+[::1]        none       refused: Address already in use -          -          yes
+[::1]        REUSEADDR  refused: Address already in use -          -          yes
+[::1]        REUSEPORT  refused: Address already in use -          -          yes
+[::1]        ADDR+PORT  refused: Address already in use -          -          yes
+0.0.0.0      none       refused: Address already in use -          -          yes
+0.0.0.0      REUSEADDR  refused: Address already in use -          -          yes
+0.0.0.0      REUSEPORT  refused: Address already in use -          -          yes
+0.0.0.0      ADDR+PORT  refused: Address already in use -          -          yes
+[::] v6only  none       refused: Address already in use -          -          yes
+[::] v6only  REUSEADDR  refused: Address already in use -          -          yes
+[::] v6only  REUSEPORT  refused: Address already in use -          -          yes
+[::] v6only  ADDR+PORT  refused: Address already in use -          -          yes
+[::] dual    none       refused: Address already in use -          -          yes
+[::] dual    REUSEADDR  refused: Address already in use -          -          yes
+[::] dual    REUSEPORT  refused: Address already in use -          -          yes
+[::] dual    ADDR+PORT  refused: Address already in use -          -          yes
+
+== Attacker binds P first; then Silo opens with S2 both, SO_REUSEADDR
+attacker     option     Silo open                  127.0.0.1  [::1]      port left free
+127.0.0.1    none       refused: Address already in use -          -          yes
+127.0.0.1    REUSEADDR  refused: Address already in use -          -          yes
+127.0.0.1    REUSEPORT  refused: Address already in use -          -          yes
+127.0.0.1    ADDR+PORT  refused: Address already in use -          -          yes
+[::1]        none       refused: Address already in use -          -          yes
+[::1]        REUSEADDR  refused: Address already in use -          -          yes
+[::1]        REUSEPORT  refused: Address already in use -          -          yes
+[::1]        ADDR+PORT  refused: Address already in use -          -          yes
+0.0.0.0      none       opened                     SILO       SILO       
+0.0.0.0      REUSEADDR  opened                     SILO       SILO       
+0.0.0.0      REUSEPORT  opened                     SILO       SILO       
+0.0.0.0      ADDR+PORT  opened                     SILO       SILO       
+[::] v6only  none       opened                     SILO       SILO       
+[::] v6only  REUSEADDR  opened                     SILO       SILO       
+[::] v6only  REUSEPORT  opened                     SILO       SILO       
+[::] v6only  ADDR+PORT  opened                     SILO       SILO       
+[::] dual    none       opened                     SILO       SILO       
+[::] dual    REUSEADDR  opened                     SILO       SILO       
+[::] dual    REUSEPORT  opened                     SILO       SILO       
+[::] dual    ADDR+PORT  opened                     SILO       SILO       
+
+== Attacker binds P first; then Silo opens with S3 both, SO_REUSEPORT
+attacker     option     Silo open                  127.0.0.1  [::1]      port left free
+127.0.0.1    none       refused: Address already in use -          -          yes
+127.0.0.1    REUSEADDR  refused: Address already in use -          -          yes
+127.0.0.1    REUSEPORT  opened                     SILO       SILO       
+127.0.0.1    ADDR+PORT  opened                     SILO       SILO       
+[::1]        none       refused: Address already in use -          -          yes
+[::1]        REUSEADDR  refused: Address already in use -          -          yes
+[::1]        REUSEPORT  opened                     SILO       SILO       
+[::1]        ADDR+PORT  opened                     SILO       SILO       
+0.0.0.0      none       opened                     SILO       SILO       
+0.0.0.0      REUSEADDR  opened                     SILO       SILO       
+0.0.0.0      REUSEPORT  opened                     SILO       SILO       
+0.0.0.0      ADDR+PORT  opened                     SILO       SILO       
+[::] v6only  none       opened                     SILO       SILO       
+[::] v6only  REUSEADDR  opened                     SILO       SILO       
+[::] v6only  REUSEPORT  opened                     SILO       SILO       
+[::] v6only  ADDR+PORT  opened                     SILO       SILO       
+[::] dual    none       opened                     SILO       SILO       
+[::] dual    REUSEADDR  opened                     SILO       SILO       
+[::] dual    REUSEPORT  opened                     SILO       SILO       
+[::] dual    ADDR+PORT  opened                     SILO       SILO       
+
+== Attacker binds P first; then Silo opens with S4 both, REUSEADDR+REUSEPORT
+attacker     option     Silo open                  127.0.0.1  [::1]      port left free
+127.0.0.1    none       refused: Address already in use -          -          yes
+127.0.0.1    REUSEADDR  refused: Address already in use -          -          yes
+127.0.0.1    REUSEPORT  opened                     SILO       SILO       
+127.0.0.1    ADDR+PORT  opened                     SILO       SILO       
+[::1]        none       refused: Address already in use -          -          yes
+[::1]        REUSEADDR  refused: Address already in use -          -          yes
+[::1]        REUSEPORT  opened                     SILO       SILO       
+[::1]        ADDR+PORT  opened                     SILO       SILO       
+0.0.0.0      none       opened                     SILO       SILO       
+0.0.0.0      REUSEADDR  opened                     SILO       SILO       
+0.0.0.0      REUSEPORT  opened                     SILO       SILO       
+0.0.0.0      ADDR+PORT  opened                     SILO       SILO       
+[::] v6only  none       opened                     SILO       SILO       
+[::] v6only  REUSEADDR  opened                     SILO       SILO       
+[::] v6only  REUSEPORT  opened                     SILO       SILO       
+[::] v6only  ADDR+PORT  opened                     SILO       SILO       
+[::] dual    none       opened                     SILO       SILO       
+[::] dual    REUSEADDR  opened                     SILO       SILO       
+[::] dual    REUSEPORT  opened                     SILO       SILO       
+[::] dual    ADDR+PORT  opened                     SILO       SILO       

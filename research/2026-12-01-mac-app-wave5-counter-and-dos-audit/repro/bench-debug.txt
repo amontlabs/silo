@@ -1,0 +1,88 @@
+loadavg { 32.06 18.68 19.86 }
+WAVE5E ingest-50k-small {"config":"debug","lines":50000.00,"lineBytes":434.00,"dataMB":20.73,"decodeMs":3293.55,"mergeMs":208.53,"itemsMs":1.57,"sameBytesMs":367.33,"kept":10000.00,"items":0.00,"same":"1","peakBeforeMB":132.88,"peakAfterMB":226.42}
+case ingest50kSmall exit 0
+WAVE5E ingest-1k-32KB {"config":"debug","lines":1000.00,"lineBytes":33000.00,"dataMB":31.47,"decodeMs":1118.99,"mergeMs":3.77,"itemsMs":0.15,"sameBytesMs":1109.40,"kept":1000.00,"items":0.00,"same":"1","peakBeforeMB":183.33,"peakAfterMB":229.59}
+case ingest1kOf32k exit 0
+WAVE5E ingest-10k-32KB {"config":"debug","lines":10000.00,"lineBytes":33001.00,"dataMB":314.73,"decodeMs":12268.15,"mergeMs":35.68,"itemsMs":1.38,"sameBytesMs":11366.23,"kept":10000.00,"items":0.00,"same":"1","peakBeforeMB":1509.75,"peakAfterMB":2015.38}
+case ingest10kOf32k exit 0
+WAVE5E ingest-20k-32KB {"config":"debug","lines":20000.00,"lineBytes":33002.00,"dataMB":629.47,"decodeMs":22263.21,"mergeMs":76.95,"itemsMs":1.77,"sameBytesMs":10910.36,"kept":10000.00,"items":0.00,"same":"1","peakBeforeMB":2994.05,"peakAfterMB":3602.08}
+case ingest20kOf32k exit 0
+WAVE5E ingest-200k-small {"config":"debug","lines":200000.00,"lineBytes":435.00,"dataMB":83.05,"decodeMs":11447.39,"mergeMs":850.10,"itemsMs":1.22,"sameBytesMs":1025.56,"kept":10000.00,"items":0.00,"same":"1","peakBeforeMB":443.70,"peakAfterMB":812.12}
+case ingest200kSmall exit 0
+WAVE5E poll-10k-events {"config":"debug","medianMs":107.38,"maxMs":108.15,"peakMB":55.86}
+WAVE5E poll-10k-reports {"config":"debug","medianMs":32.01,"maxMs":33.90,"peakMB":61.73}
+case poll10k exit 0
+WAVE5E history-build-10000 {"config":"debug","itemsMs(offMain)":78.99,"buildMs(main)":11.60,"entries":0.00,"peakMB":56.88}
+WAVE5E history-build-50000 {"config":"debug","itemsMs(offMain)":379.63,"buildMs(main)":54.52,"entries":0.00,"peakMB":159.53}
+case historyBuild exit 0
+WAVE5E recorder-model-10k-200B {"config":"debug","initialMs":68.44,"reuseMs":161.38,"searchMissMs":187.24,"peakMB":76.44}
+WAVE5E recorder-model-10k-32KB {"config":"debug","initialMs":557.50,"reuseMs":11215.10,"searchMissMs":14739.00,"peakMB":2117.67}
+case recorderModel exit 0
+WAVE5E codesyntax-quotes-ts {"config":"debug","bytes":16384.00,"tokens":8192.00,"tokensMs":3.74,"segmentsEmphasisMs":9.31}
+WAVE5E codesyntax-backslash-quote-json {"config":"debug","bytes":16384.00,"tokens":1.00,"tokensMs":1.19,"segmentsEmphasisMs":2.21}
+WAVE5E codesyntax-open-quote-backslashes {"config":"debug","bytes":16384.00,"tokens":1.00,"tokensMs":1.25,"segmentsEmphasisMs":2.26}
+WAVE5E codesyntax-json-strings-then-spaces {"config":"debug","bytes":15015.00,"tokens":2730.00,"tokensMs":4.10,"segmentsEmphasisMs":6.48}
+WAVE5E codesyntax-brackets {"config":"debug","bytes":16383.00,"tokens":1.00,"tokensMs":5.13,"segmentsEmphasisMs":9.98}
+case codeSyntax exit 1
+WAVE5E record-text-combining-32KB {"config":"debug","summaryMs":0.23,"summaryScalars":5462.00,"summaryCharacters":1.00,"prettyMs":5.29,"widthMs":0.14}
+WAVE5E record-deep-nesting-400 {"config":"debug","decoded":"failure(SiloClient.SiloError.decodingFailed("JSON nesting too deep"))"}
+case recordText exit 0
+WAVE5E receiptcut-chain-50x10k {"config":"debug","medianMs":68.06,"segments":49.00,"cycleOutcome":"unknown","cycleMs":68.61}
+case receiptCutChain exit 0
+loadavg { 11.59 12.62 14.91 }
+WAVE5E codesyntax-quotes-ts {"config":"debug","bytes":16384.00,"tokens":8192.00,"tokensMs":3.71,"segmentsEmphasisMs":9.06}
+WAVE5E codesyntax-backslash-quote-json {"config":"debug","bytes":16384.00,"tokens":1.00,"tokensMs":1.22,"segmentsEmphasisMs":2.26}
+WAVE5E codesyntax-open-quote-backslashes {"config":"debug","bytes":16384.00,"tokens":1.00,"tokensMs":1.26,"segmentsEmphasisMs":2.30}
+WAVE5E codesyntax-json-strings-then-spaces {"config":"debug","bytes":15015.00,"tokens":2730.00,"tokensMs":4.14,"segmentsEmphasisMs":7.71}
+WAVE5E codesyntax-brackets {"config":"debug","bytes":16383.00,"tokens":1.00,"tokensMs":5.14,"segmentsEmphasisMs":6.60}
+WAVE5E codesyntax-combining-marks {"config":"debug","bytes":16383.00,"tokens":1.00,"tokensMs":2.34,"segmentsEmphasisMs":2.49}
+WAVE5E codesyntax-one-identifier {"config":"debug","bytes":16384.00,"tokens":1.00,"tokensMs":2.96,"segmentsEmphasisMs":3.77}
+WAVE5E codesyntax-numbers {"config":"debug","bytes":16384.00,"tokens":1.00,"tokensMs":1.60,"segmentsEmphasisMs":2.60}
+WAVE5E codesyntax-comment-slashes {"config":"debug","bytes":16384.00,"tokens":1.00,"tokensMs":1.03,"segmentsEmphasisMs":2.07}
+WAVE5E codesyntax-command-flags {"config":"debug","bytes":16383.00,"tokens":10922.00,"tokensMs":5.75,"segmentsEmphasisMs":12.47}
+WAVE5E codesyntax-config-hashes {"config":"debug","bytes":16384.00,"tokens":1.00,"tokensMs":1.08,"segmentsEmphasisMs":2.11}
+WAVE5E codesyntax-64KB-plain-path {"config":"debug","bytes":65536.00,"tokens":1.00,"tokensMs":0.00,"segmentsEmphasisMs":4.12}
+WAVE5E codesyntax-10k-lines {"config":"debug","ms":172.41,"peakMB":29.17}
+case codeSyntax exit 0
+WAVE5E timeline-cycles {"config":"debug","sceneMs":1.42,"lanes":3.00,"ancestorsMs":0.01,"ancestors":"[[2], [1], []]","cut":"unknown"}
+case timelineCycles exit 0
+WAVE5E timeline-scene-500x2000-depth50 {"config":"debug","sceneMs(main)":15.88,"lanes":500.00,"ancestorsAll500Ms(main)":414.33,"peakMB":48.06}
+case timelineScene exit 0
+WAVE5E store-first-read-50k-events {"config":"debug","firstReadMs":307.57,"pollMs":133.00,"longestMainStallDuringPollMs":15.74,"historyEntries":0.00,"peakMB":183.28}
+case storeFirstRead exit 0
+loadavg { 11.78 12.65 14.91 }
+--- rerun ingest with streaming data
+loadavg { 11.25 12.43 14.75 }
+WAVE5E ingest-50k-small {"config":"debug","lines":50000.00,"lineBytes":430.00,"dataMB":20.73,"decodeMs":2839.14,"mergeMs":188.62,"itemsMs":1.40,"sameBytesMs":153.65,"kept":10000.00,"items":0.00,"peakBeforeDecodeMB":46.27,"peakAfterMB":179.72,"decodePeakOverDataMB":133.45,"heldAfterMB(footprint)":79.83}
+case ingest50kSmall exit 0
+WAVE5E ingest-1k-32KB {"config":"debug","lines":1000.00,"lineBytes":32998.00,"dataMB":31.47,"decodeMs":1115.78,"mergeMs":3.65,"itemsMs":0.15,"sameBytesMs":1109.44,"kept":1000.00,"items":0.00,"peakBeforeDecodeMB":56.84,"peakAfterMB":184.48,"decodePeakOverDataMB":127.64,"heldAfterMB(footprint)":158.85}
+case ingest1kOf32k exit 0
+WAVE5E ingest-10k-32KB {"config":"debug","lines":10000.00,"lineBytes":32998.00,"dataMB":314.73,"decodeMs":11146.89,"mergeMs":32.42,"itemsMs":1.61,"sameBytesMs":11093.03,"kept":10000.00,"items":0.00,"peakBeforeDecodeMB":340.44,"peakAfterMB":1608.61,"decodePeakOverDataMB":1268.17,"heldAfterMB(footprint)":1583.20}
+case ingest10kOf32k exit 0
+WAVE5E ingest-20k-32KB {"config":"debug","lines":20000.00,"lineBytes":32998.00,"dataMB":629.47,"decodeMs":22317.73,"mergeMs":75.12,"itemsMs":1.60,"sameBytesMs":10971.07,"kept":10000.00,"items":0.00,"peakBeforeDecodeMB":655.19,"peakAfterMB":3193.56,"decodePeakOverDataMB":2538.38,"heldAfterMB(footprint)":3168.83}
+case ingest20kOf32k exit 0
+WAVE5E ingest-200k-small {"config":"debug","lines":200000.00,"lineBytes":430.00,"dataMB":83.05,"decodeMs":11234.33,"mergeMs":833.94,"itemsMs":1.37,"sameBytesMs":153.48,"kept":10000.00,"items":0.00,"peakBeforeDecodeMB":108.64,"peakAfterMB":635.22,"decodePeakOverDataMB":526.58,"heldAfterMB(footprint)":270.01}
+case ingest200kSmall exit 0
+loadavg { 10.66 12.00 14.39 }
+loadavg { 21.46 16.26 15.48 }
+WAVE5E store-50-computers-x10k-events {"config":"debug","firstSyncMs":19522.55,"longestMainStallMs":11549.15,"mainStalledOver50msTotalMs":19192.96,"peakMB":1159.20}
+case storeManyComputers exit 0
+loadavg { 17.50 15.96 15.41 }
+--- patched: byte compare + merge + off-main History
+loadavg { 13.98 11.21 12.76 }
+WAVE5E ingest-50k-small {"config":"debug","lines":50000.00,"lineBytes":430.00,"dataMB":20.73,"decodeMs":3552.64,"mergeMs":267.72,"itemsMs":1.39,"sameBytesMs":4.03,"pollMergeMs":31.60,"bytewiseCompareMs(branch)":176.38,"kept":10000.00,"items":0.00,"peakBeforeDecodeMB":46.33,"peakAfterMB":179.84,"decodePeakOverDataMB":133.52,"heldAfterMB(footprint)":79.67,"heldLogMB(heapInUse)":16.30}
+case ingest50kSmall exit 0
+WAVE5E ingest-10k-32KB {"config":"debug","lines":10000.00,"lineBytes":32998.00,"dataMB":314.73,"decodeMs":16519.52,"mergeMs":64.26,"itemsMs":2.21,"sameBytesMs":5.85,"pollMergeMs":59.19,"bytewiseCompareMs(branch)":12925.77,"kept":10000.00,"items":0.00,"peakBeforeDecodeMB":340.42,"peakAfterMB":1610.23,"decodePeakOverDataMB":1269.81,"heldAfterMB(footprint)":1584.86,"heldLogMB(heapInUse)":941.61}
+case ingest10kOf32k exit 0
+WAVE5E recorder-model-10k-200B {"config":"debug","initialMs":88.93,"reuseMs":19.70,"searchMissMs":39.26,"isAppendMs(mainActorInApp)":4.94,"isAppend":1.00,"bytewiseIsAppendMs":189.73,"peakMB":79.30}
+WAVE5E recorder-model-10k-32KB {"config":"debug","initialMs":557.62,"reuseMs":22.42,"searchMissMs":1379.81,"isAppendMs(mainActorInApp)":5.59,"isAppend":1.00,"bytewiseIsAppendMs":11044.91,"peakMB":2068.22}
+case recorderModel exit 0
+loadavg { 18.39 13.87 13.70 }
+--- 23764b5ad + 4b37a5d5d
+loadavg { 11.58 13.12 13.26 }
+case receiptCutChain exit 0
+loadavg { 11.58 13.12 13.26 }
+loadavg { 9.94 12.67 13.10 }
+WAVE5E receiptcut-chain-50x10k {"config":"debug","medianMs":64.87,"segments":49.00,"cycleOutcome":"unknown","cycleMs":64.27}
+case receiptCutChain exit 0
+loadavg { 10.44 12.44 12.99 }

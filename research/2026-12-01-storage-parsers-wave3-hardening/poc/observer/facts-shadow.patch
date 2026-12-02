@@ -1,0 +1,99 @@
+--- a/research/2026-11-29-jbd2-benchmark/observer/src/facts.rs
++++ b/research/2026-11-29-jbd2-benchmark/observer/src/facts.rs
+@@ -13,13 +13,29 @@
+     src: (&'static str, u64),
+ }
+ 
+-/// A path as `ckptread.py` prints it: UTF-8 where it is, `\xNN` for bytes that are not.
++/// A path as one field of one line: UTF-8 where it is, `\xNN` for each byte that is not, for
++/// each byte of a control character (C0, DEL, C1) and of U+2028 and U+2029, which some readers
++/// take as line ends; and `\\` for a backslash, so that no two names print the same and a name
++/// never makes a line or a column of its own.
+ pub fn show(p: &[u8]) -> Vec<u8> {
+     let mut out = vec![];
++    let hex = |out: &mut Vec<u8>, b: u8| out.extend_from_slice(format!("\\x{b:02x}").as_bytes());
+     for c in p.utf8_chunks() {
+-        out.extend_from_slice(c.valid().as_bytes());
++        for ch in c.valid().chars() {
++            let mut buf = [0u8; 4];
++            let enc = ch.encode_utf8(&mut buf).as_bytes();
++            if ch == '\\' {
++                out.extend_from_slice(b"\\\\");
++            } else if ch.is_control() || ch == '\u{2028}' || ch == '\u{2029}' {
++                for b in enc {
++                    hex(&mut out, *b);
++                }
++            } else {
++                out.extend_from_slice(enc);
++            }
++        }
+         for b in c.invalid() {
+-            out.extend_from_slice(format!("\\x{b:02x}").as_bytes());
++            hex(&mut out, *b);
+         }
+     }
+     out
+--- a/research/2026-11-29-jbd2-benchmark/observer/src/shadow.rs
++++ b/research/2026-11-29-jbd2-benchmark/observer/src/shadow.rs
+@@ -81,14 +81,14 @@
+     pub fn load(read: &dyn Fn(u64, usize) -> Vec<u8>, label: &str) -> R<Shadow> {
+         let (part_off, part_len) = ext4::gpt_partition(read, label)?;
+         let disk_block = |b: u64| -> R<Blk> {
+-            if (b + 1) * BS > part_len {
++            if b.checked_add(1).and_then(|e| e.checked_mul(BS)).is_none_or(|e| e > part_len) {
+                 crate::refuse!("block-past-end {b}");
+             }
+             Ok(read(part_off + b * BS, BS as usize).into())
+         };
+         let sb = read(part_off + 1024, 1024);
+         let geo = Geo::parse(&sb, &mut |b| disk_block(b))?;
+-        let (jb, off) = geo.inode_loc(geo.journal_ino);
++        let (jb, off) = geo.inode_loc(geo.journal_ino)?;
+         let jin = Inode::parse(&disk_block(jb)?[off..off + geo.isize as usize]);
+         let mut jext = vec![];
+         ext4::extents(&jin, &mut |b| disk_block(b), &mut jext, &mut vec![])?;
+@@ -98,9 +98,13 @@
+             if e.lblk as usize != jmap.len() {
+                 crate::refuse!("journal-hole");
+             }
++            if jmap.len() as u64 + e.len as u64 > jbd2::MAX_JOURNAL as u64 {
++                crate::refuse!("journal-too-long");
++            }
+             jmap.extend((0..e.len as u64).map(|i| e.pblk + i));
+         }
+-        let jsb = JSuper::parse(&disk_block(jmap[0])?)?;
++        let Some(&j0) = jmap.first() else { crate::refuse!("journal-empty") };
++        let jsb = JSuper::parse(&disk_block(j0)?)?;
+         if jsb.maxlen as usize > jmap.len() {
+             crate::refuse!("journal-short");
+         }
+@@ -159,6 +163,9 @@
+             Ok(d)
+         };
+         let per = s.geo.inodes_per_block();
++        // Every block belongs to one file at most: extents that claim more blocks than the
++        // filesystem has are refused, which bounds every walk over them below.
++        let mut claimed = 0u64;
+         for g in 0..s.geo.ngroups {
+             if s.geo.bg_flags[g as usize] & 1 != 0 {
+                 continue;
+@@ -180,6 +187,10 @@
+                     let mut tree = vec![];
+                     if ino >= 11 || ino == 2 {
+                         ext4::extents(&rec, &mut get, &mut ext, &mut tree)?;
++                        claimed += ext.iter().map(|e| e.len as u64).sum::<u64>() + tree.len() as u64;
++                        if claimed > s.geo.blocks_count {
++                            crate::refuse!("extents-past-the-disk {ino}");
++                        }
+                     }
+                     s.inodes.insert(ino, Node { rec, extents: ext, tree });
+                 }
+@@ -379,7 +390,7 @@
+         let mut extents_changed: HashSet<u32> = HashSet::new();
+         let changed: Vec<u32> = old_recs.keys().copied().collect();
+         for ino in &changed {
+-            let (b, o) = self.geo.inode_loc(*ino);
++            let (b, o) = self.geo.inode_loc(*ino)?;
+             let Some(blk) = self.blocks.get(&b).cloned() else { continue };
+             let rec = Inode::parse(&blk[o..o + isz]);
+             let was_dir = self.inodes.get(ino).is_some_and(|n| n.rec.kind() == Kind::Dir);

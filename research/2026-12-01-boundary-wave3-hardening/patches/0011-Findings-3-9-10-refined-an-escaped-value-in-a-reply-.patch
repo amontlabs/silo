@@ -1,0 +1,801 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wave3d <wave3d@localhost>
+Date: Tue, 1 Dec 2026 23:57:49 +0100
+Subject: [PATCH 11/14] Findings 3, 9, 10, refined: an escaped value in a reply
+ that streams or a WebSocket message is written * in place, not cut; the guard
+ decodes before its raw search, so a reply that is not its coding is cut as
+ such
+
+---
+ src/boundary.zig |  96 ++++--------------------
+ src/core.zig     |   2 +
+ src/escaped.zig  | 171 +-----------------------------------------
+ src/guard.zig    |   8 +-
+ src/redact.zig   |  95 +++++++++++++++++++++++-
+ src/unescape.zig | 190 +++++++++++++++++++++++++++++++++++++++++++++++
+ 6 files changed, 303 insertions(+), 259 deletions(-)
+ create mode 100644 src/unescape.zig
+
+diff --git a/research/2026-11-30-boundary-tls-parsers-secrets/src/boundary.zig b/research/2026-11-30-boundary-tls-parsers-secrets/src/boundary.zig
+index 2410dc6..1aa9bad 100644
+--- a/research/2026-11-30-boundary-tls-parsers-secrets/src/boundary.zig
++++ b/research/2026-11-30-boundary-tls-parsers-secrets/src/boundary.zig
+@@ -503,32 +503,6 @@ fn tunnel(client: *net.Stream, upstream: *net.Stream, up: ?*Tap, down: ?*Tap) vo
+     }
+ }
+ 
+-/// What a redactor lets go, held while a reader's view of the content could still be starting a
+-/// value in an escaped form.
+-const Outbox = struct {
+-    gpa: std.mem.Allocator,
+-    held: std.ArrayList(u8) = .empty,
+-
+-    fn send(o: *Outbox, client: *net.Stream, bytes: []const u8, hold: bool) (net.Error || error{HeldTooMuch})!void {
+-        if (hold) {
+-            if (o.held.items.len + bytes.len > held_max) return error.HeldTooMuch;
+-            o.held.appendSlice(o.gpa, bytes) catch return error.HeldTooMuch;
+-            return;
+-        }
+-        if (o.held.items.len > 0) {
+-            try client.writeAll(o.held.items, idle_ms);
+-            std.crypto.secureZero(u8, o.held.items);
+-            o.held.clearRetainingCapacity();
+-        }
+-        if (bytes.len > 0) try client.writeAll(bytes, idle_ms);
+-    }
+-
+-    fn deinit(o: *Outbox) void {
+-        std.crypto.secureZero(u8, o.held.items);
+-        o.held.deinit(o.gpa);
+-    }
+-};
+-
+ /// The frames a host sends after `101`, searched: payloads of messages as content, a message's
+ /// fragments as one, and each control frame's payload whole, before the frame goes on as framing.
+ const HostFrames = struct {
+@@ -539,11 +513,8 @@ const HostFrames = struct {
+     control: [14 + 125]u8 = undefined,
+     control_len: usize = 0,
+     control_removals: redact.Removals = .{},
+-    /// The messages' payloads as a reader decodes them: a value escaped in a message is cut.
+-    esc: escaped.Detector,
+-    outbox: Outbox,
+ 
+-    const FeedError = ws.Splitter.SplitError || redact.Redactor.Error || error{ OutOfMemory, ValueEscaped };
++    const FeedError = ws.Splitter.SplitError || redact.Redactor.Error || error{OutOfMemory};
+ 
+     fn feed(f: *HostFrames, bytes: []const u8) FeedError!void {
+         var rest = bytes;
+@@ -561,11 +532,7 @@ const HostFrames = struct {
+                         if (seg.end) try f.controlDone(h.len);
+                     } else try f.r.framing(h);
+                 },
+-                .data => {
+-                    try f.r.content(b);
+-                    f.esc.feed(b);
+-                    if (f.esc.found_escaped) return error.ValueEscaped;
+-                },
++                .data => try f.r.content(b),
+                 .control => {
+                     @memcpy(f.control[f.control_len..][0..b.len], b);
+                     f.control_len += b.len;
+@@ -583,9 +550,10 @@ const HostFrames = struct {
+         f.control_len = 0;
+     }
+ 
+-    fn flush(f: *HostFrames, client: *net.Stream) (net.Error || error{HeldTooMuch})!void {
++    fn flush(f: *HostFrames, client: *net.Stream) net.Error!void {
+         const ready = f.r.ready();
+-        try f.outbox.send(client, ready, f.esc.pending());
++        if (ready.len == 0) return;
++        try client.writeAll(ready, idle_ms);
+         f.r.consume(ready.len);
+     }
+ };
+@@ -606,17 +574,11 @@ fn tunnelFrames(client: *net.Stream, upstream: *net.Stream, up: ?*Tap, down: ?*T
+             if (n == 0) break;
+             if (down) |t| t.bytes(buf[0..n]);
+             frames.feed(buf[0..n]) catch |err| return err;
+-            frames.flush(client) catch |err| {
+-                if (err == error.HeldTooMuch) return error.HeldTooMuch;
+-                break;
+-            };
++            frames.flush(client) catch break;
+         }
+     }
+     frames.r.finish();
+-    frames.esc.finish();
+-    if (frames.esc.found_escaped) return error.ValueEscaped;
+-    frames.outbox.send(client, frames.r.ready(), false) catch {};
+-    frames.r.consume(frames.r.ready().len);
++    frames.flush(client) catch {};
+     return null;
+ }
+ 
+@@ -1146,13 +1108,6 @@ const Exchange = struct {
+             try client.writeAll(head, idle_ms);
+             const r = &self.redactor.?;
+             r.reset();
+-            // The reader's view of the content: a value in an escaped form cannot be replaced
+-            // byte for byte, so the reply is cut before it. Until the view says no value can
+-            // start in what came, what the redactor lets go waits in `outbox`.
+-            var esc = escaped.Detector.init(self.gpa, &hs.set, .{}) catch return self.cut("out-of-memory");
+-            defer esc.deinit(self.gpa);
+-            var outbox: Outbox = .{ .gpa = self.gpa };
+-            defer outbox.deinit();
+             while (!body.done()) {
+                 if (rest.len == 0) {
+                     const n = try upstream.read(self.ubuf[0..read_max], idle_ms);
+@@ -1167,28 +1122,20 @@ const Exchange = struct {
+                 switch (seg.kind) {
+                     .content, .trailer => {
+                         r.content(bytes) catch return self.cut("held-too-much");
+-                        esc.feed(bytes);
+                         if (seg.kind == .content) to_body.plain(bytes);
+                     },
+                     .framing => r.framing(bytes) catch return self.cut("held-too-much"),
+                     .end => {},
+                 }
+                 rest = rest[seg.len..];
+-                if (esc.found_escaped) return self.cutEscaped(&r.removals);
+                 const ready = r.ready();
+-                outbox.send(client, ready, esc.pending()) catch |err| switch (err) {
+-                    error.HeldTooMuch => return self.cut("held-too-much"),
+-                    error.Closed, error.TimedOut => |e| return e,
+-                };
+-                r.consume(ready.len);
++                if (ready.len > 0) {
++                    try client.writeAll(ready, idle_ms);
++                    r.consume(ready.len);
++                }
+             }
+             r.finish();
+-            esc.finish();
+-            if (esc.found_escaped) return self.cutEscaped(&r.removals);
+-            outbox.send(client, r.ready(), false) catch |err| switch (err) {
+-                error.HeldTooMuch => return self.cut("held-too-much"),
+-                error.Closed, error.TimedOut => |e| return e,
+-            };
++            try client.writeAll(r.ready(), idle_ms);
+             r.consume(r.ready().len);
+             self.noteRemovals(&r.removals, "body");
+             return kind != .until_close and !response.fields.connection_close;
+@@ -1357,12 +1304,6 @@ const Exchange = struct {
+         return keep;
+     }
+ 
+-    fn cutEscaped(self: *Exchange, removals: *const redact.Removals) OneError {
+-        self.noteRemovals(removals, "body");
+-        self.note("\"secret-removed\",\"from\":\"body\",\"form\":\"escaped\"", .{});
+-        return self.cut("value-in-an-escaped-form");
+-    }
+-
+     fn cutFrames(self: *Exchange, f: *HostFrames, err: HostFrames.FeedError) OneError {
+         self.noteRemovals(&f.r.removals, "websocket");
+         self.noteRemovals(&f.control_removals, "websocket-control");
+@@ -1372,7 +1313,6 @@ const Exchange = struct {
+             error.BadFrame, error.BadControlFrame, error.BadSequence => "websocket-frame-malformed",
+             error.HeldTooMuch => "held-too-much",
+             error.OutOfMemory => "out-of-memory",
+-            error.ValueEscaped => "value-in-an-escaped-form",
+         });
+     }
+ 
+@@ -1425,23 +1365,15 @@ const Exchange = struct {
+         var frames: ?HostFrames = null;
+         if (self.redactor) |*r| {
+             r.reset();
+-            const set = &self.host_set.?.set;
+-            frames = .{ .r = r, .set = set, .gpa = self.gpa, .esc = escaped.Detector.init(self.gpa, set, .{}) catch return self.cut("out-of-memory"), .outbox = .{ .gpa = self.gpa } };
++            frames = .{ .r = r, .set = &self.host_set.?.set, .gpa = self.gpa };
+         }
+-        defer if (frames) |*f| {
+-            f.esc.deinit(self.gpa);
+-            f.outbox.deinit();
+-        };
+         // What already came after the two heads.
+         if (self.ulen > head_len) {
+             const early = self.ubuf[head_len..self.ulen];
+             if (down_tap) |*t| t.bytes(early);
+             if (frames) |*f| {
+                 f.feed(early) catch |err| return self.cutFrames(f, err);
+-                f.flush(client) catch |err| switch (err) {
+-                    error.HeldTooMuch => return self.cut("held-too-much"),
+-                    error.Closed, error.TimedOut => |e| return e,
+-                };
++                try f.flush(client);
+             } else try client.writeAll(early, idle_ms);
+         }
+         self.ulen = 0;
+diff --git a/research/2026-11-30-boundary-tls-parsers-secrets/src/core.zig b/research/2026-11-30-boundary-tls-parsers-secrets/src/core.zig
+index 4759c80..99e5440 100644
+--- a/research/2026-11-30-boundary-tls-parsers-secrets/src/core.zig
++++ b/research/2026-11-30-boundary-tls-parsers-secrets/src/core.zig
+@@ -27,6 +27,7 @@ pub const quic = @import("quic.zig");
+ pub const zstd_blocks = @import("zstd_blocks.zig");
+ pub const net = @import("net.zig");
+ pub const escaped = @import("escaped.zig");
++pub const unescape = @import("unescape.zig");
+ 
+ test {
+     _ = forms;
+@@ -56,4 +57,5 @@ test {
+     _ = zstd_blocks;
+     _ = net;
+     _ = escaped;
++    _ = unescape;
+ }
+diff --git a/research/2026-11-30-boundary-tls-parsers-secrets/src/escaped.zig b/research/2026-11-30-boundary-tls-parsers-secrets/src/escaped.zig
+index d75a5c5..f6dcf55 100644
+--- a/research/2026-11-30-boundary-tls-parsers-secrets/src/escaped.zig
++++ b/research/2026-11-30-boundary-tls-parsers-secrets/src/escaped.zig
+@@ -26,174 +26,9 @@ const match = @import("match.zig");
+ const redact = @import("redact.zig");
+ const forms = @import("forms.zig");
+ 
+-pub const Options = struct {
+-    /// Whether line breaks, and the `data:` of an event stream's next line, are dropped. Not for
+-    /// a head, whose lines are its framing.
+-    lines: bool = true,
+-};
+-
+-/// Turns text into its view as it arrives. `out.view(byte, from, to, escaped)` gets each byte of
+-/// the view, with the text's bytes `[from, to)` it came from.
+-pub const Unescaper = struct {
+-    opts: Options,
+-    buf: [12]u8 = undefined,
+-    len: u8 = 0,
+-    /// Where `buf[0]` is in the text.
+-    start: u64 = 0,
+-    /// A line break was dropped since the last byte of the view.
+-    dropped: bool = false,
+-    /// What is pending starts a line: an event stream's `data:` may be dropped.
+-    line_start: bool = false,
+-
+-    pub fn feed(u: *Unescaper, bytes: []const u8, out: anytype) void {
+-        for (bytes) |b| {
+-            u.buf[u.len] = b;
+-            u.len += 1;
+-            u.resolve(out, false);
+-        }
+-    }
+-
+-    /// The text ended: what is pending is what it is.
+-    pub fn finish(u: *Unescaper, out: anytype) void {
+-        u.resolve(out, true);
+-    }
+-
+-    pub fn pending(u: *const Unescaper) bool {
+-        return u.len > 0;
+-    }
+-
+-    const Step = union(enum) {
+-        more,
+-        raw,
+-        drop: struct { n: u8, newline: bool },
+-        decoded: struct { bytes: [4]u8, n_bytes: u8, used: u8 },
+-    };
+-
+-    fn resolve(u: *Unescaper, out: anytype, final: bool) void {
+-        while (u.len > 0) {
+-            const step = u.classify();
+-            switch (step) {
+-                .more => {
+-                    if (!final) return;
+-                    if (u.line_start) {
+-                        u.line_start = false;
+-                        continue;
+-                    }
+-                    u.emitRaw(out);
+-                },
+-                .raw => u.emitRaw(out),
+-                .drop => |d| {
+-                    u.dropped = true;
+-                    u.shift(d.n);
+-                    u.line_start = d.newline;
+-                },
+-                .decoded => |d| {
+-                    for (d.bytes[0..d.n_bytes]) |b| out.view(b, u.start, u.start + d.used, true);
+-                    u.dropped = false;
+-                    u.shift(d.used);
+-                },
+-            }
+-        }
+-    }
+-
+-    fn emitRaw(u: *Unescaper, out: anytype) void {
+-        out.view(u.buf[0], u.start, u.start + 1, u.dropped);
+-        u.dropped = false;
+-        u.shift(1);
+-    }
+-
+-    fn shift(u: *Unescaper, n: u8) void {
+-        std.mem.copyForwards(u8, u.buf[0 .. u.len - n], u.buf[n..u.len]);
+-        u.len -= n;
+-        u.start += n;
+-    }
+-
+-    fn classify(u: *Unescaper) Step {
+-        const b = u.buf[0..u.len];
+-        if (u.line_start) {
+-            const word = "data:";
+-            const n = @min(b.len, word.len);
+-            if (std.mem.eql(u8, b[0..n], word[0..n])) {
+-                if (b.len < word.len + 1) return .more;
+-                return .{ .drop = .{ .n = if (b[word.len] == ' ') word.len + 1 else word.len, .newline = false } };
+-            }
+-            u.line_start = false;
+-        }
+-        switch (b[0]) {
+-            '\r', '\n' => if (u.opts.lines) return .{ .drop = .{ .n = 1, .newline = b[0] == '\n' } },
+-            '%' => {
+-                if (b.len < 3) return .more;
+-                const v = hexByte(b[1], b[2]) orelse return .raw;
+-                if (v == 0x25) {
+-                    if (b.len < 5) return .more;
+-                    if (hexByte(b[3], b[4])) |w| return decoded1(w, 5);
+-                }
+-                return decoded1(v, 3);
+-            },
+-            '\\' => {
+-                if (b.len < 2) return .more;
+-                switch (b[1]) {
+-                    '/', '\\', '"', '\'' => return decoded1(b[1], 2),
+-                    'b' => return decoded1(0x08, 2),
+-                    'f' => return decoded1(0x0c, 2),
+-                    't' => return decoded1('\t', 2),
+-                    'n', 'r' => {
+-                        if (u.opts.lines) return .{ .drop = .{ .n = 2, .newline = b[1] == 'n' } };
+-                        return decoded1(if (b[1] == 'n') '\n' else '\r', 2);
+-                    },
+-                    'x' => {
+-                        if (b.len < 4) return .more;
+-                        return decoded1(hexByte(b[2], b[3]) orelse return .raw, 4);
+-                    },
+-                    'u' => {
+-                        if (b.len < 6) return .more;
+-                        const hi = hexByte(b[2], b[3]) orelse return .raw;
+-                        const lo = hexByte(b[4], b[5]) orelse return .raw;
+-                        const cp: u21 = (@as(u21, hi) << 8) | lo;
+-                        if ((cp == '\n' or cp == '\r') and u.opts.lines) return .{ .drop = .{ .n = 6, .newline = cp == '\n' } };
+-                        return utf8(cp, 6) orelse .raw;
+-                    },
+-                    else => return .raw,
+-                }
+-            },
+-            '&' => {
+-                const semi = std.mem.findScalar(u8, b, ';') orelse return if (b.len < 10) .more else .raw;
+-                const name = b[1..semi];
+-                const used: u8 = @intCast(semi + 1);
+-                const named = [_]struct { []const u8, u8 }{ .{ "amp", '&' }, .{ "quot", '"' }, .{ "apos", '\'' }, .{ "lt", '<' }, .{ "gt", '>' } };
+-                for (named) |e| {
+-                    if (std.mem.eql(u8, name, e[0])) return decoded1(e[1], used);
+-                }
+-                if (name.len >= 2 and name[0] == '#') {
+-                    const hex = name[1] == 'x' or name[1] == 'X';
+-                    const digits = name[if (hex) 2 else 1..];
+-                    const cp = std.fmt.parseInt(u21, digits, if (hex) 16 else 10) catch return .raw;
+-                    return utf8(cp, used) orelse .raw;
+-                }
+-                return .raw;
+-            },
+-            else => {},
+-        }
+-        return .raw;
+-    }
+-
+-    fn decoded1(byte: u8, used: u8) Step {
+-        return .{ .decoded = .{ .bytes = .{ byte, 0, 0, 0 }, .n_bytes = 1, .used = used } };
+-    }
+-
+-    fn utf8(cp: u21, used: u8) ?Step {
+-        if (cp >= 0xD800 and cp <= 0xDFFF) return null;
+-        var bytes: [4]u8 = undefined;
+-        const n = std.unicode.utf8Encode(cp, &bytes) catch return null;
+-        return .{ .decoded = .{ .bytes = bytes, .n_bytes = @intCast(n), .used = used } };
+-    }
+-
+-    fn hexByte(a: u8, b: u8) ?u8 {
+-        const hi = std.fmt.charToDigit(a, 16) catch return null;
+-        const lo = std.fmt.charToDigit(b, 16) catch return null;
+-        return hi * 16 + lo;
+-    }
+-};
++const unescape = @import("unescape.zig");
++pub const Options = unescape.Options;
++pub const Unescaper = unescape.Unescaper;
+ 
+ /// Which bytes of the last `ring_bits` of the view came from an escape. A form is at most
+ /// `forms.value_max` bytes of value written in base64, under 5,500 bytes.
+diff --git a/research/2026-11-30-boundary-tls-parsers-secrets/src/guard.zig b/research/2026-11-30-boundary-tls-parsers-secrets/src/guard.zig
+index 7da7e10..ebcb412 100644
+--- a/research/2026-11-30-boundary-tls-parsers-secrets/src/guard.zig
++++ b/research/2026-11-30-boundary-tls-parsers-secrets/src/guard.zig
+@@ -70,11 +70,6 @@ pub const Guard = struct {
+     /// goes to `sink.plain(bytes)`, for whoever reads the reply's content.
+     pub fn content(g: *Guard, bytes: []const u8, sink: anytype) void {
+         if (g.cut != .none) return;
+-        g.raw.feed(bytes);
+-        if (g.raw.found.count() > 0) {
+-            g.cut = .value_found;
+-            return;
+-        }
+         var tee: Tee(@TypeOf(sink)) = .{ .det = &g.det, .esc = &g.esc, .sink = sink };
+         g.dec.feed(bytes, g.scratch, &tee) catch |err| {
+             g.cut = switch (err) {
+@@ -83,7 +78,8 @@ pub const Guard = struct {
+             };
+             return;
+         };
+-        if (g.det.found.count() > 0 or g.esc.foundAny()) g.cut = .value_found;
++        g.raw.feed(bytes);
++        if (g.det.found.count() > 0 or g.esc.foundAny() or g.raw.found.count() > 0) g.cut = .value_found;
+     }
+ 
+     fn Tee(comptime Sink: type) type {
+diff --git a/research/2026-11-30-boundary-tls-parsers-secrets/src/redact.zig b/research/2026-11-30-boundary-tls-parsers-secrets/src/redact.zig
+index 15200bc..d7f8620 100644
+--- a/research/2026-11-30-boundary-tls-parsers-secrets/src/redact.zig
++++ b/research/2026-11-30-boundary-tls-parsers-secrets/src/redact.zig
+@@ -16,6 +16,7 @@
+ const std = @import("std");
+ const forms = @import("forms.zig");
+ const match = @import("match.zig");
++const unescape = @import("unescape.zig");
+ 
+ pub const Set = match.Set;
+ 
+@@ -75,6 +76,15 @@ const Extent = struct { at: u64, off: u32, len: u32 };
+ pub const Redactor = struct {
+     set: *const Set,
+     m: match.Matcher,
++    /// The same search over a reader's view of the content (`escaped.zig`): a value written with
++    /// escapes is replaced by `*` over every byte it was written with, escapes included.
++    un: unescape.Unescaper = .{ .opts = .{} },
++    vm: match.Matcher,
++    /// For the last `view_map.len` bytes of the view: the content they came from.
++    view_map: []ViewByte,
++    view_total: u64 = 0,
++    view_batch: [512]u8 = undefined,
++    view_len: usize = 0,
+     /// The bytes not handed on yet, framing and content, in the order they came.
+     buf: []u8,
+     len: usize = 0,
+@@ -89,16 +99,24 @@ pub const Redactor = struct {
+         HeldTooMuch,
+     };
+ 
++    const ViewByte = struct { from: u64, to: u64, escaped: bool };
++
+     /// `feed_max` is the most bytes given between two calls of `consume`.
+     pub fn init(gpa: std.mem.Allocator, set: *const Set, feed_max: usize) error{OutOfMemory}!Redactor {
+-        const hold = set.holdMax();
++        // What the view may hold back, in bytes of content: each byte of the view stands for at
++        // most `text_per_byte`, and an escape may be under way.
++        const hold = set.holdMax() * unescape.Unescaper.text_per_byte + 12;
+         // Each held content byte may come with its own framing, at most `framing_per_byte`.
+         const buf = try gpa.alloc(u8, feed_max + hold * (1 + framing_per_byte));
+         errdefer gpa.free(buf);
+         const extents = try gpa.alloc(Extent, hold + 2);
+         errdefer gpa.free(extents);
+         const verifiers = try gpa.alloc(match.Verifier, set.forms.len);
+-        return .{ .set = set, .m = match.Matcher.init(set, verifiers), .buf = buf, .extents = extents };
++        errdefer gpa.free(verifiers);
++        const vverifiers = try gpa.alloc(match.Verifier, set.forms.len);
++        errdefer gpa.free(vverifiers);
++        const view_map = try gpa.alloc(ViewByte, std.math.ceilPowerOfTwoAssert(usize, set.holdMax() + 600));
++        return .{ .set = set, .m = match.Matcher.init(set, verifiers), .vm = match.Matcher.init(set, vverifiers), .view_map = view_map, .buf = buf, .extents = extents };
+     }
+ 
+     /// The most framing the redactor accepts between two content bytes it holds: a chunk's
+@@ -108,16 +126,25 @@ pub const Redactor = struct {
+     pub fn deinit(r: *Redactor, gpa: std.mem.Allocator) void {
+         // What is still held may be a value, or part of one.
+         std.crypto.secureZero(u8, r.buf);
++        std.crypto.secureZero(u8, &r.view_batch);
++        std.crypto.secureZero(u8, &r.un.buf);
+         gpa.free(r.buf);
+         gpa.free(r.extents);
+         gpa.free(r.m.verifiers);
++        gpa.free(r.vm.verifiers);
++        gpa.free(r.view_map);
+         r.* = undefined;
+     }
+ 
+     /// Starts again for another reply on the same connection.
+     pub fn reset(r: *Redactor) void {
+         std.crypto.secureZero(u8, r.buf[0..r.len]);
++        std.crypto.secureZero(u8, &r.un.buf);
+         r.m = match.Matcher.init(r.set, r.m.verifiers);
++        r.vm = match.Matcher.init(r.set, r.vm.verifiers);
++        r.un = .{ .opts = .{} };
++        r.view_total = 0;
++        r.view_len = 0;
+         r.len = 0;
+         r.n_ext = 0;
+         r.finished = false;
+@@ -148,18 +175,49 @@ pub const Redactor = struct {
+         }
+         // The search reads the bytes as they came; the changes go to the copy in `buf`.
+         r.m.feed(bytes, r);
++        r.un.feed(bytes, r);
++        r.flushView();
+         r.release();
+     }
+ 
+     /// Nothing more comes: everything held is final.
+     pub fn finish(r: *Redactor) void {
++        r.un.finish(r);
++        r.flushView();
+         r.finished = true;
+         r.n_ext = 0;
+     }
+ 
++    /// What the unescaper gives: one byte of the view.
++    pub fn view(r: *Redactor, b: u8, from: u64, to: u64, escaped: bool) void {
++        r.view_map[@intCast((r.view_total + r.view_len) & (r.view_map.len - 1))] = .{ .from = from, .to = to, .escaped = escaped };
++        r.view_batch[r.view_len] = b;
++        r.view_len += 1;
++        if (r.view_len == r.view_batch.len) r.flushView();
++    }
++
++    fn flushView(r: *Redactor) void {
++        if (r.view_len == 0) return;
++        var sink: ViewSink = .{ .r = r };
++        const n = r.view_len;
++        r.vm.feed(r.view_batch[0..n], &sink);
++        r.view_total += n;
++        r.view_len = 0;
++        std.crypto.secureZero(u8, r.view_batch[0..n]);
++    }
++
++    /// The first content byte the view's search may still name.
++    fn viewFloor(r: *const Redactor) u64 {
++        var floor: u64 = std.math.maxInt(u64);
++        if (r.un.pending()) floor = r.un.start;
++        const vh = r.vm.holdFrom();
++        if (vh < r.view_total) floor = @min(floor, r.view_map[@intCast(vh & (r.view_map.len - 1))].from);
++        return floor;
++    }
++
+     /// Forgets the extents before the first position that can still change.
+     fn release(r: *Redactor) void {
+-        const from = r.m.holdFrom();
++        const from = @min(r.m.holdFrom(), r.viewFloor());
+         var drop: usize = 0;
+         while (drop < r.n_ext) : (drop += 1) {
+             const e = &r.extents[drop];
+@@ -229,6 +287,37 @@ pub const Redactor = struct {
+         const p = r.locate(at) orelse return;
+         if (forms.fixTrail(&r.set.forms[form], p.*)) |c| p.* = c;
+     }
++
++    /// What the view's search calls. A match with no byte from an escape is the value as it is,
++    /// which `m` replaces; one with such a byte is written `*` over the content it came from,
++    /// line breaks left where they are.
++    const ViewSink = struct {
++        r: *Redactor,
++
++        pub fn mask(s: *ViewSink, at: u64, form: u32, offset: u32, len: u32) void {
++            _ = offset;
++            const r = s.r;
++            const map = r.view_map;
++            const m = map.len - 1;
++            var any = false;
++            var i = at;
++            while (i < at + len) : (i += 1) {
++                if (map[@intCast(i & m)].escaped) any = true;
++            }
++            if (!any) return;
++            const from = map[@intCast(at & m)].from;
++            const to = map[@intCast((at + len - 1) & m)].to;
++            var c = from;
++            while (c < to) : (c += 1) {
++                // Held: `viewFloor` kept every byte from the first the view could still name.
++                const p = r.locate(c) orelse continue;
++                if (p.* != '\r' and p.* != '\n') p.* = '*';
++            }
++            r.removals.note(r.set.forms[form].secret, .escaped, from, @intCast(to - from));
++        }
++        pub fn lead(_: *ViewSink, _: u64, _: u32) void {}
++        pub fn trail(_: *ViewSink, _: u64, _: u32) void {}
++    };
+ };
+ 
+ /// Searches bytes that are read and not forwarded themselves.
+diff --git a/research/2026-11-30-boundary-tls-parsers-secrets/src/unescape.zig b/research/2026-11-30-boundary-tls-parsers-secrets/src/unescape.zig
+new file mode 100644
+index 0000000..1621e90
+--- /dev/null
++++ b/research/2026-11-30-boundary-tls-parsers-secrets/src/unescape.zig
+@@ -0,0 +1,190 @@
++//! A reader's view of text: each escape replaced by the byte it stands for (`escaped.zig` says
++//! which escapes, and why the boundary searches this view).
++
++const std = @import("std");
++
++pub const Options = struct {
++    /// Whether line breaks, and the `data:` of an event stream's next line, are dropped. Not for
++    /// a head, whose lines are its framing.
++    lines: bool = true,
++};
++
++/// Turns text into its view as it arrives. `out.view(byte, from, to, escaped)` gets each byte of
++/// the view, with the text's bytes `[from, to)` it came from.
++pub const Unescaper = struct {
++    opts: Options,
++    buf: [12]u8 = undefined,
++    len: u8 = 0,
++    /// Where `buf[0]` is in the text.
++    start: u64 = 0,
++    /// A line break was dropped since the last byte of the view.
++    dropped: bool = false,
++    /// What is pending starts a line: an event stream's `data:` may be dropped.
++    line_start: bool = false,
++    /// Bytes dropped since the last byte of the view. Past `dropped_max` a line break is a byte
++    /// of the view again: what a match may span, and so what is held for it, stays bounded.
++    dropped_run: u32 = 0,
++
++    pub const dropped_max = 16;
++    /// The most bytes of text one byte of the view stands for, with what was dropped before it.
++    pub const text_per_byte = 10 + dropped_max;
++
++    pub fn feed(u: *Unescaper, bytes: []const u8, out: anytype) void {
++        for (bytes) |b| {
++            u.buf[u.len] = b;
++            u.len += 1;
++            u.resolve(out, false);
++        }
++    }
++
++    /// The text ended: what is pending is what it is.
++    pub fn finish(u: *Unescaper, out: anytype) void {
++        u.resolve(out, true);
++    }
++
++    pub fn pending(u: *const Unescaper) bool {
++        return u.len > 0;
++    }
++
++    const Step = union(enum) {
++        more,
++        raw,
++        drop: struct { n: u8, newline: bool },
++        decoded: struct { bytes: [4]u8, n_bytes: u8, used: u8 },
++    };
++
++    fn resolve(u: *Unescaper, out: anytype, final: bool) void {
++        while (u.len > 0) {
++            const step = u.classify();
++            switch (step) {
++                .more => {
++                    if (!final) return;
++                    if (u.line_start) {
++                        u.line_start = false;
++                        continue;
++                    }
++                    u.emitRaw(out);
++                },
++                .raw => u.emitRaw(out),
++                .drop => |d| {
++                    if (u.dropped_run + d.n > dropped_max) {
++                        // Too many in a row: this one is a line break in the view.
++                        out.view('\n', u.start, u.start + d.n, false);
++                        u.dropped = false;
++                        u.dropped_run = 0;
++                    } else {
++                        u.dropped = true;
++                        u.dropped_run += d.n;
++                    }
++                    u.shift(d.n);
++                    u.line_start = d.newline;
++                },
++                .decoded => |d| {
++                    for (d.bytes[0..d.n_bytes]) |b| out.view(b, u.start, u.start + d.used, true);
++                    u.dropped = false;
++                    u.dropped_run = 0;
++                    u.shift(d.used);
++                },
++            }
++        }
++    }
++
++    fn emitRaw(u: *Unescaper, out: anytype) void {
++        out.view(u.buf[0], u.start, u.start + 1, u.dropped);
++        u.dropped = false;
++        u.dropped_run = 0;
++        u.shift(1);
++    }
++
++    fn shift(u: *Unescaper, n: u8) void {
++        std.mem.copyForwards(u8, u.buf[0 .. u.len - n], u.buf[n..u.len]);
++        u.len -= n;
++        u.start += n;
++    }
++
++    fn classify(u: *Unescaper) Step {
++        const b = u.buf[0..u.len];
++        if (u.line_start) {
++            const word = "data:";
++            const n = @min(b.len, word.len);
++            if (std.mem.eql(u8, b[0..n], word[0..n])) {
++                if (b.len < word.len + 1) return .more;
++                return .{ .drop = .{ .n = if (b[word.len] == ' ') word.len + 1 else word.len, .newline = false } };
++            }
++            u.line_start = false;
++        }
++        switch (b[0]) {
++            '\r', '\n' => if (u.opts.lines) return .{ .drop = .{ .n = 1, .newline = b[0] == '\n' } },
++            '%' => {
++                if (b.len < 3) return .more;
++                const v = hexByte(b[1], b[2]) orelse return .raw;
++                if (v == 0x25) {
++                    if (b.len < 5) return .more;
++                    if (hexByte(b[3], b[4])) |w| return decoded1(w, 5);
++                }
++                return decoded1(v, 3);
++            },
++            '\\' => {
++                if (b.len < 2) return .more;
++                switch (b[1]) {
++                    '/', '\\', '"', '\'' => return decoded1(b[1], 2),
++                    'b' => return decoded1(0x08, 2),
++                    'f' => return decoded1(0x0c, 2),
++                    't' => return decoded1('\t', 2),
++                    'n', 'r' => {
++                        if (u.opts.lines) return .{ .drop = .{ .n = 2, .newline = b[1] == 'n' } };
++                        return decoded1(if (b[1] == 'n') '\n' else '\r', 2);
++                    },
++                    'x' => {
++                        if (b.len < 4) return .more;
++                        return decoded1(hexByte(b[2], b[3]) orelse return .raw, 4);
++                    },
++                    'u' => {
++                        if (b.len < 6) return .more;
++                        const hi = hexByte(b[2], b[3]) orelse return .raw;
++                        const lo = hexByte(b[4], b[5]) orelse return .raw;
++                        const cp: u21 = (@as(u21, hi) << 8) | lo;
++                        if ((cp == '\n' or cp == '\r') and u.opts.lines) return .{ .drop = .{ .n = 6, .newline = cp == '\n' } };
++                        return utf8(cp, 6) orelse .raw;
++                    },
++                    else => return .raw,
++                }
++            },
++            '&' => {
++                const semi = std.mem.findScalar(u8, b, ';') orelse return if (b.len < 10) .more else .raw;
++                const name = b[1..semi];
++                const used: u8 = @intCast(semi + 1);
++                const named = [_]struct { []const u8, u8 }{ .{ "amp", '&' }, .{ "quot", '"' }, .{ "apos", '\'' }, .{ "lt", '<' }, .{ "gt", '>' } };
++                for (named) |e| {
++                    if (std.mem.eql(u8, name, e[0])) return decoded1(e[1], used);
++                }
++                if (name.len >= 2 and name[0] == '#') {
++                    const hex = name[1] == 'x' or name[1] == 'X';
++                    const digits = name[if (hex) 2 else 1..];
++                    const cp = std.fmt.parseInt(u21, digits, if (hex) 16 else 10) catch return .raw;
++                    return utf8(cp, used) orelse .raw;
++                }
++                return .raw;
++            },
++            else => {},
++        }
++        return .raw;
++    }
++
++    fn decoded1(byte: u8, used: u8) Step {
++        return .{ .decoded = .{ .bytes = .{ byte, 0, 0, 0 }, .n_bytes = 1, .used = used } };
++    }
++
++    fn utf8(cp: u21, used: u8) ?Step {
++        if (cp >= 0xD800 and cp <= 0xDFFF) return null;
++        var bytes: [4]u8 = undefined;
++        const n = std.unicode.utf8Encode(cp, &bytes) catch return null;
++        return .{ .decoded = .{ .bytes = bytes, .n_bytes = @intCast(n), .used = used } };
++    }
++
++    fn hexByte(a: u8, b: u8) ?u8 {
++        const hi = std.fmt.charToDigit(a, 16) catch return null;
++        const lo = std.fmt.charToDigit(b, 16) catch return null;
++        return hi * 16 + lo;
++    }
++};

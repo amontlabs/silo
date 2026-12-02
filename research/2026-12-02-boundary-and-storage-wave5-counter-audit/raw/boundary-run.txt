@@ -1,0 +1,63 @@
+wave5f tests, Wave 3D's tree: Build Summary: 3/5 steps succeeded (1 failed); 5/9 tests passed (4 failed)
+    guard runs piece 4096: .NET JSON inside a JSON string (json, json): forwarded whole
+    guard runs piece 4096: HTML numeric reference without ; (html): forwarded whole
+    guard runs piece 4096: HTML numeric references padded with zeros (html): forwarded whole
+    guard runs piece 4096: HTML5 named references &sol; &plus; &equals; (html): forwarded whole
+    guard runs piece 4096: URL with % escaped in JSON (json, url): forwarded whole
+    guard runs piece 4096: UTF-16BE (utf16be): forwarded whole
+    guard runs piece 4096: UTF-16LE with a BOM (utf16le): forwarded whole
+    guard runs piece 4096: a URL encoded three times (url, url, url): forwarded whole
+    guard whole piece 4096: .NET JSON inside a JSON string (json, json): forwarded whole
+    guard whole piece 4096: HTML numeric reference without ; (html): forwarded whole
+    guard whole piece 4096: HTML numeric references padded with zeros (html): forwarded whole
+    guard whole piece 4096: HTML5 named references &sol; &plus; &equals; (html): forwarded whole
+    guard whole piece 4096: PHP JSON in a URL query (url, json): forwarded whole
+    guard whole piece 4096: URL with % escaped in JSON (json, url): forwarded whole
+    guard whole piece 4096: UTF-16BE (utf16be): forwarded whole
+    guard whole piece 4096: UTF-16LE with a BOM (utf16le): forwarded whole
+    guard whole piece 4096: a URL encoded three times (url, url, url): forwarded whole
+    held runs: .NET JSON inside a JSON string (json, json): the program reads the value
+    held runs: HTML numeric reference without ; (html): the program reads the value
+    held runs: HTML numeric references padded with zeros (html): the program reads the value
+    held runs: HTML5 named references &sol; &plus; &equals; (html): the program reads the value
+    held runs: URL with % escaped in JSON (json, url): the program reads the value
+    held runs: UTF-16BE (utf16be): the program reads the value
+    held runs: UTF-16LE with a BOM (utf16le): the program reads the value
+    held runs: a URL encoded three times (url, url, url): the program reads the value
+    held whole: .NET JSON inside a JSON string (json, json): the program reads the value
+    held whole: HTML numeric reference without ; (html): the program reads the value
+    held whole: HTML numeric references padded with zeros (html): the program reads the value
+    held whole: HTML5 named references &sol; &plus; &equals; (html): the program reads the value
+    held whole: PHP JSON in a URL query (url, json): the program reads the value
+    held whole: URL with % escaped in JSON (json, url): the program reads the value
+    held whole: UTF-16BE (utf16be): the program reads the value
+    held whole: UTF-16LE with a BOM (utf16le): the program reads the value
+    held whole: a URL encoded three times (url, url, url): the program reads the value
+    stream runs: .NET JSON inside a JSON string (json, json): the program reads the value
+    stream runs: HTML numeric reference without ; (html): the program reads the value
+    stream runs: HTML numeric references padded with zeros (html): the program reads the value
+    stream runs: HTML5 named references &sol; &plus; &equals; (html): the program reads the value
+    stream runs: URL with % escaped in JSON (json, url): the program reads the value
+    stream runs: UTF-16BE (utf16be): the program reads the value
+    stream runs: UTF-16LE with a BOM (utf16le): the program reads the value
+    stream runs: a URL encoded three times (url, url, url): the program reads the value
+    stream whole: .NET JSON inside a JSON string (json, json): the program reads the value
+    stream whole: HTML numeric reference without ; (html): the program reads the value
+    stream whole: HTML numeric references padded with zeros (html): the program reads the value
+    stream whole: HTML5 named references &sol; &plus; &equals; (html): the program reads the value
+    stream whole: PHP JSON in a URL query (url, json): the program reads the value
+    stream whole: URL with % escaped in JSON (json, url): the program reads the value
+    stream whole: UTF-16BE (utf16be): the program reads the value
+    stream whole: UTF-16LE with a BOM (utf16le): the program reads the value
+    stream whole: a URL encoded three times (url, url, url): the program reads the value
+wave5f tests, series: Build Summary: 5/5 steps succeeded; 9/9 tests passed
+prototype unit tests, series: Build Summary: 7/7 steps succeeded; 175/175 tests passed
+Wave 3D in-process tests, series: Build Summary: 7/7 steps succeeded; 15/15 tests passed
+total 600000 runs, seed 20261202: no failure, no leak
+total 10000000 runs, seed 20261202: no failure, no leak
+w3d: view-bench runs dense: 256 MiB decoded and searched, best of 3: 16.57 s per GiB
+w3d: view-bench runs sparse: 256 MiB decoded and searched, best of 3: 15.91 s per GiB
+series: view-bench runs dense: 256 MiB decoded and searched, best of 3: 31.88 s per GiB
+series: view-bench runs sparse: 256 MiB decoded and searched, best of 3: 11.26 s per GiB
+PASS
+boundary exit 0

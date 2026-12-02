@@ -1,0 +1,17 @@
+record: 20000 lines, 100 checkpoints, 6.1 MiB, written in 1122 ms
+
+read                                           engine time    engine peak
+engine start                                      149.6 ms      17.25 MiB  
+record.query, first 100 lines                      47.0 ms       6.09 MiB  100 lines
+record.query, 100 lines from the middle            45.9 ms       6.09 MiB  100 lines
+record.query, last 100 lines                       53.2 ms       6.09 MiB  100 lines
+whole record through the client                 10397.7 ms       6.16 MiB  104 pages, 20000 lines; status waited up to 201.9 ms (682 asked)
+checkpoints.list                                  192.0 ms      91.24 MiB  100 rows
+checkpoints.list, again                           186.9 ms      84.19 MiB  100 rows
+receipts.list                                      82.9 ms      84.19 MiB  100 rows
+receipts.get, a receipt of 200 lines              177.7 ms      84.19 MiB  64 facts, 135 more
+receipts.get, the last receipt                    214.4 ms      84.19 MiB  64 facts, 135 more
+receipts.export markdown, 200 lines, as text      208.3 ms      84.27 MiB  92448 bytes of text
+receipts.export markdown, whole record, file      320.5 ms     129.93 MiB  written
+receipts.export jsonl, whole record, file         523.6 ms     151.14 MiB  written
+record.verify                                      66.7 ms       6.05 MiB  ok true, 20000 lines

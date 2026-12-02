@@ -1,0 +1,29 @@
+=== full, writes first
+filled in 2 rounds: filler 27836 KiB, last flush No space left on device; statfs free now 1220608 bytes; a 512 B append fails
+  overwrite 32 B of the index in place                     pwrite ok                     F_BARRIERFSYNC ok                     F_FULLFSYNC ok                     read back: new bytes
+  append 32 B to the index, inside its last block          pwrite ok                     F_BARRIERFSYNC ok                     F_FULLFSYNC ok                     read back: new bytes
+  append 32 B to the index, into a new block               pwrite No space left on device F_BARRIERFSYNC -                      F_FULLFSYNC -                      read back: -
+  overwrite 4 KiB of an unshared delta in place            pwrite ok                     F_BARRIERFSYNC ok                     F_FULLFSYNC ok                     read back: new bytes
+  overwrite 32 B of an unshared delta in place             pwrite ok                     F_BARRIERFSYNC ok                     F_FULLFSYNC ok                     read back: new bytes
+  overwrite all 1 MiB of an unshared delta in place        pwrite ok                     F_BARRIERFSYNC ok                     F_FULLFSYNC ok                     read back: new bytes
+    free change after it                                   0 KiB
+  append 4 KiB to a delta (the hook's next copy)           pwrite No space left on device F_BARRIERFSYNC -                      F_FULLFSYNC -                      read back: -
+  overwrite 32 B of a block a clone shares                 pwrite ok                     F_BARRIERFSYNC No space left on device F_FULLFSYNC No space left on device read back: new bytes
+  create an empty file                                     No space left on device
+  rename it                                                No such file or directory
+  unlink it                                                No such file or directory
+  F_PUNCHHOLE 64 KiB of the clone (blocks shared)          ok; free change -16 KiB
+  F_PUNCHHOLE 256 KiB of an unshared delta                 ok, flush ok; free change 272 KiB
+  then: append 32 B to the index, into a new block         pwrite No space left on device F_BARRIERFSYNC -                      F_FULLFSYNC -                      read back: -
+  then: append 4 KiB to a delta                            pwrite ok                     F_BARRIERFSYNC ok                     F_FULLFSYNC ok                     read back: new bytes
+  then: overwrite 32 B of a block a clone shares           pwrite ok                     F_BARRIERFSYNC No space left on device F_FULLFSYNC No space left on device read back: new bytes
+  unlink the filler                                        free change 27808 KiB, seen by statfs after 0.00 s
+=== full, punch first
+filled in 2 rounds: filler 27836 KiB, last flush No space left on device; statfs free now 1220608 bytes; a 512 B append fails
+  F_PUNCHHOLE 256 KiB of an unshared delta, first          ok; free change 244 KiB
+  then: append 32 B to the index, into a new block         pwrite No space left on device F_BARRIERFSYNC -                      F_FULLFSYNC -                      read back: -
+  then: overwrite 32 B of a block a clone shares           pwrite ok                     F_BARRIERFSYNC No space left on device F_FULLFSYNC No space left on device read back: new bytes
+  then: append 4 KiB to a delta                            pwrite ok                     F_BARRIERFSYNC ok                     F_FULLFSYNC ok                     read back: new bytes
+  then: append 32 B to the index, into a new block         pwrite ok                     F_BARRIERFSYNC ok                     F_FULLFSYNC ok                     read back: new bytes
+  after the filler is gone: overwrite 32 B the clone shares pwrite ok                     F_BARRIERFSYNC ok                     F_FULLFSYNC ok                     read back: new bytes
+  after the filler is gone: append 32 B to the index       pwrite ok                     F_BARRIERFSYNC ok                     F_FULLFSYNC ok                     read back: new bytes

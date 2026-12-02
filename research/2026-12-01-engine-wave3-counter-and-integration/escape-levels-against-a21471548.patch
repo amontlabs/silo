@@ -1,0 +1,36 @@
+diff --git a/engine/src/loop/inputs.zig b/engine/src/loop/inputs.zig
+index f190db431..23e5ba886 100644
+--- a/engine/src/loop/inputs.zig
++++ b/engine/src/loop/inputs.zig
+@@ -285,15 +285,25 @@ pub fn redactObservation(gpa: std.mem.Allocator, vault: *const Vault, raw: *inpu
+     return .keep;
+ }
+ 
+-/// Whether `url` with its `%XX` escapes undone, and with `+` read as a space too, as a query is
+-/// read, holds a value the vault holds. Each decoded copy is wiped.
++/// How many times a URL's escapes are undone: a URL nested in a query is escaped once more for
++/// each level, `/` written `%2F`, then `%252F`, and each page it passes through undoes one.
++const escape_levels_max = 4;
++
++/// Whether `url` with its `%XX` escapes undone, once or again up to `escape_levels_max` times,
++/// and with `+` read as a space too, as a query is read, holds a value the vault holds. Each
++/// decoded copy is wiped.
+ fn escapedHoldsValue(vault: *const Vault, url: []const u8) bool {
+     if (std.mem.indexOfAny(u8, url, "%+") == null) return false;
+-    var buf: [api.Url.capacity]u8 = undefined;
+-    defer std.crypto.secureZero(u8, &buf);
++    var bufs: [2][api.Url.capacity]u8 = undefined;
++    defer std.crypto.secureZero(u8, std.mem.asBytes(&bufs));
+     for ([_]bool{ false, true }) |plus_is_space| {
+-        const decoded = percentDecode(url, &buf, plus_is_space);
+-        if (!std.mem.eql(u8, decoded, url) and vault.appearsIn(decoded)) return true;
++        var text = url;
++        for (0..escape_levels_max) |level| {
++            const decoded = percentDecode(text, &bufs[level % 2], plus_is_space);
++            if (std.mem.eql(u8, decoded, text)) break;
++            if (vault.appearsIn(decoded)) return true;
++            text = decoded;
++        }
+     }
+     return false;
+ }

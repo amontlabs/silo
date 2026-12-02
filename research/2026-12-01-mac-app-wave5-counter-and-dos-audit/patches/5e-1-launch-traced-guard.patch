@@ -1,0 +1,112 @@
+diff --git a/app/README.md b/app/README.md
+index bbbacb43a..aa541c84f 100644
+--- a/app/README.md
++++ b/app/README.md
+@@ -120,8 +120,8 @@ app/Scripts/launch-traced.sh --build --engine mock --trace full
+ 
+ This builds the app and `silo-e2e-engine`, starts the engine with a mock driver, then starts the
+ app with `SILO_TRACE=full`. Both use a new data folder, so the owner's computers are never
+-touched. The script makes that folder under `$ATELIER_TMP` when its path is short enough, else
+-under `/private/tmp`. It prints one `key=value` a line:
++touched. The script makes that folder under `$ATELIER_TMP` when its path is short enough and
++outside the owner's data, else under `/private/tmp`. It prints one `key=value` a line:
+ 
+ ```text
+ app_pid=28320
+@@ -152,8 +152,8 @@ cannot start it.
+ app connects to an engine already running on its data folder, or waits for one. `--data <dir>`
+ names the data folder. Its path must be short, whatever `--engine` is: `<dir>/run/engine.sock`
+ fits in 103 bytes. An accented letter counts as two bytes. `--data` may not name the owner's
+-data or a folder in it, with any engine, nor a symbolic link to a folder that does not exist.
+-`--trace-file` may not name a file in the owner's data, even with `--live-data`.
++data or a folder in it, with any engine, nor a symbolic link to a folder that does not exist,
++nor a folder whose `run` or `run/engine.sock` is a symbolic link. `--trace-file` may not name a file in the owner's data, even with `--live-data`.
+ 
+ `--live-data` uses the owner's own data: `$SILO_DATA` when it is set, else
+ `~/Library/Application Support/Silo`. It is the only way to the owner's data. Pass it only when
+diff --git a/app/Scripts/launch-traced.sh b/app/Scripts/launch-traced.sh
+index ce0f13650..9fa056908 100755
+--- a/app/Scripts/launch-traced.sh
++++ b/app/Scripts/launch-traced.sh
+@@ -23,8 +23,9 @@ usage: app/Scripts/launch-traced.sh [options]
+                         (default: full)
+   --trace-file <path>   SILO_TRACE_FILE, made absolute, and never in the owner's data
+                         (default: <run_dir>/trace.jsonl)
+-  --data <dir>          SILO_DATA, kept short so <dir>/run/engine.sock fits in 103 bytes, and
+-                        never the owner's data (default: a new folder <run_dir>/d)
++  --data <dir>          SILO_DATA, kept short so <dir>/run/engine.sock fits in 103 bytes, never
++                        the owner's data, and with no link at run or run/engine.sock
++                        (default: a new folder <run_dir>/d)
+   --live-data           the owner's own data, only when the owner asks: $SILO_DATA when set,
+                         else ~/Library/Application Support/Silo
+   --engine <kind>       none (default), mock (silo-e2e-engine) or local (silo-engine)
+@@ -36,8 +37,9 @@ usage: app/Scripts/launch-traced.sh [options]
+ 
+ It prints app_pid, engine_pid, bundle_id, run_dir, data_dir, trace_mode, trace_file, app_log,
+ engine_log, dump_cmd (not with --trace off), stop_cmd and cleanup_cmd, one key=value a line.
+-run_dir is a new folder under $ATELIER_TMP, or /private/tmp when that path is long; it holds the
+-logs, the trace by default and the data unless --data or --live-data names other data.
++run_dir is a new folder under $ATELIER_TMP, or /private/tmp when that path is long or in the
++owner's data; it holds the logs, the trace by default and the data unless --data or --live-data
++names other data.
+ cleanup_cmd removes run_dir and nothing else.
+ EOF
+ }
+@@ -156,13 +158,16 @@ fi
+ 
+ # $1 as APFS compares names by default: without case, and in one Unicode normalization, so
+ # `ÉTÉ` and `été`, or `é` in one code point and in two, are one name. ASCII needs only tr; any
+-# other text goes through perl, and fails when perl cannot fold it.
++# other text goes through perl, and fails when perl cannot fold it. Perl folds by the Unicode it
++# was built with (13 for perl 5.34), and APFS by a newer one: a letter perl does not know, such
++# as the Glagolitic `Ⱟ` of Unicode 14, may have a case APFS folds, so it cannot be folded here.
+ folded() {
+   if [[ -z "$(printf '%s' "$1" | LC_ALL=C tr -d '\001-\177')" ]]; then
+     printf '%s' "$1" | LC_ALL=C tr 'A-Z' 'a-z'
+     return 0
+   fi
+-  /usr/bin/perl -CSA -MUnicode::Normalize -Mfeature=fc -e 'print NFD(fc(NFD($ARGV[0])))' -- "$1" 2>/dev/null
++  /usr/bin/perl -CSA -MUnicode::Normalize -Mfeature=fc \
++    -e 'exit 1 if $ARGV[0] =~ /\p{Unassigned}/; print NFD(fc(NFD($ARGV[0])))' -- "$1" 2>/dev/null
+ }
+ 
+ # True when $1 is $2 or lies under it, as the Mac's disk finds them, whether $2 exists yet or
+@@ -225,6 +230,13 @@ if [[ $live_data -eq 0 && -n "$data_dir" ]]; then
+       fail "--data $data_dir is in the owner's data $owners: pass --live-data instead, and only when the owner asks"
+     fi
+   done
++  # The engine makes <data>/run and its socket itself, never as links, and refuses a linked run
++  # folder. A link there would lead the app, which connects to <data>/run/engine.sock, to the
++  # socket of another engine, the owner's among them.
++  for made in "$data_dir/run" "$data_dir/run/engine.sock"; do
++    [[ ! -L "$made" ]] ||
++      fail "--data $data_dir holds a symbolic link at ${made#"$data_dir/"}, to $(readlink -- "$made"): give a folder the engine made, or a new one"
++  done
+ fi
+ 
+ # The length of $1 in bytes, whatever the locale: an accented letter counts as two.
+@@ -299,14 +311,19 @@ if [[ -n "$trace_file" ]]; then
+ fi
+ 
+ # The run's folder holds the trace, the logs and, by default, the data. It is made in
+-# $ATELIER_TMP when that path is short, else in /private/tmp, and its links are resolved, so the
+-# socket path stays short and the engine is never handed a link such as /tmp. It is kept when
+-# the script exits, with or without --wait, so its trace and logs can be read; cleanup_cmd
+-# removes it.
++# $ATELIER_TMP when that path is short and not in the owner's data, else in /private/tmp, and its
++# links are resolved, so the socket path stays short and the engine is never handed a link such
++# as /tmp. It is kept when the script exits, with or without --wait, so its trace and logs can be
++# read; cleanup_cmd removes it.
+ base="/private/tmp"
+ if [[ -n "${ATELIER_TMP:-}" && -d "$ATELIER_TMP" ]]; then
+   atelier_tmp="$(cd -- "$ATELIER_TMP" && pwd -P)"
+-  if [[ $(byte_length "$atelier_tmp") -lt 64 ]]; then base="$atelier_tmp"; fi
++  # The run's folder holds the default data and the trace, which never go in the owner's data.
++  in_owners=0
++  for owners in "${owners_dirs[@]}"; do
++    if within "$atelier_tmp" "$owners"; then in_owners=1; fi
++  done
++  if [[ $in_owners -eq 0 && $(byte_length "$atelier_tmp") -lt 64 ]]; then base="$atelier_tmp"; fi
+ fi
+ run_dir="$(mktemp -d "$base/silo-traced-XXXXXX")"
+ run_dir="$(cd -- "$run_dir" && pwd -P)"

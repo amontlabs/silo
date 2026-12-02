@@ -1,0 +1,184 @@
+--- a/engine/src/command/command.zig
++++ b/engine/src/command/command.zig
+@@ -166,6 +166,8 @@
+ pub const FdWriter = struct {
+     fd: sys.Fd,
+     interface: Writer,
++    /// Whether what was written so far ends inside a line.
++    mid_line: bool = false,
+ 
+     pub fn init(fd: sys.Fd, buffer: []u8) FdWriter {
+         return .{ .fd = fd, .interface = .{ .vtable = &.{ .drain = drain }, .buffer = buffer } };
+@@ -173,32 +175,35 @@
+ 
+     fn drain(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
+         const self: *FdWriter = @alignCast(@fieldParentPtr("interface", w));
+-        try put(self.fd, w.buffer[0..w.end]);
++        try self.put(w.buffer[0..w.end]);
+         w.end = 0;
+         var n: usize = 0;
+         for (data[0 .. data.len - 1]) |bytes| {
+-            try put(self.fd, bytes);
++            try self.put(bytes);
+             n += bytes.len;
+         }
+         const pattern = data[data.len - 1];
+         for (0..splat) |_| {
+-            try put(self.fd, pattern);
++            try self.put(pattern);
+             n += pattern.len;
+         }
+         return n;
+     }
+ 
+-    fn put(fd: sys.Fd, bytes: []const u8) Writer.Error!void {
+-        // Marked before `stop` is looked at, so a signal that comes after the look finds the
+-        // write under way and ends the process (`onSignal`).
+-        writing.store(true, .seq_cst);
+-        defer writing.store(false, .seq_cst);
+-        // Once a signal asked `engine follow` to stop, nothing more is printed: a reader that
+-        // does not read would hold the command in its write.
+-        if (stop.load(.seq_cst)) return;
+-        sys.writeAll(fd, bytes) catch |err| switch (err) {
++    /// Writes `bytes`. Once a signal asked `engine follow` to stop, only the rest of a line
++    /// already begun is written, so a program that reads the lines never gets half of one; a
++    /// reader that does not read holds that write until `onAlarm` ends the process.
++    fn put(self: *FdWriter, bytes: []const u8) Writer.Error!void {
++        var rest = bytes;
++        if (stop.load(.acquire)) {
++            if (!self.mid_line) return;
++            if (std.mem.indexOfScalar(u8, rest, '\n')) |end| rest = rest[0 .. end + 1];
++        }
++        if (rest.len == 0) return;
++        sys.writeAll(self.fd, rest) catch |err| switch (err) {
+             error.WriteFailed => return error.WriteFailed,
+         };
++        self.mid_line = rest[rest.len - 1] != '\n';
+     }
+ };
+ 
+@@ -207,20 +212,19 @@
+ var following: std.atomic.Value(bool) = .init(false);
+ /// The connection `engine follow` waits on, shut by a signal to wake it at once.
+ var follow_fd: std.atomic.Value(sys.Fd) = .init(-1);
+-/// Set while an `FdWriter` writes to a descriptor: a write to a reader that does not read waits,
+-/// and takes a signal's `EINTR` as a reason to write again, so `engine follow` would never look
+-/// at `stop`.
+-var writing: std.atomic.Value(bool) = .init(false);
++/// How long `engine follow` may take to end after a signal: to finish the line it was printing,
++/// and to look at `stop`. A reader that does not read would hold it in its write for ever.
++const stop_grace_s = 1;
+ 
+ /// SIGINT, SIGTERM, SIGHUP and SIGQUIT. A prompt that changed the terminal puts it back first,
+ /// throwing away what was typed: no part of a secret's value is left for the shell. `engine
+-/// follow` then stops, with 0, at once when the signal came while it wrote, else at its next
+-/// look; anything else ends at once, as the signal would end it.
++/// follow` then finishes the line it was printing and stops at its next look, with 0, and
++/// `onAlarm` ends it after `stop_grace_s` if anything holds it; anything else ends at once, as
++/// the signal would end it.
+ fn onSignal(sig: std.posix.SIG) callconv(.c) void {
+     secret_input.restoreEcho();
+     if (following.load(.acquire)) {
+-        stop.store(true, .seq_cst);
+-        if (writing.load(.seq_cst)) std.c._exit(0);
++        if (!stop.swap(true, .acq_rel)) _ = std.c.alarm(stop_grace_s);
+         const fd = follow_fd.load(.acquire);
+         if (fd >= 0) _ = std.c.shutdown(fd, std.c.SHUT.RDWR);
+         return;
+@@ -228,6 +232,13 @@
+     std.c._exit(128 + @as(c_int, @intCast(@backingInt(sig))));
+ }
+ 
++/// SIGALRM, armed only by a signal that stopped `engine follow`: what still holds it, a write to a
++/// reader that does not read, ends here, with 0 as a stop does.
++fn onAlarm(_: std.posix.SIG) callconv(.c) void {
++    secret_input.restoreEcho();
++    std.c._exit(0);
++}
++
+ /// SIGPIPE: restores a prompt's terminal and ends the command silently (141), even while
+ /// `engine follow` runs.
+ fn onPipe(_: std.posix.SIG) callconv(.c) void {
+@@ -269,14 +280,16 @@
+     const hardened = if (sys.disableCoreDumps()) |_| true else |err| switch (err) {
+         error.LimitFailed => false,
+     };
+-    // Each of the five signals is held off while the handler of another runs: a second signal
++    // Each of the six signals is held off while the handler of another runs: a second signal
+     // never cuts into the first one's putting the terminal back. SIGPIPE is among them so a
+     // closed pipe ends the command silently (141) after restoring a prompt's terminal; the
+-    // engine's own socket uses SO_NOSIGPIPE / MSG_NOSIGNAL and never raises SIGPIPE.
++    // engine's own socket uses SO_NOSIGPIPE / MSG_NOSIGNAL and never raises SIGPIPE. SIGALRM is
++    // armed only once a signal stopped `engine follow`.
+     const signals = [_]std.posix.SIG{ .INT, .TERM, .HUP, .QUIT };
+     var mask = std.posix.sigemptyset();
+     for (signals) |sig| std.posix.sigaddset(&mask, sig);
+     std.posix.sigaddset(&mask, .PIPE);
++    std.posix.sigaddset(&mask, .ALRM);
+     var act: std.posix.Sigaction = .{
+         .handler = .{ .handler = onSignal },
+         .mask = mask,
+@@ -289,6 +302,12 @@
+         .flags = 0,
+     };
+     std.posix.sigaction(.PIPE, &pipe_act, null);
++    var alarm_act: std.posix.Sigaction = .{
++        .handler = .{ .handler = onAlarm },
++        .mask = mask,
++        .flags = 0,
++    };
++    std.posix.sigaction(.ALRM, &alarm_act, null);
+     // A standard descriptor left closed is opened on /dev/null, before anything else opens one:
+     // else the engine's socket could take its number, and be read as standard input.
+     for ([_]sys.Fd{ std.c.STDIN_FILENO, std.c.STDOUT_FILENO, std.c.STDERR_FILENO }) |fd| {
+--- a/engine/test/command_test.zig
++++ b/engine/test/command_test.zig
+@@ -2715,3 +2715,48 @@
+     // What was typed so far is no value: nobody ended the line.
+     try testing.expectError(error.ReadFailed, t.got);
+ }
++
++test "W2B-1: a signal that stops engine follow while it prints leaves no line cut in two" {
++    var tmp = try support.TmpDir.make("cmd-follow-cut");
++    defer tmp.remove();
++    const records = try gpa.alloc(api.EventRecord, 6000);
++    defer gpa.free(records);
++    for (records, 1..) |*r, seq| r.* = .{ .seq = @fromBackingInt(seq), .ends_input = true, .event = .{ .session_registered = .{ .session = @fromBackingInt(1) } } };
++    const fake = try support.FakeEngine.start(gpa, tmp.path(), @fromBackingInt(0xfa4e), &.{records});
++    defer fake.stop();
++    var child = try std.process.spawn(testing.io, .{
++        .argv = &.{ silo_bin.path, "--data", tmp.path(), "engine", "follow", "--json" },
++        .stdin = .ignore,
++        .stdout = .pipe,
++        .stderr = .ignore,
++    });
++    defer child.kill(testing.io);
++    // A reader that reads, slowly: the command prints faster than it is read, and so is in its
++    // write when the signal comes, as behind a pipe to a slow program.
++    const out = child.stdout.?.handle;
++    var got: std.ArrayList(u8) = .empty;
++    defer got.deinit(gpa);
++    var piece: [256]u8 = undefined;
++    var signalled = false;
++    while (true) {
++        if (!try io.socket.pollReadable(out, 5000)) return error.Timeout;
++        const n = std.c.read(out, &piece, piece.len);
++        if (n < 0) return error.ReadFailed;
++        if (n == 0) break;
++        try got.appendSlice(gpa, piece[0..@intCast(n)]);
++        if (!signalled and got.items.len >= 64 * 1024) {
++            try testing.expectEqual(@as(c_int, 0), std.c.kill(child.id.?, .TERM));
++            signalled = true;
++        }
++        sys.sleepMs(1);
++    }
++    try testing.expect(signalled);
++    const term = try child.wait(testing.io);
++    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term);
++    // It said it ended well: every line it printed is whole, the last one too.
++    if (got.items[got.items.len - 1] != '\n') {
++        const last = std.mem.lastIndexOfScalar(u8, got.items, '\n') orelse 0;
++        std.debug.print("exit 0, and the last line is cut: {s}\n", .{got.items[last + 1 ..]});
++        return error.TestUnexpectedResult;
++    }
++}

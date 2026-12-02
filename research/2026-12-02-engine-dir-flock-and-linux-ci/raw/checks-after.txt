@@ -1,0 +1,39 @@
+# The engine part of tools/ci/check.sh, step by step, on the tree of the branch's second commit.
+# Each line: step, exit status, seconds; then the step's own summary.
+
+## macOS (polarzero's Mac, arm64, Zig 0.17.1)
+build exit 0 22s
+check-source exit 0 1s
+test exit 0 157s
+test-tiny exit 0 111s
+test-c-api exit 0 25s
+sim exit 0 15s
+sim-tiny exit 0 7s
+loop-sim exit 0 206s
+done
+source check: 50 files of src (15 core, 1 protocol, 7 loop, 2 recorder, 1 drivers, 2 client, 11 command, 1 receipts, 7 io, 2 program, 1 tests), 0 refused forms; 66 planted files, 0 missed; 0 rules without a planted file
+every check runs: 22 modules, 21 run their tests, 0 of them reaching none; 59 files hold tests, 0 that nothing runs; 0 skips not listed
+test: Build Summary: 50/50 steps succeeded; 462/463 tests passed (1 skipped)
+test-tiny: Build Summary: 50/50 steps succeeded; 462/463 tests passed (1 skipped)
+sim: explore: every law held on every transition
+sim-tiny: explore: every law held on every transition
+loop-sim: 11004 runs, 10980 faults struck, 532218 actions, 451310 inputs acknowledged, 34188 starts, 11213 stops by a fault, 17794 crashes, 3732 warm restarts, 163033 saves, 1454092 segments rotated, 84549 scopes verified, 64793 calls refused, 4460 values redacted, 11138 wall jumps, 1703 record files compared, 2566243405 bytes scanned for secrets, 1286 stops before lines (1 of registers, 187 of programs' words, 7 of ticks that expired a link), 2976 lines compared after them
+
+## Linux (Ubuntu 26.04, x86_64, glibc 2.43, Zig 0.17.1), native
+build exit 0 40s
+check-source exit 0 0s
+test exit 0 462s
+test-tiny exit 0 142s
+test-c-api exit 0 5s
+sim exit 0 21s
+sim-tiny exit 0 9s
+loop-sim exit 0 540s
+done
+source check: 50 files of src (15 core, 1 protocol, 7 loop, 2 recorder, 1 drivers, 2 client, 11 command, 1 receipts, 7 io, 2 program, 1 tests), 0 refused forms; 66 planted files, 0 missed; 0 rules without a planted file
+every check runs: 22 modules, 21 run their tests, 0 of them reaching none; 59 files hold tests, 0 that nothing runs; 0 skips not listed
+test: Build Summary: 50/50 steps succeeded; 462/463 tests passed (1 skipped)
+test-tiny: Build Summary: 50/50 steps succeeded; 462/463 tests passed (1 skipped)
+test-c-api, run again with -Drerun=true --summary all: Build Summary: 6/6 steps succeeded; 29/29 tests passed
+sim: explore: every law held on every transition
+sim-tiny: explore: every law held on every transition
+loop-sim: 11004 runs, 10980 faults struck, 532218 actions, 451310 inputs acknowledged, 34188 starts, 11213 stops by a fault, 17794 crashes, 3732 warm restarts, 163033 saves, 1454092 segments rotated, 84549 scopes verified, 64793 calls refused, 4460 values redacted, 11138 wall jumps, 1703 record files compared, 2566243405 bytes scanned for secrets, 1286 stops before lines (1 of registers, 187 of programs' words, 7 of ticks that expired a link), 2976 lines compared after them

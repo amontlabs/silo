@@ -1,0 +1,22 @@
+view-bench MiB=256 rounds=3, best of 3, seconds per GiB decoded and searched (release-safe builds)
+
+Quiet runs, load average 7 to 15, 2 December 2026 at about 02:05-02:15:
+  Wave 3D        runs dense 8.36  runs sparse 7.90  whole dense 8.15  whole sparse 7.91
+  + 17, 18       runs dense 24.91 then 26.64, runs sparse 17.52, whole dense 23.95
+  + 17 to 19     runs dense 11.79  runs sparse 5.86  whole dense 11.89  whole sparse 4.41
+  (first measurement of the dense text before the bench took a text mode: Wave 3D runs 8.50, whole 8.33)
+
+poc/boundary/run.sh, load average about 46 to 66:
+  Wave 3D        runs dense 16.57  runs sparse 15.91
+  series 17-20   runs dense 31.88  runs sparse 11.26
+
+Interleaved, back to back, load average 56 to 66:
+  Wave 3D        runs dense 20.48  runs sparse 23.31  whole dense 8.57   whole sparse 15.81
+  series 17-20   runs dense 24.68  runs sparse 12.63  whole dense 14.45  whole sparse 8.46
+
+relay-fuzz (Wave 3D's poc/relay_fuzz.zig) on the series 17-20, load average 52 to 60:
+relay-fuzz: 15000 runs, seed 20261203, 80.8 s (34.9 s user), 186 runs/s, 365.4 MB of coded replies
+  gzip     runs    3738  with a value    2914 (escaped    479, stepped over    481, cut short    484)  value forwarded as it is    0  readable    0  not cut    0  clean reply cut    0
+  deflate  runs    3759  with a value    2845 (escaped    498, stepped over      0, cut short    469)  value forwarded as it is    0  readable    0  not cut    0  clean reply cut    0
+  zstd     runs    3755  with a value    2929 (escaped    463, stepped over    463, cut short    442)  value forwarded as it is    0  readable    0  not cut    0  clean reply cut    0
+  br       runs    3748  with a value    2820 (escaped    434, stepped over      0, cut short    461)  value forwarded as it is    0  readable    0  not cut    0  clean reply cut    0

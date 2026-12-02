@@ -1,0 +1,6 @@
+# replay.rs with tap-write-ranges.diff applied to the 2026-11-29 tap (nothing else), on the SIZE=2G FILL=0 attack log:
+# write facts now carry every range of blocks written in place.
+gaps=1
+{"c":7,"op":"write","ino":15,"gen":3369346448,"blocks":1,"ranges":[[33282,1]],"path":"/other/c.txt"}
+{"c":9,"op":"write","ino":15,"gen":3369346448,"blocks":1,"ranges":[[33282,1]],"path":"/other/c.txt"}
+{"c":9,"op":"unowned","blocks":1,"ranges":[[33792,1]]}

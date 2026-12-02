@@ -1,0 +1,131 @@
+--- a/research/2026-11-29-jbd2-benchmark/observer/src/jbd2.rs
++++ b/research/2026-11-29-jbd2-benchmark/observer/src/jbd2.rs
+@@ -1,5 +1,7 @@
+ //! jbd2's log, as the kernel writes it in ext4's journal: its superblock, and one committed
+-//! transaction read from consecutive journal positions with every checksum checked.
++//! transaction read from consecutive journal positions with every checksum checked. The log
++//! comes from root inside the computer: positions stay inside the log, every block is a whole
++//! block, and a transaction reads at most a bounded number of them.
+ 
+ use crate::ext4::{BS, Blk, R, be32};
+ 
+@@ -10,6 +12,8 @@
+ const INCOMPAT_CSUM_V2: u32 = 0x8;
+ const INCOMPAT_CSUM_V3: u32 = 0x10;
+ const INCOMPAT_FAST_COMMIT: u32 = 0x20;
++/// A journal longer than this (64 GiB of 4 KiB blocks) is refused; mke2fs makes none near it.
++pub const MAX_JOURNAL: u32 = 1 << 24;
+ 
+ /// crc32c as jbd2 and ext4 use it: the bare update, with no inversion before or after.
+ pub fn raw_crc(crc: u32, data: &[u8]) -> u32 {
+@@ -31,7 +35,7 @@
+ 
+ impl JSuper {
+     pub fn parse(b: &[u8]) -> R<JSuper> {
+-        if be32(b, 0) != MAGIC || !(3..=4).contains(&be32(b, 4)) {
++        if b.len() < 1024 || be32(b, 0) != MAGIC || !(3..=4).contains(&be32(b, 4)) {
+             crate::refuse!("journal-superblock");
+         }
+         if be32(b, 0xC) as u64 != BS {
+@@ -58,9 +62,13 @@
+             csum_v2: incompat & INCOMPAT_CSUM_V2 != 0,
+             seed: raw_crc(0xFFFF_FFFF, &b[0x30..0x40]),
+         };
+-        if s.first == 0 || s.first >= s.maxlen {
++        // `start` is 0 for an empty log, else a position inside it.
++        if s.first == 0 || s.first >= s.maxlen || s.maxlen > MAX_JOURNAL || (s.start != 0 && !(s.first..s.maxlen).contains(&s.start)) {
+             crate::refuse!("journal-superblock-bounds");
+         }
++        if s.csum_v2 && s.csum_v3 {
++            crate::refuse!("journal-csum-v2-and-v3");
++        }
+         Ok(s)
+     }
+ 
+@@ -68,8 +76,9 @@
+         self.csum_v2 || self.csum_v3
+     }
+ 
++    /// The position after `pos`, wrapping to `first`; `pos` past the log also goes to `first`.
+     pub fn next(&self, pos: u32) -> u32 {
+-        if pos + 1 >= self.maxlen { self.first } else { pos + 1 }
++        if pos >= self.maxlen - 1 { self.first } else { pos + 1 }
+     }
+ 
+     fn tag_bytes(&self) -> usize {
+@@ -148,13 +157,20 @@
+     let mut pos = start;
+     let tag_bytes = j.tag_bytes();
+     let tail = if j.csum() { 4 } else { 0 };
+-    let mut budget = j.maxlen;
++    if !(j.first..j.maxlen).contains(&start) {
++        return Parse::Bad(format!("journal-start {start}"));
++    }
++    // One pass round the log at most: a transaction never spans more than the whole journal.
++    let mut budget = j.maxlen - j.first;
+     loop {
+         if budget == 0 {
+             return Parse::Bad("journal-loop".into());
+         }
+         budget -= 1;
+         let Some(b) = get(pos) else { return Parse::Missing(pos) };
++        if b.len() != BS as usize {
++            return Parse::Bad(format!("journal-block-size {pos}"));
++        }
+         if be32(&b, 0) != MAGIC || be32(&b, 8) != seq {
+             return if pos == start { Parse::NotHere } else { Parse::Missing(pos) };
+         }
+@@ -167,35 +183,32 @@
+                 }
+                 let mut o = 12usize;
+                 while o + tag_bytes <= BS as usize - tail {
+-                    let (mut blk, flags, want);
+-                    if j.csum_v3 {
+-                        blk = be32(&b, o) as u64;
+-                        flags = be32(&b, o + 4);
+-                        if j.is64 {
+-                            blk |= (be32(&b, o + 8) as u64) << 32;
+-                        }
+-                        want = be32(&b, o + 12);
++                    // journal_block_tag3_t: blocknr, flags (be32), blocknr_high, checksum.
++                    // journal_block_tag_t: blocknr, checksum (be16, csum v2), flags (be16),
++                    // blocknr_high; the flags are at byte 6 whether or not there is a checksum.
++                    let mut blk = be32(&b, o) as u64;
++                    let (flags, want) = if j.csum_v3 {
++                        (be32(&b, o + 4), be32(&b, o + 12))
+                     } else {
+-                        blk = be32(&b, o) as u64;
+-                        let mut k = o + 4;
+-                        if j.csum_v2 {
+-                            want = u16::from_be_bytes([b[k], b[k + 1]]) as u32;
+-                            k += 2;
+-                        } else {
+-                            want = 0;
+-                        }
+-                        flags = u16::from_be_bytes([b[k], b[k + 1]]) as u32;
+-                        if j.is64 {
+-                            blk |= (be32(&b, k + 2) as u64) << 32;
+-                        }
++                        let c = if j.csum_v2 { u16::from_be_bytes([b[o + 4], b[o + 5]]) as u32 } else { 0 };
++                        (u16::from_be_bytes([b[o + 6], b[o + 7]]) as u32, c)
++                    };
++                    if j.is64 {
++                        blk |= (be32(&b, o + 8) as u64) << 32;
+                     }
+                     o += tag_bytes;
+                     if flags & 2 == 0 {
+                         o += 16;
+                     }
++                    if budget == 0 {
++                        return Parse::Bad("journal-loop".into());
++                    }
++                    budget -= 1;
+                     pos = j.next(pos);
+-                    budget = budget.saturating_sub(1);
+                     let Some(d) = get(pos) else { return Parse::Missing(pos) };
++                    if d.len() != BS as usize {
++                        return Parse::Bad(format!("journal-block-size {pos}"));
++                    }
+                     t.positions.push(pos);
+                     t.checksums += 1;
+                     if !j.data_ok(seq, &d, want) {

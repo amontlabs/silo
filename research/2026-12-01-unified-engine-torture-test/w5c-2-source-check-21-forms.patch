@@ -1,0 +1,455 @@
+diff --git a/engine/check/planted/catch_empty-discard.zig b/engine/check/planted/catch_empty-discard.zig
+new file mode 100644
+index 000000000..f9f544e34
+--- /dev/null
++++ b/engine/check/planted/catch_empty-discard.zig
+@@ -0,0 +1,6 @@
++fn write() error{WriteFailed}!void {}
++pub fn save() void {
++    write() catch |err| {
++        _ = err;
++    };
++}
+diff --git a/engine/check/planted/direct_os_call-debug_io.zig b/engine/check/planted/direct_os_call-debug_io.zig
+new file mode 100644
+index 000000000..b7f0337d5
+--- /dev/null
++++ b/engine/check/planted/direct_os_call-debug_io.zig
+@@ -0,0 +1,5 @@
++const std = @import("std");
++pub fn entropy(buf: []u8) void {
++    const io = std.Options.debug_io;
++    io.random(buf);
++}
+diff --git a/engine/check/planted/failure_as_zero-as.zig b/engine/check/planted/failure_as_zero-as.zig
+new file mode 100644
+index 000000000..8936ec757
+--- /dev/null
++++ b/engine/check/planted/failure_as_zero-as.zig
+@@ -0,0 +1,4 @@
++const std = @import("std");
++pub fn count(s: []const u8) u32 {
++    return std.fmt.parseInt(u32, s, 10) catch @as(u32, 0);
++}
+diff --git a/engine/check/planted/failure_as_zero-block.zig b/engine/check/planted/failure_as_zero-block.zig
+new file mode 100644
+index 000000000..cb5c84a72
+--- /dev/null
++++ b/engine/check/planted/failure_as_zero-block.zig
+@@ -0,0 +1,6 @@
++const std = @import("std");
++pub fn count(s: []const u8) u32 {
++    return std.fmt.parseInt(u32, s, 10) catch blk: {
++        break :blk 0;
++    };
++}
+diff --git a/engine/check/planted/failure_as_zero-hex.zig b/engine/check/planted/failure_as_zero-hex.zig
+new file mode 100644
+index 000000000..aff3d4f84
+--- /dev/null
++++ b/engine/check/planted/failure_as_zero-hex.zig
+@@ -0,0 +1,4 @@
++const std = @import("std");
++pub fn count(s: []const u8) u32 {
++    return std.fmt.parseInt(u32, s, 10) catch 0x0;
++}
+diff --git a/engine/check/planted/io_import-debug_io.zig b/engine/check/planted/io_import-debug_io.zig
+new file mode 100644
+index 000000000..ea4bcb724
+--- /dev/null
++++ b/engine/check/planted/io_import-debug_io.zig
+@@ -0,0 +1,4 @@
++const std = @import("std");
++pub fn entropy(buf: []u8) void {
++    std.Options.debug_io.random(buf);
++}
+diff --git a/engine/check/planted/print_or_log-dump.zig b/engine/check/planted/print_or_log-dump.zig
+new file mode 100644
+index 000000000..d9c23ed6b
+--- /dev/null
++++ b/engine/check/planted/print_or_log-dump.zig
+@@ -0,0 +1,4 @@
++const std = @import("std");
++pub fn say() void {
++    std.debug.dumpCurrentStackTrace(.{});
++}
+diff --git a/engine/check/planted/print_or_log-lock_stderr.zig b/engine/check/planted/print_or_log-lock_stderr.zig
+new file mode 100644
+index 000000000..eb556f79b
+--- /dev/null
++++ b/engine/check/planted/print_or_log-lock_stderr.zig
+@@ -0,0 +1,5 @@
++const std = @import("std");
++pub fn say() void {
++    var buf: [64]u8 = undefined;
++    _ = std.debug.lockStderr(&buf);
++}
+diff --git a/engine/check/planted/print_or_log-options.zig b/engine/check/planted/print_or_log-options.zig
+new file mode 100644
+index 000000000..949665497
+--- /dev/null
++++ b/engine/check/planted/print_or_log-options.zig
+@@ -0,0 +1,4 @@
++const std = @import("std");
++pub fn say() void {
++    std.options.logFn(.err, .default, "x", .{});
++}
+diff --git a/engine/check/planted/silent_orelse_return-return_void.zig b/engine/check/planted/silent_orelse_return-return_void.zig
+new file mode 100644
+index 000000000..d98ce567e
+--- /dev/null
++++ b/engine/check/planted/silent_orelse_return-return_void.zig
+@@ -0,0 +1,4 @@
++pub fn stop(x: ?*u8) void {
++    const row = x orelse return {};
++    row.* = 0;
++}
+diff --git a/engine/check/planted/tag_comparison-count.zig b/engine/check/planted/tag_comparison-count.zig
+new file mode 100644
+index 000000000..cb74fecc8
+--- /dev/null
++++ b/engine/check/planted/tag_comparison-count.zig
+@@ -0,0 +1,5 @@
++const std = @import("std");
++const S = enum { running, stopped };
++pub fn running(s: S) bool {
++    return std.mem.count(u8, @tagName(s), "running") == 1;
++}
+diff --git a/engine/check/planted/tag_comparison-find.zig b/engine/check/planted/tag_comparison-find.zig
+new file mode 100644
+index 000000000..67136ab02
+--- /dev/null
++++ b/engine/check/planted/tag_comparison-find.zig
+@@ -0,0 +1,5 @@
++const std = @import("std");
++const S = enum { running, stopped };
++pub fn running(s: S) bool {
++    return std.mem.find(u8, @tagName(s), "run") != null;
++}
+diff --git a/engine/check/planted/tag_comparison-find_diff.zig b/engine/check/planted/tag_comparison-find_diff.zig
+new file mode 100644
+index 000000000..f2ef47225
+--- /dev/null
++++ b/engine/check/planted/tag_comparison-find_diff.zig
+@@ -0,0 +1,5 @@
++const std = @import("std");
++const S = enum { running, stopped };
++pub fn running(s: S) bool {
++    return std.mem.findDiff(u8, @tagName(s), "running") == null;
++}
+diff --git a/engine/check/planted/tag_comparison-find_ignore_case.zig b/engine/check/planted/tag_comparison-find_ignore_case.zig
+new file mode 100644
+index 000000000..e4cb43247
+--- /dev/null
++++ b/engine/check/planted/tag_comparison-find_ignore_case.zig
+@@ -0,0 +1,5 @@
++const std = @import("std");
++const S = enum { running, stopped };
++pub fn running(s: S) bool {
++    return std.ascii.findIgnoreCase(@tagName(s), "RUN") != null;
++}
+diff --git a/engine/check/planted/tag_comparison-find_last.zig b/engine/check/planted/tag_comparison-find_last.zig
+new file mode 100644
+index 000000000..e12289d39
+--- /dev/null
++++ b/engine/check/planted/tag_comparison-find_last.zig
+@@ -0,0 +1,5 @@
++const std = @import("std");
++const S = enum { running, stopped };
++pub fn running(s: S) bool {
++    return std.mem.findLast(u8, @tagName(s), "run") != null;
++}
+diff --git a/engine/check/planted/tag_comparison-less_than.zig b/engine/check/planted/tag_comparison-less_than.zig
+new file mode 100644
+index 000000000..ec9fc8cf1
+--- /dev/null
++++ b/engine/check/planted/tag_comparison-less_than.zig
+@@ -0,0 +1,5 @@
++const std = @import("std");
++const S = enum { running, stopped };
++pub fn before(s: S) bool {
++    return std.mem.lessThan(u8, @tagName(s), "running");
++}
+diff --git a/engine/check/planted/tag_comparison-name_byte.zig b/engine/check/planted/tag_comparison-name_byte.zig
+new file mode 100644
+index 000000000..0f269aa97
+--- /dev/null
++++ b/engine/check/planted/tag_comparison-name_byte.zig
+@@ -0,0 +1,4 @@
++const S = enum { running, stopped };
++pub fn running(s: S) bool {
++    return @tagName(s)[0] == 0x72;
++}
+diff --git a/engine/check/planted/tag_comparison-name_len.zig b/engine/check/planted/tag_comparison-name_len.zig
+new file mode 100644
+index 000000000..06fade733
+--- /dev/null
++++ b/engine/check/planted/tag_comparison-name_len.zig
+@@ -0,0 +1,4 @@
++const S = enum { running, stopped };
++pub fn running(s: S) bool {
++    return @tagName(s).len == 7;
++}
+diff --git a/engine/check/planted/tag_comparison-name_slice.zig b/engine/check/planted/tag_comparison-name_slice.zig
+new file mode 100644
+index 000000000..80666e573
+--- /dev/null
++++ b/engine/check/planted/tag_comparison-name_slice.zig
+@@ -0,0 +1,5 @@
++const std = @import("std");
++const S = enum { running, stopped };
++pub fn running(s: S) bool {
++    return std.mem.eql(u8, @tagName(s)[0..3], "run");
++}
+diff --git a/engine/check/planted/unchecked_cast-field_parent.zig b/engine/check/planted/unchecked_cast-field_parent.zig
+new file mode 100644
+index 000000000..4bf255c5b
+--- /dev/null
++++ b/engine/check/planted/unchecked_cast-field_parent.zig
+@@ -0,0 +1,4 @@
++const Pair = struct { a: u32, b: u32 };
++pub fn pairOf(b: *u32) *Pair {
++    return @fieldParentPtr("b", b);
++}
+diff --git a/engine/check/planted/wrapping_arithmetic-reduce.zig b/engine/check/planted/wrapping_arithmetic-reduce.zig
+new file mode 100644
+index 000000000..ee218b2ad
+--- /dev/null
++++ b/engine/check/planted/wrapping_arithmetic-reduce.zig
+@@ -0,0 +1,3 @@
++pub fn sum(v: @Vector(4, u8)) u8 {
++    return @reduce(.Add, v);
++}
+diff --git a/engine/check/source_check.zig b/engine/check/source_check.zig
+index fd853467c..05df02c35 100644
+--- a/engine/check/source_check.zig
++++ b/engine/check/source_check.zig
+@@ -197,11 +197,13 @@ const input_file = "input.zig";
+ /// The protocol, the one file outside the core it may import, relative to `src/core/`.
+ const protocol_file = "../protocol/api.zig";
+ /// The parts of `std` the core never reaches: disk, network, clock, threads, process, heap.
+-const io_parts = [_][]const u8{ "Io", "fs", "net", "Thread", "os", "posix", "heap", "process", "time", "c", "Progress", "Random", "Build", "http", "child_process", "DynLib", "dynamic_library" };
++const io_parts = [_][]const u8{ "Io", "fs", "net", "Thread", "os", "posix", "heap", "process", "time", "c", "Progress", "Random", "Build", "http", "child_process", "DynLib", "dynamic_library", "options", "Options" };
+ /// The parts of `std` that call the system, which the loop and the recorder reach only through a
+ /// `sys.Sys`: a library opened by hand among them, whose functions are the system's. `std.fs` is
+ /// refused but for `std.fs.path`, and `std.Io` but for its writers and readers in memory.
+-const os_parts = [_][]const u8{ "c", "posix", "os", "process", "Thread", "net", "http", "child_process", "Progress", "DynLib", "dynamic_library" };
++/// `std.Options.debug_io` is an `Io` of the process, which reaches the disk, the clock and the
++/// system's entropy: `std.options` and `std.Options` are refused with it.
++const os_parts = [_][]const u8{ "c", "posix", "os", "process", "Thread", "net", "http", "child_process", "Progress", "DynLib", "dynamic_library", "options", "Options" };
+ const io_in_memory = [_][]const u8{ "Writer", "Reader", "Limit" };
+ /// What the loop and the recorder may name of `sys`: its types, the interface, and the functions
+ /// that only make a path or free a list. The machine itself, `sys.real`, only the server names,
+@@ -296,9 +298,53 @@ const Checker = struct {
+         return statements.len == 0;
+     }
+ 
++    /// Whether `node` is a block that only throws `capture` away, `{ _ = err; }`: a failure
++    /// swallowed as `catch {}` swallows it.
++    fn onlyDiscards(c: *const Checker, node: Ast.Node.Index, capture: []const u8) bool {
++        const tree = c.tree;
++        var buf: [2]Ast.Node.Index = undefined;
++        const statements = tree.blockStatements(&buf, c.unwrap(node)) orelse return false;
++        if (statements.len == 0) return false;
++        for (statements) |st| {
++            if (tree.nodeTag(st) != .assign) return false;
++            const lhs, const rhs = tree.nodeData(st).node_and_node;
++            if (!c.isIdentifier(lhs, "_") or !c.isIdentifier(c.unwrap(rhs), capture)) return false;
++        }
++        return true;
++    }
++
++    /// Whether `node` is the number 0, in any base or spelling, given its type with `@as`, or
++    /// as the value a labeled block breaks with.
+     fn isZero(c: *const Checker, node: Ast.Node.Index) bool {
++        const tree = c.tree;
+         const n = c.unwrap(node);
+-        return c.tree.nodeTag(n) == .number_literal and std.mem.eql(u8, c.slice(c.tree.nodeMainToken(n)), "0");
++        switch (tree.nodeTag(n)) {
++            .number_literal => return switch (std.zig.parseNumberLiteral(c.slice(tree.nodeMainToken(n)))) {
++                .int => |v| v == 0,
++                .float => blk: {
++                    const text = c.slice(tree.nodeMainToken(n));
++                    for (text) |ch| {
++                        if (ch != '0' and ch != '.' and ch != '_') break :blk false;
++                    }
++                    break :blk true;
++                },
++                .big_int, .failure => false,
++            },
++            .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
++                if (!std.mem.eql(u8, c.slice(tree.nodeMainToken(n)), "@as")) return false;
++                var buf: [2]Ast.Node.Index = undefined;
++                const params = tree.builtinCallParams(&buf, n).?;
++                return params.len == 2 and c.isZero(params[1]);
++            },
++            .block_two, .block_two_semicolon, .block, .block_semicolon => {
++                var buf: [2]Ast.Node.Index = undefined;
++                const statements = tree.blockStatements(&buf, n).?;
++                if (statements.len != 1 or tree.nodeTag(statements[0]) != .@"break") return false;
++                const operand = tree.nodeData(statements[0]).opt_token_and_opt_node[1].unwrap() orelse return false;
++                return c.isZero(operand);
++            },
++            else => return false,
++        }
+     }
+ 
+     /// Whether `node` calls a function that parses or reads, through `try` or not.
+@@ -459,6 +505,13 @@ const Checker = struct {
+         if (c.isTagValue(n)) return true;
+         switch (tree.nodeTag(n)) {
+             .identifier => return c.tag_consts.contains(c.slice(tree.nodeMainToken(n))),
++            // A byte of a tag's name, or its length: `@tagName(s)[0] == 'r'` is `s == .running`
++            // spelled as text, and forgets the cases added later.
++            .array_access => return c.isTagName(tree.nodeData(n).node_and_node[0]),
++            .field_access => {
++                const lhs, const field = tree.nodeData(n).node_and_token;
++                return std.mem.eql(u8, c.slice(field), "len") and c.isTagName(lhs);
++            },
+             .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
+                 const name = c.slice(tree.nodeMainToken(n));
+                 for ([_][]const u8{ "@intFromEnum", "@backingInt", "@tagName", "@intFromError", "@errorName" }) |reads_tag| {
+@@ -726,6 +779,9 @@ const Checker = struct {
+     fn checkField(c: *Checker, lhs: Ast.Node.Index, name: []const u8, at: Ast.TokenIndex, end: Ast.TokenIndex) !void {
+         if (c.isStd(lhs)) {
+             if (std.mem.eql(u8, name, "log")) try c.report(.print_or_log, at);
++            // `std.options.logFn` is what `std.log` calls, and `std.Options.debug_io` writes to
++            // standard error.
++            if (std.mem.eql(u8, name, "options") or std.mem.eql(u8, name, "Options")) try c.report(.print_or_log, at);
+             for (io_parts) |part| {
+                 if (std.mem.eql(u8, name, part)) try c.report(.io_import, at);
+             }
+@@ -752,7 +808,9 @@ const Checker = struct {
+         // `std.debug.print`, or `debug.print` through a name given to `std.debug`; and every stop
+         // of `std.debug` the same way: `panic`, `panicExtra` and their kin.
+         if (c.lastName(c.unwrap(lhs))) |owner| if (std.mem.eql(u8, owner, "debug")) {
+-            if (std.mem.eql(u8, name, "print")) try c.report(.print_or_log, at);
++            // `print`, and what else of `std.debug` writes to standard error: its lock, which
++            // hands out a writer, and the dumps of a stack or of bytes.
++            if (std.mem.eql(u8, name, "print") or std.mem.startsWith(u8, name, "lockStd") or std.mem.startsWith(u8, name, "dump")) try c.report(.print_or_log, at);
+             if (std.mem.startsWith(u8, name, "panic")) try c.report(.panic, at);
+         };
+         // `std.math.lossyCast`: a cast that saturates.
+@@ -768,17 +826,22 @@ const Checker = struct {
+     }
+ 
+     /// The functions of `std.mem` that compare a text with another, whole or in part.
++    /// Zig 0.17 names the searches `find`, and keeps `indexOf` and its kin as other names of them.
+     const text_comparisons = [_][]const u8{
+-        "eql",                "eqlIgnoreCase", "startsWith",  "endsWith",          "startsWithIgnoreCase",
+-        "endsWithIgnoreCase", "indexOf",       "lastIndexOf", "indexOfIgnoreCase", "containsAtLeast",
+-        "order",
++        "eql",                "eqlIgnoreCase",     "startsWith",              "endsWith",             "startsWithIgnoreCase",
++        "endsWithIgnoreCase", "indexOf",           "lastIndexOf",             "indexOfIgnoreCase",    "containsAtLeast",
++        "order",              "orderIgnoreCase",   "find",                    "findLast",             "findPos",
++        "findPosLinear",      "findLastLinear",    "indexOfPos",              "indexOfPosLinear",     "lastIndexOfLinear",
++        "findIgnoreCase",     "findIgnoreCasePos", "findIgnoreCasePosLinear", "indexOfIgnoreCasePos", "findDiff",
++        "indexOfDiff",        "count",             "lessThan",                "lessThanIgnoreCase",
+     };
+ 
+-    /// Whether `node` is `@tagName` or `@errorName`: a tag's name as text.
++    /// Whether `node` is `@tagName` or `@errorName`: a tag's name as text, whole or a slice of it.
+     fn isTagName(c: *const Checker, node: Ast.Node.Index) bool {
+         const n = c.unwrap(node);
+         switch (c.tree.nodeTag(n)) {
+             .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {},
++            .slice, .slice_open, .slice_sentinel => return c.isTagName(c.tree.fullSlice(n).?.ast.sliced),
+             else => return false,
+         }
+         const name = c.slice(c.tree.nodeMainToken(n));
+@@ -792,6 +855,7 @@ const Checker = struct {
+         const lhs, const rhs = tree.nodeData(node).node_and_node;
+         if (tree.nodeTag(rhs) == .unreachable_literal) return c.report(.catch_unreachable, main_token);
+         if (c.isEmptyBlock(rhs)) try c.report(.catch_empty, main_token);
++        if (tree.tokenTag(main_token + 1) == .pipe and c.onlyDiscards(rhs, c.slice(main_token + 2))) try c.report(.catch_empty, main_token);
+         if (c.isZero(rhs) and c.readsOrParses(lhs)) try c.report(.failure_as_zero, main_token);
+         if (tree.tokenTag(main_token + 1) != .pipe) return c.report(.catch_wildcard, main_token);
+         const capture = c.slice(main_token + 2);
+@@ -811,7 +875,7 @@ const Checker = struct {
+         const full = tree.fullIf(node).?;
+         const error_token = full.error_token orelse return;
+         const else_expr = full.ast.else_expr.unwrap() orelse return;
+-        if (c.isEmptyBlock(else_expr)) try c.report(.catch_empty, error_token);
++        if (c.isEmptyBlock(else_expr) or c.onlyDiscards(else_expr, c.slice(error_token))) try c.report(.catch_empty, error_token);
+         const sw = tree.fullSwitch(c.unwrap(else_expr)) orelse return c.report(.catch_wildcard, error_token);
+         if (!c.isIdentifier(sw.ast.condition, c.slice(error_token))) return c.report(.catch_wildcard, error_token);
+     }
+@@ -851,14 +915,21 @@ const Checker = struct {
+         if (tree.fullCall(&buf, cond) != null and c.endsFunction(node)) try c.report(.silent_orelse_return, full.ast.if_token);
+     }
+ 
+-    /// Whether `node` is `return;`, alone or as the one statement of a block.
++    /// Whether `node` is `return;`, alone or as the one statement of a block. `return {};` is the
++    /// same return.
+     fn isBareReturn(c: *const Checker, node: Ast.Node.Index) bool {
+         const tree = c.tree;
+         const n = c.unwrap(node);
+-        if (tree.nodeTag(n) == .@"return") return tree.nodeData(n).opt_node == .none;
++        if (tree.nodeTag(n) == .@"return") return c.returnsNothing(n);
+         var buf: [2]Ast.Node.Index = undefined;
+         const statements = tree.blockStatements(&buf, n) orelse return false;
+-        return statements.len == 1 and tree.nodeTag(statements[0]) == .@"return" and tree.nodeData(statements[0]).opt_node == .none;
++        return statements.len == 1 and tree.nodeTag(statements[0]) == .@"return" and c.returnsNothing(statements[0]);
++    }
++
++    /// Whether the `return` at `node` gives no value: none, or an empty block.
++    fn returnsNothing(c: *const Checker, node: Ast.Node.Index) bool {
++        const operand = c.tree.nodeData(node).opt_node.unwrap() orelse return true;
++        return c.isEmptyBlock(c.unwrap(operand));
+     }
+ 
+     fn checkVarDecl(c: *Checker, node: Ast.Node.Index) !void {
+@@ -916,6 +987,8 @@ const Checker = struct {
+         const casts = [_][]const u8{
+             "@truncate",  "@ptrCast",    "@bitCast",   "@intCast",   "@constCast",    "@volatileCast",
+             "@alignCast", "@ptrFromInt", "@errorCast", "@floatCast", "@intFromFloat",
++            // A pointer to the struct a field pointer is said to be in: nothing checks it is.
++            "@fieldParentPtr",
+         };
+         // The wrapped result of an arithmetic with its overflow beside it.
+         const wrapping = [_][]const u8{ "@addWithOverflow", "@subWithOverflow", "@mulWithOverflow", "@shlWithOverflow" };
+@@ -927,6 +1000,15 @@ const Checker = struct {
+         for (wrapping) |w| {
+             if (std.mem.eql(u8, name, w) and !c.may_cast) return c.report(.wrapping_arithmetic, main_token);
+         }
++        // `@reduce` adds and multiplies integers wrapping.
++        if (std.mem.eql(u8, name, "@reduce") and !c.may_cast) {
++            var buf: [2]Ast.Node.Index = undefined;
++            const params = tree.builtinCallParams(&buf, node).?;
++            if (params.len == 2 and tree.nodeTag(params[0]) == .enum_literal) {
++                const op = c.slice(tree.nodeMainToken(params[0]));
++                if (std.mem.eql(u8, op, "Add") or std.mem.eql(u8, op, "Mul")) return c.report(.wrapping_arithmetic, main_token);
++            }
++        }
+         if (std.mem.eql(u8, name, "@cImport") or std.mem.eql(u8, name, "@extern")) try c.report(.direct_os_call, main_token);
+         // `@field(std, "posix")` is `std.posix`: held to what the field access is held to.
+         if (c.fieldBuiltin(node)) |access| try c.checkField(access[0], access[1], main_token, c.tree.lastToken(node)) else if (std.mem.eql(u8, name, "@field")) {
+@@ -1792,6 +1874,28 @@ test "the forms close to a refused one, and not refused, pass" {
+         \\}
+         \\const Plain = union { a: u8, b: u16 };
+         \\const Pair = extern struct { a: u32, b: u32 };
++        \\// A text searched, counted and ordered that is no tag's name; a tag's name measured
++        \\// and not compared; the largest of a vector; a failure named and switched on.
++        \\fn searched(text: []const u8) bool {
++        \\    return std.mem.find(u8, text, "a") != null and std.mem.count(u8, text, "b") == 1 and std.mem.lessThan(u8, text, "c");
++        \\}
++        \\fn width(a: E) usize {
++        \\    return @tagName(a).len + 1;
++        \\}
++        \\fn largest(v: @Vector(4, u8)) u8 {
++        \\    return @reduce(.Max, v);
++        \\}
++        \\fn parsed(s: []const u8) error{Bad}!u32 {
++        \\    return std.fmt.parseInt(u32, s, 10) catch |err| switch (err) {
++        \\        error.Overflow, error.InvalidCharacter => error.Bad,
++        \\    };
++        \\}
++        \\fn one(s: []const u8) error{Bad}!u32 {
++        \\    const n = std.fmt.parseInt(u32, s, 10) catch |err| switch (err) {
++        \\        error.Overflow, error.InvalidCharacter => return error.Bad,
++        \\    };
++        \\    return n + @as(u32, 1);
++        \\}
+         \\
+     );
+     defer findings.deinit(testing.allocator);

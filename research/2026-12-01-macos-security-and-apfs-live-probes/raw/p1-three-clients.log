@@ -1,0 +1,22 @@
+ready
+conn 0: msg="approve link 7"
+  A getpeereid        uid=501 gid=20
+  B LOCAL_PEERPID     pid=62382 path=/private/tmp/silo-wave5d/p1/p1_peerid
+  B' SecCode by pid   identifier=p1_peerid
+  C LOCAL_PEERTOKEN   ok pid=62382 pidversion=12544126; csops_audittoken: ok status=0x22020201 cdhash=b595c2e1b0737323
+  D SecCode by token  identifier=p1_peerid team=- cdhash=b595c2e1b0737323 flags=0x20002 status=0x22020201
+  V requirement       not satisfied (-67050)
+conn 1: msg="nc says hi"
+  A getpeereid        uid=501 gid=20
+  B LOCAL_PEERPID     pid=62384 path=/usr/bin/nc
+  B' SecCode by pid   identifier=com.apple.nc
+  C LOCAL_PEERTOKEN   ok pid=62384 pidversion=12544129; csops_audittoken: ok status=0x26015b11 cdhash=2f15068433114916
+  D SecCode by token  identifier=com.apple.nc team=- cdhash=2f15068433114916 flags=0x0 status=0x26015b11
+  V requirement       not satisfied (-67050)
+conn 2: msg="python: approve link 7"
+  A getpeereid        uid=501 gid=20
+  B LOCAL_PEERPID     pid=62385 path=/Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python
+  B' SecCode by pid   identifier=com.apple.python3
+  C LOCAL_PEERTOKEN   ok pid=62385 pidversion=12544133; csops_audittoken: ok status=0x26004201 cdhash=5a2d2c86cd50da9b
+  D SecCode by token  identifier=com.apple.python3 team=59GAB85EFG cdhash=5a2d2c86cd50da9b flags=0x0 status=0x26004201
+  V requirement       not satisfied (-67050)

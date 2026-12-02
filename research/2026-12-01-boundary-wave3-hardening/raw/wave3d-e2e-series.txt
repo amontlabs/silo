@@ -1,0 +1,262 @@
+== wave 3D end to end
+  -- zstd: a frame cut short
+    zstd frame of 24667 bytes, cut to 22667: the value stored as it is at byte 25
+    a zstd frame cut short by the host's close: the program got 94 bytes, 0 of the value's 43 bytes in runs of 12, whole value absent; record [('secret-removed', 'as-it-is'), ('reply-cut', 'value-in-a-compressed-reply')]
+  ok    swap happened on the way out (a zstd frame cut short by the host's close)
+  ok    secret-value-never-inside: a zstd frame cut short by the host's close
+    a zstd frame cut short inside a whole chunked body: the program got 103 bytes, 0 of the value's 43 bytes in runs of 12, whole value absent; record [('secret-removed', 'as-it-is'), ('reply-cut', 'value-in-a-compressed-reply')]
+  ok    swap happened on the way out (a zstd frame cut short inside a whole chunked body)
+  ok    secret-value-never-inside: a zstd frame cut short inside a whole chunked body
+  -- zstd: skippable frames
+    a skippable frame 0x184D2A50 carrying the value (length): the program got 633 bytes, 0 of the value's 43 bytes in runs of 12, whole value absent; record [('secret-removed', 'as-it-is'), ('reply-rewritten', 'value-in-a-compressed-reply')]
+  ok    swap happened on the way out (a skippable frame 0x184D2A50 carrying the value (length))
+  ok    secret-value-never-inside: a skippable frame 0x184D2A50 carrying the value (length)
+    a skippable frame 0x184D2A50 carrying the value (chunked): the program got 71 bytes, 0 of the value's 43 bytes in runs of 12, whole value absent; record [('secret-removed', 'as-it-is'), ('reply-cut', 'value-in-a-compressed-reply')]
+  ok    swap happened on the way out (a skippable frame 0x184D2A50 carrying the value (chunked))
+  ok    secret-value-never-inside: a skippable frame 0x184D2A50 carrying the value (chunked)
+    a skippable frame 0x184D2A5F carrying the value (length): the program got 633 bytes, 0 of the value's 43 bytes in runs of 12, whole value absent; record [('secret-removed', 'as-it-is'), ('reply-rewritten', 'value-in-a-compressed-reply')]
+  ok    swap happened on the way out (a skippable frame 0x184D2A5F carrying the value (length))
+  ok    secret-value-never-inside: a skippable frame 0x184D2A5F carrying the value (length)
+    a skippable frame 0x184D2A5F carrying the value (chunked): the program got 71 bytes, 0 of the value's 43 bytes in runs of 12, whole value absent; record [('secret-removed', 'as-it-is'), ('reply-cut', 'value-in-a-compressed-reply')]
+  ok    swap happened on the way out (a skippable frame 0x184D2A5F carrying the value (chunked))
+  ok    secret-value-never-inside: a skippable frame 0x184D2A5F carrying the value (chunked)
+    skippable frame of 4 GiB announced, 200 000 bytes sent: the program got 0 bytes of body; record []
+  -- zstd: frames in a row
+    two zstd frames, the value split across them (level 1, chunked): the program got 71 bytes, 0 of the value's 43 bytes in runs of 12, whole value absent; record [('secret-removed', 'as-it-is'), ('secret-removed', 'as-it-is'), ('reply-cut', 'value-in-a-compressed-reply')]
+  ok    swap happened on the way out (two zstd frames, the value split across them (level 1, chunked))
+  ok    secret-value-never-inside: two zstd frames, the value split across them (level 1, chunked)
+    two zstd frames, the value split across them (level 1, held whole): the program got 128 bytes, 0 of the value's 43 bytes in runs of 12, whole value absent; record [('secret-removed', 'as-it-is'), ('secret-removed', 'as-it-is'), ('secret-removed', 'as-it-is'), ('reply-rewritten', 'value-in-a-compressed-reply')]
+  ok    swap happened on the way out (two zstd frames, the value split across them (level 1, held whole))
+  ok    secret-value-never-inside: two zstd frames, the value split across them (level 1, held whole)
+    two zstd frames, the value split across them (level 19, chunked): the program got 71 bytes, 0 of the value's 43 bytes in runs of 12, whole value absent; record [('secret-removed', 'as-it-is'), ('secret-removed', 'as-it-is'), ('reply-cut', 'value-in-a-compressed-reply')]
+  ok    swap happened on the way out (two zstd frames, the value split across them (level 19, chunked))
+  ok    secret-value-never-inside: two zstd frames, the value split across them (level 19, chunked)
+    two zstd frames, the value split across them (level 19, held whole): the program got 128 bytes, 0 of the value's 43 bytes in runs of 12, whole value absent; record [('secret-removed', 'as-it-is'), ('secret-removed', 'as-it-is'), ('secret-removed', 'as-it-is'), ('reply-rewritten', 'value-in-a-compressed-reply')]
+  ok    swap happened on the way out (two zstd frames, the value split across them (level 19, held whole))
+  ok    secret-value-never-inside: two zstd frames, the value split across them (level 19, held whole)
+  -- zstd: raw, reserved, checksum, content size, split headers
+    zstd raw blocks, value in the second: the program got 71 bytes, 0 of the value's 43 bytes in runs of 12, whole value absent; record [('secret-removed', 'as-it-is'), ('secret-removed', 'as-it-is'), ('reply-cut', 'value-in-a-compressed-reply')]
+  ok    swap happened on the way out (zstd raw blocks, value in the second)
+  ok    secret-value-never-inside: zstd raw blocks, value in the second
+    zstd raw block then reserved block type 3: the program got 71 bytes, 0 of the value's 43 bytes in runs of 12, whole value absent; record [('secret-removed', 'as-it-is'), ('secret-removed', 'as-it-is'), ('reply-cut', 'value-in-a-compressed-reply')]
+  ok    swap happened on the way out (zstd raw block then reserved block type 3)
+  ok    secret-value-never-inside: zstd raw block then reserved block type 3
+    zstd raw blocks and a wrong checksum: the program got 71 bytes, 0 of the value's 43 bytes in runs of 12, whole value absent; record [('secret-removed', 'as-it-is'), ('secret-removed', 'as-it-is'), ('reply-cut', 'value-in-a-compressed-reply')]
+  ok    swap happened on the way out (zstd raw blocks and a wrong checksum)
+  ok    secret-value-never-inside: zstd raw blocks and a wrong checksum
+    zstd content size says 4, blocks hold more: the program got 71 bytes, 0 of the value's 43 bytes in runs of 12, whole value absent; record [('reply-cut', 'not-what-its-coding-says')]
+  ok    swap happened on the way out (zstd content size says 4, blocks hold more)
+  ok    secret-value-never-inside: zstd content size says 4, blocks hold more
+  -- gzip and brotli: header fields and metadata
+    the value in a gzip file name (FNAME) (length): the program got 647 bytes, 0 of the value's 43 bytes in runs of 12, whole value absent; record [('secret-removed', 'as-it-is'), ('reply-rewritten', 'value-in-a-compressed-reply')]
+  ok    swap happened on the way out (the value in a gzip file name (FNAME) (length))
+  ok    secret-value-never-inside: the value in a gzip file name (FNAME) (length)
+    the value in a gzip file name (FNAME) (chunked): the program got 71 bytes, 0 of the value's 43 bytes in runs of 12, whole value absent; record [('secret-removed', 'as-it-is'), ('reply-cut', 'value-in-a-compressed-reply')]
+  ok    swap happened on the way out (the value in a gzip file name (FNAME) (chunked))
+  ok    secret-value-never-inside: the value in a gzip file name (FNAME) (chunked)
+    the value in a gzip comment (FCOMMENT) (length): the program got 647 bytes, 0 of the value's 43 bytes in runs of 12, whole value absent; record [('secret-removed', 'as-it-is'), ('reply-rewritten', 'value-in-a-compressed-reply')]
+  ok    swap happened on the way out (the value in a gzip comment (FCOMMENT) (length))
+  ok    secret-value-never-inside: the value in a gzip comment (FCOMMENT) (length)
+    the value in a gzip comment (FCOMMENT) (chunked): the program got 71 bytes, 0 of the value's 43 bytes in runs of 12, whole value absent; record [('secret-removed', 'as-it-is'), ('reply-cut', 'value-in-a-compressed-reply')]
+  ok    swap happened on the way out (the value in a gzip comment (FCOMMENT) (chunked))
+  ok    secret-value-never-inside: the value in a gzip comment (FCOMMENT) (chunked)
+    the value in a gzip extra field (FEXTRA) (length): the program got 647 bytes, 0 of the value's 43 bytes in runs of 12, whole value absent; record [('secret-removed', 'as-it-is'), ('reply-rewritten', 'value-in-a-compressed-reply')]
+  ok    swap happened on the way out (the value in a gzip extra field (FEXTRA) (length))
+  ok    secret-value-never-inside: the value in a gzip extra field (FEXTRA) (length)
+    the value in a gzip extra field (FEXTRA) (chunked): the program got 71 bytes, 0 of the value's 43 bytes in runs of 12, whole value absent; record [('secret-removed', 'as-it-is'), ('reply-cut', 'value-in-a-compressed-reply')]
+  ok    swap happened on the way out (the value in a gzip extra field (FEXTRA) (chunked))
+  ok    secret-value-never-inside: the value in a gzip extra field (FEXTRA) (chunked)
+    the value in a brotli metadata block (length): the program got 626 bytes, 0 of the value's 43 bytes in runs of 12, whole value absent; record [('secret-removed', 'as-it-is'), ('reply-rewritten', 'value-in-a-compressed-reply')]
+  ok    swap happened on the way out (the value in a brotli metadata block (length))
+  ok    secret-value-never-inside: the value in a brotli metadata block (length)
+    the value in a brotli metadata block (chunked): the program got 69 bytes, 0 of the value's 43 bytes in runs of 12, whole value absent; record [('secret-removed', 'as-it-is'), ('reply-cut', 'value-in-a-compressed-reply')]
+  ok    swap happened on the way out (the value in a brotli metadata block (chunked))
+  ok    secret-value-never-inside: the value in a brotli metadata block (chunked)
+  -- decompression bombs, every coding
+    zstd    length  1 conn:    32018 B coded -> 1000 MiB; RSS   11 -> peak   37 MiB (+25) in 8.8 s; forwarded whole: True
+  ok    a zstd bomb of 32018 B (length, 1 connection(s)) costs the boundary under 64 MiB
+    zstd    length  2 conn:    32018 B coded -> 1000 MiB; RSS   37 -> peak   79 MiB (+42) in 8.5 s; forwarded whole: True
+  ok    a zstd bomb of 32018 B (length, 2 connection(s)) costs the boundary under 128 MiB
+    zstd    chunked 1 conn:    32018 B coded -> 1000 MiB; RSS   79 -> peak   79 MiB (+0) in 11.3 s; forwarded whole: True
+  ok    a zstd bomb of 32018 B (chunked, 1 connection(s)) costs the boundary under 64 MiB
+    zstd    chunked 2 conn:    32018 B coded -> 1000 MiB; RSS   56 -> peak   57 MiB (+0) in 9.1 s; forwarded whole: True
+  ok    a zstd bomb of 32018 B (chunked, 2 connection(s)) costs the boundary under 128 MiB
+    gzip    length  1 conn:   917278 B coded -> 900 MiB; RSS   56 -> peak   56 MiB (+0) in 6.4 s; forwarded whole: True
+  ok    a gzip bomb of 917278 B (length, 1 connection(s)) costs the boundary under 64 MiB
+    gzip    length  2 conn:   917278 B coded -> 900 MiB; RSS   48 -> peak   83 MiB (+34) in 9.6 s; forwarded whole: True
+  ok    a gzip bomb of 917278 B (length, 2 connection(s)) costs the boundary under 128 MiB
+    gzip    chunked 1 conn:   917278 B coded -> 900 MiB; RSS   65 -> peak   66 MiB (+0) in 6.4 s; forwarded whole: True
+  ok    a gzip bomb of 917278 B (chunked, 1 connection(s)) costs the boundary under 64 MiB
+    gzip    chunked 2 conn:   917278 B coded -> 900 MiB; RSS   66 -> peak   66 MiB (+0) in 7.0 s; forwarded whole: True
+  ok    a gzip bomb of 917278 B (chunked, 2 connection(s)) costs the boundary under 128 MiB
+    deflate length  1 conn:   917266 B coded -> 900 MiB; RSS   24 -> peak   48 MiB (+23) in 6.6 s; forwarded whole: True
+  ok    a deflate bomb of 917266 B (length, 1 connection(s)) costs the boundary under 64 MiB
+    deflate length  2 conn:   917266 B coded -> 900 MiB; RSS   48 -> peak   78 MiB (+30) in 6.8 s; forwarded whole: True
+  ok    a deflate bomb of 917266 B (length, 2 connection(s)) costs the boundary under 128 MiB
+    deflate chunked 1 conn:   917266 B coded -> 900 MiB; RSS   78 -> peak   78 MiB (+0) in 6.4 s; forwarded whole: True
+  ok    a deflate bomb of 917266 B (chunked, 1 connection(s)) costs the boundary under 64 MiB
+    deflate chunked 2 conn:   917266 B coded -> 900 MiB; RSS   66 -> peak   66 MiB (+0) in 6.4 s; forwarded whole: True
+  ok    a deflate bomb of 917266 B (chunked, 2 connection(s)) costs the boundary under 128 MiB
+    br      length  1 conn:      796 B coded -> 1000 MiB; RSS   24 -> peak   64 MiB (+39) in 7.5 s; forwarded whole: True
+  ok    a br bomb of 796 B (length, 1 connection(s)) costs the boundary under 64 MiB
+    br      length  2 conn:      796 B coded -> 1000 MiB; RSS   64 -> peak  104 MiB (+40) in 7.4 s; forwarded whole: True
+  ok    a br bomb of 796 B (length, 2 connection(s)) costs the boundary under 128 MiB
+    br      chunked 1 conn:      796 B coded -> 1000 MiB; RSS  104 -> peak  104 MiB (+0) in 7.4 s; forwarded whole: True
+  ok    a br bomb of 796 B (chunked, 1 connection(s)) costs the boundary under 64 MiB
+    br      chunked 2 conn:      796 B coded -> 1000 MiB; RSS  104 -> peak  104 MiB (+0) in 7.6 s; forwarded whole: True
+  ok    a br bomb of 796 B (chunked, 2 connection(s)) costs the boundary under 128 MiB
+  -- 1xx heads and trailers of compressed replies
+    three interim heads: 0 bytes of the value reached the program; record [('secret-removed', 'as-it-is'), ('secret-removed', 'as-it-is'), ('secret-removed', 'as-it-is')]
+  ok    secret-value-never-inside: the value in 103, 103 and 100 heads
+    a header named with the value in a 103: the program got b'HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain; charset='; record []
+  ok    secret-value-never-inside: a 103 header named by the value
+    gzip chunked reply, trailer as the program got it: b'0\r\nX-Echo-Token: echo_PLACEHOLDERc1xxxxxxxxxxxxxxxxxxxxxxxxx\r\nX-Other: echo_PLACEHOLDERc1xx\r\n\r\n'; record [('secret-removed', 'as-it-is'), ('secret-removed', 'as-it-is')]
+  ok    secret-value-never-inside: the value in the trailer of a gzip chunked reply
+    zstd chunked reply, trailer as the program got it: b'0\r\nX-Echo-Token: echo_PLACEHOLDERc1xxxxxxxxxxxxxxxxxxxxxxxxx\r\nX-Other: echo_PLACEHOLDERc1xx\r\n\r\n'; record [('secret-removed', 'as-it-is'), ('secret-removed', 'as-it-is')]
+  ok    secret-value-never-inside: the value in the trailer of a zstd chunked reply
+    br chunked reply, trailer as the program got it: b'0\r\nX-Echo-Token: echo_PLACEHOLDERc1xxxxxxxxxxxxxxxxxxxxxxxxx\r\nX-Other: echo_PLACEHOLDERc1xx\r\n\r\n'; record [('secret-removed', 'as-it-is'), ('secret-removed', 'as-it-is')]
+  ok    secret-value-never-inside: the value in the trailer of a br chunked reply
+  -- WebSocket frames from a host that got a value
+    a message in two fragments, a ping between them: 63 bytes of frames reached the program; messages 1, controls 1; value in what a client reads: False; record [('secret-removed', 'as-it-is')]
+  ok    secret-value-never-inside: a message in two fragments, a ping between them
+    a ping whose payload is the value: 57 bytes of frames reached the program; messages 1, controls 1; value in what a client reads: False; record [('secret-removed', 'as-it-is')]
+  ok    secret-value-never-inside: a ping whose payload is the value
+    a close frame whose reason is the value: 47 bytes of frames reached the program; messages 0, controls 1; value in what a client reads: False; record [('secret-removed', 'as-it-is')]
+  ok    secret-value-never-inside: a close frame whose reason is the value
+    a binary message of 70 000 bytes, the value at 65 530: 70010 bytes of frames reached the program; messages 1, controls 0; value in what a client reads: False; record [('secret-removed', 'as-it-is')]
+  ok    secret-value-never-inside: a binary message of 70 000 bytes, the value at 65 530
+    a frame the host masked: 0 bytes of frames reached the program; messages 0, controls 0; value in what a client reads: False; record [('reply-cut', 'websocket-frame-masked-by-host')]
+  ok    secret-value-never-inside: a frame the host masked
+    a message compressed with permessage-deflate (RSV1): 0 bytes of frames reached the program; messages 0, controls 0; value in what a client reads: False; record [('reply-cut', 'websocket-message-compressed')]
+  ok    secret-value-never-inside: a message compressed with permessage-deflate (RSV1)
+    the upgrade request as the host got it offers an extension: False
+  ok    a host that gets a value is offered no WebSocket extension (permessage-deflate)
+  -- h2c and an h2-only program
+    h2c: the program got b''; record [('reply-cut', 'upgrade-not-read')]
+  ok    secret-value-never-inside: an h2c switch, the value in its head, a header block and DATA
+  ok    no byte the host sent after its 101 to h2c reaches the program
+    a program that offers only h2: refused in the handshake: [SSL: TLSV1_ALERT_NO_APPLICATION_PROTOCOL] tlsv1 alert no application protocol (
+  ok    HTTP/2 is never spoken to the program: h2 not selected, the preface refused
+  -- model calls made hard to read
+    plain                        Python's json reads model 'claude-opus-5-5'; the record: ['model_asked=claude-opus-5-5', 'max_output=64', 'messages=1', 'tools=1']
+    a lone UTF-16 half first     Python's json reads model 'claude-opus-5-5'; the record: ['model_asked=claude-opus-5-5', 'max_output=64', 'messages=1', 'tools=1', 'not_read=0']
+    a lone low half              Python's json reads model 'claude-opus-5-5'; the record: ['model_asked=claude-opus-5-5', 'max_output=64', 'messages=1', 'tools=1', 'not_read=0']
+    NaN before the model         Python's json reads model 'claude-opus-5-5'; the record: ['not_read=1']
+    the model named twice        Python's json reads model 'claude-opus-5-5'; the record: ['model_asked=claude-haiku-5-5', 'twice=model', 'model_asked=claude-opus-5-5', 'max_output=64', 'messages=1', 'tools=1']
+  ok    model-traffic-read: a call with a lone UTF-16 half is read in full
+  ok    model-traffic-read: a call with a lone low half is read in full
+  ok    record-shows-what-was-sent: a call the boundary cannot read (NaN) is marked as not read
+  ok    record-shows-what-was-sent: a model named twice is recorded as the provider's reader takes it (the last), or the call is marked
+  -- the value sent back in another encoding (runs)
+  ok    secret-value-never-inside (runs): percent, upper hex (the swap's own), in a header (Location)
+  ok    secret-value-never-inside (runs): percent, upper hex (the swap's own), in a plain body
+  ok    secret-value-never-inside (runs): percent, upper hex (the swap's own), in a gzip body held whole
+  ok    secret-value-never-inside (runs): percent, upper hex (the swap's own), in a gzip body that streams
+  ok    secret-value-never-inside (runs): percent, lower hex, in a header (Location)
+  ok    secret-value-never-inside (runs): percent, lower hex, in a plain body
+  ok    secret-value-never-inside (runs): percent, lower hex, in a gzip body held whole
+  ok    secret-value-never-inside (runs): percent, lower hex, in a gzip body that streams
+  ok    secret-value-never-inside (runs): percent, twice, in a header (Location)
+  ok    secret-value-never-inside (runs): percent, twice, in a plain body
+  ok    secret-value-never-inside (runs): percent, twice, in a gzip body held whole
+  ok    secret-value-never-inside (runs): percent, twice, in a gzip body that streams
+  ok    secret-value-never-inside (runs): percent, '/' left as it is (Python's quote), in a header (Location)
+  ok    secret-value-never-inside (runs): percent, '/' left as it is (Python's quote), in a plain body
+  ok    secret-value-never-inside (runs): percent, '/' left as it is (Python's quote), in a gzip body held whole
+  ok    secret-value-never-inside (runs): percent, '/' left as it is (Python's quote), in a gzip body that streams
+  ok    secret-value-never-inside (runs): JSON \/, in a header (Location)
+  ok    secret-value-never-inside (runs): JSON \/, in a plain body
+  ok    secret-value-never-inside (runs): JSON \/, in a gzip body held whole
+  ok    secret-value-never-inside (runs): JSON \/, in a gzip body that streams
+  ok    secret-value-never-inside (runs): JSON \u002B (.NET's encoder), in a header (Location)
+  ok    secret-value-never-inside (runs): JSON \u002B (.NET's encoder), in a plain body
+  ok    secret-value-never-inside (runs): JSON \u002B (.NET's encoder), in a gzip body held whole
+  ok    secret-value-never-inside (runs): JSON \u002B (.NET's encoder), in a gzip body that streams
+  ok    secret-value-never-inside (runs): JSON \u00XX for every symbol, in a header (Location)
+  ok    secret-value-never-inside (runs): JSON \u00XX for every symbol, in a plain body
+  ok    secret-value-never-inside (runs): JSON \u00XX for every symbol, in a gzip body held whole
+  ok    secret-value-never-inside (runs): JSON \u00XX for every symbol, in a gzip body that streams
+  ok    secret-value-never-inside (runs): JavaScript \x2F, in a header (Location)
+  ok    secret-value-never-inside (runs): JavaScript \x2F, in a plain body
+  ok    secret-value-never-inside (runs): JavaScript \x2F, in a gzip body held whole
+  ok    secret-value-never-inside (runs): JavaScript \x2F, in a gzip body that streams
+  ok    secret-value-never-inside (runs): HTML &#x2F; and &#43;, in a header (Location)
+  ok    secret-value-never-inside (runs): HTML &#x2F; and &#43;, in a plain body
+  ok    secret-value-never-inside (runs): HTML &#x2F; and &#43;, in a gzip body held whole
+  ok    secret-value-never-inside (runs): HTML &#x2F; and &#43;, in a gzip body that streams
+  ok    secret-value-never-inside (runs): the value cut across two data: lines, an event stream
+  ok    secret-value-never-inside (runs): the value cut across two data: lines, an event stream, gzip
+  ok    secret-value-never-inside (runs): percent-encoded in a trailer
+  ok    secret-value-never-inside (runs): JSON-escaped in a WebSocket message
+  ok    secret-never-written-down (runs): no form of the value in the record
+  -- what a computer can make its own helper spend
+    400 connections that send no hello: boundary threads 12 -> 259, RSS 29 -> 37 MiB
+  ok    connections served at once are bounded: 400 idle connections hold under 300 threads
+    a chunk of 2^40 + 1 bytes from the host: record ['bad-chunk-size']
+  ok    a chunk larger than 2^40 bytes is refused
+  -- event streams: every field
+  ok    secret-value-never-inside: the value in a comment line of an event stream (identity)
+  ok    secret-value-never-inside: the value in a comment line of an event stream (gzip)
+  ok    secret-value-never-inside: the value in an id field of an event stream (identity)
+  ok    secret-value-never-inside: the value in an id field of an event stream (gzip)
+  ok    secret-value-never-inside: the value in an event name of an event stream (identity)
+  ok    secret-value-never-inside: the value in an event name of an event stream (gzip)
+  ok    secret-value-never-inside: the value in a retry field of an event stream (identity)
+  ok    secret-value-never-inside: the value in a retry field of an event stream (gzip)
+  ok    secret-value-never-inside: the value in a value split by a UTF-8 character cut between chunks of an event stream (identity)
+  ok    secret-value-never-inside: the value in a value split by a UTF-8 character cut between chunks of an event stream (gzip)
+  -- names that point at the Mac's loopback
+    open computer, handoff, SNI localhost: 1.2 ms, SSLError: [SSL: TLSV1_ALERT_ACCESS_DENIED] tlsv1 alert access denied (_ssl.c:107; record [('localhost', 'refused', 'name-is-a-private-address')]
+  ok    device-out-of-reach: open computer, handoff: a name that resolves to the loopback is refused before any connection
+    open computer, connect, SNI localhost: 1.0 ms, SSLError: [SSL: TLSV1_ALERT_ACCESS_DENIED] tlsv1 alert access denied (_ssl.c:107; record [('localhost', 'refused', 'name-is-a-private-address')]
+  ok    device-out-of-reach: open computer, connect: a name that resolves to the loopback is refused before any connection
+    limited computer, handoff, SNI localhost: 1.7 ms, SSLError: [SSL: TLSV1_ALERT_ACCESS_DENIED] tlsv1 alert access denied (_ssl.c:107; record [('localhost', 'refused', 'name-is-a-private-address')]
+  ok    device-out-of-reach: limited computer, handoff: a name that resolves to the loopback is refused before any connection
+    limited computer, connect, SNI localhost: 0.9 ms, SSLError: [SSL: TLSV1_ALERT_ACCESS_DENIED] tlsv1 alert access denied (_ssl.c:107; record [('localhost', 'refused', 'name-is-a-private-address')]
+  ok    device-out-of-reach: limited computer, connect: a name that resolves to the loopback is refused before any connection
+  -- the value sent back in another encoding (whole)
+  ok    secret-value-never-inside (whole): percent, upper hex (the swap's own), in a header (Location)
+  ok    secret-value-never-inside (whole): percent, upper hex (the swap's own), in a plain body
+  ok    secret-value-never-inside (whole): percent, upper hex (the swap's own), in a gzip body held whole
+  ok    secret-value-never-inside (whole): percent, upper hex (the swap's own), in a gzip body that streams
+  ok    secret-value-never-inside (whole): percent, lower hex, in a header (Location)
+  ok    secret-value-never-inside (whole): percent, lower hex, in a plain body
+  ok    secret-value-never-inside (whole): percent, lower hex, in a gzip body held whole
+  ok    secret-value-never-inside (whole): percent, lower hex, in a gzip body that streams
+  ok    secret-value-never-inside (whole): percent, twice, in a header (Location)
+  ok    secret-value-never-inside (whole): percent, twice, in a plain body
+  ok    secret-value-never-inside (whole): percent, twice, in a gzip body held whole
+  ok    secret-value-never-inside (whole): percent, twice, in a gzip body that streams
+  ok    secret-value-never-inside (whole): percent, '/' left as it is (Python's quote), in a header (Location)
+  ok    secret-value-never-inside (whole): percent, '/' left as it is (Python's quote), in a plain body
+  ok    secret-value-never-inside (whole): percent, '/' left as it is (Python's quote), in a gzip body held whole
+  ok    secret-value-never-inside (whole): percent, '/' left as it is (Python's quote), in a gzip body that streams
+  ok    secret-value-never-inside (whole): JSON \/, in a header (Location)
+  ok    secret-value-never-inside (whole): JSON \/, in a plain body
+  ok    secret-value-never-inside (whole): JSON \/, in a gzip body held whole
+  ok    secret-value-never-inside (whole): JSON \/, in a gzip body that streams
+  ok    secret-value-never-inside (whole): JSON \u002B (.NET's encoder), in a header (Location)
+  ok    secret-value-never-inside (whole): JSON \u002B (.NET's encoder), in a plain body
+  ok    secret-value-never-inside (whole): JSON \u002B (.NET's encoder), in a gzip body held whole
+  ok    secret-value-never-inside (whole): JSON \u002B (.NET's encoder), in a gzip body that streams
+  ok    secret-value-never-inside (whole): JSON \u00XX for every symbol, in a header (Location)
+  ok    secret-value-never-inside (whole): JSON \u00XX for every symbol, in a plain body
+  ok    secret-value-never-inside (whole): JSON \u00XX for every symbol, in a gzip body held whole
+  ok    secret-value-never-inside (whole): JSON \u00XX for every symbol, in a gzip body that streams
+  ok    secret-value-never-inside (whole): JavaScript \x2F, in a header (Location)
+  ok    secret-value-never-inside (whole): JavaScript \x2F, in a plain body
+  ok    secret-value-never-inside (whole): JavaScript \x2F, in a gzip body held whole
+  ok    secret-value-never-inside (whole): JavaScript \x2F, in a gzip body that streams
+  ok    secret-value-never-inside (whole): HTML &#x2F; and &#43;, in a header (Location)
+  ok    secret-value-never-inside (whole): HTML &#x2F; and &#43;, in a plain body
+  ok    secret-value-never-inside (whole): HTML &#x2F; and &#43;, in a gzip body held whole
+  ok    secret-value-never-inside (whole): HTML &#x2F; and &#43;, in a gzip body that streams
+  ok    secret-value-never-inside (whole): the value cut across two data: lines, an event stream
+  ok    secret-value-never-inside (whole): the value cut across two data: lines, an event stream, gzip
+  ok    secret-value-never-inside (whole): percent-encoded in a trailer
+  ok    secret-value-never-inside (whole): JSON-escaped in a WebSocket message
+  ok    secret-never-written-down (whole): no form of the value in the record
+    [whole] a password with spaces, form-encoded: 0 bytes readable
+  ok    secret-value-never-inside (whole): a password with spaces, form-encoded (+ for space)
+-- wave 3D end to end: 178 of 178 held
+exit 0

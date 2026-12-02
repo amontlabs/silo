@@ -1,0 +1,14 @@
+Build Summary: 7/7 steps succeeded; 165/165 tests passed
+test success
++- run test 77 pass (77 total) 5s MaxRSS:22M
+|  +- compile test debug native success 4s MaxRSS:489M
+|     +- WriteFile success
+|     +- compile lib silo_codec debug native success 295ms MaxRSS:69M
+|     +- compile lib silo_codec debug native (reused)
++- run test 88 pass (88 total) 6s MaxRSS:27M
+   +- compile test debug native success 4s MaxRSS:510M
+      +- WriteFile (reused)
+      +- compile lib silo_codec debug native (reused)
+      +- compile lib silo_codec debug native (reused)
+
+exit 0

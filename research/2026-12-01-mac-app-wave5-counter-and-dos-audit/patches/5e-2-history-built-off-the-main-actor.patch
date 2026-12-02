@@ -1,0 +1,186 @@
+diff --git a/app/Sources/SiloAppCore/SiloStore.swift b/app/Sources/SiloAppCore/SiloStore.swift
+index c9aed342c..bfcabd61d 100644
+--- a/app/Sources/SiloAppCore/SiloStore.swift
++++ b/app/Sources/SiloAppCore/SiloStore.swift
+@@ -136,6 +136,12 @@ public final class SiloStore {
+     /// engine numbers computers from 1.
+     private static let engineScope: UInt64 = 0
+     @ObservationIgnored private var nextActionId: UInt64 = 1
++    /// History's builds: how many were asked for, the newest asked for that landed, the one
++    /// running, and a number a new history raises, so a build of the history before lands nothing.
++    @ObservationIgnored private var historyAsked: UInt64 = 0
++    @ObservationIgnored private var historyLanded: UInt64 = 0
++    @ObservationIgnored private var historyBuild: Task<Void, Never>?
++    @ObservationIgnored private var historyGeneration: UInt64 = 0
+     @ObservationIgnored private var tasks: [UInt64: Task<Void, Never>] = [:]
+     @ObservationIgnored private var nextTaskId: UInt64 = 1
+     /// Goes up with each `start` and `stop`, so a `stop` that finishes after a new `start` leaves
+@@ -199,6 +205,10 @@ public final class SiloStore {
+             tasks[id] = nil
+             guard lifecycle == mine else { return }
+         }
++        while let build = historyBuild {
++            await build.value
++            guard lifecycle == mine else { return }
++        }
+     }
+ 
+     /// Connects again now instead of waiting out the rest of a backoff.
+@@ -443,6 +453,7 @@ public final class SiloStore {
+         observedComputerNames = [:]
+         historyComputerNames = [:]
+         historyEntries = []
++        historyGeneration += 1
+         pendingActions = []
+         liveEvents = []
+         liveEventsSkipped = false
+@@ -834,7 +845,10 @@ public final class SiloStore {
+                     engineRecord.abandon()
+                 }
+             })
+-        if kept { rebuildHistory() }
++        if kept {
++            rebuildHistory()
++            await historySettled()
++        }
+         return kept
+     }
+ 
+@@ -1100,42 +1114,99 @@ public final class SiloStore {
+     // History
+     // -----------------------------------------------------------------------------------------
+ 
++    /// What History is built from, read on the main actor: each part a value, copied in O(1).
++    private struct HistoryInputs: Sendable {
++        let itemsByComputer: [UInt64: [HistoryBuilder.Item]]
++        let engineItems: [HistoryBuilder.Item]
++        let liveEvents: [EventRecord]
++        let projection: SiloProjection?
++        let names: [UInt64: String]
++        let engineRecordWhole: Bool
++    }
++
++    private struct HistoryBuilt: Sendable {
++        let entries: [HistoryEntry]
++        let lacksEvents: Bool
++        let named: [UInt64: String]
++    }
++
++    /// Builds History again from what is read now. The build walks every event of every record
++    /// held, so it runs off the main actor, one at a time: one asked for while another runs
++    /// starts when that one lands, from what is read then. A build lands only in the history it
++    /// was asked in.
+     private func rebuildHistory() {
++        historyAsked += 1
++        if historyBuild == nil { startHistoryBuild() }
++    }
++
++    private func startHistoryBuild() {
++        let asked = historyAsked
++        let generation = historyGeneration
++        let inputs = HistoryInputs(
++            itemsByComputer: recordItemsByComputer, engineItems: engineRecordItems, liveEvents: liveEvents,
++            projection: projection, names: observedComputerNames,
++            engineRecordWhole: engineRecord.value.map { !$0.isTruncated } ?? false)
++        let task = Task { @MainActor [weak self] in
++            let built = await Self.buildHistory(inputs)
++            guard let self else { return }
++            if self.historyGeneration == generation {
++                self.historyEntries = built.entries
++                self.historyLacksEvents = built.lacksEvents
++                if built.named != self.historyComputerNames { self.historyComputerNames = built.named }
++            }
++            self.historyLanded = asked
++            self.historyBuild = nil
++            if self.historyAsked > asked { self.startHistoryBuild() }
++        }
++        historyBuild = task
++    }
++
++    /// Waits until History holds what was read, and the state shown, before this call.
++    func historySettled() async {
++        let asked = historyAsked
++        while historyLanded < asked, let build = historyBuild { await build.value }
++    }
++
++    @concurrent
++    private nonisolated static func buildHistory(_ inputs: HistoryInputs) async -> HistoryBuilt {
+         // An event is kept once, from the first line that holds it: a computer's lines first,
+         // then the engine's own, which hold the same fields for the events of each computer.
+-        let items = recordItemsByComputer.keys.sorted().flatMap { recordItemsByComputer[$0] ?? [] } + engineRecordItems
+-        var complete = Set(recordItemsByComputer.keys)
++        let items = inputs.itemsByComputer.keys.sorted().flatMap { inputs.itemsByComputer[$0] ?? [] } + inputs.engineItems
++        var complete = Set(inputs.itemsByComputer.keys)
+         // The engine's own record holds every event: read whole, it holds every computer's.
+-        if let log = engineRecord.value, !log.isTruncated { complete.formUnion(observedComputerNames.keys) }
+-        historyEntries = HistoryBuilder.build(
+-            recordItems: items, liveEvents: liveEvents, projection: projection, names: observedComputerNames,
++        if inputs.engineRecordWhole { complete.formUnion(inputs.names.keys) }
++        let entries = HistoryBuilder.build(
++            recordItems: items, liveEvents: inputs.liveEvents, projection: inputs.projection, names: inputs.names,
+             completeComputers: complete)
+-        historyLacksEvents = lacksEvents(items)
+         var named: [UInt64: String] = [:]
+-        for event in items.map(\.event) + liveEvents.map(\.event) {
+-            if case .computerAdded(let e) = event { named[e.computer] = e.name }
+-        }
+-        if named != historyComputerNames { historyComputerNames = named }
+-    }
+-
+-    /// Whether the shown state holds what no event read explains: a secret whose adding is in
+-    /// no record line or event read, or a dropped computer whose record was never read and
+-    /// whose setup is in none. The engine's own record holds both once it is read.
+-    private func lacksEvents(_ items: [HistoryBuilder.Item]) -> Bool {
+-        guard let p = projection else { return false }
+         var secretsAdded = Set<UInt64>()
+         var computersAdded = Set<UInt64>()
+-        for event in items.map(\.event) + liveEvents.map(\.event) {
++        for event in items.lazy.map(\.event) + inputs.liveEvents.lazy.map(\.event) {
+             switch event {
+             case .secretAdded(let s, _): secretsAdded.insert(s)
+-            case .computerAdded(let e): computersAdded.insert(e.computer)
++            case .computerAdded(let e):
++                computersAdded.insert(e.computer)
++                named[e.computer] = e.name
+             default: break
+             }
+         }
++        return HistoryBuilt(
++            entries: entries,
++            lacksEvents: lacksEvents(inputs, secretsAdded: secretsAdded, computersAdded: computersAdded),
++            named: named)
++    }
++
++    /// Whether the shown state holds what no event read explains: a secret whose adding is in
++    /// no record line or event read, or a dropped computer whose record was never read and
++    /// whose setup is in none. The engine's own record holds both once it is read.
++    private nonisolated static func lacksEvents(
++        _ inputs: HistoryInputs, secretsAdded: Set<UInt64>, computersAdded: Set<UInt64>
++    ) -> Bool {
++        guard let p = inputs.projection else { return false }
+         if p.secrets.contains(where: { !secretsAdded.contains($0.id) }) { return true }
+         let present = Set(p.computers.map(\.id))
+-        return observedComputerNames.keys.contains {
+-            !present.contains($0) && recordItemsByComputer[$0] == nil && !computersAdded.contains($0)
++        return inputs.names.keys.contains {
++            !present.contains($0) && inputs.itemsByComputer[$0] == nil && !computersAdded.contains($0)
+         }
+     }
+ 
+diff --git a/app/Tests/SiloAppTests/StoreStateMachineTests.swift b/app/Tests/SiloAppTests/StoreStateMachineTests.swift
+index fe5d8c5a6..adf1db766 100644
+--- a/app/Tests/SiloAppTests/StoreStateMachineTests.swift
++++ b/app/Tests/SiloAppTests/StoreStateMachineTests.swift
+@@ -59,9 +59,11 @@ final class Harness {
+         store.connectionState == .live && store.projection == engine.currentProjection
+     }
+ 
+-    /// EventuallyConverges: the store is live and shows the engine's state.
++    /// EventuallyConverges: the store is live and shows the engine's state, and History, built
++    /// off the main actor, holds it.
+     func converge(_ what: String, timeout: Duration = .seconds(5)) async throws {
+         try await eventually(what, timeout: timeout) { self.converged }
++        await store.historySettled()
+     }
+ 
+     func eventually(_ what: String, timeout: Duration = .seconds(5), _ condition: () -> Bool) async throws {

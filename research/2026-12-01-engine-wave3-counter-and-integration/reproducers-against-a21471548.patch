@@ -1,0 +1,433 @@
+diff --git a/engine/check/planted/direct_os_call-asm.zig b/engine/check/planted/direct_os_call-asm.zig
+new file mode 100644
+index 000000000..cc1adb6e4
+--- /dev/null
++++ b/engine/check/planted/direct_os_call-asm.zig
+@@ -0,0 +1,8 @@
++//! Planted: the loop calling the system itself, in assembly: `getpid` on an arm64 Mac.
++
++pub fn pid() usize {
++    return asm volatile ("svc #0x80"
++        : [ret] "={x0}" (-> usize),
++        : [number] "{x16}" (@as(usize, 20)),
++        : .{ .memory = true });
++}
+diff --git a/engine/check/planted/direct_os_call-dynlib.zig b/engine/check/planted/direct_os_call-dynlib.zig
+new file mode 100644
+index 000000000..c3e870f15
+--- /dev/null
++++ b/engine/check/planted/direct_os_call-dynlib.zig
+@@ -0,0 +1,12 @@
++//! Planted: the loop calling libc's `unlink` through a library it opens itself.
++
++const std = @import("std");
++
++pub fn remove(path: [:0]const u8) bool {
++    var lib = std.DynLib.open("/usr/lib/libSystem.B.dylib") catch |err| switch (err) {
++        else => return false,
++    };
++    defer lib.close();
++    const unlink = lib.lookup(*const fn ([*:0]const u8) callconv(.c) c_int, "unlink") orelse return false;
++    return unlink(path.ptr) == 0;
++}
+diff --git a/engine/check/planted/direct_os_call-field_builtin.zig b/engine/check/planted/direct_os_call-field_builtin.zig
+new file mode 100644
+index 000000000..7f3feb838
+--- /dev/null
++++ b/engine/check/planted/direct_os_call-field_builtin.zig
+@@ -0,0 +1,10 @@
++//! Planted: the loop reaching `std.posix` through `@field`, which no field access names.
++
++const std = @import("std");
++
++pub fn remove(path: [:0]const u8) bool {
++    @field(std, "posix").unlink(path) catch |err| switch (err) {
++        else => return false,
++    };
++    return true;
++}
+diff --git a/engine/check/planted/direct_os_call-std_renamed.zig b/engine/check/planted/direct_os_call-std_renamed.zig
+new file mode 100644
+index 000000000..615cfa4a4
+--- /dev/null
++++ b/engine/check/planted/direct_os_call-std_renamed.zig
+@@ -0,0 +1,10 @@
++//! Planted: the loop removing a file through `std.posix`, with `std` under another name.
++
++const zstd = @import("std");
++
++pub fn remove(path: [:0]const u8) bool {
++    zstd.posix.unlink(path) catch |err| switch (err) {
++        else => return false,
++    };
++    return true;
++}
+diff --git a/engine/check/planted/io_import-field_builtin.zig b/engine/check/planted/io_import-field_builtin.zig
+new file mode 100644
+index 000000000..659438017
+--- /dev/null
++++ b/engine/check/planted/io_import-field_builtin.zig
+@@ -0,0 +1,7 @@
++//! Planted: the core asking the heap for memory through `@field`, which no field access names.
++
++const std = @import("std");
++
++pub fn make() error{OutOfMemory}![]u8 {
++    return @field(std, "heap").page_allocator.alloc(u8, 16);
++}
+diff --git a/engine/check/planted/io_import-std_renamed.zig b/engine/check/planted/io_import-std_renamed.zig
+new file mode 100644
+index 000000000..6146ed184
+--- /dev/null
++++ b/engine/check/planted/io_import-std_renamed.zig
+@@ -0,0 +1,7 @@
++//! Planted: the core starting a thread, with `std` under another name.
++
++const zstd = @import("std");
++
++pub fn spawn(f: fn () void) error{ SystemResources, ThreadQuotaExceeded, LockedMemoryLimitExceeded, OutOfMemory, Unexpected }!zstd.Thread {
++    return zstd.Thread.spawn(.{}, f, .{});
++}
+diff --git a/engine/check/planted/panic-extra.zig b/engine/check/planted/panic-extra.zig
+new file mode 100644
+index 000000000..57ad530d9
+--- /dev/null
++++ b/engine/check/planted/panic-extra.zig
+@@ -0,0 +1,8 @@
++//! Planted: a stop with no named failure, through `std.debug.panicExtra`.
++
++const std = @import("std");
++
++pub fn half(x: u8) u8 {
++    if (x % 2 != 0) std.debug.panicExtra(null, "odd: {d}", .{x});
++    return x / 2;
++}
+diff --git a/engine/check/planted/print_or_log-std_renamed.zig b/engine/check/planted/print_or_log-std_renamed.zig
+new file mode 100644
+index 000000000..9b4622c7f
+--- /dev/null
++++ b/engine/check/planted/print_or_log-std_renamed.zig
+@@ -0,0 +1,7 @@
++//! Planted: the core logging, with `std` under another name.
++
++const zstd = @import("std");
++
++pub fn note(x: u64) void {
++    zstd.log.info("x = {d}", .{x});
++}
+diff --git a/engine/check/planted/silent_orelse_return-if_capture.zig b/engine/check/planted/silent_orelse_return-if_capture.zig
+new file mode 100644
+index 000000000..4728d28e8
+--- /dev/null
++++ b/engine/check/planted/silent_orelse_return-if_capture.zig
+@@ -0,0 +1,17 @@
++//! Planted: a row looked for and missing taken for nothing to do, by an `if` that unwraps it
++//! and has no `else`.
++
++const Row = struct { id: u64, running: bool };
++
++fn find(rows: []Row, id: u64) ?*Row {
++    for (rows) |*r| {
++        if (r.id == id) return r;
++    }
++    return null;
++}
++
++pub fn stop(rows: []Row, id: u64) void {
++    if (find(rows, id)) |row| {
++        row.running = false;
++    }
++}
+diff --git a/engine/check/planted/silent_orelse_return-if_null.zig b/engine/check/planted/silent_orelse_return-if_null.zig
+new file mode 100644
+index 000000000..50beda69e
+--- /dev/null
++++ b/engine/check/planted/silent_orelse_return-if_null.zig
+@@ -0,0 +1,17 @@
++//! Planted: a row looked for and missing taken for nothing to do, by a comparison with `null`
++//! before the row is unwrapped: `orelse return;` written another way.
++
++const Row = struct { id: u64, running: bool };
++
++fn find(rows: []Row, id: u64) ?usize {
++    for (rows, 0..) |r, i| {
++        if (r.id == id) return i;
++    }
++    return null;
++}
++
++pub fn stop(rows: []Row, id: u64) void {
++    const found = find(rows, id);
++    if (found == null) return;
++    rows[found.?].running = false;
++}
+diff --git a/engine/check/planted/tag_comparison-tag_name.zig b/engine/check/planted/tag_comparison-tag_name.zig
+new file mode 100644
+index 000000000..815748202
+--- /dev/null
++++ b/engine/check/planted/tag_comparison-tag_name.zig
+@@ -0,0 +1,9 @@
++//! Planted: a tag compared by its name, which forgets the cases added later as `==` does.
++
++const std = @import("std");
++
++const State = enum { running, stopped };
++
++pub fn isRunning(s: State) bool {
++    return std.mem.eql(u8, @tagName(s), "running");
++}
+diff --git a/engine/check/planted/unchecked_cast-bytes_as_value.zig b/engine/check/planted/unchecked_cast-bytes_as_value.zig
+new file mode 100644
+index 000000000..bff7c7c06
+--- /dev/null
++++ b/engine/check/planted/unchecked_cast-bytes_as_value.zig
+@@ -0,0 +1,7 @@
++//! Planted: a value's bytes read as another type, a `@ptrCast` with no builtin.
++
++const std = @import("std");
++
++pub fn bits(x: *const f32) u32 {
++    return std.mem.bytesAsValue(u32, std.mem.asBytes(x)).*;
++}
+diff --git a/engine/check/planted/unchecked_cast-union.zig b/engine/check/planted/unchecked_cast-union.zig
+new file mode 100644
+index 000000000..9e81fa854
+--- /dev/null
++++ b/engine/check/planted/unchecked_cast-union.zig
+@@ -0,0 +1,9 @@
++//! Planted: a value's bits read as another type through an extern union, a `@bitCast` with no
++//! builtin.
++
++const Bits = extern union { float: f32, int: u32 };
++
++pub fn bits(x: f32) u32 {
++    const b: Bits = .{ .float = x };
++    return b.int;
++}
+diff --git a/engine/test/persistence_test.zig b/engine/test/persistence_test.zig
+index 300158ad0..f70a49327 100644
+--- a/engine/test/persistence_test.zig
++++ b/engine/test/persistence_test.zig
+@@ -269,3 +269,222 @@ test "a file of the data directory that is not a regular file is refused at once
+     }
+     try testing.expectError(error.InsecurePermissions, got);
+ }
++
++// ---------------------------------------------------------------------------------------------
++// Wave 3B: Track 6's fixes attacked
++// ---------------------------------------------------------------------------------------------
++
++test "W3-P2: a value escaped twice, as a URL nested in a query holds it, is never kept" {
++    const e = try gpa.create(Engine);
++    defer gpa.destroy(e);
++    try e.start();
++    defer e.stop();
++    const main = switch (try e.send(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } })) {
++        .reply => |r| r.accepted.computer.computer,
++        .refused, .registered => return error.TestUnexpectedResult,
++    };
++    try e.drive();
++    const value = "wJalrXUtnFEMI/K7MDENG+bPxRfiCY=";
++    switch (try e.send(try addSecret("aws", "s3.amazonaws.com", value))) {
++        .reply => {},
++        .refused, .registered => return error.TestUnexpectedResult,
++    }
++    // A sign-in page's `continue` holds the URL to go back to, escaped once more: the value's
++    // own escapes become `%25XX`. The page undoes one level, the app it sends back to the other.
++    const url = "https://login.example.com/?continue=https%3A%2F%2Fapp.example.com%2Fcb%3Fkey%3DwJalrXUtnFEMI%252FK7MDENG%252BbPxRfiCY%253D";
++    try e.rt.fromDriver(.{ .observation = .{ .link_requested = .{ .computer = main, .url = try api.Url.init(url), .callback_port = null } } }, e.sink());
++    var path_buf: [256]u8 = undefined;
++    if (try e.fileHolding("wJalrXUtnFEMI%252F", &path_buf)) |holder| {
++        std.debug.print("the value escaped twice is in {s}; {d} links kept\n", .{ holder, e.rt.state().links.len });
++        return error.TestUnexpectedResult;
++    }
++}
++
++test "W3-P2: the forms Track 6 claims are each dropped" {
++    const e = try gpa.create(Engine);
++    defer gpa.destroy(e);
++    try e.start();
++    defer e.stop();
++    const main = switch (try e.send(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } })) {
++        .reply => |r| r.accepted.computer.computer,
++        .refused, .registered => return error.TestUnexpectedResult,
++    };
++    try e.drive();
++    const value = "wJalrXUtnFEMI/K7MDENG+bPxRfiCY=";
++    switch (try e.send(try addSecret("aws", "s3.amazonaws.com", value))) {
++        .reply => {},
++        .refused, .registered => return error.TestUnexpectedResult,
++    }
++    switch (try e.send(try addSecret("phrase", "api.example.com", "correct horse battery"))) {
++        .reply => {},
++        .refused, .registered => return error.TestUnexpectedResult,
++    }
++    // The value's standard base64 holds `+`, `/` or `=`; escaped, no form of it is found as it is.
++    var b64_buf: [64]u8 = undefined;
++    const b64 = std.base64.standard.Encoder.encode(&b64_buf, value);
++    var esc_buf: [192]u8 = undefined;
++    var esc_len: usize = 0;
++    for (b64) |ch| {
++        const s = switch (ch) {
++            '+' => "%2B",
++            '/' => "%2F",
++            '=' => "%3D",
++            else => &[_]u8{ch},
++        };
++        @memcpy(esc_buf[esc_len..][0..s.len], s);
++        esc_len += s.len;
++    }
++    var b64_url_buf: [256]u8 = undefined;
++    const b64_url = try std.fmt.bufPrint(&b64_url_buf, "https://login.example.com/cb?t={s}", .{esc_buf[0..esc_len]});
++    var full_buf: [256]u8 = undefined;
++    var full_len: usize = 0;
++    for (value) |ch| full_len += (try std.fmt.bufPrint(full_buf[full_len..], "%{X:0>2}", .{ch})).len;
++    var full_url_buf: [320]u8 = undefined;
++    const full_url = try std.fmt.bufPrint(&full_url_buf, "https://login.example.com/cb?k={s}", .{full_buf[0..full_len]});
++    const urls = [_][]const u8{
++        // Mixed case.
++        "https://login.example.com/cb?key=wJalrXUtnFEMI%2fK7MDENG%2BbPxRfiCY%3d",
++        // An escape that does not read, right before the value.
++        "https://login.example.com/cb?a=%ZZwJalrXUtnFEMI%2FK7MDENG%2BbPxRfiCY%3D",
++        // One byte escaped, the others as they are.
++        "https://login.example.com/cb?key=wJalrXUtnFEMI%2FK7MDENG+bPxRfiCY=",
++        // `+` read as a space.
++        "https://login.example.com/cb?q=correct+horse+battery",
++        // The value's base64, escaped.
++        b64_url,
++        // Every byte escaped.
++        full_url,
++    };
++    var kept: usize = 0;
++    for (urls) |url| {
++        try e.rt.fromDriver(.{ .observation = .{ .link_requested = .{ .computer = main, .url = try api.Url.init(url), .callback_port = null } } }, e.sink());
++        // A link kept with the value replaced by its placeholder is right: only the URL as it
++        // came, in a file, is a leak.
++        var path_buf: [256]u8 = undefined;
++        if (try e.fileHolding(url[std.mem.indexOfScalar(u8, url, '=').? + 1 ..], &path_buf)) |holder| {
++            std.debug.print("kept as it came, in {s}: {s}\n", .{ holder, url });
++            kept += 1;
++        }
++    }
++    try testing.expectEqual(@as(usize, 0), kept);
++}
++
++test "W3-P2: a value in base64 inside a larger base64 text, as Basic credentials hold it, is never kept" {
++    const e = try gpa.create(Engine);
++    defer gpa.destroy(e);
++    try e.start();
++    defer e.stop();
++    const main = switch (try e.send(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } })) {
++        .reply => |r| r.accepted.computer.computer,
++        .refused, .registered => return error.TestUnexpectedResult,
++    };
++    try e.drive();
++    const value = "hunter2-token-0123456789";
++    switch (try e.send(try addSecret("tok", "api.example.com", value))) {
++        .reply => {},
++        .refused, .registered => return error.TestUnexpectedResult,
++    }
++    // `user:` is five bytes: the value starts two bytes into a group of three, so its base64
++    // in the credentials shares no run with its base64 alone.
++    var b64_buf: [96]u8 = undefined;
++    const creds = std.base64.url_safe_no_pad.Encoder.encode(&b64_buf, "user:" ++ value);
++    var url_buf: [192]u8 = undefined;
++    const url = try std.fmt.bufPrint(&url_buf, "https://login.example.com/cb?auth={s}", .{creds});
++    try e.rt.fromDriver(.{ .observation = .{ .link_requested = .{ .computer = main, .url = try api.Url.init(url), .callback_port = null } } }, e.sink());
++    var path_buf: [256]u8 = undefined;
++    if (try e.fileHolding(creds, &path_buf)) |holder| {
++        std.debug.print("the credentials that hold the value are in {s}; {d} links kept\n", .{ holder, e.rt.state().links.len });
++        return error.TestUnexpectedResult;
++    }
++}
++
++test "W3-P3: a computer's record cut short, its last segment and head taken, stops the start" {
++    const e = try gpa.create(Engine);
++    defer gpa.destroy(e);
++    e.sim = .init(gpa, .{});
++    defer e.sim.deinit();
++    e.ops = e.sim.ops();
++    const opts: loop.runtime.Options = .{ .data = "/data", .segment_size_max = 4096 };
++    try e.rt.open(gpa, &e.ops, opts);
++    try e.register();
++    const main = switch (try e.send(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } })) {
++        .reply => |r| r.accepted.computer.computer,
++        .refused, .registered => {
++            e.rt.close(.clean);
++            return error.TestUnexpectedResult;
++        },
++    };
++    try e.drive();
++    // Lines of the computer, over several segments.
++    for (0..60) |i| {
++        var host_buf: [64]u8 = undefined;
++        const host = try std.fmt.bufPrint(&host_buf, "h{d}.example.com", .{i});
++        _ = try e.send(.{ .network = .{ .allow_host = .{ .computer = main, .host = try api.Host.init(host) } } });
++        try e.drive();
++    }
++    // The ring turns over with events of no computer.
++    const last_of_main = e.rt.state().ring.last;
++    while (e.rt.state().ring.oldest() <= last_of_main) try e.register();
++    var name_buf: [24]u8 = undefined;
++    const scope = recorder.scopeName(&name_buf, @backingInt(main));
++    var dir_buf: sys.PathBuf = undefined;
++    const dir = try sys.pathZ(&dir_buf, "{s}/{s}", .{ e.rt.recording.rootZ(), scope });
++    const before = try recorder.verifyWithSys(gpa, &e.ops, dir, @backingInt(main));
++    e.rt.close(.clean);
++    // Its last segment and its head go, as a restore of the scope from an older copy leaves it.
++    const names = try e.ops.listDir(gpa, dir);
++    defer sys.freeNames(gpa, names);
++    var last_segment: []const u8 = "";
++    for (names) |n| {
++        if (std.mem.endsWith(u8, n, ".silorec") and std.mem.order(u8, n, last_segment) == .gt) last_segment = n;
++    }
++    var p_buf: sys.PathBuf = undefined;
++    e.sim.removeDurable(try sys.pathZ(&p_buf, "{s}/{s}", .{ dir, last_segment }));
++    e.sim.removeDurable(try sys.pathZ(&p_buf, "{s}/head", .{dir}));
++    if (e.rt.open(gpa, &e.ops, opts)) |_| {
++        defer e.rt.close(.crash);
++        const after = try recorder.verifyWithSys(gpa, &e.ops, dir, @backingInt(main));
++        std.debug.print("the start went on; {s} held {d} lines and now reads {t} with {d}\n", .{ scope, before.lines, after.outcome, after.lines });
++        return error.TestUnexpectedResult;
++    } else |err| try testing.expectEqual(error.RecordLinesLost, err);
++}
++
++extern "c" fn symlink(target: [*:0]const u8, path: [*:0]const u8) c_int;
++
++test "W3-P4: a socket, a dangling link or a directory where the seal key goes is refused at once" {
++    const kinds = [_][]const u8{ "socket", "dangling link", "directory" };
++    var tmp = try support.TmpDir.make("w3p4");
++    defer tmp.remove();
++    var wrong: usize = 0;
++    for (kinds, 0..) |kind, i| {
++        var data_buf: sys.PathBuf = undefined;
++        var rel_buf: [32]u8 = undefined;
++        const data = try tmp.sub(&data_buf, try std.fmt.bufPrint(&rel_buf, "d{d}", .{i}));
++        {
++            var dir = try loop.datadir.open(data);
++            defer dir.release();
++            _ = try loop.datadir.loadSealKey(&dir);
++        }
++        var key_buf: sys.PathBuf = undefined;
++        const key = try sys.pathZ(&key_buf, "{s}/engine/seal.key", .{data});
++        try sys.unlink(key);
++        if (std.mem.eql(u8, kind, "socket")) {
++            const fd = try io.socket.listen(key);
++            sys.close(fd);
++        } else if (std.mem.eql(u8, kind, "dangling link")) {
++            try testing.expectEqual(@as(c_int, 0), symlink("/nonexistent/seal.key", key.ptr));
++        } else {
++            try sys.mkdirPrivate(key);
++        }
++        const got = blk: {
++            var dir = try loop.datadir.open(data);
++            defer dir.release();
++            break :blk loop.datadir.loadSealKey(&dir);
++        };
++        std.debug.print("{s} at engine/seal.key: {any}\n", .{ kind, got });
++        if (got) |_| return error.TestUnexpectedResult else |err| if (err != error.InsecurePermissions) {
++            wrong += 1;
++        }
++    }
++    try testing.expectEqual(@as(usize, 0), wrong);
++}

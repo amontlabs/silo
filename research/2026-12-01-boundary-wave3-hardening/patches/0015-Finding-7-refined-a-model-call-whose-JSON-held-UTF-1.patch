@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wave3d <wave3d@localhost>
+Date: Wed, 2 Dec 2026 00:13:14 +0100
+Subject: [PATCH] Finding 7, refined: a model call whose JSON held UTF-16
+ halves alone is read in full and noted, with how many
+
+---
+ src/boundary.zig | 9 ++++++---
+ src/call.zig     | 8 ++++++++
+ src/walk.zig     | 3 +++
+ 3 files changed, 17 insertions(+), 3 deletions(-)
+
+diff --git a/research/2026-11-30-boundary-tls-parsers-secrets/src/boundary.zig b/research/2026-11-30-boundary-tls-parsers-secrets/src/boundary.zig
+index 79275cf..3166b74 100644
+--- a/research/2026-11-30-boundary-tls-parsers-secrets/src/boundary.zig
++++ b/research/2026-11-30-boundary-tls-parsers-secrets/src/boundary.zig
+@@ -857,8 +857,10 @@ const Exchange = struct {
+         const early_reply = try self.relayRequestBody(&body, &rest, request_coding, request_reader);
+         if (request_reader) |rb| {
+             rb.finish();
+-            // What could not be read of the request is said, as it is for a reply.
+-            if (rb.unread > 0) self.note("\"model\",\"side\":\"request\",\"documents\":{d},\"not_read\":{d}", .{ rb.documents, rb.unread });
++            // What could not be read of the request is said, as it is for a reply, and so are
++            // the UTF-16 halves read as U+FFFD: a call shaped to be read differently.
++            const halves = rb.loneHalves();
++            if (rb.unread > 0 or halves > 0) self.note("\"model\",\"side\":\"request\",\"documents\":{d},\"not_read\":{d},\"lone_utf16_halves\":{d}", .{ rb.documents, rb.unread, halves });
+         }
+         // What is left belongs to the next request.
+         std.mem.copyForwards(u8, self.cbuf[0..rest.len], rest);
+@@ -1072,7 +1074,8 @@ const Exchange = struct {
+         var to_body: ToBody = .{ .body = reader };
+         defer if (reader) |rb| {
+             rb.finish();
+-            if (rb.unread > 0) self.note("\"model\",\"side\":\"reply\",\"documents\":{d},\"not_read\":{d}", .{ rb.documents, rb.unread });
++            const halves = rb.loneHalves();
++            if (rb.unread > 0 or halves > 0) self.note("\"model\",\"side\":\"reply\",\"documents\":{d},\"not_read\":{d},\"lone_utf16_halves\":{d}", .{ rb.documents, rb.unread, halves });
+         };
+ 
+         const hs = self.host_set orelse {
+diff --git a/research/2026-11-30-boundary-tls-parsers-secrets/src/call.zig b/research/2026-11-30-boundary-tls-parsers-secrets/src/call.zig
+index 9a54f39..28dbc53 100644
+--- a/research/2026-11-30-boundary-tls-parsers-secrets/src/call.zig
++++ b/research/2026-11-30-boundary-tls-parsers-secrets/src/call.zig
+@@ -63,6 +63,14 @@ pub fn Body(comptime Sink: type) type {
+ 
+         const Self = @This();
+ 
++        /// UTF-16 halves found alone in what was read, each read as U+FFFD: a call no reader
++        /// takes as it is, which the record notes.
++        pub fn loneHalves(self: *const Self) u32 {
++            return switch (self.parser) {
++                inline else => |*p| p.w.lone_halves +| p.w.tok.lone_halves,
++            };
++        }
++
+         const Parser = union(enum) {
+             anthropic_request: anthropic.Request(Sink),
+             anthropic_reply: anthropic.Reply(Sink),
+diff --git a/research/2026-11-30-boundary-tls-parsers-secrets/src/walk.zig b/research/2026-11-30-boundary-tls-parsers-secrets/src/walk.zig
+index ed2e554..bfbfc9b 100644
+--- a/research/2026-11-30-boundary-tls-parsers-secrets/src/walk.zig
++++ b/research/2026-11-30-boundary-tls-parsers-secrets/src/walk.zig
+@@ -34,6 +34,8 @@ pub fn Walker(comptime Key: type, comptime Handler: type) type {
+     }
+     return struct {
+         tok: json.Tokenizer = .{},
++        /// UTF-16 halves found alone in the documents before the one under way.
++        lone_halves: u32 = 0,
+         handler: *Handler,
+         frames: [json.depth_max]Frame = undefined,
+         depth: usize = 0,
+@@ -70,6 +72,7 @@ pub fn Walker(comptime Key: type, comptime Handler: type) type {
+         /// Starts again for another document. Only what a new document reads is set: the frames
+         /// and the path are written before they are read.
+         pub fn reset(w: *Self) void {
++            w.lone_halves +|= w.tok.lone_halves;
+             w.tok = .{};
+             w.depth = 0;
+             w.n_keys = 0;

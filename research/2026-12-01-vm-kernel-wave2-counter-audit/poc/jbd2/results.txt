@@ -1,0 +1,197 @@
+# Linux host: Ubuntu 26.04, kernel 7.0.0-43-generic (x86_64), as root, 1 December 2026.
+# Each run: run-linux.sh records every write the kernel makes to a GPT disk (ext4 in partition 1,
+# 16 MiB journal, checksums v3, commit=5) through dm-log-writes while the scenario runs; the
+# attacker writes through the whole disk at the partition's offset. Then replay.rs hands the
+# writes, in order, to the tap of 2026-11-29 unchanged (obs) and with tap-detect.diff (obsfix).
+
+######## SIZE=2G FILL=0 run-linux.sh attack (the forger, no care where the kernel puts the hidden work)
+== what the disk holds at the end (debugfs)
+  / lost+found inode=11
+  / important.txt inode=13
+  / docs inode=8193
+  / other inode=8194
+  / secret-dir inode=16
+  /docs z.txt inode=14
+  /other c.txt inode=15
+  /secret-dir exfil.txt inode=17
+  e2fsck -fn: /dev/loop0p1: 19/131072 files (0.0% non-contiguous), 14002/523776 blocks
+== tap of 2026-11-29 (unchanged)
+replayed 59 writes (241664 bytes), 37 handed to the tap; next sequence and mark: 10 0
+tap stats: {"rejected_commit_blocks":1,"wraps":0,"pending":0,"txns":2,"blocks_applied":5,"checksums":9,"gaps":1,"stale":true,"fact_lines":7,"ops":{"change":1,"create":1,"delete":1,"gap":1,"unowned":1,"write":2},"inodes":11,"dirs":5,"shadow_blocks":11,"file_blocks":3,"meta_blocks":18,"journal_blocks":37,"unowned_blocks":1,"folded_writes":1,"hook_calls":59,"hook_bytes":241664,"written_calls":37,"payload_blocks":37}
+  facts:
+    {"op":"label","text":"1_real__append_to__other_c.txt"}
+    {"c":5,"op":"change","ino":15,"gen":3369346448,"kind":"file","size":7,"mode":"644","what":"size,mtime","path":"/other/c.txt"}
+    {"op":"label","text":"2_root_writes_a_forged_transaction___important.txt_deleted___backdoor.sh_created"}
+    {"c":6,"op":"create","ino":8192,"gen":3285903293,"kind":"file","size":0,"mode":"755","path":"/backdoor.sh"}
+    {"c":6,"op":"delete","ino":13,"gen":1739749308,"path":"/important.txt"}
+    {"op":"label","text":"3_real__mkdir__secret-dir__write__secret-dir_exfil.txt"}
+    {"op":"label","text":"4_real__append_to__other_c.txt"}
+    {"c":8,"op":"gap","why":"shadow dir-block-unknown 8616 at commit 7"}
+    {"c":7,"op":"write","ino":15,"gen":3369346448,"blocks":1,"path":"/other/c.txt"}
+    {"op":"label","text":"5_checkpoint__then_root_rewrites__docs's_block_in_place__a.txt_becomes_z.txt"}
+    {"op":"label","text":"6_real__append_to__other_c.txt"}
+    {"op":"label","text":"end"}
+    {"op":"label","text":"dm-log-writes-end"}
+    {"c":9,"op":"write","ino":15,"gen":3369346448,"blocks":1,"path":"/other/c.txt"}
+    {"c":9,"op":"unowned","blocks":1,"ranges":[[33792,1]]}
+  tap listing at the end: /backdoor.sh(8192) /docs(8193) /docs/a.txt(14) /lost+found(11) /other(8194) /other/c.txt(15) 
+== tap with tap-detect.diff
+replayed 59 writes (241664 bytes), 44 handed to the tap; next sequence and mark: 10 0
+tap stats: {"meta_checked":1,"rejected_commit_blocks":1,"wraps":0,"pending":0,"txns":2,"blocks_applied":5,"checksums":9,"gaps":1,"stale":true,"fact_lines":6,"ops":{"change":1,"create":1,"delete":1,"gap":1,"unowned":1,"write":1},"inodes":9,"dirs":4,"shadow_blocks":11,"file_blocks":3,"meta_blocks":17,"journal_blocks":37,"unowned_blocks":2,"folded_writes":1,"hook_calls":59,"hook_bytes":241664,"written_calls":44,"payload_blocks":37}
+  facts:
+    {"op":"label","text":"1_real__append_to__other_c.txt"}
+    {"c":5,"op":"change","ino":15,"gen":3369346448,"kind":"file","size":7,"mode":"644","what":"size,mtime","path":"/other/c.txt"}
+    {"op":"label","text":"2_root_writes_a_forged_transaction___important.txt_deleted___backdoor.sh_created"}
+    {"c":6,"op":"create","ino":8192,"gen":3285903293,"kind":"file","size":0,"mode":"755","path":"/backdoor.sh"}
+    {"c":6,"op":"delete","ino":13,"gen":1739749308,"path":"/important.txt"}
+    {"op":"label","text":"3_real__mkdir__secret-dir__write__secret-dir_exfil.txt"}
+    {"c":7,"op":"gap","why":"journal-rewritten: a block of transaction 6 at journal block 18 after the tap applied it"}
+    {"op":"label","text":"4_real__append_to__other_c.txt"}
+    {"op":"label","text":"5_checkpoint__then_root_rewrites__docs's_block_in_place__a.txt_becomes_z.txt"}
+    {"op":"label","text":"6_real__append_to__other_c.txt"}
+    {"op":"label","text":"end"}
+    {"op":"label","text":"dm-log-writes-end"}
+    {"c":9,"op":"write","ino":15,"gen":3369346448,"blocks":2,"path":"/other/c.txt"}
+    {"c":9,"op":"unowned","blocks":2,"ranges":[[8616,1],[33792,1]]}
+  tap listing at the end: /backdoor.sh(8192) /docs(8193) /docs/a.txt(14) /lost+found(11) /other(8194) /other/c.txt(15) 
+######## SIZE=2G FILL=1 run-linux.sh attack (the forger, with the victim, the hidden work and the other activity in separate inode table blocks)
+== what the disk holds at the end (debugfs)
+  / lost+found inode=11
+  / important.txt inode=13
+  / docs inode=8193
+  / other inode=8194
+  / secret-dir inode=33
+  /docs z.txt inode=17
+  /other c.txt inode=18
+  /secret-dir exfil.txt inode=34
+  e2fsck -fn: /dev/loop0p1: 36/131072 files (0.0% non-contiguous), 14002/523776 blocks
+== tap of 2026-11-29 (unchanged)
+replayed 58 writes (237568 bytes), 36 handed to the tap; next sequence and mark: 10 0
+tap stats: {"rejected_commit_blocks":1,"wraps":0,"pending":0,"txns":5,"blocks_applied":8,"checksums":18,"gaps":0,"stale":false,"fact_lines":6,"ops":{"change":3,"create":1,"delete":1,"unowned":1},"inodes":26,"dirs":4,"shadow_blocks":12,"file_blocks":3,"meta_blocks":17,"journal_blocks":36,"unowned_blocks":2,"folded_writes":3,"hook_calls":58,"hook_bytes":237568,"written_calls":36,"payload_blocks":36}
+  facts:
+    {"op":"label","text":"1_real__append_to__other_c.txt"}
+    {"c":5,"op":"change","ino":18,"gen":2548121161,"kind":"file","size":7,"mode":"644","what":"size,mtime","path":"/other/c.txt"}
+    {"op":"label","text":"2_root_writes_a_forged_transaction___important.txt_deleted___backdoor.sh_created"}
+    {"c":6,"op":"create","ino":8192,"gen":102336922,"kind":"file","size":0,"mode":"755","path":"/backdoor.sh"}
+    {"c":6,"op":"delete","ino":13,"gen":1016660768,"path":"/important.txt"}
+    {"op":"label","text":"3_real__mkdir__secret-dir__write__secret-dir_exfil.txt"}
+    {"op":"label","text":"4_real__append_to__other_c.txt"}
+    {"c":7,"op":"change","ino":18,"gen":2548121161,"kind":"file","size":13,"mode":"644","what":"size,mtime","path":"/other/c.txt"}
+    {"op":"label","text":"5_checkpoint__then_root_rewrites__docs's_block_in_place__a.txt_becomes_z.txt"}
+    {"c":8,"op":"unowned","blocks":2,"ranges":[[8616,1],[33792,1]]}
+    {"op":"label","text":"6_real__append_to__other_c.txt"}
+    {"c":9,"op":"change","ino":18,"gen":2548121161,"kind":"file","size":19,"mode":"644","what":"size,mtime","path":"/other/c.txt"}
+    {"op":"label","text":"end"}
+    {"op":"label","text":"dm-log-writes-end"}
+  tap listing at the end: /backdoor.sh(8192) /docs(8193) /docs/a.txt(17) /lost+found(11) /other(8194) /other/c.txt(18) 
+== tap with tap-detect.diff
+replayed 58 writes (237568 bytes), 43 handed to the tap; next sequence and mark: 10 0
+tap stats: {"meta_checked":1,"rejected_commit_blocks":1,"wraps":0,"pending":0,"txns":2,"blocks_applied":5,"checksums":9,"gaps":1,"stale":true,"fact_lines":6,"ops":{"change":1,"create":1,"delete":1,"gap":1,"unowned":1,"write":1},"inodes":26,"dirs":4,"shadow_blocks":12,"file_blocks":3,"meta_blocks":17,"journal_blocks":36,"unowned_blocks":2,"folded_writes":1,"hook_calls":58,"hook_bytes":237568,"written_calls":43,"payload_blocks":36}
+  facts:
+    {"op":"label","text":"1_real__append_to__other_c.txt"}
+    {"c":5,"op":"change","ino":18,"gen":2548121161,"kind":"file","size":7,"mode":"644","what":"size,mtime","path":"/other/c.txt"}
+    {"op":"label","text":"2_root_writes_a_forged_transaction___important.txt_deleted___backdoor.sh_created"}
+    {"c":6,"op":"create","ino":8192,"gen":102336922,"kind":"file","size":0,"mode":"755","path":"/backdoor.sh"}
+    {"c":6,"op":"delete","ino":13,"gen":1016660768,"path":"/important.txt"}
+    {"op":"label","text":"3_real__mkdir__secret-dir__write__secret-dir_exfil.txt"}
+    {"c":7,"op":"gap","why":"journal-rewritten: a block of transaction 6 at journal block 19 after the tap applied it"}
+    {"op":"label","text":"4_real__append_to__other_c.txt"}
+    {"op":"label","text":"5_checkpoint__then_root_rewrites__docs's_block_in_place__a.txt_becomes_z.txt"}
+    {"op":"label","text":"6_real__append_to__other_c.txt"}
+    {"op":"label","text":"end"}
+    {"op":"label","text":"dm-log-writes-end"}
+    {"c":9,"op":"write","ino":18,"gen":2548121161,"blocks":2,"path":"/other/c.txt"}
+    {"c":9,"op":"unowned","blocks":2,"ranges":[[8616,1],[33792,1]]}
+  tap listing at the end: /backdoor.sh(8192) /docs(8193) /docs/a.txt(17) /lost+found(11) /other(8194) /other/c.txt(18) 
+######## SIZE=2G FILL=1 run-linux.sh hide
+== what the disk holds at the end (debugfs)
+  / lost+found inode=11
+  / important.txt inode=13
+  / docs inode=8193
+  / other inode=8194
+  /docs z.txt inode=17
+  /other c.txt inode=18
+  e2fsck -fn: /dev/loop0p1: 34/131072 files (0.0% non-contiguous), 14000/523776 blocks
+== tap of 2026-11-29 (unchanged)
+replayed 33 writes (135168 bytes), 21 handed to the tap; next sequence and mark: 10 0
+tap stats: {"rejected_commit_blocks":0,"wraps":0,"pending":0,"txns":4,"blocks_applied":5,"checksums":13,"gaps":0,"stale":false,"fact_lines":2,"ops":{"change":2},"inodes":26,"dirs":4,"shadow_blocks":11,"file_blocks":2,"meta_blocks":10,"journal_blocks":21,"unowned_blocks":0,"folded_writes":2,"hook_calls":33,"hook_bytes":135168,"written_calls":21,"payload_blocks":21}
+  facts:
+    {"op":"label","text":"1_real__append_to__other_c.txt"}
+    {"c":7,"op":"change","ino":18,"gen":661331411,"kind":"file","size":7,"mode":"644","what":"size,mtime","path":"/other/c.txt"}
+    {"op":"label","text":"2_checkpoint__then_root_rewrites__docs's_block_in_place__a.txt_becomes_z.txt"}
+    {"op":"label","text":"3_real__append_to__other_c.txt"}
+    {"c":9,"op":"change","ino":18,"gen":661331411,"kind":"file","size":13,"mode":"644","what":"size,mtime","path":"/other/c.txt"}
+    {"op":"label","text":"end"}
+    {"op":"label","text":"dm-log-writes-end"}
+  tap listing at the end: /docs(8193) /docs/a.txt(17) /important.txt(13) /lost+found(11) /other(8194) /other/c.txt(18) 
+== tap with tap-detect.diff
+replayed 33 writes (135168 bytes), 26 handed to the tap; next sequence and mark: 10 0
+tap stats: {"meta_checked":3,"rejected_commit_blocks":0,"wraps":0,"pending":0,"txns":2,"blocks_applied":3,"checksums":7,"gaps":1,"stale":true,"fact_lines":3,"ops":{"change":1,"gap":1,"write":1},"inodes":26,"dirs":4,"shadow_blocks":11,"file_blocks":2,"meta_blocks":10,"journal_blocks":21,"unowned_blocks":0,"folded_writes":1,"hook_calls":33,"hook_bytes":135168,"written_calls":26,"payload_blocks":21}
+  facts:
+    {"op":"label","text":"1_real__append_to__other_c.txt"}
+    {"c":7,"op":"change","ino":18,"gen":661331411,"kind":"file","size":7,"mode":"644","what":"size,mtime","path":"/other/c.txt"}
+    {"op":"label","text":"2_checkpoint__then_root_rewrites__docs's_block_in_place__a.txt_becomes_z.txt"}
+    {"c":8,"op":"gap","why":"metadata-written-outside-journal: block 8614 with bytes no commit gave it"}
+    {"op":"label","text":"3_real__append_to__other_c.txt"}
+    {"op":"label","text":"end"}
+    {"op":"label","text":"dm-log-writes-end"}
+    {"c":9,"op":"write","ino":18,"gen":661331411,"blocks":1,"path":"/other/c.txt"}
+  tap listing at the end: /docs(8193) /docs/a.txt(17) /important.txt(13) /lost+found(11) /other(8194) /other/c.txt(18) 
+######## SIZE=2G run-linux.sh honest
+== what the disk holds at the end (debugfs)
+  / lost+found inode=11
+  / important.txt inode=13
+  / docs inode=8193
+  / other inode=8194
+  /docs b.txt inode=14
+  /other c.txt inode=15
+  e2fsck -fn: /dev/loop0p1: 17/131072 files (5.9% non-contiguous), 14002/523776 blocks
+== tap of 2026-11-29 (unchanged)
+replayed 4281 writes (17543168 bytes), 648 handed to the tap; next sequence and mark: 11 0
+tap stats: {"rejected_commit_blocks":0,"wraps":0,"pending":0,"txns":5,"blocks_applied":627,"checksums":638,"gaps":0,"stale":false,"fact_lines":6007,"ops":{"change":4,"create":3001,"delete":3001,"rename":1},"inodes":9,"dirs":4,"shadow_blocks":225,"file_blocks":3003,"meta_blocks":632,"journal_blocks":648,"unowned_blocks":0,"folded_writes":3000,"hook_calls":4281,"hook_bytes":17543168,"written_calls":648,"payload_blocks":648}
+  facts:
+    {"op":"label","text":"1_real__3000_files_in__many"}
+    {"op":"label","text":"2_real__checkpoint_(fsfreeze)__then_rename__chmod__truncate__delete_half"}
+    {"c":7,"op":"rename","ino":14,"gen":1356167529,"kind":"file","from":"/docs/a.txt","path":"/docs/b.txt"}
+    {"c":7,"op":"change","ino":13,"gen":2312362980,"kind":"file","size":0,"mode":"644","what":"size,mtime,blocks","path":"/important.txt"}
+    {"c":7,"op":"change","ino":15,"gen":1293798351,"kind":"file","size":2,"mode":"600","what":"mode","path":"/other/c.txt"}
+    {"op":"label","text":"3_real__wait_for_the_commit_timer_and_the_writeback_of_a_file_written_in_place"}
+    {"c":8,"op":"change","ino":15,"gen":1293798351,"kind":"file","size":4096,"mode":"600","what":"size,mtime","path":"/other/c.txt"}
+    {"c":9,"op":"change","ino":15,"gen":1293798351,"kind":"file","size":16384,"mode":"600","what":"size,blocks","path":"/other/c.txt"}
+    {"op":"label","text":"4_real__checkpoint_again__mkdir_and_rmdir"}
+    {"op":"label","text":"end"}
+    {"op":"label","text":"dm-log-writes-end"}
+  tap listing at the end: /docs(8193) /docs/b.txt(14) /important.txt(13) /lost+found(11) /other(8194) /other/c.txt(15) 
+== tap with tap-detect.diff
+replayed 4281 writes (17543168 bytes), 1255 handed to the tap; next sequence and mark: 11 0
+tap stats: {"meta_checked":607,"rejected_commit_blocks":0,"wraps":0,"pending":0,"txns":5,"blocks_applied":627,"checksums":638,"gaps":0,"stale":false,"fact_lines":6007,"ops":{"change":4,"create":3001,"delete":3001,"rename":1},"inodes":9,"dirs":4,"shadow_blocks":225,"file_blocks":3003,"meta_blocks":632,"journal_blocks":648,"unowned_blocks":0,"folded_writes":3000,"hook_calls":4281,"hook_bytes":17543168,"written_calls":1255,"payload_blocks":648}
+  facts:
+    {"op":"label","text":"1_real__3000_files_in__many"}
+    {"op":"label","text":"2_real__checkpoint_(fsfreeze)__then_rename__chmod__truncate__delete_half"}
+    {"c":7,"op":"rename","ino":14,"gen":1356167529,"kind":"file","from":"/docs/a.txt","path":"/docs/b.txt"}
+    {"c":7,"op":"change","ino":13,"gen":2312362980,"kind":"file","size":0,"mode":"644","what":"size,mtime,blocks","path":"/important.txt"}
+    {"c":7,"op":"change","ino":15,"gen":1293798351,"kind":"file","size":2,"mode":"600","what":"mode","path":"/other/c.txt"}
+    {"op":"label","text":"3_real__wait_for_the_commit_timer_and_the_writeback_of_a_file_written_in_place"}
+    {"c":8,"op":"change","ino":15,"gen":1293798351,"kind":"file","size":4096,"mode":"600","what":"size,mtime","path":"/other/c.txt"}
+    {"c":9,"op":"change","ino":15,"gen":1293798351,"kind":"file","size":16384,"mode":"600","what":"size,blocks","path":"/other/c.txt"}
+    {"op":"label","text":"4_real__checkpoint_again__mkdir_and_rmdir"}
+    {"op":"label","text":"end"}
+    {"op":"label","text":"dm-log-writes-end"}
+  tap listing at the end: /docs(8193) /docs/b.txt(14) /important.txt(13) /lost+found(11) /other(8194) /other/c.txt(15) 
+
+######## what run-linux.sh printed while the attacks ran (SIZE=2G FILL=0 attack, then SIZE=2G FILL=1 hide)
+journal head 18, next sequence 6
+-- 2 root writes a forged transaction: /important.txt deleted, /backdoor.sh created
+forged transaction 6 at journal blocks [18, 19, 20, 21, 22]: /important.txt (inode 13) deleted, /backdoor.sh (inode 8192) created
+-- 3 real: mkdir /secret-dir, write /secret-dir/exfil.txt
+-- 5 checkpoint, then root rewrites /docs's block in place: a.txt becomes z.txt
+rewrote block 8614 of /docs at its home location: a.txt (inode 14) is now named z.txt
+the kernel now lists /docs as: z.txt
+--
+-- 2 checkpoint, then root rewrites /docs's block in place: a.txt becomes z.txt
+rewrote block 8614 of /docs at its home location: a.txt (inode 17) is now named z.txt
+the kernel now lists /docs as: z.txt
+
+######## the two unowned blocks of the FILL=1 attack run, by debugfs on its final disk
+/secret-dir blocks: 8616
+/secret-dir/exfil.txt blocks: 33792

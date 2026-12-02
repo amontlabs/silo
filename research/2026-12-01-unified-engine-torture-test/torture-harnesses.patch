@@ -1,0 +1,3028 @@
+diff --git a/engine/build.zig b/engine/build.zig
+index 88d105265..d79849db1 100644
+--- a/engine/build.zig
++++ b/engine/build.zig
+@@ -179,6 +179,22 @@ pub fn build(b: *std.Build) void {
+     // `zig build test` compiles it, its `main` among it, and installs nothing.
+     test_step.dependOn(&e2e_exe.step);
+     b.step("e2e-engine", "Build the test-only E2E engine harness, the engine with a mock driver").dependOn(&install_e2e.step);
++
++    // Wave 5C torture harnesses (scratch only).
++    const torture_step = b.step("torture", "Build the Wave 5C torture harnesses");
++    const torture = [_][2][]const u8{
++        .{ "c-hammer", "torture/c_hammer.zig" },
++        .{ "hostile-peers", "torture/hostile_peers.zig" },
++        .{ "fuzz-host", "torture/fuzz_host.zig" },
++        .{ "fuzz-redact", "torture/fuzz_redact.zig" },
++        .{ "fuzz-command", "torture/fuzz_command.zig" },
++    };
++    for (torture) |t| {
++        const mod = b.createModule(.{ .root_source_file = b.path(t[1]), .target = target, .optimize = optimize, .link_libc = true });
++        for (suite_imports) |name| mod.addImport(name, moduleOf(made, name));
++        const exe = b.addExecutable(.{ .name = t[0], .root_module = mod });
++        torture_step.dependOn(&b.addInstallArtifact(exe, .{}).step);
++    }
+ }
+ 
+ /// The module of every row of `modules`, in its order.
+diff --git a/engine/torture/c_hammer.zig b/engine/torture/c_hammer.zig
+new file mode 100644
+index 000000000..6b9b303ff
+--- /dev/null
++++ b/engine/torture/c_hammer.zig
+@@ -0,0 +1,957 @@
++//! Wave 5C torture harness: 8-16 threads hammer libsilo_client's C interface at once, against a
++//! live engine, an engine behind a chaos proxy that stalls and drops mid-frame, or an engine
++//! process killed with SIGKILL and started again. Threads run on 512 KiB stacks, as an app's do.
++//!
++//! c-hammer <mode: live|proxy|restart> <threads> <iterations per thread> <seed> [e2e engine path]
++//!
++//! Checks: every SiloAccepted and SiloFollow is either fully cleared or fully consistent (outs are
++//! poisoned with 0xAA before each call), every status message frees once, close and deinit return
++//! within 2 s, a call woken by a close returns within 2 s of it, no call waits past its bound, the
++//! library's allocator and the engine's allocator leak nothing, and the process's descriptors
++//! come back to where they started.
++
++const std = @import("std");
++const engine = @import("engine");
++const io = @import("io");
++const loop = @import("loop");
++const drivers = @import("drivers");
++const silo = @import("silo_client");
++const support = @import("support");
++
++const sys = io.sys;
++const socket = io.socket;
++const c = std.c;
++
++const app_stack = 512 * 1024;
++const max_threads = 16;
++const slots_n = 6;
++
++const Mode = enum { live, proxy, restart };
++
++fn nowNs() u64 {
++    return sys.tryAwakeNs() catch 0;
++}
++
++// ---------------------------------------------------------------------------------------------
++// Failures
++// ---------------------------------------------------------------------------------------------
++
++var failures: std.atomic.Value(u64) = .init(0);
++var fail_mutex: sys.Mutex = .{};
++
++fn failf(comptime fmt: []const u8, args: anytype) void {
++    const n = failures.fetchAdd(1, .acq_rel);
++    if (n < 40) {
++        fail_mutex.lock();
++        defer fail_mutex.unlock();
++        std.debug.print("FAIL: " ++ fmt ++ "\n", args);
++    }
++}
++
++// ---------------------------------------------------------------------------------------------
++// A gate: workers inspect and free buffers under it, shared; the chaos thread stops the library
++// under it, exclusive, so no worker touches a buffer the stop freed.
++// ---------------------------------------------------------------------------------------------
++
++const Gate = struct {
++    state: std.atomic.Value(u32) = .init(0),
++    const W: u32 = 1 << 31;
++
++    fn lockShared(g: *Gate) void {
++        while (true) {
++            const s = g.state.load(.acquire);
++            if (s & W == 0) {
++                if (g.state.cmpxchgWeak(s, s + 1, .acquire, .monotonic) == null) return;
++            } else sys.sleepMs(1);
++        }
++    }
++    fn unlockShared(g: *Gate) void {
++        _ = g.state.fetchSub(1, .release);
++    }
++    fn lock(g: *Gate) void {
++        while (true) {
++            const s = g.state.load(.acquire);
++            if (s & W == 0 and g.state.cmpxchgWeak(s, s | W, .acquire, .monotonic) == null) break;
++            sys.sleepMs(1);
++        }
++        while (g.state.load(.acquire) != W) sys.sleepMs(0);
++    }
++    fn unlock(g: *Gate) void {
++        g.state.store(0, .release);
++    }
++};
++
++var gate: Gate = .{};
++/// Moves on every time the chaos thread stops the library: a buffer handed out before it is gone.
++var lib_epoch: std.atomic.Value(u64) = .init(0);
++/// Calls discarded since the last stop: their messages, made after it, may still be live.
++var discarded_since_stop: std.atomic.Value(u64) = .init(0);
++var racing_closes: std.atomic.Value(u64) = .init(0);
++var racing_close_ok: std.atomic.Value(u64) = .init(0);
++
++// ---------------------------------------------------------------------------------------------
++// Shared handles
++// ---------------------------------------------------------------------------------------------
++
++const Slot = struct {
++    handle: std.atomic.Value(u64) = .init(0),
++    /// When the handle last in this slot was closed by another thread.
++    closed_at: std.atomic.Value(u64) = .init(0),
++};
++
++var slots: [slots_n]Slot = @splat(.{});
++/// A slot whose handle a thread is opening.
++const opening: u64 = std.math.maxInt(u64);
++var data_path: [:0]const u8 = undefined;
++
++const Stats = struct {
++    calls: [Op.count]std.atomic.Value(u64) = @splat(.init(0)),
++    oks: [Op.count]std.atomic.Value(u64) = @splat(.init(0)),
++    max_ns: [Op.count]std.atomic.Value(u64) = @splat(.init(0)),
++    codes: [16]std.atomic.Value(u64) = @splat(.init(0)),
++    woken: std.atomic.Value(u64) = .init(0),
++    woken_max_ns: std.atomic.Value(u64) = .init(0),
++    deinits: std.atomic.Value(u64) = .init(0),
++    deinit_max_ns: std.atomic.Value(u64) = .init(0),
++    deinit_left_open: std.atomic.Value(u64) = .init(0),
++    buffers_freed: std.atomic.Value(u64) = .init(0),
++    discarded_after_stop: std.atomic.Value(u64) = .init(0),
++    follow_events: std.atomic.Value(u64) = .init(0),
++    follow_resync: std.atomic.Value(u64) = .init(0),
++    engine_restarts: std.atomic.Value(u64) = .init(0),
++    proxy_conns: std.atomic.Value(u64) = .init(0),
++    proxy_drops: std.atomic.Value(u64) = .init(0),
++    proxy_rsts: std.atomic.Value(u64) = .init(0),
++    proxy_stalls: std.atomic.Value(u64) = .init(0),
++};
++var stats: Stats = .{};
++
++fn maxInto(v: *std.atomic.Value(u64), x: u64) void {
++    var cur = v.load(.monotonic);
++    while (x > cur) {
++        cur = v.cmpxchgWeak(cur, x, .monotonic, .monotonic) orelse return;
++    }
++}
++
++const Op = enum {
++    open,
++    close,
++    snapshot,
++    follow,
++    follow_forever,
++    setup,
++    secrets_add,
++    drop,
++    secrets_delete,
++    status,
++    list,
++    secrets_list,
++    bad_handle,
++    double_free,
++    const count = @typeInfo(Op).@"enum".field_names.len;
++};
++
++const Worker = struct {
++    index: usize,
++    iterations: u64,
++    seed: u64,
++    mode: Mode,
++    in_call_since: std.atomic.Value(u64) = .init(0),
++    in_op: std.atomic.Value(u8) = .init(0),
++    done: std.atomic.Value(bool) = .init(false),
++    computers: [8]u64 = @splat(0),
++    secrets: [8]u64 = @splat(0),
++};
++
++fn str(s: []const u8) silo.SiloStr {
++    return .{ .ptr = s.ptr, .len = s.len };
++}
++
++fn codeBucket(code: i32) usize {
++    return switch (code) {
++        0 => 0,
++        1001 => 1,
++        1002 => 2,
++        1003 => 3,
++        1004 => 4,
++        1005 => 5,
++        1007 => 6,
++        1008 => 7,
++        1009 => 8,
++        1011 => 9,
++        else => if (code > 0 and code < 1000) 10 else 11,
++    };
++}
++
++/// Inspects and frees a status's message. Called under the gate, with the epoch unchanged.
++fn takeStatus(st: *silo.SiloStatus, what: []const u8) void {
++    if (st.code == 0) {
++        if (st.message.ptr != null or st.message.len != 0) failf("{s}: SILO_OK with a message", .{what});
++        return;
++    }
++    if (st.message.ptr) |p| {
++        // The message is a short ASCII name.
++        for (p[0..st.message.len]) |b| {
++            if (b < 0x20 or b > 0x7e) {
++                failf("{s}: message byte 0x{x} in status {d}", .{ what, b, st.code });
++                break;
++            }
++        }
++        const fr = silo.silo_buf_free(&st.message);
++        if (fr.code != 0) failf("{s}: freeing a status message failed: {d}", .{ what, fr.code });
++        if (st.message.ptr != null) failf("{s}: free left the message", .{what});
++        _ = stats.buffers_freed.fetchAdd(1, .monotonic);
++    } else if (st.message.len != 0) failf("{s}: message NULL with length {d}", .{ what, st.message.len });
++}
++
++fn freeBuf(b: *silo.SiloBuf, what: []const u8) void {
++    if (b.ptr == null) {
++        if (b.len != 0) failf("{s}: NULL buffer with length {d}", .{ what, b.len });
++        return;
++    }
++    const fr = silo.silo_buf_free(b);
++    if (fr.code != 0) failf("{s}: free failed {d}", .{ what, fr.code });
++    _ = stats.buffers_freed.fetchAdd(1, .monotonic);
++}
++
++fn jsonOk(bytes: []const u8) bool {
++    return std.json.validate(std.heap.c_allocator, bytes) catch false;
++}
++
++fn checkJsonV2(bytes: []const u8, what: []const u8) void {
++    if (!std.mem.startsWith(u8, bytes, "{\"v\":2")) failf("{s}: JSON does not start with v:2: {s}", .{ what, bytes[0..@min(bytes.len, 60)] });
++    if (!jsonOk(bytes)) failf("{s}: invalid JSON ({d} bytes)", .{ what, bytes.len });
++}
++
++const poison: u8 = 0xAA;
++
++fn poisonAccepted(a: *silo.SiloAccepted) void {
++    @memset(std.mem.asBytes(a), poison);
++}
++
++/// Checks a SiloAccepted against the call's status, and frees its details. `kind` says which
++/// fields an accepted call of this kind may fill.
++fn checkAccepted(st: *const silo.SiloStatus, a: *silo.SiloAccepted, kind: Op, what: []const u8) void {
++    const zero = std.mem.zeroes(silo.SiloAccepted);
++    if (st.code != 0) {
++        if (!std.mem.eql(u8, std.mem.asBytes(a), std.mem.asBytes(&zero))) {
++            // Padding is not part of the contract: compare the fields.
++            if (a.op != 0 or a.computer != 0 or a.secret != 0 or a.checkpoint != 0 or a.link != 0 or a.port != 0 or a.host_port != 0 or a.details_json.ptr != null or a.details_json.len != 0)
++                failf("{s}: failed call {d} left fields: op={x} computer={x} secret={x} cp={x} link={x} port={x} hp={x} details={?*}/{d}", .{ what, st.code, a.op, a.computer, a.secret, a.checkpoint, a.link, a.port, a.host_port, a.details_json.ptr, a.details_json.len });
++        }
++        return;
++    }
++    const torn = a.checkpoint != 0 or a.link != 0 or a.port != 0 or a.host_port != 0;
++    if (torn) failf("{s}: accepted with fields no such call fills: cp={x} link={x} port={x} hp={x}", .{ what, a.checkpoint, a.link, a.port, a.host_port });
++    switch (kind) {
++        .setup => {
++            // Accepted with an op and a computer, or unchanged (a repeat).
++            if ((a.op == 0) != (a.computer == 0)) failf("{s}: setup op={x} computer={x}", .{ what, a.op, a.computer });
++            if (a.secret != 0 or a.details_json.ptr != null) failf("{s}: setup filled secret fields", .{what});
++        },
++        .secrets_add => {
++            if (a.secret == 0 or a.secret == 0xAAAAAAAAAAAAAAAA) failf("{s}: secrets_add accepted with secret={x}", .{ what, a.secret });
++            if (a.op != 0 or a.computer != 0) failf("{s}: secrets_add op={x} computer={x}", .{ what, a.op, a.computer });
++            if (a.details_json.ptr) |p| {
++                const bytes = p[0..a.details_json.len];
++                checkJsonV2(bytes, what);
++                if (std.mem.indexOf(u8, bytes, "TOPSECRETVALUE") != null) failf("{s}: the value is in details_json", .{what});
++            } else failf("{s}: secrets_add accepted with no details", .{what});
++        },
++        .drop, .secrets_delete => {
++            if (a.computer != 0 or a.secret != 0 or a.details_json.ptr != null) failf("{s}: {t} filled computer={x} secret={x}", .{ what, kind, a.computer, a.secret });
++            if (a.op == 0xAAAAAAAAAAAAAAAA) failf("{s}: op still poisoned", .{what});
++        },
++        else => unreachable,
++    }
++    freeBuf(&a.details_json, what);
++}
++
++fn checkFollow(st: *const silo.SiloStatus, f: *silo.SiloFollow, what: []const u8) void {
++    if (st.code != 0) {
++        if (f.kind != 0 or f.history_hi != 0 or f.history_lo != 0 or f.seq != 0 or f.events != 0 or f.events_json.ptr != null or f.events_json.len != 0)
++            failf("{s}: failed follow {d} left kind={d} hist={x}:{x} seq={x} events={d} json={?*}", .{ what, st.code, f.kind, f.history_hi, f.history_lo, f.seq, f.events, f.events_json.ptr });
++        return;
++    }
++    switch (f.kind) {
++        0, 2 => {
++            if (f.events != 0 or f.events_json.ptr != null) failf("{s}: follow kind {d} with events={d} json={?*}", .{ what, f.kind, f.events, f.events_json.ptr });
++            if (f.kind == 2) _ = stats.follow_resync.fetchAdd(1, .monotonic);
++        },
++        1 => {
++            _ = stats.follow_events.fetchAdd(1, .monotonic);
++            if (f.events == 0) failf("{s}: follow events with 0 events", .{what});
++            if (f.events_json.ptr) |p| {
++                const bytes = p[0..f.events_json.len];
++                checkJsonV2(bytes, what);
++                // One record per event: count the "seq" keys of the records.
++                var n: usize = 0;
++                var at: usize = 0;
++                while (std.mem.indexOfPos(u8, bytes, at, "\"seq\":")) |i| : (at = i + 1) n += 1;
++                if (n < f.events) failf("{s}: follow says {d} events, JSON holds {d} seq", .{ what, f.events, n });
++            } else failf("{s}: follow events with no JSON", .{what});
++        },
++        else => failf("{s}: follow kind {d}", .{ what, f.kind }),
++    }
++    if (f.history_hi == 0 and f.history_lo == 0) failf("{s}: follow ok with history 0", .{what});
++    if (f.history_hi == 0xAAAAAAAAAAAAAAAA or f.seq == 0xAAAAAAAAAAAAAAAA) failf("{s}: follow fields still poisoned", .{what});
++    freeBuf(&f.events_json, what);
++}
++
++/// The longest any call of `op` may take in `mode` before the run is called hung.
++fn boundNs(mode: Mode, op: Op) u64 {
++    const s = std.time.ns_per_s;
++    return switch (mode) {
++        // The engine answers at once: only a follow with no limit waits, until a close.
++        .live => if (op == .follow_forever) 60 * s else 10 * s,
++        // The client waits 30 s for a stalled engine, and tries again 50 times 100 ms apart.
++        .proxy, .restart => 75 * s,
++    };
++}
++
++fn runWorker(w: *Worker) void {
++    var prng: std.Random.DefaultPrng = .init(w.seed *% 0x9E3779B97F4A7C15 +% w.index);
++    const r = prng.random();
++    var name_buf: [32]u8 = undefined;
++    var iter: u64 = 0;
++    while (iter < w.iterations) : (iter += 1) {
++        const roll = r.uintLessThan(u32, 1000);
++        const op0: Op = if (roll < 60) .open else if (roll < 110) .close else if (roll < 250) .snapshot else if (roll < 390) .follow else if (roll < 410) .follow_forever else if (roll < 540) .setup else if (roll < 660) .secrets_add else if (roll < 720) .drop else if (roll < 780) .secrets_delete else if (roll < 840) .status else if (roll < 900) .list else if (roll < 950) .secrets_list else if (roll < 980) .bad_handle else .double_free;
++        const slot = &slots[r.uintLessThan(usize, slots_n)];
++        const h = slot.handle.load(.acquire);
++        // An empty slot is mostly filled first; sometimes the call goes with handle 0.
++        if (h == opening) continue;
++        const op: Op = if (h == 0 and op0 != .bad_handle and op0 != .double_free and r.uintLessThan(u32, 10) < 9) .open else op0;
++        const epoch = lib_epoch.load(.acquire);
++        const start = nowNs();
++        w.in_op.store(@intFromEnum(op), .release);
++        w.in_call_since.store(start, .release);
++        var st: silo.SiloStatus = undefined;
++        var acc: silo.SiloAccepted = undefined;
++        var fol: silo.SiloFollow = undefined;
++        var buf: silo.SiloBuf = .{ .ptr = null, .len = 0 };
++        var opened: u64 = 0;
++        switch (op) {
++            .open => {
++                // The slot is claimed while its handle opens, so threads do not open it twice.
++                if (h != 0 or slot.handle.cmpxchgStrong(0, opening, .acq_rel, .acquire) != null) {
++                    w.in_call_since.store(0, .release);
++                    continue;
++                }
++                st = silo.silo_client_open(str(data_path), &opened);
++            },
++            .close => {
++                // One time in three the handle is closed without taking it from its slot: the
++                // slot keeps it, so other threads call on it and close it again, at once.
++                if (h != 0 and r.uintLessThan(u32, 3) == 0) {
++                    slot.closed_at.store(nowNs(), .release);
++                    st = silo.silo_client_close(h);
++                    _ = racing_closes.fetchAdd(1, .monotonic);
++                    if (st.code == 0) _ = racing_close_ok.fetchAdd(1, .monotonic);
++                } else if (h == 0 or slot.handle.cmpxchgStrong(h, 0, .acq_rel, .acquire) != null) {
++                    // Another thread took it: close it all the same, one time in four, so two
++                    // closes of one handle race. Only one may succeed.
++                    if (h == 0 or r.uintLessThan(u32, 4) != 0) {
++                        w.in_call_since.store(0, .release);
++                        continue;
++                    }
++                    st = silo.silo_client_close(h);
++                    _ = racing_closes.fetchAdd(1, .monotonic);
++                } else {
++                    slot.closed_at.store(nowNs(), .release);
++                    st = silo.silo_client_close(h);
++                    if (st.code != 0 and st.code != 1002 and st.code != 1005) failf("close of a handle this thread took: {d}", .{st.code});
++                }
++            },
++            .snapshot => {
++                buf = .{ .ptr = @ptrFromInt(0xdeadbeef), .len = 77 };
++                st = silo.silo_engine_snapshot(h, &buf);
++            },
++            .follow, .follow_forever => {
++                @memset(std.mem.asBytes(&fol), poison);
++                const t: i32 = if (op == .follow_forever) -1 else @intCast(r.uintLessThan(u32, 25));
++                st = silo.silo_engine_follow(h, t, &fol);
++            },
++            .setup => {
++                poisonAccepted(&acc);
++                const name = std.fmt.bufPrint(&name_buf, "t{d}-{d}", .{ w.index, iter }) catch unreachable;
++                st = silo.silo_computers_setup(h, str(name), @intCast(1 + r.uintLessThan(u32, 3)), &acc);
++            },
++            .secrets_add => {
++                poisonAccepted(&acc);
++                var value: [24]u8 = undefined;
++                const v = std.fmt.bufPrint(&value, "TOPSECRETVALUE{d:0>8}", .{r.int(u32) % 100_000_000}) catch unreachable;
++                const name = std.fmt.bufPrint(&name_buf, "S{d}_{d}", .{ w.index, iter }) catch unreachable;
++                const hosts = [_]silo.SiloStr{ str("api.example.com"), str("8.8.8.8") };
++                const nh: usize = r.uintLessThan(usize, 3);
++                st = silo.silo_secrets_add(h, str(name), &hosts, nh, v.ptr, v.len, &acc);
++                for (v) |b| {
++                    if (b != 0) {
++                        failf("secrets_add left the caller's value", .{});
++                        break;
++                    }
++                }
++            },
++            .drop => {
++                poisonAccepted(&acc);
++                const id = w.computers[r.uintLessThan(usize, w.computers.len)];
++                st = silo.silo_computers_drop(h, if (id == 0) r.uintLessThan(u64, 40) + 1 else id, &acc);
++            },
++            .secrets_delete => {
++                poisonAccepted(&acc);
++                const id = w.secrets[r.uintLessThan(usize, w.secrets.len)];
++                st = silo.silo_secrets_delete(h, if (id == 0) r.uintLessThan(u64, 200) + 1 else id, &acc);
++            },
++            .status => st = silo.silo_engine_status(h, &buf),
++            .list => st = silo.silo_computers_list(h, &buf),
++            .secrets_list => st = silo.silo_secrets_list(h, &buf),
++            .bad_handle => st = silo.silo_engine_status(0xFFFF_FFFF_0000 + r.uintLessThan(u64, 1000), &buf),
++            .double_free => {
++                // A buffer freed twice, and one the library never issued: both refused.
++                var junk = [_]u8{ 1, 2, 3 };
++                var fake: silo.SiloBuf = .{ .ptr = &junk, .len = 3 };
++                st = silo.silo_buf_free(&fake);
++                if (st.code != 1009 and st.code != 1005) failf("free of a foreign buffer: {d}", .{st.code});
++            },
++        }
++        const end = nowNs();
++        w.in_call_since.store(0, .release);
++        const took = end -| start;
++        const i = @intFromEnum(op);
++        _ = stats.calls[i].fetchAdd(1, .monotonic);
++        if (st.code == 0) _ = stats.oks[i].fetchAdd(1, .monotonic);
++        _ = stats.codes[codeBucket(st.code)].fetchAdd(1, .monotonic);
++        maxInto(&stats.max_ns[i], took);
++        if (op == .close and took > 2 * std.time.ns_per_s) failf("close took {d} ms", .{took / std.time.ns_per_ms});
++        // A call woken by a close returns within 2 s of it.
++        const closed_at = slot.closed_at.load(.acquire);
++        if (op != .close and op != .open and h != 0 and closed_at > start and st.code != 0) {
++            const after = end -| closed_at;
++            _ = stats.woken.fetchAdd(1, .monotonic);
++            maxInto(&stats.woken_max_ns, after);
++            if (after > 2 * std.time.ns_per_s) failf("{t} on handle {d} returned {d} ms after its close", .{ op, h, after / std.time.ns_per_ms });
++        }
++
++        // Inspect and free under the gate; a buffer handed out before a stop is gone.
++        gate.lockShared();
++        defer gate.unlockShared();
++        if (lib_epoch.load(.acquire) != epoch) {
++            // The library stopped during the call: its buffers may be freed already, and are
++            // not touched. A message made after the start that followed stays until the next
++            // stop.
++            _ = stats.discarded_after_stop.fetchAdd(1, .monotonic);
++            _ = discarded_since_stop.fetchAdd(1, .monotonic);
++            if (op == .open) {
++                if (st.code == 0 and opened != 0) {
++                    var cs = silo.silo_client_close(opened);
++                    takeStatus(&cs, "close of a handle opened across a stop");
++                }
++                _ = slot.handle.cmpxchgStrong(opening, 0, .acq_rel, .acquire);
++            }
++            continue;
++        }
++        var what_buf: [48]u8 = undefined;
++        const what = std.fmt.bufPrint(&what_buf, "w{d} {t} #{d}", .{ w.index, op, iter }) catch "call";
++        switch (op) {
++            .open => {
++                if (st.code == 0) {
++                    if (opened == 0) failf("open ok with handle 0", .{});
++                    if (slot.handle.cmpxchgStrong(opening, opened, .acq_rel, .acquire) != null) {
++                        var cs = silo.silo_client_close(opened);
++                        takeStatus(&cs, "close of a spare");
++                    }
++                } else {
++                    if (opened != 0) failf("open failed {d} with handle {d}", .{ st.code, opened });
++                    _ = slot.handle.cmpxchgStrong(opening, 0, .acq_rel, .acquire);
++                    // An engine that is down refuses at once: wait a little before the next try.
++                    if (w.mode != .live) sys.sleepMs(20);
++                }
++            },
++            .snapshot, .status, .list, .secrets_list, .bad_handle => {
++                if (st.code == 0) {
++                    if (buf.ptr) |p| checkJsonV2(p[0..buf.len], what) else failf("{s}: ok with no buffer", .{what});
++                    freeBuf(&buf, what);
++                } else if (buf.ptr != null or buf.len != 0) failf("{s}: failed {d} with a buffer {?*}/{d}", .{ what, st.code, buf.ptr, buf.len });
++            },
++            .follow, .follow_forever => checkFollow(&st, &fol, what),
++            .setup, .secrets_add, .drop, .secrets_delete => {
++                if (st.code == 0) switch (op) {
++                    .setup => if (acc.computer != 0) {
++                        w.computers[r.uintLessThan(usize, w.computers.len)] = acc.computer;
++                    },
++                    .secrets_add => w.secrets[r.uintLessThan(usize, w.secrets.len)] = acc.secret,
++                    else => {},
++                };
++                checkAccepted(&st, &acc, op, what);
++            },
++            .close, .double_free => {},
++        }
++        takeStatus(&st, what);
++    }
++    w.done.store(true, .release);
++}
++
++// ---------------------------------------------------------------------------------------------
++// The chaos thread: stops and starts the library while calls run.
++// ---------------------------------------------------------------------------------------------
++
++const Chaos = struct {
++    stop: std.atomic.Value(bool) = .init(false),
++    seed: u64,
++    period_ms: u32,
++};
++
++fn runChaos(ch: *Chaos) void {
++    var prng: std.Random.DefaultPrng = .init(ch.seed ^ 0xC4A05);
++    const r = prng.random();
++    while (!ch.stop.load(.acquire)) {
++        sys.sleepMs(ch.period_ms / 2 + r.uintLessThan(u32, ch.period_ms));
++        if (ch.stop.load(.acquire)) break;
++        gate.lock();
++        _ = lib_epoch.fetchAdd(1, .acq_rel);
++        for (&slots) |*s| s.closed_at.store(nowNs(), .release);
++        const start = nowNs();
++        const st = silo.silo_client_deinit();
++        const took = nowNs() -| start;
++        _ = stats.deinits.fetchAdd(1, .monotonic);
++        maxInto(&stats.deinit_max_ns, took);
++        if (took > 2 * std.time.ns_per_s) failf("deinit took {d} ms", .{took / std.time.ns_per_ms});
++        if (st.code == 1007) _ = stats.deinit_left_open.fetchAdd(1, .monotonic) else if (st.code != 0) failf("deinit: {d}", .{st.code});
++        if (st.message.ptr != null) failf("deinit returned a message", .{});
++        for (&slots) |*s| s.handle.store(0, .release);
++        discarded_since_stop.store(0, .release);
++        const it = silo.silo_client_init();
++        if (it.code != 0) failf("init after deinit: {d}", .{it.code});
++        gate.unlock();
++    }
++}
++
++// ---------------------------------------------------------------------------------------------
++// The watchdog: no call waits past its bound.
++// ---------------------------------------------------------------------------------------------
++
++const Watch = struct {
++    workers: []Worker,
++    mode: Mode,
++    stop: std.atomic.Value(bool) = .init(false),
++    sampled: bool = false,
++    deadline_s: u64 = 900,
++};
++
++fn runWatch(wt: *Watch) void {
++    const deadline = nowNs() + wt.deadline_s * std.time.ns_per_s;
++    while (!wt.stop.load(.acquire)) {
++        sys.sleepMs(250);
++        const now = nowNs();
++        if (now > deadline) {
++            failf("HANG: the run passed its deadline of {d} s", .{wt.deadline_s});
++            sampleSelf();
++            std.process.exit(3);
++        }
++        for (wt.workers) |*w| {
++            const since = w.in_call_since.load(.acquire);
++            if (since == 0) continue;
++            const op: Op = @enumFromInt(w.in_op.load(.acquire));
++            if (now -| since > boundNs(wt.mode, op)) {
++                failf("HANG: worker {d} in {t} for {d} ms", .{ w.index, op, (now -| since) / std.time.ns_per_ms });
++                if (!wt.sampled) {
++                    wt.sampled = true;
++                    sampleSelf();
++                }
++                w.in_call_since.store(0, .release);
++            }
++        }
++    }
++}
++
++/// Writes every thread's stack to a file, with macOS's `sample`.
++fn sampleSelf() void {
++    var cmd: [256]u8 = undefined;
++    const s = std.fmt.bufPrintSentinel(&cmd, "/usr/bin/sample {d} 1 -file /tmp/silo-wave5c-torture/logs/hang-sample-{d}.txt >/dev/null 2>&1", .{ c.getpid(), c.getpid() }, 0) catch return;
++    _ = system(s.ptr);
++    std.debug.print("stacks sampled to /tmp/silo-wave5c-torture/logs/hang-sample-{d}.txt\n", .{c.getpid()});
++}
++
++extern "c" fn system(cmd: [*:0]const u8) c_int;
++
++// ---------------------------------------------------------------------------------------------
++// The chaos proxy: a socket in front of the engine's that passes bytes, stalls, drops mid-frame,
++// resets, or trickles them a byte at a time.
++// ---------------------------------------------------------------------------------------------
++
++const ProxyMode = enum(u8) { pass, stall, drop, rst, trickle, refuse_accept };
++
++const Proxy = struct {
++    listen_fd: sys.Fd,
++    target: [:0]const u8,
++    mode: std.atomic.Value(u8) = .init(0),
++    stop: std.atomic.Value(bool) = .init(false),
++    live: std.atomic.Value(u32) = .init(0),
++    seed: u64,
++};
++
++fn setLingerZero(fd: sys.Fd) void {
++    const l: extern struct { onoff: c_int, linger: c_int } = .{ .onoff = 1, .linger = 0 };
++    _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.LINGER, &l, @sizeOf(@TypeOf(l)));
++}
++
++const Pair = struct { p: *Proxy, a: sys.Fd, b: sys.Fd, seed: u64 };
++
++fn pump(pair: *Pair) void {
++    defer {
++        _ = pair.p.live.fetchSub(1, .acq_rel);
++        std.heap.c_allocator.destroy(pair);
++    }
++    var prng: std.Random.DefaultPrng = .init(pair.seed);
++    const r = prng.random();
++    var fds = [2]socket.PollFd{ .{ .fd = pair.a, .events = socket.poll_in, .revents = 0 }, .{ .fd = pair.b, .events = socket.poll_in, .revents = 0 } };
++    var buf: [65536]u8 = undefined;
++    defer {
++        sys.close(pair.a);
++        sys.close(pair.b);
++    }
++    while (!pair.p.stop.load(.acquire)) {
++        fds[0].revents = 0;
++        fds[1].revents = 0;
++        _ = socket.pollMany(&fds, 50) catch return;
++        const mode: ProxyMode = @enumFromInt(pair.p.mode.load(.acquire));
++        if (mode == .stall) {
++            _ = stats.proxy_stalls.fetchAdd(1, .monotonic);
++            sys.sleepMs(50);
++            continue;
++        }
++        for (0..2) |i| {
++            if (fds[i].revents == 0) continue;
++            const from = fds[i].fd;
++            const to = fds[1 - i].fd;
++            const n = c.read(from, &buf, buf.len);
++            if (n <= 0) return;
++            const len: usize = @intCast(n);
++            switch (mode) {
++                .pass, .stall, .refuse_accept => socket.sendAll(to, buf[0..len]) catch return,
++                .trickle => for (buf[0..len]) |b| {
++                    socket.sendAll(to, &.{b}) catch return;
++                    if (r.uintLessThan(u32, 64) == 0) sys.sleepMs(1);
++                },
++                .drop => {
++                    // Mid-frame: a random prefix passes, then both sides close.
++                    const keep = r.uintLessThan(usize, len);
++                    socket.sendAll(to, buf[0..keep]) catch return;
++                    _ = stats.proxy_drops.fetchAdd(1, .monotonic);
++                    return;
++                },
++                .rst => {
++                    setLingerZero(pair.a);
++                    setLingerZero(pair.b);
++                    _ = stats.proxy_rsts.fetchAdd(1, .monotonic);
++                    return;
++                },
++            }
++        }
++    }
++}
++
++fn runProxyAccept(p: *Proxy) void {
++    var n: u64 = 0;
++    var fds = [1]socket.PollFd{.{ .fd = p.listen_fd, .events = socket.poll_in, .revents = 0 }};
++    while (!p.stop.load(.acquire)) {
++        fds[0].revents = 0;
++        _ = socket.pollMany(&fds, 50) catch return;
++        if (fds[0].revents == 0) continue;
++        if (@as(ProxyMode, @enumFromInt(p.mode.load(.acquire))) == .refuse_accept) {
++            sys.sleepMs(20);
++            continue;
++        }
++        const fd = socket.acceptNext(p.listen_fd) catch continue orelse continue;
++        // Blocking pumps: the proxy waits in poll only.
++        const fl = c.fcntl(fd, c.F.GETFL);
++        _ = c.fcntl(fd, c.F.SETFL, fl & ~@as(c_int, @bitCast(c.O{ .NONBLOCK = true })));
++        const up = socket.connect(p.target) catch {
++            sys.close(fd);
++            continue;
++        };
++        n += 1;
++        _ = stats.proxy_conns.fetchAdd(1, .monotonic);
++        const pair = std.heap.c_allocator.create(Pair) catch {
++            sys.close(fd);
++            sys.close(up);
++            continue;
++        };
++        pair.* = .{ .p = p, .a = fd, .b = up, .seed = p.seed +% n };
++        _ = p.live.fetchAdd(1, .acq_rel);
++        const t = std.Thread.spawn(.{ .stack_size = 256 * 1024 }, pump, .{pair}) catch {
++            _ = p.live.fetchSub(1, .acq_rel);
++            sys.close(fd);
++            sys.close(up);
++            std.heap.c_allocator.destroy(pair);
++            continue;
++        };
++        t.detach();
++    }
++}
++
++fn runProxyControl(p: *Proxy) void {
++    var prng: std.Random.DefaultPrng = .init(p.seed ^ 0x9A0);
++    const r = prng.random();
++    while (!p.stop.load(.acquire)) {
++        const roll = r.uintLessThan(u32, 100);
++        const m: ProxyMode = if (roll < 65) .pass else if (roll < 75) .stall else if (roll < 83) .drop else if (roll < 88) .rst else if (roll < 96) .trickle else .refuse_accept;
++        p.mode.store(@intFromEnum(m), .release);
++        sys.sleepMs(switch (m) {
++            .pass => 300 + r.uintLessThan(u32, 700),
++            // A stall long enough that calls wait on it, and a close or a stop wakes them.
++            .stall => 50 + r.uintLessThan(u32, 3000),
++            else => 20 + r.uintLessThan(u32, 180),
++        });
++    }
++    p.mode.store(@intFromEnum(ProxyMode.pass), .release);
++}
++
++// ---------------------------------------------------------------------------------------------
++// An engine process killed with SIGKILL and started again.
++// ---------------------------------------------------------------------------------------------
++
++extern "c" fn posix_spawn(pid: *c.pid_t, path: [*:0]const u8, file_actions: ?*const anyopaque, attrp: ?*const anyopaque, argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8) c_int;
++
++fn spawnEngine(exe: [:0]const u8, data: [:0]const u8, log: [:0]const u8) !c.pid_t {
++    var cmd: [1024]u8 = undefined;
++    const s = try std.fmt.bufPrintSentinel(&cmd, "exec '{s}' --data '{s}' </dev/null >>'{s}' 2>&1", .{ exe, data, log }, 0);
++    const argv = [_:null]?[*:0]const u8{ "/bin/sh", "-c", s.ptr };
++    var pid: c.pid_t = 0;
++    if (posix_spawn(&pid, "/bin/sh", null, null, &argv, @ptrCast(std.c.environ)) != 0) return error.SpawnFailed;
++    return pid;
++}
++
++const Restarter = struct {
++    exe: [:0]const u8,
++    data: [:0]const u8,
++    log: [:0]const u8,
++    pid: c.pid_t = 0,
++    stop: std.atomic.Value(bool) = .init(false),
++    seed: u64,
++};
++
++fn runRestarter(rs: *Restarter) void {
++    var prng: std.Random.DefaultPrng = .init(rs.seed ^ 0x5E5);
++    const r = prng.random();
++    while (!rs.stop.load(.acquire)) {
++        sys.sleepMs(300 + r.uintLessThan(u32, 1200));
++        if (rs.stop.load(.acquire)) break;
++        _ = c.kill(rs.pid, c.SIG.KILL);
++        var status: c_int = 0;
++        _ = c.waitpid(rs.pid, &status, 0);
++        sys.sleepMs(r.uintLessThan(u32, 300));
++        rs.pid = spawnEngine(rs.exe, rs.data, rs.log) catch {
++            failf("could not start the engine again", .{});
++            return;
++        };
++        _ = stats.engine_restarts.fetchAdd(1, .monotonic);
++    }
++}
++
++fn waitSocket(path: []const u8, ms: u32) bool {
++    var waited: u32 = 0;
++    while (waited < ms) : (waited += 20) {
++        if (socket.connect(path)) |fd| {
++            sys.close(fd);
++            return true;
++        } else |_| {}
++        sys.sleepMs(20);
++    }
++    return false;
++}
++
++// ---------------------------------------------------------------------------------------------
++
++fn openFds() usize {
++    var n: usize = 0;
++    var fd: c_int = 0;
++    while (fd < 4096) : (fd += 1) {
++        if (c.fcntl(fd, c.F.GETFD) != -1) n += 1;
++    }
++    return n;
++}
++
++fn peakRssKb() u64 {
++    var ru: c.rusage = undefined;
++    _ = c.getrusage(c.rusage.SELF, &ru);
++    return @intCast(@divTrunc(ru.maxrss, 1024));
++}
++
++fn makeDir(buf: *sys.PathBuf, comptime fmt: []const u8, args: anytype) ![:0]const u8 {
++    const p = try sys.pathZ(buf, fmt, args);
++    sys.mkdirPrivate(p) catch {};
++    return p;
++}
++
++var lib_dbg: std.heap.DebugAllocator(.{ .thread_safe = true }) = .init;
++var eng_dbg: std.heap.DebugAllocator(.{ .thread_safe = true }) = .init;
++
++pub fn main(init: std.process.Init) !u8 {
++    const args = try init.minimal.args.toSlice(init.arena.allocator());
++    if (args.len < 5) {
++        std.debug.print("usage: c-hammer <live|proxy|restart> <threads> <iterations> <seed> [e2e engine]\n", .{});
++        return 2;
++    }
++    const mode = std.meta.stringToEnum(Mode, args[1]) orelse return 2;
++    const nthreads = try std.fmt.parseInt(usize, args[2], 10);
++    const iterations = try std.fmt.parseInt(u64, args[3], 10);
++    const seed = try std.fmt.parseInt(u64, args[4], 10);
++    if (nthreads == 0 or nthreads > max_threads) return 2;
++    const chaos_ms: u32 = if (sys.getenv("HAMMER_DEINIT_MS")) |v| try std.fmt.parseInt(u32, v, 10) else 400;
++
++    const fds_before = openFds();
++    const t_start = nowNs();
++
++    var root_buf: sys.PathBuf = undefined;
++    const root = try makeDir(&root_buf, "/tmp/silo-wave5c-torture/d/{t}-{d}-{d}", .{ mode, seed, c.getpid() });
++    var real_buf: sys.PathBuf = undefined;
++    const real = try makeDir(&real_buf, "{s}/e", .{root});
++
++    const egpa = eng_dbg.allocator();
++    var mock: drivers.MockDriver = .{};
++    var running: ?*support.Running = null;
++    var proxy: ?*Proxy = null;
++    var proxy_threads: [2]?std.Thread = .{ null, null };
++    var restarter: Restarter = undefined;
++    var restarter_thread: ?std.Thread = null;
++    var log_buf: sys.PathBuf = undefined;
++
++    switch (mode) {
++        .live => {
++            running = try support.Running.start(egpa, .{ .data = real, .driver = mock.driver(), .clock_interval_ms = 200 });
++            data_path = real;
++        },
++        .proxy => {
++            running = try support.Running.start(egpa, .{ .data = real, .driver = mock.driver(), .clock_interval_ms = 200 });
++            var pbuf: sys.PathBuf = undefined;
++            const pdata = try makeDir(&pbuf, "{s}/p", .{root});
++            var rbuf: sys.PathBuf = undefined;
++            _ = try makeDir(&rbuf, "{s}/run", .{pdata});
++            var sbuf: sys.PathBuf = undefined;
++            const psock = try sys.pathZ(&sbuf, "{s}/run/engine.sock", .{pdata});
++            var tbuf: sys.PathBuf = undefined;
++            const target = try sys.pathZ(&tbuf, "{s}/run/engine.sock", .{real});
++            const p = try std.heap.c_allocator.create(Proxy);
++            p.* = .{ .listen_fd = try socket.listen(psock), .target = try std.heap.c_allocator.dupeSentinel(u8, target, 0), .seed = seed };
++            proxy = p;
++            proxy_threads[0] = try std.Thread.spawn(.{}, runProxyAccept, .{p});
++            proxy_threads[1] = try std.Thread.spawn(.{}, runProxyControl, .{p});
++            data_path = try std.heap.c_allocator.dupeSentinel(u8, pdata, 0);
++        },
++        .restart => {
++            if (args.len < 6) return 2;
++            const log = try sys.pathZ(&log_buf, "/tmp/silo-wave5c-torture/logs/restart-engine-{d}.log", .{seed});
++            restarter = .{ .exe = args[5], .data = real, .log = log, .seed = seed };
++            restarter.pid = try spawnEngine(args[5], real, log);
++            var tbuf: sys.PathBuf = undefined;
++            const target = try sys.pathZ(&tbuf, "{s}/run/engine.sock", .{real});
++            if (!waitSocket(target, 10_000)) {
++                std.debug.print("the engine did not start\n", .{});
++                return 1;
++            }
++            data_path = real;
++        },
++    }
++
++    silo.useAllocator(lib_dbg.allocator());
++    {
++        const st = silo.silo_client_init();
++        if (st.code != 0) return error.InitFailed;
++    }
++
++    var workers: [max_threads]Worker = undefined;
++    var threads: [max_threads]std.Thread = undefined;
++    for (0..nthreads) |i| {
++        workers[i] = .{ .index = i, .iterations = iterations, .seed = seed, .mode = mode };
++    }
++    var watch: Watch = .{ .workers = workers[0..nthreads], .mode = mode };
++    if (sys.getenv("HAMMER_DEADLINE_S")) |v| watch.deadline_s = try std.fmt.parseInt(u64, v, 10);
++    const watch_thread = try std.Thread.spawn(.{}, runWatch, .{&watch});
++    var chaos: Chaos = .{ .seed = seed, .period_ms = chaos_ms };
++    const chaos_thread = if (chaos_ms > 0) try std.Thread.spawn(.{ .stack_size = app_stack }, runChaos, .{&chaos}) else null;
++    if (mode == .restart) restarter_thread = try std.Thread.spawn(.{}, runRestarter, .{&restarter});
++
++    for (0..nthreads) |i| threads[i] = try std.Thread.spawn(.{ .stack_size = app_stack }, runWorker, .{&workers[i]});
++    for (0..nthreads) |i| threads[i].join();
++
++    chaos.stop.store(true, .release);
++    if (chaos_thread) |t| t.join();
++    if (restarter_thread) |t| {
++        restarter.stop.store(true, .release);
++        t.join();
++    }
++    if (proxy) |p| p.mode.store(@intFromEnum(ProxyMode.pass), .release);
++
++    // Every handle closed, then the library stopped: nothing left open.
++    for (&slots) |*s| {
++        const h = s.handle.swap(0, .acq_rel);
++        if (h != 0 and h != opening) {
++            var st = silo.silo_client_close(h);
++            takeStatus(&st, "final close");
++        }
++    }
++    const live_bufs = silo.liveBuffers();
++    const discarded_late = discarded_since_stop.load(.acquire);
++    if (live_bufs > discarded_late) failf("{d} buffers still live before the last deinit, {d} calls discarded since the last stop", .{ live_bufs, discarded_late });
++    const fin_start = nowNs();
++    const fin = silo.silo_client_deinit();
++    if (nowNs() -| fin_start > 2 * std.time.ns_per_s) failf("final deinit slow", .{});
++    if (fin.code != 0 and !(fin.code == 1007 and live_bufs > 0)) failf("final deinit: {d} with {d} live buffers", .{ fin.code, live_bufs });
++    silo.useAllocator(null);
++    watch.stop.store(true, .release);
++    watch_thread.join();
++
++    if (proxy) |p| {
++        p.stop.store(true, .release);
++        if (proxy_threads[0]) |t| t.join();
++        if (proxy_threads[1]) |t| t.join();
++        var waited: u32 = 0;
++        while (p.live.load(.acquire) != 0 and waited < 5000) : (waited += 10) sys.sleepMs(10);
++        if (p.live.load(.acquire) != 0) failf("proxy pumps still running", .{});
++        sys.close(p.listen_fd);
++        std.heap.c_allocator.free(p.target);
++        std.heap.c_allocator.destroy(p);
++        std.heap.c_allocator.free(data_path);
++    }
++    var engine_check: anyerror!void = {};
++    if (running) |rn| engine_check = rn.stop(egpa);
++    if (mode == .restart) {
++        _ = c.kill(restarter.pid, c.SIG.TERM);
++        var status: c_int = 0;
++        _ = c.waitpid(restarter.pid, &status, 0);
++    }
++    engine_check catch |err| failf("engine stopped with {t}", .{err});
++
++    const lib_leak = lib_dbg.deinit();
++    const eng_leak = eng_dbg.deinit();
++    if (lib_leak == .leak) failf("the library's allocator leaked", .{});
++    if (eng_leak == .leak) failf("the engine's allocator leaked", .{});
++    const fds_after = openFds();
++    if (fds_after != fds_before) failf("descriptors: {d} before, {d} after", .{ fds_before, fds_after });
++    support.removeTree(std.heap.c_allocator, root);
++
++    var total: u64 = 0;
++    for (&stats.calls) |*x| total += x.load(.monotonic);
++    std.debug.print("c-hammer {t} threads={d} iterations={d} seed={d} deinit_every~{d}ms: {d} calls in {d} ms\n", .{ mode, nthreads, iterations, seed, chaos_ms, total, (nowNs() -| t_start) / std.time.ns_per_ms });
++    inline for (comptime std.enums.values(Op)) |op| {
++        const i = @intFromEnum(op);
++        std.debug.print("  {t}: {d} calls, {d} ok, max {d} ms\n", .{ op, stats.calls[i].load(.monotonic), stats.oks[i].load(.monotonic), stats.max_ns[i].load(.monotonic) / std.time.ns_per_ms });
++    }
++    std.debug.print("  codes: ok={d} invalid_handle={d} handle_closed={d} invalid_arg={d} oom={d} not_init={d} left_open={d} protocol={d} invalid_buffer={d} history_changed={d} engine={d} other={d}\n", .{
++        stats.codes[0].load(.monotonic),  stats.codes[1].load(.monotonic), stats.codes[2].load(.monotonic), stats.codes[3].load(.monotonic),
++        stats.codes[4].load(.monotonic),  stats.codes[5].load(.monotonic), stats.codes[6].load(.monotonic), stats.codes[7].load(.monotonic),
++        stats.codes[8].load(.monotonic),  stats.codes[9].load(.monotonic), stats.codes[10].load(.monotonic), stats.codes[11].load(.monotonic),
++    });
++    std.debug.print("  deinits={d} (left_open {d}) max {d} ms; calls woken by a close={d}, max {d} ms after it; buffers freed={d}; discarded after a stop={d}; follow events={d} resync={d}\n", .{
++        stats.deinits.load(.monotonic), stats.deinit_left_open.load(.monotonic), stats.deinit_max_ns.load(.monotonic) / std.time.ns_per_ms,
++        stats.woken.load(.monotonic),   stats.woken_max_ns.load(.monotonic) / std.time.ns_per_ms,             stats.buffers_freed.load(.monotonic),
++        stats.discarded_after_stop.load(.monotonic), stats.follow_events.load(.monotonic), stats.follow_resync.load(.monotonic),
++    });
++    std.debug.print("  racing closes={d} ({d} found the handle open)\n", .{ racing_closes.load(.monotonic), racing_close_ok.load(.monotonic) });
++    std.debug.print("  engine restarts={d}; proxy conns={d} drops={d} rsts={d} stall-turns={d}\n", .{ stats.engine_restarts.load(.monotonic), stats.proxy_conns.load(.monotonic), stats.proxy_drops.load(.monotonic), stats.proxy_rsts.load(.monotonic), stats.proxy_stalls.load(.monotonic) });
++    std.debug.print("  fds before={d} after={d}; peak RSS {d} KiB; library leak={t} engine leak={t}\n", .{ fds_before, fds_after, peakRssKb(), lib_leak, eng_leak });
++    const f = failures.load(.acquire);
++    std.debug.print("RESULT {s}: {d} failures\n", .{ if (f == 0) "PASS" else "FAIL", f });
++    return if (f == 0) 0 else 1;
++}
+diff --git a/engine/torture/fuzz_command.zig b/engine/torture/fuzz_command.zig
+new file mode 100644
+index 000000000..9a35636e1
+--- /dev/null
++++ b/engine/torture/fuzz_command.zig
+@@ -0,0 +1,547 @@
++//! Wave 5C: `silo`'s command line (`command/parse.zig`), its JSON lines (`command/jsonl.zig`,
++//! W4A-J1) and its secret input (`command/secret_input.zig`, CLI-AUDIT-3), on random input.
++//!
++//! fuzz-command <seed> <seconds>
++//!
++//! - Command lines built from the command's own words and hostile text (C0, C1, bidi controls,
++//!   bad UTF-8, very long words), run in this process through `command.run` against a live
++//!   engine, a directory with no engine, or none: no panic; every byte printed on standard output
++//!   or error is safe for a terminal; with --json, every line is one JSON object with its "v"
++//!   first; the words of a `secrets add` and the value it reads never appear in what is printed.
++//! - Byte streams read as a value from a pipe: exactly the bytes, less one newline, or Empty or
++//!   TooLong.
++//! - Keystrokes typed at a prompt on a pseudo-terminal that then hangs up: a value is taken only
++//!   when a line ended; never one cut short by the end of the input.
++
++const std = @import("std");
++const engine = @import("engine");
++const io = @import("io");
++const loop = @import("loop");
++const drivers = @import("drivers");
++const command = @import("command");
++const support = @import("support");
++
++const api = engine.api;
++const sys = io.sys;
++const c = std.c;
++const table = command.table;
++const secret_input = command.secret_input;
++const Writer = std.Io.Writer;
++
++fn nowNs() u64 {
++    return sys.tryAwakeNs() catch 0;
++}
++
++var failures: u64 = 0;
++var marker_before_action: u64 = 0;
++fn failf(comptime fmt: []const u8, args: anytype) void {
++    failures += 1;
++    if (failures <= 30) std.debug.print("FAIL: " ++ fmt ++ "\n", args);
++}
++
++fn noEnv(_: ?*const anyopaque, _: [:0]const u8) ?[]const u8 {
++    return null;
++}
++
++// ---------------------------------------------------------------------------------------------
++// Command lines
++// ---------------------------------------------------------------------------------------------
++
++const hostile = [_][]const u8{
++    "\x1b[31mred", "\x07bell", "a\x00b", "\x7f", "\xc2\x9b", "\xc2\x85", "\xe2\x80\xae", "\xe2\x81\xa6", "\xe2\x80\x8f",
++    "\xd8\x9c", "\xff\xfe", "\xc0\xaf", "\xe2\x80", "\r", "\n\n", "\t", "--", "-", "-h", "--json", "--data",
++    "%s%n", "\"quoted\"", "\\", "{\"v\":1}", "\xef\xbb\xbf", "\xf0\x9f\x98\x80", "\xed\xa0\x80",
++};
++
++fn randomWord(r: std.Random, buf: []u8) []const u8 {
++    switch (r.uintLessThan(u32, 10)) {
++        0, 1 => return hostile[r.uintLessThan(usize, hostile.len)],
++        2 => {
++            const n = r.uintLessThan(usize, @min(buf.len, 300));
++            for (buf[0..n]) |*b| b.* = r.int(u8);
++            return buf[0..n];
++        },
++        3 => {
++            // A long word.
++            const n = 200 + r.uintLessThan(usize, @min(buf.len - 200, 3000));
++            for (buf[0..n]) |*b| b.* = "abcXYZ019-_.\x1b"[r.uintLessThan(usize, 14)];
++            return buf[0..n];
++        },
++        4 => return std.fmt.bufPrint(buf, "{d}", .{r.uintLessThan(u64, 50)}) catch "1",
++        5 => return std.fmt.bufPrint(buf, "{d}", .{r.int(u64)}) catch "1",
++        6 => return std.fmt.bufPrint(buf, "-{d}", .{r.uintLessThan(u64, 5)}) catch "-1",
++        else => {
++            // A plausible word with a hostile byte inside.
++            const words = [_][]const u8{ "main", "API_KEY", "api.example.com", "8.8.8.8", "open", "closed", "limited", "markdown", "jsonl", "bundle", "fact", "report", "all", "oneshot_callback", "forward", "2026-01-01T00:00:00Z", "1h", "label" };
++            const w = words[r.uintLessThan(usize, words.len)];
++            if (r.boolean()) return w;
++            const h = hostile[r.uintLessThan(usize, hostile.len)];
++            if (w.len + h.len > buf.len) return w;
++            const at = r.uintLessThan(usize, w.len + 1);
++            @memcpy(buf[0..at], w[0..at]);
++            @memcpy(buf[at..][0..h.len], h);
++            @memcpy(buf[at + h.len ..][0 .. w.len - at], w[at..]);
++            return buf[0 .. w.len + h.len];
++        },
++    }
++}
++
++const Case = struct {
++    arena: std.heap.ArenaAllocator,
++    args: std.ArrayList([]const u8) = .empty,
++    marker: ?[]const u8 = null,
++    is_secrets_add: bool = false,
++};
++
++fn flagSpelling(r: std.Random, a: std.mem.Allocator, name: []const u8) ![]const u8 {
++    const dashed = try a.dupe(u8, name);
++    if (r.boolean()) std.mem.replaceScalar(u8, dashed, '_', '-');
++    return std.fmt.allocPrint(a, "--{s}", .{dashed});
++}
++
++fn buildCase(r: std.Random, cs: *Case, live: []const u8, nowhere: []const u8, pipe_fd: sys.Fd, scratch_dir: []const u8) !void {
++    const a = cs.arena.allocator();
++    var wbuf: [4096]u8 = undefined;
++    // Globals first, sometimes.
++    if (r.uintLessThan(u32, 3) != 0) try cs.args.append(a, "--json");
++    switch (r.uintLessThan(u32, 10)) {
++        0...5 => {
++            try cs.args.append(a, "--data");
++            try cs.args.append(a, live);
++        },
++        6, 7 => {
++            try cs.args.append(a, "--data");
++            try cs.args.append(a, nowhere);
++        },
++        8 => {
++            try cs.args.append(a, "--data");
++            try cs.args.append(a, try a.dupe(u8, randomWord(r, &wbuf)));
++        },
++        else => {},
++    }
++    if (r.uintLessThan(u32, 30) == 0) try cs.args.append(a, ([_][]const u8{ "--help", "-h", "--version", "--llms", "--schema" })[r.uintLessThan(usize, 5)]);
++    // A group and an action of the table, or not.
++    const specs = &table.specs;
++    const spec = &specs[r.uintLessThan(usize, specs.len)];
++    if (r.uintLessThan(u32, 20) == 0) {
++        try cs.args.append(a, try a.dupe(u8, randomWord(r, &wbuf)));
++    } else {
++        try cs.args.append(a, @tagName(table.groupOf(spec.action)));
++        if (r.uintLessThan(u32, 25) != 0) try cs.args.append(a, table.nameOf(spec.action));
++    }
++    cs.is_secrets_add = spec.action == .secrets_add;
++    // Its parameters, some of them, in any order, as flags or positions.
++    for (spec.params) |*p| {
++        if (r.uintLessThan(u32, 4) == 0 and !p.required) continue;
++        const value: []const u8 = blk: {
++            if (std.mem.eql(u8, p.name, "value_fd")) break :blk try std.fmt.allocPrint(a, "{d}", .{if (r.boolean()) pipe_fd else 99_999});
++            if (std.mem.eql(u8, p.name, "dest_path")) break :blk if (r.boolean()) try std.fmt.allocPrint(a, "{s}/export-{d}", .{ scratch_dir, r.uintLessThan(u32, 1000) }) else "relative/out";
++            if (r.uintLessThan(u32, 3) == 0) break :blk try a.dupe(u8, randomWord(r, &wbuf));
++            break :blk switch (p.value) {
++                .text => "main",
++                .choice => |words| words[r.uintLessThan(usize, words.len)],
++                .time => "2026-01-01T00:00:00Z",
++                .path => try std.fmt.allocPrint(a, "{s}/p{d}", .{ scratch_dir, r.uintLessThan(u32, 100) }),
++                .fd => "99999",
++                .on => "",
++                .id, .number => try std.fmt.allocPrint(a, "{d}", .{1 + r.uintLessThan(u64, 4)}),
++            };
++        };
++        if (p.flag) {
++            const fl = try flagSpelling(r, a, p.name);
++            switch (p.value) {
++                .on => try cs.args.append(a, fl),
++                else => if (r.uintLessThan(u32, 4) == 0) {
++                    try cs.args.append(a, try std.fmt.allocPrint(a, "{s}={s}", .{ fl, value }));
++                } else {
++                    try cs.args.append(a, fl);
++                    try cs.args.append(a, value);
++                },
++            }
++        } else try cs.args.append(a, value);
++    }
++    // Words more, and a marker no output may repeat when the action takes a secret.
++    const extra = r.uintLessThan(u32, 3);
++    for (0..extra) |_| try cs.args.append(a, try a.dupe(u8, randomWord(r, &wbuf)));
++    if (cs.is_secrets_add and r.boolean()) {
++        const m = try std.fmt.allocPrint(a, "ZQXWORD{d}", .{r.int(u32)});
++        const at = r.uintLessThan(usize, cs.args.items.len + 1);
++        try cs.args.insert(a, at, m);
++        cs.marker = m;
++    }
++    // Shuffle a little.
++    // Never for an export: a word moved after --dest-path would be a path written to.
++    if (spec.action != .receipts_export and r.uintLessThan(u32, 6) == 0 and cs.args.items.len > 1) {
++        const i = r.uintLessThan(usize, cs.args.items.len);
++        const j = r.uintLessThan(usize, cs.args.items.len);
++        std.mem.swap([]const u8, &cs.args.items[i], &cs.args.items[j]);
++    }
++}
++
++fn hasArg(args: []const []const u8, name: []const u8) bool {
++    for (args) |x| if (std.mem.eql(u8, x, name)) return true;
++    return false;
++}
++
++const CmdStats = struct {
++    runs: u64 = 0,
++    json_runs: u64 = 0,
++    json_lines: u64 = 0,
++    exits: [256]u64 = @splat(0),
++    whats: [8]u64 = @splat(0),
++    bytes_out: u64 = 0,
++};
++
++fn checkJsonLines(bytes: []const u8, what: []const u8, st: *CmdStats) void {
++    var it = std.mem.splitScalar(u8, bytes, '\n');
++    while (it.next()) |ln| {
++        if (ln.len == 0) continue;
++        st.json_lines += 1;
++        if (!std.mem.startsWith(u8, ln, "{\"v\":2") and !std.mem.startsWith(u8, ln, "{\"v\":1")) {
++            failf("{s}: a --json line that does not start with its version: {any}", .{ what, ln[0..@min(ln.len, 120)] });
++            return;
++        }
++        const ok = std.json.validate(std.heap.c_allocator, ln) catch false;
++        if (!ok) {
++            failf("{s}: a --json line that is not JSON: {any}", .{ what, ln[0..@min(ln.len, 160)] });
++            return;
++        }
++    }
++    if (bytes.len > 0 and bytes[bytes.len - 1] != '\n') failf("{s}: --json output does not end with a newline", .{what});
++}
++
++fn runCommand(gpa: std.mem.Allocator, r: std.Random, live: []const u8, nowhere: []const u8, scratch_dir: []const u8, st: *CmdStats) !void {
++    var cs: Case = .{ .arena = .init(gpa) };
++    defer cs.arena.deinit();
++    // A pipe for --value-stdin and --value-fd, holding a value with a marker.
++    var fds: [2]sys.Fd = undefined;
++    if (c.pipe(&fds) != 0) return error.PipeFailed;
++    defer sys.close(fds[0]);
++    var vbuf: [256]u8 = undefined;
++    const value = std.fmt.bufPrint(&vbuf, "VALMARK{d}{s}", .{ r.int(u32), if (r.boolean()) "\n" else "" }) catch unreachable;
++    sys.writeAll(fds[1], value) catch {};
++    sys.close(fds[1]);
++    try buildCase(r, &cs, live, nowhere, fds[0], scratch_dir);
++
++    var out: Writer.Allocating = .init(gpa);
++    defer out.deinit();
++    var err: Writer.Allocating = .init(gpa);
++    defer err.deinit();
++    var stop: std.atomic.Value(bool) = .init(true);
++    var following: std.atomic.Value(bool) = .init(false);
++    const world: command.World = .{
++        .gpa = gpa,
++        .out = &out.writer,
++        .err = &err.writer,
++        .env = .{ .get_fn = noEnv },
++        .stdin = fds[0],
++        .cwd = scratch_dir,
++        .stop = &stop,
++        .following = &following,
++        .client = .{ .role = .command, .retries = 1, .retry_delay_ms = 1, .io_timeout_ms = 5000 },
++        .follow_retries = 1,
++    };
++    const req = command.parse.parse(cs.args.items);
++    const what_i: usize = @intFromEnum(std.meta.activeTag(req.what));
++    st.whats[@min(what_i, 7)] += 1;
++    const exit = command.run(&world, cs.args.items);
++    st.runs += 1;
++    st.exits[exit] += 1;
++    const o = out.written();
++    const e = err.written();
++    st.bytes_out += o.len + e.len;
++    var what_buf: [64]u8 = undefined;
++    const what = std.fmt.bufPrint(&what_buf, "run {d} exit {d} what {t}", .{ st.runs, exit, std.meta.activeTag(req.what) }) catch "run";
++    if (exit > 3 and exit != 130 and exit != 131) failf("{s}: exit code {d}", .{ what, exit });
++    if (support.unsafeForTerminal(o)) |at| failf("{s}: stdout byte {d} unsafe: {any} (args {any})", .{ what, at, o[at..@min(o.len, at + 8)], cs.args.items });
++    if (support.unsafeForTerminal(e)) |at| failf("{s}: stderr byte {d} unsafe: {any} (args {any})", .{ what, at, e[at..@min(e.len, at + 8)], cs.args.items });
++    // The value read and the words of a secrets add are never printed.
++    const vm = std.mem.trimEnd(u8, value, "\n");
++    if (std.mem.indexOf(u8, o, vm) != null or std.mem.indexOf(u8, e, vm) != null) failf("{s}: the value read is printed", .{what});
++    if (cs.marker) |m| if (std.mem.indexOf(u8, o, m) != null or std.mem.indexOf(u8, e, m) != null) {
++        // Only when the command line names secrets add before the word: a word in the place of
++        // the group or the action cannot be known as one given to secrets add.
++        var named = false;
++        var gi: ?usize = null;
++        for (cs.args.items, 0..) |x, i| {
++            if (std.mem.eql(u8, x, m)) break;
++            if (gi == null and std.mem.eql(u8, x, "secrets")) gi = i;
++            if (gi != null and i == gi.? + 1 and std.mem.eql(u8, x, "add")) named = true;
++        }
++        if (named) {
++            failf("{s}: a word of secrets add is printed: args {any}\nstderr: {s}", .{ what, cs.args.items, e[0..@min(e.len, 400)] });
++        } else marker_before_action += 1;
++    };
++    if (req.json) {
++        switch (req.what) {
++            .help => {},
++            .llms => if (!(std.json.validate(gpa, o) catch false)) failf("{s}: --llms is not one JSON value", .{what}),
++            // JSON Schema documents, one per line, whatever --json says.
++            .schema => {
++                var it = std.mem.splitScalar(u8, o, '\n');
++                while (it.next()) |ln| if (ln.len > 0 and !(std.json.validate(gpa, ln) catch false)) failf("{s}: a --schema line that is not JSON", .{what});
++            },
++            else => {
++                st.json_runs += 1;
++                checkJsonLines(o, what, st);
++                checkJsonLines(e, what, st);
++            },
++        }
++    }
++}
++
++// ---------------------------------------------------------------------------------------------
++// A value from a pipe
++// ---------------------------------------------------------------------------------------------
++
++const PipeWriter = struct { fd: sys.Fd, bytes: []const u8 };
++fn pipeWrite(p: *PipeWriter) void {
++    sys.writeAll(p.fd, p.bytes) catch {};
++    sys.close(p.fd);
++}
++
++const PipeStats = struct { cases: u64 = 0, ok: u64 = 0, empty: u64 = 0, too_long: u64 = 0 };
++
++fn pipeCase(r: std.Random, st: *PipeStats) !void {
++    var bytes: [secret_input.max + 64]u8 = undefined;
++    const n: usize = switch (r.uintLessThan(u32, 8)) {
++        0 => r.uintLessThan(usize, 3),
++        1 => secret_input.max - 2 + r.uintLessThan(usize, 6),
++        2 => secret_input.max + r.uintLessThan(usize, 60),
++        else => r.uintLessThan(usize, 200),
++    };
++    for (bytes[0..n]) |*b| b.* = switch (r.uintLessThan(u32, 6)) {
++        0 => '\n',
++        1 => '\r',
++        2 => r.int(u8),
++        else => 'a' + r.uintLessThan(u8, 26),
++    };
++    var fds: [2]sys.Fd = undefined;
++    if (c.pipe(&fds) != 0) return error.PipeFailed;
++    var pw: PipeWriter = .{ .fd = fds[1], .bytes = bytes[0..n] };
++    const t = try std.Thread.spawn(.{}, pipeWrite, .{&pw});
++    var buf: secret_input.Buffer = undefined;
++    var pbuf: [512]u8 = undefined;
++    var prompt: Writer = .fixed(&pbuf);
++    const got = secret_input.read(&buf, .{ .fd = fds[0] }, &prompt, "NAME");
++    t.join();
++    sys.close(fds[0]);
++    st.cases += 1;
++    var want = bytes[0..n];
++    if (std.mem.endsWith(u8, want, "\r\n")) want = want[0 .. want.len - 2] else if (std.mem.endsWith(u8, want, "\n")) want = want[0 .. want.len - 1];
++    if (got) |v| {
++        st.ok += 1;
++        if (!std.mem.eql(u8, v, want)) failf("pipe: {d} bytes read as a value of {d}, want {d}", .{ n, v.len, want.len });
++    } else |e| switch (e) {
++        error.Empty => {
++            st.empty += 1;
++            if (want.len != 0) failf("pipe: Empty for {d} bytes", .{want.len});
++        },
++        error.TooLong => {
++            st.too_long += 1;
++            if (want.len <= secret_input.max) failf("pipe: TooLong for {d} bytes", .{want.len});
++        },
++        else => failf("pipe: {t} for {d} bytes", .{ e, n }),
++    }
++}
++
++// ---------------------------------------------------------------------------------------------
++// Keystrokes at a prompt
++// ---------------------------------------------------------------------------------------------
++
++extern "c" fn openpty(amaster: *c_int, aslave: *c_int, name: ?[*]u8, termp: ?*const anyopaque, winp: ?*const anyopaque) c_int;
++const FIONREAD: c_ulong = 0x4004667f;
++
++const Typist = struct { master: sys.Fd, slave: sys.Fd, bytes: []const u8, ok: bool = true };
++
++fn typeInto(t: *Typist) void {
++    // Waits until the prompt asked the terminal to mark pastes: its settings are in place.
++    var seen: [64]u8 = undefined;
++    var have: usize = 0;
++    const deadline = nowNs() + 2 * std.time.ns_per_s;
++    while (nowNs() < deadline) {
++        const readable = io.socket.pollReadable(t.master, 50) catch break;
++        if (!readable) continue;
++        const n = c.read(t.master, seen[have..].ptr, seen.len - have);
++        if (n <= 0) break;
++        have += @intCast(n);
++        if (std.mem.indexOf(u8, seen[0..have], "\x1b[?2004h") != null) break;
++        if (have == seen.len) have = 0;
++    }
++    sys.writeAll(t.master, t.bytes) catch {
++        t.ok = false;
++    };
++    // Waits until every byte was read, then hangs up.
++    const until = nowNs() + 500 * std.time.ns_per_ms;
++    while (nowNs() < until) {
++        var queued: c_int = 0;
++        if (c.ioctl(t.slave, @bitCast(@as(u32, @truncate(FIONREAD))), &queued) != 0 or queued == 0) break;
++        sys.sleepMs(1);
++    }
++    sys.close(t.master);
++}
++
++const PtyStats = struct { cases: u64 = 0, ok: u64 = 0, no_end: u64 = 0, no_end_refused: u64 = 0, known: u64 = 0, errs: [8]u64 = @splat(0) };
++
++fn ptyCase(r: std.Random, st: *PtyStats) !void {
++    var bytes: [600]u8 = undefined;
++    var n: usize = 0;
++    var expect: ?[]const u8 = null;
++    var vbuf: [200]u8 = undefined;
++    const kind = r.uintLessThan(u32, 6);
++    switch (kind) {
++        0 => {
++            // A typed value, then Enter.
++            const len = 1 + r.uintLessThan(usize, 120);
++            for (vbuf[0..len]) |*b| b.* = 0x20 + r.uintLessThan(u8, 0x5f);
++            @memcpy(bytes[0..len], vbuf[0..len]);
++            bytes[len] = '\r';
++            n = len + 1;
++            expect = vbuf[0..len];
++        },
++        1 => {
++            // A pasted value, marked, with or without its newline, then Enter when it has none.
++            const len = 1 + r.uintLessThan(usize, 120);
++            for (vbuf[0..len]) |*b| b.* = 0x21 + r.uintLessThan(u8, 0x5e);
++            const nl = r.boolean();
++            const s = std.fmt.bufPrint(&bytes, "\x1b[200~{s}{s}\x1b[201~{s}", .{ vbuf[0..len], if (nl) "\n" else "", if (nl) "" else "\r" }) catch unreachable;
++            n = s.len;
++            expect = vbuf[0..len];
++        },
++        2 => {
++            // Typed bytes with no line end, then the terminal hangs up: no value.
++            const len = 1 + r.uintLessThan(usize, 200);
++            for (bytes[0..len]) |*b| {
++                b.* = r.int(u8);
++                while (b.* == '\r' or b.* == '\n' or b.* == 0x04 or b.* == 0x03 or b.* == 0x1c) b.* = r.int(u8);
++            }
++            n = len;
++        },
++        else => {
++            // Anything.
++            const len = r.uintLessThan(usize, 300);
++            for (bytes[0..len]) |*b| b.* = switch (r.uintLessThan(u32, 12)) {
++                0 => '\r',
++                1 => '\n',
++                2 => 0x1b,
++                3 => ([_]u8{ 0x03, 0x04, 0x1c, 0x15, 0x7f, 0x08, 0x1a })[r.uintLessThan(usize, 7)],
++                4 => '[',
++                5 => '~',
++                6 => '2',
++                7 => '0',
++                else => r.int(u8),
++            };
++            n = len;
++        },
++    }
++    var master: c_int = -1;
++    var slave: c_int = -1;
++    if (openpty(&master, &slave, null, null, null) != 0) return error.PtyFailed;
++    var typist: Typist = .{ .master = master, .slave = slave, .bytes = bytes[0..n] };
++    const t = try std.Thread.spawn(.{}, typeInto, .{&typist});
++    var buf: secret_input.Buffer = undefined;
++    var pbuf: [512]u8 = undefined;
++    var prompt: Writer = .fixed(&pbuf);
++    const got = secret_input.read(&buf, .{ .prompt = slave }, &prompt, "NAME");
++    t.join();
++    sys.close(slave);
++    st.cases += 1;
++    const typed = bytes[0..n];
++    const has_end = std.mem.indexOfAny(u8, typed, "\r\n\x04") != null;
++    const has_cancel = std.mem.indexOfAny(u8, typed, "\x03\x1c") != null;
++    if (got) |v| {
++        st.ok += 1;
++        if (!has_end) failf("pty: a value of {d} bytes taken from {d} bytes with no line end: {any}", .{ v.len, n, typed });
++        if (v.len == 0 or v.len > secret_input.max) failf("pty: a value of {d} bytes", .{v.len});
++        if (std.mem.indexOfAny(u8, v, "\r\n\x03\x04\x1c\x15\x7f\x08\x1a") != null) failf("pty: a value holding a control key: {any}", .{v});
++        if (std.mem.indexOf(u8, v, "\x1b[200~") != null or std.mem.indexOf(u8, v, "\x1b[201~") != null) failf("pty: a value holding a paste mark", .{});
++        if (expect) |want| {
++            st.known += 1;
++            if (!std.mem.eql(u8, v, want)) failf("pty: typed {any}, read {any}", .{ want, v });
++        }
++    } else |e| {
++        st.errs[@min(@intFromError(e) % 8, 7)] += 1;
++        if (expect != null and typist.ok) failf("pty: {t} for a value typed whole (kind {d}): {any}", .{ e, kind, typed });
++    }
++    if (!has_end and !has_cancel) {
++        st.no_end += 1;
++        if (got) |_| {} else |_| st.no_end_refused += 1;
++    }
++}
++
++// ---------------------------------------------------------------------------------------------
++
++var eng_dbg: std.heap.DebugAllocator(.{ .thread_safe = true }) = .init;
++var cmd_dbg: std.heap.DebugAllocator(.{ .thread_safe = true }) = .init;
++
++pub fn main(init: std.process.Init) !u8 {
++    const args = try init.minimal.args.toSlice(init.arena.allocator());
++    if (args.len < 3) return 2;
++    const seed = try std.fmt.parseInt(u64, args[1], 10);
++    const seconds = try std.fmt.parseInt(u64, args[2], 10);
++    const only: ?[]const u8 = if (args.len > 3) args[3] else null;
++    var prng: std.Random.DefaultPrng = .init(seed);
++    const r = prng.random();
++
++    var root_buf: sys.PathBuf = undefined;
++    const root = try sys.pathZ(&root_buf, "/tmp/silo-wave5c-torture/d/cmd-{d}-{d}", .{ seed, c.getpid() });
++    try sys.mkdirPrivate(root);
++    var live_buf: sys.PathBuf = undefined;
++    const live = try sys.pathZ(&live_buf, "{s}/e", .{root});
++    try sys.mkdirPrivate(live);
++    var nowhere_buf: sys.PathBuf = undefined;
++    const nowhere = try sys.pathZ(&nowhere_buf, "{s}/none", .{root});
++    var scratch_buf: sys.PathBuf = undefined;
++    const scratch_dir = try sys.pathZ(&scratch_buf, "{s}/x", .{root});
++    try sys.mkdirPrivate(scratch_dir);
++    var mock: drivers.MockDriver = .{};
++    const egpa = eng_dbg.allocator();
++    const running = try support.Running.start(egpa, .{ .data = live, .driver = mock.driver(), .clock_interval_ms = 200 });
++    const gpa = cmd_dbg.allocator();
++
++    var cmd: CmdStats = .{};
++    var pipe: PipeStats = .{};
++    var pty: PtyStats = .{};
++    var parsed_only: u64 = 0;
++    const t0 = nowNs();
++    const deadline = t0 + seconds * std.time.ns_per_s;
++    var argv_store: [16][]const u8 = undefined;
++    var word_bufs: [16][512]u8 = undefined;
++    while (nowNs() < deadline) {
++        const roll = r.uintLessThan(u32, 100);
++        if (only) |o| {
++            if (std.mem.eql(u8, o, "pty")) {
++                try ptyCase(r, &pty);
++                continue;
++            }
++        }
++        if (roll < 55) {
++            // The parser alone, on raw random words.
++            const n = r.uintLessThan(usize, 8);
++            for (0..n) |i| {
++                const w = randomWord(r, &word_bufs[i]);
++                argv_store[i] = w;
++            }
++            _ = command.parse.parse(argv_store[0..n]);
++            parsed_only += 1;
++        } else if (roll < 88) {
++            try runCommand(gpa, r, live, nowhere, scratch_dir, &cmd);
++        } else if (roll < 97) {
++            try pipeCase(r, &pipe);
++        } else {
++            try ptyCase(r, &pty);
++        }
++    }
++    const stop_result = running.stop(egpa);
++    stop_result catch |err| failf("engine stopped with {t}", .{err});
++    support.removeTree(std.heap.c_allocator, root);
++    if (eng_dbg.deinit() == .leak) failf("the engine leaked", .{});
++    if (cmd_dbg.deinit() == .leak) failf("the command leaked", .{});
++
++    std.debug.print("fuzz-command seed={d} {d} s: parser alone {d}; command lines run {d} ({d} with --json, {d} JSON lines checked, {d} bytes printed); exits 0:{d} 1:{d} 2:{d} 3:{d}\n", .{ seed, seconds, parsed_only, cmd.runs, cmd.json_runs, cmd.json_lines, cmd.bytes_out, cmd.exits[0], cmd.exits[1], cmd.exits[2], cmd.exits[3] });
++    std.debug.print("  requests: run {d} help {d} version {d} llms {d} schema {d} usage {d}\n", .{ cmd.whats[0], cmd.whats[1], cmd.whats[2], cmd.whats[3], cmd.whats[4], cmd.whats[5] });
++    std.debug.print("  pipe values: {d} ({d} taken, {d} empty, {d} too long)\n", .{ pipe.cases, pipe.ok, pipe.empty, pipe.too_long });
++    std.debug.print("  prompt keystrokes: {d} ({d} taken, {d} known values checked; {d} with no line end, {d} of them refused)\n", .{ pty.cases, pty.ok, pty.known, pty.no_end, pty.no_end_refused });
++    std.debug.print("RESULT {s}: {d} failures\n", .{ if (failures == 0) "PASS" else "FAIL", failures });
++    return if (failures == 0) 0 else 1;
++}
+diff --git a/engine/torture/fuzz_host.zig b/engine/torture/fuzz_host.zig
+new file mode 100644
+index 000000000..90044f304
+--- /dev/null
++++ b/engine/torture/fuzz_host.zig
+@@ -0,0 +1,330 @@
++//! Wave 5C: `validHost` (CLI-AUDIT-4) against macOS libc and an independent table of the IANA
++//! IPv4 special-purpose registry.
++//!
++//! fuzz-host <seed> <seconds> <threads>
++//!
++//! 1. Every IPv4 address, written in dotted decimal, all 2^32 of them: validHost takes it only
++//!    when the table says it is globally reachable unicast.
++//! 2. Mutated host strings for `seconds`: every string validHost takes is lowercase letters,
++//!    digits, dots and dashes; has two labels or is a dotted quad; is no local name; is no IPv6
++//!    address; and whatever `inet_aton`, `inet_pton` and `getaddrinfo(AI_NUMERICHOST)` read it as
++//!    is a globally reachable address in its canonical dotted form.
++
++const std = @import("std");
++const engine = @import("engine");
++const io = @import("io");
++
++const sys = io.sys;
++const c = std.c;
++const validHost = engine.core.input.validHost;
++
++extern "c" fn inet_aton(cp: [*:0]const u8, inp: *u32) c_int;
++extern "c" fn inet_pton(af: c_int, src: [*:0]const u8, dst: *anyopaque) c_int;
++
++fn nowNs() u64 {
++    return sys.tryAwakeNs() catch 0;
++}
++
++/// Globally reachable unicast, from the IANA IPv4 Special-Purpose Address Registry (rows whose
++/// "Globally Reachable" is False), plus multicast and the reserved block, which no host is.
++fn isGlobalUnicast(a: u32) bool {
++    const Net = struct { base: u32, bits: u5 };
++    const deny = [_]Net{
++        .{ .base = 0x00000000, .bits = 8 }, // 0.0.0.0/8 this network
++        .{ .base = 0x0A000000, .bits = 8 }, // 10/8
++        .{ .base = 0x64400000, .bits = 10 }, // 100.64/10 shared
++        .{ .base = 0x7F000000, .bits = 8 }, // 127/8
++        .{ .base = 0xA9FE0000, .bits = 16 }, // 169.254/16
++        .{ .base = 0xAC100000, .bits = 12 }, // 172.16/12
++        .{ .base = 0xC0000000, .bits = 24 }, // 192.0.0/24 IETF protocol assignments (but .9, .10)
++        .{ .base = 0xC0000200, .bits = 24 }, // 192.0.2/24 TEST-NET-1
++        .{ .base = 0xC0A80000, .bits = 16 }, // 192.168/16
++        .{ .base = 0xC6120000, .bits = 15 }, // 198.18/15 benchmarking
++        .{ .base = 0xC6336400, .bits = 24 }, // 198.51.100/24 TEST-NET-2
++        .{ .base = 0xCB007100, .bits = 24 }, // 203.0.113/24 TEST-NET-3
++        .{ .base = 0xE0000000, .bits = 4 }, // 224/4 multicast
++        .{ .base = 0xF0000000, .bits = 4 }, // 240/4 reserved, and 255.255.255.255
++    };
++    // The registry marks 192.0.0.9 (PCP anycast) and 192.0.0.10 (TURN anycast) reachable.
++    if (a == 0xC0000009 or a == 0xC000000A) return true;
++    for (deny) |n| {
++        const shift: u5 = @intCast(32 - @as(u6, n.bits));
++        if ((a >> shift) == (n.base >> shift)) return false;
++    }
++    return true;
++}
++
++var mutex: sys.Mutex = .{};
++var failures: std.atomic.Value(u64) = .init(0);
++
++fn failf(comptime fmt: []const u8, args: anytype) void {
++    const n = failures.fetchAdd(1, .acq_rel);
++    if (n < 40) {
++        mutex.lock();
++        defer mutex.unlock();
++        std.debug.print("FAIL: " ++ fmt ++ "\n", args);
++    }
++}
++
++// ---------------------------------------------------------------------------------------------
++// 1. Every address
++// ---------------------------------------------------------------------------------------------
++
++const Sweep = struct {
++    from: u64,
++    to: u64,
++    accepted: u64 = 0,
++    over_refused: u64 = 0,
++    over_refused_example: u32 = 0,
++};
++
++fn sweep(s: *Sweep) void {
++    var buf: [16]u8 = undefined;
++    var a: u64 = s.from;
++    while (a < s.to) : (a += 1) {
++        const x: u32 = @intCast(a);
++        const text = std.fmt.bufPrint(&buf, "{d}.{d}.{d}.{d}", .{ x >> 24, (x >> 16) & 0xff, (x >> 8) & 0xff, x & 0xff }) catch unreachable;
++        const ok = validHost(text);
++        const global = isGlobalUnicast(x);
++        if (ok) s.accepted += 1;
++        if (ok and !global) failf("validHost takes {s}, which is not globally reachable", .{text});
++        if (!ok and global) {
++            s.over_refused += 1;
++            s.over_refused_example = x;
++        }
++    }
++}
++
++// ---------------------------------------------------------------------------------------------
++// 2. Mutated strings
++// ---------------------------------------------------------------------------------------------
++
++const seeds = [_][]const u8{
++    "127.0.0.1",               "0x7f.1",                "0177.0.0.1",             "2130706433",            "127.1",             "localhost",
++    "a.local",                 "foo.localhost",         "[::1]",                  "::ffff:127.0.0.1",      "127.0.0.1.nip.io",  "1.2.3.4.",
++    "1.2.3",                   "10.0.0.256",            "0.0.0.0",                "192.168.1.1",           "169.254.169.254",   "100.100.100.200",
++    "fd00::1",                 "1e100.net",             "a.0x7f",                 "0x7f000001",            "017700000001",      "127.0.0.1%20",
++    "api.example.com",         "8.8.8.8",               "1.1.1.1",                "example.com",           "xn--nxasmq6b.com",  "a-b.c-d.ef",
++    "router",                  "broadcasthost",         "0",                      "00.1.2.3",              "8.8.8.08",          "8.8.010.8",
++    "224.0.0.1",               "255.255.255.255",       "192.0.0.9",              "192.88.99.1",           "100.64.0.1",        "172.31.255.255",
++    "198.18.0.1",              "203.0.113.5",           "a.b",                    "a.1",                   "1.a",               "a1.b2c",
++    "0x08.0x08.0x08.0x08",     "8.0x8.8.8",             "8.8.8.8.8",              "08.8.8.8",              "1.2.3.04",          "0.0.0.1",
++};
++
++const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789.-ABCXZ_:%[]@/\\ \t\x00\x01\x7f\xc0\xff+#?=xX08";
++
++fn mutate(r: std.Random, out: []u8, len_in: usize) usize {
++    var len = len_in;
++    const n = 1 + r.uintLessThan(u32, 4);
++    for (0..n) |_| {
++        switch (r.uintLessThan(u32, 9)) {
++            0 => if (len > 0) {
++                out[r.uintLessThan(usize, len)] = alphabet[r.uintLessThan(usize, alphabet.len)];
++            },
++            1 => if (len < out.len) {
++                const at = r.uintLessThan(usize, len + 1);
++                std.mem.copyBackwards(u8, out[at + 1 .. len + 1], out[at..len]);
++                out[at] = alphabet[r.uintLessThan(usize, alphabet.len)];
++                len += 1;
++            },
++            2 => if (len > 0) {
++                const at = r.uintLessThan(usize, len);
++                std.mem.copyForwards(u8, out[at .. len - 1], out[at + 1 .. len]);
++                len -= 1;
++            },
++            3 => if (len + 2 < out.len) {
++                // A label of digits, octal or hex.
++                const at = r.uintLessThan(usize, len + 1);
++                const ins: []const u8 = switch (r.uintLessThan(u32, 6)) {
++                    0 => "0x",
++                    1 => "0",
++                    2 => ".",
++                    3 => "1",
++                    4 => "255",
++                    else => "00",
++                };
++                if (len + ins.len <= out.len) {
++                    std.mem.copyBackwards(u8, out[at + ins.len .. len + ins.len], out[at..len]);
++                    @memcpy(out[at..][0..ins.len], ins);
++                    len += ins.len;
++                }
++            },
++            4 => {
++                // A fresh dotted quad, maybe with a leading zero, maybe special.
++                const specials = [_]u32{ 0x7F000001, 0x0A000001, 0xC0A80101, 0xA9FEA9FE, 0x64400001, 0xAC100001, 0xE0000001, 0xFFFFFFFF, 0x00000000, 0xC0000201, 0xC6120001, 0xC0000009 };
++                const a: u32 = if (r.boolean()) specials[r.uintLessThan(usize, specials.len)] else r.int(u32);
++                const t = std.fmt.bufPrint(out, "{d}.{d}.{d}.{d}", .{ a >> 24, (a >> 16) & 0xff, (a >> 8) & 0xff, a & 0xff }) catch return len;
++                len = t.len;
++            },
++            5 => if (len > 0) {
++                len = r.uintLessThan(usize, len) + 1;
++            },
++            6 => if (len < out.len) {
++                out[len] = '.';
++                len += 1;
++            },
++            7 => {
++                // A known name and a suffix.
++                const names = [_][]const u8{ "localhost", "local", "nip.io", "example.com", "1e100.net", "internal", "home.arpa", "lan" };
++                const nm = names[r.uintLessThan(usize, names.len)];
++                if (len + 1 + nm.len <= out.len) {
++                    out[len] = '.';
++                    @memcpy(out[len + 1 ..][0..nm.len], nm);
++                    len += 1 + nm.len;
++                }
++            },
++            else => if (len > 0) {
++                const at = r.uintLessThan(usize, len);
++                out[at] = std.ascii.toUpper(out[at]);
++            },
++        }
++    }
++    return len;
++}
++
++const Fuzz = struct {
++    seed: u64,
++    deadline: u64,
++    tried: u64 = 0,
++    accepted: u64 = 0,
++    aton_read: u64 = 0,
++    pton_read: u64 = 0,
++    gai_read: u64 = 0,
++    accepted_names: u64 = 0,
++    accepted_addrs: u64 = 0,
++};
++
++fn checkAccepted(f: *Fuzz, h: []const u8) void {
++    f.accepted += 1;
++    for (h) |b| {
++        if (!(std.ascii.isLower(b) or std.ascii.isDigit(b) or b == '.' or b == '-')) {
++            failf("validHost takes {any}: byte 0x{x}", .{ h, b });
++            return;
++        }
++    }
++    if (std.mem.eql(u8, h, "localhost") or std.mem.endsWith(u8, h, ".localhost") or std.mem.endsWith(u8, h, ".local")) failf("validHost takes local name {s}", .{h});
++    if (std.mem.indexOfScalar(u8, h, '.') == null) failf("validHost takes single label {s}", .{h});
++    if (h[h.len - 1] == '.' or h[0] == '.') failf("validHost takes {s} with an empty label", .{h});
++
++    var z: [300]u8 = undefined;
++    @memcpy(z[0..h.len], h);
++    z[h.len] = 0;
++    const zs: [*:0]const u8 = @ptrCast(&z);
++    // What libc reads the text as.
++    var a: u32 = 0;
++    const canonical = isDottedQuad(h);
++    if (inet_aton(zs, &a) == 1) {
++        f.aton_read += 1;
++        const host = std.mem.bigToNative(u32, a);
++        if (!canonical) failf("inet_aton reads {s} as an address, and validHost took it as a name", .{h});
++        if (!isGlobalUnicast(host)) failf("inet_aton reads {s} as {x}, not globally reachable", .{ h, host });
++    }
++    var a4: [4]u8 = undefined;
++    if (inet_pton(c.AF.INET, zs, &a4) == 1) {
++        f.pton_read += 1;
++        if (!isGlobalUnicast(std.mem.readInt(u32, &a4, .big))) failf("inet_pton reads {s} as a local address", .{h});
++    }
++    var a6: [16]u8 = undefined;
++    if (inet_pton(c.AF.INET6, zs, &a6) == 1) failf("validHost takes {s}, which inet_pton reads as IPv6", .{h});
++    // getaddrinfo with AI_NUMERICHOST: what the Mac's resolver reads as an address.
++    var hints = std.mem.zeroes(c.addrinfo);
++    hints.flags = .{ .NUMERICHOST = true };
++    hints.family = c.AF.UNSPEC;
++    var res: ?*c.addrinfo = null;
++    if (c.getaddrinfo(zs, null, &hints, &res) == @as(c.EAI, @enumFromInt(0))) {
++        f.gai_read += 1;
++        var it = res;
++        while (it) |ai| : (it = ai.next) {
++            if (ai.family == c.AF.INET) {
++                const sin: *const c.sockaddr.in = @ptrCast(@alignCast(ai.addr.?));
++                const host = std.mem.bigToNative(u32, sin.addr);
++                if (!isGlobalUnicast(host)) failf("getaddrinfo reads {s} as {x}, not globally reachable", .{ h, host });
++                if (!canonical) failf("getaddrinfo reads name {s} as an address", .{h});
++            } else failf("getaddrinfo reads {s} as family {d}", .{ h, ai.family });
++        }
++        c.freeaddrinfo(res.?);
++    }
++    if (canonical) f.accepted_addrs += 1 else f.accepted_names += 1;
++}
++
++fn isDottedQuad(h: []const u8) bool {
++    var parts: usize = 0;
++    var it = std.mem.splitScalar(u8, h, '.');
++    while (it.next()) |p| {
++        parts += 1;
++        if (p.len == 0 or p.len > 3) return false;
++        for (p) |b| if (!std.ascii.isDigit(b)) return false;
++        if (p.len > 1 and p[0] == '0') return false;
++        const v = std.fmt.parseInt(u16, p, 10) catch return false;
++        if (v > 255) return false;
++    }
++    return parts == 4;
++}
++
++fn fuzz(f: *Fuzz) void {
++    var prng: std.Random.DefaultPrng = .init(f.seed);
++    const r = prng.random();
++    var buf: [300]u8 = undefined;
++    while (true) {
++        if (f.tried % 4096 == 0 and nowNs() > f.deadline) break;
++        const s = seeds[r.uintLessThan(usize, seeds.len)];
++        @memcpy(buf[0..s.len], s);
++        var len = s.len;
++        const rounds = r.uintLessThan(u32, 4);
++        for (0..rounds) |_| len = mutate(r, buf[0..260], len);
++        f.tried += 1;
++        const h = buf[0..len];
++        if (validHost(h)) checkAccepted(f, h);
++    }
++}
++
++pub fn main(init: std.process.Init) !u8 {
++    const args = try init.minimal.args.toSlice(init.arena.allocator());
++    if (args.len < 4) return 2;
++    const seed = try std.fmt.parseInt(u64, args[1], 10);
++    const seconds = try std.fmt.parseInt(u64, args[2], 10);
++    const nthreads = try std.fmt.parseInt(usize, args[3], 10);
++    const gpa = std.heap.c_allocator;
++
++    // 1. Every address.
++    const t0 = nowNs();
++    const sweeps = try gpa.alloc(Sweep, nthreads);
++    defer gpa.free(sweeps);
++    const threads = try gpa.alloc(std.Thread, nthreads);
++    defer gpa.free(threads);
++    const total: u64 = 1 << 32;
++    for (sweeps, 0..) |*s, i| s.* = .{ .from = total * i / nthreads, .to = total * (i + 1) / nthreads };
++    for (sweeps, threads) |*s, *t| t.* = try std.Thread.spawn(.{}, sweep, .{s});
++    for (threads) |t| t.join();
++    var accepted: u64 = 0;
++    var over: u64 = 0;
++    var example: u32 = 0;
++    for (sweeps) |s| {
++        accepted += s.accepted;
++        over += s.over_refused;
++        if (s.over_refused > 0) example = s.over_refused_example;
++    }
++    std.debug.print("fuzz-host: every IPv4 address: {d} written, {d} taken, {d} globally reachable refused (last {d}.{d}.{d}.{d}), {d} ms\n", .{ total, accepted, over, example >> 24, (example >> 16) & 0xff, (example >> 8) & 0xff, example & 0xff, (nowNs() - t0) / std.time.ns_per_ms });
++
++    // 2. Mutated strings.
++    const t1 = nowNs();
++    const fz = try gpa.alloc(Fuzz, nthreads);
++    defer gpa.free(fz);
++    for (fz, 0..) |*f, i| f.* = .{ .seed = seed *% 1000 +% i, .deadline = t1 + seconds * std.time.ns_per_s };
++    for (fz, threads) |*f, *t| t.* = try std.Thread.spawn(.{}, fuzz, .{f});
++    for (threads) |t| t.join();
++    var sum: Fuzz = .{ .seed = 0, .deadline = 0 };
++    for (fz) |f| {
++        sum.tried += f.tried;
++        sum.accepted += f.accepted;
++        sum.aton_read += f.aton_read;
++        sum.pton_read += f.pton_read;
++        sum.gai_read += f.gai_read;
++        sum.accepted_names += f.accepted_names;
++        sum.accepted_addrs += f.accepted_addrs;
++    }
++    std.debug.print("fuzz-host: {d} mutated strings in {d} ms, seed {d}: {d} taken ({d} names, {d} dotted quads); of those inet_aton read {d}, inet_pton {d}, getaddrinfo {d}\n", .{ sum.tried, (nowNs() - t1) / std.time.ns_per_ms, seed, sum.accepted, sum.accepted_names, sum.accepted_addrs, sum.aton_read, sum.pton_read, sum.gai_read });
++    const f = failures.load(.acquire);
++    std.debug.print("RESULT {s}: {d} failures\n", .{ if (f == 0) "PASS" else "FAIL", f });
++    return if (f == 0) 0 else 1;
++}
+diff --git a/engine/torture/fuzz_redact.zig b/engine/torture/fuzz_redact.zig
+new file mode 100644
+index 000000000..bf98fbf9f
+--- /dev/null
++++ b/engine/torture/fuzz_redact.zig
+@@ -0,0 +1,521 @@
++//! Wave 5C: the redaction of a URL a program asked to open (`inputs.redactObservation`, P1, W3-P2)
++//! and the guard of a `secrets.add` whose name or hosts hold its value (`inputs.seal`, P2).
++//!
++//! fuzz-redact <seed> <seconds> <threads>
++//!
++//! URLs are built with values of random secrets inside them: as they are, as JSON writes them, in
++//! the four base64 forms, and percent-encoded one to four times by the encoders pages use
++//! (every byte, encodeURIComponent, form encoding with `+`, reserved bytes only), with hex digits
++//! of either case, parts encoded to different depths, around noise: stray `%`, bad escapes, `+`,
++//! NUL bytes, other values overlapping. Every URL kept or redacted must hold no form of any value,
++//! as it is or with its escapes undone once to four times, with `+` read as a space or not, by a
++//! decoder of this file. A dropped URL must be wiped. Values encoded five times, or with `+`
++//! read differently at each level, are counted apart: the design undoes four levels, each the
++//! same way.
++
++const std = @import("std");
++const engine = @import("engine");
++const io = @import("io");
++const loop = @import("loop");
++const socket = io.socket;
++
++const api = engine.api;
++const input = engine.core.input;
++const sys = io.sys;
++const Vault = loop.secret_vault.Vault;
++const inputs = loop.inputs;
++
++fn nowNs() u64 {
++    return sys.tryAwakeNs() catch 0;
++}
++
++var failures: std.atomic.Value(u64) = .init(0);
++var mutex: sys.Mutex = .{};
++
++fn failf(comptime fmt: []const u8, args: anytype) void {
++    const n = failures.fetchAdd(1, .acq_rel);
++    if (n < 30) {
++        mutex.lock();
++        defer mutex.unlock();
++        std.debug.print("FAIL: " ++ fmt ++ "\n", args);
++    }
++}
++
++const sep: u8 = 0xFF;
++
++const value_alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.~!*'()/?#&=+%: @$,;[]\"\\";
++
++fn randomValue(r: std.Random, out: []u8) []u8 {
++    const len: usize = switch (r.uintLessThan(u32, 10)) {
++        0 => 1 + r.uintLessThan(usize, 3),
++        1 => 64 + r.uintLessThan(usize, 200),
++        else => 4 + r.uintLessThan(usize, 40),
++    };
++    var i: usize = 0;
++    while (i < len) {
++        if (r.uintLessThan(u32, 16) == 0 and i + 2 <= len) {
++            // A two-byte UTF-8 letter.
++            out[i] = 0xC3;
++            out[i + 1] = 0x80 + r.uintLessThan(u8, 0x3F);
++            i += 2;
++        } else {
++            out[i] = value_alphabet[r.uintLessThan(usize, value_alphabet.len)];
++            i += 1;
++        }
++    }
++    return out[0..len];
++}
++
++// ---------------------------------------------------------------------------------------------
++// Encoders and the decoder of this file
++// ---------------------------------------------------------------------------------------------
++
++const Encoder = enum { all, component, form, reserved };
++
++fn keepsByte(e: Encoder, b: u8) bool {
++    return switch (e) {
++        .all => false,
++        .component, .form => std.ascii.isAlphanumeric(b) or std.mem.indexOfScalar(u8, "-_.!~*'()", b) != null,
++        .reserved => b > 0x20 and b < 0x7f and std.mem.indexOfScalar(u8, "%:/?#[]@!$&'()*+,;=\" <>\\^`{|}", b) == null,
++    };
++}
++
++fn encodeOnce(r: std.Random, e: Encoder, in: []const u8, out: *std.ArrayList(u8), gpa: std.mem.Allocator) !void {
++    const upper = r.boolean();
++    for (in) |b| {
++        if (e == .form and b == ' ') {
++            try out.append(gpa, '+');
++        } else if (keepsByte(e, b)) {
++            try out.append(gpa, b);
++        } else {
++            const digits = if (upper or r.uintLessThan(u32, 8) == 0) "0123456789ABCDEF" else "0123456789abcdef";
++            try out.appendSlice(gpa, &.{ '%', digits[b >> 4], digits[b & 15] });
++        }
++    }
++}
++
++/// `in` encoded `levels` times, each level by an encoder of the same family: with `plus`, form
++/// encoding is used where a page would.
++fn encodeLevels(r: std.Random, in: []const u8, levels: u32, plus: bool, gpa: std.mem.Allocator) ![]u8 {
++    var cur: std.ArrayList(u8) = .empty;
++    try cur.appendSlice(gpa, in);
++    for (0..levels) |_| {
++        var next: std.ArrayList(u8) = .empty;
++        const e: Encoder = if (plus) .form else switch (r.uintLessThan(u32, 3)) {
++            0 => .all,
++            1 => .component,
++            else => .reserved,
++        };
++        try encodeOnce(r, e, cur.items, &next, gpa);
++        cur.deinit(gpa);
++        cur = next;
++    }
++    return cur.toOwnedSlice(gpa);
++}
++
++fn hexVal(b: u8) ?u8 {
++    return switch (b) {
++        '0'...'9' => b - '0',
++        'a'...'f' => b - 'a' + 10,
++        'A'...'F' => b - 'A' + 10,
++        else => null,
++    };
++}
++
++fn decodeOnce(in: []const u8, out: []u8, plus: bool) []u8 {
++    var o: usize = 0;
++    var i: usize = 0;
++    while (i < in.len) {
++        if (in[i] == '%' and i + 2 < in.len) {
++            if (hexVal(in[i + 1])) |hi| if (hexVal(in[i + 2])) |lo| {
++                out[o] = hi * 16 + lo;
++                o += 1;
++                i += 3;
++                continue;
++            };
++        }
++        out[o] = if (plus and in[i] == '+') ' ' else in[i];
++        o += 1;
++        i += 1;
++    }
++    return out[0..o];
++}
++
++// ---------------------------------------------------------------------------------------------
++// Forms of a value, built here
++// ---------------------------------------------------------------------------------------------
++
++const MyForms = struct {
++    list: [6][]u8,
++    n: usize,
++
++    fn make(gpa: std.mem.Allocator, v: []const u8) !MyForms {
++        var f: MyForms = .{ .list = undefined, .n = 0 };
++        f.list[0] = try gpa.dupe(u8, v);
++        var aw: std.Io.Writer.Allocating = .init(gpa);
++        defer aw.deinit();
++        try std.json.Stringify.encodeJsonStringChars(v, .{}, &aw.writer);
++        f.list[1] = try gpa.dupe(u8, aw.written());
++        const codecs = .{ std.base64.standard, std.base64.standard_no_pad, std.base64.url_safe, std.base64.url_safe_no_pad };
++        inline for (codecs, 0..) |codec, i| {
++            const buf = try gpa.alloc(u8, codec.Encoder.calcSize(v.len));
++            _ = codec.Encoder.encode(buf, v);
++            f.list[2 + i] = buf;
++        }
++        f.n = 6;
++        return f;
++    }
++
++    fn free(f: *MyForms, gpa: std.mem.Allocator) void {
++        for (f.list[0..f.n]) |x| gpa.free(x);
++    }
++
++    fn foundIn(f: *const MyForms, text: []const u8) ?usize {
++        for (f.list[0..f.n], 0..) |form, i| {
++            if (form.len > 0 and std.mem.indexOf(u8, text, form) != null) return i;
++        }
++        return null;
++    }
++};
++
++const Secret = struct { id: api.SecretId, value: []u8, forms: MyForms, placeholder: []const u8, ph_buf: [40]u8 };
++
++/// `text` with every placeholder of the vault replaced by one byte no value holds.
++fn strip(secrets: []const Secret, text: []const u8, out: *std.ArrayList(u8), gpa: std.mem.Allocator) ![]const u8 {
++    out.clearRetainingCapacity();
++    var i: usize = 0;
++    while (i < text.len) {
++        // The longest placeholder of the vault that starts here: what follows it, a digit
++        // too, is the URL's own text.
++        var best: usize = 0;
++        for (secrets) |*s| {
++            if (s.placeholder.len > best and std.mem.startsWith(u8, text[i..], s.placeholder)) best = s.placeholder.len;
++        }
++        if (best > 0) {
++            try out.append(gpa, sep);
++            i += best;
++            continue;
++        }
++        try out.append(gpa, text[i]);
++        i += 1;
++    }
++    return out.items;
++}
++
++const Stats = struct {
++    urls: u64 = 0,
++    kept: u64 = 0,
++    redacted: u64 = 0,
++    dropped: u64 = 0,
++    occurrences: u64 = 0,
++    beyond_bound: u64 = 0,
++    beyond_bound_escaped: u64 = 0,
++    mixed_plus: u64 = 0,
++    mixed_plus_escaped: u64 = 0,
++    seals: u64 = 0,
++    seals_refused: u64 = 0,
++    seals_mutated: u64 = 0,
++};
++
++const Job = struct { seed: u64, deadline: u64, stats: Stats = .{} };
++
++fn redactCase(gpa: std.mem.Allocator, r: std.Random, vault: *const Vault, secrets: []const Secret, st: *Stats, scratch: *std.ArrayList(u8), sbuf: *std.ArrayList(u8)) !void {
++    var url: std.ArrayList(u8) = .empty;
++    defer url.deinit(gpa);
++    try url.appendSlice(gpa, if (r.boolean()) "https://" else "http://");
++    try url.appendSlice(gpa, "example.com/cb?");
++    // What this URL holds beyond what the design undoes: counted apart.
++    var beyond = false;
++    var mixed = false;
++    const parts = 1 + r.uintLessThan(u32, 5);
++    for (0..parts) |_| {
++        switch (r.uintLessThan(u32, 5)) {
++            0 => {
++                // Noise: query words, stray escapes, plus signs, a NUL.
++                const noise = [_][]const u8{ "&a=b", "%", "%G1", "%%", "%2", "+", "++", "%2B", "%25", "x=%zz", "\x00", "/path/", "#frag", "%0", "&state=xyz", "%E2%80%AE" };
++                try url.appendSlice(gpa, noise[r.uintLessThan(usize, noise.len)]);
++            },
++            else => {
++                if (secrets.len == 0) continue;
++                const s = &secrets[r.uintLessThan(usize, secrets.len)];
++                st.occurrences += 1;
++                try url.appendSlice(gpa, "&k=");
++                switch (r.uintLessThan(u32, 12)) {
++                    0 => try url.appendSlice(gpa, s.value),
++                    1 => try url.appendSlice(gpa, s.forms.list[1]),
++                    2, 3 => try url.appendSlice(gpa, s.forms.list[2 + r.uintLessThan(usize, 4)]),
++                    4 => {
++                        // Beyond the bound: five levels.
++                        const e = try encodeLevels(r, s.value, 5, r.boolean(), gpa);
++                        defer gpa.free(e);
++                        try url.appendSlice(gpa, e);
++                        beyond = true;
++                    },
++                    5 => {
++                        // Parts of the value at different depths.
++                        if (std.mem.indexOfAny(u8, s.value, "%+") == null and s.value.len >= 2) {
++                            const cut = 1 + r.uintLessThan(usize, s.value.len - 1);
++                            const a = try encodeLevels(r, s.value[0..cut], 1 + r.uintLessThan(u32, 4), false, gpa);
++                            defer gpa.free(a);
++                            const b = try encodeLevels(r, s.value[cut..], 1 + r.uintLessThan(u32, 4), false, gpa);
++                            defer gpa.free(b);
++                            try url.appendSlice(gpa, a);
++                            try url.appendSlice(gpa, b);
++                        } else try url.appendSlice(gpa, s.value);
++                    },
++                    6 => {
++                        // `+` read as a space at one level and kept at the next: a form-encoded
++                        // page around a path-encoded one.
++                        const inner = try encodeLevels(r, s.value, 1, false, gpa);
++                        defer gpa.free(inner);
++                        // The inner text with its spaces left raw, then form-encoded.
++                        const outer = try encodeLevels(r, inner, 1, true, gpa);
++                        defer gpa.free(outer);
++                        try url.appendSlice(gpa, outer);
++                        if (std.mem.indexOfScalar(u8, s.value, ' ') != null and std.mem.indexOfScalar(u8, s.value, '+') != null) mixed = true;
++                    },
++                    else => {
++                        const levels = 1 + r.uintLessThan(u32, 4);
++                        const e = try encodeLevels(r, s.value, levels, r.uintLessThan(u32, 3) == 0, gpa);
++                        defer gpa.free(e);
++                        try url.appendSlice(gpa, e);
++                    },
++                }
++            },
++        }
++    }
++    if (url.items.len > api.Url.capacity) url.shrinkRetainingCapacity(api.Url.capacity);
++    st.urls += 1;
++    if (beyond) st.beyond_bound += 1;
++    if (mixed and !beyond) st.mixed_plus += 1;
++
++    var raw: input.Raw = .{ .observation = .{ .link_requested = .{ .computer = @fromBackingInt(1), .url = api.Url.init(url.items) catch unreachable, .callback_port = null } } };
++    const taken = inputs.redactObservation(gpa, vault, &raw);
++    const out_url = &raw.observation.link_requested.url;
++    switch (taken) {
++        .drop => {
++            st.dropped += 1;
++            if (out_url.len != 0) failf("a dropped URL kept its length {d}", .{out_url.len});
++            for (out_url.bytes) |b| if (b != 0) {
++                failf("a dropped URL was not wiped", .{});
++                break;
++            };
++            return;
++        },
++        .keep => st.kept += 1,
++        .redacted => st.redacted += 1,
++    }
++    const out = out_url.slice();
++    // As it is.
++    if (try leaks(gpa, secrets, out, sbuf)) |which| {
++        if (!beyond and !mixed) {
++            failf("{t} URL holds form {d} of a value as it is: {any}", .{ taken, which, out[0..@min(out.len, 200)] });
++        } else countEscape(st, beyond, mixed);
++        return;
++    }
++    // With its escapes undone up to four times, `+` a space or not.
++    for ([_]bool{ false, true }) |plus| {
++        var text: []const u8 = out;
++        var bufs: [2][api.Url.capacity]u8 = undefined;
++        for (0..4) |level| {
++            const dec = decodeOnce(text, &bufs[level % 2], plus);
++            if (std.mem.eql(u8, dec, text)) break;
++            if (try leaks(gpa, secrets, dec, sbuf)) |which| {
++                if (!beyond and !mixed) {
++                    failf("{t} URL holds form {d} of a value after {d} decodes (plus={}): {s}", .{ taken, which, level + 1, plus, out[0..@min(out.len, 300)] });
++                } else countEscape(st, beyond, mixed);
++                return;
++            }
++            text = dec;
++        }
++    }
++    // Within the design nothing was found. Beyond it, look deeper: up to six levels, with `+`
++    // read either way at each, to count what the design's bound lets through.
++    if (beyond or mixed) {
++        if (try deepLeak(gpa, secrets, out, sbuf)) countEscape(st, beyond, mixed);
++    }
++    _ = scratch;
++}
++
++fn deepLeak(gpa: std.mem.Allocator, secrets: []const Secret, out: []const u8, sbuf: *std.ArrayList(u8)) !bool {
++    var pattern: u32 = 0;
++    while (pattern < (1 << 6)) : (pattern += 1) {
++        var text: []const u8 = out;
++        var bufs: [2][api.Url.capacity]u8 = undefined;
++        for (0..6) |level| {
++            const plus = (pattern >> @intCast(level)) & 1 == 1;
++            const dec = decodeOnce(text, &bufs[level % 2], plus);
++            if (std.mem.eql(u8, dec, text)) break;
++            if (try leaks(gpa, secrets, dec, sbuf) != null) return true;
++            text = dec;
++        }
++    }
++    return false;
++}
++
++fn countEscape(st: *Stats, beyond: bool, mixed: bool) void {
++    if (beyond) st.beyond_bound_escaped += 1;
++    if (mixed and !beyond) st.mixed_plus_escaped += 1;
++}
++
++fn leaks(gpa: std.mem.Allocator, secrets: []const Secret, text: []const u8, sbuf: *std.ArrayList(u8)) !?usize {
++    const s = try strip(secrets, text, sbuf, gpa);
++    for (secrets) |*x| if (x.forms.foundIn(s)) |i| return i;
++    return null;
++}
++
++// ---------------------------------------------------------------------------------------------
++// The guard of secrets.add
++// ---------------------------------------------------------------------------------------------
++
++fn sealCase(gpa: std.mem.Allocator, r: std.Random, st: *Stats, fb: *socket.FrameBuf, body_buf: *[api.body_size_max]u8, scratch: *api.Request) !void {
++    var vbuf: [300]u8 = undefined;
++    const value: []u8 = if (r.uintLessThan(u32, 50) == 0) vbuf[0..0] else randomValue(r, &vbuf);
++    var forms = try MyForms.make(gpa, value);
++    defer forms.free(gpa);
++    // A name, and hosts, perhaps holding a form of the value.
++    var name_buf: [63]u8 = undefined;
++    var name_len: usize = 0;
++    const plant_name = r.uintLessThan(u32, 3) == 0;
++    const form_i = r.uintLessThan(usize, 6);
++    if (plant_name and forms.list[form_i].len <= 63 and forms.list[form_i].len > 0) {
++        const f = forms.list[form_i];
++        const pre = r.uintLessThan(usize, 63 - f.len + 1);
++        for (name_buf[0..pre]) |*b| b.* = 'N';
++        @memcpy(name_buf[pre..][0..f.len], f);
++        name_len = pre + f.len;
++    } else {
++        name_len = 1 + r.uintLessThan(usize, 20);
++        for (name_buf[0..name_len]) |*b| b.* = "ABCDEFGHIJKLMNOPQRSTUVWXYZ_"[r.uintLessThan(usize, 27)];
++    }
++    var hosts: api.SecretHosts = .{};
++    const nh = r.uintLessThan(usize, 4);
++    for (0..nh) |_| {
++        var hb: [253]u8 = undefined;
++        var hl: usize = 0;
++        if (r.uintLessThan(u32, 4) == 0 and forms.list[form_i].len > 0 and forms.list[form_i].len < 200) {
++            const f = forms.list[form_i];
++            @memcpy(hb[0..4], "api.");
++            @memcpy(hb[4..][0..f.len], f);
++            hl = 4 + f.len;
++        } else {
++            const h = "api.example.com";
++            @memcpy(hb[0..h.len], h);
++            hl = h.len;
++        }
++        hosts.append(api.Host.init(hb[0..hl]) catch unreachable) catch break;
++    }
++    const name = api.SecretName.init(name_buf[0..name_len]) catch unreachable;
++    var req: api.Request = .{ .history = @fromBackingInt(7), .call = .{ .secrets = .{ .add = .{ .name = name, .allowed_hosts = hosts, .value = api.SecretValue.init(value) catch unreachable } } } };
++    const frame = socket.encodeMessage(fb, .request, 3, 1, &req);
++    var mutated = false;
++    if (r.uintLessThan(u32, 4) == 0) {
++        // Bytes of the body changed, with the crc made right again.
++        mutated = true;
++        st.seals_mutated += 1;
++        const body = fb[api.header_size..frame.len];
++        if (body.len > 0) {
++            for (0..1 + r.uintLessThan(u32, 4)) |_| body[r.uintLessThan(usize, body.len)] = r.int(u8);
++        }
++        std.mem.writeInt(u32, fb[12..16], api.crc32c(body), .little);
++    }
++    const header = api.decodeHeader(fb[0..api.header_size]) catch unreachable;
++    const key: [32]u8 = @splat(0x5a);
++    const sealed = inputs.seal(&key, .host, header, fb[api.header_size..frame.len], body_buf, scratch);
++    st.seals += 1;
++    var name_holds = false;
++    if (forms.foundIn(name.slice()) != null) name_holds = true;
++    for (hosts.constSlice()) |*h| if (forms.foundIn(h.slice()) != null) {
++        name_holds = true;
++    };
++    switch (sealed) {
++        .refused => st.seals_refused += 1,
++        .ok => |ok| {
++            if (mutated) return;
++            if (value.len == 0) failf("a secrets.add with an empty value was sealed", .{});
++            if (name_holds) failf("a secrets.add whose name or hosts hold its value (form {d}) was sealed", .{form_i});
++            // The sealed body carries the digest, never the value.
++            if (value.len >= 6) {
++                const sealed_len = ok.frame.sealed.len;
++                if (std.mem.indexOf(u8, body_buf[0..sealed_len], value) != null) failf("the sealed body holds the value", .{});
++            }
++        },
++    }
++}
++
++fn run(job: *Job) void {
++    runInner(job) catch |err| failf("job failed: {t}", .{err});
++}
++
++fn runInner(job: *Job) !void {
++    const gpa = std.heap.c_allocator;
++    var prng: std.Random.DefaultPrng = .init(job.seed);
++    const r = prng.random();
++    var scratch: std.ArrayList(u8) = .empty;
++    defer scratch.deinit(gpa);
++    var sbuf: std.ArrayList(u8) = .empty;
++    defer sbuf.deinit(gpa);
++    const fb = try gpa.create(socket.FrameBuf);
++    defer gpa.destroy(fb);
++    const body_buf = try gpa.create([api.body_size_max]u8);
++    defer gpa.destroy(body_buf);
++    const req_scratch = try gpa.create(api.Request);
++    defer gpa.destroy(req_scratch);
++    var vbufs: [4][300]u8 = undefined;
++    while (nowNs() < job.deadline) {
++        // A vault of one to four values, some overlapping.
++        var vault = try Vault.init(gpa);
++        defer vault.deinit();
++        var secrets: [4]Secret = undefined;
++        const n = 1 + r.uintLessThan(usize, 4);
++        for (0..n) |i| {
++            var v = randomValue(r, &vbufs[i]);
++            if (i > 0 and r.uintLessThan(u32, 3) == 0) {
++                // Overlaps the one before: a part of it, or its end and more.
++                const prev = secrets[i - 1].value;
++                const a = r.uintLessThan(usize, prev.len);
++                const b = a + 1 + r.uintLessThan(usize, prev.len - a);
++                @memcpy(vbufs[i][0 .. b - a], prev[a..b]);
++                const extra = r.uintLessThan(usize, 6);
++                for (vbufs[i][b - a ..][0..extra]) |*x| x.* = value_alphabet[r.uintLessThan(usize, value_alphabet.len)];
++                v = vbufs[i][0 .. b - a + extra];
++            }
++            const id: api.SecretId = @fromBackingInt(1 + i + r.uintLessThan(u64, 1000) * 4);
++            try vault.put(id, v);
++            const ph = api.placeholder(id);
++            secrets[i] = .{ .id = id, .value = v, .forms = try MyForms.make(gpa, v), .placeholder = undefined, .ph_buf = undefined };
++            @memcpy(secrets[i].ph_buf[0..ph.len], ph.slice());
++            secrets[i].placeholder = secrets[i].ph_buf[0..ph.len];
++        }
++        defer for (secrets[0..n]) |*s| s.forms.free(gpa);
++        for (0..500) |_| try redactCase(gpa, r, &vault, secrets[0..n], &job.stats, &scratch, &sbuf);
++        for (0..50) |_| try sealCase(gpa, r, &job.stats, fb, body_buf, req_scratch);
++    }
++}
++
++pub fn main(init: std.process.Init) !u8 {
++    const args = try init.minimal.args.toSlice(init.arena.allocator());
++    if (args.len < 4) return 2;
++    const seed = try std.fmt.parseInt(u64, args[1], 10);
++    const seconds = try std.fmt.parseInt(u64, args[2], 10);
++    const nthreads = try std.fmt.parseInt(usize, args[3], 10);
++    const gpa = std.heap.c_allocator;
++    const t0 = nowNs();
++    const jobs = try gpa.alloc(Job, nthreads);
++    defer gpa.free(jobs);
++    const threads = try gpa.alloc(std.Thread, nthreads);
++    defer gpa.free(threads);
++    for (jobs, 0..) |*j, i| j.* = .{ .seed = seed *% 7919 +% i, .deadline = t0 + seconds * std.time.ns_per_s };
++    for (jobs, threads) |*j, *t| t.* = try std.Thread.spawn(.{}, run, .{j});
++    for (threads) |t| t.join();
++    var s: Stats = .{};
++    inline for (comptime std.meta.fieldNames(Stats)) |f| {
++        for (jobs) |j| @field(s, f) += @field(j.stats, f);
++    }
++    std.debug.print("fuzz-redact seed={d} threads={d}: {d} URLs in {d} ms ({d} kept, {d} redacted, {d} dropped), {d} values placed\n", .{ seed, nthreads, s.urls, (nowNs() - t0) / std.time.ns_per_ms, s.kept, s.redacted, s.dropped, s.occurrences });
++    std.debug.print("  beyond the design: {d} URLs with a value encoded five times, {d} kept it; {d} with + read two ways, {d} kept it\n", .{ s.beyond_bound, s.beyond_bound_escaped, s.mixed_plus, s.mixed_plus_escaped });
++    std.debug.print("  secrets.add sealed: {d} ({d} refused, {d} with bytes changed)\n", .{ s.seals, s.seals_refused, s.seals_mutated });
++    const f = failures.load(.acquire);
++    std.debug.print("RESULT {s}: {d} failures\n", .{ if (f == 0) "PASS" else "FAIL", f });
++    return if (f == 0) 0 else 1;
++}
+diff --git a/engine/torture/hostile_peers.zig b/engine/torture/hostile_peers.zig
+new file mode 100644
+index 000000000..da5ceeb3a
+--- /dev/null
++++ b/engine/torture/hostile_peers.zig
+@@ -0,0 +1,616 @@
++//! Wave 5C torture harness: 100+ hostile Unix-socket peers against the engine's `server.zig`,
++//! with healthy callers beside them.
++//!
++//! hostile-peers <phase: a|b|c|d> <seconds> <seed>
++//!
++//! Phase a stays under the engine's 64 connections: half-closed pipelines, frames a byte at a
++//! time, partial frames then a reset, bad frames, and healthy callers; every reply a half-closed
++//! peer is owed must come. Phase b runs 100+ peers at once, adding slow readers that never read,
++//! 64+ followers, and racing callers; replies lost there are counted with what the engine says
++//! about the connections it closed.
++//!
++//! Checked: the engine's loop never returns, its state holds its invariants at the end, its
++//! allocator leaks nothing, the process's descriptors come back to where they started, and every
++//! healthy call returns.
++
++const std = @import("std");
++const engine = @import("engine");
++const io = @import("io");
++const loop = @import("loop");
++const drivers = @import("drivers");
++const client_mod = @import("client");
++const support = @import("support");
++
++const api = engine.api;
++const sys = io.sys;
++const socket = io.socket;
++const c = std.c;
++
++fn nowNs() u64 {
++    return sys.tryAwakeNs() catch 0;
++}
++
++var failures: std.atomic.Value(u64) = .init(0);
++var fail_mutex: sys.Mutex = .{};
++
++fn failf(comptime fmt: []const u8, args: anytype) void {
++    const n = failures.fetchAdd(1, .acq_rel);
++    if (n < 40) {
++        fail_mutex.lock();
++        defer fail_mutex.unlock();
++        std.debug.print("FAIL: " ++ fmt ++ "\n", args);
++    }
++}
++
++const Role = enum {
++    halfclose_reads,
++    halfclose_requests,
++    one_byte,
++    partial_rst,
++    bad_frames,
++    slow_reader,
++    follower,
++    racing_caller,
++    healthy,
++    const count = @typeInfo(Role).@"enum".field_names.len;
++};
++
++const Counter = std.atomic.Value(u64);
++
++const Stats = struct {
++    sessions: [Role.count]Counter = @splat(.init(0)),
++    sent: [Role.count]Counter = @splat(.init(0)),
++    replies: [Role.count]Counter = @splat(.init(0)),
++    lost: [Role.count]Counter = @splat(.init(0)),
++    /// Sessions of a half-closed peer whose replies did not all come, and how the engine ended
++    /// the connection: a clean end of stream, or a reset.
++    lost_sessions: [Role.count]Counter = @splat(.init(0)),
++    lost_by_eof: Counter = .init(0),
++    lost_by_reset: Counter = .init(0),
++    out_of_order: Counter = .init(0),
++    slow_closed: Counter = .init(0),
++    slow_bytes_sent: Counter = .init(0),
++    follower_events: Counter = .init(0),
++    follower_closed_by_engine: Counter = .init(0),
++    bad_frames_sent: Counter = .init(0),
++    healthy_calls: Counter = .init(0),
++    healthy_fail: Counter = .init(0),
++    healthy_max_ns: Counter = .init(0),
++    connect_failed: Counter = .init(0),
++    bad_refused: Counter = .init(0),
++    healthy_open_refused: Counter = .init(0),
++};
++var stats: Stats = .{};
++
++fn maxInto(v: *Counter, x: u64) void {
++    var cur = v.load(.monotonic);
++    while (x > cur) cur = v.cmpxchgWeak(cur, x, .monotonic, .monotonic) orelse return;
++}
++
++const Ctx = struct {
++    sock_path: []const u8,
++    data: []const u8,
++    deadline: u64,
++    seed: u64,
++    phase: u8,
++};
++
++const Peer = struct {
++    ctx: *const Ctx,
++    role: Role,
++    index: usize,
++};
++
++fn connectTo(path: []const u8) ?sys.Fd {
++    const fd = socket.connect(path) catch {
++        // The engine's queue of connections to take is full: macOS refuses at once. Back off,
++        // as a script would, rather than spin.
++        _ = stats.connect_failed.fetchAdd(1, .monotonic);
++        sys.sleepMs(5 + @as(u32, @intCast(nowNs() % 16)));
++        return null;
++    };
++    // A read waits at most 20 s: a peer owed bytes that never come is counted, not hung on.
++    socket.setTimeouts(fd, 20_000);
++    return fd;
++}
++
++fn rstClose(fd: sys.Fd) void {
++    const l: extern struct { onoff: c_int, linger: c_int } = .{ .onoff = 1, .linger = 0 };
++    _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.LINGER, &l, @sizeOf(@TypeOf(l)));
++    sys.close(fd);
++}
++
++/// Says hello and reads the welcome: the engine's history.
++fn hello(fd: sys.Fd, buf: *socket.FrameBuf) ?api.HistoryId {
++    var h: api.Hello = .{ .versions = .{}, .role = .command };
++    h.versions.append(api.version) catch return null;
++    socket.sendMessage(fd, buf, .hello, 0, 0, &h) catch return null;
++    var n: u64 = 0;
++    switch (socket.readFrame(fd, buf, &n)) {
++        .message => |m| {
++            if (m.header.kind != .welcome) return null;
++            var w: api.Welcome = undefined;
++            socket.decodeBody(.welcome, &m, &w) catch return null;
++            return w.history;
++        },
++        else => return null,
++    }
++}
++
++fn register(fd: sys.Fd, buf: *socket.FrameBuf) ?u64 {
++    socket.sendRaw(fd, buf, .register, 0, 0, 0) catch return null;
++    var n: u64 = 0;
++    switch (socket.readFrame(fd, buf, &n)) {
++        .message => |m| {
++            if (m.header.kind != .registered) return null;
++            var r: api.Registered = undefined;
++            socket.decodeBody(.registered, &m, &r) catch return null;
++            return @backingInt(r.session);
++        },
++        else => return null,
++    }
++}
++
++/// Reads until the end of the stream. Returns the replies counted by number, and how it ended.
++const Drained = struct { replies: u64, reset: bool, out_of_order: bool };
++
++fn drainReplies(fd: sys.Fd, buf: *socket.FrameBuf, expect: u64) Drained {
++    var got: u64 = 0;
++    var out_of_order = false;
++    var n: u64 = 0;
++    var last: u64 = 0;
++    while (true) {
++        switch (socket.readFrame(fd, buf, &n)) {
++            .message => |m| switch (m.header.kind) {
++                .reply => {
++                    got += 1;
++                    if (m.header.number != 0 and m.header.number <= last) out_of_order = true;
++                    if (m.header.number != 0) last = m.header.number;
++                },
++                .error_msg => {},
++                else => {},
++            },
++            .closed => return .{ .replies = got, .reset = false, .out_of_order = out_of_order },
++            .bad, .refuse => return .{ .replies = got, .reset = got < expect, .out_of_order = out_of_order },
++        }
++    }
++}
++
++fn pipelineReads(p: *Peer, r: std.Random, buf: *socket.FrameBuf, out: *std.ArrayList(u8)) void {
++    const fd = connectTo(p.ctx.sock_path) orelse return;
++    defer sys.close(fd);
++    const history = hello(fd, buf) orelse return;
++    const n: u64 = 1 + r.uintLessThan(u64, 60);
++    out.clearRetainingCapacity();
++    var i: u64 = 1;
++    while (i <= n) : (i += 1) {
++        const call: api.ReadCall = if (r.boolean()) .{ .engine = .status } else .{ .computers = .list };
++        const body: api.Read = .{ .history = history, .call = call };
++        out.appendSlice(std.heap.c_allocator, socket.encodeMessage(buf, .read, 0, i, &body)) catch return;
++    }
++    // The whole burst, then the end of what this side writes.
++    socket.sendAll(fd, out.items) catch return;
++    _ = c.shutdown(fd, c.SHUT.WR);
++    _ = stats.sessions[@intFromEnum(p.role)].fetchAdd(1, .monotonic);
++    _ = stats.sent[@intFromEnum(p.role)].fetchAdd(n, .monotonic);
++    const d = drainReplies(fd, buf, n);
++    account(p.role, n, d);
++}
++
++fn account(role: Role, n: u64, d: Drained) void {
++    const i = @intFromEnum(role);
++    _ = stats.replies[i].fetchAdd(d.replies, .monotonic);
++    if (d.out_of_order) _ = stats.out_of_order.fetchAdd(1, .monotonic);
++    if (d.replies < n) {
++        _ = stats.lost[i].fetchAdd(n - d.replies, .monotonic);
++        _ = stats.lost_sessions[i].fetchAdd(1, .monotonic);
++        if (d.reset) _ = stats.lost_by_reset.fetchAdd(1, .monotonic) else _ = stats.lost_by_eof.fetchAdd(1, .monotonic);
++    } else if (d.replies > n) failf("{t}: {d} replies to {d} frames", .{ role, d.replies, n });
++}
++
++var name_seq: Counter = .init(0);
++var lat_mutex: sys.Mutex = .{};
++var latencies: std.ArrayList(u64) = .empty;
++
++fn pipelineRequests(p: *Peer, r: std.Random, buf: *socket.FrameBuf, out: *std.ArrayList(u8)) void {
++    const fd = connectTo(p.ctx.sock_path) orelse return;
++    defer sys.close(fd);
++    const history = hello(fd, buf) orelse return;
++    const session = register(fd, buf) orelse return;
++    const n: u64 = 1 + r.uintLessThan(u64, 24);
++    out.clearRetainingCapacity();
++    var i: u64 = 1;
++    while (i <= n) : (i += 1) {
++        var name_buf: [24]u8 = undefined;
++        const call: api.MutationCall = switch (r.uintLessThan(u32, 3)) {
++            0 => .{ .computers = .{ .setup = .{ .name = api.ComputerName.init(std.fmt.bufPrint(&name_buf, "hp{d}", .{name_seq.fetchAdd(1, .monotonic) % 100_000}) catch unreachable) catch unreachable, .network_mode = .closed } } },
++            1 => .{ .network = .{ .set_mode = .{ .computer = @fromBackingInt(1 + r.uintLessThan(u64, 40)), .mode = .limited } } },
++            else => .{ .computers = .{ .drop = .{ .computer = @fromBackingInt(1 + r.uintLessThan(u64, 40)) } } },
++        };
++        const body: api.Request = .{ .history = history, .call = call };
++        out.appendSlice(std.heap.c_allocator, socket.encodeMessage(buf, .request, session, i, &body)) catch return;
++    }
++    socket.sendAll(fd, out.items) catch return;
++    _ = c.shutdown(fd, c.SHUT.WR);
++    _ = stats.sessions[@intFromEnum(p.role)].fetchAdd(1, .monotonic);
++    _ = stats.sent[@intFromEnum(p.role)].fetchAdd(n, .monotonic);
++    const d = drainReplies(fd, buf, n);
++    account(p.role, n, d);
++}
++
++fn oneByte(p: *Peer, r: std.Random, buf: *socket.FrameBuf) void {
++    const fd = connectTo(p.ctx.sock_path) orelse return;
++    defer sys.close(fd);
++    var tmp: socket.FrameBuf = undefined;
++    var h: api.Hello = .{ .versions = .{}, .role = .command };
++    h.versions.append(api.version) catch return;
++    const hb = socket.encodeMessage(&tmp, .hello, 0, 0, &h);
++    for (hb) |b| {
++        socket.sendAll(fd, &.{b}) catch return;
++        if (r.uintLessThan(u32, 8) == 0) sys.sleepMs(1);
++    }
++    var n: u64 = 0;
++    const history = switch (socket.readFrame(fd, buf, &n)) {
++        .message => |m| blk: {
++            var w: api.Welcome = undefined;
++            socket.decodeBody(.welcome, &m, &w) catch return;
++            break :blk w.history;
++        },
++        else => return,
++    };
++    const body: api.Read = .{ .history = history, .call = .{ .engine = .status } };
++    const rb = socket.encodeMessage(&tmp, .read, 0, 1, &body);
++    for (rb) |b| {
++        socket.sendAll(fd, &.{b}) catch return;
++        if (r.uintLessThan(u32, 8) == 0) sys.sleepMs(1);
++    }
++    _ = stats.sessions[@intFromEnum(p.role)].fetchAdd(1, .monotonic);
++    _ = stats.sent[@intFromEnum(p.role)].fetchAdd(1, .monotonic);
++    // Half-closed after the last byte, half the time.
++    if (r.boolean()) {
++        _ = c.shutdown(fd, c.SHUT.WR);
++        account(p.role, 1, drainReplies(fd, buf, 1));
++        return;
++    }
++    switch (socket.readFrame(fd, buf, &n)) {
++        .message => |m| if (m.header.kind == .reply and m.header.number == 1) {
++            _ = stats.replies[@intFromEnum(p.role)].fetchAdd(1, .monotonic);
++        } else account(p.role, 1, .{ .replies = 0, .reset = true, .out_of_order = false }),
++        else => account(p.role, 1, .{ .replies = 0, .reset = true, .out_of_order = false }),
++    }
++}
++
++fn partialRst(p: *Peer, r: std.Random, buf: *socket.FrameBuf) void {
++    const fd = connectTo(p.ctx.sock_path) orelse return;
++    _ = stats.sessions[@intFromEnum(p.role)].fetchAdd(1, .monotonic);
++    var tmp: socket.FrameBuf = undefined;
++    var h: api.Hello = .{ .versions = .{}, .role = .command };
++    h.versions.append(api.version) catch return;
++    const hb = socket.encodeMessage(&tmp, .hello, 0, 0, &h);
++    if (r.boolean()) {
++        // A frame cut short, before or after the hello.
++        const cut = r.uintLessThan(usize, hb.len);
++        socket.sendAll(fd, hb[0..cut]) catch {};
++    } else {
++        socket.sendAll(fd, hb) catch {};
++        if (hello_after(fd, buf)) |history| {
++            var name_buf: [40]u8 = undefined;
++            const body: api.Read = .{ .history = history, .call = .{ .computers = .{ .get = .{ .computer = @fromBackingInt(1) } } } };
++            _ = &name_buf;
++            const rb = socket.encodeMessage(&tmp, .read, 0, 1, &body);
++            socket.sendAll(fd, rb[0..r.uintLessThan(usize, rb.len)]) catch {};
++        }
++    }
++    if (r.uintLessThan(u32, 4) == 0) sys.sleepMs(r.uintLessThan(u32, 30));
++    if (r.boolean()) rstClose(fd) else sys.close(fd);
++}
++
++fn hello_after(fd: sys.Fd, buf: *socket.FrameBuf) ?api.HistoryId {
++    var n: u64 = 0;
++    switch (socket.readFrame(fd, buf, &n)) {
++        .message => |m| {
++            var w: api.Welcome = undefined;
++            socket.decodeBody(.welcome, &m, &w) catch return null;
++            return w.history;
++        },
++        else => return null,
++    }
++}
++
++fn badFrames(p: *Peer, r: std.Random, buf: *socket.FrameBuf) void {
++    const fd = connectTo(p.ctx.sock_path) orelse return;
++    defer sys.close(fd);
++    _ = stats.sessions[@intFromEnum(p.role)].fetchAdd(1, .monotonic);
++    var tmp: socket.FrameBuf = undefined;
++    const history: api.HistoryId = if (r.boolean()) (hello(fd, buf) orelse return) else @fromBackingInt(0);
++    const body: api.Read = .{ .history = history, .call = .{ .engine = .status } };
++    const frame = socket.encodeMessage(&tmp, .read, 0, 1, &body);
++    var bad: [api.header_size + 256]u8 = undefined;
++    @memcpy(bad[0..frame.len], frame);
++    const len = frame.len;
++    switch (r.uintLessThan(u32, 8)) {
++        0 => bad[r.uintLessThan(usize, 4)] ^= 0x20, // magic
++        1 => std.mem.writeInt(u16, bad[4..6], 3 + r.uintLessThan(u16, 100), .little), // version
++        2 => bad[12 + r.uintLessThan(usize, 4)] ^= 0x01, // crc
++        3 => std.mem.writeInt(u32, bad[8..12], api.body_size_max + 1 + r.uintLessThan(u32, 1000), .little), // too large
++        4 => bad[32 + r.uintLessThan(usize, 32)] = 1, // reserved
++        5 => std.mem.writeInt(u16, bad[6..8], 13 + r.uintLessThan(u16, 1000), .little), // kind
++        6 => bad[api.header_size + r.uintLessThan(usize, len - api.header_size)] ^= 0xff, // body, crc then wrong
++        else => {
++            // A body that is not what its kind says, with a right crc.
++            for (bad[api.header_size..len]) |*b| b.* = r.int(u8);
++            std.mem.writeInt(u32, bad[12..16], api.crc32c(bad[api.header_size..len]), .little);
++        },
++    }
++    _ = stats.bad_frames_sent.fetchAdd(1, .monotonic);
++    socket.sendAll(fd, bad[0..len]) catch return;
++    // The engine answers with an error or closes; it never answers the bad read.
++    var n: u64 = 0;
++    while (true) switch (socket.readFrame(fd, buf, &n)) {
++        .message => |m| if (m.header.kind == .reply) {
++            // A body whose bytes decode to no read is refused by name; only that may answer it.
++            var reply_body: api.ReplyBody = undefined;
++            socket.decodeBody(.reply, &m, &reply_body) catch {
++                failf("a bad frame answered with a reply that does not decode", .{});
++                return;
++            };
++            switch (reply_body) {
++                .read => |rr| switch (rr) {
++                    .refused => _ = stats.bad_refused.fetchAdd(1, .monotonic),
++                    else => failf("a bad frame answered as a read: {t}", .{std.meta.activeTag(rr)}),
++                },
++                .call => failf("a bad frame answered as a call", .{}),
++            }
++        },
++        else => return,
++    };
++}
++
++fn slowReader(p: *Peer, r: std.Random, buf: *socket.FrameBuf) void {
++    const fd = connectTo(p.ctx.sock_path) orelse return;
++    defer sys.close(fd);
++    const history = hello(fd, buf) orelse return;
++    _ = stats.sessions[@intFromEnum(p.role)].fetchAdd(1, .monotonic);
++    var tmp: socket.FrameBuf = undefined;
++    // Snapshots, never read: the engine piles them up to its 8 MiB cap, then closes.
++    var i: u64 = 1;
++    const start = nowNs();
++    // A send waits up to 30 s: the engine reads 16 frames a turn, and stops only when it closes.
++    socket.setTimeouts(fd, 30_000);
++    while (nowNs() < p.ctx.deadline and nowNs() -| start < 60 * std.time.ns_per_s) : (i += 1) {
++        const body: api.Read = .{ .history = history, .call = if (r.uintLessThan(u32, 4) == 0) .{ .computers = .list } else .{ .engine = .snapshot } };
++        const fb = socket.encodeMessage(&tmp, .read, 0, i, &body);
++        socket.sendAll(fd, fb) catch {
++            _ = stats.slow_closed.fetchAdd(1, .monotonic);
++            return;
++        };
++        _ = stats.slow_bytes_sent.fetchAdd(fb.len, .monotonic);
++    }
++}
++
++fn follower(p: *Peer, r: std.Random, buf: *socket.FrameBuf) void {
++    const fd = connectTo(p.ctx.sock_path) orelse return;
++    defer sys.close(fd);
++    const history = hello(fd, buf) orelse return;
++    _ = stats.sessions[@intFromEnum(p.role)].fetchAdd(1, .monotonic);
++    const f: api.Follow = .{ .history = history, .after = @fromBackingInt(0) };
++    socket.sendMessage(fd, buf, .follow, 0, 0, &f) catch return;
++    const until = nowNs() + (1 + r.uintLessThan(u64, 8)) * std.time.ns_per_s;
++    var n: u64 = 0;
++    while (nowNs() < until and nowNs() < p.ctx.deadline) {
++        const readable = socket.pollReadable(fd, 200) catch return;
++        if (!readable) continue;
++        switch (socket.readFrame(fd, buf, &n)) {
++            .message => |m| if (m.header.kind == .events) {
++                _ = stats.follower_events.fetchAdd(1, .monotonic);
++            } else if (m.header.kind == .resync) {
++                // Follows again from where the engine is.
++                var rs: api.Resync = undefined;
++                socket.decodeBody(.resync, &m, &rs) catch return;
++                const again: api.Follow = .{ .history = rs.history, .after = rs.last_event };
++                socket.sendMessage(fd, buf, .follow, 0, 0, &again) catch return;
++            },
++            .closed, .bad, .refuse => {
++                _ = stats.follower_closed_by_engine.fetchAdd(1, .monotonic);
++                return;
++            },
++        }
++    }
++    if (r.boolean()) rstClose(fd);
++}
++
++fn healthy(p: *Peer, r: std.Random, racing: bool) void {
++    const gpa = std.heap.c_allocator;
++    const cl = client_mod.Client.open(gpa, p.ctx.data, .{ .role = .command, .retry_delay_ms = 20 }) catch {
++        // Opening connects once: with the engine's queue of connections full it is refused.
++        _ = stats.healthy_open_refused.fetchAdd(1, .monotonic);
++        sys.sleepMs(50);
++        return;
++    };
++    defer cl.close();
++    var name_buf: [24]u8 = undefined;
++    var k: u32 = 0;
++    var last_err: client_mod.Error = error.EngineUnreachable;
++    while (k < 20 and nowNs() < p.ctx.deadline) : (k += 1) {
++        const start = nowNs();
++        const ok = if (racing or r.uintLessThan(u32, 3) == 0) blk: {
++            const name = std.fmt.bufPrint(&name_buf, "ok{d}", .{name_seq.fetchAdd(1, .monotonic) % 100_000}) catch unreachable;
++            const call: api.MutationCall = if (r.boolean())
++                .{ .computers = .{ .setup = .{ .name = api.ComputerName.init(name) catch unreachable, .network_mode = .open } } }
++            else
++                .{ .computers = .{ .drop = .{ .computer = @fromBackingInt(1 + r.uintLessThan(u64, 40)) } } };
++            _ = cl.call(&call) catch |err| {
++                last_err = err;
++                break :blk false;
++            };
++            break :blk true;
++        } else blk: {
++            const rep = cl.reads.readReply(&.{ .engine = .status }) catch |err| {
++                last_err = err;
++                break :blk false;
++            };
++            gpa.destroy(rep);
++            break :blk true;
++        };
++        const took = nowNs() -| start;
++        if (!racing) {
++            _ = stats.healthy_calls.fetchAdd(1, .monotonic);
++            maxInto(&stats.healthy_max_ns, took);
++            if (!ok) _ = stats.healthy_fail.fetchAdd(1, .monotonic);
++            // The engine is serial and makes each input durable with F_FULLFSYNC before the
++            // next: a call waits behind every input queued in the same turn. A call that never
++            // returns, or fails, is the failure.
++            if (took > 60 * std.time.ns_per_s) failf("a healthy call took {d} ms (ok={})", .{ took / std.time.ns_per_ms, ok });
++            if (!ok) failf("a healthy call failed after {d} ms: {t}", .{ took / std.time.ns_per_ms, last_err });
++            lat_mutex.lock();
++            latencies.append(std.heap.c_allocator, took) catch {};
++            lat_mutex.unlock();
++        } else {
++            _ = stats.sessions[@intFromEnum(Role.racing_caller)].fetchAdd(1, .monotonic);
++        }
++    }
++}
++
++fn runPeer(p: *Peer) void {
++    var prng: std.Random.DefaultPrng = .init(p.ctx.seed *% 31 +% p.index);
++    const r = prng.random();
++    const buf = std.heap.c_allocator.create(socket.FrameBuf) catch return;
++    defer std.heap.c_allocator.destroy(buf);
++    var out: std.ArrayList(u8) = .empty;
++    defer out.deinit(std.heap.c_allocator);
++    while (nowNs() < p.ctx.deadline) {
++        switch (p.role) {
++            .halfclose_reads => pipelineReads(p, r, buf, &out),
++            .halfclose_requests => pipelineRequests(p, r, buf, &out),
++            .one_byte => oneByte(p, r, buf),
++            .partial_rst => partialRst(p, r, buf),
++            .bad_frames => badFrames(p, r, buf),
++            .slow_reader => slowReader(p, r, buf),
++            .follower => follower(p, r, buf),
++            .racing_caller => healthy(p, r, true),
++            .healthy => healthy(p, r, false),
++        }
++    }
++}
++
++fn openFds() usize {
++    var n: usize = 0;
++    var fd: c_int = 0;
++    while (fd < 4096) : (fd += 1) {
++        if (c.fcntl(fd, c.F.GETFD) != -1) n += 1;
++    }
++    return n;
++}
++
++fn peakRssKb() u64 {
++    var ru: c.rusage = undefined;
++    _ = c.getrusage(c.rusage.SELF, &ru);
++    return @intCast(@divTrunc(ru.maxrss, 1024));
++}
++
++var eng_dbg: std.heap.DebugAllocator(.{ .thread_safe = true }) = .init;
++
++pub fn main(init: std.process.Init) !u8 {
++    const args = try init.minimal.args.toSlice(init.arena.allocator());
++    if (args.len < 4) {
++        std.debug.print("usage: hostile-peers <a|b|c|d> <seconds> <seed>\n", .{});
++        return 2;
++    }
++    const phase = args[1][0];
++    const seconds = try std.fmt.parseInt(u64, args[2], 10);
++    const seed = try std.fmt.parseInt(u64, args[3], 10);
++
++    const fds_before = openFds();
++    var root_buf: sys.PathBuf = undefined;
++    const root = try sys.pathZ(&root_buf, "/tmp/silo-wave5c-torture/d/hp-{c}-{d}-{d}", .{ phase, seed, c.getpid() });
++    try sys.mkdirPrivate(root);
++    const egpa = eng_dbg.allocator();
++    var mock: drivers.MockDriver = .{};
++    const running = try support.Running.start(egpa, .{ .data = root, .driver = mock.driver(), .clock_interval_ms = 200 });
++    var sock_buf: sys.PathBuf = undefined;
++    const sock = try sys.pathZ(&sock_buf, "{s}/run/engine.sock", .{root});
++
++    const ctx: Ctx = .{ .sock_path = sock, .data = root, .deadline = nowNs() + seconds * std.time.ns_per_s, .seed = seed, .phase = phase };
++
++    // Who runs: phase a stays under 64 connections; phase b runs 100+ at once.
++    const plan_a = [_]struct { Role, usize }{ .{ .halfclose_reads, 18 }, .{ .halfclose_requests, 10 }, .{ .one_byte, 8 }, .{ .partial_rst, 8 }, .{ .bad_frames, 8 }, .{ .healthy, 4 } };
++    const plan_b = [_]struct { Role, usize }{ .{ .halfclose_reads, 20 }, .{ .halfclose_requests, 10 }, .{ .one_byte, 10 }, .{ .partial_rst, 15 }, .{ .bad_frames, 15 }, .{ .slow_reader, 6 }, .{ .follower, 68 }, .{ .racing_caller, 8 }, .{ .healthy, 4 } };
++    // Phase c stays under 64 connections with more followers than the engine keeps (56), and
++    // slow readers that reach the 8 MiB cap: nothing is closed to make room.
++    const plan_c = [_]struct { Role, usize }{ .{ .follower, 57 }, .{ .slow_reader, 1 }, .{ .halfclose_reads, 1 }, .{ .racing_caller, 1 }, .{ .healthy, 1 } };
++    // Phase d has a few peers only, two of them slow readers: nothing is closed to make room, so
++    // a reader that never reads meets the 8 MiB cap on what waits for it.
++    const plan_d = [_]struct { Role, usize }{ .{ .slow_reader, 2 }, .{ .halfclose_reads, 2 }, .{ .healthy, 1 } };
++    const plan: []const struct { Role, usize } = switch (phase) {
++        'a' => &plan_a,
++        'c' => &plan_c,
++        'd' => &plan_d,
++        else => &plan_b,
++    };
++
++    var peers: std.ArrayList(Peer) = .empty;
++    defer peers.deinit(std.heap.c_allocator);
++    for (plan) |row| {
++        for (0..row[1]) |_| try peers.append(std.heap.c_allocator, .{ .ctx = &ctx, .role = row[0], .index = peers.items.len });
++    }
++    const threads = try std.heap.c_allocator.alloc(std.Thread, peers.items.len);
++    defer std.heap.c_allocator.free(threads);
++    const t0 = nowNs();
++    for (peers.items, threads) |*p, *t| t.* = try std.Thread.spawn(.{ .stack_size = 512 * 1024 }, runPeer, .{p});
++    // The engine's loop must still be running while the peers run.
++    var returned_early = false;
++    while (nowNs() < ctx.deadline) {
++        sys.sleepMs(100);
++        if (running.returned.load(.acquire)) {
++            returned_early = true;
++            failf("the engine's loop returned while peers ran", .{});
++            break;
++        }
++    }
++    for (threads) |t| t.join();
++    const joined_after = (nowNs() -| ctx.deadline) / std.time.ns_per_ms;
++
++    const es = running.engine.stats.snapshot();
++    const stop_result = running.stop(egpa);
++    stop_result catch |err| failf("engine stopped with {t}", .{err});
++    support.removeTree(std.heap.c_allocator, root);
++    const leak = eng_dbg.deinit();
++    if (leak == .leak) failf("the engine's allocator leaked", .{});
++    const fds_after = openFds();
++    if (fds_after != fds_before) failf("descriptors: {d} before, {d} after", .{ fds_before, fds_after });
++
++    // Phase a: every reply a well-formed half-closed peer is owed comes.
++    var lost_total: u64 = 0;
++    for (std.enums.values(Role)) |role| {
++        const i = @intFromEnum(role);
++        if (role == .halfclose_reads or role == .halfclose_requests or role == .one_byte) lost_total += stats.lost[i].load(.monotonic);
++    }
++    if (phase == 'a' and lost_total != 0) failf("phase a: {d} replies owed to half-closed peers never came", .{lost_total});
++    if (stats.out_of_order.load(.monotonic) != 0) failf("{d} sessions saw replies out of order", .{stats.out_of_order.load(.monotonic)});
++
++    std.debug.print("hostile-peers phase {c} seed={d}: {d} peers for {d} s (joined {d} ms after the end){s}\n", .{ phase, seed, peers.items.len, seconds, joined_after, if (returned_early) " LOOP RETURNED" else "" });
++    for (std.enums.values(Role)) |role| {
++        const i = @intFromEnum(role);
++        std.debug.print("  {t}: {d} sessions, {d} frames sent, {d} replies, {d} lost in {d} sessions\n", .{ role, stats.sessions[i].load(.monotonic), stats.sent[i].load(.monotonic), stats.replies[i].load(.monotonic), stats.lost[i].load(.monotonic), stats.lost_sessions[i].load(.monotonic) });
++    }
++    std.debug.print("  lost sessions ended by EOF={d}, by reset={d}; out of order={d}\n", .{ stats.lost_by_eof.load(.monotonic), stats.lost_by_reset.load(.monotonic), stats.out_of_order.load(.monotonic) });
++    std.debug.print("  slow readers closed={d} after {d} bytes sent; follower events={d}, followers closed by the engine={d}; bad frames sent={d}; connects failed={d}\n", .{ stats.slow_closed.load(.monotonic), stats.slow_bytes_sent.load(.monotonic), stats.follower_events.load(.monotonic), stats.follower_closed_by_engine.load(.monotonic), stats.bad_frames_sent.load(.monotonic), stats.connect_failed.load(.monotonic) });
++    std.mem.sort(u64, latencies.items, {}, std.sort.asc(u64));
++    const L = latencies.items;
++    const pct = struct {
++        fn at(l: []const u64, q: usize) u64 {
++            if (l.len == 0) return 0;
++            return l[@min(l.len - 1, l.len * q / 100)] / std.time.ns_per_ms;
++        }
++    };
++    std.debug.print("  healthy opens refused (queue of connections full)={d}; bad frames refused by name={d}\n", .{ stats.healthy_open_refused.load(.monotonic), stats.bad_refused.load(.monotonic) });
++    std.debug.print("  healthy calls={d} failed={d} p50 {d} ms p90 {d} ms p99 {d} ms max {d} ms\n", .{ stats.healthy_calls.load(.monotonic), stats.healthy_fail.load(.monotonic), pct.at(L, 50), pct.at(L, 90), pct.at(L, 99), stats.healthy_max_ns.load(.monotonic) / std.time.ns_per_ms });
++    latencies.deinit(std.heap.c_allocator);
++    std.debug.print("  engine: accepted={d} refused_peers={d} closed_bad_frames={d} closed_slow={d} closed_idle={d} closed_followers={d} closed_oom={d} accepts_failed={d} turns={d} bytes_read={d}\n", .{
++        es.get(.accepted), es.get(.refused_peers), es.get(.closed_bad_frames), es.get(.closed_slow), es.get(.closed_idle), es.get(.closed_followers), es.get(.closed_out_of_memory), es.get(.accepts_failed), es.get(.turns), es.get(.bytes_read),
++    });
++    std.debug.print("  fds before={d} after={d}; peak RSS {d} KiB; engine leak={t}; wall {d} ms\n", .{ fds_before, fds_after, peakRssKb(), leak, (nowNs() -| t0) / std.time.ns_per_ms });
++    const f = failures.load(.acquire);
++    std.debug.print("RESULT {s}: {d} failures\n", .{ if (f == 0) "PASS" else "FAIL", f });
++    return if (f == 0) 0 else 1;
++}

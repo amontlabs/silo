@@ -1,0 +1,301 @@
+--- a/research/2026-11-29-jbd2-benchmark/observer/src/ext4.rs
++++ b/research/2026-11-29-jbd2-benchmark/observer/src/ext4.rs
+@@ -1,11 +1,18 @@
+ //! The parts of ext4 the observers read: the GPT partition, the geometry, inodes, extent trees
+ //! and directory blocks. Every rule the parser depends on is checked; a break is a `Refused`,
+-//! which the observers turn into a gap.
++//! which the observers turn into a gap. The bytes come from root inside the computer: every
++//! number is checked before it is used as a size, an index or a count, all arithmetic on them is
++//! checked, and every walk has a bound that does not come from the disk.
+ 
++use std::collections::HashSet;
+ use std::sync::Arc;
+ 
+ pub const BS: u64 = 4096;
+ pub type Blk = Arc<[u8]>;
++/// More groups than a 512 TiB filesystem of 32768-block groups has: refused, not read.
++pub const MAX_GROUPS: u64 = 1 << 22;
++/// Extents of one inode, and blocks of its extent tree, past which it is refused.
++pub const MAX_EXTENTS: usize = 1 << 22;
+ 
+ pub fn le16(b: &[u8], o: usize) -> u16 {
+     u16::from_le_bytes([b[o], b[o + 1]])
+@@ -32,23 +39,31 @@
+ /// The byte offset and size of the GPT partition named `label`.
+ pub fn gpt_partition(read: &dyn Fn(u64, usize) -> Vec<u8>, label: &str) -> R<(u64, u64)> {
+     let hdr = read(512, 92);
+-    if &hdr[0..8] != b"EFI PART" {
++    if hdr.len() < 92 || &hdr[0..8] != b"EFI PART" {
+         refuse!("no-gpt");
+     }
+-    let entries_lba = le64(&hdr, 72);
+     let n = le32(&hdr, 80) as usize;
+     let esz = le32(&hdr, 84) as usize;
++    let Some(entries) = le64(&hdr, 72).checked_mul(512) else { refuse!("gpt-entries") };
+     if !(128..=4096).contains(&esz) || n > 1024 {
+         refuse!("gpt-entries");
+     }
+-    let tbl = read(entries_lba * 512, n * esz);
++    let tbl = read(entries, n * esz);
++    if tbl.len() < n * esz {
++        refuse!("gpt-entries");
++    }
+     for i in 0..n {
+         let e = &tbl[i * esz..(i + 1) * esz];
+         let first = le64(e, 32);
+         let last = le64(e, 40);
+         let name: Vec<u16> = (0..36).map(|k| le16(e, 56 + 2 * k)).take_while(|c| *c != 0).collect();
+         if String::from_utf16_lossy(&name) == label && last >= first {
+-            return Ok((first * 512, (last - first + 1) * 512));
++            let off = first.checked_mul(512);
++            let len = (last - first).checked_add(1).and_then(|x| x.checked_mul(512));
++            match (off, len) {
++                (Some(o), Some(l)) if o.checked_add(l).is_some() => return Ok((o, l)),
++                _ => refuse!("gpt-partition-bounds"),
++            }
+         }
+     }
+     refuse!("no-partition {label}")
+@@ -91,12 +106,14 @@
+ }
+ 
+ impl Geo {
+-    /// `sb` is the 1024 bytes at byte 1024 of the filesystem; `block` reads a filesystem block.
++    /// `sb` is the 1024 bytes at byte 1024 of the filesystem; `block` reads a filesystem block
++    /// and refuses one past the end of the partition.
+     pub fn parse(sb: &[u8], block: &mut dyn FnMut(u64) -> R<Blk>) -> R<Geo> {
+-        if le16(sb, 56) != 0xEF53 {
++        if sb.len() < 1024 || le16(sb, 56) != 0xEF53 {
+             refuse!("not-ext4");
+         }
+-        if 1024u64 << le32(sb, 24) != BS {
++        // 1024 << 2 = 4096; compared before shifting, so no value overflows the shift.
++        if le32(sb, 24) != 2 {
+             refuse!("block-size");
+         }
+         let incompat = le32(sb, 0x60);
+@@ -123,22 +140,38 @@
+         let isize = if le32(sb, 76) >= 1 { le16(sb, 88) as u32 } else { 128 };
+         let first_data = le32(sb, 20) as u64;
+         let desc_size = if is64 { le16(sb, 0xFE) as u32 } else { 32 };
+-        if ipg == 0 || bpg == 0 || !(128..=4096).contains(&isize) || !isize.is_power_of_two() {
++        if !(128..=4096).contains(&isize) || !isize.is_power_of_two() {
+             refuse!("superblock");
+         }
+-        if is64 && !(64..=1024).contains(&desc_size) {
++        // As the kernel: a group's bitmaps fit one block, and a group's inodes fill whole blocks.
++        let per = BS as u32 / isize;
++        if !(8..=8 * BS as u32).contains(&bpg) || !(per..=8 * BS as u32).contains(&ipg) || ipg % per != 0 {
++            refuse!("superblock-group");
++        }
++        // A power of two, so a descriptor never straddles two blocks.
++        if is64 && (!(64..=1024).contains(&desc_size) || !desc_size.is_power_of_two()) {
+             refuse!("descriptor-size");
+         }
+-        let ngroups = ((blocks_count - first_data + bpg as u64 - 1) / bpg as u64) as u32;
+-        if inodes_count != ipg * ngroups {
++        if first_data >= blocks_count {
++            refuse!("superblock-first-block");
++        }
++        let ngroups = (blocks_count - first_data).div_ceil(bpg as u64);
++        if ngroups > MAX_GROUPS {
++            refuse!("superblock-groups {ngroups}");
++        }
++        let ngroups = ngroups as u32;
++        if inodes_count as u64 != ipg as u64 * ngroups as u64 {
+             refuse!("superblock-inodes");
+         }
++        // The last block the superblock claims must be inside the partition.
++        block(blocks_count - 1)?;
+         let csum_seed = if incompat & INCOMPAT_CSUM_SEED != 0 {
+             le32(sb, 0x270)
+         } else {
+             crate::jbd2::raw_crc(0xFFFF_FFFF, &sb[0x68..0x78])
+         };
+         let gdt_blocks = (ngroups as u64 * desc_size as u64).div_ceil(BS);
++        let itable_blocks = (ipg as u64 * isize as u64).div_ceil(BS);
+         let mut g = Geo {
+             blocks_count,
+             inodes_count,
+@@ -159,17 +192,33 @@
+             ibitmap: vec![],
+             itable_unused: vec![],
+             bg_flags: vec![],
+-            itable_blocks: (ipg as u64 * isize as u64).div_ceil(BS),
++            itable_blocks,
+             itable_sorted: vec![],
+         };
++        // Each descriptor block is read once; every block a descriptor names lies in the
++        // filesystem, so no later sum of them overflows.
++        let inside = |b: u64, n: u64| b >= first_data && b.checked_add(n).is_some_and(|e| e <= blocks_count);
++        let mut cur: Option<(u64, Blk)> = None;
+         for gi in 0..ngroups as u64 {
+             let off = gi * desc_size as u64;
+-            let b = block(first_data + 1 + off / BS)?;
++            let bn = first_data + 1 + off / BS;
++            if cur.as_ref().is_none_or(|(n, _)| *n != bn) {
++                let b = block(bn)?;
++                if b.len() != BS as usize {
++                    refuse!("block-size-read");
++                }
++                cur = Some((bn, b));
++            }
++            let b = &cur.as_ref().unwrap().1;
+             let d = &b[(off % BS) as usize..(off % BS) as usize + desc_size as usize];
+             let hi = |o: usize| if desc_size >= 64 { (le32(d, o) as u64) << 32 } else { 0 };
+-            g.bbitmap.push(le32(d, 0) as u64 | hi(0x20));
+-            g.ibitmap.push(le32(d, 4) as u64 | hi(0x24));
+-            g.itable.push(le32(d, 8) as u64 | hi(0x28));
++            let (bb, ib, it) = (le32(d, 0) as u64 | hi(0x20), le32(d, 4) as u64 | hi(0x24), le32(d, 8) as u64 | hi(0x28));
++            if !inside(bb, 1) || !inside(ib, 1) || !inside(it, itable_blocks) {
++                refuse!("group-descriptor {gi}");
++            }
++            g.bbitmap.push(bb);
++            g.ibitmap.push(ib);
++            g.itable.push(it);
+             g.bg_flags.push(le16(d, 0x12));
+             let unused_hi = if desc_size >= 64 { (le16(d, 0x32) as u32) << 16 } else { 0 };
+             g.itable_unused.push(le16(d, 0x1C) as u32 | unused_hi);
+@@ -187,8 +236,9 @@
+         }
+         let (start, group) = self.itable_sorted[i - 1];
+         if b < start + self.itable_blocks {
+-            let per = (BS / self.isize as u64) as u32;
+-            Some(group * self.ipg + ((b - start) as u32) * per + 1)
++            let per = BS / self.isize as u64;
++            let first = group as u64 * self.ipg as u64 + (b - start) * per + 1;
++            u32::try_from(first).ok().filter(|i| *i <= self.inodes_count)
+         } else {
+             None
+         }
+@@ -198,23 +248,30 @@
+         (BS / self.isize as u64) as u32
+     }
+ 
+-    pub fn inode_loc(&self, ino: u32) -> (u64, usize) {
++    /// The block holding inode `ino`'s record, and the record's offset in it.
++    pub fn inode_loc(&self, ino: u32) -> R<(u64, usize)> {
++        if ino == 0 || ino > self.inodes_count {
++            refuse!("inode-number {ino}");
++        }
+         let g = (ino - 1) / self.ipg;
+         let i = (ino - 1) % self.ipg;
+         let off = i as u64 * self.isize as u64;
+-        (self.itable[g as usize] + off / BS, (off % BS) as usize)
++        match self.itable.get(g as usize) {
++            Some(t) => Ok((t + off / BS, (off % BS) as usize)),
++            None => refuse!("inode-group {ino}"),
++        }
+     }
+ 
+     fn has_super(&self, g: u32) -> bool {
+         if !self.sparse_super || g <= 1 {
+             return true;
+         }
+-        for base in [3u32, 5, 7] {
++        for base in [3u64, 5, 7] {
+             let mut p = base;
+-            while p < g {
++            while p < g as u64 {
+                 p *= base;
+             }
+-            if p == g {
++            if p == g as u64 {
+                 return true;
+             }
+         }
+@@ -244,8 +301,8 @@
+     let mut out: Vec<(u64, u64)> = vec![];
+     for (s, l) in v {
+         if let Some(last) = out.last_mut() {
+-            if s <= last.0 + last.1 {
+-                last.1 = last.1.max(s + l - last.0);
++            if s <= last.0.saturating_add(last.1) {
++                last.1 = last.1.max(s.saturating_add(l) - last.0);
+                 continue;
+             }
+         }
+@@ -256,7 +313,7 @@
+ 
+ pub fn in_ranges(v: &[(u64, u64)], b: u64) -> bool {
+     let i = v.partition_point(|(s, _)| *s <= b);
+-    i > 0 && b < v[i - 1].0 + v[i - 1].1
++    i > 0 && b < v[i - 1].0.saturating_add(v[i - 1].1)
+ }
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+@@ -356,7 +413,9 @@
+ }
+ 
+ /// The extents of an inode, and the blocks of its extent tree. Fast symlinks and inline data
+-/// have none.
++/// have none. The tree is a tree: a block reached twice refuses it, so a few blocks shared by
++/// many index entries cannot make millions of extents. Extents come in logical order, never
++/// overlap and are never empty, as the kernel's ext4_valid_extent_entries requires.
+ pub fn extents(
+     ino: &Inode,
+     get: &mut dyn FnMut(u64) -> R<Blk>,
+@@ -375,26 +434,36 @@
+         }
+         refuse!("indirect-blocks");
+     }
+-    walk(&ino.iblock, None, get, out, tree, 6)
++    let mut w = Walk { seen: HashSet::new(), next_lblk: 0, from: out.len() };
++    walk(&ino.iblock, None, get, out, tree, &mut w, 6)
+ }
+ 
++struct Walk {
++    seen: HashSet<u64>,
++    /// The first logical block the next extent may start at.
++    next_lblk: u64,
++    from: usize,
++}
++
+ fn walk(
+     node: &[u8],
+     want_depth: Option<u16>,
+     get: &mut dyn FnMut(u64) -> R<Blk>,
+     out: &mut Vec<Extent>,
+     tree: &mut Vec<u64>,
++    w: &mut Walk,
+     budget: u32,
+ ) -> R<()> {
+     if budget == 0 {
+         refuse!("extent-depth");
+     }
+-    if le16(node, 0) != 0xF30A {
++    if node.len() < 12 || le16(node, 0) != 0xF30A {
+         refuse!("extent-magic");
+     }
+     let n = le16(node, 2) as usize;
++    let max = le16(node, 4) as usize;
+     let depth = le16(node, 6);
+-    if 12 + 12 * n > node.len() || want_depth.is_some_and(|d| d != depth) {
++    if n > max || 12 + 12 * max > node.len() || depth > 5 || want_depth.is_some_and(|d| d != depth) {
+         refuse!("extent-header");
+     }
+     for i in 0..n {
+@@ -402,13 +471,21 @@
+         if depth == 0 {
+             let raw = le16(e, 4) as u32;
+             let len = if raw > 32768 { raw - 32768 } else { raw };
++            let lblk = le32(e, 0);
+             let pblk = le32(e, 8) as u64 | (le16(e, 6) as u64) << 32;
+-            out.push(Extent { lblk: le32(e, 0), pblk, len });
++            if len == 0 || (lblk as u64) < w.next_lblk || out.len() - w.from >= MAX_EXTENTS {
++                refuse!("extent-order");
++            }
++            w.next_lblk = lblk as u64 + len as u64;
++            out.push(Extent { lblk, pblk, len });
+         } else {
+             let leaf = le32(e, 4) as u64 | (le16(e, 8) as u64) << 32;
++            if !w.seen.insert(leaf) || w.seen.len() > MAX_EXTENTS {
++                refuse!("extent-tree-loop {leaf}");
++            }
+             tree.push(leaf);
+             let child = get(leaf)?;
+-            walk(&child, Some(depth - 1), get, out, tree, budget - 1)?;
++            walk(&child, Some(depth - 1), get, out, tree, w, budget - 1)?;
+         }
+     }
+     Ok(())

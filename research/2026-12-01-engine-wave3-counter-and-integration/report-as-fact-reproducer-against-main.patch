@@ -1,0 +1,24 @@
+diff --git a/engine/src/recorder/recorder.zig b/engine/src/recorder/recorder.zig
+index 2a2a87da5..8bc1d9ec2 100644
+--- a/engine/src/recorder/recorder.zig
++++ b/engine/src/recorder/recorder.zig
+@@ -1220,3 +1220,19 @@ test "zeros past the head are a tail cut short, and zeros at or before it are da
+     }
+     try sim.expectNoLeaks();
+ }
++
++test "W3: a line a probe told is never stored as a fact" {
++    var sim: SimSys = .init(testing.allocator, .{});
++    defer sim.deinit();
++    sim.mkdirDurable("/rec");
++    const ops = sim.ops();
++    var scope = try Scope.openWithSys(testing.allocator, &ops, "/rec/c1", 1);
++    defer scope.close();
++    // A probe runs inside the computer: what it tells is a report (`words.json`). Nothing in
++    // `append` ties `is` to where the line comes from.
++    if (scope.append(t0, .fact, "agent_summary", .{ .outside = "probe" }, Numbered{ .n = 1 })) |_| {
++        try scope.commit();
++        std.debug.print("\nwritten: {s}\n", .{scope.last_line.?});
++        return error.TestUnexpectedResult;
++    } else |_| {}
++}

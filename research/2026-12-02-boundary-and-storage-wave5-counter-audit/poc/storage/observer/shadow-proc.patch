@@ -1,0 +1,231 @@
+--- a/research/2026-11-29-jbd2-benchmark/observer/src/shadow.rs
++++ b/research/2026-11-29-jbd2-benchmark/observer/src/shadow.rs
+@@ -73,6 +73,25 @@
+     bbitmap_group: HashMap<u64, u32>,
+     /// Files whose content a fact of this round already says changed.
+     content_said: HashSet<(u32, u32)>,
++}
++
++/// The longest path a fact or the export names, in bytes: Linux's PATH_MAX.
++pub const PATH_MAX: usize = 4096;
++
++/// Adds `name`, the name of inode `ino`, to the path of its directory. A path that would pass
++/// PATH_MAX starts again at that inode, as `<deep INO>`: no fact names a path that is not the
++/// file's, and what one path holds stays bounded whatever the depth, so the export and a
++/// comparison of two shadows cost memory in proportion to the number of names, not to its square.
++fn push_name(p: &mut Vec<u8>, name: &[u8], ino: u32) {
++    if p.len() + 1 + name.len() > PATH_MAX {
++        p.clear();
++        p.extend_from_slice(format!("<deep {ino}>").as_bytes());
++        return;
++    }
++    if p.as_slice() != b"/" {
++        p.push(b'/');
++    }
++    p.extend_from_slice(name);
+ }
+ 
+ impl Shadow {
+@@ -296,40 +315,36 @@
+         self.pending.len()
+     }
+ 
++    /// The path of `ino` from the root, as `push_name` builds it. A name missing on the way up,
++    /// or a directory met twice on it (a loop no filesystem the kernel wrote has), leaves the file
++    /// with no path from the root.
+     pub fn path(&self, ino: u32) -> Vec<u8> {
+-        let mut parts: Vec<&[u8]> = vec![];
++        let mut chain: Vec<(u32, &[u8])> = vec![];
++        // Directories met, kept once the walk is deeper than most trees are.
++        let mut seen = HashSet::new();
+         let mut cur = ino;
+-        let mut guard = 0;
+-        while cur != 2 && guard < 4096 {
+-            guard += 1;
++        while cur != 2 {
++            if chain.len() >= 256 && !seen.insert(cur) {
++                return format!("<orphan {ino}>").into_bytes();
++            }
+             match self.names_of.get(&cur).and_then(|v| v.first()) {
+                 Some((p, n)) => {
+-                    parts.push(n);
++                    chain.push((cur, n));
+                     cur = *p;
+                 }
+                 None => return format!("<orphan {ino}>").into_bytes(),
+             }
+         }
+-        let mut out = vec![];
+-        for p in parts.iter().rev() {
+-            out.push(b'/');
+-            out.extend_from_slice(p);
+-        }
+-        if out.is_empty() {
+-            out.push(b'/');
++        let mut out = b"/".to_vec();
++        for (i, n) in chain.iter().rev() {
++            push_name(&mut out, n, *i);
+         }
+         out
+     }
+ 
+-    fn entry_path(&self, dir: u32, name: &[u8]) -> Vec<u8> {
++    fn entry_path(&self, dir: u32, name: &[u8], ino: u32) -> Vec<u8> {
+         let mut p = self.path(dir);
+-        if p != b"/" {
+-            p.push(b'/');
+-        } else {
+-            p.clear();
+-            p.push(b'/');
+-        }
+-        p.extend_from_slice(name);
++        push_name(&mut p, name, ino);
+         p
+     }
+ 
+@@ -422,8 +437,14 @@
+                 let ob = old_dirs.get(ino).cloned().unwrap_or_default();
+                 if nb != ob {
+                     let e = dirs_touched.entry(*ino).or_default();
+-                    e.extend(nb.iter().filter(|x| !ob.contains(x)));
+-                    e.extend(ob.iter().filter(|x| !nb.contains(x)));
++                    if nb.is_empty() || ob.is_empty() {
++                        e.extend(nb.iter().chain(&ob));
++                    } else {
++                        // As sets: a directory can hold tens of thousands of blocks.
++                        let (ns, os): (HashSet<u64>, HashSet<u64>) = (nb.iter().copied().collect(), ob.iter().copied().collect());
++                        e.extend(nb.iter().filter(|x| !os.contains(x)));
++                        e.extend(ob.iter().filter(|x| !ns.contains(x)));
++                    }
+                 }
+             } else {
+                 // Freed: forget it; a directory loses all its blocks.
+@@ -447,6 +468,9 @@
+             blocks.dedup();
+             let live = self.inodes.get(&d).is_some_and(|n| n.rec.kind() == Kind::Dir);
+             let cur = if live { self.dir_blocks(d) } else { vec![] };
++            // Looked up once per block touched: as a set when that is more than a few.
++            let cur_set: Option<HashSet<u64>> = (blocks.len() > 8).then(|| cur.iter().copied().collect());
++            let in_cur = |b: &u64| cur_set.as_ref().map_or_else(|| cur.contains(b), |s| s.contains(b));
+             let dir = self.dirs.entry(d).or_default();
+             let mut old_ms: HashMap<(u32, Box<[u8]>), i32> = HashMap::new();
+             let mut ups = vec![];
+@@ -456,7 +480,7 @@
+                         *old_ms.entry((*i, n.clone())).or_default() -= 1;
+                     }
+                 }
+-                if cur.contains(&b) {
++                if in_cur(&b) {
+                     let data = self.blocks.get(&b).cloned();
+                     let Some(data) = data else { crate::refuse!("dir-block-unknown {b}") };
+                     let mut es = vec![];
+@@ -488,7 +512,7 @@
+             }
+         };
+         let removed_paths: Vec<Vec<u8>> =
+-            removed.iter().map(|(d, n, _)| self.entry_path(*d, n)).collect();
++            removed.iter().map(|(d, n, i)| self.entry_path(*d, n, *i)).collect();
+         // Paths before the transaction of inodes whose number may have gone to a new file.
+         let mut pre_paths: HashMap<u32, Vec<Vec<u8>>> = HashMap::new();
+         for (ino, before) in &old_recs {
+@@ -496,7 +520,7 @@
+             let now_gen = self.inodes.get(ino).map(|n| n.rec.generation);
+             if b.linked() && now_gen.is_some_and(|g| g != b.generation) {
+                 let names = self.names_of.get(ino).cloned().unwrap_or_default();
+-                pre_paths.insert(*ino, names.iter().map(|(d, n)| self.entry_path(*d, n)).collect());
++                pre_paths.insert(*ino, names.iter().map(|(d, n)| self.entry_path(*d, n, *ino)).collect());
+             }
+         }
+         let removed_ids: Vec<(u32, u32)> =
+@@ -547,7 +571,7 @@
+         let mut explained: HashSet<(u32, u32)> = HashSet::new();
+         for (d, n, i) in &added {
+             let id = (*i, gen_after(*i, self));
+-            let path = self.entry_path(*d, n);
++            let path = self.entry_path(*d, n, *i);
+             let node = self.inodes.get(i);
+             let kind = node.map(|n| n.rec.kind()).unwrap_or(Kind::Other);
+             if let Some(k) = (0..removed.len()).find(|k| !used_rem[*k] && removed_ids[*k] == id) {
+@@ -603,7 +627,7 @@
+                     facts.put(Fact::simple(src, "delete", old_id, Kind::Other, &path));
+                 }
+                 for (d, n) in names {
+-                    let path = self.entry_path(d, &n);
++                    let path = self.entry_path(d, &n, ino);
+                     facts.put(Fact::create(src, new_id, r.kind(), r.size, r.mode & 0o7777, &path));
+                 }
+                 self.content_said.insert(new_id);
+@@ -784,10 +808,7 @@
+             let Some(dir) = self.dirs.get(&d) else { continue };
+             for (name, ino) in &dir.names {
+                 let mut cp = p.clone();
+-                if cp != b"/" {
+-                    cp.push(b'/');
+-                }
+-                cp.extend_from_slice(name);
++                push_name(&mut cp, name, *ino);
+                 let Some(n) = self.inodes.get(ino) else { continue };
+                 let r = &n.rec;
+                 out.insert(cp.clone(), ((*ino, r.generation), r.kind(), r.size, r.mode & 0o7777));
+@@ -887,10 +908,7 @@
+             let Some(dir) = self.dirs.get(&d) else { continue };
+             for (name, ino) in &dir.names {
+                 let mut cp = p.clone();
+-                if cp != b"/" {
+-                    cp.push(b'/');
+-                }
+-                cp.extend_from_slice(name);
++                push_name(&mut cp, name, *ino);
+                 let Some(n) = self.inodes.get(ino) else {
+                     lines.push((cp.clone(), format!("{ino}\t?\tmissing\t0\t0\t")));
+                     continue;
+--- a/research/2026-11-29-jbd2-benchmark/observer/src/proc.rs
++++ b/research/2026-11-29-jbd2-benchmark/observer/src/proc.rs
+@@ -149,12 +149,26 @@
+             }
+             return;
+         }
+-        self.jcache.insert(pos, Blk::from(data));
++        if let Some(old) = self.jcache.insert(pos, Blk::from(data)) {
++            self.unstart(pos, &old);
++        }
+         if be32(data, 0) == MAGIC {
+             let seq = be32(data, 8);
+             self.seq_first.entry(seq).or_insert(pos);
+             if be32(data, 4) == 2 {
+                 self.commit(seq);
++            }
++        }
++    }
++
++    /// The block that was at journal position `pos` is no longer there: it no longer starts its
++    /// transaction. `seq_first` then names only blocks `jcache` holds, so it is no larger than
++    /// the journal, whatever sequence numbers the blocks written to it carry.
++    fn unstart(&mut self, pos: u32, old: &[u8]) {
++        if be32(old, 0) == MAGIC {
++            let s = be32(old, 8);
++            if self.seq_first.get(&s) == Some(&pos) {
++                self.seq_first.remove(&s);
+             }
+         }
+     }
+@@ -199,7 +213,9 @@
+             self.seq_first.pop_first();
+         }
+         for p in &t.positions {
+-            self.jcache.remove(p);
++            if let Some(old) = self.jcache.remove(p) {
++                self.unstart(*p, &old);
++            }
+         }
+         self.next_pos = Some(t.end);
+         if !self.stale {
+@@ -379,6 +395,8 @@
+         if self.obs.mode == Mode::Tap {
+             let s0 = self.sh.jsb.sequence;
+             self.jcache.retain(|_, b| be32(b, 0) != MAGIC || be32(b, 8).wrapping_sub(s0) < 1 << 30);
++            let jcache = &self.jcache;
++            self.seq_first.retain(|s, p| jcache.get(p).is_some_and(|b| be32(b, 0) == MAGIC && be32(b, 8) == *s));
+             self.next_seq = None;
+             self.next_pos = None;
+         }

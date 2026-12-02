@@ -1,0 +1,41 @@
+test
++- run test stderr
+
+[zstd guard, runs] coded 24681 B, value stored at byte 24 of it; cut: value_found; forwarded before the cut: 0 B; value in them as it is at byte null; a decoder reads 0 B of them
+
+[zstd guard, whole] coded 24681 B, value stored at byte 24 of it; cut: value_found; forwarded before the cut: 0 B; value in them as it is at byte null; a decoder reads 0 B of them
+
+[percent, runs] sent to the host: /v1/tiles?zoom=3&key=q7Yb%2F3kZ%2BRf0aN2u%2FVx8%2BLp1Hc4e%2FWm6%2BJt9Gs5Q0dE%3D
+  forwarded to the program: Location ...key=**********************************************************  (removals: 1)
+  decoded by the program: **********************************************************
+
+[percent, whole] sent to the host: /v1/tiles?zoom=3&key=q7Yb%2F3kZ%2BRf0aN2u%2FVx8%2BLp1Hc4e%2FWm6%2BJt9Gs5Q0dE%3D
+  forwarded to the program: Location ...key=**********************************************************  (removals: 1)
+  decoded by the program: **********************************************************
+
+[json escape, runs] forwarded: {"api_key":"***********************************************"} (removals: 1); a JSON reader gives ***********************************************
+
+[json escape, whole] forwarded: {"api_key":"***********************************************"} (removals: 1); a JSON reader gives ***********************************************
+
+[runs oracle] value  sk-ant-api03-DLtb9duV-EHLuHfGKLHyrayh1AAHYSzFg1VnQl1v
+              found  sk-ant-api03-????????????????????????????????????????  after 64 echoed guesses
+
+[two codings] the head is refused: TwoContentEncodings
+[record] line written: {"t":1796167941581,"computer":"c1","kind":"model","fact":"tool_input index=0 starts={\"password\":\"*************************************\"}"}  lines scrubbed: 1
+  the record read back holds: tool_input index=0 starts={"password":"*************************************"}
+failed command: /tmp/silo-boundary-wave3d/zc-poc/o/bb12d1419be91484c5c7a47cd3f43b7c/test --cache-dir=/tmp/silo-boundary-wave3d/zc-poc --seed=0x356bb6b0 --listen=-
+
+Build Summary: 7/7 steps succeeded; 15/15 tests passed
+test success
++- run test 11 pass (11 total) 397ms MaxRSS:9M
+|  +- compile test debug native success 2s MaxRSS:319M
+|     +- WriteFile success
+|     +- compile lib wave3d_codec debug native success 148ms MaxRSS:69M
+|     +- compile lib wave3d_codec debug native (reused)
++- run test 4 pass (4 total) 814ms MaxRSS:8M
+   +- compile test debug native success 1s MaxRSS:287M
+      +- WriteFile (reused)
+      +- compile lib wave3d_codec debug native (reused)
+      +- compile lib wave3d_codec debug native (reused)
+
+exit 0

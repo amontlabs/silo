@@ -1,0 +1,83 @@
+diff --git a/src/devices/src/virtio/block/device.rs b/src/devices/src/virtio/block/device.rs
+index d8562053..4d0aa705 100644
+--- a/src/devices/src/virtio/block/device.rs
++++ b/src/devices/src/virtio/block/device.rs
+@@ -199,26 +199,43 @@ impl DiskProperties {
+         Ok(answer)
+     }
+ 
+-    /// Gives the hook the bytes a write put at `offset`, read again from the guest's buffers.
+-    pub(crate) fn report_written(
++    /// Writes `len` bytes of the guest's buffers at `offset` and gives the hook exactly the bytes
++    /// written. Each piece of at most 1 MiB is copied once from guest memory into a buffer of this
++    /// thread, written to the disk from that buffer, and handed to the hook from the same buffer:
++    /// a guest that rewrites its buffers during the request changes only what is copied, never
++    /// what the hook is told; no other writer of the image can put its bytes in the hook's view;
++    /// and no host buffer is sized by a descriptor chain that names the same guest pages again
++    /// and again. Returns the bytes written. Pieces written before a failure have been reported.
++    pub(crate) fn write_reported(
+         &self,
+         offset: u64,
+         data: &mut super::super::descriptor_utils::Reader,
+         len: usize,
+-    ) -> Result<(), RequestError> {
++    ) -> Result<usize, RequestError> {
++        const PIECE: usize = 1 << 20;
+         thread_local! {
+             static BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+         }
+-        let Some(hook) = &self.write_hook else {
+-            return Ok(());
+-        };
+         BUF.with(|buf| {
+             let mut buf = buf.borrow_mut();
+-            buf.resize(len, 0);
+-            io::Read::read_exact(data, &mut buf[..len])
+-                .map_err(RequestError::ReadingFromDescriptor)?;
+-            hook.written(offset, &buf[..len]);
+-            Ok(())
++            buf.resize(PIECE.min(len), 0);
++            let mut done = 0;
++            while done < len {
++                let n = PIECE.min(len - done);
++                io::Read::read_exact(data, &mut buf[..n])
++                    .map_err(RequestError::ReadingFromDescriptor)?;
++                let at = offset + done as u64;
++                self.file
++                    .write()
++                    .unwrap()
++                    .write(&buf[..n], at)
++                    .map_err(RequestError::ReadingFromDescriptor)?;
++                if let Some(hook) = &self.write_hook {
++                    hook.written(at, &buf[..n]);
++                }
++                done += n;
++            }
++            Ok(len)
+         })
+     }
+ 
+diff --git a/src/devices/src/virtio/block/worker.rs b/src/devices/src/virtio/block/worker.rs
+index 2fcb5a57..90d23365 100644
+--- a/src/devices/src/virtio/block/worker.rs
++++ b/src/devices/src/virtio/block/worker.rs
+@@ -537,14 +537,12 @@ impl BlockWorker {
+                     disk.checked_range(request_header.sector, data_len as u64 / 512)?;
+                 let wants_bytes = disk.before_write(BlockChangeKind::Write, offset, len)?
+                     == BlockChangeAnswer::ProceedAndReport;
+-                let mut again = wants_bytes.then(|| reader.clone());
+-                let written = reader
+-                    .read_to_at(disk, data_len, offset)
+-                    .map_err(RequestError::ReadingFromDescriptor)?;
+-                if let Some(again) = again.as_mut() {
+-                    disk.report_written(offset, again, written)?;
++                if wants_bytes {
++                    return disk.write_reported(offset, reader, data_len);
+                 }
+-                Ok(written)
++                reader
++                    .read_to_at(disk, data_len, offset)
++                    .map_err(RequestError::ReadingFromDescriptor)
+             }
+             VIRTIO_BLK_T_FLUSH => match disk.cache_type() {
+                 CacheType::Writeback => {

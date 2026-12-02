@@ -1,0 +1,32 @@
+== fuzz5f-fixed-debug-shadow
+shadow iters    44250 ok    23859 refused    20391 panics 0 props 0 max_iter_ms 204 deepest_path 4 peak_mib 66 secs 60.0
+       distinct panic sites 0
+== fuzz5f-fixed-debug-tap
+       tap: 35004 transactions applied, 96820 commit blocks rejected, 35079 gaps over the run
+tap    iters    51315 ok    26866 refused    24449 panics 0 props 0 max_iter_ms 127 deepest_path 0 peak_mib 65 secs 60.0
+       distinct panic sites 0
+== fuzz5f-fixed-release-shadow
+shadow iters   507074 ok   273619 refused   233455 panics 0 props 0 max_iter_ms 116 deepest_path 4 peak_mib 66 secs 60.0
+       distinct panic sites 0
+== fuzz5f-fixed-release-tap
+       tap: 291168 transactions applied, 804015 commit blocks rejected, 292384 gaps over the run
+tap    iters   425325 ok   223298 refused   202027 panics 0 props 0 max_iter_ms 162 deepest_path 0 peak_mib 65 secs 60.0
+       distinct panic sites 0
+== fuzz5f-w3g-debug-shadow
+shadow iters    32938 ok    17694 refused    15244 panics 0 props 1 max_iter_ms 11954 deepest_path 4096 peak_mib 66 secs 66.0
+       first prop: path of 48: 18432 bytes
+       distinct panic sites 0
+== fuzz5f-w3g-debug-tap
+       tap: 22513 transactions applied, 62302 commit blocks rejected, 22471 gaps over the run
+tap    iters    32954 ok    17291 refused    15663 panics 0 props 15 max_iter_ms 442 deepest_path 0 peak_mib 65 secs 60.1
+       first prop: 4 transaction starts held for 13 blocks
+       distinct panic sites 0
+== fuzz5f-w3g-release-shadow
+shadow iters   442679 ok   239056 refused   203623 panics 0 props 24 max_iter_ms 594 deepest_path 4096 peak_mib 66 secs 60.5
+       first prop: path of 48: 18432 bytes
+       distinct panic sites 0
+== fuzz5f-w3g-release-tap
+       tap: 316251 transactions applied, 873131 commit blocks rejected, 317621 gaps over the run
+tap    iters   461775 ok   242532 refused   219243 panics 0 props 182 max_iter_ms 85 deepest_path 0 peak_mib 65 secs 60.0
+       first prop: 4 transaction starts held for 13 blocks
+       distinct panic sites 0

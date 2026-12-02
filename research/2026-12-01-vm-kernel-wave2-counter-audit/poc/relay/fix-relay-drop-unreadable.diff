@@ -1,0 +1,109 @@
+--- a/launcher/src/boundary.rs
++++ b/launcher/src/boundary.rs
+@@ -22,6 +22,8 @@
+     pub bytes_out: AtomicU64,
+     pub bytes_in: AtomicU64,
+     pub send_errors: AtomicU64,
++    /// Frames leaving the computer that the boundary could not read whole, and did not pass on.
++    pub dropped: AtomicU64,
+     last_error: Mutex<String>,
+     out: Mutex<Option<BufWriter<File>>>,
+     udp_seen: Mutex<HashSet<(Vec<u8>, u16, Vec<u8>, u16)>>,
+@@ -56,7 +58,10 @@
+                 if n != 4 || &buf[..4] != b"VFKT" {
+                     b2.frames_out.fetch_add(1, Relaxed);
+                     b2.bytes_out.fetch_add(n as u64, Relaxed);
+-                    b2.look(&buf[..n]);
++                    if !b2.look(&buf[..n]) {
++                        b2.dropped.fetch_add(1, Relaxed);
++                        continue;
++                    }
+                 }
+                 let _ = w2.send(&buf[..n]);
+             }
+@@ -93,24 +98,41 @@
+         }
+     }
+ 
+-    /// A frame leaving the computer: a line when it opens a connection.
+-    fn look(&self, f: &[u8]) {
++    /// A frame leaving the computer: a line when it opens a connection. Returns whether the frame
++    /// may go on to gvproxy. The boundary passes only what it reads whole, as gvproxy's stack will
++    /// read it: ARP; IPv4 that is not a fragment (gvproxy reassembles fragments, so a SYN cut where
++    /// its flags are not in the first piece would leave no line); IPv6 whose next header is TCP,
++    /// UDP or ICMPv6 itself (an extension header moves the transport header where this reader does
++    /// not look); and in both, a TCP or UDP header that is all there, inside the packet's length.
++    fn look(&self, f: &[u8]) -> bool {
+         if f.len() < 14 {
+-            return;
++            return false;
+         }
+         let et = u16::from_be_bytes([f[12], f[13]]);
+         let (proto, src, dst, l4): (u8, Vec<u8>, Vec<u8>, &[u8]) = match et {
++            0x0806 => return true,
+             0x0800 if f.len() >= 34 => {
+                 let ihl = ((f[14] & 0x0f) as usize) * 4;
+-                let frag = u16::from_be_bytes([f[20], f[21]]) & 0x1fff;
+-                if ihl < 20 || f.len() < 14 + ihl || frag != 0 {
+-                    return;
++                let total = u16::from_be_bytes([f[16], f[17]]) as usize;
++                // More fragments, or an offset: any piece of a fragmented packet.
++                let frag = u16::from_be_bytes([f[20], f[21]]) & 0x3fff;
++                if ihl < 20 || total < ihl || f.len() < 14 + total || frag != 0 {
++                    return false;
+                 }
+-                (f[23], f[26..30].to_vec(), f[30..34].to_vec(), &f[14 + ihl..])
++                (f[23], f[26..30].to_vec(), f[30..34].to_vec(), &f[14 + ihl..14 + total])
+             }
+-            0x86dd if f.len() >= 54 => (f[20], f[22..38].to_vec(), f[38..54].to_vec(), &f[54..]),
+-            _ => return,
++            0x86dd if f.len() >= 54 => {
++                let len = u16::from_be_bytes([f[18], f[19]]) as usize;
++                if !matches!(f[20], 6 | 17 | 58) || f.len() < 54 + len {
++                    return false;
++                }
++                (f[20], f[22..38].to_vec(), f[38..54].to_vec(), &f[54..54 + len])
++            }
++            _ => return false,
+         };
++        if (proto == 6 && l4.len() < 20) || (proto == 17 && l4.len() < 8) {
++            return false;
++        }
+         let show = |a: &[u8]| -> String {
+             if a.len() == 4 {
+                 Ipv4Addr::new(a[0], a[1], a[2], a[3]).to_string()
+@@ -121,10 +143,10 @@
+             }
+         };
+         match proto {
+-            6 if l4.len() >= 20 => {
++            6 => {
+                 let flags = l4[13];
+                 if flags & 0x02 == 0 || flags & 0x10 != 0 {
+-                    return;
++                    return true;
+                 }
+                 let sport = u16::from_be_bytes([l4[0], l4[1]]);
+                 let dport = u16::from_be_bytes([l4[2], l4[3]]);
+@@ -135,11 +157,11 @@
+                     show(&dst)
+                 ));
+             }
+-            17 if l4.len() >= 8 => {
++            17 => {
+                 let sport = u16::from_be_bytes([l4[0], l4[1]]);
+                 let dport = u16::from_be_bytes([l4[2], l4[3]]);
+                 if !self.udp_seen.lock().unwrap().insert((src.clone(), sport, dst.clone(), dport)) {
+-                    return;
++                    return true;
+                 }
+                 self.write(format!(
+                     "\"proto\":\"udp\",\"src\":\"{}\",\"sport\":{sport},\"dst\":\"{}\",\"dport\":{dport}",
+@@ -149,6 +171,7 @@
+             }
+             _ => {}
+         }
++        true
+     }
+ 
+     pub fn stats_json(&self) -> String {

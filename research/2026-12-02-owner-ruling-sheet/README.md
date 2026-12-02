@@ -10,8 +10,8 @@ What a build needs that asks no ruling is already in the plan: each entry the au
 section "Audit notes (December 2026)" in its notes, and `plan show <id>` prints it. Section 4 lists
 the features that carry one.
 
-The reports are still on their audit branches, not on `main`. Each is cited here by its folder
-under `research/`. The last section, "Where the reports are", gives the branch of each.
+All 41 reports have been brought onto `main` under `research/`. Each is cited here by its folder
+name; the last section, "Where the reports are", lists every folder and the branch it came from.
 
 How to read an item:
 
@@ -1039,7 +1039,7 @@ build must do and the cases that show why. The stage is from `plan/order.json`.
 
 ## Where the reports are
 
-Each folder is `research/<folder>/README.md` on its branch.
+Each folder is in `research/<folder>/README.md` on `main` (table records the audit branch it came from).
 
 | Folder | Branch |
 | --- | --- |

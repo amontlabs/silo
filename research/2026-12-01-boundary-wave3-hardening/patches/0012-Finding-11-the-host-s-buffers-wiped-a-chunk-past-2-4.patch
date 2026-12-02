@@ -1,0 +1,206 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wave3d <wave3d@localhost>
+Date: Wed, 2 Dec 2026 00:00:28 +0100
+Subject: [PATCH 12/14] Finding 11: the host's buffers wiped; a chunk past 2^40
+ refused; upstream TLS at security level 2 with no common-name fallback; at
+ most 256 connections at once and one deadline for a CONNECT head; a request
+ trailer searched for placeholders; the path's length recorded; leaf
+ certificates renewed a week before they end
+
+---
+ src/boundary.zig | 43 +++++++++++++++++++++++++++++++++++--------
+ src/c/tlsglue.c  |  7 ++++++-
+ src/http1.zig    | 14 ++++++++++++++
+ src/main.zig     | 20 +++++++++++++++++++-
+ 4 files changed, 74 insertions(+), 10 deletions(-)
+
+diff --git a/research/2026-11-30-boundary-tls-parsers-secrets/src/boundary.zig b/research/2026-11-30-boundary-tls-parsers-secrets/src/boundary.zig
+index 1aa9bad..8da97b1 100644
+--- a/research/2026-11-30-boundary-tls-parsers-secrets/src/boundary.zig
++++ b/research/2026-11-30-boundary-tls-parsers-secrets/src/boundary.zig
+@@ -53,7 +53,11 @@ const HostSet = struct {
+     names: []const []const u8,
+ };
+ 
+-const Leaf = struct { host: []u8, der: []u8 };
++const Leaf = struct { host: []u8, der: []u8, made: i64 };
++/// How long a certificate made for a host lives, and how long it is used: a new one is made a
++/// week before the old one ends, so a helper that runs for months never presents an expired one.
++const leaf_days = 30;
++const leaf_used_days = leaf_days - 7;
+ 
+ pub const Shared = struct {
+     gpa: std.mem.Allocator,
+@@ -169,14 +173,24 @@ pub const Shared = struct {
+     fn leafFor(self: *Shared, host: []const u8) ![]const u8 {
+         _ = c.pthread_mutex_lock(&self.leaves_mutex);
+         defer _ = c.pthread_mutex_unlock(&self.leaves_mutex);
+-        for (self.leaves.items) |leaf| {
+-            if (std.mem.eql(u8, leaf.host, host)) return leaf.der;
++        const now = @divTrunc(net.nowMs(), 1000);
++        for (self.leaves.items, 0..) |leaf, i| {
++            if (!std.mem.eql(u8, leaf.host, host)) continue;
++            if (now - leaf.made < leaf_used_days * 86400) return leaf.der;
++            // Old: a new one in its place. The old one may still be in use by a connection
++            // under way, and is kept, behind it, until the helper stops.
++            var serial: [16]u8 = undefined;
++            net.entropy(&serial);
++            const der = try mint.leafCertificate(self.gpa, &self.authority, self.leaf_key.public_key, host, serial, now, leaf_days);
++            try self.leaves.append(self.gpa, .{ .host = leaf.host, .der = leaf.der, .made = std.math.minInt(i64) });
++            self.leaves.items[i].der = der;
++            self.leaves.items[i].made = now;
++            return der;
+         }
+         var serial: [16]u8 = undefined;
+         net.entropy(&serial);
+-        const now = @divTrunc(net.nowMs(), 1000);
+-        const der = try mint.leafCertificate(self.gpa, &self.authority, self.leaf_key.public_key, host, serial, now, 30);
+-        try self.leaves.append(self.gpa, .{ .host = try self.gpa.dupe(u8, host), .der = der });
++        const der = try mint.leafCertificate(self.gpa, &self.authority, self.leaf_key.public_key, host, serial, now, leaf_days);
++        try self.leaves.append(self.gpa, .{ .host = try self.gpa.dupe(u8, host), .der = der, .made = now });
+         return der;
+     }
+ };
+@@ -221,10 +235,14 @@ fn readConnect(fd: net.Fd, name_buf: []u8, port: *u16) ?[]const u8 {
+     var s: net.Stream = .{ .fd = fd };
+     var buf: [4096]u8 = undefined;
+     var got: usize = 0;
++    // One deadline for the whole head, not one per byte.
++    const deadline = net.nowMs() + handshake_ms;
+     const end = while (true) {
+         if (got == buf.len) return null;
++        const left = deadline - net.nowMs();
++        if (left <= 0) return null;
+         // One byte at a time near the end, so nothing after the head is taken from the socket.
+-        const n = s.read(buf[got..][0..1], handshake_ms) catch return null;
++        const n = s.read(buf[got..][0..1], @intCast(left)) catch return null;
+         if (n == 0) return null;
+         got += n;
+         if (std.mem.endsWith(u8, buf[0..got], "\r\n\r\n")) break got;
+@@ -717,6 +735,9 @@ const Exchange = struct {
+         std.crypto.secureZero(u8, self.out);
+         std.crypto.secureZero(u8, self.scratch);
+         std.crypto.secureZero(u8, self.cbuf);
++        // And these held what hosts sent back, and its decoded copy: a value among it.
++        std.crypto.secureZero(u8, self.ubuf);
++        std.crypto.secureZero(u8, self.dscratch);
+         gpa.free(self.cbuf);
+         gpa.free(self.ubuf);
+         gpa.free(self.out);
+@@ -803,7 +824,9 @@ const Exchange = struct {
+         {
+             var path_buf: [300]u8 = undefined;
+             // The path as the program wrote it. A value swapped into it is not in this copy.
+-            self.note("\"request\",\"method\":\"{s}\",\"path\":\"{s}\",\"swaps\":{d},\"format\":\"{s}\"", .{ request.method.of(head), rec.esc(&path_buf, path), swapped.swaps().len, if (route) |r| r.format.name() else "" });
++            // Its length too: what is past the first 300 bytes is not in the record, and the
++            // record says how much there was.
++            self.note("\"request\",\"method\":\"{s}\",\"path\":\"{s}\",\"path_bytes\":{d},\"swaps\":{d},\"format\":\"{s}\"", .{ request.method.of(head), rec.esc(&path_buf, path), path.len, swapped.swaps().len, if (route) |r| r.format.name() else "" });
+         }
+         var out_head = swapped.head;
+         if (request.fields.upgrade_websocket and self.host_set != null) {
+@@ -927,6 +950,10 @@ const Exchange = struct {
+                     return error.Cut;
+                 };
+                 const bytes = rest.*[used..][0..seg.len];
++                // A placeholder in a request's trailer is noted as anywhere else.
++                if (seg.kind == .trailer) {
++                    if (self.detector) |*d| d.feed(bytes);
++                }
+                 if (seg.kind == .content and unread == null) {
+                     if (decoder) |*d| {
+                         d.feed(bytes, self.dscratch, &tee) catch |err| {
+diff --git a/research/2026-11-30-boundary-tls-parsers-secrets/src/c/tlsglue.c b/research/2026-11-30-boundary-tls-parsers-secrets/src/c/tlsglue.c
+index 6dc195a..9ed6ffd 100644
+--- a/research/2026-11-30-boundary-tls-parsers-secrets/src/c/tlsglue.c
++++ b/research/2026-11-30-boundary-tls-parsers-secrets/src/c/tlsglue.c
+@@ -152,6 +152,9 @@ stls_ctx *stls_ctx_new(int server, const char *roots_pem, int min_tls13, char *e
+     if (server) {
+         SSL_CTX_set_alpn_select_cb(ctx, alpn_select_cb, NULL);
+     } else {
++        // Hosts are held to keys and signatures of 112 bits of security at least: no RSA under
++        // 2048 bits, no SHA-1 signature.
++        SSL_CTX_set_security_level(ctx, 2);
+         // Only the roots of this one file. The library's default locations are never loaded.
+         if (!roots_pem || SSL_CTX_load_verify_locations(ctx, roots_pem, NULL) != 1) {
+             last_error_text(err, err_len);
+@@ -227,7 +230,9 @@ stls_conn *stls_client_new(stls_ctx *ctx, int fd, const char *host, const uint8_
+     stls_conn *c = conn_new(ctx, fd);
+     if (!c) return NULL;
+     X509_VERIFY_PARAM *param = SSL_get0_param(c->ssl);
+-    X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
++    // A certificate with no DNS name is not checked against its common name: the name must be
++    // a subject alternative name.
++    X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS | X509_CHECK_FLAG_NEVER_CHECK_SUBJECT);
+     // The name is checked through the verification parameters, the one call every library of the
+     // family has under the same name.
+     int ok = SSL_set_tlsext_host_name(c->ssl, host) == 1 && X509_VERIFY_PARAM_set1_host(param, host, strlen(host)) == 1;
+diff --git a/research/2026-11-30-boundary-tls-parsers-secrets/src/http1.zig b/research/2026-11-30-boundary-tls-parsers-secrets/src/http1.zig
+index 1a477ed..8d46ef7 100644
+--- a/research/2026-11-30-boundary-tls-parsers-secrets/src/http1.zig
++++ b/research/2026-11-30-boundary-tls-parsers-secrets/src/http1.zig
+@@ -15,6 +15,8 @@ const std = @import("std");
+ pub const head_max = 64 * 1024;
+ pub const headers_max = 128;
+ pub const trailer_max = 8 * 1024;
++/// The largest chunk read: 2^40 bytes, a terabyte.
++pub const chunk_max: u64 = 1 << 40;
+ 
+ pub const Span = struct {
+     start: u32,
+@@ -491,6 +493,9 @@ pub const Body = struct {
+                     if (b.digits == 16) return error.BadChunkSize;
+                     b.remaining = (b.remaining << 4) | d;
+                     b.digits += 1;
++                    // No chunk is larger than the boundary ever forwards: a reader that keeps a
++                    // size in 32 or 63 bits would see another body than this one.
++                    if (b.remaining > chunk_max) return error.BadChunkSize;
+                 }
+                 return .{ .kind = .framing, .len = in.len };
+             },
+@@ -699,3 +704,12 @@ test "a body with a length stops at its length" {
+     try testing.expectEqual(Segment{ .kind = .content, .len = 5 }, seg);
+     try testing.expect(b.done());
+ }
++
++test "a chunk larger than a terabyte is refused, as soon as its size says so" {
++    var b = Body.init(.chunked);
++    try std.testing.expectError(error.BadChunkSize, b.next("FFFFFFFFFFFFFFFF\r\n"));
++    var c = Body.init(.chunked);
++    try std.testing.expectError(error.BadChunkSize, c.next("10000000001\r\n"));
++    var ok = Body.init(.chunked);
++    _ = try ok.next("10000000000\r\n");
++}
+diff --git a/research/2026-11-30-boundary-tls-parsers-secrets/src/main.zig b/research/2026-11-30-boundary-tls-parsers-secrets/src/main.zig
+index 9a395c9..975ca88 100644
+--- a/research/2026-11-30-boundary-tls-parsers-secrets/src/main.zig
++++ b/research/2026-11-30-boundary-tls-parsers-secrets/src/main.zig
+@@ -141,10 +141,28 @@ const Listener = struct {
+     way: boundary.Way,
+ };
+ 
++/// Connections served at once, across both ways in. Each costs a thread with a 512 KiB stack
++/// and, once its encryption is ended, about 512 KiB of buffers and up to two decoders' windows:
++/// a computer must not be able to take its own helper's memory by opening connections. One past
++/// the limit is closed at once.
++const connections_max = 256;
++var connections: std.atomic.Value(u32) = .init(0);
++
++fn serveCounted(shared: *boundary.Shared, fd: net.Fd, way: boundary.Way) void {
++    defer _ = connections.fetchSub(1, .monotonic);
++    boundary.serve(shared, fd, way);
++}
++
+ fn acceptLoop(l: Listener) void {
+     while (true) {
+         const fd = net.accept(l.fd) orelse continue;
+-        const t = std.Thread.spawn(.{ .stack_size = 512 * 1024 }, boundary.serve, .{ l.shared, fd, l.way }) catch {
++        if (connections.fetchAdd(1, .monotonic) >= connections_max) {
++            _ = connections.fetchSub(1, .monotonic);
++            net.close(fd);
++            continue;
++        }
++        const t = std.Thread.spawn(.{ .stack_size = 512 * 1024 }, serveCounted, .{ l.shared, fd, l.way }) catch {
++            _ = connections.fetchSub(1, .monotonic);
+             net.close(fd);
+             continue;
+         };

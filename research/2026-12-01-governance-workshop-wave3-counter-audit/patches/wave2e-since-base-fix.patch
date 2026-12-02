@@ -1,0 +1,243 @@
+diff --git a/tools/plan/check/index.js b/tools/plan/check/index.js
+index 8a75b558f..c2351a649 100644
+--- a/tools/plan/check/index.js
++++ b/tools/plan/check/index.js
+@@ -641,6 +641,9 @@ function statementsOf(files, entries) {
+   return out;
+ }
+ 
++/** Two statements of `statementsOf` the owner's yes does not tell apart: the same list, ruled text and holder. */
++const sameStatement = (a, b) => a.list === b.list && a.text === b.text && a.holder === b.holder;
++
+ /** @param {Map<string, string>} files @returns {Map<string, { file: string, value: any }>} the entries that parse, by id */
+ function entriesOf(files) {
+   const out = new Map();
+@@ -673,18 +676,21 @@ function entriesOf(files) {
+  * A verdict by the agents on an entry the owner ever ruled on is refused too: `ownerRuledBefore(id)`
+  * says whether any commit of the merged history wrote the entry a verdict with no `by`. Null, a
+  * history that is not whole (a shallow or partial clone), refuses the verdict: it cannot be checked.
+- * - an entry that has a verdict in the merged plan and whose file is gone: a decided entry stays.
+- * - a statement of the lists added, moved, changed in what the owner's yes covers (a word's `word`
+- *   and `means`, a principle's `says` and `asks`, a property's `says`) or brought by another entry,
+- *   unless `statementsRuled.taken(id, list, item, holder)` says the owner's take of the entry that
+- *   adds it wrote it so; and one removed, unless `statementsRuled.removed(id, list)` says an
+- *   owner's take removed it.
++ * - an entry whose file is gone while it is decided: it has a verdict in the merged plan, in an
++ *   owner's take since the base (`ownerTakes`), or the owner ruled on it in the history
++ *   (`ownerRuledIds`). A decided entry stays; its file may move to another part.
++ * - a statement of the lists that is not as the owner's takes left it: the merged plan's statement,
++ *   unless an owner's take since the base (`ownerTakes`, parents first, each the plan before and
++ *   after it) added, changed, moved, gave to another entry or removed it, in which case as the
++ *   latest such take left it. What the owner's yes covers is compared: a word's `word` and
++ *   `means`, a principle's `says` and `asks`, a property's `says`, its list, and the entry whose
++ *   `adds` holds it.
+  * @param {Map<string, string>} files the plan as it is @param {Map<string, string>} baseFiles the merged plan
+  * @param {{ ruledByOwner?: (id: string, file: string, verdict?: string) => boolean, ownerRuledBefore?: (id: string) => boolean | null,
+- *   statementsRuled?: { taken: (id: string, list: string, item: any, holder: string) => boolean, removed: (id: string, list: string) => boolean } }} [options]
++ *   ownerRuledIds?: Set<string> | null, ownerTakes?: { before: Map<string, string>, after: Map<string, string> }[] }} [options]
+  * @returns {{ errors: Problem[] }}
+  */
+-export function checkChange(files, baseFiles, { ruledByOwner, ownerRuledBefore, statementsRuled } = {}) {
++export function checkChange(files, baseFiles, { ruledByOwner, ownerRuledBefore, ownerRuledIds, ownerTakes = [] } = {}) {
+   /** @type {Problem[]} */
+   const errors = [];
+   const base = entriesOf(baseFiles);
+@@ -730,28 +736,43 @@ export function checkChange(files, baseFiles, { ruledByOwner, ownerRuledBefore,
+   if (!base.size) return { errors };
+   // A decided entry stays in the plan: its file may move to another part, never go.
+   const present = new Set([...files.keys()].filter((name) => !isHidden(name)).map((name) => ENTRY_FILE.exec(name)).filter((match) => match && match[4] === 'json').map((match) => match[3]));
+-  for (const [id, { file, value }] of base) {
+-    if (!VERDICTS.includes(value.verdict) || present.has(id)) continue;
+-    errors.push({ file, field: '-', message: `"${id}" has the verdict ${value.verdict} in the merged plan, and its file is gone`, fix: `put the file back: a decided entry stays in the plan, and what it settled changes through a new decision that names ${id} in its replaces` });
+-  }
+-  // A statement is added, changed, moved or removed only by an owner's take.
++  /** @type {Map<string, string>} each decided entry, by id, and the file it was last seen in */
++  const decided = new Map();
++  for (const [id, { file, value }] of base) if (VERDICTS.includes(value.verdict)) decided.set(id, file);
++  for (const { after } of ownerTakes) for (const [id, { file, value }] of entriesOf(after)) if (VERDICTS.includes(value.verdict)) decided.set(id, file);
++  for (const id of ownerRuledIds ?? []) if (!decided.has(id)) decided.set(id, base.get(id)?.file ?? 'plan/');
++  for (const [id, file] of decided) {
++    if (present.has(id)) continue;
++    errors.push({ file, field: '-', message: `"${id}" is decided, and its file is gone`, fix: `put the file back: a decided entry stays in the plan, and what it settled changes through a new decision that names ${id} in its replaces` });
++  }
++  // A statement is as the owner's takes left it: the merged plan's, then each take since the base, in order.
+   const was = statementsOf(baseFiles, base);
++  for (const { before, after } of ownerTakes) {
++    const from = statementsOf(before, entriesOf(before));
++    const to = statementsOf(after, entriesOf(after));
++    for (const id of new Set([...from.keys(), ...to.keys()])) {
++      const a = from.get(id);
++      const b = to.get(id);
++      if (a && b && sameStatement(a, b)) continue;
++      if (b) was.set(id, b);
++      else was.delete(id);
++    }
++  }
+   const now = statementsOf(files, entriesOf(files));
+   const listed = (list) => `plan/${list}.json`;
+   for (const [id, statement] of now) {
+     const before = was.get(id);
+-    if (before && before.list === statement.list && before.text === statement.text && before.holder === statement.holder) continue;
+-    if (statement.holder !== undefined && statementsRuled?.taken(id, statement.list, statement.item, statement.holder)) continue;
++    if (before && sameStatement(before, statement)) continue;
+     errors.push({
+       file: listed(statement.list),
+       field: id,
+-      message: `"${id}" was ${before ? (before.list !== statement.list ? `moved from ${listed(before.list)}` : before.text !== statement.text ? 'changed' : `given to ${statement.holder ?? 'no entry'}`) : 'added'} by hand: no owner's take of the entry that adds it wrote it so`,
++      message: `"${id}" was ${before ? (before.list !== statement.list ? `moved from ${listed(before.list)}` : before.text !== statement.text ? 'changed' : `given to ${statement.holder ?? 'no entry'}`) : 'added'} by hand: it is not as the owner's takes left it`,
+       fix: "undo the edit: a statement is added, changed, moved or removed only by plan take of an entry that sets or removes it; a word's not, a principle's known_as and why, and a property's kind, from, check and at are edited in the list",
+     });
+   }
+   for (const [id, before] of was) {
+-    if (now.has(id) || statementsRuled?.removed(id, before.list)) continue;
+-    errors.push({ file: listed(before.list), field: id, message: `"${id}" was removed by hand: no owner's take removed it`, fix: 'put it back: a statement leaves its list only by plan take of an entry that removes it' });
++    if (now.has(id)) continue;
++    errors.push({ file: listed(before.list), field: id, message: `"${id}" was removed by hand: it is not as the owner's takes left it`, fix: 'put it back: a statement leaves its list only by plan take of an entry that removes it' });
+   }
+   return { errors };
+ }
+diff --git a/tools/plan/cli/main.js b/tools/plan/cli/main.js
+index 293911fbe..a7b996f5f 100644
+--- a/tools/plan/cli/main.js
++++ b/tools/plan/cli/main.js
+@@ -9,7 +9,7 @@ import { BYS } from '../model/names.js';
+ import { PlanError, parsePlan } from '../read/index.js';
+ import { drop, take, verdictSubject } from '../write/index.js';
+ import { Refused, UsageError, parseArgs } from './args.js';
+-import { baseFiles, existsIn, findRoot, git, planFiles, ownerRuledIn, ruledByOwner, statementsRuledIn, uncommitted, unwatched } from './repo.js';
++import { baseFiles, existsIn, findRoot, git, planFiles, ownerRuledIn, ownerTakesSince, ruledByOwner, uncommitted, unwatched } from './repo.js';
+ 
+ export const COMMANDS = [
+   { name: '', usage: 'plan', what: 'What is next: the first entry with no verdict, the features being built, those ready to build, the features that wait and for what.' },
+@@ -363,8 +363,10 @@ function check(ctx, argv) {
+   const files = planFiles(root);
+   const { errors, notes } = checkFiles(files, { exists: existsIn(root) });
+   const base = baseFiles(root);
+-  if (base) errors.push(...checkChange(files, base.files, { ruledByOwner: ruledByOwner(root, base.ref), ownerRuledBefore: ownerRuledIn(root, base.ref), statementsRuled: statementsRuledIn(root, base.ref) }).errors);
+-  else notes.push({ file: 'plan/', field: '-', message: 'no git base (origin/main or HEAD): entries changed under their verdict were not looked for', fix: 'run plan check in a git checkout' });
++  if (base) {
++    const ownerRuledBefore = ownerRuledIn(root, base.ref);
++    errors.push(...checkChange(files, base.files, { ruledByOwner: ruledByOwner(root, base.ref), ownerRuledBefore, ownerRuledIds: ownerRuledBefore.ids(), ownerTakes: ownerTakesSince(root, base.ref) }).errors);
++  } else notes.push({ file: 'plan/', field: '-', message: 'no git base (origin/main or HEAD): entries changed under their verdict were not looked for', fix: 'run plan check in a git checkout' });
+   if (flags.has('json')) ctx.out(JSON.stringify({ ok: errors.length === 0, errors, notes }, null, 2));
+   else {
+     for (const problem of errors) ctx.out(formatProblem(problem));
+@@ -408,7 +410,7 @@ function verdict(ctx, argv, kind) {
+   // The entry ruled on is left out: the verdict this commit records lifts the rule for it.
+   if (base) {
+     const owner = ruledByOwner(root, base.ref);
+-    const changed = checkChange(files, base.files, { ruledByOwner: (other, file, kindOf) => other === id || owner(other, file, kindOf), ownerRuledBefore, statementsRuled: statementsRuledIn(root, base.ref) }).errors;
++    const changed = checkChange(files, base.files, { ruledByOwner: (other, file, kindOf) => other === id || owner(other, file, kindOf), ownerRuledBefore, ownerRuledIds: ownerRuledBefore.ids(), ownerTakes: ownerTakesSince(root, base.ref) }).errors;
+     if (changed.length) throw refusal(`the plan fails the check against ${base.ref} (${changed.length} error${changed.length === 1 ? '' : 's'}); plan check lists them`, changed);
+   }
+ 
+diff --git a/tools/plan/cli/repo.js b/tools/plan/cli/repo.js
+index 5e61b1844..bf6a28f8d 100644
+--- a/tools/plan/cli/repo.js
++++ b/tools/plan/cli/repo.js
+@@ -3,7 +3,7 @@
+ import { execFileSync } from 'node:child_process';
+ import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
+ import { dirname, join, resolve, sep } from 'node:path';
+-import { ruledKeysDiffer, statementRuledText } from '../check/index.js';
++import { ruledKeysDiffer } from '../check/index.js';
+ import { HISTORY_ENV, ownerVerdicts, readVersions } from '../history/index.js';
+ import { ID_PATTERN } from '../model/names.js';
+ import { isHidden, loadDir, loadRef } from '../read/index.js';
+@@ -167,66 +167,48 @@ export function baseFiles(root) {
+  * whose `by` is not `agents`. The history is read once, on the first ask. The answer is null,
+  * unknown, when the history is not whole: a shallow or partial clone, HEAD or the base that cannot
+  * be read, or git failing. A verdict by the agents is never written or accepted on that.
+- * @param {string} root @param {string | undefined} ref the base @returns {(id: string) => boolean | null}
++ * `ids()` gives every such entry at once, or null on the same history.
++ * @param {string} root @param {string | undefined} ref the base
++ * @returns {((id: string) => boolean | null) & { ids: () => Set<string> | null }}
+  */
+ export const ownerRuledIn = (root, ref) => {
+   /** @type {Set<string> | null | undefined} */
+   let ids;
+-  return (id) => {
++  const read = () => {
+     if (ids === undefined) {
+       const versions = readVersions(root, [...new Set(['HEAD', ...(ref ? [ref] : [])])]);
+       ids = versions === null ? null : ownerVerdicts(versions);
+     }
+-    return ids === null ? null : ids.has(id);
++    return ids;
+   };
++  return Object.assign((/** @type {string} */ id) => {
++    const all = read();
++    return all === null ? null : all.has(id);
++  }, { ids: read });
+ };
+ 
+ /**
+- * The evidence that a statement of the lists is as an owner's take left it, since the base `ref`.
+- * - `taken(id, list, item, holder)`: the latest commit since the base named `Owner: take <holder>`,
+- *   where `holder` is the entry whose `adds` holds the statement, wrote it into `list` with the same
+- *   text the owner rules on (`statementRuledText`).
+- * - `removed(id, list)`: a commit since the base named `Owner: take <id of an entry>` took the
+- *   statement out of `list`: its first parent's list held it, and its own does not.
+- * On any merged branch, as `ruledByOwner` reads it. No such commit, or git failing: false.
++ * The plan before and after each commit since the base `ref` named `Owner: take <id>`, on any
++ * merged branch, parents before children: what each of the owner's takes changed in the lists.
++ * "Before" is the commit's first parent; a root commit's is empty. A plan that cannot be read at
++ * one of them, or git failing, gives no take, so every change since the base reads as made by hand.
+  * @param {string} root @param {string} ref the base
+- * @returns {{ taken: (id: string, list: string, item: any, holder: string) => boolean, removed: (id: string, list: string) => boolean }}
++ * @returns {{ commit: string, before: Map<string, string>, after: Map<string, string> }[]}
+  */
+-export const statementsRuledIn = (root, ref) => {
+-  /** @type {{ commit: string, subject: string }[] | undefined} */
+-  let takes;
+-  const ownerTakes = () => {
+-    takes ??= (git(root, ['log', '-z', '--date-order', '--format=%H %s', `${ref}..HEAD`]) ?? '').split('\0').filter(Boolean)
+-      .map((record) => ({ commit: record.slice(0, record.indexOf(' ')), subject: record.slice(record.indexOf(' ') + 1) }))
+-      .filter(({ subject }) => subject.startsWith('Owner: take ') && ID_PATTERN.test(subject.slice('Owner: take '.length)));
+-    return takes;
+-  };
+-  /** @type {Map<string, any[] | null>} */
+-  const lists = new Map();
+-  /** The list's items at a commit, or null when it has no such file or it does not parse. */
+-  const listAt = (commit, list) => {
+-    const key = `${commit}:plan/${list}.json`;
+-    if (!lists.has(key)) {
+-      let items = null;
+-      try {
+-        items = JSON.parse(git(root, ['cat-file', 'blob', key]) ?? 'null');
+-      } catch {
+-        items = null;
+-      }
+-      lists.set(key, Array.isArray(items) ? items : null);
++export function ownerTakesSince(root, ref) {
++  const log = git(root, ['log', '-z', '--reverse', '--topo-order', '--format=%H %P%x09%s', `${ref}..HEAD`]);
++  if (log === null) return [];
++  const takes = [];
++  for (const record of log.split('\0').filter(Boolean)) {
++    const tab = record.indexOf('\t');
++    const [commit, parent] = record.slice(0, tab).split(' ');
++    const subject = record.slice(tab + 1);
++    if (!subject.startsWith('Owner: take ') || !ID_PATTERN.test(subject.slice('Owner: take '.length))) continue;
++    try {
++      takes.push({ commit, before: parent ? loadRef(root, parent) : new Map(), after: loadRef(root, commit) });
++    } catch {
++      return [];
+     }
+-    return lists.get(key);
+-  };
+-  const find = (items, list, id) => (items ?? []).find((item) => statementRuledText(list, item)?.id === id);
+-  return {
+-    taken(id, list, item, holder) {
+-      const take = ownerTakes().find(({ subject }) => subject === `Owner: take ${holder}`);
+-      if (!take) return false;
+-      const wrote = find(listAt(take.commit, list), list, id);
+-      return wrote !== undefined && statementRuledText(list, wrote)?.text === statementRuledText(list, item)?.text;
+-    },
+-    removed(id, list) {
+-      return ownerTakes().some(({ commit }) => find(listAt(`${commit}^`, list), list, id) !== undefined && find(listAt(commit, list), list, id) === undefined);
+-    },
+-  };
+-};
++  }
++  return takes;
++}

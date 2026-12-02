@@ -1,0 +1,22 @@
+target        runs        seconds   runs a second
+guard           1000000       36.3        27555
+total 1000000 runs, seed 20261203: no failure, no leak
+       36.29 real        34.61 user         0.05 sys
+             3375104  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+                 383  page reclaims
+                   0  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   0  voluntary context switches
+                7850  involuntary context switches
+        575001641521  instructions retired
+        133951922203  cycles elapsed
+             2621848  peak memory footprint
+exit 0

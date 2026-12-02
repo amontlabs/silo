@@ -1,0 +1,217 @@
+--- a/research/2026-11-30-apfs-checkpoints-durability/launcher/src/delta.rs
++++ b/research/2026-11-30-apfs-checkpoints-durability/launcher/src/delta.rs
+@@ -18,6 +18,11 @@
+ //! entry are written; a call that fails anywhere, a full volume included, unmarks what it marked
+ //! and truncates both files back, and fails the guest's change. A power cut can still leave the
+ //! entries of the call it interrupted torn; the reader skips those, and only those.
++//!
++//! A checkpoint is dropped without a merge (`sweep`): the catalog records it dropped, its delta
++//! stays in the chain as a link, and the blocks of the link deltas that no kept checkpoint reads
++//! are freed with `F_PUNCHHOLE`. The index never changes, and a read checks only the entries it
++//! uses, so a punched entry is never read.
+ 
+ use std::fs::{File, OpenOptions};
+ use std::io;
+@@ -70,12 +75,29 @@
+ /// F_FULLFSYNC of a folder, so the names created or renamed in it are on the drive.
+ fn flush_dir(dir: &str) -> io::Result<()> {
+     let d = File::open(if dir.is_empty() { "." } else { dir })?;
+-    if unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&d), libc::F_FULLFSYNC) } != 0 {
++    full_flush(&d)
++}
++
++/// F_FULLFSYNC of a file. On APFS a write to a block a clone or a local snapshot shares is
++/// accepted, and its flush fails with ENOSPC on a full volume: only the flush says whether the
++/// write is on the drive.
++fn full_flush(f: &File) -> io::Result<()> {
++    if unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(f), libc::F_FULLFSYNC) } != 0 {
+         return Err(io::Error::last_os_error());
+     }
+     Ok(())
+ }
+ 
++/// F_PUNCHHOLE of the 4 KiB at `off`: its space is freed and it reads as zeroes. APFS takes only
++/// offsets and lengths that are multiples of 4 KiB, which every block of a delta's data is.
++fn punch(f: &File, off: u64) -> io::Result<()> {
++    let arg = libc::fpunchhole_t { fp_flags: 0, reserved: 0, fp_offset: off as libc::off_t, fp_length: BS as libc::off_t };
++    if unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(f), libc::F_PUNCHHOLE, &arg) } != 0 {
++        return Err(io::Error::last_os_error());
++    }
++    Ok(())
++}
++
+ pub struct Open {
+     pub name: String,
+     data: File,
+@@ -106,7 +128,15 @@
+                 return Err(e);
+             }
+         };
+-        flush_dir(dir)?;
++        // Both names on the drive, or neither: a request sent again must not find a delta whose
++        // moment never happened and take it for one that did.
++        if let Err(e) = flush_dir(dir) {
++            drop(data);
++            drop(idx);
++            let _ = std::fs::remove_file(path("data"));
++            let _ = std::fs::remove_file(path("idx"));
++            return Err(e);
++        }
+         Ok(Open {
+             name: name.to_string(),
+             data,
+@@ -138,9 +168,7 @@
+     pub fn seal(&self) -> io::Result<()> {
+         self.idx.write_all_at(&entry(SEAL, self.calls, self.idx_off / ENTRY as u64, 0, 0), self.idx_off)?;
+         for f in [&self.data, &self.idx] {
+-            if unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(f), libc::F_FULLFSYNC) } != 0 {
+-                return Err(io::Error::last_os_error());
+-            }
++                full_flush(f)?;
+         }
+         Ok(())
+     }
+@@ -463,16 +491,24 @@
+ /// `silo-ckpt restore LIVE OUT DELTA_k ... DELTA_n` (paths without extension, oldest first): OUT
+ /// becomes a clone of LIVE with each block taken from the oldest delta that holds it. OUT appears
+ /// only whole and flushed: it is built as `OUT.part`, flushed, renamed and its folder flushed. A
+-/// delta that fails its checks refuses the restore and leaves no OUT.
++/// delta that fails its checks refuses the restore and leaves no OUT; so does a folder flush that
++/// fails after the rename. Only the entry used for each block has its data checked: the entries
++/// it shadows may be punched (`sweep`).
+ pub fn restore(live: &str, out: &str, deltas: &[String]) -> io::Result<String> {
+     let part = format!("{out}.part");
+     let _ = std::fs::remove_file(&part);
+     crate::clonefile(live, &part)?;
+     match apply(&part, deltas) {
+         Ok(report) => {
+-            std::fs::rename(&part, out)?;
++            if let Err(e) = std::fs::rename(&part, out) {
++                let _ = std::fs::remove_file(&part);
++                return Err(e);
++            }
+             let dir = std::path::Path::new(out).parent().and_then(|p| p.to_str()).unwrap_or("");
+-            flush_dir(dir)?;
++            if let Err(e) = flush_dir(dir) {
++                let _ = std::fs::remove_file(out);
++                return Err(e);
++            }
+             Ok(report)
+         }
+         Err(e) => {
+@@ -528,6 +564,115 @@
+     ))
+ }
+ 
++/// One checkpoint of a computer's chain, oldest first, as the engine's catalog and its readers
++/// say: the delta opened at its moment (a path without extension), whether the catalog keeps it,
++/// and how many restores and forks read it now.
++pub struct Ckpt<'a> {
++    pub delta: &'a str,
++    pub kept: bool,
++    pub readers: u32,
++}
++
++/// What a sweep freed: (checkpoint, block) for each entry punched, and the checkpoints whose
++/// delta was unlinked.
++#[derive(Debug, Default, PartialEq, Eq)]
++pub struct Swept {
++    pub punched: Vec<(usize, u64)>,
++    pub unlinked: Vec<usize>,
++}
++
++/// Frees what no checkpoint read now reads, from the chain alone. The engine calls it after each
++/// drop and after each start, with what its catalog holds on the drive: the catalog records a
++/// checkpoint dropped, and flushes that record, before any sweep may free what it read; nothing
++/// starts reading a checkpoint the catalog records dropped. Doing it again frees nothing more and
++/// harms nothing, so a sweep cut short by a power cut or a full volume is finished by the next.
++///
++/// A checkpoint is read when the catalog keeps it or a restore or fork reads it now. Reading
++/// checkpoint k takes, for each block, the entry of the oldest delta at or after k that lists it.
++/// So:
++///
++/// - every delta older than the oldest checkpoint read is read by none, and is unlinked;
++/// - the entry of a delta d that is not read for block b is read by none when a delta from the
++///   nearest checkpoint read before d, included, up to d, excluded, lists b. Then that older
++///   entry is the one every checkpoint read at or before d takes, and d's is punched. "Some older
++///   delta lists b" is not enough: a checkpoint read between that delta and d takes d's entry.
++///
++/// An older entry counts only when its data reads back right: the last call of a delta that was
++/// never sealed may hold torn entries, which a read skips. The newest checkpoint is never
++/// dropped: its delta is the one the hook writes to.
++pub fn sweep(chain: &[Ckpt], disk_blocks: u64) -> io::Result<Swept> {
++    let read = |c: &Ckpt| c.kept || c.readers > 0;
++    if !chain.last().is_some_and(read) {
++        return Err(io::Error::new(io::ErrorKind::InvalidInput, "the newest checkpoint is never dropped"));
++    }
++    let oldest = chain.iter().position(read).unwrap_or(0);
++    let mut swept = Swept::default();
++    let mut dirs: Vec<String> = vec![];
++    for (i, c) in chain[..oldest].iter().enumerate() {
++        for ext in ["data", "idx"] {
++            match std::fs::remove_file(format!("{}.{ext}", c.delta)) {
++                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
++                _ => {}
++            }
++        }
++        let dir = std::path::Path::new(c.delta).parent().and_then(|p| p.to_str()).unwrap_or("").to_string();
++        if !dirs.contains(&dir) {
++            dirs.push(dir);
++        }
++        swept.unlinked.push(i);
++    }
++    for d in &dirs {
++        flush_dir(d)?;
++    }
++    // The blocks the deltas from the nearest checkpoint read up to the current one list.
++    let mut listed: std::collections::HashSet<u64> = Default::default();
++    let mut first_err: Option<io::Error> = None;
++    for i in oldest..chain.len() {
++        let c = &chain[i];
++        if read(c) {
++            listed.clear();
++        } else {
++            let data = OpenOptions::new().write(true).open(format!("{}.data", c.delta))?;
++            let mut punched = false;
++            for e in read_index(&std::fs::read(format!("{}.idx", c.delta))?, disk_blocks, data.metadata()?.len())? {
++                if e.off != ZERO && listed.contains(&e.block) {
++                    punch(&data, e.off)?;
++                    swept.punched.push((i, e.block));
++                    punched = true;
++                }
++            }
++            if punched {
++                if let Err(e) = full_flush(&data) {
++                    first_err.get_or_insert(e);
++                }
++            }
++        }
++        listed.extend(good_blocks(c.delta, disk_blocks)?);
++    }
++    match first_err {
++        Some(e) => Err(e),
++        None => Ok(swept),
++    }
++}
++
++/// The blocks a delta's entries give right: every entry, but one a read would skip as torn.
++fn good_blocks(delta: &str, disk_blocks: u64) -> io::Result<Vec<u64>> {
++    let data = File::open(format!("{delta}.data"))?;
++    let entries = read_index(&std::fs::read(format!("{delta}.idx"))?, disk_blocks, data.metadata()?.len())?;
++    let mut buf = vec![0u8; BS as usize];
++    let mut out = Vec::with_capacity(entries.len());
++    for e in entries {
++        if e.torn_ok && e.off != ZERO {
++            data.read_exact_at(&mut buf, e.off)?;
++            if crc32c::crc32c(&buf) != e.crc {
++                continue;
++            }
++        }
++        out.push(e.block);
++    }
++    Ok(out)
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;

@@ -1,0 +1,18 @@
+# server_oom_test on trial merges, macOS. The first two runs were filtered to it; the last is the whole `zig build test`.
+
+## fix/engine-dos-indexing (6e6ea6e28) + test/server-socket-oom-audit (fbe64973b)
+error: 'server_oom_test.test.the server on its socket, every allocation of every step failed, alone and with every one after it' failed:
+       read checkpoints.list (spike, allocation 0, 1 time(s)): memory_kept: with the step's connections gone, the engine holds 148 blocks, 145 before
+       read receipts.get (spike, allocation 0, 1 time(s)): memory_kept: with the step's connections gone, the engine holds 150 blocks, 148 before
+       half_closed (spike, allocation 0, 1 time(s)): memory_kept: with the step's connections gone, the engine holds 148 blocks, 145 before
+Build Summary: 53/55 steps succeeded (1 failed); 8/9 tests passed (1 failed)
+
+## chore/unify-engine-hardening (d06b90227) + test/server-socket-oom-audit (fbe64973b)
+Build Summary: 54/54 steps succeeded; 9/9 tests passed
+
+## this branch's second commit + the three branches
+error: 'server_oom_test.test.the server on its socket, every allocation of every step failed, alone and with every one after it' failed:
+       read checkpoints.list (spike, allocation 0, 1 time(s)): memory_kept: with the step's connections gone, the engine holds 148 blocks, 145 before
+       read receipts.get (spike, allocation 0, 1 time(s)): memory_kept: with the step's connections gone, the engine holds 150 blocks, 148 before
+       half_closed (spike, allocation 0, 1 time(s)): memory_kept: with the step's connections gone, the engine holds 148 blocks, 145 before
+Build Summary: 55/57 steps succeeded (1 failed); 498/500 tests passed (1 skipped, 1 failed)

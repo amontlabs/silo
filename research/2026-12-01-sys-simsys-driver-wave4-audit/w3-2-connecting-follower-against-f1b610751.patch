@@ -1,0 +1,212 @@
+diff --git a/engine/src/client/c.zig b/engine/src/client/c.zig
+index f0d7c1c..e3c7c96 100644
+--- a/engine/src/client/c.zig
++++ b/engine/src/client/c.zig
+@@ -85,6 +85,15 @@ const Entry = struct {
+     shown: ?*engine.core.projection.Follower = null,
+     /// Events were applied that the caller was not handed: the next follow says `RESYNC`.
+     owes_resync: bool = false,
++    /// The followers calls are making for this entry and have not set as `follower` yet, so
++    /// that a close wakes them while they connect. Guarded by `g.mutex`.
++    connecting: ?*Connecting = null,
++};
++
++/// A follower a call is making, listed in its entry while it connects.
++const Connecting = struct {
++    f: *Follower,
++    next: ?*Connecting = null,
+ };
+ 
+ const Global = struct {
+@@ -272,6 +281,10 @@ fn interrupt(e: *Entry) void {
+     // Read without the follower's lock, which a call may hold while it reads: the follower is
+     // set once, and freed only with the entry.
+     if (@atomicLoad(?*Follower, &e.follower, .acquire)) |f| f.cancel();
++    // A follower still connecting waits for the engine's welcome and its whole state, each up
++    // to the client's I/O time limit: it is woken too.
++    var it = e.connecting;
++    while (it) |n| : (it = n.next) n.f.cancel();
+ }
+ 
+ /// Closes `e`, taken out of the table: freed now if no call holds it, else when the last one
+@@ -287,6 +300,8 @@ fn closeEntry(e: *Entry) void {
+ }
+ 
+ fn destroyEntry(e: *Entry) void {
++    // A call making a follower holds the entry until it returns.
++    std.debug.assert(e.connecting == null);
+     if (e.follower) |f| f.close();
+     if (e.shown) |p| g.gpa.destroy(p);
+     e.client.close();
+@@ -634,7 +649,34 @@ fn followerOf(e: *Entry) (client_mod.Error || error{HandleClosed})!struct { f: *
+         if (e.follower) |f| return .{ .f = f, .made = false };
+     }
+     if (@atomicLoad(bool, &e.closed, .acquire)) return error.HandleClosed;
+-    const f = Follower.open(g.gpa, e.data, .{ .role = .app }) catch |err| {
++    const f = try Follower.create(g.gpa, e.data, .{ .role = .app });
++    // Listed in the entry before it connects, and until it connected: a close from here on
++    // cancels it, and the connection ends at once.
++    var node: Connecting = .{ .f = f };
++    {
++        g.mutex.lock();
++        defer g.mutex.unlock();
++        if (@atomicLoad(bool, &e.closed, .acquire)) {
++            f.close();
++            return error.HandleClosed;
++        }
++        node.next = e.connecting;
++        e.connecting = &node;
++    }
++    const connected = f.connect();
++    {
++        g.mutex.lock();
++        defer g.mutex.unlock();
++        var at = &e.connecting;
++        while (at.*) |n| : (at = &n.next) {
++            if (n == &node) {
++                at.* = n.next;
++                break;
++            }
++        }
++    }
++    connected catch |err| {
++        f.close();
+         if (@atomicLoad(bool, &e.closed, .acquire)) return error.HandleClosed;
+         return err;
+     };
+@@ -647,7 +689,8 @@ fn followerOf(e: *Entry) (client_mod.Error || error{HandleClosed})!struct { f: *
+     shown.resetTo(f.view());
+     e.follow_mutex.lock();
+     defer e.follow_mutex.unlock();
+-    // A close while the follower connected could not wake it: it is closed here instead.
++    // A close that came once the follower had connected found it no longer listed: it is
++    // closed here instead.
+     g.mutex.lock();
+     defer g.mutex.unlock();
+     if (@atomicLoad(bool, &e.closed, .acquire) or e.follower != null) {
+diff --git a/engine/src/client/client.zig b/engine/src/client/client.zig
+index 6ece419..99a870e 100644
+--- a/engine/src/client/client.zig
++++ b/engine/src/client/client.zig
+@@ -1083,6 +1083,15 @@ pub const Follower = struct {
+     pub const applied_max = 4 * per_message_max;
+ 
+     pub fn open(gpa: std.mem.Allocator, data: []const u8, opts: Options) Error!*Follower {
++        const self = try create(gpa, data, opts);
++        errdefer self.close();
++        try self.connect();
++        return self;
++    }
++
++    /// A follower that has not connected yet. `cancel` reaches it from here on: a cancel before
++    /// or during `connect` ends it at once.
++    pub fn create(gpa: std.mem.Allocator, data: []const u8, opts: Options) Error!*Follower {
+         const self = try gpa.create(Follower);
+         errdefer gpa.destroy(self);
+         self.* = .{
+@@ -1101,11 +1110,14 @@ pub const Follower = struct {
+         self.events = try gpa.create(api.Events);
+         errdefer gpa.destroy(self.events);
+         try self.applied.ensureTotalCapacityPrecise(gpa, applied_max);
+-        errdefer self.applied.deinit(gpa);
+-        try self.conn.open(self.path(), opts);
++        return self;
++    }
++
++    /// Connects, reads the whole state, and follows from its number.
++    pub fn connect(self: *Follower) Error!void {
++        try self.conn.open(self.path(), self.opts);
+         errdefer self.conn.close();
+         try self.resync();
+-        return self;
+     }
+ 
+     pub fn close(self: *Follower) void {
+diff --git a/engine/test/c_api_test.zig b/engine/test/c_api_test.zig
+index d97290b..73f30d4 100644
+--- a/engine/test/c_api_test.zig
++++ b/engine/test/c_api_test.zig
+@@ -2258,3 +2258,83 @@ fn everyFunction() !void {
+     engine_stopped = true;
+     try r.stop(gpa);
+ }
++
++/// A snapshot or a follow on its own thread: the first call of a handle, which makes its
++/// follower.
++const Connecting = struct {
++    handle: silo.SiloClient,
++    follow: bool,
++    status: silo.SiloStatus = undefined,
++    returned_ns: u64 = 0,
++
++    fn run(self: *Connecting) void {
++        if (self.follow) {
++            var f: silo.SiloFollow = undefined;
++            self.status = silo.silo_engine_follow(self.handle, -1, &f);
++            _ = silo.silo_buf_free(&f.events_json);
++        } else {
++            var out: silo.SiloBuf = .{ .ptr = null, .len = 0 };
++            self.status = silo.silo_engine_snapshot(self.handle, &out);
++            _ = silo.silo_buf_free(&out);
++        }
++        self.returned_ns = sys.tryAwakeNs() catch |err| switch (err) {
++            error.ClockFailed => std.math.maxInt(u64),
++        };
++    }
++};
++
++/// Takes the next connection on `listen_fd` and waits for its hello, which is never answered.
++fn helloFrom(listen_fd: sys.Fd) !sys.Fd {
++    try testing.expect(try io.socket.pollReadable(listen_fd, 5000));
++    const conn = (try io.socket.acceptNext(listen_fd)) orelse return error.TestUnexpectedResult;
++    errdefer sys.close(conn);
++    try testing.expect(try io.socket.pollReadable(conn, 5000));
++    return conn;
++}
++
++test "W3-2: a close wakes a snapshot, and a stop a follow, whose follower is still connecting" {
++    try begin();
++    var tmp = try support.TmpDir.make("c-connecting");
++    defer tmp.remove();
++    var mock: drivers.MockDriver = .{};
++    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
++    var a: silo.SiloClient = 0;
++    try expectOk(silo.silo_client_open(str(tmp.path()), &a));
++    var b: silo.SiloClient = 0;
++    try expectOk(silo.silo_client_open(str(tmp.path()), &b));
++    // In the engine's place, a socket that takes connections and never answers.
++    try r.stop(gpa);
++    var sock_buf: sys.PathBuf = undefined;
++    const listen_fd = try io.socket.listen(try loop.datadir.socketPathOf(&sock_buf, tmp.path()));
++    defer sys.close(listen_fd);
++
++    // The handle's first snapshot makes its follower: it connects, says hello, and waits for a
++    // welcome. A close on another thread wakes it.
++    var snap: Connecting = .{ .handle = a, .follow = false };
++    const t1 = try std.Thread.spawn(.{}, Connecting.run, .{&snap});
++    const conn1 = try helloFrom(listen_fd);
++    defer sys.close(conn1);
++    const closed_at = try sys.tryAwakeNs();
++    try expectOk(silo.silo_client_close(a));
++    t1.join();
++    const close_ms = (snap.returned_ns -| closed_at) / std.time.ns_per_ms;
++    try expectCode(@backingInt(silo.Code.handle_closed), snap.status);
++
++    // The handle's first follow makes its follower too. A stop of the whole library wakes it,
++    // and waits for it to return.
++    var fol: Connecting = .{ .handle = b, .follow = true };
++    const t2 = try std.Thread.spawn(.{}, Connecting.run, .{&fol});
++    const conn2 = try helloFrom(listen_fd);
++    defer sys.close(conn2);
++    const stopped_at = try sys.tryAwakeNs();
++    try expectCode(@backingInt(silo.Code.left_open), silo.silo_client_deinit());
++    const stop_ms = ((try sys.tryAwakeNs()) -| stopped_at) / std.time.ns_per_ms;
++    t2.join();
++    silo.useAllocator(null);
++    try testing.expect(fol.status.code != 0);
++
++    if (close_ms >= 1000 or stop_ms >= 1000) {
++        std.debug.print("W3-2: the snapshot returned {d} ms after the close, the stop took {d} ms\n", .{ close_ms, stop_ms });
++        return error.TestUnexpectedResult;
++    }
++}

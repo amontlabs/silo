@@ -1,0 +1,564 @@
+--- a/research/2026-11-30-apfs-checkpoints-durability/launcher/Cargo.toml
++++ b/research/2026-11-30-apfs-checkpoints-durability/launcher/Cargo.toml
+@@ -13,6 +13,7 @@
+ libkrun = { path = "libkrun-src/src/libkrun", features = ["blk", "net"] }
+ libc = "0.2"
+ hmac = "0.12"
++crc32c = "0.6"
+ sha2 = "0.10"
+ 
+ [profile.release]
+--- a/research/2026-11-30-apfs-checkpoints-durability/launcher/src/delta.rs
++++ b/research/2026-11-30-apfs-checkpoints-durability/launcher/src/delta.rs
+@@ -2,14 +2,22 @@
+ //!
+ //! A checkpoint's moment is a swap of the open delta, between two changes to the disk. After the
+ //! moment, the first change to each 4 KiB block copies the bytes the block held at the moment into
+-//! the open delta: `NAME.data` holds the old blocks one after another, `NAME.idx` one
+-//! `(block, offset in .data)` pair of little-endian u64 per block copied. Nothing is cloned while
+-//! the computer runs. Checkpoint k is read back as the live disk with the deltas k, k+1, ..., n
+-//! laid over it, the oldest winning for each block (`restore`).
++//! the open delta: `NAME.data` holds the old blocks one after another, `NAME.idx` one 32-byte entry
++//! per block copied: magic, the number of the hook call that wrote it, the block, its offset in
++//! `.data` (or `ZERO`), the CRC32C of the 4 KiB copied, and the CRC32C of the entry's first 28
++//! bytes. `seal` appends a footer entry that counts the entries before it. Checkpoint k is read
++//! back as the live disk with the deltas k, k+1, ..., n laid over it, the oldest winning for each
++//! block (`restore`).
+ //!
+ //! libkrun calls the hook on the device's one worker thread, before each write, write-zeroes and
+ //! discard, and no other change lands while it runs; so a block is copied before the first change
+ //! after the moment, and a change the hook has seen before the swap belongs to the next checkpoint.
++//!
++//! A hook call that copied ends with `F_BARRIERFSYNC` of `.data` and `.idx`, so the copy reaches
++//! the drive before the change it protects. A block is marked copied only once its data and its
++//! entry are written; a call that fails anywhere, a full volume included, unmarks what it marked
++//! and truncates both files back, and fails the guest's change. A power cut can still leave the
++//! entries of the call it interrupted torn; the reader skips those, and only those.
+ 
+ use std::fs::{File, OpenOptions};
+ use std::io;
+@@ -24,7 +32,50 @@
+ const CHUNK_BLOCKS: u64 = 1024; // 4 MiB per read when a long range is copied
+ /// The data offset of a block that held only zeroes: nothing is stored for it.
+ pub const ZERO: u64 = u64::MAX;
++const ENTRY: usize = 32;
++const MAGIC: u32 = u32::from_le_bytes(*b"SDX1");
++const SEAL: u32 = u32::from_le_bytes(*b"SDXS");
+ 
++fn le32(b: &[u8], o: usize) -> u32 {
++    u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
++}
++fn le64(b: &[u8], o: usize) -> u64 {
++    u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
++}
++
++fn entry(magic: u32, call: u32, block: u64, off: u64, crc: u32) -> [u8; ENTRY] {
++    let mut e = [0u8; ENTRY];
++    e[0..4].copy_from_slice(&magic.to_le_bytes());
++    e[4..8].copy_from_slice(&call.to_le_bytes());
++    e[8..16].copy_from_slice(&block.to_le_bytes());
++    e[16..24].copy_from_slice(&off.to_le_bytes());
++    e[24..28].copy_from_slice(&crc.to_le_bytes());
++    let c = crc32c::crc32c(&e[..28]);
++    e[28..32].copy_from_slice(&c.to_le_bytes());
++    e
++}
++
++fn damaged(why: String) -> io::Error {
++    io::Error::new(io::ErrorKind::InvalidData, format!("delta damaged: {why}"))
++}
++
++/// F_BARRIERFSYNC: the file's writes reach the drive before any I/O sent after it.
++fn barrier(f: &File) -> io::Result<()> {
++    if unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(f), libc::F_BARRIERFSYNC) } != 0 {
++        return Err(io::Error::last_os_error());
++    }
++    Ok(())
++}
++
++/// F_FULLFSYNC of a folder, so the names created or renamed in it are on the drive.
++fn flush_dir(dir: &str) -> io::Result<()> {
++    let d = File::open(if dir.is_empty() { "." } else { dir })?;
++    if unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&d), libc::F_FULLFSYNC) } != 0 {
++        return Err(io::Error::last_os_error());
++    }
++    Ok(())
++}
++
+ pub struct Open {
+     pub name: String,
+     data: File,
+@@ -34,23 +85,38 @@
+     pub data_blocks: u64,
+     data_off: u64,
+     idx_off: u64,
++    /// Hook calls that copied into this delta; each entry carries the number of its call.
++    calls: u32,
+     pub opened: Instant,
+ }
+ 
+ impl Open {
++    /// Creates `NAME.data` and `NAME.idx`, refusing with `AlreadyExists` when either is there: a
++    /// request sent again after a restart never empties a delta that already holds copies. The
++    /// folder is flushed so both names are on the drive before the moment swaps to them.
+     pub fn create(dir: &str, name: &str, disk_blocks: u64) -> io::Result<Open> {
+-        let mk = |ext: &str| {
+-            OpenOptions::new().create(true).truncate(true).read(true).write(true).open(format!("{dir}/{name}.{ext}"))
++        let path = |ext: &str| format!("{dir}/{name}.{ext}");
++        let mk = |ext: &str| OpenOptions::new().create_new(true).read(true).write(true).open(path(ext));
++        let data = mk("data")?;
++        let idx = match mk("idx") {
++            Ok(f) => f,
++            Err(e) => {
++                drop(data);
++                let _ = std::fs::remove_file(path("data"));
++                return Err(e);
++            }
+         };
++        flush_dir(dir)?;
+         Ok(Open {
+             name: name.to_string(),
+-            data: mk("data")?,
+-            idx: mk("idx")?,
++            data,
++            idx,
+             copied: vec![0u64; disk_blocks.div_ceil(64) as usize],
+             blocks: 0,
+             data_blocks: 0,
+             data_off: 0,
+             idx_off: 0,
++            calls: 0,
+             opened: Instant::now(),
+         })
+     }
+@@ -59,12 +125,18 @@
+         self.copied[(b / 64) as usize] & (1 << (b % 64)) != 0
+     }
+ 
+-    fn mark(&mut self, b: u64) {
+-        self.copied[(b / 64) as usize] |= 1 << (b % 64);
++    fn mark(&mut self, b: u64, on: bool) {
++        if on {
++            self.copied[(b / 64) as usize] |= 1 << (b % 64);
++        } else {
++            self.copied[(b / 64) as usize] &= !(1 << (b % 64));
++        }
+     }
+ 
+-    /// Flushes both files to the drive (F_FULLFSYNC), off the block thread.
++    /// Appends the footer, then flushes both files to the drive (F_FULLFSYNC), off the block
++    /// thread. A sealed delta is read strictly: any entry that fails its checks refuses it.
+     pub fn seal(&self) -> io::Result<()> {
++        self.idx.write_all_at(&entry(SEAL, self.calls, self.idx_off / ENTRY as u64, 0, 0), self.idx_off)?;
+         for f in [&self.data, &self.idx] {
+             if unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(f), libc::F_FULLFSYNC) } != 0 {
+                 return Err(io::Error::last_os_error());
+@@ -83,6 +155,7 @@
+     pub hist: [AtomicU64; 40],
+     pub cow_blocks: AtomicU64,
+     pub cow_ns: AtomicU64,
++    pub barriers: AtomicU64,
+     pub errors: AtomicU64,
+ }
+ 
+@@ -100,7 +173,32 @@
+         BlockChangeKind::Discard => 2,
+         #[allow(unreachable_patterns)]
+         _ => 0,
++    }
++}
++
++/// The block runs of first..=last that hold data, as SEEK_DATA and SEEK_HOLE report them. Only
++/// ENXIO (no data past this offset) ends the search; any other error copies the rest whole.
++fn data_runs(first: u64, last: u64, seek: &dyn Fn(u64, libc::c_int) -> io::Result<u64>) -> Vec<(u64, u64)> {
++    let end = (last + 1) * BS;
++    let mut off = first * BS;
++    let mut runs = vec![];
++    while off < end {
++        let d = match seek(off, libc::SEEK_DATA) {
++            Ok(d) => d,
++            Err(e) if e.raw_os_error() == Some(libc::ENXIO) => break,
++            Err(_) => {
++                runs.push((off / BS, last));
++                break;
++            }
++        };
++        if d >= end {
++            break;
++        }
++        let h = seek(d, libc::SEEK_HOLE).unwrap_or(end).min(end).max(d + 1);
++        runs.push((d / BS, (h - 1) / BS));
++        off = h.max(d + BS);
+     }
++    runs
+ }
+ 
+ impl Delta {
+@@ -110,32 +208,57 @@
+         Ok(Delta { disk, disk_blocks: len.div_ceil(BS), cur: Mutex::new(None), stats: Stats::default() })
+     }
+ 
++    /// One hook call: copies what first..=last needs, then fences the copies. On any error,
++    /// nothing this call marked stays marked and both files are as they were before it.
++    fn copy_call(&self, o: &mut Open, kind: BlockChangeKind, first: u64, last: u64) -> io::Result<()> {
++        let before = (o.data_off, o.idx_off, o.blocks, o.data_blocks);
++        let mut marked = vec![];
++        let mut r = self.copy_kind(o, kind, first, last, &mut marked);
++        if r.is_ok() && o.blocks > before.2 {
++            r = barrier(&o.data).and_then(|_| barrier(&o.idx));
++            self.stats.barriers.fetch_add(1, Relaxed);
++        }
++        match r {
++            Ok(()) => {
++                if o.blocks > before.2 {
++                    o.calls += 1;
++                }
++                Ok(())
++            }
++            Err(e) => {
++                for (a, z) in marked {
++                    for b in a..=z {
++                        o.mark(b, false);
++                    }
++                }
++                (o.data_off, o.idx_off, o.blocks, o.data_blocks) = before;
++                let _ = o.data.set_len(before.0);
++                let _ = o.idx.set_len(before.1);
++                Err(e)
++            }
++        }
++    }
++
+     /// Copies the old bytes of blocks first..=last not yet copied. A discard of a block the image
+     /// holds no space for (a hole) changes nothing the guest can read, so a discard copies only the
+     /// blocks inside data ranges. A block of zeroes is kept as an index entry with no data
+     /// (offset ZERO), so the holes a write fills cost no space.
+-    fn copy_kind(&self, o: &mut Open, kind: BlockChangeKind, first: u64, last: u64) -> io::Result<()> {
++    fn copy_kind(&self, o: &mut Open, kind: BlockChangeKind, first: u64, last: u64, marked: &mut Vec<(u64, u64)>) -> io::Result<()> {
+         if !matches!(kind, BlockChangeKind::Discard) {
+-            return self.copy_range(o, first, last);
++            return self.copy_range(o, first, last, marked);
+         }
+         let fd = std::os::fd::AsRawFd::as_raw_fd(&self.disk);
+-        let end = (last + 1) * BS;
+-        let mut off = first * BS;
+-        while off < end {
+-            let d = unsafe { libc::lseek(fd, off as i64, libc::SEEK_DATA) };
+-            if d < 0 || d as u64 >= end {
+-                break;
+-            }
+-            let h = unsafe { libc::lseek(fd, d, libc::SEEK_HOLE) };
+-            let h = if h < 0 { end } else { (h as u64).min(end) };
+-            let (a, z) = (d as u64 / BS, (h - 1) / BS);
+-            self.copy_range(o, a, z)?;
+-            off = h.max(d as u64 + BS);
++        let seek = |off: u64, whence: libc::c_int| {
++            let r = unsafe { libc::lseek(fd, off as i64, whence) };
++            if r < 0 { Err(io::Error::last_os_error()) } else { Ok(r as u64) }
++        };
++        for (a, z) in data_runs(first, last, &seek) {
++            self.copy_range(o, a, z, marked)?;
+         }
+         Ok(())
+     }
+ 
+-    fn copy_range(&self, o: &mut Open, first: u64, last: u64) -> io::Result<()> {
++    fn copy_range(&self, o: &mut Open, first: u64, last: u64, marked: &mut Vec<(u64, u64)>) -> io::Result<()> {
+         let mut b = first;
+         let mut buf = vec![0u8; (CHUNK_BLOCKS * BS) as usize];
+         while b <= last {
+@@ -153,27 +276,29 @@
+             let buf = &mut buf[..n * BS as usize];
+             let got = read_full(&self.disk, buf, b * BS)?;
+             buf[got..].fill(0);
+-            let mut ix = Vec::with_capacity(n * 16);
+-            let mut kept = 0u64;
++            let mut ix = Vec::with_capacity(n * ENTRY);
++            let (mut doff, mut kept) = (o.data_off, 0u64);
+             for i in 0..n {
+                 let blk = &buf[i * BS as usize..(i + 1) * BS as usize];
+-                let doff = if blk.iter().all(|&x| x == 0) {
+-                    ZERO
++                if blk.iter().all(|&x| x == 0) {
++                    ix.extend_from_slice(&entry(MAGIC, o.calls + 1, b + i as u64, ZERO, 0));
+                 } else {
+-                    let doff = o.data_off;
+                     o.data.write_all_at(blk, doff)?;
+-                    o.data_off += BS;
++                    ix.extend_from_slice(&entry(MAGIC, o.calls + 1, b + i as u64, doff, crc32c::crc32c(blk)));
++                    doff += BS;
+                     kept += 1;
+-                    doff
+-                };
+-                ix.extend_from_slice(&(b + i as u64).to_le_bytes());
+-                ix.extend_from_slice(&doff.to_le_bytes());
+-                o.mark(b + i as u64);
++                }
+             }
+-            o.data_blocks += kept;
+             o.idx.write_all_at(&ix, o.idx_off)?;
++            // Data and entries are written: only now are the blocks counted as copied.
++            o.data_off = doff;
+             o.idx_off += ix.len() as u64;
++            o.data_blocks += kept;
+             o.blocks += n as u64;
++            for i in b..=e {
++                o.mark(i, true);
++            }
++            marked.push((b, e));
+             self.stats.cow_blocks.fetch_add(n as u64, Relaxed);
+             self.stats.cow_ns.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+             b = e + 1;
+@@ -206,11 +331,19 @@
+             let mut g = self.cur.lock().unwrap();
+             lock_ns = t.elapsed().as_nanos() as u64;
+             if let Some(o) = g.as_mut() {
+-                let first = offset / BS;
+-                let last = ((offset + len - 1) / BS).min(self.disk_blocks - 1);
+-                let before = o.blocks;
+-                r = self.copy_kind(o, kind, first, last);
+-                copied = o.blocks - before;
++                match offset.checked_add(len - 1) {
++                    None => r = Err(io::Error::new(io::ErrorKind::InvalidInput, "range past u64")),
++                    Some(end) if self.disk_blocks > 0 => {
++                        let first = offset / BS;
++                        let last = (end / BS).min(self.disk_blocks - 1);
++                        if first <= last {
++                            let before = o.blocks;
++                            r = self.copy_call(o, kind, first, last);
++                            copied = o.blocks - before;
++                        }
++                    }
++                    Some(_) => {}
++                }
+             }
+         }
+         let ns = t.elapsed().as_nanos() as u64;
+@@ -240,6 +373,7 @@
+             hist: std::array::from_fn(|_| AtomicU64::new(0)),
+             cow_blocks: AtomicU64::new(0),
+             cow_ns: AtomicU64::new(0),
++            barriers: AtomicU64::new(0),
+             errors: AtomicU64::new(0),
+         }
+     }
+@@ -250,7 +384,7 @@
+         let a = |x: &AtomicU64| x.load(Relaxed);
+         let hist: Vec<String> = self.hist.iter().map(|x| a(x).to_string()).collect();
+         format!(
+-            "{{\"writes\":{},\"write_bytes\":{},\"zeroes\":{},\"zero_bytes\":{},\"discards\":{},\"discard_bytes\":{},\"hook_ns\":{},\"hook_max_ns\":{},\"cow_blocks\":{},\"cow_ns\":{},\"errors\":{},\"hist_log2ns\":[{}]}}",
++            "{{\"writes\":{},\"write_bytes\":{},\"zeroes\":{},\"zero_bytes\":{},\"discards\":{},\"discard_bytes\":{},\"hook_ns\":{},\"hook_max_ns\":{},\"cow_blocks\":{},\"cow_ns\":{},\"barriers\":{},\"errors\":{},\"hist_log2ns\":[{}]}}",
+             a(&self.calls[0]),
+             a(&self.bytes[0]),
+             a(&self.calls[1]),
+@@ -261,52 +395,191 @@
+             a(&self.hook_max_ns),
+             a(&self.cow_blocks),
+             a(&self.cow_ns),
++            a(&self.barriers),
+             a(&self.errors),
+             hist.join(",")
+         )
+     }
+ }
+ 
++/// An entry of an index, checked against the disk and the data file.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++struct Entry {
++    block: u64,
++    off: u64,
++    crc: u32,
++    /// Of the call a power cut may have interrupted: if its data does not match, it never
++    /// protected a change that landed, and it is skipped.
++    torn_ok: bool,
++}
++
++/// The entries of an index, in order. An entry that fails its own CRC, or a partial one at the
++/// end, is torn. A sealed delta has none; an open one may have them only among the entries of its
++/// last call, which a power cut interrupted before its barrier, so before the change it protected
++/// landed. Anything else (a whole entry naming a block past the disk, an offset past the data, a
++/// torn entry before a later call's) refuses the delta.
++fn read_index(idx: &[u8], disk_blocks: u64, data_len: u64) -> io::Result<Vec<Entry>> {
++    let mut whole = vec![];
++    let mut first_torn = None;
++    let mut sealed = false;
++    for (i, c) in idx.chunks(ENTRY).enumerate() {
++        let ok = c.len() == ENTRY && crc32c::crc32c(&c[..28]) == le32(c, 28);
++        let magic = if ok { le32(c, 0) } else { 0 };
++        if ok && magic == SEAL && !sealed {
++            if le64(c, 8) != i as u64 || (i + 1) * ENTRY != idx.len() {
++                return Err(damaged(format!("footer at entry {i}")));
++            }
++            sealed = true;
++        } else if ok && magic == MAGIC {
++            whole.push((i, le32(c, 4), le64(c, 8), le64(c, 16), le32(c, 24)));
++        } else {
++            first_torn.get_or_insert(i);
++        }
++    }
++    if sealed && first_torn.is_some() {
++        return Err(damaged(format!("sealed, torn entry {}", first_torn.unwrap())));
++    }
++    let last_call = whole.iter().map(|w| w.1).max().unwrap_or(0);
++    let mut out = Vec::with_capacity(whole.len());
++    for (i, call, block, off, crc) in whole {
++        if first_torn.is_some_and(|t| i > t) && call != last_call {
++            return Err(damaged(format!("entry {i} after a torn one")));
++        }
++        if block >= disk_blocks {
++            return Err(damaged(format!("entry {i} names block {block} of {disk_blocks}")));
++        }
++        let torn_ok = !sealed && call == last_call;
++        if off != ZERO && (off % BS != 0 || off.checked_add(BS).is_none_or(|e| e > data_len)) {
++            if torn_ok {
++                continue;
++            }
++            return Err(damaged(format!("entry {i} names data offset {off} of {data_len}")));
++        }
++        out.push(Entry { block, off, crc, torn_ok });
++    }
++    Ok(out)
++}
++
+ /// `silo-ckpt restore LIVE OUT DELTA_k ... DELTA_n` (paths without extension, oldest first): OUT
+-/// becomes a clone of LIVE with each block taken from the oldest delta that holds it.
++/// becomes a clone of LIVE with each block taken from the oldest delta that holds it. OUT appears
++/// only whole and flushed: it is built as `OUT.part`, flushed, renamed and its folder flushed. A
++/// delta that fails its checks refuses the restore and leaves no OUT.
+ pub fn restore(live: &str, out: &str, deltas: &[String]) -> io::Result<String> {
++    let part = format!("{out}.part");
++    let _ = std::fs::remove_file(&part);
++    crate::clonefile(live, &part)?;
++    match apply(&part, deltas) {
++        Ok(report) => {
++            std::fs::rename(&part, out)?;
++            let dir = std::path::Path::new(out).parent().and_then(|p| p.to_str()).unwrap_or("");
++            flush_dir(dir)?;
++            Ok(report)
++        }
++        Err(e) => {
++            let _ = std::fs::remove_file(&part);
++            Err(e)
++        }
++    }
++}
++
++fn apply(part: &str, deltas: &[String]) -> io::Result<String> {
+     let t0 = Instant::now();
+-    let _ = std::fs::remove_file(out);
+-    crate::clonefile(live, out)?;
+-    let t_clone = t0.elapsed();
+-    let f = OpenOptions::new().write(true).open(out)?;
+-    let blocks = f.metadata()?.len().div_ceil(BS);
++    let f = OpenOptions::new().write(true).open(part)?;
++    let len = f.metadata()?.len();
++    let blocks = len.div_ceil(BS);
+     let mut done = vec![0u64; blocks.div_ceil(64) as usize];
+-    let (mut written, mut skipped) = (0u64, 0u64);
++    let (mut written, mut skipped, mut torn) = (0u64, 0u64, 0u64);
+     let mut buf = vec![0u8; BS as usize];
+     for d in deltas {
+         let idx = std::fs::read(format!("{d}.idx"))?;
+         let data = File::open(format!("{d}.data"))?;
+-        for e in idx.chunks_exact(16) {
+-            let b = u64::from_le_bytes(e[..8].try_into().unwrap());
+-            let off = u64::from_le_bytes(e[8..].try_into().unwrap());
++        for e in read_index(&idx, blocks, data.metadata()?.len())? {
++            let b = e.block;
+             if done[(b / 64) as usize] & (1 << (b % 64)) != 0 {
+                 skipped += 1;
+                 continue;
+             }
+-            done[(b / 64) as usize] |= 1 << (b % 64);
+-            if off == ZERO {
++            if e.off == ZERO {
+                 buf.fill(0);
+             } else {
+-                data.read_exact_at(&mut buf, off)?;
++                data.read_exact_at(&mut buf, e.off)?;
++                if crc32c::crc32c(&buf) != e.crc {
++                    if e.torn_ok {
++                        torn += 1;
++                        continue;
++                    }
++                    return Err(damaged(format!("{d}: block {b} fails its CRC")));
++                }
+             }
+-            f.write_all_at(&buf, b * BS)?;
++            done[(b / 64) as usize] |= 1 << (b % 64);
++            // The last block of a disk whose size is not a multiple of 4 KiB is written in part.
++            let n = BS.min(len - b * BS) as usize;
++            f.write_all_at(&buf[..n], b * BS)?;
+             written += 1;
+         }
+     }
+-    let t_apply = t0.elapsed() - t_clone;
+     f.sync_all()?;
+     Ok(format!(
+-        "{{\"clone_ms\":{:.3},\"apply_ms\":{:.3},\"total_ms\":{:.3},\"blocks_written\":{},\"blocks_shadowed\":{}}}",
+-        t_clone.as_secs_f64() * 1e3,
+-        t_apply.as_secs_f64() * 1e3,
++        "{{\"total_ms\":{:.3},\"blocks_written\":{},\"blocks_shadowed\":{},\"entries_torn\":{}}}",
+         t0.elapsed().as_secs_f64() * 1e3,
+         written,
+-        skipped
++        skipped,
++        torn
+     ))
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn idx(entries: &[[u8; ENTRY]]) -> Vec<u8> {
++        entries.concat()
++    }
++
++    #[test]
++    fn a_seek_error_other_than_enxio_copies_the_rest_whole() {
++        let eio = |_: u64, _: libc::c_int| -> io::Result<u64> { Err(io::Error::from_raw_os_error(libc::EIO)) };
++        assert_eq!(data_runs(3, 9, &eio), vec![(3, 9)]);
++        let enxio = |_: u64, _: libc::c_int| -> io::Result<u64> { Err(io::Error::from_raw_os_error(libc::ENXIO)) };
++        assert_eq!(data_runs(3, 9, &enxio), vec![]);
++    }
++
++    #[test]
++    fn a_hole_that_seeks_backwards_still_progresses() {
++        // SEEK_HOLE answering at or before the data: one block is copied and the walk goes on.
++        let seek = |off: u64, w: libc::c_int| -> io::Result<u64> { Ok(if w == libc::SEEK_DATA { off } else { 0 }) };
++        assert_eq!(data_runs(0, 2, &seek), vec![(0, 0), (1, 1), (2, 2)]);
++    }
++
++    #[test]
++    fn whole_entries_that_lie_refuse_the_delta() {
++        let past_disk = idx(&[entry(MAGIC, 1, 100, ZERO, 0)]);
++        assert!(read_index(&past_disk, 16, 0).is_err());
++        let past_data = idx(&[entry(MAGIC, 1, 1, 0, 0), entry(MAGIC, 2, 2, 0, 0)]);
++        assert!(read_index(&past_data, 16, 0).is_err(), "call 1 is not the last: its data must be there");
++        let unaligned = idx(&[entry(MAGIC, 1, 1, 7, 0), entry(MAGIC, 2, 2, ZERO, 0)]);
++        assert!(read_index(&unaligned, 16, 8192).is_err());
++    }
++
++    #[test]
++    fn a_torn_tail_is_skipped_and_a_torn_middle_refused() {
++        let good = entry(MAGIC, 1, 3, ZERO, 0);
++        let tail = [good.to_vec(), vec![0u8; ENTRY], vec![0u8; 5]].concat();
++        assert_eq!(read_index(&tail, 16, 0).unwrap().len(), 1);
++        let middle = [vec![0u8; ENTRY], entry(MAGIC, 1, 3, ZERO, 0).to_vec(), entry(MAGIC, 2, 4, ZERO, 0).to_vec()].concat();
++        assert!(read_index(&middle, 16, 0).is_err());
++        // Within the last call, a whole entry after a torn one is kept.
++        let last = [entry(MAGIC, 2, 3, ZERO, 0).to_vec(), vec![0u8; ENTRY], entry(MAGIC, 2, 4, ZERO, 0).to_vec()].concat();
++        assert_eq!(read_index(&last, 16, 0).unwrap().len(), 2);
++    }
++
++    #[test]
++    fn a_sealed_delta_tolerates_nothing() {
++        let sealed = idx(&[entry(MAGIC, 1, 3, ZERO, 0), entry(SEAL, 1, 1, 0, 0)]);
++        assert_eq!(read_index(&sealed, 16, 0).unwrap().len(), 1);
++        let torn = [entry(MAGIC, 1, 3, ZERO, 0).to_vec(), vec![0u8; ENTRY], entry(SEAL, 1, 2, 0, 0).to_vec()].concat();
++        assert!(read_index(&torn, 16, 0).is_err());
++        let wrong_count = idx(&[entry(MAGIC, 1, 3, ZERO, 0), entry(SEAL, 1, 5, 0, 0)]);
++        assert!(read_index(&wrong_count, 16, 0).is_err());
++    }
++}

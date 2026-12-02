@@ -1,0 +1,2 @@
+vault.appearsIn, 300 strings of 200 bytes          94.2 ms       0.00 MiB  
+vault.redact, 64 KiB of one letter                 25.7 ms       0.00 MiB  

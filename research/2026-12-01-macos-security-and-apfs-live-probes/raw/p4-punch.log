@@ -1,0 +1,30 @@
+=== RAM disk (32 MiB APFS), 12 MiB file
+file of 12 MiB: allocated 12288 KiB, volume free 19824 KiB
+  punch off=0         len=512    -> Invalid argument       allocated change 0 bytes
+  punch off=512       len=4096   -> Invalid argument       allocated change 0 bytes
+  punch off=1024      len=1024   -> Invalid argument       allocated change 0 bytes
+  punch off=2048      len=2048   -> Invalid argument       allocated change 0 bytes
+  punch off=4096      len=2048   -> Invalid argument       allocated change 0 bytes
+  punch off=4608      len=4096   -> Invalid argument       allocated change 0 bytes
+  punch off=8192      len=4096   -> ok                     allocated change -4096 bytes
+  punch off=16384     len=8192   -> ok                     allocated change -8192 bytes
+  punch off=12578816  len=8192   -> ok                     allocated change -4096 bytes
+after clonefile: original 12288 KiB, clone 12288 KiB, volume free change 0 KiB
+punched half of the clone (1536 holes, 0 failed, 3.0 us each): clone 6144 KiB, volume free change -264 KiB
+punched the same half of the original (8.2 us each): original 6144 KiB, volume free change 5992 KiB before the flush, 6012 KiB after
+original's size stays 12582912 bytes; a punched block reads as zeroes: yes
+=== Data volume (/tmp, FileVault NVMe), 64 MiB file
+file of 64 MiB: allocated 65536 KiB, volume free 86869208 KiB
+  punch off=0         len=512    -> Invalid argument       allocated change 0 bytes
+  punch off=512       len=4096   -> Invalid argument       allocated change 0 bytes
+  punch off=1024      len=1024   -> Invalid argument       allocated change 0 bytes
+  punch off=2048      len=2048   -> Invalid argument       allocated change 0 bytes
+  punch off=4096      len=2048   -> Invalid argument       allocated change 0 bytes
+  punch off=4608      len=4096   -> Invalid argument       allocated change 0 bytes
+  punch off=8192      len=4096   -> ok                     allocated change -4096 bytes
+  punch off=16384     len=8192   -> ok                     allocated change -8192 bytes
+  punch off=67104768  len=8192   -> ok                     allocated change -4096 bytes
+after clonefile: original 65536 KiB, clone 65536 KiB, volume free change -224 KiB
+punched half of the clone (8192 holes, 0 failed, 82.3 us each): clone 32768 KiB, volume free change -10176 KiB
+punched the same half of the original (128.3 us each): original 32768 KiB, volume free change -9840 KiB before the flush, -10732 KiB after
+original's size stays 67108864 bytes; a punched block reads as zeroes: yes

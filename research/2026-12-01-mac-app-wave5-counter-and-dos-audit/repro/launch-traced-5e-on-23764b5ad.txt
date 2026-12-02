@@ -1,0 +1,27 @@
+PASS  --data <work>/l1 (a chain of links to the owner's absent data) is refused: launch-traced.sh: --data <work>/l1 is a symbolic link to <work>/l2, which does not exist: give a folder, or a new name
+PASS  --data <work>/l0 (a chain of links to the owner's absent data) is refused: launch-traced.sh: --data <work>/l0 is a symbolic link to <work>/l1, which does not exist: give a folder, or a new name
+PASS  --data <work>/home/Library/Application Support/rel (a chain of links to the owner's absent data) is refused: launch-traced.sh: --data <work>/home/Library/Application Support/rel is a symbolic link to ../Silo, which does not exist: give a folder, or a new name
+PASS  --data <work>/as/Silo is refused: launch-traced.sh: --engine mock never runs on the owner's data, and --data <work>/home/Library/Application Support/Silo is in <work>/home/Library/Application Support/Silo
+PASS  --data <work>/as/SILO is refused: launch-traced.sh: --engine mock never runs on the owner's data, and --data <work>/home/Library/Application Support/SILO is in <work>/home/Library/Application Support/Silo
+PASS  --data <work>/as/./Silo is refused: launch-traced.sh: --engine mock never runs on the owner's data, and --data <work>/home/Library/Application Support/Silo is in <work>/home/Library/Application Support/Silo
+PASS  --data <work>/as/x/../Silo is refused: launch-traced.sh: --data <work>/as/x/../Silo: its parent <work>/as/x/.. does not exist
+PASS  --data <work>/uni/ſilo when $SILO_DATA is <work>/uni/Silo is refused: launch-traced.sh: --engine mock never runs on the owner's data, and --data <work>/uni/ſilo is in <work>/uni/Silo
+PASS  --data <work>/uni/STRASSE when $SILO_DATA is <work>/uni/Straße is refused: launch-traced.sh: --engine mock never runs on the owner's data, and --data <work>/uni/STRASSE is in <work>/uni/Straße
+PASS  --data <work>/uni/Straẞe when $SILO_DATA is <work>/uni/Straße is refused: launch-traced.sh: --engine mock never runs on the owner's data, and --data <work>/uni/Straẞe is in <work>/uni/Straße
+PASS  --data <work>/uni/i̇x when $SILO_DATA is <work>/uni/İx is refused: launch-traced.sh: --engine mock never runs on the owner's data, and --data <work>/uni/i̇x is in <work>/uni/İx
+PASS  --data <work>/uni/Kelvin when $SILO_DATA is <work>/uni/Kelvin is refused: launch-traced.sh: --engine mock never runs on the owner's data, and --data <work>/uni/Kelvin is in <work>/uni/Kelvin
+PASS  --data under the owner's absent data with a byte that is not UTF-8 is refused: launch-traced.sh: --data <work>/home/Library/Application Support/Silo/x�: its parent <work>/home/Library/Application Support/Silo does not exist
+PASS  --data <owner's absent data>\n is refused: launch-traced.sh: --engine mock never runs on the owner's data, and --data <work>/home/Library/Application Support/Silo is in <work>/home/Library/Application Support/Silo
+PASS  --trace-file through a link to the owner's data is refused: launch-traced.sh: --trace-file <work>/to-owner2/t.jsonl is in the owner's data <work>/home2/Library/Application Support/Silo: give a path outside it
+PASS  --trace-file through a link to the owner's absent data is refused: mkdir: <work>/to-owner: No such file or directory
+PASS  --trace-file relative, from the home folder is refused: launch-traced.sh: --trace-file <work>/home2/Library/Application Support/silo/t.jsonl is in the owner's data <work>/home2/Library/Application Support/Silo: give a path outside it
+PASS  no $HOME is refused: <work>/app/Scripts/launch-traced.sh: line 144: HOME: unbound variable
+PASS  $HOME with a trailing slash, --data the owner's data is refused: launch-traced.sh: --data <work>/home2/Library/Application Support/Silo is in the owner's data <work>/home2/Library/Application Support/Silo: pass --live-data instead, and only when the owner asks
+FAIL  --engine none --data <work>/d7a (its socket is the owner's) (status 0): app_pid=<pid> run_dir=<run_dir> data_dir=<work>/d7a trace_file=<run_dir>/trace.jsonl app_pid=<pid>
+FAIL  --engine none --data <work>/d7b (its socket is the owner's) (status 0): app_pid=<pid> run_dir=<run_dir> data_dir=<work>/d7b trace_file=<run_dir>/trace.jsonl app_pid=<pid>
+FAIL  $ATELIER_TMP in the owner's data (status 0): run_dir=<work>/home2/Library/Application Support/Silo/silo-traced-UU02rj data_dir=<work>/home2/Library/Application Support/Silo/silo-traced-UU02rj/d trace_file=<work>/home2/Library/Application Support/Silo/silo-traced-UU02rj/trace.jsonl app_pid=<pid>
+FAIL  a run folder was made in the owner's data: <work>/home2/Library/Application Support/Silo/silo-traced-UU02rj
+FAIL  --data <work>/uni/ⱟ when $SILO_DATA is <work>/uni/Ⱟ (APFS: the same name) (status 2): launch-traced.sh: silo-e2e-engine is not built: run (cd engine && ${ZIG:-zig} build e2e-engine --prefix ../app/.zig-out), or pass --build
+FAIL  --data <work>/uni/ꟁ when $SILO_DATA is <work>/uni/Ꟁ (APFS: the same name) (status 2): launch-traced.sh: silo-e2e-engine is not built: run (cd engine && ${ZIG:-zig} build e2e-engine --prefix ../app/.zig-out), or pass --build
+FAIL  --data <work>/uni/xꟑ when $SILO_DATA is <work>/uni/xꟐ (APFS: the same name) (status 2): launch-traced.sh: silo-e2e-engine is not built: run (cd engine && ${ZIG:-zig} build e2e-engine --prefix ../app/.zig-out), or pass --build
+7 case(s) failed

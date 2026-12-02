@@ -1,0 +1,32 @@
+# gvisor-tap-vsock 3711fba6 + PR #750 + the 14 patches (00815313), this Mac, 1 December 2026:
+#   W2_FRAMES=frames.hex go test ./pkg/services/forwarder/ -run Wave2FragmentedSYN -v -count=1
+W2 frag C1 whole SYN (control): hand-off asked to dial 203.0.113.7:443 from 192.168.127.2:40001
+W2 frag C2 first fragment holds 8 bytes of TCP header: hand-off asked to dial 203.0.113.7:443 from 192.168.127.2:40002
+W2 frag C3 first fragment holds 16 bytes of TCP header: hand-off asked to dial 203.0.113.7:443 from 192.168.127.2:40003
+W2 frag C4 the same 8-byte cut, last fragment sent first: hand-off asked to dial 203.0.113.7:443 from 192.168.127.2:40004
+W2 frag C5 two fragments that overlap (bytes 8 to 16 sent twice): gvproxy dials nothing
+W2 frag C6 IPv6 SYN behind a Destination Options header: gvproxy dials nothing
+W2 frag C7 IPv6 SYN, no extension header: gvproxy dials nothing
+--- PASS: TestWave2FragmentedSYN
+ok  	github.com/containers/gvisor-tap-vsock/pkg/services/forwarder
+
+# The relay of 2026-11-30-kernel-ring-v2-and-matching/launcher/src/boundary.rs, its look() on the same frames:
+#   W2_FRAMES=frames.hex cargo test --release w2_ -- --nocapture (relay_wave2.rs appended to a copy of boundary.rs)
+######## boundary.rs of 2026-11-30 as written
+W2 relay C1: 1 line(s) written, 1 of 1 frame(s) let through to gvproxy
+W2 relay C2: 0 line(s) written, 2 of 2 frame(s) let through to gvproxy
+W2 relay C3: 0 line(s) written, 2 of 2 frame(s) let through to gvproxy
+W2 relay C4: 0 line(s) written, 2 of 2 frame(s) let through to gvproxy
+W2 relay C5: 0 line(s) written, 2 of 2 frame(s) let through to gvproxy
+W2 relay C6: 0 line(s) written, 1 of 1 frame(s) let through to gvproxy
+W2 relay C7: 1 line(s) written, 1 of 1 frame(s) let through to gvproxy
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+######## with fix-relay-drop-unreadable.diff
+W2 relay C1: 1 line(s) written, 1 of 1 frame(s) let through to gvproxy
+W2 relay C2: 0 line(s) written, 0 of 2 frame(s) let through to gvproxy
+W2 relay C3: 0 line(s) written, 0 of 2 frame(s) let through to gvproxy
+W2 relay C4: 0 line(s) written, 0 of 2 frame(s) let through to gvproxy
+W2 relay C5: 0 line(s) written, 0 of 2 frame(s) let through to gvproxy
+W2 relay C6: 0 line(s) written, 0 of 1 frame(s) let through to gvproxy
+W2 relay C7: 1 line(s) written, 1 of 1 frame(s) let through to gvproxy
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

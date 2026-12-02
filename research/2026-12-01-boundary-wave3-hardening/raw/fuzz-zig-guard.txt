@@ -1,0 +1,28 @@
+======= FUZZING REPORT =======
+Step: run test
+Fuzz test: "fuzz_test.test.fuzz: guard" (fe4fb15d51366359)
+Runs: 0 -> 201761
+Unique runs: 0 -> 1396
+Coverage: 0/19901 -> 1098/19901 (5.52%)
+------------------------------
+Values are accumulated across multiple runs when preserving the cache.
+==============================
+      572.27 real       529.63 user         6.07 sys
+          2361720832  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+             1818225  page reclaims
+                  36  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   1  signals received
+                 322  voluntary context switches
+              132573  involuntary context switches
+           944236126  instructions retired
+           372086210  cycles elapsed
+             2326864  peak memory footprint
+exit 0

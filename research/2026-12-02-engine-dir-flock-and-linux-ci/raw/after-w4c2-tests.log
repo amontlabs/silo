@@ -1,0 +1,7 @@
+# zig build test -Dtest-filter=W4C-2 --summary all, on the branch's second commit, macOS
+Build Summary: 50/50 steps succeeded; 9/9 tests passed
++- run test 1 pass (1 total) 390ms MaxRSS:1M
++- run test 1 pass (1 total) 593ms MaxRSS:1M
++- run test 4 pass (4 total) 251ms MaxRSS:31M
++- run test 1 pass (1 total) 263ms MaxRSS:1M
++- run test 2 pass (2 total) 1s MaxRSS:33M

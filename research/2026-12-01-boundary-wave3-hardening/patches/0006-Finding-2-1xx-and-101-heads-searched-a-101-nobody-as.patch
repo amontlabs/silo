@@ -1,0 +1,455 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wave3d <wave3d@localhost>
+Date: Tue, 1 Dec 2026 23:05:38 +0100
+Subject: [PATCH 06/14] Finding 2: 1xx and 101 heads searched, a 101 nobody
+ asked for cut, compressed trailers searched, a host's WebSocket frames
+ searched (fragments, control frames), masked or compressed frames cut, no
+ extension offered
+
+---
+ src/boundary.zig | 165 +++++++++++++++++++++++++++++++++++++++++++++--
+ src/http1.zig    |  26 ++++++++
+ src/ws.zig       | 140 ++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 325 insertions(+), 6 deletions(-)
+
+diff --git a/research/2026-11-30-boundary-tls-parsers-secrets/src/boundary.zig b/research/2026-11-30-boundary-tls-parsers-secrets/src/boundary.zig
+index a3fa526..9f25893 100644
+--- a/research/2026-11-30-boundary-tls-parsers-secrets/src/boundary.zig
++++ b/research/2026-11-30-boundary-tls-parsers-secrets/src/boundary.zig
+@@ -484,6 +484,85 @@ fn tunnel(client: *net.Stream, upstream: *net.Stream, up: ?*Tap, down: ?*Tap) vo
+     }
+ }
+ 
++/// The frames a host sends after `101`, searched: payloads of messages as content, a message's
++/// fragments as one, and each control frame's payload whole, before the frame goes on as framing.
++const HostFrames = struct {
++    r: *redact.Redactor,
++    set: *const match.Set,
++    gpa: std.mem.Allocator,
++    split: ws.Splitter = .{},
++    control: [14 + 125]u8 = undefined,
++    control_len: usize = 0,
++    control_removals: redact.Removals = .{},
++
++    const FeedError = ws.Splitter.SplitError || redact.Redactor.Error || error{OutOfMemory};
++
++    fn feed(f: *HostFrames, bytes: []const u8) FeedError!void {
++        var rest = bytes;
++        while (rest.len > 0) {
++            const seg = try f.split.next(rest);
++            const b = rest[0..seg.len];
++            rest = rest[seg.len..];
++            switch (seg.kind) {
++                .partial => {},
++                .header => {
++                    const h = f.split.header[0..f.split.header_len];
++                    if (f.split.control) {
++                        @memcpy(f.control[0..h.len], h);
++                        f.control_len = h.len;
++                        if (seg.end) try f.controlDone(h.len);
++                    } else try f.r.framing(h);
++                },
++                .data => try f.r.content(b),
++                .control => {
++                    @memcpy(f.control[f.control_len..][0..b.len], b);
++                    f.control_len += b.len;
++                    if (seg.end) try f.controlDone(f.control_len - f.split.header_len + f.split.header_len);
++                },
++            }
++        }
++    }
++
++    /// A control frame is whole: its payload is searched whole, then the frame goes on.
++    fn controlDone(f: *HostFrames, _: usize) FeedError!void {
++        const payload = f.control[f.split.header_len..f.control_len];
++        try redact.redactWhole(f.gpa, f.set, payload, &f.control_removals);
++        try f.r.framing(f.control[0..f.control_len]);
++        f.control_len = 0;
++    }
++
++    fn flush(f: *HostFrames, client: *net.Stream) net.Error!void {
++        const ready = f.r.ready();
++        if (ready.len == 0) return;
++        try client.writeAll(ready, idle_ms);
++        f.r.consume(ready.len);
++    }
++};
++
++/// `tunnel`, with the host's side searched by `frames`. Returns why the host's frames could not
++/// be searched, or null when the connection ended.
++fn tunnelFrames(client: *net.Stream, upstream: *net.Stream, up: ?*Tap, down: ?*Tap, frames: *HostFrames) ?HostFrames.FeedError {
++    var buf: [read_max]u8 = undefined;
++    while (true) {
++        const ready = net.waitEither(client, upstream, idle_ms) catch break;
++        if (ready == .first) {
++            const n = client.read(&buf, idle_ms) catch break;
++            if (n == 0) break;
++            if (up) |t| t.bytes(buf[0..n]);
++            upstream.writeAll(buf[0..n], idle_ms) catch break;
++        } else {
++            const n = upstream.read(&buf, idle_ms) catch break;
++            if (n == 0) break;
++            if (down) |t| t.bytes(buf[0..n]);
++            frames.feed(buf[0..n]) catch |err| return err;
++            frames.flush(client) catch break;
++        }
++    }
++    frames.r.finish();
++    frames.flush(client) catch {};
++    return null;
++}
++
+ /// Writes facts of a model call to the record. A tool call's input is counted, with its first
+ /// bytes kept, and written when the call ends.
+ const RecordSink = struct {
+@@ -707,8 +786,17 @@ const Exchange = struct {
+             // The path as the program wrote it. A value swapped into it is not in this copy.
+             self.note("\"request\",\"method\":\"{s}\",\"path\":\"{s}\",\"swaps\":{d},\"format\":\"{s}\"", .{ request.method.of(head), rec.esc(&path_buf, path), swapped.swaps().len, if (route) |r| r.format.name() else "" });
+         }
+-        const sent = upstream.writeAll(swapped.head, idle_ms);
+-        std.crypto.secureZero(u8, self.out[0..swapped.head.len]);
++        var out_head = swapped.head;
++        if (request.fields.upgrade_websocket and self.host_set != null) {
++            // A host Silo searches is offered no WebSocket extension: `permessage-deflate` would
++            // compress what it sends back, which the frame search does not decode.
++            if (out_head.ptr != self.out.ptr) {
++                std.mem.copyForwards(u8, self.out[0..out_head.len], out_head);
++            }
++            out_head = self.out[0..http1.dropHeader(self.out[0..out_head.len], "sec-websocket-extensions")];
++        }
++        const sent = upstream.writeAll(out_head, idle_ms);
++        std.crypto.secureZero(u8, self.out[0..@max(out_head.len, swapped.head.len)]);
+         std.crypto.secureZero(u8, self.scratch);
+         try sent;
+ 
+@@ -752,7 +840,12 @@ const Exchange = struct {
+                 self.answer("502 Bad Gateway", "the host's reply could not be read");
+                 return false;
+             };
+-            if (response.status == 101 and upgrade) {
++            if (response.status == 101 and !upgrade) {
++                // A switch the boundary did not ask for, such as `h2c`: what follows is not read.
++                return self.cut("upgrade-not-read");
++            }
++            if (response.status < 200) try self.searchHead(self.ubuf[0..reply_head_len], &response);
++            if (response.status == 101) {
+                 try client.writeAll(self.ubuf[0..reply_head_len], idle_ms);
+                 try self.relayUpgraded(route, reply_head_len);
+                 return false;
+@@ -857,12 +950,26 @@ const Exchange = struct {
+         var response: http1.Response = undefined;
+         response.parse(self.ubuf[0..end]) catch return true;
+         if (response.status >= 200 or response.status == 101) return true;
++        try self.searchHead(self.ubuf[0..end], &response);
+         try self.conn.client.writeAll(self.ubuf[0..end], idle_ms);
+         std.mem.copyForwards(u8, self.ubuf[0 .. self.ulen - end], self.ubuf[end..self.ulen]);
+         self.ulen -= end;
+         return false;
+     }
+ 
++    /// Searches a head the host sent before its reply (`1xx`, `101`) as the final head is: a
++    /// value is replaced in place, and a value in what frames the reply cuts it.
++    fn searchHead(self: *Exchange, head: []u8, response: *const http1.Response) OneError!void {
++        const hs = self.host_set orelse return;
++        var removals: redact.Removals = .{};
++        redact.redactWhole(self.gpa, &hs.set, head, &removals) catch return self.cut("out-of-memory");
++        if (removals.count() == 0) return;
++        self.noteRemovals(&removals, "header");
++        var again: http1.Response = undefined;
++        again.parse(head) catch return self.cut("value-in-the-framing");
++        if (again.status != response.status or again.fields.upgrade_websocket != response.fields.upgrade_websocket) return self.cut("value-in-the-framing");
++    }
++
+     fn cut(self: *Exchange, why: []const u8) OneError {
+         self.note("\"reply-cut\",\"why\":\"{s}\"", .{why});
+         return error.Cut;
+@@ -1023,6 +1130,13 @@ const Exchange = struct {
+         try client.writeAll(head, idle_ms);
+         var relay = guard.Relay.init(self.gpa, &hs.set, coding, reply_decode_max, held_max) catch return self.cut("out-of-memory");
+         defer relay.deinit(self.gpa);
++        // The trailer, and the framing after it: no coding applies to it. Held, and searched
++        // whole as a head is, before it goes.
++        var tail: std.ArrayList(u8) = .empty;
++        defer {
++            std.crypto.secureZero(u8, tail.items);
++            tail.deinit(self.gpa);
++        }
+         while (true) {
+             var ended = body.done();
+             if (!ended and rest.len == 0) {
+@@ -1037,7 +1151,11 @@ const Exchange = struct {
+             // One piece as it came from the host, framing and content.
+             while (rest.len > 0 and !body.done()) {
+                 const seg = body.next(rest) catch |err| return self.cut(http1.refusalName(err));
+-                relay.take(self.gpa, rest[0..seg.len], seg.kind == .content, &to_body) catch return self.cut("out-of-memory");
++                if (seg.kind == .trailer or tail.items.len > 0) {
++                    tail.appendSlice(self.gpa, rest[0..seg.len]) catch return self.cut("out-of-memory");
++                } else {
++                    relay.take(self.gpa, rest[0..seg.len], seg.kind == .content, &to_body) catch return self.cut("out-of-memory");
++                }
+                 rest = rest[seg.len..];
+             }
+             ended = ended or body.done();
+@@ -1062,6 +1180,12 @@ const Exchange = struct {
+             }
+             if (ended) break;
+         }
++        if (tail.items.len > 0) {
++            var tail_removals: redact.Removals = .{};
++            redact.redactWhole(self.gpa, &hs.set, tail.items, &tail_removals) catch return self.cut("out-of-memory");
++            self.noteRemovals(&tail_removals, "trailer");
++            try client.writeAll(tail.items, idle_ms);
++        }
+         return kind != .until_close and !response.fields.connection_close;
+     }
+ 
+@@ -1157,6 +1281,18 @@ const Exchange = struct {
+         return keep;
+     }
+ 
++    fn cutFrames(self: *Exchange, f: *HostFrames, err: HostFrames.FeedError) OneError {
++        self.noteRemovals(&f.r.removals, "websocket");
++        self.noteRemovals(&f.control_removals, "websocket-control");
++        return self.cut(switch (err) {
++            error.MaskedByHost => "websocket-frame-masked-by-host",
++            error.CompressedNotRead => "websocket-message-compressed",
++            error.BadFrame, error.BadControlFrame, error.BadSequence => "websocket-frame-malformed",
++            error.HeldTooMuch => "held-too-much",
++            error.OutOfMemory => "out-of-memory",
++        });
++    }
++
+     /// A reply held whole whose decoded body is too large to hold: the bytes held go through
+     /// the streaming guard, which keeps at most 64 KiB of what they decode to.
+     fn relayHeldStreaming(self: *Exchange, response: *const http1.Response, head: []u8, wire: []const u8, coding: decode.Coding, to_body: *ToBody) OneError!bool {
+@@ -1202,11 +1338,20 @@ const Exchange = struct {
+             up_tap = .{ .body = &self.request_body };
+             down_tap = .{ .body = &self.reply_body };
+         }
++        // What the host sends is searched frame by frame when a value went to it.
++        var frames: ?HostFrames = null;
++        if (self.redactor) |*r| {
++            r.reset();
++            frames = .{ .r = r, .set = &self.host_set.?.set, .gpa = self.gpa };
++        }
+         // What already came after the two heads.
+         if (self.ulen > head_len) {
+             const early = self.ubuf[head_len..self.ulen];
+             if (down_tap) |*t| t.bytes(early);
+-            try client.writeAll(early, idle_ms);
++            if (frames) |*f| {
++                f.feed(early) catch |err| return self.cutFrames(f, err);
++                try f.flush(client);
++            } else try client.writeAll(early, idle_ms);
+         }
+         self.ulen = 0;
+         if (self.clen > 0) {
+@@ -1214,7 +1359,15 @@ const Exchange = struct {
+             try upstream.writeAll(self.cbuf[0..self.clen], idle_ms);
+             self.clen = 0;
+         }
+-        tunnel(client, upstream, if (up_tap) |*t| t else null, if (down_tap) |*t| t else null);
++        if (frames) |*f| {
++            const err = tunnelFrames(client, upstream, if (up_tap) |*t| t else null, if (down_tap) |*t| t else null, f);
++            if (err) |e| {
++                if (route != null) self.reply_body.finish();
++                return self.cutFrames(f, e);
++            }
++            self.noteRemovals(&f.r.removals, "websocket");
++            self.noteRemovals(&f.control_removals, "websocket-control");
++        } else tunnel(client, upstream, if (up_tap) |*t| t else null, if (down_tap) |*t| t else null);
+         if (route != null) {
+             self.reply_body.finish();
+             self.note("\"websocket\",\"sent_not_read\":{d},\"received_not_read\":{d}", .{ up_tap.?.unread + self.request_body.unread, down_tap.?.unread + self.reply_body.unread });
+diff --git a/research/2026-11-30-boundary-tls-parsers-secrets/src/http1.zig b/research/2026-11-30-boundary-tls-parsers-secrets/src/http1.zig
+index 7a7186d..1a477ed 100644
+--- a/research/2026-11-30-boundary-tls-parsers-secrets/src/http1.zig
++++ b/research/2026-11-30-boundary-tls-parsers-secrets/src/http1.zig
+@@ -395,6 +395,32 @@ pub const Response = struct {
+     }
+ };
+ 
++/// Removes every line of the header `name` from a head, in place. Returns the head's new length.
++pub fn dropHeader(head: []u8, name: []const u8) usize {
++    var len = head.len;
++    var at = (std.mem.find(u8, head[0..len], "\r\n") orelse return len) + 2;
++    while (at + 2 <= len) {
++        const line_end = std.mem.findPos(u8, head[0..len], at, "\r\n") orelse break;
++        if (line_end == at) break;
++        const line = head[at..line_end];
++        const colon = std.mem.findScalar(u8, line, ':') orelse line.len;
++        if (eqlIgnoreCase(line[0..colon], name)) {
++            const gone = line_end + 2 - at;
++            std.mem.copyForwards(u8, head[at .. len - gone], head[line_end + 2 .. len]);
++            len -= gone;
++            continue;
++        }
++        at = line_end + 2;
++    }
++    return len;
++}
++
++test "a header is dropped from a head, every line of it" {
++    var buf = "GET / HTTP/1.1\r\nHost: a\r\nSec-WebSocket-Extensions: permessage-deflate\r\nX: 1\r\nsec-websocket-extensions: x\r\n\r\n".*;
++    const n = dropHeader(&buf, "sec-websocket-extensions");
++    try std.testing.expectEqualStrings("GET / HTTP/1.1\r\nHost: a\r\nX: 1\r\n\r\n", buf[0..n]);
++}
++
+ pub const Segment = struct {
+     kind: Kind,
+     len: usize,
+diff --git a/research/2026-11-30-boundary-tls-parsers-secrets/src/ws.zig b/research/2026-11-30-boundary-tls-parsers-secrets/src/ws.zig
+index 0a74f3e..f51eee4 100644
+--- a/research/2026-11-30-boundary-tls-parsers-secrets/src/ws.zig
++++ b/research/2026-11-30-boundary-tls-parsers-secrets/src/ws.zig
+@@ -171,6 +171,109 @@ pub const Reader = struct {
+     }
+ };
+ 
++/// Splits what a host sends after `101` into frame headers, the payload of text and binary
++/// messages, and control frames, so that the payloads can be searched and changed in place
++/// (`secret-values`: every byte a host sends after a request that carried a value). A host's
++/// frames are never masked, so a value replaced in a payload keeps the frame's length.
++///
++/// What cannot be searched as it is, is refused: a masked frame (which a host must not send),
++/// any reserved bit (a compressed message, `permessage-deflate`, is not decoded here), a control
++/// frame longer than 125 bytes or cut in several frames, a reserved opcode.
++pub const Splitter = struct {
++    state: enum { header, payload } = .header,
++    header: [14]u8 = undefined,
++    header_len: u8 = 0,
++    remaining: u64 = 0,
++    control: bool = false,
++    in_message: bool = false,
++
++    pub const SplitError = Error || error{
++        /// A frame from the host with a mask, or a reserved bit set.
++        MaskedByHost,
++        CompressedNotRead,
++    };
++
++    pub const Kind = enum {
++        /// Header bytes taken, the header not whole yet: nothing to hand on.
++        partial,
++        /// The header is whole: `s.header[0..s.header_len]`, before the next call.
++        header,
++        /// Bytes of the payload of a text or binary message.
++        data,
++        /// Bytes of the payload of a control frame; `end` says whether the frame ended.
++        control,
++    };
++
++    pub const Seg = struct { kind: Kind, len: usize, end: bool = false };
++
++    /// The next segment at the start of `in`, which is not empty.
++    pub fn next(s: *Splitter, in: []const u8) SplitError!Seg {
++        switch (s.state) {
++            .header => {
++                if (s.header_len >= 2 and s.header_len == Reader.headerLen(s.header[1])) s.header_len = 0;
++                const need: usize = if (s.header_len < 2) 2 else Reader.headerLen(s.header[1]);
++                const take = @min(in.len, need - s.header_len);
++                @memcpy(s.header[s.header_len..][0..take], in[0..take]);
++                s.header_len += @intCast(take);
++                // Refused as soon as the first two bytes say so.
++                if (s.header_len >= 2) {
++                    if (s.header[1] & 0x80 != 0) return error.MaskedByHost;
++                    if (s.header[0] & 0x40 != 0) return error.CompressedNotRead;
++                    if (s.header[0] & 0x30 != 0) return error.BadFrame;
++                }
++                if (s.header_len < 2 or s.header_len < Reader.headerLen(s.header[1])) return .{ .kind = .partial, .len = take };
++                try s.start();
++                return .{ .kind = .header, .len = take, .end = s.remaining == 0 };
++            },
++            .payload => {
++                const n: usize = @intCast(@min(in.len, s.remaining));
++                s.remaining -= n;
++                const end = s.remaining == 0;
++                if (end) s.state = .header;
++                return .{ .kind = if (s.control) .control else .data, .len = n, .end = end };
++            },
++        }
++    }
++
++    fn start(s: *Splitter) SplitError!void {
++        const b0 = s.header[0];
++        const b1 = s.header[1];
++        if (b1 & 0x80 != 0) return error.MaskedByHost;
++        if (b0 & 0x40 != 0) return error.CompressedNotRead;
++        if (b0 & 0x30 != 0) return error.BadFrame;
++        const fin = b0 & 0x80 != 0;
++        const len7 = b1 & 0x7f;
++        s.remaining = switch (len7) {
++            126 => std.mem.readInt(u16, s.header[2..4], .big),
++            127 => blk: {
++                const n = std.mem.readInt(u64, s.header[2..10], .big);
++                if (n >> 63 != 0) return error.BadFrame;
++                break :blk n;
++            },
++            else => len7,
++        };
++        const opcode: Opcode = @fromBackingInt(@intCast(@as(u4, @truncate(b0))));
++        switch (opcode) {
++            .close, .ping, .pong => {
++                if (!fin or len7 > 125) return error.BadControlFrame;
++                s.control = true;
++            },
++            .text, .binary => {
++                if (s.in_message) return error.BadSequence;
++                s.control = false;
++                s.in_message = !fin;
++            },
++            .continuation => {
++                if (!s.in_message) return error.BadSequence;
++                s.control = false;
++                s.in_message = !fin;
++            },
++            _ => return error.BadFrame,
++        }
++        s.state = if (s.remaining == 0) .header else .payload;
++    }
++};
++
+ const testing = std.testing;
+ 
+ /// Writes one frame, for tests and for the stand-in host.
+@@ -270,3 +373,40 @@ test "frames that break the format stop the reading" {
+         try testing.expectError(case[1], r.feed("\x81\x00", &c));
+     }
+ }
++
++test "the splitter: fragments, a control frame between them, and what it refuses" {
++    // "abc" in two fragments with a ping between, then a close.
++    const wire = "\x01\x02ab" ++ "\x89\x02pp" ++ "\x80\x01c" ++ "\x88\x00";
++    var s: Splitter = .{};
++    var data: std.ArrayList(u8) = .empty;
++    defer data.deinit(testing.allocator);
++    var control: std.ArrayList(u8) = .empty;
++    defer control.deinit(testing.allocator);
++    var headers: usize = 0;
++    for (0..wire.len) |i| {
++        // One byte at a time: every header split.
++        const seg = try s.next(wire[i..][0..1]);
++        switch (seg.kind) {
++            .partial => {},
++            .header => headers += 1,
++            .data => try data.appendSlice(testing.allocator, wire[i..][0..seg.len]),
++            .control => try control.appendSlice(testing.allocator, wire[i..][0..seg.len]),
++        }
++    }
++    try testing.expectEqual(@as(usize, 4), headers);
++    try testing.expectEqualStrings("abc", data.items);
++    try testing.expectEqualStrings("pp", control.items);
++    var masked: Splitter = .{};
++    try testing.expectError(error.MaskedByHost, masked.next("\x81\x81\x00\x00\x00\x00a"));
++    var rsv: Splitter = .{};
++    try testing.expectError(error.CompressedNotRead, rsv.next("\xc1\x01a"));
++    var long_ping: Splitter = .{};
++    try testing.expectError(error.BadControlFrame, splitAll(&long_ping, "\x89\x7e\x00\x80"));
++    var cont: Splitter = .{};
++    try testing.expectError(error.BadSequence, splitAll(&cont, "\x80\x01a"));
++}
++
++fn splitAll(s: *Splitter, bytes: []const u8) Splitter.SplitError!void {
++    var rest = bytes;
++    while (rest.len > 0) rest = rest[(try s.next(rest)).len..];
++}

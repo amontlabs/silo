@@ -1,0 +1,660 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wave5f <wave5f@localhost>
+Date: Wed, 2 Dec 2026 02:03:44 +0100
+Subject: [PATCH 17/20] Finding W5F-B1, escapes: a second reader's view is
+ searched too (a URL in JSON, JSON in JSON or in a URL, three
+ percent-encodings), and HTML references are read as the HTML standard reads
+ them (any number of digits, ; optional after a number, the standard's names
+ for ASCII punctuation)
+
+---
+ src/escaped.zig  |  19 +++-
+ src/guard.zig    |  19 +++-
+ src/redact.zig   | 130 +++++++++++++++----------
+ src/unescape.zig | 245 +++++++++++++++++++++++++++++++++++++++++++----
+ 4 files changed, 335 insertions(+), 78 deletions(-)
+
+diff --git a/research/2026-11-30-boundary-tls-parsers-secrets/src/escaped.zig b/research/2026-11-30-boundary-tls-parsers-secrets/src/escaped.zig
+index f6dcf55..2d86ae5 100644
+--- a/research/2026-11-30-boundary-tls-parsers-secrets/src/escaped.zig
++++ b/research/2026-11-30-boundary-tls-parsers-secrets/src/escaped.zig
+@@ -14,6 +14,14 @@
+ //! - with `lines`: line breaks, as they are or as `\n` and `\r`, and the `data:` that starts an
+ //!   event stream's next line, are dropped.
+ //!
++//! A program often reads twice: JSON in a URL's query (an OAuth `state`), a JSON document held in
++//! a string of another, a percent-encoded URL in JSON or HTML. So a second view is searched too,
++//! with `nest`: an escape whose byte starts another escape (`%`, `\`, `&`) is read again with the
++//! bytes of the first view after it. It is a second view and not the only one: a value with
++//! `\n` or `%2F` in it, written once, reads back whole in the first view only. HTML references
++//! are read as the HTML standard reads them: any number of digits, `;` optional after a number,
++//! and the standard's names for ASCII punctuation (`&sol;`, `&plus;`, `&equals;` and others).
++//!
+ //! `+` is not read as a space: base64 values hold `+`. A value with a space is searched with its
+ //! spaces written `+` as one more form (`forms.zig`).
+ //!
+@@ -208,10 +216,15 @@ const InPlace = struct {
+     pub fn trail(_: *InPlace, _: u64, _: u32) void {}
+ };
+ 
+-/// The two searches of text held whole, in the order that keeps it readable: the view first,
+-/// so an escaped value is written `*` whole, then the bytes as they are.
++/// The three searches of text held whole, in the order that keeps it readable: the two views
++/// first, so an escaped value is written `*` whole, then the bytes as they are.
+ pub fn redactAll(gpa: std.mem.Allocator, set: *const match.Set, text: []u8, removals: *redact.Removals, opts: Options) error{OutOfMemory}!void {
+-    try redactWhole(gpa, set, text, removals, opts);
++    var one = opts;
++    one.nest = false;
++    try redactWhole(gpa, set, text, removals, one);
++    var two = opts;
++    two.nest = true;
++    try redactWhole(gpa, set, text, removals, two);
+     try redact.redactWhole(gpa, set, text, removals);
+ }
+ 
+diff --git a/research/2026-11-30-boundary-tls-parsers-secrets/src/guard.zig b/research/2026-11-30-boundary-tls-parsers-secrets/src/guard.zig
+index ebcb412..fc5e8a2 100644
+--- a/research/2026-11-30-boundary-tls-parsers-secrets/src/guard.zig
++++ b/research/2026-11-30-boundary-tls-parsers-secrets/src/guard.zig
+@@ -37,6 +37,9 @@ pub const Guard = struct {
+     /// The decoded copy as a reader decodes it again: percent, JSON and HTML escapes, and lines
+     /// an event stream cut (`escaped.zig`).
+     esc: escaped.Detector,
++    /// The view of a second reader, which reads an escape again inside the first's view: a URL
++    /// in JSON, JSON in JSON or in a URL.
++    esc2: escaped.Detector,
+     scratch: []u8,
+     cut: Cut = .none,
+ 
+@@ -51,8 +54,10 @@ pub const Guard = struct {
+         errdefer raw.deinit(gpa);
+         var esc = try escaped.Detector.init(gpa, set, .{});
+         errdefer esc.deinit(gpa);
++        var esc2 = try escaped.Detector.init(gpa, set, .{ .nest = true });
++        errdefer esc2.deinit(gpa);
+         const scratch = try gpa.alloc(u8, scratch_len);
+-        return .{ .dec = dec, .det = det, .raw = raw, .esc = esc, .scratch = scratch };
++        return .{ .dec = dec, .det = det, .raw = raw, .esc = esc, .esc2 = esc2, .scratch = scratch };
+     }
+ 
+     pub fn deinit(g: *Guard, gpa: std.mem.Allocator) void {
+@@ -61,6 +66,7 @@ pub const Guard = struct {
+         gpa.free(g.scratch);
+         g.raw.deinit(gpa);
+         g.esc.deinit(gpa);
++        g.esc2.deinit(gpa);
+         g.det.deinit(gpa);
+         g.dec.deinit();
+         g.* = undefined;
+@@ -70,7 +76,7 @@ pub const Guard = struct {
+     /// goes to `sink.plain(bytes)`, for whoever reads the reply's content.
+     pub fn content(g: *Guard, bytes: []const u8, sink: anytype) void {
+         if (g.cut != .none) return;
+-        var tee: Tee(@TypeOf(sink)) = .{ .det = &g.det, .esc = &g.esc, .sink = sink };
++        var tee: Tee(@TypeOf(sink)) = .{ .det = &g.det, .esc = &g.esc, .esc2 = &g.esc2, .sink = sink };
+         g.dec.feed(bytes, g.scratch, &tee) catch |err| {
+             g.cut = switch (err) {
+                 error.TooLarge => .too_large,
+@@ -79,17 +85,19 @@ pub const Guard = struct {
+             return;
+         };
+         g.raw.feed(bytes);
+-        if (g.det.found.count() > 0 or g.esc.foundAny() or g.raw.found.count() > 0) g.cut = .value_found;
++        if (g.det.found.count() > 0 or g.esc.foundAny() or g.esc2.foundAny() or g.raw.found.count() > 0) g.cut = .value_found;
+     }
+ 
+     fn Tee(comptime Sink: type) type {
+         return struct {
+             det: *redact.Detector,
+             esc: *escaped.Detector,
++            esc2: *escaped.Detector,
+             sink: Sink,
+             pub fn plain(t: *@This(), bytes: []const u8) void {
+                 t.det.feed(bytes);
+                 t.esc.feed(bytes);
++                t.esc2.feed(bytes);
+                 t.sink.plain(bytes);
+             }
+         };
+@@ -97,7 +105,7 @@ pub const Guard = struct {
+ 
+     pub fn verdict(g: *const Guard) Verdict {
+         if (g.cut != .none) return .cut;
+-        return if (g.det.pending() or g.raw.pending() or g.esc.pending()) .hold else .forward;
++        return if (g.det.pending() or g.raw.pending() or g.esc.pending() or g.esc2.pending()) .hold else .forward;
+     }
+ 
+     /// The reply's content ended. What was held goes on, unless the reply is cut. A coded stream
+@@ -107,7 +115,8 @@ pub const Guard = struct {
+     pub fn finish(g: *Guard) Verdict {
+         if (g.cut == .none) {
+             g.esc.finish();
+-            if (g.esc.foundAny()) g.cut = .value_found;
++            g.esc2.finish();
++            if (g.esc.foundAny() or g.esc2.foundAny()) g.cut = .value_found;
+         }
+         if (g.cut == .none and !g.dec.atEnd()) g.cut = .not_decodable;
+         return if (g.cut != .none) .cut else .forward;
+diff --git a/research/2026-11-30-boundary-tls-parsers-secrets/src/redact.zig b/research/2026-11-30-boundary-tls-parsers-secrets/src/redact.zig
+index 9ad7807..a31537c 100644
+--- a/research/2026-11-30-boundary-tls-parsers-secrets/src/redact.zig
++++ b/research/2026-11-30-boundary-tls-parsers-secrets/src/redact.zig
+@@ -76,15 +76,10 @@ const Extent = struct { at: u64, off: u32, len: u32 };
+ pub const Redactor = struct {
+     set: *const Set,
+     m: match.Matcher,
+-    /// The same search over a reader's view of the content (`escaped.zig`): a value written with
++    /// The same search over two readers' views of the content (`escaped.zig`): one reader's, and
++    /// a second one's that reads an escape again inside the first's view. A value written with
+     /// escapes is replaced by `*` over every byte it was written with, escapes included.
+-    un: unescape.Unescaper = .{ .opts = .{} },
+-    vm: match.Matcher,
+-    /// For the last `view_map.len` bytes of the view: the content they came from.
+-    view_map: []ViewByte,
+-    view_total: u64 = 0,
+-    view_batch: [512]u8 = undefined,
+-    view_len: usize = 0,
++    views: [2]View,
+     /// The last content bytes before the piece being searched, as they came: to tell whether a
+     /// value's public prefix stood before a removal (`match.Set.publicBefore`).
+     recent: [32]u8 = undefined,
+@@ -108,22 +103,61 @@ pub const Redactor = struct {
+ 
+     const ViewByte = struct { from: u64, to: u64, escaped: bool };
+ 
++    /// One reader's view of the content and its search.
++    const View = struct {
++        un: unescape.Unescaper,
++        vm: match.Matcher,
++        /// For the last `map.len` bytes of the view: the content they came from.
++        map: []ViewByte,
++        total: u64 = 0,
++        batch: [512]u8 = undefined,
++        len: usize = 0,
++
++        fn init(set: *const Set, verifiers: []match.Verifier, map: []ViewByte, nest: bool) View {
++            return .{ .un = .{ .opts = .{ .nest = nest } }, .vm = match.Matcher.init(set, verifiers), .map = map };
++        }
++
++        fn wipe(v: *View) void {
++            std.crypto.secureZero(u8, &v.batch);
++            std.crypto.secureZero(u8, &v.un.buf);
++        }
++    };
++
++    /// What one view's unescaper gives, for that view.
++    const ViewFeed = struct {
++        r: *Redactor,
++        v: *View,
++        pub fn view(f: *ViewFeed, b: u8, from: u64, to: u64, escaped: bool) void {
++            const v = f.v;
++            v.map[@intCast((v.total + v.len) & (v.map.len - 1))] = .{ .from = from, .to = to, .escaped = escaped };
++            v.batch[v.len] = b;
++            v.len += 1;
++            if (v.len == v.batch.len) f.r.flushView(v);
++        }
++    };
++
+     /// `feed_max` is the most bytes given between two calls of `consume`.
+     pub fn init(gpa: std.mem.Allocator, set: *const Set, feed_max: usize) error{OutOfMemory}!Redactor {
+         // What the view may hold back, in bytes of content: each byte of the view stands for at
+         // most `text_per_byte`, and an escape may be under way.
+-        const hold = set.holdMax() * unescape.Unescaper.text_per_byte + 12;
++        const hold = set.holdMax() * unescape.Unescaper.text_per_byte + unescape.Unescaper.buf_len;
+         // Each held content byte may come with its own framing, at most `framing_per_byte`.
+         const buf = try gpa.alloc(u8, feed_max + hold * (1 + framing_per_byte));
+         errdefer gpa.free(buf);
+         const extents = try gpa.alloc(Extent, hold + 2);
+         errdefer gpa.free(extents);
+-        const verifiers = try gpa.alloc(match.Verifier, set.forms.len);
++        const verifiers = try gpa.alloc(match.Verifier, 3 * set.forms.len);
+         errdefer gpa.free(verifiers);
+-        const vverifiers = try gpa.alloc(match.Verifier, set.forms.len);
+-        errdefer gpa.free(vverifiers);
+-        const view_map = try gpa.alloc(ViewByte, std.math.ceilPowerOfTwoAssert(usize, set.holdMax() + 600));
+-        return .{ .set = set, .m = match.Matcher.init(set, verifiers), .vm = match.Matcher.init(set, vverifiers), .view_map = view_map, .buf = buf, .extents = extents };
++        const map_len = std.math.ceilPowerOfTwoAssert(usize, set.holdMax() + 600);
++        const maps = try gpa.alloc(ViewByte, 2 * map_len);
++        const n = set.forms.len;
++        return .{
++            .set = set,
++            .m = match.Matcher.init(set, verifiers[0..n]),
++            .views = .{ View.init(set, verifiers[n .. 2 * n], maps[0..map_len], false), View.init(set, verifiers[2 * n ..], maps[map_len..], true) },
++            .buf = buf,
++            .extents = extents,
++        };
+     }
+ 
+     /// The most framing the redactor accepts between two content bytes it holds: a chunk's
+@@ -133,25 +167,22 @@ pub const Redactor = struct {
+     pub fn deinit(r: *Redactor, gpa: std.mem.Allocator) void {
+         // What is still held may be a value, or part of one.
+         std.crypto.secureZero(u8, r.buf);
+-        std.crypto.secureZero(u8, &r.view_batch);
+-        std.crypto.secureZero(u8, &r.un.buf);
++        for (&r.views) |*v| v.wipe();
+         gpa.free(r.buf);
+         gpa.free(r.extents);
+-        gpa.free(r.m.verifiers);
+-        gpa.free(r.vm.verifiers);
+-        gpa.free(r.view_map);
++        gpa.free(r.m.verifiers.ptr[0 .. 3 * r.set.forms.len]);
++        gpa.free(r.views[0].map.ptr[0 .. 2 * r.views[0].map.len]);
+         r.* = undefined;
+     }
+ 
+     /// Starts again for another reply on the same connection.
+     pub fn reset(r: *Redactor) void {
+         std.crypto.secureZero(u8, r.buf[0..r.len]);
+-        std.crypto.secureZero(u8, &r.un.buf);
+         r.m = match.Matcher.init(r.set, r.m.verifiers);
+-        r.vm = match.Matcher.init(r.set, r.vm.verifiers);
+-        r.un = .{ .opts = .{} };
+-        r.view_total = 0;
+-        r.view_len = 0;
++        for (&r.views, [2]bool{ false, true }) |*v, nest| {
++            v.wipe();
++            v.* = View.init(r.set, v.vm.verifiers, v.map, nest);
++        }
+         r.recent_len = 0;
+         r.len = 0;
+         r.n_ext = 0;
+@@ -185,8 +216,11 @@ pub const Redactor = struct {
+         r.piece = bytes;
+         r.piece_at = at;
+         r.m.feed(bytes, r);
+-        r.un.feed(bytes, r);
+-        r.flushView();
++        for (&r.views) |*v| {
++            var f: ViewFeed = .{ .r = r, .v = v };
++            v.un.feed(bytes, &f);
++            r.flushView(v);
++        }
+         r.release();
+         // What the next piece's search may look back at.
+         const keep_old = @min(r.recent_len, r.recent.len -| bytes.len);
+@@ -210,36 +244,33 @@ pub const Redactor = struct {
+ 
+     /// Nothing more comes: everything held is final.
+     pub fn finish(r: *Redactor) void {
+-        r.un.finish(r);
+-        r.flushView();
++        for (&r.views) |*v| {
++            var f: ViewFeed = .{ .r = r, .v = v };
++            v.un.finish(&f);
++            r.flushView(v);
++        }
+         r.finished = true;
+         r.n_ext = 0;
+     }
+ 
+-    /// What the unescaper gives: one byte of the view.
+-    pub fn view(r: *Redactor, b: u8, from: u64, to: u64, escaped: bool) void {
+-        r.view_map[@intCast((r.view_total + r.view_len) & (r.view_map.len - 1))] = .{ .from = from, .to = to, .escaped = escaped };
+-        r.view_batch[r.view_len] = b;
+-        r.view_len += 1;
+-        if (r.view_len == r.view_batch.len) r.flushView();
+-    }
+-
+-    fn flushView(r: *Redactor) void {
+-        if (r.view_len == 0) return;
+-        var sink: ViewSink = .{ .r = r };
+-        const n = r.view_len;
+-        r.vm.feed(r.view_batch[0..n], &sink);
+-        r.view_total += n;
+-        r.view_len = 0;
+-        std.crypto.secureZero(u8, r.view_batch[0..n]);
++    fn flushView(r: *Redactor, v: *View) void {
++        if (v.len == 0) return;
++        var sink: ViewSink = .{ .r = r, .v = v };
++        const n = v.len;
++        v.vm.feed(v.batch[0..n], &sink);
++        v.total += n;
++        v.len = 0;
++        std.crypto.secureZero(u8, v.batch[0..n]);
+     }
+ 
+-    /// The first content byte the view's search may still name.
++    /// The first content byte a view's search may still name.
+     fn viewFloor(r: *const Redactor) u64 {
+         var floor: u64 = std.math.maxInt(u64);
+-        if (r.un.pending()) floor = r.un.start;
+-        const vh = r.vm.holdFrom();
+-        if (vh < r.view_total) floor = @min(floor, r.view_map[@intCast(vh & (r.view_map.len - 1))].from);
++        for (&r.views) |*v| {
++            if (v.un.pending()) floor = @min(floor, v.un.start);
++            const vh = v.vm.holdFrom();
++            if (vh < v.total) floor = @min(floor, v.map[@intCast(vh & (v.map.len - 1))].from);
++        }
+         return floor;
+     }
+ 
+@@ -322,11 +353,12 @@ pub const Redactor = struct {
+     /// line breaks left where they are.
+     const ViewSink = struct {
+         r: *Redactor,
++        v: *View,
+ 
+         pub fn mask(s: *ViewSink, at: u64, form: u32, offset: u32, len: u32) void {
+             _ = offset;
+             const r = s.r;
+-            const map = r.view_map;
++            const map = s.v.map;
+             const m = map.len - 1;
+             var any = false;
+             var i = at;
+diff --git a/research/2026-11-30-boundary-tls-parsers-secrets/src/unescape.zig b/research/2026-11-30-boundary-tls-parsers-secrets/src/unescape.zig
+index 1621e90..db53a1c 100644
+--- a/research/2026-11-30-boundary-tls-parsers-secrets/src/unescape.zig
++++ b/research/2026-11-30-boundary-tls-parsers-secrets/src/unescape.zig
+@@ -7,13 +7,16 @@ pub const Options = struct {
+     /// Whether line breaks, and the `data:` of an event stream's next line, are dropped. Not for
+     /// a head, whose lines are its framing.
+     lines: bool = true,
++    /// Whether an escape whose byte starts another escape is read again with what follows it
++    /// (`Unescaper.escapeAt`): the view of a second reader, searched besides the first's.
++    nest: bool = false,
+ };
+ 
+ /// Turns text into its view as it arrives. `out.view(byte, from, to, escaped)` gets each byte of
+ /// the view, with the text's bytes `[from, to)` it came from.
+ pub const Unescaper = struct {
+     opts: Options,
+-    buf: [12]u8 = undefined,
++    buf: [buf_len]u8 = undefined,
+     len: u8 = 0,
+     /// Where `buf[0]` is in the text.
+     start: u64 = 0,
+@@ -24,10 +27,16 @@ pub const Unescaper = struct {
+     /// Bytes dropped since the last byte of the view. Past `dropped_max` a line break is a byte
+     /// of the view again: what a match may span, and so what is held for it, stays bounded.
+     dropped_run: u32 = 0,
++    /// The text ended: no byte comes after `buf`.
++    final: bool = false,
+ 
+     pub const dropped_max = 16;
++    /// The most bytes of text one byte of the view is read from: an escape read again inside the
++    /// view of another (a URL in JSON, JSON in JSON), or a numeric reference written with zeros
++    /// before its digits, is read from at most this many.
++    pub const buf_len = 32;
+     /// The most bytes of text one byte of the view stands for, with what was dropped before it.
+-    pub const text_per_byte = 10 + dropped_max;
++    pub const text_per_byte = buf_len + dropped_max;
+ 
+     pub fn feed(u: *Unescaper, bytes: []const u8, out: anytype) void {
+         for (bytes) |b| {
+@@ -54,6 +63,7 @@ pub const Unescaper = struct {
+     };
+ 
+     fn resolve(u: *Unescaper, out: anytype, final: bool) void {
++        u.final = final;
+         while (u.len > 0) {
+             const step = u.classify();
+             switch (step) {
+@@ -113,8 +123,76 @@ pub const Unescaper = struct {
+             }
+             u.line_start = false;
+         }
++        return escapeAt(b, u.opts.lines, u.final, u.opts.nest);
++    }
++
++    /// The escape at the start of `b`. `final`: no byte comes after `b`. With
++    /// `nest`, an escape whose byte starts another escape (`%`, `\`, `&`: a URL inside JSON, JSON
++    /// inside JSON or a URL, a reference inside either) is read once more with the bytes of the
++    /// view after it, as the program's second reader reads them. Never a third time.
++    fn escapeAt(b: []const u8, lines: bool, final: bool, nest: bool) Step {
++        const first = escape1(b, lines, final);
++        if (!nest) return first;
++        const d = switch (first) {
++            .decoded => |d| d,
++            else => return first,
++        };
++        if (d.n_bytes != 1 or !(d.bytes[0] == '%' or d.bytes[0] == '\\' or d.bytes[0] == '&')) return first;
++        // The view after the escape, byte by byte, with where each byte ends in `b`.
++        var tmp: [buf_len]u8 = undefined;
++        var ends: [buf_len]u8 = undefined;
++        tmp[0] = d.bytes[0];
++        ends[0] = d.used;
++        var n: usize = 1;
++        var pos: usize = d.used;
++        var short = false;
++        fill: while (n < tmp.len) {
++            if (pos == b.len) {
++                short = !final;
++                break;
++            }
++            switch (escape1(b[pos..], false, final)) {
++                .more => {
++                    short = true;
++                    break;
++                },
++                .raw => {
++                    tmp[n] = b[pos];
++                    pos += 1;
++                    ends[n] = @intCast(pos);
++                    n += 1;
++                },
++                .decoded => |e| {
++                    if (n + e.n_bytes > tmp.len) break :fill;
++                    pos += e.used;
++                    for (e.bytes[0..e.n_bytes]) |x| {
++                        tmp[n] = x;
++                        ends[n] = @intCast(pos);
++                        n += 1;
++                    }
++                },
++                // A line break ends what a second reader takes as one escape.
++                .drop => break,
++            }
++        }
++        const inner = escape1(tmp[0..n], false, !short);
++        switch (inner) {
++            .decoded => |e| {
++                if (e.used < 2) return first;
++                // The second escape must end where a byte of the first view ends.
++                if (e.used < n and ends[e.used] == ends[e.used - 1]) return first;
++                return .{ .decoded = .{ .bytes = e.bytes, .n_bytes = e.n_bytes, .used = ends[e.used - 1] } };
++            },
++            // More text may finish it, and `b` has room for it.
++            .more => return if (short and b.len < buf_len) .more else first,
++            else => return first,
++        }
++    }
++
++    /// One escape at the start of `b`, as a single reader reads it.
++    fn escape1(b: []const u8, lines: bool, final: bool) Step {
+         switch (b[0]) {
+-            '\r', '\n' => if (u.opts.lines) return .{ .drop = .{ .n = 1, .newline = b[0] == '\n' } },
++            '\r', '\n' => if (lines) return .{ .drop = .{ .n = 1, .newline = b[0] == '\n' } },
+             '%' => {
+                 if (b.len < 3) return .more;
+                 const v = hexByte(b[1], b[2]) orelse return .raw;
+@@ -132,7 +210,7 @@ pub const Unescaper = struct {
+                     'f' => return decoded1(0x0c, 2),
+                     't' => return decoded1('\t', 2),
+                     'n', 'r' => {
+-                        if (u.opts.lines) return .{ .drop = .{ .n = 2, .newline = b[1] == 'n' } };
++                        if (lines) return .{ .drop = .{ .n = 2, .newline = b[1] == 'n' } };
+                         return decoded1(if (b[1] == 'n') '\n' else '\r', 2);
+                     },
+                     'x' => {
+@@ -144,33 +222,64 @@ pub const Unescaper = struct {
+                         const hi = hexByte(b[2], b[3]) orelse return .raw;
+                         const lo = hexByte(b[4], b[5]) orelse return .raw;
+                         const cp: u21 = (@as(u21, hi) << 8) | lo;
+-                        if ((cp == '\n' or cp == '\r') and u.opts.lines) return .{ .drop = .{ .n = 6, .newline = cp == '\n' } };
++                        if ((cp == '\n' or cp == '\r') and lines) return .{ .drop = .{ .n = 6, .newline = cp == '\n' } };
+                         return utf8(cp, 6) orelse .raw;
+                     },
+                     else => return .raw,
+                 }
+             },
+-            '&' => {
+-                const semi = std.mem.findScalar(u8, b, ';') orelse return if (b.len < 10) .more else .raw;
+-                const name = b[1..semi];
+-                const used: u8 = @intCast(semi + 1);
+-                const named = [_]struct { []const u8, u8 }{ .{ "amp", '&' }, .{ "quot", '"' }, .{ "apos", '\'' }, .{ "lt", '<' }, .{ "gt", '>' } };
+-                for (named) |e| {
+-                    if (std.mem.eql(u8, name, e[0])) return decoded1(e[1], used);
+-                }
+-                if (name.len >= 2 and name[0] == '#') {
+-                    const hex = name[1] == 'x' or name[1] == 'X';
+-                    const digits = name[if (hex) 2 else 1..];
+-                    const cp = std.fmt.parseInt(u21, digits, if (hex) 16 else 10) catch return .raw;
+-                    return utf8(cp, used) orelse .raw;
+-                }
+-                return .raw;
+-            },
++            '&' => return reference(b, final),
+             else => {},
+         }
+         return .raw;
+     }
+ 
++    /// The HTML standard's names (13.5) for ASCII punctuation, and the five XML ones.
++    const named = [_]struct { []const u8, u8 }{
++        .{ "amp", '&' },      .{ "quot", '"' },   .{ "apos", '\'' },  .{ "lt", '<' },     .{ "gt", '>' },
++        .{ "AMP", '&' },      .{ "QUOT", '"' },   .{ "LT", '<' },     .{ "GT", '>' },     .{ "sol", '/' },
++        .{ "plus", '+' },     .{ "equals", '=' }, .{ "num", '#' },    .{ "percnt", '%' }, .{ "bsol", '\\' },
++        .{ "lowbar", '_' },   .{ "period", '.' }, .{ "colon", ':' },  .{ "comma", ',' },  .{ "excl", '!' },
++        .{ "quest", '?' },    .{ "commat", '@' }, .{ "dollar", '$' }, .{ "ast", '*' },    .{ "midast", '*' },
++        .{ "lpar", '(' },     .{ "rpar", ')' },   .{ "lsqb", '[' },   .{ "lbrack", '[' }, .{ "rsqb", ']' },
++        .{ "rbrack", ']' },   .{ "lcub", '{' },   .{ "lbrace", '{' }, .{ "rcub", '}' },   .{ "rbrace", '}' },
++        .{ "verbar", '|' },   .{ "vert", '|' },   .{ "Hat", '^' },    .{ "grave", '`' },  .{ "semi", ';' },
++        .{ "UnderBar", '_' }, .{ "Tab", '\t' },
++    };
++
++    /// A character reference, as the HTML standard's tokenizer reads one in text: a numeric one
++    /// has any number of digits, zeros first included, and its `;` may be left out; a named one
++    /// ends with its `;`.
++    fn reference(b: []const u8, final: bool) Step {
++        if (b.len < 2) return if (final) .raw else .more;
++        if (b[1] == '#') {
++            if (b.len < 3) return if (final) .raw else .more;
++            const is_hex = b[2] == 'x' or b[2] == 'X';
++            const base: u32 = if (is_hex) 16 else 10;
++            const first: usize = if (is_hex) 3 else 2;
++            var j = first;
++            var cp: u32 = 0;
++            while (j < b.len) : (j += 1) {
++                const d = std.fmt.charToDigit(b[j], @intCast(base)) catch break;
++                cp = @min(cp * base + d, 0x110000);
++            }
++            // The digits may go on in bytes not here yet; a reference longer than the view reads
++            // is taken as it is.
++            if (j == b.len and !final) return if (b.len < buf_len) .more else .raw;
++            if (j == first) return .raw;
++            var used = j;
++            if (used < b.len and b[used] == ';') used += 1;
++            const c: u21 = if (cp == 0 or cp > 0x10FFFF) 0xFFFD else @intCast(cp);
++            return utf8(c, @intCast(used)) orelse .raw;
++        }
++        const semi = std.mem.findScalar(u8, b, ';') orelse return if (b.len < 10 and !final) .more else .raw;
++        const name = b[1..semi];
++        for (named) |e| {
++            if (std.mem.eql(u8, name, e[0])) return decoded1(e[1], @intCast(semi + 1));
++        }
++        return .raw;
++    }
++
+     fn decoded1(byte: u8, used: u8) Step {
+         return .{ .decoded = .{ .bytes = .{ byte, 0, 0, 0 }, .n_bytes = 1, .used = used } };
+     }
+@@ -188,3 +297,97 @@ pub const Unescaper = struct {
+         return hi * 16 + lo;
+     }
+ };
++
++const testing = std.testing;
++
++const Collect = struct {
++    out: std.ArrayList(u8) = .empty,
++    spans: std.ArrayList([2]u64) = .empty,
++    pub fn view(c: *Collect, b: u8, from: u64, to: u64, _: bool) void {
++        c.out.append(testing.allocator, b) catch @panic("OOM");
++        c.spans.append(testing.allocator, .{ from, to }) catch @panic("OOM");
++    }
++    fn deinit(c: *Collect) void {
++        c.out.deinit(testing.allocator);
++        c.spans.deinit(testing.allocator);
++    }
++};
++
++fn viewOf(text: []const u8, piece: usize, c: *Collect) void {
++    var u: Unescaper = .{ .opts = .{ .nest = true } };
++    var at: usize = 0;
++    while (at < text.len) : (at += piece) u.feed(text[at..@min(text.len, at + piece)], c);
++    u.finish(c);
++}
++
++test "an escape inside the view of another is read again, once, in pieces of any size" {
++    const cases = [_]struct { []const u8, []const u8 }{
++        // JSON in a URL, a URL in JSON, JSON in JSON, a URL three times, a reference in a URL.
++        .{ "a%5C%2Fb %5Cu002Bc", "a/b +c" },
++        .{ "a\\u00252Fb", "a/b" },
++        .{ "a\\\\u002Bb \\\\/c \\\\\\\\d", "a+b /c \\d" },
++        .{ "a%25252Fb", "a/b" },
++        .{ "a&amp;#x2F;b %26%2347%3Bc", "a/b /c" },
++        // `%25XX` is read in one go, so four percent-encodings come back in two reads.
++        .{ "a%2525252Fb", "a/b" },
++        // Not a third time.
++        .{ "a\\\\\\\\/b", "a\\/b" },
++    };
++    for (cases) |case| {
++        for ([_]usize{ 1, 2, 3, 7, 64 }) |piece| {
++            var c: Collect = .{};
++            defer c.deinit();
++            viewOf(case[0], piece, &c);
++            try testing.expectEqualStrings(case[1], c.out.items);
++        }
++    }
++}
++
++test "HTML references with zeros before their digits, without their ;, and by the standard's names" {
++    const cases = [_]struct { []const u8, []const u8 }{
++        .{ "a&#x000000002F;b&#0000000043;c", "a/b+c" },
++        .{ "a&#43b&#x2F;c&#61", "a+b/c=" },
++        .{ "a&sol;b&plus;c&equals;d&lowbar;e&bsol;g", "a/b+c=d_e\\g" },
++        .{ "&nosuch; &#; &#x; &", "&nosuch; &#; &#x; &" },
++    };
++    for (cases) |case| {
++        for ([_]usize{ 1, 5, 64 }) |piece| {
++            var c: Collect = .{};
++            defer c.deinit();
++            viewOf(case[0], piece, &c);
++            try testing.expectEqualStrings(case[1], c.out.items);
++        }
++    }
++}
++
++test "a byte of the view names the bytes of text it came from, and never more than text_per_byte" {
++    var c: Collect = .{};
++    defer c.deinit();
++    const text = "x%5Cu002By&#x" ++ "0000000000000000000000" ++ "2F;z";
++    viewOf(text, 1, &c);
++    try testing.expectEqualStrings("x+y/z", c.out.items);
++    try testing.expectEqual([2]u64{ 1, 9 }, c.spans.items[1]);
++    for (c.spans.items) |s| try testing.expect(s[1] - s[0] <= Unescaper.text_per_byte);
++    // A reference longer than the view reads stays as it is.
++    var long: Collect = .{};
++    defer long.deinit();
++    const zeros = "&#x" ++ "0000000000000000000000000000000000000000" ++ "2F;";
++    viewOf(zeros, 3, &long);
++    try testing.expectEqualStrings(zeros, long.out.items);
++}
++
++test "without nest the view is one reader's: a value with an escape's letters in it stays whole" {
++    // A password `ab\ncd%2F` written in JSON. One reader reads it back as it is; a second reader
++    // would turn its `\n` into a line break and its `%2F` into `/`. Both views are searched.
++    const text = "{\"p\":\"ab\\\\ncd\\u00252F\"}";
++    var one: Collect = .{};
++    defer one.deinit();
++    var u: Unescaper = .{ .opts = .{} };
++    u.feed(text, &one);
++    u.finish(&one);
++    try testing.expect(std.mem.find(u8, one.out.items, "ab\\ncd%2F") != null);
++    var two: Collect = .{};
++    defer two.deinit();
++    viewOf(text, 1, &two);
++    try testing.expect(std.mem.find(u8, two.out.items, "ab\\ncd%2F") == null);
++}

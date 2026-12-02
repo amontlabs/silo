@@ -1,0 +1,16 @@
+== fuzz3g-fixed-debug
+sb    iters   200000 ok   170829 refused    29171 panics       0 caps      0 props       0 max_reads      2 max_iter_ms     0 peak_mib    99 secs 0.8
+ext   iters   200000 ok    75802 refused   124198 panics       0 caps      0 props       0 max_reads      6 max_iter_ms     2 peak_mib    99 secs 3.4
+dir   iters   200000 ok   157291 refused    42709 panics       0 caps      0 props       0 max_reads      0 max_iter_ms     2 peak_mib    99 secs 0.3
+jbd   iters   200000 ok    43484 refused   156516 panics       0 caps      0 props       0 max_reads    152 max_iter_ms     3 peak_mib    99 secs 1.5
+show  iters   200000 ok   200000 refused        0 panics       0 caps      0 props       0 max_reads      0 max_iter_ms     0 peak_mib    99 secs 0.9
+load  iters    20000 ok    13830 refused     6170 panics       0 caps      0 props       0 max_reads    533 max_iter_ms    17 peak_mib   101 secs 4.1
+total iterations 1020000 in 11.0 s; distinct panic sites 0
+== fuzz3g-fixed-release
+sb    iters  1000000 ok   855176 refused   144824 panics       0 caps      0 props       0 max_reads      2 max_iter_ms     1 peak_mib    99 secs 1.7
+ext   iters  1000000 ok   377778 refused   622222 panics       0 caps      0 props       0 max_reads      7 max_iter_ms     0 peak_mib    99 secs 2.8
+dir   iters  1000000 ok   786993 refused   213007 panics       0 caps      0 props       0 max_reads      0 max_iter_ms     0 peak_mib    99 secs 0.6
+jbd   iters  1000000 ok   216841 refused   783159 panics       0 caps      0 props       0 max_reads    172 max_iter_ms     3 peak_mib    99 secs 3.3
+show  iters  1000000 ok  1000000 refused        0 panics       0 caps      0 props       0 max_reads      0 max_iter_ms     1 peak_mib    99 secs 1.7
+load  iters   100000 ok    69379 refused    30621 panics       0 caps      0 props       0 max_reads    677 max_iter_ms    18 peak_mib   101 secs 3.7
+total iterations 5100000 in 13.8 s; distinct panic sites 0

@@ -1,0 +1,78 @@
++- run test 5 pass, 4 fail (9 total)
+  0177.0.0.1: 177.0.0.1, public true
+  127.1: 127.0.0.1, public false
+  2130706433: 127.0.0.1, public false
+  0x7f.1: 127.0.0.1, public false
+  0x7f000001: 127.0.0.1, public false
+  2852039166: 169.254.169.254, public false
+  0251.0376.0251.0376: 169.254.169.254, public false
+  10.1: 10.0.0.1, public false
+  0.0.0.0: 0.0.0.0, public false
+  0: 0.0.0.0, public false
+error: 'wave5f_test.test.W5F-B1: every writer's form of the value is unreadable after the streaming redactor, in both modes' failed:
+         stream runs: .NET JSON inside a JSON string (json, json): the program reads the value
+         stream runs: URL with % escaped in JSON (json, url): the program reads the value
+         stream runs: a URL encoded three times (url, url, url): the program reads the value
+         stream runs: HTML5 named references &sol; &plus; &equals; (html): the program reads the value
+         stream runs: HTML numeric references padded with zeros (html): the program reads the value
+         stream runs: HTML numeric reference without ; (html): the program reads the value
+         stream runs: UTF-16LE with a BOM (utf16le): the program reads the value
+         stream runs: UTF-16BE (utf16be): the program reads the value
+         stream whole: PHP JSON in a URL query (url, json): the program reads the value
+         stream whole: .NET JSON inside a JSON string (json, json): the program reads the value
+         stream whole: URL with % escaped in JSON (json, url): the program reads the value
+         stream whole: a URL encoded three times (url, url, url): the program reads the value
+         stream whole: HTML5 named references &sol; &plus; &equals; (html): the program reads the value
+         stream whole: HTML numeric references padded with zeros (html): the program reads the value
+         stream whole: HTML numeric reference without ; (html): the program reads the value
+         stream whole: UTF-16LE with a BOM (utf16le): the program reads the value
+         stream whole: UTF-16BE (utf16be): the program reads the value
+       expected 0, found 17
+error: 'wave5f_test.test.W5F-B1: every writer's form of the value is unreadable in a reply or a head held whole, in both modes' failed:
+         held runs: .NET JSON inside a JSON string (json, json): the program reads the value
+         held runs: URL with % escaped in JSON (json, url): the program reads the value
+         held runs: a URL encoded three times (url, url, url): the program reads the value
+         held runs: HTML5 named references &sol; &plus; &equals; (html): the program reads the value
+         held runs: HTML numeric references padded with zeros (html): the program reads the value
+         held runs: HTML numeric reference without ; (html): the program reads the value
+         held runs: UTF-16LE with a BOM (utf16le): the program reads the value
+         held runs: UTF-16BE (utf16be): the program reads the value
+         held whole: PHP JSON in a URL query (url, json): the program reads the value
+         held whole: .NET JSON inside a JSON string (json, json): the program reads the value
+         held whole: URL with % escaped in JSON (json, url): the program reads the value
+         held whole: a URL encoded three times (url, url, url): the program reads the value
+         held whole: HTML5 named references &sol; &plus; &equals; (html): the program reads the value
+         held whole: HTML numeric references padded with zeros (html): the program reads the value
+         held whole: HTML numeric reference without ; (html): the program reads the value
+         held whole: UTF-16LE with a BOM (utf16le): the program reads the value
+         held whole: UTF-16BE (utf16be): the program reads the value
+       expected 0, found 17
+error: 'wave5f_test.test.W5F-B1: a gzip reply that streams with any writer's form of the value is cut, in both modes' failed:
+         guard runs piece 4096: .NET JSON inside a JSON string (json, json): forwarded whole
+         guard runs piece 4096: URL with % escaped in JSON (json, url): forwarded whole
+         guard runs piece 4096: a URL encoded three times (url, url, url): forwarded whole
+         guard runs piece 4096: HTML5 named references &sol; &plus; &equals; (html): forwarded whole
+         guard runs piece 4096: HTML numeric references padded with zeros (html): forwarded whole
+         guard runs piece 4096: HTML numeric reference without ; (html): forwarded whole
+         guard runs piece 4096: UTF-16LE with a BOM (utf16le): forwarded whole
+         guard runs piece 4096: UTF-16BE (utf16be): forwarded whole
+         guard whole piece 4096: PHP JSON in a URL query (url, json): forwarded whole
+         guard whole piece 4096: .NET JSON inside a JSON string (json, json): forwarded whole
+         guard whole piece 4096: URL with % escaped in JSON (json, url): forwarded whole
+         guard whole piece 4096: a URL encoded three times (url, url, url): forwarded whole
+         guard whole piece 4096: HTML5 named references &sol; &plus; &equals; (html): forwarded whole
+         guard whole piece 4096: HTML numeric references padded with zeros (html): forwarded whole
+         guard whole piece 4096: HTML numeric reference without ; (html): forwarded whole
+         guard whole piece 4096: UTF-16LE with a BOM (utf16le): forwarded whole
+         guard whole piece 4096: UTF-16BE (utf16be): forwarded whole
+       expected 0, found 17
+error: 'wave5f_test.test.fuzz: a random key written by one or two random writers is unreadable after the boundary, in both modes' failed:
+         runs { .html_named, .html_hex }: {"a":1,"x":"z6H&#x26;sol&#x3B;9CvOLxgIhQKMlXeqS&#x26;plus&#x3B;s&#x26;plus&#x3B;PcL1Nxb&#x26;plus&#x3B;LNiWXcupS","z":"tail text"}
+         runs { .html_named, .html_hex }: {"a":1,"x":"z6H&#x26;sol&#x3B;9CvOLxgIhQKMlXeqS&#x26;plus&#x3B;s&#x26;plus&#x3B;PcL1Nxb&#x26;plus&#x3B;LNiWXcupS","z":"tail text"}
+         whole { .html_named, .html_hex }: {"a":1,"x":"z6H&#x26;sol&#x3B;9CvOLxgIhQKMlXeqS&#x26;plus&#x3B;s&#x26;plus&#x3B;PcL1Nxb&#x26;plus&#x3B;LNiWXcupS","z":"tail text"}
+         whole { .html_named, .html_hex }: {"a":1,"x":"z6H&#x26;sol&#x3B;9CvOLxgIhQKMlXeqS&#x26;plus&#x3B;s&#x26;plus&#x3B;PcL1Nxb&#x26;plus&#x3B;LNiWXcupS","z":"tail text"}
+         runs { .html_named, .url_all }: {"a":1,"x":"%66%52%49%26%65%71%75%61%6c%73%3b%45%67%42%55%68%64%78%26%65%71%75%61%6c%73%3b%45%34%26%73%6f%6c%3b%78%78%47%5a%30%74%73%67%34%66%6a%69%4a%62%49%47%7a%6d%26%73%6f%6c%3b%73%49%5a%73%31%56%71%51%72%75%74%26%73%6f%6c%3b%32%70%64%38%32%41%79%34%72%6e%57%43%63%26%73%6f%6c%3b%71","z":"tail text"}
+         6000 keys a reader reads back, 5636 of 12000 outputs still readable
+       expected 0, found 5636
+Build Summary: 3/5 steps succeeded (1 failed); 5/9 tests passed (4 failed)
++- run test 5 pass, 4 fail (9 total)

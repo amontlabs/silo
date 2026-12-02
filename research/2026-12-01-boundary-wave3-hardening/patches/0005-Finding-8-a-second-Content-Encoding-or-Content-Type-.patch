@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wave3d <wave3d@localhost>
+Date: Tue, 1 Dec 2026 23:01:05 +0100
+Subject: [PATCH 05/14] Finding 8: a second Content-Encoding or Content-Type is
+ refused, in requests and replies
+
+---
+ src/http1.zig | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/research/2026-11-30-boundary-tls-parsers-secrets/src/http1.zig b/research/2026-11-30-boundary-tls-parsers-secrets/src/http1.zig
+index c2fd5a3..7a7186d 100644
+--- a/research/2026-11-30-boundary-tls-parsers-secrets/src/http1.zig
++++ b/research/2026-11-30-boundary-tls-parsers-secrets/src/http1.zig
+@@ -57,6 +57,10 @@ pub const Refusal = error{
+     TwoContentLengths,
+     BadContentLength,
+     TwoTransferEncodings,
++    /// A second `Content-Encoding` or `Content-Type`: RFC 9110 joins them into one list, which a
++    /// program reads as every coding in it, where a reader that keeps one reads another body.
++    TwoContentEncodings,
++    TwoContentTypes,
+     BadTransferEncoding,
+     LengthAndChunked,
+     AmbiguousFramingName,
+@@ -94,6 +98,8 @@ pub fn refusalName(err: anyerror) []const u8 {
+         error.TwoContentLengths => "two-content-lengths",
+         error.BadContentLength => "bad-content-length",
+         error.TwoTransferEncodings => "two-transfer-encodings",
++        error.TwoContentEncodings => "two-content-encodings",
++        error.TwoContentTypes => "two-content-types",
+         error.BadTransferEncoding => "bad-transfer-encoding",
+         error.LengthAndChunked => "length-and-chunked",
+         error.AmbiguousFramingName => "ambiguous-framing-name",
+@@ -233,8 +239,10 @@ const Fields = struct {
+             } else if (isUnderscoreSpelling(name, "content-length") or isUnderscoreSpelling(name, "transfer-encoding") or isUnderscoreSpelling(name, "host")) {
+                 return error.AmbiguousFramingName;
+             } else if (eqlIgnoreCase(name, "content-encoding")) {
++                if (f.content_encoding != null) return error.TwoContentEncodings;
+                 f.content_encoding = value;
+             } else if (eqlIgnoreCase(name, "content-type")) {
++                if (f.content_type != null) return error.TwoContentTypes;
+                 f.content_type = value;
+             } else if (eqlIgnoreCase(name, "connection")) {
+                 var it = std.mem.tokenizeAny(u8, v, ", \t");

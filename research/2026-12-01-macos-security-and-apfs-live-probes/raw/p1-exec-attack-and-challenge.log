@@ -1,0 +1,17 @@
+--- plain protocol
+ready (plain, trusted = anchor apple)
+  [attacker pid=14035 pidversion=12625840 before exec]
+conn 0 plain: request="network set-mode c1 open" peer=com.apple.sleep pidversion=12625841 -> ACCEPTED
+--- challenge protocol
+ready (challenge, trusted = anchor apple)
+conn 0 challenge: T1 peer=p1_challenge pidversion=12625851 -> refused before the nonce
+  [attacker: denied before any request]
+conn 1 challenge: T1 peer=p1_challenge pidversion=12625854 -> refused before the nonce
+  [child: denied]
+conn 2 challenge: T1 peer=com.apple.python3 pid=14112/v12626019; T2 peer=com.apple.python3 pid=14112/v12626019; nonce ok -> ACCEPTED
+  [python got: ok ]
+--- challenge protocol, T1 read 300 ms late (the connecting pid has exec'd)
+ready (challenge, trusted = anchor apple)
+conn 0 challenge: T1 peer=com.apple.sleep pid=14116/v12626029; T2 peer=p1_challenge pid=14117/v12626028; nonce ok -> refused (token changed or no nonce)
+  [child got: denied
+]
