@@ -423,7 +423,12 @@ pub const World = struct {
     /// be kept out of every write from now on, and is the one the vault holds for `id`.
     fn holdValue(w: *World, st: *const core.State, i: usize, id: api.SecretId) void {
         w.given[i] = true;
-        for (w.owners.items) |o| if (o.history == st.history and o.id == id) return;
+        // A number an add took that never became durable is given again: the add that holds it
+        // now is its owner.
+        for (w.owners.items) |*o| if (o.history == st.history and o.id == id) {
+            o.value = i;
+            return;
+        };
         w.owners.append(w.gpa, .{ .history = st.history, .id = id, .value = i }) catch @panic("out of memory");
     }
 
@@ -731,7 +736,7 @@ pub const World = struct {
             const vi = valueIndex(w.opts.values, item.value) orelse continue;
             var buf: [secret_vault.item_max]u8 = undefined;
             const v = w.valueOf(1 - vi);
-            const digest = api.secretValueDigest(&key, v);
+            const digest = secret_vault.itemDigest(&key, it.account, v);
             w.kc.keychain().put(it.account, secret_vault.encodeItem(&buf, .live, &digest, v)) catch return;
         }
     }
@@ -2457,4 +2462,30 @@ test "a bundle replaces only an empty directory or an earlier bundle, whatever m
         defer sys.freeNames(testing.allocator, listed);
         try testing.expectEqual(@as(usize, 1), listed.len);
     }
+}
+
+test "an add whose slot is lost, then another secret under its number, deleted: no value is written after a start" {
+    // The sequence of round 1's finding: the first add's item is written under the next number
+    // and its slot is lost; the second secret takes that number and is deleted; after a start a
+    // program asks to open a URL that holds both values.
+    var machine: SimSys = .init(testing.allocator, .{ .seed = 1 });
+    defer machine.deinit();
+    var w: World = try .init(testing.allocator, &machine, .{ .seed = 1 });
+    defer w.deinit();
+    w.watch();
+    for ([_]Action{ .register, .{ .call = script.setupMain }, .{ .drive = .{} } }) |a| try w.run(a);
+    {
+        const p = try w.ensureStarted();
+        machine.fault = .{ .at = machine.op_calls.get(.flush) + 1, .op = .flush, .effect = .crash };
+        if (w.call(p, script.addFirst(&w).?)) |_| return error.TestUnexpectedResult else |_| {}
+        machine.fault = null;
+        w.afterStop();
+    }
+    for ([_]Action{ .{ .call = script.addSecond }, .{ .call = script.deleteSecond }, .{ .drive = .{} } }) |a| try w.run(a);
+    w.crash(.lose_all);
+    try w.run(.link_requested_any);
+    try expectNone(w.violation);
+    const st = w.proc.?.state();
+    try testing.expectEqual(@as(usize, 0), st.secrets.len);
+    for (st.links.constSlice()) |*l| for (w.forms) |fs| for (fs) |f| try testing.expect(std.mem.indexOf(u8, l.url.slice(), f) == null);
 }

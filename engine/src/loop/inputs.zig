@@ -358,6 +358,13 @@ fn wipeAndDrop(url: *api.Url) Taken {
 
 pub const RecordError = error{ WriteFailed, OutOfMemory };
 
+/// The secrets an input deleted, each with the value its tombstone holds, valid until the
+/// tombstone is erased: what the runtime writes to the Keychain once the input is durable.
+pub const Buried = struct {
+    items: [core.limits.events_per_input_max]struct { id: api.SecretId, value: []const u8 } = undefined,
+    len: usize = 0,
+};
+
 /// After `core.apply` changed the state and the input's slot is flushed at `wall_ns`: the vault
 /// follows the secrets the input added and deleted, then the input's record lines are written and
 /// made durable. `secret_value` is the value of a `secrets.add`: it goes into the vault before the
@@ -370,6 +377,7 @@ pub fn followAndRecord(
     events: ?core.EventRange,
     secret_value: ?[]const u8,
     wall_ns: i64,
+    buried: *Buried,
 ) RecordError!void {
     const range = events orelse return;
     var seq = range.first;
@@ -385,7 +393,10 @@ pub fn followAndRecord(
                 };
             },
             // The value stays, searched for only, until you say the secret is revoked.
-            .secret_deleted => |e| vault.bury(e.secret),
+            .secret_deleted => |e| if (vault.bury(e.secret)) |v| {
+                buried.items[buried.len] = .{ .id = e.secret, .value = v };
+                buried.len += 1;
+            },
             .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state => {},
             .computer_dropped, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked => {},
             .secret_host, .secret_attached, .secret_detached, .link_requested => {},

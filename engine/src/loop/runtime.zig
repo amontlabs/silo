@@ -222,9 +222,17 @@ pub const Runtime = struct {
             const item = secret_vault.decodeItem(it.data) orelse continue;
             if (item.value.len == 0) continue;
             // An item of this history names a secret of it; any other is a lost history's.
-            const id: ?api.SecretId = if (secret_vault.parseAccount(it.account)) |a| (if (a.history == history) a.id else null) else null;
+            var id: ?api.SecretId = if (secret_vault.parseAccount(it.account)) |a| (if (a.history == history) a.id else null) else null;
+            // A number the state has not given yet: an add whose item was written and whose
+            // slot was not. Its value is searched for, and its item set aside under a name of
+            // its own, so that the secret the state next gives that number is the only one its
+            // name ever holds.
+            if (id) |own| if (@backingInt(own) >= st.next.secret) {
+                rt.setAside(it.account, item.value);
+                id = null;
+            };
             if (id) |own| if (rowOf(st, own)) {
-                const own_value = std.crypto.timing_safe.eql([32]u8, item.digest, api.secretValueDigest(&rt.seal_key, item.value));
+                const own_value = std.crypto.timing_safe.eql([32]u8, item.digest, secret_vault.itemDigest(&rt.seal_key, it.account, item.value));
                 if (own_value and !rt.vault.has(own)) {
                     rt.vault.put(own, item.value) catch |err| switch (err) {
                         error.Full, error.TooLong => return error.KeychainUnavailable,
@@ -243,6 +251,23 @@ pub const Runtime = struct {
         for (st.secrets.constSlice()) |*row| rt.stats.missing_at_start += @intFromBool(!rt.vault.has(row.id));
     }
 
+    /// Moves the item `account` to the name `asideAccount` gives its value. A Keychain that
+    /// refuses leaves it: the value is searched for all the same, from the vault.
+    fn setAside(rt: *Runtime, account: []const u8, v: []const u8) void {
+        var acc_buf: [keychain.account_max]u8 = undefined;
+        const aside = secret_vault.asideAccount(&acc_buf, @backingInt(rt.store.state.history), v);
+        var buf: [secret_vault.item_max]u8 = undefined;
+        defer std.crypto.secureZero(u8, &buf);
+        const digest = secret_vault.itemDigest(&rt.seal_key, aside, v);
+        rt.keychain.put(aside, secret_vault.encodeItem(&buf, .tombstone, &digest, v)) catch |err| switch (err) {
+            error.Locked, error.Unavailable => return,
+        };
+        rt.keychain.remove(account) catch |err| switch (err) {
+            // Both names hold the value: the next add under the old one writes over it.
+            error.Locked, error.Unavailable => {},
+        };
+    }
+
     /// Whether every secret of the state has its value in the vault (`VaultGate`). While one
     /// has none, no URL a program asked to open is taken, and no record text is handed out.
     pub fn vaultComplete(rt: *const Runtime) bool {
@@ -256,34 +281,24 @@ pub const Runtime = struct {
         var acc_buf: [keychain.account_max]u8 = undefined;
         var buf: [secret_vault.item_max]u8 = undefined;
         defer std.crypto.secureZero(u8, &buf);
-        const digest = api.secretValueDigest(&rt.seal_key, value);
-        try rt.keychain.put(rt.accountOf(&acc_buf, id), secret_vault.encodeItem(&buf, .live, &digest, value));
+        const account = rt.accountOf(&acc_buf, id);
+        const digest = secret_vault.itemDigest(&rt.seal_key, account, value);
+        try rt.keychain.put(account, secret_vault.encodeItem(&buf, .live, &digest, value));
     }
 
     /// Marks the items of the secrets an input deleted as tombstones. The item keeps the value
     /// either way, and an item with no secret is searched for at the next start: a Keychain that
     /// refuses the change loses nothing.
-    fn buryItems(rt: *Runtime) void {
-        const range = rt.outputs.events orelse return;
-        var seq = range.first;
-        while (seq <= range.last) : (seq += 1) {
-            const r = rt.store.state.ring.get(seq) orelse continue;
-            switch (r.event) {
-                .secret_deleted => |e| {
-                    const v = rt.vault.searchedValue(e.secret) orelse continue;
-                    var acc_buf: [keychain.account_max]u8 = undefined;
-                    var buf: [secret_vault.item_max]u8 = undefined;
-                    defer std.crypto.secureZero(u8, &buf);
-                    const digest = api.secretValueDigest(&rt.seal_key, v);
-                    rt.keychain.put(rt.accountOf(&acc_buf, e.secret), secret_vault.encodeItem(&buf, .tombstone, &digest, v)) catch |err| switch (err) {
-                        error.Locked, error.Unavailable => {},
-                    };
-                },
-                .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state => {},
-                .computer_dropped, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked => {},
-                .secret_added, .secret_host, .secret_attached, .secret_detached, .link_requested => {},
-                .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished => {},
-            }
+    fn buryItems(rt: *Runtime, buried: *const inputs.Buried) void {
+        for (buried.items[0..buried.len]) |b| {
+            var acc_buf: [keychain.account_max]u8 = undefined;
+            var buf: [secret_vault.item_max]u8 = undefined;
+            defer std.crypto.secureZero(u8, &buf);
+            const account = rt.accountOf(&acc_buf, b.id);
+            const digest = secret_vault.itemDigest(&rt.seal_key, account, b.value);
+            rt.keychain.put(account, secret_vault.encodeItem(&buf, .tombstone, &digest, b.value)) catch |err| switch (err) {
+                error.Locked, error.Unavailable => {},
+            };
         }
     }
 
@@ -470,13 +485,14 @@ pub const Runtime = struct {
         if (rt.crash_after_flushes) |n| {
             if (rt.stats.inputs_flushed >= n) return error.Crashed;
         }
-        inputs.followAndRecord(st, &rt.vault, &rt.recording, rt.outputs.events, secret_value, wall_ns) catch |err| switch (err) {
+        var buried: inputs.Buried = .{};
+        inputs.followAndRecord(st, &rt.vault, &rt.recording, rt.outputs.events, secret_value, wall_ns, &buried) catch |err| switch (err) {
             // The input is durable and its events are in the ring: its lines are written by the
             // catch-up before the next input, rather than the engine stopping.
             error.OutOfMemory => rt.record_behind = true,
             error.WriteFailed => return error.WriteFailed,
         };
-        rt.buryItems();
+        rt.buryItems(&buried);
     }
 
     /// Writes the lines a want of memory kept from the record, from the ring. A second want of
@@ -982,7 +998,8 @@ test "a secret's value is kept in the Keychain, named by its history, and comes 
     const item = itemOf(c, id).?;
     try testing.expectEqual(secret_vault.ItemKind.live, item.kind);
     try testing.expectEqualStrings("kc-value-0042", item.value);
-    try testing.expectEqualSlices(u8, &api.secretValueDigest(&c.rt.seal_key, "kc-value-0042"), &item.digest);
+    var acc_buf: [keychain.account_max]u8 = undefined;
+    try testing.expectEqualSlices(u8, &secret_vault.itemDigest(&c.rt.seal_key, c.rt.accountOf(&acc_buf, id), "kc-value-0042"), &item.digest);
     try restartAfterCrash(c);
     try testing.expectEqualStrings("kc-value-0042", c.rt.vault.value(id).?);
     try testing.expect(c.rt.vaultComplete());
@@ -1101,7 +1118,7 @@ test "a value of another history is searched for and never handed out (KcUnique,
     var acc_buf: [keychain.account_max]u8 = undefined;
     var buf: [secret_vault.item_max]u8 = undefined;
     const other = secret_vault.accountOf(&acc_buf, @backingInt(c.rt.state().history) +% 1, id);
-    const digest = api.secretValueDigest(&c.rt.seal_key, "lost-history-2");
+    const digest = secret_vault.itemDigest(&c.rt.seal_key, other, "lost-history-2");
     try c.kc_iface.put(other, secret_vault.encodeItem(&buf, .live, &digest, "lost-history-2"));
     try restartAfterCrash(c);
     try testing.expectEqualStrings("this-history-1", c.rt.vault.value(id).?);
@@ -1124,4 +1141,50 @@ test "a locked or refusing Keychain at start: the engine does not start" {
     c.kc.locked = false;
     try c.rt.open(testing.allocator, &c.ops, .{ .data = "/data", .keychain = &c.kc_iface });
     c.rt.close(.clean);
+}
+
+test "an add whose slot was lost leaves no tombstone under the number the next secret takes: that secret's value stays searched for after it is deleted" {
+    const c = try testing.allocator.create(Caller);
+    defer testing.allocator.destroy(c);
+    try c.open();
+    defer c.close();
+    const main = try setupMain(c);
+    // 1. An add whose item is written under the next number, then the machine stops before
+    // its slot is durable.
+    c.sim.fault = .{ .at = c.sim.op_calls.get(.flush) + 1, .op = .flush, .effect = .crash };
+    if (c.send(try addSecret("first", &.{"api.example.com"}, "lost-add-value-1"))) |_| return error.TestUnexpectedResult else |_| {}
+    c.sim.fault = null;
+    try restartAfterCrash(c);
+    // 2. Another secret takes that number, and is deleted.
+    const id = (try c.accepted(try addSecret("second", &.{"api.example.com"}, "kept-value-2"))).secret.secret;
+    _ = try c.accepted(.{ .secrets = .{ .delete = .{ .secret = id } } });
+    try c.drive();
+    try testing.expectEqualStrings("kept-value-2", itemOf(c, id).?.value);
+    // 3. After a start, its value is still searched for, and so is the lost add's.
+    try restartAfterCrash(c);
+    try testing.expect(c.rt.vault.appearsIn("x kept-value-2 y"));
+    try testing.expect(c.rt.vault.appearsIn("x lost-add-value-1 y"));
+    try askToOpen(c, main, "https://x.example.com/?a=kept-value-2&b=lost-add-value-1");
+    const url = c.rt.state().links.constSlice()[0].url.slice();
+    try testing.expect(std.mem.indexOf(u8, url, "kept-value-2") == null);
+    try testing.expect(std.mem.indexOf(u8, url, "lost-add-value-1") == null);
+}
+
+test "an item moved to another secret's name is not that secret's value, though its digest was made with the seal key" {
+    const c = try testing.allocator.create(Caller);
+    defer testing.allocator.destroy(c);
+    try c.open();
+    defer c.close();
+    const a = (try c.accepted(try addSecret("a", &.{"api.example.com"}, "value-of-a-1"))).secret.secret;
+    const b = (try c.accepted(try addSecret("b", &.{"api.example.com"}, "value-of-b-2"))).secret.secret;
+    // a's item, whole, under b's name.
+    var acc_buf: [keychain.account_max]u8 = undefined;
+    const a_item = c.kc.get(c.rt.accountOf(&acc_buf, a)).?;
+    const copy = try testing.allocator.dupe(u8, a_item);
+    defer testing.allocator.free(copy);
+    try c.kc_iface.put(c.rt.accountOf(&acc_buf, b), copy);
+    try restartAfterCrash(c);
+    try testing.expectEqualStrings("value-of-a-1", c.rt.vault.value(a).?);
+    try testing.expect(c.rt.vault.value(b) == null);
+    try testing.expect(!c.rt.vaultComplete());
 }
