@@ -3,5 +3,6 @@
   "answer": "Silo ships the live ext4 jbd2 commit tap in MVP (verified on Apple Silicon on 29 November 2026 at -0.0% wall-time overhead, 0 gaps, 0 ring drops across 8 boots), reading committed transactions directly from libkrun's virtio-blk write hook via a single-copy bounce buffer (<= 1 MiB) so guest root cannot modify bytes after inspection. Linux computers boot with the root ext4 filesystem on the whole disk and `CONFIG_BLK_DEV_WRITE_MOUNTED=n` so root inside cannot forge journal blocks through `/dev/vda`; until all guards are active, tap lines are treated as reports rather than facts. Any journal block belonging to an already-applied transaction, any metadata block written outside the journal without a matching commit, or any inconsistent ext4 directory structure emits an explicit `gap`. Checksumless journals are still read, with each emitted line tagged `checksum_unchecked`. File fact paths are capped at 4,096 bytes (`<deep INODE>/…` or `<orphan INODE>`). Retained checkpoints reconcile and backstop the stream; unowned raw blocks are shown so the books balance at block level. What never leaves guest memory (unflushed page cache, `tmpfs`, or short-lived files deleted within one commit) is covered only as unverified reports from Silo's Linux kernel ring (`processes-from-inside-linux-v2`).",
   "replaces": [
     "file-changes-from-outside"
-  ]
+  ],
+  "verdict": "take"
 }
