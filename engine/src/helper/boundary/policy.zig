@@ -87,10 +87,10 @@ pub fn decide(p: *const Config, ask: Ask) Decision {
         .closed => return .{ .refuse = "network-closed" },
         .open => {
             if (ask.no_name or ask.name_is_address) return .pass;
-            if (p.isRead(ask.host)) {
-                if (ask.ech) return .{ .refuse = "encrypted-server-name" };
-                return .read;
-            }
+            // An encrypted name (ECH, or Chrome's GREASE of it) changes nothing on a host Silo
+            // reads: it ends the connection itself, and a client that really encrypted its name
+            // stops at the certificate (`ech_required`).
+            if (p.isRead(ask.host)) return .read;
             return .pass;
         },
         .limited => {
@@ -98,9 +98,11 @@ pub fn decide(p: *const Config, ask: Ask) Decision {
             if (ask.no_name) return .{ .refuse = "no-server-name" };
             if (ask.name_is_address) return .{ .refuse = "address-as-server-name" };
             if (namesInside(ask.host)) return .{ .refuse = "name-inside" };
-            // An encrypted name hides the host the program reaches: refused, read host or not.
-            if (ask.ech) return .{ .refuse = "encrypted-server-name" };
+            // A read host's connection Silo ends itself: an encrypted name hides nothing there.
             if (p.isRead(ask.host)) return .read;
+            // A connection passed unread is allowed by the name it gives, which an encrypted
+            // name may not be: refused.
+            if (ask.ech) return .{ .refuse = "encrypted-server-name" };
             if (Config.inList(p.allow, ask.host)) return .pass;
             return .{ .refuse = "host-not-on-the-list" };
         },
@@ -456,7 +458,9 @@ test "a limited computer refuses names inside, addresses, encrypted names and ho
     try testing.expectEqualStrings("address-as-server-name", decide(&p, .{ .host = "", .name_is_address = true }).refuse);
     try testing.expectEqualStrings("no-server-name", decide(&p, .{ .host = "", .no_name = true }).refuse);
     try testing.expectEqualStrings("encrypted-server-name", decide(&p, .{ .host = "github.com", .ech = true }).refuse);
-    try testing.expectEqualStrings("encrypted-server-name", decide(&p, .{ .host = "registry.npmjs.org", .ech = true }).refuse);
+    // An encrypted name is refused where the name decides a connection passed unread, and
+    // changes nothing where Silo ends the connection itself.
+    try testing.expect(decide(&p, .{ .host = "registry.npmjs.org", .ech = true }).same(.read));
     try testing.expectEqualStrings("host-not-on-the-list", decide(&p, .{ .host = "example.com" }).refuse);
 }
 
@@ -468,7 +472,7 @@ test "an open computer passes addresses and reads its read hosts; a closed one r
     try testing.expect(decide(&open, .{ .host = "", .name_is_address = true }).same(.pass));
     try testing.expect(decide(&open, .{ .host = "example.com", .ech = true }).same(.pass));
     try testing.expect(decide(&open, .{ .host = "registry.npmjs.org" }).same(.read));
-    try testing.expectEqualStrings("encrypted-server-name", decide(&open, .{ .host = "registry.npmjs.org", .ech = true }).refuse);
+    try testing.expect(decide(&open, .{ .host = "registry.npmjs.org", .ech = true }).same(.read));
     var closed = try parsePolicy(
         \\{"computer":"c1","epoch":2,"mode":"closed","roots":"r"}
     );
