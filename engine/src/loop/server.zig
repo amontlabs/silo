@@ -1197,6 +1197,12 @@ pub const Engine = struct {
         fn taken(p: *const Indexed) []const receipt_index.Taken {
             return p.index.taken.items;
         }
+
+        fn parentOfTaken(p: *const Indexed, mark: receipt_index.Taken) ?receipt_index.Taken {
+            const parent = mark.parent orelse return null;
+            const at = p.index.takenOf(parent) orelse return null;
+            return p.taken()[at];
+        }
     };
 
     const no_record: receipt_index.Index = .{};
@@ -1333,11 +1339,11 @@ pub const Engine = struct {
         const taken = p.taken();
         for (taken) |m| {
             if (l.after) |a| if (m.checkpoint <= @backingInt(a)) continue;
-            // The receipt named by a checkpoint ends at its first line, and starts after the
-            // checkpoint taken before that one, or at the record's first line.
+            // The receipt named by a checkpoint ends at its first line and starts at its parent
+            // in this record, if it has one.
             const at = p.index.takenOf(m.checkpoint).?;
             const to = taken[at];
-            const from: ?receipt_index.Taken = if (at == 0) null else taken[at - 1];
+            const from: ?receipt_index.Taken = p.parentOfTaken(taken[at]);
             if (l.since_ns) |since| if (to.time_ns < since) continue;
             if (l.until_ns) |until| if (to.time_ns >= until) continue;
             if (out.rows.isFull()) {
@@ -1399,22 +1405,57 @@ pub const Engine = struct {
             };
             const at = p.index.takenOf(@backingInt(id)) orelse continue;
             const taken = p.taken();
-            return self.receiptOfSpan(arena, loaded, &p, if (at == 0) null else taken[at - 1], &p, taken[at], @fromBackingInt(computer));
+            return self.receiptOfSpan(arena, loaded, &p, p.parentOfTaken(taken[at]), taken[at], @fromBackingInt(computer));
         }
         return .{ .refused = .unknown_receipt };
     }
 
-    /// The receipt of the lines of `p` after the line of `from`, or from its first line, up to
-    /// and with the line of `to`. `from` is a checkpoint of the record of `from_p`.
-    fn receiptOfSpan(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, from_p: *const Indexed, from: ?receipt_index.Taken, p: *const Indexed, to: receipt_index.Taken, computer: api.ComputerId) error{OutOfMemory}!Resolution {
-        const lines = switch (try self.spanOf(arena, loaded, p, if (from) |f| f.at.seq else 0, to.at.seq)) {
+    fn receiptOfSpan(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, p: *const Indexed, from: ?receipt_index.Taken, to: receipt_index.Taken, computer: api.ComputerId) error{OutOfMemory}!Resolution {
+        const lines = switch (try self.causalSpan(arena, loaded, p, from, to)) {
             .refused => |code| return .{ .refused = code },
             .ok => |lines| lines,
         };
-        return self.receiptOf(arena, loaded, from_p, from, p, to, computer, lines);
+        return self.receiptOf(arena, loaded, p, from, p, to, computer, lines);
     }
 
-    /// The receipt from `from`, a checkpoint of `from_p`'s record, or from the start, to `to`, one
+    /// Read the record stretches on the path from `from` to `to`. A restore begins a new
+    /// stretch at the restore line, which names both the checkpoint left and the one resumed.
+    fn causalSpan(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, p: *const Indexed, from: ?receipt_index.Taken, to: receipt_index.Taken) error{OutOfMemory}!LinesRead {
+        var spans: std.ArrayList([]const receipts.Line) = .empty;
+        const start_seq = if (from) |f| f.at.seq else 0;
+        var end = to;
+        var count: usize = 0;
+        while (end.at.seq != start_seq) {
+            if (end.at.seq < start_seq) return .{ .refused = .unknown_checkpoint };
+            const previous = if (end.parent) |parent|
+                if (p.index.takenOf(parent)) |i| p.taken()[i] else null
+            else
+                null;
+            const previous_seq = if (previous) |parent| parent.at.seq else 0;
+            if (previous_seq >= end.at.seq) return .{ .refused = .log_damaged };
+            if (previous_seq < start_seq) return .{ .refused = .unknown_checkpoint };
+            const after = @max(previous_seq, end.restored_at -| 1);
+            const lines = switch (try self.spanOf(arena, loaded, p, after, end.at.seq)) {
+                .refused => |code| return .{ .refused = code },
+                .ok => |lines| lines,
+            };
+            try spans.append(arena, lines);
+            count += lines.len;
+            end = previous orelse break;
+        }
+        const lines = try arena.alloc(receipts.Line, count);
+        var at: usize = 0;
+        var i = spans.items.len;
+        while (i > 0) {
+            i -= 1;
+            const span = spans.items[i];
+            @memcpy(lines[at..][0..span.len], span);
+            at += span.len;
+        }
+        return .{ .ok = lines };
+    }
+
+    /// The receipt from `from`, a checkpoint of `from_p`'s record, or from the start_seq, to `to`, one
     /// of `p`'s, that holds `lines`. The times of the two checkpoints are read from their lines.
     fn receiptOf(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, from_p: *const Indexed, from: ?receipt_index.Taken, p: *const Indexed, to: receipt_index.Taken, computer: api.ComputerId, lines: []const receipts.Line) error{OutOfMemory}!Resolution {
         const from_line: ?*const receipts.Line = if (from) |f| switch (try self.lineAt(arena, loaded, from_p, f.at)) {
@@ -1459,17 +1500,13 @@ pub const Engine = struct {
         if (from == 0) return .{ .refused = .unknown_checkpoint };
         const to_at = target.index.takenOf(to) orelse return .{ .refused = .unknown_checkpoint };
         const to_mark = target.taken()[to_at];
-        if (target.index.takenOf(from) != null) {
-            // As `receipts.receiptBetween` reads a record whole: the last line of each.
-            const f = lastTakenOf(target.taken(), from).?;
-            const t = lastTakenOf(target.taken(), to).?;
-            if (t < f) return .{ .refused = .unknown_checkpoint };
-            return self.receiptOfSpan(arena, loaded, &target, target.taken()[f], &target, target.taken()[t], b.computer);
+        if (target.index.takenOf(from)) |from_at| {
+            return self.receiptOfSpan(arena, loaded, &target, target.taken()[from_at], to_mark, b.computer);
         }
         // The lines of each computer on the way, newest first: those after a line, up to a line.
-        const Part = struct { p: Indexed, after: u64, upto: u64 };
+        const Part = struct { p: Indexed, from: ?receipt_index.Taken, to: receipt_index.Taken };
         var parts: std.ArrayList(Part) = .empty;
-        try parts.append(arena, .{ .p = target, .after = 0, .upto = to_mark.at.seq });
+        try parts.append(arena, .{ .p = target, .from = null, .to = to_mark });
         var walked: std.ArrayList(u64) = .empty;
         try walked.append(arena, @backingInt(b.computer));
         var child_id = b.computer;
@@ -1509,13 +1546,11 @@ pub const Engine = struct {
                 const fork_mark = parent.taken()[fork_at];
                 if (held == from) break .{ .p = parent, .mark = fork_mark };
                 if (from_at) |f_at| {
-                    // Taken after the fork: the fork never had what came after it.
-                    if (f_at > fork_at) return .{ .refused = .unknown_checkpoint };
                     const f = parent.taken()[f_at];
-                    try parts.append(arena, .{ .p = parent, .after = f.at.seq, .upto = fork_mark.at.seq });
+                    try parts.append(arena, .{ .p = parent, .from = f, .to = fork_mark });
                     break .{ .p = parent, .mark = f };
                 }
-                try parts.append(arena, .{ .p = parent, .after = 0, .upto = fork_mark.at.seq });
+                try parts.append(arena, .{ .p = parent, .from = null, .to = fork_mark });
                 through = null;
             } else {
                 // None of the parent's lines is on the way, and a checkpoint it took is after.
@@ -1532,7 +1567,7 @@ pub const Engine = struct {
         while (i > 0) {
             i -= 1;
             const part = &parts.items[i];
-            const span = switch (try self.spanOf(arena, loaded, &part.p, part.after, part.upto)) {
+            const span = switch (try self.causalSpan(arena, loaded, &part.p, part.from, part.to)) {
                 .refused => |code| return .{ .refused = code },
                 .ok => |lines| lines,
             };
@@ -1997,16 +2032,6 @@ const SpanText = struct {
         return line.at.seq < s.upto;
     }
 };
-
-/// The last line of the checkpoint `checkpoint` among checkpoints taken, if it is one.
-fn lastTakenOf(taken: []const receipt_index.Taken, checkpoint: u64) ?usize {
-    var i = taken.len;
-    while (i > 0) {
-        i -= 1;
-        if (taken[i].checkpoint == checkpoint) return i;
-    }
-    return null;
-}
 
 /// What a line says of a computer or a checkpoint it may name.
 const IdField = union(enum) {
@@ -3417,4 +3442,95 @@ test "no event a follower replays and no read's answer holds a value the vault h
         }
     }
     try std.testing.expectEqual(@as(usize, 0), leaks);
+}
+
+/// An engine whose runtime is open on `ops`, with one computer, `main` (1), that took
+/// checkpoint 1, allowed `a.example`, took 2, went back to 1, allowed `b.example`, and took 3:
+/// 3's line names 1 as its parent.
+fn readyAcrossRestore(e: *Engine, gpa: std.mem.Allocator, ops: *const sys.Sys) !void {
+    var host = try openForReads(e, gpa, ops);
+    errdefer e.rt.close(.crash);
+    errdefer std.testing.allocator.destroy(e.reply);
+    const main: api.ComputerId = @fromBackingInt(1);
+    const calls = [_]api.MutationCall{
+        .{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } },
+        .{ .checkpoints = .{ .create = .{ .computer = main, .label = try api.Label.init("one") } } },
+        .{ .network = .{ .allow_host = .{ .computer = main, .host = try api.Host.init("a.example") } } },
+        .{ .checkpoints = .{ .create = .{ .computer = main, .label = try api.Label.init("two") } } },
+        .{ .checkpoints = .{ .restore = .{ .computer = main, .checkpoint = @fromBackingInt(1) } } },
+        .{ .network = .{ .allow_host = .{ .computer = main, .host = try api.Host.init("b.example") } } },
+        .{ .checkpoints = .{ .create = .{ .computer = main, .label = try api.Label.init("three") } } },
+    };
+    for (calls) |call| try host.run(call);
+}
+
+fn withAcrossRestore(comptime body: fn (e: *Engine, arena: std.mem.Allocator, loaded: *Engine.Loaded) anyerror!void) !void {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    try readyAcrossRestore(e, gpa, &ops);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    var loaded: Engine.Loaded = .{};
+    defer loaded.deinit(gpa);
+    try body(e, arena_state.allocator(), &loaded);
+}
+
+test "across a restore: the receipt a click on a checkpoint opens starts at the parent its line names" {
+    try withAcrossRestore(struct {
+        fn run(e: *Engine, arena: std.mem.Allocator, loaded: *Engine.Loaded) !void {
+            // `checkpoints.list`: 3 was taken after going back to 1.
+            try expectReply(try e.answer(&.{ .checkpoints = .{ .list = .{ .computer = @fromBackingInt(1), .after = null } } }));
+            const rows = e.reply.read.checkpoints_list.rows.constSlice();
+            try std.testing.expectEqual(@as(?u64, 1), if (rows[2].parent) |p| @backingInt(p) else null);
+            const ending = try receiptFor(e, arena, loaded, .{ .by_id = @fromBackingInt(3) });
+            try std.testing.expectEqual(@as(?u64, 1), ending.from_checkpoint);
+        }
+    }.run);
+}
+
+test "across a restore: a receipt from 1 to 3 holds nothing of the branch the restore left" {
+    try withAcrossRestore(struct {
+        fn run(e: *Engine, arena: std.mem.Allocator, loaded: *Engine.Loaded) !void {
+            const span = try receiptFor(e, arena, loaded, spanOf(1, 1, 3));
+            var saw_restore = false;
+            var left: usize = 0;
+            for (span.lines) |*l| {
+                const cp = receipts.intField(l.object, "checkpoint");
+                const of_branch = std.mem.indexOf(u8, l.raw, "a.example") != null or
+                    (std.mem.eql(u8, l.kind, "computer_checkpoint") and cp != null and cp.? == 2);
+                if (of_branch) left += 1;
+                if (std.mem.eql(u8, l.kind, "computer_checkpoint") and cp == 1 and
+                    !receipt_index.takenMark(l) and receipts.intField(l.object, "parent") == 2)
+                {
+                    saw_restore = true;
+                }
+            }
+            try std.testing.expect(saw_restore);
+            const markdown = try receipts.render(arena, &span, .markdown, false, false);
+            try std.testing.expect(std.mem.indexOf(u8, markdown, "went back to `#1` from `#2`") != null);
+            try std.testing.expectEqual(@as(usize, 0), left);
+        }
+    }.run);
+}
+
+test "across a restore: no receipt runs to 3 from 2, which is not on its way" {
+    try withAcrossRestore(struct {
+        fn run(e: *Engine, arena: std.mem.Allocator, loaded: *Engine.Loaded) !void {
+            switch (try e.resolveReceipt(arena, loaded, spanOf(1, 2, 3))) {
+                .refused => |code| try std.testing.expectEqual(api.ErrorCode.unknown_checkpoint, code),
+                .ok => {
+                    return error.TestUnexpectedResult;
+                },
+            }
+        }
+    }.run);
 }

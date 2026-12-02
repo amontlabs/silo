@@ -351,6 +351,17 @@ fn writeFactMd(w: *std.Io.Writer, arena: std.mem.Allocator, l: *const Line) (std
     try w.writeAll("- ");
     try writeProse(w, l.time);
     try w.writeAll(" ");
+    if (l.is_fact and std.mem.eql(u8, l.kind, "computer_checkpoint")) {
+        const taken = l.object.get("taken");
+        if (taken != null and taken.? == .bool and !taken.?.bool) {
+            if (intField(l.object, "checkpoint")) |checkpoint| {
+                if (intField(l.object, "parent")) |parent| {
+                    try w.print("went back to `#{d}` from `#{d}`\n", .{ checkpoint, parent });
+                    return;
+                }
+            }
+        }
+    }
     try writeCode(w, l.kind, .inline_text);
     try w.writeAll(" ");
     try writeCode(w, try factText(arena, l), .inline_text);
