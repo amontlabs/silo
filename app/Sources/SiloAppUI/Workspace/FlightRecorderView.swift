@@ -18,6 +18,7 @@ struct WorkspaceKindBadge: View {
         case .fact, .report: .neutral
         case .opinion: .opinion
         case .gap: .attention
+        case .unreadable: .neutral
         }
     }
 }
@@ -47,7 +48,8 @@ enum RecordPill: String, Hashable, Identifiable, CaseIterable, Sendable {
         switch row.kind {
         case .gap: return .gaps
         case .report: return .reports
-        case .fact, .opinion: break
+        // A row is a line read: one the app cannot read is shown apart, never in a pill.
+        case .fact, .opinion, .unreadable: break
         }
         switch row.line.kind {
         case .modelCall: return .model
@@ -613,8 +615,8 @@ private struct RecorderSubBar: View {
                 Image(systemName: "scissors")
                     .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(palette.ink3)
-                    .help("Showing the newest \(RecordLog.capacity) lines")
-                    .accessibilityLabel("Showing the newest \(RecordLog.capacity) lines")
+                    .help("Showing \(RecordLog.limitText)")
+                    .accessibilityLabel("Showing \(RecordLog.limitText)")
             }
             SiloTextField(placeholder: "Search", text: $search, compact: true, symbol: "magnifyingglass", clearable: true)
                 .frame(width: 168)
@@ -1415,6 +1417,9 @@ private final class RecorderCellView: NSView {
         case .gap:
             attributes[.font] = RecorderFont.gap
             attributes[.foregroundColor] = palette.nsInk
+        case .unreadable:
+            attributes[.font] = RecorderFont.fact
+            attributes[.foregroundColor] = palette.nsInk3
         }
         eventField.attributedStringValue = NSAttributedString(string: item.summary, attributes: attributes)
         eventField.toolTip = item.summary.count > 80 ? item.summary : nil
@@ -1517,7 +1522,7 @@ private final class RecorderBadgeView: NSView {
             foreground = palette.nsAmberText
             fill = palette.nsAmberWash
             stroke = .clear
-        case .fact, .report:
+        case .fact, .report, .unreadable:
             foreground = palette.nsInk2
             fill = palette.nsHover
             stroke = palette.nsLine

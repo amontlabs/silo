@@ -79,18 +79,25 @@ public struct ReceiptCut: Hashable, Sendable {
         guard let toIndex = marks.firstIndex(where: { $0.checkpoint == span.to }) else { return .unknown }
         let toMark = marks[toIndex]
         guard let from = span.from else {
-            // With older lines cut, a first mark held may not be the record's first.
+            // With older lines cut, a first mark held may not be the record's first. A line the
+            // app cannot read between the mark before and this one may be a mark itself, which
+            // the receipt would start at; one before the mark before cannot change where it starts.
             if toIndex == 0 && target.isTruncated { return .unknown }
             let after = toIndex > 0 ? marks[toIndex - 1].seq : nil
+            let start = after.map { RecordPosition(seq: $0, sub: 0) }
+            let end = RecordPosition(seq: toMark.seq, sub: 0)
+            if target.unreadable.contains(where: { u in (start.map { u.position > $0 } ?? true) && u.position < end }) {
+                return .unknown
+            }
             return .cut(ReceiptCut(segments: [Segment(computer: computer, afterSeq: after, throughSeq: toMark.seq)]))
         }
         if let f = marks.first(where: { $0.checkpoint == from }) {
             guard f.seq <= toMark.seq else { return .notOnTheWay }
             return .cut(ReceiptCut(segments: [Segment(computer: computer, afterSeq: f.seq, throughSeq: toMark.seq)]))
         }
-        // `from` may be on a computer this one was forked from. A record cut short may have
-        // lost its line.
-        if target.isTruncated { return .unknown }
+        // `from` may be on a computer this one was forked from. A record cut short, or holding a
+        // line the app cannot read, may have lost its line.
+        if target.mayLackLines { return .unknown }
         var segments = [Segment(computer: computer, afterSeq: nil, throughSeq: toMark.seq)]
         var child = computer
         var walked: Set<UInt64> = [computer]
@@ -124,11 +131,11 @@ public struct ReceiptCut: Hashable, Sendable {
                     segments.append(Segment(computer: parentId, afterSeq: f.seq, throughSeq: forkMark.seq))
                     break
                 }
-                if parent.isTruncated { return .unknown }
+                if parent.mayLackLines { return .unknown }
                 segments.append(Segment(computer: parentId, afterSeq: nil, throughSeq: forkMark.seq))
                 through = nil
             } else {
-                if parent.isTruncated { return .unknown }
+                if parent.mayLackLines { return .unknown }
                 // None of the parent's lines is on the way, and a checkpoint it took is after.
                 if fromMark != nil { return .notOnTheWay }
                 through = held

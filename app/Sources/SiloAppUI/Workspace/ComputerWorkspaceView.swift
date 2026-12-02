@@ -1374,6 +1374,8 @@ struct WorkspaceSpan {
     let isCut: Bool
     /// Gap lines in the window, and gaps of the receipt read.
     let gapCount: Int
+    /// The lines in the span the app cannot read, oldest first: shown apart from every kind.
+    var unreadable: [PresentedUnreadableLine] = []
     /// How many facts the receipt read left out, when it left any out: the record shown may then
     /// lack what the receipt holds, so an empty list says nothing about what the record holds.
     let receiptLeftOut: Int?
@@ -1469,16 +1471,9 @@ enum WorkspaceScoping {
             gaps = max(gaps, facts.gapCount)
             leftOut = facts.leftOut
         }
-        var cut = false
-        if let log = state?.value, log.isTruncated, let first = log.lines.first {
-            cut = window.isResolved && window.startsBefore(first)
-        }
-        for segment in window.ancestors {
-            if let log = store.recordsByComputer[segment.computer]?.value, log.isTruncated, let first = log.lines.first,
-               (segment.afterSeq ?? 0) + 1 < first.seq {
-                cut = true
-            }
-        }
+        let cut = isCut(
+            own: state?.value, window: window,
+            ancestors: window.ancestors.map { ($0, store.recordsByComputer[$0.computer]?.value) })
         var key: ReceiptKey?
         var boundsComputers = [computer]
         var problem: String?
@@ -1491,10 +1486,49 @@ enum WorkspaceScoping {
                     store: store, key: receiptKey, computers: boundsComputers, record: state, receiptShown: receiptShown)
             }
         }
-        return WorkspaceSpan(
+        var span = WorkspaceSpan(
             window: window, lines: own, receiptLines: receiptLines, state: state, isCut: cut, gapCount: gaps,
             receiptLeftOut: leftOut, isConnected: store.connectionState.isLive,
             receiptKey: key, boundsComputers: boundsComputers, boundsProblem: problem)
+        span.unreadable = unreadable(store: store, computer: computer, window: window)
+        return span
+    }
+
+    /// The lines of the window the app cannot read, oldest first, those of the computers on the
+    /// way first, as `lines` orders the lines read.
+    static func unreadable(store: SiloStore, computer: UInt64, window: WorkspaceWindow) -> [PresentedUnreadableLine] {
+        guard window.isResolved else { return [] }
+        func held(_ c: UInt64) -> RecordLog? { store.recordsByComputer[c]?.value }
+        func shown(_ lines: [UnreadableRecordLine], _ c: UInt64) -> [PresentedUnreadableLine] {
+            lines.map { PresentedUnreadableLine($0, scope: .computer(c)) }
+        }
+        guard let own = held(computer) else { return [] }
+        if window.isLive { return shown(own.unreadable, computer) }
+        let above = window.ancestors.flatMap { segment in
+            shown(held(segment.computer)?.unreadable(after: segment.afterSeq, through: segment.throughSeq) ?? [], segment.computer)
+        }
+        let mine = window.bySeq
+            ? own.unreadable(after: window.afterSeq, through: window.throughSeq)
+            : own.unreadable(fromNs: window.fromNs, toNs: window.toNs)
+        return above + shown(mine, computer)
+    }
+
+    /// Whether lines of the window may lie before the oldest line held, in this computer's
+    /// record or in that of a computer on the way. A record cut to its bounds that holds no line
+    /// the app can read, as when one line past 64 MiB took the place of all, may miss any line.
+    static func isCut(
+        own: RecordLog?, window: WorkspaceWindow, ancestors: [(segment: ReceiptCut.Segment, log: RecordLog?)]
+    ) -> Bool {
+        if let log = own, log.isTruncated, window.isResolved {
+            guard let first = log.lines.first else { return true }
+            if window.startsBefore(first) { return true }
+        }
+        for (segment, log) in ancestors {
+            guard let log, log.isTruncated else { continue }
+            guard let first = log.lines.first else { return true }
+            if (segment.afterSeq ?? 0) + 1 < first.seq { return true }
+        }
+        return false
     }
 
     /// Why a receipt's bounds are not known, or nil while something that could give them is
@@ -1561,8 +1595,11 @@ struct WorkspaceSpanNotices: View {
     @Environment(\.palette) private var palette
 
     var body: some View {
-        if span.gapCount > 0 || span.isCut {
+        if span.gapCount > 0 || span.isCut || !span.unreadable.isEmpty {
             VStack(spacing: 0) {
+                if !span.unreadable.isEmpty {
+                    UnreadableLinesNotice(lines: span.unreadable)
+                }
                 if span.gapCount > 0 {
                     HStack(spacing: 8) {
                         EpistemicRail(kind: .gap, alert: false)
@@ -1586,7 +1623,7 @@ struct WorkspaceSpanNotices: View {
                             .foregroundStyle(palette.ink3)
                             .frame(width: EpistemicRailGeometry.width)
                             .accessibilityHidden(true)
-                        Text("Older lines are past the \(RecordLog.capacity.formatted())-line window held in memory.")
+                        Text("Older lines are past what the app holds: \(RecordLog.limitText).")
                             .font(.silo(.small))
                             .foregroundStyle(palette.ink2)
                         Spacer(minLength: 0)
@@ -1598,6 +1635,70 @@ struct WorkspaceSpanNotices: View {
                 }
             }
         }
+    }
+}
+
+/// The lines of a span the app cannot read, apart from every kind: how many there are, and when
+/// opened, each one's number and its bytes, escaped.
+struct UnreadableLinesNotice: View {
+    let lines: [PresentedUnreadableLine]
+
+    @State private var isOpen = false
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        let spec = EpistemicVisualSpec.of(.unreadable)
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                isOpen.toggle()
+            } label: {
+                HStack(spacing: 8) {
+                    EpistemicRail(kind: .unreadable, alert: false)
+                        .frame(height: 18)
+                    if let badge = spec.badgeText {
+                        StatusBadge(text: badge, tone: .neutral, mono: false)
+                    }
+                    Text(summary)
+                        .font(.silo(.small))
+                        .foregroundStyle(palette.ink)
+                        .lineLimit(2)
+                    Spacer(minLength: 0)
+                    Image(systemName: isOpen ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(palette.ink3)
+                        .accessibilityHidden(true)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .frame(minHeight: Metrics.rowHeight + 4)
+            .accessibilityLabel(spec.accessibilityText(summary))
+            .accessibilityHint(isOpen ? "Hides the lines" : "Shows each line as stored")
+            if isOpen {
+                ForEach(lines) { line in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(line.place)
+                            .font(.silo(.small))
+                            .foregroundStyle(palette.ink2)
+                        Text(line.text)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(palette.ink)
+                            .lineLimit(6)
+                            .textSelection(.enabled)
+                    }
+                    .padding(.leading, EpistemicRailGeometry.width + 8)
+                    .padding(.vertical, 4)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel(spec.accessibilityText("\(line.place), \(line.spokenText)"))
+                }
+            }
+        }
+        .padding(.horizontal, WorkspaceMetrics.gutter)
+        .background(palette.plane)
+    }
+
+    private var summary: String {
+        lines.count == 1 ? "\(PresentedUnreadableLine.title)." : "\(lines.count) lines this app cannot read."
     }
 }
 

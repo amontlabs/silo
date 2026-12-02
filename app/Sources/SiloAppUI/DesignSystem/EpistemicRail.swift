@@ -17,13 +17,16 @@ extension Palette {
         case .report: swatch(alert ? .crimson : .reportRail)
         case .opinion: swatch(.opinionRail)
         case .gap: swatch(.amber)
+        // A line the app cannot read says nothing, so its rail takes no color of a kind.
+        case .unreadable: swatch(.ink3)
         }
     }
 }
 
 /// The geometry of a rail, shared by the SwiftUI rail and by AppKit cells that draw it: a solid
 /// line for a fact, a dotted one for a report, a diamond on a faint stem for an opinion, and a
-/// line broken in its middle for a gap. Each differs by shape as well as by color. Every rail is
+/// line broken in its middle for a gap, and two thin lines with nothing between them for a line
+/// the app cannot read. Each differs by shape as well as by color. Every rail is
 /// symmetric top to bottom, so it reads the same in a flipped view; y runs down from the top.
 enum EpistemicRailGeometry {
     /// The column the rail sits in.
@@ -67,7 +70,19 @@ enum EpistemicRailGeometry {
         case .dotted: Shapes(fills: dotRects(height: height))
         case .amberGap: Shapes(fills: gapRects(height: height))
         case .diamond: Shapes(stems: stemRects(height: height), diamond: diamondPath(height: height))
+        case .hollow: Shapes(fills: hollowRects(height: height))
         }
+    }
+
+    /// The rail of a line the app cannot read: two thin lines, full height, with the space
+    /// between them empty, as its content is to the app.
+    static func hollowRects(height: CGFloat) -> [CGRect] {
+        let thin = lineWidth / 2
+        let left = (width - lineWidth) / 2 - thin
+        return [
+            CGRect(x: left, y: 0, width: thin, height: max(0, height)),
+            CGRect(x: left + thin + lineWidth, y: 0, width: thin, height: max(0, height)),
+        ]
     }
 
     /// The solid rail of a fact, full height so that rows join.
@@ -196,6 +211,7 @@ struct EpistemicBadge: View {
         case .fact, .report: .neutral
         case .opinion: .opinion
         case .gap: .attention
+        case .unreadable: .neutral
         }
     }
 }

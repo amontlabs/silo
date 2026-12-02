@@ -1186,9 +1186,15 @@ public final class SiloStore {
         let calls = c.calls
         spawn {
             let answer = await calls.submit(.read) { () throws(SiloError) -> RecordRead in
-                let lines = try client.recordQuery(query)
+                // A line the app cannot read is kept in its place; the lines around it are read.
+                // Each page is merged as it comes, so the log stays within its bounds while the
+                // read runs: no more than one page past them is ever held. A read that fails
+                // drops what it merged.
                 var log = base ?? RecordLog()
-                let merged = log.merge(lines)
+                var merged = false
+                try client.recordEntries(query) { page in
+                    if log.merge(entries: page) { merged = true }
+                }
                 // Compared byte for byte off the main actor with the lines held when the read
                 // started, which are still those held when it is kept. A read from those lines
                 // compares only the lines it brought; a whole read compares every line, each
@@ -1492,7 +1498,11 @@ public final class SiloStore {
         let liveEvents: [EventRecord]
         let projection: SiloProjection?
         let names: [UInt64: String]
+        /// The engine's own record is read and holds every line: none cut, none unreadable.
         let engineRecordWhole: Bool
+        /// Computers whose record is read but may lack lines: cut, or holding a line the app
+        /// cannot read, which may be one of their events.
+        let lackingComputers: Set<UInt64>
     }
 
     private struct HistoryBuilt: Sendable {
@@ -1516,7 +1526,8 @@ public final class SiloStore {
         let inputs = HistoryInputs(
             itemsByComputer: recordItemsByComputer, engineItems: engineRecordItems, liveEvents: liveEvents,
             projection: projection, names: observedComputerNames,
-            engineRecordWhole: engineRecord.value.map { !$0.isTruncated } ?? false)
+            engineRecordWhole: engineRecord.value.map { !$0.mayLackLines } ?? false,
+            lackingComputers: Set(recordsByComputer.compactMap { $0.value.value?.mayLackLines == true ? $0.key : nil }))
         historyBuild = Task { @MainActor [weak self] in
             let built = await Self.buildHistory(inputs)
             guard let self else { return }
@@ -1542,7 +1553,9 @@ public final class SiloStore {
         // An event is kept once, from the first line that holds it: a computer's lines first,
         // then the engine's own, which hold the same fields for the events of each computer.
         let items = inputs.itemsByComputer.keys.sorted().flatMap { inputs.itemsByComputer[$0] ?? [] } + inputs.engineItems
-        var complete = Set(inputs.itemsByComputer.keys)
+        // A record that may lack lines may lack an event that changed what is known of its
+        // computer: what came before it is not carried past it.
+        var complete = Set(inputs.itemsByComputer.keys).subtracting(inputs.lackingComputers)
         // The engine's own record holds every event: read whole, it holds every computer's.
         if inputs.engineRecordWhole { complete.formUnion(inputs.names.keys) }
         let entries = HistoryBuilder.build(
@@ -1587,14 +1600,15 @@ public final class SiloStore {
     }
 
     /// Whether History may lack entries: the engine's own record or a computer's is not read, is
-    /// being read, could not be read or was cut to its limit; events went by that the store does
+    /// being read, could not be read, holds a line the app cannot read, or was cut to its
+    /// limit; events went by that the store does
     /// not hold; or the shown state holds what no event read explains.
     public var historyIsPartial: Bool {
         guard let p = projection else { return true }
         if liveEventsSkipped || historyLacksEvents { return true }
         func partial(_ state: LoadState<RecordLog>?) -> Bool {
             guard let state, let log = state.value else { return true }
-            return state.isLoading || state.error != nil || state.unsupportedReason != nil || log.isTruncated
+            return state.isLoading || state.error != nil || state.unsupportedReason != nil || log.mayLackLines
         }
         if partial(engineRecord) { return true }
         return p.computers.contains { partial(recordsByComputer[$0.id]) }

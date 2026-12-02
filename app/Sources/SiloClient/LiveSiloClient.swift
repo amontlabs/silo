@@ -326,7 +326,7 @@ public final class LiveSiloClient: SiloClientProtocol {
     // record
     // -----------------------------------------------------------------------------------------
 
-    public func recordQuery(_ query: RecordQuery) throws(SiloError) -> [RecordLine] {
+    public func recordEntries(_ query: RecordQuery) throws(SiloError) -> [RecordEntry] {
         let kinds = SiloOptU64(present: query.kindBits != nil, value: query.kindBits ?? 0)
         let limit = SiloOptU32(present: query.limit != nil, value: query.limit ?? 0)
         let afterSeq = SiloOptU64(present: query.afterSeq != nil, value: query.afterSeq ?? 0)
@@ -335,7 +335,35 @@ public final class LiveSiloClient: SiloClientProtocol {
                 $0, query.computer ?? 0, optI64(query.sinceNs), optI64(query.untilNs), kinds,
                 query.filter.rawCode, limit, afterSeq, $1)
         }
-        return try RecordLine.decodeLines(data)
+        return RecordLine.decodeEntries(data, after: query.afterSeq)
+    }
+
+    public func recordEntries(_ query: RecordQuery, onPage: ([RecordEntry]) -> Void) throws(SiloError) {
+        let raw = try handle.openRaw()
+        let kinds = SiloOptU64(present: query.kindBits != nil, value: query.kindBits ?? 0)
+        let limit = SiloOptU32(present: query.limit != nil, value: query.limit ?? 0)
+        let afterSeq = SiloOptU64(present: query.afterSeq != nil, value: query.afterSeq ?? 0)
+        let since = optI64(query.sinceNs)
+        let until = optI64(query.untilNs)
+        let status = withoutActuallyEscaping(onPage) { onPage -> Result<SiloStatus, SiloError> in
+            let sink = RecordPageSink(after: query.afterSeq, onPage: onPage)
+            let context = Unmanaged.passUnretained(sink).toOpaque()
+            return Result { () throws(SiloError) -> SiloStatus in
+                try SiloLibrary.withActiveCall { () throws(SiloError) -> SiloStatus in
+                    let status = withExtendedLifetime(sink) {
+                        silo_record_query_pages(
+                            raw, query.computer ?? 0, since, until, kinds, query.filter.rawCode, limit, afterSeq,
+                            { lines, len, ctx in
+                                guard let ctx else { return }
+                                Unmanaged<RecordPageSink>.fromOpaque(ctx).takeUnretainedValue().take(lines, len)
+                            }, context)
+                    }
+                    SiloLibrary.afterCall()
+                    return status
+                }
+            }
+        }
+        try checkStatus(try status.get())
     }
 
     public func recordHead(computer: UInt64?) throws(SiloError) -> RecordHead {
@@ -395,5 +423,25 @@ public final class LiveSiloClient: SiloClientProtocol {
         guard !destPath.isEmpty else { throw .failed(.invalidArgument, message: "destPath is empty") }
         let data = try read(raw: raw) { h, out in withSiloStr(destPath) { call(h, $0, out) } }
         return try ExportOutput.decode(data, wroteToPath: true)
+    }
+}
+
+/// Where `silo_record_query_pages` hands each page: decoded there, from a copy of its bytes, and
+/// handed on. The page is the library's only for the call; nothing decoded keeps it.
+private final class RecordPageSink {
+    private var decoder: RecordEntryDecoder
+    private let onPage: ([RecordEntry]) -> Void
+
+    init(after: UInt64?, onPage: @escaping ([RecordEntry]) -> Void) {
+        decoder = RecordEntryDecoder(after: after)
+        self.onPage = onPage
+    }
+
+    func take(_ lines: UnsafePointer<CChar>?, _ len: Int) {
+        guard let lines, len > 0 else { return }
+        autoreleasepool {
+            let page = Data(bytes: lines, count: len)
+            onPage(decoder.decode(page))
+        }
     }
 }

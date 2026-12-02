@@ -68,6 +68,7 @@ import Testing
         ("silo_ports_open", { _ = try $0.portsOpen(computer: 1, guestPort: 3000, kind: .forward) }),
         ("silo_ports_close", { _ = try $0.portsClose(port: 1) }),
         ("silo_record_query", { _ = try $0.recordQuery(RecordQuery(computer: 1, kinds: [.gap], filter: .facts, limit: 5)) }),
+        ("silo_record_query_pages", { try $0.recordEntries(RecordQuery(computer: 1, limit: 5)) { _ in } }),
         ("silo_record_head", { _ = try $0.recordHead(computer: 1) }),
         ("silo_record_verify", { _ = try $0.recordVerify(computer: 1) }),
         ("silo_receipts_list", { _ = try $0.receiptsList(computer: 1, sinceNs: 0, untilNs: nil) }),
@@ -132,7 +133,7 @@ import Testing
                     #expect(FFI.code { try call(client) } == .handleClosed, "\(name) on closed \(raw)")
                 }
             }
-            #expect(FFI.everyCall.count == 41)
+            #expect(FFI.everyCall.count == 42)
             FFI.stopClean()
         }
 

@@ -285,6 +285,17 @@ SiloStatus silo_ports_close(SiloClient client, uint64_t port, SiloAccepted *out)
  * the times of the lines, since the wall clock can step back while seq never does. */
 SiloStatus silo_record_query(SiloClient client, uint64_t computer, SiloOptI64 since_ns, SiloOptI64 until_ns, SiloOptU64 kinds,
                              int32_t is, SiloOptU32 limit, SiloOptU64 after_seq, SiloBuf *out_jsonl);
+/* silo_record_query, page by page: on_page gets the lines of each page that holds any, as
+ * stored, one per line, each ending in a newline, as the engine answers them, so the caller holds
+ * one page at a time and never the whole record. (lines, len) is the library's, and only for the
+ * call: copy what is kept. on_page runs while the call holds the handle and must not call the
+ * library with the same client. A failure after some pages returns its status: the pages handed
+ * out before it belong to no whole answer, and the caller drops them. on_page NULL is
+ * SILO_INVALID_ARGUMENT, and no page is read. */
+typedef void (*SiloRecordPageFn)(const char *lines, size_t len, void *ctx);
+SiloStatus silo_record_query_pages(SiloClient client, uint64_t computer, SiloOptI64 since_ns, SiloOptI64 until_ns,
+                                   SiloOptU64 kinds, int32_t is, SiloOptU32 limit, SiloOptU64 after_seq,
+                                   SiloRecordPageFn on_page, void *ctx);
 SiloStatus silo_record_head(SiloClient client, uint64_t computer, SiloBuf *out_json);
 SiloStatus silo_record_verify(SiloClient client, uint64_t computer, SiloBuf *out_json);
 

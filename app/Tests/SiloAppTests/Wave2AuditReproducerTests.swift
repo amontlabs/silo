@@ -112,12 +112,11 @@ import Testing
         #expect(RecordLineTag.of(gap) == "Gap")
     }
 
-    /// WAVE2-H, what holds of it. One line of a computer's record the app cannot decode fails
-    /// each read that holds it, and the failure is the read's own (AUDIT-B): the record shows it,
-    /// and History says it may lack entries. The lines written after it are not shown: how the
-    /// app shows a line it cannot read is the owner's to decide
-    /// (`research/2026-12-02-mac-app-hardening-v2/README.md`).
-    @Test func wave2H_aRecordWithAnUnreadableLineShowsTheFailureAndHistorySaysItIsPartial() async throws {
+    /// WAVE2-H, what holds of it. One line of a computer's record the app cannot decode is held
+    /// in its place as a line the app cannot read, apart from facts, reports, opinions and gaps;
+    /// the lines before it and after it are read and shown, the read does not fail, and History
+    /// says it may lack entries, since the line may hold an event.
+    @Test func wave2H_aRecordWithAnUnreadableLineShowsItApartBetweenTheLinesAroundIt() async throws {
         let h = Harness()
         try await h.start()
         let c = try await computer(h)
@@ -132,12 +131,29 @@ import Testing
 
         let inEngine = h.engine.locked { h.engine.recordLines(c).map(\.seq) }
         try #require(inEngine.contains(next), "the start wrote no line \(next) in the record of computer \(c)")
+        let after = inEngine.filter { $0 > next }
+        try #require(!after.isEmpty, "no line was written after line \(next)")
         let state = h.store.recordsByComputer[c]
         #expect(state?.isLoading == false)
-        #expect(state?.error != nil, "the failure to read the record is not shown")
+        #expect(state?.error == nil, "one line the app cannot read failed the whole record")
+        let log = try #require(state?.value)
+        // The lines before the unreadable one and those after it are all shown.
+        #expect(log.lines.map(\.seq) == inEngine.filter { $0 != next })
+        #expect(Array(log.lines.map(\.seq).prefix(held.count)) == held)
+        #expect(log.lines.map(\.seq).suffix(after.count) == ArraySlice(after))
+        // The unreadable line is held in its place, as its own kind: never a fact or a gap.
+        #expect(log.unreadable.map(\.seq) == [next])
+        let order = log.entries.map(\.seq)
+        #expect(order == inEngine.map(Optional.some), "the unreadable line is not in its place")
+        let shown = PresentedUnreadableLine(try #require(log.unreadable.first), scope: .computer(c))
+        #expect(shown.kind == .unreadable)
+        #expect(shown.kind != .fact && shown.kind != .gap)
+        #expect(!shown.visual.isVerifiedFact)
+        #expect(shown.place == "Line \(next)")
+        #expect(shown.text.contains("not a time"))
+        #expect(!log.lines.contains { $0.seq == next }, "the unreadable line was read as a line")
+        // History says it may lack what the line held.
         #expect(h.store.historyIsPartial, "History does not say it may lack entries")
-        // The lines read before the unreadable one stay shown.
-        #expect(state?.value?.lines.map(\.seq) == held)
         #expect(h.store.connectionState == .live, "the failure was taken as the connection's")
         await h.stop()
     }

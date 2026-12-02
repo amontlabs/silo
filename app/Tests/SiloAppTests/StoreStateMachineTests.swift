@@ -1157,6 +1157,7 @@ final class Harness {
         try await h.eventually("auto-loaded") { h.store.checkpointsByComputer[c]?.value?.isEmpty == false }
         await h.store.submitAnswered(.start(computer: c))
         h.store.openComputer(c)
+        await h.store.historySettled()
         #expect(!h.store.actions.isEmpty && !h.store.historyEntries.isEmpty)
         let old = h.store.projection?.history
         h.engine.rebuild()
@@ -1884,6 +1885,7 @@ final class Harness {
         await h.store.submitAnswered(.restoreCheckpoint(computer: c, checkpoint: cp))
         try await h.converge("restore")
         try await h.eventually("records read") { !h.store.historyIsPartial }
+        await h.store.historySettled()
 
         let history = h.engine.history
         let entries = h.store.historyEntries
@@ -1922,7 +1924,8 @@ final class Harness {
     /// A secret added before the app connected is in the engine's own record, which the app reads:
     /// History lists it and is whole. When that record cannot be read, History says it may lack
     /// entries. One added while the app follows is explained either way. History may lack
-    /// entries while that record is being read, so it is checked once no read is running.
+    /// entries while that record is being read, so it is checked once no read is running and
+    /// History is built from what was read: it is built off the main actor, after the read.
     @Test func historyIsPartialWhenTheStateHoldsWhatNoEventExplains() async throws {
         func early(failing: Bool) async throws -> Harness {
             let h = Harness()
@@ -1940,6 +1943,7 @@ final class Harness {
         }
         let read = try await early(failing: false)
         try await read.eventually("the engine's own record") { engineRecordRead(read) }
+        await read.store.historySettled()
         #expect(!read.store.historyIsPartial)
         #expect(read.store.historyEntries.contains { $0.title == "Added secret early" })
         await read.stop()
@@ -1952,6 +1956,7 @@ final class Harness {
         let followed = Harness()
         try await followed.start()
         try await followed.eventually("the engine's own record") { engineRecordRead(followed) }
+        await followed.store.historySettled()
         #expect(!followed.store.historyIsPartial)
         await followed.store.submitAnswered(.addSecret(name: "late", allowedHosts: ["a.example"], value: SecretBytes(copying: [1])))
         try await followed.converge("secret added")
@@ -1962,8 +1967,100 @@ final class Harness {
                 followed.engine.recordLines(nil).count
             }
         }
+        await followed.store.historySettled()
         #expect(!followed.store.historyIsPartial)
         await followed.stop()
+    }
+
+    /// A line of the engine's own record the app cannot read may be an event History needs:
+    /// here the change of a computer's network to limited. Its record is not whole, so what came
+    /// before that line is not carried past it, and the change to closed offers no revert to
+    /// open, which would be wrong: the network was limited.
+    @Test func anUnreadableLineOfTheEngineRecordOffersNoRevertPastIt() async throws {
+        // Another app makes the changes, before this one connects: only the records tell them.
+        let before = Harness()
+        try await before.start()
+        before.engine.autoFinish = true
+        await before.store.submitAnswered(.setUpComputer(name: "c3", networkMode: .open))
+        try await before.converge("setup")
+        guard let c = before.store.projection?.computers.first(where: { $0.name == "c3" })?.id else {
+            throw TimedOut(description: "no computer")
+        }
+        await before.store.submitAnswered(.setNetworkMode(computer: c, mode: .limited))
+        try await before.converge("limited")
+        await before.store.submitAnswered(.setNetworkMode(computer: c, mode: .closed))
+        try await before.converge("closed")
+        await before.stop()
+        let engine = before.engine
+        let limited = try #require(engine.locked {
+            engine.recordLines(nil).last { $0.kind == .event(.networkMode) && $0.fields["mode"]?.stringValue == "limited" }?.seq
+        })
+        engine.locked {
+            engine.autoFinish = false
+            // The computer's own record cannot be read, and the line of the change to limited in
+            // the engine's own record is one the app cannot read.
+            engine.failComputerRecords = true
+            engine.unreadableEngineRecordLineAt = limited
+        }
+
+        let h = Harness(engine: engine)
+        try await h.start()
+        try await h.eventually("the engine's own record") {
+            h.store.engineRecord.value != nil && !h.store.engineRecord.isLoading
+        }
+        _ = await h.store.loadRecords(computer: c)
+        await h.store.historySettled()
+        #expect(h.store.recordsByComputer[c]?.value == nil, "the computer's own record was read")
+        #expect(h.store.engineRecord.value?.unreadable.map(\.seq) == [limited])
+        let closed = try #require(h.store.historyEntries.first { $0.title.contains("to closed") })
+        #expect(closed.revert == nil, "offered \(String(describing: closed.revert?.call)) past a line the app cannot read")
+        #expect(h.store.historyIsPartial)
+        // Read whole again, the change is offered back to limited.
+        engine.locked { engine.unreadableEngineRecordLineAt = nil }
+        #expect(await h.store.loadEngineRecord(full: true))
+        await h.store.historySettled()
+        let again = try #require(h.store.historyEntries.first { $0.title.contains("to closed") })
+        #expect(again.revert?.call == .setNetworkMode(computer: c, mode: .limited))
+        await h.stop()
+    }
+
+    /// Ruling 2.12: a record is read page by page, each page merged as it comes, so what the
+    /// read holds stays within the bounds of a record and a page; a read that fails after some
+    /// pages drops what it merged and keeps the lines held before it.
+    @Test func aRecordReadPageByPageStaysInItsBoundsAndAFailedOneKeepsWhatWasHeld() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await computer(h)
+        #expect(await h.store.loadRecords(computer: c))
+        let mib = 1024 * 1024
+        // 14 lines of 5 MiB: 70 MiB, past the bound, one a page.
+        h.engine.locked {
+            h.engine.extraRecordLines[c] = (1000..<1014).map { RecordLogBoundsTests.line($0, bytes: 5 * mib) }
+            h.engine.recordPageLines = 1
+            h.engine.recordPagesServed = []
+        }
+        #expect(await h.store.loadRecords(computer: c))
+        let log = try #require(h.store.recordsByComputer[c]?.value)
+        #expect(h.engine.locked { h.engine.recordPagesServed } == [14])
+        #expect(log.byteCount <= RecordLog.byteCapacity)
+        #expect(log.isTruncated)
+        #expect(log.lastSeq == 1013)
+        #expect(log.lines.last?.seq == 1013)
+
+        // The next read fails after one page of three: nothing of it is kept.
+        h.engine.locked {
+            h.engine.extraRecordLines[c]?.append(contentsOf: (1014..<1017).map { RecordLogBoundsTests.line($0, bytes: 1_000) })
+            h.engine.failRecordAfterPages = 1
+            h.engine.recordPagesServed = []
+        }
+        _ = await h.store.loadRecords(computer: c)
+        let after = try #require(h.store.recordsByComputer[c])
+        #expect(h.engine.locked { h.engine.recordPagesServed } == [1])
+        #expect(after.error != nil, "the failure is not shown")
+        #expect(after.value?.lastSeq == 1013, "a page of a read that failed was kept")
+        #expect(after.value?.lines.map(\.seq) == log.lines.map(\.seq))
+        h.engine.locked { h.engine.extraRecordLines[c] = nil }
+        await h.stop()
     }
 
     @Test func boundedCaches() {

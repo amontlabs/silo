@@ -185,6 +185,7 @@ private struct HistoryRow: View {
         case .fact, .report: .neutral
         case .opinion: .opinion
         case .gap: .attention
+        case .unreadable: .neutral
         }
     }
 

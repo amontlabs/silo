@@ -289,6 +289,265 @@ public struct RecordLine: Hashable, Sendable {
     }
 }
 
+/// A line of the record this build cannot read: text that is not a whole line of version 1, or
+/// not UTF-8. It is kept beside the lines read, in its place, and never read as a fact, a report
+/// or a gap: nothing in it is known but its bytes.
+public struct UnreadableRecordLine: Hashable, Sendable {
+    /// The line's own number, when the line is a JSON object that still names one. Nothing else
+    /// is taken from it.
+    public let seq: UInt64?
+    /// The number of the line read before it in the same answer, or the one the read went on
+    /// after; nil at the start of the record. It places a line that names no number of its own.
+    public let after: UInt64?
+    /// Which line with no number of its own this is among those after the same line: 0 for the
+    /// first. 0 for a line that names a number.
+    public let ordinal: Int
+    /// The line as stored, its bytes that are not UTF-8 replaced by U+FFFD.
+    public let raw: String
+    /// The bytes the line takes as held: those of `raw`, which a byte that is not UTF-8 grows
+    /// to the three of U+FFFD, and never fewer than the line's own.
+    public let byteCount: Int
+    /// Why it could not be read, for a log; never shown to a person as it is.
+    public let reason: String
+    /// The start of the line, escaped, as the app shows it: at most `shownCharacters`, then how
+    /// many bytes of the line it leaves out. Worked out once, when the line is read, so showing
+    /// it costs nothing however often a view asks.
+    public let shownText: String
+    /// The shorter start VoiceOver reads: at most `spokenCharacters`.
+    public let spokenText: String
+
+    /// How much of a line is shown, and read aloud.
+    public static let shownCharacters = 2_000
+    public static let spokenCharacters = 200
+
+    /// `bytes` is the line as stored, which the previews are read from, so that a byte that is
+    /// not UTF-8 shows as itself and the bytes left out are counted as stored; without it, the
+    /// bytes of `raw`.
+    public init(
+        seq: UInt64?, after: UInt64?, ordinal: Int = 0, raw: String, byteCount: Int? = nil, reason: String,
+        bytes: Data? = nil
+    ) {
+        self.seq = seq
+        self.after = after
+        self.ordinal = seq == nil ? ordinal : 0
+        self.raw = raw
+        self.byteCount = max(byteCount ?? 0, raw.utf8.count)
+        self.reason = reason
+        if let bytes {
+            shownText = Self.preview(bytes, Self.shownCharacters)
+            spokenText = Self.preview(bytes, Self.spokenCharacters)
+        } else {
+            shownText = Self.preview(raw.utf8, Self.shownCharacters)
+            spokenText = Self.preview(raw.utf8, Self.spokenCharacters)
+        }
+    }
+
+    private static func preview(_ bytes: some Collection<UInt8>, _ max: Int) -> String {
+        let (start, more) = escapedPrefix(of: bytes, maxCharacters: max)
+        return more > 0 ? "\(start)… (\(more.formatted()) more bytes)" : start
+    }
+
+    /// Where the line stands in its record: at its own number, or just after the line it follows.
+    public var position: RecordPosition {
+        if let seq { return RecordPosition(seq: seq, sub: 0) }
+        return RecordPosition(seq: after, sub: 1 + ordinal)
+    }
+
+    /// The start of the line as text that shows every character, at most `maxCharacters` of
+    /// it, and how many bytes of the line come after what it shows. A control character, a
+    /// backslash, and a character that is invisible or turns text around are written as escapes,
+    /// as `engine/src/io/printable.zig` shows text, so nothing in the line can pass for
+    /// something else on screen. Only the start is read: a line of a megabyte costs what it shows.
+    public func escapedPrefix(maxCharacters: Int) -> (text: String, moreBytes: Int) {
+        Self.escapedPrefix(of: raw.utf8, maxCharacters: maxCharacters)
+    }
+
+    /// `escapedPrefix` of the bytes of a line as stored: a byte that is not UTF-8 is written
+    /// `\xNN`, as `engine/src/io/printable.zig` writes it, and the bytes left out are those of the
+    /// line as stored.
+    public static func escapedPrefix(of bytes: some Collection<UInt8>, maxCharacters: Int) -> (text: String, moreBytes: Int) {
+        var out = ""
+        var shown = 0
+        var used = 0
+        var at = bytes.startIndex
+        var parser = Unicode.UTF8.ForwardParser()
+        var input = bytes.makeIterator()
+        reading: while true {
+            let piece: String
+            let length: Int
+            switch parser.parseScalar(from: &input) {
+            case .emptyInput:
+                break reading
+            case .error(let n):
+                // One escape for each byte the parser could not read.
+                piece = bytes[at..<bytes.index(at, offsetBy: n)].map { "\\x\(String($0, radix: 16).leftPadded(to: 2))" }.joined()
+                length = n
+            case .valid(let encoded):
+                let scalar = Unicode.UTF8.decode(encoded)
+                length = encoded.count
+                switch scalar {
+                case "\\": piece = "\\\\"
+                case "\n": piece = "\\n"
+                case "\r": piece = "\\r"
+                case "\t": piece = "\\t"
+                default:
+                    piece = isShown(scalar.value) ? String(scalar) : "\\u{\(String(scalar.value, radix: 16))}"
+                }
+            }
+            if shown + piece.count > maxCharacters { break }
+            out += piece
+            shown += piece.count
+            used += length
+            at = bytes.index(at, offsetBy: length)
+        }
+        return (out, bytes.count - used)
+    }
+
+    /// Whether a character is shown as itself: printable ASCII, or one past the C1 controls
+    /// that is not invisible. The same set as `isShown` in `engine/src/io/printable.zig`.
+    static func isShown(_ v: UInt32) -> Bool {
+        if v >= 0x20 && v < 0x7F { return true }
+        return v >= 0xA0 && !isInvisible(v)
+    }
+
+    /// The characters that show nothing, join or turn text around: `isInvisible` in
+    /// `engine/src/io/printable.zig`.
+    static func isInvisible(_ v: UInt32) -> Bool {
+        switch v {
+        case 0xAD, 0x34F, 0x61C, 0x115F...0x1160, 0x17B4...0x17B5, 0x180B...0x180F, 0x200B...0x200F,
+             0x2028...0x202E, 0x2060...0x206F, 0x3164, 0xFE00...0xFE0F, 0xFEFF, 0xFFA0, 0xFFF0...0xFFFB,
+             0x1BCA0...0x1BCA3, 0x1D173...0x1D17A, 0xE0000...0xE0FFF:
+            true
+        default:
+            false
+        }
+    }
+}
+
+/// Where an entry stands in its record, oldest first: a line at its number, then the lines with
+/// no number of their own that came after it, in the order read. A nil `seq` is the record's
+/// start.
+public struct RecordPosition: Hashable, Sendable, Comparable {
+    public let seq: UInt64?
+    public let sub: Int
+
+    public init(seq: UInt64?, sub: Int) {
+        self.seq = seq
+        self.sub = sub
+    }
+
+    public static func < (a: RecordPosition, b: RecordPosition) -> Bool {
+        switch (a.seq, b.seq) {
+        case (nil, nil): a.sub < b.sub
+        case (nil, _): true
+        case (_, nil): false
+        case (let x?, let y?): x != y ? x < y : a.sub < b.sub
+        }
+    }
+}
+
+/// One line `silo_record_query` handed out: read, or kept as the line this build cannot read.
+public enum RecordEntry: Hashable, Sendable {
+    case line(RecordLine)
+    case unreadable(UnreadableRecordLine)
+
+    public var position: RecordPosition {
+        switch self {
+        case .line(let l): RecordPosition(seq: l.seq, sub: 0)
+        case .unreadable(let u): u.position
+        }
+    }
+
+    /// The bytes the line takes as stored.
+    public var byteCount: Int {
+        switch self {
+        case .line(let l): l.raw.utf8.count
+        case .unreadable(let u): u.byteCount
+        }
+    }
+
+    /// The line number the entry names, for a read that goes on after it.
+    public var seq: UInt64? {
+        switch self {
+        case .line(let l): l.seq
+        case .unreadable(let u): u.seq
+        }
+    }
+}
+
+extension RecordLine {
+    /// Reads the lines `silo_record_query` hands out, one per line, empty lines skipped. A line
+    /// that cannot be read is kept, as an `UnreadableRecordLine` in its place, and the lines
+    /// before and after it are still read. `after` is the number the read went on after.
+    public static func decodeEntries(_ data: Data, after: UInt64? = nil) -> [RecordEntry] {
+        var decoder = RecordEntryDecoder(after: after)
+        return decoder.decode(data)
+    }
+
+    /// The number a line this build cannot read still names: its top-level `seq`, when the line
+    /// is a JSON object of bounded depth.
+    static func seqOfUnreadable(_ data: Data) -> UInt64? {
+        guard (try? SiloJSON.checkDepth(data)) != nil,
+              let object = try? JSONDecoder().decode([String: JSONValue].self, from: data)
+        else { return nil }
+        return object["seq"]?.uint64Value
+    }
+
+    static func describe(_ error: SiloError) -> String {
+        switch error {
+        case .decodingFailed(let what): what
+        case .unsupportedVersion(let v): "RecordLine: version \(v), which this app does not read"
+        default: "\(error)"
+        }
+    }
+}
+
+/// Reads the lines of one record query as they come, page after page: a line with no number of
+/// its own is placed after the last line read, on an earlier page as on its own. Each line's text
+/// is copied out of the page, so nothing it keeps holds on to the page.
+public struct RecordEntryDecoder: Sendable {
+    private var last: UInt64?
+    private var ordinal = 0
+
+    /// `after` is the number the read went on after.
+    public init(after: UInt64?) {
+        last = after
+    }
+
+    /// The lines of one page, whole lines each ending in a newline; empty lines are skipped.
+    public mutating func decode(_ data: Data) -> [RecordEntry] {
+        var entries: [RecordEntry] = []
+        for bytes in data.split(separator: 0x0A, omittingEmptySubsequences: true) {
+            let lineData = Data(bytes)
+            let reason: String
+            if let text = String(data: lineData, encoding: .utf8) {
+                do {
+                    let line = try RecordLine.decode(line: text)
+                    entries.append(.line(line))
+                    last = line.seq
+                    ordinal = 0
+                    continue
+                } catch {
+                    reason = RecordLine.describe(error)
+                }
+            } else {
+                reason = "the line is not UTF-8"
+            }
+            let seq = RecordLine.seqOfUnreadable(lineData)
+            entries.append(.unreadable(UnreadableRecordLine(
+                seq: seq, after: last, ordinal: ordinal, raw: String(decoding: lineData, as: UTF8.self),
+                byteCount: lineData.count, reason: reason, bytes: lineData)))
+            if let seq {
+                last = seq
+                ordinal = 0
+            } else {
+                ordinal += 1
+            }
+        }
+        return entries
+    }
+}
+
 /// Reads a time as the engine writes it (`2026-11-28T10:01:00.000000000Z`): exactly that form, a
 /// real instant of the UTC calendar from 1970 to the last nanosecond an `Int64` holds. Anything
 /// else is nil.
@@ -352,4 +611,10 @@ private func parseDecimal(_ text: Substring) -> UInt64? {
     guard !bytes.isEmpty, bytes.count == 1 || bytes[0] != UInt8(ascii: "0") else { return nil }
     guard bytes.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }) else { return nil }
     return UInt64(String(decoding: bytes, as: UTF8.self))
+}
+
+private extension String {
+    func leftPadded(to width: Int) -> String {
+        count >= width ? self : String(repeating: "0", count: width - count) + self
+    }
 }

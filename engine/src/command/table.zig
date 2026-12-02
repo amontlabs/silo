@@ -643,6 +643,7 @@ pub const Exit = enum(u8) {
     refused = 1,
     failed = 2,
     engine_unreachable = 3,
+    cut_line = 4,
 
     pub fn about(e: Exit) []const u8 {
         return switch (e) {
@@ -650,6 +651,7 @@ pub const Exit = enum(u8) {
             .refused => "Refused with a named error: by the engine, or before the call is sent when the engine's validation refuses its input whatever its state (invalid_host, invalid_input); or a check failed: record verify found a damaged line.",
             .failed => "Wrong arguments or flags, no data directory, or a failure on the way: an engine of another protocol version or of another user, an engine rebuilt with a new history while the command ran, a reply protocol 2 does not allow, a call whose outcome is unknown, or a read or a write that failed.",
             .engine_unreachable => "No engine answers on the data directory's socket.",
+            .cut_line => "engine follow was stopped by a signal while a reader did not read what it printed: what it printed may end inside a line, which a program that reads the lines drops.",
         };
     }
 };
