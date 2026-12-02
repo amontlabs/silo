@@ -64,10 +64,12 @@ const Spec = struct {
 const kinds = [_][]const u8{ "tool_call", "model_call", "file_change", "host_reached", "gap", "computer_note" };
 
 /// Appends `count` lines to the scope at `dir`, numbered from `first` among the lines the test
-/// writes to it: every 17th a checkpoint (every 5th of those restored, not taken; the first
-/// names no parent and the 2nd none at all, as lines written before they named one), every 7th
-/// a report, the others facts of each kind, at times that mostly go on and sometimes go back.
-/// The checkpoints are numbered from `cp_base`. Line `secret_at` holds `secret`.
+/// writes to it: every 17th a checkpoint, every 7th a report, the others facts of each kind, at
+/// times that mostly go on and sometimes go back. The checkpoints are numbered from `cp_base`:
+/// the `j`th is taken with the one before as its parent (the first names no parent and the 2nd
+/// none at all, as lines written before they named one), but every 5th, which is a line that
+/// says the computer went back to the `j-2`th from the `j-1`th; the checkpoint after it is taken
+/// with the `j-2`th as its parent. Line `secret_at` holds `secret`.
 fn writeLines(dir: [:0]const u8, computer: u64, first: u64, count: u64, cp_base: u64, segment_size_max: u64, secret_at: ?u64, secret: []const u8) !void {
     var scope = try recorder.Scope.open(gpa, dir, computer);
     defer scope.close();
@@ -82,11 +84,13 @@ fn writeLines(dir: [:0]const u8, computer: u64, first: u64, count: u64, cp_base:
         else
             try std.fmt.bufPrint(&text_buf, "line {d} of computer {d}: {s}", .{ n, computer, "some words of text from outside, long enough to fill a block" });
         if (n % 17 == 0) {
-            const id = cp_base + n / 17;
-            const parent: Spec.Parent = if (n / 17 == 2) .not_written else if (n / 17 == 1) .none else .{ .id = id - 1 };
+            const j = n / 17;
+            const restore = j % 5 == 0;
+            const id = cp_base + if (restore) j - 2 else j;
+            const parent: Spec.Parent = if (j == 2) .not_written else if (j == 1) .none else if (restore) .{ .id = cp_base + j - 1 } else if (j % 5 == 1) .{ .id = cp_base + j - 3 } else .{ .id = id - 1 };
             var label_buf: [32]u8 = undefined;
             const label: ?[]const u8 = if (n % 3 == 0) null else try std.fmt.bufPrint(&label_buf, "label {d}", .{id});
-            try scope.append(time, "computer_checkpoint", .{ .outside_fact = .recorder }, Spec{ .is = .fact, .kind = "computer_checkpoint", .checkpoint = .{ .id = id, .parent = parent, .taken = n % 85 != 0, .label = label } });
+            try scope.append(time, "computer_checkpoint", .{ .outside_fact = .recorder }, Spec{ .is = .fact, .kind = "computer_checkpoint", .checkpoint = .{ .id = id, .parent = parent, .taken = !restore, .label = label } });
         } else if (n % 7 == 0) {
             try scope.append(time, "agent_summary", .{ .inside_report = .probe }, Spec{ .is = .report, .kind = "agent_summary", .text = text });
         } else {
@@ -304,24 +308,20 @@ test "every page of a record the engine hands out is the page a reading of the w
 // ---------------------------------------------------------------------------------------------
 
 /// The record of `computer` read whole, as the receipts module reads it: its lines and the
-/// checkpoints it shows taken.
+/// checkpoints it shows taken, each with its parent.
 const Whole = struct {
     lines: []receipts.Line,
+    causal: []receipts.Causal,
     taken: []receipts.Mark,
 
     fn read(arena: std.mem.Allocator, dir: [:0]const u8, computer: u64) !Whole {
         var out: std.ArrayList(u8) = .empty;
         _ = try recorder.query(arena, dir, computer, .{}, &out);
         const lines = try receipts.parseLines(arena, out.items);
-        var taken: std.ArrayList(receipts.Mark) = .empty;
-        for (try receipts.marks(arena, lines)) |m| {
-            const v = lines[m.index].object.get("taken") orelse continue;
-            switch (v) {
-                .bool => |t| if (t) try taken.append(arena, m),
-                .null, .integer, .float, .number_string, .string, .array, .object => {},
-            }
-        }
-        return .{ .lines = lines, .taken = try taken.toOwnedSlice(arena) };
+        const causal = try receipts.causalMarks(arena, lines);
+        const taken = try arena.alloc(receipts.Mark, causal.len);
+        for (causal, taken) |c, *t| t.* = c.mark;
+        return .{ .lines = lines, .causal = causal, .taken = taken };
     }
 };
 
@@ -363,7 +363,7 @@ fn expectCheckpointsAndReceipts(b: *Bench, computer: u64) !void {
                     .integer => |n| @intCast(n),
                     .null => null,
                     .bool, .float, .number_string, .string, .array, .object => return error.TestUnexpectedResult,
-                } else if (at == 0) null else whole.taken[at - 1].checkpoint;
+                } else whole.causal[at].parent;
                 try testing.expectEqual(parent, if (row.parent) |pc| @backingInt(pc) else null);
                 at += 1;
             }
@@ -377,7 +377,7 @@ fn expectCheckpointsAndReceipts(b: *Bench, computer: u64) !void {
         defer pages.deinit();
         var want: std.ArrayList(receipts.Receipt) = .empty;
         for (whole.taken) |m| {
-            const r = try receipts.receiptEndingAt(name, whole.lines, whole.taken, m.checkpoint);
+            const r = try receipts.receiptAlong(arena, name, whole.lines, whole.causal, null, m.checkpoint);
             if (span[0]) |since| if (r.to_time_ns < since) continue;
             if (span[1]) |until| if (r.to_time_ns >= until) continue;
             try want.append(arena, r);
@@ -409,7 +409,7 @@ fn expectCheckpointsAndReceipts(b: *Bench, computer: u64) !void {
 
     // Each receipt, and its export as text, which is the receipts module's rendering of it.
     for (whole.taken) |m| {
-        const r = try receipts.receiptEndingAt(name, whole.lines, whole.taken, m.checkpoint);
+        const r = try receipts.receiptAlong(arena, name, whole.lines, whole.causal, null, m.checkpoint);
         const got = try reads.readReply(&.{ .receipts = .{ .get = .{ .by_id = @fromBackingInt(m.checkpoint) } } });
         defer reads.gpa.destroy(got);
         const receipt = switch (client.replyAs(.receipts_get, got)) {
@@ -432,7 +432,7 @@ fn expectCheckpointsAndReceipts(b: *Bench, computer: u64) !void {
     if (whole.taken.len >= 2) {
         const first = whole.taken[0].checkpoint;
         const last = whole.taken[whole.taken.len - 1].checkpoint;
-        const r = try receipts.receiptBetween(name, whole.lines, whole.taken, first, last);
+        const r = try receipts.receiptAlong(arena, name, whole.lines, whole.causal, first, last);
         try expectExport(reads, .{ .between = .{ .computer = id, .from = @fromBackingInt(first), .to = @fromBackingInt(last) } }, try receipts.render(arena, &r, .markdown, true, false));
     }
 }
@@ -513,7 +513,7 @@ test "a page or a receipt that holds a secret's value is refused, and the others
         }
     }
     // The receipt that holds line 400 ends at checkpoint 24 (line 408); the one before does not,
-    // nor the one after, 26: checkpoint 25 was restored, not taken.
+    // nor the one after, 26: the computer went back to 23 at line 425, and 26 starts there.
     for ([_]struct { id: u64, holds: bool }{ .{ .id = 24, .holds = true }, .{ .id = 23, .holds = false }, .{ .id = 26, .holds = false } }) |case| {
         const r = try reads.readReply(&.{ .receipts = .{ .get = .{ .by_id = @fromBackingInt(case.id) } } });
         defer reads.gpa.destroy(r);

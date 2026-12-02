@@ -173,6 +173,98 @@ pub fn receiptBetween(computer: []const u8, lines: []const Line, all: []const Ma
     };
 }
 
+/// A checkpoint the record shows taken, read as the engine's receipts read it: the parent its
+/// line names (the checkpoint taken before it when the line names none, as lines written before
+/// they named one), and, when it was taken after going back to its parent, the place of the line
+/// that says so.
+pub const Causal = struct {
+    mark: Mark,
+    parent: ?u64,
+    restored_at: ?usize,
+};
+
+/// The checkpoints of `lines` taken, oldest first, each with its parent. A line of a checkpoint
+/// with no `taken`, or with `taken` false, says the computer went back to it.
+pub fn causalMarks(arena: std.mem.Allocator, lines: []const Line) ParseError![]Causal {
+    var out: std.ArrayList(Causal) = .empty;
+    var restored_at: ?usize = null;
+    var restored_to: ?u64 = null;
+    for (lines, 0..) |*l, i| {
+        if (!l.is_fact or !std.mem.eql(u8, l.kind, "computer_checkpoint")) continue;
+        const cp = intField(l.object, "checkpoint") orelse continue;
+        const taken = if (l.object.get("taken")) |v| v == .bool and v.bool else false;
+        if (!taken) {
+            restored_at = i;
+            restored_to = cp;
+            continue;
+        }
+        const parent: ?u64 = if (l.object.get("parent")) |v| switch (v) {
+            .null => null,
+            .integer => |n| if (n > 0) @intCast(n) else return error.Damaged,
+            .bool, .float, .number_string, .string, .array, .object => return error.Damaged,
+        } else if (out.items.len > 0) out.items[out.items.len - 1].mark.checkpoint else null;
+        try out.append(arena, .{
+            .mark = .{ .checkpoint = cp, .index = i, .time = l.time, .time_ns = l.time_ns },
+            .parent = parent,
+            .restored_at = if (parent != null and parent == restored_to) restored_at else null,
+        });
+    }
+    return out.toOwnedSlice(arena);
+}
+
+fn causalOf(all: []const Causal, checkpoint: u64) ?Causal {
+    for (all) |c| if (c.mark.checkpoint == checkpoint) return c;
+    return null;
+}
+
+pub const AlongError = BoundsError || error{ OutOfMemory, Damaged };
+
+/// The receipt that runs to `to` from `from` along the parents the checkpoints' lines name
+/// (`receipts-of-work`): from `to`'s own parent when `from` is null. It holds, oldest first, the
+/// lines of each stretch on the way: those after a checkpoint's parent, or from the line that
+/// says the computer went back to it, up to and with the checkpoint's line. A `from` that is not
+/// on the way, as a sibling fork's, is `UnknownCheckpoint`.
+pub fn receiptAlong(arena: std.mem.Allocator, computer: []const u8, lines: []const Line, all: []const Causal, from: ?u64, to: u64) AlongError!Receipt {
+    const end = causalOf(all, to) orelse return if (from == null) error.UnknownReceipt else error.UnknownCheckpoint;
+    const start: ?Causal = if (from) |f|
+        causalOf(all, f) orelse return error.UnknownCheckpoint
+    else if (end.parent) |p| causalOf(all, p) else null;
+    const start_at: ?usize = if (start) |s| s.mark.index else null;
+    var stretches: std.ArrayList([]const Line) = .empty;
+    var count: usize = 0;
+    var at = end;
+    while (start_at == null or at.mark.index != start_at.?) {
+        if (start_at != null and at.mark.index < start_at.?) return error.UnknownCheckpoint;
+        const previous: ?Causal = if (at.parent) |p| causalOf(all, p) else null;
+        if (previous) |p| if (p.mark.index >= at.mark.index) return error.Damaged;
+        if (start_at) |s| if (previous == null or previous.?.mark.index < s) return error.UnknownCheckpoint;
+        const after_previous: usize = if (previous) |p| p.mark.index + 1 else 0;
+        const first = @max(after_previous, at.restored_at orelse 0);
+        try stretches.append(arena, lines[first .. at.mark.index + 1]);
+        count += at.mark.index + 1 - first;
+        at = previous orelse break;
+    }
+    const out = try arena.alloc(Line, count);
+    var n: usize = 0;
+    var i = stretches.items.len;
+    while (i > 0) {
+        i -= 1;
+        @memcpy(out[n..][0..stretches.items[i].len], stretches.items[i]);
+        n += stretches.items[i].len;
+    }
+    return .{
+        .id = to,
+        .computer = computer,
+        .from_checkpoint = if (start) |s| s.mark.checkpoint else null,
+        .to_checkpoint = to,
+        .from_time = if (start) |s| s.mark.time else null,
+        .to_time = end.mark.time,
+        .from_time_ns = if (start) |s| s.mark.time_ns else null,
+        .to_time_ns = end.mark.time_ns,
+        .lines = out,
+    };
+}
+
 /// Where a fact goes in a receipt.
 const Section = enum { model_calls, tool_calls, file_diffs, hosts, gaps, engine };
 
