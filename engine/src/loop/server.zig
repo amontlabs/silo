@@ -1420,41 +1420,50 @@ pub const Engine = struct {
     /// Read the record stretches on the path from `from` to `to`. A restore begins a new
     /// stretch at the restore line, which names both the checkpoint left and the one resumed.
     fn causalSpan(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, p: *const Indexed, from: ?receipt_index.Taken, to: receipt_index.Taken) error{OutOfMemory}!LinesRead {
-        var spans: std.ArrayList([]const receipts.Line) = .empty;
+        const Range = struct { after: u64, upto: u64 };
+        var ranges: std.ArrayList(Range) = .empty;
         const start_seq = if (from) |f| f.at.seq else 0;
         var end = to;
-        var count: usize = 0;
         while (end.at.seq != start_seq) {
             if (end.at.seq < start_seq) return .{ .refused = .unknown_checkpoint };
-            const previous = if (end.parent) |parent|
-                if (p.index.takenOf(parent)) |i| p.taken()[i] else null
-            else
-                null;
+            const previous = p.parentOfTaken(end);
             const previous_seq = if (previous) |parent| parent.at.seq else 0;
             if (previous_seq >= end.at.seq) return .{ .refused = .log_damaged };
             if (previous_seq < start_seq) return .{ .refused = .unknown_checkpoint };
             const after = @max(previous_seq, end.restored_at -| 1);
-            const lines = switch (try self.spanOf(arena, loaded, p, after, end.at.seq)) {
+            // Adjacent stretches share one record read.
+            const last = if (ranges.items.len > 0) &ranges.items[ranges.items.len - 1] else null;
+            if (last != null and last.?.after == end.at.seq) {
+                last.?.after = after;
+            } else {
+                try ranges.append(arena, .{ .after = after, .upto = end.at.seq });
+            }
+            end = previous orelse break;
+        }
+        var spans: std.ArrayList([]const receipts.Line) = .empty;
+        var count: usize = 0;
+        var i = ranges.items.len;
+        while (i > 0) {
+            i -= 1;
+            const range = ranges.items[i];
+            const lines = switch (try self.spanOf(arena, loaded, p, range.after, range.upto)) {
                 .refused => |code| return .{ .refused = code },
                 .ok => |lines| lines,
             };
+            if (ranges.items.len == 1) return .{ .ok = lines };
             try spans.append(arena, lines);
             count += lines.len;
-            end = previous orelse break;
         }
         const lines = try arena.alloc(receipts.Line, count);
         var at: usize = 0;
-        var i = spans.items.len;
-        while (i > 0) {
-            i -= 1;
-            const span = spans.items[i];
+        for (spans.items) |span| {
             @memcpy(lines[at..][0..span.len], span);
             at += span.len;
         }
         return .{ .ok = lines };
     }
 
-    /// The receipt from `from`, a checkpoint of `from_p`'s record, or from the start_seq, to `to`, one
+    /// The receipt from `from`, a checkpoint of `from_p`'s record, or from the start, to `to`, one
     /// of `p`'s, that holds `lines`. The times of the two checkpoints are read from their lines.
     fn receiptOf(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, from_p: *const Indexed, from: ?receipt_index.Taken, p: *const Indexed, to: receipt_index.Taken, computer: api.ComputerId, lines: []const receipts.Line) error{OutOfMemory}!Resolution {
         const from_line: ?*const receipts.Line = if (from) |f| switch (try self.lineAt(arena, loaded, from_p, f.at)) {
