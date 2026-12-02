@@ -153,8 +153,9 @@ pub const Procs = struct {
             if (forks.n > 1) return .{ .none = .serial_reused };
             if (self.rootOf(counts, cur, when)) |run| return .{ .run = run };
             const f = forks.last orelse {
-                // No fork record: a process from before the ring, or one whose record a gap lost.
-                if (counts.anyGapSeenFrom(when.count)) return .{ .none = .gap };
+                // No fork record: a process from before the ring, or one whose record the
+                // lifecycle ring lost before this point.
+                if (counts.lifecycleGapBefore(when.count, when.n)) return .{ .none = .gap };
                 return .{ .none = .no_run };
             };
             if (f.creator == cur or f.creator == 0) return .{ .none = .no_run };

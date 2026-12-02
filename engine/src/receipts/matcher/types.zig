@@ -151,6 +151,23 @@ pub const Body = union(enum) {
     touch: struct { target: Serial },
 };
 
+/// The ring a report travels in. The kernel keeps process lifecycle reports in a ring of their
+/// own, so a flood of file or socket reports cannot break a run's chain of processes
+/// (`sources-number-their-lines-v2`). The matcher reads both on one scale of numbers.
+pub const Ring = enum {
+    /// `fork`, `exec`, `exit`, `ptrace` and remote memory writes: who a process is.
+    lifecycle,
+    /// Files and sockets: what a process did.
+    act,
+
+    pub fn of(body: Body) Ring {
+        return switch (body) {
+            .fork, .exec, .exit, .touch => .lifecycle,
+            .name, .setattr, .write, .sync, .blkwrite, .tcp_syn, .udp_send, .egress, .connect => .act,
+        };
+    }
+};
+
 pub const Report = struct {
     count: Count,
     n: Number,
@@ -200,6 +217,23 @@ pub const FileFact = struct {
             .create, .write => true,
             .change => self.what.size or self.what.blocks,
             .unowned, .link, .unlink, .rename => false,
+        };
+    }
+
+    /// Whether it cuts the file to nothing: a change of size to 0 that lands no data.
+    pub fn isTruncate(self: *const FileFact) bool {
+        return switch (self.op) {
+            .change => self.what.size and !self.what.blocks and self.size == 0,
+            .create, .write, .unowned, .link, .unlink, .rename => false,
+        };
+    }
+
+    /// Whether its blocks are the filesystem's own (inodes, directories, extents) rather than a
+    /// file's data: a fact of names or attributes that names the blocks it changed.
+    pub fn isMetadata(self: *const FileFact) bool {
+        return self.range_count > 0 and switch (self.op) {
+            .create, .change, .link, .unlink, .rename => true,
+            .write, .unowned => false,
         };
     }
 

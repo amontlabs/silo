@@ -71,15 +71,26 @@ fn World(comptime planted: match.Planted) type {
         }
 
         /// A report the full ring lost: it takes a number, and the gap shows.
-        fn lostOne(self: *Self) !void {
-            try self.m.lost(self.m.count(), self.n, 1);
+        fn lostOne(self: *Self, ring: types.Ring) !void {
+            try self.m.lost(self.m.count(), ring, self.n, 1);
             self.n += 1;
             try self.m.drained(self.m.count(), self.n);
+        }
+
+        /// A report of the lifecycle ring (fork, exec, exit, ptrace) the ring lost.
+        fn lostLifecycle(self: *Self) !void {
+            try self.lostOne(.lifecycle);
+        }
+
+        /// A report of the act ring (files, sockets) the ring lost.
+        fn lostAct(self: *Self) !void {
+            try self.lostOne(.act);
         }
 
         fn commit(self: *Self, tid: types.Tid, facts: []const FileFact) !u32 {
             const first = self.m.fact_len;
             try self.m.commit(self.m.count(), tid, self.n, self.line, facts);
+            try self.m.delivered(self.m.count(), tid);
             self.line += facts.len;
             _ = try self.m.decide();
             return first;
@@ -352,6 +363,7 @@ test "one count across a restore frames the innocent run (planted)" {
     try w.m.checkpoint(moment);
     // B's hidden write; its fact is delivered but not yet decided when the restore comes.
     try w.m.commit(w.m.count(), 6, w.n + 1, 0, &.{wfact(notes, 5000)});
+    try w.m.delivered(w.m.count(), 6);
     _ = try w.m.restore(moment, w.n);
     w.n = moment.kernel;
     try w.rep(100, write(notes, 6));
@@ -368,7 +380,7 @@ fn momentCase(comptime planted: match.Planted) !FactOpinion {
     const at_moment = w.n;
     const key: FileKey = .{ .dev = root_dev, .ino = 4000, .gen = 1 };
     try w.rep(100, write(key, 1));
-    try w.lostOne();
+    try w.lostAct();
     try w.m.checkpoint(.{ .count = w.m.count(), .kernel = at_moment, .kernel_at_line = w.n, .commit = 0, .boundary = 0 });
     const file = try w.commit(1, &.{wfact(key, 7000)});
     if (planted == .none) try w.expect(file, .{ .unattributed = .gap });
@@ -385,7 +397,7 @@ test "a fact's gap window starts at the checkpoint's moment, never at its line" 
 test "a gap reaches only the facts whose window holds it" {
     var w = try W.init();
     defer w.deinit();
-    try w.lostOne();
+    try w.lostAct();
     try w.m.checkpoint(.{ .count = w.m.count(), .kernel = w.n, .kernel_at_line = w.n, .commit = 5, .boundary = 0 });
     try w.rep(100, write(notes, 10));
     const c10 = try w.commit(10, &.{wfact(notes, 5000)});
@@ -400,6 +412,7 @@ test "a fact stays not matched yet until the ring is drained past its mark, then
     const n = w.n;
     w.n += 1;
     try w.m.commit(c, 10, w.n, 0, &.{wfact(notes, 5000)});
+    try w.m.delivered(c, 10);
     _ = try w.m.decide();
     try testing.expect(w.m.opinions.ofFact(0) == null);
     try w.m.report(.{ .count = c, .n = n, .pser = 100, .body = write(notes, 10) });
@@ -414,6 +427,7 @@ test "an opinion before the ring drained calls an honest write hidden (planted)"
     const c = w.m.count();
     w.n += 1;
     try w.m.commit(c, 10, w.n, 0, &.{wfact(notes, 5000)});
+    try w.m.delivered(c, 10);
     _ = try w.m.decide();
     try w.expect(0, .{ .unattributed = .no_report });
 }
@@ -421,13 +435,13 @@ test "an opinion before the ring drained calls an honest write hidden (planted)"
 test "a hidden act in a gap's window is never smeared onto a run (planted)" {
     var w = try World(.smear_onto_latest_run).init();
     defer w.deinit();
-    try w.lostOne();
+    try w.lostAct();
     try w.rep(100, .{ .exit = {} });
     const f = try w.commit(9, &.{wfact(notes, 5000)});
     try w.expect(f, .{ .matched = run_a });
     var v = try W.init();
     defer v.deinit();
-    try v.lostOne();
+    try v.lostAct();
     try v.rep(100, .{ .exit = {} });
     const g = try v.commit(9, &.{wfact(notes, 5000)});
     try v.expect(g, .{ .unattributed = .gap });
@@ -506,4 +520,266 @@ test "a write report never stays open: its count closing gives it its last opini
     try testing.expect(w.m.opinions.ofReport(wr) == null);
     try w.m.finish();
     try testing.expectEqual(types.ReportOpinion{ .none = .count_closed }, w.m.opinions.ofReport(wr).?);
+}
+
+// --- the review's cases ----------------------------------------------------------------------
+
+test "65 reports of one fact: the 65th, of another run, still makes it several runs" {
+    var w = try W.init();
+    defer w.deinit();
+    for (0..64) |_| try w.rep(100, write(notes, 10));
+    try w.rep(200, write(notes, 10));
+    const c10 = try w.commit(10, &.{wfact(notes, 5000)});
+    try w.expect(c10, .{ .unattributed = .several_runs });
+}
+
+test "a write's account ends past its window: the data's first landing 9 commits later is no report" {
+    var w = try W.init();
+    defer w.deinit();
+    try w.rep(100, write(notes, 10));
+    const c19 = try w.commit(10 + 9, &.{wfact(notes, 5000)});
+    try w.expect(c19, .{ .unattributed = .no_report });
+}
+
+test "a create's account of its data's landing is bounded: B's hidden write 35 commits later is not A's" {
+    var w = try W.init();
+    defer w.deinit();
+    const key: FileKey = .{ .dev = root_dev, .ino = 2100, .gen = 1 };
+    try w.rep(100, .{ .name = .{ .op = .create, .file = key, .tid = 5, .entry = try entry(500, "touched") } });
+    const c5 = try w.commit(5, &.{.{ .op = .create, .file = key, .mode = 0o644, .entry = try entry(500, "touched") }});
+    const c40 = try w.commit(40, &.{.{ .op = .change, .file = key, .what = .{ .size = true, .blocks = true }, .mode = 0o644, .size = 4096 }});
+    try w.expect(c5, .{ .matched = run_a });
+    try w.expect(c40, .{ .unattributed = .no_report });
+}
+
+test "a truncate ends a write's open account: B's later hidden write is not A's" {
+    var w = try W.init();
+    defer w.deinit();
+    try w.rep(100, write(notes, 10));
+    try w.rep(200, .{ .setattr = .{ .file = notes, .tid = 11, .size = 0 } });
+    _ = try w.commit(10, &.{.{ .op = .change, .file = notes, .what = .{ .size = true, .mtime = true }, .mode = 0o644, .size = 9000 }});
+    const c11 = try w.commit(11, &.{.{ .op = .change, .file = notes, .what = .{ .size = true }, .mode = 0o644, .size = 0 }});
+    const c13 = try w.commit(13, &.{wfact(notes, 5000)});
+    try w.expect(c11, .{ .matched = run_b });
+    try w.expect(c13, .{ .unattributed = .no_report });
+}
+
+test "a raw write is spent on the first commit after it: A's later writeback of the block is A's" {
+    var w = try W.init();
+    defer w.deinit();
+    try w.rep(200, raw(5000));
+    const c20 = try w.commit(20, &.{wfact(notes, 5000)});
+    try w.rep(100, write(notes, 56));
+    const c60 = try w.commit(60, &.{wfact(notes, 5000)});
+    try w.expect(c20, .{ .matched = run_b });
+    try w.expect(c60, .{ .matched = run_a });
+}
+
+test "a raw write after A's writeback is B's, and A's commit stays A's" {
+    var w = try W.init();
+    defer w.deinit();
+    try w.rep(100, write(notes, 10));
+    const c10 = try w.commit(10, &.{wfact(notes, 5000)});
+    try w.rep(200, raw(5000));
+    const c50 = try w.commit(50, &.{wfact(notes, 5000)});
+    try w.expect(c10, .{ .matched = run_a });
+    try w.expect(c50, .{ .matched = run_b });
+}
+
+test "a ptrace touch the lifecycle ring lost before a checkpoint makes A's later facts a gap" {
+    var w = try W.init();
+    defer w.deinit();
+    try w.lostLifecycle();
+    try w.m.checkpoint(.{ .count = w.m.count(), .kernel = w.n, .kernel_at_line = w.n, .commit = 5, .boundary = 0 });
+    try w.rep(100, write(notes, 10));
+    const c10 = try w.commit(10, &.{wfact(notes, 5000)});
+    try w.expect(c10, .{ .unattributed = .gap });
+}
+
+test "a rename accounts for the name it moved, not for data landing in its commit" {
+    var w = try W.init();
+    defer w.deinit();
+    try w.m.names.knownAtStart(notes, try entry(500, "notes.txt"));
+    try w.rep(100, .{ .name = .{ .op = .rename, .file = notes, .tid = 14, .entry = try entry(500, "notes.txt.1"), .old = try entry(500, "notes.txt") } });
+    const c14 = try w.commit(14, &.{
+        .{ .op = .rename, .file = notes, .entry = try entry(500, "notes.txt.1"), .old = try entry(500, "notes.txt") },
+        wfact(notes, 5000),
+    });
+    try w.expect(c14, .{ .matched = run_a });
+    try w.expect(c14 + 1, .{ .unattributed = .no_report });
+}
+
+test "a chmod accounts for the change of mode, not for data landing in its commit" {
+    var w = try W.init();
+    defer w.deinit();
+    try w.rep(100, .{ .setattr = .{ .file = notes, .tid = 14, .mode = 0o600 } });
+    const c14 = try w.commit(14, &.{
+        .{ .op = .change, .file = notes, .what = .{ .mode = true }, .mode = 0o600, .size = 8192 },
+        wfact(notes, 5000),
+    });
+    try w.expect(c14, .{ .matched = run_a });
+    try w.expect(c14 + 1, .{ .unattributed = .no_report });
+}
+
+test "a hard link accounts for its name, never for the file's data" {
+    var w = try W.init();
+    defer w.deinit();
+    try w.m.names.knownAtStart(notes, try entry(500, "notes.txt"));
+    try w.rep(100, .{ .name = .{ .op = .link, .file = notes, .tid = 14, .entry = try entry(600, "mine") } });
+    const c14 = try w.commit(14, &.{.{ .op = .link, .file = notes, .entry = try entry(600, "mine") }});
+    const c15 = try w.commit(15, &.{.{ .op = .change, .file = notes, .what = .{ .size = true, .blocks = true }, .mode = 0o644, .size = 16384 }});
+    try w.expect(c14, .{ .matched = run_a });
+    try w.expect(c15, .{ .unattributed = .no_report });
+}
+
+test "a sync is held against the writes it settles alone, not an earlier matched one" {
+    var w = try W.init();
+    defer w.deinit();
+    try w.rep(100, write(notes, 2));
+    const early = w.m.report_len - 1;
+    _ = try w.commit(2, &.{wfact(notes, 5000)});
+    try testing.expectEqual(types.ReportOpinion.matched, w.m.opinions.ofReport(early).?);
+    try w.rep(200, write(notes, 9));
+    const late = w.m.report_len - 1;
+    try w.rep(200, .{ .sync = .{ .file = notes, .next_tid = 10, .head = w.n } });
+    const sy = w.m.report_len - 1;
+    _ = try w.commit(9, &.{});
+    _ = try w.commit(10, &.{});
+    try testing.expectEqual(types.ReportOpinion.mismatch, w.m.opinions.ofReport(sy).?);
+    try testing.expectEqual(types.ReportOpinion.mismatch, w.m.opinions.ofReport(late).?);
+}
+
+test "a write report is not matched before the fact it accounts for is decided" {
+    var w = try W.init();
+    defer w.deinit();
+    const c = w.m.count();
+    try w.rep(100, write(notes, 10));
+    const a_write = w.m.report_len - 1;
+    // B's raw write of the block is numbered, still in the ring.
+    const raw_n = w.n;
+    w.n += 1;
+    try w.m.commit(c, 10, w.n, 0, &.{wfact(notes, 5000)});
+    try w.m.delivered(c, 10);
+    _ = try w.m.decide();
+    try testing.expect(w.m.opinions.ofReport(a_write) == null);
+    try w.m.report(.{ .count = c, .n = raw_n, .pser = 200, .body = raw(5000) });
+    try w.m.drained(c, w.n);
+    _ = try w.m.decide();
+    try w.expect(0, .{ .matched = run_b });
+    try w.m.finish();
+    try testing.expectEqual(types.ReportOpinion{ .none = .count_closed }, w.m.opinions.ofReport(a_write).?);
+}
+
+test "a gap between a report from before the moment and its fact's mark reaches the fact" {
+    var w = try W.init();
+    defer w.deinit();
+    try w.rep(100, write(notes, 10));
+    try w.lostAct();
+    try w.m.checkpoint(.{ .count = w.m.count(), .kernel = w.n, .kernel_at_line = w.n, .commit = 10, .boundary = 0 });
+    const c12 = try w.commit(12, &.{wfact(notes, 5000)});
+    try w.expect(c12, .{ .unattributed = .gap });
+}
+
+test "a raw write to a metadata block is a gap, not a hidden act" {
+    var w = try W.init();
+    defer w.deinit();
+    try w.rep(200, raw(300));
+    var f: FileFact = .{ .op = .change, .file = notes, .what = .{ .mode = true }, .mode = 0o777, .size = 8192 };
+    f.ranges[0] = .{ .start = 300, .len = 1 };
+    f.range_count = 1;
+    const c20 = try w.commit(20, &.{f});
+    try w.expect(c20, .{ .unattributed = .gap });
+}
+
+/// A process with no fork record writes; a lifecycle report numbered after its fact's mark is
+/// lost. The fact's opinion is the same whether it is decided before or after the loss is known.
+fn futureGap(decide_first: bool) !FactOpinion {
+    var w = try W.init();
+    defer w.deinit();
+    const c = w.m.count();
+    try w.rep(300, write(notes, 10));
+    try w.m.commit(c, 10, w.n, 0, &.{wfact(notes, 5000)});
+    try w.m.delivered(c, 10);
+    if (decide_first) _ = try w.m.decide();
+    try w.lostLifecycle();
+    _ = try w.m.decide();
+    return w.m.opinions.ofFact(0) orelse error.TestUnexpectedResult;
+}
+
+test "a gap numbered after a report never changes what the report's process is" {
+    const early = try futureGap(true);
+    const late = try futureGap(false);
+    try testing.expect(early.eql(late));
+    try testing.expect(early.eql(.{ .unattributed = .no_run }));
+}
+
+test "tables near their limits decide in one pass" {
+    var w = try W.init();
+    defer w.deinit();
+    var tid: types.Tid = 100;
+    while (w.m.report_len + 2 < types.limits.reports and w.m.fact_len + 1 < types.limits.facts) : (tid += 1) {
+        const key: FileKey = .{ .dev = root_dev, .ino = tid, .gen = 1 };
+        try w.rep(100, write(key, tid));
+        try w.rep(100, .{ .exit = {} });
+        try w.m.commit(w.m.count(), tid, w.n, 0, &.{wfact(key, tid)});
+        try w.m.delivered(w.m.count(), tid);
+    }
+    _ = try w.m.decide();
+    try w.m.finish();
+    try w.expect(w.m.fact_len - 1, .{ .matched = run_a });
+}
+
+test "a write report reaches back one transaction only for a change of time or size, never for data" {
+    var w = try W.init();
+    defer w.deinit();
+    // B's hidden write lands its data in commit 1; A then writes the file in transaction 2.
+    try w.rep(100, write(notes, 2));
+    const c1 = try w.commit(1, &.{wfact(notes, 5000)});
+    const c2 = try w.commit(2, &.{wfact(notes, 5001)});
+    try w.expect(c1, .{ .unattributed = .no_report });
+    try w.expect(c2, .{ .matched = run_a });
+}
+
+test "a fact the comparer gives back after a crash is read in its commit's place" {
+    var w = try W.init();
+    defer w.deinit();
+    const c = w.m.count();
+    const key: FileKey = .{ .dev = root_dev, .ino = 8, .gen = 1 };
+    try w.rep(200, .{ .name = .{ .op = .create, .file = key, .tid = 6, .entry = try entry(2, "f8") } });
+    try w.rep(100, .{ .name = .{ .op = .link, .file = key, .tid = 16, .entry = try entry(3, "l16") } });
+    // The create's commit was lost in a crash: the link's lands first, then the comparer's.
+    try w.m.commit(c, 16, w.n, 0, &.{.{ .op = .link, .file = key, .entry = try entry(3, "l16") }});
+    try w.m.delivered(c, 5);
+    _ = try w.m.decide();
+    try testing.expect(w.m.opinions.ofFact(0) == null);
+    try w.m.commit(c, 6, w.n, 1, &.{.{ .op = .create, .file = key, .mode = 0o644, .entry = try entry(2, "f8") }});
+    try w.m.delivered(c, 16);
+    _ = try w.m.decide();
+    try w.expect(0, .{ .matched = run_a });
+    try w.expect(1, .{ .matched = run_b });
+}
+
+test "a sync stretches a write's account only to its first landing, never to another run's data" {
+    var w = try W.init();
+    defer w.deinit();
+    try w.rep(100, write(notes, 12));
+    const c12 = try w.commit(12, &.{wfact(notes, 5000)});
+    try w.rep(200, write(notes, 14));
+    try w.rep(100, .{ .sync = .{ .file = notes, .next_tid = 24, .head = w.n } });
+    var t: types.Tid = 13;
+    while (t < 14) : (t += 1) _ = try w.commit(t, &.{});
+    const c14 = try w.commit(14, &.{wfact(notes, 5001)});
+    t = 15;
+    while (t <= 24) : (t += 1) _ = try w.commit(t, &.{});
+    try w.expect(c12, .{ .matched = run_a });
+    try w.expect(c14, .{ .matched = run_b });
+}
+
+test "a write reaches back one transaction for a change of time or size, never for a chmod" {
+    var w = try W.init();
+    defer w.deinit();
+    try w.rep(100, .{ .setattr = .{ .file = notes, .tid = 8, .mode = 0o600 } });
+    try w.rep(200, write(notes, 9));
+    const c8 = try w.commit(8, &.{.{ .op = .change, .file = notes, .what = .{ .mode = true }, .mode = 0o600 }});
+    try w.expect(c8, .{ .matched = run_a });
 }

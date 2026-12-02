@@ -28,12 +28,15 @@ pub const CountInfo = struct {
     drained: Number,
     /// The last commit the disk source delivered in this count.
     commit: types.Tid = 0,
+    /// The disk source has delivered every commit of this count up to this one: a fact of a
+    /// later one can still come, given back by the comparer after a crash.
+    delivered: types.Tid = 0,
     /// The boundary's last number delivered while this count was open.
     boundary: u64 = 0,
 };
 
-/// A run of numbers the ring lost: [from, from + len).
-pub const Gap = struct { count: Count, from: Number, len: Number };
+/// A run of numbers a ring lost: [from, from + len).
+pub const Gap = struct { count: Count, ring: types.Ring, from: Number, len: Number };
 
 pub const Counts = struct {
     infos: [limits.counts]CountInfo = undefined,
@@ -56,6 +59,7 @@ pub const Counts = struct {
             .start = below,
             .drained = below,
             .commit = commit,
+            .delivered = commit,
         };
         self.len += 1;
         return id;
@@ -71,12 +75,12 @@ pub const Counts = struct {
         return self.infos[c];
     }
 
-    /// The ring lost `len` reports from number `from` on.
-    pub fn lost(self: *Counts, c: Count, from: Number, len: Number) Error!void {
+    /// `ring` lost `len` reports from number `from` on.
+    pub fn lost(self: *Counts, c: Count, ring: types.Ring, from: Number, len: Number) Error!void {
         if (c >= self.len) return error.UnknownCount;
         if (len == 0) return;
         if (self.gap_len == limits.gaps) return error.TooMany;
-        self.gaps[self.gap_len] = .{ .count = c, .from = from, .len = len };
+        self.gaps[self.gap_len] = .{ .count = c, .ring = ring, .from = from, .len = len };
         self.gap_len += 1;
     }
 
@@ -93,19 +97,31 @@ pub const Counts = struct {
         return i.drained >= mark;
     }
 
-    /// Whether a gap of `c` lies in [lo, hi).
+    /// Whether a gap of the act ring of `c` lies in [lo, hi). Lifecycle gaps are read by
+    /// `lifecycleGapBefore`.
     pub fn gapIn(self: *const Counts, c: Count, lo: Number, hi: Number) bool {
         for (self.gaps[0..self.gap_len]) |g| {
             if (g.count != c) continue;
+            switch (g.ring) {
+                .act => {},
+                .lifecycle => continue,
+            }
             if (g.from < hi and lo < g.from + g.len) return true;
         }
         return false;
     }
 
-    /// Whether any gap is in `c` or in its past.
-    pub fn anyGapSeenFrom(self: *const Counts, c: Count) bool {
+    /// Whether the lifecycle ring lost a report before the point (`c`, `n`), in its past: a fork
+    /// or a `ptrace` attach that could change who the process at that point is. A gap numbered
+    /// after the point never counts, so an opinion does not depend on when it is decided.
+    pub fn lifecycleGapBefore(self: *const Counts, c: Count, n: Number) bool {
         for (self.gaps[0..self.gap_len]) |g| {
-            if (self.visible(c, g.count, g.from)) return true;
+            switch (g.ring) {
+                .lifecycle => {},
+                .act => continue,
+            }
+            if (!self.visible(c, g.count, g.from)) continue;
+            if (self.before(g.count, g.from, c, n)) return true;
         }
         return false;
     }
@@ -183,7 +199,7 @@ test "a gap reaches a window only when it lies in it, in the same count" {
     var c: Counts = .{};
     const boot = try c.open(null, 0, 0);
     const other = try c.open(boot, 0, 0);
-    try c.lost(boot, 3, 2);
+    try c.lost(boot, .act, 3, 2);
     try testing.expect(c.gapIn(boot, 0, 4));
     try testing.expect(c.gapIn(boot, 4, 9));
     try testing.expect(!c.gapIn(boot, 5, 9));

@@ -6,20 +6,30 @@
 //! - Keys are exact, never nearness in time, path or host name. A report matches a fact only in
 //!   its own count: a restore and a fork take the guest's file keys and kernel numbers back, and
 //!   open a new count once the paused guest's ring is drained.
-//! - A fact is not matched yet until the ring is drained past its mark: a report of it may still
-//!   be in the ring. Then one opinion is written, once, in the record's order.
+//! - A fact is not matched yet until the ring is drained past its mark, since a report of it may
+//!   still be in the ring, and the disk source has delivered every commit up to its own, since
+//!   the comparer gives back late what a crash lost. Then one opinion is written, once, in the
+//!   record's order. What a decision reads (names, a file's state, the first landing of its data,
+//!   the first commit after a raw write) is read in commit order, whatever order facts came in.
 //! - A fact's gap window runs from the kernel number at the moment of the last checkpoint or
-//!   restore it comes after, never at that checkpoint's line, to its mark. A gap in it makes the
-//!   fact unattributed: gap, since the lost report could have been any run's. A gap outside it
-//!   reaches nothing.
-//! - Name and attribute reports are folded per transaction and held against the names and the
-//!   state the disk shows after it.
-//! - A write report accounts for the file's content changes up to the first commit, from its
-//!   transaction on, that lands the file's data and is not wholly a raw write the kernel
-//!   reported; and for its file's changes in its own transaction and the one before. A raw
-//!   write accounts for the `write` facts whose blocks it touches and the unowned blocks it covers.
-//! - A file's creating report accounts for its data's first landing too, so overlayfs copy-up,
-//!   which writes a file's data with no write report, is its creator's.
+//!   restore it comes after, never at that checkpoint's line, to its mark; it reaches back to the
+//!   earliest report that accounts for the fact when that report came before the moment. A gap of
+//!   the act ring in it makes the fact unattributed: gap, since the lost report could have been
+//!   any run's. A gap outside it reaches nothing. A gap of the lifecycle ring before a report
+//!   makes what the report's process is unknown: a fork or a `ptrace` attach may be lost.
+//! - Name reports account for the facts of names in their transaction; attribute reports for
+//!   the changes of mode or size in theirs. Both are folded per transaction and held against the
+//!   names and the state the disk shows after it.
+//! - A write report accounts for its file's changes of time or size in its own transaction and
+//!   the one before, and for the file's content up to the first commit, from its transaction on and within
+//!   `write_window` commits, that lands the file's data and is not wholly a raw write; a truncate
+//!   or an unlink of the file ends that account.
+//! - A file's creating report accounts for the first landing of its data within
+//!   `create_window` commits, so overlayfs copy-up, which writes a file's data with no write
+//!   report, is its creator's. A hard link creates no data.
+//! - A raw write accounts for the `write` facts whose blocks it touches and the unowned blocks it
+//!   covers in the first commit after it that touches them, and for no later one. A raw write
+//!   to the filesystem's own blocks makes that fact a gap.
 //! - TCP joins the boundary's line to the socket's SYN by initial sequence number and remote
 //!   address and port; UDP to the socket's first send by source port, the original one before
 //!   Docker's translation when the device report carries it.
@@ -38,6 +48,7 @@ const Count = types.Count;
 const Number = types.Number;
 const Tid = types.Tid;
 const RunId = types.RunId;
+const Reason = types.Reason;
 const Report = types.Report;
 const Fact = types.Fact;
 const FileFact = types.FileFact;
@@ -49,7 +60,6 @@ const limits = types.limits;
 const Counts = counts_mod.Counts;
 const Procs = procs_mod.Procs;
 const Names = names_mod.Names;
-const NameSet = names_mod.NameSet;
 pub const Opinions = opinions_mod.Opinions;
 
 pub const Error = types.Error || error{
@@ -57,6 +67,12 @@ pub const Error = types.Error || error{
     /// reports of the old one.
     RingNotDrained,
 };
+
+/// How many commits after a write's transaction its data can first land: ext4 writes dirty data
+/// back within 30 s, six commits of 5 s, and a little more under load.
+pub const write_window: Tid = 8;
+/// How many commits after a file's creation the first landing of its data is its creator's.
+pub const create_window: Tid = 2;
 
 /// A fault planted on purpose, to show `matcher-sim` catches it. None ships: `Matcher` is the
 /// matcher with none.
@@ -82,25 +98,24 @@ pub const Mark = struct { count: Count, drained: Number, boundary: u64 };
 /// The outcome of folding a file's name and attribute reports of one transaction.
 const Fold = enum { matched, mismatch, cancelled_out, kernel_gap };
 
-const max_accounts = 64;
+/// What the reports that account for one fact say, however many there are.
+const Summary = struct {
+    any: bool = false,
+    run: ?RunId = null,
+    several: bool = false,
+    touched: bool = false,
+    reason: ?Reason = null,
+    /// The lowest number of a report that accounts for it.
+    lowest: Number = std.math.maxInt(Number),
+    /// Raw writes to the filesystem's own blocks touch it.
+    metadata_raw: bool = false,
 
-const Accounts = struct {
-    items: [max_accounts]u32 = undefined,
-    len: u32 = 0,
-
-    fn add(self: *Accounts, j: u32) void {
-        for (self.items[0..self.len]) |x| {
-            if (x == j) return;
-        }
-        // Past the bound, more reports change nothing but "several runs", which one more
-        // report of another run already says.
-        if (self.len == max_accounts) return;
-        self.items[self.len] = j;
-        self.len += 1;
-    }
-
-    fn slice(self: *const Accounts) []const u32 {
-        return self.items[0..self.len];
+    fn opinion(self: *const Summary) FactOpinion {
+        if (self.touched) return .unverified_touched;
+        if (self.reason) |why| return .{ .unattributed = why };
+        if (self.several) return .{ .unattributed = .several_runs };
+        if (self.run) |x| return .{ .matched = x };
+        return .{ .unattributed = .no_report };
     }
 };
 
@@ -126,6 +141,15 @@ pub fn MatcherOf(comptime planted: Planted) type {
         marks: [limits.marks]Mark = undefined,
         mark_len: u32 = 0,
         opinions: Opinions = .{},
+        // What deciding a fact leaves for later ones and for the reports' own opinions.
+        /// Whether a decided fact's blocks are wholly raw writes.
+        raw_only: [limits.facts]bool = @splat(false),
+        /// Whether a report accounts for a decided fact.
+        accounted: [limits.reports]bool = @splat(false),
+        /// The first report whose own opinion may still be open.
+        open_reports: u32 = 0,
+        /// Something a report's opinion can hang on changed since reports were last settled.
+        unsettled: bool = false,
         current: Count = 0,
         /// The computer stopped for good: what is still open gets no opinion.
         finished: bool = false,
@@ -157,6 +181,7 @@ pub fn MatcherOf(comptime planted: Planted) type {
             if (self.report_len == limits.reports) return error.TooMany;
             self.reports[self.report_len] = r;
             self.report_len += 1;
+            self.unsettled = true;
             const at: procs_mod.At = .{ .count = r.count, .n = r.n };
             switch (r.body) {
                 .fork => |f| if (!f.thread) try self.procs.fork(at, r.pser, f.child),
@@ -166,20 +191,24 @@ pub fn MatcherOf(comptime planted: Planted) type {
             }
         }
 
-        /// The ring lost `len` reports from number `from` on, in count `c`.
-        pub fn lost(self: *Self, c: Count, from: Number, len: Number) Error!void {
-            try self.counts.lost(c, from, len);
+        /// `ring` lost `len` reports from number `from` on, in count `c`. The helper tells the
+        /// matcher of a loss before it says the ring is drained past it.
+        pub fn lost(self: *Self, c: Count, ring: types.Ring, from: Number, len: Number) Error!void {
+            try self.counts.lost(c, ring, from, len);
+            self.unsettled = true;
         }
 
         /// Every report numbered below `through` in count `c` has been drained or counted lost.
         pub fn drained(self: *Self, c: Count, through: Number) Error!void {
             try self.counts.drainedTo(c, through);
+            self.unsettled = true;
         }
 
         pub fn mark(self: *Self, m: Mark) Error!void {
             if (self.mark_len == limits.marks) return error.TooMany;
             self.marks[self.mark_len] = m;
             self.mark_len += 1;
+            self.unsettled = true;
         }
 
         /// One commit of the disk source, every fact of it, with the helper's mark. `first_line`
@@ -188,7 +217,7 @@ pub fn MatcherOf(comptime planted: Planted) type {
             const info = try self.counts.info(c);
             if (self.commit_len == limits.commits) return error.TooMany;
             if (self.fact_len + facts.len > limits.facts) return error.TooMany;
-            try self.names.apply(&self.counts, c, tid, facts);
+            try self.names.apply(c, tid, facts);
             self.commits[self.commit_len] = .{ .count = c, .commit = tid, .mark = mark_n };
             self.commit_len += 1;
             for (facts, 0..) |f, i| {
@@ -201,6 +230,15 @@ pub fn MatcherOf(comptime planted: Planted) type {
                 self.fact_len += 1;
             }
             if (tid > info.commit) info.commit = tid;
+            self.unsettled = true;
+        }
+
+        /// The disk source has delivered every commit of count `c` up to `through`, those a
+        /// crash lost given back by the comparer: a fact of a commit up to it can be decided.
+        pub fn delivered(self: *Self, c: Count, through: Tid) Error!void {
+            const info = try self.counts.info(c);
+            if (through > info.delivered) info.delivered = through;
+            self.unsettled = true;
         }
 
         /// A line of the boundary.
@@ -210,6 +248,7 @@ pub fn MatcherOf(comptime planted: Planted) type {
             self.facts[self.fact_len] = .{ .line = line, .count = c, .mark = mark_n, .body = .{ .connection = conn } };
             self.fact_len += 1;
             if (conn.boundary_n > info.boundary) info.boundary = conn.boundary_n;
+            self.unsettled = true;
         }
 
         /// A checkpoint's line, with its moment.
@@ -219,9 +258,13 @@ pub fn MatcherOf(comptime planted: Planted) type {
 
         /// A restore to the checkpoint whose moment is `to`, or a fork from it: a new count,
         /// once the paused guest's ring is drained up to `ring_head`, the kernel's next number.
+        /// The restored guest starts from the checkpoint's disk and memory: no dirty page of the
+        /// count it leaves survives into the new one, so no write report of the old count can
+        /// land there, and the new count's facts are matched only with its own reports.
         pub fn restore(self: *Self, to: Moment, ring_head: Number) Error!Count {
             const info = try self.counts.infoConst(self.current);
             if (info.drained < ring_head) return error.RingNotDrained;
+            self.unsettled = true;
             if (planted == .one_count_across_restore) return self.current;
             self.current = try self.counts.open(to.count, to.kernel, to.commit);
             return self.current;
@@ -230,10 +273,11 @@ pub fn MatcherOf(comptime planted: Planted) type {
         /// The computer stopped for good: every report still open gets its last opinion.
         pub fn finish(self: *Self) Error!void {
             self.finished = true;
+            self.unsettled = true;
             try self.settleReports();
         }
 
-        // --- deciding ---------------------------------------------------------------------
+        // --- deciding facts ---------------------------------------------------------------
 
         /// Decides every fact that can be, in the record's order, and every report that can be.
         /// Returns how many facts got their opinion.
@@ -242,31 +286,49 @@ pub fn MatcherOf(comptime planted: Planted) type {
             while (self.opinions.decided_facts < self.fact_len) {
                 const i = self.opinions.decided_facts;
                 const f = &self.facts[i];
-                const ready = planted == .opinion_before_drain or try self.counts.drainedPast(f.count, f.mark);
-                if (!ready) break;
-                try self.opinions.setFact(i, try self.opinionOf(i));
+                const drained_past = planted == .opinion_before_drain or try self.counts.drainedPast(f.count, f.mark);
+                // The disk source passed the point where every fact the decision reads must be.
+                const disk_past = switch (f.body) {
+                    .file => |x| (try self.counts.infoConst(f.count)).delivered >= x.commit,
+                    .connection => true,
+                };
+                if (!drained_past or !disk_past) break;
+                const opinion = try self.decideFact(i);
+                try self.opinions.setFact(i, opinion);
                 self.opinions.decided_facts += 1;
                 n += 1;
             }
+            if (n > 0) self.unsettled = true;
             try self.settleReports();
             return n;
         }
 
-        /// The one opinion of fact `i`.
-        pub fn opinionOf(self: *const Self, i: u32) Error!FactOpinion {
+        /// The one opinion of fact `i`. Records what later facts and the reports' opinions need:
+        /// whether its blocks are wholly raw writes, the raw writes it spends, and the reports
+        /// that account for it.
+        fn decideFact(self: *Self, i: u32) Error!FactOpinion {
             const f = &self.facts[i];
+            var sum: Summary = .{};
+            switch (f.body) {
+                .file => |ff| {
+                    self.raw_only[i] = self.rawOnly(f, &ff.fact);
+                    try self.accountsFile(i, ff.commit, &ff.fact, &sum);
+                },
+                .connection => |c| self.accountsConnection(f, &c, &sum),
+            }
             const lo = try self.counts.windowStart(f, planted == .window_at_line);
-            const gap = self.counts.gapIn(f.count, lo, f.mark);
-            var acc: Accounts = .{};
-            try self.accounts(i, &acc);
+            var gap = self.counts.gapIn(f.count, lo, f.mark);
+            // A report from before the moment that accounts for the fact reaches the window back
+            // to itself: a gap after it could hold another run's report of the same act.
+            if (sum.lowest < lo and self.counts.gapIn(f.count, sum.lowest, lo)) gap = true;
+            if (sum.metadata_raw) gap = true;
             if (gap) {
-                if (planted == .smear_onto_latest_run and acc.len == 0) {
+                if (planted == .smear_onto_latest_run and !sum.any) {
                     if (self.latestRun(f.count)) |run| return .{ .matched = run };
                 }
                 return .{ .unattributed = .gap };
             }
-            if (acc.len == 0) return .{ .unattributed = .no_report };
-            return self.attribute(acc.slice());
+            return sum.opinion();
         }
 
         fn latestRun(self: *const Self, c: Count) ?RunId {
@@ -282,127 +344,152 @@ pub fn MatcherOf(comptime planted: Planted) type {
             };
         }
 
-        /// A fact's opinion from the reports that account for it. Never shared out.
-        fn attribute(self: *const Self, acc: []const u32) FactOpinion {
-            var run: ?RunId = null;
-            var several = false;
-            var reason: ?types.Reason = null;
-            for (acc) |j| {
-                const r = &self.reports[j];
-                const at: procs_mod.At = .{ .count = r.count, .n = r.n };
-                if (self.procs.touched(&self.counts, r.pser, at)) return .unverified_touched;
-                switch (self.procs.runOf(&self.counts, r.pser, at)) {
-                    .run => |x| {
-                        if (run) |y| {
-                            if (x != y) several = true;
-                        } else run = x;
-                    },
-                    .none => |why| if (reason == null) {
-                        reason = why;
-                    },
-                }
+        /// Report `j` accounts for the fact being decided.
+        fn account(self: *Self, sum: *Summary, j: u32) void {
+            self.accounted[j] = true;
+            const r = &self.reports[j];
+            sum.any = true;
+            if (r.n < sum.lowest) sum.lowest = r.n;
+            const at: procs_mod.At = .{ .count = r.count, .n = r.n };
+            if (self.procs.touched(&self.counts, r.pser, at)) {
+                sum.touched = true;
+                return;
             }
-            if (reason) |why| return .{ .unattributed = why };
-            if (several) return .{ .unattributed = .several_runs };
-            if (run) |x| return .{ .matched = x };
-            return .{ .unattributed = .no_report };
-        }
-
-        /// Every report numbered below the fact's mark, in its count, that accounts for it.
-        fn accounts(self: *const Self, i: u32, acc: *Accounts) Error!void {
-            const f = &self.facts[i];
-            switch (f.body) {
-                .file => |ff| try self.accountsFile(i, ff.commit, &ff.fact, acc),
-                .connection => |c| self.accountsConnection(f, &c, acc),
+            if (self.counts.lifecycleGapBefore(r.count, r.n)) {
+                if (sum.reason == null) sum.reason = .gap;
+                return;
+            }
+            switch (self.procs.runOf(&self.counts, r.pser, at)) {
+                .run => |x| {
+                    if (sum.run) |y| {
+                        if (x != y) sum.several = true;
+                    } else sum.run = x;
+                },
+                .none => |why| if (sum.reason == null) {
+                    sum.reason = why;
+                },
             }
         }
 
-        fn inWindow(self: *const Self, r: *const Report, f: *const Fact) bool {
-            _ = self;
+        fn inWindow(r: *const Report, f: *const Fact) bool {
             return r.count == f.count and r.n < f.mark;
         }
 
-        fn accountsFile(self: *const Self, i: u32, c: Tid, ff: *const FileFact, acc: *Accounts) Error!void {
+        fn accountsFile(self: *Self, i: u32, c: Tid, ff: *const FileFact, sum: *Summary) Error!void {
             const f = &self.facts[i];
-            const raw_only = self.rawOnly(f, ff);
+            const raw_only = self.raw_only[i];
+            const data = ff.isContent() and !raw_only and !ff.isTruncate();
+            const is_name = switch (ff.op) {
+                .create, .link, .unlink, .rename => true,
+                .change, .write, .unowned => false,
+            };
+            const is_attr = switch (ff.op) {
+                .change => ff.what.mode or ff.what.size,
+                .create, .write, .unowned, .link, .unlink, .rename => false,
+            };
+            var folds: FoldCache = .{};
             for (self.reports[0..self.report_len], 0..) |*r, jj| {
-                if (!self.inWindow(r, f)) continue;
+                if (!inWindow(r, f)) continue;
                 const j: u32 = @intCast(jj);
                 switch (r.body) {
                     .name => |nm| {
                         const key = ff.file orelse continue;
                         if (!nm.file.eql(key)) continue;
-                        if (nm.tid == c) {
-                            if (try self.fold(f.count, key, nm.tid, f.mark) == .matched) acc.add(j);
-                        } else if (nm.tid < c and created(nm.op) and !raw_only and ff.isContent()) {
-                            if (self.landed(i, key, nm.tid) and try self.fold(f.count, key, nm.tid, f.mark) == .matched) acc.add(j);
+                        if (nm.tid == c and is_name) {
+                            if (try folds.get(self, f.count, key, nm.tid, f.mark) == .matched) self.account(sum, j);
+                        } else if (creates(nm.op) and data and nm.tid <= c and c <= nm.tid + create_window) {
+                            if (self.landed(i, key, nm.tid) and try folds.get(self, f.count, key, nm.tid, f.mark) == .matched) self.account(sum, j);
                         }
                     },
                     .setattr => |sa| {
                         const key = ff.file orelse continue;
-                        if (!sa.file.eql(key) or sa.tid != c) continue;
-                        if (try self.fold(f.count, key, sa.tid, f.mark) == .matched) acc.add(j);
+                        if (!sa.file.eql(key) or sa.tid != c or !is_attr) continue;
+                        if (try folds.get(self, f.count, key, sa.tid, f.mark) == .matched) self.account(sum, j);
                     },
                     .write => |w| {
                         const key = ff.file orelse continue;
                         if (!w.file.eql(key) or raw_only) continue;
-                        if (ff.isContent() and self.landed(i, key, w.tid)) {
-                            acc.add(j);
+                        // Data lands at a writeback from the write's transaction on, never before,
+                        // and only its first landing is the write's: within the window, or up to
+                        // the transaction a sync of the file made commit.
+                        const in_reach = c <= w.tid + write_window or self.settledBySync(f, r, key, w.tid, c);
+                        if (data and w.tid <= c and in_reach and self.landed(i, key, w.tid)) {
+                            self.account(sum, j);
                             continue;
                         }
-                        const near = c == w.tid or c + 1 == w.tid;
-                        const changed = switch (ff.op) {
-                            .change, .write => true,
+                        // One `write(2)` can change the time in one transaction and the size in
+                        // the next: the report names the last, and accounts for a change of time
+                        // or size in the one before. Its data never lands before it.
+                        const near = switch (ff.op) {
+                            .change => !ff.isTruncate() and (ff.what.size or ff.what.mtime or ff.what.blocks) and
+                                (c == w.tid or c + 1 == w.tid),
+                            .write => c == w.tid,
                             .create, .unowned, .link, .unlink, .rename => false,
                         };
-                        if (near and changed) {
-                            acc.add(j);
-                            continue;
-                        }
-                        if (ff.isContent() and self.settledBySync(f, j, key, c)) acc.add(j);
+                        if (near) self.account(sum, j);
                     },
-                    .blkwrite => |b| switch (ff.op) {
-                        .write => if (self.touchesBlocks(ff, b.offset, b.len)) acc.add(j),
-                        .unowned => if (raw_only and self.touchesBlocks(ff, b.offset, b.len)) acc.add(j),
-                        .create, .change, .link, .unlink, .rename => {},
+                    .blkwrite => |b| {
+                        if (!self.touchesBlocks(ff, b.offset, b.len)) continue;
+                        if (!self.spends(j, f.count, c)) continue;
+                        switch (ff.op) {
+                            .write => {},
+                            .unowned => if (!raw_only) continue,
+                            .create, .change, .link, .unlink, .rename => {
+                                if (ff.isMetadata()) sum.metadata_raw = true;
+                            },
+                        }
+                        if (!ff.isMetadata()) self.account(sum, j);
                     },
                     .fork, .exec, .exit, .sync, .tcp_syn, .udp_send, .egress, .connect, .touch => {},
                 }
             }
         }
 
-        fn created(op: types.NameOp) bool {
+        fn creates(op: types.NameOp) bool {
             return switch (op) {
-                .create, .tmpfile, .link => true,
-                .unlink, .rename, .rename_over => false,
+                .create, .tmpfile => true,
+                .link, .unlink, .rename, .rename_over => false,
             };
         }
 
-        /// Whether a sync of the file, reported after the write `j` and before the fact's mark,
-        /// settles the write against the fact at commit `c`: from the write's transaction's one
-        /// before to the transaction that committed after the sync.
-        fn settledBySync(self: *const Self, f: *const Fact, j: u32, key: FileKey, c: Tid) bool {
-            const w = &self.reports[j];
-            const tid = switch (w.body) {
-                .write => |x| x.tid,
+        /// Whether commit `c` of count `cnt` is the first commit seen after the raw write `j`
+        /// that touches its blocks: the one it accounts for. The disk source has delivered every
+        /// commit up to `c` when it is asked.
+        fn spends(self: *const Self, j: u32, cnt: Count, c: Tid) bool {
+            const r = &self.reports[j];
+            const b = switch (r.body) {
+                .blkwrite => |x| x,
                 else => return false,
             };
+            for (self.facts[0..self.fact_len]) |*g| {
+                if (g.count != cnt or g.mark <= r.n) continue;
+                const gf = switch (g.body) {
+                    .file => |x| x,
+                    .connection => continue,
+                };
+                if (gf.commit < c and self.touchesBlocks(&gf.fact, b.offset, b.len)) return false;
+            }
+            return true;
+        }
+
+        /// Whether a sync of the file, reported after the write and before the fact's mark,
+        /// settles the write against the fact at commit `c`: from the write's transaction's one
+        /// before to the transaction that committed after the sync.
+        fn settledBySync(self: *const Self, f: *const Fact, w: *const Report, key: FileKey, tid: Tid, c: Tid) bool {
+            if (c + 1 < tid) return false;
             for (self.reports[0..self.report_len]) |*s| {
-                if (!self.inWindow(s, f)) continue;
+                if (!inWindow(s, f)) continue;
                 switch (s.body) {
-                    .sync => |y| {
-                        if (!y.file.eql(key) or y.head <= w.n) continue;
-                        if (c + 1 >= tid and c <= y.next_tid) return true;
-                    },
+                    .sync => |y| if (y.file.eql(key) and y.head > w.n and c <= y.next_tid) return true,
                     else => {},
                 }
             }
             return false;
         }
 
-        /// Whether the content fact `i` of `key` is within the account of a write or a creation
-        /// in transaction `tid`: from the transaction before it, up to the first commit from
-        /// `tid` on that lands the file's data and is not wholly a raw write.
+        /// Whether no commit of `key` from transaction `tid` to the fact `i`'s commit, before it,
+        /// landed the file's data (not wholly a raw write), cut it to nothing or unlinked it:
+        /// the account of a write or a creation in `tid` still reaches fact `i`.
         fn landed(self: *const Self, i: u32, key: FileKey, tid: Tid) bool {
             const f = &self.facts[i];
             const c = switch (f.body) {
@@ -410,8 +497,10 @@ pub fn MatcherOf(comptime planted: Planted) type {
                 .connection => return false,
             };
             if (c + 1 < tid) return false;
-            for (self.facts[0..i]) |*g| {
-                if (g.count != f.count) continue;
+            // Every commit before `c` is delivered, though a commit the comparer gave back may
+            // come after `i` in the record.
+            for (self.facts[0..self.fact_len], 0..) |*g, gi| {
+                if (gi == i or g.count != f.count) continue;
                 const gf = switch (g.body) {
                     .file => |x| x,
                     .connection => continue,
@@ -419,19 +508,34 @@ pub fn MatcherOf(comptime planted: Planted) type {
                 const gk = gf.fact.file orelse continue;
                 if (!gk.eql(key)) continue;
                 if (gf.commit < tid or gf.commit >= c) continue;
-                if (gf.fact.landsData() and !self.rawOnly(g, &gf.fact)) return false;
+                if (gf.fact.isTruncate()) return false;
+                switch (gf.fact.op) {
+                    .unlink => return false,
+                    .create, .change, .write, .unowned, .link, .rename => {},
+                }
+                if (gf.fact.landsData() and !self.rawOnlyOf(@intCast(gi))) return false;
             }
             return true;
         }
 
+        fn rawOnlyOf(self: *const Self, i: u32) bool {
+            if (i < self.opinions.decided_facts) return self.raw_only[i];
+            const f = &self.facts[i];
+            return switch (f.body) {
+                .file => |x| self.rawOnly(f, &x.fact),
+                .connection => false,
+            };
+        }
+
         /// Whether every block of a `write` or `unowned` fact is covered by raw writes the
-        /// kernel reported before its mark.
+        /// kernel reported before its mark that it is the first commit to touch.
         fn rawOnly(self: *const Self, f: *const Fact, ff: *const FileFact) bool {
             switch (ff.op) {
                 .write, .unowned => {},
                 .create, .change, .link, .unlink, .rename => return false,
             }
             if (ff.range_count == 0) return false;
+            const c = f.body.file.commit;
             for (ff.blocks()) |b| {
                 var pos = self.partition_offset + b.start * types.block_size;
                 const end = self.partition_offset + (b.start + b.len) * types.block_size;
@@ -439,10 +543,10 @@ pub fn MatcherOf(comptime planted: Planted) type {
                 while (pos < end) : (steps += 1) {
                     if (steps > self.report_len) return false;
                     var advanced = false;
-                    for (self.reports[0..self.report_len]) |*r| {
-                        if (!self.inWindow(r, f)) continue;
+                    for (self.reports[0..self.report_len], 0..) |*r, j| {
+                        if (!inWindow(r, f)) continue;
                         switch (r.body) {
-                            .blkwrite => |w| if (w.offset <= pos and pos < w.offset + w.len) {
+                            .blkwrite => |w| if (w.offset <= pos and pos < w.offset + w.len and self.spends(@intCast(j), f.count, c)) {
                                 pos = w.offset + w.len;
                                 advanced = true;
                             },
@@ -464,19 +568,19 @@ pub fn MatcherOf(comptime planted: Planted) type {
             return false;
         }
 
-        fn accountsConnection(self: *const Self, f: *const Fact, c: *const types.Connection, acc: *Accounts) void {
+        fn accountsConnection(self: *Self, f: *const Fact, c: *const types.Connection, sum: *Summary) void {
             switch (c.proto) {
                 .tcp => for (self.reports[0..self.report_len], 0..) |*r, j| {
-                    if (!self.inWindow(r, f)) continue;
+                    if (!inWindow(r, f)) continue;
                     switch (r.body) {
-                        .tcp_syn => |s| if (s.isn == c.isn and s.flow.dst == c.flow.dst and s.flow.dport == c.flow.dport) acc.add(@intCast(j)),
+                        .tcp_syn => |s| if (s.isn == c.isn and s.flow.dst == c.flow.dst and s.flow.dport == c.flow.dport) self.account(sum, @intCast(j)),
                         else => {},
                     }
                 },
                 .udp => {
                     var sport = c.flow.sport;
                     for (self.reports[0..self.report_len]) |*r| {
-                        if (!self.inWindow(r, f)) continue;
+                        if (!inWindow(r, f)) continue;
                         switch (r.body) {
                             .egress => |e| if (e.proto == .udp and sameFlow(e.flow, c.flow)) {
                                 if (e.original_sport) |o| sport = o;
@@ -487,7 +591,7 @@ pub fn MatcherOf(comptime planted: Planted) type {
                     // The socket's latest first send from that port: a port is reused over time.
                     var best: ?u32 = null;
                     for (self.reports[0..self.report_len], 0..) |*r, j| {
-                        if (!self.inWindow(r, f)) continue;
+                        if (!inWindow(r, f)) continue;
                         switch (r.body) {
                             .udp_send => |u| if (u.flow.sport == sport and u.flow.dst == c.flow.dst and u.flow.dport == c.flow.dport) {
                                 if (best == null or r.n >= self.reports[best.?].n) best = @intCast(j);
@@ -495,7 +599,7 @@ pub fn MatcherOf(comptime planted: Planted) type {
                             else => {},
                         }
                     }
-                    if (best) |j| acc.add(j);
+                    if (best) |j| self.account(sum, j);
                 },
             }
         }
@@ -503,6 +607,24 @@ pub fn MatcherOf(comptime planted: Planted) type {
         fn sameFlow(a: types.Flow, b: types.Flow) bool {
             return a.src == b.src and a.sport == b.sport and a.dst == b.dst and a.dport == b.dport;
         }
+
+        /// The folds one fact's decision asked for, so each is made once.
+        const FoldCache = struct {
+            keys: [4]struct { key: FileKey, tid: Tid, fold: Fold } = undefined,
+            len: u8 = 0,
+
+            fn get(self: *FoldCache, m: *const Self, c: Count, key: FileKey, tid: Tid, below: Number) Error!Fold {
+                for (self.keys[0..self.len]) |k| {
+                    if (k.key.eql(key) and k.tid == tid) return k.fold;
+                }
+                const result = try m.fold(c, key, tid, below);
+                if (self.len < self.keys.len) {
+                    self.keys[self.len] = .{ .key = key, .tid = tid, .fold = result };
+                    self.len += 1;
+                }
+                return result;
+            }
+        };
 
         /// Folds the name and attribute reports of `key` in transaction `tid`, numbered below
         /// `below`, from the names the disk showed before the commit, and holds the result
@@ -548,14 +670,12 @@ pub fn MatcherOf(comptime planted: Planted) type {
             if (!names.eql(&on_disk)) return .mismatch;
             if (last_attr) |ar| {
                 const sa = ar.body.setattr;
-                if (on_disk.len > 0) {
-                    if (self.stateAfter(c, key, tid)) |st| {
-                        if (sa.mode) |m| {
-                            if ((st.mode & 0o7777) != (m & 0o7777)) return .mismatch;
-                        }
-                        if (sa.size) |s| {
-                            if (!self.writeAfter(c, key, tid, ar.n, below) and st.size != s) return .mismatch;
-                        }
+                if (self.stateAfter(c, key, tid)) |st| {
+                    if (sa.mode) |m| {
+                        if ((st.mode & 0o7777) != (m & 0o7777)) return .mismatch;
+                    }
+                    if (sa.size) |s| {
+                        if (!self.writeAfter(c, key, tid, ar.n, below) and st.size != s) return .mismatch;
                     }
                 }
             }
@@ -575,9 +695,11 @@ pub fn MatcherOf(comptime planted: Planted) type {
 
         const State = struct { mode: u16, size: u64 };
 
-        /// The file's mode and size once commit `tid` was applied, from its facts.
+        /// The file's mode and size once commit `tid` was applied, from its facts of the latest
+        /// commit up to it, whatever order they came in.
         fn stateAfter(self: *const Self, c: Count, key: FileKey, tid: Tid) ?State {
             var st: ?State = null;
+            var at: Tid = 0;
             for (self.facts[0..self.fact_len]) |*g| {
                 if (g.count != c) continue;
                 const gf = switch (g.body) {
@@ -587,7 +709,10 @@ pub fn MatcherOf(comptime planted: Planted) type {
                 const gk = gf.fact.file orelse continue;
                 if (!gk.eql(key) or gf.commit > tid) continue;
                 switch (gf.fact.op) {
-                    .create, .change => st = .{ .mode = gf.fact.mode, .size = gf.fact.size },
+                    .create, .change => if (st == null or gf.commit >= at) {
+                        st = .{ .mode = gf.fact.mode, .size = gf.fact.size };
+                        at = gf.commit;
+                    },
                     .write, .unowned, .link, .unlink, .rename => {},
                 }
             }
@@ -603,23 +728,13 @@ pub fn MatcherOf(comptime planted: Planted) type {
             return null;
         }
 
-        /// Whether the fact `i` (already delivered) is accounted for by report `j`.
-        fn accountedBy(self: *const Self, j: u32) Error!bool {
-            const r = &self.reports[j];
-            for (self.facts[0..self.fact_len], 0..) |*f, ii| {
-                if (f.count != r.count or r.n >= f.mark) continue;
-                var acc: Accounts = .{};
-                try self.accounts(@intCast(ii), &acc);
-                for (acc.slice()) |x| {
-                    if (x == j) return true;
-                }
-            }
-            return false;
-        }
-
+        /// Gives every report it can its opinion. Only when something it can hang on changed,
+        /// and only from the first report still open.
         fn settleReports(self: *Self) Error!void {
+            if (!self.unsettled) return;
+            self.unsettled = false;
             // Syncs first: they settle the writes reported before them.
-            for (self.reports[0..self.report_len], 0..) |*r, jj| {
+            for (self.reports[self.open_reports..self.report_len], self.open_reports..) |*r, jj| {
                 const j: u32 = @intCast(jj);
                 if (self.opinions.ofReport(j) != null) continue;
                 switch (r.body) {
@@ -627,39 +742,37 @@ pub fn MatcherOf(comptime planted: Planted) type {
                     else => {},
                 }
             }
-            for (self.reports[0..self.report_len], 0..) |*r, jj| {
+            for (self.reports[self.open_reports..self.report_len], self.open_reports..) |*r, jj| {
                 const j: u32 = @intCast(jj);
                 if (self.opinions.ofReport(j) != null) continue;
                 const closed = self.finished or r.count != self.current;
                 const opinion: ?ReportOpinion = switch (r.body) {
-                    .fork, .exec, .exit, .connect, .touch, .sync => if (closed or !isSync(r)) ReportOpinion{ .none = .nothing_to_compare } else null,
+                    .fork, .exec, .exit, .connect, .touch => ReportOpinion{ .none = .nothing_to_compare },
+                    .sync => if (closed) ReportOpinion{ .none = .not_committed } else null,
                     .name => |nm| try self.settleName(r, nm.file, nm.tid, closed),
                     .setattr => |sa| try self.settleName(r, sa.file, sa.tid, closed),
                     .write => |w| blk: {
                         if (w.file.dev != self.root_dev) break :blk ReportOpinion{ .none = .not_read_from_outside };
-                        if (try self.accountedBy(j)) break :blk ReportOpinion.matched;
+                        if (self.accounted[j]) break :blk ReportOpinion.matched;
                         break :blk if (closed) ReportOpinion{ .none = .count_closed } else null;
                     },
                     .blkwrite, .tcp_syn, .udp_send => blk: {
-                        if (try self.accountedBy(j)) break :blk ReportOpinion.matched;
+                        if (self.accounted[j]) break :blk ReportOpinion.matched;
                         break :blk if (closed) ReportOpinion{ .none = .nothing_to_compare } else null;
                     },
                     .egress => |e| try self.settleEgress(r, &e, closed),
                 };
                 if (opinion) |o| try self.opinions.setReport(j, o);
             }
-        }
-
-        fn isSync(r: *const Report) bool {
-            return switch (r.body) {
-                .sync => true,
-                else => false,
-            };
+            while (self.open_reports < self.report_len and self.opinions.ofReport(self.open_reports) != null) {
+                self.open_reports += 1;
+            }
         }
 
         fn settleName(self: *const Self, r: *const Report, key: FileKey, tid: Tid, closed: bool) Error!?ReportOpinion {
             if (key.dev != self.root_dev) return .{ .none = .not_read_from_outside };
-            const seen = self.commitSeen(r.count, tid) orelse {
+            const info = try self.counts.infoConst(r.count);
+            const seen = (if (info.delivered >= tid) self.commitSeen(r.count, tid) else null) orelse {
                 if (closed) return .{ .none = .not_committed };
                 return null;
             };
@@ -676,13 +789,19 @@ pub fn MatcherOf(comptime planted: Planted) type {
         }
 
         /// A sync that returned: once the disk passed the transaction that committed after it,
-        /// matched if the file's content changed since its writes' transaction, else a mismatch
-        /// for it and for every write it settles.
+        /// matched if the file's content changed since the transaction of the writes it settles
+        /// (those before it with no opinion yet), else a mismatch for it and for each of them.
         fn settleSync(self: *Self, j: u32, r: *const Report, key: FileKey, next_tid: Tid, head: Number) Error!void {
             if (key.dev != self.root_dev) return self.opinions.setReport(j, .{ .none = .not_read_from_outside });
+            const info = try self.counts.infoConst(r.count);
+            if (info.delivered < next_tid) {
+                if (self.finished or r.count != self.current) return self.opinions.setReport(j, .{ .none = .not_committed });
+                return;
+            }
             var lo: ?Tid = null;
-            for (self.reports[0..self.report_len]) |*w| {
+            for (self.reports[0..self.report_len], 0..) |*w, ww| {
                 if (w.count != r.count or w.n >= head) continue;
+                if (self.opinions.ofReport(@intCast(ww)) != null) continue;
                 switch (w.body) {
                     .write => |x| if (x.file.eql(key)) {
                         if (lo == null or x.tid < lo.?) lo = x.tid;
@@ -691,13 +810,8 @@ pub fn MatcherOf(comptime planted: Planted) type {
                 }
             }
             const first = lo orelse return self.opinions.setReport(j, .{ .none = .nothing_to_compare });
-            const info = try self.counts.infoConst(r.count);
-            if (info.commit < next_tid) {
-                if (self.finished or r.count != self.current) return self.opinions.setReport(j, .{ .none = .not_committed });
-                return;
-            }
             var shown = false;
-            for (self.facts[0..self.fact_len]) |*g| {
+            for (self.facts[0..self.fact_len], 0..) |*g, gi| {
                 if (g.count != r.count) continue;
                 const gf = switch (g.body) {
                     .file => |x| x,
@@ -705,7 +819,8 @@ pub fn MatcherOf(comptime planted: Planted) type {
                 };
                 const gk = gf.fact.file orelse continue;
                 if (!gk.eql(key) or gf.commit + 1 < first or gf.commit > next_tid) continue;
-                if (gf.fact.isContent() and !self.rawOnly(g, &gf.fact)) shown = true;
+                const raw = self.rawOnlyOf(@intCast(gi));
+                if (gf.fact.isContent() and !raw) shown = true;
             }
             const verdict: ReportOpinion = if (shown) .matched else .mismatch;
             try self.opinions.setReport(j, verdict);

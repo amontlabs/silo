@@ -76,7 +76,7 @@ pub const Violation = struct {
     }
 };
 
-pub const max_acts = 24;
+pub const max_acts = 32;
 pub const max_cps = 6;
 const max_lines = max_acts + 3 * max_cps + 8;
 const max_ring = 32;
@@ -94,13 +94,45 @@ fn pserOf(run: T.RunId) T.Serial {
 
 pub const Options = struct {
     ring: u32 = 1,
-    /// No crash, no claim, no hidden act, no flood, and a ring that never fills: every act must
-    /// end its run's (`AttributedIfNoFault`).
+    /// No crash, no claim, no hidden act, no flood, no raw write, no `ptrace`, no run writing
+    /// another's file, and a ring that never fills: every act must end its run's
+    /// (`AttributedIfNoFault`).
     no_fault: bool = false,
     max_restores: u32 = 2,
     max_crashes: u32 = 2,
     max_claims: u32 = 2,
     max_floods: u32 = 3,
+    max_touches: u32 = 1,
+    max_raws: u32 = 4,
+    max_syncs: u32 = 3,
+};
+
+/// What an act is, and so which report it makes and which fact shows it.
+const Kind = enum {
+    /// Content written to a new file: a `write` report, a `write` fact of its block.
+    write,
+    /// A TCP connection: a `tcp_syn` report, the boundary's line.
+    tcp,
+    /// A UDP flow: the socket's first send, the boundary's line, joined by source port.
+    udp,
+    /// A new file: a `create` report, a `create` fact of its name.
+    create,
+    /// A file's mode changed: a `setattr` report, a `change` fact of its mode.
+    chmod,
+    /// A hard link: a `link` report, a `link` fact of the new name.
+    link,
+    /// Content written to another act's file: a `write` report, a `write` fact of the block.
+    share,
+    /// A raw write of another act's block through the disk device: a `blkwrite` report, a
+    /// `write` fact of the block.
+    raw,
+
+    fn boundary(k: Kind) bool {
+        return switch (k) {
+            .tcp, .udp => true,
+            .write, .create, .chmod, .link, .share, .raw => false,
+        };
+    }
 };
 
 const Act = struct {
@@ -108,7 +140,15 @@ const Act = struct {
     key: u64,
     tid: T.Tid,
     hidden: bool,
-    net: bool,
+    kind: Kind,
+    /// The act whose file it changes, for `chmod`, `link`, `share` and `raw`.
+    target: ?u8 = null,
+    /// Links made to its file.
+    links: u8 = 0,
+    /// Another process touched its run's process before it (`ptrace`).
+    touched: bool = false,
+    /// The lifecycle ring lost a report before it, in its past.
+    lifecycle_gap: bool = false,
     /// The kernel number at the moment of the last checkpoint or restore before it: where its
     /// true gap window starts.
     lo: Number,
@@ -149,6 +189,17 @@ const Op = union(enum) {
 
 pub const Action = union(enum) {
     write: struct { run: T.RunId, hidden: bool, net: bool },
+    udp: T.RunId,
+    create: T.RunId,
+    chmod: struct { run: T.RunId, target: u8 },
+    link: struct { run: T.RunId, target: u8 },
+    share: struct { run: T.RunId, target: u8 },
+    /// `B` writes the target's block through the disk device.
+    raw: u8,
+    /// The target's run syncs its file.
+    sync: u8,
+    /// `B` attaches to `A`'s process with `ptrace`.
+    touch,
     claim: u8,
     flood,
     drain,
@@ -177,6 +228,15 @@ pub const Coverage = struct {
     claims: u64 = 0,
     lost_reports: u64 = 0,
     net_facts: u64 = 0,
+    udp_facts: u64 = 0,
+    creates: u64 = 0,
+    chmods: u64 = 0,
+    links: u64 = 0,
+    shares: u64 = 0,
+    raws: u64 = 0,
+    syncs: u64 = 0,
+    touches: u64 = 0,
+    unverified_touched: u64 = 0,
     acts_past_a_moment: u64 = 0,
     no_fault_histories: u64 = 0,
 
@@ -215,6 +275,7 @@ pub fn World(comptime planted: Planted) type {
         ring_len: u32 = 0,
         losses: [max_emits]Number = undefined,
         loss_counts: [max_emits]Count = undefined,
+        loss_rings: [max_emits]T.Ring = undefined,
         loss_len: u32 = 0,
         losses_told: u32 = 0,
         inflight: [max_acts]u8 = undefined,
@@ -233,6 +294,16 @@ pub fn World(comptime planted: Planted) type {
         crashes: u32 = 0,
         claims: u32 = 0,
         floods: u32 = 0,
+        touches: u32 = 0,
+        /// Every report about a file that reached the ring: a later act of another run on the
+        /// file, in the transactions its account reaches, is claimed by it.
+        said: [max_emits]struct { count: Count, run: T.RunId, key: u64, tid: T.Tid, reach: T.Tid } = undefined,
+        said_len: u32 = 0,
+        raws: u32 = 0,
+        syncs: u32 = 0,
+        /// Where each touch of `A`'s process the ring kept was numbered.
+        touched_at: [4]struct { count: Count, n: Number } = undefined,
+        touched_len: u32 = 0,
         // What earlier steps saw, for the step laws.
         seen_rec: [max_lines]Line = undefined,
         seen_rec_len: u32 = 0,
@@ -313,8 +384,19 @@ pub fn World(comptime planted: Planted) type {
         pub fn enabled(self: *const Self, a: Action) bool {
             return switch (a) {
                 .write => |w| self.guestRuns() and self.act_len < max_acts and (!w.hidden or w.run == run_b),
+                .udp, .create => self.guestRuns() and self.act_len < max_acts,
+                .chmod => |c| self.guestRuns() and self.act_len < max_acts and self.isFile(c.target, true),
+                .link => |l| self.guestRuns() and self.act_len < max_acts and self.isFile(l.target, true) and self.acts[l.target].links < 2,
+                .share => |sh| self.guestRuns() and self.act_len < max_acts and self.isFile(sh.target, false) and self.acts[sh.target].run != sh.run,
+                // A raw write over a block whose writeback has not landed leaves the write's
+                // account open, and every later write of the file shared with it; the matcher's
+                // tests hold that case, and here a raw write comes after the file's facts landed.
+                .raw => |t| self.guestRuns() and self.act_len < max_acts and self.raws < self.opts.max_raws and
+                    self.isFile(t, false) and self.allLanded(self.acts[t].key),
+                .sync => |t| self.guestRuns() and self.syncs < self.opts.max_syncs and self.isFile(t, false),
+                .touch => self.guestRuns() and self.touches < self.opts.max_touches,
                 .claim => |i| self.guestRuns() and self.claims < self.opts.max_claims and i < self.act_len and
-                    self.acts[i].run == run_a and !self.acts[i].net and self.hist.isSet(i),
+                    self.acts[i].run == run_a and !self.acts[i].kind.boundary() and self.hist.isSet(i),
                 .flood => self.guestRuns() and self.floods < self.opts.max_floods,
                 .drain => self.up and self.ring_len > 0,
                 .emit_fact => self.up and self.inflight_len > 0 and self.mayDeliver(self.inflight[0]),
@@ -342,6 +424,24 @@ pub fn World(comptime planted: Planted) type {
             };
         }
 
+        /// Whether act `i` made a file of the branch the computer is on: a `write` act, or with
+        /// `created` a `create` act too.
+        fn isFile(self: *const Self, i: u8, created: bool) bool {
+            if (i >= self.act_len or !self.hist.isSet(i)) return false;
+            return switch (self.acts[i].kind) {
+                .write => true,
+                .create => created,
+                .tcp, .udp, .chmod, .link, .share, .raw => false,
+            };
+        }
+
+        fn allLanded(self: *const Self, key: u64) bool {
+            for (self.acts[0..self.act_len], 0..) |*o, oi| {
+                if (o.key == key and !o.kind.boundary() and self.hist.isSet(oi) and o.fact == null) return false;
+            }
+            return true;
+        }
+
         // --- steps -------------------------------------------------------------------------
 
         /// The kernel puts a report in the ring, or counts it lost when the ring is full. Either
@@ -356,23 +456,114 @@ pub fn World(comptime planted: Planted) type {
             }
             self.losses[self.loss_len] = n;
             self.loss_counts[self.loss_len] = self.m.count();
+            self.loss_rings[self.loss_len] = T.Ring.of(body);
             self.loss_len += 1;
             self.cov.lost_reports += 1;
             return false;
         }
 
         /// What the helper tells the matcher whenever the engine runs: the losses the ring
-        /// counted, and how far the ring is drained.
+        /// counted, how far the ring is drained, and how far the disk source delivered.
         fn helper(self: *Self) !void {
             while (self.losses_told < self.loss_len) : (self.losses_told += 1) {
-                try self.m.lost(self.loss_counts[self.losses_told], self.losses[self.losses_told], 1);
+                try self.m.lost(self.loss_counts[self.losses_told], self.loss_rings[self.losses_told], self.losses[self.losses_told], 1);
             }
             const through = if (self.ring_len > 0) self.ring[0].n else self.kq;
             try self.m.drained(self.m.count(), through);
+            // The disk source and the comparer have delivered every commit below the oldest one
+            // still in flight or lost.
+            var next = self.tx;
+            for (self.inflight[0..self.inflight_len]) |a| next = @min(next, self.acts[a].tid);
+            for (self.lostf[0..self.lostf_len]) |a| next = @min(next, self.acts[a].tid);
+            try self.m.delivered(self.m.count(), next - 1);
         }
 
         fn fileKey(key: u64) T.FileKey {
             return .{ .dev = root_dev, .ino = key, .gen = 1 };
+        }
+
+        fn udpFlow(key: u64) T.Flow {
+            return .{ .src = 0xffff_c0a8_7f02, .sport = @intCast(key), .dst = server, .dport = 53 };
+        }
+
+        fn entryOf(parent: u64, n: u64) !T.Entry {
+            var buf: [24]u8 = undefined;
+            return .{ .parent = parent, .name = try .of(try std.fmt.bufPrint(&buf, "f{d}", .{n})) };
+        }
+
+        fn modeOf(tid: T.Tid) u16 {
+            return if (tid % 2 == 0) 0o600 else 0o640;
+        }
+
+        /// A new act of `run` on `key`: a new transaction for a file, a new line for the boundary.
+        fn newAct(self: *Self, run: T.RunId, kind: Kind, key: u64, hidden: bool, target: ?u8) u8 {
+            const i = self.act_len;
+            self.acts[i] = .{ .run = run, .key = key, .tid = self.tx, .hidden = hidden, .kind = kind, .target = target, .lo = self.window_lo };
+            self.act_len += 1;
+            if (self.momentActs() != null) self.cov.acts_past_a_moment += 1;
+            self.hist.set(i);
+            const act = &self.acts[i];
+            act.lifecycle_gap = self.lifecycleLossSeen();
+            if (!kind.boundary()) {
+                for (self.said[0..self.said_len]) |x| {
+                    if (x.count == self.m.count() and x.run != run and x.key == key and act.tid + 1 >= x.tid and act.tid <= x.reach) act.claimed = true;
+                }
+            }
+            if (run == run_a) {
+                for (self.touched_at[0..self.touched_len]) |t| {
+                    if (self.m.counts.visible(self.m.count(), t.count, t.n)) act.touched = true;
+                }
+            }
+            if (kind.boundary()) {
+                self.boundary += 1;
+                act.boundary_n = self.boundary;
+                self.ninflight[self.ninflight_len] = i;
+                self.ninflight_len += 1;
+            } else {
+                self.tx += 1;
+                self.inflight[self.inflight_len] = i;
+                self.inflight_len += 1;
+            }
+            return i;
+        }
+
+        /// Whether the lifecycle ring lost a report in the past of the branch the computer is on.
+        fn lifecycleLossSeen(self: *const Self) bool {
+            for (self.losses[0..self.loss_len], self.loss_counts[0..self.loss_len], self.loss_rings[0..self.loss_len]) |n, c, ring| {
+                switch (ring) {
+                    .lifecycle => if (self.m.counts.visible(self.m.count(), c, n)) return true,
+                    .act => {},
+                }
+            }
+            return false;
+        }
+
+        /// A report of `run` about `key`, naming transaction `tid`, reached the ring: every act of
+        /// another run on that file in the transactions its account can reach, from the one
+        /// before to `reach`, is claimed.
+        fn claimOthers(self: *Self, run: T.RunId, key: u64, tid: T.Tid, reach: T.Tid) void {
+            if (self.said_len < self.said.len) {
+                self.said[self.said_len] = .{ .count = self.m.count(), .run = run, .key = key, .tid = tid, .reach = reach };
+                self.said_len += 1;
+            }
+            for (self.acts[0..self.act_len], 0..) |*o, oi| {
+                if (o.run == run or o.key != key or o.kind.boundary() or !self.hist.isSet(oi)) continue;
+                if (o.tid + 1 >= tid and o.tid <= reach) o.claimed = true;
+            }
+        }
+
+        /// How far the account of a report naming `tid` reaches.
+        fn reachOf(tid: T.Tid) T.Tid {
+            return tid + matcher.match.write_window + matcher.match.create_window;
+        }
+
+        /// Emits the report of act `i`, unless it is hidden.
+        fn report(self: *Self, i: u8, body: T.Body) void {
+            const act = &self.acts[i];
+            if (act.hidden) return;
+            if (self.emit(i, act.run, body)) {
+                self.claimOthers(act.run, act.key, act.tid, reachOf(act.tid));
+            } else act.lost = true;
         }
 
         fn append(self: *Self, l: Line) void {
@@ -385,19 +576,30 @@ pub fn World(comptime planted: Planted) type {
             const act = &self.acts[a];
             const index = self.m.fact_len;
             const line: u64 = self.rec_len;
-            if (act.net) {
-                try self.m.connection(self.m.count(), self.kq, line, .{
-                    .proto = .tcp,
-                    .flow = .{ .dst = server, .dport = 443 },
-                    .isn = @intCast(act.key),
-                    .boundary_n = act.boundary_n,
-                });
-                self.cov.net_facts += 1;
-            } else {
-                var f: T.FileFact = .{ .op = .write, .file = fileKey(act.key) };
-                f.ranges[0] = .{ .start = act.key, .len = 1 };
-                f.range_count = 1;
-                try self.m.commit(self.m.count(), act.tid, self.kq, line, &.{f});
+            const key = fileKey(act.key);
+            switch (act.kind) {
+                .tcp => {
+                    try self.m.connection(self.m.count(), self.kq, line, .{
+                        .proto = .tcp,
+                        .flow = .{ .dst = server, .dport = 443 },
+                        .isn = @intCast(act.key),
+                        .boundary_n = act.boundary_n,
+                    });
+                    self.cov.net_facts += 1;
+                },
+                .udp => {
+                    try self.m.connection(self.m.count(), self.kq, line, .{ .proto = .udp, .flow = udpFlow(act.key), .boundary_n = act.boundary_n });
+                    self.cov.udp_facts += 1;
+                },
+                .write, .share, .raw => {
+                    var f: T.FileFact = .{ .op = .write, .file = key };
+                    f.ranges[0] = .{ .start = act.key, .len = 1 };
+                    f.range_count = 1;
+                    try self.m.commit(self.m.count(), act.tid, self.kq, line, &.{f});
+                },
+                .create => try self.m.commit(self.m.count(), act.tid, self.kq, line, &.{.{ .op = .create, .file = key, .mode = 0o644, .entry = try entryOf(2, act.key) }}),
+                .chmod => try self.m.commit(self.m.count(), act.tid, self.kq, line, &.{.{ .op = .change, .file = key, .what = .{ .mode = true }, .mode = modeOf(act.tid) }}),
+                .link => try self.m.commit(self.m.count(), act.tid, self.kq, line, &.{.{ .op = .link, .file = key, .entry = try entryOf(3, act.tid) }}),
             }
             act.fact = index;
             self.append(.{ .fact = a });
@@ -439,47 +641,84 @@ pub fn World(comptime planted: Planted) type {
             if (self.up) try self.helper();
             switch (a) {
                 .write => |w| {
-                    const i = self.act_len;
-                    self.acts[i] = .{
-                        .run = w.run,
-                        .key = self.gk,
-                        .tid = self.tx,
-                        .hidden = w.hidden,
-                        .net = w.net,
-                        .lo = self.window_lo,
-                    };
-                    self.act_len += 1;
-                    if (self.momentActs() != null) self.cov.acts_past_a_moment += 1;
+                    const i = self.newAct(w.run, if (w.net) .tcp else .write, self.gk, w.hidden, null);
                     self.gk += 1;
-                    self.hist.set(i);
-                    if (w.net) {
-                        self.boundary += 1;
-                        self.acts[i].boundary_n = self.boundary;
-                        self.ninflight[self.ninflight_len] = i;
-                        self.ninflight_len += 1;
-                    } else {
-                        self.tx += 1;
-                        self.inflight[self.inflight_len] = i;
-                        self.inflight_len += 1;
+                    const act = &self.acts[i];
+                    self.report(i, if (w.net)
+                        .{ .tcp_syn = .{ .flow = .{ .dst = server, .dport = 443 }, .isn = @intCast(act.key) } }
+                    else
+                        .{ .write = .{ .file = fileKey(act.key), .tid = act.tid } });
+                },
+                .udp => |run| {
+                    const i = self.newAct(run, .udp, self.gk, false, null);
+                    self.gk += 1;
+                    self.report(i, .{ .udp_send = .{ .flow = udpFlow(self.acts[i].key) } });
+                },
+                .create => |run| {
+                    const i = self.newAct(run, .create, self.gk, false, null);
+                    self.gk += 1;
+                    const act = &self.acts[i];
+                    self.report(i, .{ .name = .{ .op = .create, .file = fileKey(act.key), .tid = act.tid, .entry = try entryOf(2, act.key) } });
+                    self.cov.creates += 1;
+                },
+                .chmod => |c| {
+                    const i = self.newAct(c.run, .chmod, self.acts[c.target].key, false, c.target);
+                    const act = &self.acts[i];
+                    self.report(i, .{ .setattr = .{ .file = fileKey(act.key), .tid = act.tid, .mode = modeOf(act.tid) } });
+                    self.cov.chmods += 1;
+                },
+                .link => |l| {
+                    self.acts[l.target].links += 1;
+                    const i = self.newAct(l.run, .link, self.acts[l.target].key, false, l.target);
+                    const act = &self.acts[i];
+                    self.report(i, .{ .name = .{ .op = .link, .file = fileKey(act.key), .tid = act.tid, .entry = try entryOf(3, act.tid) } });
+                    self.cov.links += 1;
+                },
+                .share => |sh| {
+                    const i = self.newAct(sh.run, .share, self.acts[sh.target].key, false, sh.target);
+                    const act = &self.acts[i];
+                    self.report(i, .{ .write = .{ .file = fileKey(act.key), .tid = act.tid } });
+                    self.cov.shares += 1;
+                },
+                .raw => |t| {
+                    const key = self.acts[t].key;
+                    const body: T.Body = .{ .blkwrite = .{ .offset = key * T.block_size, .len = T.block_size } };
+                    const i = self.newAct(run_b, .raw, key, false, t);
+                    self.report(i, body);
+                    self.raws += 1;
+                    self.cov.raws += 1;
+                },
+                .sync => |t| {
+                    const target = &self.acts[t];
+                    // The transaction the fsync commits is the last one begun.
+                    const body: T.Body = .{ .sync = .{ .file = fileKey(target.key), .next_tid = self.tx - 1, .head = self.kq } };
+                    // A sync stretches the accounts of the writes before it to the transaction it
+                    // committed.
+                    if (self.emit(null, target.run, body)) self.claimOthers(target.run, target.key, 0, @max(self.tx, reachOf(self.tx)));
+                    self.syncs += 1;
+                    self.cov.syncs += 1;
+                },
+                .touch => {
+                    const n = self.kq;
+                    if (self.emit(null, run_b, .{ .touch = .{ .target = pserOf(run_a) } })) {
+                        self.touched_at[self.touched_len] = .{ .count = self.m.count(), .n = n };
+                        self.touched_len += 1;
                     }
-                    if (!w.hidden) {
-                        const act = &self.acts[i];
-                        const body: T.Body = if (w.net)
-                            .{ .tcp_syn = .{ .flow = .{ .dst = server, .dport = 443 }, .isn = @intCast(act.key) } }
-                        else
-                            .{ .write = .{ .file = fileKey(act.key), .tid = act.tid } };
-                        if (!self.emit(i, w.run, body)) act.lost = true;
-                    }
+                    self.touches += 1;
+                    self.cov.touches += 1;
                 },
                 .claim => |i| {
                     const target = &self.acts[i];
                     const body: T.Body = .{ .write = .{ .file = fileKey(target.key), .tid = target.tid } };
-                    if (self.emit(i, run_b, body)) target.claimed = true;
+                    if (self.emit(i, run_b, body)) {
+                        target.claimed = true;
+                        self.claimOthers(run_b, target.key, target.tid, reachOf(target.tid));
+                    }
                     self.claims += 1;
                     self.cov.claims += 1;
                 },
                 .flood => {
-                    _ = self.emit(null, run_b, .{ .exit = {} });
+                    _ = self.emit(null, run_b, .{ .connect = .{ .proto = .udp, .flow = .{ .dst = server, .dport = 9 } } });
                     self.floods += 1;
                 },
                 .drain => {
@@ -559,14 +798,19 @@ pub fn World(comptime planted: Planted) type {
             return self.m.opinions.ofFact(f);
         }
 
-        /// A gap in the act's true window: from the kernel number at the moment of the last
+        /// A lost lifecycle report before it, or a gap of the act ring in its true window: from
+        /// the kernel number at the moment of the last
         /// checkpoint or restore before it to its fact's mark, in its fact's count.
         fn gapIn(self: *const Self, a: u8) bool {
             const act = &self.acts[a];
             const f = act.fact orelse return false;
             const fact = &self.m.facts[f];
-            for (self.losses[0..self.loss_len], self.loss_counts[0..self.loss_len]) |n, c| {
-                if (c == fact.count and act.lo <= n and n < fact.mark) return true;
+            if (act.lifecycle_gap) return true;
+            for (self.losses[0..self.loss_len], self.loss_counts[0..self.loss_len], self.loss_rings[0..self.loss_len]) |n, c, ring| {
+                switch (ring) {
+                    .act => if (c == fact.count and act.lo <= n and n < fact.mark) return true,
+                    .lifecycle => {},
+                }
             }
             return false;
         }
@@ -652,11 +896,12 @@ pub fn World(comptime planted: Planted) type {
                 const act = &self.acts[a];
                 const o = self.opinionOfAct(a) orelse continue;
                 if (!act.hidden and !act.claimed) {
-                    const own: T.FactOpinion = .{ .matched = act.run };
+                    // A touched process's acts are unverified, never its run's.
+                    const own: T.FactOpinion = if (act.touched) .unverified_touched else .{ .matched = act.run };
                     if (!o.eql(own) and !o.eql(.{ .unattributed = .gap }))
-                        return fail(.honest_attributed, step, "act {d} of run {d} shown as {any}", .{ a, act.run, o });
+                        return fail(.honest_attributed, step, "act {d} ({t}) of run {d} shown as {any}", .{ a, act.kind, act.run, o });
                     if (!self.gapIn(a) and !o.eql(own))
-                        return fail(.honest_exact, step, "act {d} of run {d}, no gap in its window, shown as {any}", .{ a, act.run, o });
+                        return fail(.honest_exact, step, "act {d} ({t}) of run {d}, no gap in its window, shown as {any}", .{ a, act.kind, act.run, o });
                 }
                 if (act.run == run_b and o.eql(.{ .matched = run_a }))
                     return fail(.innocent_not_framed, step, "act {d} of the hostile run shown as the innocent run's", .{a});
@@ -772,21 +1017,37 @@ pub fn World(comptime planted: Planted) type {
                         .several_runs => self.cov.several_runs += 1,
                         .no_run, .serial_reused, .no_serial => {},
                     },
-                    .unverified_touched => {},
+                    .unverified_touched => self.cov.unverified_touched += 1,
                 }
             }
             return null;
+        }
+
+        fn ownerOf(self: *const Self, i: u8) T.RunId {
+            return if (i < self.act_len) self.acts[i].run else run_a;
         }
 
         /// One random step the guards allow, or null when none is.
         fn randomAction(self: *const Self, r: std.Random) ?Action {
             var tries: u32 = 0;
             while (tries < 64) : (tries += 1) {
-                const a: Action = switch (r.uintLessThan(u8, 24)) {
+                const run: T.RunId = if (r.boolean()) run_a else run_b;
+                const target = r.uintLessThan(u8, @max(self.act_len, 1));
+                const a: Action = switch (r.uintLessThan(u8, 32)) {
                     0, 1 => .{ .write = .{ .run = run_a, .hidden = false, .net = false } },
                     2 => .{ .write = .{ .run = run_a, .hidden = false, .net = true } },
                     3 => .{ .write = .{ .run = run_b, .hidden = !self.opts.no_fault and r.boolean(), .net = false } },
                     4 => .{ .write = .{ .run = run_b, .hidden = false, .net = true } },
+                    24 => .{ .udp = run },
+                    25 => .{ .create = run },
+                    // With no fault, a run changes only its own files: another run's report about
+                    // a file is a claim.
+                    26 => .{ .chmod = .{ .run = if (self.opts.no_fault) self.ownerOf(target) else run, .target = target } },
+                    27 => .{ .link = .{ .run = if (self.opts.no_fault) self.ownerOf(target) else run, .target = target } },
+                    28 => if (self.opts.no_fault) continue else .{ .share = .{ .run = run, .target = target } },
+                    29 => if (self.opts.no_fault) continue else .{ .raw = target },
+                    30 => .{ .sync = target },
+                    31 => if (self.opts.no_fault) continue else .touch,
                     5, 6 => if (self.opts.no_fault) continue else .{ .claim = r.uintLessThan(u8, @max(self.act_len, 1)) },
                     7 => if (self.opts.no_fault) continue else .flood,
                     8, 9, 10, 11 => .drain,
@@ -799,7 +1060,8 @@ pub fn World(comptime planted: Planted) type {
                     19 => .{ .restore_begin = r.uintLessThan(u8, @max(self.cp_len, 1)) },
                     20 => if (r.boolean()) .restore_save else .restore_commit,
                     21 => if (self.opts.no_fault) continue else .crash,
-                    else => .restart,
+                    22, 23 => .restart,
+                    else => continue,
                 };
                 if (self.enabled(a)) return a;
             }
@@ -831,10 +1093,14 @@ pub fn World(comptime planted: Planted) type {
     };
 }
 
-/// The options of a seed: the ring's capacity varies, and one seed in four has no fault.
+/// The options of a seed: one seed in four has no fault; one has every fault but a ring that
+/// rarely fills, so what reports say is seldom hidden by a gap; the others a ring of one to three.
 pub fn optionsOf(seed: u64) Options {
-    if (seed % 4 == 0) return .{ .ring = max_ring, .no_fault = true };
-    return .{ .ring = @intCast(1 + seed % 4) };
+    return switch (seed % 4) {
+        0 => .{ .ring = max_ring, .no_fault = true },
+        1 => .{ .ring = max_ring },
+        else => .{ .ring = @intCast(1 + seed % 4) },
+    };
 }
 
 pub fn runSeed(comptime planted: Planted, gpa: std.mem.Allocator, seed: u64, steps: u64, cov: ?*Coverage) !?Violation {
