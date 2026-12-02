@@ -70,15 +70,30 @@ const Entry = struct {
     refs: u32 = 0,
     closed: bool = false,
     call_mutex: sys.Mutex = .{},
-    /// Guards `follower` and its state; never held while waiting for the engine.
+    /// Guards `follower` being set, `shown` and `owes_resync`; never held while waiting for the
+    /// engine.
     follow_mutex: sys.Mutex = .{},
-    /// Lets one `silo_engine_follow` at a time wait on the follower's connection.
+    /// Lets one `silo_engine_follow` at a time use the follower: wait on its connection, connect
+    /// it again and apply what came, all without `follow_mutex`.
     wait_mutex: sys.Mutex = .{},
     data: []u8,
     client: *Client,
     follower: ?*Follower = null,
+    /// What `silo_engine_snapshot` hands out: the state the follower showed when the last follow
+    /// ended, or when it was made, taken by the core's follower as every state a client shows
+    /// is. Set with `follower`.
+    shown: ?*engine.core.projection.Follower = null,
     /// Events were applied that the caller was not handed: the next follow says `RESYNC`.
     owes_resync: bool = false,
+    /// The followers calls are making for this entry and have not set as `follower` yet, so
+    /// that a close wakes them while they connect. Guarded by `g.mutex`.
+    connecting: ?*Connecting = null,
+};
+
+/// A follower a call is making, listed in its entry while it connects.
+const Connecting = struct {
+    f: *Follower,
+    next: ?*Connecting = null,
 };
 
 const Global = struct {
@@ -139,7 +154,9 @@ fn newBuf(bytes: []const u8) error{OutOfMemory}!SiloBuf {
 }
 
 fn newBufLocked(bytes: []const u8) error{OutOfMemory}!SiloBuf {
-    if (!g.initialized) return error.OutOfMemory;
+    // A stopping library frees every buffer it holds before a call it woke returns: a buffer
+    // made then would reach its caller freed. The call's status goes without a message.
+    if (!g.initialized or g.shutting_down) return error.OutOfMemory;
     // A buffer of length 0 still gets one byte, so that every buffer has its own address.
     const mem = try g.gpa.alloc(u8, @max(bytes.len, 1));
     errdefer g.gpa.free(mem);
@@ -264,6 +281,10 @@ fn interrupt(e: *Entry) void {
     // Read without the follower's lock, which a call may hold while it reads: the follower is
     // set once, and freed only with the entry.
     if (@atomicLoad(?*Follower, &e.follower, .acquire)) |f| f.cancel();
+    // A follower still connecting waits for the engine's welcome and its whole state, each up
+    // to the client's I/O time limit: it is woken too.
+    var it = e.connecting;
+    while (it) |n| : (it = n.next) n.f.cancel();
 }
 
 /// Closes `e`, taken out of the table: freed now if no call holds it, else when the last one
@@ -279,7 +300,10 @@ fn closeEntry(e: *Entry) void {
 }
 
 fn destroyEntry(e: *Entry) void {
+    // A call making a follower holds the entry until it returns.
+    std.debug.assert(e.connecting == null);
     if (e.follower) |f| f.close();
+    if (e.shown) |p| g.gpa.destroy(p);
     e.client.close();
     g.gpa.free(e.data);
     g.gpa.destroy(e);
@@ -482,6 +506,13 @@ fn acceptedOf(d: *const Details) SiloAccepted {
     };
 }
 
+/// Clears `out` before a call checks what it was given: a call refused before it reaches the
+/// engine leaves it as `mutate` leaves every other failed call, with no field filled and no
+/// buffer handed out.
+fn clearAccepted(out: ?*SiloAccepted) void {
+    if (out) |o| o.* = std.mem.zeroes(SiloAccepted);
+}
+
 fn mutate(h: SiloClient, out: ?*SiloAccepted, c: *const api.MutationCall) SiloStatus {
     const o = out orelse return invalidArg("out is NULL");
     o.* = std.mem.zeroes(SiloAccepted);
@@ -616,39 +647,86 @@ pub export fn silo_engine_status(h: SiloClient, out: ?*SiloBuf) SiloStatus {
 }
 
 /// The follower of `e`, made at once if it has none: it reads the whole state and follows from
-/// its number. Called with `e.follow_mutex` held.
+/// its number. It is made without `e.follow_mutex`, which a snapshot takes: making it waits for
+/// the engine. A follower another call made meanwhile is the one kept.
 fn followerOf(e: *Entry) (client_mod.Error || error{HandleClosed})!struct { f: *Follower, made: bool } {
-    if (e.follower) |f| return .{ .f = f, .made = false };
+    {
+        e.follow_mutex.lock();
+        defer e.follow_mutex.unlock();
+        if (e.follower) |f| return .{ .f = f, .made = false };
+    }
     if (@atomicLoad(bool, &e.closed, .acquire)) return error.HandleClosed;
-    const f = Follower.open(g.gpa, e.data, .{ .role = .app }) catch |err| {
+    const f = try Follower.create(g.gpa, e.data, .{ .role = .app });
+    // Listed in the entry before it connects, and until it connected: a close from here on
+    // cancels it, and the connection ends at once.
+    var node: Connecting = .{ .f = f };
+    {
+        g.mutex.lock();
+        defer g.mutex.unlock();
+        if (@atomicLoad(bool, &e.closed, .acquire)) {
+            f.close();
+            return error.HandleClosed;
+        }
+        node.next = e.connecting;
+        e.connecting = &node;
+    }
+    const connected = f.connect();
+    {
+        g.mutex.lock();
+        defer g.mutex.unlock();
+        var at = &e.connecting;
+        while (at.*) |n| : (at = &n.next) {
+            if (n == &node) {
+                at.* = n.next;
+                break;
+            }
+        }
+    }
+    connected catch |err| {
+        f.close();
         if (@atomicLoad(bool, &e.closed, .acquire)) return error.HandleClosed;
         return err;
     };
-    // A close while the follower connected could not wake it: it is closed here instead.
+    const shown = g.gpa.create(engine.core.projection.Follower) catch |err| switch (err) {
+        error.OutOfMemory => {
+            f.close();
+            return error.OutOfMemory;
+        },
+    };
+    shown.resetTo(f.view());
+    e.follow_mutex.lock();
+    defer e.follow_mutex.unlock();
+    // A close that came once the follower had connected found it no longer listed: it is
+    // closed here instead.
     g.mutex.lock();
     defer g.mutex.unlock();
-    if (@atomicLoad(bool, &e.closed, .acquire)) {
+    if (@atomicLoad(bool, &e.closed, .acquire) or e.follower != null) {
+        g.gpa.destroy(shown);
         f.close();
-        return error.HandleClosed;
+        if (@atomicLoad(bool, &e.closed, .acquire)) return error.HandleClosed;
+        return .{ .f = e.follower.?, .made = false };
     }
+    e.shown = shown;
     @atomicStore(?*Follower, &e.follower, f, .release);
     return .{ .f = f, .made = true };
 }
 
 /// The whole state the client holds, at the history and number its follower is at: what
 /// `silo_engine_follow` then hands out is every event after it. It is always a state the engine
-/// had: the follower never shows part of an input, even after one it could not apply.
+/// had: the follower never shows part of an input, even after one it could not apply. Once the
+/// follower is made, it waits for no engine: a follow that connects again holds it up for nothing.
 pub export fn silo_engine_snapshot(h: SiloClient, out: ?*SiloBuf) SiloStatus {
     const o = out orelse return invalidArg("out is NULL");
     o.* = empty_buf;
     var st: SiloStatus = undefined;
     const e = acquire(h, &st) orelse return st;
     defer release(e);
+    if (@atomicLoad(bool, &e.closed, .acquire)) return failCode(.handle_closed, "handle_closed");
+    _ = followerOf(e) catch |err| return fromError(err);
     e.follow_mutex.lock();
     defer e.follow_mutex.unlock();
     if (@atomicLoad(bool, &e.closed, .acquire)) return failCode(.handle_closed, "handle_closed");
-    const got = followerOf(e) catch |err| return fromError(err);
-    o.* = jsonBuf(client_mod.Projection, got.f.view()) catch |err| switch (err) {
+    o.* = jsonBuf(client_mod.Projection, e.shown.?.view()) catch |err| switch (err) {
         error.OutOfMemory => return noMemory(),
     };
     // The caller now holds this state: nothing it was not handed is owed. If the follower can
@@ -668,21 +746,13 @@ pub export fn silo_engine_follow(h: SiloClient, timeout_ms: i32, out: ?*SiloFoll
     e.wait_mutex.lock();
     defer e.wait_mutex.unlock();
 
-    // The wait for the engine runs without the follower's lock, so a snapshot, or a close on
-    // another thread, is never held up by it.
-    e.follow_mutex.lock();
-    if (@atomicLoad(bool, &e.closed, .acquire)) {
-        e.follow_mutex.unlock();
-        return failCode(.handle_closed, "handle_closed");
-    }
-    const got = followerOf(e) catch |err| {
-        e.follow_mutex.unlock();
-        return fromError(err);
-    };
-    const fd = got.f.waitFd();
-    e.follow_mutex.unlock();
+    // Everything that waits for the engine runs without `follow_mutex`, so a snapshot, or a
+    // close on another thread, is never held up by it: the wait, a connection made again, and
+    // the reads. Under `wait_mutex`, the follower is this call's alone.
+    if (@atomicLoad(bool, &e.closed, .acquire)) return failCode(.handle_closed, "handle_closed");
+    const got = followerOf(e) catch |err| return fromError(err);
     if (!got.made) {
-        if (fd) |wfd| {
+        if (got.f.waitFd()) |wfd| {
             // What the wait found is read below by the follower's own poll, which finds a
             // connection that cannot be waited on broken and starts again from the whole state.
             _ = io.socket.pollReadable(wfd, timeout_ms) catch |err| switch (err) {
@@ -695,10 +765,14 @@ pub export fn silo_engine_follow(h: SiloClient, timeout_ms: i32, out: ?*SiloFoll
 
     // A close on another thread woke the wait: the call ends with it.
     if (@atomicLoad(bool, &e.closed, .acquire)) return failCode(.handle_closed, "handle_closed");
+    const f = got.f;
+    const polled = f.poll(0);
     e.follow_mutex.lock();
     defer e.follow_mutex.unlock();
-    const f = got.f;
-    const update = f.poll(0) catch |err| {
+    // What a snapshot hands out from here is what the follower shows: after a poll that failed,
+    // the last whole state it showed.
+    e.shown.?.resetTo(f.view());
+    const update = polled catch |err| {
         e.owes_resync = true;
         return fromError(err);
     };
@@ -755,6 +829,7 @@ fn writeRecords(jw: *json.Stringify, records: []const api.EventRecord) json.Erro
 // computers ------------------------------------------------------------------------------------
 
 pub export fn silo_computers_setup(h: SiloClient, name: SiloStr, mode: i32, out: ?*SiloAccepted) SiloStatus {
+    clearAccepted(out);
     const n = nameOf(name) orelse return refused(.invalid_input);
     const m = modeOf(mode) orelse return refused(.invalid_input);
     const c: api.MutationCall = .{ .computers = .{ .setup = .{ .name = n, .network_mode = m } } };
@@ -800,6 +875,7 @@ pub export fn silo_computers_ssh_info(h: SiloClient, computer: u64, out: ?*SiloB
 // network --------------------------------------------------------------------------------------
 
 pub export fn silo_network_set_mode(h: SiloClient, computer: u64, mode: i32, out: ?*SiloAccepted) SiloStatus {
+    clearAccepted(out);
     const m = modeOf(mode) orelse return refused(.invalid_input);
     const c: api.MutationCall = .{ .network = .{ .set_mode = .{ .computer = idOf(api.ComputerId, computer), .mode = m } } };
     return mutate(h, out, &c);
@@ -812,12 +888,14 @@ fn hostOf(s: SiloStr) ?api.Host {
 }
 
 pub export fn silo_network_allow_host(h: SiloClient, computer: u64, host: SiloStr, out: ?*SiloAccepted) SiloStatus {
+    clearAccepted(out);
     const hv = hostOf(host) orelse return refused(.invalid_host);
     const c: api.MutationCall = .{ .network = .{ .allow_host = .{ .computer = idOf(api.ComputerId, computer), .host = hv } } };
     return mutate(h, out, &c);
 }
 
 pub export fn silo_network_revoke_host(h: SiloClient, computer: u64, host: SiloStr, out: ?*SiloAccepted) SiloStatus {
+    clearAccepted(out);
     const hv = hostOf(host) orelse return refused(.invalid_host);
     const c: api.MutationCall = .{ .network = .{ .revoke_host = .{ .computer = idOf(api.ComputerId, computer), .host = hv } } };
     return mutate(h, out, &c);
@@ -839,6 +917,7 @@ pub export fn silo_secrets_add(
     value_len: usize,
     out: ?*SiloAccepted,
 ) SiloStatus {
+    clearAccepted(out);
     // The caller's copy of the value is wiped, whatever happens: as soon as it
     // has been copied into the call, or on any early return before that.
     var none: [0]u8 = .{};
@@ -879,6 +958,7 @@ pub export fn silo_secrets_list(h: SiloClient, out: ?*SiloBuf) SiloStatus {
 }
 
 pub export fn silo_secrets_attach(h: SiloClient, secret: u64, computer: u64, env_var: SiloStr, out: ?*SiloAccepted) SiloStatus {
+    clearAccepted(out);
     const ev = api.EnvVar.init(strOf(env_var) orelse return invalidArg("env_var")) catch |err| switch (err) {
         error.TooLong => return refused(.invalid_input),
     };
@@ -899,6 +979,7 @@ pub export fn silo_secrets_delete(h: SiloClient, secret: u64, out: ?*SiloAccepte
 // checkpoints ----------------------------------------------------------------------------------
 
 pub export fn silo_checkpoints_create(h: SiloClient, computer: u64, label: SiloStr, out: ?*SiloAccepted) SiloStatus {
+    clearAccepted(out);
     const l: ?api.Label = if (label.ptr == null and label.len == 0) null else api.Label.init(strOf(label) orelse return invalidArg("label")) catch |err| switch (err) {
         error.TooLong => return refused(.invalid_input),
     };
@@ -916,6 +997,7 @@ pub export fn silo_checkpoints_restore(h: SiloClient, computer: u64, checkpoint:
 }
 
 pub export fn silo_checkpoints_fork(h: SiloClient, computer: u64, checkpoint: u64, name: SiloStr, out: ?*SiloAccepted) SiloStatus {
+    clearAccepted(out);
     const n = nameOf(name) orelse return refused(.invalid_input);
     const c: api.MutationCall = .{ .checkpoints = .{ .fork = .{ .computer = idOf(api.ComputerId, computer), .checkpoint = idOf(api.CheckpointId, checkpoint), .name = n } } };
     return mutate(h, out, &c);
@@ -950,6 +1032,7 @@ pub export fn silo_ports_list(h: SiloClient, computer: u64, out: ?*SiloBuf) Silo
 }
 
 pub export fn silo_ports_open(h: SiloClient, computer: u64, guest_port: u16, kind: i32, out: ?*SiloAccepted) SiloStatus {
+    clearAccepted(out);
     const k = std.enums.fromInt(api.PortKind, kind) orelse return refused(.invalid_input);
     const c: api.MutationCall = .{ .ports = .{ .open = .{ .computer = idOf(api.ComputerId, computer), .guest_port = guest_port, .kind = k } } };
     return mutate(h, out, &c);

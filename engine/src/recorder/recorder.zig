@@ -6,6 +6,12 @@
 //! byte of a segment, and they check the chain of every segment they read, and the time of every
 //! line. A scope whose directory is not there is damage to a reader, never an empty record.
 //!
+//! A scope's writer also keeps, in memory only, where its lines are (`Block`): the engine reads a
+//! page, a checkpoint's line or a receipt's lines from the blocks that hold them, each checked
+//! against hashes the writer holds, never the record from its first line (`Scope.walk`). Nothing
+//! of it is written: the record's files are the same, byte for byte, and a start makes it again
+//! from them.
+//!
 //! Every call goes through a `sys.Sys`: the functions that take none use the machine itself.
 //! The root of the `recorder` module.
 
@@ -66,11 +72,11 @@ const Chain = struct {
         if (h.segment != n or h.computer != c.computer or h.first_seq != c.next_seq or !std.mem.eql(u8, &h.prev, &c.prev)) return error.Damaged;
     }
 
-    const Line = struct { head: segment.LineHead, time_ns: i64 };
+    const Read = struct { head: segment.LineHead, time_ns: i64, kind: KindIndex };
 
     /// A line whose time is not one `json.rfc3339` writes, a real instant between 1970 and the
     /// year 2262, is damage like a wrong link: every reader refuses it the same way.
-    fn line(c: *Chain, arena: std.mem.Allocator, bytes: []const u8) ChainError!Line {
+    fn line(c: *Chain, arena: std.mem.Allocator, bytes: []const u8) ChainError!Read {
         const lh = segment.parseLineHead(arena, bytes) catch |err| switch (err) {
             error.Damaged => return error.Damaged,
             error.VersionUnsupported => return error.VersionUnsupported,
@@ -86,7 +92,7 @@ const Chain = struct {
         c.next_seq += 1;
         c.lines += 1;
         if (lh.source.engine_event) |e| c.last_engine_event = e;
-        return .{ .head = lh, .time_ns = time_ns };
+        return .{ .head = lh, .time_ns = time_ns, .kind = kindIndex(std.mem.eql(u8, lh.is, "report"), lh.kind) };
     }
 };
 
@@ -116,6 +122,8 @@ pub const Scope = struct {
     /// written after it does not move it.
     last_engine_event: u64 = 0,
     dirty: bool = false,
+    /// Where the scope's lines are, in order: every line is in exactly one block.
+    blocks: std.ArrayList(Block) = .empty,
 
     pub fn dirZ(self: *const Scope) [:0]const u8 {
         return self.dir[0..self.dir_len :0];
@@ -150,6 +158,14 @@ pub const Scope = struct {
         const parent = std.fs.path.dirname(dz) orelse ".";
         var pbuf: sys.PathBuf = undefined;
         try flushNewDir(ops, try sys.pathZ(&pbuf, "{s}", .{parent}), dz, !found);
+        // A new `head` or segment a stop left before its rename is never read: it goes before
+        // the scope is read, or it stays for good, a copy of what it was to replace.
+        ops.removeNewFiles(gpa, dz) catch |err| switch (err) {
+            error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
+            error.NameTooLong => return error.NameTooLong,
+            error.OutOfMemory => return error.OutOfMemory,
+            error.WriteFailed => return error.WriteFailed,
+        };
         errdefer scope.close();
         try scope.recover();
         return scope;
@@ -159,6 +175,8 @@ pub const Scope = struct {
         self.closeFd();
         if (self.last_line) |l| self.gpa.free(l);
         self.last_line = null;
+        self.blocks.deinit(self.gpa);
+        self.blocks = .empty;
     }
 
     /// Closes the open segment; the next append opens it again.
@@ -238,6 +256,8 @@ pub const Scope = struct {
                 _ = arena.reset(.retain_capacity);
                 switch (frames.next()) {
                     .line => |l| {
+                        const prev = chain.prev;
+                        try self.blocks.ensureUnusedCapacity(self.gpa, 1);
                         const read = chain.line(arena.allocator(), l.bytes) catch |err| switch (err) {
                             // A whole frame whose checksum holds was written whole: a wrong
                             // number or link in it is damage, never a write cut short.
@@ -246,6 +266,7 @@ pub const Scope = struct {
                             error.OutOfMemory => return error.OutOfMemory,
                         };
                         last_time_ns = read.time_ns;
+                        self.noteLine(n, l.offset, segment.frame_header_size + l.bytes.len, prev, read.head.seq, read.time_ns, read.kind);
                         good_end = l.offset + segment.frame_header_size + l.bytes.len;
                         last_line_segment = n;
                         if (chain.lines == committed) committed_segment = n;
@@ -392,7 +413,7 @@ pub const Scope = struct {
         writeLine(&jw, self, time_ns, is, kind, source, fields) catch |err| switch (err) {
             error.WriteFailed => return error.OutOfMemory,
         };
-        try self.appendLine(aw.written());
+        try self.appendLine(aw.written(), @max(time_ns, 0), kindIndex(isReport(is), kind));
         // The time as the line holds it: `json.rfc3339` writes one before 1970 as 1970.
         self.last_time_ns = @max(time_ns, 0);
         switch (source) {
@@ -401,10 +422,12 @@ pub const Scope = struct {
         }
     }
 
-    fn appendLine(self: *Scope, line: []const u8) AppendError!void {
+    fn appendLine(self: *Scope, line: []const u8, time_ns: i64, kind: KindIndex) AppendError!void {
         if (line.len > segment.line_size_max) return error.LineTooLong;
         const copy = try self.gpa.dupe(u8, line);
         errdefer self.gpa.free(copy);
+        // Room to note the line is made before it is written: a line written is always noted.
+        try self.blocks.ensureUnusedCapacity(self.gpa, 1);
         const frame_len = segment.frame_header_size + line.len;
         if (self.segment == 0 or (self.size > segment.header_size and self.size + frame_len > self.segment_size_max)) {
             try self.beginSegment();
@@ -417,6 +440,7 @@ pub const Scope = struct {
         segment.encodeFrameHeader(line, &fh);
         try self.ops.pwriteAll(self.fd, &fh, self.size);
         try self.ops.pwriteAll(self.fd, line, self.size + fh.len);
+        self.noteLine(self.segment, self.size, frame_len, self.prev, self.next_seq, time_ns, kind);
         self.size += frame_len;
         self.prev = segment.lineHash(line);
         self.head_segment = self.segment;
@@ -451,6 +475,165 @@ pub const Scope = struct {
         return .{ .seq = self.next_seq - 1, .hash = self.prev, .segment = self.head_segment };
     }
 
+    /// Notes where line `seq` is: in the last block, when it follows that block's last line in
+    /// the same segment and the block is not full, or else first in a block of its own. Room for
+    /// one block more is made before.
+    fn noteLine(self: *Scope, n: u32, offset: u64, frame_len: u64, prev: [32]u8, seq: u64, time_ns: i64, kind: KindIndex) void {
+        const bit = kindBit(kind);
+        if (self.blocks.items.len > 0) {
+            const last = &self.blocks.items[self.blocks.items.len - 1];
+            if (last.segment == n and last.len < block_size) {
+                std.debug.assert(last.offset + last.len == offset);
+                std.debug.assert(last.seq + last.lines == seq);
+                last.len += frame_len;
+                last.lines += 1;
+                last.min_time_ns = @min(last.min_time_ns, time_ns);
+                last.max_time_ns = @max(last.max_time_ns, time_ns);
+                last.kinds |= bit;
+                return;
+            }
+        }
+        self.blocks.appendAssumeCapacity(.{
+            .seq = seq,
+            .lines = 1,
+            .segment = n,
+            .offset = offset,
+            .len = frame_len,
+            .prev = prev,
+            .min_time_ns = time_ns,
+            .max_time_ns = time_ns,
+            .kinds = bit,
+        });
+    }
+
+    /// The hash the line after block `i` names as the one before it: the next block's `prev`,
+    /// or the scope's last line's for the last block.
+    fn hashAfter(self: *const Scope, i: usize) [32]u8 {
+        if (i + 1 < self.blocks.items.len) return self.blocks.items[i + 1].prev;
+        return self.prev;
+    }
+
+    /// The block that holds line `seq`, which the scope holds.
+    fn blockOf(self: *const Scope, seq: u64) usize {
+        const blocks = self.blocks.items;
+        std.debug.assert(blocks.len > 0 and seq >= 1 and seq < self.next_seq);
+        var lo: usize = 0;
+        var hi: usize = blocks.len;
+        // The last block whose first line is at or before `seq`.
+        while (hi - lo > 1) {
+            const mid = lo + (hi - lo) / 2;
+            if (blocks[mid].seq <= seq) lo = mid else hi = mid;
+        }
+        return lo;
+    }
+
+    /// Calls `visit` on each line from line `from` on that `filter` lets through, in order, until
+    /// `visit` says no more or the record ends. Only the blocks that may hold such a line are
+    /// read, each whole and checked before any line of it is handed to `visit`: its frames, the
+    /// number, link, scope and time of each line, from the hash the block starts after to the
+    /// one the next block, or the scope's last line, names. A line handed out is a line this
+    /// scope wrote, or read at its start; a block whose bytes changed, or that is shorter, is
+    /// `Damaged`. What the record holds past the scope's last line is never read.
+    pub fn walk(self: *const Scope, gpa: std.mem.Allocator, from: u64, filter: Filter, ctx: anytype, comptime visit: fn (@TypeOf(ctx), *const Line) QueryError!bool) QueryError!void {
+        if (from == 0 or from >= self.next_seq) return;
+        const blocks = self.blocks.items;
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(gpa);
+        var lines: std.ArrayList(Line) = .empty;
+        defer lines.deinit(gpa);
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        var fd: sys.Fd = -1;
+        var fd_segment: u32 = 0;
+        defer if (fd >= 0) self.ops.close(fd);
+        var i = self.blockOf(from);
+        while (i < blocks.len) : (i += 1) {
+            const b = &blocks[i];
+            if (!filter.mayHold(b)) continue;
+            if (fd < 0 or fd_segment != b.segment) {
+                if (fd >= 0) self.ops.close(fd);
+                fd = -1;
+                var pbuf: sys.PathBuf = undefined;
+                fd = self.ops.open(try self.segmentPath(&pbuf, b.segment), .read) catch |err| switch (err) {
+                    error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
+                    error.NameTooLong => return error.NameTooLong,
+                };
+                fd_segment = b.segment;
+            }
+            try buf.resize(gpa, @intCast(b.len));
+            const got = self.ops.preadFull(fd, buf.items, b.offset) catch |err| switch (err) {
+                error.ReadFailed => return error.ReadFailed,
+            };
+            // A segment cut short: lines it held are gone.
+            if (got != buf.items.len) return error.Damaged;
+            var chain: Chain = .{ .computer = self.computer, .prev = b.prev, .next_seq = b.seq };
+            var frames: segment.Frames = .{ .bytes = buf.items, .pos = 0 };
+            lines.clearRetainingCapacity();
+            try lines.ensureTotalCapacity(gpa, @intCast(b.lines));
+            while (true) {
+                _ = arena.reset(.retain_capacity);
+                switch (frames.next()) {
+                    .line => |l| {
+                        if (lines.items.len == b.lines) return error.Damaged;
+                        const read = chain.line(arena.allocator(), l.bytes) catch |err| switch (err) {
+                            error.Damaged => return error.Damaged,
+                            error.VersionUnsupported => return error.VersionUnsupported,
+                            error.OutOfMemory => return error.OutOfMemory,
+                        };
+                        lines.appendAssumeCapacity(.{
+                            .at = .{ .seq = read.head.seq, .segment = b.segment, .offset = b.offset + l.offset, .len = @intCast(l.bytes.len), .hash = chain.prev },
+                            .time_ns = read.time_ns,
+                            .kind = read.kind,
+                            .bytes = l.bytes,
+                        });
+                    },
+                    .end => break,
+                    .torn, .damaged => return error.Damaged,
+                }
+            }
+            if (lines.items.len != b.lines or !std.mem.eql(u8, &chain.prev, &self.hashAfter(i))) return error.Damaged;
+            for (lines.items) |*line| {
+                if (line.at.seq < from or !filter.lets(line)) continue;
+                if (!try visit(ctx, line)) return;
+            }
+        }
+    }
+
+    /// Line `at.seq`, read where `at` says it is and checked against the hash `at` holds, which
+    /// a `walk` handed out. The caller frees it.
+    pub fn readLine(self: *const Scope, gpa: std.mem.Allocator, at: Located) QueryError![]u8 {
+        var pbuf: sys.PathBuf = undefined;
+        const fd = self.ops.open(try self.segmentPath(&pbuf, at.segment), .read) catch |err| switch (err) {
+            error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
+            error.NameTooLong => return error.NameTooLong,
+        };
+        defer self.ops.close(fd);
+        const bytes = try gpa.alloc(u8, segment.frame_header_size + @as(usize, at.len));
+        errdefer gpa.free(bytes);
+        const got = self.ops.preadFull(fd, bytes, at.offset) catch |err| switch (err) {
+            error.ReadFailed => return error.ReadFailed,
+        };
+        if (got != bytes.len) return error.Damaged;
+        var frames: segment.Frames = .{ .bytes = bytes, .pos = 0 };
+        switch (frames.next()) {
+            .line => |l| if (l.bytes.len != at.len or !std.mem.eql(u8, &segment.lineHash(l.bytes), &at.hash)) return error.Damaged,
+            .end, .torn, .damaged => return error.Damaged,
+        }
+        std.mem.copyForwards(u8, bytes[0..at.len], bytes[segment.frame_header_size..]);
+        return gpa.realloc(bytes, at.len);
+    }
+
+    /// The lines that match `q`, read from the blocks that may hold them, each as it is stored,
+    /// then a newline, as `query` hands them out from the record read whole. Every line read is
+    /// checked against the hashes the scope holds (`walk`).
+    pub fn query(self: *const Scope, gpa: std.mem.Allocator, q: Query, out: *std.ArrayList(u8)) QueryError!Page {
+        var pager: Pager = .{ .gpa = gpa, .q = q, .out = out };
+        if (q.limit) |lim| if (lim == 0) return pager.page;
+        const from = if (q.after_seq) |a| std.math.add(u64, a, 1) catch return pager.page else 1;
+        try self.walk(gpa, from, .{ .since_ns = q.since_ns, .until_ns = q.until_ns, .kinds = kindsOf(q) }, &pager, Pager.take);
+        return pager.page;
+    }
+
     /// `verify` of the scope's files, which must also end at the line this writer last wrote:
     /// lines taken away whole, with the `head` file, still show against it.
     pub fn verify(self: *const Scope) ReadError!Report {
@@ -467,6 +650,119 @@ pub const Scope = struct {
             report.bad_offset = 0;
         }
         return report;
+    }
+};
+
+/// Lines of a scope that follow one another in one segment, `len` bytes from `offset`, the first
+/// numbered `seq`. A block is begun at each segment's first line and once the last one holds
+/// `block_size` bytes or more, so a reader reads one block, never a segment, to reach a line.
+/// Held in memory only: about 0.1% of the record's size.
+pub const Block = struct {
+    seq: u64,
+    lines: u64,
+    segment: u32,
+    offset: u64,
+    len: u64,
+    /// The hash of the line before the block's first, zero for the record's first line.
+    prev: [32]u8,
+    /// The earliest and the latest time its lines hold, as they hold it.
+    min_time_ns: i64,
+    max_time_ns: i64,
+    /// The kinds of its lines, a bit of `KindIndex` each.
+    kinds: u8,
+};
+
+pub const block_size = 64 << 10;
+
+/// Where a line of a scope is, and its hash: what `Scope.readLine` reads it again with.
+pub const Located = struct {
+    seq: u64,
+    segment: u32,
+    /// Where its frame starts in its segment.
+    offset: u64,
+    len: u32,
+    hash: [32]u8,
+};
+
+/// A line `Scope.walk` hands out: where it is, its time, its kind, and its bytes as stored, valid
+/// until `walk`'s visitor returns.
+pub const Line = struct {
+    at: Located,
+    time_ns: i64,
+    kind: KindIndex,
+    bytes: []const u8,
+};
+
+/// The lines a walk hands out: in a span of time, and of some kinds.
+pub const Filter = struct {
+    since_ns: ?i64 = null,
+    until_ns: ?i64 = null,
+    /// A bit of `KindIndex` for each kind let through.
+    kinds: u8 = all_kinds,
+
+    fn lets(f: Filter, l: *const Line) bool {
+        if (f.since_ns) |since| if (l.time_ns < since) return false;
+        if (f.until_ns) |until| if (l.time_ns >= until) return false;
+        return f.kinds & kindBit(l.kind) != 0;
+    }
+
+    /// Whether a line of `b` may be let through: a block of none of the kinds, or whose times all
+    /// fall outside the span, holds none.
+    fn mayHold(f: Filter, b: *const Block) bool {
+        if (f.kinds & b.kinds == 0) return false;
+        if (f.since_ns) |since| if (b.max_time_ns < since) return false;
+        if (f.until_ns) |until| if (b.min_time_ns >= until) return false;
+        return true;
+    }
+};
+
+const all_kinds: u8 = (1 << (@backingInt(KindIndex.report) + 1)) - 1;
+
+fn kindBit(k: KindIndex) u8 {
+    return @as(u8, 1) << @intCast(@backingInt(k));
+}
+
+fn isReport(is: Is) bool {
+    return switch (is) {
+        .fact => false,
+        .report => true,
+    };
+}
+
+/// The kinds `q` asks for, facts or reports among them.
+fn kindsOf(q: Query) u8 {
+    var mask: u8 = if (q.kinds) |k| @intCast(k & all_kinds) else all_kinds;
+    if (q.is) |want| switch (want) {
+        .fact => mask &= ~kindBit(.report),
+        .report => mask &= kindBit(.report),
+    };
+    return mask;
+}
+
+/// The page `Scope.query` makes of the lines a walk hands it, as `queryWithSys` makes its own:
+/// lines up to the limit and the byte budget, and, when a line that matches is left out, the
+/// last line handed out as where the next page starts after.
+const Pager = struct {
+    gpa: std.mem.Allocator,
+    q: Query,
+    out: *std.ArrayList(u8),
+    page: Page = .{ .lines = 0, .next_seq = null },
+    used: usize = 0,
+    last_seq: u64 = 0,
+
+    fn take(p: *Pager, line: *const Line) QueryError!bool {
+        const full = if (p.q.limit) |lim| p.page.lines >= lim else false;
+        const over = if (p.q.byte_budget) |budget| p.used + line.bytes.len + 1 > budget else false;
+        if (full or over) {
+            p.page.next_seq = p.last_seq;
+            return false;
+        }
+        try p.out.appendSlice(p.gpa, line.bytes);
+        try p.out.append(p.gpa, '\n');
+        p.used += line.bytes.len + 1;
+        p.page.lines += 1;
+        p.last_seq = line.at.seq;
+        return true;
     }
 };
 
@@ -1219,4 +1515,374 @@ test "zeros past the head are a tail cut short, and zeros at or before it are da
         try testing.expectEqualSlices(u8, bytes, sim.contents(seg).?);
     }
     try sim.expectNoLeaks();
+}
+
+/// A line's own fields: its number, and text of `len` bytes so lines differ in size.
+const Padded = struct {
+    n: u64,
+    len: usize,
+    mark: u8 = 'x',
+
+    pub fn writeFields(self: Padded, jw: *json.Stringify) json.Error!void {
+        try jw.objectField("n");
+        try jw.write(self.n);
+        try jw.objectField("text");
+        var buf: [512]u8 = @splat(self.mark);
+        try jw.write(buf[0..self.len]);
+    }
+};
+
+/// Appends lines `from` to `to` to `scope`: facts and reports of several kinds, of sizes drawn
+/// from `r`, at times that mostly go on and sometimes go back. Line `odd`, if any, holds other
+/// text.
+fn writePadded(scope: *Scope, from: u64, to: u64, r: std.Random, odd: ?u64) !void {
+    const kinds = [_][]const u8{ "tool_call", "model_call", "gap", "computer_note", "host_reached", "file_change" };
+    var n = from;
+    while (n <= to) : (n += 1) {
+        const back: i64 = if (n % 13 == 0) 90 else 0;
+        const time = t0 + (@as(i64, @intCast(n)) - back) * std.time.ns_per_s;
+        const is: Is = if (n % 7 == 0) .report else .fact;
+        const mark: u8 = if (odd != null and odd.? == n) 'y' else 'x';
+        try scope.append(time, is, kinds[n % kinds.len], .{ .outside = "test" }, Padded{ .n = n, .len = r.uintLessThan(usize, 400), .mark = mark });
+        if (n % 1000 == 0) try scope.commit();
+    }
+    try scope.commit();
+}
+
+/// Queries drawn from `r`, each read from the scope's blocks and from its files read whole: the
+/// same pages, line for line.
+fn expectSameReads(ops: *const sys.Sys, scope: *const Scope, r: std.Random) !void {
+    const gpa = testing.allocator;
+    const lines = scope.next_seq - 1;
+    // The blocks hold every line, in order, each block in one segment.
+    var seq: u64 = 1;
+    for (scope.blocks.items) |b| {
+        try testing.expectEqual(seq, b.seq);
+        seq += b.lines;
+    }
+    try testing.expectEqual(scope.next_seq, seq);
+    for (0..200) |_| {
+        const span: i64 = @intCast(lines + 200);
+        const q: Query = .{
+            .since_ns = if (r.boolean()) t0 + r.intRangeAtMost(i64, -100, span) * std.time.ns_per_s else null,
+            .until_ns = if (r.uintLessThan(u8, 3) == 0) t0 + r.intRangeAtMost(i64, -100, span) * std.time.ns_per_s else null,
+            .kinds = if (r.uintLessThan(u8, 3) == 0) r.int(u64) else null,
+            .is = switch (r.uintLessThan(u8, 3)) {
+                0 => null,
+                1 => .fact,
+                else => .report,
+            },
+            .limit = if (r.boolean()) r.uintAtMost(u32, 300) else null,
+            .after_seq = if (r.boolean()) r.uintAtMost(u64, lines + 2) else null,
+            .byte_budget = if (r.boolean()) r.intRangeAtMost(usize, 1, 200_000) else null,
+        };
+        var want: std.ArrayList(u8) = .empty;
+        defer want.deinit(gpa);
+        var got: std.ArrayList(u8) = .empty;
+        defer got.deinit(gpa);
+        const want_page = try queryWithSys(gpa, ops, scope.dirZ(), scope.computer, q, &want);
+        const got_page = try scope.query(gpa, q, &got);
+        testing.expectEqual(want_page, got_page) catch |err| {
+            std.debug.print("query {any}\n", .{q});
+            return err;
+        };
+        try testing.expectEqualStrings(want.items, got.items);
+    }
+}
+
+test "a scope's reads from its blocks are the reads of its whole record, as it writes and after a start" {
+    const gpa = testing.allocator;
+    var sim: SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    sim.mkdirDurable("/rec");
+    const ops = sim.ops();
+    var prng: std.Random.DefaultPrng = .init(7);
+    const r = prng.random();
+    {
+        var scope = try Scope.openWithSys(gpa, &ops, "/rec/c1", 1);
+        defer scope.close();
+        // Segments of 200 KiB, of several blocks each.
+        scope.segment_size_max = 200 << 10;
+        try writePadded(&scope, 1, 1500, r, null);
+        try expectSameReads(&ops, &scope, r);
+        try writePadded(&scope, 1501, 3000, r, null);
+        try expectSameReads(&ops, &scope, r);
+        try testing.expect(scope.segment > 2 and scope.blocks.items.len > scope.segment);
+    }
+    // Started again: the blocks are made from the files.
+    var scope = try Scope.openWithSys(gpa, &ops, "/rec/c1", 1);
+    defer scope.close();
+    try expectSameReads(&ops, &scope, r);
+    // A line read where a walk found it is the same line.
+    const Last = struct {
+        at: ?Located = null,
+        fn take(l: *@This(), line: *const Line) QueryError!bool {
+            if (line.at.seq == 1234) l.at = line.at;
+            return line.at.seq < 1234;
+        }
+    };
+    var last: Last = .{};
+    try scope.walk(gpa, 1200, .{}, &last, Last.take);
+    const bytes = try scope.readLine(gpa, last.at.?);
+    defer gpa.free(bytes);
+    try testing.expect(std.mem.indexOf(u8, bytes, "\"seq\":1234,") != null);
+    try sim.expectNoLeaks();
+}
+
+test "a block whose bytes changed or were cut is refused to its readers, and so is a record written again whole" {
+    const gpa = testing.allocator;
+    var sim: SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    sim.mkdirDurable("/rec");
+    sim.mkdirDurable("/forged");
+    const ops = sim.ops();
+    var prng: std.Random.DefaultPrng = .init(9);
+    var scope = try Scope.openWithSys(gpa, &ops, "/rec/c1", 1);
+    defer scope.close();
+    try writePadded(&scope, 1, 3000, prng.random(), null);
+    const seg = "/rec/c1/000001.silorec";
+    const good = try gpa.dupe(u8, sim.contents(seg).?);
+    defer gpa.free(good);
+    const page = struct {
+        fn of(s: *const Scope, after: ?u64) QueryError!Page {
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(testing.allocator);
+            return s.query(testing.allocator, .{ .after_seq = after, .limit = 10 }, &out);
+        }
+    }.of;
+    // Where line 1500 is, read before any damage.
+    const Find = struct {
+        at: ?Located = null,
+        fn take(f: *@This(), line: *const Line) QueryError!bool {
+            f.at = line.at;
+            return false;
+        }
+    };
+    var find: Find = .{};
+    try scope.walk(gpa, 1500, .{}, &find, Find.take);
+    const at = find.at.?;
+
+    // A byte of line 1500 changed: the pages that read its block are refused, and so is the
+    // line read again; the first page, of another block, is handed out; `verify` finds it.
+    const changed = try gpa.dupe(u8, good);
+    defer gpa.free(changed);
+    changed[at.offset + segment.frame_header_size + at.len - 3] ^= 1;
+    sim.writeDurable(seg, changed);
+    try testing.expectError(error.Damaged, page(&scope, 1499));
+    try testing.expectError(error.Damaged, scope.readLine(gpa, at));
+    _ = try page(&scope, null);
+    try testing.expectEqual(Outcome.damaged, (try scope.verify()).outcome);
+
+    // The segment cut after line 2000: the last page is refused, the first handed out.
+    var cut_at: Find = .{};
+    sim.writeDurable(seg, good);
+    try scope.walk(gpa, 2001, .{}, &cut_at, Find.take);
+    sim.writeDurable(seg, good[0..@intCast(cut_at.at.?.offset)]);
+    try testing.expectError(error.Damaged, page(&scope, 2990));
+    _ = try page(&scope, null);
+
+    // The same lines but line 1500, written again whole with a chain and a head of their own:
+    // the files alone read as intact, and the scope, which holds the hashes it wrote, refuses
+    // every page from line 1500 on.
+    {
+        var forged = try Scope.openWithSys(gpa, &ops, "/forged/c1", 1);
+        defer forged.close();
+        var again: std.Random.DefaultPrng = .init(9);
+        try writePadded(&forged, 1, 3000, again.random(), 1500);
+    }
+    sim.writeDurable(seg, sim.contents("/forged/c1/000001.silorec").?);
+    sim.writeDurable("/rec/c1/head", sim.contents("/forged/c1/head").?);
+    try testing.expectEqual(Outcome.intact, (try verifyWithSys(gpa, &ops, "/rec/c1", 1)).outcome);
+    var whole: std.ArrayList(u8) = .empty;
+    defer whole.deinit(gpa);
+    _ = try queryWithSys(gpa, &ops, "/rec/c1", 1, .{ .after_seq = 1499, .limit = 10 }, &whole);
+    try testing.expectError(error.Damaged, page(&scope, 1499));
+    try testing.expectError(error.Damaged, page(&scope, 2990));
+    try testing.expectEqual(Outcome.damaged, (try scope.verify()).outcome);
+    _ = try page(&scope, null);
+    // Every file a read opened is closed, failed or not; the writer's own is closed here.
+    scope.closeFd();
+    try sim.expectNoLeaks();
+}
+
+/// A line's own fields: its number, and a text as long as the test needs, longer than a block.
+const Long = struct {
+    n: u64,
+    text: []const u8,
+
+    pub fn writeFields(self: Long, jw: *json.Stringify) json.Error!void {
+        try jw.objectField("n");
+        try jw.write(self.n);
+        try jw.objectField("text");
+        try jw.write(self.text);
+    }
+};
+
+/// The blocks of `scope` cover its lines in order, each in one segment, each frame right after
+/// the one before: a block begins at a segment's first line, or once the one before it holds
+/// `block_size` bytes.
+fn expectBlocksWhole(scope: *const Scope) !void {
+    var seq: u64 = 1;
+    for (scope.blocks.items, 0..) |b, i| {
+        try testing.expectEqual(seq, b.seq);
+        try testing.expect(b.lines > 0 and b.len > 0);
+        if (i == 0) {
+            try testing.expectEqual(@as(u64, segment.header_size), b.offset);
+        } else {
+            const before = scope.blocks.items[i - 1];
+            if (before.segment == b.segment) {
+                try testing.expect(before.len >= block_size);
+                try testing.expectEqual(before.offset + before.len, b.offset);
+            } else {
+                try testing.expect(b.segment > before.segment);
+                try testing.expectEqual(@as(u64, segment.header_size), b.offset);
+            }
+        }
+        seq += b.lines;
+    }
+    try testing.expectEqual(scope.next_seq, seq);
+    if (scope.blocks.items.len > 0) {
+        const last = scope.blocks.items[scope.blocks.items.len - 1];
+        try testing.expectEqual(scope.head_segment, last.segment);
+        if (last.segment == scope.segment) try testing.expectEqual(scope.size, last.offset + last.len);
+    }
+}
+
+test "lines longer than a block, up to the longest a line may be, read from the blocks as from the files" {
+    const gpa = testing.allocator;
+    var sim: SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    sim.mkdirDurable("/rec");
+    const ops = sim.ops();
+    var prng: std.Random.DefaultPrng = .init(11);
+    const r = prng.random();
+    // The text of the longest line, less what every line carries around it.
+    const text = try gpa.alloc(u8, segment.line_size_max - 512);
+    defer gpa.free(text);
+    @memset(text, 'z');
+    // Lines of a few bytes, one byte less than a block, one byte more, several blocks, and the
+    // longest a line may be, which a segment of its own holds.
+    const sizes = [_]usize{ 10, block_size - 300, block_size + 1, 3 * block_size, 300, 40, text.len, 10, block_size, 2 * block_size + 7, 50, text.len, 20, 30, block_size - 1 };
+    {
+        var scope = try Scope.openWithSys(gpa, &ops, "/rec/c1", 1);
+        defer scope.close();
+        // A segment ends a little after the longest line: a block may end where its segment does.
+        scope.segment_size_max = segment.line_size_max + 4096;
+        for (0..3) |round| for (sizes, 0..) |len, i| {
+            const n = scope.next_seq;
+            const is: Is = if (n % 5 == 0) .report else .fact;
+            try scope.append(t0 + @as(i64, @intCast(n)) * std.time.ns_per_s, is, "tool_call", .{ .outside = "test" }, Long{ .n = n, .text = text[0..len] });
+            if ((round + i) % 4 == 0) try scope.commit();
+        };
+        try scope.commit();
+        try testing.expect(scope.segment >= 4);
+        try expectBlocksWhole(&scope);
+        try expectSameReads(&ops, &scope, r);
+    }
+    // Started again: the blocks made from the files are the blocks written.
+    var scope = try Scope.openWithSys(gpa, &ops, "/rec/c1", 1);
+    defer scope.close();
+    try expectBlocksWhole(&scope);
+    try expectSameReads(&ops, &scope, r);
+    try sim.expectNoLeaks();
+}
+
+test "a byte changed in one block refuses the reads of that block alone: the blocks before and after it read" {
+    const gpa = testing.allocator;
+    var sim: SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    sim.mkdirDurable("/rec");
+    const ops = sim.ops();
+    var prng: std.Random.DefaultPrng = .init(13);
+    var scope = try Scope.openWithSys(gpa, &ops, "/rec/c1", 1);
+    defer scope.close();
+    try writePadded(&scope, 1, 3000, prng.random(), null);
+    const blocks = scope.blocks.items;
+    try testing.expect(blocks.len >= 5);
+    const seg = "/rec/c1/000001.silorec";
+    const good = try gpa.dupe(u8, sim.contents(seg).?);
+    defer gpa.free(good);
+    const Count = struct {
+        upto: u64,
+        lines: u64 = 0,
+        fn take(c: *@This(), line: *const Line) QueryError!bool {
+            c.lines += 1;
+            return line.at.seq < c.upto;
+        }
+    };
+    for ([_]usize{ 1, blocks.len / 2, blocks.len - 2 }) |k| {
+        const before = blocks[k - 1];
+        const hit = blocks[k];
+        const after = blocks[k + 1];
+        const changed = try gpa.dupe(u8, good);
+        defer gpa.free(changed);
+        changed[@intCast(hit.offset + hit.len / 2)] ^= 0x20;
+        sim.writeDurable(seg, changed);
+        // Block k - 1 read to its last line, which reads no byte of block k.
+        var first: Count = .{ .upto = before.seq + before.lines - 1 };
+        try scope.walk(gpa, before.seq, .{}, &first, Count.take);
+        try testing.expectEqual(before.lines, first.lines);
+        // Block k, from any of its lines.
+        var none: Count = .{ .upto = std.math.maxInt(u64) };
+        try testing.expectError(error.Damaged, scope.walk(gpa, hit.seq, .{}, &none, Count.take));
+        try testing.expectError(error.Damaged, scope.walk(gpa, hit.seq + hit.lines - 1, .{}, &none, Count.take));
+        try testing.expectEqual(@as(u64, 0), none.lines);
+        // Block k + 1 to the record's end, and a page of it.
+        var rest: Count = .{ .upto = std.math.maxInt(u64) };
+        try scope.walk(gpa, after.seq, .{}, &rest, Count.take);
+        try testing.expectEqual(scope.next_seq - after.seq, rest.lines);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        const page = try scope.query(gpa, .{ .after_seq = after.seq - 1, .limit = 5 }, &out);
+        try testing.expectEqual(@as(u64, 5), page.lines);
+        try testing.expectError(error.Damaged, scope.query(gpa, .{ .after_seq = hit.seq, .limit = 1 }, &out));
+    }
+    sim.writeDurable(seg, good);
+    scope.closeFd();
+    try sim.expectNoLeaks();
+}
+
+test "after a failure or a crash at any call, the blocks a start makes, and the lines written after it, read as the files do" {
+    const gpa = testing.allocator;
+    const total = (try cleanRun()).calls;
+    var prng: std.Random.DefaultPrng = .init(17);
+    const r = prng.random();
+    var runs: u64 = 0;
+    for (1..total + 1) |k| for (std.enums.values(io.sim_sys.Effect)) |effect| {
+        var sim: SimSys = .init(gpa, .{ .seed = 3 *% 104_729 +% k });
+        defer sim.deinit();
+        sim.mkdirDurable("/rec");
+        sim.fault = .{ .at = k, .effect = effect };
+        const ops = sim.ops();
+        var w: Writer = .{};
+        if (w.run(&ops)) |_| {} else |err| switch (err) {
+            error.WriteFailed, error.ReadFailed => {},
+            else => return err,
+        }
+        sim.restart();
+        var scope = try Scope.openWithSys(gpa, &ops, "/rec/c1", 1);
+        defer scope.close();
+        scope.segment_size_max = Writer.segment_size;
+        expectBlocksWhole(&scope) catch |err| {
+            std.debug.print("call {d} {t}: the blocks of a start\n", .{ k, effect });
+            return err;
+        };
+        try expectSameReads(&ops, &scope, r);
+        // Lines written after the start follow the last line it kept, in its block or the next,
+        // across a segment's end.
+        for (0..4) |_| {
+            const n = scope.next_seq;
+            try scope.append(t0 + @as(i64, @intCast(n)), .fact, "gap", .{ .outside = "test" }, Numbered{ .n = n });
+        }
+        try scope.commit();
+        expectBlocksWhole(&scope) catch |err| {
+            std.debug.print("call {d} {t}: the blocks of lines written after a start\n", .{ k, effect });
+            return err;
+        };
+        try expectSameReads(&ops, &scope, r);
+        scope.closeFd();
+        try sim.expectNoLeaks();
+        runs += 1;
+    };
+    try testing.expectEqual(total * std.enums.values(io.sim_sys.Effect).len, runs);
 }

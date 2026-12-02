@@ -5,6 +5,7 @@
 //! - where a call comes from is the socket's, never what the call says: a frame that claims
 //!   another origin is refused, and calls on a socket of computers are refused as `not_allowed`;
 //! - a malformed frame closes the connection and never reaches the core;
+//! - a peer that ends its side between frames still gets every answer it is owed;
 //! - a secret's value is in no file of the data directory, no snapshot, no event, no record line
 //!   and no receipt export.
 
@@ -559,4 +560,140 @@ test "random peers and frames: only an authenticated, well-formed call changes t
     }
     stopped = true;
     try r.stop(gpa);
+}
+
+// ---------------------------------------------------------------------------------------------
+// A peer that ends its side of the connection
+// ---------------------------------------------------------------------------------------------
+
+test "W2B-4: a peer that shuts its side for writing still gets every answer the engine owes it" {
+    var tmp = try support.TmpDir.make("auth-half-close");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
+    var raw = try Raw.open(tmp.path());
+    defer raw.close();
+    try raw.hello();
+    try socket.sendRaw(raw.fd, raw.buf, .register, 0, 0, 0);
+    var n: u64 = 0;
+    const session = switch (socket.readFrame(raw.fd, raw.buf, &n)) {
+        .message => |m| if (m.header.kind == .registered) m.header.session else return error.TestUnexpectedResult,
+        .closed, .bad, .refuse => return error.TestUnexpectedResult,
+    };
+    // As a script sends its frames and then ends what it writes: reads whose answers fill more
+    // than a socket's buffer, and last a call, then the end of its side.
+    const history = r.engine.state().history;
+    const fb = try gpa.create(socket.FrameBuf);
+    defer gpa.destroy(fb);
+    var frames: std.ArrayList(u8) = .empty;
+    defer frames.deinit(gpa);
+    const reads = 2000;
+    const status: api.Read = .{ .history = history, .call = .{ .engine = .status } };
+    for (0..reads) |i| try frames.appendSlice(gpa, socket.encodeMessage(fb, .read, 0, i + 1, &status));
+    const setup: api.Request = .{ .history = history, .call = .{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } } };
+    try frames.appendSlice(gpa, socket.encodeMessage(fb, .request, session, 1, &setup));
+    try socket.sendAll(raw.fd, frames.items);
+    try testing.expectEqual(@as(c_int, 0), std.c.shutdown(raw.fd, std.c.SHUT.WR));
+
+    var answered: usize = 0;
+    var call_answered = false;
+    while (true) {
+        switch (socket.readFrame(raw.fd, raw.buf, &n)) {
+            .message => |m| {
+                if (m.header.kind != .reply) return error.TestUnexpectedResult;
+                if (m.header.session == session) call_answered = true else answered += 1;
+            },
+            .closed, .bad, .refuse => break,
+        }
+    }
+    // The engine closed the connection: it read every frame, and carried out the call.
+    const computers = r.engine.state().computers.len;
+    stopped = true;
+    try r.stop(gpa);
+    try testing.expectEqual(@as(usize, 1), computers);
+    if (answered != reads or !call_answered) {
+        std.debug.print("{d} of {d} reads answered, and the call carried out {s}\n", .{ answered, reads, if (call_answered) "answered" else "never answered" });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "W5C-1: a peer that shut its side and is still owed answers is not closed to make room while idle connections are open" {
+    try owedPeerKept(.shut);
+}
+
+test "W5C-1: a peer owed answers it has not read yet is not closed to make room while idle connections are open" {
+    try owedPeerKept(.open);
+}
+
+/// A script sends reads whose answers fill more than a socket's buffer, shuts its side for
+/// writing or not, and reads nothing yet. Every other place is then taken by a connection that
+/// said hello and is owed nothing, each active after the script's last answer left, and one more
+/// caller comes: the engine closes a connection to make room for it, and it is never the
+/// script's.
+fn owedPeerKept(side: enum { shut, open }) !void {
+    var tmp = try support.TmpDir.make("auth-owed-room");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
+    var script = try Raw.open(tmp.path());
+    defer script.close();
+    try script.hello();
+    const history = r.engine.state().history;
+    const fb = try gpa.create(socket.FrameBuf);
+    defer gpa.destroy(fb);
+    var frames: std.ArrayList(u8) = .empty;
+    defer frames.deinit(gpa);
+    const reads = 2000;
+    const status: api.Read = .{ .history = history, .call = .{ .engine = .status } };
+    for (0..reads) |i| try frames.appendSlice(gpa, socket.encodeMessage(fb, .read, 0, i + 1, &status));
+    const hello_bytes = r.engine.stats.load(.bytes_read);
+    try socket.sendAll(script.fd, frames.items);
+    switch (side) {
+        .shut => try testing.expectEqual(@as(c_int, 0), std.c.shutdown(script.fd, std.c.SHUT.WR)),
+        .open => {},
+    }
+    // The engine has read every frame, and the end of the script's side when it shut it.
+    var waited: u32 = 0;
+    while (r.engine.stats.load(.bytes_read) < hello_bytes + frames.items.len) : (waited += 5) {
+        if (waited > 10_000) return error.Timeout;
+        sys.sleepMs(5);
+    }
+    sys.sleepMs(100);
+    var idle: [loop.conns_max - 1]Raw = undefined;
+    var opened: usize = 0;
+    defer for (idle[0..opened]) |*x| x.close();
+    while (opened < idle.len) : (opened += 1) {
+        idle[opened] = try Raw.open(tmp.path());
+        idle[opened].hello() catch |err| {
+            opened += 1;
+            return err;
+        };
+    }
+    var extra = try Raw.open(tmp.path());
+    defer extra.close();
+    try extra.hello();
+
+    var answered: usize = 0;
+    var n: u64 = 0;
+    while (answered < reads) {
+        switch (socket.readFrame(script.fd, script.buf, &n)) {
+            .message => |m| {
+                if (m.header.kind != .reply) return error.TestUnexpectedResult;
+                answered += 1;
+            },
+            .closed, .bad, .refuse => break,
+        }
+    }
+    const closed_idle = r.engine.stats.load(.closed_idle);
+    stopped = true;
+    try r.stop(gpa);
+    try testing.expectEqual(@as(u64, 1), closed_idle);
+    if (answered != reads) {
+        std.debug.print("{d} of {d} reads answered: the engine closed the script ({t}) to make room, with {d} connections owed nothing open\n", .{ answered, reads, side, loop.conns_max - 1 });
+        return error.TestUnexpectedResult;
+    }
 }

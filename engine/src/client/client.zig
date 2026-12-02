@@ -535,7 +535,8 @@ pub const Client = struct {
     }
 
     /// Sends the request `body` with `number`, and sends it again after every drop of the
-    /// connection, until its reply comes.
+    /// connection, until its reply comes. With no reply, `OutcomeUnknown` once a try wrote it
+    /// whole, and `EngineUnreachable` when none did.
     pub fn send(self: *Client, body: []const u8, number: u64) Error!api.Reply {
         if (self.reads.history_changed) return error.HistoryChanged;
         const conn = &self.reads.conn;
@@ -550,12 +551,18 @@ pub const Client = struct {
         self.last_sends = 0;
         while (attempt <= self.reads.opts.retries) : (attempt += 1) {
             if (conn.fd < 0) self.reads.reconnect() catch |err| switch (err) {
-                error.EngineUnreachable => return error.OutcomeUnknown,
+                // Sent whole before, the call may have been carried out. Never sent whole, the
+                // engine never read it as a request: it was not.
+                error.EngineUnreachable => return if (self.last_sends > 0) error.OutcomeUnknown else error.EngineUnreachable,
                 // The call is never carried out in the new history, where its ids may name other
                 // rows. Sent before, it may have been carried out in the old one before the
                 // rebuild: its outcome is unknown. Never sent, it was not.
                 error.HistoryChanged => return if (self.last_sends > 0) error.OutcomeUnknown else error.HistoryChanged,
-                error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.OutOfMemory, error.SocketPathTooLong, error.Unauthenticated => |e| return e,
+                // What the engine now at the socket is, another version, another user's, or one
+                // that breaks the protocol, says nothing of the engine that read the call whole
+                // and went away: that one may have carried it out.
+                error.VersionUnsupported, error.ProtocolViolation, error.Unauthenticated => |e| return if (self.last_sends > 0) error.OutcomeUnknown else e,
+                error.OutcomeUnknown, error.OutOfMemory, error.SocketPathTooLong => |e| return e,
             };
             @memcpy(conn.buf[api.header_size..][0..body.len], body);
             // A write that fails left at most part of the frame, which the engine never reads as
@@ -597,7 +604,8 @@ pub const Client = struct {
                 .refuse => return error.ProtocolViolation,
             }
         }
-        return error.OutcomeUnknown;
+        // Every try ended: the call is unknown only if one of them wrote it whole.
+        return if (self.last_sends > 0) error.OutcomeUnknown else error.EngineUnreachable;
     }
 
     /// Carries out a read, as `ReadClient.read` does, on the client's connection.
@@ -1079,6 +1087,15 @@ pub const Follower = struct {
     pub const applied_max = 4 * per_message_max;
 
     pub fn open(gpa: std.mem.Allocator, data: []const u8, opts: Options) Error!*Follower {
+        const self = try create(gpa, data, opts);
+        errdefer self.close();
+        try self.connect();
+        return self;
+    }
+
+    /// A follower that has not connected yet. `cancel` reaches it from here on: a cancel before
+    /// or during `connect` ends it at once.
+    pub fn create(gpa: std.mem.Allocator, data: []const u8, opts: Options) Error!*Follower {
         const self = try gpa.create(Follower);
         errdefer gpa.destroy(self);
         self.* = .{
@@ -1097,11 +1114,14 @@ pub const Follower = struct {
         self.events = try gpa.create(api.Events);
         errdefer gpa.destroy(self.events);
         try self.applied.ensureTotalCapacityPrecise(gpa, applied_max);
-        errdefer self.applied.deinit(gpa);
-        try self.conn.open(self.path(), opts);
+        return self;
+    }
+
+    /// Connects, reads the whole state, and follows from its number.
+    pub fn connect(self: *Follower) Error!void {
+        try self.conn.open(self.path(), self.opts);
         errdefer self.conn.close();
         try self.resync();
-        return self;
     }
 
     pub fn close(self: *Follower) void {

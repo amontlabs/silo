@@ -187,20 +187,26 @@ fn sectionOf(kind: []const u8) Section {
 
 const HostTotal = struct { host: []const u8, bytes_out: u64, bytes_in: u64 };
 
+/// The bytes each host was sent and sent back, in the order the hosts were first reached. Each
+/// host is found by its name in a map: a receipt of many hosts costs its lines, never its lines
+/// times its hosts.
 fn hostTotals(arena: std.mem.Allocator, r: *const Receipt) error{OutOfMemory}![]HostTotal {
     var out: std.ArrayList(HostTotal) = .empty;
+    var at: std.StringHashMapUnmanaged(usize) = .empty;
     for (r.lines) |*l| {
         if (!l.is_fact or sectionOf(l.kind) != .hosts) continue;
         const host = strField(l.object, "host") orelse continue;
         const bo = intField(l.object, "bytes_out") orelse 0;
         const bi = intField(l.object, "bytes_in") orelse 0;
-        for (out.items) |*t| {
-            if (std.mem.eql(u8, t.host, host)) {
-                t.bytes_out +|= bo;
-                t.bytes_in +|= bi;
-                break;
-            }
-        } else try out.append(arena, .{ .host = host, .bytes_out = bo, .bytes_in = bi });
+        const found = try at.getOrPut(arena, host);
+        if (found.found_existing) {
+            const t = &out.items[found.value_ptr.*];
+            t.bytes_out +|= bo;
+            t.bytes_in +|= bi;
+        } else {
+            found.value_ptr.* = out.items.len;
+            try out.append(arena, .{ .host = host, .bytes_out = bo, .bytes_in = bi });
+        }
     }
     return out.toOwnedSlice(arena);
 }

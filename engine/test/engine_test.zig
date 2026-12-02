@@ -68,6 +68,100 @@ test "the engine refuses, by name, a data directory it must not use" {
     try startFails(error.EngineAlreadyRunning, .{ .data = data, .driver = mock.driver() });
 }
 
+test "W4C-2: a second engine is refused whatever is removed or moved inside the data directory" {
+    // What a user removes or moves while an engine runs, as one does a stale lock.
+    const Change = enum { remove_lock_file, remove_socket, remove_lock_file_and_socket, remove_engine_dir, move_engine_dir };
+    var let_in: usize = 0;
+    for (std.enums.values(Change)) |change| {
+        var mock: drivers.MockDriver = .{};
+        var tmp = try support.TmpDir.make("eng-lock");
+        defer tmp.remove();
+        const first = try loop.Engine.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
+        defer first.deinit(.crash);
+        var buf: sys.PathBuf = undefined;
+        var to_buf: sys.PathBuf = undefined;
+        switch (change) {
+            .remove_lock_file => try sys.unlink(try tmp.sub(&buf, "engine/lock")),
+            .remove_socket => try sys.unlink(try tmp.sub(&buf, "run/engine.sock")),
+            .remove_lock_file_and_socket => {
+                try sys.unlink(try tmp.sub(&buf, "engine/lock"));
+                try sys.unlink(try tmp.sub(&buf, "run/engine.sock"));
+            },
+            .remove_engine_dir => support.removeTree(gpa, try tmp.sub(&buf, "engine")),
+            .move_engine_dir => try sys.rename(try tmp.sub(&buf, "engine"), try tmp.sub(&to_buf, "engine.old")),
+        }
+        var other: drivers.MockDriver = .{};
+        if (loop.Engine.start(gpa, .{ .data = tmp.path(), .driver = other.driver() })) |second| {
+            second.deinit(.crash);
+            std.debug.print("{t}: a second engine started on the same data\n", .{change});
+            let_in += 1;
+        } else |err| try testing.expectEqual(error.EngineAlreadyRunning, err);
+    }
+    try testing.expectEqual(@as(usize, 0), let_in);
+}
+
+test "W4C-2: an engine whose data directory is moved or removed stops by name, and leaves the path to whoever is there" {
+    // `replaced`: the directory is moved away and a second engine starts on its path.
+    const Change = enum { moved, removed, replaced };
+    var ran_on: usize = 0;
+    for (std.enums.values(Change)) |change| {
+        var mock: drivers.MockDriver = .{};
+        var tmp = try support.TmpDir.make("eng-gone");
+        defer tmp.remove();
+        var data_buf: sys.PathBuf = undefined;
+        const data = try tmp.sub(&data_buf, "data");
+        var moved_buf: sys.PathBuf = undefined;
+        const moved = try tmp.sub(&moved_buf, "data.moved");
+        const r = try support.Running.start(gpa, .{ .data = data, .driver = mock.driver(), .clock_interval_ms = 20 });
+        var stopped = false;
+        errdefer if (!stopped) r.kill(gpa) catch {};
+        // A client registers: an input the engine acknowledged, in its log.
+        {
+            const cl = try client_mod.Client.open(gpa, data, .{});
+            cl.close();
+        }
+        var other: drivers.MockDriver = .{};
+        var second: ?*loop.Engine = null;
+        defer if (second) |s| s.deinit(.crash);
+        var sock_buf: sys.PathBuf = undefined;
+        const sock = try loop.datadir.socketPathOf(&sock_buf, data);
+        var second_sock: ?sys.Info = null;
+        switch (change) {
+            .moved => try sys.rename(data, moved),
+            .removed => support.removeTree(gpa, data),
+            .replaced => {
+                try sys.rename(data, moved);
+                second = try loop.Engine.start(gpa, .{ .data = data, .driver = other.driver() });
+                second_sock = try sys.stat(sock);
+            },
+        }
+        const returned = r.returnedWithin(2000);
+        stopped = true;
+        const result = r.kill(gpa);
+        const by_name = if (result) |_| false else |err| @as(anyerror, err) == error.DataDirectoryGone;
+        if (!returned or !by_name) {
+            const name = if (result) |_| "no failure" else |err| @errorName(err);
+            std.debug.print("{t}: the engine returned by itself: {}, with {s}\n", .{ change, returned, name });
+            ran_on += 1;
+        }
+        // The first engine, stopped, removed no socket of the second.
+        if (second_sock) |held| {
+            const now = sys.stat(sock) catch |err| {
+                std.debug.print("{t}: the second engine's socket is gone: {t}\n", .{ change, err });
+                return error.TestUnexpectedResult;
+            };
+            try testing.expect(now.sameFile(held));
+        }
+        // Nothing the first engine acknowledged is lost: its directory opens where it was moved.
+        if (change == .moved) {
+            const again = try loop.Engine.start(gpa, .{ .data = moved, .driver = mock.driver() });
+            defer again.deinit(.clean);
+            try testing.expectEqual(@as(usize, 1), again.state().sessions.len);
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), ran_on);
+}
+
 fn accepted(reply: api.Reply) !api.Accepted {
     return switch (reply) {
         .accepted => |a| a,

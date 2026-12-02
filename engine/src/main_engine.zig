@@ -58,13 +58,20 @@ fn parseArgs(it: anytype) Args {
     return .{ .run = data };
 }
 
-/// Makes the process safe to hold secrets, before it holds any: it can write no core file.
-fn hardenProcess() error{LimitFailed}!void {
+/// Makes the process safe before it opens a file or holds a secret. Descriptors 0, 1 and 2 are
+/// open, so no file of the engine takes one of their numbers and receives what it says on
+/// standard error. It can write no core file.
+fn hardenProcess() error{ OpenFailed, LimitFailed }!void {
+    try sys.openStandardFds();
     try sys.disableCoreDumps();
 }
 
 pub fn main(init: std.process.Init.Minimal) u8 {
     hardenProcess() catch |err| switch (err) {
+        error.OpenFailed => {
+            say("silo-engine: standard input, output and error could not be opened", .{});
+            return 1;
+        },
         error.LimitFailed => {
             say("silo-engine: core dumps could not be turned off", .{});
             return 1;
@@ -143,6 +150,8 @@ fn failureName(err: Failure) []const u8 {
         // A record that does not read on start: damage the recorder found.
         error.Damaged => "record_damaged",
         error.RecordAheadOfEngine => "record_ahead_of_engine",
+        // A record whose files lost lines that the ring of events no longer holds.
+        error.RecordLinesLost => "record_lines_lost",
         error.VersionUnsupported => "version_unsupported",
         error.CountersExhausted => "counters_exhausted",
         error.OutOfMemory => "out_of_memory",
@@ -152,6 +161,8 @@ fn failureName(err: Failure) []const u8 {
         error.OpenFailed => "open_failed",
         error.WaitFailed => "wait_failed",
         error.Crashed => "crashed",
+        // The data directory was moved or removed while the engine ran.
+        error.DataDirectoryGone => "data_directory_gone",
     };
 }
 
@@ -208,6 +219,91 @@ test "the engine's process can write no core file, nor raise its limit to write 
             std.debug.print("the process is dumpable: {d}\n", .{dumpable});
             return error.TestUnexpectedResult;
         }
+    }
+}
+
+/// What a child process told with its exit status, after `fork`.
+fn exitOf(pid: std.c.pid_t) !u8 {
+    var status: c_int = 0;
+    try testing.expectEqual(pid, std.c.waitpid(pid, &status, 0));
+    const st: u32 = @bitCast(status);
+    try testing.expect(std.c.W.IFEXITED(st));
+    return std.c.W.EXITSTATUS(st);
+}
+
+test "a file the engine opens never takes descriptor 0, 1 or 2, though it started with them closed" {
+    // The engine's first files, its lock and its log, are regular files in a directory of its
+    // own: so is the file each child opens here.
+    var bytes: [8]u8 = undefined;
+    try sys.randomBytes(&bytes);
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try sys.pathZ(&dir_buf, "/tmp/silo-fds-{x}", .{std.mem.readInt(u64, &bytes, .little)});
+    try sys.mkdirPrivate(dir);
+    defer sys.rmdir(dir) catch |err| switch (err) {
+        error.WriteFailed => @panic("the test directory cannot be removed"),
+    };
+    var file_buf: sys.PathBuf = undefined;
+    const file = try sys.pathZ(&file_buf, "{s}/lock", .{dir});
+    defer sys.unlink(file) catch |err| switch (err) {
+        error.WriteFailed => @panic("the test file cannot be removed"),
+    };
+    const fd_none = sys.open(file, .read_write_create) catch |err| return err;
+    sys.close(fd_none);
+
+    // Each standard descriptor closed alone, two, all three, and none. A child exits with the
+    // number its file took, or with 100 and up for what went wrong first.
+    const cases = [_][]const sys.Fd{ &.{}, &.{0}, &.{1}, &.{2}, &.{ 1, 2 }, &.{ 0, 1, 2 } };
+    for (cases) |closed| {
+        const pid = std.c.fork();
+        try testing.expect(pid >= 0);
+        if (pid == 0) {
+            // With nothing closed, the file must take the number it takes before any hardening:
+            // a descriptor opened for nothing would push it up.
+            var before: sys.Fd = -1;
+            if (closed.len == 0) {
+                before = sys.open(file, .read) catch std.c._exit(110);
+                sys.close(before);
+            }
+            for (closed) |fd| _ = std.c.close(fd);
+            hardenProcess() catch |err| switch (err) {
+                error.OpenFailed => std.c._exit(100),
+                error.LimitFailed => std.c._exit(101),
+            };
+            for ([_]sys.Fd{ 0, 1, 2 }) |fd| if (!sys.isOpen(fd)) std.c._exit(102);
+            const fd = sys.open(file, .read) catch |err| switch (err) {
+                error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => std.c._exit(103),
+            };
+            if (closed.len == 0 and fd != before) std.c._exit(104);
+            std.c._exit(@intCast(@min(fd, 99)));
+        }
+        const got = try exitOf(pid);
+        if (got <= std.c.STDERR_FILENO or got >= 100) {
+            std.debug.print("closed {any}: the engine's first file took descriptor {d} (100 and up: what failed first): what it says on standard error is written into it\n", .{ closed, got });
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    // `/dev/null` cannot be opened, as when the process may open no more files: the program is
+    // told, and stops, rather than run with a standard descriptor closed.
+    const pid = std.c.fork();
+    try testing.expect(pid >= 0);
+    if (pid == 0) {
+        _ = std.c.close(std.c.STDOUT_FILENO);
+        _ = std.c.close(std.c.STDERR_FILENO);
+        var limit: std.c.rlimit = undefined;
+        if (std.c.getrlimit(.NOFILE, &limit) != 0) std.c._exit(110);
+        limit.cur = 1;
+        if (std.c.setrlimit(.NOFILE, &limit) != 0) std.c._exit(111);
+        hardenProcess() catch |err| switch (err) {
+            error.OpenFailed => std.c._exit(0),
+            error.LimitFailed => std.c._exit(101),
+        };
+        std.c._exit(@intFromBool(sys.isOpen(std.c.STDOUT_FILENO)) + 1);
+    }
+    const got = try exitOf(pid);
+    if (got != 0) {
+        std.debug.print("with no descriptor left to open, hardening ended with {d}, not OpenFailed\n", .{got});
+        return error.TestUnexpectedResult;
     }
 }
 

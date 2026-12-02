@@ -42,8 +42,10 @@ pub const Options = struct {
     unlabelled_catch_up: bool = false,
 };
 
-pub const OpenError = store_mod.OpenError || recorder.OpenError || error{ OutOfMemory, RecordAheadOfEngine };
-pub const InputError = error{ WriteFailed, CountersExhausted, OutOfMemory, Crashed };
+pub const OpenError = store_mod.OpenError || recorder.OpenError || error{ OutOfMemory, RecordAheadOfEngine, RecordLinesLost };
+/// `DataDirectoryGone` and `ReadFailed`: the data directory was moved or removed, or its path could
+/// not be read (`DataDir.checkInPlace`).
+pub const InputError = error{ WriteFailed, CountersExhausted, OutOfMemory, Crashed, DataDirectoryGone, ReadFailed };
 
 /// What a caller is told.
 pub const Answer = union(enum) {
@@ -97,6 +99,8 @@ pub const Runtime = struct {
         rt.stats = .{};
         rt.dir = try datadir.openWithSys(ops, opts.data);
         errdefer rt.dir.release();
+        // With the lock held, before anything there is read or written again.
+        try datadir.removeNewFiles(&rt.dir, gpa);
         rt.seal_key = try datadir.loadSealKey(&rt.dir);
         errdefer std.crypto.secureZero(u8, &rt.seal_key);
         rt.store = try store_mod.Store.open(gpa, &rt.dir, opts.save_every);
@@ -119,8 +123,14 @@ pub const Runtime = struct {
     /// that fails loses nothing, for the log replays it. Every secret value is wiped.
     pub fn close(rt: *Runtime, how: enum { clean, crash }) void {
         switch (how) {
-            .clean => rt.store.saveNow() catch |err| switch (err) {
-                error.WriteFailed => {},
+            // A save is written by path: once the data directory left it, none is made, and the
+            // log the directory took with it replays what the save would hold.
+            .clean => if (rt.dir.checkInPlace()) |_| {
+                rt.store.saveNow() catch |err| switch (err) {
+                    error.WriteFailed => {},
+                };
+            } else |err| switch (err) {
+                error.DataDirectoryGone, error.ReadFailed => {},
             },
             .crash => {},
         }
@@ -215,8 +225,11 @@ pub const Runtime = struct {
         try rt.publish(sink);
     }
 
-    /// A tick of the clock, at the machine's awake time `now`.
+    /// A tick of the clock, at the machine's awake time `now`. Each tick, idle or not, first checks
+    /// that the data directory is still in place: an engine whose directory was moved or removed
+    /// stops, rather than run on where no client finds it.
     pub fn tick(rt: *Runtime, now: u64, sink: anytype) InputError!void {
+        try rt.dir.checkInPlace();
         const raw: input.Raw = .{ .clock = .{ .awake_ns = rt.awakeOf(now) } };
         const in = input.validate(&raw) catch |err| switch (err) {
             error.InvalidInput, error.InvalidHost, error.VersionUnsupported => return,
@@ -240,6 +253,9 @@ pub const Runtime = struct {
             if (rt.clock_due == null or local < rt.clock_due.?) rt.clock_due = local;
         }
         if (!rt.outputs.changed) return;
+        // Nothing is written once the data directory left its path: what is written by path would
+        // land in whatever is there now, perhaps another engine's files.
+        try rt.dir.checkInPlace();
         sink.applied(st);
         const wall_ns = try rt.store.append(&in.body);
         rt.stats.inputs_flushed += 1;
@@ -504,4 +520,116 @@ test "a checkpoint taken is told taken, in its computer's record, when its start
         std.debug.print("main's record holds {d} checkpoint taken and {d} operations finished, of 1 and 2\n", .{ got[0], got[1] });
         return error.TestUnexpectedResult;
     }
+}
+
+test "a stop between a file written whole and its rename leaves no copy once the engine started again, the seal key's among them" {
+    const c = try testing.allocator.create(Caller);
+    defer testing.allocator.destroy(c);
+    try c.open();
+    defer c.close();
+    const main = (try c.accepted(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } })).computer.computer;
+    try c.drive();
+    // Every start writes the seal key again, beside it, then renames it into place. The machine
+    // stops before that rename, keeping every change: the copy is on disk under its own name.
+    c.rt.close(.clean);
+    c.sim.fault = .{ .at = c.sim.op_calls.get(.rename) + 1, .op = .rename, .effect = .torn };
+    try testing.expectError(error.WriteFailed, c.rt.open(testing.allocator, &c.ops, .{ .data = "/data" }));
+    try testing.expect(c.sim.struck);
+    c.sim.restart();
+    try c.rt.open(testing.allocator, &c.ops, .{ .data = "/data" });
+    // Every input with lines writes its scopes' `head` the same way: the machine stops before
+    // the rename of one.
+    c.sim.fault = .{ .at = c.sim.op_calls.get(.rename) + 1, .op = .rename, .effect = .torn };
+    try testing.expectError(error.WriteFailed, c.send(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } }));
+    try testing.expect(c.sim.struck);
+    c.rt.close(.crash);
+    c.sim.restart();
+    try c.rt.open(testing.allocator, &c.ops, .{ .data = "/data" });
+    const files = try c.sim.files(testing.allocator);
+    defer {
+        for (files) |f| testing.allocator.free(f.path);
+        testing.allocator.free(files);
+    }
+    var left: usize = 0;
+    for (files) |f| {
+        if (!std.mem.startsWith(u8, std.fs.path.basenamePosix(f.path), ".new-")) continue;
+        left += 1;
+        const what = if (std.mem.eql(u8, f.bytes, &c.rt.seal_key)) "a copy of the seal key" else "a copy";
+        std.debug.print("\n{s} is left, {d} bytes: {s}\n", .{ f.path, f.bytes.len, what });
+    }
+    try testing.expectEqual(@as(usize, 0), left);
+}
+
+/// A digest of every file under `prefix`, its path and its bytes, as reads see them.
+fn filesUnder(sim: *const SimSys, prefix: []const u8) ![32]u8 {
+    const files = try sim.files(testing.allocator);
+    defer {
+        for (files) |f| testing.allocator.free(f.path);
+        testing.allocator.free(files);
+    }
+    var h: std.crypto.hash.sha2.Sha256 = .init(.{});
+    for (files) |f| {
+        if (!std.mem.startsWith(u8, f.path, prefix)) continue;
+        h.update(f.path);
+        h.update(&.{0});
+        h.update(f.bytes);
+        h.update(&.{0});
+    }
+    return h.finalResult();
+}
+
+test "W4C-2: a runtime whose data directory was moved or removed stops at its next tick or input, and writes nothing there after" {
+    // What a user does to the data directory while its engine runs. `replaced`: it is moved
+    // away, and a second engine starts on its path, on fresh files.
+    const Change = enum { moved, removed, replaced };
+    var ran_on: usize = 0;
+    for (std.enums.values(Change)) |change| {
+        const c = try testing.allocator.create(Caller);
+        defer testing.allocator.destroy(c);
+        try c.open();
+        defer c.sim.deinit();
+        _ = try c.accepted(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+        var second: ?*Runtime = null;
+        defer if (second) |s| {
+            s.close(.clean);
+            testing.allocator.destroy(s);
+        };
+        switch (change) {
+            .moved => c.sim.moveDurable("/data", "/data.moved"),
+            .removed => c.sim.removeDurable("/data"),
+            .replaced => {
+                c.sim.moveDurable("/data", "/data.moved");
+                const s = try testing.allocator.create(Runtime);
+                errdefer testing.allocator.destroy(s);
+                try s.open(testing.allocator, &c.ops, .{ .data = "/data" });
+                second = s;
+            },
+        }
+        const before = try filesUnder(&c.sim, "/data/");
+        var went_on = false;
+        if (c.rt.tick(try c.ops.awakeNs(), c.sink())) |_| {
+            went_on = true;
+        } else |err| if (@as(anyerror, err) != error.DataDirectoryGone) {
+            std.debug.print("{t}: the tick failed with {t}\n", .{ change, err });
+            went_on = true;
+        }
+        if (c.send(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("other"), .network_mode = .limited } } })) |_| {
+            went_on = true;
+        } else |err| if (@as(anyerror, err) != error.DataDirectoryGone) {
+            std.debug.print("{t}: the call failed with {t}\n", .{ change, err });
+            went_on = true;
+        }
+        // A clean stop saves by path: never into what is at the path now.
+        c.rt.close(.clean);
+        const after = try filesUnder(&c.sim, "/data/");
+        if (!std.mem.eql(u8, &before, &after)) {
+            std.debug.print("{t}: the first runtime wrote under the path it no longer owns\n", .{change});
+            went_on = true;
+        }
+        if (went_on) {
+            std.debug.print("{t}: the runtime went on after its data directory left its path\n", .{change});
+            ran_on += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), ran_on);
 }

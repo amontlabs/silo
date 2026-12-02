@@ -1,8 +1,8 @@
 //! The engine's data directory, and the checks made before anything in it is read.
 //!
 //! ```
+//! <data>/                  held with flock by the one running engine
 //! <data>/LAYOUT            "silo-data 1\n"
-//! <data>/engine/lock       held with flock by the one running engine
 //! <data>/engine/state.a    the saved state, two copies written in turn
 //! <data>/engine/state.b
 //! <data>/engine/log        the inputs since the last save, one slot each
@@ -16,6 +16,14 @@
 //! or to others, stops the engine with `insecure_permissions` before it reads a byte from it.
 //! A directory the engine makes, or finds, is flushed into its parent before anything is written
 //! in it, so a crash never takes a flushed file away with the directory that held it.
+//!
+//! One engine at a time: the engine opens the data directory itself and takes `flock` on it,
+//! before it makes or reads anything in it. Nothing removed or moved inside the directory, a lock
+//! file, `engine/` or the socket, releases that lock; the kernel releases it when the engine's
+//! process ends. A lock on a file inside would not hold: `flock` belongs to the open file, so once
+//! its name is removed the next engine makes a new file and locks that one. While it runs, the
+//! engine checks that its path still names the directory it locked (`checkInPlace`). Once the
+//! directory is moved or removed, the path may be another engine's, and the engine stops.
 //!
 //! Every call goes through the `sys.Sys` the directory was opened with, which the store and the
 //! seal key use too.
@@ -43,7 +51,10 @@ pub const DataDir = struct {
     ops: *const sys.Sys,
     root: sys.PathBuf,
     root_len: usize,
+    /// The data directory, open and locked.
     lock_fd: sys.Fd,
+    /// The device and inode of the directory locked, as `fstat` of `lock_fd` gave them.
+    locked: sys.Info,
 
     pub fn path(self: *const DataDir) []const u8 {
         return self.root[0..self.root_len];
@@ -64,6 +75,20 @@ pub const DataDir = struct {
 
     pub fn release(self: *DataDir) void {
         self.ops.close(self.lock_fd);
+    }
+
+    /// Fails unless the data directory's path still names the directory this engine locked. A
+    /// directory moved or removed under its engine keeps the lock, and the path is then free for
+    /// another engine: anything this one writes by path would land in that one's files. The
+    /// device and inode are compared, never the count of links: on APFS a directory removed or
+    /// moved under an open descriptor still counts 2. A path that cannot be read is a failure of
+    /// its own, never taken for one in place.
+    pub fn checkInPlace(self: *const DataDir) error{ DataDirectoryGone, ReadFailed }!void {
+        const now = self.ops.stat(self.rootZ()) catch |err| switch (err) {
+            error.NotFound => return error.DataDirectoryGone,
+            error.AccessDenied, error.OpenFailed, error.AlreadyExists, error.NameTooLong => return error.ReadFailed,
+        };
+        if (!now.sameFile(self.locked)) return error.DataDirectoryGone;
     }
 };
 
@@ -137,7 +162,7 @@ pub fn open(root: []const u8) StartError!DataDir {
 
 /// `open`, on the machine `ops`. Everything done with the directory goes through `ops` after.
 pub fn openWithSys(ops: *const sys.Sys, root: []const u8) StartError!DataDir {
-    var dir: DataDir = .{ .ops = ops, .root = undefined, .root_len = 0, .lock_fd = -1 };
+    var dir: DataDir = .{ .ops = ops, .root = undefined, .root_len = 0, .lock_fd = -1, .locked = undefined };
     const rz = try sys.pathZ(&dir.root, "{s}", .{std.mem.trimEnd(u8, root, "/")});
     dir.root_len = rz.len;
 
@@ -147,24 +172,42 @@ pub fn openWithSys(ops: *const sys.Sys, root: []const u8) StartError!DataDir {
     if (sock.len > io.socket.path_len_max) return error.SocketPathTooLong;
 
     try ensurePrivateDir(ops, rz);
-    var buf: sys.PathBuf = undefined;
-    for ([_][]const u8{ "engine", "record", "run" }) |rel| {
-        try ensurePrivateDir(ops, try dir.sub(&buf, rel));
-    }
-
-    const lock = try dir.sub(&buf, "engine/lock");
-    dir.lock_fd = ops.open(lock, .read_write_create) catch |err| switch (err) {
-        error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.WriteFailed,
+    // The lock is the data directory itself, taken before anything in it is made or read. The
+    // directory locked is the one checked: its own descriptor is, not the path again.
+    dir.lock_fd = ops.openDir(rz) catch |err| switch (err) {
+        error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
         error.NameTooLong => return error.NameTooLong,
     };
     errdefer ops.close(dir.lock_fd);
-    try checkPrivateFileWithSys(ops, dir.lock_fd);
+    dir.locked = ops.fstat(dir.lock_fd) catch |err| switch (err) {
+        error.ReadFailed => return error.ReadFailed,
+    };
+    try checkPrivateDirInfo(ops, dir.locked);
     ops.lockExclusive(dir.lock_fd) catch |err| switch (err) {
         error.AlreadyLocked => return error.EngineAlreadyRunning,
         error.LockFailed => return error.WriteFailed,
     };
+    var buf: sys.PathBuf = undefined;
+    for ([_][]const u8{ "engine", "record", "run" }) |rel| {
+        try ensurePrivateDir(ops, try dir.sub(&buf, rel));
+    }
     try checkLayout(&dir);
     return dir;
+}
+
+/// Removes the new files a stop left in the data directory and in `engine/` before their rename:
+/// a copy of the layout, of the log, or of the seal key, which no reader looks for and nothing
+/// else removes. Called with the lock held, before anything there is read or written.
+pub fn removeNewFiles(dir: *const DataDir, gpa: std.mem.Allocator) (StartError || error{OutOfMemory})!void {
+    var buf: sys.PathBuf = undefined;
+    for ([_][:0]const u8{ dir.rootZ(), try dir.sub(&buf, "engine") }) |p| {
+        dir.ops.removeNewFiles(gpa, p) catch |err| switch (err) {
+            error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
+            error.NameTooLong => return error.NameTooLong,
+            error.OutOfMemory => return error.OutOfMemory,
+            error.WriteFailed => return error.WriteFailed,
+        };
+    }
 }
 
 /// Fails unless the open file belongs to this user and nobody else may use it.
@@ -283,6 +326,33 @@ test "a data directory is made private, locked, and opened again" {
     try sim.expectNoLeaks();
 }
 
+test "W4C-2: a second engine is refused whatever is removed or moved inside the data directory" {
+    // What a user removes or moves while an engine runs, as one does a stale lock.
+    const Change = enum { remove_lock_file, remove_run, remove_engine_dir, move_engine_dir };
+    var let_in: usize = 0;
+    for (std.enums.values(Change)) |change| {
+        var sim: SimSys = .init(testing.allocator, .{});
+        defer sim.deinit();
+        sim.mkdirDurable("/home");
+        const ops = sim.ops();
+        var first = try openWithSys(&ops, "/home/silo");
+        defer first.release();
+        switch (change) {
+            .remove_lock_file => if (sim.exists("/home/silo/engine/lock")) sim.removeDurable("/home/silo/engine/lock"),
+            .remove_run => sim.removeDurable("/home/silo/run"),
+            .remove_engine_dir => sim.removeDurable("/home/silo/engine"),
+            .move_engine_dir => sim.moveDurable("/home/silo/engine", "/home/silo/engine.old"),
+        }
+        if (openWithSys(&ops, "/home/silo")) |taken| {
+            var second = taken;
+            second.release();
+            std.debug.print("{t}: a second engine took the data directory\n", .{change});
+            let_in += 1;
+        } else |err| try testing.expectEqual(error.EngineAlreadyRunning, err);
+    }
+    try testing.expectEqual(@as(usize, 0), let_in);
+}
+
 test "a directory or file that another user owns or may use stops the start" {
     const Case = struct { path: []const u8, mode: ?u32 = null, uid: ?u32 = null };
     const cases = [_]Case{
@@ -290,7 +360,6 @@ test "a directory or file that another user owns or may use stops the start" {
         .{ .path = "/home/silo", .uid = 0 },
         .{ .path = "/home/silo/engine", .mode = 0o750 },
         .{ .path = "/home/silo/record", .uid = 0 },
-        .{ .path = "/home/silo/engine/lock", .mode = 0o644 },
         .{ .path = "/home/silo/LAYOUT", .mode = 0o640 },
     };
     for (cases) |case| {

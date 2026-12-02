@@ -490,6 +490,47 @@ fn num(buf: []u8, n: anytype) []const u8 {
 }
 
 // ---------------------------------------------------------------------------------------------
+// The JSON lines, as the C interface writes the same values
+// ---------------------------------------------------------------------------------------------
+
+test "W4A-J1: silo --json writes a path, an export's text and an error as libsilo_client writes text" {
+    // Paths an export can be written to: a byte that is no UTF-8, as a Linux file system takes
+    // in a name; a C1 control, the terminal's CSI; a bidi control; a line separator.
+    const paths = [_][]const u8{ "/data/r\xff.md", "/data/\xc2\x9b2J.md", "/data/\u{202e}dm.exe", "/data/a\u{2028}b.md" };
+    var failures: usize = 0;
+    for (paths) |path| {
+        var got: std.Io.Writer.Allocating = .init(gpa);
+        defer got.deinit();
+        try command.jsonl.exportWritten(&got.writer, path);
+        // What `silo_receipts_export` hands the app for the same answer of the engine.
+        const written: api.ExportResult = .{ .written = try api.Path.init(path) };
+        var want: std.Io.Writer.Allocating = .init(gpa);
+        defer want.deinit();
+        var jw: io.json.Stringify = .{ .writer = &want.writer };
+        try io.json.writeVersioned(&jw, api.ExportResult, &written);
+        try want.writer.writeAll("\n");
+        if (!std.mem.eql(u8, want.written(), got.written())) {
+            std.debug.print("exportWritten({f}):\n  silo --json: {f}  the C interface: {f}", .{ std.ascii.hexEscape(path, .lower), std.ascii.hexEscape(got.written(), .lower), std.ascii.hexEscape(want.written(), .lower) });
+            failures += 1;
+        }
+    }
+    // The text of an export and an error's message: one JSON string each, of valid UTF-8, with
+    // nothing a terminal reads as a command, as `json.writeString` promises every string.
+    const texts = [_][]const u8{ "# Receipt\n\xc2\x9b2J\xff", "line\u{2028}two\u{202e}" };
+    for (texts) |text| {
+        var got: std.Io.Writer.Allocating = .init(gpa);
+        defer got.deinit();
+        try command.jsonl.exportText(&got.writer, text);
+        try command.jsonl.errorLine(&got.writer, "usage", .failed, text);
+        if (!io.printable.allShown(got.written(), false) or std.mem.indexOf(u8, got.written(), "[") != null) {
+            std.debug.print("exportText and errorLine wrote: {f}", .{std.ascii.hexEscape(got.written(), .lower)});
+            failures += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), failures);
+}
+
+// ---------------------------------------------------------------------------------------------
 // Every action
 // ---------------------------------------------------------------------------------------------
 
@@ -983,8 +1024,8 @@ extern "c" fn unlockpt(fd: c_int) c_int;
 extern "c" fn ptsname(fd: c_int) ?[*:0]u8;
 
 fn echoIsOff(fd: sys.Fd) bool {
-    var t: std.c.termios = undefined;
-    if (std.c.tcgetattr(fd, &t) != 0) return false;
+    var t: sys.Termios = undefined;
+    if (sys.tcgetattr(fd, &t) != 0) return false;
     return !t.lflag.ECHO;
 }
 
@@ -1307,7 +1348,10 @@ fn commandLineOf(a: std.mem.Allocator, action: table.Action, form: ?[]const []co
             .id => "7",
             .text => switch (p.rule) {
                 .env_var => "X",
-                .any, .computer_name, .secret_name, .label, .host => "x",
+                // A host's schema has no pattern: its description asks for a public name, which
+                // has two labels at least.
+                .host => "x.org",
+                .any, .computer_name, .secret_name, .label => "x",
             },
             .choice => |ws| ws[0],
             .number => |range| if (range.min == 0) "0" else "1",
@@ -2003,8 +2047,8 @@ const fionread: c_ulong = if (@import("builtin").os.tag == .linux) 0x541b else 0
 const tiocsctty: c_ulong = if (@import("builtin").os.tag == .linux) 0x540e else 0x20007461;
 
 fn isigIsOff(fd: sys.Fd) bool {
-    var t: std.c.termios = undefined;
-    if (std.c.tcgetattr(fd, &t) != 0) return false;
+    var t: sys.Termios = undefined;
+    if (sys.tcgetattr(fd, &t) != 0) return false;
     return !t.lflag.ISIG;
 }
 
@@ -2192,12 +2236,12 @@ const Pty = struct {
 
     /// What the terminal would hand its next reader, a shell that reads a key at a time.
     fn leftForNextReader(self: *const Pty) !usize {
-        var t: std.c.termios = undefined;
-        if (std.c.tcgetattr(self.terminal, &t) != 0) return error.NoPty;
+        var t: sys.Termios = undefined;
+        if (sys.tcgetattr(self.terminal, &t) != 0) return error.NoPty;
         var raw = t;
         raw.lflag.ICANON = false;
-        _ = std.c.tcsetattr(self.terminal, .NOW, &raw);
-        defer _ = std.c.tcsetattr(self.terminal, .NOW, &t);
+        _ = sys.tcsetattr(self.terminal, .NOW, &raw);
+        defer _ = sys.tcsetattr(self.terminal, .NOW, &t);
         var n: c_int = 0;
         if (ioctl(self.terminal, fionread, &n) != 0) return error.NoPty;
         return @intCast(n);
@@ -2609,4 +2653,151 @@ test "a signal stops engine follow at once, with 0, after it printed the state" 
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term);
     // Woken, never left to its next look at the clock or the socket's own time limit.
     try testing.expect(try sys.tryAwakeNs() - before < std.time.ns_per_s);
+}
+
+// ---------------------------------------------------------------------------------------------
+// What goes away under the command: a reader that stops reading, the engine, the terminal
+// ---------------------------------------------------------------------------------------------
+
+test "CLI-AUDIT-1: a signal stops engine follow while nothing reads what it prints" {
+    var tmp = try support.TmpDir.make("cmd-follow-stalled");
+    defer tmp.remove();
+    // Far more events than a pipe and the command's own buffer hold once printed: each changes
+    // nothing a follower holds, so they apply one after the other.
+    const records = try gpa.alloc(api.EventRecord, 6000);
+    defer gpa.free(records);
+    for (records, 1..) |*r, seq| r.* = .{ .seq = @fromBackingInt(seq), .ends_input = true, .event = .{ .session_registered = .{ .session = @fromBackingInt(1) } } };
+    const fake = try support.FakeEngine.start(gpa, tmp.path(), @fromBackingInt(0xfa4e), &.{records});
+    defer fake.stop();
+    // Its standard output is a pipe this test never reads: the command fills it, then waits in
+    // its write.
+    var child = try std.process.spawn(testing.io, .{
+        .argv = &.{ silo_bin.path, "--data", tmp.path(), "engine", "follow", "--json" },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+    });
+    defer child.kill(testing.io);
+    var waited: u32 = 0;
+    while (fake.followsSeen() == 0) : (waited += 10) {
+        if (waited > 10_000) return error.Timeout;
+        sys.sleepMs(10);
+    }
+    sys.sleepMs(500);
+    // Nothing was read: the pipe is full.
+    try testing.expect(try io.socket.pollReadable(child.stdout.?.handle, 0));
+    try testing.expectEqual(@as(c_int, 0), std.c.kill(child.id.?, .TERM));
+    // A process that ended closed its standard error: one still there after 3 s is still
+    // waiting in its write, and only SIGKILL ends it.
+    if (!try io.socket.pollReadable(child.stderr.?.handle, 3000)) {
+        std.debug.print("engine follow is still running 3 s after SIGTERM\n", .{});
+        // The signal that should have ended it is the one the test's own cleanup sends.
+        _ = std.c.kill(child.id.?, .KILL);
+        return error.TestUnexpectedResult;
+    }
+    const term = try child.wait(testing.io);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term);
+}
+
+test "CLI-AUDIT-2: a call the engine was gone for before it could be written was never sent, and says so" {
+    var tmp = try support.TmpDir.make("cmd-never-sent");
+    defer tmp.remove();
+    const fake = try support.FakeEngine.start(gpa, tmp.path(), @fromBackingInt(0xfa4e), &.{});
+    var stopped = false;
+    defer if (!stopped) fake.stop();
+    const c = try client_mod.Client.open(gpa, tmp.path(), .{ .retries = 2, .retry_delay_ms = 5 });
+    defer c.close();
+    // The engine goes away while the client holds its session and has sent no call: as while
+    // `silo secrets add` waits for the value to be typed.
+    fake.stop();
+    stopped = true;
+    const start: api.MutationCall = .{ .computers = .{ .start = .{ .computer = @fromBackingInt(1) } } };
+    // Not one byte of the call was taken by an engine: its outcome is known, it was not carried
+    // out. `OutcomeUnknown` is for a call that was sent.
+    try testing.expectError(error.EngineUnreachable, c.call(&start));
+}
+
+test "CLI-AUDIT-3: a terminal that hangs up while a value is typed gives no value" {
+    const flags: u32 = @bitCast(std.c.O{ .ACCMODE = .RDWR, .NOCTTY = true });
+    const master = posix_openpt(@bitCast(flags));
+    if (master < 0) return error.NoPty;
+    var master_open = true;
+    defer if (master_open) sys.close(master);
+    if (grantpt(master) != 0 or unlockpt(master) != 0) return error.NoPty;
+    const name = ptsname(master) orelse return error.NoPty;
+    const terminal = std.c.open(name, .{ .ACCMODE = .RDWR, .NOCTTY = true });
+    if (terminal < 0) return error.NoPty;
+    defer sys.close(terminal);
+    const Typed = struct {
+        terminal: sys.Fd,
+        buf: command.secret_input.Buffer = undefined,
+        got: (command.secret_input.Error || error{WriteFailed})![]u8 = error.WriteFailed,
+        fn read(self: *@This()) void {
+            var prompt_buf: [256]u8 = undefined;
+            var prompt: std.Io.Writer = .fixed(&prompt_buf);
+            self.got = command.secret_input.read(&self.buf, .{ .prompt = self.terminal }, &prompt, "typed");
+        }
+    };
+    var t: Typed = .{ .terminal = terminal };
+    defer std.crypto.secureZero(u8, &t.buf);
+    const reader = try std.Thread.spawn(.{}, Typed.read, .{&t});
+    var waited: u32 = 0;
+    while (!echoIsOff(terminal)) : (waited += 5) {
+        if (waited > 10_000) break;
+        sys.sleepMs(5);
+    }
+    // Half of a value, and no Enter: then the terminal goes away, as a window closed or a
+    // connection lost.
+    try sys.writeAll(master, "ghp_half");
+    sys.sleepMs(100);
+    sys.close(master);
+    master_open = false;
+    reader.join();
+    // What was typed so far is no value: nobody ended the line.
+    try testing.expectError(error.ReadFailed, t.got);
+}
+
+test "W2B-1: a signal that stops engine follow while it prints leaves no line cut in two" {
+    var tmp = try support.TmpDir.make("cmd-follow-cut");
+    defer tmp.remove();
+    const records = try gpa.alloc(api.EventRecord, 6000);
+    defer gpa.free(records);
+    for (records, 1..) |*r, seq| r.* = .{ .seq = @fromBackingInt(seq), .ends_input = true, .event = .{ .session_registered = .{ .session = @fromBackingInt(1) } } };
+    const fake = try support.FakeEngine.start(gpa, tmp.path(), @fromBackingInt(0xfa4e), &.{records});
+    defer fake.stop();
+    var child = try std.process.spawn(testing.io, .{
+        .argv = &.{ silo_bin.path, "--data", tmp.path(), "engine", "follow", "--json" },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    defer child.kill(testing.io);
+    // A reader that reads, slowly: the command prints faster than it is read, and so is in its
+    // write when the signal comes, as behind a pipe to a slow program.
+    const out = child.stdout.?.handle;
+    var got: std.ArrayList(u8) = .empty;
+    defer got.deinit(gpa);
+    var piece: [256]u8 = undefined;
+    var signalled = false;
+    while (true) {
+        if (!try io.socket.pollReadable(out, 5000)) return error.Timeout;
+        const n = std.c.read(out, &piece, piece.len);
+        if (n < 0) return error.ReadFailed;
+        if (n == 0) break;
+        try got.appendSlice(gpa, piece[0..@intCast(n)]);
+        if (!signalled and got.items.len >= 64 * 1024) {
+            try testing.expectEqual(@as(c_int, 0), std.c.kill(child.id.?, .TERM));
+            signalled = true;
+        }
+        sys.sleepMs(1);
+    }
+    try testing.expect(signalled);
+    const term = try child.wait(testing.io);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term);
+    // It said it ended well: every line it printed is whole, the last one too.
+    if (got.items[got.items.len - 1] != '\n') {
+        const last = std.mem.lastIndexOfScalar(u8, got.items, '\n') orelse 0;
+        std.debug.print("exit 0, and the last line is cut: {s}\n", .{got.items[last + 1 ..]});
+        return error.TestUnexpectedResult;
+    }
 }

@@ -7,7 +7,8 @@
 //!
 //! The entry points run so: the vault's redaction; JSON of a whole state, plain and through a
 //! filter; receipts read, rendered and bundled, from lines whose text must be escaped; a scope of the record opened with lines past its
-//! head, written, committed, queried and verified; a store replayed with the record caught up;
+//! head, written, committed, queried whole and from its blocks, a line of it read again, and
+//! verified; a store replayed with the record caught up;
 //! the runtime (`loop/runtime.zig`) opened, given a call of every kind that allocates on its way
 //! to the disk (a computer, whose record opens its scope, a secret, a labelled checkpoint, whose
 //! label the record learns from its effect, a host), driver results, a URL a secret's value is
@@ -19,8 +20,8 @@
 //! each with nothing leaked, its JSON lines whole, the engine's events moved by what it carried
 //! out alone, never an unknown outcome, and the command run again unfailed after. The server's
 //! answers to reads and exports are run so by a test of
-//! `loop/server.zig`, which reaches them without a socket. What the server does with a socket is
-//! not run here.
+//! `loop/server.zig`, which reaches them without a socket; the server on its socket, by
+//! `test/server_oom_test.zig`.
 //!
 //! The core, the protocol's codec and the saved formats allocate nothing: they read into and
 //! write from buffers given to them. They are reached here through the store and the record,
@@ -201,6 +202,22 @@ fn scopeWork(gpa: std.mem.Allocator, ops: *const sys.Sys) !void {
         try scope.commit();
         const report = try scope.verify();
         try testing.expectEqual(recorder.Outcome.intact, report.outcome);
+        // A page from the blocks that hold it, over two segments, and a line of it read again.
+        var lines: std.ArrayList(u8) = .empty;
+        defer lines.deinit(gpa);
+        const from_blocks = try scope.query(gpa, .{ .after_seq = 3, .limit = 5 }, &lines);
+        try testing.expectEqual(@as(?u64, 8), from_blocks.next_seq);
+        const First = struct {
+            at: ?recorder.Located = null,
+            fn take(f: *@This(), line: *const recorder.Line) recorder.QueryError!bool {
+                f.at = line.at;
+                return false;
+            }
+        };
+        var first: First = .{};
+        try scope.walk(gpa, 10, .{}, &first, First.take);
+        const again = try scope.readLine(gpa, first.at.?);
+        defer gpa.free(again);
     }
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);

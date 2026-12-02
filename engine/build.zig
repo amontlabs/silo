@@ -44,12 +44,17 @@ const modules = [_]Mod{
     .{ .name = "support", .root = "test/support.zig", .imports = &.{ "engine", "io", "loop", "drivers", "client" }, .tested = false },
     .{ .name = "test_auth", .root = "test/auth_hostile.zig", .imports = &suite_imports, .header = true, .step = "test-auth", .about = "Every call is authenticated: hostile peers, frames and secrets" },
     .{ .name = "test_record_version", .root = "test/record_version_test.zig", .imports = &suite_imports, .header = true, .step = "test-record-version", .about = "Old records stay readable" },
+    .{ .name = "test_record_reads", .root = "test/record_reads_test.zig", .imports = &suite_imports, .step = "test-record-reads", .about = "Reads of a record, its checkpoints and receipts, against a reading of the whole record" },
     .{ .name = "test_c_api", .root = "test/c_api_test.zig", .imports = &suite_imports, .header = true, .step = "test-c-api", .about = "The C interface: handles, buffers, leaks and clients in lockstep" },
     .{ .name = "test_engine", .root = "test/engine_test.zig", .imports = &suite_imports, .header = true, .step = "test-engine", .about = "The engine's loop: durability, replay, restart and the record" },
     .{ .name = "test_oom", .root = "test/oom_test.zig", .imports = &suite_imports, .step = "test-oom", .about = "Every allocation of every entry point that allocates, failed" },
+    .{ .name = "test_server_oom", .root = "test/server_oom_test.zig", .imports = &suite_imports, .step = "test-server-oom", .about = "The server on its socket: every allocation of every step it takes, failed" },
     .{ .name = "test_fuzz", .root = "test/fuzz_test.zig", .imports = &suite_imports, .step = "test-fuzz", .about = "Every parser on its corpus, its limits and its round trips; with --fuzz, fuzzed" },
     .{ .name = "test_command", .root = "test/command_test.zig", .imports = &suite_imports, .silo_bin = true, .step = "test-command", .about = "The silo command against a live engine: every group, its JSON lines, its exit codes and its secrets" },
+    .{ .name = "test_persistence", .root = "test/persistence_test.zig", .imports = &suite_imports, .step = "test-persistence", .about = "Secrets, the record and the data directory in the cases the simulators do not generate" },
     .{ .name = "e2e_engine", .root = "test/e2e_engine.zig", .imports = &.{ "engine", "io", "drivers", "recorder", "loop", "client", "support" }, .step = "test-e2e-engine", .about = "The test-only E2E engine harness: its command line, its commands and its lifecycle" },
+    // What reads of a large record cost the engine: a program that measures, and holds no test.
+    .{ .name = "bench", .root = "test/read_bench.zig", .imports = &suite_imports, .tested = false },
 };
 
 /// What the suites of `test/` import: every module of the engine.
@@ -178,6 +183,17 @@ pub fn build(b: *std.Build) void {
     // `zig build test` compiles it, its `main` among it, and installs nothing.
     test_step.dependOn(&e2e_exe.step);
     b.step("e2e-engine", "Build the test-only E2E engine harness, the engine with a mock driver").dependOn(&install_e2e.step);
+
+    // `bench`, which measures what reads of a large record cost the engine. `zig build test`
+    // compiles it and runs nothing; `zig build bench -Dbench=reads -Dbench_n=20000` runs it.
+    const bench_exe = b.addExecutable(.{ .name = "bench", .root_module = moduleOf(made, "bench") });
+    test_step.dependOn(&bench_exe.step);
+    const run_bench = b.addRunArtifact(bench_exe);
+    const bench_mode = b.option([]const u8, "bench", "What `zig build bench` measures: reads, startup or vault (default reads)") orelse "reads";
+    const bench_n = b.option(u64, "bench_n", "Lines of the record, scopes, or secrets `zig build bench` measures with (default 20000)") orelse 20000;
+    run_bench.addArgs(&.{ bench_mode, b.fmt("{d}", .{bench_n}) });
+    run_bench.has_side_effects = true;
+    b.step("bench", "Measure what reads of a large record cost the engine: -Dbench=reads|startup|vault -Dbench_n=<lines|scopes|secrets>").dependOn(&run_bench.step);
 }
 
 /// The module of every row of `modules`, in its order.

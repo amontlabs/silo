@@ -15,9 +15,13 @@
 //! - a handle is pinned to the history it opened on: after a rebuild its calls and reads fail
 //!   with `SILO_HISTORY_CHANGED`, or `SILO_OUTCOME_UNKNOWN` for a call written before it, while a
 //!   follow resyncs into the new history;
-//! - a call queued behind a close returns `SILO_HANDLE_CLOSED` without reaching the engine.
+//! - a call queued behind a close returns `SILO_HANDLE_CLOSED` without reaching the engine;
+//! - a call an engine took whole has an unknown outcome whatever the engine then at its socket
+//!   says, a snapshot never waits behind a follow that connects again, and a call woken by
+//!   `silo_client_deinit` returns a status whose message is still there to read.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const engine = @import("engine");
 const io = @import("io");
 const loop = @import("loop");
@@ -104,6 +108,127 @@ test "the header's numbers and layouts are the library's" {
     try testing.expectEqual(@as(i64, @backingInt(api.ExportFormat.bundle)), @as(i64, h.SILO_EXPORT_BUNDLE));
     try testing.expectEqual(@as(i64, silo.follow_resync), @as(i64, h.SILO_FOLLOW_RESYNC));
     try testing.expectEqual(@as(i64, api.version), @as(i64, h.SILO_PROTOCOL_VERSION));
+}
+
+test "W4A: every word and bit the header names has the protocol's number" {
+    inline for (@typeInfo(api.NetworkMode).@"enum".field_names) |name| {
+        try testing.expectEqual(@as(i64, @backingInt(@field(api.NetworkMode, name))), @as(i64, @field(h, "SILO_NETWORK_" ++ upper(name))));
+    }
+    try testing.expectEqual(@as(i64, @backingInt(api.PortKind.oneshot_callback)), @as(i64, h.SILO_PORT_ONESHOT_CALLBACK));
+    try testing.expectEqual(@as(i64, @backingInt(api.PortKind.forward)), @as(i64, h.SILO_PORT_FORWARD));
+    inline for (@typeInfo(api.ExportFormat).@"enum".field_names) |name| {
+        try testing.expectEqual(@as(i64, @backingInt(@field(api.ExportFormat, name))), @as(i64, @field(h, "SILO_EXPORT_" ++ upper(name))));
+    }
+    inline for (@typeInfo(api.RecordIs).@"enum".field_names) |name| {
+        try testing.expectEqual(@as(i64, @backingInt(@field(api.RecordIs, name))), @as(i64, @field(h, "SILO_RECORD_" ++ upper(name))));
+    }
+    inline for (@typeInfo(api.RecordKind).@"enum".field_names) |name| {
+        try testing.expectEqual(@as(u64, 1) << @backingInt(@field(api.RecordKind, name)), @as(u64, @field(h, "SILO_RECORD_KIND_" ++ upper(name))));
+    }
+    try testing.expectEqual(@as(i64, silo.follow_none), @as(i64, h.SILO_FOLLOW_NONE));
+    try testing.expectEqual(@as(i64, silo.follow_events), @as(i64, h.SILO_FOLLOW_EVENTS));
+    // Every word has its number in the header, and no number two words.
+    try testing.expectEqual(3, @typeInfo(api.NetworkMode).@"enum".field_names.len);
+    try testing.expectEqual(2, @typeInfo(api.PortKind).@"enum".field_names.len);
+    try testing.expectEqual(7, @typeInfo(api.RecordKind).@"enum".field_names.len);
+}
+
+const c1_name_too_long: [api.ComputerName.capacity + 1]u8 = @splat('n');
+const c1_secret_name_too_long: [api.SecretName.capacity + 1]u8 = @splat('s');
+const c1_host_too_long: [api.Host.capacity + 1]u8 = @splat('h');
+const c1_env_too_long: [api.EnvVar.capacity + 1]u8 = @splat('E');
+const c1_label_too_long: [api.Label.capacity + 1]u8 = @splat('l');
+
+test "W4A-C1: a mutating call refused before it reaches the engine leaves its out cleared" {
+    try begin();
+    defer endChecked();
+    // Each refusal the library makes itself, from what the call was given, on a handle that
+    // does not even exist: what `out` held before is left as it was.
+    const Case = struct { what: []const u8, call: *const fn (out: *silo.SiloAccepted) silo.SiloStatus };
+    const cases = [_]Case{
+        .{ .what = "setup, a name too long", .call = struct {
+            fn f(out: *silo.SiloAccepted) silo.SiloStatus {
+                return silo.silo_computers_setup(1, str(&c1_name_too_long), @backingInt(api.NetworkMode.open), out);
+            }
+        }.f },
+        .{ .what = "setup, no such network mode", .call = struct {
+            fn f(out: *silo.SiloAccepted) silo.SiloStatus {
+                return silo.silo_computers_setup(1, str("main"), 9, out);
+            }
+        }.f },
+        .{ .what = "set_mode, no such network mode", .call = struct {
+            fn f(out: *silo.SiloAccepted) silo.SiloStatus {
+                return silo.silo_network_set_mode(1, 1, 0, out);
+            }
+        }.f },
+        .{ .what = "allow_host, a host too long", .call = struct {
+            fn f(out: *silo.SiloAccepted) silo.SiloStatus {
+                return silo.silo_network_allow_host(1, 1, str(&c1_host_too_long), out);
+            }
+        }.f },
+        .{ .what = "revoke_host, a host too long", .call = struct {
+            fn f(out: *silo.SiloAccepted) silo.SiloStatus {
+                return silo.silo_network_revoke_host(1, 1, str(&c1_host_too_long), out);
+            }
+        }.f },
+        .{ .what = "secrets_add, a name too long", .call = struct {
+            fn f(out: *silo.SiloAccepted) silo.SiloStatus {
+                var v = "value".*;
+                const one_host = [_]silo.SiloStr{str("api.example.com")};
+                return silo.silo_secrets_add(1, str(&c1_secret_name_too_long), &one_host, one_host.len, &v, v.len, out);
+            }
+        }.f },
+        .{ .what = "secrets_add, more hosts than a secret holds", .call = struct {
+            fn f(out: *silo.SiloAccepted) silo.SiloStatus {
+                var v = "value".*;
+                const too_many_hosts: [api.secret_hosts_max + 1]silo.SiloStr = @splat(str("api.example.com"));
+                return silo.silo_secrets_add(1, str("token"), &too_many_hosts, too_many_hosts.len, &v, v.len, out);
+            }
+        }.f },
+        .{ .what = "secrets_add, a value too long", .call = struct {
+            fn f(out: *silo.SiloAccepted) silo.SiloStatus {
+                const one_host = [_]silo.SiloStr{str("api.example.com")};
+                var value_too_long: [api.SecretValue.capacity + 1]u8 = @splat('v');
+                return silo.silo_secrets_add(1, str("token"), &one_host, one_host.len, &value_too_long, value_too_long.len, out);
+            }
+        }.f },
+        .{ .what = "secrets_attach, an env var too long", .call = struct {
+            fn f(out: *silo.SiloAccepted) silo.SiloStatus {
+                return silo.silo_secrets_attach(1, 1, 1, str(&c1_env_too_long), out);
+            }
+        }.f },
+        .{ .what = "checkpoints_create, a label too long", .call = struct {
+            fn f(out: *silo.SiloAccepted) silo.SiloStatus {
+                return silo.silo_checkpoints_create(1, 1, str(&c1_label_too_long), out);
+            }
+        }.f },
+        .{ .what = "checkpoints_fork, a name too long", .call = struct {
+            fn f(out: *silo.SiloAccepted) silo.SiloStatus {
+                return silo.silo_checkpoints_fork(1, 1, 1, str(&c1_name_too_long), out);
+            }
+        }.f },
+        .{ .what = "ports_open, no such kind", .call = struct {
+            fn f(out: *silo.SiloAccepted) silo.SiloStatus {
+                return silo.silo_ports_open(1, 1, 8080, 7, out);
+            }
+        }.f },
+    };
+    var failures: usize = 0;
+    for (cases) |case| {
+        // What a caller's `out` holds from before: a stack slot, or the answer to its last call.
+        var out: silo.SiloAccepted = undefined;
+        @memset(std.mem.asBytes(&out), 0xaa);
+        var st = case.call(&out);
+        defer _ = silo.silo_buf_free(&st.message);
+        try testing.expect(st.code != 0);
+        // A failed call fills no field, and hands out no buffer, as `mutate` leaves every call
+        // the engine refuses.
+        if (!std.meta.eql(out, std.mem.zeroes(silo.SiloAccepted))) {
+            std.debug.print("{s}: status {d}, out left as it was (op {x}, details_json.ptr {?*})\n", .{ case.what, st.code, out.op, out.details_json.ptr });
+            failures += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), failures);
 }
 
 test "every handle is checked on every call, and every buffer is freed once" {
@@ -391,7 +516,7 @@ fn pinnedOnThread(failed: *?anyerror) void {
 test "a rebuild seen by a handle fits the stack an app's thread has" {
     for ([_]usize{ app_thread_stack, app_thread_stack / 2 }) |stack_size| {
         var failed: ?anyerror = null;
-        const thread = try std.Thread.spawn(.{ .stack_size = stack_size }, pinnedOnThread, .{&failed});
+        const thread = try spawnWithStack(stack_size, pinnedOnThread, .{&failed});
         thread.join();
         if (failed) |err| {
             std.debug.print("on a stack of {d} bytes\n", .{stack_size});
@@ -922,7 +1047,7 @@ test "silo_secrets_add leaves no 8 bytes of the value in a row on the caller's s
     };
     for (cases) |case| {
         var s = case;
-        const thread = try std.Thread.spawn(.{ .stack_size = app_thread_stack }, addThenScanThread, .{&s});
+        const thread = try spawnWithStack(app_thread_stack, addThenScanThread, .{&s});
         thread.join();
         if (s.failed) |err| return err;
         // A whole copy planted holds a piece of the value at each of its first bytes, and a
@@ -1001,7 +1126,7 @@ test "a secrets.add refused before it is sent leaves no 8 bytes of the value in 
         defer std.crypto.secureZero(u8, std.mem.asBytes(c));
         try api.caseOf(api.SecretsMutation, "add", api.caseOf(api.MutationCall, "secrets", c)).allowed_hosts.append(try .init(case.host));
         var s: RefuseScan = .{ .client = cl, .call = c, .plant = plant };
-        const thread = try std.Thread.spawn(.{ .stack_size = app_thread_stack }, refuseThenScanThread, .{&s});
+        const thread = try spawnWithStack(app_thread_stack, refuseThenScanThread, .{&s});
         thread.join();
         try testing.expectEqual(@as(?api.ErrorCode, case.code), s.code);
         if ((s.pieces != 0) != (plant != .none)) {
@@ -1652,6 +1777,195 @@ test "AUDIT-D: a close and a stop of the library end a call that waits for an en
 }
 
 // ---------------------------------------------------------------------------------------------
+// Calls across an engine replaced, a follow that connects again, and a library that stops
+// ---------------------------------------------------------------------------------------------
+
+/// An engine that takes one call whole and goes away before it answers, and a newer engine at its
+/// socket that speaks no version of the client's: an engine updated while a call was under way.
+const ReplacedEngine = struct {
+    listen_fd: sys.Fd,
+    buf: *io.socket.FrameBuf,
+    thread: std.Thread = undefined,
+    /// Whether the first engine read the call whole.
+    took_call: std.atomic.Value(bool) = .init(false),
+
+    fn serve(self: *ReplacedEngine) void {
+        self.first() catch |err| std.debug.print("the first engine: {t}\n", .{err});
+        self.newer() catch |err| std.debug.print("the newer engine: {t}\n", .{err});
+    }
+
+    fn next(self: *ReplacedEngine) !sys.Fd {
+        if (!try io.socket.pollReadable(self.listen_fd, 5000)) return error.Timeout;
+        const fd = (try io.socket.acceptNext(self.listen_fd)) orelse return error.Timeout;
+        io.socket.setTimeouts(fd, 5000);
+        return fd;
+    }
+
+    fn expectKind(self: *ReplacedEngine, fd: sys.Fd, kind: api.Kind) !void {
+        var count: u64 = 0;
+        switch (io.socket.readFrame(fd, self.buf, &count)) {
+            .message => |m| if (m.header.kind != kind) return error.UnexpectedKind,
+            .closed, .bad, .refuse => return error.Closed,
+        }
+    }
+
+    /// Welcomes, registers, and reads the call whole, then closes without a reply.
+    fn first(self: *ReplacedEngine) !void {
+        const fd = try self.next();
+        defer sys.close(fd);
+        try self.expectKind(fd, .hello);
+        const w: api.Welcome = .{ .version = api.version, .history = @fromBackingInt(0xfa4e), .last_event = @fromBackingInt(0) };
+        try io.socket.sendMessage(fd, self.buf, .welcome, 0, 0, &w);
+        try self.expectKind(fd, .register);
+        const r: api.Registered = .{ .session = @fromBackingInt(1) };
+        try io.socket.sendMessage(fd, self.buf, .registered, 1, 0, &r);
+        try self.expectKind(fd, .request);
+        self.took_call.store(true, .release);
+    }
+
+    /// Refuses the hello of the connection that comes next, as an engine of another version.
+    fn newer(self: *ReplacedEngine) !void {
+        const fd = try self.next();
+        defer sys.close(fd);
+        try self.expectKind(fd, .hello);
+        const e: api.ErrorMsg = .{ .code = .version_unsupported };
+        try io.socket.sendMessage(fd, self.buf, .error_msg, 0, 0, &e);
+    }
+};
+
+test "W2B-2: a call an engine took whole before a newer one replaced it has an unknown outcome, whatever the newer one says" {
+    try begin();
+    defer endChecked();
+    var tmp = try support.TmpDir.make("c-replaced");
+    defer tmp.remove();
+    var pbuf: sys.PathBuf = undefined;
+    try sys.mkdirPrivate(try tmp.sub(&pbuf, "run"));
+    var engine_at: ReplacedEngine = .{
+        .listen_fd = try io.socket.listen(try loop.datadir.socketPathOf(&pbuf, tmp.path())),
+        .buf = try gpa.create(io.socket.FrameBuf),
+    };
+    defer {
+        sys.close(engine_at.listen_fd);
+        gpa.destroy(engine_at.buf);
+    }
+    engine_at.thread = try std.Thread.spawn(.{}, ReplacedEngine.serve, .{&engine_at});
+    defer engine_at.thread.join();
+    var a: silo.SiloClient = 0;
+    try expectOk(silo.silo_client_open(str(tmp.path()), &a));
+    defer _ = silo.silo_client_close(a);
+    var acc: silo.SiloAccepted = undefined;
+    var st = silo.silo_computers_start(a, 1, &acc);
+    defer _ = silo.silo_buf_free(&st.message);
+    try testing.expect(engine_at.took_call.load(.acquire));
+    // The engine that went away read the call whole: it may have carried it out. What the
+    // engine now at the socket speaks says nothing of that.
+    if (st.code != @backingInt(api.ErrorCode.outcome_unknown)) {
+        std.debug.print("a call the engine took whole ended with {d} ({s}), not SILO_OUTCOME_UNKNOWN\n", .{ st.code, bufText(&st.message) });
+        return error.TestUnexpectedResult;
+    }
+}
+
+/// A snapshot on a thread of its own, as the app's interface asks for one while another thread
+/// follows.
+const SnapshotCall = struct {
+    handle: silo.SiloClient,
+    status: silo.SiloStatus = undefined,
+    out: silo.SiloBuf = .{ .ptr = null, .len = 0 },
+    done: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *SnapshotCall) void {
+        self.status = silo.silo_engine_snapshot(self.handle, &self.out);
+        self.done.store(true, .release);
+    }
+};
+
+test "W2B-3: a snapshot never waits behind a follow that connects again to an engine that does not answer" {
+    try begin();
+    defer endChecked();
+    var tmp = try support.TmpDir.make("c-wedged");
+    defer tmp.remove();
+    const fake = try support.FakeEngine.start(gpa, tmp.path(), @fromBackingInt(0xfa4e), &.{});
+    var fake_stopped = false;
+    defer if (!fake_stopped) fake.stop();
+    var a: silo.SiloClient = 0;
+    try expectOk(silo.silo_client_open(str(tmp.path()), &a));
+    var a_open = true;
+    defer if (a_open) {
+        _ = silo.silo_client_close(a);
+    };
+    // The follower is made, and the caller holds its state.
+    const first = try snapshotOf(a);
+    defer gpa.free(first);
+
+    // The engine goes away, and its socket is taken by one that takes connections and never
+    // answers them: an engine stopped in a debugger, or held up in a long write.
+    fake.stop();
+    fake_stopped = true;
+    var pbuf: sys.PathBuf = undefined;
+    const wedged = try io.socket.listen(try loop.datadir.socketPathOf(&pbuf, tmp.path()));
+    defer sys.close(wedged);
+    // A follow sees its connection closed; the next connects again, and waits for a welcome.
+    var f: silo.SiloFollow = undefined;
+    try expectOk(silo.silo_engine_follow(a, 0, &f));
+    _ = silo.silo_buf_free(&f.events_json);
+    var reconnecting: BlockedFollow = .{ .handle = a };
+    const tf = try std.Thread.spawn(.{}, BlockedFollow.run, .{&reconnecting});
+    sys.sleepMs(300);
+
+    // The state the caller holds is there to hand out: a snapshot needs no engine.
+    var snap: SnapshotCall = .{ .handle = a };
+    const ts = try std.Thread.spawn(.{}, SnapshotCall.run, .{&snap});
+    var waited: u32 = 0;
+    while (!snap.done.load(.acquire) and waited < 1000) : (waited += 10) sys.sleepMs(10);
+    const held = !snap.done.load(.acquire);
+    // A close wakes the follow, and with it anything waiting behind it.
+    try expectOk(silo.silo_client_close(a));
+    a_open = false;
+    tf.join();
+    ts.join();
+    _ = silo.silo_buf_free(&reconnecting.status.message);
+    _ = silo.silo_buf_free(&snap.status.message);
+    _ = silo.silo_buf_free(&snap.out);
+    if (held) {
+        std.debug.print("a snapshot still waited after {d} ms, behind a follow that connects again\n", .{waited});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "W2B-5: a call woken by silo_client_deinit returns a status whose message is still there to read" {
+    try begin();
+    var tmp = try support.TmpDir.make("c-stop-message");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
+    var c: silo.SiloClient = 0;
+    try expectOk(silo.silo_client_open(str(tmp.path()), &c));
+    const snap = try snapshotOf(c);
+    gpa.free(snap);
+    var blocked: BlockedFollow = .{ .handle = c };
+    const t = try std.Thread.spawn(.{}, BlockedFollow.run, .{&blocked});
+    sys.sleepMs(100);
+    try expectCode(@backingInt(silo.Code.left_open), silo.silo_client_deinit());
+    t.join();
+    silo.useAllocator(null);
+    stopped = true;
+    try r.stop(gpa);
+    // The woken call returned after the stop: its status is its caller's, who reads its message
+    // as the header says. A message the stop already freed would be memory no longer the
+    // caller's, which the test's allocator fills with 0xaa.
+    try testing.expect(blocked.status.code != 0);
+    const message = bufText(&blocked.status.message);
+    for (message) |ch| {
+        if (!(std.ascii.isLower(ch) or ch == '_')) {
+            std.debug.print("the message of a call woken by the stop reads {x}: memory the stop freed\n", .{message});
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Every exported function
 // ---------------------------------------------------------------------------------------------
 
@@ -1818,6 +2132,15 @@ test "every exported function is called, and answers as the engine does" {
 /// The stack of a thread Swift or GCD starts on macOS, from which the app calls the library.
 const app_thread_stack = 512 * 1024;
 
+/// Starts `f` on a thread whose code has `usable` bytes of stack. glibc carves a thread's static
+/// thread-local storage out of the stack it is given, and among it is the 256 KiB signal stack of
+/// Zig's standard library (`std.options.signal_stack_size`); macOS keeps thread-local storage
+/// apart from the stack.
+fn spawnWithStack(usable: usize, comptime f: anytype, args: anytype) !std.Thread {
+    const tls: usize = if (builtin.os.tag == .linux) @intCast(std.options.signal_stack_size orelse 0) else 0;
+    return std.Thread.spawn(.{ .stack_size = usable + tls }, f, args);
+}
+
 fn everyFunctionOnThread(failed: *?anyerror) void {
     everyFunction() catch |err| {
         failed.* = err;
@@ -1828,7 +2151,7 @@ test "every exported function runs on a thread with the stack an app's thread ha
     // Half of it too, so a call that grows towards the bound is seen before it reaches it.
     for ([_]usize{ app_thread_stack, app_thread_stack / 2 }) |stack_size| {
         var failed: ?anyerror = null;
-        const thread = try std.Thread.spawn(.{ .stack_size = stack_size }, everyFunctionOnThread, .{&failed});
+        const thread = try spawnWithStack(stack_size, everyFunctionOnThread, .{&failed});
         thread.join();
         if (failed) |err| {
             std.debug.print("on a stack of {d} bytes\n", .{stack_size});
@@ -2247,4 +2570,84 @@ fn everyFunction() !void {
     }
     engine_stopped = true;
     try r.stop(gpa);
+}
+
+/// A snapshot or a follow on its own thread: the first call of a handle, which makes its
+/// follower.
+const Connecting = struct {
+    handle: silo.SiloClient,
+    follow: bool,
+    status: silo.SiloStatus = undefined,
+    returned_ns: u64 = 0,
+
+    fn run(self: *Connecting) void {
+        if (self.follow) {
+            var f: silo.SiloFollow = undefined;
+            self.status = silo.silo_engine_follow(self.handle, -1, &f);
+            _ = silo.silo_buf_free(&f.events_json);
+        } else {
+            var out: silo.SiloBuf = .{ .ptr = null, .len = 0 };
+            self.status = silo.silo_engine_snapshot(self.handle, &out);
+            _ = silo.silo_buf_free(&out);
+        }
+        self.returned_ns = sys.tryAwakeNs() catch |err| switch (err) {
+            error.ClockFailed => std.math.maxInt(u64),
+        };
+    }
+};
+
+/// Takes the next connection on `listen_fd` and waits for its hello, which is never answered.
+fn helloFrom(listen_fd: sys.Fd) !sys.Fd {
+    try testing.expect(try io.socket.pollReadable(listen_fd, 5000));
+    const conn = (try io.socket.acceptNext(listen_fd)) orelse return error.TestUnexpectedResult;
+    errdefer sys.close(conn);
+    try testing.expect(try io.socket.pollReadable(conn, 5000));
+    return conn;
+}
+
+test "W3-2: a close wakes a snapshot, and a stop a follow, whose follower is still connecting" {
+    try begin();
+    var tmp = try support.TmpDir.make("c-connecting");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+    var a: silo.SiloClient = 0;
+    try expectOk(silo.silo_client_open(str(tmp.path()), &a));
+    var b: silo.SiloClient = 0;
+    try expectOk(silo.silo_client_open(str(tmp.path()), &b));
+    // In the engine's place, a socket that takes connections and never answers.
+    try r.stop(gpa);
+    var sock_buf: sys.PathBuf = undefined;
+    const listen_fd = try io.socket.listen(try loop.datadir.socketPathOf(&sock_buf, tmp.path()));
+    defer sys.close(listen_fd);
+
+    // The handle's first snapshot makes its follower: it connects, says hello, and waits for a
+    // welcome. A close on another thread wakes it.
+    var snap: Connecting = .{ .handle = a, .follow = false };
+    const t1 = try std.Thread.spawn(.{}, Connecting.run, .{&snap});
+    const conn1 = try helloFrom(listen_fd);
+    defer sys.close(conn1);
+    const closed_at = try sys.tryAwakeNs();
+    try expectOk(silo.silo_client_close(a));
+    t1.join();
+    const close_ms = (snap.returned_ns -| closed_at) / std.time.ns_per_ms;
+    try expectCode(@backingInt(silo.Code.handle_closed), snap.status);
+
+    // The handle's first follow makes its follower too. A stop of the whole library wakes it,
+    // and waits for it to return.
+    var fol: Connecting = .{ .handle = b, .follow = true };
+    const t2 = try std.Thread.spawn(.{}, Connecting.run, .{&fol});
+    const conn2 = try helloFrom(listen_fd);
+    defer sys.close(conn2);
+    const stopped_at = try sys.tryAwakeNs();
+    try expectCode(@backingInt(silo.Code.left_open), silo.silo_client_deinit());
+    const stop_ms = ((try sys.tryAwakeNs()) -| stopped_at) / std.time.ns_per_ms;
+    t2.join();
+    silo.useAllocator(null);
+    try testing.expect(fol.status.code != 0);
+
+    if (close_ms >= 1000 or stop_ms >= 1000) {
+        std.debug.print("W3-2: the snapshot returned {d} ms after the close, the stop took {d} ms\n", .{ close_ms, stop_ms });
+        return error.TestUnexpectedResult;
+    }
 }

@@ -337,7 +337,9 @@ pub fn validUrl(url: []const u8) bool {
 /// private, link-local and other local names and addresses are refused, and so is anything with
 /// a port, a wildcard or a trailing dot. An address is four decimal parts: a name's last label
 /// starts with a letter, as every top-level domain does, so no form `inet_aton` reads as an
-/// address (hex `0x7f.0x1`, octal `0177.1`, or fewer parts) passes as a name.
+/// address (hex `0x7f.0x1`, octal `0177.1`, or fewer parts) passes as a name. A name has at
+/// least two labels: one label is found by the Mac's search domains or its hosts file, never by
+/// a public resolver, so it names this Mac or a machine near it (`router`, `broadcasthost`).
 pub fn validHost(host: []const u8) bool {
     if (host.len == 0 or host.len > api.Host.capacity) return false;
     if (std.mem.eql(u8, host, "localhost")) return false;
@@ -357,6 +359,7 @@ pub fn validHost(host: []const u8) bool {
         if (!numeric) all_numeric = false;
     }
     if (all_numeric) return publicIpv4(host);
+    if (labels < 2) return false;
     // A last label that starts with a digit reads as a number to `inet_aton` and the resolvers
     // built on it, in decimal, octal or hex: the name would be an address no check above saw.
     // Every label has a first byte: an empty one is refused above.
@@ -364,6 +367,10 @@ pub fn validHost(host: []const u8) bool {
     return std.ascii.isLower(host[last_start]);
 }
 
+/// Whether `host` is four decimal parts naming an address IANA's special-purpose registry does
+/// not mark as unreachable from the internet: not this network, private, shared, loopback,
+/// link-local, IETF protocol assignments, documentation, benchmarking, multicast, reserved or
+/// broadcast.
 fn publicIpv4(host: []const u8) bool {
     var octets: [4]u8 = undefined;
     var count: usize = 0;
@@ -384,5 +391,10 @@ fn publicIpv4(host: []const u8) bool {
     if (a == 172 and b >= 16 and b <= 31) return false;
     if (a == 192 and b == 168) return false;
     if (a == 100 and b >= 64 and b <= 127) return false;
+    const c = octets[2];
+    if (a == 192 and b == 0 and (c == 0 or c == 2)) return false;
+    if (a == 198 and (b == 18 or b == 19)) return false;
+    if (a == 198 and b == 51 and c == 100) return false;
+    if (a == 203 and b == 0 and c == 113) return false;
     return true;
 }

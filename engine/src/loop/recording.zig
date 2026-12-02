@@ -59,7 +59,7 @@ pub const Recording = struct {
 
     pub const OpenError = recorder.OpenError;
     pub const WriteError = error{ WriteFailed, OutOfMemory };
-    pub const CatchUpError = WriteError || OpenError || error{RecordAheadOfEngine};
+    pub const CatchUpError = WriteError || OpenError || error{ RecordAheadOfEngine, RecordLinesLost };
 
     pub fn rootZ(self: *const Recording) [:0]const u8 {
         return self.root[0..self.root_len :0];
@@ -160,13 +160,25 @@ pub const Recording = struct {
 
     /// Writes every event of the ring a scope has not written yet, after a start. A record that
     /// holds an event the state does not, of this history, stops the engine: the engine lost
-    /// an input its record saw, and does not carry on as if it had not.
+    /// an input its record saw, and does not carry on as if it had not. So does a record that
+    /// lost lines the ring no longer holds, its files taken away while the engine was stopped:
+    /// a catch-up would begin it again from the ring's oldest event, and read whole.
     pub fn catchUp(self: *Recording, state: *const core.State, wall_ns: i64) CatchUpError!void {
         if (self.engine_scope.last_engine_event > state.ring.last) return error.RecordAheadOfEngine;
         for (self.computers.values()) |s| {
             if (s.last_engine_event > state.ring.last) return error.RecordAheadOfEngine;
         }
         if (state.ring.last == 0) return;
+        // The engine's scope holds every event, each written before the next input was taken:
+        // only the last input's lines can be missing, and the ring holds two inputs' events.
+        if (self.engine_scope.last_engine_event + 1 < state.ring.oldest()) return error.RecordLinesLost;
+        // A computer's scope holds its first event, `computer_added`: once that left the ring, a
+        // scope with no line of an event is one whose lines were taken.
+        for (state.computers.constSlice()) |*c| {
+            const scope = self.computers.get(@backingInt(c.id));
+            const holds_lines = if (scope) |s| s.last_engine_event != 0 else false;
+            if (!holds_lines and !ringHoldsAdded(state, c.id)) return error.RecordLinesLost;
+        }
         var seq = state.ring.oldest();
         // An input's events are written together: start at the first event of an input.
         while (seq <= state.ring.last) {
@@ -276,6 +288,19 @@ pub const Recording = struct {
         };
     }
 };
+
+/// Whether the ring still holds the event that added `computer`.
+fn ringHoldsAdded(state: *const core.State, computer: api.ComputerId) bool {
+    var seq = state.ring.oldest();
+    while (seq <= state.ring.last) : (seq += 1) {
+        const r = state.ring.get(seq) orelse continue;
+        switch (r.event) {
+            .computer_added => |e| if (e.computer == computer) return true,
+            .session_registered, .session_evicted, .call_refused, .computer_state, .computer_dropped, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished => {},
+        }
+    }
+    return false;
+}
 
 /// `event` without the label a checkpoint's event carries, copied into `out`: the fault
 /// `Options.unlabelled_catch_up` plants.

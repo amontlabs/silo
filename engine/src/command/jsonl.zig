@@ -48,8 +48,10 @@ fn writeResync(jw: *json.Stringify, rs: *const api.Resync) Error!void {
     try json.write(jw, api.Resync, rs);
 }
 
+/// A string, as `json.writeString` writes every string of the C interface's answers: valid
+/// UTF-8, with nothing a terminal reads as a command, and never an array of numbers.
 fn writeString(jw: *json.Stringify, s: []const u8) Error!void {
-    try jw.write(s);
+    try json.writeString(jw, s, null);
 }
 
 // The lines of `engine follow`, each a case of `table.FollowLine`.
@@ -83,11 +85,11 @@ pub fn errorLine(w: *Writer, name: []const u8, exit: table.Exit, message: []cons
     try jw.objectField("v");
     try jw.write(json.form_version);
     try jw.objectField("error");
-    try jw.write(name);
+    try writeString(&jw, name);
     try jw.objectField("exit");
     try jw.write(@backingInt(exit));
     try jw.objectField("message");
-    try jw.write(message);
+    try writeString(&jw, message);
     try jw.endObject();
     try w.writeAll("\n");
 }

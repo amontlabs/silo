@@ -499,6 +499,25 @@ pub const SimSys = struct {
         removeEntry(self.gpa, &self.nodes.items[dir].disk_entries, name);
     }
 
+    /// Moves a file or a directory from the absolute `from` to the absolute `to`, which must not
+    /// be there, on disk too and over any change to either entry not flushed, as a user who
+    /// moved it would. It stays the same file: a descriptor open on it still reaches it. Not
+    /// counted.
+    pub fn moveDurable(self: *SimSys, from: []const u8, to: []const u8) void {
+        const n = self.resolve(from).?;
+        std.debug.assert(self.resolve(to) == null);
+        const src = self.resolve(std.fs.path.dirnamePosix(from) orelse "/").?;
+        const src_name = std.fs.path.basenamePosix(from);
+        const dst = self.resolve(std.fs.path.dirnamePosix(to) orelse "/").?;
+        const dst_name = std.fs.path.basenamePosix(to);
+        self.settleEntries(src, src_name, .lost);
+        self.settleEntries(dst, dst_name, .lost);
+        removeEntry(self.gpa, &self.nodes.items[src].entries, src_name);
+        removeEntry(self.gpa, &self.nodes.items[src].disk_entries, src_name);
+        self.setEntry(&self.nodes.items[dst].entries, dst_name, n);
+        self.setEntry(&self.nodes.items[dst].disk_entries, dst_name, n);
+    }
+
     // -----------------------------------------------------------------------------------------
     // Inside the machine
     // -----------------------------------------------------------------------------------------
@@ -1757,4 +1776,25 @@ test "a directory read for named files sees which of them it holds, and null for
     sim.fault = .{ .at = sim.op_calls.get(.files_among) + 1, .op = .files_among, .effect = .fail };
     try testing.expectError(error.OpenFailed, s.filesAmong("/d", &names));
     try sim.expectNoLeaks();
+}
+
+test "the new files writeFileAtomic left before their rename are removed, and nothing else" {
+    var sim: SimSys = .init(testing.allocator, .{});
+    defer sim.deinit();
+    sim.mkdirDurable("/d");
+    const s = sim.ops();
+    // What a stop before the rename leaves.
+    sim.fault = .{ .at = 1, .op = .rename, .effect = .torn };
+    try testing.expectError(error.WriteFailed, s.writeFileAtomic("/d", "f", "hello"));
+    sim.restart();
+    const kept = [_][]const u8{ "/d/f.new-1f", "/d/.new-", "/d/.new-1F", "/d/.new-xyz", "/d/.new-0123456789abcdef0", "/d/head" };
+    for (kept) |p| sim.writeDurable(p, "x");
+    try s.removeNewFiles(testing.allocator, "/d");
+    const files = try sim.files(testing.allocator);
+    defer {
+        for (files) |f| testing.allocator.free(f.path);
+        testing.allocator.free(files);
+    }
+    try testing.expectEqual(kept.len, files.len);
+    for (kept) |p| try testing.expect(sim.exists(p));
 }

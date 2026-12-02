@@ -32,7 +32,8 @@ pub const Error = error{
     Quit,
     /// The prompt needs a terminal, and standard input is none.
     NotATerminal,
-    /// The descriptor could not be read, or its terminal could not be set.
+    /// The descriptor could not be read, or its terminal could not be set, or the terminal went
+    /// away before the line ended.
     ReadFailed,
 };
 
@@ -46,7 +47,7 @@ pub const Source = union(enum) {
 
 /// The terminal settings a signal puts back while a prompt reads. Written only while
 /// `restore_fd` is -1, so a handler never reads them half written.
-var restore_settings: c.termios = undefined;
+var restore_settings: sys.Termios = undefined;
 /// The terminal a prompt changed, or -1 when none: stored after `restore_settings`, with release,
 /// and read by a handler with acquire, so a handler that sees it sees the settings whole.
 var restore_fd: std.atomic.Value(sys.Fd) = .init(-1);
@@ -61,7 +62,7 @@ pub fn restoreEcho() void {
     const fd = restore_fd.load(.acquire);
     if (fd < 0) return;
     if (restore_bracketed.load(.acquire)) _ = c.write(fd, bracketed_off, bracketed_off.len);
-    _ = c.tcsetattr(fd, .FLUSH, &restore_settings);
+    _ = sys.tcsetattr(fd, .FLUSH, &restore_settings);
 }
 
 /// Whether `fd` is a terminal, where a value can be typed.
@@ -275,8 +276,8 @@ const Line = struct {
 /// shell. Anything that came after the line refuses it.
 fn readTyped(buf: *Buffer, fd: sys.Fd, prompt: *std.Io.Writer, name: []const u8) (Error || error{WriteFailed})!usize {
     errdefer std.crypto.secureZero(u8, buf);
-    var settings: c.termios = undefined;
-    if (c.tcgetattr(fd, &settings) != 0) return error.ReadFailed;
+    var settings: sys.Termios = undefined;
+    if (sys.tcgetattr(fd, &settings) != 0) return error.ReadFailed;
     var quiet = settings;
     quiet.lflag.ECHO = false;
     quiet.lflag.ECHONL = false;
@@ -301,10 +302,10 @@ fn readTyped(buf: *Buffer, fd: sys.Fd, prompt: *std.Io.Writer, name: []const u8)
             };
             restore_bracketed.store(false, .release);
         }
-        _ = c.tcsetattr(fd, .FLUSH, &settings);
+        _ = sys.tcsetattr(fd, .FLUSH, &settings);
         restore_fd.store(-1, .release);
     }
-    if (c.tcsetattr(fd, .FLUSH, &quiet) != 0) return error.ReadFailed;
+    if (sys.tcsetattr(fd, .FLUSH, &quiet) != 0) return error.ReadFailed;
     // Armed before the first write and cleared after the last, so a signal in either window still
     // turns paste marking off (a second off sequence is harmless). A terminal that cannot be
     // written to is read without paste marks.
@@ -343,7 +344,10 @@ fn readTyped(buf: *Buffer, fd: sys.Fd, prompt: *std.Io.Writer, name: []const u8)
         .newline_in_paste => return error.MoreThanOneLine,
         .interrupted => return error.Interrupted,
         .quit => return error.Quit,
-        .typing, .ended => {},
+        // The terminal went away before the line ended: what was typed so far is no value
+        // anyone confirmed.
+        .typing => return error.ReadFailed,
+        .ended => {},
     }
     if (line.too_long) return error.TooLong;
     return line.got;
