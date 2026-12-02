@@ -7,6 +7,12 @@
 #
 # Defaults: deadlock checking on, -cleanup, -difftrace, -coverage 1, -workers auto,
 # sandbox-safe temp dir ($ATELIER_TMP or /tmp), and a zero-dead-actions gate on passing runs.
+# A run in which TLC reported an error fails even when TLC exits 0, as it does under -continue.
+#
+# The gate needs the spec's actions named in its .cfg (SPEC.cfg, or the file given to -config), on a
+# line TLC reads as a comment:
+#
+#   \* ACTIONS: Inc Reset Send
 
 set -uo pipefail
 
@@ -87,15 +93,90 @@ EOF
   exit 1
 }
 
-dead_actions_in() {
-  # Reads the last coverage block TLC printed and returns any action with 0 total transitions.
-  # TLC 2.19 format: `<ActionName line X, col Y to ...>: <distinct>:<total>`
+# coverage_block LOG: the last coverage block TLC printed in LOG.
+# TLC 2.19 format: `<ActionName line X, col Y to ...>: <distinct>:<total>`, then lines for its parts.
+coverage_block() {
   awk '
     /^The coverage statistics / { block = ""; in_block = 1; next }
     /^End of statistics\./ { in_block = 0; next }
     in_block { block = block $0 "\n" }
     END { printf "%s", block }
-  ' "$1" | grep -E '^<[^>]+>: [0-9]+:0$' || true
+  ' "$1"
+}
+
+dead_actions_in() {
+  # Returns any action of the last coverage block with 0 total transitions.
+  coverage_block "$1" | grep -E '^<[^>]+>: [0-9]+:0$' || true
+}
+
+# declared_actions CFG: the names on each line of CFG that starts with `\* ACTIONS:`, one per line.
+# A carriage return is dropped first, so a .cfg saved with CRLF line ends reads the same.
+declared_actions() {
+  tr -d '\r' <"$1" | sed -nE 's/^[[:space:]]*\\\*[[:space:]]*ACTIONS:(.*)$/\1/p' | tr -s ', \t' '\n\n\n' | sed '/^$/d'
+}
+
+# config_of ARG...: the .cfg TLC reads for these arguments: the one -config names, else the spec's
+# own: the last argument that ends in .tla, or the last argument, with .tla replaced by .cfg.
+config_of() {
+  local config="" prev="" spec="" last=""
+  for arg in "$@"; do
+    [ "$prev" = "-config" ] && config=$arg
+    case "$arg" in *.tla) spec=$arg ;; esac
+    prev=$arg
+    last=$arg
+  done
+  if [ -z "$config" ]; then
+    config="${spec:-$last}"
+    config="${config%.tla}.cfg"
+  elif [ ! -e "$config" ] && [ -e "$config.cfg" ]; then
+    config="$config.cfg"
+  fi
+  printf '%s\n' "$config"
+}
+
+# gate LOG CFG: the zero-dead-actions gate on a run TLC passed. TLC reports only the actions it
+# instantiated: `\E m \in S : Send(m)` with S empty gives no action, so Send is left out of the
+# report and nothing in it shows that Send never fired. It also gives one line per INSTANCE, named
+# after one of its actions (`S!Step`), so the other actions reached through it never show. The gate
+# fails unless TLC printed a coverage report, CFG names the spec's actions (`\* ACTIONS: A B C`,
+# `S!Step` for one reached through `S == INSTANCE M`), each of them is in the report, and no action
+# in the report fired zero times.
+gate() {
+  local log=$1 cfg=$2 block dead name names=() bad=() missing=() status=0
+  if ! grep -q '^The coverage statistics ' "$log"; then
+    echo "tlc: TLC printed no coverage report, so no action can be shown to have fired" >&2
+    return 1
+  fi
+  block=$(coverage_block "$log")
+  dead=$(dead_actions_in "$log")
+  if [ -n "$dead" ]; then
+    echo "tlc: dead actions found (0 transitions fired); a vacuous check does not count:" >&2
+    printf '%s\n' "$dead" >&2
+    status=1
+  fi
+  if [ -r "$cfg" ]; then
+    while IFS= read -r name; do names+=("$name"); done < <(declared_actions "$cfg")
+  fi
+  if [ "${#names[@]}" -eq 0 ]; then
+    echo "tlc: $cfg names no actions. Name every action of the spec's next-state relation, read from the spec and not from TLC's report, on a line '\\* ACTIONS: A B C': TLC leaves an action it never instantiated, such as one under \\E over an empty set, out of its report" >&2
+    return 1
+  fi
+  for name in "${names[@]}"; do
+    if ! [[ $name =~ ^[A-Za-z0-9_]+(![A-Za-z0-9_]+)*$ ]]; then
+      bad+=("$name")
+    elif ! printf '%s\n' "$block" | grep -qE "^<$name line [0-9]+, col [0-9]+ to line [0-9]+, col [0-9]+ of module [^>]+>: [0-9]+:[0-9]+\$"; then
+      missing+=("$name")
+    fi
+  done
+  if [ "${#bad[@]}" -gt 0 ]; then
+    echo "tlc: $cfg names what is not an action's name: ${bad[*]}" >&2
+    status=1
+  fi
+  if [ "${#missing[@]}" -gt 0 ]; then
+    echo "tlc: actions named in $cfg are not in TLC's coverage report, so they cannot be shown to have fired: TLC never instantiated them (an \\E over an empty set), TLC folded them into another action of the same INSTANCE (define them in the spec or in a module it EXTENDS), or they are not actions of the next-state relation: ${missing[*]}" >&2
+    status=1
+  fi
+  return "$status"
 }
 
 run_tlc() {
@@ -143,14 +224,16 @@ run_tlc() {
     return "$status"
   fi
 
-  if [ "$allow_dead" -eq 0 ] && [ "$has_help" -eq 0 ] && grep -q '^The coverage statistics ' "$log"; then
-    local dead
-    dead=$(dead_actions_in "$log")
-    if [ -n "$dead" ]; then
-      echo "tlc: dead actions found (0 transitions fired); a vacuous check does not count:" >&2
-      printf '%s\n' "$dead" >&2
-      return 1
-    fi
+  # Under -continue, TLC goes on past a violated invariant, prints it and exits 0. TLC starts each
+  # error it reports with "Error: "; a spec's own Print and PrintT output is quoted, so no line it
+  # prints starts so.
+  if grep -q '^Error: ' "$log"; then
+    echo "tlc: TLC reported an error and still exited 0, as it does under -continue after a violated invariant; the run does not pass" >&2
+    return 1
+  fi
+
+  if [ "$allow_dead" -eq 0 ] && [ "$has_help" -eq 0 ]; then
+    gate "$log" "$(config_of "${args[@]}")" || return 1
   fi
   return 0
 }
@@ -177,12 +260,33 @@ Liveness == []<>(x = 0)
 EOF
   cat >"$workdir/Clean.cfg" <<'EOF'
 SPECIFICATION Spec
+\* ACTIONS: Inc, Reset
 INVARIANT TypeOK
 PROPERTY Liveness
 EOF
   "$0" "$workdir/Clean.tla" >/dev/null 2>&1 || die "selfcheck: clean spec failed"
 
-  # 2. Dead action: must be refused by the zero-dead-actions gate.
+  # refused_by_gate SPEC MESSAGE [TLC-OPTION...]: TLC passes SPEC and the gate refuses it with MESSAGE.
+  refused_by_gate() {
+    local spec=$1 message=$2
+    shift 2
+    if "$0" "$@" "$workdir/$spec.tla" >/dev/null 2>"$workdir/$spec.err"; then
+      die "selfcheck: $spec was not refused"
+    fi
+    grep -q "$message" "$workdir/$spec.err" || die "selfcheck: $spec was refused, but not by the gate ($message): $(tail -n 3 "$workdir/$spec.err")"
+  }
+
+  # 2. A spec whose configuration names no actions: the gate cannot tell an action TLC never
+  # instantiated, so it refuses the run. The configuration is given with -config.
+  cat >"$workdir/Unnamed.cfg" <<'EOF'
+SPECIFICATION Spec
+INVARIANT TypeOK
+EOF
+  cp "$workdir/Clean.tla" "$workdir/Unnamed.tla"
+  sed -i.orig 's/MODULE Clean/MODULE Unnamed/' "$workdir/Unnamed.tla"
+  refused_by_gate Unnamed 'names no actions' -config "$workdir/Unnamed.cfg"
+
+  # 3. Dead action: must be refused by the zero-dead-actions gate.
   cat >"$workdir/Dead.tla" <<'EOF'
 ---- MODULE Dead ----
 EXTENDS Naturals
@@ -198,13 +302,66 @@ TypeOK == x \in 0..2
 EOF
   cat >"$workdir/Dead.cfg" <<'EOF'
 SPECIFICATION Spec
+\* ACTIONS: Inc Reset Never
 INVARIANT TypeOK
 EOF
-  if "$0" "$workdir/Dead.tla" >/dev/null 2>&1; then
-    die "selfcheck: dead action was not refused"
-  fi
+  refused_by_gate Dead 'dead actions found'
 
-  # 3. Planted safety violation: must fail.
+  # 4. An action TLC never instantiated, under \E over an empty set: absent from TLC's report, and
+  # refused because the configuration names it.
+  cat >"$workdir/EmptyDomain.tla" <<'EOF'
+---- MODULE EmptyDomain ----
+EXTENDS Naturals
+CONSTANT Msgs
+VARIABLE x
+Init == x = 0
+Inc == x < 2 /\ x' = x + 1
+Reset == x = 2 /\ x' = 0
+Send(m) == x' = m
+Next == Inc \/ Reset \/ \E m \in Msgs : Send(m)
+Spec == Init /\ [][Next]_x /\ WF_x(Next)
+TypeOK == x \in 0..2
+====
+EOF
+  cat >"$workdir/EmptyDomain.cfg" <<'EOF'
+SPECIFICATION Spec
+\* ACTIONS: Inc Reset Send
+CONSTANT Msgs = {}
+INVARIANT TypeOK
+EOF
+  refused_by_gate EmptyDomain 'not in TLC.s coverage report.*: Send$'
+
+  # 5. An action reached through INSTANCE that never fires: TLC gives the instance one line, named
+  # after one of its actions, so S!Back is not in the report. Refused because the configuration
+  # names it; S!Step, named as TLC names it, is found.
+  cat >"$workdir/Counter.tla" <<'EOF'
+---- MODULE Counter ----
+EXTENDS Naturals
+VARIABLE x
+Step == x < 2 /\ x' = x + 1
+Back == x = 3 /\ x' = 0
+====
+EOF
+  cat >"$workdir/Instanced.tla" <<'EOF'
+---- MODULE Instanced ----
+EXTENDS Naturals
+VARIABLE x
+S == INSTANCE Counter
+Init == x = 0
+Reset == x = 2 /\ x' = 0
+Next == S!Step \/ S!Back \/ Reset
+Spec == Init /\ [][Next]_x
+TypeOK == x \in 0..2
+====
+EOF
+  cat >"$workdir/Instanced.cfg" <<'EOF'
+SPECIFICATION Spec
+\* ACTIONS: S!Step S!Back Reset
+INVARIANT TypeOK
+EOF
+  refused_by_gate Instanced 'not in TLC.s coverage report.*: S!Back$'
+
+  # 6. Planted safety violation: must fail.
   cat >"$workdir/BadSafety.tla" <<'EOF'
 ---- MODULE BadSafety ----
 EXTENDS Naturals
@@ -225,7 +382,18 @@ EOF
     die "selfcheck: planted safety violation was not caught"
   fi
 
-  # 4. Planted liveness cycle (livelock): must fail.
+  # 6b. The same violation under -continue, with every action named and firing: TLC goes on past the
+  # violated invariant, prints it, and exits 0. Refused because TLC reported an error.
+  cp "$workdir/BadSafety.tla" "$workdir/Continued.tla"
+  sed -i.orig 's/MODULE BadSafety/MODULE Continued/' "$workdir/Continued.tla"
+  cat >"$workdir/Continued.cfg" <<'EOF'
+SPECIFICATION Spec
+\* ACTIONS: Inc Reset
+INVARIANT TypeOK
+EOF
+  refused_by_gate Continued 'TLC reported an error' -continue
+
+  # 7. Planted liveness cycle (livelock): must fail.
   cat >"$workdir/Livelock.tla" <<'EOF'
 ---- MODULE Livelock ----
 EXTENDS Naturals
@@ -249,7 +417,7 @@ EOF
     die "selfcheck: planted livelock cycle was not caught"
   fi
 
-  echo "tlc selfcheck: ok (clean passed; dead action, safety violation and livelock caught)"
+  echo "tlc selfcheck: ok (clean passed; unnamed actions, dead action, action never instantiated, dead action through INSTANCE, safety violation, safety violation under -continue and livelock caught)"
 }
 
 if [ "${1:-}" = "--selfcheck" ]; then

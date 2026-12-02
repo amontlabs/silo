@@ -64,8 +64,12 @@ A trial counts only when every item below holds:
    message drop, repeat or reorder are explicit transitions.
 3. **Safety, temporal liveness and deadlocks pass.** At least one safety invariant and one
    temporal liveness property (under fairness) pass TLC with deadlock checking on.
-4. **Zero dead actions.** `tools/tla/tlc` checks TLC's `-coverage 1` report and fails when any
-   action fired zero times.
+4. **Zero dead actions.** The `.cfg` names every action of the next-state relation, read from
+   the spec, on a line `\* ACTIONS: A B C`. `tools/tla/tlc` checks TLC's `-coverage 1` report and
+   fails when any action fired zero times, or when an action named there is not in the report:
+   TLC leaves out an action it never instantiated, such as one under `\E` over an empty set. TLC
+   also gives an `INSTANCE` one line, named after one of its actions (`S!Step`), so the trial
+   defines its actions in the spec or in a module it `EXTENDS`.
 5. **One planted fault is caught.** Break a guard or invariant on purpose once and confirm TLC
    prints a counterexample trace (`check-must-catch-a-fault`).
 

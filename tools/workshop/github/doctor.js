@@ -1,7 +1,8 @@
 // `workshop doctor`: where each credential comes from (never a value), whether the App is public and
-// installed, its permissions (Issues write), whether the labels the site sets exist, and entries named by several issues.
+// installed, its permissions (Issues write, and nothing beyond Metadata read), whether the labels the site sets exist,
+// and entries named by several issues.
 import { lookup } from './credentials.js';
-import { CREDENTIAL_NAMES } from './names.js';
+import { APP_PERMISSIONS, CREDENTIAL_NAMES } from './names.js';
 import { ENTRY_LABEL, SET_LABELS } from '../model/names.js';
 import { issuesByEntry, readEntryMarker } from '../model/markers.js';
 
@@ -36,6 +37,12 @@ export async function doctor({ deps, gh, credentials }) {
   report.installed = true;
   report.permissions = gh.installation.permissions ?? {};
   if (report.permissions?.issues !== 'write') report.problems.push('the App cannot write issues');
+  // Issues write and Metadata read are all the App needs; anything more, such as Contents write, is
+  // a power the site's server would hold with the App's key.
+  const extra = Object.entries(report.permissions ?? {}).filter(([name]) => !Object.hasOwn(APP_PERMISSIONS, name));
+  if (extra.length) {
+    report.problems.push(`the App holds more than Issues write and Metadata read: ${extra.map(([name, level]) => `${name} ${level}`).join(', ')}. Remove it in the App settings (Permissions), then accept the change on the installation`);
+  }
   const existing = new Set((await gh.paginate(gh.repoPath('/labels'))).map((label) => String(label.name).toLowerCase()));
   report.labels = Object.fromEntries(SET_LABELS.map((label) => [label.name, existing.has(label.name.toLowerCase())]));
   const missing = SET_LABELS.filter((label) => !report.labels?.[label.name]).map((label) => label.name);

@@ -186,3 +186,32 @@ export function ownerRuled(steps) {
   });
   return ids;
 }
+
+/**
+ * The ids of the entries whose file, in one of the texts it ever held (`readVersions`), had a
+ * verdict that `keep` accepts. The order of the versions does not matter, so a verdict that only a
+ * merged branch held counts like any other.
+ * @param {{ path: string, text: string }[]} versions @param {(value: any) => boolean} keep @returns {Set<string>}
+ */
+function verdictIds(versions, keep) {
+  /** @type {Set<string>} */
+  const ids = new Set();
+  for (const { path, text } of versions ?? []) {
+    const info = entryPath(path);
+    const value = info && !info.notes ? parse(text) : null;
+    if (value && verdictOf(value) !== null && keep(value)) ids.add(/** @type {any} */ (info).id);
+  }
+  return ids;
+}
+
+/**
+ * The ids of the entries the owner ruled on: a text of their file held a verdict whose `by` is not
+ * `agents`. @param {{ path: string, text: string }[]} versions @returns {Set<string>}
+ */
+export const ownerVerdicts = (versions) => verdictIds(versions, (value) => value.by !== 'agents');
+
+/**
+ * The ids of the entries that were ever decided: a text of their file held a verdict, the owner's
+ * or the agents'. A decided entry stays in the plan. @param {{ path: string, text: string }[]} versions @returns {Set<string>}
+ */
+export const decidedVerdicts = (versions) => verdictIds(versions, () => true);
