@@ -71,9 +71,11 @@ import Testing
     /// A drag that would open nothing yet shows the receipt open, never the computer live.
     @Test func aDragThatOpensNothingShowsTheOpenReceipt() {
         let scope = ComputerScope.receipt(ReceiptSpan(endingAt: 3))
-        let nothing = SpineDrag(kind: .sweep(fixed: -1), region: SpineRegion(start: -1, end: -1), grip: .end, preview: nil)
+        let line = Self.line(base: 9).signature
+        let nothing = SpineDrag(kind: .sweep(fixed: -1), takenOn: line, region: SpineRegion(start: -1, end: -1), grip: .end, preview: nil)
         #expect(SpineDrag.shown(nothing, scope: scope) == scope)
-        let some = SpineDrag(kind: .sweep(fixed: 0), region: SpineRegion(start: 0, end: 1), grip: .end, preview: ReceiptSpan(from: 1, to: 2))
+        let some = SpineDrag(
+            kind: .sweep(fixed: 0), takenOn: line, region: SpineRegion(start: 0, end: 1), grip: .end, preview: ReceiptSpan(from: 1, to: 2))
         #expect(SpineDrag.shown(some, scope: scope) == .receipt(ReceiptSpan(from: 1, to: 2)))
         #expect(SpineDrag.shown(nil, scope: scope) == scope)
     }

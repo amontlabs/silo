@@ -1,5 +1,6 @@
 import CoreGraphics
 import SiloAppCore
+import SiloClient
 import SwiftUI
 import Testing
 
@@ -281,5 +282,284 @@ struct SwitcherCursorTests {
     @Test func aStaleCursorMovesFromTheEnds() {
         #expect(SwitcherCursor.move(.computer(99), delta: 1, in: Self.ids) == .computer(10))
         #expect(SwitcherCursor.move(.computer(99), delta: -1, in: Self.ids) == .newComputer)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// A drag on the checkpoint line
+// ---------------------------------------------------------------------------------------------
+
+@MainActor
+struct SpineDragTests {
+    static func line(_ ids: [UInt64], width: CGFloat = 600, base: UInt64? = nil) -> SpineLine {
+        var parent: UInt64? = base
+        let checkpoints = ids.map { id in
+            defer { parent = id }
+            return WorkspaceReviewTests.checkpoint(id, parent: parent)
+        }
+        return SpineLine(layout: SpineLayout(width: width, count: checkpoints.count, origin: base), checkpoints: checkpoints, base: base)
+    }
+
+    /// A sweep from the first node to the third, on the line it was taken on.
+    static func sweep(on line: SpineLine) throws -> SpineDrag {
+        var drag = try #require(SpineDrag.begin(at: line.x(0), on: line, open: nil, scope: .live))
+        drag.move(to: 2, on: line, scope: .live)
+        return drag
+    }
+
+    @Test func letGoOnTheSameLineOpensTheCheckpointsItSwept() throws {
+        let line = Self.line([1, 2, 3, 4])
+        let drag = try Self.sweep(on: line)
+        #expect(drag.preview == ReceiptSpan(from: 1, to: 3))
+        #expect(drag.opening(on: line, offBy: 0, scope: .live) == ReceiptSpan(from: 1, to: 3))
+        // Far above or below the line it opens nothing, and nor does the receipt already open.
+        #expect(drag.opening(on: line, offBy: SpineLayout.dragBand + 1, scope: .live) == nil)
+        #expect(drag.opening(on: line, offBy: 0, scope: .receipt(ReceiptSpan(from: 1, to: 3))) == nil)
+    }
+
+    /// Positions name other checkpoints once the line changes: a checkpoint taken, one gone, or
+    /// a new history. Letting go then opens nothing.
+    @Test(arguments: [[1, 2, 3, 4, 5], [2, 3, 4], [11, 12, 13, 14]] as [[UInt64]])
+    func aLineChangedUnderTheDragOpensNothing(_ changed: [UInt64]) throws {
+        let line = Self.line([1, 2, 3, 4])
+        var drag = try Self.sweep(on: line)
+        let now = Self.line(changed)
+        #expect(drag.opening(on: now, offBy: 0, scope: .live) == nil)
+        drag.follow(now)
+        #expect(drag.isCancelled)
+        #expect(!drag.isHeld)
+        // Moved on the new line, it stays let go of.
+        drag.move(to: 1, on: now, scope: .live)
+        #expect(drag.opening(on: now, offBy: 0, scope: .live) == nil)
+        #expect(drag.opening(on: line, offBy: 0, scope: .live) == nil)
+    }
+
+    /// Fewer nodes fit: the first shown moves, and a slide would count the nodes passed from
+    /// another place.
+    @Test func aLineThatShowsOtherNodesCancelsTheDrag() throws {
+        let ids = Array(1...20) as [UInt64]
+        let wide = Self.line(ids, width: 900)
+        let narrow = Self.line(ids, width: 200)
+        #expect(wide.layout.firstShown != narrow.layout.firstShown)
+        var drag = try #require(SpineDrag.begin(at: wide.x(18), on: wide, open: nil, scope: .live))
+        drag.move(to: 19, on: wide, scope: .live)
+        drag.follow(narrow)
+        #expect(drag.isCancelled)
+        #expect(drag.opening(on: narrow, offBy: 0, scope: .live) == nil)
+    }
+
+    @Test func theSameLineKeepsTheDrag() throws {
+        let line = Self.line([1, 2, 3, 4])
+        var drag = try Self.sweep(on: line)
+        drag.follow(Self.line([1, 2, 3, 4]))
+        #expect(!drag.isCancelled)
+        #expect(drag.opening(on: line, offBy: 0, scope: .live) == ReceiptSpan(from: 1, to: 3))
+    }
+
+    /// Escape lets go of the drag: what it would open is no longer shown, and letting go of the
+    /// pointer afterwards opens nothing, wherever it ends.
+    @Test func escapeCancelsTheDrag() throws {
+        let line = Self.line([1, 2, 3, 4])
+        var drag = try Self.sweep(on: line)
+        drag.cancel()
+        #expect(drag.isCancelled)
+        #expect(!drag.isHeld)
+        #expect(SpineDrag.shown(drag.isHeld ? drag : nil, scope: .live) == .live)
+        drag.move(to: 3, on: line, scope: .live)
+        #expect(drag.opening(on: line, offBy: 0, scope: .live) == nil)
+        #expect(SpineDrag.cancels(keyCode: 53))
+        #expect(!SpineDrag.cancels(keyCode: 36))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Exporting a receipt to a file, and which copy shows "Copied"
+// ---------------------------------------------------------------------------------------------
+
+struct ReceiptExportTests {
+    let first = ReceiptKey.receipt(1)
+    let second = ReceiptKey.receipt(2)
+
+    /// One file at a time: from the save panel to the end of the write, a second export is
+    /// refused.
+    @Test func aSecondExportWaitsForTheFirst() throws {
+        var export = ReceiptExport()
+        let chosen = export.choose(first)
+        let round = try #require(chosen)
+        #expect(export.isBusy)
+        let whileChoosing = export.choose(first)
+        #expect(whileChoosing == nil)
+        let began = export.begin(first, round: round)
+        #expect(began)
+        #expect(export.phase == .exporting(first, round: round))
+        let whileWriting = export.choose(second)
+        #expect(whileWriting == nil)
+        let finished = export.finish(first, round: round)
+        #expect(finished)
+        #expect(export.phase == .idle)
+        let again = export.choose(first)
+        #expect(again != nil)
+    }
+
+    @Test func aSavePanelClosedWithoutAFileFreesTheExport() throws {
+        var export = ReceiptExport()
+        let chosen = export.choose(first)
+        let round = try #require(chosen)
+        export.dismiss(round: round)
+        #expect(export.phase == .idle)
+        let began = export.begin(first, round: round)
+        #expect(!began)
+    }
+
+    /// The strip moved to another receipt, or the history changed, while a file was chosen or
+    /// written: the old round neither starts nor ends anything.
+    @Test func aStaleRoundTouchesNothing() throws {
+        var export = ReceiptExport()
+        let oldChosen = export.choose(first)
+        let old = try #require(oldChosen)
+        export.reset()
+        let staleBegin = export.begin(first, round: old)
+        #expect(!staleBegin)
+        let newChosen = export.choose(second)
+        let new = try #require(newChosen)
+        let staleBeginAgain = export.begin(first, round: old)
+        let staleFinish = export.finish(first, round: old)
+        #expect(!staleBeginAgain && !staleFinish)
+        export.dismiss(round: old)
+        #expect(export.phase == .choosing(second, round: new))
+        let began = export.begin(second, round: new)
+        #expect(began)
+        export.reset()
+        let lateFinish = export.finish(second, round: new)
+        #expect(!lateFinish)
+        #expect(export.phase == .idle)
+    }
+
+    /// Copy JSONL says it copied JSONL; the Markdown Copy button says "Copied" only for Markdown.
+    @Test func aJSONLCopyNeverMarksTheMarkdownCopy() throws {
+        var copy = ReceiptCopy()
+        let begun = copy.begin(first, format: .jsonl)
+        let round = try #require(begun)
+        #expect(copy.isCopying(.jsonl))
+        #expect(!copy.isCopying(.markdown))
+        let second = copy.begin(first, format: .markdown)
+        #expect(second == nil)
+        copy.deliver("{}", key: first, round: round, cancelled: false) { _ in }
+        #expect(copy.showsCopied(.jsonl))
+        #expect(!copy.showsCopied(.markdown))
+        copy.settle(round: round)
+        let markdownBegun = copy.begin(first, format: .markdown)
+        let markdown = try #require(markdownBegun)
+        copy.deliver("# Receipt", key: first, round: markdown, cancelled: false) { _ in }
+        #expect(copy.showsCopied(.markdown))
+        #expect(!copy.showsCopied(.jsonl))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The Secrets panel's inline form and confirmation
+// ---------------------------------------------------------------------------------------------
+
+struct SecretsInlineModeTests {
+    @Test func openingTheFormClosesADeleteConfirmation() {
+        var mode = SecretsInlineMode.confirmingDelete(7)
+        mode.toggleAdd()
+        #expect(mode == .adding)
+        #expect(mode.confirmingDelete == nil)
+        mode.toggleAdd()
+        #expect(mode == .none)
+    }
+
+    @Test func confirmingADeleteClosesTheForm() {
+        var mode = SecretsInlineMode.adding
+        mode.toggleDelete(7)
+        #expect(mode == .confirmingDelete(7))
+        #expect(!mode.isAdding)
+        mode.toggleDelete(8)
+        #expect(mode == .confirmingDelete(8))
+        mode.toggleDelete(8)
+        #expect(mode == .none)
+    }
+
+    /// Escape closes what is open, then the panel.
+    @Test func escapeStepsBackOneThingAtATime() {
+        var mode = SecretsInlineMode.confirmingDelete(7)
+        var steps: [SecretsInlineMode.EscapeStep] = []
+        steps.append(mode.escape())
+        #expect(mode == .none)
+        mode = .adding
+        steps.append(mode.escape())
+        #expect(mode == .none)
+        steps.append(mode.escape())
+        #expect(mode == .none)
+        #expect(steps == [.cancelDelete, .cancelAdd, .close])
+    }
+
+    /// A confirmation goes with its secret, and with the history it was asked in; the form stays.
+    @Test func aConfirmationGoesWithItsSecretOrHistory() {
+        var mode = SecretsInlineMode.confirmingDelete(7)
+        mode.cancelDelete(of: 8)
+        #expect(mode == .confirmingDelete(7))
+        mode.keepOnly(secrets: [7, 9])
+        #expect(mode == .confirmingDelete(7))
+        mode.keepOnly(secrets: [9])
+        #expect(mode == .none)
+        mode = .confirmingDelete(9)
+        mode.historyChanged()
+        #expect(mode == .none)
+        mode = .adding
+        mode.keepOnly(secrets: [])
+        mode.historyChanged()
+        mode.cancelDelete(of: 9)
+        #expect(mode == .adding)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// What a view says when it holds nothing, or not yet
+// ---------------------------------------------------------------------------------------------
+
+@MainActor
+struct EmptyStateTests {
+    /// The badge of the computer's settings says "Now" only while the engine is followed;
+    /// reading its state again is not being offline.
+    @Test func settingsSayWhereTheConnectionStands() {
+        #expect(SettingsFreshness(.live) == .now)
+        #expect(SettingsFreshness(.syncing) == .reading)
+        #expect(SettingsFreshness(.resyncing(reason: .gap)) == .reading)
+        #expect(SettingsFreshness(.disconnected(lastError: nil)) == .offline)
+        #expect(SettingsFreshness.now.title == "Now")
+        #expect(SettingsFreshness.reading.title != "Offline")
+        for freshness in [SettingsFreshness.now, .reading, .offline] {
+            #expect(freshness.help.split(separator: " ").count <= 6)
+        }
+    }
+
+    @Test func historyNeverSaysEmptyWhileItMayLackEntries() {
+        #expect(HistoryEmptyState(reading: true, filtered: true, partial: true) == .reading)
+        #expect(HistoryEmptyState(reading: false, filtered: true, partial: true) == .filteredPartial)
+        #expect(HistoryEmptyState(reading: false, filtered: true, partial: false) == .noMatch)
+        #expect(HistoryEmptyState(reading: false, filtered: false, partial: true) == .partial)
+        #expect(HistoryEmptyState(reading: false, filtered: false, partial: false) == .none)
+        #expect(HistoryEmptyState.partial.text != HistoryEmptyState.none.text)
+        #expect(HistoryEmptyState.filteredPartial.text != HistoryEmptyState.noMatch.text)
+    }
+
+    @Test func jumpToSaysWhichCheckpointsItCouldNotSearch() {
+        #expect(JumpToPalette.nothingMatches(reading: 0, failed: 0) == "Nothing matches.")
+        #expect(JumpToPalette.nothingMatches(reading: 2, failed: 0).hasPrefix("No match yet."))
+        #expect(JumpToPalette.nothingMatches(reading: 2, failed: 0).contains("2 computers"))
+        #expect(JumpToPalette.nothingMatches(reading: 1, failed: 0).contains("1 computer "))
+        #expect(JumpToPalette.nothingMatches(reading: 0, failed: 1).hasPrefix("Nothing matches."))
+        #expect(JumpToPalette.nothingMatches(reading: 0, failed: 1).contains("could not be read"))
+        let both = JumpToPalette.nothingMatches(reading: 1, failed: 3)
+        #expect(both.hasPrefix("No match yet.") && both.contains("still being read") && both.contains("could not be read"))
+    }
+
+    @Test func aDisconnectedEngineStopsEveryBusyMark() {
+        #expect(!ConnectionState.disconnected(lastError: nil).isConnected)
+        #expect(ConnectionState.live.isConnected)
+        #expect(ConnectionState.syncing.isConnected)
+        #expect(ConnectionState.resyncing(reason: .reconnected).isConnected)
     }
 }

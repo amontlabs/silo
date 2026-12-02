@@ -757,7 +757,7 @@ private struct ShellBanners: View {
             }
             if let first = unknown.first {
                 // While disconnected nothing is being read, so nothing turns.
-                ShellBanner(busy: !isDisconnected) {
+                ShellBanner(busy: store.connectionState.isConnected) {
                     Text(Self.unknownText(first, more: unknown.count - 1, store: store))
                 }
                 .transition(.opacity)
@@ -769,11 +769,6 @@ private struct ShellBanners: View {
 
     private var unknown: [PendingAction] {
         store.pendingActions.filter(\.isUnknown)
-    }
-
-    private var isDisconnected: Bool {
-        if case .disconnected = store.connectionState { return true }
-        return false
     }
 
     /// A resync for an unknown outcome is already said by the band that names the action, so
@@ -798,7 +793,7 @@ private struct ConnectionBanner: View {
     let store: SiloStore
 
     var body: some View {
-        let disconnected: Bool = if case .disconnected = store.connectionState { true } else { false }
+        let disconnected = !store.connectionState.isConnected
 
         ShellBanner(busy: !disconnected, connection: disconnected ? .disconnected : nil) {
             Text(store.connectionState.userMessage)

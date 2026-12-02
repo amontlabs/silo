@@ -220,7 +220,7 @@ private struct WorkspaceBusyPill: View {
         if let title {
             let shape = RoundedRectangle(cornerRadius: Metrics.Radius.badge, style: .continuous)
             HStack(spacing: 5) {
-                BusySpinner(size: 9, color: palette.ink2)
+                EngineBusyMark(connected: store.connectionState.isConnected, size: 9, color: palette.ink2)
                 Text(title)
                     .font(.silo(.caption, weight: .medium))
                     .foregroundStyle(palette.ink2)
@@ -757,6 +757,8 @@ private struct ReceiptStrip: View {
     @State private var copy = ReceiptCopy()
     /// The copy under way, cancelled when the strip moves to another receipt or goes away.
     @State private var copyTask: Task<Void, Never>?
+    /// The export to a file being chosen or written.
+    @State private var export = ReceiptExport()
     @Environment(\.palette) private var palette
 
     private var key: ReceiptKey { WorkspaceScoping.receiptKey(computer: computer.id, span: span) }
@@ -790,6 +792,13 @@ private struct ReceiptStrip: View {
                 ReceiptFactsPanel(facts: facts)
                 Hairline()
             }
+            if facts == nil, let problem = problem(state: state) {
+                // The whole message, in place: the strip has room for a few words only.
+                WorkspaceNotice(symbol: problem.symbol, text: problem.text, tone: problem.tone)
+                    .padding(.horizontal, WorkspaceMetrics.gutter - 6)
+                    .background(palette.plane)
+                Hairline()
+            }
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Receipt")
@@ -802,8 +811,9 @@ private struct ReceiptStrip: View {
             showsRestore = false
             showsFork = false
         }
-        .onChange(of: key) { stopCopy() }
-        .onDisappear { stopCopy() }
+        .onChange(of: key) { stopCopyAndExport() }
+        .onChange(of: store.projection?.history) { stopCopyAndExport() }
+        .onDisappear { stopCopyAndExport() }
     }
 
     @ViewBuilder
@@ -831,12 +841,14 @@ private struct ReceiptStrip: View {
                 .help("What Silo saw in this receipt")
                 .fixedSize()
             }
-        } else if let reason = state?.unsupportedReason {
-            statusText(reason, color: palette.ink2)
-        } else if let error = state?.error {
-            statusText(errorText(error), color: palette.crimsonText)
+        } else if state?.unsupportedReason != nil {
+            statusText("Receipt unavailable", color: palette.ink2)
+        } else if state?.error != nil {
+            statusText("Could not read receipt", color: palette.crimsonText)
+        } else if !store.connectionState.isConnected {
+            statusText("Not connected", color: palette.ink2)
         } else if !store.connectionState.isLive {
-            statusText(store.connectionState.userMessage, color: palette.ink2)
+            statusText("Reading Silo's state", color: palette.ink2)
         } else {
             HStack(spacing: 5) {
                 BusySpinner(size: 9, color: palette.ink2)
@@ -852,11 +864,16 @@ private struct ReceiptStrip: View {
             .font(.silo(.small))
             .foregroundStyle(color)
             .lineLimit(1)
-            .help(text)
     }
 
-    private func errorText(_ error: SiloError) -> String {
-        WorkspaceScoping.receiptErrorText(error)
+    /// Why the receipt is not shown, said in full under the strip. Not being connected is the
+    /// window's band to say.
+    private func problem(state: LoadState<ReceiptDetail>?) -> (symbol: String, text: String, tone: WorkspaceNotice.Tone)? {
+        if let reason = state?.unsupportedReason { return ("info.circle", reason, .neutral) }
+        if let error = state?.error {
+            return ("exclamationmark.triangle", WorkspaceScoping.receiptErrorText(error), .alert)
+        }
+        return nil
     }
 
     /// Fork and Restore act on the checkpoint the receipt ends at, so each names it.
@@ -876,17 +893,25 @@ private struct ReceiptStrip: View {
                     RestorePopover(store: store, computer: computer, checkpoint: span.to) { showsRestore = false }
                 }
             ActionButton(
-                title: copy.showsCopied ? "Copied" : "Copy", symbol: copy.showsCopied ? "checkmark" : nil,
-                role: .ghost, size: .compact, isBusy: copy.isCopying
+                title: copy.showsCopied(.markdown) ? "Copied" : "Copy", symbol: copy.showsCopied(.markdown) ? "checkmark" : nil,
+                role: .ghost, size: .compact, isBusy: copy.isCopying(.markdown)
             ) {
                 startCopy(.markdown)
             }
+            .disabled(copy.isCopying && !copy.isCopying(.markdown))
             .help("Copy as Markdown")
             Button {
                 showsExport.toggle()
             } label: {
                 HStack(spacing: 4) {
-                    Text("Export")
+                    if export.isBusy || copy.isCopying(.jsonl) {
+                        BusySpinner(size: 9)
+                    } else if copy.showsCopied(.jsonl) {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 9, weight: .bold))
+                            .accessibilityHidden(true)
+                    }
+                    Text(copy.showsCopied(.jsonl) ? "Copied JSONL" : "Export")
                     Image(systemName: "chevron.down")
                         .font(.system(size: 8, weight: .bold))
                         .accessibilityHidden(true)
@@ -894,7 +919,8 @@ private struct ReceiptStrip: View {
             }
             .buttonStyle(ActionButtonStyle(role: .ghost, compact: true, isOn: showsExport))
             .focusEffectDisabled()
-            .help("Copy or save this receipt")
+            .help(export.isExporting ? "Writing the export" : "Copy or save this receipt")
+            .accessibilityValue(export.isBusy || copy.isCopying(.jsonl) ? "In progress" : "")
             .popover(isPresented: $showsExport, arrowEdge: .bottom) {
                 exportMenu
             }
@@ -910,15 +936,21 @@ private struct ReceiptStrip: View {
             WorkspacePopoverHeader("Receipt \(span.spanText)")
             Button("Copy Markdown") { showsExport = false; startCopy(.markdown) }
                 .workspaceMenuRow()
+                .disabled(copy.isCopying)
             Button("Copy JSONL") { showsExport = false; startCopy(.jsonl) }
                 .workspaceMenuRow()
+                .disabled(copy.isCopying)
             WorkspaceMenuDivider()
+            // One file at a time: these wait until the file being written is done.
             Button("Markdown file…") { showsExport = false; save(.markdown) }
                 .workspaceMenuRow()
+                .disabled(export.isBusy)
             Button("JSONL file…") { showsExport = false; save(.jsonl) }
                 .workspaceMenuRow()
+                .disabled(export.isBusy)
             Button("Receipt bundle folder…") { showsExport = false; save(.bundle) }
                 .workspaceMenuRow()
+                .disabled(export.isBusy)
         }
     }
 
@@ -950,7 +982,7 @@ private struct ReceiptStrip: View {
     /// ends: never for a receipt the strip no longer shows.
     private func startCopy(_ format: ExportFormat) {
         let key = key
-        guard let round = copy.begin(key) else { return }
+        guard let round = copy.begin(key, format: format) else { return }
         let span = span
         let computer = computer.id
         copyTask = Task {
@@ -963,13 +995,21 @@ private struct ReceiptStrip: View {
         }
     }
 
-    private func stopCopy() {
+    /// The strip moved to another receipt or history, or went away: a copy under way is
+    /// cancelled, and an export's late end changes nothing here. A file being written is still
+    /// written: it was asked for, and the store says when it is.
+    private func stopCopyAndExport() {
         copyTask?.cancel()
         copyTask = nil
         copy.reset()
+        export.reset()
     }
 
+    /// Asks where to save the receipt, then has the engine write it there. Nothing starts while
+    /// another export is being chosen or written.
     private func save(_ format: ExportFormat) {
+        let key = key
+        guard let round = export.choose(key) else { return }
         let panel = NSSavePanel()
         panel.canCreateDirectories = true
         panel.isExtensionHidden = false
@@ -982,20 +1022,35 @@ private struct ReceiptStrip: View {
         let span = span
         let computer = computer.id
         let store = store
-        let write: @MainActor (URL) -> Void = { url in
+        let expectedHistory = store.projection?.history
+        let chosen: @MainActor (URL?) -> Void = { url in
+            guard let url else {
+                export.dismiss(round: round)
+                return
+            }
+            // Never export a checkpoint id into a different engine history.
+            guard let expectedHistory, store.projection?.history == expectedHistory else {
+                export.dismiss(round: round)
+                return
+            }
+            // If the strip moved to another computer while the save panel was open, still write
+            // the file the person just chose; the round only tracks this strip's busy mark.
+            let tracksStrip = export.begin(key, round: round)
             Task {
                 _ = await Self.export(span, computer: computer, store: store, format: format, destPath: url.path)
+                if tracksStrip { export.finish(key, round: round) }
             }
         }
-        // A sheet on the window, which leaves the app's other windows usable.
-        if let window = NSApp.keyWindow {
+        // A sheet on the main window, which leaves the app's other windows usable. The Export
+        // popover has just closed, so the key window may not be the main one yet.
+        if let window = SiloMainWindow.current ?? NSApp.keyWindow {
             panel.beginSheetModal(for: window) { response in
                 MainActor.assumeIsolated {
-                    if response == .OK, let url = panel.url { write(url) }
+                    chosen(response == .OK ? panel.url : nil)
                 }
             }
-        } else if panel.runModal() == .OK, let url = panel.url {
-            write(url)
+        } else {
+            chosen(panel.runModal() == .OK ? panel.url : nil)
         }
     }
 }
@@ -1051,8 +1106,8 @@ private struct ReceiptFactRow: View {
     var body: some View {
         let spec = fact.visual
         HStack(spacing: 8) {
-            WorkspaceRailMark(kind: fact.kind, alert: false)
-                .frame(width: WorkspaceRail.width)
+            EpistemicRail(kind: fact.kind, alert: false)
+                .frame(width: EpistemicRailGeometry.width)
             Text(fact.factKind.workspaceTitle)
                 .font(.silo(.caption, weight: .medium))
                 .foregroundStyle(palette.ink2)
@@ -1453,7 +1508,7 @@ struct WorkspaceSpanNotices: View {
             VStack(spacing: 0) {
                 if span.gapCount > 0 {
                     HStack(spacing: 8) {
-                        WorkspaceRailMark(kind: .gap, alert: false)
+                        EpistemicRail(kind: .gap, alert: false)
                             .frame(height: 18)
                         StatusBadge(text: "RECORD GAP", tone: .attention, mono: false)
                         Text("Silo missed part of this span, so this list may be incomplete.")
@@ -1472,7 +1527,7 @@ struct WorkspaceSpanNotices: View {
                         Image(systemName: "scissors")
                             .font(.system(size: 10, weight: .medium))
                             .foregroundStyle(palette.ink3)
-                            .frame(width: WorkspaceRail.width)
+                            .frame(width: EpistemicRailGeometry.width)
                             .accessibilityHidden(true)
                         Text("Older lines are past the \(RecordLog.capacity.formatted())-line window held in memory.")
                             .font(.silo(.small))

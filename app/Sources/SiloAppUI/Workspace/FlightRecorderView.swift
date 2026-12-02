@@ -3,12 +3,6 @@ import SiloAppCore
 import SiloClient
 import SwiftUI
 
-// MARK: - Rails
-
-/// The names the workspace's views give the shared rail of `EpistemicRail.swift`.
-typealias WorkspaceRail = EpistemicRailGeometry
-typealias WorkspaceRailMark = EpistemicRail
-
 /// The badge of a kind that is not a fact: `UNVERIFIED REPORT`, `OPINION`, `RECORD GAP`.
 struct WorkspaceKindBadge: View {
     let spec: EpistemicVisualSpec

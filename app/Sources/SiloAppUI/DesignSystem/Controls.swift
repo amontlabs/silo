@@ -245,6 +245,27 @@ struct BusySpinner: View {
     }
 }
 
+/// Something under way that waits on the engine: the spinner while the app is connected. While
+/// it is not, nothing is being read, so the same place holds a still ellipsis instead of a
+/// spinner that would turn until the app connects again.
+struct EngineBusyMark: View {
+    let connected: Bool
+    var size: CGFloat = 12
+    var color: Color?
+
+    var body: some View {
+        if connected {
+            BusySpinner(size: size, color: color)
+        } else {
+            Image(systemName: "ellipsis")
+                .font(.system(size: size * 0.9, weight: .semibold))
+                .foregroundStyle(color.map { AnyShapeStyle($0) } ?? AnyShapeStyle(.foreground))
+                .frame(width: size, height: size)
+                .accessibilityHidden(true)
+        }
+    }
+}
+
 // MARK: - Buttons
 
 /// The one button of the app.

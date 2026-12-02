@@ -322,7 +322,7 @@ private struct DeckComputerRow: View {
             NetworkModeBadge(mode: computer.networkMode, compact: true)
                 .padding(.trailing, 4)
             if busy {
-                BusySpinner(size: 10, color: palette.ink2)
+                EngineBusyMark(connected: store.connectionState.isConnected, size: 10, color: palette.ink2)
                     .frame(width: Metrics.compactHeight, height: Metrics.compactHeight)
                     .help(computer.state.title)
             } else if store.connectionState.isLive {

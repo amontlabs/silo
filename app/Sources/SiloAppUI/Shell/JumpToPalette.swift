@@ -123,12 +123,14 @@ struct JumpToPalette: View {
     @ViewBuilder
     private func results(_ items: [JumpItem], picked: String?) -> some View {
         if items.isEmpty {
-            Text("Nothing matches.")
+            let reads = checkpointReads
+            Text(Self.nothingMatches(reading: reads.reading, failed: reads.failed))
                 .font(.silo(.body))
                 .foregroundStyle(palette.ink2)
+                .lineLimit(2)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 16)
-                .frame(height: Self.rowHeight + 2 * Self.listPadding)
+                .frame(minHeight: Self.rowHeight + 2 * Self.listPadding)
         } else {
             ScrollViewReader { scroller in
                 ScrollView {
@@ -196,6 +198,36 @@ struct JumpToPalette: View {
             total += score
         }
         return total
+    }
+
+    /// What an empty list says. Checkpoints still being read, or that could not be read, may
+    /// hold a match, so the list says so instead of that nothing matches.
+    static func nothingMatches(reading: Int, failed: Int) -> String {
+        func computers(_ n: Int) -> String { n == 1 ? "1 computer" : "\(n) computers" }
+        var parts: [String] = []
+        if reading > 0 { parts.append("Checkpoints of \(computers(reading)) are still being read.") }
+        if failed > 0 { parts.append("Checkpoints of \(computers(failed)) could not be read.") }
+        guard !parts.isEmpty else { return "Nothing matches." }
+        let lead = reading > 0 ? "No match yet." : "Nothing matches."
+        return ([lead] + parts).joined(separator: " ")
+    }
+
+    /// How many computers' checkpoints Jump to cannot search: still being read, or not read,
+    /// because the read failed or the engine is not connected to read them.
+    private var checkpointReads: (reading: Int, failed: Int) {
+        var reading = 0
+        var failed = 0
+        for computer in store.peerComputers {
+            let state = store.checkpointsByComputer[computer.id]
+            if state?.isLoading == true {
+                reading += 1
+            } else if state?.error != nil || state?.unsupportedReason != nil {
+                failed += 1
+            } else if state?.value == nil, !store.connectionState.isConnected {
+                failed += 1
+            }
+        }
+        return (reading, failed)
     }
 
     // MARK: What it offers

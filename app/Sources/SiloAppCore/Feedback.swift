@@ -41,6 +41,13 @@ public enum ConnectionState: Equatable, Sendable {
 
     public var isLive: Bool { self == .live }
 
+    /// Whether the app holds a connection, live or reading the state. Disconnected, nothing is
+    /// being read, so nothing should turn as if it were.
+    public var isConnected: Bool {
+        if case .disconnected = self { return false }
+        return true
+    }
+
     public var userMessage: String {
         switch self {
         case .disconnected(let error): error?.userMessage ?? UserText.notConnected
