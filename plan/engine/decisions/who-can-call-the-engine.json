@@ -6,8 +6,6 @@
     "engine-own-program",
     "what-an-agent-inside-may-do"
   ],
-  "adds": [
-    "every-call-authenticated"
-  ],
-  "verdict": "take"
+  "verdict": "take",
+  "replaced_by": "who-can-call-the-engine-v2"
 }
