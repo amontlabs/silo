@@ -342,7 +342,7 @@ const Sides = struct {
         s.accounts += 1;
         switch (a) {
             .tool_result => s.tool_results += 1,
-            .messages, .previous_reply, .conversation, .client_tag => {},
+            .messages, .previous_reply, .conversation, .client_tag, .cut => {},
         }
     }
 };
@@ -401,4 +401,206 @@ test "what a decoder holds is fixed: a string of any length passes in pieces" {
     body.plain("\"}\n\n");
     body.finish();
     try testing.expectEqual(@as(u64, 0), body.reply().unread);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Round 2 of the review
+// ---------------------------------------------------------------------------------------------
+
+/// Reads `bytes` as a request of `format`, and says what it turns on past the boundary.
+fn expectTools(format: Format, bytes: []const u8, want: tools.Count) !void {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    const read = try request(format, bytes, &out);
+    try testing.expectEqual(want, read.tools);
+    try testing.expectEqual(want.pastBoundary(), read.toolsPastBoundary());
+}
+
+test "a Chat Completions request for a search model or with plugins reaches past the boundary" {
+    const search = [_][]const u8{ "gpt-5-search-api", "gpt-4o-search-preview", "GPT-4O-Search-Preview", "openai/gpt-5:online", "sonar", "sonar-pro", "perplexity/sonar-deep-research" };
+    for (search) |name| {
+        var buf: [128]u8 = undefined;
+        const doc = try std.fmt.bufPrint(&buf, "{{\"model\":\"{s}\",\"messages\":[]}}", .{name});
+        try expectTools(.openai_chat, doc, .{ .provider = 1 });
+        try expectTools(.openai_responses, doc, .{ .provider = 1 });
+    }
+    // A model written with an escape, and in pieces, is the same model.
+    try expectTools(.openai_chat, "{\"model\":\"sonar\\u002dpro\",\"messages\":[]}", .{ .provider = 1 });
+    for ([_][]const u8{ "gpt-5", "gpt-5-mini", "research-model", "claude-fable-5-2" }) |name| {
+        var buf: [128]u8 = undefined;
+        const doc = try std.fmt.bufPrint(&buf, "{{\"model\":\"{s}\",\"messages\":[]}}", .{name});
+        try expectTools(.openai_chat, doc, .{});
+    }
+    try expectTools(.openai_chat, "{\"model\":\"m\",\"plugins\":[{\"id\":\"web\",\"max_results\":3}]}", .{ .provider = 1 });
+    try expectTools(.openai_chat, "{\"model\":\"m\",\"plugins\":[{\"id\":\"file-parser\"},{\"id\":\"web\"}]}", .{ .provider = 1, .unknown = 1 });
+    try expectTools(.openai_chat, "{\"model\":\"m\",\"plugins\":[{\"max_results\":3}]}", .{ .unknown = 1 });
+    try expectTools(.openai_chat, "{\"model\":\"m\",\"plugins\":[\"web\"]}", .{ .unknown = 1 });
+    try expectTools(.openai_chat, "{\"model\":\"m\",\"plugins\":{\"id\":\"web\"}}", .{ .unknown = 1 });
+    try expectTools(.openai_chat, "{\"model\":\"m\",\"plugins\":[]}", .{});
+    try expectTools(.openai_chat, "{\"model\":\"m\",\"plugins\":null}", .{});
+    try expectTools(.openai_responses, "{\"model\":\"m\",\"input\":[],\"plugins\":[{\"id\":\"web\"}]}", .{ .provider = 1 });
+}
+
+test "a Google request that carries cachedContent may hold the provider's tools" {
+    try expectTools(.gemini, "{\"contents\":[],\"cachedContent\":\"cachedContents/abc\"}", .{ .unknown = 1 });
+    try expectTools(.gemini, "{\"contents\":[],\"cached_content\":\"cachedContents/abc\"}", .{ .unknown = 1 });
+    try expectTools(.gemini, "{\"request\":{\"contents\":[],\"cachedContent\":\"cachedContents/abc\"}}", .{ .unknown = 1 });
+    try expectTools(.gemini, "{\"contents\":[],\"cachedContent\":null}", .{});
+    try expectTools(.gemini, "{\"contents\":[],\"tools\":[{\"googleSearch\":{}}],\"cachedContent\":\"c\"}", .{ .provider = 1, .unknown = 1 });
+}
+
+test "a Responses request with a saved prompt may hold the provider's tools" {
+    try expectTools(.openai_responses, "{\"model\":\"m\",\"prompt\":{\"id\":\"pmpt_1\",\"version\":\"2\"},\"input\":[]}", .{ .unknown = 1 });
+    try expectTools(.openai_responses, "{\"model\":\"m\",\"prompt\":\"pmpt_1\",\"input\":[]}", .{ .unknown = 1 });
+    try expectTools(.openai_responses, "{\"model\":\"m\",\"prompt\":null,\"input\":[]}", .{});
+    // A key `prompt` inside an input item is no saved prompt.
+    try expectTools(.openai_responses, "{\"model\":\"m\",\"input\":[{\"type\":\"message\",\"prompt\":\"x\"}]}", .{});
+}
+
+test "the Responses shell tool is the program's only where it runs in the computer" {
+    try expectTools(.openai_responses, "{\"input\":[],\"tools\":[{\"type\":\"shell\",\"environment\":{\"type\":\"container_auto\"}}]}", .{ .provider = 1 });
+    try expectTools(.openai_responses, "{\"input\":[],\"tools\":[{\"type\":\"shell\",\"environment\":{\"type\":\"container_reference\",\"container_id\":\"c\"}}]}", .{ .provider = 1 });
+    try expectTools(.openai_responses, "{\"input\":[],\"tools\":[{\"environment\":{\"type\":\"container_auto\"},\"type\":\"shell\"}]}", .{ .provider = 1 });
+    try expectTools(.openai_responses, "{\"input\":[],\"tools\":[{\"type\":\"shell\",\"environment\":{\"type\":\"local\"}}]}", .{ .program = 1 });
+    try expectTools(.openai_responses, "{\"input\":[],\"tools\":[{\"type\":\"shell\"}]}", .{ .program = 1 });
+    try expectTools(.openai_responses, "{\"input\":[],\"tools\":[{\"type\":\"shell\",\"environment\":{\"type\":\"local\"},\"environment\":{\"type\":\"container_auto\"}}]}", .{ .unknown = 1 });
+    try expectTools(.openai_responses, "{\"input\":[],\"tools\":[{\"type\":\"shell\",\"environment\":{\"type\":7}}]}", .{ .unknown = 1 });
+    try expectTools(.openai_responses, "{\"input\":[],\"tools\":[{\"type\":\"shell\",\"environment\":\"container_auto\"}]}", .{ .unknown = 1 });
+    // The environment of another tool says nothing of the shell.
+    try expectTools(.openai_responses, "{\"input\":[],\"tools\":[{\"type\":\"function\",\"environment\":{\"type\":\"container_auto\"}}]}", .{ .program = 1 });
+}
+
+test "the path picks a format for a gateway too, and the paths no decoder reads are none" {
+    const r = decoders.route("/api/anthropic/v1/messages") orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(Format.anthropic_messages, r.format);
+    // What no decoder reads is never taken for a format: the boundary refuses a request that
+    // routes to null on a model host in limited mode.
+    for ([_][]const u8{
+        "/v1/messages/batches",
+        "/v1/messages/count_tokens",
+        "/v1/messages/batches/msgbatch_1/results",
+        "/v1beta/models/gemini-3-pro:batchGenerateContent",
+        "/v1beta/cachedContents",
+        "/v1/assistants",
+        "/v1/threads/thread_1/runs",
+        "/v1/responses/resp_1/cancel",
+        "/v1/completions",
+        "/v1/messages/",
+        "",
+    }) |path| try testing.expectEqual(@as(?decoders.Route, null), decoders.route(path));
+}
+
+test "WebSocket messages are read one by one in every format, and one not ended is cut short" {
+    const formats = [_]Format{ .anthropic_messages, .openai_responses, .openai_chat, .gemini };
+    for (formats) |format| {
+        var r: Read = undefined;
+        try r.init(format, .request, .messages);
+        defer r.deinit();
+        r.body.plain("{\"model\":\"a\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"input\":[{\"type\":\"message\"}],\"contents\":[{}],\"tools\":[{\"type\":\"web_search_20250305\"}]}");
+        r.body.endDocument();
+        r.body.plain("{\"model\":\"b\"}");
+        r.body.endDocument();
+        r.body.finish();
+        const read = try r.body.request();
+        try testing.expectEqual(@as(u64, 2), read.documents);
+        // The second message holds none of what the first held.
+        try testing.expect(std.mem.endsWith(u8, r.out.items, "model_asked=b\nprogram.messages=0\ntools=0\n"));
+    }
+    for (formats) |format| {
+        var r: Read = undefined;
+        try r.init(format, .request, .messages);
+        defer r.deinit();
+        r.body.plain("{\"model\":\"a\"}");
+        r.body.endDocument();
+        // A message whose end the caller never said.
+        r.body.plain("{\"model\":\"b\",\"tools\":[{\"type\":\"web_search_20250305\"}]}");
+        r.body.finish();
+        try testing.expectError(error.CutShort, r.body.request());
+        try testing.expectEqual(@as(u64, 1), r.body.reply().unread);
+    }
+}
+
+test "a text cut to fit is never given as whole" {
+    const long: [300]u8 = @splat('x');
+    var buf: [1024]u8 = undefined;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    const doc = try std.fmt.bufPrint(&buf, "{{\"model\":\"{s}\",\"metadata\":{{\"user_id\":\"{s}\"}}}}", .{ long, long });
+    _ = try request(.anthropic_messages, doc, &out);
+    try testing.expect(std.mem.find(u8, out.items, "\ncut=model_asked\n") != null);
+    try testing.expect(std.mem.find(u8, out.items, "program.cut=client_tag\n") != null);
+    // A text that fits says nothing of the kind.
+    _ = try request(.anthropic_messages, "{\"model\":\"m\",\"metadata\":{\"user_id\":\"u\"}}", &out);
+    try testing.expect(std.mem.find(u8, out.items, "cut=") == null);
+    const reply = try std.fmt.bufPrint(&buf, "{{\"id\":\"{s}\",\"model\":\"{s}\",\"stop_reason\":\"{s}\"}}", .{ long, long, long });
+    for ([_][]const u8{ "cut=reply_id\n", "cut=model_answered\n", "cut=stop\n" }) |want| {
+        var r: Read = undefined;
+        try r.init(.anthropic_messages, .reply, .json);
+        defer r.deinit();
+        r.body.plain(reply);
+        r.body.finish();
+        try testing.expect(std.mem.find(u8, r.out.items, want) != null);
+    }
+    // A tool call whose id or name was cut says so on the call.
+    var r: Read = undefined;
+    try r.init(.openai_chat, .reply, .json);
+    defer r.deinit();
+    const call = try std.fmt.bufPrint(&buf, "{{\"choices\":[{{\"message\":{{\"tool_calls\":[{{\"id\":\"{s}\",\"function\":{{\"name\":\"f\",\"arguments\":\"{{}}\"}}}}]}}}}]}}", .{long});
+    r.body.plain(call);
+    r.body.finish();
+    try testing.expect(std.mem.find(u8, r.out.items, " cut=true\n") != null);
+}
+
+test "Chat Completions custom tool calls are read as custom, and an unknown kind is not the program's" {
+    const whole = "{\"choices\":[{\"message\":{\"tool_calls\":[{\"id\":\"c1\",\"type\":\"custom\",\"custom\":{\"name\":\"apply\",\"input\":\"a patch\"}}," ++
+        "{\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}," ++
+        "{\"id\":\"c3\",\"type\":\"search\",\"search\":{\"name\":\"s\"}}]},\"finish_reason\":\"tool_calls\"}]}";
+    const want = "tool_call index=0 runs=program kind=custom id=c1 name=apply\ntool_input index=0 a patch\n" ++
+        "tool_call index=1 runs=program kind=function id=c2 name=f\ntool_input index=1 {}\n" ++
+        "tool_call index=2 runs=unknown kind=search id=c3 name=\ntool_input index=2 \n" ++
+        "stop=tool_calls\n";
+    var prng = std.Random.DefaultPrng.init(9);
+    for (0..30) |round| {
+        var r: Read = undefined;
+        try r.init(.openai_chat, .reply, .json);
+        defer r.deinit();
+        r.feed(whole, if (round == 0) null else prng.random());
+        r.body.finish();
+        try testing.expectEqualStrings(want, r.out.items);
+    }
+    // The same in a stream, where the later pieces name no kind.
+    const stream = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"custom\",\"custom\":{\"name\":\"apply\",\"input\":\"a \"}}]}}]}\n\n" ++
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"custom\":{\"input\":\"patch\"}}]}}]}\n\n" ++
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n";
+    for (0..30) |round| {
+        var r: Read = undefined;
+        try r.init(.openai_chat, .reply, .events);
+        defer r.deinit();
+        r.feed(stream, if (round == 0) null else prng.random());
+        r.body.finish();
+        try testing.expectEqualStrings("tool_call index=0 runs=program kind=custom id=c1 name=apply\ntool_input index=0 a patch\nstop=tool_calls\n", r.out.items);
+    }
+}
+
+test "what a program writes cannot forge a line of the facts" {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    const doc = "{\"model\":\"m\\nprogram.tool_result id=x bytes=1\",\"metadata\":{\"user_id\":\"a\\r\\nmodel_asked=evil\\u001b[2J\\u202e\\u0000\\\\\"}}";
+    _ = try request(.anthropic_messages, doc, &out);
+    var lines = std.mem.splitScalar(u8, out.items, '\n');
+    var seen: usize = 0;
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        seen += 1;
+        for (line) |c| try testing.expect(c >= 0x20 and c != 0x7f);
+        try testing.expect(!std.mem.startsWith(u8, line, "program.tool_result"));
+        try testing.expect(!std.mem.startsWith(u8, line, "model_asked=evil"));
+    }
+    try testing.expectEqual(@as(usize, 4), seen);
+    try testing.expect(std.mem.find(u8, out.items, "model_asked=m\\u000aprogram.tool_result id=x bytes=1\n") != null);
+    try testing.expect(std.mem.find(u8, out.items, "\\u202e") != null);
+    // A byte that is not UTF-8, and text that is shown as it is.
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("model_asked=\\xffé\\u2028", facts.asText(&buf, .{ .model_asked = "\xffé\u{2028}" }).?);
+    try testing.expectEqualStrings("model_asked=plain é 😀", facts.asText(&buf, .{ .model_asked = "plain é 😀" }).?);
 }

@@ -45,8 +45,15 @@ pub const Route = struct {
 };
 
 /// The format of a request, by its path without the query. Null when no decoder reads it.
+///
+/// A path that ends as a format's own does, whatever comes before it: a gateway puts its own
+/// prefix in front (`/api/anthropic/v1/messages`). A path that only holds one of them is read by
+/// no decoder (`/v1/messages/batches`, `/v1/messages/count_tokens`, `:batchGenerateContent`,
+/// `/v1beta/cachedContents`, `/v1/assistants`, `/v1/threads/.../runs`): a call to a model host
+/// that routes to null is a call the decoders cannot inspect, and the boundary refuses it in
+/// `limited` mode rather than send what it did not read.
 pub fn route(path: []const u8) ?Route {
-    if (std.mem.eql(u8, path, "/v1/messages")) return .{ .format = .anthropic_messages };
+    if (std.mem.endsWith(u8, path, "/v1/messages")) return .{ .format = .anthropic_messages };
     if (std.mem.endsWith(u8, path, "/responses")) return .{ .format = .openai_responses };
     if (std.mem.endsWith(u8, path, "/chat/completions")) return .{ .format = .openai_chat };
     if (std.mem.endsWith(u8, path, ":generateContent") or std.mem.endsWith(u8, path, ":streamGenerateContent")) {
@@ -307,7 +314,14 @@ pub fn Body(comptime Sink: type) type {
                         self.endDocument();
                     }
                 },
-                .messages => {},
+                // A message whose end the caller never said was cut: its bytes are no message.
+                .messages => {
+                    if (self.started) {
+                        self.reading = false;
+                        self.fail(.cut_short);
+                        self.endDocument();
+                    }
+                },
             }
             switch (self.parser) {
                 .anthropic_reply => |*p| p.finish(),
@@ -354,6 +368,7 @@ test {
     _ = chat;
     _ = gemini;
     _ = unescape;
+    _ = @import("shown.zig");
     _ = @import("trace.zig");
     _ = @import("decoders_test.zig");
     _ = @import("fuzz_test.zig");

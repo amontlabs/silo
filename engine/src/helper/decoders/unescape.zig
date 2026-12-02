@@ -291,6 +291,9 @@ pub const Unescaper = struct {
                         const lo = hexByte(b[4], b[5]) orelse return .raw;
                         const cp: u21 = (@as(u21, hi) << 8) | lo;
                         if ((cp == '\n' or cp == '\r') and lines) return .{ .drop = .{ .n = 6, .newline = cp == '\n' } };
+                        if (cp >= 0xD800 and cp <= 0xDBFF) return highHalf(b, cp, final);
+                        // A low half with no high half before it is no character.
+                        if (cp >= 0xDC00 and cp <= 0xDFFF) return utf8(0xFFFD, 6) orelse .raw;
                         return utf8(cp, 6) orelse .raw;
                     },
                     else => return .raw,
@@ -300,6 +303,27 @@ pub const Unescaper = struct {
             else => {},
         }
         return .raw;
+    }
+
+    /// A high half written as `\uXXXX` at the start of `b`: with a low half written the same way
+    /// right after it, one character past U+FFFF, as a reader of JSON reads the pair; alone,
+    /// U+FFFD, as the tokenizer of `json.zig` reads it. `final`: no byte comes after `b`.
+    fn highHalf(b: []const u8, high: u21, final: bool) Step {
+        const alone = utf8(0xFFFD, 6) orelse .raw;
+        const rest = b[6..];
+        // The bytes that are there must still be the start of `\uXXXX`.
+        if (rest.len > 0 and rest[0] != '\\') return alone;
+        if (rest.len > 1 and rest[1] != 'u') return alone;
+        for (rest[@min(rest.len, 2)..@min(rest.len, 6)]) |c| {
+            _ = std.fmt.charToDigit(c, 16) catch return alone;
+        }
+        if (rest.len < 6) return if (final) alone else .more;
+        const hi = hexByte(rest[2], rest[3]) orelse return alone;
+        const lo = hexByte(rest[4], rest[5]) orelse return alone;
+        const low: u21 = (@as(u21, hi) << 8) | lo;
+        if (low < 0xDC00 or low > 0xDFFF) return alone;
+        const cp: u21 = 0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00);
+        return utf8(cp, 12) orelse .raw;
     }
 
     /// The HTML standard's names (13.5) for ASCII punctuation, and the five XML ones.
@@ -493,4 +517,38 @@ test "text in UTF-16 or UTF-32 reads as its ASCII in the view" {
             try testing.expectEqualStrings(case[1], c.out.items);
         }
     }
+}
+
+test "a UTF-16 pair written as two escapes is one character, and a half alone is U+FFFD" {
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "a\\ud83d\\ude00b", "a\u{1F600}b" },
+        .{ "a\\uD83D\\uDE00b", "a\u{1F600}b" },
+        .{ "\\ud800\\udc00", "\u{10000}" },
+        .{ "\\udbff\\udfff", "\u{10FFFF}" },
+        // A half alone, or a high half followed by something that is no low half.
+        .{ "a\\ud83db", "a\u{FFFD}b" },
+        .{ "a\\ude00b", "a\u{FFFD}b" },
+        .{ "\\ud83d\\u0041", "\u{FFFD}A" },
+        .{ "\\ud83d\\ud83d\\ude00", "\u{FFFD}\u{1F600}" },
+        .{ "\\ud83d\\n", "\u{FFFD}" },
+        .{ "\\ud83d\\ude0", "\u{FFFD}\\ude0" },
+        .{ "\\ud83d\\", "\u{FFFD}\\" },
+        .{ "\\ud83d", "\u{FFFD}" },
+    };
+    for (cases) |case| {
+        for ([_]usize{ 1, 2, 5, 7, 64 }) |piece| {
+            var c: Collect = .{};
+            defer c.deinit();
+            viewOf(case[0], piece, &c);
+            try testing.expect(!c.failed);
+            try testing.expectEqualStrings(case[1], c.out.items);
+            for (c.spans.items) |s| try testing.expect(s[1] - s[0] <= Unescaper.text_per_byte);
+        }
+    }
+    // The four bytes of the character name the twelve bytes it was written in.
+    var c: Collect = .{};
+    defer c.deinit();
+    viewOf("\\ud83d\\ude00", 3, &c);
+    try testing.expectEqual([2]u64{ 0, 12 }, c.spans.items[0]);
+    try testing.expectEqual([2]u64{ 0, 12 }, c.spans.items[3]);
 }

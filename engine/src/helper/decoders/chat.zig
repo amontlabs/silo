@@ -39,6 +39,8 @@ pub const ReplyKey = enum {
     reasoning_tokens,
     @"error",
     code,
+    custom,
+    input,
 };
 
 pub fn Reply(comptime Sink: type) type {
@@ -50,6 +52,9 @@ pub fn Reply(comptime Sink: type) type {
         call_index: ?u32 = null,
         call_id: facts.Text(128) = .{},
         call_name: facts.Text(128) = .{},
+        /// The call's `type`, and whether its name or input sit under `custom`.
+        call_kind: facts.Text(32) = .{},
+        call_custom: bool = false,
         told: bool = false,
         /// Of the whole reply: what was already said, so that a stream says it once.
         said_id: facts.Text(128) = .{},
@@ -102,12 +107,22 @@ pub fn Reply(comptime Sink: type) type {
             if (self.told) return;
             self.told = true;
             if (i < 64) self.open |= @as(u64, 1) << @intCast(i);
-            self.sink.fact(.{ .tool_call = .{ .index = i, .kind = "function", .id = self.call_id.slice(), .name = self.call_name.slice(), .runs = .program } });
+            // A call that names no type is the kind its name and input sit under.
+            const kind = if (self.call_kind.set) self.call_kind.slice() else if (self.call_custom) "custom" else "function";
+            const program = !self.call_kind.cut and (std.mem.eql(u8, kind, "function") or std.mem.eql(u8, kind, "custom"));
+            self.sink.fact(.{ .tool_call = .{
+                .index = i,
+                .kind = kind,
+                .id = self.call_id.slice(),
+                .name = self.call_name.slice(),
+                .cut = self.call_id.cut or self.call_name.cut or self.call_kind.cut,
+                .runs = if (program) .program else .unknown,
+            } });
         }
 
         pub fn twice(self: *Self, key: K) void {
             switch (key) {
-                .model, .id, .usage, .choices, .tool_calls, .function, .name, .arguments, .finish_reason, .prompt_tokens, .completion_tokens => self.sink.fact(.{ .twice = @tagName(key) }),
+                .model, .id, .usage, .choices, .tool_calls, .function, .custom, .name, .arguments, .input, .finish_reason, .prompt_tokens, .completion_tokens => self.sink.fact(.{ .twice = @tagName(key) }),
                 else => {},
             }
         }
@@ -131,6 +146,8 @@ pub fn Reply(comptime Sink: type) type {
                             self.call_index = null;
                             self.call_id.clear();
                             self.call_name.clear();
+                            self.call_kind.clear();
+                            self.call_custom = false;
                             self.told = false;
                         }
                     }
@@ -148,9 +165,13 @@ pub fn Reply(comptime Sink: type) type {
                     if (call) |cp| {
                         if (is(cp, &.{.id})) {
                             self.call_id.add(piece.bytes);
-                        } else if (is(cp, &.{ .function, .name })) {
+                        } else if (is(cp, &.{.type})) {
+                            self.call_kind.add(piece.bytes);
+                        } else if (is(cp, &.{ .function, .name }) or is(cp, &.{ .custom, .name })) {
+                            self.call_custom = self.call_custom or walk.startsWith(K, cp, &.{.custom});
                             self.call_name.add(piece.bytes);
-                        } else if (is(cp, &.{ .function, .arguments })) {
+                        } else if (is(cp, &.{ .function, .arguments }) or is(cp, &.{ .custom, .input })) {
+                            self.call_custom = self.call_custom or walk.startsWith(K, cp, &.{.custom});
                             if (self.call_id.set or self.call_name.set) self.tell(self.index(w, 3));
                             if (piece.bytes.len > 0) self.sink.fact(.{ .tool_input = .{ .index = self.index(w, 3), .bytes = piece.bytes } });
                         }
@@ -162,6 +183,7 @@ pub fn Reply(comptime Sink: type) type {
                                 self.said_id.clear();
                                 self.said_id.add(text);
                                 self.sink.fact(.{ .reply_id = text });
+                                if (self.scratch.cut) self.sink.fact(.{ .cut = "reply_id" });
                             }
                             self.scratch.clear();
                         }
@@ -171,6 +193,7 @@ pub fn Reply(comptime Sink: type) type {
                                 self.said_model.clear();
                                 self.said_model.add(text);
                                 self.sink.fact(.{ .model_answered = text });
+                                if (self.scratch.cut) self.sink.fact(.{ .cut = "model_answered" });
                             }
                             self.scratch.clear();
                         }
@@ -180,6 +203,7 @@ pub fn Reply(comptime Sink: type) type {
                                 self.said_tier.clear();
                                 self.said_tier.add(text);
                                 self.sink.fact(.{ .tier_answered = text });
+                                if (self.scratch.cut) self.sink.fact(.{ .cut = "tier_answered" });
                             }
                             self.scratch.clear();
                         }
@@ -187,11 +211,13 @@ pub fn Reply(comptime Sink: type) type {
                         if (whole(&self.scratch, piece)) |text| {
                             self.closeAll();
                             self.sink.fact(.{ .stop = text });
+                            if (self.scratch.cut) self.sink.fact(.{ .cut = "stop" });
                             self.scratch.clear();
                         }
                     } else if (is(p, &.{ .@"error", .type }) or is(p, &.{ .@"error", .code })) {
                         if (whole(&self.scratch, piece)) |text| {
                             self.sink.fact(.{ .failure = text });
+                            if (self.scratch.cut) self.sink.fact(.{ .cut = "failure" });
                             self.scratch.clear();
                         }
                     }
@@ -241,6 +267,8 @@ pub const RequestKey = enum {
     function,
     name,
     web_search_options,
+    plugins,
+    id,
 };
 
 /// A request. What it asks the provider for is facts; its messages, and the tool results in
@@ -258,6 +286,7 @@ pub fn Request(comptime Sink: type) type {
         /// Of the tool being read.
         tool: tools.Tool = .{},
         /// Of the whole request.
+        declared_now: tools.Count = .{},
         declared: tools.Count = .{},
 
         const Self = @This();
@@ -274,14 +303,26 @@ pub fn Request(comptime Sink: type) type {
         }
 
         pub fn end(self: *Self) json.Error!void {
+            // The next document is a request of its own: a WebSocket message after this one
+            // holds nothing of what this one held.
+            defer {
+                self.w.reset();
+                self.messages = 0;
+                self.role.clear();
+                self.id.clear();
+                self.bytes = 0;
+                self.tool.reset();
+                self.declared_now = .{};
+                self.scratch.clear();
+            }
             try self.w.finish();
             self.sink.account(.{ .messages = self.messages });
-            self.sink.fact(.{ .tools = self.declared.total() });
+            self.sink.fact(.{ .tools = self.declared_now.total() });
         }
 
         pub fn twice(self: *Self, key: K) void {
             switch (key) {
-                .model, .stream, .reasoning_effort, .service_tier, .messages, .tools, .max_tokens, .max_completion_tokens, .web_search_options => self.sink.fact(.{ .twice = @tagName(key) }),
+                .model, .stream, .reasoning_effort, .service_tier, .messages, .tools, .max_tokens, .max_completion_tokens, .web_search_options, .plugins => self.sink.fact(.{ .twice = @tagName(key) }),
                 else => {},
             }
         }
@@ -290,10 +331,11 @@ pub fn Request(comptime Sink: type) type {
             self.bytes += bytes.len;
         }
 
-        fn declare(self: *Self, runs: tools.Runner, kind: []const u8) void {
-            const index: u32 = @intCast(@min(self.declared.total(), std.math.maxInt(u32)));
+        pub fn declare(self: *Self, runs: tools.Runner, kind: []const u8) void {
+            const index: u32 = @intCast(@min(self.declared_now.total(), std.math.maxInt(u32)));
+            self.declared_now.add(runs);
             self.declared.add(runs);
-            self.sink.fact(.{ .tool_declared = .{ .index = index, .runs = runs, .kind = kind, .name = self.tool.name.slice() } });
+            self.sink.fact(.{ .tool_declared = .{ .index = index, .runs = runs, .kind = kind, .name = self.tool.name.slice(), .cut = self.tool.name.cut } });
             self.tool.reset();
         }
 
@@ -343,14 +385,10 @@ pub fn Request(comptime Sink: type) type {
                 }
             }.f;
             if (walk.startsWith(K, p, &.{.tools})) return self.toolValue(w, v, p);
+            if (tools.pluginsValue(K, self, w, v, p, 0)) return;
+            // Any value but `null` asks the provider to search the web for the model.
             if (is(p, &.{.web_search_options})) {
-                // Any value but `null` asks the provider to search the web for the model.
-                switch (v) {
-                    .begin => self.declare(.provider, "web_search_options"),
-                    .string => |piece| if (piece.last) self.declare(.provider, "web_search_options"),
-                    .number, .bool => self.declare(.provider, "web_search_options"),
-                    .end, .null => {},
-                }
+                if (v.carries()) self.declare(.provider, "web_search_options");
                 return;
             }
             switch (v) {
@@ -366,28 +404,39 @@ pub fn Request(comptime Sink: type) type {
                 },
                 .end => |c| {
                     if (c.isObject() and is(p, &.{.messages}) and w.indexAt(1) != null) {
-                        if (self.role.eql("tool")) self.sink.account(.{ .tool_result = .{ .id = self.id.slice(), .bytes = self.bytes } });
+                        if (self.role.eql("tool")) self.sink.account(.{ .tool_result = .{ .id = self.id.slice(), .bytes = self.bytes, .cut = self.id.cut } });
                     }
                 },
                 .string => |piece| {
                     if (is(p, &.{.model})) {
                         if (whole(&self.scratch, piece)) |text| {
                             self.sink.fact(.{ .model_asked = text });
+                            if (self.scratch.cut) self.sink.fact(.{ .cut = "model_asked" });
+                            // A model that searches the web is a tool the provider runs; one whose
+                            // name was cut may be.
+                            if (self.scratch.cut) {
+                                self.declare(.unknown, "model");
+                            } else if (tools.searchModel(text)) {
+                                self.declare(.provider, "search_model");
+                            }
                             self.scratch.clear();
                         }
                     } else if (is(p, &.{.reasoning_effort})) {
                         if (whole(&self.scratch, piece)) |text| {
                             self.sink.fact(.{ .effort = text });
+                            if (self.scratch.cut) self.sink.fact(.{ .cut = "effort" });
                             self.scratch.clear();
                         }
                     } else if (is(p, &.{.service_tier})) {
                         if (whole(&self.scratch, piece)) |text| {
                             self.sink.fact(.{ .speed = text });
+                            if (self.scratch.cut) self.sink.fact(.{ .cut = "speed" });
                             self.scratch.clear();
                         }
                     } else if (is(p, &.{.prompt_cache_key})) {
                         if (whole(&self.scratch, piece)) |text| {
                             self.sink.account(.{ .client_tag = text });
+                            if (self.scratch.cut) self.sink.account(.{ .cut = "client_tag" });
                             self.scratch.clear();
                         }
                     } else if (is(p, &.{ .messages, .role })) {

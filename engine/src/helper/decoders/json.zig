@@ -6,9 +6,12 @@
 //! guess on anything that is not JSON. A string of any length passes in pieces and is never
 //! held whole. Strings come out with their escapes resolved, so a key written `"mod\u0065l"` is
 //! the key `model`, as it is for the host that reads the same bytes. A UTF-16 half alone
-//! (`\ud800` with no low half after it, or a low half with no high one) is read as U+FFFD, as the
-//! readers the providers run read it, and counted in `lone_halves`: what comes out is always
-//! valid UTF-8 where the escapes are concerned.
+//! (`\ud800` with no low half after it, or a low half with no high one) is read as U+FFFD and
+//! counted in `lone_halves`, so what comes out is valid UTF-8 where the escapes are concerned.
+//! Readers differ on such a half: Go's reads it as U+FFFD; Python's and JavaScript's keep it in
+//! a string that is not UTF-8; Rust's `serde_json` and Zig's `std.json` refuse the document. A
+//! decoder that refused it would leave a request that some provider reads unread, so this one
+//! reads on, and the count says that the call was written to be read in more than one way.
 
 const std = @import("std");
 
@@ -402,9 +405,8 @@ pub const Tokenizer = struct {
             t.state = .string;
             return;
         }
-        // A half alone is not a character. The readers a provider runs (Python's,
-        // JavaScript's) take it and read on, so this one does too: it stands for U+FFFD, and
-        // the rest of the document is read (`model-traffic-read`).
+        // A half alone is not a character. Readers differ on it (see the top of this file), so
+        // it stands for U+FFFD, and the rest of the document is read (`model-traffic-read`).
         if (t.high_set) {
             t.high_set = false;
             t.loneHalf(sink);

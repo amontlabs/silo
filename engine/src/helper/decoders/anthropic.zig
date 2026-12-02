@@ -120,7 +120,7 @@ pub fn Reply(comptime Sink: type) type {
             self.told = true;
             if (index < 64) self.open |= @as(u64, 1) << @intCast(index);
             const kind = self.kind.slice();
-            self.sink.fact(.{ .tool_call = .{ .index = index, .kind = kind, .id = self.id.slice(), .name = self.name.slice(), .runs = if (self.kind.cut) .unknown else tools.anthropicCall(kind) } });
+            self.sink.fact(.{ .tool_call = .{ .index = index, .kind = kind, .id = self.id.slice(), .name = self.name.slice(), .cut = self.id.cut or self.name.cut, .runs = if (self.kind.cut) .unknown else tools.anthropicCall(kind) } });
         }
 
         pub fn twice(self: *Self, key: K) void {
@@ -170,26 +170,31 @@ pub fn Reply(comptime Sink: type) type {
                     if (is(p, &.{.model})) {
                         if (whole(&self.scratch, piece)) |text| {
                             self.sink.fact(.{ .model_answered = text });
+                            if (self.scratch.cut) self.sink.fact(.{ .cut = "model_answered" });
                             self.scratch.clear();
                         }
                     } else if (is(p, &.{.id})) {
                         if (whole(&self.scratch, piece)) |text| {
                             self.sink.fact(.{ .reply_id = text });
+                            if (self.scratch.cut) self.sink.fact(.{ .cut = "reply_id" });
                             self.scratch.clear();
                         }
                     } else if (is(p, &.{.stop_reason}) or is(p, &.{ .delta, .stop_reason })) {
                         if (whole(&self.scratch, piece)) |text| {
                             self.sink.fact(.{ .stop = text });
+                            if (self.scratch.cut) self.sink.fact(.{ .cut = "stop" });
                             self.scratch.clear();
                         }
                     } else if (is(p, &.{ .usage, .service_tier })) {
                         if (whole(&self.scratch, piece)) |text| {
                             self.sink.fact(.{ .tier_answered = text });
+                            if (self.scratch.cut) self.sink.fact(.{ .cut = "tier_answered" });
                             self.scratch.clear();
                         }
                     } else if (is(p, &.{ .@"error", .type })) {
                         if (whole(&self.scratch, piece)) |text| {
                             self.sink.fact(.{ .failure = text });
+                            if (self.scratch.cut) self.sink.fact(.{ .cut = "failure" });
                             self.scratch.clear();
                         }
                     } else if (!wrapped and is(p, &.{.type})) {
@@ -274,6 +279,7 @@ pub fn Request(comptime Sink: type) type {
         /// Of the tool, or the MCP server, being read.
         tool: tools.Tool = .{},
         /// Of the whole request.
+        declared_now: tools.Count = .{},
         declared: tools.Count = .{},
 
         const Self = @This();
@@ -290,9 +296,21 @@ pub fn Request(comptime Sink: type) type {
         }
 
         pub fn end(self: *Self) json.Error!void {
+            // The next document is a request of its own: a WebSocket message after this one
+            // holds nothing of what this one held.
+            defer {
+                self.w.reset();
+                self.messages = 0;
+                self.kind.clear();
+                self.id.clear();
+                self.bytes = 0;
+                self.tool.reset();
+                self.declared_now = .{};
+                self.scratch.clear();
+            }
             try self.w.finish();
             self.sink.account(.{ .messages = self.messages });
-            self.sink.fact(.{ .tools = self.declared.total() });
+            self.sink.fact(.{ .tools = self.declared_now.total() });
         }
 
         pub fn twice(self: *Self, key: K) void {
@@ -306,10 +324,11 @@ pub fn Request(comptime Sink: type) type {
             self.bytes += bytes.len;
         }
 
-        fn declare(self: *Self, runs: tools.Runner, kind: []const u8) void {
-            const index: u32 = @intCast(@min(self.declared.total(), std.math.maxInt(u32)));
+        pub fn declare(self: *Self, runs: tools.Runner, kind: []const u8) void {
+            const index: u32 = @intCast(@min(self.declared_now.total(), std.math.maxInt(u32)));
+            self.declared_now.add(runs);
             self.declared.add(runs);
-            self.sink.fact(.{ .tool_declared = .{ .index = index, .runs = runs, .kind = kind, .name = self.tool.name.slice() } });
+            self.sink.fact(.{ .tool_declared = .{ .index = index, .runs = runs, .kind = kind, .name = self.tool.name.slice(), .cut = self.tool.name.cut } });
             self.tool.reset();
         }
 
@@ -402,33 +421,38 @@ pub fn Request(comptime Sink: type) type {
                 },
                 .end => |c| {
                     if (c.isObject() and is(p, &.{ .messages, .content }) and w.indexAt(2) != null) {
-                        if (self.kind.eql("tool_result")) self.sink.account(.{ .tool_result = .{ .id = self.id.slice(), .bytes = self.bytes } });
+                        if (self.kind.eql("tool_result")) self.sink.account(.{ .tool_result = .{ .id = self.id.slice(), .bytes = self.bytes, .cut = self.id.cut } });
                     }
                 },
                 .string => |piece| {
                     if (is(p, &.{.model})) {
                         if (whole(&self.scratch, piece)) |text| {
                             self.sink.fact(.{ .model_asked = text });
+                            if (self.scratch.cut) self.sink.fact(.{ .cut = "model_asked" });
                             self.scratch.clear();
                         }
                     } else if (is(p, &.{ .thinking, .type })) {
                         if (whole(&self.scratch, piece)) |text| {
                             self.sink.fact(.{ .thinking = text });
+                            if (self.scratch.cut) self.sink.fact(.{ .cut = "thinking" });
                             self.scratch.clear();
                         }
                     } else if (is(p, &.{ .output_config, .effort })) {
                         if (whole(&self.scratch, piece)) |text| {
                             self.sink.fact(.{ .effort = text });
+                            if (self.scratch.cut) self.sink.fact(.{ .cut = "effort" });
                             self.scratch.clear();
                         }
                     } else if (is(p, &.{.speed}) or is(p, &.{.service_tier})) {
                         if (whole(&self.scratch, piece)) |text| {
                             self.sink.fact(.{ .speed = text });
+                            if (self.scratch.cut) self.sink.fact(.{ .cut = "speed" });
                             self.scratch.clear();
                         }
                     } else if (is(p, &.{ .metadata, .user_id })) {
                         if (whole(&self.scratch, piece)) |text| {
                             self.sink.account(.{ .client_tag = text });
+                            if (self.scratch.cut) self.sink.account(.{ .cut = "client_tag" });
                             self.scratch.clear();
                         }
                     } else if (is(p, &.{ .messages, .content, .type })) {

@@ -173,6 +173,7 @@ pub fn Reply(comptime Sink: type) type {
                                 self.said_model.clear();
                                 self.said_model.add(text);
                                 self.sink.fact(.{ .model_answered = text });
+                                if (self.scratch.cut) self.sink.fact(.{ .cut = "model_answered" });
                             }
                             self.scratch.clear();
                         }
@@ -182,17 +183,20 @@ pub fn Reply(comptime Sink: type) type {
                                 self.said_id.clear();
                                 self.said_id.add(text);
                                 self.sink.fact(.{ .reply_id = text });
+                                if (self.scratch.cut) self.sink.fact(.{ .cut = "reply_id" });
                             }
                             self.scratch.clear();
                         }
                     } else if (is(p, &.{ .candidates, .finishReason })) {
                         if (whole(&self.scratch, piece)) |text| {
                             self.sink.fact(.{ .stop = text });
+                            if (self.scratch.cut) self.sink.fact(.{ .cut = "stop" });
                             self.scratch.clear();
                         }
                     } else if (is(p, &.{ .@"error", .status })) {
                         if (whole(&self.scratch, piece)) |text| {
                             self.sink.fact(.{ .failure = text });
+                            if (self.scratch.cut) self.sink.fact(.{ .cut = "failure" });
                             self.scratch.clear();
                         }
                     }
@@ -244,6 +248,8 @@ pub const RequestKey = enum {
     tools,
     functionDeclarations,
     function_declarations,
+    cachedContent,
+    cached_content,
 };
 
 /// A request. What it asks the provider for is facts; its contents, and the tool results in
@@ -262,6 +268,7 @@ pub fn Request(comptime Sink: type) type {
         /// Of the function declared being read.
         tool: tools.Tool = .{},
         /// Of the whole request.
+        declared_now: tools.Count = .{},
         declared: tools.Count = .{},
 
         const Self = @This();
@@ -278,14 +285,27 @@ pub fn Request(comptime Sink: type) type {
         }
 
         pub fn end(self: *Self) json.Error!void {
+            // The next document is a request of its own: a WebSocket message after this one
+            // holds nothing of what this one held.
+            defer {
+                self.w.reset();
+                self.contents = 0;
+                self.has_result = false;
+                self.id.clear();
+                self.name.clear();
+                self.bytes = 0;
+                self.tool.reset();
+                self.declared_now = .{};
+                self.scratch.clear();
+            }
             try self.w.finish();
             self.sink.account(.{ .messages = self.contents });
-            self.sink.fact(.{ .tools = self.declared.total() });
+            self.sink.fact(.{ .tools = self.declared_now.total() });
         }
 
         pub fn twice(self: *Self, key: K) void {
             switch (key) {
-                .model, .generationConfig, .thinkingConfig, .thinkingBudget, .thinkingLevel, .contents, .tools, .request => self.sink.fact(.{ .twice = @tagName(key) }),
+                .model, .generationConfig, .thinkingConfig, .thinkingBudget, .thinkingLevel, .contents, .tools, .request, .cachedContent, .cached_content => self.sink.fact(.{ .twice = @tagName(key) }),
                 else => {},
             }
         }
@@ -294,10 +314,11 @@ pub fn Request(comptime Sink: type) type {
             self.bytes += bytes.len;
         }
 
-        fn declare(self: *Self, runs: tools.Runner, kind: []const u8) void {
-            const index: u32 = @intCast(@min(self.declared.total(), std.math.maxInt(u32)));
+        pub fn declare(self: *Self, runs: tools.Runner, kind: []const u8) void {
+            const index: u32 = @intCast(@min(self.declared_now.total(), std.math.maxInt(u32)));
+            self.declared_now.add(runs);
             self.declared.add(runs);
-            self.sink.fact(.{ .tool_declared = .{ .index = index, .runs = runs, .kind = kind, .name = self.tool.name.slice() } });
+            self.sink.fact(.{ .tool_declared = .{ .index = index, .runs = runs, .kind = kind, .name = self.tool.name.slice(), .cut = self.tool.name.cut } });
             self.tool.reset();
         }
 
@@ -368,6 +389,12 @@ pub fn Request(comptime Sink: type) type {
                 }
             }.f;
             if (walk.startsWith(K, p, &.{.tools})) return self.toolValue(w, v, p, nested);
+            // Cached content holds what a request cached before, tools among them, which this
+            // request does not write: any value of it is a tool Silo cannot read.
+            if (is(p, &.{.cachedContent}) or is(p, &.{.cached_content})) {
+                if (v.carries()) self.declare(.unknown, "cachedContent");
+                return;
+            }
             switch (v) {
                 .begin => |c| {
                     if (c.isObject() and is(p, &.{.contents}) and w.indexAt(nested + 1) != null) {
@@ -393,16 +420,19 @@ pub fn Request(comptime Sink: type) type {
                     if (is(full, &.{.model})) {
                         if (whole(&self.scratch, piece)) |text| {
                             self.sink.fact(.{ .model_asked = text });
+                            if (self.scratch.cut) self.sink.fact(.{ .cut = "model_asked" });
                             self.scratch.clear();
                         }
                     } else if (is(p, &.{.session_id})) {
                         if (whole(&self.scratch, piece)) |text| {
                             self.sink.account(.{ .client_tag = text });
+                            if (self.scratch.cut) self.sink.account(.{ .cut = "client_tag" });
                             self.scratch.clear();
                         }
                     } else if (is(p, &.{ .generationConfig, .thinkingConfig, .thinkingLevel })) {
                         if (whole(&self.scratch, piece)) |text| {
                             self.sink.fact(.{ .effort = text });
+                            if (self.scratch.cut) self.sink.fact(.{ .cut = "effort" });
                             self.scratch.clear();
                         }
                     } else if (is(p, &.{ .contents, .parts, .functionResponse, .name })) {

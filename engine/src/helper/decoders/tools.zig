@@ -24,6 +24,7 @@
 const std = @import("std");
 const json = @import("json.zig");
 const facts = @import("facts.zig");
+const walk = @import("walk.zig");
 
 pub const Runner = enum {
     /// The program runs it, in the computer.
@@ -77,6 +78,12 @@ pub const Tool = struct {
     /// How many values the kind was given in this tool, strings or not.
     kinds: u8 = 0,
     kind_not_string: bool = false,
+    /// The same for the type of its `environment`, where it runs.
+    env: facts.Text(32) = .{},
+    envs: u8 = 0,
+    env_not_string: bool = false,
+    /// How many objects `environment` was given, which hold the type.
+    env_objects: u8 = 0,
 
     pub fn reset(t: *Tool) void {
         t.* = .{};
@@ -93,6 +100,32 @@ pub const Tool = struct {
     pub fn kindOther(t: *Tool) void {
         t.kinds +|= 1;
         t.kind_not_string = true;
+    }
+
+    /// A piece of the string that says where the tool runs.
+    pub fn envPiece(t: *Tool, piece: json.Piece) void {
+        if (t.envs == 0) t.env.add(piece.bytes);
+        if (piece.last) t.envs +|= 1;
+    }
+
+    /// Where the tool runs was given a value that is no string, or an `environment` that is no
+    /// object.
+    pub fn envOther(t: *Tool) void {
+        t.envs +|= 1;
+        t.env_not_string = true;
+    }
+
+    /// An `environment` object began.
+    pub fn envObject(t: *Tool) void {
+        t.env_objects +|= 1;
+    }
+
+    /// Where the tool runs, as the request writes it.
+    pub fn environment(t: *const Tool) Kind {
+        if (t.envs == 0 and t.env_objects == 0) return .absent;
+        // An environment that names no type is no environment a reader agrees on.
+        if (t.envs != 1 or t.env_objects != 1 or t.env_not_string or t.env.cut) return .unclear;
+        return .{ .written = t.env.slice() };
     }
 
     pub fn namePiece(t: *Tool, piece: json.Piece) void {
@@ -163,18 +196,37 @@ pub fn anthropicCall(kind: []const u8) Runner {
 
 // OpenAI's Responses.
 
-/// The tools OpenAI defines whose actions the program performs.
-const responses_program = [_][]const u8{ "function", "custom", "local_shell", "shell", "apply_patch", "computer_use_preview" };
+/// The tools OpenAI defines whose actions the program performs. `shell` is not among them: it
+/// runs in the program's computer or in a container OpenAI hosts, by its `environment`
+/// (`responsesTool` and `shellRunner`).
+const responses_program = [_][]const u8{ "function", "custom", "local_shell", "apply_patch", "computer_use_preview" };
 const responses_provider = [_][]const u8{ "web_search", "file_search", "mcp", "code_interpreter", "image_generation" };
 
-/// A tool of a Responses request, by its `type`. Every tool of this format has one.
-pub fn responsesTool(kind: Kind) Runner {
+/// A tool of a Responses request, by its `type` and, for a `shell`, where it runs. Every tool of
+/// this format has a type.
+pub fn responsesTool(kind: Kind, environment: Kind) Runner {
     const word = switch (kind) {
         .absent, .unclear => return .unknown,
         .written => |w| w,
     };
+    if (std.mem.eql(u8, word, "shell")) return shellRunner(environment);
     if (isOneOf(word, &responses_program)) return .program;
     if (startsOneOf(word, &responses_provider)) return .provider;
+    return .unknown;
+}
+
+/// Who runs a `shell`: the program, when it names no environment or the `local` one, where each
+/// command comes back to the program; OpenAI, in the container it hosts (`container_auto`,
+/// `container_reference`), past the computer's boundary. Any other environment, or one written
+/// so that two readers could read it differently, is unknown.
+pub fn shellRunner(environment: Kind) Runner {
+    const word = switch (environment) {
+        .absent => return .program,
+        .unclear => return .unknown,
+        .written => |w| w,
+    };
+    if (std.mem.eql(u8, word, "local")) return .program;
+    if (startsOneOf(word, &.{"container_"})) return .provider;
     return .unknown;
 }
 
@@ -198,6 +250,62 @@ pub fn chatTool(kind: Kind) Runner {
     };
     if (isOneOf(word, &.{ "function", "custom" })) return .program;
     return .unknown;
+}
+
+// What a request carries besides its tools that turns one on.
+
+/// Whether a model's name asks the provider to search the web: a search model of OpenAI's
+/// (`gpt-5-search-api`, `gpt-4o-search-preview`), Perplexity's `sonar` models, and the `:online`
+/// suffix of a gateway such as OpenRouter. Names are read as written, in any case, with any
+/// prefix of a vendor (`perplexity/sonar-pro`).
+pub fn searchModel(name: []const u8) bool {
+    if (std.ascii.findIgnoreCase(name, "-search") != null) return true;
+    if (std.ascii.endsWithIgnoreCase(name, ":online")) return true;
+    const slash = std.mem.findScalarLast(u8, name, '/');
+    const last = if (slash) |at| name[at + 1 ..] else name;
+    return std.ascii.startsWithIgnoreCase(last, "sonar");
+}
+
+/// Who runs a plugin of a gateway's request, by its `id`: the web plugin searches the web for the
+/// model, at the gateway. Any other, or none, is unknown.
+pub fn pluginRunner(kind: Kind) Runner {
+    return switch (kind) {
+        .written => |w| if (std.mem.eql(u8, w, "web")) .provider else .unknown,
+        .absent, .unclear => .unknown,
+    };
+}
+
+/// Reads the plugins of a gateway's request, an element of `plugins` at a time: an object is one
+/// plugin, told with who runs it by its `id`; anything else under the key is no plugin a reader
+/// agrees on, and is told as unknown. `reader` has a `tool: Tool` and `declare(Runner, []const u8)`,
+/// and its key enum `K` has `plugins` and `id`. Returns whether `p` was a place of the plugins.
+pub fn pluginsValue(comptime K: type, reader: anytype, w: anytype, v: walk.Value, p: []const K, nested: usize) bool {
+    if (!walk.startsWith(K, p, &.{K.plugins})) return false;
+    const element = w.indexAt(nested + 1) != null;
+    if (walk.is(K, p, &.{K.plugins})) {
+        switch (v) {
+            .begin => |c| {
+                if (c.isObject() and element) {
+                    reader.tool.reset();
+                } else if (element or c.isObject()) {
+                    reader.declare(.unknown, "plugin");
+                }
+            },
+            .end => |c| if (c.isObject() and element) reader.declare(pluginRunner(reader.tool.written()), "plugin"),
+            .string, .number, .bool => if (v.carries()) reader.declare(.unknown, "plugin"),
+            .null => if (element) reader.declare(.unknown, "plugin"),
+        }
+    } else if (walk.is(K, p, &.{ K.plugins, K.id })) {
+        switch (v) {
+            .string => |piece| {
+                reader.tool.kindPiece(piece);
+                reader.tool.namePiece(piece);
+            },
+            .begin, .number, .bool, .null => reader.tool.kindOther(),
+            .end => {},
+        }
+    }
+    return true;
 }
 
 // Google's generateContent.
@@ -249,11 +357,11 @@ test "each format's kinds, and a kind that only looks like the program's" {
         .{ anthropicCall("server_tool_use"), .provider },
         .{ anthropicCall("mcp_tool_use"), .provider },
         .{ anthropicCall("new_tool_use"), .unknown },
-        .{ responsesTool(.{ .written = "function" }), .program },
-        .{ responsesTool(.{ .written = "web_search_preview_2025_03_11" }), .provider },
-        .{ responsesTool(.{ .written = "mcp" }), .provider },
-        .{ responsesTool(.absent), .unknown },
-        .{ responsesTool(.{ .written = "functions" }), .unknown },
+        .{ responsesTool(.{ .written = "function" }, .absent), .program },
+        .{ responsesTool(.{ .written = "web_search_preview_2025_03_11" }, .absent), .provider },
+        .{ responsesTool(.{ .written = "mcp" }, .absent), .provider },
+        .{ responsesTool(.absent, .absent), .unknown },
+        .{ responsesTool(.{ .written = "functions" }, .absent), .unknown },
         .{ responsesCall("function_call"), .program },
         .{ responsesCall("web_search_call"), .provider },
         .{ responsesCall("new_call"), .unknown },
@@ -285,5 +393,5 @@ test "a kind written twice or as another value is unclear, and two values are ne
     t.reset();
     const long: [80]u8 = @splat('a');
     t.kindPiece(.{ .bytes = &long, .last = true });
-    try testing.expectEqual(Runner.unknown, responsesTool(t.written()));
+    try testing.expectEqual(Runner.unknown, responsesTool(t.written(), .absent));
 }

@@ -22,6 +22,7 @@
 const std = @import("std");
 const json = @import("json.zig");
 const tools = @import("tools.zig");
+const shown = @import("shown.zig");
 
 pub const Format = enum {
     anthropic_messages,
@@ -62,6 +63,8 @@ pub const ToolCall = struct {
     name: []const u8,
     /// Who runs it: the program in the computer, or the provider (`tools-the-provider-runs`).
     runs: tools.Runner,
+    /// Whether the id or the name was longer than what is kept, and is cut.
+    cut: bool = false,
 };
 
 /// A tool the request turns on (`tools-the-provider-runs`).
@@ -74,6 +77,8 @@ pub const ToolDeclared = struct {
     /// the program defines by its name and input alone.
     kind: []const u8,
     name: []const u8,
+    /// Whether the name was longer than what is kept, and is cut.
+    cut: bool = false,
 };
 
 pub const Fact = union(enum) {
@@ -113,6 +118,8 @@ pub const Fact = union(enum) {
     // On either side.
     /// A key that carries a fact came twice in one object: two readers may take different ones.
     twice: []const u8,
+    /// The text of the fact of this name, just given, was longer than what is kept and is cut.
+    cut: []const u8,
 };
 
 /// What the program wrote of its own conversation, in a request.
@@ -120,55 +127,70 @@ pub const Account = union(enum) {
     /// How many turns the request holds: messages, input items or contents.
     messages: u64,
     /// A tool call's result the program says came back: the call's id and the result's size.
-    tool_result: struct { id: []const u8, bytes: u64 },
+    tool_result: struct { id: []const u8, bytes: u64, cut: bool = false },
     /// The reply the program says this request follows.
     previous_reply: []const u8,
     /// The conversation the program says this request belongs to.
     conversation: []const u8,
     /// What the program sends to tell its sessions apart.
     client_tag: []const u8,
+    /// The text of the line of this name, just given, was longer than what is kept and is cut.
+    cut: []const u8,
 };
 
-/// One fact as text, in `buf`. A piece of a tool call's input has no text of its own: null.
+/// A text of a program or a host, to be written into a line: see `shown.zig`.
+fn S(text: []const u8) shown.Shown {
+    return .{ .text = text };
+}
+
+/// " cut=true" for a text that was cut, and nothing else.
+fn cutMark(cut: bool) []const u8 {
+    return if (cut) " cut=true" else "";
+}
+
+/// One fact as text, in `buf`, with every text written so that it cannot change the line. A
+/// piece of a tool call's input has no text of its own: null.
 pub fn asText(buf: []u8, f: Fact) ?[]const u8 {
     const p = std.fmt.bufPrint;
     const text = switch (f) {
-        .model_asked => |v| p(buf, "model_asked={s}", .{v}),
+        .model_asked => |v| p(buf, "model_asked={f}", .{S(v)}),
         .stream => |v| p(buf, "stream={}", .{v}),
-        .effort => |v| p(buf, "effort={s}", .{v}),
-        .thinking => |v| p(buf, "thinking={s}", .{v}),
+        .effort => |v| p(buf, "effort={f}", .{S(v)}),
+        .thinking => |v| p(buf, "thinking={f}", .{S(v)}),
         .thinking_budget => |v| p(buf, "thinking_budget={d}", .{v}),
-        .speed => |v| p(buf, "speed={s}", .{v}),
+        .speed => |v| p(buf, "speed={f}", .{S(v)}),
         .max_output => |v| p(buf, "max_output={d}", .{v}),
         .tools => |v| p(buf, "tools={d}", .{v}),
-        .tool_declared => |v| p(buf, "tool_declared index={d} runs={t} kind={s} name={s}", .{ v.index, v.runs, v.kind, v.name }),
-        .model_answered => |v| p(buf, "model_answered={s}", .{v}),
-        .tier_answered => |v| p(buf, "tier_answered={s}", .{v}),
-        .reply_id => |v| p(buf, "reply_id={s}", .{v}),
-        .previous_reply => |v| p(buf, "previous_reply={s}", .{v}),
-        .conversation => |v| p(buf, "conversation={s}", .{v}),
-        .stop => |v| p(buf, "stop={s}", .{v}),
+        .tool_declared => |v| p(buf, "tool_declared index={d} runs={t} kind={f} name={f}{s}", .{ v.index, v.runs, S(v.kind), S(v.name), cutMark(v.cut) }),
+        .model_answered => |v| p(buf, "model_answered={f}", .{S(v)}),
+        .tier_answered => |v| p(buf, "tier_answered={f}", .{S(v)}),
+        .reply_id => |v| p(buf, "reply_id={f}", .{S(v)}),
+        .previous_reply => |v| p(buf, "previous_reply={f}", .{S(v)}),
+        .conversation => |v| p(buf, "conversation={f}", .{S(v)}),
+        .stop => |v| p(buf, "stop={f}", .{S(v)}),
         .tokens => |v| p(buf, "tokens.{t}={d}", .{ v.kind, v.n }),
-        .tool_call => |v| p(buf, "tool_call index={d} runs={t} kind={s} id={s} name={s}", .{ v.index, v.runs, v.kind, v.id, v.name }),
+        .tool_call => |v| p(buf, "tool_call index={d} runs={t} kind={f} id={f} name={f}{s}", .{ v.index, v.runs, S(v.kind), S(v.id), S(v.name), cutMark(v.cut) }),
         .tool_input, .tool_call_end => return null,
         .reasoning_bytes => |v| p(buf, "reasoning_bytes={d}", .{v}),
-        .failure => |v| p(buf, "failure={s}", .{v}),
-        .twice => |v| p(buf, "twice={s}", .{v}),
+        .failure => |v| p(buf, "failure={f}", .{S(v)}),
+        .twice => |v| p(buf, "twice={f}", .{S(v)}),
+        .cut => |v| p(buf, "cut={f}", .{S(v)}),
     };
     return text catch |err| switch (err) {
         error.NoSpaceLeft => "(a fact too long to write)",
     };
 }
 
-/// One line of the program's account as text, in `buf`.
+/// One line of the program's account as text, in `buf`, written as `asText` writes a fact.
 pub fn accountText(buf: []u8, a: Account) []const u8 {
     const p = std.fmt.bufPrint;
     const text = switch (a) {
         .messages => |v| p(buf, "messages={d}", .{v}),
-        .tool_result => |v| p(buf, "tool_result id={s} bytes={d}", .{ v.id, v.bytes }),
-        .previous_reply => |v| p(buf, "previous_reply={s}", .{v}),
-        .conversation => |v| p(buf, "conversation={s}", .{v}),
-        .client_tag => |v| p(buf, "client_tag={s}", .{v}),
+        .tool_result => |v| p(buf, "tool_result id={f} bytes={d}{s}", .{ S(v.id), v.bytes, cutMark(v.cut) }),
+        .previous_reply => |v| p(buf, "previous_reply={f}", .{S(v)}),
+        .conversation => |v| p(buf, "conversation={f}", .{S(v)}),
+        .client_tag => |v| p(buf, "client_tag={f}", .{S(v)}),
+        .cut => |v| p(buf, "cut={f}", .{S(v)}),
     };
     return text catch |err| switch (err) {
         error.NoSpaceLeft => "(an account too long to write)",

@@ -33,6 +33,16 @@ pub const Value = union(enum) {
     number: []const u8,
     bool: bool,
     null,
+
+    /// Whether this is where a value that is not `null` starts: a container's beginning, a
+    /// string's last piece, a number, a boolean. Told once for each value.
+    pub fn carries(v: Value) bool {
+        return switch (v) {
+            .begin, .number, .bool => true,
+            .string => |piece| piece.last,
+            .end, .null => false,
+        };
+    }
 };
 
 /// `Key` is an enum whose first field is `unknown`, and whose other fields are named as the
