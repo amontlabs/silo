@@ -396,6 +396,32 @@ pub const Recording = struct {
         };
     }
 
+    /// Writes, in the engine's record, that the values of secrets are kept in the login
+    /// Keychain, not the data protection Keychain, which refused this development build: a
+    /// fact of where they are, for whoever reads the record.
+    pub fn recordKeychainStore(self: *Recording, wall_ns: i64, store: io.keychain.Store) WriteError!void {
+        const Fields = struct {
+            store: io.keychain.Store,
+
+            pub fn writeFields(f: @This(), jw: *json.Stringify) json.Error!void {
+                try jw.objectField("store");
+                try jw.write(@tagName(f.store));
+                try jw.objectField("why");
+                try jw.write("the data protection Keychain refused this build, signed ad hoc, for want of an entitlement");
+            }
+        };
+        const scope = &self.engine_scope;
+        const time_ns = @max(wall_ns, scope.last_time_ns orelse wall_ns);
+        scope.append(time_ns, "keychain_store", .{ .outside_fact = .recorder }, Fields{ .store = store }) catch |err| switch (err) {
+            error.WriteFailed, error.LineTooLong => return error.WriteFailed,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        scope.commit() catch |err| switch (err) {
+            error.WriteFailed, error.LineTooLong => return error.WriteFailed,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+    }
+
     fn writeEvent(self: *Recording, scope: *recorder.Scope, wall_ns: i64, seq: u64, event: *const api.Event) WriteError!void {
         return self.writeEventCut(scope, wall_ns, seq, event, &.{});
     }

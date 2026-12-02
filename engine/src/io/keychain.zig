@@ -9,7 +9,13 @@
 //! stop an engine that restarts and the item never leaves this Mac. A Keychain that is locked
 //! (`errSecInteractionNotAllowed`) is `Locked`, which a caller may try again; any other refusal is
 //! `Unavailable`. An item not found is no failure: `remove` of it does nothing, and `list` leaves
-//! it out.
+//! it out. No call ever shows a dialog (`kSecUseAuthenticationUIFail`): one that would is
+//! refused, and the engine's one thread never waits on a person.
+//!
+//! The data protection Keychain refuses a program signed without the entitlement it asks for
+//! (`errSecMissingEntitlement`). A development build, signed ad hoc, then keeps its items in the
+//! login Keychain, and `store` says so, which the engine records as a fact. A build signed with
+//! an identity is never moved there: the refusal is `Unavailable`.
 
 const std = @import("std");
 const sys = @import("sys.zig");
@@ -21,6 +27,16 @@ pub const account_max = 96;
 pub const data_max = 4096;
 
 pub const Error = error{ Locked, Unavailable };
+
+/// Where a Keychain keeps its items.
+pub const Store = enum {
+    /// In the engine's memory: tests and the loop's simulator.
+    memory,
+    /// The Mac's data protection Keychain.
+    data_protection,
+    /// The login Keychain, for a development build the data protection Keychain refused.
+    login,
+};
 pub const ListError = Error || error{OutOfMemory};
 
 /// An item read back. Both slices are the caller's to free with `freeItems`, which wipes them.
@@ -40,7 +56,13 @@ pub const Keychain = struct {
         remove: *const fn (ctx: *anyopaque, account: []const u8) Error!void,
         /// Every item of `service`, in no order.
         list: *const fn (ctx: *anyopaque, gpa: std.mem.Allocator) ListError![]Item,
+        /// Where the items are kept, as the calls so far found.
+        store: *const fn (ctx: *anyopaque) Store,
     };
+
+    pub fn store(k: *const Keychain) Store {
+        return k.vtable.store(k.ctx);
+    }
 
     pub fn put(k: *const Keychain, account: []const u8, data: []const u8) Error!void {
         if (account.len == 0 or account.len > account_max or data.len > data_max) return error.Unavailable;
@@ -78,6 +100,8 @@ pub const Memory = struct {
     items: std.StringArrayHashMapUnmanaged([]u8) = .empty,
     locked: bool = false,
     refuse_writes: bool = false,
+    /// Where it says it keeps its items, for tests of what the engine does with that.
+    said_store: Store = .memory,
     /// Calls made, of each kind, for tests that count them.
     puts: u64 = 0,
     removes: u64 = 0,
@@ -172,7 +196,12 @@ pub const Memory = struct {
         return out;
     }
 
-    const memory_vtable: Keychain.VTable = .{ .put = put, .remove = remove, .list = list };
+    fn storeOf(ctx: *anyopaque) Store {
+        const m: *Memory = @ptrCast(@alignCast(ctx));
+        return m.said_store;
+    }
+
+    const memory_vtable: Keychain.VTable = .{ .put = put, .remove = remove, .list = list, .store = storeOf };
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -184,9 +213,10 @@ pub const system: Keychain = .{ .ctx = &system_ctx, .vtable = &system_vtable };
 
 var system_ctx: u8 = 0;
 
-const system_vtable: Keychain.VTable = .{ .put = System.put, .remove = System.remove, .list = System.list };
+const system_vtable: Keychain.VTable = .{ .put = System.put, .remove = System.remove, .list = System.list, .store = System.storeOf };
 
 const macos = @import("macos.zig");
+const peer_auth = @import("peer_auth.zig");
 const CFTypeRef = macos.CFTypeRef;
 const OSStatus = macos.OSStatus;
 const Frameworks = macos.Frameworks;
@@ -202,10 +232,14 @@ fn statusError(status: OSStatus) Error {
 }
 
 const System = struct {
-    /// Whether items go to the data protection Keychain. A program signed without the
-    /// entitlement it asks for, as a development build signed ad hoc, is refused there
-    /// (`errSecMissingEntitlement`): its items go to the login Keychain instead, from then on.
+    /// Whether items go to the data protection Keychain. A development build, signed ad hoc, that
+    /// it refuses (`errSecMissingEntitlement`) keeps its items in the login Keychain instead,
+    /// from then on. Only the engine's one thread calls the Keychain.
     var data_protection = true;
+
+    fn storeOf(_: *anyopaque) Store {
+        return if (data_protection) .data_protection else .login;
+    }
 
     /// A refusal of the data protection Keychain for want of an entitlement, which the calls
     /// below take as a sign to use the login Keychain.
@@ -221,6 +255,9 @@ const System = struct {
     fn retried(comptime T: type, comptime op: anytype, args: anytype) (Error || error{OutOfMemory})!T {
         return @call(.auto, op, args) catch |err| switch (err) {
             error.MissingEntitlement => {
+                // A build signed with an identity is never moved out of the data protection
+                // Keychain: its refusal is said as it is.
+                if (!fallbackAllowed(peer_auth.selfSigning())) return error.Unavailable;
                 data_protection = false;
                 return @call(.auto, op, args) catch |again| switch (again) {
                     error.MissingEntitlement => error.Unavailable,
@@ -243,6 +280,10 @@ const System = struct {
         keys[0..2].* = .{ f.kSecClass.*, f.kSecAttrService.* };
         values[0..2].* = .{ f.kSecClassGenericPassword.*, svc };
         var n: usize = 2;
+        // Never a dialog: a call that would show one is refused.
+        keys[n] = f.kSecUseAuthenticationUI.*;
+        values[n] = f.kSecUseAuthenticationUIFail.*;
+        n += 1;
         if (data_protection) {
             keys[n] = f.kSecUseDataProtectionKeychain.*;
             values[n] = f.kCFBooleanTrue.*;
@@ -283,7 +324,8 @@ const System = struct {
         defer f.CFRelease(svc);
         const acc = try f.string(account);
         defer f.CFRelease(acc);
-        const value = try f.data(bytes);
+        // The bytes are not copied: the caller's buffer, which it wipes, is the only copy.
+        const value = f.CFDataCreateWithBytesNoCopy(null, bytes.ptr, @intCast(bytes.len), f.kCFAllocatorNull.*) orelse return error.Unavailable;
         defer f.CFRelease(value);
         const add = try query(f, acc, svc, &.{ f.kSecValueData.*, f.kSecAttrAccessible.* }, &.{ value, f.kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly.* });
         defer f.CFRelease(add);
@@ -357,12 +399,24 @@ const System = struct {
             const account = try gpa.dupe(u8, name);
             errdefer gpa.free(account);
             const copy = try gpa.dupe(u8, ptr[0..len]);
-            errdefer gpa.free(copy);
+            errdefer {
+                std.crypto.secureZero(u8, copy);
+                gpa.free(copy);
+            }
             try out.append(gpa, .{ .account = account, .data = copy });
         }
         return out.toOwnedSlice(gpa);
     }
 };
+
+/// Whether a program signed as `signing` may keep its items in the login Keychain when the data
+/// protection Keychain refuses it: only a development build, signed ad hoc.
+pub fn fallbackAllowed(signing: peer_auth.Signing) bool {
+    return switch (signing) {
+        .ad_hoc => true,
+        .unknown, .unsigned, .signed, .invalid => false,
+    };
+}
 
 // ---------------------------------------------------------------------------------------------
 // Tests
@@ -401,4 +455,14 @@ test "the account and data limits hold for every Keychain" {
     try testing.expectError(error.Unavailable, k.put(&long, "x"));
     const big: [data_max + 1]u8 = @splat(0);
     try testing.expectError(error.Unavailable, k.put("a", &big));
+}
+
+test "only a build signed ad hoc keeps its items in the login Keychain, and a Keychain in memory says where it keeps them" {
+    try testing.expect(fallbackAllowed(.ad_hoc));
+    for ([_]peer_auth.Signing{ .unknown, .unsigned, .signed, .invalid }) |s| try testing.expect(!fallbackAllowed(s));
+    var m: Memory = .init(testing.allocator);
+    defer m.deinit();
+    try testing.expectEqual(Store.memory, m.keychain().store());
+    m.said_store = .login;
+    try testing.expectEqual(Store.login, m.keychain().store());
 }

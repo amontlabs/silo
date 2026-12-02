@@ -162,6 +162,13 @@ pub const Runtime = struct {
         rt.recording = try recording_mod.Recording.openWithOptions(gpa, &rt.dir, &rt.vault, @backingInt(rt.store.state.history), .{ .segment_size_max = opts.segment_size_max, .unlabelled_catch_up = opts.unlabelled_catch_up });
         errdefer rt.recording.close();
         try rt.recording.catchUp(rt.store.state, rt.store.last_wall_ns);
+        switch (rt.keychain.store()) {
+            .login => rt.recording.recordKeychainStore(try ops.wallNs(), .login) catch |err| switch (err) {
+                error.WriteFailed => return error.WriteFailed,
+                error.OutOfMemory => return error.OutOfMemory,
+            },
+            .memory, .data_protection => {},
+        }
         rt.awake_base = rt.store.state.awake_ns;
         rt.awake_at_start = try ops.awakeNs();
         rt.outputs = try gpa.create(core.Outputs);
@@ -1187,4 +1194,25 @@ test "an item moved to another secret's name is not that secret's value, though 
     try testing.expectEqualStrings("value-of-a-1", c.rt.vault.value(a).?);
     try testing.expect(c.rt.vault.value(b) == null);
     try testing.expect(!c.rt.vaultComplete());
+}
+
+test "an engine whose secrets' values are in the login Keychain says so in its record, at every start" {
+    const c = try testing.allocator.create(Caller);
+    defer testing.allocator.destroy(c);
+    try c.open();
+    defer c.close();
+    try testing.expectEqual(@as(usize, 0), try countEngineLines(c, "keychain_store"));
+    c.kc.said_store = .login;
+    try restartAfterCrash(c);
+    try testing.expectEqual(@as(usize, 1), try countEngineLines(c, "\"kind\":\"keychain_store\",\"store\":\"login\""));
+}
+
+fn countEngineLines(c: *Caller, needle: []const u8) !usize {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    _ = try recorder.queryWithSys(testing.allocator, &c.ops, c.rt.recording.engine_scope.dirZ(), 0, .{}, &out);
+    var n: usize = 0;
+    var it = std.mem.splitScalar(u8, out.items, '\n');
+    while (it.next()) |line| n += @intFromBool(std.mem.indexOf(u8, line, needle) != null);
+    return n;
 }

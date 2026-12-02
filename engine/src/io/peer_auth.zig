@@ -204,6 +204,18 @@ pub fn classify(read: struct { has_identifier: bool, valid: bool, ad_hoc: bool }
     return .signed;
 }
 
+/// How this process's own code is signed: what the Keychain asks of it before it keeps items
+/// anywhere but where a signed build keeps them.
+pub fn selfSigning() Signing {
+    const f = macos.frameworks() catch return .unknown;
+    var code: CFTypeRef = null;
+    if (f.SecCodeCopySelf(0, &code) != 0 or code == null) return .unknown;
+    defer f.CFRelease(code);
+    var id: Identity = .{};
+    signingOf(f, code, &id);
+    return id.signing;
+}
+
 /// How the code of the process `token` names is signed, and the path it was loaded from,
 /// through Security.framework.
 fn readSigning(token: *const AuditToken, out: *Identity) void {
@@ -221,6 +233,11 @@ fn readSigning(token: *const AuditToken, out: *Identity) void {
         var buf: [4 * path_max]u8 = undefined;
         if (f.CFURLGetFileSystemRepresentation(url, 1, &buf, buf.len) != 0) out.setPath(std.mem.sliceTo(&buf, 0));
     }
+    signingOf(f, code, out);
+}
+
+/// How the running code `code` is signed.
+fn signingOf(f: *const macos.Frameworks, code: CFTypeRef, out: *Identity) void {
     // The running code's validity, as the kernel keeps it page by page: a dynamic check, which
     // never hashes the resources of a bundle again on the engine's one thread.
     out.valid = f.SecCodeCheckValidity(code, 0, null) == 0;
@@ -305,6 +322,14 @@ test "the peer of a socket pair of this process is this process, with its path, 
     identify(fds[1], &again);
     try testing.expectEqual(hits + 1, cache.hits);
     try testing.expectEqualStrings(id.path().?, again.path().?);
+}
+
+test "this process, a test signed by the linker, is signed ad hoc or not at all" {
+    if (!sys.is_darwin) return error.SkipZigTest;
+    switch (selfSigning()) {
+        .ad_hoc, .unsigned => {},
+        .unknown, .signed, .invalid => return error.TestUnexpectedResult,
+    }
 }
 
 test "a peer's code is said signed only when it checks valid, and an identifier too long to keep is still an identifier" {
