@@ -287,6 +287,8 @@ test "the tools a request turns on, and who runs them, in every format" {
         .{ .gemini, withTools(.gemini, "{\"" ++ @as([60]u8, @splat('g')) ++ "\":{}}"), .{ .unknown = 1 } },
         .{ .gemini, withTools(.gemini, "\"googleSearch\""), .{ .unknown = 1 } },
         .{ .gemini, "{\"request\":{\"tools\":[{\"googleSearch\":{}}]}}", .{ .provider = 1 } },
+        // A key of a tool turns on its kind once, whatever its value holds.
+        .{ .gemini, withTools(.gemini, "{\"mcpServers\":[{\"name\":\"a\"},{\"name\":\"b\"}],\"googleSearch\":[\"x\",\"y\"]}"), .{ .provider = 2 } },
     };
     for (cases, 0..) |case, i| {
         errdefer std.log.err("case {d}: {s}", .{ i, case[1] });

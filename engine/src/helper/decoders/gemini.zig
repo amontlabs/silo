@@ -330,7 +330,9 @@ pub fn Request(comptime Sink: type) type {
             }
             const functions = is(p, &.{ .tools, .functionDeclarations }) or is(p, &.{ .tools, .function_declarations });
             if (p.len == 2 and !functions) {
-                // Any other key of a tool turns on the kind it names.
+                // Any other key of a tool turns on the kind it names, once: an element of a
+                // list under it sits at the same path, and is not another tool.
+                if (w.indexAt(nested + 2) != null) return;
                 switch (v) {
                     .begin => self.declareKey(w),
                     .string => |piece| if (piece.last) self.declareKey(w),
