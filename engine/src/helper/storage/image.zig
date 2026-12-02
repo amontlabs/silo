@@ -369,6 +369,150 @@ pub fn sealChecksums(img: []u8) void {
     meta_csum.sealJournalSuper(block(img, journal_block)[0..1024]);
 }
 
+/// One run of blocks of a file.
+pub const Run = struct { start: u64, len: u16 };
+
+/// Writes inode `ino` with an extent tree one level deep: its one leaf at block `leaf` holds
+/// `runs`, one after another from logical block 0.
+pub fn writeInodeTree(img: []u8, ino: u32, mode: u16, size: u64, links: u16, leaf: u64, runs: []const Run, gen: u32) void {
+    writeInode(img, ino, mode, size, links, 0, 0, gen);
+    const off = (ino - 1) * inode_size;
+    const h = img[itable_block * block_size + off ..][40..100];
+    put16(h, 2, 1);
+    put16(h, 6, 1);
+    put32(h, 12, 0);
+    put32(h, 16, @truncate(leaf));
+    put16(h, 20, @truncate(leaf >> 32));
+    const l = block(img, leaf);
+    @memset(l, 0);
+    put16(l, 0, 0xF30A);
+    put16(l, 2, @intCast(runs.len));
+    put16(l, 4, (block_size - 12) / 12);
+    put16(l, 6, 0);
+    var lblk: u32 = 0;
+    for (runs, 0..) |r, i| {
+        const e = l[12 + 12 * i ..][0..12];
+        put32(e, 0, lblk);
+        put16(e, 4, r.len);
+        put16(e, 6, @truncate(r.start >> 32));
+        put32(e, 8, @truncate(r.start));
+        lblk += r.len;
+    }
+}
+
+/// Moves the journal to `len` blocks at `start`, its superblock saying `maxlen` of them, with
+/// checksums when `csum`. `img` must be formatted and hold the blocks.
+pub fn placeJournal(img: []u8, csum: bool, start: u64, len: u16, maxlen: u32) Error!void {
+    if ((start + len) * block_size > img.len) return error.TooSmall;
+    writeInode(img, journal_ino, 0x8180, @as(u64, len) * block_size, 1, start, len, 1);
+    for (0..len) |i| setBlockUsed(img, start + i, true);
+    const old = block(img, journal_block).*;
+    const js = block(img, start);
+    js.* = old;
+    putBe32(js, 0x10, maxlen);
+    putBe32(js, 0x28, if (csum) jbd2.incompat_csum_v3 | jbd2.incompat_revoke else jbd2.incompat_revoke);
+}
+
+/// A journal at any place and of any length, whose transactions take any number of blocks over
+/// as many descriptors as they need, as the kernel writes a large one.
+pub const Log = struct {
+    /// The filesystem block of journal position 0.
+    base: u64,
+    seq: u32 = 1,
+    head: u32 = 1,
+    /// The first transaction not yet written in place, or 0.
+    start: u32 = 0,
+
+    pub fn super(self: *const Log, img: []const u8) ?jbd2.Super {
+        return jbd2.Super.parse(img[@intCast(self.base * block_size)..][0..block_size]);
+    }
+
+    fn at(self: *const Log, disk: []u8, pos: u32) *[block_size]u8 {
+        return block(disk, self.base + pos);
+    }
+
+    /// Logs `fs_blocks` as `logical` holds them; the disk blocks written go in `touched`, in the
+    /// order the kernel writes them: descriptors and copies, then the commit.
+    pub fn commit(self: *Log, logical: []const u8, disk: []u8, fs_blocks: []const u64, touched: *std.ArrayList(u64), gpa: std.mem.Allocator) (Error || error{OutOfMemory})!void {
+        const j = self.super(disk) orelse return error.JournalFull;
+        const tag_bytes: usize = if (j.csum_v3) 16 else 8;
+        const per_desc = (block_size - 12 - 4) / tag_bytes;
+        if (fs_blocks.len == 0) return error.JournalFull;
+        const descs = (fs_blocks.len + per_desc - 1) / per_desc;
+        const need: u64 = fs_blocks.len + descs + 1;
+        const span = j.maxlen - j.first;
+        const used = if (self.start == 0) 0 else (self.head + span - self.start) % span;
+        if (used + need >= span) return error.JournalFull;
+        if (self.start == 0) {
+            self.start = self.head;
+            const js = self.at(disk, 0);
+            putBe32(js, 0x18, self.seq);
+            putBe32(js, 0x1C, self.start);
+            try touched.append(gpa, self.base);
+        }
+        var pos = self.head;
+        var done: usize = 0;
+        while (done < fs_blocks.len) {
+            const chunk = fs_blocks[done..@min(fs_blocks.len, done + per_desc)];
+            const desc_pos = pos;
+            var desc: [block_size]u8 = @splat(0);
+            putBe32(&desc, 0, jbd2.magic);
+            putBe32(&desc, 4, jbd2.block_descriptor);
+            putBe32(&desc, 8, self.seq);
+            for (chunk, 0..) |fb, i| {
+                var data: [block_size]u8 = block(@constCast(logical), fb).*;
+                var flags: u32 = jbd2.flag_same_uuid;
+                if (std.mem.readInt(u32, data[0..4], .big) == jbd2.magic) {
+                    flags |= jbd2.flag_escape;
+                    @memset(data[0..4], 0);
+                }
+                if (i + 1 == chunk.len) flags |= jbd2.flag_last;
+                const o = 12 + tag_bytes * i;
+                putBe32(&desc, o, @truncate(fb));
+                if (j.csum_v3) {
+                    putBe32(&desc, o + 4, flags);
+                    putBe32(&desc, o + 8, @truncate(fb >> 32));
+                    putBe32(&desc, o + 12, j.dataCsum(self.seq, &data));
+                } else {
+                    std.mem.writeInt(u16, desc[o + 6 ..][0..2], @truncate(flags), .big);
+                }
+                pos = j.next(pos);
+                self.at(disk, pos).* = data;
+                try touched.append(gpa, self.base + pos);
+            }
+            j.seal(jbd2.block_descriptor, &desc);
+            self.at(disk, desc_pos).* = desc;
+            try touched.append(gpa, self.base + desc_pos);
+            pos = j.next(pos);
+            done += chunk.len;
+        }
+        var c: [block_size]u8 = @splat(0);
+        putBe32(&c, 0, jbd2.magic);
+        putBe32(&c, 4, jbd2.block_commit);
+        putBe32(&c, 8, self.seq);
+        std.mem.writeInt(u64, c[0x30..0x38], 1_700_000_000 + self.seq, .big);
+        j.seal(jbd2.block_commit, &c);
+        self.at(disk, pos).* = c;
+        try touched.append(gpa, self.base + pos);
+        self.head = j.next(pos);
+        self.seq += 1;
+    }
+
+    /// Writes every block of `logical` in `blocks` in place on `disk` and marks the journal
+    /// empty.
+    pub fn checkpoint(self: *Log, logical: []const u8, disk: []u8, blocks: []const u64, touched: *std.ArrayList(u64), gpa: std.mem.Allocator) error{OutOfMemory}!void {
+        for (blocks) |b| {
+            block(disk, b).* = block(@constCast(logical), b).*;
+            try touched.append(gpa, b);
+        }
+        const js = self.at(disk, 0);
+        putBe32(js, 0x18, self.seq);
+        putBe32(js, 0x1C, 0);
+        try touched.append(gpa, self.base);
+        self.start = 0;
+    }
+};
+
 const testing = std.testing;
 
 const MemReader = struct {

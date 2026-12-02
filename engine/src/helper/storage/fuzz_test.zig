@@ -25,6 +25,32 @@ const testing = std.testing;
 const gpa = testing.allocator;
 const bs = ext4.block_size;
 
+/// Reads blocks of an image in memory.
+const MemReader = struct {
+    img: []const u8,
+    fn read(ctx: *anyopaque, b: u64, out: *ext4.Block) ext4.Error!void {
+        const self: *MemReader = @ptrCast(@alignCast(ctx));
+        if (b >= self.img.len / bs) return error.Unreadable;
+        out.* = self.img[@intCast(b * bs)..][0..bs].*;
+    }
+    fn reader(self: *MemReader) ext4.Reader {
+        return .{ .ctx = self, .read = read };
+    }
+};
+
+/// Keeps every event the observer says.
+const Recorder = struct {
+    events: std.ArrayList(observer.Event) = .empty,
+    gpa: std.mem.Allocator,
+    fn emit(ctx: *anyopaque, e: observer.Event) void {
+        const self: *Recorder = @ptrCast(@alignCast(ctx));
+        self.events.append(self.gpa, e) catch return;
+    }
+    fn sink(self: *Recorder) observer.Sink {
+        return .{ .ctx = self, .emit = emit };
+    }
+};
+
 const Input = struct { data: []const u8, knob: u64 };
 
 fn take(smith: *Smith, buf: []u8) Input {
@@ -126,7 +152,7 @@ fn fuzzExt4(_: void, smith: *Smith) anyerror!void {
     const in = take(smith, &buf);
     const blocks = in.data.len / bs;
     if (blocks < 2) return;
-    var mr: observer.MemReader = .{ .img = in.data[0 .. blocks * bs] };
+    var mr: MemReader = .{ .img = in.data[0 .. blocks * bs] };
     var geo = ext4.Geo.parse(gpa, in.data[1024..2048], mr.reader()) catch return;
     defer geo.deinit(gpa);
     try testing.expect(geo.ngroups <= ext4.groups_max);
@@ -206,8 +232,8 @@ fn fuzzObserver(_: void, smith: *Smith) anyerror!void {
     defer gpa.free(disk);
     const boot = try gpa.dupe(u8, disk);
     defer gpa.free(boot);
-    var mr: observer.MemReader = .{ .img = boot };
-    var rec: observer.Recorder = .{ .gpa = gpa };
+    var mr: MemReader = .{ .img = boot };
+    var rec: Recorder = .{ .gpa = gpa };
     defer rec.events.deinit(gpa);
     var obs = try observer.Observer.init(gpa, mr.reader(), rec.sink(), 1, .{ .journal_blocks = 8, .shadows = 4, .dir_blocks = 4, .owners = 4 });
     defer obs.deinit();
