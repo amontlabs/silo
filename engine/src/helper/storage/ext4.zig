@@ -51,6 +51,15 @@ pub const compat_has_journal = 0x4;
 pub const compat_sparse_super2 = 0x200;
 pub const compat_fast_commit = 0x400;
 pub const ro_sparse_super = 0x1;
+pub const incompat_flex_bg = 0x200;
+pub const incompat_csum_seed = 0x2000;
+
+/// The incompatible features the reader follows; any other bit could move what it reads.
+pub const incompat_read: u32 = incompat_filetype | incompat_recover | incompat_extents | incompat_64bit | incompat_flex_bg | incompat_csum_seed;
+/// The read-only features it follows: sparse_super, large_file, huge_file, gdt_csum, dir_nlink,
+/// extra_isize, metadata_csum, orphan_present. bigalloc (0x200) counts extents in clusters and
+/// is refused, as is any bit not named here.
+pub const ro_read: u32 = 0x1 | 0x2 | 0x8 | 0x10 | 0x20 | 0x40 | 0x400 | 0x10000;
 
 /// Group flags.
 pub const bg_inode_uninit = 0x1;
@@ -99,7 +108,8 @@ pub const Geo = struct {
         const incompat = le32(sb, 0x60);
         const compat = le32(sb, 0x5C);
         const ro = le32(sb, 0x64);
-        if (incompat & (incompat_inline | incompat_meta_bg) != 0) return error.Feature;
+        if (incompat & ~incompat_read != 0) return error.Feature;
+        if (ro & ~ro_read != 0) return error.Feature;
         if (compat & (compat_fast_commit | compat_sparse_super2) != 0) return error.Feature;
         const is64 = incompat & incompat_64bit != 0;
         const blocks_count = @as(u64, le32(sb, 4)) | if (is64) @as(u64, le32(sb, 0x150)) << 32 else 0;
@@ -178,13 +188,19 @@ pub const Geo = struct {
         return .{ .block = self.groups[g].itable + off / block_size, .off = @intCast(off % block_size) };
     }
 
-    /// The first inode held in block `b`, when `b` is a block of an inode table.
+    /// The first inode held in block `b`, when `b` is a block of an inode table. The tables lie
+    /// one after another (flex_bg) or each at the start of its group: both are found by a
+    /// division and checked, and any other layout by a walk of the groups.
     pub fn itableInode(self: *const Geo, b: u64) ?u32 {
         const per: u64 = block_size / self.inode_size;
-        for (self.groups, 0..) |g, gi| {
-            if (b >= g.itable and b < g.itable + self.itable_blocks) {
-                return @intCast(@as(u64, gi) * self.ipg + (b - g.itable) * per + 1);
-            }
+        var guess: [2]?u64 = .{ null, null };
+        if (self.groups.len > 0 and b >= self.groups[0].itable) guess[0] = (b - self.groups[0].itable) / self.itable_blocks;
+        if (b >= self.first_data) guess[1] = (b - self.first_data) / self.bpg;
+        for (0..guess.len + self.groups.len) |k| {
+            const gi: u64 = if (k < guess.len) guess[k] orelse continue else k - guess.len;
+            if (gi >= self.groups.len) continue;
+            const g = self.groups[@intCast(gi)];
+            if (b >= g.itable and b - g.itable < self.itable_blocks) return @intCast(gi * self.ipg + (b - g.itable) * per + 1);
         }
         return null;
     }
@@ -354,6 +370,33 @@ pub const Dirents = struct {
     }
 };
 
+/// A run of blocks.
+pub const Range = struct { start: u64, len: u64 };
+
+/// The blocks `Geo.isStaticMeta` names, as ranges in `out`, which holds `4 * ngroups + 1`:
+/// returns how many it wrote. They are in group order, neither sorted nor merged.
+pub fn staticRanges(geo: *const Geo, out: []Range) usize {
+    var n: usize = 0;
+    if (out.len == 0) return 0;
+    if (geo.first_data > 0) {
+        out[n] = .{ .start = 0, .len = geo.first_data };
+        n += 1;
+    }
+    for (geo.groups, 0..) |g, gi| {
+        if (n + 4 > out.len) break;
+        const gn: u32 = @intCast(gi);
+        if (geo.hasSuper(gn)) {
+            out[n] = .{ .start = geo.first_data + @as(u64, gn) * geo.bpg, .len = 1 + geo.gdt_blocks + geo.reserved_gdt };
+            n += 1;
+        }
+        out[n] = .{ .start = g.bbitmap, .len = 1 };
+        out[n + 1] = .{ .start = g.ibitmap, .len = 1 };
+        out[n + 2] = .{ .start = g.itable, .len = geo.itable_blocks };
+        n += 3;
+    }
+    return n;
+}
+
 const testing = std.testing;
 
 test "directory entries refuse a record that leaves the block" {
@@ -370,4 +413,36 @@ test "directory entries refuse a record that leaves the block" {
     std.mem.writeInt(u16, b[4..6], 3, .little);
     var bad: Dirents = .{ .block = &b };
     try testing.expectError(error.Dirent, bad.next());
+}
+
+test "a filesystem with a feature the reader does not follow is refused" {
+    const image = @import("image.zig");
+    const gpa = testing.allocator;
+    const img = try gpa.alloc(u8, 64 * block_size);
+    defer gpa.free(img);
+    const R = struct {
+        img: []const u8,
+        fn read(ctx: *anyopaque, b: u64, out: *Block) Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if ((b + 1) * block_size > self.img.len) return error.Unreadable;
+            out.* = self.img[@intCast(b * block_size)..][0..block_size].*;
+        }
+    };
+    var r: R = .{ .img = img };
+    const reader: Reader = .{ .ctx = &r, .read = R.read };
+    // bigalloc counts blocks in clusters; an unknown incompat bit could change any layout.
+    for ([_]struct { at: usize, bit: u32 }{ .{ .at = 0x64, .bit = 0x200 }, .{ .at = 0x64, .bit = 0x1000 }, .{ .at = 0x60, .bit = 0x10000 }, .{ .at = 0x60, .bit = 0x1 } }) |c| {
+        try image.format(img, true);
+        const sb = img[1024..2048];
+        std.mem.writeInt(u32, sb[c.at..][0..4], le32(sb, c.at) | c.bit, .little);
+        try testing.expectError(error.Feature, Geo.parse(gpa, sb, reader));
+    }
+    // What mke2fs sets by default is read.
+    try image.format(img, true);
+    const sb = img[1024..2048];
+    std.mem.writeInt(u32, sb[0x60..0x64], le32(sb, 0x60) | 0x200 | 0x2000 | 0x4, .little);
+    std.mem.writeInt(u32, sb[0x64..0x68], le32(sb, 0x64) | 0x2 | 0x8 | 0x10 | 0x20 | 0x40 | 0x400, .little);
+    std.mem.writeInt(u32, sb[0x5C..0x60], le32(sb, 0x5C) | 0x38, .little);
+    var geo = try Geo.parse(gpa, sb, reader);
+    geo.deinit(gpa);
 }

@@ -32,9 +32,11 @@ pub const flag_last = 8;
 
 /// The longest journal read: 64 MiB of 4 KiB blocks.
 pub const journal_max = 1 << 14;
-/// The most blocks one transaction writes, and revokes, that the reader keeps.
-pub const tags_max = 1024;
-pub const revokes_max = 1024;
+/// The most blocks one transaction writes, and revokes, that the reader keeps. A transaction
+/// reads at most one pass round the log, so no transaction of a journal the reader follows has
+/// more tags than this; revokes past it are a `too_long`.
+pub const tags_max = journal_max;
+pub const revokes_max = journal_max;
 
 pub const Reason = enum {
     superblock,
