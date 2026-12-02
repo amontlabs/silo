@@ -11,22 +11,24 @@ struct DiffPaneView: View {
     let computerId: UInt64
     let scope: ComputerScope
 
-    @State private var liveFrom: UInt64?
-    @State private var liveTo: UInt64?
+    /// The ends picked in Live. An end not picked follows the checkpoints: `to` the newest,
+    /// `from` the one before `to`.
+    @State private var livePick = LiveDiffPick()
     @State private var selectedPath: String?
     @Environment(\.palette) private var palette
 
     var body: some View {
         let checkpoints = WorkspaceScoping.sortedCheckpoints(store: store, computer: computerId)
-        let pair = comparedPair(checkpoints)
+        let order = liveOrder(checkpoints)
+        let pair = comparedPair(order)
         let key = pair.map { DiffKey(computer: computerId, from: $0.from, to: $0.to) }
         let facts = recordedFacts(pair: pair)
         VStack(spacing: 0) {
             DiffHeader(
-                scope: scope, checkpoints: checkpoints, pair: pair,
-                rows: key.flatMap { store.diffCache[$0]?.value }, liveFrom: $liveFrom, liveTo: $liveTo)
+                scope: scope, order: order, rows: fromRows(order, checkpoints: checkpoints), pair: pair,
+                diffRows: key.flatMap { store.diffCache[$0]?.value }, livePick: $livePick)
             Hairline()
-            content(key: key, pair: pair, checkpoints: checkpoints, facts: facts)
+            content(key: key, pair: pair, facts: facts)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .background(palette.canvas)
@@ -35,23 +37,35 @@ struct DiffPaneView: View {
             await store.loadDiff(key)
         }
         .onChange(of: key) { selectedPath = nil }
+        .onChange(of: order) { _, order in livePick = livePick.reconciled(with: order) }
     }
 
     // MARK: Which checkpoints
 
+    /// The checkpoints Live can compare, oldest first: the one this computer was forked from,
+    /// then its own.
+    private func liveOrder(_ checkpoints: [CheckpointRow]) -> LiveDiffPair.Order {
+        LiveDiffPair.Order(
+            base: store.projection?.computer(computerId)?.parentCheckpoint, checkpoints: checkpoints.map(\.id))
+    }
+
+    /// The rows the From picker lists: the checkpoint this computer was forked from, when it is
+    /// read, then the computer's own.
+    private func fromRows(_ order: LiveDiffPair.Order, checkpoints: [CheckpointRow]) -> [CheckpointRow] {
+        guard let base = order.base, let row = WorkspaceScoping.checkpoint(base, store: store) else { return checkpoints }
+        return [row] + checkpoints
+    }
+
     /// The two checkpoints compared: the receipt's, or in Live the two picked, by default the
     /// last checkpoint and the one before it.
-    private func comparedPair(_ checkpoints: [CheckpointRow]) -> (from: UInt64, to: UInt64)? {
+    private func comparedPair(_ order: LiveDiffPair.Order) -> (from: UInt64, to: UInt64)? {
         switch scope {
         case .receipt(let span):
             guard let from = span.from ?? WorkspaceScoping.previousCheckpoint(before: span.to, store: store, computer: computerId) else { return nil }
             return (from, span.to)
         case .live:
-            guard let to = liveTo ?? checkpoints.last?.id,
-                  let from = liveFrom ?? WorkspaceScoping.previousCheckpoint(before: to, store: store, computer: computerId),
-                  from != to
-            else { return nil }
-            return (from, to)
+            guard let pair = livePick.resolved(in: order) else { return nil }
+            return (pair.from, pair.to)
         }
     }
 
@@ -93,7 +107,7 @@ struct DiffPaneView: View {
     // MARK: Content
 
     @ViewBuilder
-    private func content(key: DiffKey?, pair: (from: UInt64, to: UInt64)?, checkpoints: [CheckpointRow], facts: RecordedFacts) -> some View {
+    private func content(key: DiffKey?, pair: (from: UInt64, to: UInt64)?, facts: RecordedFacts) -> some View {
         if let key, let pair {
             let state = store.diffCache[key]
             if let rows = state?.value {
@@ -120,7 +134,7 @@ struct DiffPaneView: View {
             } else if state?.unsupportedReason != nil {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
-                        DiffUnavailableCard(pair: pair)
+                        DiffUnavailableCard(pair: pair, reason: state?.unsupportedReason)
                             .padding(.horizontal, WorkspaceMetrics.gutter)
                         factsList(facts)
                     }
@@ -149,7 +163,7 @@ struct DiffPaneView: View {
             }
         } else {
             VStack(alignment: .leading, spacing: 0) {
-                noPairNotice(checkpoints)
+                noPairNotice()
                     .fixedSize()
                     .padding(WorkspaceMetrics.gutter)
                 if facts.span != nil { factsList(facts) }
@@ -159,7 +173,7 @@ struct DiffPaneView: View {
     }
 
     @ViewBuilder
-    private func noPairNotice(_ checkpoints: [CheckpointRow]) -> some View {
+    private func noPairNotice() -> some View {
         let state = store.checkpointsByComputer[computerId]
         if state?.value == nil, let reason = state?.unsupportedReason {
             WorkspaceNotice(symbol: "info.circle", text: reason)
@@ -177,9 +191,7 @@ struct DiffPaneView: View {
         } else if case .receipt(let span) = scope {
             WorkspaceNotice(symbol: "info.circle", text: "#\(span.to) is the first checkpoint of this computer, so there is none before it to compare.")
         } else {
-            WorkspaceNotice(
-                symbol: "info.circle",
-                text: checkpoints.count < 2 ? "Save two checkpoints to compare their files." : "Pick two different checkpoints to compare.")
+            WorkspaceNotice(symbol: "info.circle", text: "Save two checkpoints to compare their files.")
         }
     }
 
@@ -232,11 +244,12 @@ struct DiffPaneView: View {
 
 private struct DiffHeader: View {
     let scope: ComputerScope
-    let checkpoints: [CheckpointRow]
+    let order: LiveDiffPair.Order
+    /// The checkpoints the pickers list, oldest first, with the one forked from ahead of them.
+    let rows: [CheckpointRow]
     let pair: (from: UInt64, to: UInt64)?
-    let rows: [DiffRow]?
-    @Binding var liveFrom: UInt64?
-    @Binding var liveTo: UInt64?
+    let diffRows: [DiffRow]?
+    @Binding var livePick: LiveDiffPick
 
     @Environment(\.palette) private var palette
 
@@ -253,16 +266,27 @@ private struct DiffHeader: View {
                         .foregroundStyle(palette.ink)
                 }
             case .live:
-                DiffCheckpointPicker(title: "From", value: pair?.from, checkpoints: checkpoints) { liveFrom = $0 }
+                let shown = livePick.resolved(in: order)
+                DiffCheckpointPicker(
+                    title: "From", value: shown?.from, checkpoints: rows,
+                    choices: Set(shown?.fromChoices(in: order) ?? [])
+                ) { from in
+                    livePick = livePick.picking(from: from, in: order)
+                }
                 Image(systemName: "arrow.right")
                     .font(.system(size: 9, weight: .semibold))
                     .foregroundStyle(palette.ink3)
                     .accessibilityHidden(true)
-                DiffCheckpointPicker(title: "To", value: pair?.to, checkpoints: checkpoints) { liveTo = $0 }
+                DiffCheckpointPicker(
+                    title: "To", value: shown?.to, checkpoints: rows.filter { $0.id != order.base },
+                    choices: shown == nil ? [] : Set(LiveDiffPick.toChoices(in: order))
+                ) { to in
+                    livePick = livePick.picking(to: to, in: order)
+                }
             }
             Spacer(minLength: 8)
-            if let rows, !rows.isEmpty {
-                DiffCounts(rows: rows)
+            if let diffRows, !diffRows.isEmpty {
+                DiffCounts(rows: diffRows)
             }
         }
         .padding(.horizontal, WorkspaceMetrics.gutter)
@@ -270,10 +294,12 @@ private struct DiffHeader: View {
     }
 }
 
+/// One end of the Live pair. A checkpoint that end cannot take is listed but cannot be picked.
 private struct DiffCheckpointPicker: View {
     let title: String
     let value: UInt64?
     let checkpoints: [CheckpointRow]
+    let choices: Set<UInt64>
     let pick: (UInt64) -> Void
 
     @State private var isOpen = false
@@ -294,7 +320,7 @@ private struct DiffCheckpointPicker: View {
         }
         .buttonStyle(ActionButtonStyle(role: .secondary, compact: true))
         .focusEffectDisabled()
-        .disabled(checkpoints.isEmpty)
+        .disabled(choices.isEmpty)
         .accessibilityLabel("\(title) checkpoint")
         .accessibilityValue(value.map { "#\($0)" } ?? "None")
         .popover(isPresented: $isOpen, arrowEdge: .bottom) {
@@ -309,6 +335,7 @@ private struct DiffCheckpointPicker: View {
                                 WorkspaceCheckpointLine(row: row, selected: row.id == value)
                             }
                             .workspaceMenuRow()
+                            .disabled(row.id != value && !choices.contains(row.id))
                         }
                     }
                 }
@@ -552,7 +579,7 @@ private struct DiffRecordedLine: View {
     var body: some View {
         let spec = row.visual
         HStack(alignment: .top, spacing: 8) {
-            WorkspaceRailMark(kind: row.kind, alert: row.kind != .opinion && WorkspaceRecordText.isAlert(row.line))
+            EpistemicRail(kind: row.kind, alert: row.kind != .opinion && WorkspaceRecordText.isAlert(row.line))
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
                     Text(WorkspaceFormat.clock(row.line.time))
@@ -589,7 +616,7 @@ private struct DiffFactRow: View {
     var body: some View {
         let spec = EpistemicVisualSpec.of(kind)
         HStack(spacing: 8) {
-            WorkspaceRailMark(kind: kind, alert: alert)
+            EpistemicRail(kind: kind, alert: alert)
             Text(text)
                 .font(spec.usesItalicText ? .siloMono(.body).italic() : .siloMono(.body))
                 .foregroundStyle(kind == .report ? palette.ink2 : palette.ink)
@@ -612,9 +639,11 @@ private struct DiffFactRow: View {
     }
 }
 
-/// Says plainly, once, that this engine build cannot diff checkpoints yet.
-private struct DiffUnavailableCard: View {
+/// Says plainly, once, that this engine build cannot diff checkpoints yet, in the engine's own
+/// words when it gives them.
+struct DiffUnavailableCard: View {
     let pair: (from: UInt64, to: UInt64)
+    let reason: String?
 
     @Environment(\.palette) private var palette
 
@@ -626,7 +655,7 @@ private struct DiffUnavailableCard: View {
                     .foregroundStyle(palette.ink3)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("File diffs between checkpoints are not supported by this engine build yet.")
+                    Text(Self.text(reason))
                         .font(.silo(.body, weight: .medium))
                         .foregroundStyle(palette.ink)
                         .fixedSize(horizontal: false, vertical: true)
@@ -638,5 +667,106 @@ private struct DiffUnavailableCard: View {
             }
             .padding(12)
         }
+    }
+
+    nonisolated static func text(_ reason: String?) -> String {
+        let reason = reason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return reason.isEmpty ? "File diffs between checkpoints are not supported by this engine build yet." : reason
+    }
+}
+
+// MARK: - Live pair
+
+/// The two checkpoints the Live diff compares. `from` comes strictly before `to` in the order
+/// they were saved, so a reversed or empty pair cannot be built.
+struct LiveDiffPair: Equatable {
+    let from: UInt64
+    let to: UInt64
+
+    /// The checkpoints a pair can name, oldest first: the one the computer was forked from, which
+    /// can only be `from`, then the computer's own.
+    struct Order: Equatable {
+        let base: UInt64?
+        let checkpoints: [UInt64]
+
+        init(base: UInt64?, checkpoints: [UInt64]) {
+            self.checkpoints = checkpoints
+            self.base = base.flatMap { checkpoints.contains($0) ? nil : $0 }
+        }
+
+        var ids: [UInt64] { (base.map { [$0] } ?? []) + checkpoints }
+
+        func index(of id: UInt64) -> Int? { ids.firstIndex(of: id) }
+    }
+
+    /// `nil` unless both are in `order` and `from` comes before `to`.
+    init?(from: UInt64, to: UInt64, in order: Order) {
+        guard let fromIndex = order.index(of: from), let toIndex = order.index(of: to), fromIndex < toIndex else { return nil }
+        self.from = from
+        self.to = to
+    }
+
+    /// The last checkpoint and the one before it, the pair Live shows until an end is picked.
+    static func latest(in order: Order) -> LiveDiffPair? {
+        LiveDiffPick().resolved(in: order)
+    }
+
+    /// What `from` can move to: every checkpoint before `to`.
+    func fromChoices(in order: Order) -> [UInt64] {
+        guard let toIndex = order.index(of: to) else { return [] }
+        return Array(order.ids[..<toIndex])
+    }
+}
+
+/// The ends of the Live diff the person picked. An end left `nil` follows the checkpoints: `to`
+/// is the newest, so a new checkpoint moves it, and `from` is the one just before `to`.
+struct LiveDiffPick: Equatable {
+    var from: UInt64?
+    var to: UInt64?
+
+    /// The pair these picks show in `order`, always with `from` before `to`; `nil` only when
+    /// `order` holds fewer than two checkpoints. A picked `to` that is gone follows the newest
+    /// again, and a picked `from` that is gone or not before `to` becomes the one just before it.
+    func resolved(in order: Order) -> LiveDiffPair? {
+        let ids = order.ids
+        guard ids.count >= 2 else { return nil }
+        let toIndex = to.flatMap { order.index(of: $0) }.flatMap { $0 > 0 ? $0 : nil } ?? ids.count - 1
+        let fromIndex = from.flatMap { order.index(of: $0) }.flatMap { $0 < toIndex ? $0 : nil } ?? toIndex - 1
+        return LiveDiffPair(from: ids[fromIndex], to: ids[toIndex], in: order)
+    }
+
+    typealias Order = LiveDiffPair.Order
+
+    /// What `to` can be: every checkpoint with one before it.
+    static func toChoices(in order: Order) -> [UInt64] {
+        Array(order.ids.dropFirst())
+    }
+
+    /// `from` set to `id`. Picking the end already shown, or one not before `to`, changes nothing.
+    func picking(from id: UInt64, in order: Order) -> LiveDiffPick {
+        guard let shown = resolved(in: order), id != shown.from, shown.fromChoices(in: order).contains(id) else { return self }
+        return LiveDiffPick(from: id, to: to)
+    }
+
+    /// `to` set to `id`. When `from` would no longer come before it, `from` goes back to
+    /// following `to`. Picking the newest checkpoint returns `to` to following the newest, and
+    /// picking the end already shown changes nothing.
+    func picking(to id: UInt64, in order: Order) -> LiveDiffPick {
+        guard let shown = resolved(in: order), id != shown.to, Self.toChoices(in: order).contains(id) else { return self }
+        let keepsFrom = LiveDiffPair(from: shown.from, to: id, in: order) != nil
+        let nextTo: UInt64? = id == order.ids.last ? nil : id
+        return LiveDiffPick(from: keepsFrom ? from : nil, to: nextTo)
+    }
+
+    /// These picks with every end no longer valid in `order` dropped (missing, `to` with none
+    /// before it, or `from` no longer before `to`), so it follows the checkpoints again.
+    func reconciled(with order: Order) -> LiveDiffPick {
+        let nextTo = to.flatMap { id in order.index(of: id).flatMap { $0 > 0 ? id : nil } }
+        let toIndex = nextTo.flatMap { order.index(of: $0) } ?? (order.ids.count >= 2 ? order.ids.count - 1 : nil)
+        let nextFrom = from.flatMap { id -> UInt64? in
+            guard let fromIndex = order.index(of: id), let toIndex, fromIndex < toIndex else { return nil }
+            return id
+        }
+        return LiveDiffPick(from: nextFrom, to: nextTo)
     }
 }

@@ -95,11 +95,15 @@ struct Palette: Equatable, Sendable {
 
         // Indigo: an opinion from an extension, and nothing else. `opinionText` holds 7:1 on
         // canvas, on plane and on the wash over either. `opinionRail` is the indigo diamond rail
-        // beside an opinion and holds 3.5:1. `onOpinion` is for text on a solid `opinion` fill.
+        // beside an opinion and holds 3.5:1; under Increase Contrast it is the solid `opinion`.
+        // `onOpinion` is for text on a solid `opinion` fill.
         case .opinion: pick(0x8B7CF6, 0x6D28D9)
         case .opinionText: pick(0xB4A9FA, 0x5B21B6)
         case .opinionWash: isDark ? Swatch(hex: 0x8B7CF6, alpha: 0.14) : Swatch(hex: 0x6D28D9, alpha: 0.08)
-        case .opinionRail: isDark ? Swatch(hex: 0x8B7CF6, alpha: 0.80) : Swatch(hex: 0x6D28D9, alpha: 0.72)
+        case .opinionRail:
+            highContrast
+                ? pick(0x8B7CF6, 0x6D28D9)
+                : isDark ? Swatch(hex: 0x8B7CF6, alpha: 0.80) : Swatch(hex: 0x6D28D9, alpha: 0.72)
         case .onOpinion: pick(0x0E1014, 0xFFFFFF)
 
         // Syntax. Each holds 4.5:1 on canvas and on both diff washes. None is indigo: indigo is for

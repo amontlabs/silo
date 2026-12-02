@@ -18,7 +18,10 @@ struct TrafficLensView: View {
         let calls = span.receiptLines
             .filter { $0.kind == .modelCall || $0.kind == .toolCall }
             .map(PresentedRecordLine.init)
-        let selected = calls.first { $0.id == selection }
+        let picked = calls.first { $0.id == selection }
+        // Until a call is picked the newest shows as picked from the first frame, so the list
+        // opens on it.
+        let selected = picked ?? calls.last
         VStack(spacing: 0) {
             WorkspaceSpanNotices(span: span)
             Group {
@@ -47,9 +50,9 @@ struct TrafficLensView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .background(palette.canvas)
-        // The newest call is selected once when nothing is; new calls do not move the selection.
-        .task(id: selected == nil ? calls.last?.id : nil) {
-            if selected == nil, let last = calls.last?.id { selection = last }
+        // The newest call is then kept as the pick, so new calls do not move the selection.
+        .task(id: picked == nil ? calls.last?.id : nil) {
+            if picked == nil, let last = calls.last?.id { selection = last }
         }
     }
 
@@ -198,7 +201,7 @@ private struct TrafficRow: View {
         let spec = row.visual
         let alert = row.kind != .opinion && WorkspaceRecordText.isAlert(row.line)
         HStack(spacing: 8) {
-            WorkspaceRailMark(kind: row.kind, alert: alert)
+            EpistemicRail(kind: row.kind, alert: alert)
             Text(WorkspaceRecordText.tag(row.line))
                 .font(.silo(.caption, weight: .medium))
                 .foregroundStyle(palette.ink2)
@@ -269,15 +272,23 @@ private struct TrafficInspector: View {
     /// The computer the line is of, when it is not the one open.
     let from: String?
 
-    @State private var copied = false
+    /// The line last copied, while "Copied" shows. Each copy is a new round, so copying again
+    /// starts the wait over.
+    @State private var copied: CopyMark?
     @Environment(\.palette) private var palette
+
+    private struct CopyMark: Equatable {
+        let line: RecordLineID
+        let round: UInt64
+    }
 
     var body: some View {
         let spec = row.visual
+        let isCopied = copied?.line == row.id
         let alert = row.kind != .opinion && WorkspaceRecordText.isAlert(row.line)
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                WorkspaceRailMark(kind: row.kind, alert: alert)
+                EpistemicRail(kind: row.kind, alert: alert)
                     .frame(height: 20)
                 Text(TrafficText.title(row.line))
                     .font(spec.usesItalicText ? .siloMono(.body, weight: .semibold).italic() : .siloMono(.body, weight: .semibold))
@@ -294,9 +305,9 @@ private struct TrafficInspector: View {
                         .lineLimit(1)
                 }
                 Spacer(minLength: 8)
-                ActionButton(title: copied ? "Copied" : "Copy line", symbol: copied ? "checkmark" : "doc.on.doc", role: .ghost, size: .compact) {
+                ActionButton(title: isCopied ? "Copied" : "Copy line", symbol: isCopied ? "checkmark" : "doc.on.doc", role: .ghost, size: .compact) {
                     WorkspacePasteboard.copy(row.line.raw)
-                    copied = true
+                    copied = CopyMark(line: row.id, round: (copied?.round ?? 0) &+ 1)
                 }
             }
             .padding(.horizontal, WorkspaceMetrics.gutter)
@@ -315,7 +326,11 @@ private struct TrafficInspector: View {
             .workspaceHardScrollTop()
         }
         .accessibilityElement(children: .contain)
-        .onChange(of: row.id) { copied = false }
+        .task(id: copied) {
+            guard copied != nil else { return }
+            do { try await Task.sleep(for: .seconds(1.5)) } catch { return }
+            copied = nil
+        }
     }
 
     /// The line's number, time and source, then each field whose value is a single value.
