@@ -40,6 +40,8 @@ pub const pem_max = 16384;
 const journal_extents_max = 64;
 /// The most revoke records a journal replay keeps.
 const revokes_max = 1 << 20;
+/// The most journal blocks a replay reads: 64 MiB of a log that waits for its replay.
+const replay_blocks_max = 1 << 14;
 
 pub const Error = files.Error || error{Journal};
 
@@ -84,17 +86,48 @@ pub fn scrub(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, tokens: []c
     if (tokens.len > 0) try fs.splitTokens(tokens, prefix_max + token_span_max);
 }
 
+/// The journal's blocks, read when the replay first asks for each and kept until it ends. A log
+/// that asks for more than `replay_blocks_max` fails the replay rather than stop part way: a
+/// transaction left out would leave its bitmap out of the free-block punch.
 const Journal = struct {
+    gpa: std.mem.Allocator,
     sup: jbd2.Super,
     /// The filesystem block of each journal position.
     map: []u64,
-    /// The whole journal, read once.
-    bytes: []u8,
+    dr: *DiskReader,
+    read: std.AutoHashMapUnmanaged(u32, *jbd2.Block) = .empty,
+    /// A block could not be read or kept: the replay fails.
+    failed: bool = false,
+
+    fn deinit(self: *Journal) void {
+        var it = self.read.valueIterator();
+        while (it.next()) |b| self.gpa.destroy(b.*);
+        self.read.deinit(self.gpa);
+    }
 
     fn get(ctx: *anyopaque, pos: u32) ?*const jbd2.Block {
         const self: *Journal = @ptrCast(@alignCast(ctx));
         if (pos >= self.map.len) return null;
-        return self.bytes[@as(usize, pos) * block_size ..][0..block_size];
+        if (self.read.get(pos)) |b| return b;
+        if (self.read.count() >= replay_blocks_max) {
+            self.failed = true;
+            return null;
+        }
+        const b = self.gpa.create(jbd2.Block) catch {
+            self.failed = true;
+            return null;
+        };
+        self.dr.reader().get(self.map[pos], b) catch {
+            self.gpa.destroy(b);
+            self.failed = true;
+            return null;
+        };
+        self.read.put(self.gpa, pos, b) catch {
+            self.gpa.destroy(b);
+            self.failed = true;
+            return null;
+        };
+        return b;
     }
 
     fn source(self: *Journal) jbd2.Source {
@@ -142,11 +175,10 @@ fn replay(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, geo: *const ex
     const sup = jbd2.Super.parse(&jsb) orelse return error.Journal;
     if (sup.maxlen > map.len) return error.Journal;
     if (sup.start != 0) {
-        const bytes = try gpa.alloc(u8, @as(usize, sup.maxlen) * block_size);
-        defer gpa.free(bytes);
-        for (0..sup.maxlen) |p| try dr.reader().get(map[p], bytes[p * block_size ..][0..block_size]);
-        var j: Journal = .{ .sup = sup, .map = map[0..sup.maxlen], .bytes = bytes };
+        var j: Journal = .{ .gpa = gpa, .sup = sup, .map = map[0..sup.maxlen], .dr = dr };
+        defer j.deinit();
         const next = try replayLog(gpa, s, h, geo, &j);
+        if (j.failed) return error.Journal;
         // The journal is empty, and the filesystem needs no recovery.
         std.mem.writeInt(u32, jsb[0x18..0x1C], next, .big);
         std.mem.writeInt(u32, jsb[0x1C..0x20], 0, .big);

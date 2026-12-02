@@ -574,8 +574,9 @@ test "a committed transaction reads back from the journal" {
             }
         };
         var src: Src = .{ .disk = disk };
-        var t: jbd2.Txn = .{};
-        const r = jbd2.parseTxn(&s, .{ .ctx = &src, .get = Src.get }, s.start, s.sequence, &t);
+        const t = try testing.allocator.create(jbd2.Txn);
+        defer testing.allocator.destroy(t);
+        const r = jbd2.parseTxn(&s, .{ .ctx = &src, .get = Src.get }, s.start, s.sequence, t);
         try testing.expect(r == .done);
         try testing.expectEqual(@as(usize, 2), t.tag_count);
         try testing.expect(t.tags[1].escaped);
@@ -584,7 +585,7 @@ test "a committed transaction reads back from the journal" {
         try testing.expectEqualSlices(u8, block(logical, 41), &data);
         // A torn data block fails its checksum when the journal has one.
         block(disk, journal_block + t.tags[0].pos)[100] ^= 1;
-        const torn = jbd2.parseTxn(&s, .{ .ctx = &src, .get = Src.get }, s.start, s.sequence, &t);
+        const torn = jbd2.parseTxn(&s, .{ .ctx = &src, .get = Src.get }, s.start, s.sequence, t);
         try testing.expect((torn == .bad) == csum);
     }
 }

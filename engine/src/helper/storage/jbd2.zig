@@ -30,8 +30,8 @@ pub const flag_escape = 1;
 pub const flag_same_uuid = 2;
 pub const flag_last = 8;
 
-/// The longest journal read: 64 MiB of 4 KiB blocks.
-pub const journal_max = 1 << 14;
+/// The longest journal read: 1 GiB of 4 KiB blocks, the largest journal `mke2fs` makes.
+pub const journal_max = 1 << 18;
 /// The most blocks one transaction writes, and revokes, that the reader keeps. A transaction
 /// reads at most one pass round the log, so no transaction of a journal the reader follows has
 /// more tags than this; revokes past it are a `too_long`.
@@ -289,4 +289,17 @@ test "a forged superblock is refused" {
     try testing.expect(Super.parse(&b) == null);
     std.mem.writeInt(u32, b[0x28..0x2C], incompat_async, .big);
     try testing.expect(Super.parse(&b) == null);
+}
+
+test "a journal as large as mke2fs makes them is read" {
+    var b: Block = @splat(0);
+    std.mem.writeInt(u32, b[0..4], magic, .big);
+    std.mem.writeInt(u32, b[4..8], block_super_v2, .big);
+    std.mem.writeInt(u32, b[0xC..0x10], block_size, .big);
+    std.mem.writeInt(u32, b[0x14..0x18], 1, .big);
+    // 128 MiB and 1 GiB: what mke2fs gives a disk of tens of GiB, and its largest.
+    for ([_]u32{ 32768, 262144 }) |len| {
+        std.mem.writeInt(u32, b[0x10..0x14], len, .big);
+        try testing.expect(Super.parse(&b) != null);
+    }
 }
