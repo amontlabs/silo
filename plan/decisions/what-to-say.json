@@ -1,4 +1,4 @@
 {
   "asks": "What do we say about Silo?",
-  "answer": "Your agents get a computer of their own, macOS or Linux, on your Mac. Inside they have full access, and nothing asks for approval. You see what they did: what ran, what changed, where it connected and what it cost. You can go back to any checkpoint, or continue from it in a fork. It works under any agent program."
+  "answer": "Computers for agents, built on deterministic primitives. Silo runs your usual agents and tools with full access inside isolated macOS and Linux computers on your own machines, with nothing from your host shared in unless you put it there. From outside the network and virtual disk edges, where nothing inside can reach, Silo keeps an append-only record of facts, holds secrets off the computer, and takes automatic copy-on-write checkpoints you can restore or fork from. Exact rules act on facts, while reports and classifier opinions can trigger only protective precautions that never grant access or destroy data. The core holds only mechanisms, so you, your agents and isolated extensions can verify what happened and build guardrails on top."
 }

@@ -1,29 +1,41 @@
-# A secret from the team's secret store
+# A secret from a host command or the team's secret store
 
 ## The choice
 
-An agent's part, 24 November 2026. A team keeps its GitHub machine user's token and its staging
-database password in 1Password. A recipe in the repository names both secrets. Today each member
-would copy each value from 1Password into Silo's prompt, and copy it again after each rotation.
+An agent's part, updated 2 December 2026 (original choice 24 November 2026). A team keeps its GitHub
+token and staging credentials in 1Password, or issues short-lived tokens through CLIs such as
+`gh auth token`, `op read`, `aws` or `gcloud`. Today each member would copy each value into Silo's
+prompt and copy it again after each rotation.
 
-How the vendors do it in 2026. 1Password's service accounts give a program the values of the vaults
-it may read, and `op run` puts them in a process's environment, so the agent can read them. Doppler
-gives agents short-lived credentials. The brokers built for agents keep the value out of the agent:
-TRM Labs puts a broker "in the agent's request path"; the agent "carries a placeholder — never the
-real secret", and the value comes from HashiCorp Vault. Infisical's Agent Vault and 1Password's
-OpenShell work the same way. That is how Silo's placeholders already work (`secret-placeholder`).
+How the vendors do it in 2026. Docker Sandboxes (`sbx secret set github --command 'gh auth token'`,
+documented in `research/2026-12-02-docker-sandboxes-comparison`) resolves a secret on the host by
+running a user-configured local command, covering every CLI credential helper and password manager
+CLI through one general mechanism. Separately, 1Password's OpenShell, Infisical's Agent Vault and
+TRM Labs' Vault broker resolve store references on the host and keep placeholders inside the agent's
+environment, matching Silo's placeholders (`secret-placeholder-v2`).
 
 The options:
 
-- A reference into the store, resolved by the engine when a request uses it (recommended). The
-  secret holds `op://Engineering/github-bot/token` instead of a value. The engine fetches the value
-  with the person's own access to the store, keeps it in memory, and swaps it in as for any secret.
-  A member without access to that vault does not get it. It costs one integration per store, and on
-  a host nobody sits at, a token for the store kept in the Keychain.
+- Host command resolution first, with direct store references alongside it (recommended). You can
+  bind a secret to a local host command (`gh auth token`, `op read op://Engineering/github-bot/token`,
+  `gcloud auth print-access-token`) or a store reference. The engine runs the command on the host
+  when a request uses the secret, under a timeout, keeps stdout in memory only, and swaps the value
+  at the boundary. Because one command mechanism serves every password manager and CLI token helper,
+  it fits `mechanism-not-use` without waiting for four bespoke vendor SDK integrations. Bad paths:
+  the command is configured strictly by you on the host (never read from a repository, recipe or
+  guest), standard error is never treated as a secret value, a non-zero exit or timeout refuses the
+  outbound request and writes the refusal to the record, and the resolved bytes are never written to
+  disk or the record. It costs spawning a host process when a secret is resolved or refreshed.
+- Bespoke integrations per secret store only (the 24 November option). The secret holds
+  `op://Engineering/github-bot/token` and the engine maintains one client per store (1Password,
+  Vault, Doppler, Infisical). It costs four vendor integrations before covering CLIs such as
+  `gh auth token` or `pass`.
 - Values copied into Silo. It costs a copy per member and per rotation, and a revoked value that
   still works in Silo until someone notices.
-- Values put in the computer with the store's own tool. It costs the rule that a secret's value
-  never enters a computer (`secret-values`).
+- Values put in the computer with the store's own tool (`op run`). It breaks the property that a
+  secret's value never enters a computer (`secret-values-v2`).
 
-Recommended: a reference resolved by the engine. Which stores come first, and how the engine
-signs in to each on a host nobody sits at, are details settled when it is built.
+Recommended: host command resolution first (borrowed from Docker Sandboxes'
+`sbx secret set --command`), with direct store references optional on top. Caching TTL, refresh on
+401, and how the engine signs in to a store on a host nobody sits at are details settled when it is
+built.

@@ -1,4 +1,4 @@
 {
   "asks": "What is Silo, in one sentence?",
-  "answer": "Install Silo and your agents work as they do today, with full access, in a virtual machine of their own. Silo sits outside it, where they cannot reach, and records what they run, change and send. You, your agents and the extensions you add read that record while the work runs or long after, and can act on it at the edge."
+  "answer": "Computers for agents, built on deterministic primitives. Silo runs your usual agents and tools in isolated macOS and Linux computers, sitting outside their reach as a composable base."
 }

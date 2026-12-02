@@ -10,6 +10,35 @@ And gives the reason it can be said: only agents work there, so a complete accou
 
 ## The choice
 
+An agent's part, 2 December 2026. The home page (`website/index.html`) and `README.md` moved to
+"Computers for agents, built on deterministic primitives. Silo runs your usual agents and tools in
+isolated macOS and Linux computers, sitting outside their reach as a composable base." Meanwhile
+this decision still carried the 28 November draft ("Install Silo and your agents work as they do
+today...").
+
+A developer compares Silo with Docker Sandboxes (`sbx`), which Docker repositioned on 19 November
+2026 around running coding agents in Linux microVMs with host-side network policies and proxy
+secrets (`research/2026-12-02-docker-sandboxes-comparison`). Opening with "Install Silo and your
+agents work as they do today, with full access, in a virtual machine of their own" reads like a
+general Linux agent VM wrapper before mentioning what sets Silo apart.
+
+The options:
+
+- Match the live website wording (recommended). "Computers for agents, built on deterministic
+  primitives. Silo runs your usual agents and tools in isolated macOS and Linux computers, sitting
+  outside their reach as a composable base." It names the deterministic primitives, both macOS and
+  Linux computers, the outside position and the composable base in two short sentences. It costs
+  using the phrase "computers for agents", which earlier notes worried might group Silo with cloud
+  VMs until the second clause qualifies it.
+- Keep the 28 November draft. It emphasizes low friction first ("work as they do today") and names
+  the record directly. It costs drifting from `website/index.html` and `README.md`, and sounding
+  like a generic local microVM wrapper in the opening clause.
+
+Recommended: match the live website wording, keeping the plan aligned with `website/index.html`,
+`README.md` and `plan/PRODUCT.md`.
+
+## The earlier choice, 27 November 2026
+
 An agent's part, 27 November 2026. polarzero read the sentence of 24 November, which ended on
 "send and spend", and said the description was "just a list that is not super attractive or
 promising". polarzero then said what Silo is for:

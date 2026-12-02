@@ -19,3 +19,13 @@ The options:
   licence forbids.
 
 Recommended: say it. It changes nothing for the first builds, which run on your own Mac.
+
+## Context from Docker Cloud Sandboxes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-02-docker-sandboxes-comparison`. Docker
+Cloud Sandboxes (`sbx move` between laptop and remote Linux microVMs, cloud `sandbox.snapshot()`
+with memory capture, and `sbx schedule`) confirms the demand for moving an unattended multi-hour
+run off a laptop before it sleeps. When Silo adds remote hosts (`linux-server-host`,
+`moving-main`), carrying a computer's disk and checkpoint history smoothly between your Mac and a
+remote Linux server you own or rent addresses that same workflow without requiring a proprietary
+cloud.

@@ -57,3 +57,7 @@ An agent's part, 2 December 2026, from `research/2026-12-01-plan-and-threat-mode
   only for a `redirect_uri` to loopback in the link itself.
 - **The `silo` command inside a computer**, by which an agent makes forks and fresh computers, is a
   way between computers (notes of `agents-making-computers`).
+- **Outside MCP servers (`mcp-channel`).** Added on 2 December 2026 from
+  `research/2026-12-02-docker-sandboxes-comparison` (inspired by Docker Sandboxes' `sbx mcp`
+  gateway): if taken, a boundary MCP channel becomes the ninth channel so local and credentialed
+  MCP servers stay outside the computer with per-tool recording and rules.

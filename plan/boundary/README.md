@@ -42,7 +42,7 @@ show what was sent to it, or its size (`record-shows-what-was-sent`).
   `ask-reaches-you`, `program-gives-up-first`, `actions-that-never-wait`.
 - What a computer can reach, to decide: `device-out-of-reach`, `reach-of-a-computer`,
   `paths-out-are-shown`, `guarantees-outside-the-computer`,
-  `safe-fresh-install`, `channel-list`.
+  `safe-fresh-install`, `channel-list`, `mcp-channel`.
 - Secrets, to decide: `secret-values`, `secret-placeholder`, `ssh-keys`, `exchanged-tokens`,
   `cloud-credentials`, `secret-entry`, `secret-limits`,
   `secret-and-prompt-cache`, `blockchain-keys`, `planted-values`.

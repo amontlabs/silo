@@ -2,6 +2,29 @@
 
 ## The choice
 
+An agent's part, 2 December 2026. Someone asks what Silo is, and you have five sentences. The
+earlier 22 November draft still described Silo as "on your Mac", counted "what it cost" as a core
+feature (since moved to an extension by `spend-and-budgets-ship-as-an-extension`), and claimed "It
+works under any agent program" without stating the boundary and record model that separates Silo
+from local microVM wrappers like Docker Sandboxes
+(`research/2026-12-02-docker-sandboxes-comparison`).
+
+The options:
+
+- Deterministic primitives outside, matching `website/index.html`, `README.md` and
+  `plan/PRODUCT.md` (recommended). Five sentences covering the headline, isolated macOS and Linux
+  computers with full access inside and nothing shared from the host, the append-only record,
+  boundary secrets and automatic copy-on-write checkpoints outside, the rule-vs-precaution split
+  (`less-sure-less-power`), and the mechanism-only core for isolated extensions. It costs slightly
+  denser technical language than the 22 November draft.
+- Keep the 22 November five lines. They are short and easy to scan. They cost drifting from the
+  live website and `README.md`, naming spend as core, limiting the description to a Mac, and
+  leaving out the deterministic-primitives and composable-base positioning.
+
+Recommended: deterministic primitives outside.
+
+## The earlier choice, 22 November 2026
+
 An agent's part, 22 November 2026. Someone at a meetup asks what Silo is, and you have five
 sentences.
 

@@ -46,3 +46,13 @@ reworded to stay true:
 - "The built-in sandbox of my agent program is enough." A public case of March 2026 backs the
   answer: an agent got past a deny rule on `npx` by calling it through `/proc/self/root`, and when
   the sandbox stopped that, it asked for approval to run outside the sandbox.
+
+## Checked against Docker Sandboxes, 2 December 2026
+
+An agent's part, from `research/2026-12-02-docker-sandboxes-comparison`. Docker Sandboxes (`sbx`)
+now ships local Linux microVMs with host-side network policies (including Layer-7 HTTP method and
+path rules), held network approvals, placeholder credential injection with OAuth refresh and cloud
+snapshots, while omitting prompts, outputs and tool calls from its audit logs by design, relying on
+in-guest mixins (such as Chainloop) for session receipts, supporting Linux guests only, and shipping
+a closed-source runtime that requires a Docker account login locally. The "Sandbox products already
+exist." answer is updated to state the actual differences that still hold.

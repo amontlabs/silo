@@ -83,3 +83,12 @@ default. In a fork with no grant, `scp fork-3:/work/secret.txt .` takes a file o
 proposes to add "the way in from your Mac (a terminal, an editor)" to `channel-list`, and to say
 here that the yes grants it to every computer, present and future. A second audit asks to remove
 "repository access" from `channel-list`, since `security-framing` says no destination is special.
+
+## Context from Docker Sandboxes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-02-docker-sandboxes-comparison`. Docker
+Sandboxes' `sbx setup ssh` confirms this named SSH-entry approach: it writes host SSH entries
+(`<name>.sbx`) so VS Code, Cursor and desktop apps attach by name without manual configuration, and
+`--auto-create` wires desktop app profiles on macOS and Windows. Silo follows the same zero-prompt
+named SSH config pattern while keeping `ForwardAgent no` by default (`computer-reached-over-ssh`),
+unlike Docker Sandboxes' default SSH agent forwarding without per-host policy (`ssh-keys`).

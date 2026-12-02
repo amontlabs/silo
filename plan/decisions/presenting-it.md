@@ -2,6 +2,33 @@
 
 ## The choice
 
+An agent's part, 2 December 2026. The home page (`website/index.html`), `README.md` and
+`plan/PRODUCT.md` now lead with the headline "Computers for agents, built on deterministic
+primitives." followed by the inside/probabilistic vs. outside/deterministic contrast and live
+walkthroughs. Meanwhile this decision's 22 November answer still warned against saying "computers
+for agents" and still mentioned "the dashboard built by hand" (a word `guides/writing.md` avoids).
+
+Docker's November 2026 reposition around closed-source local microVMs with a mandatory login
+(`research/2026-12-02-docker-sandboxes-comparison`) also sharpened the last two sentences: being
+easy to try alone with no account gate, and keeping the engine readable and open source, are concrete
+differences rather than background ideals.
+
+The options:
+
+- Align with the current site and README thesis (recommended). Lead with the structural contrast
+  between inside/probabilistic controls and deterministic primitives outside, keep the headline
+  "Computers for agents, built on deterministic primitives.", show concrete receipts and examples
+  from real runs alongside what Silo replaces, and call out no account gate beside open source. It
+  costs naming the category ("computers for agents") up front, qualified immediately by
+  "deterministic primitives".
+- Keep the 22 November framing. It avoids naming a category in the first line. It costs
+  contradicting `website/index.html` and `README.md`, keeping "dashboard", and leaving out the
+  inside-vs-outside thesis.
+
+Recommended: align with the current site and README thesis.
+
+## The earlier choice, 22 November 2026
+
 An agent's part, 22 November 2026. A developer lands on the home page from a link, and gives it
 thirty seconds.
 

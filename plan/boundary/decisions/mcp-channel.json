@@ -1,0 +1,9 @@
+{
+  "asks": "How does a computer reach local or credentialed MCP servers without holding their secrets?",
+  "answer": "Through a boundary MCP channel, governed like any other channel. An MCP server that holds secrets or talks to host services runs outside the computer—either on the host or in its own isolated extension computer (`extension-code-in-its-own-computer`)—and the boundary exposes only the allowed MCP tools to the computer. Secrets for the MCP server never enter the computer, every tool call and its outcome are written to the record as facts, and rules, precautions and holds apply per server and per tool before the call executes.",
+  "needs": [
+    "channel-list",
+    "extension-ships-a-computer",
+    "secret-placeholder-v2"
+  ]
+}

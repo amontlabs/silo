@@ -66,3 +66,18 @@ An agent's part, 2 December 2026, from
 a computer made for the build, with no secret, nothing of your Mac, and a network that reaches only
 the sources the recipe pins. Nix is evaluated in pure mode. A private source is fetched by the
 computer the recipe makes, at run time."
+
+## Notes on Docker Sandbox Kits (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-02-docker-sandboxes-comparison`. Docker's
+open Sandbox Kit specification (`docker/sandbox-kit-spec` v3, Apache 2.0) packages a Linux
+`workload` root filesystem plus `mixin` overlays and typed capability requests inside a standard
+OCI image pinned by content digest, and includes `kit-tck runtime` so independent runtimes can test
+conformance. Teams already maintain Dockerfiles and OCI images far more often than Nix flakes, and
+pinning an OCI digest gives reproducible Linux root filesystems without a large Nix store.
+
+This does not require replacing Nix for Silo's own TOML recipes or macOS CLI layers, and Silo
+should not sit on top of Docker's closed `sbx` runtime. Before building the recipes layer
+post-MVP, weigh whether Linux computers should support unpacking an OCI Sandbox Kit workload layer
+alongside Nix-built recipes (with a post-MVP `kit-tck runtime` adapter), so Silo can run published
+agent Kits directly on its open engine while keeping Nix for Silo-native recipes.

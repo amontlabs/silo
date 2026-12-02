@@ -34,3 +34,16 @@ the fork's copy of it send the push, and both are forwarded (TLC, 8 states). "A 
 than its parent" does not forbid it, since a copy of a yes is not more. Proposed, added: "A fork
 starts with no ask, no answer and no late yes of its parent; a request from the fork is asked about
 anew."
+
+## Local Git fetch from Docker Sandboxes (December 2026)
+
+An agent's part, 2 December 2026, from `research/2026-12-02-docker-sandboxes-comparison`. Docker
+Sandboxes' `--clone` mode isolates an agent in a private clone and wires a local Git remote on the
+host (`git fetch sandbox-<name>`) so commits come back to the Mac without pushing work-in-progress
+branches to GitHub. In Silo, the same local Git fetch workflow works over the computer's existing
+SSH channel (`git fetch silo-<computer>`), giving local commit review on your Mac or parent
+computer while keeping zero `virtio-fs` host folder sharing (avoiding the class of macOS host
+escape seen in Docker Sandboxes' `CVE-2026-77179`). The fetch is initiated by you from outside,
+never pushed by the fork, and obeys the same hostile-computer copy cautions checked in
+`research/2026-12-02-ssh-transfer-and-apfs-punch-probes` (Git object transfer only, never executing
+remote hooks on the host).

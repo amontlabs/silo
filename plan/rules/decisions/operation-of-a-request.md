@@ -45,3 +45,10 @@ right, in 0.06 ms per request at the median.
   project's own host, which the Management API spec does not cover. A set that lists operations
   by exact path would hold all 14 as unknown, without their sentence. A set should match the
   version segment of a path as any version.
+- Staging note (2 December 2026, from `research/2026-12-02-docker-sandboxes-comparison`): Docker
+  Sandboxes (`sbx policy allow network <host> --method ... --path ... --query ...`, and
+  `network-policy@2` in `docker/sandbox-kit-spec`) ships Layer-7 HTTP method, path and query rules
+  locally today. While method and path alone do not cover GraphQL, AWS form bodies, Git pushes or
+  SQL inside POST bodies (the core reason for `operation-of-a-request`), shipping REST method, path
+  and query matching as the first parser right after MVP closes the immediate per-endpoint rule gap
+  while keeping the rule schema ready for GraphQL, AWS, MCP, Git and SQL parsers next.
