@@ -121,7 +121,7 @@ pub fn digestOf(value: []const u8) [32]u8 {
 }
 
 /// Whether `p` gives a connection to `host` the value `held` names, unchanged.
-fn gives(p: *const Config, host: []const u8, held: Held) bool {
+pub fn gives(p: *const Config, host: []const u8, held: Held) bool {
     for (p.secrets) |s| {
         if (!p.holds(s) or !std.mem.eql(u8, s.name, held.name)) continue;
         if (!Config.inList(s.hosts, host)) return false;
@@ -130,11 +130,33 @@ fn gives(p: *const Config, host: []const u8, held: Held) bool {
     return false;
 }
 
-/// Whether policy `p` still allows a connection that asked `ask`, was decided `was`, and holds
-/// `held`: the same decision, and every value it holds still attached to this computer for its
-/// host, unchanged. A secret attached since is no reason to cut: the connection gains nothing.
-pub fn stillAllows(p: *const Config, ask: Ask, was: Decision, held: []const Held) bool {
+/// A digest of the rules `p` holds each request to `host` by, past the decision: the network
+/// setting, whether the host is a model host, and the subscription sign-ins known for it. A
+/// connection keeps the policy it was decided by for its requests, so one whose rules a newer
+/// policy changes is cut rather than held to rules no longer in force.
+pub fn rulesOf(p: *const Config, host: []const u8) [32]u8 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update(@tagName(p.mode));
+    h.update(if (Config.inList(p.model_hosts, host)) "\x01" else "\x00");
+    for (p.subscriptions) |s| {
+        if (!std.ascii.eqlIgnoreCase(s.host, host)) continue;
+        var len: [8]u8 = undefined;
+        std.mem.writeInt(u64, &len, s.account.len, .little);
+        h.update(&len);
+        h.update(s.account);
+    }
+    var d: [32]u8 = undefined;
+    h.final(&d);
+    return d;
+}
+
+/// Whether policy `p` still allows a connection that asked `ask`, was decided `was` under the
+/// rules `rules` (`rulesOf`), and holds `held`: the same decision, the same rules, and every
+/// value it holds still attached to this computer for its host, unchanged. A secret attached
+/// since is no reason to cut: the connection gains nothing.
+pub fn stillAllows(p: *const Config, ask: Ask, was: Decision, rules: [32]u8, held: []const Held) bool {
     if (!decide(p, ask).same(was)) return false;
+    if (!std.mem.eql(u8, &rulesOf(p, ask.host), &rules)) return false;
     for (held) |h| {
         if (!gives(p, ask.host, h)) return false;
     }
@@ -149,11 +171,16 @@ pub const Entry = struct {
     ask: Ask = .{ .host = "" },
     host_buf: [254]u8 = undefined,
     decision: Decision = .pass,
+    /// The rules it was decided under (`rulesOf`).
+    rules: [32]u8 = @splat(0),
     held: [held_max]Held = undefined,
     held_names: [held_max][64]u8 = undefined,
     held_len: usize = 0,
     /// The epoch it was last checked against.
     epoch: u64 = 0,
+    /// The network setting of the policy it was last checked against: a limited computer's
+    /// requests to a model host are read before they are sent.
+    mode: config.NetworkMode = .open,
     /// Its sockets, shut down when it is cut. -1 when it has none yet.
     fds: [2]net.Fd = .{ -1, -1 },
     /// A newer policy no longer allows it: it must end, and nothing more of it goes on.
@@ -213,7 +240,10 @@ pub const Registry = struct {
         e.ask = ask;
         e.ask.host = e.host_buf[0..n];
         e.decision = decide(r.policy, e.ask);
+        e.rules = rulesOf(r.policy, e.ask.host);
         e.epoch = r.policy.epoch;
+        e.fds = .{ -1, -1 };
+        e.mode = r.policy.mode;
         e.held_len = 0;
         switch (e.decision) {
             .read => {
@@ -259,16 +289,39 @@ pub const Registry = struct {
     /// Whether a request read now may go on: the connection is not cut, and the policy in
     /// force still allows it. One it no longer allows is cut here.
     pub fn check(r: *Registry, e: *Entry) bool {
+        return r.gate(e) != null;
+    }
+
+    /// `check`, with the network setting in force when the request goes on, or null when it
+    /// does not.
+    pub fn gate(r: *Registry, e: *Entry) ?config.NetworkMode {
         r.lock();
         defer r.unlock();
-        if (e.cut) return false;
-        if (e.epoch == r.policy.epoch) return true;
-        if (stillAllows(r.policy, e.ask, e.decision, e.heldSlice())) {
+        if (e.cut) return null;
+        if (e.epoch == r.policy.epoch) return e.mode;
+        if (stillAllows(r.policy, e.ask, e.decision, e.rules, e.heldSlice())) {
             e.epoch = r.policy.epoch;
-            return true;
+            e.mode = r.policy.mode;
+            return e.mode;
         }
         r.markCut(e);
-        return false;
+        return null;
+    }
+
+    /// Takes a socket of the connection back from the registry, before the connection closes
+    /// it: a number closed may be given to another connection's socket, which a cut must never
+    /// shut down.
+    pub fn detach(r: *Registry, e: *Entry, slot: u1) void {
+        r.lock();
+        defer r.unlock();
+        e.fds[slot] = -1;
+    }
+
+    /// The network setting of the policy in force.
+    pub fn mode(r: *Registry) config.NetworkMode {
+        r.lock();
+        defer r.unlock();
+        return r.policy.mode;
     }
 
     fn markCut(r: *Registry, e: *Entry) void {
@@ -310,8 +363,9 @@ pub const Registry = struct {
         var it = r.head;
         while (it) |e| : (it = e.next) {
             if (e.cut) continue;
-            if (stillAllows(next, e.ask, e.decision, e.heldSlice())) {
+            if (stillAllows(next, e.ask, e.decision, e.rules, e.heldSlice())) {
                 e.epoch = next.epoch;
+                e.mode = next.mode;
             } else r.markCut(e);
         }
         return old;
@@ -405,6 +459,7 @@ test "an open computer passes addresses and reads its read hosts; a closed one r
 const Model = struct {
     fn allowed(p: *const Config, e: *const Entry) bool {
         if (!decide(p, e.ask).same(e.decision)) return false;
+        if (!std.mem.eql(u8, &rulesOf(p, e.ask.host), &e.rules)) return false;
         for (e.heldSlice()) |h| {
             var found = false;
             for (p.secrets) |s| {

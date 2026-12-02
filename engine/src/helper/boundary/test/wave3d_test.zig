@@ -139,8 +139,11 @@ test "the value in bytes a decoder steps over is found: a zstd skippable frame, 
 
 const View = struct {
     out: std.ArrayList(u8) = .empty,
+    failed: bool = false,
     pub fn view(v: *View, b: u8, _: u64, _: u64, _: bool) void {
-        v.out.append(gpa, b) catch @panic("OOM");
+        v.out.append(gpa, b) catch {
+            v.failed = true;
+        };
     }
 };
 

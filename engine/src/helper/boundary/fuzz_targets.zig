@@ -82,19 +82,28 @@ fn piece(r: std.Random, left: usize, max: usize) usize {
 
 const Tape = struct {
     out: std.ArrayList(u8) = .empty,
+    failed: bool = false,
 
     pub fn data(t: *Tape, bytes: []const u8) void {
-        t.out.appendSlice(gpa, bytes) catch @panic("OOM");
+        t.out.appendSlice(gpa, bytes) catch {
+            t.failed = true;
+        };
     }
     pub fn dispatch(t: *Tape) void {
-        t.out.append(gpa, 0) catch @panic("OOM");
+        t.out.append(gpa, 0) catch {
+            t.failed = true;
+        };
     }
     pub fn message(t: *Tape, bytes: []const u8, info: ws.Reader.Info) void {
         _ = info;
-        t.out.appendSlice(gpa, bytes) catch @panic("OOM");
+        t.out.appendSlice(gpa, bytes) catch {
+            t.failed = true;
+        };
     }
     pub fn messageEnd(t: *Tape, info: ws.Reader.Info) void {
-        t.out.append(gpa, if (info.text) 1 else 2) catch @panic("OOM");
+        t.out.append(gpa, if (info.text) 1 else 2) catch {
+            t.failed = true;
+        };
     }
 };
 
@@ -144,7 +153,7 @@ fn checkHeadAgain(head: []const u8, headers: []const http1.Header) !void {
     while (lines.next()) |line| {
         if (line.len == 0) break;
         try std.testing.expect(i < headers.len);
-        const colon = std.mem.findScalar(u8, line, ':').?;
+        const colon = std.mem.findScalar(u8, line, ':') orelse return error.NoColon;
         try std.testing.expectEqualStrings(line[0..colon], headers[i].name.of(head));
         try std.testing.expectEqualStrings(std.mem.trim(u8, line[colon + 1 ..], " \t"), headers[i].value.of(head));
         // Nothing in a line that a looser reader could take for a line's end.
@@ -266,8 +275,14 @@ fn targetReply(_: void, smith: *Smith) anyerror!void {
                     break;
                 };
                 try std.testing.expect(seg.len <= n - sub);
-                try std.testing.expect(seg.len > 0 or seg.kind == .end);
-                if (seg.kind == .content) try res.content.appendSlice(gpa, rest[at + sub ..][0..seg.len]);
+                switch (seg.kind) {
+                    .end => {},
+                    .content => {
+                        try std.testing.expect(seg.len > 0);
+                        try res.content.appendSlice(gpa, rest[at + sub ..][0..seg.len]);
+                    },
+                    .framing, .trailer => try std.testing.expect(seg.len > 0),
+                }
                 sub += seg.len;
             }
             at += sub;
@@ -405,7 +420,10 @@ fn targetRemoval(_: void, smith: *Smith) anyerror!void {
             // it. Several matches may cover it, each with a byte of its own.
             var explained = false;
             for (set.forms) |f| {
-                const span = if (mode == .runs) w else f.text.len;
+                const span = switch (mode) {
+                    .runs => w,
+                    .whole => f.text.len,
+                };
                 var start = i -| (span - 1);
                 while (start <= i and !explained) : (start += 1) {
                     if (start + span > content.items.len) break;
@@ -413,16 +431,17 @@ fn targetRemoval(_: void, smith: *Smith) anyerror!void {
                     var from: usize = 0;
                     while (std.mem.findPos(u8, f.text, from, window)) |offset| {
                         if (f.mask[offset + (i - start)] == o) explained = true;
-                        if (explained or mode == .whole) break;
+                        if (explained) break;
+                        switch (mode) {
+                            .whole => break,
+                            .runs => {},
+                        }
                         from = offset + 1;
                     }
                 }
                 if (explained) break;
             }
-            if (!explained) {
-                std.debug.print("the byte at {d} is covered and is not the mask's: came {x}, went {x}\n", .{ i, original, o });
-                return error.NotMasked;
-            }
+            if (!explained) return error.NotMasked;
             continue;
         }
         // A byte no match covers is as it came, but for the base64 character beside a match.
@@ -433,17 +452,18 @@ fn targetRemoval(_: void, smith: *Smith) anyerror!void {
     // by chance complete a run beside a fragment too short to count: such a window holds a byte
     // that was replaced, and tells nothing the fragment did not.
     for (0..out_content.items.len) |i| {
-        const span = if (mode == .runs) w else removal_value.len;
-        const left = if (mode == .runs) windowAt(out_content.items, i, removal_value, w) else std.mem.startsWith(u8, out_content.items[i..], removal_value);
+        const span = switch (mode) {
+            .runs => w,
+            .whole => removal_value.len,
+        };
+        const left = switch (mode) {
+            .runs => windowAt(out_content.items, i, removal_value, w),
+            .whole => std.mem.startsWith(u8, out_content.items[i..], removal_value),
+        };
         if (!left) continue;
         var replaced = false;
         for (covered[i..][0..span]) |c| replaced = replaced or c;
-        if (!replaced) {
-            const from = i -| 16;
-            const to = @min(out_content.items.len, i + span + 16);
-            std.debug.print("a match is left as it came at {d}:\n  came  {s}\n  went  {s}\n", .{ i, content.items[from..to], out_content.items[from..to] });
-            return error.ValueLeft;
-        }
+        if (!replaced) return error.ValueLeft;
     }
     // Nor as a reader decodes it: no match with an escape in it is left, unless it holds a byte
     // that was replaced.
@@ -454,7 +474,6 @@ fn targetRemoval(_: void, smith: *Smith) anyerror!void {
     for (left.slice()) |rm| {
         const span = content.items[@intCast(rm.at)..][0..rm.len];
         if (!std.mem.eql(u8, span, out_content.items[@intCast(rm.at)..][0..rm.len])) continue;
-        std.debug.print("an escaped match is left as it came at {d}: {s}\n", .{ rm.at, span });
         return error.ValueLeft;
     }
 }
@@ -511,8 +530,13 @@ fn targetGuard(_: void, smith: *Smith) anyerror!void {
             },
         }
     }
-    if (!cut and g.finish() == .forward) forwarded = coded.len;
-    if (g.finish() == .cut) cut = true;
+    switch (g.finish()) {
+        .forward => if (!cut) {
+            forwarded = coded.len;
+        },
+        .cut => cut = true,
+        .hold => {},
+    }
 
     // A stored coding carries the content as it is, so where a match lies in the bytes sent is
     // known. In `runs`, the fuzzer's own bytes may hold 12 in a row of the value: that is a
@@ -528,7 +552,10 @@ fn targetGuard(_: void, smith: *Smith) anyerror!void {
             };
             if (hit) {
                 first = i;
-                first_len = if (mode == .runs) w else f.text.len;
+                first_len = switch (mode) {
+                    .runs => w,
+                    .whole => f.text.len,
+                };
                 break;
             }
         }
@@ -559,11 +586,8 @@ fn targetGuard(_: void, smith: *Smith) anyerror!void {
         try std.testing.expect(cut);
         // Not a byte of the match went on: the bytes forwarded end before it in the coded reply.
         // The first match is the first place its bytes stand in the content, and so in the coded reply.
-        const in_coded = std.mem.find(u8, coded, content.items[i..][0..first_len]).?;
-        if (forwarded > in_coded) {
-            std.debug.print("{t} {t}: the match starts at {d} of the content and {d} of the coded reply, and {d} bytes went on\n  content {s}\n", .{ coding, mode, i, in_coded, forwarded, content.items[i -| 20..@min(content.items.len, i + 40)] });
-            return error.ValueForwarded;
-        }
+        const in_coded = std.mem.find(u8, coded, content.items[i..][0..first_len]) orelse return error.MatchNotInCodedReply;
+        if (forwarded > in_coded) return error.ValueForwarded;
     } else {
         try std.testing.expect(!cut);
         try std.testing.expectEqual(coded.len, forwarded);
@@ -609,7 +633,7 @@ fn targetClientHello(_: void, smith: *Smith) anyerror!void {
     const need = clienthello.recordLength(in.data) catch return;
     const hello = clienthello.parse(in.data) catch return;
     // What is read lies in the record it was read from.
-    try std.testing.expectEqual(need.?, hello.record_len);
+    try std.testing.expectEqual(need orelse return error.NoLength, hello.record_len);
     try std.testing.expect(hello.record_len <= in.data.len);
     if (hello.server_name) |name| {
         try std.testing.expect(name.len > 0);
@@ -646,8 +670,8 @@ fn targetMint(_: void, smith: *Smith) anyerror!void {
         made.authority = try mint.Authority.create(std.heap.c_allocator, @splat(7), "fuzz", now, 3650);
         made.key = try mint.KeyPair.generateDeterministic(@splat(9));
     }
-    const authority = &made.authority.?;
-    const key = made.key.?;
+    const authority = if (made.authority) |*a| a else return error.NoAuthority;
+    const key = made.key orelse return error.NoKey;
     var serial: [16]u8 = undefined;
     std.mem.writeInt(u64, serial[0..8], in.knob, .little);
     std.mem.writeInt(u64, serial[8..16], ~in.knob, .little);
@@ -672,7 +696,8 @@ fn targetConfig(_: void, smith: *Smith) anyerror!void {
     var cfg = config.parse(gpa, in.data) catch return;
     defer cfg.deinit();
     _ = cfg.isRead("h.example");
-    swap.validate(cfg.secrets) catch {};
+    const valid = if (swap.validate(cfg.secrets)) |_| true else |_| false;
+    std.mem.doNotOptimizeAway(valid);
 }
 
 // ---------------------------------------------------------------------------------------------

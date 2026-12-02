@@ -13,8 +13,10 @@ pub const Record = struct {
     fd: c.fd_t,
     gpa: std.mem.Allocator,
     computer: []const u8,
-    /// The values of every secret this helper holds.
+    /// The values of every secret this helper holds: those of the policy in force, and, while a
+    /// newer one is being applied, those of the one before, which connections still hold.
     values: ?*const redact.Set = null,
+    values_before: ?*const redact.Set = null,
     mutex: c.pthread_mutex_t = .{},
     lines: u64 = 0,
     /// Lines in which the last search found a value.
@@ -33,15 +35,19 @@ pub const Record = struct {
         _ = c.clock_gettime(c.CLOCK.REALTIME, &ts);
         const ms = @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
         const text = std.fmt.bufPrint(&buf, "{{\"t\":{d},\"computer\":\"{s}\"," ++ fmt ++ "}}\n", .{ ms, r.computer } ++ args) catch return;
-        if (r.values) |set| {
+        // Under the lock: the sets are changed, and the older one freed, only under it.
+        _ = c.pthread_mutex_lock(&r.mutex);
+        defer _ = c.pthread_mutex_unlock(&r.mutex);
+        var found = false;
+        for ([_]?*const redact.Set{ r.values, r.values_before }) |maybe| {
+            const set = maybe orelse continue;
             var removals: redact.Removals = .{};
             // The line as it is, and as a reader of the record decodes it: `esc` writes a `"` or
             // a `\\` in a value in two bytes, which no run of the value as it is matches.
             escaped.redactAll(r.gpa, set, text, &removals, .{}) catch return;
-            if (removals.count() > 0) _ = @atomicRmw(u64, &r.scrubbed, .Add, 1, .monotonic);
+            if (removals.count() > 0) found = true;
         }
-        _ = c.pthread_mutex_lock(&r.mutex);
-        defer _ = c.pthread_mutex_unlock(&r.mutex);
+        if (found) r.scrubbed += 1;
         r.lines += 1;
         var done: usize = 0;
         while (done < text.len) {
@@ -49,6 +55,15 @@ pub const Record = struct {
             if (rc <= 0) return;
             done += @intCast(rc);
         }
+    }
+
+    /// Changes the sets of values every line is searched for. Once it returns, no line is
+    /// searched with the sets it replaced, and they may be freed.
+    pub fn setValues(r: *Record, values: ?*const redact.Set, before: ?*const redact.Set) void {
+        _ = c.pthread_mutex_lock(&r.mutex);
+        defer _ = c.pthread_mutex_unlock(&r.mutex);
+        r.values = values;
+        r.values_before = before;
     }
 };
 

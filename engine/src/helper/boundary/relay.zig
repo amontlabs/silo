@@ -45,12 +45,17 @@ const held_max = 1024 * 1024;
 /// What a reply held whole may decode to. Past it the reply goes through the streaming guard,
 /// which decodes into 64 KiB at a time: a few kilobytes held whole must not cost gigabytes.
 const held_decode_max = 16 * 1024 * 1024;
+/// What a limited computer's request to a model host may hold, read whole before it is sent.
+const request_hold_max = 32 * 1024 * 1024;
 
 const HostSet = struct {
     host: []const u8,
     set: match.Set,
     /// The name of each secret of the set, in its order.
     names: []const []const u8,
+    /// False once a newer policy detached a value of the set: the set is freed and its values
+    /// wiped, and no connection reaches the host by this policy.
+    live: bool = true,
 };
 
 const Leaf = struct { host: []u8, der: []u8, made: i64 };
@@ -59,56 +64,70 @@ const Leaf = struct { host: []u8, der: []u8, made: i64 };
 const leaf_days = 30;
 const leaf_used_days = leaf_days - 7;
 
-pub const Shared = struct {
+/// One policy, with what the boundary works out of it: the search of each host a secret goes
+/// to, every placeholder, every value. Each connection holds the one it was decided by, and
+/// reads only it; it is freed, its values wiped, once a newer one is in force and the last
+/// connection that holds it has left.
+pub const Applied = struct {
     gpa: std.mem.Allocator,
-    cfg: *const config.Config,
-    record: *rec.Record,
-    authority: mint.Authority,
-    leaf_key: mint.KeyPair,
-    leaf_key_der: [160]u8 = undefined,
-    leaf_key_len: usize = 0,
-    server_ctx: *tls.Ctx,
-    client_ctx: *tls.Ctx,
-    host_sets: []HostSet,
+    cfg: config.Config,
+    host_sets: []HostSet = &.{},
     /// Every placeholder Silo gave any computer, to note where one is seen.
-    placeholders: ?match.Set,
-    /// Every value this helper holds, for the record's last search.
-    values: ?match.Set,
-    leaves: std.ArrayList(Leaf) = .empty,
-    leaves_mutex: c.pthread_mutex_t = .{},
-    next_id: std.atomic.Value(u64) = .init(1),
-    /// The format decoders of model calls, as the helper hands them over.
-    decoders: ?model.Decoders = null,
+    placeholders: ?match.Set = null,
+    /// Every value of this policy, for the record's last search.
+    values: ?match.Set = null,
+    refs: std.atomic.Value(usize) = .init(1),
 
-    pub const InitError = error{ OutOfMemory, TlsSetupFailed, BadSecrets, KeyFailed, TooLong, BadHost };
+    pub const InitError = error{ OutOfMemory, BadSecrets };
 
-    pub fn init(gpa: std.mem.Allocator, cfg: *const config.Config, record: *rec.Record, authority_seed: [32]u8) InitError!*Shared {
-        swap.validate(cfg.secrets) catch return error.BadSecrets;
-        var err: [200]u8 = undefined;
-        const server_ctx = tls.stls_ctx_new(1, null, @intFromBool(cfg.tls13_only_inside), &err, err.len) orelse return error.TlsSetupFailed;
-        const client_ctx = tls.stls_ctx_new(0, cfg.roots.ptr, 0, &err, err.len) orelse return error.TlsSetupFailed;
-
-        var leaf_seed: [32]u8 = undefined;
-        net.entropy(&leaf_seed);
-        defer std.crypto.secureZero(u8, &leaf_seed);
-        const now = @divTrunc(net.nowMs(), 1000);
-        const self = try gpa.create(Shared);
-        self.* = .{
-            .gpa = gpa,
-            .cfg = cfg,
-            .record = record,
-            .authority = try mint.Authority.create(gpa, authority_seed, "Silo authority (prototype)", now, 3650),
-            .leaf_key = mint.KeyPair.generateDeterministic(leaf_seed) catch return error.KeyFailed,
-            .server_ctx = server_ctx,
-            .client_ctx = client_ctx,
-            .host_sets = &.{},
-            .placeholders = null,
-            .values = null,
+    /// Takes `cfg` over, even when it fails: its values are then wiped and freed.
+    pub fn create(gpa: std.mem.Allocator, cfg: config.Config) InitError!*Applied {
+        var owned = cfg;
+        swap.validate(owned.secrets) catch {
+            owned.deinit();
+            return error.BadSecrets;
         };
-        self.leaf_key_len = (mint.privateKeyDer(self.leaf_key, &self.leaf_key_der) catch return error.KeyFailed).len;
-        try self.buildSets();
-        if (self.values) |*v| record.values = v;
+        const self = gpa.create(Applied) catch {
+            owned.deinit();
+            return error.OutOfMemory;
+        };
+        self.* = .{ .gpa = gpa, .cfg = owned };
+        self.buildSets() catch |err| {
+            self.destroy();
+            return err;
+        };
         return self;
+    }
+
+    fn acquire(self: *Applied) void {
+        _ = self.refs.fetchAdd(1, .monotonic);
+    }
+
+    pub fn release(self: *Applied) void {
+        if (self.refs.fetchSub(1, .acq_rel) == 1) self.destroy();
+    }
+
+    fn destroy(self: *Applied) void {
+        const gpa = self.gpa;
+        for (self.host_sets) |*hs| {
+            if (!hs.live) continue;
+            hs.set.deinit(gpa);
+            gpa.free(hs.names);
+        }
+        gpa.free(self.host_sets);
+        if (self.placeholders) |*s| s.deinit(gpa);
+        if (self.values) |*s| s.deinit(gpa);
+        self.cfg.deinit();
+        gpa.destroy(self);
+    }
+
+    /// The policy `p` points into.
+    fn of(p: *const config.Config) *Applied {
+        return @constCast(@as(*const Applied, @fieldParentPtr("cfg", p)));
+    }
+
+    fn valuesSet(self: *const Applied) ?*const match.Set {
+        return if (self.values) |*v| v else null;
     }
 
     /// What replaces a value in a reply: the placeholder when it has the value's length, so the
@@ -120,8 +139,8 @@ pub const Shared = struct {
         return m;
     }
 
-    fn buildSets(self: *Shared) InitError!void {
-        const cfg = self.cfg;
+    fn buildSets(self: *Applied) InitError!void {
+        const cfg = &self.cfg;
         const gpa = self.gpa;
         var arena_state = std.heap.ArenaAllocator.init(gpa);
         defer arena_state.deinit();
@@ -129,11 +148,18 @@ pub const Shared = struct {
 
         // One set per host a secret of this computer goes to.
         var sets: std.ArrayList(HostSet) = .empty;
+        errdefer {
+            for (sets.items) |*hs| {
+                hs.set.deinit(gpa);
+                gpa.free(hs.names);
+            }
+            sets.deinit(gpa);
+        }
         var all: std.ArrayList(match.SecretIn) = .empty;
         var phs: std.ArrayList(match.SecretIn) = .empty;
         for (cfg.secrets) |secret| {
             if (secret.placeholder.len >= 8) try phs.append(a, .{ .value = secret.placeholder, .mask = secret.placeholder });
-            if (secret.value.len == 0 or !std.mem.eql(u8, secret.computer, cfg.computer)) continue;
+            if (!cfg.holds(secret)) continue;
             try all.append(a, .{ .value = secret.value, .mask = try maskFor(a, secret, 0) });
             for (secret.hosts) |host| {
                 const known = for (sets.items) |hs| {
@@ -142,19 +168,28 @@ pub const Shared = struct {
                 if (known) continue;
                 var ins: std.ArrayList(match.SecretIn) = .empty;
                 var names: std.ArrayList([]const u8) = .empty;
+                errdefer names.deinit(gpa);
                 for (cfg.secrets, 0..) |other, oi| {
-                    if (other.value.len == 0 or !std.mem.eql(u8, other.computer, cfg.computer)) continue;
+                    if (!cfg.holds(other)) continue;
                     if (!config.Config.inList(other.hosts, host)) continue;
                     // The part nothing in the computer knows: after the prefix the secret's
                     // kind makes public. In `runs`, at least after what its placeholder shares
                     // with it, since a run that starts in the public part answers guesses; in
                     // `whole` only the whole value matches, and no guess is answered.
-                    const other_from = if (cfg.removal == .runs) swap.knownPrefix(other, cfg.known_prefix[oi]) else @min(cfg.known_prefix[oi], other.value.len);
+                    const other_from = switch (cfg.removal) {
+                        .runs => swap.knownPrefix(other, cfg.known_prefix[oi]),
+                        .whole => @min(cfg.known_prefix[oi], other.value.len),
+                    };
                     try ins.append(a, .{ .value = other.value[other_from..], .mask = try maskFor(a, other, other_from), .public = other.value[0..other_from] });
                     try names.append(gpa, other.name);
                 }
-                const set = match.Set.init(gpa, ins.items, .{ .mode = cfg.removal, .window = cfg.window }) catch return error.BadSecrets;
-                try sets.append(gpa, .{ .host = host, .set = set, .names = try names.toOwnedSlice(gpa) });
+                var set = match.Set.init(gpa, ins.items, .{ .mode = cfg.removal, .window = cfg.window }) catch return error.BadSecrets;
+                errdefer set.deinit(gpa);
+                const owned_names = try names.toOwnedSlice(gpa);
+                sets.append(gpa, .{ .host = host, .set = set, .names = owned_names }) catch {
+                    gpa.free(owned_names);
+                    return error.OutOfMemory;
+                };
             }
         }
         self.host_sets = try sets.toOwnedSlice(gpa);
@@ -164,11 +199,142 @@ pub const Shared = struct {
         if (phs.items.len > 0) self.placeholders = match.Set.init(gpa, phs.items, .{ .mode = .whole }) catch null;
     }
 
-    fn setFor(self: *Shared, host: []const u8) ?*const HostSet {
+    fn setFor(self: *Applied, host: []const u8) ?*const HostSet {
         for (self.host_sets) |*hs| {
-            if (std.ascii.eqlIgnoreCase(hs.host, host)) return hs;
+            if (hs.live and std.ascii.eqlIgnoreCase(hs.host, host)) return hs;
         }
         return null;
+    }
+
+    /// Once `next` is in force and every connection it cut has left: wipes each value of this
+    /// policy that `next` no longer gives to any host, and the searches that hold it. A
+    /// connection still holding this policy holds only values `next` gives unchanged to its host
+    /// (`policy.stillAllows`), so none of them reads what is wiped.
+    fn wipeDetached(self: *Applied, next: *const config.Config) void {
+        const gpa = self.gpa;
+        for (self.cfg.secrets) |s| {
+            if (!self.cfg.holds(s)) continue;
+            const held: policy.Held = .{ .name = s.name, .digest = policy.digestOf(s.value) };
+            const kept = for (s.hosts) |host| {
+                if (policy.gives(next, host, held)) break true;
+            } else false;
+            if (kept) continue;
+            for (self.host_sets) |*hs| {
+                if (!hs.live) continue;
+                const holds_it = for (hs.names) |n| {
+                    if (std.mem.eql(u8, n, s.name)) break true;
+                } else false;
+                if (!holds_it) continue;
+                hs.set.deinit(gpa);
+                gpa.free(hs.names);
+                hs.live = false;
+            }
+            std.crypto.secureZero(u8, @constCast(s.value));
+        }
+        // The record searches with `next`'s values from now on.
+        if (self.values) |*v| v.deinit(gpa);
+        self.values = null;
+    }
+};
+
+/// The policies of one computer: the one in force, every connection decided by one, and how a
+/// newer one is applied.
+pub const Policies = struct {
+    gpa: std.mem.Allocator,
+    record: *rec.Record,
+    registry: policy.Registry,
+    /// The policy in force: the one `registry` decides by.
+    current: *Applied,
+    /// A policy whose cut connections had not all left when the last apply gave up: the record
+    /// still searches with its values.
+    lingering: ?*Applied = null,
+    applying: c.pthread_mutex_t = .{},
+
+    pub fn init(gpa: std.mem.Allocator, record: *rec.Record, first: *Applied) Policies {
+        record.setValues(first.valuesSet(), null);
+        return .{ .gpa = gpa, .record = record, .registry = policy.Registry.init(&first.cfg), .current = first };
+    }
+
+    pub fn deinit(self: *Policies) void {
+        self.record.setValues(null, null);
+        if (self.lingering) |l| l.release();
+        self.current.release();
+    }
+
+    pub const ApplyError = policy.ApplyError || Applied.InitError;
+
+    /// Applies `next`, which it takes over: every connection it no longer allows is cut, and it
+    /// returns only once each of them has left, its sockets closed and its values wiped, and
+    /// every value `next` detached is wiped. Only then may the helper acknowledge `next`'s
+    /// epoch. `error.TimedOut`: `next` is in force, but connections it cut have not left in
+    /// `timeout_ms`; the helper must not acknowledge it, and ends the computer's network.
+    pub fn apply(self: *Policies, next_cfg: config.Config, timeout_ms: i64) ApplyError!void {
+        _ = c.pthread_mutex_lock(&self.applying);
+        defer _ = c.pthread_mutex_unlock(&self.applying);
+        const next = try Applied.create(self.gpa, next_cfg);
+        _ = self.registry.begin(&next.cfg) catch |err| {
+            next.release();
+            return err;
+        };
+        const before = self.current;
+        self.current = next;
+        // Connections cut by `next` may still write lines while they end: both searched.
+        self.record.setValues(next.valuesSet(), before.valuesSet());
+        if (self.lingering) |l| l.release();
+        self.lingering = null;
+        self.registry.wait(timeout_ms) catch |err| {
+            self.lingering = before;
+            return err;
+        };
+        self.record.setValues(next.valuesSet(), null);
+        before.wipeDetached(&next.cfg);
+        before.release();
+    }
+};
+
+pub const Shared = struct {
+    gpa: std.mem.Allocator,
+    record: *rec.Record,
+    policies: Policies,
+    authority: mint.Authority,
+    leaf_key: mint.KeyPair,
+    leaf_key_der: [160]u8 = undefined,
+    leaf_key_len: usize = 0,
+    server_ctx: *tls.Ctx,
+    client_ctx: *tls.Ctx,
+    leaves: std.ArrayList(Leaf) = .empty,
+    leaves_mutex: c.pthread_mutex_t = .{},
+    next_id: std.atomic.Value(u64) = .init(1),
+    /// The format decoders of model calls, as the helper hands them over.
+    decoders: ?model.Decoders = null,
+
+    pub const InitError = error{ OutOfMemory, TlsSetupFailed, BadSecrets, KeyFailed, TooLong, BadHost };
+
+    /// Takes `cfg`, the first policy, over. Its roots and its TLS settings are the boundary's
+    /// for as long as it runs; a newer policy changes what is allowed and the secrets, not them.
+    pub fn init(gpa: std.mem.Allocator, cfg: config.Config, record: *rec.Record, authority_seed: [32]u8) InitError!*Shared {
+        const first = try Applied.create(gpa, cfg);
+        errdefer first.release();
+        var err: [200]u8 = undefined;
+        const server_ctx = tls.stls_ctx_new(1, null, @intFromBool(first.cfg.tls13_only_inside), &err, err.len) orelse return error.TlsSetupFailed;
+        const client_ctx = tls.stls_ctx_new(0, first.cfg.roots.ptr, 0, &err, err.len) orelse return error.TlsSetupFailed;
+
+        var leaf_seed: [32]u8 = undefined;
+        net.entropy(&leaf_seed);
+        defer std.crypto.secureZero(u8, &leaf_seed);
+        const now = @divTrunc(net.nowMs(), 1000);
+        const self = try gpa.create(Shared);
+        self.* = .{
+            .gpa = gpa,
+            .record = record,
+            .policies = Policies.init(gpa, record, first),
+            .authority = try mint.Authority.create(gpa, authority_seed, "Silo authority (prototype)", now, 3650),
+            .leaf_key = mint.KeyPair.generateDeterministic(leaf_seed) catch return error.KeyFailed,
+            .server_ctx = server_ctx,
+            .client_ctx = client_ctx,
+        };
+        self.leaf_key_len = (mint.privateKeyDer(self.leaf_key, &self.leaf_key_der) catch return error.KeyFailed).len;
+        return self;
     }
 
     /// The certificate for `host`: made at the first connection to it, and kept.
@@ -281,7 +447,12 @@ pub fn serve(shared: *Shared, fd: net.Fd, way: Way) void {
     if (asked) |a| port = a.port;
     var conn: Connection = .{ .shared = shared, .id = shared.next_id.fetchAdd(1, .monotonic), .client = .{ .fd = fd }, .asked = asked, .named = named, .port = port };
     conn.run();
+    conn.leave();
 }
+
+/// The two sockets of a connection, as the registry knows them.
+const client_slot: u1 = 0;
+const upstream_slot: u1 = 1;
 
 const Connection = struct {
     shared: *Shared,
@@ -294,20 +465,59 @@ const Connection = struct {
     port: u16,
     host_buf: [254]u8 = undefined,
     host: []const u8 = "",
+    /// The connection in the registry of its computer's policies.
+    entry: policy.Entry = .{},
+    /// The policy it was decided by, held until it leaves.
+    applied: ?*Applied = null,
+
+    /// What the registry hands a connection it lets through: the policy it was decided by.
+    const Take = struct {
+        conn: *Connection,
+        pub fn take(t: Take, p: *const config.Config, _: policy.Decision) void {
+            const a = Applied.of(p);
+            a.acquire();
+            t.conn.applied = a;
+        }
+    };
+
+    fn registry(self: *Connection) *policy.Registry {
+        return &self.shared.policies.registry;
+    }
+
+    /// Ends the program's side. Its socket is taken back from the registry first.
+    fn endClient(self: *Connection, clean: bool) void {
+        self.registry().detach(&self.entry, client_slot);
+        self.client.end(clean);
+    }
+
+    fn endUpstream(self: *Connection, clean: bool) void {
+        self.registry().detach(&self.entry, upstream_slot);
+        self.upstream.end(clean);
+    }
+
+    /// Takes the connection out of the registry, once its sockets are closed and every value it
+    /// held wiped, and lets go of its policy.
+    fn leave(self: *Connection) void {
+        self.registry().leave(&self.entry);
+        if (self.applied) |a| a.release();
+        self.applied = null;
+    }
 
     fn refuse(self: *Connection, why: []const u8, alert: u8, hello: ?*const clienthello.Hello) void {
         var esc_buf: [300]u8 = undefined;
         const ech = if (hello) |h| h.has_ech else false;
         self.shared.record.write("\"kind\":\"connection\",\"id\":{d},\"host\":\"{s}\",\"way\":\"refused\",\"why\":\"{s}\",\"ech\":{}", .{ self.id, rec.esc(&esc_buf, self.host), why, ech });
-        // Refused at once and in TLS's own words, never left to time out.
+        // Refused at once and in TLS's own words, never left to time out. A connection a
+        // narrowing cut may have its socket shut down already: nothing more can be said then.
         const bytes = clienthello.alert(alert);
-        self.client.writeAll(&bytes, 1000) catch {};
-        self.client.end(false);
+        self.client.writeAll(&bytes, 1000) catch |err| switch (err) {
+            error.Closed, error.TimedOut => {},
+        };
+        self.endClient(false);
     }
 
     fn run(self: *Connection) void {
-        const cfg = self.shared.cfg;
-        switch (cfg.mode) {
+        switch (self.registry().mode()) {
             .closed => {
                 self.refuse("network-closed", clienthello.alert_access_denied, null);
                 return;
@@ -321,7 +531,10 @@ const Connection = struct {
         const hello = while (true) {
             const left: i32 = @intCast(@max(1, deadline - net.nowMs()));
             const n = net.peek(self.client.fd, &peek_buf, left) catch |err| {
-                self.refuse(if (err == error.TimedOut) "no-hello-in-time" else "closed-before-hello", clienthello.alert_handshake_failure, null);
+                self.refuse(switch (err) {
+                    error.TimedOut => "no-hello-in-time",
+                    error.Closed => "closed-before-hello",
+                }, clienthello.alert_handshake_failure, null);
                 return;
             };
             if (n == 0 and have == 0) {
@@ -365,12 +578,14 @@ const Connection = struct {
                 return;
             }
         }
-        const decision = policy.decide(cfg, .{
+        // Decided by the policy in force, and registered with it, in one step: a newer policy
+        // applied after cuts it if it no longer allows it.
+        const decision = self.registry().enter(&self.entry, .{
             .host = self.host,
             .no_name = name.len == 0,
             .name_is_address = name.len != 0 and !valid_name,
             .ech = hello.has_ech,
-        });
+        }, Take{ .conn = self });
         switch (decision) {
             .refuse => |why| {
                 self.refuse(why, clienthello.alert_access_denied, &hello);
@@ -378,6 +593,15 @@ const Connection = struct {
             },
             .read, .pass => {},
         }
+        const applied = self.applied orelse {
+            self.refuse("no-policy", clienthello.alert_internal_error, &hello);
+            return;
+        };
+        if (!self.registry().attach(&self.entry, client_slot, self.client.fd)) {
+            self.refuse("policy-narrowed", clienthello.alert_access_denied, &hello);
+            return;
+        }
+        const cfg = &applied.cfg;
 
         var host_z: [255]u8 = undefined;
         @memcpy(host_z[0..self.host.len], self.host);
@@ -402,111 +626,126 @@ const Connection = struct {
             self.refuse("destination-is-a-private-address", clienthello.alert_access_denied, &hello);
             return;
         }
+        const up_fd = net.connectTcp(address, connect_ms) catch {
+            self.refuse("host-out-of-reach", clienthello.alert_internal_error, &hello);
+            return;
+        };
+        self.upstream = .{ .fd = up_fd };
+        if (!self.registry().attach(&self.entry, upstream_slot, up_fd)) {
+            self.endUpstream(false);
+            self.refuse("policy-narrowed", clienthello.alert_access_denied, &hello);
+            return;
+        }
         switch (decision) {
-            .pass => self.pass(address, &hello),
-            .read => self.endTls(address, &hello, host),
-            .refuse => |why| self.refuse(why, clienthello.alert_access_denied, &hello),
+            .pass => self.pass(&hello),
+            .read => self.endTls(applied, &hello, host),
+            .refuse => |why| {
+                self.endUpstream(false);
+                self.refuse(why, clienthello.alert_access_denied, &hello);
+            },
         }
     }
 
     /// Passes the connection unread: the bytes go both ways as they come.
-    fn pass(self: *Connection, address: net.Address, hello: *const clienthello.Hello) void {
+    fn pass(self: *Connection, hello: *const clienthello.Hello) void {
         var esc_buf: [300]u8 = undefined;
-        const up_fd = net.connectTcp(address, connect_ms) catch {
-            self.refuse("host-out-of-reach", clienthello.alert_internal_error, hello);
-            return;
-        };
-        self.upstream = .{ .fd = up_fd };
         tunnel(&self.client, &self.upstream, null, null);
         self.shared.record.write("\"kind\":\"connection\",\"id\":{d},\"host\":\"{s}\",\"way\":\"passed\",\"ech\":{},\"sent\":{d},\"received\":{d}", .{
             self.id, rec.esc(&esc_buf, self.host), hello.has_ech, self.upstream.written_total, self.client.written_total,
         });
-        self.client.end(false);
-        self.upstream.end(false);
+        self.endClient(false);
+        self.endUpstream(false);
     }
 
-    fn endTls(self: *Connection, address: net.Address, hello: *const clienthello.Hello, host_z: [:0]const u8) void {
+    fn endTls(self: *Connection, applied: *Applied, hello: *const clienthello.Hello, host_z: [:0]const u8) void {
         const shared = self.shared;
         var esc_buf: [300]u8 = undefined;
         const host_esc = rec.esc(&esc_buf, self.host);
 
         // The host first: the program gets no answer until the host is known to be the real one.
-        const up_fd = net.connectTcp(address, connect_ms) catch {
-            self.refuse("host-out-of-reach", clienthello.alert_internal_error, hello);
-            return;
-        };
-        self.upstream = .{ .fd = up_fd };
         // The boundary reads HTTP/1.1: that is the one protocol it offers the host and selects
         // for the program.
         const alpn_wire = "\x08http/1.1";
-        self.upstream.conn = tls.stls_client_new(shared.client_ctx, up_fd, host_z.ptr, alpn_wire.ptr, alpn_wire.len) orelse {
-            self.upstream.end(false);
+        const up_conn = tls.stls_client_new(shared.client_ctx, self.upstream.fd, host_z.ptr, alpn_wire.ptr, alpn_wire.len) orelse {
+            self.endUpstream(false);
             self.refuse("tls-setup-failed", clienthello.alert_internal_error, hello);
             return;
         };
+        self.upstream.conn = up_conn;
         self.upstream.handshake(handshake_ms) catch {
             var f: tls.Fail = undefined;
-            tls.stls_failure(self.upstream.conn.?, &f);
+            tls.stls_failure(up_conn, &f);
             var detail: [260]u8 = undefined;
             shared.record.write("\"kind\":\"handshake-failed\",\"id\":{d},\"host\":\"{s}\",\"side\":\"host\",\"why\":\"{s}\",\"check\":\"{s}\",\"alert_received\":\"{s}\",\"detail\":\"{s}\"", .{
                 self.id,                                                                 host_esc,                                                           tls.whyHostSide(&f),
                 if (f.verify != 0) std.mem.span(tls.stls_verify_text(f.verify)) else "", if (f.alert_received >= 0) tls.alertName(f.alert_received) else "", rec.esc(&detail, f.text()),
             });
-            self.upstream.end(false);
+            self.endUpstream(false);
             const bytes = clienthello.alert(clienthello.alert_handshake_failure);
-            self.client.writeAll(&bytes, 1000) catch {};
-            self.client.end(false);
+            self.client.writeAll(&bytes, 1000) catch |err| switch (err) {
+                error.Closed, error.TimedOut => {},
+            };
+            self.endClient(false);
             return;
         };
 
         const leaf = shared.leafFor(self.host) catch {
-            self.upstream.end(true);
+            self.endUpstream(true);
             self.refuse("certificate-not-made", clienthello.alert_internal_error, hello);
             return;
         };
         const offers_any = hello.alpn_len > 0;
-        self.client.conn = tls.stls_server_new(shared.server_ctx, self.client.fd, leaf.ptr, leaf.len, shared.authority.cert.ptr, shared.authority.cert.len, &shared.leaf_key_der, shared.leaf_key_len, if (offers_any) "http/1.1" else null) orelse {
-            self.upstream.end(true);
+        const client_conn = tls.stls_server_new(shared.server_ctx, self.client.fd, leaf.ptr, leaf.len, shared.authority.cert.ptr, shared.authority.cert.len, &shared.leaf_key_der, shared.leaf_key_len, if (offers_any) "http/1.1" else null) orelse {
+            self.endUpstream(true);
             self.refuse("tls-setup-failed", clienthello.alert_internal_error, hello);
             return;
         };
+        self.client.conn = client_conn;
         self.client.handshake(handshake_ms) catch {
             var f: tls.Fail = undefined;
-            tls.stls_failure(self.client.conn.?, &f);
+            tls.stls_failure(client_conn, &f);
             var detail: [260]u8 = undefined;
             shared.record.write("\"kind\":\"handshake-failed\",\"id\":{d},\"host\":\"{s}\",\"side\":\"computer\",\"why\":\"{s}\",\"alert_received\":\"{s}\",\"alert_sent\":\"{s}\",\"certificate_sent\":{},\"detail\":\"{s}\"", .{
                 self.id,                                                            host_esc,                                                   tls.whyComputerSide(&f),
                 if (f.alert_received >= 0) tls.alertName(f.alert_received) else "", if (f.alert_sent >= 0) tls.alertName(f.alert_sent) else "", f.cert_sent != 0,
                 rec.esc(&detail, f.text()),
             });
-            self.client.end(false);
-            self.upstream.end(true);
+            self.endClient(false);
+            self.endUpstream(true);
             return;
         };
         // The library read the same name this boundary decided by.
-        const lib_name = tls.stls_server_name(self.client.conn.?);
-        if (lib_name == null or !std.ascii.eqlIgnoreCase(std.mem.span(lib_name.?), self.host)) {
+        const same_name = if (tls.stls_server_name(client_conn)) |lib_name| std.ascii.eqlIgnoreCase(std.mem.span(lib_name), self.host) else false;
+        if (!same_name) {
             shared.record.write("\"kind\":\"connection\",\"id\":{d},\"host\":\"{s}\",\"way\":\"refused\",\"why\":\"name-read-differently\"", .{ self.id, host_esc });
-            self.client.end(false);
-            self.upstream.end(true);
+            self.endClient(false);
+            self.endUpstream(true);
             return;
         }
         shared.record.write("\"kind\":\"connection\",\"id\":{d},\"host\":\"{s}\",\"way\":\"ended\",\"ech\":{},\"inside\":\"{s} {s}\",\"outside\":\"{s} {s}\"", .{
-            self.id,                                             host_esc,                                          hello.has_ech,
-            std.mem.span(tls.stls_version(self.client.conn.?)),  std.mem.span(tls.stls_cipher(self.client.conn.?)), std.mem.span(tls.stls_version(self.upstream.conn.?)),
-            std.mem.span(tls.stls_cipher(self.upstream.conn.?)),
+            self.id,                                     host_esc,                                   hello.has_ech,
+            std.mem.span(tls.stls_version(client_conn)), std.mem.span(tls.stls_cipher(client_conn)), std.mem.span(tls.stls_version(up_conn)),
+            std.mem.span(tls.stls_cipher(up_conn)),
         });
+        self.exchange(applied);
+    }
 
-        var exchange = Exchange.create(self) catch {
-            self.client.end(false);
-            self.upstream.end(true);
+    /// Reads the connection's requests and replies until it ends, then ends both sides.
+    fn exchange(self: *Connection, applied: *Applied) void {
+        var esc_buf: [300]u8 = undefined;
+        const host_esc = rec.esc(&esc_buf, self.host);
+        var ex = Exchange.create(self, applied) catch {
+            self.endClient(false);
+            self.endUpstream(true);
             return;
         };
-        defer exchange.destroy();
-        const clean = exchange.run();
-        shared.record.write("\"kind\":\"closed\",\"id\":{d},\"host\":\"{s}\",\"requests\":{d},\"sent\":{d},\"received\":{d}", .{ self.id, host_esc, exchange.requests, self.upstream.written_total, self.client.written_total });
-        self.client.end(clean);
-        self.upstream.end(true);
+        const clean = ex.run();
+        const requests = ex.requests;
+        // Its buffers wiped before the connection may leave.
+        ex.destroy();
+        self.shared.record.write("\"kind\":\"closed\",\"id\":{d},\"host\":\"{s}\",\"requests\":{d},\"sent\":{d},\"received\":{d}", .{ self.id, host_esc, requests, self.upstream.written_total, self.client.written_total });
+        self.endClient(clean);
+        self.endUpstream(true);
     }
 };
 
@@ -516,15 +755,13 @@ fn tunnel(client: *net.Stream, upstream: *net.Stream, up: ?*Tap, down: ?*Tap) vo
     var buf: [read_max]u8 = undefined;
     while (true) {
         const ready = net.waitEither(client, upstream, idle_ms) catch return;
-        const from = if (ready == .first) client else upstream;
-        const to = if (ready == .first) upstream else client;
+        const from, const to, const tap = switch (ready) {
+            .first => .{ client, upstream, up },
+            .second => .{ upstream, client, down },
+        };
         const n = from.read(&buf, idle_ms) catch return;
         if (n == 0) return;
-        if (ready == .first) {
-            if (up) |t| t.bytes(buf[0..n]);
-        } else {
-            if (down) |t| t.bytes(buf[0..n]);
-        }
+        if (tap) |t| t.bytes(buf[0..n]);
         to.writeAll(buf[0..n], idle_ms) catch return;
     }
 }
@@ -590,7 +827,11 @@ fn tunnelFrames(client: *net.Stream, upstream: *net.Stream, up: ?*Tap, down: ?*T
     var buf: [read_max]u8 = undefined;
     while (true) {
         const ready = net.waitEither(client, upstream, idle_ms) catch break;
-        if (ready == .first) {
+        const from_program = switch (ready) {
+            .first => true,
+            .second => false,
+        };
+        if (from_program) {
             const n = client.read(&buf, idle_ms) catch break;
             if (n == 0) break;
             if (up) |t| t.bytes(buf[0..n]);
@@ -604,8 +845,49 @@ fn tunnelFrames(client: *net.Stream, upstream: *net.Stream, up: ?*Tap, down: ?*T
         }
     }
     frames.r.finish();
-    frames.flush(client) catch {};
+    bestEffort(frames.flush(client));
     return null;
+}
+
+fn untilClose(kind: http1.BodyKind) bool {
+    return switch (kind) {
+        .until_close => true,
+        .none, .length, .chunked => false,
+    };
+}
+
+fn isContent(kind: http1.Segment.Kind) bool {
+    return switch (kind) {
+        .content => true,
+        .framing, .trailer, .end => false,
+    };
+}
+
+fn sameBody(a: http1.BodyKind, b: http1.BodyKind) bool {
+    return switch (a) {
+        .none => switch (b) {
+            .none => true,
+            .length, .chunked, .until_close => false,
+        },
+        .length => |la| switch (b) {
+            .length => |lb| la == lb,
+            .none, .chunked, .until_close => false,
+        },
+        .chunked => switch (b) {
+            .chunked => true,
+            .none, .length, .until_close => false,
+        },
+        .until_close => switch (b) {
+            .until_close => true,
+            .none, .length, .chunked => false,
+        },
+    };
+}
+
+/// A write whose failure changes nothing: the connection ends right after, either way.
+fn bestEffort(result: net.Error!void) void {
+    const sent = if (result) |_| true else |_| false;
+    std.mem.doNotOptimizeAway(sent);
 }
 
 /// Writes the facts a decoder reads of a model call to the record, one line each.
@@ -687,8 +969,12 @@ const Exchange = struct {
     request_body: model.MaybeReader = .{},
     reply_body: model.MaybeReader = .{},
     sink: RecordSink = undefined,
+    /// The policy that decided the connection: its secrets are the ones swapped and searched
+    /// for. A newer policy that changes what this connection holds cuts it.
+    applied: *Applied,
+    secrets: []const swap.Secret,
 
-    fn create(conn: *Connection) !*Exchange {
+    fn create(conn: *Connection, applied: *Applied) !*Exchange {
         const gpa = conn.shared.gpa;
         const self = try gpa.create(Exchange);
         errdefer gpa.destroy(self);
@@ -702,9 +988,10 @@ const Exchange = struct {
         errdefer gpa.free(scratch);
         const dscratch = try gpa.alloc(u8, 64 * 1024);
         errdefer gpa.free(dscratch);
-        self.* = .{ .conn = conn, .gpa = gpa, .cbuf = cbuf, .ubuf = ubuf, .out = out, .scratch = scratch, .dscratch = dscratch, .host_set = conn.shared.setFor(conn.host) };
+        self.* = .{ .conn = conn, .gpa = gpa, .cbuf = cbuf, .ubuf = ubuf, .out = out, .scratch = scratch, .dscratch = dscratch, .host_set = applied.setFor(conn.host), .applied = applied, .secrets = applied.cfg.secrets };
+        errdefer if (self.redactor) |*red| red.deinit(gpa);
         if (self.host_set) |hs| self.redactor = try redact.Redactor.init(gpa, &hs.set, read_max);
-        if (conn.shared.placeholders) |*set| self.detector = try redact.Detector.init(gpa, set);
+        if (applied.placeholders) |*set| self.detector = try redact.Detector.init(gpa, set);
         return self;
     }
 
@@ -730,7 +1017,7 @@ const Exchange = struct {
     /// The format of a request to a model host, when a decoder reads it.
     fn routeOf(self: *Exchange, path: []const u8) ?model.Route {
         const shared = self.conn.shared;
-        if (!config.Config.inList(shared.cfg.model_hosts, self.conn.host)) return null;
+        if (!config.Config.inList(self.applied.cfg.model_hosts, self.conn.host)) return null;
         const d = shared.decoders orelse return null;
         return d.route(path);
     }
@@ -746,7 +1033,7 @@ const Exchange = struct {
         var body_buf: [200]u8 = undefined;
         const body = std.fmt.bufPrint(&body_buf, "Silo did not forward this: {s}.\n", .{why}) catch return;
         const text = std.fmt.bufPrint(&buf, "HTTP/1.1 {s}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ status, body.len, body }) catch return;
-        self.conn.client.writeAll(text, idle_ms) catch {};
+        bestEffort(self.conn.client.writeAll(text, idle_ms));
     }
 
     /// Runs requests until the connection ends. Returns whether it ended as HTTP says it may:
@@ -790,23 +1077,55 @@ const Exchange = struct {
             self.answer("400 Bad Request", http1.refusalName(err));
             return false;
         };
+        // Held to the policy in force now: a connection a newer policy no longer allows is cut
+        // here, and its request goes nowhere (`NoPostRevocationTraffic`).
+        const mode = self.conn.registry().gate(&self.conn.entry) orelse {
+            self.note("\"request-refused\",\"why\":\"policy-narrowed\"", .{});
+            return error.Cut;
+        };
         const is_head = std.mem.eql(u8, request.method.of(head), "HEAD");
         const path = request.path.of(head);
         const route: ?model.Route = self.routeOf(path);
+        // A limited computer reaches what its list says and nothing past it
+        // (`tools-the-provider-runs`, `foreign-credential-on-a-secret-host`): a request to a model
+        // host is read whole before any of it is sent, and refused when it turns on a tool the
+        // provider runs, when it cannot be read, or when it carries a credential that is not
+        // this computer's.
+        const read_first = switch (mode) {
+            .limited => config.Config.inList(self.applied.cfg.model_hosts, self.conn.host),
+            .open, .closed => false,
+        };
+        if (config.Config.inList(self.applied.cfg.model_hosts, self.conn.host)) {
+            if (self.foreignCredential(head, &request)) |place| {
+                var place_buf: [80]u8 = undefined;
+                if (read_first) {
+                    self.note("\"request-refused\",\"why\":\"foreign-credential\",\"place\":\"{s}\"", .{rec.esc(&place_buf, place)});
+                    self.answer("403 Forbidden", "a limited computer sends a model host no credential but its own");
+                    return false;
+                }
+                self.note("\"foreign-credential\",\"place\":\"{s}\"", .{rec.esc(&place_buf, place)});
+            }
+        }
+        if (read_first and request.fields.upgrade_websocket) {
+            // Its messages would go on before they are read.
+            self.note("\"request-refused\",\"why\":\"websocket-not-read-before-sending\"", .{});
+            self.answer("403 Forbidden", "a limited computer's messages to a model host are read before they are sent, which a WebSocket does not allow");
+            return false;
+        }
 
         // The swap, and the placeholders left where they were.
-        const swapped = swap.swap(head, &request, .{ .computer = shared.cfg.computer, .host = self.conn.host }, shared.cfg.secrets, self.out, self.scratch) catch |err| {
+        const swapped = swap.swap(head, &request, .{ .computer = self.applied.cfg.computer, .host = self.conn.host }, self.secrets, self.out, self.scratch) catch |err| {
             self.note("\"request-refused\",\"why\":\"{s}\"", .{@errorName(err)});
             self.answer("400 Bad Request", "its head could not be rewritten");
             return false;
         };
         for (swapped.swaps()) |e| {
-            self.note("\"secret-swapped\",\"secret\":\"{s}\",\"place\":\"{t}\"", .{ shared.cfg.secrets[e.secret].name, e.place });
+            self.note("\"secret-swapped\",\"secret\":\"{s}\",\"place\":\"{t}\"", .{ self.secrets[e.secret].name, e.place });
         }
         for (swapped.notes()) |s| {
             var name_buf: [80]u8 = undefined;
             self.note("\"placeholder-seen\",\"secret\":\"{s}\",\"of\":\"{s}\",\"where\":\"{t}\",\"header\":\"{s}\",\"why\":\"{t}\"", .{
-                shared.cfg.secrets[s.secret].name,                        shared.cfg.secrets[s.secret].computer, s.where,
+                self.secrets[s.secret].name,                              self.secrets[s.secret].computer, s.where,
                 if (s.header) |h| rec.esc(&name_buf, h.of(head)) else "", s.why,
             });
         }
@@ -818,7 +1137,8 @@ const Exchange = struct {
             self.note("\"request\",\"method\":\"{s}\",\"path\":\"{s}\",\"path_bytes\":{d},\"swaps\":{d},\"format\":\"{s}\"", .{ request.method.of(head), rec.esc(&path_buf, path), path.len, swapped.swaps().len, if (route) |r| r.name else "" });
         }
         var out_head = swapped.head;
-        if (request.fields.upgrade_websocket and self.host_set != null) {
+        const searched = if (self.host_set) |_| true else false;
+        if (request.fields.upgrade_websocket and searched) {
             // A host Silo searches is offered no WebSocket extension: `permessage-deflate` would
             // compress what it sends back, which the frame search does not decode.
             if (out_head.ptr != self.out.ptr) {
@@ -826,10 +1146,15 @@ const Exchange = struct {
             }
             out_head = self.out[0..http1.dropHeader(self.out[0..out_head.len], "sec-websocket-extensions")];
         }
-        const sent = upstream.writeAll(out_head, idle_ms);
-        std.crypto.secureZero(u8, self.out[0..@max(out_head.len, swapped.head.len)]);
-        std.crypto.secureZero(u8, self.scratch);
-        try sent;
+        // What held the values swapped in is wiped as soon as the head is sent, and when it is
+        // not sent at all.
+        const swapped_len = @max(out_head.len, swapped.head.len);
+        defer self.wipeHead(swapped_len);
+        if (!read_first) {
+            const sent = upstream.writeAll(out_head, idle_ms);
+            self.wipeHead(swapped_len);
+            try sent;
+        }
 
         // The request's body, as it came.
         self.sink = .{ .record = shared.record, .conn = self.conn.id, .request = self.requests };
@@ -845,20 +1170,56 @@ const Exchange = struct {
         const upgrade = request.fields.upgrade_websocket;
         var rest = self.cbuf[head_len..self.clen];
         var body = http1.Body.init(request.body);
-        const early_reply = try self.relayRequestBody(&body, &rest, request_coding, &self.request_body);
+        // A request read before it is sent is held here, as it came, until it is.
+        var held: std.ArrayList(u8) = .empty;
+        defer {
+            std.crypto.secureZero(u8, held.items);
+            held.deinit(self.gpa);
+        }
+        if (read_first and request.fields.expect_continue and !body.done()) {
+            // The program waits to be told to send its body, which the host cannot tell it
+            // before it has the head: the boundary tells it. The host's own `100` follows, and
+            // HTTP lets a program read several.
+            try client.writeAll("HTTP/1.1 100 Continue\r\n\r\n", idle_ms);
+        }
+        const sent_body = try self.relayRequestBody(&body, &rest, request_coding, &self.request_body, if (read_first) &held else null);
+        const early_reply = sent_body.early;
+        var tools_past = false;
+        var call_read = sent_body.read_whole;
         if (self.request_body.reader) |rd| {
             // What could not be read of the request is said, as it is for a reply, and so are
             // the UTF-16 halves read as U+FFFD: a call shaped to be read differently.
             if (rd.finishRequest()) |read| {
                 if (read.lone_halves > 0) self.note("\"model\",\"side\":\"request\",\"documents\":{d},\"lone_utf16_halves\":{d}", .{ read.documents, read.lone_halves });
-                if (read.tools_past_boundary) self.note("\"model\",\"side\":\"request\",\"tools\":\"run-at-the-provider\"", .{});
+                if (read.tools_past_boundary) {
+                    tools_past = true;
+                    if (!read_first) self.note("\"model\",\"side\":\"request\",\"tools\":\"run-at-the-provider\"", .{});
+                }
             } else |err| switch (err) {
-                error.Unreadable => self.note("\"model\",\"side\":\"request\",\"not_read\":true", .{}),
+                error.Unreadable => {
+                    call_read = false;
+                    self.note("\"model\",\"side\":\"request\",\"not_read\":true", .{});
+                },
             }
-        }
+        } else call_read = false;
         // What is left belongs to the next request.
         std.mem.copyForwards(u8, self.cbuf[0..rest.len], rest);
         self.clen = rest.len;
+
+        if (read_first) {
+            // A request with no content turns nothing on. One with content goes on only when it
+            // was read whole and turns on no tool the provider runs.
+            const refused: ?[]const u8 = if (sent_body.content == 0) null else if (!call_read) "model-call-not-read" else if (tools_past) "tool-the-provider-runs" else null;
+            if (refused) |why| {
+                self.note("\"request-refused\",\"why\":\"{s}\"", .{why});
+                self.answer("403 Forbidden", if (tools_past) "a limited computer's model call turns on no tool the model provider runs" else "a limited computer's model call is read before it is sent, and this one could not be");
+                return false;
+            }
+            const sent = upstream.writeAll(out_head, idle_ms);
+            self.wipeHead(swapped_len);
+            try sent;
+            try upstream.writeAll(held.items, idle_ms);
+        }
 
         // The reply.
         while (true) {
@@ -905,29 +1266,52 @@ const Exchange = struct {
         }
     }
 
-    /// Forwards the request's body. Returns true when the host answered before the body ended:
-    /// the reply is then forwarded and the connection is not used again.
-    fn relayRequestBody(self: *Exchange, body: *http1.Body, rest: *[]u8, coding: decode.Coding, reader: *model.MaybeReader) OneError!bool {
+    fn wipeHead(self: *Exchange, len: usize) void {
+        std.crypto.secureZero(u8, self.out[0..len]);
+        std.crypto.secureZero(u8, self.scratch);
+    }
+
+    /// How a request's body went.
+    const BodyEnd = struct {
+        /// The host answered before the body ended: the reply is then forwarded and the
+        /// connection is not used again.
+        early: bool = false,
+        /// Every byte of its content was decoded and handed to the reader.
+        read_whole: bool = true,
+        /// Bytes of content, as they came.
+        content: u64 = 0,
+    };
+
+    /// Forwards the request's body, or, with `hold`, keeps it there, as it came, for the caller
+    /// to send once it has read it.
+    fn relayRequestBody(self: *Exchange, body: *http1.Body, rest: *[]u8, coding: decode.Coding, reader: *model.MaybeReader, hold: ?*std.ArrayList(u8)) OneError!BodyEnd {
         const client = &self.conn.client;
         const upstream = &self.conn.upstream;
         if (self.detector) |*d| d.reset();
         var decoder: ?decode.Decoder = null;
         defer if (decoder) |*d| d.deinit();
         var unread: ?[]const u8 = null;
-        if (coding != .identity) {
-            decoder = decode.Decoder.init(coding, request_decode_max) catch null;
-            if (decoder == null) unread = "coding-not-read";
+        switch (coding) {
+            .identity => {},
+            else => {
+                decoder = decode.Decoder.init(coding, request_decode_max) catch null;
+                if (decoder) |_| {} else unread = "coding-not-read";
+            },
         }
         var tee: RequestTee = .{ .detector = if (self.detector) |*d| d else null, .body = reader };
-        var early = false;
+        var end: BodyEnd = .{};
 
         while (!body.done()) {
             if (rest.len == 0) {
                 // The host may answer before the body ends, with 100 Continue or with a refusal.
-                const ready = net.waitEither(client, upstream, idle_ms) catch |err| return err;
-                if (ready == .second) {
+                // It has nothing to answer while the request is held.
+                const from_host = if (hold) |_| false else switch (try net.waitEither(client, upstream, idle_ms)) {
+                    .first => false,
+                    .second => true,
+                };
+                if (from_host) {
                     if (try self.interimOrEarly()) {
-                        early = true;
+                        end.early = true;
                         break;
                     }
                     continue;
@@ -940,30 +1324,48 @@ const Exchange = struct {
             var used: usize = 0;
             while (used < rest.len and !body.done()) {
                 const seg = body.next(rest.*[used..]) catch |err| {
-                    // What was well-formed before the break was the program's to send.
-                    try upstream.writeAll(rest.*[0..used], idle_ms);
+                    // What was well-formed before the break was the program's to send, unless
+                    // the request is held: then none of it goes.
+                    if (hold) |_| {} else try upstream.writeAll(rest.*[0..used], idle_ms);
                     self.note("\"request-refused\",\"why\":\"{s}\"", .{http1.refusalName(err)});
                     return error.Cut;
                 };
                 const bytes = rest.*[used..][0..seg.len];
-                // A placeholder in a request's trailer is noted as anywhere else.
-                if (seg.kind == .trailer) {
-                    if (self.detector) |*d| d.feed(bytes);
-                }
-                if (seg.kind == .content and unread == null) {
-                    if (decoder) |*d| {
-                        d.feed(bytes, self.dscratch, &tee) catch |err| {
-                            unread = if (err == error.TooLarge) "unpacks-past-the-limit" else "not-what-its-coding-says";
-                        };
-                    } else {
-                        tee.plain(bytes);
-                    }
+                switch (seg.kind) {
+                    // A placeholder in a request's trailer is noted as anywhere else.
+                    .trailer => if (self.detector) |*d| d.feed(bytes),
+                    .content => {
+                        end.content += bytes.len;
+                        if (unread) |_| {} else if (decoder) |*d| {
+                            d.feed(bytes, self.dscratch, &tee) catch |err| {
+                                unread = switch (err) {
+                                    error.TooLarge => "unpacks-past-the-limit",
+                                    else => "not-what-its-coding-says",
+                                };
+                            };
+                        } else {
+                            tee.plain(bytes);
+                        }
+                    },
+                    .framing, .end => {},
                 }
                 used += seg.len;
             }
-            try upstream.writeAll(rest.*[0..used], idle_ms);
+            if (hold) |h| {
+                if (h.items.len + used > request_hold_max) {
+                    self.note("\"request-refused\",\"why\":\"too-large-to-read-before-sending\"", .{});
+                    self.answer("413 Content Too Large", "a limited computer's model call is read before it is sent, and this one is too large");
+                    return error.Cut;
+                }
+                h.appendSlice(self.gpa, rest.*[0..used]) catch return error.Cut;
+            } else try upstream.writeAll(rest.*[0..used], idle_ms);
             rest.* = rest.*[used..];
         }
+        if (decoder) |*d| {
+            // A coding that stops before the body does leaves bytes nobody read.
+            if (unread == null and !d.atEnd()) unread = "not-what-its-coding-says";
+        }
+        end.read_whole = unread == null;
         if (unread) |why| self.note("\"request-body-not-read\",\"why\":\"{s}\",\"coding\":\"{s}\"", .{ why, coding.name() });
         if (self.detector) |*d| {
             for (d.found.slice()) |r| {
@@ -971,13 +1373,72 @@ const Exchange = struct {
             }
             if (d.found.more > 0) self.note("\"placeholder-seen\",\"where\":\"body\",\"more\":{d}", .{d.found.more});
         }
-        return early;
+        return end;
+    }
+
+    /// The headers and query parameters a credential sits in, whatever its format.
+    const credential_headers = [_][]const u8{ "authorization", "proxy-authorization", "x-api-key", "api-key", "x-goog-api-key" };
+    const credential_params = [_][]const u8{ "key", "api_key", "apikey", "access_token", "token" };
+    /// Cookies a host behind Cloudflare sets for bot management, which every program sends back:
+    /// they sign nobody in.
+    const benign_cookies = [_][]const u8{ "__cf_bm", "cf_clearance" };
+
+    /// Where the request carries a credential that is not this computer's: not a placeholder
+    /// of a secret this connection may swap here, and not a token of a subscription sign-in of
+    /// this computer on this host, which is known by its account since its token is renewed.
+    /// Null when it carries none.
+    fn foreignCredential(self: *Exchange, head: []const u8, request: *const http1.Request) ?[]const u8 {
+        for (request.headers()) |h| {
+            const name = h.name.of(head);
+            for (credential_headers) |c_name| {
+                if (!std.ascii.eqlIgnoreCase(name, c_name)) continue;
+                if (!self.ownCredential(h.value.of(head))) return name;
+            }
+            if (std.ascii.eqlIgnoreCase(name, "cookie")) {
+                var cookies = std.mem.splitScalar(u8, h.value.of(head), ';');
+                while (cookies.next()) |pair| {
+                    const cookie = std.mem.trim(u8, pair, " \t");
+                    if (cookie.len == 0) continue;
+                    const eq = std.mem.findScalar(u8, cookie, '=') orelse cookie.len;
+                    const benign = for (benign_cookies) |b| {
+                        if (std.mem.eql(u8, cookie[0..eq], b)) break true;
+                    } else false;
+                    if (benign) continue;
+                    if (!self.ownCredential(cookie[@min(eq + 1, cookie.len)..])) return "cookie";
+                }
+            }
+        }
+        const path = request.path.of(head);
+        const q = std.mem.findScalar(u8, path, '?') orelse return null;
+        var params = std.mem.splitScalar(u8, path[q + 1 ..], '&');
+        while (params.next()) |param| {
+            const eq = std.mem.findScalar(u8, param, '=') orelse continue;
+            for (credential_params) |p_name| {
+                if (!std.ascii.eqlIgnoreCase(param[0..eq], p_name)) continue;
+                if (!self.ownCredential(param[eq + 1 ..])) return "query";
+            }
+        }
+        return null;
+    }
+
+    fn ownCredential(self: *Exchange, value: []const u8) bool {
+        const host = self.conn.host;
+        for (self.secrets) |s| {
+            if (!self.applied.cfg.holds(s) or !config.Config.inList(s.hosts, host)) continue;
+            if (std.mem.find(u8, value, s.placeholder) != null) return true;
+        }
+        const d = self.conn.shared.decoders orelse return false;
+        const account = d.accountOf(host, value) orelse return false;
+        for (self.applied.cfg.subscriptions) |sub| {
+            if (std.ascii.eqlIgnoreCase(sub.host, host) and std.mem.eql(u8, sub.account, account)) return true;
+        }
+        return false;
     }
 
     /// The name of the secret whose placeholder has index `index` in the placeholders' set.
     fn placeholderName(self: *Exchange, index: u32) []const u8 {
         var n: u32 = 0;
-        for (self.conn.shared.cfg.secrets) |s| {
+        for (self.secrets) |s| {
             if (s.placeholder.len < 8) continue;
             if (n == index) return s.name;
             n += 1;
@@ -1022,7 +1483,7 @@ const Exchange = struct {
     }
 
     fn noteRemovals(self: *Exchange, removals: *const redact.Removals, where: []const u8) void {
-        const hs = self.host_set.?;
+        const hs = self.host_set orelse return;
         for (removals.slice()) |r| {
             self.note("\"secret-removed\",\"secret\":\"{s}\",\"from\":\"{s}\",\"form\":\"{s}\",\"at\":{d},\"bytes\":{d}", .{ hs.names[r.secret], where, r.kind.name(), r.at, r.len });
         }
@@ -1076,7 +1537,7 @@ const Exchange = struct {
             var decoder: ?decode.Decoder = null;
             defer if (decoder) |*d| d.deinit();
             var decodable = true;
-            if (coding != .identity and reader.reader != null) {
+            if (!coding.isIdentity() and reader.reader != null) {
                 decoder = decode.Decoder.init(coding, reply_decode_max) catch null;
                 decodable = decoder != null;
             }
@@ -1084,7 +1545,7 @@ const Exchange = struct {
                 if (rest.len == 0) {
                     const n = try upstream.read(self.ubuf[0..read_max], idle_ms);
                     if (n == 0) {
-                        if (kind == .until_close) break;
+                        if (untilClose(kind)) break;
                         return error.Cut;
                     }
                     rest = self.ubuf[0..n];
@@ -1097,7 +1558,7 @@ const Exchange = struct {
                         return self.cut(http1.refusalName(err));
                     };
                     const bytes = rest[used..][0..seg.len];
-                    if (seg.kind == .content and reader.reader != null and decodable) {
+                    if (isContent(seg.kind) and reader.reader != null and decodable) {
                         if (decoder) |*d| {
                             d.feed(bytes, self.dscratch, &to_body) catch {
                                 decodable = false;
@@ -1111,7 +1572,7 @@ const Exchange = struct {
                 try client.writeAll(rest[0..used], idle_ms);
                 rest = rest[used..];
             }
-            return kind != .until_close and !response.fields.connection_close;
+            return !untilClose(kind) and !response.fields.connection_close;
         };
 
         // The head: a value in a header is replaced in place. If that changed how the reply is
@@ -1122,19 +1583,19 @@ const Exchange = struct {
             self.noteRemovals(&removals, "header");
             var again: http1.Response = undefined;
             again.parse(head) catch return self.cut("value-in-the-framing");
-            if (again.status != response.status or !std.meta.eql(again.body(is_head), kind) or
-                decode.codingOf(if (again.fields.content_encoding) |s| s.of(head) else null) != coding) return self.cut("value-in-the-framing");
+            if (again.status != response.status or !sameBody(again.body(is_head), kind) or
+                !decode.codingOf(if (again.fields.content_encoding) |s| s.of(head) else null).same(coding)) return self.cut("value-in-the-framing");
         }
 
-        if (coding == .identity) {
+        if (coding.isIdentity()) {
             try client.writeAll(head, idle_ms);
-            const r = &self.redactor.?;
+            const r = if (self.redactor) |*red| red else return self.cut("not-searched");
             r.reset();
             while (!body.done()) {
                 if (rest.len == 0) {
                     const n = try upstream.read(self.ubuf[0..read_max], idle_ms);
                     if (n == 0) {
-                        if (kind == .until_close) break;
+                        if (untilClose(kind)) break;
                         return error.Cut;
                     }
                     rest = self.ubuf[0..n];
@@ -1144,7 +1605,7 @@ const Exchange = struct {
                 switch (seg.kind) {
                     .content, .trailer => {
                         r.content(bytes) catch return self.cut("held-too-much");
-                        if (seg.kind == .content) to_body.plain(bytes);
+                        if (isContent(seg.kind)) to_body.plain(bytes);
                     },
                     .framing => r.framing(bytes) catch return self.cut("held-too-much"),
                     .end => {},
@@ -1160,14 +1621,20 @@ const Exchange = struct {
             try client.writeAll(r.ready(), idle_ms);
             r.consume(r.ready().len);
             self.noteRemovals(&r.removals, "body");
-            return kind != .until_close and !response.fields.connection_close;
+            return !untilClose(kind) and !response.fields.connection_close;
         }
 
-        if (coding == .unknown) return self.cut("coding-not-read");
+        switch (coding) {
+            .unknown => return self.cut("coding-not-read"),
+            else => {},
+        }
 
         // A compressed reply short enough to hold whole: searched before any of it goes on.
-        if (kind == .length and kind.length <= shared.cfg.hold_whole_max) {
-            return self.relayHeldWhole(response, head, kind.length, coding, &rest, &to_body);
+        switch (kind) {
+            .length => |length| if (length <= self.applied.cfg.hold_whole_max) {
+                return self.relayHeldWhole(response, head, length, coding, &rest, &to_body);
+            },
+            .none, .chunked, .until_close => {},
         }
 
         // A compressed reply that streams: its bytes go on as they came, behind a decoded copy
@@ -1187,7 +1654,7 @@ const Exchange = struct {
             if (!ended and rest.len == 0) {
                 const n = try upstream.read(self.ubuf[0..read_max], idle_ms);
                 if (n == 0) {
-                    if (kind != .until_close) return error.Cut;
+                    if (!untilClose(kind)) return error.Cut;
                     ended = true;
                 } else {
                     rest = self.ubuf[0..n];
@@ -1196,10 +1663,14 @@ const Exchange = struct {
             // One piece as it came from the host, framing and content.
             while (rest.len > 0 and !body.done()) {
                 const seg = body.next(rest) catch |err| return self.cut(http1.refusalName(err));
-                if (seg.kind == .trailer or tail.items.len > 0) {
+                const is_trailer = switch (seg.kind) {
+                    .trailer => true,
+                    .framing, .content, .end => false,
+                };
+                if (is_trailer or tail.items.len > 0) {
                     tail.appendSlice(self.gpa, rest[0..seg.len]) catch return self.cut("out-of-memory");
                 } else {
-                    relay.take(self.gpa, rest[0..seg.len], seg.kind == .content, &to_body) catch return self.cut("out-of-memory");
+                    relay.take(self.gpa, rest[0..seg.len], isContent(seg.kind), &to_body) catch return self.cut("out-of-memory");
                 }
                 rest = rest[seg.len..];
             }
@@ -1219,7 +1690,7 @@ const Exchange = struct {
                         .value_found => "value-in-a-compressed-reply",
                         .not_decodable => "not-what-its-coding-says",
                         .too_large => "unpacks-past-the-limit",
-                        .none => unreachable,
+                        .none => "cut-for-no-reason",
                     });
                 },
             }
@@ -1231,7 +1702,7 @@ const Exchange = struct {
             self.noteRemovals(&tail_removals, "trailer");
             try client.writeAll(tail.items, idle_ms);
         }
-        return kind != .until_close and !response.fields.connection_close;
+        return !untilClose(kind) and !response.fields.connection_close;
     }
 
     const Plain = struct {
@@ -1252,7 +1723,7 @@ const Exchange = struct {
     fn relayHeldWhole(self: *Exchange, response: *const http1.Response, head: []u8, length: u64, coding: decode.Coding, rest: *[]u8, to_body: *ToBody) OneError!bool {
         const client = &self.conn.client;
         const upstream = &self.conn.upstream;
-        const hs = self.host_set.?;
+        const hs = self.host_set orelse return self.cut("not-searched");
         const gpa = self.gpa;
         const wire = gpa.alloc(u8, @intCast(length)) catch return self.cut("out-of-memory");
         defer {
@@ -1281,7 +1752,10 @@ const Exchange = struct {
         var dec = decode.Decoder.init(coding, held_decode_max) catch return self.cut("out-of-memory");
         defer dec.deinit();
         dec.feed(wire, self.dscratch, &sink) catch |err| {
-            if (err != error.TooLarge) return self.cut("not-what-its-coding-says");
+            switch (err) {
+                error.TooLarge => {},
+                else => return self.cut("not-what-its-coding-says"),
+            }
             // Too large to hold decoded: searched as a reply that streams, from the bytes held.
             std.crypto.secureZero(u8, plain_list.items);
             plain_list.clearAndFree(gpa);
@@ -1317,7 +1791,7 @@ const Exchange = struct {
             if (http1.eqlIgnoreCase(h.name.of(head), "content-length")) break h.value;
         } else return self.cut("value-in-the-framing");
         var len_buf: [24]u8 = undefined;
-        const len_text = std.fmt.bufPrint(&len_buf, "{d}", .{again.len}) catch unreachable;
+        const len_text = std.fmt.bufPrint(&len_buf, "{d}", .{again.len}) catch return self.cut("value-in-the-framing");
         self.note("\"reply-rewritten\",\"why\":\"value-in-a-compressed-reply\",\"length_was\":{d},\"length_is\":{d}", .{ length, again.len });
         try client.writeAll(head[0..cl.start], idle_ms);
         try client.writeAll(len_text, idle_ms);
@@ -1342,7 +1816,7 @@ const Exchange = struct {
     /// the streaming guard, which keeps at most 64 KiB of what they decode to.
     fn relayHeldStreaming(self: *Exchange, response: *const http1.Response, head: []u8, wire: []const u8, coding: decode.Coding, to_body: *ToBody) OneError!bool {
         const client = &self.conn.client;
-        const hs = self.host_set.?;
+        const hs = self.host_set orelse return self.cut("not-searched");
         var relay = guard.Relay.init(self.gpa, &hs.set, coding, reply_decode_max, held_max) catch return self.cut("out-of-memory");
         defer relay.deinit(self.gpa);
         relay.take(self.gpa, wire, true, to_body) catch return self.cut("out-of-memory");
@@ -1360,7 +1834,7 @@ const Exchange = struct {
                     .value_found => "value-in-a-compressed-reply",
                     .not_decodable => "not-what-its-coding-says",
                     .too_large => "unpacks-past-the-limit",
-                    .none => unreachable,
+                    .none => "cut-for-no-reason",
                 });
             },
         }
@@ -1388,8 +1862,10 @@ const Exchange = struct {
         // What the host sends is searched frame by frame when a value went to it.
         var frames: ?HostFrames = null;
         if (self.redactor) |*r| {
-            r.reset();
-            frames = .{ .r = r, .set = &self.host_set.?.set, .gpa = self.gpa };
+            if (self.host_set) |hs| {
+                r.reset();
+                frames = .{ .r = r, .set = &hs.set, .gpa = self.gpa };
+            }
         }
         // What already came after the two heads.
         if (self.ulen > head_len) {
@@ -1420,3 +1896,438 @@ const Exchange = struct {
         };
     }
 };
+
+// Tests: connections driven end to end over socket pairs, the encryption left out.
+
+const testing = std.testing;
+
+/// The program's or the host's end of a test connection.
+const Peer = struct {
+    fd: c.fd_t,
+
+    /// Reads what is there, waiting at most 5 s. 0 at the end.
+    fn readSome(p: Peer, buf: []u8) !usize {
+        var pfd = [1]c.pollfd{.{ .fd = p.fd, .events = c.POLL.IN, .revents = 0 }};
+        if (c.poll(&pfd, 1, 5000) <= 0) return error.TimedOut;
+        const n = c.read(p.fd, buf.ptr, buf.len);
+        // A reset ends the stream as a close does.
+        if (n <= 0) return 0;
+        return @intCast(n);
+    }
+
+    fn write(p: Peer, bytes: []const u8) !void {
+        var done: usize = 0;
+        while (done < bytes.len) {
+            const n = c.write(p.fd, bytes[done..].ptr, bytes.len - done);
+            if (n <= 0) return error.WriteFailed;
+            done += @intCast(n);
+        }
+    }
+
+    /// One HTTP message, its body framed by `Content-Length`. What came before the end when the
+    /// stream ends first: empty when nothing did.
+    fn message(p: Peer, buf: []u8) ![]u8 {
+        var have: usize = 0;
+        while (true) {
+            if (std.mem.find(u8, buf[0..have], "\r\n\r\n")) |e| {
+                if (have >= e + 4 + try contentLength(buf[0 .. e + 4])) return buf[0..have];
+            }
+            const n = try p.readSome(buf[have..]);
+            if (n == 0) return buf[0..have];
+            have += n;
+        }
+    }
+
+    fn ended(p: Peer) !bool {
+        var b: [64]u8 = undefined;
+        return try p.readSome(&b) == 0;
+    }
+};
+
+fn contentLength(head: []const u8) !usize {
+    var lines = std.mem.splitSequence(u8, head, "\r\n");
+    while (lines.next()) |line| {
+        const prefix = "content-length:";
+        if (line.len > prefix.len and std.ascii.startsWithIgnoreCase(line, prefix)) {
+            return std.fmt.parseInt(usize, std.mem.trim(u8, line[prefix.len..], " "), 10);
+        }
+    }
+    return 0;
+}
+
+/// Decoders that read a request as JSON text: a tool whose type starts `web_search` runs at the
+/// provider. A credential `Bearer acct-<id>.<anything>` is a sign-in of the account `<id>`,
+/// whatever its token, as a renewed subscription token is.
+const FakeDecoders = struct {
+    const Reader = struct {
+        text: std.ArrayList(u8) = .empty,
+    };
+
+    fn route(_: *anyopaque, path: []const u8) ?model.Route {
+        if (std.mem.startsWith(u8, path, "/v1/messages")) return .{ .format = 1, .name = "messages" };
+        return null;
+    }
+    fn open(_: *anyopaque, _: model.Route, side: model.Side, _: model.Framing, _: model.Sink) ?model.Reader {
+        switch (side) {
+            .reply => return null,
+            .request => {},
+        }
+        const r = testing.allocator.create(Reader) catch return null;
+        r.* = .{};
+        return .{ .ptr = r, .vtable = &reader_vtable };
+    }
+    fn accountOf(_: *anyopaque, _: []const u8, credential: []const u8) ?[]const u8 {
+        const prefix = "Bearer acct-";
+        if (!std.mem.startsWith(u8, credential, prefix)) return null;
+        const rest = credential[prefix.len..];
+        return rest[0 .. std.mem.findScalar(u8, rest, '.') orelse rest.len];
+    }
+    fn plain(ptr: *anyopaque, bytes: []const u8) void {
+        const r: *Reader = @ptrCast(@alignCast(ptr));
+        r.text.appendSlice(testing.allocator, bytes) catch return;
+    }
+    fn endDocument(_: *anyopaque) void {}
+    fn finishRequest(ptr: *anyopaque) model.Unreadable!model.RequestRead {
+        const r: *Reader = @ptrCast(@alignCast(ptr));
+        return .{ .documents = 1, .lone_halves = 0, .tools_past_boundary = std.mem.find(u8, r.text.items, "\"type\":\"web_search") != null };
+    }
+    fn finishReply(_: *anyopaque) model.ReplyRead {
+        return .{ .documents = 0, .unread = 0, .lone_halves = 0 };
+    }
+    fn release(ptr: *anyopaque) void {
+        const r: *Reader = @ptrCast(@alignCast(ptr));
+        r.text.deinit(testing.allocator);
+        testing.allocator.destroy(r);
+    }
+    const reader_vtable: model.Reader.VTable = .{ .plain = plain, .endDocument = endDocument, .finishRequest = finishRequest, .finishReply = finishReply, .release = release };
+    const vtable: model.Decoders.VTable = .{ .route = route, .open = open, .accountOf = accountOf };
+    var unused: u8 = 0;
+    fn decoders() model.Decoders {
+        return .{ .ptr = &unused, .vtable = &vtable };
+    }
+};
+
+/// A boundary with no TLS: its connections are handed over already decided, as `run` does.
+const Harness = struct {
+    record: rec.Record,
+    log: [2]c.fd_t,
+    shared: *Shared,
+    text: std.ArrayList(u8) = .empty,
+
+    fn create(cfg_text: []const u8, decoders: ?model.Decoders) !*Harness {
+        const gpa = testing.allocator;
+        const h = try gpa.create(Harness);
+        errdefer gpa.destroy(h);
+        if (c.pipe(&h.log) != 0) return error.NoPipe;
+        net.setNonBlocking(h.log[0]);
+        h.record = .{ .fd = h.log[1], .gpa = gpa, .computer = "c1" };
+        h.text = .empty;
+        const first = try Applied.create(gpa, try config.parse(gpa, cfg_text));
+        h.shared = try gpa.create(Shared);
+        h.shared.* = .{
+            .gpa = gpa,
+            .record = &h.record,
+            .policies = Policies.init(gpa, &h.record, first),
+            .authority = undefined,
+            .leaf_key = undefined,
+            .server_ctx = undefined,
+            .client_ctx = undefined,
+            .decoders = decoders,
+        };
+        return h;
+    }
+
+    fn destroy(h: *Harness) void {
+        const gpa = testing.allocator;
+        h.shared.policies.deinit();
+        gpa.destroy(h.shared);
+        _ = c.close(h.log[0]);
+        _ = c.close(h.log[1]);
+        h.text.deinit(gpa);
+        gpa.destroy(h);
+    }
+
+    fn apply(h: *Harness, cfg_text: []const u8, timeout_ms: i64) !void {
+        try h.shared.policies.apply(try config.parse(testing.allocator, cfg_text), timeout_ms);
+    }
+
+    /// Everything recorded so far.
+    fn lines(h: *Harness) ![]const u8 {
+        var buf: [4096]u8 = undefined;
+        while (true) {
+            const n = c.read(h.log[0], &buf, buf.len);
+            if (n <= 0) break;
+            try h.text.appendSlice(testing.allocator, buf[0..@intCast(n)]);
+        }
+        return h.text.items;
+    }
+};
+
+/// One connection to `host`, decided by the policy in force and run on its own thread.
+const TestConn = struct {
+    conn: Connection,
+    program: Peer,
+    host: Peer,
+    thread: std.Thread = undefined,
+
+    fn open(h: *Harness, host: []const u8) !*TestConn {
+        const gpa = testing.allocator;
+        var a: [2]c.fd_t = undefined;
+        var b: [2]c.fd_t = undefined;
+        if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &a) != 0) return error.NoSocket;
+        if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &b) != 0) return error.NoSocket;
+        if (@hasDecl(c.SO, "NOSIGPIPE")) {
+            const one: c_int = 1;
+            for ([_]c.fd_t{ a[0], a[1], b[0], b[1] }) |fd| _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.NOSIGPIPE, &one, @sizeOf(c_int));
+        }
+        net.setNonBlocking(a[0]);
+        net.setNonBlocking(b[0]);
+        const t = try gpa.create(TestConn);
+        t.* = .{
+            .conn = .{ .shared = h.shared, .id = h.shared.next_id.fetchAdd(1, .monotonic), .client = .{ .fd = a[0] }, .upstream = .{ .fd = b[0] }, .asked = null, .named = null, .port = 443 },
+            .program = .{ .fd = a[1] },
+            .host = .{ .fd = b[1] },
+        };
+        t.conn.host = std.ascii.lowerString(&t.conn.host_buf, host);
+        const decision = t.conn.registry().enter(&t.conn.entry, .{ .host = t.conn.host }, Connection.Take{ .conn = &t.conn });
+        try testing.expect(decision.same(.read));
+        try testing.expect(t.conn.registry().attach(&t.conn.entry, client_slot, a[0]));
+        try testing.expect(t.conn.registry().attach(&t.conn.entry, upstream_slot, b[0]));
+        t.thread = try std.Thread.spawn(.{}, run, .{t});
+        return t;
+    }
+
+    fn run(t: *TestConn) void {
+        if (t.conn.applied) |applied| t.conn.exchange(applied);
+        t.conn.leave();
+    }
+
+    fn close(t: *TestConn) void {
+        _ = c.close(t.program.fd);
+        _ = c.close(t.host.fd);
+        t.thread.join();
+        testing.allocator.destroy(t);
+    }
+
+    /// Sends `request`; the host, if it gets anything, answers `200 ok`. Returns what the host
+    /// got, empty when nothing, and what the program got back.
+    fn once(t: *TestConn, request: []const u8, host_buf: []u8, program_buf: []u8) !struct { host: []u8, program: []u8 } {
+        try t.program.write(request);
+        const at_host = try t.host.message(host_buf);
+        if (at_host.len > 0) try t.host.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        return .{ .host = at_host, .program = try t.program.message(program_buf) };
+    }
+};
+
+const secret_k =
+    \\{"name":"k","computer":"c1","placeholder":"PH-k-0123456789abcdef","value":"VAL-k-0123456789abcdef","hosts":["api.example.com"],"places":["header:x-api-key"]}
+;
+const secret_k_elsewhere =
+    \\{"name":"k","computer":"c1","placeholder":"PH-k-0123456789abcdef","value":"VAL-k-0123456789abcdef","hosts":["other.example.com"],"places":["header:x-api-key"]}
+;
+const request_k = "GET /a HTTP/1.1\r\nHost: api.example.com\r\nx-api-key: PH-k-0123456789abcdef\r\n\r\n";
+
+test "a narrowing cuts every live connection it no longer allows before it is acknowledged" {
+    // The host revoked (a host a secret goes to is always read, so the secret goes elsewhere
+    // now), the network narrowed, the secret the connection holds detached.
+    const nexts = [_][]const u8{
+        \\{"computer":"c1","epoch":2,"mode":"limited","roots":"r","secrets":[
+        ++ secret_k_elsewhere ++ "]}",
+        \\{"computer":"c1","epoch":2,"mode":"closed","read":["api.example.com"],"roots":"r","secrets":[
+        ++ secret_k ++ "]}",
+        \\{"computer":"c1","epoch":2,"mode":"limited","read":["api.example.com"],"roots":"r","secrets":[]}
+        ,
+    };
+    for (nexts) |next| {
+        const h = try Harness.create(
+            \\{"computer":"c1","epoch":1,"mode":"limited","read":["api.example.com"],"roots":"r","secrets":[
+        ++ secret_k ++ "]}", null);
+        defer h.destroy();
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        var hb: [4096]u8 = undefined;
+        var pb: [4096]u8 = undefined;
+        // A keep-alive request goes on, its placeholder swapped.
+        const got = try t.once(request_k, &hb, &pb);
+        try testing.expect(std.mem.find(u8, got.host, "x-api-key: VAL-k-0123456789abcdef") != null);
+        try testing.expect(std.mem.endsWith(u8, got.program, "ok"));
+
+        // Applied: returns once the connection is cut and gone, and only then.
+        try h.apply(next, 2000);
+        try testing.expectEqual(@as(u64, 2), h.shared.policies.registry.epoch());
+        try testing.expectEqual(@as(usize, 0), h.shared.policies.registry.counts().live);
+        // Both sides read the end: nothing more of it goes anywhere.
+        try testing.expect(try t.program.ended());
+        try testing.expect(try t.host.ended());
+        try testing.expect(std.mem.find(u8, try h.lines(), "VAL-k") == null);
+    }
+}
+
+test "a request read on a connection a narrowing cut goes nowhere" {
+    const h = try Harness.create(
+        \\{"computer":"c1","epoch":1,"mode":"limited","read":["api.example.com"],"roots":"r","secrets":[
+    ++ secret_k ++ "]}", null);
+    defer h.destroy();
+    const t = try TestConn.open(h, "api.example.com");
+    defer t.close();
+    var hb: [4096]u8 = undefined;
+    var pb: [4096]u8 = undefined;
+    _ = try t.once(request_k, &hb, &pb);
+
+    // Its sockets taken from the registry, as when the narrowing lands between two reads: the
+    // narrowing cannot shut them, and the next request must be stopped by its own check.
+    const reg = &h.shared.policies.registry;
+    reg.detach(&t.conn.entry, client_slot);
+    reg.detach(&t.conn.entry, upstream_slot);
+    const Apply = struct {
+        fn f(hh: *Harness, result: *?anyerror) void {
+            hh.apply(
+                \\{"computer":"c1","epoch":2,"mode":"limited","roots":"r","secrets":[]}
+            , 5000) catch |err| {
+                result.* = err;
+            };
+        }
+    };
+    var result: ?anyerror = null;
+    const applier = try std.Thread.spawn(.{}, Apply.f, .{ h, &result });
+    while (reg.counts().cut == 0) {
+        var ts: c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
+        _ = c.nanosleep(&ts, null);
+    }
+    try t.program.write(request_k);
+    applier.join();
+    try testing.expectEqual(@as(?anyerror, null), result);
+    // The host got nothing of the second request, and the connection ended.
+    try testing.expectEqual(@as(usize, 0), (try t.host.message(&hb)).len);
+    try testing.expect(try t.program.ended());
+    try testing.expect(std.mem.find(u8, try h.lines(), "\"why\":\"policy-narrowed\"") != null);
+}
+
+test "a secret attached after the boundary started is swapped on the connections it decides" {
+    const h = try Harness.create(
+        \\{"computer":"c1","epoch":1,"mode":"limited","read":["api.example.com"],"roots":"r"}
+    , null);
+    defer h.destroy();
+    const before = try TestConn.open(h, "api.example.com");
+    defer before.close();
+    try h.apply(
+        \\{"computer":"c1","epoch":2,"mode":"limited","read":["api.example.com"],"roots":"r","secrets":[
+    ++ secret_k ++ "]}", 2000);
+    // A connection the new secret gives nothing it held is kept: it is not given the value.
+    try testing.expectEqual(@as(usize, 1), h.shared.policies.registry.counts().live);
+    var hb: [4096]u8 = undefined;
+    var pb: [4096]u8 = undefined;
+    const old = try before.once(request_k, &hb, &pb);
+    try testing.expect(std.mem.find(u8, old.host, "x-api-key: PH-k-0123456789abcdef") != null);
+    // A connection opened after is decided by the new policy, and swaps it.
+    const after = try TestConn.open(h, "api.example.com");
+    defer after.close();
+    const new = try after.once(request_k, &hb, &pb);
+    try testing.expect(std.mem.find(u8, new.host, "x-api-key: VAL-k-0123456789abcdef") != null);
+    try testing.expect(std.mem.find(u8, try h.lines(), "VAL-k") == null);
+}
+
+const model_secret =
+    \\{"name":"anthropic","computer":"c1","placeholder":"PH-ant-0123456789abcd","value":"VAL-ant-0123456789abc","hosts":["api.anthropic.com"],"places":["header:x-api-key"]}
+;
+
+fn modelPolicy(comptime mode: []const u8) []const u8 {
+    return "{\"computer\":\"c1\",\"epoch\":1,\"mode\":\"" ++ mode ++ "\",\"model_hosts\":[\"api.anthropic.com\"],\"roots\":\"r\"," ++
+        "\"subscriptions\":[{\"host\":\"api.anthropic.com\",\"account\":\"42\"}],\"secrets\":[" ++ model_secret ++ "]}";
+}
+
+fn modelCall(comptime body: []const u8) []const u8 {
+    return std.fmt.comptimePrint("POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nx-api-key: PH-ant-0123456789abcd\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n", .{body.len}) ++ body;
+}
+
+const call_with_tool = modelCall("{\"model\":\"m\",\"tools\":[{\"type\":\"web_search_20250305\",\"name\":\"web_search\"}],\"messages\":[]}");
+const call_plain = modelCall("{\"model\":\"m\",\"tools\":[{\"name\":\"read_file\",\"input_schema\":{}}],\"messages\":[]}");
+
+test "a limited computer's model call that turns on a tool the provider runs is never sent" {
+    const h = try Harness.create(modelPolicy("limited"), FakeDecoders.decoders());
+    defer h.destroy();
+    var hb: [4096]u8 = undefined;
+    var pb: [4096]u8 = undefined;
+    {
+        const t = try TestConn.open(h, "api.anthropic.com");
+        defer t.close();
+        const got = try t.once(call_with_tool, &hb, &pb);
+        try testing.expectEqual(@as(usize, 0), got.host.len);
+        try testing.expect(std.mem.startsWith(u8, got.program, "HTTP/1.1 403 "));
+    }
+    try testing.expect(std.mem.find(u8, try h.lines(), "\"why\":\"tool-the-provider-runs\"") != null);
+    {
+        // A tool the program runs: read, then sent as it came, the value swapped in its head.
+        const t = try TestConn.open(h, "api.anthropic.com");
+        defer t.close();
+        const got = try t.once(call_plain, &hb, &pb);
+        try testing.expect(std.mem.find(u8, got.host, "x-api-key: VAL-ant-0123456789abc") != null);
+        try testing.expect(std.mem.endsWith(u8, got.host, "\"read_file\",\"input_schema\":{}}],\"messages\":[]}"));
+        try testing.expect(std.mem.endsWith(u8, got.program, "ok"));
+    }
+    try testing.expect(std.mem.find(u8, try h.lines(), "VAL-ant") == null);
+}
+
+test "an open computer's model call with a tool the provider runs goes on, and is recorded" {
+    const h = try Harness.create(modelPolicy("open"), FakeDecoders.decoders());
+    defer h.destroy();
+    var hb: [4096]u8 = undefined;
+    var pb: [4096]u8 = undefined;
+    const t = try TestConn.open(h, "api.anthropic.com");
+    defer t.close();
+    const got = try t.once(call_with_tool, &hb, &pb);
+    try testing.expect(std.mem.find(u8, got.host, "web_search_20250305") != null);
+    try testing.expect(std.mem.endsWith(u8, got.program, "ok"));
+    try testing.expect(std.mem.find(u8, try h.lines(), "\"tools\":\"run-at-the-provider\"") != null);
+}
+
+fn modelGet(comptime headers: []const u8) []const u8 {
+    return "GET /v1/models HTTP/1.1\r\nHost: api.anthropic.com\r\n" ++ headers ++ "\r\n";
+}
+
+test "a limited computer sends a model host no credential but its own" {
+    const h = try Harness.create(modelPolicy("limited"), FakeDecoders.decoders());
+    defer h.destroy();
+    var hb: [4096]u8 = undefined;
+    var pb: [4096]u8 = undefined;
+    const cases = [_]struct { request: []const u8, sent: bool }{
+        .{ .request = modelGet("authorization: Bearer foreign-token-xyz\r\n"), .sent = false },
+        .{ .request = modelGet("authorization: Bearer acct-7.renewed\r\n"), .sent = false },
+        .{ .request = modelGet("cookie: session=foreign-cookie-xyz\r\n"), .sent = false },
+        .{ .request = modelGet("x-api-key: PH-ant-0123456789abcd\r\n"), .sent = true },
+        // The subscription of this computer, known by its account through each renewal.
+        .{ .request = modelGet("authorization: Bearer acct-42.first\r\n"), .sent = true },
+        .{ .request = modelGet("authorization: Bearer acct-42.renewed\r\n"), .sent = true },
+        // Cloudflare's bot-management cookies sign nobody in.
+        .{ .request = modelGet("x-api-key: PH-ant-0123456789abcd\r\ncookie: __cf_bm=abc; cf_clearance=xyz\r\n"), .sent = true },
+    };
+    for (cases) |case| {
+        const t = try TestConn.open(h, "api.anthropic.com");
+        defer t.close();
+        const got = try t.once(case.request, &hb, &pb);
+        try testing.expectEqual(case.sent, got.host.len > 0);
+        try testing.expect(std.mem.startsWith(u8, got.program, if (case.sent) "HTTP/1.1 200 " else "HTTP/1.1 403 "));
+    }
+    const lines = try h.lines();
+    try testing.expect(std.mem.find(u8, lines, "\"why\":\"foreign-credential\",\"place\":\"authorization\"") != null);
+    try testing.expect(std.mem.find(u8, lines, "\"why\":\"foreign-credential\",\"place\":\"cookie\"") != null);
+    // The record names where a credential was, never its bytes.
+    for ([_][]const u8{ "foreign-token-xyz", "foreign-cookie-xyz", "acct-7", "acct-42", "VAL-ant" }) |bytes| {
+        try testing.expect(std.mem.find(u8, lines, bytes) == null);
+    }
+}
+
+test "an open computer's foreign credential on a model host goes on, and is recorded" {
+    const h = try Harness.create(modelPolicy("open"), FakeDecoders.decoders());
+    defer h.destroy();
+    var hb: [4096]u8 = undefined;
+    var pb: [4096]u8 = undefined;
+    const t = try TestConn.open(h, "api.anthropic.com");
+    defer t.close();
+    const got = try t.once(modelGet("authorization: Bearer foreign-token-xyz\r\n"), &hb, &pb);
+    try testing.expect(std.mem.find(u8, got.host, "Bearer foreign-token-xyz") != null);
+    try testing.expect(std.mem.endsWith(u8, got.program, "ok"));
+    const lines = try h.lines();
+    try testing.expect(std.mem.find(u8, lines, "\"kind\":\"foreign-credential\",\"place\":\"authorization\"") != null);
+    try testing.expect(std.mem.find(u8, lines, "foreign-token-xyz") == null);
+}

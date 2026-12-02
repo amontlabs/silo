@@ -170,7 +170,11 @@ fn readHtml(in: []const u8, out: *std.ArrayList(u8)) !void {
 /// UTF-16 to UTF-8, a byte-order mark skipped, as a reader told the charset does.
 fn readUtf16(in: []const u8, endian: std.builtin.Endian, out: *std.ArrayList(u8)) !void {
     var i: usize = 0;
-    if (in.len >= 2 and ((endian == .little and in[0] == 0xFF and in[1] == 0xFE) or (endian == .big and in[0] == 0xFE and in[1] == 0xFF))) i = 2;
+    const bom: [2]u8 = switch (endian) {
+        .little => .{ 0xFF, 0xFE },
+        .big => .{ 0xFE, 0xFF },
+    };
+    if (in.len >= 2 and in[0] == bom[0] and in[1] == bom[1]) i = 2;
     while (i + 1 < in.len) : (i += 2) {
         const u = std.mem.readInt(u16, in[i..][0..2], endian);
         try appendCodePoint(out, if (u >= 0xD800 and u <= 0xDFFF) 0xFFFD else u);
@@ -214,7 +218,10 @@ fn escapeSome(s: []const u8, which: []const u8, comptime fmt: []const u8) ![]u8 
 
 fn utf16(s: []const u8, endian: std.builtin.Endian, bom: bool) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
-    if (bom) try out.appendSlice(gpa, if (endian == .little) "\xFF\xFE" else "\xFE\xFF");
+    if (bom) try out.appendSlice(gpa, switch (endian) {
+        .little => "\xFF\xFE",
+        .big => "\xFE\xFF",
+    });
     for (s) |c| {
         var two: [2]u8 = undefined;
         std.mem.writeInt(u16, &two, c, endian);
@@ -578,19 +585,27 @@ const ViewByte = struct { b: u8, from: u64, to: u64, escaped: bool };
 /// A sink that takes the view byte by byte.
 const Bytes = struct {
     out: std.ArrayList(ViewByte) = .empty,
+    failed: bool = false,
     pub fn view(s: *Bytes, b: u8, from: u64, to: u64, esc: bool) void {
-        s.out.append(gpa, .{ .b = b, .from = from, .to = to, .escaped = esc }) catch @panic("OOM");
+        s.out.append(gpa, .{ .b = b, .from = from, .to = to, .escaped = esc }) catch {
+            s.failed = true;
+        };
     }
 };
 
 /// A sink that also takes runs, as the boundary's own sinks do.
 const Runs = struct {
     out: std.ArrayList(ViewByte) = .empty,
+    failed: bool = false,
     pub fn view(s: *Runs, b: u8, from: u64, to: u64, esc: bool) void {
-        s.out.append(gpa, .{ .b = b, .from = from, .to = to, .escaped = esc }) catch @panic("OOM");
+        s.out.append(gpa, .{ .b = b, .from = from, .to = to, .escaped = esc }) catch {
+            s.failed = true;
+        };
     }
     pub fn viewRun(s: *Runs, run: []const u8, from: u64, dropped: bool) void {
-        for (run, 0..) |b, k| s.out.append(gpa, .{ .b = b, .from = from + k, .to = from + k + 1, .escaped = dropped and k == 0 }) catch @panic("OOM");
+        for (run, 0..) |b, k| s.out.append(gpa, .{ .b = b, .from = from + k, .to = from + k + 1, .escaped = dropped and k == 0 }) catch {
+            s.failed = true;
+        };
     }
 };
 

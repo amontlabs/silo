@@ -20,6 +20,17 @@ pub const Coding = enum {
     pub fn name(c: Coding) []const u8 {
         return @tagName(c);
     }
+
+    pub fn isIdentity(c: Coding) bool {
+        return switch (c) {
+            .identity => true,
+            else => false,
+        };
+    }
+
+    pub fn same(a: Coding, b: Coding) bool {
+        return std.mem.eql(u8, @tagName(a), @tagName(b));
+    }
 };
 
 /// The coding a `Content-Encoding` header names. Absent or `identity` is no coding.
