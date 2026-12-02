@@ -45,6 +45,8 @@ const modules = [_]Mod{
     // The helper's network boundary: TLS, HTTP/1.1, WebSocket, the secret swap and the search of
     // replies. It links OpenSSL, zstd, brotli and zlib (`linkBoundary`).
     .{ .name = "boundary", .root = "src/helper/boundary/boundary.zig", .imports = &.{}, .native = true, .step = "test-boundary", .about = "The network boundary: TLS, HTTP/1.1, WebSocket, the secret swap, the search of replies, the policy's epochs, and the audits' exploits" },
+    // The sign-in's helper side (`sign-in-from-a-computer`): link reading, the one-shot callback port on the Mac, the opener and the guest's `BROWSER` command. It reaches the system and imports no other module.
+    .{ .name = "signin", .root = "src/helper/signin/signin.zig", .imports = &.{}, .step = "test-signin", .about = "The sign-in's strict link reading, its one-shot loopback callback port, its opener and the guest's BROWSER command, live on loopback" },
     // The checks.
     .{ .name = "source_check", .root = "check/source_check.zig", .imports = &.{}, .libc = false },
     .{ .name = "sim", .root = "sim/sim.zig", .imports = &.{"engine"}, .libc = false },
