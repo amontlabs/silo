@@ -359,43 +359,19 @@ public struct CompletedOps: Equatable, Sendable {
     }
 }
 
+// TEMP-COMPAT: remove in Stage 2 UI migration. What `SiloStore.actionOutcome(for:)` derives
+// from `SiloStore.actions` for the views.
 /// How an action the store sent ended, as far as the store knows.
 public enum ActionOutcome: Equatable, Sendable {
-    /// On its way, or waiting for the operation it started.
+    /// On its way, or waiting for the operation it started or for the state that holds it.
     case pending
-    /// The engine carried it out: it changed nothing, or its operation finished done.
+    /// The engine carried it out, and the state shown holds it.
     case succeeded
     /// The engine or the library refused it, or its operation finished with this failure.
     case failed(SiloError)
     /// It may or may not have been carried out: the connection or the history went before
     /// the store could tell.
     case unknown
-}
-
-/// How each action the store sent ended, by the id `perform` returned: the most recent
-/// `capacity`.
-public struct ActionOutcomes: Equatable, Sendable {
-    public static let capacity = 256
-
-    private var outcomes: [UInt64: ActionOutcome] = [:]
-    private var order: [UInt64] = []
-
-    public init() {}
-
-    public subscript(action: UInt64) -> ActionOutcome? { outcomes[action] }
-    public var count: Int { outcomes.count }
-
-    /// The actions still pending.
-    var pending: [UInt64] { order.filter { outcomes[$0] == .pending } }
-
-    mutating func record(_ action: UInt64, _ outcome: ActionOutcome) {
-        if outcomes.updateValue(outcome, forKey: action) == nil { order.append(action) }
-        if order.count > Self.capacity {
-            let drop = order.prefix(order.count - Self.capacity)
-            for id in drop { outcomes.removeValue(forKey: id) }
-            order.removeFirst(drop.count)
-        }
-    }
 }
 
 /// Which receipt a cached detail is.

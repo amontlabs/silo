@@ -66,6 +66,8 @@ import Testing
         texts += ResyncReason.allCases.map(\.userMessage)
         texts += [ConnectionState.syncing, .live, .disconnected(lastError: nil)].map(\.userMessage)
         texts += UserText.all
+        texts += UserAction.Kind.allCases.flatMap { [$0.title, $0.progressText] }
+        texts += [ActionEnd.unknown, .refused(.failed(.handleClosed, message: "")), .failed(.driverFailed)].compactMap(\.text)
         for kind in EpistemicKind.allCases {
             let spec = EpistemicVisualSpec.of(kind)
             texts += [spec.accessibilityPrefix, spec.badgeText].compactMap { $0 }

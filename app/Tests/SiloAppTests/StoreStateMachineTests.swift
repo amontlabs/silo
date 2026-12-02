@@ -89,17 +89,21 @@ final class Harness {
         #expect(violations.isEmpty, "\(violations)")
         checkNoCrossHistoryMutation()
         let running = Set(engine.runningOps)
-        for action in store.pendingActions {
+        for action in store.actions.underWay {
+            let id = action.id.value
             switch action.phase {
-            case .waitingOp(let op, _):
+            case .waitingOp(let op, _, _):
                 // NoStuckCompletedOp: an action waits only on an operation still running.
-                #expect(running.contains(op), "action \(action.id) waits on op \(op), which is not running")
+                #expect(running.contains(op), "action \(id) waits on op \(op), which is not running")
                 #expect(store.completedOpsInHistory[op] == nil, "action waits on op \(op), which finished")
+            case .waitingState:
+                // DoneMeansShown and EveryActionEnds: the state shown is the engine's, which holds it.
+                Issue.record("action \(id) still waits for a state that holds it")
             case .unknownOutcome:
                 // ClientMutationLost: settled by the connection made since.
-                Issue.record("action \(action.id) still unknown on a new connection")
+                Issue.record("action \(id) still unknown on a new connection")
             case .sending:
-                Issue.record("action \(action.id) still sending after its call returned")
+                Issue.record("action \(id) still sending after its call returned")
             }
         }
         checkCaches()
@@ -181,6 +185,21 @@ final class Harness {
         return cp
     }
 
+    func started(_ submission: Submission) throws -> ActionID {
+        guard case .started(let id) = submission else { throw TimedOut(description: "not started: \(submission)") }
+        return id
+    }
+
+    /// Waits until the engine accepted the call of action `id`, and returns the event number the
+    /// store read right after the acceptance.
+    func answered(_ h: Harness, _ id: ActionID) async throws -> UInt64 {
+        try await h.eventually("answered") { underWayOf(h, id).map { $0.phase != .sending } ?? true }
+        switch underWayOf(h, id)?.phase {
+        case .waitingOp(_, _, let reaching?), .waitingState(_, let reaching?): return reaching
+        default: throw TimedOut(description: "action \(id.value): \(String(describing: h.store.actions[id]))")
+        }
+    }
+
     /// Events the follower can no longer catch up with: the next `follow` says RESYNC.
     func ringBurst(_ h: Harness) {
         h.engine.locked {
@@ -254,28 +273,110 @@ final class Harness {
         await h.stop()
     }
 
-    /// An accepted call that started nothing, or no operation, resolves at once. A secret's
-    /// placeholder can be copied, after `secrets.add` and after `secrets.attach`, which names
-    /// no secret.
-    @Test func anUnchangedOrOperationlessCallResolvesAtOnce() async throws {
+    /// `DoneMeansShown`, with the reply before the events: an accepted call with no operation
+    /// ends `done` only once the state shown is at the event number the engine had right after
+    /// it, and a secret's placeholder is shown then, not at the acceptance. `unchanged` ends the
+    /// same way, behind an event of another client the follower has not handed over yet.
+    @Test func anAcceptanceWithNoOperationEndsDoneOnlyOnceTheStateShowsIt() async throws {
         let h = Harness()
         try await h.start()
         let c = try await computer(h)
-        await h.store.perform(.setNetworkMode(computer: c, mode: .open))
-        #expect(h.store.pendingActions.isEmpty)
+        let toastsBefore = h.store.toasts.items.count
+        h.engine.locked { h.engine.holdFollow = true }
         let value = SecretBytes(copying: Array("value".utf8))
-        await h.store.perform(.addSecret(name: "github", allowedHosts: ["api.github.com"], value: value))
-        #expect(h.store.pendingActions.isEmpty)
+        let added = try started(h.store.submit(.addSecret(name: "github", allowedHosts: ["api.github.com"], value: value)))
+        let reaching = try await answered(h, added)
+        let shown = try #require(h.store.projection?.seq)
+        #expect(reaching > shown, "the engine's number after the acceptance is past the state shown")
         #expect(value.isWiped)
-        #expect(h.store.toasts.items.last?.kind == .success)
-        #expect(h.store.toasts.items.last?.message == UserText.placeholderReady(name: "github"))
+        #expect(h.store.toasts.items.count == toastsBefore, "the placeholder was shown before the state held the secret")
+        #expect(h.store.projection?.secrets.isEmpty == true)
+
+        // `unchanged`, asked while another client's change is not handed over yet.
+        _ = try h.engine.mutate(nil) { e throws(SiloError) in try e.allowHost(c, "other.example") }
+        h.engine.finishAll()
+        let mode = try #require(h.store.projection?.computer(c)?.networkMode)
+        let unchanged = try started(h.store.submit(.setNetworkMode(computer: c, mode: mode)))
+        let unchangedReaching = try await answered(h, unchanged)
+        #expect(unchangedReaching > shown)
+
+        h.engine.releaseFollow()
+        try await h.converge("the state with the secret")
+        guard case .done(let accepted) = endOf(h, added) else {
+            Issue.record("the secret's action did not end done: \(String(describing: endOf(h, added)))")
+            await h.stop()
+            return
+        }
+        #expect(accepted.secret == h.store.projection?.secrets.first?.id)
+        #expect(endOf(h, unchanged) == .done(SiloAcceptedResult()))
+        #expect(h.store.actions.lastEnd(.newSecret(name: "github"))?.id == added)
+        let toast = h.store.toasts.items.last { $0.kind == .success }
+        #expect(toast?.message == UserText.placeholderReady(name: "github"))
+        h.checkConverged()
+        await h.stop()
+    }
+
+    /// `DoneMeansShown`, with the reply after the events: a link denied while its answer is late
+    /// ends `done` as soon as the answer comes, since the state shown already holds the denial.
+    @Test func anAcceptanceWithNoOperationWhoseStateCameFirstEndsDoneAtItsAnswer() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await computer(h)
+        let link = try #require(h.engine.requestLink(c))
+        try await h.converge("link asked")
+        h.engine.locked {
+            h.engine.holdActions = true
+            h.engine.lateAnswers = true
+        }
+        let denied = try started(h.store.submit(.denyLink(link: link)))
+        try await h.eventually("call held") { h.engine.locked { h.engine.actionsWaiting } == 1 }
+        try await h.converge("the denial shown before its answer")
+        #expect(h.store.projection?.links.isEmpty == true)
+        #expect(underWayOf(h, denied)?.phase == .sending)
+        h.engine.locked {
+            h.engine.holdActions = false
+            h.engine.lateAnswers = false
+        }
+        h.engine.releaseActions()
+        try await h.eventually("ended") { endOf(h, denied) != nil }
+        #expect(endOf(h, denied) == .done(SiloAcceptedResult(link: link)))
+        h.checkConverged()
+        await h.stop()
+    }
+
+    /// A secret attached: its placeholder shows once its operation ended `done`, never at the
+    /// acceptance, and never for an operation that failed.
+    @Test func anAttachedSecretIsReadyOnlyOnceItsOperationEndedDone() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await computer(h)
+        await h.store.perform(.addSecret(name: "github", allowedHosts: ["api.github.com"], value: SecretBytes(copying: [1])))
         try await h.converge("secret added")
-        guard let s = h.store.projection?.secrets.first?.id else { throw TimedOut(description: "no secret") }
-        h.engine.autoFinish = true
-        await h.store.perform(.attachSecret(secret: s, computer: c, envVar: "GITHUB_TOKEN"))
-        let toast = h.store.toasts.items.last
-        #expect(toast?.message == UserText.placeholderReady(name: nil))
-        #expect(toast?.detail?.text == "silo-secret-\(s)")
+        let s = try #require(h.store.projection?.secrets.first?.id)
+        let ready = { h.store.toasts.items.filter { $0.message == UserText.placeholderReady(name: nil) }.count }
+
+        let failing = try started(h.store.submit(.attachSecret(secret: s, computer: c, envVar: "GITHUB_TOKEN")))
+        _ = try await answered(h, failing)
+        let op = try #require(underWayOf(h, failing)?.waitingOp)
+        #expect(ready() == 0, "ready at the acceptance")
+        h.engine.finish(op, outcome: .failed(.driverFailed))
+        try await h.eventually("failed") { endOf(h, failing) != nil }
+        #expect(endOf(h, failing) == .failed(.driverFailed))
+        #expect(ready() == 0, "ready though its operation failed")
+        #expect(h.store.toasts.items.last?.message == SiloErrorCode.driverFailed.userMessage)
+
+        let attached = try started(h.store.submit(.attachSecret(secret: s, computer: c, envVar: "GITHUB_TOKEN")))
+        _ = try await answered(h, attached)
+        #expect(ready() == 0, "ready at the acceptance")
+        h.engine.finishAll()
+        try await h.eventually("attached") { endOf(h, attached) != nil }
+        guard case .done = endOf(h, attached) else {
+            Issue.record("the attach did not end done")
+            await h.stop()
+            return
+        }
+        #expect(ready() == 1)
+        #expect(h.store.toasts.items.last?.detail?.text == "silo-secret-\(s)")
         await h.stop()
     }
 
@@ -395,6 +496,313 @@ final class Harness {
         try await h.converge("failed")
         #expect(h.store.pendingActions.isEmpty)
         #expect(h.store.toasts.items.last?.message == SiloErrorCode.driverFailed.userMessage)
+        await h.stop()
+    }
+
+    /// `UnknownIsEarned`, finding 1 of the `ActionKey` trial: the operation starts and ends while
+    /// the follower lags, the follow says RESYNC, and the store shows that whole state before
+    /// the call's answer comes. The operation is not running and no event of it was handed over:
+    /// the action ends `unknown`, never waits for ever.
+    @Test func anOperationThatEndedInsideAWholeStateShownBeforeItsAnswerEndsUnknown() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await computer(h)
+        h.engine.locked {
+            h.engine.holdFollow = true
+            h.engine.holdActions = true
+        }
+        let store = h.store
+        let call = Task { @MainActor in await store.perform(.createCheckpoint(computer: c)) }
+        try await h.eventually("call held") { h.engine.locked { h.engine.actionsWaiting } == 1 }
+        let op = try #require(h.engine.runningOps.last)
+        h.engine.finish(op)
+        ringBurst(h)
+        h.engine.releaseFollow()
+        try await h.converge("the whole state, without the operation")
+        #expect(h.shownStates.contains(.resyncing(reason: .followResync)))
+        #expect(h.store.completedOpsInHistory[op] == nil, "the store was told how the operation ended")
+        h.engine.locked { h.engine.holdActions = false }
+        h.engine.releaseActions()
+        let id = try #require(await call.value)
+        try await h.eventually("the action ended", timeout: .seconds(2)) { h.store.pendingActions.isEmpty }
+        #expect(h.store.actionOutcome(for: id) == .unknown)
+        h.checkConverged()
+        await h.stop()
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // One action under way per key: the rows of the table of `One action under way per key`
+    // in `mac-app`
+    // -----------------------------------------------------------------------------------------
+
+    /// `OneCallPerKey`: two submits of one key in one main-actor turn start one call, and one
+    /// of another key starts its own.
+    @Test func twoSubmitsOfOneKeyInOneTurnStartOneCall() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await computer(h)
+        let callsBefore = h.engine.locked { h.engine.clientCalls }
+        let first = h.store.submit(.start(computer: c))
+        let second = h.store.submit(.drop(computer: c))
+        let other = h.store.submit(.allowHost(computer: c, host: "a.example"))
+        let id = try started(first)
+        #expect(second == .notStarted(.alreadyUnderWay(id)))
+        let host = try started(other)
+        #expect(h.store.blocked(.computer(c)) == .alreadyUnderWay(id))
+        #expect(h.store.computerIsHeld(c))
+        #expect(h.store.actions.underWay.map(\.id) == [id, host])
+        #expect(h.store.actions.underWay.map(\.key) == [.computer(c), .host(computer: c, host: "a.example")])
+        try await h.eventually("both answered") { h.store.actions.underWay.allSatisfy { $0.phase != .sending } }
+        #expect(h.engine.locked { h.engine.clientCalls } == callsBefore + 2, "the second submit of the key reached the engine")
+        h.engine.finishAll()
+        try await h.converge("both finished")
+        try await h.eventually("both ended") { h.store.actions.isEmpty }
+        #expect(h.store.blocked(.computer(c)) == nil)
+        #expect(!h.store.computerIsHeld(c))
+        h.checkConverged()
+        await h.stop()
+    }
+
+    /// `NotStartedSendsNothing`: a submit while no connection is live, of a key under way, or
+    /// naming a number of another history sends nothing, says why, and wipes a secret's value
+    /// at once. One started has its value wiped once its call returned.
+    @Test func aSubmitThatStartsNothingSendsNothingAndSaysWhy() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await computer(h)
+        let calls = { h.engine.locked { h.engine.clientCalls } }
+        let before = calls()
+
+        #expect(h.store.submit(.drop(computer: c), history: Wire.historyHex(99)) == .notStarted(.otherHistory))
+        #expect(h.store.toasts.items.last?.message == UserText.otherHistory)
+
+        h.engine.locked { h.engine.holdActions = true }
+        let sent = SecretBytes(copying: Array("first".utf8))
+        let first = try started(h.store.submit(.addSecret(name: "github", allowedHosts: ["a.example"], value: sent)))
+        let again = SecretBytes(copying: Array("second".utf8))
+        let twice = h.store.submit(.addSecret(name: "github", allowedHosts: ["a.example"], value: again))
+        #expect(twice == .notStarted(.alreadyUnderWay(first)))
+        #expect(again.isWiped, "the value of an action not sent was kept")
+        try await h.eventually("call held") { h.engine.locked { h.engine.actionsWaiting } == 1 }
+        h.engine.locked { h.engine.holdActions = false }
+        h.engine.releaseActions()
+        try await h.eventually("answered") { underWayOf(h, first)?.phase != .sending }
+        #expect(sent.isWiped, "the value of an action sent was kept once its call returned")
+        #expect(calls() == before + 1)
+
+        h.engine.crash()
+        try await h.eventually("disconnected") { h.disconnected }
+        let lost = SecretBytes(copying: Array("third".utf8))
+        #expect(h.store.blocked(.newSecret(name: "other")) == .notConnected)
+        #expect(h.store.submit(.addSecret(name: "other", allowedHosts: ["a.example"], value: lost)) == .notStarted(.notConnected))
+        #expect(lost.isWiped, "the value of an action not sent was kept")
+        #expect(h.store.toasts.items.last?.message == UserText.notConnectedForAction)
+        #expect(calls() == before + 1, "an action not started reached the engine")
+        h.engine.restart()
+        try await h.converge("back")
+        await h.stop()
+    }
+
+    /// `NoGapAfterAccept` and `EndIsFinal`: from `submit` to its end an action is under way, at
+    /// every state shown, and its end is never written again, by a later action of its key or
+    /// in a new history. `EngineRebuild`: a new history ends every action under way `unknown`,
+    /// empties `underWay` and forgets the last end of every key.
+    @Test func anActionIsUnderWayUntilItsEndAndItsEndIsFinal() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await computer(h)
+        final class Tracked {
+            var ids: [ActionID] = []
+            var gaps: [String] = []
+        }
+        let tracked = Tracked()
+        let check = h.store.projectionObserver
+        h.store.projectionObserver = { [unowned store = h.store] p in
+            check?(p)
+            for id in tracked.ids where store.actions[id] == nil {
+                tracked.gaps.append("action \(id.value) neither under way nor ended at \(p.seq)")
+            }
+        }
+        let checkpoint = try started(h.store.submit(.createCheckpoint(computer: c)))
+        tracked.ids.append(checkpoint)
+        #expect(underWayOf(h, checkpoint)?.phase == .sending)
+        _ = try await answered(h, checkpoint)
+        let op = try #require(underWayOf(h, checkpoint)?.waitingOp)
+        h.engine.finish(op)
+        try await h.eventually("checkpoint ended") { endOf(h, checkpoint) != nil }
+        let ended = try #require(h.store.actions[checkpoint])
+        #expect(h.store.actions.lastEnd(.computer(c))?.id == checkpoint)
+
+        let start = try started(h.store.submit(.start(computer: c)))
+        tracked.ids.append(start)
+        #expect(start.value == checkpoint.value + 1)
+        #expect(h.store.actions.lastEnd(.computer(c)) == nil, "the last end of a key stayed once another action started on it")
+        #expect(h.store.actions[checkpoint] == ended)
+        _ = try await answered(h, start)
+
+        let old = h.store.projection?.history
+        h.engine.rebuild()
+        try await h.converge("new history")
+        #expect(h.store.projection?.history != old)
+        #expect(endOf(h, start) == .unknown)
+        #expect(h.store.actions.underWay.isEmpty)
+        #expect(h.store.actions.lastEnd(.computer(c)) == nil)
+        #expect(h.store.actions[checkpoint] == ended, "an end was written again in a new history")
+        #expect(tracked.gaps.isEmpty, "\(tracked.gaps)")
+        h.checkConverged()
+        await h.stop()
+    }
+
+    /// `EndsAreTrue`: the engine's refusal ends `refused` with its code, an operation that
+    /// failed ends `failed`, and `done` comes only after an acceptance and its operation's end.
+    @Test func everyEndSaysWhatHappened() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await computer(h)
+        let refused = try started(h.store.submit(.start(computer: 999)))
+        try await h.eventually("refused") { endOf(h, refused) != nil }
+        #expect(endOf(h, refused)?.refusedCode == .unknownComputer)
+        #expect(h.store.toasts.items.last?.message == SiloErrorCode.unknownComputer.userMessage)
+
+        let failing = try started(h.store.submit(.createCheckpoint(computer: c)))
+        _ = try await answered(h, failing)
+        h.engine.finish(try #require(underWayOf(h, failing)?.waitingOp), outcome: .failed(.driverFailed))
+        try await h.eventually("failed") { endOf(h, failing) != nil }
+        #expect(endOf(h, failing) == .failed(.driverFailed))
+        #expect(endOf(h, failing)?.text == SiloErrorCode.driverFailed.userMessage)
+
+        let taken = try started(h.store.submit(.createCheckpoint(computer: c)))
+        _ = try await answered(h, taken)
+        #expect(endOf(h, taken) == nil, "done before its operation ended")
+        h.engine.finishAll()
+        try await h.eventually("taken") { endOf(h, taken) != nil }
+        guard case .done(let accepted) = endOf(h, taken) else {
+            Issue.record("the checkpoint did not end done")
+            await h.stop()
+            return
+        }
+        #expect(accepted.op != nil && endOf(h, taken)?.text == nil)
+        h.checkConverged()
+        await h.stop()
+    }
+
+    /// Finding 2 of the trial: the event number could not be read, as the connection the call
+    /// went on was already replaced, and the newer connection's state was shown before the
+    /// answer. The action ends on that state, and the newer connection is never replaced for it.
+    @Test func anAcceptanceWithNoNumberEndsOnANewerConnectionShownBeforeItsAnswer() async throws {
+        let h = Harness()
+        try await h.start()
+        h.engine.locked {
+            h.engine.holdActions = true
+            h.engine.lateAnswers = true
+        }
+        let added = try started(
+            h.store.submit(.addSecret(name: "github", allowedHosts: ["a.example"], value: SecretBytes(copying: [1]))))
+        try await h.eventually("call held") { h.engine.locked { h.engine.actionsWaiting } == 1 }
+        let old = h.store.session.activeConnectionId
+        h.engine.evictSessions()
+        try await h.eventually("replaced") { h.store.isLiveOn(newerThan: old) }
+        try await h.converge("the newer connection's state")
+        let newer = h.store.session.activeConnectionId
+        let marked = h.shownStates.count
+        h.engine.releaseActions()
+        try await h.eventually("ended") { endOf(h, added) != nil }
+        h.engine.locked {
+            h.engine.holdActions = false
+            h.engine.lateAnswers = false
+        }
+        guard case .done = endOf(h, added) else {
+            Issue.record("ended \(String(describing: endOf(h, added)))")
+            await h.stop()
+            return
+        }
+        #expect(h.store.session.activeConnectionId == newer, "the newer connection was replaced")
+        #expect(!h.shownStates.dropFirst(marked).contains { if case .resyncing = $0 { true } else { false } })
+        h.checkConverged()
+        await h.stop()
+    }
+
+    /// Finding 2, with the newer connection's state shown after the answer: the engine went down
+    /// with the call's answer on its way, so the event number could not be read. The action
+    /// waits with no number and ends on the first state of the connection made once it is back.
+    @Test func anAcceptanceWithNoNumberEndsOnANewerConnectionShownAfterItsAnswer() async throws {
+        let h = Harness()
+        try await h.start()
+        h.engine.locked {
+            h.engine.holdActions = true
+            h.engine.lateAnswers = true
+        }
+        let added = try started(
+            h.store.submit(.addSecret(name: "github", allowedHosts: ["a.example"], value: SecretBytes(copying: [1]))))
+        try await h.eventually("call held") { h.engine.locked { h.engine.actionsWaiting } == 1 }
+        h.engine.crash()
+        try await h.eventually("disconnected") { h.disconnected }
+        h.engine.releaseActions()
+        try await h.eventually("answered with no number") {
+            if case .waitingState(_, reaching: nil) = underWayOf(h, added)?.phase { true } else { false }
+        }
+        h.engine.locked {
+            h.engine.holdActions = false
+            h.engine.lateAnswers = false
+        }
+        h.engine.restart()
+        try await h.converge("back")
+        try await h.eventually("ended") { endOf(h, added) != nil }
+        guard case .done = endOf(h, added) else {
+            Issue.record("ended \(String(describing: endOf(h, added)))")
+            await h.stop()
+            return
+        }
+        #expect(h.store.projection?.secrets.contains { $0.name == "github" } == true)
+        h.checkConverged()
+        await h.stop()
+    }
+
+    /// `EveryActionEnds` and `EveryKeyFrees` with no event number on the connection still open:
+    /// the store replaces the call's own connection, and the action ends on the next one's state.
+    @Test func anAcceptanceWithNoNumberReplacesItsOwnConnection() async throws {
+        let h = Harness()
+        try await h.start()
+        let old = h.store.session.activeConnectionId
+        h.engine.locked { h.engine.failNextRead["status"] = .failed(.engineUnreachable, message: "engine_unreachable") }
+        let added = try started(
+            h.store.submit(.addSecret(name: "github", allowedHosts: ["a.example"], value: SecretBytes(copying: [1]))))
+        try await h.eventually("ended") { endOf(h, added) != nil }
+        guard case .done = endOf(h, added) else {
+            Issue.record("ended \(String(describing: endOf(h, added)))")
+            await h.stop()
+            return
+        }
+        #expect(h.store.isLiveOn(newerThan: old), "the call's connection was not replaced")
+        #expect(h.shownStates.contains(.resyncing(reason: .reconnected)))
+        #expect(h.store.blocked(.newSecret(name: "github")) == nil)
+        try await h.converge("after the replacement")
+        h.checkConverged()
+        await h.stop()
+    }
+
+    /// Finding 3 of the trial: `follow` said RESYNC with the follower's own state, one event
+    /// short of the acceptance. That state ends nothing; the next one that holds it does.
+    @Test func aWholeStateOneEventShortOfTheAcceptanceEndsNothing() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await computer(h)
+        let link = try #require(h.engine.requestLink(c))
+        try await h.converge("link asked")
+        h.engine.locked { h.engine.holdFollow = true }
+        let denied = try started(h.store.submit(.denyLink(link: link)))
+        let reaching = try await answered(h, denied)
+        let short = try #require(h.store.projection)
+        #expect(reaching == short.seq + 1)
+        let connection = try #require(h.store.session.activeConnectionId)
+        h.store.sessionResynced(
+            connection: connection, snapshot: short, whole: true, ticket: h.store.session.currentTicket + 1, events: [])
+        #expect(h.store.connectionState == .live)
+        #expect(underWayOf(h, denied)?.phase == .waitingState(accepted: SiloAcceptedResult(link: link), reaching: reaching))
+        h.engine.releaseFollow()
+        try await h.converge("the denial shown")
+        #expect(endOf(h, denied) == .done(SiloAcceptedResult(link: link)))
+        h.checkConverged()
         await h.stop()
     }
 
@@ -621,7 +1029,8 @@ final class Harness {
         let store = h.store
         let first = Task { @MainActor in await store.perform(.createCheckpoint(computer: c)) }
         try await h.eventually("first call held") { h.engine.locked { h.engine.actionsWaiting } == 1 }
-        let second = Task { @MainActor in await store.perform(.start(computer: c)) }
+        // Of another key: one of the same computer would not be sent while the first is under way.
+        let second = Task { @MainActor in await store.perform(.setNetworkMode(computer: c, mode: .closed)) }
         try await h.eventually("second asked") { h.store.pendingActions.count == 2 }
         let old = h.store.session.activeConnectionId
         let callsBefore = h.engine.locked { h.engine.carriedOut.count }
@@ -632,9 +1041,10 @@ final class Harness {
         h.engine.locked { h.engine.holdActions = false }
         h.engine.releaseActions()
         let firstId = await first.value
-        let secondId = await second.value
+        let secondId = try #require(await second.value)
         #expect(h.store.pendingActions.first { $0.id == firstId }?.waitingOp != nil, "the first action's answer was lost")
         #expect(!h.store.pendingActions.contains { $0.id == secondId }, "the action behind the close is still pending")
+        #expect(endOf(h, ActionID(value: secondId))?.refusedCode == .handleClosed)
         #expect(h.engine.locked { h.engine.carriedOut.count } == callsBefore, "the action behind the close was carried out")
         #expect(h.store.toasts.items.last?.kind == .warning)
         #expect(h.store.toasts.items.last?.message == UserText.connectionReplacedForAction)
@@ -1155,6 +1565,8 @@ final class Harness {
         try await h.converge("changes")
         guard let cp = h.store.projection?.computer(c)?.lastCheckpoint else { throw TimedOut(description: "no checkpoint") }
         await h.store.perform(.createCheckpoint(computer: c))
+        // One action at a time on a computer: the restore is asked once the checkpoint ended.
+        try await h.eventually("checkpoint taken") { h.store.actions[.computer(c)] == nil }
         await h.store.perform(.restoreCheckpoint(computer: c, checkpoint: cp))
         try await h.converge("restore")
         try await h.eventually("records read") { !h.store.historyIsPartial }
@@ -1743,7 +2155,7 @@ final class Harness {
         h.engine.rebuild()
         try await h.converge("new history")
         #expect(h.store.actionOutcome(for: pending) == .unknown)
-        #expect(h.store.actionOutcome(for: allowed) == nil, "an outcome of the old history was kept")
+        #expect(h.store.actionOutcome(for: allowed) == .succeeded, "an end was written again in the new history")
         #expect(h.store.actionOutcome(for: 12_345) == nil)
         await h.stop()
     }
@@ -2072,5 +2484,26 @@ struct SplitMix64 {
         z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
         z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
         return z ^ (z >> 31)
+    }
+}
+
+/// Action `id` of the store, while it is under way.
+@MainActor
+func underWayOf(_ h: Harness, _ id: ActionID) -> ActionUnderWay? {
+    if case .underWay(let action) = h.store.actions[id] { return action }
+    return nil
+}
+
+/// How action `id` of the store ended, once it did.
+@MainActor
+func endOf(_ h: Harness, _ id: ActionID) -> ActionEnd? {
+    if case .ended(let ended) = h.store.actions[id] { return ended.end }
+    return nil
+}
+
+extension ActionEnd {
+    var refusedCode: SiloErrorCode? {
+        if case .refused(let error) = self { return error.code }
+        return nil
     }
 }

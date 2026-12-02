@@ -49,10 +49,12 @@ protocol EngineSessionDelegate: AnyObject {
     /// `follow` delivered whole inputs, and `snapshot` is the state they lead to.
     func sessionFollowed(connection: UInt64, events: EventBatch, snapshot: SiloProjection)
     /// The state was read again on the same connection, in the same history. `whole` is true
-    /// when the engine handed out its whole state again (`SILO_FOLLOW_RESYNC`), which then
-    /// holds everything that happened before `ticket`. `events` are those `follow` delivered
-    /// that the state read does not match one for one: none after a `SILO_FOLLOW_RESYNC`.
-    /// They still say how operations ended.
+    /// when `follow` answered `SILO_FOLLOW_RESYNC`. That does not make the state one read again
+    /// from the engine: `follow` also says it when it applied events and had no memory to hand
+    /// them out, and the state then read is the follower's own, which may stop short of what
+    /// happened before `ticket`. `events` are those `follow` delivered that the state read does
+    /// not match one for one: none after a `SILO_FOLLOW_RESYNC`. They still say how operations
+    /// ended.
     func sessionResynced(
         connection: UInt64, snapshot: SiloProjection, whole: Bool, ticket: UInt64, events: [EventRecord])
     /// The connection could not be made, or ended with `error`.

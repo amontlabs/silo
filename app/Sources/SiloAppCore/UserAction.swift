@@ -24,6 +24,68 @@ public enum UserAction: Sendable {
     case openPort(computer: UInt64, guestPort: UInt16, kind: PortKind)
     case closePort(port: UInt64)
 
+    /// Which action it is, without any value it carries.
+    public enum Kind: String, Hashable, Sendable, CaseIterable {
+        case setUpComputer, start, stop, pause, resume, drop
+        case setNetworkMode, allowHost, revokeHost
+        case addSecret, attachSecret, detachSecret, deleteSecret
+        case createCheckpoint, restoreCheckpoint, fork
+        case approveLink, denyLink, openPort, closePort
+    }
+
+    public var kind: Kind {
+        switch self {
+        case .setUpComputer: .setUpComputer
+        case .start: .start
+        case .stop: .stop
+        case .pause: .pause
+        case .resume: .resume
+        case .drop: .drop
+        case .setNetworkMode: .setNetworkMode
+        case .allowHost: .allowHost
+        case .revokeHost: .revokeHost
+        case .addSecret: .addSecret
+        case .attachSecret: .attachSecret
+        case .detachSecret: .detachSecret
+        case .deleteSecret: .deleteSecret
+        case .createCheckpoint: .createCheckpoint
+        case .restoreCheckpoint: .restoreCheckpoint
+        case .fork: .fork
+        case .approveLink: .approveLink
+        case .denyLink: .denyLink
+        case .openPort: .openPort
+        case .closePort: .closePort
+        }
+    }
+
+    /// What the action acts on: one action at a time per key.
+    public var key: ActionKey {
+        switch self {
+        case .start(let c), .stop(let c), .pause(let c), .resume(let c), .drop(let c):
+            .computer(c)
+        case .createCheckpoint(let c, _), .restoreCheckpoint(let c, _):
+            .computer(c)
+        case .setUpComputer(let name, _), .fork(_, _, let name):
+            .newComputer(name: name)
+        case .setNetworkMode(let c, _):
+            .networkMode(computer: c)
+        case .allowHost(let c, let host), .revokeHost(let c, let host):
+            .host(computer: c, host: host)
+        case .addSecret(let name, _, _):
+            .newSecret(name: name)
+        case .attachSecret(let s, let c, _), .detachSecret(let s, let c):
+            .attachment(secret: s, computer: c)
+        case .deleteSecret(let s):
+            .secret(s)
+        case .approveLink(let l), .denyLink(let l):
+            .link(l)
+        case .openPort(let c, let port, _):
+            .newPort(computer: c, guestPort: port)
+        case .closePort(let p):
+            .port(p)
+        }
+    }
+
     /// What the action is, without any value it carries: what a pending action keeps.
     public var summary: ActionSummary {
         switch self {
@@ -76,7 +138,7 @@ public enum UserAction: Sendable {
         }
     }
 
-    /// Wipes a secret's value the action holds, for an action that is never sent.
+    /// Wipes a secret's value the action holds: once its call returned, or when it is not sent.
     func discard() {
         if case .addSecret(_, _, let value) = self { value.wipe() }
     }
@@ -97,6 +159,72 @@ public enum UserAction: Sendable {
     }
 }
 
+extension UserAction.Kind {
+    /// Whether it ends or erases something that cannot be undone (`kinds-of-action`).
+    public var isDestructive: Bool {
+        switch self {
+        case .stop, .restoreCheckpoint, .drop:
+            true
+        case .setUpComputer, .start, .pause, .resume, .setNetworkMode, .allowHost, .revokeHost, .addSecret, .attachSecret,
+             .detachSecret, .deleteSecret, .createCheckpoint, .fork, .approveLink, .denyLink, .openPort, .closePort:
+            false
+        }
+    }
+
+    /// The action in a few words, as a person asks for it.
+    public var title: String {
+        switch self {
+        case .setUpComputer: "Set up computer"
+        case .start: "Start"
+        case .stop: "Stop"
+        case .pause: "Pause"
+        case .resume: "Resume"
+        case .drop: "Drop"
+        case .setNetworkMode: "Change network mode"
+        case .allowHost: "Allow host"
+        case .revokeHost: "Revoke host"
+        case .addSecret: "Add secret"
+        case .attachSecret: "Attach secret"
+        case .detachSecret: "Detach secret"
+        case .deleteSecret: "Delete secret"
+        case .createCheckpoint: "Take checkpoint"
+        case .restoreCheckpoint: "Restore checkpoint"
+        case .fork: "Fork"
+        case .approveLink: "Approve link"
+        case .denyLink: "Deny link"
+        case .openPort: "Open port"
+        case .closePort: "Close port"
+        }
+    }
+
+    /// The action while it is under way.
+    public var progressText: String {
+        switch self {
+        case .setUpComputer: "Setting up computer"
+        case .start: "Starting"
+        case .stop: "Stopping"
+        case .pause: "Pausing"
+        case .resume: "Resuming"
+        case .drop: "Dropping"
+        case .setNetworkMode: "Changing network mode"
+        case .allowHost: "Allowing host"
+        case .revokeHost: "Revoking host"
+        case .addSecret: "Adding secret"
+        case .attachSecret: "Attaching secret"
+        case .detachSecret: "Detaching secret"
+        case .deleteSecret: "Deleting secret"
+        case .createCheckpoint: "Taking checkpoint"
+        case .restoreCheckpoint: "Restoring checkpoint"
+        case .fork: "Forking"
+        case .approveLink: "Approving link"
+        case .denyLink: "Denying link"
+        case .openPort: "Opening port"
+        case .closePort: "Closing port"
+        }
+    }
+}
+
+// TEMP-COMPAT: remove in Stage 2 UI migration, with `UserAction.summary`.
 /// What a pending action is, for the views: never a secret's value.
 public struct ActionSummary: Hashable, Sendable {
     public enum Kind: String, Hashable, Sendable, CaseIterable {
@@ -119,18 +247,18 @@ public struct ActionSummary: Hashable, Sendable {
     }
 }
 
-/// An action the person asked for that has not resolved. The shown state never changes for it:
-/// only the engine's events change it (`app-shows-only-real-states`).
+// TEMP-COMPAT: remove in Stage 2 UI migration. The views' view of `SiloStore.actions`.
+/// An action the person asked for that has not ended, as `SiloStore.pendingActions` derives it
+/// from `SiloStore.actions`.
 public struct PendingAction: Hashable, Sendable, Identifiable {
     public enum Phase: Hashable, Sendable {
         /// The call is on its way to the engine.
         case sending
-        /// The engine accepted it and started operation `op`. It resolves when `follow` says the
-        /// op finished, when a later state shows it is no longer running, or when the engine
-        /// read its whole state again after `acceptTicket` without it.
-        case waitingOp(UInt64, acceptTicket: UInt64)
-        /// The call failed in a way that leaves its outcome unknown. `connection` is the last
-        /// connection opened when it did; it resolves once a later connection is live.
+        /// The engine accepted it and started operation `op`.
+        case waitingOp(UInt64)
+        /// The engine accepted it with no operation: it waits for the state shown to hold it.
+        case waitingState
+        /// Its outcome is unknown until a connection opened after `connection` is live.
         case unknownOutcome(connection: UInt64)
     }
 
@@ -144,7 +272,7 @@ public struct PendingAction: Hashable, Sendable, Identifiable {
     }
 
     public var waitingOp: UInt64? {
-        if case .waitingOp(let op, _) = phase { return op }
+        if case .waitingOp(let op) = phase { return op }
         return nil
     }
 }

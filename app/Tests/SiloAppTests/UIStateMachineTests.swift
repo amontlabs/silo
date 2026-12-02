@@ -125,7 +125,7 @@ struct ActionSendTests {
 
     private func end(
         _ send: Send, pending: [PendingAction] = [], outcome: ActionOutcome?, reached: (String) -> Bool = { _ in false }
-    ) -> ActionEnd? {
+    ) -> SiloAppUI.ActionEnd? {
         send.end(pending: pending, outcome: { _ in outcome }, reached: reached)
     }
 
@@ -235,10 +235,10 @@ struct ActionSendTests {
     @Test func aRefusalBeforeSendingReadsAsTheStoresNotice() {
         let closed = SiloError.failed(.handleClosed, message: "handle_closed")
         let otherHistory = SiloError.failed(.historyChanged, message: "history_changed")
-        #expect(ActionEnd.refused(closed).text == UserText.connectionReplacedForAction)
-        #expect(ActionEnd.refused(otherHistory).text == UserText.otherHistory)
+        #expect(SiloAppUI.ActionEnd.refused(closed).text == UserText.connectionReplacedForAction)
+        #expect(SiloAppUI.ActionEnd.refused(otherHistory).text == UserText.otherHistory)
         let refusal = SiloError.failed(.invalidInput, message: "invalid_input")
-        #expect(ActionEnd.refused(refusal).text == refusal.userMessage)
+        #expect(SiloAppUI.ActionEnd.refused(refusal).text == refusal.userMessage)
     }
 
     /// A call of a send the form reset never answers a send begun since: its id is not taken.

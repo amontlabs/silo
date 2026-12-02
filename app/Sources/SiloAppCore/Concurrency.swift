@@ -86,13 +86,24 @@ public final class CallQueue: Sendable {
         _ work: @Sendable @escaping () throws(SiloError) -> T
     ) async -> Result<T, SiloError> {
         await withCheckedContinuation(isolation: isolation) { continuation in
-            enqueue(kind) {
+            append(kind) {
                 continuation.resume(returning: Result { () throws(SiloError) -> T in try work() })
             }
         }
     }
 
-    private func enqueue(_ kind: Kind, _ job: @escaping Job) {
+    /// Puts `work` in the queue now, without suspending, and returns the call it joined as:
+    /// its answer can be waited for later. Calls put in one after the other, from one thread
+    /// or one actor, are carried out in that order within their kind.
+    public func enqueue<T: Sendable>(
+        _ kind: Kind, _ work: @Sendable @escaping () throws(SiloError) -> T
+    ) -> QueuedCall<T> {
+        let call = QueuedCall<T>()
+        append(kind) { call.answer(Result { () throws(SiloError) -> T in try work() }) }
+        return call
+    }
+
+    private func append(_ kind: Kind, _ job: @escaping Job) {
         let first = waiting.withLock { w -> Bool in
             switch kind {
             case .action: w.actions.append(job)
@@ -110,6 +121,48 @@ public final class CallQueue: Sendable {
         while let job = waiting.withLock({ $0.take() }) {
             job()
         }
+    }
+}
+
+/// A call put in a `CallQueue`: its answer once the call is carried out. Every call in the queue
+/// is carried out, a call of a closed handle too, which the library answers at once: so every
+/// wait on `value` returns.
+public final class QueuedCall<T: Sendable>: Sendable {
+    private enum State {
+        case waiting([CheckedContinuation<Result<T, SiloError>, Never>])
+        case answered(Result<T, SiloError>)
+    }
+
+    private let state = Mutex(State.waiting([]))
+
+    init() {}
+
+    /// The call's answer, once it was carried out.
+    public var value: Result<T, SiloError> {
+        get async {
+            await withCheckedContinuation { continuation in
+                let answered = state.withLock { s -> Result<T, SiloError>? in
+                    switch s {
+                    case .answered(let result):
+                        return result
+                    case .waiting(var waiters):
+                        waiters.append(continuation)
+                        s = .waiting(waiters)
+                        return nil
+                    }
+                }
+                if let answered { continuation.resume(returning: answered) }
+            }
+        }
+    }
+
+    fileprivate func answer(_ result: Result<T, SiloError>) {
+        let waiters = state.withLock { s -> [CheckedContinuation<Result<T, SiloError>, Never>] in
+            guard case .waiting(let waiters) = s else { return [] }
+            s = .answered(result)
+            return waiters
+        }
+        for waiter in waiters { waiter.resume(returning: result) }
     }
 }
 

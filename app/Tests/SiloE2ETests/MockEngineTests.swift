@@ -50,6 +50,52 @@ extension SiloE2ETests {
             }
         }
 
+        /// One action under way per key, against the real loop: two submits of one computer in
+        /// one turn start one call, one of another key starts its own, and each ends `done` once
+        /// the state shown holds it. A secret's value is wiped once its call returned, and the
+        /// acceptance it ends with names the secret the state holds. A refusal ends `refused`.
+        @MainActor @Test func oneActionPerKeyEndsOnceTheStateShowsIt() async throws {
+            try await E2EEnvironment.run(.mock) { env in
+                let store = env.store
+                let main = try await env.setUp("e2e-keys")
+                let start = store.submit(.start(computer: main))
+                let stop = store.submit(.stop(computer: main))
+                let host = store.submit(.allowHost(computer: main, host: "api.example.com"))
+                guard case .started(let started) = start, case .started(let allowed) = host else {
+                    throw E2EFailure("not started: \(start), \(host)")
+                }
+                #expect(stop == .notStarted(.alreadyUnderWay(started)))
+                #expect(store.blocked(.computer(main)) == .alreadyUnderWay(started))
+                try await env.waitUntil("both actions to end") { store.actions.isEmpty }
+                for id in [started, allowed] {
+                    guard case .ended(let ended) = store.actions[id], case .done = ended.end else {
+                        throw E2EFailure("action \(id.value) is \(String(describing: store.actions[id]))")
+                    }
+                }
+                #expect(env.computer(main)?.state == .running, "the stop asked in the same turn was sent")
+                #expect(env.computer(main)?.hosts == ["api.example.com"])
+
+                let value = SecretBytes(copying: Array("e2e-keys-value-5521".utf8))
+                let submitted = store.submit(.addSecret(name: "e2e-keys", allowedHosts: ["api.example.com"], value: value))
+                guard case .started(let added) = submitted else { throw E2EFailure("not started: \(submitted)") }
+                try await env.waitUntil("the secret's action to end") { store.actions[.newSecret(name: "e2e-keys")] == nil }
+                #expect(value.isWiped)
+                guard case .ended(let ended) = store.actions[added], case .done(let accepted) = ended.end else {
+                    throw E2EFailure("the secret's action is \(String(describing: store.actions[added]))")
+                }
+                #expect(store.projection?.secrets.contains { $0.id == accepted.secret } == true)
+                #expect(accepted.secretDetails?.secretName == "e2e-keys")
+
+                let unknown = store.submit(.start(computer: 999_999))
+                guard case .started(let refused) = unknown else { throw E2EFailure("not started: \(unknown)") }
+                try await env.waitUntil("the refusal") { store.actions[.computer(999_999)] == nil }
+                guard case .ended(let end) = store.actions[refused], case .refused(let error) = end.end else {
+                    throw E2EFailure("the refused action is \(String(describing: store.actions[refused]))")
+                }
+                #expect(error.code == .unknownComputer)
+            }
+        }
+
         /// A secret added, attached, detached and deleted: the computer is handed its placeholder,
         /// and its value is never on disk nor in what the engine prints, before and after a crash.
         @MainActor @Test func secretsPlaceholderAndRedaction() async throws {

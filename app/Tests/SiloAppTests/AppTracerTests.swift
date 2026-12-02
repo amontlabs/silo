@@ -588,7 +588,7 @@ func scratchFolder() throws -> URL {
         }
         #expect(tracer.capturedEvents.allSatisfy { $0.category == "store" })
         let starts = tracer.capturedEvents.filter { $0.name == "store.action.start" }
-        #expect(starts.map { $0.fields["kind"] } == ["addSecret", "setup"])
+        #expect(starts.map { $0.fields["kind"] } == ["addSecret", "setUpComputer"])
         let states = tracer.capturedEvents.filter { $0.name == "store.connection" }.compactMap { $0.fields["state"] }
         #expect(states.contains("live") && states.last == "disconnected")
         // The snapshot has the store's state.

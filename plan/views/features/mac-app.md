@@ -185,7 +185,7 @@ each connection's `CallQueue` worker, the store, an external caller and the driv
 | `EngineRebuild`, `NoCrossHistoryMutation`, `Pinned` | `StoreStateMachineTests.swift`: a new history ends every action under way `unknown` and empties `underWay`; `engine/src/client/client.zig` pinning tests, as in the section above |
 | `LibCancelled`, `RepLost`, `ReqVanish`, `ConnDrop`, `LibGiveUp` (`SILO_OUTCOME_UNKNOWN`, `unknownOutcome(lostAfter:)`) | `StoreStateMachineTests.swift`; `app/Tests/SiloClientTests/` |
 | `Take` behind a close (`SILO_HANDLE_CLOSED`, the newer connection stays) | `engine/test/c_api_test.zig`: "a call queued behind a close returns SILO_HANDLE_CLOSED without reaching the engine"; `StoreStateMachineTests.swift` |
-| The fact the kept rule rests on (`CloseLeak` off) | `engine/test/c_api_test.zig`, to write: a call whose request the engine reads after its handle was closed returns `SILO_OUTCOME_UNKNOWN`, never an acceptance |
+| The fact the kept rule rests on (`CloseLeak` off) | `engine/test/c_api_test.zig`: "a call whose request the engine reads after its handle was closed returns SILO_OUTCOME_UNKNOWN, never an acceptance", and the same for a call whose acceptance the engine writes after the close |
 | `ExternalFlip`, `ExternalStartOp` (`unchanged`, `operation_under_way`, a row changed back) | `StoreStateMachineTests.swift`; `app/Tests/SiloE2ETests/` |
 | `AppShowsOnlyRealStates`, `ProjectionOnlyFromEngine`, `EventuallyConverges` | `StoreStateMachineTests.swift`, `app/Tests/SiloE2ETests/`, as today |
 

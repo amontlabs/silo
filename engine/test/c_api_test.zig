@@ -15,7 +15,9 @@
 //! - a handle is pinned to the history it opened on: after a rebuild its calls and reads fail
 //!   with `SILO_HISTORY_CHANGED`, or `SILO_OUTCOME_UNKNOWN` for a call written before it, while a
 //!   follow resyncs into the new history;
-//! - a call queued behind a close returns `SILO_HANDLE_CLOSED` without reaching the engine;
+//! - a call queued behind a close returns `SILO_HANDLE_CLOSED` without reaching the engine, and
+//!   a call whose request the engine reads, or whose reply it writes, after its handle was
+//!   closed returns `SILO_OUTCOME_UNKNOWN`, never an acceptance;
 //! - a call an engine took whole has an unknown outcome whatever the engine then at its socket
 //!   says, a snapshot never waits behind a follow that connects again, and a call woken by
 //!   `silo_client_deinit` returns a status whose message is still there to read.
@@ -631,6 +633,131 @@ test "a call queued behind a close returns SILO_HANDLE_CLOSED without reaching t
     // The second never reached the client: closed, not unreachable, and nothing connected for it.
     try expectCode(@backingInt(silo.Code.handle_closed), second.status);
     try testing.expect(!try io.socket.pollReadable(listen_fd, 0));
+}
+
+/// An engine at the socket that welcomes and registers, then holds the call it is sent until
+/// the test lets it go: it reads the request only then, or reads it at once and replies only
+/// then. Its reply accepts the call.
+const HeldCallEngine = struct {
+    listen_fd: sys.Fd,
+    buf: *io.socket.FrameBuf,
+    reply: *api.ReplyBody,
+    /// Whether the request is read only once the engine is let go.
+    read_late: bool,
+    thread: std.Thread = undefined,
+    /// The request is on the engine's side of the socket, read or not.
+    holding: std.atomic.Value(bool) = .init(false),
+    released: std.atomic.Value(bool) = .init(false),
+    /// The engine read the request whole and wrote its acceptance.
+    replied: std.atomic.Value(bool) = .init(false),
+
+    fn serve(self: *HeldCallEngine) void {
+        self.run() catch |err| std.debug.print("the held engine: {t}\n", .{err});
+    }
+
+    fn expectKind(self: *HeldCallEngine, fd: sys.Fd, kind: api.Kind) !api.Header {
+        var count: u64 = 0;
+        return switch (io.socket.readFrame(fd, self.buf, &count)) {
+            .message => |m| if (m.header.kind == kind) m.header else error.UnexpectedKind,
+            .closed, .bad, .refuse => error.Closed,
+        };
+    }
+
+    fn waitReleased(self: *HeldCallEngine) !void {
+        var waited: u32 = 0;
+        while (!self.released.load(.acquire)) : (waited += 1) {
+            if (waited > 5000) return error.Timeout;
+            sys.sleepMs(1);
+        }
+    }
+
+    fn run(self: *HeldCallEngine) !void {
+        if (!try io.socket.pollReadable(self.listen_fd, 5000)) return error.Timeout;
+        const fd = (try io.socket.acceptNext(self.listen_fd)) orelse return error.Timeout;
+        defer sys.close(fd);
+        io.socket.setTimeouts(fd, 5000);
+        _ = try self.expectKind(fd, .hello);
+        const w: api.Welcome = .{ .version = api.version, .history = @fromBackingInt(0xc105e), .last_event = @fromBackingInt(0) };
+        try io.socket.sendMessage(fd, self.buf, .welcome, 0, 0, &w);
+        _ = try self.expectKind(fd, .register);
+        const r: api.Registered = .{ .session = @fromBackingInt(1) };
+        try io.socket.sendMessage(fd, self.buf, .registered, 1, 0, &r);
+        if (!try io.socket.pollReadable(fd, 5000)) return error.Timeout;
+        var request: api.Header = undefined;
+        if (self.read_late) {
+            self.holding.store(true, .release);
+            try self.waitReleased();
+            request = try self.expectKind(fd, .request);
+        } else {
+            request = try self.expectKind(fd, .request);
+            self.holding.store(true, .release);
+            try self.waitReleased();
+        }
+        self.reply.* = .{ .call = .{ .accepted = .{ .op = @fromBackingInt(7) } } };
+        // The client's side is shut: the write may fail, or land where nothing reads it.
+        io.socket.sendMessage(fd, self.buf, .reply, request.session, request.number, self.reply) catch {};
+        self.replied.store(true, .release);
+    }
+};
+
+/// A call written whole, held by the engine, then its handle closed and the engine let go.
+fn heldCallClosed(read_late: bool) !void {
+    try begin();
+    defer endChecked();
+    var tmp = try support.TmpDir.make("c-held-close");
+    defer tmp.remove();
+    var pbuf: sys.PathBuf = undefined;
+    try sys.mkdirPrivate(try tmp.sub(&pbuf, "run"));
+    var engine_at: HeldCallEngine = .{
+        .listen_fd = try io.socket.listen(try loop.datadir.socketPathOf(&pbuf, tmp.path())),
+        .buf = try gpa.create(io.socket.FrameBuf),
+        .reply = try gpa.create(api.ReplyBody),
+        .read_late = read_late,
+    };
+    defer {
+        sys.close(engine_at.listen_fd);
+        gpa.destroy(engine_at.buf);
+        gpa.destroy(engine_at.reply);
+    }
+    engine_at.thread = try std.Thread.spawn(.{}, HeldCallEngine.serve, .{&engine_at});
+    var joined = false;
+    defer if (!joined) {
+        engine_at.released.store(true, .release);
+        engine_at.thread.join();
+    };
+    var a: silo.SiloClient = 0;
+    try expectOk(silo.silo_client_open(str(tmp.path()), &a));
+    var call: Queued = .{ .handle = a };
+    const t = try std.Thread.spawn(.{}, Queued.start, .{&call});
+    var tries: u32 = 0;
+    while (!engine_at.holding.load(.acquire)) : (tries += 1) {
+        if (tries > 5000) return error.Timeout;
+        sys.sleepMs(1);
+    }
+    try testing.expect(!call.done.load(.acquire));
+    try expectOk(silo.silo_client_close(a));
+    engine_at.released.store(true, .release);
+    engine_at.thread.join();
+    joined = true;
+    t.join();
+    try testing.expect(engine_at.replied.load(.acquire));
+    if (call.status.code != @backingInt(api.ErrorCode.outcome_unknown)) {
+        std.debug.print("a call closed while the engine held it ended with {d} ({s}), not SILO_OUTCOME_UNKNOWN\n", .{ call.status.code, bufText(&call.status.message) });
+        _ = silo.silo_buf_free(&call.status.message);
+        return error.TestUnexpectedResult;
+    }
+    try expectOk(silo.silo_buf_free(&call.status.message));
+    try testing.expectEqual(@as(usize, 0), silo.liveBuffers());
+    // The closed handle connected nowhere again.
+    try testing.expect(!try io.socket.pollReadable(engine_at.listen_fd, 0));
+}
+
+test "a call whose request the engine reads after its handle was closed returns SILO_OUTCOME_UNKNOWN, never an acceptance" {
+    try heldCallClosed(true);
+}
+
+test "a call whose acceptance the engine writes after its handle was closed returns SILO_OUTCOME_UNKNOWN, never an acceptance" {
+    try heldCallClosed(false);
 }
 
 const Pending = struct {

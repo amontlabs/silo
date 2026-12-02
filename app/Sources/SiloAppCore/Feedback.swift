@@ -65,6 +65,8 @@ public enum UserText {
     public static let notConnectedForAction = "Silo's engine is not connected. Try again once the app is connected."
     public static let otherHistory = "Silo's engine started a new history since this was shown. Nothing was changed."
     public static let connectionReplacedForAction = "The connection changed before this action was sent. Nothing was changed."
+    /// An action ended without the app knowing whether the engine carried it out.
+    public static let unknownActionOutcome = "The app could not tell whether this was done. The state shown is the engine's."
     public static let exportWritten = "Receipt exported."
     public static let exportCopied = "Receipt copied."
     public static let exportPathNotAbsolute = "Choose a full path for the export, starting with /."
@@ -91,7 +93,8 @@ public enum UserText {
     /// Every fixed text above, with a sample of each one that takes a value.
     public static var all: [String] {
         [
-            notConnected, notConnectedForAction, otherHistory, connectionReplacedForAction, exportWritten, exportCopied,
+            notConnected, notConnectedForAction, otherHistory, connectionReplacedForAction, unknownActionOutcome,
+            exportWritten, exportCopied,
             exportPathNotAbsolute, exportPathGoesUp, exportFolderMissing, exportFileIsLink,
             placeholderReady(name: "github"), placeholderReady(name: nil),
             outcomeUnknown(.failed(.outcomeUnknown, message: "outcome_unknown")),
