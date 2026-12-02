@@ -12,10 +12,14 @@ pub const OSStatus = i32;
 pub const kCFStringEncodingUTF8: u32 = 0x08000100;
 pub const kCFNumberSInt32Type: CFIndex = 3;
 
-/// Opened once by the engine's one thread that calls them, and kept.
+/// Opened once, under a lock, and kept: engines of one process (tests run several) never see a
+/// table half filled.
 var opened: ?Frameworks = null;
+var opened_lock: sys.Mutex = .{};
 
 pub fn frameworks() error{Unavailable}!*const Frameworks {
+    opened_lock.lock();
+    defer opened_lock.unlock();
     if (opened == null) opened = try Frameworks.open();
     return &opened.?;
 }
@@ -71,6 +75,8 @@ pub const Frameworks = struct {
     kSecCodeInfoIdentifier: *const CFTypeRef,
     kSecCodeInfoFlags: *const CFTypeRef,
     CFNumberGetValue: *const fn (CFTypeRef, CFIndex, *anyopaque) callconv(.c) u8,
+    SecCodeCopyPath: *const fn (CFTypeRef, u32, *CFTypeRef) callconv(.c) OSStatus,
+    CFURLGetFileSystemRepresentation: *const fn (CFTypeRef, u8, [*]u8, CFIndex) callconv(.c) u8,
     CFNumberGetTypeID: *const fn () callconv(.c) usize,
 
     /// Opens both frameworks and finds every function and constant used. Nothing is asked of

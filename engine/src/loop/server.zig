@@ -43,6 +43,9 @@ pub const PeerAuth = struct {
     /// For tests that change who may call while the engine runs: asked first, and the peer is
     /// refused when it says no. The check of the user above runs after it all the same.
     test_gate: ?*const std.atomic.Value(bool) = null,
+    /// For tests: who every peer is recorded as, in place of what the kernel and its code say,
+    /// so that what a test's record holds does not hang on where its program was built.
+    test_identity: ?*const io.peer_auth.Identity = null,
 
     pub fn allows(self: PeerAuth, ops: *const sys.Sys, fd: sys.Fd) bool {
         if (self.test_gate) |gate| if (!gate.load(.acquire)) return false;
@@ -152,9 +155,8 @@ const Conn = struct {
     /// The peer ended its side between two frames while answers were still waiting: nothing more
     /// is read, what is waiting is sent, and then the connection is closed.
     draining: bool = false,
-    /// Who the peer is, read from the kernel when the connection was taken, and whether the
-    /// engine's record says so yet.
-    caller: io.peer_auth.Identity = .{},
+    /// Whether the engine's record says who the peer is yet: read when it first registers or
+    /// calls, never for a connection that only reads or follows.
     caller_recorded: bool = false,
 
     fn live(c: *const Conn) bool {
@@ -482,7 +484,6 @@ pub const Engine = struct {
             return;
         };
         slot.* = .{ .fd = fd, .in = in, .last_active_ns = now };
-        self.ops.peerIdentity(fd, &slot.caller);
         self.stats.add(.accepted, 1);
     }
 
@@ -695,7 +696,9 @@ pub const Engine = struct {
             const wall = self.ops.wallNs() catch |err| switch (err) {
                 error.ClockFailed => return error.ClockFailed,
             };
-            self.rt.recording.recordCaller(wall, msg.header.session, &c.caller) catch |err| switch (err) {
+            var caller: io.peer_auth.Identity = undefined;
+            if (self.opts.peer_auth.test_identity) |id| caller = id.* else self.ops.peerIdentity(c.fd, &caller);
+            self.rt.recording.recordCaller(wall, msg.header.session, &caller) catch |err| switch (err) {
                 error.WriteFailed => return error.WriteFailed,
                 // No memory to write who calls: the call is not taken, and its client tries
                 // again.

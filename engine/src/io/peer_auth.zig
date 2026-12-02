@@ -28,8 +28,12 @@ pub const Signing = enum {
     unsigned,
     /// Signed ad hoc, with no identity: a development build. Nothing about who made it.
     ad_hoc,
-    /// Signed with an identity, its team named.
+    /// Signed, and its code checked valid against its signature: its team named when it has one
+    /// (code of the system has none).
     signed,
+    /// Signed, and its code does not check valid against its signature: changed since, or not
+    /// what it says. Nothing it claims, its team included, is taken.
+    invalid,
 
     pub fn name(s: Signing) []const u8 {
         return @tagName(s);
@@ -142,23 +146,66 @@ pub fn peerToken(fd: sys.Fd) ?AuditToken {
     return token;
 }
 
+/// What was read of a peer, kept by its audit token: the kernel gives every process, and every
+/// program a process `exec`s, a token of its own, so an identity read once is the same for every
+/// later connection of that token. A few are kept, the oldest given up first.
+const Cache = struct {
+    mutex: sys.Mutex = .{},
+    entries: [16]Identity = @splat(.{}),
+    next: usize = 0,
+    hits: u64 = 0,
+
+    fn get(self: *Cache, token: *const AuditToken, out: *Identity) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        for (&self.entries) |*e| if (e.known and std.mem.eql(u32, &e.token, token)) {
+            out.* = e.*;
+            self.hits += 1;
+            return true;
+        };
+        return false;
+    }
+
+    fn put(self: *Cache, id: *const Identity) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.entries[self.next] = id.*;
+        self.next = (self.next + 1) % self.entries.len;
+    }
+};
+
+var cache: Cache = .{};
+
 /// Fills `out` with what the kernel and the peer's code say of the peer of `fd`. What cannot be
 /// read is left unknown: the identity never claims more than was read.
 pub fn identify(fd: sys.Fd, out: *Identity) void {
     out.* = .{};
     const token = peerToken(fd) orelse return;
+    if (cache.get(&token, out)) return;
     out.known = true;
     out.token = token;
     out.pid = token[5];
-    if (comptime sys.is_darwin) {
+    readSigning(&token, out);
+    // The path the code was loaded from, bound to the token; else the one the process id
+    // names now, which a process that ended may have handed on.
+    if (out.path_len == 0) if (comptime sys.is_darwin) {
         var buf: [4 * path_max]u8 = undefined;
         const n = proc_pidpath(@intCast(out.pid), &buf, buf.len);
         if (n > 0) out.setPath(buf[0..@intCast(n)]);
-    }
-    readSigning(&token, out);
+    };
+    cache.put(out);
 }
 
-/// How the code of the process `token` names is signed, through Security.framework.
+/// How a peer's code is signed, from what its signature says and whether it checked valid.
+pub fn classify(read: struct { has_identifier: bool, valid: bool, ad_hoc: bool }) Signing {
+    if (!read.has_identifier) return .unsigned;
+    if (!read.valid) return .invalid;
+    if (read.ad_hoc) return .ad_hoc;
+    return .signed;
+}
+
+/// How the code of the process `token` names is signed, and the path it was loaded from,
+/// through Security.framework.
 fn readSigning(token: *const AuditToken, out: *Identity) void {
     const f = macos.frameworks() catch return;
     const token_data = f.data(std.mem.asBytes(token)) catch return;
@@ -168,24 +215,31 @@ fn readSigning(token: *const AuditToken, out: *Identity) void {
     var code: CFTypeRef = null;
     if (f.SecCodeCopyGuestWithAttributes(null, attrs, 0, &code) != 0 or code == null) return;
     defer f.CFRelease(code);
+    var url: CFTypeRef = null;
+    if (f.SecCodeCopyPath(code, 0, &url) == 0 and url != null) {
+        defer f.CFRelease(url);
+        var buf: [4 * path_max]u8 = undefined;
+        if (f.CFURLGetFileSystemRepresentation(url, 1, &buf, buf.len) != 0) out.setPath(std.mem.sliceTo(&buf, 0));
+    }
+    // The running code's validity, as the kernel keeps it page by page: a dynamic check, which
+    // never hashes the resources of a bundle again on the engine's one thread.
     out.valid = f.SecCodeCheckValidity(code, 0, null) == 0;
     var info: CFTypeRef = null;
     if (f.SecCodeCopySigningInformation(code, signing_information, &info) != 0 or info == null) return;
     defer f.CFRelease(info);
-    if (stringOf(f, f.CFDictionaryGetValue(info, f.kSecCodeInfoIdentifier.*))) |s| out.setIdentifier(s.slice());
-    if (stringOf(f, f.CFDictionaryGetValue(info, f.kSecCodeInfoTeamIdentifier.*))) |s| out.setTeam(s.slice());
+    const identifier_ref = f.CFDictionaryGetValue(info, f.kSecCodeInfoIdentifier.*);
+    const has_identifier = identifier_ref != null and f.CFGetTypeID(identifier_ref) == f.CFStringGetTypeID();
+    // One too long to keep is still an identifier: the code is signed.
+    if (stringOf(f, identifier_ref)) |t| out.setIdentifier(t.slice());
     const flags_ref = f.CFDictionaryGetValue(info, f.kSecCodeInfoFlags.*);
     var flags: u32 = 0;
     const has_flags = flags_ref != null and f.CFGetTypeID(flags_ref) == f.CFNumberGetTypeID() and
         f.CFNumberGetValue(flags_ref, macos.kCFNumberSInt32Type, &flags) != 0;
-    out.signing = if (out.identifier_len == 0)
-        .unsigned
-    else if (has_flags and flags & signature_adhoc != 0)
-        .ad_hoc
-    else if (out.team_len > 0)
-        .signed
-    else
-        .ad_hoc;
+    out.signing = classify(.{ .has_identifier = has_identifier, .valid = out.valid, .ad_hoc = has_flags and flags & signature_adhoc != 0 });
+    switch (out.signing) {
+        .signed => if (stringOf(f, f.CFDictionaryGetValue(info, f.kSecCodeInfoTeamIdentifier.*))) |t| out.setTeam(t.slice()),
+        .unknown, .unsigned, .ad_hoc, .invalid => {},
+    }
 }
 
 const Text = struct {
@@ -230,7 +284,7 @@ test "a challenge takes a call only with its nonce echoed and the same token rea
 test "the peer of a socket pair of this process is this process, with its path, and its signing is said as read" {
     if (!sys.is_darwin) return error.SkipZigTest;
     var fds: [2]c.fd_t = undefined;
-    if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &fds) != 0) return error.SkipZigTest;
+    if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &fds) != 0) return error.SocketPairFailed;
     defer for (fds) |fd| sys.close(fd);
     var id: Identity = .{};
     identify(fds[0], &id);
@@ -243,6 +297,21 @@ test "the peer of a socket pair of this process is this process, with its path, 
     // A test binary is signed ad hoc by the linker, or not at all: never with a team.
     switch (id.signing) {
         .ad_hoc, .unsigned, .unknown => try testing.expect(id.team() == null),
-        .signed => return error.TestUnexpectedResult,
+        .signed, .invalid => return error.TestUnexpectedResult,
     }
+    // Read again: from what was kept for its token.
+    const hits = cache.hits;
+    var again: Identity = .{};
+    identify(fds[1], &again);
+    try testing.expectEqual(hits + 1, cache.hits);
+    try testing.expectEqualStrings(id.path().?, again.path().?);
+}
+
+test "a peer's code is said signed only when it checks valid, and an identifier too long to keep is still an identifier" {
+    try testing.expectEqual(Signing.unsigned, classify(.{ .has_identifier = false, .valid = true, .ad_hoc = false }));
+    try testing.expectEqual(Signing.unsigned, classify(.{ .has_identifier = false, .valid = false, .ad_hoc = false }));
+    try testing.expectEqual(Signing.invalid, classify(.{ .has_identifier = true, .valid = false, .ad_hoc = false }));
+    try testing.expectEqual(Signing.invalid, classify(.{ .has_identifier = true, .valid = false, .ad_hoc = true }));
+    try testing.expectEqual(Signing.ad_hoc, classify(.{ .has_identifier = true, .valid = true, .ad_hoc = true }));
+    try testing.expectEqual(Signing.signed, classify(.{ .has_identifier = true, .valid = true, .ad_hoc = false }));
 }
