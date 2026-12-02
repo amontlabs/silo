@@ -1,0 +1,19 @@
+{
+  "asks": "What kind is each action Silo can take?",
+  "answer": "Each action is granting, destructive or protective, as the table in the notes files it. Deleting a secret is destructive, since its value is erased and cannot be undone. Detaching a secret and closing a network or any other channel are protective, so a precaution can do them: an opinion alone can cut a computer's network or detach its secret.",
+  "replaces": [
+    "kinds-of-action"
+  ],
+  "sets": [
+    {
+      "in": "rules/properties",
+      "id": "every-action-has-a-kind",
+      "says": "Every action Silo can take is filed as granting, destructive or protective.",
+      "kind": "safety",
+      "from": "kind-before-design",
+      "check": [
+        "types"
+      ]
+    }
+  ]
+}
