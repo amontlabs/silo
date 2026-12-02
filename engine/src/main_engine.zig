@@ -104,7 +104,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 
     var local: drivers.LocalDriver = .{};
     const gpa = std.heap.c_allocator;
-    const engine = loop.Engine.start(gpa, .{ .data = dir, .driver = local.driver() }) catch |err| {
+    const engine = loop.Engine.start(gpa, .{ .data = dir, .driver = local.driver(), .keychain = &io.keychain.system }) catch |err| {
         say("silo-engine: {s}", .{failureName(err)});
         return 1;
     };
@@ -163,6 +163,10 @@ fn failureName(err: Failure) []const u8 {
         error.Crashed => "crashed",
         // The data directory was moved or removed while the engine ran.
         error.DataDirectoryGone => "data_directory_gone",
+        // The Keychain did not hand back the values of secrets: locked, which a later start may
+        // pass, or refused.
+        error.KeychainLocked => "keychain_locked",
+        error.KeychainUnavailable => "keychain_unavailable",
     };
 }
 

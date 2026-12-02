@@ -247,6 +247,22 @@ fn holdsText(comptime T: type) bool {
 /// taken out, or dropped.
 pub const Taken = enum { keep, redacted, drop };
 
+/// Whether `raw` brings text a program inside a computer chose, which is dropped, its text wiped,
+/// while a secret of the state has no value in the vault to take out of it (`VaultGate`): a URL
+/// a program asked to open. Results of effects and the clock carry none, and pass.
+pub fn dropWhileGated(raw: *input.Raw) bool {
+    switch (raw.*) {
+        .observation => |*o| switch (o.*) {
+            .link_requested => |*l| {
+                _ = wipeAndDrop(&l.url);
+                return true;
+            },
+            .port_finished => return false,
+        },
+        .frame, .driver, .clock => return false,
+    }
+}
+
 /// Replaces a secret's value in a URL a program inside asked to open by the secret's placeholder,
 /// before it enters the state, the log or an event: the URL is text the program chose. The
 /// observation is dropped when there is no memory to take the value out, when the URL with its
@@ -368,7 +384,8 @@ pub fn followAndRecord(
                     error.Full, error.TooLong => return error.WriteFailed,
                 };
             },
-            .secret_deleted => |e| vault.remove(e.secret),
+            // The value stays, searched for only, until you say the secret is revoked.
+            .secret_deleted => |e| vault.bury(e.secret),
             .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state => {},
             .computer_dropped, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked => {},
             .secret_host, .secret_attached, .secret_detached, .link_requested => {},

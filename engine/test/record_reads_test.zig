@@ -103,15 +103,19 @@ fn writeLines(dir: [:0]const u8, computer: u64, first: u64, count: u64, cp_base:
     try scope.commit();
 }
 
-/// An engine on a directory of the test, stopped and started again as the test needs.
+/// An engine on a directory of the test, stopped and started again as the test needs, with a
+/// Keychain in memory that it keeps the values of secrets in across its restarts.
 const Bench = struct {
     tmp: support.TmpDir,
     mock: drivers.MockDriver = .{},
+    kc: io.keychain.Memory = .init(gpa),
+    kc_iface: io.keychain.Keychain = undefined,
     running: ?*support.Running = null,
     history: u128 = 0,
     reads: ?*client.ReadClient = null,
 
     fn make(self: *Bench, name: []const u8) !void {
+        self.kc_iface = self.kc.keychain();
         self.tmp = try support.TmpDir.make(name);
         errdefer self.tmp.remove();
         try self.start();
@@ -120,7 +124,7 @@ const Bench = struct {
     }
 
     fn start(self: *Bench) !void {
-        self.running = try support.Running.start(gpa, .{ .data = self.tmp.path(), .driver = self.mock.driver(), .clock_interval_ms = 3_600_000 });
+        self.running = try support.Running.start(gpa, .{ .data = self.tmp.path(), .driver = self.mock.driver(), .clock_interval_ms = 3_600_000, .keychain = &self.kc_iface });
         self.reads = try client.ReadClient.open(gpa, self.tmp.path(), .{});
     }
 
@@ -134,6 +138,18 @@ const Bench = struct {
     fn deinit(self: *Bench) void {
         self.stop() catch |err| std.debug.print("stop: {t}\n", .{err});
         self.tmp.remove();
+        self.kc.deinit();
+    }
+
+    /// Adds the secret `token` of `value`, which no line of the record holds yet.
+    fn addSecret(self: *Bench, value: []const u8) !void {
+        const cl = try client.Client.open(gpa, self.tmp.path(), .{});
+        defer cl.close();
+        var hosts: api.SecretHosts = .{};
+        try hosts.append(try api.Host.init("api.github.com"));
+        const added = try cl.call(&.{ .secrets = .{ .add = .{ .name = try api.SecretName.init("token"), .allowed_hosts = hosts, .value = try api.SecretValue.init(value) } } });
+        try testing.expect(added == .accepted);
+        try support.waitIdle(self.tmp.path());
     }
 
     /// The directory of the scope of `computer`, 0 for the engine's.
@@ -481,17 +497,15 @@ test "a page or a receipt that holds a secret's value is refused, and the others
     try b.make("reads-secret");
     defer b.deinit();
     const value = "s3cr3t-T0KEN-of-the-test-0123456789";
+    // `secrets.add` refuses a value the record already holds (`secret-values-v2`), so the
+    // secret comes first. Its value is kept in the Keychain across the stop.
+    try b.start();
+    try b.addSecret(value);
+    try b.stop();
+    // Line 400 of 600 holds the value: written past the engine, as a bug would put it there.
     var dir_buf: sys.PathBuf = undefined;
-    // Line 400 of 600 holds the value: it was written before the secret was added.
     try writeLines(try b.dir(&dir_buf, 1), 1, 1, 600, 0, 4096, 400, value);
     try b.start();
-    const cl = try client.Client.open(gpa, b.tmp.path(), .{});
-    defer cl.close();
-    var hosts: api.SecretHosts = .{};
-    try hosts.append(try api.Host.init("api.github.com"));
-    const added = try cl.call(&.{ .secrets = .{ .add = .{ .name = try api.SecretName.init("token"), .allowed_hosts = hosts, .value = try api.SecretValue.init(value) } } });
-    try testing.expect(added == .accepted);
-    try support.waitIdle(b.tmp.path());
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -528,15 +542,19 @@ test "a page or a receipt that holds a secret's value is refused, and the others
     }
 }
 
-test "a checkpoint's label that holds a secret's value added after it is refused by the lists of checkpoints and receipts" {
+test "a checkpoint's label that holds a secret's value is refused by the lists of checkpoints and receipts" {
     var b: Bench = .{ .tmp = undefined };
     try b.make("reads-label");
     defer b.deinit();
     const value = "s3cr3t-T0KEN-in-a-label-42";
+    // The secret first, as `secrets.add` refuses a value the record holds; then, with the
+    // engine stopped, three checkpoints each after a line of its own, the second's label
+    // holding the value, written past the engine, as a bug would put it there.
+    try b.start();
+    try b.addSecret(value);
+    try b.stop();
     var dir_buf: sys.PathBuf = undefined;
     {
-        // Three checkpoints, each after a line of its own; the second's label holds the value,
-        // written before the secret was added.
         var scope = try recorder.Scope.open(gpa, try b.dir(&dir_buf, 1), 1);
         defer scope.close();
         var label_buf: [63]u8 = undefined;
@@ -550,13 +568,6 @@ test "a checkpoint's label that holds a secret's value added after it is refused
         try scope.commit();
     }
     try b.start();
-    const cl = try client.Client.open(gpa, b.tmp.path(), .{});
-    defer cl.close();
-    var hosts: api.SecretHosts = .{};
-    try hosts.append(try api.Host.init("api.github.com"));
-    const added = try cl.call(&.{ .secrets = .{ .add = .{ .name = try api.SecretName.init("token"), .allowed_hosts = hosts, .value = try api.SecretValue.init(value) } } });
-    try testing.expect(added == .accepted);
-    try support.waitIdle(b.tmp.path());
     const reads = b.reads.?;
     const id: api.ComputerId = @fromBackingInt(1);
     // The receipt that ends at checkpoint 2 holds its line, and is refused.

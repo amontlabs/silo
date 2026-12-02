@@ -72,6 +72,10 @@ pub const Options = struct {
     /// The machine the engine's files and clocks are on (`core-and-its-loop-simulated`): the
     /// real one, or a simulated one for a test. Sockets are always the real machine's.
     ops: *const sys.Sys = &sys.real,
+    /// Where the values of secrets are kept across restarts (`secret-values-v2`): the Mac's
+    /// Keychain, which only `silo-engine` gives, or, when null, a Keychain in the engine's memory
+    /// that lives as long as it does. So no test ever reaches the Keychain of the Mac it runs on.
+    keychain: ?*const io.keychain.Keychain = null,
 };
 
 pub const StartError = runtime.OpenError || error{ ListenFailed, OutOfMemory, OpenFailed };
@@ -195,7 +199,7 @@ pub const Engine = struct {
         self.gpa = gpa;
         self.opts = opts;
         self.ops = opts.ops;
-        try self.rt.open(gpa, opts.ops, .{ .data = opts.data, .save_every = opts.save_every, .crash_after_flushes = opts.crash_after_flushes });
+        try self.rt.open(gpa, opts.ops, .{ .data = opts.data, .save_every = opts.save_every, .crash_after_flushes = opts.crash_after_flushes, .keychain = opts.keychain });
         errdefer self.rt.close(.crash);
         self.wake = try sys.Wake.init();
         errdefer self.wake.deinit();
@@ -1079,7 +1083,10 @@ pub const Engine = struct {
                 },
             },
             .record => |r| switch (r) {
-                .query => |q| return self.recordQuery(&q),
+                .query => |q| {
+                    if (!self.rt.vaultComplete()) return self.refuse(.not_allowed);
+                    return self.recordQuery(&q);
+                },
                 .head => |h| {
                     const scope = if (h.computer) |id| self.rt.recording.existingScope(@backingInt(id)) orelse {
                         if (indexOf(&st.computers, id) == null) return self.refuse(.unknown_computer);
@@ -1112,7 +1119,9 @@ pub const Engine = struct {
                     return .reply;
                 },
             },
-            .receipts => |rc| switch (rc) {
+            // While a secret of the state has no value in the vault, record text is not handed
+            // out: what to take out of it is not known (`VaultGate`).
+            .receipts => |rc| if (!self.rt.vaultComplete()) return self.refuse(.not_allowed) else switch (rc) {
                 .list => |l| return self.receiptsList(&l),
                 .get => |g| return self.receiptGet(&g),
                 .@"export" => |e| return self.receiptExport(&e),

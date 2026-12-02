@@ -9,6 +9,7 @@ pub const json = @import("json.zig");
 pub const sim_sys = @import("sim_sys.zig");
 pub const default_data = @import("default_data.zig");
 pub const printable = @import("printable.zig");
+pub const keychain = @import("keychain.zig");
 
 test {
     _ = sys;
@@ -17,4 +18,5 @@ test {
     _ = sim_sys;
     _ = default_data;
     _ = printable;
+    _ = keychain;
 }
