@@ -373,7 +373,7 @@ fn scrubbed(sim: *io_mod.SimStorageIo, disk: []const u8, toks: []const []const u
     defer s.close(h);
     try s.pwrite(h, disk, 0);
     try scrub(testing.allocator, s, h, toks);
-    return sim.contents("fork.tmp").?;
+    return sim.contents("fork.tmp") orelse error.TestUnexpectedResult;
 }
 
 test "the scrub keeps the superblocks' checksums whole" {
