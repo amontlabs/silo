@@ -43,6 +43,24 @@ pub const Address = struct {
     ip6: ?[16]u8 = null,
     port: u16,
 
+    /// `1.2.3.4:443`, or `[2001:db8:0:0:0:0:0:1]:443`, in `buf`.
+    pub fn written(a: Address, buf: *[64]u8) []const u8 {
+        if (a.ip6) |b| {
+            var n: usize = 0;
+            buf[0] = '[';
+            n = 1;
+            for (0..8) |g| {
+                const word = std.mem.readInt(u16, b[2 * g ..][0..2], .big);
+                const part = std.fmt.bufPrint(buf[n..], "{s}{x}", .{ if (g == 0) "" else ":", word }) catch return "";
+                n += part.len;
+            }
+            const tail = std.fmt.bufPrint(buf[n..], "]:{d}", .{a.port}) catch return "";
+            return buf[0 .. n + tail.len];
+        }
+        const o: [4]u8 = @bitCast(a.ip);
+        return std.fmt.bufPrint(buf, "{d}.{d}.{d}.{d}:{d}", .{ o[0], o[1], o[2], o[3], a.port }) catch "";
+    }
+
     pub fn loopback(port: u16) Address {
         return .{ .ip = ipv4(127, 0, 0, 1), .port = port };
     }

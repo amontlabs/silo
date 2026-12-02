@@ -542,6 +542,16 @@ const Connection = struct {
     entry: policy.Entry = .{},
     /// The policy it was decided by, held until it leaves.
     applied: ?*Applied = null,
+    /// The address it reaches the host at, once chosen: in an open computer, the one the
+    /// computer asked for, a fact; the name in its hello is only what the program claims
+    /// (`network-modes-v2`).
+    dialed: ?net.Address = null,
+
+    /// The dialed address as the record writes it, empty before one is chosen.
+    fn dialedText(self: *const Connection, buf: *[64]u8) []const u8 {
+        const a = self.dialed orelse return "";
+        return a.written(buf);
+    }
 
     /// What the registry hands a connection it lets through: the policy it was decided by.
     const Take = struct {
@@ -579,7 +589,8 @@ const Connection = struct {
     fn refuse(self: *Connection, why: []const u8, alert: u8, hello: ?*const clienthello.Hello) void {
         var esc_buf: [300]u8 = undefined;
         const ech = if (hello) |h| h.has_ech else false;
-        self.shared.record.write("\"kind\":\"connection\",\"id\":{d},\"host\":\"{s}\",\"way\":\"refused\",\"why\":\"{s}\",\"ech\":{}", .{ self.id, rec.esc(&esc_buf, self.host), why, ech });
+        var addr_buf: [64]u8 = undefined;
+        self.shared.record.write("\"kind\":\"connection\",\"id\":{d},\"host\":\"{s}\",\"address\":\"{s}\",\"way\":\"refused\",\"why\":\"{s}\",\"ech\":{}", .{ self.id, rec.esc(&esc_buf, self.host), self.dialedText(&addr_buf), why, ech });
         // Refused at once and in TLS's own words, never left to time out. A connection a
         // narrowing cut may have its socket shut down already: nothing more can be said then.
         const bytes = clienthello.alert(alert);
@@ -695,6 +706,7 @@ const Connection = struct {
                 return;
             },
         };
+        self.dialed = address;
         if (!net.isPublic(address)) {
             self.refuse("destination-is-a-private-address", clienthello.alert_access_denied, &hello);
             return;
@@ -723,8 +735,9 @@ const Connection = struct {
     fn pass(self: *Connection, hello: *const clienthello.Hello) void {
         var esc_buf: [300]u8 = undefined;
         tunnel(&self.client, &self.upstream, null, null);
-        self.shared.record.write("\"kind\":\"connection\",\"id\":{d},\"host\":\"{s}\",\"way\":\"passed\",\"ech\":{},\"sent\":{d},\"received\":{d}", .{
-            self.id, rec.esc(&esc_buf, self.host), hello.has_ech, self.upstream.written_total, self.client.written_total,
+        var addr_buf: [64]u8 = undefined;
+        self.shared.record.write("\"kind\":\"connection\",\"id\":{d},\"host\":\"{s}\",\"address\":\"{s}\",\"way\":\"passed\",\"ech\":{},\"sent\":{d},\"received\":{d}", .{
+            self.id, rec.esc(&esc_buf, self.host), self.dialedText(&addr_buf), hello.has_ech, self.upstream.written_total, self.client.written_total,
         });
         self.endClient(false);
         self.endUpstream(false);
@@ -795,10 +808,10 @@ const Connection = struct {
             self.endUpstream(true);
             return;
         }
-        shared.record.write("\"kind\":\"connection\",\"id\":{d},\"host\":\"{s}\",\"way\":\"ended\",\"ech\":{},\"inside\":\"{s} {s}\",\"outside\":\"{s} {s}\"", .{
-            self.id,                                     host_esc,                                   hello.has_ech,
-            std.mem.span(tls.stls_version(client_conn)), std.mem.span(tls.stls_cipher(client_conn)), std.mem.span(tls.stls_version(up_conn)),
-            std.mem.span(tls.stls_cipher(up_conn)),
+        var addr_buf: [64]u8 = undefined;
+        shared.record.write("\"kind\":\"connection\",\"id\":{d},\"host\":\"{s}\",\"address\":\"{s}\",\"way\":\"ended\",\"ech\":{},\"inside\":\"{s} {s}\",\"outside\":\"{s} {s}\"", .{
+            self.id,                                     host_esc,                                   self.dialedText(&addr_buf),              hello.has_ech,
+            std.mem.span(tls.stls_version(client_conn)), std.mem.span(tls.stls_cipher(client_conn)), std.mem.span(tls.stls_version(up_conn)), std.mem.span(tls.stls_cipher(up_conn)),
         });
         self.exchange(applied);
     }
@@ -2553,4 +2566,32 @@ test "every older policy a connection still holds is searched in the record unti
     t.close();
     try h.shared.policies.sweep();
     try testing.expectEqual(@as(usize, 0), h.shared.policies.lingering.items.len);
+}
+
+test "an open computer records the address it dials as a fact, apart from the name claimed" {
+    const h = try Harness.create(
+        \\{"computer":"c1","epoch":1,"mode":"open","roots":"r"}
+    , null);
+    defer h.destroy();
+    // A name, none, and an address in place of one: the address dialed is the one the computer
+    // asked for, whatever the hello says. A private one is refused, after it is recorded.
+    const names = [_]?[]const u8{ "example.com", null, "10.1.2.3" };
+    const wants = [_][]const u8{
+        "\"host\":\"example.com\",\"address\":\"127.0.0.1:8443\",\"way\":\"refused\",\"why\":\"destination-is-a-private-address\"",
+        "\"host\":\"\",\"address\":\"127.0.0.1:8443\",\"way\":\"refused\",\"why\":\"destination-is-a-private-address\"",
+        "\"host\":\"\",\"address\":\"127.0.0.1:8443\",\"way\":\"refused\",\"why\":\"destination-is-a-private-address\"",
+    };
+    for (names, wants) |name, want| {
+        var pair: [2]c.fd_t = undefined;
+        try testing.expectEqual(@as(c_int, 0), c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &pair));
+        defer _ = c.close(pair[1]);
+        var hello: std.ArrayList(u8) = .empty;
+        defer hello.deinit(testing.allocator);
+        try clienthello.build(testing.allocator, &hello, .{ .server_name = name });
+        try (Peer{ .fd = pair[1] }).write(hello.items);
+        var conn: Connection = .{ .shared = h.shared, .id = 1, .client = .{ .fd = pair[0] }, .asked = net.Address.loopback(8443), .named = null, .port = 8443 };
+        conn.run();
+        conn.leave();
+        try testing.expect(std.mem.find(u8, try h.lines(), want) != null);
+    }
 }
