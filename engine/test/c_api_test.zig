@@ -1325,11 +1325,18 @@ test "a record query after a line hands out the lines past it, whatever the wall
         try testing.expectEqual(@as(usize, 1), after_lines.len);
         try testing.expectEqual(last_held.seq + 1, after_lines[0].seq);
     }
-    // With a time too: only the lines that pass both.
+    // With limit 0 and after_seq: no line, and no failure.
     {
-        const after = try takeText(silo.silo_record_query(a, 1, .{ .present = true, .value = t0 }, none, all_kinds, h.SILO_RECORD_ALL, no_limit, .{ .present = true, .value = 0 }, &out), &out);
+        const after = try takeText(silo.silo_record_query(a, 1, none, none, all_kinds, h.SILO_RECORD_ALL, .{ .present = true, .value = 0 }, .{ .present = true, .value = last_held.seq }, &out), &out);
         defer gpa.free(after);
-        try testing.expectEqualStrings(held, after);
+        try testing.expectEqualStrings("", after);
+    }
+    // With a time too: only the lines that pass both filters.
+    {
+        try testing.expect(held_lines.len >= 2);
+        const after = try takeText(silo.silo_record_query(a, 1, .{ .present = true, .value = t0 }, none, all_kinds, h.SILO_RECORD_ALL, no_limit, .{ .present = true, .value = held_lines[0].seq }, &out), &out);
+        defer gpa.free(after);
+        try testing.expectEqualStrings(try linesAfter(held, held_lines[0].seq), after);
     }
 
     // A record of several pages, read from a line in the middle, with and without a limit.
@@ -1342,7 +1349,9 @@ test "a record query after a line hands out the lines past it, whatever the wall
             if (text.len > 3 * @as(usize, api.RecordText.capacity)) break;
         }
         try expectOk(silo.silo_ports_open(a, 1, 8080, h.SILO_PORT_ONESHOT_CALLBACK, &acc));
+        try support.waitIdle(tmp.path());
         try expectOk(silo.silo_ports_close(a, acc.port, &acc));
+        try support.waitIdle(tmp.path());
     }
     try support.waitIdle(tmp.path());
     const long = try takeText(silo.silo_record_query(a, 1, none, none, all_kinds, h.SILO_RECORD_ALL, no_limit, from_start, &out), &out);
