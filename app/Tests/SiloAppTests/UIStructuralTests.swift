@@ -537,19 +537,23 @@ struct EmptyStateTests {
 
     @Test func historyNeverSaysEmptyWhileItMayLackEntries() {
         #expect(HistoryEmptyState(reading: true, filtered: true, partial: true) == .reading)
-        #expect(HistoryEmptyState(reading: false, filtered: true, partial: true) == .noMatch)
+        #expect(HistoryEmptyState(reading: false, filtered: true, partial: true) == .filteredPartial)
+        #expect(HistoryEmptyState(reading: false, filtered: true, partial: false) == .noMatch)
         #expect(HistoryEmptyState(reading: false, filtered: false, partial: true) == .partial)
         #expect(HistoryEmptyState(reading: false, filtered: false, partial: false) == .none)
         #expect(HistoryEmptyState.partial.text != HistoryEmptyState.none.text)
+        #expect(HistoryEmptyState.filteredPartial.text != HistoryEmptyState.noMatch.text)
     }
 
     @Test func jumpToSaysWhichCheckpointsItCouldNotSearch() {
         #expect(JumpToPalette.nothingMatches(reading: 0, failed: 0) == "Nothing matches.")
+        #expect(JumpToPalette.nothingMatches(reading: 2, failed: 0).hasPrefix("No match yet."))
         #expect(JumpToPalette.nothingMatches(reading: 2, failed: 0).contains("2 computers"))
         #expect(JumpToPalette.nothingMatches(reading: 1, failed: 0).contains("1 computer "))
+        #expect(JumpToPalette.nothingMatches(reading: 0, failed: 1).hasPrefix("Nothing matches."))
         #expect(JumpToPalette.nothingMatches(reading: 0, failed: 1).contains("could not be read"))
         let both = JumpToPalette.nothingMatches(reading: 1, failed: 3)
-        #expect(both.contains("still being read") && both.contains("could not be read"))
+        #expect(both.hasPrefix("No match yet.") && both.contains("still being read") && both.contains("could not be read"))
     }
 
     @Test func aDisconnectedEngineStopsEveryBusyMark() {

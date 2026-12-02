@@ -70,15 +70,24 @@ struct OverviewHistoryView: View {
 /// What History says when it lists nothing. It says there is nothing only when nothing can be
 /// missing: while a record is not read, failed or was cut, it says so instead.
 enum HistoryEmptyState: Equatable {
-    case reading, noMatch, partial, none
+    case reading, filteredPartial, noMatch, partial, none
 
     init(reading: Bool, filtered: Bool, partial: Bool) {
-        self = if reading { .reading } else if filtered { .noMatch } else if partial { .partial } else { .none }
+        if reading {
+            self = .reading
+        } else if filtered {
+            self = partial ? .filteredPartial : .noMatch
+        } else if partial {
+            self = .partial
+        } else {
+            self = .none
+        }
     }
 
     var text: String {
         switch self {
         case .reading: "Reading history…"
+        case .filteredPartial: "No matching entries read. History may be incomplete."
         case .noMatch: "No entries match these filters."
         case .partial: "No entries read. History may be incomplete."
         case .none: "No history entries yet."

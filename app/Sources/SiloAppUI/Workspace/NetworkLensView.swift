@@ -62,7 +62,7 @@ enum SettingsFreshness: Equatable {
     /// What the badge speaks for: not the seen and denied hosts, read on their own.
     var help: String {
         switch self {
-        case .now: "Mode, allowed hosts and ports now"
+        case .now: "As the engine has it now"
         case .reading: "Reading the engine's state again"
         case .offline: "Last read from the engine"
         }

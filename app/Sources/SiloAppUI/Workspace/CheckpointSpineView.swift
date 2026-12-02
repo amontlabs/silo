@@ -28,6 +28,9 @@ struct CheckpointSpineView: View {
     /// stretches from it only while that scope is still the one shown.
     @State private var anchor: SpineAnchor?
     @State private var drag: SpineDrag?
+    /// True while SwiftUI holds the active drag gesture; resets to false if the gesture's view is
+    /// torn down mid-drag without calling `onEnded`.
+    @GestureState private var gestureActive = false
     /// Watches for Escape while a drag is on.
     @State private var escapeMonitor = SpineEscapeMonitor()
     /// The cursor this view last set, so it is put back to the arrow once and only once.
@@ -155,6 +158,7 @@ struct CheckpointSpineView: View {
         }
         .gesture(
             DragGesture(minimumDistance: 4)
+                .updating($gestureActive) { _, active, _ in active = true }
                 .onChanged { value in
                     // A cancelled drag stays cancelled until the pointer is let go of.
                     if drag?.isCancelled == true { return }
@@ -192,6 +196,15 @@ struct CheckpointSpineView: View {
         // checkpoints, so it opens nothing.
         .onChange(of: line.signature) { _, signature in
             if let held = drag, held.takenOn != signature, !held.isCancelled { cancelDrag() }
+        }
+        .onChange(of: gestureActive) { _, active in
+            // If the canvas is torn down mid-drag (for example by ViewThatFits switching layout),
+            // `onEnded` never runs: clear the stale drag and stop the Escape monitor here.
+            if !active, drag != nil {
+                drag = nil
+                escapeMonitor.stop()
+                pointCursor(nil)
+            }
         }
         .accessibilityElement()
         .accessibilityLabel("Checkpoints")
@@ -382,7 +395,11 @@ enum SpineCursor: Equatable {
 /// window.
 @MainActor
 final class SpineEscapeMonitor {
-    private var monitor: Any?
+    nonisolated(unsafe) private var monitor: Any?
+
+    deinit {
+        if let monitor { NSEvent.removeMonitor(monitor) }
+    }
 
     func start(_ onEscape: @escaping @MainActor () -> Bool) {
         stop()

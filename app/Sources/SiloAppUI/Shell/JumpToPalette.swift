@@ -208,7 +208,8 @@ struct JumpToPalette: View {
         if reading > 0 { parts.append("Checkpoints of \(computers(reading)) are still being read.") }
         if failed > 0 { parts.append("Checkpoints of \(computers(failed)) could not be read.") }
         guard !parts.isEmpty else { return "Nothing matches." }
-        return (["No match yet."] + parts).joined(separator: " ")
+        let lead = reading > 0 ? "No match yet." : "Nothing matches."
+        return ([lead] + parts).joined(separator: " ")
     }
 
     /// How many computers' checkpoints Jump to cannot search: still being read, or not read,
@@ -218,10 +219,12 @@ struct JumpToPalette: View {
         var failed = 0
         for computer in store.peerComputers {
             let state = store.checkpointsByComputer[computer.id]
-            if state?.error != nil || state?.unsupportedReason != nil {
+            if state?.isLoading == true {
+                reading += 1
+            } else if state?.error != nil || state?.unsupportedReason != nil {
                 failed += 1
-            } else if state?.value == nil {
-                if store.connectionState.isLive { reading += 1 } else { failed += 1 }
+            } else if state?.value == nil, !store.connectionState.isConnected {
+                failed += 1
             }
         }
         return (reading, failed)

@@ -845,8 +845,10 @@ private struct ReceiptStrip: View {
             statusText("Receipt unavailable", color: palette.ink2)
         } else if state?.error != nil {
             statusText("Could not read receipt", color: palette.crimsonText)
-        } else if !store.connectionState.isLive {
+        } else if !store.connectionState.isConnected {
             statusText("Not connected", color: palette.ink2)
+        } else if !store.connectionState.isLive {
+            statusText("Reading Silo's state", color: palette.ink2)
         } else {
             HStack(spacing: 5) {
                 BusySpinner(size: 9, color: palette.ink2)
@@ -896,6 +898,7 @@ private struct ReceiptStrip: View {
             ) {
                 startCopy(.markdown)
             }
+            .disabled(copy.isCopying && !copy.isCopying(.markdown))
             .help("Copy as Markdown")
             Button {
                 showsExport.toggle()
@@ -1019,15 +1022,23 @@ private struct ReceiptStrip: View {
         let span = span
         let computer = computer.id
         let store = store
+        let expectedHistory = store.projection?.history
         let chosen: @MainActor (URL?) -> Void = { url in
             guard let url else {
                 export.dismiss(round: round)
                 return
             }
-            guard export.begin(key, round: round) else { return }
+            // Never export a checkpoint id into a different engine history.
+            guard let expectedHistory, store.projection?.history == expectedHistory else {
+                export.dismiss(round: round)
+                return
+            }
+            // If the strip moved to another computer while the save panel was open, still write
+            // the file the person just chose; the round only tracks this strip's busy mark.
+            let tracksStrip = export.begin(key, round: round)
             Task {
                 _ = await Self.export(span, computer: computer, store: store, format: format, destPath: url.path)
-                export.finish(key, round: round)
+                if tracksStrip { export.finish(key, round: round) }
             }
         }
         // A sheet on the main window, which leaves the app's other windows usable. The Export
