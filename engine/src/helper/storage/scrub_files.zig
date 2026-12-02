@@ -9,8 +9,8 @@
 //! - the files on the orphan list, open after their last name went, have their blocks punched;
 //!   a file being truncated has those past its end punched. The list stays: the fork's kernel
 //!   finishes the deletions at mount and frees the blocks;
-//! - every regular file is read in the order of its own blocks, so a token split across two
-//!   blocks that are not next to each other on the disk is overwritten on both sides.
+//! - every regular file is read in the order of its own blocks, so a token or a private key split
+//!   across blocks that are not next to each other on the disk is overwritten on every side.
 //!
 //! Every directory, inode and extent tree is the guest's: each walk is bounded, a path has a
 //! fixed length, and a structure the reader refuses fails the scrub.
@@ -282,11 +282,15 @@ pub const Fs = struct {
         return error.Orphans;
     }
 
-    /// Reads every regular file in the order of its blocks and overwrites each token whose
-    /// bytes run from one block into the next, wherever on the disk the two lie.
-    pub fn splitTokens(self: *Fs, tokens: []const []const u8, span: usize) Error!void {
+    /// Reads every regular file in the order of its blocks and overwrites each token and private
+    /// key in it, also those that run from one block into another wherever on the disk the two
+    /// lie. It runs before the pass over the disk in its own order, which would cut a token at the
+    /// end of a block and leave its rest in the file's next block.
+    pub fn fileOrderPass(self: *Fs, tokens: []const []const u8) Error!void {
         var bitmap: Block = undefined;
         var raw: Block = undefined;
+        const stream = try self.gpa.create(Stream);
+        defer self.gpa.destroy(stream);
         for (self.geo.groups, 0..) |g, gi| {
             if (g.flags & ext4.bg_inode_uninit != 0) continue;
             try self.reader.get(g.ibitmap, &bitmap);
@@ -299,65 +303,130 @@ pub const Fs = struct {
                     .dir, .link, .other => continue,
                 }
                 if (!f.inode.inUse()) continue;
-                try self.splitTokensOf(&f.inode, tokens, span);
+                stream.n = 0;
+                var next: u64 = 0;
+                for (try self.extentsOf(&f.inode)) |e| {
+                    for (0..e.len) |k| {
+                        const lblk = @as(u64, e.lblk) + k;
+                        // A hole ends what reads on: the bytes before it are scanned to their end.
+                        if (stream.n > 0 and lblk != next) try self.flush(stream, tokens, true);
+                        if (stream.n == stream_blocks) try self.flush(stream, tokens, false);
+                        try self.reader.get(e.pblk + k, stream.block(stream.n));
+                        stream.pblk[stream.n] = e.pblk + k;
+                        stream.n += 1;
+                        next = lblk + 1;
+                    }
+                }
+                try self.flush(stream, tokens, true);
             }
         }
     }
 
-    fn splitTokensOf(self: *Fs, inode: *const ext4.Inode, tokens: []const []const u8, span: usize) Error!void {
-        const exts = try self.extentsOf(inode);
-        var prev: Block = undefined;
-        var cur: Block = undefined;
-        var prev_at: ?struct { lblk: u64, pblk: u64, dirty: bool } = null;
-        for (exts) |e| {
-            for (0..e.len) |k| {
-                const lblk = @as(u64, e.lblk) + k;
-                const pblk = e.pblk + k;
-                try self.reader.get(pblk, &cur);
-                var dirty = false;
-                if (prev_at) |*p| {
-                    if (p.lblk + 1 == lblk and overwriteAcross(&prev, &cur, tokens, span)) {
-                        p.dirty = true;
-                        dirty = true;
-                    }
-                    if (p.dirty) try self.s.pwrite(self.h, &prev, p.pblk * block_size);
-                }
-                prev = cur;
-                prev_at = .{ .lblk = lblk, .pblk = pblk, .dirty = dirty };
-            }
+    /// Scans the blocks of `stream` for what starts in them, all of them when `all`, else all but
+    /// the last few, which a key that starts earlier can still run into; writes those it changed
+    /// and keeps the rest at the front.
+    fn flush(self: *Fs, stream: *Stream, tokens: []const []const u8, all: bool) Error!void {
+        const keep: usize = if (all) 0 else @min(stream.n, look_blocks);
+        const done = stream.n - keep;
+        var dirty: [stream_blocks]bool = @splat(false);
+        _ = scrubWindow(stream.bytes[0 .. stream.n * block_size], done * block_size, tokens, dirty[0..stream.n]);
+        for (0..done) |b| {
+            if (dirty[b]) try self.s.pwrite(self.h, stream.block(b), stream.pblk[b] * block_size);
         }
-        if (prev_at) |p| {
-            if (p.dirty) try self.s.pwrite(self.h, &prev, p.pblk * block_size);
+        for (0..keep) |b| {
+            stream.block(b).* = stream.block(done + b).*;
+            stream.pblk[b] = stream.pblk[done + b];
+            // A block kept and already changed is written when it leaves.
+            if (dirty[done + b]) try self.s.pwrite(self.h, stream.block(b), stream.pblk[b] * block_size);
         }
+        stream.n = keep;
     }
 };
 
-/// Overwrites each token that starts in the last `span` bytes of `a` and runs into `b`.
-/// Returns whether any did.
-fn overwriteAcross(a: *Block, b: *Block, tokens: []const []const u8, span: usize) bool {
-    const n = @min(span, block_size);
-    var window: [2 * block_size]u8 = undefined;
-    @memcpy(window[0..n], a[block_size - n ..]);
-    @memcpy(window[n .. 2 * n], b[0..n]);
-    const w = window[0 .. 2 * n];
+/// The longest token overwritten past its prefix.
+pub const token_span_max = 512;
+/// The longest prefix of a token.
+pub const prefix_max = 64;
+/// The longest PEM private key overwritten.
+pub const pem_max = 16384;
+/// The blocks a key that starts in a block can run into.
+const look_blocks = pem_max / block_size + 1;
+/// The blocks of a file read at once in its own order.
+const stream_blocks = 64;
+
+const Stream = struct {
+    bytes: [stream_blocks * block_size]u8,
+    pblk: [stream_blocks]u64,
+    n: usize,
+
+    fn block(self: *Stream, i: usize) *Block {
+        return self.bytes[i * block_size ..][0..block_size];
+    }
+};
+
+/// Whether `c` can be part of a PEM block: base64, its padding, line ends and the marker lines.
+fn pemChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or switch (c) {
+        '+', '/', '=', '\n', '\r', ' ', '-', ':', ',' => true,
+        else => false,
+    };
+}
+
+/// Zeros `window[i..end]` and marks the 4 KiB blocks it touches in `dirty`.
+fn wipe(window: []u8, i: usize, end: usize, dirty: []bool) void {
+    @memset(window[i..end], 0);
+    if (end == i) return;
+    for (i / block_size..(end - 1) / block_size + 1) |b| {
+        if (b < dirty.len) dirty[b] = true;
+    }
+}
+
+/// Where the private key that begins at `i` ends: past its `-----END ... PRIVATE KEY-----`, or,
+/// with no end within `pem_max`, past the last byte that can be part of one.
+fn pemEnd(window: []const u8, i: usize) usize {
+    const limit = @min(window.len, i + pem_max);
+    const end_marker = "-----END ";
+    const tail = "PRIVATE KEY-----";
+    if (std.mem.indexOfPos(u8, window[0..limit], i, end_marker)) |e| {
+        const line = window[e..@min(limit, e + 80)];
+        if (std.mem.indexOf(u8, line, tail)) |t| return e + t + tail.len;
+    }
+    var end = i;
+    while (end < limit and pemChar(window[end])) end += 1;
+    return end;
+}
+
+/// Overwrites every token and private key that starts in `window[0..starts]`, reading what
+/// follows up to the window's end. Marks the blocks it changed in `dirty`; returns whether any.
+pub fn scrubWindow(window: []u8, starts: usize, tokens: []const []const u8, dirty: []bool) bool {
     var any = false;
     for (tokens) |t| {
         var from: usize = 0;
-        while (from < n) {
-            const i = std.mem.indexOfPos(u8, w, from, t) orelse break;
-            if (i >= n) break;
+        while (from < starts) {
+            const i = std.mem.indexOfPos(u8, window, from, t) orelse break;
+            if (i >= starts) break;
             var end = i + t.len;
-            while (end < w.len and end - i < span and tokenChar(w[end])) end += 1;
-            if (end > n) {
-                @memset(w[i..end], 0);
-                any = true;
-            }
+            while (end < window.len and end - i < t.len + token_span_max and tokenChar(window[end])) end += 1;
+            wipe(window, i, end, dirty);
+            any = true;
             from = end;
         }
     }
-    if (any) {
-        @memcpy(a[block_size - n ..], w[0..n]);
-        @memcpy(b[0..n], w[n .. 2 * n]);
+    const begin = "-----BEGIN ";
+    var from: usize = 0;
+    while (from < starts) {
+        const i = std.mem.indexOfPos(u8, window, from, begin) orelse break;
+        if (i >= starts) break;
+        // A key's first line names it: "-----BEGIN ... PRIVATE KEY-----".
+        const line_end = std.mem.indexOfScalarPos(u8, window, i, '\n') orelse window.len;
+        if (std.mem.indexOf(u8, window[i..@min(line_end, i + 80)], "PRIVATE KEY-----") == null) {
+            from = i + begin.len;
+            continue;
+        }
+        const end = pemEnd(window, i);
+        wipe(window, i, end, dirty);
+        any = true;
+        from = end;
     }
     return any;
 }

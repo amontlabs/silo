@@ -8,16 +8,18 @@
 //! 2. every block of the journal inode is punched: they may hold copies of any metadata block;
 //! 3. main's private SSH host keys and its agents' login files are removed, and the blocks of
 //!    files on the orphan list punched (`scrub_files.zig`);
-//! 4. every block a group's bitmap marks free is punched: an earlier version of a login file,
+//! 4. every regular file is read in the order of its own blocks, and every copy of a known
+//!    program's token (its prefix and the token characters after it) and every PEM private key
+//!    (through its `-----END ... PRIVATE KEY-----` line, never past) is overwritten with zeros,
+//!    also when it runs from one block into another that is not next to it on the disk;
+//! 5. every block a group's bitmap marks free is punched: an earlier version of a login file,
 //!    written new and renamed over, stays in freed blocks;
-//! 5. every copy of a known program's token, found by its prefix and the token characters after
-//!    it, and every PEM private key, is overwritten with zeros wherever it lies; then every
-//!    regular file is read in the order of its own blocks, for tokens split across two blocks
-//!    that are not next to each other on the disk.
+//! 6. the whole disk is read in its own order for the same tokens and keys: metadata, and blocks
+//!    no file names.
 //!
 //! A group whose blocks were never initialized (`BLOCK_UNINIT`) never held a file's block on a
 //! main the guest did not forge; a guest that sets the flag over blocks holding data keeps them
-//! from the punch, and step 5 still overwrites the tokens and keys in them. Everything read is
+//! from the punch, and step 6 still overwrites the tokens and keys in them. Everything read is
 //! the guest's: a filesystem the reader refuses fails the scrub, and the fork is never made.
 
 const std = @import("std");
@@ -30,12 +32,9 @@ const files = @import("scrub_files.zig");
 const StorageIo = io_mod.StorageIo;
 const block_size = ext4.block_size;
 
-/// The longest token overwritten past its prefix.
-pub const token_span_max = 512;
-/// The longest prefix of a token.
-pub const prefix_max = 64;
-/// The longest PEM private key overwritten.
-pub const pem_max = 16384;
+pub const token_span_max = files.token_span_max;
+pub const prefix_max = files.prefix_max;
+pub const pem_max = files.pem_max;
 /// The most journal extents followed.
 const journal_extents_max = 64;
 /// The most revoke records a journal replay keeps.
@@ -85,9 +84,9 @@ pub fn scrub(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, tokens: []c
     defer fs.deinit();
     try fs.removeSecrets();
     try fs.emptyOrphans(ext4.le32(b0[1024..2048], 0xE8));
+    try fs.fileOrderPass(tokens);
     try punchFree(s, h, &geo);
     try overwriteTokens(gpa, s, h, size, tokens);
-    if (tokens.len > 0) try fs.splitTokens(tokens, prefix_max + token_span_max);
 }
 
 /// The journal's blocks, read when the replay first asks for each and kept until it ends. A log
@@ -292,58 +291,19 @@ fn punchFree(s: StorageIo, h: io_mod.Handle, geo: *const ext4.Geo) Error!void {
     }
 }
 
-/// Whether `c` can be part of a PEM block: base64, its padding, line ends and the marker lines.
-fn pemChar(c: u8) bool {
-    return std.ascii.isAlphanumeric(c) or switch (c) {
-        '+', '/', '=', '\n', '\r', ' ', '-', ':', ',' => true,
-        else => false,
-    };
-}
-
-/// Overwrites the token or key that starts at `i` in `window`; returns where it ends.
-fn overwriteAt(window: []u8, i: usize, len: usize, max: usize, comptime keep: fn (u8) bool) usize {
-    var end = i + len;
-    while (end < window.len and end - i < max and keep(window[end])) end += 1;
-    @memset(window[i..end], 0);
-    return end;
-}
-
+/// The pass over the whole disk in its own order: what the file-order pass cannot reach, free
+/// blocks before their punch, metadata, and blocks no file names.
 fn overwriteTokens(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, size: u64, tokens: []const []const u8) Error!void {
     const chunk = 16 * block_size;
     const buf = try gpa.alloc(u8, chunk + pem_max);
     defer gpa.free(buf);
-    const begin = "-----BEGIN ";
+    var dirty: [(chunk + pem_max) / block_size]bool = undefined;
     var at: u64 = 0;
     while (at < size) : (at += chunk) {
         const got = try s.pread(h, buf, at);
-        const window = buf[0..got];
-        var changed = false;
+        @memset(&dirty, false);
         // A token or key is found where it starts: in this chunk, read whole with what follows.
-        const starts = @min(got, chunk);
-        for (tokens) |t| {
-            var from: usize = 0;
-            while (from < starts) {
-                const i = std.mem.indexOfPos(u8, window, from, t) orelse break;
-                if (i >= starts) break;
-                from = overwriteAt(window, i, t.len, t.len + token_span_max, files.tokenChar);
-                changed = true;
-            }
-        }
-        var from: usize = 0;
-        while (from < starts) {
-            const i = std.mem.indexOfPos(u8, window, from, begin) orelse break;
-            if (i >= starts) break;
-            // A key's first line names it: "-----BEGIN ... PRIVATE KEY-----".
-            const line_end = std.mem.indexOfScalarPos(u8, window, i, '\n') orelse window.len;
-            const line = window[i..@min(line_end, i + 80)];
-            if (std.mem.indexOf(u8, line, "PRIVATE KEY-----") == null) {
-                from = i + begin.len;
-                continue;
-            }
-            from = overwriteAt(window, i, begin.len, pem_max, pemChar);
-            changed = true;
-        }
-        if (changed) try s.pwrite(h, window, at);
+        if (files.scrubWindow(buf[0..got], @min(got, chunk), tokens, &dirty)) try s.pwrite(h, buf[0..got], at);
     }
 }
 
@@ -547,4 +507,41 @@ test "a filesystem with an orphan file the scrub does not read is refused" {
     defer testing.allocator.free(d);
     std.mem.writeInt(u32, d[1024 + 0x64 ..][0..4], ext4.le32(d[1024..2048], 0x64) | 0x10000, .little);
     try testing.expectError(error.Feature, scrubbed(&sim, d, &.{"SILOTOKEN-"}));
+}
+
+/// A file of two blocks, 53 and 55, with block 54 between them another file's.
+fn twoBlockFile(d: []u8) !void {
+    image.writeInodeExtents(d, 26, 0x8180, 2 * block_size, 1, &.{ .{ 53, 1 }, .{ 55, 1 } }, 1);
+    image.setInodeUsed(d, 26, true);
+    for ([_]u64{ 53, 54, 55 }) |b| image.setBlockUsed(d, b, true);
+    try image.addEntry(d, image.root_block, 26, "chat.log", 1);
+    @memset(d[54 * block_size ..][0..block_size], 'x');
+}
+
+test "a token whose whole prefix ends one block and whose body starts another is overwritten" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    const d = try testImage();
+    defer testing.allocator.free(d);
+    try twoBlockFile(d);
+    @memcpy(d[54 * block_size - 10 ..][0..10], "SILOTOKEN-");
+    @memcpy(d[55 * block_size ..][0..12], "v1bodysecret");
+    const out = try scrubbed(&sim, d, &.{"SILOTOKEN-"});
+    try testing.expect(std.mem.indexOf(u8, out, "bodysecret") == null);
+}
+
+test "a private key across a file's blocks goes, and the text after it stays" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    const d = try testImage();
+    defer testing.allocator.free(d);
+    try twoBlockFile(d);
+    const key = "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAAkeybodyone+/\nAAAAkeybodytwo==\n-----END OPENSSH PRIVATE KEY-----\nKEEP THIS TEXT";
+    const split = 40;
+    @memcpy(d[54 * block_size - split ..][0..split], key[0..split]);
+    @memcpy(d[55 * block_size ..][0 .. key.len - split], key[split..]);
+    const out = try scrubbed(&sim, d, &.{"SILOTOKEN-"});
+    try testing.expect(std.mem.indexOf(u8, out, "keybodyone") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "keybodytwo") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "KEEP THIS TEXT") != null);
 }
