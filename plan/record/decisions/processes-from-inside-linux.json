@@ -6,5 +6,6 @@
     "linux-vm-engine",
     "file-changes-from-outside"
   ],
-  "verdict": "take"
+  "verdict": "take",
+  "replaced_by": "processes-from-inside-linux-v2"
 }
