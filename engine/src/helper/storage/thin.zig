@@ -35,27 +35,41 @@ pub fn drop(store: *delta.Store, id: u64) Error!void {
         if (id == newest and store.openId() != null) return error.Newest;
     }
     var found = false;
-    var older: ?u64 = null;
-    for (chain.deltaIds()) |d| {
-        if (d == id) found = true;
-        if (d < id) older = d;
-    }
+    for (chain.deltaIds()) |d| found = found or d == id;
     // Removed already by a drop that stopped after its unlink: its folder flush is made again.
-    var nb: [io_mod.name_max]u8 = undefined;
     if (!found) {
+        var nb: [io_mod.name_max]u8 = undefined;
         try s.unlinkIfThere(chain_mod.data_name(&nb, id));
         return s.syncDir();
     }
-    // A base between the older delta and j ends the older one's segment: it reads its own base.
+    try fold(store, &chain, id);
+    try s.syncDir();
+}
+
+/// The delta that checkpoint `id`'s older neighbour in its segment reads: the newest delta older
+/// than `id` with no base between them, or null.
+fn olderInSegment(chain: *const chain_mod.Chain, id: u64) ?u64 {
+    var older: ?u64 = null;
+    for (chain.deltaIds()) |d| {
+        if (d < id) older = d;
+    }
+    // A base between the older delta and `id` ends the older one's segment: it reads its own base.
     if (older) |o| {
         for (chain.baseIds()) |b| {
             if (b >= o and b < id) older = null;
         }
     }
-    if (older) |o| try mergeInto(store, o, id);
+    return older;
+}
+
+/// Folds delta `id` into the older delta of its segment and removes it, the folder not yet
+/// flushed: every older checkpoint reads as before. With no older delta, nothing reads it.
+pub fn fold(store: *delta.Store, chain: *const chain_mod.Chain, id: u64) delta.Error!void {
+    const s = store.s;
+    var nb: [io_mod.name_max]u8 = undefined;
+    if (olderInSegment(chain, id)) |o| try mergeInto(store, o, id);
     try s.unlink(chain_mod.idx_name(&nb, id));
     try s.unlinkIfThere(chain_mod.data_name(&nb, id));
-    try s.syncDir();
 }
 
 /// The batch number a merge of checkpoint `id` gives the entries it appends. A merge run again
@@ -67,7 +81,7 @@ fn mergeTag(id: u64) u32 {
     return 0x8000_0000 | @as(u32, @truncate(id & 0x7FFF_FFFF));
 }
 
-fn mergeInto(store: *delta.Store, older: u64, id: u64) Error!void {
+fn mergeInto(store: *delta.Store, older: u64, id: u64) delta.Error!void {
     const s = store.s;
     var nb: [io_mod.name_max]u8 = undefined;
     const odata = try s.open(chain_mod.data_name(&nb, older));

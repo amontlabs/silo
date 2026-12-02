@@ -22,6 +22,7 @@ const io_mod = @import("io.zig");
 const index = @import("index.zig");
 const chain_mod = @import("chain.zig");
 const crc = @import("crc.zig");
+const thin = @import("thin.zig");
 
 const StorageIo = io_mod.StorageIo;
 const Handle = io_mod.Handle;
@@ -135,17 +136,18 @@ pub const Store = struct {
     /// The deltas made, laid over and removed since the store opened: what a crash test reads.
     copies: u64 = 0,
 
-    /// Opens the store of the folder after a start or a crash: removes data with no index, an
-    /// index with no data, and every empty delta of a checkpoint the engine does not keep; flushes
-    /// every delta before the guest starts (`HRestart`); and reopens the newest delta of the last
-    /// segment as the open one, its copies read back from the entries that read whole. A
-    /// restore's marker and a fork's leftovers are settled first by `storage.startup`.
+    /// Opens the store of the folder after a start or a crash: removes data with no index and an
+    /// index with no data; flushes every delta before the guest starts (`HRestart`); folds every
+    /// delta of a moment the engine does not keep into the older delta of its segment and removes
+    /// it; and reopens the newest delta of the last segment as the open one, its copies read back
+    /// from the entries that read whole. A restore's marker and a fork's leftovers are settled
+    /// first by `storage.startup`.
     ///
-    /// An empty delta of a kept checkpoint stays: a drop of the next checkpoint merges into it,
-    /// and laying the next one's blocks over an older delta would change this checkpoint. An empty
-    /// delta of a moment never taken goes, newest or not: no block changed in its time, so the
-    /// older delta reopened holds the same bytes for every block it is yet to copy, and the moment
-    /// can be made again.
+    /// A delta the engine does not keep is a moment never taken, or a checkpoint being dropped.
+    /// Its copies are what the older checkpoints read on through it, so they go to the older
+    /// delta, as a drop merges; the moment can then be made again, and no delta of it is left to
+    /// fill the chain. A kept checkpoint's delta stays, empty or not: a drop of the next one merges
+    /// into it.
     pub fn init(gpa: std.mem.Allocator, s: StorageIo, planted: Planted, known: Known) Error!Store {
         const disk = try s.open(chain_mod.disk_name);
         errdefer s.close(disk);
@@ -156,8 +158,6 @@ pub const Store = struct {
         var store: Store = .{ .gpa = gpa, .s = s, .planted = planted, .disk = disk, .disk_blocks = disk_blocks };
         try store.removeOrphanData();
         var chain = try chain_mod.Chain.load(s);
-        var done = try std.DynamicBitSetUnmanaged.initEmpty(gpa, @intCast(disk_blocks));
-        defer done.deinit(gpa);
         var removed = false;
         for (chain.deltaIds()) |id| {
             var nb: [io_mod.name_max]u8 = undefined;
@@ -176,13 +176,17 @@ pub const Store = struct {
             defer s.close(idx);
             try s.fullsync(data);
             try s.fullsync(idx);
-            const whole = try chain_mod.applyOne(s, idx, data, disk_blocks, &done, .none, planted.skip_crc, null);
-            done.unsetAll();
-            if (whole == 0 and !known.keeps(id)) {
-                try s.unlink(chain_mod.idx_name(&nb, id));
-                try s.unlink(chain_mod.data_name(&nb, id));
-                removed = true;
-            }
+        }
+        // Every delta of a moment the engine does not keep goes, newest first, its copies folded
+        // into the older delta of its segment for the checkpoints that read on through it.
+        chain = try chain_mod.Chain.load(s);
+        var i = chain.delta_count;
+        while (i > 0) {
+            i -= 1;
+            const id = chain.deltas[i];
+            if (known.keeps(id)) continue;
+            try thin.fold(&store, &chain, id);
+            removed = true;
         }
         if (removed) try s.syncDir();
         chain = try chain_mod.Chain.load(s);
@@ -643,7 +647,7 @@ test "moments only move forward, and a moment copies the change in flight" {
     try testing.expectEqualSlices(u8, before, image);
 }
 
-test "a store reopened after a crash keeps its copies and removes empty links" {
+test "a store reopened after a crash keeps its copies and removes the empty delta of a dropped checkpoint" {
     var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
     defer sim.deinit();
     try testDisk(&sim, 4);
@@ -659,7 +663,8 @@ test "a store reopened after a crash keeps its copies and removes empty links" {
         sim.crashAs(.lose_all);
     }
     sim.restart();
-    var store = try Store.init(testing.allocator, sim.storage(), .{}, .{});
+    // Checkpoint 1 was dropped since: its empty delta goes.
+    var store = try Store.init(testing.allocator, sim.storage(), .{}, .{ .kept = &.{2} });
     defer store.deinit();
     try testing.expectEqual(@as(?u64, 2), store.openId());
     var nb: [io_mod.name_max]u8 = undefined;
@@ -749,4 +754,34 @@ test "after a flush of the disk drops its pages, no moment is taken until the he
     store.unpause();
     try testing.expectEqual(@as(usize, 0), (try store.flushDisk()).len);
     try testing.expectError(error.DiskUnsure, store.moment(3));
+}
+
+test "a moment never taken that holds copies is folded into the older delta at the start" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    try testDisk(&sim, 4);
+    var one: []u8 = undefined;
+    {
+        var store = try Store.init(testing.allocator, sim.storage(), .{}, .{});
+        defer store.deinit();
+        try store.moment(1);
+        _ = try store.flushDisk();
+        one = try testing.allocator.dupe(u8, sim.contents(chain_mod.disk_name).?);
+        try store.moment(2);
+        _ = try store.submit(1, .write, 0, block_size);
+        try store.flushBatch();
+        try store.land(1, &@as([block_size]u8, @splat(0x55)));
+        // The disk's flush lands; the helper dies before it reports moment 2 taken.
+        try sim.storage().fullsync(store.disk);
+    }
+    defer testing.allocator.free(one);
+    sim.crashAs(.lose_all);
+    sim.restart();
+    var store = try Store.init(testing.allocator, sim.storage(), .{}, .{ .kept = &.{1} });
+    defer store.deinit();
+    const image = try chain_mod.readImage(testing.allocator, sim.storage(), 1, 4, false);
+    defer testing.allocator.free(image);
+    try testing.expectEqualSlices(u8, one, image);
+    try store.moment(2);
+    try testing.expectEqualSlices(u64, &.{2}, try store.flushDisk());
 }
