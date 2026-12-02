@@ -369,7 +369,7 @@ pub const Recording = struct {
                         .operation_started => |e| blk: {
                             // An operation that takes a checkpoint: its moment is now.
                             if (!catching_up) switch (e.kind) {
-                                .create_checkpoint, .restore_checkpoint => self.holdPendingCut(c),
+                                .create_checkpoint, .restore_checkpoint => self.holdPendingCut(c, e.op),
                                 .drop, .setup, .start, .stop, .pause, .@"resume", .set_mode, .allow_host, .revoke_host => {},
                                 .attach_secret, .detach_secret, .delete_secret, .fork, .open_link, .open_port, .close_port => {},
                             };
@@ -377,8 +377,12 @@ pub const Recording = struct {
                         },
                         // An operation over, its checkpoint's line written or never to be, and a
                         // computer gone: what was held for them is given back.
-                        .operation_finished, .computer_dropped => blk: {
-                            self.releasePendingCut(c);
+                        .operation_finished => |e| blk: {
+                            self.releasePendingCut(c, e.op);
+                            break :blk &.{};
+                        },
+                        .computer_dropped => blk: {
+                            self.releasePendingCut(c, null);
                             break :blk &.{};
                         },
                         .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .network_mode, .host_allowed, .host_revoked, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed => &.{},
@@ -430,7 +434,7 @@ pub const Recording = struct {
     }
 
     /// Keeps the cutoffs of `computer`'s sources now, for its next checkpoint's line.
-    fn holdPendingCut(self: *Recording, computer: u64) void {
+    fn holdPendingCut(self: *Recording, computer: u64, op: api.OperationId) void {
         const sc = self.counts.get(computer) orelse return;
         var slot: ?*PendingCut = null;
         for (&self.pending_cuts) |*p| {
@@ -442,13 +446,18 @@ pub const Recording = struct {
         }
         const p = slot orelse return;
         p.computer = computer;
+        p.op = op;
         p.len = sc.counts.cutoffs(&p.cuts).len;
     }
 
-    fn releasePendingCut(self: *Recording, computer: u64) void {
-        for (&self.pending_cuts) |*p| if (p.computer == computer) {
+    /// Gives back what was held for `computer`: for the operation `op` alone, or, with null,
+    /// whatever was held, as when the computer is dropped.
+    fn releasePendingCut(self: *Recording, computer: u64, op: ?api.OperationId) void {
+        for (&self.pending_cuts) |*p| {
+            if (p.computer != computer) continue;
+            if (op) |o| if (p.op != o) continue;
             p.* = .{};
-        };
+        }
     }
 
     /// The cutoffs kept for `computer`'s checkpoint, copied into `buf`, and given up.
@@ -575,6 +584,8 @@ pub const Recording = struct {
 
 const PendingCut = struct {
     computer: u64 = 0,
+    /// The operation that took them: given back when it finishes, and when no other does.
+    op: api.OperationId = undefined,
     cuts: [recorder.counts.origins_max]recorder.counts.Cutoff = undefined,
     len: usize = 0,
 };

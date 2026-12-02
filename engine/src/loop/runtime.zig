@@ -1336,3 +1336,23 @@ test "cutoffs held for a checkpoint that failed, or for a computer dropped, are 
     try c.drive();
     try testing.expectEqual(@as(usize, 1), try countLines(c, main, "\"source_counts\":[{\"count\":1,\"last\":2}]"));
 }
+
+test "an operation that ends while a checkpoint is being taken leaves the checkpoint its cutoffs" {
+    const c = try testing.allocator.create(Caller);
+    defer testing.allocator.destroy(c);
+    try c.open();
+    defer c.close();
+    const main = try setupMain(c);
+    const counts = try c.rt.recording.countsFor(@backingInt(main));
+    const origin: recorder.counts.Origin = .{ .outside_fact = .boundary };
+    try counts.counts.hello(origin, 9, 1, null, 0);
+    try counts.counts.line(origin, 1, 1, "host_reached", "{\"host\":\"pypi.org\"}", 1);
+    try counts.counts.line(origin, 1, 2, "host_reached", "{\"host\":\"pypi.org\"}", 2);
+    // A host allowed, then a checkpoint asked for, both under way at once.
+    _ = try c.accepted(.{ .network = .{ .allow_host = .{ .computer = main, .host = try api.Host.init("pypi.org") } } });
+    _ = try c.accepted(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+    try counts.counts.line(origin, 1, 3, "host_reached", "{\"host\":\"pypi.org\"}", 3);
+    // The host's operation ends first.
+    try c.drive();
+    try testing.expectEqual(@as(usize, 1), try countLines(c, main, "\"source_counts\":[{\"count\":1,\"last\":2}]"));
+}
