@@ -320,6 +320,10 @@ pub fn holdsToken(bytes: []const u8, tokens: []const []const u8) bool {
 }
 
 const testing = std.testing;
+
+test {
+    _ = @import("scrub_fuzz_test.zig");
+}
 const image = @import("image.zig");
 
 test "the scrub replays the journal, punches free blocks and overwrites tokens" {
