@@ -2,9 +2,10 @@ import AppKit
 import SiloAppCore
 import SwiftUI
 
-// What Silo knows of an item sets how it looks (`kinds-look-different`). Every view takes the
-// rail, the badge and the text cue of a kind from `EpistemicVisualSpec` through this file, so a
-// report, an opinion or a gap is never drawn as a fact (`never-shown-as-a-fact`).
+// What Silo knows of an item sets how it looks (`kinds-look-different`). Every rail, in SwiftUI
+// or in an AppKit cell, takes its shapes from `EpistemicRailGeometry` and its color from
+// `Palette.railSwatch`, so a report, an opinion or a gap is never drawn as a fact
+// (`never-shown-as-a-fact`).
 
 extension Palette {
     /// The color of the rail of one item. An alert turns a fact or a report crimson. An opinion
@@ -14,22 +15,16 @@ extension Palette {
         switch kind {
         case .fact: swatch(alert ? .crimson : .factRail)
         case .report: swatch(alert ? .crimson : .reportRail)
-        case .opinion: swatch(.opinion)
+        case .opinion: swatch(.opinionRail)
         case .gap: swatch(.amber)
         }
     }
-
-    func railColor(_ kind: EpistemicKind, alert: Bool = false) -> Color {
-        railSwatch(kind, alert: alert).color
-    }
-
-    func nsRailColor(_ kind: EpistemicKind, alert: Bool = false) -> NSColor {
-        railSwatch(kind, alert: alert).nsColor
-    }
 }
 
-/// The geometry of a rail, shared by the SwiftUI view and by AppKit cells that draw it. Every
-/// rail is symmetric top to bottom, so it reads the same in a flipped view.
+/// The geometry of a rail, shared by the SwiftUI rail and by AppKit cells that draw it: a solid
+/// line for a fact, a dotted one for a report, a diamond on a faint stem for an opinion, and a
+/// line broken in its middle for a gap. Each differs by shape as well as by color. Every rail is
+/// symmetric top to bottom, so it reads the same in a flipped view; y runs down from the top.
 enum EpistemicRailGeometry {
     /// The column the rail sits in.
     static let width: CGFloat = 12
@@ -42,24 +37,48 @@ enum EpistemicRailGeometry {
     /// The diamond of an opinion, corner to corner, and the stroke it is drawn with.
     static let diamondSize: CGFloat = 6
     static let diamondStroke: CGFloat = 1.25
-    /// The line above and below the diamond, and the clear space it leaves around it.
-    static let stemWidth: CGFloat = 1.5
+    /// The line above and below the diamond, its share of the rail's color, and the clear space
+    /// it leaves around the diamond.
+    static let stemWidth: CGFloat = 1
+    static let stemOpacity: Double = 0.35
     static let stemGap: CGFloat = 2.5
 
     /// The clear break in the middle of a gap's rail.
     static let gapBreak: CGFloat = 8
 
+    /// What to draw for one rail: rectangles to fill in the rail's color, stems to fill at
+    /// `stemOpacity` of it, and a diamond to stroke at `diamondStroke` with a miter join.
+    struct Shapes: Equatable {
+        var fills: [CGRect] = []
+        var stems: [CGRect] = []
+        var diamond: CGPath?
+    }
+
+    static func shapes(_ kind: EpistemicKind, height: CGFloat) -> Shapes {
+        shapes(EpistemicVisualSpec.of(kind).railStyle, height: height)
+    }
+
+    static func shapes(_ style: RailStyle, height: CGFloat) -> Shapes {
+        switch style {
+        case .solid: Shapes(fills: [lineRect(height: height)])
+        case .dotted: Shapes(fills: dotRects(height: height))
+        case .amberGap: Shapes(fills: gapRects(height: height))
+        case .diamond: Shapes(stems: stemRects(height: height), diamond: diamondPath(height: height))
+        }
+    }
+
     /// The solid rail of a fact, full height so that rows join.
     static func lineRect(height: CGFloat) -> CGRect {
-        CGRect(x: (width - lineWidth) / 2, y: 0, width: lineWidth, height: height)
+        CGRect(x: (width - lineWidth) / 2, y: 0, width: lineWidth, height: max(0, height))
     }
 
     /// The rail of a gap: a line broken in its middle, as the record is. Its two pieces run to
-    /// both ends, so it never reads as the solid line of a fact, whatever the colors.
+    /// both ends, so it never reads as the solid line of a fact, whatever the colors. A rail too
+    /// short to hold the break keeps one dot at each end and still never closes.
     static func gapRects(height: CGFloat) -> [CGRect] {
-        let piece = (height - gapBreak) / 2
-        guard piece > 0 else { return [] }
         let x = (width - lineWidth) / 2
+        let piece = max((height - gapBreak) / 2, min(dotSize, height / 3))
+        guard piece > 0 else { return [] }
         return [
             CGRect(x: x, y: 0, width: lineWidth, height: piece),
             CGRect(x: x, y: height - piece, width: lineWidth, height: piece),
@@ -73,7 +92,7 @@ enum EpistemicRailGeometry {
         let leftover = height - CGFloat(count) * dotPitch
         let top = ((leftover + dotPitch - dotSize) / 2).rounded()
         return (0..<count).map { index in
-            CGRect(x: (width - lineWidth) / 2, y: top + CGFloat(index) * dotPitch, width: lineWidth, height: dotSize)
+            CGRect(x: (width - dotSize) / 2, y: top + CGFloat(index) * dotPitch, width: dotSize, height: dotSize)
         }
     }
 
@@ -84,11 +103,11 @@ enum EpistemicRailGeometry {
         return CGPoint(x: width / 2, y: height / 2)
     }
 
-    /// The outline of the diamond, to stroke at `diamondStroke` with a miter join.
-    static func diamondPath(height: CGFloat) -> CGPath {
-        let path = CGMutablePath()
-        guard let center = diamondCenter(height: height) else { return path }
+    /// The outline of the diamond. `nil` on a rail too short to hold it.
+    static func diamondPath(height: CGFloat) -> CGPath? {
+        guard let center = diamondCenter(height: height) else { return nil }
         let half = diamondSize / 2
+        let path = CGMutablePath()
         path.move(to: CGPoint(x: center.x, y: center.y - half))
         path.addLine(to: CGPoint(x: center.x + half, y: center.y))
         path.addLine(to: CGPoint(x: center.x, y: center.y + half))
@@ -108,11 +127,26 @@ enum EpistemicRailGeometry {
             CGRect(x: x, y: center.y + reach, width: stemWidth, height: height - center.y - reach),
         ].filter { $0.height > 0 }
     }
+
+    /// Draws one rail into the current AppKit graphics context, for cells that are not SwiftUI.
+    static func draw(_ style: RailStyle, color: NSColor, in bounds: NSRect) {
+        let shapes = shapes(style, height: bounds.height)
+        color.setFill()
+        for rect in shapes.fills { NSBezierPath(rect: rect.offsetBy(dx: bounds.minX, dy: bounds.minY)).fill() }
+        color.withAlphaComponent(color.alphaComponent * stemOpacity).setFill()
+        for rect in shapes.stems { NSBezierPath(rect: rect.offsetBy(dx: bounds.minX, dy: bounds.minY)).fill() }
+        if let diamond = shapes.diamond {
+            let path = NSBezierPath(cgPath: diamond)
+            path.transform(using: AffineTransform(translationByX: bounds.minX, byY: bounds.minY))
+            path.lineWidth = diamondStroke
+            path.lineJoinStyle = .miter
+            color.setStroke()
+            path.stroke()
+        }
+    }
 }
 
-/// The 12pt rail at the start of an item, drawn from the kind's `RailStyle`: a solid line for a
-/// fact, a dotted line for a report, an indigo diamond on its stem for an opinion, and an amber
-/// line broken in its middle for a gap. Each differs by shape as well as by color. It fills the
+/// The 12pt rail at the start of an item, drawn from `EpistemicRailGeometry`. It fills the
 /// height it is given.
 struct EpistemicRail: View {
     let kind: EpistemicKind
@@ -122,34 +156,20 @@ struct EpistemicRail: View {
 
     var body: some View {
         let spec = EpistemicVisualSpec.of(kind)
-        let color = palette.railColor(kind, alert: alert)
-        let stem = palette.opinionRail
-
+        let color = palette.railSwatch(kind, alert: alert).color
         Canvas { context, size in
-            switch spec.railStyle {
-            case .solid:
-                context.fill(Path(EpistemicRailGeometry.lineRect(height: size.height)), with: .color(color))
-            case .amberGap:
-                for rect in EpistemicRailGeometry.gapRects(height: size.height) {
-                    context.fill(Path(rect), with: .color(color))
-                }
-            case .dotted:
-                for rect in EpistemicRailGeometry.dotRects(height: size.height) {
-                    context.fill(Path(rect), with: .color(color))
-                }
-            case .diamond:
-                for rect in EpistemicRailGeometry.stemRects(height: size.height) {
-                    context.fill(Path(rect), with: .color(stem))
-                }
+            let shapes = EpistemicRailGeometry.shapes(spec.railStyle, height: size.height)
+            for rect in shapes.fills { context.fill(Path(rect), with: .color(color)) }
+            for rect in shapes.stems {
+                context.fill(Path(rect), with: .color(color.opacity(EpistemicRailGeometry.stemOpacity)))
+            }
+            if let diamond = shapes.diamond {
                 context.stroke(
-                    Path(EpistemicRailGeometry.diamondPath(height: size.height)),
-                    with: .color(color),
-                    style: StrokeStyle(lineWidth: EpistemicRailGeometry.diamondStroke, lineJoin: .miter)
-                )
+                    Path(diamond), with: .color(color),
+                    style: StrokeStyle(lineWidth: EpistemicRailGeometry.diamondStroke, lineJoin: .miter))
             }
         }
         .frame(width: EpistemicRailGeometry.width)
-        .frame(maxHeight: .infinity)
         .help(spec.accessibilityPrefix)
         .accessibilityHidden(true)
     }
@@ -190,6 +210,7 @@ struct EpistemicItem<Content: View>: View {
         let spec = EpistemicVisualSpec.of(kind)
         HStack(alignment: .center, spacing: 6) {
             EpistemicRail(kind: kind, alert: alert)
+                .frame(maxHeight: .infinity)
             content
                 .italic(spec.usesItalicText)
                 .frame(maxWidth: .infinity, alignment: .leading)

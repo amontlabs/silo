@@ -5,97 +5,9 @@ import SwiftUI
 
 // MARK: - Rails
 
-/// The rail beside every item, one per kind (`kinds-look-different`): a fact is a solid line, a
-/// report a dotted one, an opinion an indigo diamond on a faint stem, a gap an amber line. The
-/// SwiftUI and AppKit rails draw from these same shapes.
-enum WorkspaceRail {
-    static let width: CGFloat = 12
-    static let lineWidth: CGFloat = 2
-    static let dotSize: CGFloat = 2
-    /// On 24pt rows the dots of one row continue into the next at the same pitch.
-    static let dotPitch: CGFloat = 6
-    static let diamondSize: CGFloat = 6
-    static let diamondStroke: CGFloat = 1.25
-    static let stemWidth: CGFloat = 1
-    static let stemOpacity: Double = 0.35
-    static let stemGap: CGFloat = 2.5
-
-    /// Rectangles to fill and, for an opinion, the diamond to stroke; y runs down from the top.
-    struct Shapes {
-        var fills: [CGRect] = []
-        var faintFills: [CGRect] = []
-        var diamond: CGPath?
-    }
-
-    static func shapes(_ style: RailStyle, height: CGFloat) -> Shapes {
-        var out = Shapes()
-        switch style {
-        case .solid, .amberGap:
-            out.fills = [CGRect(x: (width - lineWidth) / 2, y: 0, width: lineWidth, height: height)]
-        case .dotted:
-            let count = Int((height / dotPitch).rounded(.down))
-            let top = ((height - CGFloat(count) * dotPitch + dotPitch - dotSize) / 2).rounded()
-            out.fills = (0..<max(count, 0)).map {
-                CGRect(x: (width - dotSize) / 2, y: top + CGFloat($0) * dotPitch, width: dotSize, height: dotSize)
-            }
-        case .diamond:
-            guard height >= diamondSize + 2 * diamondStroke else { return out }
-            let center = CGPoint(x: width / 2, y: height / 2)
-            let half = diamondSize / 2
-            let path = CGMutablePath()
-            path.move(to: CGPoint(x: center.x, y: center.y - half))
-            path.addLine(to: CGPoint(x: center.x + half, y: center.y))
-            path.addLine(to: CGPoint(x: center.x, y: center.y + half))
-            path.addLine(to: CGPoint(x: center.x - half, y: center.y))
-            path.closeSubpath()
-            out.diamond = path
-            let reach = half + stemGap
-            let x = (width - stemWidth) / 2
-            out.faintFills = [
-                CGRect(x: x, y: 0, width: stemWidth, height: max(0, center.y - reach)),
-                CGRect(x: x, y: center.y + reach, width: stemWidth, height: max(0, height - center.y - reach)),
-            ]
-        }
-        return out
-    }
-}
-
-extension Palette {
-    /// The rail's color: crimson only on a fact or a report that failed or was denied. An
-    /// opinion is never crimson, and a gap is always amber.
-    func workspaceRailSwatch(_ kind: EpistemicKind, alert: Bool) -> Swatch {
-        switch kind {
-        case .fact: alert ? swatch(.crimson) : swatch(.factRail)
-        case .report: alert ? swatch(.crimson) : swatch(.reportRail)
-        case .opinion: swatch(.opinionRail)
-        case .gap: swatch(.amber)
-        }
-    }
-}
-
-/// The rail of one item, in SwiftUI.
-struct WorkspaceRailMark: View {
-    let kind: EpistemicKind
-    let alert: Bool
-
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        let spec = EpistemicVisualSpec.of(kind)
-        let color = palette.workspaceRailSwatch(kind, alert: alert).color
-        Canvas { context, size in
-            let shapes = WorkspaceRail.shapes(spec.railStyle, height: size.height)
-            for rect in shapes.fills { context.fill(Path(rect), with: .color(color)) }
-            for rect in shapes.faintFills { context.fill(Path(rect), with: .color(color.opacity(WorkspaceRail.stemOpacity))) }
-            if let diamond = shapes.diamond {
-                context.stroke(Path(diamond), with: .color(color), style: StrokeStyle(lineWidth: WorkspaceRail.diamondStroke, lineJoin: .miter))
-            }
-        }
-        .frame(width: WorkspaceRail.width)
-        .help(spec.accessibilityPrefix)
-        .accessibilityHidden(true)
-    }
-}
+/// The names the workspace's views give the shared rail of `EpistemicRail.swift`.
+typealias WorkspaceRail = EpistemicRailGeometry
+typealias WorkspaceRailMark = EpistemicRail
 
 /// The badge of a kind that is not a fact: `UNVERIFIED REPORT`, `OPINION`, `RECORD GAP`.
 struct WorkspaceKindBadge: View {
@@ -324,6 +236,11 @@ struct FlightRecorderView: View {
         VStack(spacing: 0) {
             RecorderSubBar(store: store, computerId: computerId, pill: $pill, search: $search, counts: model.counts, state: span.state)
             Hairline()
+            if log != nil, let error = span.state?.error {
+                RecordStaleBand(error: error) {
+                    Task { await store.loadRecords(computer: computerId, full: true) }
+                }
+            }
             WorkspaceSpanNotices(span: span)
             GeometryReader { geo in
                 let available = geo.size.height
@@ -637,6 +554,43 @@ struct RecorderModel: Sendable {
 
 // MARK: Sub-bar
 
+/// The band under the sub-bar when reading the record again failed and the lines kept are from
+/// the last read that worked: it says so, gives the error, and offers to read again.
+private struct RecordStaleBand: View {
+    let error: SiloError
+    let retry: @MainActor () -> Void
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(palette.crimsonText)
+                    .frame(width: EpistemicRailGeometry.width)
+                    .accessibilityHidden(true)
+                Text("Lines from the last read.")
+                    .font(.silo(.small, weight: .medium))
+                    .foregroundStyle(palette.ink)
+                    .layoutPriority(1)
+                Text(error.userMessage)
+                    .font(.silo(.small))
+                    .foregroundStyle(palette.ink2)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 8)
+                ActionButton(title: "Try again", role: .secondary, size: .compact, action: retry)
+            }
+            .padding(.horizontal, WorkspaceMetrics.gutter)
+            .frame(minHeight: Metrics.rowHeight + 4)
+            .background(palette.crimsonWash)
+            Hairline()
+        }
+        .accessibilityElement(children: .contain)
+    }
+}
+
 private struct RecorderSubBar: View {
     let store: SiloStore
     let computerId: UInt64
@@ -662,13 +616,6 @@ private struct RecorderSubBar: View {
                     .foregroundStyle(palette.ink3)
                     .help("Showing the newest \(RecordLog.capacity) lines")
                     .accessibilityLabel("Showing the newest \(RecordLog.capacity) lines")
-            }
-            if state?.value != nil, let error = state?.error {
-                Image(systemName: "exclamationmark.triangle")
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(palette.crimsonText)
-                    .help(error.userMessage)
-                    .accessibilityLabel(error.userMessage)
             }
             SiloTextField(placeholder: "Search", text: $search, compact: true, symbol: "magnifyingglass", clearable: true)
                 .frame(width: 168)
@@ -737,7 +684,7 @@ private struct RecordInspector: View {
         let cache = InspectorRenderCache.of(row, palette: palette)
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                WorkspaceRailMark(kind: row.kind, alert: alert)
+                EpistemicRail(kind: row.kind, alert: alert)
                     .frame(height: 20)
                 Text(spec.accessibilityPrefix)
                     .font(.silo(.small, weight: .semibold))
@@ -1428,7 +1375,7 @@ private final class RecorderCellView: NSView {
 
     func configure(_ item: RecorderModel.DisplayRow, palette: Palette) {
         let kind = item.kind
-        rail.set(style: item.railStyle, color: palette.workspaceRailSwatch(kind, alert: item.isAlert).nsColor, tip: item.railTip)
+        rail.set(style: item.railStyle, color: palette.railSwatch(kind, alert: item.isAlert).nsColor, tip: item.railTip)
 
         timeField.stringValue = item.clock
         timeField.textColor = palette.nsInk2
@@ -1476,8 +1423,8 @@ private final class RecorderCellView: NSView {
         super.layout()
         let height = bounds.height
         let gutter = WorkspaceMetrics.gutter
-        rail.frame = NSRect(x: gutter, y: 0, width: WorkspaceRail.width, height: height)
-        var x = gutter + WorkspaceRail.width + 4
+        rail.frame = NSRect(x: gutter, y: 0, width: EpistemicRailGeometry.width, height: height)
+        var x = gutter + EpistemicRailGeometry.width + 4
         place(timeField, x: x, width: Self.timeWidth)
         x += Self.timeWidth + Self.gap
         place(tagField, x: x, width: Self.tagWidth)
@@ -1506,7 +1453,7 @@ private final class RecorderTextField: NSTextField {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
-/// The rail of one row, drawn from `WorkspaceRail`.
+/// The rail of one row, drawn from `EpistemicRailGeometry`.
 private final class RecorderRailView: NSView {
     private var style: RailStyle?
     private var color: NSColor = .clear
@@ -1525,18 +1472,7 @@ private final class RecorderRailView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard let style else { return }
-        let shapes = WorkspaceRail.shapes(style, height: bounds.height)
-        color.setFill()
-        for rect in shapes.fills { NSBezierPath(rect: rect).fill() }
-        color.withAlphaComponent(color.alphaComponent * WorkspaceRail.stemOpacity).setFill()
-        for rect in shapes.faintFills { NSBezierPath(rect: rect).fill() }
-        if let diamond = shapes.diamond {
-            let path = NSBezierPath(cgPath: diamond)
-            path.lineWidth = WorkspaceRail.diamondStroke
-            path.lineJoinStyle = .miter
-            color.setStroke()
-            path.stroke()
-        }
+        EpistemicRailGeometry.draw(style, color: color, in: bounds)
     }
 }
 
