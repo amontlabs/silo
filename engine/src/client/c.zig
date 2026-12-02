@@ -973,8 +973,9 @@ fn optI64(v: SiloOptI64) ?i64 {
 
 /// Every matching line, page after page, as JSON lines. A limit of 0 is asked of the engine
 /// like any other: it answers with no line, and still names a computer it does not hold or a
-/// record that does not read.
-pub export fn silo_record_query(h: SiloClient, computer: u64, since_ns: SiloOptI64, until_ns: SiloOptI64, kinds: SiloOptU64, is: i32, limit: SiloOptU32, out: ?*SiloBuf) SiloStatus {
+/// record that does not read. `after_seq` starts the pages after that line, so a reader that
+/// holds a record up to one line reads only the lines past it, whatever their times say.
+pub export fn silo_record_query(h: SiloClient, computer: u64, since_ns: SiloOptI64, until_ns: SiloOptI64, kinds: SiloOptU64, is: i32, limit: SiloOptU32, after_seq: SiloOptU64, out: ?*SiloBuf) SiloStatus {
     const o = out orelse return invalidArg("out is NULL");
     o.* = empty_buf;
     var st: SiloStatus = undefined;
@@ -992,7 +993,7 @@ pub export fn silo_record_query(h: SiloClient, computer: u64, since_ns: SiloOptI
         .kinds = if (kinds.present) kinds.value else null,
         .is = which,
         .limit = if (limit.present) limit.value else null,
-        .after_seq = null,
+        .after_seq = if (after_seq.present) after_seq.value else null,
     };
     var pages = client_mod.RecordPages.init(&e.client.reads, query);
     defer pages.deinit();

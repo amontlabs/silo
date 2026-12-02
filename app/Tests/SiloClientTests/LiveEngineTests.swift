@@ -137,6 +137,15 @@ extension FFI {
                 #expect(try line.engineEvent() != nil)
             }
             #expect(try client.recordQuery(RecordQuery(computer: computer, limit: 1)).count == 1)
+            // After a line, the lines past it by seq; after 0, every line; after the last, none.
+            let firstSeq = try #require(lines.first?.seq)
+            let lastSeq = try #require(lines.last?.seq)
+            let seqs = lines.map(\.seq)
+            #expect(try client.recordQuery(RecordQuery(computer: computer, afterSeq: firstSeq)).map(\.seq) == Array(seqs.dropFirst()))
+            #expect(try client.recordQuery(RecordQuery(computer: computer, afterSeq: 0)).map(\.seq) == seqs)
+            #expect(try client.recordQuery(RecordQuery(computer: computer, afterSeq: lastSeq)).isEmpty)
+            #expect(try client.recordQuery(RecordQuery(computer: computer, afterSeq: lastSeq + 100)).isEmpty)
+            #expect(try client.recordQuery(RecordQuery(computer: computer, limit: 1, afterSeq: firstSeq)).map(\.seq) == Array(seqs.dropFirst().prefix(1)))
             _ = try client.recordQuery(RecordQuery(computer: computer, kinds: [.gap, .report], filter: .reports))
             #expect(try client.recordHead(computer: computer).seq == lines.last?.seq)
             #expect(try client.recordVerify(computer: computer).ok)

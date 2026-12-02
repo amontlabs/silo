@@ -56,10 +56,14 @@ public struct RecordQuery: Hashable, Sendable {
     public var filter: RecordFilter
     /// nil is no limit; 0 is no line.
     public var limit: UInt32?
+    /// Only the lines whose seq is past this one; nil is from the first line. A reader that
+    /// holds a record up to one line reads the rest with it: seq only grows, while the wall
+    /// clock that stamps each line's time can step back.
+    public var afterSeq: UInt64?
 
     public init(
         computer: UInt64?, sinceNs: Int64? = nil, untilNs: Int64? = nil, kinds: Set<RecordQueryKind>? = nil,
-        filter: RecordFilter = .all, limit: UInt32? = nil
+        filter: RecordFilter = .all, limit: UInt32? = nil, afterSeq: UInt64? = nil
     ) {
         self.computer = computer
         self.sinceNs = sinceNs
@@ -67,6 +71,7 @@ public struct RecordQuery: Hashable, Sendable {
         self.kinds = kinds
         self.filter = filter
         self.limit = limit
+        self.afterSeq = afterSeq
     }
 
     var kindBits: UInt64? {

@@ -352,6 +352,21 @@ extension SiloE2ETests {
                 #expect(Array(jsonlLines.dropFirst().prefix(bundleLines.count)) == bundleLines)
                 #expect(jsonlLines.last?.contains(#""kind":"diffs""#) == true)
                 #expect(markdown.contains("\n## Record\n\n```jsonl\n" + bundleRecord + "```\n"))
+
+                // A read that goes on from the lines held brings the line written since, after
+                // the last one held, and every line stays held once, in order.
+                #expect(try env.command("record \(main) report agent_note " + #"{"text":"e2e-after-held"}"#) == "ok")
+                var later: [RecordLine] = []
+                let laterDeadline = ContinuousClock.now + .seconds(10)
+                repeat {
+                    #expect(await store.loadRecords(computer: main))
+                    later = store.recordsByComputer[main]?.value?.lines ?? []
+                    if later.contains(where: { $0.raw.contains("e2e-after-held") }) { break }
+                    try await Task.sleep(for: .milliseconds(50))
+                } while ContinuousClock.now < laterDeadline
+                #expect(later.contains { $0.raw.contains("e2e-after-held") })
+                #expect(later.map(\.seq) == later.indices.map { UInt64($0 + 1) })
+                #expect(Array(later.prefix(lines.count)) == lines)
                 #expect(env.errorToasts.isEmpty)
             }
         }

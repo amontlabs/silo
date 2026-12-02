@@ -300,7 +300,8 @@ public struct RecordLog: Equatable, Sendable {
         lines = merged
     }
 
-    public var lastTimeNs: Int64? { lines.last?.timeNs }
+    /// The seq of the last line held: a read that goes on from here asks for the lines past it.
+    public var lastSeq: UInt64? { lines.last?.seq }
 }
 
 /// How each operation of one history ended, as `follow` said: the most recent `capacity`.

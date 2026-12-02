@@ -278,9 +278,11 @@ SiloStatus silo_ports_close(SiloClient client, uint64_t port, SiloAccepted *out)
 
 /* record. computer 0 reads the engine's own record, which holds every event. */
 /* Every matching line, page after page, as stored, one per line. kinds not present is every
- * kind; is is a SiloRecordIs; a limit of 0 is no line. */
+ * kind; is is a SiloRecordIs; a limit of 0 is no line. after_seq present is only the lines whose
+ * seq is past it: a reader that holds the lines up to one seq reads the rest with it, whatever
+ * the times of the lines, since the wall clock can step back while seq never does. */
 SiloStatus silo_record_query(SiloClient client, uint64_t computer, SiloOptI64 since_ns, SiloOptI64 until_ns, SiloOptU64 kinds,
-                             int32_t is, SiloOptU32 limit, SiloBuf *out_jsonl);
+                             int32_t is, SiloOptU32 limit, SiloOptU64 after_seq, SiloBuf *out_jsonl);
 SiloStatus silo_record_head(SiloClient client, uint64_t computer, SiloBuf *out_json);
 SiloStatus silo_record_verify(SiloClient client, uint64_t computer, SiloBuf *out_json);
 
