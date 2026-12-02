@@ -238,6 +238,9 @@ pub const Options = struct {
     /// The driver answers each effect by the action and the effect alone, the same however many
     /// times the action is done again after a stop: a run with stops answers as one without.
     keyed_answers: bool = false,
+    /// A fault planted in the check of receipts, to show it catches a receipt that leaves out
+    /// the line saying the computer went back to a checkpoint. Never set but by its test.
+    drop_restore_notice: bool = false,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -667,25 +670,40 @@ pub const World = struct {
                 w.fail(.receipts_follow_lineage, "the record of computer {d} does not read: {t}", .{ id, err });
                 return;
             };
+            // The model: the lines each checkpoint taken holds as its own, read in the order the
+            // record holds them, whatever parent its line names. A checkpoint holds the lines
+            // since the checkpoint before it, or since the line that says the computer went back,
+            // with that line. The lines of a source's count are cut by numbers, and left out.
             var head: ?u64 = null;
+            var stretch: std.ArrayList(u64) = .empty;
+            var own: std.AutoHashMapUnmanaged(u64, []const u64) = .empty;
             for (lines) |*l| {
-                if (!l.is_fact or !std.mem.eql(u8, l.kind, "computer_checkpoint")) continue;
-                const cp = receipts.intField(l.object, "checkpoint") orelse continue;
+                const is_cp = l.is_fact and std.mem.eql(u8, l.kind, "computer_checkpoint");
+                const cp = if (is_cp) receipts.intField(l.object, "checkpoint") else null;
+                if (cp == null) {
+                    if (receipts.countedOf(l) == null) stretch.append(arena, l.seq) catch @panic("out of memory");
+                    continue;
+                }
                 const taken = if (l.object.get("taken")) |v| v == .bool and v.bool else false;
                 if (!taken) {
                     head = cp;
+                    stretch.clearRetainingCapacity();
+                    stretch.append(arena, l.seq) catch @panic("out of memory");
                     continue;
                 }
-                if (head) |h| if (l.object.get("parent")) |v| {
-                    const named: ?u64 = switch (v) {
+                // Once the computer stands on a checkpoint, the next names it as its parent.
+                if (head) |h| {
+                    const named: ?u64 = if (l.object.get("parent")) |v| switch (v) {
                         .integer => |n| @intCast(n),
                         else => null,
-                    };
+                    } else null;
                     if (named != h) {
-                        w.fail(.receipts_follow_lineage, "checkpoint {d} of computer {d} names {?d} as its parent, and the computer stood on {d}", .{ cp, id, named, h });
+                        w.fail(.receipts_follow_lineage, "checkpoint {d} of computer {d} names {?d} as its parent, and the computer stood on {d}", .{ cp.?, id, named, h });
                         return;
                     }
-                };
+                }
+                stretch.append(arena, l.seq) catch @panic("out of memory");
+                own.put(arena, cp.?, stretch.toOwnedSlice(arena) catch @panic("out of memory")) catch @panic("out of memory");
                 head = cp;
             }
             const causal = receipts.causalMarks(arena, lines) catch {
@@ -699,6 +717,31 @@ pub const World = struct {
                     w.fail(.receipts_follow_lineage, "the receipt ending at checkpoint {d} of computer {d}: {t}", .{ c.mark.checkpoint, id, err });
                     return;
                 };
+                const r_lines: []const receipts.Line = if (w.opts.drop_restore_notice) blk: {
+                    var kept: std.ArrayList(receipts.Line) = .empty;
+                    for (r.lines) |*l| {
+                        const notice = std.mem.eql(u8, l.kind, "computer_checkpoint") and !(if (l.object.get("taken")) |v| v == .bool and v.bool else false);
+                        if (!notice) kept.append(arena, l.*) catch @panic("out of memory");
+                    }
+                    break :blk kept.items;
+                } else r.lines;
+                // `CausalSpanExact`: the lines it holds, but a source's, are those the model
+                // says the checkpoint holds as its own.
+                if (own.get(c.mark.checkpoint)) |want| {
+                    var at: usize = 0;
+                    for (r_lines) |*l| {
+                        if (receipts.countedOf(l) != null) continue;
+                        if (at == want.len or want[at] != l.seq) {
+                            w.fail(.receipts_follow_lineage, "the receipt ending at checkpoint {d} of computer {d} holds line {d}, which the checkpoint does not hold as its own", .{ c.mark.checkpoint, id, l.seq });
+                            return;
+                        }
+                        at += 1;
+                    }
+                    if (at != want.len) {
+                        w.fail(.receipts_follow_lineage, "the receipt ending at checkpoint {d} of computer {d} leaves out line {d}", .{ c.mark.checkpoint, id, want[at] });
+                        return;
+                    }
+                }
                 // `EndingAtExact`: it ends with the checkpoint's own line.
                 if (r.lines.len == 0 or r.lines[r.lines.len - 1].object.get("checkpoint") == null or receipts.intField(r.lines[r.lines.len - 1].object, "checkpoint") != c.mark.checkpoint) {
                     w.fail(.receipts_follow_lineage, "the receipt ending at checkpoint {d} does not end with its line", .{c.mark.checkpoint});
@@ -1087,7 +1130,10 @@ pub const World = struct {
                 w.src_acked = @max(w.src_acked, a.last);
             },
             .ended => {},
+            // The count is no longer open: what it acknowledged must be in the record before the
+            // source forgets it and opens another.
             .stale => {
+                if (w.proc) |p| w.checkAckedLines(p);
                 w.src_count = null;
                 w.src_sent = 0;
                 w.src_acked = 0;
@@ -2488,4 +2534,10 @@ test "an add whose slot is lost, then another secret under its number, deleted: 
     const st = w.proc.?.state();
     try testing.expectEqual(@as(usize, 0), st.secrets.len);
     for (st.links.constSlice()) |*l| for (w.forms) |fs| for (fs) |f| try testing.expect(std.mem.indexOf(u8, l.url.slice(), f) == null);
+}
+
+test "the check of receipts catches a receipt that leaves out the line saying its computer went back" {
+    var stats: Stats = .{};
+    const v = (try runScenario(testing.allocator, .{ .seed = 1, .drop_restore_notice = true }, null, null, &stats)) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(Property.receipts_follow_lineage, v.property);
 }
