@@ -1,0 +1,4 @@
+{"fault": "free blocks punched without replaying the journal", "tokens_left": ["V1 byte 6353728, block 1551, in use"]}
+{"fault": "data=journal, journal replayed and not punched", "tokens_left": ["V1 byte 6120256, block 1494, journal block 978", "V2 byte 6153024, block 1502, journal block 986"]}
+{"fault": "one free block marked in use after the scrub", "check": ["group 0: the block bitmap is not what the walk found"]}
+{"fault": "one block of a file punched", "check": "clean", "same_files_as_main": false}
