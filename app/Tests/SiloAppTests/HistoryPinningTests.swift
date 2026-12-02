@@ -16,7 +16,7 @@ import Testing
     /// Sets up one stopped computer through the store.
     func computer(_ h: Harness, _ name: String) async throws -> UInt64 {
         h.engine.autoFinish = true
-        await h.store.perform(.setUpComputer(name: name, networkMode: .open))
+        await h.store.submitAnswered(.setUpComputer(name: name, networkMode: .open))
         h.engine.autoFinish = false
         try await h.converge("setup of \(name)")
         return try #require(h.store.projection?.computers.first { $0.name == name }?.id)
@@ -40,16 +40,16 @@ import Testing
         let (before, now, c) = try await rebuilt(h)
         let calls = h.engine.locked { h.engine.clientCalls }
 
-        #expect(await h.store.perform(.drop(computer: c), history: before) == nil)
-        #expect(await h.store.perform(.allowHost(computer: c, host: "api.example.com"), history: before) == nil)
+        #expect(await h.store.submitAnswered(.drop(computer: c), history: before) == nil)
+        #expect(await h.store.submitAnswered(.allowHost(computer: c, host: "api.example.com"), history: before) == nil)
         #expect(h.engine.locked { h.engine.clientCalls } == calls, "a call of the history before reached the engine")
         #expect(h.store.toasts.items.filter { $0.message == UserText.otherHistory }.count == 2)
-        #expect(h.store.pendingActions.isEmpty)
+        #expect(h.store.actions.isEmpty)
 
         // In the history shown it is sent; one that names no number is sent in any.
         h.engine.autoFinish = true
-        #expect(await h.store.perform(.stop(computer: c), history: now) != nil)
-        #expect(await h.store.perform(.setUpComputer(name: "made-anew", networkMode: .open), history: before) != nil)
+        #expect(await h.store.submitAnswered(.stop(computer: c), history: now) != nil)
+        #expect(await h.store.submitAnswered(.setUpComputer(name: "made-anew", networkMode: .open), history: before) != nil)
         h.engine.autoFinish = false
         try await h.converge("the new computer")
         #expect(h.store.projection?.computers.contains { $0.name == "made-anew" } == true)
@@ -62,7 +62,7 @@ import Testing
         let (before, _, c) = try await rebuilt(h)
         let calls = h.engine.locked { h.engine.clientCalls }
         let revert = HistoryRevertAction(history: before, call: .setNetworkMode(computer: c, mode: .limited))
-        #expect(await h.store.performRevert(revert) == nil)
+        #expect(await h.store.submitRevertAnswered(revert) == nil)
         #expect(h.engine.locked { h.engine.clientCalls } == calls)
         await h.stop()
     }
@@ -107,7 +107,7 @@ import Testing
         .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         .appendingPathComponent("Sources/SiloAppUI")
 
-    /// Every call of `perform`, `exportReceipt` and `exportReceiptBetween` in the views names
+    /// Every call of `submit`, `exportReceipt` and `exportReceiptBetween` in the views names
     /// the history it was asked in. A call spread over several lines is read to its end.
     @Test func everyViewPassesTheHistoryItWasDrawnIn() throws {
         let files = try #require(FileManager.default.enumerator(at: Self.views, includingPropertiesForKeys: nil))
@@ -115,7 +115,7 @@ import Testing
         var missing: [String] = []
         for case let url as URL in files where url.pathExtension == "swift" {
             let text = try String(contentsOf: url, encoding: .utf8)
-            for call in ["store.perform(", "store.exportReceipt(", "store.exportReceiptBetween("] {
+            for call in ["store.submit(", "store.exportReceipt(", "store.exportReceiptBetween("] {
                 var from = text.startIndex
                 while let r = text.range(of: call, range: from..<text.endIndex) {
                     calls += 1

@@ -13,9 +13,6 @@ struct OverviewHistoryView: View {
     /// Only entries of these computers, when any is picked.
     let computers: Set<UInt64>
 
-    /// Held here, not in the rows: a lazy list makes and drops rows as they scroll.
-    @State private var reverts = HistoryRevertTracker()
-
     @Environment(\.palette) private var palette
 
     var body: some View {
@@ -31,7 +28,7 @@ struct OverviewHistoryView: View {
                 ScrollView(.vertical) {
                     LazyVStack(spacing: 0) {
                         ForEach(entries) { entry in
-                            HistoryRow(store: store, entry: entry, reverts: reverts)
+                            HistoryRow(store: store, entry: entry)
                         }
                     }
                     .padding(.bottom, 24)
@@ -126,7 +123,6 @@ private enum HistoryLayout {
 private struct HistoryRow: View {
     let store: SiloStore
     let entry: HistoryEntry
-    let reverts: HistoryRevertTracker
 
     @State private var hovering = false
 
@@ -168,7 +164,7 @@ private struct HistoryRow: View {
             .frame(maxWidth: .infinity, alignment: .leading)
 
             if let revert = entry.revert {
-                RevertButton(store: store, entry: entry.id, revert: revert, reverts: reverts)
+                RevertButton(store: store, revert: revert)
             }
         }
         .padding(.leading, OverviewLayout.gutter - HistoryLayout.railWidth / 2)
@@ -239,28 +235,25 @@ private struct HistoryRow: View {
 // MARK: - Revert
 
 /// The way back for one entry. It says exactly what it will ask the engine before it asks, and
-/// stays busy while the store holds the action pending; what changed shows only once the
+/// is busy while the store holds an action under way on the key it acts on, whoever sent it:
+/// the workspace's controls of the same key show the same. What changed shows only once the
 /// engine's state does.
 private struct RevertButton: View {
     let store: SiloStore
-    let entry: String
     let revert: HistoryRevertAction
-    let reverts: HistoryRevertTracker
 
     @State private var confirming = false
+    /// The revert this button sent, while its confirmation is open.
+    @State private var mine: Submission?
 
     @Environment(\.palette) private var palette
 
-    /// The revert this entry asked for: on its way, or the store's pending action it became.
-    private var busy: Bool {
-        if reverts.sending.contains(entry) { return true }
-        guard let action = reverts.actions[entry] else { return false }
-        return store.pendingActions.contains { $0.id == action }
-    }
-
     var body: some View {
-        let busy = busy
+        let kind = revert.action.kind
+        let busy = store.actions[revert.action.key] != nil
+        let sent = store.sent(mine)
         ActionButton(title: revert.title, role: .secondary, size: .compact, isBusy: busy) {
+            mine = nil
             confirming = true
         }
         .disabled(!store.connectionState.isLive && !busy)
@@ -270,20 +263,39 @@ private struct RevertButton: View {
                     .font(.silo(.body, weight: .medium))
                     .foregroundStyle(palette.ink)
                     .fixedSize(horizontal: false, vertical: true)
+                if let consequence = kind.consequence {
+                    Text(consequence)
+                        .font(.silo(.small))
+                        .foregroundStyle(palette.ink2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let text = sent?.text {
+                    Text(text)
+                        .font(.silo(.small))
+                        .foregroundStyle(palette.crimsonText)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 HStack(spacing: 8) {
                     Spacer(minLength: 0)
                     ActionButton(title: "Cancel", role: .secondary, size: .compact) {
                         confirming = false
                     }
                     .keyboardShortcut(.cancelAction)
-                    ActionButton(title: revert.title, role: .primary, size: .compact, isBusy: busy) {
-                        run()
+                    ActionButton(title: revert.title, role: kind.isDestructive ? .destructive : .primary, size: .compact, isBusy: busy) {
+                        guard !busy else { return }
+                        mine = store.submitRevert(revert)
                     }
+                    .disabled(!store.connectionState.isLive && !busy)
                 }
             }
             .padding(12)
             .frame(width: 300)
             .overviewPopoverSurface()
+        }
+        // The popover closes once the engine took the revert; anything else leaves it open and
+        // says why.
+        .onChange(of: sent?.wasTaken == true) { _, taken in
+            if taken { confirming = false }
         }
     }
 
@@ -301,27 +313,7 @@ private struct RevertButton: View {
         case .setNetworkMode(let c, let mode):
             "Set the network of \(name(c)) back to \(mode.title.lowercased())?"
         case .detachSecret(let s, let c):
-            "Take secret \(store.projection?.secrets.first { $0.id == s }?.name ?? "#\(s)") back from \(name(c))?"
+            "Detach secret \(store.projection?.secrets.first { $0.id == s }?.name ?? "#\(s)") from \(name(c))?"
         }
     }
-
-    private func run() {
-        guard !busy else { return }
-        reverts.sending.insert(entry)
-        Task {
-            let id = await store.performRevert(revert)
-            reverts.sending.remove(entry)
-            reverts.actions[entry] = id
-            confirming = false
-        }
-    }
-}
-
-/// The reverts History asked for, by entry: those on their way, and the store's pending action
-/// each became.
-@MainActor
-@Observable
-final class HistoryRevertTracker {
-    var sending: Set<String> = []
-    var actions: [String: UInt64] = [:]
 }

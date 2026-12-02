@@ -571,9 +571,9 @@ func scratchFolder() throws -> URL {
         try await until("live") { store.connectionState == .live && store.projection == engine.currentProjection }
 
         let value = SecretBytes(copying: Array(planted.utf8))
-        await store.perform(.addSecret(name: "github", allowedHosts: ["api.github.com"], value: value))
+        await store.submitAnswered(.addSecret(name: "github", allowedHosts: ["api.github.com"], value: value))
         #expect(value.isWiped)
-        await store.perform(.setUpComputer(name: "dev-box", networkMode: .open))
+        await store.submitAnswered(.setUpComputer(name: "dev-box", networkMode: .open))
         try await until("computer") { store.projection?.computers.isEmpty == false }
         store.overviewMode = .history
         if let c = store.projection?.computers.first?.id { store.openComputer(c) }

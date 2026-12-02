@@ -233,10 +233,21 @@ public struct ActionStates: Equatable, Sendable {
 
 extension ActionKey {
     /// The computer the key names, if any: what a trace says of an action besides its kind.
-    var computer: UInt64? {
+    public var computer: UInt64? {
         switch self {
         case .computer(let c), .networkMode(let c), .host(let c, _), .attachment(_, let c), .newPort(let c, _): c
         case .newComputer, .newSecret, .secret, .link, .port: nil
+        }
+    }
+
+    /// The name, host or number the key names besides its computer, as a person reads it.
+    public var subject: String? {
+        switch self {
+        case .newComputer(let name), .newSecret(let name): name
+        case .host(_, let host): host
+        case .newPort(_, let port): "\(port)"
+        case .port(let p): "#\(p)"
+        case .computer, .networkMode, .attachment, .secret, .link: nil
         }
     }
 }

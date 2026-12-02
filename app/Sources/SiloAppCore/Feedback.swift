@@ -122,8 +122,6 @@ public struct ToastItem: Hashable, Sendable, Identifiable {
     public let kind: Kind
     public let message: String
     public let detail: CopyableDetail?
-    /// What a button on the notice does, if it has one.
-    public let action: HistoryRevertAction?
 }
 
 /// The notices shown, newest last, at most `capacity`.
@@ -136,13 +134,10 @@ public struct ToastQueue: Equatable, Sendable {
     public init() {}
 
     @discardableResult
-    public mutating func push(
-        _ kind: ToastItem.Kind, _ message: String, detail: ToastItem.CopyableDetail? = nil,
-        action: HistoryRevertAction? = nil
-    ) -> UInt64 {
+    public mutating func push(_ kind: ToastItem.Kind, _ message: String, detail: ToastItem.CopyableDetail? = nil) -> UInt64 {
         let id = nextId
         nextId += 1
-        items.append(ToastItem(id: id, kind: kind, message: message, detail: detail, action: action))
+        items.append(ToastItem(id: id, kind: kind, message: message, detail: detail))
         if items.count > Self.capacity { items.removeFirst(items.count - Self.capacity) }
         return id
     }

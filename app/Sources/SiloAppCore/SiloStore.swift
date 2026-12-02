@@ -232,10 +232,6 @@ public final class SiloStore {
     /// as a call wipes the value once it returned. An action that passes the same
     /// `SecretBytes` while another holds it is not started, and leaves the value to that call.
     @ObservationIgnored private var secretOwners: [ObjectIdentifier: ActionID] = [:]
-    // TEMP-COMPAT: remove in Stage 2 UI migration. What `pendingActions` shows of each action
-    // under way, and the task that takes each call's answer, which `perform` waits for.
-    @ObservationIgnored private var summaries: [ActionID: ActionSummary] = [:]
-    @ObservationIgnored private var callTasks: [ActionID: Task<Void, Never>] = [:]
     /// History's builds: how many were asked for, the newest asked for that landed, the one
     /// running, and a number a new history raises, so a build of the history before lands nothing.
     @ObservationIgnored private var historyAsked: UInt64 = 0
@@ -654,7 +650,8 @@ public final class SiloStore {
     /// the same number names another thing.
     ///
     /// When it sends nothing because no connection is live, or because of the history, it says
-    /// so in a notice, as `perform` did; an action under way on the key is the views' to show.
+    /// so in a notice; an action under way on the key, or a secret's value another queued call
+    /// holds, is the views' to show.
     @discardableResult
     public func submit(_ action: UserAction, history shownIn: String? = nil) -> Submission {
         let kind = action.kind
@@ -687,7 +684,6 @@ public final class SiloStore {
         lastActionId += 1
         let id = ActionID(value: lastActionId)
         actions.start(ActionUnderWay(id: id, key: key, kind: kind, connectionId: c.id, phase: .sending))
-        summaries[id] = action.summary
         traceAction("store.action.start", id, kind, key)
         let client = c.client
         let call = c.calls.enqueue(.action) { () throws(SiloError) -> ActionAnswer in
@@ -704,9 +700,8 @@ public final class SiloStore {
         queued = true
         if let secret { secretOwners[secret] = id }
         let connection = c.id
-        callTasks[id] = spawn {
+        spawn {
             let answer = await call.value
-            self.callTasks[id] = nil
             // The call wiped the value: it is no one's now.
             if let secret { self.secretOwners[secret] = nil }
             self.callReturned(id, answer, connection: connection)
@@ -723,63 +718,6 @@ public final class SiloStore {
             return .notStarted(.otherHistory)
         }
         return submit(revert.action, history: revert.history)
-    }
-
-    // TEMP-COMPAT: remove in Stage 2 UI migration, with `PendingAction`, `ActionSummary`,
-    // `ActionOutcome`, `summaries` and `callTasks`.
-    /// Every action under way, oldest first, as the views read them before `actions`.
-    public var pendingActions: [PendingAction] {
-        actions.underWay.compactMap { action in
-            guard let summary = summaries[action.id] else { return nil }
-            let phase: PendingAction.Phase = switch action.phase {
-            case .sending: .sending
-            case .waitingOp(let op, _, _): .waitingOp(op)
-            case .waitingState: .waitingState
-            case .unknownOutcome(let lostAfter): .unknownOutcome(connection: lostAfter)
-            }
-            return PendingAction(id: action.id.value, summary: summary, phase: phase)
-        }
-    }
-
-    // TEMP-COMPAT: remove in Stage 2 UI migration.
-    /// How action `id` stands, as the views read it before `actions`: nil for an id never given,
-    /// or one too old to be kept.
-    public func actionOutcome(for id: UInt64) -> ActionOutcome? {
-        switch actions[ActionID(value: id)] {
-        case nil:
-            return nil
-        case .underWay(let action):
-            return action.isUnknown ? .unknown : .pending
-        case .ended(let ended):
-            switch ended.end {
-            case .done: return .succeeded
-            case .refused(let error): return .failed(error)
-            case .failed(let code): return .failed(.failed(code, message: code.engineName ?? ""))
-            case .unknown: return .unknown
-            }
-        }
-    }
-
-    // TEMP-COMPAT: remove in Stage 2 UI migration.
-    /// `submit`, then waits until the engine answered the call. Returns the action's id, nil
-    /// when it was not sent.
-    @discardableResult
-    public func perform(_ action: UserAction, history shownIn: String? = nil) async -> UInt64? {
-        await callAnswered(submit(action, history: shownIn))
-    }
-
-    // TEMP-COMPAT: remove in Stage 2 UI migration.
-    /// `submitRevert`, then waits until the engine answered the call.
-    @discardableResult
-    public func performRevert(_ revert: HistoryRevertAction) async -> UInt64? {
-        await callAnswered(submitRevert(revert))
-    }
-
-    // TEMP-COMPAT: remove in Stage 2 UI migration.
-    private func callAnswered(_ submission: Submission) async -> UInt64? {
-        guard case .started(let id) = submission else { return nil }
-        await callTasks[id]?.value
-        return id.value
     }
 
     private struct ActionAnswer: Sendable {
@@ -906,7 +844,6 @@ public final class SiloStore {
     /// unknown end the person was not told of yet, which the caller says: one whose outcome
     /// became unknown was told then (`UserText.outcomeUnknown`).
     private func actionEnded(_ ended: ActionEnded, from phase: ActionPhase) -> Bool {
-        summaries[ended.id] = nil
         traceAction("store.action.end", ended.id, ended.kind, ended.key, ["end": Self.traceName(ended.end)])
         switch ended.end {
         case .done(let accepted):
@@ -1729,7 +1666,7 @@ extension SiloStore: EngineSessionDelegate {
         abandonAll()
     }
 
-    func sessionLive(_ connection: EngineConnection, snapshot: SiloProjection, ticket: UInt64) {
+    func sessionLive(_ connection: EngineConnection, snapshot: SiloProjection) {
         // Reads of any other connection are dropped before this one is shown.
         if phase.connection?.id != connection.id { abandonAll() }
         epoch += 1
@@ -1758,7 +1695,7 @@ extension SiloStore: EngineSessionDelegate {
     /// shown one by one. Whether the engine said `whole` settles no action: such a state may
     /// stop short of an acceptance, so an action ends only on its event number.
     func sessionResynced(
-        connection id: UInt64, snapshot: SiloProjection, whole: Bool, ticket: UInt64, events: [EventRecord]
+        connection id: UInt64, snapshot: SiloProjection, whole: Bool, events: [EventRecord]
     ) {
         guard let c = phase.connection, c.id == id, let p = projection, snapshot.history == p.history,
               snapshot.seq >= p.seq

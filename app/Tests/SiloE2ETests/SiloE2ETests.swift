@@ -69,7 +69,7 @@ extension SiloE2ETests {
                 let shown = ShownStates(store)
                 try await env.actFails(.setUpComputer(name: "e2e-local", networkMode: .limited), with: .driverFailed, "set up e2e-local")
                 try await env.waitUntil("e2e-local to be gone") { env.computer(named: "e2e-local") == nil }
-                #expect(store.pendingActions.isEmpty)
+                #expect(store.actions.isEmpty)
                 let states = shown.projections.compactMap { p in p.computers.first { $0.name == "e2e-local" }?.state }
                 #expect(states.allSatisfy { $0 == .settingUp }, "e2e-local was shown as \(states)")
                 #expect(shown.projections.last?.computers.contains { $0.name == "e2e-local" } == false)
@@ -98,13 +98,13 @@ extension SiloE2ETests {
                     if case .disconnected = store.connectionState { return true }
                     return false
                 }
-                #expect(await store.perform(.deleteSecret(secret: 1)) == nil)
+                #expect(await store.submitAnswered(.deleteSecret(secret: 1)) == nil)
 
                 try env.startEngine()
                 try await env.waitLive()
                 #expect(try env.projection.history == history)
                 #expect(try env.projection.secrets.map(\.name) == ["e2e-kept"])
-                #expect(store.pendingActions.isEmpty)
+                #expect(store.actions.isEmpty)
                 try env.expectSecretNowhere(value: "e2e-kept-value", name: "e2e-kept", "after the restart")
             }
         }

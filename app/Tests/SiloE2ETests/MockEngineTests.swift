@@ -46,7 +46,7 @@ extension SiloE2ETests {
                 let ssh = try #require(store.sshInfoByComputer[main])
                 #expect(ssh.unsupportedReason == SiloErrorCode.notSupportedInMvp.userMessage)
                 #expect(ssh.value == nil)
-                #expect(store.pendingActions.isEmpty)
+                #expect(store.actions.isEmpty)
             }
         }
 
@@ -190,14 +190,14 @@ extension SiloE2ETests {
                 let checkpointEntries = store.historyEntries.filter { $0.category == .checkpoint && $0.computer == main }
                 #expect(checkpointEntries.count == 2)
                 let revert = try #require(restore.revert)
-                let reverted = await store.performRevert(revert)
+                let reverted = await store.submitRevertAnswered(revert)
                 #expect(reverted != nil)
                 try await env.waitUntil("the revert to bring main back to the second checkpoint") {
-                    env.computer(main)?.lastCheckpoint == cp2 && store.pendingActions.isEmpty
+                    env.computer(main)?.lastCheckpoint == cp2 && store.actions.isEmpty
                 }
                 #expect(env.errorToasts.isEmpty)
                 // A revert offered in a history the engine no longer has is refused by the app.
-                #expect(await store.performRevert(HistoryRevertAction(history: String(repeating: "0", count: 32), call: revert.call)) == nil)
+                #expect(await store.submitRevertAnswered(HistoryRevertAction(history: String(repeating: "0", count: 32), call: revert.call)) == nil)
 
                 // Diffs come with a later feature: the app says so instead of showing none.
                 #expect(await store.loadDiff(DiffKey(computer: main, from: cp1, to: cp2)))
@@ -208,7 +208,7 @@ extension SiloE2ETests {
                 try await env.act(.drop(computer: fork.id), "drop the fork") { env.computer(fork.id) == nil }
                 // Computers are peers: the first one set up drops as any other does.
                 try await env.act(.drop(computer: main), "drop main") { env.computer(main) == nil }
-                #expect(store.pendingActions.isEmpty)
+                #expect(store.actions.isEmpty)
             }
         }
 
@@ -544,7 +544,7 @@ extension SiloE2ETests {
 
                     // Deleting it is read from the engine's own record as it happens.
                     let secret = try #require(store.projection?.secrets.first { $0.name == "e2e-early" })
-                    #expect(await store.perform(.deleteSecret(secret: secret.id)) != nil)
+                    #expect(await store.submitAnswered(.deleteSecret(secret: secret.id)) != nil)
                     try await env.waitUntil("History to list the delete") {
                         store.historyEntries.contains { $0.title == "Deleted secret e2e-early" } && !store.historyIsPartial
                     }
@@ -633,7 +633,7 @@ extension SiloE2ETests {
                 #expect(store.observedComputerNames == [rebuilt: "e2e-rebuilt"])
                 #expect(store.receiptsByQuery.isEmpty)
                 #expect(store.receiptDetailCache.count == 0)
-                #expect(store.pendingActions.isEmpty)
+                #expect(store.actions.isEmpty)
                 try await env.waitUntil("the new computer's checkpoints and record to be read") {
                     store.checkpointsByComputer[rebuilt]?.value != nil && store.recordsByComputer[rebuilt]?.value != nil
                 }
@@ -718,7 +718,7 @@ extension SiloE2ETests {
                     #expect(store.session.activeConnectionId == firstConnection)
 
                     // Both are asked in the old history, on the old handle, at once.
-                    async let started = store.perform(.start(computer: main))
+                    async let started = store.submitAnswered(.start(computer: main))
                     async let read = store.loadRecordHead(computer: main)
                     let (startId, kept) = await (started, read)
                     #expect(startId != nil, "the start was not sent")
@@ -740,14 +740,14 @@ extension SiloE2ETests {
                     }
                     #expect((store.session.activeConnectionId ?? 0) > (firstConnection ?? 0))
                     #expect(shown.contains(.resyncing(reason: .historyMismatch)))
-                    #expect(store.pendingActions.isEmpty)
+                    #expect(store.actions.isEmpty)
                     #expect(store.observedComputerNames == [rebuilt: "e2e-rebuilt"])
                     #expect(store.recordHeadByComputer[main] == nil, "a record head of the old history was kept")
                     #expect(store.projection?.computer(rebuilt)?.state == .stopped)
 
                     // Once it follows again, it acts in the new history as it did in the first.
                     gate.release()
-                    #expect(await store.perform(.start(computer: rebuilt)) != nil)
+                    #expect(await store.submitAnswered(.start(computer: rebuilt)) != nil)
                     try await env.waitUntil("e2e-rebuilt to run, as the second store shows it") {
                         store.projection?.computer(rebuilt)?.state == .running
                     }

@@ -359,21 +359,6 @@ public struct CompletedOps: Equatable, Sendable {
     }
 }
 
-// TEMP-COMPAT: remove in Stage 2 UI migration. What `SiloStore.actionOutcome(for:)` derives
-// from `SiloStore.actions` for the views.
-/// How an action the store sent ended, as far as the store knows.
-public enum ActionOutcome: Equatable, Sendable {
-    /// On its way, or waiting for the operation it started or for the state that holds it.
-    case pending
-    /// The engine carried it out, and the state shown holds it.
-    case succeeded
-    /// The engine or the library refused it, or its operation finished with this failure.
-    case failed(SiloError)
-    /// It may or may not have been carried out: the connection or the history went before
-    /// the store could tell.
-    case unknown
-}
-
 /// Which receipt a cached detail is.
 public enum ReceiptKey: Hashable, Sendable {
     case receipt(UInt64)

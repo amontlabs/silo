@@ -243,7 +243,7 @@ struct CheckpointSpineView: View {
     // MARK: Controls
 
     private var createButton: some View {
-        let pending = WorkspaceActions.isPending(store, .createCheckpoint, computer: computer.id)
+        let pending = store.underWay(.computer(computer.id), kind: .createCheckpoint) != nil
         return Button {
             showsCreate.toggle()
         } label: {
@@ -256,8 +256,8 @@ struct CheckpointSpineView: View {
         }
         .buttonStyle(ActionButtonStyle(role: .ghost, compact: true, iconOnly: true, isOn: showsCreate))
         .focusEffectDisabled()
-        .help("Save a checkpoint")
-        .accessibilityLabel("Save a checkpoint")
+        .help(UserAction.Kind.createCheckpoint.title)
+        .accessibilityLabel(UserAction.Kind.createCheckpoint.title)
         .accessibilityValue(pending ? "In progress" : "")
         .popover(isPresented: $showsCreate, arrowEdge: .bottom) {
             CreateCheckpointPopover(store: store, computer: computer) { showsCreate = false }
@@ -1137,48 +1137,48 @@ private struct CreateCheckpointPopover: View {
     let dismiss: () -> Void
 
     @State private var name = ""
-    @State private var sending = ActionSend<String?>.idle
-    @State private var refusal: String?
+    /// The checkpoint this popover asked for, until the name is edited again.
+    @State private var mine: Submission?
 
-    /// Busy while any checkpoint of this computer is being taken, from this popover or one that
+    /// Busy while a checkpoint of this computer is being taken, from this popover or one that
     /// has closed since.
     private var busy: Bool {
-        sending.isBusy(pending: store.pendingActions) || WorkspaceActions.isPending(store, .createCheckpoint, computer: computer.id)
+        store.sent(mine)?.isBusy == true || store.underWay(.computer(computer.id), kind: .createCheckpoint) != nil
     }
 
     var body: some View {
+        let sent = store.sent(mine)
         WorkspacePopover(width: 260) {
             WorkspacePopoverHeader("New checkpoint of \(computer.name)")
             SiloTextField(placeholder: "Name (optional)", text: $name, compact: true, focusOnAppear: true, onSubmit: create)
-                .disabled(sending.isBusy(pending: store.pendingActions))
+                .disabled(sent?.isBusy == true)
                 .padding(.horizontal, 6)
-            if let refusal {
-                WorkspaceNotice(symbol: "exclamationmark.triangle", text: refusal, tone: .alert)
+            if let text = sent?.text {
+                WorkspaceNotice(symbol: "exclamationmark.triangle", text: text, tone: .alert)
+            } else if !busy, !store.connectionState.isLive {
+                WorkspaceNotice(symbol: "bolt.horizontal", text: store.connectionState.userMessage)
             }
             HStack(spacing: 6) {
                 Spacer()
                 ActionButton(title: "Cancel", role: .ghost, size: .compact) { dismiss() }
                     .keyboardShortcut(.cancelAction)
-                ActionButton(title: "Save checkpoint", role: .primary, size: .compact, isBusy: busy, action: create)
+                ActionButton(title: UserAction.Kind.createCheckpoint.title, role: .primary, size: .compact, isBusy: busy, action: create)
+                    .disabled(!store.connectionState.isLive || (!busy && store.computerIsHeld(computer.id)))
             }
             .padding(6)
         }
-        .onActionEnd($sending, store: store) { end, _ in
-            if end == .succeeded {
-                name = ""
-                dismiss()
-            } else {
-                refusal = end.text
-            }
+        .onChange(of: sent?.isDone == true) { _, done in
+            guard done else { return }
+            name = ""
+            dismiss()
         }
+        .onChange(of: name) { if store.sent(mine)?.isBusy != true { mine = nil } }
     }
 
     private func create() {
-        guard !busy else { return }
-        refusal = nil
+        guard !busy, !store.computerIsHeld(computer.id) else { return }
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let checkpointName = trimmed.isEmpty ? nil : trimmed
-        ActionSend.run(
-            .createCheckpoint(computer: computer.id, name: checkpointName), asked: checkpointName, store: store, state: $sending)
+        mine = store.submit(
+            .createCheckpoint(computer: computer.id, name: trimmed.isEmpty ? nil : trimmed), history: store.projection?.history)
     }
 }

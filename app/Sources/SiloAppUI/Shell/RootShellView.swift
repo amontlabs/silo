@@ -152,51 +152,9 @@ extension SiloStore {
         }
     }
 
-    /// Whether an action of this kind waits for the engine, on `computer` when one is given.
-    func isPending(_ kind: ActionSummary.Kind, computer: UInt64? = nil) -> Bool {
-        pendingActions.contains { action in
-            action.summary.kind == kind && (computer == nil || action.summary.computer == computer)
-        }
-    }
-
-    /// Whether the pending action `id` has not resolved: on its way, waiting for its operation,
-    /// or with an outcome that is not known yet.
-    func isPendingAction(_ id: UInt64?) -> Bool {
-        guard let id else { return false }
-        return pendingActions.contains { $0.id == id }
-    }
-
     /// The name of a computer the engine's state holds or held in this history.
     func computerName(_ id: UInt64) -> String? {
         projection?.computer(id)?.name ?? observedComputerNames[id]
-    }
-}
-
-extension ActionSummary.Kind {
-    /// The action in a few words, as a person asked for it.
-    var title: String {
-        switch self {
-        case .setup: "Set up computer"
-        case .start: "Start"
-        case .stop: "Stop"
-        case .pause: "Pause"
-        case .resume: "Resume"
-        case .drop: "Drop"
-        case .setMode: "Change network mode"
-        case .allowHost: "Allow host"
-        case .revokeHost: "Revoke host"
-        case .addSecret: "Add secret"
-        case .attachSecret: "Attach secret"
-        case .detachSecret: "Detach secret"
-        case .deleteSecret: "Delete secret"
-        case .createCheckpoint: "Take checkpoint"
-        case .restoreCheckpoint: "Restore checkpoint"
-        case .fork: "Fork"
-        case .approveLink: "Open link in browser"
-        case .denyLink: "Deny link"
-        case .openPort: "Open port"
-        case .closePort: "Close port"
-        }
     }
 }
 
@@ -291,6 +249,8 @@ struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
             case .computer(let id):
                 if store.projection?.computer(id) != nil {
                     workspace(id) { shell.open(.secrets) }
+                        // Each computer's sheets, pickers and drafts are its own.
+                        .id(id)
                 } else {
                     overview { shell.open(.newComputer) }
                 }
@@ -767,8 +727,8 @@ private struct ShellBanners: View {
         .siloAnimation(Motion.select, value: unknown.isEmpty)
     }
 
-    private var unknown: [PendingAction] {
-        store.pendingActions.filter(\.isUnknown)
+    private var unknown: [ActionUnderWay] {
+        store.actions.underWay.filter(\.isUnknown)
     }
 
     /// A resync for an unknown outcome is already said by the band that names the action, so
@@ -778,10 +738,10 @@ private struct ShellBanners: View {
     }
 
     /// `Outcome unknown: Start on dev-box.`, naming the oldest such action and how many more.
-    static func unknownText(_ action: PendingAction, more: Int, store: SiloStore) -> String {
-        var what = action.summary.kind.title
-        if let subject = action.summary.subject { what += " \(subject)" }
-        if let computer = action.summary.computer {
+    static func unknownText(_ action: ActionUnderWay, more: Int, store: SiloStore) -> String {
+        var what = action.kind.title
+        if let subject = action.key.subject { what += " \(subject)" }
+        if let computer = action.key.computer {
             what += " on \(store.computerName(computer) ?? "computer \(computer)")"
         }
         let rest = more > 0 ? " and \(more) more" : ""

@@ -4,7 +4,7 @@ import SwiftUI
 
 // MARK: - Overview
 
-/// The first screen (`first-screen-branching-timeline`): the sign-ins that wait for the owner,
+/// The first screen (`first-screen-branching-timeline`): the links that wait for the owner,
 /// only while one waits, above the bar that switches between the timeline of every computer and
 /// History.
 struct OverviewContainerView: View {
@@ -104,7 +104,7 @@ final class OverviewGapIndex {
 // MARK: - Flags
 
 /// The computers the timeline flags, each with the first reason, in plain words. Every reason is
-/// an alert read from the engine: a sign-in that waits, a record that did not check, a gap in the
+/// an alert read from the engine: a link that waits, a record that did not check, a gap in the
 /// record, or an action whose outcome is unknown.
 struct OverviewFlags: Equatable {
     private(set) var reasons: [UInt64: String] = [:]
@@ -113,10 +113,10 @@ struct OverviewFlags: Equatable {
     init(store: SiloStore, gaps: OverviewGapIndex) {
         guard let p = store.projection else { return }
         let waiting = Set(p.links.map(\.computer))
-        let unknown = Set(store.pendingActions.filter(\.isUnknown).compactMap(\.summary.computer))
+        let unknown = Set(store.actions.underWay.filter(\.isUnknown).compactMap(\.key.computer))
         for c in p.computers {
             if waiting.contains(c.id) {
-                reasons[c.id] = "A sign-in waits"
+                reasons[c.id] = "A link waits"
             } else if store.recordVerifyByComputer[c.id]?.value?.ok == false {
                 reasons[c.id] = "The record did not check"
             } else if !gaps.gaps(c.id, in: store).isEmpty {
@@ -142,18 +142,6 @@ private struct OverviewAsksStrip: View {
     let store: SiloStore
     let links: [LinkRow]
 
-    /// The answer given to each link of the history shown. It holds until the link is gone from
-    /// the engine's state, the call failed, the action it became is no longer pending, or the
-    /// state is read again.
-    @State private var answers: [UInt64: Answer] = [:]
-
-    private struct Answer: Equatable {
-        let choice: OverviewAskRow.Choice
-        /// The call has returned.
-        var returned = false
-        /// The store's pending action the call became, while it is pending.
-        var action: UInt64?
-    }
     @State private var collapsed = false
 
     @Environment(\.palette) private var palette
@@ -175,20 +163,6 @@ private struct OverviewAsksStrip: View {
         .background(palette.plane)
         .clipped()
         .siloAnimation(Motion.select, value: collapsed)
-        .onChange(of: links.map(\.id)) { _, present in
-            answers = answers.filter { present.contains($0.key) }
-        }
-        .onChange(of: store.projection?.history) { answers = [:] }
-        // An answer whose action was pending is over once the store resolves it, whatever its
-        // outcome: a link still there can be answered again.
-        .onChange(of: store.pendingActions.map(\.id)) { _, pending in
-            answers = answers.filter { $0.value.action.map(pending.contains) ?? true }
-        }
-        // The state was read again: an answer already returned with nothing pending holds no
-        // longer; the state read says whether the link is still there.
-        .onChange(of: store.epoch) {
-            answers = answers.filter { !$0.value.returned || $0.value.action != nil }
-        }
     }
 
     private var header: some View {
@@ -200,7 +174,7 @@ private struct OverviewAsksStrip: View {
                     .fill(palette.amber)
                     .frame(width: 2, height: 14)
                     .accessibilityHidden(true)
-                Text(verbatim: links.count == 1 ? "1 sign-in waiting" : "\(links.count) sign-ins waiting")
+                Text(verbatim: links.count == 1 ? "1 link waiting" : "\(links.count) links waiting")
                     .font(.silo(.small, weight: .semibold))
                     .foregroundStyle(palette.amberText)
                 Spacer(minLength: 8)
@@ -215,56 +189,42 @@ private struct OverviewAsksStrip: View {
         }
         .buttonStyle(OverviewRowButtonStyle())
         .focusEffectDisabled()
-        .help(collapsed ? "Show waiting sign-ins" : "Hide waiting sign-ins")
+        .help(collapsed ? "Show waiting links" : "Hide waiting links")
         .accessibilityValue(collapsed ? "Hidden" : "Shown")
     }
 
     private var rows: some View {
         VStack(spacing: 0) {
             ForEach(links, id: \.id) { link in
-                OverviewAskRow(store: store, link: link, busy: answers[link.id]?.choice) { choice in
-                    answer(link.id, choice)
-                }
-            }
-        }
-    }
-
-    /// Sends the answer. The row stays busy until the engine's state no longer holds the link,
-    /// never only because the call returned: a denial ends without an operation, before the
-    /// state shows it. It frees the row at once when the call was not sent or failed.
-    private func answer(_ link: UInt64, _ choice: OverviewAskRow.Choice) {
-        guard answers[link] == nil else { return }
-        answers[link] = Answer(choice: choice)
-        let history = store.projection?.history
-        let mark = OverviewNoticeMark(store)
-        Task {
-            let id = switch choice {
-            case .open: await store.perform(.approveLink(link: link), history: history)
-            case .deny: await store.perform(.denyLink(link: link), history: history)
-            }
-            // Cleared meanwhile, or of another history: nothing to keep.
-            guard store.projection?.history == history, answers[link] != nil else { return }
-            let pending = id.flatMap { id in store.pendingActions.contains { $0.id == id } ? id : nil }
-            let gone = !(store.projection?.links.contains { $0.id == link } ?? false)
-            if id == nil || gone || (pending == nil && mark.failed(since: store)) {
-                answers[link] = nil
-            } else {
-                answers[link]?.returned = true
-                answers[link]?.action = pending
+                OverviewAskRow(store: store, link: link)
             }
         }
     }
 }
 
+/// The answer to one link as every view of it shows it, read from the store: which answer is
+/// under way, and why the last one was not done. The menu bar's row reads the same.
+struct LinkAnswer: Equatable {
+    /// The answer under way: approve or deny.
+    let underWay: UserAction.Kind?
+    /// Why the last answer was not done.
+    let problem: String?
+
+    @MainActor
+    init(store: SiloStore, link: UInt64) {
+        underWay = store.actions[.link(link)]?.kind
+        problem = store.lastProblem(.link(link))
+    }
+
+    /// Whether the buttons are off: an answer is under way, or nothing can be sent.
+    func isDisabled(live: Bool) -> Bool { underWay != nil || !live }
+}
+
 /// One link: which computer asked, where the link leads, the callback port it opens when one is
 /// asked, and the answer.
 struct OverviewAskRow: View {
-    enum Choice: Equatable { case open, deny }
-
     let store: SiloStore
     let link: LinkRow
-    let busy: Choice?
-    let answer: (Choice) -> Void
 
     @State private var hovering = false
 
@@ -277,6 +237,10 @@ struct OverviewAskRow: View {
     var body: some View {
         let live = store.connectionState.isLive
         let host = LinkHost.plain(of: link.url)
+        let answer = LinkAnswer(store: store, link: link.id)
+        // The history the row is drawn in: an answer clicked after the engine was rebuilt is
+        // not sent in the new history.
+        let history = store.projection?.history
 
         HStack(spacing: 10) {
             Rectangle()
@@ -294,14 +258,26 @@ struct OverviewAskRow: View {
                     .truncationMode(.middle)
                     .layoutPriority(1)
             }
-            Text(verbatim: link.url)
-                .font(.siloMono(.small))
-                .foregroundStyle(host == nil ? palette.ink : palette.ink2)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .textSelection(.enabled)
-                .frame(minWidth: 40, maxWidth: .infinity, alignment: .leading)
-                .help(link.url)
+            Group {
+                if let problem = answer.problem {
+                    // Why the last answer was not done, in place of the link it was about.
+                    Text(problem)
+                        .font(.silo(.small))
+                        .foregroundStyle(palette.crimsonText)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .help(problem)
+                } else {
+                    Text(verbatim: link.url)
+                        .font(.siloMono(.small))
+                        .foregroundStyle(host == nil ? palette.ink : palette.ink2)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                        .help(link.url)
+                }
+            }
+            .frame(minWidth: 40, maxWidth: .infinity, alignment: .leading)
             if let port = link.callbackPort {
                 StatusBadge(text: "localhost:\(port)", tone: .attention)
                     .help("Opens a one-shot callback port")
@@ -311,14 +287,14 @@ struct OverviewAskRow: View {
                 .foregroundStyle(palette.ink2)
                 .lineLimit(1)
                 .fixedSize()
-            ActionButton(title: "Deny", role: .secondary, size: .compact, isBusy: busy == .deny) {
-                answer(.deny)
+            ActionButton(title: "Deny", role: .secondary, size: .compact, isBusy: answer.underWay == .denyLink) {
+                store.submit(.denyLink(link: link.id), history: history)
             }
-            .disabled(!live || busy == .open)
-            ActionButton(title: "Open in browser", role: .amber, size: .compact, isBusy: busy == .open) {
-                answer(.open)
+            .disabled(answer.isDisabled(live: live))
+            ActionButton(title: "Open in browser", role: .amber, size: .compact, isBusy: answer.underWay == .approveLink) {
+                store.submit(.approveLink(link: link.id), history: history)
             }
-            .disabled(!live || busy == .deny)
+            .disabled(answer.isDisabled(live: live))
         }
         .padding(.horizontal, OverviewLayout.gutter)
         .frame(height: OverviewLayout.askRowHeight)
@@ -349,29 +325,6 @@ struct OverviewNameTag: View {
             .background(shape.fill(palette.hover))
             .overlay(shape.strokeBorder(palette.line, lineWidth: 1 / max(displayScale, 1)))
             .help(name)
-    }
-}
-
-// MARK: - Notices
-
-/// Where the store's notices stood before a call. The store tells a refused or failed call only
-/// by a notice, and notices are numbered in order, so a new one of warning or error since the
-/// mark says the call did not go through.
-@MainActor
-struct OverviewNoticeMark {
-    private let last: UInt64
-
-    init(_ store: SiloStore) {
-        last = store.toasts.items.map(\.id).max() ?? 0
-    }
-
-    func failed(since store: SiloStore) -> Bool {
-        failure(since: store) != nil
-    }
-
-    /// The newest warning or error notice since the mark: why the call did not go through.
-    func failure(since store: SiloStore) -> String? {
-        store.toasts.items.last { $0.id > last && ($0.kind == .error || $0.kind == .warning) }?.message
     }
 }
 

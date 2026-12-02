@@ -86,32 +86,6 @@ public enum UserAction: Sendable {
         }
     }
 
-    /// What the action is, without any value it carries: what a pending action keeps.
-    public var summary: ActionSummary {
-        switch self {
-        case .setUpComputer(let name, _): ActionSummary(kind: .setup, computer: nil, subject: name)
-        case .start(let c): ActionSummary(kind: .start, computer: c)
-        case .stop(let c): ActionSummary(kind: .stop, computer: c)
-        case .pause(let c): ActionSummary(kind: .pause, computer: c)
-        case .resume(let c): ActionSummary(kind: .resume, computer: c)
-        case .drop(let c): ActionSummary(kind: .drop, computer: c)
-        case .setNetworkMode(let c, let mode): ActionSummary(kind: .setMode, computer: c, subject: mode.rawValue)
-        case .allowHost(let c, let host): ActionSummary(kind: .allowHost, computer: c, subject: host)
-        case .revokeHost(let c, let host): ActionSummary(kind: .revokeHost, computer: c, subject: host)
-        case .addSecret(let name, _, _): ActionSummary(kind: .addSecret, computer: nil, subject: name)
-        case .attachSecret(_, let c, let env): ActionSummary(kind: .attachSecret, computer: c, subject: env)
-        case .detachSecret(_, let c): ActionSummary(kind: .detachSecret, computer: c)
-        case .deleteSecret: ActionSummary(kind: .deleteSecret, computer: nil)
-        case .createCheckpoint(let c, _): ActionSummary(kind: .createCheckpoint, computer: c)
-        case .restoreCheckpoint(let c, let cp): ActionSummary(kind: .restoreCheckpoint, computer: c, subject: "#\(cp)")
-        case .fork(let c, _, let name): ActionSummary(kind: .fork, computer: c, subject: name)
-        case .approveLink: ActionSummary(kind: .approveLink, computer: nil)
-        case .denyLink: ActionSummary(kind: .denyLink, computer: nil)
-        case .openPort(let c, let port, _): ActionSummary(kind: .openPort, computer: c, subject: "\(port)")
-        case .closePort(let p): ActionSummary(kind: .closePort, computer: nil, subject: "#\(p)")
-        }
-    }
-
     /// Makes the call. Blocks: run it off the main actor.
     func call(on client: any SiloClientProtocol) throws(SiloError) -> SiloAcceptedResult {
         switch self {
@@ -177,6 +151,19 @@ extension UserAction.Kind {
         }
     }
 
+    /// What a destructive action ends or erases, said before the person confirms it: nil for
+    /// one that is not destructive.
+    public var consequence: String? {
+        switch self {
+        case .stop: "Programs running in it end, and work held only in memory is lost."
+        case .restoreCheckpoint: "Programs running in it end, and its disk goes back to the checkpoint."
+        case .drop: "This cannot be undone."
+        case .setUpComputer, .start, .pause, .resume, .setNetworkMode, .allowHost, .revokeHost, .addSecret, .attachSecret,
+             .detachSecret, .deleteSecret, .createCheckpoint, .fork, .approveLink, .denyLink, .openPort, .closePort:
+            nil
+        }
+    }
+
     /// The action in a few words, as a person asks for it.
     public var title: String {
         switch self {
@@ -227,58 +214,5 @@ extension UserAction.Kind {
         case .openPort: "Opening port"
         case .closePort: "Closing port"
         }
-    }
-}
-
-// TEMP-COMPAT: remove in Stage 2 UI migration, with `UserAction.summary`.
-/// What a pending action is, for the views: never a secret's value.
-public struct ActionSummary: Hashable, Sendable {
-    public enum Kind: String, Hashable, Sendable, CaseIterable {
-        case setup, start, stop, pause, resume, drop
-        case setMode, allowHost, revokeHost
-        case addSecret, attachSecret, detachSecret, deleteSecret
-        case createCheckpoint, restoreCheckpoint, fork
-        case approveLink, denyLink, openPort, closePort
-    }
-
-    public let kind: Kind
-    public let computer: UInt64?
-    /// A name, host or number the action is about.
-    public let subject: String?
-
-    public init(kind: Kind, computer: UInt64?, subject: String? = nil) {
-        self.kind = kind
-        self.computer = computer
-        self.subject = subject
-    }
-}
-
-// TEMP-COMPAT: remove in Stage 2 UI migration. The views' view of `SiloStore.actions`.
-/// An action the person asked for that has not ended, as `SiloStore.pendingActions` derives it
-/// from `SiloStore.actions`.
-public struct PendingAction: Hashable, Sendable, Identifiable {
-    public enum Phase: Hashable, Sendable {
-        /// The call is on its way to the engine.
-        case sending
-        /// The engine accepted it and started operation `op`.
-        case waitingOp(UInt64)
-        /// The engine accepted it with no operation: it waits for the state shown to hold it.
-        case waitingState
-        /// Its outcome is unknown until a connection opened after `connection` is live.
-        case unknownOutcome(connection: UInt64)
-    }
-
-    public let id: UInt64
-    public let summary: ActionSummary
-    public var phase: Phase
-
-    public var isUnknown: Bool {
-        if case .unknownOutcome = phase { return true }
-        return false
-    }
-
-    public var waitingOp: UInt64? {
-        if case .waitingOp(let op) = phase { return op }
-        return nil
     }
 }
