@@ -124,3 +124,23 @@ test "a redirect on one address binds that address alone" {
     defer session.end();
     try testing.expectError(error.ConnectFailed, lt.clientSocket(true, port));
 }
+
+test "a begin that is refused leaves the sign-in that is running as it was" {
+    var session: signin.Session = .{};
+    var guest: lt.Guest = .{};
+    const port = try lt.freePort();
+    var browser: Browser = .{ .port = port };
+    var buf: [512]u8 = undefined;
+    try session.begin(linkFor(&buf, port, "localhost"), 5, guest.hooks(), browser.runner());
+    defer session.end();
+    const second_port = try lt.freePort();
+    var other: [512]u8 = undefined;
+    // Another link while the first is open, and a link that is no link.
+    try testing.expect(std.meta.isError(session.begin(linkFor(&other, second_port, "localhost"), 6, guest.hooks(), browser.runner())));
+    try testing.expect(std.meta.isError(session.begin("http://example.com/", 6, guest.hooks(), browser.runner())));
+    try testing.expectEqual(port, session.link.port);
+    try testing.expectEqualStrings("/cb", session.link.path());
+    try testing.expectEqualStrings("s1", session.link.state());
+    try testing.expect(session.port.isOpen());
+    try testing.expectEqual(@as(usize, 1), browser.calls);
+}

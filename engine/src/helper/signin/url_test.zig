@@ -167,16 +167,58 @@ test "a link with no redirect, or two, or two states, is refused" {
     try testing.expectError(error.DuplicateParam, url.parse("https://a.example.com/?state=a&redirect_uri=http%3A%2F%2Flocalhost%3A5000%2Fa&state=b"));
 }
 
+/// Fails unless `parse` refuses the link with the error of this name.
+fn expectName(name: []const u8, text: []const u8) !void {
+    if (url.parse(text)) |_| return error.TestUnexpectedResult else |err| try testing.expectEqualStrings(name, @errorName(err));
+}
+
+test "dot segments in the redirect's path are refused, so no browser reads another path" {
+    const bad = [_][]const u8{
+        "http://localhost:5000/cb/../other",
+        "http://localhost:5000/./callback",
+        "http://localhost:5000/cb/.",
+        "http://localhost:5000/cb/..",
+        "http://localhost:5000/..",
+        "http://localhost:5000/.",
+        "http://localhost:5000/a/./b",
+        "http://localhost:5000/a/%2e%2e/b",
+        "http://localhost:5000/a/%2E/b",
+        "http://localhost:5000/%2e%2E",
+    };
+    for (bad) |redirect| {
+        var enc: [512]u8 = undefined;
+        var n: usize = 0;
+        // The redirect as one query value: its own `%` is encoded again.
+        for (redirect) |byte| {
+            if (byte == '%') {
+                @memcpy(enc[n..][0..3], "%25");
+                n += 3;
+            } else {
+                enc[n] = byte;
+                n += 1;
+            }
+        }
+        var buf: [1024]u8 = undefined;
+        const text = std.fmt.bufPrint(&buf, "https://a.example.com/?redirect_uri={s}&state=s", .{enc[0..n]}) catch "";
+        try expectName("RedirectBadPath", text);
+    }
+    // Names that only look like it.
+    var buf: [512]u8 = undefined;
+    for ([_][]const u8{ "/.well-known/cb", "/a.b/c", "/...", "/cb./x", "/cb/.hidden", "/a..b" }) |path| {
+        const text = std.fmt.bufPrint(&buf, "https://a.example.com/?redirect_uri=http://localhost:5000{s}", .{path}) catch "";
+        try testing.expectEqualStrings(path, (try url.parse(text)).path());
+    }
+}
+
 test "the state: decoded, optional, bounded" {
     const form = try url.parse("https://a.example.com/?redirect_uri=http%3A%2F%2Flocalhost%3A5000%2Fa&state=a%20b+c%2Bd");
     try testing.expectEqualStrings("a b c+d", form.state());
     const none = try url.parse("https://a.example.com/?redirect_uri=http%3A%2F%2Flocalhost%3A5000%2Fa");
     try testing.expect(!none.hasState());
-    // An empty state is no state: the callback is matched by its path alone.
-    const empty = try url.parse("https://a.example.com/?redirect_uri=http%3A%2F%2Flocalhost%3A5000%2Fa&state=");
-    try testing.expect(!empty.hasState());
-    const bare = try url.parse("https://a.example.com/?redirect_uri=http%3A%2F%2Flocalhost%3A5000%2Fa&state");
-    try testing.expect(!bare.hasState());
+    // An empty state would match any callback: it is refused, bare or with an `=`.
+    try expectName("InvalidState", "https://a.example.com/?redirect_uri=http%3A%2F%2Flocalhost%3A5000%2Fa&state=");
+    try expectName("InvalidState", "https://a.example.com/?redirect_uri=http%3A%2F%2Flocalhost%3A5000%2Fa&state");
+    try expectName("InvalidState", "https://a.example.com/?state=&redirect_uri=http%3A%2F%2Flocalhost%3A5000%2Fa");
     // The state sits before or after the redirect.
     const before = try url.parse("https://a.example.com/?state=first&redirect_uri=http%3A%2F%2Flocalhost%3A5000%2Fa");
     try testing.expectEqualStrings("first", before.state());

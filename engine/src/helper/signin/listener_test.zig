@@ -430,12 +430,12 @@ test "OneShotTakesTheCallback: a favicon, a probe, a wrong path or a wrong state
     }
     const raw = [_][]const u8{
         "HEAD /callback?state=xyz123 HTTP/1.1\r\nHost: localhost\r\n\r\n",
-        "PUT /callback?state=xyz123 HTTP/1.1\r\nContent-Length: 0\r\n\r\n",
-        "DELETE /callback?state=xyz123 HTTP/1.1\r\n\r\n",
-        "OPTIONS * HTTP/1.1\r\n\r\n",
-        "GET http://evil.example/callback?state=xyz123 HTTP/1.1\r\n\r\n",
-        "GET callback?state=xyz123 HTTP/1.1\r\n\r\n",
-        "get /callback?state=xyz123 HTTP/1.1\r\n\r\n",
+        "PUT /callback?state=xyz123 HTTP/1.0\r\nContent-Length: 0\r\n\r\n",
+        "DELETE /callback?state=xyz123 HTTP/1.0\r\n\r\n",
+        "OPTIONS * HTTP/1.0\r\n\r\n",
+        "GET http://evil.example/callback?state=xyz123 HTTP/1.0\r\n\r\n",
+        "GET callback?state=xyz123 HTTP/1.0\r\n\r\n",
+        "get /callback?state=xyz123 HTTP/1.0\r\n\r\n",
     };
     for (raw) |request| {
         try testing.expectEqual(@as(u16, 404), (try roundTrip(&l, false, port, request)).status);
@@ -514,18 +514,21 @@ test "a POST whose body comes later waits for it, and a body that never comes ta
     var g: Guest = .{};
     const port = try openFreeWith(&l, &g, .{ .family = .ipv4_only, .port = 0, .path = "/cb", .state = "st", .port_id = 7, .read_timeout_ms = 300 });
     defer l.close();
-    const head = "POST /cb?state=st HTTP/1.1\r\nContent-Length: 10\r\n\r\n";
+    var head_buf: [128]u8 = undefined;
+    const head = std.fmt.bufPrint(&head_buf, "POST /cb?state=st HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Length: 10\r\n\r\n", .{port}) catch "";
     // Half the body, then the rest.
     const fd = try clientSocket(false, port);
     defer _ = c.close(fd);
-    try sendAllFd(fd, head ++ "01234");
+    try sendAllFd(fd, head);
+    try sendAllFd(fd, "01234");
     try l.pump(20);
     try testing.expectEqual(@as(usize, 0), g.forwards);
     try sendAllFd(fd, "56789");
     try driveUntilReadable(&l, &.{fd});
     var bytes: [256]u8 = undefined;
     try testing.expectEqual(@as(u16, 200), try statusOf(bytes[0..readAllFd(fd, &bytes)]));
-    try testing.expectEqualStrings(head ++ "0123456789", g.request[0..g.request_len]);
+    try testing.expectEqualStrings(head, g.request[0..head.len]);
+    try testing.expectEqualStrings("0123456789", g.request[head.len..g.request_len]);
 }
 
 test "CodeStaysInItsComputer: another link's state is refused, and the callback goes to its own" {
@@ -729,7 +732,11 @@ test "slow connections do not keep the browser's callback out" {
     for (&slow, 0..) |*fd, i| {
         fd.* = try clientSocket(i % 2 == 0, port);
         if (i % 3 == 1) try sendAllFd(fd.*, "GET /callback?stat");
-        if (i % 3 == 2) try sendAllFd(fd.*, "POST /callback?state=st HTTP/1.1\r\nContent-Length: 50\r\n\r\nx");
+        if (i % 3 == 2) {
+            var post: [128]u8 = undefined;
+            const text = std.fmt.bufPrint(&post, "POST /callback?state=st HTTP/1.1\r\nHost: localhost:{d}\r\nContent-Length: 50\r\n\r\nx", .{port}) catch "";
+            try sendAllFd(fd.*, text);
+        }
         try l.pump(0);
     }
     defer {
@@ -929,4 +936,255 @@ test "BothFamilies: each socket carries the options the audit measured, and neve
     }
     // The second address answers `::1` alone: an IPv4 client never reaches it.
     try testing.expectEqual(@as(c_int, 1), try socketOption(v6, c.IPPROTO.IPV6, c.IPV6.V6ONLY));
+}
+
+// ---- the second review's findings ----
+
+fn expectRequests(l: *Listener, port: u16, expected: u16, requests: []const []const u8) !void {
+    for (requests) |request| {
+        const answer = try roundTrip(l, false, port, request);
+        if (answer.status != expected) {
+            try testing.expectEqualStrings(request, "the request that was answered otherwise");
+        }
+    }
+}
+
+test "HTTP/1.1 needs exactly one Host that names this port; HTTP/1.0 may have none" {
+    var l: Listener = .{};
+    var g: Guest = .{};
+    const port = try openFreeWith(&l, &g, .{ .family = .both_localhost, .port = 0, .path = "/callback", .state = "st", .port_id = 7, .read_timeout_ms = 300 });
+    defer l.close();
+    var a: [256]u8 = undefined;
+    var b: [256]u8 = undefined;
+    var d: [256]u8 = undefined;
+    var e: [256]u8 = undefined;
+    const no_host = "GET /callback?code=1&state=st HTTP/1.1\r\nUser-Agent: x\r\n\r\n";
+    const two_hosts = std.fmt.bufPrint(&a, "GET /callback?code=1&state=st HTTP/1.1\r\nHost: localhost:{d}\r\nHost: localhost:{d}\r\n\r\n", .{ port, port }) catch "";
+    const two_mixed = std.fmt.bufPrint(&b, "GET /callback?code=1&state=st HTTP/1.1\r\nHost: evil.example\r\nHost: localhost:{d}\r\n\r\n", .{port}) catch "";
+    const old_two = std.fmt.bufPrint(&d, "GET /callback?code=1&state=st HTTP/1.0\r\nHost: localhost:{d}\r\nHost: localhost:{d}\r\n\r\n", .{ port, port }) catch "";
+    try expectRequests(&l, port, 400, &.{ no_host, two_hosts, two_mixed, old_two });
+    // A Host that names another site is a different refusal: the request was whole.
+    const evil_11 = std.fmt.bufPrint(&e, "GET /callback?code=1&state=st HTTP/1.1\r\nHost: evil.example\r\n\r\n", .{}) catch "";
+    const evil_10 = "GET /callback?code=1&state=st HTTP/1.0\r\nHost: evil.example\r\n\r\n";
+    try expectRequests(&l, port, 404, &.{ evil_11, evil_10 });
+    try testing.expectEqual(@as(usize, 0), g.forwards);
+    try testing.expect(!l.isSpent());
+    // An HTTP/1.0 request has no need of a Host.
+    const old = "GET /callback?code=1&state=st HTTP/1.0\r\n\r\n";
+    try testing.expectEqual(@as(u16, 200), (try roundTrip(&l, false, port, old)).status);
+    try testing.expectEqual(@as(usize, 1), g.forwards);
+}
+
+test "header lines and lengths are read strictly, and nothing malformed spends the one forward" {
+    var l: Listener = .{};
+    var g: Guest = .{};
+    const port = try openFreeWith(&l, &g, .{ .family = .ipv4_only, .port = 0, .path = "/callback", .state = "st", .port_id = 7, .read_timeout_ms = 300 });
+    defer l.close();
+    const extras = [_][]const u8{
+        // A space before the colon, as a proxy that ignores the line would not see it.
+        "Host : localhost:PORT\r\nX-A: b",
+        "X-A : b",
+        "X A: b",
+        ": b",
+        "X-A\t: b",
+        "X(A): b",
+        "X-A: b\x01c",
+        "X-A: b\x7fc",
+        "X-A: b\rc",
+        "X-A: b\nc",
+        // A length that is not decimal digits.
+        "Content-Length: +10",
+        "Content-Length: -0",
+        "Content-Length: 1_0",
+        "Content-Length: 0x10",
+        "Content-Length: 1 0",
+        "Content-Length: 1e1",
+        "Content-Length: ",
+        "Content-Length: 99999999",
+        "Content-Length: 5\r\nContent-Length: 5",
+        "Content-Length: 5\r\ncontent-length: 5",
+        "Content-Length: 0\r\nTransfer-Encoding: chunked",
+    };
+    var buf: [512]u8 = undefined;
+    for (extras) |extra| {
+        var line: [160]u8 = undefined;
+        const fixed = if (std.mem.indexOf(u8, extra, "PORT")) |at|
+            std.fmt.bufPrint(&line, "{s}{d}{s}", .{ extra[0..at], port, extra[at + 4 ..] }) catch ""
+        else
+            extra;
+        const request = std.fmt.bufPrint(&buf, "GET /callback?code=1&state=st HTTP/1.1\r\nHost: localhost:{d}\r\n{s}\r\n\r\n", .{ port, fixed }) catch "";
+        const answer = try roundTrip(&l, false, port, request);
+        if (answer.status != 400) try testing.expectEqualStrings(extra, "was not answered 400");
+    }
+    // The request line is read as strictly.
+    try expectRequests(&l, port, 400, &.{
+        "GET /callback?state=st HTTP/1.1\x01\r\nHost: x\r\n\r\n",
+        "GET  /callback?state=st HTTP/1.1\r\nHost: x\r\n\r\n",
+        "GET /callback?state=st\x00 HTTP/1.1\r\nHost: x\r\n\r\n",
+    });
+    try testing.expectEqual(@as(usize, 0), g.forwards);
+    try testing.expect(!l.isSpent());
+    // And the same request, well formed, is the callback.
+    var ok: [256]u8 = undefined;
+    const good = std.fmt.bufPrint(&ok, "GET /callback?code=1&state=st HTTP/1.1\r\nHost: localhost:{d}\r\nX-Fine_header.1: v\tw\r\nContent-Length: 0\r\n\r\n", .{port}) catch "";
+    try testing.expectEqual(@as(u16, 200), (try roundTrip(&l, false, port, good)).status);
+}
+
+test "a callback with two states is refused without spending the forward" {
+    var l: Listener = .{};
+    var g: Guest = .{};
+    const port = try openFree(&l, &g, .both_localhost, "/callback", "GOOD");
+    defer l.close();
+    var buf: [512]u8 = undefined;
+    for ([_][]const u8{ "state=GOOD&state=EVIL", "state=EVIL&state=GOOD", "state=GOOD&code=1&sta%74e=GOOD", "state=GOOD&state=GOOD" }) |query| {
+        try testing.expectEqual(@as(u16, 404), (try roundTrip(&l, false, port, callback(&buf, port, "/callback", query))).status);
+    }
+    try testing.expect(!l.isSpent());
+    try testing.expectEqual(@as(u16, 200), (try roundTrip(&l, true, port, callback(&buf, port, "/callback", "code=1&state=GOOD"))).status);
+}
+
+/// A listener whose slots are all held: the first is the half of a callback, the rest say nothing.
+fn fillSlots(l: *Listener, port: u16, partial: []const u8, idle: *[listener.conn_max - 1]c.fd_t) !c.fd_t {
+    const first = try clientSocket(false, port);
+    try sendAllFd(first, partial);
+    try l.pump(20);
+    for (idle) |*fd| {
+        fd.* = try clientSocket(false, port);
+        try l.pump(20);
+    }
+    return first;
+}
+
+test "a partial callback whose end is ready is served before a new accept can take its slot" {
+    var l: Listener = .{};
+    var g: Guest = .{};
+    const port = try openFreeWith(&l, &g, .{ .family = .ipv4_only, .port = 0, .path = "/callback", .state = "st", .port_id = 7, .read_timeout_ms = 5000 });
+    defer l.close();
+    var request_buf: [256]u8 = undefined;
+    const request = callback(&request_buf, port, "/callback", "code=1&state=st");
+    const half = request.len / 2;
+    var idle: [listener.conn_max - 1]c.fd_t = undefined;
+    const first = try fillSlots(&l, port, request[0..half], &idle);
+    defer _ = c.close(first);
+    defer for (idle) |fd| {
+        _ = c.close(fd);
+    };
+    // The rest of the callback, and a new connection, are both there when the listener looks.
+    try sendAllFd(first, request[half..]);
+    const newcomer = try clientSocket(false, port);
+    defer _ = c.close(newcomer);
+    try l.pump(50);
+
+    var bytes: [512]u8 = undefined;
+    try testing.expectEqual(@as(u16, 200), try statusOf(bytes[0..readAllFd(first, &bytes)]));
+    try testing.expectEqual(@as(usize, 1), g.forwards);
+}
+
+test "connections that say nothing are sent out before a callback that is part way" {
+    var l: Listener = .{};
+    var g: Guest = .{};
+    const port = try openFreeWith(&l, &g, .{ .family = .ipv4_only, .port = 0, .path = "/callback", .state = "st", .port_id = 7, .read_timeout_ms = 5000 });
+    defer l.close();
+    var request_buf: [256]u8 = undefined;
+    const request = callback(&request_buf, port, "/callback", "code=1&state=st");
+    const half = request.len / 2;
+    var idle: [listener.conn_max - 1]c.fd_t = undefined;
+    const first = try fillSlots(&l, port, request[0..half], &idle);
+    defer _ = c.close(first);
+    defer for (idle) |fd| {
+        _ = c.close(fd);
+    };
+    // More silent connections than there are slots arrive: each takes the place of a silent one.
+    var more: [2 * listener.conn_max]c.fd_t = undefined;
+    for (&more) |*fd| {
+        fd.* = try clientSocket(false, port);
+        try l.pump(20);
+    }
+    defer for (more) |fd| {
+        _ = c.close(fd);
+    };
+    // Junk that is not the start of a callback does not outrank it either.
+    var junk: [listener.conn_max]c.fd_t = undefined;
+    for (&junk) |*fd| {
+        fd.* = try clientSocket(false, port);
+        try sendAllFd(fd.*, "GET /favicon.i");
+        try l.pump(20);
+    }
+    defer for (junk) |fd| {
+        _ = c.close(fd);
+    };
+    try sendAllFd(first, request[half..]);
+    try driveUntilReadable(&l, &.{first});
+    var bytes: [512]u8 = undefined;
+    try testing.expectEqual(@as(u16, 200), try statusOf(bytes[0..readAllFd(first, &bytes)]));
+    try testing.expectEqual(@as(usize, 1), g.forwards);
+}
+
+test "what the listener kept of its link is wiped when it closes, and when its open fails" {
+    const marker = "STATE-MARKER-9d41c2e7";
+    var l: Listener = .{};
+    var g: Guest = .{};
+    const port = try openFree(&l, &g, .both_localhost, "/callback-PATHMARK", marker);
+    try testing.expect(contains(std.mem.asBytes(&l), marker));
+    l.close();
+    try testing.expect(!contains(std.mem.asBytes(&l), marker));
+    try testing.expect(!contains(std.mem.asBytes(&l), "PATHMARK"));
+    // An open that fails keeps nothing either.
+    const rival = rivalBind(true, port, true, false) orelse return error.TestUnexpectedResult;
+    defer _ = c.close(rival);
+    try testing.expectError(error.BindFailed, l.open(.{ .family = .both_localhost, .port = port, .path = "/callback-PATHMARK", .state = marker, .port_id = 1 }, g.hooks()));
+    try testing.expect(!contains(std.mem.asBytes(&l), marker));
+}
+
+/// A reply of megabytes in one write, and a browser that reads late.
+var big_reply: [8 << 20]u8 = undefined;
+
+const SlowReader = struct {
+    port: u16,
+    request: []const u8,
+    delay_ms: u32,
+    total: usize = 0,
+    saw_502: bool = false,
+
+    fn run(self: *SlowReader) void {
+        const fd = clientSocket(false, self.port) catch return;
+        defer _ = c.close(fd);
+        sendAllFd(fd, self.request) catch return;
+        const ts: c.timespec = .{ .sec = @intCast(self.delay_ms / 1000), .nsec = @as(isize, self.delay_ms % 1000) * std.time.ns_per_ms };
+        _ = c.nanosleep(&ts, null);
+        var chunk: [65536 + 16]u8 = undefined;
+        var carry: usize = 0;
+        while (true) {
+            const rc = c.read(fd, chunk[carry..].ptr, 65536);
+            if (rc <= 0) break;
+            const n: usize = @intCast(rc);
+            self.total += n;
+            if (std.mem.indexOf(u8, chunk[0 .. carry + n], "HTTP/1.1 502") != null) self.saw_502 = true;
+            const have = carry + n;
+            const keep = @min(12, have);
+            std.mem.copyForwards(u8, chunk[0..keep], chunk[have - keep .. have]);
+            carry = keep;
+        }
+    }
+};
+
+test "a reply that was cut part way is not followed by a status line of ours" {
+    const head = "HTTP/1.1 200 OK\r\nContent-Length: 8388608\r\nConnection: close\r\n\r\n";
+    @memcpy(big_reply[0..head.len], head);
+    @memset(big_reply[head.len..], 'x');
+    var l: Listener = .{};
+    var g: Guest = .{ .reply = &big_reply };
+    const port = try openFreeWith(&l, &g, .{ .family = .ipv4_only, .port = 0, .path = "/cb", .state = "st", .port_id = 7, .write_timeout_ms = 300 });
+    defer l.close();
+    var buf: [256]u8 = undefined;
+    var reader: SlowReader = .{ .port = port, .request = callback(&buf, port, "/cb", "code=1&state=st"), .delay_ms = 450 };
+    const thread = try std.Thread.spawn(.{}, SlowReader.run, .{&reader});
+    var round: usize = 0;
+    while (round < 100 and g.finished == 0) : (round += 1) try l.pump(50);
+    thread.join();
+    try testing.expectEqual(@as(usize, 1), g.finished);
+    // Some of the reply reached the browser, and no more than the reply.
+    try testing.expect(reader.total > 0 and reader.total < big_reply.len);
+    try testing.expect(!reader.saw_502);
+    try testing.expect(l.isSpent());
 }

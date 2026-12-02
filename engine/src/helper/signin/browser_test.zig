@@ -117,3 +117,25 @@ test "every outcome has its own exit code, and only sending is 0" {
         try testing.expectEqual(i == 0, browser.exitCode(a) == 0);
     }
 }
+
+/// The disposition a command has when a shell starts it.
+fn defaultSigpipe() c.Sigaction {
+    var old: c.Sigaction = undefined;
+    var default_action = std.mem.zeroes(c.Sigaction);
+    default_action.handler = .{ .handler = c.SIG.DFL };
+    _ = c.sigaction(c.SIG.PIPE, &default_action, &old);
+    return old;
+}
+
+test "a peer that has gone is an exit code, not a signal" {
+    const before = defaultSigpipe();
+    defer _ = c.sigaction(c.SIG.PIPE, &before, null);
+    var fds: [2]c.fd_t = undefined;
+    try testing.expectEqual(@as(c_int, 0), c.pipe(&fds));
+    _ = c.close(fds[0]);
+    defer _ = c.close(fds[1]);
+    // Writing to a pipe nobody reads raises SIGPIPE, which ends the process unless it is ignored.
+    try testing.expectEqual(browser.Outcome.send_failed, browser.run(&.{link}, fds[1]));
+    // And the same again: the command left no handler of ours behind that fails the next write.
+    try testing.expectEqual(browser.Outcome.send_failed, browser.run(&.{link}, fds[1]));
+}

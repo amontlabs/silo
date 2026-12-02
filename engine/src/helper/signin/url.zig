@@ -3,17 +3,22 @@
 //! A computer's program asks for a link to be opened in the browser on the Mac. The link is
 //! hostile input: the helper reads it before anything is bound or opened.
 //!
-//! - The link itself is `https` to a public host, and nothing else: no `http`, no name or
-//!   address that is the Mac itself or a network behind it (loopback, private, link-local,
-//!   carrier-grade NAT, unique-local, an IPv4 address inside an IPv6 one), no user and password
-//!   in front of the host, no byte below 0x21 or above 0x7e, no backslash, no fragment (a page
-//!   reads its own fragment, so it would carry bytes to the page that the ask does not show),
-//!   and at most `link_len_max` bytes.
+//! - The link itself is `https`, and its host is written as a public one: a name with a dot whose
+//!   last label starts with a letter and is not `local`, `localhost`, `internal`, `lan` or the
+//!   like, or an address written in full that is not loopback, private, link-local,
+//!   carrier-grade NAT, unique-local, multicast or reserved, and not an IPv4 address inside an
+//!   IPv6 one. There is no user and password in front of the host, no byte below 0x21 or above
+//!   0x7e, no backslash, no fragment (a page reads its own fragment, so it would carry bytes to
+//!   the page that the ask does not show), and at most `link_len_max` bytes. This is a check of
+//!   the link's syntax and of the addresses it writes. It does not resolve the name: the browser
+//!   on the Mac does that on its own, so a public-looking name that the Mac's resolver or its
+//!   network answers with a private address is not caught here. The ask shows the host before
+//!   anything is opened, and that is where it is decided.
 //! - Its `redirect_uri` parameter, percent-decoded, is `http` to `localhost`, `127.0.0.1` or
 //!   `[::1]` with an explicit port of 1024 or more, a path, no user, no query and no fragment.
 //!   The address tells which of the Mac's loopback addresses the listener holds (`BothFamilies`).
 //! - Its `state` parameter, when it has one, is what a callback must carry to be forwarded
-//!   (`Match`).
+//!   (`Match`). A `state` that is empty is refused: it would match any callback.
 //!
 //! The approval shows the host and how many bytes the query holds once decoded: `Link.host()`
 //! and `Link.query_len`. Nothing here allocates; every buffer has a fixed size.
@@ -55,6 +60,8 @@ pub const Error = error{
     RedirectPortLow,
     RedirectBadPath,
     StateTooLong,
+    /// A `state` with nothing in it.
+    InvalidState,
 };
 
 /// Which of the Mac's loopback addresses the listener holds for a redirect.
@@ -76,8 +83,8 @@ pub const Link = struct {
     path_buf: [path_len_max]u8 = undefined,
     path_len: u16 = 0,
     state_buf: [state_len_max]u8 = undefined,
-    /// 0 when the link has no `state`, or an empty one: a callback is then matched by its path
-    /// alone, and the ask says so.
+    /// 0 when the link has no `state`: a callback is then matched by its path alone, and the ask
+    /// says so.
     state_len: u16 = 0,
 
     pub fn host(self: *const Link) []const u8 {
@@ -150,6 +157,7 @@ pub fn parse(text: []const u8) Error!Link {
                 error.TooLong => return error.StateTooLong,
                 error.BadPercent => return error.BadPercent,
             };
+            if (value.len == 0) return error.InvalidState;
             link.state_len = @intCast(value.len);
         }
     }
@@ -255,7 +263,7 @@ fn checkPublicHost(host: []const u8) Error!void {
             if (!std.ascii.isAlphanumeric(byte) and byte != '-') return error.BadHost;
         }
     }
-    // Names the Mac's resolver answers from the machine or its network, not from the Internet.
+    // Names that are the Mac's or a network's own by custom, whatever the Internet says of them.
     const private_tails = [_][]const u8{ "localhost", "local", "localdomain", "internal", "lan", "home", "corp", "intranet", "arpa" };
     for (private_tails) |tail| {
         if (std.ascii.eqlIgnoreCase(last, tail)) return error.NotPublic;
@@ -283,7 +291,7 @@ fn parseIpv4(text: []const u8) ?[4]u8 {
     return out;
 }
 
-/// Whether an address can be reached from the Internet and is not the Mac or a network behind it.
+/// Whether an address written out is none of the Mac, a network behind it, or a range set aside.
 fn ipv4IsPublic(a: [4]u8) bool {
     if (a[0] == 0 or a[0] == 10 or a[0] == 127) return false;
     if (a[0] == 100 and a[1] >= 64 and a[1] <= 127) return false;
@@ -426,6 +434,12 @@ fn readRedirect(uri: []const u8, link: *Link) Error!void {
     if (path.len > path_len_max) return error.RedirectBadPath;
     for (path) |byte| {
         if (!pathByteAllowed(byte)) return error.RedirectBadPath;
+    }
+    // A browser reads `.` and `..` away before it sends the path, and the listener compares the
+    // path as it arrives: a path that holds one would never arrive as written.
+    var segments = std.mem.splitScalar(u8, path, '/');
+    while (segments.next()) |segment| {
+        if (std.mem.eql(u8, segment, ".") or std.mem.eql(u8, segment, "..")) return error.RedirectBadPath;
     }
     @memcpy(link.path_buf[0..path.len], path);
     link.path_len = @intCast(path.len);

@@ -41,8 +41,8 @@ pub const conn_max = 8;
 pub const request_max = 8192;
 /// The time a connection has to send its request, from the moment it was accepted.
 pub const read_timeout_ms_default = 2000;
-/// The time one write to the browser may wait.
-pub const write_timeout_ms = 5000;
+/// The time the writes of one answer to the browser may take.
+pub const write_timeout_ms_default = 5000;
 
 const is_darwin = switch (builtin.os.tag) {
     .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos => true,
@@ -93,6 +93,7 @@ pub const Config = struct {
     state: []const u8 = "",
     port_id: u32,
     read_timeout_ms: u32 = read_timeout_ms_default,
+    write_timeout_ms: u32 = write_timeout_ms_default,
 
     pub fn of(link: *const url.Link, port_id: u32) Config {
         return .{ .family = link.family, .port = link.port, .path = link.path(), .state = link.state(), .port_id = port_id };
@@ -135,9 +136,11 @@ pub const Listener = struct {
     listen_fds: [2]Fd = .{ -1, -1 },
     is_open: bool = false,
     taken: bool = false,
+    family: url.Family = .both_localhost,
     port: u16 = 0,
     port_id: u32 = 0,
     read_timeout_ms: u32 = read_timeout_ms_default,
+    write_timeout_ms: u32 = write_timeout_ms_default,
     path_buf: [url.path_len_max]u8 = undefined,
     path_len: u16 = 0,
     state_buf: [url.state_len_max]u8 = undefined,
@@ -154,16 +157,21 @@ pub const Listener = struct {
         if (config.path.len == 0 or config.path.len > url.path_len_max or config.path[0] != '/') return error.InvalidConfig;
         if (config.state.len > url.state_len_max) return error.InvalidConfig;
         self.* = .{};
+        self.family = config.family;
         self.port = config.port;
         self.port_id = config.port_id;
         self.read_timeout_ms = config.read_timeout_ms;
+        self.write_timeout_ms = config.write_timeout_ms;
         self.hooks = hooks;
         @memcpy(self.path_buf[0..config.path.len], config.path);
         self.path_len = @intCast(config.path.len);
         @memcpy(self.state_buf[0..config.state.len], config.state);
         self.state_len = @intCast(config.state.len);
 
-        errdefer self.closeSockets();
+        errdefer {
+            self.closeSockets();
+            self.wipeLink();
+        }
         switch (config.family) {
             .ipv4_only => self.listen_fds[0] = try bindLoopback(false, config.port),
             .ipv6_only => self.listen_fds[0] = try bindLoopback(true, config.port),
@@ -178,7 +186,25 @@ pub const Listener = struct {
     /// Unbinds every socket and ends every connection. It may be called again.
     pub fn close(self: *Listener) void {
         self.closeSockets();
+        self.wipeLink();
         self.is_open = false;
+    }
+
+    /// Whether the port held is the one the link names: its address family, port, path and
+    /// state, all four.
+    pub fn matchesLink(self: *const Listener, link: *const url.Link) bool {
+        if (!self.is_open) return false;
+        if (self.family != link.family or self.port != link.port) return false;
+        return std.mem.eql(u8, self.path_buf[0..self.path_len], link.path()) and
+            std.mem.eql(u8, self.state_buf[0..self.state_len], link.state());
+    }
+
+    /// Forgets the link's path and state.
+    fn wipeLink(self: *Listener) void {
+        std.crypto.secureZero(u8, &self.path_buf);
+        std.crypto.secureZero(u8, &self.state_buf);
+        self.path_len = 0;
+        self.state_len = 0;
     }
 
     /// Whether the sockets are bound.
@@ -198,12 +224,6 @@ pub const Listener = struct {
         var fds: [2 + conn_max]c.pollfd = undefined;
         var conn_of: [2 + conn_max]usize = undefined;
         var n: usize = 0;
-        for (self.listen_fds) |fd| {
-            if (fd < 0) continue;
-            fds[n] = .{ .fd = fd, .events = c.POLL.IN, .revents = 0 };
-            conn_of[n] = conn_max;
-            n += 1;
-        }
         const now = try nowNs();
         var wait_ms: u64 = timeout_ms;
         for (&self.conns, 0..) |*conn, i| {
@@ -213,6 +233,14 @@ pub const Listener = struct {
             n += 1;
             const left_ms = (conn.deadline_ns -| now) / std.time.ns_per_ms + 1;
             wait_ms = @min(wait_ms, left_ms);
+        }
+        // What is held is served before anything new is taken in: a request whose last bytes are
+        // here must not lose its place to a connection that has not said a word.
+        for (self.listen_fds) |fd| {
+            if (fd < 0) continue;
+            fds[n] = .{ .fd = fd, .events = c.POLL.IN, .revents = 0 };
+            conn_of[n] = conn_max;
+            n += 1;
         }
         std.debug.assert(n <= fds.len);
         const rc = c.poll(&fds, @intCast(n), @intCast(wait_ms));
@@ -248,10 +276,16 @@ pub const Listener = struct {
                 // The peer left before it was taken, or no more wait: the next pump looks again.
                 else => return,
             };
-            _ = c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+            if (c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC)) != 0) {
+                _ = c.close(fd);
+                continue;
+            }
             if (is_darwin) {
                 const one: c_int = 1;
-                _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.NOSIGPIPE, &one, @sizeOf(c_int));
+                if (c.setsockopt(fd, c.SOL.SOCKET, c.SO.NOSIGPIPE, &one, @sizeOf(c_int)) != 0) {
+                    _ = c.close(fd);
+                    continue;
+                }
             }
             const slot = self.placeConn(fd) catch |err| switch (err) {
                 error.ClockFailed => {
@@ -264,21 +298,25 @@ pub const Listener = struct {
         }
     }
 
-    /// Takes a free slot, or the oldest connection's.
+    /// Takes a free slot, or the place of the connection that has come least far toward being
+    /// the callback, the oldest of those: one that has sent nothing, then one whose first bytes
+    /// are not a `GET` or `POST` of the callback's path, and a request that is part way last.
     fn placeConn(self: *Listener, fd: Fd) error{ClockFailed}!usize {
         const now = try nowNs();
         var slot: usize = 0;
-        var oldest: u64 = std.math.maxInt(u64);
+        var best: ?struct { u8, u64 } = null;
         for (&self.conns, 0..) |*conn, i| {
             if (conn.fd < 0) {
                 slot = i;
-                oldest = 0;
+                best = null;
                 break;
             }
-            if (conn.arrived < oldest) {
-                oldest = conn.arrived;
-                slot = i;
+            const rank = .{ self.progress(conn), conn.arrived };
+            if (best) |b| {
+                if (rank[0] > b[0] or (rank[0] == b[0] and rank[1] >= b[1])) continue;
             }
+            best = rank;
+            slot = i;
         }
         if (self.conns[slot].fd >= 0) {
             self.stats.dropped += 1;
@@ -292,6 +330,18 @@ pub const Listener = struct {
         conn.arrived = self.arrivals;
         conn.deadline_ns = now + @as(u64, self.read_timeout_ms) * std.time.ns_per_ms;
         return slot;
+    }
+
+    /// How far a connection has come toward a request for the callback: 0 nothing sent, 1 bytes
+    /// that are not the start of one, 2 the start of one.
+    fn progress(self: *const Listener, conn: *const Conn) u8 {
+        if (conn.len == 0) return 0;
+        const data = conn.buf[0..conn.len];
+        const path = self.path_buf[0..self.path_len];
+        for ([_][]const u8{ "GET ", "POST " }) |method| {
+            if (startsLike(data, method, path)) return 2;
+        }
+        return 1;
     }
 
     fn expire(self: *Listener) PumpError!void {
@@ -359,6 +409,12 @@ pub const Listener = struct {
             self.respond(slot, response_400);
             return true;
         };
+        // An HTTP/1.1 request names its host once: one without a `Host` is not a request a browser
+        // makes.
+        if (head.http11 and head.host == null) {
+            self.respond(slot, response_400);
+            return true;
+        }
         if (!self.matches(head)) {
             self.respond(slot, response_404);
             return true;
@@ -387,11 +443,11 @@ pub const Listener = struct {
         std.debug.assert(!self.taken);
         self.taken = true;
         self.stats.forwarded += 1;
-        var sink: Sink = .{ .fd = conn.fd };
+        var sink: Sink = .{ .fd = conn.fd, .timeout_ms = self.write_timeout_ms };
         const reply: Reply = .{ .ctx = &sink, .write_fn = Sink.write };
         if (self.hooks.exchange(self.hooks.ctx, conn.buf[0..total], reply)) |_| {} else |err| switch (err) {
             error.UpstreamFailed => if (sink.written == 0) {
-                sendStatic(conn.fd, response_502);
+                sendStatic(conn.fd, response_502, self.write_timeout_ms);
             },
         }
         self.dropConn(slot);
@@ -400,14 +456,14 @@ pub const Listener = struct {
 
     fn respond(self: *Listener, slot: usize, response: []const u8) void {
         self.stats.refused += 1;
-        sendStatic(self.conns[slot].fd, response);
+        sendStatic(self.conns[slot].fd, response, self.write_timeout_ms);
         self.dropConn(slot);
     }
 
     /// The static answer to a request after the forward, whatever it asks.
     fn respondGone(self: *Listener, slot: usize) void {
         self.stats.gone += 1;
-        sendStatic(self.conns[slot].fd, response_410);
+        sendStatic(self.conns[slot].fd, response_410, self.write_timeout_ms);
         self.dropConn(slot);
     }
 
@@ -437,14 +493,16 @@ pub const Listener = struct {
     fn stateOk(self: *const Listener, query: []const u8) bool {
         var found: usize = 0;
         var same = false;
+        var key_buf: [16]u8 = undefined;
+        var value_buf: [url.state_len_max]u8 = undefined;
+        defer std.crypto.secureZero(u8, &key_buf);
+        defer std.crypto.secureZero(u8, &value_buf);
         var pairs = std.mem.splitScalar(u8, query, '&');
         while (pairs.next()) |pair| {
             const eq = std.mem.indexOfScalar(u8, pair, '=') orelse pair.len;
-            var key_buf: [16]u8 = undefined;
             const key = url.decode(&key_buf, pair[0..eq]) catch continue;
             if (!std.mem.eql(u8, key, "state")) continue;
             found += 1;
-            var value_buf: [url.state_len_max]u8 = undefined;
             const raw = if (eq < pair.len) pair[eq + 1 ..] else pair[pair.len..];
             const value = url.decode(&value_buf, raw) catch {
                 same = false;
@@ -459,19 +517,21 @@ pub const Listener = struct {
 /// The browser's connection, as the guest's reply is written to it.
 const Sink = struct {
     fd: Fd,
+    timeout_ms: u32,
+    /// Bytes that reached the socket, a write that failed part way counted as far as it went.
     written: usize = 0,
 
     fn write(ctx: *anyopaque, bytes: []const u8) error{WriteFailed}!void {
         const self: *Sink = @ptrCast(@alignCast(ctx));
-        sendAll(self.fd, bytes) catch |err| switch (err) {
+        sendAll(self.fd, bytes, self.timeout_ms, &self.written) catch |err| switch (err) {
             error.SendFailed => return error.WriteFailed,
         };
-        self.written += bytes.len;
     }
 };
 
 const Head = struct {
     method_ok: bool,
+    http11: bool,
     path: []const u8,
     query: []const u8,
     host: ?[]const u8,
@@ -479,21 +539,45 @@ const Head = struct {
     chunked: bool,
 };
 
-/// Reads a request head, or null when it is not an HTTP/1 request with the headers the
-/// listener reads in their one right form.
+/// A byte that may not be in a line of a head: a control, but a tab where `tab_ok`.
+fn isControl(byte: u8, tab_ok: bool) bool {
+    if (byte == '\t') return !tab_ok;
+    return byte < 0x20 or byte == 0x7f;
+}
+
+/// A header's name: one or more of the characters of RFC 9110's `token`, and no space, tab or
+/// control before the colon.
+fn isToken(name: []const u8) bool {
+    if (name.len == 0) return false;
+    for (name) |byte| {
+        if (std.ascii.isAlphanumeric(byte)) continue;
+        if (std.mem.indexOfScalar(u8, "!#$%&'*+-.^_`|~", byte) == null) return false;
+    }
+    return true;
+}
+
+/// Reads a request head, or null when it is not an HTTP/1 request with its lines and the headers
+/// the listener reads in their one right form: no control byte, a header name that is a token
+/// and ends at its colon, one `Host`, one `Content-Length` of decimal digits, and no
+/// `Transfer-Encoding` beside a length.
 fn parseHead(head: []const u8) ?Head {
     var lines = std.mem.splitSequence(u8, head, "\r\n");
     const line = lines.next() orelse return null;
+    for (line) |byte| {
+        if (isControl(byte, false)) return null;
+    }
     var parts = std.mem.splitScalar(u8, line, ' ');
     const method = parts.next() orelse return null;
     const target = parts.next() orelse return null;
     const version = parts.next() orelse return null;
     if (parts.next() != null) return null;
-    if (!std.mem.eql(u8, version, "HTTP/1.1") and !std.mem.eql(u8, version, "HTTP/1.0")) return null;
+    const http11 = std.mem.eql(u8, version, "HTTP/1.1");
+    if (!http11 and !std.mem.eql(u8, version, "HTTP/1.0")) return null;
     if (method.len == 0 or target.len == 0) return null;
     const q = std.mem.indexOfScalar(u8, target, '?');
     var out: Head = .{
         .method_ok = std.mem.eql(u8, method, "GET") or std.mem.eql(u8, method, "POST"),
+        .http11 = http11,
         .path = if (q) |at| target[0..at] else target,
         .query = if (q) |at| target[at + 1 ..] else target[target.len..],
         .host = null,
@@ -508,9 +592,16 @@ fn parseHead(head: []const u8) ?Head {
         if (header[0] == ' ' or header[0] == '\t') return null;
         const colon = std.mem.indexOfScalar(u8, header, ':') orelse return null;
         const name = header[0..colon];
+        if (!isToken(name)) return null;
+        for (header[colon + 1 ..]) |byte| {
+            if (isControl(byte, true)) return null;
+        }
         const value = std.mem.trim(u8, header[colon + 1 ..], " \t");
         if (std.ascii.eqlIgnoreCase(name, "content-length")) {
             if (length_seen or value.len == 0 or value.len > 7) return null;
+            for (value) |digit| {
+                if (digit < '0' or digit > '9') return null;
+            }
             length_seen = true;
             out.content_length = std.fmt.parseInt(usize, value, 10) catch return null;
         } else if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
@@ -521,7 +612,19 @@ fn parseHead(head: []const u8) ?Head {
             out.host = value;
         }
     }
+    if (out.chunked and length_seen) return null;
     return out;
+}
+
+/// Whether `data` is the start of `method ++ path`, or goes on from it at a `?`, a space or a `#`.
+fn startsLike(data: []const u8, method: []const u8, path: []const u8) bool {
+    const want = method.len + path.len;
+    for (data[0..@min(data.len, want)], 0..) |byte, i| {
+        const expected = if (i < method.len) method[i] else path[i - method.len];
+        if (byte != expected) return false;
+    }
+    if (data.len <= want) return true;
+    return data[want] == '?' or data[want] == ' ' or data[want] == '#';
 }
 
 fn constantTimeEql(a: []const u8, b: []const u8) bool {
@@ -547,7 +650,7 @@ fn bindLoopback(v6: bool, port: u16) OpenError!Fd {
     const fd = c.socket(if (v6) c.AF.INET6 else c.AF.INET, c.SOCK.STREAM, 0);
     if (fd < 0) return error.SocketFailed;
     errdefer _ = c.close(fd);
-    _ = c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+    if (c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC)) != 0) return error.SocketFailed;
     if (c.fcntl(fd, c.F.SETFL, nonblock_flag) != 0) return error.SocketFailed;
     const one: c_int = 1;
     // `SO_REUSEADDR` lets the port be bound again while its closed connections wait; it does not
@@ -573,10 +676,11 @@ fn bindLoopback(v6: bool, port: u16) OpenError!Fd {
     return fd;
 }
 
-/// Writes all of `bytes`, each wait for the socket bounded.
-fn sendAll(fd: Fd, bytes: []const u8) error{SendFailed}!void {
+/// Writes all of `bytes` within `timeout_ms` in all, adding to `sent` each part that was taken,
+/// also when a later part fails.
+fn sendAll(fd: Fd, bytes: []const u8, timeout_ms: u32, sent: *usize) error{SendFailed}!void {
     const start = nowNs() catch return error.SendFailed;
-    const deadline = start + @as(u64, write_timeout_ms) * std.time.ns_per_ms;
+    const deadline = start + @as(u64, timeout_ms) * std.time.ns_per_ms;
     var done: usize = 0;
     while (done < bytes.len) {
         const rc = c.send(fd, bytes[done..].ptr, bytes.len - done, send_flags);
@@ -593,13 +697,16 @@ fn sendAll(fd: Fd, bytes: []const u8) error{SendFailed}!void {
             else => return error.SendFailed,
         };
         if (rc == 0) return error.SendFailed;
-        done += @intCast(rc);
+        const part: usize = @intCast(rc);
+        done += part;
+        sent.* += part;
     }
 }
 
 /// A static answer, then the end of the stream: a failure to send it is not another answer.
-fn sendStatic(fd: Fd, response: []const u8) void {
-    sendAll(fd, response) catch |err| switch (err) {
+fn sendStatic(fd: Fd, response: []const u8, timeout_ms: u32) void {
+    var sent: usize = 0;
+    sendAll(fd, response, timeout_ms, &sent) catch |err| switch (err) {
         error.SendFailed => return,
     };
     _ = c.shutdown(fd, c.SHUT.WR);

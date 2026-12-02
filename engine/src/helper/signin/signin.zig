@@ -30,10 +30,13 @@ pub const Session = struct {
         hooks: listener.Hooks,
         runner: opener.Runner,
     ) BeginError!void {
-        self.link = try url.parse(link_text);
-        try self.port.open(listener.Config.of(&self.link, port_id), hooks);
+        // The link of the sign-in that runs is replaced only once the new one is open: a begin that
+        // is refused changes nothing of it.
+        const link = try url.parse(link_text);
+        try self.port.open(listener.Config.of(&link, port_id), hooks);
         errdefer self.port.close();
         try opener.openLink(link_text, &self.port, runner);
+        self.link = link;
     }
 
     /// Serves the port: see `Listener.pump`.

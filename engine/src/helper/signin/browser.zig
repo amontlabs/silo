@@ -83,6 +83,13 @@ pub fn run(args: []const []const u8, out_fd: c.fd_t) Outcome {
         error.BufferTooSmall => return .send_failed,
         else => return .refused,
     };
+    // A write to a descriptor whose other end has gone raises SIGPIPE, which ends the command
+    // with no exit code of ours. It is ignored while the frame is written, and put back after.
+    var ignore = std.mem.zeroes(c.Sigaction);
+    ignore.handler = .{ .handler = c.SIG.IGN };
+    var previous = std.mem.zeroes(c.Sigaction);
+    if (c.sigaction(c.SIG.PIPE, &ignore, &previous) != 0) return .send_failed;
+    defer _ = c.sigaction(c.SIG.PIPE, &previous, null);
     var done: usize = 0;
     while (done < frame.len) {
         const rc = c.write(out_fd, frame[done..].ptr, frame.len - done);
