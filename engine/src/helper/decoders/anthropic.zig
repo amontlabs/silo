@@ -261,6 +261,8 @@ pub const RequestKey = enum {
     tools,
     name,
     mcp_servers,
+    plugins,
+    id,
 };
 
 /// A request. What it asks the provider for is facts; its turns, and the tool results in them,
@@ -315,7 +317,7 @@ pub fn Request(comptime Sink: type) type {
 
         pub fn twice(self: *Self, key: K) void {
             switch (key) {
-                .model, .stream, .max_tokens, .thinking, .output_config, .effort, .speed, .service_tier, .messages, .tools, .budget_tokens, .mcp_servers => self.sink.fact(.{ .twice = @tagName(key) }),
+                .model, .stream, .max_tokens, .thinking, .output_config, .effort, .speed, .service_tier, .messages, .tools, .budget_tokens, .mcp_servers, .plugins => self.sink.fact(.{ .twice = @tagName(key) }),
                 else => {},
             }
         }
@@ -407,6 +409,9 @@ pub fn Request(comptime Sink: type) type {
             }.f;
             if (walk.startsWith(K, p, &.{.tools})) return self.toolValue(w, v, p);
             if (walk.startsWith(K, p, &.{.mcp_servers})) return self.serverValue(w, v, p);
+            // A gateway that serves this format (OpenRouter's) also takes its plugins and its
+            // `:online` models, which search the web for the model.
+            if (tools.pluginsValue(K, self, w, v, p, 0)) return;
             switch (v) {
                 .begin => |c| {
                     if (c.isObject() and is(p, &.{.messages}) and w.indexAt(1) != null) {
@@ -429,6 +434,13 @@ pub fn Request(comptime Sink: type) type {
                         if (whole(&self.scratch, piece)) |text| {
                             self.sink.fact(.{ .model_asked = text });
                             if (self.scratch.cut) self.sink.fact(.{ .cut = "model_asked" });
+                            // A model that searches the web is a tool the provider runs; one
+                            // whose name was cut may be.
+                            if (self.scratch.cut) {
+                                self.declare(.unknown, "model");
+                            } else if (tools.searchModel(text)) {
+                                self.declare(.provider, "search_model");
+                            }
                             self.scratch.clear();
                         }
                     } else if (is(p, &.{ .thinking, .type })) {

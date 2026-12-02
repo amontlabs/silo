@@ -95,7 +95,7 @@ pub fn Reply(comptime Sink: type) type {
             // A part holds one call: one that names both is no call a reader agrees on.
             const runs: tools.Runner = if (self.has_call and self.has_code) .unknown else if (self.has_code) .provider else .program;
             const kind = if (self.has_code and !self.has_call) "executableCode" else "functionCall";
-            self.sink.fact(.{ .tool_call = .{ .index = self.calls, .kind = kind, .id = self.call_id.slice(), .name = self.call_name.slice(), .runs = runs } });
+            self.sink.fact(.{ .tool_call = .{ .index = self.calls, .kind = kind, .id = self.call_id.slice(), .name = self.call_name.slice(), .runs = runs, .cut = self.call_id.cut or self.call_name.cut } });
         }
 
         pub fn twice(self: *Self, key: K) void {
@@ -413,7 +413,7 @@ pub fn Request(comptime Sink: type) type {
                 .end => |c| {
                     if (c.isObject() and is(p, &.{ .contents, .parts }) and w.indexAt(nested + 2) != null) {
                         // A result names its call by id, or by the function's name when it has none.
-                        if (self.has_result) self.sink.account(.{ .tool_result = .{ .id = if (self.id.set) self.id.slice() else self.name.slice(), .bytes = self.bytes } });
+                        if (self.has_result) self.sink.account(.{ .tool_result = .{ .id = if (self.id.set) self.id.slice() else self.name.slice(), .bytes = self.bytes, .cut = if (self.id.set) self.id.cut else self.name.cut } });
                     }
                 },
                 .string => |piece| {

@@ -3,9 +3,16 @@
 //! another, or reach a terminal as a command to it. Control characters, DEL, the C1 controls,
 //! bytes that are not UTF-8, and the characters that change how text is shown without being seen
 //! (every default-ignorable character, bidi controls, variation selectors and tags among them,
-//! the line and paragraph separators) are written escaped, as the engine's other writers of text
-//! write them (`io/printable.zig`, which this module cannot import: it imports nothing). The
-//! backslash is escaped too, so an escape in the output is always the writer's.
+//! the line and paragraph separators) are written escaped. The list of those characters is the
+//! one of `io/printable.zig`, which this module cannot import: it imports nothing. The escapes
+//! are Silo's own and not those of `printable.writeEscaped` byte for byte: a character is
+//! `\uXXXX` (`\u{X}` past U+FFFF), a byte that is not UTF-8 is `\xNN`, and the backslash is
+//! `\\`, so that an escape in the output is always the writer's.
+//!
+//! An escaped byte takes up to four bytes of the line (`\xNN`), so the buffer a caller of
+//! `facts.asText` or `facts.accountText` gives must hold the longest line with each of its
+//! texts four times as long: about 1.6 KB for a tool call with its kind, id and name. A line
+//! that does not fit is written as a notice, never cut.
 
 const std = @import("std");
 

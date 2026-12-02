@@ -192,7 +192,7 @@ pub const Lines = struct {
     }
 
     fn writeFact(l: *Lines, f: facts.Fact) error{OutOfMemory}!void {
-        var buf: [1024]u8 = undefined;
+        var buf: [2048]u8 = undefined;
         switch (f) {
             .tool_input => |v| {
                 if (v.index < l.inputs.len) try l.inputs[v.index].appendSlice(l.gpa, v.bytes);
@@ -211,7 +211,7 @@ pub const Lines = struct {
     }
 
     fn writeAccount(l: *Lines, a: facts.Account) error{OutOfMemory}!void {
-        var buf: [1024]u8 = undefined;
+        var buf: [2048]u8 = undefined;
         try l.out.appendSlice(l.gpa, "program.");
         try l.line(facts.accountText(&buf, a));
     }

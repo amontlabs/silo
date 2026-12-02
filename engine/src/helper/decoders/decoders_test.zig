@@ -604,3 +604,51 @@ test "what a program writes cannot forge a line of the facts" {
     try testing.expectEqualStrings("model_asked=\\xffé\\u2028", facts.asText(&buf, .{ .model_asked = "\xffé\u{2028}" }).?);
     try testing.expectEqualStrings("model_asked=plain é 😀", facts.asText(&buf, .{ .model_asked = "plain é 😀" }).?);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Round 3 of the review
+// ---------------------------------------------------------------------------------------------
+
+test "an Anthropic request through a gateway for a search model or with plugins reaches past the boundary" {
+    try expectTools(.anthropic_messages, "{\"model\":\"anthropic/claude-fable-5-2:online\",\"messages\":[]}", .{ .provider = 1 });
+    try expectTools(.anthropic_messages, "{\"model\":\"claude-fable-5-2\",\"messages\":[]}", .{});
+    try expectTools(.anthropic_messages, "{\"model\":\"m\",\"messages\":[],\"plugins\":[{\"id\":\"web\"}]}", .{ .provider = 1 });
+    try expectTools(.anthropic_messages, "{\"model\":\"m\",\"plugins\":[{\"id\":\"file-parser\"},{\"id\":\"web\"}]}", .{ .provider = 1, .unknown = 1 });
+    try expectTools(.anthropic_messages, "{\"model\":\"m\",\"plugins\":[{\"max_results\":3}]}", .{ .unknown = 1 });
+    try expectTools(.anthropic_messages, "{\"model\":\"m\",\"plugins\":{\"id\":\"web\"}}", .{ .unknown = 1 });
+    try expectTools(.anthropic_messages, "{\"model\":\"m\",\"plugins\":[]}", .{});
+    // A model whose name was cut may be one that searches.
+    const long: [300]u8 = @splat('x');
+    var buf: [400]u8 = undefined;
+    try expectTools(.anthropic_messages, try std.fmt.bufPrint(&buf, "{{\"model\":\"{s}\"}}", .{long}), .{ .unknown = 1 });
+}
+
+test "a Google call or result whose id or name was cut says so" {
+    const long: [200]u8 = @splat('f');
+    var buf: [1024]u8 = undefined;
+    var r: Read = undefined;
+    try r.init(.gemini, .reply, .json);
+    defer r.deinit();
+    r.body.plain(try std.fmt.bufPrint(&buf, "{{\"candidates\":[{{\"content\":{{\"parts\":[{{\"functionCall\":{{\"name\":\"{s}\",\"args\":{{}}}}}}]}}}}]}}", .{long}));
+    r.body.finish();
+    try testing.expect(std.mem.find(u8, r.out.items, "tool_call index=0 runs=program kind=functionCall") != null);
+    try testing.expect(std.mem.find(u8, r.out.items, " cut=true\n") != null);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    _ = try request(.gemini, try std.fmt.bufPrint(&buf, "{{\"contents\":[{{\"parts\":[{{\"functionResponse\":{{\"name\":\"{s}\",\"response\":{{}}}}}}]}}]}}", .{long}), &out);
+    try testing.expect(std.mem.find(u8, out.items, "program.tool_result id=") != null);
+    try testing.expect(std.mem.find(u8, out.items, " cut=true\n") != null);
+    _ = try request(.gemini, "{\"contents\":[{\"parts\":[{\"functionResponse\":{\"name\":\"f\",\"response\":{}}}]}]}", &out);
+    try testing.expect(std.mem.find(u8, out.items, "cut=") == null);
+}
+
+test "a shell call of a Responses reply is not told as the program's" {
+    const doc = "{\"output\":[{\"type\":\"shell_call\",\"call_id\":\"c1\",\"action\":{}},{\"type\":\"local_shell_call\",\"call_id\":\"c2\"}]}";
+    var r: Read = undefined;
+    try r.init(.openai_responses, .reply, .json);
+    defer r.deinit();
+    r.body.plain(doc);
+    r.body.finish();
+    try testing.expect(std.mem.find(u8, r.out.items, "runs=unknown kind=shell_call") != null);
+    try testing.expect(std.mem.find(u8, r.out.items, "runs=program kind=local_shell_call") != null);
+}

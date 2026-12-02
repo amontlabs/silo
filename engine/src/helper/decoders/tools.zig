@@ -230,11 +230,14 @@ pub fn shellRunner(environment: Kind) Runner {
     return .unknown;
 }
 
-const responses_program_calls = [_][]const u8{ "function_call", "custom_tool_call", "local_shell_call", "shell_call", "apply_patch_call", "computer_call" };
+const responses_program_calls = [_][]const u8{ "function_call", "custom_tool_call", "local_shell_call", "apply_patch_call", "computer_call" };
 const responses_provider_calls = [_][]const u8{ "web_search_call", "file_search_call", "mcp_call", "code_interpreter_call", "image_generation_call" };
 
-/// A call in a Responses reply, by its item's `type`.
+/// A call in a Responses reply, by its item's `type`. A `shell_call` does not say whether the
+/// shell ran in the program's computer or in a container OpenAI hosts, so it is unknown, as the
+/// request's `shell` is when its environment is unclear.
 pub fn responsesCall(kind: []const u8) Runner {
+    if (std.mem.eql(u8, kind, "shell_call")) return .unknown;
     if (isOneOf(kind, &responses_program_calls)) return .program;
     if (isOneOf(kind, &responses_provider_calls)) return .provider;
     return .unknown;
