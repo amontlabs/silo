@@ -760,7 +760,7 @@ struct TimelineAxis {
             ticks = times.first.map { [TimelineScene.Tick(x: left, text: Self.text(for: $0, after: nil))] } ?? []
             return
         }
-        let stretches = zip(times, times.dropFirst()).map { Double($1 - $0) / 1_000_000_000 }
+        let stretches = zip(times, times.dropFirst()).map { Self.span($0, $1) / 1_000_000_000 }
         let counted = stretches.map { CGFloat(min(max($0, 0), TimelineLayout.longestCountedStretch)) }
         let total = counted.reduce(0, +)
         let spare = max(right - left - TimelineLayout.minStep * CGFloat(steps), 0)
@@ -798,8 +798,15 @@ struct TimelineAxis {
             if times[mid] <= ns { low = mid } else { high = mid }
         }
         guard times[high] > times[low] else { return positions[low] }
-        let part = CGFloat(Double(ns - times[low]) / Double(times[high] - times[low]))
+        let part = CGFloat(Self.span(times[low], ns) / Self.span(times[low], times[high]))
         return positions[low] + (positions[high] - positions[low]) * part
+    }
+
+    /// `to - from` in nanoseconds. Two times an engine sends may lie further apart than an
+    /// `Int64` holds, about 292 years: such a difference is taken in `Double`, which never traps.
+    static func span(_ from: Int64, _ to: Int64) -> Double {
+        let (difference, overflow) = to.subtractingReportingOverflow(from)
+        return overflow ? Double(to) - Double(from) : Double(difference)
     }
 
     /// `14:05`, or `Nov 30` when the day changed since the tick before.

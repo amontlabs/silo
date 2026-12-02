@@ -60,9 +60,11 @@ final class Harness {
         store.connectionState == .live && store.projection == engine.currentProjection
     }
 
-    /// EventuallyConverges: the store is live and shows the engine's state.
+    /// EventuallyConverges: the store is live and shows the engine's state, and History, built
+    /// off the main actor, holds it.
     func converge(_ what: String, timeout: Duration = .seconds(5)) async throws {
         try await eventually(what, timeout: timeout) { self.converged }
+        await store.historySettled()
     }
 
     func eventually(_ what: String, timeout: Duration = .seconds(5), _ condition: () -> Bool) async throws {

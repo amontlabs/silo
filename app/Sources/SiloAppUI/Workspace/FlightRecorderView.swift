@@ -487,7 +487,7 @@ struct RecorderModel: Sendable {
     /// an accent is written (`é` as one character, or `e` and a combining accent) as equal; a
     /// line whose bytes changed must still be worked out again.
     nonisolated static func sameBytes(_ lhs: String, _ rhs: String) -> Bool {
-        lhs.utf8.elementsEqual(rhs.utf8)
+        RecordLog.sameBytes(lhs, rhs)
     }
 
     /// Where a line goes among `rows`: its own index, else that of the first later line of

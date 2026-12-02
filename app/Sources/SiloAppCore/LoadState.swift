@@ -1,3 +1,4 @@
+import Darwin
 import SiloClient
 import Synchronization
 
@@ -272,7 +273,9 @@ public struct RecordLog: Equatable, Sendable {
 
     /// Whether this log and `other` hold the same lines byte for byte, including the truncation
     /// flag. Swift's `String ==` treats canonically equivalent Unicode sequences as equal; this
-    /// compares raw UTF-8 bytes so a re-read that changes only encoding counts as a change.
+    /// compares raw UTF-8 bytes so a re-read that changes only encoding counts as a change. A
+    /// line is decoded from its bytes alone (`RecordLine.decode(line:)`), so the same bytes are
+    /// the same line.
     public func sameBytes(as other: RecordLog?) -> Bool {
         guard let other, isTruncated == other.isTruncated, lines.count == other.lines.count else {
             return false
@@ -282,22 +285,50 @@ public struct RecordLog: Equatable, Sendable {
         }
         if sameStorage { return true }
         for (a, b) in zip(lines, other.lines) {
-            if a != b || !a.raw.utf8.elementsEqual(b.raw.utf8) { return false }
+            if a.seq != b.seq || !Self.sameBytes(a.raw, b.raw) { return false }
         }
         return true
     }
 
-    /// Adds `new`; a line already held is replaced by the newer read of it.
-    public mutating func merge(_ new: [RecordLine]) {
-        guard !new.isEmpty else { return }
+    /// Whether two texts are the same bytes. Text that shares its storage, as a line kept from
+    /// one read to the next does, is the same at once; other text is compared with `memcmp`, not
+    /// one byte at a time, so comparing every line held stays cheap however long the lines are.
+    public static func sameBytes(_ a: String, _ b: String) -> Bool {
+        let (x, y) = (a.utf8, b.utf8)
+        guard x.count == y.count else { return false }
+        guard !x.isEmpty else { return true }
+        let compared = x.withContiguousStorageIfAvailable { p in
+            y.withContiguousStorageIfAvailable { q in
+                p.baseAddress == q.baseAddress || memcmp(p.baseAddress!, q.baseAddress!, p.count) == 0
+            }
+        }
+        if let compared, let compared { return compared }
+        return x.elementsEqual(y)
+    }
+
+    /// Adds `new`; a line already held is replaced by the newer read of it. Returns whether the
+    /// lines held changed: a line was added, or one held was read again with other bytes. Only
+    /// the lines of `new` are compared, so a read that brings one line costs one line, however
+    /// many the log holds.
+    @discardableResult
+    public mutating func merge(_ new: [RecordLine]) -> Bool {
+        guard !new.isEmpty else { return false }
         var bySeq: [UInt64: RecordLine] = Dictionary(lines.map { ($0.seq, $0) }, uniquingKeysWith: { _, b in b })
-        for line in new { bySeq[line.seq] = line }
+        var changed = false
+        for line in new {
+            if let held = bySeq.updateValue(line, forKey: line.seq) {
+                if !changed, !Self.sameBytes(held.raw, line.raw) { changed = true }
+            } else {
+                changed = true
+            }
+        }
         var merged = bySeq.values.sorted { $0.seq < $1.seq }
         if merged.count > Self.capacity {
             merged.removeFirst(merged.count - Self.capacity)
             isTruncated = true
         }
         lines = merged
+        return changed
     }
 
     /// The seq of the last line held: a read that goes on from here asks for the lines past it.

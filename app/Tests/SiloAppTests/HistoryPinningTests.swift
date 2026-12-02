@@ -7,9 +7,9 @@ import Testing
 
 // A rebuilt engine numbers its computers, secrets, checkpoints, links and ports from 1 again, so
 // a number read in one history names another thing in the next. What a view asks for in one
-// history is never carried out in another (W3-1, 4D-6, 4D-7): the store refuses an action that
-// names a number of another history, every form and button passes the history it was drawn in,
-// and a pick made in one history is no pick in the next.
+// history is never carried out in another: the store refuses an action that names a number of
+// another history, every form and button passes the history it was drawn in, and a pick made in
+// one history is no pick in the next.
 
 @MainActor
 @Suite(.serialized) struct HistoryPinningTests {
