@@ -4,5 +4,6 @@
   "needs": [
     "fork-shares-disk-blocks"
   ],
-  "verdict": "take"
+  "verdict": "take",
+  "replaced_by": "checkpoint-per-system-v2"
 }
