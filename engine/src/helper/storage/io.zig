@@ -27,8 +27,8 @@ pub const Handle = struct { id: u32 };
 /// The longest name of a file in the folder.
 pub const name_max = 64;
 /// The most names a listing of the folder holds; a folder with more is refused. It holds the
-/// two files of each of the 256 deltas a chain reads, as many bases, the disk, a restore's two
-/// files and forks.
+/// two files of each of the 256 deltas a chain reads, 128 bases, the files of 128 forks, the
+/// disk and a restore's two files (`chain.zig`), with room to spare.
 pub const names_max = 1024;
 
 pub const Name = struct {

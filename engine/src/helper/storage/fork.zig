@@ -51,6 +51,12 @@ pub const Job = struct {
         var tb: [io_mod.name_max]u8 = undefined;
         var rb: [io_mod.name_max]u8 = undefined;
         if (try s.exists(chain_mod.fork_raw(&rb, id))) return error.Made;
+        // A fork more than the folder holds would keep the store from listing it.
+        var names: io_mod.Names = .{};
+        try s.list(&names);
+        var forks: usize = 0;
+        for (names.slice()) |*n| forks += @intFromBool(std.mem.startsWith(u8, n.slice(), "fork-"));
+        if (forks >= chain_mod.forks_max) return error.TooMany;
         try s.unlinkIfThere(chain_mod.fork_tmp(&tb, id));
         return .{ .id = id, .source = source, .tokens = tokens };
     }
@@ -179,6 +185,7 @@ pub fn cleanup(s: StorageIo, made: []const u64) io_mod.Error!void {
 
 const testing = std.testing;
 const image = @import("image.zig");
+const forks_max = chain_mod.forks_max;
 
 fn testFolder(sim: *io_mod.SimStorageIo) !void {
     const disk = try testing.allocator.alloc(u8, 40 * image.block_size);
@@ -216,4 +223,17 @@ test "a start removes the disks of forks the engine never recorded made" {
     try testing.expect(sim.contents(chain_mod.fork_raw(&rb, 3)) != null);
     try testing.expect(sim.contents(chain_mod.fork_raw(&rb, 4)) == null);
     try testing.expect(sim.contents(chain_mod.fork_tmp(&rb, 5)) == null);
+}
+
+test "a fork stops cleanly at the most forks a folder holds" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    try testFolder(&sim);
+    var rb: [io_mod.name_max]u8 = undefined;
+    for (1..forks_max + 1) |f| try sim.writeDurable(chain_mod.fork_raw(&rb, f), "made");
+    var store = try delta.Store.init(testing.allocator, sim.storage(), .{}, .{});
+    defer store.deinit();
+    try store.moment(1);
+    _ = try store.flushDisk();
+    try testing.expectError(error.TooMany, Job.start(&store, .{ .checkpoint = 1 }, forks_max + 1, &.{"SILOTOKEN-"}));
 }

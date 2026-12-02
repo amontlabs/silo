@@ -61,6 +61,8 @@ pub fn run(store: *delta.Store, target: u64, save: u64) Error!void {
     try store.flushBatch();
     // A committed restore left unfinished is ended first, never written over by another.
     if (try markedSave(s) != null) return error.Unfinished;
+    // The base this restore keeps must fit in the folder, as every base after it.
+    if ((try chain_mod.Chain.load(s)).base_count >= chain_mod.bases_max) return error.TooMany;
     try s.unlinkIfThere(chain_mod.restore_marker);
     try s.unlinkIfThere(chain_mod.restore_tmp);
     prepare(store, target, save) catch |err| {
@@ -272,4 +274,21 @@ test "a restore does not start over a committed one left unfinished" {
     try sim.writeDurable(chain_mod.restore_tmp, sim.contents(chain_mod.disk_name).?);
     try testing.expectError(error.Unfinished, run(&store, 1, 2));
     try testing.expect(sim.contents(chain_mod.restore_marker) != null);
+}
+
+test "a restore stops cleanly at the most bases a folder holds" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    try delta.testDisk(&sim, 4);
+    var nb: [io_mod.name_max]u8 = undefined;
+    for (1..chain_mod.bases_max + 1) |b| try sim.writeDurable(chain_mod.base_name(&nb, b), "old");
+    var store = try delta.Store.init(testing.allocator, sim.storage(), .{}, .{});
+    defer store.deinit();
+    const first = chain_mod.bases_max + 1;
+    try store.moment(first);
+    _ = try store.flushDisk();
+    try store.moment(first + 1);
+    _ = try store.flushDisk();
+    try testing.expectError(error.TooMany, run(&store, first, first + 1));
+    try testing.expect(sim.contents(chain_mod.restore_tmp) == null);
 }

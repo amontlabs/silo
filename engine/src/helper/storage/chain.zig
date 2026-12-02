@@ -25,8 +25,17 @@ pub const disk_name = "disk.raw";
 pub const restore_tmp = "restore.tmp";
 pub const restore_marker = "restore.marker";
 
-/// The most deltas, and the most bases, a folder holds.
+/// The most deltas a folder holds.
 pub const deltas_max = 256;
+/// The most bases a folder holds: one per restore whose save is kept.
+pub const bases_max = 128;
+/// The most forks, made or being made, a folder holds.
+pub const forks_max = 128;
+
+comptime {
+    // Every file a folder within these bounds holds fits in one listing of it.
+    if (2 * deltas_max + bases_max + 2 * forks_max + 3 > io_mod.names_max) @compileError("a folder's listing is too small for its bounds");
+}
 /// The largest disk, in blocks: 64 GiB.
 pub const disk_blocks_max = 1 << 24;
 /// Entries one index may hold for each block of the disk: a block copied again after a failed
@@ -95,7 +104,7 @@ pub const Chain = struct {
                 chain.deltas[chain.delta_count] = id;
                 chain.delta_count += 1;
             } else if (idOf(n.slice(), "base-", ".raw")) |id| {
-                if (chain.base_count == deltas_max) return error.TooMany;
+                if (chain.base_count == bases_max) return error.TooMany;
                 chain.bases[chain.base_count] = id;
                 chain.base_count += 1;
             }
