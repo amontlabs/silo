@@ -38,7 +38,8 @@ git fetch -q origin "pull/750/head"
 git checkout -q "$BASE"
 git merge -q --no-edit "$PR750"
 git am -q "$HERE"/patches/*.patch
-echo "applied $(ls "$HERE"/patches/*.patch | wc -l | tr -d ' ') patches on $BASE + PR 750"
+patches=("$HERE"/patches/*.patch)
+echo "applied ${#patches[@]} patches on $BASE + PR 750"
 
 # The standalone egress package is the series' pkg/outbound/egress_*.go under another package
 # name; the two must not drift.

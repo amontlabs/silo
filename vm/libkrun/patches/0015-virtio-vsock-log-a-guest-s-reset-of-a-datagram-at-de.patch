@@ -1,0 +1,48 @@
+From 4281ef5b2fddc929918d35647569e777822d9569 Mon Sep 17 00:00:00 2001
+From: Silo research <research@silo.invalid>
+Date: Mon, 30 Nov 2026 23:39:18 +0100
+Subject: [PATCH 15/15] virtio/vsock: log a guest's reset of a datagram at
+ debug level
+
+On macOS the timesync thread sends the guest a datagram on vsock port 123 once
+a minute. A guest without libkrun's timesync agent (any distribution's kernel
+and init) has nothing listening there and answers with a reset, as the
+virtio-vsock transport does for every packet to a closed port. libkrun logged
+each answer as an error, "unexpected dgram pkt: 3", once a minute for as long
+as the VM ran.
+
+A reset is the expected answer: log it at debug level with the port, and keep
+the error for other unexpected datagram operations.
+---
+ src/devices/src/virtio/vsock/muxer.rs | 18 +++++++++++-------
+ 1 file changed, 11 insertions(+), 7 deletions(-)
+
+diff --git a/src/devices/src/virtio/vsock/muxer.rs b/src/devices/src/virtio/vsock/muxer.rs
+index afdd07d4..d250c0ef 100644
+--- a/src/devices/src/virtio/vsock/muxer.rs
++++ b/src/devices/src/virtio/vsock/muxer.rs
+@@ -668,13 +668,17 @@ impl VsockMuxer {
+             defs::TSI_PROXY_RELEASE if self.tsi_flags.tsi_enabled() => {
+                 self.process_proxy_release(pkt)
+             }
+-            _ => {
+-                if pkt.op() == uapi::VSOCK_OP_RW {
+-                    self.process_dgram_rw(pkt);
+-                } else {
+-                    error!("unexpected dgram pkt: {}", pkt.op());
+-                }
+-            }
++            _ => match pkt.op() {
++                uapi::VSOCK_OP_RW => self.process_dgram_rw(pkt),
++                // The guest's answer to a datagram sent to a port where nothing listens: the
++                // timesync datagram on macOS (port 123) to a guest without a timesync agent,
++                // once a minute. Expected, not an error.
++                uapi::VSOCK_OP_RST => debug!(
++                    "guest reset a datagram: nothing listens on its port {}",
++                    pkt.src_port()
++                ),
++                op => error!("unexpected dgram pkt: {op}"),
++            },
+         }
+ 
+         Ok(())

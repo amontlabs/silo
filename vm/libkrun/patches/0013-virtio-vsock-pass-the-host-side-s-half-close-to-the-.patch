@@ -1,0 +1,263 @@
+From c1b99730fa59f46347e12617d48fcac2419d6683 Mon Sep 17 00:00:00 2001
+From: Silo research <research@silo.invalid>
+Date: Mon, 30 Nov 2026 23:17:10 +0100
+Subject: [PATCH 13/15] virtio/vsock: pass the host side's half-close to the
+ guest, end it at once
+
+When a host client of a listening unix port shut down its sending side
+(shutdown(SHUT_WR), which `nc -U` does when its input ends), recv() returned 0
+and the unix proxy reset the guest's end of the connection at once: whatever
+the guest was about to answer was lost. It then left the host socket open,
+neither closed nor shut down, until the reaper removed the proxy 5 seconds
+later; a client waiting for the end of the stream waited those 5 seconds, or
+for as long as the reaper overslept. The same happened when the guest reset a
+connection: the host side saw nothing until the reaper ran.
+
+Do what tsi_stream already does for TCP: on the host side's EOF, send the guest
+VSOCK_OP_SHUTDOWN with VSOCK_FLAGS_SHUTDOWN_SEND, stop polling the host socket,
+and keep delivering what the guest sends until it closes. When the connection
+ends (release), shut down the host socket's sending side at once, so the client
+reads its end then rather than when the proxy is removed. A send that finds the
+host side gone (EPIPE, ECONNRESET, ENOTCONN) resets the guest's end; data the
+guest sends on a connection already over is dropped.
+
+do_shutdown now shuts the host socket down one direction at a time: on macOS,
+shutdown(SHUT_RDWR) of a socket whose peer already shut down its own sending
+side fails with ENOTCONN and shuts down nothing, so the client never saw the
+guest's end of a half-closed connection.
+---
+ src/devices/src/virtio/vsock/proxy.rs         |  3 +
+ src/devices/src/virtio/vsock/tsi_dgram/mod.rs |  2 +-
+ .../src/virtio/vsock/tsi_stream/mod.rs        |  2 +-
+ .../src/virtio/vsock/unix_proxy/mod.rs        | 18 +++++
+ .../src/virtio/vsock/unix_proxy/unix.rs       | 68 ++++++++++++++++---
+ 5 files changed, 81 insertions(+), 12 deletions(-)
+
+diff --git a/src/devices/src/virtio/vsock/proxy.rs b/src/devices/src/virtio/vsock/proxy.rs
+index f535f391..6951788a 100644
+--- a/src/devices/src/virtio/vsock/proxy.rs
++++ b/src/devices/src/virtio/vsock/proxy.rs
+@@ -26,6 +26,9 @@ use utils::epoll::EventSet;
+ #[derive(Debug)]
+ pub enum RecvPkt {
+     Close,
++    /// The host side shut down its sending side: it will send nothing more, and may still
++    /// read what the guest sends.
++    Eof,
+     Error,
+     Read(usize),
+     WaitForCredit,
+diff --git a/src/devices/src/virtio/vsock/tsi_dgram/mod.rs b/src/devices/src/virtio/vsock/tsi_dgram/mod.rs
+index 60dc07cc..42983897 100644
+--- a/src/devices/src/virtio/vsock/tsi_dgram/mod.rs
++++ b/src/devices/src/virtio/vsock/tsi_dgram/mod.rs
+@@ -78,7 +78,7 @@ impl TsiDgramProxy {
+                         pkt.set_len(cnt as u32);
+                         pkt.hdr().len() + cnt
+                     }
+-                    RecvPkt::Close => {
++                    RecvPkt::Close | RecvPkt::Eof => {
+                         self.status = ProxyStatus::Closed;
+                         0
+                     }
+diff --git a/src/devices/src/virtio/vsock/tsi_stream/mod.rs b/src/devices/src/virtio/vsock/tsi_stream/mod.rs
+index cd8e0af7..297c362f 100644
+--- a/src/devices/src/virtio/vsock/tsi_stream/mod.rs
++++ b/src/devices/src/virtio/vsock/tsi_stream/mod.rs
+@@ -183,7 +183,7 @@ impl TsiStreamProxy {
+                         pkt.set_len(cnt as u32);
+                         pkt.hdr().len() + cnt
+                     }
+-                    Ok(RecvPkt::Close) => {
++                    Ok(RecvPkt::Close | RecvPkt::Eof) => {
+                         self.host_read_closed = true;
+                         self.init_data_pkt(&mut pkt);
+                         pkt.set_op(uapi::VSOCK_OP_SHUTDOWN)
+diff --git a/src/devices/src/virtio/vsock/unix_proxy/mod.rs b/src/devices/src/virtio/vsock/unix_proxy/mod.rs
+index dcbf6c1b..f8fbe06a 100644
+--- a/src/devices/src/virtio/vsock/unix_proxy/mod.rs
++++ b/src/devices/src/virtio/vsock/unix_proxy/mod.rs
+@@ -45,6 +45,9 @@ pub struct UnixProxy {
+     pub(crate) last_tx_cnt_sent: Wrapping<u32>,
+     pub(crate) push_cnt: Wrapping<u32>,
+     pub(crate) rx_cnt: Wrapping<u32>,
++    /// The host side shut down its sending side and the guest was told (VSOCK_OP_SHUTDOWN
++    /// with VSOCK_FLAGS_SHUTDOWN_SEND); what the guest sends is still delivered to it.
++    pub(crate) host_eof: bool,
+ }
+ 
+ impl UnixProxy {
+@@ -79,6 +82,7 @@ impl UnixProxy {
+             last_tx_cnt_sent: Wrapping(0),
+             push_cnt: Wrapping(0),
+             rx_cnt: Wrapping(0),
++            host_eof: false,
+         })
+     }
+ 
+@@ -113,6 +117,7 @@ impl UnixProxy {
+             peer_fwd_cnt: Wrapping(0),
+             push_cnt: Wrapping(0),
+             path: Default::default(),
++            host_eof: false,
+         }
+     }
+ 
+@@ -156,6 +161,16 @@ impl UnixProxy {
+                         self.status = ProxyStatus::Closed;
+                         0
+                     }
++                    RecvPkt::Eof => {
++                        // Tell the guest, as tsi_stream does, that the host side will send
++                        // nothing more; it can still send to the host side.
++                        self.host_eof = true;
++                        self.init_data_pkt(&mut pkt);
++                        pkt.set_op(uapi::VSOCK_OP_SHUTDOWN)
++                            .set_flags(uapi::VSOCK_FLAGS_SHUTDOWN_SEND)
++                            .set_len(0);
++                        pkt.hdr().len()
++                    }
+                     RecvPkt::Error => 0,
+                 },
+                 Err(e) => {
+@@ -177,6 +192,9 @@ impl UnixProxy {
+                 if let Err(e) = queue.add_used(&self.mem, head.index, len as u32) {
+                     error!("failed to add used elements to the queue: {e:?}");
+                 }
++                if self.host_eof {
++                    break;
++                }
+             }
+         }
+ 
+diff --git a/src/devices/src/virtio/vsock/unix_proxy/unix.rs b/src/devices/src/virtio/vsock/unix_proxy/unix.rs
+index 8bfd657a..933b6937 100644
+--- a/src/devices/src/virtio/vsock/unix_proxy/unix.rs
++++ b/src/devices/src/virtio/vsock/unix_proxy/unix.rs
+@@ -141,7 +141,7 @@ pub(crate) fn recv_to_pkt(proxy: &super::UnixProxy, pkt: &mut VsockPacket) -> Re
+                     debug!("recv rx_cnt={}", proxy.rx_cnt);
+                     RecvPkt::Read(cnt)
+                 } else {
+-                    RecvPkt::Close
++                    RecvPkt::Eof
+                 }
+             }
+             Err(e) => {
+@@ -230,6 +230,13 @@ pub(crate) fn confirm_connect(
+ pub(crate) fn sendmsg(proxy: &mut super::UnixProxy, pkt: &VsockPacket) -> ProxyUpdate {
+     let mut update = ProxyUpdate::default();
+ 
++    if proxy.status == ProxyStatus::Closed {
++        // The connection is over and its host side shut down: what the guest still sends
++        // has nowhere to go.
++        debug!("sendmsg: connection closed, dropping {} bytes: id={}", pkt.len(), proxy.id);
++        return update;
++    }
++
+     let ret = if let Some(buf) = pkt.buf() {
+         #[cfg(target_os = "macos")]
+         let flags = MsgFlags::empty();
+@@ -245,6 +252,19 @@ pub(crate) fn sendmsg(proxy: &mut super::UnixProxy, pkt: &VsockPacket) -> ProxyU
+                 proxy.tx_cnt += Wrapping(sent as u32);
+                 sent as i32
+             }
++            Err(err @ (Errno::EPIPE | Errno::ECONNRESET | Errno::ENOTCONN)) => {
++                // The host side is gone: nothing the guest sends can be delivered any more, so
++                // the connection ends for the guest too.
++                debug!("sendmsg: host side gone: id={}, err={err}", proxy.id);
++                if proxy.status != ProxyStatus::Closed {
++                    proxy.push_reset();
++                    proxy.status = ProxyStatus::Closed;
++                    update.polling = Some((proxy.id, proxy.fd.as_raw_fd(), EventSet::empty()));
++                    update.remove_proxy = ProxyRemoval::Deferred;
++                    update.signal_queue = true;
++                }
++                -(err as i32)
++            }
+             Err(err) => {
+                 #[cfg(target_os = "macos")]
+                 let errno = -linux_errno_raw(err as i32);
+@@ -339,19 +359,29 @@ pub(crate) fn do_shutdown(proxy: &mut super::UnixProxy, pkt: &VsockPacket) {
+     let recv_off = pkt.flags() & super::uapi::VSOCK_FLAGS_SHUTDOWN_RCV != 0;
+     let send_off = pkt.flags() & super::uapi::VSOCK_FLAGS_SHUTDOWN_SEND != 0;
+ 
+-    let how = if recv_off && send_off {
+-        Shutdown::Both
+-    } else if recv_off {
+-        Shutdown::Read
+-    } else {
+-        Shutdown::Write
+-    };
+-
+-    if let Err(e) = shutdown(proxy.fd.as_raw_fd(), how) {
++    // One direction at a time: on macOS, shutdown(SHUT_RDWR) of a socket whose peer already
++    // shut down its own sending side fails with ENOTCONN and shuts down nothing, so the host
++    // side would never see the guest's end.
++    if send_off {
++        end_host_side(proxy);
++    }
++    if recv_off
++        && let Err(e) = shutdown(proxy.fd.as_raw_fd(), Shutdown::Read)
++        && e != Errno::ENOTCONN
++    {
+         warn!("error sending shutdown to socket: {e}");
+     }
+ }
+ 
++/// Shuts down the sending side of the host socket: the host client reads its end of stream.
++fn end_host_side(proxy: &super::UnixProxy) {
++    if let Err(e) = shutdown(proxy.fd.as_raw_fd(), Shutdown::Write)
++        && e != Errno::ENOTCONN
++    {
++        warn!("error sending shutdown to socket: id={}, err={e}", proxy.id);
++    }
++}
++
+ pub(crate) fn release(proxy: &mut super::UnixProxy) -> ProxyUpdate {
+     debug!(
+         "release: id={}, tx_cnt={}, last_tx_cnt={}",
+@@ -367,8 +397,18 @@ pub(crate) fn release(proxy: &mut super::UnixProxy) -> ProxyUpdate {
+         _ => ProxyRemoval::Deferred,
+     };
+ 
++    // The connection is over. The host side sees its end now rather than when the reaper
++    // drops the proxy, and its socket is no longer polled.
++    let polled = matches!(
++        proxy.status,
++        ProxyStatus::Connected | ProxyStatus::WaitingCreditUpdate
++    );
++    end_host_side(proxy);
++    proxy.status = ProxyStatus::Closed;
++
+     ProxyUpdate {
+         remove_proxy,
++        polling: polled.then(|| (proxy.id, proxy.fd.as_raw_fd(), EventSet::empty())),
+         ..Default::default()
+     }
+ }
+@@ -403,6 +443,7 @@ pub(crate) fn process_event(proxy: &mut super::UnixProxy, evset: EventSet) -> Pr
+     if evset.intersects(EventSet::IN | EventSet::HANG_UP) {
+         debug!("process_event: IN");
+         if proxy.status == ProxyStatus::Connected {
++            let host_eof_before = proxy.host_eof;
+             let (signal_queue, wait_credit) = proxy.recv_pkt();
+             update.signal_queue = signal_queue;
+ 
+@@ -423,10 +464,17 @@ pub(crate) fn process_event(proxy: &mut super::UnixProxy, evset: EventSet) -> Pr
+                 );
+ 
+                 proxy.push_reset();
++                end_host_side(proxy);
+                 update.signal_queue = true;
+                 update.polling = Some((proxy.id, proxy.fd.as_raw_fd(), EventSet::empty()));
+                 update.remove_proxy = ProxyRemoval::Deferred;
+                 return update;
++            } else if proxy.host_eof && !host_eof_before {
++                // The host side shut down its sending side (`nc -U` does when its input ends).
++                // recv_pkt passed that on as TCP would; what the guest still sends is delivered
++                // until the guest closes. Resetting here would drop the guest's answer.
++                debug!("process_event: host side sent EOF: id={}", proxy.id);
++                update.polling = Some((proxy.id, proxy.fd.as_raw_fd(), EventSet::empty()));
+             } else if proxy.status == ProxyStatus::WaitingCreditUpdate {
+                 debug!("process_event: WaitingCreditUpdate");
+                 update.polling = Some((proxy.id, proxy.fd.as_raw_fd(), EventSet::empty()));

@@ -1,0 +1,103 @@
+From 5905a44c0d1ee265c15a8235639fa2360c5c2e37 Mon Sep 17 00:00:00 2001
+From: Silo research <research@silo.invalid>
+Date: Mon, 30 Nov 2026 23:29:32 +0100
+Subject: [PATCH 10/15] virtio/net: size a unixgram socket the caller hands
+ over as one libkrun opens
+
+Unixgram::open sets the send buffer of the socket it opens to the largest frame
+(on macOS a datagram socket's send buffer is also the largest datagram it
+sends) and the receive buffer to 7 MiB. A socket handed over with
+krun_net_device_new_unixgram_fd got neither: on macOS it kept a 2,048-byte
+send buffer, small frames went through and every bulk transfer failed in both
+directions, until the caller sized it itself.
+
+Give a handed socket at least the same buffers; a larger one the caller set is
+kept.
+---
+ src/devices/src/virtio/net/unixgram.rs | 62 ++++++++++++++++++++++++++
+ 1 file changed, 62 insertions(+)
+
+diff --git a/src/devices/src/virtio/net/unixgram.rs b/src/devices/src/virtio/net/unixgram.rs
+index b984e1e0..edfe25d4 100644
+--- a/src/devices/src/virtio/net/unixgram.rs
++++ b/src/devices/src/virtio/net/unixgram.rs
+@@ -58,6 +58,12 @@ impl Unixgram {
+             Err(e) => error!("couldn't obtain fd flags id={fd:?}, err={e}"),
+         };
+ 
++        // A socket handed by the caller (krun_net_device_new_unixgram_fd) gets at least the
++        // buffers open() gives its own: on macOS a datagram socket's send buffer is also the
++        // largest datagram it sends, 2,048 bytes by default, too small for most frames.
++        grow_buffer(&fd, sockopt::SndBuf, SOCKET_SNDBUF);
++        grow_buffer(&fd, sockopt::RcvBuf, SOCKET_RCVBUF);
++
+         #[cfg(target_os = "macos")]
+         {
+             // nix doesn't provide an abstraction for SO_NOSIGPIPE, fall back to libc.
+@@ -125,6 +131,19 @@ impl Unixgram {
+     }
+ }
+ 
++/// Raises a socket buffer to `size`, and leaves a larger one as it is.
++fn grow_buffer<O>(fd: &OwnedFd, opt: O, size: usize)
++where
++    O: nix::sys::socket::GetSockOpt<Val = usize> + nix::sys::socket::SetSockOpt<Val = usize> + Copy,
++{
++    if getsockopt(fd, opt).is_ok_and(|current| current >= size) {
++        return;
++    }
++    if let Err(e) = setsockopt(fd, opt, &size) {
++        log::warn!("Failed to set a socket buffer to {size} bytes: {e}");
++    }
++}
++
+ impl NetBackend for Unixgram {
+     /// Try to read a frame the proxy. If no bytes are available reports ReadError::NothingRead
+     fn read_frame(&mut self, buf: &mut [u8]) -> Result<usize, ReadError> {
+@@ -187,3 +206,46 @@ impl NetBackend for Unixgram {
+         50
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::os::unix::net::UnixDatagram;
++
++    const VNET_HDR_LEN_FOR_TESTS: usize = super::super::VNET_HDR_LEN;
++
++    /// A socket handed to the backend (krun_net_device_new_unixgram_fd) must carry frames as
++    /// large as one the backend opens itself: on macOS a datagram socket's send buffer is also
++    /// the largest datagram it sends, 2,048 bytes by default.
++    #[test]
++    fn a_handed_socket_carries_a_full_frame() {
++        let (ours, theirs) = UnixDatagram::pair().unwrap();
++        // The proxy sizes its own end, as gvproxy does for an fd:// socket; on macOS the
++        // receiver's buffer also bounds a datagram.
++        let theirs_fd = OwnedFd::from(theirs);
++        setsockopt(&theirs_fd, sockopt::RcvBuf, &(4 << 20)).unwrap();
++        let theirs = UnixDatagram::from(theirs_fd);
++        let mut backend = Unixgram::new(OwnedFd::from(ours));
++        let hdr_len = VNET_HDR_LEN_FOR_TESTS;
++        for payload in [1500usize, 9000, 65520] {
++            let mut frame = vec![0xa5u8; hdr_len + payload];
++            assert!(
++                backend.write_frame(hdr_len, &mut frame).is_ok(),
++                "a {payload}-byte frame"
++            );
++            let mut got = vec![0u8; 70000];
++            assert_eq!(theirs.recv(&mut got).unwrap(), payload);
++        }
++    }
++
++    /// A buffer the caller made larger than the backend's own is kept.
++    #[test]
++    fn a_larger_buffer_set_by_the_caller_is_kept() {
++        let (ours, _theirs) = UnixDatagram::pair().unwrap();
++        let fd = OwnedFd::from(ours);
++        setsockopt(&fd, sockopt::RcvBuf, &(SOCKET_RCVBUF + 4096)).unwrap();
++        let before = getsockopt(&fd, sockopt::RcvBuf).unwrap();
++        let backend = Unixgram::new(fd);
++        assert_eq!(getsockopt(&backend.fd, sockopt::RcvBuf).unwrap(), before);
++    }
++}

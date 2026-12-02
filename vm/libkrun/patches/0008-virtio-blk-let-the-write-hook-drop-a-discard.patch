@@ -1,0 +1,374 @@
+From 4628e43f8e93d5d4c782f2181ecd27bd60353320 Mon Sep 17 00:00:00 2001
+From: Silo research <research@silo.invalid>
+Date: Mon, 30 Nov 2026 23:37:50 +0100
+Subject: [PATCH 08/15] virtio/blk: let the write hook drop a discard
+
+A delta checkpoint keeps the old bytes of each block the guest changes after
+the checkpoint's moment, so before a discard lands its hook must copy every
+block the discard names that the checkpoint still holds: 1 GiB a second on the
+block worker's thread, which the guest's discard waits for. What the guest reads
+from a discarded range is not specified (unlike write-zeroes), so the device
+may as well leave those bytes in place; the space comes back when the
+checkpoint is merged or removed, as with a clone.
+
+The hook now answers with BlockChangeAnswer: Proceed, ProceedAndReport (the
+written bytes, as before) or DropDiscard, which completes a discard without
+touching the disk. DropDiscard for a write or a write-zeroes fails the request,
+since those must land. In C, a return of 2 is DropDiscard.
+---
+ bindings/libkrun-via-libc/ffier-krun.json |  7 ++-
+ include/libkrun.h                         |  7 ++-
+ src/devices/src/virtio/block/device.rs    | 53 +++++++++++++-----
+ src/devices/src/virtio/block/mod.rs       |  2 +-
+ src/devices/src/virtio/block/worker.rs    | 65 +++++++++++++++++++++--
+ src/devices/src/virtio/mod.rs             |  2 +-
+ src/libkrun/src/api/device_builders.rs    | 45 +++++++++++++---
+ 7 files changed, 149 insertions(+), 32 deletions(-)
+
+diff --git a/bindings/libkrun-via-libc/ffier-krun.json b/bindings/libkrun-via-libc/ffier-krun.json
+index d6455935..371337ba 100644
+--- a/bindings/libkrun-via-libc/ffier-krun.json
++++ b/bindings/libkrun-via-libc/ffier-krun.json
+@@ -2659,8 +2659,11 @@
+             " checked to lie inside the disk. No other change to",
+             " the disk happens while it runs, so the range still holds its old bytes: a hook can copy",
+             " them, for example to keep a checkpoint. A return of 1 lets the change go on and has the",
+-            " written hook (`set_written_hook`) called with the bytes of a write once they land. Any",
+-            " other return than 0 or 1 fails the request with an I/O error and leaves the disk",
++            " written hook (`set_written_hook`) called with the bytes of a write once they land. A",
++            " return of 2 completes a discard without changing the disk: what the guest reads from a",
++            " discarded range is not specified, so a hook that still needs its old bytes (an open",
++            " checkpoint) keeps them without copying them; for a write or a write-zeroes, 2 fails the",
++            " request. Any other return fails the request with an I/O error and leaves the disk",
+             " unchanged. Reads and flushes do not call it.",
+             "",
+             " # Safety",
+diff --git a/include/libkrun.h b/include/libkrun.h
+index 04015154..5637fdbd 100644
+--- a/include/libkrun.h
++++ b/include/libkrun.h
+@@ -807,8 +807,11 @@ typedef void (*krun_block_device_set_read_pool_size_fn)(KrunBlockDevice handle,
+  * checked to lie inside the disk. No other change to
+  * the disk happens while it runs, so the range still holds its old bytes: a hook can copy
+  * them, for example to keep a checkpoint. A return of 1 lets the change go on and has the
+- * written hook (`set_written_hook`) called with the bytes of a write once they land. Any
+- * other return than 0 or 1 fails the request with an I/O error and leaves the disk
++ * written hook (`set_written_hook`) called with the bytes of a write once they land. A
++ * return of 2 completes a discard without changing the disk: what the guest reads from a
++ * discarded range is not specified, so a hook that still needs its old bytes (an open
++ * checkpoint) keeps them without copying them; for a write or a write-zeroes, 2 fails the
++ * request. Any other return fails the request with an I/O error and leaves the disk
+  * unchanged. Reads and flushes do not call it.
+  *
+  * # Safety
+diff --git a/src/devices/src/virtio/block/device.rs b/src/devices/src/virtio/block/device.rs
+index 7928286d..d8562053 100644
+--- a/src/devices/src/virtio/block/device.rs
++++ b/src/devices/src/virtio/block/device.rs
+@@ -95,17 +95,36 @@ pub enum BlockChangeKind {
+ /// `VIRTIO_BLK_S_IOERR` and leaves the disk untouched. While it runs, no other request of this
+ /// device changes the disk, so the range still holds the bytes it held before the request.
+ ///
+-/// `before_write` returns whether the hook wants the bytes of this change. When it returns
+-/// `Ok(true)` for a write, `written` is called with the bytes the guest wrote, on the same
+-/// thread, after they have landed and before the guest is told the request completed. Discards
+-/// and write-zeroes never call `written`: their bytes are known from the range. An embedder that
+-/// follows a region of the disk (a filesystem journal, for example) returns `true` for the writes
+-/// that touch it and copies only that part of `data`.
++/// `before_write` returns what happens to the change. When it returns
++/// `Ok(BlockChangeAnswer::ProceedAndReport)` for a write, `written` is called with the bytes the
++/// guest wrote, on the same thread, after they have landed and before the guest is told the
++/// request completed. Discards and write-zeroes never call `written`: their bytes are known from
++/// the range. An embedder that follows a region of the disk (a filesystem journal, for example)
++/// asks for the bytes of the writes that touch it and copies only that part of `data`.
+ pub trait BlockWriteHook: Send + Sync {
+-    fn before_write(&self, kind: BlockChangeKind, offset: u64, len: u64) -> io::Result<bool>;
++    fn before_write(
++        &self,
++        kind: BlockChangeKind,
++        offset: u64,
++        len: u64,
++    ) -> io::Result<BlockChangeAnswer>;
+     fn written(&self, _offset: u64, _data: &[u8]) {}
+ }
+ 
++/// What a write hook decides for a change before it lands.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum BlockChangeAnswer {
++    /// The change lands.
++    Proceed,
++    /// The change lands, and `written` gets the bytes of a write once they have.
++    ProceedAndReport,
++    /// A discard completes without changing the disk. What the guest reads from a discarded
++    /// range is not specified, so its old bytes may stay: a hook that still needs them (an open
++    /// delta checkpoint) keeps them without copying them. For a write or a write-zeroes, which
++    /// must land, the request fails.
++    DropDiscard,
++}
++
+ pub(crate) struct DiskProperties {
+     cache_type: CacheType,
+     pub(crate) file: Arc<RwLock<FormatAccess<Box<dyn DynStorage>>>>,
+@@ -159,19 +178,25 @@ impl DiskProperties {
+         }
+     }
+ 
+-    /// Tells the hook of a change before it lands; `Ok(true)` when it wants the written bytes.
++    /// Tells the hook of a change before it lands, and returns what the hook decided.
+     pub(crate) fn before_write(
+         &self,
+         kind: BlockChangeKind,
+         offset: u64,
+         len: u64,
+-    ) -> Result<bool, RequestError> {
+-        match &self.write_hook {
+-            Some(hook) => hook
+-                .before_write(kind, offset, len)
+-                .map_err(RequestError::RefusedByWriteHook),
+-            None => Ok(false),
++    ) -> Result<BlockChangeAnswer, RequestError> {
++        let Some(hook) = &self.write_hook else {
++            return Ok(BlockChangeAnswer::Proceed);
++        };
++        let answer = hook
++            .before_write(kind, offset, len)
++            .map_err(RequestError::RefusedByWriteHook)?;
++        if answer == BlockChangeAnswer::DropDiscard && kind != BlockChangeKind::Discard {
++            return Err(RequestError::RefusedByWriteHook(io::Error::other(
++                "only a discard can be dropped",
++            )));
+         }
++        Ok(answer)
+     }
+ 
+     /// Gives the hook the bytes a write put at `offset`, read again from the guest's buffers.
+diff --git a/src/devices/src/virtio/block/mod.rs b/src/devices/src/virtio/block/mod.rs
+index aa71a214..99e564d3 100644
+--- a/src/devices/src/virtio/block/mod.rs
++++ b/src/devices/src/virtio/block/mod.rs
+@@ -7,7 +7,7 @@ pub mod device;
+ mod worker;
+ 
+ #[cfg(feature = "blk")]
+-pub use self::device::{Block, BlockChangeKind, BlockWriteHook, CacheType};
++pub use self::device::{Block, BlockChangeAnswer, BlockChangeKind, BlockWriteHook, CacheType};
+ 
+ use vm_memory::GuestMemoryError;
+ 
+diff --git a/src/devices/src/virtio/block/worker.rs b/src/devices/src/virtio/block/worker.rs
+index e8001c82..2fcb5a57 100644
+--- a/src/devices/src/virtio/block/worker.rs
++++ b/src/devices/src/virtio/block/worker.rs
+@@ -1,7 +1,7 @@
+ use crate::virtio::descriptor_utils::{Reader, Writer};
+ 
+ use super::super::DeviceQueue;
+-use super::device::{BlockChangeKind, CacheType, DiskProperties};
++use super::device::{BlockChangeAnswer, BlockChangeKind, CacheType, DiskProperties};
+ use crate::virtio::DescriptorChain;
+ 
+ use crate::virtio::InterruptTransport;
+@@ -535,7 +535,8 @@ impl BlockWorker {
+                 }
+                 let (offset, len) =
+                     disk.checked_range(request_header.sector, data_len as u64 / 512)?;
+-                let wants_bytes = disk.before_write(BlockChangeKind::Write, offset, len)?;
++                let wants_bytes = disk.before_write(BlockChangeKind::Write, offset, len)?
++                    == BlockChangeAnswer::ProceedAndReport;
+                 let mut again = wants_bytes.then(|| reader.clone());
+                 let written = reader
+                     .read_to_at(disk, data_len, offset)
+@@ -574,7 +575,11 @@ impl BlockWorker {
+                     discard_write_data.sector,
+                     discard_write_data.num_sectors.into(),
+                 )?;
+-                disk.before_write(BlockChangeKind::Discard, offset, len)?;
++                if disk.before_write(BlockChangeKind::Discard, offset, len)?
++                    == BlockChangeAnswer::DropDiscard
++                {
++                    return Ok(0);
++                }
+                 disk.file
+                     .write()
+                     .unwrap()
+@@ -988,13 +993,19 @@ mod write_hook_tests {
+         image: std::fs::File,
+         refuse: bool,
+         want_bytes: bool,
++        drop_changes: bool,
+         seen: Mutex<Vec<(u64, Vec<u8>)>>,
+         written: Mutex<Vec<(u64, Vec<u8>)>>,
+         kinds: Mutex<Vec<BlockChangeKind>>,
+     }
+ 
+     impl BlockWriteHook for Recorder {
+-        fn before_write(&self, kind: BlockChangeKind, offset: u64, len: u64) -> io::Result<bool> {
++        fn before_write(
++            &self,
++            kind: BlockChangeKind,
++            offset: u64,
++            len: u64,
++        ) -> io::Result<BlockChangeAnswer> {
+             assert!(offset.checked_add(len).unwrap() <= DISK_SECTORS * 512);
+             self.kinds.lock().unwrap().push(kind);
+             let mut old = vec![0; len as usize];
+@@ -1003,7 +1014,13 @@ mod write_hook_tests {
+             if self.refuse {
+                 return Err(io::Error::other("refused"));
+             }
+-            Ok(self.want_bytes)
++            Ok(if self.drop_changes {
++                BlockChangeAnswer::DropDiscard
++            } else if self.want_bytes {
++                BlockChangeAnswer::ProceedAndReport
++            } else {
++                BlockChangeAnswer::Proceed
++            })
+         }
+ 
+         fn written(&self, offset: u64, data: &[u8]) {
+@@ -1022,7 +1039,15 @@ mod write_hook_tests {
+             Self::with(refuse, false)
+         }
+ 
++        fn dropping() -> Self {
++            Self::build(false, false, true)
++        }
++
+         fn with(refuse: bool, want_bytes: bool) -> Self {
++            Self::build(refuse, want_bytes, false)
++        }
++
++        fn build(refuse: bool, want_bytes: bool, drop_changes: bool) -> Self {
+             let backing = TempFile::new().unwrap();
+             let content: Vec<u8> = (0..DISK_SECTORS * 512).map(|i| (i / 512) as u8).collect();
+             backing.as_file().write_all_at(&content, 0).unwrap();
+@@ -1037,6 +1062,7 @@ mod write_hook_tests {
+                 image: backing.as_file().try_clone().unwrap(),
+                 refuse,
+                 want_bytes,
++                drop_changes,
+                 seen: Mutex::new(Vec::new()),
+                 written: Mutex::new(Vec::new()),
+                 kinds: Mutex::new(Vec::new()),
+@@ -1354,4 +1380,33 @@ mod write_hook_tests {
+         );
+         assert!(f.hook.written.lock().unwrap().is_empty());
+     }
++
++    #[test]
++    fn a_dropped_discard_completes_and_leaves_the_disk() {
++        // The control: a discard the hook lets through does change this disk (a punched hole
++        // reads as zeroes).
++        let control = Fixture::new(false);
++        let before = control.image();
++        assert_eq!(control.request(VIRTIO_BLK_T_DISCARD, 0, range(8, 16)), OK);
++        assert_ne!(control.image(), before);
++
++        let f = Fixture::dropping();
++        let before = f.image();
++        assert_eq!(f.request(VIRTIO_BLK_T_DISCARD, 0, range(8, 16)), OK);
++        assert_eq!(f.seen(), vec![(8 * 512, 16 * 512)]);
++        assert_eq!(f.image(), before);
++    }
++
++    #[test]
++    fn only_a_discard_can_be_dropped() {
++        let f = Fixture::dropping();
++        let before = f.image();
++        assert_eq!(
++            f.request(VIRTIO_BLK_T_OUT, 0, Body::Data(vec![0xaa; 512])),
++            IOERR
++        );
++        assert_eq!(f.request(VIRTIO_BLK_T_WRITE_ZEROES, 0, range(1, 1)), IOERR);
++        assert_eq!(f.seen().len(), 2);
++        assert_eq!(f.image(), before);
++    }
+ }
+diff --git a/src/devices/src/virtio/mod.rs b/src/devices/src/virtio/mod.rs
+index 2dd4f034..fa7e0ed9 100644
+--- a/src/devices/src/virtio/mod.rs
++++ b/src/devices/src/virtio/mod.rs
+@@ -43,7 +43,7 @@ pub mod vsock;
+ #[cfg(not(feature = "tee"))]
+ pub use self::balloon::*;
+ #[cfg(feature = "blk")]
+-pub use self::block::{Block, BlockChangeKind, BlockWriteHook, CacheType};
++pub use self::block::{Block, BlockChangeAnswer, BlockChangeKind, BlockWriteHook, CacheType};
+ pub use self::console::*;
+ pub use self::device::*;
+ #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+diff --git a/src/libkrun/src/api/device_builders.rs b/src/libkrun/src/api/device_builders.rs
+index 9c19631e..9c494c8c 100644
+--- a/src/libkrun/src/api/device_builders.rs
++++ b/src/libkrun/src/api/device_builders.rs
+@@ -1617,10 +1617,12 @@ impl devices::virtio::BlockWriteHook for CBlockWriteHook {
+         kind: devices::virtio::BlockChangeKind,
+         offset: u64,
+         len: u64,
+-    ) -> std::io::Result<bool> {
++    ) -> std::io::Result<devices::virtio::BlockChangeAnswer> {
++        use devices::virtio::BlockChangeAnswer;
+         match unsafe { (self.hook)(self.user, kind as u32, offset, len) } {
+-            0 => Ok(false),
+-            1 if self.written.is_some() => Ok(true),
++            0 => Ok(BlockChangeAnswer::Proceed),
++            1 if self.written.is_some() => Ok(BlockChangeAnswer::ProceedAndReport),
++            2 => Ok(BlockChangeAnswer::DropDiscard),
+             code => Err(std::io::Error::other(format!("write hook returned {code}"))),
+         }
+     }
+@@ -1697,8 +1699,11 @@ impl BlockDevice {
+     /// checked to lie inside the disk. No other change to
+     /// the disk happens while it runs, so the range still holds its old bytes: a hook can copy
+     /// them, for example to keep a checkpoint. A return of 1 lets the change go on and has the
+-    /// written hook (`set_written_hook`) called with the bytes of a write once they land. Any
+-    /// other return than 0 or 1 fails the request with an I/O error and leaves the disk
++    /// written hook (`set_written_hook`) called with the bytes of a write once they land. A
++    /// return of 2 completes a discard without changing the disk: what the guest reads from a
++    /// discarded range is not specified, so a hook that still needs its old bytes (an open
++    /// checkpoint) keeps them without copying them; for a write or a write-zeroes, 2 fails the
++    /// request. Any other return fails the request with an I/O error and leaves the disk
+     /// unchanged. Reads and flushes do not call it.
+     ///
+     /// # Safety
+@@ -2544,11 +2549,37 @@ mod block_write_hook_tests {
+                 .unwrap();
+         }
+         let hook = device.take_write_hook().unwrap();
+-        assert!(
++        assert_eq!(
+             hook.before_write(devices::virtio::BlockChangeKind::Write, 0, 512)
+-                .unwrap()
++                .unwrap(),
++            devices::virtio::BlockChangeAnswer::ProceedAndReport
+         );
+         hook.written(100, &[1, 2, 3]);
+         assert_eq!(seen.load(Ordering::Relaxed), 106);
+     }
++
++    unsafe extern "C" fn drop_everything(
++        _user: *const c_void,
++        _kind: u32,
++        _offset: u64,
++        _len: u64,
++    ) -> i32 {
++        2
++    }
++
++    #[test]
++    fn a_return_of_2_drops_a_discard() {
++        let mut device = BlockDevice::new("d", "/nonexistent", DiskFormat::Raw).unwrap();
++        unsafe {
++            device
++                .set_write_hook(drop_everything as *const c_void, std::ptr::null())
++                .unwrap()
++        };
++        let hook = device.take_write_hook().unwrap();
++        assert_eq!(
++            hook.before_write(devices::virtio::BlockChangeKind::Discard, 0, 4096)
++                .unwrap(),
++            devices::virtio::BlockChangeAnswer::DropDiscard
++        );
++    }
+ }

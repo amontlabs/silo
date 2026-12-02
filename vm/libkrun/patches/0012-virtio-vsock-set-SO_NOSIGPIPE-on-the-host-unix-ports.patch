@@ -1,0 +1,67 @@
+From 9d3b63d4e01af148a6a37a704e2e73f8a8cd4c1a Mon Sep 17 00:00:00 2001
+From: Silo research <research@silo.invalid>
+Date: Mon, 30 Nov 2026 23:12:43 +0100
+Subject: [PATCH 12/15] virtio/vsock: set SO_NOSIGPIPE on the host unix ports
+ libkrun listens on
+
+On macOS, sendmsg() passes no flag that stops a send to a closed peer from
+raising SIGPIPE: MSG_NOSIGNAL does not exist there, and the sockets libkrun
+creates itself set SO_NOSIGPIPE for that reason. The sockets accepted on a
+listening unix port (krun_vsock_device_add_unix_port with listen) did not. A
+guest that writes to a connection whose host client has just closed it, which
+happens whenever a client closes before reading everything, raised SIGPIPE in
+the VMM's process, and a process that does not ignore SIGPIPE (a C, Swift or
+Zig host; Rust binaries ignore it) ended with the guest in it.
+
+Set SO_NOSIGPIPE on the listening socket: accepted sockets inherit it, also
+one whose client closed before the accept, on which macOS refuses setsockopt
+with EINVAL. The send then fails with EPIPE.
+---
+ .../src/virtio/vsock/unix_proxy/unix.rs       | 27 +++++++++++++++++++
+ 1 file changed, 27 insertions(+)
+
+diff --git a/src/devices/src/virtio/vsock/unix_proxy/unix.rs b/src/devices/src/virtio/vsock/unix_proxy/unix.rs
+index c8f839a3..8bfd657a 100644
+--- a/src/devices/src/virtio/vsock/unix_proxy/unix.rs
++++ b/src/devices/src/virtio/vsock/unix_proxy/unix.rs
+@@ -63,6 +63,27 @@ pub(crate) fn create_socket(id: u64) -> Result<PlatformHandle, ProxyError> {
+     Ok(fd)
+ }
+ 
++#[cfg(target_os = "macos")]
++fn set_nosigpipe(fd: &OwnedFd, id: u64) {
++    // nix doesn't provide an abstraction for SO_NOSIGPIPE, fall back to libc.
++    let option_value: libc::c_int = 1;
++    let ret = unsafe {
++        libc::setsockopt(
++            fd.as_raw_fd(),
++            libc::SOL_SOCKET,
++            libc::SO_NOSIGPIPE,
++            &option_value as *const _ as *const libc::c_void,
++            std::mem::size_of_val(&option_value) as libc::socklen_t,
++        )
++    };
++    if ret != 0 {
++        warn!(
++            "error setting SO_NOSIGPIPE: id={id}, err={}",
++            std::io::Error::last_os_error()
++        );
++    }
++}
++
+ pub(crate) fn switch_to_connected(proxy: &mut super::UnixProxy) {
+     proxy.status = ProxyStatus::Connected;
+     match fcntl(&proxy.fd, FcntlArg::F_GETFL) {
+@@ -456,6 +477,12 @@ pub(crate) fn new_acceptor_proxy(
+     };
+     bound.map_err(|e| ProxyError::CreatingSocket(std::io::Error::from_raw_os_error(e as i32)))?;
+     let metadata = fs::symlink_metadata(path).map_err(ProxyError::CreatingSocket)?;
++    // macOS has no MSG_NOSIGNAL: without SO_NOSIGPIPE, a send to a host client that has gone
++    // raises SIGPIPE, which ends a process that does not ignore it. Accepted sockets inherit
++    // it from this one, also those whose client is gone before the accept, on which macOS
++    // refuses setsockopt (EINVAL).
++    #[cfg(target_os = "macos")]
++    set_nosigpipe(&fd, id);
+     let proxy = super::UnixAcceptorProxy {
+         id,
+         fd,

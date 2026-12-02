@@ -1,0 +1,310 @@
+From e2c1448b847a87df07c0bb59210366f3bec8e916 Mon Sep 17 00:00:00 2001
+From: Silo benchmark agent <agents@silo.invalid>
+Date: Mon, 30 Nov 2026 12:03:18 +0100
+Subject: [PATCH 05/15] aarch64: give the guest a shared ring outside RAM,
+ described in the device tree
+
+VmmBuilder::silo_ring(bytes) adds a region of guest memory after RAM, among the shared memory
+regions, and a "silo,ring" device tree node with its address and size. The guest kernel maps it
+and writes fixed-size reports into it; the host reads them in place through Vmm::silo_ring(),
+which returns the region's address in this process and its length. Nothing in the region is
+trusted by the VMM: the guest writes it at any time.
+
+No exit to the VMM happens per report, and the guest needs no driver: there is no device to bind,
+unbind or reset.
+---
+ src/arch/src/aarch64/mod.rs               |  1 +
+ src/arch/src/lib.rs                       |  4 +++
+ src/devices/src/fdt/aarch64.rs            | 12 +++++++
+ src/libkrun/src/api/vmm_builder.rs        | 32 +++++++++++++++++++
+ src/libkrun/src/vmm/builder.rs            | 39 +++++++++++++++++++++--
+ src/libkrun/src/vmm/device_manager/shm.rs | 13 ++++++++
+ src/libkrun/src/vmm/resources.rs          |  3 ++
+ 7 files changed, 102 insertions(+), 2 deletions(-)
+
+diff --git a/src/arch/src/aarch64/mod.rs b/src/arch/src/aarch64/mod.rs
+index 1cbc6f25..09475b81 100644
+--- a/src/arch/src/aarch64/mod.rs
++++ b/src/arch/src/aarch64/mod.rs
+@@ -78,6 +78,7 @@ pub fn arch_memory_regions(
+         firmware_addr: FIRMWARE_START,
+         #[cfg(target_os = "macos")]
+         ipa_size: 0,
++        silo_ring: None,
+     };
+     let regions = if let Some(firmware_size) = firmware_size {
+         vec![
+diff --git a/src/arch/src/lib.rs b/src/arch/src/lib.rs
+index bfa00955..2b2ccea2 100644
+--- a/src/arch/src/lib.rs
++++ b/src/arch/src/lib.rs
+@@ -24,6 +24,10 @@ pub struct ArchMemoryInfo {
+     pub firmware_addr: u64,
+     #[cfg(target_os = "macos")]
+     pub ipa_size: u32,
++    /// The guest address and size of the shared ring the guest kernel writes reports into, if
++    /// any. It lies outside guest RAM and is described to the guest by a `silo,ring` node.
++    #[cfg(target_arch = "aarch64")]
++    pub silo_ring: Option<(u64, u64)>,
+ }
+ 
+ /// Module for aarch64 related functionality.
+diff --git a/src/devices/src/fdt/aarch64.rs b/src/devices/src/fdt/aarch64.rs
+index da96e895..845ab999 100644
+--- a/src/devices/src/fdt/aarch64.rs
++++ b/src/devices/src/fdt/aarch64.rs
+@@ -103,6 +103,9 @@ pub fn create_fdt<T: DeviceInfoForFDT + Clone + Debug>(
+     create_clock_node(&mut fdt)?;
+     create_psci_node(&mut fdt)?;
+     create_devices_node(&mut fdt, device_info)?;
++    if let Some((addr, size)) = arch_memory_info.silo_ring {
++        create_silo_ring_node(&mut fdt, addr, size)?;
++    }
+ 
+     // End Header node.
+     fdt.end_node(root_node)?;
+@@ -188,6 +191,15 @@ fn create_memory_node(
+     Ok(())
+ }
+ 
++// The shared ring the guest kernel writes reports into. It is not RAM: the guest maps it itself.
++fn create_silo_ring_node(fdt: &mut FdtWriter, addr: u64, size: u64) -> Result<()> {
++    let node = fdt.begin_node(&format!("silo-ring@{addr:x}"))?;
++    fdt.property_string("compatible", "silo,ring")?;
++    fdt.property("reg", &generate_prop64(&[addr, size]))?;
++    fdt.end_node(node)?;
++    Ok(())
++}
++
+ fn create_chosen_node<T: DeviceInfoForFDT + Clone + Debug>(
+     fdt: &mut FdtWriter,
+     cmdline: &str,
+diff --git a/src/libkrun/src/api/vmm_builder.rs b/src/libkrun/src/api/vmm_builder.rs
+index 55e9487f..24dc2d51 100644
+--- a/src/libkrun/src/api/vmm_builder.rs
++++ b/src/libkrun/src/api/vmm_builder.rs
+@@ -40,6 +40,7 @@ pub struct VmmBuilder<'a> {
+     acpi: bool,
+     smbios_oem_strings: Vec<String>,
+     shutdown_support: bool,
++    silo_ring_size: Option<usize>,
+ }
+ 
+ #[cfg_attr(feature = "ffi", ffier::export(invariant('a)))]
+@@ -205,6 +206,14 @@ impl<'a> VmmBuilder<'a> {
+         self
+     }
+ 
++    /// Give the guest a shared ring of `bytes` (a multiple of the page size) outside its RAM,
++    /// described by a `silo,ring` device tree node. The guest kernel writes reports into it and
++    /// the host reads them in place through [`Vmm::silo_ring`]; no exit per report. aarch64 only.
++    pub fn silo_ring(mut self, bytes: usize) -> Self {
++        self.silo_ring_size = Some(bytes);
++        self
++    }
++
+     pub fn build(self) -> Result<Vmm<'a>, VmmError> {
+         build_vm(self).inspect_err(|e| log::error!("{e}"))
+     }
+@@ -389,6 +398,28 @@ impl<'a> Vmm<'a> {
+         }
+     }
+ 
++    /// The host address and length of the ring set with [`VmmBuilder::silo_ring`], mapped in
++    /// this process for as long as the VM runs. The guest writes it at any time: read it with
++    /// atomic loads and check every value before use.
++    #[cfg_attr(feature = "ffi", ffier(skip))]
++    pub fn silo_ring(&self) -> Option<(usize, usize)> {
++        match &self.inner {
++            #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
++            VmmInner::Vmm { vmm, .. } => {
++                use vm_memory::GuestMemoryBackend;
++                let vmm = vmm.lock().unwrap();
++                let (gpa, len) = vmm.arch_memory_info.silo_ring?;
++                let host = vmm
++                    .guest_memory
++                    .get_host_address(vm_memory::GuestAddress(gpa))
++                    .ok()?;
++                Some((host as usize, len as usize))
++            }
++            #[allow(unreachable_patterns)]
++            _ => None,
++        }
++    }
++
+     pub fn run(self) {
+         match self.inner {
+             VmmInner::Vmm {
+@@ -546,6 +577,7 @@ fn build_vm(builder_cfg: VmmBuilder<'_>) -> Result<Vmm<'_>, VmmError> {
+     #[cfg(not(target_os = "linux"))]
+     let _ = builder_cfg.transparent_huge_pages;
+     vm_resources.acpi_enabled = builder_cfg.acpi;
++    vm_resources.silo_ring_size = builder_cfg.silo_ring_size;
+     if !builder_cfg.smbios_oem_strings.is_empty() {
+         vm_resources.smbios_oem_strings = Some(builder_cfg.smbios_oem_strings);
+     }
+diff --git a/src/libkrun/src/vmm/builder.rs b/src/libkrun/src/vmm/builder.rs
+index 4281281b..8794a811 100644
+--- a/src/libkrun/src/vmm/builder.rs
++++ b/src/libkrun/src/vmm/builder.rs
+@@ -858,6 +858,7 @@ pub fn build_microvm(
+         vm_resources.firmware_config.as_ref(),
+         &fs_shm_sizes,
+         gpu_shm_size,
++        vm_resources.silo_ring_size,
+         use_vhost_user,
+         &payload,
+         #[cfg(target_os = "macos")]
+@@ -2099,6 +2100,7 @@ pub fn create_guest_memory(
+     firmware_config: Option<&crate::vmm::vmm_config::firmware::FirmwareConfig>,
+     fs_shm_sizes: &[Option<usize>],
+     gpu_shm_size: Option<usize>,
++    silo_ring_size: Option<usize>,
+     use_vhost_user: bool,
+     payload: &Payload,
+     #[cfg(target_os = "macos")] ram_in_blocks: bool,
+@@ -2192,6 +2194,16 @@ pub fn create_guest_memory(
+     #[cfg(not(feature = "gpu"))]
+     let _ = gpu_shm_size;
+ 
++    if let Some(size) = silo_ring_size {
++        let _region = shm_manager
++            .create_ring_region(size)
++            .map_err(StartMicrovmError::ShmCreate)?;
++        #[cfg(target_arch = "aarch64")]
++        {
++            arch_mem_info.silo_ring = Some((_region.guest_addr.raw_value(), _region.size as u64));
++        }
++    }
++
+     let _ = use_vhost_user;
+ 
+     // Add SHM regions before creating guest memory
+@@ -2878,6 +2890,7 @@ pub mod tests {
+             None,
+             &[],
+             None,
++            None,
+             false,
+             &Payload::Empty,
+             #[cfg(target_os = "macos")]
+@@ -2894,7 +2907,7 @@ pub mod tests {
+     fn test_create_guest_memory_advises_huge_pages_only_when_asked() {
+         for thp in [true, false] {
+             let (guest_memory, _info, _shm_manager, _payload_config) =
+-                create_guest_memory(64, None, None, &[], None, false, &Payload::Empty, thp)
++                create_guest_memory(64, None, None, &[], None, None, false, &Payload::Empty, thp)
+                     .unwrap();
+             let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+             for region in guest_memory.iter() {
+@@ -2931,6 +2944,26 @@ pub mod tests {
+         None
+     }
+ 
++    #[test]
++    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
++    fn test_create_guest_memory_places_the_silo_ring_after_ram() {
++        const MIB: u64 = 1 << 20;
++        let ring = 4 * MIB as usize + 32 * 1024;
++        let (guest_memory, info, shm, _) =
++            create_guest_memory(64, None, None, &[], None, Some(ring), false, &Payload::Empty, false)
++                .unwrap();
++        let (gpa, len) = info.silo_ring.unwrap();
++        assert_eq!(len as usize, ring);
++        assert!(gpa >= info.ram_last_addr, "the ring is not RAM");
++        assert_eq!(shm.regions().len(), 1);
++        let first = guest_memory.get_host_address(GuestAddress(gpa)).unwrap();
++        let last = guest_memory.get_host_address(GuestAddress(gpa + len - 1)).unwrap();
++        assert_eq!(last as usize - first as usize, ring - 1, "one contiguous mapping");
++        let (_, info, _, _) =
++            create_guest_memory(64, None, None, &[], None, None, false, &Payload::Empty, false).unwrap();
++        assert!(info.silo_ring.is_none());
++    }
++
+     #[test]
+     #[cfg(target_os = "macos")]
+     fn test_create_guest_memory_maps_ram_in_blocks_only_when_asked() {
+@@ -2942,6 +2975,7 @@ pub mod tests {
+                 None,
+                 &[],
+                 None,
++                None,
+                 false,
+                 &Payload::Empty,
+                 ram_in_blocks,
+@@ -2961,7 +2995,8 @@ pub mod tests {
+     #[cfg(target_os = "macos")]
+     fn test_ram_that_cant_be_mapped_in_blocks_is_reported() {
+         let (guest_memory, info, _shm_manager, _payload_config) =
+-            create_guest_memory(64, None, None, &[], None, false, &Payload::Empty, false).unwrap();
++            create_guest_memory(64, None, None, &[], None, None, false, &Payload::Empty, false)
++                .unwrap();
+ 
+         let mut asked = None;
+         let in_blocks = map_ram_in_blocks(&guest_memory, &info, |_, ram| {
+diff --git a/src/libkrun/src/vmm/device_manager/shm.rs b/src/libkrun/src/vmm/device_manager/shm.rs
+index f35c1db4..dec4222f 100644
+--- a/src/libkrun/src/vmm/device_manager/shm.rs
++++ b/src/libkrun/src/vmm/device_manager/shm.rs
+@@ -25,6 +25,7 @@ pub struct ShmManager {
+     page_size: usize,
+     fs_regions: BTreeMap<usize, ShmRegion>,
+     gpu_region: Option<ShmRegion>,
++    ring_region: Option<ShmRegion>,
+     #[cfg(feature = "vhost-user")]
+     vhost_user_regions: BTreeMap<usize, ShmRegion>,
+ }
+@@ -36,6 +37,7 @@ impl ShmManager {
+             page_size: info.page_size,
+             fs_regions: BTreeMap::new(),
+             gpu_region: None,
++            ring_region: None,
+             #[cfg(feature = "vhost-user")]
+             vhost_user_regions: BTreeMap::new(),
+         }
+@@ -52,6 +54,10 @@ impl ShmManager {
+             regions.push((region.guest_addr, region.size));
+         }
+ 
++        if let Some(region) = &self.ring_region {
++            regions.push((region.guest_addr, region.size));
++        }
++
+         #[cfg(feature = "vhost-user")]
+         for region in self.vhost_user_regions.values() {
+             regions.push((region.guest_addr, region.size));
+@@ -104,6 +110,13 @@ impl ShmManager {
+         Ok(())
+     }
+ 
++    /// The region the guest kernel writes its report ring into; the host reads it in place.
++    pub fn create_ring_region(&mut self, size: usize) -> Result<ShmRegion, Error> {
++        let region = self.create_region(size)?;
++        self.ring_region = Some(region.clone());
++        Ok(region)
++    }
++
+     #[cfg(feature = "vhost-user")]
+     pub fn create_vhost_user_region(&mut self, index: usize, size: usize) -> Result<(), Error> {
+         let region = self.create_region(size)?;
+diff --git a/src/libkrun/src/vmm/resources.rs b/src/libkrun/src/vmm/resources.rs
+index 049e67cc..1573dc30 100644
+--- a/src/libkrun/src/vmm/resources.rs
++++ b/src/libkrun/src/vmm/resources.rs
+@@ -112,6 +112,8 @@ pub struct VmResources {
+     pub tee_config: TeeConfig,
+     /// SMBIOS OEM Strings
+     pub smbios_oem_strings: Option<Vec<String>>,
++    /// Size of the shared report ring outside guest RAM, if any.
++    pub silo_ring_size: Option<usize>,
+     /// Whether to enable nested virtualization.
+     pub nested_enabled: bool,
+     /// The process exit code when the guest resets instead of powering off.
+@@ -275,6 +277,7 @@ mod tests {
+             kernel_bundle: Default::default(),
+             external_kernel: None,
+             smbios_oem_strings: None,
++            silo_ring_size: None,
+             nested_enabled: false,
+             reset_exit_code: None,
+             invariant_tsc: false,

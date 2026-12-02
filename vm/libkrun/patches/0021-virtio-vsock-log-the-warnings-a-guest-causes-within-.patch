@@ -1,0 +1,260 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Silo <silo@localhost>
+Date: Wed, 2 Dec 2026 20:08:02 +0100
+Subject: [PATCH 21/22] virtio/vsock: log the warnings a guest causes within a
+ budget
+
+A refused connection, a refused proxy or an unknown operation logs a
+warning the guest decides the rate of: a connect() in a loop to a port the
+host listens on logged one line per attempt. These warnings now share a
+budget of 20 lines and one a second after that; what was not logged is
+counted on the next line.
+---
+ src/devices/src/virtio/vsock/muxer.rs | 147 ++++++++++++++++++++++++--
+ 1 file changed, 138 insertions(+), 9 deletions(-)
+
+diff --git a/src/devices/src/virtio/vsock/muxer.rs b/src/devices/src/virtio/vsock/muxer.rs
+index 7a9de4ea..9a6c4937 100644
+--- a/src/devices/src/virtio/vsock/muxer.rs
++++ b/src/devices/src/virtio/vsock/muxer.rs
+@@ -9,7 +9,9 @@ use std::os::unix::fs::MetadataExt;
+ #[cfg(unix)]
+ use std::os::unix::io::RawFd;
+ use std::path::{Path, PathBuf};
++use std::sync::atomic::{AtomicU64, Ordering};
+ use std::sync::{Arc, Mutex, RwLock};
++use std::time::Instant;
+ #[cfg(windows)]
+ use utils::windows::RawFd;
+ 
+@@ -36,6 +38,7 @@ use nix::sys::socket::SockaddrStorage;
+ use utils::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
+ use vm_memory::GuestMemoryMmap;
+ 
++use crate::log_budget::LogBudget;
+ use crate::virtio::InterruptTransport;
+ use std::net::{Ipv4Addr, SocketAddrV4};
+ 
+@@ -127,6 +130,48 @@ pub struct VsockMuxer {
+     reaper_sender: Option<Sender<u64>>,
+     unix_ipc_port_map: Option<HashMap<u32, (PathBuf, bool)>>,
+     tsi_flags: TsiFlags,
++    guest_warnings: GuestWarnings,
++}
++
++/// Warnings a guest causes (a refused connection, an unknown operation): the guest decides how
++/// often they happen, so they are logged within a budget of lines.
++pub(crate) struct GuestWarnings {
++    budget: Mutex<LogBudget>,
++    logged: AtomicU64,
++}
++
++impl GuestWarnings {
++    /// Lines logged at once, and lines a second after that.
++    const BURST: u64 = 20;
++    const PER_SECOND: u64 = 1;
++
++    fn new() -> Self {
++        GuestWarnings {
++            budget: Mutex::new(LogBudget::new(
++                Self::BURST,
++                Self::PER_SECOND,
++                Instant::now(),
++            )),
++            logged: AtomicU64::new(0),
++        }
++    }
++
++    /// Logs `args` at warn level if the budget allows, first saying how many lines it refused
++    /// since the last one logged.
++    fn warn(&self, args: std::fmt::Arguments) {
++        let take = self.budget.lock().unwrap().take(1, Instant::now());
++        if !take.log {
++            return;
++        }
++        if take.dropped_lines > 0 {
++            warn!(
++                "{} warnings caused by the guest were not logged",
++                take.dropped_lines
++            );
++        }
++        warn!("{args}");
++        self.logged.fetch_add(1, Ordering::Relaxed);
++    }
+ }
+ 
+ impl VsockMuxer {
+@@ -161,6 +206,7 @@ impl VsockMuxer {
+             reaper_sender: None,
+             unix_ipc_port_map,
+             tsi_flags,
++            guest_warnings: GuestWarnings::new(),
+         })
+     }
+ 
+@@ -324,7 +370,9 @@ impl VsockMuxer {
+             );
+             let id = ((req.peer_port as u64) << 32) | (defs::TSI_PROXY_PORT as u64);
+             if self.is_host_listener_id(id) {
+-                warn!("rejecting guest proxy creation on a host listening port");
++                self.guest_warnings.warn(format_args!(
++                    "rejecting guest proxy creation on a host listening port"
++                ));
+                 return;
+             }
+             let mem = match self.mem.as_ref() {
+@@ -348,14 +396,18 @@ impl VsockMuxer {
+                     if req.family == AF_UNIX as u16
+                         && !self.tsi_flags.contains(TsiFlags::HIJACK_UNIX)
+                     {
+-                        warn!("rejecting stream unix proxy because HIJACK_UNIX is disabled");
++                        self.guest_warnings.warn(format_args!(
++                            "rejecting stream unix proxy because HIJACK_UNIX is disabled"
++                        ));
+                         return;
+                     }
+                     #[allow(clippy::unnecessary_cast)]
+                     if (req.family == AF_INET as u16 || req.family == AF_INET6 as u16)
+                         && !self.tsi_flags.contains(TsiFlags::HIJACK_INET)
+                     {
+-                        warn!("rejecting stream inet proxy because HIJACK_INET is disabled");
++                        self.guest_warnings.warn(format_args!(
++                            "rejecting stream inet proxy because HIJACK_INET is disabled"
++                        ));
+                         return;
+                     }
+                     match TsiStreamProxy::new(
+@@ -397,14 +449,18 @@ impl VsockMuxer {
+                     if req.family == AF_UNIX as u16
+                         && !self.tsi_flags.contains(TsiFlags::HIJACK_UNIX)
+                     {
+-                        warn!("rejecting dgram unix proxy because HIJACK_UNIX is disabled");
++                        self.guest_warnings.warn(format_args!(
++                            "rejecting dgram unix proxy because HIJACK_UNIX is disabled"
++                        ));
+                         return;
+                     }
+                     #[allow(clippy::unnecessary_cast)]
+                     if (req.family == AF_INET as u16 || req.family == AF_INET6 as u16)
+                         && !self.tsi_flags.contains(TsiFlags::HIJACK_INET)
+                     {
+-                        warn!("rejecting dgram inet proxy because HIJACK_INET is disabled");
++                        self.guest_warnings.warn(format_args!(
++                            "rejecting dgram inet proxy because HIJACK_INET is disabled"
++                        ));
+                         return;
+                     }
+                     match TsiDgramProxy::new(
+@@ -460,7 +516,9 @@ impl VsockMuxer {
+             let id = ((req.peer_port as u64) << 32) | (defs::TSI_PROXY_PORT as u64);
+             debug!("proxy connect request: id={id}");
+             if self.is_host_listener_id(id) || self.is_protected_unix_path(&req.addr) {
+-                warn!("rejecting guest connection to a host-side listening unix socket");
++                self.guest_warnings.warn(format_args!(
++                    "rejecting guest connection to a host-side listening unix socket"
++                ));
+                 self.push_packet(MuxerRx::ConnResponse {
+                     local_port: pkt.dst_port(),
+                     peer_port: pkt.src_port(),
+@@ -554,7 +612,9 @@ impl VsockMuxer {
+         if let Some(req) = pkt.read_listen_req() {
+             let id = ((req.peer_port as u64) << 32) | (defs::TSI_PROXY_PORT as u64);
+             if self.is_host_listener_id(id) || self.is_protected_unix_path(&req.addr) {
+-                warn!("rejecting guest listen on a host-side listening unix socket");
++                self.guest_warnings.warn(format_args!(
++                    "rejecting guest listen on a host-side listening unix socket"
++                ));
+                 self.push_packet(MuxerRx::ListenResponse {
+                     local_port: pkt.dst_port(),
+                     peer_port: pkt.src_port(),
+@@ -717,7 +777,9 @@ impl VsockMuxer {
+             let mem = self.mem.as_ref().unwrap();
+             let queue = self.queue.as_ref().unwrap();
+             if *listen {
+-                warn!("Attempting to connect a socket that is listening, sending rst");
++                self.guest_warnings.warn(format_args!(
++                    "Attempting to connect a socket that is listening, sending rst"
++                ));
+                 let rx = MuxerRx::Reset {
+                     local_port: pkt.dst_port(),
+                     peer_port: pkt.src_port(),
+@@ -923,7 +985,9 @@ impl VsockMuxer {
+             uapi::VSOCK_OP_CREDIT_UPDATE => self.process_op_credit_update(pkt),
+             uapi::VSOCK_OP_RW => self.process_stream_rw(pkt),
+             uapi::VSOCK_OP_RST => self.process_stream_rst(pkt),
+-            _ => warn!("stream: unhandled op={}", pkt.op()),
++            _ => self
++                .guest_warnings
++                .warn(format_args!("stream: unhandled op={}", pkt.op())),
+         }
+         Ok(())
+     }
+@@ -1178,3 +1242,68 @@ mod protected_path_tests {
+         assert!(muxer.is_protected_unix_path(&guest_unix_addr(absolute.as_os_str().as_bytes())));
+     }
+ }
++
++#[cfg(test)]
++mod guest_warning_tests {
++    use super::*;
++    use crate::virtio::descriptor_utils::{DescriptorType, create_descriptor_chain};
++    use crate::virtio::vsock::packet::VSOCK_PKT_HDR_SIZE;
++    use vm_memory::{Bytes, GuestAddress};
++
++    /// A guest's connection request from `src_port` to the host's `dst_port`.
++    fn request(mem: &GuestMemoryMmap, src_port: u32, dst_port: u32) -> VsockPacket {
++        let chain = create_descriptor_chain(
++            mem,
++            GuestAddress(0),
++            GuestAddress(0x1000),
++            vec![
++                (DescriptorType::Readable, VSOCK_PKT_HDR_SIZE as u32),
++                (DescriptorType::Readable, 1),
++            ],
++            0,
++        )
++        .unwrap();
++        let mut header = [0u8; VSOCK_PKT_HDR_SIZE];
++        header[8..16].copy_from_slice(&uapi::VSOCK_HOST_CID.to_le_bytes());
++        header[16..20].copy_from_slice(&src_port.to_le_bytes());
++        header[20..24].copy_from_slice(&dst_port.to_le_bytes());
++        header[28..30].copy_from_slice(&uapi::VSOCK_TYPE_STREAM.to_le_bytes());
++        header[30..32].copy_from_slice(&uapi::VSOCK_OP_REQUEST.to_le_bytes());
++        mem.write_slice(&header, GuestAddress(0x1000)).unwrap();
++        VsockPacket::from_tx_virtq_head(&chain).unwrap()
++    }
++
++    /// A guest connecting in a loop to a port the host listens on is refused each time, and
++    /// the warnings it causes stay within their budget.
++    #[test]
++    fn connects_to_a_host_listening_port_log_within_a_budget() {
++        let port = 0x4b52;
++        let mut muxer = VsockMuxer::new(
++            3,
++            None,
++            Some(HashMap::from([(
++                port,
++                (PathBuf::from("/nonexistent"), true),
++            )])),
++            TsiFlags::empty(),
++        )
++        .unwrap();
++        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x3000)]).unwrap();
++        muxer.mem = Some(mem.clone());
++        muxer.queue = Some(Arc::new(Mutex::new(VirtQueue::new(256))));
++        for i in 0..1000 {
++            let packet = request(&mem, 5000 + i, port);
++            muxer.send_stream_pkt(&packet).unwrap();
++            let rx = muxer.rxq.lock().unwrap().pop();
++            assert!(
++                matches!(rx, Some(MuxerRx::Reset { .. })),
++                "attempt {i} was not refused"
++            );
++        }
++        let logged = muxer.guest_warnings.logged.load(Ordering::Relaxed);
++        assert!(
++            logged <= GuestWarnings::BURST + 1,
++            "{logged} warnings logged"
++        );
++    }
++}

@@ -1,0 +1,271 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Silo <silo@localhost>
+Date: Wed, 2 Dec 2026 20:09:38 +0100
+Subject: [PATCH 22/22] vmm: withdraw a waited pause or resume that timed out
+
+pause_wait and resume_wait queued the request and waited for an Ack behind
+it. On a timeout the request stayed queued, and the VM paused or resumed
+later, after its caller was told it failed.
+
+A waited request is now one message the event loop carries out only if it
+takes it first. On a timeout the caller withdraws it, and it never happens;
+if the event loop already took it, its result is waited for one more
+timeout, since it will happen.
+---
+ src/libkrun/src/api/vmm_builder.rs |  33 +++---
+ src/libkrun/src/vmm/mod.rs         | 161 ++++++++++++++++++++++++++++-
+ src/libkrun/src/vmm/tests.rs       |   2 +-
+ 3 files changed, 177 insertions(+), 19 deletions(-)
+
+diff --git a/src/libkrun/src/api/vmm_builder.rs b/src/libkrun/src/api/vmm_builder.rs
+index 072c7b72..d50aa03e 100644
+--- a/src/libkrun/src/api/vmm_builder.rs
++++ b/src/libkrun/src/api/vmm_builder.rs
+@@ -317,31 +317,38 @@ impl VmmHandle {
+     /// [`VmmHandle::pause`] only queues the request; this one waits until the event loop has
+     /// carried it out, so that what follows (a copy of the disk, for example) runs with no vCPU
+     /// executing. Devices' worker threads are not stopped: a request the guest queued before
+-    /// the pause can still complete.
++    /// the pause can still complete. A pause that times out before the event loop reached it is
++    /// withdrawn: it never happens after the error is returned.
+     pub fn pause_wait(&self, timeout_ms: u32) -> Result<(), VmmError> {
+-        self.pause()?;
+-        self.ack(timeout_ms)
++        self.ctl_wait(false, timeout_ms)
+     }
+ 
+-    /// Resume the VM and return once every vCPU runs again, or fail after `timeout_ms`.
++    /// Resume the VM and return once every vCPU runs again, or fail after `timeout_ms`. A
++    /// resume that times out is withdrawn as a pause is.
+     pub fn resume_wait(&self, timeout_ms: u32) -> Result<(), VmmError> {
+-        self.resume()?;
+-        self.ack(timeout_ms)
++        self.ctl_wait(true, timeout_ms)
+     }
+ 
+-    fn ack(&self, timeout_ms: u32) -> Result<(), VmmError> {
++    fn ctl_wait(&self, resume: bool, timeout_ms: u32) -> Result<(), VmmError> {
+         #[cfg(any(target_os = "macos", target_os = "linux"))]
+         {
+-            let (tx, rx) = crossbeam_channel::bounded(1);
++            if !self.pause_supported {
++                return Err(VmmError::FeatureDisabled());
++            }
++            let (req, result) = crate::vmm::WaitedCtl::new(resume);
+             self.vm_ctl_tx
+-                .send(VmCtl::Ack(tx))
+-                .map_err(|e| VmmError::Internal(format!("ack: {e}")))?;
+-            rx.recv_timeout(std::time::Duration::from_millis(timeout_ms.into()))
+-                .map_err(|e| VmmError::Internal(format!("ack: {e}")))
++                .send(VmCtl::Waited(req.clone()))
++                .map_err(|e| VmmError::Internal(format!("vm control: {e}")))?;
++            crate::vmm::WaitedCtl::wait(
++                &req,
++                &result,
++                std::time::Duration::from_millis(timeout_ms.into()),
++            )
++            .map_err(VmmError::Internal)
+         }
+         #[cfg(target_os = "windows")]
+         {
+-            let _ = timeout_ms;
++            let _ = (resume, timeout_ms);
+             Err(VmmError::FeatureDisabled())
+         }
+     }
+diff --git a/src/libkrun/src/vmm/mod.rs b/src/libkrun/src/vmm/mod.rs
+index d2ae24bb..6241b1ce 100644
+--- a/src/libkrun/src/vmm/mod.rs
++++ b/src/libkrun/src/vmm/mod.rs
+@@ -229,8 +229,90 @@ enum VcpuRunState {
+ pub enum VmCtl {
+     Pause,
+     Resume,
+-    /// Answered once every request queued before it has been carried out.
+-    Ack(Sender<()>),
++    /// A pause or a resume whose caller waits for its result, and withdraws it on a timeout.
++    Waited(Arc<WaitedCtl>),
++}
++
++/// A pause or a resume a caller waits for. The event loop carries it out only if it takes it
++/// before the caller withdraws it, so a request whose caller gave up never happens later.
++#[derive(Debug)]
++pub struct WaitedCtl {
++    resume: bool,
++    state: std::sync::atomic::AtomicU8,
++    done: crossbeam_channel::Sender<std::result::Result<(), String>>,
++}
++
++impl WaitedCtl {
++    const QUEUED: u8 = 0;
++    const TAKEN: u8 = 1;
++    const WITHDRAWN: u8 = 2;
++
++    /// A request to pause, or to resume when `resume` is true, and where its result arrives.
++    pub fn new(
++        resume: bool,
++    ) -> (
++        Arc<Self>,
++        crossbeam_channel::Receiver<std::result::Result<(), String>>,
++    ) {
++        let (done, result) = crossbeam_channel::bounded(1);
++        let req = Arc::new(WaitedCtl {
++            resume,
++            state: std::sync::atomic::AtomicU8::new(Self::QUEUED),
++            done,
++        });
++        (req, result)
++    }
++
++    /// The event loop's side: true when it is to carry the request out, which it then must.
++    fn take(&self) -> bool {
++        self.state
++            .compare_exchange(
++                Self::QUEUED,
++                Self::TAKEN,
++                Ordering::AcqRel,
++                Ordering::Acquire,
++            )
++            .is_ok()
++    }
++
++    /// The caller's side: true when the request will never be carried out.
++    fn withdraw(&self) -> bool {
++        self.state
++            .compare_exchange(
++                Self::QUEUED,
++                Self::WITHDRAWN,
++                Ordering::AcqRel,
++                Ordering::Acquire,
++            )
++            .is_ok()
++    }
++
++    fn finish(&self, result: std::result::Result<(), String>) {
++        let _ = self.done.send(result);
++    }
++
++    /// Waits up to `timeout` for the result of `req`. On a timeout the request is withdrawn
++    /// and never happens; if the event loop is already carrying it out, its result is waited
++    /// for one more `timeout`, since it will happen.
++    pub fn wait(
++        req: &WaitedCtl,
++        result: &crossbeam_channel::Receiver<std::result::Result<(), String>>,
++        timeout: std::time::Duration,
++    ) -> std::result::Result<(), String> {
++        let what = if req.resume { "resume" } else { "pause" };
++        if let Ok(r) = result.recv_timeout(timeout) {
++            return r;
++        }
++        if req.withdraw() {
++            return Err(format!(
++                "{what}: timed out and withdrawn; it will not happen"
++            ));
++        }
++        match result.recv_timeout(timeout) {
++            Ok(r) => r,
++            Err(_) => Err(format!("{what}: timed out while being carried out")),
++        }
++    }
+ }
+ 
+ impl Vmm {
+@@ -619,9 +701,18 @@ impl Subscriber for Vmm {
+                 let res = match req {
+                     VmCtl::Pause => self.pause(),
+                     VmCtl::Resume => self.resume(),
+-                    VmCtl::Ack(ref tx) => {
+-                        let _ = tx.send(());
+-                        Ok(())
++                    VmCtl::Waited(ref req) => {
++                        if req.take() {
++                            let res = if req.resume {
++                                self.resume()
++                            } else {
++                                self.pause()
++                            };
++                            req.finish(res.as_ref().map(|_| ()).map_err(|e| e.to_string()));
++                            res
++                        } else {
++                            Ok(())
++                        }
+                     }
+                 };
+                 if let Err(e) = res {
+@@ -683,3 +774,63 @@ impl Subscriber for Vmm {
+         list
+     }
+ }
++
++#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
++mod waited_ctl_tests {
++    use super::WaitedCtl;
++    use std::thread;
++    use std::time::{Duration, Instant};
++
++    /// Random orders of the event loop taking and the caller withdrawing: exactly one wins,
++    /// and a withdrawn request is never taken.
++    #[test]
++    fn exactly_one_of_take_and_withdraw_wins() {
++        for _ in 0..2000 {
++            let (req, _result) = WaitedCtl::new(false);
++            let other = req.clone();
++            let taker = thread::spawn(move || other.take());
++            let withdrawn = req.withdraw();
++            let taken = taker.join().unwrap();
++            assert!(taken != withdrawn, "taken={taken} withdrawn={withdrawn}");
++            assert!(!req.take() && !req.withdraw(), "a second winner");
++        }
++    }
++
++    /// A request the event loop reaches only after the caller's timeout is never carried out,
++    /// and the caller is told so within its timeout.
++    #[test]
++    fn a_timed_out_request_never_happens_later() {
++        let (req, result) = WaitedCtl::new(false);
++        let loop_side = req.clone();
++        let event_loop = thread::spawn(move || {
++            thread::sleep(Duration::from_millis(150));
++            loop_side.take()
++        });
++        let start = Instant::now();
++        let r = WaitedCtl::wait(&req, &result, Duration::from_millis(50));
++        assert!(start.elapsed() < Duration::from_millis(140));
++        assert!(r.unwrap_err().contains("withdrawn"));
++        assert!(
++            !event_loop.join().unwrap(),
++            "the event loop carried out a withdrawn pause"
++        );
++    }
++
++    /// A request the event loop took before the timeout reports its result, even when carrying
++    /// it out ends after the timeout.
++    #[test]
++    fn a_request_being_carried_out_reports_its_result() {
++        let (req, result) = WaitedCtl::new(true);
++        let loop_side = req.clone();
++        let event_loop = thread::spawn(move || {
++            assert!(loop_side.take());
++            thread::sleep(Duration::from_millis(80));
++            loop_side.finish(Ok(()));
++        });
++        assert_eq!(
++            WaitedCtl::wait(&req, &result, Duration::from_millis(50)),
++            Ok(())
++        );
++        event_loop.join().unwrap();
++    }
++}
+diff --git a/src/libkrun/src/vmm/tests.rs b/src/libkrun/src/vmm/tests.rs
+index c09666de..a50c725e 100644
+--- a/src/libkrun/src/vmm/tests.rs
++++ b/src/libkrun/src/vmm/tests.rs
+@@ -91,7 +91,7 @@ fn check_terminal_responses(test_name: &str, control: VmCtl) {
+     match control {
+         VmCtl::Pause => vmm.pause().unwrap(),
+         VmCtl::Resume => vmm.resume().unwrap(),
+-        VmCtl::Ack(_) => unreachable!("only pause and resume reach the vCPUs"),
++        VmCtl::Waited(_) => unreachable!("only pause and resume reach the vCPUs"),
+     }
+     panic!("VM control returned after a terminal vCPU response");
+ }
