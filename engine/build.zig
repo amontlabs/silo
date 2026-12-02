@@ -123,7 +123,14 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run every test: the engine, its checks, the simulators' fixed seeds, OOM and fuzz corpora");
     for (modules, made) |m, mod| {
         if (!m.tested) continue;
-        const t = b.addTest(.{ .root_module = mod, .filters = test_filters });
+        // A module with the boundary's C is tested as a module of its own, which also links
+        // the compressors its tests make replies with: none of them ships.
+        const root = if (m.native) tested: {
+            const t_mod = b.createModule(.{ .root_source_file = b.path(m.root), .target = target, .optimize = optimize, .link_libc = m.libc });
+            linkBoundary(b, t_mod, target, native, true);
+            break :tested t_mod;
+        } else mod;
+        const t = b.addTest(.{ .root_module = root, .filters = test_filters });
         const run = b.addRunArtifact(t);
         run.has_side_effects = rerun;
         test_step.dependOn(&run.step);
@@ -239,7 +246,7 @@ fn makeModules(
             mod.addImport(name, made[index]);
         }
         if (m.header) mod.addImport("silo_client_h", header);
-        if (m.native) linkBoundary(b, mod, target, native);
+        if (m.native) linkBoundary(b, mod, target, native, false);
         if (std.mem.eql(u8, m.name, "source_check")) mod.addOptions("paths", paths);
         if (std.mem.eql(u8, m.name, "command")) {
             const info = b.addOptions();
@@ -258,27 +265,32 @@ const Native = struct {
     tls: ?[]const u8,
 };
 
-/// Links the boundary's C into `mod`: its TLS glue over OpenSSL 3, its decoders' glue over zlib,
-/// zstd and brotli, and the compressors its tests make replies with. On macOS, OpenSSL, zstd and
-/// brotli are Homebrew's static archives (`brew install openssl@3.6 zstd brotli`) and zlib the
-/// system's; elsewhere every one is the system's (`libssl-dev libzstd-dev libbrotli-dev
-/// zlib1g-dev` on Debian and Ubuntu).
-fn linkBoundary(b: *std.Build, mod: *std.Build.Module, target: std.Build.ResolvedTarget, native: Native) void {
+/// Links the boundary's C into `mod`: its TLS glue over OpenSSL 3 and its decoders' glue over
+/// zlib, zstd and brotli; with `tests`, also the compressors its tests make replies with, and
+/// brotli's encoder they use. On macOS, OpenSSL, zstd and brotli are Homebrew's static archives
+/// (`brew install openssl@3.6 zstd brotli`) and zlib the system's; elsewhere every one is the
+/// system's (`libssl-dev libzstd-dev libbrotli-dev zlib1g-dev` on Debian and Ubuntu, which CI
+/// installs).
+fn linkBoundary(b: *std.Build, mod: *std.Build.Module, target: std.Build.ResolvedTarget, native: Native, tests: bool) void {
     const flags: []const []const u8 = &.{ "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror" };
-    const glue = [_][]const u8{ "src/helper/boundary/c/tlsglue.c", "src/helper/boundary/c/codec.c", "src/helper/boundary/c/test_codec.c" };
+    const shipped = [_][]const u8{ "src/helper/boundary/c/tlsglue.c", "src/helper/boundary/c/codec.c" };
+    const glue: []const []const u8 = if (tests) &(shipped ++ [_][]const u8{"src/helper/boundary/c/test_codec.c"}) else &shipped;
+    const brotli: []const []const u8 = if (tests) &.{ "brotlidec", "brotlienc", "brotlicommon" } else &.{ "brotlidec", "brotlicommon" };
     if (target.result.os.tag == .macos) {
         const tls = native.tls orelse b.pathJoin(&.{ native.homebrew, "opt", "openssl@3.6" });
         mod.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ tls, "include" }) });
         mod.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ native.homebrew, "include" }) });
         for (glue) |file| mod.addCSourceFile(.{ .file = b.path(file), .flags = flags });
         for ([_][]const u8{ "libssl.a", "libcrypto.a" }) |lib| mod.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ tls, "lib", lib }) });
-        for ([_][]const u8{ "libzstd.a", "libbrotlidec.a", "libbrotlienc.a", "libbrotlicommon.a" }) |lib| {
-            mod.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ native.homebrew, "lib", lib }) });
+        mod.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ native.homebrew, "lib", "libzstd.a" }) });
+        for (brotli) |lib| {
+            mod.addObjectFile(.{ .cwd_relative = b.fmt("{s}/lib/lib{s}.a", .{ native.homebrew, lib }) });
         }
         mod.linkSystemLibrary("z", .{});
     } else {
         for (glue) |file| mod.addCSourceFile(.{ .file = b.path(file), .flags = flags });
-        for ([_][]const u8{ "ssl", "crypto", "zstd", "brotlidec", "brotlienc", "brotlicommon", "z" }) |lib| mod.linkSystemLibrary(lib, .{});
+        for ([_][]const u8{ "ssl", "crypto", "zstd", "z" }) |lib| mod.linkSystemLibrary(lib, .{});
+        for (brotli) |lib| mod.linkSystemLibrary(lib, .{});
     }
 }
 
