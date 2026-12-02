@@ -30,6 +30,10 @@ pub const Error = error{
     /// Group or others can write it.
     WritableByOthers,
     TooLarge,
+    /// Another run holds the lock on the settings.
+    Busy,
+    /// A `Host` line of the settings names one of the computers: the include would take its name.
+    AliasCollision,
     OutOfMemory,
     ReadFailed,
     WriteFailed,
@@ -90,83 +94,302 @@ fn copyWithout(out: *std.Io.Writer, text: []const u8, line: []const u8) std.Io.W
     }
 }
 
-/// The settings file as the check reads it: the text, or null when the file is not there.
-fn readConfig(gpa: std.mem.Allocator, config: [:0]const u8) Error!?[]u8 {
-    const info = sys.stat(config) catch |err| switch (err) {
+/// The settings file as it was read.
+const Loaded = struct {
+    text: []u8,
+    /// Its permissions, which a rewrite keeps.
+    mode: u32,
+};
+
+/// Opens `config` without following a link, and reads it through the descriptor it opened, so
+/// that what was checked is what was read: the user's, a regular file, and no one else's to
+/// write. Null when it is not there.
+fn readConfig(gpa: std.mem.Allocator, config: [:0]const u8) Error!?Loaded {
+    const fd = sys.open(config, .read) catch |err| switch (err) {
         error.NotFound => return null,
-        error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
         error.NameTooLong => return error.NameTooLong,
+        // Opening refuses a link and anything that is not a regular file the same way as a file
+        // it may not read: what it is says which.
+        error.AccessDenied, error.OpenFailed, error.AlreadyExists => {
+            const info = sys.stat(config) catch return error.ReadFailed;
+            return switch (info.kind) {
+                .file => error.ReadFailed,
+                .symlink, .directory, .socket, .other => error.NotRegular,
+            };
+        },
     };
+    defer sys.close(fd);
+    const info = sys.fstat(fd) catch return error.ReadFailed;
     switch (info.kind) {
         .file => {},
         .symlink, .directory, .socket, .other => return error.NotRegular,
     }
     if (info.uid != sys.geteuid()) return error.NotYours;
     if (info.mode & 0o022 != 0) return error.WritableByOthers;
-    return sys.readFileAlloc(gpa, config, config_max) catch |err| switch (err) {
-        error.TooLarge => error.TooLarge,
-        error.OutOfMemory => error.OutOfMemory,
-        error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists, error.ReadFailed => error.ReadFailed,
-    };
+    if (info.size > config_max) return error.TooLarge;
+    const size: usize = @intCast(info.size);
+    const text = try gpa.alloc(u8, size);
+    errdefer gpa.free(text);
+    const n = sys.readFull(fd, text) catch return error.ReadFailed;
+    if (n != size) return error.ReadFailed;
+    return .{ .text = text, .mode = info.mode & 0o777 };
 }
 
 /// Where the include line of `include_path` stands in the settings file `config`.
 pub fn state(gpa: std.mem.Allocator, config: [:0]const u8, include_path: []const u8) Error!State {
     var line_buf: [line_max]u8 = undefined;
     const line = try lineOf(&line_buf, include_path);
-    const text = (try readConfig(gpa, config)) orelse return .absent;
-    defer gpa.free(text);
-    return stateIn(text, line);
+    const loaded = (try readConfig(gpa, config)) orelse return .absent;
+    defer gpa.free(loaded.text);
+    return stateIn(loaded.text, line);
 }
 
-/// Makes the include line the first setting of the settings file `config`, which is made when it
-/// is not there, in `ssh_dir`, private to the user. Written whole by one rename. Returns whether
-/// the file changed.
-pub fn install(gpa: std.mem.Allocator, ssh_dir: [:0]const u8, config_name: []const u8, include_path: []const u8) Error!bool {
+// ---------------------------------------------------------------------------------------------
+// Names that a computer would take from the user's settings
+// ---------------------------------------------------------------------------------------------
+
+/// Whether the ssh pattern `pattern` (`*` and `?`) matches `name`, ignoring case.
+fn globMatch(pattern: []const u8, name: []const u8) bool {
+    var p: usize = 0;
+    var n: usize = 0;
+    var star: ?usize = null;
+    var mark: usize = 0;
+    while (n < name.len) {
+        if (p < pattern.len and pattern[p] == '*') {
+            star = p;
+            mark = n;
+            p += 1;
+        } else if (p < pattern.len and (pattern[p] == '?' or std.ascii.toLower(pattern[p]) == std.ascii.toLower(name[n]))) {
+            p += 1;
+            n += 1;
+        } else if (star) |sp| {
+            p = sp + 1;
+            mark += 1;
+            n = mark;
+        } else return false;
+    }
+    while (p < pattern.len and pattern[p] == '*') p += 1;
+    return p == pattern.len;
+}
+
+/// Whether the pattern list item `item` (already without quotes) takes the place of `name`: a
+/// pattern that names it or a set of hosts that holds it. A negated pattern excludes, and the
+/// pattern that holds every host takes the place of none in particular.
+fn takesPlaceOf(item: []const u8, name: []const u8) bool {
+    if (item.len == 0 or item[0] == '!') return false;
+    if (std.mem.eql(u8, item, "*")) return false;
+    return globMatch(item, name);
+}
+
+/// The words of a settings line, split at spaces, tabs and `=`, with the quotes taken off.
+const LineWords = struct {
+    rest: []const u8,
+
+    fn next(self: *LineWords) ?[]const u8 {
+        const trimmed = std.mem.trimStart(u8, self.rest, " \t=");
+        if (trimmed.len == 0) return null;
+        if (trimmed[0] == '"') {
+            const close = std.mem.indexOfScalarPos(u8, trimmed, 1, '"') orelse trimmed.len;
+            self.rest = if (close < trimmed.len) trimmed[close + 1 ..] else "";
+            return trimmed[1..close];
+        }
+        const end = std.mem.indexOfAny(u8, trimmed, " \t=") orelse trimmed.len;
+        self.rest = trimmed[end..];
+        return trimmed[0..end];
+    }
+};
+
+/// Whether a `Match` criterion takes an argument.
+fn criterionTakesArgument(name: []const u8) bool {
+    const none = [_][]const u8{ "all", "canonical", "final", "!all", "!canonical", "!final" };
+    for (none) |n| {
+        if (std.ascii.eqlIgnoreCase(name, n)) return false;
+    }
+    return true;
+}
+
+/// Whether the line of settings `raw` takes the place of `name`: a `Host` line with a pattern
+/// that holds it, or a `Match` line with a `host` or `originalhost` criterion that does.
+fn lineTakesPlaceOf(raw: []const u8, name: []const u8) bool {
+    var line = std.mem.trim(u8, raw, " \t\r");
+    if (line.len == 0 or line[0] == '#') return false;
+    var it: LineWords = .{ .rest = line };
+    const keyword = it.next() orelse return false;
+    if (std.ascii.eqlIgnoreCase(keyword, "host")) {
+        while (it.next()) |item| {
+            if (takesPlaceOf(item, name)) return true;
+        }
+        return false;
+    }
+    if (!std.ascii.eqlIgnoreCase(keyword, "match")) return false;
+    while (it.next()) |criterion| {
+        if (!criterionTakesArgument(criterion)) continue;
+        const argument = it.next() orelse return false;
+        const is_host = std.ascii.eqlIgnoreCase(criterion, "host") or std.ascii.eqlIgnoreCase(criterion, "originalhost");
+        if (!is_host) continue;
+        var patterns = std.mem.splitScalar(u8, argument, ',');
+        while (patterns.next()) |item| {
+            if (takesPlaceOf(item, name)) return true;
+        }
+    }
+    line = "";
+    return false;
+}
+
+/// The place in `aliases` of the first name that a `Host` or `Match host` line of the user's
+/// settings `text` takes the place of. A computer with that name would answer `ssh <name>` in
+/// place of the host the user has set up under it: it is refused, not shadowed. A file the
+/// settings include is not read.
+pub fn findCollision(text: []const u8, aliases: []const []const u8) ?usize {
+    for (aliases, 0..) |name, i| {
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        while (lines.next()) |raw| {
+            if (lineTakesPlaceOf(raw, name)) return i;
+        }
+    }
+    return null;
+}
+
+/// Refuses when a line of the settings file `config` takes the place of one of `aliases`. A file
+/// that is not there takes no place.
+pub fn checkAliases(gpa: std.mem.Allocator, config: [:0]const u8, aliases: []const []const u8) Error!void {
+    const loaded = (try readConfig(gpa, config)) orelse return;
+    defer gpa.free(loaded.text);
+    if (findCollision(loaded.text, aliases) != null) return error.AliasCollision;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Writing the line
+// ---------------------------------------------------------------------------------------------
+
+const lock_name = ".silo-config.lock";
+
+/// The lock that keeps two runs from rewriting the settings at once, held for the whole of a read,
+/// a change and a rename. A run that finds it taken stops: it never waits, and never writes over
+/// the other's result.
+const Lock = struct {
+    fd: sys.Fd,
+    path: sys.PathBuf,
+    len: usize,
+
+    fn take(ssh_dir: [:0]const u8) Error!Lock {
+        var lock: Lock = .{ .fd = -1, .path = undefined, .len = 0 };
+        const path = sys.pathZ(&lock.path, "{s}/{s}", .{ ssh_dir, lock_name }) catch return error.NameTooLong;
+        lock.len = path.len;
+        lock.fd = sys.open(path, .read_write_create) catch |err| switch (err) {
+            error.NameTooLong => return error.NameTooLong,
+            error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.WriteFailed,
+        };
+        errdefer sys.close(lock.fd);
+        sys.lockExclusive(lock.fd) catch |err| switch (err) {
+            error.AlreadyLocked => return error.Busy,
+            error.LockFailed => return error.WriteFailed,
+        };
+        return lock;
+    }
+
+    /// Removes the lock file while it is held, and lets go.
+    fn release(self: *Lock) void {
+        const path = self.path[0..self.len :0];
+        sys.unlink(path) catch |err| switch (err) {
+            // A lock file left behind holds nothing: the next run takes it again.
+            error.WriteFailed => {},
+        };
+        sys.close(self.fd);
+    }
+};
+
+/// Writes `bytes` as `name` in `dir` in place of any file there, with `mode`: a new file beside
+/// it under a name of its own, flushed, then renamed over it, then the directory flushed.
+fn replaceKeeping(dir: [:0]const u8, name: []const u8, bytes: []const u8, mode: u32) Error!void {
+    var tmp_name_buf: [96]u8 = undefined;
+    const tmp_name = sys.uniqueName(&tmp_name_buf, ".silo-new-") catch |err| switch (err) {
+        error.EntropyFailed => return error.WriteFailed,
+        error.NameTooLong => return error.NameTooLong,
+    };
+    var tmp_buf: sys.PathBuf = undefined;
+    var dst_buf: sys.PathBuf = undefined;
+    const tmp = sys.pathZ(&tmp_buf, "{s}/{s}", .{ dir, tmp_name }) catch return error.NameTooLong;
+    const dst = sys.pathZ(&dst_buf, "{s}/{s}", .{ dir, name }) catch return error.NameTooLong;
+    const fd = sys.open(tmp, .create_exclusive) catch |err| switch (err) {
+        error.NameTooLong => return error.NameTooLong,
+        error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.WriteFailed,
+    };
+    var closed = false;
+    errdefer {
+        if (!closed) sys.close(fd);
+        sys.unlink(tmp) catch |err| switch (err) {
+            // The write failed and says so; the new file left beside the old one is never read.
+            error.WriteFailed => {},
+        };
+    }
+    try writeAndFlush(fd, bytes);
+    sys.close(fd);
+    closed = true;
+    sys.chmod(tmp, @intCast(mode)) catch return error.WriteFailed;
+    sys.rename(tmp, dst) catch return error.WriteFailed;
+    sys.flushDir(dir) catch return error.WriteFailed;
+}
+
+fn writeAndFlush(fd: sys.Fd, bytes: []const u8) Error!void {
+    sys.writeAll(fd, bytes) catch return error.WriteFailed;
+    sys.flush(fd) catch return error.WriteFailed;
+}
+
+/// Makes the include line the first setting of the settings file `config_name` in `ssh_dir`,
+/// which is made, private to the user, when it is not there. Refused when a line of the file takes
+/// the place of one of `aliases`. Written whole by one rename, with the permissions the file had
+/// (`0600` for a new one), under a lock. Returns whether the file changed.
+pub fn install(gpa: std.mem.Allocator, ssh_dir: [:0]const u8, config_name: []const u8, include_path: []const u8, aliases: []const []const u8) Error!bool {
     if (!names.validFileName(config_name)) return error.BadPath;
     var line_buf: [line_max]u8 = undefined;
     const line = try lineOf(&line_buf, include_path);
+    sys.mkdirPrivate(ssh_dir) catch |err| switch (err) {
+        error.WriteFailed => return error.WriteFailed,
+    };
+    var lock = try Lock.take(ssh_dir);
+    defer lock.release();
     var config_buf: sys.PathBuf = undefined;
     const config = sys.pathZ(&config_buf, "{s}/{s}", .{ ssh_dir, config_name }) catch return error.NameTooLong;
     const loaded = try readConfig(gpa, config);
-    defer if (loaded) |t| gpa.free(t);
-    const text: []const u8 = loaded orelse "";
+    defer if (loaded) |l| gpa.free(l.text);
+    const text: []const u8 = if (loaded) |l| l.text else "";
+    if (findCollision(text, aliases) != null) return error.AliasCollision;
     if (stateIn(text, line) == .first) return false;
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     withFirst(&out.writer, text, line) catch |err| switch (err) {
         error.WriteFailed => return error.OutOfMemory,
     };
-    sys.mkdirPrivate(ssh_dir) catch |err| switch (err) {
-        error.WriteFailed => return error.WriteFailed,
-    };
-    sys.writeFileAtomic(ssh_dir, config_name, out.written()) catch |err| switch (err) {
-        error.WriteFailed => return error.WriteFailed,
-        error.NameTooLong => return error.NameTooLong,
-    };
+    try replaceKeeping(ssh_dir, config_name, out.written(), if (loaded) |l| l.mode & 0o644 else 0o600);
     return true;
 }
 
-/// Removes every copy of the include line from the settings file, and nothing else. Returns
-/// whether the file changed.
+/// Removes every copy of the include line from the settings file, and nothing else, under the
+/// same lock. Returns whether the file changed.
 pub fn uninstall(gpa: std.mem.Allocator, ssh_dir: [:0]const u8, config_name: []const u8, include_path: []const u8) Error!bool {
     if (!names.validFileName(config_name)) return error.BadPath;
     var line_buf: [line_max]u8 = undefined;
     const line = try lineOf(&line_buf, include_path);
     var config_buf: sys.PathBuf = undefined;
     const config = sys.pathZ(&config_buf, "{s}/{s}", .{ ssh_dir, config_name }) catch return error.NameTooLong;
-    const text = (try readConfig(gpa, config)) orelse return false;
-    defer gpa.free(text);
-    if (stateIn(text, line) == .absent) return false;
-    var out: std.Io.Writer.Allocating = .init(gpa);
-    defer out.deinit();
-    copyWithout(&out.writer, text, line) catch |err| switch (err) {
-        error.WriteFailed => return error.OutOfMemory,
-    };
-    sys.writeFileAtomic(ssh_dir, config_name, out.written()) catch |err| switch (err) {
-        error.WriteFailed => return error.WriteFailed,
+    // Nothing to take the line out of when there is no directory.
+    _ = sys.stat(ssh_dir) catch |err| switch (err) {
+        error.NotFound => return false,
+        error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
         error.NameTooLong => return error.NameTooLong,
     };
+    var lock = try Lock.take(ssh_dir);
+    defer lock.release();
+    const loaded = (try readConfig(gpa, config)) orelse return false;
+    defer gpa.free(loaded.text);
+    if (stateIn(loaded.text, line) == .absent) return false;
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    copyWithout(&out.writer, loaded.text, line) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+    };
+    try replaceKeeping(ssh_dir, config_name, out.written(), loaded.mode & 0o644);
     return true;
 }
 
@@ -209,7 +432,7 @@ test "the include line is put first and every other byte stays" {
     const file = try sys.pathZ(&file_buf, "{s}/config", .{dir});
 
     // No file, no directory: both are made, and the file holds only the line.
-    try testing.expect(try install(testing.allocator, dir, "config", inc));
+    try testing.expect(try install(testing.allocator, dir, "config", inc, &.{}));
     {
         const got = try readAll(file);
         defer testing.allocator.free(got);
@@ -218,13 +441,13 @@ test "the include line is put first and every other byte stays" {
         try testing.expectEqual(@as(u32, 0o600), (try sys.stat(file)).mode & 0o777);
     }
     // Run twice: nothing changes.
-    try testing.expect(!try install(testing.allocator, dir, "config", inc));
+    try testing.expect(!try install(testing.allocator, dir, "config", inc, &.{}));
 
     // An existing file keeps its bytes, CRLF and a last line with no newline included.
     const original = "# mine\nHost *\n  SendEnv LANG\r\n  User me\r\nHost b\n  Port 2";
     try writeFile(file, original, 0o644);
     try testing.expectEqual(State.absent, try state(testing.allocator, file, inc));
-    try testing.expect(try install(testing.allocator, dir, "config", inc));
+    try testing.expect(try install(testing.allocator, dir, "config", inc, &.{}));
     {
         const got = try readAll(file);
         defer testing.allocator.free(got);
@@ -244,7 +467,7 @@ test "the include line is put first and every other byte stays" {
     const inside = "Host x\n  " ++ inc_line ++ "\n  User y\n";
     try writeFile(file, inside, 0o600);
     try testing.expectEqual(State.misplaced, try state(testing.allocator, file, inc));
-    try testing.expect(try install(testing.allocator, dir, "config", inc));
+    try testing.expect(try install(testing.allocator, dir, "config", inc, &.{}));
     {
         const got = try readAll(file);
         defer testing.allocator.free(got);
@@ -268,7 +491,7 @@ test "a settings file that is a link, or not the user's to trust, is never rewri
     const real = try sys.pathZ(&real_buf, "{s}/dotfiles-config", .{td.path()});
     try writeFile(real, "Host a\n", 0o600);
     try testing.expectEqual(@as(c_int, 0), std.c.symlink(real.ptr, file.ptr));
-    try testing.expectError(error.NotRegular, install(testing.allocator, dir, "config", inc));
+    try testing.expectError(error.NotRegular, install(testing.allocator, dir, "config", inc, &.{}));
     try testing.expectError(error.NotRegular, uninstall(testing.allocator, dir, "config", inc));
     try testing.expectError(error.NotRegular, state(testing.allocator, file, inc));
     // The target is untouched, and the link is still a link.
@@ -280,16 +503,16 @@ test "a settings file that is a link, or not the user's to trust, is never rewri
 
     // Writable by the group or by others.
     try writeFile(file, "Host a\n", 0o666);
-    try testing.expectError(error.WritableByOthers, install(testing.allocator, dir, "config", inc));
+    try testing.expectError(error.WritableByOthers, install(testing.allocator, dir, "config", inc, &.{}));
     try sys.chmod(file, 0o620);
-    try testing.expectError(error.WritableByOthers, install(testing.allocator, dir, "config", inc));
+    try testing.expectError(error.WritableByOthers, install(testing.allocator, dir, "config", inc, &.{}));
     try sys.chmod(file, 0o644);
-    try testing.expect(try install(testing.allocator, dir, "config", inc));
+    try testing.expect(try install(testing.allocator, dir, "config", inc, &.{}));
 
     // A directory where the file should be.
     try sys.unlink(file);
     try sys.mkdirPrivate(file);
-    try testing.expectError(error.NotRegular, install(testing.allocator, dir, "config", inc));
+    try testing.expectError(error.NotRegular, install(testing.allocator, dir, "config", inc, &.{}));
     try sys.rmdir(file);
     try sys.unlink(real);
 }
@@ -298,9 +521,9 @@ test "a hostile include path or file name is refused before anything is read" {
     var td = try testdir.make();
     defer td.remove();
     for ([_][]const u8{ "relative", "/a\nHost *", "/a\"b", "/a%db", "/x/../y" }) |p| {
-        try testing.expectError(error.BadPath, install(testing.allocator, td.path(), "config", p));
+        try testing.expectError(error.BadPath, install(testing.allocator, td.path(), "config", p, &.{}));
     }
-    try testing.expectError(error.BadPath, install(testing.allocator, td.path(), "../config", inc));
+    try testing.expectError(error.BadPath, install(testing.allocator, td.path(), "../config", inc, &.{}));
     const left = try sys.listDir(testing.allocator, td.path());
     defer sys.freeNames(testing.allocator, left);
     try testing.expectEqual(@as(usize, 0), left.len);
@@ -315,6 +538,148 @@ test "a settings file too large is refused" {
     defer testing.allocator.free(big);
     @memset(big, '#');
     try writeFile(file, big, 0o600);
-    try testing.expectError(error.TooLarge, install(testing.allocator, td.path(), "config", inc));
+    try testing.expectError(error.TooLarge, install(testing.allocator, td.path(), "config", inc, &.{}));
     try sys.unlink(file);
+}
+
+test "a Host line of the user's settings that names a computer is a collision" {
+    const alias = [_][]const u8{ "prod", "try-bun", "main" };
+    const text =
+        \\# Host prod
+        \\Host github.com
+        \\  User git
+        \\Host *
+        \\  ServerAliveInterval 30
+        \\Host staging db
+        \\  User x
+        \\
+    ;
+    // The names that are no computer's, and the one everything matches, are no collision.
+    try testing.expectEqual(@as(?usize, null), findCollision(text, &alias));
+    try testing.expectEqual(@as(?usize, null), findCollision("", &alias));
+    const hits = [_]struct { text: []const u8, at: usize }{
+        .{ .text = "Host prod\n  User x\n", .at = 0 },
+        .{ .text = "Host PROD\n", .at = 0 },
+        .{ .text = "host prod\n", .at = 0 },
+        .{ .text = "Host=prod\n", .at = 0 },
+        .{ .text = "Host \"prod\"\n", .at = 0 },
+        .{ .text = "  Host a prod b\n", .at = 0 },
+        .{ .text = "Host\tprod\n", .at = 0 },
+        .{ .text = "Host a\nHost try-bun\n", .at = 1 },
+        .{ .text = "Host pr*\n", .at = 0 },
+        .{ .text = "Host p?od\n", .at = 0 },
+        .{ .text = "Host *od\n", .at = 0 },
+        .{ .text = "Host try-*\n", .at = 1 },
+        .{ .text = "Match host prod\n", .at = 0 },
+        .{ .text = "Match originalhost a,try-bun\n", .at = 1 },
+        .{ .text = "Match host=main\n", .at = 2 },
+        .{ .text = "Host * !prod\nHost m*n\n", .at = 2 },
+    };
+    for (hits) |h| {
+        try testing.expectEqual(@as(?usize, h.at), findCollision(h.text, &alias));
+    }
+    // A negated pattern does not name a host, and a name alone is not a collision when the
+    // pattern that holds it is only the everything-pattern.
+    try testing.expectEqual(@as(?usize, null), findCollision("Host * !prod\n", &alias));
+    try testing.expectEqual(@as(?usize, null), findCollision("Host prods\n", &alias));
+    try testing.expectEqual(@as(?usize, null), findCollision("Match user prod\n", &alias));
+    try testing.expectEqual(@as(?usize, null), findCollision("Match all\n", &alias));
+}
+
+test "the include is not installed over a Host line that is a computer's name" {
+    var td = try testdir.make();
+    defer td.remove();
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try sys.pathZ(&dir_buf, "{s}/.ssh", .{td.path()});
+    try sys.mkdirPrivate(dir);
+    var file_buf: sys.PathBuf = undefined;
+    const file = try sys.pathZ(&file_buf, "{s}/config", .{dir});
+    const mine = "Host prod\n  HostName prod.example.com\n  User deploy\n";
+    try writeFile(file, mine, 0o600);
+    for ([_][]const u8{ "prod", "main" }) |name| {
+        const names_given = [_][]const u8{ "main", "other", name };
+        const result = install(testing.allocator, dir, "config", inc, names_given[0..]);
+        if (std.mem.eql(u8, name, "prod")) {
+            try testing.expectError(error.AliasCollision, result);
+            // Nothing was written.
+            const got = try readAll(file);
+            defer testing.allocator.free(got);
+            try testing.expectEqualStrings(mine, got);
+        } else {
+            try testing.expect(try result);
+        }
+    }
+    try testing.expectError(error.AliasCollision, checkAliases(testing.allocator, file, &.{"prod"}));
+    try checkAliases(testing.allocator, file, &.{ "main", "try-bun" });
+    // No settings file: nothing to collide with.
+    try sys.unlink(file);
+    try checkAliases(testing.allocator, file, &.{"prod"});
+}
+
+test "the rewrite keeps the permissions of the file, and a run that finds the lock taken stops" {
+    var td = try testdir.make();
+    defer td.remove();
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try sys.pathZ(&dir_buf, "{s}/.ssh", .{td.path()});
+    try sys.mkdirPrivate(dir);
+    var file_buf: sys.PathBuf = undefined;
+    const file = try sys.pathZ(&file_buf, "{s}/config", .{dir});
+    for ([_]u32{ 0o600, 0o644, 0o640, 0o400 }) |mode| {
+        try writeFile(file, "Host a\n", 0o600);
+        try sys.chmod(file, @intCast(mode));
+        try testing.expect(try install(testing.allocator, dir, "config", inc, &.{}));
+        try testing.expectEqual(mode, (try sys.stat(file)).mode & 0o777);
+        try testing.expect(try uninstall(testing.allocator, dir, "config", inc));
+        try testing.expectEqual(mode, (try sys.stat(file)).mode & 0o777);
+    }
+    // A mode that others can write is never kept: the file is refused (`WritableByOthers`).
+    try sys.chmod(file, 0o600);
+    try writeFile(file, "Host a\n", 0o600);
+    try sys.chmod(file, 0o664);
+    try testing.expectError(error.WritableByOthers, install(testing.allocator, dir, "config", inc, &.{}));
+
+    // Another run holds the lock: this one never writes, and never waits.
+    try sys.chmod(file, 0o600);
+    var lock_buf: sys.PathBuf = undefined;
+    const lock_path = try sys.pathZ(&lock_buf, "{s}/{s}", .{ dir, lock_name });
+    const held = try sys.open(lock_path, .read_write_create);
+    try sys.lockExclusive(held);
+    try testing.expectError(error.Busy, install(testing.allocator, dir, "config", inc, &.{}));
+    try testing.expectError(error.Busy, uninstall(testing.allocator, dir, "config", inc));
+    {
+        const got = try readAll(file);
+        defer testing.allocator.free(got);
+        try testing.expectEqualStrings("Host a\n", got);
+    }
+    sys.close(held);
+    try sys.unlink(lock_path);
+    try testing.expect(try install(testing.allocator, dir, "config", inc, &.{}));
+    // The lock file is not left behind.
+    try testing.expectError(error.NotFound, sys.stat(lock_path));
+}
+
+test "the settings are read through the descriptor that was checked" {
+    var td = try testdir.make();
+    defer td.remove();
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try sys.pathZ(&dir_buf, "{s}/.ssh", .{td.path()});
+    try sys.mkdirPrivate(dir);
+    var file_buf: sys.PathBuf = undefined;
+    const file = try sys.pathZ(&file_buf, "{s}/config", .{dir});
+    // A link to a file in the user's own directory: opened with no following, so refused whatever
+    // its target, and not read.
+    var target_buf: sys.PathBuf = undefined;
+    const target = try sys.pathZ(&target_buf, "{s}/target", .{td.path()});
+    try writeFile(target, inc_line ++ "\n", 0o600);
+    try testing.expectEqual(@as(c_int, 0), std.c.symlink(target.ptr, file.ptr));
+    try testing.expectError(error.NotRegular, state(testing.allocator, file, inc));
+    try testing.expectError(error.NotRegular, checkAliases(testing.allocator, file, &.{"prod"}));
+    // A link to nothing is the same.
+    try sys.unlink(file);
+    var nowhere_buf: sys.PathBuf = undefined;
+    const nowhere = try sys.pathZ(&nowhere_buf, "{s}/nowhere", .{td.path()});
+    try testing.expectEqual(@as(c_int, 0), std.c.symlink(nowhere.ptr, file.ptr));
+    try testing.expectError(error.NotRegular, install(testing.allocator, dir, "config", inc, &.{}));
+    try sys.unlink(file);
+    try sys.unlink(target);
 }

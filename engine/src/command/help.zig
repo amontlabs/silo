@@ -140,7 +140,7 @@ fn writeSiloHelp(w: *Writer) Error!void {
         try w.splatByteAll(' ', 13 - name.len);
         try w.print("{s}\n", .{table.groupAbout(g)});
     }
-    try w.writeAll("\nsilo proxy <computer> is no group: ssh runs it as the ProxyCommand of the entries Silo writes\nfor your SSH settings, and it checks each connection before it hands it over.\n");
+    try w.writeAll("\nsilo proxy <computer> is no group: ssh runs it as the ProxyCommand of the entries Silo writes\nfor your SSH settings, and it checks each connection before it hands it over. Beside LANG, LC_* and\nGIT_PROTOCOL, it sends no variable of your Mac unless it is given --allow-env <pattern>.\n");
     try w.writeAll("\nFlags of every command:\n");
     for (&table.global_params) |*p| try writeParamLine(w, p);
     try writeExitCodes(w);
@@ -393,7 +393,7 @@ pub fn writeProblem(w: *Writer, u: *const parse.Usage) Error!void {
             try w.writeAll(" does not exist.");
         },
         .path_too_long => try w.print("--dest-path, made absolute, is longer than {d} bytes.", .{api.Path.capacity}),
-        .proxy_usage => try w.writeAll("silo proxy takes one computer id: silo proxy <computer> [--data <dir>]. ssh runs it as the ProxyCommand of a Silo entry."),
+        .proxy_usage => try w.writeAll("silo proxy takes one computer id: silo proxy <computer> [--data <dir>] [--allow-env <pattern>]... ssh runs it as the ProxyCommand of a Silo entry."),
     }
 }
 

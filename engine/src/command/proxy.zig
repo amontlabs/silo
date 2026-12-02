@@ -11,6 +11,7 @@ const std = @import("std");
 const io = @import("io");
 const ssh = @import("ssh");
 const calls = @import("calls.zig");
+const parse = @import("parse.zig");
 const table = @import("table.zig");
 
 const sys = io.sys;
@@ -20,22 +21,24 @@ const Failure = ssh.proxy.Failure;
 const World = calls.World;
 
 /// Carries out `silo proxy <computer>`, and returns its exit code.
-pub fn run(world: *const World, data_arg: ?[]const u8, computer: u64) u8 {
+pub fn run(world: *const World, data_arg: ?[]const u8, computer: parse.ProxyArgs) u8 {
     var data_buf: sys.PathBuf = undefined;
     const data = data_arg orelse (default_data.defaultData(&data_buf, world.env, world.darwin) catch |err| switch (err) {
         error.NameTooLong => return fail(world, "the default data directory's path is too long: give --data.", .failed),
     }) orelse return fail(world, "no data directory: give --data, or set SILO_DATA or HOME.", .failed);
 
-    const buf = world.gpa.alloc(u8, ssh.procargs.buffer_max) catch return fail(world, "out of memory.", .failed);
-    defer world.gpa.free(buf);
-    var storage: [ssh.procargs.args_max][]const u8 = undefined;
-    const parent = ssh.procargs.ofParent(buf, &storage) catch |err| switch (err) {
-        error.Unreadable, error.TooLarge, error.Truncated, error.BadCount, error.TooManyArguments => {
+    // The relay writes to pipes that may close: that is an error to read, not a signal.
+    ssh.proxy.ignoreSigpipe();
+    const chain = ssh.ancestry.Chain.read(world.gpa, std.c.getppid()) catch |err| switch (err) {
+        error.OutOfMemory => return failure(world, .out_of_memory),
+        error.Unreadable, error.TooLarge, error.Truncated, error.BadCount, error.TooManyArguments, error.BadPadding => {
             return failure(world, .parent_unreadable);
         },
     };
+    defer chain.deinit();
     const helpers: ssh.reach.Helpers = .{ .data_dir = data };
-    const failed = ssh.proxy.serve(world.gpa, .{ .exec_path = parent.exec_path, .args = parent.args }, computer, helpers.reach(), .{}, .{}) orelse return 0;
+    const policy: ssh.guard.Policy = .{ .extra_env = computer.allowed() };
+    const failed = ssh.proxy.serve(world.gpa, chain.parent(), computer.computer, helpers.reach(), .{}, policy) orelse return 0;
     return failure(world, failed);
 }
 
@@ -53,7 +56,7 @@ fn exitOf(f: Failure) Exit {
     return switch (f) {
         .refused => .refused,
         .unreachable_computer => .engine_unreachable,
-        .not_ssh, .parent_unreadable, .check_failed, .refused_by_helper, .handoff_failed, .relay_failed, .out_of_memory => .failed,
+        .not_ssh, .parent_unreadable, .check_failed, .refused_by_helper, .handoff_failed, .relay_failed, .out_of_memory, .stdio_without_outer, .binary_untrusted => .failed,
     };
 }
 
@@ -72,9 +75,9 @@ test "every failure of the proxy has an exit code and a sentence" {
     var buf: [1024]u8 = undefined;
     const held = ssh.proxy.Held{ .reason = .remote_forward, .key = @splat(0), .key_len = 0, .value = @splat(0), .value_len = 0 };
     const all = [_]Failure{
-        .not_ssh,              .parent_unreadable, .check_failed,   .{ .refused = held },
-        .unreachable_computer, .refused_by_helper, .handoff_failed, .relay_failed,
-        .out_of_memory,
+        .not_ssh,              .parent_unreadable,   .check_failed,     .{ .refused = held },
+        .unreachable_computer, .refused_by_helper,   .handoff_failed,   .relay_failed,
+        .out_of_memory,        .stdio_without_outer, .binary_untrusted,
     };
     for (all) |f| {
         var w: std.Io.Writer = .fixed(&buf);
@@ -93,7 +96,7 @@ test "run by hand, silo proxy hands nothing over and says it is started by ssh" 
     var out_w: std.Io.Writer = .fixed(&out_buf);
     const world: World = .{ .gpa = testing.allocator, .out = &out_w, .err = &err_w, .env = default_data.Env.process };
     // The parent of this test is the build's runner, which is not ssh.
-    const code = run(&world, "/nonexistent-silo-data", 1);
+    const code = run(&world, "/nonexistent-silo-data", .{ .computer = 1 });
     try testing.expectEqual(@as(u8, 2), code);
     try testing.expect(std.mem.startsWith(u8, err_w.buffered(), "silo proxy: silo proxy is started by ssh"));
     try testing.expectEqual(@as(usize, 0), out_w.buffered().len);

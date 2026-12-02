@@ -13,6 +13,7 @@ pub const guard = @import("guard.zig");
 pub const fdpass = @import("fdpass.zig");
 pub const reach = @import("reach.zig");
 pub const proxy = @import("proxy.zig");
+pub const ancestry = @import("ancestry.zig");
 
 const std = @import("std");
 const sys = @import("io").sys;
@@ -27,13 +28,13 @@ test "ssh reads the entries through the include line, in a path with a space, an
     var dir_buf: sys.PathBuf = undefined;
     const managed_dir = try sys.pathZ(&dir_buf, "{s}/Silo", .{support});
     var text: [8192]u8 = undefined;
-    try config.writeManaged(managed_dir, "ssh.conf", &text, "/usr/local/bin/silo", &.{.{
+    try config.writeManaged(std.testing.allocator, managed_dir, "ssh.conf", &text, .{ .silo = "/usr/local/bin/silo" }, &.{.{
         .alias = "main",
         .user = "silo",
         .identity_file = "/Users/me/Application Support/Silo/computers/1/ssh/id_ed25519",
         .known_hosts_file = "/Users/me/Application Support/Silo/computers/1/ssh/known_hosts",
         .computer = 1,
-    }});
+    }}, null);
     var include_buf: sys.PathBuf = undefined;
     const include_path = try sys.pathZ(&include_buf, "{s}/ssh.conf", .{managed_dir});
 
@@ -48,7 +49,7 @@ test "ssh reads the entries through the include line, in a path with a space, an
         defer sys.close(fd);
         try sys.writeAll(fd, "Host *\n  ForwardAgent yes\n  PasswordAuthentication yes\n");
     }
-    try std.testing.expect(try include.install(std.testing.allocator, ssh_dir, "config", include_path));
+    try std.testing.expect(try include.install(std.testing.allocator, ssh_dir, "config", include_path, &.{}));
 
     var out: [32768]u8 = undefined;
     const got = try effective.run(std.testing.allocator, &out, "/usr/bin/ssh", &.{ "-F", config_path, "main" });
@@ -75,4 +76,5 @@ test {
     _ = fdpass;
     _ = reach;
     _ = proxy;
+    _ = ancestry;
 }

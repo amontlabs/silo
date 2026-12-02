@@ -25,7 +25,14 @@ pub const ParseError = error{
     /// `argc` is not a count of arguments the process had: below one.
     BadCount,
     TooManyArguments,
+    /// More zero bytes follow the executed path than the system ever puts there: the first
+    /// argument may be empty, and swallowed, and the rest read from the environment.
+    BadPadding,
 };
+
+/// The most zero bytes that follow the executed path, its own included: the system pads the
+/// path to the alignment of what follows.
+pub const padding_max = 8;
 
 pub const Parsed = struct {
     /// The path the process was executed as.
@@ -35,9 +42,11 @@ pub const Parsed = struct {
 };
 
 /// Reads a `KERN_PROCARGS2` buffer. The strings are slices of `buf`, and the arguments are put
-/// in `storage`. An environment after the arguments is left unread. A zero byte that follows the
-/// executed path as padding is skipped before the first argument, so an empty first argument
-/// cannot be told from it: ssh is always named.
+/// in `storage`. An environment after the arguments is left unread. The zero bytes that follow
+/// the executed path as padding are skipped before the first argument, at most `padding_max`, so
+/// an empty first argument cannot hide behind a long run of them. One that follows a short run
+/// is told from the padding by nothing, but it would put the next word in its place, and the
+/// caller reads the first argument as the name of the program: ssh is always named.
 pub fn parse(buf: []const u8, storage: *[args_max][]const u8) ParseError!Parsed {
     if (buf.len < @sizeOf(i32)) return error.Truncated;
     const argc = std.mem.readInt(i32, buf[0..4], builtin.cpu.arch.endian());
@@ -48,6 +57,7 @@ pub fn parse(buf: []const u8, storage: *[args_max][]const u8) ParseError!Parsed 
     const exec_path = buf[4..exec_end];
     var at = exec_end;
     while (at < buf.len and buf[at] == 0) at += 1;
+    if (at - exec_end > padding_max) return error.BadPadding;
     var n: usize = 0;
     while (n < want) : (n += 1) {
         if (at >= buf.len) return error.Truncated;
@@ -111,6 +121,54 @@ fn fetchProc(pid: c.pid_t, buf: []u8) FetchError![]const u8 {
     }
     std.mem.writeInt(i32, buf[0..4], argc, builtin.cpu.arch.endian());
     return buf[0 .. head + n];
+}
+
+extern "c" fn proc_pidpath(pid: c_int, buffer: ?*anyopaque, size: u32) c_int;
+extern "c" fn proc_pidinfo(pid: c_int, flavor: c_int, arg: u64, buffer: ?*anyopaque, size: c_int) c_int;
+
+/// The path of the program `pid` runs, as the system holds it: resolved, never as the process was
+/// started by name. In `buf`.
+pub fn exePath(pid: c.pid_t, buf: *[sys.path_max]u8) FetchError![]const u8 {
+    if (pid <= 0) return error.Unreadable;
+    if (sys.is_darwin) {
+        const n = proc_pidpath(pid, buf, buf.len);
+        if (n <= 0) return error.Unreadable;
+        const len: usize = @intCast(n);
+        if (len >= buf.len) return error.TooLarge;
+        return buf[0..len];
+    }
+    var link_buf: sys.PathBuf = undefined;
+    const link = sys.pathZ(&link_buf, "/proc/{d}/exe", .{pid}) catch return error.Unreadable;
+    const got = c.readlink(link.ptr, buf, buf.len);
+    if (got < 0) return error.Unreadable;
+    const len: usize = @intCast(got);
+    if (len >= buf.len) return error.TooLarge;
+    return buf[0..len];
+}
+
+/// The process that started `pid`.
+pub fn parentPid(pid: c.pid_t) FetchError!c.pid_t {
+    if (pid <= 0) return error.Unreadable;
+    if (sys.is_darwin) {
+        // `struct proc_bsdinfo`: five words of flags, status and ids, the parent's among them.
+        var info: [136]u8 align(8) = undefined;
+        const got = proc_pidinfo(pid, 3, 0, &info, info.len);
+        if (got != info.len) return error.Unreadable;
+        const ppid = std.mem.readInt(u32, info[16..20], builtin.cpu.arch.endian());
+        return std.math.cast(c.pid_t, ppid) orelse error.Unreadable;
+    }
+    var stat_path_buf: sys.PathBuf = undefined;
+    const stat_path = sys.pathZ(&stat_path_buf, "/proc/{d}/stat", .{pid}) catch return error.Unreadable;
+    const fd = sys.open(stat_path, .read) catch return error.Unreadable;
+    defer sys.close(fd);
+    var text: [1024]u8 = undefined;
+    const n = sys.readFull(fd, &text) catch return error.Unreadable;
+    // `pid (name) state ppid ...`: the name may hold spaces and brackets, so read after the last `)`.
+    const close = std.mem.lastIndexOfScalar(u8, text[0..n], ')') orelse return error.Unreadable;
+    var it = std.mem.tokenizeScalar(u8, text[close + 1 .. n], ' ');
+    _ = it.next() orelse return error.Unreadable;
+    const field = it.next() orelse return error.Unreadable;
+    return std.fmt.parseInt(c.pid_t, field, 10) catch error.Unreadable;
 }
 
 /// The arguments of the process that started this one, read into `buf` and `storage`.
@@ -238,4 +296,39 @@ test "the base name is the last part of a path" {
     try testing.expectEqualStrings("ssh", baseName("/usr/bin/ssh"));
     try testing.expectEqualStrings("ssh", baseName("ssh"));
     try testing.expectEqualStrings("", baseName("/usr/bin/"));
+}
+
+test "a long run of zero bytes after the executed path is refused, a padding is not" {
+    var buf: [256]u8 = undefined;
+    var storage: [args_max][]const u8 = undefined;
+    // From the shortest padding up to the longest, the arguments are read as they are.
+    for (0..padding_max) |pad| {
+        const raw = build(&buf, 2, "/usr/bin/ssh", pad, "ssh\x00main\x00A=b\x00");
+        const p = try parse(raw, &storage);
+        try testing.expectEqual(@as(usize, 2), p.args.len);
+        try testing.expectEqualStrings("ssh", p.args[0]);
+    }
+    // An empty first argument behind a padding that is already long: more zero bytes than the
+    // system puts, and so refused, not read from the environment.
+    const hidden = build(&buf, 3, "/usr/bin/ssh", padding_max, "\x00-A\x00main\x00HOME=/x\x00");
+    try testing.expectError(error.BadPadding, parse(hidden, &storage));
+    // Behind a short one it cannot be seen, but then the program is not named ssh.
+    const shifted = build(&buf, 3, "/usr/bin/ssh", 1, "\x00-A\x00main\x00HOME=/x\x00");
+    const p = try parse(shifted, &storage);
+    try testing.expect(!std.mem.eql(u8, baseName(p.args[0]), "ssh"));
+}
+
+test "the path and the parent of a process are read from the system" {
+    var buf: [sys.path_max]u8 = undefined;
+    const me = try exePath(c.getpid(), &buf);
+    try testing.expect(me.len > 0 and me[0] == '/');
+    var args_buf: [buffer_max]u8 = undefined;
+    var storage: [args_max][]const u8 = undefined;
+    const parsed = try ofPid(c.getpid(), &args_buf, &storage);
+    try testing.expectEqualStrings(baseName(me), baseName(parsed.exec_path));
+    try testing.expectEqual(c.getppid(), try parentPid(c.getpid()));
+    try testing.expectError(error.Unreadable, exePath(0, &buf));
+    try testing.expectError(error.Unreadable, exePath(std.math.maxInt(c.pid_t) - 1, &buf));
+    try testing.expectError(error.Unreadable, parentPid(-1));
+    try testing.expectError(error.Unreadable, parentPid(std.math.maxInt(c.pid_t) - 1));
 }

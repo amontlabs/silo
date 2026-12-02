@@ -8,7 +8,7 @@
 const std = @import("std");
 
 /// The longest alias, user and path, in bytes.
-pub const alias_max = 64;
+pub const alias_max = 32;
 pub const user_max = 32;
 pub const path_max = 512;
 
@@ -16,16 +16,18 @@ fn isAlnum(ch: u8) bool {
     return std.ascii.isAlphanumeric(ch);
 }
 
-/// A name ssh takes after `Host`: letters, digits, `.`, `_` and `-`, beginning with a letter or
-/// a digit, so that it is never read as an option (`-oProxyCommand=...`) and never holds a
-/// wildcard (`*`, `?`), a negation (`!`), a space or a quote.
+/// A computer's name as the core takes it (`validComputerName`): 1 to 32 bytes of lowercase
+/// letters, digits and `-`, beginning with a letter. It is never `localhost`, which an ssh
+/// settings file names for the Mac itself. Narrower than what ssh takes after `Host`, so that it
+/// holds no wildcard (`*`, `?`), negation (`!`), space, quote or dot, is never read as an option
+/// (`-oProxyCommand=...`), and cannot take the place of a host the user has a name for.
 pub fn validAlias(s: []const u8) bool {
     if (s.len == 0 or s.len > alias_max) return false;
-    if (!isAlnum(s[0])) return false;
+    if (!std.ascii.isLower(s[0])) return false;
     for (s) |ch| {
-        if (!(isAlnum(ch) or ch == '.' or ch == '_' or ch == '-')) return false;
+        if (!(std.ascii.isLower(ch) or std.ascii.isDigit(ch) or ch == '-')) return false;
     }
-    return true;
+    return !std.mem.eql(u8, s, "localhost");
 }
 
 /// A user name on the computer: it begins with a letter or `_`, and holds letters, digits, `_`,
@@ -77,11 +79,18 @@ const testing = std.testing;
 
 const too_long = alias_max + 1;
 
-test "an alias is a plain name and never an option or a pattern" {
-    for ([_][]const u8{ "main", "try-bun", "a", "c1.keep", "Main_2" }) |ok| try testing.expect(validAlias(ok));
+test "an alias is a computer's name, lowercase, and never an option, a pattern or localhost" {
+    for ([_][]const u8{ "main", "try-bun", "a", "c1", "a-b2", "x-" }) |ok| try testing.expect(validAlias(ok));
     const bad = [_][]const u8{
         "",
+        "Main",
+        "MAIN",
+        "Main_2",
+        "main_2",
+        "localhost",
+        "1abc",
         "-oProxyCommand=x",
+        "-x",
         "*",
         "ma*n",
         "ma?n",
@@ -99,6 +108,8 @@ test "an alias is a plain name and never an option or a pattern" {
         "a,b",
         "a:b",
         "a/b",
+        "a.b",
+        "c1.keep",
         "é",
         "a\x00b",
         ".hidden",

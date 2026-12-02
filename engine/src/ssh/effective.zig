@@ -60,7 +60,15 @@ pub fn run(gpa: std.mem.Allocator, out: []u8, ssh_path: [:0]const u8, args: []co
     if (c.pipe(&pipe_fds) != 0) return error.SpawnFailed;
     const read_end = pipe_fds[0];
     const write_end = pipe_fds[1];
-    _ = c.fcntl(read_end, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+    // Neither end is kept by a program started meanwhile by another thread: a copy of the write
+    // end held there would keep the read from ending.
+    for (pipe_fds) |end| {
+        if (c.fcntl(end, c.F.SETFD, @as(c_int, c.FD_CLOEXEC)) != 0) {
+            sys.close(read_end);
+            sys.close(write_end);
+            return error.SpawnFailed;
+        }
+    }
     const pid = c.fork();
     if (pid < 0) {
         sys.close(read_end);

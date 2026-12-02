@@ -29,12 +29,21 @@ const Control = extern struct {
     bytes: [cmsg_space]u8 align(@alignOf(c.cmsghdr)),
 };
 
+/// A write to a socket whose peer is gone is an error, not a signal.
+pub fn noSigpipe(sock: Fd) void {
+    if (sys.is_darwin) {
+        const one: c_int = 1;
+        _ = c.setsockopt(sock, c.SOL.SOCKET, c.SO.NOSIGPIPE, &one, @sizeOf(c_int));
+    }
+}
+
 fn sendFlags() u32 {
     return if (builtin.os.tag == .linux) std.os.linux.MSG.NOSIGNAL else 0;
 }
 
 /// Sends `fd` over `sock`, with one byte of data. The descriptor stays open here.
 pub fn send(sock: Fd, fd: Fd) Error!void {
+    noSigpipe(sock);
     var byte = [1]u8{0};
     var iov = [1]c.iovec_const{.{ .base = &byte, .len = 1 }};
     var control: Control = .{ .bytes = @splat(0) };

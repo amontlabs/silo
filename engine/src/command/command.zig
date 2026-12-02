@@ -44,7 +44,7 @@ pub fn run(world: *const World, args: []const []const u8) u8 {
     // `silo proxy` is ssh's ProxyCommand: it speaks to ssh on standard output, and says its
     // failures as plain text for the terminal ssh was run in.
     switch (req.what) {
-        .proxy => |computer| return proxy.run(world, req.data, computer),
+        .proxy => |given| return proxy.run(world, req.data, given),
         .run, .help, .version, .llms, .schema, .usage => {},
     }
     var failed = executeRaw(world, &req) catch |err| switch (err) {
