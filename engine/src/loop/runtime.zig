@@ -1252,3 +1252,27 @@ test "while a secret's value is missing, no line from a computer's sources is wr
     };
     try testing.expectEqual(@as(usize, 0), try countLines(c, main, "gated-value-77"));
 }
+
+test "a line of the record that does not read is searched as it is stored: a value it holds is refused, and one it does not hold is taken" {
+    const c = try testing.allocator.create(Caller);
+    defer testing.allocator.destroy(c);
+    try c.open();
+    defer c.close();
+    // A line that holds a field twice: the chain takes it, a reading of it does not.
+    const Twice = struct {
+        pub fn writeFields(_: @This(), jw: *io.json.Stringify) io.json.Error!void {
+            try jw.objectField("text");
+            try jw.write("an old note naming twice-stored-value");
+            try jw.objectField("text");
+            try jw.write("again");
+        }
+    };
+    const scope = &c.rt.recording.engine_scope;
+    try scope.append(1_800_000_000_000_000_000, "test_observation", .{ .outside_fact = .boundary }, Twice{});
+    try scope.commit();
+    switch (try c.send(try addSecret("held", &.{"api.example.com"}, "twice-stored-value"))) {
+        .refused => |code| try testing.expectEqual(api.ErrorCode.invalid_input, code),
+        .reply, .registered => return error.TestUnexpectedResult,
+    }
+    _ = try c.accepted(try addSecret("other", &.{"api.example.com"}, "never-stored-value"));
+}

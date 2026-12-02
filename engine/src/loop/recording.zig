@@ -156,18 +156,74 @@ pub const Recording = struct {
     }
 
     /// Checks the stored text using the same rules as a record read. The scope walker reads
-    /// one checked block at a time and the visitor keeps only one parsed line.
+    /// one checked block at a time and the visitor keeps only one parsed line. A line that does
+    /// not read as a record line, and a scope whose lines do not read in order (damage, or lines
+    /// of a newer version), are searched as they are stored, every form of the value in their
+    /// bytes: one bad line never stops a value from being added, and never lets one through.
     pub fn holdsValue(self: *const Recording, value: []const u8) recorder.QueryError!bool {
         var forms: secret_vault.Forms = undefined;
         forms.fill(value);
         defer forms.wipe();
         var scan: ValueScan = .{ .forms = &forms, .arena = .init(self.gpa) };
         defer scan.arena.deinit();
-        try self.engine_scope.walk(self.gpa, 1, .{}, &scan, ValueScan.visit);
-        if (scan.found) return true;
+        if (try scopeHolds(self.gpa, &self.engine_scope, &scan)) return true;
         for (self.computers.values()) |scope| {
-            try scope.walk(self.gpa, 1, .{}, &scan, ValueScan.visit);
-            if (scan.found) return true;
+            if (try scopeHolds(self.gpa, scope, &scan)) return true;
+        }
+        return false;
+    }
+
+    fn scopeHolds(gpa: std.mem.Allocator, scope: *const recorder.Scope, scan: *ValueScan) recorder.QueryError!bool {
+        scope.walk(gpa, 1, .{}, scan, ValueScan.visit) catch |err| switch (err) {
+            error.Damaged, error.VersionUnsupported => return rawHolds(scope, scan.forms),
+            error.OutOfMemory, error.ReadFailed, error.NameTooLong => |e| return e,
+        };
+        return scan.found;
+    }
+
+    /// Whether any form of the value is in the bytes of the files of `scope`, read as they are,
+    /// a part at a time, each part overlapping the last by the longest form.
+    fn rawHolds(scope: *const recorder.Scope, forms: *const secret_vault.Forms) recorder.QueryError!bool {
+        const ops = scope.ops;
+        const dir = scope.dirZ();
+        const names = ops.listDir(scope.gpa, dir) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return error.ReadFailed,
+        };
+        defer sys.freeNames(scope.gpa, names);
+        var longest: usize = 0;
+        for (forms.slices()) |f| longest = @max(longest, f.len);
+        const chunk = 1 << 20;
+        const buf = try scope.gpa.alloc(u8, chunk + longest);
+        defer {
+            std.crypto.secureZero(u8, buf);
+            scope.gpa.free(buf);
+        }
+        for (names) |name| {
+            var pbuf: sys.PathBuf = undefined;
+            const path = sys.pathZ(&pbuf, "{s}/{s}", .{ dir, name }) catch |err| switch (err) {
+                error.NameTooLong => return error.NameTooLong,
+            };
+            const fd = ops.open(path, .read) catch |err| switch (err) {
+                // Not a file: a directory or a link has no record bytes.
+                error.AccessDenied => continue,
+                error.NotFound, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
+                error.NameTooLong => return error.NameTooLong,
+            };
+            defer ops.close(fd);
+            var kept: usize = 0;
+            var offset: u64 = 0;
+            while (true) {
+                const got = ops.preadFull(fd, buf[kept..][0..chunk], offset) catch |err| switch (err) {
+                    error.ReadFailed => return error.ReadFailed,
+                };
+                if (got == 0) break;
+                if (forms.foundIn(buf[0 .. kept + got])) return true;
+                offset += got;
+                const end = kept + got;
+                kept = @min(longest, end);
+                std.mem.copyForwards(u8, buf[0..kept], buf[end - kept .. end]);
+            }
         }
         return false;
     }
@@ -179,9 +235,12 @@ pub const Recording = struct {
 
         fn visit(scan: *ValueScan, line: *const recorder.Line) recorder.QueryError!bool {
             _ = scan.arena.reset(.retain_capacity);
-            const parsed = try receipts.parseLines(scan.arena.allocator(), line.bytes);
-            if (parsed.len != 1) return error.Damaged;
-            scan.found = receipts.anyString(parsed, scan.forms, secret_vault.Forms.foundIn);
+            const parsed = receipts.parseLines(scan.arena.allocator(), line.bytes) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                // A line that does not read: its bytes as they are stored.
+                error.Damaged => &.{},
+            };
+            scan.found = if (parsed.len == 1) receipts.anyString(parsed, scan.forms, secret_vault.Forms.foundIn) else scan.forms.foundIn(line.bytes);
             return !scan.found;
         }
     };
