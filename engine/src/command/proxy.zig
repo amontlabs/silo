@@ -31,7 +31,7 @@ pub fn run(world: *const World, data_arg: ?[]const u8, computer: parse.ProxyArgs
     ssh.proxy.ignoreSigpipe();
     const chain = ssh.ancestry.Chain.read(world.gpa, std.c.getppid()) catch |err| switch (err) {
         error.OutOfMemory => return failure(world, .out_of_memory),
-        error.Unreadable, error.TooLarge, error.Truncated, error.BadCount, error.TooManyArguments, error.BadPadding => {
+        error.Unreadable, error.TooLarge, error.Truncated, error.BadCount, error.TooManyArguments, error.BadPadding, error.TooDeep => {
             return failure(world, .parent_unreadable);
         },
     };

@@ -325,3 +325,29 @@ test "the entries are not written over a Host line of the user's settings that n
     const file = try sys.pathZ(&file_buf, "{s}/silo.conf", .{dir});
     _ = try sys.stat(file);
 }
+
+test "the entries are written when the user's settings are a link, and the names are checked through it" {
+    var td = try testdir.make();
+    defer td.remove();
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try sys.pathZ(&dir_buf, "{s}/Silo", .{td.path()});
+    var target_buf: sys.PathBuf = undefined;
+    const target = try sys.pathZ(&target_buf, "{s}/dotfiles-ssh-config", .{td.path()});
+    var cfg_buf: sys.PathBuf = undefined;
+    const cfg = try sys.pathZ(&cfg_buf, "{s}/config", .{td.path()});
+    {
+        const fd = try sys.open(target, .write_create);
+        defer sys.close(fd);
+        try sys.writeAll(fd, "Host prod\n  HostName prod.example.com\n");
+    }
+    try testing.expectEqual(@as(c_int, 0), std.c.symlink(target.ptr, cfg.ptr));
+    var buf: [4096]u8 = undefined;
+    // A computer named as a host behind the link is a collision.
+    try testing.expectError(error.AliasCollision, writeManaged(testing.allocator, dir, "silo.conf", &buf, sample_silo, &.{sample("prod", 2)}, cfg));
+    try testing.expectError(error.NotFound, sys.stat(dir));
+    // Otherwise the entries are written, and the link stays what it was.
+    try writeManaged(testing.allocator, dir, "silo.conf", &buf, sample_silo, &.{sample("main", 1)}, cfg);
+    try testing.expectEqual(sys.Info.Kind.symlink, (try sys.stat(cfg)).kind);
+    var file_buf: sys.PathBuf = undefined;
+    _ = try sys.stat(try sys.pathZ(&file_buf, "{s}/silo.conf", .{dir}));
+}

@@ -101,17 +101,35 @@ const Loaded = struct {
     mode: u32,
 };
 
-/// Opens `config` without following a link, and reads it through the descriptor it opened, so
-/// that what was checked is what was read: the user's, a regular file, and no one else's to
-/// write. Null when it is not there.
-fn readConfig(gpa: std.mem.Allocator, config: [:0]const u8) Error!?Loaded {
-    const fd = sys.open(config, .read) catch |err| switch (err) {
+/// What a read of the settings is for. Looking at them follows a link, which a dotfiles manager
+/// makes of them, to the file it names; that file may be root's, as in a store no one writes.
+/// Rewriting them never does: the rename would replace the link, so a link is refused.
+const Access = enum { look, rewrite };
+
+/// Opens `config` and reads it through the descriptor it opened, so that what was checked is
+/// what was read: a regular file, the user's (and for a look, root's), and no one else's to
+/// write. The file itself is never opened through a link. Null when it is not there.
+fn readConfig(gpa: std.mem.Allocator, config: [:0]const u8, access: Access) Error!?Loaded {
+    var real_buf: sys.PathBuf = undefined;
+    const path: [:0]const u8 = switch (access) {
+        .rewrite => config,
+        .look => blk: {
+            var resolved_buf: [sys.path_max]u8 = undefined;
+            const resolved = sys.realpath(config, &resolved_buf) catch |err| switch (err) {
+                error.NotFound => return null,
+                error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
+                error.NameTooLong => return error.NameTooLong,
+            };
+            break :blk sys.pathZ(&real_buf, "{s}", .{resolved}) catch return error.NameTooLong;
+        },
+    };
+    const fd = sys.open(path, .read) catch |err| switch (err) {
         error.NotFound => return null,
         error.NameTooLong => return error.NameTooLong,
         // Opening refuses a link and anything that is not a regular file the same way as a file
         // it may not read: what it is says which.
         error.AccessDenied, error.OpenFailed, error.AlreadyExists => {
-            const info = sys.stat(config) catch return error.ReadFailed;
+            const info = sys.stat(path) catch return error.ReadFailed;
             return switch (info.kind) {
                 .file => error.ReadFailed,
                 .symlink, .directory, .socket, .other => error.NotRegular,
@@ -124,7 +142,8 @@ fn readConfig(gpa: std.mem.Allocator, config: [:0]const u8) Error!?Loaded {
         .file => {},
         .symlink, .directory, .socket, .other => return error.NotRegular,
     }
-    if (info.uid != sys.geteuid()) return error.NotYours;
+    const yours = info.uid == sys.geteuid() or (access == .look and info.uid == 0);
+    if (!yours) return error.NotYours;
     if (info.mode & 0o022 != 0) return error.WritableByOthers;
     if (info.size > config_max) return error.TooLarge;
     const size: usize = @intCast(info.size);
@@ -139,7 +158,7 @@ fn readConfig(gpa: std.mem.Allocator, config: [:0]const u8) Error!?Loaded {
 pub fn state(gpa: std.mem.Allocator, config: [:0]const u8, include_path: []const u8) Error!State {
     var line_buf: [line_max]u8 = undefined;
     const line = try lineOf(&line_buf, include_path);
-    const loaded = (try readConfig(gpa, config)) orelse return .absent;
+    const loaded = (try readConfig(gpa, config, .look)) orelse return .absent;
     defer gpa.free(loaded.text);
     return stateIn(loaded.text, line);
 }
@@ -253,7 +272,7 @@ pub fn findCollision(text: []const u8, aliases: []const []const u8) ?usize {
 /// Refuses when a line of the settings file `config` takes the place of one of `aliases`. A file
 /// that is not there takes no place.
 pub fn checkAliases(gpa: std.mem.Allocator, config: [:0]const u8, aliases: []const []const u8) Error!void {
-    const loaded = (try readConfig(gpa, config)) orelse return;
+    const loaded = (try readConfig(gpa, config, .look)) orelse return;
     defer gpa.free(loaded.text);
     if (findCollision(loaded.text, aliases) != null) return error.AliasCollision;
 }
@@ -266,35 +285,28 @@ const lock_name = ".silo-config.lock";
 
 /// The lock that keeps two runs from rewriting the settings at once, held for the whole of a read,
 /// a change and a rename. A run that finds it taken stops: it never waits, and never writes over
-/// the other's result.
+/// the other's result. The file stays where it is when a run ends: one that was removed while held
+/// would let a run that opened it before, and one that makes it again, each hold a lock.
 const Lock = struct {
     fd: sys.Fd,
-    path: sys.PathBuf,
-    len: usize,
 
     fn take(ssh_dir: [:0]const u8) Error!Lock {
-        var lock: Lock = .{ .fd = -1, .path = undefined, .len = 0 };
-        const path = sys.pathZ(&lock.path, "{s}/{s}", .{ ssh_dir, lock_name }) catch return error.NameTooLong;
-        lock.len = path.len;
-        lock.fd = sys.open(path, .read_write_create) catch |err| switch (err) {
+        var path_buf: sys.PathBuf = undefined;
+        const path = sys.pathZ(&path_buf, "{s}/{s}", .{ ssh_dir, lock_name }) catch return error.NameTooLong;
+        const fd = sys.open(path, .read_write_create) catch |err| switch (err) {
             error.NameTooLong => return error.NameTooLong,
             error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.WriteFailed,
         };
-        errdefer sys.close(lock.fd);
-        sys.lockExclusive(lock.fd) catch |err| switch (err) {
+        errdefer sys.close(fd);
+        sys.lockExclusive(fd) catch |err| switch (err) {
             error.AlreadyLocked => return error.Busy,
             error.LockFailed => return error.WriteFailed,
         };
-        return lock;
+        return .{ .fd = fd };
     }
 
-    /// Removes the lock file while it is held, and lets go.
+    /// Lets go: closing the descriptor releases the lock.
     fn release(self: *Lock) void {
-        const path = self.path[0..self.len :0];
-        sys.unlink(path) catch |err| switch (err) {
-            // A lock file left behind holds nothing: the next run takes it again.
-            error.WriteFailed => {},
-        };
         sys.close(self.fd);
     }
 };
@@ -351,7 +363,7 @@ pub fn install(gpa: std.mem.Allocator, ssh_dir: [:0]const u8, config_name: []con
     defer lock.release();
     var config_buf: sys.PathBuf = undefined;
     const config = sys.pathZ(&config_buf, "{s}/{s}", .{ ssh_dir, config_name }) catch return error.NameTooLong;
-    const loaded = try readConfig(gpa, config);
+    const loaded = try readConfig(gpa, config, .rewrite);
     defer if (loaded) |l| gpa.free(l.text);
     const text: []const u8 = if (loaded) |l| l.text else "";
     if (findCollision(text, aliases) != null) return error.AliasCollision;
@@ -381,7 +393,7 @@ pub fn uninstall(gpa: std.mem.Allocator, ssh_dir: [:0]const u8, config_name: []c
     };
     var lock = try Lock.take(ssh_dir);
     defer lock.release();
-    const loaded = (try readConfig(gpa, config)) orelse return false;
+    const loaded = (try readConfig(gpa, config, .rewrite)) orelse return false;
     defer gpa.free(loaded.text);
     if (stateIn(loaded.text, line) == .absent) return false;
     var out: std.Io.Writer.Allocating = .init(gpa);
@@ -476,7 +488,8 @@ test "the include line is put first and every other byte stays" {
     // Nothing is left beside the file.
     const left = try sys.listDir(testing.allocator, dir);
     defer sys.freeNames(testing.allocator, left);
-    try testing.expectEqual(@as(usize, 1), left.len);
+    // The settings, and the lock file that stays.
+    try testing.expectEqual(@as(usize, 2), left.len);
 }
 
 test "a settings file that is a link, or not the user's to trust, is never rewritten" {
@@ -493,7 +506,7 @@ test "a settings file that is a link, or not the user's to trust, is never rewri
     try testing.expectEqual(@as(c_int, 0), std.c.symlink(real.ptr, file.ptr));
     try testing.expectError(error.NotRegular, install(testing.allocator, dir, "config", inc, &.{}));
     try testing.expectError(error.NotRegular, uninstall(testing.allocator, dir, "config", inc));
-    try testing.expectError(error.NotRegular, state(testing.allocator, file, inc));
+    try testing.expectEqual(State.absent, try state(testing.allocator, file, inc));
     // The target is untouched, and the link is still a link.
     const got = try readAll(real);
     defer testing.allocator.free(got);
@@ -652,10 +665,7 @@ test "the rewrite keeps the permissions of the file, and a run that finds the lo
         try testing.expectEqualStrings("Host a\n", got);
     }
     sys.close(held);
-    try sys.unlink(lock_path);
     try testing.expect(try install(testing.allocator, dir, "config", inc, &.{}));
-    // The lock file is not left behind.
-    try testing.expectError(error.NotFound, sys.stat(lock_path));
 }
 
 test "the settings are read through the descriptor that was checked" {
@@ -666,20 +676,61 @@ test "the settings are read through the descriptor that was checked" {
     try sys.mkdirPrivate(dir);
     var file_buf: sys.PathBuf = undefined;
     const file = try sys.pathZ(&file_buf, "{s}/config", .{dir});
-    // A link to a file in the user's own directory: opened with no following, so refused whatever
-    // its target, and not read.
+    // A dotfiles manager makes the settings a link to a file of its own. Looking at the settings
+    // follows it, to a file that is the user's or root's and no one else can write.
     var target_buf: sys.PathBuf = undefined;
     const target = try sys.pathZ(&target_buf, "{s}/target", .{td.path()});
-    try writeFile(target, inc_line ++ "\n", 0o600);
+    try writeFile(target, inc_line ++ "\nHost prod\n", 0o600);
     try testing.expectEqual(@as(c_int, 0), std.c.symlink(target.ptr, file.ptr));
-    try testing.expectError(error.NotRegular, state(testing.allocator, file, inc));
-    try testing.expectError(error.NotRegular, checkAliases(testing.allocator, file, &.{"prod"}));
-    // A link to nothing is the same.
+    try testing.expectEqual(State.first, try state(testing.allocator, file, inc));
+    try testing.expectError(error.AliasCollision, checkAliases(testing.allocator, file, &.{ "main", "prod" }));
+    try checkAliases(testing.allocator, file, &.{ "main", "try-bun" });
+    // Rewriting never goes through a link: the rename would replace it.
+    try testing.expectError(error.NotRegular, install(testing.allocator, dir, "config", inc, &.{}));
+    try testing.expectError(error.NotRegular, uninstall(testing.allocator, dir, "config", inc));
+    try sys.chmod(target, 0o666);
+    try testing.expectError(error.WritableByOthers, state(testing.allocator, file, inc));
+    try testing.expectError(error.WritableByOthers, checkAliases(testing.allocator, file, &.{"main"}));
+    try sys.chmod(target, 0o600);
+    // The link and its target are untouched.
+    {
+        const got = try readAll(target);
+        defer testing.allocator.free(got);
+        try testing.expectEqualStrings(inc_line ++ "\nHost prod\n", got);
+        try testing.expectEqual(sys.Info.Kind.symlink, (try sys.stat(file)).kind);
+    }
+    // A link to nothing holds no settings to look at, and none to rewrite.
     try sys.unlink(file);
     var nowhere_buf: sys.PathBuf = undefined;
     const nowhere = try sys.pathZ(&nowhere_buf, "{s}/nowhere", .{td.path()});
     try testing.expectEqual(@as(c_int, 0), std.c.symlink(nowhere.ptr, file.ptr));
+    try testing.expectEqual(State.absent, try state(testing.allocator, file, inc));
+    try checkAliases(testing.allocator, file, &.{"prod"});
     try testing.expectError(error.NotRegular, install(testing.allocator, dir, "config", inc, &.{}));
     try sys.unlink(file);
     try sys.unlink(target);
+}
+
+test "the lock file stays, so that every run locks the same file" {
+    var td = try testdir.make();
+    defer td.remove();
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try sys.pathZ(&dir_buf, "{s}/.ssh", .{td.path()});
+    try sys.mkdirPrivate(dir);
+    var lock_buf: sys.PathBuf = undefined;
+    const lock_path = try sys.pathZ(&lock_buf, "{s}/{s}", .{ dir, lock_name });
+    try testing.expect(try install(testing.allocator, dir, "config", inc, &.{}));
+    const first = try sys.stat(lock_path);
+    try testing.expect(try uninstall(testing.allocator, dir, "config", inc));
+    try testing.expect(try install(testing.allocator, dir, "config", inc, &.{}));
+    const second = try sys.stat(lock_path);
+    // One file for every run: a run that waited on a deleted one would not be stopped by another.
+    try testing.expect(first.sameFile(second));
+    try testing.expectEqual(@as(u32, 0o600), second.mode & 0o777);
+    // A run that holds the lock stops one that comes after a run that has finished.
+    const held = try sys.open(lock_path, .read_write_create);
+    defer sys.close(held);
+    try sys.lockExclusive(held);
+    try testing.expectError(error.Busy, uninstall(testing.allocator, dir, "config", inc));
+    try testing.expectError(error.Busy, install(testing.allocator, dir, "config", inc, &.{}));
 }
