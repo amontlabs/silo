@@ -1,0 +1,9 @@
+4 GiB image, 100 runs, on the internal SSD, one scrub of a fresh clone each (2 December 2026).
+Times in ms. The scrub is slower when the fork's blocks are in the Mac's page cache.
+
+clone, scrub at once           open 1.105 replay  1.727 bitmaps  9.715 punch  1.496 journal 0.313 fsync 0.032 total 14.388
+clone, flush, scrub            open 4.518 replay 15.815 bitmaps 10.378 punch  1.449 journal 0.365 fsync 0.034 total 32.559
+clone, read whole fork, scrub  open 0.670 replay  4.810 bitmaps  0.873 punch 64.308 journal 4.196 fsync 5.053 total 79.910
+clone, scrub at once           open 0.931 replay  5.214 bitmaps  6.350 punch 12.682 journal 0.886 fsync 0.038 total 26.101
+clone, read whole main, scrub  open 1.547 replay  6.015 bitmaps  7.597 punch 17.785 journal 1.201 fsync 0.037 total 34.182
+clone, flush, scrub            open 0.955 replay  9.169 bitmaps  6.499 punch 12.917 journal 0.788 fsync 0.043 total 30.371
