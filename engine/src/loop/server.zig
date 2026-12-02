@@ -590,13 +590,12 @@ pub const Engine = struct {
             };
             const n = got orelse return;
             if (n == 0) {
-                // The peer ended its side: mid-frame a frame cut short; between frames a goodbye,
-                // after which it still reads what it is owed, as a script that sends its frames
-                // and ends what it writes does. It follows no more.
+                // The peer ended its side. Discard any partial frame and drain replies owed
+                // for complete requests. The peer follows no more.
                 const mid_frame = c.in_len > 0;
                 if (mid_frame) self.stats.add(.closed_bad_frames, 1);
                 self.wipeFrame(c);
-                if (!mid_frame and c.pending() > 0) {
+                if (c.pending() > 0) {
                     c.draining = true;
                     c.follow = null;
                     return;
@@ -3533,4 +3532,44 @@ test "across a restore: no receipt runs to 3 from 2, which is not on its way" {
             }
         }
     }.run);
+}
+
+test "a half-close during a frame drains replies owed for earlier requests" {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    e.gpa = gpa;
+    e.ops = &ops;
+    e.opts = .{ .data = "/data", .driver = undefined, .ops = &ops };
+    e.stats = .{};
+    e.now_ns = 0;
+    e.accept_paused_until = null;
+
+    var fds: [2]sys.Fd = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+    var c: Conn = undefined;
+    const peer = try connOf(&c, fds);
+    defer sys.close(peer);
+    defer e.closeConn(&c);
+    c.in = try gpa.create(socket.FrameBuf);
+
+    const reply: [4096]u8 = @splat(0xab);
+    var queued: usize = 0;
+    while (c.live() and c.pending() == 0) {
+        e.queue(&c, &reply);
+        queued += reply.len;
+    }
+    try std.testing.expect(c.live() and c.pending() > 0);
+    try std.testing.expectEqual(@as(usize, 1), try socket.sendSome(peer, "x"));
+    try std.testing.expectEqual(@as(c_int, 0), std.c.shutdown(peer, std.c.SHUT.WR));
+    try e.onReadable(&c);
+
+    const received = try sentTo(e, &c, peer);
+    defer gpa.free(received);
+    try std.testing.expectEqual(queued, received.len);
+    try std.testing.expect(std.mem.allEqual(u8, received, 0xab));
+    try std.testing.expect(!c.live());
 }
