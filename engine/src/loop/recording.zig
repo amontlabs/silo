@@ -369,13 +369,19 @@ pub const Recording = struct {
                         .operation_started => |e| blk: {
                             // An operation that takes a checkpoint: its moment is now.
                             if (!catching_up) switch (e.kind) {
-                                .create_checkpoint, .restore_checkpoint, .drop => self.holdPendingCut(c),
-                                .setup, .start, .stop, .pause, .@"resume", .set_mode, .allow_host, .revoke_host => {},
+                                .create_checkpoint, .restore_checkpoint => self.holdPendingCut(c),
+                                .drop, .setup, .start, .stop, .pause, .@"resume", .set_mode, .allow_host, .revoke_host => {},
                                 .attach_secret, .detach_secret, .delete_secret, .fork, .open_link, .open_port, .close_port => {},
                             };
                             break :blk &.{};
                         },
-                        .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped, .network_mode, .host_allowed, .host_revoked, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .operation_finished => &.{},
+                        // An operation over, its checkpoint's line written or never to be, and a
+                        // computer gone: what was held for them is given back.
+                        .operation_finished, .computer_dropped => blk: {
+                            self.releasePendingCut(c);
+                            break :blk &.{};
+                        },
+                        .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .network_mode, .host_allowed, .host_revoked, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed => &.{},
                     };
                     try self.writeEventCut(scope, wall_ns, seq, event, cutoffs);
                     try addTouched(&touched, scope);
@@ -437,6 +443,12 @@ pub const Recording = struct {
         const p = slot orelse return;
         p.computer = computer;
         p.len = sc.counts.cutoffs(&p.cuts).len;
+    }
+
+    fn releasePendingCut(self: *Recording, computer: u64) void {
+        for (&self.pending_cuts) |*p| if (p.computer == computer) {
+            p.* = .{};
+        };
     }
 
     /// The cutoffs kept for `computer`'s checkpoint, copied into `buf`, and given up.

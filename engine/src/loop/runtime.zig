@@ -1295,3 +1295,44 @@ test "a checkpoint's cutoffs are taken when its operation starts: a line written
     try testing.expectEqual(@as(usize, 1), try countLines(c, main, "\"source_counts\":[{\"count\":1,\"last\":2}]"));
     try testing.expectEqual(@as(usize, 0), try countLines(c, main, "\"source_counts\":[{\"count\":1,\"last\":3}]"));
 }
+
+/// The driver answers every effect under way: failed.
+fn driveFailing(c: *Caller) !void {
+    var rows: [core.limits.operations]core.EffectRow = undefined;
+    var n: usize = 0;
+    for (c.rt.state().operations.constSlice()) |*op| {
+        rows[n] = op.effectRow();
+        n += 1;
+    }
+    for (rows[0..n]) |*row| try c.rt.fromDriver(.{ .driver = .{ .effect = row.id, .op = row.op, .outcome = .{ .failed = .failed } } }, c.sink());
+}
+
+test "cutoffs held for a checkpoint that failed, or for a computer dropped, are given back: later checkpoints still hold theirs" {
+    const c = try testing.allocator.create(Caller);
+    defer testing.allocator.destroy(c);
+    try c.open();
+    defer c.close();
+    const origin: recorder.counts.Origin = .{ .outside_fact = .boundary };
+    var name_buf: [32]u8 = undefined;
+    for (0..core.limits.computers + 2) |i| {
+        const id = (try c.accepted(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init(try std.fmt.bufPrint(&name_buf, "c{d}", .{i})), .network_mode = .limited } } })).computer.computer;
+        try c.drive();
+        const counts = try c.rt.recording.countsFor(@backingInt(id));
+        try counts.counts.hello(origin, 9, 1, null, 0);
+        // A checkpoint whose driver fails, then the computer dropped.
+        _ = try c.accepted(.{ .checkpoints = .{ .create = .{ .computer = id, .label = null } } });
+        try driveFailing(c);
+        _ = try c.accepted(.{ .computers = .{ .drop = .{ .computer = id } } });
+        try c.drive();
+    }
+    const main = (try c.accepted(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } })).computer.computer;
+    try c.drive();
+    const counts = try c.rt.recording.countsFor(@backingInt(main));
+    try counts.counts.hello(origin, 9, 1, null, 0);
+    try counts.counts.line(origin, 1, 1, "host_reached", "{\"host\":\"pypi.org\"}", 1);
+    try counts.counts.line(origin, 1, 2, "host_reached", "{\"host\":\"pypi.org\"}", 2);
+    _ = try c.accepted(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+    try counts.counts.line(origin, 1, 3, "host_reached", "{\"host\":\"pypi.org\"}", 3);
+    try c.drive();
+    try testing.expectEqual(@as(usize, 1), try countLines(c, main, "\"source_counts\":[{\"count\":1,\"last\":2}]"));
+}

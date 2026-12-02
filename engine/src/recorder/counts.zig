@@ -392,6 +392,9 @@ pub fn Counts(comptime Log: type) type {
         pub fn line(self: *Self, origin: Origin, count: u64, n: u64, kind: []const u8, fields_text: []const u8, now_ns: u64) Error!void {
             const slot = &self.slots[origin.index()];
             const o = self.current(slot, count) orelse return;
+            // A log that refuses lines now (`VaultGate`) refuses this one before anything is
+            // written or counted: no gap for the numbers before it, and nothing acknowledged.
+            if (comptime @hasDecl(Log, "shut")) if (self.log.shut()) return error.VaultIncomplete;
             if (n <= o.held) return self.violate(origin, .repeated_number);
             if (!kindReads(kind)) return self.violate(origin, .bad_frame);
             self.fields_fba.reset();
@@ -660,9 +663,14 @@ pub const ScopeLog = struct {
     /// `VaultIncomplete`: the line was refused by `gate`.
     pub const Error = recorder.AppendError || error{ ClockFailed, VaultIncomplete };
 
+    /// Whether lines are refused now (`gate`).
+    pub fn shut(self: *const ScopeLog) bool {
+        return if (self.gate) |g| g.* else false;
+    }
+
     pub fn write(self: *ScopeLog, e: Entry) Error!void {
         switch (e) {
-            .line => if (self.gate) |g| if (g.*) return error.VaultIncomplete,
+            .line => if (self.shut()) return error.VaultIncomplete,
             .open, .end, .gap, .lost, .silence => {},
         }
         const now = try self.scope.ops.wallNs();
@@ -1932,4 +1940,38 @@ test "counts on a scope: a number past 2^63 is a number, too many values are ref
     _ = try recorder.queryWithSys(testing.allocator, &b.ops, "/rec/c1", 1, .{}, &out);
     try testing.expect(std.mem.indexOf(u8, out.items, "\"inode\":18446744073709551615") != null);
     try testing.expect(std.mem.indexOf(u8, out.items, "\"first\":2,\"missing\":1") != null);
+}
+
+test "counts on a scope: lines sent while the vault gate is shut write no gap and are not acknowledged, and are taken when sent again" {
+    const b = try testing.allocator.create(Bench);
+    defer testing.allocator.destroy(b);
+    b.* = .{ .sim = .init(testing.allocator, .{}) };
+    defer b.sim.deinit();
+    b.sim.mkdirDurable("/rec");
+    try b.open(null);
+    defer b.close();
+    var shut = true;
+    b.log.gate = &shut;
+    const origin: Origin = .{ .outside_fact = .boundary };
+    try b.c.hello(origin, 1, 1, null, 0);
+    _ = try b.flush();
+    // Lines 1 and 2, sent one after the other while the gate is shut.
+    try testing.expectError(error.VaultIncomplete, b.c.line(origin, 1, 1, "host_reached", "{}", 1));
+    try testing.expectError(error.VaultIncomplete, b.c.line(origin, 1, 2, "host_reached", "{}", 2));
+    try testing.expectEqual(@as(u64, 0), b.c.openOf(origin).?.held);
+    for (try b.flush()) |r| switch (r.what) {
+        .ack => return error.TestUnexpectedResult,
+        .welcome, .ended, .stale => {},
+    };
+    // The gate opens: the source sends both again, and both are taken.
+    shut = false;
+    try b.c.line(origin, 1, 1, "host_reached", "{}", 3);
+    try b.c.line(origin, 1, 2, "host_reached", "{}", 4);
+    const replies = try b.flush();
+    try testing.expectEqual(@as(u64, 2), replies[replies.len - 1].what.ack.last);
+    try testing.expectEqual(@as(u64, 0), b.c.violations);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    _ = try recorder.queryWithSys(testing.allocator, &b.ops, "/rec/c1", 1, .{}, &out);
+    try testing.expect(std.mem.indexOf(u8, out.items, "\"kind\":\"gap\"") == null);
 }

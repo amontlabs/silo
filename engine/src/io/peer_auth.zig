@@ -193,7 +193,12 @@ pub fn identify(fd: sys.Fd, out: *Identity) void {
         const n = proc_pidpath(@intCast(out.pid), &buf, buf.len);
         if (n > 0) out.setPath(buf[0..@intCast(n)]);
     };
-    cache.put(out);
+    // Only what was read whole is kept: a reading Security.framework failed is tried again at
+    // the next connection of the token, never handed out from the cache for good.
+    switch (out.signing) {
+        .unsigned, .ad_hoc, .signed, .invalid => cache.put(out),
+        .unknown => {},
+    }
 }
 
 /// How a peer's code is signed, from what its signature says and whether it checked valid.
