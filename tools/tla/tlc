@@ -373,6 +373,17 @@ EOF
     die "selfcheck: planted safety violation was not caught"
   fi
 
+  # 6b. The same violation under -continue, with every action named and firing: TLC goes on past the
+  # violated invariant, prints it, and exits 0. Refused because TLC reported an error.
+  cp "$workdir/BadSafety.tla" "$workdir/Continued.tla"
+  sed -i.orig 's/MODULE BadSafety/MODULE Continued/' "$workdir/Continued.tla"
+  cat >"$workdir/Continued.cfg" <<'EOF'
+SPECIFICATION Spec
+\* ACTIONS: Inc Reset
+INVARIANT TypeOK
+EOF
+  refused_by_gate Continued 'TLC reported an error' -continue
+
   # 7. Planted liveness cycle (livelock): must fail.
   cat >"$workdir/Livelock.tla" <<'EOF'
 ---- MODULE Livelock ----

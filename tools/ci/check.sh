@@ -120,6 +120,10 @@ node_tests_selfcheck() {
   taken vskipped 2 && { echo "check.sh: a vitest run with only skipped and todo tests was taken" >&2; status=1; }
   cp "$dir/passed.log" "$dir/vnone.log" && vitest_tests 'no tests' vnone
   taken vnone 2 && { echo "check.sh: a vitest run with no test was taken" >&2; status=1; }
+  suite expected "$head test('a', () => {}); test('k', { expectFailure: true }, () => { throw new Error('k'); });"
+  taken expected && { echo "check.sh: a suite with a failure its test expected was taken" >&2; status=1; }
+  cp "$dir/passed.log" "$dir/vexpected.log" && vitest_tests '1 passed | 1 expected fail (2)' vexpected
+  taken vexpected 2 && { echo "check.sh: a vitest run with a failure its test expected was taken" >&2; status=1; }
   rm -rf "$dir"
   return "$status"
 }
