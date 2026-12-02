@@ -4,10 +4,10 @@
 const std = @import("std");
 const testing = std.testing;
 
-pub fn scratch() std.mem.Allocator {
-    return testing.allocator;
+pub fn check(ok: bool) error{TestUnexpectedResult}!void {
+    return testing.expect(ok);
 }
 
-test "scratch" {
-    _ = testing.allocator;
+test "check" {
+    try testing.expect(true);
 }

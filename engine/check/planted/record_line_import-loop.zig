@@ -1,7 +1,6 @@
-//! Planted: the core importing the loop's record of what it did.
+//! Planted: the core importing the loop's recording by its path, which writes facts and reports
+//! to the record.
 
 const recording = @import("../loop/recording.zig");
 
-pub fn note(line: []const u8) void {
-    recording.write(line);
-}
+pub const Recording = recording.Recording;

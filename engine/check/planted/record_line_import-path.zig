@@ -1,7 +1,6 @@
-//! Planted: the core importing a file of the recorder by its path.
+//! Planted: the core importing a file of the recorder by its path, to read the header of a
+//! segment of the record.
 
 const segment = @import("../recorder/segment.zig");
 
-pub fn note(line: []const u8) void {
-    segment.write(line);
-}
+pub const magic = segment.magic;

@@ -29,17 +29,23 @@
 //!   - the parts of `std` that reach the disk, the network, the clock, threads, the process,
 //!     the heap or a library opened by hand, and machine code (`asm`);
 //!   - any part of `std` not on `std_allowed`, a name of `std` the check cannot read
-//!     (`@field(std, "deb" ++ "ug")`), and `std` anywhere but on the left of a field access or of
-//!     `@field`, or bound to a constant: handed to a function, its parts pass unseen.
-//!     `std.testing` is named only by a constant no code but the tests names;
+//!     (`@field(std, "deb" ++ "ug")`), `@import("std")` anywhere but a top-level constant that is
+//!     not `pub`, and `std` anywhere but on the left of a field access or of `@field`, or such a
+//!     constant: handed to a function, its parts pass unseen. A constant bound to `std` or a part
+//!     of it is never `pub`, and the file never reaches its own `std` as a declaration
+//!     (`@This().std`, `@field(@This(), ...)`, `@field` on an import of itself). `std.testing` is
+//!     named only by a constant no code but the tests names;
 //!   - `TODO` and `FIXME`;
 //!   - an `@import` of anything but `std`, a file of the core, or the protocol;
-//!   - an `@import` of what writes record lines (the recorder, the loop, the receipts, the
-//!     engine's module): facts and reports do not pass through the core
-//!     (`lines-bypass-the-core`);
+//!   - an `@import` that leaves the core and the protocol, where record lines are written: a
+//!     module but the build's options, or a path that resolves, its `..` undone, outside
+//!     `src/core/` and `src/protocol/`. Facts and reports do not pass through the core
+//!     (`lines-bypass-the-core`), and `build.zig` gives the module of the core, `engine`, no
+//!     module to import;
 //!   - building an `Input`, or holding one that can be changed, anywhere but in `input.zig`;
 //! - the protocol (`src/protocol/`) holds the core's rules for states, failures and stops, and its
-//!   rules for `std` and for what writes record lines: the core imports it;
+//!   rules for `std` and for what writes record lines: the core imports it. It imports only
+//!   `std`, its own files, the core's and the build's options;
 //! - every other file never swallows a failure (`catch {}`, an empty `else |err|`, `catch
 //!   unreachable`), never turns a failed parse or read into 0, even in a `switch` on its failure,
 //!   never turns its safety checks off, has no `TODO`, and never builds an `Input`;
@@ -59,10 +65,13 @@
 //!   `io/socket`, and only `server.zig` holds the pipe that wakes its wait;
 //! - the client changes what a client shows only through `core.projection.Follower`;
 //! - the helper (`src/helper/`) never compares tags, not even through `std.meta.eql`, never stops
-//!   with a bare `unreachable` or `@panic`, and never prints with `std.debug.print` or `std.log`,
-//!   which could carry a secret: what it writes goes through the writers it is given.
+//!   with a bare `unreachable`, `@panic` or `x.?`, and never prints with `std.debug.print` or
+//!   `std.log` or writes to standard error, which could carry a secret: what it writes goes
+//!   through the writers it is given.
 //!
-//! `std` is `std` under any name a file gives it, and `@field(std, "posix")` is `std.posix`.
+//! `std` is `std` under any name a file gives it, and so are `std.debug`, `std.log`, `std.math`
+//! and `std.meta`, in the function that names them or else the whole file; `@field(std, "posix")`
+//! is `std.posix`.
 //! A tag is a tag in every file that compares one, whether the core, the protocol or the file
 //! itself declares its enum, and a constant that holds a tag is one. A commented-out test is
 //! refused everywhere. Test blocks are not read: they are not part of what ships. A file or a
@@ -179,7 +188,7 @@ pub fn applies(zone: Zone, rule: Rule) bool {
         },
         .protocol => shipped or switch (rule) {
             .else_prong, .underscore_prong, .tag_comparison, .catch_wildcard, .bare_unreachable, .panic => true,
-            .print_or_log, .io_import, .inferred_error_set, .std_unlisted, .record_line_import => true,
+            .print_or_log, .io_import, .inferred_error_set, .std_unlisted, .record_line_import, .foreign_import => true,
             else => false,
         },
         .loop, .recorder => shipped or rule == .tag_comparison or rule == .direct_os_call,
@@ -192,7 +201,7 @@ pub fn applies(zone: Zone, rule: Rule) bool {
         // The helper prints nothing that could carry a secret: what it writes goes through the
         // writers it is given.
         .helper => shipped or switch (rule) {
-            .tag_comparison, .meta_eql, .bare_unreachable, .panic, .print_or_log => true,
+            .tag_comparison, .meta_eql, .bare_unreachable, .panic, .print_or_log, .unchecked_unwrap => true,
             else => false,
         },
         .receipts, .io, .program => shipped,
@@ -247,9 +256,12 @@ const std_allowed = [_]struct { name: []const u8, members: []const []const u8 }{
     .{ .name = "debug", .members = &.{"assert"} },
     .{ .name = "crypto", .members = &.{ "hash", "auth", "secureZero" } },
 };
-/// What a file of the core or the protocol may import that writes record lines, by a module's
-/// name or a part of a path: never (`lines-bypass-the-core`).
-const record_emitters = [_][]const u8{ "recorder", "recording", "loop", "receipts", "engine" };
+/// The modules a file of the core or the protocol may import beside `std`: the build's options,
+/// which hold only values. Every other module is outside the core and the protocol, where record
+/// lines are written.
+const inner_modules = [_][]const u8{"build_options"};
+/// The directories of `src/` a file of the core or the protocol may import from.
+const inner_dirs = [_][]const u8{ "core", "protocol" };
 /// The parts of `std` the core never reaches: disk, network, clock, threads, process, heap.
 const io_parts = [_][]const u8{ "Io", "fs", "net", "Thread", "os", "posix", "heap", "process", "time", "c", "Progress", "Random", "Build", "http", "child_process", "DynLib", "dynamic_library", "options", "Options" };
 /// The parts of `std` that call the system, which the loop and the recorder reach only through a
@@ -280,6 +292,19 @@ const real_machine_calls = [_][2][]const u8{
 /// The file of the loop that holds the pipe that wakes its wait.
 const server_file = "loop/server.zig";
 
+/// A name a file gives to `std`, to one of its parts, to itself or to a file it imports.
+const Alias = struct {
+    name: []const u8,
+    kind: Kind,
+    /// The tokens the name is seen in.
+    first: Ast.TokenIndex,
+    last: Ast.TokenIndex,
+    /// What the name is bound to.
+    init: Ast.Node.Index,
+
+    const Kind = enum { std, debug, log, math, meta, this, file };
+};
+
 const Checker = struct {
     tree: *const Ast,
     gpa: std.mem.Allocator,
@@ -297,12 +322,17 @@ const Checker = struct {
     tag_consts: Names = .empty,
     /// Other names this file gives the type `Input`: `const In = input.Input;`.
     input_types: Names = .empty,
-    /// Other names this file gives `std`: `const zstd = @import("std");`. Each is read as `std`,
-    /// so a part of `std` reached under another name is still seen.
-    std_names: Names = .empty,
-    /// The nodes where `std` may stand: the left of a field access or of `@field`, and what a
-    /// constant is bound to. Anywhere else, `std` is handed on where the check cannot follow it.
-    std_positions: std.AutoHashMapUnmanaged(Ast.Node.Index, void) = .empty,
+    /// Other names this file gives `std`, its parts that hold prints, stops, shifts and
+    /// comparisons, the file itself and the files it imports: `const zstd = @import("std");`,
+    /// `const d = std.debug;`. Each is read as what it names, in the function or test that
+    /// declares it, or in the whole file.
+    aliases: std.ArrayList(Alias) = .empty,
+    /// The nodes where `std` may stand as the left of a field access or of `@field`.
+    std_lhs: std.AutoHashMapUnmanaged(Ast.Node.Index, void) = .empty,
+    /// What a top-level constant that is not `pub` is bound to: the one place `@import("std")` may
+    /// stand, and with `std_lhs` the places `std` may. Anywhere else, `std` is handed on where the
+    /// check cannot follow it.
+    std_decls: std.AutoHashMapUnmanaged(Ast.Node.Index, void) = .empty,
     /// The kinds of `api.Event`, which only `core.projection` applies.
     event_kinds: *const Names,
     /// Names bound to an `Input` in this file: constants made by `validate` or `fromLog`, and
@@ -531,8 +561,8 @@ const Checker = struct {
             if (tree.tokenTag(decl.ast.mut_token) == .keyword_const and c.isTagValue(init)) try c.tag_consts.put(c.gpa, name, {});
             if (!c.may_build_input and c.namesInput(init)) try c.input_types.put(c.gpa, name, {});
         }
-        // `std` under another name, and a name given to that name, to any depth: read again until
-        // no new name is found.
+        // Names given to `std`, to its parts and to files, and names given to those names, to any
+        // depth: read again until no new name is found.
         var found = true;
         while (found) {
             found = false;
@@ -544,29 +574,192 @@ const Checker = struct {
                 }
                 const decl = tree.fullVarDecl(node).?;
                 const init = decl.ast.init_node.unwrap() orelse continue;
-                const name = c.slice(decl.ast.mut_token + 1);
-                if (std.mem.eql(u8, name, "std") or c.std_names.contains(name) or !c.isStd(init)) continue;
-                try c.std_names.put(c.gpa, name, {});
+                const name_token = decl.ast.mut_token + 1;
+                const kind = c.aliasKind(init) orelse continue;
+                const scope = c.scopeOf(name_token);
+                const known = for (c.aliases.items) |a| {
+                    if (a.kind == kind and a.first == scope[0] and std.mem.eql(u8, a.name, c.slice(name_token))) break true;
+                } else false;
+                if (known) continue;
+                try c.aliases.append(c.gpa, .{ .name = c.slice(name_token), .kind = kind, .first = scope[0], .last = scope[1], .init = c.unwrap(init) });
                 found = true;
             }
         }
         for (0..tree.nodes.len) |i| {
             const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
             switch (tree.nodeTag(node)) {
-                .field_access => try c.std_positions.put(c.gpa, c.unwrap(tree.nodeData(node).node_and_token[0]), {}),
-                .global_var_decl, .local_var_decl, .simple_var_decl, .aligned_var_decl => {
-                    const init = tree.fullVarDecl(node).?.ast.init_node.unwrap() orelse continue;
-                    try c.std_positions.put(c.gpa, c.unwrap(init), {});
-                },
+                .field_access => try c.std_lhs.put(c.gpa, c.unwrap(tree.nodeData(node).node_and_token[0]), {}),
                 .builtin_call_two, .builtin_call_two_comma => {
                     if (!std.mem.eql(u8, c.slice(tree.nodeMainToken(node)), "@field")) continue;
                     var buf: [2]Ast.Node.Index = undefined;
                     const params = tree.builtinCallParams(&buf, node).?;
-                    if (params.len == 2) try c.std_positions.put(c.gpa, c.unwrap(params[0]), {});
+                    if (params.len == 2) try c.std_lhs.put(c.gpa, c.unwrap(params[0]), {});
                 },
                 else => {},
             }
         }
+        for (tree.rootDecls()) |decl| {
+            const var_decl = tree.fullVarDecl(decl) orelse continue;
+            if (var_decl.visib_token != null or tree.tokenTag(var_decl.ast.mut_token) != .keyword_const) continue;
+            const init = var_decl.ast.init_node.unwrap() orelse continue;
+            try c.std_decls.put(c.gpa, c.unwrap(init), {});
+        }
+    }
+
+    /// What a constant bound to `node` names, when it is one of the kinds of `Alias`.
+    fn aliasKind(c: *const Checker, node: Ast.Node.Index) ?Alias.Kind {
+        const tree = c.tree;
+        const n = c.unwrap(node);
+        if (c.isStd(n)) return .std;
+        switch (tree.nodeTag(n)) {
+            .identifier => {
+                const token = tree.nodeMainToken(n);
+                for (std.enums.values(Alias.Kind)) |kind| {
+                    if (c.aliasAt(token, kind)) return kind;
+                }
+                return null;
+            },
+            .field_access => {
+                const lhs, const field = tree.nodeData(n).node_and_token;
+                return c.stdPart(lhs, c.slice(field));
+            },
+            .builtin_call_two, .builtin_call_two_comma => {
+                const builtin = c.slice(tree.nodeMainToken(n));
+                if (std.mem.eql(u8, builtin, "@This")) return .this;
+                if (std.mem.eql(u8, builtin, "@import")) return .file;
+                const access = c.fieldBuiltin(n) orelse return null;
+                return c.stdPart(access[0], access[1]);
+            },
+            else => return null,
+        }
+    }
+
+    /// The kind of `lhs.name` when `lhs` is `std` and `name` one of its parts an alias tracks.
+    fn stdPart(c: *const Checker, lhs: Ast.Node.Index, name: []const u8) ?Alias.Kind {
+        if (!c.isStd(lhs)) return null;
+        for ([_]Alias.Kind{ .debug, .log, .math, .meta }) |kind| {
+            if (std.mem.eql(u8, name, @tagName(kind))) return kind;
+        }
+        return null;
+    }
+
+    /// The tokens a name declared at `name_token` is seen in: the function or test that declares
+    /// it, or the whole file. Zig refuses a name that shadows another, so a name in one function
+    /// is never another's.
+    fn scopeOf(c: *const Checker, name_token: Ast.TokenIndex) [2]Ast.TokenIndex {
+        const tree = c.tree;
+        var best: [2]Ast.TokenIndex = .{ 0, @intCast(tree.tokens.len - 1) };
+        for (0..tree.nodes.len) |i| {
+            const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
+            if (node == .root) continue;
+            const range: [2]Ast.TokenIndex = switch (tree.nodeTag(node)) {
+                .fn_decl, .test_decl => .{ tree.firstToken(node), tree.lastToken(node) },
+                else => continue,
+            };
+            if (name_token < range[0] or name_token > range[1]) continue;
+            if (range[1] - range[0] < best[1] - best[0]) best = range;
+        }
+        return best;
+    }
+
+    /// Whether the name at `token` is an alias of `kind` seen there.
+    fn aliasAt(c: *const Checker, token: Ast.TokenIndex, kind: Alias.Kind) bool {
+        const name = c.slice(token);
+        for (c.aliases.items) |a| {
+            if (a.kind == kind and token >= a.first and token <= a.last and std.mem.eql(u8, a.name, name)) return true;
+        }
+        return false;
+    }
+
+    /// Whether `node` is the part `kind` of `std`: `std.debug`, `@field(std, "debug")`, or a name
+    /// given to it. A field access whose last name is the part's (`x.debug`) is read as it too.
+    fn namesPart(c: *const Checker, node: Ast.Node.Index, kind: Alias.Kind) bool {
+        const n = c.unwrap(node);
+        if (c.lastName(n)) |last| if (std.mem.eql(u8, last, @tagName(kind))) return true;
+        return c.tree.nodeTag(n) == .identifier and c.aliasAt(c.tree.nodeMainToken(n), kind);
+    }
+
+    /// Whether `node` is `@This()` or a name given to it.
+    fn namesThis(c: *const Checker, node: Ast.Node.Index) bool {
+        const tree = c.tree;
+        const n = c.unwrap(node);
+        return switch (tree.nodeTag(n)) {
+            .identifier => c.aliasAt(tree.nodeMainToken(n), .this),
+            .builtin_call_two, .builtin_call_two_comma => std.mem.eql(u8, c.slice(tree.nodeMainToken(n)), "@This"),
+            else => false,
+        };
+    }
+
+    /// Whether `node` is `@This()`, an `@import` of this very file, or a name given to either:
+    /// the file, whose declarations that are not `pub`, `std` among them, a name built at compile
+    /// time may reach. Another file shows only what it makes `pub`, and a `pub` name for `std` is
+    /// refused.
+    fn namesSelf(c: *const Checker, node: Ast.Node.Index) error{OutOfMemory}!bool {
+        const tree = c.tree;
+        var n = c.unwrap(node);
+        var depth: usize = 0;
+        while (depth < 64) : (depth += 1) {
+            switch (tree.nodeTag(n)) {
+                .identifier => {
+                    const token = tree.nodeMainToken(n);
+                    if (c.aliasAt(token, .this)) return true;
+                    const name = c.slice(token);
+                    const alias = for (c.aliases.items) |a| {
+                        if (a.kind == .file and token >= a.first and token <= a.last and std.mem.eql(u8, a.name, name)) break a;
+                    } else return false;
+                    n = alias.init;
+                },
+                .builtin_call_two, .builtin_call_two_comma => {
+                    const builtin = c.slice(tree.nodeMainToken(n));
+                    if (std.mem.eql(u8, builtin, "@This")) return true;
+                    if (!std.mem.eql(u8, builtin, "@import")) return false;
+                    var buf: [2]Ast.Node.Index = undefined;
+                    const params = tree.builtinCallParams(&buf, n).?;
+                    // An import the check cannot read may be of this file.
+                    if (params.len != 1 or tree.nodeTag(params[0]) != .string_literal) return true;
+                    const target = std.zig.string_literal.parseAlloc(c.gpa, c.slice(tree.nodeMainToken(params[0]))) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.InvalidLiteral => return true,
+                    };
+                    defer c.gpa.free(target);
+                    const resolved = try resolveImport(c.gpa, c.path, target) orelse return false;
+                    defer c.gpa.free(resolved);
+                    return std.mem.eql(u8, resolved, c.path);
+                },
+                else => return false,
+            }
+        }
+        return true;
+    }
+
+    /// Whether `node` is `std`, a part of it, or a name given to either: what it is bound to
+    /// reaches into `std`.
+    fn rootedInStd(c: *const Checker, node: Ast.Node.Index) bool {
+        const tree = c.tree;
+        var n = c.unwrap(node);
+        var depth: usize = 0;
+        while (depth < 64) : (depth += 1) {
+            if (c.isStd(n)) return true;
+            switch (tree.nodeTag(n)) {
+                .identifier => {
+                    const token = tree.nodeMainToken(n);
+                    for ([_]Alias.Kind{ .debug, .log, .math, .meta }) |kind| {
+                        if (c.aliasAt(token, kind)) return true;
+                    }
+                    return false;
+                },
+                .field_access => n = c.unwrap(tree.nodeData(n).node_and_token[0]),
+                .builtin_call_two, .builtin_call_two_comma => {
+                    if (!std.mem.eql(u8, c.slice(tree.nodeMainToken(n)), "@field")) return false;
+                    var buf: [2]Ast.Node.Index = undefined;
+                    const params = tree.builtinCallParams(&buf, n).?;
+                    if (params.len != 2) return false;
+                    n = c.unwrap(params[0]);
+                },
+                else => return false,
+            }
+        }
+        return false;
     }
 
     /// Whether the part `name` of `std`, at `at` and ending at `end`, is on `std_allowed`; or is
@@ -597,19 +790,6 @@ const Checker = struct {
                 if (!c.inTest(t)) return false;
             }
             return true;
-        }
-        return false;
-    }
-
-    /// Whether `target`, an `@import` as the compiler reads it, is or reaches what writes record
-    /// lines: a module of `record_emitters` by its name, or a path with a part of that name.
-    fn importsRecordEmitter(target: []const u8) bool {
-        var it = std.mem.splitScalar(u8, target, '/');
-        while (it.next()) |part| {
-            const stem = if (std.mem.endsWith(u8, part, ".zig")) part[0 .. part.len - ".zig".len] else part;
-            for (record_emitters) |emitter| {
-                if (std.mem.eql(u8, stem, emitter)) return true;
-            }
         }
         return false;
     }
@@ -677,7 +857,7 @@ const Checker = struct {
         const tree = c.tree;
         const n = c.unwrap(node);
         if (c.isIdentifier(n, "std")) return true;
-        if (tree.nodeTag(n) == .identifier and c.std_names.contains(c.slice(tree.nodeMainToken(n)))) return true;
+        if (tree.nodeTag(n) == .identifier and c.aliasAt(tree.nodeMainToken(n), .std)) return true;
         switch (tree.nodeTag(n)) {
             .builtin_call_two, .builtin_call_two_comma => {},
             else => return false,
@@ -791,7 +971,7 @@ const Checker = struct {
                 const constant = tree.nodeTag(c.unwrap(lhs)) == .number_literal and tree.nodeTag(c.unwrap(rhs)) == .number_literal;
                 if (!constant) try c.report(.unchecked_shift, main_token);
             },
-            .identifier => if (c.isStd(node) and !c.std_positions.contains(node)) try c.report(.std_unlisted, main_token),
+            .identifier => if (c.isStd(node) and !c.std_lhs.contains(node) and !c.std_decls.contains(node)) try c.report(.std_unlisted, main_token),
             .add_wrap, .sub_wrap, .mul_wrap, .assign_add_wrap, .assign_sub_wrap, .assign_mul_wrap, .negation_wrap => {
                 if (!c.may_cast) try c.report(.wrapping_arithmetic, main_token);
             },
@@ -934,28 +1114,39 @@ const Checker = struct {
             const owner = c.lastName(c.unwrap(lhs)) orelse continue;
             if (std.mem.eql(u8, owner, call[0])) try c.report(.direct_os_call, at);
         }
-        // `std.debug.print`, or `debug.print` through a name given to `std.debug`; and every stop
-        // of `std.debug` the same way: `panic`, `panicExtra` and their kin.
-        if (c.lastName(c.unwrap(lhs))) |owner| if (std.mem.eql(u8, owner, "debug")) {
+        // `std.debug.print`, or `print` on any name given to `std.debug`; and every stop of
+        // `std.debug` the same way: `panic`, `panicExtra`, `defaultPanic`, `FullPanic` and their
+        // kin.
+        if (c.namesPart(lhs, .debug)) {
             // `print`, and what else of `std.debug` writes to standard error: its lock, which
             // hands out a writer, and the dumps of a stack or of bytes.
             if (std.mem.eql(u8, name, "print") or std.mem.startsWith(u8, name, "lockStd") or std.mem.startsWith(u8, name, "dump")) try c.report(.print_or_log, at);
-            if (std.mem.startsWith(u8, name, "panic")) try c.report(.panic, at);
-        };
-        // `std.math.shl`: a shift that drops the bits shifted out.
-        if (std.mem.eql(u8, name, "shl") and !c.may_cast) if (c.lastName(c.unwrap(lhs))) |owner| if (std.mem.eql(u8, owner, "math")) {
-            try c.report(.unchecked_shift, at);
-        };
-        // `std.math.lossyCast`: a cast that saturates.
-        if (std.mem.eql(u8, name, "lossyCast") and !c.may_cast) if (c.lastName(c.unwrap(lhs))) |owner| if (std.mem.eql(u8, owner, "math")) {
-            try c.report(.saturating_arithmetic, at);
-        };
-        // `std.meta.eql` or `meta.eql`, called or named: a tag compared as a value.
-        if (std.mem.eql(u8, name, "eql") and c.lastName(c.unwrap(lhs)) != null and
-            std.mem.eql(u8, c.lastName(c.unwrap(lhs)).?, "meta"))
-        {
-            try c.report(.meta_eql, at);
+            if (std.ascii.findIgnoreCase(name, "panic") != null) try c.report(.panic, at);
         }
+        // Anything of `std.log` under a name given to it.
+        if (c.namesPart(lhs, .log) and !c.isStd(lhs)) try c.report(.print_or_log, at);
+        // Standard error as a file or a locked writer: `std.Io.File.stderr()`, `std.fs.File.stderr()`,
+        // `io.lockStderr(...)` and its kin.
+        const stderr_file = std.mem.eql(u8, name, "stderr") and if (c.lastName(c.unwrap(lhs))) |owner| std.mem.eql(u8, owner, "File") else false;
+        if (stderr_file or std.ascii.findIgnoreCase(name, "lockStderr") != null) try c.report(.print_or_log, at);
+        // `std.math.shl`, and `std.math.shr`, which shifts left when its count is below 0: shifts
+        // that drop the bits shifted out.
+        if ((std.mem.eql(u8, name, "shl") or std.mem.eql(u8, name, "shr")) and !c.may_cast and c.namesPart(lhs, .math)) {
+            try c.report(.unchecked_shift, at);
+        }
+        // `std.math.lossyCast`: a cast that saturates.
+        if (std.mem.eql(u8, name, "lossyCast") and !c.may_cast and c.namesPart(lhs, .math)) {
+            try c.report(.saturating_arithmetic, at);
+        }
+        // `std.meta.eql`, or `eql` on any name given to `std.meta`, called or named: a tag
+        // compared as a value.
+        if (std.mem.eql(u8, name, "eql") and c.namesPart(lhs, .meta)) try c.report(.meta_eql, at);
+        // `@This().std`, or a file's `std` reached through the file: `std` under a name the
+        // check does not hold to its list.
+        const names_std = std.mem.eql(u8, name, "std") or for (c.aliases.items) |a| {
+            if (a.kind == .std and std.mem.eql(u8, a.name, name)) break true;
+        } else false;
+        if (names_std) try c.report(.std_unlisted, at);
     }
 
     /// The functions of `std.mem` that compare a text with another, whole or in part.
@@ -1071,6 +1262,9 @@ const Checker = struct {
         const decl = tree.fullVarDecl(node).?;
         const type_node = decl.ast.type_node.unwrap();
         const init_node = decl.ast.init_node.unwrap();
+        // A constant bound to `std` or a part of it is never `pub`: another file would reach `std`
+        // through it, where this file's list does not hold.
+        if (decl.visib_token != null) if (init_node) |i| if (c.rootedInStd(i)) try c.report(.std_unlisted, main_token);
         // `sys` is named `sys`: under another name, its calls to the system pass unseen.
         if (init_node) |i| if (c.namesSys(i) and !std.mem.eql(u8, c.slice(decl.ast.mut_token + 1), "sys")) {
             try c.report(.direct_os_call, main_token);
@@ -1143,6 +1337,12 @@ const Checker = struct {
             }
         }
         if (std.mem.eql(u8, name, "@cImport") or std.mem.eql(u8, name, "@extern")) try c.report(.direct_os_call, main_token);
+        // `@field(@This(), ...)` reaches the file's own declarations, `std` among them, by a name.
+        if (std.mem.eql(u8, name, "@field")) {
+            var fbuf: [2]Ast.Node.Index = undefined;
+            const fparams = tree.builtinCallParams(&fbuf, node).?;
+            if (fparams.len == 2 and c.namesThis(fparams[0])) try c.report(.std_unlisted, main_token);
+        }
         // `@field(std, "posix")` is `std.posix`: held to what the field access is held to.
         if (c.fieldBuiltin(node)) |access| try c.checkField(access[0], access[1], main_token, c.tree.lastToken(node)) else if (std.mem.eql(u8, name, "@field")) {
             // A name the check cannot read, such as `"deb" ++ "ug"`, on `std`, `sys` or
@@ -1151,12 +1351,22 @@ const Checker = struct {
             const params = tree.builtinCallParams(&buf, node).?;
             if (params.len == 2) {
                 const lhs = params[0];
-                const owner = c.lastName(c.unwrap(lhs));
-                const debug = if (owner) |o| std.mem.eql(u8, o, "debug") else false;
+                const debug = c.namesPart(lhs, .debug);
                 if (c.isStd(lhs) or c.namesSys(lhs) or debug) {
                     for ([_]Rule{ .print_or_log, .io_import, .direct_os_call }) |rule| try c.report(rule, main_token);
                 }
                 if (c.isStd(lhs) or debug) try c.report(.std_unlisted, main_token);
+                if (c.isStd(lhs) or debug) try c.report(.panic, main_token);
+                if (c.namesPart(lhs, .log)) try c.report(.print_or_log, main_token);
+                // `std.math` may shift or saturate, and `std.meta` compare tags, by a name the
+                // check cannot read.
+                if (c.isStd(lhs) or c.namesPart(lhs, .math)) if (!c.may_cast) {
+                    try c.report(.unchecked_shift, main_token);
+                    try c.report(.saturating_arithmetic, main_token);
+                };
+                if (c.isStd(lhs) or c.namesPart(lhs, .meta)) try c.report(.meta_eql, main_token);
+                // The file's own declarations, `std` among them, by a name the check cannot read.
+                if (try c.namesSelf(lhs)) try c.report(.std_unlisted, main_token);
             }
         }
         if (std.mem.eql(u8, name, "@embedFile") or std.mem.eql(u8, name, "@cImport")) {
@@ -1172,12 +1382,22 @@ const Checker = struct {
             error.InvalidLiteral => return c.report(.foreign_import, main_token),
         };
         defer c.gpa.free(target);
-        if (importsRecordEmitter(target)) try c.report(.record_line_import, main_token);
         if (std.mem.eql(u8, target, "std")) {
-            if (!c.std_positions.contains(node)) try c.report(.std_unlisted, main_token);
+            if (!c.std_decls.contains(node)) try c.report(.std_unlisted, main_token);
             return;
         }
-        if (!try allowedImport(c.gpa, c.path, target)) try c.report(.foreign_import, main_token);
+        // The path under `src/`: a file of the core is named by its path under the core.
+        const from = if (c.zone == .core) try std.fmt.allocPrint(c.gpa, "core/{s}", .{c.path}) else try c.gpa.dupe(u8, c.path);
+        defer c.gpa.free(from);
+        const leaves = try leavesCoreAndProtocol(c.gpa, from, target);
+        if (leaves) try c.report(.record_line_import, main_token);
+        // The protocol imports `std`, its own files and the core's; the core, its own files and
+        // the protocol.
+        const allowed = switch (c.zone) {
+            .protocol => !leaves,
+            else => try allowedImport(c.gpa, c.path, target),
+        };
+        if (!allowed) try c.report(.foreign_import, main_token);
     }
 
     /// `.seal = ...` and `x.seal = ...` build or change an `Input`.
@@ -1208,6 +1428,44 @@ const Checker = struct {
         }
     }
 };
+
+/// `target`, imported from the file at `from`, as a path from the same root, with `.` and `..`
+/// undone. Null when it climbs above the root or starts at `/`.
+fn resolveImport(gpa: std.mem.Allocator, from: []const u8, target: []const u8) error{OutOfMemory}!?[]u8 {
+    if (std.mem.startsWith(u8, target, "/")) return null;
+    var parts: std.ArrayList([]const u8) = .empty;
+    defer parts.deinit(gpa);
+    if (std.mem.lastIndexOfScalar(u8, from, '/')) |end| {
+        var it = std.mem.splitScalar(u8, from[0..end], '/');
+        while (it.next()) |part| try parts.append(gpa, part);
+    }
+    var it = std.mem.splitScalar(u8, target, '/');
+    while (it.next()) |part| {
+        if (part.len == 0 or std.mem.eql(u8, part, ".")) continue;
+        if (std.mem.eql(u8, part, "..")) {
+            if (parts.pop() == null) return null;
+        } else try parts.append(gpa, part);
+    }
+    return try std.mem.join(gpa, "/", parts.items);
+}
+
+/// Whether `target`, imported from the file at `from` under `src/`, leaves the core and the
+/// protocol, for what writes record lines (`lines-bypass-the-core`): a module but those of
+/// `inner_modules`, or a path that resolves outside `inner_dirs`.
+fn leavesCoreAndProtocol(gpa: std.mem.Allocator, from: []const u8, target: []const u8) error{OutOfMemory}!bool {
+    if (!std.mem.endsWith(u8, target, ".zig")) {
+        for (inner_modules) |m| {
+            if (std.mem.eql(u8, target, m)) return false;
+        }
+        return true;
+    }
+    const resolved = try resolveImport(gpa, from, target) orelse return true;
+    defer gpa.free(resolved);
+    for (inner_dirs) |dir| {
+        if (std.mem.startsWith(u8, resolved, dir) and resolved.len > dir.len and resolved[dir.len] == '/') return false;
+    }
+    return true;
+}
 
 /// Whether a file at `path` under `src/core/` may import `target`: a `.zig` file that stays
 /// under `src/core/`, or the protocol.
@@ -1381,8 +1639,9 @@ pub fn checkSourceWith(
     defer c.inputs.deinit(gpa);
     defer c.tag_consts.deinit(gpa);
     defer c.input_types.deinit(gpa);
-    defer c.std_names.deinit(gpa);
-    defer c.std_positions.deinit(gpa);
+    defer c.aliases.deinit(gpa);
+    defer c.std_lhs.deinit(gpa);
+    defer c.std_decls.deinit(gpa);
     for (tree.rootDecls()) |decl| {
         switch (tree.nodeTag(decl)) {
             .test_decl => try c.tests.append(gpa, .{ tree.firstToken(decl), tree.lastToken(decl) }),
@@ -1663,7 +1922,18 @@ pub const TreeReport = struct {
     }
 };
 
-const Module = struct { name: []const u8, root: []const u8, tested: bool };
+const Module = struct {
+    name: []const u8,
+    root: []const u8,
+    tested: bool,
+    /// Whether it imports no module: `.imports = &.{}`.
+    imports_none: bool = false,
+};
+
+/// The module that holds the core and the protocol. It imports no module, so no file of it
+/// reaches the recorder, the loop, the receipts, the system or the drivers by a module's name
+/// (`lines-bypass-the-core`).
+const core_module = "engine";
 
 /// The modules `build.zig` lists in `const modules = [_]Mod{ ... }`: each one's name, root, and
 /// whether its tests run (`.tested = false` says they do not). Names and roots point into `tree`.
@@ -1684,6 +1954,14 @@ fn modulesOf(gpa: std.mem.Allocator, tree: *const Ast, out: *std.ArrayList(Modul
                 if (std.mem.eql(u8, name, "name")) m.name = std.mem.trim(u8, value, "\"");
                 if (std.mem.eql(u8, name, "root")) m.root = std.mem.trim(u8, value, "\"");
                 if (std.mem.eql(u8, name, "tested")) m.tested = !std.mem.eql(u8, value, "false");
+                if (std.mem.eql(u8, name, "imports")) {
+                    // `&.{}`: four tokens, and nothing between the braces.
+                    const first = tree.firstToken(field);
+                    const tags = [_]std.zig.Token.Tag{ .ampersand, .period, .l_brace, .r_brace };
+                    m.imports_none = tree.lastToken(field) == first + 3 and for (tags, 0..) |tag, k| {
+                        if (tree.tokenTag(first + @as(Ast.TokenIndex, @intCast(k))) != tag) break false;
+                    } else true;
+                }
             }
             try out.append(gpa, m);
         }
@@ -1813,6 +2091,13 @@ pub fn checkTree(gpa: std.mem.Allocator, files: *const Files, say: bool) !TreeRe
     defer modules.deinit(gpa);
     try modulesOf(gpa, &build_tree, &modules);
     report.modules = modules.items.len;
+    const core = for (modules.items) |m| {
+        if (std.mem.eql(u8, m.name, core_module)) break m;
+    } else null;
+    if (core == null or !core.?.imports_none) {
+        if (say) std.debug.print("build.zig: module {s} must be listed and import no module: `.imports = &.{{}}`\n", .{core_module});
+        report.build_problems += 1;
+    }
 
     var reached: std.StringHashMapUnmanaged(void) = .empty;
     defer reached.deinit(gpa);
@@ -2181,17 +2466,54 @@ test "the helper is held to its list" {
         \\        else => 1,
         \\    };
         \\}
+        \\fn g(at: ?usize) usize {
+        \\    return at.?;
+        \\}
         \\
     ;
     var findings = try findingsIn(.helper, "helper/x.zig", source);
     defer findings.deinit(testing.allocator);
     const found = rulesOf(findings.items);
-    for ([_]Rule{ .print_or_log, .tag_comparison, .panic, .meta_eql, .bare_unreachable, .catch_unreachable }) |rule| {
+    for ([_]Rule{ .print_or_log, .tag_comparison, .panic, .meta_eql, .bare_unreachable, .catch_unreachable, .unchecked_unwrap }) |rule| {
         testing.expect(found.contains(rule)) catch |err| {
             std.debug.print("the helper let through {s}\n", .{@tagName(rule)});
             return err;
         };
     }
+    // Each line is a print, a stop or a comparison under a name the check must follow.
+    const Case = struct { rule: Rule, source: [:0]const u8 };
+    const aliased = [_]Case{
+        .{ .rule = .print_or_log, .source = "const std = @import(\"std\");\nconst d = std.debug;\nfn f() void {\n    d.print(\"x\", .{});\n}\n" },
+        .{ .rule = .print_or_log, .source = "const std = @import(\"std\");\nconst d = std.debug;\nconst e = d;\nfn f() void {\n    @field(e, \"print\")(\"x\", .{});\n}\n" },
+        .{ .rule = .print_or_log, .source = "const std = @import(\"std\");\nfn f() void {\n    _ = std.Io.File.stderr();\n}\n" },
+        .{ .rule = .print_or_log, .source = "const std = @import(\"std\");\nfn f(io: std.Io) void {\n    _ = io.lockStderr(&.{}, null);\n}\n" },
+        .{ .rule = .panic, .source = "const std = @import(\"std\");\nconst d = std.debug;\nfn f() void {\n    d.panic(\"x\", .{});\n}\n" },
+        .{ .rule = .panic, .source = "const std = @import(\"std\");\nfn f() void {\n    std.debug.defaultPanic(\"x\", null);\n}\n" },
+        .{ .rule = .meta_eql, .source = "const std = @import(\"std\");\nconst inspect = std.meta;\nfn f(a: u8) bool {\n    return inspect.eql(a, 1);\n}\n" },
+        .{ .rule = .meta_eql, .source = "const std = @import(\"std\");\nfn f(a: u8) bool {\n    return @field(std.meta, \"e\" ++ \"ql\")(a, 1);\n}\n" },
+    };
+    for (aliased) |case| {
+        var case_findings = try findingsIn(.helper, "helper/x.zig", case.source);
+        defer case_findings.deinit(testing.allocator);
+        testing.expect(rulesOf(case_findings.items).contains(case.rule)) catch |err| {
+            std.debug.print("the helper let through {s}:\n{s}\n", .{ @tagName(case.rule), case.source });
+            return err;
+        };
+    }
+    // A name for `std.debug` in one function is not a parameter of the same name in another.
+    var scoped = try findingsIn(.helper, "helper/x.zig",
+        \\const std = @import("std");
+        \\fn f() void {
+        \\    const d = std.debug;
+        \\    d.assert(true);
+        \\}
+        \\fn g(d: Printer) void {
+        \\    d.print("x", .{});
+        \\}
+        \\
+    );
+    defer scoped.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), scoped.items.len);
     // The helper may reach the system, and an `else` prong is the core's rule.
     try testing.expect(!found.contains(.direct_os_call) and !found.contains(.io_import) and !found.contains(.else_prong));
     try testing.expectEqual(Zone.helper, zoneOf("helper/agent.zig"));
@@ -2213,7 +2535,15 @@ test "the core and the protocol reach only the listed parts of std" {
         \\}
         \\test "only tests name testing" {
         \\    try testing.expect(true);
+        \\    const s = std;
+        \\    _ = s;
         \\}
+        \\// A parameter named as a test's name for `std` is not `std`; another file's declarations
+        \\// may be read by a name built at compile time: it shows only what it makes `pub`.
+        \\fn g(s: []const u8) usize {
+        \\    return s.len + @field(ids, "x" ++ "y");
+        \\}
+        \\const ids = @import("ids.zig");
         \\
     ;
     for ([_]Zone{ .core, .protocol }) |zone| {
@@ -2236,6 +2566,18 @@ test "the core and the protocol reach only the listed parts of std" {
         "const J = @import(\"std\").json;\n",
         "const S = @TypeOf(@import(\"std\"));\n",
         "const std = @import(\"std\");\nconst t = std.testing;\nfn f() void {\n    _ = t.allocator;\n}\n",
+        "const std = @import(\"std\");\npub const t = std.testing;\n",
+        "pub const std = @import(\"std\");\n",
+        "const std = @import(\"std\");\npub const mem = std.mem;\n",
+        "const std = @import(\"std\");\npub const eql = @field(std, \"mem\").eql;\n",
+        "const S = struct {\n    const s = @import(\"std\");\n};\n",
+        "fn f() void {\n    const s = @import(\"std\");\n    _ = s;\n}\n",
+        "const std = @import(\"std\");\nfn f() void {\n    const s = std;\n    _ = s.json;\n}\n",
+        "const std = @import(\"std\");\nconst J = @This().std.json;\n",
+        "const std = @import(\"std\");\nconst Self = @This();\nconst J = Self.std.json;\n",
+        "const std = @import(\"std\");\nconst J = @field(@This(), \"st\" ++ \"d\").json;\n",
+        "const std = @import(\"std\");\nconst Self = @This();\nconst J = @field(Self, \"st\" ++ \"d\").json;\n",
+        "const std = @import(\"std\");\nconst me = @import(\"planted.zig\");\nconst J = @field(me, \"st\" ++ \"d\").json;\n",
     };
     for (refused) |source| {
         for ([_]Zone{ .core, .protocol }) |zone| {
@@ -2276,28 +2618,55 @@ test "the core takes an optional as present and shifts at run time only in check
     try testing.expectEqual(@as(usize, 1), unwraps);
     try testing.expectEqual(@as(usize, 3), shifts);
 
+    // `std.math.shr`, and `std.math` under another name or through `@field`.
+    for ([_][:0]const u8{
+        "const std = @import(\"std\");\nfn f(x: u64, n: i8) u64 {\n    return std.math.shr(u64, x, n);\n}\n",
+        "const std = @import(\"std\");\nconst m = std.math;\nfn f(x: u64, n: u8) u64 {\n    return m.shl(u64, x, n);\n}\n",
+        "const std = @import(\"std\");\nfn f(x: u64, n: u8) u64 {\n    return @field(std.math, \"sh\" ++ \"l\")(u64, x, n);\n}\n",
+    }) |shift| {
+        var found = try findingsOf("core.zig", shift);
+        defer found.deinit(testing.allocator);
+        testing.expect(rulesOf(found.items).contains(.unchecked_shift)) catch |err| {
+            std.debug.print("not refused:\n{s}\n", .{shift});
+            return err;
+        };
+    }
+
     var in_checked = try findingsOf("checked.zig", source);
     defer in_checked.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 0), in_checked.items.len);
 
-    // The rules are the core's alone.
+    // The shift is the core's rule alone; the helper refuses `.?` too.
     for ([_]Zone{ .protocol, .loop, .helper, .command }) |zone| {
         var other = try findingsIn(zone, plantedPath(zone), source);
         defer other.deinit(testing.allocator);
         const found = rulesOf(other.items);
-        try testing.expect(!found.contains(.unchecked_unwrap) and !found.contains(.unchecked_shift));
+        try testing.expect(!found.contains(.unchecked_shift));
+        try testing.expectEqual(zone == .helper, found.contains(.unchecked_unwrap));
     }
 }
 
 test "the core and the protocol never import what writes record lines" {
-    try testing.expect(Checker.importsRecordEmitter("recorder"));
-    try testing.expect(Checker.importsRecordEmitter("engine"));
-    try testing.expect(Checker.importsRecordEmitter("../recorder/segment.zig"));
-    try testing.expect(Checker.importsRecordEmitter("../../loop/recording.zig"));
-    try testing.expect(Checker.importsRecordEmitter("../receipts/export.zig"));
-    try testing.expect(!Checker.importsRecordEmitter("ids.zig"));
-    try testing.expect(!Checker.importsRecordEmitter("../protocol/api.zig"));
-    try testing.expect(!Checker.importsRecordEmitter("build_options"));
+    const gpa = testing.allocator;
+    for ([_][2][]const u8{
+        .{ "core/x.zig", "recorder" },
+        .{ "core/x.zig", "engine" },
+        .{ "core/x.zig", "../recorder/segment.zig" },
+        .{ "core/sub/x.zig", "../../loop/recording.zig" },
+        .{ "core/x.zig", "../receipts/export.zig" },
+        .{ "core/x.zig", "../main_engine.zig" },
+        .{ "core/x.zig", "../core/../recorder/recorder.zig" },
+        .{ "core/x.zig", "../../x.zig" },
+        .{ "core/x.zig", "/etc/x.zig" },
+        .{ "protocol/api.zig", "../io/io.zig" },
+    }) |leaves| try testing.expect(try leavesCoreAndProtocol(gpa, leaves[0], leaves[1]));
+    for ([_][2][]const u8{
+        .{ "core/x.zig", "ids.zig" },
+        .{ "core/x.zig", "recorder/../ids.zig" },
+        .{ "core/x.zig", "../protocol/api.zig" },
+        .{ "protocol/api.zig", "../core/ids.zig" },
+        .{ "protocol/api.zig", "build_options" },
+    }) |stays| try testing.expect(!try leavesCoreAndProtocol(gpa, stays[0], stays[1]));
 
     const source = "const recorder = @import(\"recorder\");\n";
     for ([_]Zone{ .core, .protocol }) |zone| {
@@ -2309,6 +2678,34 @@ test "the core and the protocol never import what writes record lines" {
     var loop = try findingsIn(.loop, "loop/x.zig", source);
     defer loop.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 0), loop.items.len);
+
+    // The protocol imports its own files, the core's and the build's options, and nothing else:
+    // what it imports, the core reaches.
+    var bridge = try findingsIn(.protocol, "protocol/api.zig", "const io = @import(\"../io/io.zig\");\n");
+    defer bridge.deinit(testing.allocator);
+    try testing.expect(rulesOf(bridge.items).contains(.foreign_import));
+    var own = try findingsIn(.protocol, "protocol/api.zig", "const ids = @import(\"../core/ids.zig\");\nconst options = @import(\"build_options\");\n");
+    defer own.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), own.items.len);
+}
+
+test "the module of the core and the protocol imports no module" {
+    const gpa = testing.allocator;
+    var files: Files = .{};
+    defer files.deinit(gpa);
+    try smallTree(&files, &.{});
+    try testing.expectEqual(@as(usize, 0), (try checkTree(gpa, &files, false)).build_problems);
+    gpa.free(files.sources.items[0]);
+    files.sources.items[0] = try gpa.dupeSentinel(u8,
+        \\const modules = [_]Mod{
+        \\    .{ .name = "engine", .root = "src/engine.zig", .imports = &.{"recorder"} },
+        \\    .{ .name = "suite", .root = "test/suite.zig", .imports = &.{"engine"} },
+        \\};
+        \\
+    , 0);
+    const report = try checkTree(gpa, &files, false);
+    try testing.expectEqual(@as(usize, 1), report.build_problems);
+    try testing.expect(report.failed());
 }
 
 test "each place is held to its own list" {
