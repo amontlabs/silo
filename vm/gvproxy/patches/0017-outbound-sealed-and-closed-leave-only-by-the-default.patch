@@ -1,0 +1,356 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Silo <silo@localhost>
+Date: Wed, 2 Dec 2026 19:41:27 +0100
+Subject: [PATCH 17/22] outbound: -sealed and -closed leave only by the default
+ route's interface
+
+The deny list read the Mac's interface addresses and never its routes, so
+a split-tunnel VPN's routes to public ranges carried the computer's
+traffic. Outbound UDP and TCP sockets are now bound to the interface of
+the default route (IP_BOUND_IF / IPV6_BOUND_IF), and a dial is refused
+when that route is a tunnel. A ping, which takes no socket option, is
+refused unless the routing table sends it by the default interface.
+---
+ cmd/gvproxy/config.go            |   1 +
+ cmd/gvproxy/config_test.go       |   1 +
+ pkg/outbound/egress_darwin.go    | 165 +++++++++++++++++++++++++++++++
+ pkg/outbound/egress_other.go     |  13 +++
+ pkg/services/forwarder/filter.go |  10 ++
+ pkg/services/forwarder/icmp.go   |  13 +++
+ pkg/services/forwarder/tcp.go    |   3 +-
+ pkg/services/forwarder/udp.go    |   3 +-
+ pkg/types/configuration.go       |   5 +
+ pkg/virtualnetwork/services.go   |   3 +
+ 10 files changed, 215 insertions(+), 2 deletions(-)
+ create mode 100644 pkg/outbound/egress_darwin.go
+ create mode 100644 pkg/outbound/egress_other.go
+
+diff --git a/cmd/gvproxy/config.go b/cmd/gvproxy/config.go
+index 46fff5ec..f1bba4ed 100644
+--- a/cmd/gvproxy/config.go
++++ b/cmd/gvproxy/config.go
+@@ -274,6 +274,7 @@ func GvproxyConfigure(config *GvproxyConfig, args *GvproxyArgs, version string)
+ 	}
+ 	// -sealed and -closed are shorthands, expanded before anything reads the flags they set.
+ 	if args.sealed || args.closed {
++		config.Stack.EgressDefaultRouteOnly = true
+ 		args.noGatewayAPI, args.noHostLoopback = true, true
+ 		args.outboundDeny = append(args.outboundDeny, "private", "host", "host-networks")
+ 	}
+diff --git a/cmd/gvproxy/config_test.go b/cmd/gvproxy/config_test.go
+index 8a723b71..2813cfa0 100644
+--- a/cmd/gvproxy/config_test.go
++++ b/cmd/gvproxy/config_test.go
+@@ -948,6 +948,7 @@ func TestSealedAndClosed(t *testing.T) {
+ 	assert.Empty(t, sealed.Stack.NAT)
+ 	assert.Equal(t, []string{"private", "host", "host-networks"}, sealed.Stack.OutboundDeny)
+ 	assert.Equal(t, []string{"127.0.0.1:5353"}, sealed.Stack.DNSUpstream)
++	assert.True(t, sealed.Stack.EgressDefaultRouteOnly)
+ 
+ 	// Without a resolver of its own, a sealed network would ask the host's.
+ 	var cnf GvproxyConfig
+diff --git a/pkg/outbound/egress_darwin.go b/pkg/outbound/egress_darwin.go
+new file mode 100644
+index 00000000..427c6376
+--- /dev/null
++++ b/pkg/outbound/egress_darwin.go
+@@ -0,0 +1,165 @@
++// The egress rule of a sealed network: it leaves the Mac by the interface of its default route only,
++// so that no route a VPN adds (often to public networks) carries a computer's traffic, and so that
++// nothing is sent at all when the default route itself is a tunnel.
++//
++// Two ways, both here: BindToDefault binds each socket to the default route's interface
++// (IP_BOUND_IF, IPV6_BOUND_IF), which the kernel then enforces on every packet; RouteInterface asks
++// the routing table which interface one destination would leave by, for a check before a send that
++// takes no socket option (unprivileged ICMP).
++package outbound
++
++import (
++	"bytes"
++	"encoding/binary"
++	"errors"
++	"fmt"
++	"net"
++	"net/netip"
++	"os"
++	"strings"
++	"sync/atomic"
++	"syscall"
++)
++
++// IPV6_BOUND_IF, from <netinet6/in6.h>; the syscall package has only the IPv4 one.
++const ipv6BoundIf = 125
++
++var seq atomic.Int32
++
++// sockaddr encodes a as a BSD sockaddr, padded to 4 bytes as the routing socket wants.
++func sockaddr(a netip.Addr) []byte {
++	if a.Is4() {
++		b := make([]byte, 16)
++		b[0], b[1] = 16, syscall.AF_INET
++		ip := a.As4()
++		copy(b[4:8], ip[:])
++		return b
++	}
++	b := make([]byte, 28)
++	b[0], b[1] = 28, syscall.AF_INET6
++	ip := a.As16()
++	copy(b[8:24], ip[:])
++	return b
++}
++
++// RouteInterface returns the interface the kernel's routing table sends a packet to dst by, as
++// `route -n get` does: an RTM_GET on a routing socket. The unspecified address asks for the
++// default route.
++func RouteInterface(dst netip.Addr) (*net.Interface, error) {
++	fd, err := syscall.Socket(syscall.AF_ROUTE, syscall.SOCK_RAW, syscall.AF_UNSPEC)
++	if err != nil {
++		return nil, fmt.Errorf("routing socket: %w", err)
++	}
++	defer syscall.Close(fd)
++	sa := sockaddr(dst.Unmap())
++	s := seq.Add(1)
++	h := syscall.RtMsghdr{
++		Msglen:  uint16(syscall.SizeofRtMsghdr + len(sa)),
++		Version: syscall.RTM_VERSION,
++		Type:    syscall.RTM_GET,
++		Flags:   syscall.RTF_UP,
++		Addrs:   syscall.RTA_DST,
++		Seq:     s,
++	}
++	var msg bytes.Buffer
++	if err := binary.Write(&msg, binary.NativeEndian, h); err != nil {
++		return nil, err
++	}
++	msg.Write(sa)
++	if _, err := syscall.Write(fd, msg.Bytes()); err != nil {
++		return nil, fmt.Errorf("route to %s: %w", dst, err)
++	}
++	buf := make([]byte, 2048)
++	pid := int32(os.Getpid())
++	for {
++		n, err := syscall.Read(fd, buf)
++		if err != nil {
++			return nil, err
++		}
++		if n < syscall.SizeofRtMsghdr {
++			continue
++		}
++		var r syscall.RtMsghdr
++		if err := binary.Read(bytes.NewReader(buf[:syscall.SizeofRtMsghdr]), binary.NativeEndian, &r); err != nil {
++			return nil, err
++		}
++		if r.Type != syscall.RTM_GET || r.Seq != s || r.Pid != pid {
++			continue
++		}
++		if r.Errno != 0 {
++			return nil, fmt.Errorf("route to %s: %w", dst, syscall.Errno(r.Errno))
++		}
++		return net.InterfaceByIndex(int(r.Index))
++	}
++}
++
++// DefaultInterface is the interface of the default route, IPv4 or IPv6. A variable, so that tests
++// can stand in a tunnel.
++var DefaultInterface = func(v6 bool) (*net.Interface, error) {
++	if v6 {
++		return RouteInterface(netip.IPv6Unspecified())
++	}
++	return RouteInterface(netip.IPv4Unspecified())
++}
++
++// IsTunnel says whether an interface carries a VPN or another tunnel: point to point, or named as
++// macOS names tunnels and as VPN clients name theirs (utun for Network Extension VPNs, WireGuard
++// and Tailscale; ipsec and ppp for the built-in ones; gpd for GlobalProtect).
++func IsTunnel(ifi *net.Interface) bool {
++	if ifi.Flags&net.FlagPointToPoint != 0 {
++		return true
++	}
++	for _, p := range []string{"utun", "ipsec", "ppp", "gpd", "tun", "tap", "gif", "stf"} {
++		if strings.HasPrefix(ifi.Name, p) {
++			return true
++		}
++	}
++	return false
++}
++
++// ErrTunnelDefault is returned when the default route leaves by a tunnel: a sealed network then
++// sends nothing, rather than send through the VPN.
++var ErrTunnelDefault = errors.New("the default route leaves by a tunnel")
++
++// BindToDefault is a net.Dialer or net.ListenConfig Control function: it binds the socket to the
++// interface of the default route of its family, so that the kernel sends every packet of it by that
++// interface whatever more specific route a VPN added, and fails when that interface is a tunnel.
++func BindToDefault(network, _ string, c syscall.RawConn) error {
++	v6 := strings.HasSuffix(network, "6")
++	ifi, err := DefaultInterface(v6)
++	if err != nil {
++		return err
++	}
++	if IsTunnel(ifi) {
++		return fmt.Errorf("%w: %s", ErrTunnelDefault, ifi.Name)
++	}
++	var serr error
++	err = c.Control(func(fd uintptr) {
++		if v6 {
++			serr = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IPV6, ipv6BoundIf, ifi.Index)
++		} else {
++			serr = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IP, syscall.IP_BOUND_IF, ifi.Index)
++		}
++	})
++	return errors.Join(err, serr)
++}
++
++// CheckRoute refuses dst when the routing table would send it by any interface other than the
++// default route's: for sends that cannot be bound. It reads the table at the moment it is called.
++func CheckRoute(dst netip.Addr) error {
++	def, err := DefaultInterface(!dst.Unmap().Is4())
++	if err != nil {
++		return err
++	}
++	if IsTunnel(def) {
++		return fmt.Errorf("%w: %s", ErrTunnelDefault, def.Name)
++	}
++	via, err := RouteInterface(dst)
++	if err != nil {
++		return err
++	}
++	if via.Index != def.Index {
++		return fmt.Errorf("%s would leave by %s, not by the default route's %s", dst, via.Name, def.Name)
++	}
++	return nil
++}
+diff --git a/pkg/outbound/egress_other.go b/pkg/outbound/egress_other.go
+new file mode 100644
+index 00000000..3717555c
+--- /dev/null
++++ b/pkg/outbound/egress_other.go
+@@ -0,0 +1,13 @@
++//go:build !darwin
++
++package outbound
++
++import (
++	"net/netip"
++	"syscall"
++)
++
++// BindToDefault and CheckRoute are macOS's; elsewhere they let everything through.
++func BindToDefault(string, string, syscall.RawConn) error { return nil }
++
++func CheckRoute(netip.Addr) error { return nil }
+diff --git a/pkg/services/forwarder/filter.go b/pkg/services/forwarder/filter.go
+index e3022fa5..e7e5fed2 100644
+--- a/pkg/services/forwarder/filter.go
++++ b/pkg/services/forwarder/filter.go
+@@ -2,11 +2,21 @@ package forwarder
+ 
+ import (
+ 	"net/netip"
++	"syscall"
+ 
+ 	"github.com/containers/gvisor-tap-vsock/pkg/types"
+ 	"gvisor.dev/gvisor/pkg/tcpip"
+ )
+ 
++// EgressControl, when set, is the Control function of every socket the forwarders dial on the
++// host, and EgressCheck refuses a ping the host would send by the wrong route: gvproxy sets both
++// for -sealed, so that the host's traffic for the guest leaves by the default route's interface
++// only, never by a route a VPN added.
++var (
++	EgressControl func(network, address string, c syscall.RawConn) error
++	EgressCheck   func(netip.Addr) error
++)
++
+ func dialRequest(network string, destination, dialAddress tcpip.Address, port uint16) types.DialRequest {
+ 	dst, _ := netip.AddrFromSlice(destination.AsSlice())
+ 	dial, _ := netip.AddrFromSlice(dialAddress.AsSlice())
+diff --git a/pkg/services/forwarder/icmp.go b/pkg/services/forwarder/icmp.go
+index 6ba29629..4653a088 100644
+--- a/pkg/services/forwarder/icmp.go
++++ b/pkg/services/forwarder/icmp.go
+@@ -1,6 +1,7 @@
+ package forwarder
+ 
+ import (
++	"net/netip"
+ 	"sync"
+ 
+ 	"github.com/containers/gvisor-tap-vsock/pkg/types"
+@@ -45,6 +46,18 @@ func ICMP(s *stack.Stack, nat map[tcpip.Address]tcpip.Address, natLock *sync.Mut
+ 			}
+ 		}
+ 
++		if EgressCheck != nil {
++			if dst, ok := netip.AddrFromSlice(localAddress.AsSlice()); ok {
++				if err := EgressCheck(dst); err != nil {
++					log.Debugf("ping to %s refused: %v", localAddress, err)
++					if pkt := r.Packet(); pkt != nil {
++						pkt.DecRef()
++					}
++					return
++				}
++			}
++		}
++
+ 		pkt := r.Packet()
+ 		if pkt == nil {
+ 			log.Warningf("Dropping ICMP packet from VM (no packet data)")
+diff --git a/pkg/services/forwarder/tcp.go b/pkg/services/forwarder/tcp.go
+index 35c5696b..ec64d6e9 100644
+--- a/pkg/services/forwarder/tcp.go
++++ b/pkg/services/forwarder/tcp.go
+@@ -63,7 +63,8 @@ func TCP(s *stack.Stack, nat map[tcpip.Address]tcpip.Address, natLock *sync.Mute
+ 			outbound, err = dial(ctx, netip.AddrPortFrom(src, id.RemotePort), req)
+ 			cancel()
+ 		} else {
+-			outbound, err = net.DialTimeout("tcp", address, connectTimeout)
++			d := net.Dialer{Timeout: connectTimeout, Control: EgressControl}
++			outbound, err = d.Dial("tcp", address)
+ 		}
+ 		if err != nil {
+ 			log.Tracef("dial %s: %v", address, err)
+diff --git a/pkg/services/forwarder/udp.go b/pkg/services/forwarder/udp.go
+index 97b34a5d..08d4d712 100644
+--- a/pkg/services/forwarder/udp.go
++++ b/pkg/services/forwarder/udp.go
+@@ -65,7 +65,8 @@ func UDP(s *stack.Stack, nat map[tcpip.Address]tcpip.Address, natLock *sync.Mute
+ 		}
+ 
+ 		p, _ := NewUDPProxy(&autoStoppingListener{underlying: gonet.NewUDPConn(&wq, ep)}, func(_ net.Addr) (net.Conn, error) {
+-			return net.Dial("udp", address)
++			d := net.Dialer{Control: EgressControl}
++			return d.Dial("udp", address)
+ 		})
+ 		go func() {
+ 			p.Run()
+diff --git a/pkg/types/configuration.go b/pkg/types/configuration.go
+index 244bcc3c..ed7a5d15 100644
+--- a/pkg/types/configuration.go
++++ b/pkg/types/configuration.go
+@@ -90,6 +90,11 @@ type Configuration struct {
+ 	// before DialFilter.
+ 	OutboundDeny []string `yaml:"outboundDeny,omitempty"`
+ 
++	// EgressDefaultRouteOnly sends what the forwarders dial on the host by
++	// the interface of the host's default route only (macOS), never by a
++	// route a VPN added, and sends nothing when that interface is a tunnel.
++	EgressDefaultRouteOnly bool `yaml:"egressDefaultRouteOnly,omitempty"`
++
+ 	// DialFilter, when set, is consulted before every connection the
+ 	// forwarders open for the guest. A non-nil error refuses it: TCP answers
+ 	// the guest with a reset, UDP and ICMP are dropped.
+diff --git a/pkg/virtualnetwork/services.go b/pkg/virtualnetwork/services.go
+index 4b1c671d..48ffb572 100644
+--- a/pkg/virtualnetwork/services.go
++++ b/pkg/virtualnetwork/services.go
+@@ -35,6 +35,9 @@ func addServices(configuration *types.Configuration, s *stack.Stack, ipPool *tap
+ 		}
+ 		deny = list.Filter
+ 	}
++	if configuration.EgressDefaultRouteOnly {
++		forwarder.EgressControl, forwarder.EgressCheck = outbound.BindToDefault, outbound.CheckRoute
++	}
+ 	dialFilter := outbound.Chain(gatewayFilter(configuration), deny, configuration.DialFilter)
+ 	dialTCP := configuration.DialTCP
+ 	if configuration.OutboundHandoff != "" {

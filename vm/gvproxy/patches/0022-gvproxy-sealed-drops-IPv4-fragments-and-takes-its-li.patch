@@ -1,0 +1,339 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Silo <silo@localhost>
+Date: Wed, 2 Dec 2026 19:48:52 +0100
+Subject: [PATCH 22/22] gvproxy: -sealed drops IPv4 fragments and takes its
+ link only as fd://N
+
+The stack reassembles IPv4 fragments with no minimum size for the first
+one: a SYN cut after 8 bytes of its TCP header is reassembled and
+dialled, while a reader of single frames (a relay writing connection
+facts, the guest kernel's egress report) finds no TCP header and records
+nothing. -sealed and -closed now drop every IPv4 fragment at the switch,
+before the stack or another guest sees it. A computer needs none at the
+MTU Silo sets. Connection facts taken at the hand-off are taken after
+reassembly in any mode; a test shows the hand-off asked with the
+reassembled SYN's source port.
+
+With -listen-vfkit unixgram://PATH, gvproxy takes the first process that
+sends to the path as the computer's link: a process on the Mac that
+sends first becomes the computer's network. -sealed and -closed now
+refuse a path and take the link only as a descriptor the embedder hands
+over (fd://N).
+---
+ cmd/gvproxy/config.go                    |  6 ++
+ cmd/gvproxy/config_test.go               | 22 ++++++
+ pkg/services/forwarder/fragments_test.go | 89 ++++++++++++++++++++++++
+ pkg/tap/switch.go                        | 32 +++++++++
+ pkg/tap/switch_test.go                   | 49 +++++++++++++
+ pkg/types/configuration.go               |  4 ++
+ pkg/virtualnetwork/virtualnetwork.go     |  1 +
+ 7 files changed, 203 insertions(+)
+ create mode 100644 pkg/services/forwarder/fragments_test.go
+
+diff --git a/cmd/gvproxy/config.go b/cmd/gvproxy/config.go
+index f36d81ca..a1d08529 100644
+--- a/cmd/gvproxy/config.go
++++ b/cmd/gvproxy/config.go
+@@ -285,6 +285,7 @@ func GvproxyConfigure(config *GvproxyConfig, args *GvproxyArgs, version string)
+ 	// -sealed and -closed are shorthands, expanded before anything reads the flags they set.
+ 	if args.sealed || args.closed {
+ 		config.Stack.EgressDefaultRouteOnly = true
++		config.Stack.DropIPv4Fragments = true
+ 		args.noGatewayAPI, args.noHostLoopback = true, true
+ 		args.outboundDeny = append(args.outboundDeny, "private", "host", "host-networks")
+ 	}
+@@ -445,6 +446,11 @@ func GvproxyConfigure(config *GvproxyConfig, args *GvproxyArgs, version string)
+ 		if uri.Scheme != "unixgram" && uri.Scheme != "fd" {
+ 			return config, errors.New("vfkit listen address must be unixgram:// or fd:// address")
+ 		}
++		if uri.Scheme == "unixgram" && (args.sealed || args.closed) {
++			// With a path, gvproxy takes the first process that sends to it as the computer's
++			// link, and any process on the host that can reach the path can send first.
++			return config, errors.New("sealed: take the computer's link as -listen-vfkit fd://N; a unixgram:// path lets any local process become the link")
++		}
+ 		if uri.Scheme == "unixgram" {
+ 			if _, err := os.Stat(uri.Path); err == nil {
+ 				return config, fmt.Errorf("%q already exists", uri.Path)
+diff --git a/cmd/gvproxy/config_test.go b/cmd/gvproxy/config_test.go
+index 169659d1..49ef2a65 100644
+--- a/cmd/gvproxy/config_test.go
++++ b/cmd/gvproxy/config_test.go
+@@ -4,6 +4,7 @@ import (
+ 	"flag"
+ 	"net/netip"
+ 	"os"
++	"path/filepath"
+ 	"slices"
+ 	"testing"
+ 	"time"
+@@ -949,6 +950,27 @@ func TestSealedAndClosed(t *testing.T) {
+ 	assert.Equal(t, []string{"private", "host", "host-networks"}, sealed.Stack.OutboundDeny)
+ 	assert.Equal(t, []string{"127.0.0.1:5353"}, sealed.Stack.DNSUpstream)
+ 	assert.True(t, sealed.Stack.EgressDefaultRouteOnly)
++	assert.True(t, sealed.Stack.DropIPv4Fragments)
++	assert.True(t, configure("-closed").Stack.DropIPv4Fragments)
++	assert.False(t, configure().Stack.DropIPv4Fragments)
++
++	// A sealed network takes its link only from a descriptor the embedder hands it.
++	for _, mode := range []string{"-sealed", "-closed"} {
++		var c GvproxyConfig
++		var a GvproxyArgs
++		path := filepath.Join(t.TempDir(), "net.sock")
++		_, err := GvproxyArgParse(flag.NewFlagSet(os.Args[0], flag.ContinueOnError), &a,
++			[]string{mode, "-dns-upstream", "none", "-listen-vfkit", "unixgram://" + path})
++		require.NoError(t, err)
++		_, err = GvproxyConfigure(&c, &a, "testing")
++		require.Error(t, err, mode)
++		c, a = GvproxyConfig{}, GvproxyArgs{}
++		_, err = GvproxyArgParse(flag.NewFlagSet(os.Args[0], flag.ContinueOnError), &a,
++			[]string{mode, "-dns-upstream", "none", "-listen-vfkit", "fd://3"})
++		require.NoError(t, err)
++		_, err = GvproxyConfigure(&c, &a, "testing")
++		require.NoError(t, err, mode)
++	}
+ 
+ 	// Without a resolver of its own, a sealed network would ask the host's.
+ 	var cnf GvproxyConfig
+diff --git a/pkg/services/forwarder/fragments_test.go b/pkg/services/forwarder/fragments_test.go
+new file mode 100644
+index 00000000..d7a4b6ee
+--- /dev/null
++++ b/pkg/services/forwarder/fragments_test.go
+@@ -0,0 +1,89 @@
++package forwarder
++
++import (
++	"context"
++	"errors"
++	"net"
++	"net/netip"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/containers/gvisor-tap-vsock/pkg/types"
++	"gvisor.dev/gvisor/pkg/buffer"
++	"gvisor.dev/gvisor/pkg/tcpip"
++	"gvisor.dev/gvisor/pkg/tcpip/header"
++	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
++	"gvisor.dev/gvisor/pkg/tcpip/stack"
++	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
++)
++
++// ipv4Piece is one IPv4 packet carrying payload at byte offset off of datagram id.
++func ipv4Piece(src, dst tcpip.Address, id uint16, off int, more bool, payload []byte) []byte {
++	size := header.IPv4MinimumSize + len(payload)
++	b := make([]byte, size)
++	ip := header.IPv4(b)
++	var flags uint8
++	if more {
++		flags = header.IPv4FlagMoreFragments
++	}
++	ip.Encode(&header.IPv4Fields{TotalLength: uint16(size), ID: id, Flags: flags, FragmentOffset: uint16(off), TTL: 64, Protocol: uint8(header.TCPProtocolNumber), SrcAddr: src, DstAddr: dst})
++	ip.SetChecksum(^ip.CalculateChecksum())
++	copy(b[header.IPv4MinimumSize:], payload)
++	return b
++}
++
++// The stack reassembles a SYN cut into fragments, with no minimum size for the first one, before
++// the TCP forwarder sees it. So the hand-off, which Silo's boundary receives, is asked to dial
++// the reassembled connection with its real source port: connection facts taken there are taken
++// after reassembly, whatever a reader of single frames saw. Overlapping fragments are refused.
++func TestHandoffSeesReassembledSYN(t *testing.T) {
++	syn := func(sport uint16) []byte {
++		return tcpSYNPacket(limGuest, limServer, sport)[header.IPv4MinimumSize:]
++	}
++	s1, s2, s3, s4, s5 := syn(40001), syn(40002), syn(40003), syn(40004), syn(40005)
++	cases := []struct {
++		name   string
++		sport  uint16
++		dialed bool
++		frames [][]byte
++	}{
++		{"whole SYN", 40001, true, [][]byte{ipv4Piece(limGuest, limServer, 1, 0, false, s1)}},
++		{"first fragment holds 8 bytes of TCP header", 40002, true, [][]byte{
++			ipv4Piece(limGuest, limServer, 2, 0, true, s2[:8]), ipv4Piece(limGuest, limServer, 2, 8, false, s2[8:])}},
++		{"first fragment holds 16 bytes", 40003, true, [][]byte{
++			ipv4Piece(limGuest, limServer, 3, 0, true, s3[:16]), ipv4Piece(limGuest, limServer, 3, 16, false, s3[16:])}},
++		{"8-byte cut, last fragment first", 40004, true, [][]byte{
++			ipv4Piece(limGuest, limServer, 4, 8, false, s4[8:]), ipv4Piece(limGuest, limServer, 4, 0, true, s4[:8])}},
++		{"overlapping fragments", 40005, false, [][]byte{
++			ipv4Piece(limGuest, limServer, 5, 0, true, s5[:16]), ipv4Piece(limGuest, limServer, 5, 8, false, s5[8:])}},
++	}
++	var mu sync.Mutex
++	asked := map[uint16]netip.AddrPort{}
++	handoff := func(_ context.Context, src netip.AddrPort, req types.DialRequest) (net.Conn, error) {
++		mu.Lock()
++		asked[src.Port()] = req.DialAddress
++		mu.Unlock()
++		return nil, errors.New("refused by the test")
++	}
++	ep := limStack(t, func(s *stack.Stack) {
++		s.SetTransportProtocolHandler(tcp.ProtocolNumber, TCP(s, map[tcpip.Address]tcpip.Address{}, &sync.Mutex{}, false, 0, time.Second, nil, handoff).HandlePacket)
++	})
++	for _, c := range cases {
++		for _, f := range c.frames {
++			ep.DeliverNetworkPacket(ipv4.ProtocolNumber, stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(f)}))
++		}
++	}
++	time.Sleep(500 * time.Millisecond)
++	mu.Lock()
++	defer mu.Unlock()
++	for _, c := range cases {
++		dst, ok := asked[c.sport]
++		if ok != c.dialed {
++			t.Errorf("%s: hand-off asked=%v, want %v", c.name, ok, c.dialed)
++		}
++		if ok && dst != netip.MustParseAddrPort("203.0.113.7:443") {
++			t.Errorf("%s: hand-off asked to dial %s", c.name, dst)
++		}
++	}
++}
+diff --git a/pkg/tap/switch.go b/pkg/tap/switch.go
+index 3f2d026a..a1eafc29 100644
+--- a/pkg/tap/switch.go
++++ b/pkg/tap/switch.go
+@@ -3,6 +3,7 @@ package tap
+ import (
+ 	"bufio"
+ 	"context"
++	"encoding/binary"
+ 	"errors"
+ 	"fmt"
+ 	"io"
+@@ -51,6 +52,9 @@ type Switch struct {
+ 
+ 	gateway VirtualDevice
+ 
++	// dropIPv4Fragments drops every IPv4 fragment a guest sends; see SetDropIPv4Fragments.
++	dropIPv4Fragments atomic.Bool
++
+ 	notificationSender *notification.NotificationSender
+ }
+ 
+@@ -290,6 +294,30 @@ loop:
+ 	return nil
+ }
+ 
++// SetDropIPv4Fragments makes the switch drop every IPv4 fragment a guest sends, before the
++// stack or another guest sees it. The stack reassembles fragments with no minimum size for the
++// first one, so a SYN cut after 8 bytes of its TCP header is dialled, while anything that reads
++// the guest's frames one by one (a relay that writes connection facts, the guest kernel's own
++// egress report) finds no TCP header and records nothing. A guest needs no fragments at the MTU
++// a sealed network uses (65,520): TCP stays under its MSS, and a UDP datagram that fits in IPv4
++// at all fits in one frame.
++func (e *Switch) SetDropIPv4Fragments(drop bool) {
++	e.dropIPv4Fragments.Store(drop)
++}
++
++// isIPv4Fragment reports whether an Ethernet frame holds an IPv4 fragment: a packet with More
++// Fragments set or a fragment offset.
++func isIPv4Fragment(buf []byte) bool {
++	if header.Ethernet(buf).Type() != header.IPv4ProtocolNumber {
++		return false
++	}
++	ip := buf[header.EthernetMinimumSize:]
++	if len(ip) < header.IPv4MinimumSize {
++		return false
++	}
++	return binary.BigEndian.Uint16(ip[6:8])&0x3fff != 0
++}
++
+ func (e *Switch) rxBuf(_ context.Context, id int, buf []byte) {
+ 	if len(buf) < header.EthernetMinimumSize {
+ 		// too short to hold an Ethernet header: parsing it would panic
+@@ -297,6 +325,10 @@ func (e *Switch) rxBuf(_ context.Context, id int, buf []byte) {
+ 		log.Debugf("dropping %d bytes frame from connection %d: shorter than an Ethernet header", len(buf), id)
+ 		return
+ 	}
++	if e.dropIPv4Fragments.Load() && isIPv4Fragment(buf) {
++		log.Debugf("dropping an IPv4 fragment from connection %d", id)
++		return
++	}
+ 
+ 	if e.debug {
+ 		packet := gopacket.NewPacket(buf, layers.LayerTypeEthernet, gopacket.Default)
+diff --git a/pkg/tap/switch_test.go b/pkg/tap/switch_test.go
+index 75ef8f33..041e0a96 100644
+--- a/pkg/tap/switch_test.go
++++ b/pkg/tap/switch_test.go
+@@ -99,3 +99,52 @@ func TestSwitchDropsFramesShorterThanEthernetHeader(t *testing.T) {
+ 		t.Fatal("Accept did not return after the connection was closed")
+ 	}
+ }
++
++// ipv4Frame is an Ethernet frame to the gateway holding an IPv4 packet with the given fragment
++// flags and offset (in 8-byte units) and a payload of n bytes.
++func ipv4Frame(gw tcpip.LinkAddress, more bool, offset uint16, n int) []byte {
++	f := make([]byte, header.EthernetMinimumSize+header.IPv4MinimumSize+n)
++	header.Ethernet(f).Encode(&header.EthernetFields{SrcAddr: "\x02\x00\x00\x00\x00\x01", DstAddr: gw, Type: header.IPv4ProtocolNumber})
++	ip := header.IPv4(f[header.EthernetMinimumSize:])
++	var flags uint8
++	if more {
++		flags = header.IPv4FlagMoreFragments
++	}
++	ip.Encode(&header.IPv4Fields{TotalLength: uint16(header.IPv4MinimumSize + n), ID: 7, Flags: flags, FragmentOffset: offset * 8, TTL: 64, Protocol: uint8(header.TCPProtocolNumber),
++		SrcAddr: tcpip.AddrFrom4([4]byte{192, 168, 127, 2}), DstAddr: tcpip.AddrFrom4([4]byte{203, 0, 113, 7})})
++	ip.SetChecksum(^ip.CalculateChecksum())
++	return f
++}
++
++// With SetDropIPv4Fragments, no piece of a fragmented IPv4 packet reaches the gateway's stack,
++// in any order; a whole packet still does, and without it fragments go through as before.
++func TestSwitchDropsIPv4Fragments(t *testing.T) {
++	for _, drop := range []bool{true, false} {
++		gateway := &fakeGateway{delivered: make(chan tcpip.NetworkProtocolNumber, 16)}
++		sw := NewSwitch(false)
++		sw.Connect(gateway)
++		sw.SetDropIPv4Fragments(drop)
++		gw := gateway.LinkAddress()
++		frames := map[string][]byte{
++			"first fragment":  ipv4Frame(gw, true, 0, 8),
++			"middle fragment": ipv4Frame(gw, true, 1, 8),
++			"last fragment":   ipv4Frame(gw, false, 2, 12),
++		}
++		for name, f := range frames {
++			sw.rxBuf(context.Background(), 0, f)
++			select {
++			case <-gateway.delivered:
++				assert.False(t, drop, "%s reached the stack", name)
++			default:
++				assert.True(t, drop, "%s did not reach the stack", name)
++			}
++		}
++		sw.rxBuf(context.Background(), 0, ipv4Frame(gw, false, 0, 20))
++		select {
++		case p := <-gateway.delivered:
++			assert.Equal(t, header.IPv4ProtocolNumber, p)
++		default:
++			t.Fatalf("drop=%v: a whole packet did not reach the stack", drop)
++		}
++	}
++}
+diff --git a/pkg/types/configuration.go b/pkg/types/configuration.go
+index 05e976ac..9c059780 100644
+--- a/pkg/types/configuration.go
++++ b/pkg/types/configuration.go
+@@ -111,6 +111,10 @@ type Configuration struct {
+ 	// See outbound.HandoffLargeBuffers.
+ 	HandoffLargeBuffers int `yaml:"handoffLargeBuffers,omitempty"`
+ 
++	// DropIPv4Fragments drops every IPv4 fragment the guest sends, before the
++	// stack reassembles it. See tap.Switch.SetDropIPv4Fragments.
++	DropIPv4Fragments bool `yaml:"dropIPv4Fragments,omitempty"`
++
+ 	// DialFilter, when set, is consulted before every connection the
+ 	// forwarders open for the guest. A non-nil error refuses it: TCP answers
+ 	// the guest with a reset, UDP and ICMP are dropped.
+diff --git a/pkg/virtualnetwork/virtualnetwork.go b/pkg/virtualnetwork/virtualnetwork.go
+index 8a0961cd..13c86f60 100644
+--- a/pkg/virtualnetwork/virtualnetwork.go
++++ b/pkg/virtualnetwork/virtualnetwork.go
+@@ -66,6 +66,7 @@ func New(configuration *types.Configuration) (*VirtualNetwork, error) {
+ 		return nil, fmt.Errorf("cannot create tap endpoint: %w", err)
+ 	}
+ 	networkSwitch := tap.NewSwitch(configuration.Debug)
++	networkSwitch.SetDropIPv4Fragments(configuration.DropIPv4Fragments)
+ 	tapEndpoint.Connect(networkSwitch)
+ 	networkSwitch.Connect(tapEndpoint)
+ 
